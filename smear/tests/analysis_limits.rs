@@ -1149,18 +1149,21 @@ fn a_refused_argument_spends_no_step() {
 }
 
 /// A value lowering refused is checked at no instantiation, since it fits every type, so its check
-/// spends no step that a value read needs: under one value and three steps, `Box`'s `[1, 2]` is
+/// spends no step that a value read needs: under one value and five steps, `Box`'s `[1, 2]` is
 /// refused and its `"x"` read, and the check of `Box<Int>` spends its three steps on `"x"` alone,
 /// one for the row, one to rebuild `T` and one for the value, which does not fit `Int` and is
 /// reported there, labelled at `"x"`. The one `resource-limit` is lowering's. Refuses a refused
 /// value checked before the values that were read.
+///
+/// `Box`'s own check of `"x"`, under its default type `String`, takes the other two, one to rebuild
+/// `T` and one for the value.
 #[test]
 fn a_refused_default_spends_no_step_at_an_instantiation() {
-  let text = "input Box<T> {\n  dropped: T = [1, 2]\n  kept: T = \"x\"\n}\n\
+  let text = "input Box<T = String> {\n  dropped: T = [1, 2]\n  kept: T = \"x\"\n}\n\
               type Query {\n  f(b: Box<Int>): Int\n}\n";
   let analysis = analyze_text(
     text,
-    &Limits::new().with_max_values(1).with_max_value_steps(3),
+    &Limits::new().with_max_values(1).with_max_value_steps(5),
     &Options::new(),
   );
   let schema = schema_file(&analysis);
@@ -1192,7 +1195,7 @@ fn a_refused_default_spends_no_step_at_an_instantiation() {
 /// value that was read is judged.
 #[test]
 fn a_refused_default_left_out_is_one_row_in_a_check() {
-  const TYPES: &str = "input Outer<T> {\n  i: Inner<T> = {}\n  bad: T = 0\n}\n\
+  const TYPES: &str = "input Outer<T = Int> {\n  i: Inner<T> = {}\n  bad: T = 0\n}\n\
                        input Inner<U> {\n  v: [[U]] = [true, true]\n}\n";
   let limits = Limits::new().with_max_values(2).with_max_generic_depth(2);
   // In each program: lowering's report at `[true, true]`, and nothing past the one
@@ -1278,7 +1281,7 @@ fn a_count_pays_a_step_for_each_refused_default_it_passes() {
   let text = format!(
     "type Query {{\n  a(x: Holder<Int>): Int\n  b(x: Holder<Float>): Int\n  \
      c(x: Holder<String>): Int\n  d(x: Holder<Boolean>): Int\n  e(x: Holder<ID>): Int\n}}\n\
-     input Holder<T> {{\n  h: In<T> = {{}}\n}}\ninput In<T> {{\n{fields}}}\n"
+     input Holder<T = Int> {{\n  h: In<T> = {{}}\n}}\ninput In<T> {{\n{fields}}}\n"
   );
   let analysis = analyze_text(
     &text,
@@ -1322,25 +1325,28 @@ fn a_count_pays_a_step_for_each_refused_default_it_passes() {
 }
 
 /// A copy `Limits::max_values` kept from being made is checked at no instantiation, so the check
-/// spends no step on it that a written value needs: under two values and five steps, `@d<T>` on
+/// spends no step on it that a written value needs: under two values and nine steps, `@d<T>` on
 /// `Box` spends two steps rebuilding `U` and counting the copy of `true`, cannot pay for its value,
 /// and is `resource-limit` at its path; `Box<Boolean>`'s check then spends its three steps on
 /// `f`'s `0` alone, one for the row, one to rebuild `T` and one for the value, which does not fit
 /// `Boolean` and is reported there, labelled at `0`. Refuses a copy never made checked before the
 /// values that were.
+///
+/// The other four are the definitions' own checks, of `true` under `Boolean` and of `0` under `Int`:
+/// for each, one to rebuild the type parameter and one for the value.
 #[test]
 fn a_copy_never_made_is_checked_at_no_instantiation() {
-  let text = "directive @d<U>(a: U = true) on OBJECT\n\
-              type Box<T> @d<T> {\n  f(x: T = 0): Boolean\n}\ntype Query {\n  b: Box<Boolean>\n}\n";
+  let text = "directive @d<U = Boolean>(a: U = true) on OBJECT\n\
+              type Box<T = Int> @d<T> {\n  f(x: T = 0): Boolean\n}\ntype Query {\n  b: Box<Boolean>\n}\n";
   let analysis = analyze_text(
     text,
-    &Limits::new().with_max_values(2).with_max_value_steps(5),
+    &Limits::new().with_max_values(2).with_max_value_steps(9),
     &Options::new(),
   );
   let schema = schema_file(&analysis);
   assert_eq!(
     found(&analysis, LIMIT),
-    [(after(schema, text, "type Box<T> @", "d"), None)],
+    [(after(schema, text, "type Box<T = Int> @", "d"), None)],
     "{:#?}",
     analysis.diagnostics()
   );
@@ -1358,31 +1364,37 @@ fn a_copy_never_made_is_checked_at_no_instantiation() {
 }
 
 /// A copy the step budget kept from being made is checked at no instantiation either, so no use of
-/// its definition is reported again for it: under one step, `@d<T>` on `Box` rebuilds `U` and
-/// cannot pay to count the copy of `true`, and is `resource-limit` at its path; `Box` records
-/// nothing else, so `Box<Boolean>` is checked for nothing and says nothing. Refuses a starved copy
-/// that each use then reports again, `resource-limit` at it.
+/// its definition is reported again for it: under two steps, `@d<T>` on `Box` rebuilds `U` there and
+/// under `@d`'s own default type, and cannot pay to count the copy of `true`, and is
+/// `resource-limit` at its path; `Box` records nothing else, so `Box<Boolean>` is checked for
+/// nothing and says nothing. Refuses a starved copy that each use then reports again,
+/// `resource-limit` at it.
 #[test]
 fn a_starved_copy_is_checked_at_no_instantiation() {
-  let text = "directive @d<U>(a: U = true) on OBJECT\n\
+  let text = "directive @d<U = Boolean>(a: U = true) on OBJECT\n\
               type Box<T> @d<T> {\n  f: Boolean\n}\ntype Query {\n  b: Box<Boolean>\n}\n";
   let analysis = analyze_text(
     text,
-    &Limits::new().with_max_value_steps(1),
+    &Limits::new().with_max_value_steps(2),
     &Options::new(),
   );
   let schema = schema_file(&analysis);
+  // `@d`'s own check of its default, which no step is left for, says so there.
   assert_eq!(
     found(&analysis, LIMIT),
-    [(after(schema, text, "type Box<T> @", "d"), None)],
+    [
+      (at(schema, text, "true", 0), None),
+      (after(schema, text, "type Box<T> @", "d"), None),
+    ],
     "{:#?}",
     analysis.diagnostics()
   );
-  let message = only(messages(&analysis, LIMIT));
-  assert!(
-    message.contains("`Limits::max_value_steps`, 1"),
-    "{message}"
-  );
+  for message in messages(&analysis, LIMIT) {
+    assert!(
+      message.contains("`Limits::max_value_steps`, 2"),
+      "{message}"
+    );
+  }
 }
 
 /// `Limits::max_values` is a kind of `resource-limit` of its own, said once at a place, beside
@@ -1396,7 +1408,7 @@ fn a_starved_copy_is_checked_at_no_instantiation() {
 #[test]
 fn a_full_application_and_its_stopped_reading_are_two_limits_at_its_path() {
   let text = "directive @d<T>(a: Int = 1, x: Box<T>) on OBJECT\n\
-              input Box<V> {\n  v: V = \"s\"\n}\n\
+              input Box<V = String> {\n  v: V = \"s\"\n}\n\
               type Query @d<String> {\n  f: Int\n}\n";
   let limits =
     |steps: u32| -> Limits { Limits::new().with_max_values(2).with_max_value_steps(steps) };
@@ -1447,7 +1459,7 @@ fn what_a_count_reports_stands_whether_or_not_its_copy_is_made() {
   const TIER: &str = "smear::graphqlx::tier";
   let program = |default: &str| -> String {
     format!(
-      "enum E {{\n  A\n}}\ndirective @d<T>(v: T = {default}, label: string) on OBJECT\n\
+      "enum E {{\n  A\n}}\ndirective @d<T = E>(v: T = {default}, label: string) on OBJECT\n\
        type Query @d<E> {{\n  ok: Boolean\n}}\n"
     )
   };

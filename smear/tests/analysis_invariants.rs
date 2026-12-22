@@ -341,6 +341,12 @@ impl Visitor for Invariants<'_> {
     if matches!(reached.kind(), ValueKind::Unresolved) {
       self.fail(format!("value {} is unresolved", value.get()));
     }
+    if let ValueKind::Variant(variant) = reached.kind() {
+      self.walk(model, variant.member(), ("variant", value.get()));
+    }
+    if let Some(typed) = reached.typed() {
+      self.walk(model, model.type_expr(typed).ty(), ("typed", value.get()));
+    }
     if let Some(expr) = reached.expr() {
       match expr {
         Expr::Unary(unary) => {
@@ -502,11 +508,11 @@ fn programs() -> Vec<Program> {
       Tier::Std,
       "type Query @d<Int>(a: 1) @d<String>(a: \"s\") {\n  x(i: In<Int> = { v: 2 }): Int\n  \
        g: G<Int>\n}\ndirective @d<T>(a: T, l: [T] = []) repeatable on OBJECT\n\
-       input In<T> {\n  v: T\n  w: [T] = [4]\n  b: Box<T> = {}\n}\n\
-       input Box<U> {\n  u: U = 5\n}\ninput Wrap<W> {\n  w: Box<W>\n}\n\
+       input In<T = Int> {\n  v: T\n  w: [T] = [4]\n  b: Box<T> = {}\n}\n\
+       input Box<U = Int> {\n  u: U = 5\n}\ninput Wrap<W> {\n  w: Box<W>\n}\n\
        input H {\n  h: Wrap<Int> = { w: {} }\n  m: Dict<Int> = map!{ 1 => {} }\n}\n\
        scalar Dict<K, V = Box<K>> @map\n\
-       type G<T> @d<T>(a: 6) {\n  f(y: T = 7): Int\n}\n",
+       type G<T = Int> @d<T>(a: 6) {\n  f(y: T = 7): Int\n}\n",
     ),
     // `analysis_type_arguments.rs`,
     // `an_applications_type_arguments_are_completed_from_its_directives_defaults`.
@@ -669,8 +675,45 @@ fn programs() -> Vec<Program> {
        const FLAG: bool = const { !false }\n\
        const HDR: bytes = const { b\"\\x89PNG\" }\n\
        const IDENT: id = const { i\"7\" }\n\
-       input Box<T> { v: T = const { 1 + 2 } }\n\
+       input Box<T = u8> { v: T = const { 1 + 2 } }\n\
        type Query {\n  ok(b: Box<u8> = {}): Int\n}\n",
+    ),
+    one_file(
+      "analysis_defaults::definition_defaults_and_typed_forms",
+      Tier::Std,
+      "enum Color { RED GREEN } = RED\n\
+       scalar Duration = 0\n\
+       scalar Json = { a: 1 }\n\
+       const META: Json = { ok: true }\n\
+       interface Node { x: i32! } = Leaf\n\
+       interface Named { label: string!  meta: Json } = const { Leaf { label: \"a\", meta: META } }\n\
+       type Leaf implements Node & Named { x: i32! = i32(1)  label: string!  meta: Json }\n\
+       type Point { x: i32!  y: i32! }\n\
+       type Query {\n  \
+         c: Color! = Color(GREEN)\n  \
+         n: Node! = Leaf { x: 2 }\n  \
+         p: Point! = Point { x: 1 }\n  \
+         id_val: id! = ID(\"abc\")\n  \
+         sum: u8! = const { u8(1) + u8(2) }\n\
+       }\n",
+    ),
+    one_file(
+      "analysis_defaults::defaults_under_type_parameters",
+      Tier::Std,
+      "scalar Tags<T> @set = set!{}\n\
+       scalar Dict<K, V> @map = map!{}\n\
+       scalar Meters<T> = 0\n\
+       interface BoxI<T = i32> { x: T! } = BoxImpl\n\
+       type BoxImpl implements BoxI<i32> { x: i32! = 0 }\n\
+       type Bag<T> {\n  \
+         xs: [T] = []\n  \
+         nested: [[T]] = [[]]\n  \
+         s: Tags<T> = set!{}\n  \
+         m: Dict<string, T> = map!{}\n  \
+         blk: [T] = const { [] }\n  \
+       }\n\
+       type Range<T = i32> {\n  max: T = 100\n}\n\
+       type Query {\n  b: Bag<string>\n  r: Range<i32>\n  m: Meters<string>\n  i: BoxI<i32>!\n}\n",
     ),
   ]
 }

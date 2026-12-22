@@ -150,15 +150,7 @@ impl Coercion<'_, '_, '_> {
   /// arguments for the owner's parameters, unless the environment is the owner's own type. `None`
   /// for one with no type. The one reader of an environment.
   pub(super) fn head_ty(&mut self, head: u32, read: TreeRead) -> Result<Option<TyId>, Stop> {
-    let occurrence = self
-      .raw
-      .heads
-      .get(head as usize)
-      .map(|head: &RawHead| head.occurrence);
-    let Some(ty) = occurrence
-      .and_then(|occurrence: TypeExprId| self.builder.occurrence(occurrence))
-      .and_then(|occurrence| occurrence.ty)
-    else {
+    let Some(ty) = self.written_head(head) else {
       return Ok(None);
     };
     if self.builder.ty_closed(ty) {
@@ -175,6 +167,16 @@ impl Coercion<'_, '_, '_> {
       return Ok(Some(ty));
     }
     Ok(Some(self.rebuilt(ty, env, owner)?.unwrap_or(ty)))
+  }
+
+  /// The type of the head `head` as it is written: its occurrence's. `None` for one with no type.
+  pub(super) fn written_head(&self, head: u32) -> Option<TyId> {
+    let occurrence: TypeExprId = self
+      .raw
+      .heads
+      .get(head as usize)
+      .map(|head: &RawHead| head.occurrence)?;
+    self.builder.occurrence(occurrence)?.ty
   }
 
   /// Whether what `read`'s heads are read under still names a type parameter.
@@ -283,6 +285,32 @@ impl Coercion<'_, '_, '_> {
         .trees
         .get(tree as usize)
         .is_some_and(|tree: &RawTree| self.open_head_under(tree.root))
+  }
+
+  /// The nodes of the tree `tree` whose heads name a type parameter, in order.
+  pub(super) fn open_heads_of(&self, tree: u32) -> Vec<u32> {
+    let Some(root) = self
+      .raw
+      .trees
+      .get(tree as usize)
+      .map(|tree: &RawTree| tree.root)
+    else {
+      return Vec::new();
+    };
+    let after = self
+      .raw
+      .nodes
+      .get(root as usize)
+      .map_or(root, |raw: &RawNode| raw.after);
+    let heads: &[u32] = &self.raw.open_heads;
+    let first = heads.partition_point(|&head: &u32| head < root);
+    heads
+      .get(first..)
+      .unwrap_or_default()
+      .iter()
+      .copied()
+      .take_while(|&head: &u32| head < after)
+      .collect()
   }
 
   /// Whether a head at `node`, or under it, names a type parameter.

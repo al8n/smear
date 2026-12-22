@@ -225,6 +225,14 @@ pub enum DiagnosticKind {
   /// write each in the help; what an instantiation's type arguments make one is reported at the
   /// instantiation, with the code of the site the value is written at.
   AmbiguousUnionValue,
+  /// A default in a generic definition depends on a type parameter that has no default type: its
+  /// type names the parameter, or the type written before a value of it does, and a literal of it
+  /// stands there. What it is worth would be known at no definition, and only where someone
+  /// instantiates it. Reported once at the default, labelled at each such parameter. A default no
+  /// literal of which stands at a type parameter needs none, as `xs: [T] = []` and
+  /// `xs: [[T]] = [null]` do not; and one whose parameters all have default types is checked under
+  /// them, where it is written.
+  ParameterTypedDefault,
 
   // -- smear's rules -----------------------------------------------------------------------------
   /// A package other than the root package writes a `schema` definition or a schema extension. A
@@ -428,6 +436,7 @@ impl DiagnosticKind {
     Self::InvalidOperand,
     Self::MissingDefault,
     Self::AmbiguousUnionValue,
+    Self::ParameterTypedDefault,
     Self::SchemaOutsideRoot,
     Self::OrphanExtension,
     Self::GenericEnum,
@@ -488,6 +497,7 @@ impl DiagnosticKind {
       Self::InvalidOperand => Code::new("smear::graphqlx::invalid-operand"),
       Self::MissingDefault => Code::new("smear::graphqlx::missing-default"),
       Self::AmbiguousUnionValue => Code::new("smear::graphqlx::ambiguous-union-value"),
+      Self::ParameterTypedDefault => Code::new("smear::graphqlx::parameter-typed-default"),
       Self::SchemaOutsideRoot => Code::new("smear::graphqlx::schema-outside-root"),
       Self::OrphanExtension => Code::new("smear::graphqlx::orphan-extension"),
       Self::GenericEnum => Code::new("smear::graphqlx::generic-enum"),
@@ -548,6 +558,7 @@ impl DiagnosticKind {
       Self::InvalidOperand => "invalid operand",
       Self::MissingDefault => "missing default",
       Self::AmbiguousUnionValue => "ambiguous union value",
+      Self::ParameterTypedDefault => "default under a type parameter without a default type",
       Self::SchemaOutsideRoot => "schema outside the root package",
       Self::OrphanExtension => "orphan extension",
       Self::GenericEnum => "generic enum",
@@ -608,6 +619,7 @@ impl DiagnosticKind {
       | Self::InvalidOperand
       | Self::MissingDefault
       | Self::AmbiguousUnionValue
+      | Self::ParameterTypedDefault
       | Self::SchemaOutsideRoot
       | Self::OrphanExtension
       | Self::GenericEnum

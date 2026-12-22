@@ -276,25 +276,33 @@
 //!
 //! # At each instantiation
 //!
-//! A value of a generic definition whose expected type names its type parameters stays a
-//! `Literal`, and is recorded under the definition, in the walk's order: of a type, a default of
-//! one of its members, an input field's or a field argument's; and an argument of an application
-//! on the definition or on one of its members, a directive's arguments among them, whose type,
-//! under the application's open type arguments, names them, written or copied from its
+//! A value of a generic definition whose expected type names its type parameters stays a `Literal`,
+//! but for a default made of empty lists, sets and maps alone, which is a value like any other, of
+//! a type that names them; and is recorded under the definition, in the walk's order: of a type, a
+//! default of one of its members, an input field's or a field argument's; and an argument of an
+//! application on the definition or on one of its members, a directive's arguments among them,
+//! whose type, under the application's open type arguments, names them, written or copied from its
 //! directive's default. So is an argument such an application leaves out with no default, whose
 //! type there is a bare nullable type parameter of the definition: whether it is required is each
 //! instantiation's to say. But where that parameter is a collection's key or element, which every
-//! instantiation makes non-null however it is written or filled, the argument is required in
-//! each: left out, it is the application's own mistake, `missing-required-directive-argument` at
-//! its path, with a label at the argument, reported once whatever uses the collection has, and
-//! recorded nowhere. Nor is a whole `null` no instantiation takes recorded: it is refused at once,
-//! as the next section says. Nor is anything a contribution the orphan rule refuses writes, nor an
-//! application it refuses, as `rules::accepted` answers: what it writes is coerced where it is
-//! written all the same, and judged at no instantiation, written or derived. Its members still
-//! shape the definition every check reads, where a value is written and at each instantiation,
-//! written or derived alike: an input object's fields and an enum's values are indexed from every
-//! contribution, a refused extension's among them. A generic directive's own arguments' defaults
-//! are judged where its applications leave them out, but for such a `null`, and recorded nowhere.
+//! instantiation makes non-null however it is written or filled, the argument is required in each:
+//! left out, it is the application's own mistake, `missing-required-directive-argument` at its
+//! path, with a label at the argument, reported once whatever uses the collection has, and recorded
+//! nowhere. Nor is a value no instantiation takes recorded: it is refused at once, as the next
+//! section says. Nor is anything a contribution the orphan rule refuses writes, nor an application
+//! it refuses, as `rules::accepted` answers: what it writes is coerced where it is written all the
+//! same, and judged at no instantiation, written or derived. Its members still shape the definition
+//! every check reads, where a value is written and at each instantiation, written or derived alike:
+//! an input object's fields and an enum's values are indexed from every contribution, a refused
+//! extension's among them. A generic directive's own arguments' defaults are judged where its
+//! applications leave them out, but for such a value, and recorded nowhere.
+//!
+//! Before any instantiation, the definition judges its own defaults of such a type, a directive
+//! among them, each once, under its own default type arguments, as the `generic_defaults` module
+//! says: a type parameter it needs that has none is `parameter-typed-default`, at the default. A
+//! default read as its own definition judges it, wherever it is read, is that definition's to
+//! report, and an instantiation passes over it.
+//!
 //! When the walk has ended, each type
 //! occurrence a supplied package writes, in id order, whose type is a closed named type of a
 //! definition with recorded rows, and then each application a supplied package writes, in id
@@ -323,15 +331,16 @@
 //! one owner (W:979): a written object literal that reports its copy of a default owns that copy's
 //! count and each count beneath it that does not fit; an application that reports its copy of one
 //! owns each count beneath the default's, whether a copy is made or not, the default's own being
-//! its omission alone; and the check of a derived instantiation passes over a row whose value's
+//! its omission alone; a definition that reports its own default owns each count beneath it; and
+//! the check of a derived instantiation passes over a row whose value's
 //! count, against the type it takes there, is owned, to its next row. A default its declaration
-//! refuses, a whole `null` no instantiation takes, is that declaration's alone, as the next section
+//! refuses, one no instantiation takes, is that declaration's alone, as the next section
 //! says: a copy of it reports nothing, and so claims nothing; it makes no copy that holds it not
 //! fit, and so no count beneath a claimed one holds it; and it is recorded for none, so no derived
 //! instantiation judges it. A derived instantiation of a definition that grows is not checked, nor
 //! what only it derives: a value written under such a type is judged where it is written.
 //!
-//! # A `null` no instantiation takes
+//! # A value no instantiation takes
 //!
 //! A value whose type names type parameters is a whole `null` that no instantiation takes when
 //! every instantiation makes its type non-null: written non-null, or a nullable type parameter of
@@ -352,6 +361,10 @@
 //! - any other copy of a directive's default that an application under open type arguments leaves
 //!   out: its count finds it, and the copy is `invalid-default-value`, once, at the application's
 //!   path, labelled at the default, as one under closed type arguments is.
+//!
+//! So is a block where a custom scalar is expected, `scalar Meters<T> = const { 0 }`: the scalar
+//! keeps a literal as it is written, and a block is none, whatever its type arguments are. It is
+//! `invalid-operand` where it is written, once.
 //!
 //! Two kinds of `null` are left to the instantiations, where they keep the check the section above
 //! describes: one nested in a value, in a list, a set or a map literal, or a field an object
@@ -547,6 +560,7 @@ mod defaults;
 mod derived;
 mod expr;
 mod forms;
+mod generic_defaults;
 mod number;
 mod reading;
 mod spelling;
@@ -561,6 +575,7 @@ use constant::{
 use defaults::{Defaults, Leaning, LeaningObject, LeaningPath, Leaves, Missing};
 use expr::{ExprState, OperandHead};
 use forms::Paths;
+use generic_defaults::GenericDefaults;
 use number::{Float, Scanned};
 use reading::{Reading, TreeEnv, TreeRead};
 use spelling::Growth;
@@ -768,6 +783,7 @@ pub(crate) fn coerce(
     paths: Paths::default(),
     written_whole: false,
     defaults: Defaults::default(),
+    generic_defaults: GenericDefaults::default(),
     limits_said: 0,
     exprs: None,
     checking_instantiations: false,
@@ -778,6 +794,7 @@ pub(crate) fn coerce(
   coercion.list_written();
   coercion.list_refused();
   coercion.list_owners();
+  coercion.list_generic_defaults();
   if !coercion.raw.constants.is_empty() {
     coercion.evaluate_constants();
   }
@@ -818,6 +835,7 @@ pub(crate) fn coerce(
   coercion.sweep_nameless();
   coercion.end_written();
   coercion.judge_leaning();
+  coercion.judge_generic_defaults();
   coercion.instantiations();
   coercion.derived();
   debug_assert_eq!(
@@ -2033,6 +2051,9 @@ struct Making {
   form: Option<TypedForm>,
   /// Whether its head was read already, and gave its type to a row over this one.
   headed: bool,
+  /// Whether a type that names a type parameter is read by its shape, as [`At::opens`] says: what a
+  /// node holds is made so with it.
+  opens: bool,
 }
 
 /// A typed form that has no row of its own: the outermost of those around a value.
@@ -2508,6 +2529,8 @@ struct Coercion<'c, 'p, 'x> {
   written_whole: bool,
   /// What is known of types' defaults, and of the literals that lean on them.
   defaults: Defaults,
+  /// The defaults written under a type parameter, and what their own definitions judge of them.
+  generic_defaults: GenericDefaults,
   /// How many times a `resource-limit` was asked for, said or said there before: what tells whether
   /// a constant's own rows said the limit that stopped its value.
   limits_said: u32,
@@ -2524,9 +2547,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     if let Some(&tree) = self.raw.defaults.get(&member) {
       let ty = self.member_type(member);
       let reading = self.written_reading(tree, ty);
-      // A default that is a whole `null` no instantiation takes is refused as it is made, once,
-      // and recorded nowhere: this declaration owns every copy of it.
-      if let Some(value) = self.value(reading, Mode::Written(Site::Default)) {
+      let opens = self.is_of_empties(tree);
+      // A default no instantiation takes is refused as it is made, once, and recorded nowhere: this
+      // declaration owns every copy of it.
+      if let Some(value) = self.value(reading, Mode::Written(Site::Default), opens) {
         self.builder.set_member_default(member, value);
       }
       // A generic directive's argument's default is judged otherwise where an application leaves
@@ -2534,7 +2558,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       let argument = self
         .owner
         .is_some_and(|owner: DefId| self.builder.def_kind(owner) == Some(DefKind::Directive));
-      if !argument && !self.owned(member, tree) {
+      if !argument && !self.owned(member, reading) {
         self.record(reading, Site::Default);
       }
     }
@@ -2560,10 +2584,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       return;
     }
-    if let Some(value) = self.value(reading, Mode::Written(Site::Default)) {
+    let opens = self.is_of_empties(tree);
+    if let Some(value) = self.value(reading, Mode::Written(Site::Default), opens) {
       self.builder.set_def_default(def, value);
     }
-    if !self.whole_null(tree, reading.ty()) {
+    if !self.refused_everywhere(tree, reading.ty()) {
       self.record(reading, Site::Default);
     }
   }
@@ -2776,8 +2801,8 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// Records `reading`, a value written at `site` in the definition the walk is in, when that is a
   /// generic definition and the reading names its type parameters, by its type or by what its heads
   /// are read under: each closed instantiation of it checks the value, a type's written or a
-  /// directive's applied. A whole `null` no instantiation takes is refused instead, and never
-  /// recorded: its callers ask first, as [`never_null`](Self::never_null) says. Nor is anything a
+  /// directive's applied. One no instantiation takes is refused instead, and never recorded: its
+  /// callers ask first, as [`refused_everywhere`](Self::refused_everywhere) says. Nor is anything a
   /// contribution the orphan rule refuses writes, nor an application it refuses, as `refusing`
   /// says; nor a value lowering refused, which fits every type and was reported where it is
   /// written: checking it could only spend steps.
@@ -3015,7 +3040,8 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// What the rows recorded at `start..end`, all `def`'s, come to under `ty`, a closed
   /// instantiation of `def`: each in turn, a step paid before it is asked, its type read under
-  /// `ty`'s arguments, until one does not hold. A value's count is judged under that type, and an
+  /// `ty`'s arguments, until one does not hold. A default read there as its own definition judges
+  /// it is passed over. A value's count is judged under that type, and an
   /// argument left out holds where that type is nullable. A count that meets itself is judged as an
   /// exact one is, by what it reached: the cycle is reported where the count meets itself, and no
   /// value that does not fit is passed for it. A step that cannot be paid, a count past the budget
@@ -3048,6 +3074,10 @@ impl<'p> Coercion<'_, 'p, '_> {
           }
         }
       };
+      // As its own definition reads it, a default is that definition's to judge and to report.
+      if self.judged_by_definition(reading) {
+        continue;
+      }
       match self.count(FrameKey::Default(reading), true) {
         Count::Rows(_) | Count::Poisoned | Count::Counting => {
           if self.unfit.contains(&reading) {
@@ -3402,11 +3432,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
     };
     let ty = expected.ty;
-    // A default its declaration refuses, such a `null`, is that declaration's to report: its copy
-    // is judged and charged as any other, and reports nothing.
-    let owned = self.owned(left.argument, tree);
     // Its heads name its directive's type parameters, whatever definition the application is on.
     let reading = self.reading(tree, ty, env.map(|env: ObjEnv| env.ty));
+    // A default that is its declaration's to report, such a `null`, is judged and charged as any
+    // other copy, and reports nothing here.
+    let owned = self.owned(left.argument, reading);
     let (rows, fits) = match self.ask(reading, Self::is_judged(reading, expected.rebuilt)) {
       Asked::Copy(CopiedRows { rows, fits }) => (Some(rows), fits),
       // Absent, its copy holding a copy of itself: what its count reached is judged all the same.
@@ -3430,9 +3460,9 @@ impl<'p> Coercion<'_, 'p, '_> {
     };
     // Recorded for the instantiations only now that the copy is made, or left absent and judged all
     // the same: one a budget kept from being made is absent, and its application was reported. A
-    // copy that is a whole `null` no instantiation takes is recorded for none either: it is the
-    // application's to report, once, or its declaration's.
-    if env.is_some() && !self.whole_null(tree, ty) {
+    // copy that no instantiation takes is recorded for none either: it is the application's to
+    // report, once, or its declaration's.
+    if env.is_some() && !self.refused_everywhere(tree, ty) {
       self.record(reading, Site::Default);
     }
     if !fits && !*reported && !owned {
@@ -3446,7 +3476,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       return true;
     };
     let before = self.builder.value_count();
-    if let Some(value) = self.value(reading, Mode::Copied) {
+    if let Some(value) = self.value(reading, Mode::Copied, false) {
       debug_assert_eq!(
         self.builder.value_count().saturating_sub(before),
         rows,
@@ -4245,6 +4275,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       forbid,
       headed,
       trial: false,
+      opens: false,
     };
     let evaluating = self.evaluating();
     // Whether a path is `null` decides whether it may stand here, whatever its type.
@@ -4654,10 +4685,11 @@ impl<'p> Coercion<'_, 'p, '_> {
             let place = out.map(|_: u32| self.push_field(absent));
             // Its heads name the type parameters of the definition it is a field of.
             let reading = self.reading(tree, expected.ty, ty);
+            let owned = self.owned(field, reading);
             self.counting.push(Counted::Fill(FillCount {
               reading,
               judged: Self::is_judged(reading, expected.rebuilt),
-              owned: self.owned(field, tree),
+              owned,
               out: place,
               literal: node,
             }));
@@ -5324,23 +5356,32 @@ impl<'p> Coercion<'_, 'p, '_> {
       .is_some_and(|node: &RawNode| matches!(node.kind, RawKind::Refused))
   }
 
-  /// Whether the tree `tree`, of the type `ty`, is a whole `null` no instantiation takes.
-  fn whole_null(&self, tree: u32, ty: Option<TyId>) -> bool {
-    ty.is_some_and(|ty: TyId| self.never_null(ty))
-      && self
-        .raw
-        .trees
-        .get(tree as usize)
-        .and_then(|tree: &RawTree| self.raw.nodes.get(tree.root as usize))
-        .is_some_and(|node: &RawNode| matches!(node.kind, RawKind::Null))
+  /// Whether no instantiation takes the tree `tree`, of the type `ty`, which names type parameters:
+  /// a whole `null`, as [`never_null`](Self::never_null) says, or a block where a custom scalar is
+  /// expected, which takes none whatever its type arguments are.
+  fn refused_everywhere(&self, tree: u32, ty: Option<TyId>) -> bool {
+    let Some(open) = ty.filter(|&ty: &TyId| !self.builder.ty_closed(ty)) else {
+      return false;
+    };
+    let Some(root) = self
+      .raw
+      .trees
+      .get(tree as usize)
+      .map(|tree: &RawTree| tree.root)
+    else {
+      return false;
+    };
+    (matches!(self.kind(root), RawKind::Null) && self.never_null(open))
+      || (self.raw.is_block(root) && self.is_kept_scalar_ty(ty))
   }
 
-  /// Whether the default whose tree is `tree`, `member`'s, is a whole `null` no instantiation
-  /// takes, against the type `member` is written with: refused at its declaration, which owns every
-  /// copy of it. A copy is judged and charged as any other, but reports nothing again, makes no
-  /// copy that holds it not fit, and is recorded for no instantiation.
-  fn owned(&self, member: MemberId, tree: u32) -> bool {
-    self.whole_null(tree, self.member_type(member))
+  /// Whether what does not fit of `reading`, a read of `member`'s default, is the default's own
+  /// declaration to report: no instantiation takes the default, against the type `member` is
+  /// written with, or it is read as its own definition judges it. A copy of it is judged and charged
+  /// as any other, but reports nothing again, and makes no copy that holds it not fit.
+  fn owned(&mut self, member: MemberId, reading: Reading) -> bool {
+    self.refused_everywhere(reading.tree(), self.member_type(member))
+      || self.judged_by_definition(reading)
   }
 
   /// Reports `argument`, which `application`, whose path is at `at`, leaves out, as required by
@@ -5616,7 +5657,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     if self.refused_tree(argument.tree) {
       let written = self.member_type(argument.argument);
       let reading = self.written_reading(argument.tree, written);
-      if let Some(value) = self.value(reading, Mode::Written(Site::Argument)) {
+      if let Some(value) = self.value(reading, Mode::Written(Site::Argument), false) {
         self.builder.push_application_argument(
           application,
           argument.argument,
@@ -5656,6 +5697,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         forbid: Forbid::Nothing,
         headed: false,
         trial: false,
+        opens: false,
       };
       matches!(self.reads_as_null(root), Ok(true))
     });
@@ -5666,16 +5708,16 @@ impl<'p> Coercion<'_, 'p, '_> {
       // instantiation reports it again.
       self.null_for_required(application, argument, ty)
     } else {
-      // Any other whole `null` no instantiation takes is refused as it is made, as `null` for a
-      // non-null type is, once, and recorded nowhere: a default stands in for the argument only
+      // Any other value no instantiation takes is refused as it is made, as `null` for a non-null
+      // type is, once, and recorded nowhere: a default stands in for the argument only
       // where it is left out.
       // With no complete type arguments, a type that is open names the directive's own parameters,
       // which no instantiation of the walk's definition fills; a closed one names none.
       let judged = applying.env.is_some() || ty.is_some_and(|ty: TyId| self.builder.ty_closed(ty));
-      if judged && !self.whole_null(argument.tree, ty) {
+      if judged && !self.refused_everywhere(argument.tree, ty) {
         self.record(reading, Site::Argument);
       }
-      self.value(reading, Mode::Written(Site::Argument))
+      self.value(reading, Mode::Written(Site::Argument), false)
     };
     if let Some(value) = value {
       self.builder.push_application_argument(
@@ -5760,8 +5802,10 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// Makes the rows of `reading`, as `mode` says: the value, then what it holds, in pre-order.
-  /// Answers the value's id, `None` for a tree lowering did not make.
-  fn value(&mut self, reading: Reading, mode: Mode) -> Option<ValueId> {
+  /// Answers the value's id, `None` for a tree lowering did not make. `opens` for a default made of
+  /// empty lists, sets and maps alone, whose type is read by its shape though it names a type
+  /// parameter.
+  fn value(&mut self, reading: Reading, mode: Mode, opens: bool) -> Option<ValueId> {
     let tree = self.raw_tree(reading.read())?;
     // A copy is its asker's to pay for, whoever wrote the default.
     if mode.written() {
@@ -5776,6 +5820,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       forbid: Forbid::Nothing,
       form: None,
       headed: false,
+      opens,
     }));
     while let Some(task) = self.stack.pop() {
       match task {
@@ -5836,6 +5881,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       forbid,
       form,
       headed,
+      opens,
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return;
@@ -5850,6 +5896,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       forbid,
       headed,
       trial: false,
+      opens,
     };
     let mut class = self.classify(at);
     if let Class::Waits(key) = class {
@@ -6681,7 +6728,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         // reports it there; it reports here the first other, as any other literal does, whether a
         // rebuild or a fill made its type. A copy of a default its declaration refuses, judged and
         // charged as any other, is that declaration's to report.
-        if !fits && !met && !self.owned(field, default) {
+        if !fits && !met && !self.owned(field, reading) {
           let left = !self.refused_member(field)
             && *written.get_or_insert_with(|| self.checked_where_written(making.ty, def));
           if !left {
@@ -6709,6 +6756,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         forbid: Forbid::Nothing,
         form: None,
         headed: false,
+        opens: false,
       }));
     }
     if let Some(tail) = self.stack.get_mut(tasks..) {

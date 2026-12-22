@@ -569,25 +569,25 @@ input I {
   // no typed-literal help).
   for (text, actual, expected, syntax) in [
     (
-      "directive @d<T>(v: T = 1u8) on OBJECT\ntype Query @d<BTreeSet<u8>> { ok: i32 }\n",
+      "directive @d<T = u8>(v: T = 1u8) on OBJECT\ntype Query @d<BTreeSet<u8>> { ok: i32 }\n",
       "`u8`",
       "`BTreeSet<u8>`",
       "set!{ … }",
     ),
     (
-      "input Box<T> { v: T = 1u8 }\ninput Use { a: Box<BTreeSet<u8>> }\n",
+      "input Box<T = u8> { v: T = 1u8 }\ninput Use { a: Box<BTreeSet<u8>> }\n",
       "`u8`",
       "`BTreeSet<u8>`",
       "set!{ … }",
     ),
     (
-      "directive @d<T>(v: T = 1u8) on OBJECT\ntype Query @d<HashMap<u8, i32>> { ok: i32 }\n",
+      "directive @d<T = u8>(v: T = 1u8) on OBJECT\ntype Query @d<HashMap<u8, i32>> { ok: i32 }\n",
       "`u8`",
       "`HashMap<u8, i32>`",
       "map!{ key => value }",
     ),
     (
-      "input Box<T> { v: T = 1u8 }\ninput Use { a: Box<HashMap<u8, i32>> }\n",
+      "input Box<T = u8> { v: T = 1u8 }\ninput Use { a: Box<HashMap<u8, i32>> }\n",
       "`u8`",
       "`HashMap<u8, i32>`",
       "map!{ key => value }",
@@ -604,8 +604,8 @@ input I {
     );
   }
   for text in [
-    "directive @d<T>(v: T = 1) on OBJECT\ntype Query @d<BTreeSet<u8>> { ok: i32 }\n",
-    "input Box<T> { v: T = 1 }\ninput Use { a: Box<HashMap<u8, i32>> }\n",
+    "directive @d<T = i32>(v: T = 1) on OBJECT\ntype Query @d<BTreeSet<u8>> { ok: i32 }\n",
+    "input Box<T = i32> { v: T = 1 }\ninput Use { a: Box<HashMap<u8, i32>> }\n",
   ] {
     let analysis = analyze_text(text);
     let list = reported(&analysis);
@@ -748,9 +748,9 @@ input I {
 fn suffixed_numbers_and_char_under_type_parameters() {
   let ok = "\
 scalar Json
-input Box<T> { x: T = 1u8 }
-input BoxC<T> { c: T = 'a' }
-directive @tag<T>(v: T = 1u8) on INPUT_OBJECT
+input Box<T = u8> { x: T = 1u8 }
+input BoxC<T = char> { c: T = 'a' }
+directive @tag<T = u8>(v: T = 1u8) on INPUT_OBJECT
 input Use @tag<u8> {
   a: Box<u8>
   b: Box<NonZeroU8>
@@ -778,22 +778,22 @@ input Use @tag<u8> {
       "u16",
     ),
     (
-      "input Box<T> { x: T = 1u8 }\ninput Use { a: Box<f64> }\n",
+      "input Box<T = u8> { x: T = 1u8 }\ninput Use { a: Box<f64> }\n",
       "u8",
       "f64",
     ),
     (
-      "input Box<T> { x: T = 1u8 }\ninput Use { a: Box<NonZero<u16>> }\n",
+      "input Box<T = u8> { x: T = 1u8 }\ninput Use { a: Box<NonZero<u16>> }\n",
       "u8",
       "NonZero<u16>",
     ),
     (
-      "input Box<T> { xs: [T] = [1u8, 2u32] }\ninput Use { a: Box<u16> }\n",
+      "scalar Any\ninput Box<T = Any> { xs: [T] = [1u8, 2u32] }\ninput Use { a: Box<u16> }\n",
       "u8",
       "u16",
     ),
     (
-      "input Box<T> { x: T = [1u8, 2u16] }\ninput Use { a: Box<bytes> }\n",
+      "scalar Any\ninput Box<T = Any> { x: T = [1u8, 2u16] }\ninput Use { a: Box<bytes> }\n",
       "u16",
       "u8",
     ),
@@ -803,12 +803,12 @@ input Use @tag<u8> {
       "u16",
     ),
     (
-      "input Box<T> { x: T = 1u8 }\ninput Wrap<U> { b: Box<U> }\ninput Use { w: Wrap<u16> }\n",
+      "input Box<T = u8> { x: T = 1u8 }\ninput Wrap<U> { b: Box<U> }\ninput Use { w: Wrap<u16> }\n",
       "u8",
       "u16",
     ),
     (
-      "input Box<T> { x: T = 1u8 }\ndirective @d<T>(b: Box<T>) on INPUT_OBJECT\n\
+      "input Box<T = u8> { x: T = 1u8 }\ndirective @d<T>(b: Box<T>) on INPUT_OBJECT\n\
        input Use @d<u16>(b: {}) { a: i32 }\n",
       "u8",
       "u16",
@@ -825,7 +825,7 @@ input Use @tag<u8> {
     );
   }
 
-  let char_mismatch = "input BoxC<T> { c: T = 'a' }\ninput Use { a: BoxC<string> }\n";
+  let char_mismatch = "input BoxC<T = char> { c: T = 'a' }\ninput Use { a: BoxC<string> }\n";
   let analysis = analyze_text(char_mismatch);
   let list = reported(&analysis);
   assert_eq!(list.len(), 1);
@@ -847,7 +847,7 @@ input Use @tag<u8> {
   );
 
   let direct_arg =
-    "directive @tag<T>(v: T = 1u8) on INPUT_OBJECT\ninput Use @tag<u8>(v: 2u16) { a: i32 }\n";
+    "directive @tag<T = u8>(v: T = 1u8) on INPUT_OBJECT\ninput Use @tag<u8>(v: 2u16) { a: i32 }\n";
   let analysis = analyze_text(direct_arg);
   let list = reported(&analysis);
   assert_eq!(list.len(), 1);
@@ -855,7 +855,7 @@ input Use @tag<u8> {
   let help = list[0].help().expect("help");
   assert!(help.contains("u16") && help.contains("u8"));
 
-  let generic_str = "input BoxS<T> { c: T = \"a\" }\ninput Use { a: BoxS<char> }\n";
+  let generic_str = "input BoxS<T = string> { c: T = \"a\" }\ninput Use { a: BoxS<char> }\n";
   assert_eq!(reported(&analyze_text(generic_str)).len(), 1);
   assert!(clean(&analyze_with_options(
     generic_str,

@@ -520,6 +520,7 @@ impl Coercion<'_, '_, '_> {
       forbid: Forbid::Nothing,
       headed: true,
       trial: true,
+      opens: false,
     };
     match self.fit(at, tried.exact)? {
       Fit::Fits => self.member_fits(tried),
@@ -611,6 +612,7 @@ impl Coercion<'_, '_, '_> {
       forbid: Forbid::Nothing,
       headed: false,
       trial: true,
+      opens: false,
     };
     match self.fit(at, exact)? {
       Fit::Fits => self.counting.push(rest),

@@ -378,9 +378,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     at: Location,
     door: Door,
   ) -> Result<Option<TyId>, Stop> {
-    if self.bare_aliases.is_none() {
-      self.bare_aliases = self.types.bare_aliases.take();
-    }
+    self.go_on_instantiating();
     let Some(bare) = self.bare_aliases.as_mut() else {
       return Ok(None);
     };
@@ -394,6 +392,13 @@ impl<'p> Coercion<'_, 'p, '_> {
       at,
       door,
     )
+  }
+
+  /// Takes what instantiation built types with from the type services, once, to go on with it.
+  pub(super) fn go_on_instantiating(&mut self) {
+    if self.bare_aliases.is_none() {
+      self.bare_aliases = self.types.bare_aliases.take();
+    }
   }
 
   /// Whether `member`, an object type, implements `interface`, both nullable: kept by the two, what
@@ -489,7 +494,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// What `path`, one of `tree`'s, names as a type, in silence.
-  fn type_in_silence(&self, path: RawPath, tree: RawTree) -> Resolved {
+  pub(super) fn type_in_silence(&self, path: RawPath, tree: RawTree) -> Resolved {
     self.resolved_in_silence(tree, path, spelled(&*self.builder, &self.raw, path, tree))
   }
 

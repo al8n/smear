@@ -910,7 +910,7 @@ fn constant_cycles_direct_mutual_and_through_default_fill() {
 
   // Gate S5 through a generic input object whose field type is rebuilt under the fill's arguments.
   let generic_fill_cycle = analyze_text(
-    "input Wrap<T> {\n  next: [T] = ROOTS\n}\n\
+    "input Wrap<T = Wrap<Wrap<i32>>> {\n  next: [T] = ROOTS\n}\n\
      const ROOTS: [Wrap<Wrap<i32>>] = [{}]\n",
   );
   assert_eq!(codes(&generic_fill_cycle), [CONST_CYCLE]);
@@ -932,8 +932,8 @@ fn constants_in_generic_and_derived_instantiations() {
   let text = "const KB: u32 = 1024\n\
               enum Color { RED }\n\
               const RED: Color = Color::RED\n\
-              input Box<T> { v: T = KB }\n\
-              input EnumBox<T> { v: T = RED }\n\
+              input Box<T = u32> { v: T = KB }\n\
+              input EnumBox<T = Color> { v: T = RED }\n\
               input Wrap<T> { b: Box<T> }\n\
               type Query {\n\
                 ok(b: Box<u32>): Int\n\
@@ -942,6 +942,7 @@ fn constants_in_generic_and_derived_instantiations() {
                 collide(e: EnumBox<Color>): Int\n\
               }\n";
   let analysis = analyze_text(text);
+  // `RED` is refused where `EnumBox` writes it, under its default type, and at no occurrence.
   assert_eq!(codes(&analysis), [DEFAULT, DEFAULT, DEFAULT]);
 }
 
@@ -1214,7 +1215,7 @@ fn oneof_refuses_null_constants_and_keeps_enum_collision_precedence() {
     "input Pick @oneOf { n: Int }\nconst NIL: Int = null\nconst BAD: Pick = { n: NIL }\ntype Query { ok: Int }\n",
     "input Pick @oneOf { n: Int }\nconst NIL: Int = null\nconst NIL2: Int = NIL\nconst BAD: Pick = { n: NIL2 }\ntype Query { ok: Int }\n",
     "input Pick @oneOf { n: Int }\nconst NIL: Int = null\ninput U { p: Pick = { n: NIL } }\ntype Query { ok: Int }\n",
-    "input Pick @oneOf { n: Int }\nconst NIL: Int = null\ninput G<T> { p: T = { n: NIL } }\ntype Query { ok(g: G<Pick>): Int }\n",
+    "input Pick @oneOf { n: Int }\nconst NIL: Int = null\ninput G<T = Pick> { p: T = { n: NIL } }\ntype Query { ok(g: G<Pick>): Int }\n",
   ] {
     let r = analyze_text(src);
     let found = codes(&r);
@@ -1389,7 +1390,7 @@ fn extern_collection_kept_literal_constant_copies_at_own_type_only() {
      input Box<T> {{ x: T }}\n\
      const BOX1: Box<IndexSet<i32>> = {{ x: A }}\n\
      const BOX2: Box<IndexSet<i32>!> = BOX1\n\
-     input G<T> {{ x: T = A }}\n\
+     input G<T = IndexSet<i32>> {{ x: T = A }}\n\
      type Query {{ ok(g: G<IndexSet<i32>>): Int }}\n"
   );
   let r = analyze_with_opts(&ok, &Limits::new(), &opts);
@@ -1454,7 +1455,9 @@ fn extern_collection_kept_literal_constant_copies_at_own_type_only() {
       COLLECTION,
     ),
     (
-      format!("{decls}input G<T> {{ x: T = A }}\ntype Query {{ ok(g: G<IndexSet<i64>>): Int }}\n"),
+      format!(
+        "{decls}input G<T = IndexSet<i32>> {{ x: T = A }}\ntype Query {{ ok(g: G<IndexSet<i64>>): Int }}\n"
+      ),
       DEFAULT,
     ),
   ] {
@@ -1978,7 +1981,7 @@ fn a_constants_root_has_the_type_of_its_place() {
 #[test]
 fn a_type_that_grows_stops_one_constant() {
   let found = analyze_text(
-    "input Nest<T> { v: T  n: Nest<[T]> = {} }\n\
+    "input Nest<T = i32> { v: T  n: Nest<[T]> = {} }\n\
      const A: Nest<i32> = {}\n\
      const K: Int = 1\n\
      input U { k: Int = K }\n\
@@ -2094,7 +2097,7 @@ fn a_stop_drops_nothing_that_was_done() {
       .map(|i: usize| format!("const K{i}: Trip = {{}}\n"))
       .collect();
     format!(
-      "input Nest<T> {{ v: T  n: Nest<[T]> = {{}} }}\n\
+      "input Nest<T = i32> {{ v: T  n: Nest<[T]> = {{}} }}\n\
        input Trip {{ n: Nest<i32> = {{}}  d: [[Trip]] = [R, {}] }}\n\
        const R: [Trip] = [{}]\n\
        {constants}type Query {{ ok: Int }}\n",

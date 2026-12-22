@@ -927,7 +927,6 @@ fn finish_with<'a>(
     &mut types,
     &mut builder,
     &mut reporter,
-    raw.leans,
   );
   // The model's built-ins answer nothing until it is finished: `core`'s declarations do.
   let meanings = Meanings::declared(&declarations, &builder);

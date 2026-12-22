@@ -473,7 +473,7 @@ impl Coercion<'_, '_, '_> {
     let limits = self.limits_said;
     #[cfg(debug_assertions)]
     let errors = self.reporter.errors();
-    let Some(value) = self.value(reading, Mode::Written(Site::Constant)) else {
+    let Some(value) = self.value(reading, Mode::Written(Site::Constant), false) else {
       return;
     };
     self.builder.set_constant_value(def, value);

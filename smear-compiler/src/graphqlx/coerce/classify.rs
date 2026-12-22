@@ -51,6 +51,9 @@ pub(super) struct At {
   /// Whether a union's choice asks, of the node or of one it holds, for a member that is only
   /// tried: a path is asked in silence, and nothing is said, kept or listed for it.
   pub(super) trial: bool,
+  /// Whether a type that names a type parameter is read by its shape: for a default made of empty
+  /// lists, sets and maps alone, where it is written. Any other is kept as written there.
+  pub(super) opens: bool,
 }
 
 /// What a value may not be where it stands, whatever its type.
@@ -313,7 +316,7 @@ impl Coercion<'_, '_, '_> {
       return Ok(Class::Unfit(why));
     }
     // A custom scalar keeps a literal as it is written, and a block is no literal.
-    if self.raw.is_block(node) && self.is_kept_scalar_ty(ty)? {
+    if self.raw.is_block(node) && self.is_kept_scalar_ty(ty) {
       return Ok(Class::Unfit(Why::BlockForKept));
     }
     let mut kind = self.kind(node);
@@ -371,7 +374,7 @@ impl Coercion<'_, '_, '_> {
         return self.at_union(at, kind, ty, tree);
       }
     }
-    Ok(match self.class_of(kind, ty, tree.leans)? {
+    Ok(match self.class_of(kind, ty, tree.leans, at.opens)? {
       // What is read in one go is read where each head in it is known: at each instantiation.
       Class::Leaf(Base::Bytes) if self.is_open_under(node, read) => Class::NoValue,
       Class::Leaf(base)
@@ -858,8 +861,14 @@ impl Coercion<'_, '_, '_> {
 
   /// What `kind`, of a tree that leans on types' defaults when `leans`, is made against `ty`, no
   /// union, told by the three and, for a type that names type parameters, by the walk's definition:
-  /// no literal is read.
-  fn class_of(&mut self, kind: RawKind, ty: Option<TyId>, leans: bool) -> Result<Class, Stop> {
+  /// no literal is read. When `opens`, such a type is read by its shape, as any other is.
+  fn class_of(
+    &mut self,
+    kind: RawKind,
+    ty: Option<TyId>,
+    leans: bool,
+    opens: bool,
+  ) -> Result<Class, Stop> {
     // Asked before the type, so that no type that keeps a literal as written keeps the text of a
     // value lowering refused whole. A refused node nested in a list a custom scalar keeps whole is
     // never asked about: the list's text is kept with it, a suffixed integer of an unavailable
@@ -871,7 +880,7 @@ impl Coercion<'_, '_, '_> {
     let Some(ty) = ty else {
       return Ok(Class::NoValue);
     };
-    if !self.builder.ty_closed(ty) {
+    if !opens && !self.builder.ty_closed(ty) {
       // Only an instantiation can judge a value of a type that names type parameters, but a whole
       // `null` fits none where every one of them makes the type non-null, as `never_null` says:
       // written or copied, it is one unresolved row, refused where it is written.
@@ -925,17 +934,17 @@ impl Coercion<'_, '_, '_> {
     Ok(class)
   }
 
-  /// Whether `ty` is a closed custom scalar (not a collection, primitive, `string`, `id`, `bytes`,
-  /// `NonZero`, or `TypeRef`) that keeps literals as written and takes no `const { … }` block.
-  fn is_kept_scalar_ty(&mut self, ty: Option<TyId>) -> Result<bool, Stop> {
+  /// Whether `ty` is a custom scalar (not a collection, primitive, `string`, `id`, `bytes`,
+  /// `NonZero`, or `TypeRef`) that keeps literals as written and takes no `const { … }` block,
+  /// whatever its type arguments are.
+  pub(super) fn is_kept_scalar_ty(&self, ty: Option<TyId>) -> bool {
     let Some(ty) = ty else {
-      return Ok(false);
+      return false;
     };
-    // A union keeps no literal, so nothing is asked of one.
-    if !self.builder.ty_closed(ty) || self.is_union(ty) {
-      return Ok(false);
-    }
-    Ok(matches!(self.named_base(ty, false)?, Some(Base::Kept)))
+    matches!(
+      self.builder.ty_shape(ty),
+      Some(Shape::Named(def)) if matches!(self.plain_base(def, ty, false), Some(Base::Kept))
+    )
   }
 
   /// Whether `ty` is a closed type whose innermost non-list type can take a value, in a tree that
