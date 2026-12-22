@@ -2986,6 +2986,42 @@ fn a_limit_on_a_lone_value_decides_nothing_else() {
 }
 
 #[test]
+fn a_custom_scalar_keeps_the_object_without_its_type() {
+  let analysis = analyze_text(
+    "scalar Json\ninput P {\n  j: Json = Json { a: 1 }\n  k: Json = Json({ a: 1 })\n  \
+     l: Json = Json # { a comment\n    { a: 1 }\n}\ntype Query { f(p: P = {}): Int }\n",
+  );
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let model = analysis.model();
+  let text = |value: ValueId| match model.value(value).kind() {
+    ValueKind::Literal(literal) => literal.text().to_string(),
+    other => panic!("no literal: {other:?}"),
+  };
+  let def = model
+    .lookup(Namespace::Type, "^::app::P")
+    .expect("the input object `P`");
+  for field in model.def(def).members() {
+    let value = model.member(field).default().expect("a default");
+    assert_eq!(text(value), "{ a: 1 }");
+    assert!(model.value(value).typed().is_some());
+  }
+  let argument = model
+    .member(field_of(model, "Query", "f"))
+    .arguments()
+    .into_iter()
+    .next()
+    .expect("the argument `p`");
+  let filled = model.member(argument).default().expect("its default");
+  let ValueKind::Object(entries) = model.value(filled).kind() else {
+    panic!("no object");
+  };
+  assert_eq!(entries.len(), 3);
+  for entry in entries {
+    assert_eq!(text(entry.value()), "{ a: 1 }");
+  }
+}
+
+#[test]
 fn a_list_around_a_lone_value_has_no_head() {
   for (ty, lists) in [("[u8]", 1), ("[[u8]]", 2)] {
     let text =

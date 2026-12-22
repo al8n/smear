@@ -23,6 +23,7 @@ const SOURCES: &[(&str, &str, &[&str])] = &[
       "byte_within",
       "kind",
       "literal_row",
+      "kept_row",
       "path",
       "cooked",
       "digits",

@@ -741,6 +741,7 @@ pub(crate) fn coerce(
     levels: BTreeMap::new(),
     chain: Vec::new(),
     enum_aliases: BTreeMap::new(),
+    typed_literals: BTreeMap::new(),
     bare_aliases: None,
     constants: None,
     own_types: BTreeMap::new(),
@@ -2323,6 +2324,8 @@ struct Coercion<'c, 'p, 'x> {
   checked: BTreeMap<TyId, Checked>,
   /// Cached expanded enum-alias prefix verdict per written `RawPath` row.
   enum_aliases: BTreeMap<u32, EnumAlias>,
+  /// The literal row of each typed object a custom scalar keeps, by its row of the typed objects.
+  typed_literals: BTreeMap<u32, u32>,
   /// Lazily initialized bare-alias expander for generic aliases used as qualified enum prefixes.
   bare_aliases: Option<crate::graphqlx::instantiate::BareAliases>,
   /// The nullable form of each closed instantiation of a generic definition that a type occurrence
@@ -6819,7 +6822,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           });
         }
         let scalar = match keep {
-          Keep::Rows => self.literal_row(node, tree).map(Scalar::Literal),
+          Keep::Rows => self.kept_row(node, tree).map(Scalar::Literal),
           Keep::Nothing => None,
         };
         Ok(Read {
@@ -7515,17 +7518,22 @@ impl<'p> Coercion<'_, 'p, '_> {
     if let Some(text) = self.read(slot).text {
       return text;
     }
-    let spelled = self.spelling(tree);
-    let (start, end) = self
+    let span = self
       .raw
       .nodes
       .get(node as usize)
-      .map_or((0, 0), |raw: &RawNode| (raw.span.start(), raw.span.end()));
-    let from = self.spelled_at(spelled, start);
-    let to = self.spelled_at(spelled, end);
-    let text = spelled.text.within(from, to.saturating_sub(from));
+      .map_or(SimpleSpan::new(0, 0), |raw: &RawNode| raw.span);
+    let text = self.text_at(span, tree);
     self.update(slot, |kept: &mut Kept| kept.text = Some(text));
     text
+  }
+
+  /// What is written at `span`, inside `tree`'s root: a run of the tree's spelling.
+  fn text_at(&mut self, span: SimpleSpan, tree: RawTree) -> Text {
+    let spelled = self.spelling(tree);
+    let from = self.spelled_at(spelled, span.start());
+    let to = self.spelled_at(spelled, span.end());
+    spelled.text.within(from, to.saturating_sub(from))
   }
 
   /// The one copy of `tree`'s spelling, the text of its root's span, made in the model's text arena
@@ -7612,6 +7620,22 @@ impl<'p> Coercion<'_, 'p, '_> {
     let text = self.text(node, tree);
     let row = self.builder.push_literal(kind, text);
     self.update(slot, |kept: &mut Kept| kept.literal = Some(row));
+    Some(row)
+  }
+
+  /// The row of `node`, one of `tree`'s, as a custom scalar keeps it. A typed object is kept as the
+  /// object alone, its type being the scalar's, as the value inside `T(…)` is.
+  fn kept_row(&mut self, node: u32, tree: RawTree) -> Option<u32> {
+    let RawKind::TypedObject(typed) = self.kind(node) else {
+      return self.literal_row(node, tree);
+    };
+    if let Some(&row) = self.typed_literals.get(&typed) {
+      return Some(row);
+    }
+    let object = self.raw.typed_objects.get(typed as usize)?.object;
+    let text = self.text_at(object, tree);
+    let row = self.builder.push_literal(LiteralKind::Object, text);
+    self.typed_literals.insert(typed, row);
     Some(row)
   }
 
