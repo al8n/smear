@@ -14,6 +14,7 @@ use smear_compiler::graphqlx::{
   Collection, DefId, Diagnostic, LiteralKind, MemberId, Model, ObjectEntry, TyId, TyKind, ValueId,
   ValueKind,
 };
+use smear_lexer::decode_string_value_to_string;
 use syn::{
   AngleBracketedGenericArguments, Attribute, Block, Expr, ExprArray, ExprBlock, ExprCall,
   ExprMacro, ExprMethodCall, ExprPath, ExprTuple, GenericArgument, Ident, LitByteStr, Local,
@@ -24,7 +25,7 @@ use tokora::diagnostic::Location;
 use vitrina_codegen::Family;
 
 use crate::{
-  DiagnosticKind, GenCx, Place, RustType, Shape,
+  DiagnosticKind, GenCx, Place, RustType, Shape, TypeInfo,
   kinds::ctor::Start,
   names::methods,
   rust_type::{Leaf, Lower, MapKind, SetKind},
@@ -33,6 +34,7 @@ use crate::{
     compact,
     route::{Route, RoutedPrim},
     size,
+    views::record,
   },
 };
 
@@ -833,14 +835,16 @@ fn dispatch_lower(
       });
       Ok(())
     }
-    Lower::Leaf(leaf) => dispatch_leaf(cx, value_id, leaf, work, results, calls),
+    Lower::Leaf(leaf) => dispatch_leaf(cx, value_id, &recipe, leaf, work, results, calls),
   }
 }
 
-/// Dispatches one leaf lowering recipe onto `work` or pushes an immediate result onto `results`.
+/// Dispatches one leaf lowering recipe, `recipe`, whose leaf is `leaf`, onto `work` or pushes an
+/// immediate result onto `results`.
 fn dispatch_leaf(
   cx: &GenCx<'_, '_>,
   value_id: ValueId,
+  recipe: &Lower,
   leaf: &Leaf,
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
@@ -975,28 +979,38 @@ fn dispatch_leaf(
       collection,
       args,
       ..
-    } => match (collection, args.as_slice()) {
-      (Some(Collection::Map), [key_lower, val_lower]) => dispatch_map(
-        cx,
-        value_id,
-        route.map_kind(),
-        route.path().cloned(),
-        Rc::clone(key_lower),
-        Rc::clone(val_lower),
-        work,
-        results,
-      ),
-      (Some(Collection::Set), [member]) => dispatch_set(
-        cx,
-        value_id,
-        route.set_kind(),
-        route.path().cloned(),
-        Rc::clone(member),
-        work,
-        results,
-      ),
-      _ => Err(unlowered_value(model, value_id)),
-    },
+    } => {
+      // A literal kept as written is one text, which only a constructor reads.
+      let kept = matches!(value.kind(), ValueKind::Literal(_));
+      match (collection, args.as_slice()) {
+        (Some(Collection::Map), [key_lower, val_lower]) if !kept => dispatch_map(
+          cx,
+          value_id,
+          route.map_kind(),
+          route.path().cloned(),
+          Rc::clone(key_lower),
+          Rc::clone(val_lower),
+          work,
+          results,
+        ),
+        (Some(Collection::Set), [member]) if !kept => dispatch_set(
+          cx,
+          value_id,
+          route.set_kind(),
+          route.path().cloned(),
+          Rc::clone(member),
+          work,
+          results,
+        ),
+        _ => {
+          let info = record(&cx.render(), cx.tables().facts(), recipe);
+          results.push(
+            constructed(model, value_id, info).ok_or_else(|| unlowered_value(model, value_id))?,
+          );
+          Ok(())
+        }
+      }
+    }
     Leaf::Generated { def, args } => {
       dispatch_generated(cx, value_id, *def, args, work, results, calls)
     }
@@ -1347,8 +1361,11 @@ fn lower_routed(
   let value = model.value(value_id);
   let at = value.location();
 
-  // PG8: primitive leaves run their range / finiteness check even when reached via a route.
-  if let Some(prim) = route.primitive() {
+  // PG8: primitive leaves run their range / finiteness check even when reached via a route. A
+  // literal kept as written was never coerced to the primitive: only a constructor reads it.
+  if let Some(prim) = route.primitive()
+    && !matches!(value.kind(), ValueKind::Literal(_))
+  {
     return match (prim, value.kind()) {
       (RoutedPrim::Bool, ValueKind::Bool(flag)) => {
         Ok(ValueResult::new(parse_quote!(#flag), true, 1))
@@ -1370,33 +1387,61 @@ fn lower_routed(
     };
   }
 
-  // Recorded literal constructor (design §8.2: e.g. `String::from` for `@repr(for: string, …)`).
-  if let Some(info) = route.info(cx.tables().facts())
-    && let Some(ctor_path) = info.literal()
-    && let Some(text) = routed_literal_text(model, value.kind())
-  {
-    let expr = if info.is_literal_const() {
-      parse_quote!(const { #ctor_path(#text) })
-    } else {
-      parse_quote!(#ctor_path(#text))
-    };
-    return Ok(ValueResult::new(expr, info.is_literal_const(), 1));
-  }
-
-  Err(unlowered_value(model, value_id))
+  constructed(model, value_id, route.info(cx.tables().facts()))
+    .ok_or_else(|| unlowered_value(model, value_id))
 }
 
-/// Extracts the single text passed to a routed type's literal constructor (design §8.2, T11).
-///
-/// Custom scalar `ValueKind::Literal` values wait for Part 2 (`smear-lexer` string decoding).
-fn routed_literal_text(model: &Model, kind: ValueKind<'_>) -> Option<String> {
-  match kind {
+/// The call of the literal constructor that `info` records, with the one text of the value: `None`
+/// when no constructor is recorded, or the value has no one text.
+fn constructed(model: &Model, value_id: ValueId, info: Option<&TypeInfo>) -> Option<ValueResult> {
+  let info = info?;
+  let constructor = info.literal()?;
+  let text = literal_text(model, value_id)?;
+  let constant = info.is_literal_const();
+  let expr = if constant {
+    parse_quote!(const { #constructor(#text) })
+  } else {
+    parse_quote!(#constructor(#text))
+  };
+  Some(ValueResult::new(expr, constant, 1))
+}
+
+/// The one text a literal constructor is given for the value: a string's own text, decoded, and any
+/// other scalar, list or object as it is written. `null` has none, since it is the `Option`'s.
+fn literal_text(model: &Model, value_id: ValueId) -> Option<String> {
+  let value = model.value(value_id);
+  match value.kind() {
     ValueKind::String(text) => Some(text.to_owned()),
     ValueKind::Bool(flag) => Some(if flag { "true" } else { "false" }.to_owned()),
     ValueKind::Char(ch) => Some(ch.to_string()),
-    ValueKind::Int(int) => Some(int.text().to_owned()),
+    ValueKind::Int(int) => {
+      // smear reads `0x10` and `"16"` as one `id`, which its digits spell.
+      let id = matches!(
+        model.ty(value.ty()).kind(),
+        TyKind::Named(named) if named.def() == model.builtins().id()
+      );
+      let digits = id.then(|| int.to_i128()).flatten();
+      Some(digits.map_or_else(|| int.text().to_owned(), |number| number.to_string()))
+    }
     ValueKind::Float(float) => Some(float.text().to_owned()),
     ValueKind::Enum(enum_ref) => Some(model.member(enum_ref.value()).name().to_owned()),
+    ValueKind::Literal(literal) => match literal.kind() {
+      LiteralKind::String => {
+        let mut text = String::new();
+        decode_string_value_to_string(literal.text().as_bytes(), &mut text).ok()?;
+        Some(text)
+      }
+      LiteralKind::Boolean
+      | LiteralKind::Char
+      | LiteralKind::Int
+      | LiteralKind::Float
+      | LiteralKind::Enum
+      | LiteralKind::List
+      | LiteralKind::Set
+      | LiteralKind::Map
+      | LiteralKind::Object => Some(literal.text().to_owned()),
+      _ => None,
+    },
     _ => None,
   }
 }
@@ -1620,8 +1665,8 @@ fn unlowered_value(model: &Model, value_id: ValueId) -> Refused {
     ),
     ValueKind::Literal(_) => (
       "this literal has no Rust expression in this release",
-      "record a literal constructor with `@rust(literal: \"…\")` beside the scalar's `@extern` \
-       (Part 2), or supply the field's default with `@rust(default: \"…\")`",
+      "record a literal constructor with `@rust(literal: \"…\")` beside the scalar's `@extern`, or \
+       supply the field's default with `@rust(default: \"…\")`",
     ),
     _ => (
       "this value has no Rust expression at its Rust type",

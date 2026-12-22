@@ -11,6 +11,8 @@ publish = false
 
 [dependencies]
 smear-compiler = { workspace = true, features = ["std", "graphqlx"] }
+# The decoder of a string literal that smear keeps as written.
+smear-lexer = { workspace = true, features = ["std"] }
 tokora = { workspace = true }
 vitrina-codegen = "0.1"
 syn = { version = "3", features = ["full", "extra-traits", "visit", "visit-mut"] }

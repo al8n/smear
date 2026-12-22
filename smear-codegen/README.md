@@ -28,6 +28,32 @@ A run takes a plan, which skips definitions, leaves fields out, and holds a defi
 Rust type. A package whose Rust items another crate holds is stated in the options, and its items are
 then named at their path and not written.
 
+## What a schema says about a Rust type
+
+`@rust` on a scalar says what the generator should know about the Rust type its `@extern` names:
+
+```graphqlx
+scalar Url @extern(lang: "rust", type: "url::Url")
+           @rust(view: "&str", via: "url::Url::as_str", literal: "crate::url")
+```
+
+- `view` and `via` are the type a field's getter answers and the function that makes it from the
+  field, a `const fn` with `viaConst: true`. A generic scalar takes none.
+- `copy: true` is a type that is `Copy`, and is read by value.
+- `literal` is the type's constructor, a `fn(&str) -> T`, a `const fn` with `literalConst: true`. A
+  default written as a literal of the scalar is a call of it. It returns the value or panics:
+  without `literalConst` it panics when `new` runs. It is given one text, so `"1"` and `1` reach it
+  alike: a string's own value, and anything else as it is written.
+- `collection: true` is a `@map` or `@set` scalar whose Rust type implements vitrina's `Mapping` or
+  `Set`.
+
+A fact belongs to the Rust type, not to the scalar: it holds at every position that has the type,
+and two scalars that say different things of one type are an error. Give each scalar a Rust type of
+its own, a newtype, where they differ.
+
+`CodegenOptions::with_type_facts` says the same from Rust, and two things no directive states: that
+a type is `Default`, and an attribute for each field of it.
+
 ## Absent, null and a value
 
 A nullable input field is an `Option`, which holds an absent field and a written null alike. With

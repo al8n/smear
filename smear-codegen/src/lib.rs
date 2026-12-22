@@ -79,6 +79,19 @@
 //!   includes the tree (or in the crate that defines the type):
 //!   `impl vitrina::Nullness<schema::Scope> for MyType { type NonNull = Self; }`.
 //!
+//! # What a schema says about a Rust type
+//!
+//! `@rust` on a scalar with an `@extern` says how its Rust type views (`view` and `via`, or
+//! `copy`), how a literal builds it (`literal`, a `fn(&str) -> T` that returns the value or panics,
+//! and `literalConst` for a `const fn`; without it the constructor panics when `new` runs), and
+//! whether it is a collection (`collection`). A literal's constructor is given one text, so `"1"`
+//! and `1` reach it alike. [`TypeFacts`] says the same from Rust, and that a type is `Default`, and
+//! an attribute for each field of it.
+//!
+//! A fact belongs to the Rust type and holds at every position that has it, so two that differ for
+//! one type are `smear::codegen::fact-conflict`: give each scalar a Rust type of its own, a
+//! newtype, where they differ.
+//!
 //! # Absent, null and a value
 //!
 //! A nullable input field is an `Option`, which holds an absent field and a written null alike. With
