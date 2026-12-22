@@ -1,4 +1,5 @@
-//! The `smear-codegen` command: what a manifest names, written or checked. See the crate's README.
+//! The `smear-codegen` command: what a manifest names, written or checked, and rustc's errors in
+//! what was written, explained by the schema. See the crate's README.
 //!
 //! It runs the base generator of [`smear_codegen`], through [`smear_codegen::build`] as a build
 //! script does, and so writes what one with the same options writes.
@@ -17,7 +18,11 @@ use smear_codegen::{
 
 use self::manifest::Manifest;
 
+pub use explain::explain;
+
+mod explain;
 mod manifest;
+pub mod table;
 
 /// The name of the manifest the command reads when it is given none.
 pub const MANIFEST: &str = "smear-codegen.toml";

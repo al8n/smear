@@ -16,6 +16,28 @@ Give the schemas and the generated files `text eol=lf` in `.gitattributes`. A sc
 kept as the schema writes it, a block string's line ends with it, and the span table's bytes are of
 the file as it was written.
 
+## An error in generated code
+
+rustc's messages point into the generated file. `explain` reads cargo's JSON messages and adds, to
+each message about a generated file that has its `<file>.spans.json` beside it, the line of the
+schema it comes from:
+
+```sh
+cargo check --message-format=json | smear-codegen explain
+```
+
+```text
+error[E0277]: `Instant` doesn't implement `Debug`
+  --> /…/out/schema.rs:812:5
+  = schema: schema.graphqlx:41:3, the field `started` of `Session`
+```
+
+Every other message is printed as rustc wrote it, on stderr; a line that is no JSON object goes to
+stdout. `--messages <path>` reads a file in place of stdin, and `--root <path>`, by default the
+working directory, is where a relative file name is looked for. The exit code is 1 when the build
+failed or a message is an error's, 2 when the messages could not be read, and 0 otherwise. A table
+that is not of the file beside it is not believed.
+
 ## The manifest
 
 `smear-codegen.toml` in the working directory, or the file `--manifest` names. Every path in it is
