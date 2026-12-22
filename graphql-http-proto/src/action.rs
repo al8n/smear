@@ -250,18 +250,28 @@ pub enum UploadContentType {
 ///
 /// Fields are public and the struct is intentionally exhaustive because applications build it
 /// directly.
+///
+/// One that cannot be stated is answered `500 Internal Server Error` and released, and
+/// [`Event::DownloadRefused`](crate::Event::DownloadRefused) says what is wrong with it.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Representation {
-  /// `Content-Type` field value; refused with `500 Internal Server Error` at use if invalid.
+  /// The `Content-Type`, which is a field value and not empty.
   pub content_type: Box<[u8]>,
-  /// Optional `ETag` entity-tag as written (`"x"` or `W/"x"`); parsed at use and refused with
-  /// `500 Internal Server Error` if invalid.
+  /// The `ETag` as written: `"x"`, or `W/"x"` for a weak one.
+  ///
+  /// A client resumes an interrupted download only with a strong one. The time alone does not do,
+  /// since a file can change twice in one second.
   pub etag: Option<Box<[u8]>>,
-  /// Optional `Last-Modified` timestamp as Unix seconds; omitted if `HttpDate` refuses it.
+  /// The `Last-Modified`, in seconds since the Unix epoch. One that has not come yet is stated as
+  /// now, and one that no HTTP date can say is left out.
   pub last_modified_unix: Option<i64>,
-  /// Additional response headers; any framing field triggers `500 Internal Server Error` with
-  /// [`Action::CloseDownload`].
+  /// Other fields of the response, each a token and a field value.
+  ///
+  /// None may have a name that the machine writes itself: the framing, `Connection` and its kin,
+  /// `Date`, `Content-Type`, `ETag`, `Last-Modified`, `Content-Range`, `Accept-Ranges`, and all
+  /// that begin with `Access-Control-`. `Host` and `Expect`, which only a request has, are refused
+  /// too. A `Vary` is joined to the machine's own.
   pub extra_headers: Vec<(Box<str>, Box<[u8]>)>,
   /// Whether the payload is pulled through [`Action::ReadDownload`] or spliced by the driver.
   pub body: Body,
