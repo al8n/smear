@@ -64,7 +64,8 @@ pub(crate) struct Outline {
 
 impl Outline {
   /// Settles what `options`, `plugins` and `plan` say over `program`, each definition's disposition
-  /// with none of them, and reports what they may not say. The plan was made from the model `cx` reads.
+  /// with none of them, and reports what they may not say. The plan was made from the model `cx`
+  /// reads.
   pub(crate) fn settle(
     cx: &mut Cx<'_>,
     mut program: Vec<Disposition>,
