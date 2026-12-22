@@ -1,7 +1,10 @@
 //! `CodegenOptions`: every switch of a generation run, held as plain values and text, so that
 //! options cross threads.
 
-use std::sync::Arc;
+use std::{
+  collections::BTreeMap,
+  sync::{Arc, Mutex, PoisonError},
+};
 
 use quote::ToTokens;
 use smear_compiler::graphqlx::Tier;
@@ -21,6 +24,8 @@ use crate::{
 ///
 /// Each value is held as text or as a plain value, and a getter hands out a parsed one, so the
 /// options are `Send` and `Sync`, which `syn`'s own types are not.
+///
+/// Options whose base names differ from those the analysis was built with read no `@rust`.
 #[derive(Clone, Debug)]
 pub struct CodegenOptions {
   base_form: BaseForm,
@@ -225,9 +230,9 @@ pub struct BaseNames {
   rust: String,
   default: String,
   default_literal: String,
-  /// The base's text under these names, rendered again by each setter that changes one it holds.
-  /// One allocation every clone shares: its address is the injection's identity, which a build
-  /// binds and `generate` finds again.
+  /// The base's text under these names, asked again by each setter that changes one it holds. One
+  /// allocation that all options of the same names share: its address is the injection's identity,
+  /// which a build binds and `generate` finds again.
   text: Arc<str>,
 }
 
@@ -241,7 +246,7 @@ impl BaseNames {
       rust: String::from("rust"),
       default: String::from("default"),
       default_literal: String::from("DefaultLiteral"),
-      text: Arc::from(DEFAULT_TEXT),
+      text: text_of("rust", "default", "DefaultLiteral"),
     }
   }
 
@@ -254,33 +259,17 @@ impl BaseNames {
   /// `default` is never renamed with `@default`. Each `with_*` that changes a name renders it
   /// again.
   ///
-  /// The text is one allocation, which every clone of these names shares, and which a setter given
-  /// the name it holds already keeps: a build injects it, and [`generate`](crate::generate) knows
+  /// The text is one allocation, which all options of the same three names share, however they were
+  /// made: a build injects it, and [`generate`](crate::generate) knows
   /// the base by that allocation, never by a file's path or its contents alone.
   #[inline]
   pub fn text(&self) -> &str {
     &self.text
   }
 
-  /// Renders the text again, once a name it holds has changed.
+  /// Asks for the text again, once a name it holds has changed.
   fn render(&mut self) {
-    let defaults = [
-      (&self.rust, "rust"),
-      (&self.default, "default"),
-      (&self.default_literal, "DefaultLiteral"),
-    ];
-    self.text = if defaults.iter().all(|(name, default)| name == default) {
-      Arc::from(DEFAULT_TEXT)
-    } else {
-      Arc::from(fill(
-        TEMPLATE,
-        &[
-          ("RUST", &self.rust),
-          ("DEFAULT", &self.default),
-          ("DEFAULT_LITERAL", &self.default_literal),
-        ],
-      ))
-    };
+    self.text = text_of(&self.rust, &self.default, &self.default_literal);
   }
 
   /// The name of the base's package, in the package form.
@@ -472,6 +461,30 @@ const DEFAULT_TEXT: &str = include_str!("base/codegen.graphqlx");
 /// The same text with the three names as placeholders: `$RUST$`, `$DEFAULT$` and
 /// `$DEFAULT_LITERAL$`.
 const TEMPLATE: &str = include_str!("base/template.graphqlx");
+
+/// The base's text under the names `rust`, `default` and `default_literal`: one allocation for each
+/// three names in the whole process, so that options made apart under the same names know one base.
+fn text_of(rust: &str, default: &str, default_literal: &str) -> Arc<str> {
+  static TEXTS: Mutex<BTreeMap<[String; 3], Arc<str>>> = Mutex::new(BTreeMap::new());
+
+  let names = [rust, default, default_literal].map(String::from);
+  // A text is whole before it is in the map, whatever panicked while the lock was held.
+  let mut texts = TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+  let text = texts.entry(names).or_insert_with(|| {
+    if [rust, default, default_literal] == ["rust", "default", "DefaultLiteral"] {
+      return Arc::from(DEFAULT_TEXT);
+    }
+    Arc::from(fill(
+      TEMPLATE,
+      &[
+        ("RUST", rust),
+        ("DEFAULT", default),
+        ("DEFAULT_LITERAL", default_literal),
+      ],
+    ))
+  });
+  Arc::clone(text)
+}
 
 /// `template`, with each `$NAME$` that `names` holds replaced by its value, in one pass, so that
 /// a value is never read as a placeholder.

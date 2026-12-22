@@ -9,7 +9,7 @@
 //! root package's file at [`BaseNames::file`](crate::BaseNames::file), wherever the layout places
 //! that file's module. The injection carries its identity: the texts the run is given bind that
 //! file to the very text the options hold, the one [`build::Schema`](crate::build::Schema) adds,
-//! one allocation that every clone of the options shares, compared by address. A file at that place
+//! one allocation that all options of the same names share, compared by address. A file at that place
 //! with a text of its own, however alike, is not the base, and a schema without the injection is
 //! read as one without the base.
 //!
@@ -75,7 +75,7 @@ impl Lookups {
 
 /// The base's file, when the build injected it, as the module's docs say: the source at the place
 /// `options` name whose text, as `texts` bind it, is the very allocation `options` hold, which
-/// every clone of them shares.
+/// all options of the same names share.
 pub(crate) fn injected(
   model: &Model,
   sources: &SourceMap,

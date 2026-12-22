@@ -66,7 +66,8 @@ use crate::{
 /// base's, which identifies the base the build injected. The base is the file at the place the
 /// generator's options name whose bound text is the very text those options hold, as
 /// [`build::Schema`](crate::build::Schema) adds it; a schema analyzed without that injection, a
-/// file of its own at that place included, is read as one without the base.
+/// file of its own at that place included, is read as one without the base. All options of the same
+/// names share one text, so two runs over one analysis may each have options of their own.
 ///
 /// # Stack
 ///

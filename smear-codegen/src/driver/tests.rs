@@ -8,7 +8,9 @@ use tokora::diagnostic::{Code, Diagnose, Location, Severity};
 use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, StructModel, StructShape};
 
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Item, Items, Output, Position, RustType,
+  Base, BaseNames, CodegenOptions, DiagnosticKind, GenCx, Generator, Item, Items, Output, Position,
+  RustType,
+  build::Schema,
   test_support::{Markers, analyze, analyze_with_base, begin, generate, generate_with, walk},
   walk::{Disposition, Kind},
 };
@@ -1033,5 +1035,30 @@ fn an_identifier_in_nfc_is_published() {
       "{:#?}",
       output.diagnostics()
     );
+  }
+}
+
+#[test]
+fn runs_whose_options_were_made_apart_read_one_base() {
+  for names in [BaseNames::new as fn() -> BaseNames, || {
+    BaseNames::new().with_rust("native")
+  }] {
+    let options = || waive_query_root().with_base_names(names());
+    let text = format!(
+      "use ^::codegen::{0}\ninput UserPatch {{ bio: String @{0}(name: \"about\") }}\n",
+      names().rust()
+    );
+    let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+      .with_files([SourceFile::new("schema.graphqlx", text.as_str())]);
+    let generator = Base::new(options());
+    let schema = Schema::new(&generator, &root, &[]);
+    let analysis = schema.analyze(&Limits::new(), &Options::new());
+    let own = schema.generate(&analysis);
+    let apart = crate::generate(&Base::new(options()), &analysis, &schema.bind(&analysis));
+    assert_eq!(own, apart);
+    let file = apart
+      .file()
+      .unwrap_or_else(|| panic!("no file: {:#?}", apart.diagnostics()));
+    assert!(file.contains("about: "), "{file}");
   }
 }
