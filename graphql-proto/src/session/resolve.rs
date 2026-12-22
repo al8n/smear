@@ -345,28 +345,60 @@ impl<S, Sp: Space, C> fmt::Debug for Next<'_, S, Sp, C> {
 
 /// The draft §7.1.3 error result carried by [`Output::Failed`] when a subscription source fails to
 /// open or terminates with an error.
-pub struct Failed<'o, V> {
-  errors: &'o RequestErrorResult<V>,
+pub struct Failed<'o, Sp: Space> {
+  errors: &'o RequestErrorResult<Sp::Value>,
+  source_opened: bool,
+  space: &'o Sp,
 }
 
-impl<'o, V> Failed<'o, V> {
+impl<'o, Sp: Space> Failed<'o, Sp> {
   #[inline]
-  pub(crate) const fn new(errors: &'o RequestErrorResult<V>) -> Self {
-    Self { errors }
+  pub(crate) const fn new(
+    errors: &'o RequestErrorResult<Sp::Value>,
+    source_opened: bool,
+    space: &'o Sp,
+  ) -> Self {
+    Self {
+      errors,
+      source_opened,
+      space,
+    }
   }
 
   /// Returns the request-error result describing the source failure.
   #[inline]
-  pub const fn errors(&self) -> &'o RequestErrorResult<V> {
+  pub const fn errors(&self) -> &'o RequestErrorResult<Sp::Value> {
     self.errors
+  }
+
+  /// Returns whether the source had opened before it failed.
+  ///
+  /// `false` when draft §6.2.3.1 created no source stream: its arguments or its selection were
+  /// refused, or [`Resolve::source`] or
+  /// [`Session::handle_source_opened`](super::Session::handle_source_opened) reported an error.
+  /// `true` when an open stream ended with [`SourceEnd::Error`], whether or not it had emitted an
+  /// event. The two have different answers on some transports: over `graphql-transport-ws`, a
+  /// source that never opened is answered with `next` and `complete`, and one that failed
+  /// afterwards with `error`.
+  #[inline]
+  pub const fn source_opened(&self) -> bool {
+    self.source_opened
+  }
+
+  /// Returns a shared reference to the operation's application [`Space`] for serialising leaf
+  /// values inside per-error `extensions`.
+  #[inline]
+  pub const fn space(&self) -> &'o Sp {
+    self.space
   }
 }
 
-impl<V> fmt::Debug for Failed<'_, V> {
+impl<Sp: Space> fmt::Debug for Failed<'_, Sp> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Failed")
       .field("errors", &self.errors)
-      .finish()
+      .field("source_opened", &self.source_opened)
+      .finish_non_exhaustive()
   }
 }
 
@@ -382,8 +414,9 @@ pub enum Output<'o, S, Sp: Space, C> {
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
   Complete,
-  /// Failure of a subscription source (either at open or while streaming).
-  Failed(Failed<'o, Sp::Value>),
+  /// Failure of a subscription source, either at open or while streaming;
+  /// [`Failed::source_opened`] says which.
+  Failed(Failed<'o, Sp>),
 }
 
 impl<S, Sp: Space, C> fmt::Debug for Output<'_, S, Sp, C> {

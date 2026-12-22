@@ -22,6 +22,7 @@ use smear_parser::graphql::ast::{OperationDefinition, OperationType};
 
 use crate::{
   Executor, Extensions, Limits, Owned, ReqId, RequestError, RequestErrorResult, ResponseStream,
+  StartError,
   coerce::{Input, coerce_variable_values},
   cost, operation,
 };
@@ -117,10 +118,14 @@ enum OpState<V> {
   /// An open subscription (`ResponseStream::Streaming`).
   Streaming {
     pending_end: Option<PendingSourceEnd<V>>,
+    demand_queued: bool,
   },
-  /// A subscription whose source failed to open or ended with an error, waiting for
-  /// [`Session::poll_output`] to offer [`Output::Failed`].
-  PendingFailed(Box<RequestErrorResult<V>>),
+  /// A subscription whose source failed to create, failed to open, or ended with an error,
+  /// waiting for [`Session::poll_output`] to offer [`Output::Failed`].
+  PendingFailed {
+    errors: Box<RequestErrorResult<V>>,
+    source_opened: bool,
+  },
 }
 
 /// One open operation stored beside its slot in [`Session`].
@@ -133,6 +138,9 @@ where
   context: C,
   kind: OperationKind,
   state: OpState<Sp::Value>,
+  /// Undelivered [`SessionAction::Abandon`] entries currently queued in `Session::actions` for
+  /// this operation.
+  queued_abandoned: u32,
 }
 
 /// Per-slot state kept in lockstep with [`slots::Slots`], indexed by [`OpId::index`].
@@ -239,9 +247,58 @@ where
   }
 
   /// Pops the next queued [`SessionAction`], if any.
-  #[inline]
+  ///
+  /// Any [`SessionAction::SourceDemand`] whose operation has since been cancelled, ended, or
+  /// already accepted a source event is skipped while preserving the FIFO order of
+  /// [`SessionAction::Abandon`] and [`SessionAction::Ended`].
   pub fn poll_action(&mut self) -> Option<SessionAction> {
-    self.actions.pop_front()
+    while let Some(action) = self.actions.pop_front() {
+      match action {
+        SessionAction::SourceDemand(op) => {
+          if self.slots.get(op).is_none() {
+            continue;
+          }
+          let SlotState::Open(active) = &mut self.ops[op.index() as usize] else {
+            continue;
+          };
+          let OpState::Streaming {
+            pending_end: None,
+            demand_queued,
+          } = &mut active.state
+          else {
+            continue;
+          };
+          if !*demand_queued {
+            continue;
+          }
+          *demand_queued = false;
+          return Some(SessionAction::SourceDemand(op));
+        }
+        SessionAction::Abandon(token) => {
+          let op = token.op();
+          if self.slots.get(op).is_some()
+            && let SlotState::Open(active) = &mut self.ops[op.index() as usize]
+          {
+            debug_assert!(
+              active.queued_abandoned > 0,
+              "delivered Abandon for live op must match queued_abandoned"
+            );
+            active.queued_abandoned = active.queued_abandoned.saturating_sub(1);
+          }
+          return Some(SessionAction::Abandon(token));
+        }
+        SessionAction::Ended(op) => return Some(SessionAction::Ended(op)),
+      }
+    }
+    None
+  }
+
+  /// Removes any undelivered [`SessionAction::SourceDemand`] for `op` from the action queue,
+  /// leaving all [`SessionAction::Abandon`] and [`SessionAction::Ended`] entries in FIFO order.
+  fn cancel_queued_demand(&mut self, op: OpId) {
+    self
+      .actions
+      .retain(|action| *action != SessionAction::SourceDemand(op));
   }
 
   /// Returns whether [`poll_resolve`](Self::poll_resolve) currently has work to lend (either a
@@ -251,8 +308,10 @@ where
     self.ops.iter().any(|entry| match entry {
       SlotState::Open(active) => match active.state {
         OpState::AwaitingSourceOffer => true,
-        OpState::Executing | OpState::Streaming { .. } => active.executor.has_ready_resolve(),
-        OpState::AwaitingSourceOpen | OpState::Completing | OpState::PendingFailed(_) => false,
+        OpState::Executing | OpState::Streaming { .. } => {
+          active.executor.has_ready_resolve(active.queued_abandoned)
+        }
+        OpState::AwaitingSourceOpen | OpState::Completing | OpState::PendingFailed { .. } => false,
       },
       SlotState::Empty | SlotState::Reserved(_) => false,
     })
@@ -263,7 +322,7 @@ where
   pub fn has_ready_output(&self) -> bool {
     self.ops.iter().any(|entry| match entry {
       SlotState::Open(active) => match active.state {
-        OpState::Completing | OpState::PendingFailed(_) => true,
+        OpState::Completing | OpState::PendingFailed { .. } => true,
         OpState::Executing | OpState::Streaming { .. } => active.executor.has_ready_response(),
         OpState::AwaitingSourceOffer | OpState::AwaitingSourceOpen => false,
       },
@@ -287,14 +346,19 @@ where
   /// [`PreparedCost`](crate::cost::PreparedCost) is provided, and starts an [`Executor`] over the
   /// owned holder.
   ///
-  /// Returns the selected [`OperationKind`] on success. On any refusal, releases the reserved
-  /// slot and its key before returning (leaving already-open operations untouched if `op` was
-  /// already open).
+  /// Returns the selected [`OperationKind`] on success. When a validated subscription fails
+  /// draft §6.2.3.1 source creation inside [`Executor::start`] (source field argument coercion,
+  /// argument visit budget, or root selection refusal), the operation still opens directly into its
+  /// failed-output state so [`poll_output`](Self::poll_output) yields [`Output::Failed`] followed
+  /// by [`SessionAction::Ended`] without invoking [`Resolve::source`]. On any refusal but
+  /// [`OpenRefusal::NotReserved`], releases the reserved slot and its key before returning;
+  /// `NotReserved` leaves every operation untouched.
   ///
   /// # Errors
   ///
-  /// - [`OpenRefusal::Request`] on a `GetOperation` or [`Executor::start`] refusal, or when `op`
-  ///   is stale or already open.
+  /// - [`OpenRefusal::NotReserved`] when `op` is stale or already open, checked before anything of
+  ///   `request` is read.
+  /// - [`OpenRefusal::Request`] on a `GetOperation` or structural [`Executor::start`] refusal.
   /// - [`OpenRefusal::KindNotAllowed`] when the selected operation's kind is not permitted.
   /// - [`OpenRefusal::Variables`] on a draft §6.1 variable coercion failure.
   /// - [`OpenRefusal::Cost`] when [`cost::measure`] refuses the operation.
@@ -313,23 +377,13 @@ where
   ) -> Result<OperationKind, OpenRefusal<Sp::Value>> {
     let parts = request.into_parts();
 
-    // Validate brand immediately and ensure an already-open or stale op is rejected before any
-    // lookup, coercion, cost check, or slot mutation runs.
-    if self.slots.get(op).is_some() {
-      return Err(OpenRefusal::Request(request_error_from_message(
-        &parts.limits,
-        "operation is already open",
-        None,
-      )));
-    }
+    // Validate the brand immediately (`get` asserts it) and reject an already-open or stale op
+    // before any lookup, coercion, cost check, or slot mutation runs.
+    let is_open = self.slots.get(op).is_some();
     let idx = op.index() as usize;
     let is_reserved = matches!(self.ops.get(idx), Some(SlotState::Reserved(id)) if *id == op);
-    if !is_reserved {
-      return Err(OpenRefusal::Request(request_error_from_message(
-        &parts.limits,
-        "operation reservation is stale",
-        None,
-      )));
+    if is_open || !is_reserved {
+      return Err(OpenRefusal::NotReserved);
     }
 
     let (kind, space) = {
@@ -399,28 +453,50 @@ where
     // Step 5: Construct the owned executor and start the operation.
     let mut space = space;
     let mut executor = Executor::from_holder(parts.holder, parts.limits);
-    if let Err(err) = executor.start(&mut space, parts.operation_name, parts.root) {
-      self.release_reserved(op);
-      return Err(OpenRefusal::Request(RequestErrorResult::new(
-        &parts.limits,
-        err,
-      )));
-    }
+    let state = match executor.start(&mut space, parts.operation_name, parts.root) {
+      Ok(()) => {
+        executor.settle_ready();
+        if kind == OperationKind::Subscription {
+          OpState::AwaitingSourceOffer
+        } else {
+          OpState::Executing
+        }
+      }
+      Err(
+        err @ (StartError::SourceFieldArguments
+        | StartError::SourceFieldArgumentBudget(_)
+        | StartError::SourceSelectionRefused),
+      ) => {
+        debug_assert_eq!(
+          kind,
+          OperationKind::Subscription,
+          "source-creation StartError can only arise for subscriptions"
+        );
+        space.clear_variables();
+        OpState::PendingFailed {
+          errors: Box::new(RequestErrorResult::new(&parts.limits, err)),
+          source_opened: false,
+        }
+      }
+      Err(err) => {
+        self.release_reserved(op);
+        return Err(OpenRefusal::Request(RequestErrorResult::new(
+          &parts.limits,
+          err,
+        )));
+      }
+    };
 
     // Step 6: Transition the slot from reserved to open.
     let filled = self.slots.fill(op, ());
     debug_assert!(filled.is_ok(), "live reserved slot must fill");
-    let state = if kind == OperationKind::Subscription {
-      OpState::AwaitingSourceOffer
-    } else {
-      OpState::Executing
-    };
     self.ops[idx] = SlotState::Open(Box::new(ActiveOp {
       executor,
       space,
       context: parts.context,
       kind,
       state,
+      queued_abandoned: 0,
     }));
     Ok(kind)
   }
@@ -446,9 +522,19 @@ where
       Some(Some(())) => {
         if let SlotState::Open(mut active) =
           mem::replace(&mut self.ops[op.index() as usize], SlotState::Empty)
-          && active.kind == OperationKind::Subscription
         {
-          let _ = active.executor.unsubscribe();
+          if matches!(
+            active.state,
+            OpState::Streaming {
+              demand_queued: true,
+              ..
+            }
+          ) {
+            self.cancel_queued_demand(op);
+          }
+          if active.kind == OperationKind::Subscription {
+            let _ = active.executor.unsubscribe();
+          }
         }
         self.actions.push_back(SessionAction::Ended(op));
       }
@@ -519,6 +605,7 @@ where
       .executor
       .handle_resolved(&mut active.space, token.req(), value);
     self.drain_abandoned(op);
+    self.settle_ready(op);
   }
 
   /// Delivers a deferred field's error for `token`.
@@ -539,6 +626,7 @@ where
     };
     apply_field_error(&mut active.executor, token.req(), error);
     self.drain_abandoned(op);
+    self.settle_ready(op);
   }
 
   /// Reports the outcome of an asynchronous [`Resolve::source`] opening for `op`.
@@ -567,14 +655,21 @@ where
       Ok(()) => {
         let opened = active.executor.handle_source_stream();
         debug_assert!(opened, "Creating subscription must transition to Streaming");
-        active.state = OpState::Streaming { pending_end: None };
+        active.state = OpState::Streaming {
+          pending_end: None,
+          demand_queued: true,
+        };
         self.actions.push_back(SessionAction::SourceDemand(op));
       }
       Err(err) => {
         let (msg, ext) = err.into_parts();
         let error_result = request_error_from_message(active.executor.limits(), &msg, ext);
         let _ = active.executor.unsubscribe();
-        active.state = OpState::PendingFailed(Box::new(error_result));
+        active.space.clear_variables();
+        active.state = OpState::PendingFailed {
+          errors: Box::new(error_result),
+          source_opened: false,
+        };
       }
     }
   }
@@ -597,15 +692,23 @@ where
       return;
     };
     let active = active.as_mut();
-    let OpState::Streaming { pending_end } = &mut active.state else {
+    let OpState::Streaming {
+      pending_end,
+      demand_queued,
+    } = &mut active.state
+    else {
       return;
     };
     if pending_end.is_some() {
       return;
     }
-    let _ = active
+    let accepted = active
       .executor
       .handle_source_event(&mut active.space, value);
+    if accepted.is_ok() && mem::replace(demand_queued, false) {
+      self.cancel_queued_demand(op);
+    }
+    self.settle_ready(op);
   }
 
   /// Reports that an open subscription's source event stream ended normally or with an error.
@@ -626,20 +729,27 @@ where
       return;
     };
     let active = active.as_mut();
-    let OpState::Streaming { pending_end } = &mut active.state else {
+    let OpState::Streaming {
+      pending_end,
+      demand_queued,
+    } = &mut active.state
+    else {
       return;
     };
     if pending_end.is_some() {
       return;
     }
+    let had_queued_demand = *demand_queued;
     match end {
       SourceEnd::Complete => {
         if !active.executor.handle_source_complete() {
           return;
         }
+        *demand_queued = false;
         if active.executor.response_stream() == Some(ResponseStream::Streaming) {
           *pending_end = Some(PendingSourceEnd::Complete);
         } else {
+          active.space.clear_variables();
           active.state = OpState::Completing;
         }
       }
@@ -649,12 +759,20 @@ where
         if !active.executor.handle_source_error() {
           return;
         }
+        *demand_queued = false;
         if active.executor.response_stream() == Some(ResponseStream::Streaming) {
           *pending_end = Some(PendingSourceEnd::Failed(Box::new(error_result)));
         } else {
-          active.state = OpState::PendingFailed(Box::new(error_result));
+          active.space.clear_variables();
+          active.state = OpState::PendingFailed {
+            errors: Box::new(error_result),
+            source_opened: true,
+          };
         }
       }
+    }
+    if had_queued_demand {
+      self.cancel_queued_demand(op);
     }
   }
 
@@ -707,8 +825,20 @@ where
     };
     while let Some(req_id) = active.executor.poll_abandoned() {
       if let Some(token) = self.slots.token(op, req_id) {
+        active.queued_abandoned = active.queued_abandoned.saturating_add(1);
         self.actions.push_back(SessionAction::Abandon(token));
       }
+    }
+  }
+
+  /// Leaves `op`'s ready chain as [`has_ready_work`](Self::has_ready_work) and
+  /// [`has_ready_output`](Self::has_ready_output) read it, with nothing discarded at its head.
+  ///
+  /// Every call that can expand, answer or discard a position ends with this. The queries take
+  /// `&self`, so a discarded slot left at the head is one they could only step over each time.
+  fn settle_ready(&mut self, op: OpId) {
+    if let SlotState::Open(active) = &mut self.ops[op.index() as usize] {
+      active.executor.settle_ready();
     }
   }
 
@@ -751,22 +881,38 @@ where
             Resolution::Value(()) => {
               let opened = active.executor.handle_source_stream();
               debug_assert!(opened, "Creating subscription must transition to Streaming");
-              active.state = OpState::Streaming { pending_end: None };
+              active.state = OpState::Streaming {
+                pending_end: None,
+                demand_queued: true,
+              };
               self.actions.push_back(SessionAction::SourceDemand(op));
             }
             Resolution::Error(err) => {
               let (msg, _ext) = err.into_parts();
               let result = request_error_from_message(active.executor.limits(), &msg, None);
               let _ = active.executor.unsubscribe();
-              active.state = OpState::PendingFailed(Box::new(result));
+              active.space.clear_variables();
+              active.state = OpState::PendingFailed {
+                errors: Box::new(result),
+                source_opened: false,
+              };
             }
             Resolution::Pending => {
+              active.executor.retire_source_offer();
               active.state = OpState::AwaitingSourceOpen;
             }
           }
           break;
         }
         OpState::Executing | OpState::Streaming { .. } => {
+          if active
+            .executor
+            .in_flight()
+            .saturating_add(active.queued_abandoned)
+            >= active.executor.limits().max_in_flight().get()
+          {
+            break;
+          }
           let outcome = match active.executor.poll_resolve(&mut active.space) {
             Some(field_req) => {
               let req_id = field_req.id();
@@ -781,40 +927,33 @@ where
             }
             None => None,
           };
-          while let Some(req_id) = active.executor.poll_abandoned() {
-            if let Some(token) = self.slots.token(op, req_id) {
-              self.actions.push_back(SessionAction::Abandon(token));
-            }
-          }
+          self.drain_abandoned(op);
           let Some((req_id, res)) = outcome else {
             break;
           };
           lent += 1;
           match res {
             Resolution::Value(value) => {
-              active
-                .executor
-                .handle_resolved(&mut active.space, req_id, value);
-              while let Some(abandoned_id) = active.executor.poll_abandoned() {
-                if let Some(token) = self.slots.token(op, abandoned_id) {
-                  self.actions.push_back(SessionAction::Abandon(token));
-                }
+              if let SlotState::Open(active) = &mut self.ops[idx] {
+                active
+                  .executor
+                  .handle_resolved(&mut active.space, req_id, value);
               }
+              self.drain_abandoned(op);
             }
             Resolution::Error(err) => {
-              apply_field_error(&mut active.executor, req_id, err);
-              while let Some(abandoned_id) = active.executor.poll_abandoned() {
-                if let Some(token) = self.slots.token(op, abandoned_id) {
-                  self.actions.push_back(SessionAction::Abandon(token));
-                }
+              if let SlotState::Open(active) = &mut self.ops[idx] {
+                apply_field_error(&mut active.executor, req_id, err);
               }
+              self.drain_abandoned(op);
             }
             Resolution::Pending => {}
           }
         }
-        OpState::AwaitingSourceOpen | OpState::Completing | OpState::PendingFailed(_) => break,
+        OpState::AwaitingSourceOpen | OpState::Completing | OpState::PendingFailed { .. } => break,
       }
     }
+    self.settle_ready(op);
     lent
   }
 
@@ -843,7 +982,7 @@ where
           let flow = visit(op, Output::Next(next));
           Step::ToCompleting(flow)
         }
-        OpState::Streaming { pending_end } => {
+        OpState::Streaming { pending_end, .. } => {
           let (response, source) = active.executor.poll_response_with_source()?;
           let next = Next::new(response, source, active.space.app(), &active.context);
           let flow = visit(op, Output::Next(next));
@@ -857,8 +996,14 @@ where
           let flow = visit(op, Output::Complete);
           Step::Finish(flow)
         }
-        OpState::PendingFailed(err) => {
-          let flow = visit(op, Output::Failed(Failed::new(err)));
+        OpState::PendingFailed {
+          errors,
+          source_opened,
+        } => {
+          let flow = visit(
+            op,
+            Output::Failed(Failed::new(errors, *source_opened, active.space.app())),
+          );
           Step::Finish(flow)
         }
         OpState::AwaitingSourceOffer | OpState::AwaitingSourceOpen => return None,
@@ -867,19 +1012,41 @@ where
 
     match step {
       Step::ToCompleting(flow) => {
+        self.drain_abandoned(op);
         if let SlotState::Open(active) = &mut self.ops[idx] {
+          active.executor.retire_delivered_response();
+          active.space.clear_variables();
           active.state = OpState::Completing;
         }
         Some(flow)
       }
       Step::ToFailed(flow, err) => {
+        self.drain_abandoned(op);
         if let SlotState::Open(active) = &mut self.ops[idx] {
-          active.state = OpState::PendingFailed(err);
+          active.executor.retire_delivered_response();
+          active.space.clear_variables();
+          // Only a stream that had opened can owe a failure behind an event's result.
+          active.state = OpState::PendingFailed {
+            errors: err,
+            source_opened: true,
+          };
         }
         Some(flow)
       }
       Step::EmitDemand(flow) => {
-        self.actions.push_back(SessionAction::SourceDemand(op));
+        self.drain_abandoned(op);
+        if let SlotState::Open(active) = &mut self.ops[idx] {
+          active.executor.retire_delivered_response();
+          if let OpState::Streaming {
+            pending_end: None,
+            demand_queued,
+          } = &mut active.state
+            && !*demand_queued
+          {
+            *demand_queued = true;
+            self.actions.push_back(SessionAction::SourceDemand(op));
+          }
+        }
         Some(flow)
       }
       Step::Finish(flow) => {

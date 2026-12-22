@@ -888,6 +888,12 @@ pub(super) struct Group {
   /// So the span is stored once, here, at the moment the group is created, and both paths read this
   /// field. There is no longer an equivalence to establish: there is one value.
   pub(super) first: SimpleSpan,
+  /// Whether the selection that created this group wrote an alias.
+  ///
+  /// When `false`, the response key stored in [`Interner`] at `key` is the first selection's
+  /// document field name verbatim, so the commit pass can read it directly without loading the
+  /// field AST node again.
+  pub(super) aliased: bool,
 }
 
 /// The response keys and type names a response refers to, held once as bytes.
@@ -1264,6 +1270,13 @@ impl Interner {
     &self.spans
   }
 
+  /// The interned name at `id`.
+  #[inline]
+  pub(super) fn get(&self, id: u32) -> &str {
+    let FlatRun { start, len } = self.spans[id as usize];
+    &self.names[start as usize..(start + len) as usize]
+  }
+
   pub(super) fn clear(&mut self) {
     self.names.clear();
     self.spans.clear();
@@ -1473,6 +1486,132 @@ impl<'h, S: 'h, St: Store<'h>> Default for Scratch<'h, S, St> {
   }
 }
 
+#[inline]
+fn reset_scratch<'h, S: 'h, St: Store<'h>>(scratch: &mut Scratch<'h, S, St>) {
+  // Before `groups` is emptied, because `groups` is the list of what to unmark.
+  for group in scratch.groups.as_slice() {
+    scratch.keys[group.key as usize] = NONE;
+  }
+  scratch.fields.clear();
+  scratch.groups.clear();
+  scratch.visited.clear();
+}
+
+#[inline]
+fn finalize_groups<'h, S: 'h, St: Store<'h>>(scratch: &mut Scratch<'h, S, St>) {
+  scratch.stack.clear();
+  if scratch.fields.len() == scratch.groups.as_slice().len() {
+    for (index, group) in scratch.groups.iter_mut().enumerate() {
+      group.start = index as u32;
+      group.len = 1;
+    }
+  } else {
+    if !scratch.fields.is_sorted_by_key(|grouped| grouped.group) {
+      // Stable, so document order inside a group survives; by group, so every group is contiguous.
+      scratch.fields.sort_by_key(|grouped| grouped.group);
+    }
+    let mut cursor = 0usize;
+    for (index, group) in scratch.groups.iter_mut().enumerate() {
+      let start = cursor;
+      while cursor < scratch.fields.len() && scratch.fields[cursor].group as usize == index {
+        cursor += 1;
+      }
+      group.start = start as u32;
+      group.len = (cursor - start) as u32;
+    }
+  }
+}
+
+/// Draft §6.3 `CollectFields`, over a single already-loaded selection set.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_set<'r, 'h, S, V, H>(
+  holder: &'r H,
+  schema: &'r Schema,
+  fragments: &mut Fragments<'h, S, H::Store>,
+  object_type: TypeId,
+  set: H::Out<'r, SelectionSet<S>>,
+  ctx: &mut V,
+  interner: &mut Interner,
+  scratch: &mut Scratch<'h, S, H::Store>,
+  visits: &mut Visits,
+  metadata: Allowance,
+) -> Result<(), Fault<'r>>
+where
+  S: AsRef<[u8]> + 'h,
+  V: Values,
+  H: Hold<'h, S>,
+  'h: 'r,
+{
+  reset_scratch(scratch);
+  let walked = walk(
+    holder,
+    schema,
+    fragments,
+    object_type,
+    set,
+    ctx,
+    interner,
+    scratch.walking(),
+    visits,
+    metadata,
+  );
+  if let Err(fault) = walked {
+    scratch.stack.clear();
+    return Err(fault);
+  }
+  finalize_groups(scratch);
+  Ok(())
+}
+
+/// Draft §6.3 `CollectFields`, directly over the sub-selection sets of a merged field group.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_merged<'r, 'h, S, V, H>(
+  holder: &'r H,
+  schema: &'r Schema,
+  fragments: &mut Fragments<'h, S, H::Store>,
+  object_type: TypeId,
+  merged: &[<H::Store as Store<'h>>::Stored<Field<S>>],
+  ctx: &mut V,
+  interner: &mut Interner,
+  scratch: &mut Scratch<'h, S, H::Store>,
+  visits: &mut Visits,
+  metadata: Allowance,
+) -> Result<(), Fault<'r>>
+where
+  S: AsRef<[u8]> + 'h,
+  V: Values,
+  H: Hold<'h, S>,
+  'h: 'r,
+{
+  reset_scratch(scratch);
+  for &field in merged {
+    let field_out = holder.load(field, TOKEN);
+    let Some(set_out) = H::project_opt(field_out, |field| field.selection_set(), TOKEN) else {
+      continue;
+    };
+    let walked = walk(
+      holder,
+      schema,
+      fragments,
+      object_type,
+      set_out,
+      ctx,
+      interner,
+      scratch.walking(),
+      visits,
+      metadata,
+    );
+    if let Err(fault) = walked {
+      scratch.stack.clear();
+      return Err(fault);
+    }
+  }
+  finalize_groups(scratch);
+  Ok(())
+}
+
 /// Draft §6.3 `CollectFields`, over the concatenation of several selection sets.
 ///
 /// Several rather than one because draft §6.4's `MergeSelectionSets` hands the sub-selections of
@@ -1481,9 +1620,11 @@ impl<'h, S: 'h, St: Store<'h>> Default for Scratch<'h, S, St> {
 ///
 /// The [`Fault`] is a `@skip`/`@include` condition that could not be read. Nothing was collected
 /// when one is returned, so the caller raises it at the object whose selection set this was.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_fields<'r, 'h, S, V, H>(
   holder: &'r H,
+  schema: &'r Schema,
   fragments: &mut Fragments<'h, S, H::Store>,
   object_type: TypeId,
   sets: &[<H::Store as Store<'h>>::Stored<SelectionSet<S>>],
@@ -1499,19 +1640,15 @@ where
   H: Hold<'h, S>,
   'h: 'r,
 {
-  // Before `groups` is emptied, because `groups` is the list of what to unmark.
-  for group in scratch.groups.as_slice() {
-    scratch.keys[group.key as usize] = NONE;
-  }
-  scratch.fields.clear();
-  scratch.groups.clear();
-  scratch.visited.clear();
+  reset_scratch(scratch);
   for &set in sets {
+    let set_out = holder.load(set, TOKEN);
     let walked = walk(
       holder,
+      schema,
       fragments,
       object_type,
-      set,
+      set_out,
       ctx,
       interner,
       scratch.walking(),
@@ -1526,18 +1663,7 @@ where
       return Err(fault);
     }
   }
-  scratch.stack.clear();
-  // Stable, so document order inside a group survives; by group, so every group is contiguous.
-  scratch.fields.sort_by_key(|grouped| grouped.group);
-  let mut cursor = 0usize;
-  for (index, group) in scratch.groups.iter_mut().enumerate() {
-    let start = cursor;
-    while cursor < scratch.fields.len() && scratch.fields[cursor].group as usize == index {
-      cursor += 1;
-    }
-    group.start = start as u32;
-    group.len = (cursor - start) as u32;
-  }
+  finalize_groups(scratch);
   Ok(())
 }
 
@@ -1584,12 +1710,14 @@ where
 /// document order within a key — so this has to be pre-order depth-first, entering a fragment
 /// where its spread sits and resuming at the *next sibling* afterwards. That is why a [`Descent`]
 /// frame holds an index beside the set: the index is where the recursion would have resumed.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn walk<'r, 'h, S, V, H>(
   holder: &'r H,
+  schema: &'r Schema,
   fragments: &mut Fragments<'h, S, H::Store>,
   object_type: TypeId,
-  set: <H::Store as Store<'h>>::Stored<SelectionSet<S>>,
+  mut set_out: H::Out<'r, SelectionSet<S>>,
   ctx: &mut V,
   interner: &mut Interner,
   scratch: Walking<'_, 'h, S, H::Store>,
@@ -1602,7 +1730,6 @@ where
   H: Hold<'h, S>,
   'h: 'r,
 {
-  let schema = H::get(holder.schema(TOKEN), TOKEN);
   let Walking {
     fields,
     mut groups,
@@ -1611,179 +1738,209 @@ where
     stack,
   } = scratch;
   stack.clear();
-  stack.push(Descent { set, next: 0 });
+  // One-slot top-of-stack cache kept at `'r`: single-level fragment spreads and inline fragments
+  // resume their enclosing selection set without round-tripping through `H::store` / `holder.load`
+  // or `stack`. Deeper chains spill the cached frame onto `stack` in exact LIFO pre-order.
+  let mut parent: Option<(H::Out<'r, SelectionSet<S>>, usize)> = None;
+  let mut next = 0usize;
 
-  while let Some(&mut Descent { set, ref mut next }) = stack.last_mut() {
-    let set_out = holder.load(set, TOKEN);
-    let index = *next;
-    let Some(selection) = H::project_opt(set_out, |set| set.selections().get(index), TOKEN) else {
-      stack.pop();
-      continue;
-    };
-    *next += 1;
+  'frame: loop {
+    let set_span = *H::get(set_out, TOKEN).as_span();
+    let selections = H::project_slice(set_out, |set| set.selections(), TOKEN);
+    let len = H::get(selections, TOKEN).len();
 
-    // Charged here, before the arms, so that *every* selection examined costs the same whether or
-    // not it survives. Charging what is appended instead — which is what the metadata ceiling
-    // does — leaves a document made of fragments that collect nothing walking for free, and that
-    // document is as cheap to write as one that collects everything.
-    visits.spend(1, *H::get(set_out, TOKEN).as_span())?;
+    while next < len {
+      let index = next;
+      next += 1;
 
-    if let Some(field_out) = H::project_opt(
-      selection,
-      |selection| match selection {
-        Selection::Field(field) => Some(field),
-        Selection::FragmentSpread(_) | Selection::InlineFragment(_) => None,
-      },
-      TOKEN,
-    ) {
-      let field = H::get(field_out, TOKEN);
-      if !included(field.directives(), ctx, visits, *field.span())? {
-        continue;
-      }
-      let spelling = match field.alias() {
-        Some(alias) => alias.name().source().as_ref(),
-        None => field.name().source().as_ref(),
-      };
-      // Draft §7.1.2 makes the response key this spelling verbatim, so a spelling that is not a
-      // name is a key no response can carry. Raised rather than substituted, and raised rather
-      // than skipped: the client asked for this position, and a response that quietly lacks a
-      // key it asked for is the one outcome with nothing in `errors` to account for it. Draft
-      // §2.1.9 puts this beyond a lexed document, so only an assembled one reaches it.
-      //
-      // `name_key` and not `from_utf8`: the question is draft §2.1.9's and not "do these bytes
-      // print". This line checked only the conversion for one round, and `""`, `1abc`, `a b` and
-      // `🙂` were all interned and handed back as a `Segment::Field` — while `variable_key`, in
-      // this same module, refused every one of them. See `name_key`.
-      let Some(name) = name_key(spelling) else {
-        return Err(Fault {
-          raw: Raw::ResponseKeyUnreadable,
-          location: *field.span(),
-          name: None,
-        });
-      };
-      let key = match interner.intern(name, visits) {
-        Ok(key) => key,
-        Err(unstored) => {
+      // Charged here, before the arms, so that *every* selection examined costs the same whether or
+      // not it survives. Charging what is appended instead — which is what the metadata ceiling
+      // does — leaves a document made of fragments that collect nothing walking for free, and that
+      // document is as cheap to write as one that collects everything.
+      visits.spend(1, set_span)?;
+
+      let selection = H::project(selections, move |selections| &selections[index], TOKEN);
+
+      if let Some(field_out) = H::project_opt(
+        selection,
+        |selection| match selection {
+          Selection::Field(field) => Some(field),
+          Selection::FragmentSpread(_) | Selection::InlineFragment(_) => None,
+        },
+        TOKEN,
+      ) {
+        let field = H::get(field_out, TOKEN);
+        if !included(field.directives(), ctx, visits, *field.span())? {
+          continue;
+        }
+        let (aliased, spelling) = match field.alias() {
+          Some(alias) => (true, alias.name().source().as_ref()),
+          None => (false, field.name().source().as_ref()),
+        };
+        // Draft §7.1.2 makes the response key this spelling verbatim, so a spelling that is not a
+        // name is a key no response can carry. Raised rather than substituted, and raised rather
+        // than skipped: the client asked for this position, and a response that quietly lacks a
+        // key it asked for is the one outcome with nothing in `errors` to account for it. Draft
+        // §2.1.9 puts this beyond a lexed document, so only an assembled one reaches it.
+        //
+        // `name_key` and not `from_utf8`: the question is draft §2.1.9's and not "do these bytes
+        // print". This line checked only the conversion for one round, and `""`, `1abc`, `a b` and
+        // `🙂` were all interned and handed back as a `Segment::Field` — while `variable_key`, in
+        // this same module, refused every one of them. See `name_key`.
+        let Some(name) = name_key(spelling) else {
           return Err(Fault {
-            raw: match unstored {
-              Unstored::Arena(limit) => Raw::NameStorage(limit),
-              Unstored::Budget(limit) => Raw::CollectionBudget(limit),
-            },
-            // The field's span for the reason the staging charge uses it: a collection-side
-            // refusal reports where a commit-side one would, and a commit-side location includes
-            // the alias.
+            raw: Raw::ResponseKeyUnreadable,
             location: *field.span(),
             name: None,
           });
+        };
+        let key = match interner.intern(name, visits) {
+          Ok(key) => key,
+          Err(unstored) => {
+            return Err(Fault {
+              raw: match unstored {
+                Unstored::Arena(limit) => Raw::NameStorage(limit),
+                Unstored::Budget(limit) => Raw::CollectionBudget(limit),
+              },
+              // The field's span for the reason the staging charge uses it: a collection-side
+              // refusal reports where a commit-side one would, and a commit-side location includes
+              // the alias.
+              location: *field.span(),
+              name: None,
+            });
+          }
+        };
+        // One index, where this used to scan the groups. `keys` is sparse over interner ids, so it
+        // is grown to reach the id rather than to the arena's size — an id is only ever minted by
+        // the call above, so growth here is one entry at a time and cannot outrun the arena.
+        if keys.len() <= key as usize {
+          keys.resize(key as usize + 1, NONE);
         }
-      };
-      // One index, where this used to scan the groups. `keys` is sparse over interner ids, so it
-      // is grown to reach the id rather than to the arena's size — an id is only ever minted by
-      // the call above, so growth here is one entry at a time and cannot outrun the arena.
-      if keys.len() <= key as usize {
-        keys.resize(key as usize + 1, NONE);
-      }
-      let group = match keys[key as usize] {
-        NONE => {
-          let index = groups.push(Group {
-            key,
-            start: 0,
-            len: 0,
-            first: *field.span(),
+        let group = match keys[key as usize] {
+          NONE => {
+            let index = groups.push(Group {
+              key,
+              start: 0,
+              len: 0,
+              first: *field.span(),
+              aliased,
+            });
+            keys[key as usize] = index;
+            index
+          }
+          index => index,
+        };
+        // Charged before the push, against the ceiling this staging buffer is staging *for*.
+        //
+        // Every surviving selection here becomes exactly two metadata entries when `expand`
+        // commits it — one merged selection and one location — so `fields` is response metadata in
+        // waiting, and the population it belongs to already has a ceiling. Without this the buffer
+        // grew under the *visit* budget instead: the loosest ceiling on the path rather than the
+        // one that decides the outcome, so a request refused for metadata could first grow the
+        // scratch by orders of magnitude more than the refusal permits, and `reset` reuses rather
+        // than shrinks.
+        //
+        // Reading lengths, not a counter: `fields.len()` is the staged half and the caller's
+        // allowance is the committed half. That is the module's standing rule, and it is what keeps
+        // this from drifting out of step with the commit-side charge — `expand` charges
+        // `2 * group.len` per group, which sums to exactly the `2 * fields.len()` measured here.
+        // The group's first selection, not this one. A merged response key — `{ x x }` — crosses
+        // on its later duplicate while the commit path reports the first, and reading the stored
+        // span is what makes the two the same value rather than two computations that agree.
+        metadata.admits(fields.len(), groups.first(group))?;
+        fields.push(Grouped {
+          group,
+          field: H::store(field_out, TOKEN),
+        });
+      } else if let Some(inline_out) = H::project_opt(
+        selection,
+        |selection| match selection {
+          Selection::InlineFragment(inline) => Some(inline),
+          Selection::Field(_) | Selection::FragmentSpread(_) => None,
+        },
+        TOKEN,
+      ) {
+        let inline = H::get(inline_out, TOKEN);
+        if !included(inline.directives(), ctx, visits, *inline.span())? {
+          continue;
+        }
+        if let Some(condition) = inline.type_condition() {
+          // Charged for the same reason the spread's condition above is: the key is the client's
+          // and so is its length.
+          let condition = condition.name().source().as_ref();
+          visits.spend_bytes(condition.len(), *inline.span())?;
+          if !applies(schema, condition, object_type) {
+            continue;
+          }
+        }
+        if next < len
+          && let Some((prev_set, prev_next)) = parent.replace((set_out, next))
+        {
+          stack.push(Descent {
+            set: H::store(prev_set, TOKEN),
+            next: prev_next,
           });
-          keys[key as usize] = index;
-          index
         }
-        index => index,
-      };
-      // Charged before the push, against the ceiling this staging buffer is staging *for*.
-      //
-      // Every surviving selection here becomes exactly two metadata entries when `expand`
-      // commits it — one merged selection and one location — so `fields` is response metadata in
-      // waiting, and the population it belongs to already has a ceiling. Without this the buffer
-      // grew under the *visit* budget instead: the loosest ceiling on the path rather than the
-      // one that decides the outcome, so a request refused for metadata could first grow the
-      // scratch by orders of magnitude more than the refusal permits, and `reset` reuses rather
-      // than shrinks.
-      //
-      // Reading lengths, not a counter: `fields.len()` is the staged half and the caller's
-      // allowance is the committed half. That is the module's standing rule, and it is what keeps
-      // this from drifting out of step with the commit-side charge — `expand` charges
-      // `2 * group.len` per group, which sums to exactly the `2 * fields.len()` measured here.
-      // The group's first selection, not this one. A merged response key — `{ x x }` — crosses
-      // on its later duplicate while the commit path reports the first, and reading the stored
-      // span is what makes the two the same value rather than two computations that agree.
-      metadata.admits(fields.len(), groups.first(group))?;
-      fields.push(Grouped {
-        group,
-        field: H::store(field_out, TOKEN),
-      });
-    } else if let Some(inline_out) = H::project_opt(
-      selection,
-      |selection| match selection {
-        Selection::InlineFragment(inline) => Some(inline),
-        Selection::Field(_) | Selection::FragmentSpread(_) => None,
-      },
-      TOKEN,
-    ) {
-      let inline = H::get(inline_out, TOKEN);
-      if !included(inline.directives(), ctx, visits, *inline.span())? {
-        continue;
-      }
-      if let Some(condition) = inline.type_condition() {
-        // Charged for the same reason the spread's condition above is: the key is the client's
-        // and so is its length.
-        let condition = condition.name().source().as_ref();
-        visits.spend_bytes(condition.len(), *inline.span())?;
+        set_out = H::project(inline_out, |inline| inline.selection_set(), TOKEN);
+        next = 0;
+        continue 'frame;
+      } else if let Selection::FragmentSpread(spread) = H::get(selection, TOKEN) {
+        if !included(spread.directives(), ctx, visits, *spread.span())? {
+          continue;
+        }
+        // Indexed here rather than at construction, and charged. A document whose fragments are
+        // never spread never reaches this line and never pays for them.
+        fragments.build(holder, visits, *spread.span())?;
+        let found = fragments.get(
+          holder,
+          spread.name().source().as_ref(),
+          visits,
+          *spread.span(),
+        )?;
+        let Some((ordinal, fragment)) = found else {
+          // Draft 5.5.2.1 makes an undefined spread a validation failure, so this is unreachable
+          // for a validated document. Skipping is the only behaviour that cannot invent a field.
+          continue;
+        };
+        if visited.visited(ordinal) {
+          continue;
+        }
+        let condition = H::get(fragment, TOKEN)
+          .type_condition()
+          .name()
+          .source()
+          .as_ref();
+        // The probe below hashes the *document's* spelling, and the residual that cleared
+        // `Schema::sym` cleared the wrong half of it: the table is the schema's, so a client
+        // cannot lengthen the run it walks — and a client does choose every byte of the key, so it
+        // can lengthen the *hash*. A one-unit charge over a spelling with no ceiling is a ledger
+        // over the number of probes and not over probing. See `Visits::take_bytes`.
+        visits.spend_bytes(condition.len(), *spread.span())?;
         if !applies(schema, condition, object_type) {
           continue;
         }
+        if next < len
+          && let Some((prev_set, prev_next)) = parent.replace((set_out, next))
+        {
+          stack.push(Descent {
+            set: H::store(prev_set, TOKEN),
+            next: prev_next,
+          });
+        }
+        set_out = H::project(fragment, |fragment| fragment.selection_set(), TOKEN);
+        next = 0;
+        continue 'frame;
       }
-      let set = H::store(
-        H::project(inline_out, |inline| inline.selection_set(), TOKEN),
-        TOKEN,
-      );
-      stack.push(Descent { set, next: 0 });
-    } else if let Selection::FragmentSpread(spread) = H::get(selection, TOKEN) {
-      if !included(spread.directives(), ctx, visits, *spread.span())? {
-        continue;
-      }
-      // Indexed here rather than at construction, and charged. A document whose fragments are
-      // never spread never reaches this line and never pays for them.
-      fragments.build(holder, visits, *spread.span())?;
-      let found = fragments.get(
-        holder,
-        spread.name().source().as_ref(),
-        visits,
-        *spread.span(),
-      )?;
-      let Some((ordinal, fragment)) = found else {
-        // Draft 5.5.2.1 makes an undefined spread a validation failure, so this is unreachable
-        // for a validated document. Skipping is the only behaviour that cannot invent a field.
-        continue;
-      };
-      if visited.visited(ordinal) {
-        continue;
-      }
-      let condition = H::get(fragment, TOKEN)
-        .type_condition()
-        .name()
-        .source()
-        .as_ref();
-      // The probe below hashes the *document's* spelling, and the residual that cleared
-      // `Schema::sym` cleared the wrong half of it: the table is the schema's, so a client
-      // cannot lengthen the run it walks — and a client does choose every byte of the key, so it
-      // can lengthen the *hash*. A one-unit charge over a spelling with no ceiling is a ledger
-      // over the number of probes and not over probing. See `Visits::take_bytes`.
-      visits.spend_bytes(condition.len(), *spread.span())?;
-      if !applies(schema, condition, object_type) {
-        continue;
-      }
-      let set = H::store(
-        H::project(fragment, |fragment| fragment.selection_set(), TOKEN),
-        TOKEN,
-      );
-      stack.push(Descent { set, next: 0 });
+    }
+
+    if let Some((saved_set, saved_next)) = parent.take() {
+      set_out = saved_set;
+      next = saved_next;
+    } else if let Some(Descent { set, next: saved }) = stack.pop() {
+      set_out = holder.load(set, TOKEN);
+      next = saved;
+    } else {
+      break;
     }
   }
   Ok(())
