@@ -2,7 +2,7 @@
 
 use core::{
   cmp::Ordering,
-  fmt,
+  fmt::{self, Write as _},
   hash::{Hash, Hasher},
   time::Duration,
 };
@@ -47,6 +47,8 @@ pub enum OriginError {
   InvalidAuthority,
   /// The optional port after `:` was empty or outside `u16`.
   InvalidPort,
+  /// The host contained a `%XX` escape, which no browser sends in an `Origin`.
+  PercentEncodedHost,
 }
 
 impl fmt::Display for OriginError {
@@ -56,6 +58,7 @@ impl fmt::Display for OriginError {
       Self::InvalidScheme => f.write_str("origin has an invalid RFC 3986 scheme"),
       Self::InvalidAuthority => f.write_str("origin has an invalid authority"),
       Self::InvalidPort => f.write_str("origin has an invalid port"),
+      Self::PercentEncodedHost => f.write_str("origin has a percent escape in its host"),
     }
   }
 }
@@ -64,19 +67,36 @@ impl core::error::Error for OriginError {}
 
 /// A validated serialised HTTP origin (`scheme://host[:port]`, RFC 6454 §6.1).
 ///
-/// Checked at construction and, under `serde`, at deserialisation. Literal `null` and wildcard `*`
-/// are configured through [`AllowedOrigins`] rather than as an `Origin`.
+/// Checked at construction and, under `serde`, at deserialisation, and stored as a browser spells
+/// it: the scheme and host in lower case, without the scheme's default port or leading zeros in the
+/// port. So `https://Example.com:443` and `https://example.com` are one origin. The digits of an
+/// IPv6 address are not rewritten; spell it compressed, as in `https://[::1]`.
+///
+/// Literal `null` and wildcard `*` are configured through [`AllowedOrigins`] rather than as an
+/// `Origin`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Origin(String);
 
+/// The port a scheme implies when an origin states none.
+fn default_port(scheme: &str) -> Option<u16> {
+  if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
+    Some(443)
+  } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") {
+    Some(80)
+  } else {
+    None
+  }
+}
+
 impl Origin {
-  /// Validates `origin` as a serialised tuple origin (`scheme://host[:port]`).
+  /// Validates `origin` as a tuple origin (`scheme://host[:port]`) and stores its canonical
+  /// spelling.
   ///
   /// # Errors
   ///
   /// Returns [`OriginError`] if `origin` lacks a `://` separator, has an invalid RFC 3986 scheme,
-  /// carries a path, query, fragment, userinfo or invalid host, or states an empty or out-of-range
-  /// port.
+  /// carries a path, query, fragment, userinfo, percent escape or invalid host, or states an empty
+  /// or out-of-range port.
   pub fn new(origin: &str) -> Result<Self, OriginError> {
     let Some((scheme, authority)) = origin.split_once("://") else {
       return Err(OriginError::MissingScheme);
@@ -96,24 +116,35 @@ impl Origin {
       return Err(OriginError::InvalidAuthority);
     }
 
-    let port = if let Some(rest) = authority.strip_prefix('[') {
-      let Some((_, after)) = rest.split_once(']') else {
-        return Err(OriginError::InvalidAuthority);
-      };
-      after.strip_prefix(':')
-    } else {
-      authority.rsplit_once(':').map(|(_, port)| port)
-    };
-    if let Some(port) = port
-      && (port.is_empty() || port.parse::<u16>().is_err())
-    {
-      return Err(OriginError::InvalidPort);
+    if authority.contains('%') {
+      return Err(OriginError::PercentEncodedHost);
     }
 
-    Ok(Self(String::from(origin)))
+    // The last colon of a valid authority starts its port, unless it is inside an IP literal, which
+    // then ends the authority with its bracket.
+    let (host, port) = match authority.rsplit_once(':') {
+      Some((host, port)) if !port.ends_with(']') => {
+        let port = port.parse::<u16>().map_err(|_| OriginError::InvalidPort)?;
+        (host, Some(port))
+      }
+      _ => (authority, None),
+    };
+
+    let mut canonical = String::with_capacity(origin.len());
+    canonical.push_str(scheme);
+    canonical.push_str("://");
+    canonical.push_str(host);
+    canonical.make_ascii_lowercase();
+    if let Some(port) = port
+      && default_port(scheme) != Some(port)
+    {
+      // Writing to a `String` cannot fail.
+      let _ = write!(canonical, ":{port}");
+    }
+    Ok(Self(canonical))
   }
 
-  /// The origin text as validated.
+  /// The origin in its canonical spelling.
   #[inline]
   pub fn as_str(&self) -> &str {
     &self.0
