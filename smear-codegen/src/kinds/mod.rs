@@ -9,6 +9,7 @@ use crate::{
   DiagnosticKind, GenCx, RustType,
   facts::{is_std_map_or_set_stem, type_has_packvec_key, type_mentions_packvec},
   rust_type::{Leaf, Lower},
+  types::route::Target,
 };
 
 pub(crate) mod ctor;
@@ -172,8 +173,8 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
           stack.push(inner.as_ref());
         }
         Lower::Leaf(Leaf::String | Leaf::Id | Leaf::Bytes) => return true,
-        Lower::Leaf(Leaf::Routed { ty, .. }) => {
-          if type_mentions_packvec(ty) {
+        Lower::Leaf(Leaf::Routed(route)) => {
+          if matches!(route.target(), Target::Type(ty) if type_mentions_packvec(ty)) {
             return true;
           }
         }
@@ -209,18 +210,18 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
         }
       }
       Lower::Leaf(Leaf::ExternGeneric {
-        key,
+        route,
         collection,
         args,
         ..
-      }) if collection.is_some() || is_std_map_or_set_stem(key) => {
+      }) if collection.is_some() || route.path_key().is_some_and(is_std_map_or_set_stem) => {
         if args.first().is_some_and(|arg| mentions_packvec(arg)) {
           return true;
         }
         stack.extend(args.iter().map(Rc::as_ref));
       }
-      Lower::Leaf(Leaf::Routed { ty, .. }) => {
-        if type_has_packvec_key(ty) {
+      Lower::Leaf(Leaf::Routed(route)) => {
+        if matches!(route.target(), Target::Type(ty) if type_has_packvec_key(ty)) {
           return true;
         }
       }

@@ -8,35 +8,33 @@ use smear_compiler::graphqlx::{
   Primitive, Resolution, TyId, TyKind, TypeExprId, TypeExprKind, ValueKind,
 };
 use syn::{
-  AngleBracketedGenericArguments, GenericArgument, Ident, Path, PathArguments, Type, parse_quote,
+  AngleBracketedGenericArguments, GenericArgument, Ident, Path, PathArguments, Type, ext::IdentExt,
+  parse_quote,
 };
 use tokora::diagnostic::Location;
 
 use crate::{
   DiagnosticKind, GenCx, Generator, Position, RustType, base,
-  facts::{
-    Facts, TypeKey, canonical, canonical_path, is_heap_or_collection_key, std_map_kind,
-    std_set_kind,
-  },
+  facts::Facts,
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
-  tree::Heap,
+  tree::{Heap, Tree},
   walk::{Disposition, LeftOut},
 };
 
 pub(crate) mod generics;
 pub(crate) mod identity;
 pub(crate) mod recursion;
-pub(crate) mod rust_string;
+pub(crate) mod route;
 pub(crate) mod views;
 pub(crate) mod wrap;
 
-use rust_string::{RustString, parse_type_string};
+use route::{Route, Target};
 
-/// Result of parsing a schema `@repr(for:)` or scalar `@extern(lang: "rust")` string.
+/// Result of reading a schema `@repr(for:)` or scalar `@extern(lang: "rust")` string.
 #[derive(Clone, Debug)]
 enum ParsedRoute {
-  /// Parsed and validated.
-  Ok(Box<RustString>),
+  /// Read and validated.
+  Ok(Rc<Route>),
   /// Failed validation (`smear::codegen::invalid-rust-type` already reported).
   Invalid,
 }
@@ -54,8 +52,8 @@ pub(crate) struct Reprs {
 
 impl Reprs {
   /// Reads and validates every schema `@repr(for:, lang: "rust", type:)` and every user scalar's
-  /// `@extern(lang: "rust", type:)` once before Stage 7.
-  pub(crate) fn read(cx: &mut Cx<'_>) -> Self {
+  /// `@extern(lang: "rust", type:)` once, spelled for `tree`'s tier, before Stage 7.
+  pub(crate) fn read(cx: &mut Cx<'_>, tree: &Tree) -> Self {
     let model = cx.model();
     let repr_dir = model.builtins().repr();
 
@@ -83,15 +81,7 @@ impl Reprs {
         continue;
       }
       if let (Some(def_id), Some((text, at))) = (target, ty_str) {
-        let generic = model.def(def_id).type_params().next().is_some();
-        let entry = match parse_type_string(text, at, generic) {
-          Ok(parsed) => ParsedRoute::Ok(Box::new(parsed)),
-          Err(diagnostic) => {
-            cx.report(*diagnostic);
-            ParsedRoute::Invalid
-          }
-        };
-        schema.insert(def_id, entry);
+        schema.insert(def_id, read_route(cx, model.def(def_id), text, at, tree));
       }
     }
 
@@ -108,15 +98,7 @@ impl Reprs {
         .application()
         .and_then(|app_id| type_arg_location(model, app_id))
         .unwrap_or_else(|| def.location());
-      let generic = def.type_params().next().is_some();
-      let entry = match parse_type_string(ext.r#type(), at, generic) {
-        Ok(parsed) => ParsedRoute::Ok(Box::new(parsed)),
-        Err(diagnostic) => {
-          cx.report(*diagnostic);
-          ParsedRoute::Invalid
-        }
-      };
-      externs.insert(id, entry);
+      externs.insert(id, read_route(cx, def, ext.r#type(), at, tree));
     }
 
     Self {
@@ -129,36 +111,28 @@ impl Reprs {
     }
   }
 
-  /// Schema-level `@repr(for: def, lang: "rust")`, if any.
-  fn schema(&self, def: DefId) -> Option<&ParsedRoute> {
-    self.schema.get(&def)
+  /// The route that maps `def`, if any: the schema's `@repr(for:)`, else its scalar's `@extern`.
+  fn route(&self, def: DefId) -> Option<&ParsedRoute> {
+    self.schema.get(&def).or_else(|| self.externs.get(&def))
   }
 
-  /// Scalar-level `@extern(lang: "rust")` on `def`, if any.
-  fn extern_of(&self, def: DefId) -> Option<&ParsedRoute> {
-    self.externs.get(&def)
+  /// The route that maps `def`, when its string was read.
+  fn valid(&self, def: DefId) -> Option<&Route> {
+    match self.route(def)? {
+      ParsedRoute::Ok(route) => Some(route),
+      ParsedRoute::Invalid => None,
+    }
   }
 
   /// Whether `def` has any schema `@repr(for:)` or scalar `@extern(lang: "rust")` route (valid or
   /// invalid), meaning references to `def` do not resolve to `def`'s generated item.
   pub(crate) fn is_routed(&self, def: DefId) -> bool {
-    self.schema(def).is_some() || self.extern_of(def).is_some()
+    self.route(def).is_some()
   }
 
   /// Whether `def` is mapped to a generic Rust path by `@repr(for:)` or `@extern`.
   pub(crate) fn is_generic_routed(&self, def: DefId) -> bool {
-    self.generic_path(def).is_some()
-  }
-
-  /// The bare Rust path for a generic `@repr(for:)` or `@extern(lang: "rust")` route on `def`.
-  pub(crate) fn generic_path(&self, def: DefId) -> Option<&Path> {
-    match self.schema(def).or_else(|| self.extern_of(def)) {
-      Some(ParsedRoute::Ok(route)) => match route.as_ref() {
-        RustString::Path(path) => Some(path),
-        RustString::Type(_) => None,
-      },
-      _ => None,
-    }
+    self.valid(def).and_then(Route::path).is_some()
   }
 
   /// Whether `def` is one of the four built-in collections (`BTreeMap`, `BTreeSet`, `HashMap`,
@@ -171,22 +145,12 @@ impl Reprs {
       || target == self.hash_set
   }
 
-  /// The effective standard map storage (`BTree` or `Hash`) backing `def`, taking any schema
-  /// `@repr(for:)` or scalar `@extern(lang: "rust")` route into account.
-  pub(crate) fn effective_map_kind(&self, model: &Model, def: DefId) -> Option<MapKind> {
-    if let Some(route) = self.schema(def).or_else(|| self.extern_of(def)) {
-      return match route {
-        ParsedRoute::Ok(parsed) => match parsed.as_ref() {
-          RustString::Path(path) => {
-            let arity = model.def(def).type_params().count();
-            std_map_kind(&canonical_path(path, arity))
-          }
-          RustString::Type(_) => None,
-        },
-        ParsedRoute::Invalid => None,
-      };
-    }
-    if Some(def) == self.btree_map {
+  /// The effective standard map storage (`BTree` or `Hash`) backing `def`: its route's, or the
+  /// built-in collection's own when none maps it.
+  fn effective_map_kind(&self, def: DefId) -> Option<MapKind> {
+    if self.is_routed(def) {
+      self.valid(def).and_then(Route::map_kind)
+    } else if Some(def) == self.btree_map {
       Some(MapKind::BTree)
     } else if Some(def) == self.hash_map {
       Some(MapKind::Hash)
@@ -195,22 +159,12 @@ impl Reprs {
     }
   }
 
-  /// The effective standard set storage (`BTree` or `Hash`) backing `def`, taking any schema
-  /// `@repr(for:)` or scalar `@extern(lang: "rust")` route into account.
-  pub(crate) fn effective_set_kind(&self, model: &Model, def: DefId) -> Option<SetKind> {
-    if let Some(route) = self.schema(def).or_else(|| self.extern_of(def)) {
-      return match route {
-        ParsedRoute::Ok(parsed) => match parsed.as_ref() {
-          RustString::Path(path) => {
-            let arity = model.def(def).type_params().count();
-            std_set_kind(&canonical_path(path, arity))
-          }
-          RustString::Type(_) => None,
-        },
-        ParsedRoute::Invalid => None,
-      };
-    }
-    if Some(def) == self.btree_set {
+  /// The effective standard set storage (`BTree` or `Hash`) backing `def`, as
+  /// [`effective_map_kind`](Self::effective_map_kind) answers a map's.
+  fn effective_set_kind(&self, def: DefId) -> Option<SetKind> {
+    if self.is_routed(def) {
+      self.valid(def).and_then(Route::set_kind)
+    } else if Some(def) == self.btree_set {
       Some(SetKind::BTree)
     } else if Some(def) == self.hash_set {
       Some(SetKind::Hash)
@@ -219,41 +173,30 @@ impl Reprs {
     }
   }
 
-  /// Whether `def` is effectively backed by a `BTreeMap` or `BTreeSet`: either a generic route
-  /// (`@repr(for:)` or scalar `@extern`) whose canonical path and arity is `BTreeMap#2` or
-  /// `BTreeSet#1`, or (when unrouted) the built-in `^::alloc::BTreeMap` or `^::alloc::BTreeSet`.
-  pub(crate) fn is_btree(&self, model: &Model, def: DefId) -> bool {
-    self.effective_map_kind(model, def) == Some(MapKind::BTree)
-      || self.effective_set_kind(model, def) == Some(SetKind::BTree)
+  /// Whether `def` is effectively backed by a `BTreeMap` or `BTreeSet`: a route's, or the built-in
+  /// `^::alloc::BTreeMap` or `^::alloc::BTreeSet` when none maps it.
+  pub(crate) fn is_btree(&self, def: DefId) -> bool {
+    self.effective_map_kind(def) == Some(MapKind::BTree)
+      || self.effective_set_kind(def) == Some(SetKind::BTree)
   }
 
-  /// Whether a generic route on `def` conservatively holds its type arguments by value in the
-  /// recursion graph (design §5.3): true only for a scalar `@extern(lang: "rust")` generic (not
-  /// overridden by schema `@repr(for:)`) that is neither a schema collection (`@map`/`@set`) nor a
-  /// known heap-indirected or collection Rust type (`Vec`, `Box`, standard map/set, or recorded
-  /// `Facts` collection).
-  pub(crate) fn extern_holds_args_by_value(
-    &self,
-    model: &Model,
-    facts: &Facts,
-    def: DefId,
-  ) -> bool {
-    if self.schema(def).is_some() {
-      return false;
+  /// Whether a generic route on `def` holds its type arguments by value in the recursion graph:
+  /// what the path holds, whichever directive wrote it, and never a schema collection's.
+  pub(crate) fn holds_args_by_value(&self, model: &Model, facts: &Facts, def: DefId) -> bool {
+    model.def(def).collection().is_none()
+      && self.valid(def).is_some_and(|route| route.holds_args(facts))
+  }
+}
+
+/// Reads the route `text`, written at `at`, that maps `def`, reporting what refuses it.
+fn read_route(cx: &mut Cx<'_>, def: Def<'_>, text: &str, at: Location, tree: &Tree) -> ParsedRoute {
+  let arity = Some(def.type_params().count()).filter(|&count| count > 0);
+  match Route::read(text, at, arity, &[], tree) {
+    Ok(route) => ParsedRoute::Ok(Rc::new(route)),
+    Err(diagnostic) => {
+      cx.report(*diagnostic);
+      ParsedRoute::Invalid
     }
-    let Some(ParsedRoute::Ok(route)) = self.extern_of(def) else {
-      return false;
-    };
-    let RustString::Path(path) = route.as_ref() else {
-      return false;
-    };
-    let target_def = model.def(def);
-    if target_def.collection().is_some() {
-      return false;
-    }
-    let arity = target_def.type_params().count();
-    let key = canonical_path(path, arity);
-    !is_heap_or_collection_key(&key, facts)
   }
 }
 
@@ -326,26 +269,28 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
 
       // Precedence step 1: the position's own `@repr(lang: "rust", type: …)`.
       if let Some((text, arg_at)) = position_repr(model, member) {
-        let parsed = match parse_type_string(text, arg_at, false) {
-          Ok(RustString::Type(ty)) => ty,
-          Ok(RustString::Path(_)) => unreachable!("non-generic parse returns Type"),
+        let names = cx.tables().names();
+        let scope: Vec<String> = owner
+          .type_params()
+          .filter_map(|param| names.type_param(owner.id(), param.index()))
+          .map(|ident| ident.unraw().to_string())
+          .collect();
+        let route = match Route::read(text, arg_at, None, &scope, cx.tables().tree()) {
+          Ok(route) => Rc::new(route),
           Err(diagnostic) => {
             cx.report(*diagnostic);
             return None;
           }
         };
-        let key = canonical(&parsed);
-        if !check_routed_std_alternative(cx, &key, arg_at) {
+        if !check_tier(cx, &route, arg_at) {
           return None;
         }
-        let routed_ty = parsed.clone();
-        let (mut inner_ty, mut inner_lower) = (
-          parsed,
-          Lower::Leaf(Leaf::Routed {
-            key,
-            ty: Box::new(routed_ty),
-          }),
-        );
+        // A string read with no arity is a whole type.
+        let Target::Type(parsed) = route.target() else {
+          return None;
+        };
+        let (mut inner_ty, mut inner_lower) =
+          (parsed.clone(), Lower::Leaf(Leaf::Routed(Rc::clone(&route))));
         if heap {
           let Some(box_path) = cx.tables().tree().heap(Heap::Box) else {
             report_unsupported(
@@ -529,13 +474,8 @@ fn map_named(
   let def = model.def(def_id);
   let reprs = cx.tables().reprs();
 
-  // Step 1: schema `@repr(for:)`.
-  if let Some(route) = reprs.schema(def_id).cloned() {
-    return apply_route(cx, route, def_id, named, at, expr_id);
-  }
-
-  // Step 2: scalar `@extern(lang: "rust")`.
-  if let Some(route) = reprs.extern_of(def_id).cloned() {
+  // Steps 1 and 2: the schema's `@repr(for:)`, then the scalar's `@extern(lang: "rust")`.
+  if let Some(route) = reprs.route(def_id) {
     return apply_route(cx, route, def_id, named, at, expr_id);
   }
 
@@ -639,59 +579,36 @@ fn map_named(
 /// Applies a schema `@repr(for:)` or scalar `@extern(lang: "rust")` route.
 fn apply_route(
   cx: &mut GenCx<'_, '_>,
-  route: ParsedRoute,
+  route: &ParsedRoute,
   def_id: DefId,
   named: NamedTy<'_>,
   at: Location,
   expr_id: Option<TypeExprId>,
 ) -> Option<(Type, Leaf)> {
-  match route {
-    ParsedRoute::Invalid => None,
-    ParsedRoute::Ok(route) => match *route {
-      RustString::Type(ty) => {
-        let key = canonical(&ty);
-        if !check_routed_std_alternative(cx, &key, at) {
-          return None;
-        }
-        let routed_ty = ty.clone();
-        Some((
-          ty,
-          Leaf::Routed {
-            key,
-            ty: Box::new(routed_ty),
-          },
-        ))
-      }
-      RustString::Path(path) => {
-        let mapped = map_type_args(cx, named, at, expr_id)?;
-        let (arg_tys, raw_args): (Vec<Type>, Vec<Lower>) = mapped.into_iter().unzip();
-        let args: Vec<Rc<Lower>> = raw_args.into_iter().map(Rc::new).collect();
-        let ty = apply_path_args(path.clone(), &arg_tys);
-        if !args.iter().any(|arg| arg.mentions_param()) {
-          let concrete_key = canonical(&ty);
-          if !check_routed_std_alternative(cx, &concrete_key, at) {
-            return None;
-          }
-        }
-        let key = canonical_path(&path, arg_tys.len());
-        let collection = cx.model().def(def_id).collection();
-        let holds_args =
-          cx.tables()
-            .reprs()
-            .extern_holds_args_by_value(cx.model(), cx.tables().facts(), def_id);
-        Some((
-          ty,
-          Leaf::ExternGeneric {
-            def: def_id,
-            key,
-            collection,
-            holds_args,
-            args,
-            arg_tys,
-          },
-        ))
-      }
-    },
+  let ParsedRoute::Ok(route) = route else {
+    return None;
+  };
+  if !check_tier(cx, route, at) {
+    return None;
+  }
+  match route.target() {
+    Target::Type(ty) => Some((ty.clone(), Leaf::Routed(Rc::clone(route)))),
+    Target::Path(path) => {
+      let mapped = map_type_args(cx, named, at, expr_id)?;
+      let (arg_tys, raw_args): (Vec<Type>, Vec<Lower>) = mapped.into_iter().unzip();
+      let args: Vec<Rc<Lower>> = raw_args.into_iter().map(Rc::new).collect();
+      let ty = apply_path_args(path.clone(), &arg_tys);
+      Some((
+        ty,
+        Leaf::ExternGeneric {
+          def: def_id,
+          route: Rc::clone(route),
+          collection: cx.model().def(def_id).collection(),
+          args,
+          arg_tys,
+        },
+      ))
+    }
   }
 }
 
@@ -924,7 +841,7 @@ fn complete_rust_type(cx: &GenCx<'_, '_>, ty: Type, lower: Lower) -> RustType {
     &ty,
     &lower,
   );
-  let holds = wrap::holds_of(model, tables.generics(), &lower);
+  let holds = wrap::holds_of(model, tables.generics(), tables.facts(), &lower);
   RustType::from_base(ty, shape, role_views, copy, default, holds, lower)
 }
 
@@ -967,23 +884,27 @@ fn report_unresolved(cx: &mut GenCx<'_, '_>, at: Location) {
   cx.report_unresolved(at, "this type did not resolve");
 }
 
-/// Rejects a routed `String` or concrete `Vec<u8>` whose built-in view or literal constructor
-/// requires a heap path unavailable in the tree's tier (PG7).
-fn check_routed_std_alternative(cx: &mut GenCx<'_, '_>, key: &TypeKey, at: Location) -> bool {
-  let required = match key.as_str() {
-    "alloc :: string :: String" => Some((Heap::String, "this tree's tier has no `String` path")),
-    "alloc :: vec :: Vec < core :: primitive :: u8 >" => {
-      Some((Heap::Vec, "this tree's tier has no `Vec` path"))
-    }
-    _ => None,
+/// Whether the tree's tier has a path for every name of `route` the base knows. A position that
+/// uses a route it has not is `smear::codegen::unsupported` at `at`; a route no position uses is
+/// never asked.
+fn check_tier(cx: &mut GenCx<'_, '_>, route: &Route, at: Location) -> bool {
+  let Some(heap) = route.missing() else {
+    return true;
   };
-  if let Some((heap, message)) = required
-    && cx.tables().tree().heap(heap).is_none()
-  {
-    report_unsupported(cx, at, message);
-    return false;
-  }
-  true
+  let name = heap.name();
+  let tier = cx.tables().tree().tier();
+  let kind = DiagnosticKind::Unsupported;
+  cx.report(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(format!(
+        "this position's Rust type names `{name}`, which this tree's tier, `{tier:?}`, has no path \
+         for"
+      ))
+      .help("name a type the tier has, or raise the tree's tier with `CodegenOptions::with_tier`")
+      .build(),
+  );
+  false
 }
 
 /// Reports `smear::codegen::unsupported` at `at`.

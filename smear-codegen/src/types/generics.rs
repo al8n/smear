@@ -161,7 +161,7 @@ impl Generics {
         TyKind::Named(named) => {
           let target = named.def();
           if reprs.is_routed(target) {
-            if reprs.extern_holds_args_by_value(model, facts, target) {
+            if reprs.holds_args_by_value(model, facts, target) {
               for &arg in named.args() {
                 held_walk.push((owner, arg));
               }
@@ -394,7 +394,7 @@ fn seed_btree_keyed(
         let target = named.def();
         if reprs.is_routed(target) {
           if reprs.is_generic_routed(target) {
-            if reprs.is_btree(model, target)
+            if reprs.is_btree(target)
               && let Some(&first_arg) = named.args().first()
               && let TyKind::Param(param) = model.ty(first_arg).kind()
               && param.def() == owner
@@ -410,7 +410,7 @@ fn seed_btree_keyed(
           }
           continue;
         }
-        if reprs.is_btree(model, target)
+        if reprs.is_btree(target)
           && let Some(&first_arg) = named.args().first()
           && let TyKind::Param(param) = model.ty(first_arg).kind()
           && param.def() == owner

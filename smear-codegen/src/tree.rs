@@ -40,6 +40,22 @@ pub(crate) enum Heap {
   String,
 }
 
+impl Heap {
+  /// The name a program writes.
+  pub(crate) const fn name(self) -> &'static str {
+    match self {
+      Self::Vec => "Vec",
+      Self::Box => "Box",
+      Self::VecMacro => "vec!",
+      Self::BTreeMap => "BTreeMap",
+      Self::BTreeSet => "BTreeSet",
+      Self::HashMap => "HashMap",
+      Self::HashSet => "HashSet",
+      Self::String => "String",
+    }
+  }
+}
+
 /// The tree's tier, and the Rust names its paths are made of: each module's, and each emitted
 /// definition's item's.
 pub(crate) struct Tree {

@@ -7,7 +7,7 @@ use smear_compiler::graphqlx::{Collection, DefId};
 use syn::Type;
 use vitrina_codegen::ViewSpec;
 
-use crate::facts::TypeKey;
+use crate::types::route::Route;
 
 /// The Rust type at one position: the type, wrappers included; its shape for vitrina; how each of
 /// the four view roles reads it; whether it is `Copy` and implements `Default`; and, for a type
@@ -330,20 +330,17 @@ pub(crate) enum Leaf {
     index: u32,
     non_null: bool,
   },
-  /// An extern or schema-routed generic type with its canonical path key, collection flag,
-  /// whether it holds its arguments by value in the recursion graph (true only for non-collection,
-  /// non-heap scalar `@extern` generics), and mapped arguments.
+  /// A generic definition a route maps, with its route, the collection the schema says it is, and
+  /// its mapped arguments.
   ExternGeneric {
     def: DefId,
-    key: TypeKey,
+    route: Rc<Route>,
     collection: Option<Collection>,
-    holds_args: bool,
     args: Vec<Rc<Lower>>,
     arg_tys: Vec<Type>,
   },
-  /// A type chosen by a route (`@repr` at position, `@repr(for:)`, or non-generic `@extern`),
-  /// keeping both its canonical key and its exact user-supplied Rust type.
-  Routed { key: TypeKey, ty: Box<Type> },
+  /// A whole type a route chose.
+  Routed(Rc<Route>),
 }
 
 /// How a value lowers at a type the base built, which the lowering of defaults reads (design
@@ -371,6 +368,8 @@ impl Lower {
         }
         Self::Leaf(leaf) => match leaf {
           Leaf::Param { .. } => return true,
+          // Its string names the parameter.
+          Leaf::Routed(route) if route.is_open() => return true,
           Leaf::Map { key, value, .. } => {
             stack.push(key.as_ref());
             stack.push(value.as_ref());

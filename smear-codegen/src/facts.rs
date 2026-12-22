@@ -210,33 +210,6 @@ pub(crate) fn std_set_kind(key: &TypeKey) -> Option<SetKind> {
   }
 }
 
-/// Canonical `TypeKey` for one of the five base generic types (`Vec`, `BTreeMap`, `HashMap`,
-/// `BTreeSet`, `HashSet`).
-pub(crate) fn std_generic_key(heap: Heap, arity: usize) -> TypeKey {
-  let path: Path = match heap {
-    Heap::Vec => parse_quote!(::std::vec::Vec),
-    Heap::BTreeMap => parse_quote!(::std::collections::BTreeMap),
-    Heap::HashMap => parse_quote!(::std::collections::HashMap),
-    Heap::BTreeSet => parse_quote!(::std::collections::BTreeSet),
-    Heap::HashSet => parse_quote!(::std::collections::HashSet),
-    _ => unreachable!("only the five collection/list types have std generic keys"),
-  };
-  canonical_path(&path, arity)
-}
-
-/// Matches a canonical generic path key against the five base generic types (`Vec`, `BTreeMap`,
-/// `HashMap`, `BTreeSet`, `HashSet`).
-pub(crate) fn std_generic_for_key(key: &TypeKey) -> Option<(Heap, usize)> {
-  match key.as_str() {
-    "alloc :: vec :: Vec#1" => Some((Heap::Vec, 1)),
-    "alloc :: collections :: BTreeMap#2" => Some((Heap::BTreeMap, 2)),
-    "std :: collections :: HashMap#2" => Some((Heap::HashMap, 2)),
-    "alloc :: collections :: BTreeSet#1" => Some((Heap::BTreeSet, 1)),
-    "std :: collections :: HashSet#1" => Some((Heap::HashSet, 1)),
-    _ => None,
-  }
-}
-
 /// Whether `key` is the canonical generic key of one of the four standard map/set collections.
 pub(crate) fn is_std_map_or_set_key(key: &TypeKey) -> bool {
   std_map_kind(key).is_some() || std_set_kind(key).is_some()
@@ -255,6 +228,13 @@ pub(crate) fn is_std_map_or_set_stem(key: &TypeKey) -> bool {
         | "std :: collections :: HashSet"
     )
   })
+}
+
+/// Whether `path`'s type is `Vec` or one of the four standard map/set collections, whose identity
+/// impl may be generic whatever its arguments: none bounds its parameters.
+pub(crate) fn is_std_container(path: &Path) -> bool {
+  let key = canonical_path(path, 0);
+  key.as_str() == "alloc :: vec :: Vec#0" || is_std_map_or_set_stem(&key)
 }
 
 /// Whether `key` is a known heap-indirected or collection generic (`Vec`, `Box`, standard map/set,
@@ -407,7 +387,7 @@ fn push_segment_types<'a>(arguments: &'a PathArguments, stack: &mut Vec<&'a Type
 }
 
 /// Unwraps `Type::Group` and `Type::Paren` around `ty`.
-fn unwrap_parens(mut ty: &Type) -> &Type {
+pub(crate) fn unwrap_parens(mut ty: &Type) -> &Type {
   loop {
     match ty {
       Type::Group(group) => ty = &group.elem,
@@ -522,6 +502,51 @@ fn normalize_path(path: &Path) -> Path {
     return build_path(&["core", "primitive", prim], PathArguments::None);
   }
   normalize_path_raw(path)
+}
+
+/// A type the base knows, in any of its spellings, by the path that names it from anywhere.
+pub(crate) enum Known {
+  /// `core`'s, which every tier has, by its absolute path with no arguments.
+  Core(Path),
+  /// A heap type, whose path the tree's tier decides.
+  Heap(Heap),
+}
+
+/// The type the base knows that `path` names, whatever its last segment's arguments; `None` for any
+/// other path, and for one with arguments on an earlier segment.
+pub(crate) fn known(path: &Path) -> Option<Known> {
+  let last = path.segments.len().checked_sub(1)?;
+  if !path
+    .segments
+    .iter()
+    .take(last)
+    .all(|seg| seg.arguments.is_none())
+  {
+    return None;
+  }
+  let names = unraw_segments(path);
+  let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+  let core = |segments: &[&str]| {
+    let mut path = build_path(segments, PathArguments::None);
+    path.leading_colon = Some(Default::default());
+    Known::Core(path)
+  };
+  if let Some(stem) = canonical_stem(&refs) {
+    return Some(match stem {
+      ["alloc", "vec", "Vec"] => Known::Heap(Heap::Vec),
+      ["alloc", "string", "String"] => Known::Heap(Heap::String),
+      ["alloc", "boxed", "Box"] => Known::Heap(Heap::Box),
+      ["alloc", "collections", "BTreeMap"] => Known::Heap(Heap::BTreeMap),
+      ["alloc", "collections", "BTreeSet"] => Known::Heap(Heap::BTreeSet),
+      ["std", "collections", "HashMap"] => Known::Heap(Heap::HashMap),
+      ["std", "collections", "HashSet"] => Known::Heap(Heap::HashSet),
+      _ => core(stem),
+    });
+  }
+  if !path.segments[last].arguments.is_none() {
+    return None;
+  }
+  canonical_primitive(&refs).map(|prim| core(&["core", "primitive", prim]))
 }
 
 /// Normalizes `path` as a bare path stem (stripping leading `::` and all generic arguments).

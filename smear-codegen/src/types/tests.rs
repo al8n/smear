@@ -71,7 +71,13 @@ fn the_precedence_is_position_schema_extern_table_item() {
   assert!(reported.is_empty(), "{reported:#?}");
   let model = analysis.model();
 
-  assert_field_ty(&tables, model, "^::app::Query", "pos", parse_quote!(u64));
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "pos",
+    parse_quote!(::core::primitive::u64),
+  );
   assert_field_ty(
     &tables,
     model,
@@ -121,14 +127,14 @@ fn a_positions_string_replaces_the_whole_value_and_nullness_stays() {
     model,
     "^::app::Query",
     "opt",
-    parse_quote!(::core::option::Option<Vec<i64>>),
+    parse_quote!(::core::option::Option<::std::vec::Vec<::core::primitive::i64>>),
   );
   assert_field_ty(
     &tables,
     model,
     "^::app::Query",
     "req",
-    parse_quote!(Vec<i64>),
+    parse_quote!(::std::vec::Vec<::core::primitive::i64>),
   );
 }
 

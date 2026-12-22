@@ -4,50 +4,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
-use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, MemberId, Model};
-use syn::{Ident, Item, Path, Type, ext::IdentExt, parse_quote};
-use tokora::diagnostic::Location;
+use smear_compiler::graphqlx::{DefId, MemberId, Model};
+use syn::{GenericArgument, Ident, Item, Path, PathArguments, Type, ext::IdentExt, parse_quote};
 
 use crate::{
-  CodegenOptions, DiagnosticKind, RustType,
-  facts::{self, TypeKey, canonical, outer_canonical_path},
+  CodegenOptions, RustType,
+  facts::{self, TypeKey, canonical, canonical_path},
   names::{Names, is_camel_case},
-  rust_type::{Leaf, Lower, MapKind, SetKind},
-  tree::{Heap, Tree},
-  types::{Reprs, generics::Generics},
+  rust_type::{Leaf, Lower},
+  tree::Tree,
+  types::generics::Generics,
   walk::{Disposition, Kind},
 };
 
-/// Deduplication key for identity impls in first-reached order.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ImplKey {
+/// One pending identity impl, collected in first-reached order.
+enum Pending {
+  /// A generated item's.
   Generated(DefId),
-  Generic(TypeKey),
-  Concrete(TypeKey),
-}
-
-/// One pending identity impl collected in first-reached order.
-enum PendingImpl {
-  Generated(DefId),
-  StdGeneric {
-    key: TypeKey,
-    heap: Heap,
-    arity: usize,
-    at: Location,
-  },
-  StdConcrete {
-    heap: Heap,
-    at: Location,
-  },
-  ExternGeneric {
-    key: TypeKey,
-    path: Path,
-    arity: usize,
-  },
-  Concrete {
-    outer_generic: Option<TypeKey>,
-    ty: Type,
-  },
+  /// A generic path's, for any arguments: the path as first reached, and the largest count of type
+  /// arguments reached.
+  Generic { path: Path, args: usize },
+  /// One type's.
+  Concrete(Type),
 }
 
 /// The root-module identity `vitrina::Nullness<Scope>` impls built from Stage 7's mapped types.
@@ -67,21 +45,20 @@ impl Identity {
     reason = "Stage 7.5 reads the immutable tables assembled before hooks run"
   )]
   pub(crate) fn build(
-    cx: &mut Cx<'_>,
+    model: &Model,
     dispositions: &[Disposition],
     names: &Names,
     tree: &Tree,
-    reprs: &Reprs,
     generics: &Generics,
     param_defaults: &BTreeMap<(DefId, u32), RustType>,
     field_types: &BTreeMap<MemberId, RustType>,
     options: &CodegenOptions,
   ) -> Self {
-    let model = cx.model();
     let mut collector = Collector {
-      reprs,
       generics,
-      seen: BTreeSet::new(),
+      generated: BTreeSet::new(),
+      paths: BTreeMap::new(),
+      concrete: BTreeSet::new(),
       pending: Vec::new(),
     };
 
@@ -101,10 +78,6 @@ impl Identity {
         if !emitted {
           continue;
         }
-        let Some(default_expr) = param.default() else {
-          continue;
-        };
-        let at = model.type_expr(default_expr).location();
         if let Some(rt) = param_defaults.get(&(def_id, param.index())) {
           let inner_lower = rt.lower().map(|l| match l {
             Lower::Option(_, inner) => inner.as_ref(),
@@ -125,9 +98,9 @@ impl Identity {
           if generics.is_bounded(def_id, param.index())
             && let Some(target_rt) = terminal
           {
-            collector.record_reached_rust_type(target_rt, at);
+            collector.record_reached_rust_type(target_rt);
           }
-          collector.walk_rust_type(rt.lower(), rt.ty(), at);
+          collector.walk_rust_type(rt);
         }
       }
 
@@ -138,26 +111,12 @@ impl Identity {
       };
       for member_id in members {
         if let Some(rt) = field_types.get(&member_id) {
-          let member = model.member(member_id);
-          let at = member.ty().map_or_else(
-            || member.location(),
-            |expr_id| model.type_expr(expr_id).location(),
-          );
-          collector.walk_rust_type(rt.lower(), rt.ty(), at);
+          collector.walk_rust_type(rt);
         }
       }
     }
 
-    let generic_keys: BTreeSet<TypeKey> = collector
-      .pending
-      .iter()
-      .filter_map(|entry| match entry {
-        PendingImpl::StdGeneric { key, .. } | PendingImpl::ExternGeneric { key, .. } => {
-          Some(key.clone())
-        }
-        _ => None,
-      })
-      .collect();
+    collector.join_concrete();
 
     let vitrina = options.vitrina();
     // Qualify with `self::` so a generic item parameter named `Scope` (or a scope marker configured
@@ -166,50 +125,20 @@ impl Identity {
     let mut items = Vec::new();
     for entry in collector.pending {
       match entry {
-        PendingImpl::Generated(def_id) => {
-          if let Some(item) =
-            emit_generated(cx.model(), names, tree, generics, def_id, &vitrina, &scope)
+        Pending::Generated(def_id) => {
+          if let Some(item) = emit_generated(model, names, tree, generics, def_id, &vitrina, &scope)
           {
             items.push(item);
           }
         }
-        PendingImpl::StdGeneric {
-          heap, arity, at, ..
-        } => {
-          if let Some(path) = tree.heap(heap) {
-            items.push(emit_generic_path(&path, arity, &vitrina, &scope));
-          } else {
-            report_missing_tier_heap(cx, heap, at);
+        Pending::Generic { path, args } => {
+          items.push(emit_generic_path(&path, args, &vitrina, &scope));
+        }
+        Pending::Concrete(ty) => items.push(parse_quote! {
+          impl #vitrina::Nullness<#scope> for #ty {
+            type NonNull = Self;
           }
-        }
-        PendingImpl::StdConcrete { heap, at } => {
-          if let Some(path) = tree.heap(heap) {
-            items.push(parse_quote! {
-              impl #vitrina::Nullness<#scope> for #path {
-                type NonNull = Self;
-              }
-            });
-          } else {
-            report_missing_tier_heap(cx, heap, at);
-          }
-        }
-        PendingImpl::ExternGeneric { path, arity, .. } => {
-          items.push(emit_generic_path(&path, arity, &vitrina, &scope));
-        }
-        PendingImpl::Concrete { outer_generic, ty } => {
-          // CG3: a concrete type whose outer path + arity is a generic key belongs to that key.
-          if outer_generic
-            .as_ref()
-            .is_some_and(|key| generic_keys.contains(key))
-          {
-            continue;
-          }
-          items.push(parse_quote! {
-            impl #vitrina::Nullness<#scope> for #ty {
-              type NonNull = Self;
-            }
-          });
-        }
+        }),
       }
     }
 
@@ -223,46 +152,49 @@ impl Identity {
 }
 
 struct Collector<'a> {
-  reprs: &'a Reprs,
   generics: &'a Generics,
-  seen: BTreeSet<ImplKey>,
-  pending: Vec<PendingImpl>,
+  /// The generated items reached.
+  generated: BTreeSet<DefId>,
+  /// Each generic path reached, by its key, with its place in `pending`.
+  paths: BTreeMap<TypeKey, usize>,
+  /// The concrete types reached.
+  concrete: BTreeSet<TypeKey>,
+  pending: Vec<Pending>,
 }
 
 impl Collector<'_> {
   /// Walks a mapped `RustType` looking for occurrences of generic definitions whose bounded
   /// parameters receive type arguments.
-  fn walk_rust_type(&mut self, lower: Option<&Lower>, _ty: &Type, at: Location) {
-    let Some(lower) = lower else {
-      return;
-    };
-    self.walk_lower(lower, at);
+  fn walk_rust_type(&mut self, rt: &RustType) {
+    if let Some(lower) = rt.lower() {
+      self.walk_lower(lower);
+    }
   }
 
-  fn walk_lower(&mut self, lower: &Lower, at: Location) {
+  fn walk_lower(&mut self, lower: &Lower) {
     match lower {
       Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => {
-        self.walk_lower(inner, at);
+        self.walk_lower(inner);
       }
       Lower::Leaf(leaf) => match leaf {
         Leaf::Map { key, value, .. } => {
-          self.walk_lower(key, at);
-          self.walk_lower(value, at);
+          self.walk_lower(key);
+          self.walk_lower(value);
         }
         Leaf::Set { member, .. } => {
-          self.walk_lower(member, at);
+          self.walk_lower(member);
         }
         Leaf::Generated { def, args, arg_tys } => {
           for (idx, (arg_lower, arg_ty)) in args.iter().zip(arg_tys.iter()).enumerate() {
             if self.generics.is_bounded(*def, idx as u32) {
-              self.record_reached(Some(arg_lower.as_ref()), arg_ty, at);
+              self.record_reached(arg_lower, arg_ty);
             }
-            self.walk_lower(arg_lower, at);
+            self.walk_lower(arg_lower);
           }
         }
         Leaf::ExternGeneric { args, .. } => {
           for arg in args {
-            self.walk_lower(arg, at);
+            self.walk_lower(arg);
           }
         }
         _ => {}
@@ -271,36 +203,31 @@ impl Collector<'_> {
   }
 
   /// Records a mapped `RustType` (base or opaque override) reaching a bounded parameter.
-  fn record_reached_rust_type(&mut self, rt: &RustType, at: Location) {
+  fn record_reached_rust_type(&mut self, rt: &RustType) {
     if let Some(lower) = rt.lower() {
-      self.record_reached(Some(lower), rt.ty(), at);
+      self.record_reached(lower, rt.ty());
       return;
     }
     let target = match rt.shape() {
       crate::Shape::Option { inner } => inner,
       _ => rt.ty(),
     };
-    self.record_opaque(target, at);
+    self.record_opaque(target);
   }
 
   /// Unwraps any outer `Option<…>` on an opaque override type and records its inner concrete key
   /// without emitting an identity impl for `Option` itself.
-  fn record_opaque(&mut self, mut ty: &Type, at: Location) {
+  fn record_opaque(&mut self, mut ty: &Type) {
     while let Some(inner) = facts::unwrap_option_type(ty) {
       ty = inner;
     }
     if !facts::is_option_type(ty) {
-      self.record_concrete(ty, at);
+      self.record_concrete(ty);
     }
   }
 
   /// Records a type reaching a bounded parameter (unwrapping outer `Option` and skipping `P`/`P!`).
-  fn record_reached(&mut self, lower: Option<&Lower>, ty: &Type, at: Location) {
-    let Some(lower) = lower else {
-      self.record_opaque(ty, at);
-      return;
-    };
-
+  fn record_reached(&mut self, lower: &Lower, ty: &Type) {
     // Unwrap outer `Option<T>`: vitrina's blanket `Option<T>` impl delegates to `T`.
     let (inner_lower, inner_ty) = match lower {
       Lower::Option(inner_ty, inner) => (inner.as_ref(), inner_ty.as_ref()),
@@ -308,171 +235,102 @@ impl Collector<'_> {
     };
 
     match inner_lower {
-      // CG5: `P` and `P!` reach no key (Rule 2 bounds `P` instead).
+      // `P` and `P!` reach no key: `P` is bounded instead.
       Lower::Leaf(Leaf::Param { .. }) => {}
-      Lower::Vec(_, _) => {
-        self.record_std_generic(Heap::Vec, 1, at);
-      }
-      Lower::Leaf(Leaf::Map { kind, .. }) => {
-        let heap = match kind {
-          MapKind::BTree => Heap::BTreeMap,
-          MapKind::Hash => Heap::HashMap,
-        };
-        self.record_std_generic(heap, 2, at);
-      }
-      Lower::Leaf(Leaf::Set { kind, .. }) => {
-        let heap = match kind {
-          SetKind::BTree => Heap::BTreeSet,
-          SetKind::Hash => Heap::HashSet,
-        };
-        self.record_std_generic(heap, 1, at);
-      }
       Lower::Leaf(Leaf::Generated { def, .. }) => {
-        if self.seen.insert(ImplKey::Generated(*def)) {
-          self.pending.push(PendingImpl::Generated(*def));
+        if self.generated.insert(*def) {
+          self.pending.push(Pending::Generated(*def));
         }
       }
-      Lower::Leaf(Leaf::ExternGeneric {
-        def, key, arg_tys, ..
-      }) => {
-        if let Some((heap, arity)) = facts::std_generic_for_key(key) {
-          self.record_std_generic(heap, arity, at);
-        } else if let Some(path) = self.reprs.generic_path(*def)
-          && self.seen.insert(ImplKey::Generic(key.clone()))
-        {
-          self.pending.push(PendingImpl::ExternGeneric {
-            key: key.clone(),
-            path: path.clone(),
-            arity: arg_tys.len(),
-          });
+      Lower::Vec(..)
+      | Lower::Leaf(Leaf::Map { .. } | Leaf::Set { .. } | Leaf::ExternGeneric { .. }) => {
+        if let Some((path, args)) = applied_path(inner_ty) {
+          self.record_path(path, args);
         }
       }
       _ => {
         if !facts::is_option_type(inner_ty) {
-          self.record_concrete(inner_ty, at);
+          self.record_concrete(inner_ty);
         }
       }
     }
   }
 
-  fn record_std_generic(&mut self, heap: Heap, arity: usize, at: Location) {
-    let key = facts::std_generic_key(heap, arity);
-    if self.seen.insert(ImplKey::Generic(key.clone())) {
-      self.pending.push(PendingImpl::StdGeneric {
-        key,
-        heap,
-        arity,
-        at,
-      });
-    }
-  }
-
-  fn record_concrete(&mut self, ty: &Type, at: Location) {
-    let outer = outer_canonical_path(ty);
-    // CG3: a concrete type whose outer path + arity is a std generic (e.g. `Vec<u8>`) belongs to
-    // that generic key (`::std::vec::Vec<A0>`).
-    if let Some(ref outer_key) = outer
-      && let Some((heap, arity)) = facts::std_generic_for_key(outer_key)
-    {
-      self.record_std_generic(heap, arity, at);
+  /// Records `path` reached with `args` type arguments.
+  fn record_path(&mut self, path: Path, args: usize) {
+    let key = canonical_path(&path, 0);
+    if let Some(&at) = self.paths.get(&key) {
+      if let Some(Pending::Generic { args: most, .. }) = self.pending.get_mut(at) {
+        *most = args.max(*most);
+      }
       return;
     }
-    let key = canonical(ty);
-    if self.seen.insert(ImplKey::Concrete(key.clone())) {
-      if key.as_str() == "alloc :: string :: String" {
-        self.pending.push(PendingImpl::StdConcrete {
-          heap: Heap::String,
-          at,
-        });
-      } else {
-        let spelled = base_spelling(&key, ty);
-        self.pending.push(PendingImpl::Concrete {
-          outer_generic: outer,
-          ty: spelled,
-        });
+    self.paths.insert(key, self.pending.len());
+    self.pending.push(Pending::Generic { path, args });
+  }
+
+  /// Records the concrete type `ty`. One whose path is a standard container's reaches the path: no
+  /// container bounds its parameters.
+  fn record_concrete(&mut self, ty: &Type) {
+    if let Some((path, args)) = applied_path(ty)
+      && facts::is_std_container(&path)
+    {
+      self.record_path(path, args);
+      return;
+    }
+    if self.concrete.insert(canonical(ty)) {
+      self.pending.push(Pending::Concrete(ty.clone()));
+    }
+  }
+
+  /// Joins each concrete type to its path's impl, where the path has one: two would overlap.
+  fn join_concrete(&mut self) {
+    let mut pending = Vec::with_capacity(self.pending.len());
+    let mut most: BTreeMap<TypeKey, usize> = BTreeMap::new();
+    for entry in core::mem::take(&mut self.pending) {
+      if let Pending::Concrete(ty) = &entry
+        && let Some((path, args)) = applied_path(ty)
+      {
+        let key = canonical_path(&path, 0);
+        if self.paths.contains_key(&key) {
+          let count = most.entry(key).or_default();
+          *count = args.max(*count);
+          continue;
+        }
+      }
+      pending.push(entry);
+    }
+    for entry in &mut pending {
+      if let Pending::Generic { path, args } = entry
+        && let Some(&count) = most.get(&canonical_path(path, 0))
+      {
+        *args = count.max(*args);
       }
     }
+    self.pending = pending;
   }
 }
 
-/// Reports `smear::codegen::unsupported` (PG7) when the selected tier cannot spell a required
-/// standard-library `Nullness` identity impl.
-fn report_missing_tier_heap(cx: &mut Cx<'_>, heap: Heap, at: Location) {
-  let name = match heap {
-    Heap::Vec => "Vec",
-    Heap::BTreeMap => "BTreeMap",
-    Heap::HashMap => "HashMap",
-    Heap::BTreeSet => "BTreeSet",
-    Heap::HashSet => "HashSet",
-    Heap::String => "String",
-    Heap::Box => "Box",
-    Heap::VecMacro => "vec!",
+/// The path of `ty` without its arguments, and their count, when `ty` is a path whose arguments,
+/// one or more, are all types.
+fn applied_path(ty: &Type) -> Option<(Path, usize)> {
+  let Type::Path(ty) = facts::unwrap_parens(ty) else {
+    return None;
   };
-  let kind = DiagnosticKind::Unsupported;
-  cx.report(
-    Diagnostic::builder(kind.code(), at)
-      .severity(kind.severity())
-      .message(format!(
-        "this tree's tier has no `{name}` path for a required `Nullness` implementation"
-      ))
-      .build(),
-  );
-}
-
-/// Returns the base's canonical spelling of a concrete key (design §5.4: `::core::primitive::u64`,
-/// `::packvec::Utf8Bytes`, …), falling back to `fallback`.
-fn base_spelling(key: &TypeKey, fallback: &Type) -> Type {
-  match key.as_str() {
-    "core :: primitive :: bool" => parse_quote!(::core::primitive::bool),
-    "core :: primitive :: char" => parse_quote!(::core::primitive::char),
-    "core :: primitive :: f32" => parse_quote!(::core::primitive::f32),
-    "core :: primitive :: f64" => parse_quote!(::core::primitive::f64),
-    "core :: primitive :: i8" => parse_quote!(::core::primitive::i8),
-    "core :: primitive :: i16" => parse_quote!(::core::primitive::i16),
-    "core :: primitive :: i32" => parse_quote!(::core::primitive::i32),
-    "core :: primitive :: i64" => parse_quote!(::core::primitive::i64),
-    "core :: primitive :: i128" => parse_quote!(::core::primitive::i128),
-    "core :: primitive :: isize" => parse_quote!(::core::primitive::isize),
-    "core :: primitive :: u8" => parse_quote!(::core::primitive::u8),
-    "core :: primitive :: u16" => parse_quote!(::core::primitive::u16),
-    "core :: primitive :: u32" => parse_quote!(::core::primitive::u32),
-    "core :: primitive :: u64" => parse_quote!(::core::primitive::u64),
-    "core :: primitive :: u128" => parse_quote!(::core::primitive::u128),
-    "core :: primitive :: usize" => parse_quote!(::core::primitive::usize),
-    "core :: num :: NonZero < core :: primitive :: i8 >" => {
-      parse_quote!(::core::num::NonZero<::core::primitive::i8>)
-    }
-    "core :: num :: NonZero < core :: primitive :: i16 >" => {
-      parse_quote!(::core::num::NonZero<::core::primitive::i16>)
-    }
-    "core :: num :: NonZero < core :: primitive :: i32 >" => {
-      parse_quote!(::core::num::NonZero<::core::primitive::i32>)
-    }
-    "core :: num :: NonZero < core :: primitive :: i64 >" => {
-      parse_quote!(::core::num::NonZero<::core::primitive::i64>)
-    }
-    "core :: num :: NonZero < core :: primitive :: i128 >" => {
-      parse_quote!(::core::num::NonZero<::core::primitive::i128>)
-    }
-    "core :: num :: NonZero < core :: primitive :: u8 >" => {
-      parse_quote!(::core::num::NonZero<::core::primitive::u8>)
-    }
-    "core :: num :: NonZero < core :: primitive :: u16 >" => {
-      parse_quote!(::core::num::NonZero<::core::primitive::u16>)
-    }
-    "core :: num :: NonZero < core :: primitive :: u32 >" => {
-      parse_quote!(::core::num::NonZero<::core::primitive::u32>)
-    }
-    "core :: num :: NonZero < core :: primitive :: u64 >" => {
-      parse_quote!(::core::num::NonZero<::core::primitive::u64>)
-    }
-    "core :: num :: NonZero < core :: primitive :: u128 >" => {
-      parse_quote!(::core::num::NonZero<::core::primitive::u128>)
-    }
-    "packvec :: Utf8Bytes" => parse_quote!(::packvec::Utf8Bytes),
-    "packvec :: Bytes" => parse_quote!(::packvec::Bytes),
-    _ => fallback.clone(),
+  if ty.qself.is_some() {
+    return None;
   }
+  let mut path = ty.path.clone();
+  let last = path.segments.last_mut()?;
+  let PathArguments::AngleBracketed(arguments) = core::mem::take(&mut last.arguments) else {
+    return None;
+  };
+  let types = arguments
+    .args
+    .iter()
+    .all(|argument| matches!(argument, GenericArgument::Type(_)));
+  (types && !arguments.args.is_empty() && path.segments.iter().all(|seg| seg.arguments.is_none()))
+    .then(|| (path, arguments.args.len()))
 }
 
 /// Emits `impl<A0, …> #vitrina::Nullness<#scope> for #path<A0, …> { type NonNull = Self; }`.

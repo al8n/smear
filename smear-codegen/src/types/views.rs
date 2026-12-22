@@ -81,9 +81,10 @@ fn option_views(inner: &Lower, inner_get: RoleView) -> (RoleView, RoleView) {
 
 #[inline(never)]
 fn vec_views(tree: &Tree, elem_ty: &Type) -> (RoleView, RoleView) {
-  let vec_path = tree
-    .heap(Heap::Vec)
-    .unwrap_or_else(|| parse_quote!(::std::vec::Vec));
+  let Some(vec_path) = tree.heap(Heap::Vec) else {
+    let by_ref = RoleView::new(ViewSpec::ByRef, true);
+    return (by_ref.clone(), by_ref);
+  };
   let get_view = RoleView::new(
     ViewSpec::Pinned(PinnedView::new(
       parse_quote!(&[#elem_ty]),
@@ -206,14 +207,17 @@ fn classify_non_option(
       }
       Leaf::Param { .. } => (Shape::Plain, by_ref(), by_ref(), false, false),
       Leaf::ExternGeneric {
-        key, args, arg_tys, ..
+        route,
+        args,
+        arg_tys,
+        ..
       } => {
         // An open generic carrying a type parameter (e.g. `Holder<u8>` passing param `u8` to
         // `Vec`) must never match a concrete fact entry such as `Vec<primitive::u8>`.
         let info = if args.iter().any(|arg| arg.mentions_param()) {
-          facts.get(key)
+          route.info(facts)
         } else {
-          facts.get(key).or_else(|| facts.get_type(ty))
+          route.info(facts).or_else(|| facts.get_type(ty))
         };
         let shape = match info.and_then(|i| i.collection()) {
           Some(Collection::Map) => Shape::Map {
@@ -228,8 +232,8 @@ fn classify_non_option(
         let (get_view, copy, default) = view_from_info(info);
         (shape, get_view, by_ref(), copy, default)
       }
-      Leaf::Routed { key, .. } => {
-        let info = facts.get(key).or_else(|| facts.get_type(ty));
+      Leaf::Routed(route) => {
+        let info = route.info(facts);
         // A routed position states no collection type arguments (CG11).
         let shape = match info.and_then(|i| i.collection()) {
           Some(Collection::Map) => Shape::Map {

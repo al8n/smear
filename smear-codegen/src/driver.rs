@@ -563,7 +563,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     // 2. The facts recorded about Rust types (using the tree's tier for std alternatives) and the
     // pre-parsed schema `@repr(for:)` and scalar `@extern(lang: "rust")` routes.
     let facts = Facts::builtin(tree.tier());
-    let reprs = Reprs::read(cx);
+    let reprs = Reprs::read(cx, &tree);
     // 6. Bounded, held-by-value and B-tree-keyed type parameters across generic definitions.
     let generics = Generics::build(model, cx.sources(), &dispositions, &reprs, &facts);
     let mut tables = Box::new(Tables {
@@ -622,11 +622,10 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     }
     // Identity `vitrina::Nullness<Scope>` impls collected in Stage-7 first-reached order.
     let identity = Identity::build(
-      cx,
+      model,
       &tables.dispositions,
       &tables.names,
       &tables.tree,
-      &tables.reprs,
       &tables.generics,
       &param_defaults,
       &field_types,

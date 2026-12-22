@@ -16,11 +16,11 @@ use vitrina_codegen::{CtorModel, Family};
 use crate::{
   RustType, Shape, base,
   base::RustAttrs,
-  facts::{self, Facts},
+  facts::Facts,
   kinds::families::Claims,
   names::Names,
   rust_type::{Leaf, Lower, MapKind, SetKind},
-  values::{is_null_value, opaque_recipe, routed_literal_text, routed_primitive, substitute_lower},
+  values::{is_null_value, opaque_recipe, routed_literal_text, substitute_lower},
   walk::{Disposition, Kind},
 };
 
@@ -544,14 +544,14 @@ fn analyze_field_default(
             },
             Leaf::Param { .. } => const_ok = false,
             Leaf::ExternGeneric {
-              key,
+              route,
               collection,
               args,
               ..
             } => match (collection, args.as_slice(), value.kind()) {
               (Some(Collection::Map), [key_lower, val_lower], ValueKind::Map(entries)) => {
                 if entries.is_empty() {
-                  if facts::std_map_kind(key) != Some(MapKind::BTree) {
+                  if route.map_kind() != Some(MapKind::BTree) {
                     const_ok = false;
                   }
                 } else {
@@ -567,7 +567,7 @@ fn analyze_field_default(
               }
               (Some(Collection::Set), [member], ValueKind::Set(items)) => {
                 if items.is_empty() {
-                  if facts::std_set_kind(key) != Some(SetKind::BTree) {
+                  if route.set_kind() != Some(SetKind::BTree) {
                     const_ok = false;
                   }
                 } else {
@@ -582,11 +582,10 @@ fn analyze_field_default(
               }
               _ => const_ok = false,
             },
-            Leaf::Routed { key, .. } => {
-              if routed_primitive(key).is_none() {
-                let literal_const = env
-                  .facts
-                  .get(key)
+            Leaf::Routed(route) => {
+              if route.primitive().is_none() {
+                let literal_const = route
+                  .info(env.facts)
                   .filter(|info| {
                     info.literal().is_some()
                       && routed_literal_text(env.model, value.kind()).is_some()

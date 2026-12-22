@@ -153,6 +153,32 @@ fn keys_are_canonical() {
 }
 
 #[test]
+fn a_path_reached_at_two_counts_of_arguments_takes_one_impl() {
+  // Two impls would overlap: a map with the default hasher is a map with a hasher.
+  let text = generate_text(
+    "scalar Hashed<K, V, S> @extern(lang: \"rust\", type: \"::std::collections::HashMap\")\n\
+     scalar Pair<A, B> @extern(lang: \"rust\", type: \"crate::Pair\")\n\
+     scalar One @extern(lang: \"rust\", type: \"crate::Pair<u8>\")\n\
+     type Page<T> { first: T! }\n\
+     type Query {\n\
+       a: Page<HashMap<string, Int>>!\n\
+       b: Page<One>!\n\
+       c: Page<Hashed<string, Int, Int>>!\n\
+       d: Page<Pair<Int, Int>>!\n\
+     }\n",
+    &CodegenOptions::new(),
+  );
+  let parsed = syn::parse_file(&text).unwrap();
+  assert_eq!(
+    identity_self_types(&parsed),
+    [
+      "::std::collections::HashMap<A0,A1,A2>",
+      "crate::Pair<A0,A1>",
+    ]
+  );
+}
+
+#[test]
 fn an_extern_generic_key_is_its_path() {
   let text = generate_text(
     "scalar IndexMap<K, V> @map @extern(lang: \"rust\", type: \"indexmap::IndexMap\")\n\

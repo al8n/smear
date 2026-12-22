@@ -43,7 +43,7 @@ pub(crate) fn ordered_enums(
   // Direct closed instantiations of every B-tree collection (built-in or routed via `@extern` /
   // schema `@repr(for:)`).
   for collection_id in model.defs() {
-    if !reprs.is_btree(model, collection_id) {
+    if !reprs.is_btree(collection_id) {
       continue;
     }
     for &ty_id in model.instantiations(collection_id) {
@@ -135,7 +135,7 @@ pub(crate) fn ordered_enums(
           let target = named.def();
           if reprs.is_routed(target) {
             if reprs.is_generic_routed(target) {
-              if reprs.is_btree(model, target)
+              if reprs.is_btree(target)
                 && let Some(&key_ty) = named.args().first()
               {
                 mark_if_enum(key_ty);
@@ -144,7 +144,7 @@ pub(crate) fn ordered_enums(
             }
             continue;
           }
-          if reprs.is_btree(model, target)
+          if reprs.is_btree(target)
             && let Some(&key_ty) = named.args().first()
           {
             mark_if_enum(key_ty);

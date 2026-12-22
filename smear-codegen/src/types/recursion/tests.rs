@@ -283,6 +283,22 @@ fn generic_schema_repr_and_heap_extern_do_not_add_unnecessary_boxes() {
     "Vec-routed Wrapper<Node!>! must not be wrapped in Box"
   );
 
+  // Routed to a path that may hold its argument inline, the cycle needs a box.
+  let inline = analyze(&[(
+    "schema.graphqlx",
+    "extend schema @repr(for: Wrapper, lang: \"rust\", type: \"crate::Inline\")\n\
+     type Wrapper<T> { v: T! }\n\
+     type Node { w: Wrapper<Node!>! }\n",
+  )]);
+  let (tables_inline, reported_inline) = begin(&inline, &waive_query_root());
+  assert!(reported_inline.is_empty(), "{reported_inline:#?}");
+  assert!(
+    tables_inline
+      .boxes()
+      .boxed(field_id(inline.model(), "^::app::Node", "w")),
+    "Wrapper<Node!>! routed to `crate::Inline` must be wrapped in Box"
+  );
+
   // An `@extern` generic targeting `std::vec::Vec` likewise breaks the cycle without boxing.
   let extern_vec = analyze(&[(
     "schema.graphqlx",

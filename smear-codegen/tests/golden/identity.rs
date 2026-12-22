@@ -763,11 +763,11 @@ pub mod app {
         b: super::app::Page<super::app::User> ,
         c: super::app::Page< ::core::option::Option<super::app::Color> > ,
         d: super::app::Page< ::core::option::Option< ::core::primitive::i32> > ,
-        e: super::app::Page< ::core::option::Option<String> > ,
+        e: super::app::Page< ::core::option::Option< ::std::string::String> > ,
         f: super::app::Page< ::core::option::Option<super::app::Page< ::core::option::Option<super::app::User> > > > ,
         h: super::app::Page< ::core::option::Option<super::app::Wrap< ::core::option::Option<super::app::User> > > > ,
         i: super::app::Page< ::std::vec::Vec< ::core::option::Option<super::app::User> > > ,
-        l: super::app::Page< ::core::option::Option< ::std::collections::HashMap<String, ::core::option::Option< ::core::primitive::i32> > > > ,
+        l: super::app::Page< ::core::option::Option< ::std::collections::HashMap< ::std::string::String, ::core::option::Option< ::core::primitive::i32> > > > ,
     }
     impl Query {
         /// Creates a new `Query`.
@@ -779,11 +779,11 @@ pub mod app {
             b: super::app::Page<super::app::User> ,
             c: super::app::Page< ::core::option::Option<super::app::Color> > ,
             d: super::app::Page< ::core::option::Option< ::core::primitive::i32> > ,
-            e: super::app::Page< ::core::option::Option<String> > ,
+            e: super::app::Page< ::core::option::Option< ::std::string::String> > ,
             f: super::app::Page< ::core::option::Option<super::app::Page< ::core::option::Option<super::app::User> > > > ,
             h: super::app::Page< ::core::option::Option<super::app::Wrap< ::core::option::Option<super::app::User> > > > ,
             i: super::app::Page< ::std::vec::Vec< ::core::option::Option<super::app::User> > > ,
-            l: super::app::Page< ::core::option::Option< ::std::collections::HashMap<String, ::core::option::Option< ::core::primitive::i32> > > >
+            l: super::app::Page< ::core::option::Option< ::std::collections::HashMap< ::std::string::String, ::core::option::Option< ::core::primitive::i32> > > >
         ) -> Self {
             Self { a, b, c, d, e, f, h, i, l, }
         }
@@ -990,31 +990,37 @@ pub mod app {
             self
         }
         /// Returns a reference to `e`.
-        pub const fn e(&self,) -> &super::app::Page< ::core::option::Option<String> > {
+        pub const fn e(
+            &self,
+        ) -> &super::app::Page< ::core::option::Option< ::std::string::String> > {
             &self.e
         }
         /// Returns a mutable reference to `e`.
-        pub const fn e_mut(&mut self,) -> &mut super::app::Page< ::core::option::Option<String> > {
+        pub const fn e_mut(
+            &mut self,
+        ) -> &mut super::app::Page< ::core::option::Option< ::std::string::String> > {
             &mut self.e
         }
         /// Returns a reference to `e`.
-        pub const fn e_ref(&self,) -> &super::app::Page< ::core::option::Option<String> > {
+        pub const fn e_ref(
+            &self,
+        ) -> &super::app::Page< ::core::option::Option< ::std::string::String> > {
             &self.e
         }
         /// Returns a mutable reference to `e`.
         pub const fn e_ref_mut(
             &mut self,
-        ) -> &mut super::app::Page< ::core::option::Option<String> > {
+        ) -> &mut super::app::Page< ::core::option::Option< ::std::string::String> > {
             &mut self.e
         }
         /// Returns `e` by value, consuming `self`.
-        pub fn into_e(self,) -> super::app::Page< ::core::option::Option<String> > {
+        pub fn into_e(self,) -> super::app::Page< ::core::option::Option< ::std::string::String> > {
             self.e
         }
         /// Sets `e`.
         pub fn set_e(
             &mut self,
-            __vitrina_value: super::app::Page< ::core::option::Option<String> >
+            __vitrina_value: super::app::Page< ::core::option::Option< ::std::string::String> >
         ) -> &mut Self {
             self.e = __vitrina_value;
             self
@@ -1023,7 +1029,7 @@ pub mod app {
         #[must_use]
         pub fn with_e(
             mut self,
-            __vitrina_value: super::app::Page< ::core::option::Option<String> >
+            __vitrina_value: super::app::Page< ::core::option::Option< ::std::string::String> >
         ) -> Self {
             self.e = __vitrina_value;
             self
@@ -1032,7 +1038,7 @@ pub mod app {
         pub fn update_e(
             &mut self,
             __vitrina_f: impl ::core::ops::FnOnce(
-                &mut super::app::Page< ::core::option::Option<String> >
+                &mut super::app::Page< ::core::option::Option< ::std::string::String> >
             )
         ) -> &mut Self {
             __vitrina_f(&mut self.e);
@@ -1212,37 +1218,37 @@ pub mod app {
         /// Returns a reference to `l`.
         pub const fn l(
             &self,
-        ) -> &super::app::Page< ::core::option::Option< ::std::collections::HashMap<String, ::core::option::Option< ::core::primitive::i32> > > > {
+        ) -> &super::app::Page< ::core::option::Option< ::std::collections::HashMap< ::std::string::String, ::core::option::Option< ::core::primitive::i32> > > > {
             &self.l
         }
         /// Returns a mutable reference to `l`.
         pub const fn l_mut(
             &mut self,
-        ) -> &mut super::app::Page< ::core::option::Option< ::std::collections::HashMap<String, ::core::option::Option< ::core::primitive::i32> > > > {
+        ) -> &mut super::app::Page< ::core::option::Option< ::std::collections::HashMap< ::std::string::String, ::core::option::Option< ::core::primitive::i32> > > > {
             &mut self.l
         }
         /// Returns a reference to `l`.
         pub const fn l_ref(
             &self,
-        ) -> &super::app::Page< ::core::option::Option< ::std::collections::HashMap<String, ::core::option::Option< ::core::primitive::i32> > > > {
+        ) -> &super::app::Page< ::core::option::Option< ::std::collections::HashMap< ::std::string::String, ::core::option::Option< ::core::primitive::i32> > > > {
             &self.l
         }
         /// Returns a mutable reference to `l`.
         pub const fn l_ref_mut(
             &mut self,
-        ) -> &mut super::app::Page< ::core::option::Option< ::std::collections::HashMap<String, ::core::option::Option< ::core::primitive::i32> > > > {
+        ) -> &mut super::app::Page< ::core::option::Option< ::std::collections::HashMap< ::std::string::String, ::core::option::Option< ::core::primitive::i32> > > > {
             &mut self.l
         }
         /// Returns `l` by value, consuming `self`.
         pub fn into_l(
             self,
-        ) -> super::app::Page< ::core::option::Option< ::std::collections::HashMap<String, ::core::option::Option< ::core::primitive::i32> > > > {
+        ) -> super::app::Page< ::core::option::Option< ::std::collections::HashMap< ::std::string::String, ::core::option::Option< ::core::primitive::i32> > > > {
             self.l
         }
         /// Sets `l`.
         pub fn set_l(
             &mut self,
-            __vitrina_value: super::app::Page< ::core::option::Option< ::std::collections::HashMap<String, ::core::option::Option< ::core::primitive::i32> > > >
+            __vitrina_value: super::app::Page< ::core::option::Option< ::std::collections::HashMap< ::std::string::String, ::core::option::Option< ::core::primitive::i32> > > >
         ) -> &mut Self {
             self.l = __vitrina_value;
             self
@@ -1251,7 +1257,7 @@ pub mod app {
         #[must_use]
         pub fn with_l(
             mut self,
-            __vitrina_value: super::app::Page< ::core::option::Option< ::std::collections::HashMap<String, ::core::option::Option< ::core::primitive::i32> > > >
+            __vitrina_value: super::app::Page< ::core::option::Option< ::std::collections::HashMap< ::std::string::String, ::core::option::Option< ::core::primitive::i32> > > >
         ) -> Self {
             self.l = __vitrina_value;
             self
@@ -1260,7 +1266,7 @@ pub mod app {
         pub fn update_l(
             &mut self,
             __vitrina_f: impl ::core::ops::FnOnce(
-                &mut super::app::Page< ::core::option::Option< ::std::collections::HashMap<String, ::core::option::Option< ::core::primitive::i32> > > >
+                &mut super::app::Page< ::core::option::Option< ::std::collections::HashMap< ::std::string::String, ::core::option::Option< ::core::primitive::i32> > > >
             )
         ) -> &mut Self {
             __vitrina_f(&mut self.l);

@@ -1992,7 +1992,7 @@ pub mod app {
         m: ::std::collections::HashMap< ::packvec::Utf8Bytes, ::core::option::Option< ::core::primitive::i32> > ,
         p: super::app::P,
         f: super::app::Filter,
-        std_str: String,
+        std_str: ::std::string::String,
     }
     #[allow(clippy::mutable_key_type)]
     impl NonConstDefaults {
@@ -2024,7 +2024,7 @@ pub mod app {
         }
         #[inline(always)]
         #[allow(clippy::new_without_default)]
-        fn __vitrina_ctor_0_4() -> String {
+        fn __vitrina_ctor_0_4() -> ::std::string::String {
             ::std::string::String::from("x")
         }
         /// Creates a new `NonConstDefaults`.
@@ -2520,29 +2520,29 @@ pub mod app {
             ::std::string::String::as_str(&self.std_str)
         }
         /// Returns a mutable reference to `std_str`.
-        pub const fn std_str_mut(&mut self,) -> &mut String {
+        pub const fn std_str_mut(&mut self,) -> &mut ::std::string::String {
             &mut self.std_str
         }
         /// Returns a reference to `std_str`.
-        pub const fn std_str_ref(&self,) -> &String {
+        pub const fn std_str_ref(&self,) -> & ::std::string::String {
             &self.std_str
         }
         /// Returns a mutable reference to `std_str`.
-        pub const fn std_str_ref_mut(&mut self,) -> &mut String {
+        pub const fn std_str_ref_mut(&mut self,) -> &mut ::std::string::String {
             &mut self.std_str
         }
         /// Returns `std_str` by value, consuming `self`.
-        pub fn into_std_str(self,) -> String {
+        pub fn into_std_str(self,) -> ::std::string::String {
             self.std_str
         }
         /// Sets `std_str`.
-        pub fn set_std_str(&mut self, __vitrina_value: String) -> &mut Self {
+        pub fn set_std_str(&mut self, __vitrina_value: ::std::string::String) -> &mut Self {
             self.std_str = __vitrina_value;
             self
         }
         /// Sets `std_str` and returns `self`.
         #[must_use]
-        pub fn with_std_str(mut self, __vitrina_value: String) -> Self {
+        pub fn with_std_str(mut self, __vitrina_value: ::std::string::String) -> Self {
             self.std_str = __vitrina_value;
             self
         }
@@ -2554,7 +2554,7 @@ pub mod app {
         /// Updates `std_str` in place with `f`.
         pub fn update_std_str(
             &mut self,
-            __vitrina_f: impl ::core::ops::FnOnce(&mut String)
+            __vitrina_f: impl ::core::ops::FnOnce(&mut ::std::string::String)
         ) -> &mut Self {
             __vitrina_f(&mut self.std_str);
             self
@@ -2566,7 +2566,9 @@ pub mod app {
             self
         }
         /// Takes `std_str` out, leaving its default value.
-        pub fn take_std_str(&mut self,) -> String { ::core::mem::take(&mut self.std_str) }
+        pub fn take_std_str(&mut self,) -> ::std::string::String {
+            ::core::mem::take(&mut self.std_str)
+        }
     }
     #[allow(clippy::mutable_key_type)]
     impl ::vitrina::Viewable for NonConstDefaults {

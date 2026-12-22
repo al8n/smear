@@ -7,6 +7,7 @@ use smear_compiler::graphqlx::{DefId, DefKind, Member, Model, Resolution};
 use syn::{Path, Type, parse_quote};
 
 use crate::{
+  facts::Facts,
   rust_type::{Leaf, Lower},
   types::generics::Generics,
 };
@@ -45,9 +46,14 @@ pub(crate) fn wrap_vec(vec_path: &Path, elem_ty: Type, elem: Lower) -> (Type, Lo
 
 /// Collects every recursion-graph node (`Object` or `InputObject`, `@oneOf` included) held by
 /// value inside `lower`: through `Option`, through a generic definition's arguments held by value
-/// (design §5.3), and through an extern generic scalar that is no collection, and never through
-/// `Box`, `Vec`, a collection, or a routed type.
-pub(crate) fn holds_of(model: &Model, generics: &Generics, lower: &Lower) -> Vec<DefId> {
+/// (design §5.3), and through the arguments a generic route holds inline, and never through
+/// `Box`, `Vec`, a collection, or a whole routed type.
+pub(crate) fn holds_of(
+  model: &Model,
+  generics: &Generics,
+  facts: &Facts,
+  lower: &Lower,
+) -> Vec<DefId> {
   let mut out = Vec::new();
   let mut stack = vec![lower];
   while let Some(current) = stack.pop() {
@@ -69,10 +75,11 @@ pub(crate) fn holds_of(model: &Model, generics: &Generics, lower: &Lower) -> Vec
         }
       }
       Lower::Leaf(Leaf::ExternGeneric {
-        holds_args: true,
+        route,
+        collection: None,
         args,
         ..
-      }) => {
+      }) if route.holds_args(facts) => {
         for arg in args.iter().rev() {
           stack.push(arg.as_ref());
         }

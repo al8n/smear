@@ -23,11 +23,11 @@ use vitrina_codegen::Family;
 
 use crate::{
   DiagnosticKind, GenCx, RustType, Shape, base,
-  facts::{self, TypeKey, canonical},
   kinds::{ctor, is_deprecated},
   names::{Names, methods},
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
   tree::Heap,
+  types::route::{Route, RoutedPrim, Target},
 };
 
 pub(crate) mod number;
@@ -73,15 +73,9 @@ pub(crate) fn opaque_recipe(at: &RustType) -> Rc<Lower> {
   Rc::new(match at.shape() {
     Shape::Option { inner } => Lower::Option(
       Box::new(inner.clone()),
-      Rc::new(Lower::Leaf(Leaf::Routed {
-        key: canonical(inner),
-        ty: Box::new(inner.clone()),
-      })),
+      Rc::new(Lower::Leaf(Leaf::Routed(Rc::new(Route::opaque(inner))))),
     ),
-    _ => Lower::Leaf(Leaf::Routed {
-      key: canonical(at.ty()),
-      ty: Box::new(at.ty().clone()),
-    }),
+    _ => Lower::Leaf(Leaf::Routed(Rc::new(Route::opaque(at.ty())))),
   })
 }
 
@@ -197,16 +191,14 @@ fn substitute_lower_inner(
       })),
       Leaf::ExternGeneric {
         def,
-        key,
+        route,
         collection,
-        holds_args,
         args: nested_args,
         arg_tys: nested_tys,
       } => Rc::new(Lower::Leaf(Leaf::ExternGeneric {
         def: *def,
-        key: key.clone(),
+        route: Rc::clone(route),
         collection: *collection,
-        holds_args: *holds_args,
         args: nested_args
           .iter()
           .map(|a| substitute_lower_inner(a, owner, args, bindings))
@@ -338,13 +330,16 @@ fn render_lower_type(cx: &GenCx<'_, '_>, lower: &Lower) -> Option<Type> {
           Some(parse_quote!(#ident))
         }
       }
-      Leaf::ExternGeneric { def, args, .. } => {
-        let path = cx.tables().reprs().generic_path(*def)?.clone();
+      Leaf::ExternGeneric { route, args, .. } => {
+        let path = route.path()?.clone();
         let rendered: Option<Vec<Type>> =
           args.iter().map(|arg| render_lower_type(cx, arg)).collect();
         Some(path_to_type(path, rendered?))
       }
-      Leaf::Routed { ty, .. } => Some((**ty).clone()),
+      Leaf::Routed(route) => match route.target() {
+        Target::Type(ty) => Some(ty.clone()),
+        Target::Path(_) => None,
+      },
     },
   }
 }
@@ -1191,8 +1186,7 @@ fn dispatch_leaf(
       results,
     ),
     Leaf::ExternGeneric {
-      def,
-      key,
+      route,
       collection,
       args,
       ..
@@ -1200,8 +1194,8 @@ fn dispatch_leaf(
       (Some(Collection::Map), [key_lower, val_lower]) => dispatch_map(
         cx,
         value_id,
-        facts::std_map_kind(key),
-        cx.tables().reprs().generic_path(*def).cloned(),
+        route.map_kind(),
+        route.path().cloned(),
         Rc::clone(key_lower),
         Rc::clone(val_lower),
         work,
@@ -1210,8 +1204,8 @@ fn dispatch_leaf(
       (Some(Collection::Set), [member]) => dispatch_set(
         cx,
         value_id,
-        facts::std_set_kind(key),
-        cx.tables().reprs().generic_path(*def).cloned(),
+        route.set_kind(),
+        route.path().cloned(),
         Rc::clone(member),
         work,
         results,
@@ -1228,8 +1222,8 @@ fn dispatch_leaf(
       report_unlowered_value(cx, value_id);
       None
     }
-    Leaf::Routed { key, .. } => {
-      let lowered = lower_routed(cx, value_id, key)?;
+    Leaf::Routed(route) => {
+      let lowered = lower_routed(cx, value_id, route)?;
       push_leaf(results, lowered);
       Some(())
     }
@@ -1570,13 +1564,13 @@ fn dispatch_input_object(
 
 /// Lowers a value at a routed type (`@repr` at position, `@repr(for:)`, non-generic `@extern`, or
 /// an opaque `RustType` override).
-fn lower_routed(cx: &mut GenCx<'_, '_>, value_id: ValueId, key: &TypeKey) -> Option<Lowered> {
+fn lower_routed(cx: &mut GenCx<'_, '_>, value_id: ValueId, route: &Route) -> Option<Lowered> {
   let model = cx.model();
   let value = model.value(value_id);
   let at = value.location();
 
   // PG8: primitive leaves run their range / finiteness check even when reached via a route.
-  if let Some(prim) = routed_primitive(key) {
+  if let Some(prim) = route.primitive() {
     return match (prim, value.kind()) {
       (RoutedPrim::Bool, ValueKind::Bool(flag)) => Some(Lowered {
         expr: parse_quote!(#flag),
@@ -1609,7 +1603,7 @@ fn lower_routed(cx: &mut GenCx<'_, '_>, value_id: ValueId, key: &TypeKey) -> Opt
   }
 
   // Recorded literal constructor (design §8.2: e.g. `String::from` for `@repr(for: string, …)`).
-  if let Some(info) = cx.tables().facts().get(key)
+  if let Some(info) = route.info(cx.tables().facts())
     && let Some(ctor_path) = info.literal()
     && let Some(text) = routed_literal_text(model, value.kind())
   {
@@ -1624,77 +1618,7 @@ fn lower_routed(cx: &mut GenCx<'_, '_>, value_id: ValueId, key: &TypeKey) -> Opt
     });
   }
 
-  // Opaque overrides targeting `String` on a tier without `String` report PG7 unsupported rather
-  // than falling back to a higher tier's `String::from`.
-  if key.as_str() == "alloc :: string :: String"
-    && cx.tables().tree().heap(Heap::String).is_none()
-    && routed_literal_text(model, value.kind()).is_some()
-  {
-    report_unsupported(cx, at, "this tree's tier has no `String` path");
-    return None;
-  }
-
   report_unlowered_value(cx, value_id)
-}
-
-/// Canonical fixed-width primitive identified from a routed [`TypeKey`].
-#[derive(Clone, Copy)]
-pub(crate) enum RoutedPrim {
-  Bool,
-  Char,
-  Int { signed: bool, width: u32 },
-  Float(FloatWidth),
-}
-
-/// Matches a canonical [`TypeKey`] against Rust's fixed-width primitives (PG8).
-pub(crate) fn routed_primitive(key: &TypeKey) -> Option<RoutedPrim> {
-  Some(match key.as_str() {
-    "core :: primitive :: bool" => RoutedPrim::Bool,
-    "core :: primitive :: char" => RoutedPrim::Char,
-    "core :: primitive :: i8" => RoutedPrim::Int {
-      signed: true,
-      width: 8,
-    },
-    "core :: primitive :: i16" => RoutedPrim::Int {
-      signed: true,
-      width: 16,
-    },
-    "core :: primitive :: i32" => RoutedPrim::Int {
-      signed: true,
-      width: 32,
-    },
-    "core :: primitive :: i64" => RoutedPrim::Int {
-      signed: true,
-      width: 64,
-    },
-    "core :: primitive :: i128" => RoutedPrim::Int {
-      signed: true,
-      width: 128,
-    },
-    "core :: primitive :: u8" => RoutedPrim::Int {
-      signed: false,
-      width: 8,
-    },
-    "core :: primitive :: u16" => RoutedPrim::Int {
-      signed: false,
-      width: 16,
-    },
-    "core :: primitive :: u32" => RoutedPrim::Int {
-      signed: false,
-      width: 32,
-    },
-    "core :: primitive :: u64" => RoutedPrim::Int {
-      signed: false,
-      width: 64,
-    },
-    "core :: primitive :: u128" => RoutedPrim::Int {
-      signed: false,
-      width: 128,
-    },
-    "core :: primitive :: f32" => RoutedPrim::Float(FloatWidth::F32),
-    "core :: primitive :: f64" => RoutedPrim::Float(FloatWidth::F64),
-    _ => return None,
-  })
 }
 
 /// Extracts the single text passed to a routed type's literal constructor (design §8.2, T11).
