@@ -118,6 +118,8 @@ pub(crate) struct TxQueue {
   queued: u64,
   /// Octets ever reported written, spliced ones aside.
   written: u64,
+  /// Octets ever reported written, spliced ones included.
+  moved: u64,
 }
 
 /// `n` as the counters count. No target this crate builds for has a `usize` past `u64`.
@@ -188,6 +190,7 @@ impl TxQueue {
       high_water: usize::try_from(high_water.get()).unwrap_or(usize::MAX),
       queued: 0,
       written: 0,
+      moved: 0,
     }
   }
 
@@ -319,6 +322,7 @@ impl TxQueue {
         *consumed = consumed.saturating_add(n);
         self.bytes = self.bytes.saturating_sub(n);
         self.written = self.written.saturating_add(octets(n));
+        self.moved = self.moved.saturating_add(octets(n));
         let is_gone = buf.is_empty();
         if is_gone {
           let _ = self.segments.pop_front();
@@ -334,6 +338,7 @@ impl TxQueue {
         };
         splice.offset = next_offset;
         splice.n = remaining;
+        self.moved = self.moved.saturating_add(n);
         let is_gone = splice.n == 0;
         if is_gone {
           let _ = self.segments.pop_front();
@@ -362,6 +367,13 @@ impl TxQueue {
   #[inline]
   pub(crate) const fn written(&self) -> u64 {
     self.written
+  }
+
+  /// Octets ever reported written, spliced ones included: how far the client has read. It has no
+  /// place in [`queued`](Self::queued) to be compared with.
+  #[inline]
+  pub(crate) const fn moved(&self) -> u64 {
+    self.moved
   }
 
   /// Total queued in-memory bytes (excluding spliced payload).

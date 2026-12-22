@@ -123,14 +123,9 @@ impl<A: App> Connection<A> {
       Timer::RequestRate => (starved && invited)
         .then(|| Row::window(options.rate_window(), self.read, End::RequestWindow)),
       Timer::WriteStall => (!self.tx.is_empty())
-        .then(|| Row::since(options.write_stall_timeout(), self.tx.written(), End::Cut)),
-      Timer::ResponseRate => (!self.tx.is_empty()).then(|| {
-        Row::window(
-          options.rate_window(),
-          self.tx.written(),
-          End::ResponseWindow,
-        )
-      }),
+        .then(|| Row::since(options.write_stall_timeout(), self.tx.moved(), End::Cut)),
+      Timer::ResponseRate => (!self.tx.is_empty())
+        .then(|| Row::window(options.rate_window(), self.tx.moved(), End::ResponseWindow)),
       Timer::Linger => (matches!(self.level, TransportState::Lingering) && self.tx.is_empty())
         .then(|| Row::since(options.linger_timeout(), 0, End::Close)),
       Timer::Expiry => self
@@ -185,7 +180,7 @@ impl<A: App> Connection<A> {
         }
       }
       End::ResponseWindow => {
-        if self.lags(timer, self.tx.written(), self.options.min_response_rate()) {
+        if self.lags(timer, self.tx.moved(), self.options.min_response_rate()) {
           self.events.push_back(Event::LimitHit {
             limit: LimitKind::ResponseRate,
           });
