@@ -2,7 +2,7 @@
 
 use crate::{
   App, Connection, Denial, EndReason, Event, StaleKind, Ticket,
-  binding::{BoundHandle, Pending},
+  binding::BoundHandle,
   connection::waits::Bound,
   http::exchange::Stage,
   ws::{close::Code, socket::Drain},
@@ -34,7 +34,10 @@ impl<A: App> Connection<A> {
   /// What `ticket` names now.
   fn named(&self, ticket: Ticket) -> Named {
     if let Some(socket) = self.phase.socket() {
-      return if socket.pending().map(Pending::ticket) == Some(ticket) {
+      return if socket
+        .pending()
+        .is_some_and(|pending| pending.asked_under(ticket))
+      {
         Named::Question
       } else if socket.bound().map(BoundHandle::ticket) == Some(ticket) {
         Named::Principal
@@ -51,15 +54,15 @@ impl<A: App> Connection<A> {
     let Some(exchange) = self.phase.exchange() else {
       return Named::Nothing;
     };
-    let (own, named) = match &exchange.stage {
-      Stage::Asked { pending } => (pending.ticket(), Named::Question),
-      Stage::Reading { bound }
-      | Stage::Ready { bound, .. }
-      | Stage::Download { bound, .. }
-      | Stage::Running { bound, .. } => (bound.ticket(), Named::Principal),
-      Stage::Upgrading { .. } | Stage::Answered => return Named::Nothing,
-    };
-    if own == ticket { named } else { Named::Nothing }
+    if let Stage::Asked { pending } = &exchange.stage
+      && pending.asked_under(ticket)
+    {
+      Named::Question
+    } else if exchange.bound().map(BoundHandle::ticket) == Some(ticket) {
+      Named::Principal
+    } else {
+      Named::Nothing
+    }
   }
 
   /// Withdraws the principal that answers, or answered, `ticket`.

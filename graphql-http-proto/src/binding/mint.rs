@@ -335,12 +335,13 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-  /// The ticket of this question, which a revocation that overtakes its answer names it by.
+  /// Whether this question was asked under `ticket`, by which a revocation that overtakes its answer
+  /// names it.
   ///
-  /// It is never what [`authenticated`] is given beside this question: that is the ticket the
-  /// answer carries, and this one would redeem any answer.
-  pub(crate) fn ticket(&self) -> Ticket {
-    self.ticket
+  /// The ticket itself is not lent. [`authenticated`] is given the one the answer carries, and given
+  /// this question's own it would redeem any answer.
+  pub(crate) fn asked_under(&self, ticket: Ticket) -> bool {
+    self.ticket == ticket
   }
 }
 
