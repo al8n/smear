@@ -299,17 +299,17 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
     if let Some(expr) = cx.tables().rust_attrs().default(field.id()) {
       model.set_default(FieldDefault::new(DefaultSource::Value(expr.clone())));
     } else if let Some(value_id) = field.default() {
-      if let Some(lowered) = values::lower(cx, owner.id(), value_id, rt) {
-        // Whether `new` is `const` is `kinds::ctor`'s answer, from a second copy of the lowering's
-        // rules: the two are to be merged. Until then, an answer more hopeful than the lowering is
-        // refused, since the output would not compile.
-        if !lowered.constant && cx.tables().ctors().is_const(owner.id()) {
-          report_const_mismatch(cx, value_id);
+      match values::lower(cx, owner.id(), value_id, rt) {
+        Ok(lowered) => {
+          // Whether `new` is `const` is `kinds::ctor`'s answer, from a second copy of the lowering's
+          // rules: the two are to be merged. Until then, an answer more hopeful than the lowering is
+          // refused, since the output would not compile.
+          if !lowered.constant && cx.tables().ctors().is_const(owner.id()) {
+            report_const_mismatch(cx, value_id);
+          }
+          model.set_default(FieldDefault::new(DefaultSource::Value(lowered.expr)));
         }
-        model.set_default(FieldDefault::new(DefaultSource::Value(lowered.expr)));
-      } else {
-        let at = cx.model().value(value_id).location();
-        cx.lose(at, "the Rust expression of this default");
+        Err(refused) => cx.refuse(&refused, cx.model().value(value_id).location()),
       }
     } else if ctor::is_option_field(rt) {
       model.push_ctor_role(

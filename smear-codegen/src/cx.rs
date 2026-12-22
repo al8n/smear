@@ -12,7 +12,7 @@ use vitrina_codegen::{FieldModel, VariantModel};
 
 use crate::{
   CodegenOptions, DiagnosticKind, Generator, Items, Position, RustType, TypeInfo, driver::Tables,
-  tree, types::render::Render,
+  tree, types::render::Render, values::Refused,
 };
 
 /// Set of already-reported unresolved `(source_id, span)` keys shared across stages and hooks.
@@ -122,6 +122,17 @@ impl<'w, 'a> GenCx<'w, 'a> {
         )
         .build(),
     );
+  }
+
+  /// Reports why the default at `at` has no Rust expression, for the hook that asks for it, and
+  /// records that the item being emitted lacks it.
+  pub(crate) fn refuse(&mut self, refused: &Refused, at: Location) {
+    match refused {
+      Refused::Unresolved(value) => self.report_unresolved(*value, "this value did not resolve"),
+      Refused::Report(diagnostic) => self.report((**diagnostic).clone()),
+      Refused::Missing => {}
+    }
+    self.lose(at, "the Rust expression of this default");
   }
 
   /// The model the walk reads, borrowed for as long as the analysis is, so that a hook may hold a

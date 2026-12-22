@@ -45,16 +45,34 @@ pub(crate) struct Lowered {
   pub(crate) constant: bool,
 }
 
-/// Lowers `value_id` at `at` iteratively with bounded expression depth (design §8.2, PG6).
-///
-/// Reports `smear::codegen::unlowered-value`, `smear::codegen::unresolved`, or
-/// `smear::codegen::unsupported` and returns `None` when the value has no Rust expression.
+/// Why a value has no Rust expression. The lowering reports nothing: whoever asks for the expression
+/// does, through [`GenCx::refuse`], so a default that no hook asks for is no error.
+#[derive(Clone, Debug)]
+pub(crate) enum Refused {
+  /// `smear::codegen::unresolved`, at this value.
+  Unresolved(Location),
+  /// This report.
+  Report(Box<Diagnostic>),
+  /// A name, a type or a method plan the expression needs is missing, which an earlier stage
+  /// reported.
+  Missing,
+}
+
+impl Refused {
+  /// Refused with `diagnostic`.
+  fn report(diagnostic: Diagnostic) -> Self {
+    Self::Report(Box::new(diagnostic))
+  }
+}
+
+/// The Rust expression of `value_id` at the type `at`, as the module `cx` emits names it, or why it
+/// has none. No walk recurses, and the expression nests to a bounded depth.
 pub(crate) fn lower(
-  cx: &mut GenCx<'_, '_>,
+  cx: &GenCx<'_, '_>,
   owner_def: DefId,
   value_id: ValueId,
   at: &RustType,
-) -> Option<Lowered> {
+) -> Result<Lowered, Refused> {
   lower_iterative(cx, owner_def, value_id, Rc::clone(at.lower()))
 }
 
@@ -357,11 +375,11 @@ enum Task {
 
 /// Lowers `value_id` against `root_recipe` iteratively using an explicit work stack.
 fn lower_iterative(
-  cx: &mut GenCx<'_, '_>,
+  cx: &GenCx<'_, '_>,
   owner_def: DefId,
   value_id: ValueId,
   root_recipe: Rc<Lower>,
-) -> Option<Lowered> {
+) -> Result<Lowered, Refused> {
   let mut work: Vec<Task> = vec![Task::Lower {
     value_id,
     recipe: root_recipe,
@@ -384,8 +402,7 @@ fn lower_iterative(
         Lower::Box(inner) => {
           let at = cx.model().value(value_id).location();
           let Some(box_path) = cx.tables().tree().heap(Heap::Box) else {
-            report_unsupported(cx, at, "this tree's tier has no `Box` path");
-            return None;
+            return Err(unsupported(at, "this tree's tier has no `Box` path"));
           };
           let inner = Rc::clone(inner);
           work.push(Task::WrapBox { box_path });
@@ -395,8 +412,7 @@ fn lower_iterative(
           });
         }
         _ => {
-          report_unlowered_value(cx, value_id);
-          return None;
+          return Err(unlowered_value(cx.model(), value_id));
         }
       },
       Task::WrapSome => {
@@ -668,7 +684,7 @@ fn lower_iterative(
   }
 
   let final_res = results.pop().expect("final lowered value");
-  Some(Lowered {
+  Ok(Lowered {
     expr: hoist.finish(final_res.expr),
     constant: final_res.constant,
   })
@@ -676,64 +692,59 @@ fn lower_iterative(
 
 /// Dispatches one `Task::Lower` step onto `work` or pushes an immediate leaf result onto `results`.
 fn dispatch_lower(
-  cx: &mut GenCx<'_, '_>,
+  cx: &GenCx<'_, '_>,
   owner_def: DefId,
   value_id: ValueId,
   recipe: Rc<Lower>,
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
-) -> Option<()> {
+) -> Result<(), Refused> {
   let model = cx.model();
   let value = model.value(value_id);
   let at = value.location();
 
   if matches!(value.kind(), ValueKind::Unresolved) {
-    cx.report_unresolved(at, "this value did not resolve");
-    return None;
+    return Err(Refused::Unresolved(at));
   }
 
   match recipe.as_ref() {
     Lower::Option(inner) => {
       if is_null_value(value.kind()) {
         results.push(ValueResult::new(option_none_expr(), true, 0));
-        return Some(());
+        return Ok(());
       }
       work.push(Task::WrapSome);
       work.push(Task::Lower {
         value_id,
         recipe: Rc::clone(inner),
       });
-      Some(())
+      Ok(())
     }
     Lower::Box(inner) => {
       let Some(box_path) = cx.tables().tree().heap(Heap::Box) else {
-        report_unsupported(cx, at, "this tree's tier has no `Box` path");
-        return None;
+        return Err(unsupported(at, "this tree's tier has no `Box` path"));
       };
       work.push(Task::WrapBox { box_path });
       work.push(Task::Lower {
         value_id,
         recipe: Rc::clone(inner),
       });
-      Some(())
+      Ok(())
     }
     Lower::Vec(elem_lower) => {
       let ValueKind::List(items) = value.kind() else {
-        report_unlowered_value(cx, value_id);
-        return None;
+        return Err(unlowered_value(model, value_id));
       };
       if items.is_empty() {
         let Some(vec_path) = cx.tables().tree().heap(Heap::Vec) else {
-          report_unsupported(cx, at, "this tree's tier has no `Vec` path");
-          return None;
+          return Err(unsupported(at, "this tree's tier has no `Vec` path"));
         };
         let path = path_append_ident(vec_path, Ident::new("new", Span::call_site()));
         results.push(ValueResult::new(expr_call(path, Vec::new()), true, 1));
-        return Some(());
+        return Ok(());
       }
       let Some(vec_macro) = cx.tables().tree().heap(Heap::VecMacro) else {
-        report_unsupported(cx, at, "this tree's tier has no `vec!` path");
-        return None;
+        return Err(unsupported(at, "this tree's tier has no `vec!` path"));
       };
       work.push(Task::VecNext {
         list_id: value_id,
@@ -742,7 +753,7 @@ fn dispatch_lower(
         next_idx: 0,
         len: items.len(),
       });
-      Some(())
+      Ok(())
     }
     Lower::Leaf(leaf) => dispatch_leaf(cx, owner_def, value_id, leaf, work, results),
   }
@@ -750,13 +761,13 @@ fn dispatch_lower(
 
 /// Dispatches one leaf lowering recipe onto `work` or pushes an immediate result onto `results`.
 fn dispatch_leaf(
-  cx: &mut GenCx<'_, '_>,
+  cx: &GenCx<'_, '_>,
   owner_def: DefId,
   value_id: ValueId,
   leaf: &Leaf,
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
-) -> Option<()> {
+) -> Result<(), Refused> {
   let model = cx.model();
   let value = model.value(value_id);
   let at = value.location();
@@ -765,8 +776,7 @@ fn dispatch_leaf(
   if matches!(value.kind(), ValueKind::Literal(_))
     && matches!(model.ty(value.ty()).kind(), TyKind::Unresolved)
   {
-    cx.report_unresolved(at, "this value did not resolve");
-    return None;
+    return Err(Refused::Unresolved(at));
   }
 
   let push_leaf = |results: &mut Vec<ValueResult>, lowered: Lowered| {
@@ -783,12 +793,9 @@ fn dispatch_leaf(
             constant: true,
           },
         );
-        Some(())
+        Ok(())
       }
-      _ => {
-        report_unlowered_value(cx, value_id);
-        None
-      }
+      _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::Char => match value.kind() {
       ValueKind::Char(ch) => {
@@ -799,12 +806,9 @@ fn dispatch_leaf(
             constant: true,
           },
         );
-        Some(())
+        Ok(())
       }
-      _ => {
-        report_unlowered_value(cx, value_id);
-        None
-      }
+      _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::Int { signed, width } => match value.kind() {
       ValueKind::Int(int) => match number::lower_int(int, *signed, *width) {
@@ -816,17 +820,11 @@ fn dispatch_leaf(
               constant: true,
             },
           );
-          Some(())
+          Ok(())
         }
-        None => {
-          report_primitive_range(cx, at);
-          None
-        }
+        None => Err(out_of_range(at)),
       },
-      _ => {
-        report_unlowered_value(cx, value_id);
-        None
-      }
+      _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::Float(width) => match value.kind() {
       ValueKind::Float(float) => match number::lower_float(float.to_f64(), *width) {
@@ -838,17 +836,11 @@ fn dispatch_leaf(
               constant: true,
             },
           );
-          Some(())
+          Ok(())
         }
-        None => {
-          report_primitive_range(cx, at);
-          None
-        }
+        None => Err(out_of_range(at)),
       },
-      _ => {
-        report_unlowered_value(cx, value_id);
-        None
-      }
+      _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::NonZero { signed, width } => match value.kind() {
       ValueKind::Int(int) => match number::lower_non_zero(int, *signed, *width) {
@@ -860,17 +852,11 @@ fn dispatch_leaf(
               constant: true,
             },
           );
-          Some(())
+          Ok(())
         }
-        None => {
-          report_primitive_range(cx, at);
-          None
-        }
+        None => Err(out_of_range(at)),
       },
-      _ => {
-        report_unlowered_value(cx, value_id);
-        None
-      }
+      _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::String => match value.kind() {
       ValueKind::String(text) => {
@@ -881,12 +867,9 @@ fn dispatch_leaf(
             constant: true,
           },
         );
-        Some(())
+        Ok(())
       }
-      _ => {
-        report_unlowered_value(cx, value_id);
-        None
-      }
+      _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::Id => match value.kind() {
       ValueKind::String(text) => {
@@ -897,7 +880,7 @@ fn dispatch_leaf(
             constant: true,
           },
         );
-        Some(())
+        Ok(())
       }
       ValueKind::Int(int) => {
         let digits = int
@@ -910,12 +893,9 @@ fn dispatch_leaf(
             constant: true,
           },
         );
-        Some(())
+        Ok(())
       }
-      _ => {
-        report_unlowered_value(cx, value_id);
-        None
-      }
+      _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::Bytes => match value.kind() {
       ValueKind::Bytes(bytes) => {
@@ -927,12 +907,9 @@ fn dispatch_leaf(
             constant: true,
           },
         );
-        Some(())
+        Ok(())
       }
-      _ => {
-        report_unlowered_value(cx, value_id);
-        None
-      }
+      _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::Map {
       kind,
@@ -982,22 +959,16 @@ fn dispatch_leaf(
         work,
         results,
       ),
-      _ => {
-        report_unlowered_value(cx, value_id);
-        None
-      }
+      _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::Generated { def, args } => {
       dispatch_generated(cx, owner_def, value_id, *def, args, work, results)
     }
-    Leaf::Param { .. } => {
-      report_unlowered_value(cx, value_id);
-      None
-    }
+    Leaf::Param { .. } => Err(unlowered_value(model, value_id)),
     Leaf::Routed(route) => {
       let lowered = lower_routed(cx, value_id, route)?;
       push_leaf(results, lowered);
-      Some(())
+      Ok(())
     }
   }
 }
@@ -1008,7 +979,7 @@ fn dispatch_leaf(
   reason = "passes lowering context, effective map kind, optional routed path, and iterative stacks"
 )]
 fn dispatch_map(
-  cx: &mut GenCx<'_, '_>,
+  cx: &GenCx<'_, '_>,
   value_id: ValueId,
   kind: Option<MapKind>,
   routed_path: Option<Path>,
@@ -1016,30 +987,28 @@ fn dispatch_map(
   val_lower: Rc<Lower>,
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
-) -> Option<()> {
+) -> Result<(), Refused> {
   let model = cx.model();
   let value = model.value(value_id);
   let at = value.location();
   let ValueKind::Map(entries) = value.kind() else {
-    report_unlowered_value(cx, value_id);
-    return None;
+    return Err(unlowered_value(model, value_id));
   };
   if entries.is_empty() {
     if kind == Some(MapKind::BTree) {
       let Some(path) = routed_path.or_else(|| cx.tables().tree().heap(Heap::BTreeMap)) else {
-        report_unsupported(cx, at, "this tree's tier has no `BTreeMap` path");
-        return None;
+        return Err(unsupported(at, "this tree's tier has no `BTreeMap` path"));
       };
       let new_path = path_append_ident(path, Ident::new("new", Span::call_site()));
       results.push(ValueResult::new(expr_call(new_path, Vec::new()), true, 1));
-      return Some(());
+      return Ok(());
     }
     results.push(ValueResult::new(
       parse_quote!(::core::default::Default::default()),
       false,
       1,
     ));
-    return Some(());
+    return Ok(());
   }
 
   work.push(Task::MapNext {
@@ -1049,7 +1018,7 @@ fn dispatch_map(
     next_idx: 0,
     len: entries.len(),
   });
-  Some(())
+  Ok(())
 }
 
 /// Dispatches a set literal (`BTreeSet`, `HashSet`, or extern `@set`).
@@ -1058,37 +1027,35 @@ fn dispatch_map(
   reason = "passes lowering context, effective set kind, optional routed path, and iterative stacks"
 )]
 fn dispatch_set(
-  cx: &mut GenCx<'_, '_>,
+  cx: &GenCx<'_, '_>,
   value_id: ValueId,
   kind: Option<SetKind>,
   routed_path: Option<Path>,
   member_lower: Rc<Lower>,
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
-) -> Option<()> {
+) -> Result<(), Refused> {
   let model = cx.model();
   let value = model.value(value_id);
   let at = value.location();
   let ValueKind::Set(items) = value.kind() else {
-    report_unlowered_value(cx, value_id);
-    return None;
+    return Err(unlowered_value(model, value_id));
   };
   if items.is_empty() {
     if kind == Some(SetKind::BTree) {
       let Some(path) = routed_path.or_else(|| cx.tables().tree().heap(Heap::BTreeSet)) else {
-        report_unsupported(cx, at, "this tree's tier has no `BTreeSet` path");
-        return None;
+        return Err(unsupported(at, "this tree's tier has no `BTreeSet` path"));
       };
       let new_path = path_append_ident(path, Ident::new("new", Span::call_site()));
       results.push(ValueResult::new(expr_call(new_path, Vec::new()), true, 1));
-      return Some(());
+      return Ok(());
     }
     results.push(ValueResult::new(
       parse_quote!(::core::default::Default::default()),
       false,
       1,
     ));
-    return Some(());
+    return Ok(());
   }
 
   work.push(Task::SetNext {
@@ -1097,25 +1064,29 @@ fn dispatch_set(
     next_idx: 0,
     len: items.len(),
   });
-  Some(())
+  Ok(())
 }
 
 /// Dispatches a value of a generated item: unit enum, `@oneOf` value enum, or input object struct.
 fn dispatch_generated(
-  cx: &mut GenCx<'_, '_>,
+  cx: &GenCx<'_, '_>,
   owner_def: DefId,
   value_id: ValueId,
   def_id: DefId,
   args: &[Rc<Lower>],
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
-) -> Option<()> {
+) -> Result<(), Refused> {
   let model = cx.model();
   let value = model.value(value_id);
   match value.kind() {
     ValueKind::Enum(enum_ref) => {
-      let enum_path = cx.path_to(enum_ref.def())?;
-      let variant = cx.tables().variant_name(enum_ref.value()).cloned()?;
+      let enum_path = cx.path_to(enum_ref.def()).ok_or(Refused::Missing)?;
+      let variant = cx
+        .tables()
+        .variant_name(enum_ref.value())
+        .cloned()
+        .ok_or(Refused::Missing)?;
       let mut expr = expr_path(path_append_ident(enum_path, variant));
       let mut depth = 1usize;
       if cx.tables().members().is_deprecated(enum_ref.value()) {
@@ -1123,7 +1094,7 @@ fn dispatch_generated(
         depth += 1;
       }
       results.push(ValueResult::new(expr, true, depth));
-      Some(())
+      Ok(())
     }
     ValueKind::Object(entries) => {
       // The literal writes its type's arguments, which may be larger than any position's: each
@@ -1131,8 +1102,7 @@ fn dispatch_generated(
       if !args.is_empty()
         && let Some(excess) = size::excess(model, value.ty())
       {
-        cx.report(size::refusal(excess, value.location()));
-        return None;
+        return Err(Refused::report(size::refusal(excess, value.location())));
       }
       if cx.tables().is_one_of(def_id) {
         dispatch_one_of(cx, def_id, args, entries, value_id, work)
@@ -1140,35 +1110,39 @@ fn dispatch_generated(
         dispatch_input_object(cx, owner_def, def_id, args, entries, value_id, work)
       }
     }
-    _ => {
-      report_unlowered_value(cx, value_id);
-      None
-    }
+    _ => Err(unlowered_value(model, value_id)),
   }
 }
 
 /// Dispatches a `@oneOf` input object value to its single variant constructor, rebuilding any
 /// generic type arguments relative to the current emitting module.
 fn dispatch_one_of(
-  cx: &mut GenCx<'_, '_>,
+  cx: &GenCx<'_, '_>,
   def_id: DefId,
   args: &[Rc<Lower>],
   entries: &[ObjectEntry],
   value_id: ValueId,
   work: &mut Vec<Task>,
-) -> Option<()> {
+) -> Result<(), Refused> {
   let [entry] = entries else {
-    report_unlowered_value(cx, value_id);
-    return None;
+    return Err(unlowered_value(cx.model(), value_id));
   };
-  let enum_path = cx.path_to(def_id)?;
+  let enum_path = cx.path_to(def_id).ok_or(Refused::Missing)?;
   let render = cx.render();
   let rendered_args = args
     .iter()
     .map(|arg| render.ty(arg))
-    .collect::<Option<Vec<Type>>>()?;
-  let variant = cx.tables().variant_name(entry.field()).cloned()?;
-  let field_rt = cx.tables().field_type(entry.field())?;
+    .collect::<Option<Vec<Type>>>()
+    .ok_or(Refused::Missing)?;
+  let variant = cx
+    .tables()
+    .variant_name(entry.field())
+    .cloned()
+    .ok_or(Refused::Missing)?;
+  let field_rt = cx
+    .tables()
+    .field_type(entry.field())
+    .ok_or(Refused::Missing)?;
   let recipe = substitute_lower(field_rt.lower(), def_id, args);
   let deprecated = cx.tables().members().is_deprecated(entry.field());
   work.push(Task::BuildOneOf {
@@ -1181,33 +1155,33 @@ fn dispatch_one_of(
     value_id: entry.value(),
     recipe,
   });
-  Some(())
+  Ok(())
 }
 
 /// Dispatches a regular input object value to `Path::new(…)` plus builder steps (design §8.2;
 /// plan §1 row 21, Review Focus 3, PG4, CG2), rebuilding generic type arguments relative to the
 /// current emitting module and never descending into filled entries `new` already initializes.
 fn dispatch_input_object(
-  cx: &mut GenCx<'_, '_>,
+  cx: &GenCx<'_, '_>,
   owner_def: DefId,
   def_id: DefId,
   args: &[Rc<Lower>],
   entries: &[ObjectEntry],
   value_id: ValueId,
   work: &mut Vec<Task>,
-) -> Option<()> {
+) -> Result<(), Refused> {
   if cx.tables().ctors().is_cyclic_call(owner_def, def_id) {
-    report_cyclic_default(cx, value_id, def_id);
-    return None;
+    return Err(cyclic_default(cx, value_id, def_id));
   }
 
   let model = cx.model();
-  let struct_path = cx.path_to(def_id)?;
+  let struct_path = cx.path_to(def_id).ok_or(Refused::Missing)?;
   let render = cx.render();
   let rendered_args = args
     .iter()
     .map(|arg| render.ty(arg))
-    .collect::<Option<Vec<Type>>>()?;
+    .collect::<Option<Vec<Type>>>()
+    .ok_or(Refused::Missing)?;
 
   let new_params = cx.tables().ctors().new_params(def_id);
   let ctor_const = cx.tables().ctors().is_const(def_id);
@@ -1218,7 +1192,7 @@ fn dispatch_input_object(
       by_field.insert(entry.field(), entry);
     }
     for &field_id in new_params {
-      let field_rt = cx.tables().field_type(field_id)?;
+      let field_rt = cx.tables().field_type(field_id).ok_or(Refused::Missing)?;
       let recipe = substitute_lower(field_rt.lower(), def_id, args);
       let Some(entry) = by_field.get(&field_id) else {
         // CG2: a parameter written bare `T` with no entry lowers null through its instantiated
@@ -1227,8 +1201,7 @@ fn dispatch_input_object(
           new_tasks.push(Task::LowerOmittedNull { value_id, recipe });
           continue;
         }
-        report_unlowered_value(cx, value_id);
-        return None;
+        return Err(unlowered_value(model, value_id));
       };
       new_tasks.push(Task::Lower {
         value_id: entry.value(),
@@ -1252,9 +1225,13 @@ fn dispatch_input_object(
       continue;
     }
 
-    let field_rt = cx.tables().field_type(field_id)?;
-    let field_ident = cx.tables().member_name(field_id)?;
-    let plan = cx.tables().claims().plan(field_id)?;
+    let field_rt = cx.tables().field_type(field_id).ok_or(Refused::Missing)?;
+    let field_ident = cx.tables().member_name(field_id).ok_or(Refused::Missing)?;
+    let plan = cx
+      .tables()
+      .claims()
+      .plan(field_id)
+      .ok_or(Refused::Missing)?;
     let stem = methods::field_stem(field_ident);
     let val = model.value(entry.value());
     let val_at = val.location();
@@ -1262,10 +1239,10 @@ fn dispatch_input_object(
 
     if is_null_value(val.kind()) {
       if !plan.has(Family::MaybeWith) {
-        report_dropped_builder(cx, val_at, &format!("maybe_with_{stem}"));
-        return None;
+        return Err(dropped_builder(val_at, &format!("maybe_with_{stem}")));
       }
-      let name = methods::field_method_name(&stem, Family::MaybeWith, None)?;
+      let name =
+        methods::field_method_name(&stem, Family::MaybeWith, None).ok_or(Refused::Missing)?;
       builder_ops.push(BuilderOp {
         step: BuilderStep::MaybeWithNone {
           method: Ident::new(&name, Span::call_site()),
@@ -1276,15 +1253,14 @@ fn dispatch_input_object(
       });
     } else {
       if !plan.has(Family::With) {
-        report_dropped_builder(cx, val_at, &format!("with_{stem}"));
-        return None;
+        return Err(dropped_builder(val_at, &format!("with_{stem}")));
       }
       let base_recipe = substitute_lower(field_rt.lower(), def_id, args);
       let unwrapped = match base_recipe.as_ref() {
         Lower::Option(inner) => Rc::clone(inner),
         _ => Rc::clone(&base_recipe),
       };
-      let name = methods::field_method_name(&stem, Family::With, None)?;
+      let name = methods::field_method_name(&stem, Family::With, None).ok_or(Refused::Missing)?;
       builder_ops.push(BuilderOp {
         step: BuilderStep::WithVal {
           method: Ident::new(&name, Span::call_site()),
@@ -1317,12 +1293,12 @@ fn dispatch_input_object(
   for task in new_tasks.into_iter().rev() {
     work.push(task);
   }
-  Some(())
+  Ok(())
 }
 
 /// Lowers a value at a routed type (`@repr` at position, `@repr(for:)`, non-generic `@extern`, or
 /// an opaque `RustType` override).
-fn lower_routed(cx: &mut GenCx<'_, '_>, value_id: ValueId, route: &Route) -> Option<Lowered> {
+fn lower_routed(cx: &GenCx<'_, '_>, value_id: ValueId, route: &Route) -> Result<Lowered, Refused> {
   let model = cx.model();
   let value = model.value(value_id);
   let at = value.location();
@@ -1330,33 +1306,33 @@ fn lower_routed(cx: &mut GenCx<'_, '_>, value_id: ValueId, route: &Route) -> Opt
   // PG8: primitive leaves run their range / finiteness check even when reached via a route.
   if let Some(prim) = route.primitive() {
     return match (prim, value.kind()) {
-      (RoutedPrim::Bool, ValueKind::Bool(flag)) => Some(Lowered {
+      (RoutedPrim::Bool, ValueKind::Bool(flag)) => Ok(Lowered {
         expr: parse_quote!(#flag),
         constant: true,
       }),
-      (RoutedPrim::Char, ValueKind::Char(ch)) => Some(Lowered {
+      (RoutedPrim::Char, ValueKind::Char(ch)) => Ok(Lowered {
         expr: parse_quote!(#ch),
         constant: true,
       }),
       (RoutedPrim::Int { signed, width }, ValueKind::Int(int)) => {
         match number::lower_int(int, signed, width) {
-          Some(expr) => Some(Lowered {
+          Some(expr) => Ok(Lowered {
             expr,
             constant: true,
           }),
-          None => report_primitive_range(cx, at),
+          None => Err(out_of_range(at)),
         }
       }
       (RoutedPrim::Float(width), ValueKind::Float(float)) => {
         match number::lower_float(float.to_f64(), width) {
-          Some(expr) => Some(Lowered {
+          Some(expr) => Ok(Lowered {
             expr,
             constant: true,
           }),
-          None => report_primitive_range(cx, at),
+          None => Err(out_of_range(at)),
         }
       }
-      _ => report_unlowered_value(cx, value_id),
+      _ => Err(unlowered_value(model, value_id)),
     };
   }
 
@@ -1370,13 +1346,13 @@ fn lower_routed(cx: &mut GenCx<'_, '_>, value_id: ValueId, route: &Route) -> Opt
     } else {
       parse_quote!(#ctor_path(#text))
     };
-    return Some(Lowered {
+    return Ok(Lowered {
       expr,
       constant: info.is_literal_const(),
     });
   }
 
-  report_unlowered_value(cx, value_id)
+  Err(unlowered_value(model, value_id))
 }
 
 /// Extracts the single text passed to a routed type's literal constructor (design §8.2, T11).
@@ -1521,29 +1497,28 @@ fn expr_allow_deprecated(expr: Expr) -> Expr {
   })
 }
 
-/// Reports `smear::codegen::unlowered-value` for a primitive out-of-range or non-finite value.
-fn report_primitive_range(cx: &mut GenCx<'_, '_>, at: Location) -> Option<Lowered> {
+/// `smear::codegen::unlowered-value` at `at`: a value the primitive does not hold.
+fn out_of_range(at: Location) -> Refused {
   let kind = DiagnosticKind::UnloweredValue;
-  cx.report(
+  Refused::report(
     Diagnostic::builder(kind.code(), at)
       .severity(kind.severity())
       .message("this value does not fit the target Rust primitive")
       .help("adjust the default value, change the Rust type, or supply `@rust(default: \"…\")`")
       .build(),
-  );
-  None
+  )
 }
 
-/// Reports `smear::codegen::unlowered-value` when lowering a field default would recursively call
-/// `callee::new` from inside its own constructor cycle.
-fn report_cyclic_default(cx: &mut GenCx<'_, '_>, value_id: ValueId, callee: DefId) {
+/// `smear::codegen::unlowered-value` at the literal `value_id`: lowering a field's default would
+/// call `callee::new` from inside its own constructor cycle.
+fn cyclic_default(cx: &GenCx<'_, '_>, value_id: ValueId, callee: DefId) -> Refused {
   let model = cx.model();
   let at = model.value(value_id).location();
   let name = cx
     .rust_name(callee)
     .map_or_else(|| model.def(callee).name().to_owned(), ToString::to_string);
   let kind = DiagnosticKind::UnloweredValue;
-  cx.report(
+  Refused::report(
     Diagnostic::builder(kind.code(), at)
       .severity(kind.severity())
       .message(format!(
@@ -1554,14 +1529,14 @@ fn report_cyclic_default(cx: &mut GenCx<'_, '_>, value_id: ValueId, callee: DefI
          or change the default so it does not invoke the cycle",
       )
       .build(),
-  );
+  )
 }
 
-/// Reports `smear::codegen::unlowered-value` when an input object literal needs a builder that
-/// Stage 10 dropped due to a method-name collision.
-fn report_dropped_builder(cx: &mut GenCx<'_, '_>, at: Location, method: &str) {
+/// `smear::codegen::unlowered-value` at `at`: an input object literal needs the builder `method`,
+/// which a method-name collision dropped.
+fn dropped_builder(at: Location, method: &str) -> Refused {
   let kind = DiagnosticKind::UnloweredValue;
-  cx.report(
+  Refused::report(
     Diagnostic::builder(kind.code(), at)
       .severity(kind.severity())
       .message(format!(
@@ -1573,7 +1548,7 @@ fn report_dropped_builder(cx: &mut GenCx<'_, '_>, at: Location, method: &str) {
          `@rust(default: \"…\")`",
       )
       .build(),
-  );
+  )
 }
 
 /// Whether `root_ty` names any type parameter anywhere inside it (T4 population 2).
@@ -1590,9 +1565,8 @@ fn ty_mentions_param(model: &Model, root_ty: TyId) -> bool {
   false
 }
 
-/// Reports `smear::codegen::unlowered-value` with help matched to the value's population.
-fn report_unlowered_value(cx: &mut GenCx<'_, '_>, value_id: ValueId) -> Option<Lowered> {
-  let model = cx.model();
+/// `smear::codegen::unlowered-value` at `value_id`, with the help its kind of value needs.
+fn unlowered_value(model: &Model, value_id: ValueId) -> Refused {
   let value = model.value(value_id);
   let kind = DiagnosticKind::UnloweredValue;
   let (message, help) = match value.kind() {
@@ -1612,25 +1586,24 @@ fn report_unlowered_value(cx: &mut GenCx<'_, '_>, value_id: ValueId) -> Option<L
       "supply the field's default with `@rust(default: \"…\")`",
     ),
   };
-  cx.report(
+  Refused::report(
     Diagnostic::builder(kind.code(), value.location())
       .severity(kind.severity())
       .message(message)
       .help(help)
       .build(),
-  );
-  None
+  )
 }
 
-/// Reports `smear::codegen::unsupported` at `at`.
-fn report_unsupported(cx: &mut GenCx<'_, '_>, at: Location, message: &'static str) {
+/// `smear::codegen::unsupported` at `at`.
+fn unsupported(at: Location, message: &'static str) -> Refused {
   let kind = DiagnosticKind::Unsupported;
-  cx.report(
+  Refused::report(
     Diagnostic::builder(kind.code(), at)
       .severity(kind.severity())
       .message(message)
       .build(),
-  );
+  )
 }
 
 #[cfg(test)]
