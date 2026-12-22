@@ -390,6 +390,7 @@ impl Coercion<'_, '_, '_> {
       PathNames::Type(named) => named,
       PathNames::Other => return Class::Unfit(Why::Kind),
       PathNames::Refused => return Class::Refused,
+      PathNames::Stopped(stop) => return Class::Stopped(stop),
     };
     match self.stands_for(named.ty, ty) {
       Ok(Some(ObjectType { member, .. })) => {
