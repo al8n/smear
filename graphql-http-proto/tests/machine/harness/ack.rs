@@ -9,6 +9,8 @@ pub enum Ack {
   Hold,
   /// From one octet to all that is offered, by `seed`.
   Pieces { seed: u64 },
+  /// What a client at this rate has read, whenever `advance` stops.
+  Paced { bytes_per_sec: u32 },
 }
 
 /// A small deterministic generator (SplitMix64).

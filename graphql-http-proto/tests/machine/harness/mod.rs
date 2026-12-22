@@ -4,6 +4,7 @@
 mod ack;
 mod answers;
 mod clock;
+mod ends;
 
 use std::{collections::VecDeque, sync::Arc};
 
@@ -11,7 +12,7 @@ use graphql_http_proto::{Connection, Event, Options, Ticket, Transmit, Transport
 
 pub use ack::Ack;
 use ack::Rng;
-pub use answers::{Seen, who, who_until};
+pub use answers::{Seen, Who, who, who_until};
 use clock::{TestClock, millis};
 
 use crate::app::{Classes, TestApp, TestHandler};
@@ -24,6 +25,10 @@ pub struct Harness {
   clock: TestClock,
   ack: Ack,
   rng: Rng,
+  /// When a paced client was last served, and what it may read since then, in thousandths of an
+  /// octet.
+  paced_at: u64,
+  allowance: u64,
   /// What the client sent and the connection had no room for yet, as it would wait in the socket.
   unread: Vec<u8>,
   output: Vec<u8>,
@@ -54,6 +59,8 @@ impl Harness {
       clock,
       ack: Ack::Whole,
       rng: Rng::new(0),
+      paced_at: 0,
+      allowance: 0,
       unread: Vec::new(),
       output: Vec::new(),
       events: Vec::new(),
@@ -117,7 +124,7 @@ impl Harness {
       }
       let n = match self.ack {
         Ack::Whole => offered,
-        Ack::Hold => return,
+        Ack::Hold | Ack::Paced { .. } => return,
         Ack::Pieces { .. } => self.rng.up_to(offered),
       };
       self.write(n);
@@ -188,16 +195,37 @@ impl Harness {
     self.run();
   }
 
-  /// Lets `ms` pass, and calls `handle_timeout` at each instant that `poll_timeout` names.
+  /// Writes what a paced client has read by now.
+  fn pace(&mut self) {
+    let Ack::Paced { bytes_per_sec } = self.ack else {
+      return;
+    };
+    let now = self.clock.mono();
+    self.allowance += u64::from(bytes_per_sec) * (now - self.paced_at);
+    self.paced_at = now;
+    let mut octets = usize::try_from(self.allowance / 1_000).unwrap();
+    self.allowance %= 1_000;
+    while octets > 0 && self.queued() > 0 {
+      let n = octets.min(self.queued());
+      self.write(n);
+      octets -= n;
+    }
+  }
+
+  /// Lets `ms` pass, and calls `handle_timeout` at each instant that `poll_timeout` names. Then it
+  /// turns the loop once more, at the end.
   pub fn advance(&mut self, ms: u64) {
     let end = self.clock.mono() + ms;
     while let Some(at) = self.connection.poll_timeout().map(millis)
       && at <= end
     {
       self.clock.set_mono(at.max(self.clock.mono()));
+      self.pace();
       self.tick();
     }
     self.clock.set_mono(end);
+    self.pace();
+    self.run();
   }
 
   /// Lets `ms` pass and calls nothing, as a loop that runs late does.
@@ -226,6 +254,7 @@ impl Harness {
     if let Ack::Pieces { seed } = ack {
       self.rng = Rng::new(seed);
     }
+    self.paced_at = self.clock.mono();
     self.ack = ack;
   }
 

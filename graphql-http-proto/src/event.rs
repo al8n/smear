@@ -14,6 +14,10 @@ pub enum LimitKind {
   ChunkFraming,
   /// The result of an operation is longer than `response_bytes_max`.
   ResponseBytes,
+  /// The client sent its content slower than `min_request_rate` over one `rate_window`.
+  RequestRate,
+  /// The client read slower than `min_response_rate` over one `rate_window`.
+  ResponseRate,
 }
 
 /// Which kind of stale identifier or contract violation raised [`Event::Stale`].

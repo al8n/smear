@@ -39,6 +39,12 @@ fn event_and_sub_enums_carry_expected_variants_and_traits() {
     Event::LimitHit {
       limit: LimitKind::ResponseBytes,
     },
+    Event::LimitHit {
+      limit: LimitKind::RequestRate,
+    },
+    Event::LimitHit {
+      limit: LimitKind::ResponseRate,
+    },
     Event::Stale {
       what: StaleKind::Ticket,
     },

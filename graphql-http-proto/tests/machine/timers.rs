@@ -21,6 +21,11 @@ fn counted() -> String {
   )
 }
 
+/// Options that measure no rate, so that a row tests the one timer it names.
+fn no_rates() -> Options {
+  Options::new().with_rate_window(Duration::ZERO)
+}
+
 /// The connection is still at `level` after `ms` less one, and is closed after `ms`.
 fn closes_after(harness: &mut Harness, ms: u64, level: TransportState) {
   harness.advance(ms - 1);
@@ -124,7 +129,7 @@ fn an_idle_connection_closes() {
 #[test]
 fn a_rest_that_stops_closes() {
   check(
-    Options::new,
+    no_rates,
     |harness| {
       harness.feed(counted().as_bytes());
       harness.advance(20_000);
@@ -137,17 +142,17 @@ fn a_rest_that_stops_closes() {
 
 #[test]
 fn a_write_that_stalls_closes() {
-  let stalled = || {
-    let mut harness = Harness::new(Options::new());
+  let stalled = |options: Options| {
+    let mut harness = Harness::new(options);
     harness.set_ack(Ack::Hold);
     harness.feed(request("GET /nope", &[]).as_bytes());
     harness
   };
-  let mut harness = stalled();
+  let mut harness = stalled(Options::new());
   closes_after(&mut harness, 30_000, TransportState::Open);
   assert_eq!(harness.queued(), 0);
 
-  let mut harness = stalled();
+  let mut harness = stalled(no_rates());
   harness.advance(29_999);
   harness.ack(1);
   closes_after(&mut harness, 30_000, TransportState::Open);
@@ -159,25 +164,25 @@ fn zero_is_no_limit() {
   let waits: [(&str, Options, &[u8], Ack); 4] = [
     (
       "header",
-      Options::new().with_header_timeout(Duration::ZERO),
+      no_rates().with_header_timeout(Duration::ZERO),
       HALF,
       Ack::Whole,
     ),
     (
       "idle",
-      Options::new().with_idle_timeout(Duration::ZERO),
+      no_rates().with_idle_timeout(Duration::ZERO),
       b"",
       Ack::Whole,
     ),
     (
       "body idle",
-      Options::new().with_body_idle_timeout(Duration::ZERO),
+      no_rates().with_body_idle_timeout(Duration::ZERO),
       &counted().into_bytes(),
       Ack::Whole,
     ),
     (
       "write stall",
-      Options::new().with_write_stall_timeout(Duration::ZERO),
+      no_rates().with_write_stall_timeout(Duration::ZERO),
       &request("GET /nope", &[]).into_bytes(),
       Ack::Hold,
     ),

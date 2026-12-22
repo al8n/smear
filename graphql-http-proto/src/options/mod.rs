@@ -980,17 +980,14 @@ impl Options {
     self.write_stall_timeout
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn min_request_rate(&self) -> NonZeroU32 {
     self.min_request_rate
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn min_response_rate(&self) -> NonZeroU32 {
     self.min_response_rate
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn rate_window(&self) -> Duration {
     self.rate_window
   }
@@ -1008,7 +1005,6 @@ impl Options {
     self.linger_timeout
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn drain_timeout(&self) -> Duration {
     self.drain_timeout
   }

@@ -95,17 +95,19 @@ pub(crate) struct Timers {
   expiry: Option<Instant>,
   drain: Option<Instant>,
   shutdown_grace: Option<Instant>,
-  /// What each timer watched when [`keep`](Self::keep) last started it, in the order of `Timer`.
+  /// The mark each timer had when [`keep`](Self::keep) last started it, in the order of `Timer`.
   marks: [u64; Timer::COUNT],
 }
 
 /// What a timer that is wanted runs by.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Wait {
-  /// How long it runs.
-  pub(crate) length: Duration,
-  /// What it watches. It starts again when this changes.
-  pub(crate) mark: u64,
+pub(crate) enum Wait {
+  /// It runs for `length`, and starts again when `mark` changes.
+  Since { length: Duration, mark: u64 },
+  /// It runs for `length` whatever `mark` does, and keeps the `mark` it started at.
+  Window { length: Duration, mark: u64 },
+  /// It runs until a deadline that was fixed beforehand.
+  Until(Instant),
 }
 
 impl Timers {
@@ -166,7 +168,6 @@ impl Timers {
   }
 
   /// Arms `timer` to fire at `at`.
-  #[allow(dead_code, reason = "arms a deadline that is fixed beforehand")]
   pub(crate) fn arm(&mut self, timer: Timer, at: Instant) {
     *self.slot_mut(timer) = Some(at);
   }
@@ -183,20 +184,31 @@ impl Timers {
   }
 
   /// Brings `timer` in line with what is wanted of it: starts it when it is wanted and does not
-  /// run, starts it again when its mark changed, and stops it when it is not wanted.
+  /// run, starts it again when its mark says so, and stops it when it is not wanted.
   pub(crate) fn keep(&mut self, timer: Timer, now: Instant, wanted: Option<Wait>) {
-    let Some(wait) = wanted else {
-      self.disarm(timer);
-      return;
+    let runs = self.deadline(timer).is_some();
+    let (length, mark) = match wanted {
+      None => {
+        self.disarm(timer);
+        return;
+      }
+      Some(Wait::Until(at)) => {
+        self.arm(timer, at);
+        return;
+      }
+      Some(Wait::Window { .. }) if runs => return,
+      Some(Wait::Since { mark, .. }) if runs && mark == self.mark(timer) => return,
+      Some(Wait::Window { length, mark } | Wait::Since { length, mark }) => (length, mark),
     };
-    let slot = timer as usize;
-    if self.deadline(timer).is_some() && self.marks.get(slot) == Some(&wait.mark) {
-      return;
+    self.arm_after(timer, now, length);
+    if let Some(kept) = self.marks.get_mut(timer as usize) {
+      *kept = mark;
     }
-    self.arm_after(timer, now, wait.length);
-    if let Some(mark) = self.marks.get_mut(slot) {
-      *mark = wait.mark;
-    }
+  }
+
+  /// The mark `timer` had when it last started.
+  pub(crate) fn mark(&self, timer: Timer) -> u64 {
+    self.marks.get(timer as usize).copied().unwrap_or_default()
   }
 
   /// Disarms `timer`.
