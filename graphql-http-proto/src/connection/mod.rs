@@ -109,6 +109,9 @@ impl TransportState {
 /// 5. call [`handle_timeout`](Self::handle_timeout) when [`poll_timeout`](Self::poll_timeout) says;
 /// 6. drop the connection once [`is_finished`](Self::is_finished) says so.
 ///
+/// A driver that was late reports what the socket has before any other call: each call judges the
+/// deadlines by its own time, and the connection cannot know what waits to be read.
+///
 /// A report that cannot be true, such as more octets than were lent, is a defect of the driver. It
 /// is refused, changes nothing and raises [`Event::Stale`] with [`StaleKind::Contract`]. With the
 /// `assert-contracts` feature it panics instead.
