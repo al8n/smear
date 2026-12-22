@@ -14,6 +14,7 @@ use graphql_proto::session::{OpId, OperationKind};
 use crate::{
   App, ExchangeId, RequestHead, ResponseMedia,
   binding::{BoundHandle, Pending, Prepared},
+  connection::waits::Bound,
   http::status::ReplyHead,
 };
 
@@ -85,14 +86,7 @@ pub(crate) enum Stage<A: App> {
     source: Bytes,
   },
   /// Its operation runs.
-  Running {
-    #[allow(
-      dead_code,
-      reason = "read when the principal expires or is revoked while the operation runs"
-    )]
-    bound: BoundHandle<A>,
-    run: Running,
-  },
+  Running { bound: BoundHandle<A>, run: Running },
   /// Nothing more is done for it.
   Answered,
 }
@@ -100,13 +94,17 @@ pub(crate) enum Stage<A: App> {
 /// An operation that opened.
 pub(crate) struct Running {
   pub(crate) op: OpId,
-  #[allow(
-    dead_code,
-    reason = "decides whether an operation may be ended when its principal is revoked"
-  )]
   pub(crate) kind: OperationKind,
   #[allow(dead_code, reason = "a source that fails has errors with places in it")]
   pub(crate) source: Bytes,
+}
+
+impl Running {
+  /// Whether this is a mutation, which is spared when its principal's credential ends: it has
+  /// begun, so ending it would leave half of its writes behind.
+  pub(crate) const fn begun_mutation(&self) -> bool {
+    matches!(self.kind, OperationKind::Mutation)
+  }
 }
 
 /// One request and its answer, from the head until both are through.
@@ -124,6 +122,10 @@ pub(crate) struct Exchange<A: App> {
   pub(crate) invited_at: u64,
   pub(crate) body: BodySide,
   pub(crate) stage: Stage<A>,
+  /// The principal's credential has expired, and its mutation runs on.
+  pub(crate) outlives_expiry: bool,
+  /// How long the mutation may still run, once its principal was revoked.
+  pub(crate) drain: Option<Bound>,
   /// The final response was queued.
   pub(crate) answered: bool,
   /// What each answer to it states.
@@ -156,6 +158,8 @@ impl<A: App> Exchange<A> {
       invited_at: 0,
       body: BodySide::Held,
       stage: Stage::Answered,
+      outlives_expiry: false,
+      drain: None,
       answered: false,
       reply,
       media,
@@ -200,12 +204,13 @@ impl<A: App> Exchange<A> {
     }
   }
 
-  /// Whether the exchange holds its principal.
-  #[cfg(feature = "assert-contracts")]
-  pub(crate) const fn holds_principal(&self) -> bool {
-    match self.stage {
-      Stage::Reading { .. } | Stage::Ready { .. } | Stage::Running { .. } => true,
-      Stage::Asked { .. } | Stage::Answered => false,
+  /// The principal the request runs under, while the exchange holds it.
+  pub(crate) const fn bound(&self) -> Option<&BoundHandle<A>> {
+    match &self.stage {
+      Stage::Reading { bound } | Stage::Ready { bound, .. } | Stage::Running { bound, .. } => {
+        Some(bound)
+      }
+      Stage::Asked { .. } | Stage::Answered => None,
     }
   }
 

@@ -66,16 +66,16 @@ impl<A: App> Connection<A> {
     self.keep_timers();
   }
 
-  /// Ends every wait whose time is up, and answers whether a deadline had passed.
+  /// Ends every wait whose time is up, and answers whether something had ended.
+  ///
+  /// A credential is asked about first and in every call: its timer follows the monotonic clock
+  /// alone, and the wall clock can reach the expiry before it.
   fn expire(&mut self) -> bool {
-    let mut passed = false;
+    let mut ended = self.expire_credential();
     for timer in self.timers.fire_due(self.clock.mono()) {
-      passed = true;
-      // Asked again for each, since an earlier one may have ended the wait of the next.
-      if let Some(row) = self.row(timer) {
-        self.run_out(row.end);
-      }
+      ended = true;
+      self.run_out(timer);
     }
-    passed
+    ended
   }
 }

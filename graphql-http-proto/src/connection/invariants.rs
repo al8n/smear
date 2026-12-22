@@ -86,7 +86,7 @@ impl<A: App> Connection<A> {
       .http
       .exchange
       .as_ref()
-      .is_some_and(|exchange| exchange.answered && exchange.holds_principal());
+      .is_some_and(|exchange| exchange.answered && exchange.bound().is_some());
     assert!(
       !kept,
       "an exchange that was answered still holds its principal"

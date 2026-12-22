@@ -8,10 +8,11 @@ use graphql_proto::{
 };
 
 use crate::{
-  Action, App, Connection, Denial, DropReason, EndReason, Event, Handler, LimitKind,
-  RequestContext, StaleKind, WriteLeaf,
+  Action, App, Connection, DropReason, EndReason, Event, Handler, LimitKind, RequestContext,
+  StaleKind, WriteLeaf,
   binding::{OpenRefused, PrepareRefused, Transport},
   http::{
+    credential::Cause,
     decode::NotWellFormed,
     encode::{Written, message},
     exchange::{Running, Stage},
@@ -128,12 +129,10 @@ impl<A: App> Connection<A> {
         return;
       }
       Err(OpenRefused::Expired) => {
-        let Some(expiry) = bound.expiry() else {
-          self.defect();
-          return;
-        };
-        let denial = Denial::Unauthenticated(expiry.challenge.clone());
-        self.deny(&denial, EndReason::Expired, true);
+        // The binding has released the reservation and reported the drop. So what is left is a
+        // request that is read under a principal, and no operation.
+        exchange.stage = Stage::Reading { bound };
+        self.credential_ended(Cause::Expired);
         return;
       }
       Err(OpenRefused::BySession(refusal)) => refusal,
