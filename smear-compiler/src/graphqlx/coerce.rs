@@ -7314,12 +7314,12 @@ impl<'p> Coercion<'_, 'p, '_> {
       _ => Location::entire(tree.source),
     };
     let result = match self.bare_type(alias, prefix_at, Door::Reporting) {
-      Some(ty) => match self.builder.ty_shape(ty) {
+      Ok(Some(ty)) => match self.builder.ty_shape(ty) {
         Some(Shape::Named(target)) => EnumAlias::Enum(target),
         Some(Shape::Unresolved) | None => EnumAlias::Unresolved,
         Some(Shape::List(_) | Shape::Param(_)) => EnumAlias::Other,
       },
-      None => EnumAlias::Unresolved,
+      Ok(None) | Err(_) => EnumAlias::Unresolved,
     };
     self.enum_aliases.insert(row, result);
     result
