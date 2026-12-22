@@ -2,6 +2,7 @@
 //! `vitrina`'s `Nullness` is a copy, and `String` stands for packvec's text.
 // The items are a tree's shapes, not all of whose parts this test reads.
 #![allow(dead_code)]
+#![allow(clippy::type_complexity)]
 
 pub mod vitrina {
   pub trait Nullness<S> {
