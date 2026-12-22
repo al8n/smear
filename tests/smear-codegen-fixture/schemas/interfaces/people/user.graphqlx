@@ -1,5 +1,5 @@
-use ^::interfaces::Kept
-use ^::interfaces::nodes::Node
+use ~::Kept
+use ~::nodes::Node
 
 type User implements Kept & Node {
   id: ID!
