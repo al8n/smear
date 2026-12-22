@@ -113,6 +113,7 @@ mod generator;
 mod items;
 mod keyword;
 mod kinds;
+mod locate;
 mod names;
 mod options;
 mod print;

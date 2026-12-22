@@ -1268,7 +1268,8 @@ fn naive_line_and_column(text: &str, offset: usize) -> (usize, usize) {
 
 #[test]
 fn rendering_scans_each_source_once_however_many_diagnostics_stand_in_it() {
-  use super::render::counters::{RENDERED, SCANNED};
+  use super::render::counters::RENDERED;
+  use crate::locate::counters::SCANNED;
 
   // A source of some 1 MiB, each line's `é` two bytes, with the diagnostics at its very end.
   let mut text = String::new();

@@ -25,7 +25,7 @@ use crate::{
   facts::Facts,
   kinds::{ctor::Ctors, derives_serde, enumeration, families::Claims, members::Members, one_of},
   names::Names,
-  print::{self, Emitted},
+  print::{self, Emitted, parts::between},
   tree::{self, Tree},
   types::{
     Reprs,
@@ -948,17 +948,7 @@ fn parse_items(tokens: TokenStream) -> syn::Result<Vec<(syn::Item, TokenStream)>
     while !input.is_empty() {
       let begin = input.cursor();
       let item: syn::Item = input.parse()?;
-      let end = input.cursor();
-      let mut own = TokenStream::new();
-      let mut at = begin;
-      while at != end {
-        let Some((tree, next)) = at.token_tree() else {
-          break;
-        };
-        own.extend([tree]);
-        at = next;
-      }
-      items.push((item, own));
+      items.push((item, between(begin, input.cursor())));
     }
     Ok(items)
   };

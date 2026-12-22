@@ -65,6 +65,7 @@ use self::lexer::Flat;
 
 mod layout;
 pub(crate) mod lexer;
+pub(crate) mod parts;
 
 /// The name of the modules an item is printed inside, which no item of the output has.
 const WRAPPER: &str = "__smear_codegen_print";
