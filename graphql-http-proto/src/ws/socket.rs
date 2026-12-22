@@ -14,7 +14,7 @@ use graphql_proto::session::OpId;
 
 use crate::{
   App, Connection, EndReason, Instant, RequestHead, Ticket,
-  binding::{BoundHandle, Pending, Prepared},
+  binding::{BoundHandle, Pending, Prepared, Term},
   connection::{
     phase::{Opened, Phase},
     waits::Bound,
@@ -71,10 +71,12 @@ pub(crate) enum State<A: App> {
 }
 
 /// How a socket drains.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone)]
 pub(crate) struct Drain {
   /// The ticket its principal was answered for, which a revocation still names it by.
   pub(super) ticket: Ticket,
+  /// When that principal's credential ends. The socket still closes over it.
+  term: Option<Term>,
   /// What it closes with: that the principal is gone, or that the server is.
   pub(super) code: Code,
   /// What a mutation ends as that does not finish in time.
@@ -165,6 +167,18 @@ impl<A: App> Socket<A> {
     }
   }
 
+  /// When the credential ends that the socket runs or drains under. `None` once it drains for that
+  /// very end, or for a revocation.
+  pub(crate) fn term(&self) -> Option<&Term> {
+    match &self.state {
+      State::Acked { bound } => bound.term(),
+      State::Draining(drain) if drain.code != Code::FORBIDDEN => drain.term.as_ref(),
+      State::Draining(_) | State::AwaitingInit | State::Authenticating { .. } | State::Closing => {
+        None
+      }
+    }
+  }
+
   /// How it drains, if it does.
   pub(crate) const fn drain(&self) -> Option<&Drain> {
     match &self.state {
@@ -184,8 +198,10 @@ impl<A: App> Socket<A> {
   ) -> bool {
     match mem::replace(&mut self.state, State::Closing) {
       State::Acked { bound: principal } => {
+        let term = principal.term().cloned();
         self.state = State::Draining(Drain {
           ticket: principal.into_ticket(),
+          term,
           code,
           why,
           bound,

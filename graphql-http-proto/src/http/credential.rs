@@ -195,10 +195,10 @@ impl<A: App> Connection<A> {
     }
   }
 
-  /// The term of the principal whose expiry was not acted on, if the connection holds one.
+  /// The term of the principal whose expiry was not acted on, if the connection has one.
   pub(crate) fn expiring(&self) -> Option<&Term> {
     match self.phase.socket() {
-      Some(socket) => socket.bound()?.term(),
+      Some(socket) => socket.term(),
       None => self
         .phase
         .exchange()
