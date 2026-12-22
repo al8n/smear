@@ -1024,15 +1024,21 @@ struct HeldCount {
   of: TyId,
 }
 
-/// A default being counted: its tree and the type it is counted against, where its own entries of
-/// the count's stack start, and its rows so far; whether it is judged, its type not the one its
-/// default is written against, and, judged, whether its copy fits so far; whether its copy would
-/// hold a copy of itself, which no rows are added to; and whether its declaration refuses it, so
-/// that what its copy does not fit is that declaration's, and makes no copy that holds it not fit.
+/// What a frame of the count fills.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKey {
+  /// A default left out, against the type it takes.
+  Default(CountKey),
+}
+
+/// A default being counted: what it fills, where its own entries of the count's stack start, and
+/// its rows so far; whether it is judged, its type not the one its default is written against, and,
+/// judged, whether its copy fits so far; whether its copy would hold a copy of itself, which no
+/// rows are added to; and whether its declaration refuses it, so that what its copy does not fit is
+/// that declaration's, and makes no copy that holds it not fit.
 #[derive(Clone, Copy)]
 struct Frame {
-  tree: u32,
-  ty: Option<TyId>,
+  key: FrameKey,
   base: usize,
   rows: u32,
   judged: bool,
@@ -2490,12 +2496,13 @@ impl<'p> Coercion<'_, 'p, '_> {
           continue;
         }
       };
-      match self.count(tree, Some(under), true) {
+      let key = CountKey {
+        tree,
+        ty: Some(under),
+      };
+      match self.count(FrameKey::Default(key), true) {
         Count::Rows(_) | Count::Poisoned | Count::Counting => {
-          if self.unfit.contains(&CountKey {
-            tree,
-            ty: Some(under),
-          }) {
+          if self.unfit.contains(&key) {
             return Checked::Unfit(UnfitRow {
               row: dense(row),
               ty: under,
@@ -3046,10 +3053,11 @@ impl<'p> Coercion<'_, 'p, '_> {
     let counted = if self.refused_tree(tree) {
       Count::Rows(1)
     } else {
-      if self.counts.contains_key(&CountKey { tree, ty }) && !self.charge(1) {
+      let key = CountKey { tree, ty };
+      if self.counts.contains_key(&key) && !self.charge(1) {
         return Asked::Starved;
       }
-      self.count(tree, ty, judged)
+      self.count(FrameKey::Default(key), judged)
     };
     match counted {
       Count::Rows(rows) => {
@@ -3080,22 +3088,22 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// The count of the default whose tree is `tree`, against `ty`: kept once made, by the two, and
-  /// answered as kept when asked again, its asker having paid for that read ([`ask`](Self::ask));
-  /// and made with two stacks of its own, a frame for each default being counted. A frame counts
-  /// its tree's written nodes through [`classify`](Self::classify), as a copy makes them: one row
-  /// each, a list's elements, a lone value's levels of list from its type and then the value
-  /// against the type under them, and the fields an object literal sets; and for each default an
-  /// object literal leaves out, a step charged as the meter says before anything is pushed for it,
-  /// then a read of that default's count, or, for a default lowering refused, one row, which fits,
-  /// with no read and no type rebuilt for it. A read of a kept count adds its rows; of one not
-  /// counted yet, opens its frame.
+  /// The count of what `key` names: kept once made, by it, and answered as kept when asked again,
+  /// its asker having paid for that read ([`ask`](Self::ask)); and made with two stacks of its own,
+  /// a frame for each default being counted. A frame counts its tree's written nodes through
+  /// [`classify`](Self::classify), as a copy makes them: one row each, a list's elements, a lone
+  /// value's levels of list from its type and then the value against the type under them, and the
+  /// fields an object literal sets; and for each default an object literal leaves out, a step
+  /// charged as the meter says before anything is pushed for it, then a read of that default's
+  /// count, or, for a default lowering refused, one row, which fits, with no read and no type
+  /// rebuilt for it. A read of a kept count adds its rows; one of a count not kept yet is put back,
+  /// to be read when the frame it opens closes.
   ///
-  /// A frame with nothing left is exact, kept, and its rows added to the frame that read it. A
-  /// verdict is every open frame's, each reading the one above it: a read of one past the budget, a
-  /// read that cannot be paid for, and rows that pass `u32::MAX`, or `Limits::max_value_steps` when
-  /// what is read is paid for, are past it. So a count past the budget is never added up further,
-  /// and an exact one is exact whatever the limit.
+  /// A frame with nothing left is exact, kept, and its count handed to the read that opened it, the
+  /// one under it on the stack. A verdict is every open frame's, each reading the one above it: a
+  /// read of one past the budget, a read that cannot be paid for, and rows that pass `u32::MAX`, or
+  /// `Limits::max_value_steps` when what is read is paid for, are past it. So a count past the
+  /// budget is never added up further, and an exact one is exact whatever the limit.
   ///
   /// A read of a count being made, or of a poisoned one, poisons the frame that reads it, and
   /// so every frame on the way to it, each when the frame above it ends: its copy would hold a
@@ -3115,134 +3123,164 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// fits: its default was judged where it is written. A default its declaration refuses is judged
   /// and charged all the same, but what its copy does not fit is that declaration's, and makes no
   /// copy that holds it not fit. What does not fit is kept beside the count.
-  fn count(&mut self, tree: u32, ty: Option<TyId>, judged: bool) -> Count {
-    if let Some(&kept) = self.counts.get(&CountKey { tree, ty }) {
+  fn count(&mut self, key: FrameKey, judged: bool) -> Count {
+    if let Some(kept) = self.kept_count(key) {
       return kept;
     }
     self.counting.clear();
     self.frames.clear();
     self.held.clear();
     self.met = false;
-    self.open(tree, ty, judged, false);
-    loop {
+    self.open(key, judged, false);
+    while let Some(base) = self.frames.last().map(|frame: &Frame| frame.base) {
       self.types.tick();
-      let Some(frame) = self.frames.last().copied() else {
-        return Count::Past;
+      let counted = if self.counting.len() > base {
+        self.count_entry()
+      } else {
+        self.close_frame()
       };
-      if self.counting.len() <= frame.base {
-        self.frames.pop();
-        let done = if frame.poisoned {
-          Count::Poisoned
-        } else {
-          Count::Rows(frame.rows)
-        };
-        let key = CountKey {
-          tree: frame.tree,
-          ty: frame.ty,
-        };
-        self.counts.insert(key, done);
+      if let Err(stop) = counted {
+        self.verdict(stop);
+      }
+    }
+    self.kept_count(key).unwrap_or(Count::Past)
+  }
+
+  /// The count kept for `key`, when one is.
+  fn kept_count(&self, key: FrameKey) -> Option<Count> {
+    match key {
+      FrameKey::Default(key) => self.counts.get(&key).copied(),
+    }
+  }
+
+  /// Keeps `count` as the count of what `frame` fills, and what does not fit beside it.
+  fn keep(&mut self, frame: &Frame, count: Count) {
+    match frame.key {
+      FrameKey::Default(key) => {
+        self.counts.insert(key, count);
         if !frame.fits {
           self.unfit.insert(key);
           if let Some(mismatch) = frame.mismatch {
             self.mismatches.insert(key, mismatch);
           }
         }
-        if self.frames.is_empty() {
-          return done;
-        }
-        // A copy that holds one that does not fit does not fit, but for one whose declaration
-        // refuses it, which owns that.
-        if !frame.fits && !frame.owned {
-          self.misfit_by(key);
-        }
-        // One that holds a copy of itself is poisoned.
-        if frame.poisoned {
-          self.poison();
-          continue;
-        }
-        if let Err(verdict) = self.add_rows(frame.rows) {
-          return self.verdict(verdict);
-        }
-        continue;
-      }
-      let Some(entry) = self.counting.pop() else {
-        return self.verdict(Count::Past);
-      };
-      let counted = match entry {
-        Counted::Node(node) => self.count_node(node),
-        // A poisoned frame makes no copy, and a default its type is written against holds nothing
-        // it judges: the read is passed over.
-        Counted::Fill(FillCount { judged: false, .. }) if self.poisoned() => Ok(()),
-        Counted::Fill(FillCount {
-          tree,
-          ty,
-          judged,
-          owned,
-        }) => {
-          match self.counts.get(&CountKey { tree, ty }).copied() {
-            Some(Count::Rows(rows)) => {
-              if !owned && self.unfit.contains(&CountKey { tree, ty }) {
-                self.misfit_by(CountKey { tree, ty });
-              }
-              self.add_rows(rows)
-            }
-            // The read is cut: the copy would hold a copy of itself. The count's first meeting
-            // reports the cycle.
-            Some(Count::Counting) => {
-              if !self.met {
-                self.met = true;
-                self.cycle(tree, ty);
-              }
-              self.poison();
-              Ok(())
-            }
-            Some(Count::Poisoned) => {
-              if !owned && self.unfit.contains(&CountKey { tree, ty }) {
-                self.misfit_by(CountKey { tree, ty });
-              }
-              self.poison();
-              Ok(())
-            }
-            Some(verdict @ (Count::Past | Count::PastExpr | Count::Unbuilt(_))) => Err(verdict),
-            None => {
-              self.open(tree, ty, judged, owned);
-              Ok(())
-            }
-          }
-        }
-        Counted::Held(HeldCount {
-          start,
-          held,
-          node,
-          of,
-        }) => match self.held_once(start, held) {
-          Ok(once) => {
-            // What a search finds depends on its literal and the type its identities are read
-            // against alone, and is kept by the two.
-            self.searched.insert(SearchKey { node, ty: of }, once);
-            if !once {
-              self.misfit();
-            }
-            Ok(())
-          }
-          Err(verdict) => Err(verdict),
-        },
-      };
-      if let Err(verdict) = counted {
-        return self.verdict(verdict);
       }
     }
   }
 
-  /// Opens a frame for the default whose tree is `tree`, against `ty`, judged when `judged`, its
-  /// declaration refusing it when `owned`: it is being counted from now on, and its tree's root is
-  /// the next node counted.
-  fn open(&mut self, tree: u32, ty: Option<TyId>, judged: bool, owned: bool) {
-    self.counts.insert(CountKey { tree, ty }, Count::Counting);
+  /// Counts the entry on top of the count's stack, or fails with the count's verdict.
+  fn count_entry(&mut self) -> Result<(), Count> {
+    let Some(entry) = self.counting.pop() else {
+      return Err(Count::Past);
+    };
+    match entry {
+      Counted::Node(node) => self.count_node(node),
+      // A poisoned frame makes no copy, and a default its type is written against holds nothing
+      // it judges: the read is passed over.
+      Counted::Fill(FillCount { judged: false, .. }) if self.poisoned() => Ok(()),
+      Counted::Fill(fill) => {
+        let key = FrameKey::Default(CountKey {
+          tree: fill.tree,
+          ty: fill.ty,
+        });
+        match self.kept_count(key) {
+          Some(count) => self.take(fill, count),
+          None => {
+            self.counting.push(entry);
+            self.open(key, fill.judged, fill.owned);
+            Ok(())
+          }
+        }
+      }
+      Counted::Held(HeldCount {
+        start,
+        held,
+        node,
+        of,
+      }) => {
+        let once = self.held_once(start, held)?;
+        // What a search finds depends on its literal and the type its identities are read against
+        // alone, and is kept by the two.
+        self.searched.insert(SearchKey { node, ty: of }, once);
+        if !once {
+          self.misfit();
+        }
+        Ok(())
+      }
+    }
+  }
+
+  /// Closes the frame on top, which has nothing left to count: its count is kept, and handed to the
+  /// read that opened it, which was put back under it.
+  fn close_frame(&mut self) -> Result<(), Count> {
+    let Some(frame) = self.frames.pop() else {
+      return Ok(());
+    };
+    let done = if frame.poisoned {
+      Count::Poisoned
+    } else {
+      Count::Rows(frame.rows)
+    };
+    self.keep(&frame, done);
+    if let Some(&Counted::Fill(fill)) = self.counting.last() {
+      self.counting.pop();
+      return self.take(fill, done);
+    }
+    Ok(())
+  }
+
+  /// Gives the default counted on top what `fill`, a read of another one, reads: `count`, the count
+  /// kept for it.
+  fn take(&mut self, fill: FillCount, count: Count) -> Result<(), Count> {
+    let key = CountKey {
+      tree: fill.tree,
+      ty: fill.ty,
+    };
+    match count {
+      Count::Rows(rows) => {
+        self.take_fit(fill, key);
+        self.add_rows(rows)
+      }
+      // The read is cut: the copy would hold a copy of itself. The count's first meeting reports
+      // the cycle.
+      Count::Counting => {
+        if !self.met {
+          self.met = true;
+          self.cycle(key);
+        }
+        self.poison();
+        Ok(())
+      }
+      // One that holds a copy of itself is poisoned, and so is the one that reads it.
+      Count::Poisoned => {
+        self.take_fit(fill, key);
+        self.poison();
+        Ok(())
+      }
+      Count::Past | Count::PastExpr | Count::Unbuilt(_) => Err(count),
+    }
+  }
+
+  /// A copy that holds one that does not fit does not fit, but for one whose declaration refuses
+  /// it, which owns that: what `fill` reads by `key` says so to the default counted on top.
+  fn take_fit(&mut self, fill: FillCount, key: CountKey) {
+    if !fill.owned && self.unfit.contains(&key) {
+      self.misfit_by(key);
+    }
+  }
+
+  /// Opens a frame for what `key` names, judged when `judged`, its declaration refusing it when
+  /// `owned`: it is being counted from now on, and its tree's root is the next node counted.
+  fn open(&mut self, key: FrameKey, judged: bool, owned: bool) {
+    let CountKey { tree, ty } = match key {
+      FrameKey::Default(key) => {
+        self.counts.insert(key, Count::Counting);
+        key
+      }
+    };
     let base = self.counting.len();
     self.frames.push(Frame {
-      tree,
-      ty,
+      key,
       base,
       rows: 0,
       judged,
@@ -3267,20 +3305,17 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Keeps `verdict` as the count of every default being counted, and ends the count: its answer.
-  fn verdict(&mut self, verdict: Count) -> Count {
+  /// Ends the count: `stop` is what is kept for every default being counted.
+  fn verdict(&mut self, stop: Count) {
     while let Some(frame) = self.frames.pop() {
-      self.counts.insert(
-        CountKey {
-          tree: frame.tree,
-          ty: frame.ty,
-        },
-        verdict,
-      );
+      match frame.key {
+        FrameKey::Default(key) => {
+          self.counts.insert(key, stop);
+        }
+      }
     }
     self.counting.clear();
     self.held.clear();
-    verdict
   }
 
   /// The copy of the default counted on top does not fit, when it is judged: one that is not
@@ -3332,10 +3367,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         frame.mismatch = Some(mismatch);
       }
     }
-    let parent = CountKey {
-      tree: frame.tree,
-      ty: frame.ty,
-    };
+    let FrameKey::Default(parent) = frame.key;
     self.beneath.entry(parent).or_default().push(child);
   }
 
@@ -3391,17 +3423,17 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Reports the cycle of defaults a read of the default whose tree is `tree`, against `ty`,
-  /// closes: that count is still being made, so its frame and each one above it are the cycle,
-  /// each an input field's default an object literal of the one below leaves out. It is reported
-  /// at the field of least id among them, once for each field, as needing a copy of itself under
-  /// the type arguments a use gives it when one of those frames is judged. It reads the frames
-  /// above the one met, each opened by a read the count paid for, and charges nothing.
-  fn cycle(&mut self, tree: u32, ty: Option<TyId>) {
+  /// Reports the cycle of defaults a read of the default `key` names closes: that count is still
+  /// being made, so its frame and each one above it are the cycle, each an input field's default an
+  /// object literal of the one below leaves out. It is reported at the field of least id among
+  /// them, once for each field, as needing a copy of itself under the type arguments a use gives it
+  /// when one of those frames is judged. It reads the frames above the one met, each opened by a
+  /// read the count paid for, and charges nothing.
+  fn cycle(&mut self, key: CountKey) {
     let Some(start) = self
       .frames
       .iter()
-      .rposition(|frame: &Frame| frame.tree == tree && frame.ty == ty)
+      .rposition(|frame: &Frame| frame.key == FrameKey::Default(key))
     else {
       return;
     };
@@ -3409,7 +3441,8 @@ impl<'p> Coercion<'_, 'p, '_> {
     let mut judged = false;
     for frame in self.frames.get(start..).unwrap_or(&[]) {
       judged |= frame.judged;
-      if let Some(&(field, def)) = self.cycled.get(&frame.tree)
+      let FrameKey::Default(CountKey { tree, .. }) = frame.key;
+      if let Some(&(field, def)) = self.cycled.get(&tree)
         && least.is_none_or(|(first, _): (MemberId, DefId)| field < first)
       {
         least = Some((field, def));
@@ -3463,8 +3496,8 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// The tree of the default counted on top.
   fn counted_tree(&self) -> Option<RawTree> {
-    let frame = self.frames.last()?;
-    self.raw.trees.get(frame.tree as usize).copied()
+    let FrameKey::Default(CountKey { tree, .. }) = self.frames.last()?.key;
+    self.raw.trees.get(tree as usize).copied()
   }
 
   /// Adds `rows` to the default being counted on top: a sum past `u32::MAX`, or, when what is read
