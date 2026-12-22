@@ -12,7 +12,6 @@ use crate::{
   http::{
     Http,
     encode::{RESPONSE_TOO_LARGE, RESPONSE_UNWRITABLE, Written, message},
-    exchange::BodySide,
     op::Offer,
     status::{self, Field, Head, Status},
   },
@@ -188,11 +187,12 @@ impl<A: App> Connection<A> {
       return;
     };
     exchange.streams = false;
-    exchange.body = BodySide::Dropped;
     self.events.push_back(Event::ExchangeDone {
       exchange: exchange.id,
       status: Status::OK.code(),
     });
+    // The content of a request that is answered by a stream can still be arriving.
+    self.drop_content();
     self.follow(stays);
   }
 

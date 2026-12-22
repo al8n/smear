@@ -126,10 +126,6 @@ impl InputBuffer {
   }
 
   /// Number of unread bytes currently buffered.
-  #[cfg_attr(
-    not(feature = "assert-contracts"),
-    allow(dead_code, reason = "read by the connection's invariants")
-  )]
   #[inline]
   pub(crate) const fn len(&self) -> usize {
     self.filled

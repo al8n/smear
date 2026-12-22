@@ -1,7 +1,7 @@
 //! One request and its answer.
 
 use core::num::NonZeroU64;
-use std::{sync::Arc, vec::Vec};
+use std::{boxed::Box, sync::Arc, vec::Vec};
 
 use ::fulmar::proto::{
   h1::{Version, validate::parse_content_length},
@@ -15,7 +15,7 @@ use crate::{
   App, ExchangeId, RequestHead,
   binding::{BoundHandle, Pending, Prepared},
   connection::outlive::Spared,
-  http::{decide::Asks, download::Download, status::ReplyHead},
+  http::{decide::Asks, download::Download, status::ReplyHead, upload::FormSide},
 };
 
 /// How a request frames its content.
@@ -62,6 +62,8 @@ pub(crate) enum BodySide {
   /// It is read into the request's one JSON text. It grows with what arrives and never with what
   /// was declared, which costs a client nothing to state.
   Json(Vec<u8>),
+  /// It is read as a multipart form.
+  Form(Box<FormSide>),
   /// It is read and dropped.
   Dropped,
 }
@@ -190,11 +192,32 @@ impl<A: App> Exchange<A> {
   }
 
   /// Whether the body side takes the next item.
-  pub(crate) const fn pulls(&self) -> bool {
-    match self.body {
+  pub(crate) fn pulls(&self) -> bool {
+    match &self.body {
       BodySide::Held => false,
       BodySide::Json(_) | BodySide::Dropped => true,
+      BodySide::Form(form) => !form.waits(),
     }
+  }
+
+  /// The form its content is read as, if it is one.
+  pub(crate) fn form(&self) -> Option<&FormSide> {
+    match &self.body {
+      BodySide::Form(form) => Some(form),
+      BodySide::Held | BodySide::Json(_) | BodySide::Dropped => None,
+    }
+  }
+
+  pub(crate) fn form_mut(&mut self) -> Option<&mut FormSide> {
+    match &mut self.body {
+      BodySide::Form(form) => Some(form),
+      BodySide::Held | BodySide::Json(_) | BodySide::Dropped => None,
+    }
+  }
+
+  /// How many octets of its content stand in the input although h1-proto has handed them over.
+  pub(crate) fn tail(&self) -> usize {
+    self.form().map_or(0, FormSide::tail)
   }
 
   /// Reads the content from here on.
@@ -202,10 +225,19 @@ impl<A: App> Exchange<A> {
     self.body = BodySide::Json(Vec::new());
   }
 
-  /// Takes the next octets of the content.
-  pub(crate) fn take_content(&mut self, octets: &[u8]) {
-    if let BodySide::Json(body) = &mut self.body {
-      body.extend_from_slice(octets);
+  /// Takes the next octets of the content. Answers how many of them it leaves in the input, where a
+  /// form reads them by itself.
+  pub(crate) fn take_content(&mut self, octets: &[u8]) -> usize {
+    match &mut self.body {
+      BodySide::Json(body) => {
+        body.extend_from_slice(octets);
+        0
+      }
+      BodySide::Form(form) => {
+        form.hand_over(octets.len());
+        octets.len()
+      }
+      BodySide::Held | BodySide::Dropped => 0,
     }
   }
 

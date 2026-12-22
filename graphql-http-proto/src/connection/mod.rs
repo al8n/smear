@@ -7,7 +7,7 @@
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use core::time::Duration;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-use std::{collections::VecDeque, sync::Arc, vec::Vec};
+use std::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use bytes_1::Bytes;
@@ -166,6 +166,8 @@ pub struct Connection<A: App> {
   pub(crate) demands: VecDeque<OpId>,
   /// Where a result is written before any of it is queued.
   pub(crate) scratch: Scratch,
+  /// What the parser of the last form worked in, for the next one.
+  pub(crate) form_scratch: Option<Box<[u8]>>,
   pub(crate) actions: VecDeque<Action<A>>,
   pub(crate) events: VecDeque<Event>,
   #[cfg(feature = "assert-contracts")]
@@ -207,6 +209,7 @@ impl<A: App> Connection<A> {
       notes: Vec::new(),
       demands: VecDeque::new(),
       scratch: Scratch::new(options.response_bytes_max()),
+      form_scratch: None,
       actions: VecDeque::new(),
       events: VecDeque::new(),
       #[cfg(feature = "assert-contracts")]

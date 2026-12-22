@@ -68,12 +68,21 @@ impl<A: App> Connection<A> {
       "a deadline that has passed is still armed: {due:?}"
     );
     match self.phase.http().map(Http::rest) {
-      Some(Rest::Starved) => assert!(
-        self.records.seen == Some(self.input.len()),
-        "it waits for octets and has not looked at all it holds: saw {:?} of {}",
-        self.records.seen,
-        self.input.len()
-      ),
+      Some(Rest::Starved) => {
+        assert!(
+          self.records.seen == Some(self.input.len()),
+          "it waits for octets and has not looked at all it holds: saw {:?} of {}",
+          self.records.seen,
+          self.input.len()
+        );
+        assert!(
+          self
+            .phase
+            .exchange()
+            .is_none_or(|exchange| exchange.tail() == 0),
+          "it waits for octets, and its form has some that it did not read"
+        );
+      }
       Some(Rest::Held(hold)) => self.assert_held(hold),
       Some(Rest::Over) | None => {}
     }

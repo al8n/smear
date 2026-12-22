@@ -31,6 +31,8 @@ pub(crate) struct Decision {
 pub(crate) enum Asks {
   /// The answer to a GraphQL request, in this.
   Graphql(Media),
+  /// The same, sent as a multipart form.
+  Form(Media),
   /// What a target under the download prefix names.
   Download(DownloadMethod),
   /// A WebSocket.
@@ -44,7 +46,7 @@ impl Asks {
   /// What an answer of the machine's own is written in. Only a GraphQL request says so itself.
   pub(crate) const fn media(self) -> Media {
     match self {
-      Self::Graphql(media) => media,
+      Self::Graphql(media) | Self::Form(media) => media,
       Self::Download(_) | Self::WebSocket { .. } => Media::Json(ResponseMedia::Json),
     }
   }
@@ -183,14 +185,14 @@ fn judge(
       DownloadMethod::Get
     }));
   }
-  let refused = if method == "POST" {
-    refuse_content(head, content, options)
+  let posted = if method == "POST" {
+    judge_content(head, content, options)?
   } else {
-    refuse_simple_get(head, options)
+    if options.csrf_on_get() && !is_proven(head, options) {
+      return Err(Refused::of(Status::BAD_REQUEST));
+    }
+    Posted::Json
   };
-  if let Some(refused) = refused {
-    return Err(refused);
-  }
   let Some(media) = negotiate(head, options.absent_accept()) else {
     return Err(Refused::with_field(
       Status::NOT_ACCEPTABLE,
@@ -201,44 +203,71 @@ fn judge(
   if !has_readable_credentials(head) {
     return Err(Refused::of(Status::BAD_REQUEST));
   }
-  Ok(Asks::Graphql(media))
+  Ok(match posted {
+    Posted::Json => Asks::Graphql(media),
+    Posted::Form => Asks::Form(media),
+  })
 }
 
-/// Refuses a GET that any page could have a browser send, where the options ask for proof that a
-/// script sent it. A script needs a preflight to send one of the fields that prove it.
-fn refuse_simple_get(head: &RequestHead, options: &Options) -> Option<Refused> {
-  let proven = !options.csrf_on_get()
-    || options
-      .csrf_headers()
-      .iter()
-      .any(|name| head.header(name.as_str()).is_some());
-  (!proven).then_some(Refused::of(Status::BAD_REQUEST))
+/// Whether a script sent the request, and not a page that had a browser send it. A script needs a
+/// preflight to send one of the fields that prove it.
+fn is_proven(head: &RequestHead, options: &Options) -> bool {
+  options
+    .csrf_headers()
+    .iter()
+    .any(|name| head.header(name.as_str()).is_some())
 }
 
-/// Refuses a POST whose content cannot be a JSON request within the limit.
-fn refuse_content(head: &RequestHead, content: Content, options: &Options) -> Option<Refused> {
-  if !is_json(head) {
-    return Some(Refused::of(Status::UNSUPPORTED_MEDIA_TYPE));
-  }
+/// How a request says what it wants.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Posted {
+  Json,
+  /// As a multipart form.
+  Form,
+}
+
+/// Reads what the content of a POST is, or refuses one that cannot be a request within its limit.
+fn judge_content(
+  head: &RequestHead,
+  content: Content,
+  options: &Options,
+) -> Result<Posted, Refused> {
+  let posted = if is_json(head) {
+    Posted::Json
+  } else if is_form(head) {
+    Posted::Form
+  } else {
+    return Err(Refused::of(Status::UNSUPPORTED_MEDIA_TYPE));
+  };
   let coded = head
     .headers("Content-Encoding")
     .flat_map(list_elements)
     .any(|coding| !coding.eq_ignore_ascii_case(b"identity"));
   if coded {
-    return Some(Refused::with_field(
+    return Err(Refused::with_field(
       Status::UNSUPPORTED_MEDIA_TYPE,
       "Accept-Encoding",
       "identity",
     ));
   }
+  let limit = match posted {
+    Posted::Json => options.plain_body_max(),
+    Posted::Form => {
+      // Any page can have a browser send a form, with the user's cookies and without a preflight.
+      if !is_proven(head, options) {
+        return Err(Refused::of(Status::BAD_REQUEST));
+      }
+      options.upload_total_max()
+    }
+  };
   match content {
-    Content::Counted(declared) if declared.get() > options.plain_body_max() => Some(Refused {
+    Content::Counted(declared) if declared.get() > limit => Err(Refused {
       answer: Answer::last(Status::CONTENT_TOO_LARGE),
       event: Some(Event::LimitHit {
         limit: LimitKind::RequestBody,
       }),
     }),
-    Content::None | Content::Counted(_) | Content::Chunked => None,
+    Content::None | Content::Counted(_) | Content::Chunked => Ok(posted),
   }
 }
 
@@ -256,6 +285,19 @@ fn is_json(head: &RequestHead) -> bool {
           !name.eq_ignore_ascii_case(b"charset") || value.eq_unescaped_ignore_ascii_case("utf-8")
         })
       })
+  })
+}
+
+/// Whether the content is `multipart/form-data`, stated once. Whether it has a boundary, the parser
+/// says.
+fn is_form(head: &RequestHead) -> bool {
+  let mut values = head.headers("Content-Type");
+  let (Some(value), None) = (values.next(), values.next()) else {
+    return false;
+  };
+  media_type(value).is_ok_and(|media| {
+    media.ty().eq_ignore_ascii_case("multipart")
+      && media.subtype().eq_ignore_ascii_case("form-data")
   })
 }
 

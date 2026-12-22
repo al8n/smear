@@ -24,6 +24,10 @@ finished first, for a bounded time, and nothing else is.
 A mutation that has begun also runs on when its client goes, over HTTP and over a WebSocket alike,
 for a bounded time. The transport does not wait for it. Everything else ends with its client.
 
+A request can bring files, as a multipart form with the parts `operations` and `map` in front. It
+needs one of the fields that a page cannot make a browser send. Its operation starts once `map` is
+read, and each file is handed to its reader as it comes, and as fast as the reader asks.
+
 Under a path prefix of its own it serves files, whole or one range of one, with the preconditions of
 RFC 9110. The application opens each target under the principal that asked for it. The octets come
 through the machine piece by piece, or the driver puts them into the transport itself. A client can

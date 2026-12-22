@@ -36,6 +36,7 @@ use crate::{
     negotiate::Media,
     rest::{Standing, keeps},
     status::{Answer, Field, Outcome, Status},
+    upload::Step,
   },
   ws::{close::Code, socket::State},
 };
@@ -127,6 +128,8 @@ enum Pulled {
   Expectation,
   /// The end of the request in flight.
   Complete,
+  /// Something of the form that the content is.
+  Form(Step),
   /// An item that is dealt with.
   Other,
   /// No item comes of what is buffered.
@@ -156,6 +159,9 @@ impl Pulled {
   }
 }
 
+/// Somebody took octets that are not there, which only a defect of this crate or of a parser does.
+const OVERRUN: h1::Error = h1::Error::InvalidState("more octets were consumed than were offered");
+
 impl<A: App> Connection<A> {
   /// Reads all that can be read of what is buffered, and answers it, until something is missing.
   pub(crate) fn pump(&mut self) {
@@ -172,6 +178,7 @@ impl<A: App> Connection<A> {
         } => self.begin(exchange, head, version),
         Pulled::Expectation => self.invite(),
         Pulled::Complete => self.received(),
+        Pulled::Form(step) => self.form_read(step),
         Pulled::Other => {}
         Pulled::Nothing => {
           if let Some(rest) = self.exhausted() {
@@ -195,15 +202,24 @@ impl<A: App> Connection<A> {
 
   /// Offers h1-proto all that is buffered, takes one item, and drops the octets it covers. Content
   /// goes to the exchange from here, since it is borrowed from the buffer.
+  ///
+  /// A form's content stays in the buffer, and the form reads it before h1-proto is asked again. It
+  /// drops what it has taken alone, so whatever stops it finds the rest where it was.
   fn pull(&mut self) -> Pulled {
+    match self.read_tail() {
+      Some(Ok(step)) => return Pulled::Form(step),
+      Some(Err(_)) => return Pulled::Failed(OVERRUN),
+      None => {}
+    }
     let Some(Http { h1, exchange, .. }) = self.phase.http_mut() else {
       return Pulled::Nothing;
     };
     let mut items = h1.handle(self.input.buffered());
+    let mut left = 0;
     let pulled = match items.next() {
       Ok(Some(h1::Item::BodyChunk { data, .. })) => {
         if let Some(exchange) = exchange {
-          exchange.take_content(data);
+          left = exchange.take_content(data);
         }
         Pulled::Other
       }
@@ -211,12 +227,11 @@ impl<A: App> Connection<A> {
       Ok(None) => Pulled::Nothing,
       Err(error) => Pulled::Failed(error),
     };
-    let consumed = items.consumed();
+    // A chunk is the last of what its item covers.
+    let consumed = items.consumed().saturating_sub(left);
     match self.input.consume(consumed) {
       Ok(()) => pulled,
-      Err(_) => Pulled::Failed(h1::Error::InvalidState(
-        "more octets were consumed than were offered",
-      )),
+      Err(_) => Pulled::Failed(OVERRUN),
     }
   }
 
@@ -271,7 +286,7 @@ impl<A: App> Connection<A> {
       http.exchange = Some(Exchange::new(id, head, version, decision.reply, asks));
     }
     match decision.verdict {
-      Ok(Asks::Graphql(_) | Asks::Download(_)) => self.ask(),
+      Ok(Asks::Graphql(_) | Asks::Form(_) | Asks::Download(_)) => self.ask(),
       Ok(Asks::WebSocket { speaks }) => {
         // The switch waits for the end of the request, which is the next item. It has no content.
         if let Some(exchange) = self.phase.exchange_mut() {
@@ -294,19 +309,19 @@ impl<A: App> Connection<A> {
     };
     let head = Arc::clone(&exchange.head);
     let credential = head.header("Authorization").map(Box::from);
-    let reads_content = head.method() == "POST";
+    // The connection's own ceiling is the largest of any route. A chunked body states no length,
+    // so this is what bounds it. A GET's content is not read.
+    let limit = match exchange.asks {
+      Asks::Form(_) => Some(self.options.upload_total_max()),
+      _ => (head.method() == "POST").then(|| self.options.plain_body_max()),
+    };
     let input = AuthInput::Http { credential, head };
     let pending = self.ops.authenticate(input, &mut self.actions);
     exchange.stage = Stage::Asked { pending };
-    if reads_content {
-      // The connection's own ceiling is the largest of any route. A chunked body states no length,
-      // so this is what bounds it.
-      let limit = self.options.plain_body_max();
-      if let Some(http) = self.phase.http_mut() {
-        let mut items = http.h1.handle(self.input.buffered());
-        let narrowed = items.limit_body(limit).is_ok();
-        self.sound(narrowed);
-      }
+    if let (Some(limit), Some(http)) = (limit, self.phase.http_mut()) {
+      let mut items = http.h1.handle(self.input.buffered());
+      let narrowed = items.limit_body(limit).is_ok();
+      self.sound(narrowed);
     }
   }
 
@@ -407,6 +422,10 @@ impl<A: App> Connection<A> {
       return;
     }
     exchange.stage = Stage::Reading { bound };
+    if matches!(exchange.asks, Asks::Form(_)) {
+      self.read_form();
+      return;
+    }
     if exchange.head.method() == "POST" {
       exchange.read_content();
       return;
@@ -458,10 +477,9 @@ impl<A: App> Connection<A> {
       self.sound(false);
       return;
     };
-    // What is left of the request is read only to find the next one behind it.
-    exchange.body = BodySide::Dropped;
     let id = exchange.id;
     let stays = self.stays(answer.close);
+    self.drop_content();
     let written = self.queue(|connection| {
       let Some(Http {
         h1,
@@ -506,15 +524,19 @@ impl<A: App> Connection<A> {
       return false;
     };
     let progress = h1.body_progress();
+    // What a form has not read is still to come, although h1-proto has counted it. Otherwise how
+    // the octets arrived would decide this.
+    let tail = exchange.tail();
+    let unread = u64::try_from(tail).unwrap_or(u64::MAX);
     keeps(&Standing {
       open: matches!(self.transport(), TransportState::Open)
         && matches!(h1.transport(), h1::Transport::Live),
       persists: matches!(exchange.version, h1::Version::Http11) && !asks_to_close,
-      ended: self.eof && self.input.is_empty(),
+      ended: self.eof && self.input.len() <= tail,
       content: exchange.content,
       received: exchange.received,
       awaits_continue: exchange.awaits_continue,
-      delivered: progress.map_or(0, |progress| progress.received),
+      delivered: progress.map_or(0, |progress| progress.received.saturating_sub(unread)),
       limit: progress.map_or(0, |progress| progress.limit),
       discard_max: self.options.discard_max(),
     })
@@ -581,6 +603,10 @@ impl<A: App> Connection<A> {
     }
     if let Stage::Upgrading { speaks } = exchange.stage {
       self.upgrade(speaks);
+      return;
+    }
+    if exchange.form().is_some() {
+      self.form_ended();
       return;
     }
     if !matches!(exchange.body, BodySide::Json(_)) {
