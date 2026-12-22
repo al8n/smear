@@ -36,14 +36,32 @@
 //! `#[path]`, and a `mod tests;` that is not test-only, since the walk skips the files of that
 //! name. What stays outside is a name no file spells, which takes a procedural macro to write.
 //!
-//! [`selftest`] plants one case for each of these in a tree that passes without it.
+//! # The driver
+//!
+//! `smear-reactor` hands the application's answer to the machine and could build one as well, and
+//! then whom a request runs as would be the driver's to say. So its tree is read too, by the rules
+//! about `Authorized` alone: it builds none, takes none apart, and touches neither of its fields,
+//! `principal` and `expires`, on any value. The session's types, `authenticated` and `Ops` are the
+//! machine's, and their rules stay with its tree.
+//!
+//! None of these names `Authorized`, so the census cannot see them, and a reader of the driver has
+//! to:
+//!
+//! - **The pairing.** An answer told under another question's ticket. The machine checks that the
+//!   ticket is the open one, and not that the answer is that question's.
+//! - **The question.** Which `AuthInput`, peer and id the application is asked about. A driver that
+//!   asked again with the first request's would run every later one as the first principal.
+//! - **The principal after the answer.** The machine hands out clones of it with the actions for a
+//!   spool and a download, and nothing holds the driver to the one of its own action.
+//!
+//! [`selftest`] plants one case for each of these rules in a tree that passes without it.
 
 use std::{collections::BTreeMap, fs, mem, path::Path};
 
 use proc_macro2::{TokenStream, TokenTree};
 use syn::{
-  Attribute, ExprPath, ExprStruct, Ident, ImplItem, ImplItemType, Item, ItemImpl, ItemMod,
-  ItemType, Macro, TraitItem, Type, UseRename,
+  Attribute, ExprField, ExprPath, ExprStruct, Ident, ImplItem, ImplItemType, Item, ItemImpl,
+  ItemMod, ItemType, Macro, Member, PatStruct, TraitItem, Type, UseRename,
   ext::IdentExt as _,
   spanned::Spanned as _,
   visit::{self, Visit},
@@ -51,11 +69,47 @@ use syn::{
 
 use crate::hold::{collect_rs_files, impl_item_attrs, is_cfg_test, item_attrs, trait_item_attrs};
 
-/// The directory the census reads.
-const ROOT: &str = "graphql-http-proto/src";
+/// One of the trees the census reads, and with it the rules that hold there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Tree {
+  /// The machine's, which has every rule but those on what an answer holds.
+  Machine,
+  /// The driver's, which has the rules about the application's answer alone.
+  Driver,
+}
 
-/// Fewer files than this under [`ROOT`], tests aside, and the census is looking at the wrong tree.
-const FILE_FLOOR: usize = 10;
+/// Every tree the census reads.
+pub(crate) const TREES: [Tree; 2] = [Tree::Machine, Tree::Driver];
+
+impl Tree {
+  /// The directory it is in.
+  const fn root(self) -> &'static str {
+    match self {
+      Self::Machine => "graphql-http-proto/src",
+      Self::Driver => "smear-reactor/src",
+    }
+  }
+
+  /// Fewer files than this under its root, tests aside, and the census is looking at the wrong
+  /// tree.
+  const fn floor(self) -> usize {
+    match self {
+      Self::Machine => 10,
+      Self::Driver => 5,
+    }
+  }
+
+  /// The names of `binding` that it watches.
+  const fn names(self) -> &'static [&'static str] {
+    match self {
+      Self::Machine => BINDING_NAMES,
+      Self::Driver => &["Authorized"],
+    }
+  }
+}
+
+/// The fields of an `Authorized`, neither of which the driver has a use for.
+const ANSWER_FIELDS: &[&str] = &["principal", "expires"];
 
 /// The files that are `binding`, its tests aside. A file that joins it is a change to this list.
 const BINDING_FILES: &[&str] = &["binding/mod.rs", "binding/mint.rs"];
@@ -99,9 +153,10 @@ pub(crate) struct Finding {
   detail: String,
 }
 
-/// What one run of the binding census read and decided.
-#[derive(Debug, Default)]
+/// What one run of the binding census read of one tree, and decided.
+#[derive(Debug)]
 pub(crate) struct Report {
+  tree: Tree,
   files_read: usize,
   /// How often `binding` names each session type, and the two caller sets their functions.
   admitted: BTreeMap<&'static str, usize>,
@@ -116,9 +171,9 @@ pub(crate) struct Report {
   pub(crate) findings: Vec<Finding>,
 }
 
-/// Reads the machine's crate under `repository`.
-pub(crate) fn detect(repository: &Path) -> Report {
-  let root = repository.join(ROOT);
+/// Reads `tree` under `repository`.
+pub(crate) fn detect(repository: &Path, tree: Tree) -> Report {
+  let root = repository.join(tree.root());
   let mut paths = Vec::new();
   let listed = collect_rs_files(&root, &root, &mut paths);
   paths.sort();
@@ -130,14 +185,14 @@ pub(crate) fn detect(repository: &Path) -> Report {
     })
     .collect();
   if let Err(error) = listed {
-    files.push((ROOT.to_owned(), Err(error.to_string())));
+    files.push((tree.root().to_owned(), Err(error.to_string())));
   }
-  read(&files, FILE_FLOOR)
+  read(tree, &files, tree.floor())
 }
 
-/// Reads a tree given as each file's path under its root, and its text or why there is none.
-fn read(files: &[(String, Result<String, String>)], floor: usize) -> Report {
-  let mut report = Report::default();
+/// Reads `tree`, given as each file's path under its root, and its text or why there is none.
+fn read(tree: Tree, files: &[(String, Result<String, String>)], floor: usize) -> Report {
+  let mut report = Report::new(tree);
   for (file, text) in files {
     if is_test_file(file) {
       continue;
@@ -150,8 +205,9 @@ fn read(files: &[(String, Result<String, String>)], floor: usize) -> Report {
       Ok(parsed) => {
         report.files_read += 1;
         let mut walk = Walk {
+          tree,
           file,
-          inside: in_binding(file),
+          inside: tree == Tree::Machine && in_binding(file),
           owners: Vec::new(),
           selves: Vec::new(),
           report: &mut report,
@@ -170,7 +226,11 @@ pub(crate) fn render(report: &Report) {
   println!(
     "── Principal binding census ────────────────────────────────────────────────────────────────"
   );
-  println!("read: {} files", report.files_read);
+  println!(
+    "read: {} files of {}",
+    report.files_read,
+    report.tree.root()
+  );
   for (name, times) in &report.admitted {
     println!("  `{name}`, where it may stand: {times}");
   }
@@ -188,12 +248,29 @@ pub(crate) fn verdict(report: &Report) -> bool {
     ));
   }
   if report.findings.is_empty() {
-    println!("binding-census OK: {} files", report.files_read);
+    println!(
+      "binding-census OK: {} files of {}",
+      report.files_read,
+      report.tree.root()
+    );
   }
   report.findings.is_empty()
 }
 
 impl Report {
+  fn new(tree: Tree) -> Self {
+    Self {
+      tree,
+      files_read: 0,
+      admitted: BTreeMap::new(),
+      outside: BTreeMap::new(),
+      declared: BTreeMap::new(),
+      built: BTreeMap::new(),
+      connections: Vec::new(),
+      findings: Vec::new(),
+    }
+  }
+
   fn refuse(&mut self, rule: &'static str, location: String, detail: String) {
     self.findings.push(Finding {
       rule,
@@ -212,9 +289,13 @@ impl Report {
       let read = self.files_read;
       self.refuse(
         "unread",
-        ROOT.to_owned(),
+        self.tree.root().to_owned(),
         format!("{read} files were read, and the tree has at least {floor}"),
       );
+    }
+    // The rest is about what `binding` declares, and who names that.
+    if self.tree == Tree::Driver {
+      return;
     }
 
     let mut outside = mem::take(&mut self.outside);
@@ -282,6 +363,7 @@ impl Report {
 
 /// One file's walk.
 struct Walk<'a> {
+  tree: Tree,
   file: &'a str,
   /// Whether the file is part of `binding`.
   inside: bool,
@@ -327,6 +409,9 @@ impl Walk<'_> {
   }
 
   fn session_type(&mut self, name: &'static str, line: usize) {
+    if self.tree == Tree::Driver {
+      return;
+    }
     if self.inside {
       self.report.admit(name);
     } else {
@@ -338,7 +423,7 @@ impl Walk<'_> {
   /// A watched name that is given the spelling `to`. A session type outside `binding` is refused by
   /// its own name already.
   fn renamed(&mut self, name: &str, to: &str, line: usize) {
-    let watched = one_of(BINDING_NAMES, name).is_some()
+    let watched = one_of(self.tree.names(), name).is_some()
       || (self.inside && one_of(SESSION_TYPES, name).is_some());
     if watched {
       self.refuse(
@@ -404,16 +489,32 @@ impl Walk<'_> {
     );
   }
 
+  /// A field of an answer is touched in the driver, whatever the value is.
+  fn answer_field(&mut self, rule: &'static str, name: &str, line: usize) {
+    if self.tree == Tree::Driver && one_of(ANSWER_FIELDS, name).is_some() {
+      self.refuse(
+        rule,
+        line,
+        format!("a field `{name}` is touched here, and the driver has no use for what is in it"),
+      );
+    }
+  }
+
   fn tokens(&mut self, tokens: TokenStream) {
+    let mut is_field = false;
     for token in tokens {
+      let was_dot = matches!(&token, TokenTree::Punct(punct) if punct.as_char() == '.');
       match token {
         TokenTree::Group(group) => self.tokens(group.stream()),
         TokenTree::Ident(ident) => {
           let name = plain(&ident);
           let line = line_of(&ident);
+          if is_field {
+            self.answer_field("macro", &name, line);
+          }
           if let Some(name) = one_of(SESSION_TYPES, &name) {
             self.session_type(name, line);
-          } else if one_of(BINDING_NAMES, &name).is_some() {
+          } else if one_of(self.tree.names(), &name).is_some() {
             self.refuse(
               "macro",
               line,
@@ -425,6 +526,7 @@ impl Walk<'_> {
         }
         TokenTree::Punct(_) | TokenTree::Literal(_) => {}
       }
+      is_field = was_dot;
     }
   }
 }
@@ -524,7 +626,8 @@ impl<'ast> Visit<'ast> for Walk<'_> {
     let to = plain(&rename.rename);
     let line = line_of(&rename.rename);
     self.renamed(&from, &to, line);
-    if to == "Connection" || one_of(BINDING_NAMES, &to).is_some() {
+    let is_a_caller = self.tree == Tree::Machine && to == "Connection";
+    if is_a_caller || one_of(self.tree.names(), &to).is_some() {
       self.refuse(
         "renamed",
         line,
@@ -556,17 +659,45 @@ impl<'ast> Visit<'ast> for Walk<'_> {
         line,
         "an `Authorized` is built here, and only the application builds one".to_owned(),
       ),
-      Some("Ops") if !self.inside || self.owner() != OPS_NEW => self.refuse(
-        "ops",
-        line,
-        format!("an `Ops` is written out here, and only `{OPS_NEW}` does that"),
-      ),
+      Some("Ops") if self.tree == Tree::Machine && (!self.inside || self.owner() != OPS_NEW) => {
+        self.refuse(
+          "ops",
+          line,
+          format!("an `Ops` is written out here, and only `{OPS_NEW}` does that"),
+        )
+      }
       _ => {}
     }
     visit::visit_expr_struct(self, literal);
   }
 
+  fn visit_pat_struct(&mut self, pattern: &'ast PatStruct) {
+    let is_answer = self.meant(last(&pattern.path)).as_deref() == Some("Authorized");
+    if self.tree == Tree::Driver && is_answer {
+      self.refuse(
+        "answer",
+        pattern.path.span().start().line,
+        "an `Authorized` is taken apart here, and the driver has no use for what is in it"
+          .to_owned(),
+      );
+    }
+    visit::visit_pat_struct(self, pattern);
+  }
+
+  fn visit_expr_field(&mut self, field: &'ast ExprField) {
+    // A method that borrows for itself has a field expression for its receiver too, so what is done
+    // with the field makes no difference.
+    if let Member::Named(name) = &field.member {
+      self.answer_field("answer", &plain(name), line_of(name));
+    }
+    visit::visit_expr_field(self, field);
+  }
+
   fn visit_expr_path(&mut self, node: &'ast ExprPath) {
+    if self.tree == Tree::Driver {
+      visit::visit_expr_path(self, node);
+      return;
+    }
     let mut names = node
       .path
       .segments
@@ -961,36 +1092,213 @@ const PLANTS: &[Plant] = &[
   },
 ];
 
-/// Runs [`BASE`], which has to pass, and then each of [`PLANTS`] in it, which its own rule and no
-/// other has to refuse, in its own file.
-pub(crate) fn selftest() -> Result<usize, Vec<String>> {
-  let tree = |without: &str, plant: Option<&Plant>| -> Vec<(String, Result<String, String>)> {
-    let replaced = plant.map_or(without, |plant| plant.file);
-    BASE
-      .iter()
-      .copied()
-      .filter(|(file, _)| *file != replaced)
-      .chain(plant.map(|plant| (plant.file, plant.text)))
-      .map(|(file, text)| (file.to_owned(), Ok(text.to_owned())))
-      .collect()
-  };
-  let mut problems = Vec::new();
+/// A driver that passes: it names the application's answer where it carries one, and nothing of what
+/// is inside.
+const DRIVER_BASE: &[(&str, &str)] = &[
+  (
+    "conn/host.rs",
+    r#"
+    use graphql_http_proto::{Authorized, Connection, Denial, Ticket};
 
-  let base = read(&tree("", None), 5);
-  if !base.findings.is_empty() {
-    problems.push(format!("the tree without a plant: {:?}", base.findings));
-  }
-  let uncalled = read(&tree("connection.rs", None), 4);
+    pub(crate) enum Done<A: App> {
+      Authenticated { ticket: Ticket, answer: Result<Authorized<A::Principal>, Denial> },
+      Revoked { ticket: Ticket },
+    }
+
+    pub(crate) fn answer<A: App>(machine: &mut Connection<A>, now: Now, done: Done<A>) {
+      match done {
+        Done::Authenticated { ticket, answer } => machine.handle_authenticated(now, ticket, answer),
+        Done::Revoked { ticket } => machine.handle_revoke(now, ticket, "withdrawn"),
+      }
+    }
+
+    fn hand_on<P>(answer: Authorized<P>) -> Authorized<P> { answer }
+    "#,
+  ),
+  (
+    "files.rs",
+    r#"
+    fn open<A: App>(action: Action<A>, files: &Files) {
+      if let Action::OpenDownload { exchange, target, method, principal, head } = action {
+        files.open(exchange, DownloadRequest { target, method, principal, head });
+      }
+    }
+
+    fn resolve(holder: &graphql_proto::Owned<Bytes>) {}
+    "#,
+  ),
+  (
+    "lib.rs",
+    r#"
+    //! It builds no `Authorized { principal, expires }`.
+
+    mod conn;
+    mod files;
+
+    #[cfg(all(test, feature = "tokio"))]
+    mod tests;
+    "#,
+  ),
+  (
+    "tests/app.rs",
+    r#"
+    fn admit() -> Authorized<Member> { Authorized { principal: Member, expires: None } }
+    "#,
+  ),
+];
+
+const DRIVER_PLANTS: &[Plant] = &[
+  Plant {
+    what: "an answer made up by the driver",
+    file: "admit.rs",
+    text: "fn admit<P>(principal: P) -> Authorized<P> { Authorized { principal, expires: None } }",
+    rule: "answer",
+  },
+  Plant {
+    what: "an answer made up under `Self`",
+    file: "admit.rs",
+    text: "impl<P> From<P> for Authorized<P> { fn from(p: P) -> Self { Self { principal: p } } }",
+    rule: "answer",
+  },
+  Plant {
+    what: "an answer made out of another",
+    file: "admit.rs",
+    text: "fn again<P>(answer: Authorized<P>) -> Authorized<P> { Authorized { ..answer } }",
+    rule: "answer",
+  },
+  Plant {
+    what: "an answer taken apart",
+    file: "admit.rs",
+    text: "fn look<P>(a: Authorized<P>) { let Authorized { principal, .. } = a; }",
+    rule: "answer",
+  },
+  Plant {
+    what: "an expiry taken off an answer",
+    file: "admit.rs",
+    text: "fn extend<P>(mut a: Authorized<P>) { a.expires = None; }",
+    rule: "answer",
+  },
+  Plant {
+    what: "a principal put in the place of another",
+    file: "admit.rs",
+    text: "fn swap<P>(mut a: Authorized<P>, other: P) { mem::replace(&mut a.principal, other); }",
+    rule: "answer",
+  },
+  Plant {
+    what: "an expiry taken by a method that borrows for itself",
+    file: "admit.rs",
+    text: "fn extend<P>(mut a: Authorized<P>) -> Authorized<P> { a.expires.take(); a }",
+    rule: "answer",
+  },
+  Plant {
+    what: "an expiry taken in a macro",
+    file: "admit.rs",
+    text: "fn extend<P>(mut a: Authorized<P>) { dbg!(a.expires.take()); }",
+    rule: "macro",
+  },
+  Plant {
+    what: "an answer imported by the driver under another name",
+    file: "admit.rs",
+    text: "use graphql_http_proto::Authorized as Answer;",
+    rule: "renamed",
+  },
+  Plant {
+    what: "an answer under an alias of the driver's",
+    file: "admit.rs",
+    text: "type Answer<P> = Authorized<P>;",
+    rule: "renamed",
+  },
+  Plant {
+    what: "an answer made up in a macro of the driver's",
+    file: "admit.rs",
+    text: "fn admit<P>(principal: P) { let all = vec![Authorized { principal, expires: None }]; }",
+    rule: "macro",
+  },
+  Plant {
+    what: "a file of the driver's that does not parse",
+    file: "admit.rs",
+    text: "fn admit( {",
+    rule: "unread",
+  },
+  Plant {
+    what: "code that the driver includes from another place",
+    file: "admit.rs",
+    text: r#"include!("../../generated.rs");"#,
+    rule: "unread",
+  },
+  Plant {
+    what: "a module of the driver's from another place",
+    file: "admit.rs",
+    text: r#"#[path = "../../generated.rs"] mod generated;"#,
+    rule: "unread",
+  },
+  Plant {
+    what: "product code of the driver's in a file the census skips",
+    file: "admit.rs",
+    text: "mod tests;",
+    rule: "unread",
+  },
+];
+
+/// Runs each tree's own base, which has to pass, and then each of its plants in it, which its own
+/// rule and no other has to refuse, in its own file.
+pub(crate) fn selftest() -> Result<usize, Vec<String>> {
+  let mut problems = Vec::new();
+  prove(Tree::Machine, BASE, 5, PLANTS, &mut problems);
+  prove(Tree::Driver, DRIVER_BASE, 3, DRIVER_PLANTS, &mut problems);
+
+  let uncalled = read(Tree::Machine, &planted(BASE, "connection.rs", None), 4);
   if !uncalled.findings.is_empty() {
     problems.push(format!("no caller at all: {:?}", uncalled.findings));
   }
-  let short = read(&tree("", None), 6);
-  if !matches!(&short.findings[..], [finding] if finding.rule == "unread") {
-    problems.push(format!("a tree under the floor: {:?}", short.findings));
-  }
 
-  for plant in PLANTS {
-    let findings = read(&tree("", Some(plant)), 5).findings;
+  if problems.is_empty() {
+    Ok(PLANTS.len() + DRIVER_PLANTS.len() + 5)
+  } else {
+    Err(problems)
+  }
+}
+
+/// `base` without the file `without`, or with `plant` in it.
+fn planted(
+  base: &[(&str, &str)],
+  without: &str,
+  plant: Option<&Plant>,
+) -> Vec<(String, Result<String, String>)> {
+  let replaced = plant.map_or(without, |plant| plant.file);
+  base
+    .iter()
+    .copied()
+    .filter(|(file, _)| *file != replaced)
+    .chain(plant.map(|plant| (plant.file, plant.text)))
+    .map(|(file, text)| (file.to_owned(), Ok(text.to_owned())))
+    .collect()
+}
+
+/// Runs `base`, whose files that are not tests are `floor`, and each of `plants` in it.
+fn prove(
+  tree: Tree,
+  base: &[(&str, &str)],
+  floor: usize,
+  plants: &[Plant],
+  problems: &mut Vec<String>,
+) {
+  let clean = read(tree, &planted(base, "", None), floor);
+  if !clean.findings.is_empty() {
+    problems.push(format!(
+      "the {tree:?} without a plant: {:?}",
+      clean.findings
+    ));
+  }
+  let short = read(tree, &planted(base, "", None), floor + 1);
+  if !matches!(&short.findings[..], [finding] if finding.rule == "unread") {
+    problems.push(format!(
+      "the {tree:?} under its floor: {:?}",
+      short.findings
+    ));
+  }
+  for plant in plants {
+    let findings = read(tree, &planted(base, "", Some(plant)), floor).findings;
     let refused = |finding: &Finding| {
       finding.rule == plant.rule && plant.file.starts_with(file_of(&finding.location))
     };
@@ -1000,11 +1308,5 @@ pub(crate) fn selftest() -> Result<usize, Vec<String>> {
         plant.what, plant.rule, plant.file
       ));
     }
-  }
-
-  if problems.is_empty() {
-    Ok(PLANTS.len() + 3)
-  } else {
-    Err(problems)
   }
 }

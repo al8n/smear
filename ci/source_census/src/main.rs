@@ -245,9 +245,12 @@ fn main() -> ExitCode {
         hold::render(&hold_report, verbose);
         let h_ok = hold::verdict(&hold_report);
 
-        let binding_report = binding::detect(&repository);
-        binding::render(&binding_report);
-        let b_ok = binding::verdict(&binding_report);
+        let mut b_ok = true;
+        for tree in binding::TREES {
+          let binding_report = binding::detect(&repository, tree);
+          binding::render(&binding_report);
+          b_ok &= binding::verdict(&binding_report);
+        }
         (r_ok, h_ok, b_ok)
       }
       Err(message) => {

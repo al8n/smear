@@ -120,16 +120,18 @@ fn the_binding_census_refuses_every_plant() {
   }
 }
 
-/// The binding census against the real tree, for the reason the caller census above has one.
+/// The binding census against the real trees, for the reason the caller census above has one.
 #[test]
 fn the_binding_is_named_only_where_it_may_be() {
   let repository = roots::repository_root().expect("the repository this crate is a member of");
-  let report = binding::detect(&repository);
-  assert!(
-    report.findings.is_empty(),
-    "the binding census refuses the tree: {:#?}",
-    report.findings
-  );
+  for tree in binding::TREES {
+    let report = binding::detect(&repository, tree);
+    assert!(
+      report.findings.is_empty(),
+      "the binding census refuses the {tree:?}: {:#?}",
+      report.findings
+    );
+  }
 }
 
 /// A copy of the tree the census reads, under a temporary directory that goes away with it.
