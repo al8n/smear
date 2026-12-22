@@ -924,41 +924,107 @@ if [ "$want_icount" -eq 1 ]; then
     echo "::error::perf: the count stage did not run: $icount_unavailable"
     echo "NOT MEASURED: $icount_unavailable" > "$PERF_WORK/icount.outcome"
     status=1
+  elif ! command -v nm >/dev/null 2>&1; then
+    echo "::error::perf: nm is not installed; cannot run F2 structural check"
+    echo "NOT MEASURED: nm is not installed" > "$PERF_WORK/icount.outcome"
+    status=1
   else
-    rm -rf "$PERF_WORK/icount"
-    icount_status=0
-    python3 "$perf_dir/icount.py" \
-      --head "$wall_head" \
-      --base "$wall_base" \
-      --out "$PERF_WORK/icount" \
-      --outcome "$PERF_WORK/icount.outcome" \
-      --iterations "$PERF_ICOUNT_N" \
-      --timeout "$PERF_ICOUNT_TIMEOUT" \
-      --jobs "${PERF_ICOUNT_JOBS:-0}" \
-      --data "$PERF_ICOUNT_DATA" \
-      --threshold "$PERF_ICOUNT_THRESHOLD" \
-      --j1-rows "$icount_j1_rows" \
-      --j1-threshold "$PERF_ICOUNT_J1" \
-      --spread-share "$PERF_ICOUNT_SPREAD" || icount_status=$?
-    if [ "$icount_status" -eq 0 ]; then
-      python3 "$perf_dir/compare.py" \
-        --kind icount \
-        --base "$PERF_WORK/icount/base.json" \
-        --head "$PERF_WORK/icount/head.json" \
-        --threshold "$PERF_ICOUNT_THRESHOLD" \
-        --ratio-tolerance "$PERF_ICOUNT_RATIO" \
-        --j1-rows "$icount_j1_rows" \
-        --j1-threshold "$PERF_ICOUNT_J1" \
-        --spread-share "$PERF_ICOUNT_SPREAD" \
-        --accept-file "$PERF_WORK/accept.txt" \
-        --summary "$PERF_WORK/summary.md" \
-        --outcome "$PERF_WORK/icount.outcome" || status=1
-    else
-      if [ ! -s "$PERF_WORK/icount.outcome" ]; then
-        echo "NOT MEASURED: icount.py stopped with status $icount_status; the log above says why" \
-          > "$PERF_WORK/icount.outcome"
-      fi
+    # Confirm `perf_marker` survived into the head binary (proving it is not stripped), then refuse
+    # any out-of-line `<Borrowed<_> as Raw<_>>` hold-family symbol.
+    nm -C "$wall_head" > "$PERF_WORK/head.nm"
+    if ! grep -F "perf_marker" "$PERF_WORK/head.nm" > /dev/null; then
+      echo "::error::perf: the binary is stripped or the marker moved"
+      echo "NOT MEASURED: the binary is stripped or the marker moved" > "$PERF_WORK/icount.outcome"
       status=1
+    else
+      python3 - "$PERF_WORK/head.nm" "$PERF_WORK/head.nm.hits" <<'PY'
+import re, sys
+
+nm_path, hits_path = sys.argv[1], sys.argv[2]
+pattern = re.compile(
+  r"<graphql_proto::hold::Borrowed(?:<.*)? as graphql_proto::hold::sealed::Raw(?:<|>)"
+)
+
+def normalize_rust_legacy(line):
+  return (
+    line.replace("_$LT$", "<")
+    .replace("$LT$", "<")
+    .replace("$GT$", ">")
+    .replace("$u20$", " ")
+    .replace("$RF$", "&")
+    .replace("$C$", ",")
+    .replace("..", "::")
+  )
+
+hits = []
+with open(nm_path, "r", encoding="utf-8", errors="replace") as handle:
+  for raw in handle:
+    norm = normalize_rust_legacy(raw)
+    if pattern.search(raw) or pattern.search(norm):
+      hits.append(norm.rstrip("\n"))
+
+with open(hits_path, "w", encoding="utf-8") as out:
+  for hit in hits:
+    out.write(hit + "\n")
+PY
+      if [ -s "$PERF_WORK/head.nm.hits" ]; then
+        echo "::error::perf: F2 structural red — out-of-line Borrowed hold-family symbol(s) in wall_clock:"
+        sed 's/^/perf:   /' "$PERF_WORK/head.nm.hits"
+        echo "F2 structural red" > "$PERF_WORK/icount.outcome"
+        status=1
+      else
+        echo "perf: F2 structural check OK (perf_marker present, 0 out-of-line Borrowed::Raw symbols)"
+        rm -rf "$PERF_WORK/icount"
+        icount_status=0
+        owned_ratio_arg=()
+        if [ "${PERF_OWNED_RATIO:-0}" = "1" ]; then
+          owned_ratio_arg=(--owned-ratio)
+        fi
+        python3 "$perf_dir/icount.py" \
+          --head "$wall_head" \
+          --base "$wall_base" \
+          --out "$PERF_WORK/icount" \
+          --outcome "$PERF_WORK/icount.outcome" \
+          --iterations "$PERF_ICOUNT_N" \
+          --timeout "$PERF_ICOUNT_TIMEOUT" \
+          --jobs "${PERF_ICOUNT_JOBS:-0}" \
+          --data "$PERF_ICOUNT_DATA" \
+          --threshold "$PERF_ICOUNT_THRESHOLD" \
+          --j1-rows "$icount_j1_rows" \
+          --j1-threshold "$PERF_ICOUNT_J1" \
+          --spread-share "$PERF_ICOUNT_SPREAD" \
+          ${owned_ratio_arg[@]+"${owned_ratio_arg[@]}"} || icount_status=$?
+        if [ "$icount_status" -eq 0 ]; then
+          python3 "$perf_dir/compare.py" \
+            --kind icount \
+            --base "$PERF_WORK/icount/base.json" \
+            --head "$PERF_WORK/icount/head.json" \
+            --threshold "$PERF_ICOUNT_THRESHOLD" \
+            --ratio-tolerance "$PERF_ICOUNT_RATIO" \
+            --j1-rows "$icount_j1_rows" \
+            --j1-threshold "$PERF_ICOUNT_J1" \
+            --spread-share "$PERF_ICOUNT_SPREAD" \
+            --accept-file "$PERF_WORK/accept.txt" \
+            --summary "$PERF_WORK/summary.md" \
+            --outcome "$PERF_WORK/icount.outcome" || status=1
+          if [ -s "$PERF_WORK/icount/owned_ratio.txt" ]; then
+            {
+              echo ""
+              echo "### Owned / borrowed ratios (F3)"
+              echo ""
+              echo '```text'
+              cat "$PERF_WORK/icount/owned_ratio.txt"
+              echo '```'
+            } >> "$PERF_WORK/summary.md"
+          fi
+        else
+          if [ ! -s "$PERF_WORK/icount.outcome" ]; then
+            echo "NOT MEASURED: icount.py stopped with status $icount_status; the log above says why" \
+              > "$PERF_WORK/icount.outcome"
+          fi
+          status=1
+        fi
+      fi
     fi
   fi
 fi
