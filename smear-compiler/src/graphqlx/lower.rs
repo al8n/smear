@@ -57,10 +57,10 @@
 //! written, and no argument of the built-in library is counted.
 //!
 //! A kind of definition this lowering does not know, which only a parser newer than the analyzer
-//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. So is a
-//! field's default, and the default a scalar, an enum, an interface or a union writes at its end,
-//! which the analyzer gives no meaning yet: the report stands at the default, from its `=`, and is
-//! the file's one `unknown-item` with every other. The collect walk has reported every such form
+//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. So is the
+//! default a scalar, an enum, an interface or a union writes at its end, which the analyzer gives
+//! no meaning yet: the report stands at the default, from its `=`, and is the file's one
+//! `unknown-item` with every other. The collect walk has reported every such form
 //! already, where it met the first of a file's, so lowering's report is made only where the walk
 //! made none.
 //!
@@ -217,7 +217,7 @@ use super::{
   },
   raw::{
     BlockNodeMeta, FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawField,
-    RawKind, RawValues,
+    RawKind, RawTree, RawValues,
   },
   resolve::{self, NonZeroAlias, ParamName, Position, Request, Resolved, Scopes, Wanted},
   set::{PackageView, ROOT},
@@ -293,6 +293,7 @@ pub(crate) fn lower<'p>(
     next = end;
   }
   lowering.schema(declarations, sources.package_sources(ROOT));
+  lowering.values.reported_unknown = lowering.reported_unknown;
   lowering.values
 }
 
@@ -1159,8 +1160,6 @@ impl Lowering<'_, '_, '_> {
   }
 
   /// The fields `fields`, which `at` writes, as direct members, each id noted for its arguments.
-  /// A field's default has no meaning yet: it is reported where it is written, from its `=`, and
-  /// nothing of it is lowered.
   fn fields<S: AsRef<[u8]>>(&mut self, at: Writer, fields: &[FieldDefinition<S>]) {
     for field in fields {
       let Some(id) = self.member(
@@ -1173,9 +1172,6 @@ impl Lowering<'_, '_, '_> {
         return;
       };
       self.field_ids.push(id);
-      if let Some(default) = field.default_value() {
-        self.unknown(at.source, *default.span());
-      }
     }
   }
 
@@ -1486,7 +1482,7 @@ impl Lowering<'_, '_, '_> {
           if self.builder.names_refused() {
             return;
           }
-          let Some(tree) = self.value(part.site, constant.value().value()) else {
+          let Some(tree) = self.value(part.site, constant.value().value(), false) else {
             return;
           };
           self.values.constants.push((part.def, tree));
@@ -1849,6 +1845,12 @@ impl Lowering<'_, '_, '_> {
       if self.builder.names_refused() {
         return;
       }
+      if let Some(default) = field.default_value() {
+        let Some(tree) = self.value(site, default.value(), true) else {
+          return;
+        };
+        self.field_default(member, tree);
+      }
       self.member_applications(site, member, field.directives());
       if self.builder.names_refused() {
         return;
@@ -1879,6 +1881,20 @@ impl Lowering<'_, '_, '_> {
     }
   }
 
+  /// Gives `member`, an output field, the default whose tree is `tree`: one that leans on types'
+  /// defaults, as [`RawTree::leans`] says of it.
+  fn field_default(&mut self, member: MemberId, tree: u32) {
+    debug_assert!(
+      self
+        .values
+        .trees
+        .get(tree as usize)
+        .is_some_and(|tree: &RawTree| tree.leans),
+      "an output field's default leans on types' defaults"
+    );
+    self.values.defaults.insert(member, tree);
+  }
+
   /// What `member`, the input value `value` writes where `site` says, holds: its type, its default
   /// and its applications.
   fn input_value<S: AsRef<[u8]>>(
@@ -1895,7 +1911,7 @@ impl Lowering<'_, '_, '_> {
       return;
     }
     if let Some(default) = value.default_value() {
-      let Some(tree) = self.value(site, default.value()) else {
+      let Some(tree) = self.value(site, default.value(), false) else {
         return;
       };
       self.values.defaults.insert(member, tree);
@@ -2025,7 +2041,7 @@ impl Lowering<'_, '_, '_> {
     // A stable sort: two of one name keep their written order.
     kept.sort_by_key(|&(member, _, _): &(MemberId, Location, &ConstInputValue<S>)| member);
     for (member, at, value) in kept {
-      let Some(tree) = self.value(site, value) else {
+      let Some(tree) = self.value(site, value, false) else {
         return;
       };
       self.values.arguments.push(RawArgument {
@@ -2085,7 +2101,15 @@ impl Lowering<'_, '_, '_> {
   /// A supplied package's value is charged its literals first, all of them, as [`literals`] counts
   /// them: one whose literals are more than `Limits::max_values` has left is refused whole, as
   /// [`refused_value`](Self::refused_value) says, and none of it is read.
-  fn value<S: AsRef<[u8]>>(&mut self, site: Site<'_>, value: &ConstInputValue<S>) -> Option<u32> {
+  ///
+  /// `leans` when it stands where an object literal may leave a field to its type's default: what
+  /// the tree keeps, since coercion sees no position but the tree's.
+  fn value<S: AsRef<[u8]>>(
+    &mut self,
+    site: Site<'_>,
+    value: &ConstInputValue<S>,
+    leans: bool,
+  ) -> Option<u32> {
     if self.builder.names_refused() {
       return None;
     }
@@ -2093,7 +2117,7 @@ impl Lowering<'_, '_, '_> {
     let charged = if source >= self.supplied {
       let left = self.values.budget.left();
       let Some(count) = literals(value, left) else {
-        return Some(self.refused_value(site, value, left));
+        return Some(self.refused_value(site, value, left, leans));
       };
       self.values.budget.take(count);
       Some(count)
@@ -2429,14 +2453,20 @@ impl Lowering<'_, '_, '_> {
         "a value reads exactly the literals it was charged for"
       );
     }
-    Some(self.values.push_tree(root, source, site.module))
+    Some(self.values.push_tree(root, source, site.module, leans))
   }
 
   /// The tree of `value`, written where `site` says, whose literals are more than the `left` that
   /// `Limits::max_values` has left: `resource-limit` once, at the whole of it, and one node of
   /// `RawKind::Refused` there, which coercion makes one unresolved row. Nothing is charged, and
   /// nothing of it is read: no path in it is interned, and no field's name looked up.
-  fn refused_value<S>(&mut self, site: Site<'_>, value: &ConstInputValue<S>, left: u32) -> u32 {
+  fn refused_value<S>(
+    &mut self,
+    site: Site<'_>,
+    value: &ConstInputValue<S>,
+    left: u32,
+    leans: bool,
+  ) -> u32 {
     let source = site.source.get();
     let span = *value.as_span();
     let max = self.values.budget.max();
@@ -2452,7 +2482,7 @@ impl Lowering<'_, '_, '_> {
         .help("raise the limit with `Limits::with_max_values`, or write smaller values")
         .build(),
     );
-    self.values.push_refused(span, source, site.module)
+    self.values.push_refused(span, source, site.module, leans)
   }
 
   /// The id of the next direct member of the definition the second walk is in.

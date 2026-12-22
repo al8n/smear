@@ -17,7 +17,10 @@
 //! whole value is written. The budget travels with the trees: lowering spends it on the literals it
 //! reads, and coercion goes on spending it on the values it makes that no literal writes.
 
-use std::{collections::BTreeMap, vec::Vec};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  vec::Vec,
+};
 
 use tokora::{SimpleSpan, diagnostic::Location};
 
@@ -200,6 +203,10 @@ pub(crate) struct RawTree {
   pub(crate) root: u32,
   pub(crate) source: u32,
   pub(crate) module: ModuleId,
+  /// Whether it stands where a value leans on types' defaults: an output field's default. There, at
+  /// any depth, an object literal may be of an object type, and a field it leaves out is the
+  /// field's own default or else its type's. Anywhere else GraphQL's rules hold.
+  pub(crate) leans: bool,
 }
 
 /// One argument an application writes that its directive declares.
@@ -233,6 +240,8 @@ pub(crate) struct RawValues<'p> {
   pub(crate) block_meta: Vec<(u32, BlockNodeMeta)>,
   /// Every written value.
   pub(crate) trees: Vec<RawTree>,
+  /// Whether any of them leans on types' defaults.
+  pub(crate) leans: bool,
   /// Each member's default, by the member: what the walk of the members looks a default up by.
   pub(crate) defaults: BTreeMap<MemberId, u32>,
   /// Each constant's value tree, in `DefId` order.
@@ -247,6 +256,9 @@ pub(crate) struct RawValues<'p> {
   /// reads, and coercion a value for each list a lone value stands for and for each value of a
   /// copy.
   pub(crate) budget: Counter,
+  /// The sources whose one `unknown-item` was said, by the walk or by lowering: a value of a type
+  /// no value has a meaning at yet is reported by coercion, once a source with every other.
+  pub(crate) reported_unknown: BTreeSet<u32>,
 }
 
 impl<'p> RawValues<'p> {
@@ -262,11 +274,13 @@ impl<'p> RawValues<'p> {
       binaries: Vec::new(),
       block_meta: Vec::new(),
       trees: Vec::new(),
+      leans: false,
       defaults: BTreeMap::new(),
       constants: Vec::new(),
       arguments: Vec::new(),
       texts,
       budget: Counter::new(max_values),
+      reported_unknown: BTreeSet::new(),
     }
   }
 
@@ -319,22 +333,31 @@ impl<'p> RawValues<'p> {
   }
 
   /// Appends the tree whose first node is `root`, written in the source `source` and in the module
-  /// `module`: its index.
-  pub(crate) fn push_tree(&mut self, root: u32, source: u32, module: ModuleId) -> u32 {
+  /// `module`, which leans on types' defaults when `leans`: its index.
+  pub(crate) fn push_tree(&mut self, root: u32, source: u32, module: ModuleId, leans: bool) -> u32 {
     let tree = dense(self.trees.len());
+    self.leans |= leans;
     self.trees.push(RawTree {
       root,
       source,
       module,
+      leans,
     });
     tree
   }
 
   /// Appends a value lowering did not read, written at `span` in the source `source` and in the
-  /// module `module`: one node of [`RawKind::Refused`], closed, and its tree. Its tree's index.
-  pub(crate) fn push_refused(&mut self, span: SimpleSpan, source: u32, module: ModuleId) -> u32 {
+  /// module `module`: one node of [`RawKind::Refused`], closed, and its tree, which leans on types'
+  /// defaults when `leans`. Its tree's index.
+  pub(crate) fn push_refused(
+    &mut self,
+    span: SimpleSpan,
+    source: u32,
+    module: ModuleId,
+    leans: bool,
+  ) -> u32 {
     let root = self.push_node(RawKind::Refused, span);
-    self.push_tree(root, source, module)
+    self.push_tree(root, source, module, leans)
   }
 
   /// The text written at `span` in the source `source`: none for a span that does not fit its

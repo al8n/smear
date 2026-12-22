@@ -45,7 +45,7 @@ pub enum LiteralKind {
   Block,
 }
 
-/// One field of an input object value: the input field it sets, where the field's name is
+/// One field of an object or input object value: the field it sets, where the field's name is
 /// written, and the field's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ObjectEntry {
@@ -55,8 +55,8 @@ pub struct ObjectEntry {
 }
 
 impl ObjectEntry {
-  /// Creates the entry: the input field `field` set, where its name is written (`None` for a field
-  /// a default filled), and its value.
+  /// Creates the entry: the field `field` set, where its name is written (`None` for a field a
+  /// default filled), and its value.
   ///
   /// Public because the model builder's `set_object`, which the test-support door exposes, takes
   /// entries, and a test that builds a model by hand makes them.
@@ -65,7 +65,7 @@ impl ObjectEntry {
     Self { field, name, value }
   }
 
-  /// The input field it sets.
+  /// The field it sets.
   #[inline]
   pub const fn field(&self) -> MemberId {
     self.field
@@ -137,13 +137,19 @@ pub enum ValueKind<'a> {
   /// expected, each key coerced against the map's key type and each value against its value type.
   /// A key written twice is held twice, and reported where it is written.
   Map(&'a [(ValueId, ValueId)]),
-  /// An input object, of its fields, in the input object's order: each one its literal writes and
-  /// the input object declares, one written twice twice, in written order, and each one it leaves
-  /// out that has a default, a copy of the default; no absent one. A field left out is absent when
-  /// its default's copy would hold a copy of itself, or when
+  /// An object's or an input object's value, of its fields, in the definition's order.
+  ///
+  /// In an output field's default, at any depth: the fields its literal writes, and no other. A
+  /// field left out is its default, its own or else its type's, and is not copied.
+  ///
+  /// Anywhere else, as in GraphQL: each field its literal writes and the input object declares, one
+  /// written twice twice, in written order, and each one it leaves out that has a default, a copy
+  /// of the default; no absent one. A field left out is absent when its default's copy would hold a
+  /// copy of itself, or when
   /// [`Limits::max_value_steps`](crate::graphqlx::Limits::max_value_steps) or
-  /// [`Limits::max_values`](crate::graphqlx::Limits::max_values) could not pay for it. A OneOf
-  /// input object's fields left out are never filled.
+  /// [`Limits::max_values`](crate::graphqlx::Limits::max_values) could not pay for it.
+  ///
+  /// A OneOf input object's fields left out are filled in no position.
   Object(&'a [ObjectEntry]),
   /// A value kept as written: of a custom scalar that is no collection, but `null`, and, under the
   /// switch
