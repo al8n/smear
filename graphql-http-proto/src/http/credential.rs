@@ -1,8 +1,11 @@
 //! What the end of a credential does: a revocation by the application, or an expiry.
 
 use crate::{
-  App, Connection, Denial, EndReason, Event, StaleKind, Ticket, connection::waits::Bound,
+  App, Connection, Denial, EndReason, Event, StaleKind, Ticket,
+  binding::{BoundHandle, Pending},
+  connection::waits::Bound,
   http::exchange::Stage,
+  ws::close::Code,
 };
 
 /// How a credential ended.
@@ -19,7 +22,7 @@ pub(crate) enum Cause {
 enum Named {
   /// The question that is open.
   Question,
-  /// The principal of the request in flight.
+  /// The principal of the request in flight, or of the socket.
   Principal,
   /// Nothing that is still there.
   Nothing,
@@ -28,6 +31,15 @@ enum Named {
 impl<A: App> Connection<A> {
   /// What `ticket` names now.
   fn named(&self, ticket: Ticket) -> Named {
+    if let Some(socket) = self.phase.socket() {
+      return if socket.pending().map(Pending::ticket) == Some(ticket) {
+        Named::Question
+      } else if socket.bound().map(BoundHandle::ticket) == Some(ticket) {
+        Named::Principal
+      } else {
+        Named::Nothing
+      };
+    }
     let Some(exchange) = self.phase.exchange() else {
       return Named::Nothing;
     };
@@ -61,14 +73,15 @@ impl<A: App> Connection<A> {
     }
   }
 
-  /// Does what the end of its credential does to the principal of the request in flight. No other
-  /// place says that.
+  /// Does what the end of its credential does to the principal of the request in flight, or of the
+  /// socket. No other place says that.
   ///
   /// | the request | a revocation | an expiry |
   /// |---|---|---|
   /// | is read, or its operation is ready | 403 and `close` | 401 with its challenge, and `close` |
   /// | its operation runs | the same | the same |
   /// | its mutation runs | it runs on, for `drain_timeout` at most | it runs on |
+  /// | the connection is a WebSocket | the socket closes 4403 | the same |
   ///
   /// Where the answer is an event stream that has begun, no other status can be stated. The stream
   /// ends in its place, without `complete`.
@@ -77,6 +90,16 @@ impl<A: App> Connection<A> {
   /// writes behind. A 401 would then have the client send it again, since the status says that the
   /// request was not applied (RFC 9110 §15.5.2).
   pub(crate) fn credential_ended(&mut self, cause: Cause) {
+    if let Some(socket) = self.phase.socket() {
+      if socket.bound().is_some() {
+        let why = match cause {
+          Cause::Revoked => EndReason::Revoked,
+          Cause::Expired => EndReason::Expired,
+        };
+        self.close(Code::FORBIDDEN, why);
+      }
+      return;
+    }
     let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
@@ -128,13 +151,22 @@ impl<A: App> Connection<A> {
     }
   }
 
-  /// Acts on the expiry of the principal in flight, if it has come by either clock and was not
-  /// acted on. Answers whether it did.
+  /// The principal whose expiry was not acted on, if the connection holds one.
+  pub(crate) fn expiring(&self) -> Option<&BoundHandle<A>> {
+    match self.phase.socket() {
+      Some(socket) => socket.bound(),
+      None => self
+        .phase
+        .exchange()
+        .filter(|exchange| !exchange.outlives_expiry)?
+        .bound(),
+    }
+  }
+
+  /// Acts on the expiry of that principal, if it has come by either clock. Answers whether it did.
   pub(crate) fn expire_credential(&mut self) -> bool {
     let now = self.clock.now();
-    let has_expired = self.phase.exchange().is_some_and(|exchange| {
-      !exchange.outlives_expiry && exchange.bound().is_some_and(|bound| bound.expired(now))
-    });
+    let has_expired = self.expiring().is_some_and(|bound| bound.expired(now));
     if has_expired {
       self.credential_ended(Cause::Expired);
     }

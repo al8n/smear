@@ -10,6 +10,7 @@ use crate::{
   App, EndReason, Event, Instant, LimitKind,
   binding::BoundHandle,
   http::{Http, Rest, credential::Cause},
+  ws::{close::Code, socket::Socket},
 };
 
 /// How long something may still take, from an option or an argument that says so.
@@ -49,9 +50,9 @@ pub(super) enum End {
   ResponseWindow,
   /// Nothing was said on a stream for a while: say something.
   KeepAlive,
-  /// Everything is written, and enough of what the client still sent was read.
   /// The client had its time to say who it is.
   Init,
+  /// Everything is written, and enough of what the client still sent was read.
   Close,
   /// The principal's credential has expired.
   Expired,
@@ -105,8 +106,6 @@ impl<A: App> Connection<A> {
     let between = exchange.is_none();
     // A client may wait for its 100 (Continue) before it sends the content.
     let invited = exchange.is_some_and(|exchange| self.tx.written() >= exchange.invited_at);
-    // The principal that is held, and what is known of its end.
-    let bound = exchange.and_then(|exchange| Some((exchange, exchange.bound()?)));
     match timer {
       // One call can end a head and begin the next, which must not inherit what is left of the
       // first one's time. So this row watches the heads taken.
@@ -134,14 +133,16 @@ impl<A: App> Connection<A> {
       }),
       Timer::Linger => (matches!(self.level, TransportState::Lingering) && self.tx.is_empty())
         .then(|| Row::since(options.linger_timeout(), 0, End::Close)),
-      Timer::Expiry => bound
-        .filter(|(exchange, _)| !exchange.outlives_expiry)
-        .and_then(|(_, bound)| bound.deadline())
+      Timer::Expiry => self
+        .expiring()
+        .and_then(BoundHandle::deadline)
         .map(|at| Row::until(at, End::Expired)),
-      Timer::Drain => bound.and_then(|(exchange, _)| match exchange.drain {
-        Some(Bound::At(at)) => Some(Row::until(at, End::Drained)),
-        Some(Bound::AtOnce | Bound::Never) | None => None,
-      }),
+      Timer::Drain => exchange
+        .filter(|exchange| exchange.bound().is_some())
+        .and_then(|exchange| match exchange.drain {
+          Some(Bound::At(at)) => Some(Row::until(at, End::Drained)),
+          Some(Bound::AtOnce | Bound::Never) | None => None,
+        }),
       Timer::ShutdownGrace => self
         .closes_at
         .filter(|_| !self.is_finished())
@@ -194,8 +195,8 @@ impl<A: App> Connection<A> {
         }
       }
       End::KeepAlive => self.keep_stream_alive(),
-      End::Close => self.raise(TransportState::Closed),
       End::Init => self.close(Code::INIT_TIMEOUT, EndReason::Closed),
+      End::Close => self.raise(TransportState::Closed),
       End::Expired => self.credential_ended(Cause::Expired),
       End::Drained => self.drained(),
     }

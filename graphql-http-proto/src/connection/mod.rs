@@ -27,6 +27,7 @@ use crate::{
   },
   fulmar::{build::Protos, respond::RespondError},
   http::{Http, Rest, encode::Scratch, op::Note},
+  ws::close::Code,
 };
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
@@ -110,11 +111,11 @@ impl TransportState {
 /// operation then runs under that principal, through the [`Handler`] that `poll_resolve` is given,
 /// and [`Action::OpEnded`] says when and why it ended.
 ///
-/// An answer that comes too late is ignored, and raises [`Event::Stale`]. A [`ResolveToken`] or an
 /// A request can turn the connection into a WebSocket that speaks graphql-transport-ws. It is asked
 /// about once, when the client's `connection_init` arrives, and all its operations run under that
 /// one principal.
 ///
+/// An answer that comes too late is ignored, and raises [`Event::Stale`]. A [`ResolveToken`] or an
 /// [`OpId`] of another connection panics, in every build.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub struct Connection<A: App> {
@@ -211,12 +212,12 @@ impl<A: App> Connection<A> {
     let reads = matches!(self.level, TransportState::Lingering)
       || match &self.phase {
         Phase::Http(http) => !matches!(http.rest(), Rest::Over),
+        Phase::WebSocket(_) | Phase::Switching => self.is_reading(),
       };
     reads && !self.eof
   }
 
   /// Reports that `n` octets were read into the front of what [`read_buffer`](Self::read_buffer)
-        Phase::WebSocket(_) | Phase::Switching => self.is_reading(),
   /// lent, with no other call into the connection between the two.
   pub fn handle_read(&mut self, now: Now, n: usize) {
     self.turn(now, |connection| {
@@ -300,13 +301,16 @@ impl<A: App> Connection<A> {
   /// is spent: the application's answer to it is stale when it comes. A mutation that has begun is
   /// not cut in half. It runs on, for `drain_timeout` at most.
   ///
+  /// A WebSocket is closed at once with 4403, and what runs on it ends.
+  ///
   /// Raises [`Event::Revoked`] with `reason`, which is never written to the client, or
   /// [`Event::Stale`] with [`StaleKind::Ticket`] where the ticket names nothing any more.
   pub fn handle_revoke(&mut self, now: Now, ticket: Ticket, reason: &'static str) {
     self.turn(now, |connection| connection.revoke(ticket, reason));
   }
 
-  /// Finishes what runs, and closes. No other request is read.
+  /// Finishes what runs, and closes. No other request is read. A WebSocket is closed at once with
+  /// 1001, and what runs on it ends.
   ///
   /// `grace` after `now` the connection is closed whatever still runs, and with a zero `grace` at
   /// once. A second call may bring that nearer and never puts it off.
@@ -316,6 +320,7 @@ impl<A: App> Connection<A> {
       if let Some(http) = connection.phase.http_mut() {
         http.close();
       }
+      connection.close(Code::GOING_AWAY, EndReason::Closed);
       match Bound::after(grace, connection.clock.mono()) {
         Bound::AtOnce => connection.cut(),
         Bound::At(at) => {
@@ -411,6 +416,9 @@ impl<A: App> Connection<A> {
   }
 
   /// When to call [`handle_timeout`](Self::handle_timeout), unless another call comes first.
+  ///
+  /// On a WebSocket the instant may have passed already. One
+  /// [`handle_timeout`](Self::handle_timeout) at the clock's own time moves it on.
   pub fn poll_timeout(&self) -> Option<Instant> {
     match (self.timers.next(), self.socket_timeout()) {
       (Some(own), Some(socket)) => Some(own.min(socket)),
@@ -423,9 +431,6 @@ impl<A: App> Connection<A> {
     self.actions.pop_front()
   }
 
-  ///
-  /// On a WebSocket the instant may have passed already. One
-  /// [`handle_timeout`](Self::handle_timeout) at the clock's own time moves it on.
   /// The next notice, for logs and metrics.
   pub fn poll_event(&mut self) -> Option<Event> {
     self.events.pop_front()
