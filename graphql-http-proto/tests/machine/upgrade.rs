@@ -5,10 +5,11 @@ use core::num::NonZeroU32;
 use graphql_http_proto::{AllowedOrigins, CorsPolicy, Event, Options, Origin, TransportState};
 
 use crate::{
-  harness::{Ack, Harness, Seen, assert_output, every_split, ws_text},
+  app::{Class, TestValue},
+  harness::{Ack, Harness, Seen, assert_output, every_split, who, ws_text},
   reply::{
-    CLOSE, NO_BODY, OFFER, SWITCHED, VARY, answers, is_admitted, not_found, reply, request,
-    statuses, upgrade, upgrade_with,
+    CLOSE, J, NO_BODY, OFFER, SLOW, SWITCHED, VARY, answers, is_admitted, not_found, reply,
+    request, statuses, upgrade, upgrade_with,
   },
 };
 
@@ -214,6 +215,24 @@ fn an_upgrade_waits_for_room() {
   assert_eq!(harness.take_output(), not_found());
   harness.ack(harness.queued());
   assert_output(&harness, SWITCHED, "once there is room");
+}
+
+#[test]
+fn an_upgrade_behind_a_shutdown_is_not_read() {
+  let mut harness = Harness::new(Options::new());
+  harness.feed((request(SLOW, &[]) + &upgrade()).as_bytes());
+  harness.authenticate(who(Class::Operator));
+  harness.shutdown(10_000);
+  harness.answer("slow", TestValue::Null);
+  let body = r#"{"data":{"slow":null}}"#;
+  let length = format!("Content-Length: {}", body.len());
+  let last = reply("200 OK", &[J, &length, VARY, CLOSE], body);
+  assert_output(&harness, &last, "the answer to the request before it");
+  assert_eq!(harness.transport(), TransportState::CloseAfterFlush);
+
+  let mut harness = Harness::new(Options::new());
+  harness.shutdown(10_000);
+  assert!(!harness.read_buffer_open());
 }
 
 #[test]
