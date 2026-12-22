@@ -773,8 +773,16 @@ impl Options {
     self
   }
 
-  /// Sets the drain timeout bounding begun mutations after revocation or expiry (default 30 s).
-  /// Zero ends a running mutation at once.
+  /// Sets how long a mutation that has begun may still run once its client is gone or its principal
+  /// was revoked (default 30 s). Zero ends it at once.
+  ///
+  /// A client that has only closed its side of an HTTP connection is not taken for gone:
+  /// [`with_abandoned_timeout`](Self::with_abandoned_timeout) says how long it is served. An expiry
+  /// counts on a WebSocket alone: over HTTP a request ends with its one result. The grace of a
+  /// shutdown can end a mutation earlier.
+  ///
+  /// A length that the clock cannot reach is no bound at all: such a mutation holds its connection
+  /// until it ends, or the server shuts down.
   #[must_use]
   pub const fn with_drain_timeout(mut self, bound: Duration) -> Self {
     self.drain_timeout = bound;

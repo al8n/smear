@@ -344,7 +344,10 @@ impl<A: App> Connection<A> {
   /// that have begun are finished first, and nothing new starts meanwhile.
   ///
   /// Raises [`Event::Revoked`] with `reason`, which is never written to the client, or
-  /// [`Event::Stale`] with [`StaleKind::Ticket`] where the ticket names nothing any more.
+  /// [`Event::Stale`] with [`StaleKind::Ticket`] where the ticket names nothing any more. That is
+  /// so too where only a mutation is left that outlives its client: it has its time, and a
+  /// revocation does not change it. A WebSocket that closes over the principal already raises
+  /// neither.
   pub fn handle_revoke(&mut self, now: Now, ticket: Ticket, reason: &'static str) {
     self.turn(now, |connection| connection.revoke(ticket, reason));
   }

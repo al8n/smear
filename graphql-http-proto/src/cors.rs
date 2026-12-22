@@ -468,10 +468,6 @@ impl CorsPolicy {
   /// The explicitly listed origins, or empty under [`AllowedOrigins::Any`].
   ///
   /// Used when `Options::ws_allowed_origins` is unset: `Any` never covers a WebSocket upgrade.
-  #[allow(
-    dead_code,
-    reason = "called by Options::ws_allowed_origins, which nothing calls yet"
-  )]
   pub(crate) fn explicit_origins(&self) -> &[Origin] {
     match &self.allowed_origins {
       AllowedOrigins::List { origins, .. } => origins.as_slice(),
