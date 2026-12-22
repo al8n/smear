@@ -1378,27 +1378,24 @@ impl Lowering<'_, '_, '_> {
       }
       Occurrences::UnionMembers => {
         for member in shape.union_members {
-          match member {
-            Type::Path(path) if !path.required() => {
-              let Some(entry) = self.path_with_arguments(
-                part.site,
-                *path.span(),
-                path.path(),
-                path.type_generics().map(|generics| generics.params()),
-                Position::UnionMember,
-              ) else {
-                return;
-              };
-              self
-                .builder
-                .push_union_member(part.def, part.contribution, entry);
-              if self.builder.names_refused() {
-                return;
-              }
-            }
-            // A list member, or a member written with `!`, has no meaning yet: it is reported where
-            // it is written, and nothing of it is lowered.
-            _ => self.unknown(part.site.source.get(), *member.span()),
+          let entry = match member {
+            Type::Path(path) if !path.required() => self.path_with_arguments(
+              part.site,
+              *path.span(),
+              path.path(),
+              path.type_generics().map(|generics| generics.params()),
+              Position::UnionMember,
+            ),
+            _ => self.ty(part.site, member, Position::UnionMember),
+          };
+          let Some(entry) = entry else {
+            return;
+          };
+          self
+            .builder
+            .push_union_member(part.def, part.contribution, entry);
+          if self.builder.names_refused() {
+            return;
           }
         }
       }

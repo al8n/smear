@@ -282,6 +282,30 @@ pub enum DiagnosticKind {
   /// A type alias used where an alias may not stand: as the target of an `extend` item. Reported
   /// at the target, with a help naming the definition the alias expands to.
   AliasMisuse,
+  /// A union with a member that is non-null. A union's member is a type of any kind, and nullable:
+  /// a value of the union is a value of one member, and whether there is one at all is written
+  /// where the union is used. Reported at a member written with `!`, or that names a type alias
+  /// whose expansion is non-null; and at each instantiation that gives a non-null type to a type
+  /// parameter that is a member, or is passed on to one, at the argument, or at the occurrence for
+  /// an argument a default fills, with a label where the parameter stands. A set's element and a
+  /// map's key are non-null in every instantiation: a collection's own definition that gives one to
+  /// such a parameter is reported once, where it gives it.
+  UnionMemberNonNull,
+  /// A union that contains itself: that is one of its own flattened members, directly, through
+  /// other unions, or through a type parameter another union has for a member, as in
+  /// `union Loop = Relay<Loop>` with `union Relay<T> = T`. A union that holds itself in a list or a
+  /// collection, or in a member's field, is a union like another. Reported once for each cyclic
+  /// group, at the member that comes back to its least union, with a label at the member the cycle
+  /// leaves that union by when it is another.
+  UnionCycle,
+  /// A union with a member that no input position takes, an object or an interface, beside one that
+  /// no output position takes, an input object, each through lists, collections and the unions it
+  /// is flattened from: no position would take a value of either. Members that name a type
+  /// parameter take no side in it; what an instantiation gives them is judged where the
+  /// instantiation stands. Reported once for a union, at the first member of the second side, with
+  /// a label at one of the first; or at a member that is of both sides alone, labelled within it
+  /// where it writes the two.
+  MixedUnion,
 
   // -- The rule a backend composes ---------------------------------------------------------------
   /// A generic definition that reaches itself with a type argument that grows, so that a backend
@@ -357,6 +381,9 @@ impl DiagnosticKind {
     Self::ReprMisuse,
     Self::Tier,
     Self::AliasMisuse,
+    Self::UnionMemberNonNull,
+    Self::UnionCycle,
+    Self::MixedUnion,
     Self::UnboundedInstantiation,
     Self::ResourceLimit,
   ];
@@ -404,6 +431,9 @@ impl DiagnosticKind {
       Self::ReprMisuse => Code::new("smear::graphqlx::repr-misuse"),
       Self::Tier => Code::new("smear::graphqlx::tier"),
       Self::AliasMisuse => Code::new("smear::graphqlx::alias-misuse"),
+      Self::UnionMemberNonNull => Code::new("smear::graphqlx::union-member-non-null"),
+      Self::UnionCycle => Code::new("smear::graphqlx::union-cycle"),
+      Self::MixedUnion => Code::new("smear::graphqlx::mixed-union"),
       Self::UnboundedInstantiation => Code::new("smear::graphqlx::unbounded-instantiation"),
       Self::ResourceLimit => Code::new("smear::graphqlx::resource-limit"),
     }
@@ -451,6 +481,9 @@ impl DiagnosticKind {
       Self::ReprMisuse => "`@repr` misused",
       Self::Tier => "above the package's tier",
       Self::AliasMisuse => "type alias misused",
+      Self::UnionMemberNonNull => "union member is non-null",
+      Self::UnionCycle => "union contains itself",
+      Self::MixedUnion => "union mixes input and output types",
       Self::UnboundedInstantiation => "unbounded instantiation",
       Self::ResourceLimit => "resource limit exceeded",
     }
@@ -498,6 +531,9 @@ impl DiagnosticKind {
       | Self::ReprMisuse
       | Self::Tier
       | Self::AliasMisuse
+      | Self::UnionMemberNonNull
+      | Self::UnionCycle
+      | Self::MixedUnion
       | Self::UnboundedInstantiation
       | Self::ResourceLimit => Severity::Error,
       Self::ShadowedPrimitive => Severity::Warning,
@@ -556,7 +592,6 @@ pub mod schema {
     DIRECTIVE_ARGUMENT_TYPE_NOT_INPUT_TYPE,
     IMPLEMENTS_NON_INTERFACE,
     SELF_IMPLEMENTING_INTERFACE,
-    UNION_MEMBER_NOT_OBJECT,
     DEPRECATED_REQUIRED_ARGUMENT,
     DEPRECATED_REQUIRED_INPUT_FIELD,
     ONE_OF_FIELD_NOT_NULLABLE,
@@ -739,9 +774,6 @@ pub mod schema {
   /// `SelfImplementingInterface`.
   pub const SELF_IMPLEMENTING_INTERFACE: Code =
     Code::new("smear::schema::self-implementing-interface");
-
-  /// A union's member names what is no object type: the schema builder's `UnionMemberNotObject`.
-  pub const UNION_MEMBER_NOT_OBJECT: Code = Code::new("smear::schema::union-member-not-object");
 
   /// A required argument, a field's or a directive's, applies `@deprecated`: the schema builder's
   /// `DeprecatedRequiredArgument`.
