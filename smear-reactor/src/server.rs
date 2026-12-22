@@ -107,6 +107,9 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Server<A, H> {
   /// the future of this is dropped, the listener is closed too, and the connections run on to their
   /// own ends.
   ///
+  /// `shutdown` fires once. One that has been awaited to its end before, or a clone of that, stops
+  /// nothing.
+  ///
   /// An [`UploadReader`](crate::UploadReader) that the application has moved to a task of its own
   /// holds the return too, for as long as it is in the middle of a stored file.
   ///
