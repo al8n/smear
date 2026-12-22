@@ -1971,3 +1971,79 @@ fn implementations_are_checked_where_an_alias_makes_the_type() {
     assert_eq!(direct, refused, "{alias}");
   }
 }
+
+/// An alias occurrence is read as its expansion where a definition's growth is told: an argument
+/// the expansion discards grows nothing, so the instantiations of its definition are still judged
+/// where they are derived, and one it keeps grows as it does written out.
+#[test]
+fn a_definition_grows_by_what_an_expansion_keeps_of_an_argument() {
+  let program = |alias: &str, field: &str| -> String {
+    format!(
+      "{BAD}{alias}\n\
+       input Nest<T> {{ v: Bad<T> w: {field} }}\n\
+       input Outer<U> {{ n: Nest<U> }}\n\
+       type Query {{ f(x: Outer<bool>): i32 }}\n"
+    )
+  };
+  let grows = |analysis: &Analysis| -> bool {
+    let nest = analysis
+      .model()
+      .lookup(Namespace::Type, "^::app::Nest")
+      .expect("Nest");
+    analysis.model().def(nest).grows()
+  };
+  // The control writes in the field what the expansion is.
+  for field in ["Erase<Nest<[T]>>", "i32"] {
+    let text = program("type Erase<X> = i32", field);
+    let analysis = analyze_one(&text);
+    assert_eq!(
+      reported(analysis.diagnostics(), &text),
+      [(INVALID_DEFAULT, "Outer<bool>")],
+      "{field}"
+    );
+    assert!(!grows(&analysis), "{field}");
+    let unbounded = visit(
+      &analysis,
+      Packages::Supplied,
+      &mut UnboundedInstantiation::new(),
+    );
+    assert!(unbounded.is_empty(), "{unbounded:#?}");
+  }
+
+  let text = program("type Id<X> = X", "Id<Nest<[T]>>");
+  let analysis = analyze_one(&text);
+  assert!(grows(&analysis));
+  let unbounded = visit(
+    &analysis,
+    Packages::Supplied,
+    &mut UnboundedInstantiation::new(),
+  );
+  assert_eq!(reported(&unbounded, &text), [(UNBOUNDED, "Nest<[T]>")]);
+}
+
+/// An executable directive's own type parameter receives a value at run time where an argument's
+/// type holds it, an alias's being its expansion: then alone can it be any definition only
+/// compile-time metadata would reach, and such a definition is judged.
+#[test]
+fn a_directives_parameter_an_expansion_discards_receives_no_value() {
+  for (alias, arguments, judged) in [
+    ("type Ignore<T> = i32", "v: Ignore<T>", None),
+    ("type Same<T> = T", "v: Same<T>", Some("[i32]")),
+    ("type Ignore<T> = i32", "v: Ignore<T>, w: T", Some("[i32]")),
+  ] {
+    let text = format!(
+      "{alias}\n\
+       directive @run<T>({arguments}) on FIELD\n\
+       input Note {{ items: [i32] }}\n\
+       directive @meta(n: Note) on OBJECT\n\
+       type Query {{ ok: i32 }}\n"
+    );
+    let analysis = analyze_tier(Tier::Core, &text);
+    let expected: Vec<(&str, &str)> = judged.into_iter().map(|at: &str| (TIER_CODE, at)).collect();
+    assert_eq!(
+      reported(analysis.diagnostics(), &text),
+      expected,
+      "{arguments}"
+    );
+  }
+}

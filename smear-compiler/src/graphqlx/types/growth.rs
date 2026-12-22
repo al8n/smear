@@ -50,8 +50,8 @@ use std::{vec, vec::Vec};
 
 use crate::{
   graphqlx::{
-    AliasTypeExpr, ApplicationId, DefId, MemberId, Model, NamedTy, NamedTypeExpr, SourceMap, Ty,
-    TyId, TyKind, TypeExprId, TypeExprKind, TypeParam, TypeParamRef,
+    ApplicationId, DefId, MemberId, Model, NamedTy, NamedTypeExpr, SourceMap, Ty, TyId, TyKind,
+    TypeExprId, TypeExprKind, TypeParam, TypeParamRef,
     rules::{Accepted, Meanings, accepted, accepts_application},
   },
   kernel::scc,
@@ -376,8 +376,10 @@ impl<'a> Build<'a> {
   }
 
   /// Walks `root` and every occurrence nested in it, with an explicit stack, through what each
-  /// occurrence's kind answers, and enters each occurrence's own type. What is written on a type
-  /// parameter or on a path that did not resolve is refused where it is written, and not walked.
+  /// occurrence's kind answers, and enters each occurrence's own type. An occurrence of a type
+  /// alias has its expansion as its type, which holds what the expansion keeps of each argument
+  /// written: one it discards is no type a copy needs, so its arguments are not walked. Nor is what
+  /// is written on a type parameter or on a path that did not resolve, refused where it is written.
   fn walk(&mut self, root: TypeExprId) -> Result<(), Overflow> {
     let model: &'a Model = self.model;
     self.occurrences.push(root);
@@ -385,12 +387,11 @@ impl<'a> Build<'a> {
       let occurrence = model.type_expr(id);
       self.enter(occurrence.ty())?;
       match occurrence.kind() {
-        TypeExprKind::Named(NamedTypeExpr { args, .. })
-        | TypeExprKind::Alias(AliasTypeExpr { args, .. }) => {
+        TypeExprKind::Named(NamedTypeExpr { args, .. }) => {
           self.occurrences.extend_from_slice(args);
         }
         TypeExprKind::List(element) => self.occurrences.push(element),
-        TypeExprKind::Param(_) | TypeExprKind::Unresolved => {}
+        TypeExprKind::Alias(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => {}
       }
     }
     Ok(())

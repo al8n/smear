@@ -393,7 +393,10 @@ impl Walk<'_> {
   /// Walks the type of the occurrence `written`, once a phase gave it one, with `at` as the entry
   /// of what it names, or, when `at` is `None`, where `written` is written. `own` is the
   /// executable directive whose argument's type it is, whose own type parameters the operations
-  /// fill.
+  /// fill. They are read off the type alone, a type alias's being its expansion: one only an
+  /// argument the expansion discards names receives no value. The type aliases `written` names, and
+  /// what it writes to them, are followed when there is no `own`, as `used` reads each such
+  /// occurrence again.
   fn occurrence(&mut self, written: TypeExprId, at: Option<Location>, own: Option<DefId>) {
     let builder = self.builder;
     let Some(occurrence) = builder.occurrence(written) else {
@@ -403,15 +406,15 @@ impl Walk<'_> {
     if let Some(ty) = occurrence.ty {
       self.walk(ty, entry, own);
     }
-    if self.has_aliases {
-      self.walk_written_aliases(written, entry, own);
+    if self.has_aliases && own.is_none() {
+      self.walk_written_aliases(written, entry);
     }
   }
 
   /// Marks every metadata-reached type alias named anywhere in the written occurrence tree rooted
   /// at `root` as runtime, and follows the complete types of written alias arguments (including
   /// arguments erased by alias substitution), with `at` as their entry.
-  fn walk_written_aliases(&mut self, root: TypeExprId, at: Location, own: Option<DefId>) {
+  fn walk_written_aliases(&mut self, root: TypeExprId, at: Location) {
     let builder = self.builder;
     self.expr_stack.clear();
     self.expr_stack.push(root);
@@ -431,7 +434,7 @@ impl Walk<'_> {
           }
           for &arg in occurrence.args {
             if let Some(arg_ty) = typed(builder, arg) {
-              self.walk(arg_ty, at, own);
+              self.walk(arg_ty, at, None);
             }
             self.expr_stack.push(arg);
           }
