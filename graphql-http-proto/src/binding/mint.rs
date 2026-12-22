@@ -6,7 +6,7 @@
 //! this file is all of the crate that can see those fields.
 
 use core::{
-  fmt,
+  fmt, mem,
   num::NonZeroU32,
   ops::ControlFlow,
   sync::atomic::{AtomicUsize, Ordering},
@@ -42,8 +42,22 @@ use crate::{
 /// How many operations one WebSocket runs at once where its class does not say: 32.
 const SUBSCRIPTIONS_PER_SOCKET: NonZeroU32 = NonZeroU32::MIN.saturating_add(31);
 
+/// How many rows of the validator's working memory a connection keeps between two documents.
+///
+/// An ordinary document needs fewer. A small one that spreads its fragments over and over can need
+/// megabytes, which would otherwise stay with the connection until it closes.
+const SCRATCH_ROWS_KEPT: usize = 8_192;
+
 /// How many schema sets this process has numbered.
 static SETS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many connections this process has numbered.
+///
+/// A 64-bit counter is never used up. A 32-bit one is, after four billion connections, which a
+/// server can reach, so there it has 255 more to follow it.
+static CONNECTIONS: [AtomicUsize; CONNECTION_COUNTERS] =
+  [const { AtomicUsize::new(0) }; CONNECTION_COUNTERS];
+const CONNECTION_COUNTERS: usize = if usize::BITS < 64 { 256 } else { 1 };
 
 /// One class of principals: the schema their operations run against, and the budgets they run
 /// within.
@@ -188,7 +202,8 @@ impl fmt::Debug for SchemaSet {
 /// Takes the next number from `counter`, and never one it has given before.
 ///
 /// `None` at the counter's last value, where it stays: a counter that wrapped would give a later
-/// set an earlier one's number, and that set would then answer to the earlier one's handles.
+/// set or connection an earlier one's number, and it would then answer to the earlier one's handles
+/// or tickets.
 fn next_number(counter: &AtomicUsize) -> Option<u64> {
   let mut value = counter.load(Ordering::Relaxed);
   loop {
@@ -198,6 +213,15 @@ fn next_number(counter: &AtomicUsize) -> Option<u64> {
       Err(current) => value = current,
     }
   }
+}
+
+/// Takes the next number of a connection from `counters`, each used up before the one after it, and
+/// says which gave it.
+fn next_connection(counters: &[AtomicUsize]) -> Option<(usize, u64)> {
+  counters
+    .iter()
+    .enumerate()
+    .find_map(|(index, counter)| Some((index, next_number(counter)?)))
 }
 
 /// What the application answers when it authenticates an HTTP exchange or a WebSocket.
@@ -227,40 +251,75 @@ impl<P> fmt::Debug for Authorized<P> {
 /// When a credential expires, and the challenge that asks its client for a fresh one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Expiry {
-  /// The first second, counted from the Unix epoch, at which the credential no longer holds, as a
-  /// JWT's `exp` counts it (RFC 7519 §4.1.4).
+  /// The first second at which the credential no longer holds, in seconds since the Unix epoch, as
+  /// a JWT's `exp` counts it (RFC 7519 §4.1.4).
+  ///
+  /// Milliseconds given here are read as seconds, and are then an expiry that never comes.
   pub unix: i64,
   /// The `WWW-Authenticate` value of a `401 Unauthorized` sent because of this expiry.
   pub challenge: Challenge,
 }
 
-impl Expiry {
-  /// Whether the wall clock has reached this expiry.
+/// An answer's expiry, as each clock tells it.
+struct Term {
+  expiry: Expiry,
+  /// When the monotonic clock reaches the expiry. `None` where the clocks run out before it.
+  deadline: Option<Instant>,
+}
+
+impl Term {
+  /// The term of an answer that arrives at `now` with `expiry`.
   ///
-  /// The one place the two are compared, so that the answer, the deadline and every later call
-  /// agree on the second the credential ends in.
-  const fn passed(&self, now: Now) -> bool {
-    self.unix <= now.unix
+  /// The deadline is worked out here and never again. The wall clock can be stepped back later, and
+  /// a deadline worked out from it a second time would move with it, past the expiry.
+  fn starting(expiry: Expiry, now: Now) -> Self {
+    let deadline = expiry.unix.checked_sub(now.unix).and_then(|left| {
+      // Below zero the expiry has passed already, and is due at once.
+      let left = u64::try_from(left).unwrap_or(0);
+      now.mono.checked_add_duration(Duration::from_secs(left))
+    });
+    Self { expiry, deadline }
+  }
+
+  /// Whether either clock has reached the expiry at `now`.
+  ///
+  /// The one place an expiry is compared, so that the answer, the opening of an operation and every
+  /// other call agree on the second it comes in.
+  fn over(&self, now: Now) -> bool {
+    self.expiry.unix <= now.unix || self.deadline.is_some_and(|deadline| deadline <= now.mono)
   }
 }
 
-/// The connection's tickets, counted from zero.
+/// One connection's tickets, counted from zero under the connection's own number.
 struct TicketCounter {
+  /// `None` where the process has no number left to give.
+  connection: Option<(usize, u64)>,
   next: u64,
 }
 
 impl TicketCounter {
-  /// The value the counter stops at, the only one it can give twice. No answer redeems it.
-  const SPENT: Ticket = Ticket(u64::MAX);
+  /// The ticket given where there is none left to give, whether the connection has counted to its
+  /// end or has no number. It is the only one that can be given twice, and no answer redeems it.
+  const SPENT: Ticket = Ticket {
+    connection: (usize::MAX, u64::MAX),
+    count: u64::MAX,
+  };
 
-  const fn new() -> Self {
-    Self { next: 0 }
+  fn new() -> Self {
+    Self {
+      connection: next_connection(&CONNECTIONS),
+      next: 0,
+    }
   }
 
   fn take(&mut self) -> Ticket {
-    let ticket = Ticket(self.next);
-    self.next = self.next.saturating_add(1);
-    ticket
+    let (Some(connection), Some(following)) = (self.connection, self.next.checked_add(1)) else {
+      return Self::SPENT;
+    };
+    Ticket {
+      connection,
+      count: mem::replace(&mut self.next, following),
+    }
   }
 }
 
@@ -274,12 +333,12 @@ pub(crate) struct Pending {
   ticket: Ticket,
 }
 
-/// A principal the application answered for one ticket, with the expiry of that answer.
+/// A principal the application answered for one ticket, with the term of that answer.
 ///
 /// [`authenticated`] alone makes one.
 pub(crate) struct Authenticated<P> {
   principal: P,
-  expires: Option<Expiry>,
+  term: Option<Term>,
   ticket: Ticket,
 }
 
@@ -296,7 +355,8 @@ pub(crate) enum AuthRefused {
 ///
 /// # Errors
 ///
-/// - [`AuthRefused::Stale`] when `ticket` is not `pending`'s, whatever the answer says.
+/// - [`AuthRefused::Stale`] when `ticket` is not `pending`'s, whatever the answer says. A ticket of
+///   another connection never is.
 /// - [`AuthRefused::Denied`] when the application refused, and when the answer's expiry has already
 ///   passed, with that expiry's challenge.
 pub(crate) fn authenticated<P>(
@@ -309,13 +369,13 @@ pub(crate) fn authenticated<P>(
     return Err(AuthRefused::Stale(pending));
   }
   let Authorized { principal, expires } = answer.map_err(AuthRefused::Denied)?;
-  match expires {
-    Some(expiry) if expiry.passed(now) => Err(AuthRefused::Denied(Denial::Unauthenticated(
-      expiry.challenge,
+  match expires.map(|expiry| Term::starting(expiry, now)) {
+    Some(term) if term.over(now) => Err(AuthRefused::Denied(Denial::Unauthenticated(
+      term.expiry.challenge,
     ))),
-    expires => Ok(Authenticated {
+    term => Ok(Authenticated {
       principal,
-      expires,
+      term,
       ticket,
     }),
   }
@@ -327,7 +387,7 @@ pub(crate) fn authenticated<P>(
 struct Bound<A: App> {
   principal: A::Principal,
   class: Arc<ClassConfig>,
-  expires: Option<Expiry>,
+  term: Option<Term>,
   ticket: Ticket,
 }
 
@@ -358,7 +418,7 @@ pub(crate) fn bind<A: App>(
 ) -> Result<BoundHandle<A>, Misconfigured> {
   let Authenticated {
     principal,
-    expires,
+    term,
     ticket,
   } = who;
   let class = Arc::clone(set.class(principal.class()).ok_or(Misconfigured)?);
@@ -366,7 +426,7 @@ pub(crate) fn bind<A: App>(
     bound: Arc::new(Bound {
       principal,
       class,
-      expires,
+      term,
       ticket,
     }),
   })
@@ -392,29 +452,24 @@ impl<A: App> BoundHandle<A> {
 
   /// The expiry this principal was answered with, if it has one.
   pub(crate) fn expiry(&self) -> Option<&Expiry> {
-    self.bound.expires.as_ref()
+    self.bound.term.as_ref().map(|term| &term.expiry)
   }
 
-  /// When the monotonic clock reaches the expiry, for a timer armed at `now`.
+  /// When the monotonic clock reaches the expiry, for the timer that waits for it.
   ///
-  /// It is read beside [`expired`](Self::expired): a wall clock stepped forward ends the principal
-  /// early through that one, and a wall clock stepped back cannot hold it past this one. An expiry
-  /// that has already passed is due at once. `None` where there is no expiry, and where the span to
-  /// it does not fit the clocks, which run out before it. `expired` reads that expiry all the same.
-  pub(crate) fn deadline(&self, now: Now) -> Option<Instant> {
-    let expiry = self.expiry()?;
-    if expiry.passed(now) {
-      return Some(now.mono);
-    }
-    let left = expiry.unix.checked_sub(now.unix)?;
-    now
-      .mono
-      .checked_add_duration(Duration::from_secs(left.unsigned_abs()))
+  /// It was worked out when the answer arrived, and nothing moves it. `None` where there is no
+  /// expiry, and where the clocks run out before it.
+  pub(crate) fn deadline(&self) -> Option<Instant> {
+    self.bound.term.as_ref()?.deadline
   }
 
-  /// Whether the wall clock has reached the expiry.
+  /// Whether the expiry has come, by either clock.
+  ///
+  /// A wall clock stepped forward ends the principal early, and one stepped back does not hold it
+  /// past its [`deadline`](Self::deadline). This only answers: an exchange that may outlive its
+  /// principal's credential does not ask.
   pub(crate) fn expired(&self, now: Now) -> bool {
-    self.expiry().is_some_and(|expiry| expiry.passed(now))
+    self.bound.term.as_ref().is_some_and(|term| term.over(now))
   }
 
   /// Gives up this share of the principal, and keeps the ticket a revocation would name.
@@ -423,95 +478,95 @@ impl<A: App> BoundHandle<A> {
   }
 }
 
-/// A request's document, parsed, with the request it was parsed from.
+/// A request's document, parsed for one principal, with the request it was parsed from.
 ///
-/// [`parse`] alone makes one, so a document keeps its own request's variables and operation name.
-pub(crate) struct Parsed {
+/// [`parse`] alone makes one, so nothing is parsed before its principal is known, and a document
+/// keeps its own request's variables and operation name.
+struct Parsed<A: App> {
   document: ExecutableDocument<Bytes>,
   request: Decoded,
+  bound: BoundHandle<A>,
 }
 
-/// Parses `decoded`'s query, which may be at most `document_bytes_max` bytes long.
-///
-/// No class is in hand here, so the errors are held to the default [`Limits`]. Their locations are
-/// spans into the query.
+/// Parses `request`'s query, which may be at most `document_bytes_max` bytes long, for `bound`.
 ///
 /// # Errors
 ///
 /// A request error for a query over the limit, which is not parsed, and for each syntax error.
+/// Their locations are spans into the query.
 #[allow(
   clippy::result_large_err,
   reason = "a refusal is the request error result itself, as the session's are"
 )]
-pub(crate) fn parse<V>(
-  decoded: Decoded,
+fn parse<A: App>(
+  bound: &BoundHandle<A>,
+  request: Decoded,
   document_bytes_max: u32,
-) -> Result<Parsed, RequestErrorResult<V>> {
-  let limits = Limits::new();
-  let len = decoded.query.len();
+) -> Result<Parsed<A>, RequestErrorResult<A::Value>> {
+  let limits = &bound.bound.class.limits;
+  let len = request.query.len();
   if u64::try_from(len).unwrap_or(u64::MAX) > u64::from(document_bytes_max) {
     return Err(refusal(
-      &limits,
+      limits,
       format_args!("the document is {len} bytes long, over the limit of {document_bytes_max}"),
     ));
   }
-  let mut refusals = Refusals::new(&limits);
-  let answer = Syntactic::new().executable_document(&decoded.query, &mut refusals);
-  match answer {
-    Ok(parsed) => Ok(Parsed {
-      document: parsed.into_components().document,
-      request: decoded,
-    }),
-    Err(_) => Err(refusals.finish("the document has a syntax error")),
-  }
+  let mut refusals = Refusals::new(limits);
+  let answer = Syntactic::new().executable_document(&request.query, &mut refusals);
+  let Ok(parsed) = answer else {
+    return Err(refusals.finish("the document has a syntax error"));
+  };
+  Ok(Parsed {
+    document: parsed.into_components().document,
+    request,
+    bound: bound.share(),
+  })
 }
 
-/// A document that is valid against the schema of one principal's class, with that principal.
+/// A document that is valid against the schema of its principal's class, with that principal.
 ///
 /// [`validate`] alone makes one, so a document cannot be paired with another principal, nor with
 /// the schema of another class.
-pub(crate) struct Validated<A: App> {
+struct Validated<A: App> {
   holder: Owned<Bytes>,
   request: Decoded,
   bound: BoundHandle<A>,
 }
 
-/// Validates a parsed document against the schema of `bound`'s class, within that class's budget.
+/// Validates a parsed document against the schema of its principal's class, within that class's
+/// budget.
 ///
 /// # Errors
 ///
-/// A request error for each violation, in the validator's order, as many as the class's limits
-/// admit. An operation reserved for the document is still reserved: the caller drops it with
-/// [`Ops::drop_unopened`].
+/// A request error for each violation, in the validator's order.
 #[allow(
   clippy::result_large_err,
   reason = "a refusal is the request error result itself, as the session's are"
 )]
-pub(crate) fn validate<A: App>(
-  bound: &BoundHandle<A>,
-  parsed: Parsed,
+fn validate<A: App>(
+  parsed: Parsed<A>,
+  scratch: &mut Scratch,
 ) -> Result<Validated<A>, RequestErrorResult<A::Value>> {
+  let Parsed {
+    document,
+    request,
+    bound,
+  } = parsed;
   let class = &bound.bound.class;
-  let Parsed { document, request } = parsed;
-  let mut violations = Violations {
+  let mut violations: Violations<'_, A::Value> = Violations {
     schema: &class.schema,
     refusals: Refusals::new(&class.limits),
   };
-  let verdict = validate_executable(
+  validate_executable(
     &class.schema,
     &document,
-    &mut Scratch::new(),
+    scratch,
     &class.budget,
     &mut violations,
-  );
-  if verdict.is_err() {
-    return Err(violations.refusals.finish("the document is not valid"));
-  }
-  let Ok(holder) = Owned::new(
-    Arc::clone(&class.schema),
-    Arc::new(document),
-    request.query.clone(),
-  ) else {
+  )
+  .map_err(|_| violations.refusals.finish("the document is not valid"))?;
+  let schema = Arc::clone(&class.schema);
+  let Ok(holder) = Owned::new(schema, Arc::new(document), request.query.clone()) else {
     return Err(refusal(
       &class.limits,
       format_args!("the document is not UTF-8"),
@@ -520,8 +575,23 @@ pub(crate) fn validate<A: App>(
   Ok(Validated {
     holder,
     request,
-    bound: bound.share(),
+    bound,
   })
+}
+
+/// Why a request did not become an operation ready to open, by the stage that refused it.
+///
+/// The errors of a refused document are in the order they were found, as many as its principal's
+/// class admits.
+#[derive(Debug)]
+pub(crate) enum PrepareRefused<V> {
+  /// The id holds no reservation: the operation was dropped while its request arrived, or it has
+  /// opened. The request was not read, and its client is told nothing.
+  NotReserved,
+  /// The document is too long, or has a syntax error.
+  Parse(RequestErrorResult<V>),
+  /// The document is not valid against the schema of its principal's class, or is not UTF-8.
+  Validate(RequestErrorResult<V>),
 }
 
 /// What carries an operation: which HTTP method, and what its response is written as.
@@ -554,10 +624,10 @@ impl Transport {
   }
 }
 
-/// One operation ready to open, as one value: its reserved id, its validated document and the kinds
-/// its transport carries.
+/// One operation ready to open, as one value: its reserved id, its valid document with the
+/// principal it is valid under, and the kinds its transport carries.
 ///
-/// [`prepare`] alone makes one, so operations that wait together cannot trade their parts.
+/// [`Ops::prepare`] alone makes one, so operations that wait together cannot trade their parts.
 pub(crate) struct Prepared<A: App> {
   op: OpId,
   validated: Validated<A>,
@@ -571,25 +641,31 @@ impl<A: App> Prepared<A> {
   }
 }
 
-/// Joins a validated document to the id reserved for it and to the transport it arrived on.
-pub(crate) fn prepare<A: App>(
-  op: OpId,
-  validated: Validated<A>,
-  transport: Transport,
-) -> Prepared<A> {
-  Prepared {
-    op,
-    validated,
-    kinds: transport.kinds(),
-  }
+/// Why a prepared operation did not open.
+///
+/// Its reservation is gone in every case, with its key, and so is its share of the principal.
+#[derive(Debug)]
+#[allow(
+  clippy::large_enum_variant,
+  reason = "a refusal is the request error result itself, as the session's are"
+)]
+pub(crate) enum OpenRefused<V> {
+  /// Its principal had expired by the time it would have opened, so `Handler::begin` did not run.
+  Expired,
+  /// The session refused it.
+  ///
+  /// [`OpenRefusal::NotReserved`] comes before `Handler::begin`: the operation was dropped while it
+  /// waited, or has opened already, and its client is told nothing more about it. Every other
+  /// refusal comes after it.
+  BySession(OpenRefusal<V>),
 }
 
-/// What an operation's resolvers run under: the principal its request was authenticated as, the
-/// request's head, and its uploads.
+/// What an operation's resolvers run under: its principal, and the head and the uploads of the
+/// request it came in.
 ///
-/// The machine makes one when it opens an operation, out of the answer that authenticated that
-/// operation's own request, and nothing else can: it has no constructor and no `Clone`. A resolver
-/// can therefore authorize a field by [`principal`](Self::principal) alone.
+/// The machine makes one when it opens an operation, and nothing else can: it has no constructor
+/// and no `Clone`. Its principal is the one the operation's document was validated for, against the
+/// schema of that principal's class, so the three cannot come apart.
 pub struct RequestContext<A: App> {
   bound: BoundHandle<A>,
   head: Arc<RequestHead>,
@@ -633,17 +709,24 @@ impl<A: App> fmt::Debug for RequestContext<A> {
   }
 }
 
-/// The connection's one session and its one count of tickets.
+/// The connection's one session, its one count of tickets, and the validator's working memory.
 ///
-/// A connection builds one and keeps it for its whole life, an upgrade to a WebSocket included. A
-/// second would hand out the tickets of the first again, and an answer still on its way could then
-/// be redeemed for a question it was not asked.
+/// A connection builds one and keeps it for its whole life, an upgrade to a WebSocket included. The
+/// ids and the tickets it gives are its own. So a late answer to its HTTP phase finds nothing in
+/// it, where a second `Ops` would refuse the same answer as another connection's.
 ///
 /// The session is reached only through the methods here. None of them lends it, and
 /// [`open`](Self::open) alone opens an operation.
+///
+/// # Panics
+///
+/// Every method that takes an operation's id or a resolver's token panics on one that another
+/// connection's session minted, as the session does. Only a driver that mixes two connections up
+/// can hand one over.
 pub(crate) struct Ops<A: App> {
   session: Session<Bytes, A::Space, RequestContext<A>>,
   tickets: TicketCounter,
+  scratch: Scratch,
 }
 
 impl<A: App> Ops<A> {
@@ -652,6 +735,7 @@ impl<A: App> Ops<A> {
     Self {
       session: Session::new(limits),
       tickets: TicketCounter::new(),
+      scratch: Scratch::new(),
     }
   }
 
@@ -676,7 +760,55 @@ impl<A: App> Ops<A> {
     self.session.reserve(key)
   }
 
-  /// Opens a prepared operation, and returns its kind.
+  /// Makes the reserved operation `op` ready to open: parses the document of `request`, which may
+  /// be at most `document_bytes_max` bytes long, and validates it against the schema of `bound`'s
+  /// class.
+  ///
+  /// `op` is the id reserved for `request`, `bound` the principal of the exchange or the socket it
+  /// came in on, and `transport` what carries it. They are taken as given, and are one value from
+  /// here on.
+  ///
+  /// # Errors
+  ///
+  /// [`PrepareRefused`], by the stage that refused. A refused document's reservation is released
+  /// with its key, and its drop is queued on `events` as [`DropReason::Refused`].
+  #[allow(
+    clippy::result_large_err,
+    reason = "a refusal is the request error result itself, as the session's are"
+  )]
+  pub(crate) fn prepare(
+    &mut self,
+    op: OpId,
+    bound: &BoundHandle<A>,
+    request: Decoded,
+    transport: Transport,
+    document_bytes_max: u32,
+    events: &mut VecDeque<Event>,
+  ) -> Result<Prepared<A>, PrepareRefused<A::Value>> {
+    if !self.session.is_reserved(op) {
+      return Err(PrepareRefused::NotReserved);
+    }
+    let checked = match parse(bound, request, document_bytes_max) {
+      Ok(parsed) => validate(parsed, &mut self.scratch).map_err(PrepareRefused::Validate),
+      Err(errors) => Err(PrepareRefused::Parse(errors)),
+    };
+    if self.scratch.capacity() > SCRATCH_ROWS_KEPT {
+      self.scratch = Scratch::new();
+    }
+    match checked {
+      Ok(validated) => Ok(Prepared {
+        op,
+        validated,
+        kinds: transport.kinds(),
+      }),
+      Err(refused) => {
+        self.release(op, DropReason::Refused, events);
+        Err(refused)
+      }
+    }
+  }
+
+  /// Opens a prepared operation at `now`, and returns its kind.
   ///
   /// Everything the operation runs under comes out of `prepared`: its document and its variables,
   /// its class's schema, limits and cost policy, the kinds its transport carries, and the context
@@ -685,18 +817,21 @@ impl<A: App> Ops<A> {
   ///
   /// # Errors
   ///
-  /// The session's refusals. Each one releases the operation's id and its key, and drops its share
-  /// of the principal. [`OpenRefusal::NotReserved`] alone finds nothing to release: the operation
-  /// was dropped unopened, or has opened already, and its client is told nothing more about it.
+  /// [`OpenRefused`]. An operation whose reservation is gone, or whose principal has expired by
+  /// `now`, is refused before `handler` hears of it. The second is a drop, queued on `events` as
+  /// [`DropReason::Expired`]. The session's own refusals come after `handler` has begun the
+  /// operation.
   #[allow(
     clippy::result_large_err,
     reason = "a refusal is the request error result itself, as the session's are"
   )]
   pub(crate) fn open(
     &mut self,
+    now: Now,
     prepared: Prepared<A>,
     handler: &mut impl Handler<A>,
-  ) -> Result<OperationKind, OpenRefusal<A::Value>> {
+    events: &mut VecDeque<Event>,
+  ) -> Result<OperationKind, OpenRefused<A::Value>> {
     let Prepared {
       op,
       validated,
@@ -707,6 +842,13 @@ impl<A: App> Ops<A> {
       request,
       bound,
     } = validated;
+    if !self.session.is_reserved(op) {
+      return Err(OpenRefused::BySession(OpenRefusal::NotReserved));
+    }
+    if bound.expired(now) {
+      self.release(op, DropReason::Expired, events);
+      return Err(OpenRefused::Expired);
+    }
     let class = Arc::clone(&bound.bound.class);
     let context = RequestContext {
       bound,
@@ -715,39 +857,47 @@ impl<A: App> Ops<A> {
     };
     let (space, root) = handler.begin(&context);
     let variables = request.variables();
-    self.session.open(
-      op,
-      OpRequest::new(
-        holder,
-        request.operation_name.as_deref(),
-        &variables,
-        space,
-        root,
-        context,
-        kinds,
-        Some(&class.cost),
-        class.limits,
-      ),
-    )
+    let opening = OpRequest::new(
+      holder,
+      request.operation_name.as_deref(),
+      &variables,
+      space,
+      root,
+      context,
+      kinds,
+      Some(&class.cost),
+      class.limits,
+    );
+    self
+      .session
+      .open(op, opening)
+      .map_err(OpenRefused::BySession)
   }
 
-  /// Drops a reserved or a prepared operation that never opened, and reports it as `reason`.
+  /// Drops an operation that is reserved and has not opened, reports it as `reason`, and returns
+  /// whether there was one.
   ///
-  /// Its id and its key are released, and a [`Prepared`] still held for it opens nothing. An id
-  /// that is already stale is ignored and reports nothing. An operation that has opened is ended
-  /// with [`cancel`](Self::cancel) instead: dropping it here would report one that ran as one that
-  /// did not.
+  /// Its id and its key are released, and a [`Prepared`] still held for it opens nothing. On
+  /// `false` nothing has changed: `op` is open, or it has ended. So a revocation can drop whatever
+  /// has not opened and never cut a mutation that has begun.
+  #[must_use = "`false` is an operation that was not dropped: it is open, or it has ended"]
   pub(crate) fn drop_unopened(
     &mut self,
     op: OpId,
     reason: DropReason,
     events: &mut VecDeque<Event>,
-  ) {
-    let live = self.session.live();
-    self.session.cancel(op);
-    if self.session.live() != live {
-      events.push_back(Event::OpDropped { reason });
+  ) -> bool {
+    let reserved = self.session.is_reserved(op);
+    if reserved {
+      self.release(op, reason, events);
     }
+    reserved
+  }
+
+  /// Releases the reservation `op` holds, and reports the drop.
+  fn release(&mut self, op: OpId, reason: DropReason, events: &mut VecDeque<Event>) {
+    self.session.cancel(op);
+    events.push_back(Event::OpDropped { reason });
   }
 
   /// Admits as many operations at once as `bound`'s class allows one WebSocket.
@@ -767,10 +917,18 @@ impl<A: App> Ops<A> {
     self.session.live()
   }
 
-  /// Ends an open operation where it stands. One that is reserved and has not opened is dropped
-  /// with [`drop_unopened`](Self::drop_unopened), which reports it.
-  pub(crate) fn cancel(&mut self, op: OpId) {
+  /// Ends an open operation where it stands, and returns whether there was one.
+  ///
+  /// On `false` nothing has changed: `op` is reserved, and is
+  /// [`drop_unopened`](Self::drop_unopened)'s to drop and report, or it has ended.
+  #[must_use = "`false` is an operation that was not cancelled: it is reserved, or it has ended"]
+  pub(crate) fn cancel(&mut self, op: OpId) -> bool {
+    if self.session.is_reserved(op) {
+      return false;
+    }
+    let live = self.session.live();
     self.session.cancel(op);
+    self.session.live() != live
   }
 
   /// Lends `handler` the fields and the sources that are ready, at most `budget` of them, and

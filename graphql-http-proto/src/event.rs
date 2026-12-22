@@ -29,6 +29,9 @@ pub enum DropReason {
   Revoked,
   /// The credential of the principal it would have run under expired.
   Expired,
+  /// Its request was refused: the document was too long, had a syntax error, or was not valid
+  /// against the schema of its principal's class.
+  Refused,
 }
 
 /// One observability notice emitted by the machine and drained through `Connection::poll_event`.

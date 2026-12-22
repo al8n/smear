@@ -80,6 +80,63 @@ impl fmt::Debug for UploadTable {
   }
 }
 
+/// A request's `variables`: the JSON text they came in, and where they stand in it.
+///
+/// A `GET` sends them as a text of their own. A `POST`'s body and a WebSocket's message are one
+/// text for the whole request, and a [`Tape`] lends only its root, so the way from there is kept
+/// too.
+///
+/// It has no `Debug`, because a variable may carry a password or a token.
+pub(crate) struct VariablesAt {
+  tape: Option<Tape>,
+  path: &'static [&'static str],
+}
+
+impl VariablesAt {
+  /// The variables of a request that came with no JSON at all.
+  #[allow(
+    dead_code,
+    reason = "constructed by request decoding, which a later task adds"
+  )]
+  pub(crate) const fn none() -> Self {
+    Self {
+      tape: None,
+      path: &[],
+    }
+  }
+
+  /// The value that the member names of `path` lead to from `tape`'s root, or the root itself where
+  /// `path` is empty.
+  #[allow(
+    dead_code,
+    reason = "constructed by request decoding, which a later task adds"
+  )]
+  pub(crate) const fn new(tape: Tape, path: &'static [&'static str]) -> Self {
+    Self {
+      tape: Some(tape),
+      path,
+    }
+  }
+
+  /// The variables where they stand. A member that is missing or `null`, on the way or at its end,
+  /// is a request without variables.
+  fn view(&self) -> Variables<'_> {
+    let mut found = self.tape.as_ref().map(Tape::root);
+    for name in self.path {
+      found = match found {
+        Some(Value::Object(mut members)) => members
+          .find(|(member, _)| member == name)
+          .map(|(_, value)| value),
+        _ => None,
+      };
+    }
+    match found {
+      None | Some(Value::Null) => Variables::Absent,
+      Some(value) => Variables::Json(value),
+    }
+  }
+}
+
 /// A decoded GraphQL request ready to be parsed, validated, and opened under a bound principal.
 #[allow(
   dead_code,
@@ -88,23 +145,21 @@ impl fmt::Debug for UploadTable {
 pub(crate) struct Decoded {
   pub(crate) query: Bytes,
   pub(crate) operation_name: Option<Box<str>>,
-  pub(crate) variables: Option<Tape>,
+  pub(crate) variables: VariablesAt,
   pub(crate) head: Arc<RequestHead>,
   pub(crate) uploads: UploadTable,
 }
 
 impl Decoded {
-  /// Returns an [`Input`] view over this request's variables (`Variables::Absent` when omitted).
+  /// Returns an [`Input`] view over this request's variables (`Variables::Absent` when omitted or
+  /// `null`).
   #[allow(
     dead_code,
     reason = "called when opening an operation in the principal binding"
   )]
   #[inline]
   pub(crate) fn variables(&self) -> Variables<'_> {
-    match &self.variables {
-      Some(tape) => Variables::Json(tape.root()),
-      None => Variables::Absent,
-    }
+    self.variables.view()
   }
 }
 
@@ -115,7 +170,10 @@ impl fmt::Debug for Decoded {
     f.debug_struct("Decoded")
       .field("query_len", &self.query.len())
       .field("operation_name", &self.operation_name)
-      .field("has_variables", &self.variables.is_some())
+      .field(
+        "has_variables",
+        &!matches!(self.variables(), Variables::Absent),
+      )
       .field("head", &self.head)
       .field("uploads", &self.uploads)
       .finish_non_exhaustive()

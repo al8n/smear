@@ -107,11 +107,20 @@ fn ticket_and_schema_class_carry_their_required_traits() {
   assert_ticket_traits::<Ticket>();
   assert_copy_send_sync::<SchemaClass>();
 
-  let a = Ticket(1);
+  let a = Ticket {
+    connection: (0, 7),
+    count: 1,
+  };
   let b = a;
-  let c = Ticket(2);
   assert_eq!(a, b);
-  assert_ne!(a, c);
+  assert_ne!(a, Ticket { count: 2, ..a });
+  assert_ne!(
+    a,
+    Ticket {
+      connection: (0, 8),
+      ..a
+    }
+  );
   assert!(format!("{a:?}").contains("Ticket"));
 
   let class = SchemaClass { set: 7, index: 3 };
@@ -131,7 +140,10 @@ fn authenticate_action_debug_redacts_credentials_and_payload() {
   )
   .unwrap();
   let action = Action::<TestApp>::Authenticate {
-    ticket: Ticket(9),
+    ticket: Ticket {
+      connection: (0, 7),
+      count: 9,
+    },
     input: AuthInput::WsInit {
       credential: Some(Box::from(&b"Bearer top-secret"[..])),
       head,

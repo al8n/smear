@@ -16,9 +16,10 @@ that outlives the buffer it was read from), and the principal binding.
 
 An application sorts its principals into classes. A `ClassConfig` is one class: a schema, and the
 budgets its operations are validated, estimated and executed within. A `SchemaSet` holds the
-classes, and a principal names its own through `Principal::class`. Each operation runs under the
-principal the application answered for that operation's own request, against that principal's class,
-and its resolvers read both the principal and the request's head from a `RequestContext`.
+classes, and a principal names its own through `Principal::class`. An operation's document is
+validated against the schema of one principal's class, and the operation then runs under that
+principal, within that class's budgets. Its resolvers read the principal and the request's head from
+a `RequestContext`.
 
 ## fulmar
 

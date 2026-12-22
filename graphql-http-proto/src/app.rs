@@ -65,8 +65,8 @@ pub trait App: 'static {
 /// resolves the operation's fields.
 ///
 /// The resolver is the supertrait, [`Resolve`]. It runs under a [`RequestContext`], which only the
-/// machine makes, out of the answer that authenticated the operation's own request. So the
-/// principal a resolver reads there is never another request's.
+/// machine makes. The principal a resolver reads there is the one its operation's document was
+/// validated for.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub trait Handler<A: App>:
   Resolve<'static, Bytes, A::Space, RequestContext<A>, graphql_proto::Owned<Bytes>>
@@ -74,9 +74,10 @@ pub trait Handler<A: App>:
   /// Begins one operation: returns the space its values live in, and draft §6's *initial value*,
   /// which its root fields are resolved from.
   ///
-  /// It is called once for each operation, before the operation is selected and its variables are
-  /// coerced. An operation that is refused after this call resolves nothing, and what the call
-  /// returned is dropped.
+  /// It is called once for each operation that opens, before the operation is selected and its
+  /// variables are coerced. An operation that is refused after this call resolves nothing, and what
+  /// the call returned is dropped. One that was dropped before it could open, because its principal
+  /// had expired or its client had completed it, gets no call.
   fn begin(&mut self, cx: &RequestContext<A>) -> (A::Space, A::Value);
 }
 

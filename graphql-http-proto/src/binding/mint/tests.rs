@@ -14,7 +14,7 @@ use graphql_proto::{
   FieldRequest, Leaf, Limits, Owned, RequestErrorResult, SourceField,
   coerce::{Build, Input, Literal, Refusal},
   cost::CostPolicy,
-  json::{Error as JsonError, Json},
+  json::{DEFAULT_MAX_DEPTH, Error as JsonError, Json, read},
   session::{
     FieldCx, FieldError, Flow, OpId, OpenRefusal, OperationKind, ReserveRefusal, Resolution,
     Resolve, ResolveToken, SessionAction, SessionLimits, SourceEnd, Space,
@@ -25,12 +25,14 @@ use smear_parser::graphql::Syntactic;
 
 use super::{
   AuthRefused, Authenticated, Authorized, Bound, BoundHandle, ClassConfig, Expiry, Misconfigured,
-  Ops, Parsed, Pending, Prepared, RequestContext, SchemaClass, SchemaSet, Ticket, TicketCounter,
-  Transport, Validated, authenticated, bind, clip, next_number, parse, prepare, refusal, validate,
+  OpenRefused, Ops, Parsed, Pending, PrepareRefused, Prepared, RequestContext, SCRATCH_ROWS_KEPT,
+  SchemaClass, SchemaSet, Ticket, TicketCounter, Transport, Validated, authenticated, bind, clip,
+  next_connection, next_number, refusal,
 };
 use crate::{
   Action, App, AuthInput, Challenge, Denial, DropReason, Event, ExchangeId, Handler, Instant, Now,
-  PartId, Principal, RequestHead, UploadId, UploadTable, WriteLeaf, request::Decoded,
+  PartId, Principal, RequestHead, UploadId, UploadTable, WriteLeaf,
+  request::{Decoded, VariablesAt},
 };
 
 const OPERATOR: &str = "type Query { hello: String } type Mutation { write(v: Int): Int } \
@@ -176,6 +178,8 @@ impl Principal for TestPrincipal {
   }
 }
 
+/// `Clone` and `Default`, so that neither is missing from a type over an `App` for want of it here.
+#[derive(Clone, Default)]
 struct TestApp;
 
 impl App for TestApp {
@@ -282,14 +286,32 @@ fn request(query: &'static str) -> Decoded {
   Decoded {
     query: Bytes::from_static(query.as_bytes()),
     operation_name: None,
-    variables: None,
+    variables: VariablesAt::none(),
     head: exchange("a").1,
     uploads: UploadTable::empty(),
   }
 }
 
-fn parsed(query: &'static str) -> Parsed {
-  parse::<Val>(request(query), u32::MAX).unwrap()
+/// The errors of a request that was refused while its document was parsed.
+fn parse_errors(
+  refused: Result<Prepared<TestApp>, PrepareRefused<Val>>,
+) -> RequestErrorResult<Val> {
+  match refused {
+    Err(PrepareRefused::Parse(errors)) => errors,
+    Err(other) => panic!("refused elsewhere: {other:?}"),
+    Ok(_) => panic!("the request was prepared"),
+  }
+}
+
+/// The errors of a request that was refused while its document was validated.
+fn validate_errors(
+  refused: Result<Prepared<TestApp>, PrepareRefused<Val>>,
+) -> RequestErrorResult<Val> {
+  match refused {
+    Err(PrepareRefused::Validate(errors)) => errors,
+    Err(other) => panic!("refused elsewhere: {other:?}"),
+    Ok(_) => panic!("the request was prepared"),
+  }
 }
 
 fn messages(refused: &RequestErrorResult<Val>) -> Vec<String> {
@@ -322,43 +344,79 @@ impl Fixture {
     }
   }
 
-  /// Asks a question of its own for `principal`, and redeems its answer at [`NOW`].
+  /// Asks a question of its own for `principal`, and redeems its answer at `now`.
   fn answered(
     &mut self,
+    now: Now,
     principal: TestPrincipal,
     expires: Option<Expiry>,
   ) -> Result<Authenticated<TestPrincipal>, AuthRefused> {
     let pending = self.ops.authenticate(asker(), &mut self.actions);
     let ticket = pending.ticket;
-    authenticated(pending, ticket, Ok(Authorized { principal, expires }), NOW)
+    authenticated(pending, ticket, Ok(Authorized { principal, expires }), now)
   }
 
-  fn bound_until(
-    &mut self,
-    principal: TestPrincipal,
-    expires: Option<Expiry>,
-  ) -> BoundHandle<TestApp> {
-    let who = self.answered(principal, expires).unwrap();
+  /// `ada`, an operator, answered at `now` with an expiry at `unix`.
+  fn ada_until(&mut self, now: Now, unix: i64) -> BoundHandle<TestApp> {
+    let ada = principal("ada", self.operator);
+    let who = self.answered(now, ada, Some(expiry(unix))).unwrap();
     bind::<TestApp>(&self.schemas, who).unwrap()
   }
 
   fn bound(&mut self, name: &'static str, class: SchemaClass) -> BoundHandle<TestApp> {
-    self.bound_until(principal(name, class), None)
+    let who = self.answered(NOW, principal(name, class), None).unwrap();
+    bind::<TestApp>(&self.schemas, who).unwrap()
   }
 
-  /// `query`, reserved, valid under `bound` and ready to open on a WebSocket.
-  fn prepared(&mut self, bound: &BoundHandle<TestApp>, query: &'static str) -> Prepared<TestApp> {
+  /// Prepares `query` for `bound` under a reservation of its own, as a WebSocket carries it.
+  #[allow(clippy::result_large_err, reason = "the refusal is what is tested")]
+  fn prepare(
+    &mut self,
+    bound: &BoundHandle<TestApp>,
+    query: &'static str,
+  ) -> Result<Prepared<TestApp>, PrepareRefused<Val>> {
     let op = self.ops.reserve(None).unwrap();
-    prepare(
-      op,
-      validate(bound, parsed(query)).unwrap(),
-      Transport::WebSocket,
-    )
+    self.prepare_as(op, bound, request(query), Transport::WebSocket)
+  }
+
+  #[allow(clippy::result_large_err, reason = "the refusal is what is tested")]
+  fn prepare_as(
+    &mut self,
+    op: OpId,
+    bound: &BoundHandle<TestApp>,
+    request: Decoded,
+    transport: Transport,
+  ) -> Result<Prepared<TestApp>, PrepareRefused<Val>> {
+    self
+      .ops
+      .prepare(op, bound, request, transport, u32::MAX, &mut self.events)
+  }
+
+  /// `query`, prepared for `bound`, which it is valid under.
+  fn prepared(&mut self, bound: &BoundHandle<TestApp>, query: &'static str) -> Prepared<TestApp> {
+    self.prepare(bound, query).unwrap()
+  }
+
+  #[allow(clippy::result_large_err, reason = "the refusal is what is tested")]
+  fn open(&mut self, prepared: Prepared<TestApp>) -> Result<OperationKind, OpenRefused<Val>> {
+    self.open_at(NOW, prepared)
+  }
+
+  #[allow(clippy::result_large_err, reason = "the refusal is what is tested")]
+  fn open_at(
+    &mut self,
+    now: Now,
+    prepared: Prepared<TestApp>,
+  ) -> Result<OperationKind, OpenRefused<Val>> {
+    self
+      .ops
+      .open(now, prepared, &mut self.handler, &mut self.events)
   }
 }
 
 /// Catches a `Clone` or a `Default` on a value that proves something, which would be a second way
-/// to make one, and a `Clone` on the set whose handles must name one class each.
+/// to make one, and a `Clone` on the set whose handles must name one class each. A derived one asks
+/// as much of the type's parameters, so each parameter here has both.
 #[test]
 fn nothing_that_proves_can_be_made_twice() {
   /// `not_clone` resolves for a type with no `Clone`. For a type with one, two impls answer and the
@@ -383,16 +441,16 @@ fn nothing_that_proves_can_be_made_twice() {
   }
   made_once!(
     Pending,
-    Authenticated<TestPrincipal>,
+    Authenticated<u8>,
     Bound<TestApp>,
     BoundHandle<TestApp>,
-    Parsed,
+    Parsed<TestApp>,
     Validated<TestApp>,
     Prepared<TestApp>,
     RequestContext<TestApp>,
     Ops<TestApp>,
     TicketCounter,
-    Authorized<TestPrincipal>,
+    Authorized<u8>,
   );
   <SchemaSet as NotClone<_>>::not_clone();
   <Ticket as NotDefault<_>>::not_default();
@@ -432,47 +490,45 @@ fn each_question_is_queued_under_a_ticket_of_its_own() {
 /// Catches an `authenticated` that accepts any ticket.
 #[test]
 fn a_stale_ticket_mints_nothing() {
-  let fx = Fixture::new();
+  let mut fx = Fixture::new();
+  let earlier = fx.ops.authenticate(asker(), &mut fx.actions).ticket;
+  let pending = fx.ops.authenticate(asker(), &mut fx.actions);
+  let asked = pending.ticket;
   let ada = || Authorized {
     principal: principal("ada", fx.operator),
     expires: None,
   };
 
-  let pending = Pending { ticket: Ticket(2) };
-  let Err(AuthRefused::Stale(pending)) = authenticated(pending, Ticket(1), Ok(ada()), NOW) else {
-    panic!("ticket 1 is not the one that was asked");
+  let Err(AuthRefused::Stale(pending)) = authenticated(pending, earlier, Ok(ada()), NOW) else {
+    panic!("the ticket is of an earlier question");
   };
-  assert_eq!(pending.ticket, Ticket(2));
+  assert_eq!(pending.ticket, asked);
 
   // A denial under another ticket is as stale, and what is handed back still takes its own answer.
   let denied: Result<Authorized<TestPrincipal>, Denial> = Err(Denial::Forbidden);
-  let Err(AuthRefused::Stale(pending)) = authenticated(pending, Ticket(1), denied, NOW) else {
-    panic!("ticket 1 is not the one that was asked");
+  let Err(AuthRefused::Stale(pending)) = authenticated(pending, earlier, denied, NOW) else {
+    panic!("the ticket is of an earlier question");
   };
-  let who = authenticated(pending, Ticket(2), Ok(ada()), NOW).unwrap();
-  assert_eq!((who.principal.name, who.ticket), ("ada", Ticket(2)));
+  let who = authenticated(pending, asked, Ok(ada()), NOW).unwrap();
+  assert_eq!((who.principal.name, who.ticket), ("ada", asked));
 }
 
-/// Catches an `authenticated` that accepts any ticket.
+/// Catches an `authenticated` that accepts any ticket, and tickets that repeat from one connection
+/// to another.
 #[test]
 fn a_foreign_ticket_mints_nothing() {
   let mut fx = Fixture::new();
+  let mut other = Fixture::new();
   let asked = fx.ops.authenticate(asker(), &mut fx.actions);
-
-  // Another connection has asked more often than this one, and its last ticket was never this
-  // one's.
-  let mut other = Ops::<TestApp>::new(SessionLimits::new(1));
-  let mut foreign = asked.ticket;
-  for _ in 0..3 {
-    foreign = other.authenticate(asker(), &mut fx.actions).ticket;
-  }
+  let foreign = other.ops.authenticate(asker(), &mut other.actions).ticket;
+  assert_eq!(asked.ticket.count, foreign.count);
 
   let answer = Authorized {
     principal: principal("ada", fx.operator),
     expires: None,
   };
   let Err(AuthRefused::Stale(asked)) = authenticated(asked, foreign, Ok(answer), NOW) else {
-    panic!("this connection never asked under {foreign:?}");
+    panic!("the ticket is of another connection's question");
   };
   assert_ne!(asked.ticket, foreign);
 }
@@ -498,20 +554,37 @@ fn a_denial_mints_nothing() {
   }
 }
 
-/// Catches a counter that wraps, and one whose last value two questions could share.
+/// Catches a count that wraps, and one whose last ticket two questions could share.
 #[test]
 fn a_spent_counter_redeems_nothing() {
   let mut fx = Fixture::new();
   fx.ops.tickets.next = u64::MAX - 1;
-  let last = fx.answered(principal("ada", fx.operator), None).unwrap();
-  assert_eq!(last.ticket, Ticket(u64::MAX - 1));
+  let ada = principal("ada", fx.operator);
+  let last = fx.answered(NOW, ada, None).unwrap();
+  assert_eq!(last.ticket.count, u64::MAX - 1);
 
-  for _ in 0..2 {
-    let Err(AuthRefused::Stale(spent)) = fx.answered(principal("ada", fx.operator), None) else {
-      panic!("a ticket that is given twice authenticates nobody");
-    };
-    assert_eq!(spent.ticket, TicketCounter::SPENT);
+  let mut unnumbered = Fixture::new();
+  unnumbered.ops.tickets.connection = None;
+  for fx in [&mut fx, &mut unnumbered] {
+    for _ in 0..2 {
+      let ada = principal("ada", fx.operator);
+      let Err(AuthRefused::Stale(spent)) = fx.answered(NOW, ada, None) else {
+        panic!("a ticket that is given twice authenticates nobody");
+      };
+      assert_eq!(spent.ticket, TicketCounter::SPENT);
+    }
   }
+}
+
+/// Catches a process that runs out of numbers for its connections where a counter has 32 bits.
+#[test]
+fn connections_are_numbered_past_one_counter() {
+  let counters = [AtomicUsize::new(usize::MAX - 1), AtomicUsize::new(0)];
+  let last = u64::try_from(usize::MAX - 1).unwrap();
+  assert_eq!(next_connection(&counters), Some((0, last)));
+  assert_eq!(next_connection(&counters), Some((1, 0)));
+  assert_eq!(next_connection(&counters), Some((1, 1)));
+  assert_eq!(next_connection(&counters[..1]), None);
 }
 
 /// Catches an answer whose expiry is read only once its principal is bound.
@@ -520,72 +593,87 @@ fn an_expiry_already_past_is_a_denial() {
   let mut fx = Fixture::new();
   for unix in [NOW.unix, NOW.unix - 1, i64::MIN] {
     let ada = principal("ada", fx.operator);
-    let Err(AuthRefused::Denied(denial)) = fx.answered(ada, Some(expiry(unix))) else {
+    let Err(AuthRefused::Denied(denial)) = fx.answered(NOW, ada, Some(expiry(unix))) else {
       panic!("an expiry at {unix} has passed");
     };
     assert_eq!(denial, Denial::Unauthenticated(challenge()));
   }
-
-  let next = expiry(NOW.unix + 1);
-  let ada = principal("ada", fx.operator);
-  let who = fx.answered(ada, Some(next.clone())).unwrap();
-  assert_eq!(who.expires, Some(next));
+  let bound = fx.ada_until(NOW, NOW.unix + 1);
+  assert_eq!(bound.expiry(), Some(&expiry(NOW.unix + 1)));
 }
 
 /// Catches time arithmetic that panics or wraps at the ends of the clocks.
 #[test]
-fn the_deadline_saturates() {
+fn a_span_past_the_clocks_arms_no_deadline() {
   let mut fx = Fixture::new();
-  let ada = principal("ada", fx.operator);
-  let never = fx.bound_until(ada, Some(expiry(i64::MAX)));
   let before_the_epoch = Now { unix: -1, ..NOW };
-  assert_eq!(never.deadline(before_the_epoch), None);
-  assert!(!never.expired(before_the_epoch));
-
-  let ada = principal("ada", fx.operator);
-  let soon = fx.bound_until(ada, Some(expiry(NOW.unix + 5)));
-  let out_of_instants = Now {
-    mono: Instant::from_duration(Duration::MAX),
-    ..NOW
-  };
   let first_second = Now {
     unix: i64::MIN,
     ..NOW
   };
-  for now in [out_of_instants, first_second] {
-    assert_eq!(soon.deadline(now), None);
-    assert!(!soon.expired(now));
+  let out_of_instants = Now {
+    mono: Instant::from_duration(Duration::MAX),
+    ..NOW
+  };
+  for (now, unix) in [
+    (before_the_epoch, i64::MAX),
+    (first_second, NOW.unix),
+    (out_of_instants, NOW.unix + 1),
+  ] {
+    let bound = fx.ada_until(now, unix);
+    assert_eq!(bound.deadline(), None);
+    assert!(!bound.expired(now));
+    // The wall clock still tells the expiry when it comes.
+    assert!(bound.expired(Now { unix, ..now }));
   }
 }
 
-/// Catches a deadline that ends the principal in another second than the wall clock does.
+/// Catches a deadline in another second than the wall clock's, and an expiry that one clock alone
+/// cannot bring.
 #[test]
 fn both_readings_of_an_expiry_agree() {
   let mut fx = Fixture::new();
-  let ada = principal("ada", fx.operator);
-  let bound = fx.bound_until(ada, Some(expiry(NOW.unix + 5)));
-  for secs in 0..5 {
-    assert_eq!(bound.deadline(later(secs)), Some(later(5).mono));
-    assert!(!bound.expired(later(secs)));
+  let bound = fx.ada_until(NOW, NOW.unix + 5);
+  assert_eq!(bound.deadline(), Some(later(5).mono));
+  for secs in 0..8 {
+    let now = later(secs);
+    assert_eq!(bound.expired(now), secs >= 5);
+    assert_eq!(
+      bound.expired(Now {
+        mono: NOW.mono,
+        ..now
+      }),
+      secs >= 5
+    );
+    assert_eq!(
+      bound.expired(Now {
+        unix: NOW.unix,
+        ..now
+      }),
+      secs >= 5
+    );
   }
-  for secs in 5..7 {
-    assert_eq!(bound.deadline(later(secs)), Some(later(secs).mono));
-    assert!(bound.expired(later(secs)));
-  }
-
-  // The wall clock alone is stepped. Forward, it ends the principal before its deadline.
-  assert!(bound.expired(Now {
-    unix: NOW.unix + 5,
-    ..NOW
-  }));
 
   let bob = fx.bound("bob", fx.operator);
-  assert_eq!(bob.expiry(), None);
-  assert_eq!(bob.deadline(NOW), None);
+  assert_eq!((bob.expiry(), bob.deadline()), (None, None));
   assert!(!bob.expired(Now {
     unix: i64::MAX,
-    ..NOW
+    mono: Instant::from_duration(Duration::MAX),
   }));
+}
+
+/// Catches a deadline that is worked out again from the wall clock, and moves when it is stepped.
+#[test]
+fn a_wall_clock_stepped_back_holds_nobody() {
+  let mut fx = Fixture::new();
+  let bound = fx.ada_until(NOW, NOW.unix + 100);
+  let stepped = |secs| Now {
+    unix: later(secs).unix - 1_000,
+    ..later(secs)
+  };
+  assert!(!bound.expired(stepped(99)));
+  assert_eq!(bound.deadline(), Some(later(100).mono));
+  assert!(bound.expired(stepped(100)));
 }
 
 /// Catches a `bind` that looks a class up by its index alone.
@@ -601,7 +689,7 @@ fn a_foreign_class_is_misconfigured() {
   };
 
   for class in [foreign, beyond] {
-    let who = fx.answered(principal("ada", class), None).unwrap();
+    let who = fx.answered(NOW, principal("ada", class), None).unwrap();
     assert!(matches!(
       bind::<TestApp>(&fx.schemas, who),
       Err(Misconfigured)
@@ -626,7 +714,7 @@ fn a_set_without_a_number_binds_nothing() {
   };
   let handle = unnumbered.insert(class(OPERATOR));
   let who = Fixture::new()
-    .answered(principal("ada", handle), None)
+    .answered(NOW, principal("ada", handle), None)
     .unwrap();
   assert!(matches!(
     bind::<TestApp>(&unnumbered, who),
@@ -641,15 +729,13 @@ fn validate_runs_under_its_class() {
   let operator = fx.bound("ada", fx.operator);
   let agent = fx.bound("bot", fx.agent);
 
-  assert!(validate(&operator, parsed(WRITE)).is_ok());
-  let Err(refused) = validate(&agent, parsed(WRITE)) else {
-    panic!("an agent's schema has no mutation");
-  };
+  assert!(fx.prepare(&operator, WRITE).is_ok());
+  let refused = validate_errors(fx.prepare(&agent, WRITE));
   assert_eq!(
     messages(&refused),
     ["5.2.1.1 Operation Type Existence: <here>, no `mutation` root operation type"]
   );
-  assert!(validate(&agent, parsed(HELLO)).is_ok());
+  assert!(fx.prepare(&agent, HELLO).is_ok());
 }
 
 /// Catches a class that is asked for again once the principal is bound.
@@ -663,11 +749,12 @@ fn a_principal_is_asked_for_its_class_once() {
     after: fx.operator,
     asked: Arc::clone(&asked),
   };
-  let bound = fx.bound_until(shifty, None);
+  let who = fx.answered(NOW, shifty, None).unwrap();
+  let bound = bind::<TestApp>(&fx.schemas, who).unwrap();
 
-  assert!(validate(&bound, parsed(WRITE)).is_err());
+  assert!(fx.prepare(&bound, WRITE).is_err());
   let hello = fx.prepared(&bound, HELLO);
-  fx.ops.open(hello, &mut fx.handler).unwrap();
+  fx.open(hello).unwrap();
   assert_eq!(asked.load(Ordering::Relaxed), 1);
 }
 
@@ -682,8 +769,8 @@ fn open_mints_the_context_from_the_prepared() {
   let (hers, his) = (first.op(), second.op());
 
   // Opened in the other order than they were bound and reserved in.
-  fx.ops.open(second, &mut fx.handler).unwrap();
-  fx.ops.open(first, &mut fx.handler).unwrap();
+  fx.open(second).unwrap();
+  fx.open(first).unwrap();
   assert_eq!(fx.handler.begun, ["bob", "ada"]);
 
   assert_eq!(fx.ops.poll_resolve(&mut fx.handler, 8), 2);
@@ -697,16 +784,15 @@ fn the_context_lends_its_own_requests_head_and_uploads() {
   let (exchange, head) = exchange("tagged");
   let upload = UploadId::new(PartId::new(exchange, 0), 0);
   let uploads = UploadTable::from_uploads(vec![upload]);
-  let decoded = Decoded {
+  let tagged = Decoded {
     head,
     uploads: uploads.clone(),
     ..request(HELLO)
   };
 
   let op = fx.ops.reserve(None).unwrap();
-  let validated = validate(&ada, parse::<Val>(decoded, u32::MAX).unwrap()).unwrap();
-  let prepared = prepare(op, validated, Transport::PostJson);
-  fx.ops.open(prepared, &mut fx.handler).unwrap();
+  let prepared = fx.prepare_as(op, &ada, tagged, Transport::PostJson);
+  fx.open(prepared.unwrap()).unwrap();
   assert_eq!(fx.handler.tags, [b"tagged"]);
   assert_eq!(fx.handler.uploads, [uploads.clone()]);
 
@@ -734,8 +820,24 @@ fn open_returns_the_sessions_kind() {
   let bound = fx.bound("ada", fx.operator);
   for (query, kind) in DOCUMENTS {
     let prepared = fx.prepared(&bound, query);
-    assert_eq!(fx.ops.open(prepared, &mut fx.handler).unwrap(), kind);
+    assert_eq!(fx.open(prepared).unwrap(), kind);
   }
+}
+
+/// Catches an operation opened without the variables its request holds below its root.
+#[test]
+fn open_reads_the_variables_where_they_stand() {
+  const BODY: &str = r#"{"query":"mutation ($v: Int!) { write(v: $v) }","variables":{"v":1}}"#;
+  let mut fx = Fixture::new();
+  let bound = fx.bound("ada", fx.operator);
+  let tape = read(BODY, DEFAULT_MAX_DEPTH).unwrap();
+  let decoded = Decoded {
+    variables: VariablesAt::new(tape, &["variables"]),
+    ..request("mutation ($v: Int!) { write(v: $v) }")
+  };
+  let op = fx.ops.reserve(None).unwrap();
+  let prepared = fx.prepare_as(op, &bound, decoded, Transport::PostJson);
+  assert_eq!(fx.open(prepared.unwrap()).unwrap(), OperationKind::Mutation);
 }
 
 /// Catches a transport that carries a kind it must not: above all, a mutation over `GET`.
@@ -752,20 +854,15 @@ fn each_transport_carries_its_kinds() {
   ] {
     for ((query, kind), carried) in DOCUMENTS.into_iter().zip(carries) {
       let op = fx.ops.reserve(None).unwrap();
-      let validated = validate(&bound, parsed(query)).unwrap();
-      let prepared = prepare(op, validated, transport);
-      match fx.ops.open(prepared, &mut fx.handler) {
-        Ok(opened) => {
-          assert!(carried, "{transport:?} carried a {kind}");
-          assert_eq!(opened, kind);
-        }
-        Err(OpenRefusal::KindNotAllowed(refused)) => {
-          assert!(!carried, "{transport:?} refused a {kind}");
+      let prepared = fx.prepare_as(op, &bound, request(query), transport);
+      match fx.open(prepared.unwrap()) {
+        Ok(opened) => assert_eq!(opened, kind),
+        Err(OpenRefused::BySession(OpenRefusal::KindNotAllowed(refused))) => {
           assert_eq!(refused, kind);
         }
         Err(other) => panic!("{transport:?}, {kind}: {other:?}"),
       }
-      fx.ops.cancel(op);
+      assert_eq!(fx.ops.cancel(op), carried, "{transport:?} and a {kind}");
     }
   }
 }
@@ -799,9 +896,8 @@ fn a_refused_open_leaves_nothing_behind() {
   ];
   for (query, transport, expected) in refusals {
     let op = fx.ops.reserve(Some(b"1")).unwrap();
-    let validated = validate(&bound, parsed(query)).unwrap();
-    let prepared = prepare(op, validated, transport);
-    let Err(refused) = fx.ops.open(prepared, &mut fx.handler) else {
+    let prepared = fx.prepare_as(op, &bound, request(query), transport);
+    let Err(OpenRefused::BySession(refused)) = fx.open(prepared.unwrap()) else {
       panic!("`{query}` opened over {transport:?}");
     };
     assert!(expected(&refused), "`{query}`: {refused:?}");
@@ -814,9 +910,60 @@ fn a_refused_open_leaves_nothing_behind() {
     );
   }
   assert!(fx.handler.resolved.is_empty());
+  assert!(
+    fx.events.is_empty(),
+    "each began, so none was dropped unopened"
+  );
 }
 
-/// Catches an operation that opens after it was dropped, and one that opens in place of the
+/// Catches an operation that begins once either clock has reached its principal's expiry.
+#[test]
+fn an_expired_principal_begins_nothing() {
+  let mut fx = Fixture::new();
+  let bound = fx.ada_until(NOW, NOW.unix + 5);
+  let wall_clock = Now {
+    unix: later(5).unix,
+    ..NOW
+  };
+  let deadline = Now {
+    mono: later(5).mono,
+    ..NOW
+  };
+  for now in [wall_clock, deadline, later(5)] {
+    let op = fx.ops.reserve(Some(b"1")).unwrap();
+    let prepared = fx.prepare_as(op, &bound, request(WRITE), Transport::WebSocket);
+    let Err(OpenRefused::Expired) = fx.open_at(now, prepared.unwrap()) else {
+      panic!("the principal had expired at {now:?}");
+    };
+    let reason = DropReason::Expired;
+    assert_eq!(fx.events.pop_front(), Some(Event::OpDropped { reason }));
+    assert_eq!((fx.ops.live(), fx.ops.op_by_key(b"1")), (0, None));
+    assert_eq!(Arc::strong_count(&bound.bound), 1);
+  }
+  assert!(fx.events.is_empty());
+  assert!(fx.handler.begun.is_empty());
+
+  let prepared = fx.prepared(&bound, WRITE);
+  assert!(fx.open_at(later(4), prepared).is_ok());
+}
+
+/// Catches an expiry that ends a mutation that has begun.
+#[test]
+fn an_expiry_ends_nothing_that_is_open() {
+  let mut fx = Fixture::new();
+  let bound = fx.ada_until(NOW, NOW.unix + 5);
+  let begun = fx.prepared(&bound, WRITE);
+  let running = begun.op();
+  fx.open(begun).unwrap();
+
+  let late = fx.prepared(&bound, HELLO);
+  assert!(fx.open_at(later(5), late).is_err());
+  assert_eq!(fx.ops.live(), 1);
+  assert_eq!(fx.ops.poll_resolve(&mut fx.handler, 8), 1);
+  assert_eq!(fx.handler.resolved, [(running, "ada")]);
+}
+
+/// Catches an operation that begins after it was dropped, and one that opens in place of the
 /// operation that took its slot.
 #[test]
 fn a_dropped_reservation_opens_nothing() {
@@ -825,37 +972,106 @@ fn a_dropped_reservation_opens_nothing() {
   let bob = fx.bound("bob", fx.operator);
   let dropped = fx.prepared(&ada, HELLO);
   let id = dropped.op();
-  fx.ops
-    .drop_unopened(id, DropReason::Revoked, &mut fx.events);
+  let reason = DropReason::Revoked;
+  assert!(fx.ops.drop_unopened(id, reason, &mut fx.events));
 
   let live = fx.prepared(&bob, HELLO);
   assert_eq!(live.op().index(), id.index());
   let running = live.op();
-  fx.ops.open(live, &mut fx.handler).unwrap();
+  fx.open(live).unwrap();
 
-  let Err(OpenRefusal::NotReserved) = fx.ops.open(dropped, &mut fx.handler) else {
+  let Err(OpenRefused::BySession(OpenRefusal::NotReserved)) = fx.open(dropped) else {
     panic!("the reservation was dropped");
   };
+  assert_eq!(fx.handler.begun, ["bob"]);
   assert_eq!(Arc::strong_count(&ada.bound), 1);
+  assert_eq!(fx.events, [Event::OpDropped { reason }]);
   assert_eq!(fx.ops.live(), 1);
   assert_eq!(fx.ops.poll_resolve(&mut fx.handler, 8), 1);
   assert_eq!(fx.handler.resolved, [(running, "bob")]);
+}
+
+/// Catches a refused request that keeps its id, its key or its share, so that the connection could
+/// not take the next one.
+#[test]
+fn a_refused_request_leaves_nothing_behind() {
+  let mut fx = Fixture::new();
+  let bound = fx.bound("bot", fx.agent);
+  let running = fx.prepared(&bound, HELLO);
+  fx.open(running).unwrap();
+  let (live, shares) = (fx.ops.live(), Arc::strong_count(&bound.bound));
+
+  type Stage = fn(&PrepareRefused<Val>) -> bool;
+  let refusals: [(&'static str, u32, Stage); 3] = [
+    (HELLO, 8, |refused| {
+      matches!(refused, PrepareRefused::Parse(_))
+    }),
+    ("{ hello(", u32::MAX, |refused| {
+      matches!(refused, PrepareRefused::Parse(_))
+    }),
+    (WRITE, u32::MAX, |refused| {
+      matches!(refused, PrepareRefused::Validate(_))
+    }),
+  ];
+  for (query, max, stage) in refusals {
+    let op = fx.ops.reserve(Some(b"1")).unwrap();
+    let transport = Transport::PostJson;
+    let answer = fx
+      .ops
+      .prepare(op, &bound, request(query), transport, max, &mut fx.events);
+    let Err(refused) = answer else {
+      panic!("`{query}` was prepared");
+    };
+    assert!(stage(&refused), "`{query}`: {refused:?}");
+    let reason = DropReason::Refused;
+    assert_eq!(fx.events.pop_front(), Some(Event::OpDropped { reason }));
+    assert_eq!((fx.ops.live(), fx.ops.op_by_key(b"1")), (live, None));
+    assert_eq!(Arc::strong_count(&bound.bound), shares);
+
+    // The connection takes a good request next, under the same key.
+    let op = fx.ops.reserve(Some(b"1")).unwrap();
+    let good = fx.prepare_as(op, &bound, request(HELLO), transport);
+    assert_eq!(fx.open(good.unwrap()).unwrap(), OperationKind::Query);
+    assert!(fx.ops.cancel(op));
+    assert_eq!(fx.ops.live(), live);
+  }
+  assert!(fx.events.is_empty());
+}
+
+/// Catches a request that is read for an operation that was dropped while it arrived, and one that
+/// is prepared over an operation that is open.
+#[test]
+fn a_request_without_a_reservation_is_not_read() {
+  let mut fx = Fixture::new();
+  let bound = fx.bound("ada", fx.operator);
+  let dropped = fx.ops.reserve(None).unwrap();
+  let reason = DropReason::Revoked;
+  assert!(fx.ops.drop_unopened(dropped, reason, &mut fx.events));
+  fx.events.clear();
+  let running = fx.prepared(&bound, WRITE);
+  let open = running.op();
+  fx.open(running).unwrap();
+
+  for op in [dropped, open] {
+    // Were it read, it would be refused for its length.
+    let transport = Transport::PostJson;
+    let answer = fx
+      .ops
+      .prepare(op, &bound, request(HELLO), transport, 0, &mut fx.events);
+    assert!(matches!(answer, Err(PrepareRefused::NotReserved)));
+  }
+  assert!(fx.events.is_empty());
+  assert_eq!(fx.ops.live(), 1);
 }
 
 #[test]
 fn drop_unopened_queues_op_dropped() {
   let mut fx = Fixture::new();
   let op = fx.ops.reserve(Some(b"1")).unwrap();
-  fx.ops
-    .drop_unopened(op, DropReason::Expired, &mut fx.events);
-  assert_eq!(
-    fx.events,
-    [Event::OpDropped {
-      reason: DropReason::Expired
-    }]
-  );
-  assert_eq!(fx.ops.live(), 0);
-  assert_eq!(fx.ops.op_by_key(b"1"), None);
+  let reason = DropReason::Revoked;
+  assert!(fx.ops.drop_unopened(op, reason, &mut fx.events));
+  assert_eq!(fx.events, [Event::OpDropped { reason }]);
+  assert_eq!((fx.ops.live(), fx.ops.op_by_key(b"1")), (0, None));
   assert_eq!(
     fx.ops.poll_action(),
     None,
@@ -863,9 +1079,33 @@ fn drop_unopened_queues_op_dropped() {
   );
 
   // Its id is stale now, and a second drop has nothing to report.
-  fx.ops
-    .drop_unopened(op, DropReason::Expired, &mut fx.events);
+  assert!(!fx.ops.drop_unopened(op, reason, &mut fx.events));
   assert_eq!(fx.events.len(), 1);
+}
+
+/// Catches a drop that ends an operation that has begun, and a cancellation that takes a
+/// reservation without a word.
+#[test]
+fn each_end_leaves_the_other_state_alone() {
+  let mut fx = Fixture::new();
+  let bound = fx.bound("ada", fx.operator);
+  let op = fx.ops.reserve(Some(b"1")).unwrap();
+  assert!(!fx.ops.cancel(op));
+  assert_eq!(fx.ops.op_by_key(b"1"), Some(op));
+
+  let prepared = fx.prepare_as(op, &bound, request(WRITE), Transport::WebSocket);
+  fx.open(prepared.unwrap()).unwrap();
+  let reason = DropReason::Revoked;
+  assert!(!fx.ops.drop_unopened(op, reason, &mut fx.events));
+  assert_eq!(fx.ops.poll_action(), None);
+  assert_eq!(fx.ops.poll_resolve(&mut fx.handler, 8), 1);
+
+  assert!(fx.ops.cancel(op));
+  assert_eq!(fx.ops.poll_action(), Some(SessionAction::Ended(op)));
+  assert!(!fx.ops.cancel(op));
+  assert!(!fx.ops.drop_unopened(op, reason, &mut fx.events));
+  assert_eq!(fx.ops.poll_action(), None);
+  assert!(fx.events.is_empty());
 }
 
 #[test]
@@ -890,7 +1130,7 @@ fn into_ticket_keeps_the_ticket() {
   let mut fx = Fixture::new();
   let bound = fx.bound("ada", fx.operator);
   let ticket = bound.ticket();
-  let begun = validate(&bound, parsed(WRITE)).unwrap().bound;
+  let begun = fx.prepared(&bound, WRITE).validated.bound;
   assert_eq!(Arc::strong_count(&begun.bound), 2);
 
   assert_eq!(bound.into_ticket(), ticket);
@@ -905,7 +1145,7 @@ fn an_operation_runs_its_life_through_ops() {
   let bound = fx.bound("ada", fx.operator);
   let ticks = fx.prepared(&bound, TICKS);
   let op = ticks.op();
-  fx.ops.open(ticks, &mut fx.handler).unwrap();
+  fx.open(ticks).unwrap();
 
   assert!(fx.ops.has_ready_work());
   assert_eq!(fx.ops.poll_resolve(&mut fx.handler, 8), 1);
@@ -934,7 +1174,7 @@ fn an_operation_runs_its_life_through_ops() {
   assert_eq!(fx.ops.live(), 0);
 
   let hello = fx.prepared(&bound, HELLO);
-  fx.ops.open(hello, &mut fx.handler).unwrap();
+  fx.open(hello).unwrap();
   assert_eq!(fx.ops.poll_resolve(&mut fx.handler, 8), 1);
   let token = fx.handler.deferred.pop().unwrap();
   assert!(!fx.ops.has_ready_output());
@@ -945,33 +1185,39 @@ fn an_operation_runs_its_life_through_ops() {
 
 #[test]
 fn a_document_over_the_limit_is_refused_unparsed() {
-  assert!(parse::<Val>(request("{ hello }"), 9).is_ok());
-
-  // The second would not parse, and is refused for its length alone.
+  let mut fx = Fixture::new();
+  let bound = fx.bound("ada", fx.operator);
+  // The last would not parse, and is refused for its length alone.
   for (query, max, message) in [
+    ("{ hello }", 9, None),
     (
       "{ hello }",
       8,
-      "the document is 9 bytes long, over the limit of 8",
+      Some("the document is 9 bytes long, over the limit of 8"),
     ),
     (
       "{ hello(",
       4,
-      "the document is 8 bytes long, over the limit of 4",
+      Some("the document is 8 bytes long, over the limit of 4"),
     ),
   ] {
-    let Err(refused) = parse::<Val>(request(query), max) else {
-      panic!("`{query}` is longer than {max} bytes");
-    };
-    assert_eq!(messages(&refused), [message]);
+    let op = fx.ops.reserve(None).unwrap();
+    let transport = Transport::PostJson;
+    let answer = fx
+      .ops
+      .prepare(op, &bound, request(query), transport, max, &mut fx.events);
+    match message {
+      Some(message) => assert_eq!(messages(&parse_errors(answer)), [message]),
+      None => assert!(answer.is_ok()),
+    }
   }
 }
 
 #[test]
 fn a_syntax_error_is_a_request_error_at_its_place() {
-  let Err(refused) = parse::<Val>(request("{ hello("), u32::MAX) else {
-    panic!("the argument list does not end");
-  };
+  let mut fx = Fixture::new();
+  let bound = fx.bound("ada", fx.operator);
+  let refused = parse_errors(fx.prepare(&bound, "{ hello("));
   let first = refused.errors().next().unwrap();
   assert_eq!(first.locations().len(), 1, "{first}");
 }
@@ -984,11 +1230,9 @@ fn a_document_that_is_not_utf8_is_refused() {
     query: Bytes::from_static(b"{ hello } # \xff"),
     ..request(HELLO)
   };
-  let refused = match parse::<Val>(decoded, u32::MAX) {
-    Ok(parsed) => validate(&bound, parsed).is_err(),
-    Err(_) => true,
-  };
-  assert!(refused);
+  let op = fx.ops.reserve(None).unwrap();
+  let refused = fx.prepare_as(op, &bound, decoded, Transport::PostJson);
+  assert!(refused.is_err());
 }
 
 #[test]
@@ -998,41 +1242,68 @@ fn a_refusal_lists_what_the_limits_admit() {
   let brief = fx.schemas.insert(class(OPERATOR).with_limits(limits));
   for (class, listed) in [(fx.operator, 3), (brief, 2)] {
     let bound = fx.bound("ada", class);
-    let Err(refused) = validate(&bound, parsed("{ a b c }")) else {
-      panic!("the schema has none of the three fields");
-    };
+    let refused = validate_errors(fx.prepare(&bound, "{ a b c }"));
     assert_eq!(refused.errors().len(), listed);
   }
 }
 
+/// Catches a stage that shapes its errors under other limits than its principal's class has.
 #[test]
 fn a_diagnostic_over_the_limits_says_what_fits() {
   let mut fx = Fixture::new();
   let short = Limits::new().with_max_request_error_message_bytes(nonzero(20));
+  let brief = fx.schemas.insert(class(OPERATOR).with_limits(short));
+  let bound = fx.bound("ada", brief);
+  let refused = validate_errors(fx.prepare(&bound, "{ nope }"));
+  assert_eq!(messages(&refused), ["5.3.1 Field Selectio"]);
+  assert_eq!(refused.errors().next().unwrap().locations().len(), 1);
+
+  let op = fx.ops.reserve(None).unwrap();
+  let transport = Transport::PostJson;
+  let answer = fx
+    .ops
+    .prepare(op, &bound, request(HELLO), transport, 8, &mut fx.events);
+  assert_eq!(messages(&parse_errors(answer)), ["the document is 9 by"]);
+
   // The duplicate's diagnostic points at both definitions, which is one place over this ceiling.
   let one_place = Limits::new().with_max_request_error_locations(nonzero(1));
-  for (limits, query, message) in [
-    (short, "{ nope }", "5.3.1 Field Selectio"),
-    (
-      one_place,
-      "query A { hello } query A { hello }",
-      "5.2.2.1 Operation Name Uniqueness: `A`",
-    ),
-  ] {
-    let tight = fx.schemas.insert(class(OPERATOR).with_limits(limits));
-    let bound = fx.bound("ada", tight);
-    let Err(refused) = validate(&bound, parsed(query)) else {
-      panic!("`{query}` is not valid");
-    };
-    assert_eq!(messages(&refused), [message]);
-    assert_eq!(refused.errors().next().unwrap().locations().len(), 1);
-  }
+  let brief = fx.schemas.insert(class(OPERATOR).with_limits(one_place));
+  let bound = fx.bound("ada", brief);
+  let refused = validate_errors(fx.prepare(&bound, "query A { hello } query A { hello }"));
+  assert_eq!(
+    messages(&refused),
+    ["5.2.2.1 Operation Name Uniqueness: `A`"]
+  );
+  assert_eq!(refused.errors().next().unwrap().locations().len(), 1);
 
   let tight = |bytes| Limits::new().with_max_request_error_message_bytes(nonzero(bytes));
   assert_eq!(clip(&tight(2), format_args!("a\u{e9}\u{e9}")), "a");
   assert_eq!(clip(&tight(3), format_args!("a\u{e9}\u{e9}")), "a\u{e9}");
   let refused = refusal::<Val>(&tight(1), format_args!("the document is not valid"));
   assert_eq!(messages(&refused), ["t"]);
+}
+
+/// Catches a connection that keeps the working memory of its largest document until it closes.
+#[test]
+fn only_an_ordinary_documents_working_memory_is_kept() {
+  let mut fx = Fixture::new();
+  let bound = fx.bound("ada", fx.operator);
+  assert!(fx.prepare(&bound, HELLO).is_ok());
+  let kept = fx.ops.scratch.capacity();
+  assert!((1..=SCRATCH_ROWS_KEPT).contains(&kept), "{kept}");
+
+  // The validator writes a row for each operation, so these are more rows than are kept.
+  let many: String = (0..=SCRATCH_ROWS_KEPT)
+    .map(|n| format!("query Q{n} {{ hello }} "))
+    .collect();
+  let decoded = Decoded {
+    query: Bytes::from(many),
+    ..request(HELLO)
+  };
+  let op = fx.ops.reserve(None).unwrap();
+  let answer = fx.prepare_as(op, &bound, decoded, Transport::PostJson);
+  assert!(!matches!(answer, Err(PrepareRefused::Parse(_))));
+  assert_eq!(fx.ops.scratch.capacity(), 0);
 }
 
 #[test]

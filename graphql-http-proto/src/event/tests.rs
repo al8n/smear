@@ -41,6 +41,9 @@ fn event_and_sub_enums_carry_expected_variants_and_traits() {
     Event::OpDropped {
       reason: DropReason::Expired,
     },
+    Event::OpDropped {
+      reason: DropReason::Refused,
+    },
     Event::Revoked {
       reason: "token_revoked",
     },
