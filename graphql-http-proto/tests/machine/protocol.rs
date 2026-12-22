@@ -157,9 +157,12 @@ fn another_ticket_leaves_the_init_open() {
   assert_eq!(harness.ws_frames(), [ack()]);
 }
 
+/// What ends a socket from the client's side.
+type End = fn(&mut Harness);
+
 #[test]
 fn an_init_nobody_waits_for() {
-  let ends: [(fn(&mut Harness), u16); 3] = [
+  let ends: [(End, u16); 3] = [
     (
       |harness| harness.feed(&ws_frame(true, 8, &1_000_u16.to_be_bytes())),
       1_000,
@@ -172,7 +175,7 @@ fn an_init_nobody_waits_for() {
     harness.send(INIT);
     end(&mut harness);
     assert_eq!(harness.raised(Event::WsClosed { code }), 1);
-    harness.take_output();
+    harness.take_output_octets();
     harness.authenticate(who(Class::Operator));
     assert_eq!(harness.raised(STALE_TICKET), 1);
     assert!(harness.ws_frames().is_empty());
