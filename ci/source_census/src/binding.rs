@@ -9,7 +9,7 @@
 //!
 //! - **One session.** `Session`, `OpRequest` and `Owned` are public types of `graphql-proto`, so
 //!   any module could open a second session beside the connection's, with operation ids of its own.
-//!   They are named only under `binding/`, apart from [`EXEMPT`].
+//!   They are named only in [`BINDING_FILES`], apart from [`EXEMPT`].
 //! - **No answer made up.** `Authorized` has public fields, because the application fills it in.
 //!   The machine builds none.
 //! - **One place that redeems an answer.** Only [`REDEEMED_BY`], where the application's answers
@@ -24,8 +24,8 @@
 //! The names are watched, and not `Session::new` alone, because a type alias, a `Default` or a
 //! `From` would each build one without that spelling. A second spelling of a watched name is
 //! refused where it is written, whether a `use … as` or a type alias writes it. For a session type
-//! that holds under `binding/` too, since the new name could be used from outside. An `r#` is not
-//! part of a name.
+//! that holds in `binding` too, since the new name could be used from outside. An `r#` is not part
+//! of a name.
 //!
 //! The source is parsed. So prose is not code, and `let Authorized { principal, expires } = answer`
 //! takes an answer apart and builds none. A macro's body is tokens and not syntax: a session type
@@ -56,6 +56,9 @@ const ROOT: &str = "graphql-http-proto/src";
 
 /// Fewer files than this under [`ROOT`], tests aside, and the census is looking at the wrong tree.
 const FILE_FLOOR: usize = 10;
+
+/// The files that are `binding`, its tests aside. A file that joins it is a change to this list.
+const BINDING_FILES: &[&str] = &["binding/mod.rs", "binding/mint.rs"];
 
 /// The types of `graphql-proto` that only `binding` names.
 ///
@@ -590,9 +593,14 @@ impl<'ast> Visit<'ast> for Walk<'_> {
   }
 }
 
-/// Whether a path under [`ROOT`], or a place in it, is part of `binding`.
-fn in_binding(file: &str) -> bool {
-  file.starts_with("binding/") || file.starts_with("binding.rs")
+/// Whether a place, or a file, is in one of [`BINDING_FILES`].
+fn in_binding(place: &str) -> bool {
+  BINDING_FILES.contains(&file_of(place))
+}
+
+/// The file of a place written `file:line`, or the file or directory it is on its own.
+fn file_of(place: &str) -> &str {
+  place.split_once(':').map_or(place, |(file, _)| file)
 }
 
 /// Whether a file holds tests alone, which its name says and [`Walk::module`] holds it to.
@@ -786,6 +794,12 @@ const PLANTS: &[Plant] = &[
     rule: "session-type",
   },
   Plant {
+    what: "a session type in a file that `binding` gained",
+    file: "binding/open.rs",
+    text: "fn open(limits: SessionLimits) { let session = Session::new(limits); }",
+    rule: "session-type",
+  },
+  Plant {
     what: "a second holder in the exempt bound",
     file: "app.rs",
     text: "pub trait Handler<A: App>: Resolve<Owned<Bytes>> + Into<Owned<Bytes>> {}",
@@ -799,13 +813,13 @@ const PLANTS: &[Plant] = &[
   },
   Plant {
     what: "a session type that leaves `binding` through a type alias",
-    file: "binding/open.rs",
+    file: "binding/mod.rs",
     text: "pub(crate) type Operations<A> = Session<Bytes, <A as App>::Space, RequestContext<A>>;",
     rule: "renamed",
   },
   Plant {
     what: "a session type that leaves `binding` through an import",
-    file: "binding/open.rs",
+    file: "binding/mod.rs",
     text: "pub(crate) use graphql_proto::session::OpRequest as Request;",
     rule: "renamed",
   },
@@ -817,7 +831,7 @@ const PLANTS: &[Plant] = &[
   },
   Plant {
     what: "an answer made up by a constructor of its own",
-    file: "binding/open.rs",
+    file: "binding/mod.rs",
     text: "impl<P> Authorized<P> { fn of(principal: P) -> Self { Self { principal, expires } } }",
     rule: "answer",
   },
@@ -878,13 +892,13 @@ const PLANTS: &[Plant] = &[
   },
   Plant {
     what: "a counter that is there by default",
-    file: "binding/open.rs",
+    file: "binding/mod.rs",
     text: "impl<A: App> Default for Ops<A> { fn default() -> Self { Self::new(LIMITS) } }",
     rule: "ops",
   },
   Plant {
     what: "a counter written out by a second function",
-    file: "binding/open.rs",
+    file: "binding/mod.rs",
     text: "impl<A: App> Ops<A> { fn again(self) -> Self { Self { tickets: START, ..self } } }",
     rule: "ops",
   },
@@ -978,8 +992,7 @@ pub(crate) fn selftest() -> Result<usize, Vec<String>> {
   for plant in PLANTS {
     let findings = read(&tree("", Some(plant)), 5).findings;
     let refused = |finding: &Finding| {
-      let file = finding.location.split(':').next().unwrap_or_default();
-      finding.rule == plant.rule && plant.file.starts_with(file)
+      finding.rule == plant.rule && plant.file.starts_with(file_of(&finding.location))
     };
     if findings.is_empty() || !findings.iter().all(refused) {
       problems.push(format!(
