@@ -2943,6 +2943,37 @@ fn a_plain_string_is_read_once() {
 }
 
 #[test]
+fn a_list_around_a_lone_value_has_no_head() {
+  for (ty, lists) in [("[u8]", 1), ("[[u8]]", 2)] {
+    let text =
+      |value: &str| format!("input I {{ xs: {ty} = {value} }}\ntype Query {{ f(i: I): Int }}\n");
+    let analysis = analyze_text(&text("u8(1)"));
+    assert!(analysis.is_ok(), "{ty}: {:?}", analysis.diagnostics());
+    let model = analysis.model();
+    let def = model
+      .lookup(Namespace::Type, "^::app::I")
+      .expect("the input object `I`");
+    let xs = model.def(def).members().into_iter().next().expect("`xs`");
+    let mut value = model.member(xs).default().expect("`xs`'s default");
+    for _ in 0..lists {
+      assert!(model.value(value).typed().is_none(), "{ty}");
+      let ValueKind::List(&[held]) = model.value(value).kind() else {
+        panic!("{ty}: a list of one value");
+      };
+      value = held;
+    }
+    assert!(model.value(value).typed().is_some(), "{ty}");
+    // The type is written once, and is one occurrence.
+    let plain = analyze_text(&text("1"));
+    assert_eq!(
+      test_support::counts(model).type_exprs,
+      test_support::counts(plain.model()).type_exprs + 1,
+      "{ty}"
+    );
+  }
+}
+
+#[test]
 fn a_copy_has_no_head() {
   let analysis = analyze_text("input P { u: u16 = u16(3) }\ntype Query { f(a: P = {}): i32 }\n");
   assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());

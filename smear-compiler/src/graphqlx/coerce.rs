@@ -5575,9 +5575,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       );
       return;
     }
-    // One kept as it is written keeps the type written before it with it.
+    // One kept as it is written keeps the type written before it with it. A list that stands around a
+    // lone value is none of that type: the row inside takes it.
     let at = self.form_at(making, tree);
-    let id = self.push_formed(making, tree, !matches!(class, Class::NoValue));
+    let own = !matches!(class, Class::NoValue | Class::Lone(_));
+    let id = self.push_formed(making, tree, own);
     #[cfg(debug_assertions)]
     debug_assert_eq!(
       self.builder.value_count().saturating_sub(before),
