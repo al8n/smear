@@ -3,7 +3,8 @@
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{from_str, to_string};
 use smear_codegen_fixture::wire::wire::{
-  Color, Holder, NodeValue, Opts, Page, Patch, Pick, Range, Repo, Shelf, Taken, User,
+  Both, Color, Holder, Listed, NodeValue, Opts, Page, Patch, Pick, Range, Repo, Scores, Shelf,
+  Taken, User, Wrapped,
 };
 
 /// What `json` reads as, written again.
@@ -53,7 +54,40 @@ fn an_inputs_default_is_what_a_missing_field_reads_as() {
 
 #[test]
 fn an_objects_default_is_not_read_into_it() {
-  assert!(refused::<Repo>(r#"{"scores":{}}"#).contains("stars"));
+  assert!(refused::<Repo>("{}").contains("stars"));
+  refused::<Repo>(r#"{"stars":null}"#);
+  // A nullable field with a default reads a missing value as none.
+  assert_eq!(read::<Repo>(r#"{"stars":1}"#), r#"{"stars":1,"note":null}"#);
+  round::<Repo>(r#"{"stars":1,"note":null}"#);
+}
+
+#[test]
+fn a_field_with_no_default_reads_what_its_type_reads() {
+  // Non-null: a missing value is serde's error, and a null is the type's.
+  refused::<User>(r#"{"userID":null}"#);
+  // Nullable: both are none.
+  assert_eq!(
+    read::<User>(r#"{"userID":"7"}"#),
+    r#"{"userID":"7","name":null}"#
+  );
+  round::<User>(r#"{"userID":"7","name":null}"#);
+  // A bare parameter is what its argument is.
+  assert_eq!(read::<Wrapped<Option<i32>>>("{}"), r#"{"v":null}"#);
+  assert!(refused::<Wrapped<i32>>("{}").contains("`v`"));
+  refused::<Wrapped<i32>>(r#"{"v":null}"#);
+}
+
+#[test]
+fn a_default_of_rust_is_what_a_missing_field_reads() {
+  assert_eq!(read::<Both>("{}"), r#"{"n":7}"#);
+  round::<Both>(r#"{"n":null}"#);
+}
+
+#[test]
+fn a_default_the_item_cannot_hold_makes_the_field_required() {
+  assert!(refused::<Listed<i32>>("{}").contains("`l`"));
+  round::<Listed<i32>>(r#"{"l":null}"#);
+  round::<Listed<i32>>(r#"{"l":[2]}"#);
 }
 
 #[test]
@@ -77,8 +111,10 @@ fn a_union_and_an_interface_are_tagged_by_the_types_name() {
     r#"{"node":{"__typename":"Tag","key":"1"},"hit":{"__typename":"User","userID":"7","name":null},"color":"DONE"}"#,
   );
   round::<NodeValue>(r#"{"__typename":"Tag","key":"1"}"#);
-  round::<Repo>(r#"{"stars":1,"scores":{"1":2}}"#);
-  round::<Holder>(
-    r#"{"node":null,"hit":{"__typename":"Repo","stars":1,"scores":{"1":2}},"color":"DONE"}"#,
-  );
+  round::<Holder>(r#"{"node":null,"hit":{"__typename":"Repo","stars":1,"note":2},"color":"DONE"}"#);
+}
+
+#[test]
+fn a_map_keyed_by_an_integer_reads_back_on_its_own_object() {
+  round::<Scores>(r#"{"scores":{"1":2}}"#);
 }

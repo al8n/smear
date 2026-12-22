@@ -108,6 +108,8 @@ What it does not do:
 
 - `bytes` is written as packvec writes it, an array of numbers in JSON;
 - a 128-bit integer inside a union or an interface does not read back;
+- a map keyed by an integer or a `bool`, inside a union or an interface, does not read back from
+  JSON;
 - a type of another crate that asks more of its argument than serde's traits, such as a map that
   hashes its key, does not compile under the bound: a hook writes the item's own;
 - a union of a generic object's instantiations, or of anything that is not an object, has no tag and

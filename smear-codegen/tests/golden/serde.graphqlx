@@ -11,6 +11,10 @@ type Tag implements Node { key: ID! }
 
 type Repo {
   stars: Int! @rust(default: "0i32")
+  note: Int @rust(default: "::core::option::Option::Some(1i32)")
+}
+
+type Scores {
   scores: HashMap<Int, Int!>!
 }
 
@@ -40,6 +44,18 @@ input Pick @oneOf {
 input Range<T = Int> {
   max: T = 10
   min: T
+}
+
+input Listed<T> {
+  l: [T] = [1] @rust(default: "::core::option::Option::None")
+}
+
+input Both {
+  n: Int = 10 @rust(default: "::core::option::Option::Some(7i32)")
+}
+
+input Wrapped<T> {
+  v: T
 }
 
 type Page<T> {

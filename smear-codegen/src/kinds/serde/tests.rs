@@ -3,7 +3,7 @@ use smear_compiler::graphqlx::{Namespace, schema};
 use syn::{Attribute, Fields, Item, parse_quote};
 
 use crate::{
-  CodegenOptions, Derives, DiagnosticKind, Plan, SerdeOptions,
+  CodegenOptions, Derives, DiagnosticKind, ExternPackage, Plan, SerdeOptions,
   test_support::{analyze_with_base, generate, run_with},
 };
 
@@ -295,6 +295,44 @@ fn a_key_that_no_run_writes_is_not_asked() {
 }
 
 #[test]
+fn a_tree_that_others_name_bounds_the_plain_parameter_alone() {
+  let options =
+    plain().with_extern_packages([ExternPackage::new("app", parse_quote!(::app_items))]);
+  let items = items(
+    "type C<T> { a: T! }\ntype H<K> { m: HashMap<K, Int>! }\n",
+    &options,
+  );
+  assert_eq!(bound(&items, "C"), de("T", ""));
+  assert_eq!(bound(&items, "H"), de("K", HASHED));
+}
+
+#[test]
+fn two_members_of_one_name_are_refused_at_the_later() {
+  let text = "use ^::codegen::rust\n\
+    mod geo { type Pin { a: Int } }\n\
+    mod shop { use ^::codegen::rust\n\
+      type Pin @rust(name: \"ShopPin\") { a: Int } }\n\
+    union Spot = geo::Pin | shop::Pin\n";
+  let options = plain();
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], &options);
+  let output = generate(&analysis, &options);
+  assert!(output.file().is_none());
+  let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+    panic!("not one report: {:#?}", output.diagnostics());
+  };
+  assert_eq!(report.code(), DiagnosticKind::Unsupported.code());
+  assert_eq!(
+    report.primary().span().map(|span| span.start()),
+    text.rfind("shop::Pin")
+  );
+
+  let off = options.with_serde(None);
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], &off);
+  let output = generate(&analysis, &off);
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+}
+
+#[test]
 fn a_union_is_tagged_by_its_types_names() {
   let items = items(
     "type User { a: Int }\ntype user_row { a: Int }\nunion U = User | user_row\n",
@@ -316,6 +354,7 @@ fn a_member_with_no_map_is_refused() {
     "type Page<T> { a: T }\ntype User { a: Int }\ntype Repo { a: Int }\n\
      union U = Page<User> | Repo\n",
     "scalar S\nunion U = S\n",
+    "interface N { a: Int }\ntype T implements N { a: Int }\nunion U = N | T\n",
   ] {
     let source = format!("use ^::codegen::rust\n{text}");
     let waived = [
