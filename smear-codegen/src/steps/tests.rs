@@ -196,12 +196,16 @@ const ROWS: &[Row] = &[
       each(n, |i| format!("f{i}: Int"))
     ))
   }),
-  ("fields of one interface", MANY, |n| {
-    let fields = each(n, |i| format!("f{i}: Int"));
-    one(&format!(
-      "interface N {{ {fields} }} type T implements N {{ {fields} }}"
-    ))
-  }),
+  (
+    "fields of one interface, each found in one object",
+    MANY,
+    |n| {
+      let fields = each(n, |i| format!("f{i}: Int"));
+      one(&format!(
+        "interface N {{ {fields} }} type T implements N {{ {fields} }}"
+      ))
+    },
+  ),
   (
     "fields typed by an interface, and its implementors",
     MANY,

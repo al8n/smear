@@ -3,7 +3,7 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use proc_macro2::Span;
-use smear_compiler::graphqlx::{DefId, Diagnostic, MemberId, Model};
+use smear_compiler::graphqlx::{DefId, Diagnostic, MemberId};
 use syn::{Expr, ExprPath, Ident, Type, parse_quote};
 use tokora::diagnostic::Location;
 use vitrina_codegen::{Family, ViewSpec};
@@ -29,6 +29,54 @@ pub(crate) struct Getter {
   pub(crate) field: MemberId,
   /// The method's name: the field's, with `_` behind a Rust keyword.
   pub(crate) method: Ident,
+}
+
+/// The getters that one trait declares.
+#[derive(Clone, Debug)]
+pub(crate) struct Getters {
+  /// In the order of the interface's fields.
+  all: Vec<Getter>,
+  /// The field each one reads, by the method's name.
+  by_method: BTreeMap<String, MemberId>,
+}
+
+impl Getters {
+  /// None.
+  pub(crate) const fn new() -> Self {
+    Self {
+      all: Vec::new(),
+      by_method: BTreeMap::new(),
+    }
+  }
+
+  /// Them, in the order of the interface's fields.
+  pub(crate) fn iter(&self) -> core::slice::Iter<'_, Getter> {
+    self.all.iter()
+  }
+
+  /// The interface's field that the getter `method` reads.
+  pub(crate) fn read_by(&self, method: &str) -> Option<MemberId> {
+    #[cfg(test)]
+    crate::steps::tick();
+    self.by_method.get(method).copied()
+  }
+}
+
+impl From<Vec<Getter>> for Getters {
+  fn from(all: Vec<Getter>) -> Self {
+    let by_method = all
+      .iter()
+      .map(|getter| (getter.method.to_string(), getter.field))
+      .collect();
+    Self { all, by_method }
+  }
+}
+
+/// What an interface has of its own, beside those it lists.
+struct Declared {
+  /// The fields that none of those has, whichever of them have getters.
+  fields: Vec<MemberId>,
+  getters: Vec<Getter>,
 }
 
 /// What a getter lends, from a `&T` of the storage.
@@ -254,20 +302,8 @@ impl Read {
   }
 }
 
-/// The field of `object` that the interface's `field` is: the one of its name in the schema.
-pub(crate) fn storage(
-  model: &Model,
-  tables: &Tables,
-  object: DefId,
-  field: MemberId,
-) -> Option<MemberId> {
-  let name = model.member(field).name();
-  let mut members = tables.outline().members(object).iter().copied();
-  members.find(|&member| model.member(member).name() == name)
-}
-
 /// Decides each trait's getters, in id order, reporting each one left out.
-pub(crate) fn settle(cx: &mut GenCx<'_, '_>) -> BTreeMap<DefId, Vec<Getter>> {
+pub(crate) fn settle(cx: &mut GenCx<'_, '_>) -> BTreeMap<DefId, Getters> {
   let tables = cx.tables();
   let interfaces = tables.interfaces();
   // An interface lists every one that its own list, so it lists more than each of them.
@@ -275,37 +311,45 @@ pub(crate) fn settle(cx: &mut GenCx<'_, '_>) -> BTreeMap<DefId, Vec<Getter>> {
   order.sort_by_key(|&id| (interfaces.entries(id).len(), id));
   let mut declared = BTreeMap::new();
   for id in order {
-    let getters = declare(cx, id, &declared);
-    declared.insert(id, getters);
-  }
-  for (&id, getters) in &mut declared {
-    getters.retain(|getter| answered(cx, id, getter));
+    let own = declare(cx, id, &declared);
+    declared.insert(id, own);
   }
   declared
+    .into_iter()
+    .map(|(id, Declared { mut getters, .. })| {
+      getters.retain(|getter| answered(cx, id, getter));
+      (id, Getters::from(getters))
+    })
+    .collect()
 }
 
-/// The getters that the trait of `id` declares beside those of the interfaces it lists, which
-/// `declared` holds, every one of them, whichever an implementor answers.
-fn declare(
-  cx: &mut GenCx<'_, '_>,
-  id: DefId,
-  declared: &BTreeMap<DefId, Vec<Getter>>,
-) -> Vec<Getter> {
+/// What `id` has beside the interfaces it lists, which `declared` holds: every getter, whichever an
+/// implementor answers.
+fn declare(cx: &mut GenCx<'_, '_>, id: DefId, declared: &BTreeMap<DefId, Declared>) -> Declared {
   let (model, tables) = (cx.model(), cx.tables());
   let mut taken = BTreeMap::from([(String::from("typename"), String::from("`Typename`"))]);
   let mut inherited: BTreeMap<&str, (DefId, MemberId)> = BTreeMap::new();
   for entry in tables.interfaces().listed(id) {
-    for &field in tables.outline().members(entry.interface) {
+    let Some(listed) = declared.get(&entry.interface) else {
+      continue;
+    };
+    // What that one inherits is of an interface that this one lists too.
+    for &field in &listed.fields {
+      #[cfg(test)]
+      crate::steps::tick();
       let name = model.member(field).name();
       inherited.entry(name).or_insert((entry.interface, field));
     }
-    for getter in declared.get(&entry.interface).into_iter().flatten() {
+    for getter in &listed.getters {
       let of = format!("`{}`", model.def(entry.interface).name());
       taken.entry(getter.method.to_string()).or_insert(of);
     }
   }
 
-  let mut getters = Vec::new();
+  let mut own = Declared {
+    fields: Vec::new(),
+    getters: Vec::new(),
+  };
   for &field in tables.outline().members(id) {
     #[cfg(test)]
     crate::steps::tick();
@@ -320,6 +364,7 @@ fn declare(
       }
       continue;
     }
+    own.fields.push(field);
     let Some(name) = tables.member_name(field) else {
       continue;
     };
@@ -332,12 +377,12 @@ fn declare(
       report_method_dropped(cx, member.location(), &method, &winner);
       continue;
     }
-    getters.push(Getter {
+    own.getters.push(Getter {
       field,
       method: Ident::new(&method, Span::call_site()),
     });
   }
-  getters
+  own
 }
 
 /// Whether the interfaces' fields `one` and `other` have one Rust type; so it is, too, when either
@@ -374,11 +419,12 @@ fn answered(cx: &mut GenCx<'_, '_>, id: DefId, getter: &Getter) -> bool {
     report_left_out(cx, id, field, &reason, None);
     return false;
   }
-  for &(object, entry) in tables.interfaces().implementors(id) {
+  let interfaces = tables.interfaces();
+  for &(object, entry) in interfaces.implementors(id) {
     if !matches!(tables.disposition(object), Disposition::Emit(_)) {
       continue;
     }
-    let Some(storage) = storage(model, tables, object, field) else {
+    let Some(storage) = interfaces.storage(object, model.member(field).name()) else {
       let kind = DiagnosticKind::ModelError;
       cx.report(
         Diagnostic::builder(kind.code(), model.type_expr(entry).location())

@@ -11,7 +11,7 @@ use vitrina_codegen::{EnumModel, ItemModel, TryUnwrapSpec, UnwrapSpec, VariantMo
 use crate::{
   DiagnosticKind, GenCx, Item, Items,
   docs::{attribute, of_definition, rustdoc},
-  interfaces::getters::{Getter, answer, read, storage},
+  interfaces::getters::{Getter, answer, read},
   kinds::{
     camel_allow_attr, check_implements, deprecated_attr, is_deprecated, needs_snake_allow,
     snake_allow_attr,
@@ -83,7 +83,7 @@ pub(crate) fn default_interface(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
   {
     attrs.push(snake_allow_attr());
   }
-  for getter in getters {
+  for getter in getters.iter() {
     let Ok(answer) = answer(tables, &cx.render(), getter.field) else {
       continue;
     };
@@ -215,7 +215,7 @@ fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<Items> {
     let trait_ = cx.path_to(interface)?;
     let mut allow = None;
     let mut methods: Vec<TokenStream> = Vec::new();
-    for Getter { field, method } in tables.getters(interface) {
+    for Getter { field, method } in tables.getters(interface).iter() {
       let answer = answer(tables, &cx.render(), *field).ok()?;
       if is_deprecated(cx.model(), cx.model().member(*field)) {
         allow = Some(allow_deprecated());
@@ -276,8 +276,9 @@ fn implemented(cx: &mut GenCx<'_, '_>, def: Def<'_>, kept: &Kept) -> Option<Item
     let trait_ = cx.path_to(interface)?;
     let mut allow = None;
     let mut methods: Vec<TokenStream> = Vec::new();
-    for Getter { field, method } in tables.getters(interface) {
-      let Some(member) = storage(cx.model(), tables, id, *field) else {
+    for Getter { field, method } in tables.getters(interface).iter() {
+      let name = cx.model().member(*field).name();
+      let Some(member) = tables.interfaces().storage(id, name) else {
         continue;
       };
       let Some(ident) = kept_field(cx, interface, member, kept) else {
@@ -307,8 +308,7 @@ fn implemented(cx: &mut GenCx<'_, '_>, def: Def<'_>, kept: &Kept) -> Option<Item
     };
     let value: Option<TokenStream> = match cx.value_path(interface) {
       Some(value) => {
-        let implementors = tables.interfaces().implementors(interface);
-        let index = implementors.iter().position(|&(object, _)| object == id)?;
+        let index = tables.interfaces().implementor(interface, id)?;
         let variants = tables.names().value_variants(interface);
         let variant = variants.get(index)?.as_ref()?;
         Some(quote! {

@@ -27,7 +27,8 @@ use crate::{
   facts::Facts,
   interfaces::{
     Interfaces,
-    getters::{self, Getter},
+    getters::{self, Getters},
+    places::ThroughInterfaces,
   },
   kinds::{
     ctor::Ctors, derives_serde, enumeration, families::Claims, interface::typename_trait,
@@ -365,7 +366,7 @@ pub(crate) struct Tables {
   /// Stage 9: emitted enums that a B-tree collection keys on, which derive `PartialOrd` and `Ord`.
   ordered_enums: BTreeSet<DefId>,
   /// The getters that the trait of each interface declares.
-  getters: BTreeMap<DefId, Vec<Getter>>,
+  getters: BTreeMap<DefId, Getters>,
   /// Stage 10: method plans after intra-item name claims.
   claims: Claims,
   /// Stage 11: the constructor of each emitted struct, and each default lowered.
@@ -405,8 +406,9 @@ impl Tables {
   }
 
   /// The getters that the trait of the interface `def` declares, in the order of its fields.
-  pub(crate) fn getters(&self, def: DefId) -> &[Getter] {
-    self.getters.get(&def).map_or(&[], Vec::as_slice)
+  pub(crate) fn getters(&self, def: DefId) -> &Getters {
+    const NONE: &Getters = &Getters::new();
+    self.getters.get(&def).unwrap_or(NONE)
   }
 
   /// `def`'s disposition.
@@ -572,8 +574,14 @@ fn members_by_name(model: &Model, names: &Names, outline: &Outline) -> BTreeMap<
 
 /// Where in the schema `part` of `emitted` came from: its member's position, when the item is its
 /// definition's own and the part is a member's, and otherwise the item's.
-fn place_of(model: &Model, tables: &Tables, emitted: &Emitted, part: &Part) -> Location {
-  if let Some(at) = place_through_interface(model, tables, emitted, part) {
+fn place_of(
+  model: &Model,
+  tables: &Tables,
+  through: &ThroughInterfaces,
+  emitted: &Emitted,
+  part: &Part,
+) -> Location {
+  if let Some(at) = through.place(model, tables, emitted, part) {
     return at;
   }
   emitted
@@ -587,59 +595,10 @@ fn place_of(model: &Model, tables: &Tables, emitted: &Emitted, part: &Part) -> L
     .unwrap_or(emitted.at)
 }
 
-/// Where in the schema `part` came from when `emitted` is written for an interface: a method of its
-/// trait, at the interface's field; one of an impl of the trait, at the object's field it reads, or,
-/// for the value enum, at the interface's; and a variant or a method of the value enum, at the entry
-/// of the object it is for.
-fn place_through_interface(
-  model: &Model,
-  tables: &Tables,
-  emitted: &Emitted,
-  part: &Part,
-) -> Option<Location> {
-  let def = emitted.def?;
-  let interfaces = tables.interfaces();
-  // The interface's field whose getter the method is, or the object's that answers it.
-  let read = |interface: DefId, object: Option<DefId>| {
-    let mut getters = tables.getters(interface).iter();
-    let field = getters.find(|getter| getter.method == part.name)?.field;
-    let read = match object {
-      Some(object) => getters::storage(model, tables, object, field)?,
-      None => field,
-    };
-    Some(model.member(read).location())
-  };
-  let value = tables.names().value(def);
-  match (&emitted.item, part.kind) {
-    (syn::Item::Trait(item), PartKind::Method) if tables.rust_name(def) == Some(&item.ident) => {
-      read(def, None)
-    }
-    (syn::Item::Impl(item), PartKind::Method) if let Some((trait_, _)) = &item.trait_ => {
-      let from = Some(model.def(def).module());
-      let own = interfaces.has_trait(def).then_some(def);
-      let listed = interfaces.listed(def).map(|entry| entry.interface);
-      let interface = own.into_iter().chain(listed).find(|&interface| {
-        tables.tree().path_to(model, from, interface).as_ref() == Some(trait_)
-      })?;
-      read(interface, own.is_none().then_some(def))
-    }
-    (syn::Item::Enum(item), PartKind::Variant) if value == Some(&item.ident) => {
-      let mut variants = item.variants.iter();
-      let index = variants.position(|variant| variant.ident.unraw() == part.name)?;
-      let &(_, entry) = interfaces.implementors(def).get(index)?;
-      Some(model.type_expr(entry).location())
-    }
-    (item, PartKind::Method) if value.is_some_and(|name| is_own(item, name)) => {
-      tables.claims().method_at(def, &part.name)
-    }
-    _ => None,
-  }
-}
-
 /// Whether `item` is the item of the definition whose Rust name is `name`: a struct or an enum of
 /// that name, or an inherent `impl` of that type. Another item a hook returned for the definition
 /// may share a name with a member by chance.
-fn is_own(item: &syn::Item, name: &Ident) -> bool {
+pub(crate) fn is_own(item: &syn::Item, name: &Ident) -> bool {
   match item {
     syn::Item::Struct(item) => item.ident == *name,
     syn::Item::Enum(item) => item.ident == *name,
@@ -1201,15 +1160,21 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       defined::check_held(cx, tables, plan, &modules);
     }
 
-    let places =
-      |emitted: &Emitted, part: &Part| -> Location { place_of(model, tables, emitted, part) };
+    let through = options
+      .span_table()
+      .then(|| ThroughInterfaces::new(model, tables));
+    let places = through.as_ref().map(|through| {
+      move |emitted: &Emitted, part: &Part| -> Location {
+        place_of(model, tables, through, emitted, part)
+      }
+    });
     self.page = Some(tables.tree().assemble(
       cx,
       options,
       identity_emitted,
       modules,
       root,
-      options.span_table().then_some(&places as Places<'_>),
+      places.as_ref().map(|places| places as Places<'_>),
     ));
   }
 }
