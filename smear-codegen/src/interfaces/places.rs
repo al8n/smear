@@ -9,10 +9,8 @@ use tokora::diagnostic::Location;
 
 use crate::{
   driver::{Tables, is_own},
-  print::{
-    Emitted,
-    parts::{Part, PartKind},
-  },
+  print::{Emitted, parts::Part},
+  spans::SpanKind,
 };
 
 /// What a part's place is found by, each read once for the whole tree.
@@ -84,17 +82,17 @@ impl ThroughInterfaces {
     };
     let value = tables.names().value(def);
     match (&emitted.item, part.kind) {
-      (Item::Trait(item), PartKind::Method) if tables.rust_name(def) == Some(&item.ident) => {
+      (Item::Trait(item), SpanKind::Method) if tables.rust_name(def) == Some(&item.ident) => {
         read(def, None)
       }
-      (Item::Impl(item), PartKind::Method) if let Some((trait_, _)) = &item.trait_ => {
+      (Item::Impl(item), SpanKind::Method) if let Some((trait_, _)) = &item.trait_ => {
         let &interface = self.traits.get(&(def, spelled(trait_)))?;
         read(interface, (!interfaces.has_trait(def)).then_some(def))
       }
-      (Item::Enum(item), PartKind::Variant) if value == Some(&item.ident) => {
+      (Item::Enum(item), SpanKind::Variant) if value == Some(&item.ident) => {
         self.variants.get(&(def, part.name.clone())).copied()
       }
-      (item, PartKind::Method) if value.is_some_and(|name| is_own(item, name)) => {
+      (item, SpanKind::Method) if value.is_some_and(|name| is_own(item, name)) => {
         tables.claims().method_at(def, &part.name)
       }
       _ => None,

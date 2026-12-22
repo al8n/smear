@@ -249,7 +249,7 @@ pub use quote;
 pub use run::{Generated, Run, generate_run};
 pub use rust_type::{Role, RoleView, RustType, Shape};
 pub use smear_compiler::graphqlx;
-pub use spans::SpanTable;
+pub use spans::{SpanKind, SpanPart, SpanPlace, SpanSource, SpanTable};
 pub use syn;
 pub use tokora::diagnostic;
 pub use vitrina_codegen;

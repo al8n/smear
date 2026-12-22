@@ -8,15 +8,12 @@ use smear_compiler::graphqlx::{
 use syn::{ext::IdentExt, parse::Parser, parse_quote};
 use tokora::diagnostic::{Diagnose, Location};
 
-use super::{Entry, Mark, Page, Place, Source, SpanTable, fnv1a64};
+use super::{Mark, Page, SpanKind, SpanPart, SpanPlace, SpanSource, SpanTable, fnv1a64};
 use crate::{
   Base, CodegenOptions, DiagnosticKind, GenCx, Generator, Item, Items,
   build::Schema,
   plugin::By,
-  print::{
-    self, Emitted,
-    parts::{PartKind, parts},
-  },
+  print::{self, Emitted, parts::parts},
   test_support::{analyze, generate, generate_with},
 };
 
@@ -43,9 +40,9 @@ fn parsed<T>(result: syn::Result<T>, text: &str) -> T {
 }
 
 /// The name of the part of `kind` that `text` is.
-fn name_of(kind: PartKind, text: &str) -> String {
+fn name_of(kind: SpanKind, text: &str) -> String {
   let ident = match kind {
-    PartKind::Item => match parsed(syn::parse_str::<syn::Item>(text), text) {
+    SpanKind::Item => match parsed(syn::parse_str::<syn::Item>(text), text) {
       syn::Item::Struct(item) => item.ident,
       syn::Item::Enum(item) => item.ident,
       syn::Item::Impl(item) => match *item.self_ty {
@@ -57,11 +54,11 @@ fn name_of(kind: PartKind, text: &str) -> String {
       },
       _ => return String::new(),
     },
-    PartKind::Field => parsed(syn::Field::parse_named.parse_str(text), text)
+    SpanKind::Field => parsed(syn::Field::parse_named.parse_str(text), text)
       .ident
       .expect("a named field"),
-    PartKind::Variant => parsed(syn::parse_str::<syn::Variant>(text), text).ident,
-    PartKind::Method => {
+    SpanKind::Variant => parsed(syn::parse_str::<syn::Variant>(text), text).ident,
+    SpanKind::Method => {
       parsed(syn::parse_str::<syn::ImplItemFn>(text), text)
         .sig
         .ident
@@ -71,7 +68,7 @@ fn name_of(kind: PartKind, text: &str) -> String {
 }
 
 /// Asserts that the bytes `from..to` of `file` are the part `name` of `kind`.
-fn holds(file: &str, kind: PartKind, name: &str, from: usize, to: usize) {
+fn holds(file: &str, kind: SpanKind, name: &str, from: usize, to: usize) {
   let text = &file[from..to];
   assert_eq!(text, text.trim(), "{kind:?} {name}");
   assert_eq!(name_of(kind, text), name, "{kind:?}:\n{text}");
@@ -123,8 +120,8 @@ fn emitted(text: &str) -> TokenStream {
 }
 
 /// The only entry of `table` of `kind` and `name`.
-fn only<'t>(table: &'t SpanTable, kind: PartKind, name: &str) -> &'t Entry {
-  let found: Vec<&Entry> = table
+fn only<'t>(table: &'t SpanTable, kind: SpanKind, name: &str) -> &'t SpanPart {
+  let found: Vec<&SpanPart> = table
     .entries()
     .iter()
     .filter(|entry| entry.kind == kind && entry.name == name)
@@ -134,7 +131,7 @@ fn only<'t>(table: &'t SpanTable, kind: PartKind, name: &str) -> &'t Entry {
 }
 
 /// The byte of the schema where `entry`'s place starts.
-fn start(entry: &Entry) -> usize {
+fn start(entry: &SpanPart) -> usize {
   entry.place.expect("a place").start
 }
 
@@ -168,11 +165,11 @@ fn a_method_stands_for_the_field_it_was_given_to() {
   let table = output.spans().expect("a table");
   let at = |text: &str| CLAIMED.find(text).expect("in the schema");
   assert_eq!(
-    start(only(table, PartKind::Method, "set_name")),
+    start(only(table, SpanKind::Method, "set_name")),
     at("set_name")
   );
   assert_eq!(
-    start(only(table, PartKind::Method, "with_name")),
+    start(only(table, SpanKind::Method, "with_name")),
     at("name")
   );
   let dropped = output
@@ -189,7 +186,7 @@ fn a_part_with_no_member_stands_for_its_definition() {
   let output = generate(&analysis, &waive_query_root());
   let table = output.spans().expect("a table");
   assert_eq!(
-    start(only(table, PartKind::Method, "new")),
+    start(only(table, SpanKind::Method, "new")),
     CLAIMED.find('T').expect("the name")
   );
 }
@@ -246,12 +243,12 @@ fn a_name_alone_makes_no_member() {
     let item = table
       .entries()
       .iter()
-      .find(|entry| entry.kind == PartKind::Item && file[entry.from..entry.to].contains(marker))
+      .find(|entry| entry.kind == SpanKind::Item && file[entry.from..entry.to].contains(marker))
       .unwrap_or_else(|| panic!("no item holds `{marker}`:\n{file}"));
     table
       .entries()
       .iter()
-      .filter(|entry| entry.kind != PartKind::Item && entry.name == "name")
+      .filter(|entry| entry.kind != SpanKind::Item && entry.name == "name")
       .filter(|entry| item.from <= entry.from && entry.to <= item.to)
       .map(start)
       .collect()
@@ -290,7 +287,7 @@ fn an_item_of_program_stands_at_its_origin() {
   let output = generate_with(&Program(waive_query_root()), &analysis);
   let table = output.spans().expect("a table");
   assert_eq!(
-    start(only(table, PartKind::Item, "P")),
+    start(only(table, SpanKind::Item, "P")),
     text.find("name").expect("the field")
   );
 }
@@ -367,32 +364,33 @@ fn the_table_knows_its_file() {
 
 #[test]
 fn the_json_is_json() {
-  let entry = |kind, name: &str, position: Option<Option<(usize, usize)>>| Entry {
+  let entry = |kind, name: &str, position: Option<Option<(usize, usize)>>| SpanPart {
     first: 1,
     last: 2,
     from: 0,
     to: 8,
     kind,
     name: name.to_owned(),
-    place: position.map(|position| Place {
+    place: position.map(|position| SpanPlace {
       source: 0,
       start: 3,
       end: 4,
       position,
     }),
+    by: None,
   };
   let table = SpanTable {
     bytes: 9,
     hash: 0x0123_4567_89ab_cdef,
-    sources: vec![Source {
+    sources: vec![SpanSource {
       package: String::from("app"),
       path: String::from("a\"b\\c\u{7}é.graphqlx"),
     }],
     entries: vec![
-      entry(PartKind::Item, "P", Some(Some((1, 4)))),
-      entry(PartKind::Field, "a", Some(None)),
-      entry(PartKind::Variant, "V", None),
-      entry(PartKind::Method, "m", None),
+      entry(SpanKind::Item, "P", Some(Some((1, 4)))),
+      entry(SpanKind::Field, "a", Some(None)),
+      entry(SpanKind::Variant, "V", None),
+      entry(SpanKind::Method, "m", None),
     ],
   };
   assert_eq!(
@@ -416,7 +414,7 @@ fn the_json_is_json() {
   let analysis = analyze(&[("schema.graphqlx", CLAIMED)]);
   let output = generate(&analysis, &waive_query_root());
   let table = output.spans().expect("a table");
-  let place = only(table, PartKind::Field, "name").place.expect("a place");
+  let place = only(table, SpanKind::Field, "name").place.expect("a place");
   assert_eq!(place.start, CLAIMED.find("name").expect("the field"));
   assert_eq!(place.position, None);
   assert_eq!(table.sources[place.source].path, "schema.graphqlx");

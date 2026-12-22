@@ -12,7 +12,7 @@ use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, VariantModel};
 
 use crate::{
   CodegenOptions, DiagnosticKind, ExternPackage, GenCx, Item, ItemBody, Items, Place, RustType,
-  TypeInfo, driver::Tables, outline::package_of, print::parts::PartKind, types::compact,
+  TypeInfo, driver::Tables, outline::package_of, spans::SpanKind, types::compact,
 };
 
 /// A generator of items beside the layout owner's: it adds items, and changes none.
@@ -455,7 +455,7 @@ impl<'w> Layouts<'w> {
       }) else {
         continue;
       };
-      let member = |kind: PartKind, name: &Ident| {
+      let member = |kind: SpanKind, name: &Ident| {
         #[cfg(test)]
         crate::steps::tick();
         tables.member_named(def, kind, &name.unraw().to_string())
@@ -465,14 +465,14 @@ impl<'w> Layouts<'w> {
           .fields()
           .iter()
           .map(|field| match field.ident() {
-            FieldIdent::Named(name) => member(PartKind::Field, name),
+            FieldIdent::Named(name) => member(SpanKind::Field, name),
             FieldIdent::Index(_) => None,
           })
           .collect(),
         ItemModel::Enum(item) => item
           .variants()
           .iter()
-          .map(|variant| member(PartKind::Variant, variant.ident()))
+          .map(|variant| member(SpanKind::Variant, variant.ident()))
           .collect(),
       };
       by_def.insert(def, Layout { item, members });

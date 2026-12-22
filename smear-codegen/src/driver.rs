@@ -43,10 +43,10 @@ use crate::{
   plugin::{Added, By, Layouts},
   print::{
     self, Emitted,
-    parts::{Part, PartKind, between},
+    parts::{Part, between},
   },
   rust_type::{Leaf, Lower},
-  spans::{Page, SpanTable},
+  spans::{Page, SpanKind, SpanTable},
   tree::{self, Tree},
   types::{
     Reader, Routes,
@@ -466,13 +466,13 @@ impl Tables {
     &self,
     model: &Model,
     def: DefId,
-    kind: PartKind,
+    kind: SpanKind,
     name: &str,
   ) -> Option<Location> {
-    if kind == PartKind::Method {
+    if kind == SpanKind::Method {
       return self.claims.method_at(def, name);
     }
-    if kind == PartKind::Variant
+    if kind == SpanKind::Variant
       && let Some(&member) = self.by_name.get(&def).and_then(|by| by.union.get(name))
     {
       return Some(model.type_expr(member).location());
@@ -482,11 +482,11 @@ impl Tables {
   }
 
   /// The member that the field or the variant `name` of `def`'s own item is.
-  pub(crate) fn member_named(&self, def: DefId, kind: PartKind, name: &str) -> Option<MemberId> {
+  pub(crate) fn member_named(&self, def: DefId, kind: SpanKind, name: &str) -> Option<MemberId> {
     match kind {
-      PartKind::Item | PartKind::Method => None,
-      PartKind::Field => self.by_name.get(&def)?.fields.get(name).copied(),
-      PartKind::Variant => self.by_name.get(&def)?.variants.get(name).copied(),
+      SpanKind::Item | SpanKind::Method => None,
+      SpanKind::Field => self.by_name.get(&def)?.fields.get(name).copied(),
+      SpanKind::Variant => self.by_name.get(&def)?.variants.get(name).copied(),
     }
   }
 
@@ -1448,11 +1448,11 @@ fn site(
   let found = match error.site().target() {
     Target::Field(field) => field.name().and_then(|name| {
       let name = name.unraw().to_string();
-      tables.member_of(model, def, PartKind::Field, &name)
+      tables.member_of(model, def, SpanKind::Field, &name)
     }),
     Target::Variant(variant) => {
       let name = variant.name().unraw().to_string();
-      tables.member_of(model, def, PartKind::Variant, &name)
+      tables.member_of(model, def, SpanKind::Variant, &name)
     }
     _ => None,
   };

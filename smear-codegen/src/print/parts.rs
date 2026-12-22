@@ -13,25 +13,13 @@ use syn::{
 };
 
 use super::lexer;
-
-/// What a part of an item is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum PartKind {
-  /// The item itself.
-  Item,
-  /// A named field of a struct.
-  Field,
-  /// A variant of an enum.
-  Variant,
-  /// A function of an `impl` or a trait.
-  Method,
-}
+use crate::spans::SpanKind;
 
 /// A part of an item: its name, and the flat tokens it is, `first..last`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Part {
   /// What it is.
-  pub(crate) kind: PartKind,
+  pub(crate) kind: SpanKind,
   /// Without `r#`. An impl's own name is its self type's last segment.
   pub(crate) name: String,
   /// Its first flat token.
@@ -58,7 +46,7 @@ pub(crate) fn parts(tokens: &TokenStream) -> Vec<Part> {
   let whole = count(tokens);
   let item = syn::parse2::<Item>(tokens.clone()).ok();
   let mut out = vec![Part {
-    kind: PartKind::Item,
+    kind: SpanKind::Item,
     name: item.as_ref().map(item_name).unwrap_or_default(),
     first: 0,
     last: whole,
@@ -125,14 +113,14 @@ fn members(
     let part = match body {
       Body::Fields => Field::parse_named(input)?
         .ident
-        .map(|ident| (PartKind::Field, ident)),
-      Body::Variants => Some((PartKind::Variant, input.parse::<Variant>()?.ident)),
+        .map(|ident| (SpanKind::Field, ident)),
+      Body::Variants => Some((SpanKind::Variant, input.parse::<Variant>()?.ident)),
       Body::Impl => match input.parse::<ImplItem>()? {
-        ImplItem::Fn(function) => Some((PartKind::Method, function.sig.ident)),
+        ImplItem::Fn(function) => Some((SpanKind::Method, function.sig.ident)),
         _ => None,
       },
       Body::Trait => match input.parse::<TraitItem>()? {
-        TraitItem::Fn(function) => Some((PartKind::Method, function.sig.ident)),
+        TraitItem::Fn(function) => Some((SpanKind::Method, function.sig.ident)),
         _ => None,
       },
     };
