@@ -247,6 +247,67 @@ fn out_dir() -> Result<PathBuf, Failed> {
     })
 }
 
+/// What a generation gives, for a caller that writes it itself.
+#[derive(Clone, Debug)]
+pub struct Prepared {
+  file: String,
+  spans: Option<String>,
+  warnings: String,
+}
+
+impl Prepared {
+  /// The file's text.
+  #[inline]
+  pub fn file(&self) -> &str {
+    &self.file
+  }
+
+  /// The span table as JSON, to stand beside the file at [`table_beside`]; `None` when the options
+  /// have none.
+  #[inline]
+  pub fn spans(&self) -> Option<&str> {
+    self.spans.as_deref()
+  }
+
+  /// Each warning, rendered as [`render()`] renders it. Empty for none.
+  #[inline]
+  pub fn warnings(&self) -> &str {
+    &self.warnings
+  }
+}
+
+/// Analyzes and generates `schema` on a thread of [`STACK`] bytes, and writes nothing: no file, and
+/// no line to stdout. `name` is what the diagnostics call the output.
+///
+/// The file and its span table are the ones [`write_into`] writes.
+///
+/// # Errors
+///
+/// [`Failed`], as [`write_into`] says, but for the errors of writing.
+pub fn prepare<G: Generator + Sync + ?Sized>(
+  schema: &Schema<'_, G>,
+  limits: &Limits,
+  options: &Options,
+  name: &Path,
+) -> Result<Prepared, Failed> {
+  let dir = name.parent().unwrap_or_else(|| Path::new(""));
+  let file_name = name
+    .file_name()
+    .map(|file| file.to_string_lossy().into_owned())
+    .unwrap_or_default();
+  let built = on_stack(|| Ok(build(schema, limits, options, dir, &file_name)))?;
+  let mut trees = built.files.map_err(Failed::new)?.into_iter();
+  // A build of one run that is not refused has its one file.
+  let Some(Tree { text, spans, .. }) = trees.next() else {
+    return Err(Failed::new(String::from("error: no file was generated")));
+  };
+  Ok(Prepared {
+    file: text,
+    spans,
+    warnings: built.warnings.join("\n"),
+  })
+}
+
 /// Analyzes and generates `schema`, prints each warning as `cargo:warning=` lines, and writes the
 /// file to `<dir>/<file_name>`, returning its path.
 ///
@@ -482,6 +543,8 @@ pub(crate) struct Tree {
 pub(crate) struct Built {
   /// The lines cargo reads, `cargo:warning=` lines, in order.
   lines: Vec<String>,
+  /// The warnings those lines are of, each rendered, for a caller that is not cargo.
+  warnings: Vec<String>,
   /// The files, or, when the build fails, the errors rendered.
   files: Result<Vec<Tree>, String>,
 }
@@ -565,16 +628,20 @@ pub(crate) fn build_runs<G: Generator + ?Sized>(
     blocks = kept;
   }
   let mut lines = warning_lines(&diagnostics, &blocks);
+  let mut warnings = warning_blocks(&diagnostics, &blocks);
   if refused {
     blocks.extend(omitted);
     return Built {
       lines,
+      warnings,
       files: Err(blocks.join("\n")),
     };
   }
   lines.extend(omitted.iter().flat_map(|omitted| cargo_warnings(omitted)));
+  warnings.extend(omitted);
   Built {
     lines,
+    warnings,
     files: Ok(trees),
   }
 }
@@ -620,9 +687,9 @@ pub(crate) fn publish(built: Built, out: &mut dyn Write) -> Result<Vec<PathBuf>,
   Ok(paths)
 }
 
-/// [`write_whole`], its failure a [`Failed`] that names `path`.
+/// [`write_file`], its failure a [`Failed`] that names `path`.
 fn store(path: &Path, bytes: &[u8]) -> Result<(), Failed> {
-  write_whole(path, bytes).map_err(|error| {
+  write_file(path, bytes).map_err(|error| {
     Failed::io(
       format!(
         "error: the file {} could not be written: {error}",
@@ -634,7 +701,7 @@ fn store(path: &Path, bytes: &[u8]) -> Result<(), Failed> {
 }
 
 /// Where the span table of the file at `path` is written: its name, and `.spans.json`.
-fn table_beside(path: &Path) -> PathBuf {
+pub fn table_beside(path: &Path) -> PathBuf {
   let mut name = path.file_name().map(OsString::from).unwrap_or_default();
   name.push(".spans.json");
   path.with_file_name(name)
@@ -652,11 +719,15 @@ fn print_lines(out: &mut dyn Write, lines: impl IntoIterator<Item = String>) -> 
 /// then renamed over it, so that a write that fails, on a full disk or at the file system's
 /// writeback, leaves the file that was there as it was. The new file is removed when any step
 /// fails.
-fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+///
+/// # Errors
+///
+/// The I/O error of the step that failed, which names it and the path.
+pub fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
   write_whole_with(path, |file| file.write_all(bytes), fs::File::sync_all)
 }
 
-/// [`write_whole`], with `fill` writing the new file and `sync` syncing it.
+/// [`write_file`], with `fill` writing the new file and `sync` syncing it.
 fn write_whole_with(
   path: &Path,
   fill: impl FnOnce(&mut fs::File) -> io::Result<()>,
@@ -717,11 +788,19 @@ fn beside(path: &Path) -> io::Result<(PathBuf, fs::File)> {
 /// The warnings of `diagnostics`, as the lines `cargo:warning=<line>` that cargo prints as
 /// warnings of the build, from `blocks`, the diagnostics rendered, one each, in the list's order.
 pub(crate) fn warning_lines(diagnostics: &Diagnostics, blocks: &[String]) -> Vec<String> {
+  warning_blocks(diagnostics, blocks)
+    .iter()
+    .flat_map(|block| cargo_warnings(block))
+    .collect()
+}
+
+/// The blocks of `blocks`, the diagnostics rendered, that are warnings'.
+fn warning_blocks(diagnostics: &Diagnostics, blocks: &[String]) -> Vec<String> {
   diagnostics
     .iter()
     .zip(blocks)
     .filter(|(diagnostic, _)| diagnostic.severity() == Severity::Warning)
-    .flat_map(|(_, block)| cargo_warnings(block))
+    .map(|(_, block)| block.clone())
     .collect()
 }
 
