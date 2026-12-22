@@ -97,8 +97,8 @@ fn check(slots: &Slots<Value>) {
   assert_eq!(chained.len(), free, "the free chain holds every free slot");
 }
 
-/// Asserts that `id` lands nowhere: it reads, writes, opens, lends and releases nothing, and a
-/// token kept for it routes nowhere.
+/// Asserts that `id` lands nowhere: it reads, writes, opens, lends and releases nothing, gives no
+/// key up, and a token kept for it routes nowhere.
 fn assert_stale(slots: &mut Slots<Value>, id: OpId) {
   let kept = ResolveToken { op: id, req: REQ };
   assert_eq!(slots.get(id), None, "{id:?} reads nothing");
@@ -110,6 +110,7 @@ fn assert_stale(slots: &mut Slots<Value>, id: OpId) {
     None,
     "a token kept for {id:?} routes nowhere"
   );
+  assert!(!slots.release_key(id), "{id:?} has no key to give up");
   assert_eq!(slots.release(id), None, "{id:?} releases nothing");
 }
 
@@ -288,6 +289,88 @@ fn releasing_a_reserved_op_frees_its_key() {
   check(&slots);
 }
 
+/// A key that an op gave up belongs to the op that reserves it next, and stays there when the first
+/// op ends.
+#[test]
+fn a_released_key_belongs_to_its_next_op() {
+  let mut slots = Slots::new(4);
+  let first = slots.reserve(Some(b"1")).expect("room");
+  assert_eq!(slots.fill(first, 1), Ok(()));
+  assert!(slots.release_key(first), "the first op held the key");
+  assert_eq!(slots.by_key(b"1"), None, "nobody holds the key now");
+  check(&slots);
+
+  let second = slots
+    .reserve(Some(b"1"))
+    .expect("the key can be reserved again");
+  assert_eq!(slots.by_key(b"1"), Some(second));
+  check(&slots);
+
+  assert_eq!(
+    slots.release(first),
+    Some(Some(1)),
+    "the first op kept its value to its end"
+  );
+  assert_eq!(
+    slots.by_key(b"1"),
+    Some(second),
+    "and its end took nothing from the second"
+  );
+  assert_eq!(slots.reserve(Some(b"1")), Err(ReserveRefusal::Duplicate));
+  check(&slots);
+}
+
+/// An op that gave its key up runs on, and counts toward `max_ops` as before.
+#[test]
+fn releasing_a_key_ends_nothing() {
+  let mut slots = Slots::new(1);
+  let id = slots.reserve(Some(b"1")).expect("room for one");
+  assert_eq!(slots.fill(id, 1), Ok(()));
+  assert!(slots.release_key(id));
+  assert_eq!(slots.get(id), Some(&1), "the op keeps its value");
+  let token = slots.token(id, REQ).expect("and still lends its fields");
+  assert_eq!(slots.route(token), Some(&1));
+  assert_eq!(slots.next_from(0), Some(id), "the walk still finds it");
+  assert_eq!(slots.live(), 1, "and it still counts");
+  assert_eq!(
+    slots.reserve(Some(b"1")),
+    Err(ReserveRefusal::Full),
+    "so what is refused is one op more, and not the key"
+  );
+  check(&slots);
+}
+
+/// An op that is still reserved can give its key up, and opens without it.
+#[test]
+fn a_reserved_op_can_give_its_key_up() {
+  let mut slots = Slots::new(4);
+  let id = slots.reserve(Some(b"1")).expect("room");
+  assert!(slots.release_key(id));
+  check(&slots);
+  assert_eq!(slots.fill(id, 1), Ok(()));
+  assert_eq!(slots.release(id), Some(Some(1)));
+  check(&slots);
+}
+
+/// An op gives up the key it holds and no other: with none left, or none from the start, it takes
+/// nothing from the op that holds one.
+#[test]
+fn there_is_one_key_to_give_up() {
+  let mut slots = Slots::new(4);
+  let first = slots.reserve(Some(b"1")).expect("room");
+  assert!(slots.release_key(first));
+  check(&slots);
+  let second = slots.reserve(Some(b"1")).expect("the key is free");
+  check(&slots);
+  assert!(!slots.release_key(first), "the first op has none left");
+  check(&slots);
+
+  let keyless = slots.reserve(None).expect("room");
+  assert!(!slots.release_key(keyless), "this one never had any");
+  assert_eq!(slots.by_key(b"1"), Some(second), "the key stays put");
+  check(&slots);
+}
+
 /// The keys are a `BTreeMap`, so nothing about them depends on a hasher.
 #[test]
 fn the_key_map_is_ordered() {
@@ -374,15 +457,16 @@ fn a_token_is_lent_only_for_an_open_op() {
   check(&slots);
 }
 
-/// A long run of reserves, fills and releases mints every id once, and every id it released is
-/// stale at its end.
+/// A long run of reserves, fills, releases and keys given up mints every id once, keeps every key
+/// with the op that holds it, and leaves every id it released stale.
 ///
 /// The table's first two slots start two and one generations short of the last, so both retire
 /// during the run. The steps come from a fixed xorshift sequence, and each is checked against a
 /// model of the live ops.
 #[test]
 fn no_id_is_minted_twice() {
-  /// A live op as the model has it: its id, its key, and its value once it is open.
+  /// A live op as the model has it: its id, its key while it holds one, and its value once it is
+  /// open.
   type Expected = (OpId, Option<&'static [u8]>, Option<Value>);
   const MAX_OPS: u32 = 6;
   const KEYS: [&[u8]; 3] = [b"a", b"b", b"c"];
@@ -391,12 +475,12 @@ fn no_id_is_minted_twice() {
   let mut model: Vec<Expected> = Vec::new();
   let mut released = Vec::new();
   let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
-  for step in 0..400 {
+  for step in 0..600 {
     x ^= x << 13;
     x ^= x >> 7;
     x ^= x << 17;
     let pick = usize::try_from(x >> 40).expect("24 bits");
-    match x % 3 {
+    match x % 4 {
       0 => {
         let key = KEYS.get(pick % (KEYS.len() + 1)).copied();
         let held = key.is_some_and(|key| model.iter().any(|&(_, k, _)| k == Some(key)));
@@ -425,20 +509,31 @@ fn no_id_is_minted_twice() {
           assert_eq!(filled, Err(step), "step {step}");
         }
       }
-      _ if !model.is_empty() => {
+      2 if !model.is_empty() => {
         let (id, _, value) = model.swap_remove(pick % model.len());
         assert_eq!(slots.release(id), Some(value), "step {step}");
         released.push(id);
+      }
+      3 if !model.is_empty() => {
+        let at = pick % model.len();
+        let (id, key, _) = &mut model[at];
+        let held = key.take().is_some();
+        assert_eq!(slots.release_key(*id), held, "step {step}: {id:?}");
       }
       _ => {}
     }
     check(&slots);
     assert_eq!(slots.live() as usize, model.len(), "step {step}");
-    for &(id, key, value) in &model {
+    for &(id, _, value) in &model {
       assert_eq!(slots.get(id).copied(), value, "step {step}: {id:?}");
-      if let Some(key) = key {
-        assert_eq!(slots.by_key(key), Some(id), "step {step}");
-      }
+    }
+    for key in KEYS {
+      let holder = model.iter().find(|(_, held, _)| *held == Some(key));
+      assert_eq!(
+        slots.by_key(key),
+        holder.map(|&(id, _, _)| id),
+        "step {step}: {key:?}"
+      );
     }
   }
 
@@ -554,6 +649,15 @@ fn an_id_from_another_session_panics() {
 fn releasing_another_sessions_id_panics() {
   let (_a, in_a, mut b, _) = two_sessions();
   let _ = b.release(in_a);
+}
+
+/// Freeing the key of another session's id panics too, instead of taking one from this session's
+/// op.
+#[test]
+#[should_panic = "session: an op id minted by one session was used on another"]
+fn releasing_another_sessions_key_panics() {
+  let (_a, in_a, mut b, _) = two_sessions();
+  let _ = b.release_key(in_a);
 }
 
 /// A token from one session, handed to another, panics there instead of routing its answer into

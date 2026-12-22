@@ -1108,6 +1108,24 @@ fn each_end_leaves_the_other_state_alone() {
   assert!(fx.events.is_empty());
 }
 
+/// Catches a client's id that is freed by ending the operation it names.
+#[test]
+fn an_id_given_up_ends_nothing() {
+  let mut fx = Fixture::new();
+  let bound = fx.bound("ada", fx.operator);
+  let op = fx.ops.reserve(Some(b"1")).unwrap();
+  let prepared = fx.prepare_as(op, &bound, request(WRITE), Transport::WebSocket);
+  fx.open(prepared.unwrap()).unwrap();
+
+  assert!(fx.ops.release_key(op));
+  assert_eq!(fx.ops.op_by_key(b"1"), None);
+  assert_eq!(fx.ops.poll_action(), None);
+  assert!(fx.events.is_empty());
+
+  assert!(fx.ops.cancel(op));
+  assert_eq!(fx.ops.poll_action(), Some(SessionAction::Ended(op)));
+}
+
 #[test]
 fn set_max_ops_reads_the_class() {
   let mut fx = Fixture::new();

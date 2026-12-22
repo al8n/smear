@@ -1881,6 +1881,68 @@ fn a_withheld_mutation_field_is_ready_once_the_one_before_it_is_answered() {
   assert!(session.has_ready_output());
 }
 
+/// A mutation whose key was given up runs to its own end, while the key names another operation.
+#[test]
+fn an_operation_runs_on_without_its_key() {
+  let schema = build_schema("type Query { ok: String } type Mutation { write: String }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
+  let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+  let open = |session: &mut Session<&'static str, TestSpace, ()>| {
+    let op = session.reserve(Some(b"1")).expect("the key is free");
+    let request = OpRequest::new(
+      build_holder(&schema, "mutation { write }"),
+      None,
+      &vars_root,
+      TestSpace::default(),
+      Val::Obj(Vec::new()),
+      (),
+      OperationKinds::MUTATION,
+      None,
+      Limits::default(),
+    );
+    session.open(op, request).expect("opens");
+    op
+  };
+  let mut resolver = KeepsTokens {
+    pending: Vec::new(),
+  };
+
+  let first = open(&mut session);
+  assert_eq!(session.poll_resolve(&mut resolver, 16), 1);
+  assert!(session.release_key(first));
+  assert_eq!(session.op_by_key(b"1"), None);
+
+  let second = open(&mut session);
+  assert_eq!(session.op_by_key(b"1"), Some(second));
+  assert_eq!(session.live(), 2);
+  assert_eq!(session.poll_action(), None, "nothing has ended");
+
+  let (_, token) = resolver.pending.pop().expect("`write` is pending");
+  assert_eq!(token.op(), first);
+  session.handle_resolved(token, Val::Str("done".to_string()));
+  let mut log: Vec<(OpId, String)> = Vec::new();
+  session.poll_output(&mut |op, out| {
+    let encoded = match out {
+      Output::Next(next) => encode_next(&next),
+      Output::Complete => "COMPLETE".to_string(),
+      Output::Failed(f) => encode_failed(&f),
+    };
+    log.push((op, encoded));
+    Flow::Continue
+  });
+  assert_eq!(
+    log,
+    [
+      (first, r#"{"data":{"write":"done"}}"#.to_string()),
+      (first, "COMPLETE".to_string()),
+    ]
+  );
+  assert_eq!(drain_actions(&mut session), [SessionAction::Ended(first)]);
+  assert_eq!(session.op_by_key(b"1"), Some(second));
+  assert_eq!(session.live(), 1);
+}
+
 #[test]
 fn field_error_extensions_and_context_reach_output() {
   let schema = build_schema("type Query { syncErr: String asyncErr: String }");

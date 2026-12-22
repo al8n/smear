@@ -925,6 +925,15 @@ impl<A: App> Ops<A> {
     self.session.op_by_key(key)
   }
 
+  /// Frees the client's id that `op` holds, and leaves `op` live. Returns whether it held one.
+  ///
+  /// The client may name another operation by the id from here on, and
+  /// [`op_by_key`](Self::op_by_key) no longer finds `op`. It still counts toward the operations its
+  /// socket may run, and ends as it would have.
+  pub(crate) fn release_key(&mut self, op: OpId) -> bool {
+    self.session.release_key(op)
+  }
+
   /// How many operations are reserved or open.
   pub(crate) fn live(&self) -> u32 {
     self.session.live()

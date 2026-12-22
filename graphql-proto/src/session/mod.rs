@@ -241,9 +241,33 @@ where
   }
 
   /// Returns the live operation (reserved or open) holding `key`, if any.
+  ///
+  /// An operation holds its key until it ends or gives the key up through
+  /// [`release_key`](Self::release_key).
   #[inline]
   pub fn op_by_key(&self, key: &[u8]) -> Option<OpId> {
     self.slots.by_key(key)
+  }
+
+  /// Frees the key `op` holds, and leaves `op` live. Returns whether it held one.
+  ///
+  /// [`reserve`](Self::reserve) admits the key again from here on, and
+  /// [`op_by_key`](Self::op_by_key) no longer finds `op`. Nothing else about `op` changes: it still
+  /// counts toward `max_ops`, and once open it still ends with [`SessionAction::Ended`]. Its end
+  /// then has no key left to free, so it takes nothing from an operation that reserved the key
+  /// since. `false` changes nothing: `op` is stale, or holds no key.
+  ///
+  /// The session never does this by itself. It is for a client that may use its id again while the
+  /// operation it named runs on, as when a `graphql-transport-ws` client completes a mutation that
+  /// has begun: the protocol frees the id, and the driver lets the mutation finish. The key may
+  /// name another operation from here on, so a driver writes nothing more of `op` under it.
+  ///
+  /// # Panics
+  ///
+  /// When `op` was minted by another [`Session`].
+  #[inline]
+  pub fn release_key(&mut self, op: OpId) -> bool {
+    self.slots.release_key(op)
   }
 
   /// Returns whether `op` is reserved and has not been opened.
