@@ -1028,7 +1028,6 @@ impl Coercion<'_, '_, '_> {
     self.open(
       FrameKey::Constant(entry),
       true,
-      false,
       Some(ReadAt {
         at,
         kind: EdgeKind::ConstRef(constant),
@@ -1215,7 +1214,7 @@ impl Coercion<'_, '_, '_> {
     }) = self.kept_read(ValueRead { val, ty })
     else {
       self.put_back(count);
-      self.open(FrameKey::Value(ValueRead { val, ty }), true, false, None);
+      self.open(FrameKey::Value(ValueRead { val, ty }), true, None);
       return Ok(());
     };
     let Count::Rows(rows) = rows else {
