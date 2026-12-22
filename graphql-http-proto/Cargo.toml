@@ -64,5 +64,12 @@ introspection = ["smear-compiler/introspection"]
 # refused and reported.
 assert-contracts = []
 
+# `std` alone, so that every build with a standard library runs the rows. `assert-contracts` adds the
+# connection's own checks after each call.
+[[test]]
+name = "machine"
+path = "tests/machine/main.rs"
+required-features = ["std"]
+
 [lints]
 workspace = true
