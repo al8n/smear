@@ -182,6 +182,14 @@ impl Outline {
     }
   }
 
+  /// The members `def`'s item has, wherever it is; none for a definition with no item.
+  pub(crate) fn item_members(&self, def: DefId) -> &[MemberId] {
+    match self.place(def) {
+      Place::Nowhere => &[],
+      Place::Here | Place::OtherCrate => self.members(def),
+    }
+  }
+
   /// Every member the schema gives `def`, in id order; none for a definition that has no item in
   /// any run.
   pub(crate) fn schema_members(&self, def: DefId) -> &[MemberId] {

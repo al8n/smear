@@ -290,7 +290,7 @@ fn a_plan_takes_steps_by_what_it_leaves_out() {
       }
     }
     let base = Base::new(stating(&[]));
-    let (output, steps) = counted(|| run_with(&base, plan, &analysis));
+    let (output, steps) = counted(|| run_with(&base, plan, &[], &analysis));
     assert!(output.file().is_some(), "{:#?}", output.diagnostics());
     steps
   });

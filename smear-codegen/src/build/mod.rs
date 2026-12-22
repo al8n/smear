@@ -91,7 +91,7 @@ use smear_compiler::graphqlx::{
 };
 use tokora::diagnostic::{Diagnose, Severity};
 
-use crate::{BaseForm, Generator, Output, SpanTable, generate, waivers};
+use crate::{BaseForm, Generator, Output, Plugin, Run, SpanTable, generate_run, waivers};
 
 mod directory;
 mod render;
@@ -110,6 +110,7 @@ pub struct Schema<'t, G: Generator + ?Sized> {
   generator: &'t G,
   root: Package<&'t str>,
   dependencies: Vec<Package<&'t str>>,
+  plugins: Vec<&'t dyn Plugin>,
 }
 
 impl<'t, G: Generator + ?Sized> Schema<'t, G> {
@@ -144,6 +145,7 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
           generator,
           root: declaring(root),
           dependencies: all,
+          plugins: Vec::new(),
         }
       }
       BaseForm::File => Self {
@@ -156,8 +158,22 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
             .chain([SourceFile::new(names.file(), names.text())]),
         ),
         dependencies: dependencies.to_vec(),
+        plugins: Vec::new(),
       },
     }
+  }
+
+  /// The same packages, with `plugins` beside the generator in place of those given before.
+  #[must_use]
+  pub fn with_plugins(mut self, plugins: &[&'t dyn Plugin]) -> Self {
+    self.plugins = plugins.to_vec();
+    self
+  }
+
+  /// The plugins beside the generator, in the order their items take.
+  #[inline]
+  pub fn plugins(&self) -> &[&'t dyn Plugin] {
+    &self.plugins
   }
 
   /// The generator.
@@ -189,10 +205,11 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
     analysis.sources().bind(&self.root, &self.dependencies)
   }
 
-  /// Generates `analysis`'s file with the generator: [`generate`], on the caller's thread, which
-  /// needs the stack that function's docs state.
+  /// Generates `analysis`'s file with the generator and the plugins: [`generate_run`], on the
+  /// caller's thread, which needs the stack that [`generate`](crate::generate)'s docs state.
   pub fn generate(&self, analysis: &Analysis) -> Output {
-    generate(self.generator, analysis, &self.bind(analysis))
+    let run = Run::new(self.generator).with_plugins(&self.plugins);
+    generate_run(run, analysis, &self.bind(analysis))
   }
 }
 

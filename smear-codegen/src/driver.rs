@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use proc_macro2::TokenStream;
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
-  Analysis, ApplicationId, Bound, Cx, DefId, Diagnostic, Diagnostics, MemberId, Model, Packages,
-  Resolution, SourceId, TyKind, TypeExpr, TypeExprId, TypeExprKind, UnboundedInstantiation,
-  ValueId, ValueKind, Visitor, visit,
+  Analysis, ApplicationId, Bound, Cx, DefId, Diagnostic, Diagnostics, MemberId, Model, ModuleId,
+  Packages, Resolution, SourceId, TyKind, TypeExpr, TypeExprId, TypeExprKind,
+  UnboundedInstantiation, ValueId, ValueKind, Visitor, visit,
 };
 use syn::{
   Ident, Type,
@@ -19,8 +19,8 @@ use tokora::diagnostic::{Diagnose, Location, Severity};
 use vitrina_codegen::{ItemModel, ModelError, Target};
 
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Item, ItemBody, Items, Plan, Position, Run,
-  RustType, TypeInfo,
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Item, ItemBody, Items, Plan, Plugin, PluginCx,
+  Position, Run, RustType, TypeInfo,
   base::{self, Lookups, RustAttrs},
   cx::Reports,
   docs, externs,
@@ -28,6 +28,7 @@ use crate::{
   kinds::{ctor::Ctors, derives_serde, enumeration, families::Claims, members::Members, one_of},
   names::Names,
   outline::{self, Outline, package_of},
+  plugin::{Added, By, Layouts},
   print::{
     self, Emitted,
     parts::{Part, PartKind, between},
@@ -54,7 +55,7 @@ use crate::{
 /// `smear::codegen::analysis-not-ok` at the root package's package source, whose help names the
 /// code and says what to do.
 ///
-/// It is a run with no plan: [`generate_run`] takes one.
+/// It is a run with no plan and no plugin: [`generate_run`] takes them.
 ///
 /// Then it walks the root package and every supplied dependency, composed with smear's
 /// [`UnboundedInstantiation`]: it builds the tables, calls each definition's hooks in id order, and
@@ -114,10 +115,11 @@ pub fn generate<G: Generator + ?Sized>(
   generate_run(Run::new(generator), analysis, texts)
 }
 
-/// [`generate_run`]: the run of `generator` by `plan` over `analysis`.
+/// [`generate_run`]: the run of `generator` by `plan` over `analysis`, with `plugins` beside it.
 pub(crate) fn run<G: Generator + ?Sized>(
   generator: &G,
   plan: Option<&Plan<'_>>,
+  plugins: &[&dyn Plugin],
   analysis: &Analysis,
   texts: &Bound<'_>,
 ) -> Output {
@@ -134,7 +136,7 @@ pub(crate) fn run<G: Generator + ?Sized>(
   let injected = base::injected(analysis.model(), analysis.sources(), texts, options);
   let mut walk = (
     UnboundedInstantiation::default(),
-    Driver::new(generator, options, plan, analysis, injected, texts),
+    Driver::new(generator, options, plan, plugins, analysis, injected, texts),
   );
   let mut diagnostics = visit(analysis, Packages::Supplied, &mut walk);
   let (_, driver) = walk;
@@ -421,13 +423,19 @@ impl Tables {
     kind: PartKind,
     name: &str,
   ) -> Option<Location> {
-    let member = match kind {
+    let member = self.member_named(def, kind, name)?;
+    Some(model.member(member).location())
+  }
+
+  /// The member that the part `name`, of kind `kind`, of `def`'s own item is, as
+  /// [`member_of`](Self::member_of) finds it.
+  pub(crate) fn member_named(&self, def: DefId, kind: PartKind, name: &str) -> Option<MemberId> {
+    match kind {
       PartKind::Item => None,
       PartKind::Field => self.by_name.get(&def)?.fields.get(name).copied(),
       PartKind::Variant => self.by_name.get(&def)?.variants.get(name).copied(),
       PartKind::Method => self.claims.method_member(def, name),
-    }?;
-    Some(model.member(member).location())
+    }
   }
 
   /// Whether parameter `index` of generic `@oneOf` enum `def` has a well-founded non-recursive use.
@@ -644,6 +652,8 @@ pub(crate) struct Driver<'g, G: ?Sized> {
   generator: &'g G,
   options: &'g CodegenOptions,
   plan: Option<&'g Plan<'g>>,
+  /// The plugins beside the generator, in the run's order.
+  plugins: &'g [&'g dyn Plugin],
   /// The base's file, when the build injected it.
   injected: Option<SourceId>,
   /// The input objects that can hold a `TypeRef` value, in id order: smear's answer, which stage 3
@@ -663,12 +673,13 @@ pub(crate) struct Driver<'g, G: ?Sized> {
 }
 
 impl<'g, G: Generator + ?Sized> Driver<'g, G> {
-  /// The driver of a run of `generator` by `plan` over `analysis`, under `options`, its options'
-  /// `CodegenOptions`, and `texts`, its sources' texts.
+  /// The driver of a run of `generator` by `plan` over `analysis`, with `plugins` beside it, under
+  /// `options`, its options' `CodegenOptions`, and `texts`, its sources' texts.
   pub(crate) fn new(
     generator: &'g G,
     options: &'g CodegenOptions,
     plan: Option<&'g Plan<'g>>,
+    plugins: &'g [&'g dyn Plugin],
     analysis: &Analysis,
     injected: Option<SourceId>,
     texts: &Bound<'_>,
@@ -677,6 +688,7 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
       generator,
       options,
       plan,
+      plugins,
       injected,
       holders: analysis.type_ref_holders(),
       defined_at: if options.defined_at() {
@@ -711,6 +723,52 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
         )
         .build(),
     );
+  }
+
+  /// Runs every plugin over `filed`, the layout owner's items for each definition: each plugin's
+  /// hooks for every definition, in id order, then its hook for the whole program.
+  fn run_plugins(&self, cx: &mut Cx<'_>, tables: &Tables, filed: &[Vec<Item>]) -> Added {
+    let model = cx.model();
+    let layouts = Layouts::build(tables, filed);
+    let mut added = Added {
+      by_def: vec![Vec::new(); filed.len()],
+      root: Vec::new(),
+    };
+    for (index, plugin) in self.plugins.iter().enumerate() {
+      let by = By::Plugin {
+        index,
+        name: plugin.name().into(),
+      };
+      for (id, slot) in model.defs().into_iter().zip(&mut added.by_def) {
+        if tables.disposition(id) == Disposition::Skip {
+          continue;
+        }
+        let def = model.def(id);
+        let module = tables
+          .outline()
+          .has_module(model, def)
+          .then(|| def.module());
+        let items = plugin.items(&mut self.plugin_cx(cx, tables, &layouts, module), def);
+        slot.extend(items.into_iter().map(|item| (by.clone(), item)));
+      }
+      let items = plugin.root_items(&mut self.plugin_cx(cx, tables, &layouts, None));
+      added
+        .root
+        .extend(items.into_iter().map(|item| (by.clone(), item)));
+    }
+    added
+  }
+
+  /// The context of a plugin's hook whose items go in `module`, `None` for the tree's root.
+  fn plugin_cx<'w, 'a>(
+    &'w self,
+    cx: &'w mut Cx<'a>,
+    tables: &'w Tables,
+    layouts: &'w Layouts<'w>,
+    module: Option<ModuleId>,
+  ) -> PluginCx<'w, 'a> {
+    let cx = GenCx::new(cx, tables, self.options, module, &self.reports);
+    PluginCx::new(cx, tables, self.options, layouts)
   }
 
   /// The tables `begin` built.
@@ -793,20 +851,16 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
           continue;
         }
         let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
-        if let Some(rust_type) = self
-          .generator
-          .rust_type(&mut gen_cx, Position::TypeParamDefault { def, param })
-        {
+        let at = Position::TypeParamDefault { def, param };
+        if let Some(rust_type) = gen_cx.in_hook(|cx| self.generator.rust_type(cx, at)) {
           param_defaults.insert((id, param.index()), rust_type);
         }
       }
       for &member_id in tables.outline().members(id) {
         let member = model.member(member_id);
         let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
-        if let Some(rust_type) = self
-          .generator
-          .rust_type(&mut gen_cx, Position::Member(member))
-        {
+        let at = Position::Member(member);
+        if let Some(rust_type) = gen_cx.in_hook(|cx| self.generator.rust_type(cx, at)) {
           field_types.insert(member_id, rust_type);
         }
       }
@@ -928,14 +982,16 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         );
         Items::new()
       }
-      Disposition::Emit(Kind::Object) => generator.object(&mut cx, def),
-      Disposition::Emit(Kind::InputObject { .. }) => generator.input_object(&mut cx, def),
-      Disposition::Emit(Kind::Enum) => generator.enumeration(&mut cx, def),
-      Disposition::Emit(Kind::Interface) => generator.interface(&mut cx, def),
-      Disposition::Emit(Kind::Union) => generator.union(&mut cx, def),
-      Disposition::Emit(Kind::Other) => generator.other(&mut cx, def),
+      Disposition::Emit(kind) => cx.in_hook(|cx| match kind {
+        Kind::Object => generator.object(cx, def),
+        Kind::InputObject { .. } => generator.input_object(cx, def),
+        Kind::Enum => generator.enumeration(cx, def),
+        Kind::Interface => generator.interface(cx, def),
+        Kind::Union => generator.union(cx, def),
+        Kind::Other => generator.other(cx, def),
+      }),
     };
-    for item in generator.extra_items(&mut cx, def) {
+    for item in cx.in_hook(|cx| generator.extra_items(cx, def)) {
       items.push(item);
     }
     if let Some(filed) = self.filed.get_mut(id.get() as usize) {
@@ -984,10 +1040,12 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       return;
     };
     let model = cx.model();
-    let program = generator.program(
-      &mut GenCx::new(cx, tables, options, None, &self.reports),
-      model,
-    );
+    let program = GenCx::new(cx, tables, options, None, &self.reports)
+      .in_hook(|cx| generator.program(cx, model));
+    let filed = core::mem::take(&mut self.filed);
+    // Every plugin runs before an item is emitted, which takes it: they read the owner's models.
+    let added = (!self.plugins.is_empty() && self.reports.sound())
+      .then(|| self.run_plugins(cx, tables, &filed));
 
     let root_at = tree::package_source(model, model.root_package());
     let mut identity_emitted = Vec::with_capacity(tables.identity.items().len());
@@ -996,24 +1054,34 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         cx,
         tables,
         None,
+        By::Owner,
         Item::syn(root_at, item.clone()),
         &mut identity_emitted,
       );
     }
     let mut modules: Vec<Vec<Emitted>> = (0..model.modules().len()).map(|_| Vec::new()).collect();
-    for (id, items) in model
-      .defs()
-      .into_iter()
-      .zip(core::mem::take(&mut self.filed))
-    {
-      let module = &mut modules[model.def(id).module().get() as usize];
-      for item in items {
-        emit(cx, tables, Some(id), item, module);
-      }
-    }
     let mut root = Vec::with_capacity(program.len());
     for item in program {
-      emit(cx, tables, None, item, &mut root);
+      emit(cx, tables, None, By::Owner, item, &mut root);
+    }
+    let (mut added, last) = added.map_or_else(Default::default, |added| {
+      (added.by_def.into_iter(), added.root)
+    });
+    for (id, items) in model.defs().into_iter().zip(filed) {
+      let def = model.def(id);
+      // A definition whose package is elsewhere has no module here.
+      let module = if tables.outline().has_module(model, def) {
+        &mut modules[def.module().get() as usize]
+      } else {
+        &mut root
+      };
+      let owned = items.into_iter().map(|item| (By::Owner, item));
+      for (by, item) in owned.chain(added.next().into_iter().flatten()) {
+        emit(cx, tables, Some(id), by, item, module);
+      }
+    }
+    for (by, item) in last {
+      emit(cx, tables, None, by, item, &mut root);
     }
 
     let places =
@@ -1029,14 +1097,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
   }
 }
 
-/// Emits `item`, which a hook returned for `owner`, into `out`, as the items its tokens spell, each
-/// with its own tokens as emitted: a `syn::Item`'s, and a vitrina model's through `emit_item`. A
-/// model vitrina refuses, tokens that hold what no source spells ([`print::unspellable`]), a group
-/// with no delimiter, proc-macro2's error literal or an identifier not in NFC, looked for before
-/// syn parses them, and tokens
-/// that do not parse as items at all are `smear::codegen::model-error`, and emit nothing.
-///
-/// What parses is published through [`print::item`], the one boundary every item crosses.
+/// What [`emit_tokens`] answers.
 enum EmittedTokens {
   Tokens {
     at: Location,
@@ -1050,7 +1111,13 @@ enum EmittedTokens {
 }
 
 #[inline(never)]
-fn emit_tokens(model: &Model, tables: &Tables, owner: Option<DefId>, item: Item) -> EmittedTokens {
+fn emit_tokens(
+  model: &Model,
+  tables: &Tables,
+  owner: Option<DefId>,
+  by: &By,
+  item: Item,
+) -> EmittedTokens {
   let origin = item.origin();
   let at = definition(model, owner, origin);
   match item.into_body() {
@@ -1071,7 +1138,11 @@ fn emit_tokens(model: &Model, tables: &Tables, owner: Option<DefId>, item: Item)
           whose: "the tokens vitrina emitted for this item",
         },
         Err(error) => EmittedTokens::Refused {
-          at: site(model, tables, owner, origin, &error),
+          // A field of a plugin's struct is no member's, whatever its name.
+          at: match by {
+            By::Owner => site(model, tables, owner, origin, &error),
+            By::Plugin { .. } => at,
+          },
           message: format!("vitrina refused the model of this item: {error}"),
         },
       }
@@ -1079,15 +1150,24 @@ fn emit_tokens(model: &Model, tables: &Tables, owner: Option<DefId>, item: Item)
   }
 }
 
+/// Emits `item`, which a hook of `by` returned for `owner`, into `out`, as the items its tokens
+/// spell, each with its own tokens as emitted: a `syn::Item`'s, and a vitrina model's through
+/// `emit_item`. A model vitrina refuses, tokens that hold what no source spells
+/// ([`print::unspellable`]), a group with no delimiter, proc-macro2's error literal or an identifier
+/// not in NFC, looked for before syn parses them, and tokens that do not parse as items at all are
+/// `smear::codegen::model-error`, and emit nothing.
+///
+/// What parses is published through [`print::item`], the one boundary every item crosses.
 #[inline(never)]
 fn emit(
   cx: &mut Cx<'_>,
   tables: &Tables,
   owner: Option<DefId>,
+  by: By,
   item: Item,
   out: &mut Vec<Emitted>,
 ) {
-  let (at, message) = match emit_tokens(cx.model(), tables, owner, item) {
+  let (at, message) = match emit_tokens(cx.model(), tables, owner, &by, item) {
     EmittedTokens::Refused { at, message } => (at, message),
     EmittedTokens::Tokens { at, tokens, whose }
       if let Some(unspellable) = print::unspellable(&tokens) =>
@@ -1101,6 +1181,7 @@ fn emit(
           tokens,
           at,
           def: owner,
+          by: by.clone(),
         }));
         return;
       }
@@ -1112,10 +1193,10 @@ fn emit(
     Diagnostic::builder(kind.code(), at)
       .severity(kind.severity())
       .message(message)
-      .help(
+      .help(by.help(
         "a hook returned the item: one the base's defaults build is smear-codegen's to correct, and \
          one an override builds is that generator's",
-      )
+      ))
       .build(),
   );
 }

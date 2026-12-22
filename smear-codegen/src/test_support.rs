@@ -12,7 +12,8 @@ use syn::parse_quote;
 use tokora::diagnostic::Diagnose;
 
 use crate::{
-  Base, BaseForm, CodegenOptions, ExternPackage, GenCx, Generator, Item, Items, Output, Plan, Run,
+  Base, BaseForm, CodegenOptions, ExternPackage, GenCx, Generator, Item, Items, Output, Plan,
+  Plugin, Run,
   base::{self, Lookups},
   build::Schema,
   driver::{Driver, Tables},
@@ -177,7 +178,7 @@ fn begin_with<G: Generator + ?Sized>(
 ) -> (Tables, Diagnostics) {
   let options = generator.options().as_ref();
   let mut driver = with_base_bound(generator, analysis, |texts| {
-    Driver::new(generator, options, plan, analysis, injected, texts)
+    Driver::new(generator, options, plan, &[], analysis, injected, texts)
   });
   let reported = visit(analysis, Packages::Supplied, &mut BeginOnly(&mut driver));
   let tables = driver.into_tables().expect("`begin` builds the tables");
@@ -191,7 +192,7 @@ pub(crate) fn walk(analysis: &Analysis, options: &CodegenOptions) -> Diagnostics
   let base = Base::new(options.clone());
   let injected = injected(&base, analysis);
   let mut driver = with_base_bound(&base, analysis, |texts| {
-    Driver::new(&base, base.options(), None, analysis, injected, texts)
+    Driver::new(&base, base.options(), None, &[], analysis, injected, texts)
   });
   visit(analysis, Packages::Supplied, &mut driver)
 }
@@ -217,14 +218,17 @@ pub(crate) fn generate_with<G: Generator + ?Sized>(generator: &G, analysis: &Ana
   })
 }
 
-/// `generate_run` with `generator` by `plan`, the texts bound by [`with_base_bound`].
+/// `generate_run` with `generator` by `plan` and with `plugins`, the texts bound by
+/// [`with_base_bound`].
 pub(crate) fn run_with<'a, G: Generator + ?Sized>(
   generator: &G,
   plan: Plan<'a>,
+  plugins: &[&dyn Plugin],
   analysis: &'a Analysis,
 ) -> Output {
   with_base_bound(generator, analysis, |texts| {
-    crate::generate_run(Run::new(generator).with_plan(plan), analysis, texts)
+    let run = Run::new(generator).with_plan(plan).with_plugins(plugins);
+    crate::generate_run(run, analysis, texts)
   })
 }
 

@@ -62,6 +62,7 @@ use syn::{
 use tokora::diagnostic::Location;
 
 use self::lexer::Flat;
+use crate::plugin::By;
 
 mod layout;
 pub(crate) mod lexer;
@@ -97,6 +98,8 @@ pub(crate) struct Emitted {
   /// The definition whose hook returned it, `None` for an item of `program`'s and for the base's
   /// own items at the file's root.
   pub(crate) def: Option<DefId>,
+  /// Which generator returned it.
+  pub(crate) by: By,
 }
 
 /// What no source spells, among tokens as they were emitted.

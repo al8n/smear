@@ -1,0 +1,438 @@
+//! Plugins: generators that add items beside the layout owner's, and what they are handed.
+
+use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
+
+use smear_compiler::graphqlx::{
+  Def, DefId, Diagnostic, Member, MemberId, Model, ModuleId, SourceMap,
+};
+use syn::{Ident, Path, Type, ext::IdentExt};
+use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, VariantModel};
+
+use crate::{
+  CodegenOptions, GenCx, Item, ItemBody, Items, Place, RustType, TypeInfo, driver::Tables,
+  print::parts::PartKind,
+};
+
+/// A generator of items beside the layout owner's: it adds items, and changes none.
+///
+/// The layout owner is the run's one [`Generator`](crate::Generator), whose hooks decide each
+/// struct's fields, their types and the attributes on them. Any number of plugins run beside it,
+/// and each reads what the file holds for every definition: [`PluginCx::item`] answers it.
+///
+/// When a hook of a plugin runs, every definition this run writes has its name, its types and its
+/// methods, and no hook of the layout owner failed. An error of the owner's keeps every plugin from
+/// running: what one would say then follows from that error. A plugin's own error does not keep the
+/// next from running, since no plugin sees another's items.
+///
+/// # A type held beside a definition
+///
+/// Where a run's plan holds a definition as [`HeldType::beside`](crate::HeldType::beside), a plugin
+/// sees fields of the type `AuthorRef`, and never that item. So whoever adds `AuthorRef` adds to it
+/// what other libraries need of it, a derive or an impl, as it does for its own.
+///
+/// # Examples
+///
+/// A plugin that adds a unit struct beside each object:
+///
+/// ```
+/// use smear_codegen::{
+///   Base, CodegenOptions, Item, Items, Plugin, PluginCx, Run, generate_run,
+///   graphqlx::{
+///     Def, DefKind, Layout, Limits, Options, Package, SourceFile, Tier, analyze,
+///   },
+///   quote::format_ident,
+///   syn::parse_quote,
+/// };
+///
+/// struct Columns;
+///
+/// impl Plugin for Columns {
+///   fn name(&self) -> &str {
+///     "columns"
+///   }
+///
+///   fn items(&self, cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+///     let Some(item) = cx.item(def.id()).filter(|_| def.kind() == DefKind::Object) else {
+///       return Items::new();
+///     };
+///     let name = format_ident!("{}Columns", item.ident());
+///     let doc = format!("The {} columns of `{}`.", item.fields().count(), item.ident());
+///     Items::new().with(Item::syn(
+///       def.location(),
+///       parse_quote!(#[doc = #doc] pub struct #name;),
+///     ))
+///   }
+/// }
+///
+/// let root = Package::new("app", Layout::Flat, Tier::Std)
+///   .with_files([SourceFile::new("app.graphqlx", "type Query { a: Int  b: Int }")]);
+/// let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
+/// let texts = analysis.sources().bind(&root, &[]);
+///
+/// let owner = Base::new(CodegenOptions::new());
+/// let run = Run::new(&owner).with_plugins(&[&Columns]);
+/// let output = generate_run(run, &analysis, &texts);
+/// let file = output.file().expect("a file");
+/// assert!(file.contains("/// The 2 columns of `Query`."));
+/// assert!(file.contains("pub struct QueryColumns;"));
+/// ```
+pub trait Plugin: Sync {
+  /// The plugin's name, which each report about its items gives: `columns`.
+  fn name(&self) -> &str;
+
+  /// Items for the definition `def`, after the layout owner's. They go in `def`'s module, or in the
+  /// tree's root when the tree has no such module: [`PluginCx::module`] says which.
+  ///
+  /// It is called for every definition that a supplied package writes, wherever its item is:
+  /// [`PluginCx::place`] answers that. The base's own package is among them. The default returns
+  /// nothing.
+  fn items(&self, cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+    let _ = (cx, def);
+    Items::new()
+  }
+
+  /// Items for the whole program. They go in the tree's root module, after the layout owner's. The
+  /// default returns nothing.
+  fn root_items(&self, cx: &mut PluginCx<'_, '_>) -> Items {
+    let _ = cx;
+    Items::new()
+  }
+}
+
+/// What a plugin's hook is handed: the schema, the run's tables, and the items the file holds.
+///
+/// It answers no type and no name of a member: those are what was so before the layout owner edited
+/// its items, and [`item`](Self::item) is what the file holds. Nor does it lend the base's default
+/// hooks: a plugin builds no item of the owner's.
+pub struct PluginCx<'w, 'a> {
+  cx: GenCx<'w, 'a>,
+  tables: &'w Tables,
+  options: &'w CodegenOptions,
+  layouts: &'w Layouts<'w>,
+}
+
+impl<'w, 'a> PluginCx<'w, 'a> {
+  /// The context over `cx`, a hook's, whose tables and options are `tables` and `options`.
+  pub(crate) const fn new(
+    cx: GenCx<'w, 'a>,
+    tables: &'w Tables,
+    options: &'w CodegenOptions,
+    layouts: &'w Layouts<'w>,
+  ) -> Self {
+    Self {
+      cx,
+      tables,
+      options,
+      layouts,
+    }
+  }
+
+  /// The model the run reads.
+  #[inline]
+  pub fn model(&self) -> &'a Model {
+    self.cx.model()
+  }
+
+  /// The analysis's sources, which a diagnostic's locations number.
+  #[inline]
+  pub fn sources(&self) -> &'a SourceMap {
+    self.cx.sources()
+  }
+
+  /// The base's options, as the layout owner holds them.
+  #[inline]
+  pub const fn options(&self) -> &'w CodegenOptions {
+    self.options
+  }
+
+  /// The module the hook's items go in, `None` for the tree's root.
+  #[inline]
+  pub fn module(&self) -> Option<ModuleId> {
+    self.cx.module()
+  }
+
+  /// The path from [`module`](Self::module) to `def`'s item, as
+  /// [`GenCx::path_to`](crate::GenCx::path_to) answers it.
+  pub fn path_to(&self, def: DefId) -> Option<Path> {
+    self.cx.path_to(def)
+  }
+
+  /// The path from [`module`](Self::module) to the tree's scope marker.
+  pub fn scope_path(&self) -> Path {
+    self.cx.scope_path()
+  }
+
+  /// The Rust name recorded for `def`'s item, or `None` when none is.
+  pub fn rust_name(&self, def: DefId) -> Option<&'w Ident> {
+    self.tables.rust_name(def)
+  }
+
+  /// The indices of `def`'s type parameters that carry `vitrina::Nullness<Scope>`, as
+  /// [`GenCx::bounded`](crate::GenCx::bounded) answers them.
+  pub fn bounded(&self, def: DefId) -> &'w [u32] {
+    self.tables.generics().bounded(def)
+  }
+
+  /// What the base knows about the Rust type `ty`, or `None` when it records nothing for it.
+  pub fn type_info(&self, ty: &Type) -> Option<&'w TypeInfo> {
+    self.tables.type_info(ty)
+  }
+
+  /// The members the run's plan left in `def`'s item, before the owner's hooks. For an item this run
+  /// writes, read [`item`](Self::item): it is what the file holds.
+  pub fn members(&self, def: DefId) -> &'w [MemberId] {
+    self.tables.outline().item_members(def)
+  }
+
+  /// Where `def`'s item is.
+  pub fn place(&self, def: DefId) -> Place {
+    self.cx.place(def)
+  }
+
+  /// The struct or the enum that the file holds for `def`: the first that the layout owner's hooks
+  /// returned for it, as a model, under the name recorded for it. `None` when there is none, as for
+  /// an item elsewhere.
+  pub fn item(&self, def: DefId) -> Option<DefItem<'w, 'a>> {
+    let layouts = self.layouts;
+    Some(DefItem {
+      schema: self.model(),
+      tables: self.tables,
+      def,
+      layout: layouts.by_def.get(&def)?,
+    })
+  }
+
+  /// Reports `diagnostic` into the run's list. An error anywhere means no file is written.
+  pub fn report(&mut self, diagnostic: Diagnostic) {
+    self.cx.report(diagnostic);
+  }
+}
+
+/// The struct or the enum that the file holds for a definition.
+#[derive(Clone, Copy)]
+pub struct DefItem<'w, 'a> {
+  schema: &'a Model,
+  tables: &'w Tables,
+  def: DefId,
+  layout: &'w Layout<'w>,
+}
+
+impl<'w, 'a> DefItem<'w, 'a> {
+  /// The definition.
+  pub fn def(&self) -> Def<'a> {
+    self.schema.def(self.def)
+  }
+
+  /// The item's name.
+  pub fn ident(&self) -> &'w Ident {
+    ident(self.layout.item)
+  }
+
+  /// The item as the layout owner left it.
+  pub const fn model(&self) -> &'w ItemModel {
+    self.layout.item
+  }
+
+  /// A struct's fields, in order; none for an enum.
+  pub fn fields(&self) -> impl Iterator<Item = DefField<'w, 'a>> + use<'w, 'a> {
+    let Self {
+      schema,
+      tables,
+      layout,
+      ..
+    } = *self;
+    let fields: &'w [FieldModel] = match layout.item {
+      ItemModel::Struct(item) => item.fields(),
+      ItemModel::Enum(_) => &[],
+    };
+    fields
+      .iter()
+      .zip(&layout.members)
+      .map(move |(model, &member)| DefField {
+        schema,
+        tables,
+        member,
+        model,
+      })
+  }
+
+  /// An enum's variants, in order; none for a struct.
+  pub fn variants(&self) -> impl Iterator<Item = DefVariant<'w, 'a>> + use<'w, 'a> {
+    let Self {
+      schema,
+      tables,
+      layout,
+      ..
+    } = *self;
+    let variants: &'w [VariantModel] = match layout.item {
+      ItemModel::Struct(_) => &[],
+      ItemModel::Enum(item) => item.variants(),
+    };
+    variants
+      .iter()
+      .zip(&layout.members)
+      .map(move |(model, &member)| DefVariant {
+        schema,
+        tables,
+        member,
+        model,
+      })
+  }
+}
+
+/// A field of the struct that the file holds for a definition.
+#[derive(Clone, Copy)]
+pub struct DefField<'w, 'a> {
+  schema: &'a Model,
+  tables: &'w Tables,
+  member: Option<MemberId>,
+  model: &'w FieldModel,
+}
+
+impl<'w, 'a> DefField<'w, 'a> {
+  /// The schema's field; `None` for a field the owner added or renamed, and for the marker of a
+  /// generic struct.
+  pub fn member(&self) -> Option<Member<'a>> {
+    self.member.map(|member| self.schema.member(member))
+  }
+
+  /// The field as the file holds it: its name, its final type, its attributes.
+  pub const fn model(&self) -> &'w FieldModel {
+    self.model
+  }
+
+  /// What the base knows of the type; `None` when the owner changed the type after
+  /// [`Generator::rust_type`](crate::Generator::rust_type) answered it.
+  pub fn rust_type(&self) -> Option<&'w RustType> {
+    rust_type(self.tables, self.member, Some(self.model.ty()))
+  }
+}
+
+/// A variant of the enum that the file holds for a definition.
+#[derive(Clone, Copy)]
+pub struct DefVariant<'w, 'a> {
+  schema: &'a Model,
+  tables: &'w Tables,
+  member: Option<MemberId>,
+  model: &'w VariantModel,
+}
+
+impl<'w, 'a> DefVariant<'w, 'a> {
+  /// The schema's enum value or `@oneOf` field; `None` for a variant the owner added or renamed.
+  pub fn member(&self) -> Option<Member<'a>> {
+    self.member.map(|member| self.schema.member(member))
+  }
+
+  /// The variant as the file holds it.
+  pub const fn model(&self) -> &'w VariantModel {
+    self.model
+  }
+
+  /// What the base knows of the type the variant holds; `None` for a unit variant, and when the
+  /// owner changed the type after [`Generator::rust_type`](crate::Generator::rust_type) answered it.
+  pub fn rust_type(&self) -> Option<&'w RustType> {
+    rust_type(self.tables, self.member, self.model.payload())
+  }
+}
+
+/// What the base records of `member`'s type, when the file holds that very type, `held`.
+fn rust_type<'w>(
+  tables: &'w Tables,
+  member: Option<MemberId>,
+  held: Option<&Type>,
+) -> Option<&'w RustType> {
+  let recorded = tables.field_type(member?)?;
+  (recorded.ty() == held?).then_some(recorded)
+}
+
+/// The name of `item`.
+fn ident(item: &ItemModel) -> &Ident {
+  match item {
+    ItemModel::Struct(item) => item.ident(),
+    ItemModel::Enum(item) => item.ident(),
+  }
+}
+
+/// The item the file holds for each definition that has one, read once off the layout owner's items.
+pub(crate) struct Layouts<'w> {
+  by_def: BTreeMap<DefId, Layout<'w>>,
+}
+
+/// One definition's item, and the member each of its fields or variants came from, in order.
+struct Layout<'w> {
+  item: &'w ItemModel,
+  members: Vec<Option<MemberId>>,
+}
+
+impl<'w> Layouts<'w> {
+  /// Reads `filed`, the items of the layout owner's hooks for each definition, by its id.
+  pub(crate) fn build(tables: &Tables, filed: &'w [Vec<Item>]) -> Self {
+    let mut by_def = BTreeMap::new();
+    for (index, items) in filed.iter().enumerate() {
+      let def = DefId::new(index as u32);
+      let Some(name) = tables.rust_name(def) else {
+        continue;
+      };
+      let Some(item) = items.iter().find_map(|item| match item.body() {
+        ItemBody::Model(item) if ident(item) == name => Some(item),
+        _ => None,
+      }) else {
+        continue;
+      };
+      let member = |kind: PartKind, name: &Ident| {
+        #[cfg(test)]
+        crate::steps::tick();
+        tables.member_named(def, kind, &name.unraw().to_string())
+      };
+      let members = match item {
+        ItemModel::Struct(item) => item
+          .fields()
+          .iter()
+          .map(|field| match field.ident() {
+            FieldIdent::Named(name) => member(PartKind::Field, name),
+            FieldIdent::Index(_) => None,
+          })
+          .collect(),
+        ItemModel::Enum(item) => item
+          .variants()
+          .iter()
+          .map(|variant| member(PartKind::Variant, variant.ident()))
+          .collect(),
+      };
+      by_def.insert(def, Layout { item, members });
+    }
+    Self { by_def }
+  }
+}
+
+/// Which generator gave an item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum By {
+  /// The layout owner, or the base.
+  Owner,
+  /// The plugin at `index` of the run's list.
+  Plugin { index: usize, name: Rc<str> },
+}
+
+impl By {
+  /// The help of a report about an item: whose it is to correct, or, for the layout owner's, `owner`.
+  pub(crate) fn help(&self, owner: &'static str) -> Cow<'static, str> {
+    match self {
+      Self::Owner => Cow::Borrowed(owner),
+      Self::Plugin { name, .. } => Cow::Owned(format!(
+        "the plugin `{name}` returned the item, and it is that plugin's to correct"
+      )),
+    }
+  }
+}
+
+/// What the plugins of a run returned.
+pub(crate) struct Added {
+  /// For each definition, by its id: each plugin's items, in the order of the run's list.
+  pub(crate) by_def: Vec<Vec<(By, Item)>>,
+  /// Those of the whole program, in that order.
+  pub(crate) root: Vec<(By, Item)>,
+}
+
+#[cfg(test)]
+mod tests;

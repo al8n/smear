@@ -989,7 +989,7 @@ fn a_tree_that_others_name_writes_plain_parameters() {
     (waive_query_root(), at(), true),
     (waive_query_root(), Plan::new(&analysis), false),
   ] {
-    let output = run_with(&Base::new(options), plan, &analysis);
+    let output = run_with(&Base::new(options), plan, &[], &analysis);
     let text = output
       .file()
       .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));

@@ -16,6 +16,7 @@ use crate::{
   CodegenOptions, DiagnosticKind,
   names::Names,
   outline::{Outline, package_of},
+  plugin::By,
   print::{self, Emitted, parts::parts},
   spans::{Page, Places},
   walk::Disposition,
@@ -263,6 +264,7 @@ impl Tree {
       item: scope,
       at: package_source(model, model.root_package()),
       def: None,
+      by: By::Owner,
     };
     // The scope marker's name is the options', and no hook's: it is checked as every item's tokens
     // are before they are emitted, so that a name rustc would normalize is refused here.
@@ -403,11 +405,11 @@ fn published(cx: &mut Cx<'_>, emitted: &Emitted, depth: usize) -> String {
          lexer refuses the text under Rust 2024, or reads other tokens from it, so no source \
          spells them",
       )
-      .help(
+      .help(emitted.by.help(
         "a hook returned the item: build its tokens so that their text reads back as them; a \
          joint `/` before `*`, `##`, a mark joint before a token that is no mark, and a literal \
          that holds a bidi control or a carriage return written out, are among what does not",
-      )
+      ))
       .build(),
   );
   String::new()

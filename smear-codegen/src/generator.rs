@@ -91,6 +91,9 @@ pub trait Generator {
   /// A field of an object, or an input field of an input object that is no `@oneOf` one: `None`
   /// drops it.
   ///
+  /// Rename a field with `@rust(name: …)`. A field whose model a hook renames is no longer its
+  /// member's: every plugin reads it as a field the owner added.
+  ///
   /// The lowering reads `new`'s parameters from the tables, so a hook that drops a field owns the
   /// defaults elsewhere that construct this type.
   ///

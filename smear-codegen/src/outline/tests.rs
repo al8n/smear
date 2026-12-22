@@ -58,7 +58,7 @@ fn planned(analysis: &Analysis, skipped: &[&str], left_out: &[&str]) -> Output {
   for path in left_out {
     plan.leave_out(member(model, path));
   }
-  run_with(&Base::new(waive_query_root()), plan, analysis)
+  run_with(&Base::new(waive_query_root()), plan, &[], analysis)
 }
 
 /// `output`'s file, which was written with nothing reported.
@@ -214,7 +214,12 @@ fn a_plan_of_another_analysis_is_refused() {
   // The first analysis has an error of the walk's own, which nothing reads.
   let text = "type T { a_b: Int  aB: Int }\n";
   let (analysis, other) = (one(text), one(text));
-  let output = run_with(&Base::new(waive_query_root()), Plan::new(&other), &analysis);
+  let output = run_with(
+    &Base::new(waive_query_root()),
+    Plan::new(&other),
+    &[],
+    &analysis,
+  );
   assert!(output.file().is_none());
   let model = analysis.model();
   let reported = reports(&output);
@@ -241,7 +246,12 @@ fn an_empty_run_changes_nothing() {
     }
     let text = std::fs::read_to_string(&path).expect("a schema");
     let analysis = analyze_with_base(&[("schema.graphqlx", &text)], &options);
-    let planned = run_with(&Base::new(options.clone()), Plan::new(&analysis), &analysis);
+    let planned = run_with(
+      &Base::new(options.clone()),
+      Plan::new(&analysis),
+      &[],
+      &analysis,
+    );
     assert_eq!(planned, generate(&analysis, &options), "{}", path.display());
     read += 1;
   }

@@ -1,0 +1,723 @@
+use std::sync::Mutex;
+
+use quote::{ToTokens, format_ident, quote};
+use smear_compiler::graphqlx::{
+  Analysis, Def, DefId, DefKind, Diagnostic, Member, Model, Namespace,
+};
+use syn::parse_quote;
+use tokora::diagnostic::{Code, Diagnose, Severity};
+use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, StructModel, StructShape};
+
+use super::{Plugin, PluginCx};
+use crate::{
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Item, Items, Output, Plan, Position, RustType,
+  Shape,
+  test_support::{analyze_all, run_with, stating},
+};
+
+type ItemsHook = fn(&mut GenCx<'_, '_>, Def<'_>, Items) -> Items;
+type FieldHook = fn(&mut GenCx<'_, '_>, Member<'_>, FieldModel) -> Option<FieldModel>;
+
+/// A layout owner that is the base but for the hooks it is given.
+#[derive(Clone)]
+struct Owner {
+  options: CodegenOptions,
+  object: ItemsHook,
+  extra: fn(Def<'_>) -> Items,
+  field: FieldHook,
+  rust_type: fn(&mut GenCx<'_, '_>, Option<RustType>) -> Option<RustType>,
+  singular: fn(&mut GenCx<'_, '_>, Member<'_>),
+  program: fn(&Model) -> Items,
+}
+
+impl Owner {
+  fn new() -> Self {
+    Self {
+      options: stating(&[]),
+      object: |_, _, items| items,
+      extra: |_| Items::new(),
+      field: |_, _, field| Some(field),
+      rust_type: |_, ty| ty,
+      singular: |_, _| {},
+      program: |_| Items::new(),
+    }
+  }
+}
+
+impl Generator for Owner {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.options
+  }
+
+  fn object(&self, cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    let items = cx.default_object(self, def);
+    (self.object)(cx, def, items)
+  }
+
+  fn field(&self, cx: &mut GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Option<FieldModel> {
+    let model = cx.default_field(self, owner, field)?;
+    (self.field)(cx, field, model)
+  }
+
+  fn rust_type(&self, cx: &mut GenCx<'_, '_>, at: Position<'_>) -> Option<RustType> {
+    let ty = cx.default_rust_type(self, at);
+    (self.rust_type)(cx, ty)
+  }
+
+  fn singular(&self, cx: &mut GenCx<'_, '_>, field: Member<'_>) -> Option<syn::Ident> {
+    (self.singular)(cx, field);
+    cx.default_singular(self, field)
+  }
+
+  fn extra_items(&self, _cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    (self.extra)(def)
+  }
+
+  fn program(&self, _cx: &mut GenCx<'_, '_>, model: &Model) -> Items {
+    (self.program)(model)
+  }
+}
+
+/// A plugin that does what its functions do, and keeps the lines `read` answers.
+struct Reader {
+  name: &'static str,
+  items: fn(&mut PluginCx<'_, '_>, Def<'_>) -> Items,
+  root_items: fn(&mut PluginCx<'_, '_>) -> Items,
+  read: fn(&PluginCx<'_, '_>, Def<'_>) -> Vec<String>,
+  seen: Mutex<Vec<String>>,
+}
+
+impl Reader {
+  fn new(name: &'static str) -> Self {
+    Self {
+      name,
+      items: |_, _| Items::new(),
+      root_items: |_| Items::new(),
+      read: |_, def| vec![def.name().to_owned()],
+      seen: Mutex::new(Vec::new()),
+    }
+  }
+
+  fn seen(&self) -> Vec<String> {
+    self.seen.lock().expect("no hook panicked").clone()
+  }
+}
+
+impl Plugin for Reader {
+  fn name(&self) -> &str {
+    self.name
+  }
+
+  fn items(&self, cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+    let read = (self.read)(cx, def);
+    self.seen.lock().expect("no hook panicked").extend(read);
+    (self.items)(cx, def)
+  }
+
+  fn root_items(&self, cx: &mut PluginCx<'_, '_>) -> Items {
+    (self.root_items)(cx)
+  }
+}
+
+fn one(text: &str) -> Analysis {
+  analyze_all(&[("app", text)])
+}
+
+fn run(owner: &Owner, plugins: &[&dyn Plugin], analysis: &Analysis) -> Output {
+  run_with(owner, Plan::new(analysis), plugins, analysis)
+}
+
+/// `pub struct <def><suffix>;` for `def`.
+fn unit(def: Def<'_>, suffix: &str) -> Items {
+  let name = format_ident!("{}{suffix}", def.name());
+  Items::new().with(Item::syn(def.location(), parse_quote!(pub struct #name;)))
+}
+
+/// The items of the root module that are structs, by name, or those of the module `app`.
+fn structs(output: &Output, app: bool) -> Vec<String> {
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+  let mut items = syn::parse_file(file).expect("the file parses").items;
+  if app {
+    items = items
+      .into_iter()
+      .find_map(|item| match item {
+        syn::Item::Mod(module) if module.ident == "app" => module.content,
+        _ => None,
+      })
+      .expect("`pub mod app`")
+      .1;
+  }
+  items
+    .into_iter()
+    .filter_map(|item| match item {
+      syn::Item::Struct(item) => Some(item.ident.to_string()),
+      _ => None,
+    })
+    .collect()
+}
+
+fn def(model: &Model, name: &str) -> DefId {
+  model
+    .lookup(Namespace::Type, format!("^::app::{name}"))
+    .unwrap_or_else(|| panic!("no type `{name}`"))
+}
+
+/// An error under a code of the plugin's or the owner's own.
+fn failure(def: Def<'_>) -> Diagnostic {
+  Diagnostic::builder(Code::new("test::refused"), def.location())
+    .severity(Severity::Error)
+    .message("refused")
+    .build()
+}
+
+/// Each field of `def`'s item: its name, its member's name, its type, and whether the base knows it.
+fn fields(cx: &PluginCx<'_, '_>, def: Def<'_>) -> Vec<String> {
+  let Some(item) = cx.item(def.id()) else {
+    return vec![format!("{}: no item", def.name())];
+  };
+  assert_eq!(item.def().id(), def.id());
+  item
+    .fields()
+    .map(|field| {
+      let name = match field.model().ident() {
+        FieldIdent::Named(name) => name.to_string(),
+        FieldIdent::Index(index) => index.to_string(),
+      };
+      let member = field.member().map_or("-", |member| member.name());
+      let ty = field.model().ty().to_token_stream().to_string();
+      let known = field.rust_type().is_some();
+      format!("{name} {member} {} {known}", ty.replace(' ', ""))
+    })
+    .collect()
+}
+
+#[test]
+fn items_follow_the_owners_in_the_definitions_module() {
+  let owner = Owner {
+    extra: |def| {
+      if def.kind() == DefKind::Object {
+        unit(def, "Extra")
+      } else {
+        Items::new()
+      }
+    },
+    ..Owner::new()
+  };
+  let plugin = Reader {
+    items: |_, def| {
+      if def.kind() == DefKind::Object {
+        unit(def, "Columns")
+      } else {
+        Items::new()
+      }
+    },
+    ..Reader::new("columns")
+  };
+  let analysis = one("type A { n: Int }\ntype B { n: Int }\n");
+  assert_eq!(
+    structs(&run(&owner, &[&plugin], &analysis), true),
+    ["A", "AExtra", "AColumns", "B", "BExtra", "BColumns"]
+  );
+}
+
+#[test]
+fn the_roots_items_stand_in_one_order() {
+  let owner = Owner {
+    options: stating(&[("ops", "::ops_items")]),
+    program: |model| {
+      let at = model.def(def(model, "A")).location();
+      Items::new().with(Item::syn(
+        at,
+        parse_quote!(
+          pub struct Program;
+        ),
+      ))
+    },
+    ..Owner::new()
+  };
+  fn root(cx: &PluginCx<'_, '_>, name: &str) -> Items {
+    let model = cx.model();
+    let name = format_ident!("{name}");
+    let at = model.def(def(model, "A")).location();
+    Items::new().with(Item::syn(at, parse_quote!(pub struct #name;)))
+  }
+  let first = Reader {
+    items: |_, def| {
+      if def.name() == "In" {
+        unit(def, "First")
+      } else {
+        Items::new()
+      }
+    },
+    root_items: |cx| root(cx, "RootFirst"),
+    ..Reader::new("first")
+  };
+  let second = Reader {
+    items: |_, def| {
+      if def.name() == "In" {
+        unit(def, "Second")
+      } else {
+        Items::new()
+      }
+    },
+    root_items: |cx| root(cx, "RootSecond"),
+    ..Reader::new("second")
+  };
+  let analysis = analyze_all(&[
+    ("app", "type A { n: Int }\n"),
+    ("ops", "input In { n: Int }\n"),
+  ]);
+  assert_eq!(
+    structs(&run(&owner, &[&first, &second], &analysis), false),
+    ["Program", "InFirst", "InSecond", "RootFirst", "RootSecond"]
+  );
+}
+
+#[test]
+fn a_plugin_reads_the_type_the_file_holds() {
+  let analysis = one("type A { n: Int! }\n");
+  let by_type = Owner {
+    rust_type: |_, _| Some(RustType::new(parse_quote!(i64), Shape::Plain)),
+    ..Owner::new()
+  };
+  let by_field = Owner {
+    field: |_, _, field| Some(field.with_ty(parse_quote!(i64))),
+    ..Owner::new()
+  };
+  for (owner, expected) in [(by_type, "n n i64 true"), (by_field, "n n i64 false")] {
+    let plugin = Reader {
+      read: |cx, def| {
+        if def.name() == "A" {
+          fields(cx, def)
+        } else {
+          Vec::new()
+        }
+      },
+      ..Reader::new("columns")
+    };
+    assert!(run(&owner, &[&plugin], &analysis).file().is_some());
+    assert_eq!(plugin.seen(), [expected]);
+  }
+}
+
+#[test]
+fn a_plugin_reads_a_definition_declared_later() {
+  let plugin = Reader {
+    read: |cx, def| {
+      if def.name() != "A" {
+        return Vec::new();
+      }
+      let model = cx.model();
+      fields(cx, model.def(self::def(model, "B")))
+    },
+    ..Reader::new("columns")
+  };
+  let analysis = one("type A { b: B }\ntype B { n: Int! }\n");
+  assert!(run(&Owner::new(), &[&plugin], &analysis).file().is_some());
+  assert_eq!(plugin.seen(), ["n n ::core::primitive::i32 true"]);
+}
+
+#[test]
+fn a_field_the_owner_added_has_no_member() {
+  let owner = Owner {
+    object: |_, _, mut items| {
+      for item in items.iter_mut() {
+        if let crate::ItemBody::Model(ItemModel::Struct(model)) = item.body_mut() {
+          let extra = FieldModel::new(FieldIdent::Named(format_ident!("extra")), parse_quote!(u8));
+          model.push_field(extra);
+        }
+      }
+      items
+    },
+    field: |_, member, field| {
+      if member.name() == "old" {
+        return Some(field.with_ident(FieldIdent::Named(format_ident!("new_name"))));
+      }
+      Some(field)
+    },
+    ..Owner::new()
+  };
+  let plugin = Reader {
+    read: |cx, def| {
+      if def.name() == "P" {
+        fields(cx, def)
+      } else {
+        Vec::new()
+      }
+    },
+    ..Reader::new("columns")
+  };
+  let analysis = one(
+    "use ^::codegen::rust\n\
+     type P<T> { v: T  old: Int!  bio: Int! @rust(name: \"about\") }\n",
+  );
+  let output = run(&owner, &[&plugin], &analysis);
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+  assert_eq!(
+    plugin.seen(),
+    [
+      "v v T true",
+      "new_name - ::core::primitive::i32 false",
+      "about bio ::core::primitive::i32 true",
+      "__phantom - ::core::marker::PhantomData<fn()->(T,)> false",
+      "extra - u8 false",
+    ]
+  );
+}
+
+#[test]
+fn a_variant_has_its_member_and_its_type() {
+  let plugin = Reader {
+    read: |cx, def| {
+      let Some(item) = cx.item(def.id()) else {
+        return Vec::new();
+      };
+      assert_eq!(item.fields().count(), 0);
+      item
+        .variants()
+        .map(|variant| {
+          let member = variant.member().map_or("-", |member| member.name());
+          let ty = variant.rust_type().map_or(String::from("-"), |ty| {
+            ty.ty().to_token_stream().to_string().replace(' ', "")
+          });
+          format!("{} {member} {ty}", variant.model().ident())
+        })
+        .collect()
+    },
+    ..Reader::new("columns")
+  };
+  let analysis = one("enum E { ONE TWO }\ninput Pick @oneOf { a: Int  b: Boolean }\n");
+  let output = run(&Owner::new(), &[&plugin], &analysis);
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+  assert_eq!(
+    plugin.seen(),
+    [
+      "One ONE -",
+      "Two TWO -",
+      "A a ::core::primitive::i32",
+      "B b ::core::primitive::bool"
+    ]
+  );
+}
+
+#[test]
+fn what_the_owner_dropped_has_no_item() {
+  let analysis = one("type A { n: Int }\ntype B { n: Int }\n");
+  let drops: [ItemsHook; 3] = [
+    |_, def, items| {
+      if def.name() == "B" {
+        Items::new()
+      } else {
+        items
+      }
+    },
+    |_, def, items| {
+      if def.name() == "B" {
+        unit(def, "")
+      } else {
+        items
+      }
+    },
+    |_, def, items| {
+      if def.name() != "B" {
+        return items;
+      }
+      let model = StructModel::new(format_ident!("Other"), StructShape::Named);
+      Items::new().with(Item::model(def.location(), ItemModel::Struct(model)))
+    },
+  ];
+  for object in drops {
+    let owner = Owner {
+      object,
+      ..Owner::new()
+    };
+    let plugin = Reader {
+      read: |cx, def| {
+        if def.name() == "B" {
+          fields(cx, def)
+        } else {
+          Vec::new()
+        }
+      },
+      ..Reader::new("columns")
+    };
+    let output = run(&owner, &[&plugin], &analysis);
+    assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+    assert_eq!(plugin.seen(), ["B: no item"]);
+  }
+}
+
+#[test]
+fn it_is_offered_every_definition() {
+  let analysis = analyze_all(&[
+    (
+      "app",
+      "directive @tag on OBJECT\n\
+       type Kept { n: Int }\n\
+       type Skipped { n: Int }\n\
+       scalar Stamp @extern(lang: \"rust\", type: \"::t::Stamp\")\n",
+    ),
+    ("ops", "input In { n: Int }\n"),
+  ]);
+  let owner = Owner {
+    options: stating(&[("ops", "::ops_items")]),
+    ..Owner::new()
+  };
+  let plugin = Reader {
+    read: |cx, def| {
+      let place = cx.place(def.id());
+      vec![format!(
+        "{} {place:?} {}",
+        def.name(),
+        cx.module().is_some()
+      )]
+    },
+    ..Reader::new("columns")
+  };
+  let model = analysis.model();
+  let mut plan = Plan::new(&analysis);
+  plan.skip(def(model, "Skipped"));
+  let output = run_with(&owner, plan, &[&plugin], &analysis);
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+
+  // In id order: the root, then the dependencies by name, the base's own first.
+  let seen = plugin.seen();
+  let (app, others) = seen.split_at(4);
+  assert_eq!(
+    app,
+    [
+      "tag Nowhere true",
+      "Kept Here true",
+      "Skipped Nowhere true",
+      "Stamp Nowhere true"
+    ]
+  );
+  let (base, ops) = others.split_at(3);
+  let mut base = base.to_vec();
+  base.sort_unstable();
+  assert_eq!(
+    base,
+    [
+      "DefaultLiteral Nowhere true",
+      "default Nowhere true",
+      "rust Nowhere true"
+    ]
+  );
+  assert_eq!(ops, ["In OtherCrate false"]);
+}
+
+#[test]
+fn the_order_of_plugins_moves_their_items_alone() {
+  let first = Reader {
+    items: |_, def| match def.kind() {
+      DefKind::Object => unit(def, "First"),
+      _ => Items::new(),
+    },
+    ..Reader::new("first")
+  };
+  let second = Reader {
+    items: |_, def| match def.kind() {
+      DefKind::Object => unit(def, "Second"),
+      _ => Items::new(),
+    },
+    ..Reader::new("second")
+  };
+  let analysis = one("type A { n: Int }\n");
+  let file = |plugins: &[&dyn Plugin]| {
+    let output = run(&Owner::new(), plugins, &analysis);
+    output.file().expect("a file").to_owned()
+  };
+  let forward = file(&[&first, &second]);
+  assert_eq!(file(&[&first, &second]), forward);
+  let back = file(&[&second, &first]);
+  assert_ne!(back, forward);
+  let swapped = back
+    .replace("AFirst", "AThird")
+    .replace("ASecond", "AFirst")
+    .replace("AThird", "ASecond");
+  assert_eq!(swapped, forward);
+}
+
+#[test]
+fn no_plugin_runs_after_a_hooks_error() {
+  let analysis = one("type A { n: Int  tags: [Int!]! }\n");
+  let owners = [
+    Owner {
+      object: |cx, def, items| {
+        cx.report(failure(def));
+        items
+      },
+      ..Owner::new()
+    },
+    Owner {
+      rust_type: |cx, ty| {
+        let def = cx.model().def(def(cx.model(), "A"));
+        cx.report(failure(def));
+        ty
+      },
+      ..Owner::new()
+    },
+    Owner {
+      singular: |cx, field| {
+        let def = cx.model().def(field.owner());
+        cx.report(failure(def));
+      },
+      ..Owner::new()
+    },
+    Owner {
+      rust_type: |_, _| None,
+      ..Owner::new()
+    },
+  ];
+  for (index, owner) in owners.iter().enumerate() {
+    let plugin = Reader::new("columns");
+    let output = run(owner, &[&plugin], &analysis);
+    assert!(output.file().is_none(), "{index}");
+    assert!(plugin.seen().is_empty(), "{index}: {:?}", plugin.seen());
+  }
+}
+
+#[test]
+fn a_stages_own_error_does_not_stop_the_plugins() {
+  for text in [
+    "use ^::codegen::rust\nscalar S @rust(name: \"T\")\n",
+    "use ^::codegen::rust\ntype A { n: Int @rust(item: \"one\") }\n",
+  ] {
+    let plugin = Reader::new("columns");
+    let output = run(&Owner::new(), &[&plugin], &one(text));
+    assert!(output.file().is_none(), "{text}");
+    let codes: Vec<Code> = output.diagnostics().iter().map(Diagnose::code).collect();
+    assert_eq!(codes, [DiagnosticKind::RustMisuse.code()], "{text}");
+    assert!(!plugin.seen().is_empty(), "{text}");
+  }
+}
+
+#[test]
+fn one_plugins_error_does_not_stop_the_next() {
+  let failing = |name| Reader {
+    items: |cx, def| {
+      if def.name() == "A" {
+        cx.report(failure(def));
+      }
+      Items::new()
+    },
+    ..Reader::new(name)
+  };
+  let (first, second) = (failing("first"), failing("second"));
+  let output = run(
+    &Owner::new(),
+    &[&first, &second],
+    &one("type A { n: Int }\n"),
+  );
+  assert!(output.file().is_none());
+  assert_eq!(first.seen(), second.seen());
+  assert_eq!(output.diagnostics().error_count(), 2);
+}
+
+#[test]
+fn a_refused_item_names_its_plugin() {
+  // A model vitrina refuses, tokens that do not parse, and tokens no text spells.
+  let refused: [fn(Def<'_>) -> Items; 3] = [
+    |def| {
+      let reserved = FieldIdent::Named(format_ident!("__vitrina_x"));
+      let model = StructModel::new(format_ident!("Held"), StructShape::Named)
+        .with_field(FieldModel::new(reserved, parse_quote!(u8)));
+      Items::new().with(Item::model(def.location(), ItemModel::Struct(model)))
+    },
+    |def| {
+      let item = syn::Item::Verbatim(quote!(this is not an item));
+      Items::new().with(Item::syn(def.location(), item))
+    },
+    |def| {
+      let doc: proc_macro2::Literal = format!("r\"safe{}unsafe\"", '\u{202e}')
+        .parse()
+        .expect("a literal");
+      let item = parse_quote!(
+        #[doc = #doc]
+        pub struct D;
+      );
+      Items::new().with(Item::syn(def.location(), item))
+    },
+  ];
+  let analysis = one("type A { n: Int }\n");
+  let at = analysis.model().def(def(analysis.model(), "A")).location();
+  let help = |output: &Output| {
+    let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+      panic!("not one report: {:#?}", output.diagnostics());
+    };
+    assert_eq!(report.code(), DiagnosticKind::ModelError.code());
+    assert_eq!(report.primary(), at);
+    report.help().expect("a help").to_owned()
+  };
+  for (index, returned) in refused.into_iter().enumerate() {
+    struct Returns(fn(Def<'_>) -> Items);
+    impl Plugin for Returns {
+      fn name(&self) -> &str {
+        "columns"
+      }
+      fn items(&self, _cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+        if def.name() == "A" {
+          (self.0)(def)
+        } else {
+          Items::new()
+        }
+      }
+    }
+    let by_plugin = help(&run(&Owner::new(), &[&Returns(returned)], &analysis));
+    assert!(
+      by_plugin.contains("the plugin `columns` returned the item"),
+      "{index}: {by_plugin}"
+    );
+    // The owner's own keeps its help. Each other definition is the base's or a built-in.
+    let owner = Owner {
+      extra: returned,
+      ..Owner::new()
+    };
+    let output = run(&owner, &[], &analysis);
+    let helps: Vec<_> = output
+      .diagnostics()
+      .iter()
+      .filter(|report| report.primary() == at)
+      .filter_map(Diagnose::help)
+      .collect();
+    assert_eq!(helps.len(), 1, "{index}: {:#?}", output.diagnostics());
+    assert!(helps[0].contains("a hook returned the item"), "{index}");
+  }
+}
+
+/// The owner of a tree, and a plugin of another's.
+struct Both(CodegenOptions);
+
+impl Generator for Both {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+}
+
+impl Plugin for Both {
+  fn name(&self) -> &str {
+    "both"
+  }
+
+  fn items(&self, _cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+    if def.name() == "A" {
+      unit(def, "Both")
+    } else {
+      Items::new()
+    }
+  }
+}
+
+#[test]
+fn one_value_is_the_owner_and_a_plugin() {
+  let both = Both(stating(&[]));
+  let analysis = one("type A { n: Int }\n");
+  let output = run_with(&both, Plan::new(&analysis), &[&both], &analysis);
+  assert_eq!(structs(&output, true), ["A", "ABoth"]);
+}

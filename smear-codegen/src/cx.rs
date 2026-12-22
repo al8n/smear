@@ -28,6 +28,10 @@ pub(crate) struct Reports {
   pub(crate) unresolved: RefCell<UnresolvedSet>,
   /// The first thing an emitted definition needs that is missing: where, and what.
   lost: Cell<Option<(Location, &'static str)>>,
+  /// Whether a hook of the layout owner is running.
+  in_hook: Cell<bool>,
+  /// Whether one reported an error.
+  hook_failed: Cell<bool>,
 }
 
 impl Reports {
@@ -41,6 +45,12 @@ impl Reports {
   /// The first thing recorded as missing: where, and what.
   pub(crate) fn lost(&self) -> Option<(Location, &'static str)> {
     self.lost.get()
+  }
+
+  /// Whether each definition this run writes has all it needs, and no hook of the layout owner
+  /// reported an error. An error of a stage that loses nothing is not one.
+  pub(crate) fn sound(&self) -> bool {
+    !self.hook_failed.get() && self.lost.get().is_none()
   }
 }
 
@@ -77,6 +87,15 @@ impl<'w, 'a> GenCx<'w, 'a> {
       module,
       reports,
     }
+  }
+
+  /// What `hook`, one of the layout owner's, answers: an error it reports is a hook's. A hook that
+  /// calls another through the generator is still the one that runs.
+  pub(crate) fn in_hook<R>(&mut self, hook: impl FnOnce(&mut Self) -> R) -> R {
+    let outer = self.reports.in_hook.replace(true);
+    let answer = hook(self);
+    self.reports.in_hook.set(outer);
+    answer
   }
 
   /// Crate-private access to the tables built by `Driver::begin`.
@@ -156,6 +175,8 @@ impl<'w, 'a> GenCx<'w, 'a> {
     if diagnostic.severity() == Severity::Warning {
       let warnings = &self.reports.warnings;
       warnings.set(warnings.get().saturating_add(1));
+    } else if diagnostic.severity() == Severity::Error && self.reports.in_hook.get() {
+      self.reports.hook_failed.set(true);
     }
     self.cx.report(diagnostic);
   }
@@ -187,11 +208,7 @@ impl<'w, 'a> GenCx<'w, 'a> {
   /// The members that `def`'s item has: those the run's plan does not leave out, in order. For an
   /// item elsewhere, those of its package's schema; none where it has no item.
   pub fn members(&self, def: DefId) -> &[MemberId] {
-    let outline = self.tables.outline();
-    match outline.place(def) {
-      Place::Nowhere => &[],
-      Place::Here | Place::OtherCrate => outline.members(def),
-    }
+    self.tables.outline().item_members(def)
   }
 
   /// Where `def`'s item is.

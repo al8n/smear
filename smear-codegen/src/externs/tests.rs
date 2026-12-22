@@ -440,7 +440,7 @@ fn a_member_past_the_ceiling_in_a_stated_root_is_refused_left_out_or_not() {
   plan.leave_out(field(analysis.model(), "^::app::Filter", "v"));
   for plan in [Plan::new(&analysis), plan] {
     refused(
-      &run_with(&base, plan, &analysis),
+      &run_with(&base, plan, &[], &analysis),
       DiagnosticKind::Unsupported,
       "more than 1024 Rust types",
     );

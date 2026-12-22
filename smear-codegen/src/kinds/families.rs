@@ -332,7 +332,7 @@ impl Claims {
         continue;
       };
       let singular = if admits_item {
-        generator.singular(cx, member)
+        cx.in_hook(|cx| generator.singular(cx, member))
       } else {
         None
       };

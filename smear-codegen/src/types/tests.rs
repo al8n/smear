@@ -665,7 +665,7 @@ fn run_holding(text: &str, held: Vec<(&str, HeldType)>) -> (Analysis, Output) {
   for (name, ty) in held {
     plan.hold_as(def_id(analysis.model(), name), ty);
   }
-  let output = run_with(&Base::new(waive_query_root()), plan, &analysis);
+  let output = run_with(&Base::new(waive_query_root()), plan, &[], &analysis);
   (analysis, output)
 }
 
