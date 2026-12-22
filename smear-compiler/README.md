@@ -129,7 +129,7 @@ and checks a GraphQLx program against smear's own rules and the rules GraphQLx s
 | Tiers | Marks what only compile-time metadata reaches, and gives every definition and every type the tier it requires | none |
 | smear's rules | 34 rules, each a visitor over the model: smear's own on GraphQLx, and the type-system rules GraphQLx shares with GraphQL | `smear::graphqlx`: 16; `smear::schema`: 38 |
 
-`graphqlx::DiagnosticKind::ALL` lists the 53 codes of the analyzer's own family, and
+`graphqlx::DiagnosticKind::ALL` lists the 54 codes of the analyzer's own family, and
 `graphqlx::schema::ALL` the 67 of GraphQL's it shares; the module's documentation names each
 phase's codes and each rule's.
 

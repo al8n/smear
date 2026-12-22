@@ -1362,10 +1362,6 @@ input I {
       ]
     );
   }
-
-  // TODO(Z5, 2N11): once unions enter input positions in Z5, verify that `"a"` against
-  // `union U = char | id` chooses `id` both with `Options::char_from_string` off and on (never
-  // adds `char` to a union's string-coercible members).
 }
 
 /// Gate S14: a GraphQL document declaring `scalar char` keeps its `is_ok()` verdict, gains one

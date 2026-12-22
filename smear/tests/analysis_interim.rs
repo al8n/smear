@@ -1,6 +1,5 @@
-//! A union's own default, and a value of a union, before the analyzer gives each its meaning: each
-//! is an item of a kind it does not know, said once for a file and at the form. Lowering says it of a
-//! default, of which it lowers nothing, and coercion of a value, which is one unresolved row.
+//! A union's own default, before the analyzer gives it its meaning: it is an item of a kind it does
+//! not know, said once for a file and at the form, and lowering lowers nothing of it.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
@@ -37,16 +36,6 @@ fn schema_file(analysis: &Analysis) -> SourceId {
     .expect("the root package's file")
 }
 
-/// Where `literal`, written right after the first `before`, is in `text`, the file `source`.
-fn after(source: SourceId, text: &str, before: &str, literal: &str) -> Location {
-  let written = format!("{before}{literal}");
-  let start = text
-    .find(written.as_str())
-    .unwrap_or_else(|| panic!("`{written}` is not written"))
-    + before.len();
-  Location::new(source.get(), SimpleSpan::new(start, start + literal.len()))
-}
-
 /// Each diagnostic's code and primary location, in the list's order, but for the missing query
 /// root.
 fn found(analysis: &Analysis) -> Vec<(&'static str, Location)> {
@@ -73,19 +62,6 @@ fn a_unions_default_is_an_unknown_item_and_nothing_more() {
     )]
   );
   assert!(!analysis.is_ok(), "a reported default is an error");
-}
-
-/// A union's value has no meaning yet whatever is written for one, `null` among them: one
-/// `unknown-item` at the value, once a file.
-#[test]
-fn a_unions_value_is_an_unknown_item() {
-  for value in ["A", "null", "A { a: 1 }", "A({ a: 1 })"] {
-    let text = format!("type A {{ a: Int }}\nunion U = A\ntype T {{ u: U = {value}  v: U = 1 }}\n");
-    let analysis = analyze_text(&text);
-    let schema = schema_file(&analysis);
-    let place = after(schema, &text, "u: U = ", value);
-    assert_eq!(found(&analysis), [(UNKNOWN_ITEM, place)], "{text}");
-  }
 }
 
 /// The two parser layers lower a typed form and a default alike: the same codes at the same places.

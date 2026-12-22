@@ -152,8 +152,10 @@ pub enum ValueKind<'a> {
   ///
   /// A OneOf input object's fields left out are filled in no position.
   Object(&'a [ObjectEntry]),
-  /// A value of an interface, in an output field's default or an interface's own: the object type
-  /// it is of, and a value of that, or nothing for the type's own default.
+  /// A value of a union, of one of its members, and, in an output field's default or a definition's
+  /// own, a value of an interface: the type it is of, and a value of that, or nothing for the
+  /// type's own default, which only such a default writes. A value of a union among a union's
+  /// members is a `Variant` in a `Variant`.
   Variant(VariantValue),
   /// A value kept as written: of a custom scalar that is no collection, but `null`, and, under the
   /// switch

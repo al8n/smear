@@ -1847,8 +1847,8 @@ pub(crate) struct AliasUse {
   pub(crate) written: u32,
 }
 
-/// An instantiation that a bare path makes where it stands for an interface's value: written there,
-/// though no occurrence of the table is.
+/// An instantiation that a bare path makes where it stands for an interface's value or a union's:
+/// written there, though no occurrence of the table is.
 #[derive(Clone, Copy)]
 pub(crate) struct PathType {
   /// Where the path that makes it first is written.
@@ -1862,7 +1862,7 @@ pub(crate) struct PathType {
   pub(crate) written: u32,
 }
 
-/// A bare path that stands for an interface's value, and makes an instantiation.
+/// A bare path that stands for an interface's value or a union's, and makes an instantiation.
 #[derive(Clone, Copy)]
 pub(crate) struct PathUse {
   /// Where it is written.

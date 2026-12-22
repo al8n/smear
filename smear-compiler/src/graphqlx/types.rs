@@ -236,8 +236,8 @@ pub(crate) struct Types {
   /// What the occurrences of type aliases make: listed by coercion, taken by the implementation
   /// check.
   pub(crate) expansions: Expansions,
-  /// The instantiations that bare paths make where they stand for an interface's value: written
-  /// there, though no occurrence of the table is.
+  /// The instantiations that bare paths make where they stand for an interface's value or a union's:
+  /// written there, though no occurrence of the table is.
   pub(crate) path_types: Vec<PathType>,
   /// Those paths.
   pub(crate) path_uses: Vec<PathUse>,

@@ -218,6 +218,13 @@ pub enum DiagnosticKind {
   /// it without one. The help names what leads back, or the growing definition whose instantiation
   /// is not read. The literal keeps what it writes.
   MissingDefault,
+  /// A value of a union that is a value of more than one of its members: it fits more than one
+  /// exactly, or, where it fits none so, more than one by coercion; or it is a name that both a
+  /// member and a value of a member enum have, where the member's own default may stand. Neither a
+  /// number's range nor an object's fields choose a member. Reported at the value, with how to
+  /// write each in the help; what an instantiation's type arguments make one is reported at the
+  /// instantiation, with the code of the site the value is written at.
+  AmbiguousUnionValue,
 
   // -- smear's rules -----------------------------------------------------------------------------
   /// A package other than the root package writes a `schema` definition or a schema extension. A
@@ -420,6 +427,7 @@ impl DiagnosticKind {
     Self::ShiftOutOfRange,
     Self::InvalidOperand,
     Self::MissingDefault,
+    Self::AmbiguousUnionValue,
     Self::SchemaOutsideRoot,
     Self::OrphanExtension,
     Self::GenericEnum,
@@ -479,6 +487,7 @@ impl DiagnosticKind {
       Self::ShiftOutOfRange => Code::new("smear::graphqlx::shift-out-of-range"),
       Self::InvalidOperand => Code::new("smear::graphqlx::invalid-operand"),
       Self::MissingDefault => Code::new("smear::graphqlx::missing-default"),
+      Self::AmbiguousUnionValue => Code::new("smear::graphqlx::ambiguous-union-value"),
       Self::SchemaOutsideRoot => Code::new("smear::graphqlx::schema-outside-root"),
       Self::OrphanExtension => Code::new("smear::graphqlx::orphan-extension"),
       Self::GenericEnum => Code::new("smear::graphqlx::generic-enum"),
@@ -538,6 +547,7 @@ impl DiagnosticKind {
       Self::ShiftOutOfRange => "shift amount out of range",
       Self::InvalidOperand => "invalid operand",
       Self::MissingDefault => "missing default",
+      Self::AmbiguousUnionValue => "ambiguous union value",
       Self::SchemaOutsideRoot => "schema outside the root package",
       Self::OrphanExtension => "orphan extension",
       Self::GenericEnum => "generic enum",
@@ -597,6 +607,7 @@ impl DiagnosticKind {
       | Self::ShiftOutOfRange
       | Self::InvalidOperand
       | Self::MissingDefault
+      | Self::AmbiguousUnionValue
       | Self::SchemaOutsideRoot
       | Self::OrphanExtension
       | Self::GenericEnum

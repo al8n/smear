@@ -2,8 +2,8 @@
 //! an object literal of an object type and the fields it may leave out, `missing-default` with why
 //! it is said, `Ty::has_default` for every kind of type and for the cycles of them, generic
 //! definitions at each instantiation, a definition's own default, a type written before a value, an
-//! interface's value and what a union's is until it has a meaning, and what none of it may turn on:
-//! the order of a program, or a budget.
+//! interface's value and a union's, and what none of it may turn on: the order of a program, or a
+//! budget.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use std::{collections::BTreeMap, fmt::Write as _};
@@ -29,7 +29,6 @@ const INVALID_ARGUMENT: &str = "smear::schema::invalid-directive-argument-value"
 const UNDEFINED_TYPE: &str = "smear::schema::undefined-type";
 
 const MISSING_DEFAULT: &str = DiagnosticKind::MissingDefault.code().as_str();
-const UNKNOWN_ITEM: &str = DiagnosticKind::UnknownItem.code().as_str();
 const WIDTH_OVERFLOW: &str = DiagnosticKind::WidthOverflow.code().as_str();
 const INVALID_OPERAND: &str = DiagnosticKind::InvalidOperand.code().as_str();
 const ARITHMETIC_OVERFLOW: &str = DiagnosticKind::ArithmeticOverflow.code().as_str();
@@ -1074,11 +1073,11 @@ fn growing_generic_derived_instantiation_has_no_default_and_explains_why() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// What no meaning is given yet
+// A union's value
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn union_field_defaults_are_interim_unknown_item() {
+fn a_unions_field_default_is_one_of_a_member() {
   for text in [
     "type A { x: i32! }\nunion U = A\ntype Query { u: U = A }\n",
     "type A { x: i32! }\nunion U = A\ntype Query { u: U = null }\n",
@@ -1086,8 +1085,7 @@ fn union_field_defaults_are_interim_unknown_item() {
     "type A { x: i32! }\nunion U = A\ntype Box<T = A> { v: T = {} }\ntype Query { b: Box<U> }\n",
   ] {
     let analysis = analyze_text(text);
-    assert_eq!(codes(&analysis), [UNKNOWN_ITEM], "{text}");
-    assert!(!analysis.is_ok(), "{text}");
+    assert!(analysis.is_ok(), "{text}\n{:?}", analysis.diagnostics());
   }
 
   // An empty list of unions and a null list of unions are accepted.
@@ -1102,7 +1100,7 @@ fn union_field_defaults_are_interim_unknown_item() {
   let analysis = analyze_text(ok_list);
   assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
 
-  // A union-typed argument still keeps GraphQL's argument-type-not-input-type rule.
+  // A union with an object among its members is no argument's type, and its value says nothing.
   let bad_arg = r#"
     type A { x: i32! }
     union U = A
