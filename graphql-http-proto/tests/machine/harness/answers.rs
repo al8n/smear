@@ -1,7 +1,7 @@
 //! What the application answers, and what it was asked.
 
 use graphql_http_proto::{
-  Action, AuthInput, Authorized, Connection, Denial, EndReason, Expiry, Now, Ticket,
+  Action, AuthInput, Authorized, Connection, Denial, EndReason, ExchangeId, Expiry, Now, Ticket,
 };
 use graphql_proto::session::{FieldError, OpId, ResolveToken};
 
@@ -40,6 +40,16 @@ pub enum Seen {
     op: OpId,
     reason: EndReason,
   },
+  OpenDownload {
+    exchange: ExchangeId,
+  },
+  ReadDownload {
+    offset: u64,
+    max: u32,
+  },
+  CloseDownload {
+    exchange: ExchangeId,
+  },
   Other,
 }
 
@@ -53,12 +63,23 @@ impl From<&Action<TestApp>> for Seen {
       Action::Authenticate { ticket, .. } => Self::Authenticate { ticket },
       Action::SourceDemand { op } => Self::SourceDemand { op },
       Action::OpEnded { op, reason } => Self::OpEnded { op, reason },
+      Action::OpenDownload { exchange, .. } => Self::OpenDownload { exchange },
+      Action::ReadDownload { offset, max, .. } => Self::ReadDownload {
+        offset,
+        max: max.get(),
+      },
+      Action::CloseDownload { exchange } => Self::CloseDownload { exchange },
       _ => Self::Other,
     }
   }
 }
 
 impl Harness {
+  /// How many questions of who sent a request are open.
+  pub fn questions(&self) -> usize {
+    self.open.len()
+  }
+
   /// Answers the oldest question that is open.
   pub fn authenticate(&mut self, answer: Who) {
     let ticket = self.open.pop_front().expect("a question is open");

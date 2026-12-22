@@ -36,16 +36,15 @@ fn an_unknown_path_is_404() {
 
 #[test]
 fn a_prefix_matches_on_a_segment() {
-  let covered = reply("404 Not Found", &[NO_BODY, VARY_DOWNLOAD], "");
-  let rows = [
-    ("/files", "GET /filesystem", not_found()),
-    ("/files", "GET /files/a", covered.clone()),
-    ("/files", "GET /files", covered.clone()),
-    ("/files/", "GET /files", not_found()),
-    ("/files/", "GET /files/a", covered),
-  ];
-  for (prefix, line, expected) in rows {
-    open(|| downloads(prefix), request(line, &[]), &expected);
+  for (prefix, line) in [("/files", "GET /filesystem"), ("/files/", "GET /files")] {
+    open(|| downloads(prefix), request(line, &[]), &not_found());
+  }
+  for (prefix, line) in [
+    ("/files", "GET /files/a"),
+    ("/files", "GET /files"),
+    ("/files/", "GET /files/a"),
+  ] {
+    is_admitted(|| downloads(prefix), request(line, &[]));
   }
 }
 

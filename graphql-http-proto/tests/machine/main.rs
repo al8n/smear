@@ -6,6 +6,7 @@ mod auth;
 mod clock;
 mod cors;
 mod credential;
+mod downloads;
 mod drain;
 mod gate;
 mod get;

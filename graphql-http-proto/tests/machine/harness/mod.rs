@@ -4,6 +4,7 @@
 mod ack;
 mod answers;
 mod clock;
+mod downloads;
 mod ends;
 mod socket;
 mod source;
@@ -19,6 +20,7 @@ pub use ack::Ack;
 use ack::Rng;
 pub use answers::{Seen, Who, who, who_until};
 use clock::{TestClock, millis};
+pub use downloads::{DownloadScript, Reads};
 pub use socket::{Frame, closes, done, failed, next, subscribe, tick, ws_frame, ws_text};
 pub use source::ticks;
 
@@ -47,6 +49,7 @@ pub struct Harness {
   inits: Vec<AuthInput>,
   /// The operations whose source was asked for an event, and has not given it.
   demanded: VecDeque<OpId>,
+  downloads: downloads::Downloads,
   handler: TestHandler,
 }
 
@@ -79,6 +82,7 @@ impl Harness {
       open: VecDeque::new(),
       inits: Vec::new(),
       demanded: VecDeque::new(),
+      downloads: downloads::Downloads::default(),
       handler: TestHandler::default(),
     };
     harness.assert_invariants();
@@ -104,6 +108,7 @@ impl Harness {
         _ => {}
       }
       self.seen.push(seen);
+      self.downloads.take(&action);
       if let Action::Authenticate {
         input: input @ AuthInput::WsInit { .. },
         ..
@@ -134,7 +139,7 @@ impl Harness {
         polls += 1;
         assert!(polls < 10_000, "a poll never does what it is wanted for");
       }
-      if self.serve_source() {
+      if self.serve_source() || self.serve_download() {
         continue;
       }
       if matches!(
