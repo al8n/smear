@@ -263,7 +263,9 @@ impl Model {
   }
 
   /// The distinct closed types that the program's written occurrences of `def` resolve to, with
-  /// defaults filled, in id order.
+  /// defaults filled, in id order. A type that a value writes before it is one of those
+  /// occurrences, though the model keeps no row of it: a closed instantiation that only such a type
+  /// writes is listed.
   ///
   /// Substitution is not followed: a written `Page<User>` is listed, and a `Cursor<User>` that
   /// `Page`'s fields would need is listed only where the program writes one. A code generator that

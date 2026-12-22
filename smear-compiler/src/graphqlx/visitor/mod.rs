@@ -217,6 +217,7 @@ pub trait Visitor {
 pub struct Cx<'a> {
   model: &'a Model,
   sources: &'a SourceMap,
+  packages: Packages,
   reporter: Reporter,
   package: Option<PackageId>,
   module: Option<ModuleId>,
@@ -228,12 +229,13 @@ pub struct Cx<'a> {
 }
 
 impl<'a> Cx<'a> {
-  /// The context of a walk over `model`, whose sources `sources` numbers, reporting into
-  /// `reporter`: at no entity yet.
-  fn new(model: &'a Model, sources: &'a SourceMap, reporter: Reporter) -> Self {
+  /// The context of a walk over `model`, whose sources `sources` numbers, that covers what
+  /// `packages` wrote, reporting into `reporter`: at no entity yet.
+  fn new(model: &'a Model, sources: &'a SourceMap, packages: Packages, reporter: Reporter) -> Self {
     Self {
       model,
       sources,
+      packages,
       reporter,
       package: None,
       module: None,
@@ -256,6 +258,17 @@ impl<'a> Cx<'a> {
   #[inline]
   pub fn sources(&self) -> &'a SourceMap {
     self.sources
+  }
+
+  /// Whether the walk covers what is written at `at`.
+  //
+  // Crate-private: a definition is entered for any covered contribution, and only a rule that
+  // reports at the definition itself asks which it is entered for.
+  pub(crate) fn covers(&self, at: Location) -> bool {
+    self
+      .sources
+      .written_by(at)
+      .is_some_and(|package: PackageId| self.packages.holds(self.model.package(package).kind()))
   }
 
   /// The package the walk is in: between [`enter_package`](Visitor::enter_package) and

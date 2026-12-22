@@ -101,7 +101,8 @@ pub fn spent(analysis: &Analysis) -> Spent {
 /// The definitions that grow by the graph [`UnboundedInstantiation`] builds in its `begin` over
 /// the finished `model`, whose files `sources` holds, in id order: empty when that graph cannot be
 /// numbered. For the test that holds the rule and `Def::grows`, which the analysis reads off the
-/// same graph once instantiation has typed every occurrence, to one answer.
+/// same graph once instantiation has typed every occurrence, to one answer: a definition that grows
+/// only through a type a value writes is not among these.
 pub fn grown_by_the_rule(model: &Model, sources: &SourceMap) -> Vec<DefId> {
   match UnboundedInstantiation::graph(model, sources) {
     Ok(grown) => grown.defs,
