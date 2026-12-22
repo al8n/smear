@@ -45,7 +45,7 @@ use crate::graphqlx::{
 };
 
 use super::{
-  Base, Coercion, Count, FrameKey, MapTypes, Site,
+  Base, Coercion, Count, FrameKey, MapTypes, ObjEnv, Site,
   classify::Stand,
   forms::NamedType,
   reading::{Reading, TreeRead},
@@ -65,7 +65,8 @@ pub(super) enum Standing {
 /// Where one node of a default stands.
 #[derive(Clone, Copy)]
 enum Cell {
-  /// Clear of every type parameter, whatever it holds.
+  /// Clear of every type parameter itself. What an object literal in it, or a form with a type
+  /// before it, holds stands at one only where it is the bare name of one, and is read for that.
   Clear,
   /// At a type parameter, or not read into.
   AtParameter,
@@ -459,6 +460,10 @@ impl Coercion<'_, '_, '_> {
           }
         }
       }
+      // A lone value is read against the element once more, and what it holds then.
+      if paths && !matches!(cell, Cell::Lone(_)) {
+        self.stand_under(node, ty, read.read(), &mut stack)?;
+      }
     }
     Ok(if at_parameter {
       Standing::AtParameter
@@ -469,8 +474,62 @@ impl Coercion<'_, '_, '_> {
     })
   }
 
+  /// Pushes on `stack` what `node`, against `ty`, holds that is read against a type of its own:
+  /// each field an object literal sets, against the field's, and the value a type is written
+  /// before, against that type. A bare literal's member of a union is not known, and it is passed.
+  fn stand_under(
+    &mut self,
+    node: u32,
+    ty: TyId,
+    read: TreeRead,
+    stack: &mut Vec<(u32, TyId)>,
+  ) -> Result<(), Stop> {
+    let (first, ty) = match self.kind(node) {
+      RawKind::Object(first) => (first, Some(ty)),
+      RawKind::Typed(head) => {
+        if let Some(ty) = self.head_ty(head, read)? {
+          stack.push((node.saturating_add(1), ty));
+        }
+        return Ok(());
+      }
+      RawKind::TypedObject(row) => {
+        let Some(&RawTypedObject { head, fields, .. }) = self.raw.typed_objects.get(row as usize)
+        else {
+          return Ok(());
+        };
+        (fields, self.head_ty(head, read)?)
+      }
+      _ => return Ok(()),
+    };
+    let Some(ty) = ty else {
+      return Ok(());
+    };
+    let Some(Shape::Named(def)) = self.builder.ty_shape(ty) else {
+      return Ok(());
+    };
+    if !matches!(
+      self.builder.def_kind(def),
+      Some(DefKind::Object | DefKind::InputObject)
+    ) {
+      return Ok(());
+    }
+    // The bytes of the default pay for it, as where it is written.
+    let fields = self.fields_unpaid(node, def, first).ok_or(Stop::Steps)?;
+    for at in fields.start..fields.start.saturating_add(fields.len) {
+      self.types.tick();
+      let Some(set) = self.set_fields.get(at as usize).copied() else {
+        break;
+      };
+      if let Some(ty) = self.under(set.field, Some(ObjEnv { ty, def }))?.ty {
+        stack.push((set.node, ty));
+      }
+    }
+    Ok(())
+  }
+
   /// Where `node`, one of `tree`'s, as `read` reads it, stands against `ty`, no head at it naming a
-  /// type parameter. A closed type is read into for a path alone, through lists, sets and maps.
+  /// type parameter. A closed type is read into for a path alone, through lists, sets and maps
+  /// here, and through objects and typed forms by [`stand_under`](Self::stand_under).
   fn cell(&mut self, node: u32, ty: TyId, read: TreeRead, tree: RawTree) -> Result<Cell, Stop> {
     let kind = self.kind(node);
     // Lowering refused it, and it fits whatever the type.

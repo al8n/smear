@@ -72,6 +72,7 @@ const SOURCES: &[(&str, &str, &[&str])] = &[
     include_str!("../generic_defaults.rs"),
     &[
       "stand",
+      "stand_under",
       "cell",
       "union_cell",
       "plain_cell",

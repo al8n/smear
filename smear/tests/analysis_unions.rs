@@ -2605,6 +2605,43 @@ fn a_parameter_says_which_member() {
   }
 }
 
+/// A type parameter's name in a field of an object literal, bare, with its type before it or in a
+/// list, says a type as it does at the top of a default. Where the field takes an enum's value it
+/// is that value.
+#[test]
+fn a_parameter_in_a_field_of_a_literal_says_a_type() {
+  let types = "interface I { n: i32 }\ntype Impl implements I { n: i32 = 0 }\n\
+               union V = Impl | bool\nenum Grade { T }\n\
+               type Holder { i: I  v: V  g: Grade }\ntype Outer { h: Holder }\n";
+  for (field, value) in [
+    ("Holder", "{ i: T }"),
+    ("Holder", "{ v: T }"),
+    ("Holder", "Holder { i: T }"),
+    ("Holder", "Holder({ i: T })"),
+    ("Outer", "{ h: { i: T } }"),
+    ("[Holder]", "[{}, { i: T }]"),
+    ("[Holder]", "{ i: T }"),
+  ] {
+    let program = |param: &str| {
+      format!("{types}type G<{param}> {{ h: {field} = {value} }}\ntype Query {{ ok: i32 }}\n")
+    };
+    let src = program("T");
+    let (report, schema) = only(&src, PARAMETER_TYPED_DEFAULT);
+    assert_eq!(labels(&report), [after(schema, &src, "type G<", "T")]);
+    clean(&program("T = Impl"));
+    // The definition says it with no instantiation at all.
+    let src = program("T = string");
+    let (report, schema) = only(&src, DEFAULT);
+    assert_eq!(
+      report.primary(),
+      after(schema, &src, &format!("h: {field} = "), value)
+    );
+  }
+  clean(&format!(
+    "{types}type G<T> {{ h: Holder = {{ g: T }}  t: T }}\ntype Query {{ g: G<i32> }}\n"
+  ));
+}
+
 /// Under an instantiation that gives the parameter a member enum with a value of the parameter's
 /// name, the name is both.
 #[test]
