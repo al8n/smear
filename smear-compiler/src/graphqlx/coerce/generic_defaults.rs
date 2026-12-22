@@ -114,6 +114,23 @@ struct GenericDefault {
   known: Option<Known>,
 }
 
+/// What a reading of a default still names of the type parameters of its definition.
+struct StillNamed {
+  /// Whether it names one, by its type, by a head or by a path that stands for a type's own default.
+  any: bool,
+  /// Those among them that have no default type, by index.
+  missing: BTreeSet<u32>,
+}
+
+/// The nodes of a tree that name a type parameter still where the tree is read, each list in order.
+#[derive(Default)]
+pub(super) struct LeftOpen {
+  /// Those whose heads do.
+  pub(super) heads: Vec<u32>,
+  /// Those that are the bare name of one.
+  pub(super) paths: Vec<u32>,
+}
+
 /// The defaults under a type parameter, and what coercion keeps of them.
 #[derive(Default)]
 pub(super) struct GenericDefaults {
@@ -126,6 +143,9 @@ pub(super) struct GenericDefaults {
   /// The type parameters with no default type that keep a default open, by its tree and their
   /// indices.
   missing: BTreeMap<u32, BTreeSet<u32>>,
+  /// What names a type parameter still, for each reading asked about whose environment says some of
+  /// the type parameters and not all.
+  pub(super) left_open: BTreeMap<TreeRead, LeftOpen>,
 }
 
 impl Coercion<'_, '_, '_> {
@@ -271,11 +291,13 @@ impl Coercion<'_, '_, '_> {
     };
     match read {
       Ok(Some(reading)) if !self.is_open(reading) => UnderDefaults::Judged(reading),
-      Ok(Some(reading)) => match self.missing_types(reading, owner) {
+      Ok(Some(reading)) => match self.still_named(reading, owner) {
+        // What its heads and its paths are read under names a type parameter that it does not.
+        Ok(StillNamed { any: false, .. }) => UnderDefaults::Judged(reading),
         // A parameter that has a default type is left open only where one after it has none, which
         // is refused where the parameters are written.
-        Ok(missing) if missing.is_empty() => UnderDefaults::Nothing,
-        Ok(missing) => {
+        Ok(StillNamed { missing, .. }) if missing.is_empty() => UnderDefaults::Nothing,
+        Ok(StillNamed { missing, .. }) => {
           self
             .generic_defaults
             .missing
@@ -319,10 +341,9 @@ impl Coercion<'_, '_, '_> {
     made
   }
 
-  /// The type parameters of `owner` that have no default type and that `reading` still names, in
-  /// its type, in a head or by a path that stands for a type's own default, by index. Each type
-  /// looked at is a step.
-  fn missing_types(&mut self, reading: Reading, owner: DefId) -> Result<BTreeSet<u32>, Stop> {
+  /// What `reading` still names of the type parameters of `owner`, in its type, in a head or by a
+  /// path that stands for a type's own default. Each type looked at is a step.
+  fn still_named(&mut self, reading: Reading, owner: DefId) -> Result<StillNamed, Stop> {
     let mut stack: Vec<TyId> = Vec::new();
     stack.extend(reading.ty());
     for node in self.open_heads_of(reading.tree()) {
@@ -338,11 +359,13 @@ impl Coercion<'_, '_, '_> {
       stack.extend(self.path_argument(node, reading.read()));
     }
     let mut seen: BTreeSet<TyId> = BTreeSet::new();
+    let mut any = false;
     let mut missing: BTreeSet<u32> = BTreeSet::new();
     while let Some(ty) = stack.pop() {
       if self.builder.ty_closed(ty) || !seen.insert(ty) {
         continue;
       }
+      any = true;
       if !self.charge(1) {
         return Err(Stop::Steps);
       }
@@ -362,7 +385,7 @@ impl Coercion<'_, '_, '_> {
         Some(Shape::Param(_) | Shape::Unresolved) | None => {}
       }
     }
-    Ok(missing)
+    Ok(StillNamed { any, missing })
   }
 
   // ---- Where a default stands -------------------------------------------------------------------

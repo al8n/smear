@@ -27,7 +27,7 @@ use crate::graphqlx::{
   types::Stop,
 };
 
-use super::Coercion;
+use super::{Coercion, generic_defaults::LeftOpen};
 
 /// The instantiation of its owner that a tree's heads are read under, in its nullable form: none
 /// for a tree in which no head, and no path that may name a type, names a type parameter. The owner's own type, its parameters for its
@@ -217,6 +217,69 @@ impl Coercion<'_, '_, '_> {
     Some(self.builder.intern_nullness(argument, false))
   }
 
+  /// Whether a head at `node`, or under it, names a type parameter still where `read` reads it. An
+  /// environment that names one says all the same what others are: under `Pair<A, string>` a head
+  /// that is `Pair`'s second type parameter is known.
+  pub(super) fn is_left_open(&mut self, node: u32, read: TreeRead) -> bool {
+    if !self.is_open_under(node, read) {
+      return false;
+    }
+    self.leave_open(read);
+    self
+      .generic_defaults
+      .left_open
+      .get(&read)
+      .is_none_or(|open: &LeftOpen| self.one_under(&open.heads, node))
+  }
+
+  /// Whether a head at `node`, or under it, or a path that may name a type, names a type parameter
+  /// still where `read` reads it, as [`is_left_open`](Self::is_left_open) says of a head.
+  pub(super) fn is_left_unknown(&mut self, node: u32, read: TreeRead) -> bool {
+    if !self.is_unknown_under(node, read) {
+      return false;
+    }
+    self.leave_open(read);
+    self
+      .generic_defaults
+      .left_open
+      .get(&read)
+      .is_none_or(|open: &LeftOpen| {
+        self.one_under(&open.heads, node) || self.one_under(&open.paths, node)
+      })
+  }
+
+  /// Keeps what names a type parameter still where `read` reads its tree, gone through once: nothing
+  /// where its environment says none of them, and each does.
+  fn leave_open(&mut self, read: TreeRead) {
+    let (Some(env), Some(owner)) = (read.env.0, self.tree_owner(read.tree)) else {
+      return;
+    };
+    if env == self.own_type(owner) || self.generic_defaults.left_open.contains_key(&read) {
+      return;
+    }
+    let mut open = LeftOpen::default();
+    for node in self.open_heads_of(read.tree) {
+      self.types.tick();
+      // One that a limit kept from being built is told to whoever reads it.
+      if let Some(head) = self.head_of(node)
+        && let Ok(Some(ty)) = self.head_ty(head, read)
+        && !self.builder.ty_closed(ty)
+      {
+        open.heads.push(node);
+      }
+    }
+    for node in self.nodes_in(&self.raw.open_paths, read.tree) {
+      self.types.tick();
+      if self
+        .path_argument(node, read)
+        .is_some_and(|ty: TyId| !self.builder.ty_closed(ty))
+      {
+        open.paths.push(node);
+      }
+    }
+    self.generic_defaults.left_open.insert(read, open);
+  }
+
   /// The head of `node`, for a typed form.
   pub(super) fn head_of(&self, node: u32) -> Option<u32> {
     match self.kind(node) {
@@ -330,6 +393,11 @@ impl Coercion<'_, '_, '_> {
 
   /// The nodes of the tree `tree` whose heads name a type parameter, in order.
   pub(super) fn open_heads_of(&self, tree: u32) -> Vec<u32> {
+    self.nodes_in(&self.raw.open_heads, tree)
+  }
+
+  /// Those of `nodes`, ascending, that are nodes of the tree `tree`, in order.
+  fn nodes_in(&self, nodes: &[u32], tree: u32) -> Vec<u32> {
     let Some(root) = self
       .raw
       .trees
@@ -343,14 +411,13 @@ impl Coercion<'_, '_, '_> {
       .nodes
       .get(root as usize)
       .map_or(root, |raw: &RawNode| raw.after);
-    let heads: &[u32] = &self.raw.open_heads;
-    let first = heads.partition_point(|&head: &u32| head < root);
-    heads
+    let first = nodes.partition_point(|&held: &u32| held < root);
+    nodes
       .get(first..)
       .unwrap_or_default()
       .iter()
       .copied()
-      .take_while(|&head: &u32| head < after)
+      .take_while(|&held: &u32| held < after)
       .collect()
   }
 

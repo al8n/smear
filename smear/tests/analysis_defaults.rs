@@ -3289,6 +3289,32 @@ fn a_head_makes_each_instantiation_a_reading() {
   );
 }
 
+/// A default that names only type parameters with a default type is its definition's to judge,
+/// whatever other the definition has: with no instantiation at all, and for one read in one go.
+#[test]
+fn a_parameter_a_default_does_not_name_keeps_nothing_from_being_judged() {
+  says(
+    "input Pair<A, B = string> { a: A  b: B = B(10) }\ntype Query { ok: Int }\n",
+    &[(INVALID_DEFAULT, "b: B = ", "B(10)")],
+  );
+  let sum = |first: &str| {
+    let text = format!(
+      "input Pair<{first}, B = u8> {{ a: A  n: i32 = const {{ B(1) + 1 }} }}\n\
+       type Query {{ ok: Int }}\n"
+    );
+    let analysis = analyze_text(&text);
+    let codes = codes(&analysis);
+    assert_eq!(codes.len(), 1, "{:#?}", analysis.diagnostics());
+    codes
+  };
+  assert_eq!(sum("A"), sum("A = i32"));
+  // One it names has none.
+  says(
+    "input Pair<A, B = string> { a: A = A(10)  b: B }\ntype Query { ok: Int }\n",
+    &[(PARAMETER_TYPED, "a: A = ", "A(10)")],
+  );
+}
+
 #[test]
 fn a_directive_is_an_owner_too() {
   let text = "directive @d<T>(a: T = 1) on OBJECT\ntype Query { ok: Int }\n";
