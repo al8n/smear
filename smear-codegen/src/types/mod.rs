@@ -294,6 +294,13 @@ impl<'r> Seen<'r> {
       || self.effective_set_kind(def) == Some(SetKind::BTree)
   }
 
+  /// Whether `def` is effectively backed by a `HashMap` or `HashSet`, as
+  /// [`is_btree`](Self::is_btree) answers a `BTreeMap`'s.
+  pub(crate) fn is_hash(self, def: DefId) -> bool {
+    self.effective_map_kind(def) == Some(MapKind::Hash)
+      || self.effective_set_kind(def) == Some(SetKind::Hash)
+  }
+
   /// Whether a generic route on `def` holds its type arguments by value in the recursion graph:
   /// what the path holds, whichever directive wrote it, and never a schema collection's.
   pub(crate) fn holds_args_by_value(self, model: &Model, facts: &Facts, def: DefId) -> bool {

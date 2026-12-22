@@ -42,6 +42,11 @@ pub(crate) struct Generics {
   held_by_value: BTreeSet<(DefId, u32)>,
   /// `(def, param_index)` pairs reaching a `BTreeMap` key or `BTreeSet` member.
   btree_keyed: BTreeSet<(DefId, u32)>,
+  /// The parameters that key a `HashMap` or `HashSet`, and those that key a B-tree one, of what
+  /// this run writes and of the items elsewhere it names: what serde's impls bound. Read only when
+  /// the output derives serde's traits.
+  serde_hashed: BTreeSet<(DefId, u32)>,
+  serde_ordered: BTreeSet<(DefId, u32)>,
   /// The parameters that need a nullable argument, each with the field that asks for one.
   asks_null: BTreeMap<(DefId, u32), MemberId>,
   /// The parameters that stand for their argument's non-null form: their definition reads them, and
@@ -159,6 +164,7 @@ impl Generics {
     routes: &Routes,
     facts: &Facts,
     sizes: &Sizes,
+    serde: bool,
   ) -> Self {
     // Whether a generic struct or value enum is a value enum, by its disposition.
     let value_enum = |disposition: Disposition| match disposition {
@@ -232,7 +238,17 @@ impl Generics {
     Self {
       bounded: bounded(model, rust_attrs, &written, &plain),
       held_by_value: held_by_value(model, facts, &named, &recorded),
-      btree_keyed: btree_keyed(model, sizes, &program),
+      btree_keyed: keyed(model, sizes, &program, |routes, def| routes.is_btree(def)),
+      serde_hashed: if serde {
+        keyed(model, sizes, &named, |routes, def| routes.is_hash(def))
+      } else {
+        BTreeSet::new()
+      },
+      serde_ordered: if serde {
+        keyed(model, sizes, &named, |routes, def| routes.is_btree(def))
+      } else {
+        BTreeSet::new()
+      },
       asks_null: asks_null(model, rust_attrs, &named, &recorded),
       plain,
       both,
@@ -243,6 +259,18 @@ impl Generics {
   #[inline]
   pub(crate) fn bounded(&self, def: DefId) -> &[u32] {
     self.bounded.get(&def).map_or(&[], Vec::as_slice)
+  }
+
+  /// Whether parameter `index` of `def` keys a hashed map or set that serde's impls fill.
+  #[inline]
+  pub(crate) fn is_hash_keyed(&self, def: DefId, index: u32) -> bool {
+    self.serde_hashed.contains(&(def, index))
+  }
+
+  /// Whether parameter `index` of `def` keys a B-tree map or set that serde's impls fill.
+  #[inline]
+  pub(crate) fn is_ord_keyed(&self, def: DefId, index: u32) -> bool {
+    self.serde_ordered.contains(&(def, index))
   }
 
   /// Whether parameter `index` of `def` is bounded by `vitrina::Nullness<Scope>`.
@@ -533,12 +561,17 @@ fn held_by_value(
   held
 }
 
-/// 3. The B-tree-keyed parameters, in O(V + E) via a reverse-dependency worklist (design §7.4,
-///    CG6).
+/// 3. The parameters that key a collection `keys` answers for, a B-tree's or a hashed one's, in
+///    O(V + E) via a reverse-dependency worklist (design §7.4, CG6).
 ///
 /// It walks positions that no run writes, such as a member's that every plan leaves out: a type
 /// past the ceiling is passed over.
-fn btree_keyed(model: &Model, sizes: &Sizes, nodes: &[Node<'_>]) -> BTreeSet<(DefId, u32)> {
+fn keyed(
+  model: &Model,
+  sizes: &Sizes,
+  nodes: &[Node<'_>],
+  keys: fn(Seen<'_>, DefId) -> bool,
+) -> BTreeSet<(DefId, u32)> {
   let is_node = mask(model, nodes);
   let mut keyed: BTreeSet<(DefId, u32)> = BTreeSet::new();
   let mut rev: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
@@ -548,12 +581,13 @@ fn btree_keyed(model: &Model, sizes: &Sizes, nodes: &[Node<'_>]) -> BTreeSet<(De
     let defaults = node.default_types(model).map(|(_, ty)| ty);
     for ty in members.chain(defaults) {
       if sizes.fits(model, ty) {
-        seed_btree_keyed(
+        seed_keyed(
           model,
           node.routes,
           &is_node,
           node.def,
           ty,
+          keys,
           &mut keyed,
           &mut worklist,
           &mut rev,
@@ -741,19 +775,20 @@ fn seed_bounded(
   }
 }
 
-/// Seeds direct B-tree key facts and records reverse-dependency edges in one pass (design §7.4,
-/// CG6). Replaced generic definitions (`routes.is_routed`) are judged by their effective storage
-/// (`routes.is_btree`), never by their replaced schema body.
+/// Seeds direct key facts and records reverse-dependency edges in one pass (design §7.4, CG6).
+/// Replaced generic definitions (`routes.is_routed`) are judged by their effective storage (`keys`),
+/// never by their replaced schema body.
 #[allow(
   clippy::too_many_arguments,
   reason = "single-pass worklist seeder passes the read-only model/tables alongside three outputs"
 )]
-fn seed_btree_keyed(
+fn seed_keyed(
   model: &Model,
   routes: Seen<'_>,
   is_node: &[bool],
   owner: DefId,
   root_ty: TyId,
+  keys: fn(Seen<'_>, DefId) -> bool,
   keyed: &mut BTreeSet<(DefId, u32)>,
   worklist: &mut Vec<(DefId, u32)>,
   rev: &mut BTreeMap<(DefId, u32), Vec<(DefId, u32)>>,
@@ -768,7 +803,7 @@ fn seed_btree_keyed(
         let target = named.def();
         if routes.is_routed(target) {
           if routes.is_generic_routed(target) {
-            if routes.is_btree(target)
+            if keys(routes, target)
               && let Some(&first_arg) = named.args().first()
               && let TyKind::Param(param) = model.ty(first_arg).kind()
               && param.def() == owner
@@ -784,7 +819,7 @@ fn seed_btree_keyed(
           }
           continue;
         }
-        if routes.is_btree(target)
+        if keys(routes, target)
           && let Some(&first_arg) = named.args().first()
           && let TyKind::Param(param) = model.ty(first_arg).kind()
           && param.def() == owner
