@@ -1485,3 +1485,204 @@ fn the_build_runs_its_plugins() {
   let file = fs::read_to_string(path).expect("the file");
   assert!(file.contains("pub struct QueryColumns;"), "{file}");
 }
+
+/// The base under its own options, that drops the fields named `dropped`.
+struct Drops(CodegenOptions, &'static str);
+
+impl Generator for Drops {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn field(
+    &self,
+    cx: &mut crate::GenCx<'_, '_>,
+    owner: Def<'_>,
+    field: smear_compiler::graphqlx::Member<'_>,
+  ) -> Option<vitrina_codegen::FieldModel> {
+    if field.name() == self.1 {
+      return None;
+    }
+    cx.default_field(self, owner, field)
+  }
+}
+
+const TWO: &str = "use ^::codegen::rust\n\
+                   type Row { note: Int  a: Int @rust(name: \"b\") }\ntype Query { r: Row }\n";
+
+/// Builds the trees that `runs` makes of [`TWO`], and publishes them in `scratch`.
+fn two(
+  scratch: &Scratch,
+  text: &str,
+  runs: impl FnOnce(&mut Runs<'_>),
+) -> Result<Vec<PathBuf>, Failed> {
+  let generator = Base::new(CodegenOptions::new());
+  let root = package("app", &[("schema.graphqlx", text)], &[]);
+  let schema = Schema::new(&generator, &root, &[]);
+  let built = build_runs(&schema, &Limits::new(), &Options::new(), &scratch.0, runs);
+  publish(built, &mut Vec::new())
+}
+
+#[test]
+fn several_trees_from_one_analysis() {
+  let scratch = Scratch::new("several");
+  let paths = two(&scratch, TWO, |runs| {
+    let first = Base::new(CodegenOptions::new());
+    let row = runs
+      .analysis()
+      .model()
+      .lookup(Namespace::Type, "^::app::Row")
+      .expect("`Row`");
+    let mut plan = crate::Plan::new(runs.analysis());
+    plan.at(parse_quote!(crate::rows));
+    let rows = runs
+      .run("rows.rs", Run::new(&first).with_plan(plan))
+      .expect("a record");
+    // Made apart, under the same names.
+    let second = Base::new(CodegenOptions::new());
+    let mut plan = crate::Plan::new(runs.analysis());
+    plan.find_in(row, &rows);
+    assert!(
+      runs
+        .run("api.rs", Run::new(&second).with_plan(plan))
+        .is_some()
+    );
+    assert!(runs.run("whole.rs", Run::new(&second)).is_some());
+  })
+  .unwrap();
+  let names = ["rows.rs", "api.rs", "whole.rs"].map(|name| scratch.0.join(name));
+  assert_eq!(paths, names);
+  let [rows, api, whole] = names.map(|path| fs::read_to_string(path).unwrap());
+  assert!(rows.contains("fn with_b(") && whole.contains("fn with_b("));
+  assert!(!api.contains("pub struct Row") && api.contains("crate::rows::app::Row"));
+  assert!(scratch.0.join("api.rs.spans.json").exists());
+}
+
+#[test]
+fn a_run_that_names_the_base_otherwise_is_refused() {
+  let scratch = Scratch::new("otherwise");
+  let failed = two(&scratch, TWO, |runs| {
+    let first = Base::new(CodegenOptions::new());
+    assert!(runs.run("rows.rs", Run::new(&first)).is_some());
+    let names = BaseNames::new().with_rust("native");
+    let second = Base::new(CodegenOptions::new().with_base_names(names));
+    assert!(runs.run("api.rs", Run::new(&second)).is_none());
+  })
+  .unwrap_err();
+  assert!(
+    failed.rendered().contains("so it would read no `@rust`"),
+    "{failed}"
+  );
+  assert!(!scratch.0.join("rows.rs").exists());
+}
+
+#[test]
+fn one_refused_run_writes_nothing() {
+  let scratch = Scratch::new("refused");
+  // The first run warns of a dropped method, and the second is refused.
+  let text = "type Row { set_a: Int  a: Int }\ntype Query { r: Row }\n";
+  let failed = two(&scratch, text, |runs| {
+    let first = Base::new(CodegenOptions::new());
+    assert!(runs.run("rows.rs", Run::new(&first)).is_some());
+    let row = runs
+      .analysis()
+      .model()
+      .lookup(Namespace::Type, "^::app::Row")
+      .expect("`Row`");
+    let mut plan = crate::Plan::new(runs.analysis());
+    plan.skip(row);
+    assert!(
+      runs
+        .run("api.rs", Run::new(&first).with_plan(plan))
+        .is_none()
+    );
+  })
+  .unwrap_err();
+  let text = failed.rendered();
+  assert!(
+    text.contains("warning[smear::codegen::method-dropped]"),
+    "{text}"
+  );
+  assert!(
+    text.contains("error[smear::codegen::unsupported]"),
+    "{text}"
+  );
+  assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+}
+
+#[test]
+fn a_report_of_two_runs_is_shown_once() {
+  let generator = Base::new(CodegenOptions::new());
+  let text = "type Row { set_a: Int  a: Int }\ntype Query { r: Row }\n";
+  let root = package("app", &[("schema.graphqlx", text)], &[]);
+  let schema = Schema::new(&generator, &root, &[]);
+  let lines = |names: &[&str]| {
+    let built = build_runs(
+      &schema,
+      &Limits::new(),
+      &Options::new(),
+      Path::new("out"),
+      |runs| {
+        for name in names {
+          assert!(runs.run(name, Run::new(&generator)).is_some());
+        }
+      },
+    );
+    built.lines
+  };
+  let one = lines(&["a.rs"]);
+  assert!(!one.is_empty());
+  assert_eq!(lines(&["a.rs", "b.rs"]), one);
+}
+
+#[test]
+fn a_hook_of_one_run_changes_no_other() {
+  let scratch = Scratch::new("hooks");
+  let paths = two(&scratch, TWO, |runs| {
+    let drops = Drops(CodegenOptions::new(), "note");
+    assert!(runs.run("rows.rs", Run::new(&drops)).is_some());
+    let whole = Base::new(CodegenOptions::new());
+    assert!(runs.run("api.rs", Run::new(&whole)).is_some());
+  })
+  .unwrap();
+  let texts: Vec<String> = paths
+    .iter()
+    .map(|path| fs::read_to_string(path).unwrap())
+    .collect();
+  assert!(!texts[0].contains("fn with_note(") && texts[1].contains("fn with_note("));
+}
+
+#[test]
+#[should_panic(expected = "two runs of this build write the file `a.rs`")]
+fn a_file_name_given_twice_panics() {
+  let scratch = Scratch::new("twice");
+  let _ = two(&scratch, TWO, |runs| {
+    let base = Base::new(CodegenOptions::new());
+    runs.run("a.rs", Run::new(&base));
+    runs.run("a.rs", Run::new(&base));
+  });
+}
+
+#[test]
+#[should_panic(expected = "the schema has plugins of its own")]
+fn a_schema_with_plugins_of_its_own_panics() {
+  /// Adds nothing.
+  struct Nothing;
+  impl Plugin for Nothing {
+    fn name(&self) -> &str {
+      "nothing"
+    }
+  }
+  let generator = Base::new(CodegenOptions::new());
+  let root = package("app", &[("schema.graphqlx", TWO)], &[]);
+  let schema = Schema::new(&generator, &root, &[]).with_plugins(&[&Nothing]);
+  let _ = write_runs_into(
+    Path::new("out"),
+    &schema,
+    &Limits::new(),
+    &Options::new(),
+    |_| {},
+  );
+}

@@ -218,6 +218,18 @@ pub(crate) fn generate_with<G: Generator + ?Sized>(generator: &G, analysis: &Ana
   })
 }
 
+/// `run`, one of `generator`'s, over `analysis`, the texts bound by [`with_base_bound`]: with what it
+/// wrote.
+pub(crate) fn record_with<'a, G: Generator + ?Sized>(
+  generator: &G,
+  run: Run<'_, 'a, G>,
+  analysis: &'a Analysis,
+) -> crate::Generated<'a> {
+  with_base_bound(generator, analysis, |texts| {
+    crate::generate_run(run, analysis, texts)
+  })
+}
+
 /// `generate_run` with `generator` by `plan` and with `plugins`, the texts bound by
 /// [`with_base_bound`].
 pub(crate) fn run_with<'a, G: Generator + ?Sized>(

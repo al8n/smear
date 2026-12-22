@@ -8,9 +8,9 @@ use smear_compiler::graphqlx::{
 use tokora::diagnostic::Diagnose;
 
 use crate::{
-  Base, CodegenOptions, DiagnosticKind, Items, Output, Plan, Plugin, PluginCx,
+  Base, CodegenOptions, DiagnosticKind, Items, Output, Plan, Plugin, PluginCx, Run,
   steps::counted,
-  test_support::{analyze, analyze_with_base, generate, run_with, stating},
+  test_support::{analyze, analyze_with_base, generate, record_with, run_with, stating},
   types::size::MAX_TYPES,
 };
 
@@ -380,6 +380,32 @@ fn a_plugin_takes_steps_by_the_fields_it_reads() {
     let base = Base::new(stating(&[]));
     let (output, steps) = counted(|| run_with(&base, Plan::new(&analysis), &[&Reads], &analysis));
     assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+    steps
+  });
+}
+
+#[test]
+fn a_run_takes_steps_by_what_it_finds_in_another() {
+  at_most_twice(|n| {
+    let analysis = one(&each(n, |i| {
+      format!("type T{i} {{ a: Int  b: Int  c: Int  d: T0 }}")
+    }));
+    let base = Base::new(stating(&[]));
+    let mut plan = Plan::new(&analysis);
+    plan.at(syn::parse_quote!(crate::rows));
+    let first = record_with(&base, Run::new(&base).with_plan(plan), &analysis);
+    let record = first.written().expect("a record");
+    let mut plan = Plan::new(&analysis);
+    for item in record.defs() {
+      plan.find_in(item.id(), record);
+    }
+    let run = Run::new(&base).with_plan(plan);
+    let (second, steps) = counted(|| record_with(&base, run, &analysis));
+    assert!(
+      second.output().file().is_some(),
+      "{:#?}",
+      second.output().diagnostics()
+    );
     steps
   });
 }

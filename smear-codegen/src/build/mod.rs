@@ -341,7 +341,7 @@ pub fn write_runs<G: Generator + Sync + ?Sized>(
   schema: &Schema<'_, G>,
   limits: &Limits,
   options: &Options,
-  runs: impl for<'a> FnOnce(&mut Runs<'a>) + Send,
+  runs: impl FnOnce(&mut Runs<'_>) + Send,
 ) -> Result<Vec<PathBuf>, Failed> {
   write_runs_into(&out_dir()?, schema, limits, options, runs)
 }
@@ -371,7 +371,7 @@ pub fn write_runs_into<G: Generator + Sync + ?Sized>(
   schema: &Schema<'_, G>,
   limits: &Limits,
   options: &Options,
-  runs: impl for<'a> FnOnce(&mut Runs<'a>) + Send,
+  runs: impl FnOnce(&mut Runs<'_>) + Send,
 ) -> Result<Vec<PathBuf>, Failed> {
   assert!(
     schema.plugins.is_empty(),
@@ -508,7 +508,7 @@ pub(crate) fn build_runs<G: Generator + ?Sized>(
   limits: &Limits,
   options: &Options,
   dir: &Path,
-  runs: impl for<'a> FnOnce(&mut Runs<'a>),
+  runs: impl FnOnce(&mut Runs<'_>),
 ) -> Built {
   let analysis = schema.analyze(limits, options);
   let texts = schema.bind(&analysis);

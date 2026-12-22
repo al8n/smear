@@ -24,7 +24,7 @@ use tokora::diagnostic::Location;
 use vitrina_codegen::Family;
 
 use crate::{
-  DiagnosticKind, GenCx, Place, RustType, Shape,
+  DiagnosticKind, GenCx, RustType, Shape,
   kinds::ctor::Start,
   names::methods,
   rust_type::{Leaf, Lower, MapKind, SetKind},

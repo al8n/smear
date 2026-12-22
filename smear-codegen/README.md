@@ -40,6 +40,9 @@ A run takes a plan, which skips definitions, leaves fields out, and holds a defi
 Rust type. A package whose Rust items another crate holds is stated in the options, and its items are
 then named at their path and not written.
 
+One build can write several trees of one schema, `build::write_runs`, and a later run finds in an
+earlier one the items that both would write alike.
+
 Plugins run beside the one generator that decides the layout: each reads the items the file holds,
 and adds items of its own.
 

@@ -85,6 +85,29 @@
 //! let output = generate_run(Run::new(&owner).with_plan(plan), &analysis, &texts).into_output();
 //! ```
 //!
+//! # Several trees of one schema
+//!
+//! A run gives back what it wrote, [`Written`], and the plan of a later run finds an item there with
+//! [`Plan::find_in`], so that two trees share one type. Both runs give such an item one shape, or the
+//! later one is refused, and says where they differ. [`build::write_runs`] makes several runs of one
+//! schema, and writes every file or none. Analyze once, and give every run that analysis: a clone is
+//! another one.
+//!
+//! ```rust,ignore
+//! build::write_runs(&schema, &limits, &options, |runs| {
+//!   let mut plan = Plan::new(runs.analysis());
+//!   plan.at(parse_quote!(crate::rows));
+//!   let Some(rows) = runs.run("rows.rs", Run::new(&owner).with_plan(plan)) else { return };
+//!
+//!   let mut plan = Plan::new(runs.analysis());
+//!   plan.find_in(color, &rows);
+//!   runs.run("api.rs", Run::new(&other).with_plan(plan));
+//! })?;
+//! ```
+//!
+//! [`PerDefinition`] makes one layout owner of two, each with definitions of its own. An interface and
+//! a marker are written by each tree that needs them, and found in no other.
+//!
 //! # Plugins
 //!
 //! A run has one layout owner, its [`Generator`]. Any number of [`Plugin`]s run beside it, and only

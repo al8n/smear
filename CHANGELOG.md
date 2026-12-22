@@ -16,10 +16,11 @@ All notable changes to Smear are documented in this file.
   `CodegenOptions::with_extern_packages` names the items that another crate holds. An interface is a
   trait, an extension trait and a value enum, with an impl for each object that lists it. A marker
   is an empty trait, with one for each type that lists it. A union is an enum with a newtype variant
-  for each member. `Plugin`s add items beside the one generator that decides the layout. Each item
-  made for a definition ends its docs with where the schema defines it, and the build helper writes
-  a span table, `<file_name>.spans.json`, beside the file: the lines, bytes and schema position of
-  each item, field, variant and method.
+  for each member. `Plugin`s add items beside the one generator that decides the layout.
+  `build::write_runs` writes several trees of one analysis: a run gives back what it wrote, and a
+  later one finds items there. Each item made for a definition ends its docs with where the schema
+  defines it, and the build helper writes a span table, `<file_name>.spans.json`, beside the file:
+  the lines, bytes and schema position of each item, field, variant and method.
 - `smear-compiler`: GraphQLx typed number literals and `char` analysis.
   - **Suffixed number literals:** suffixed integers (`1u8`, `-128i8`, `0xFF_u8`, `1u7`, …) and
     suffixed floats (`1.5f32`, `1f64`, `0x1p3f32`, …) match their exact type (or `NonZero` of it)
