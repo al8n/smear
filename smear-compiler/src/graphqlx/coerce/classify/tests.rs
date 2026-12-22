@@ -23,6 +23,7 @@ const SOURCES: &[(&str, &str, &[&str])] = &[
       "byte_within",
       "kind",
       "literal_row",
+      "kept_row",
       "path",
       "cooked",
       "digits",
@@ -58,7 +59,7 @@ const SOURCES: &[(&str, &str, &[&str])] = &[
   (
     "forms.rs",
     include_str!("../forms.rs"),
-    &["end_written", "typed_within"],
+    &["end_written", "mark_bare", "typed_within"],
   ),
   ("derived.rs", include_str!("../derived.rs"), &[]),
   ("number.rs", include_str!("../number.rs"), &[]),

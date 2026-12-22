@@ -246,6 +246,8 @@ pub(crate) struct RawTypedObject {
   /// Its first row of the table's fields, the row of its first field, each later field the next
   /// row.
   pub(crate) fields: u32,
+  /// Where its fields are written, from the `{` on: the object without its type.
+  pub(crate) object: SimpleSpan,
 }
 
 /// Metadata kept for a node written inside a `const { … }` block.
@@ -484,10 +486,35 @@ impl<'p> RawValues<'p> {
     index
   }
 
-  /// Appends a typed object of the head `head`, whose fields' rows start at `fields`: its row.
-  pub(crate) fn push_typed_object(&mut self, head: u32, fields: u32) -> u32 {
+  /// Appends a typed object of the head `head`, whose fields' rows start at `fields`: its row. After
+  /// its type it is written at `rest` in the source `source`.
+  pub(crate) fn push_typed_object(
+    &mut self,
+    head: u32,
+    fields: u32,
+    source: u32,
+    rest: SimpleSpan,
+  ) -> u32 {
     let row = dense(self.typed_objects.len());
-    self.typed_objects.push(RawTypedObject { head, fields });
+    // Between the two stand blanks, commas and comments, and a comment may hold a `{`.
+    let mut comment = false;
+    let blank = self
+      .text(source, rest)
+      .iter()
+      .position(|&byte: &u8| {
+        match byte {
+          b'\n' | b'\r' => comment = false,
+          b'#' => comment = true,
+          _ => {}
+        }
+        byte == b'{' && !comment
+      })
+      .unwrap_or(0);
+    self.typed_objects.push(RawTypedObject {
+      head,
+      fields,
+      object: SimpleSpan::new(rest.start().saturating_add(blank), rest.end()),
+    });
     row
   }
 

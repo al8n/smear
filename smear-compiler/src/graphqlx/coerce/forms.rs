@@ -20,6 +20,12 @@
 //! Where a union is expected a path may name a member, of any kind, or a value of a member enum. So
 //! it is asked in silence what type it names, and only one that names a member is then read aloud.
 //!
+//! Under a bare type parameter, `type G<V> { c: V = RED }`, a name is right or wrong by the type
+//! argument: `RED` is a value at `G<Color>` and no type at `G<Shape>`, an interface. So there one
+//! that names no type that stands for the interface is refused as a value that does not fit is, at
+//! the instantiation, and nothing is said at the name. Under `I<V>` an interface is expected
+//! whatever `V` is, and a name that is no type is said where it is written.
+//!
 //! Which check reads a path first turns on nothing the author wrote, so nothing may show it: the
 //! `derived` module settles the list before anything is blamed, and nothing is listed after.
 
@@ -36,16 +42,18 @@ use tokora::{SimpleSpan, diagnostic::Location};
 
 use crate::graphqlx::{
   diagnostic::Excerpt,
-  id::{DefId, SourceId, Sym, TyId, dense},
+  id::{DefId, MemberId, SourceId, Sym, TyId, dense},
   instantiate::{Door, instantiate_bare},
   model::{DefKind, Model, ModelBuilder, NamedTy, Shape, Steps, TyKind},
   positions::{AliasUse, Derived, PathName, PathType, PathUse},
-  raw::{HeadName, RawHead, RawKind, RawNode, RawPath, RawTree, RawValues},
+  raw::{
+    HeadName, RawField, RawHead, RawKind, RawNode, RawPath, RawTree, RawTypedObject, RawValues,
+  },
   resolve::{ParamName, Position, Request, Resolved, Root, Segment, Wanted},
   types::Stop,
 };
 
-use super::Coercion;
+use super::{Base, Coercion, MapTypes};
 
 /// What a path names, as a type.
 #[derive(Clone, Copy)]
@@ -98,6 +106,8 @@ pub(super) struct Paths {
   /// The type each path asked about in silence names, or the limit that kept it from being built,
   /// by its row: apart from `names`, since nothing was said of a path here.
   silent: BTreeMap<u32, Result<Option<NamedType>, Stop>>,
+  /// The rows of those kept as they were written where a bare type parameter is expected.
+  bare: BTreeSet<u32>,
   /// The rows of those that stand, and were listed.
   listed: BTreeSet<u32>,
   /// What `types` holds, each once.
@@ -108,12 +118,28 @@ pub(super) struct Paths {
   pub(super) uses: Vec<PathUse>,
   /// The walk of what the aliases they name make: each type is met once, whichever makes it.
   walk: Option<Derived<()>>,
-  /// The nodes kept as they were written because a type parameter was not known there, in trees
-  /// that lean on types' defaults, until the walk ends.
-  pub(super) kept: Vec<u32>,
+  /// The nodes kept as they were written because a type parameter was not known there, and those a
+  /// limit kept from being made, in trees that lean on types' defaults, until the walk ends.
+  pub(super) kept: Vec<KeptNode>,
   /// Whether every check that may read a path was made: from then on a path is asked in silence,
   /// and nothing is listed, since nobody would judge it.
   pub(super) settled: bool,
+}
+
+impl Paths {
+  /// Whether the path at `row` was kept as it was written where a bare type parameter is expected.
+  pub(super) fn is_bare(&self, row: u32) -> bool {
+    self.bare.contains(&row)
+  }
+}
+
+/// A node not read as a value where it is written.
+#[derive(Clone, Copy)]
+pub(super) struct KeptNode {
+  /// The node.
+  pub(super) node: u32,
+  /// The type it is written against.
+  pub(super) ty: Option<TyId>,
 }
 
 /// What the path that names `named` makes, in `model`, but for what `walk` met before.
@@ -434,7 +460,9 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     // A walk of its own: what a candidate meets first is still a path's to list.
     let mut walk: Option<Derived<()>> = None;
-    for node in core::mem::take(&mut self.paths.kept) {
+    for kept in core::mem::take(&mut self.paths.kept) {
+      self.mark_bare(kept);
+      let KeptNode { node, .. } = kept;
       let after = self
         .raw
         .nodes
@@ -451,6 +479,138 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
     }
     self.written_whole = true;
+  }
+
+  /// Marks each path at `kept`, or under it, that stands where a bare type parameter is expected,
+  /// read against the types that are written. What a list is around it says nothing: a lone value
+  /// stands for one. Under a type that names no parameter nothing is marked, and under a parameter
+  /// everything is.
+  fn mark_bare(&mut self, kept: KeptNode) {
+    let KeptNode { node, ty: Some(ty) } = kept else {
+      return;
+    };
+    let mut stack: Vec<(u32, TyId)> = vec![(node, ty)];
+    while let Some((node, ty)) = stack.pop() {
+      self.types.tick();
+      let ty = self.innermost(ty);
+      let param = matches!(self.builder.ty_shape(ty), Some(Shape::Param(_)));
+      match self.kind(node) {
+        RawKind::Path(row) if param => {
+          self.paths.bare.insert(row);
+        }
+        // The value inside is of the type written, which says it when it names no parameter.
+        RawKind::Typed(head) => {
+          if let Some(head) = self.open_type_of(head) {
+            stack.push((node.saturating_add(1), head));
+          }
+        }
+        RawKind::TypedObject(typed) => {
+          let typed = self.raw.typed_objects.get(typed as usize).copied();
+          if let Some(RawTypedObject { head, fields, .. }) = typed
+            && let Some(head) = self.open_type_of(head)
+          {
+            self.push_fields(node, head, fields, &mut stack);
+          }
+        }
+        RawKind::Object(fields) => self.push_fields(node, ty, fields, &mut stack),
+        RawKind::List | RawKind::Set | RawKind::Map => {
+          let types = match self.builder.ty_shape(ty) {
+            Some(Shape::Named(def)) if !matches!(self.kind(node), RawKind::List) => {
+              match self.base(def, ty, false) {
+                Ok(Some(Base::Set(element))) => MapTypes {
+                  key: element,
+                  value: element,
+                },
+                Ok(Some(Base::Map(types))) => types,
+                _ => continue,
+              }
+            }
+            _ => MapTypes { key: ty, value: ty },
+          };
+          for (index, child) in self.children(node).into_iter().enumerate() {
+            let ty = if index.is_multiple_of(2) {
+              types.key
+            } else {
+              types.value
+            };
+            stack.push((child, ty));
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+
+  /// Pushes on `stack` the values of the fields that the object `node` writes, whose rows start at
+  /// `fields`, each with the type it is expected of under `ty`: a bare type parameter's own when
+  /// `ty` is one, and otherwise its field's, a parameter of `ty`'s definition being the argument.
+  fn push_fields(&self, node: u32, ty: TyId, fields: u32, stack: &mut Vec<(u32, TyId)>) {
+    let named = match self.builder.ty_shape(ty) {
+      Some(Shape::Param(_)) => None,
+      Some(Shape::Named(def)) => Some(def),
+      _ => return,
+    };
+    for (row, child) in (fields..).zip(self.children(node)) {
+      let Some(def) = named else {
+        stack.push((child, ty));
+        continue;
+      };
+      let field = self
+        .raw
+        .fields
+        .get(row as usize)
+        .and_then(|field: &RawField| field.name)
+        .and_then(|name: Sym| self.members.get(&(def, name)))
+        .and_then(|&member: &MemberId| self.member_type(member))
+        .map(|ty: TyId| self.innermost(ty));
+      let Some(field) = field else {
+        continue;
+      };
+      let expected = match self.builder.ty_shape(field) {
+        Some(Shape::Param(param)) if param.def() == def => self
+          .builder
+          .ty_args(ty)
+          .get(param.index() as usize)
+          .copied(),
+        _ => Some(field),
+      };
+      stack.extend(expected.map(|expected: TyId| (child, expected)));
+    }
+  }
+
+  /// The type of the head `head`, as it is written, when it names a type parameter.
+  fn open_type_of(&self, head: u32) -> Option<TyId> {
+    let occurrence = self.raw.heads.get(head as usize)?.occurrence;
+    let ty = self.builder.occurrence(occurrence)?.ty?;
+    (!self.builder.ty_closed(ty)).then_some(ty)
+  }
+
+  /// The type under every level of list of `ty`.
+  fn innermost(&self, ty: TyId) -> TyId {
+    let mut ty = ty;
+    while let Some(Shape::List(element)) = self.builder.ty_shape(ty) {
+      ty = element;
+    }
+    ty
+  }
+
+  /// The nodes that `node` holds itself, in order.
+  fn children(&self, node: u32) -> Vec<u32> {
+    let after = |node: u32| {
+      self
+        .raw
+        .nodes
+        .get(node as usize)
+        .map_or(node, |raw: &RawNode| raw.after)
+    };
+    let end = after(node);
+    let mut held: Vec<u32> = Vec::new();
+    let mut child = node.saturating_add(1);
+    while child < end {
+      held.push(child);
+      child = after(child).max(child.saturating_add(1));
+    }
+    held
   }
 
   /// Counts as written what the path at `row` of `tree` could make, when it names a generic type
