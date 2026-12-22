@@ -18,7 +18,9 @@
 //! phase after instantiation reads the mark, and `Def::grows` answers it.
 //!
 //! What a union is, whether it contains itself and what its members refuse, is found once too,
-//! right after, by [`relate`], which keeps it on the model as [`UnionFacts`].
+//! right after, by [`relate`], which keeps it on the model as [`UnionFacts`]. What one flattens to
+//! is found when a phase asks, by `Types::flat`, which that phase's budget pays for, and is kept
+//! here.
 //!
 //! What each written instantiation derives through the definitions that do not grow is the
 //! `closure`, which coercion builds once its walk has ended, paying for its rebuilds from
@@ -51,7 +53,7 @@ use crate::graphqlx::{
   source::SourceMap,
 };
 
-use unions::UnionFacts;
+use unions::{Flats, UnionFacts};
 
 pub(crate) mod closure;
 pub(crate) mod growth;
@@ -213,6 +215,8 @@ pub(crate) struct Types {
   pub(crate) derived: Derived,
   /// What each written instantiation derives: built by coercion, read by the implementation check.
   pub(crate) closure: closure::Closure,
+  /// The unions flattened, each once, whichever phase asked first.
+  flats: Flats,
   /// What the occurrences of type aliases make: listed by coercion, taken by the implementation
   /// check.
   pub(crate) expansions: Expansions,
@@ -246,6 +250,7 @@ impl Types {
       substitutions: Counter::new(limits.max_substitutions()),
       bound_steps: Counter::new(limits.max_bound_steps()),
       closure: closure::Closure::default(),
+      flats: Flats::default(),
       expansions: Expansions::default(),
       bare_aliases: None,
       said: BTreeSet::new(),
