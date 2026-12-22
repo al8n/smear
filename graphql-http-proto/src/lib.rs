@@ -21,9 +21,10 @@
   )
 )]
 
-// The alloc-as-std alias: heap code spells its types `std::boxed::Box` and so on, which is the
-// real `std` in a `std` build and `alloc` in a build with `alloc` alone. The alias stays allowed
-// because targets without pointer-width atomics compile no heap modules.
+// The alloc-as-std alias: heap code spells its types `std::boxed::Box`, `std::string::String`,
+// `std::vec::Vec`, and so on, which is the real `std` in a `std` build and `alloc` in a build with
+// `alloc` alone. On targets without pointer-width atomics no heap module compiles, so the lint is
+// allowed on the alias itself.
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 #[allow(unused_extern_crates)]
 extern crate alloc as std;
@@ -40,19 +41,30 @@ mod app;
   reason = "the connection calls this module's crate-private half, and a later task adds it"
 )]
 mod binding;
+mod connection;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod cors;
 mod event;
 mod fulmar;
+mod http;
 mod ids;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod options;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod request;
 mod time;
 
+pub use crate::connection::{Splice, Transmit, TransportState};
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[cfg_attr(
   docsrs,
   doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
 )]
-pub use crate::fulmar::RequestHead;
+pub use crate::{
+  cors::{AllowedOrigins, CorsError, CorsPolicy, HeaderName, HeaderNameError, Origin, OriginError},
+  fulmar::RequestHead,
+  options::{Options, ResponseMedia, RoutePath, RoutePathError},
+};
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[cfg_attr(
   docsrs,
