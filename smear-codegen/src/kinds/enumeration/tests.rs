@@ -5,7 +5,7 @@ use syn::{ImplItem, Item, ItemEnum, ItemImpl, Meta, parse_quote};
 use crate::{
   CodegenOptions, Derives, GenCx, Generator, Items,
   kinds::enumeration::ORDERED_DOC,
-  test_support::{analyze, generate, generate_with},
+  test_support::{analyze, generate_with},
 };
 
 fn waive_query_root() -> CodegenOptions {
