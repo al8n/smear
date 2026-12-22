@@ -491,7 +491,7 @@ fn a_hooks_view_stays_in_its_module() {
   let root = "interface Node { items: [User!]! }\n\
               type User { a: Int }\n\
               type Here implements Node { items: [User!]! }\n";
-  let models = "type There implements ^::app::Node { items: [^::app::User!]! }\n";
+  let models = "type There implements ~::Node { items: [~::User!]! }\n";
   for elsewhere in [false, true] {
     let mut files = vec![SourceFile::new("schema.graphqlx", root)];
     if elsewhere {
@@ -624,11 +624,11 @@ fn derived_names_follow_and_collide() {
 
   let text = "interface Node { id: ID! }\n\
               type User implements Node { id: ID! }\n\
-              mod m { type User implements ^::app::Node { id: ID! } }\n";
+              mod m { type User implements ~::Node { id: ID! } }\n";
   let output = run(text);
   assert_eq!(codes(&output), ["smear::codegen::name-collision"]);
   let (at, labelled, _) = report(&output, DiagnosticKind::NameCollision);
-  assert_eq!((at, labelled), (text.find("^::app::Node"), true));
+  assert_eq!((at, labelled), (text.find("~::Node"), true));
 }
 
 #[test]
