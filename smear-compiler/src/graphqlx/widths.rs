@@ -25,8 +25,8 @@
 //! values and `use` groups are walked with explicit stacks.
 //!
 //! The pass reads every item the walk keeps, whether or not lowering reaches it later, so it is
-//! also where a form with no meaning yet is found: a definition's default, a union member that is
-//! a list or written with `!`, and a typed form among the values. The first of an item's, by where
+//! also where a form with no meaning yet is found: a union's default, and a union member that is
+//! a list or written with `!`. The first of an item's, by where
 //! it starts, is what [`Widths::interim`] answers, so that the walk reports it where it is written
 //! whether or not the item's extension finds its target, or its schema definition gives the schema
 //! anything.
@@ -167,7 +167,7 @@ impl<'p> Widths<'p> {
           self.directives(scalar.directives());
           self.clause(scalar.where_clause());
           if let Some(default) = scalar.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::Object(object) => {
@@ -188,7 +188,7 @@ impl<'p> Widths<'p> {
             self.fields(fields.target().field_definitions());
           }
           if let Some(default) = interface.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::Union(union) => {
@@ -215,7 +215,7 @@ impl<'p> Widths<'p> {
             }
           }
           if let Some(default) = enumeration.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::InputObject(input) => {
@@ -434,8 +434,8 @@ impl<'p> Widths<'p> {
 
   /// Reads a constant value and every value it holds: an enum value's path may name a type, as a
   /// `TypeRef` argument's does, a suffixed number's suffix writes its primitive width, and a shift
-  /// operator writes `u32` for its right operand's position. A typed form has no meaning yet, and
-  /// is noted; the type it writes and the values it holds are read all the same.
+  /// operator writes `u32` for its right operand's position. The type a
+  /// typed form writes is read with what it holds.
   fn value<S: AsRef<[u8]>>(&mut self, value: &ConstInputValue<S>) {
     enum Step<'v, S> {
       Value(&'v ConstInputValue<S>),

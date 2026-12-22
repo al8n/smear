@@ -42,7 +42,7 @@ use crate::graphqlx::{
   code::DiagnosticKind,
   diagnostic::{Diagnostic, Excerpt, Message},
   id::{DefId, MemberId, PoolRange, Sym, TyId, TypeExprId, dense},
-  model::{Collection, DefKind, ModelBuilder, Occurrence, Shape},
+  model::{Collection, DefKind, ModelBuilder, Occurrence, Origin, Shape},
   raw::{RawNode, RawTree},
   types::{Stop, closure::DERIVES},
 };
@@ -62,7 +62,7 @@ const MAX_LINKS: usize = 16;
 /// What a default leans on.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Need {
-  /// The default of this closed type, an instantiation of a generic definition.
+  /// The default of this closed type, an instantiation of a generic definition or an interface.
   Ty(TyId),
   /// The defaults of the fields of this definition that name no type parameter, by their types or
   /// in a head of their own defaults: one answer for every instantiation of it, and the whole
@@ -290,8 +290,9 @@ pub(super) struct Defaults {
   open_fields: Vec<MemberId>,
   /// Each such run, by its definition.
   open: BTreeMap<DefId, PoolRange>,
-  /// The output field each default that leans on types' defaults is written for, by its tree.
-  owners: BTreeMap<u32, MemberId>,
+  /// What each default that leans on types' defaults is written for, an output field or a
+  /// definition, by its tree.
+  owners: BTreeMap<u32, Link>,
   /// The written values that lean on a default, in the walk's order.
   leaning: Vec<Leaning>,
   /// The first value of each count that leans on a default there is none of.
@@ -376,6 +377,9 @@ impl Coercion<'_, '_, '_> {
         let Some(Shape::Named(def)) = self.builder.ty_shape(ty) else {
           return Ok(Known::Unmet);
         };
+        if self.builder.def_kind(def) == Some(DefKind::Interface) {
+          return self.interface_needs(def, ty, sink);
+        }
         sink.give(Needed {
           need: Need::Closed(def),
           link: None,
@@ -418,6 +422,26 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
+  /// Gives `sink` what `ty`, a non-null type of the interface `def`, needs: what its own default
+  /// does, read under the type's arguments, a step for a generic one.
+  fn interface_needs(&mut self, def: DefId, ty: TyId, sink: &mut Sink) -> Result<Known, Stop> {
+    let Some(&tree) = self.raw.def_defaults.get(&def) else {
+      return Ok(Known::Unmet);
+    };
+    if !sink.look() {
+      return Ok(Known::Unmet);
+    }
+    if self.builder.type_param_count(def) > 0 && !self.charge(1) {
+      return Err(Stop::Steps);
+    }
+    let reading = self.reading(tree, Some(ty), Some(ty));
+    sink.give(Needed {
+      need: Need::Written(reading),
+      link: Some(Link::Def(def)),
+    });
+    Ok(Known::Nothing)
+  }
+
   /// Gives `sink` what `field` of `def` needs, its type read under `of`'s arguments.
   fn give_field(
     &mut self,
@@ -456,13 +480,18 @@ impl Coercion<'_, '_, '_> {
     let Some(mut ty) = self.member_type(field) else {
       return Ok(FieldNeed::Unmet(None));
     };
+    // What is read under the arguments of an instantiation that is not read has no default: a type
+    // that names a type parameter, or a default a head of which does.
+    if self.names_param(field)
+      && let Some(of) = of
+      && self.derived_growing(of, def)
+    {
+      return Ok(FieldNeed::Unmet(Some(Need::Ty(of))));
+    }
     if !self.builder.ty_closed(ty) {
       let Some(of) = of else {
         return Ok(FieldNeed::Unmet(None));
       };
-      if self.derived_growing(of, def) {
-        return Ok(FieldNeed::Unmet(Some(Need::Ty(of))));
-      }
       let Some(under) = self.under(field, Some(ObjEnv { ty: of, def }))?.ty else {
         return Ok(FieldNeed::Unmet(None));
       };
@@ -482,8 +511,9 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// What `ty` says of its default at once: `null` for a nullable type, an empty one for a
-  /// collection, and what the fields say for an object type and an input object. An enum, a custom
-  /// scalar, an interface and a union declare theirs, which has no meaning yet: they have none.
+  /// collection, and what the fields say for an object type and an input object. An enum and a
+  /// custom scalar have one when they declare it, an interface when what it declares has what it
+  /// needs, and a union's has no meaning yet.
   fn given(&self, ty: TyId) -> Given {
     let builder: &ModelBuilder = &*self.builder;
     if !builder.ty_closed(ty) {
@@ -525,15 +555,21 @@ impl Coercion<'_, '_, '_> {
         met(
           self.primitive(def).is_some()
             || Some(def) == builtins.string
-            || Some(def) == builtins.bytes,
+            || Some(def) == builtins.bytes
+            // A built-in's is the language's, whatever a definition that replaces it writes.
+            || (self.raw.def_defaults.contains_key(&def)
+              && builder.def_origin(def) != Some(Origin::BuiltIn)),
         )
       }
-      DefKind::Enum
-      | DefKind::Interface
-      | DefKind::Union
-      | DefKind::Directive
-      | DefKind::Constant
-      | DefKind::Alias => Given::Unmet,
+      DefKind::Enum => met(self.raw.def_defaults.contains_key(&def)),
+      DefKind::Interface => {
+        if self.raw.def_defaults.contains_key(&def) && !self.derived_growing(ty, def) {
+          Given::Ask(Need::Ty(ty))
+        } else {
+          Given::Unmet
+        }
+      }
+      DefKind::Union | DefKind::Directive | DefKind::Constant | DefKind::Alias => Given::Unmet,
     }
   }
 
@@ -771,11 +807,16 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// The default of an output field whose tree is `tree`, as it is read where it is written.
+  /// The default of an output field, or of a definition, whose tree is `tree`, as it is read where
+  /// it is written.
   fn owned_reading(&mut self, tree: u32) -> Option<Reading> {
-    let &field = self.defaults.owners.get(&tree)?;
-    let ty = self.member_type(field);
-    Some(self.written_reading(tree, ty))
+    match *self.defaults.owners.get(&tree)? {
+      Link::Field(field) => {
+        let ty = self.member_type(field);
+        Some(self.written_reading(tree, ty))
+      }
+      Link::Def(def) => Some(self.definition_reading(def, tree)),
+    }
   }
 
   /// The fields of `def` that a literal that sets `fields` leaves out, to be passed.
@@ -904,7 +945,8 @@ impl Coercion<'_, '_, '_> {
 
   // ---- When the walk has ended ------------------------------------------------------------------
 
-  /// Lists the output field of each default that leans on types' defaults, by its tree.
+  /// Lists the output field, or the definition, of each default that leans on types' defaults, by
+  /// its tree.
   pub(super) fn list_owners(&mut self) {
     if !self.raw.leans {
       return;
@@ -916,8 +958,11 @@ impl Coercion<'_, '_, '_> {
         .get(tree as usize)
         .is_some_and(|tree: &RawTree| tree.leans)
       {
-        self.defaults.owners.insert(tree, member);
+        self.defaults.owners.insert(tree, Link::Field(member));
       }
+    }
+    for (&def, &tree) in &self.raw.def_defaults {
+      self.defaults.owners.insert(tree, Link::Def(def));
     }
   }
 
@@ -1135,7 +1180,7 @@ impl Coercion<'_, '_, '_> {
       return format!(
         "this default needs itself: {}; write the field, or give one of them a default that does \
          not lead back",
-        self.chain(Link::Field(owner), &links)
+        self.chain(owner, &links)
       );
     }
     let growing = self.search(missing, |coercion: &Self, need: Need| {

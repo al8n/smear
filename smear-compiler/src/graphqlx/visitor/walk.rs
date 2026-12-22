@@ -246,6 +246,13 @@ impl<'a> Walk<'a> {
         }
       }
     }
+    if let Some(default) = def.default()
+      && let Some(own) = def.contributions().next()
+      && self.writes(&own, home)
+    {
+      self.cx.contribution = Some(own);
+      self.walk_values(visitor, default, Site::TypeDefault);
+    }
     self.cx.contribution = None;
 
     visitor.exit_def(&mut self.cx, id);
@@ -319,8 +326,9 @@ impl<'a> Walk<'a> {
     self.cx.site = None;
   }
 
-  /// The value `root` and every value nested in it, in pre-order: a value, then each list or set
-  /// element, each map entry's key and then its value, or each object field's value.
+  /// The value `root` and every value nested in it, in pre-order: a value, then the type the author
+  /// wrote before it, at [`Site::ValueType`], then each list or set element, each map entry's key
+  /// and then its value, each object field's value, or what an interface's value holds.
   fn walk_values<V: Visitor + ?Sized>(&mut self, visitor: &mut V, root: ValueId, site: Site) {
     let model: &'a Model = self.model;
     self.cx.site = Some(site);
@@ -328,6 +336,10 @@ impl<'a> Walk<'a> {
     while let Some(id) = self.values.pop() {
       visitor.value(&mut self.cx, id);
       let value = model.value(id);
+      if let Some(typed) = value.typed() {
+        self.walk_types(visitor, typed, Site::ValueType);
+        self.cx.site = Some(site);
+      }
       match value.kind() {
         ValueKind::List(items) | ValueKind::Set(items) => {
           self.values.extend(items.iter().rev().copied());
@@ -343,6 +355,7 @@ impl<'a> Walk<'a> {
             self.values.push(entry.value());
           }
         }
+        ValueKind::Variant(variant) => self.values.extend(variant.value()),
         _ => {}
       }
       if let Some(expr) = value.expr() {

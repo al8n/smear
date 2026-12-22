@@ -411,6 +411,7 @@ impl ModelBuilder {
       aliased: None,
       constant_ty: None,
       constant_value: None,
+      default: None,
       applications: Run::default(),
       members: IdRange::new(0, 0),
       locations: Run::default(),
@@ -650,6 +651,20 @@ impl ModelBuilder {
       "only a constant has a constant value"
     );
     row.constant_value = Some(value);
+  }
+
+  /// Records `value` as `def`'s own default, a scalar's, an enum's or an interface's.
+  pub(crate) fn set_def_default(&mut self, def: DefId, value: ValueId) {
+    if let Some(row) = self.model.defs.get_mut(def.get() as usize) {
+      debug_assert!(
+        matches!(
+          row.kind,
+          DefKind::Scalar | DefKind::Enum | DefKind::Interface
+        ),
+        "only a scalar, an enum or an interface has a default of its own"
+      );
+      row.default = Some(value);
+    }
   }
 
   /// Whether any type alias definition has been lowered into this builder.

@@ -58,11 +58,10 @@
 //!
 //! A kind of definition this lowering does not know, which only a parser newer than the analyzer
 //! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. So is the
-//! default a scalar, an enum, an interface or a union writes at its end, which the analyzer gives
-//! no meaning yet: the report stands at the default, from its `=`, and is the file's one
-//! `unknown-item` with every other. The collect walk has reported every such form
-//! already, where it met the first of a file's, so lowering's report is made only where the walk
-//! made none.
+//! default a union writes at its end, which the analyzer gives no meaning yet: the report stands at
+//! the default, from its `=`, and is the file's one `unknown-item` with every other. The collect
+//! walk has reported every such form already, where it met the first of a file's, so lowering's
+//! report is made only where the walk made none.
 //!
 //! # The occurrences
 //!
@@ -123,16 +122,14 @@
 //! interned, with where it is written. No path in it is resolved: coercion, which runs after
 //! instantiation and knows the type expected, makes the model's values of the trees.
 //!
-//! A value may write a type before it, `Url("…")` or `Circle<f32> { r: 1 }`: its head. The form is
-//! reported as an item of a kind lowering does not know, since the analyzer gives it no meaning
-//! yet; its head, and the values it holds, are read all the same. A head is a type occurrence, and
-//! so is each type nested in one, but no walk of the model reaches them: their rows are appended
-//! after every other, the schema's included, in one block, head by head in the order the values are
-//! read, each head's in pre-order. Each path is resolved where it is read, as a written type's is,
-//! and a type argument that names nothing is reported as one is anywhere. A head's own name is
-//! resolved in silence: one that names no type leaves its occurrence unresolved, and what it does
-//! name is kept beside it, since what to say of it turns on the type expected. A head in a value
-//! past `Limits::max_values` is not read, as nothing of that value is.
+//! A value may write a type before it, `Url("…")` or `Circle<f32> { r: 1 }`: its head. A head is a
+//! type occurrence, and so is each type nested in one, but no walk of the model reaches them: their
+//! rows are appended after every other, the schema's included, in one block, head by head in the
+//! order the values are read, each head's in pre-order. Each path is resolved where it is read, as
+//! a written type's is, and a type argument that names nothing is reported as one is anywhere. A
+//! head's own name is resolved in silence: one that names no type leaves its occurrence unresolved,
+//! and what it does name is kept beside it with its path, since what to say of it turns on the type
+//! expected. A head in a value past `Limits::max_values` is not read, as nothing of that value is.
 //!
 //! A value a supplied package writes is charged its literals to `Limits::max_values`, all of them,
 //! before any of it is read: they are counted with a stack as deep as the value nests, and no
@@ -541,6 +538,8 @@ enum Occurrences {
   Applications,
   /// What each member holds, each direct member's and then its arguments'.
   Members,
+  /// The definition's own default, a scalar's, an enum's or an interface's.
+  Default,
 }
 
 /// One contribution as the second walk takes it.
@@ -599,6 +598,8 @@ struct Shape<'d, S> {
   input_values: &'d [InputValueDefinition<S>],
   /// An enum's values.
   enum_values: &'d [EnumValueDefinition<S>],
+  /// A scalar's, an enum's or an interface's own default.
+  default: Option<&'d DefaultInputValue<S>>,
 }
 
 /// Context carried while lowering a value tree inside or outside a `const { … }` block.
@@ -1016,7 +1017,6 @@ impl Lowering<'_, '_, '_> {
       TypeSystemDefinition::Type(definition) => match definition {
         TypeDefinition::Scalar(scalar) => {
           self.type_params(at, scalar.name());
-          self.definition_default(at, scalar.default_value());
         }
         TypeDefinition::Object(object) => {
           self.type_params(at, object.name());
@@ -1035,11 +1035,10 @@ impl Lowering<'_, '_, '_> {
           if let Some(fields) = interface.fields_definition() {
             self.fields(at, fields.target().field_definitions());
           }
-          self.definition_default(at, interface.default_value());
         }
         TypeDefinition::Union(union) => {
           self.type_params(at, union.name());
-          self.definition_default(at, union.default_value());
+          self.union_default(at, union.default_value());
         }
         TypeDefinition::Enum(enumeration) => {
           self.type_params(at, enumeration.name());
@@ -1049,7 +1048,6 @@ impl Lowering<'_, '_, '_> {
           if let Some(values) = enumeration.enum_values_definition() {
             self.enum_values(at, values.enum_value_definitions());
           }
-          self.definition_default(at, enumeration.default_value());
         }
         TypeDefinition::InputObject(input) => {
           self.type_params(at, input.name());
@@ -1240,10 +1238,9 @@ impl Lowering<'_, '_, '_> {
     }
   }
 
-  /// The default at the end of the scalar, enum, interface or union definition `at` writes, if it
-  /// has one: it has no meaning yet, so it is reported where it is written, from its `=`, and
-  /// nothing of it is lowered.
-  fn definition_default<S>(&mut self, at: Writer, default: Option<&DefaultInputValue<S>>) {
+  /// The default at the end of the union definition `at` writes, if it has one: it has no meaning
+  /// yet, so it is reported where it is written, from its `=`, and nothing of it is lowered.
+  fn union_default<S>(&mut self, at: Writer, default: Option<&DefaultInputValue<S>>) {
     if let Some(default) = default {
       self.unknown(at.source, *default.span());
     }
@@ -1417,6 +1414,7 @@ impl Lowering<'_, '_, '_> {
         Occurrences::Constant,
         Occurrences::Applications,
         Occurrences::Members,
+        Occurrences::Default,
       ]
     };
     for &step in steps {
@@ -1597,6 +1595,13 @@ impl Lowering<'_, '_, '_> {
         }
       }
       Occurrences::Members => self.member_occurrences(part.site, &shape),
+      Occurrences::Default => {
+        if let Some(default) = shape.default
+          && let Some(tree) = self.value(part.site, default.value(), true)
+        {
+          self.values.def_defaults.insert(part.def, tree);
+        }
+      }
     }
   }
 
@@ -1619,6 +1624,7 @@ impl Lowering<'_, '_, '_> {
               scalar.directives(),
             );
             shape.clause = scalar.where_clause();
+            shape.default = scalar.default_value();
             Some(shape)
           }
           TypeDefinition::Object(object) => {
@@ -1641,6 +1647,7 @@ impl Lowering<'_, '_, '_> {
               interface.implements(),
               interface.directives(),
             );
+            shape.default = interface.default_value();
             if let Some(fields) = interface.fields_definition() {
               shape.clause = fields.where_clause();
               shape.fields = fields.target().field_definitions();
@@ -1667,6 +1674,7 @@ impl Lowering<'_, '_, '_> {
               enumeration.implements(),
               enumeration.directives(),
             );
+            shape.default = enumeration.default_value();
             if let Some(values) = enumeration.enum_values_definition() {
               shape.enum_values = values.enum_value_definitions();
             }
@@ -3671,6 +3679,7 @@ fn shape_of<'d, S>(
     fields: &[],
     input_values: &[],
     enum_values: &[],
+    default: None,
   }
 }
 

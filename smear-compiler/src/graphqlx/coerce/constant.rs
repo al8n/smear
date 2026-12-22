@@ -1657,7 +1657,7 @@ impl Coercion<'_, '_, '_> {
         };
         match (base, value.kind) {
           // No constant is of an interface: it leans on nothing.
-          (Base::Interface(_), _) => {
+          (Base::Interface, _) => {
             self.unfit_read(ConstMismatch::Kind, ty);
             Ok(())
           }

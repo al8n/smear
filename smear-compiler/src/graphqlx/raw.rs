@@ -15,9 +15,9 @@
 //! A value may write a type before it, `Url("…")` or `Circle<f32> { r: 1 }`: its head. A head is a
 //! type occurrence like any other, a row of the model's one table of them, and so are the type
 //! arguments it writes. The rows of heads are the block at that table's end, which lowering appends
-//! once everything else is lowered, so that every phase that reads the occurrences reads them; the
-//! table keeps the walk's order without them once the last such phase is done. What a node keeps of
-//! its head is a row of the heads here.
+//! once everything else is lowered, so that every phase that reads the occurrences reads them; once
+//! the last such phase is done the ones the model's values were written with are put in the order
+//! of the values, and the rest go. What a node keeps of its head is a row of the heads here.
 //!
 //! A value a supplied package writes whose literals are more than `Limits::max_values` had left
 //! when lowering came to it is read no further: its tree is one node, a refused one, where the
@@ -269,9 +269,10 @@ pub(crate) struct RawTree {
   pub(crate) root: u32,
   pub(crate) source: u32,
   pub(crate) module: ModuleId,
-  /// Whether it stands where a value leans on types' defaults: an output field's default. There, at
-  /// any depth, an object literal may be of an object type, and a field it leaves out is the
-  /// field's own default or else its type's. Anywhere else GraphQL's rules hold.
+  /// Whether it stands where a value leans on types' defaults: an output field's default, or a
+  /// definition's own. There, at any depth, an object literal may be of an object type, and a field
+  /// it leaves out is the field's own default or else its type's. Anywhere else GraphQL's rules
+  /// hold.
   pub(crate) leans: bool,
   /// The definition whose type parameters are in scope where it is written: `None` for one the
   /// schema's applications write.
@@ -328,6 +329,8 @@ pub(crate) struct RawValues<'p> {
   pub(crate) leans: bool,
   /// Each member's default, by the member: what the walk of the members looks a default up by.
   pub(crate) defaults: BTreeMap<MemberId, u32>,
+  /// Each definition's own default, by the definition: a scalar's, an enum's or an interface's.
+  pub(crate) def_defaults: BTreeMap<DefId, u32>,
   /// Each constant's value tree, in `DefId` order.
   pub(crate) constants: Vec<(DefId, u32)>,
   /// Every argument the applications write, in the order lowering appends them: application by
@@ -366,6 +369,7 @@ impl<'p> RawValues<'p> {
       trees: Vec::new(),
       leans: false,
       defaults: BTreeMap::new(),
+      def_defaults: BTreeMap::new(),
       constants: Vec::new(),
       arguments: Vec::new(),
       texts,

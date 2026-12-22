@@ -117,6 +117,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       return PathNames::Refused;
     };
     if let Some(Shape::Named(def)) = self.builder.ty_shape(ty)
+      && self.builder.def_kind(def) == Some(DefKind::Object)
       && self.builder.type_param_count(def) > 0
     {
       let nullable = self.nullable(ty, def);

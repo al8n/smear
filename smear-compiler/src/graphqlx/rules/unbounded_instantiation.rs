@@ -3,12 +3,12 @@
 //!
 //! `begin` builds the growth graph over the whole model, the one `types::growth` builds. The
 //! analysis builds it too, after instantiation, to answer `Def::grows`, and there it also follows
-//! the types that values write, whose occurrences the finished model does not keep. So `Def::grows`
-//! holds for every definition the rule's graph finds to grow, and the two are equal for a program
-//! in which no such type grows one: a test holds them to that over the corpus. A growing
-//! edge whose two ends share a strongly connected component is the refusal: it marks the type that
-//! holds it, which keeps the least index of such an argument, and each type that holds a marked one
-//! keeps the default that fills the argument it is reported for.
+//! the types that values write, whose occurrences the finished model keeps for the values it holds
+//! alone. So `Def::grows` holds for every definition the rule's graph finds to grow, and the two
+//! are equal for a program in which no such type grows one: a test holds them to that over the
+//! corpus. A growing edge whose two ends share a strongly connected component is the refusal: it
+//! marks the type that holds it, which keeps the least index of such an argument, and each type
+//! that holds a marked one keeps the default that fills the argument it is reported for.
 //!
 //! The hooks report at a written occurrence in a followed position whose own type is marked, or
 //! holds a marked type that none of its written children's own types holds, and at the path of an
@@ -90,7 +90,7 @@ const HELD: &str = "this default holds a type argument that wraps a type paramet
 ///   whose type holds one only in what its directive's defaults filled, labelled at the default
 ///   that filled the first argument that holds one. Both at its directive's path;
 /// - the name of a definition that grows only through a type that a value writes before it, as
-///   `input Nest<T> { v: T, next: Json = Nest<[T]> {} }` does. The model does not keep where such a
+///   `input Nest<T> { v: T, next: Json = Nest<[T]> {} }` does. The model may not keep where such a
 ///   type is written, so each definition on the way around is reported, where it is defined. A
 ///   built-in one that only the root package's extension makes grow is reported where that
 ///   extension names it.
@@ -115,7 +115,7 @@ const HELD: &str = "this default holds a type argument that wraps a type paramet
 /// itself.
 ///
 /// Its graph is the one the analysis reads [`Def::grows`](crate::graphqlx::Def::grows) off, but for
-/// the types that values write, which the analysis's follows and the model does not keep: a
+/// the types that values write, which the analysis's alone follows: a
 /// definition grows when one of its type parameters lies on a cycle of it that holds a growing
 /// edge, and the rule reports where such an edge is written, or, for a definition that only the
 /// analysis's graph finds, at its name. So an analysis in which no definition grows gives the rule

@@ -541,7 +541,8 @@ impl<'a> Ty<'a> {
   /// A nullable type's is `null`, and a list's, a set's and a map's is empty. `bool`, each integer
   /// and each float, `string`, `bytes` and `char` have one; `id`, `NonZero` and `TypeRef` have none.
   /// An object type and an input object have one when every field has: the field's own, or else its
-  /// type's. A OneOf input object has none; nor has an enum, a custom scalar, an interface or a
+  /// type's. An enum and a custom scalar have one when they declare it, and an interface when it
+  /// declares one that needs no default there is none of. A OneOf input object has none; nor has a
   /// union, whose own default has no meaning yet; nor has a type that names a type parameter.
   ///
   /// A default that needs itself is none, and so is one that needs an instantiation no type writes

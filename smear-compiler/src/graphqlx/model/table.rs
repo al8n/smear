@@ -191,6 +191,8 @@ pub(super) struct DefRow {
   pub(super) constant_ty: Option<TypeExprId>,
   /// A constant's value, coerced against its type: `None` for any other kind.
   pub(super) constant_value: Option<ValueId>,
+  /// A scalar's, an enum's or an interface's own default.
+  pub(super) default: Option<ValueId>,
   /// Its applications, every contribution's, in the model's listed-application pool.
   pub(super) applications: Run,
   /// Its direct members: fields, input fields, enum values, or a directive's arguments.

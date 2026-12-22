@@ -15,6 +15,11 @@
 //! What an occurrence of a type alias makes is judged at it, as a written instantiation is, once
 //! for each check: each closed instantiation it makes is a root, with every argument written.
 //!
+//! So is the type a bare path writes where an interface's value is expected, as the `forms` module
+//! lists them, with no argument written; it is judged at its path, after every occurrence. A type
+//! that a path kept as it was written could name is judged and expanded as a derived one, and
+//! nothing is blamed for it.
+//!
 //! An instantiation's expansion reads what a copy of it needs under its arguments: each of its
 //! definition's members' types, its `implements` entries and union members, the complete type of
 //! each application on the definition or on one of its members, and each type a value written in it

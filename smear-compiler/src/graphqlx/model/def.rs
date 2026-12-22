@@ -504,6 +504,16 @@ impl<'a> Def<'a> {
     })
   }
 
+  /// Its own default, which a scalar, an enum or an interface writes at its end: `RED` of
+  /// `enum Color { RED } = RED`. `None` for one that writes none, and for a definition of any other
+  /// kind. It is what an output field of the type holds when nothing writes one, as
+  /// [`Ty::has_default`](crate::graphqlx::Ty::has_default) says; nothing fills what a caller leaves
+  /// out with it.
+  #[inline]
+  pub fn default(&self) -> Option<ValueId> {
+    self.row().default
+  }
+
   /// The locations a directive definition lists, as written; empty for every other kind.
   #[inline]
   pub fn locations(&self) -> &'a [DirectiveLocation] {
@@ -634,16 +644,16 @@ impl<'a> Def<'a> {
   ///
   /// The graph this is read off is the one
   /// [`UnboundedInstantiation`](crate::graphqlx::UnboundedInstantiation) builds, over every
-  /// package's definitions, and over the types that their values write as well, which this model
-  /// does not keep: `input Nest<T> { v: T, next: Json = Nest<[T]> {} }` grows through its default,
-  /// and the rule reports it at its name. A definition grows when one of its type parameters lies
-  /// on a cycle of that graph that holds an edge that grows. Every definition whose parameter lies
-  /// on such a cycle grows, where the rule reports the occurrence that writes the growing argument:
-  /// with `type A<T> { b: B<[T]> }` and `type B<U> { a: A<U> }` both grow, and the rule reports
-  /// `B<[T]>`. Passing a type parameter on as it is, `Swap<U, T>` inside `type Swap<T, U>`, is no
-  /// growth, and a definition with no type parameter never grows. A contribution the orphan rule
-  /// refuses grows nothing, so a growth only it writes is not counted here and the rule does not
-  /// report it; the orphan rule reports the extension.
+  /// package's definitions, and over the types that their values write as well, of which this model
+  /// keeps the ones its values were written with: `input Nest<T> { v: T, next: Json = Nest<[T]> {}
+  /// }` grows through its default, and the rule reports it at its name. A definition grows when one
+  /// of its type parameters lies on a cycle of that graph that holds an edge that grows. Every
+  /// definition whose parameter lies on such a cycle grows, where the rule reports the occurrence
+  /// that writes the growing argument: with `type A<T> { b: B<[T]> }` and `type B<U> { a: A<U> }`
+  /// both grow, and the rule reports `B<[T]>`. Passing a type parameter on as it is, `Swap<U, T>`
+  /// inside `type Swap<T, U>`, is no growth, and a definition with no type parameter never grows. A
+  /// contribution the orphan rule refuses grows nothing, so a growth only it writes is not counted
+  /// here and the rule does not report it; the orphan rule reports the extension.
   ///
   /// It is what a derived instantiation of the definition is not judged for. The analysis judges a
   /// generic definition's values, the arguments it makes required, and its entries and members, at

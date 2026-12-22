@@ -4,6 +4,19 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: GraphQLx typed values, a definition's own default and an interface's value.
+  - **A type written before a value** (`Url("…")`, `Point { x: 1 }`) says what the value is, and
+    converts nothing: it must be the type expected, an alias read as what it expands to.
+    `Value::typed()` answers it, and the walk reaches it at `Site::ValueType`. A name that is no
+    type before `{` or `(` says in its help how two elements of a list are written.
+  - **A scalar's, an enum's and an interface's own default** (`enum Color { RED } = RED`) is coerced
+    against the definition's own type, `Def::default()` answers it, and the walk reaches it at
+    `Site::TypeDefault`. `Ty::has_default()` reads it. A definition that replaces a GraphQL built-in
+    scalar declares none.
+  - **An interface's value,** in an output field's default or an interface's own, is
+    `ValueKind::Variant(VariantValue)`: `Impl` for the type's own default, `Impl { … }` or
+    `Impl(…)`. `missing-default` is said of an `Impl` that has none.
+  - A union's own default and its values are still `smear::graphqlx::unknown-item`.
 - `smear-compiler`: GraphQLx output field defaults analysis.
   - **An output field's default** (`f: Point! = { x: 1 }`), on a `type`, an `interface` and their
     extensions, is coerced against the field's type: `Member::default()` answers it. In it, at any
@@ -14,8 +27,7 @@ All notable changes to Smear are documented in this file.
     primitive's, `string`'s and `bytes`', and an object's or an input object's when each of its
     fields has one. A default that needs itself is none.
   - **Diagnostics:** `DiagnosticKind::MissingDefault` (`smear::graphqlx::missing-default`), for a
-    literal that leaves out a field with no default. A value of an interface or of a union is still
-    `smear::graphqlx::unknown-item`, at the value.
+    literal that leaves out a field with no default.
 - `smear-compiler`: GraphQLx constants and constant expressions analysis.
   - **Constants:** `DefKind::Constant`, `Def::constant()` (`Constant`), `Site::ConstantType`,
     `Site::ConstantValue`, `Expr::Constant(ConstantUse)`, and `Value::expr()`. Constants share the
@@ -42,11 +54,9 @@ All notable changes to Smear are documented in this file.
     (`smear::graphqlx::shift-out-of-range`), and `DiagnosticKind::InvalidOperand`
     (`smear::graphqlx::invalid-operand`).
 - `smear-compiler`: the type that a GraphQLx value writes before it, `Url("…")` or
-  `Circle<f32> { r: 1 }`, is analyzed as every other written type is. The value itself still has no
-  meaning, and is `smear::graphqlx::unknown-item`.
+  `Circle<f32> { r: 1 }`, is analyzed as every other written type is.
   - Its type arguments, their count, their defaults, their bounds and the limits are judged where it
-    is written, with the codes a field's type gives; a name that names no type is not reported yet.
-    What it instantiates is judged with the definition's instantiations, and
+    is written, with the codes a field's type gives. What it instantiates is judged with the definition's instantiations, and
     `Model::instantiations` lists a closed instantiation that only such a type writes.
   - The values such a value holds count toward `Limits::max_values`.
   - **Growth follows values:** `Def::grows()` answers `true` for a definition that reaches itself

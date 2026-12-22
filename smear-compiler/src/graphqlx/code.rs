@@ -210,12 +210,13 @@ pub enum DiagnosticKind {
   /// [`Options::integer_operands_in_floats`](crate::graphqlx::Options::integer_operands_in_floats)
   /// is on), or a `const { … }` block or literal inside one where a custom scalar is expected.
   InvalidOperand,
-  /// An object literal in an output field's default leaves out a field that has no default: neither
-  /// its own nor its type's, a default that leads back to itself being none. Reported once at the
-  /// literal, labelled at the first such field, or, for a default whose type names type parameters,
-  /// at each use of an instantiation whose type arguments leave that field without one. The help
-  /// names the fields that lead back, or the growing definition whose instantiation is not read.
-  /// The literal keeps what it writes.
+  /// An object literal in an output field's default, or in a definition's own, leaves out a field
+  /// that has no default: neither its own nor its type's, a default that leads back to itself being
+  /// none. Or a path there names a type for its own default, `= Impl`, and the type has none.
+  /// Reported once at the value, a literal's labelled at the first such field, or, for a default
+  /// whose type names type parameters, at each use of an instantiation whose type arguments leave
+  /// it without one. The help names what leads back, or the growing definition whose instantiation
+  /// is not read. The literal keeps what it writes.
   MissingDefault,
 
   // -- smear's rules -----------------------------------------------------------------------------

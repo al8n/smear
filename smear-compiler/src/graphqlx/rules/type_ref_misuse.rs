@@ -293,7 +293,7 @@ impl Visitor for TypeRefMisuse {
     }
     let allowed_site = match cx.site() {
       Some(Site::MemberType) => cx.member().is_some_and(holds),
-      Some(Site::AliasedType) => true,
+      Some(Site::AliasedType | Site::ValueType) => true,
       _ => false,
     };
     if place.lists && allowed_site {

@@ -89,6 +89,10 @@ pub enum Site {
   ApplicationTypeArgument,
   /// A root operation's type, written in a schema definition or extension.
   RootOperation,
+  /// A definition's own default: a scalar's, an enum's or an interface's.
+  TypeDefault,
+  /// The type written before a value, `Url` of `Url("…")`, whatever the value stands in.
+  ValueType,
 }
 
 /// A rule, or any other reader of a model: what the walk calls as it reaches each entity.
@@ -381,7 +385,7 @@ impl core::fmt::Debug for Cx<'_> {
 ///    enters that the module holds itself, [`exit_module`](Visitor::exit_module);
 /// 4. each definition it enters: [`enter_def`](Visitor::enter_def); its type parameters' defaults,
 ///    then its bounds' interfaces; its `implements` entries; its union members; its applications;
-///    its direct members; [`exit_def`](Visitor::exit_def);
+///    its direct members; its own default; [`exit_def`](Visitor::exit_def);
 /// 5. each member: [`enter_member`](Visitor::enter_member); its type; its default; its
 ///    applications; a field's arguments, each a member nested in the field;
 ///    [`exit_member`](Visitor::exit_member);
@@ -393,8 +397,9 @@ impl core::fmt::Debug for Cx<'_> {
 ///
 /// [`type_expr`](Visitor::type_expr) is called for every written type occurrence, the outermost
 /// first and then its arguments or its element, and [`value`](Visitor::value) for every value, the
-/// outermost first and then what it holds. The walk does that nesting itself, with explicit stacks:
-/// a visitor cannot miss an inner occurrence, and no input deepens the call stack.
+/// outermost first, then the type written before it, and then what it holds. The walk does that
+/// nesting itself, with explicit stacks: a visitor cannot miss an inner occurrence, and no input
+/// deepens the call stack.
 ///
 /// # What it covers
 ///

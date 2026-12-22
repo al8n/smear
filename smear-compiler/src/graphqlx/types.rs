@@ -15,8 +15,8 @@
 //!
 //! Which generic definitions grow is one fact, found once, after instantiation, by [`grow`], which
 //! marks each on the model: the `growth` graph, the one `UnboundedInstantiation` builds, but over
-//! the types that values write too, whose occurrences the finished model does not keep. Every phase
-//! after instantiation reads the mark, and `Def::grows` answers it.
+//! the types that values write too, whose occurrences the finished model keeps for the values it
+//! holds alone. Every phase after instantiation reads the mark, and `Def::grows` answers it.
 //!
 //! What each written instantiation derives through the definitions that do not grow is the
 //! `closure`, which coercion builds once its walk has ended, paying for its rebuilds from
