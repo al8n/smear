@@ -1135,7 +1135,7 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Puts back the node of `count`, whose step is paid, to be counted again.
-  fn put_back(&mut self, count: NodeCount) {
+  pub(super) fn put_back(&mut self, count: NodeCount) {
     self.counting.push(Counted::Node(NodeCount {
       paid: true,
       ..count
