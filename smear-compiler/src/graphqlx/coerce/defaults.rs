@@ -21,9 +21,10 @@
 //! read: it has no default, and neither has a field of it whose type is read under its arguments.
 //!
 //! What a definition writes closed is answered once for the definition, whatever its instantiations,
-//! and costs no step, and so does a written default against the type it is written with. A step is
-//! paid for each field read under type arguments, and for each node of a default read against
-//! another type than its own and each field it leaves out. A limit that stops an answer keeps none.
+//! and costs no step. A step is paid for each field an object literal leaves out, each time the
+//! literal is read, whatever type it is read against: no byte of the source pays for what it does
+//! not write. So is one for each field read under type arguments, and for each node of a default
+//! read against another type than its own. A limit that stops an answer keeps none.
 
 use std::{
   borrow::Cow,
@@ -577,7 +578,7 @@ impl Coercion<'_, '_, '_> {
           // A OneOf input object's field left out is absent.
           if self.one_of.binary_search(&def).is_err() {
             let mut omitted = self.omitted(def, fields);
-            while let Some(field) = self.next_omitted(&mut omitted, paid)? {
+            while let Some(field) = self.next_omitted(&mut omitted)? {
               if let Known::Unmet = self.give_field(def, ty, field, sink)? {
                 return Ok(Known::Unmet);
               }
@@ -678,9 +679,10 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// The next field that `omitted`'s literal leaves out, in member order, a step when `paid`: one it
-  /// sets no value for, and the first of its name, since no literal can set a later one.
-  fn next_omitted(&mut self, omitted: &mut Omitted, paid: bool) -> Result<Option<MemberId>, Stop> {
+  /// The next field that `omitted`'s literal leaves out, in member order: one it sets no value for,
+  /// and the first of its name, since no literal can set a later one. Each member the literal sets
+  /// no value for is a step as it is passed, paid here alone.
+  fn next_omitted(&mut self, omitted: &mut Omitted) -> Result<Option<MemberId>, Stop> {
     while omitted.members.start < omitted.members.end {
       self.types.tick();
       let field = MemberId::new(omitted.members.start);
@@ -692,17 +694,19 @@ impl Coercion<'_, '_, '_> {
         omitted.set.start = omitted.set.start.saturating_add(1);
         set = self.next_set(omitted.set);
       }
+      if set == Some(field) {
+        continue;
+      }
+      if !self.charge(1) {
+        return Err(Stop::Steps);
+      }
       let first = self
         .builder
         .member_name(field)
         .and_then(|name: Sym| self.members.get(&(omitted.def, name)));
-      if set == Some(field) || first != Some(&field) {
-        continue;
+      if first == Some(&field) {
+        return Ok(Some(field));
       }
-      if paid && !self.charge(1) {
-        return Err(Stop::Steps);
-      }
-      return Ok(Some(field));
     }
     Ok(None)
   }
@@ -719,17 +723,15 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// The first field, in member order, that a literal of `def` made against `ty`, setting `fields`,
-  /// leaves out and that has no default. Each field left out is a step where the default counted on
-  /// top is read against another type than its own.
+  /// leaves out and that has no default.
   pub(super) fn first_missing(
     &mut self,
     def: DefId,
     ty: TyId,
     fields: Fields,
   ) -> Result<Option<Missing>, Stop> {
-    let paid = self.pays();
     let mut omitted = self.omitted(def, fields);
-    while let Some(field) = self.next_omitted(&mut omitted, paid)? {
+    while let Some(field) = self.next_omitted(&mut omitted)? {
       let need = match self.field_need(def, Some(ty), field)? {
         FieldNeed::Nothing => continue,
         FieldNeed::Unmet(need) => need,

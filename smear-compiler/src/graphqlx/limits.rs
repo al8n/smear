@@ -522,13 +522,14 @@ impl Limits {
   /// value: it is `resource-limit` where its own rows meet the bound, or else at its name, and a
   /// use of it is unresolved with nothing more said.
   ///
-  /// Whether a type has a default is a step for each field of a generic definition read at an
-  /// instantiation, and, for an output field's default read against another type than the one it is
-  /// written with, for each node of it and each field its object literals leave out. An object
-  /// literal in an output field's default whose fields left out cannot be asked for within this
-  /// bound is `resource-limit`, once; and so is the first type whose answer cannot be known, where
-  /// the type is written first or at its definition's name, each type not answered from there on
-  /// having none.
+  /// In an output field's default, each field an object literal leaves out is a step each time the
+  /// literal is read, against the type it is written with or another: once where it is written, and
+  /// once where a type's default needs it. So is each node of such a default read against another
+  /// type than the one it is written with, and each field of a generic definition read at an
+  /// instantiation to say whether the type has a default. An object literal in an output field's
+  /// default whose fields left out cannot be asked for within this bound is `resource-limit`, once;
+  /// and so is the first type whose answer cannot be known, where the type is written first or at
+  /// its definition's name, each type not answered from there on having none.
   ///
   /// Nothing else takes a step, and [`max_source_bytes`](Self::max_source_bytes) bounds the rest of
   /// the work on what is written: a hexadecimal, octal or binary integer converts in one pass, and

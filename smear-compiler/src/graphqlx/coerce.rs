@@ -401,6 +401,7 @@
 //! row of a copy, its whole count charged before its first row; each read of a count while
 //! counting, and each count made already that is asked for again; each default asked for that needs
 //! itself; each required argument, and each required field of an object literal, found left out;
+//! each field an object literal in an output field's default leaves out, each time it is read;
 //! each constant; each level of list a lone value stands for in a constant's value, or in a default
 //! it leaves out; each part of a constant's value, the first time it is read at another type, a
 //! level of list there among them; each row but the first of a written use of a constant; each node
