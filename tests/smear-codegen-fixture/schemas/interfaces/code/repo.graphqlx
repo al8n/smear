@@ -1,5 +1,5 @@
-use ^::interfaces::nodes::Node
-use ^::interfaces::nodes::Resource
+use ~::nodes::Node
+use ~::nodes::Resource
 
 type Repo implements Node & Resource {
   id: ID!

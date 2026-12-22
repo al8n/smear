@@ -270,12 +270,12 @@ fn a_member_is_named_as_it_is_written() {
        ::core::option::Option<super::app::User>>>>)",
     ),
     (
-      "use ^::app::geo::User as Member\nmod geo { type User { a: Int } }\n",
+      "use ~::geo::User as Member\nmod geo { type User { a: Int } }\n",
       "Member",
       "Member(super::app::geo::User)",
     ),
     (
-      "use ^::app::geo::User as Member\nmod geo { use ^::codegen::rust\n\
+      "use ~::geo::User as Member\nmod geo { use ^::codegen::rust\n\
        type User @rust(name: \"Person\") { a: Int } }\n",
       "Member",
       "Member(super::app::geo::Person)",
@@ -358,12 +358,12 @@ impl Generator for Hooks {
 #[test]
 fn two_members_of_one_name_collide() {
   let two = "mod a { type User { x: Int } }\nmod b { type User { y: Int } }\n";
-  let text = format!("{two}union U = ^::app::a::User | ^::app::b::User\n");
+  let text = format!("{two}union U = ~::a::User | ~::b::User\n");
   let (at, _, help, labelled) = refused(&run(&text), DiagnosticKind::NameCollision);
-  assert_eq!((at, labelled), (text.find("^::app::b::User"), true));
+  assert_eq!((at, labelled), (text.find("~::b::User"), true));
   assert!(help.contains("as GeoUser"), "{help}");
 
-  let imported = format!("use ^::app::b::User as Other\n{two}union U = ^::app::a::User | Other\n");
+  let imported = format!("use ~::b::User as Other\n{two}union U = ~::a::User | Other\n");
   let output = run(&imported);
   silent(&output);
   assert_eq!(
