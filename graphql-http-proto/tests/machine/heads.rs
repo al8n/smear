@@ -99,12 +99,11 @@ fn a_head_of_the_graphql_path_is_405() {
 
 #[test]
 fn an_unsupported_type_is_415() {
-  let rows: [&[&str]; 6] = [
+  let rows: [&[&str]; 5] = [
     &[EMPTY],
     &[EMPTY, "Content-Type: text/plain"],
     &[EMPTY, "Content-Type: application/graphql"],
     &[EMPTY, "Content-Type: application/json; charset=latin1"],
-    &[EMPTY, "Content-Type: multipart/form-data; boundary=x"],
     &[EMPTY, JSON, JSON],
   ];
   for fields in rows {

@@ -500,6 +500,44 @@ fn the_client_leaves() {
   assert_eq!(reasons(&harness), [EndReason::Cancelled]);
 }
 
+#[test]
+fn a_form_over_an_event_stream() {
+  let body = concat!(
+    "--b\r\nContent-Disposition: form-data; name=\"operations\"\r\n\r\n",
+    r#"{"query":"mutation ($f: Upload!) { upload(file: $f) }","variables":{"f":null}}"#,
+    "\r\n--b\r\nContent-Disposition: form-data; name=\"map\"\r\n\r\n",
+    r#"{"0":["variables.f"]}"#,
+    "\r\n--b\r\nContent-Disposition: form-data; name=\"0\"; filename=\"a.txt\"\r\n\r\n",
+    "hello\r\n--b--\r\n",
+  );
+  let length = format!("Content-Length: {}", body.len());
+  let fields = [
+    "Content-Type: multipart/form-data; boundary=b",
+    "GraphQL-Require-Preflight: 1",
+    EXACT,
+    &length,
+  ];
+  let input = request("POST /graphql", &fields) + body;
+  let (first, rest) = input.split_at(input.find("llo\r\n").unwrap());
+  let mut harness = sent(Options::new(), first, |_| {});
+  assert_stream_begins(&harness);
+  harness.feed(rest.as_bytes());
+  let event = n(r#"{"data":{"upload":"a.txt:5"}}"#);
+  assert_stream(&harness.take_output(), false, &[K, &event, D, LAST]);
+  harness.feed(post_hello().as_bytes());
+  harness.authenticate(who(Class::Operator));
+  assert_eq!(harness.take_output(), hello(G));
+}
+
+/// The head of a stream was written, and its comment, and no event.
+fn assert_stream_begins(harness: &Harness) {
+  assert_output(
+    harness,
+    &(head(false) + "3\r\n:\n\n\r\n"),
+    "the stream begins",
+  );
+}
+
 /// Feeds a subscription to a new connection, and lets `script` run before it is known who sent it.
 fn answered_after(script: impl FnOnce(&mut Harness)) -> Harness {
   let mut harness = Harness::new(Options::new());

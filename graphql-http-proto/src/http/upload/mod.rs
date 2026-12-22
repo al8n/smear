@@ -363,3 +363,6 @@ const NOT_A_FORM: &str = "the request body is not a multipart form";
 const fn refused(sentence: &'static str) -> Step {
   Step::Refused(NotWellFormed(sentence))
 }
+
+#[cfg(all(test, feature = "std"))]
+mod tests;

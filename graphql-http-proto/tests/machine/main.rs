@@ -9,6 +9,7 @@ mod credential;
 mod cuts;
 mod downloads;
 mod drain;
+mod forms;
 mod gate;
 mod get;
 mod harness;

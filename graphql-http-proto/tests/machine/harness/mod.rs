@@ -8,6 +8,7 @@ mod downloads;
 mod ends;
 mod socket;
 mod source;
+mod uploads;
 
 use std::{collections::VecDeque, sync::Arc};
 
@@ -23,6 +24,7 @@ use clock::{TestClock, millis};
 pub use downloads::{DownloadScript, Reads};
 pub use socket::{Frame, closes, done, failed, next, subscribe, tick, ws_frame, ws_text};
 pub use source::ticks;
+pub use uploads::Reader;
 
 use crate::app::{Classes, TestApp, TestHandler};
 
@@ -50,6 +52,7 @@ pub struct Harness {
   /// The operations whose source was asked for an event, and has not given it.
   demanded: VecDeque<OpId>,
   downloads: downloads::Downloads,
+  uploads: uploads::Uploads,
   handler: TestHandler,
 }
 
@@ -83,6 +86,7 @@ impl Harness {
       inits: Vec::new(),
       demanded: VecDeque::new(),
       downloads: downloads::Downloads::default(),
+      uploads: uploads::Uploads::default(),
       handler: TestHandler::default(),
     };
     harness.assert_invariants();
@@ -109,6 +113,7 @@ impl Harness {
       }
       self.seen.push(seen);
       self.downloads.take(&action);
+      self.uploads.take(&action);
       if let Action::Authenticate {
         input: input @ AuthInput::WsInit { .. },
         ..
@@ -139,7 +144,7 @@ impl Harness {
         polls += 1;
         assert!(polls < 10_000, "a poll never does what it is wanted for");
       }
-      if self.serve_source() || self.serve_download() {
+      if self.serve_source() || self.serve_download() || self.serve_upload() {
         continue;
       }
       if matches!(

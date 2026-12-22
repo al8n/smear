@@ -1,7 +1,9 @@
 //! What the application answers, and what it was asked.
 
+use bytes_1::Bytes;
 use graphql_http_proto::{
   Action, AuthInput, Authorized, Connection, Denial, EndReason, ExchangeId, Expiry, Now, Ticket,
+  UploadContentType, UploadError, UploadId,
 };
 use graphql_proto::session::{FieldError, OpId, ResolveToken};
 
@@ -23,8 +25,9 @@ pub fn who_until(class: Class, expires: Option<Expiry>) -> Who {
   })
 }
 
-/// An [`Action`] without its payload: its kind, and what names the thing it is about.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// An [`Action`] without what cannot be compared: its kind, what names the thing it is about, and
+/// all that an upload's says.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Seen {
   Authenticate {
     ticket: Ticket,
@@ -50,6 +53,19 @@ pub enum Seen {
   CloseDownload {
     exchange: ExchangeId,
   },
+  UploadStart {
+    upload: UploadId,
+    filename: Option<Bytes>,
+    content_type: UploadContentType,
+  },
+  UploadData {
+    upload: UploadId,
+    data: Bytes,
+  },
+  UploadEnd {
+    upload: UploadId,
+    result: Result<(), UploadError>,
+  },
   Other,
 }
 
@@ -69,6 +85,20 @@ impl From<&Action<TestApp>> for Seen {
         max: max.get(),
       },
       Action::CloseDownload { exchange } => Self::CloseDownload { exchange },
+      Action::UploadStart {
+        upload,
+        ref filename,
+        ref content_type,
+      } => Self::UploadStart {
+        upload,
+        filename: filename.clone(),
+        content_type: content_type.clone(),
+      },
+      Action::UploadData { upload, ref data } => Self::UploadData {
+        upload,
+        data: data.clone(),
+      },
+      Action::UploadEnd { upload, result } => Self::UploadEnd { upload, result },
       _ => Self::Other,
     }
   }

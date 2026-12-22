@@ -1,4 +1,4 @@
-//! The application the rows talk to: two classes of principals, and four fields.
+//! The application the rows talk to: its classes of principals, and their fields.
 
 use core::fmt;
 use std::{
@@ -8,11 +8,11 @@ use std::{
 
 use bytes_1::Bytes;
 use graphql_http_proto::{
-  App, ClassConfig, Handler, Principal, RequestContext, SchemaClass, SchemaSet, WriteLeaf,
+  App, ClassConfig, Handler, Principal, RequestContext, SchemaClass, SchemaSet, UploadId, WriteLeaf,
 };
 use graphql_proto::{
   ArgumentSourceRef, FieldRequest, Leaf, Owned, SourceField,
-  coerce::{Build, Input, Literal, Refusal},
+  coerce::{Build, Input, InputKind, Literal, Refusal},
   cost::CostPolicy,
   json::{Error, Json},
   session::{FieldCx, FieldError, OpId, Resolution, Resolve, ResolveToken, Space},
@@ -20,8 +20,12 @@ use graphql_proto::{
 use smear_compiler::schema::Schema;
 use smear_parser::graphql::{Syntactic, ast::InputValue};
 
-const OPERATOR: &str = "type Query { hello: String slow: String big(n: Int!): String tag: String } \
-                        type Mutation { write(v: Int): Int } \
+const OPERATOR: &str = "scalar Upload \
+                        type Query { hello: String slow: String big(n: Int!): String tag: String \
+                          peek(file: Upload!): String } \
+                        type Mutation { write(v: Int): Int upload(file: Upload!): String \
+                          uploads(files: [Upload!]!): [String] \
+                          two(a: Upload!, b: Upload!): [String] } \
                         type Subscription { ticks(n: Int): Int }";
 const AGENT: &str = "type Query { hello: String slow: String big(n: Int!): String tag: String } \
                      type Subscription { ticks(n: Int): Int }";
@@ -114,6 +118,9 @@ pub enum TestValue {
   Null,
   Int(i32),
   Text(String),
+  /// The upload with this number.
+  Opaque(u32),
+  List(Vec<TestValue>),
 }
 
 pub struct TestSpace;
@@ -145,16 +152,19 @@ impl Build for TestSpace {
     TestValue::Text(name.to_owned())
   }
 
-  fn list(&mut self, _: Vec<TestValue>) -> TestValue {
-    TestValue::Null
+  fn list(&mut self, items: Vec<TestValue>) -> TestValue {
+    TestValue::List(items)
   }
 
   fn object(&mut self, _: Vec<(&str, TestValue)>) -> TestValue {
     TestValue::Null
   }
 
-  fn custom_scalar(&mut self, _: &str, _: &impl Input) -> Result<TestValue, Refusal> {
-    Err(Refusal::new("unsupported"))
+  fn custom_scalar(&mut self, name: &str, value: &impl Input) -> Result<TestValue, Refusal> {
+    match (name, value.kind()) {
+      ("Upload", InputKind::Opaque(upload)) => Ok(TestValue::Opaque(upload)),
+      _ => Err(Refusal::new("unsupported")),
+    }
   }
 
   fn custom_scalar_literal(&mut self, _: &str, _: &impl Literal) -> Result<TestValue, Refusal> {
@@ -174,16 +184,22 @@ impl Space for TestSpace {
   fn as_str<'a>(&'a self, value: &'a TestValue) -> Option<&'a str> {
     match value {
       TestValue::Text(text) => Some(text),
-      TestValue::Null | TestValue::Int(_) => None,
+      TestValue::Null | TestValue::Int(_) | TestValue::Opaque(_) | TestValue::List(_) => None,
     }
   }
 
-  fn list_len(&self, _: &TestValue) -> Option<usize> {
-    None
+  fn list_len(&self, value: &TestValue) -> Option<usize> {
+    match value {
+      TestValue::List(items) => Some(items.len()),
+      _ => None,
+    }
   }
 
-  fn list_item(&mut self, _: &TestValue, _: usize) -> TestValue {
-    TestValue::Null
+  fn list_item(&mut self, value: &TestValue, index: usize) -> TestValue {
+    match value {
+      TestValue::List(items) => items[index].clone(),
+      value => panic!("{value:?} has no items"),
+    }
   }
 
   fn type_name<'a>(&'a self, _: &'a TestValue) -> Option<&'a str> {
@@ -201,6 +217,7 @@ impl WriteLeaf for TestSpace {
       TestValue::Null => json.null(),
       TestValue::Int(n) => json.int_leaf(i64::from(*n)),
       TestValue::Text(text) => json.string(text),
+      TestValue::Opaque(_) | TestValue::List(_) => panic!("{value:?} is no leaf"),
     }
   }
 }
@@ -210,6 +227,15 @@ pub struct Waiting {
   /// Its response key.
   pub key: String,
   pub token: ResolveToken,
+}
+
+/// A field that reads uploads, and waits for its value too.
+pub struct Attached {
+  /// Its response key.
+  pub key: String,
+  pub op: OpId,
+  /// Each upload, and the number it has in the variables.
+  pub uploads: Vec<(u32, UploadId)>,
 }
 
 /// What the source of a subscription does.
@@ -235,12 +261,13 @@ pub enum SourceStep {
 }
 
 /// `hello`, `big` and `tag` answer at once, and so does `ticks` with its event. `slow` and `write`
-/// wait.
+/// wait, and so does each field that takes uploads.
 #[derive(Default)]
 pub struct TestHandler {
   /// How often an operation began.
   pub begun: usize,
   pub waiting: Vec<Waiting>,
+  pub attached: Vec<Attached>,
   pub sources: Vec<Source>,
 }
 
@@ -273,7 +300,31 @@ impl Resolve<'static, Bytes, TestSpace, RequestContext<TestApp>, Owned<Bytes>> f
         Resolution::Value(TestValue::Text(String::from_utf8(tag.to_vec()).unwrap()))
       }
       "ticks" => Resolution::Value(field.parent_value().clone()),
-      _ => {
+      name => {
+        if matches!(name, "upload" | "peek" | "uploads" | "two") {
+          let mut numbers = Vec::new();
+          let mut index = 0;
+          while let Some(argument) = field.arguments().get(index) {
+            let ArgumentSourceRef::Variable(variable) = argument.source() else {
+              panic!("an upload is a variable");
+            };
+            match variable.value() {
+              TestValue::Opaque(upload) => numbers.push(*upload),
+              TestValue::List(items) => numbers.extend(items.iter().map(|item| match item {
+                TestValue::Opaque(upload) => *upload,
+                item => panic!("{item:?} is no upload"),
+              })),
+              value => panic!("{value:?} is no upload"),
+            }
+            index += 1;
+          }
+          let upload = |number| (number, cx.context().upload(number).unwrap());
+          self.attached.push(Attached {
+            key: field.path().to_string(),
+            op: cx.op(),
+            uploads: numbers.into_iter().map(upload).collect(),
+          });
+        }
         self.waiting.push(Waiting {
           key: field.path().to_string(),
           token: cx.token(),
