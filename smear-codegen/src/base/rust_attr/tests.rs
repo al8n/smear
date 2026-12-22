@@ -652,3 +652,63 @@ fn singular_reads_item() {
     ]
   );
 }
+
+#[test]
+fn presence_stands_where_absent_and_null_differ() {
+  /// The input object of each row whose fields are asked for.
+  const OWNER: &str = "I";
+  let kept: &[(&str, &[&str])] = &[
+    ("input I { a: Int @rust(presence: true) }", &["a"]),
+    (
+      "input I @rust(presence: true) { a: Int  b: Int!  c: Int = 1  d: Int @rust(presence: false)  \
+       e: Int @rust(default: \"None\") }",
+      &["a"],
+    ),
+    (
+      "input I<T> @rust(presence: true) { eq: T  all: [T!]  n: T! }",
+      &["eq", "all"],
+    ),
+    (
+      "input I { a: Int }\nextend input I @rust(presence: true)",
+      &["a"],
+    ),
+    ("input I { a: Int! @rust(presence: false) }", &[]),
+  ];
+  for (schema, expected) in kept {
+    let run = Run::new(&format!("{schema}\ntype Query {{ ok: Int }}\n"));
+    assert!(run.reported.is_empty(), "{schema}: {:#?}", run.reported);
+    let Place::Def(owner) = run.def(OWNER) else {
+      unreachable!()
+    };
+    let model = run.model();
+    let found: Vec<&str> = model
+      .def(owner)
+      .input_fields()
+      .into_iter()
+      .filter(|&field| run.tables.rust_attrs().presence(field))
+      .map(|field| model.member(field).name())
+      .collect();
+    assert_eq!(found, *expected, "{schema}");
+  }
+
+  for schema in [
+    "input I { a: Int! @rust(presence: true) }",
+    "input I { a: Int = 1 @rust(presence: true) }",
+    "input I { a: Int @rust(presence: true, default: \"None\") }",
+    "input I @oneOf { a: Int @rust(presence: true)  b: Int }",
+    "input I @oneOf @rust(presence: true) { a: Int  b: Int }",
+    "type T { a: Int @rust(presence: true) }",
+    "type T @rust(presence: true) { a: Int }",
+    "enum E { A @rust(presence: false) }",
+    "scalar S @extern(lang: \"rust\", type: \"u8\") @rust(presence: true)",
+  ] {
+    let run = Run::new(&format!("{schema}\ntype Query {{ ok: Int }}\n"));
+    assert_eq!(
+      run.spots(DiagnosticKind::RustMisuse),
+      [run.at("presence:")],
+      "{schema}: {:#?}",
+      run.reported
+    );
+    assert_eq!(run.reported.len(), 1, "{schema}: {:#?}", run.reported);
+  }
+}

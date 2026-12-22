@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use smear_compiler::graphqlx::{
   Application, ApplicationArgument, ApplicationId, Cx, Def, DefId, DefKind, Diagnostic,
-  DirectiveLocation, MemberId, MemberKind, Model, PackageKind, Resolution, SourceMap, ValueKind,
+  DirectiveLocation, MemberId, MemberKind, Model, PackageKind, Resolution, SourceMap, TyKind,
+  ValueKind,
 };
 use syn::{Expr, ExprPath, Ident, Type};
 use tokora::diagnostic::Location;
@@ -31,8 +32,8 @@ pub(crate) enum Place {
   Member(MemberId),
 }
 
-/// What `@rust` says, by place: the names, the singulars and the defaults that Part 1 reads, and
-/// Part 2's arguments, judged and kept parsed.
+/// What `@rust` says, by place: the names, the singulars, the defaults and the presences that Part 1
+/// reads, and Part 2's arguments, judged and kept parsed.
 ///
 /// It has no `Default` impl, so that `default(member)` hides nothing.
 pub(crate) struct RustAttrs {
@@ -41,6 +42,10 @@ pub(crate) struct RustAttrs {
   defaults: BTreeMap<MemberId, (Expr, Location)>,
   /// Part 2 reads a scalar's view, literal constructor and collection fact.
   scalars: BTreeMap<DefId, ScalarFacts>,
+  /// What `@rust(presence:)` says at each place that writes it, and that it applies at.
+  written_presence: BTreeMap<Place, bool>,
+  /// The input fields that tell absent from null.
+  presence: BTreeSet<MemberId>,
   /// Each place an `@rust` was read at: a second one there is refused.
   read: BTreeSet<Place>,
 }
@@ -78,18 +83,28 @@ impl RustAttrs {
     self.defaults.get(&member).map(|(expr, _)| expr)
   }
 
+  /// Whether the input field `member` tells absent from null, by its own `@rust(presence:)` or its
+  /// input object's.
+  #[cfg_attr(not(test), expect(dead_code, reason = "the type mapping asks it"))]
+  pub(crate) fn presence(&self, member: MemberId) -> bool {
+    self.presence.contains(&member)
+  }
+
   /// Stage 1: judges every `@rust` a supplied package writes, wherever it stands, reporting what
   /// is refused, and reports every application of `@default`, which this release does not read.
   ///
   /// It reads each definition's applications, then each of its members', a directive definition's
   /// arguments among them, with each field's arguments after the field's, and last the schema's:
-  /// every place smear's walk reaches an application at.
+  /// every place smear's walk reaches an application at. Which fields of an input object tell absent
+  /// from null is decided once its own applications and its fields' are read.
   pub(crate) fn read(cx: &mut Cx<'_>, lookups: Lookups) -> Self {
     let mut attrs = Self {
       names: BTreeMap::new(),
       items: BTreeMap::new(),
       defaults: BTreeMap::new(),
       scalars: BTreeMap::new(),
+      written_presence: BTreeMap::new(),
+      presence: BTreeSet::new(),
       read: BTreeSet::new(),
     };
     if lookups.rust.is_none() && lookups.default.is_none() {
@@ -98,7 +113,8 @@ impl RustAttrs {
     let (model, sources) = (cx.model(), cx.sources());
     for id in model.defs() {
       let def = model.def(id);
-      let subject = Subject::of_def(def);
+      let one_of = is_one_of(model, sources, def);
+      let subject = Subject::of_def(def, one_of);
       for &application in def.applications() {
         attrs.read_application(
           cx,
@@ -109,7 +125,6 @@ impl RustAttrs {
           application,
         );
       }
-      let one_of_owner = is_one_of(model, sources, def);
       let members = def
         .fields()
         .into_iter()
@@ -117,10 +132,13 @@ impl RustAttrs {
         .chain(def.enum_values())
         .chain(def.arguments());
       for id in members {
-        attrs.read_member(cx, lookups, (model, sources), id, one_of_owner);
+        attrs.read_member(cx, lookups, (model, sources), id, one_of);
         for argument in model.member(id).arguments() {
           attrs.read_member(cx, lookups, (model, sources), argument, false);
         }
+      }
+      if def.kind() == DefKind::InputObject && !one_of {
+        attrs.settle_presence(model, id);
       }
     }
     for &application in model.schema().applications() {
@@ -134,6 +152,23 @@ impl RustAttrs {
       );
     }
     attrs
+  }
+
+  /// Decides which fields of the input object `id` tell absent from null: each that asks for it, or
+  /// that says nothing in an object that asks, and that has a use for it. A field whose type did
+  /// not resolve has none.
+  fn settle_presence(&mut self, model: &Model, id: DefId) {
+    let object = self.written_presence.get(&Place::Def(id)) == Some(&true);
+    for member in model.def(id).input_fields() {
+      let own = self.written_presence.get(&Place::Member(member)).copied();
+      let has_default = model.member(member).default().is_some() || self.default(member).is_some();
+      if own.unwrap_or(object)
+        && let Some(non_null) = written_non_null(model, member)
+        && settled(non_null, has_default).is_none()
+      {
+        self.presence.insert(member);
+      }
+    }
   }
 
   /// Judges the applications on the member `id`, whose owner is a `@oneOf` input object when
@@ -151,6 +186,8 @@ impl RustAttrs {
       kind: member.kind(),
       one_of_owner,
       bare_param: crate::kinds::ctor::is_bare_param(model, id),
+      non_null: written_non_null(model, id),
+      has_default: member.default().is_some(),
     };
     for &application in member.applications() {
       self.read_application(
@@ -323,6 +360,9 @@ impl RustAttrs {
       ("copy", Value::Flag(flag)) => self.scalar(place).copy = *flag,
       ("literalConst", Value::Flag(flag)) => self.scalar(place).literal_const = *flag,
       ("collection", Value::Flag(flag)) => self.scalar(place).collection = *flag,
+      ("presence", Value::Flag(flag)) => {
+        self.written_presence.insert(place, *flag);
+      }
       _ => {}
     }
     Ok(())
@@ -343,14 +383,18 @@ enum Subject {
   /// A scalar: whether it has an `@extern(lang: "rust")` of its own, and whether it is a `@map` or
   /// `@set` scalar.
   Scalar { rust_extern: bool, collection: bool },
-  /// An object, an interface, a union, an enum or an input object, of this kind.
-  Type(DefKind),
-  /// A member: its kind, whether its owner is a `@oneOf` input object, and whether its type is a
-  /// bare nullable type parameter `T` (design §8.1, CG2).
+  /// An object, an interface, a union, an enum or an input object: its kind, and whether it is a
+  /// `@oneOf` input object.
+  Type { kind: DefKind, one_of: bool },
+  /// A member: its kind, whether its owner is a `@oneOf` input object, whether its type is a bare
+  /// nullable type parameter `T`, whether it is non-null, `None` when its type did not resolve, and
+  /// whether the schema gives it a default.
   Member {
     kind: MemberKind,
     one_of_owner: bool,
     bare_param: bool,
+    non_null: Option<bool>,
+    has_default: bool,
   },
   /// The schema.
   Schema,
@@ -360,7 +404,8 @@ enum Subject {
 }
 
 impl Subject {
-  fn of_def(def: Def<'_>) -> Self {
+  /// `def`, a `@oneOf` input object when `one_of` says so.
+  fn of_def(def: Def<'_>, one_of: bool) -> Self {
     match def.kind() {
       DefKind::Scalar => Self::Scalar {
         rust_extern: def.externs().any(|found| found.lang() == "rust"),
@@ -370,7 +415,7 @@ impl Subject {
       | DefKind::Interface
       | DefKind::Union
       | DefKind::Enum
-      | DefKind::InputObject) => Self::Type(kind),
+      | DefKind::InputObject) => Self::Type { kind, one_of },
       kind => Self::Other(kind),
     }
   }
@@ -392,7 +437,7 @@ impl Subject {
           _ => None,
         };
       }
-      Self::Type(kind) | Self::Other(kind) => kind,
+      Self::Type { kind, .. } | Self::Other(kind) => kind,
     };
     match kind {
       DefKind::Object => Some((DirectiveLocation::Object, "an object type")),
@@ -441,7 +486,7 @@ impl Value<'_> {
 enum Takes {
   /// A string: `name`, `item`, `view`, `via`, `literal` and `default`.
   Text,
-  /// A boolean: `viaConst`, `copy`, `literalConst` and `collection`.
+  /// A boolean: `viaConst`, `copy`, `literalConst`, `collection` and `presence`.
   Flag,
 }
 
@@ -460,7 +505,7 @@ impl Takes {
 fn takes(name: &str) -> Option<Takes> {
   match name {
     "name" | "item" | "view" | "via" | "literal" | "default" => Some(Takes::Text),
-    "viaConst" | "copy" | "literalConst" | "collection" => Some(Takes::Flag),
+    "viaConst" | "copy" | "literalConst" | "collection" | "presence" => Some(Takes::Flag),
     _ => None,
   }
 }
@@ -505,6 +550,29 @@ fn given<'a>(model: &'a Model, application: &Application<'a>) -> Vec<Given<'a>> 
     .collect()
 }
 
+/// Whether `member` is written non-null, or `None` when its type did not resolve.
+fn written_non_null(model: &Model, member: MemberId) -> Option<bool> {
+  let ty = model.ty(model.type_expr(model.member(member).ty()?).ty());
+  (!matches!(ty.kind(), TyKind::Unresolved)).then(|| ty.non_null())
+}
+
+/// Why an input field has no use for a `Presence`, or `None` when it has: the one rule of a field's
+/// `presence` and of its input object's. `has_default` counts `@rust(default:)` too.
+const fn settled(non_null: bool, has_default: bool) -> Option<&'static str> {
+  if non_null {
+    return Some(
+      "a non-null field is always written, so it has no absent and no null to tell apart",
+    );
+  }
+  if has_default {
+    return Some(
+      "an absent field takes its default and a written null is `None`, so `Option` tells the two \
+       apart already",
+    );
+  }
+  None
+}
+
 /// Why `one` does not apply on `subject`, or `None` when it does (design §9's table).
 fn misuse(subject: &Subject, one: &Given<'_>, all: &[Given<'_>]) -> Option<&'static str> {
   let has = |name: &str| all.iter().any(|other| other.name == name);
@@ -517,7 +585,7 @@ fn misuse(subject: &Subject, one: &Given<'_>, all: &[Given<'_>]) -> Option<&'sta
   );
   let fine = match one.name {
     "name" => match subject {
-      Subject::Type(_) => true,
+      Subject::Type { .. } => true,
       Subject::Member { kind, .. } => matches!(
         kind,
         MemberKind::Field | MemberKind::InputField | MemberKind::EnumValue
@@ -536,6 +604,7 @@ fn misuse(subject: &Subject, one: &Given<'_>, all: &[Given<'_>]) -> Option<&'sta
         kind: MemberKind::Field | MemberKind::InputField,
         one_of_owner,
         bare_param,
+        ..
       } => {
         if *one_of_owner {
           return Some(
@@ -595,6 +664,36 @@ fn misuse(subject: &Subject, one: &Given<'_>, all: &[Given<'_>]) -> Option<&'sta
       }
       rust_scalar
     }
+    "presence" => match subject {
+      Subject::Member {
+        kind: MemberKind::InputField,
+        one_of_owner: true,
+        ..
+      }
+      | Subject::Type { one_of: true, .. } => {
+        return Some(
+          "a `@oneOf` input object has the one field that is written, and it has a value",
+        );
+      }
+      Subject::Member {
+        kind: MemberKind::InputField,
+        non_null,
+        has_default,
+        ..
+      } => {
+        if let (Value::Flag(true), Some(non_null)) = (&one.value, *non_null)
+          && let Some(reason) = settled(non_null, *has_default || has("default"))
+        {
+          return Some(reason);
+        }
+        true
+      }
+      Subject::Type {
+        kind: DefKind::InputObject,
+        ..
+      } => true,
+      _ => false,
+    },
     // An argument a later base adds: smear judges the directive's own arguments.
     _ => true,
   };
@@ -603,6 +702,10 @@ fn misuse(subject: &Subject, one: &Given<'_>, all: &[Given<'_>]) -> Option<&'sta
   } else {
     Some(match one.name {
       "name" => "`name` is the Rust name of an item, a field or a variant, and a scalar has none",
+      "presence" => {
+        "a result says what was not selected by its partial type, so only an input field can be \
+         absent"
+      }
       "item" | "default" => "`item` and `default` apply to a field or an input field",
       _ if matches!(subject, Subject::Scalar { .. }) => {
         "this argument records a fact of the Rust type of a scalar that has an \

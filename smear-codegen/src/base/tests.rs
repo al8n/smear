@@ -130,6 +130,7 @@ fn the_package_defines_what_section_9_lists() {
     ("literalConst", boolean),
     ("collection", boolean),
     ("default", string),
+    ("presence", boolean),
   ]
   .into_iter()
   .map(|(name, ty)| (name.to_owned(), ty.to_owned(), false))

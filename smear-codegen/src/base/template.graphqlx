@@ -22,6 +22,8 @@ directive @$RUST$(
   collection: ^::core::bool
   "A Rust expression for this field's default: the field's whole value, an `Option` on a nullable field."
   default: ^::alloc::string
+  "Whether this input field tells absent from null: its Rust type is then vitrina's `Presence`. On an input object, it stands for each nullable field that has no default. A field written as a bare type parameter then needs a nullable argument."
+  presence: ^::core::bool
 ) on SCALAR | OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | FIELD_DEFINITION | INPUT_FIELD_DEFINITION | ENUM_VALUE
 
 "Any literal, kept as written: the type of `@$DEFAULT$`'s value, which smear coerces against the field's own type."

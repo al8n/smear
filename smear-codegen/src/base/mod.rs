@@ -120,7 +120,7 @@ pub(crate) fn verify(cx: &mut Cx<'_>, lookups: Lookups) {
   if let Some(rust) = lookups.rust {
     for argument in model.def(rust).arguments() {
       let expected = match model.member(argument).name() {
-        "viaConst" | "copy" | "literalConst" | "collection" => boolean,
+        "viaConst" | "copy" | "literalConst" | "collection" | "presence" => boolean,
         _ => string,
       };
       takes.push((argument, expected));
