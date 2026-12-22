@@ -18,9 +18,10 @@ All notable changes to Smear are documented in this file.
   - **What a use answers for:** an occurrence of an alias is judged for the types its expansion
     makes, once for each check. A type the alias's definition writes whole, or an argument of the
     occurrence, is judged where it is written, whether or not the alias is used. An argument the
-    expansion discards makes no definition grow and no compile-time metadata a runtime type. With or
-    without an alias, a type a default derives is left to the occurrence that has it, whatever the
-    `!` of either, so that its mistake is reported once.
+    expansion discards makes no definition grow; and an executable directive's own type parameter
+    that only such an argument names receives no value at run time. With or without an alias, a type
+    a default derives is left to the occurrence that has it, whatever the `!` of either, so that its
+    mistake is reported once.
   - **`Model::satisfies`** no longer counts an `implements` entry or a bound whose type did not
     resolve, as `Model::satisfies_ty` counts none.
   - **Diagnostics:** `DiagnosticKind::AliasCycle` (`smear::graphqlx::alias-cycle`, reported once
