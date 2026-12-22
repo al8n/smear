@@ -1831,7 +1831,7 @@ fn zero_recursion_2_pow_17_chain_on_2mib_thread() {
 #[test]
 fn generic_instantiations_written_derived_and_dc24() {
   let ok = "\
-    input Box<T> { x: T = const { 1 + 2 } }\n\
+    input Box<T = u8> { x: T = const { 1 + 2 } }\n\
     type Query { f(b: Box<u8>): Int }\n";
   let r = analyze_text(ok);
   assert!(clean(&r), "{:#?}", r.diagnostics());
@@ -1851,29 +1851,29 @@ fn generic_instantiations_written_derived_and_dc24() {
   // written occurrence, labelled at the value inside the generic definition).
   assert_eq!(
     codes(&analyze_text(
-      "input Box<T> { x: T = const { 1 + 2 } }\ntype Query { f(b: Box<string>): Int }\n"
+      "input Box<T = u8> { x: T = const { 1 + 2 } }\ntype Query { f(b: Box<string>): Int }\n"
     )),
     [DEFAULT]
   );
   assert_eq!(
     codes(&analyze_text(
-      "scalar Json\ninput Box<T> { x: T = const { 1 + 2 } }\ntype Query { f(b: Box<Json>): Int }\n"
+      "scalar Json\ninput Box<T = u8> { x: T = const { 1 + 2 } }\ntype Query { f(b: Box<Json>): Int }\n"
     )),
     [DEFAULT]
   );
   assert_eq!(
     codes(&analyze_text(
-      "input Over<T> { x: T = const { 200 + 200 } }\ntype Query { f(b: Over<u8>): Int }\n"
+      "input Over<T = u16> { x: T = const { 200 + 200 } }\ntype Query { f(b: Over<u8>): Int }\n"
     )),
     [DEFAULT]
   );
   assert!(clean(&analyze_text(
-    "input Over<T> { x: T = const { 200 + 200 } }\ntype Query { f(b: Over<u16>): Int }\n"
+    "input Over<T = u16> { x: T = const { 200 + 200 } }\ntype Query { f(b: Over<u16>): Int }\n"
   )));
 
   // D11 derived instantiation reports at written occurrence `Wrap<string>`.
   let derived = "\
-    input Box<T> { x: T = const { 1 + 2 } }\n\
+    input Box<T = u8> { x: T = const { 1 + 2 } }\n\
     input Wrap<T> { b: Box<T> }\n\
     type Query { f(w: Wrap<string>): Int }\n";
   let r = analyze_text(derived);
@@ -1883,7 +1883,8 @@ fn generic_instantiations_written_derived_and_dc24() {
     at(schema_file(&r), derived, "Wrap<string>", 0)
   );
 
-  // `max_expression_steps` exhaustion at instantiation reports `resource-limit`.
+  // `max_expression_steps` exhaustion is `resource-limit` once, where the default is written:
+  // `Box<u8>` reads it as `Box` itself does.
   let r = analyze_opts(
     ok,
     &Limits::new().with_max_expression_steps(0),
@@ -1893,7 +1894,7 @@ fn generic_instantiations_written_derived_and_dc24() {
 
   // Filling an omitted generic default copies the computed expression value cleanly.
   let fill = "\
-    input Box<T> { x: T = const { 1 + 2 } }\n\
+    input Box<T = u8> { x: T = const { 1 + 2 } }\n\
     input Use { b: Box<u8> = {} }\n\
     type Query { ok: Int }\n";
   let r = analyze_text(fill);
@@ -1993,7 +1994,7 @@ fn ambiguous_glob_in_nonmaterializing_and_generic_blocks_reports() {
     use b::*\n\
     const BAD_EXPR: bytes = [const { K + 1 }]\n\
     const BAD_DIRECT: bytes = [K]\n\
-    input G<T> { x: T = const { K + 1 } }\n\
+    input G<T = u8> { x: T = const { K + 1 } }\n\
     type Query { ok(g: G<u8>): Int }\n";
   let r = analyze_text(src);
   let found = codes(&r);
@@ -2011,7 +2012,7 @@ fn generic_instantiation_judgment_does_not_bloat_model_magnitudes() {
   let payload = "a".repeat(1024);
   let mut src = format!(
     "const BIG_STR: String = \"{payload}\"\n\
-     input Inner<A, B, C, D> {{\n\
+     input Inner<A = bytes, B = bytes, C = bytes, D = bytes> {{\n\
        plain: A = \"{payload}\"\n\
        prefixed: B = const {{ b\"{payload}\" }}\n\
        expr_bytes: C = [const {{ 1 + 2 }}, const {{ 3 + 4 }}]\n\
@@ -2045,7 +2046,7 @@ fn custom_scalar_refuses_nested_const_block_in_all_contexts() {
     "scalar Json\nconst META: Json = { n: const { 1 / 0 } }\ntype Query { ok: Int }\n",
     "scalar Json\nconst META: Json = [const { 1 + 1 }]\ntype Query { ok: Int }\n",
     "scalar Json\ninput I { j: Json = { n: const { 1 + 2 } } }\ntype Query { ok: Int }\n",
-    "scalar Json\ninput G<T> { j: T = { n: const { 1 + 2 } } }\ntype Query { ok(g: G<Json>): Int }\n",
+    "scalar Json\ninput G<T = Json> { j: T = { n: const { 1 + 2 } } }\ntype Query { ok(g: G<Json>): Int }\n",
   ] {
     let r = analyze_text(src);
     let found = codes(&r);
@@ -2115,7 +2116,7 @@ fn over_scalars(definitions: &str, n: usize, argument: impl Fn(&str) -> String) 
 fn failing(n: usize, operators: usize) -> String {
   let definitions = format!(
     "input Inner<T> {{ n: i32  t: T }}\n\
-     input Outer<T> {{ inner: Inner<T> = {{ n: const {{ false{} }} }} }}\n",
+     input Outer<T = S0> {{ inner: Inner<T> = {{ n: const {{ false{} }} }} }}\n",
     " + 1".repeat(operators)
   );
   over_scalars(&definitions, n, |scalar: &str| format!("Outer<{scalar}>"))
@@ -2135,7 +2136,7 @@ fn a_judged_bytes_list_is_read_once() {
   let make = |n: usize| {
     let definitions = format!(
       "input Inner<A, B> {{ a: A  b: B }}\n\
-       input Outer<A, B> {{ p: Inner<A, B> = {{ b: [const {{ 1 + 2 }}{}] }} }}\n",
+       input Outer<A = S0, B = bytes> {{ p: Inner<A, B> = {{ b: [const {{ 1 + 2 }}{}] }} }}\n",
       " 0".repeat(n)
     );
     over_scalars(&definitions, n, |scalar: &str| {
@@ -2149,25 +2150,25 @@ fn a_judged_bytes_list_is_read_once() {
 
 #[test]
 fn each_reading_pays_an_expressions_steps_again() {
-  // `Inner<S0, u8>` to `Inner<S9, u8>` are ten types, and the default is read at each. `1 + 2`
-  // costs four steps: one, a limb of each operand, and a limb of the result.
+  // `Inner<S0, u8>` to `Inner<S9, u8>` are ten types, and the default is read at each, and once
+  // more by its own definition, at `Inner<i32, u8>`. `1 + 2` costs four steps: one, a limb of each operand, and a limb of the result.
   let text = over_scalars(
     "input Inner<A, B> { s: A  n: B }\n\
-     input Outer<A, B> { p: Inner<A, B> = { n: const { 1 + 2 } } }\n",
+     input Outer<A = i32, B = u8> { p: Inner<A, B> = { n: const { 1 + 2 } } }\n",
     10,
     |scalar: &str| format!("Outer<{scalar}, u8>"),
   );
   let paid = analyze_opts(
     &text,
-    &Limits::new().with_max_expression_steps(40),
+    &Limits::new().with_max_expression_steps(44),
     &Options::new(),
   );
   assert!(clean(&paid), "{:#?}", paid.diagnostics());
-  assert_eq!(test_support::spent(&paid).expression_steps, 40);
+  assert_eq!(test_support::spent(&paid).expression_steps, 44);
 
   let short = analyze_opts(
     &text,
-    &Limits::new().with_max_expression_steps(39),
+    &Limits::new().with_max_expression_steps(43),
     &Options::new(),
   );
   assert_eq!(codes(&short), [LIMIT]);
@@ -2179,9 +2180,10 @@ fn each_reading_pays_an_expressions_steps_again() {
 
 #[test]
 fn instantiations_that_read_a_default_alike_pay_once() {
-  // Ten instantiations that give the default one type, `u8`, are one reading.
+  // Ten instantiations that give the default one type, `u8`, are one reading, and `Box`'s own
+  // definition reads it so too: it alone says that no step was left.
   let text = over_scalars(
-    "input Box<A, B> { a: A  x: B = const { 1 + 2 } }\n",
+    "input Box<A, B = u8> { a: A  x: B = const { 1 + 2 } }\n",
     10,
     |scalar: &str| format!("Box<{scalar}, u8>"),
   );
@@ -2197,13 +2199,17 @@ fn instantiations_that_read_a_default_alike_pay_once() {
     &Limits::new().with_max_expression_steps(3),
     &Options::new(),
   );
-  assert_eq!(codes(&short), [LIMIT; 10]);
+  assert_eq!(codes(&short), [LIMIT]);
+  assert_eq!(
+    reported(&short)[0].primary(),
+    at(schema_file(&short), &text, "const { 1 + 2 }", 0)
+  );
 }
 
 #[test]
 fn a_long_expression_is_paid_by_the_node_in_a_check() {
   // A value against a type that names a type parameter is kept as written, so the walk never reads
-  // the expression, and the check at `Outer<S0>` is its first reader.
+  // the expression, and `Outer`'s own check, under its default type `S0`, is its first reader.
   let text = failing(1, 500);
   let short = analyze_opts(
     &text,

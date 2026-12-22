@@ -537,6 +537,9 @@ fn owners(model: &Model, count: u32) -> Vec<Location> {
         own_member(model, &mut owner, argument);
       }
     }
+    if let Some(default) = definition.default() {
+      own(model, &mut owner, default, definition.location());
+    }
   }
   for &application in model.schema().applications() {
     own_arguments(model, &mut owner, application);
@@ -589,6 +592,11 @@ fn own(model: &Model, owner: &mut [Option<Location>], root: ValueId, at: Locatio
       }
       ValueKind::Object(entries) => {
         stack.extend(entries.iter().map(|entry: &ObjectEntry| entry.value()));
+      }
+      ValueKind::Variant(variant) => {
+        if let Some(inner) = variant.value() {
+          stack.push(inner);
+        }
       }
       _ => {}
     }
