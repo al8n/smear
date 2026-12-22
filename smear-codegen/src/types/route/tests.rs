@@ -38,6 +38,7 @@ fn written(route: &Route) -> String {
   match route.target() {
     Target::Type(ty) => ty.to_token_stream().to_string(),
     Target::Path(path) => path.to_token_stream().to_string(),
+    Target::Beside { name, .. } => name.to_string(),
   }
 }
 

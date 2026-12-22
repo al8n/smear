@@ -206,7 +206,7 @@ pub(crate) fn package_of(model: &Model, def: Def<'_>) -> PackageId {
 /// Where the options say the items of each package are, reporting what they may not say.
 fn read_statements(cx: &mut Cx<'_>, options: &CodegenOptions) -> BTreeMap<PackageId, Path> {
   let model = cx.model();
-  let mut stated = BTreeMap::new();
+  let mut stated: BTreeMap<PackageId, Path> = BTreeMap::new();
   let mut refuse = |at: Location, message: String, help: &'static str| {
     let kind = DiagnosticKind::ModelError;
     cx.report(
