@@ -750,6 +750,15 @@ pub(crate) const SPECIFIED_DIRECTIVES: [&str; 5] =
 /// defines replaces smear's own, and `base::tests` reads the list off the analyzer.
 pub(crate) const BUILT_IN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
 
+/// Whether `name` is one GraphQL Name: a letter or `_`, then letters, digits and `_`.
+pub(crate) fn is_name(name: &str) -> bool {
+  let mut bytes = name.bytes();
+  bytes
+    .next()
+    .is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
+    && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
+}
+
 /// `name`, which the setter `setter` was given, once it is checked to be one GraphQL Name: a
 /// letter or `_`, then letters, digits and `_`, nothing before it and nothing after it.
 ///
@@ -757,13 +766,8 @@ pub(crate) const BUILT_IN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boole
 ///
 /// If it is not, as [`BaseNames::with_rust`] says.
 fn one_name(name: String, setter: &str) -> String {
-  let mut bytes = name.bytes();
-  let named = bytes
-    .next()
-    .is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
-    && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric());
   assert!(
-    named,
+    is_name(&name),
     "`BaseNames::{setter}({name:?})`: a name of the base's is one GraphQL Name, a letter or `_` \
      and then letters, digits and `_`, with nothing before or after it"
   );

@@ -214,6 +214,7 @@ pub mod fragment;
 
 pub use code::DiagnosticKind;
 pub use cx::GenCx;
+pub use downstream::{Downstream, Scalar};
 pub use driver::{Output, generate};
 pub use externs::ExternPackage;
 pub use facts::TypeInfo;
@@ -241,6 +242,7 @@ mod base;
 mod code;
 mod cx;
 mod docs;
+mod downstream;
 mod driver;
 mod externs;
 mod facts;
