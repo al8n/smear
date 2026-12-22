@@ -23,6 +23,7 @@ fn a_query_string_is_decoded() {
     "?query=%7B%20hello%20%7D",
     "?query=%7B+hello+%7D",
     "?query=%7B%20hello%20%7D&variables=&operationName=&extensions=",
+    "?query=%7B%20hello%20%7D&variables=null&extensions=null",
     "?query=%7B%20hello%20%7D&x=1",
   ] {
     assert_eq!(asked(query).take_output(), hello(J), "{query}");

@@ -80,11 +80,11 @@ pub(crate) fn decode(
   })
 }
 
-/// `text` as the JSON object it spells.
+/// `text` as the JSON object it spells. `null` stands for none, as it does in a POST.
 fn object(text: &str, max_depth: usize) -> Option<Tape> {
   read(text, max_depth)
     .ok()
-    .filter(|tape| matches!(tape.root(), Value::Object(_)))
+    .filter(|tape| matches!(tape.root(), Value::Object(_) | Value::Null))
 }
 
 /// Undoes `application/x-www-form-urlencoded`: `+` is a space and `%XX` an octet. The octets have
