@@ -51,7 +51,8 @@ impl Options {
     self
   }
 
-  /// Sets how many connections are served at once (default 10,000).
+  /// Sets how many connections are served at once (default 10,000). One holds its place until its
+  /// last mutation has ended, which can be after its client has gone.
   #[must_use]
   pub const fn with_max_connections(mut self, max: NonZeroU32) -> Self {
     self.max_connections = max;
@@ -59,6 +60,10 @@ impl Options {
   }
 
   /// Sets how many connections of one address are served at once (default 256).
+  ///
+  /// An IPv4 client counts as one address, whether it comes to an IPv4 listener or to one for both
+  /// families. An IPv6 client is counted by its first 64 bits, since whoever has one such network
+  /// has all of its addresses. So the link-local clients of one listener count as one, too.
   #[must_use]
   pub const fn with_max_connections_per_address(mut self, max: NonZeroU32) -> Self {
     self.max_connections_per_address = max;
