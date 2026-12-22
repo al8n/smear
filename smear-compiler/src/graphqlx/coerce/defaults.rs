@@ -660,6 +660,7 @@ impl Coercion<'_, '_, '_> {
         read,
         ty,
         forbid: Forbid::Nothing,
+        opens: false,
       }) {
         Class::Object(object) => {
           if let Known::Unmet = self.object_needs(node, object, ty, key, sink, &mut stack)? {
@@ -1138,6 +1139,18 @@ impl Coercion<'_, '_, '_> {
       self.missing_text(missing)
     );
     self.report_missing(at, message, key, missing, Some(UsedAt { derives }));
+    true
+  }
+
+  /// Reports, at `at`, the default that `key` reads as its own definition does, that it does not
+  /// fit there when that is because it leans on a default there is none of: `said` begins the
+  /// report. Answers whether it was.
+  pub(super) fn report_own_missing(&mut self, at: Location, said: &str, key: Reading) -> bool {
+    let Some(&CountedMissing { missing, .. }) = self.defaults.missing.get(&key) else {
+      return false;
+    };
+    let message = format!("{said} {}", self.missing_text(missing));
+    self.report_missing(at, message, key, missing, None);
     true
   }
 

@@ -166,15 +166,14 @@ mod bounds;
 /// `reporter`: each definition's built-in meaning, then its defaults, checked where they are
 /// written, then every occurrence's type, then every application's count of type arguments, then
 /// the bounds of every written instantiation, then every application's complete type arguments,
-/// then its directive's bounds at each application. `leans` when a value of the program leans on
-/// types' defaults, where a bare path may be a type with its defaults filled.
+/// then its directive's bounds at each application. What it built types with is left in the type
+/// services, for coercion to go on with.
 pub(crate) fn instantiate(
   declarations: &Declarations<'_, '_>,
   sources: &SourceMap,
   types: &mut Types,
   builder: &mut ModelBuilder,
   reporter: &mut Reporter,
-  leans: bool,
 ) {
   meaning(declarations, sources, builder);
   let Defaults { least, roots } = defaults(builder, reporter);
@@ -220,24 +219,22 @@ pub(crate) fn instantiate(
   typing.bounds(&mut judging);
   typing.complete_applications();
   typing.application_bounds(&mut judging);
-  if typing.has_aliases || leans {
-    typing.types.bare_aliases = Some(BareAliases {
-      has_aliases: typing.has_aliases,
-      least: typing.least,
-      cyclic: typing.cyclic,
-      table: typing.table,
-      alias_slots: typing.alias_slots,
-      alias_slot_cache: typing.alias_slot_cache,
-      judging,
-    });
-  }
+  typing.types.bare_aliases = Some(BareAliases {
+    has_aliases: typing.has_aliases,
+    least: typing.least,
+    cyclic: typing.cyclic,
+    table: typing.table,
+    alias_slots: typing.alias_slots,
+    alias_slot_cache: typing.alias_slot_cache,
+    judging,
+  });
 }
 
-/// The instantiation and bound-checking caches transferred from instantiation to coercion when the
-/// program declares a type alias, or a value of it leans on types' defaults, so that a definition
-/// named with no type argument, by a qualified enum value's prefix or by a path that stands for an
-/// interface's value, shares the same fill table, pooled slots, bound verdicts and resource budgets
-/// without double charging.
+/// The instantiation and bound-checking caches that coercion goes on with, moved to it, so that a
+/// definition a value names with no type argument, by a qualified enum value's prefix or by a path
+/// that stands for an interface's value, and a definition under its own default type arguments
+/// share the same fill table, pooled slots, bound verdicts and resource budgets without double
+/// charging.
 pub(crate) struct BareAliases {
   has_aliases: bool,
   least: Vec<u32>,
@@ -246,6 +243,68 @@ pub(crate) struct BareAliases {
   alias_slots: Vec<TyId>,
   alias_slot_cache: BTreeMap<Box<[u32]>, PoolRange>,
   judging: bounds::Judging,
+}
+
+impl BareAliases {
+  /// The least number of type arguments `def` takes: how many of its type parameters, the first,
+  /// have no default type.
+  pub(crate) fn least(&self, def: DefId) -> u32 {
+    self.least.get(def.get() as usize).copied().unwrap_or(0)
+  }
+
+  /// The walk that types a tree, going on with these caches, which [`keep`](Self::keep) takes back:
+  /// `supplied` is the first source of a supplied package, and nothing is reported when `silent`.
+  fn typing<'p>(
+    &mut self,
+    supplied: u32,
+    types: &'p mut Types,
+    builder: &'p mut ModelBuilder,
+    reporter: &'p mut Reporter,
+    silent: bool,
+  ) -> Typing<'p> {
+    Typing {
+      builder,
+      reporter,
+      types,
+      least: core::mem::take(&mut self.least),
+      roots: Vec::new(),
+      has_aliases: self.has_aliases,
+      cyclic: core::mem::take(&mut self.cyclic),
+      supplied,
+      table: core::mem::take(&mut self.table),
+      alias_slots: core::mem::take(&mut self.alias_slots),
+      alias_slot_cache: core::mem::take(&mut self.alias_slot_cache),
+      alias_occurrence_slots: BTreeMap::new(),
+      progress: BTreeSet::new(),
+      frames: Vec::new(),
+      values: Vec::new(),
+      key: Vec::new(),
+      library: false,
+      in_default: false,
+      silent,
+    }
+  }
+
+  /// Takes back the caches `typing` went on with.
+  fn keep(&mut self, typing: Typing<'_>) {
+    self.least = typing.least;
+    self.cyclic = typing.cyclic;
+    self.table = typing.table;
+    self.alias_slots = typing.alias_slots;
+    self.alias_slot_cache = typing.alias_slot_cache;
+  }
+
+  /// The limit that kept what is written with `key`, the fill table's, from being built, when one
+  /// did.
+  fn stopped(&self, key: &[u32]) -> Option<Stop> {
+    match self.table.get(key) {
+      Some(&Err(Failure {
+        reason: Reason::Limit(limit),
+        ..
+      })) => Some(Stop::Built(limit)),
+      _ => None,
+    }
+  }
 }
 
 /// How a definition named with no type argument is instantiated.
@@ -282,27 +341,8 @@ pub(crate) fn instantiate_bare(
     return Ok(Some(builder.intern_named(def, &[], false)));
   }
   let supplied = sources.package_sources(ROOT).start();
-  let mut typing = Typing {
-    builder,
-    reporter,
-    types,
-    least: core::mem::take(&mut bare.least),
-    roots: Vec::new(),
-    has_aliases: bare.has_aliases,
-    cyclic: core::mem::take(&mut bare.cyclic),
-    supplied,
-    table: core::mem::take(&mut bare.table),
-    alias_slots: core::mem::take(&mut bare.alias_slots),
-    alias_slot_cache: core::mem::take(&mut bare.alias_slot_cache),
-    alias_occurrence_slots: BTreeMap::new(),
-    progress: BTreeSet::new(),
-    frames: Vec::new(),
-    values: Vec::new(),
-    key: Vec::new(),
-    library: at.source() < supplied,
-    in_default: false,
-    silent: door == Door::Silent,
-  };
+  let mut typing = bare.typing(supplied, types, builder, reporter, door == Door::Silent);
+  typing.library = at.source() < supplied;
   typing.push(Of::Bare(def, at), None);
   typing.walk();
   let made = typing.values.pop().flatten();
@@ -321,21 +361,49 @@ pub(crate) fn instantiate_bare(
       resolved = None;
     }
   }
-  bare.least = typing.least;
-  bare.cyclic = typing.cyclic;
-  bare.table = typing.table;
-  bare.alias_slots = typing.alias_slots;
-  bare.alias_slot_cache = typing.alias_slot_cache;
-  // The fill table keeps why, by the key of a definition named with no type argument.
-  if resolved.is_none()
-    && let Some(&Err(Failure {
-      reason: Reason::Limit(limit),
-      ..
-    })) = bare.table.get([def.get()].as_slice())
-  {
-    return Err(Stop::Built(limit));
+  bare.keep(typing);
+  // The fill table keeps why.
+  match resolved {
+    Some(ty) => Ok(Some(ty)),
+    None => bare.stopped(&[def.get()]).map_or(Ok(None), Err),
   }
-  Ok(resolved)
+}
+
+/// `def`, a generic definition a supplied package writes, under its own default type arguments: the
+/// nullable type an occurrence of it has that writes its first type parameters, those with no
+/// default type, as themselves, and leaves the rest to their defaults. In silence: no occurrence
+/// is, so nothing is reported, no bound is judged, and it is listed nowhere. `None` when a default
+/// cannot fill, which was reported where it is written; `Err` when a limit kept it from being
+/// built.
+pub(crate) fn instantiate_defaults(
+  bare: &mut BareAliases,
+  sources: &SourceMap,
+  types: &mut Types,
+  builder: &mut ModelBuilder,
+  reporter: &mut Reporter,
+  def: DefId,
+) -> Result<Option<TyId>, Stop> {
+  let least = bare.least(def);
+  // The type parameters written as themselves are its first slots, and its key's.
+  let mut slots: Vec<Option<TyId>> = Vec::with_capacity(least as usize);
+  let mut key: Vec<u32> = vec![def.get()];
+  for index in 0..least {
+    let param = builder.intern_param(def, index, false);
+    slots.push(Some(param));
+    key.push(param.get());
+  }
+  let supplied = sources.package_sources(ROOT).start();
+  let mut typing = bare.typing(supplied, types, builder, reporter, true);
+  typing.push(Of::Defaults(def), None);
+  typing.values.append(&mut slots);
+  typing.walk();
+  let made = typing.values.pop().flatten();
+  let unresolved = typing.types.derived.interned_unresolved();
+  bare.keep(typing);
+  match made.filter(|ty: &TyId| Some(*ty) != unresolved) {
+    Some(ty) => Ok(Some(ty)),
+    None => bare.stopped(&key).map_or(Ok(None), Err),
+  }
 }
 
 /// Gives each definition its built-in meaning: an interface its own package applies `core`'s
@@ -922,6 +990,9 @@ enum Of {
   /// A type alias or a named type that a value names with no type argument at `Location`, and that
   /// is no occurrence.
   Bare(DefId, Location),
+  /// A definition under its own default type arguments, which no occurrence is: its type parameters
+  /// that have no default type, put on the value stack before it, are its first slots.
+  Defaults(DefId),
 }
 
 /// An occurrence being typed, or an application.
@@ -1183,6 +1254,15 @@ impl Typing<'_> {
           application: false,
         });
       }
+      Of::Defaults(def) => {
+        return Some(Seen {
+          written: Written::Named(def),
+          args: self.least(def),
+          non_null: false,
+          location: self.builder.def_location(def),
+          application: false,
+        });
+      }
     };
     let Applied {
       directive: Resolution::Resolved(directive),
@@ -1270,7 +1350,7 @@ impl Typing<'_> {
           Some(primitive) => self.alias(visit, seen, def, primitive),
           None => self.named(visit, seen, def),
         },
-        Of::Application(_) | Of::Bare(..) => self.named(visit, seen, def),
+        Of::Application(_) | Of::Bare(..) | Of::Defaults(_) => self.named(visit, seen, def),
       },
       Written::Alias(def) => self.type_alias(visit, seen, def),
     }
@@ -1895,7 +1975,7 @@ impl Typing<'_> {
       match visit.of {
         Of::Occurrence(id) => self.builder.set_type_expr_ty(id, ty),
         Of::Application(application) => self.builder.set_application_ty(application, ty),
-        Of::Bare(..) => {}
+        Of::Bare(..) | Of::Defaults(_) => {}
       }
     }
     self.values.truncate(visit.start as usize);

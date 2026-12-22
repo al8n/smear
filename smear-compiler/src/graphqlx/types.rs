@@ -223,8 +223,8 @@ pub(crate) struct Types {
   pub(crate) path_types: Vec<PathType>,
   /// Those paths.
   pub(crate) path_uses: Vec<PathUse>,
-  /// Saved instantiation and bound-checking caches for a definition that a value names with no type
-  /// argument; `None` when the program declares no alias and no value leans on types' defaults.
+  /// What instantiation built types with, for coercion to go on with: left by the one, and taken by
+  /// the other.
   pub(crate) bare_aliases: Option<crate::graphqlx::instantiate::BareAliases>,
   /// Each `resource-limit` reported, by where it is and its kind: one is said for each written
   /// occurrence and kind, whichever phase meets it there first, and whichever path, a written type,

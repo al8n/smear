@@ -271,6 +271,7 @@ impl Model {
       values: dense(self.values.len()),
       applications: dense(self.applications.len()),
       types: dense(self.tys.len()),
+      ty_args: dense(self.ty_args.len()),
     }
   }
 
@@ -310,6 +311,8 @@ pub struct Counts {
   pub applications: u32,
   /// How many types.
   pub types: u32,
+  /// How many type arguments its types hold, together: the length of their pool.
+  pub ty_args: u32,
 }
 
 /// One package of the model.

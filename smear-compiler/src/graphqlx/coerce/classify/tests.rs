@@ -17,7 +17,7 @@ const SOURCES: &[(&str, &str, &[&str])] = &[
       "reported_by_lowering",
       "unknown_root",
       "refused_tree",
-      "whole_null",
+      "refused_everywhere",
       "leaf",
       "decode_bytes_into_scratch",
       "byte_within",
@@ -54,6 +54,13 @@ const SOURCES: &[(&str, &str, &[&str])] = &[
     "forms.rs",
     include_str!("../forms.rs"),
     &["end_written", "typed_within"],
+  ),
+  // Where a default under a type parameter stands is told from what is written, against a type
+  // that is still open: `classify` keeps such a node as written.
+  (
+    "generic_defaults.rs",
+    include_str!("../generic_defaults.rs"),
+    &["standing", "cell", "closed_head", "names_object"],
   ),
   ("derived.rs", include_str!("../derived.rs"), &[]),
   ("number.rs", include_str!("../number.rs"), &[]),

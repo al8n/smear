@@ -159,8 +159,8 @@ pub enum ValueKind<'a> {
   /// switch
   /// [`extern_collections_as_written`](crate::graphqlx::Options::extern_collections_as_written),
   /// of an extern collection when it is neither a collection literal nor `null`; of a type that
-  /// still names a type parameter, but a whole `null` no instantiation takes, which is
-  /// [`ValueKind::Unresolved`]; or of a type that can take no value.
+  /// still names a type parameter, but a default made of empty lists, sets and maps alone, which is
+  /// one of them, and a value no instantiation takes, which is [`ValueKind::Unresolved`]; or of a type that can take no value.
   Literal(Literal<'a>),
   /// A value that did not coerce or resolve, or that
   /// [`Limits::max_values`](crate::graphqlx::Limits::max_values) kept from being read. Only an

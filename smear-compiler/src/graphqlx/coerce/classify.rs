@@ -34,6 +34,9 @@ pub(super) struct At {
   pub(super) ty: Option<TyId>,
   /// What it may not be where it stands, whatever its type.
   pub(super) forbid: Forbid,
+  /// Whether a type that names a type parameter is read by its shape: for a default made of empty
+  /// lists, sets and maps alone, where it is written. Any other is kept as written there.
+  pub(super) opens: bool,
 }
 
 /// What a value may not be where it stands, whatever its type.
@@ -273,7 +276,7 @@ impl Coercion<'_, '_, '_> {
     {
       return self.at_interface(kind, ty, tree);
     }
-    match self.class_of(kind, ty, tree.leans) {
+    match self.class_of(kind, ty, tree.leans, at.opens) {
       // What is read in one go is read where each head in it is known: at each instantiation.
       Class::Leaf(Base::Bytes) if self.is_open_under(node, read) => Class::NoValue,
       Class::Leaf(base)
@@ -299,6 +302,7 @@ impl Coercion<'_, '_, '_> {
       read,
       ty,
       forbid,
+      ..
     } = at;
     // Where no value is taken a rule says what is wrong with the type, and nothing is added.
     let Some(ty) = ty.filter(|&ty: &TyId| {
@@ -529,8 +533,8 @@ impl Coercion<'_, '_, '_> {
 
   /// What `kind`, of a tree that leans on types' defaults when `leans`, is made against `ty`, told
   /// by the three and, for a type that names type parameters, by the walk's definition: no literal
-  /// is read.
-  fn class_of(&self, kind: RawKind, ty: Option<TyId>, leans: bool) -> Class {
+  /// is read. When `opens`, such a type is read by its shape, as any other is.
+  fn class_of(&self, kind: RawKind, ty: Option<TyId>, leans: bool, opens: bool) -> Class {
     // Asked before the type, so that no type that keeps a literal as written keeps the text of a
     // value lowering refused whole. A refused node nested in a list a custom scalar keeps whole is
     // never asked about: the list's text is kept with it, a suffixed integer of an unavailable
@@ -543,7 +547,7 @@ impl Coercion<'_, '_, '_> {
       return Class::NoValue;
     };
     let builder: &ModelBuilder = &*self.builder;
-    if !builder.ty_closed(ty) {
+    if !opens && !builder.ty_closed(ty) {
       // Only an instantiation can judge a value of a type that names type parameters, but a whole
       // `null` fits none where every one of them makes the type non-null, as `never_null` says:
       // written or copied, it is one unresolved row, refused where it is written.
@@ -601,15 +605,13 @@ impl Coercion<'_, '_, '_> {
     class
   }
 
-  /// Whether `ty` is a closed custom scalar (not a collection, primitive, `string`, `id`, `bytes`,
-  /// `NonZero`, or `TypeRef`) that keeps literals as written and takes no `const { … }` block.
-  fn is_kept_scalar_ty(&self, ty: Option<TyId>) -> bool {
+  /// Whether `ty` is a custom scalar (not a collection, primitive, `string`, `id`, `bytes`,
+  /// `NonZero`, or `TypeRef`) that keeps literals as written and takes no `const { … }` block,
+  /// whatever its type arguments are.
+  pub(super) fn is_kept_scalar_ty(&self, ty: Option<TyId>) -> bool {
     let Some(ty) = ty else {
       return false;
     };
-    if !self.builder.ty_closed(ty) {
-      return false;
-    }
     matches!(
       self.builder.ty_shape(ty),
       Some(Shape::Named(def)) if matches!(self.base(def, ty, false), Some(Base::Kept))
