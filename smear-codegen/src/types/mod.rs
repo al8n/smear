@@ -343,25 +343,24 @@ fn read_held(
         (parsed, compact(&text))
       }
     };
-    if let ParsedRoute::Ok(route) = &parsed {
-      if let Some(ParsedRoute::Ok(theirs)) = schema.get(&id)
-        && let Some(&(theirs_text, at)) = written.get(&id)
-        && !theirs.same_type(route)
-      {
-        let name = def.name();
-        let kind = DiagnosticKind::ModelError;
-        cx.report(
-          Diagnostic::builder(kind.code(), at)
-            .severity(kind.severity())
-            .message(format!(
-              "the schema maps `{name}` to `{theirs_text}`, and this run's plan holds it as `{text}`"
-            ))
-            .help(format!(
-              "remove the directive, or take `{name}` out of what the plan holds"
-            ))
-            .build(),
-        );
-      }
+    if let ParsedRoute::Ok(route) = &parsed
+      && let Some(ParsedRoute::Ok(theirs)) = schema.get(&id)
+      && let Some(&(theirs_text, at)) = written.get(&id)
+      && !theirs.same_type(route)
+    {
+      let name = def.name();
+      let kind = DiagnosticKind::ModelError;
+      cx.report(
+        Diagnostic::builder(kind.code(), at)
+          .severity(kind.severity())
+          .message(format!(
+            "the schema maps `{name}` to `{theirs_text}`, and this run's plan holds it as `{text}`"
+          ))
+          .help(format!(
+            "remove the directive, or take `{name}` out of what the plan holds"
+          ))
+          .build(),
+      );
     }
     held.insert(id, parsed);
   }
