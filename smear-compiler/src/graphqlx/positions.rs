@@ -129,7 +129,6 @@
 //! types of the defaults. Nothing recurses, and every table is keyed by the model's ids.
 
 use std::{
-  boxed::Box,
   collections::{BTreeMap, BTreeSet},
   format,
   string::String,
@@ -1478,43 +1477,82 @@ type Failure<V> = (TyId, V);
 /// How [`Derived`] looks under a type, which keeps each answer by the type and the look.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Look {
-  /// Under what a fill derives: a type the program writes is passed over with what it holds, being
-  /// judged where it is written.
+  /// Under what a fill derives, or what a type an occurrence makes holds: a type an occurrence has
+  /// as its own is passed over with what it holds, being judged there.
   Fill,
-  /// Under a default's complete type: nothing is passed over, the default being written itself.
+  /// Under a type as a definition writes it, a default's or the one its alias's uses make: nothing
+  /// is passed over, the type being written itself.
   Default,
+  /// At the type an occurrence of a type alias makes: judged, whatever other occurrence has it, and
+  /// what it holds then looked under as a fill's is.
+  Expansion,
 }
 
-/// One node in the pruned substitution template compiled for `(alias, written_len)`.
-///
-/// Closed subtrees, written parameter leaves, and closed or refused omitted defaults are pruned
-/// once during compilation so occurrences walk only open compound nodes that can synthesize new
-/// generic instantiations.
-struct AliasTemplateNode {
-  /// Whether this node represents an open generic `TyKind::Named` instantiation whose own
-  /// `judge(ty)` must be checked against the occurrence's expanded `TyId`.
-  own_check: bool,
-  /// Surviving child `(arg_or_element_index, child_template_node_id)` pairs in ascending index
-  /// order.
-  children: Box<[(u32, u32)]>,
-}
-
-/// One frame of the iterative post-order alias template compiler.
+/// Who writes the outermost type of what the occurrences of a type alias expand to: its aliased
+/// type, or, while that is a bare type parameter of the alias, what the parameter is given.
 #[derive(Clone, Copy)]
-enum TemplateFrame {
-  /// Transparently forwarding an omitted `Param(alias, _)` `ty` to its default `default_ty`.
-  Param { ty: TyId, default_ty: TyId },
-  /// Collecting surviving children for an open `Named` or `List` template node `ty`.
-  Compound {
-    ty: TyId,
-    own_check: bool,
-    next: usize,
-    children_start: usize,
-  },
+struct Origin {
+  /// The occurrence that writes it for a use that gives none of the parameters on the way; `None`
+  /// when the defaults on the way lead back to one another, and fill nothing.
+  writer: Option<TypeExprId>,
+  /// The least index of those parameters, `u32::MAX` when there is none: a use that writes more
+  /// arguments than this writes that type itself, in an argument.
+  least: u32,
+}
+
+/// The origin of each type alias asked about, each found once.
+#[derive(Default)]
+struct Origins {
+  /// Each, by its alias.
+  kept: BTreeMap<DefId, Origin>,
+}
+
+impl Origins {
+  /// The type, as `alias`'s definition writes it, of what an occurrence of `alias`, of `model`,
+  /// with `written` arguments makes; `None` when it makes nothing, another occurrence writing its
+  /// type whole: an argument of its own, or one of the definition's whose type names no parameter.
+  fn made(&mut self, model: &Model, alias: DefId, written: u32) -> Option<TyId> {
+    let Origin { writer, least } = self.of(model, alias);
+    // The way is one chain of parameters, and the first of them the use writes ends it at an
+    // argument: there is one exactly when the least of them is written.
+    if least < written {
+      return None;
+    }
+    let open = model.type_expr(writer?).ty();
+    (!model.ty(open).is_closed()).then_some(open)
+  }
+
+  /// The origin of `alias`, of `model`, kept. A bare parameter is told by its type, so that one an
+  /// identity alias wraps is one too.
+  fn of(&mut self, model: &Model, alias: DefId) -> Origin {
+    if let Some(kept) = self.kept.get(&alias) {
+      return *kept;
+    }
+    let mut found = Origin {
+      writer: model.def(alias).aliased(),
+      least: u32::MAX,
+    };
+    // Each turn passes one parameter, so a longer way is a cycle of defaults, which fills nothing.
+    let mut turns = model.def(alias).type_params().len();
+    while let Some(at) = found.writer
+      && let TyKind::Param(param) = model.ty(model.type_expr(at).ty()).kind()
+    {
+      found.least = found.least.min(param.index());
+      found.writer = if turns == 0 {
+        None
+      } else {
+        model.type_param_default(alias, param.index())
+      };
+      turns = turns.saturating_sub(1);
+    }
+    self.kept.insert(alias, found);
+    found
+  }
 }
 
 /// A rule's verdicts on what the slots an occurrence leaves to their defaults derive, each type and
-/// count of written arguments judged once.
+/// count of written arguments judged once, and on what the occurrences of type aliases make, each
+/// type judged once.
 ///
 /// A rule keeps one for its walk and resets it in `begin`: what it holds is keyed by the model's
 /// ids, and what it answers for a type and a count is the same whatever the walk met before.
@@ -1534,42 +1572,41 @@ enum TemplateFrame {
 /// since the default is refused where it is written; and a dependency's refused default is the
 /// dependency's mistake, as every type a dependency writes is judged where it is written.
 ///
-/// Its work is linear in the distinct types the fills derive, the distinct types of the defaults
-/// and the occurrences that ask. The first failure under a type, the type itself and then what it
-/// holds, in order, is the same whichever fill derives the type and whichever occurrence asks: a
-/// type the program writes is passed over wherever it is met, the arguments an occurrence writes
-/// among them, so no answer depends on the occurrence. So each type's answer is kept by its id for
-/// the walk, and each type is expanded once, each of its arguments read at most twice, however
-/// many fills share it: a shared subtree is never walked again for another outer fill. An
-/// occurrence then reads one kept answer for each slot it leaves out, slots its fill typed and
-/// `Limits::max_substitutions` paid for, and its own answer is kept by its type and count of
-/// written arguments. What the program writes is one pass over the type occurrences, sorted, at the
-/// first fill judged. Whether a definition's defaults are refused is found at the first of its
-/// fills judged, and kept by the definition as the greatest index of a refused default, which
-/// every later fill compares its count of written arguments with. Whether the rule refuses a type
-/// or a type it holds is the type's alone, so each type of the defaults' trees is looked under
-/// once for the walk, nothing passed over, its answer kept by its id, whichever default holds it.
+/// An occurrence of a type alias is judged for the types it makes, as the header says: the
+/// outermost one, whatever other occurrence has it, then what that one holds, looked under as what
+/// a fill derives is. It says nothing when the rule refuses that outermost type as the alias's
+/// definition writes it.
+///
+/// Its work is linear in the distinct types the fills derive and the occurrences of type aliases
+/// make, the distinct types the defaults and the aliased types write, and the occurrences that ask.
+/// The first failure under a type, the type itself and then what it holds, in order, is the same
+/// whichever fill derives the type and whichever occurrence asks: a type an occurrence has as its
+/// own is passed over wherever it is met, whatever the `!` of either, the types of an occurrence's
+/// own arguments among them, so no answer depends on the occurrence. So each type's answer is kept
+/// by its id for the walk, and each type is expanded once, each of its arguments read at most
+/// twice, however many fills and expansions share it: a shared subtree is never walked again for
+/// another. An occurrence then reads one kept answer for each slot it leaves out, slots its fill
+/// typed and `Limits::max_substitutions` paid for, and its own answer is kept by its type and count
+/// of written arguments; an occurrence of an alias reads the answer kept for its type. The types
+/// occurrences have are one pass over the type occurrences, sorted, at the first asked about; who
+/// writes an alias's outermost type is found once for each alias. Whether a definition's defaults
+/// are refused is found at the first of its fills judged, and kept by the definition as the
+/// greatest index of a refused default, which every later fill compares its count of written
+/// arguments with. Whether the rule refuses a type or a type it holds is the type's alone, so each
+/// type of the defaults' and the aliased types' trees is looked under once for the walk, nothing
+/// passed over, its answer kept by its id, whichever holds it.
 pub(crate) struct Derived<V> {
   /// Each type and count of written arguments judged, with the first failure found.
   judged: BTreeMap<Filled, Option<Fill<V>>>,
-  /// Distinct open child `(index, child_ty)` pairs for each open compound `TyId`, cached once
-  /// across the walk so wide closed or duplicate children are scanned at most once.
-  open_children: BTreeMap<TyId, Box<[(u32, TyId)]>>,
-  /// Compiled root template node for `(alias, written_len)`, or `None` when the alias cannot
-  /// introduce any unsuppressed failure at that written argument count.
-  alias_templates: BTreeMap<(DefId, u32), Option<u32>>,
-  /// Arena of compiled alias template nodes indexed by node id.
-  alias_template_nodes: Vec<AliasTemplateNode>,
-  /// Memoized verdict for each `(template_node_id, expanded_ty)` pair, independent of unrelated
-  /// sibling arguments so shared subgraphs are evaluated once across occurrences.
-  alias_checked: BTreeMap<(u32, TyId), Option<Failure<V>>>,
+  /// Who writes the outermost type of each type alias's expansion.
+  origins: Origins,
   /// Each type looked under, and how, with the first failure under it.
   under: BTreeMap<(TyId, Look), Option<Failure<V>>>,
   /// Each definition a fill of which was judged, with the greatest index of its type parameters
   /// whose default the rule refuses, or `None` when it refuses none.
   refused: BTreeMap<DefId, Option<u32>>,
-  /// Every named type of a definition that has type parameters that the program writes, sorted
-  /// and each once, read at the first fill judged.
+  /// The types occurrences have as their own, which the walk passes over, as [`written_types`]
+  /// lists them: read the first time one is asked about.
   written: Option<Vec<TyId>>,
   /// The types being looked under, each with the index of the next of its arguments to read.
   stack: Vec<TyCursor>,
@@ -1579,10 +1616,7 @@ impl<V> Default for Derived<V> {
   fn default() -> Self {
     Self {
       judged: BTreeMap::new(),
-      open_children: BTreeMap::new(),
-      alias_templates: BTreeMap::new(),
-      alias_template_nodes: Vec::new(),
-      alias_checked: BTreeMap::new(),
+      origins: Origins::default(),
       under: BTreeMap::new(),
       refused: BTreeMap::new(),
       written: None,
@@ -1595,11 +1629,10 @@ impl<V: Copy> Derived<V> {
   /// The first failure, by `judge`, the rule's own verdict on one type, among what the slots
   /// `written` and after of `ty`, of `model`, derive: an occurrence of `ty` that writes `written`
   /// arguments leaves those slots to their defaults. For each slot in order, the first failure
-  /// under its argument: a type an occurrence of the program writes, one the occurrence writes
-  /// among them, is passed over with what it holds, and each other named type of a definition that
-  /// has type parameters is judged, then what it holds. `None` when none fails, and when one of
-  /// those slots is filled from a default `judge` refuses, whose mistake is reported where it is
-  /// written.
+  /// under its argument: a type an occurrence of the program has as its own is passed over with
+  /// what it holds, and each other named type of a definition that has type parameters is judged,
+  /// then what it holds. `None` when none fails, and when one of those slots is filled from a
+  /// default `judge` refuses, whose mistake is reported where it is written.
   pub(crate) fn verdict(
     &mut self,
     model: &Model,
@@ -1633,14 +1666,12 @@ impl<V: Copy> Derived<V> {
     found
   }
 
-  /// The first failure, by `judge`, among the generic instantiations introduced by expanding an
-  /// occurrence of the type alias `alias` with `written` arguments to `ty`.
-  ///
-  /// Substituted types discarded entirely by an alias's expansion are not re-validated as phantom
-  /// instantiations (§4.6). Each `(alias, written.len())` compiles a pruned substitution template
-  /// once (excluding closed subtrees, written argument leaves, and closed or refused omitted
-  /// defaults), and verdicts are memoized per `(template_node_id, expanded_ty)` independently of
-  /// unrelated sibling arguments.
+  /// The first failure, by `judge`, among the types an occurrence of the type alias `alias`, of
+  /// `model`, that writes the arguments `written` and has the type `ty` makes: `ty`, then what it
+  /// holds, in order, down to the next type an occurrence has as its own. `None` when none fails;
+  /// when the occurrence makes nothing, an argument of its own or a closed type of the alias's
+  /// definition being its whole type; and when `judge` refuses the type it makes as the definition
+  /// writes it, a mistake reported there, which each use would repeat.
   pub(crate) fn alias_verdict(
     &mut self,
     model: &Model,
@@ -1649,359 +1680,36 @@ impl<V: Copy> Derived<V> {
     written: &[TypeExprId],
     mut judge: impl FnMut(TyId) -> Option<V>,
   ) -> Option<(TyId, V)> {
-    let written_len = dense(written.len());
-    let root_node = match self.alias_templates.get(&(alias, written_len)).copied() {
-      Some(kept) => kept?,
-      None => {
-        let built = self.compile_alias_template(model, alias, written_len, &mut judge);
-        self.alias_templates.insert((alias, written_len), built);
-        built?
-      }
-    };
-    self.eval_alias_template(model, root_node, ty, &mut judge)
-  }
-
-  /// Evaluates a compiled alias template rooted at `root_node` against the expanded type `ty`,
-  /// memoizing every `(template_node_id, expanded_ty)` pair in `self.alias_checked`.
-  fn eval_alias_template<F: FnMut(TyId) -> Option<V>>(
-    &mut self,
-    model: &Model,
-    root_node: u32,
-    ty: TyId,
-    judge: &mut F,
-  ) -> Option<(TyId, V)> {
-    if let Some(&kept) = self.alias_checked.get(&(root_node, ty)) {
-      return kept;
-    }
-    let settle_node =
-      |this: &mut Self, node: u32, cur_ty: TyId, judge: &mut F| -> Option<Option<Failure<V>>> {
-        if this
-          .under(model, cur_ty, Look::Default, &mut *judge)
-          .is_none()
-        {
-          return Some(None);
-        }
-        let Some(tmpl) = this.alias_template_nodes.get(node as usize) else {
-          return Some(None);
-        };
-        let own_check = tmpl.own_check;
-        let has_children = !tmpl.children.is_empty();
-        if own_check
-          && let TyKind::Named(NamedTy { def, args }) = model.ty(cur_ty).kind()
-          && !args.is_empty()
-          && model.def(def).type_params().next().is_some()
-          && let Some(verdict) = judge(cur_ty)
-        {
-          return Some(Some((cur_ty, verdict)));
-        }
-        if has_children { None } else { Some(None) }
-      };
-    if let Some(answer) = settle_node(self, root_node, ty, &mut *judge) {
-      self.alias_checked.insert((root_node, ty), answer);
-      return answer;
-    }
-    let mut work: Vec<(u32, TyId, usize)> = vec![(root_node, ty, 0)];
-    while let Some(&(node, cur_ty, pos)) = work.last() {
-      let next_child = self
-        .alias_template_nodes
-        .get(node as usize)
-        .and_then(|tmpl: &AliasTemplateNode| tmpl.children.get(pos).copied());
-      let Some((arg_idx, child_node)) = next_child else {
-        self.alias_checked.insert((node, cur_ty), None);
-        work.pop();
-        continue;
-      };
-      let Some(child_ty) = held_at(model, cur_ty, arg_idx) else {
-        if let Some(top) = work.last_mut() {
-          top.2 = pos.saturating_add(1);
-        }
-        continue;
-      };
-      match self.alias_checked.get(&(child_node, child_ty)).copied() {
-        Some(Some(failure)) => {
-          self.alias_checked.insert((node, cur_ty), Some(failure));
-          work.pop();
-        }
-        Some(None) => {
-          if let Some(top) = work.last_mut() {
-            top.2 = pos.saturating_add(1);
-          }
-        }
-        None => match settle_node(self, child_node, child_ty, &mut *judge) {
-          Some(answer) => {
-            self.alias_checked.insert((child_node, child_ty), answer);
-          }
-          None => work.push((child_node, child_ty, 0)),
-        },
-      }
-    }
-    self.alias_checked.get(&(root_node, ty)).copied().flatten()
-  }
-
-  /// Compiles the pruned substitution template for `(alias, written_len)` in one iterative
-  /// post-order walk over `alias`'s expanded body and reachable clean open omitted defaults.
-  fn compile_alias_template<F: FnMut(TyId) -> Option<V>>(
-    &mut self,
-    model: &Model,
-    alias: DefId,
-    written_len: u32,
-    judge: &mut F,
-  ) -> Option<u32> {
-    let aliased = model.def(alias).aliased()?;
-    let body = model.type_expr(aliased).ty();
-    if model.ty(body).is_closed()
-      || self
-        .under(model, body, Look::Default, &mut *judge)
-        .is_some()
-    {
+    let open = self.origins.made(model, alias, dense(written.len()))?;
+    // A refused default alone silences nothing: the expansion may discard it, and it may leave its
+    // mistake to this very use. What the definition writes here is part of what the use makes.
+    if self.under(model, open, Look::Default, &mut judge).is_some() {
       return None;
     }
-    let mut node_of: BTreeMap<TyId, Option<u32>> = BTreeMap::new();
-    let mut on_stack: BTreeSet<TyId> = BTreeSet::new();
-    let mut stack: Vec<TemplateFrame> = Vec::new();
-    let mut built_children: Vec<(u32, u32)> = Vec::new();
-    if let Some(answer) = self.enter_template_ty(
-      model,
-      alias,
-      written_len,
-      body,
-      &mut *judge,
-      &mut node_of,
-      &mut on_stack,
-      &mut stack,
-      &built_children,
-    ) {
-      return answer;
-    }
-    while let Some(frame) = stack.last().copied() {
-      match frame {
-        TemplateFrame::Param { ty, default_ty } => match node_of.get(&default_ty).copied() {
-          Some(answer) => {
-            node_of.insert(ty, answer);
-            on_stack.remove(&ty);
-            stack.pop();
-          }
-          None => {
-            if let Some(answer) = self.enter_template_ty(
-              model,
-              alias,
-              written_len,
-              default_ty,
-              &mut *judge,
-              &mut node_of,
-              &mut on_stack,
-              &mut stack,
-              &built_children,
-            ) {
-              node_of.insert(ty, answer);
-              on_stack.remove(&ty);
-              stack.pop();
-            }
-          }
-        },
-        TemplateFrame::Compound {
-          ty,
-          own_check,
-          next,
-          children_start,
-        } => {
-          let child = self
-            .open_children
-            .get(&ty)
-            .and_then(|children| children.get(next).copied());
-          let Some((arg_idx, child_ty)) = child else {
-            let children: Box<[(u32, u32)]> = built_children
-              .drain(children_start..)
-              .collect::<Vec<(u32, u32)>>()
-              .into_boxed_slice();
-            let answer = if own_check || !children.is_empty() {
-              let id = dense(self.alias_template_nodes.len());
-              self.alias_template_nodes.push(AliasTemplateNode {
-                own_check,
-                children,
-              });
-              Some(id)
-            } else {
-              None
-            };
-            node_of.insert(ty, answer);
-            on_stack.remove(&ty);
-            stack.pop();
-            continue;
-          };
-          match node_of.get(&child_ty).copied() {
-            Some(child_answer) => {
-              if let Some(child_node) = child_answer {
-                built_children.push((arg_idx, child_node));
-              }
-              if let Some(TemplateFrame::Compound { next: pos, .. }) = stack.last_mut() {
-                *pos = next.saturating_add(1);
-              }
-            }
-            None => {
-              if let Some(child_answer) = self.enter_template_ty(
-                model,
-                alias,
-                written_len,
-                child_ty,
-                &mut *judge,
-                &mut node_of,
-                &mut on_stack,
-                &mut stack,
-                &built_children,
-              ) {
-                if let Some(child_node) = child_answer {
-                  built_children.push((arg_idx, child_node));
-                }
-                if let Some(TemplateFrame::Compound { next: pos, .. }) = stack.last_mut() {
-                  *pos = next.saturating_add(1);
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-    node_of.get(&body).copied().flatten()
+    self.whole(model, ty, &mut judge)
   }
 
-  /// Settles `ty` immediately when it is already compiled, closed, a written parameter, a closed
-  /// or refused omitted default, or a leaf generic node; otherwise pushes its compilation frame.
-  #[allow(
-    clippy::too_many_arguments,
-    reason = "borrows the template compiler's local scratch tables without allocating a wrapper"
-  )]
-  fn enter_template_ty<F: FnMut(TyId) -> Option<V>>(
+  /// The first failure, by `judge`, of `ty`, of `model`, a type an occurrence makes: itself, then
+  /// under each type it holds, in order, as a fill's is looked under. Kept for the walk by the
+  /// type, whichever occurrence makes it.
+  fn whole(
     &mut self,
     model: &Model,
-    alias: DefId,
-    written_len: u32,
     ty: TyId,
-    judge: &mut F,
-    node_of: &mut BTreeMap<TyId, Option<u32>>,
-    on_stack: &mut BTreeSet<TyId>,
-    stack: &mut Vec<TemplateFrame>,
-    built_children: &[(u32, u32)],
-  ) -> Option<Option<u32>> {
-    if let Some(&kept) = node_of.get(&ty) {
-      return Some(kept);
+    judge: &mut impl FnMut(TyId) -> Option<V>,
+  ) -> Option<Failure<V>> {
+    let key = (ty, Look::Expansion);
+    if let Some(kept) = self.under.get(&key) {
+      return *kept;
     }
-    if model.ty(ty).is_closed() {
-      node_of.insert(ty, None);
-      return Some(None);
-    }
-    if on_stack.contains(&ty) {
-      return Some(None);
-    }
-    match model.ty(ty).kind() {
-      TyKind::Param(param) if param.def() == alias => {
-        let index = param.index();
-        if index < written_len {
-          node_of.insert(ty, None);
-          return Some(None);
-        }
-        let Some(default_ty) = model
-          .def(alias)
-          .type_params()
-          .nth(index as usize)
-          .and_then(|param| param.default())
-          .map(|expr: TypeExprId| model.type_expr(expr).ty())
-        else {
-          node_of.insert(ty, None);
-          return Some(None);
-        };
-        if model.ty(default_ty).is_closed()
-          || self
-            .under(model, default_ty, Look::Default, &mut *judge)
-            .is_some()
-        {
-          node_of.insert(ty, None);
-          return Some(None);
-        }
-        on_stack.insert(ty);
-        stack.push(TemplateFrame::Param { ty, default_ty });
-        None
-      }
-      TyKind::Param(_) | TyKind::Unresolved => {
-        node_of.insert(ty, None);
-        Some(None)
-      }
-      TyKind::Named(NamedTy { def, args }) => {
-        let own_check = !args.is_empty() && model.def(def).type_params().next().is_some();
-        self.ensure_open_children(model, ty);
-        if self
-          .open_children
-          .get(&ty)
-          .is_none_or(|children| children.is_empty())
-        {
-          let answer = own_check.then(|| {
-            let id = dense(self.alias_template_nodes.len());
-            self.alias_template_nodes.push(AliasTemplateNode {
-              own_check: true,
-              children: Vec::new().into_boxed_slice(),
-            });
-            id
-          });
-          node_of.insert(ty, answer);
-          return Some(answer);
-        }
-        on_stack.insert(ty);
-        stack.push(TemplateFrame::Compound {
-          ty,
-          own_check,
-          next: 0,
-          children_start: built_children.len(),
-        });
-        None
-      }
-      TyKind::List(_) => {
-        self.ensure_open_children(model, ty);
-        if self
-          .open_children
-          .get(&ty)
-          .is_none_or(|children| children.is_empty())
-        {
-          node_of.insert(ty, None);
-          return Some(None);
-        }
-        on_stack.insert(ty);
-        stack.push(TemplateFrame::Compound {
-          ty,
-          own_check: false,
-          next: 0,
-          children_start: built_children.len(),
-        });
-        None
-      }
-    }
-  }
-
-  /// Caches the distinct open `(child_index, child_ty)` pairs of `ty` once across the walk so wide
-  /// closed or duplicate arguments are scanned at most once.
-  fn ensure_open_children(&mut self, model: &Model, ty: TyId) {
-    self
-      .open_children
-      .entry(ty)
-      .or_insert_with(|| match model.ty(ty).kind() {
-        TyKind::Named(NamedTy { args, .. }) => {
-          let mut out: Vec<(u32, TyId)> = Vec::new();
-          let mut seen: BTreeSet<TyId> = BTreeSet::new();
-          for (idx, &arg) in args.iter().enumerate() {
-            if !model.ty(arg).is_closed() && seen.insert(arg) {
-              out.push((dense(idx), arg));
-            }
-          }
-          out.into_boxed_slice()
-        }
-        TyKind::List(element) => {
-          if model.ty(element).is_closed() {
-            Vec::new().into_boxed_slice()
-          } else {
-            vec![(0, element)].into_boxed_slice()
-          }
-        }
-        TyKind::Param(_) | TyKind::Unresolved => Vec::new().into_boxed_slice(),
-      });
+    let found = match self.settle(model, ty, Look::Expansion, &mut *judge) {
+      Some(answer) => answer,
+      None => (0u32..)
+        .map_while(|index: u32| held_at(model, ty, index))
+        .find_map(|held: TyId| self.under(model, held, Look::Fill, &mut *judge)),
+    };
+    self.under.insert(key, found);
+    found
   }
 
   /// The greatest index of a type parameter of `def`, of `model`, whose default `judge` refuses,
@@ -2091,9 +1799,9 @@ impl<V: Copy> Derived<V> {
 
   /// What `ty`, of `model`, answers before what it holds is read, when it can, looked under by
   /// `look`: nothing for a type parameter, the unresolved type and a named type with no argument,
-  /// and, under a fill, for a type the program writes, which is judged where it is written; itself,
-  /// with `judge`'s verdict, for a named type of a definition that has type parameters that `judge`
-  /// refuses. `None` when what it holds is to read.
+  /// and, under a fill, for a type an occurrence has as its own, a list among them, which is judged
+  /// there; itself, with `judge`'s verdict, for a named type of a definition that has type
+  /// parameters that `judge` refuses. `None` when what it holds is to read.
   fn settle(
     &mut self,
     model: &Model,
@@ -2106,25 +1814,28 @@ impl<V: Copy> Derived<V> {
         if look == Look::Fill && self.writes(model, ty) {
           return Some(None);
         }
-        if model.def(def).type_params().next().is_some()
+        // Their count alone: a parameter reads its name, which a model still being written does not
+        // answer.
+        if model.def(def).type_params().len() != 0
           && let Some(verdict) = judge(ty)
         {
           return Some(Some((ty, verdict)));
         }
         if args.is_empty() { Some(None) } else { None }
       }
-      TyKind::List(_) => None,
+      TyKind::List(_) => (look == Look::Fill && self.writes(model, ty)).then_some(None),
       TyKind::Param(_) | TyKind::Unresolved => Some(None),
     }
   }
 
-  /// Whether the program `model` holds writes `ty`, as an occurrence's type or as an argument an
-  /// occurrence writes: what it writes is read the first time it is asked.
+  /// Whether an occurrence of `model` has `ty` as its own type, whatever the `!` of either: the
+  /// types occurrences have are read the first time it is asked.
   fn writes(&mut self, model: &Model, ty: TyId) -> bool {
+    let wanted = parts(model, ty);
     self
       .written
-      .get_or_insert_with(|| written_types(model))
-      .binary_search(&ty)
+      .get_or_insert_with(|| written_types(model, 0, true))
+      .binary_search_by_key(&wanted, |written: &TyId| parts(model, *written))
       .is_ok()
   }
 }
@@ -2138,62 +1849,53 @@ fn held_at(model: &Model, ty: TyId, index: u32) -> Option<TyId> {
   }
 }
 
-/// Every named type of a definition that has type parameters that `model`'s program writes,
-/// sorted and each once: each type occurrence's type, every package's, open or closed, and each
-/// argument the occurrence writes, as its type has it, a collection's key being non-null there
-/// whatever is written. A closed one that is an instantiation `Model::instantiations` lists is
-/// among them.
-fn written_types(model: &Model) -> Vec<TyId> {
+/// The types the occurrences of `model` written from source `from` on have as their own, sorted by
+/// [`parts`] and each once, whatever its own `!`: each named occurrence's, when it has an argument,
+/// and, unless `filled`, only when the occurrence writes them all; and each type an occurrence of a
+/// type alias makes, a list among them. One that does not make its type has the type of another
+/// occurrence, an argument of its own or one the alias's definition writes, and only that one can
+/// list it.
+fn written_types(model: &Model, from: u32, filled: bool) -> Vec<TyId> {
   let mut written: Vec<TyId> = Vec::new();
-  let mut stack: Vec<TyId> = Vec::new();
-  let mut seen: BTreeSet<TyId> = BTreeSet::new();
+  let mut origins = Origins::default();
   for id in model.type_exprs() {
     let occurrence = model.type_expr(id);
-    match occurrence.kind() {
-      TypeExprKind::Named(NamedTypeExpr { args: given, .. }) => {
-        let ty = occurrence.ty();
-        let TyKind::Named(NamedTy { args, .. }) = model.ty(ty).kind() else {
-          continue;
-        };
-        if args.is_empty() {
-          continue;
+    if occurrence.location().source() < from {
+      continue;
+    }
+    let ty = occurrence.ty();
+    let own = match occurrence.kind() {
+      TypeExprKind::Named(NamedTypeExpr { args: given, .. }) => match model.ty(ty).kind() {
+        TyKind::Named(NamedTy { args, .. }) => {
+          !args.is_empty() && (filled || given.len() == args.len())
         }
-        written.push(ty);
-        written.extend(args.iter().take(given.len()).copied());
+        TyKind::List(_) | TyKind::Param(_) | TyKind::Unresolved => false,
+      },
+      TypeExprKind::Alias(AliasTypeExpr { def, args: given }) => {
+        origins.made(model, def, dense(given.len())).is_some()
       }
-      TypeExprKind::Alias(AliasTypeExpr { .. }) => {
-        let root = occurrence.ty();
-        if !seen.insert(root) {
-          continue;
-        }
-        stack.push(root);
-        while let Some(ty) = stack.pop() {
-          match model.ty(ty).kind() {
-            TyKind::Named(NamedTy { args, .. }) => {
-              if !args.is_empty() {
-                written.push(ty);
-                for &arg in args {
-                  if seen.insert(arg) {
-                    stack.push(arg);
-                  }
-                }
-              }
-            }
-            TyKind::List(element) => {
-              if seen.insert(element) {
-                stack.push(element);
-              }
-            }
-            TyKind::Param(_) | TyKind::Unresolved => {}
-          }
-        }
-      }
-      TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => {}
+      TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => false,
+    };
+    if own {
+      written.push(ty);
     }
   }
+  // By id first: a type many occurrences have is then compared by what it holds once.
   written.sort_unstable();
   written.dedup();
+  written.sort_unstable_by_key(|ty: &TyId| parts(model, *ty));
+  written.dedup_by_key(|ty: &mut TyId| parts(model, *ty));
   written
+}
+
+/// What tells `ty`, of `model`, from another type, but for its own `!`: a named type's definition
+/// and arguments, or a list's element.
+fn parts(model: &Model, ty: TyId) -> (Option<DefId>, Option<TyId>, &[TyId]) {
+  match model.ty(ty).kind() {
+    TyKind::Named(NamedTy { def, args }) => (Some(def), None, args),
+    TyKind::List(element) => (None, Some(element), &[]),
+    TyKind::Param(_) | TyKind::Unresolved => (None, None, &[]),
+  }
 }
 
 /// Who takes what an occurrence or an application is refused for, and where to say so: what a rule
@@ -2340,3 +2042,6 @@ pub(crate) fn parameter(model: &Model, def: DefId, index: u32) -> &str {
     None => "",
   }
 }
+
+#[cfg(test)]
+mod tests;

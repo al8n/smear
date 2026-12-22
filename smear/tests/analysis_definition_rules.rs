@@ -3251,6 +3251,47 @@ fn a_default_only_a_use_makes_refused_is_the_uses_mistake() {
 }
 
 #[test]
+fn a_fill_leaves_a_type_to_the_occurrence_that_has_it_whatever_its_nullness() {
+  // `Ref<Int!>`'s fill derives `Choice<Int!>!`, which `y`'s argument writes without the `!`: no
+  // verdict reads a type's own `!`, so it is one mistake, refused where it is written, at `Int!`.
+  // With no such argument, the fill's is the one report, at `Ref<Int!>`.
+  let program = |more: &str| -> String {
+    format!(
+      "type Query {{\n  x: Ref<Int!>\n{more}}}\ninput Choice<X> @oneOf {{\n  value: X\n}}\n\
+       scalar Ref<A, B = Choice<A>!>\n"
+    )
+  };
+  let text = program("  y(c: Choice<Int!>): Int\n");
+  let analysis = analyze_text(&text);
+  let schema = schema_file(&analysis);
+  assert_eq!(
+    found(&analysis),
+    [(
+      ONE_OF_NON_NULL,
+      named(schema, &text, "Choice<", "Int!", 0),
+      Some(named(schema, &text, "value: ", "X", 0))
+    )],
+    "{:#?}",
+    analysis.diagnostics()
+  );
+  assert_eq!(messages(&analysis), [CHOICE_TAKES]);
+  let text = program("");
+  let analysis = analyze_text(&text);
+  let schema = schema_file(&analysis);
+  assert_eq!(
+    found(&analysis),
+    [(
+      ONE_OF_NON_NULL,
+      at(schema, &text, "Ref<Int!>", 0),
+      Some(named(schema, &text, "value: ", "X", 0))
+    )],
+    "{:#?}",
+    analysis.diagnostics()
+  );
+  assert_eq!(messages(&analysis), [CHOICE_FILLED]);
+}
+
+#[test]
 fn a_nested_default_owns_what_its_fill_derives() {
   // `Wrap`'s default `Choice<W!>` is refused at `W!`. `Ref`'s default `Wrap<A>` leaves `V` to it,
   // and its complete type, `Wrap<A, Choice<A!>>`, holds what `Wrap`'s default makes of `A`: a

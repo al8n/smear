@@ -6,8 +6,8 @@
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, Cx, DefId, DefKind, Diagnostic, DiagnosticKind, IntegerProvider, Layout, Limits,
-    MemberId, Model, Namespace, Options, Package, Packages, Site, SourceFile, Tier, TyKind,
+    Analysis, Cx, DefId, DefKind, Diagnostic, DiagnosticKind, Diagnostics, IntegerProvider, Layout,
+    Limits, MemberId, Model, Namespace, Options, Package, Packages, Site, SourceFile, Tier, TyKind,
     TypeExprId, TypeExprKind, UnboundedInstantiation, ValueKind, Visitor, analyze, visit,
   },
   diagnostic::Diagnose,
@@ -25,6 +25,9 @@ const NONZERO_ARGUMENT: &str = "smear::graphqlx::nonzero-argument";
 const RESOURCE_LIMIT: &str = "smear::graphqlx::resource-limit";
 const TIER_CODE: &str = "smear::graphqlx::tier";
 const UNBOUNDED: &str = "smear::graphqlx::unbounded-instantiation";
+const ONE_OF: &str = "smear::schema::one-of-field-not-nullable";
+const FIELD_TYPE: &str = "smear::schema::field-type-not-output-type";
+const DEPRECATED_INPUT_FIELD: &str = "smear::schema::deprecated-required-input-field";
 
 fn analyze_one(text: &str) -> Analysis {
   analyze_tier(Tier::Std, text)
@@ -47,6 +50,21 @@ fn codes(analysis: &Analysis) -> Vec<&'static str> {
     .diagnostics()
     .iter()
     .map(|diagnostic: &Diagnostic| diagnostic.code().as_str())
+    .collect()
+}
+
+/// Each diagnostic's code and what it points at in `text`, the one file of the program, in the
+/// list's order.
+fn reported<'t>(diagnostics: &Diagnostics, text: &'t str) -> Vec<(&'static str, &'t str)> {
+  diagnostics
+    .iter()
+    .map(|diagnostic: &Diagnostic| {
+      let at = diagnostic
+        .primary()
+        .span()
+        .expect("a diagnostic points into the file");
+      (diagnostic.code().as_str(), &text[at.start()..at.end()])
+    })
     .collect()
 }
 
@@ -1591,4 +1609,180 @@ fn round_4_scaling_independent_implement_and_list_suffixes() {
       .any(|diag: &Diagnostic| diag.code().as_str() == UNBOUNDED),
     "expected unbounded-instantiation through deep list alias: {growth_diags:#?}"
   );
+}
+
+/// `Choice` refuses a non-null argument, and the default of `Ref`'s `B` derives a `Choice` of its
+/// `A`.
+const CHOICE: &str = "input Choice<X> @oneOf { v: X }\nscalar Ref<A, B = Choice<A>>\n";
+
+/// A rule judges an occurrence of an alias for the types it makes, and for no other: each mistake
+/// is reported by whoever writes the type, and no use of an alias silences it.
+#[test]
+fn an_alias_occurrence_is_judged_for_the_types_it_makes() {
+  let rows: &[(&str, &[&str])] = &[
+    // The definition writes the whole type: no use of the alias repeats its mistake, or hides it.
+    (
+      "type R = Ref<i32!>\ntype Query { ok: i32 }\n",
+      &["Ref<i32!>"],
+    ),
+    ("type R = Ref<i32!>\ntype Query { f: R }\n", &["Ref<i32!>"]),
+    ("type R = Ref<i32!>\ntype Query { f: R! }\n", &["Ref<i32!>"]),
+    (
+      "type R = Ref<i32!>\ntype Query { f: R g: [R!] }\n",
+      &["Ref<i32!>"],
+    ),
+    // An argument writes it.
+    (
+      "type Id<T> = T\ntype Query { f: Id<Ref<i32!>> }\n",
+      &["Ref<i32!>"],
+    ),
+    (
+      "type Id<T> = T\ntype Query { f: Id<Id<Ref<i32!>>>! }\n",
+      &["Ref<i32!>"],
+    ),
+    (
+      "type Id<T> = T\ntype Query { f(x: Id<Choice<i32!>>!): i32 }\n",
+      &["i32!"],
+    ),
+    (
+      "type List<T> = [T!]!\ntype Query { f(x: List<Choice<i32!>>): i32 }\n",
+      &["i32!"],
+    ),
+    // A default the expansion discards leaves the type it derives to the use that makes it, and
+    // the use reports it: two aliases whose defaults derive each other's types report both.
+    (
+      "type Keep<P, U = Ref<i32!>> = Choice<P>\ntype Query { ok: i32 }\n",
+      &["Ref<i32!>"],
+    ),
+    (
+      "type Keep<P, U = Ref<i32!>> = Choice<P>\ntype Query { ok(x: Keep<i32!>): i32 }\n",
+      &["Keep<i32!>"],
+    ),
+    (
+      "type A1<P, U = Ref<i32!>> = Choice<P>\n\
+       type A2<P, U = Ref<bool!>> = Choice<P>\n\
+       type Query { a(x: A1<bool!>): i32 b(x: A2<i32!>): i32 }\n",
+      &["A1<bool!>", "A2<i32!>"],
+    ),
+    (
+      "scalar Wrap<W>\n\
+       scalar Far<A, B = Wrap<Choice<A>>>\n\
+       type B1<P, U = Far<bool!>> = Choice<P>\n\
+       type B2<P, U = Far<i32!>> = Choice<P>\n\
+       type Query { a: Wrap<B1<i32!>> b: Wrap<B2<bool!>> }\n",
+      &["B1<i32!>", "B2<bool!>"],
+    ),
+    // The use makes the type, whatever other occurrence has it, itself among them.
+    (
+      "scalar Wrap<W>\ntype Mk<T> = Choice<T>\ntype Query { f: Wrap<Mk<i32!>> }\n",
+      &["Mk<i32!>"],
+    ),
+    (
+      "type Mk<T> = Choice<T>\n\
+       type Query { a(x: Choice<i32!>): i32 b(x: Mk<i32!>): i32 }\n",
+      &["i32!", "Mk<i32!>"],
+    ),
+    // Refused as the definition writes it: reported there, and at no use.
+    (
+      "type Req<T> = Choice<T!>\n\
+       type Req2<T> = Req<T>\n\
+       type Query { a(x: Req<i32>): i32 b(x: Req2<bool>!): i32 }\n",
+      &["T!"],
+    ),
+    // A bare parameter leads to what it is given, however many defaults lie on the way.
+    (
+      "type Mk<T> = Choice<T>\n\
+       type A<T = Mk<i32!>> = T\n\
+       type Query { a(x: A): i32 b(x: A!): i32 }\n",
+      &["Mk<i32!>"],
+    ),
+    (
+      "type Mk<T> = Choice<T>\n\
+       type Id<T> = T\n\
+       type A<T = Mk<i32!>> = Id<T>\n\
+       type Query { a(x: A): i32 b(x: A!): i32 }\n",
+      &["Mk<i32!>"],
+    ),
+    (
+      "type Mk<T> = Choice<T>\n\
+       type B<T0 = Mk<i32!>, T1 = T0, T2 = T1> = T2\n\
+       type Query { a(x: B): i32 b(x: B<i32>): i32 }\n",
+      &["Mk<i32!>"],
+    ),
+    (
+      "type C<T0, T1 = Choice<T0>> = T1\n\
+       type Query { a(x: C<i32!>): i32 b(x: C<i32, Choice<i32!>>): i32 }\n",
+      &["C<i32!>", "i32!"],
+    ),
+    // A refused default the expansion keeps inside what the use makes is reported there too.
+    (
+      "input Pair<A, B> { a: A b: B }\n\
+       type Kept<T, U = Choice<T!>> = Pair<T, U>\n\
+       type Query { a(x: Kept<i32>): i32 b(x: Kept<i32>): i32 }\n",
+      &["T!", "Kept<i32>", "Kept<i32>"],
+    ),
+  ];
+  for &(program, at) in rows {
+    let text = format!("{CHOICE}{program}");
+    let expected: Vec<(&str, &str)> = at.iter().map(|&at: &&str| (ONE_OF, at)).collect();
+    assert_eq!(
+      reported(analyze_one(&text).diagnostics(), &text),
+      expected,
+      "{program}"
+    );
+  }
+}
+
+/// The other rules on what an instantiation gives a type parameter keep a definition's mistake too,
+/// whether or not the alias it stands under is used, and report it once.
+#[test]
+fn each_rule_keeps_a_definitions_mistake_when_an_alias_is_used() {
+  for (code, definitions, mistake) in [
+    (
+      FIELD_TYPE,
+      "type Page<T> { items: T }\ninput In { x: i32 }\nscalar Ref<A, B = Page<A>>\n",
+      "Ref<In>",
+    ),
+    (
+      DEPRECATED_INPUT_FIELD,
+      "input I<T> { a: T @deprecated }\nscalar Ref<A, B = I<A>>\n",
+      "Ref<i32!>",
+    ),
+    (
+      TYPEREF_MISUSE,
+      "input Binding { type: TypeRef! }\n\
+       type P<T> { f(a: T): i32 }\n\
+       scalar Ref<A, B = P<A>>\n",
+      "Ref<Binding>",
+    ),
+  ] {
+    for query in ["ok: i32", "f: R", "f: R!", "f: R g: [R!]"] {
+      let text = format!("{definitions}type R = {mistake}\ntype Query {{ {query} }}\n");
+      assert_eq!(
+        reported(analyze_one(&text).diagnostics(), &text),
+        [(code, mistake)],
+        "{text}"
+      );
+    }
+    for wrapped in [format!("Id<{mistake}>"), format!("Id<Id<{mistake}>>!")] {
+      let text = format!("{definitions}type Id<T> = T\ntype Query {{ f: {wrapped} }}\n");
+      assert_eq!(
+        reported(analyze_one(&text).diagnostics(), &text),
+        [(code, mistake)],
+        "{text}"
+      );
+    }
+  }
+}
+
+/// Defaults that name one another lead back to where they started, and the analysis ends.
+#[test]
+fn a_cycle_of_defaults_an_aliased_parameter_leads_to_ends() {
+  let analysis = analyze_one(
+    "\
+    type Loop<A = B, B = A> = A\n\
+    type Query { a: Loop b: Loop<i32> }\n",
+  );
+  let codes = codes(&analysis);
+  assert!(codes.contains(&GENERIC_DEFAULT), "{codes:?}");
 }
