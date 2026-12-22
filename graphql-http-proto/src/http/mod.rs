@@ -480,7 +480,9 @@ impl<A: App> Connection<A> {
     };
     let id = exchange.id;
     let stays = self.stays(answer.close);
-    self.drop_content();
+    if !self.drop_content() {
+      return;
+    }
     let written = self.queue(|connection| {
       let Some(Http {
         h1,
