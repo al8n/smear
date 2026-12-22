@@ -1,10 +1,8 @@
-use std::{env, fs, path::Path, thread};
-
 use smear_codegen::{
   Base, BaseForm, CodegenOptions, Derives, ExternPackage, GenCx, Generator, HeldType, Item,
-  ItemBody, Items, Plan, Plugin, PluginCx, Position, Run, RustType, TypeInfo,
-  build::{self, Directory, Schema},
-  generate_run,
+  ItemBody, Items, MemberState, PerDefinition, Plan, Plugin, PluginCx, Position, Run, RustType,
+  TypeInfo, Written,
+  build::{self, Directory, Runs, Schema},
   graphqlx::{Def, DefId, Layout, Limits, MemberId, Namespace, Options, Tier, schema},
   quote::{format_ident, quote},
   syn::parse_quote,
@@ -104,40 +102,109 @@ impl Plugin for Bridge {
   }
 }
 
-/// The generator of the `planned` tree, which adds what the plan holds an `Author` as.
-struct Planned(CodegenOptions);
+/// The columns of a `Post`, and what the plan of the `rows` tree holds an `Author` as.
+struct RowColumns;
 
-impl Generator for Planned {
+impl Plugin for RowColumns {
+  fn name(&self) -> &str {
+    "columns"
+  }
+
+  fn items(&self, cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+    match def.name() {
+      "Post" => Columns.items(cx, def),
+      "Author" => Items::new().with(Item::syn(
+        def.location(),
+        parse_quote! {
+          #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+          pub struct AuthorRef(pub u64);
+        },
+      )),
+      _ => Items::new(),
+    }
+  }
+}
+
+/// The owner of `Range` in the `rows` tree, whose two fields are each an `i64`.
+struct Wide(CodegenOptions);
+
+impl Generator for Wide {
   type Options = CodegenOptions;
 
   fn options(&self) -> &CodegenOptions {
     &self.0
   }
 
-  fn extra_items(&self, _cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
-    if def.name() != "Author" {
+  fn rust_type(&self, cx: &mut GenCx<'_, '_>, at: Position<'_>) -> Option<RustType> {
+    let mut ty = cx.default_rust_type(self, at)?;
+    ty.set_ty(parse_quote!(::core::primitive::i64));
+    Some(ty)
+  }
+}
+
+/// Makes a `Post` of the `api` tree from one of the `rows` tree, whose record this is, and from what
+/// the two do not hold alike.
+struct FromRows<'a>(Written<'a>);
+
+impl Plugin for FromRows<'_> {
+  fn name(&self) -> &str {
+    "from_rows"
+  }
+
+  fn items(&self, cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+    let (Some(item), Some(to), Some(row)) = (
+      cx.item(def.id()).filter(|_| def.name() == "Post"),
+      cx.path_to(def.id()),
+      self.0.def(def.id()),
+    ) else {
       return Items::new();
+    };
+    // `into_row` answers what the row holds, in the schema's order.
+    let held = row.members().iter();
+    let held: Vec<_> = held
+      .filter(|member| member.state() != MemberState::LeftOut)
+      .enumerate()
+      .map(|(index, member)| (member, format_ident!("_row{index}")))
+      .collect();
+    let (mut fields, mut rest, mut types) = (Vec::new(), Vec::new(), Vec::new());
+    for field in item.fields() {
+      let FieldIdent::Named(name) = field.model().ident() else {
+        continue;
+      };
+      let id = field.member().map(|member| member.id());
+      let same = held
+        .iter()
+        .find(|(member, _)| Some(member.id()) == id && member.state() == MemberState::Held);
+      if let Some((_, value)) = same {
+        fields.push(quote!(#name: #value));
+      } else {
+        fields.push(quote!(#name));
+        rest.push(name);
+        types.push(field.model().ty());
+      }
     }
+    let (from, values) = (row.path(), held.iter().map(|(_, value)| value));
     Items::new().with(Item::syn(
       def.location(),
       parse_quote! {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub struct AuthorRef(pub u64);
+        impl ::core::convert::From<(#from, (#(#types,)*))> for #to {
+          fn from((row, (#(#rest,)*)): (#from, (#(#types,)*))) -> Self {
+            let (#(#values,)*) = row.into_row();
+            Self { #(#fields,)* }
+          }
+        }
       },
     ))
   }
 }
 
-/// The text of the `planned` tree: a run by a plan, which needs the stack `generate` states.
-fn planned(directory: &Directory) -> String {
-  let generator = Planned(CodegenOptions::new());
-  let package = directory.package();
-  let packages = Schema::new(&generator, &package, &[]);
-  let analysis = packages.analyze(&Limits::new(), &Options::new());
-  let model = analysis.model();
+/// The trees `rows` and `api`, of one schema: the second finds in the first what both hold alike.
+/// Their generators' options are made apart.
+fn two_trees(runs: &mut Runs<'_>, first: &Base) {
+  let model = runs.analysis().model();
   let def = |name: &str| -> DefId {
     model
-      .lookup(Namespace::Type, format!("^::planned::{name}"))
+      .lookup(Namespace::Type, format!("^::app::{name}"))
       .unwrap_or_else(|| panic!("no type `{name}`"))
   };
   let field = |owner: &str, name: &str| -> MemberId {
@@ -149,10 +216,11 @@ fn planned(directory: &Directory) -> String {
       .unwrap_or_else(|| panic!("no field `{owner}.{name}`"))
   };
 
-  let mut plan = Plan::new(&analysis);
+  let mut plan = Plan::new(runs.analysis());
   plan
-    .at(parse_quote!(crate::planned))
+    .at(parse_quote!(crate::rows))
     .skip(def("Query"))
+    .skip(def("Paint"))
     .leave_out(field("Author", "posts"))
     .leave_out(field("Post", "related"))
     .leave_out(field("Links", "posts"))
@@ -160,13 +228,25 @@ fn planned(directory: &Directory) -> String {
       def("Author"),
       HeldType::beside(parse_quote!(AuthorRef)).with_info(TypeInfo::new().with_copy(true)),
     );
-  let output = generate_run(
-    Run::new(&generator).with_plan(plan),
-    &analysis,
-    &packages.bind(&analysis),
-  );
-  let (file, diagnostics) = output.into_parts();
-  file.unwrap_or_else(|| panic!("the `planned` tree: {diagnostics:#?}"))
+  let wide = Wide(CodegenOptions::new());
+  let owner = PerDefinition::new(first, &wide, |def: Def<'_>| def.name() == "Range");
+  let run = Run::new(&owner)
+    .with_plan(plan)
+    .with_plugins(&[&RowColumns]);
+  let Some(rows) = runs.run("rows.rs", run) else {
+    return;
+  };
+
+  let mut plan = Plan::new(runs.analysis());
+  for name in ["Color", "Range", "Upto", "PostFilter"] {
+    plan.find_in(def(name), &rows);
+  }
+  let second = Base::new(CodegenOptions::new());
+  let from_rows = FromRows(rows);
+  let run = Run::new(&second)
+    .with_plan(plan)
+    .with_plugins(&[&from_rows]);
+  runs.run("api.rs", run);
 }
 
 fn main() -> Result<(), build::Failed> {
@@ -355,20 +435,18 @@ fn main() -> Result<(), build::Failed> {
   let unions_schema = Schema::new(&unions_gen, &unions_pkg, &[]);
   build::write(&unions_schema, &Limits::new(), &Options::new(), "unions.rs")?;
 
-  // 11. `planned`: a tree by a plan, which no build helper takes.
-  let planned_dir = Directory::read("planned", "schemas/planned", Layout::Flat, Tier::Std)
-    .expect("schemas/planned is readable");
-  planned_dir
+  // 11. `rows` and `api`: two trees of one schema that share their values.
+  let runs_dir = Directory::read("app", "schemas/runs", Layout::Flat, Tier::Std)
+    .expect("schemas/runs is readable");
+  runs_dir
     .rerun_if_changed()
     .expect("cargo reads rerun-if-changed lines");
-  let planned_text = thread::Builder::new()
-    .stack_size(build::STACK)
-    .spawn(move || planned(&planned_dir))
-    .expect("the thread starts")
-    .join()
-    .expect("the `planned` tree is generated");
-  let out = env::var_os("OUT_DIR").expect("cargo sets `OUT_DIR`");
-  fs::write(Path::new(&out).join("planned.rs"), planned_text).expect("`OUT_DIR` is writable");
+  let runs_gen = Base::new(CodegenOptions::new());
+  let runs_pkg = runs_dir.package();
+  let runs_schema = Schema::new(&runs_gen, &runs_pkg, &[]);
+  build::write_runs(&runs_schema, &Limits::new(), &Options::new(), |runs| {
+    two_trees(runs, &runs_gen);
+  })?;
 
   Ok(())
 }

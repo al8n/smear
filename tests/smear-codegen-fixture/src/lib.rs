@@ -154,8 +154,22 @@ pub mod borrowed {
   clippy::pedantic,
   clippy::nursery
 )]
-pub mod planned {
-  include!(concat!(env!("OUT_DIR"), "/planned.rs"));
+pub mod rows {
+  include!(concat!(env!("OUT_DIR"), "/rows.rs"));
+}
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod api {
+  include!(concat!(env!("OUT_DIR"), "/api.rs"));
 }
 
 #[allow(
