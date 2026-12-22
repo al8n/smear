@@ -353,6 +353,7 @@ fn action_variants_and_supporting_enums_behave_as_specified() {
     },
     Action::SpoolWrite {
       part,
+      offset: 0,
       data: Bytes::from_static(b"spool-secret"),
     },
     Action::SpoolFinish { part, len: 12 },

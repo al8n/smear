@@ -343,13 +343,17 @@ pub enum Action<A: App> {
     /// `Ok(())` on clean EOF or the terminating error.
     result: Result<(), UploadError>,
   },
-  /// Serve `upload` by replaying bytes `[offset, offset + len)` from its part's spool.
+  /// Serve `upload` the octets `[offset, offset + len)` of its part, from the part's spool.
+  ///
+  /// It is the last thing said of the upload. Its reader still reports when it is done, with
+  /// [`handle_upload_released`](crate::Connection::handle_upload_released), and the spool is kept
+  /// until then.
   UploadReplay {
     /// The upload value to serve from the spool.
     upload: UploadId,
-    /// Starting byte offset in the part's spool.
+    /// The first octet to serve, counted from the part's first octet.
     offset: u64,
-    /// Number of bytes to replay starting at `offset`.
+    /// How many octets to serve.
     len: u64,
   },
   /// Open a spool for `part`, charged against `principal`'s spool share.
@@ -359,18 +363,22 @@ pub enum Action<A: App> {
     /// The authenticated principal whose spool share is charged.
     principal: A::Principal,
   },
-  /// Write `data` to `part`'s open spool.
+  /// Write `data` to `part`'s spool.
   SpoolWrite {
     /// The part whose spool receives `data`.
     part: PartId,
-    /// Bytes to append to the spool.
+    /// Where `data` begins, counted from the part's first octet. The writes of one part follow each
+    /// other without a gap. The first need not be at 0: a reader may have taken the octets before
+    /// it.
+    offset: u64,
+    /// The octets to write.
     data: Bytes,
   },
-  /// Mark `part`'s spool complete at total length `len`.
+  /// Mark `part`'s spool complete.
   SpoolFinish {
     /// The part whose spool finished.
     part: PartId,
-    /// Total byte length written to the spool.
+    /// How many octets were given to the spool. It is a count, and not a place in the part.
     len: u64,
   },
   /// Discard `part`'s spool and release its share (emitted for every [`Action::SpoolOpen`]).
@@ -458,9 +466,10 @@ impl<A: App> fmt::Debug for Action<A> {
         .field("part", part)
         .field("principal", &"<principal>")
         .finish(),
-      Self::SpoolWrite { part, data } => f
+      Self::SpoolWrite { part, offset, data } => f
         .debug_struct("SpoolWrite")
         .field("part", part)
+        .field("offset", offset)
         .field("len", &data.len())
         .finish(),
       Self::SpoolFinish { part, len } => f
