@@ -51,6 +51,13 @@ pub(super) struct GivenField {
   pub(super) alone: bool,
 }
 
+impl GivenField {
+  /// Whether it may be refused a `null`: its value is asked whether it is one.
+  const fn asks(self) -> bool {
+    self.non_null || self.alone
+  }
+}
+
 /// What a node is made against a type, told by the node's syntactic kind and the type, and by the
 /// walk's definition for a type that names type parameters.
 #[derive(Clone, Copy)]
@@ -150,16 +157,16 @@ impl Coercion<'_, '_, '_> {
   /// Why the node of `at` may not stand where it does, when what it is given for forbids `null`
   /// and it reads as one.
   fn forbidden(&self, at: At) -> Option<Why> {
-    let Forbid::Field(GivenField {
+    let Forbid::Field(given) = at.forbid else {
+      return None;
+    };
+    let GivenField {
       def,
       field,
       non_null,
       alone,
-    }) = at.forbid
-    else {
-      return None;
-    };
-    if !(non_null || alone) || !self.reads_as_null(at) {
+    } = given;
+    if !given.asks() || !self.reads_as_null(at) {
       return None;
     }
     // A field with a default is not required, whatever its type.
@@ -175,17 +182,39 @@ impl Coercion<'_, '_, '_> {
   pub(super) fn reads_as_null(&self, at: At) -> bool {
     match self.kind(at.node) {
       RawKind::Null => true,
-      RawKind::Path(row) if at.ty.is_none_or(|ty: TyId| self.builder.ty_closed(ty)) => {
-        match self.lookup_constant(row, at.tree) {
-          ConstantLookup::Found(constant) => {
-            at.ty
-              .is_none_or(|ty: TyId| self.collision(row, ty, constant).is_none())
-              && self.constant_is_null(constant)
-          }
-          ConstantLookup::Ambiguous(_) | ConstantLookup::NotConstant => false,
-        }
-      }
+      RawKind::Path(_) => self
+        .names_for_null(at)
+        .is_some_and(|constant: DefId| self.constant_is_null(constant)),
       _ => false,
+    }
+  }
+
+  /// The constant whose value [`reads_as_null`](Self::reads_as_null) reads for the node of `at`: the
+  /// node is a path; its type is closed, or there is none; the name is found, and is not ambiguous;
+  /// and it does not collide with a value of the enum expected.
+  fn names_for_null(&self, at: At) -> Option<DefId> {
+    let RawKind::Path(row) = self.kind(at.node) else {
+      return None;
+    };
+    if at.ty.is_some_and(|ty: TyId| !self.builder.ty_closed(ty)) {
+      return None;
+    }
+    let ConstantLookup::Found(constant) = self.lookup_constant(row, at.tree) else {
+      return None;
+    };
+    at.ty
+      .is_none_or(|ty: TyId| self.collision(row, ty, constant).is_none())
+      .then_some(constant)
+  }
+
+  /// The constant [`classify`](Self::classify) asks whether it is `null` for the node of `at`: the
+  /// one [`reads_as_null`](Self::reads_as_null) reads, when the node stands for a field that is
+  /// non-null or alone, which is when [`forbidden`](Self::forbidden) asks. Its value must be known
+  /// first.
+  pub(super) fn asked_for_null(&self, at: At) -> Option<DefId> {
+    match at.forbid {
+      Forbid::Field(field) if field.asks() => self.names_for_null(at),
+      Forbid::Field(_) | Forbid::Nothing => None,
     }
   }
 
@@ -275,7 +304,7 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Whether `ty` is a closed type whose innermost non-list type can take a value.
-  fn takes_value(&self, ty: Option<TyId>) -> bool {
+  pub(super) fn takes_value(&self, ty: Option<TyId>) -> bool {
     let Some(mut ty) = ty else {
       return false;
     };

@@ -29,10 +29,10 @@ use crate::graphqlx::{
 };
 
 use super::{
-  Base, Coded, Coercion, Count, FloatBase, Ident, Making, MismatchContext, Mode, Range, Refused,
-  Why,
+  Base, Coded, Coercion, Count, FloatBase, HeldSlot, Ident, Making, MismatchContext, Mode, Names,
+  NodeCount, Range, Refused, Scalar, Why,
   bigint::{self, BigInt},
-  constant::{ConstState, ConstValKind, FloatRowSrc},
+  constant::{ConstValKind, FloatRowSrc},
   number::{self, ExactFloat},
   range_help,
 };
@@ -134,24 +134,7 @@ struct MadeExpr {
   /// Its run of [`ExprState::nodes`], one for each of its nodes.
   nodes: PoolRange,
   /// Its value.
-  root: CachedRoot,
-}
-
-/// Summary of an evaluated expression's root value.
-#[derive(Clone, Copy)]
-pub(super) enum CachedRoot {
-  Int {
-    row: u32,
-    negative: bool,
-    bits: u64,
-    power: bool,
-  },
-  Float {
-    row: u32,
-    value: f64,
-    single: bool,
-  },
-  Bool(bool),
+  root: Scalar,
 }
 
 /// Per-node cached evaluation output for emitting `ValueRow`s without re-evaluating.
@@ -360,13 +343,6 @@ enum EvalFrame {
   },
 }
 
-/// Outcome of pre-evaluating an expression inside a constant definition.
-pub(super) enum ConstExprOutcome {
-  Value(ConstValKind, Option<Ident>),
-  Failed,
-  LimitHit(u32),
-}
-
 impl Coercion<'_, '_, '_> {
   /// Returns a mutable reference to the lazily allocated [`ExprState`].
   fn exprs_mut(&mut self) -> &mut ExprState {
@@ -470,56 +446,6 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// Evaluates an expression rooted at `node` (`Unary` or `Binary`) for a constant definition in
-  /// the pre-pass, caching its result for the main walk and returning the root [`ConstValKind`]
-  /// and [`Ident`].
-  pub(super) fn eval_expr_for_const(
-    &mut self,
-    node: u32,
-    tree: RawTree,
-    ty: Option<TyId>,
-    base: Base,
-  ) -> ConstExprOutcome {
-    let Some(target) = ExprTarget::from_base(base) else {
-      return ConstExprOutcome::Failed;
-    };
-    let operand_ty = self.operand_ty_of(ty, base);
-    match self.read_expr(node, tree, target, operand_ty) {
-      ExprOutcome::Made(MadeExpr { root, .. }) => match root {
-        CachedRoot::Int {
-          row,
-          negative,
-          bits,
-          power,
-        } => ConstExprOutcome::Value(
-          ConstValKind::Int {
-            row,
-            negative,
-            bits,
-            power,
-          },
-          Some(Ident::IntRow(row)),
-        ),
-        CachedRoot::Float { row, value, single } => {
-          let ident = float_ident(value, single);
-          ConstExprOutcome::Value(ConstValKind::Float { row, value, single }, Some(ident))
-        }
-        CachedRoot::Bool(flag) => {
-          ConstExprOutcome::Value(ConstValKind::Bool(flag), Some(Ident::Bool(flag)))
-        }
-      },
-      // The constants are read before any check is.
-      ExprOutcome::Judged(_) => ConstExprOutcome::Failed,
-      ExprOutcome::Failed(fail_idx) => {
-        if self.is_expr_stop(fail_idx) {
-          ConstExprOutcome::LimitHit(fail_idx)
-        } else {
-          ConstExprOutcome::Failed
-        }
-      }
-    }
-  }
-
   /// Evaluates an expression inside a `bytes` list element (`const { [1 + 2, 0xFF] }`) at `u8`.
   /// Returns `Ok(byte)` or `Err(fail_idx)`. Does not emit child `ValueRow`s or unused `IntRow`s;
   /// `Coercion::byte_strings` keeps the list's bytes, with the steps its elements spent.
@@ -572,9 +498,8 @@ impl Coercion<'_, '_, '_> {
     match self.read_expr(node, tree, target, operand_ty) {
       ExprOutcome::Made(MadeExpr { nodes, root }) => {
         self.write_expr_rows(id, node, raw.after, tree, ty, mode, nodes);
-        let ident = root_ident(root);
         if let Some(last) = self.idents.last_mut() {
-          last.ident = Some(ident);
+          last.ident = root_ident(root);
         }
       }
       // A row is made in the walk alone, and nothing is only judged there.
@@ -597,13 +522,23 @@ impl Coercion<'_, '_, '_> {
   /// In a judged count, an expression not read yet at its target pays a step for each node under it
   /// before it is read: where it is written its bytes paid for one reading, and not for one at each
   /// type an instantiation gives it.
+  ///
+  /// Its value, `here` being where it is written, goes in the `out` of `count`. What was read under
+  /// a constant still open is not kept.
   pub(super) fn count_expr(
     &mut self,
-    node: u32,
-    ty: Option<TyId>,
+    count: NodeCount,
     base: Base,
-    slot: Option<u32>,
+    here: Location,
   ) -> Result<(), Count> {
+    let NodeCount {
+      node,
+      ty,
+      slot,
+      out,
+      names,
+      ..
+    } = count;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return Ok(());
     };
@@ -617,12 +552,33 @@ impl Coercion<'_, '_, '_> {
     let operand_ty = self.operand_ty_of(ty, base);
 
     let under = raw.after.saturating_sub(node).saturating_sub(1);
-    if self.judged() && self.kept_expr(node, target).is_none() && !self.charge(under) {
+    if names == Names::Unread
+      && self.pays()
+      && self.kept_expr(node, target).is_none()
+      && !self.charge(under)
+    {
       return Err(Count::Past);
     }
-    let ident = match self.read_expr(node, tree, target, operand_ty) {
-      ExprOutcome::Made(MadeExpr { root, .. }) => root_ident(root),
-      ExprOutcome::Judged(ident) => ident,
+    let read = self.read_expr(node, tree, target, operand_ty);
+    let open = names == Names::Open;
+    if open {
+      self.exprs_mut().kept.remove(&(node, target));
+    }
+    self.hold(
+      slot,
+      HeldSlot {
+        ident: None,
+        given: false,
+        open,
+      },
+    );
+    let ident = match read {
+      ExprOutcome::Made(MadeExpr { root, .. }) => {
+        let ident = root_ident(root);
+        self.put(out, here, ty, ident, ConstValKind::Scalar(root));
+        ident
+      }
+      ExprOutcome::Judged(ident) => Some(ident),
       ExprOutcome::Failed(fail_idx) => {
         if self.is_expr_limit(fail_idx) {
           return Err(Count::PastExpr);
@@ -636,15 +592,25 @@ impl Coercion<'_, '_, '_> {
         return Ok(());
       }
     };
-    if let Some(slot) = slot
-      && let Some(held) = self.held.get_mut(slot as usize)
-    {
-      *held = Some(ident);
-    }
+    self.hold(
+      slot,
+      HeldSlot {
+        ident,
+        given: false,
+        open,
+      },
+    );
     if under > 0 {
       self.add_rows(under)?;
     }
     Ok(())
+  }
+
+  /// Whether the expression `node` is still to be read where `base` is expected: where nothing is
+  /// evaluated, it is never read.
+  pub(super) fn expr_unread(&self, node: u32, base: Base) -> bool {
+    ExprTarget::from_base(base)
+      .is_none_or(|target: ExprTarget| self.kept_expr(node, target).is_none())
   }
 
   /// What the expression `node` came to at `target`, when it was read there.
@@ -744,17 +710,17 @@ impl Coercion<'_, '_, '_> {
       self.eval_expr_loop(root_node, tree, target, operand_ty, Some(&mut local_nodes))?;
 
     let root_cached = local_nodes[0];
-    let root_summary = match (target, root_val, root_cached.val) {
-      (ExprTarget::Int { .. }, EvalVal::Int(val), CachedVal::IntRow(row)) => CachedRoot::Int {
+    let root = match (target, root_val, root_cached.val) {
+      (ExprTarget::Int { .. }, EvalVal::Int(val), CachedVal::IntRow(row)) => Scalar::Int {
         row,
         negative: val.is_negative(),
         bits: val.bit_length(),
         power: val.is_power_of_two(),
       },
       (ExprTarget::Float { single }, EvalVal::Float(value), CachedVal::FloatRow(row)) => {
-        CachedRoot::Float { row, value, single }
+        Scalar::Float { row, value, single }
       }
-      (ExprTarget::Bool, EvalVal::Bool(flag), CachedVal::Bool(_)) => CachedRoot::Bool(flag),
+      (ExprTarget::Bool, EvalVal::Bool(flag), CachedVal::Bool(_)) => Scalar::Bool(flag),
       _ => return Err(ExprFail::Silent),
     };
 
@@ -764,7 +730,7 @@ impl Coercion<'_, '_, '_> {
     let end = dense(exprs.nodes.len());
     Ok(ExprOutcome::Made(MadeExpr {
       nodes: PoolRange { start, end },
-      root: root_summary,
+      root,
     }))
   }
 
@@ -1665,34 +1631,19 @@ impl Coercion<'_, '_, '_> {
     }
     match self.lookup_constant(row, tree) {
       ConstantLookup::Found(const_def) => {
-        let val_idx = {
-          let Some(constants) = self.constants.as_ref() else {
-            return Err(ExprFail::Silent);
-          };
-          let Some(idx) = constants.index_of(const_def) else {
-            return Err(ExprFail::Silent);
-          };
-          match constants.entries[idx].state {
-            ConstState::Ready(v) => v,
-            ConstState::Pending | ConstState::Cyclic | ConstState::LimitExceeded => {
-              return Err(ExprFail::Silent);
-            }
-          }
-        };
-        let cval_kind =
-          self.constants.as_ref().expect("constants initialized").vals[val_idx as usize].kind;
-        if matches!(cval_kind, ConstValKind::Unresolved) {
+        // One that has no value, on a cycle, stopped or still open, said why elsewhere.
+        let Some(kind) = self.known_value(const_def) else {
           return Err(ExprFail::Silent);
-        }
-        match (target, cval_kind) {
+        };
+        match (target, kind) {
           (
             ExprTarget::Int { signed, width, .. },
-            ConstValKind::Int {
+            ConstValKind::Scalar(Scalar::Int {
               row: int_row,
               negative,
               bits,
               power,
-            },
+            }),
           ) => {
             let fits = number::fits(negative, bits, power, signed, width);
             let check_range = match role {
@@ -1727,11 +1678,11 @@ impl Coercion<'_, '_, '_> {
           }
           (
             ExprTarget::Float { single },
-            ConstValKind::Float {
+            ConstValKind::Scalar(Scalar::Float {
               row: float_row,
               value,
               single: c_single,
-            },
+            }),
           ) => {
             if !single || c_single {
               return Ok((
@@ -1793,11 +1744,11 @@ impl Coercion<'_, '_, '_> {
           }
           (
             ExprTarget::Float { single },
-            ConstValKind::Int {
+            ConstValKind::Scalar(Scalar::Int {
               row: int_row,
               negative,
               ..
-            },
+            }),
           ) => {
             if !self.types.options().integer_operands_in_floats() {
               return Err(ExprFail::InvalidOperand {
@@ -1849,7 +1800,7 @@ impl Coercion<'_, '_, '_> {
               }),
             }
           }
-          (ExprTarget::Bool, ConstValKind::Bool(flag)) => Ok((
+          (ExprTarget::Bool, ConstValKind::Scalar(Scalar::Bool(flag))) => Ok((
             EvalVal::Bool(flag),
             CachedNode {
               ty: operand_ty,
@@ -2603,12 +2554,13 @@ fn float_ident(value: f64, single: bool) -> Ident {
   }
 }
 
-/// Canonical set/map [`Ident`] of a cached expression root.
-fn root_ident(root: CachedRoot) -> Ident {
+/// Canonical set/map [`Ident`] of an expression's value, which is an integer, a float or a boolean.
+fn root_ident(root: Scalar) -> Option<Ident> {
   match root {
-    CachedRoot::Int { row, .. } => Ident::IntRow(row),
-    CachedRoot::Float { value, single, .. } => float_ident(value, single),
-    CachedRoot::Bool(flag) => Ident::Bool(flag),
+    Scalar::Int { row, .. } => Some(Ident::IntRow(row)),
+    Scalar::Float { value, single, .. } => Some(float_ident(value, single)),
+    Scalar::Bool(flag) => Some(Ident::Bool(flag)),
+    _ => None,
   }
 }
 

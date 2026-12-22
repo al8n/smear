@@ -1,27 +1,48 @@
-//! Constant evaluation, cycle detection, and copy-by-value coercion (§4.4, §6.5, §6.6).
+//! Constants: their values, the cycles they are on, and what a use of one makes.
 //!
-//! Constants are evaluated in a pre-pass before the main value walk whenever the program declares
-//! at least one constant (`!raw.constants.is_empty()`). When no constant exists, none of this
-//! module runs and plain GraphQL pays zero overhead.
+//! A constant is what a default is: something the count opens, counts and keeps. Before the walk,
+//! when the program declares a constant, each is counted in turn, in `DefId` order, in a frame of
+//! its own. A node that names a constant with no value yet opens that constant's frame, and is put
+//! back, to be counted again when the frame closes. So a constant's tree is read by two walks
+//! alone, the count and `make`, and both act on what `classify` answers; a debug build compares
+//! what the two made. A program that declares no constant runs nothing of this.
 //!
-//! # Cycle detection (gate S5)
+//! # Its value
 //!
-//! A directed graph over all constants (`0..n`, in ascending `DefId` order) and every omitted
-//! input-object field default reachable from them (`n..total`) is built iteratively. Strongly
-//! connected components are computed with [`crate::kernel::scc::components`]:
-//! - An SCC containing at least one constant has its least node `< n`, which is the constant of
-//!   least `DefId` in the cycle. If the SCC has more than one node or a self-edge, `constant-cycle`
-//!   is reported once at that constant (labelled along a shortest simple cycle back to it), and
-//!   every constant in the SCC is marked [`ConstState::Cyclic`].
-//! - Pure-default SCCs (`leader >= n`) are left to coercion's `input-object-default-value-cycle`.
+//! Each frame makes the value of its root in one arena, [`Constants::vals`], node by node as a copy
+//! of the node is made, a default's as well as a constant's. What does not fit is one unresolved
+//! value. Where a constant's own list or object is refused as a whole, for a required field left
+//! out, a field that is not declared or an element held twice, it is one unresolved value: the
+//! error is the definition's, reported where it is written, and a use says nothing more. A default
+//! keeps its shape, as its copy does. A field whose default would need a copy of itself is absent.
 //!
-//! # Evaluation and reuse (gate M4)
+//! # A cycle
 //!
-//! Non-cyclic constants are evaluated silently in deterministic topological post-order into a flat
-//! [`ConstVal`] arena. Leaf records (`IntRow`, `FloatRow`, `LiteralRow`, `Text`, `Bytes`) are
-//! materialized once and reused both when the main walk writes the constant's own value and by
-//! every copy of the constant, so copies add value rows bounded by `Limits::max_values` and zero
-//! duplicate magnitudes.
+//! What a constant needs is what its frame reads: each constant a path in it names, whether its
+//! value is taken or only asked whether it is `null`, and each default it leaves out. The frames of
+//! constants and defaults are numbered as they are opened, and a read of one still open, on the
+//! stack or done, lowers the least number its reader reaches. A frame that reaches none lower than
+//! its own, when it is done, closes its component, everything opened since: this is Tarjan's
+//! algorithm on the frames. A component with a constant in it and a read back is a cycle: each of
+//! its constants has no value, `constant-cycle` is reported once, at the least of them, labelled
+//! along a shortest way back to it, and what was kept for its defaults is dropped, to be made again
+//! when next asked, by when each constant they name is final. A cycle of defaults alone is the
+//! count's to report, as anywhere else.
+//!
+//! # A limit
+//!
+//! What stops a count stops the nearest constant's frame, and those above it; what was done stays,
+//! and the frame under it goes on. A stopped constant has no value, and a use of it says nothing.
+//! Its own rows are made by the walk, which says most limits where they are met; one that says none
+//! is reported at the constant's name.
+//!
+//! # A use
+//!
+//! A use at the constant's own type, but for the outer `!`, is its value, for nothing. At another
+//! type the value is read once for each type, part by part, in a frame of its own, and that reading
+//! is kept: the value it comes to, how many rows it is, and the first part that does not fit. Every
+//! use at that type is the kept reading's, whoever asks. The rows of a use are then written from the
+//! value, and the writer decides nothing.
 
 use std::{
   borrow::Cow,
@@ -35,34 +56,33 @@ use std::{
 
 use tokora::{SimpleSpan, diagnostic::Location};
 
+#[cfg(debug_assertions)]
+use crate::graphqlx::model::{Model, ValueKind};
 use crate::graphqlx::{
   code::{DiagnosticKind, schema},
   diagnostic::{Diagnostic, Excerpt, Message},
-  id::{DefId, MemberId, SourceId, Sym, TyId, ValueId, dense},
-  model::{
-    Bytes, Collection, ConstantUse, DefKind, Expr, IntPrimitive, ModelBuilder, ObjectEntry, Shape,
-    Text,
-  },
-  raw::{FloatSpelling, FloatSuffixKind, IntSpelling, RawKind, RawNode, RawPath, RawTree},
+  id::{DefId, MemberId, PoolRange, SourceId, Sym, TyId, ValueId, dense},
+  model::{Bytes, Collection, ConstantUse, DefKind, Expr, ModelBuilder, ObjectEntry, Shape, Text},
+  raw::{RawKind, RawNode, RawPath, RawTree},
   resolve::{
     AmbiguousConstant, ConstantLookup, ParamName, Position, Request, Resolved, Root, Segment,
     Wanted,
   },
-  types::{Limit, Stop},
+  types::Stop,
 };
 
 use super::{
-  At, Base, Budget, ByteIdent, Class, Coded, Coercion, Collision, Count, CountKey, DefaultedField,
-  EnumAlias, FloatBase, Forbid, Held, ID_RANGE, Ident, Identity, ListLevels, Making, MapTypes,
-  Mode, Next, ObjectClass, Range, Refused, SchemaCode, SignedConversion, Site, Why,
-  expr::ConstExprOutcome,
+  AtUse, Base, Budget, Class, CloseCount, CloseObjectTask, CloseTask, Coded, CoerceStop, Coercion,
+  Collision, Count, CountKey, Counted, EnumAlias, FillCount, FloatBase, Frame, FrameKey, GivenRun,
+  Held, HeldCount, HeldSlot, ID_RANGE, Ident, ListLevels, Making, Mode, Names, NamesCount,
+  NodeCount, PartCount, Range, Refused, Scalar, SchemaCode, Site, Task, ValueRead, Why, WriteValue,
   number::{self, ExactFloat},
   range_help, unbuilt_count,
 };
 
-/// Sentinel `ConstVal` index pushed when an `EvalTask::Fill` detects a pure default cycle and
-/// skips evaluating that omitted field's default.
-const SKIPPED_FILL: u32 = u32::MAX;
+/// The order of a frame that has none: one of a constant's value, which reads what is final, and
+/// any frame once the constants are evaluated, when nothing is open.
+const UNORDERED: u32 = u32::MAX;
 
 /// Maximum number of cycle labels attached to a single `constant-cycle` diagnostic.
 const MAX_CYCLE_LABELS: usize = 16;
@@ -75,7 +95,7 @@ pub(super) enum FloatRowSrc {
   FloatRow(u32),
 }
 
-/// Canonical nullable type key for O(1) same-type sharing and coerced subtree caching.
+/// A type but for its outer `!`, as a key: two types that differ in it alone have one.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum NullableTy {
   Named(TyId),
@@ -83,21 +103,16 @@ enum NullableTy {
   Other(TyId),
 }
 
-/// Constant evaluation state and flat value arena, allocated only when the program declares at
-/// least one constant.
+/// The constants of the program, with their values, allocated only when it declares one.
 pub(super) struct Constants {
-  /// Constant entries sorted by ascending `DefId`.
-  pub(super) entries: Vec<ConstEntry>,
-  /// Flat pool of evaluated constant values.
-  pub(super) vals: Vec<ConstVal>,
-  /// Child `ConstVal` indices for `List` and `Set`.
-  items: Vec<u32>,
-  /// `(key, value)` `ConstVal` indices for `Map`.
-  pairs: Vec<(u32, u32)>,
-  /// Object entries for `Object` constant values, in member order.
+  /// Each constant, in `DefId` order.
+  entries: Vec<ConstEntry>,
+  /// The values made: each one's children stand together in it.
+  vals: Vec<ConstVal>,
+  /// The fields of the objects among them, one run for each, in member order.
   fields: Vec<ConstField>,
-  /// Cached coerced constant subtrees keyed by `(src_val_idx, canonical_nullable_dst_ty)`.
-  coerced: BTreeMap<(u32, NullableTy), (u32, Option<Ident>)>,
+  /// Each value read at another type than its own, by the two.
+  reads: BTreeMap<ReadKey, KeptRead>,
   /// Cached float rows made when an integer or rounded float constant is used at `f32` or `f64`,
   /// keyed by the canonical source row and target precision.
   float_rows: BTreeMap<(FloatRowSrc, bool), u32>,
@@ -105,204 +120,174 @@ pub(super) struct Constants {
   string_bytes: BTreeMap<Text, Bytes>,
   /// Path rows for which `ambiguous-glob` has already been reported.
   ambiguous_reported: BTreeSet<u32>,
+  /// Whether the constants are being evaluated: what follows is used then alone, and cleared.
+  running: bool,
+  /// The value made with each default's count.
+  defaults: BTreeMap<CountKey, u32>,
+  /// What is open, in the order it was opened: each default or constant whose component is not
+  /// closed. Its place is its order.
+  opened: Vec<Opened>,
+  /// The order of each default that is open.
+  open: BTreeMap<CountKey, u32>,
+  /// The reads of what is open, for the labels of a cycle.
+  log: Vec<OpenRead>,
 }
 
-/// One constant definition tracked by coercion.
+/// A constant.
+#[derive(Clone, Copy)]
 pub(super) struct ConstEntry {
   def: DefId,
-  tree: u32,
+  /// The tree of its value.
+  pub(super) tree: u32,
+  /// The type it declares.
   ty: Option<TyId>,
-  pub(super) state: ConstState,
+  /// Its value, in [`Constants::vals`], once its frame is opened.
+  val: u32,
+  state: ConstState,
+  /// Its order, while its component is not closed. It is kept apart from the state, since one that
+  /// a limit stopped may still be open.
+  open: Option<u32>,
 }
 
-/// Evaluation state of a constant definition.
+/// What is known of a constant.
 #[derive(Clone, Copy)]
-pub(super) enum ConstState {
-  /// Not yet evaluated.
+enum ConstState {
+  /// Nothing yet: it was not read.
   Pending,
-  /// Member of a cyclic constant SCC (`constant-cycle` already reported).
+  /// Its component is not closed.
+  Open,
+  /// It has its value.
+  Ready,
+  /// It is on a cycle, which was reported.
   Cyclic,
-  /// Pre-evaluation hit a resource limit (`resource-limit` already reported).
-  LimitExceeded,
-  /// Evaluated into `Constants::vals[val]`.
-  Ready(u32),
+  /// This limit stopped it.
+  Stopped(CoerceStop),
 }
 
-/// One evaluated value node inside [`Constants::vals`].
+/// A value a constant holds, or a default it leaves out.
 #[derive(Clone, Copy)]
 pub(super) struct ConstVal {
-  /// Location inside the constant's definition (used as the location of non-root copied rows).
+  /// Where it is written: a use's location for what a constant's name gives.
   at: Location,
-  /// Canonical nullable type this `ConstVal` was evaluated at.
-  ty: Option<NullableTy>,
-  /// Exact total `ValueId` rows this subtree emits at its evaluated type (saturating at `u32::MAX`).
+  /// The type it is made against, with its `!`.
+  ty: Option<TyId>,
+  /// How many rows a use of it makes, `u32::MAX` standing for that many or more. An operator's
+  /// application is one, where a copy of the literal has one for each operand too.
   rows: u32,
-  /// True iff no `Unresolved` node or skipped default appears anywhere in this subtree.
-  complete: bool,
-  /// Root identity when this `ConstVal` is a leaf with an identity.
+  /// Its identity, when it is a leaf that has one.
   ident: Option<Ident>,
-  pub(super) kind: ConstValKind,
+  kind: ConstValKind,
 }
 
-/// Payload of an evaluated [`ConstVal`].
+impl ConstVal {
+  /// A value reserved, for what is counted later to be made in.
+  const RESERVED: Self = Self {
+    at: Location::entire(0),
+    ty: None,
+    rows: 1,
+    ident: None,
+    kind: ConstValKind::Unresolved,
+  };
+}
+
+/// What a value is. A list's, a set's and a map's children stand together in [`Constants::vals`],
+/// a map's in pairs, each key and then its value.
 #[derive(Clone, Copy)]
 pub(super) enum ConstValKind {
   Unresolved,
   Null,
-  Bool(bool),
-  Char(char),
-  Int {
-    row: u32,
-    negative: bool,
-    bits: u64,
-    power: bool,
-  },
-  Float {
-    row: u32,
-    value: f64,
-    single: bool,
-  },
-  String(Text),
-  Bytes(Bytes),
-  Enum {
-    def: DefId,
-    member: MemberId,
-  },
-  Literal {
-    /// Canonical nullable closed `TyId` of the custom scalar (including generic arguments).
-    ty: TyId,
-    row: u32,
-  },
-  List {
-    start: u32,
-    len: u32,
-  },
-  Set {
-    start: u32,
-    len: u32,
-  },
-  Map {
-    start: u32,
-    len: u32,
-  },
+  Scalar(Scalar),
+  List(PoolRange),
+  Set(PoolRange),
+  Map(PoolRange),
+  /// An input object's, and its run of [`Constants::fields`].
   Object {
     def: DefId,
-    start: u32,
-    len: u32,
+    fields: PoolRange,
   },
 }
 
-/// One field entry of a [`ConstValKind::Object`].
+/// One field of an object value.
 #[derive(Clone, Copy)]
-struct ConstField {
-  field: MemberId,
-  name: Option<Location>,
-  val: u32,
+pub(super) struct ConstField {
+  pub(super) field: MemberId,
+  /// Where its name is written, for one a literal sets.
+  pub(super) name: Option<Location>,
+  /// Its value: `None` for a field left absent, whose default needs a copy of itself.
+  pub(super) val: Option<u32>,
 }
 
-/// Edge in the constant/default-fill dependency graph.
+/// What a value read at a type is kept by: the value, and the type but for its outer `!`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ReadKey {
+  val: u32,
+  ty: NullableTy,
+}
+
+/// What a constant's value comes to at a type.
 #[derive(Clone, Copy)]
-struct GraphEdge {
+pub(super) struct KeptRead {
+  /// How many rows a use there makes, or what stopped the reading.
+  pub(super) count: Count,
+  /// The value there: `None` when it was stopped, and for a use that is one unresolved row whatever
+  /// the value holds.
+  val: Option<u32>,
+  /// How many levels of list the value stands for a lone value under.
+  levels: u32,
+  /// The first part that does not fit, with the type it was read against.
+  unfit: Option<(ConstMismatch, TyId)>,
+}
+
+/// A default or a constant whose component is not closed.
+#[derive(Clone, Copy)]
+struct Opened {
+  key: FrameKey,
+  /// The least order it reaches, at first its own.
+  least: u32,
+  /// How long the log was before the read that opened it.
+  log: u32,
+  /// The order of the nearest constant's frame at it or under it.
+  constant: u32,
+}
+
+/// A read of something open: the one that opened it, or a later one.
+#[derive(Clone, Copy)]
+struct OpenRead {
   from: u32,
   to: u32,
+  read: ReadAt,
+}
+
+/// Where something is read, and how: a label of a cycle.
+#[derive(Clone, Copy)]
+pub(super) struct ReadAt {
   at: Location,
   kind: EdgeKind,
 }
 
-/// Why a graph edge exists, for `constant-cycle` labels.
+/// How a constant, or a default, needs another.
 #[derive(Clone, Copy)]
 enum EdgeKind {
-  /// A direct path reference to constant `DefId`.
+  /// A path names this constant.
   ConstRef(DefId),
-  /// An input object literal omitting `field` and filling its default.
+  /// An object literal leaves this field out, and its default fills it.
   DefaultFill(MemberId),
 }
 
-/// A `DefaultFill` node discovered during constant dependency graph construction.
+/// What a read of a constant met.
 #[derive(Clone, Copy)]
-struct DefaultNode {
-  key: CountKey,
-  /// Location of the constant that first caused this default node to be queued.
-  owner_at: Location,
-  /// Whether scanning this default node charges user `max_value_steps`.
-  charged: bool,
+enum Met {
+  /// The constant of this entry, with no value yet.
+  Pending(u32),
+  /// One that is open: the read is an edge.
+  Open,
+  /// One that is final.
+  Final,
 }
 
-/// Why pre-evaluation of a constant stopped early due to a resource limit.
+/// Why a part of a constant's value does not fit the type it is read at.
 #[derive(Clone, Copy)]
-enum ConstEvalStop {
-  Steps,
-  Values,
-  Built(Limit),
-  /// A `resource-limit` diagnostic was already reported (e.g. expression or decimal limit, or a
-  /// referenced dependency already hit a limit).
-  AlreadyReported,
-}
-
-/// Why [`Coercion::plan_const_copy`] stopped early due to a resource limit.
-#[derive(Clone, Copy)]
-enum PlanStop {
-  Budget(Budget),
-  Built(Limit),
-}
-
-/// One pending task while iteratively evaluating a constant into [`Constants::vals`].
-#[derive(Clone, Copy)]
-enum EvalTask {
-  /// Evaluate a raw AST node against `ty` inside `tree`.
-  Node {
-    node: u32,
-    ty: Option<TyId>,
-    tree: RawTree,
-  },
-  /// Enter a default fill: checks `active_fills` at evaluation time (not when scheduled by an
-  /// enclosing object) and brackets the default subtree with [`EvalTask::LeaveFill`].
-  Fill {
-    key: CountKey,
-    node: u32,
-    ty: Option<TyId>,
-    tree: RawTree,
-  },
-  /// Close a lone-value list wrapper around the top value on the result stack.
-  WrapList {
-    at: Location,
-    ty: Option<NullableTy>,
-  },
-  /// Close a `List` / `Set` / `Map` built from results since `from`.
-  CloseItems {
-    at: Location,
-    ty: Option<NullableTy>,
-    held: Held,
-    from: usize,
-  },
-  /// Close an `Object` built from results since `from` and entries since `entries`.
-  CloseObject {
-    at: Location,
-    ty: Option<NullableTy>,
-    def: DefId,
-    from: usize,
-    entries: usize,
-    valid: bool,
-  },
-  /// Pop an active `(default_tree, ty)` fill guard after evaluating a default fill.
-  LeaveFill(CountKey),
-}
-
-/// Planned copy of a constant value against a target type.
-struct CopyPlan {
-  /// Exact total number of `ValueId` rows this copy will emit (including lone-value list wrappers).
-  total_rows: u32,
-  /// Number of lone-value list wrapper rows around the constant's root row.
-  list_wrappers: u32,
-  /// Whether every scalar, structural match, required field, and set/map uniqueness check fits.
-  fits: bool,
-  /// Identity of the root value (when `list_wrappers == 0` and root is a fitting leaf).
-  root_ident: Option<Ident>,
-}
-
-/// Error while copying a [`ConstVal`] into a target type.
-#[derive(Clone, Copy)]
-enum ConstMismatch {
+pub(super) enum ConstMismatch {
   Null,
   Kind,
   Range(Range),
@@ -316,91 +301,162 @@ enum ConstMismatch {
   DuplicateHeld { held: Held },
 }
 
-/// One pending task while iteratively writing a constant copy into `ModelBuilder`.
-#[derive(Clone, Copy)]
-enum WriteTask {
-  /// Write `val_idx` against `ty`, as root (with `Expr::Constant` and `path`) when `root` is true.
-  Val { val_idx: u32, ty: TyId, root: bool },
-  /// Close a `List` / `Set` / `Map` row from `from` onwards.
-  CloseItems {
-    value: ValueId,
-    from: usize,
-    held: Held,
-    check_unique: bool,
-  },
-  /// Close an `Object` row from `from` and `entries` onwards.
-  CloseObject {
-    object: ValueId,
-    from: usize,
-    entries: usize,
-  },
-}
-
 impl Constants {
-  /// Looks up a constant entry index by its `DefId`.
-  pub(super) fn index_of(&self, def: DefId) -> Option<usize> {
+  /// The place of the constant `def` in [`entries`](Self::entries).
+  fn index_of(&self, def: DefId) -> Option<u32> {
     self
       .entries
       .binary_search_by_key(&def, |entry: &ConstEntry| entry.def)
       .ok()
+      .map(dense)
   }
 
-  /// Appends a [`ConstVal`] and returns its index.
-  fn push_val(
-    &mut self,
-    at: Location,
-    ty: Option<NullableTy>,
-    rows: u32,
-    complete: bool,
-    ident: Option<Ident>,
-    kind: ConstValKind,
-  ) -> u32 {
-    let idx = dense(self.vals.len());
-    self.vals.push(ConstVal {
-      at,
-      ty,
-      rows,
-      complete,
-      ident,
-      kind,
-    });
-    idx
+  /// The constant of the entry `entry`, to change.
+  fn entry_mut(&mut self, entry: u32) -> Option<&mut ConstEntry> {
+    self.entries.get_mut(entry as usize)
   }
-}
 
-/// Reusable generation-stamped BFS scratch for reporting all constant cycles in `O(V + E)` total.
-struct CycleBfs {
-  mark: Vec<u32>,
-  parent: Vec<(u32, usize)>,
-  queue: VecDeque<u32>,
-  epoch: u32,
-}
-
-impl CycleBfs {
-  fn new(total: usize) -> Self {
-    Self {
-      mark: vec![0; total],
-      parent: vec![(0, 0); total],
-      queue: VecDeque::new(),
-      epoch: 0,
-    }
+  /// Reserves a value, to be made later: its place.
+  fn reserve(&mut self) -> u32 {
+    let place = dense(self.vals.len());
+    self.vals.push(ConstVal::RESERVED);
+    place
   }
 }
 
 impl Coercion<'_, '_, '_> {
-  /// Tree index of `def` when `def` is a constant.
-  pub(super) fn constant_tree(&self, def: DefId) -> Option<u32> {
-    let constants = self.constants.as_ref()?;
-    let idx = constants.index_of(def)?;
-    Some(constants.entries[idx].tree)
+  // ---- The constants, and what is known of each -------------------------------------------------
+
+  /// Gives each constant its value, or marks it on a cycle or stopped, before the walk makes any
+  /// row.
+  pub(super) fn evaluate_constants(&mut self) {
+    // The built-in library declares no constant.
+    self.metered = true;
+    let mut trees: Vec<(DefId, u32)> = self.raw.constants.clone();
+    trees.sort_by_key(|&(def, _): &(DefId, u32)| def);
+    let entries: Vec<ConstEntry> = trees
+      .into_iter()
+      .map(|(def, tree): (DefId, u32)| ConstEntry {
+        def,
+        tree,
+        ty: self
+          .builder
+          .def_constant_ty(def)
+          .and_then(|id| self.builder.occurrence(id))
+          .and_then(|occurrence| occurrence.ty),
+        val: u32::MAX,
+        state: ConstState::Pending,
+        open: None,
+      })
+      .collect();
+    let count = dense(entries.len());
+    self.constants = Some(Box::new(Constants {
+      entries,
+      vals: Vec::new(),
+      fields: Vec::new(),
+      reads: BTreeMap::new(),
+      float_rows: BTreeMap::new(),
+      string_bytes: BTreeMap::new(),
+      ambiguous_reported: BTreeSet::new(),
+      running: true,
+      defaults: BTreeMap::new(),
+      opened: Vec::new(),
+      open: BTreeMap::new(),
+      log: Vec::new(),
+    }));
+    for entry in 0..count {
+      // One counted already, by a constant that names it, is kept.
+      let _ = self.count(FrameKey::Constant(entry), true);
+    }
+    if let Some(constants) = self.constants.as_mut() {
+      debug_assert!(
+        constants.opened.is_empty() && constants.open.is_empty() && constants.log.is_empty(),
+        "every component closes with the count that opened it"
+      );
+      constants.running = false;
+      constants.defaults = BTreeMap::new();
+      constants.opened = Vec::new();
+      constants.open = BTreeMap::new();
+      constants.log = Vec::new();
+    }
   }
 
-  /// Complete type of `def` when `def` is a constant.
-  pub(super) fn constant_type(&self, def: DefId) -> Option<TyId> {
-    let constants = self.constants.as_ref()?;
-    let idx = constants.index_of(def)?;
-    constants.entries[idx].ty
+  /// Makes the rows of `def`'s value, when `def` is a constant, where it is written. A limit that
+  /// stopped its value and that making them did not say is said at its name.
+  pub(super) fn constant(&mut self, def: DefId) {
+    let Some(ConstEntry {
+      tree, ty, state, ..
+    }) = self.constant_of(def)
+    else {
+      return;
+    };
+    let limits = self.limits_said;
+    #[cfg(debug_assertions)]
+    let errors = self.reporter.errors();
+    let Some(value) = self.value(tree, ty, Mode::Written(Site::Constant)) else {
+      return;
+    };
+    self.builder.set_constant_value(def, value);
+    if let ConstState::Stopped(stop) = state
+      && self.limits_said == limits
+    {
+      self.report_stopped(def, stop);
+    }
+    #[cfg(debug_assertions)]
+    if let ConstState::Ready = state
+      && self.limits_said == limits
+      && self.reporter.errors() == errors
+    {
+      self.assert_made(def, value);
+    }
   }
+
+  /// Whether the constants are being evaluated.
+  pub(super) fn evaluating(&self) -> bool {
+    self
+      .constants
+      .as_ref()
+      .is_some_and(|constants| constants.running)
+  }
+
+  /// The constant of the entry `entry`.
+  pub(super) fn constant_entry(&self, entry: u32) -> Option<ConstEntry> {
+    self
+      .constants
+      .as_ref()?
+      .entries
+      .get(entry as usize)
+      .copied()
+  }
+
+  /// The entry of the constant `def`.
+  fn constant_of(&self, def: DefId) -> Option<ConstEntry> {
+    self.constant_entry(self.constants.as_ref()?.index_of(def)?)
+  }
+
+  /// The value at `val`.
+  fn const_value(&self, val: u32) -> Option<ConstVal> {
+    self.constants.as_ref()?.vals.get(val as usize).copied()
+  }
+
+  /// What `constant` is, when it has a value that is not unresolved.
+  pub(super) fn known_value(&self, constant: DefId) -> Option<ConstValKind> {
+    let entry = self.constant_of(constant)?;
+    if !matches!(entry.state, ConstState::Ready) {
+      return None;
+    }
+    match self.const_value(entry.val)?.kind {
+      ConstValKind::Unresolved => None,
+      kind => Some(kind),
+    }
+  }
+
+  /// Whether the value of `constant` is known, and is `null`.
+  pub(super) fn constant_is_null(&self, constant: DefId) -> bool {
+    matches!(self.known_value(constant), Some(ConstValKind::Null))
+  }
+
+  // ---- Names -------------------------------------------------------------------------------------
 
   /// Silently checks whether the path at `row` of `tree` names a constant in scope (C2).
   pub(super) fn lookup_constant(&self, row: u32, tree: RawTree) -> ConstantLookup {
@@ -437,20 +493,6 @@ impl Coercion<'_, '_, '_> {
       ConstantLookup::Found(constant) => Some(constant),
       ConstantLookup::Ambiguous(_) | ConstantLookup::NotConstant => None,
     }
-  }
-
-  /// Whether the value of `constant` is evaluated, and is `null`.
-  pub(super) fn constant_is_null(&self, constant: DefId) -> bool {
-    let Some(constants) = self.constants.as_ref() else {
-      return false;
-    };
-    let Some(idx) = constants.index_of(constant) else {
-      return false;
-    };
-    matches!(
-      constants.entries[idx].state,
-      ConstState::Ready(v) if matches!(constants.vals[v as usize].kind, ConstValKind::Null)
-    )
   }
 
   /// Reports `ambiguous-glob` once for a path row that matched an ambiguous constant glob.
@@ -576,517 +618,337 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// Canonical nullable type key for `ty` (strips only the outermost non-null marker).
-  fn nullable_ty(&mut self, ty: TyId) -> NullableTy {
-    match self.builder.ty_shape(ty) {
-      Some(Shape::Named(def)) => NullableTy::Named(self.nullable(ty, def)),
-      Some(Shape::List(elem)) => NullableTy::List(elem),
-      _ => NullableTy::Other(ty),
-    }
-  }
-
-  /// Appends one [`ConstVal`] into `Constants::vals`, enforcing the analysis-wide `max_values`
-  /// ceiling when `charged`.
-  #[allow(
-    clippy::too_many_arguments,
-    reason = "records the full metadata of one ConstVal alongside the budget flag"
-  )]
-  fn try_push_const_val(
+  /// Resolves an integer constant referenced inside a `bytes` list (`[B, 1]`).
+  pub(super) fn const_byte(
     &mut self,
-    at: Location,
-    ty: Option<NullableTy>,
-    rows: u32,
-    complete: bool,
-    ident: Option<Ident>,
-    kind: ConstValKind,
-    charged: bool,
-  ) -> Result<u32, ConstEvalStop> {
-    let max_vals = self.raw.budget.max().max(1) as usize;
-    let constants = self.constants.as_mut().expect("constants");
-    if charged && constants.vals.len() >= max_vals {
-      return Err(ConstEvalStop::Values);
-    }
-    Ok(constants.push_val(at, ty, rows, complete, ident, kind))
-  }
-
-  /// Pre-pass: builds the constant dependency graph (including omitted input-object field defaults),
-  /// reports `constant-cycle` once per cyclic constant SCC, and evaluates non-cyclic constants in
-  /// topological order into `self.constants`.
-  pub(super) fn prepare_constants(&mut self) {
-    // The built-in library declares no constant.
-    self.metered = true;
-    let mut pairs: Vec<(DefId, u32)> = self.raw.constants.clone();
-    pairs.sort_by_key(|&(def, _): &(DefId, u32)| def);
-    let n = pairs.len();
-    let mut entries: Vec<ConstEntry> = Vec::with_capacity(n);
-    for (def, tree) in pairs {
-      let ty = self
-        .builder
-        .def_constant_ty(def)
-        .and_then(|id| self.builder.occurrence(id))
-        .and_then(|occ| occ.ty);
-      entries.push(ConstEntry {
-        def,
-        tree,
-        ty,
-        state: ConstState::Pending,
-      });
-    }
-    self.constants = Some(Box::new(Constants {
-      entries,
-      vals: Vec::new(),
-      items: Vec::new(),
-      pairs: Vec::new(),
-      fields: Vec::new(),
-      coerced: BTreeMap::new(),
-      float_rows: BTreeMap::new(),
-      string_bytes: BTreeMap::new(),
-      ambiguous_reported: BTreeSet::new(),
-    }));
-
-    // Phase A: build dependency graph over constants `0..n` and discovered `DefaultFill` nodes `n..`.
-    // Every node read, object field lookup, and omitted default edge charges `max_value_steps`
-    // (§5.5); exhausting the budget stops cleanly without evaluating an incomplete graph.
-    let mut edges: Vec<GraphEdge> = Vec::new();
-    let mut default_nodes: Vec<DefaultNode> = Vec::new();
-    let mut default_ids: BTreeMap<CountKey, u32> = BTreeMap::new();
-    let mut scan_stack: Vec<(u32, Option<TyId>, RawTree)> = Vec::new();
-    let mut graph_stop: Option<(Location, Stop)> = None;
-
-    let mut next_node: usize = 0;
-    'graph: loop {
-      let total = n.saturating_add(default_nodes.len());
-      if next_node >= total {
-        break;
-      }
-      let from = dense(next_node);
-      let (tree_id, root_ty, owner_at, node_charged) = if next_node < n {
-        let (def, tree_id, ty) = {
-          let constants = self.constants.as_ref().expect("constants initialized");
-          let entry = &constants.entries[next_node];
-          (entry.def, entry.tree, entry.ty)
-        };
-        let at = self.builder.def_location(def);
-        let src_charged = self
-          .raw
-          .trees
-          .get(tree_id as usize)
-          .is_some_and(|t| t.source >= self.supplied);
-        (tree_id, ty, at, src_charged)
-      } else {
-        let d = default_nodes[next_node - n];
-        (d.key.tree, d.key.ty, d.owner_at, d.charged)
-      };
-      next_node = next_node.saturating_add(1);
-
-      let Some(tree) = self.raw.trees.get(tree_id as usize).copied() else {
-        continue;
-      };
-      let charged = node_charged || tree.source >= self.supplied;
-      scan_stack.clear();
-      scan_stack.push((tree.root, root_ty, tree));
-      while let Some((node, ty, tree)) = scan_stack.pop() {
-        if charged && !self.charge(1) {
-          graph_stop = Some((owner_at, Stop::Steps));
-          break 'graph;
-        }
-        let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
-          continue;
-        };
-        match raw.kind {
-          RawKind::Refused => continue,
-          RawKind::Unary(_) | RawKind::Binary(_) => {
-            self.push_raw_children(node, raw, None, tree, &mut scan_stack);
-            continue;
-          }
-          RawKind::Path(row) => {
-            if let ConstantLookup::Found(target_def) = self.lookup_constant(row, tree)
-              && let Some(target_idx) = self.constants.as_ref().and_then(|c| c.index_of(target_def))
-            {
-              edges.push(GraphEdge {
-                from,
-                to: dense(target_idx),
-                at: Location::new(tree.source, raw.span),
-                kind: EdgeKind::ConstRef(target_def),
+    child: u32,
+    row: u32,
+    tree: RawTree,
+  ) -> Result<Option<u8>, Refused> {
+    match self.lookup_constant(row, tree) {
+      ConstantLookup::Found(const_def) => {
+        match self.known_value(const_def) {
+          // One that has no value, on a cycle, stopped or still open, said why elsewhere.
+          None => Ok(None),
+          Some(ConstValKind::Scalar(Scalar::Int {
+            row: int_row,
+            negative,
+            bits,
+            power,
+          })) => {
+            if !number::fits(negative, bits, power, false, 8) {
+              return Err(Refused {
+                node: child,
+                why: Why::ByteRange,
               });
             }
-            continue;
+            let byte = self
+              .builder
+              .int_row(int_row)
+              .and_then(|(_, mag, _)| mag.first().copied())
+              .unwrap_or(0);
+            Ok(Some(byte))
           }
-          _ => {}
-        }
-        // Check if `ty` is closed and value-taking.
-        let closed_ty = ty.filter(|&t| self.builder.ty_closed(t));
-        match closed_ty {
-          None => {
-            // Walk children of compound literals even when type is unresolved/open so constant
-            // references inside them are still seen by cycle detection.
-            if matches!(
-              raw.kind,
-              RawKind::List | RawKind::Set | RawKind::Map | RawKind::Object(_)
-            ) {
-              self.push_raw_children(node, raw, None, tree, &mut scan_stack);
-            }
-          }
-          Some(ty) => match self.classify(At {
-            node,
-            tree,
-            ty: Some(ty),
-            forbid: Forbid::Nothing,
-          }) {
-            Class::Lone(element) => {
-              let ListLevels { element: under, .. } = self.list_levels(element);
-              if !self.is_list(under) {
-                scan_stack.push((node, Some(under), tree));
-              }
-            }
-            Class::List(element) | Class::Set(element) => {
-              self.push_raw_children(node, raw, Some(element), tree, &mut scan_stack);
-            }
-            Class::Map(types) => {
-              self.push_raw_map_children(node, raw, types, tree, &mut scan_stack);
-            }
-            Class::Object(ObjectClass { def, first }) => {
-              let Some(fields) = self.fields_of(node, def, first) else {
-                graph_stop = Some((owner_at, Stop::Steps));
-                break 'graph;
-              };
-              let env = Some((ty, def));
-              let mut merge = self.merge(def, fields);
-              while let Some(next) = self.next(&mut merge) {
-                if charged && !self.charge(1) {
-                  graph_stop = Some((owner_at, Stop::Steps));
-                  break 'graph;
-                }
-                match next {
-                  Next::Set(set) => match self.under(set.field, env) {
-                    Ok(expected) => scan_stack.push((set.node, expected.ty, tree)),
-                    Err(stop) => {
-                      graph_stop = Some((owner_at, stop));
-                      break 'graph;
-                    }
-                  },
-                  Next::Default(DefaultedField {
-                    field,
-                    tree: default_tree,
-                  }) => {
-                    if self.refused_tree(default_tree) {
-                      continue;
-                    }
-                    let expected = match self.under(field, env) {
-                      Ok(expected) => expected,
-                      Err(stop) => {
-                        graph_stop = Some((owner_at, stop));
-                        break 'graph;
-                      }
-                    };
-                    let key = CountKey {
-                      tree: default_tree,
-                      ty: expected.ty,
-                    };
-                    let to = match default_ids.get(&key).copied() {
-                      Some(existing) => existing,
-                      None => {
-                        let id = dense(n.saturating_add(default_nodes.len()));
-                        default_ids.insert(key, id);
-                        default_nodes.push(DefaultNode {
-                          key,
-                          owner_at,
-                          charged,
-                        });
-                        id
-                      }
-                    };
-                    edges.push(GraphEdge {
-                      from,
-                      to,
-                      at: Location::new(tree.source, raw.span),
-                      kind: EdgeKind::DefaultFill(field),
-                    });
-                  }
-                }
-              }
-            }
-            Class::Leaf(Base::Bytes) if matches!(raw.kind, RawKind::List) => {
-              // Elements of a `bytes` list may reference integer constants.
-              self.push_raw_children(node, raw, None, tree, &mut scan_stack);
-            }
-            Class::Leaf(Base::Kept) => {
-              // Custom scalar non-path literals are kept verbatim and do not evaluate inner paths.
-            }
-            Class::NoValue
-            | Class::Null
-            | Class::NotNull
-            | Class::Leaf(_)
-            | Class::Expr(_)
-            | Class::Constant(_)
-            | Class::Ambiguous(_)
-            | Class::Unfit(_)
-            | Class::Refused => {}
-          },
+          Some(_) => Err(Refused {
+            node: child,
+            why: Why::Byte,
+          }),
         }
       }
-    }
-
-    if let Some((at, stop)) = graph_stop {
-      self.report_const_prepass_stop(at, stop);
-      if let Some(constants) = self.constants.as_mut() {
-        for entry in &mut constants.entries {
-          entry.state = ConstState::LimitExceeded;
+      ConstantLookup::Ambiguous(ambig) => {
+        self.report_ambiguous_constant_once(row, ambig);
+        Ok(None)
+      }
+      ConstantLookup::NotConstant => {
+        if let Some(Ok(None)) = self.check_non_constant_qualified_path(row, tree) {
+          return Ok(None);
         }
+        Err(Refused {
+          node: child,
+          why: Why::Byte,
+        })
       }
-      return;
     }
+  }
 
-    let total = n.saturating_add(default_nodes.len());
-    // Compress edges by `from` for O(1) adjacency lookup.
-    edges.sort_by_key(|e: &GraphEdge| (e.from, e.to));
-    let mut offsets: Vec<usize> = vec![0; total.saturating_add(1)];
-    for e in &edges {
-      offsets[(e.from as usize).saturating_add(1)] += 1;
-    }
-    for i in 0..total {
-      offsets[i + 1] += offsets[i];
-    }
+  // ---- Its frame --------------------------------------------------------------------------------
 
-    let least = crate::kernel::scc::components(total, |node: usize, out: &mut Vec<u32>| {
-      for e in &edges[offsets[node]..offsets[node + 1]] {
-        out.push(e.to);
-      }
+  /// The count kept for the constant of `entry`: `None` before it is read.
+  pub(super) fn constant_count(&self, entry: u32) -> Option<Count> {
+    let ConstEntry { val, state, .. } = self.constant_entry(entry)?;
+    match state {
+      ConstState::Pending => None,
+      ConstState::Stopped(stop) => Some(stop.count()),
+      ConstState::Open | ConstState::Ready | ConstState::Cyclic => Some(Count::Rows(
+        self
+          .const_value(val)
+          .map_or(1, |value: ConstVal| value.rows),
+      )),
+    }
+  }
+
+  /// Opens the constant of `entry`, whose order is `order`, its value to be made in `out`: its tree
+  /// and the type it declares.
+  pub(super) fn open_constant(
+    &mut self,
+    entry: u32,
+    order: u32,
+    out: u32,
+  ) -> (Option<u32>, Option<TyId>) {
+    let Some(entry) = self
+      .constants
+      .as_mut()
+      .and_then(|constants| constants.entry_mut(entry))
+    else {
+      return (None, None);
+    };
+    entry.state = ConstState::Open;
+    entry.open = Some(order);
+    entry.val = out;
+    (Some(entry.tree), entry.ty)
+  }
+
+  /// Keeps `count` as what the frame of the constant of `entry` came to: its state is told when its
+  /// component closes, but for a limit that stopped it.
+  pub(super) fn keep_constant(&mut self, entry: u32, count: Count) {
+    let stop = match count {
+      Count::Past => CoerceStop::ValueSteps,
+      Count::PastExpr => CoerceStop::ExpressionSteps,
+      Count::Unbuilt(limit) => CoerceStop::Built(limit),
+      Count::Rows(_) | Count::Poisoned | Count::Counting => return,
+    };
+    if let Some(entry) = self
+      .constants
+      .as_mut()
+      .and_then(|constants| constants.entry_mut(entry))
+    {
+      entry.state = ConstState::Stopped(stop);
+    }
+  }
+
+  /// Keeps `out` as the value made with the count of the default `key`.
+  pub(super) fn keep_default(&mut self, key: CountKey, out: u32) {
+    if let Some(constants) = self.constants.as_mut() {
+      constants.defaults.insert(key, out);
+    }
+  }
+
+  // ---- What is open, and its components ---------------------------------------------------------
+
+  /// Gives what `key` names its order among what is open, `read` being the read that opens it, from
+  /// the frame on top: [`UNORDERED`] for a value, and where no constant is being evaluated.
+  pub(super) fn open_order(&mut self, key: FrameKey, read: Option<ReadAt>) -> u32 {
+    let under = self.frames.last().map(|frame: &Frame| frame.opened);
+    let Some(constants) = self.constants.as_mut() else {
+      return UNORDERED;
+    };
+    if !constants.running || matches!(key, FrameKey::Value(_)) {
+      return UNORDERED;
+    }
+    let order = dense(constants.opened.len());
+    let log = dense(constants.log.len());
+    if let (Some(from), Some(read)) = (under, read) {
+      constants.log.push(OpenRead {
+        from,
+        to: order,
+        read,
+      });
+    }
+    let constant = match key {
+      FrameKey::Constant(_) => order,
+      FrameKey::Default(_) | FrameKey::Value(_) => under
+        .and_then(|under: u32| constants.opened.get(under as usize))
+        .map_or(order, |under: &Opened| under.constant),
+    };
+    if let FrameKey::Default(key) = key {
+      constants.open.insert(key, order);
+    }
+    constants.opened.push(Opened {
+      key,
+      least: order,
+      log,
+      constant,
     });
+    order
+  }
 
-    let mut scc_size: Vec<u32> = vec![0; total];
-    for &leader in &least {
-      scc_size[leader as usize] = scc_size[leader as usize].saturating_add(1);
+  /// Notes that the frame on top reads what is open at `order`: it reaches as low.
+  fn edge(&mut self, order: u32, read: ReadAt) {
+    let Some(from) = self.frames.last().map(|frame: &Frame| frame.opened) else {
+      return;
+    };
+    let Some(constants) = self.constants.as_mut() else {
+      return;
+    };
+    if let Some(reader) = constants.opened.get_mut(from as usize) {
+      reader.least = reader.least.min(order);
+      constants.log.push(OpenRead {
+        from,
+        to: order,
+        read,
+      });
     }
-    let mut self_edge: Vec<bool> = vec![false; total];
-    for e in &edges {
-      if e.from == e.to {
-        self_edge[e.from as usize] = true;
+  }
+
+  /// Closes the component of what `frame`, just closed, filled, when it reaches nothing opened
+  /// before it; else hands what it reaches to the frame under it, and it stays open. Answers
+  /// whether what is kept for it stands: a default of a cycle that holds a constant is dropped, to
+  /// be counted again when next asked, by when each constant it reaches is final.
+  pub(super) fn close_order(&mut self, frame: &Frame) -> bool {
+    let order = frame.opened;
+    let under = self.frames.last().map(|frame: &Frame| frame.opened);
+    let Some(constants) = self.constants.as_mut() else {
+      return true;
+    };
+    let Some(&Opened { least, log, .. }) = constants.opened.get(order as usize) else {
+      return true;
+    };
+    if least < order {
+      if let Some(under) = under.and_then(|under: u32| constants.opened.get_mut(under as usize)) {
+        under.least = under.least.min(least);
       }
+      return true;
     }
-
-    // Mark all cyclic constant SCCs in one O(V) pass.
-    let mut cyclic_leader: Vec<bool> = vec![false; n];
-    let mut has_multi_node_cycle = false;
-    for leader in 0..n {
-      if least[leader] as usize == leader && (scc_size[leader] > 1 || self_edge[leader]) {
-        cyclic_leader[leader] = true;
-        if !self_edge[leader] {
-          has_multi_node_cycle = true;
+    let members: Vec<FrameKey> = constants
+      .opened
+      .drain(order as usize..)
+      .map(|opened: Opened| opened.key)
+      .collect();
+    // The read that opened it goes too, from a frame outside: an order is used again.
+    let reads: Vec<OpenRead> = constants
+      .log
+      .drain(log as usize..)
+      .filter(|read: &OpenRead| read.from >= order)
+      .collect();
+    let cycle = members.len() > 1
+      || reads
+        .iter()
+        .any(|read: &OpenRead| read.from == order && read.to == order);
+    let mut first: Option<u32> = None;
+    for &member in &members {
+      self.types.tick();
+      match member {
+        FrameKey::Default(key) => {
+          constants.open.remove(&key);
         }
-      }
-    }
-    let mut cyclic_node: Vec<bool> = vec![false; total];
-    for node in 0..total {
-      let leader = least[node] as usize;
-      if leader < n && cyclic_leader[leader] {
-        cyclic_node[node] = true;
-        if node < n
-          && let Some(constants) = self.constants.as_mut()
-        {
-          constants.entries[node].state = ConstState::Cyclic;
-        }
-      }
-    }
-
-    // Report `constant-cycle` once per cyclic SCC at its least constant in O(V + E) total.
-    let mut bfs = has_multi_node_cycle.then(|| CycleBfs::new(total));
-    for leader in 0..n {
-      if !cyclic_leader[leader] {
-        continue;
-      }
-      self.report_constant_cycle(
-        dense(leader),
-        self_edge[leader],
-        &least,
-        &edges,
-        &offsets,
-        bfs.as_mut(),
-      );
-    }
-
-    // Phase B: deterministic iterative post-order topological sort over all non-cyclic nodes.
-    // Visiting `0..n` in ascending `DefId` order ensures every constant dependency (direct or
-    // through `DefaultFill`s) is evaluated before its dependents.
-    let mut visited: Vec<u8> = vec![0; total]; // 0 = unvisited, 1 = on stack, 2 = done
-    let mut dfs: Vec<(usize, usize)> = Vec::new();
-    let mut eval_order: Vec<usize> = Vec::with_capacity(n);
-    for start in 0..n {
-      if cyclic_node[start] || visited[start] != 0 {
-        continue;
-      }
-      visited[start] = 1;
-      dfs.push((start, offsets[start]));
-      while let Some((node, cursor)) = dfs.last_mut() {
-        let node = *node;
-        let end = offsets[node + 1];
-        if *cursor < end {
-          let to = edges[*cursor].to as usize;
-          *cursor += 1;
-          if !cyclic_node[to] && visited[to] == 0 {
-            visited[to] = 1;
-            dfs.push((to, offsets[to]));
+        FrameKey::Constant(entry) => {
+          first = Some(first.map_or(entry, |first: u32| first.min(entry)));
+          if let Some(entry) = constants.entry_mut(entry) {
+            debug_assert!(
+              entry.open.is_some()
+                && matches!(entry.state, ConstState::Open | ConstState::Stopped(_)),
+              "a constant of a component is open until it closes"
+            );
+            entry.open = None;
+            if let ConstState::Open = entry.state {
+              entry.state = if cycle {
+                ConstState::Cyclic
+              } else {
+                ConstState::Ready
+              };
+            }
           }
-        } else {
-          visited[node] = 2;
-          dfs.pop();
-          if node < n {
-            eval_order.push(node);
-          }
+        }
+        FrameKey::Value(_) => {}
+      }
+    }
+    let (true, Some(first)) = (cycle, first) else {
+      return true;
+    };
+    self.report_constant_cycle(first, order, &members, reads);
+    for &member in &members {
+      if let FrameKey::Default(key) = member
+        && matches!(
+          self.counts.get(&key),
+          Some(Count::Rows(_) | Count::Poisoned | Count::Counting)
+        )
+      {
+        self.counts.remove(&key);
+        self.unfit.remove(&key);
+        self.mismatches.remove(&key);
+        self.beneath.remove(&key);
+        if let Some(constants) = self.constants.as_mut() {
+          constants.defaults.remove(&key);
         }
       }
     }
-
-    // Evaluate each non-cyclic constant silently into the `ConstVal` arena.
-    for idx in eval_order {
-      self.eval_constant(idx);
+    match frame.key {
+      FrameKey::Default(key) => self.counts.contains_key(&key),
+      FrameKey::Constant(_) | FrameKey::Value(_) => true,
     }
   }
 
-  /// Pushes all immediate children of a raw compound node onto `scan_stack`.
-  fn push_raw_children(
-    &self,
-    node: u32,
-    raw: RawNode,
-    child_ty: Option<TyId>,
-    tree: RawTree,
-    scan_stack: &mut Vec<(u32, Option<TyId>, RawTree)>,
-  ) {
-    let mut child = node.saturating_add(1);
-    while child < raw.after {
-      scan_stack.push((child, child_ty, tree));
-      let next = self
-        .raw
-        .nodes
-        .get(child as usize)
-        .map_or(raw.after, |n: &RawNode| n.after);
-      if next <= child {
-        break;
-      }
-      child = next;
-    }
-  }
-
-  /// Pushes key/value children of a raw map node onto `scan_stack`.
-  fn push_raw_map_children(
-    &self,
-    node: u32,
-    raw: RawNode,
-    types: MapTypes,
-    tree: RawTree,
-    scan_stack: &mut Vec<(u32, Option<TyId>, RawTree)>,
-  ) {
-    let mut child = node.saturating_add(1);
-    let mut index = 0usize;
-    while child < raw.after {
-      let ty = if index.is_multiple_of(2) {
-        Some(types.key)
-      } else {
-        Some(types.value)
-      };
-      scan_stack.push((child, ty, tree));
-      let next = self
-        .raw
-        .nodes
-        .get(child as usize)
-        .map_or(raw.after, |n: &RawNode| n.after);
-      if next <= child {
-        break;
-      }
-      child = next;
-      index = index.saturating_add(1);
-    }
-  }
-
-  /// Reports `constant-cycle` once at the least constant `leader` of a cyclic SCC, labelled along
-  /// a shortest simple cycle from `leader` back to `leader`.
+  /// Reports `constant-cycle` at the constant of the entry `first`, the least of a component,
+  /// `members` in the order they were opened from `order` on, whose reads are `reads`: labelled
+  /// along a shortest way from it back to it.
   fn report_constant_cycle(
     &mut self,
-    leader: u32,
-    has_self_edge: bool,
-    least: &[u32],
-    edges: &[GraphEdge],
-    offsets: &[usize],
-    bfs: Option<&mut CycleBfs>,
+    first: u32,
+    order: u32,
+    members: &[FrameKey],
+    mut reads: Vec<OpenRead>,
   ) {
-    let Some(def) = self
-      .constants
-      .as_ref()
-      .and_then(|c| c.entries.get(leader as usize))
-      .map(|e| e.def)
+    let Some(ConstEntry { def, .. }) = self.constant_entry(first) else {
+      return;
+    };
+    let Some(start) = members
+      .iter()
+      .position(|&member: &FrameKey| member == FrameKey::Constant(first))
     else {
       return;
     };
-    let at = self.builder.def_location(def);
-    let name = Excerpt(self.builder.def_name(def));
-
-    let mut cycle_edges: Vec<usize> = Vec::new();
-    if has_self_edge {
-      let start = offsets[leader as usize];
-      let end = offsets[leader as usize + 1];
-      if let Some(offset) = edges[start..end].iter().position(|e| e.to == leader) {
-        cycle_edges.push(start + offset);
-      }
-    } else if let Some(bfs) = bfs {
-      // Generation-stamped iterative BFS within this SCC (disjoint across leaders => O(V + E)
-      // total across the whole graph).
-      bfs.epoch = bfs.epoch.saturating_add(1);
-      let epoch = bfs.epoch;
-      bfs.queue.clear();
-      let mut closing_edge: Option<(u32, usize)> = None;
-
-      let start = offsets[leader as usize];
-      let end = offsets[leader as usize + 1];
-      for (offset, &e) in edges[start..end].iter().enumerate() {
-        let edge_idx = start + offset;
-        if least[e.to as usize] != leader {
-          continue;
+    // Each member's reads, one run each, in the order they were made.
+    reads.sort_by_key(|read: &OpenRead| read.from);
+    let place = |order_of: u32| (order_of.saturating_sub(order)) as usize;
+    let mut runs: Vec<PoolRange> = vec![PoolRange { start: 0, end: 0 }; members.len()];
+    for (at, read) in reads.iter().enumerate() {
+      self.types.tick();
+      if let Some(run) = runs.get_mut(place(read.from)) {
+        if run.end == 0 {
+          run.start = dense(at);
         }
-        if e.to == leader {
-          closing_edge = Some((leader, edge_idx));
-          break;
-        }
-        if bfs.mark[e.to as usize] != epoch {
-          bfs.mark[e.to as usize] = epoch;
-          bfs.parent[e.to as usize] = (leader, edge_idx);
-          bfs.queue.push_back(e.to);
-        }
-      }
-
-      while closing_edge.is_none() {
-        let Some(cur) = bfs.queue.pop_front() else {
-          break;
-        };
-        let start = offsets[cur as usize];
-        let end = offsets[cur as usize + 1];
-        for (offset, &e) in edges[start..end].iter().enumerate() {
-          let edge_idx = start + offset;
-          if least[e.to as usize] != leader {
-            continue;
-          }
-          if e.to == leader {
-            closing_edge = Some((cur, edge_idx));
-            break;
-          }
-          if bfs.mark[e.to as usize] != epoch {
-            bfs.mark[e.to as usize] = epoch;
-            bfs.parent[e.to as usize] = (cur, edge_idx);
-            bfs.queue.push_back(e.to);
-          }
-        }
-      }
-
-      if let Some((mut cur, last_edge)) = closing_edge {
-        cycle_edges.push(last_edge);
-        while cur != leader {
-          let (prev, edge_idx) = bfs.parent[cur as usize];
-          cycle_edges.push(edge_idx);
-          cur = prev;
-        }
-        cycle_edges.reverse();
+        run.end = dense(at).saturating_add(1);
       }
     }
+    // The read each member was first reached by, breadth first.
+    let mut reached: Vec<Option<usize>> = vec![None; members.len()];
+    let mut queue: VecDeque<usize> = VecDeque::from([start]);
+    let mut last: Option<usize> = None;
+    'walk: while let Some(member) = queue.pop_front() {
+      let run = runs
+        .get(member)
+        .copied()
+        .unwrap_or(PoolRange { start: 0, end: 0 });
+      for at in run.start as usize..run.end as usize {
+        self.types.tick();
+        let Some(to) = reads.get(at).map(|read: &OpenRead| place(read.to)) else {
+          break;
+        };
+        if to == start {
+          last = Some(at);
+          break 'walk;
+        }
+        if let Some(by) = reached.get_mut(to)
+          && by.is_none()
+        {
+          *by = Some(at);
+          queue.push_back(to);
+        }
+      }
+    }
+    let mut way: Vec<ReadAt> = Vec::new();
+    while let Some(read) = last.and_then(|at: usize| reads.get(at)) {
+      way.push(read.read);
+      let from = place(read.from);
+      last = if from == start {
+        None
+      } else {
+        reached.get(from).copied().flatten()
+      };
+    }
 
+    let at = self.builder.def_location(def);
+    let name = Excerpt(self.builder.def_name(def));
     let kind = DiagnosticKind::ConstantCycle;
     let mut report = Diagnostic::builder(kind.code(), at)
       .severity(kind.severity())
@@ -1094,13 +956,11 @@ impl Coercion<'_, '_, '_> {
         "the constant `{name}` depends on its own value in a cycle"
       ))
       .primary_label(kind.title());
-
-    for &edge_idx in cycle_edges.iter().take(MAX_CYCLE_LABELS) {
-      let e = edges[edge_idx];
-      if e.at.is_entire() {
+    for &ReadAt { at, kind } in way.iter().rev().take(MAX_CYCLE_LABELS) {
+      if at.is_entire() {
         continue;
       }
-      let label = match e.kind {
+      let label = match kind {
         EdgeKind::ConstRef(target) => format!(
           "references `{}` here",
           Excerpt(self.builder.def_name(target))
@@ -1113,9 +973,8 @@ impl Coercion<'_, '_, '_> {
           format!("omits `{}` here, filling its default", Excerpt(field_name))
         }
       };
-      report = report.label(e.at, label);
+      report = report.label(at, label);
     }
-
     self.reporter.report(
       report
         .help("break the cycle so each constant can be evaluated from constants defined without it")
@@ -1123,867 +982,467 @@ impl Coercion<'_, '_, '_> {
     );
   }
 
-  /// Silently evaluates constant entry `idx` into `self.constants.vals` using an explicit stack.
-  /// Budget exhaustion reports `resource-limit` and marks the entry [`ConstState::LimitExceeded`]
-  /// so no partially evaluated constant is ever treated as ready.
-  fn eval_constant(&mut self, idx: usize) {
-    let (def, tree_id, ty) = {
-      let Some(constants) = self.constants.as_ref() else {
-        return;
-      };
-      let entry = &constants.entries[idx];
-      if !matches!(entry.state, ConstState::Pending) {
-        return;
-      }
-      (entry.def, entry.tree, entry.ty)
+  // ---- What the count reads ---------------------------------------------------------------------
+
+  /// Reads `constant`, which a path at `at` names, from the frame on top: one that is open is an
+  /// edge of it, asked before its state, since a stopped one may still be open.
+  fn meet(&mut self, constant: DefId, at: Location) -> Met {
+    let Some(place) = self
+      .constants
+      .as_ref()
+      .and_then(|constants| constants.index_of(constant))
+    else {
+      return Met::Final;
     };
-    let owner_at = self.builder.def_location(def);
-    let Some(tree) = self.raw.trees.get(tree_id as usize).copied() else {
-      let val = self.constants.as_mut().expect("constants").push_val(
-        Location::entire(0),
-        None,
-        1,
-        false,
-        None,
-        ConstValKind::Unresolved,
+    let Some(ConstEntry { state, open, .. }) = self.constant_entry(place) else {
+      return Met::Final;
+    };
+    if let Some(order) = open {
+      self.edge(
+        order,
+        ReadAt {
+          at,
+          kind: EdgeKind::ConstRef(constant),
+        },
       );
-      self.constants.as_mut().expect("constants").entries[idx].state = ConstState::Ready(val);
+      return Met::Open;
+    }
+    match state {
+      ConstState::Pending => Met::Pending(place),
+      ConstState::Open | ConstState::Ready | ConstState::Cyclic | ConstState::Stopped(_) => {
+        Met::Final
+      }
+    }
+  }
+
+  /// Opens the frame of the constant of `entry`, `constant`, which a path at `at` names.
+  fn open_named(&mut self, entry: u32, constant: DefId, at: Location) {
+    self.open(
+      FrameKey::Constant(entry),
+      true,
+      false,
+      Some(ReadAt {
+        at,
+        kind: EdgeKind::ConstRef(constant),
+      }),
+    );
+  }
+
+  /// Puts back the node of `count`, whose step is paid, to be counted again.
+  fn put_back(&mut self, count: NodeCount) {
+    self.counting.push(Counted::Node(NodeCount {
+      paid: true,
+      ..count
+    }));
+  }
+
+  /// Whether `constant`, named at `at` by the node of `count` and asked whether it is `null`, has
+  /// no value yet: its frame is opened, and the node put back.
+  pub(super) fn opened_first(&mut self, count: NodeCount, constant: DefId, at: Location) -> bool {
+    match self.meet(constant, at) {
+      Met::Pending(entry) => {
+        self.put_back(count);
+        self.open_named(entry, constant, at);
+        true
+      }
+      Met::Open | Met::Final => false,
+    }
+  }
+
+  /// Whether the constants named under `node`, of the class `class`, are to be read before it: the
+  /// evaluator reads an expression, and `leaf` a `bytes` list, in one go. One whose reading is kept
+  /// needs none: each was final then.
+  pub(super) fn reads_names(&self, node: u32, class: Class) -> bool {
+    match class {
+      Class::Expr(base) => self.expr_unread(node, base),
+      Class::Leaf(Base::Bytes) => {
+        matches!(self.kind(node), RawKind::List) && !self.byte_strings.contains_key(&node)
+      }
+      Class::Leaf(_)
+      | Class::NoValue
+      | Class::Null
+      | Class::NotNull
+      | Class::List(_)
+      | Class::Lone(_)
+      | Class::Object(_)
+      | Class::Set(_)
+      | Class::Map(_)
+      | Class::Constant(_)
+      | Class::Ambiguous(_)
+      | Class::Unfit(_)
+      | Class::Refused => false,
+    }
+  }
+
+  /// Goes through the raw nodes `names` says for the constants their paths name, whether or not
+  /// what reads the node over them reaches each: opens the first with no value yet, to go on from
+  /// it after; and marks the node, next on the count's stack, when one is open.
+  pub(super) fn count_names(&mut self, names: NamesCount) {
+    let Some(tree) = self.counted_tree() else {
       return;
     };
-
-    let charged = tree.source >= self.supplied;
-    match self.eval_tree_to_const_val(tree, ty, charged) {
-      Ok(val) => {
-        if let Some(constants) = self.constants.as_mut() {
-          constants.entries[idx].state = ConstState::Ready(val);
-        }
-      }
-      Err(stop) => {
-        match stop {
-          ConstEvalStop::Steps => self.report_const_prepass_stop(owner_at, Stop::Steps),
-          ConstEvalStop::Values => self.report_const_copy_limit(owner_at, Budget::Values),
-          ConstEvalStop::Built(limit) => {
-            self.report_const_prepass_stop(owner_at, Stop::Built(limit));
-          }
-          ConstEvalStop::AlreadyReported => {}
-        }
-        if let Some(constants) = self.constants.as_mut() {
-          constants.entries[idx].state = ConstState::LimitExceeded;
-        }
-      }
-    }
-  }
-
-  /// Reports a `resource-limit` encountered while reading or pre-evaluating a constant.
-  fn report_const_prepass_stop(&mut self, at: Location, stop: Stop) {
-    let message = match stop {
-      Stop::Steps => Message {
-        text: format!(
-          "evaluating this constant passes `Limits::max_value_steps`, {}, the steps the analysis \
-           may take to complete values",
-          self.values.max()
-        ),
-        help: Cow::Borrowed("raise the limit with `Limits::with_max_value_steps`"),
-      },
-      Stop::Built(_) => self.stopped(stop, "this constant's value takes"),
-    };
-    self.limit(at, stop, message);
-  }
-
-  /// Evaluates `tree` against `ty` silently into `Constants::vals`, returning the root `ConstVal`
-  /// index. Never recurses; charges the analysis-wide `max_value_steps` and `max_values` budgets.
-  fn eval_tree_to_const_val(
-    &mut self,
-    root_tree: RawTree,
-    root_ty: Option<TyId>,
-    charged: bool,
-  ) -> Result<u32, ConstEvalStop> {
-    let mut stack: Vec<EvalTask> = vec![EvalTask::Node {
-      node: root_tree.root,
-      ty: root_ty,
-      tree: root_tree,
-    }];
-    let mut results: Vec<(u32, Option<Ident>)> = Vec::new();
-    let mut obj_entries: Vec<(MemberId, Option<Location>)> = Vec::new();
-    let mut active_fills: BTreeSet<CountKey> = BTreeSet::new();
-
-    while let Some(task) = stack.pop() {
-      match task {
-        EvalTask::LeaveFill(key) => {
-          active_fills.remove(&key);
-        }
-        EvalTask::Fill {
-          key,
-          node,
-          ty,
-          tree,
-        } => {
-          // Bracket exactly this one default subtree in `active_fills`: sibling fields and outer
-          // objects are not masked, and purely recursive defaults stop on their first cycle.
-          if !active_fills.insert(key) {
-            results.push((SKIPPED_FILL, None));
-            continue;
-          }
-          stack.push(EvalTask::LeaveFill(key));
-          stack.push(EvalTask::Node { node, ty, tree });
-        }
-        EvalTask::WrapList { at, ty } => {
-          let Some((inner, _)) = results.pop() else {
-            continue;
-          };
-          let (inner_rows, inner_complete) = {
-            let constants = self.constants.as_ref().expect("constants");
-            let c = constants.vals[inner as usize];
-            (c.rows, c.complete)
-          };
-          let start = {
-            let constants = self.constants.as_mut().expect("constants");
-            let start = dense(constants.items.len());
-            constants.items.push(inner);
-            start
-          };
-          let val = self.try_push_const_val(
-            at,
-            ty,
-            inner_rows.saturating_add(1),
-            inner_complete,
-            None,
-            ConstValKind::List { start, len: 1 },
-            charged,
-          )?;
-          results.push((val, None));
-        }
-        EvalTask::CloseItems { at, ty, held, from } => {
-          let duplicate = if matches!(held, Held::Set | Held::Map) {
-            let step = match held {
-              Held::Map => 2,
-              Held::List | Held::Set => 1,
-            };
-            let idents: Vec<Option<Ident>> = results[from..].iter().map(|&(_, id)| id).collect();
-            self
-              .check_idents_duplicate(&idents, step, charged)
-              .map_err(|stop| match stop {
-                Stop::Steps => ConstEvalStop::Steps,
-                Stop::Built(limit) => ConstEvalStop::Built(limit),
-              })?
-          } else {
-            false
-          };
-          let val = if duplicate {
-            self.try_push_const_val(at, ty, 1, false, None, ConstValKind::Unresolved, charged)?
-          } else {
-            let mut total_rows: u32 = 1;
-            let mut complete = true;
-            {
-              let constants = self.constants.as_ref().expect("constants");
-              for &(item, _) in &results[from..] {
-                let c = constants.vals[item as usize];
-                total_rows = total_rows.saturating_add(c.rows);
-                complete &= c.complete;
-              }
-            }
-            let kind = match held {
-              Held::List => {
-                let constants = self.constants.as_mut().expect("constants");
-                let start = dense(constants.items.len());
-                let len = dense(results.len().saturating_sub(from));
-                for &(item, _) in &results[from..] {
-                  constants.items.push(item);
-                }
-                ConstValKind::List { start, len }
-              }
-              Held::Set => {
-                let constants = self.constants.as_mut().expect("constants");
-                let start = dense(constants.items.len());
-                let len = dense(results.len().saturating_sub(from));
-                for &(item, _) in &results[from..] {
-                  constants.items.push(item);
-                }
-                ConstValKind::Set { start, len }
-              }
-              Held::Map => {
-                let constants = self.constants.as_mut().expect("constants");
-                let start = dense(constants.pairs.len());
-                let mut slice = &results[from..];
-                let mut count: u32 = 0;
-                while let [(k, _), (v, _), rest @ ..] = slice {
-                  constants.pairs.push((*k, *v));
-                  count = count.saturating_add(1);
-                  slice = rest;
-                }
-                ConstValKind::Map { start, len: count }
-              }
-            };
-            self.try_push_const_val(at, ty, total_rows, complete, None, kind, charged)?
-          };
-          results.truncate(from);
-          results.push((val, None));
-        }
-        EvalTask::CloseObject {
-          at,
-          ty,
-          def,
-          from,
-          entries,
-          valid,
-        } => {
-          let val = if !valid {
-            self.try_push_const_val(at, ty, 1, false, None, ConstValKind::Unresolved, charged)?
-          } else {
-            let mut total_rows: u32 = 1;
-            let mut complete = true;
-            let mut kept_count: u32 = 0;
-            let start = {
-              let constants = self.constants.as_mut().expect("constants");
-              let start = dense(constants.fields.len());
-              let open = &obj_entries[entries..];
-              let made = &results[from..];
-              let count = open.len().min(made.len());
-              for (&(field, name), &(val_idx, _)) in open.iter().zip(made.iter()).take(count) {
-                if val_idx == SKIPPED_FILL {
-                  complete = false;
-                  continue;
-                }
-                let c = constants.vals[val_idx as usize];
-                total_rows = total_rows.saturating_add(c.rows);
-                complete &= c.complete;
-                constants.fields.push(ConstField {
-                  field,
-                  name,
-                  val: val_idx,
-                });
-                kept_count = kept_count.saturating_add(1);
-              }
-              start
-            };
-            self.try_push_const_val(
-              at,
-              ty,
-              total_rows,
-              complete,
-              None,
-              ConstValKind::Object {
-                def,
-                start,
-                len: kept_count,
-              },
-              charged,
-            )?
-          };
-          results.truncate(from);
-          obj_entries.truncate(entries);
-          results.push((val, None));
-        }
-        EvalTask::Node { node, ty, tree } => {
-          let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
-            let val = self.try_push_const_val(
-              Location::entire(tree.source),
-              None,
-              1,
-              false,
-              None,
-              ConstValKind::Unresolved,
-              charged,
-            )?;
-            results.push((val, None));
-            continue;
-          };
-          let at = Location::new(tree.source, raw.span);
-          if charged && !self.charge(1) {
-            return Err(ConstEvalStop::Steps);
-          }
-          let ty_key = ty.map(|t| self.nullable_ty(t));
-
-          match self.classify(At {
-            node,
-            tree,
-            ty,
-            forbid: Forbid::Nothing,
-          }) {
-            Class::NoValue
-            | Class::NotNull
-            | Class::Refused
-            | Class::Unfit(_)
-            | Class::Ambiguous(_) => {
-              let val = self.try_push_const_val(
-                at,
-                ty_key,
-                1,
-                false,
-                None,
-                ConstValKind::Unresolved,
-                charged,
-              )?;
-              results.push((val, None));
-            }
-            Class::Null => {
-              let val =
-                self.try_push_const_val(at, ty_key, 1, true, None, ConstValKind::Null, charged)?;
-              results.push((val, None));
-            }
-            Class::Lone(element) => {
-              stack.push(EvalTask::WrapList { at, ty: ty_key });
-              stack.push(EvalTask::Node {
-                node,
-                ty: Some(element),
-                tree,
-              });
-            }
-            Class::List(element) => {
-              let from = results.len();
-              stack.push(EvalTask::CloseItems {
-                at,
-                ty: ty_key,
-                held: Held::List,
-                from,
-              });
-              self.push_eval_items(
-                node,
-                raw,
-                Held::List,
-                MapTypes {
-                  key: element,
-                  value: element,
-                },
-                tree,
-                &mut stack,
-              );
-            }
-            Class::Set(element) => {
-              let from = results.len();
-              stack.push(EvalTask::CloseItems {
-                at,
-                ty: ty_key,
-                held: Held::Set,
-                from,
-              });
-              self.push_eval_items(
-                node,
-                raw,
-                Held::Set,
-                MapTypes {
-                  key: element,
-                  value: element,
-                },
-                tree,
-                &mut stack,
-              );
-            }
-            Class::Map(types) => {
-              let from = results.len();
-              stack.push(EvalTask::CloseItems {
-                at,
-                ty: ty_key,
-                held: Held::Map,
-                from,
-              });
-              self.push_eval_items(node, raw, Held::Map, types, tree, &mut stack);
-            }
-            Class::Object(ObjectClass { def, first }) => {
-              let Some(fields) = self.fields_of(node, def, first) else {
-                return Err(ConstEvalStop::Steps);
-              };
-              let env = ty.map(|t| (t, def));
-              let one_of = self.one_of.binary_search(&def).is_ok();
-              // Validate unknown fields, OneOf count/null (including null constants), and required
-              // fields silently.
-              let mut valid = fields.written == fields.len;
-              if one_of {
-                if fields.written != 1 {
-                  valid = false;
-                } else if let Some(first_set) = self.set_fields.get(fields.start as usize).copied()
-                {
-                  // A path alone needs the field's type: a constant's name is told from an enum
-                  // value's by it.
-                  let given = if matches!(self.kind(first_set.node), RawKind::Path(_)) {
-                    match self.under(first_set.field, env) {
-                      Ok(expected) => expected.ty,
-                      Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
-                      Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
-                    }
-                  } else {
-                    None
-                  };
-                  if self.reads_as_null(At {
-                    node: first_set.node,
-                    tree,
-                    ty: given,
-                    forbid: Forbid::Nothing,
-                  }) {
-                    valid = false;
-                  }
-                }
-              }
-              if valid {
-                match self.object_fits(def, fields, env) {
-                  Ok(fits) => valid = fits,
-                  Err(Count::Past) => return Err(ConstEvalStop::Steps),
-                  Err(Count::Unbuilt(limit)) => return Err(ConstEvalStop::Built(limit)),
-                  Err(Count::PastExpr) => return Err(ConstEvalStop::AlreadyReported),
-                  Err(Count::Counting | Count::Rows(_) | Count::Poisoned) => valid = false,
-                }
-              }
-              if !valid {
-                let val = self.try_push_const_val(
-                  at,
-                  ty_key,
-                  1,
-                  false,
-                  None,
-                  ConstValKind::Unresolved,
-                  charged,
-                )?;
-                results.push((val, None));
-                continue;
-              }
-              let from = results.len();
-              let entries_base = obj_entries.len();
-              stack.push(EvalTask::CloseObject {
-                at,
-                ty: ty_key,
-                def,
-                from,
-                entries: entries_base,
-                valid: true,
-              });
-              let mut merge = self.merge(def, fields);
-              let mut pending: Vec<EvalTask> = Vec::new();
-              while let Some(next) = self.next(&mut merge) {
-                match next {
-                  Next::Set(set) => {
-                    let expected = match self.under(set.field, env) {
-                      Ok(expected) => expected,
-                      Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
-                      Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
-                    };
-                    obj_entries.push((set.field, Some(Location::new(tree.source, set.name))));
-                    pending.push(EvalTask::Node {
-                      node: set.node,
-                      ty: expected.ty,
-                      tree,
-                    });
-                  }
-                  Next::Default(DefaultedField {
-                    field,
-                    tree: default_tree_id,
-                  }) => {
-                    if self.refused_tree(default_tree_id) {
-                      continue;
-                    }
-                    let Some(default_tree) = self.raw.trees.get(default_tree_id as usize).copied()
-                    else {
-                      continue;
-                    };
-                    let expected = match self.under(field, env) {
-                      Ok(expected) => expected,
-                      Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
-                      Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
-                    };
-                    let key = CountKey {
-                      tree: default_tree_id,
-                      ty: expected.ty,
-                    };
-                    obj_entries.push((field, None));
-                    pending.push(EvalTask::Fill {
-                      key,
-                      node: default_tree.root,
-                      ty: expected.ty,
-                      tree: default_tree,
-                    });
-                  }
-                }
-              }
-              for task in pending.into_iter().rev() {
-                stack.push(task);
-              }
-            }
-            Class::Constant(target) => {
-              // A constant is answered where a type is expected, and there alone.
-              let evaluated = match ty {
-                Some(ty) => self.eval_const_ref_to_val(at, target, ty, charged)?,
-                None => {
-                  let val = self.try_push_const_val(
-                    at,
-                    None,
-                    1,
-                    false,
-                    None,
-                    ConstValKind::Unresolved,
-                    charged,
-                  )?;
-                  (val, None)
-                }
-              };
-              results.push(evaluated);
-            }
-            Class::Leaf(base) | Class::Expr(base) => {
-              let evaluated =
-                self.eval_leaf_to_const_val(node, tree, ty, ty_key, base, at, charged)?;
-              results.push(evaluated);
-            }
-          }
-        }
-      }
-    }
-
-    match results.pop() {
-      Some((val, _)) => Ok(val),
-      None => self.try_push_const_val(
-        Location::entire(root_tree.source),
-        None,
-        1,
-        false,
-        None,
-        ConstValKind::Unresolved,
-        charged,
-      ),
-    }
-  }
-
-  /// Pushes child evaluation tasks for a `List`, `Set`, or `Map` node in reverse order so the
-  /// first element evaluates first.
-  fn push_eval_items(
-    &mut self,
-    node: u32,
-    raw: RawNode,
-    held: Held,
-    types: MapTypes,
-    tree: RawTree,
-    stack: &mut Vec<EvalTask>,
-  ) {
-    self.children.clear();
-    let mut child = node.saturating_add(1);
-    while child < raw.after {
-      self.children.push(child);
-      let next = self
+    let NamesCount { next, after } = names;
+    for node in next..after {
+      self.types.tick();
+      let Some(constant) = self.constant_at(node, tree) else {
+        continue;
+      };
+      let at = self
         .raw
         .nodes
-        .get(child as usize)
-        .map_or(raw.after, |n: &RawNode| n.after);
-      if next <= child {
-        break;
+        .get(node as usize)
+        .map_or(Location::entire(tree.source), |raw: &RawNode| {
+          Location::new(tree.source, raw.span)
+        });
+      match self.meet(constant, at) {
+        Met::Pending(entry) => {
+          self
+            .counting
+            .push(Counted::Names(NamesCount { next: node, after }));
+          self.open_named(entry, constant, at);
+          return;
+        }
+        Met::Open => {
+          if let Some(Counted::Node(over)) = self.counting.last_mut() {
+            over.names = Names::Open;
+          }
+        }
+        Met::Final => {}
       }
-      child = next;
-    }
-    let made = match held {
-      Held::Map => self.children.len() - self.children.len() % 2,
-      Held::List | Held::Set => self.children.len(),
-    };
-    for (index, &child) in self.children.iter().enumerate().take(made).rev() {
-      let ty = if matches!(held, Held::Map) && index % 2 == 1 {
-        types.value
-      } else {
-        types.key
-      };
-      stack.push(EvalTask::Node {
-        node: child,
-        ty: Some(ty),
-        tree,
-      });
     }
   }
 
-  /// Evaluates a single leaf node silently into `Constants::vals`, reusing/caching model leaf rows.
-  /// Propagates resource-limit errors as [`ConstEvalStop`] rather than silently substituting
-  /// `Unresolved`.
-  #[allow(
-    clippy::too_many_arguments,
-    reason = "leaf evaluation needs raw node, tree, expected type, nullable key, base, location, and budget flag"
-  )]
-  fn eval_leaf_to_const_val(
+  /// The read that `fill`, a default the object literal on top leaves out, is, while constants are
+  /// evaluated.
+  pub(super) fn fill_read(&self, fill: FillCount) -> Option<ReadAt> {
+    let field = self.const_field(fill.out?)?.field;
+    let source = self.counted_tree()?.source;
+    let literal = self.raw.nodes.get(fill.literal as usize)?;
+    Some(ReadAt {
+      at: Location::new(source, literal.span),
+      kind: EdgeKind::DefaultFill(field),
+    })
+  }
+
+  /// Notes that `fill` reads the default `key`, when it is open, and answers whether the read is
+  /// cut there: the default is still being counted, and a constant's frame stands between. A copy of
+  /// it does not hold a copy of itself: the constant needs its own value, and the component says
+  /// so. Nothing is counted, poisoned or reported.
+  pub(super) fn cut_by_constant(&mut self, fill: FillCount, key: CountKey) -> bool {
+    let Some(order) = self
+      .constants
+      .as_ref()
+      .and_then(|constants| constants.open.get(&key).copied())
+    else {
+      return false;
+    };
+    if let Some(read) = self.fill_read(fill) {
+      self.edge(order, read);
+    }
+    let constant = self
+      .frames
+      .last()
+      .zip(self.constants.as_ref())
+      .and_then(|(frame, constants)| constants.opened.get(frame.opened as usize))
+      .map_or(0, |top: &Opened| top.constant);
+    matches!(self.counts.get(&key), Some(Count::Counting)) && order < constant
+  }
+
+  /// Gives the field that `fill` leaves out the value of the default `key`, where one is made.
+  pub(super) fn take_value(&mut self, fill: FillCount, key: CountKey) {
+    if let Some(place) = fill.out
+      && let Some(constants) = self.constants.as_mut()
+    {
+      let made = constants.defaults.get(&key).copied();
+      if let Some(field) = constants.fields.get_mut(place as usize) {
+        field.val = made;
+      }
+    }
+  }
+
+  /// Counts a use of `constant`, which the node of `count` names at `at`: its rows are those of the
+  /// constant's value at the type expected there, and so are its identity and whether it fits. A
+  /// constant with no value yet, and a value not read at that type yet, open a frame, and the node
+  /// is put back. One that is open, on a cycle or stopped is one unresolved row, and nothing more
+  /// is said.
+  pub(super) fn count_constant_use(
     &mut self,
-    node: u32,
-    tree: RawTree,
-    ty: Option<TyId>,
-    ty_key: Option<NullableTy>,
-    base: Base,
+    count: NodeCount,
+    constant: DefId,
     at: Location,
-    charged: bool,
-  ) -> Result<(u32, Option<Ident>), ConstEvalStop> {
-    let source = tree.source;
-    let kind = self.kind(node);
-    let (val_kind, ident): (ConstValKind, Option<Ident>) = match (base, kind) {
-      (Base::Kept, _)
-        if self.raw.in_block(node)
-          || self
-            .raw
-            .nodes
-            .get(node as usize)
-            .is_some_and(|r| self.raw.first_block_in(node, r.after).is_some()) =>
-      {
-        (ConstValKind::Unresolved, None)
+  ) -> Result<(), Count> {
+    let NodeCount { ty, slot, out, .. } = count;
+    let Some(ty) = ty else {
+      return Ok(());
+    };
+    let open = match self.meet(constant, at) {
+      Met::Pending(entry) => {
+        self.put_back(count);
+        self.open_named(entry, constant, at);
+        return Ok(());
       }
-      (_, RawKind::Unary(_) | RawKind::Binary(_)) => {
-        match self.eval_expr_for_const(node, tree, ty, base) {
-          ConstExprOutcome::Value(k, id) => (k, id),
-          ConstExprOutcome::Failed => (ConstValKind::Unresolved, None),
-          ConstExprOutcome::LimitHit(fail_idx) => {
-            self.report_expr_fail(fail_idx, tree, ty, Mode::Written(Site::Constant));
-            return Err(ConstEvalStop::AlreadyReported);
-          }
-        }
-      }
-      (Base::Kept, _) => {
-        let Some(closed_ty) = ty.filter(|&t| self.builder.ty_closed(t)) else {
-          let v = self.try_push_const_val(
-            at,
-            ty_key,
-            1,
-            false,
-            None,
-            ConstValKind::Unresolved,
-            charged,
-          )?;
-          return Ok((v, None));
-        };
-        let Some(Shape::Named(def)) = self.builder.ty_shape(closed_ty) else {
-          let v = self.try_push_const_val(
-            at,
-            ty_key,
-            1,
-            false,
-            None,
-            ConstValKind::Unresolved,
-            charged,
-          )?;
-          return Ok((v, None));
-        };
-        let canonical_ty = self.nullable(closed_ty, def);
-        match self.literal_row(node, tree) {
-          Some(row) => (
-            ConstValKind::Literal {
-              ty: canonical_ty,
-              row,
-            },
-            None,
-          ),
-          None => (ConstValKind::Unresolved, None),
-        }
-      }
-      (Base::Enum(def), RawKind::Path(row)) => {
-        // Silent enum check during pre-pass (no diagnostics emitted; main walk reports errors).
-        match self.eval_enum_silent(row, def, tree) {
-          Some(member) => (
-            ConstValKind::Enum { def, member },
-            Some(Ident::Member(member)),
-          ),
-          None => (ConstValKind::Unresolved, None),
-        }
-      }
-      (Base::Bool, RawKind::Boolean(flag)) => (ConstValKind::Bool(flag), Some(Ident::Bool(flag))),
-      (Base::Char, RawKind::Char(ch)) => (ConstValKind::Char(ch), Some(Ident::Char(ch))),
-      (Base::Char, RawKind::String) if self.types.options().char_from_string() => {
-        match self.single_char(node, source) {
-          Some(ch) => (ConstValKind::Char(ch), Some(Ident::Char(ch))),
-          None => (ConstValKind::Unresolved, None),
-        }
-      }
-      (Base::String | Base::Id, RawKind::String) | (Base::Id, RawKind::Id) => {
-        match self.cooked(node, source) {
-          Some(text) => (ConstValKind::String(text), Some(Ident::Text(text))),
-          None => (ConstValKind::Unresolved, None),
-        }
-      }
-      (Base::Int(range), RawKind::Int(IntSpelling { radix, suffix_len })) => {
-        if suffix_len > 0
-          && self.int_suffix(node, source, suffix_len)
-            != Some(IntPrimitive::new(range.signed, range.width))
-        {
-          (ConstValKind::Unresolved, None)
-        } else {
-          match self.integer(node, source, radix, range) {
-            Ok(SignedConversion {
-              negative,
-              converted,
-            }) => {
-              let row = self.int_row(node, tree, negative, converted);
-              (
-                ConstValKind::Int {
-                  row,
-                  negative,
-                  bits: converted.bits,
-                  power: converted.power,
-                },
-                Some(Ident::IntRow(row)),
-              )
-            }
-            Err(
-              refused @ Refused {
-                why: Why::Costly(_),
-                ..
-              },
-            ) => {
-              self.refuse(refused, tree, ty, Mode::Written(Site::Constant));
-              return Err(ConstEvalStop::AlreadyReported);
-            }
-            Err(_) => (ConstValKind::Unresolved, None),
-          }
-        }
-      }
-      (
-        Base::Id,
-        RawKind::Int(IntSpelling {
-          radix,
-          suffix_len: 0,
-        }),
-      ) => match self.integer(node, source, radix, ID_RANGE) {
-        Ok(SignedConversion {
-          negative,
-          converted,
-        }) => {
-          let row = self.int_row(node, tree, negative, converted);
-          (
-            ConstValKind::Int {
-              row,
-              negative,
-              bits: converted.bits,
-              power: converted.power,
-            },
-            Some(Ident::DecimalRow(row)),
-          )
-        }
-        Err(
-          refused @ Refused {
-            why: Why::Costly(_),
-            ..
-          },
-        ) => {
-          self.refuse(refused, tree, ty, Mode::Written(Site::Constant));
-          return Err(ConstEvalStop::AlreadyReported);
-        }
-        Err(_) => (ConstValKind::Unresolved, None),
+      Met::Open => true,
+      Met::Final => false,
+    };
+    let entry = self
+      .constant_of(constant)
+      .filter(|entry: &ConstEntry| !open && matches!(entry.state, ConstState::Ready));
+    let Some(ConstEntry { val, .. }) = entry else {
+      self.add_rows(1)?;
+      self.put(out, at, Some(ty), None, ConstValKind::Unresolved);
+      self.hold(
+        slot,
+        HeldSlot {
+          ident: None,
+          given: true,
+          open,
+        },
+      );
+      return Ok(());
+    };
+    let Some(KeptRead {
+      count: rows,
+      val,
+      levels: _,
+      unfit,
+    }) = self.kept_read(ValueRead { val, ty })
+    else {
+      self.put_back(count);
+      self.open(FrameKey::Value(ValueRead { val, ty }), true, false, None);
+      return Ok(());
+    };
+    let Count::Rows(rows) = rows else {
+      return Err(rows);
+    };
+    // As many rows as cannot be told are more than any budget pays for; a constant's own are held
+    // to none.
+    if rows == u32::MAX && !self.in_constant() {
+      return Err(Count::Past);
+    }
+    self.add_rows(rows)?;
+    if unfit.is_some() {
+      self.misfit();
+    }
+    let value = val.and_then(|val: u32| self.const_value(val));
+    self.hold(
+      slot,
+      HeldSlot {
+        ident: value.and_then(|value: ConstVal| value.ident),
+        given: true,
+        open: false,
       },
-      (Base::Float(FloatBase { single }), RawKind::Float(FloatSpelling { suffix, .. })) => {
-        let suffix_ok = match suffix {
-          Some(s) => {
-            let expected = if single {
-              FloatSuffixKind::F32
-            } else {
-              FloatSuffixKind::F64
-            };
-            s == expected
-          }
-          None => true,
-        };
-        if !suffix_ok {
-          (ConstValKind::Unresolved, None)
-        } else {
-          self.eval_float_leaf(node, tree, single)
-        }
-      }
-      (Base::Float(FloatBase { single }), RawKind::Int(IntSpelling { suffix_len: 0, .. })) => {
-        self.eval_float_leaf(node, tree, single)
-      }
-      (Base::Bytes, RawKind::String | RawKind::Bytes | RawKind::List) => {
-        match self.read_bytes(node, tree) {
-          Ok(ByteIdent::Model(bytes)) => (ConstValKind::Bytes(bytes), Some(Ident::Bytes(bytes))),
-          Err(
-            refused @ Refused {
-              why: Why::Costly(_),
-              ..
-            },
-          ) => {
-            self.refuse(refused, tree, ty, Mode::Written(Site::Constant));
-            return Err(ConstEvalStop::AlreadyReported);
-          }
-          Err(Refused {
-            why: Why::ExprFailed(fail_idx),
-            ..
-          }) if self.is_expr_limit(fail_idx) || self.is_expr_value_limit(fail_idx) => {
-            self.report_expr_fail(fail_idx, tree, ty, Mode::Written(Site::Constant));
-            return Err(ConstEvalStop::AlreadyReported);
-          }
-          Ok(ByteIdent::Scratch(_)) | Err(_) => (ConstValKind::Unresolved, None),
-        }
-      }
-      _ => (ConstValKind::Unresolved, None),
-    };
-    let complete = !matches!(val_kind, ConstValKind::Unresolved);
-    let val = self.try_push_const_val(at, ty_key, 1, complete, ident, val_kind, charged)?;
-    Ok((val, ident))
+    );
+    self.share(out, at, ty, value);
+    Ok(())
   }
 
-  /// Helper to evaluate a float/int leaf into a [`ConstValKind::Float`] reusing `float_row`.
-  fn eval_float_leaf(
+  // ---- The arena --------------------------------------------------------------------------------
+
+  /// Reserves a value, to be made later: its place.
+  pub(super) fn reserve(&mut self) -> u32 {
+    self
+      .constants
+      .as_mut()
+      .map_or(0, |constants| constants.reserve())
+  }
+
+  /// How many values there are.
+  pub(super) fn value_count(&self) -> u32 {
+    self
+      .constants
+      .as_ref()
+      .map_or(0, |constants| dense(constants.vals.len()))
+  }
+
+  /// How many fields the object values have.
+  pub(super) fn field_count(&self) -> u32 {
+    self
+      .constants
+      .as_ref()
+      .map_or(0, |constants| dense(constants.fields.len()))
+  }
+
+  /// Appends `field` to the fields of the object values: its place.
+  pub(super) fn push_field(&mut self, field: ConstField) -> u32 {
+    let place = self.field_count();
+    if let Some(constants) = self.constants.as_mut() {
+      constants.fields.push(field);
+    }
+    place
+  }
+
+  /// The field at `place` of the object values' fields.
+  pub(super) fn const_field(&self, place: u32) -> Option<ConstField> {
+    self.constants.as_ref()?.fields.get(place as usize).copied()
+  }
+
+  /// Makes the value `out`, when there is one, `kind`, one row, of the type `ty`, written at `at`,
+  /// with the identity `ident`.
+  pub(super) fn put(
     &mut self,
-    node: u32,
-    tree: RawTree,
-    single: bool,
-  ) -> (ConstValKind, Option<Ident>) {
-    let Some(read) = self.float_read(node, tree.source) else {
-      return (ConstValKind::Unresolved, None);
-    };
-    if single {
-      let Some(narrow) = read.single else {
-        return (ConstValKind::Unresolved, None);
+    out: Option<u32>,
+    at: Location,
+    ty: Option<TyId>,
+    ident: Option<Ident>,
+    kind: ConstValKind,
+  ) {
+    if let Some(out) = out
+      && let Some(value) = self
+        .constants
+        .as_mut()
+        .and_then(|constants| constants.vals.get_mut(out as usize))
+    {
+      *value = ConstVal {
+        at,
+        ty,
+        rows: 1,
+        ident,
+        kind,
       };
-      let value = f64::from(narrow);
-      let row = self.float_row(node, tree, value, true);
-      (
-        ConstValKind::Float {
-          row,
-          value,
-          single: true,
-        },
-        Some(Ident::Float(u64::from((narrow + 0.0).to_bits()))),
-      )
-    } else {
-      let Some(value) = read.value else {
-        return (ConstValKind::Unresolved, None);
-      };
-      let row = self.float_row(node, tree, value, false);
-      (
-        ConstValKind::Float {
-          row,
-          value,
-          single: false,
-        },
-        Some(Ident::Float((value + 0.0).to_bits())),
-      )
     }
   }
 
-  /// Silently checks whether a path resolves to an enum value of `def` during pre-pass evaluation
-  /// (never emitting diagnostics).
-  fn eval_enum_silent(&mut self, row: u32, def: DefId, tree: RawTree) -> Option<MemberId> {
-    let path = self.raw.paths.get(row as usize).copied()?;
-    path.written?;
-    let all = self.raw.path_segments(path);
-    let (count, last) = match all.last() {
-      Some(&(last, _)) => (all.len(), last),
-      None => return None,
+  /// Makes the value `out`, when there is one, a share of `value`, read at `ty` where `at` is: the
+  /// root is made again, and what is under it stands as it is. `None` is one unresolved value.
+  fn share(&mut self, out: Option<u32>, at: Location, ty: TyId, value: Option<ConstVal>) {
+    let Some(ConstVal {
+      rows, ident, kind, ..
+    }) = value
+    else {
+      self.put(out, at, Some(ty), None, ConstValKind::Unresolved);
+      return;
     };
-    if !(matches!(path.root, Root::Relative) && count == 1) {
-      if count < 2 {
-        return None;
-      }
-      let builder: &ModelBuilder = &*self.builder;
-      let prefix_segments: Vec<Segment<'_>> = all[..count - 1]
-        .iter()
-        .map(|&(sym, span): &(Sym, SimpleSpan)| Segment {
-          name: builder.spelling(sym),
-          at: Location::new(tree.source, span),
-        })
-        .collect();
-      let found = self.scopes.resolve_prefix_silent(
-        builder,
-        tree.module,
-        path.root,
-        &prefix_segments,
-        path.param,
-      )?;
-      if found != def {
-        if builder.def_kind(found) == Some(DefKind::Alias) {
-          match self.enum_alias(found, row, path, tree) {
-            EnumAlias::Enum(target) if target == def => {}
-            _ => return None,
-          }
-        } else {
-          return None;
-        }
-      }
+    self.put(out, at, Some(ty), ident, kind);
+    if let Some(out) = out
+      && let Some(value) = self
+        .constants
+        .as_mut()
+        .and_then(|constants| constants.vals.get_mut(out as usize))
+    {
+      value.rows = rows;
     }
-    self.members.get(&(def, last)).copied()
+  }
+
+  /// Schedules the closing of the value `out`, a list, a set, a map or an object, when there is
+  /// one, under what it holds, which is scheduled over it; `refused` when it is one unresolved value
+  /// whatever it holds. Answers where it stands on the count's stack, for
+  /// [`give_children`](Self::give_children).
+  pub(super) fn open_value(&mut self, out: Option<u32>, refused: bool) -> Option<usize> {
+    let out = out?;
+    let place = self.counting.len();
+    self.counting.push(Counted::Close(CloseCount {
+      out,
+      kind: ConstValKind::Unresolved,
+      refused,
+    }));
+    Some(place)
+  }
+
+  /// Gives the value whose closing stands at `close` on the count's stack its kind.
+  pub(super) fn give_children(&mut self, close: Option<usize>, kind: ConstValKind) {
+    if let Some(close) = close
+      && let Some(Counted::Close(close)) = self.counting.get_mut(close)
+    {
+      close.kind = kind;
+    }
+  }
+
+  /// Closes a value, all it holds being made: its kind, and as many rows as a use of it makes.
+  pub(super) fn close_value(&mut self, close: CloseCount) {
+    let CloseCount { out, kind, refused } = close;
+    let Some(constants) = self.constants.as_mut() else {
+      return;
+    };
+    let (kind, rows) = if refused {
+      (ConstValKind::Unresolved, 1)
+    } else {
+      let rows_of = |vals: &[ConstVal], val: u32| {
+        vals
+          .get(val as usize)
+          .map_or(1, |value: &ConstVal| value.rows)
+      };
+      let mut rows: u32 = 1;
+      match kind {
+        ConstValKind::List(PoolRange { start, end })
+        | ConstValKind::Set(PoolRange { start, end })
+        | ConstValKind::Map(PoolRange { start, end }) => {
+          for val in start..end {
+            self.types.tick();
+            rows = rows.saturating_add(rows_of(&constants.vals, val));
+          }
+        }
+        ConstValKind::Object {
+          fields: PoolRange { start, end },
+          ..
+        } => {
+          for place in start..end {
+            self.types.tick();
+            if let Some(val) = constants
+              .fields
+              .get(place as usize)
+              .and_then(|field: &ConstField| field.val)
+            {
+              rows = rows.saturating_add(rows_of(&constants.vals, val));
+            }
+          }
+        }
+        ConstValKind::Unresolved | ConstValKind::Null | ConstValKind::Scalar(_) => {}
+      }
+      (kind, rows)
+    };
+    if let Some(value) = constants.vals.get_mut(out as usize) {
+      value.kind = kind;
+      value.rows = rows;
+    }
+  }
+
+  /// Makes the `levels` lists a lone value stands for, the first in `out`, against `ty`, a list
+  /// type, at `at`, each a step and a value holding the next: the value under them, reserved.
+  pub(super) fn make_levels(
+    &mut self,
+    out: u32,
+    at: Location,
+    ty: TyId,
+    levels: u32,
+  ) -> Result<u32, Count> {
+    if !self.charge(levels) {
+      return Err(Count::Past);
+    }
+    let mut out = out;
+    let mut ty = Some(ty);
+    for _ in 0..levels {
+      self.types.tick();
+      let under = self.reserve();
+      self.put(Some(out), at, ty, None, ConstValKind::Unresolved);
+      let close = self.open_value(Some(out), false);
+      self.give_children(
+        close,
+        ConstValKind::List(PoolRange {
+          start: under,
+          end: under.saturating_add(1),
+        }),
+      );
+      ty = ty.and_then(|ty: TyId| self.element(ty));
+      out = under;
+    }
+    Ok(out)
+  }
+
+  /// The element of the list type `ty`.
+  fn element(&self, ty: TyId) -> Option<TyId> {
+    match self.builder.ty_shape(ty) {
+      Some(Shape::List(element)) => Some(element),
+      _ => None,
+    }
+  }
+
+  /// Canonical nullable type key for `ty` (strips only the outermost non-null marker).
+  fn nullable_ty(&mut self, ty: TyId) -> NullableTy {
+    match self.builder.ty_shape(ty) {
+      Some(Shape::Named(def)) => NullableTy::Named(self.nullable(ty, def)),
+      Some(Shape::List(elem)) => NullableTy::List(elem),
+      _ => NullableTy::Other(ty),
+    }
   }
 
   /// Evaluates a reference to an already-evaluated constant `target_def` against `ty`, sharing
@@ -3150,71 +2609,6 @@ impl Coercion<'_, '_, '_> {
     })
   }
 
-  /// Checks whether `idents` (set elements or map keys) has any duplicate without copying large
-  /// payloads into `key_bytes`, charging step budgets when `pay` is true.
-  fn idents_have_duplicate(
-    &mut self,
-    idents: &[Option<Ident>],
-    _held: Held,
-    pay: bool,
-  ) -> Result<bool, Stop> {
-    self.check_idents_duplicate(idents, 1, pay)
-  }
-
-  /// Handles a constant reference during `count_node`.
-  pub(super) fn count_constant_use(
-    &mut self,
-    constant: DefId,
-    ty: Option<TyId>,
-    slot: Option<u32>,
-  ) -> Result<(), Count> {
-    let Some(ty) = ty else {
-      return Ok(());
-    };
-    let root_val = {
-      let Some(constants) = self.constants.as_ref() else {
-        self.add_rows(1)?;
-        return Ok(());
-      };
-      let Some(idx) = constants.index_of(constant) else {
-        self.add_rows(1)?;
-        return Ok(());
-      };
-      match constants.entries[idx].state {
-        ConstState::Ready(v) => {
-          if matches!(constants.vals[v as usize].kind, ConstValKind::Unresolved) {
-            self.add_rows(1)?;
-            return Ok(());
-          }
-          v
-        }
-        ConstState::Pending | ConstState::Cyclic | ConstState::LimitExceeded => {
-          self.add_rows(1)?;
-          return Ok(());
-        }
-      }
-    };
-
-    let judged = self.judged();
-    let row_limit = Some((self.values.max(), u32::MAX));
-    let plan = self
-      .plan_const_copy(root_val, ty, row_limit, judged, judged)
-      .map_err(|stop| match stop {
-        PlanStop::Budget(_) => Count::Past,
-        PlanStop::Built(limit) => unbuilt_count(Stop::Built(limit)),
-      })?;
-    self.add_rows(plan.total_rows)?;
-    if let Some(slot) = slot
-      && let Some(held) = self.held.get_mut(slot as usize)
-    {
-      *held = plan.root_ident;
-    }
-    if !plan.fits {
-      self.misfit();
-    }
-    Ok(())
-  }
-
   /// Handles a constant reference during `make`: charges extra copied rows in `Mode::Written`,
   /// emits all rows iteratively with exact `paid == copied` accounting, and reports at most one
   /// error at the use labelled at the constant's definition.
@@ -3660,6 +3054,33 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
+  // ---- What is reported -------------------------------------------------------------------------
+
+  /// Reports, at the name of the constant `def`, that `stop` stopped its value.
+  fn report_stopped(&mut self, def: DefId, stop: CoerceStop) {
+    let at = self.builder.def_location(def);
+    let message = match stop {
+      CoerceStop::ValueSteps => Message {
+        text: format!(
+          "evaluating this constant passes `Limits::max_value_steps`, {}, the steps the analysis \
+           may take to complete values",
+          self.values.max()
+        ),
+        help: Cow::Borrowed("raise the limit with `Limits::with_max_value_steps`"),
+      },
+      CoerceStop::ExpressionSteps => Message {
+        text: format!(
+          "evaluating this constant passes `Limits::max_expression_steps`, {}, the steps \
+           evaluating constant expressions may take",
+          self.expr_steps.max()
+        ),
+        help: Cow::Borrowed("raise the limit with `Limits::with_max_expression_steps`"),
+      },
+      CoerceStop::Built(limit) => self.stopped(Stop::Built(limit), "this constant's value takes"),
+    };
+    self.coerce_limit(at, stop, message);
+  }
+
   /// Reports `constant-enum-collision` at the use, labelled at both the constant definition and
   /// the colliding enum value.
   pub(super) fn report_collision(&mut self, at: Location, collision: Collision) {
@@ -3896,65 +3317,34 @@ impl Coercion<'_, '_, '_> {
     }
     self.reporter.report(report.build());
   }
+}
 
-  /// Resolves an integer constant referenced inside a `bytes` list (`[B, 1]`).
-  pub(super) fn const_byte(
-    &mut self,
-    child: u32,
-    row: u32,
-    tree: RawTree,
-  ) -> Result<Option<u8>, Refused> {
-    match self.lookup_constant(row, tree) {
-      ConstantLookup::Found(const_def) => {
-        let Some(constants) = self.constants.as_ref() else {
-          return Ok(None);
-        };
-        let Some(idx) = constants.index_of(const_def) else {
-          return Ok(None);
-        };
-        match constants.entries[idx].state {
-          ConstState::Ready(v) => match constants.vals[v as usize].kind {
-            ConstValKind::Unresolved => Ok(None),
-            ConstValKind::Int {
-              row: int_row,
-              negative,
-              bits,
-              power,
-            } => {
-              if !number::fits(negative, bits, power, false, 8) {
-                return Err(Refused {
-                  node: child,
-                  why: Why::ByteRange,
-                });
-              }
-              let byte = self
-                .builder
-                .int_row(int_row)
-                .and_then(|(_, mag, _)| mag.first().copied())
-                .unwrap_or(0);
-              Ok(Some(byte))
-            }
-            _ => Err(Refused {
-              node: child,
-              why: Why::Byte,
-            }),
-          },
-          ConstState::Pending | ConstState::Cyclic | ConstState::LimitExceeded => Ok(None),
-        }
-      }
-      ConstantLookup::Ambiguous(ambig) => {
-        self.report_ambiguous_constant_once(row, ambig);
-        Ok(None)
-      }
-      ConstantLookup::NotConstant => {
-        if let Some(Ok(None)) = self.check_non_constant_qualified_path(row, tree) {
-          return Ok(None);
-        }
-        Err(Refused {
-          node: child,
-          why: Why::Byte,
-        })
-      }
+/// Why a value of the kind `kind`, no scalar and of another shape than `base`, does not fit it.
+fn shape_mismatch(base: Base, kind: ConstValKind) -> ConstMismatch {
+  match (base, kind) {
+    (Base::Set(_), _) => ConstMismatch::Collection(Some(Collection::Set)),
+    (Base::Map(_), _) => ConstMismatch::Collection(Some(Collection::Map)),
+    (_, ConstValKind::Set(_) | ConstValKind::Map(_)) => ConstMismatch::Collection(None),
+    _ => ConstMismatch::Kind,
+  }
+}
+
+/// Whether `scalar` and a row of the kind `kind` are of one kind, and one value where the kind says
+/// it whole.
+#[cfg(debug_assertions)]
+fn same_scalar(scalar: Scalar, kind: ValueKind<'_>) -> bool {
+  match (scalar, kind) {
+    (Scalar::Bool(a), ValueKind::Bool(b)) => a == b,
+    (Scalar::Char(a), ValueKind::Char(b)) => a == b,
+    (Scalar::Enum { def, member }, ValueKind::Enum(row)) => {
+      def == row.def() && member == row.value()
     }
+    (Scalar::Type(a), ValueKind::Type(b)) => a == b,
+    (Scalar::Int { .. }, ValueKind::Int(_))
+    | (Scalar::Float { .. }, ValueKind::Float(_))
+    | (Scalar::String(_), ValueKind::String(_))
+    | (Scalar::Bytes(_), ValueKind::Bytes(_))
+    | (Scalar::Literal(_), ValueKind::Literal(_)) => true,
+    _ => false,
   }
 }

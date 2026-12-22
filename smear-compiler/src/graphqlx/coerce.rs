@@ -479,7 +479,7 @@ mod number;
 mod spelling;
 
 use classify::{AmbiguousUse, At, Class, Forbid, GivenField, ObjectClass};
-use constant::Constants;
+use constant::{ConstField, ConstMismatch, ConstValKind, Constants, KeptRead, ReadAt};
 use expr::ExprState;
 use number::{Float, Scanned};
 use spelling::Growth;
@@ -655,6 +655,7 @@ pub(crate) fn coerce(
     enum_aliases: BTreeMap::new(),
     bare_aliases: None,
     constants: None,
+    limits_said: 0,
     exprs: None,
     checking_instantiations: false,
   };
@@ -664,16 +665,11 @@ pub(crate) fn coerce(
   coercion.list_written();
   coercion.list_refused();
   if !coercion.raw.constants.is_empty() {
-    coercion.prepare_constants();
+    coercion.evaluate_constants();
   }
   for index in 0..coercion.builder.def_count() {
     let def = DefId::new(index);
-    if let Some(tree) = coercion.constant_tree(def) {
-      let ty = coercion.constant_type(def);
-      if let Some(value) = coercion.value(tree, ty, Mode::Written(Site::Constant)) {
-        coercion.builder.set_constant_value(def, value);
-      }
-    }
+    coercion.constant(def);
     // A generic definition's values that name its type parameters are recorded under it: a
     // type's, and those of the applications on a directive and on its arguments. A directive's
     // own arguments' defaults are judged where its applications leave them out.
@@ -885,6 +881,15 @@ enum CoerceStop {
 }
 
 impl CoerceStop {
+  /// The verdict of a count it stops.
+  const fn count(self) -> Count {
+    match self {
+      Self::ValueSteps => Count::Past,
+      Self::ExpressionSteps => Count::PastExpr,
+      Self::Built(limit) => Count::Unbuilt(limit),
+    }
+  }
+
   const fn from_stop(stop: Stop) -> Self {
     match stop {
       Stop::Steps => Self::ValueSteps,
@@ -981,6 +986,12 @@ enum Counted {
   /// read against `of`, counted since have their identities from the slot `start` on: searched for
   /// one held twice.
   Held(HeldCount),
+  /// The values under a list, a set, a map or an object are made: it gets its kind and its rows.
+  Close(CloseCount),
+  /// The constants named under an expression or a `bytes` list, which the evaluator reads in one go.
+  Names(NamesCount),
+  /// A part of a constant's value, read against another type.
+  Part(PartCount),
 }
 
 /// A node to count: [`Counted::Node`]'s payload.
@@ -996,6 +1007,92 @@ struct NodeCount {
   paid: bool,
   /// What it may not be where it stands.
   forbid: Forbid,
+  /// The value to make of it, in [`Constants::vals`], where one is made.
+  out: Option<u32>,
+  /// What is known of the constants named under it, when it is read in one go.
+  names: Names,
+}
+
+impl NodeCount {
+  /// `node` against `ty`, with nothing asked of it and no value made.
+  const fn of(node: u32, ty: Option<TyId>) -> Self {
+    Self {
+      node,
+      ty,
+      slot: None,
+      paid: false,
+      forbid: Forbid::Nothing,
+      out: None,
+      names: Names::Unread,
+    }
+  }
+}
+
+/// What is known of the constants named under a node that is read in one go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+  /// They were not gone through.
+  Unread,
+  /// Each is final.
+  Final,
+  /// One of them is open: what is read of the node is not kept.
+  Open,
+}
+
+/// A list, a set, a map or an object whose values are made: [`Counted::Close`]'s payload.
+#[derive(Clone, Copy)]
+struct CloseCount {
+  /// Its value.
+  out: u32,
+  /// Its kind, with the values under it.
+  kind: ConstValKind,
+  /// Whether it is refused as a whole, and so is one unresolved value.
+  refused: bool,
+}
+
+/// The raw nodes to go through for the constants they name: [`Counted::Names`]'s payload.
+#[derive(Clone, Copy)]
+struct NamesCount {
+  /// The next node.
+  next: u32,
+  /// The first node past them.
+  after: u32,
+}
+
+/// A part of a constant's value to read: [`Counted::Part`]'s payload.
+#[derive(Clone, Copy)]
+struct PartCount {
+  /// The value read.
+  val: u32,
+  /// The type it is read against.
+  ty: TyId,
+  /// The slot its identity goes in, as an element or a key.
+  slot: Option<u32>,
+  /// The value to make of it.
+  out: u32,
+  /// Whether its step was charged where it was scheduled.
+  paid: bool,
+}
+
+/// An element or a key being searched: what is known of it.
+#[derive(Clone, Copy, Default)]
+struct HeldSlot {
+  /// Its identity, when it has one.
+  ident: Option<Ident>,
+  /// Whether a constant's use gave it, and not a literal, whose bytes paid.
+  given: bool,
+  /// Whether it was read under a constant that is still open, so that what is found with it is not
+  /// kept.
+  open: bool,
+}
+
+/// What a search of elements or keys found.
+#[derive(Clone, Copy)]
+struct Search {
+  /// Whether it holds each once.
+  once: bool,
+  /// Whether one was read under a constant still open.
+  open: bool,
 }
 
 /// A read of a default to count: [`Counted::Fill`]'s payload.
@@ -1009,6 +1106,10 @@ struct FillCount {
   judged: bool,
   /// Whether the default's declaration refuses it, and so owns what its copy does not fit.
   owned: bool,
+  /// The field its value goes to, in [`Constants::fields`], where one is made.
+  out: Option<u32>,
+  /// The object literal that leaves it out.
+  literal: u32,
 }
 
 /// A set or a map literal whose elements or keys are searched: [`Counted::Held`]'s payload.
@@ -1018,10 +1119,9 @@ struct HeldCount {
   start: u32,
   /// Whether the literal is a set or a map.
   held: Held,
-  /// The literal's node.
-  node: u32,
-  /// The type its elements or keys are read against.
-  of: TyId,
+  /// What the answer is kept by: `None` for a constant's value read at another type, whose own
+  /// count is kept.
+  key: Option<SearchKey>,
 }
 
 /// What a frame of the count fills.
@@ -1029,6 +1129,19 @@ struct HeldCount {
 enum FrameKey {
   /// A default left out, against the type it takes.
   Default(CountKey),
+  /// The constant of this entry, against the type it declares.
+  Constant(u32),
+  /// A constant's value, read at another type than its own.
+  Value(ValueRead),
+}
+
+/// A constant's value to read at a type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ValueRead {
+  /// The value, in [`Constants::vals`].
+  val: u32,
+  /// The type of the place that reads it.
+  ty: TyId,
 }
 
 /// A default being counted: what it fills, where its own entries of the count's stack start, and
@@ -1046,6 +1159,14 @@ struct Frame {
   mismatch: Option<SuffixedMismatch>,
   poisoned: bool,
   owned: bool,
+  /// Its order among what is open; `u32::MAX` for one that has none.
+  opened: u32,
+  /// Where its slots of [`Coercion::held`] start.
+  held: u32,
+  /// The value its root is made in, where one is made.
+  out: Option<u32>,
+  /// What [`Coercion::met`] was when it was opened, which a constant's frame gives back.
+  met: bool,
 }
 
 /// What asking for a default left out does, an application's argument or an object literal's
@@ -1308,6 +1429,25 @@ struct OneOfCount {
   written: u32,
 }
 
+/// An input object's required fields being passed, for those that a literal or a value leaves out.
+#[derive(Clone, Copy)]
+struct LeftOut {
+  /// The next required field, in [`Coercion::required`], and the end of its run.
+  row: u32,
+  end: u32,
+  /// The fields given.
+  given: GivenRun,
+}
+
+/// The fields a literal or a value gives, in member order, from the next on.
+#[derive(Clone, Copy)]
+enum GivenRun {
+  /// What a literal sets, a run of [`Coercion::set_fields`].
+  Literal(PoolRange),
+  /// What a constant's value holds, a run of [`Constants::fields`].
+  Value(PoolRange),
+}
+
 /// A name that is both a constant's and an enum value's: [`Why::Collision`]'s payload.
 #[derive(Clone, Copy)]
 struct Collision {
@@ -1348,10 +1488,6 @@ struct Refused {
 }
 
 /// What a leaf reads as: what a row of it is given.
-#[allow(
-  dead_code,
-  reason = "a row is given a number's record alone; the rest is for who keeps the value"
-)]
 #[derive(Clone, Copy)]
 enum Scalar {
   Bool(bool),
@@ -1686,6 +1822,35 @@ enum Task {
   /// Give the input object `object` its entries: the open entries from `entries` on, each with
   /// its value, the rows made since `from` among the open values' rows, in the same order.
   CloseObject(CloseObjectTask),
+  /// Write a value of a constant: its row, and what it holds.
+  Value(WriteValue),
+}
+
+/// A value of a constant to write: [`Task::Value`]'s payload.
+#[derive(Clone, Copy)]
+struct WriteValue {
+  /// The value, in [`Constants::vals`].
+  val: u32,
+  /// The type of its row: the use's own, taken apart, for the rows at the use, and the value's for
+  /// the rest.
+  ty: Option<TyId>,
+  /// The node of the use.
+  node: u32,
+  /// For a row at the use, what the use is.
+  at_use: Option<AtUse>,
+}
+
+/// A constant's use, for the rows made at it: [`WriteValue::at_use`]'s payload.
+#[derive(Clone, Copy)]
+struct AtUse {
+  /// The constant.
+  constant: DefId,
+  /// How many levels of list the row still has over the constant's root.
+  levels: u32,
+  /// How the use's rows are made.
+  mode: Mode,
+  /// Where the use is written.
+  at: Location,
 }
 
 /// A node refused, and why: [`Task::Refuse`]'s payload.
@@ -1717,6 +1882,8 @@ struct Searched {
   tree: RawTree,
   /// The literal.
   at: Location,
+  /// What a search of it is kept by.
+  key: SearchKey,
 }
 
 /// An input object to give its entries: [`Task::CloseObject`]'s payload.
@@ -1971,7 +2138,7 @@ struct Coercion<'c, 'p, 'x> {
   cycles: BTreeSet<MemberId>,
   /// The identities of the elements or the keys of the sets and the maps a judged count is
   /// searching, by slot.
-  held: Vec<Option<Ident>>,
+  held: Vec<HeldSlot>,
   /// Each set or map literal a judged count searched for an element or a key held twice, by its
   /// node and the type its identities were read against: whether it holds each once.
   searched: BTreeMap<SearchKey, bool>,
@@ -2034,6 +2201,9 @@ struct Coercion<'c, 'p, 'x> {
   chain: Vec<TyId>,
   /// Evaluated constants and constant copy caches (`None` when the program declares no constant).
   constants: Option<Box<Constants>>,
+  /// How many times a `resource-limit` was asked for, said or said there before: what tells whether
+  /// a constant's own rows said the limit that stopped its value.
+  limits_said: u32,
   /// Evaluated constant expressions and caches (`None` when the program evaluates no expression).
   exprs: Option<Box<ExprState>>,
   /// True during the post-walk instantiation checks (`instantiations()` and `derived()`), when
@@ -3127,11 +3297,15 @@ impl<'p> Coercion<'_, 'p, '_> {
     if let Some(kept) = self.kept_count(key) {
       return kept;
     }
+    debug_assert!(
+      self.frames.is_empty(),
+      "a count is not entered from one being made, whose entries it would clear"
+    );
     self.counting.clear();
     self.frames.clear();
     self.held.clear();
     self.met = false;
-    self.open(key, judged, false);
+    self.open(key, judged, false, None);
     while let Some(base) = self.frames.last().map(|frame: &Frame| frame.base) {
       self.types.tick();
       let counted = if self.counting.len() > base {
@@ -3147,9 +3321,11 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// The count kept for `key`, when one is.
-  fn kept_count(&self, key: FrameKey) -> Option<Count> {
+  fn kept_count(&mut self, key: FrameKey) -> Option<Count> {
     match key {
       FrameKey::Default(key) => self.counts.get(&key).copied(),
+      FrameKey::Constant(entry) => self.constant_count(entry),
+      FrameKey::Value(read) => self.kept_read(read).map(|kept: KeptRead| kept.count),
     }
   }
 
@@ -3164,7 +3340,12 @@ impl<'p> Coercion<'_, 'p, '_> {
             self.mismatches.insert(key, mismatch);
           }
         }
+        if let Some(out) = frame.out {
+          self.keep_default(key, out);
+        }
       }
+      FrameKey::Constant(entry) => self.keep_constant(entry, count),
+      FrameKey::Value(read) => self.keep_read(read, count),
     }
   }
 
@@ -3175,62 +3356,97 @@ impl<'p> Coercion<'_, 'p, '_> {
     };
     match entry {
       Counted::Node(node) => self.count_node(node),
-      // A poisoned frame makes no copy, and a default its type is written against holds nothing
-      // it judges: the read is passed over.
-      Counted::Fill(FillCount { judged: false, .. }) if self.poisoned() => Ok(()),
-      Counted::Fill(fill) => {
-        let key = FrameKey::Default(CountKey {
-          tree: fill.tree,
-          ty: fill.ty,
-        });
-        match self.kept_count(key) {
-          Some(count) => self.take(fill, count),
-          None => {
-            self.counting.push(entry);
-            self.open(key, fill.judged, fill.owned);
-            Ok(())
-          }
-        }
-      }
-      Counted::Held(HeldCount {
-        start,
-        held,
-        node,
-        of,
-      }) => {
-        let once = self.held_once(start, held)?;
+      Counted::Fill(fill) => self.count_fill(fill),
+      Counted::Held(HeldCount { start, held, key }) => {
+        let Search { once, open } = self.held_once(start, held)?;
         // What a search finds depends on its literal and the type its identities are read against
-        // alone, and is kept by the two.
-        self.searched.insert(SearchKey { node, ty: of }, once);
-        if !once {
-          self.misfit();
+        // alone, and is kept by the two, unless a constant it read may yet change.
+        if let Some(key) = key
+          && !open
+        {
+          self.searched.insert(key, once);
         }
+        if !once {
+          self.held_unfit(held);
+        }
+        Ok(())
+      }
+      Counted::Close(close) => {
+        self.close_value(close);
+        Ok(())
+      }
+      Counted::Names(names) => {
+        self.count_names(names);
+        Ok(())
+      }
+      Counted::Part(part) => self.count_part(part),
+    }
+  }
+
+  /// Counts `fill`, a read of a default an object literal leaves out: takes the count kept for it,
+  /// or puts the read back and opens the default's frame.
+  fn count_fill(&mut self, fill: FillCount) -> Result<(), Count> {
+    let key = CountKey {
+      tree: fill.tree,
+      ty: fill.ty,
+    };
+    if self.evaluating() {
+      if self.cut_by_constant(fill, key) {
+        return Ok(());
+      }
+    } else if !fill.judged && self.poisoned() {
+      // A poisoned frame makes no copy, and a default its type is written against holds nothing it
+      // judges: the read is passed over. While constants are evaluated it is made all the same, so
+      // that what a constant is found to read does not turn on the order of the fields.
+      return Ok(());
+    }
+    match self.kept_count(FrameKey::Default(key)) {
+      Some(count) => self.take(fill, count),
+      None => {
+        self.counting.push(Counted::Fill(fill));
+        let read = self.fill_read(fill);
+        self.open(FrameKey::Default(key), fill.judged, fill.owned, read);
         Ok(())
       }
     }
   }
 
-  /// Closes the frame on top, which has nothing left to count: its count is kept, and handed to the
-  /// read that opened it, which was put back under it.
+  /// Closes the frame on top, which has nothing left to count: its count is kept, and a default's
+  /// handed to the read that opened it, which was put back under it, unless it was dropped as its
+  /// component closed: the read is then made again. A node that opened a constant's frame, or a
+  /// value's, was put back as well, and is counted again.
   fn close_frame(&mut self) -> Result<(), Count> {
     let Some(frame) = self.frames.pop() else {
       return Ok(());
     };
+    debug_assert_eq!(
+      self.held.len(),
+      frame.held as usize,
+      "a frame leaves no slot of a search behind"
+    );
     let done = if frame.poisoned {
       Count::Poisoned
     } else {
       Count::Rows(frame.rows)
     };
     self.keep(&frame, done);
-    if let Some(&Counted::Fill(fill)) = self.counting.last() {
-      self.counting.pop();
-      return self.take(fill, done);
+    let stands = self.close_order(&frame);
+    match frame.key {
+      FrameKey::Default(_) => {
+        if stands && let Some(&Counted::Fill(fill)) = self.counting.last() {
+          self.counting.pop();
+          return self.take(fill, done);
+        }
+      }
+      FrameKey::Constant(_) => self.met = frame.met,
+      FrameKey::Value(_) => {}
     }
     Ok(())
   }
 
-  /// Gives the default counted on top what `fill`, a read of another one, reads: `count`, the count
-  /// kept for it.
+  /// Gives what is counted on top what `fill`, a read of a default, reads: `count`, the count kept
+  /// for it, and its value where one is made. A default that would need a copy of itself leaves its
+  /// field absent.
   fn take(&mut self, fill: FillCount, count: Count) -> Result<(), Count> {
     let key = CountKey {
       tree: fill.tree,
@@ -3239,6 +3455,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     match count {
       Count::Rows(rows) => {
         self.take_fit(fill, key);
+        self.take_value(fill, key);
         self.add_rows(rows)
       }
       // The read is cut: the copy would hold a copy of itself. The count's first meeting reports
@@ -3270,15 +3487,36 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// Opens a frame for what `key` names, judged when `judged`, its declaration refusing it when
-  /// `owned`: it is being counted from now on, and its tree's root is the next node counted.
-  fn open(&mut self, key: FrameKey, judged: bool, owned: bool) {
-    let CountKey { tree, ty } = match key {
+  /// `owned`, `read` being the read of it that opens it, where a cycle may be labelled by it: it is
+  /// being counted from now on, and its root is the next entry counted. While constants are
+  /// evaluated, and for a constant's value at any time, its value is made too.
+  fn open(&mut self, key: FrameKey, judged: bool, owned: bool, read: Option<ReadAt>) {
+    let met = self.met;
+    let opened = self.open_order(key, read);
+    let base = self.counting.len();
+    let held = dense(self.held.len());
+    let (out, tree, ty) = match key {
       FrameKey::Default(key) => {
         self.counts.insert(key, Count::Counting);
-        key
+        // Each default a constant's own literal leaves out is a count of its own, and reports the
+        // cycle it meets.
+        if self.in_constant() {
+          self.met = false;
+        }
+        let out = self.evaluating().then(|| self.reserve());
+        (out, Some(key.tree), key.ty)
+      }
+      FrameKey::Constant(entry) => {
+        let out = self.reserve();
+        let (tree, ty) = self.open_constant(entry, opened, out);
+        (Some(out), tree, ty)
+      }
+      FrameKey::Value(read) => {
+        let out = self.reserve();
+        self.open_read(read, out);
+        (Some(out), None, None)
       }
     };
-    let base = self.counting.len();
     self.frames.push(Frame {
       key,
       base,
@@ -3288,34 +3526,46 @@ impl<'p> Coercion<'_, 'p, '_> {
       mismatch: None,
       poisoned: false,
       owned,
+      opened,
+      held,
+      out,
+      met,
     });
-    if let Some(root) = self
-      .raw
-      .trees
-      .get(tree as usize)
+    if let FrameKey::Value(ValueRead { val, ty }) = key
+      && let Some(out) = out
+    {
+      self.counting.push(Counted::Part(PartCount {
+        val,
+        ty,
+        slot: None,
+        out,
+        paid: false,
+      }));
+    } else if let Some(root) = tree
+      .and_then(|tree: u32| self.raw.trees.get(tree as usize))
       .map(|tree: &RawTree| tree.root)
     {
       self.counting.push(Counted::Node(NodeCount {
-        node: root,
-        ty,
-        slot: None,
-        paid: false,
-        forbid: Forbid::Nothing,
+        out,
+        ..NodeCount::of(root, ty)
       }));
     }
   }
 
-  /// Ends the count: `stop` is what is kept for every default being counted.
+  /// Ends what `stop` stopped: outside the evaluation of constants, every frame, and the count with
+  /// them; inside it, the frames down to the nearest constant's, that one included, the frame under
+  /// it going on. Each keeps `stop` as its count, and what it had still to count is let go.
   fn verdict(&mut self, stop: Count) {
     while let Some(frame) = self.frames.pop() {
-      match frame.key {
-        FrameKey::Default(key) => {
-          self.counts.insert(key, stop);
-        }
+      self.keep(&frame, stop);
+      self.close_order(&frame);
+      self.counting.truncate(frame.base);
+      self.held.truncate(frame.held as usize);
+      if matches!(frame.key, FrameKey::Constant(_)) {
+        self.met = frame.met;
+        return;
       }
     }
-    self.counting.clear();
-    self.held.clear();
   }
 
   /// The copy of the default counted on top does not fit, when it is judged: one that is not
@@ -3354,7 +3604,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Some(frame) = self.frames.last_mut() else {
       return;
     };
-    if !frame.judged {
+    if !frame.judged || !matches!(frame.key, FrameKey::Default(_)) {
       return;
     }
     frame.fits = false;
@@ -3367,7 +3617,9 @@ impl<'p> Coercion<'_, 'p, '_> {
         frame.mismatch = Some(mismatch);
       }
     }
-    let FrameKey::Default(parent) = frame.key;
+    let FrameKey::Default(parent) = frame.key else {
+      return;
+    };
     self.beneath.entry(parent).or_default().push(child);
   }
 
@@ -3411,14 +3663,19 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// The copy of the default counted on top would hold a copy of itself: it is poisoned, and is
   /// never made. One that is not judged has nothing to judge, and what it has still to count is
-  /// let go; one that is judged goes on judging what it reaches.
+  /// let go; one that is judged goes on judging what it reaches, and so does any while constants
+  /// are evaluated, where what it reads is a need of a constant's.
   fn poison(&mut self) {
     let Some(frame) = self.frames.last_mut() else {
       return;
     };
+    // A constant's value holds no copy of itself: the field that would is absent from it.
+    if !matches!(frame.key, FrameKey::Default(_)) {
+      return;
+    }
     frame.poisoned = true;
-    if !frame.judged {
-      let base = frame.base;
+    let Frame { judged, base, .. } = *frame;
+    if !judged && !self.evaluating() {
       self.counting.truncate(base);
     }
   }
@@ -3441,7 +3698,9 @@ impl<'p> Coercion<'_, 'p, '_> {
     let mut judged = false;
     for frame in self.frames.get(start..).unwrap_or(&[]) {
       judged |= frame.judged;
-      let FrameKey::Default(CountKey { tree, .. }) = frame.key;
+      let FrameKey::Default(CountKey { tree, .. }) = frame.key else {
+        continue;
+      };
       if let Some(&(field, def)) = self.cycled.get(&tree)
         && least.is_none_or(|(first, _): (MemberId, DefId)| field < first)
       {
@@ -3489,26 +3748,49 @@ impl<'p> Coercion<'_, 'p, '_> {
       .is_some_and(|frame: &Frame| frame.poisoned)
   }
 
-  /// Whether the default counted on top is judged.
+  /// Whether what does not fit is noted of what is counted on top: a judged default's, a constant's
+  /// and a value's.
   fn judged(&self) -> bool {
     self.frames.last().is_some_and(|frame: &Frame| frame.judged)
   }
 
-  /// The tree of the default counted on top.
+  /// Whether each node of what is counted on top is a step: a judged default's alone. A constant's
+  /// written nodes are its own literals, whose bytes paid.
+  fn pays(&self) -> bool {
+    self
+      .frames
+      .last()
+      .is_some_and(|frame: &Frame| frame.judged && matches!(frame.key, FrameKey::Default(_)))
+  }
+
+  /// Whether a constant is counted on top.
+  fn in_constant(&self) -> bool {
+    self
+      .frames
+      .last()
+      .is_some_and(|frame: &Frame| matches!(frame.key, FrameKey::Constant(_)))
+  }
+
+  /// The tree of the default, or the constant, counted on top.
   fn counted_tree(&self) -> Option<RawTree> {
-    let FrameKey::Default(CountKey { tree, .. }) = self.frames.last()?.key;
+    let tree = match self.frames.last()?.key {
+      FrameKey::Default(CountKey { tree, .. }) => tree,
+      FrameKey::Constant(entry) => self.constant_entry(entry)?.tree,
+      FrameKey::Value(_) => return None,
+    };
     self.raw.trees.get(tree as usize).copied()
   }
 
   /// Adds `rows` to the default being counted on top: a sum past `u32::MAX`, or, when what is read
   /// is paid for, past `Limits::max_value_steps`, is past the budget. A poisoned one adds nothing:
-  /// it makes no copy.
+  /// it makes no copy. Nor does a constant, whose own rows its literals pay for, or a value, whose
+  /// rows are summed with it.
   fn add_rows(&mut self, rows: u32) -> Result<(), Count> {
     let max = self.values.max();
     let Some(frame) = self.frames.last_mut() else {
       return Ok(());
     };
-    if frame.poisoned {
+    if frame.poisoned || !matches!(frame.key, FrameKey::Default(_)) {
       return Ok(());
     }
     match frame.rows.checked_add(rows) {
@@ -3520,16 +3802,18 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Counts the node `count` says into the default being counted on top, as [`count`](Self::count)
-  /// says, or fails with the count's verdict; in a judged count, an element or a key of a set or a
-  /// map being searched whose identity goes in its slot.
+  /// Counts the node `count` says into what is counted on top, as [`count`](Self::count) says, or
+  /// fails with the count's verdict; in a judged count, an element or a key of a set or a map being
+  /// searched whose identity goes in its slot; and makes its value in its `out`, where it has one.
   fn count_node(&mut self, count: NodeCount) -> Result<(), Count> {
     let NodeCount {
       node,
       ty,
-      slot,
+      slot: _,
       paid,
       forbid,
+      out,
+      names,
     } = count;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return Ok(());
@@ -3537,39 +3821,79 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Some(tree) = self.counted_tree() else {
       return Ok(());
     };
-    let judged = self.judged();
     // Under a type its default is not written against, a node is a step, paid before it is
     // scheduled, and so before it is counted: its source paid for it under that type alone. A
     // frame's root, and a lone value counted again under its lists, are paid here, as they are
     // counted; a child where its parent schedules it, so that no work is queued that a verdict
-    // could discard unpaid.
-    if judged && !paid && !self.charge(1) {
+    // could discard unpaid. A constant is a step, and its root alone comes here unpaid.
+    if !paid && (self.pays() || self.in_constant()) && !self.charge(1) {
       return Err(Count::Past);
     }
-    let class = self.classify(At {
+    let here = Location::new(tree.source, raw.span);
+    let at = At {
       node,
       tree,
       ty,
       forbid,
-    });
+    };
+    let evaluating = self.evaluating();
+    // Whether a path is `null` decides whether it may stand here, whatever its type.
+    if evaluating
+      && let Some(constant) = self.asked_for_null(at)
+      && self.opened_first(count, constant, here)
+    {
+      return Ok(());
+    }
+    let class = self.classify(at);
     // A constant's use is counted by its value; every other node is one row, and what it holds.
     if let Class::Constant(constant) = class {
-      return self.count_constant_use(constant, ty, slot);
+      return self.count_constant_use(count, constant, here);
+    }
+    // The constants under a node the evaluator reads in one go are read before it, once.
+    if evaluating && names == Names::Unread && self.reads_names(node, class) {
+      if self.pays() && !self.charge(raw.after.saturating_sub(node).saturating_sub(1)) {
+        return Err(Count::Past);
+      }
+      self.counting.push(Counted::Node(NodeCount {
+        paid: true,
+        names: Names::Final,
+        ..count
+      }));
+      self.counting.push(Counted::Names(NamesCount {
+        next: node.saturating_add(1),
+        after: raw.after,
+      }));
+      return Ok(());
     }
     // Said before the row is added: under a type that names a parameter the count alone says it.
     if let Class::Ambiguous(AmbiguousUse { row, constant }) = class {
       self.report_ambiguous_constant_once(row, constant);
     }
     self.add_rows(1)?;
+    self.put(out, here, ty, None, ConstValKind::Unresolved);
     match class {
-      // A value lowering refused is one row of its copy, and fits whatever the type. The last two
-      // are answered above.
-      Class::NoValue | Class::Null | Class::Refused | Class::Constant(_) | Class::Ambiguous(_) => {}
+      // A value lowering refused is one row of its copy, and fits whatever the type. A constant's
+      // use is answered above.
+      Class::Refused | Class::Constant(_) | Class::Ambiguous(_) => {}
+      Class::NoValue => {
+        if out.is_some()
+          && let Some(row) = self.literal_row(node, tree)
+        {
+          self.put(
+            out,
+            here,
+            ty,
+            None,
+            ConstValKind::Scalar(Scalar::Literal(row)),
+          );
+        }
+      }
+      Class::Null => self.put(out, here, ty, None, ConstValKind::Null),
       Class::NotNull | Class::Unfit(_) => self.misfit(),
-      Class::Expr(base) => self.count_expr(node, ty, base, slot)?,
+      Class::Expr(base) => self.count_expr(count, base, here)?,
       Class::Leaf(base) => {
-        if judged {
-          self.judge_leaf(node, ty, base, slot)?;
+        if self.judged() || out.is_some() {
+          self.judge_leaf(count, base, here)?;
         }
       }
       Class::List(element) => {
@@ -3577,23 +3901,16 @@ impl<'p> Coercion<'_, 'p, '_> {
           key: element,
           value: element,
         };
-        self.count_items(node, raw, types, None)?;
+        self.count_items(count, raw, types, Held::List)?;
       }
       Class::Set(element) => {
-        let searched = judged.then_some((Held::Set, element));
         let types = MapTypes {
           key: element,
           value: element,
         };
-        self.count_items(node, raw, types, searched)?;
+        self.count_items(count, raw, types, Held::Set)?;
       }
-      Class::Map(types) => {
-        // A last key with no value is dropped, as the copy drops it: looked at, it is paid for.
-        let searched = judged.then_some((Held::Map, types.key));
-        if self.count_items(node, raw, types, searched)? % 2 == 1 {
-          let _ = self.counting.pop();
-        }
-      }
+      Class::Map(types) => self.count_items(count, raw, types, Held::Map)?,
       Class::Lone(element) => {
         let ListLevels {
           depth: levels,
@@ -3605,96 +3922,185 @@ impl<'p> Coercion<'_, 'p, '_> {
           // the value is one row more, and nothing is under it.
           self.add_rows(1)?;
         } else {
-          // Counted next, before anything else is scheduled: it pays its step as it is counted.
+          let inner = match (out, ty) {
+            (Some(out), Some(ty)) => {
+              Some(self.make_levels(out, here, ty, levels.saturating_add(1))?)
+            }
+            _ => None,
+          };
+          // Counted next, before anything else is scheduled: a judged default's pays its step as
+          // it is counted.
           self.counting.push(Counted::Node(NodeCount {
-            node,
-            ty: Some(under),
-            slot: None,
-            paid: false,
-            forbid: Forbid::Nothing,
+            paid: !self.pays(),
+            out: inner,
+            ..NodeCount::of(node, Some(under))
           }));
         }
       }
       Class::Object(ObjectClass { def, first }) => {
-        // Each field the literal writes is a step the first time it is read against `def`.
-        let fields = self.fields_of(node, def, first).ok_or(Count::Past)?;
-        // Each field the literal sets is a node this count schedules below: in a judged count its
-        // step is paid here, all of them at once and before any is looked at, so that neither the
-        // search for the required fields nor a field whose type cannot be built leaves work done
-        // that no step paid for.
-        if judged && !self.charge(fields.len) {
-          return Err(Count::Past);
-        }
-        // Each field's type is read under the object's type arguments, as the copy reads it.
-        let env = ty.map(|ty: TyId| (ty, def));
-        if judged && !self.object_fits(def, fields, env)? {
-          self.misfit();
-        }
-        let alone = self.one_of.binary_search(&def).is_ok() && fields.written == 1;
-        let mut merge = self.merge(def, fields);
-        while let Some(next) = self.next(&mut merge) {
-          match next {
-            Next::Set(set) => {
-              let expected = self.under(set.field, env).map_err(unbuilt_count)?;
-              self.counting.push(Counted::Node(NodeCount {
-                node: set.node,
-                ty: expected.ty,
-                slot: None,
-                paid: true,
-                forbid: Forbid::Field(GivenField {
-                  def,
-                  field: set.field,
-                  non_null: expected.non_null,
-                  alone,
-                }),
-              }));
-            }
-            Next::Default(DefaultedField { field, tree }) => {
-              // Each default left out is a step, paid before anything is pushed or added for it:
-              // no charge covers work done before it, and a count's walk is bounded by its steps
-              // however many defaults it passes.
-              if !self.charge(1) {
-                return Err(Count::Past);
-              }
-              if self.refused_tree(tree) {
-                // A default lowering refused is one row of the copy, which fits whatever the type:
-                // counted here, with no read and no type rebuilt for it, as the copy makes it
-                // under no type arguments.
-                self.add_rows(1)?;
-              } else {
-                let expected = self.under(field, env).map_err(unbuilt_count)?;
-                self.counting.push(Counted::Fill(FillCount {
-                  tree,
-                  ty: expected.ty,
-                  judged: expected.rebuilt,
-                  owned: self.owned(field, tree),
-                }));
-              }
-            }
-          }
-        }
+        self.count_object(count, def, first, tree)?;
       }
     }
     Ok(())
   }
 
+  /// Counts what the node of `count`, an object literal of `tree` against the input object `def`,
+  /// holds, its fields' rows of the trees starting at `first`: the fields it sets, and a read of
+  /// each default it leaves out.
+  fn count_object(
+    &mut self,
+    count: NodeCount,
+    def: DefId,
+    first: u32,
+    tree: RawTree,
+  ) -> Result<(), Count> {
+    let NodeCount { node, ty, out, .. } = count;
+    let constant = self.in_constant();
+    // Each field the literal writes is a step the first time it is read against `def`, but where a
+    // constant writes it.
+    let fields = if constant {
+      self.fields_unpaid(node, def, first)
+    } else {
+      self.fields_of(node, def, first)
+    }
+    .ok_or(Count::Past)?;
+    // Each field the literal sets is a node this count schedules below: in a judged count its
+    // step is paid here, all of them at once and before any is looked at, so that neither the
+    // search for the required fields nor a field whose type cannot be built leaves work done
+    // that no step paid for.
+    if self.pays() && !self.charge(fields.len) {
+      return Err(Count::Past);
+    }
+    // Each field's type is read under the object's type arguments, as the copy reads it.
+    let env = ty.map(|ty: TyId| (ty, def));
+    let one_of = self.one_of.binary_search(&def).is_ok();
+    let mut refused = false;
+    if constant {
+      refused = fields.written > fields.len || (one_of && fields.written != 1);
+      // Each it leaves out is a step here too, as where the constant's own rows are made.
+      let mut left = self.left_out_of(def, fields);
+      while self
+        .next_left_out(&mut left, env)
+        .map_err(unbuilt_count)?
+        .is_some()
+      {
+        refused = true;
+      }
+    } else if self.judged() && !self.object_fits(def, fields, env)? {
+      self.misfit();
+    }
+    let alone = one_of && fields.written == 1;
+    let close = self.open_value(out, refused);
+    let row = self.field_count();
+    let mut merge = self.merge(def, fields);
+    while let Some(next) = self.next(&mut merge) {
+      match next {
+        Next::Set(set) => {
+          let expected = self.under(set.field, env).map_err(unbuilt_count)?;
+          let value = out.map(|_: u32| self.reserve());
+          if out.is_some() {
+            self.push_field(ConstField {
+              field: set.field,
+              name: Some(Location::new(tree.source, set.name)),
+              val: value,
+            });
+          }
+          self.counting.push(Counted::Node(NodeCount {
+            paid: true,
+            forbid: Forbid::Field(GivenField {
+              def,
+              field: set.field,
+              non_null: expected.non_null,
+              alone,
+            }),
+            out: value,
+            ..NodeCount::of(set.node, expected.ty)
+          }));
+        }
+        Next::Default(DefaultedField { field, tree }) => {
+          // Each default left out is a step, paid before anything is pushed or added for it:
+          // no charge covers work done before it, and a count's walk is bounded by its steps
+          // however many defaults it passes.
+          if !self.charge(1) {
+            return Err(Count::Past);
+          }
+          let absent = ConstField {
+            field,
+            name: None,
+            val: None,
+          };
+          if self.refused_tree(tree) {
+            // A default lowering refused is one row of the copy, which fits whatever the type:
+            // counted here, with no read and no type rebuilt for it, as the copy makes it
+            // under no type arguments.
+            self.add_rows(1)?;
+            if out.is_some() {
+              let value = self.reserve();
+              let written = self.written_expected(field).ty;
+              let at = self.root_location(tree);
+              self.put(Some(value), at, written, None, ConstValKind::Unresolved);
+              self.push_field(ConstField {
+                val: Some(value),
+                ..absent
+              });
+            }
+          } else {
+            let expected = self.under(field, env).map_err(unbuilt_count)?;
+            let place = out.map(|_: u32| self.push_field(absent));
+            self.counting.push(Counted::Fill(FillCount {
+              tree,
+              ty: expected.ty,
+              judged: expected.rebuilt,
+              owned: self.owned(field, tree),
+              out: place,
+              literal: node,
+            }));
+          }
+        }
+      }
+    }
+    let fields = PoolRange {
+      start: row,
+      end: self.field_count(),
+    };
+    self.give_children(close, ConstValKind::Object { def, fields });
+    Ok(())
+  }
+
+  /// Where the root of the tree `tree` is written.
+  fn root_location(&self, tree: u32) -> Location {
+    self
+      .raw
+      .trees
+      .get(tree as usize)
+      .and_then(|tree: &RawTree| {
+        let root = self.raw.nodes.get(tree.root as usize)?;
+        Some(Location::new(tree.source, root.span))
+      })
+      .unwrap_or_else(|| Location::entire(0))
+  }
+
   /// Judges `node`, a leaf of the default counted on top, against `base`, as the written mode reads
   /// it and writing no row: one it refuses does not fit, but for a node lowering reported, as
   /// [`reported_by_lowering`](Self::reported_by_lowering) says. A conversion the budget cannot pay
-  /// for is past it. Its identity, an element's or a key's, goes in `slot`.
-  fn judge_leaf(
-    &mut self,
-    node: u32,
-    ty: Option<TyId>,
-    base: Base,
-    slot: Option<u32>,
-  ) -> Result<(), Count> {
+  /// for is past it. Its identity, an element's or a key's, goes in its slot, and its value, `here`
+  /// being where it is written, in its `out`. What was read under a constant still open is not kept.
+  fn judge_leaf(&mut self, count: NodeCount, base: Base, here: Location) -> Result<(), Count> {
+    let NodeCount {
+      node,
+      ty,
+      out,
+      names,
+      ..
+    } = count;
     let Some(tree) = self.counted_tree() else {
       return Ok(());
     };
     // A `bytes` list is a leaf that holds nodes: in a count that is the first to read it, each is a
     // step, as every other node is.
-    if matches!(base, Base::Bytes)
+    if names == Names::Unread
+      && self.pays()
+      && matches!(base, Base::Bytes)
       && let Some(raw) = self.raw.nodes.get(node as usize).copied()
       && matches!(raw.kind, RawKind::List)
       && !self.byte_strings.contains_key(&node)
@@ -3702,12 +4108,36 @@ impl<'p> Coercion<'_, 'p, '_> {
     {
       return Err(Count::Past);
     }
-    match self.leaf(node, tree, base, Keep::Nothing) {
-      Ok(Read { ident, .. }) => {
-        if let Some(slot) = slot
-          && let Some(held) = self.held.get_mut(slot as usize)
-        {
-          *held = ident;
+    let keep = if out.is_some() {
+      Keep::Rows
+    } else {
+      Keep::Nothing
+    };
+    let open = names == Names::Open;
+    let read = self.leaf(node, tree, base, keep);
+    if open {
+      self.byte_strings.remove(&node);
+    }
+    self.hold(
+      count.slot,
+      HeldSlot {
+        ident: None,
+        given: false,
+        open,
+      },
+    );
+    match read {
+      Ok(Read { scalar, ident }) => {
+        self.hold(
+          count.slot,
+          HeldSlot {
+            ident,
+            given: false,
+            open,
+          },
+        );
+        if let Some(scalar) = scalar {
+          self.put(out, here, ty, ident, ConstValKind::Scalar(scalar));
         }
       }
       Err(Refused {
@@ -3774,41 +4204,98 @@ impl<'p> Coercion<'_, 'p, '_> {
     if self.one_of.binary_search(&def).is_ok() && fields.written != 1 {
       return Ok(false);
     }
-    let Some(input) = self.input(def) else {
-      return Ok(true);
-    };
-    let PoolRange { start, end } = input.required;
-    let set_end = fields.start.saturating_add(fields.len);
-    let mut set = fields.start;
-    for row in start..end {
+    let mut left = self.left_out_of(def, fields);
+    let missing = self.next_left_out(&mut left, env).map_err(unbuilt_count)?;
+    Ok(missing.is_none())
+  }
+
+  /// The required fields of the input object `def`, to pass for those `fields`, what a literal
+  /// sets, leaves out.
+  fn left_out_of(&self, def: DefId, fields: Fields) -> LeftOut {
+    self.left_out_by(
+      def,
+      GivenRun::Literal(PoolRange {
+        start: fields.start,
+        end: fields.start.saturating_add(fields.len),
+      }),
+    )
+  }
+
+  /// The required fields of the input object `def`, to pass for those `given` leaves out.
+  fn left_out_by(&self, def: DefId, given: GivenRun) -> LeftOut {
+    let PoolRange { start, end } = self
+      .input(def)
+      .map_or(PoolRange { start: 0, end: 0 }, |input: Input| {
+        input.required
+      });
+    LeftOut {
+      row: start,
+      end,
+      given,
+    }
+  }
+
+  /// The next required field that `walk`'s literal or value leaves out: each passed is a step
+  /// first, one that may be required then read under `env`, the type arguments, and passed when its
+  /// type there is nullable. `Err` when a step cannot be paid, or the type cannot be built.
+  fn next_left_out(
+    &mut self,
+    walk: &mut LeftOut,
+    env: Option<(TyId, DefId)>,
+  ) -> Result<Option<MemberId>, Stop> {
+    while walk.row < walk.end {
       self.types.tick();
       let Some(&RequiredFlag {
         field,
-        may_be_required: maybe,
-      }) = self.required.get(row as usize)
+        may_be_required,
+      }) = self.required.get(walk.row as usize)
       else {
         break;
       };
-      while set < set_end
-        && self
-          .set_field_at(set)
-          .is_some_and(|kept: MemberId| kept < field)
+      walk.row = walk.row.saturating_add(1);
+      // The fields given are in member order too: those before this one are passed.
+      while self
+        .next_given(walk.given)
+        .is_some_and(|given: MemberId| given < field)
       {
         self.types.tick();
-        set = set.saturating_add(1);
+        walk.given = match walk.given {
+          GivenRun::Literal(PoolRange { start, end }) => GivenRun::Literal(PoolRange {
+            start: start.saturating_add(1),
+            end,
+          }),
+          GivenRun::Value(PoolRange { start, end }) => GivenRun::Value(PoolRange {
+            start: start.saturating_add(1),
+            end,
+          }),
+        };
       }
-      if set < set_end && self.set_field_at(set) == Some(field) {
+      if self.next_given(walk.given) == Some(field) {
         continue;
       }
       if !self.charge(1) {
-        return Err(Count::Past);
+        return Err(Stop::Steps);
       }
-      if maybe && !self.under(field, env).map_err(unbuilt_count)?.non_null {
+      if may_be_required && !self.under(field, env)?.non_null {
         continue;
       }
-      return Ok(false);
+      return Ok(Some(field));
     }
-    Ok(true)
+    Ok(None)
+  }
+
+  /// The next field `given` gives, `None` past its end.
+  fn next_given(&self, given: GivenRun) -> Option<MemberId> {
+    match given {
+      GivenRun::Literal(PoolRange { start, end }) if start < end => self
+        .set_fields
+        .get(start as usize)
+        .map(|set: &SetField| set.field),
+      GivenRun::Value(PoolRange { start, end }) if start < end => {
+        self.const_field(start).map(|held: ConstField| held.field)
+      }
+      GivenRun::Literal(_) | GivenRun::Value(_) => None,
+    }
   }
 
   /// Whether the elements of a set, or the keys of a map, as `held` says, whose identities are the
@@ -3823,81 +4310,95 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// sorts: a bounded multiple of the bytes rendered. A literal is searched once against each type
   /// its identities are read against, its verdict kept by the two, so no comparison is made again
   /// without its renderings.
-  fn held_once(&mut self, start: u32, held: Held) -> Result<bool, Count> {
+  ///
+  /// In a constant's frame the literal is its own, whose bytes paid for what they write: what a
+  /// constant's use gives alone is charged, once for each distinct identity, as
+  /// [`held_twice`](Self::held_twice) charges it.
+  fn held_once(&mut self, start: u32, held: Held) -> Result<Search, Count> {
     let step = match held {
       Held::Map => 2,
       Held::List | Held::Set => 1,
     };
+    let own = self.in_constant();
     let mut idents: Vec<Ident> = Vec::new();
+    let mut given: Vec<Ident> = Vec::new();
+    let mut open = false;
     let mut at = start as usize;
-    while let Some(&ident) = self.held.get(at) {
+    while let Some(&slot) = self.held.get(at) {
       self.types.tick();
       at = at.saturating_add(step);
-      let Some(ident) = ident else {
+      open |= slot.open;
+      let Some(ident) = slot.ident else {
         continue;
       };
-      if !self.charge(dense(self.rendered_len(ident).div_ceil(RENDERED))) {
+      if !own && !self.charge(self.rendering(ident)) {
         self.held.truncate(start as usize);
         return Err(Count::Past);
       }
+      if own && slot.given {
+        given.push(ident);
+      }
       idents.push(ident);
     }
-    let result = self.idents_have_duplicate_inner(&mut idents, false);
     self.held.truncate(start as usize);
-    match result {
-      Ok(twice) => Ok(!twice),
-      Err(Stop::Steps) => Err(Count::Past),
-      Err(Stop::Built(limit)) => Err(Count::Unbuilt(limit)),
+    if idents.len() < 2 {
+      return Ok(Search { once: true, open });
     }
-  }
-
-  /// Checks whether `idents` (sampled every `step` entries) contains a duplicate identity without
-  /// copying large `Text`/`Bytes`/`Int` payloads into `key_bytes`, charging step budgets when
-  /// `charged` is true.
-  pub(super) fn check_idents_duplicate(
-    &mut self,
-    idents: &[Option<Ident>],
-    step: usize,
-    charged: bool,
-  ) -> Result<bool, Stop> {
-    let mut present: Vec<Ident> = Vec::new();
-    let mut at = 0usize;
-    while let Some(&ident) = idents.get(at) {
-      at = at.saturating_add(step);
-      if let Some(ident) = ident {
-        present.push(ident);
+    given.sort_unstable();
+    given.dedup();
+    for ident in given {
+      if !self.charge(self.rendering(ident)) {
+        return Err(Count::Past);
       }
     }
-    self.idents_have_duplicate_inner(&mut present, charged)
+    let once = !self.idents_have_duplicate(&mut idents);
+    Ok(Search { once, open })
   }
 
-  /// Core duplicate-existence check over a list of `Ident`s: first deduplicates identical `Ident`
-  /// handles in `O(n log n)` integer operations (zero byte copies), then compares distinct payloads
-  /// via zero-copy [`KeySlice`]s while charging rendered byte lengths when `charged`.
-  fn idents_have_duplicate_inner(
-    &mut self,
-    idents: &mut [Ident],
-    charged: bool,
-  ) -> Result<bool, Stop> {
+  /// Puts `held` in the slot `slot` of the elements or keys being searched, when there is one.
+  fn hold(&mut self, slot: Option<u32>, held: HeldSlot) {
+    if let Some(slot) = slot
+      && let Some(place) = self.held.get_mut(slot as usize)
+    {
+      *place = held;
+    }
+  }
+
+  /// What is counted on top holds a set or a map, as `held` says, with an element or a key held
+  /// twice: it does not fit, and in a constant or in a value read at another type the set, or the
+  /// map, is one unresolved value.
+  fn held_unfit(&mut self, held: Held) {
+    self.misfit();
+    match self.frames.last().map(|frame: &Frame| frame.key) {
+      Some(FrameKey::Default(_)) | None => return,
+      Some(FrameKey::Constant(_)) => {}
+      Some(FrameKey::Value(ValueRead { ty, .. })) => {
+        self.unfit_read(ConstMismatch::DuplicateHeld { held }, ty);
+      }
+    }
+    if let Some(Counted::Close(close)) = self.counting.last_mut() {
+      close.refused = true;
+    }
+  }
+
+  /// The steps rendering `ident` is: one for each `RENDERED` bytes, or part of them.
+  fn rendering(&self, ident: Ident) -> u32 {
+    dense(self.rendered_len(ident).div_ceil(RENDERED))
+  }
+
+  /// Whether `idents` holds a value twice: first by identical handles, which reads no byte, then by
+  /// the payloads of distinct ones, through zero-copy [`KeySlice`]s. Whoever asks has paid.
+  fn idents_have_duplicate(&mut self, idents: &mut [Ident]) -> bool {
     if idents.len() < 2 {
-      return Ok(false);
+      return false;
     }
     idents.sort_unstable();
     if idents.windows(2).any(|w| w[0] == w[1]) {
-      if charged && !self.charge(1) {
-        return Err(Stop::Steps);
-      }
-      return Ok(true);
+      return true;
     }
     self.key_bytes.clear();
     self.keyed.clear();
     for &ident in idents.iter() {
-      if charged {
-        let steps = dense(self.rendered_len(ident).div_ceil(RENDERED)).max(1);
-        if !self.charge(steps) {
-          return Err(Stop::Steps);
-        }
-      }
       let key = self.render_key_ref(ident);
       self.keyed.push(Keyed { key });
     }
@@ -3909,15 +4410,14 @@ impl<'p> Coercion<'_, 'p, '_> {
       Duplicates::over(keyed.len(), |position: usize| {
         key_slice_at(key_bytes, keyed, builder, magnitudes, position)
       });
-    let twice = (0..keyed.len()).any(|position: usize| {
+    (0..keyed.len()).any(|position: usize| {
       duplicates
         .first(
           position,
           key_slice_at(key_bytes, keyed, builder, magnitudes, position),
         )
         .is_some()
-    });
-    Ok(twice)
+    })
   }
 
   /// How many bytes [`render`](Self::render) appends for `ident`, read before it renders them.
@@ -3961,34 +4461,39 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Pushes each child of `node`, whose node is `raw`, to be counted: those at even places against
-  /// `types.key`, and those at odd places against `types.value`; for a list or a set, both are the
-  /// element's. When `searched` says the node is a set
-  /// or a map a judged count searches, and the type its identities are read against, each child
-  /// has a slot for its identity, under the entry that searches them; unless a search of the node
-  /// against that type was made already, whose verdict is read instead. In a judged count each child
-  /// is a step, charged before it is looked at, and pushed paid: a budget that cannot pay is past
-  /// it, and nothing more is pushed. Answers how many it pushed.
+  /// Pushes each child of the node of `count`, a list, a set or a map as `held` says, whose node is
+  /// `raw`, to be counted: those at even places against `types.key`, and those at odd places against
+  /// `types.value`, a last key with no value dropped; for a list or a set, both are the element's.
+  /// In a judged count each child of a set or a map has a slot for its identity, under the entry
+  /// that searches them; unless a search of the node against that type was made already, whose
+  /// verdict is read instead. Where each node is a step, each child's is charged before it is looked
+  /// at, and it is pushed paid: a budget that cannot pay is past it, and nothing more is pushed.
+  /// Where a value is made of the node, one is reserved for each child, all together.
   fn count_items(
     &mut self,
-    node: u32,
+    count: NodeCount,
     raw: RawNode,
     types: MapTypes,
-    searched: Option<(Held, TyId)>,
-  ) -> Result<u32, Count> {
-    let judged = self.judged();
+    held: Held,
+  ) -> Result<(), Count> {
+    let NodeCount { node, out, .. } = count;
+    let pays = self.pays();
+    let close = self.open_value(out, false);
+    let first = self.value_count();
     let mut slots = false;
-    if let Some((held, of)) = searched {
-      match self.searched.get(&SearchKey { node, ty: of }).copied() {
+    if self.judged() && !matches!(held, Held::List) {
+      let key = SearchKey {
+        node,
+        ty: types.key,
+      };
+      match self.searched.get(&key).copied() {
         Some(true) => {}
-        Some(false) => self.misfit(),
+        Some(false) => self.held_unfit(held),
         None => {
-          let start = dense(self.held.len());
           self.counting.push(Counted::Held(HeldCount {
-            start,
+            start: dense(self.held.len()),
             held,
-            node,
-            of,
+            key: Some(key),
           }));
           slots = true;
         }
@@ -3998,7 +4503,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let mut child = node.saturating_add(1);
     while child < raw.after {
       self.types.tick();
-      if judged && !self.charge(1) {
+      if pays && !self.charge(1) {
         return Err(Count::Past);
       }
       let ty = if pushed % 2 == 1 {
@@ -4008,15 +4513,15 @@ impl<'p> Coercion<'_, 'p, '_> {
       };
       let slot = slots.then(|| {
         let slot = dense(self.held.len());
-        self.held.push(None);
+        self.held.push(HeldSlot::default());
         slot
       });
+      let value = out.map(|_: u32| self.reserve());
       self.counting.push(Counted::Node(NodeCount {
-        node: child,
-        ty: Some(ty),
         slot,
         paid: true,
-        forbid: Forbid::Nothing,
+        out: value,
+        ..NodeCount::of(child, Some(ty))
       }));
       pushed = pushed.saturating_add(1);
       let next = self
@@ -4029,7 +4534,22 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       child = next;
     }
-    Ok(pushed)
+    if matches!(held, Held::Map) && pushed % 2 == 1 {
+      // Looked at, the dropped key is paid for.
+      self.counting.pop();
+      pushed -= 1;
+    }
+    let range = PoolRange {
+      start: first,
+      end: first.saturating_add(pushed),
+    };
+    let kind = match held {
+      Held::List => ConstValKind::List(range),
+      Held::Set => ConstValKind::Set(range),
+      Held::Map => ConstValKind::Map(range),
+    };
+    self.give_children(close, kind);
+    Ok(())
   }
 
   /// The merge of `fields`, what an object literal sets, with the defaults of the input object
@@ -4322,6 +4842,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// one of that kind was said there already, as [`limit`](Self::limit) says. A report of
   /// `Limits::max_values`, which no `Stop` names, is of the kind `Spent::Values`.
   fn report_limit(&mut self, at: Location, spent: Spent, message: Message) {
+    self.limits_said = self.limits_said.saturating_add(1);
     if !self.types.say_limit(at, spent) {
       return;
     }
@@ -4627,6 +5148,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           from,
           entries,
         }) => self.close_object(object, from, entries),
+        Task::Value(write) => self.write_value(write),
       }
     }
     let value = self.items.get(base).copied();
@@ -4768,6 +5290,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       Held::Set | Held::Map if making.mode.written() => Some(Searched {
         tree: making.tree,
         at: Location::new(making.tree.source, raw.span),
+        key: SearchKey {
+          node: making.node,
+          ty: types.key,
+        },
       }),
       Held::List | Held::Set | Held::Map => None,
     };
@@ -4843,8 +5369,12 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// What a literal writes its bytes paid for, but a constant's use names a long text in a few of
   /// them: so each distinct identity such a use gives pays a step of `Limits::max_value_steps` for
   /// each `RENDERED` bytes of it, or part of them, before any is compared. One the budget cannot
-  /// pay for is `resource-limit` at the literal, which is not searched.
+  /// pay for is `resource-limit` at the literal, which is not searched. Nor is one a count searched
+  /// already, against the same type, and found to hold each once.
   fn held_twice(&mut self, from: usize, held: Held, searched: Searched) {
+    if self.searched.get(&searched.key) == Some(&true) {
+      return;
+    }
     self.key_bytes.clear();
     self.keyed.clear();
     self.twice.clear();
@@ -4895,7 +5425,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           continue;
         }
         *given = true;
-        if !self.charge(dense(self.rendered_len(ident).div_ceil(RENDERED))) {
+        if !self.charge(self.rendering(ident)) {
           self.search_limit(searched.at, held);
           return;
         }
@@ -5118,10 +5648,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let at = Location::new(source, raw.span);
     // Where the literal is written its bytes pay for its reading, and in a copy the count the copy
     // was charged for read it already: uncharged, the reading is always made.
-    let metered = core::mem::replace(&mut self.metered, false);
-    let fields = self.fields_of(node, def, first);
-    self.metered = metered;
-    let Some(fields) = fields else {
+    let Some(fields) = self.fields_unpaid(node, def, first) else {
       return;
     };
     let one_of = self.one_of.binary_search(&def).is_ok();
@@ -5300,6 +5827,15 @@ impl<'p> Coercion<'_, 'p, '_> {
     })
   }
 
+  /// What [`fields_of`](Self::fields_of) reads, for nothing: where the literal is written its bytes
+  /// paid.
+  fn fields_unpaid(&mut self, node: u32, def: DefId, first: u32) -> Option<Fields> {
+    let metered = core::mem::replace(&mut self.metered, false);
+    let fields = self.fields_of(node, def, first);
+    self.metered = metered;
+    fields
+  }
+
   /// What the object literal `node` sets of the input object `def`, its fields' rows of the trees
   /// starting at `first`: read the first time it is asked for, and kept by the node and `def`. A
   /// field whose name is a symbol that names one of `def`'s fields sets the first field of that
@@ -5441,56 +5977,17 @@ impl<'p> Coercion<'_, 'p, '_> {
     at: Location,
     env: Option<(TyId, DefId)>,
   ) -> bool {
-    let Some(input) = self.input(def) else {
-      return true;
-    };
-    let PoolRange { start, end } = input.required;
-    let set_end = fields.start.saturating_add(fields.len);
-    let mut set = fields.start;
-    for row in start..end {
-      let Some(&RequiredFlag {
-        field,
-        may_be_required: maybe,
-      }) = self.required.get(row as usize)
-      else {
-        break;
-      };
-      // The fields it sets are in member order too: pass those before this one.
-      while set < set_end
-        && self
-          .set_field_at(set)
-          .is_some_and(|kept: MemberId| kept < field)
-      {
-        set = set.saturating_add(1);
-      }
-      if set < set_end && self.set_field_at(set) == Some(field) {
-        continue;
-      }
-      if !self.charge(1) {
-        self.object_starved(at, Stop::Steps);
-        return false;
-      }
-      if maybe {
-        match self.under(field, env) {
-          Ok(expected) if !expected.non_null => continue,
-          Ok(_) => {}
-          Err(stop) => {
-            self.object_starved(at, stop);
-            return false;
-          }
+    let mut left = self.left_out_of(def, fields);
+    loop {
+      match self.next_left_out(&mut left, env) {
+        Ok(Some(field)) => self.missing_field(def, field, at),
+        Ok(None) => return true,
+        Err(stop) => {
+          self.object_starved(at, stop);
+          return false;
         }
       }
-      self.missing_field(def, field, at);
     }
-    true
-  }
-
-  /// The field the kept row `row` of the fields object literals set sets.
-  fn set_field_at(&self, row: u32) -> Option<MemberId> {
-    self
-      .set_fields
-      .get(row as usize)
-      .map(|set: &SetField| set.field)
   }
 
   /// Reports `field`, a required field of the input object `def`, as left out by the object
@@ -6981,8 +7478,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       Why::Unbuilt(stop) => Some(stop.spent(Spent::ValueSteps)),
       _ => None,
     };
-    if spent.is_some_and(|spent: Spent| !self.types.say_limit(at, spent)) {
-      return;
+    if let Some(spent) = spent {
+      self.limits_said = self.limits_said.saturating_add(1);
+      if !self.types.say_limit(at, spent) {
+        return;
+      }
     }
     let literal = Excerpt(self.raw.text(source, raw.span));
     let name: &[u8] = match ty.and_then(|ty: TyId| self.builder.ty_shape(ty)) {
