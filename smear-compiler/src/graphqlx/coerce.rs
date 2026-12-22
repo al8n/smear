@@ -1674,8 +1674,8 @@ enum Task {
   /// Make a node's row one unresolved row, and report why, where it is written.
   Refuse(Refusal),
   /// Give `value`, a list, a set or a map as `held` says, the rows made since `from` among the
-  /// open values' rows: a map's in pairs, each key and then its value. A set or a map written in
-  /// the source `check` is first searched for an element or a key held twice.
+  /// open values' rows: a map's in pairs, each key and then its value. A set or a map written
+  /// where `check` says is first searched for an element or a key held twice.
   Close(CloseTask),
   /// Give the input object `object` its entries: the open entries from `entries` on, each with
   /// its value, the rows made since `from` among the open values' rows, in the same order.
@@ -1700,9 +1700,17 @@ struct CloseTask {
   from: usize,
   /// Whether it is a list, a set or a map.
   held: Held,
-  /// The source a set or a map is written in, which is first searched for an element or a key held
-  /// twice.
-  check: Option<u32>,
+  /// Where a set or a map is written, which is first searched for an element or a key held twice.
+  check: Option<Searched>,
+}
+
+/// A set or a map literal, where it is written: what the search of it reports at.
+#[derive(Clone, Copy)]
+struct Searched {
+  /// The tree it is of.
+  tree: RawTree,
+  /// The literal.
+  at: Location,
 }
 
 /// An input object to give its entries: [`Task::CloseObject`]'s payload.
@@ -4724,7 +4732,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     };
     let from = self.items.len();
     let check = match held {
-      Held::Set | Held::Map if making.mode.written() => Some(making.tree.source),
+      Held::Set | Held::Map if making.mode.written() => Some(Searched {
+        tree: making.tree,
+        at: Location::new(making.tree.source, raw.span),
+      }),
       Held::List | Held::Set | Held::Map => None,
     };
     self.stack.push(Task::Close(CloseTask {
@@ -4766,11 +4777,11 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// Gives `value`, a list, a set or a map as `held` says, the rows made since `from` among the
-  /// open values' rows: a map's in pairs, each key and then its value. A set or a map written in
-  /// the source `check` is first searched for an element, or a key, held twice.
-  fn close(&mut self, value: ValueId, from: usize, held: Held, check: Option<u32>) {
-    if let Some(source) = check {
-      self.held_twice(from, held, source);
+  /// open values' rows: a map's in pairs, each key and then its value. A set or a map written where
+  /// `check` says is first searched for an element, or a key, held twice.
+  fn close(&mut self, value: ValueId, from: usize, held: Held, check: Option<Searched>) {
+    if let Some(searched) = check {
+      self.held_twice(from, held, searched);
     }
     let made = self.items.get(from..).unwrap_or_default();
     match held {
@@ -4791,12 +4802,16 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// Reports each element of the set, or each key of the map, as `held` says, whose rows are those
-  /// made since `from` among the open values' rows, written in the source `source`, that an
-  /// earlier one holds already: at the later, with a label at the first. Each identity is rendered
-  /// once into one buffer, and the shared kernel finds the first of each key, by a scan up to its
-  /// narrow width and by one sort above it. An element or a key with no identity is compared with
-  /// nothing.
-  fn held_twice(&mut self, from: usize, held: Held, source: u32) {
+  /// made since `from` among the open values' rows, written where `searched` says, that an earlier
+  /// one holds already: at the later, with a label at the first. Each identity is rendered once
+  /// into one buffer, and the shared kernel finds the first of each key, by a scan up to its narrow
+  /// width and by one sort above it. An element or a key with no identity is compared with nothing.
+  ///
+  /// What a literal writes its bytes paid for, but a constant's use names a long text in a few of
+  /// them: so each distinct identity such a use gives pays a step of `Limits::max_value_steps` for
+  /// each `RENDERED` bytes of it, or part of them, before any is compared. One the budget cannot
+  /// pay for is `resource-limit` at the literal, which is not searched.
+  fn held_twice(&mut self, from: usize, held: Held, searched: Searched) {
     self.key_bytes.clear();
     self.keyed.clear();
     self.twice.clear();
@@ -4834,6 +4849,24 @@ impl<'p> Coercion<'_, 'p, '_> {
         run_head = entry;
       }
       same_ident_first[entry.1] = run_head.1;
+    }
+
+    if self.constants.is_some() {
+      let mut given: Vec<bool> = vec![false; count];
+      for (i, &(ident, node)) in entries.iter().enumerate() {
+        self.types.tick();
+        let Some(given) = given.get_mut(same_ident_first[i]) else {
+          continue;
+        };
+        if *given || self.constant_at(node, searched.tree).is_none() {
+          continue;
+        }
+        *given = true;
+        if !self.charge(dense(self.rendered_len(ident).div_ceil(RENDERED))) {
+          self.search_limit(searched.at, held);
+          return;
+        }
+      }
     }
 
     let mut distinct_entry: Vec<usize> = Vec::new();
@@ -4884,7 +4917,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     for index in 0..self.twice.len() {
       if let Some(&Twice { node: later, first }) = self.twice.get(index) {
-        self.held_again(later, first, held, source);
+        self.held_again(later, first, held, searched.tree.source);
       }
     }
   }
@@ -7193,6 +7226,27 @@ impl<'p> Coercion<'_, 'p, '_> {
       report = report.help(help);
     }
     self.reporter.report(report.build());
+  }
+
+  /// Reports that telling apart what constants give the set, or the map's keys, as `held` says,
+  /// written at `at` passes `Limits::max_value_steps`: once for each place, as every
+  /// `resource-limit`.
+  fn search_limit(&mut self, at: Location, held: Held) {
+    let what = match held {
+      Held::Map => "the keys of this map",
+      Held::List | Held::Set => "the elements of this set",
+    };
+    let message = Message {
+      text: format!(
+        "telling apart {what}, which constants give, passes `Limits::max_value_steps`, {}, the \
+         steps the analysis may take to complete values",
+        self.values.max()
+      ),
+      help: Cow::Borrowed(
+        "raise the limit with `Limits::with_max_value_steps`, or name fewer constants there",
+      ),
+    };
+    self.report_limit(at, Spent::ValueSteps, message);
   }
 
   /// Reports that the lists a value written at `at` stands for are past `budget`: once for each

@@ -1513,3 +1513,52 @@ fn null_constant_at_required_directive_argument_and_input_field() {
   let rc = analyze_text(collide);
   assert_eq!(codes(&rc), [CONST_ENUM_COLLISION, CONST_ENUM_COLLISION]);
 }
+
+// ---------------------------------------------------------------------------------------------
+// What a constant gives a written set is paid for
+// ---------------------------------------------------------------------------------------------
+
+/// Eight `String` constants of `len` bytes that differ in their last one, and the literal of a set
+/// of the eight, a field's default, which is the last value of the program.
+fn set_of_constants(len: usize) -> (String, String) {
+  let names: Vec<String> = (0..8).map(|i: usize| format!("T{i}")).collect();
+  let mut text = String::new();
+  for (i, name) in names.iter().enumerate() {
+    text.push_str(&format!(
+      "const {name}: String = \"{}{i}\"\n",
+      "s".repeat(len - 1)
+    ));
+  }
+  let set = format!("set!{{ {} }}", names.join(", "));
+  text.push_str(&format!(
+    "type Query {{ ok: Int }}\ninput I {{ s: HashSet<String> = {set} }}\n"
+  ));
+  (text, set)
+}
+
+#[test]
+fn a_set_pays_for_what_its_constants_render() {
+  let [short, long] = [640, 1280].map(|len: usize| {
+    let analysis = analyze_text(&set_of_constants(len).0);
+    assert!(clean(&analysis), "{:#?}", analysis.diagnostics());
+    test_support::spent(&analysis).value_steps
+  });
+  // A step for each 64 bytes: ten more for each of the eight.
+  assert_eq!(long - short, 80);
+}
+
+#[test]
+fn a_set_that_cannot_pay_is_a_limit_at_the_set() {
+  let (text, set) = set_of_constants(640);
+  let spent = test_support::spent(&analyze_text(&text)).value_steps;
+  let analysis = analyze_with_opts(
+    &text,
+    &Limits::new().with_max_value_steps(spent - 1),
+    &Options::new(),
+  );
+  assert_eq!(codes(&analysis), [LIMIT]);
+  assert_eq!(
+    reported(&analysis)[0].primary(),
+    at(schema_file(&analysis), &text, &set, 0)
+  );
+}
