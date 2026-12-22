@@ -1158,9 +1158,8 @@ struct ValueRead {
 
 /// A default being counted: what it fills, where its own entries of the count's stack start, and
 /// its rows so far; whether it is judged, its type not the one its default is written against, and,
-/// judged, whether its copy fits so far; whether its copy would hold a copy of itself, which no
-/// rows are added to; and whether its declaration refuses it, so that what its copy does not fit is
-/// that declaration's, and makes no copy that holds it not fit.
+/// judged, whether its copy fits so far; and whether its copy would hold a copy of itself, which no
+/// rows are added to.
 #[derive(Clone, Copy)]
 struct Frame {
   key: FrameKey,
@@ -1170,7 +1169,6 @@ struct Frame {
   fits: bool,
   mismatch: Option<SuffixedMismatch>,
   poisoned: bool,
-  owned: bool,
   /// Its order among what is open; `u32::MAX` for one that has none.
   opened: u32,
   /// Where its slots of [`Coercion::held`] start.
@@ -3317,7 +3315,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.frames.clear();
     self.held.clear();
     self.met = false;
-    self.open(key, judged, false, None);
+    self.open(key, judged, None);
     while let Some(base) = self.frames.last().map(|frame: &Frame| frame.base) {
       self.types.tick();
       let counted = if self.counting.len() > base {
@@ -3417,7 +3415,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       None => {
         self.counting.push(Counted::Fill(fill));
         let read = self.fill_read(fill);
-        self.open(FrameKey::Default(key), fill.judged, fill.owned, read);
+        self.open(FrameKey::Default(key), fill.judged, read);
         Ok(())
       }
     }
@@ -3498,11 +3496,11 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Opens a frame for what `key` names, judged when `judged`, its declaration refusing it when
-  /// `owned`, `read` being the read of it that opens it, where a cycle may be labelled by it: it is
-  /// being counted from now on, and its root is the next entry counted. While constants are
-  /// evaluated, and for a constant's value at any time, its value is made too.
-  fn open(&mut self, key: FrameKey, judged: bool, owned: bool, read: Option<ReadAt>) {
+  /// Opens a frame for what `key` names, judged when `judged`, `read` being the read of it that
+  /// opens it, where a cycle may be labelled by it: it is being counted from now on, and its root
+  /// is the next entry counted. While constants are evaluated, and for a constant's value at any
+  /// time, its value is made too.
+  fn open(&mut self, key: FrameKey, judged: bool, read: Option<ReadAt>) {
     let met = self.met;
     let opened = self.open_order(key, read);
     let base = self.counting.len();
@@ -3537,7 +3535,6 @@ impl<'p> Coercion<'_, 'p, '_> {
       fits: true,
       mismatch: None,
       poisoned: false,
-      owned,
       opened,
       held,
       out,
