@@ -5731,15 +5731,16 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// object type where the tree leans on types' defaults, whose fields' rows of the trees start at
   /// `first`, and pushes its entries in `def`'s order, then the task that closes it: each field it
   /// sets, and each default it leaves out, a copy. Where the tree leans on types' defaults nothing
-  /// is copied, and no field is required, but for a OneOf input object's. Where it is written, its unknown fields are reported, a OneOf input object's
-  /// count of fields, and the required fields it leaves out, before any default is filled; a
-  /// default is asked for as [`ask`](Self::ask) says, one left absent judged as a copy is, and once
-  /// the budget, or `Limits::max_values` for a copy's values, cannot pay, the literal is reported
-  /// once and its written fields alone are read on. A default lowering refused is read under no
-  /// type arguments: its copy is one row of the type its field is written with, which fits, and no
-  /// type is rebuilt for it. In a copy each default it leaves out is copied with nothing asked and
-  /// no count read: the count the copy was charged for read each of their counts and found it
-  /// exact, so their rows are among those it paid for.
+  /// is copied, and no field is required, but for a OneOf input object's. Where it is written, its
+  /// unknown fields are reported, a OneOf input object's count of fields, and the required fields
+  /// it leaves out, before any default is filled; a default is asked for as [`ask`](Self::ask)
+  /// says, one left absent judged as a copy is, and once the budget, or `Limits::max_values` for a
+  /// copy's values, cannot pay, the literal is reported once and its written fields alone are read
+  /// on. A default lowering refused is read under no type arguments: its copy is one row of the
+  /// type its field is written with, which fits, and no type is rebuilt for it. In a copy each
+  /// default it leaves out is copied with nothing asked and no count read: the count the copy was
+  /// charged for read each of their counts and found it exact, so their rows are among those it
+  /// paid for.
   fn object(&mut self, id: ValueId, making: Making, def: DefId, first: u32) {
     let Making {
       node, tree, mode, ..
@@ -6248,10 +6249,10 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// What the named type `ty`, of `def`, takes, in a tree that leans on types' defaults when
   /// `leans`, where an object type takes an object literal: `None` when it can take no value. A
-  /// collection is
-  /// asked first: a set of its one argument, or a map from its first to its second, the type's
-  /// first argument non-null there however it is written; one of another count of arguments, or
-  /// one its own package makes both, takes no value, the collection's arity being another rule's.
+  /// collection is asked first: a set of its one argument, or a map from its first to its second,
+  /// the type's first argument non-null there however it is written; one of another count of
+  /// arguments, or one its own package makes both, takes no value, the collection's arity being
+  /// another rule's.
   fn base(&self, def: DefId, ty: TyId, leans: bool) -> Option<Base> {
     if let Some(collection) = self.builder.def_collection(def) {
       if self.both.binary_search(&def).is_ok() {

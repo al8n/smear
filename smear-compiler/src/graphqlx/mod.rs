@@ -132,13 +132,13 @@
 //! arithmetic for `f32` and `f64`. An input object's fields are
 //! found by name, an output field's default may be a literal of an object type, which holds the
 //! fields it writes and no copy of the others, a set's elements and a map's entries are each
-//! coerced against their collection's types, a `TypeRef` value is the definition its path names, and a value of a custom scalar that
-//! is no collection but `null` (outside a `const { … }` block), of a type that still names a type
-//! parameter (including a `const { … }` block kept as [`LiteralKind::Block`]), or of a type that
-//! can take none is kept as written, a [`ValueKind::Literal`], and, under
-//! [`Options::extern_collections_as_written`], so is an extern collection's literal that is not its
-//! own, but a whole `null` at a type that still names a type parameter and that no instantiation
-//! takes, which is refused and [`ValueKind::Unresolved`].
+//! coerced against their collection's types, a `TypeRef` value is the definition its path names,
+//! and a value of a custom scalar that is no collection but `null` (outside a `const { … }`
+//! block), of a type that still names a type parameter (including a `const { … }` block kept as
+//! [`LiteralKind::Block`]), or of a type that can take none is kept as written, a
+//! [`ValueKind::Literal`], and, under [`Options::extern_collections_as_written`], so is an extern
+//! collection's literal that is not its own, but a whole `null` at a type that still names a type
+//! parameter and that no instantiation takes, which is refused and [`ValueKind::Unresolved`].
 //!
 //! [`Model::application`] answers each directive application, an [`Application`]: its directive,
 //! its type arguments and its path as written, its location, and its arguments in its directive's
