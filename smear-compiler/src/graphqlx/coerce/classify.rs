@@ -278,11 +278,11 @@ impl Coercion<'_, '_, '_> {
     }
     match self.class_of(kind, ty, tree.leans, at.opens) {
       // What is read in one go is read where each head in it is known: at each instantiation.
-      Class::Leaf(Base::Bytes) if self.is_open_under(node, read) => Class::NoValue,
+      Class::Leaf(Base::Bytes) if self.is_left_open(node, read) => Class::NoValue,
       Class::Leaf(base)
         if ExprTarget::from_base(base).is_some()
           && matches!(kind, RawKind::Unary(_) | RawKind::Binary(_))
-          && self.is_open_under(node, read) =>
+          && self.is_left_open(node, read) =>
       {
         Class::NoValue
       }

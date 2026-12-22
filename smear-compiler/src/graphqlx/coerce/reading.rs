@@ -192,6 +192,42 @@ impl Coercion<'_, '_, '_> {
     self.is_env_open(read) && self.open_head_under(node)
   }
 
+  /// Whether a head at `node`, or under it, names a type parameter still where `read` reads it. An
+  /// environment that names one says all the same what others are: under `Pair<A, string>` a head
+  /// that is `Pair`'s second type parameter is known.
+  ///
+  /// The heads are gone through once for each such environment, and kept.
+  pub(super) fn is_left_open(&mut self, node: u32, read: TreeRead) -> bool {
+    if !self.is_open_under(node, read) {
+      return false;
+    }
+    let (Some(env), Some(owner)) = (read.env.0, self.tree_owner(read.tree)) else {
+      return true;
+    };
+    if env == self.own_type(owner) {
+      return true;
+    }
+    if !self.generic_defaults.left_open.contains_key(&read) {
+      let mut open: Vec<u32> = Vec::new();
+      for held in self.open_heads_of(read.tree) {
+        self.types.tick();
+        // One that a limit kept from being built is told to whoever reads it.
+        if let Some(head) = self.head_of(held)
+          && let Ok(Some(ty)) = self.head_ty(head, read)
+          && !self.builder.ty_closed(ty)
+        {
+          open.push(held);
+        }
+      }
+      self.generic_defaults.left_open.insert(read, open);
+    }
+    self
+      .generic_defaults
+      .left_open
+      .get(&read)
+      .is_some_and(|open: &Vec<u32>| self.one_under(open, node))
+  }
+
   /// The head of `node`, for a typed form.
   pub(super) fn head_of(&self, node: u32) -> Option<u32> {
     match self.kind(node) {
@@ -305,13 +341,17 @@ impl Coercion<'_, '_, '_> {
 
   /// Whether a head at `node`, or under it, names a type parameter.
   fn open_head_under(&self, node: u32) -> bool {
-    let heads: &[u32] = &self.raw.open_heads;
+    self.one_under(&self.raw.open_heads, node)
+  }
+
+  /// Whether one of `nodes`, ascending, is `node` or lies under it.
+  fn one_under(&self, nodes: &[u32], node: u32) -> bool {
     let after = self
       .raw
       .nodes
       .get(node as usize)
       .map_or(node, |raw: &RawNode| raw.after);
-    let first = heads.partition_point(|&head: &u32| head < node);
-    heads.get(first).is_some_and(|&head: &u32| head < after)
+    let first = nodes.partition_point(|&held: &u32| held < node);
+    nodes.get(first).is_some_and(|&held: &u32| held < after)
   }
 }
