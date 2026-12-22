@@ -111,6 +111,10 @@ impl<A: App> Connection<A> {
       "the end of an operation was noted and never came"
     );
     assert!(
+      !self.leaves_octets(),
+      "octets of a download could be asked for, and are not"
+    );
+    assert!(
       self.demands.is_empty() || !self.tx.under_high_water(),
       "a source waits to be asked for an event, and there is room for it"
     );

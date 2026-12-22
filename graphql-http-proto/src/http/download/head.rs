@@ -1,14 +1,25 @@
 //! What the application says of a file: checked, and then stated.
 
-use std::boxed::Box;
+use std::{boxed::Box, string::String, vec::Vec};
 
-use ::fulmar::proto::http_semantics::{
-  date::{HttpDate, IMF_FIXDATE_LEN},
-  grammar::{is_token, validate_field_value},
-  validator::EntityTag,
+use ::fulmar::proto::{
+  h1::Version,
+  http_semantics::{
+    date::{HttpDate, IMF_FIXDATE_LEN},
+    grammar::{is_token, validate_field_value},
+    validator::EntityTag,
+  },
 };
 
-use crate::{Body, Representation, http::date::imf_fixdate};
+use crate::{
+  Body, DownloadMethod, Representation,
+  fulmar::respond::Plan,
+  http::{
+    date::imf_fixdate,
+    download::window::{Decision, Stop},
+    status::{Field, Status},
+  },
+};
 
 /// The names the machine writes for itself, and those that speak of the connection or of a request.
 /// Beside them stand all that begin with [`CORS`]. `Vary` is no such name: it is joined.
@@ -132,6 +143,119 @@ fn is_owned(name: &str) -> bool {
     || OWNED_NAMES
       .iter()
       .any(|owned| owned.eq_ignore_ascii_case(name))
+}
+
+/// What the head of a download states beside what every head does.
+pub(super) struct Parts<'f> {
+  pub(super) status: Status,
+  pub(super) own: Vec<Field<'f>>,
+  pub(super) content_type: Option<&'f [u8]>,
+  pub(super) length: Option<u64>,
+  pub(super) plan: Plan,
+}
+
+/// The `Content-Range` that `decision` states, for the file that `checked` describes.
+pub(super) fn content_range(decision: Decision, checked: &Checked<'_>) -> Option<String> {
+  let length = checked.length?;
+  match decision {
+    Decision::Send {
+      from,
+      end: Some(end),
+      part: true,
+    } => {
+      let last = end.saturating_sub(1);
+      Some(std::format!("bytes {from}-{last}/{length}"))
+    }
+    Decision::Stop(Stop::Unsatisfiable) => Some(std::format!("bytes */{length}")),
+    Decision::Send { .. } | Decision::Stop(_) => None,
+  }
+}
+
+/// What the head of `decision` states, for the file that `checked` describes and with the
+/// `Content-Range` in `range`.
+///
+/// | | 200, 206 | 304 | any other |
+/// |---|---|---|---|
+/// | `Content-Type` | yes | | |
+/// | `ETag` | if there is one | the same | |
+/// | `Last-Modified` | if there is one | without an `ETag` | |
+/// | `Accept-Ranges` | where a range can be asked for | | |
+/// | the extras | all | those that a cache updates | |
+/// | the length | if it is known | | 0 |
+pub(super) fn parts<'f>(
+  decision: Decision,
+  method: DownloadMethod,
+  version: Version,
+  checked: &'f Checked<'_>,
+  range: Option<&'f str>,
+) -> Parts<'f> {
+  let mut own = Vec::new();
+  let is_sent = matches!(decision, Decision::Send { .. });
+  let is_known = decision == Decision::Stop(Stop::NotModified);
+  let etag = checked.etag.as_ref().filter(|_| is_sent || is_known);
+  if let Some(tag) = etag {
+    own.push(field("ETag", tag.text));
+  }
+  if let Some(modified) = &checked.last_modified
+    && (is_sent || (is_known && etag.is_none()))
+  {
+    own.push(field("Last-Modified", &modified.text));
+  }
+  if is_sent && checked.seekable && checked.length.is_some() {
+    own.push(field("Accept-Ranges", b"bytes"));
+  }
+  if let Some(range) = range {
+    own.push(field("Content-Range", range.as_bytes()));
+  }
+  for (name, value) in checked.extras {
+    if is_sent || (is_known && updates_a_cache(name)) {
+      own.push(field(name, value));
+    }
+  }
+  let (status, length, plan) = match decision {
+    Decision::Send { from, end, part } => {
+      let length = end.map(|end| end.saturating_sub(from));
+      let plan = match (method, length, version) {
+        // It has the head that a GET would have, and no body.
+        (DownloadMethod::Head, ..) => Plan::Empty,
+        (DownloadMethod::Get, Some(length), _) => Plan::Counted(length),
+        (DownloadMethod::Get, None, Version::Http11) => Plan::Chunked,
+        // An HTTP/1.0 client knows no chunks (RFC 9112 §6.1).
+        (DownloadMethod::Get, None, _) => Plan::CloseDelimited,
+      };
+      let status = if part {
+        Status::PARTIAL_CONTENT
+      } else {
+        Status::OK
+      };
+      (status, length, plan)
+    }
+    Decision::Stop(stop) => match stop {
+      // The length it could state is that of the 200, which would only invite a mistake.
+      Stop::NotModified => (Status::NOT_MODIFIED, None, Plan::Empty),
+      Stop::PreconditionFailed => (Status::PRECONDITION_FAILED, Some(0), Plan::Empty),
+      Stop::Unsatisfiable => (Status::RANGE_NOT_SATISFIABLE, Some(0), Plan::Empty),
+      Stop::Refused(status) => (status, Some(0), Plan::Empty),
+    },
+  };
+  Parts {
+    status,
+    own,
+    content_type: is_sent.then_some(checked.content_type),
+    length,
+    plan,
+  }
+}
+
+const fn field<'f>(name: &'f str, value: &'f [u8]) -> Field<'f> {
+  Field { name, value }
+}
+
+/// Whether a 304 states the extra header `name`, as the 200 would (RFC 9110 §15.4.5).
+fn updates_a_cache(name: &str) -> bool {
+  ["Cache-Control", "Content-Location", "Expires", "Vary"]
+    .iter()
+    .any(|updated| updated.eq_ignore_ascii_case(name))
 }
 
 #[cfg(all(test, feature = "std"))]

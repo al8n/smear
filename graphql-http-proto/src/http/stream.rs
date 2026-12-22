@@ -8,13 +8,13 @@ use ::fulmar::proto::h1;
 use crate::{
   App, Connection, EndReason, Event, LimitKind,
   connection::transmit::TxQueue,
-  fulmar::respond::{self, H1, RespondError},
+  fulmar::respond::{self, H1, Plan, RespondError},
   http::{
     Http,
     encode::{RESPONSE_TOO_LARGE, RESPONSE_UNWRITABLE, Written, message},
     exchange::BodySide,
     op::Offer,
-    status::{self, Answer, Body, Status},
+    status::{self, Field, Head, Status},
   },
 };
 
@@ -80,24 +80,23 @@ impl<A: App> Connection<A> {
       else {
         return Ok(());
       };
-      let answer = Answer {
+      let head = Head {
         status: Status::OK,
-        field: None,
+        own: &[Field {
+          name: "Cache-Control",
+          value: b"no-cache",
+        }],
+        content_type: Some(b"text/event-stream; charset=utf-8"),
+        length: None,
         // An HTTP/1.0 client knows no chunks (RFC 9112 §6.1).
-        body: Some(Body::Stream {
-          chunked: matches!(exchange.version, h1::Version::Http11),
-        }),
-        close: false,
+        plan: if matches!(exchange.version, h1::Version::Http11) {
+          Plan::Chunked
+        } else {
+          Plan::CloseDelimited
+        },
       };
       let unix = connection.clock.unix();
-      status::write(
-        h1,
-        &exchange.reply,
-        &answer,
-        !stays,
-        unix,
-        &mut connection.tx,
-      )?;
+      status::write_head(h1, &exchange.reply, &head, !stays, unix, &mut connection.tx)?;
       respond::body(h1, &[COMMENT], &mut connection.tx)?;
       write(h1, &mut connection.tx)
     });

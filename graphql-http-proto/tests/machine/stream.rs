@@ -53,8 +53,8 @@ fn post_body(body: &str, fields: &[&str]) -> String {
 /// The head of a chunked stream, which says that the connection closes or does not.
 fn head(close: bool) -> String {
   let mut fields = vec![
-    "Content-Type: text/event-stream; charset=utf-8",
     "Cache-Control: no-cache",
+    "Content-Type: text/event-stream; charset=utf-8",
     "Transfer-Encoding: chunked",
     VARY,
   ];
@@ -431,8 +431,8 @@ fn a_stream_waits_for_room_to_open() {
 fn http_1_0_streams_until_the_close() {
   let input = post(TICKS, &[EXACT]).replacen("HTTP/1.1", "HTTP/1.0", 1);
   let fields = [
-    "Content-Type: text/event-stream; charset=utf-8",
     "Cache-Control: no-cache",
+    "Content-Type: text/event-stream; charset=utf-8",
     VARY,
     CLOSE,
   ];

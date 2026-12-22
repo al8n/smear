@@ -67,6 +67,7 @@ impl<A: App> Connection<A> {
     // Behind the pump, which may have just made the connection a WebSocket.
     self.move_socket();
     self.forward();
+    self.ask_for_octets();
     self.keep_timers();
   }
 

@@ -521,7 +521,7 @@ impl<A: App> Connection<A> {
 
   /// What comes after the last octet of a final response, when the connection carries another
   /// request (`stays`) and when it does not.
-  fn follow(&mut self, stays: bool) {
+  pub(crate) fn follow(&mut self, stays: bool) {
     let Some(exchange) = self.phase.exchange() else {
       return;
     };

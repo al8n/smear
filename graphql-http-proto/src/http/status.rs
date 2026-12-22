@@ -22,6 +22,8 @@ impl Status {
   pub(crate) const SWITCHING_PROTOCOLS: Self = Self::new(101, "Switching Protocols");
   pub(crate) const OK: Self = Self::new(200, "OK");
   pub(crate) const NO_CONTENT: Self = Self::new(204, "No Content");
+  pub(crate) const PARTIAL_CONTENT: Self = Self::new(206, "Partial Content");
+  pub(crate) const NOT_MODIFIED: Self = Self::new(304, "Not Modified");
   pub(crate) const BAD_REQUEST: Self = Self::new(400, "Bad Request");
   pub(crate) const UNAUTHORIZED: Self = Self::new(401, "Unauthorized");
   pub(crate) const FORBIDDEN: Self = Self::new(403, "Forbidden");
@@ -29,11 +31,14 @@ impl Status {
   pub(crate) const METHOD_NOT_ALLOWED: Self = Self::new(405, "Method Not Allowed");
   pub(crate) const NOT_ACCEPTABLE: Self = Self::new(406, "Not Acceptable");
   pub(crate) const REQUEST_TIMEOUT: Self = Self::new(408, "Request Timeout");
+  pub(crate) const PRECONDITION_FAILED: Self = Self::new(412, "Precondition Failed");
   pub(crate) const CONTENT_TOO_LARGE: Self = Self::new(413, "Content Too Large");
   pub(crate) const UNSUPPORTED_MEDIA_TYPE: Self = Self::new(415, "Unsupported Media Type");
+  pub(crate) const RANGE_NOT_SATISFIABLE: Self = Self::new(416, "Range Not Satisfiable");
   pub(crate) const EXPECTATION_FAILED: Self = Self::new(417, "Expectation Failed");
   pub(crate) const UPGRADE_REQUIRED: Self = Self::new(426, "Upgrade Required");
   pub(crate) const TOO_MANY_REQUESTS: Self = Self::new(429, "Too Many Requests");
+  pub(crate) const FIELDS_TOO_LARGE: Self = Self::new(431, "Request Header Fields Too Large");
   pub(crate) const INTERNAL_SERVER_ERROR: Self = Self::new(500, "Internal Server Error");
   pub(crate) const SERVICE_UNAVAILABLE: Self = Self::new(503, "Service Unavailable");
 
@@ -55,15 +60,21 @@ impl From<SuggestedStatus> for Status {
 /// One field of a response.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Field<'a> {
-  pub(crate) name: &'static str,
+  pub(crate) name: &'a str,
   pub(crate) value: &'a [u8],
+}
+
+impl Field<'_> {
+  const fn is_vary(&self) -> bool {
+    self.name.eq_ignore_ascii_case("Vary")
+  }
 }
 
 /// The fields of a response head, in written order.
 pub(crate) type FieldList<'f> = Vec<(&'f str, &'f [u8])>;
 
-/// The most fields a response states: `Date`, one of its own, the type and the length of its body,
-/// `Vary`, five of CORS and `Connection`. A stream has `Cache-Control` and no field of its own.
+/// The most fields a response states beside its own: `Date`, `Upgrade`, the type and the framing of
+/// its body, `Vary`, five of CORS and `Connection`.
 const FIELDS_MAX: usize = 11;
 
 /// What every final response to a request states, whatever it answers. Decided once, from the
@@ -76,19 +87,25 @@ pub(crate) struct ReplyHead {
   pub(crate) cors: Option<Cors>,
 }
 
-/// The body of a response.
+/// The body of a response that is written whole.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Body<'a> {
-  /// All of it, whose length is stated.
-  Whole {
-    media: ResponseMedia,
-    octets: &'a [u8],
-  },
-  /// An event stream, of which the head is written here and nothing else.
-  Stream {
-    /// Whether the client knows chunks. The stream to one that does not ends with the connection.
-    chunked: bool,
-  },
+pub(crate) struct Body<'a> {
+  pub(crate) media: ResponseMedia,
+  pub(crate) octets: &'a [u8],
+}
+
+/// What the head of a final response states beside what its [`ReplyHead`] does. Its body, if it has
+/// one, is written behind it by whoever writes the head.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Head<'a> {
+  pub(crate) status: Status,
+  /// The fields this response states for itself, in written order. A `Vary` among them is joined to
+  /// the machine's own.
+  pub(crate) own: &'a [Field<'a>],
+  pub(crate) content_type: Option<&'a [u8]>,
+  /// The length to state, if one is.
+  pub(crate) length: Option<u64>,
+  pub(crate) plan: Plan,
 }
 
 /// One final response, beside what its [`ReplyHead`] states.
@@ -219,68 +236,87 @@ pub(crate) const fn vary(route: Route, preflight: bool) -> &'static str {
   }
 }
 
-/// Writes `answer` as the final response of the exchange in flight, which states `close` when the
-/// connection carries no request after it.
-///
-/// Every final response states its fields in this order: `Date`; the answer's own field, and
-/// `Upgrade` behind that of a 426;
-/// `Content-Type` and `Cache-Control`, when it has a body; its framing; `Vary`; the
-/// `Access-Control-*` fields; `Connection`.
+/// Writes `answer` whole, as the final response of the exchange in flight, which states `close`
+/// when the connection carries no request after it.
 pub(crate) fn write(
   h1: &mut H1,
-  head: &ReplyHead,
+  reply: &ReplyHead,
   answer: &Answer<'_>,
   close: bool,
   unix: i64,
   tx: &mut TxQueue,
 ) -> Result<(), RespondError> {
-  let date = imf_fixdate(unix);
-  let octets: &[u8] = match answer.body {
-    Some(Body::Whole { octets, .. }) => octets,
-    Some(Body::Stream { .. }) | None => &[],
+  let octets = answer.body.map(|body| body.octets);
+  let length = octets.map_or(0, |octets| u64::try_from(octets.len()).unwrap_or(u64::MAX));
+  let head = Head {
+    status: answer.status,
+    own: answer.field.as_slice(),
+    content_type: answer.body.map(|body| content_type(body.media)),
+    // RFC 9110 §8.6: a 204 states no length.
+    length: (answer.status != Status::NO_CONTENT).then_some(length),
+    plan: if octets.is_some() {
+      Plan::Counted(length)
+    } else {
+      Plan::Empty
+    },
   };
-  let length = octets.len().to_string();
-  let mut fields: FieldList<'_> = Vec::with_capacity(FIELDS_MAX);
+  write_head(h1, reply, &head, close, unix, tx)?;
+  if let Some(octets) = octets {
+    respond::body(h1, &[octets], tx)?;
+    respond::finish(h1, tx)?;
+  }
+  Ok(())
+}
+
+/// Writes the head of a final response, which states `close` when the connection carries no request
+/// after it. Every final response has its head from here.
+///
+/// The fields stand in this order: `Date`; the response's own, and `Upgrade` behind those of a 426;
+/// `Content-Type`; its framing; `Vary`; the `Access-Control-*` fields; `Connection`.
+pub(crate) fn write_head(
+  h1: &mut H1,
+  reply: &ReplyHead,
+  head: &Head<'_>,
+  close: bool,
+  unix: i64,
+  tx: &mut TxQueue,
+) -> Result<(), RespondError> {
+  let date = imf_fixdate(unix);
+  let length = head.length.map(|length| length.to_string());
+  let vary = joined_vary(reply, head);
+  let mut fields: FieldList<'_> = Vec::with_capacity(FIELDS_MAX.saturating_add(head.own.len()));
   if let Some(date) = &date {
     fields.push(("Date", date.as_slice()));
   }
-  if let Some(field) = answer.field {
-    fields.push((field.name, field.value));
+  for field in head.own {
+    if !field.is_vary() {
+      fields.push((field.name, field.value));
+    }
   }
   // A 426 names the protocol it requires (RFC 9110 §15.5.22), and whoever sends `Upgrade` sends the
   // option that goes with it (§7.8).
-  let upgrades = answer.status == Status::UPGRADE_REQUIRED;
+  let upgrades = head.status == Status::UPGRADE_REQUIRED;
   if upgrades {
     fields.push(("Upgrade", b"websocket"));
   }
-  let plan = match answer.body {
-    Some(Body::Whole { media, .. }) => {
-      fields.push(("Content-Type", content_type(media)));
-      fields.push(("Content-Length", length.as_bytes()));
-      Plan::Counted(u64::try_from(octets.len()).unwrap_or(u64::MAX))
-    }
-    Some(Body::Stream { chunked }) => {
-      fields.push(("Content-Type", b"text/event-stream; charset=utf-8"));
-      fields.push(("Cache-Control", b"no-cache"));
-      if chunked {
-        fields.push(("Transfer-Encoding", b"chunked"));
-        Plan::Chunked
-      } else {
-        Plan::CloseDelimited
-      }
-    }
-    None => {
-      // RFC 9110 §8.6: a 204 states no length.
-      if answer.status != Status::NO_CONTENT {
-        fields.push(("Content-Length", length.as_bytes()));
-      }
-      Plan::Empty
-    }
-  };
-  if let Some(vary) = head.vary {
-    fields.push(("Vary", vary.as_bytes()));
+  if let Some(content_type) = head.content_type {
+    fields.push(("Content-Type", content_type));
   }
-  if let Some(cors) = &head.cors {
+  if let Some(length) = &length {
+    fields.push(("Content-Length", length.as_bytes()));
+  }
+  if head.plan == Plan::Chunked {
+    fields.push(("Transfer-Encoding", b"chunked"));
+  }
+  match &vary {
+    Some(vary) => fields.push(("Vary", vary)),
+    None => {
+      if let Some(vary) = reply.vary {
+        fields.push(("Vary", vary.as_bytes()));
+      }
+    }
+  }
+  if let Some(cors) = &reply.cors {
     cors.write(&mut fields);
   }
   let options: Option<&[u8]> = match (upgrades, close) {
@@ -294,17 +330,29 @@ pub(crate) fn write(
   }
   respond::head(
     h1,
-    answer.status.code,
-    answer.status.reason.as_bytes(),
+    head.status.code,
+    head.status.reason.as_bytes(),
     &Fields(&fields),
-    plan,
+    head.plan,
     tx,
-  )?;
-  if matches!(answer.body, Some(Body::Whole { .. })) {
-    respond::body(h1, &[octets], tx)?;
-    respond::finish(h1, tx)?;
+  )
+}
+
+/// The `Vary` of a response that states one of its own, joined to the machine's. `None` for one
+/// that does not.
+fn joined_vary(reply: &ReplyHead, head: &Head<'_>) -> Option<Vec<u8>> {
+  let own: Vec<&[u8]> = head
+    .own
+    .iter()
+    .filter(|field| field.is_vary() && !field.value.is_empty())
+    .map(|field| field.value)
+    .collect();
+  if own.is_empty() {
+    return None;
   }
-  Ok(())
+  let mut all: Vec<&[u8]> = reply.vary.map(str::as_bytes).into_iter().collect();
+  all.extend(own);
+  Some(all.join(&b", "[..]))
 }
 
 /// Answers a request that could not be read. h1-proto adds `Connection: close`, and refuses one
