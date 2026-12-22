@@ -1,7 +1,7 @@
 use smear_codegen::{
   Base, BaseForm, CodegenOptions, Derives, Downstream, ExternPackage, GenCx, Generator, HeldType,
   Item, ItemBody, Items, MemberState, PerDefinition, Plan, Plugin, PluginCx, Position, Run,
-  RustType, Scalar, TypeInfo, Written,
+  RustType, Scalar, SerdeOptions, TypeInfo, Written,
   build::{self, Directory, Runs, Schema},
   graphqlx::{Def, DefId, Layout, Limits, MemberId, Namespace, Options, Tier, schema},
   quote::{format_ident, quote},
@@ -522,6 +522,21 @@ fn main() -> Result<(), build::Failed> {
       Schema::new(&registered_gen, &registered_pkg, &[]).with_downstreams(&downstreams);
     build::write(&registered_schema, &Limits::new(), &Options::new(), file)?;
   }
+
+  // The `wire` tree: serde's traits on every item.
+  let wire_dir = Directory::read("wire", "schemas/wire", Layout::Flat, Tier::Std)
+    .expect("schemas/wire is readable");
+  wire_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let wire_gen = Base::new(
+    CodegenOptions::new()
+      .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+      .with_serde(Some(SerdeOptions::new())),
+  );
+  let wire_pkg = wire_dir.package();
+  let wire_schema = Schema::new(&wire_gen, &wire_pkg, &[]);
+  build::write(&wire_schema, &Limits::new(), &Options::new(), "wire.rs")?;
 
   Ok(())
 }

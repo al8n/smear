@@ -93,6 +93,26 @@ its own, a newtype, where they differ.
 `CodegenOptions::with_type_facts` says the same from Rust, and two things no directive states: that
 a type is `Default`, and an attribute for each field of it.
 
+## Serde
+
+`CodegenOptions::with_serde(Some(SerdeOptions::new()))` makes every item serde's `Serialize` and
+`Deserialize`, in the JSON that GraphQL speaks: the schema's names, `null` for an absent value, and a
+union or an interface's value told by `__typename`. A field of an input with a default in the schema
+reads a missing value as it; a field of an object does not. A field with a default in the schema and
+one of `@rust` reads as Rust's.
+
+The including crate turns on serde's feature `derive`, packvec's `serde`, and vitrina's `serde_1`
+for a `Presence` field.
+
+What it does not do:
+
+- `bytes` is written as packvec writes it, an array of numbers in JSON;
+- a 128-bit integer inside a union or an interface does not read back;
+- a type of another crate that asks more of its argument than serde's traits, such as a map that
+  hashes its key, does not compile under the bound: a hook writes the item's own;
+- a union of a generic object's instantiations, or of anything that is not an object, has no tag and
+  is refused.
+
 ## Absent, null and a value
 
 A nullable input field is an `Option`, which holds an absent field and a written null alike. With

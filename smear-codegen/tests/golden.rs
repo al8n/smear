@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 
 use smear_codegen::{
-  Base, CodegenOptions,
+  Base, CodegenOptions, SerdeOptions,
   build::Schema,
   graphqlx::{Layout, Limits, Options, Package, SourceFile, Tier, schema},
   quote::ToTokens,
@@ -592,5 +592,25 @@ fn switches() {
         "{expected}: {implemented:?}"
       );
     }
+  });
+}
+
+#[test]
+fn serde() {
+  let options = CodegenOptions::new()
+    .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+    .with_serde(Some(SerdeOptions::new()));
+  case("serde", options, |file| {
+    let tagged = app_module(file)
+      .iter()
+      .filter_map(|item| match item {
+        syn::Item::Enum(item) => Some(&item.attrs),
+        _ => None,
+      })
+      .flatten()
+      .filter(|attr| attr.to_token_stream().to_string().contains("__typename"))
+      .count();
+    // The union's enum and the interface's value enum.
+    assert_eq!(tagged, 2);
   });
 }

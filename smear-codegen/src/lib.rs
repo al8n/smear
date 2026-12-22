@@ -205,6 +205,12 @@
 //!   a missing key as `None`, and writes `None` as `null`. A GraphQL executor fills the default in;
 //!   the derive does not.
 //!
+//! # Serde
+//!
+//! [`CodegenOptions::with_serde`] makes every item serde's `Serialize` and `Deserialize`, in the
+//! JSON that GraphQL speaks. Under serde's derive alone, with no `with_serde`, a field with a default
+//! reads a missing key as `None`; the switch writes the default.
+//!
 //! # Features and the `analysis` fence
 //!
 //! The crate declares no Cargo feature: every generation switch is a runtime option. It turns

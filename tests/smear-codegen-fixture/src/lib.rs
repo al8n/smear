@@ -189,6 +189,20 @@ pub mod legacy {
   clippy::pedantic,
   clippy::nursery
 )]
+pub mod wire {
+  include!(concat!(env!("OUT_DIR"), "/wire.rs"));
+}
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
 pub mod registered {
   include!(concat!(env!("OUT_DIR"), "/registered.rs"));
 }

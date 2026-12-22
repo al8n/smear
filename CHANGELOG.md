@@ -29,6 +29,10 @@ All notable changes to Smear are documented in this file.
 - `smear-codegen`: a `Downstream` registers definitions, scalars bound to Rust types and routes from
   Rust, as GraphQLx source that `build::Schema::with_downstreams` adds to a build.
   `smear::schema::schema-extension-without-schema` can be waived.
+- `smear-codegen`: `CodegenOptions::with_serde` makes every generated item serde's `Serialize` and
+  `Deserialize`, under the schema's names, with a nullable value written as `null`, an input's
+  defaults read for missing fields, bounds on each generic item's parameters, and unions and
+  interfaces tagged by `__typename`.
 - `smear-codegen`: `Layer` says how the schema reads a member's type, layer by layer, whatever Rust
   type holds it: `GenCx::layers` and `PluginCx::layers`.
 - `smear-codegen-cli`: `smear-codegen explain` reads cargo's JSON messages and says which lines of
