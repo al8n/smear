@@ -488,3 +488,51 @@ fn two_names_one_spelling_reaches_are_refused() {
     refused[0]
   );
 }
+
+#[test]
+fn a_scope_marker_not_in_nfc_is_refused_at_the_root_package() {
+  use proc_macro2::{Ident, Span};
+  let analysis = analyze(&[("schema.graphqlx", "scalar Money\n")]);
+  let root = super::package_source(analysis.model(), analysis.model().root_package());
+  let name = |text: &str, raw: bool| {
+    if raw {
+      Ident::new_raw(text, Span::call_site())
+    } else {
+      Ident::new(text, Span::call_site())
+    }
+  };
+  for raw in [false, true] {
+    // Decomposed: rustc hands a macro the NFC name, so the marker cannot be published as named.
+    let output = generate(
+      &analysis,
+      &waive_query_root().with_scope(name("cafe\u{301}", raw)),
+    );
+    assert!(
+      output.diagnostics().iter().any(|diagnostic| {
+        diagnostic.code() == DiagnosticKind::ModelError.code()
+          && diagnostic.primary() == root
+          && diagnostic
+            .to_string()
+            .contains("not in Unicode normalization form C")
+      }),
+      "raw {raw}: {:#?}",
+      output.diagnostics()
+    );
+    assert!(output.file().is_none(), "raw {raw}");
+
+    // Composed: published, as the marker's name.
+    let output = generate(
+      &analysis,
+      &waive_query_root().with_scope(name("caf\u{e9}", raw)),
+    );
+    let file = parsed(&output);
+    let Some(syn::Item::Enum(scope)) = file.items.first() else {
+      panic!("raw {raw}: no scope marker: {:#?}", file.items);
+    };
+    assert_eq!(
+      scope.ident.to_string(),
+      if raw { "r#caf\u{e9}" } else { "caf\u{e9}" },
+      "raw {raw}"
+    );
+  }
+}

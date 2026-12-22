@@ -814,24 +814,7 @@ fn emit(
     EmittedTokens::Tokens { at, tokens, whose }
       if let Some(unspellable) = print::unspellable(&tokens) =>
     {
-      (
-        at,
-        match unspellable {
-          print::Unspellable::InvisibleGroup => format!(
-            "{whose} hold a group with no delimiter, which a macro's `$e:expr` leaves and no \
-             source spells: build them without one"
-          ),
-          print::Unspellable::ErrorLiteral => format!(
-            "{whose} hold proc-macro2's error literal `(/*ERROR*/)`, which rustc reads as an \
-             empty group and no source spells as a literal: build them without it"
-          ),
-          print::Unspellable::NotNfc(identifier) => format!(
-            "{whose} hold the identifier `{}`, which is not in Unicode normalization form C: rustc \
-             hands a macro its NFC spelling, so no text publishes it as emitted: spell it in NFC",
-            identifier.escape_default()
-          ),
-        },
-      )
+      (at, unspellable.describe(whose))
     }
     EmittedTokens::Tokens { at, tokens, whose } => match parse_items(tokens) {
       Ok(items) => {
