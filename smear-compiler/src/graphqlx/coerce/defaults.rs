@@ -1028,7 +1028,7 @@ impl Coercion<'_, '_, '_> {
     let mut found: Option<usize> = None;
     let mut at: usize = 0;
     while let Some(&Reached { need, .. }) = reached.get(at) {
-      if wanted(self, need) {
+      if wanted(&*self, need) {
         found = Some(at);
         break;
       }
