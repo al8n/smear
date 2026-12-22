@@ -20,6 +20,7 @@ pub(crate) mod interface;
 pub(crate) mod members;
 pub(crate) mod object;
 pub(crate) mod one_of;
+pub(crate) mod union;
 pub(crate) mod value_enum;
 
 /// Checks every `implements` entry on `def` (design §7.4, §7.6, T5, CG12).

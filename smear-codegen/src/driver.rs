@@ -1100,6 +1100,9 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         Kind::Other => generator.other(cx, def),
       }),
     };
+    if tables.disposition(id) == Disposition::Emit(Kind::Union) {
+      value_enum::check_names(&mut cx, def, &items);
+    }
     for item in cx.in_hook(|cx| generator.extra_items(cx, def)) {
       items.push(item);
     }

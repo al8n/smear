@@ -50,8 +50,7 @@ pub(crate) const WAIVABLE: &[Code] = &[
   // root. Pinned by `a_library_without_a_query_root_generates_once_the_code_is_waived`.
   schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
   // Keeps the union and its members, a member that is no object type included. Pinned by
-  // `a_waived_non_object_union_member_reaches_a_report_not_a_panic`. This release generates no
-  // union yet, whatever its members.
+  // `a_waived_non_object_union_member_is_a_variant`.
   schema::UNION_MEMBER_NOT_OBJECT,
 ];
 

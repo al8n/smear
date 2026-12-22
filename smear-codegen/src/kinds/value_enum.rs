@@ -6,14 +6,114 @@ use std::{
   rc::Rc,
 };
 
-use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Model, TypeExprId};
+use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Model, TypeExprId, TypeExprKind};
+use syn::{Ident, ext::IdentExt, parse_quote};
+use tokora::diagnostic::Location;
+use vitrina_codegen::{EnumModel, ItemModel, TryUnwrapSpec, UnwrapSpec, VariantModel, ViewImpl};
 
 use crate::{
-  DiagnosticKind, GenCx, RustType,
+  DiagnosticKind, GenCx, ItemBody, Items, RustType,
+  docs::of_definition,
+  kinds::{camel_allow_attr, families::VariantPlan},
   outline::Outline,
   rust_type::{Leaf, Lower},
+  types::generics::build_generics,
   walk::{Disposition, Kind},
 };
+
+/// The enum `ident` of `def`, a `@oneOf` or a union, with no variant yet.
+pub(crate) fn enum_model(cx: &GenCx<'_, '_>, def: Def<'_>, ident: Ident) -> EnumModel {
+  let mut model = EnumModel::new(ident)
+    .with_vis(parse_quote!(pub))
+    .with_crate_path(cx.options().vitrina())
+    .with_derives(cx.options().derives().value_enums())
+    .with_view_impl(ViewImpl::ByRef)
+    .with_item_attr(parse_quote!(#[allow(clippy::large_enum_variant)]));
+  let generics = build_generics(cx, def);
+  if !generics.params.is_empty() {
+    model.set_generics(generics);
+  }
+  model.set_docs(of_definition(cx, def, None));
+  if cx.tables().names().camel_allow(def.id()) {
+    model.push_item_attr(camel_allow_attr());
+  }
+  model
+}
+
+/// Gives `variant` the methods that `plan` leaves it: with no plan, all of them.
+pub(crate) fn add_families(variant: &mut VariantModel, plan: Option<&VariantPlan>) {
+  let families = variant.families_mut();
+  for &skipped in plan.map_or(&[][..], VariantPlan::skipped) {
+    families.push_skip(skipped);
+  }
+  if plan.is_none_or(VariantPlan::unwrap) {
+    families.push_unwrap(UnwrapSpec::new());
+  }
+  if plan.is_none_or(VariantPlan::try_unwrap) {
+    families.push_try_unwrap(TryUnwrapSpec::new());
+  }
+}
+
+/// Reports each variant of the union `def`'s enum, among `items`, whose name an earlier one has. It
+/// reads the enum as the hooks left it, since one may have renamed a variant, dropped it or added it.
+pub(crate) fn check_names(cx: &mut GenCx<'_, '_>, def: Def<'_>, items: &Items) {
+  let model = cx.model();
+  let name = cx.rust_name(def.id());
+  let Some(item) = items.iter().find_map(|item| match item.body() {
+    ItemBody::Model(ItemModel::Enum(item)) if Some(item.ident()) == name => Some(item),
+    _ => None,
+  }) else {
+    return;
+  };
+  // The members of each name, in order: the variants of that name are theirs, in that order.
+  let mut members: BTreeMap<String, Vec<TypeExprId>> = BTreeMap::new();
+  for &member in def.union_members() {
+    if let Some(name) = cx.union_variant(member) {
+      let named = members.entry(name.unraw().to_string()).or_default();
+      named.push(member);
+    }
+  }
+  // The first variant of each name, and how many have it.
+  let mut seen: BTreeMap<String, (Option<TypeExprId>, usize)> = BTreeMap::new();
+  for variant in item.variants() {
+    #[cfg(test)]
+    crate::steps::tick();
+    let name = variant.ident().unraw().to_string();
+    let member = |nth: usize| members.get(&name).and_then(|named| named.get(nth)).copied();
+    let Some((first, count)) = seen.get_mut(&name) else {
+      let first = member(0);
+      seen.insert(name, (first, 1));
+      continue;
+    };
+    let (first, later) = (*first, member(*count));
+    *count += 1;
+    let at = |member: Option<TypeExprId>| -> Location {
+      member.map_or_else(|| def.location(), |id| model.type_expr(id).location())
+    };
+    let named = |member: Option<TypeExprId>| match model.type_expr(member?).kind() {
+      TypeExprKind::Named(named) => Some(named.def()),
+      _ => None,
+    };
+    let help = if named(first).is_some() && named(first) == named(later) {
+      "rename one in the `union_member` hook"
+    } else {
+      "rename one where it is imported, `use geo::User as GeoUser`, or give one definition a Rust \
+       name with `@rust(name: \"…\")`, or rename one in the `union_member` hook"
+    };
+    let kind = DiagnosticKind::NameCollision;
+    cx.report(
+      Diagnostic::builder(kind.code(), at(later))
+        .severity(kind.severity())
+        .message(format!(
+          "two variants of the union `{}` are named `{name}`",
+          def.name()
+        ))
+        .label(at(first), "the first")
+        .help(help)
+        .build(),
+    );
+  }
+}
 
 /// Computes the least fixed point of `(value_enum, param_index)` pairs that have a well-founded
 /// (non-cyclic) use in Rust across all emitted generic value enums.

@@ -1,8 +1,8 @@
 //! Family plans (design §7.2) and Stage 10 method-name claims (design §6.3).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, MemberId};
+use smear_compiler::graphqlx::{Cx, Def, DefId, Diagnostic, MemberId, TypeExprId};
 use syn::{Ident, ext::IdentExt};
 use tokora::diagnostic::Location;
 use vitrina_codegen::{Family, MapRow, SetRow, VariantFamily, VecKey};
@@ -223,6 +223,8 @@ pub(crate) struct Claims {
   methods: BTreeMap<DefId, BTreeMap<String, Location>>,
   /// The variants of each interface's value enum, in the implementors' order.
   values: BTreeMap<DefId, Vec<VariantPlan>>,
+  /// The variant of each member of a union, but for one whose name an earlier one has.
+  unions: BTreeMap<TypeExprId, VariantPlan>,
 }
 
 /// The method names one item has given away, each with where what it was given to stands, `None` for
@@ -237,6 +239,7 @@ impl Claims {
       variants: BTreeMap::new(),
       methods: BTreeMap::new(),
       values: BTreeMap::new(),
+      unions: BTreeMap::new(),
     }
   }
 
@@ -277,6 +280,10 @@ impl Claims {
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
           claims.claim_value(&mut gen_cx, def_id);
         }
+        Disposition::Emit(Kind::Union) => {
+          let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
+          claims.claim_union(&mut gen_cx, def);
+        }
         _ => {}
       }
     }
@@ -303,6 +310,12 @@ impl Claims {
   /// The variants of the interface `def`'s value enum, in the implementors' order.
   pub(crate) fn value_variants(&self, def: DefId) -> &[VariantPlan] {
     self.values.get(&def).map_or(&[], Vec::as_slice)
+  }
+
+  /// The variant of `member`, a union's; `None` when its name is an earlier one's too, so that only a
+  /// hook's own name for it can stand.
+  pub(crate) fn union_variant(&self, member: TypeExprId) -> Option<&VariantPlan> {
+    self.unions.get(&member)
   }
 
   /// Records what `claimed`, `def`'s, gave to parts of the schema.
@@ -481,6 +494,32 @@ impl Claims {
       let plans = self.claim_variants(cx, def_id, &variants);
       self.values.insert(def_id, plans);
     }
+  }
+
+  /// Claims method names for the enum of the union `def`. A variant whose name an earlier one has
+  /// claims nothing: the finished enum is judged for that, once a hook may have renamed one.
+  fn claim_union(&mut self, cx: &mut GenCx<'_, '_>, def: Def<'_>) {
+    let (model, tables) = (cx.model(), cx.tables());
+    let mut taken = BTreeSet::new();
+    let named: Vec<(TypeExprId, String, &Ident)> = def
+      .union_members()
+      .iter()
+      .filter_map(|&member| {
+        let ident = tables.names().union_variant(member)?;
+        let name = ident.unraw().to_string();
+        taken.insert(name.clone()).then_some((member, name, ident))
+      })
+      .collect();
+    let variants: Vec<(Location, &str, Ident)> = named
+      .iter()
+      .map(|&(member, ref name, ident)| {
+        let at = model.type_expr(member).location();
+        (at, name.as_str(), ident.clone())
+      })
+      .collect();
+    let plans = self.claim_variants(cx, def.id(), &variants);
+    let members = named.iter().map(|&(member, ..)| member);
+    self.unions.extend(members.zip(plans));
   }
 
   /// Claims the method names of `def_id`'s value enum: the `is_` predicates of `variants`, then

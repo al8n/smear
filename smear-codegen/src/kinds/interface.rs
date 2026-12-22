@@ -6,7 +6,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Origin, TypeExprId};
 use syn::{Attribute, Expr, Ident, Path, Type, ext::IdentExt, parse_quote};
-use vitrina_codegen::{EnumModel, ItemModel, TryUnwrapSpec, UnwrapSpec, VariantModel, ViewImpl};
+use vitrina_codegen::{EnumModel, ItemModel, VariantModel, ViewImpl};
 
 use crate::{
   DiagnosticKind, GenCx, Item, Items,
@@ -14,7 +14,7 @@ use crate::{
   interfaces::getters::{Getter, answer, read},
   kinds::{
     camel_allow_attr, check_implements, deprecated_attr, is_deprecated, needs_snake_allow,
-    snake_allow_attr,
+    snake_allow_attr, value_enum::add_families,
   },
   names::{TYPENAME, is_camel_case},
   tree,
@@ -190,7 +190,7 @@ fn marker(cx: &mut GenCx<'_, '_>, def: Def<'_>, listers: &[(DefId, TypeExprId)])
       continue;
     }
     match tables.disposition(lister) {
-      Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Enum) => {
+      Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Enum | Kind::Union) => {
         impls.record_generated(lister);
       }
       Disposition::Emit(Kind::Interface) => {
@@ -199,7 +199,7 @@ fn marker(cx: &mut GenCx<'_, '_>, def: Def<'_>, listers: &[(DefId, TypeExprId)])
         }
       }
       // Its type parameters have no name in this tree, and it bounds none.
-      Disposition::Extern(Kind::Object | Kind::InputObject { .. } | Kind::Enum) => {
+      Disposition::Extern(Kind::Object | Kind::InputObject { .. } | Kind::Enum | Kind::Union) => {
         if let Some(path) = cx.path_to(lister) {
           match of.type_params().count() {
             0 => impls.record_concrete(&parse_quote!(#path)),
@@ -257,15 +257,7 @@ fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<Items> {
   for ((&object, &variant), plan) in objects.iter().zip(&variants).zip(plans) {
     let payload = cx.path_to(object)?;
     let mut variant = VariantModel::new(variant.clone()).with_payload(parse_quote!(#payload));
-    for &skipped in plan.skipped() {
-      variant.families_mut().push_skip(skipped);
-    }
-    if plan.unwrap() {
-      variant.families_mut().push_unwrap(UnwrapSpec::new());
-    }
-    if plan.try_unwrap() {
-      variant.families_mut().push_try_unwrap(TryUnwrapSpec::new());
-    }
+    add_families(&mut variant, Some(plan));
     model.push_variant(variant);
   }
   let mut items = Items::new().with(Item::model(at, ItemModel::Enum(model)));
