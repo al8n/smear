@@ -1,7 +1,14 @@
-use smear_compiler::graphqlx::{Collection, Tier};
+use smear_compiler::graphqlx::{Collection, Namespace, Tier, schema};
 use syn::{Path, Type, parse_quote};
+use tokora::diagnostic::{Diagnose, Location};
 
-use super::{Facts, canonical, canonical_path, is_option_path, is_option_type};
+use super::{
+  Facts, canonical, canonical_expr_path, canonical_path, is_option_path, is_option_type,
+};
+use crate::{
+  Base, CodegenOptions, DiagnosticKind, HeldType, Output, Plan, TypeFacts, TypeInfo,
+  test_support::{analyze_all, analyze_with_base, begin, generate, run_with, stating},
+};
 
 #[test]
 fn canonical_keys_join_what_section_3_4_lists() {
@@ -253,4 +260,239 @@ fn nested_custom_generic_normalization_is_linear() {
   assert_eq!(visits, DEPTH + 1, "each nested node must be visited once");
   assert!(key.as_str().contains("core :: primitive :: u8"), "{key:?}");
   assert!(key.as_str().starts_with("W < W <"), "{key:?}");
+}
+
+/// The options that waive the query root a library has not.
+fn waive_query_root() -> CodegenOptions {
+  CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+}
+
+/// The schema `body` with the base's directives.
+fn with_rust(body: &str) -> String {
+  format!("use ^::codegen::rust\n{body}")
+}
+
+/// The scalar `name` of `url::Url`, with `@rust(said)`.
+fn url(name: &str, said: &str) -> String {
+  format!("scalar {name} @extern(lang: \"rust\", type: \"url::Url\") @rust({said})\n")
+}
+
+/// One `fact-conflict`: where it stands, where its labels do, and its help.
+#[derive(Debug)]
+struct Reported {
+  at: usize,
+  labels: Vec<usize>,
+  help: String,
+}
+
+/// The `fact-conflict`s of `output`.
+fn conflicts(output: &Output) -> Vec<Reported> {
+  let start = |at: Location| at.span().expect("a span").start();
+  output
+    .diagnostics()
+    .iter()
+    .filter(|report| report.code() == DiagnosticKind::FactConflict.code())
+    .map(|report| Reported {
+      at: start(report.primary()),
+      labels: (0..report.labels())
+        .filter_map(|index| report.label(index))
+        .map(|label| start(label.location()))
+        .collect(),
+      help: report.help().expect("a help").to_owned(),
+    })
+    .collect()
+}
+
+/// What `text` generates under `options`.
+fn generated(text: &str, options: &CodegenOptions) -> Output {
+  generate(
+    &analyze_with_base(&[("schema.graphqlx", text)], options),
+    options,
+  )
+}
+
+#[test]
+fn two_scalars_that_disagree_conflict() {
+  let view = "view: \"&str\", via: \"url::Url::as_str\"";
+  let path = "view: \"&str\", via: \"url::Url::path\"";
+  let constant = "view: \"&str\", via: \"url::Url::as_str\", viaConst: true";
+  let rooted = "view: \"&str\", via: \"::url::Url::as_str\"";
+  let pair =
+    |first: &str, second: &str| with_rust(&format!("{}{}", url("A", first), url("B", second)));
+  let one = |ty: &str, said: &str| {
+    with_rust(&format!(
+      "scalar A @extern(lang: \"rust\", type: \"{ty}\") @rust({said})\n"
+    ))
+  };
+
+  for (text, conflict) in [
+    (pair(view, rooted), false),
+    (pair(view, path), true),
+    (pair(view, constant), true),
+    (pair("copy: true", view), true),
+    (pair("literal: \"crate::a\"", "literal: \"crate::b\""), true),
+    (
+      one(
+        "packvec::Utf8Bytes",
+        "view: \"&str\", via: \"packvec::Utf8Bytes::as_str\"",
+      ),
+      false,
+    ),
+    (one("Vec<u8>", "literal: \"crate::hex\""), false),
+  ] {
+    let found = conflicts(&generated(&text, &waive_query_root()));
+    assert_eq!(found.len(), usize::from(conflict), "{text}\n{found:#?}");
+  }
+
+  // The later of two arguments, labelled at the earlier.
+  let text = pair(view, path);
+  let found = conflicts(&generated(&text, &waive_query_root()));
+  let [report] = found.as_slice() else {
+    panic!("not one: {found:#?}");
+  };
+  assert_eq!(report.at, text.rfind("via:").expect("the second"));
+  assert_eq!(report.labels, [text.find("via:").expect("the first")]);
+  assert!(report.help.contains("a newtype"), "{}", report.help);
+
+  // Against the base's record, the argument is to be left out.
+  for text in [
+    one("String", "literal: \"crate::email\""),
+    one("String", "view: \"&str\", via: \"String::as_str\""),
+  ] {
+    let found = conflicts(&generated(&text, &waive_query_root()));
+    let [report] = found.as_slice() else {
+      panic!("not one: {text}\n{found:#?}");
+    };
+    assert!(
+      report.help.contains("leave the argument out"),
+      "{}",
+      report.help
+    );
+    assert!(!report.help.contains("newtype"), "{}", report.help);
+  }
+
+  // The Rust API against the schema stands at the schema's argument.
+  let options = waive_query_root()
+    .with_type_facts([TypeFacts::of("url::Url").with_view("&str", "url::Url::path")]);
+  let text = with_rust(&url("A", view));
+  let found = conflicts(&generated(&text, &options));
+  let [report] = found.as_slice() else {
+    panic!("not one: {found:#?}");
+  };
+  assert_eq!(report.at, text.find("via:").expect("the argument"));
+}
+
+#[test]
+fn a_scalars_facts_are_its_own_externs() {
+  let text = with_rust(&format!(
+    "{}schema @repr(for: Url, lang: \"rust\", type: \"String\") {{ query: Query }}\n\
+     type Query {{ u: Url! }}\n",
+    url("Url", "view: \"&str\", via: \"url::Url::as_str\""),
+  ));
+  let analysis = analyze_with_base(&[("schema.graphqlx", &text)], &waive_query_root());
+  let (tables, reported) = begin(&analysis, &waive_query_root());
+  assert!(reported.is_empty(), "{reported:#?}");
+
+  let facts = tables.facts();
+  let function = |ty: Type| {
+    let view = facts
+      .get_type(&ty)
+      .and_then(TypeInfo::view)
+      .expect("a view");
+    canonical_expr_path(view.func())
+  };
+  assert_eq!(
+    function(parse_quote!(url::Url)),
+    canonical_expr_path(&parse_quote!(url::Url::as_str))
+  );
+  assert_eq!(
+    function(parse_quote!(String)),
+    canonical_expr_path(&parse_quote!(String::as_str))
+  );
+}
+
+#[test]
+fn a_fact_past_the_tier_is_refused_where_it_is_used() {
+  let options = waive_query_root().with_tier(Some(Tier::Core));
+  let scalar = "scalar S @extern(lang: \"rust\", type: \"crate::S\") \
+                @rust(view: \"&str\", via: \"String::as_str\")\n";
+
+  let unused = generated(&with_rust(scalar), &options);
+  assert!(unused.file().is_some(), "{:#?}", unused.diagnostics());
+
+  let text = with_rust(&format!("{scalar}type Q {{ a: S! }}\n"));
+  let used = generated(&text, &options);
+  let refused: Vec<usize> = used
+    .diagnostics()
+    .iter()
+    .filter(|report| report.code() == DiagnosticKind::Unsupported.code())
+    .map(|report| report.primary().span().expect("a span").start())
+    .collect();
+  assert_eq!(refused, [text.find("S! }").expect("the position")]);
+}
+
+#[test]
+fn a_plans_facts_meet_the_schemas() {
+  let run = |said: &str| {
+    let text = with_rust(&format!(
+      "{}type Author {{ id: Int }}\ntype Post {{ a: Author!  u: Url! }}\n",
+      url("Url", said)
+    ));
+    let analysis = analyze_with_base(&[("schema.graphqlx", &text)], &waive_query_root());
+    let author = analysis
+      .model()
+      .lookup(Namespace::Type, "^::app::Author")
+      .expect("`Author`");
+    let mut plan = Plan::new(&analysis);
+    plan.hold_as(
+      author,
+      HeldType::new(parse_quote!(url::Url)).with_info(TypeInfo::new().with_copy(true)),
+    );
+    let output = run_with(&Base::new(waive_query_root()), plan, &analysis);
+    (conflicts(&output), output.file().is_some(), text)
+  };
+
+  // Two facts of one thing that differ.
+  let (found, _, text) = run("view: \"&str\", via: \"url::Url::as_str\"");
+  let [report] = found.as_slice() else {
+    panic!("not one: {found:#?}");
+  };
+  assert_eq!(report.at, text.find("view:").expect("the argument"));
+
+  // Two that agree are one record.
+  let (found, written, _) = run("copy: true");
+  assert!(found.is_empty() && written, "{found:#?}");
+
+  // A fact that the plan does not state joins it.
+  let (found, written, _) = run("literal: \"crate::url\"");
+  assert!(found.is_empty() && written, "{found:#?}");
+}
+
+#[test]
+fn a_stated_packages_strings_are_spelled_from_outside() {
+  let options = stating(&[("ops", "::ops_items")]);
+  for (said, refused) in [
+    ("view: \"&str\", via: \"crate::as_str\"", Some("via:")),
+    ("literal: \"parse\"", Some("literal:")),
+    ("view: \"&str\", via: \"::ops_items::as_str\"", None),
+  ] {
+    let ops = format!(
+      "use ^::codegen::rust\n\
+       scalar S @extern(lang: \"rust\", type: \"::ops_items::S\") @rust({said})\n"
+    );
+    let analysis = analyze_all(&[("app", "type Q { n: Int }\n"), ("ops", &ops)]);
+    let output = generate(&analysis, &options);
+    let found: Vec<usize> = output
+      .diagnostics()
+      .iter()
+      .filter(|report| report.code() == DiagnosticKind::InvalidRustType.code())
+      .map(|report| report.primary().span().expect("a span").start())
+      .collect();
+    let expected: Vec<usize> = refused
+      .map(|argument| ops.find(argument).expect("the argument"))
+      .into_iter()
+      .collect();
+    assert_eq!(found, expected, "{said}: {:#?}", output.diagnostics());
+    assert_eq!(output.file().is_some(), refused.is_none(), "{said}");
+  }
 }

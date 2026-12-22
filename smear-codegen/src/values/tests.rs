@@ -289,7 +289,7 @@ fn a_value_needing_a_dropped_builder_is_unlowered() {
 }
 
 #[test]
-fn a_custom_scalars_literal_is_unlowered_until_part_2() {
+fn a_custom_scalars_literal_needs_a_constructor() {
   let analysis = analyze(&[(
     "schema.graphqlx",
     "scalar Date @extern(lang: \"rust\", type: \"crate::Date\")\n\
@@ -306,6 +306,115 @@ fn a_custom_scalars_literal_is_unlowered_until_part_2() {
   let help = unlowered[0].help().expect("help");
   assert!(help.contains("@rust(literal:"), "{help}");
   assert!(help.contains("@rust(default:"), "{help}");
+
+  let out = generate_text(
+    "use ^::codegen::rust\n\
+     scalar Date @extern(lang: \"rust\", type: \"crate::Date\") @rust(literal: \"crate::date\")\n\
+     input Q { d: Date! = \"2026-01-01\" }\n",
+    &waive_query_root(),
+  );
+  assert!(
+    compact(&out).contains(&compact_expr(parse_quote!(crate::date("2026-01-01")))),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_literal_lowers_through_its_constructor() {
+  let scalar =
+    |said: &str| format!("scalar D @extern(lang: \"rust\", type: \"crate::D\") @rust({said})\n");
+  let plain = scalar("literal: \"crate::d\"");
+  let generic = "scalar G<T> @extern(lang: \"rust\", type: \"crate::G\") \
+                 @rust(literal: \"crate::g\")\n";
+  let id = "schema @repr(for: id, lang: \"rust\", type: \"String\") { query: Query }\n\
+            type Query { ok: Int }\n";
+  let lowered = |types: &str, body: &str| {
+    generate_text(
+      &format!("use ^::codegen::rust\n{types}{body}\n"),
+      &waive_query_root(),
+    )
+  };
+  let cases: [(&str, &str, Expr); 11] = [
+    (
+      &plain,
+      "input I { d: D! = \"a\\n\\\"b\\\"\" }",
+      parse_quote!(crate::d("a\n\"b\"")),
+    ),
+    (
+      &plain,
+      "input I { d: D! = \"\"\"\n    a\n      b\n    \"\"\" }",
+      parse_quote!(crate::d("a\n  b")),
+    ),
+    (
+      &plain,
+      "input I { d: D! = 1e3 }",
+      parse_quote!(crate::d("1e3")),
+    ),
+    (
+      &plain,
+      "input I { d: D! = true }",
+      parse_quote!(crate::d("true")),
+    ),
+    (
+      &plain,
+      "input I { d: D! = [1, { a: \"x\" }] }",
+      parse_quote!(crate::d("[1, { a: \"x\" }]")),
+    ),
+    (
+      &plain,
+      "input I { d: D = null }",
+      parse_quote!(::core::option::Option::None),
+    ),
+    (
+      &plain,
+      "input I { d: D = 5 }",
+      parse_quote!(::core::option::Option::Some(crate::d("5"))),
+    ),
+    (
+      &plain,
+      "input I { d: [D!]! = [1, 2] }",
+      parse_quote!(::std::vec![crate::d("1"), crate::d("2")]),
+    ),
+    (
+      id,
+      "input I { d: ID! = 0x10 }",
+      parse_quote!(::std::string::String::from("16")),
+    ),
+    (
+      generic,
+      "input I { d: G<Int!>! = 1 }",
+      parse_quote!(crate::g("1")),
+    ),
+    (
+      generic,
+      "input I<T = Int> { x: G<T> = 1 }",
+      parse_quote!(::core::option::Option::Some(crate::g("1"))),
+    ),
+  ];
+  for (types, body, expected) in cases {
+    let out = lowered(types, body);
+    assert!(
+      compact(&out).contains(&compact_expr(expected)),
+      "{body}:\n{out}"
+    );
+  }
+
+  // A `const fn` constructor leaves `new` `const`, and another does not.
+  let constant = scalar("literal: \"crate::d\", literalConst: true");
+  let out = lowered(&constant, "input I { d: D! = 5 }");
+  assert!(
+    compact(&out).contains(&compact_expr(parse_quote!(const { crate::d("5") }))),
+    "{out}"
+  );
+  let parsed = syn::parse_file(&out).unwrap();
+  assert!(new_is_const(app_items(&parsed), "I"));
+  let out = lowered(&plain, "input I { d: D! = 5 }");
+  let parsed = syn::parse_file(&out).unwrap();
+  assert!(!new_is_const(app_items(&parsed), "I"));
+
+  // A bare parameter is a parameter of `new`, and no constructor is asked.
+  let out = lowered(generic, "input I<T = Int> { x: T = 1 }");
+  assert!(!compact(&out).contains("crate::g"), "{out}");
 }
 
 #[test]

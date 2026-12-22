@@ -24,6 +24,111 @@ pub fn next_counter() -> i32 {
 #[derive(Debug, Clone)]
 pub struct Inline<T>(pub T);
 
+/// The types of the fixture's own that the `facts` tree says something of.
+pub mod facts_types {
+  use core::{borrow::Borrow, marker::PhantomData};
+  use std::collections::BTreeMap;
+
+  /// A `Copy` type with a `const` constructor.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub struct Cents(pub i32);
+
+  /// The constructor of [`Cents`].
+  ///
+  /// # Panics
+  ///
+  /// If `text` is not digits.
+  pub const fn cents(text: &str) -> Cents {
+    let digits = text.as_bytes();
+    assert!(!digits.is_empty(), "cents are digits");
+    let (mut at, mut value) = (0, 0);
+    while at < digits.len() {
+      assert!(digits[at].is_ascii_digit(), "cents are digits");
+      value = value * 10 + (digits[at] - b'0') as i32;
+      at += 1;
+    }
+    Cents(value)
+  }
+
+  /// A type that views as its `str`.
+  #[derive(Debug, Clone)]
+  pub struct Url(String);
+
+  impl Url {
+    /// The text.
+    pub fn as_str(&self) -> &str {
+      &self.0
+    }
+  }
+
+  /// The constructor of [`Url`].
+  pub fn url(text: &str) -> Url {
+    Url(text.to_owned())
+  }
+
+  /// A generic wrapper, whose text is its first field.
+  #[derive(Debug, Clone)]
+  pub struct Tagged<T>(pub String, pub PhantomData<T>);
+
+  /// The constructor of [`Tagged`].
+  pub fn tagged<T>(text: &str) -> Tagged<T> {
+    Tagged(text.to_owned(), PhantomData)
+  }
+
+  /// A map of the fixture's own.
+  #[derive(Debug, Clone)]
+  pub struct Table<K, V>(pub BTreeMap<K, V>);
+
+  impl<K: Ord, V> Default for Table<K, V> {
+    fn default() -> Self {
+      Self(BTreeMap::new())
+    }
+  }
+
+  impl<K: Ord, V> vitrina::Mapping for Table<K, V> {
+    type Key = K;
+    type Value = V;
+
+    fn len(&self) -> usize {
+      self.0.len()
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+      self.0.insert(key, value)
+    }
+
+    fn retain<P: FnMut(&K, &mut V) -> bool>(&mut self, pred: P) {
+      self.0.retain(pred);
+    }
+
+    fn clear(&mut self) {
+      self.0.clear();
+    }
+  }
+
+  impl<K, V, Q> vitrina::MapLookup<Q> for Table<K, V>
+  where
+    K: Ord + Borrow<Q>,
+    Q: ?Sized + Ord,
+  {
+    fn get(&self, key: &Q) -> Option<&V> {
+      self.0.get(key)
+    }
+
+    fn get_mut(&mut self, key: &Q) -> Option<&mut V> {
+      self.0.get_mut(key)
+    }
+
+    fn contains_key(&self, key: &Q) -> bool {
+      self.0.contains_key(key)
+    }
+
+    fn remove(&mut self, key: &Q) -> Option<V> {
+      self.0.remove(key)
+    }
+  }
+}
+
 #[allow(
   dead_code,
   missing_docs,
@@ -134,4 +239,18 @@ pub mod borrowed {
 )]
 pub mod planned {
   include!(concat!(env!("OUT_DIR"), "/planned.rs"));
+}
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod facts {
+  include!(concat!(env!("OUT_DIR"), "/facts.rs"));
 }

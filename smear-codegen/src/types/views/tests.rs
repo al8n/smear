@@ -1,11 +1,12 @@
 use quote::ToTokens;
 use smear_compiler::graphqlx::{DefId, MemberId, Model, Namespace, schema};
 use syn::{Type, parse_quote};
+use tokora::diagnostic::Diagnose;
 use vitrina_codegen::{PinnedView, ViewSpec};
 
 use crate::{
-  CodegenOptions, Derives, Role, RoleView, RustType, Shape,
-  test_support::{analyze, analyze_with_base, begin},
+  CodegenOptions, Derives, DiagnosticKind, Role, RoleView, RustType, Shape,
+  test_support::{analyze, analyze_with_base, begin, generate},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -481,5 +482,150 @@ fn a_presence_is_viewed_as_an_option_is() {
     assert_eq!(ty.view(Role::Mut), &by_mut, "{name}");
     assert_eq!(ty.view(Role::Ref), &by_ref, "{name}");
     assert_eq!(ty.view(Role::RefMut), &by_mut, "{name}");
+  }
+}
+
+/// The tables of `body`, a schema that writes `@rust`, which must report nothing.
+fn tables_of(body: &str) -> (smear_compiler::graphqlx::Analysis, crate::driver::Tables) {
+  let text = format!("use ^::codegen::rust\n{body}");
+  let analysis = analyze_with_base(&[("schema.graphqlx", &text)], &waive_query_root());
+  let (tables, reported) = begin(&analysis, &waive_query_root());
+  assert!(reported.is_empty(), "{reported:#?}");
+  (analysis, tables)
+}
+
+/// The function and the view type that `rt`'s getter is pinned to, printed; `None` for a view that
+/// is not pinned.
+fn pinned(rt: &RustType) -> Option<(String, String)> {
+  match rt.view(Role::Get).spec() {
+    ViewSpec::Pinned(view) => Some((view.func().to_token_stream().to_string(), ty_str(view.ty()))),
+    _ => None,
+  }
+}
+
+/// What [`pinned`] answers for the function `function` and the view type `view`.
+fn through(function: &str, view: Type) -> Option<(String, String)> {
+  let function: syn::ExprPath = syn::parse_str(function).expect("a path");
+  Some((function.to_token_stream().to_string(), ty_str(&view)))
+}
+
+/// The diagnostics of `body` of the kind `kind`, by where each starts in the text, and the text.
+fn placed(body: &str, kind: DiagnosticKind) -> (String, Vec<usize>) {
+  let text = format!("use ^::codegen::rust\n{body}");
+  let analysis = analyze_with_base(&[("schema.graphqlx", &text)], &waive_query_root());
+  let output = generate(&analysis, &waive_query_root());
+  let found = output
+    .diagnostics()
+    .iter()
+    .filter(|report| report.code() == kind.code())
+    .map(|report| report.primary().span().expect("a span").start())
+    .collect();
+  (text, found)
+}
+
+/// A scalar of `url::Url` that views as its `str`.
+const URL: &str = "scalar Url @extern(lang: \"rust\", type: \"url::Url\") \
+                   @rust(view: \"&str\", via: \"url::Url::as_str\")\n";
+
+#[test]
+fn a_recorded_view_follows_the_rust_type() {
+  let (analysis, tables) = tables_of(&format!(
+    "{URL}type Query {{\n\
+       a: Url!\n\
+       b: Url\n\
+       c: String! @repr(lang: \"rust\", type: \"::url::Url\")\n\
+       d: [Url!]!\n\
+       e: Url! @heap\n\
+     }}\n"
+  ));
+  let model = analysis.model();
+  let rt = |name| field_rt(&tables, model, "^::app::Query", name);
+  let as_str = || through("url::Url::as_str", parse_quote!(&::core::primitive::str));
+
+  assert_eq!(pinned(rt("a")), as_str());
+  assert_eq!(pinned(rt("b")), as_str());
+  assert_eq!(pinned(rt("c")), as_str());
+  assert_eq!(
+    pinned(rt("d")).map(|(_, view)| view),
+    Some(ty_str(&parse_quote!(&[url::Url])))
+  );
+  // A `Box` views as `&T`.
+  assert!(matches!(rt("e").view(Role::Get).spec(), ViewSpec::Trait));
+}
+
+#[test]
+fn one_type_views_in_one_way() {
+  let scalars = "scalar ByteBag @extern(lang: \"rust\", type: \"crate::Bag<u8>\") \
+                 @rust(view: \"&[u8]\", via: \"crate::bytes\")\n\
+                 scalar Bag<T> @extern(lang: \"rust\", type: \"crate::Bag\") \
+                 @rust(literal: \"crate::bag\")\n";
+  let (analysis, tables) = tables_of(&format!(
+    "{scalars}type Query {{ a: ByteBag!  b: Bag<u8!>!  p: P<Int> }}\ntype P<T> {{ c: Bag<T>! }}\n"
+  ));
+  let model = analysis.model();
+  let rt = |owner, name| field_rt(&tables, model, owner, name);
+  let bytes = || through("crate::bytes", parse_quote!(&[::core::primitive::u8]));
+
+  assert_eq!(pinned(rt("^::app::Query", "a")), bytes());
+  assert_eq!(pinned(rt("^::app::Query", "b")), bytes());
+  assert!(matches!(
+    rt("^::app::P", "c").view(Role::Get).spec(),
+    ViewSpec::ByRef
+  ));
+
+  // The whole type's record is the narrower, and it has no constructor.
+  let body = format!("{scalars}input I {{ b: Bag<u8!>! = 1 }}\n");
+  let (_, found) = placed(&body, DiagnosticKind::UnloweredValue);
+  assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn a_generic_scalar_has_no_view() {
+  let body = "scalar Bag<T> @extern(lang: \"rust\", type: \"crate::Bag\") \
+              @rust(view: \"&[T]\", via: \"crate::Bag::as_slice\")\n";
+  let (text, found) = placed(body, DiagnosticKind::Unsupported);
+  assert_eq!(found, [text.find("view:").expect("the argument")]);
+}
+
+#[test]
+fn a_recorded_view_does_not_reach_inside_a_presence() {
+  let (analysis, tables) = tables_of(&format!(
+    "{URL}input I {{ a: Url @rust(presence: true)  b: String @rust(presence: true) }}\n"
+  ));
+  let model = analysis.model();
+  let view = |name| pinned(field_rt(&tables, model, "^::app::I", name)).map(|(_, view)| view);
+
+  assert_eq!(
+    view("a"),
+    Some(ty_str(&parse_quote!(::vitrina::Presence<&url::Url>)))
+  );
+  assert_eq!(
+    view("b"),
+    Some(ty_str(&parse_quote!(
+      ::vitrina::Presence<&::core::primitive::str>
+    )))
+  );
+}
+
+#[test]
+fn no_item_captures_a_name_of_a_fact() {
+  let text = "use ^::codegen::rust\n\
+              type String { a: Int }\n\
+              type u8 { a: Int }\n\
+              scalar S @extern(lang: \"rust\", type: \"crate::S\") \
+              @rust(view: \"&[u8]\", via: \"String::as_bytes\", literal: \"String::from\")\n\
+              input I { s: S! = \"x\" }\n";
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], &waive_query_root());
+  let output = generate(&analysis, &waive_query_root());
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+  let compact: std::string::String = file.split_whitespace().collect();
+  for absolute in [
+    "&[::core::primitive::u8]",
+    "::std::string::String::as_bytes(",
+    "::std::string::String::from(\"x\")",
+  ] {
+    assert!(compact.contains(absolute), "{absolute}:\n{file}");
   }
 }

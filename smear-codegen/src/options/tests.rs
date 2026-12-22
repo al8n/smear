@@ -5,8 +5,11 @@ use quote::format_ident;
 use smear_compiler::graphqlx::{Tier, schema};
 use syn::{Ident, Path, parse_quote};
 
-use super::{BaseForm, BaseNames, CodegenOptions, Derives, fill};
-use crate::{Base, Generator};
+use super::{BaseForm, BaseNames, CodegenOptions, Derives, TypeFacts, fill};
+use crate::{
+  Base, Generator,
+  test_support::{analyze_with_base, generate},
+};
 
 /// `names` as paths, each parsed from its text.
 fn paths(names: &[&str]) -> Vec<Path> {
@@ -258,4 +261,147 @@ fn the_bases_file_is_a_graphqlx_file() {
   for path in ["codegen.graphqlx", "sub/codegen.graphqlx", "a.b.graphqlx"] {
     assert_eq!(BaseNames::new().with_file(path).file(), path);
   }
+}
+
+/// The file `schema` generates under `options`.
+fn file_of(schema_text: &str, options: &CodegenOptions) -> String {
+  let analysis = analyze_with_base(&[("schema.graphqlx", schema_text)], options);
+  let output = generate(&analysis, options);
+  output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()))
+    .to_owned()
+}
+
+/// The options that waive the query root a library has not.
+fn waive_query_root() -> CodegenOptions {
+  CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+}
+
+#[test]
+fn the_rust_api_records_the_same_facts() {
+  let page = "input Page { home: Url! = \"https://a.example\" }\n";
+  let directive = format!(
+    "use ^::codegen::rust\n\
+     scalar Url @extern(lang: \"rust\", type: \"url::Url\") \
+     @rust(view: \"&str\", via: \"url::Url::as_str\", literal: \"crate::url\")\n{page}"
+  );
+  let bare = format!("scalar Url @extern(lang: \"rust\", type: \"url::Url\")\n{page}");
+  let api = waive_query_root().with_type_facts([TypeFacts::of("url::Url")
+    .with_view("&str", "url::Url::as_str")
+    .with_literal("crate::url")]);
+  assert_eq!(
+    file_of(&bare, &api),
+    file_of(&directive, &waive_query_root())
+  );
+}
+
+#[test]
+fn the_rust_api_states_default_and_attributes() {
+  let options = waive_query_root().with_type_facts([TypeFacts::of("crate::Cents")
+    .with_default()
+    .with_field_attr("#[doc(hidden)]")]);
+  let file = file_of(
+    "scalar Cents @extern(lang: \"rust\", type: \"crate::Cents\")\n\
+     input P { a: Cents!  b: Cents  c: [Cents!]! }\n",
+    &options,
+  );
+  let compact: String = file.split_whitespace().collect();
+  assert!(compact.contains("fnclear_a("), "{file}");
+
+  let parsed = syn::parse_file(&file).expect("the file parses");
+  let hidden: Vec<std::string::String> = parsed
+    .items
+    .iter()
+    .filter_map(|item| match item {
+      syn::Item::Mod(module) => module.content.as_ref(),
+      _ => None,
+    })
+    .flat_map(|(_, items)| items)
+    .filter_map(|item| match item {
+      syn::Item::Struct(item) if item.ident == "P" => Some(&item.fields),
+      _ => None,
+    })
+    .flatten()
+    .filter(|field| {
+      field
+        .attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("doc") && matches!(attr.meta, syn::Meta::List(_)))
+    })
+    .filter_map(|field| field.ident.as_ref().map(ToString::to_string))
+    .collect();
+  assert_eq!(hidden, ["a", "b"], "{file}");
+}
+
+#[test]
+fn bad_text_panics_at_the_setter() {
+  /// A setter that takes one text.
+  type Setter = fn(&str);
+  let setters: [(&str, Setter, &str, &str); 7] = [
+    ("of", |text| drop(TypeFacts::of(text)), "gen::T", "a"),
+    (
+      "of_generic",
+      |text| drop(TypeFacts::of_generic(text, 1)),
+      "gen::T",
+      "a",
+    ),
+    (
+      "with_view",
+      |text| drop(TypeFacts::of("a::B").with_view(text, "a::b")),
+      "&gen",
+      "a",
+    ),
+    (
+      "with_const_view",
+      |text| drop(TypeFacts::of("a::B").with_const_view("&str", text)),
+      "gen::f",
+      "a",
+    ),
+    (
+      "with_literal",
+      |text| drop(TypeFacts::of("a::B").with_literal(text)),
+      "gen::f",
+      "a",
+    ),
+    (
+      "with_const_literal",
+      |text| drop(TypeFacts::of("a::B").with_const_literal(text)),
+      "gen::f",
+      "a",
+    ),
+    (
+      "with_field_attr",
+      |text| drop(TypeFacts::of("a::B").with_field_attr(text)),
+      "#[gen]",
+      "#[a]",
+    ),
+  ];
+  let panics = |setter: Setter, text: &str| -> std::string::String {
+    let payload = catch_unwind(|| setter(text)).expect_err("a panic");
+    payload
+      .downcast_ref::<std::string::String>()
+      .expect("a message")
+      .clone()
+  };
+  for (name, setter, bare, shape) in setters {
+    // Text that does not parse, a bare `gen`, and a fragment that would parse but for its length.
+    for text in ["a b", bare] {
+      let message = panics(setter, text);
+      assert!(message.contains(text), "{name}: {message}");
+    }
+    let long = if shape == "#[a]" {
+      format!("#[a{}]", "::a".repeat(86))
+    } else {
+      format!("a{}", "::a".repeat(86))
+    };
+    let message = panics(setter, &long);
+    assert!(
+      message.contains(&long.len().to_string()),
+      "{name}: {message}"
+    );
+  }
+
+  let generic = catch_unwind(|| TypeFacts::of_generic("a::B", 1).with_view("&str", "a::b"));
+  assert!(generic.is_err());
 }
