@@ -96,6 +96,11 @@ impl<A: App> Connection<A> {
     if !written {
       return;
     }
+    if plan == respond::Plan::CloseDelimited
+      && let Some(http) = self.phase.http_mut()
+    {
+      http.until_close = true;
+    }
     let Some(download) = self.download(exchange) else {
       return;
     };

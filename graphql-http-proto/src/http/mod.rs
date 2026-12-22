@@ -70,6 +70,9 @@ pub(crate) struct Http<A: App> {
   pub(crate) rest: Rest,
   /// Heads ever taken.
   pub(crate) heads: u64,
+  /// The last response is a file whose end is the end of the connection, since nobody knows its
+  /// length and its client knows no chunks. Nothing sets this back: no other response follows.
+  pub(crate) until_close: bool,
 }
 
 impl<A: App> Http<A> {
@@ -79,6 +82,7 @@ impl<A: App> Http<A> {
       exchange: None,
       rest: Rest::Starved,
       heads: 0,
+      until_close: false,
     }
   }
 
@@ -90,6 +94,12 @@ impl<A: App> Http<A> {
   /// How many heads were taken so far.
   pub(crate) const fn heads(&self) -> u64 {
     self.heads
+  }
+
+  /// Whether a cut would leave the client with a part of a file that it takes for all of it: the
+  /// file ends with the connection, and either has not ended or was `written` out in part alone.
+  pub(crate) const fn would_pass_for_whole(&self, written: bool) -> bool {
+    self.until_close && (self.exchange.is_some() || !written)
   }
 
   /// Begins no other exchange. One in flight goes on to its answer.

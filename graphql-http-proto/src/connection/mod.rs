@@ -537,13 +537,25 @@ impl<A: App> Connection<A> {
   }
 
   /// Cuts the connection, whose operations end as `why`.
+  ///
+  /// A client can tell from the framing that its response was cut, unless the response ends with
+  /// the connection. Then the transport itself has to say so, by a reset.
   fn cut_as(&mut self, why: EndReason) {
+    let written = self.tx.is_empty();
+    let passes_for_whole = self
+      .phase
+      .http()
+      .is_some_and(|http| http.would_pass_for_whole(written));
     self.leave(why);
     self.cut_socket(why);
     self.tx.clear();
     self.input.clear();
     self.end_http();
-    self.raise(TransportState::Closed);
+    self.raise(if passes_for_whole {
+      TransportState::Abort
+    } else {
+      TransportState::Closed
+    });
   }
 
   /// Takes what a driver reported, or refuses it when it cannot be true.

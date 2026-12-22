@@ -122,6 +122,7 @@ impl<A: App> Connection<A> {
       exchange,
       rest,
       heads,
+      until_close,
     } = match mem::replace(&mut self.phase, Phase::Switching) {
       Phase::Http(http) => http,
       phase @ (Phase::WebSocket(_) | Phase::Switching) => {
@@ -139,6 +140,7 @@ impl<A: App> Connection<A> {
           exchange,
           rest,
           heads,
+          until_close,
         });
         self.answer(&Answer::bare(status_of(&refusal)), EndReason::Closed);
         return;
