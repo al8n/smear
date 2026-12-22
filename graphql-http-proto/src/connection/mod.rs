@@ -259,6 +259,10 @@ impl<A: App> Connection<A> {
 
   /// Reports that the client's side has ended: it will send nothing more. It may still read, so
   /// what is owed is still written.
+  ///
+  /// Nobody can tell it from a client that has gone, though. So an operation that runs has
+  /// `abandoned_timeout` from here on. An event stream ends at once, unless it is a mutation's that
+  /// has begun.
   pub fn handle_eof(&mut self, now: Now) {
     self.turn(now, |connection| {
       connection.eof = true;
@@ -542,7 +546,8 @@ impl<A: App> Connection<A> {
   ///
   /// The transport can be over first. A mutation that has begun runs to its result although its
   /// client is gone: its root fields run one after another, and one that is cut leaves half of its
-  /// writes behind. It has `drain_timeout` for that, or what is left of a shutdown's grace.
+  /// writes behind. It has `drain_timeout` for that, or what is left of a time it had been given or
+  /// of a shutdown's grace.
   ///
   /// No event says that a mutation outlives its client. A driver sees it here: the
   /// [`transport`](Self::transport) is over, and this is still false. The mutation's

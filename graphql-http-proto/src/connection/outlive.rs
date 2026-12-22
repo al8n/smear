@@ -39,10 +39,17 @@ impl Outliving {
 }
 
 impl<A: App> Connection<A> {
-  /// `drain_timeout` from now on, for what ends as `why` when it is over.
+  /// The time from now on of what ends as `why` when it is over. It is `abandoned_timeout` where
+  /// the client has only closed its side, which is what ends an operation as `Cancelled` here, and
+  /// `drain_timeout` for every other reason.
   pub(crate) fn spare(&self, why: EndReason) -> Spared {
+    let length = if why == EndReason::Cancelled {
+      self.options.abandoned_timeout()
+    } else {
+      self.options.drain_timeout()
+    };
     Spared {
-      until: Bound::after(self.options.drain_timeout(), self.clock.mono()),
+      until: Bound::after(length, self.clock.mono()),
       why,
     }
   }

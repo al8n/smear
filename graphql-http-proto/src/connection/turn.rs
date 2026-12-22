@@ -62,7 +62,7 @@ impl<A: App> Connection<A> {
   /// own work. Nothing else does.
   pub(super) fn settle(&mut self) {
     // Before the pump, which would read the end of input inside a request's content as a violation.
-    self.end_unwanted_stream();
+    self.end_unwanted();
     self.pump();
     // Behind the pump, which may have just made the connection a WebSocket.
     self.move_socket();

@@ -46,6 +46,7 @@ const DEFAULT_SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 const DEFAULT_DISCARD_MAX: u64 = 1_048_576;
 const DEFAULT_LINGER_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_ABANDONED_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SPLICE_CHUNK_MAX: NonZeroU32 = nz(4_194_304);
 
 /// The smallest input buffer that is honoured. A request head is consumed whole, so a buffer below
@@ -256,6 +257,8 @@ pub struct Options {
   linger_timeout: Duration,
   #[cfg_attr(feature = "serde", serde(default = "default_drain_timeout"))]
   drain_timeout: Duration,
+  #[cfg_attr(feature = "serde", serde(default = "default_abandoned_timeout"))]
+  abandoned_timeout: Duration,
   #[cfg_attr(feature = "serde", serde(default = "default_splice_chunk_max"))]
   splice_chunk_max: NonZeroU32,
   #[cfg_attr(feature = "serde", serde(default))]
@@ -438,6 +441,11 @@ const fn default_drain_timeout() -> Duration {
 }
 
 #[cfg(feature = "serde")]
+const fn default_abandoned_timeout() -> Duration {
+  DEFAULT_ABANDONED_TIMEOUT
+}
+
+#[cfg(feature = "serde")]
 const fn default_splice_chunk_max() -> NonZeroU32 {
   DEFAULT_SPLICE_CHUNK_MAX
 }
@@ -489,6 +497,7 @@ impl Options {
       discard_max: DEFAULT_DISCARD_MAX,
       linger_timeout: DEFAULT_LINGER_TIMEOUT,
       drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+      abandoned_timeout: DEFAULT_ABANDONED_TIMEOUT,
       splice_chunk_max: DEFAULT_SPLICE_CHUNK_MAX,
       cors: CorsPolicy::default(),
       ws_allowed_origins: None,
@@ -772,6 +781,22 @@ impl Options {
     self
   }
 
+  /// Sets how long an operation still runs once its client has closed its side of an HTTP
+  /// connection (default 30 s). Its answer is still written if it comes in time.
+  ///
+  /// Nobody can tell such a client from one that has gone. Zero takes it for gone at once: what
+  /// waits for anything then is not answered with its result, whoever still reads.
+  ///
+  /// It counts from the end of the client's input, or from where the operation begins behind that.
+  /// It bounds a query and a mutation that has begun. On an event stream it bounds the mutation
+  /// alone, since anything else ends there with the client's input. A download is not bounded by
+  /// it, and neither is a question that the application has not answered.
+  #[must_use]
+  pub const fn with_abandoned_timeout(mut self, timeout: Duration) -> Self {
+    self.abandoned_timeout = timeout;
+    self
+  }
+
   /// Sets the maximum payload length of a single splice segment in bytes (default 4 MiB).
   #[must_use]
   pub const fn with_splice_chunk_max(mut self, bytes: NonZeroU32) -> Self {
@@ -1006,6 +1031,10 @@ impl Options {
 
   pub(crate) const fn drain_timeout(&self) -> Duration {
     self.drain_timeout
+  }
+
+  pub(crate) const fn abandoned_timeout(&self) -> Duration {
+    self.abandoned_timeout
   }
 
   pub(crate) const fn splice_chunk_max(&self) -> NonZeroU32 {

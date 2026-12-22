@@ -196,20 +196,29 @@ impl<A: App> Connection<A> {
     self.follow(stays);
   }
 
-  /// Ends a stream that nobody waits for: its client has left, or the server shuts down. Only a
-  /// mutation that has begun goes on.
+  /// Ends the operation in flight that nobody waits for, or gives it a time where its client may
+  /// be there.
   ///
-  /// Asked in every settle, and not where those two are reported. A stream can open after either,
-  /// since the application had not said by then who sent the request.
-  pub(crate) fn end_unwanted_stream(&mut self) {
-    let runs_on = self
-      .phase
-      .exchange()
-      .is_none_or(|exchange| !exchange.streams || exchange.mutation().is_some());
-    if runs_on {
+  /// | the request in flight | the client's side has ended | a shutdown has begun |
+  /// |---|---|---|
+  /// | runs a mutation that has begun | it has `abandoned_timeout` | it goes on |
+  /// | streams | the stream ends | the stream ends |
+  /// | runs anything else | it has `abandoned_timeout` | it goes on |
+  /// | runs nothing: a question, a download | it goes on | it goes on |
+  ///
+  /// Asked in every settle, and not where those two are reported. An operation can open after
+  /// either, since the application had not said by then who sent the request.
+  pub(crate) fn end_unwanted(&mut self) {
+    let Some(exchange) = self.phase.exchange() else {
       return;
-    }
-    if self.eof {
+    };
+    let goes_on = !exchange.streams || exchange.mutation().is_some();
+    let runs = exchange.run().is_some();
+    if goes_on {
+      if self.eof && runs {
+        self.spare_exchange(EndReason::Cancelled);
+      }
+    } else if self.eof {
       self.end_stream(EndReason::Cancelled);
     } else if self.is_draining() {
       self.end_stream(EndReason::Closed);

@@ -56,6 +56,7 @@ fn the_defaults_are_the_expected_values() {
   assert_eq!(opts.discard_max(), 1_048_576);
   assert_eq!(opts.linger_timeout(), Duration::from_secs(5));
   assert_eq!(opts.drain_timeout(), Duration::from_secs(30));
+  assert_eq!(opts.abandoned_timeout(), Duration::from_secs(30));
 
   // Downloads splice chunk.
   assert_eq!(opts.splice_chunk_max().get(), 4_194_304);
