@@ -1,17 +1,18 @@
 //! The application, as the loop of one connection needs it.
 
 use core::{
+  num::NonZeroU32,
   panic::AssertUnwindSafe,
-  task::{Context, Poll},
+  task::{Context, Poll, ready},
 };
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, vec::Vec};
+use std::{boxed::Box, collections::HashMap, net::SocketAddr, sync::Arc, vec::Vec};
 
 use agnostic_lite::RuntimeLite;
 use bytes_1::Bytes;
 use futures_channel::mpsc;
 use futures_util::{FutureExt as _, StreamExt as _, future::BoxFuture};
 use graphql_http_proto::{
-  Action, App, AuthInput, DownloadError, Event, Handler, RequestContext, Splice, SpoolError, Ticket,
+  Action, App, AuthInput, DownloadError, Event, Handler, Principal, RequestContext, Splice, Ticket,
 };
 use graphql_proto::{
   FieldRequest, Owned, SourceField,
@@ -22,7 +23,9 @@ use crate::{
   Answer, AsyncHandler, ConnectionId, ServerEvent, SourceAnswer, SourceStream,
   conn::host::{Done, Host, SpliceError},
   revoke::Revocation,
+  spool::{self, Spool, Spools},
   task::Task,
+  uploads::{Head, Live, Report},
 };
 
 /// One connection to the application, and everything that runs for it.
@@ -44,6 +47,10 @@ pub(crate) struct Adapter<A: App, H, R: RuntimeLite> {
   asked: Vec<Asked<R>>,
   /// The tasks of each operation that has any.
   ops: HashMap<OpId, Tasks<R>>,
+  /// The uploads that the machine may still speak of.
+  uploads: Live,
+  /// The files that nobody has asked for yet.
+  spools: Spools,
 }
 
 /// One question that is out.
@@ -84,12 +91,15 @@ where
   H: AsyncHandler<A>,
   R: RuntimeLite,
 {
-  /// The half of `connection`, which can be revoked by `revocations`.
+  /// The half of `connection`, which can be revoked by `revocations`. Its uploads go to `spool`,
+  /// and each of their readers asks for `credit` octets at once.
   pub(crate) fn new(
     handler: Arc<H>,
     connection: Option<ConnectionId>,
     peer: SocketAddr,
     revocations: mpsc::UnboundedReceiver<Revocation>,
+    spool: Option<Arc<Spool>>,
+    credit: NonZeroU32,
   ) -> Self {
     let (answering, answers) = mpsc::unbounded();
     Self {
@@ -101,6 +111,24 @@ where
       answering,
       asked: Vec::new(),
       ops: HashMap::new(),
+      uploads: Live::new(credit, blocking::<R>),
+      spools: Spools::new(spool, connection.map_or(0, ConnectionId::number)),
+    }
+  }
+
+  /// Has what waits for the disk done, unless a job is at it. It answers for each part.
+  fn write_spools(&self) {
+    if let Some(queue) = self.spools.job() {
+      let answering = self.answering.clone();
+      R::spawn_blocking_detach(move || {
+        spool::work(&queue, |part, outcome| {
+          let done = match outcome {
+            Ok(octets) => Done::SpoolWritten { part, octets },
+            Err(error) => Done::SpoolFailed { part, error },
+          };
+          send::<A>(&answering, done);
+        });
+      });
     }
   }
 
@@ -151,12 +179,19 @@ where
         let tasks = self.ops.get_mut(op);
         tasks.is_some_and(|tasks| tasks.source.take().is_some())
       }
+      Done::SpoolWritten { part, .. } | Done::SpoolFailed { part, .. } => self.spools.has(*part),
       Done::Revoked { .. }
       | Done::DownloadOpened { .. }
-      | Done::SpoolFailed { .. }
+      | Done::UploadDemand { .. }
+      | Done::UploadReleased { .. }
       | Done::Broken => true,
     }
   }
+}
+
+/// Runs `work` on a thread of the runtime's that may block.
+fn blocking<R: RuntimeLite>(work: Box<dyn FnOnce() + Send + 'static>) {
+  R::spawn_blocking_detach(work);
 }
 
 /// Nobody hears it once the connection is gone, and then nobody waits for it.
@@ -282,7 +317,8 @@ where
   R: RuntimeLite,
 {
   fn begin(&mut self, cx: &RequestContext<A>) -> (A::Space, A::Value) {
-    self.handler.begin(cx)
+    let uploads = self.uploads.begin(cx.uploads());
+    self.handler.begin(cx, &uploads)
   }
 }
 
@@ -313,16 +349,47 @@ where
       Action::OpEnded { op, .. } => {
         self.ops.remove(&op);
       }
-      // No file is served and none is stored. The machine waits for both of these answers.
+      Action::UploadStart {
+        upload,
+        filename,
+        content_type,
+      } => {
+        let head = Head {
+          filename,
+          content_type,
+        };
+        self.uploads.start(upload, head);
+      }
+      Action::UploadData { upload, data } => self.uploads.data(upload, data),
+      Action::UploadEnd { upload, result } => self.uploads.end(upload, result),
+      Action::UploadReplay {
+        upload,
+        offset,
+        len,
+      } => {
+        if let Some(file) = self.spools.file(upload.part()) {
+          self.uploads.replay(upload, file, offset, len);
+        }
+      }
+      Action::SpoolOpen { part, principal } => {
+        self.spools.open(part, Principal::share_key(&principal))
+      }
+      Action::SpoolWrite { part, offset, data } => match self.spools.write(part, offset, data) {
+        Ok(()) => self.write_spools(),
+        Err(error) => self.answer(Done::SpoolFailed { part, error }),
+      },
+      Action::SpoolDiscard { part } => {
+        self.uploads.discard(part);
+        self.spools.discard(part);
+        self.write_spools();
+      }
+      // Nothing is served from disk. The machine waits for this answer.
       Action::OpenDownload { exchange, .. } => {
         let answer = Err(DownloadError::Failed);
         self.answer(Done::DownloadOpened { exchange, answer });
       }
-      Action::SpoolOpen { part, .. } => {
-        let error = SpoolError::Failed;
-        self.answer(Done::SpoolFailed { part, error });
-      }
-      // The rest is about files. No resolver can ask for an octet of one, and none was opened.
+      // The end of what is spooled, whose last write says the same, and what is said of a download
+      // that was opened, which none is.
       _ => {}
     }
   }
@@ -347,7 +414,11 @@ where
         return Poll::Ready(done);
       }
     }
-    Poll::Pending
+    let report = ready!(self.uploads.poll_report(cx));
+    Poll::Ready(match report {
+      Report::Demand { upload, credit } => Done::UploadDemand { upload, credit },
+      Report::Released { upload } => Done::UploadReleased { upload },
+    })
   }
 
   fn poll_splice(&mut self, _: &mut Context<'_>, _: Splice) -> Poll<Result<&[u8], SpliceError>> {

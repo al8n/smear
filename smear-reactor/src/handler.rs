@@ -10,6 +10,8 @@ use graphql_proto::{
   session::{FieldCx, FieldError},
 };
 
+use crate::Uploads;
+
 /// One connection of a server.
 ///
 /// The ids come from one counter for the server's life, and none is given twice.
@@ -19,6 +21,11 @@ pub struct ConnectionId(u64);
 impl ConnectionId {
   /// The first id a server gives.
   pub(crate) const FIRST: Self = Self(0);
+
+  /// The number, for the names of what a connection has.
+  pub(crate) const fn number(self) -> u64 {
+    self.0
+  }
 
   /// The id behind this one.
   pub(crate) const fn next(self) -> Self {
@@ -34,8 +41,11 @@ pub trait AsyncHandler<A: App<Peer = SocketAddr>>: Send + Sync + 'static {
   /// An operation begins: returns the space its values live in, and the value its root fields are
   /// resolved from. See [`Handler::begin`](graphql_http_proto::Handler::begin).
   ///
+  /// `uploads` are the files of its request. A space that keeps a clone can turn the number that an
+  /// upload scalar is given into the file.
+  ///
   /// One whose principal has expired or was revoked by then never gets here.
-  fn begin(&self, cx: &RequestContext<A>) -> (A::Space, A::Value);
+  fn begin(&self, cx: &RequestContext<A>, uploads: &Uploads) -> (A::Space, A::Value);
 
   /// One field.
   fn field(

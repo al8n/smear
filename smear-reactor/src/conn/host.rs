@@ -1,10 +1,13 @@
 //! What the loop of a connection asks of the application's half.
 
-use core::task::{Context, Poll};
+use core::{
+  num::NonZeroU32,
+  task::{Context, Poll},
+};
 
 use graphql_http_proto::{
   Action, App, Authorized, Connection, Denial, DownloadError, Event, ExchangeId, Handler, Now,
-  PartId, Representation, Splice, SpoolError, Ticket,
+  PartId, Representation, Splice, SpoolError, Ticket, UploadId,
 };
 use graphql_proto::session::{FieldError, OpId, ResolveToken, SourceEnd};
 
@@ -70,8 +73,17 @@ pub(crate) enum Done<A: App> {
     exchange: ExchangeId,
     answer: Result<Representation, DownloadError>,
   },
+  /// These many octets more of a file are stored, and can be read.
+  SpoolWritten { part: PartId, octets: u64 },
   /// A file could not be stored.
   SpoolFailed { part: PartId, error: SpoolError },
+  /// The reader of an upload wants more octets.
+  UploadDemand {
+    upload: UploadId,
+    credit: NonZeroU32,
+  },
+  /// The reader of an upload is done with it.
+  UploadReleased { upload: UploadId },
   /// The connection cannot go on: it is reset.
   Broken,
 }
@@ -95,7 +107,10 @@ pub(crate) fn answer<A: App>(machine: &mut Connection<A>, now: Now, done: Done<A
     Done::DownloadOpened { exchange, answer } => {
       machine.handle_download_opened(now, exchange, answer);
     }
+    Done::SpoolWritten { part, octets } => machine.handle_spool_written(now, part, octets),
     Done::SpoolFailed { part, error } => machine.handle_spool_failed(now, part, error),
+    Done::UploadDemand { upload, credit } => machine.handle_upload_demand(now, upload, credit),
+    Done::UploadReleased { upload } => machine.handle_upload_released(now, upload),
     Done::Broken => return false,
   }
   true
