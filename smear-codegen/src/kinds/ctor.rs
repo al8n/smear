@@ -25,8 +25,8 @@ use crate::{
 };
 
 /// Documentation line stating the field-order hazard on every generated `new` (design §7.3).
-pub(crate) const ORDER_HAZARD_DOC: &str = "Parameters follow the schema's field order; reordering \
-  fields of the same Rust type changes the argument order without a compile error.";
+pub(crate) const ORDER_HAZARD_DOC: &str = "Parameters follow the field order of the schema; \
+  reordering fields of the same Rust type changes the argument order without a compile error.";
 
 /// Whether `member_id` is written as a bare nullable type parameter `T` (design §7.3, CG2):
 /// always a parameter of `new`, never given `Option::None` or a lowered default.
@@ -330,14 +330,14 @@ pub(crate) fn build_new(
     {
       let span = crate::docs::inline_code_span(&schema_default_text(model, default_id));
       doc.push_str(&format!(
-        "\n\n`{}`: the schema's default is {span}.",
+        "\n\n`{}`: its default in the schema is {span}.",
         model.member(member_id).name()
       ));
     }
   }
   if !is_const && let Some(non_const) = ctors.first_non_const(def.id()) {
     doc.push_str(&format!(
-      "\n\nNot `const` because `{}`'s default is not `const`.",
+      "\n\nNot `const`, because the default of `{}` is not `const`.",
       model.member(non_const).name()
     ));
   }

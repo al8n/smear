@@ -231,7 +231,7 @@ fn a_bare_t_default_is_named_in_new_and_not_lowered() {
     .collect::<Vec<_>>()
     .join("\n");
   assert!(
-    docs.contains("`max`: the schema's default is `10`."),
+    docs.contains("`max`: its default in the schema is `10`."),
     "{docs}"
   );
 }
@@ -450,7 +450,7 @@ fn bare_t_multiline_fence_default_is_encoded_safely_in_new_doc() {
     .collect();
   let joined = docs.join("\n");
   assert!(
-    joined.contains("`x`: the schema's default is ````"),
+    joined.contains("`x`: its default in the schema is ````"),
     "multiline backtick fence default must use a safe multi-backtick single-line span: {joined}"
   );
   assert!(
