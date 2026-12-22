@@ -1,6 +1,6 @@
 //! Objects and non-`@oneOf` input objects (design §7.1, §7.2, §7.10).
 
-use smear_compiler::graphqlx::{Def, Diagnostic, IdRange, Member, MemberId, ValueId};
+use smear_compiler::graphqlx::{Def, IdRange, Member, MemberId};
 use syn::{ext::IdentExt, parse_quote};
 use vitrina_codegen::{
   ClearSpec, CommonOptions, CtorRole, DefaultSource, Families, Family, FieldDefault, FieldIdent,
@@ -11,13 +11,13 @@ use vitrina_codegen::{
 };
 
 use crate::{
-  DiagnosticKind, GenCx, Generator, Item, Items, Role, Shape,
+  GenCx, Generator, Item, Items, Role, Shape,
   docs::rustdoc,
   kinds::{
-    camel_allow_attr, check_implements, ctor, deprecated_attr, has_packvec_key,
-    mutable_key_allow_attr, needs_snake_allow, snake_allow_attr,
+    camel_allow_attr, check_implements,
+    ctor::{self, Start},
+    deprecated_attr, has_packvec_key, mutable_key_allow_attr, needs_snake_allow, snake_allow_attr,
   },
-  values,
 };
 
 /// The base's `Generator::object` implementation (design §7.1).
@@ -114,15 +114,8 @@ fn build_struct<G: Generator + ?Sized>(
       .iter()
       .any(|role| matches!(role.init(), Some(Init::Value(_))))
   });
-  let (ctor_model, item_too_many_args) = ctor::build_new(
-    cx.model(),
-    cx.tables().rust_attrs(),
-    cx.tables().ctors(),
-    def,
-    &ident,
-    &member_ids,
-    has_init_value,
-  );
+  let (ctor_model, item_too_many_args) =
+    ctor::build_new(cx.model(), cx.tables(), &ident, &member_ids, has_init_value);
   if item_too_many_args {
     model.push_item_attr(parse_quote!(#[allow(clippy::too_many_arguments)]));
   }
@@ -271,7 +264,7 @@ fn build_families(rt: &crate::RustType, plan: &crate::kinds::families::FieldPlan
 pub(crate) fn default_field<G: Generator + ?Sized>(
   cx: &mut GenCx<'_, '_>,
   _g: &G,
-  owner: Def<'_>,
+  _owner: Def<'_>,
   field: Member<'_>,
 ) -> Option<FieldModel> {
   let ident = cx.tables().member_name(field.id()).cloned()?;
@@ -292,47 +285,34 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
     model.push_attr(attr);
   }
 
-  // Design §7.3, §8.1: a bare type parameter `T` is always a parameter of `new`, never given a
-  // lowered default or `Option::None`. Otherwise: `@rust(default:)` > `Member::default()` >
-  // nullable `None`.
-  if !cx.tables().members().is_bare_param(field.id()) {
-    if let Some(expr) = cx.tables().rust_attrs().default(field.id()) {
-      model.set_default(FieldDefault::new(DefaultSource::Value(expr.clone())));
-    } else if let Some(value_id) = field.default() {
-      match values::lower(cx, owner.id(), value_id, rt) {
-        Ok(lowered) => {
-          // Whether `new` is `const` is `kinds::ctor`'s answer, from a second copy of the lowering's
-          // rules: the two are to be merged. Until then, an answer more hopeful than the lowering is
-          // refused, since the output would not compile.
-          if !lowered.constant && cx.tables().ctors().is_const(owner.id()) {
-            report_const_mismatch(cx, value_id);
-          }
-          model.set_default(FieldDefault::new(DefaultSource::Value(lowered.expr)));
-        }
-        Err(refused) => cx.refuse(&refused, cx.model().value(value_id).location()),
-      }
-    } else if ctor::is_option_field(rt) {
+  let ctors = cx.tables().ctors();
+  match ctors.start(field.id()) {
+    None | Some(Start::Param) => {}
+    Some(Start::Empty) => {
       model.push_ctor_role(
         CtorRole::new().with_init(Init::Value(parse_quote!(::core::option::Option::None))),
       );
     }
+    Some(Start::Rust) => {
+      if let Some(expr) = cx.tables().rust_attrs().default(field.id()) {
+        model.set_default(FieldDefault::new(DefaultSource::Value(expr.clone())));
+      }
+    }
+    Some(Start::Schema(value)) => match ctors.default(field.id()) {
+      Some(Ok(lowered)) => {
+        model.set_default(FieldDefault::new(DefaultSource::Value(
+          lowered.expr().clone(),
+        )));
+      }
+      Some(Err(refused)) => cx.refuse(refused, cx.model().value(value).location()),
+      None => cx.lose(
+        cx.model().value(value).location(),
+        "the Rust expression of this default",
+      ),
+    },
   }
 
   Some(model)
-}
-
-/// Reports `smear::codegen::model-error` at the default `value`, whose Rust expression is not
-/// `const` though its owner's `new` was planned `const`.
-fn report_const_mismatch(cx: &mut GenCx<'_, '_>, value: ValueId) {
-  let kind = DiagnosticKind::ModelError;
-  let at = cx.model().value(value).location();
-  cx.report(
-    Diagnostic::builder(kind.code(), at)
-      .severity(kind.severity())
-      .message("this default's Rust expression is not `const`, and `new` was planned `const`")
-      .help("this is a defect of smear-codegen, whose two readings of the default disagree")
-      .build(),
-  );
 }
 
 #[cfg(test)]

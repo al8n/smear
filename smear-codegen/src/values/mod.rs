@@ -1,5 +1,10 @@
-//! Lowering schema values and defaults to Rust expressions (design §8.2, §8.3; plan §1 rows 15,
-//! 20, 21; PG4, PG6, PG8).
+//! Lowering: the Rust expression of a schema's value at a Rust type, or why it has none.
+//!
+//! It is the one reader of a value at a type. One pass answers the expression, whether its own
+//! tokens are `const`, and each generated `new` it calls;
+//! [`Ctors`](crate::kinds::ctor::Ctors) says from those which `new` is `const` and which defaults
+//! call themselves. The lowering reports nothing: a value with no expression is
+//! [`Refused`], and the hook that asks for the default reports it.
 
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -19,6 +24,7 @@ use vitrina_codegen::Family;
 
 use crate::{
   DiagnosticKind, GenCx, RustType,
+  kinds::ctor::Start,
   names::methods,
   rust_type::{Leaf, Lower, MapKind, SetKind},
   tree::Heap,
@@ -38,11 +44,42 @@ const MAX_INLINE_DEPTH: usize = 16;
 /// the receiver into a local `let` binding, keeping wide literals shallow and linear to construct.
 const MAX_INLINE_CHAIN: usize = 16;
 
-/// A lowered Rust expression and whether it may stand inside a `const fn` (design §8.2).
+/// A value lowered at a type.
 #[derive(Clone, Debug)]
 pub(crate) struct Lowered {
-  pub(crate) expr: Expr,
-  pub(crate) constant: bool,
+  expr: Expr,
+  /// Whether the expression's own tokens are `const`. The constructors it calls are not counted:
+  /// [`Ctors::is_const_value`](crate::kinds::ctor::Ctors::is_const_value) counts them.
+  own_const: bool,
+  /// Each generated `new` it calls, in the order the lowering reaches them.
+  calls: Vec<Call>,
+}
+
+impl Lowered {
+  /// The expression.
+  #[inline]
+  pub(crate) const fn expr(&self) -> &Expr {
+    &self.expr
+  }
+
+  /// Whether the expression's own tokens are `const`, the constructors it calls not counted.
+  #[inline]
+  pub(crate) const fn own_const(&self) -> bool {
+    self.own_const
+  }
+
+  /// Each generated `new` it calls, in the order the lowering reaches them.
+  #[inline]
+  pub(crate) const fn calls(&self) -> &[Call] {
+    self.calls.as_slice()
+  }
+}
+
+/// A generated `new` that an expression calls, and the literal that calls it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Call {
+  pub(crate) callee: DefId,
+  pub(crate) at: Location,
 }
 
 /// Why a value has no Rust expression. The lowering reports nothing: whoever asks for the expression
@@ -60,7 +97,7 @@ pub(crate) enum Refused {
 
 impl Refused {
   /// Refused with `diagnostic`.
-  fn report(diagnostic: Diagnostic) -> Self {
+  pub(crate) fn report(diagnostic: Diagnostic) -> Self {
     Self::Report(Box::new(diagnostic))
   }
 }
@@ -69,23 +106,22 @@ impl Refused {
 /// has none. No walk recurses, and the expression nests to a bounded depth.
 pub(crate) fn lower(
   cx: &GenCx<'_, '_>,
-  owner_def: DefId,
   value_id: ValueId,
   at: &RustType,
 ) -> Result<Lowered, Refused> {
-  lower_iterative(cx, owner_def, value_id, Rc::clone(at.lower()))
+  lower_iterative(cx, value_id, Rc::clone(at.lower()))
 }
 
 /// Whether `kind` is `null`, either coerced (`ValueKind::Null`) or kept as written inside a
-/// generic definition (`ValueKind::Literal(LiteralKind::Null)`, T4 population 2).
-pub(crate) fn is_null_value(kind: ValueKind<'_>) -> bool {
+/// generic definition (`ValueKind::Literal(LiteralKind::Null)`).
+fn is_null_value(kind: ValueKind<'_>) -> bool {
   matches!(kind, ValueKind::Null)
     || matches!(kind, ValueKind::Literal(lit) if lit.kind() == LiteralKind::Null)
 }
 
 /// `recipe` with each type parameter of `owner` replaced by its argument, and shared when it names
 /// none.
-pub(crate) fn substitute_lower(recipe: &Rc<Lower>, owner: DefId, args: &[Rc<Lower>]) -> Rc<Lower> {
+fn substitute_lower(recipe: &Rc<Lower>, owner: DefId, args: &[Rc<Lower>]) -> Rc<Lower> {
   if args.is_empty() || !recipe.mentions_param() {
     return Rc::clone(recipe);
   }
@@ -152,8 +188,8 @@ fn substitute_lower_inner(recipe: &Rc<Lower>, owner: DefId, args: &[Rc<Lower>]) 
   }))
 }
 
-/// Lowered intermediate expression with its `const`ness, AST nesting depth, and consecutive
-/// builder chain length.
+/// Lowered intermediate expression with whether its own tokens are `const`, its AST nesting depth,
+/// and its consecutive builder chain length.
 struct ValueResult {
   expr: Expr,
   constant: bool,
@@ -317,7 +353,6 @@ struct BuilderOp {
 struct CallNewTask {
   struct_path: Path,
   rendered_args: Vec<Type>,
-  ctor_const: bool,
   param_count: usize,
 }
 
@@ -376,7 +411,6 @@ enum Task {
 /// Lowers `value_id` against `root_recipe` iteratively using an explicit work stack.
 fn lower_iterative(
   cx: &GenCx<'_, '_>,
-  owner_def: DefId,
   value_id: ValueId,
   root_recipe: Rc<Lower>,
 ) -> Result<Lowered, Refused> {
@@ -387,13 +421,14 @@ fn lower_iterative(
   let mut results: Vec<ValueResult> = Vec::new();
   let mut flushed_len = 0usize;
   let mut hoist = HoistCtx::new();
+  let mut calls: Vec<Call> = Vec::new();
 
   while let Some(task) = work.pop() {
     #[cfg(test)]
     crate::steps::tick();
     match task {
       Task::Lower { value_id, recipe } => {
-        dispatch_lower(cx, owner_def, value_id, recipe, &mut work, &mut results)?;
+        dispatch_lower(cx, value_id, recipe, &mut work, &mut results, &mut calls)?;
       }
       Task::LowerOmittedNull { value_id, recipe } => match recipe.as_ref() {
         Lower::Option(_) => {
@@ -590,7 +625,6 @@ fn lower_iterative(
         let CallNewTask {
           struct_path,
           rendered_args,
-          ctor_const,
           param_count,
         } = *call;
         let start = results.len() - param_count;
@@ -598,7 +632,7 @@ fn lower_iterative(
         flushed_len = flushed_len.min(results.len());
         bound_ordered_slice(&mut hoist, &mut results, &mut flushed_len, &mut children);
 
-        let mut is_const = ctor_const;
+        let mut is_const = true;
         let mut new_args = Vec::with_capacity(param_count);
         let mut max_arg_depth = 0usize;
         for arg in children {
@@ -686,18 +720,19 @@ fn lower_iterative(
   let final_res = results.pop().expect("final lowered value");
   Ok(Lowered {
     expr: hoist.finish(final_res.expr),
-    constant: final_res.constant,
+    own_const: final_res.constant,
+    calls,
   })
 }
 
 /// Dispatches one `Task::Lower` step onto `work` or pushes an immediate leaf result onto `results`.
 fn dispatch_lower(
   cx: &GenCx<'_, '_>,
-  owner_def: DefId,
   value_id: ValueId,
   recipe: Rc<Lower>,
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
+  calls: &mut Vec<Call>,
 ) -> Result<(), Refused> {
   let model = cx.model();
   let value = model.value(value_id);
@@ -755,18 +790,18 @@ fn dispatch_lower(
       });
       Ok(())
     }
-    Lower::Leaf(leaf) => dispatch_leaf(cx, owner_def, value_id, leaf, work, results),
+    Lower::Leaf(leaf) => dispatch_leaf(cx, value_id, leaf, work, results, calls),
   }
 }
 
 /// Dispatches one leaf lowering recipe onto `work` or pushes an immediate result onto `results`.
 fn dispatch_leaf(
   cx: &GenCx<'_, '_>,
-  owner_def: DefId,
   value_id: ValueId,
   leaf: &Leaf,
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
+  calls: &mut Vec<Call>,
 ) -> Result<(), Refused> {
   let model = cx.model();
   let value = model.value(value_id);
@@ -779,33 +814,17 @@ fn dispatch_leaf(
     return Err(Refused::Unresolved(at));
   }
 
-  let push_leaf = |results: &mut Vec<ValueResult>, lowered: Lowered| {
-    results.push(ValueResult::new(lowered.expr, lowered.constant, 1));
-  };
-
   match leaf {
     Leaf::Bool => match value.kind() {
       ValueKind::Bool(flag) => {
-        push_leaf(
-          results,
-          Lowered {
-            expr: parse_quote!(#flag),
-            constant: true,
-          },
-        );
+        results.push(ValueResult::new(parse_quote!(#flag), true, 1));
         Ok(())
       }
       _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::Char => match value.kind() {
       ValueKind::Char(ch) => {
-        push_leaf(
-          results,
-          Lowered {
-            expr: parse_quote!(#ch),
-            constant: true,
-          },
-        );
+        results.push(ValueResult::new(parse_quote!(#ch), true, 1));
         Ok(())
       }
       _ => Err(unlowered_value(model, value_id)),
@@ -813,13 +832,7 @@ fn dispatch_leaf(
     Leaf::Int { signed, width } => match value.kind() {
       ValueKind::Int(int) => match number::lower_int(int, *signed, *width) {
         Some(expr) => {
-          push_leaf(
-            results,
-            Lowered {
-              expr,
-              constant: true,
-            },
-          );
+          results.push(ValueResult::new(expr, true, 1));
           Ok(())
         }
         None => Err(out_of_range(at)),
@@ -829,13 +842,7 @@ fn dispatch_leaf(
     Leaf::Float(width) => match value.kind() {
       ValueKind::Float(float) => match number::lower_float(float.to_f64(), *width) {
         Some(expr) => {
-          push_leaf(
-            results,
-            Lowered {
-              expr,
-              constant: true,
-            },
-          );
+          results.push(ValueResult::new(expr, true, 1));
           Ok(())
         }
         None => Err(out_of_range(at)),
@@ -845,13 +852,7 @@ fn dispatch_leaf(
     Leaf::NonZero { signed, width } => match value.kind() {
       ValueKind::Int(int) => match number::lower_non_zero(int, *signed, *width) {
         Some(expr) => {
-          push_leaf(
-            results,
-            Lowered {
-              expr,
-              constant: true,
-            },
-          );
+          results.push(ValueResult::new(expr, true, 1));
           Ok(())
         }
         None => Err(out_of_range(at)),
@@ -860,39 +861,33 @@ fn dispatch_leaf(
     },
     Leaf::String => match value.kind() {
       ValueKind::String(text) => {
-        push_leaf(
-          results,
-          Lowered {
-            expr: parse_quote!(<::packvec::Utf8Bytes>::from_static(#text)),
-            constant: true,
-          },
-        );
+        results.push(ValueResult::new(
+          parse_quote!(<::packvec::Utf8Bytes>::from_static(#text)),
+          true,
+          1,
+        ));
         Ok(())
       }
       _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::Id => match value.kind() {
       ValueKind::String(text) => {
-        push_leaf(
-          results,
-          Lowered {
-            expr: parse_quote!(<::packvec::Utf8Bytes>::from_static(#text)),
-            constant: true,
-          },
-        );
+        results.push(ValueResult::new(
+          parse_quote!(<::packvec::Utf8Bytes>::from_static(#text)),
+          true,
+          1,
+        ));
         Ok(())
       }
       ValueKind::Int(int) => {
         let digits = int
           .to_i128()
           .map_or_else(|| int.text().to_owned(), |n| n.to_string());
-        push_leaf(
-          results,
-          Lowered {
-            expr: parse_quote!(<::packvec::Utf8Bytes>::from_static(#digits)),
-            constant: true,
-          },
-        );
+        results.push(ValueResult::new(
+          parse_quote!(<::packvec::Utf8Bytes>::from_static(#digits)),
+          true,
+          1,
+        ));
         Ok(())
       }
       _ => Err(unlowered_value(model, value_id)),
@@ -900,13 +895,11 @@ fn dispatch_leaf(
     Leaf::Bytes => match value.kind() {
       ValueKind::Bytes(bytes) => {
         let lit = LitByteStr::new(bytes, Span::call_site());
-        push_leaf(
-          results,
-          Lowered {
-            expr: parse_quote!(<::packvec::Bytes>::from_static(#lit)),
-            constant: true,
-          },
-        );
+        results.push(ValueResult::new(
+          parse_quote!(<::packvec::Bytes>::from_static(#lit)),
+          true,
+          1,
+        ));
         Ok(())
       }
       _ => Err(unlowered_value(model, value_id)),
@@ -962,12 +955,11 @@ fn dispatch_leaf(
       _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::Generated { def, args } => {
-      dispatch_generated(cx, owner_def, value_id, *def, args, work, results)
+      dispatch_generated(cx, value_id, *def, args, work, results, calls)
     }
     Leaf::Param { .. } => Err(unlowered_value(model, value_id)),
     Leaf::Routed(route) => {
-      let lowered = lower_routed(cx, value_id, route)?;
-      push_leaf(results, lowered);
+      results.push(lower_routed(cx, value_id, route)?);
       Ok(())
     }
   }
@@ -1070,12 +1062,12 @@ fn dispatch_set(
 /// Dispatches a value of a generated item: unit enum, `@oneOf` value enum, or input object struct.
 fn dispatch_generated(
   cx: &GenCx<'_, '_>,
-  owner_def: DefId,
   value_id: ValueId,
   def_id: DefId,
   args: &[Rc<Lower>],
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
+  calls: &mut Vec<Call>,
 ) -> Result<(), Refused> {
   let model = cx.model();
   let value = model.value(value_id);
@@ -1107,7 +1099,7 @@ fn dispatch_generated(
       if cx.tables().is_one_of(def_id) {
         dispatch_one_of(cx, def_id, args, entries, value_id, work)
       } else {
-        dispatch_input_object(cx, owner_def, def_id, args, entries, value_id, work)
+        dispatch_input_object(cx, def_id, args, entries, value_id, work, calls)
       }
     }
     _ => Err(unlowered_value(model, value_id)),
@@ -1158,23 +1150,23 @@ fn dispatch_one_of(
   Ok(())
 }
 
-/// Dispatches a regular input object value to `Path::new(…)` plus builder steps (design §8.2;
-/// plan §1 row 21, Review Focus 3, PG4, CG2), rebuilding generic type arguments relative to the
-/// current emitting module and never descending into filled entries `new` already initializes.
+/// Dispatches a regular input object value to `Path::new(…)` plus builder steps, rebuilding
+/// generic type arguments relative to the current emitting module and never descending into filled
+/// entries `new` already initializes.
 fn dispatch_input_object(
   cx: &GenCx<'_, '_>,
-  owner_def: DefId,
   def_id: DefId,
   args: &[Rc<Lower>],
   entries: &[ObjectEntry],
   value_id: ValueId,
   work: &mut Vec<Task>,
+  calls: &mut Vec<Call>,
 ) -> Result<(), Refused> {
-  if cx.tables().ctors().is_cyclic_call(owner_def, def_id) {
-    return Err(cyclic_default(cx, value_id, def_id));
-  }
-
   let model = cx.model();
+  calls.push(Call {
+    callee: def_id,
+    at: model.value(value_id).location(),
+  });
   let struct_path = cx.path_to(def_id).ok_or(Refused::Missing)?;
   let render = cx.render();
   let rendered_args = args
@@ -1183,8 +1175,7 @@ fn dispatch_input_object(
     .collect::<Option<Vec<Type>>>()
     .ok_or(Refused::Missing)?;
 
-  let new_params = cx.tables().ctors().new_params(def_id);
-  let ctor_const = cx.tables().ctors().is_const(def_id);
+  let new_params = cx.tables().ctors().params(def_id);
   let mut new_tasks: Vec<Task> = Vec::with_capacity(new_params.len());
   if !new_params.is_empty() {
     let mut by_field: BTreeMap<MemberId, ObjectEntry> = BTreeMap::new();
@@ -1218,9 +1209,9 @@ fn dispatch_input_object(
       continue;
     }
     let written = entry.name().is_some();
-    let has_rust_default = cx.tables().rust_attrs().default(field_id).is_some();
-    // Plan §1 row 21 / Review Focus 3: a filled entry whose field `new` already starts at the
-    // schema's own default is never descended into.
+    let has_rust_default = cx.tables().ctors().start(field_id) == Some(Start::Rust);
+    // A filled entry whose field `new` already starts at the schema's own default is never descended
+    // into.
     if !written && !has_rust_default {
       continue;
     }
@@ -1287,7 +1278,6 @@ fn dispatch_input_object(
   work.push(Task::CallNew(Box::new(CallNewTask {
     struct_path,
     rendered_args,
-    ctor_const,
     param_count,
   })));
   for task in new_tasks.into_iter().rev() {
@@ -1298,7 +1288,11 @@ fn dispatch_input_object(
 
 /// Lowers a value at a routed type (`@repr` at position, `@repr(for:)`, non-generic `@extern`, or
 /// an opaque `RustType` override).
-fn lower_routed(cx: &GenCx<'_, '_>, value_id: ValueId, route: &Route) -> Result<Lowered, Refused> {
+fn lower_routed(
+  cx: &GenCx<'_, '_>,
+  value_id: ValueId,
+  route: &Route,
+) -> Result<ValueResult, Refused> {
   let model = cx.model();
   let value = model.value(value_id);
   let at = value.location();
@@ -1306,29 +1300,19 @@ fn lower_routed(cx: &GenCx<'_, '_>, value_id: ValueId, route: &Route) -> Result<
   // PG8: primitive leaves run their range / finiteness check even when reached via a route.
   if let Some(prim) = route.primitive() {
     return match (prim, value.kind()) {
-      (RoutedPrim::Bool, ValueKind::Bool(flag)) => Ok(Lowered {
-        expr: parse_quote!(#flag),
-        constant: true,
-      }),
-      (RoutedPrim::Char, ValueKind::Char(ch)) => Ok(Lowered {
-        expr: parse_quote!(#ch),
-        constant: true,
-      }),
+      (RoutedPrim::Bool, ValueKind::Bool(flag)) => {
+        Ok(ValueResult::new(parse_quote!(#flag), true, 1))
+      }
+      (RoutedPrim::Char, ValueKind::Char(ch)) => Ok(ValueResult::new(parse_quote!(#ch), true, 1)),
       (RoutedPrim::Int { signed, width }, ValueKind::Int(int)) => {
         match number::lower_int(int, signed, width) {
-          Some(expr) => Ok(Lowered {
-            expr,
-            constant: true,
-          }),
+          Some(expr) => Ok(ValueResult::new(expr, true, 1)),
           None => Err(out_of_range(at)),
         }
       }
       (RoutedPrim::Float(width), ValueKind::Float(float)) => {
         match number::lower_float(float.to_f64(), width) {
-          Some(expr) => Ok(Lowered {
-            expr,
-            constant: true,
-          }),
+          Some(expr) => Ok(ValueResult::new(expr, true, 1)),
           None => Err(out_of_range(at)),
         }
       }
@@ -1346,10 +1330,7 @@ fn lower_routed(cx: &GenCx<'_, '_>, value_id: ValueId, route: &Route) -> Result<
     } else {
       parse_quote!(#ctor_path(#text))
     };
-    return Ok(Lowered {
-      expr,
-      constant: info.is_literal_const(),
-    });
+    return Ok(ValueResult::new(expr, info.is_literal_const(), 1));
   }
 
   Err(unlowered_value(model, value_id))
@@ -1358,7 +1339,7 @@ fn lower_routed(cx: &GenCx<'_, '_>, value_id: ValueId, route: &Route) -> Result<
 /// Extracts the single text passed to a routed type's literal constructor (design §8.2, T11).
 ///
 /// Custom scalar `ValueKind::Literal` values wait for Part 2 (`smear-lexer` string decoding).
-pub(crate) fn routed_literal_text(model: &Model, kind: ValueKind<'_>) -> Option<String> {
+fn routed_literal_text(model: &Model, kind: ValueKind<'_>) -> Option<String> {
   match kind {
     ValueKind::String(text) => Some(text.to_owned()),
     ValueKind::Bool(flag) => Some(if flag { "true" } else { "false" }.to_owned()),
@@ -1505,29 +1486,6 @@ fn out_of_range(at: Location) -> Refused {
       .severity(kind.severity())
       .message("this value does not fit the target Rust primitive")
       .help("adjust the default value, change the Rust type, or supply `@rust(default: \"…\")`")
-      .build(),
-  )
-}
-
-/// `smear::codegen::unlowered-value` at the literal `value_id`: lowering a field's default would
-/// call `callee::new` from inside its own constructor cycle.
-fn cyclic_default(cx: &GenCx<'_, '_>, value_id: ValueId, callee: DefId) -> Refused {
-  let model = cx.model();
-  let at = model.value(value_id).location();
-  let name = cx
-    .rust_name(callee)
-    .map_or_else(|| model.def(callee).name().to_owned(), ToString::to_string);
-  let kind = DiagnosticKind::UnloweredValue;
-  Refused::report(
-    Diagnostic::builder(kind.code(), at)
-      .severity(kind.severity())
-      .message(format!(
-        "this default would recursively call `{name}::new` from inside its own constructor"
-      ))
-      .help(
-        "break the constructor cycle by supplying `@rust(default: \"…\")` on a field in the cycle, \
-         or change the default so it does not invoke the cycle",
-      )
       .build(),
   )
 }

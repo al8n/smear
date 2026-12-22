@@ -1,10 +1,11 @@
 use quote::ToTokens;
-use smear_compiler::graphqlx::{Def, DefId, MemberId, Model, Namespace, schema};
+use smear_compiler::graphqlx::{Def, DefId, Member, MemberId, Model, Namespace, schema};
 use syn::{Expr, ImplItem, Item, parse_quote};
 use tokora::diagnostic::Diagnose;
+use vitrina_codegen::FieldModel;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Position, RustType,
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Position, RustType, Shape,
   test_support::{analyze, analyze_with_base, generate, generate_with, walk},
 };
 
@@ -885,4 +886,155 @@ fn sparse_object_literals_reuse_cached_new_params() {
     compact(text).contains("super::app::Sparse::new()"),
     "{text}"
   );
+}
+
+/// Drops each field named `d`.
+struct WithoutD(CodegenOptions);
+
+impl Generator for WithoutD {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn field(&self, cx: &mut GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Option<FieldModel> {
+    if field.name() == "d" {
+      return None;
+    }
+    cx.default_field(self, owner, field)
+  }
+}
+
+#[test]
+fn a_default_no_hook_asks_for_is_no_error() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "scalar Date @extern(lang: \"rust\", type: \"crate::Date\")\n\
+     input Q { d: Date! = \"2026-01-01\"  n: Int = 1 }\n",
+  )]);
+
+  let asked = generate(&analysis, &waive_query_root());
+  assert!(asked.file().is_none());
+  let reported: Vec<_> = asked
+    .diagnostics()
+    .iter()
+    .map(|d| (d.code(), d.primary()))
+    .collect();
+  let at = field_default_loc(analysis.model(), "^::app::Q", "d");
+  assert_eq!(reported, [(DiagnosticKind::UnloweredValue.code(), at)]);
+
+  let unasked = generate_with(&WithoutD(waive_query_root()), &analysis);
+  assert!(
+    unasked.diagnostics().is_empty(),
+    "{:#?}",
+    unasked.diagnostics()
+  );
+  let file = syn::parse_file(unasked.file().expect("a file")).expect("valid Rust");
+  let fields: Vec<String> = app_items(&file)
+    .iter()
+    .find_map(|item| match item {
+      Item::Struct(item) if item.ident == "Q" => Some(&item.fields),
+      _ => None,
+    })
+    .expect("`Q`")
+    .iter()
+    .filter_map(|field| field.ident.as_ref().map(ToString::to_string))
+    .collect();
+  assert_eq!(fields, ["n"]);
+}
+
+/// Answers `Option<i32>` for each field named `x`, whatever the schema says of its nullness.
+struct OptionalX(CodegenOptions);
+
+impl Generator for OptionalX {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn rust_type(&self, cx: &mut GenCx<'_, '_>, at: Position<'_>) -> Option<RustType> {
+    if matches!(&at, Position::Member(member) if member.name() == "x") {
+      return Some(RustType::new(
+        parse_quote!(::core::option::Option<::core::primitive::i32>),
+        Shape::Option {
+          inner: parse_quote!(::core::primitive::i32),
+        },
+      ));
+    }
+    cx.default_rust_type(self, at)
+  }
+}
+
+#[test]
+fn a_hooks_type_starts_as_its_shape_says() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "input A { x: Int!  y: Int! }\ninput H { a: A! = { x: 1, y: 2 } }\n",
+  )]);
+  let output = generate_with(&OptionalX(waive_query_root()), &analysis);
+  let text = output
+    .file()
+    .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()));
+  let c = compact(text);
+  assert!(
+    c.contains("fnnew(y:::core::primitive::i32)->Self"),
+    "{text}"
+  );
+  assert!(
+    c.contains(&compact_expr(parse_quote!(
+      super::app::A::new(2i32).with_x(1i32)
+    ))),
+    "{text}"
+  );
+}
+
+/// Each `.rs` file under `dir`, with its path from there.
+fn rust_files(dir: &std::path::Path) -> Vec<(String, String)> {
+  let mut files = Vec::new();
+  let mut pending = vec![dir.to_path_buf()];
+  while let Some(at) = pending.pop() {
+    for entry in std::fs::read_dir(&at).expect("a directory of the crate") {
+      let path = entry.expect("an entry").path();
+      if path.is_dir() {
+        pending.push(path);
+      } else if path.extension().is_some_and(|extension| extension == "rs") {
+        let name = path
+          .strip_prefix(dir)
+          .expect("a path under `dir`")
+          .components()
+          .map(|part| part.as_os_str().to_string_lossy())
+          .collect::<Vec<_>>()
+          .join("/");
+        files.push((name, std::fs::read_to_string(&path).expect("UTF-8")));
+      }
+    }
+  }
+  files
+}
+
+#[test]
+fn one_place_reads_a_value_at_a_type() {
+  let files = rust_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+  let mut lowering = 0;
+  for (name, text) in &files {
+    let holds: Vec<&str> = ["List", "Object", "Map", "Set"]
+      .into_iter()
+      .filter(|kind| text.contains(&format!("ValueKind::{kind}(")))
+      .collect();
+    if name == "values/mod.rs" {
+      lowering = holds.len();
+    }
+    // `base/rust_attr.rs` reads the arguments of `@rust`, which stand at no Rust type.
+    let excluded = name.starts_with("values/")
+      || name.ends_with("tests.rs")
+      || name == "test_support.rs"
+      || name == "base/rust_attr.rs";
+    assert!(
+      excluded || holds.is_empty(),
+      "`{name}` reads a value of the kinds {holds:?}: ask `values::lower`"
+    );
+  }
+  assert_eq!(lowering, 4, "the lowering reads each of the four kinds");
 }

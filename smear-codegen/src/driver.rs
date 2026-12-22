@@ -34,7 +34,7 @@ use crate::{
     recursion::Boxes,
     size,
   },
-  waivers,
+  values, waivers,
   walk::{self, Disposition, Kind, LeftOut, Refusal},
 };
 
@@ -267,7 +267,9 @@ fn precondition(analysis: &Analysis, options: &CodegenOptions) -> Option<Diagnos
 /// 7. each position's `RustType`, through `Generator::rust_type`;
 /// 8. the recursion boxes;
 /// 9. the enums' order;
-/// 10. the method claims.
+/// 10. the method claims;
+/// 11. the constructors: how `new` starts each field, each default lowered once, and which `new` is
+///     `const`.
 ///
 /// Which modules are written is not a stage: `end` decides it, once the hooks have run.
 ///
@@ -303,7 +305,7 @@ pub(crate) struct Tables {
   ordered_enums: BTreeSet<DefId>,
   /// Stage 10: method plans after intra-item name claims.
   claims: Claims,
-  /// Precomputed `new` constness across all emitted non-`@oneOf` structs (plan §1 row 21).
+  /// Stage 11: the constructor of each emitted struct, and each default lowered.
   ctors: Ctors,
 }
 
@@ -358,7 +360,7 @@ impl Tables {
     &self.claims
   }
 
-  /// Precomputed `new` constructor constness across emitted structs.
+  /// Stage 11's constructors, and the defaults they start fields at.
   pub(crate) const fn ctors(&self) -> &Ctors {
     &self.ctors
   }
@@ -662,15 +664,25 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     // 10. Method plans, `@rust(item:)` applicability and intra-item method-name claims.
     let claims = Claims::build(cx, &tables, self.options, &self.reports, self.generator);
     tables.claims = claims;
-    tables.ctors = Ctors::build(
-      model,
-      &tables.dispositions,
-      &tables.rust_attrs,
-      &tables.members,
-      &tables.facts,
-      &tables.field_types,
-      &tables.claims,
-    );
+    // 11. How `new` starts each field, each default lowered once, and what the lowerings say of
+    // `new`'s `const` and of its cycles.
+    tables.ctors = Ctors::starts(model, &tables);
+    let mut defaults = BTreeMap::new();
+    for (member, value) in tables.ctors.schema_defaults() {
+      let Some(rust_type) = tables.field_type(member) else {
+        continue;
+      };
+      let owner = model.def(model.member(member).owner());
+      let gen_cx = GenCx::new(
+        cx,
+        &tables,
+        self.options,
+        Some(owner.module()),
+        &self.reports,
+      );
+      defaults.insert(member, values::lower(&gen_cx, value, rust_type));
+    }
+    tables.ctors.settle(model, &tables.names, defaults);
     if let Some((at, what)) = missing(model, &tables) {
       self.reports.lose(at, what);
     }

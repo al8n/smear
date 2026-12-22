@@ -93,6 +93,15 @@ pub trait Generator {
   ///
   /// The lowering reads `new`'s parameters from the tables, so a hook that drops a field owns the
   /// defaults elsewhere that construct this type.
+  ///
+  /// A default that no hook asks for is never reported: one with no Rust expression is an error only
+  /// of the hook that calls [`GenCx::default_field`] for its field.
+  ///
+  /// The base judges whether `new` is `const` from the starts it gives the fields. A hook that
+  /// writes a field's initialiser itself, or adds a field with one, owns `new`'s `const`, and that
+  /// of every `new` whose default builds this struct, which the base judged from the schema. The
+  /// item [`object`](Self::object) or [`input_object`](Self::input_object) returns carries it, and
+  /// [`CtorModel::common_mut`](vitrina_codegen::CtorModel::common_mut) changes it.
   fn field(&self, cx: &mut GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Option<FieldModel> {
     cx.default_field(self, owner, field)
   }

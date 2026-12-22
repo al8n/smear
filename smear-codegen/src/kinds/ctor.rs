@@ -1,25 +1,21 @@
-//! `new` constructors (design §7.3) and the greatest fixed point for `new`'s `const`ness
-//! (plan §1 row 21).
+//! The constructor `new` of each emitted struct: how it starts each field, whether it is `const`, and
+//! its model.
+//!
+//! A default's expression is [`values::lower`](crate::values::lower)'s to say. What is decided here
+//! is read off the starts and those expressions, and nothing here reads a value at a type.
 
-use std::{
-  collections::{BTreeMap, BTreeSet},
-  rc::Rc,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
-use smear_compiler::graphqlx::{
-  Collection, Def, DefId, MemberId, Model, ObjectEntry, TyKind, ValueId, ValueKind,
-};
+use smear_compiler::graphqlx::{DefId, Diagnostic, MemberId, Model, TyKind, ValueId, ValueKind};
 use syn::{Ident, parse_quote};
-use vitrina_codegen::{CtorModel, Family};
+use vitrina_codegen::CtorModel;
 
 use crate::{
-  RustType, Shape,
-  base::RustAttrs,
-  facts::Facts,
-  kinds::{families::Claims, members::Members},
-  rust_type::{Leaf, Lower, MapKind, SetKind},
-  values::{is_null_value, routed_literal_text, substitute_lower},
+  DiagnosticKind, Shape,
+  driver::Tables,
+  names::Names,
+  values::{Call, Lowered, Refused},
   walk::{Disposition, Kind},
 };
 
@@ -41,240 +37,229 @@ pub(crate) fn is_bare_param(model: &Model, member_id: MemberId) -> bool {
   matches!(ty.kind(), TyKind::Param(_)) && !ty.non_null()
 }
 
-/// Whether `member_id` is a parameter of its owner struct's `new(...)` constructor (design §7.3):
-/// a bare type parameter `T`, or a non-null field with no default of its own (`@rust(default:)` or
-/// `Member::default()`).
-pub(crate) fn is_new_param(model: &Model, rust_attrs: &RustAttrs, member_id: MemberId) -> bool {
-  if is_bare_param(model, member_id) {
-    return true;
-  }
-  let member = model.member(member_id);
-  if rust_attrs.default(member_id).is_some() || member.default().is_some() {
-    return false;
-  }
-  let Some(expr_id) = member.ty() else {
-    return false;
-  };
-  model.ty(model.type_expr(expr_id).ty()).non_null()
+/// How `new` starts one field of a struct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Start {
+  /// The caller gives it: a parameter of `new`.
+  Param,
+  /// `Option::None`.
+  Empty,
+  /// The expression of `@rust(default:)`, whose `const` the base cannot read.
+  Rust,
+  /// The schema's default, which [`Ctors::default`] holds lowered.
+  Schema(ValueId),
 }
 
-/// Shared read-only tables consulted while analysing default-value `const`ness and eager
-/// constructor calls.
-struct ConstEnv<'a> {
-  model: &'a Model,
-  dispositions: &'a [Disposition],
-  members: &'a Members,
-  rust_attrs: &'a RustAttrs,
-  facts: &'a Facts,
-  field_types: &'a BTreeMap<MemberId, RustType>,
-  claims: &'a Claims,
-  new_params: &'a [Vec<MemberId>],
-}
-
-/// Precomputed `new` constness, first non-const default field, ordered `new` parameter lists, and
-/// eager constructor call cycles across emitted non-`@oneOf` structs (plan §1 row 21).
+/// What the constructors of the emitted structs are: how each `new` starts each field, each default
+/// lowered once, and which `new` is `const`.
 pub(crate) struct Ctors {
+  starts: BTreeMap<MemberId, Start>,
+  /// `new`'s parameters, in id order, for each emitted struct.
+  params: BTreeMap<DefId, Vec<MemberId>>,
+  /// Each schema default a field starts at, lowered, or why it has no expression.
+  defaults: BTreeMap<MemberId, Result<Lowered, Refused>>,
+  /// The structs whose `new` is `const`, with every field the schema gives them.
   const_structs: BTreeSet<DefId>,
-  first_non_const: BTreeMap<DefId, MemberId>,
-  /// `new(...)` parameter `MemberId`s per definition, in id order, indexed by `DefId::get()`.
-  new_params: Vec<Vec<MemberId>>,
-  /// Tarjan SCC id per emitted struct in the eager `new` call graph (`u32::MAX` if absent).
-  scc_id: Vec<u32>,
 }
 
 impl Ctors {
-  /// Empty table before analysis runs.
-  pub(crate) fn empty() -> Self {
+  /// An empty table, before the constructors are read.
+  pub(crate) const fn empty() -> Self {
     Self {
+      starts: BTreeMap::new(),
+      params: BTreeMap::new(),
+      defaults: BTreeMap::new(),
       const_structs: BTreeSet::new(),
-      first_non_const: BTreeMap::new(),
-      new_params: Vec::new(),
-      scc_id: Vec::new(),
     }
   }
 
-  /// Computes `new`'s `const`ness, cached `new` parameter lists, and eager constructor call SCCs
-  /// across all emitted non-`@oneOf` structs without recursion (plan §1 row 21; Review Focus 3).
-  pub(crate) fn build(
-    model: &Model,
-    dispositions: &[Disposition],
-    rust_attrs: &RustAttrs,
-    members: &Members,
-    facts: &Facts,
-    field_types: &BTreeMap<MemberId, RustType>,
-    claims: &Claims,
-  ) -> Self {
-    let def_count = model.defs().len() as usize;
-    let mut new_params: Vec<Vec<MemberId>> = vec![Vec::new(); def_count];
-
-    // Start at top: every emitted non-`@oneOf` struct is optimistically `const`.
-    let mut is_const = BTreeSet::new();
-    let mut emitted_structs: Vec<DefId> = Vec::new();
-    let mut struct_fields: Vec<(DefId, Vec<MemberId>)> = Vec::new();
-
-    for def_id in model.defs() {
-      let def = model.def(def_id);
-      let fields: Vec<MemberId> = match dispositions.get(def_id.get() as usize).copied() {
-        Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { one_of: false }))) => {
-          kind.members(def).into_iter().collect()
-        }
-        _ => continue,
+  /// How `new` starts each field of each emitted struct. Read before any default is lowered: a
+  /// literal asks which parameters another struct's `new` has.
+  pub(crate) fn starts(model: &Model, tables: &Tables) -> Self {
+    let mut ctors = Self::empty();
+    for id in model.defs() {
+      let Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { one_of: false })) =
+        tables.disposition(id)
+      else {
+        continue;
       };
-      new_params[def_id.get() as usize] = fields
+      let mut params = Vec::new();
+      for member in kind.members(model.def(id)) {
+        // A field with no type was lost by the stage that maps it.
+        let Some(rust_type) = tables.field_type(member) else {
+          continue;
+        };
+        let start = if tables.members().is_bare_param(member) {
+          Start::Param
+        } else if tables.rust_attrs().default(member).is_some() {
+          Start::Rust
+        } else if let Some(value) = model.member(member).default() {
+          Start::Schema(value)
+        } else if matches!(rust_type.shape(), Shape::Option { .. }) {
+          Start::Empty
+        } else {
+          Start::Param
+        };
+        if start == Start::Param {
+          params.push(member);
+        }
+        ctors.starts.insert(member, start);
+      }
+      ctors.params.insert(id, params);
+    }
+    ctors
+  }
+
+  /// Each schema default a field starts at, in id order.
+  pub(crate) fn schema_defaults(&self) -> impl Iterator<Item = (MemberId, ValueId)> + '_ {
+    self
+      .starts
+      .iter()
+      .filter_map(|(&member, &start)| match start {
+        Start::Schema(value) => Some((member, value)),
+        _ => None,
+      })
+  }
+
+  /// Keeps `defaults`, each lowered, refuses one that calls a `new` which calls its own struct's,
+  /// and decides which `new` is `const`.
+  pub(crate) fn settle(
+    &mut self,
+    model: &Model,
+    names: &Names,
+    mut defaults: BTreeMap<MemberId, Result<Lowered, Refused>>,
+  ) {
+    let owner = |member: MemberId| model.member(member).owner();
+
+    // Each struct's `new` calls those its defaults call. A default the lowering refused calls none.
+    let def_count = model.defs().len() as usize;
+    let mut called: Vec<Vec<DefId>> = vec![Vec::new(); def_count];
+    for (&member, default) in &defaults {
+      let Ok(lowered) = default else {
+        continue;
+      };
+      for call in lowered.calls() {
+        #[cfg(test)]
+        crate::steps::tick();
+        called[owner(member).get() as usize].push(call.callee);
+      }
+    }
+    let structs: Vec<DefId> = self.params.keys().copied().collect();
+    let components = compute_sccs(def_count, &structs, &called);
+
+    // A struct is in its own component, so a default that calls its own struct's `new` is refused
+    // here too.
+    let component = |def: DefId| components[def.get() as usize];
+    for (&member, default) in &mut defaults {
+      let Ok(lowered) = &*default else {
+        continue;
+      };
+      let own = component(owner(member));
+      let cyclic = lowered
+        .calls()
         .iter()
         .copied()
-        .filter(|&id| is_new_param(model, rust_attrs, id))
-        .collect();
-      is_const.insert(def_id);
-      emitted_structs.push(def_id);
-      struct_fields.push((def_id, fields));
+        .find(|call| component(call.callee) == own);
+      if let Some(call) = cyclic {
+        *default = Err(cyclic_default(model, names, call));
+      }
     }
 
-    let env = ConstEnv {
-      model,
-      dispositions,
-      members,
-      rust_attrs,
-      facts,
-      field_types,
-      claims,
-      new_params: &new_params,
-    };
-
-    struct FieldConst {
-      member: MemberId,
-      intrinsically_const: bool,
-      called_news: Vec<DefId>,
-    }
-
-    let mut summaries: BTreeMap<DefId, Vec<FieldConst>> = BTreeMap::new();
+    // `new` is `const` until a field's start is not, or calls one that is not.
+    let mut is_const: BTreeSet<DefId> = structs.into_iter().collect();
     let mut callers: BTreeMap<DefId, Vec<DefId>> = BTreeMap::new();
-    let mut eager_adj: Vec<Vec<DefId>> = vec![Vec::new(); def_count];
     let mut queue: Vec<DefId> = Vec::new();
-
-    for &(def_id, ref fields) in &struct_fields {
-      let mut list = Vec::new();
-      let mut seen_eager = BTreeSet::new();
-      for &member_id in fields {
-        if members.is_bare_param(member_id) {
-          continue;
-        }
-        if rust_attrs.default(member_id).is_some() {
-          list.push(FieldConst {
-            member: member_id,
-            intrinsically_const: false,
-            called_news: Vec::new(),
-          });
-          if is_const.remove(&def_id) {
-            queue.push(def_id);
+    for (&member, &start) in &self.starts {
+      let own_const = match start {
+        Start::Param | Start::Empty => true,
+        Start::Rust => false,
+        Start::Schema(_) => match defaults.get(&member) {
+          Some(Ok(lowered)) => {
+            for call in lowered.calls() {
+              callers.entry(call.callee).or_default().push(owner(member));
+            }
+            lowered.own_const()
           }
-          continue;
-        }
-        let Some(value_id) = model.member(member_id).default() else {
-          continue;
-        };
-        let Some(rt) = field_types.get(&member_id) else {
-          continue;
-        };
-        let mut called_news = Vec::new();
-        let ok = analyze_field_default(&env, value_id, rt, &mut called_news);
-        for &callee in &called_news {
-          if seen_eager.insert(callee) {
-            eager_adj[def_id.get() as usize].push(callee);
-          }
-          if ok {
-            callers.entry(callee).or_default().push(def_id);
-          }
-        }
-        if !ok && is_const.remove(&def_id) {
-          queue.push(def_id);
-        }
-        list.push(FieldConst {
-          member: member_id,
-          intrinsically_const: ok,
-          called_news,
-        });
+          Some(Err(_)) | None => false,
+        },
+      };
+      if !own_const && is_const.remove(&owner(member)) {
+        queue.push(owner(member));
       }
-      summaries.insert(def_id, list);
     }
-
-    // Propagate non-constness backwards along `caller -> callee::new` edges in O(V + E).
     while let Some(non_const) = queue.pop() {
-      if let Some(dependents) = callers.get(&non_const) {
-        for &caller in dependents {
-          if is_const.remove(&caller) {
-            queue.push(caller);
-          }
+      for &caller in callers.get(&non_const).into_iter().flatten() {
+        if is_const.remove(&caller) {
+          queue.push(caller);
         }
       }
     }
 
-    // Record the first field in member order whose default made each non-const struct non-const.
-    let mut first_non_const = BTreeMap::new();
-    for (def_id, fields) in summaries {
-      if is_const.contains(&def_id) {
-        continue;
-      }
-      if let Some(first) = fields.into_iter().find(|fc| {
-        !fc.intrinsically_const
-          || fc
-            .called_news
-            .iter()
-            .any(|callee| !is_const.contains(callee))
-      }) {
-        first_non_const.insert(def_id, first.member);
-      }
-    }
-
-    let scc_id = compute_sccs(def_count, &emitted_structs, &eager_adj);
-
-    Self {
-      const_structs: is_const,
-      first_non_const,
-      new_params,
-      scc_id,
-    }
+    self.defaults = defaults;
+    self.const_structs = is_const;
   }
 
-  /// Whether `def`'s `new` constructor is `const`.
+  /// How `new` starts `member`, or `None` when `member` is no typed field of an emitted struct.
+  pub(crate) fn start(&self, member: MemberId) -> Option<Start> {
+    self.starts.get(&member).copied()
+  }
+
+  /// The schema default `member` starts at, lowered, or why it has no expression.
+  pub(crate) fn default(&self, member: MemberId) -> Option<&Result<Lowered, Refused>> {
+    self.defaults.get(&member)
+  }
+
+  /// `new`'s parameters, in id order.
+  pub(crate) fn params(&self, def: DefId) -> &[MemberId] {
+    self.params.get(&def).map_or(&[], Vec::as_slice)
+  }
+
+  /// Whether `def`'s `new` is `const`, with every field the schema gives it.
   pub(crate) fn is_const(&self, def: DefId) -> bool {
     self.const_structs.contains(&def)
   }
 
-  /// The first field whose default made `def`'s `new` non-`const`, if any.
-  pub(crate) fn first_non_const(&self, def: DefId) -> Option<MemberId> {
-    self.first_non_const.get(&def).copied()
+  /// Whether `value`'s expression is `const`: its own tokens, and each `new` it calls.
+  pub(crate) fn is_const_value(&self, value: &Lowered) -> bool {
+    value.own_const() && value.calls().iter().all(|call| self.is_const(call.callee))
   }
 
-  /// The precomputed `new(...)` parameter `MemberId`s of `def`, in id order.
-  pub(crate) fn new_params(&self, def: DefId) -> &[MemberId] {
-    self
-      .new_params
-      .get(def.get() as usize)
-      .map_or(&[], Vec::as_slice)
-  }
-
-  /// Whether calling `callee::new` while initializing `caller::new` participates in a recursive
-  /// constructor cycle (self-call or mutual SCC in the eager `new` call graph).
-  pub(crate) fn is_cyclic_call(&self, caller: DefId, callee: DefId) -> bool {
-    if caller == callee {
-      return true;
+  /// Whether `new` starts `member` at a `const` expression.
+  pub(crate) fn starts_const(&self, member: MemberId) -> bool {
+    match self.start(member) {
+      Some(Start::Param | Start::Empty) => true,
+      Some(Start::Schema(_)) => {
+        matches!(self.default(member), Some(Ok(lowered)) if self.is_const_value(lowered))
+      }
+      Some(Start::Rust) | None => false,
     }
-    let c = self
-      .scc_id
-      .get(caller.get() as usize)
-      .copied()
-      .unwrap_or(u32::MAX);
-    let t = self
-      .scc_id
-      .get(callee.get() as usize)
-      .copied()
-      .unwrap_or(u32::MAX);
-    c != u32::MAX && c == t
   }
 }
 
-/// Builds the `CtorModel` named `new` for `def` (design §7.3).
+/// `smear::codegen::unlowered-value` at the literal of `call`, a call of a `new` from inside its own
+/// constructor cycle.
+fn cyclic_default(model: &Model, names: &Names, call: Call) -> Refused {
+  let name = names.def(call.callee).map_or_else(
+    || model.def(call.callee).name().to_owned(),
+    ToString::to_string,
+  );
+  let kind = DiagnosticKind::UnloweredValue;
+  Refused::report(
+    Diagnostic::builder(kind.code(), call.at)
+      .severity(kind.severity())
+      .message(format!(
+        "this default would recursively call `{name}::new` from inside its own constructor"
+      ))
+      .help(
+        "break the constructor cycle by supplying `@rust(default: \"…\")` on a field in the cycle, \
+         or change the default so it does not invoke the cycle",
+      )
+      .build(),
+  )
+}
+
+/// Builds the `CtorModel` named `new` of the struct `ident`, judged over `members`, the fields the
+/// item has: a hook may have dropped some of those the schema gives it.
 ///
 /// Returns `(ctor, item_too_many_args)`: when the struct has `Init::Value` fields and `> 7`
 /// parameters, vitrina emits a `__vitrina_ctor_0` helper carrying its own
@@ -283,21 +268,20 @@ impl Ctors {
 /// instead (which vitrina forwards to the `impl` block without duplicating on the helper).
 pub(crate) fn build_new(
   model: &Model,
-  rust_attrs: &RustAttrs,
-  ctors: &Ctors,
-  def: Def<'_>,
+  tables: &Tables,
   ident: &Ident,
   members: &[MemberId],
   has_init_value: bool,
 ) -> (CtorModel, bool) {
+  let ctors = tables.ctors();
   let param_count = members
     .iter()
-    .filter(|&&id| is_new_param(model, rust_attrs, id))
+    .filter(|&&id| ctors.start(id) == Some(Start::Param))
     .count();
-  let is_const = ctors.is_const(def.id());
+  let non_const = members.iter().copied().find(|&id| !ctors.starts_const(id));
 
   let mut ctor = CtorModel::new(Ident::new("new", Span::call_site()));
-  if is_const {
+  if non_const.is_none() {
     ctor.common_mut().set_constness(true);
   }
   let mut item_too_many_args = false;
@@ -318,7 +302,7 @@ pub(crate) fn build_new(
 
   let mut doc = format!("Creates a new `{ident}`.\n\n{ORDER_HAZARD_DOC}");
   for &member_id in members {
-    if is_bare_param(model, member_id)
+    if tables.members().is_bare_param(member_id)
       && let Some(default_id) = model.member(member_id).default()
     {
       let span = crate::docs::inline_code_span(&schema_default_text(model, default_id));
@@ -328,7 +312,7 @@ pub(crate) fn build_new(
       ));
     }
   }
-  if !is_const && let Some(non_const) = ctors.first_non_const(def.id()) {
+  if let Some(non_const) = non_const {
     doc.push_str(&format!(
       "\n\nNot `const`, because the default of `{}` is not `const`.",
       model.member(non_const).name()
@@ -351,350 +335,6 @@ fn schema_default_text(model: &Model, value_id: ValueId) -> String {
     ValueKind::Char(ch) => format!("{ch:?}"),
     ValueKind::Enum(enum_ref) => model.member(enum_ref.value()).name().to_owned(),
     _ => String::from("…"),
-  }
-}
-
-/// Explicit work-stack item for iterative field-default analysis using cursor frames for
-/// collections so wide nullable literals stay O(depth) in stack space and O(1) in recipe clones.
-enum ScanTask {
-  Value(ValueId, Rc<Lower>),
-  List {
-    list_id: ValueId,
-    elem: Rc<Lower>,
-    next_idx: usize,
-    len: usize,
-  },
-  Map {
-    map_id: ValueId,
-    key: Rc<Lower>,
-    val: Rc<Lower>,
-    next_idx: usize,
-    len: usize,
-  },
-  Set {
-    set_id: ValueId,
-    member: Rc<Lower>,
-    next_idx: usize,
-    len: usize,
-  },
-}
-
-/// Analyzes a field default's intrinsic `const`ness while collecting every eager `other::new` call
-/// emitted during lowering (including through `Box`, non-empty collections, `@oneOf`, and non-const
-/// builders), never descending into filled entries `new` already starts at the schema default.
-fn analyze_field_default(
-  env: &ConstEnv<'_>,
-  value_id: ValueId,
-  rt: &RustType,
-  called_news: &mut Vec<DefId>,
-) -> bool {
-  let mut const_ok = true;
-  let mut work: Vec<ScanTask> = vec![ScanTask::Value(value_id, Rc::clone(rt.lower()))];
-
-  while let Some(task) = work.pop() {
-    #[cfg(test)]
-    crate::steps::tick();
-    match task {
-      ScanTask::List {
-        list_id,
-        elem,
-        next_idx,
-        len,
-      } => {
-        if next_idx < len
-          && let ValueKind::List(items) = env.model.value(list_id).kind()
-        {
-          let item_id = items[next_idx];
-          let item_recipe = Rc::clone(&elem);
-          work.push(ScanTask::List {
-            list_id,
-            elem,
-            next_idx: next_idx + 1,
-            len,
-          });
-          work.push(ScanTask::Value(item_id, item_recipe));
-        }
-      }
-      ScanTask::Map {
-        map_id,
-        key,
-        val,
-        next_idx,
-        len,
-      } => {
-        if next_idx < len
-          && let ValueKind::Map(entries) = env.model.value(map_id).kind()
-        {
-          let (k_id, v_id) = entries[next_idx];
-          let k_recipe = Rc::clone(&key);
-          let v_recipe = Rc::clone(&val);
-          work.push(ScanTask::Map {
-            map_id,
-            key,
-            val,
-            next_idx: next_idx + 1,
-            len,
-          });
-          work.push(ScanTask::Value(v_id, v_recipe));
-          work.push(ScanTask::Value(k_id, k_recipe));
-        }
-      }
-      ScanTask::Set {
-        set_id,
-        member,
-        next_idx,
-        len,
-      } => {
-        if next_idx < len
-          && let ValueKind::Set(items) = env.model.value(set_id).kind()
-        {
-          let item_id = items[next_idx];
-          let item_recipe = Rc::clone(&member);
-          work.push(ScanTask::Set {
-            set_id,
-            member,
-            next_idx: next_idx + 1,
-            len,
-          });
-          work.push(ScanTask::Value(item_id, item_recipe));
-        }
-      }
-      ScanTask::Value(val_id, recipe) => {
-        let value = env.model.value(val_id);
-        match recipe.as_ref() {
-          Lower::Option(inner) => {
-            if !is_null_value(value.kind()) {
-              work.push(ScanTask::Value(val_id, Rc::clone(inner)));
-            }
-          }
-          Lower::Box(inner) => {
-            const_ok = false;
-            work.push(ScanTask::Value(val_id, Rc::clone(inner)));
-          }
-          Lower::Vec(elem) => match value.kind() {
-            ValueKind::List([]) => {}
-            ValueKind::List(items) => {
-              const_ok = false;
-              work.push(ScanTask::List {
-                list_id: val_id,
-                elem: Rc::clone(elem),
-                next_idx: 0,
-                len: items.len(),
-              });
-            }
-            _ => const_ok = false,
-          },
-          Lower::Leaf(leaf) => match leaf {
-            Leaf::Bool
-            | Leaf::Char
-            | Leaf::Int { .. }
-            | Leaf::Float(_)
-            | Leaf::NonZero { .. }
-            | Leaf::String
-            | Leaf::Id
-            | Leaf::Bytes => {}
-            Leaf::Map {
-              kind,
-              key,
-              value: val_lower,
-              ..
-            } => match value.kind() {
-              ValueKind::Map([]) => {
-                if *kind != MapKind::BTree {
-                  const_ok = false;
-                }
-              }
-              ValueKind::Map(entries) => {
-                const_ok = false;
-                work.push(ScanTask::Map {
-                  map_id: val_id,
-                  key: Rc::clone(key),
-                  val: Rc::clone(val_lower),
-                  next_idx: 0,
-                  len: entries.len(),
-                });
-              }
-              _ => const_ok = false,
-            },
-            Leaf::Set { kind, member, .. } => match value.kind() {
-              ValueKind::Set([]) => {
-                if *kind != SetKind::BTree {
-                  const_ok = false;
-                }
-              }
-              ValueKind::Set(items) => {
-                const_ok = false;
-                work.push(ScanTask::Set {
-                  set_id: val_id,
-                  member: Rc::clone(member),
-                  next_idx: 0,
-                  len: items.len(),
-                });
-              }
-              _ => const_ok = false,
-            },
-            Leaf::Param { .. } => const_ok = false,
-            Leaf::ExternGeneric {
-              route,
-              collection,
-              args,
-              ..
-            } => match (collection, args.as_slice(), value.kind()) {
-              (Some(Collection::Map), [key_lower, val_lower], ValueKind::Map(entries)) => {
-                if entries.is_empty() {
-                  if route.map_kind() != Some(MapKind::BTree) {
-                    const_ok = false;
-                  }
-                } else {
-                  const_ok = false;
-                  work.push(ScanTask::Map {
-                    map_id: val_id,
-                    key: Rc::clone(key_lower),
-                    val: Rc::clone(val_lower),
-                    next_idx: 0,
-                    len: entries.len(),
-                  });
-                }
-              }
-              (Some(Collection::Set), [member], ValueKind::Set(items)) => {
-                if items.is_empty() {
-                  if route.set_kind() != Some(SetKind::BTree) {
-                    const_ok = false;
-                  }
-                } else {
-                  const_ok = false;
-                  work.push(ScanTask::Set {
-                    set_id: val_id,
-                    member: Rc::clone(member),
-                    next_idx: 0,
-                    len: items.len(),
-                  });
-                }
-              }
-              _ => const_ok = false,
-            },
-            Leaf::Routed(route) => {
-              if route.primitive().is_none() {
-                let literal_const = route
-                  .info(env.facts)
-                  .filter(|info| {
-                    info.literal().is_some()
-                      && routed_literal_text(env.model, value.kind()).is_some()
-                  })
-                  .is_some_and(crate::TypeInfo::is_literal_const);
-                if !literal_const {
-                  const_ok = false;
-                }
-              }
-            }
-            Leaf::Generated { def, args } => match value.kind() {
-              ValueKind::Enum(_) => {}
-              ValueKind::Object(entries) => {
-                let one_of = Disposition::Emit(Kind::InputObject { one_of: true });
-                if env.dispositions.get(def.get() as usize) == Some(&one_of) {
-                  if let [entry] = entries
-                    && let Some(field_rt) = env.field_types.get(&entry.field())
-                  {
-                    let sub = substitute_lower(field_rt.lower(), *def, args);
-                    work.push(ScanTask::Value(entry.value(), sub));
-                  } else {
-                    const_ok = false;
-                  }
-                } else {
-                  enqueue_object(
-                    env,
-                    *def,
-                    args,
-                    entries,
-                    called_news,
-                    &mut work,
-                    &mut const_ok,
-                  );
-                }
-              }
-              _ => const_ok = false,
-            },
-          },
-        }
-      }
-    }
-  }
-
-  const_ok
-}
-
-fn enqueue_object(
-  env: &ConstEnv<'_>,
-  def_id: DefId,
-  args: &[Rc<Lower>],
-  entries: &[ObjectEntry],
-  called_news: &mut Vec<DefId>,
-  work: &mut Vec<ScanTask>,
-  const_ok: &mut bool,
-) {
-  called_news.push(def_id);
-  let params = env
-    .new_params
-    .get(def_id.get() as usize)
-    .map_or(&[][..], Vec::as_slice);
-
-  if !params.is_empty() {
-    let mut by_field: BTreeMap<MemberId, ObjectEntry> = BTreeMap::new();
-    for &entry in entries {
-      by_field.insert(entry.field(), entry);
-    }
-    for &field_id in params {
-      let Some(field_rt) = env.field_types.get(&field_id) else {
-        *const_ok = false;
-        continue;
-      };
-      let recipe = substitute_lower(field_rt.lower(), def_id, args);
-      let Some(entry) = by_field.get(&field_id) else {
-        // Omitted bare parameters lower through the instantiated recipe: only an unboxed `Option`
-        // (`Option::None`) is `const`; any outer `Box` (`@heap`) allocates and is non-`const`.
-        if !(env.members.is_bare_param(field_id) && matches!(recipe.as_ref(), Lower::Option(_))) {
-          *const_ok = false;
-        }
-        continue;
-      };
-      work.push(ScanTask::Value(entry.value(), recipe));
-    }
-  }
-
-  for &entry in entries {
-    let field_id = entry.field();
-    // `params` stand in id order.
-    if params.binary_search(&field_id).is_ok() {
-      continue;
-    }
-    let written = entry.name().is_some();
-    let has_rust_default = env.rust_attrs.default(field_id).is_some();
-    if !written && !has_rust_default {
-      continue;
-    }
-    let Some(plan) = env.claims.plan(field_id) else {
-      *const_ok = false;
-      continue;
-    };
-    let Some(field_rt) = env.field_types.get(&field_id) else {
-      *const_ok = false;
-      continue;
-    };
-    if is_null_value(env.model.value(entry.value()).kind()) {
-      if !plan.is_const(Family::MaybeWith) {
-        *const_ok = false;
-      }
-    } else {
-      if !plan.is_const(Family::With) {
-        *const_ok = false;
-      }
-      let recipe = substitute_lower(field_rt.lower(), def_id, args);
-      let unwrapped = match recipe.as_ref() {
-        Lower::Option(inner) => Rc::clone(inner),
-        _ => Rc::clone(&recipe),
-      };
-      work.push(ScanTask::Value(entry.value(), unwrapped));
-    }
   }
 }
 
@@ -762,11 +402,6 @@ fn compute_sccs(def_count: usize, nodes: &[DefId], adj: &[Vec<DefId>]) -> Vec<u3
   }
 
   scc_id
-}
-
-/// Whether a field has a nullable (`Option`) shape (and is not a bare type parameter).
-pub(crate) fn is_option_field(rt: &RustType) -> bool {
-  matches!(rt.shape(), Shape::Option { .. })
 }
 
 #[cfg(test)]

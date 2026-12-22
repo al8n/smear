@@ -1,11 +1,12 @@
 use quote::ToTokens;
-use smear_compiler::graphqlx::schema;
+use smear_compiler::graphqlx::{Def, Member, schema};
 use syn::{FnArg, ImplItem, ImplItemFn, Item, Meta};
+use vitrina_codegen::FieldModel;
 
 use crate::{
-  CodegenOptions,
+  Base, CodegenOptions, GenCx, Generator,
   kinds::ctor::ORDER_HAZARD_DOC,
-  test_support::{analyze_with_base, generate},
+  test_support::{analyze_with_base, generate_with},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -13,9 +14,12 @@ fn waive_query_root() -> CodegenOptions {
 }
 
 fn generate_parsed(text: &str) -> syn::File {
-  let options = waive_query_root();
-  let analysis = analyze_with_base(&[("schema.graphqlx", text)], &options);
-  let output = generate(&analysis, &options);
+  generate_parsed_with(&Base::new(waive_query_root()), text)
+}
+
+fn generate_parsed_with<G: Generator + ?Sized>(generator: &G, text: &str) -> syn::File {
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], generator.options().as_ref());
+  let output = generate_with(generator, &analysis);
   let file = output
     .file()
     .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()));
@@ -257,4 +261,100 @@ fn new_with_over_seven_params_and_an_init_value_puts_allow_on_the_item() {
     })
     .count();
   assert_eq!(allow_count, 1, "attrs: {:#?}", helper.attrs);
+}
+
+/// Drops each field named `xs`.
+struct WithoutXs(CodegenOptions);
+
+impl Generator for WithoutXs {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn field(&self, cx: &mut GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Option<FieldModel> {
+    if field.name() == "xs" {
+      return None;
+    }
+    cx.default_field(self, owner, field)
+  }
+}
+
+/// Asserts that `owner`'s `new` is `const` when `not_const` is `None`, and otherwise that it is not
+/// and that its docs name the field `not_const` gives.
+fn assert_constness(items: &[Item], owner: &str, not_const: Option<&str>) {
+  let new = find_new(items, owner);
+  let docs = doc_text(new);
+  assert_eq!(
+    new.sig.constness.is_none(),
+    not_const.is_some(),
+    "{owner}: {docs}"
+  );
+  match not_const {
+    Some(field) => assert!(
+      docs.contains(&format!(
+        "Not `const`, because the default of `{field}` is not `const`."
+      )),
+      "{owner}: {docs}"
+    ),
+    None => assert!(!docs.contains("Not `const`"), "{owner}: {docs}"),
+  }
+}
+
+#[test]
+fn new_is_judged_over_the_fields_it_has() {
+  let schema = "input P { xs: [Int!]! = [1]  n: Int = 1 }\n\
+     input H { p: P = {} }\n";
+
+  let base = generate_parsed(schema);
+  assert_constness(app_items(&base), "P", Some("xs"));
+  assert_constness(app_items(&base), "H", Some("p"));
+
+  // A default elsewhere is lowered before a hook drops a field, so it is judged by the schema's.
+  let dropped = generate_parsed_with(&WithoutXs(waive_query_root()), schema);
+  assert_constness(app_items(&dropped), "P", None);
+  assert_constness(app_items(&dropped), "H", Some("p"));
+}
+
+#[test]
+fn a_const_new_calls_only_const_news() {
+  /// A schema, and each struct with the field that makes its `new` not `const`.
+  type Row = (
+    &'static str,
+    &'static [(&'static str, Option<&'static str>)],
+  );
+  const ROWS: &[Row] = &[
+    (
+      "input C { n: Int = 1 }  input B { c: C = {} }  input A { b: B = {} }",
+      &[("A", None), ("B", None), ("C", None)],
+    ),
+    (
+      "input C { xs: [Int!]! = [1] }  input B { c: C = {} }  input A { b: B = {} }",
+      &[("A", Some("b")), ("B", Some("c")), ("C", Some("xs"))],
+    ),
+    (
+      "input C { n: Int = 1 }  input Pick @oneOf { c: C  n: Int }  input A { p: Pick! = { c: {} } }",
+      &[("A", None), ("C", None)],
+    ),
+    (
+      "input C { xs: [Int!]! = [1] }  input Pick @oneOf { c: C  n: Int }  \
+       input A { p: Pick! = { c: {} } }",
+      &[("A", Some("p")), ("C", Some("xs"))],
+    ),
+    (
+      "input P { a: Int = 3  s: String }  input Q { p: P = { a: 4 } }",
+      &[("P", None), ("Q", None)],
+    ),
+    (
+      "input P { a: Int = 3  s: String }  input Q { p: P = { s: \"x\" } }",
+      &[("P", None), ("Q", Some("p"))],
+    ),
+  ];
+  for (schema, structs) in ROWS {
+    let file = generate_parsed(schema);
+    for &(owner, not_const) in *structs {
+      assert_constness(app_items(&file), owner, not_const);
+    }
+  }
 }
