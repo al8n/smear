@@ -397,7 +397,9 @@ impl Coercion<'_, '_, '_> {
 
   /// What `field` of `def` needs where nothing sets it, its type read under the arguments of `of`,
   /// an instantiation of `def`, when it names a type parameter: its own default, or else its type's.
-  /// An input field's own default needs nothing, since GraphQL's rule fills it.
+  /// An input field's own default needs nothing, since GraphQL's rule fills it. Nor does a field with
+  /// no type, or whose type did not resolve: what is wrong with it was said at its type, and nothing
+  /// that leans on it is refused again.
   fn field_need(
     &mut self,
     def: DefId,
@@ -409,7 +411,7 @@ impl Coercion<'_, '_, '_> {
       return Ok(FieldNeed::Nothing);
     }
     let Some(mut ty) = self.member_type(field) else {
-      return Ok(FieldNeed::Unmet(None));
+      return Ok(FieldNeed::Nothing);
     };
     if !self.builder.ty_closed(ty) {
       let Some(of) = of else {
@@ -423,9 +425,10 @@ impl Coercion<'_, '_, '_> {
       };
       ty = under;
     }
-    if let Some(tree) = default
-      && !matches!(self.builder.ty_shape(ty), Some(Shape::Unresolved) | None)
-    {
+    if matches!(self.builder.ty_shape(ty), Some(Shape::Unresolved) | None) {
+      return Ok(FieldNeed::Nothing);
+    }
+    if let Some(tree) = default {
       return Ok(FieldNeed::Need(Need::Written(CountKey {
         tree,
         ty: Some(ty),

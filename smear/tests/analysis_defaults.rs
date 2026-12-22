@@ -1140,6 +1140,17 @@ fn interface_field_defaults_are_interim_unknown_item() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
+fn a_type_that_did_not_resolve_is_said_once() {
+  for own in ["", " = 1"] {
+    let analysis = analyze_text(&format!(
+      "type Q {{ x: Missng{own}  y: i32 }}\ntype R {{ q: Q! = {{}} }}\ntype S {{ r: R! }}\n\
+       type T {{ s: S! = {{}} }}\ntype Query {{ t: T }}\n"
+    ));
+    assert_eq!(codes(&analysis), ["smear::schema::undefined-type"], "{own}");
+  }
+}
+
+#[test]
 fn a_long_chain_back_is_named() {
   let text = "type Profile { user: User! }\n\
               type User { profile: Profile! }\n\
