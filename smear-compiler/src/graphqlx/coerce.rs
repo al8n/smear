@@ -574,7 +574,7 @@ use constant::{
 };
 use defaults::{Defaults, Leaning, LeaningObject, LeaningPath, Leaves, Missing};
 use expr::{ExprState, OperandHead};
-use forms::Paths;
+use forms::{KeptNode, Paths};
 use generic_defaults::GenericDefaults;
 use number::{Float, Scanned};
 use reading::{Reading, TreeEnv, TreeRead};
@@ -774,6 +774,7 @@ pub(crate) fn coerce(
     levels: BTreeMap::new(),
     chain: Vec::new(),
     enum_aliases: BTreeMap::new(),
+    typed_literals: BTreeMap::new(),
     bare_aliases: None,
     constants: None,
     own_types: BTreeMap::new(),
@@ -2478,6 +2479,8 @@ struct Coercion<'c, 'p, 'x> {
   checked: BTreeMap<TyId, Checked>,
   /// Cached expanded enum-alias prefix verdict per written `RawPath` row.
   enum_aliases: BTreeMap<u32, EnumAlias>,
+  /// The literal row of each typed object a custom scalar keeps, by its row of the typed objects.
+  typed_literals: BTreeMap<u32, u32>,
   /// Lazily initialized bare-alias expander for generic aliases used as qualified enum prefixes.
   bare_aliases: Option<crate::graphqlx::instantiate::BareAliases>,
   /// The nullable form of each closed instantiation of a generic definition that a type occurrence
@@ -5955,9 +5958,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       );
       return;
     }
-    // One kept as it is written keeps the type written before it with it.
+    // One kept as it is written keeps the type written before it with it. A list that stands around a
+    // lone value is none of that type: the row inside takes it.
     let at = self.form_at(making, tree);
-    let id = self.push_formed(making, tree, !matches!(class, Class::NoValue));
+    let own = !matches!(class, Class::NoValue | Class::Lone(_));
+    let id = self.push_formed(making, tree, own);
     #[cfg(debug_assertions)]
     debug_assert!(
       matches!(class, Class::Waits(_))
@@ -5973,7 +5978,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           && (ty.is_some_and(|ty: TyId| !self.builder.ty_closed(ty))
             || self.is_unknown_under(node, read))
         {
-          self.paths.kept.push(node);
+          self.paths.kept.push(KeptNode { node, ty });
         }
         self.literal(id, node, tree);
         self.path(id, raw.kind);
@@ -6017,6 +6022,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         };
         if let Err(budget) = paid {
           self.path(id, raw.kind);
+          self.leave_unread(making, tree);
           self.lone_limit(at, budget);
         } else {
           let from = self.items.len();
@@ -6151,6 +6157,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       && let Err(budget) = self.charge_rows(more)
     {
       let at = self.form_at(making, tree);
+      self.leave_unread(making, tree);
       self.variant_limit(at, budget);
       return;
     }
@@ -6207,6 +6214,16 @@ impl<'p> Coercion<'_, 'p, '_> {
         let value = self.push_formed(held, tree, false);
         self.object(value, held, def, first);
       }
+    }
+  }
+
+  /// Notes that a limit keeps what is under `making`'s node, one of `tree`'s, from being made: a
+  /// path there may still be read as a type, by what asks which types have a default, and what it
+  /// could make counts as written, as under a node kept as it was written.
+  fn leave_unread(&mut self, making: Making, tree: RawTree) {
+    let Making { node, ty, .. } = making;
+    if tree.leans {
+      self.paths.kept.push(KeptNode { node, ty });
     }
   }
 
@@ -7242,7 +7259,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           });
         }
         let scalar = match keep {
-          Keep::Rows => self.literal_row(node, tree).map(Scalar::Literal),
+          Keep::Rows => self.kept_row(node, tree).map(Scalar::Literal),
           Keep::Nothing => None,
         };
         Ok(Read {
@@ -7938,17 +7955,22 @@ impl<'p> Coercion<'_, 'p, '_> {
     if let Some(text) = self.read(slot).text {
       return text;
     }
-    let spelled = self.spelling(tree);
-    let (start, end) = self
+    let span = self
       .raw
       .nodes
       .get(node as usize)
-      .map_or((0, 0), |raw: &RawNode| (raw.span.start(), raw.span.end()));
-    let from = self.spelled_at(spelled, start);
-    let to = self.spelled_at(spelled, end);
-    let text = spelled.text.within(from, to.saturating_sub(from));
+      .map_or(SimpleSpan::new(0, 0), |raw: &RawNode| raw.span);
+    let text = self.text_at(span, tree);
     self.update(slot, |kept: &mut Kept| kept.text = Some(text));
     text
+  }
+
+  /// What is written at `span`, inside `tree`'s root: a run of the tree's spelling.
+  fn text_at(&mut self, span: SimpleSpan, tree: RawTree) -> Text {
+    let spelled = self.spelling(tree);
+    let from = self.spelled_at(spelled, span.start());
+    let to = self.spelled_at(spelled, span.end());
+    spelled.text.within(from, to.saturating_sub(from))
   }
 
   /// The one copy of `tree`'s spelling, the text of its root's span, made in the model's text arena
@@ -8035,6 +8057,22 @@ impl<'p> Coercion<'_, 'p, '_> {
     let text = self.text(node, tree);
     let row = self.builder.push_literal(kind, text);
     self.update(slot, |kept: &mut Kept| kept.literal = Some(row));
+    Some(row)
+  }
+
+  /// The row of `node`, one of `tree`'s, as a custom scalar keeps it. A typed object is kept as the
+  /// object alone, its type being the scalar's, as the value inside `T(…)` is.
+  fn kept_row(&mut self, node: u32, tree: RawTree) -> Option<u32> {
+    let RawKind::TypedObject(typed) = self.kind(node) else {
+      return self.literal_row(node, tree);
+    };
+    if let Some(&row) = self.typed_literals.get(&typed) {
+      return Some(row);
+    }
+    let object = self.raw.typed_objects.get(typed as usize)?.object;
+    let text = self.text_at(object, tree);
+    let row = self.builder.push_literal(LiteralKind::Object, text);
+    self.typed_literals.insert(typed, row);
     Some(row)
   }
 

@@ -1131,6 +1131,17 @@ fn a_unions_field_default_is_one_of_a_member() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
+fn a_type_that_did_not_resolve_is_said_once() {
+  for own in ["", " = 1"] {
+    let analysis = analyze_text(&format!(
+      "type Q {{ x: Missng{own}  y: i32 }}\ntype R {{ q: Q! = {{}} }}\ntype S {{ r: R! }}\n\
+       type T {{ s: S! = {{}} }}\ntype Query {{ t: T }}\n"
+    ));
+    assert_eq!(codes(&analysis), ["smear::schema::undefined-type"], "{own}");
+  }
+}
+
+#[test]
 fn a_long_chain_back_is_named() {
   let text = "type Profile { user: User! }\n\
               type User { profile: Profile! }\n\
@@ -3833,6 +3844,160 @@ fn a_plain_string_is_read_once() {
     text.push_str("}\n");
     text
   });
+}
+
+#[test]
+fn a_directive_that_is_not_instantiated_keeps_its_default() {
+  for argument in [
+    "a: i32 = T(1)",
+    "a: bytes = [T(1)]",
+    "a: i32 = const { T(1) + 1 }",
+  ] {
+    let text = format!("directive @d<T>({argument}) on OBJECT\ntype Query @d {{ ok: Int }}\n");
+    let analysis = analyze_text(&text);
+    assert_eq!(codes(&analysis), [GENERIC_ARITY], "{text}");
+  }
+}
+
+#[test]
+fn a_limit_on_a_lone_value_decides_nothing_else() {
+  // `A` grows, so whether it has a default turns on whether `A<i32>` is written. Each program's
+  // literals take the whole of `Limits::max_values`, so the row under `xs`'s default is one too
+  // many.
+  for (ty, value, literals) in [("[I]", "A", 3), ("J", "B { i: A }", 4)] {
+    let text = format!(
+      "interface I {{ n: i32 }}\n\
+       type A<X = i32> implements I {{ n: i32 = 0  more: A<[X]> }}\n\
+       interface J {{ i: I }}\ntype B implements J {{ i: I }}\n\
+       type Q {{ xs: {ty} = {value} }}\ntype R {{ q: Q! }}\ntype S {{ r: R! = {{}} }}\n\
+       type Query {{ s: S }}\n"
+    );
+    let free = analyze_text(&text);
+    assert!(free.is_ok(), "{value}: {:?}", free.diagnostics());
+    let analysis = analyze_with_opts(
+      &text,
+      &Limits::new().with_max_values(literals),
+      &Options::new(),
+    );
+    assert_eq!(
+      places(&analysis),
+      [(
+        LIMIT,
+        after(
+          schema_file(&analysis),
+          &text,
+          &format!("xs: {ty} = "),
+          value
+        )
+      )],
+      "{value}"
+    );
+  }
+}
+
+#[test]
+fn a_custom_scalar_keeps_the_object_without_its_type() {
+  let analysis = analyze_text(
+    "scalar Json\ninput P {\n  j: Json = Json { a: 1 }\n  k: Json = Json({ a: 1 })\n  \
+     l: Json = Json # { a comment\n    { a: 1 }\n}\ntype Query { f(p: P = {}): Int }\n",
+  );
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let model = analysis.model();
+  let text = |value: ValueId| match model.value(value).kind() {
+    ValueKind::Literal(literal) => literal.text().to_string(),
+    other => panic!("no literal: {other:?}"),
+  };
+  let def = model
+    .lookup(Namespace::Type, "^::app::P")
+    .expect("the input object `P`");
+  for field in model.def(def).members() {
+    let value = model.member(field).default().expect("a default");
+    assert_eq!(text(value), "{ a: 1 }");
+    assert!(model.value(value).typed().is_some());
+  }
+  let argument = model
+    .member(field_of(model, "Query", "f"))
+    .arguments()
+    .into_iter()
+    .next()
+    .expect("the argument `p`");
+  let filled = model.member(argument).default().expect("its default");
+  let ValueKind::Object(entries) = model.value(filled).kind() else {
+    panic!("no object");
+  };
+  assert_eq!(entries.len(), 3);
+  for entry in entries {
+    assert_eq!(text(entry.value()), "{ a: 1 }");
+  }
+}
+
+#[test]
+fn a_name_under_a_parameter_is_refused_where_it_is_instantiated() {
+  // `RED` is right where it is written, a value of `Color`, and is no type.
+  const TYPES: &str = "enum Color { RED }\ninterface Shape { x: i32 }\n\
+                       type Impl<U> implements Shape { x: i32  u: U }\n\
+                       type Pair<P, S> { first: P  second: S }\n";
+  for (ty, value) in [
+    ("V", "RED"),
+    ("[V]", "[RED]"),
+    ("[V]", "RED"),
+    ("Pair<V, i32>", "{ first: RED }"),
+    // A type that no default fills: under `Color` it is a name that is none of its values.
+    ("V", "Impl"),
+  ] {
+    let text = format!(
+      "{TYPES}type G<V = Color> {{ c: {ty} = {value} }}\ntype Query {{ a: G<Color>  b: G<Shape> }}\n"
+    );
+    let analysis = analyze_text(&text);
+    let schema = schema_file(&analysis);
+    let refused = (INVALID_DEFAULT, after(schema, &text, "b: ", "G<Shape>"));
+    let found: Vec<(&'static str, Location)> = places(&analysis)
+      .into_iter()
+      .filter(|&(_, at): &(&'static str, Location)| at == refused.1)
+      .collect();
+    assert_eq!(found, [refused], "{ty} = {value}");
+    assert!(
+      codes(&analysis)
+        .iter()
+        .all(|&code: &&'static str| code == INVALID_DEFAULT),
+      "{ty} = {value}: {:?}",
+      analysis.diagnostics()
+    );
+    if value != "Impl" {
+      assert_eq!(codes(&analysis).len(), 1, "{ty} = {value}");
+    }
+  }
+}
+
+#[test]
+fn a_list_around_a_lone_value_has_no_head() {
+  for (ty, lists) in [("[u8]", 1), ("[[u8]]", 2)] {
+    let text =
+      |value: &str| format!("input I {{ xs: {ty} = {value} }}\ntype Query {{ f(i: I): Int }}\n");
+    let analysis = analyze_text(&text("u8(1)"));
+    assert!(analysis.is_ok(), "{ty}: {:?}", analysis.diagnostics());
+    let model = analysis.model();
+    let def = model
+      .lookup(Namespace::Type, "^::app::I")
+      .expect("the input object `I`");
+    let xs = model.def(def).members().into_iter().next().expect("`xs`");
+    let mut value = model.member(xs).default().expect("`xs`'s default");
+    for _ in 0..lists {
+      assert!(model.value(value).typed().is_none(), "{ty}");
+      let ValueKind::List(&[held]) = model.value(value).kind() else {
+        panic!("{ty}: a list of one value");
+      };
+      value = held;
+    }
+    assert!(model.value(value).typed().is_some(), "{ty}");
+    // The type is written once, and is one occurrence.
+    let plain = analyze_text(&text("1"));
+    assert_eq!(
+      test_support::counts(model).type_exprs,
+      test_support::counts(plain.model()).type_exprs + 1,
+      "{ty}"
+    );
+  }
 }
 
 #[test]

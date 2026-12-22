@@ -2447,7 +2447,8 @@ impl Lowering<'_, '_, '_> {
         ConstInputValue::TypedObject(typed) => {
           let head = self.head(site, typed.ty())?;
           let first = self.object_fields(typed.fields());
-          RawKind::TypedObject(self.values.push_typed_object(head, first))
+          let rest = SimpleSpan::new(typed.ty().span().end(), raw_span.end());
+          RawKind::TypedObject(self.values.push_typed_object(head, first, source, rest))
         }
         // `Block`, `Paren`, and `Expression` were handled above.
         ConstInputValue::Block(_) | ConstInputValue::Paren(_) | ConstInputValue::Expression(_) => {
