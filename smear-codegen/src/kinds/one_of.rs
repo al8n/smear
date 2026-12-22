@@ -143,8 +143,8 @@ pub(crate) fn compute_used_params(
   for &def_id in &generic_one_ofs {
     let def = model.def(def_id);
     for field_id in def.input_fields() {
-      if let Some(lower) = field_types.get(&field_id).and_then(RustType::lower) {
-        walk.push((def_id, lower));
+      if let Some(rust_type) = field_types.get(&field_id) {
+        walk.push((def_id, rust_type.lower().as_ref()));
       }
     }
   }
@@ -204,10 +204,9 @@ pub(crate) fn compute_used_params(
 fn check_generic_one_of(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> bool {
   let mut used_projections = BTreeSet::new();
   for field_id in def.input_fields() {
-    let Some(lower) = cx.field_type(field_id).and_then(RustType::lower) else {
-      continue;
-    };
-    collect_variant_projections(def.id(), lower, &mut used_projections);
+    if let Some(rust_type) = cx.field_type(field_id) {
+      collect_variant_projections(def.id(), rust_type.lower(), &mut used_projections);
+    }
   }
 
   let mut ok = true;

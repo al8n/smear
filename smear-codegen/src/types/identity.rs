@@ -88,12 +88,12 @@ impl Identity {
           continue;
         }
         if let Some(rt) = param_defaults.get(&(def_id, param.index())) {
-          let inner_lower = rt.lower().map(|l| match l {
+          let inner = match rt.lower().as_ref() {
             Lower::Option(inner) => inner.as_ref(),
             other => other,
-          });
-          let terminal = match inner_lower {
-            Some(Lower::Leaf(Leaf::Param { def, index, .. })) if *def == def_id => {
+          };
+          let terminal = match inner {
+            Lower::Leaf(Leaf::Param { def, index, .. }) if *def == def_id => {
               let target = *index as usize;
               if target < idx {
                 resolved_defaults[target]
@@ -107,9 +107,9 @@ impl Identity {
           if generics.is_bounded(def_id, param.index())
             && let Some(target_rt) = terminal
           {
-            collector.record_reached_rust_type(target_rt);
+            collector.record_reached(target_rt.lower());
           }
-          collector.walk_rust_type(rt);
+          collector.walk_lower(rt.lower());
         }
       }
 
@@ -117,7 +117,7 @@ impl Identity {
         #[cfg(test)]
         crate::steps::tick();
         if let Some(rt) = field_types.get(&member_id) {
-          collector.walk_rust_type(rt);
+          collector.walk_lower(rt.lower());
         }
       }
     }
@@ -171,14 +171,8 @@ struct Collector<'a> {
 }
 
 impl Collector<'_> {
-  /// Walks a mapped `RustType` looking for occurrences of generic definitions whose bounded
-  /// parameters receive type arguments.
-  fn walk_rust_type(&mut self, rt: &RustType) {
-    if let Some(lower) = rt.lower() {
-      self.walk_lower(lower);
-    }
-  }
-
+  /// Walks a type's recipe looking for occurrences of generic definitions whose bounded parameters
+  /// receive type arguments.
   fn walk_lower(&mut self, lower: &Lower) {
     #[cfg(test)]
     crate::steps::tick();
@@ -212,21 +206,8 @@ impl Collector<'_> {
     }
   }
 
-  /// Records a mapped `RustType` (base or opaque override) reaching a bounded parameter.
-  fn record_reached_rust_type(&mut self, rt: &RustType) {
-    if let Some(lower) = rt.lower() {
-      self.record_reached(lower);
-      return;
-    }
-    let target = match rt.shape() {
-      crate::Shape::Option { inner } => inner,
-      _ => rt.ty(),
-    };
-    self.record_opaque(target);
-  }
-
-  /// Unwraps any outer `Option<…>` on an opaque override type and records its inner concrete key
-  /// without emitting an identity impl for `Option` itself.
+  /// Records the concrete type inside `ty`'s outer `Option`s, which a hook's own type may hold:
+  /// `Option` itself takes no identity impl.
   fn record_opaque(&mut self, mut ty: &Type) {
     while let Some(inner) = facts::unwrap_option_type(ty) {
       ty = inner;
@@ -259,10 +240,8 @@ impl Collector<'_> {
         }
       }
       _ => {
-        if let Some(ty) = self.render.ty(inner)
-          && !facts::is_option_type(&ty)
-        {
-          self.record_concrete(&ty);
+        if let Some(ty) = self.render.ty(inner) {
+          self.record_opaque(&ty);
         }
       }
     }

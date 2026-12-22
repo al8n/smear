@@ -18,7 +18,7 @@ use tokora::diagnostic::Location;
 use vitrina_codegen::Family;
 
 use crate::{
-  DiagnosticKind, GenCx, RustType, Shape,
+  DiagnosticKind, GenCx, RustType,
   names::methods,
   rust_type::{Leaf, Lower, MapKind, SetKind},
   tree::Heap,
@@ -55,25 +55,7 @@ pub(crate) fn lower(
   value_id: ValueId,
   at: &RustType,
 ) -> Option<Lowered> {
-  let root = match at.lower_rc() {
-    Some(recipe) => recipe,
-    None => {
-      // PG6: an override type built with `RustType::new` or replaced via `set_ty` lowers as a
-      // route's type, with `null` and `Some` following its `Shape`.
-      opaque_recipe(at)
-    }
-  };
-  lower_iterative(cx, owner_def, value_id, root)
-}
-
-/// Synthesizes the lowering recipe for an opaque `RustType` (`lower == None`, plan §1 row 15).
-pub(crate) fn opaque_recipe(at: &RustType) -> Rc<Lower> {
-  Rc::new(match at.shape() {
-    Shape::Option { inner } => Lower::Option(Rc::new(Lower::Leaf(Leaf::Routed(Rc::new(
-      Route::opaque(inner),
-    ))))),
-    _ => Lower::Leaf(Leaf::Routed(Rc::new(Route::opaque(at.ty())))),
-  })
+  lower_iterative(cx, owner_def, value_id, Rc::clone(at.lower()))
 }
 
 /// Whether `kind` is `null`, either coerced (`ValueKind::Null`) or kept as written inside a
@@ -1187,10 +1169,7 @@ fn dispatch_one_of(
     .collect::<Option<Vec<Type>>>()?;
   let variant = cx.tables().variant_name(entry.field()).cloned()?;
   let field_rt = cx.tables().field_type(entry.field())?;
-  let recipe = match field_rt.lower_rc() {
-    Some(base_recipe) => substitute_lower(&base_recipe, def_id, args),
-    None => opaque_recipe(field_rt),
-  };
+  let recipe = substitute_lower(field_rt.lower(), def_id, args);
   let deprecated = cx.tables().members().is_deprecated(entry.field());
   work.push(Task::BuildOneOf {
     enum_path,
@@ -1240,10 +1219,7 @@ fn dispatch_input_object(
     }
     for &field_id in new_params {
       let field_rt = cx.tables().field_type(field_id)?;
-      let recipe = match field_rt.lower_rc() {
-        Some(base_recipe) => substitute_lower(&base_recipe, def_id, args),
-        None => opaque_recipe(field_rt),
-      };
+      let recipe = substitute_lower(field_rt.lower(), def_id, args);
       let Some(entry) = by_field.get(&field_id) else {
         // CG2: a parameter written bare `T` with no entry lowers null through its instantiated
         // recipe (yielding `Option::None`, or `Box::new(Option::None)` under `@heap`).
@@ -1303,10 +1279,7 @@ fn dispatch_input_object(
         report_dropped_builder(cx, val_at, &format!("with_{stem}"));
         return None;
       }
-      let base_recipe = match field_rt.lower_rc() {
-        Some(r) => substitute_lower(&r, def_id, args),
-        None => opaque_recipe(field_rt),
-      };
+      let base_recipe = substitute_lower(field_rt.lower(), def_id, args);
       let unwrapped = match base_recipe.as_ref() {
         Lower::Option(inner) => Rc::clone(inner),
         _ => Rc::clone(&base_recipe),

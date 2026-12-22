@@ -158,9 +158,8 @@ impl Boxes {
       let Some(rt) = field_types.get_mut(&member_id) else {
         continue;
       };
-      let Some(lower) = rt.lower_rc() else {
-        continue;
-      };
+      // A hook's own type holds no definition, so it is never marked: the recipe is the base's.
+      let lower = Rc::clone(rt.lower());
       let new_lower = match lower.as_ref() {
         Lower::Option(inner) => wrap::wrap_option(Lower::Box(Rc::clone(inner))),
         _ => Lower::Box(Rc::clone(&lower)),

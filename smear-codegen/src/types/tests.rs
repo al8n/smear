@@ -3,12 +3,12 @@ use smear_compiler::graphqlx::{
   DefId, IntegerProvider, Layout, Limits, MemberId, Model, Namespace, Options, Package, SourceFile,
   Tier, analyze as analyze_packages, schema,
 };
-use syn::{Type, parse_quote};
+use syn::{ImplItem, Item, Type, parse_quote};
 use tokora::diagnostic::Diagnose;
 
 use crate::{
-  CodegenOptions, DiagnosticKind,
-  test_support::{analyze, begin, generate},
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Position, RustType, Shape,
+  test_support::{analyze, begin, generate, generate_with},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -516,6 +516,76 @@ fn core_tier_rejects_routed_string_and_vec_u8_without_std_paths() {
         .any(|d| d.code() == DiagnosticKind::Unsupported.code()),
       "{label} must report PG7 unsupported, got {:#?}",
       output.diagnostics()
+    );
+  }
+}
+
+/// Answers `Option<u8>` for every position, its shape set after it is built.
+struct ShapedLater(CodegenOptions);
+
+impl Generator for ShapedLater {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn rust_type(&self, _cx: &mut GenCx<'_, '_>, _at: Position<'_>) -> Option<RustType> {
+    let mut ty = RustType::new(
+      parse_quote!(::core::option::Option<::core::primitive::u8>),
+      Shape::Plain,
+    );
+    ty.set_shape(Shape::Option {
+      inner: parse_quote!(::core::primitive::u8),
+    });
+    Some(ty)
+  }
+}
+
+#[test]
+fn a_hooks_shape_makes_its_recipe() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "input Three { x: Int = 3 }\ninput Null { x: Int = null }\n",
+  )]);
+  let output = generate_with(&ShapedLater(waive_query_root()), &analysis);
+  let text = output
+    .file()
+    .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()));
+  let file = syn::parse_file(text).expect("valid Rust");
+  let items = file
+    .items
+    .iter()
+    .find_map(|item| match item {
+      Item::Mod(module) if module.ident == "app" => module.content.as_ref(),
+      _ => None,
+    })
+    .map(|(_, items)| items)
+    .expect("`pub mod app`");
+  for (owner, expected) in [
+    ("Three", "::core::option::Option::Some(3u8)"),
+    ("Null", "::core::option::Option::None"),
+  ] {
+    // vitrina writes a field's default as the body of a function of its own.
+    let body = items
+      .iter()
+      .filter_map(|item| match item {
+        Item::Impl(block)
+          if block.trait_.is_none() && block.self_ty.to_token_stream().to_string() == owner =>
+        {
+          Some(&block.items)
+        }
+        _ => None,
+      })
+      .flatten()
+      .find_map(|item| match item {
+        ImplItem::Fn(func) if func.sig.ident == "__vitrina_ctor_0_0" => Some(&func.block.stmts),
+        _ => None,
+      })
+      .unwrap_or_else(|| panic!("no default in `{owner}`:\n{text}"));
+    assert_eq!(
+      quote::quote!(#(#body)*).to_string().replace(' ', ""),
+      expected
     );
   }
 }

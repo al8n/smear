@@ -550,10 +550,13 @@ pub(crate) fn build_generics(cx: &GenCx<'_, '_>, def: Def<'_>) -> SynGenerics {
     let default = if emit_default {
       cx.tables()
         .param_default(def.id(), param.index())
-        .and_then(|rt| match rt.lower() {
-          Some(recipe) => render.ty(recipe),
-          // A hook's own type, as the hook wrote it.
-          None => Some(rt.ty().clone()),
+        .and_then(|rt| {
+          // A hook's own type stays as the hook wrote it.
+          if rt.is_opaque() {
+            Some(rt.ty().clone())
+          } else {
+            render.ty(rt.lower())
+          }
         })
     } else {
       None

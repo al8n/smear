@@ -19,7 +19,7 @@ use crate::{
   facts::Facts,
   kinds::{families::Claims, members::Members},
   rust_type::{Leaf, Lower, MapKind, SetKind},
-  values::{is_null_value, opaque_recipe, routed_literal_text, substitute_lower},
+  values::{is_null_value, routed_literal_text, substitute_lower},
   walk::{Disposition, Kind},
 };
 
@@ -388,12 +388,8 @@ fn analyze_field_default(
   rt: &RustType,
   called_news: &mut Vec<DefId>,
 ) -> bool {
-  let root = match rt.lower_rc() {
-    Some(recipe) => recipe,
-    None => opaque_recipe(rt),
-  };
   let mut const_ok = true;
-  let mut work: Vec<ScanTask> = vec![ScanTask::Value(value_id, root)];
+  let mut work: Vec<ScanTask> = vec![ScanTask::Value(value_id, Rc::clone(rt.lower()))];
 
   while let Some(task) = work.pop() {
     #[cfg(test)]
@@ -599,10 +595,7 @@ fn analyze_field_default(
                   if let [entry] = entries
                     && let Some(field_rt) = env.field_types.get(&entry.field())
                   {
-                    let sub = match field_rt.lower_rc() {
-                      Some(base_recipe) => substitute_lower(&base_recipe, *def, args),
-                      None => opaque_recipe(field_rt),
-                    };
+                    let sub = substitute_lower(field_rt.lower(), *def, args);
                     work.push(ScanTask::Value(entry.value(), sub));
                   } else {
                     const_ok = false;
@@ -655,10 +648,7 @@ fn enqueue_object(
         *const_ok = false;
         continue;
       };
-      let recipe = match field_rt.lower_rc() {
-        Some(base_recipe) => substitute_lower(&base_recipe, def_id, args),
-        None => opaque_recipe(field_rt),
-      };
+      let recipe = substitute_lower(field_rt.lower(), def_id, args);
       let Some(entry) = by_field.get(&field_id) else {
         // Omitted bare parameters lower through the instantiated recipe: only an unboxed `Option`
         // (`Option::None`) is `const`; any outer `Box` (`@heap`) allocates and is non-`const`.
@@ -698,10 +688,7 @@ fn enqueue_object(
       if !plan.is_const(Family::With) {
         *const_ok = false;
       }
-      let recipe = match field_rt.lower_rc() {
-        Some(base_recipe) => substitute_lower(&base_recipe, def_id, args),
-        None => opaque_recipe(field_rt),
-      };
+      let recipe = substitute_lower(field_rt.lower(), def_id, args);
       let unwrapped = match recipe.as_ref() {
         Lower::Option(inner) => Rc::clone(inner),
         _ => Rc::clone(&recipe),

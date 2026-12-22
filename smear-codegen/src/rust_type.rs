@@ -1,5 +1,5 @@
-//! The Rust type at one position, with what the generator needs to emit it (design §3.4): its
-//! shape for vitrina, its four view roles, and what the base knows of it.
+//! The Rust type at one position, with what the generator needs to emit it: its shape for vitrina,
+//! its four view roles, and the recipe that says what it is, a hook's own type's included.
 
 use std::rc::Rc;
 
@@ -10,12 +10,12 @@ use vitrina_codegen::ViewSpec;
 use crate::types::route::Route;
 
 /// The Rust type at one position: the type, wrappers included; its shape for vitrina; how each of
-/// the four view roles reads it; whether it is `Copy` and implements `Default`; and, for a type
-/// the base built, the definitions it holds and how a value lowers at it.
+/// the four view roles reads it; whether it is `Copy` and implements `Default`; how a value lowers
+/// at it; and, for a type the base built, the definitions it holds.
 ///
 /// A type that [`new`](Self::new) builds, or that [`set_ty`](Self::set_ty) replaced, is opaque:
-/// the recursion graph sees no definition in it, as it sees none in an `@repr`'s (design §3.1,
-/// §5.3), and a value lowers at it as at a type a route chose.
+/// the recursion graph sees no definition in it, as it sees none in an `@repr`'s, and a value lowers
+/// at it as at a type a route chose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RustType {
   ty: Type,
@@ -27,8 +27,11 @@ pub struct RustType {
   /// The definitions the type holds by value: the recursion graph's edges out of the position.
   /// Empty for an opaque type.
   holds: Vec<DefId>,
-  /// How a value lowers at the type. `None` for an opaque type, which lowers as a route's does.
-  lower: Option<Rc<Lower>>,
+  /// What the type is, and so how a value lowers at it. A type a hook wrote lowers as at a route to
+  /// it.
+  lower: Rc<Lower>,
+  /// Whether a hook wrote the type: its text is then the hook's own, and no recipe spells it.
+  opaque: bool,
 }
 
 impl RustType {
@@ -41,6 +44,7 @@ impl RustType {
   /// `smear::codegen::unlowered-value`, with `null` and `Some` following its shape.
   pub fn new(ty: Type, shape: Shape) -> Self {
     let by_ref = || RoleView::new(ViewSpec::ByRef, true);
+    let lower = hooks_recipe(&ty, &shape);
     Self {
       ty,
       shape,
@@ -48,7 +52,8 @@ impl RustType {
       copy: false,
       default: false,
       holds: Vec::new(),
-      lower: None,
+      lower,
+      opaque: true,
     }
   }
 
@@ -69,7 +74,8 @@ impl RustType {
       copy,
       default,
       holds,
-      lower: Some(Rc::new(lower)),
+      lower: Rc::new(lower),
+      opaque: false,
     }
   }
 
@@ -85,21 +91,21 @@ impl RustType {
     &self.holds
   }
 
-  /// How a value lowers at this type, or `None` for an opaque override type (PG6).
+  /// What the type is, and so how a value lowers at it.
   #[inline]
-  pub(crate) fn lower(&self) -> Option<&Lower> {
-    self.lower.as_deref()
+  pub(crate) const fn lower(&self) -> &Rc<Lower> {
+    &self.lower
   }
 
-  /// Shared handle to this type's lowering recipe, or `None` for an opaque override type (PG6).
+  /// Whether a hook wrote the type, whose text is then [`ty`](Self::ty)'s and no recipe's.
   #[inline]
-  pub(crate) fn lower_rc(&self) -> Option<Rc<Lower>> {
-    self.lower.clone()
+  pub(crate) const fn is_opaque(&self) -> bool {
+    self.opaque
   }
 
-  /// Whether this type mentions a type parameter of its enclosing generic definition (design §7.2).
+  /// Whether this type mentions a type parameter of its enclosing generic definition.
   pub(crate) fn mentions_param(&self) -> bool {
-    self.lower.as_deref().is_some_and(Lower::mentions_param)
+    self.lower.mentions_param()
   }
 
   /// Replaces the type with `ty`, which makes it opaque as [`new`](Self::new) says: the recursion
@@ -110,7 +116,8 @@ impl RustType {
   pub fn set_ty(&mut self, ty: Type) -> &mut Self {
     self.ty = ty;
     self.holds.clear();
-    self.lower = None;
+    self.lower = hooks_recipe(&self.ty, &self.shape);
+    self.opaque = true;
     self
   }
 
@@ -120,10 +127,13 @@ impl RustType {
     &self.shape
   }
 
-  /// Replaces the type's shape with `shape`.
-  #[inline]
+  /// Replaces the type's shape with `shape`. A value then lowers at an opaque type as the new shape
+  /// says, and at a type the base built as before.
   pub fn set_shape(&mut self, shape: Shape) -> &mut Self {
     self.shape = shape;
+    if self.opaque {
+      self.lower = hooks_recipe(&self.ty, &self.shape);
+    }
     self
   }
 
@@ -165,6 +175,16 @@ impl RustType {
     self.default = default;
     self
   }
+}
+
+/// The recipe of the type `ty` a hook wrote, of the shape `shape`: a route to the type, or to the
+/// one inside its `Option`.
+fn hooks_recipe(ty: &Type, shape: &Shape) -> Rc<Lower> {
+  let routed = |ty: &Type| Lower::Leaf(Leaf::Routed(Rc::new(Route::opaque(ty))));
+  Rc::new(match shape {
+    Shape::Option { inner } => Lower::Option(Rc::new(routed(inner))),
+    _ => routed(ty),
+  })
 }
 
 /// What vitrina needs to know of a field's type: the outermost wrapper decides it (design §7.2).
@@ -332,8 +352,8 @@ pub(crate) enum Leaf {
   Routed(Rc<Route>),
 }
 
-/// What a type the base built is, and so how a value lowers at it. It holds no tokens but a
-/// route's: how a module of the output spells the type is
+/// What a type is, and so how a value lowers at it. It holds no tokens but a route's, and a hook's
+/// own type is one: how a module of the output spells a type the base built is
 /// [`Render`](crate::types::render::Render)'s to say.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lower {

@@ -159,10 +159,7 @@ pub(crate) fn mutable_key_allow_attr() -> Attribute {
 /// Whether `rt` contains a map or set keyed by a packvec byte/UTF-8 type (including routed scalar
 /// keys, whole-position standard collection routes, and opaque override types).
 pub(crate) fn has_packvec_key(rt: &RustType) -> bool {
-  match rt.lower() {
-    Some(lower) => lower_has_packvec_key(lower),
-    None => type_has_packvec_key(rt.ty()),
-  }
+  lower_has_packvec_key(rt.lower())
 }
 
 /// Whether `lower` contains a map or set keyed by a packvec byte/UTF-8 type.
