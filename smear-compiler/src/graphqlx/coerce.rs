@@ -542,8 +542,8 @@ use super::{
   },
   positions::{AliasUse, Derived, Expanded, Expansions},
   raw::{
-    FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawHead, RawKind, RawNode,
-    RawPath, RawTree, RawValues, UNREAD,
+    FloatSpelling, FloatSuffixKind, Given, IntSpelling, Radix, RawArgument, RawHead, RawKind,
+    RawNode, RawPath, RawTree, RawValues, UNREAD,
   },
   resolve::{ParamName, Position, Request, Resolved, Root, Scopes, Segment, Wanted},
   rules::{Accepted, Meanings, accepted, accepts_application},
@@ -5666,11 +5666,28 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// `resource-limit` at it. A value lowering refused is one unresolved row of that type too, read
   /// under no type arguments: no type is rebuilt for it, no step spent, and nothing said, lowering
   /// having reported it.
+  ///
+  /// A value the argument quotes is not judged here: it is the default of the field the application
+  /// stands on, and is read there, against that field's type.
   fn written_argument(&mut self, applying: Applying, argument: RawArgument) {
     let application = applying.application;
-    if self.refused_tree(argument.tree) {
+    let tree = match argument.given {
+      Given::Read(tree) => tree,
+      Given::Quoted(tree) => {
+        if let Some(value) = self.quotation(tree, self.member_type(argument.argument)) {
+          self.builder.push_application_argument(
+            application,
+            argument.argument,
+            Some(argument.name),
+            value,
+          );
+        }
+        return;
+      }
+    };
+    if self.refused_tree(tree) {
       let written = self.member_type(argument.argument);
-      let reading = self.written_reading(argument.tree, written);
+      let reading = self.written_reading(tree, written);
       if let Some(value) = self.value(reading, Mode::Written(Site::Argument), false) {
         self.builder.push_application_argument(
           application,
@@ -5685,7 +5702,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       Ok(expected) => expected,
       Err(stop) => {
         let written = self.member_type(argument.argument);
-        if let Some(value) = self.unbuilt_value(argument.tree, written, stop) {
+        if let Some(value) = self.unbuilt_value(tree, written, stop) {
           self.builder.push_application_argument(
             application,
             argument.argument,
@@ -5699,7 +5716,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let (ty, non_null) = (expected.ty, expected.non_null);
     // Its heads name the type parameters of the definition the application is on, where it is
     // written, and never its directive's.
-    let reading = self.written_reading(argument.tree, ty);
+    let reading = self.written_reading(tree, ty);
     let required = (non_null || self.forced(ty).is_some())
       && !self.raw.defaults.contains_key(&argument.argument);
     // What stops the asking stops the making of the value, which says it.
@@ -5720,7 +5737,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       // instantiation of them, and so is a collection's key or element, which every
       // instantiation makes non-null: refused here once, and recorded nowhere, so that no
       // instantiation reports it again.
-      self.null_for_required(application, argument, ty)
+      self.null_for_required(application, argument, tree, ty)
     } else {
       // Any other value no instantiation takes is refused as it is made, as `null` for a non-null
       // type is, once, and recorded nowhere: a default stands in for the argument only
@@ -5728,7 +5745,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       // With no complete type arguments, a type that is open names the directive's own parameters,
       // which no instantiation of the walk's definition fills; a closed one names none.
       let judged = applying.env.is_some() || ty.is_some_and(|ty: TyId| self.builder.ty_closed(ty));
-      if judged && !self.refused_everywhere(argument.tree, ty) {
+      if judged && !self.refused_everywhere(tree, ty) {
         self.record(reading, Site::Argument);
       }
       self.value(reading, Mode::Written(Site::Argument), false)
@@ -5741,6 +5758,27 @@ impl<'p> Coercion<'_, 'p, '_> {
         value,
       );
     }
+  }
+
+  /// The value of an argument that quotes the tree `tree`, of the type `ty` the argument is written
+  /// with: one row, the literal the tree's root is as it is written, whatever form it is, or, for a
+  /// tree lowering refused, one unresolved. No step is spent, nothing is recorded, and nothing is
+  /// said.
+  fn quotation(&mut self, tree: u32, ty: Option<TyId>) -> Option<ValueId> {
+    let refused = self.refused_tree(tree);
+    let tree = self.raw.trees.get(tree as usize).copied()?;
+    let node = self.raw.nodes.get(tree.root as usize).copied()?;
+    let id = self
+      .builder
+      .push_value(Location::new(tree.source, node.span), true);
+    if let Some(ty) = ty {
+      self.builder.set_value_ty(id, ty);
+    }
+    if !refused {
+      self.literal(id, tree.root, tree);
+      self.path(id, node.kind);
+    }
+    Some(id)
   }
 
   /// The value of the tree `tree`, written where it takes a type that `stop` kept from being read
@@ -5761,15 +5799,17 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// The value of `argument`, a required argument of `application` given `null` (or a `null`
-  /// constant), of type `ty`: one unresolved row, and one diagnostic (at the argument's name for
-  /// literal `null`, or at the constant use labelled at the constant definition).
+  /// constant) by the tree `tree`, of type `ty`: one unresolved row, and one diagnostic (at the
+  /// argument's name for literal `null`, or at the constant use labelled at the constant
+  /// definition).
   fn null_for_required(
     &mut self,
     application: ApplicationId,
     argument: RawArgument,
+    tree: u32,
     ty: Option<TyId>,
   ) -> Option<ValueId> {
-    let tree = self.raw.trees.get(argument.tree as usize).copied()?;
+    let tree = self.raw.trees.get(tree as usize).copied()?;
     let RawTree { root, source, .. } = tree;
     let node = self.raw.nodes.get(root as usize).copied()?;
     let use_at = Location::new(source, node.span);

@@ -35,7 +35,8 @@
 //!    a list it writes is `generic-arity`, at the list, and nothing of it is lowered, neither a
 //!    parameter, nor a default, nor its `where` clause. Its names stay in scope, so a path inside
 //!    it that names one names a position no parameter has;
-//! 3. a directive definition's locations, in written order, and whether it is `repeatable`;
+//! 3. a directive definition's locations, in written order, whether it is `repeatable`, and whether
+//!    its applications state a field's default, as its package says;
 //! 4. its direct members, contribution by contribution and as written within each: an object's or
 //!    an interface's fields, an input object's fields, an enum's values, a directive definition's
 //!    arguments;
@@ -222,7 +223,7 @@ use super::{
     Primitive, Root, RootOperation, Run, UnaryOp, Written,
   },
   raw::{
-    BlockNodeMeta, FloatSpelling, FloatSuffixKind, HeadName, HeadOwner, IntSpelling, Radix,
+    BlockNodeMeta, FloatSpelling, FloatSuffixKind, Given, HeadName, HeadOwner, IntSpelling, Radix,
     RawArgument, RawField, RawHead, RawKind, RawTree, RawValues,
   },
   resolve::{self, NonZeroAlias, ParamName, Position, Request, Resolved, Scopes, Wanted},
@@ -267,6 +268,7 @@ pub(crate) fn lower<'p>(
     field_ids: Vec::new(),
     next_field: 0,
     arguments: BTreeMap::new(),
+    stating: BTreeMap::new(),
     reported_unknown: declarations.reported.iter().copied().collect(),
     firsts: Vec::with_capacity(declarations.defs.len()),
     next_member: 0,
@@ -278,6 +280,15 @@ pub(crate) fn lower<'p>(
     head_types: Vec::new(),
     head_segments: Vec::new(),
   };
+  for (index, package) in packages.iter().enumerate() {
+    // A name never interned is declared nowhere.
+    if let Some(name) = package.default_directive
+      && let Some(name) = lowering.builder.find(name)
+      && let Some(directive) = declarations.own_directive(index, name)
+    {
+      lowering.stating.insert(directive, None);
+    }
+  }
   let attached = lowering.targets(declarations);
   // `attached` is sorted by target, so each definition's extensions are the next run of it. The
   // first walk appends what holds no occurrence; the second, every occurrence.
@@ -333,6 +344,9 @@ struct Lowering<'l, 'x, 'p> {
   /// Each directive definition's arguments, by the directive and the argument's name, the first of
   /// each name kept: the key is what a written argument of an application is looked up by.
   arguments: BTreeMap<(DefId, Sym), MemberId>,
+  /// Each directive its package says states a field's default, with the argument whose value the
+  /// default is, once the first walk has read it: `None` for a directive that states none.
+  stating: BTreeMap<DefId, Option<MemberId>>,
   /// The sources an item of a kind lowering does not know was reported in, each once.
   reported_unknown: BTreeSet<u32>,
   /// Where each definition's members start, by `DefId`, as the first walk appended them.
@@ -415,8 +429,28 @@ enum PendingHead<'t, S> {
 enum AppliedOn {
   /// The definition itself.
   Definition,
-  /// A member, or the schema.
+  /// An output field, whose default an application may state.
+  Field(StatedField),
+  /// Another member, or the schema.
   Other,
+}
+
+/// An output field, as the applications on it are lowered: [`AppliedOn::Field`]'s payload.
+#[derive(Clone, Copy)]
+struct StatedField {
+  field: MemberId,
+  /// Where the default it writes itself is, `= …`, when it writes one.
+  native: Option<Location>,
+}
+
+/// An application on a field that may state the field's default.
+#[derive(Clone, Copy)]
+struct Stated {
+  field: StatedField,
+  /// The directive's argument whose value the default is.
+  argument: MemberId,
+  /// The whole application.
+  at: Location,
 }
 
 /// Where one definition's members start: its first direct member's id, and its first argument's,
@@ -1088,9 +1122,29 @@ impl Lowering<'_, '_, '_> {
           );
           self.input_values(at, MemberKind::Argument, values);
         }
+        if self.stating.contains_key(&at.def) {
+          self.state_default(at.def, directive.repeatable());
+        }
       }
       // A schema definition declares no definition.
       TypeSystemDefinition::Schema(_) => {}
+    }
+  }
+
+  /// Marks `directive`, which its package says states a field's default, when it can: it has an
+  /// argument `value`, the first of that name, takes no type parameter and is not `repeatable`. A
+  /// field has one default, and no rule reports a second application of a repeatable directive.
+  fn state_default(&mut self, directive: DefId, repeatable: bool) {
+    if repeatable || self.builder.type_param_count(directive) > 0 {
+      return;
+    }
+    let argument = self
+      .builder
+      .find(b"value")
+      .and_then(|name: Sym| self.arguments.get(&(directive, name)).copied());
+    if argument.is_some() {
+      self.builder.set_states_default(directive);
+      self.stating.insert(directive, argument);
     }
   }
 
@@ -1932,13 +1986,19 @@ impl Lowering<'_, '_, '_> {
       if self.builder.names_refused() {
         return;
       }
+      let mut native = None;
       if let Some(default) = field.default_value() {
         let Some(tree) = self.value(site, default.value(), true) else {
           return;
         };
         self.field_default(member, tree);
+        native = Some(Location::new(site.source.get(), *default.value().span()));
       }
-      self.member_applications(site, member, field.directives());
+      let on = AppliedOn::Field(StatedField {
+        field: member,
+        native,
+      });
+      self.member_applications(site, member, on, field.directives());
       if self.builder.names_refused() {
         return;
       }
@@ -1964,7 +2024,7 @@ impl Lowering<'_, '_, '_> {
         return;
       }
       let member = self.next_direct();
-      self.member_applications(site, member, value.directives());
+      self.member_applications(site, member, AppliedOn::Other, value.directives());
     }
   }
 
@@ -2003,21 +2063,22 @@ impl Lowering<'_, '_, '_> {
       };
       self.values.defaults.insert(member, tree);
     }
-    self.member_applications(site, member, value.directives());
+    self.member_applications(site, member, AppliedOn::Other, value.directives());
   }
 
-  /// The applications `directives` of `member`, written where `site` says.
+  /// The applications `directives` of `member`, which is what `on` says, written where `site` says.
   fn member_applications<S: AsRef<[u8]>>(
     &mut self,
     site: Site<'_>,
     member: MemberId,
+    on: AppliedOn,
     directives: Option<&ConstDirectives<S>>,
   ) {
     let Some(directives) = directives else {
       return;
     };
     for directive in directives.directives() {
-      let Some(application) = self.application(site, directive, AppliedOn::Other) else {
+      let Some(application) = self.application(site, directive, on) else {
         return;
       };
       self.builder.push_member_application(member, application);
@@ -2094,11 +2155,27 @@ impl Lowering<'_, '_, '_> {
       let site = Site {
         application: match on {
           AppliedOn::Definition => Some(application),
-          AppliedOn::Other => None,
+          AppliedOn::Field(_) | AppliedOn::Other => None,
         },
         ..site
       };
-      self.application_arguments(site, application, def, path, arguments.arguments());
+      // The argument whose value is the default of the field it stands on.
+      let stated = match on {
+        AppliedOn::Field(field) => {
+          self
+            .stating
+            .get(&def)
+            .copied()
+            .flatten()
+            .map(|argument: MemberId| Stated {
+              field,
+              argument,
+              at: Location::new(source, *directive.span()),
+            })
+        }
+        AppliedOn::Definition | AppliedOn::Other => None,
+      };
+      self.application_arguments(site, application, def, path, arguments.arguments(), stated);
     }
     Some(application)
   }
@@ -2107,6 +2184,9 @@ impl Lowering<'_, '_, '_> {
   /// `directive`, named by `path`: each one the directive declares, found by its name, is kept, in
   /// the order of the directive's arguments, and its value read in that order; each one it does
   /// not declare is reported and dropped. One written twice is kept twice, in written order.
+  ///
+  /// The first value of the argument that `stated` names, on a field, is the field's default, and is
+  /// read as one: the argument quotes it.
   fn application_arguments<S: AsRef<[u8]>>(
     &mut self,
     site: Site<'_>,
@@ -2114,6 +2194,7 @@ impl Lowering<'_, '_, '_> {
     directive: DefId,
     path: &Path<S>,
     written: &[ConstArgument<S>],
+    mut stated: Option<Stated>,
   ) {
     let source = site.source.get();
     let mut kept: Vec<(MemberId, Location, &ConstInputValue<S>)> =
@@ -2136,16 +2217,51 @@ impl Lowering<'_, '_, '_> {
     // A stable sort: two of one name keep their written order.
     kept.sort_by_key(|&(member, _, _): &(MemberId, Location, &ConstInputValue<S>)| member);
     for (member, at, value) in kept {
-      let Some(tree) = self.value(site, value, false) else {
+      let given = match stated.take_if(|stated: &mut Stated| stated.argument == member) {
+        Some(stated) => self.stated_default(site, stated, value).map(Given::Quoted),
+        None => self.value(site, value, false).map(Given::Read),
+      };
+      let Some(given) = given else {
         return;
       };
       self.values.arguments.push(RawArgument {
         application,
         argument: member,
         name: at,
-        tree,
+        given,
       });
     }
+  }
+
+  /// Reads `value`, which the application `stated` gives where `site` says, as the default of its
+  /// field, when the field has none yet: its tree. The default that the field writes itself stands,
+  /// and the application is reported; so does an earlier application's, and the rule on a directive
+  /// applied twice reports the later one. Either way nothing reads the tree but the argument that
+  /// quotes it.
+  fn stated_default<S: AsRef<[u8]>>(
+    &mut self,
+    site: Site<'_>,
+    stated: Stated,
+    value: &ConstInputValue<S>,
+  ) -> Option<u32> {
+    let StatedField { field, native } = stated.field;
+    let first = !self.values.defaults.contains_key(&field);
+    let tree = self.value(site, value, first)?;
+    if first {
+      self.field_default(field, tree);
+    } else if let Some(native) = native {
+      let kind = DiagnosticKind::DuplicateDefault;
+      self.reporter.report(
+        Diagnostic::builder(kind.code(), stated.at)
+          .severity(kind.severity())
+          .message("this field states its default twice")
+          .primary_label(kind.title())
+          .label(native, "its default")
+          .help("write the default once, after `=` or in the directive")
+          .build(),
+      );
+    }
+    Some(tree)
   }
 
   /// Reports the argument `written`, written at `at`, of an application of `directive`, named by

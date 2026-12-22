@@ -33,6 +33,7 @@ smear::graphqlx::division-by-zero denied
 smear::graphqlx::shift-out-of-range denied
 smear::graphqlx::invalid-operand denied
 smear::graphqlx::missing-default denied
+smear::graphqlx::duplicate-default denied
 smear::graphqlx::ambiguous-union-value denied
 smear::graphqlx::parameter-typed-default denied
 smear::graphqlx::schema-outside-root denied
