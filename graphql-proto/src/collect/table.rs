@@ -335,18 +335,20 @@ where
         self.compares += 1;
       }
       // What that unit buys: two integers, and no read of a name a client chose the length of.
-      let fragment = holder.load(self.defs[ordinal as usize], TOKEN);
-      let spelling = H::get(fragment, TOKEN).name().source().as_ref();
-      if self.hashes[ordinal as usize] == hash && spelling.len() == name.len() {
-        // Charged for the bytes the `memcmp` reads, not for the length it is over. Reaching
-        // here needs the whole stored hash **and** the length to agree, so the bytes are about
-        // to be equal and this ordinarily pays `byte_units(len)` exactly as the whole-length
-        // charge did; what it no longer does is bill a genuine hash collision for a pass that
-        // stops at its first differing byte. al8n/smear#198's twenty-third round.
-        match metered_eq(spelling, name, visits) {
-          Compared::Equal => return Ok(Some((ordinal, fragment))),
-          Compared::Differs => (),
-          Compared::Refused => return Err(visits.budget_fault(location)),
+      if self.hashes[ordinal as usize] == hash {
+        let fragment = holder.load(self.defs[ordinal as usize], TOKEN);
+        let spelling = H::get(fragment, TOKEN).name().source().as_ref();
+        if spelling.len() == name.len() {
+          // Charged for the bytes the `memcmp` reads, not for the length it is over. Reaching
+          // here needs the whole stored hash **and** the length to agree, so the bytes are about
+          // to be equal and this ordinarily pays `byte_units(len)` exactly as the whole-length
+          // charge did; what it no longer does is bill a genuine hash collision for a pass that
+          // stops at its first differing byte. al8n/smear#198's twenty-third round.
+          match metered_eq(spelling, name, visits) {
+            Compared::Equal => return Ok(Some((ordinal, fragment))),
+            Compared::Differs => (),
+            Compared::Refused => return Err(visits.budget_fault(location)),
+          }
         }
       }
       ordinal = self.chain[ordinal as usize];

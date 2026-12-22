@@ -6012,6 +6012,10 @@ mod owned_support {
 /// sizes (every list and fan-out at most four elements so Miri runs every case), produce
 /// byte-identical `write_response_with` output under `Borrowed` and `Owned` at both
 /// `S = &'static str` and `S = Bytes`.
+///
+/// Three further shapes make the executor keep the two kinds of pointer the workload shapes never
+/// do: a selection set `walk` suspends on its stack, reached through named and through inline
+/// fragments, and the sub-selection sets introspection merges for a meta object.
 #[cfg(target_has_atomic = "ptr")]
 #[test]
 fn owned_and_borrowed_write_the_same_bytes() {
@@ -6574,6 +6578,30 @@ fn owned_and_borrowed_write_the_same_bytes() {
     assert_eq!(o_bytes, b_bytes, "B12 lends (Bytes) diverged");
     assert_eq!(o_bytes, b_str, "B12 lends (Bytes vs &str) diverged");
   }
+
+  // A fragment entered from inside another, each with a selection still to come: `walk` caches one
+  // suspended set, so the second entry stores the outer one on its stack and loads it back later.
+  run_query_parity!(
+    "nested fragment spreads",
+    "type Query { item: Item } type Item { a: Int b: Int x: Int }",
+    "{ item { ...A x } } fragment A on Item { ...B a } fragment B on Item { b }",
+    drive_leaves
+  );
+  run_query_parity!(
+    "nested inline fragments",
+    "type Query { item: Item } type Item { a: Int b: Int x: Int }",
+    "{ item { ... on Item { ... { b } a } x } }",
+    drive_leaves
+  );
+
+  // One response key written twice under a meta object: each element of `types` merges both
+  // sub-selection sets, which introspection stores before collecting them.
+  run_query_parity!(
+    "introspection merged sets",
+    "type Query { ok: Int }",
+    "{ __schema { types { name } types { kind } } }",
+    drive_leaves
+  );
 }
 
 /// Every lend accessor — `selection_set()`, `merged()`, `arguments()`, and `source()` including
@@ -6784,6 +6812,7 @@ fn an_executor_over_a_non_sync_document_is_not_send() {
 
   use bytes_1::Bytes;
 
+  use super::split::ExecState;
   use crate::{Executor, Leaf, Owned, Values};
 
   struct SendSpace;
@@ -6834,6 +6863,10 @@ fn an_executor_over_a_non_sync_document_is_not_send() {
   <Executor<'static, Cell<u8>, SendSpace, Owned<Cell<u8>>> as NotSend<_>>::check();
   <Executor<'_, Cell<u8>, SendSpace> as NotSend<_>>::check();
   <Executor<'static, Rc<str>, SendSpace, Owned<Rc<str>>> as NotSend<_>>::check();
+  // An executor's own handle on such a document, an `Arc` or a reference, is `!Send` by itself, so
+  // the executor rows never reach the bound on a kept pointer's `Send`. The state alone holds kept
+  // pointers and no handle.
+  <ExecState<'static, Cell<u8>, SendSpace, Owned<Cell<u8>>> as NotSend<_>>::check();
   #[cfg(feature = "std")]
   <Executor<
     'static,
@@ -6841,4 +6874,385 @@ fn an_executor_over_a_non_sync_document_is_not_send() {
     SendSpace,
     Owned<std::sync::MutexGuard<'static, ()>>,
   > as NotSend<_>>::check();
+}
+
+#[cfg(target_has_atomic = "ptr")]
+#[derive(Clone)]
+struct ReadCounter(std::sync::Arc<core::sync::atomic::AtomicUsize>);
+
+#[cfg(target_has_atomic = "ptr")]
+impl ReadCounter {
+  fn new() -> Self {
+    Self(std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0)))
+  }
+
+  fn next(&self) -> usize {
+    self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+  }
+
+  fn get(&self) -> usize {
+    self.0.load(core::sync::atomic::Ordering::Relaxed)
+  }
+}
+
+#[cfg(not(target_has_atomic = "ptr"))]
+#[derive(Clone)]
+struct ReadCounter(std::rc::Rc<core::cell::Cell<usize>>);
+
+#[cfg(not(target_has_atomic = "ptr"))]
+impl ReadCounter {
+  fn new() -> Self {
+    Self(std::rc::Rc::new(core::cell::Cell::new(0)))
+  }
+
+  fn next(&self) -> usize {
+    let seen = self.0.get();
+    self.0.set(seen + 1);
+    seen
+  }
+
+  fn get(&self) -> usize {
+    self.0.get()
+  }
+}
+
+/// Safe `AsRef<[u8]>` backing whose slice alternates on every read while counting calls.
+struct AlternatingSource {
+  first: std::vec::Vec<u8>,
+  second: std::vec::Vec<u8>,
+  reads: ReadCounter,
+}
+
+impl AlternatingSource {
+  fn constant(bytes: &[u8]) -> Self {
+    Self {
+      first: std::vec::Vec::from(bytes),
+      second: std::vec::Vec::from(bytes),
+      reads: ReadCounter::new(),
+    }
+  }
+
+  fn alternating(first: std::vec::Vec<u8>, second: std::vec::Vec<u8>, reads: ReadCounter) -> Self {
+    Self {
+      first,
+      second,
+      reads,
+    }
+  }
+}
+
+impl smear_parser::graphql::ast::Leaf for AlternatingSource {}
+
+impl AsRef<[u8]> for AlternatingSource {
+  fn as_ref(&self) -> &[u8] {
+    let seen = self.reads.next();
+    if (seen & 1) == 0 {
+      &self.first
+    } else {
+      &self.second
+    }
+  }
+}
+
+fn aliased_root_document(
+  alias: AlternatingSource,
+  field: AlternatingSource,
+) -> ExecutableDocument<AlternatingSource> {
+  use smear_parser::graphql::ast::Alias;
+
+  ExecutableDocument::new(
+    assembled_span(),
+    std::vec![Described::new(
+      assembled_span(),
+      None,
+      ExecutableDefinition::Operation(OperationDefinition::Shorthand(SelectionSet::new(
+        assembled_span(),
+        std::vec![Selection::Field(Field::new(
+          assembled_span(),
+          Some(Alias::new(
+            assembled_span(),
+            Name::new(assembled_span(), alias),
+          )),
+          Name::new(assembled_span(), field),
+          None,
+          None,
+          None,
+        ))]
+        .into(),
+      ))),
+    )],
+  )
+}
+
+fn aliased_list_document(
+  alias: AlternatingSource,
+  field: AlternatingSource,
+) -> ExecutableDocument<AlternatingSource> {
+  use smear_parser::graphql::ast::Alias;
+
+  let inner = SelectionSet::new(
+    assembled_span(),
+    std::vec![Selection::Field(Field::new(
+      assembled_span(),
+      Some(Alias::new(
+        assembled_span(),
+        Name::new(assembled_span(), alias),
+      )),
+      Name::new(assembled_span(), field),
+      None,
+      None,
+      None,
+    ))]
+    .into(),
+  );
+  ExecutableDocument::new(
+    assembled_span(),
+    std::vec![Described::new(
+      assembled_span(),
+      None,
+      ExecutableDefinition::Operation(OperationDefinition::Shorthand(SelectionSet::new(
+        assembled_span(),
+        std::vec![Selection::Field(Field::new(
+          assembled_span(),
+          None,
+          Name::new(assembled_span(), AlternatingSource::constant(b"items")),
+          None,
+          None,
+          Some(inner),
+        ))]
+        .into(),
+      ))),
+    )],
+  )
+}
+
+macro_rules! drive_aliased_exec {
+  ($executor:expr, $list_len:expr) => {{
+    let mut executor = $executor;
+    let mut space = Space;
+    executor
+      .start(&mut space, None, Value::Obj)
+      .expect("the operation starts");
+    let mut resolved = std::vec::Vec::new();
+    while let Some(request) = executor.poll_resolve(&mut space) {
+      let id = request.id();
+      resolved.push(request.name().to_string());
+      let list_len: Option<usize> = $list_len;
+      let value = list_len.map_or(Value::Text, Value::List);
+      executor.handle_resolved(&mut space, id, value);
+    }
+    let visits = executor.charges().visits;
+    let response = executor.poll_response().expect("nothing is outstanding");
+    let errors: std::vec::Vec<_> = response
+      .errors()
+      .map(|error| (error.kind(), error.resource()))
+      .collect();
+    (visits, resolved, errors)
+  }};
+}
+
+const ALTERNATING_ALIASED_SDL: &str = "
+  type Query {
+    x: String
+    field_one: String
+    field_two: String
+    items: [Item]
+  }
+  type Item {
+    ok: String
+  }
+";
+
+/// An aliased field's name is read once per commit before charging its bytes, so a safe
+/// `AsRef<[u8]>` backing whose slice changes between calls hits the visit-budget refusal rather
+/// than panicking in debug builds, and nullable list elements refuse without rereading the name.
+#[test]
+fn aliased_field_name_is_read_once_and_refused_under_budget() {
+  const LONG_NAME: usize = 1024;
+  const LIST_BUDGET: u32 = 64;
+  const LIST_ELEMENTS: usize = 3;
+
+  let (schema, _) = compile_against(ALTERNATING_ALIASED_SDL, "{ x }");
+
+  // Baseline cost of `{ a: x }` where `x` is 1 byte (`byte_units(1) == 1`): reusing this visit
+  // count as the limit leaves one visit unit remaining at `commit_groups`'s byte charge.
+  let baseline_doc = aliased_root_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::constant(b"x"),
+  );
+  let (one_unit_left_limit, resolved, errors) =
+    drive_aliased_exec!(Executor::new(&schema, &baseline_doc), None);
+  assert_eq!(resolved, std::vec!["x"]);
+  assert!(errors.is_empty());
+
+  // 1. Tight budget (1 unit remaining) + alternating backing: refuses on `byte_units(9) == 2`
+  //    after reading `field_one` once, with no debug-build reread panic.
+  let tight_reads = ReadCounter::new();
+  let tight_doc = aliased_root_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::alternating(
+      std::vec::Vec::from(&b"field_one"[..]),
+      std::vec::Vec::from(&b"field_two"[..]),
+      tight_reads.clone(),
+    ),
+  );
+  let tight_limits = Limits::default()
+    .with_max_selection_visits(NonZeroU32::new(one_unit_left_limit).expect("not zero"));
+  let (_, resolved, errors) = drive_aliased_exec!(
+    Executor::with_limits(&schema, &tight_doc, tight_limits),
+    None
+  );
+  assert!(resolved.is_empty());
+  assert_eq!(
+    errors,
+    std::vec![(Kind::ExecutorBudget, Some(crate::Resource::SelectionVisits))]
+  );
+  assert_eq!(tight_reads.get(), 1);
+
+  // 2. Ample budget + alternating backing: resolves the first-read field once without rereading.
+  let ok_reads = ReadCounter::new();
+  let ok_doc = aliased_root_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::alternating(
+      std::vec::Vec::from(&b"field_one"[..]),
+      std::vec::Vec::from(&b"field_two"[..]),
+      ok_reads.clone(),
+    ),
+  );
+  let (_, resolved, errors) = drive_aliased_exec!(Executor::new(&schema, &ok_doc), None);
+  assert_eq!(resolved, std::vec!["field_one"]);
+  assert!(errors.is_empty());
+  assert_eq!(ok_reads.get(), 1);
+
+  // 3. Long alternating aliased field across nullable list elements: each element reads the name
+  //    once and refuses cleanly under `LIST_BUDGET` (`byte_units(1024) == 129 > 64`).
+  let list_reads = ReadCounter::new();
+  let list_doc = aliased_list_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::alternating(
+      std::vec![b'a'; LONG_NAME],
+      std::vec![b'b'; LONG_NAME],
+      list_reads.clone(),
+    ),
+  );
+  let list_limits =
+    Limits::default().with_max_selection_visits(NonZeroU32::new(LIST_BUDGET).expect("not zero"));
+  let (_, resolved, errors) = drive_aliased_exec!(
+    Executor::with_limits(&schema, &list_doc, list_limits),
+    Some(LIST_ELEMENTS)
+  );
+  assert_eq!(resolved, std::vec!["items"]);
+  assert_eq!(
+    errors,
+    std::vec![(Kind::ExecutorBudget, Some(crate::Resource::SelectionVisits)); LIST_ELEMENTS]
+  );
+  assert_eq!(list_reads.get(), LIST_ELEMENTS);
+}
+
+/// Owned-holder twin of `aliased_field_name_is_read_once_and_refused_under_budget`.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn owned_aliased_field_name_is_read_once_and_refused_under_budget() {
+  use std::sync::Arc;
+
+  use crate::Owned;
+
+  const LONG_NAME: usize = 1024;
+  const LIST_BUDGET: u32 = 64;
+  const LIST_ELEMENTS: usize = 3;
+
+  let (schema, _) = compile_against(ALTERNATING_ALIASED_SDL, "{ x }");
+  let schema = Arc::new(schema);
+
+  let baseline_doc = aliased_root_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::constant(b"x"),
+  );
+  let baseline_holder = Owned::new(
+    Arc::clone(&schema),
+    Arc::new(baseline_doc),
+    AlternatingSource::constant(b""),
+  )
+  .expect("empty source is UTF-8");
+  let (one_unit_left_limit, resolved, errors) = drive_aliased_exec!(
+    Executor::from_holder(baseline_holder, Limits::default()),
+    None
+  );
+  assert_eq!(resolved, std::vec!["x"]);
+  assert!(errors.is_empty());
+
+  let tight_reads = ReadCounter::new();
+  let tight_doc = aliased_root_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::alternating(
+      std::vec::Vec::from(&b"field_one"[..]),
+      std::vec::Vec::from(&b"field_two"[..]),
+      tight_reads.clone(),
+    ),
+  );
+  let tight_holder = Owned::new(
+    Arc::clone(&schema),
+    Arc::new(tight_doc),
+    AlternatingSource::constant(b""),
+  )
+  .expect("empty source is UTF-8");
+  let tight_limits = Limits::default()
+    .with_max_selection_visits(NonZeroU32::new(one_unit_left_limit).expect("not zero"));
+  let (_, resolved, errors) =
+    drive_aliased_exec!(Executor::from_holder(tight_holder, tight_limits), None);
+  assert!(resolved.is_empty());
+  assert_eq!(
+    errors,
+    std::vec![(Kind::ExecutorBudget, Some(crate::Resource::SelectionVisits))]
+  );
+  assert_eq!(tight_reads.get(), 1);
+
+  let ok_reads = ReadCounter::new();
+  let ok_doc = aliased_root_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::alternating(
+      std::vec::Vec::from(&b"field_one"[..]),
+      std::vec::Vec::from(&b"field_two"[..]),
+      ok_reads.clone(),
+    ),
+  );
+  let ok_holder = Owned::new(
+    Arc::clone(&schema),
+    Arc::new(ok_doc),
+    AlternatingSource::constant(b""),
+  )
+  .expect("empty source is UTF-8");
+  let (_, resolved, errors) =
+    drive_aliased_exec!(Executor::from_holder(ok_holder, Limits::default()), None);
+  assert_eq!(resolved, std::vec!["field_one"]);
+  assert!(errors.is_empty());
+  assert_eq!(ok_reads.get(), 1);
+
+  let list_reads = ReadCounter::new();
+  let list_doc = aliased_list_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::alternating(
+      std::vec![b'a'; LONG_NAME],
+      std::vec![b'b'; LONG_NAME],
+      list_reads.clone(),
+    ),
+  );
+  let list_holder = Owned::new(
+    Arc::clone(&schema),
+    Arc::new(list_doc),
+    AlternatingSource::constant(b""),
+  )
+  .expect("empty source is UTF-8");
+  let list_limits =
+    Limits::default().with_max_selection_visits(NonZeroU32::new(LIST_BUDGET).expect("not zero"));
+  let (_, resolved, errors) = drive_aliased_exec!(
+    Executor::from_holder(list_holder, list_limits),
+    Some(LIST_ELEMENTS)
+  );
+  assert_eq!(resolved, std::vec!["items"]);
+  assert_eq!(
+    errors,
+    std::vec![(Kind::ExecutorBudget, Some(crate::Resource::SelectionVisits)); LIST_ELEMENTS]
+  );
+  assert_eq!(list_reads.get(), LIST_ELEMENTS);
 }
