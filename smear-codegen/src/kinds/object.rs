@@ -1,7 +1,7 @@
 //! Objects and non-`@oneOf` input objects (design §7.1, §7.2, §7.10).
 
 use proc_macro2::Span;
-use smear_compiler::graphqlx::{Def, IdRange, Member, MemberId};
+use smear_compiler::graphqlx::{Def, Member};
 use syn::{Ident, Path, Type, ext::IdentExt, parse_quote};
 use vitrina_codegen::{
   ClearSpec, CommonOptions, Conversion, CtorRole, DefaultSource, Families, Family, FieldDefault,
@@ -29,7 +29,7 @@ pub(crate) fn default_object<G: Generator + ?Sized>(
   g: &G,
   def: Def<'_>,
 ) -> Items {
-  build_struct(cx, g, def, def.fields())
+  build_struct(cx, g, def)
 }
 
 /// The base's `Generator::input_object` implementation for non-`@oneOf` input objects (design
@@ -39,16 +39,11 @@ pub(crate) fn default_input_object<G: Generator + ?Sized>(
   g: &G,
   def: Def<'_>,
 ) -> Items {
-  build_struct(cx, g, def, def.input_fields())
+  build_struct(cx, g, def)
 }
 
-/// Assembles a `StructModel` for `def` whose fields are `members`.
-fn build_struct<G: Generator + ?Sized>(
-  cx: &mut GenCx<'_, '_>,
-  g: &G,
-  def: Def<'_>,
-  members: IdRange<MemberId>,
-) -> Items {
+/// Assembles a `StructModel` for `def` of the members its item has.
+fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'_>) -> Items {
   check_implements(cx, def, false);
   crate::types::generics::check_bounds(cx, def);
   let Some(ident) = cx.rust_name(def.id()).cloned() else {
@@ -76,7 +71,7 @@ fn build_struct<G: Generator + ?Sized>(
   let mut member_ids = Vec::new();
   let mut need_snake_allow = false;
   let mut need_mutable_key_allow = false;
-  for member_id in members {
+  for &member_id in cx.tables().outline().members(def.id()) {
     let member = cx.model().member(member_id);
     if let Some(field) = g.field(cx, def, member) {
       if let FieldIdent::Named(name) = field.ident()

@@ -1,11 +1,11 @@
 use quote::ToTokens;
-use smear_compiler::graphqlx::{Def, schema};
+use smear_compiler::graphqlx::{Def, Namespace, schema};
 use syn::{ImplItem, Item, ItemEnum, ItemImpl, Meta, parse_quote};
 
 use crate::{
-  CodegenOptions, Derives, GenCx, Generator, Items,
+  CodegenOptions, Derives, GenCx, Generator, Items, Plan,
   kinds::enumeration::ORDERED_DOC,
-  test_support::{analyze, generate_with},
+  test_support::{analyze, begin_run, generate_with},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -404,4 +404,30 @@ fn long_chained_default_resolves_linearly_for_btree_ordering() {
     derives.iter().any(|d| d == "Ord") && derives.iter().any(|d| d == "PartialOrd"),
     "Color must derive PartialOrd and Ord: {derives:?}"
   );
+}
+
+#[test]
+fn an_enum_is_ordered_for_every_run_of_the_program() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "enum Color implements MapKey { RED GREEN }\n\
+     type Palette<K> where K: MapKey { by: BTreeMap<K, Int>! }\n\
+     type Theme { p: Palette<Color!>! }\n",
+  )]);
+  let model = analysis.model();
+  let def = |name: &str| {
+    model
+      .lookup(Namespace::Type, format!("^::app::{name}"))
+      .unwrap_or_else(|| panic!("no type `{name}`"))
+  };
+  let mut skipped = Plan::new(&analysis);
+  skipped.skip(def("Palette")).skip(def("Theme"));
+  let mut left_out = Plan::new(&analysis);
+  let by = model.def(def("Palette")).fields().into_iter().next();
+  left_out.leave_out(by.expect("`Palette.by`"));
+  for plan in [Plan::new(&analysis), skipped, left_out] {
+    let (tables, reported) = begin_run(&analysis, &waive_query_root(), &plan);
+    assert!(reported.is_empty(), "{reported:#?}");
+    assert!(tables.ordered_enum(def("Color")));
+  }
 }

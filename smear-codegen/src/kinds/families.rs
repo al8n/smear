@@ -244,25 +244,23 @@ impl Claims {
     for def_id in model.defs() {
       let disposition = tables.disposition(def_id);
       let def = model.def(def_id);
+      let members = tables.outline().members(def_id);
       match disposition {
         Disposition::Emit(Kind::Object) => {
-          let members: Vec<MemberId> = def.fields().into_iter().collect();
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
-          claims.claim_struct(&mut gen_cx, generator, def_id, &members);
+          claims.claim_struct(&mut gen_cx, generator, def_id, members);
         }
         Disposition::Emit(Kind::InputObject { one_of }) => {
-          let members: Vec<MemberId> = def.input_fields().into_iter().collect();
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
           if one_of {
-            claims.claim_one_of(&mut gen_cx, &members);
+            claims.claim_one_of(&mut gen_cx, members);
           } else {
-            claims.claim_struct(&mut gen_cx, generator, def_id, &members);
+            claims.claim_struct(&mut gen_cx, generator, def_id, members);
           }
         }
         Disposition::Emit(Kind::Enum) => {
-          let members: Vec<MemberId> = def.enum_values().into_iter().collect();
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
-          claims.claim_unit_enum(&mut gen_cx, &members);
+          claims.claim_unit_enum(&mut gen_cx, members);
         }
         _ => {}
       }

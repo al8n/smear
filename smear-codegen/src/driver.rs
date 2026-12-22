@@ -18,21 +18,23 @@ use tokora::diagnostic::{Diagnose, Location, Severity};
 use vitrina_codegen::{ItemModel, ModelError, Target};
 
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Item, ItemBody, Items, Position, RustType,
-  TypeInfo,
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Item, ItemBody, Items, Plan, Position, Run,
+  RustType, TypeInfo,
   base::{self, Lookups, RustAttrs},
   cx::Reports,
   facts::Facts,
   kinds::{ctor::Ctors, derives_serde, enumeration, families::Claims, members::Members, one_of},
   names::Names,
+  outline::{self, Outline},
   print::{self, Emitted},
+  run::generate_run,
   tree::{self, Tree},
   types::{
     Reprs,
     generics::{Generics, emitted_default_flags},
     identity::Identity,
     recursion::Boxes,
-    size,
+    size::{self, Sizes},
   },
   values, waivers,
   walk::{self, Disposition, Kind, LeftOut, Refusal},
@@ -45,6 +47,8 @@ use crate::{
 /// and the list may not be truncated. Otherwise it writes no file, and the [`Output`] holds one
 /// `smear::codegen::analysis-not-ok` at the root package's package source, whose help names the
 /// code and says what to do.
+///
+/// It is a run with no plan: [`generate_run`] takes one.
 ///
 /// Then it walks the root package and every supplied dependency, composed with smear's
 /// [`UnboundedInstantiation`]: it builds the tables, calls each definition's hooks in id order, and
@@ -98,6 +102,16 @@ pub fn generate<G: Generator + ?Sized>(
   analysis: &Analysis,
   texts: &Bound<'_>,
 ) -> Output {
+  generate_run(Run::new(generator), analysis, texts)
+}
+
+/// [`generate_run`]: the run of `generator` by `plan` over `analysis`.
+pub(crate) fn run<G: Generator + ?Sized>(
+  generator: &G,
+  plan: Option<&Plan<'_>>,
+  analysis: &Analysis,
+  texts: &Bound<'_>,
+) -> Output {
   let options = generator.options().as_ref();
   if let Some(refusal) = precondition(analysis, options) {
     return Output {
@@ -110,7 +124,7 @@ pub fn generate<G: Generator + ?Sized>(
   let injected = base::injected(analysis.model(), analysis.sources(), texts, options);
   let mut walk = (
     UnboundedInstantiation::default(),
-    Driver::new(generator, options, analysis, injected),
+    Driver::new(generator, options, plan, analysis, injected),
   );
   let mut diagnostics = visit(analysis, Packages::Supplied, &mut walk);
   let (_, driver) = walk;
@@ -259,7 +273,8 @@ fn precondition(analysis: &Analysis, options: &CodegenOptions) -> Option<Diagnos
 ///
 /// 1. `@rust` and `@default`;
 /// 2. the facts recorded about Rust types;
-/// 3. each definition's disposition, design §4's table;
+/// 3. the outline: each definition's disposition, design §4's table, by the run's plan, and the
+///    members its item has;
 /// 4. the Rust names;
 /// 5. the tree: its tier, and the paths between its items;
 /// 6. the bounded, held-by-value and B-tree-keyed parameters, and those that need a nullable
@@ -281,12 +296,14 @@ pub(crate) struct Tables {
   facts: Facts,
   /// Pre-parsed schema `@repr(for:)` and scalar `@extern(lang: "rust")` routes.
   reprs: Reprs,
-  /// Stage 3: each definition's disposition, by id.
-  dispositions: Vec<Disposition>,
+  /// Stage 3: what the run decided before the first name.
+  outline: Outline,
   /// Stage 4: the Rust names.
   names: Names,
   /// Stage 5: the tree.
   tree: Tree,
+  /// Which types are of a size that is written.
+  sizes: Sizes,
   /// Stage 6: the four least fixed points over generic definitions.
   generics: Generics,
   /// What a literal asks of the members it names.
@@ -338,8 +355,17 @@ impl Tables {
 
   /// `def`'s disposition.
   pub(crate) fn disposition(&self, def: DefId) -> Disposition {
-    // The dispositions are built for every definition of the model the walk reads.
-    self.dispositions[def.get() as usize]
+    self.outline.disposition(def)
+  }
+
+  /// Stage 3's outline.
+  pub(crate) const fn outline(&self) -> &Outline {
+    &self.outline
+  }
+
+  /// Which types are of a size that is written.
+  pub(crate) const fn sizes(&self) -> &Sizes {
+    &self.sizes
   }
 
   /// Stage 4's Rust names.
@@ -440,7 +466,7 @@ fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
       return Some((def.location(), "the Rust name of this definition"));
     }
     if kind == Kind::Enum {
-      for value in def.enum_values() {
+      for &value in tables.outline().members(id) {
         if tables.variant_name(value).is_none() {
           return Some((
             model.member(value).location(),
@@ -451,7 +477,10 @@ fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
       continue;
     }
 
-    for (param, emitted) in def.type_params().zip(emitted_default_flags(model, def)) {
+    for (param, emitted) in def
+      .type_params()
+      .zip(emitted_default_flags(model, def, tables.sizes()))
+    {
       if tables.names().type_param(id, param.index()).is_none() {
         return Some((param.location(), "the Rust name of this type parameter"));
       }
@@ -463,7 +492,7 @@ fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
       }
     }
     let one_of = tables.is_one_of(id);
-    for member in kind.members(def) {
+    for &member in tables.outline().members(id) {
       let at = model.member(member).location();
       let named = if one_of {
         tables.variant_name(member).is_some()
@@ -495,6 +524,7 @@ struct Filed {
 pub(crate) struct Driver<'g, G: ?Sized> {
   generator: &'g G,
   options: &'g CodegenOptions,
+  plan: Option<&'g Plan<'g>>,
   /// The base's file, when the build injected it.
   injected: Option<SourceId>,
   /// The input objects that can hold a `TypeRef` value, in id order: smear's answer, which stage 3
@@ -511,17 +541,19 @@ pub(crate) struct Driver<'g, G: ?Sized> {
 }
 
 impl<'g, G: Generator + ?Sized> Driver<'g, G> {
-  /// The driver of a run of `generator` over `analysis`, under `options`, its options'
+  /// The driver of a run of `generator` by `plan` over `analysis`, under `options`, its options'
   /// `CodegenOptions`.
   pub(crate) fn new(
     generator: &'g G,
     options: &'g CodegenOptions,
+    plan: Option<&'g Plan<'g>>,
     analysis: &Analysis,
     injected: Option<SourceId>,
   ) -> Self {
     Self {
       generator,
       options,
+      plan,
       injected,
       holders: analysis.type_ref_holders(),
       tables: None,
@@ -564,36 +596,45 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
   fn begin(&mut self, cx: &mut Cx<'_>) {
     let model = cx.model();
     self.reports = Reports::default();
+    // Its ids would name other definitions, so nothing of it is read.
+    if self.plan.is_some_and(|plan| !plan.is_of(model)) {
+      cx.report(outline::foreign_plan(model));
+      self.tables = None;
+      return;
+    }
     // 1. `@rust` and `@default`: the base's definitions, by identity, checked to mean what the base
     // wrote, then every application of them.
     let lookups = Lookups::find(model, self.injected, self.options);
     base::verify(cx, lookups);
     let rust_attrs = RustAttrs::read(cx, lookups);
-    // 3. Each definition's disposition.
-    let dispositions = walk::dispositions(model, cx.sources(), &self.holders);
+    // 3. What the run decided: every later stage reads it, the names first.
+    let program = walk::dispositions(model, cx.sources(), &self.holders);
+    let outline = Outline::settle(cx, program, self.plan);
     // 4. The Rust names, and every namespace's collisions.
-    let names = Names::build(cx, &dispositions, &rust_attrs, self.options);
+    let names = Names::build(cx, &outline, &rust_attrs, self.options);
     // 5. The tree: its tier, and the paths between its items.
-    let tree = Tree::build(model, &dispositions, &names, self.options);
+    let tree = Tree::build(model, &outline, &names, self.options);
     // 2. The facts recorded about Rust types (using the tree's tier for std alternatives) and the
     // pre-parsed schema `@repr(for:)` and scalar `@extern(lang: "rust")` routes.
     let facts = Facts::builtin(tree.tier());
     let reprs = Reprs::read(cx, &tree);
     // Before anything walks a type: a type past the ceiling was reported, and no table is built.
-    if !size::positions_fit(cx, &dispositions) {
+    let sizes = Sizes::default();
+    if !size::positions_fit(cx, &outline, &sizes) {
       self.tables = None;
       return;
     }
     // 6. Bounded, held-by-value and B-tree-keyed type parameters across generic definitions.
-    let generics = Generics::build(model, &dispositions, &rust_attrs, &reprs, &facts);
-    let members = Members::build(model, &dispositions, &rust_attrs);
+    let generics = Generics::build(model, &outline, &rust_attrs, &reprs, &facts, &sizes);
+    let members = Members::build(model, &outline, &rust_attrs);
     let mut tables = Box::new(Tables {
       rust_attrs,
       facts,
       reprs,
-      dispositions,
+      outline,
       names,
       tree,
+      sizes,
       generics,
       members,
       param_defaults: BTreeMap::new(),
@@ -610,9 +651,9 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let mut param_defaults = BTreeMap::new();
     let mut field_types = BTreeMap::new();
     for id in model.defs() {
-      let kind = match tables.disposition(id) {
-        Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { .. })) => kind,
-        _ => continue,
+      let Disposition::Emit(Kind::Object | Kind::InputObject { .. }) = tables.disposition(id)
+      else {
+        continue;
       };
       let def = model.def(id);
       for param in def.type_params() {
@@ -627,7 +668,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
           param_defaults.insert((id, param.index()), rust_type);
         }
       }
-      for member_id in kind.members(def) {
+      for &member_id in tables.outline().members(id) {
         let member = model.member(member_id);
         let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
         if let Some(rust_type) = self
@@ -641,7 +682,8 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     // Identity `vitrina::Nullness<Scope>` impls collected in Stage-7 first-reached order.
     let identity = Identity::build(
       model,
-      &tables.dispositions,
+      &tables.outline,
+      &tables.sizes,
       &tables.names,
       &tables.tree,
       &tables.generics,
@@ -652,7 +694,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     // 8. Recursion boxes: iterative DFS over structs and `@oneOf` enums.
     let boxes = Boxes::build(
       cx,
-      &tables.dispositions,
+      &tables.outline,
       &tables.facts,
       &tables.tree,
       &tables.names,
@@ -660,10 +702,15 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       &mut field_types,
     );
     // Well-founded parameter usage across mutually recursive generic `@oneOf` enums.
-    let one_of_used_params = one_of::compute_used_params(model, &tables.dispositions, &field_types);
+    let one_of_used_params = one_of::compute_used_params(model, &tables.outline, &field_types);
     // 9. Enums ordered by declaration because a B-tree collection keys on them.
-    let ordered_enums =
-      enumeration::ordered_enums(model, &tables.dispositions, &tables.reprs, &tables.generics);
+    let ordered_enums = enumeration::ordered_enums(
+      model,
+      &tables.outline,
+      &tables.reprs,
+      &tables.generics,
+      &tables.sizes,
+    );
     tables.param_defaults = param_defaults;
     tables.field_types = field_types;
     tables.identity = identity;
@@ -708,7 +755,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let def = cx.model().def(id);
     let mut cx = GenCx::new(cx, tables, options, Some(def.module()), &self.reports);
     let mut items = match tables.disposition(id) {
-      Disposition::Skip | Disposition::LeftOut(LeftOut::Metadata) => return,
+      Disposition::Skip | Disposition::LeftOut(LeftOut::Metadata | LeftOut::Planned) => return,
       Disposition::LeftOut(LeftOut::TypeRef) => {
         let kind = DiagnosticKind::LeftOut;
         cx.report(
@@ -974,6 +1021,10 @@ fn definition(model: &Model, owner: Option<DefId>, origin: Location) -> Location
 /// The schema position of `error`'s site (design §3.3): a field site's member, found by the field's
 /// Rust name among the definition's members; a variant site's, by the variant's; and otherwise the
 /// definition.
+#[allow(
+  clippy::disallowed_methods,
+  reason = "it finds a place for a report, whatever a run leaves out"
+)]
 fn site(
   model: &Model,
   tables: &Tables,

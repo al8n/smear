@@ -8,6 +8,11 @@
 //! analyzed under `Limits::new()` and `Options::new()`. Each holds `type Query { ok: Int }`, so
 //! that the analysis is ok.
 
+#![allow(
+  clippy::disallowed_methods,
+  reason = "these tests read the schema itself"
+)]
+
 use smear_codegen::{
   diagnostic::Diagnose,
   graphqlx::{

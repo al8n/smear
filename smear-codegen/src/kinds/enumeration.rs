@@ -11,7 +11,14 @@ use crate::{
   GenCx, Generator, Item, Items,
   docs::rustdoc,
   kinds::{camel_allow_attr, check_implements, deprecated_attr, merge_derives},
-  types::{Reprs, generics::Generics, position_repr, views::unit_enums_derive_copy},
+  outline::Outline,
+  types::{
+    Reprs,
+    generics::{Generics, emitted_default_flags},
+    position_repr,
+    size::Sizes,
+    views::unit_enums_derive_copy,
+  },
   walk::{Disposition, Kind},
 };
 
@@ -19,22 +26,23 @@ use crate::{
 pub(crate) const ORDERED_DOC: &str =
   "Ordered by declaration, because a B-tree map or set of this schema keys on it.";
 
-/// Stage 9: finds every emitted enum the program writes as the key of a `BTreeMap` or the member
+/// Stage 9: finds every enum the program writes as the key of a `BTreeMap` or the member
 /// of a `BTreeSet`, directly or through a B-tree-keyed type parameter (design §7.4, T16, CG6).
+///
+/// It is read as if the run had no plan: the run that writes an enum orders it when any run of the
+/// analysis could key a B-tree on it.
 pub(crate) fn ordered_enums(
   model: &Model,
-  dispositions: &[Disposition],
+  outline: &Outline,
   reprs: &Reprs,
   generics: &Generics,
+  sizes: &Sizes,
 ) -> BTreeSet<DefId> {
   let mut ordered = BTreeSet::new();
   let mut mark_if_enum = |ty_id: TyId| {
     if let TyKind::Named(key_named) = model.ty(ty_id).kind() {
       let key_def = key_named.def();
-      if matches!(
-        dispositions.get(key_def.get() as usize),
-        Some(Disposition::Emit(Kind::Enum))
-      ) {
+      if matches!(outline.in_program(key_def), Disposition::Emit(Kind::Enum)) {
         ordered.insert(key_def);
       }
     }
@@ -79,14 +87,13 @@ pub(crate) fn ordered_enums(
   // and emitted type parameter defaults (including chained defaults such as `Duo<A = Color, K = A>`
   // where `K` is B-tree-keyed) are not in `Model::instantiations`, so walk them directly.
   for def_id in model.defs() {
-    let Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { .. }))) =
-      dispositions.get(def_id.get() as usize).copied()
+    let Disposition::Emit(Kind::Object | Kind::InputObject { .. }) = outline.in_program(def_id)
     else {
       continue;
     };
     let def = model.def(def_id);
     let mut stack: Vec<TyId> = Vec::new();
-    for member_id in kind.members(def) {
+    for &member_id in outline.schema_members(def_id) {
       #[cfg(test)]
       crate::steps::tick();
       let member = model.member(member_id);
@@ -98,7 +105,7 @@ pub(crate) fn ordered_enums(
       }
     }
     let params: Vec<_> = def.type_params().collect();
-    let emit_flags = crate::types::generics::emitted_default_flags(model, def);
+    let emit_flags = emitted_default_flags(model, def, sizes);
     // CG4 guarantees emitted parameter defaults only reference strictly earlier parameters, so one
     // forward pass resolves every chained default target in O(n).
     let mut resolved_defaults: Vec<Option<TyId>> = vec![None; params.len()];
@@ -131,6 +138,8 @@ pub(crate) fn ordered_enums(
         mark_if_enum(terminal_ty);
       }
     }
+    // No run writes a type past the ceiling, and a member that every run leaves out was not judged.
+    stack.retain(|&ty_id| sizes.fits(model, ty_id));
     while let Some(ty_id) = stack.pop() {
       #[cfg(test)]
       crate::steps::tick();
@@ -215,7 +224,7 @@ pub(crate) fn default_enum<G: Generator + ?Sized>(
     model.push_item_attr(camel_allow_attr());
   }
 
-  for value_id in def.enum_values() {
+  for &value_id in cx.tables().outline().members(def.id()) {
     let value = cx.model().member(value_id);
     if let Some(variant) = g.enum_value(cx, def, value) {
       model.push_variant(variant);

@@ -17,6 +17,7 @@ use crate::{
   CodegenOptions, DiagnosticKind, RustType,
   facts::Facts,
   names::Names,
+  outline::Outline,
   rust_type::Lower,
   tree::{Heap, Tree},
   types::{render::Render, views, wrap},
@@ -49,7 +50,7 @@ impl Boxes {
   /// lowering).
   pub(crate) fn build(
     cx: &mut Cx<'_>,
-    dispositions: &[Disposition],
+    outline: &Outline,
     facts: &Facts,
     tree: &Tree,
     names: &Names,
@@ -63,15 +64,14 @@ impl Boxes {
     // Adjacency list indexed by `DefId::get()`: `Some` iff the definition is a recursion node.
     let mut adj: Adjacency = vec![None; def_count];
     for id in model.defs() {
-      let kind = match dispositions.get(id.get() as usize).copied() {
-        Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { .. }))) => kind,
-        _ => continue,
+      let Disposition::Emit(Kind::Object | Kind::InputObject { .. }) = outline.disposition(id)
+      else {
+        continue;
       };
-      let def = model.def(id);
-      let edges = kind
-        .members(def)
-        .into_iter()
-        .map(|member_id| {
+      let edges = outline
+        .members(id)
+        .iter()
+        .map(|&member_id| {
           #[cfg(test)]
           crate::steps::tick();
           let targets = field_types

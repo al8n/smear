@@ -861,7 +861,8 @@ fn report_unsupported(cx: &mut GenCx<'_, '_>, at: Location, message: &'static st
 /// Reports `smear::codegen::unsupported` at `at`, which names `def`, a definition with no item to
 /// name. An emitted definition has none only when its name was refused, which was reported.
 fn report_no_item(cx: &mut GenCx<'_, '_>, def: Def<'_>, at: Location) {
-  let why = match cx.tables().disposition(def.id()) {
+  let disposition = cx.tables().disposition(def.id());
+  let why = match disposition {
     Disposition::Emit(_) => return,
     Disposition::Skip => {
       "it is one of smear's or GraphQL's own definitions, which this release gives no Rust type"
@@ -869,14 +870,20 @@ fn report_no_item(cx: &mut GenCx<'_, '_>, def: Def<'_>, at: Location) {
     Disposition::LeftOut(LeftOut::TypeRef) => {
       "it is left out of the output, since it can hold a `TypeRef` value"
     }
+    Disposition::LeftOut(LeftOut::Planned) => "this run's plan gives it no item",
     _ => "this release does not generate it",
+  };
+  let help = if disposition == Disposition::LeftOut(LeftOut::Planned) {
+    "leave this position out in the plan too, or map it with `@repr(lang: \"rust\", type: \"…\")`"
+  } else {
+    "map this position with `@repr(lang: \"rust\", type: \"…\")`"
   };
   let kind = DiagnosticKind::Unsupported;
   cx.report(
     Diagnostic::builder(kind.code(), at)
       .severity(kind.severity())
       .message(format!("`{}` has no Rust type here: {why}", def.name()))
-      .help("map this position with `@repr(lang: \"rust\", type: \"…\")`")
+      .help(help)
       .build(),
   );
 }

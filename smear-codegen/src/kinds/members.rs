@@ -7,6 +7,7 @@ use smear_compiler::graphqlx::{MemberId, Model};
 use crate::{
   base::RustAttrs,
   kinds::{ctor::is_bare_param, is_deprecated},
+  outline::Outline,
   walk::Disposition,
 };
 
@@ -18,17 +19,17 @@ pub(crate) struct Members {
 }
 
 impl Members {
-  /// Reads the members of each definition `dispositions` emit.
-  pub(crate) fn build(model: &Model, dispositions: &[Disposition], rust_attrs: &RustAttrs) -> Self {
+  /// Reads the members of each definition `outline` emits.
+  pub(crate) fn build(model: &Model, outline: &Outline, rust_attrs: &RustAttrs) -> Self {
     let mut members = Self {
       bare: BTreeSet::new(),
       deprecated: BTreeSet::new(),
     };
     for id in model.defs() {
-      let Some(Disposition::Emit(kind)) = dispositions.get(id.get() as usize).copied() else {
+      let Disposition::Emit(_) = outline.disposition(id) else {
         continue;
       };
-      for member in kind.members(model.def(id)) {
+      for &member in outline.members(id) {
         if is_bare_param(model, member) && !rust_attrs.presence(member) {
           members.bare.insert(member);
         }

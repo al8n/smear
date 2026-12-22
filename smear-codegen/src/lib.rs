@@ -84,6 +84,8 @@
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+// Tests read the schema itself.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod build;
 pub mod fragment;
@@ -95,8 +97,11 @@ pub use facts::TypeInfo;
 pub use generator::{Base, Generator, Position};
 pub use items::{Item, ItemBody, Items};
 pub use options::{BaseForm, BaseNames, CodegenOptions, Derives};
+pub use outline::Place;
+pub use plan::Plan;
 pub use proc_macro2;
 pub use quote;
+pub use run::{Run, generate_run};
 pub use rust_type::{Role, RoleView, RustType, Shape};
 pub use smear_compiler::graphqlx;
 pub use syn;
@@ -115,7 +120,10 @@ mod keyword;
 mod kinds;
 mod names;
 mod options;
+mod outline;
+mod plan;
 mod print;
+mod run;
 mod rust_type;
 mod safe_ident;
 #[cfg(test)]

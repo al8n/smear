@@ -11,9 +11,10 @@ use crate::{
   CodegenOptions, RustType,
   facts::{self, TypeKey, canonical, canonical_path},
   names::{Names, is_camel_case},
+  outline::Outline,
   rust_type::{Leaf, Lower},
   tree::Tree,
-  types::{generics::Generics, render::Render},
+  types::{generics::Generics, render::Render, size::Sizes},
   walk::{Disposition, Kind},
 };
 
@@ -46,7 +47,8 @@ impl Identity {
   )]
   pub(crate) fn build(
     model: &Model,
-    dispositions: &[Disposition],
+    outline: &Outline,
+    sizes: &Sizes,
     names: &Names,
     tree: &Tree,
     generics: &Generics,
@@ -71,13 +73,12 @@ impl Identity {
     };
 
     for def_id in model.defs() {
-      let Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { .. }))) =
-        dispositions.get(def_id.get() as usize).copied()
+      let Disposition::Emit(Kind::Object | Kind::InputObject { .. }) = outline.disposition(def_id)
       else {
         continue;
       };
       let def = model.def(def_id);
-      let emit_flags = crate::types::generics::emitted_default_flags(model, def);
+      let emit_flags = crate::types::generics::emitted_default_flags(model, def, sizes);
       // CG4 guarantees emitted parameter defaults only reference strictly earlier parameters, so
       // one forward pass resolves every chained default target in O(n).
       let mut resolved_defaults: Vec<Option<&RustType>> = vec![None; emit_flags.len()];
@@ -114,7 +115,7 @@ impl Identity {
         }
       }
 
-      for member_id in kind.members(def) {
+      for &member_id in outline.members(def_id) {
         #[cfg(test)]
         crate::steps::tick();
         if let Some(rt) = field_types.get(&member_id) {

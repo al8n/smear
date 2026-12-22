@@ -15,6 +15,7 @@ use crate::{
   kinds::{
     camel_allow_attr, check_implements, deprecated_attr, has_packvec_key, mutable_key_allow_attr,
   },
+  outline::Outline,
   rust_type::{Leaf, Lower},
   walk::{Disposition, Kind},
 };
@@ -55,7 +56,7 @@ pub(crate) fn default_one_of<G: Generator + ?Sized>(
   }
 
   let mut need_mutable_key_allow = false;
-  for field_id in def.input_fields() {
+  for &field_id in cx.tables().outline().members(def.id()) {
     let field = cx.model().member(field_id);
     if let Some(variant) = g.one_of_field(cx, def, field) {
       if cx.field_type(field_id).is_some_and(has_packvec_key) {
@@ -118,7 +119,7 @@ pub(crate) fn default_one_of_field<G: Generator + ?Sized>(
 /// for every parameter, so passing a parameter through a struct counts directly.
 pub(crate) fn compute_used_params(
   model: &Model,
-  dispositions: &[Disposition],
+  outline: &Outline,
   field_types: &BTreeMap<MemberId, RustType>,
 ) -> BTreeSet<(DefId, u32)> {
   let generic_one_ofs: BTreeSet<DefId> = model
@@ -126,8 +127,8 @@ pub(crate) fn compute_used_params(
     .into_iter()
     .filter(|&def_id| {
       matches!(
-        dispositions.get(def_id.get() as usize),
-        Some(Disposition::Emit(Kind::InputObject { one_of: true }))
+        outline.disposition(def_id),
+        Disposition::Emit(Kind::InputObject { one_of: true })
       ) && model.def(def_id).type_params().next().is_some()
     })
     .collect();
@@ -141,9 +142,8 @@ pub(crate) fn compute_used_params(
   let mut walk: Vec<(DefId, &Lower)> = Vec::new();
 
   for &def_id in &generic_one_ofs {
-    let def = model.def(def_id);
-    for field_id in def.input_fields() {
-      if let Some(rust_type) = field_types.get(&field_id) {
+    for field_id in outline.members(def_id) {
+      if let Some(rust_type) = field_types.get(field_id) {
         walk.push((def_id, rust_type.lower().as_ref()));
       }
     }
@@ -203,7 +203,7 @@ pub(crate) fn compute_used_params(
 ///    payload (otherwise built-in derives miss the `T::NonNull` bound).
 fn check_generic_one_of(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> bool {
   let mut used_projections = BTreeSet::new();
-  for field_id in def.input_fields() {
+  for &field_id in cx.tables().outline().members(def.id()) {
     if let Some(rust_type) = cx.field_type(field_id) {
       collect_variant_projections(def.id(), rust_type.lower(), &mut used_projections);
     }

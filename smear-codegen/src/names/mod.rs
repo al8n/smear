@@ -11,6 +11,7 @@ use syn::{Ident, ext::IdentExt};
 use crate::{
   CodegenOptions,
   base::{Place, RustAttrs},
+  outline::Outline,
   safe_ident::SafeIdent,
   tree,
   walk::{Disposition, Kind},
@@ -96,7 +97,7 @@ impl Names {
   /// checking each Rust namespace for collisions in id order.
   pub(crate) fn build(
     cx: &mut Cx<'_>,
-    dispositions: &[Disposition],
+    outline: &Outline,
     rust_attrs: &RustAttrs,
     options: &CodegenOptions,
   ) -> Self {
@@ -157,7 +158,7 @@ impl Names {
     let mut camel_allows = BTreeSet::new();
 
     for id in model.defs() {
-      let Some(Disposition::Emit(kind)) = dispositions.get(id.get() as usize).copied() else {
+      let Disposition::Emit(kind) = outline.disposition(id) else {
         continue;
       };
       if kind == Kind::Other {
@@ -193,7 +194,7 @@ impl Names {
             cx,
             model,
             rust_attrs,
-            def.enum_values().into_iter(),
+            outline.members(id),
             "enum value",
             &mut variants,
           );
@@ -203,7 +204,7 @@ impl Names {
             cx,
             model,
             rust_attrs,
-            def.input_fields().into_iter(),
+            outline.members(id),
             "`@oneOf` field",
             &mut variants,
           );
@@ -213,7 +214,7 @@ impl Names {
             cx,
             model,
             rust_attrs,
-            def.input_fields().into_iter(),
+            outline.members(id),
             "input field",
             def.type_params().next().is_some(),
             &mut members,
@@ -224,7 +225,7 @@ impl Names {
             cx,
             model,
             rust_attrs,
-            def.fields().into_iter(),
+            outline.members(id),
             "field",
             def.type_params().next().is_some(),
             &mut members,
@@ -235,7 +236,7 @@ impl Names {
             cx,
             model,
             rust_attrs,
-            def.fields().into_iter(),
+            outline.members(id),
             "field",
             false,
             &mut members,
@@ -256,13 +257,8 @@ impl Names {
             def.location(),
           );
         }
-        let struct_fields: Option<Vec<MemberId>> = match kind {
-          Kind::Object => Some(def.fields().into_iter().collect()),
-          Kind::InputObject { one_of: false } => Some(def.input_fields().into_iter().collect()),
-          _ => None,
-        };
-        if let Some(field_ids) = struct_fields {
-          for field_id in field_ids {
+        if matches!(kind, Kind::Object | Kind::InputObject { one_of: false }) {
+          for &field_id in outline.members(id) {
             if let Some(field_name) = members.get(&field_id) {
               param_scope.reserve_schema(
                 field_name,
@@ -374,7 +370,7 @@ fn name_fields(
   cx: &mut Cx<'_>,
   model: &Model,
   rust_attrs: &RustAttrs,
-  ids: impl Iterator<Item = MemberId>,
+  ids: &[MemberId],
   what: &str,
   reserve_phantom: bool,
   out: &mut BTreeMap<MemberId, SafeIdent>,
@@ -383,7 +379,7 @@ fn name_fields(
   if reserve_phantom {
     scope.reserve_phantom_marker();
   }
-  for id in ids {
+  for &id in ids {
     let member = model.member(id);
     let safe = match rust_attrs.name(Place::Member(id)) {
       Some(override_ident) => Some(SafeIdent::from_override(
@@ -414,12 +410,12 @@ fn name_variants(
   cx: &mut Cx<'_>,
   model: &Model,
   rust_attrs: &RustAttrs,
-  ids: impl Iterator<Item = MemberId>,
+  ids: &[MemberId],
   what: &str,
   out: &mut BTreeMap<MemberId, SafeIdent>,
 ) {
   let mut scope = Scope::new();
-  for id in ids {
+  for &id in ids {
     let member = model.member(id);
     let safe = match rust_attrs.name(Place::Member(id)) {
       Some(override_ident) => Some(SafeIdent::from_override(

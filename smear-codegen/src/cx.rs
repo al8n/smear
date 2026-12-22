@@ -11,8 +11,8 @@ use tokora::diagnostic::{Diagnose, Location, Severity};
 use vitrina_codegen::{FieldModel, VariantModel};
 
 use crate::{
-  CodegenOptions, DiagnosticKind, Generator, Items, Position, RustType, TypeInfo, driver::Tables,
-  tree, types::render::Render, values::Refused,
+  CodegenOptions, DiagnosticKind, Generator, Items, Place, Position, RustType, TypeInfo,
+  driver::Tables, tree, types::render::Render, values::Refused,
 };
 
 /// Set of already-reported unresolved `(source_id, span)` keys shared across stages and hooks.
@@ -181,6 +181,21 @@ impl<'w, 'a> GenCx<'w, 'a> {
   /// skips, leaves out or refuses.
   pub fn path_to(&self, def: DefId) -> Option<Path> {
     self.tables.tree().path_to(self.model(), self.module, def)
+  }
+
+  /// The members that `def`'s item has: those the run's plan does not leave out, in order. For an
+  /// item elsewhere, those of its package's schema; none where it has no item.
+  pub fn members(&self, def: DefId) -> &[MemberId] {
+    let outline = self.tables.outline();
+    match outline.place(def) {
+      Place::Nowhere => &[],
+      Place::Here | Place::OtherCrate => outline.members(def),
+    }
+  }
+
+  /// Where `def`'s item is.
+  pub fn place(&self, def: DefId) -> Place {
+    self.tables.outline().place(def)
   }
 
   /// The path from the module being emitted to the tree's scope marker, climbing as

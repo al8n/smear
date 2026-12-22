@@ -11,7 +11,7 @@ use smear_compiler::graphqlx::{
 use syn::parse_quote;
 
 use crate::{
-  Base, BaseForm, CodegenOptions, GenCx, Generator, Item, Items, Output,
+  Base, BaseForm, CodegenOptions, GenCx, Generator, Item, Items, Output, Plan, Run,
   base::{self, Lookups},
   build::Schema,
   driver::{Driver, Tables},
@@ -96,7 +96,7 @@ pub(crate) fn base_lookups(analysis: &Analysis, options: &CodegenOptions) -> Loo
 pub(crate) fn begin(analysis: &Analysis, options: &CodegenOptions) -> (Tables, Diagnostics) {
   let base = Base::new(options.clone());
   let injected = injected(&base, analysis);
-  begin_with(analysis, &base, injected)
+  begin_with(analysis, &base, None, injected)
 }
 
 /// `begin` alone, as `generate` runs it for `generator`: the tables it builds, and what it
@@ -106,7 +106,19 @@ pub(crate) fn begin_for<G: Generator + ?Sized>(
   analysis: &Analysis,
 ) -> (Tables, Diagnostics) {
   let injected = injected(generator, analysis);
-  begin_with(analysis, generator, injected)
+  begin_with(analysis, generator, None, injected)
+}
+
+/// `begin` alone, as `generate_run` runs it for the base under `options` by `plan`: the tables it
+/// builds, and what it reported.
+pub(crate) fn begin_run(
+  analysis: &Analysis,
+  options: &CodegenOptions,
+  plan: &Plan<'_>,
+) -> (Tables, Diagnostics) {
+  let base = Base::new(options.clone());
+  let injected = injected(&base, analysis);
+  begin_with(analysis, &base, Some(plan), injected)
 }
 
 /// `begin` alone under `options`, with `claimed` taken for the base's file whatever its text: a
@@ -116,16 +128,23 @@ pub(crate) fn begin_claiming(
   options: &CodegenOptions,
   claimed: SourceId,
 ) -> (Tables, Diagnostics) {
-  begin_with(analysis, &Base::new(options.clone()), Some(claimed))
+  begin_with(analysis, &Base::new(options.clone()), None, Some(claimed))
 }
 
 /// `begin` alone under `generator`, with `injected` for the base's file.
 fn begin_with<G: Generator + ?Sized>(
   analysis: &Analysis,
   generator: &G,
+  plan: Option<&Plan<'_>>,
   injected: Option<SourceId>,
 ) -> (Tables, Diagnostics) {
-  let mut driver = Driver::new(generator, generator.options().as_ref(), analysis, injected);
+  let mut driver = Driver::new(
+    generator,
+    generator.options().as_ref(),
+    plan,
+    analysis,
+    injected,
+  );
   let reported = visit(analysis, Packages::Supplied, &mut BeginOnly(&mut driver));
   let tables = driver.into_tables().expect("`begin` builds the tables");
   (tables, reported)
@@ -137,7 +156,7 @@ fn begin_with<G: Generator + ?Sized>(
 pub(crate) fn walk(analysis: &Analysis, options: &CodegenOptions) -> Diagnostics {
   let base = Base::new(options.clone());
   let injected = injected(&base, analysis);
-  let mut driver = Driver::new(&base, base.options(), analysis, injected);
+  let mut driver = Driver::new(&base, base.options(), None, analysis, injected);
   visit(analysis, Packages::Supplied, &mut driver)
 }
 
@@ -159,6 +178,17 @@ pub(crate) fn generate(analysis: &Analysis, options: &CodegenOptions) -> Output 
 pub(crate) fn generate_with<G: Generator + ?Sized>(generator: &G, analysis: &Analysis) -> Output {
   with_base_bound(generator, analysis, |texts| {
     crate::generate(generator, analysis, texts)
+  })
+}
+
+/// `generate_run` with `generator` by `plan`, the texts bound by [`with_base_bound`].
+pub(crate) fn run_with<'a, G: Generator + ?Sized>(
+  generator: &G,
+  plan: Plan<'a>,
+  analysis: &'a Analysis,
+) -> Output {
+  with_base_bound(generator, analysis, |texts| {
+    crate::generate_run(Run::new(generator).with_plan(plan), analysis, texts)
   })
 }
 

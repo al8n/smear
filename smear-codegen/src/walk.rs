@@ -32,6 +32,8 @@ pub(crate) enum LeftOut {
   /// It can hold a `TypeRef` value, which has no Rust value. With a `smear::codegen::left-out`
   /// warning.
   TypeRef,
+  /// The run's plan gives it no item. In silence.
+  Planned,
 }
 
 /// Why a definition of a kind the base emits is refused.
@@ -64,6 +66,10 @@ pub(crate) enum Kind {
 impl Kind {
   /// The members a definition of this kind declares: an input object's fields, an enum's values,
   /// and otherwise the fields.
+  #[allow(
+    clippy::disallowed_methods,
+    reason = "the outline's listing, which every other reader asks, is made of this"
+  )]
   pub(crate) fn members(self, def: Def<'_>) -> IdRange<MemberId> {
     match self {
       Self::InputObject { .. } => def.input_fields(),

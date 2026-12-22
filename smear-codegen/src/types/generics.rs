@@ -21,11 +21,12 @@ use crate::{
   DiagnosticKind, GenCx,
   base::RustAttrs,
   facts::Facts,
-  types::{Reprs, position_repr, render::Render},
+  outline::Outline,
+  types::{Reprs, position_repr, render::Render, size::Sizes},
   walk::{Disposition, Kind},
 };
 
-/// Stage 6's four least fixed points across all emitted generic definitions.
+/// Stage 6's four least fixed points over generic definitions.
 pub(crate) struct Generics {
   /// Sorted bounded parameter indices per generic definition.
   bounded: BTreeMap<DefId, Vec<u32>>,
@@ -37,230 +38,106 @@ pub(crate) struct Generics {
   asks_null: BTreeMap<(DefId, u32), MemberId>,
 }
 
+/// A generic definition whose positions a fixed point reads.
+#[derive(Clone, Copy)]
+struct Node<'n> {
+  def: DefId,
+  one_of: bool,
+  /// The members it reads: its item's, or the schema's.
+  members: &'n [MemberId],
+  /// Which parameters' defaults its item emits.
+  emitted: &'n [bool],
+}
+
+impl Node<'_> {
+  /// The type each member is mapped by, with the member: none for one with an `@repr` of its own.
+  fn member_types(&self, model: &Model) -> impl Iterator<Item = (MemberId, TyId)> {
+    self.members.iter().filter_map(move |&id| {
+      #[cfg(test)]
+      crate::steps::tick();
+      let member = model.member(id);
+      if position_repr(model, member).is_some() {
+        return None;
+      }
+      Some((id, model.type_expr(member.ty()?).ty()))
+    })
+  }
+
+  /// The type of each default its item emits, with its parameter's index. An emitted default is
+  /// part of the item's signature.
+  fn default_types(&self, model: &Model) -> impl Iterator<Item = (u32, TyId)> {
+    model
+      .def(self.def)
+      .type_params()
+      .zip(self.emitted)
+      .filter(|&(_, &emitted)| emitted)
+      .filter_map(move |(param, _)| Some((param.index(), model.type_expr(param.default()?).ty())))
+  }
+}
+
+/// Which of the definitions, by id, `nodes` are.
+fn mask(model: &Model, nodes: &[Node<'_>]) -> Vec<bool> {
+  let mut mask = vec![false; model.defs().len() as usize];
+  for node in nodes {
+    mask[node.def.get() as usize] = true;
+  }
+  mask
+}
+
 impl Generics {
-  /// Stage 6: computes `bounded`, `held_by_value`, `btree_keyed` and `asks_null` as least fixed
-  /// points over every emitted generic definition.
+  /// Stage 6: computes `bounded`, `held_by_value` and `asks_null` as least fixed points over the
+  /// generic definitions this run writes, and `btree_keyed` over the whole program's.
   pub(crate) fn build(
     model: &Model,
-    dispositions: &[Disposition],
+    outline: &Outline,
     rust_attrs: &RustAttrs,
     reprs: &Reprs,
     facts: &Facts,
+    sizes: &Sizes,
   ) -> Self {
-    let def_count = model.defs().len() as usize;
-    let mut is_emitted_generic = vec![false; def_count];
-    let emitted_generics: Vec<(DefId, Kind)> = model
+    let generic = |disposition: Disposition, id: DefId| match disposition {
+      Disposition::Emit(Kind::Object) => model.def(id).type_params().next().map(|_| false),
+      Disposition::Emit(Kind::InputObject { one_of }) => {
+        model.def(id).type_params().next().map(|_| one_of)
+      }
+      _ => None,
+    };
+    // The defaults each generic definition's item emits.
+    let emitted: BTreeMap<DefId, Vec<bool>> = model
       .defs()
       .into_iter()
-      .filter_map(|def_id| {
-        let Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { .. })) =
-          dispositions.get(def_id.get() as usize).copied()?
-        else {
-          return None;
-        };
-        let def = model.def(def_id);
-        def.type_params().next()?;
-        is_emitted_generic[def_id.get() as usize] = true;
-        Some((def_id, kind))
+      .filter(|&id| generic(outline.in_program(id), id).is_some())
+      .map(|id| (id, emitted_default_flags(model, model.def(id), sizes)))
+      .collect();
+    let written: Vec<Node<'_>> = emitted
+      .iter()
+      .filter_map(|(&def, emitted)| {
+        Some(Node {
+          def,
+          one_of: generic(outline.disposition(def), def)?,
+          members: outline.members(def),
+          emitted,
+        })
       })
       .collect();
-
-    // Precompute CG4 emitted trailing default flags once per emitted generic definition.
-    let emit_flags_by_def: Vec<Vec<bool>> = emitted_generics
+    let program: Vec<Node<'_>> = emitted
       .iter()
-      .map(|&(def_id, _)| emitted_default_flags(model, model.def(def_id)))
+      .filter_map(|(&def, emitted)| {
+        Some(Node {
+          def,
+          one_of: generic(outline.in_program(def), def)?,
+          members: outline.schema_members(def),
+          emitted,
+        })
+      })
       .collect();
-
-    // 1. Bounded parameters least fixed point in O(V + E) via reverse-dependency worklist
-    //    (design §5.4).
-    let mut bounded_set: BTreeSet<(DefId, u32)> = BTreeSet::new();
-    let mut bounded_rev: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
-    let mut bounded_work: Vec<(DefId, u32)> = Vec::new();
-    for (&(def_id, kind), emit_flags) in emitted_generics.iter().zip(emit_flags_by_def.iter()) {
-      let is_one_of = kind == Kind::InputObject { one_of: true };
-      let def = model.def(def_id);
-      for member_id in kind.members(def) {
-        #[cfg(test)]
-        crate::steps::tick();
-        let member = model.member(member_id);
-        if position_repr(model, member).is_some() {
-          continue;
-        }
-        let Some(expr_id) = member.ty() else {
-          continue;
-        };
-        let ty_id = model.type_expr(expr_id).ty();
-        seed_bounded(
-          model,
-          reprs,
-          &is_emitted_generic,
-          def_id,
-          ty_id,
-          // A `Presence` holds the null itself, so a bare `T` inside one is read as `T!`.
-          is_one_of || rust_attrs.presence(member_id),
-          &mut bounded_set,
-          &mut bounded_work,
-          &mut bounded_rev,
-        );
-      }
-
-      // Emitted trailing defaults (CG4) are part of the Rust item signature, so any `P!` or
-      // bounded occurrence in an emitted default also bounds `P`.
-      for (param, &emit) in def.type_params().zip(emit_flags.iter()) {
-        if !emit {
-          continue;
-        }
-        if let Some(default_expr) = param.default() {
-          let ty_id = model.type_expr(default_expr).ty();
-          seed_bounded(
-            model,
-            reprs,
-            &is_emitted_generic,
-            def_id,
-            ty_id,
-            false,
-            &mut bounded_set,
-            &mut bounded_work,
-            &mut bounded_rev,
-          );
-        }
-      }
-    }
-    propagate_param_facts(&mut bounded_set, &mut bounded_work, &bounded_rev);
-
-    let mut bounded: BTreeMap<DefId, Vec<u32>> = BTreeMap::new();
-    for &(def_id, idx) in &bounded_set {
-      bounded.entry(def_id).or_default().push(idx);
-    }
-
-    // 2. Held-by-value least fixed point in O(V + E) via waiter queue (design §5.3).
-    let mut held_by_value: BTreeSet<(DefId, u32)> = BTreeSet::new();
-    let mut held_waiters: BTreeMap<(DefId, u32), Vec<(DefId, TyId)>> = BTreeMap::new();
-    let mut held_walk: Vec<(DefId, TyId)> = Vec::new();
-    for &(def_id, kind) in &emitted_generics {
-      let def = model.def(def_id);
-      for member_id in kind.members(def) {
-        #[cfg(test)]
-        crate::steps::tick();
-        let member = model.member(member_id);
-        if position_repr(model, member).is_some() || crate::types::wrap::has_heap(model, member) {
-          continue;
-        }
-        let Some(expr_id) = member.ty() else {
-          continue;
-        };
-        held_walk.push((def_id, model.type_expr(expr_id).ty()));
-      }
-    }
-    while let Some((owner, ty_id)) = held_walk.pop() {
-      #[cfg(test)]
-      crate::steps::tick();
-      match model.ty(ty_id).kind() {
-        TyKind::Param(param) if param.def() == owner => {
-          let fact = (owner, param.index());
-          if held_by_value.insert(fact)
-            && let Some(waiting) = held_waiters.remove(&fact)
-          {
-            held_walk.extend(waiting);
-          }
-        }
-        TyKind::Named(named) => {
-          let target = named.def();
-          if reprs.is_routed(target) {
-            if reprs.holds_args_by_value(model, facts, target) {
-              for &arg in named.args() {
-                held_walk.push((owner, arg));
-              }
-            }
-            continue;
-          }
-          if reprs.is_builtin_collection(target) {
-            continue;
-          }
-          if is_emitted_generic
-            .get(target.get() as usize)
-            .copied()
-            .unwrap_or(false)
-          {
-            for (idx, &arg) in named.args().iter().enumerate() {
-              let key = (target, idx as u32);
-              if held_by_value.contains(&key) {
-                held_walk.push((owner, arg));
-              } else {
-                held_waiters.entry(key).or_default().push((owner, arg));
-              }
-            }
-          }
-        }
-        // Lists (`Vec`) and unresolved types hold no parameter by value.
-        _ => {}
-      }
-    }
-
-    // 3. B-tree-keyed least fixed point in O(V + E) via reverse-dependency worklist (design §7.4,
-    //    CG6).
-    let mut btree_keyed: BTreeSet<(DefId, u32)> = BTreeSet::new();
-    let mut btree_rev: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
-    let mut btree_work: Vec<(DefId, u32)> = Vec::new();
-    for (&(def_id, kind), emit_flags) in emitted_generics.iter().zip(emit_flags_by_def.iter()) {
-      let def = model.def(def_id);
-      for member_id in kind.members(def) {
-        #[cfg(test)]
-        crate::steps::tick();
-        let member = model.member(member_id);
-        if position_repr(model, member).is_some() {
-          continue;
-        }
-        let Some(expr_id) = member.ty() else {
-          continue;
-        };
-        let ty_id = model.type_expr(expr_id).ty();
-        seed_btree_keyed(
-          model,
-          reprs,
-          &is_emitted_generic,
-          def_id,
-          ty_id,
-          &mut btree_keyed,
-          &mut btree_work,
-          &mut btree_rev,
-        );
-      }
-      for (param, &emit) in def.type_params().zip(emit_flags.iter()) {
-        if !emit {
-          continue;
-        }
-        if let Some(default_expr) = param.default() {
-          let ty_id = model.type_expr(default_expr).ty();
-          seed_btree_keyed(
-            model,
-            reprs,
-            &is_emitted_generic,
-            def_id,
-            ty_id,
-            &mut btree_keyed,
-            &mut btree_work,
-            &mut btree_rev,
-          );
-        }
-      }
-    }
-    propagate_param_facts(&mut btree_keyed, &mut btree_work, &btree_rev);
-
-    let asks_null = asks_null(
-      model,
-      rust_attrs,
-      reprs,
-      &emitted_generics,
-      &is_emitted_generic,
-      &emit_flags_by_def,
-    );
+    let is_written = mask(model, &written);
 
     Self {
-      bounded,
-      held_by_value,
-      btree_keyed,
-      asks_null,
+      bounded: bounded(model, rust_attrs, reprs, &written, &is_written),
+      held_by_value: held_by_value(model, reprs, facts, &written, &is_written),
+      btree_keyed: btree_keyed(model, reprs, sizes, &program),
+      asks_null: asks_null(model, rust_attrs, reprs, &written, &is_written),
     }
   }
 
@@ -302,15 +179,151 @@ impl Generics {
   }
 }
 
-/// The parameters that need a nullable argument, each with the field that asks for one, in O(V + E)
-/// via a reverse-dependency worklist. A schema with no such field costs one look at each member.
+/// 1. The bounded parameters, in O(V + E) via a reverse-dependency worklist (design §5.4).
+fn bounded(
+  model: &Model,
+  rust_attrs: &RustAttrs,
+  reprs: &Reprs,
+  written: &[Node<'_>],
+  is_written: &[bool],
+) -> BTreeMap<DefId, Vec<u32>> {
+  let mut facts: BTreeSet<(DefId, u32)> = BTreeSet::new();
+  let mut rev: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
+  let mut worklist: Vec<(DefId, u32)> = Vec::new();
+  for node in written {
+    // A `Presence` holds the null itself, so a bare `T` inside one is read as `T!`.
+    let members = node
+      .member_types(model)
+      .map(|(member, ty)| (ty, node.one_of || rust_attrs.presence(member)));
+    // Any `P!` or bounded occurrence in an emitted default also bounds `P`.
+    let defaults = node.default_types(model).map(|(_, ty)| (ty, false));
+    for (ty, forced) in members.chain(defaults) {
+      seed_bounded(
+        model,
+        reprs,
+        is_written,
+        node.def,
+        ty,
+        forced,
+        &mut facts,
+        &mut worklist,
+        &mut rev,
+      );
+    }
+  }
+  propagate_param_facts(&mut facts, &mut worklist, &rev);
+
+  let mut bounded: BTreeMap<DefId, Vec<u32>> = BTreeMap::new();
+  for (def, index) in facts {
+    bounded.entry(def).or_default().push(index);
+  }
+  bounded
+}
+
+/// 2. The parameters held by value, in O(V + E) via a waiter queue (design §5.3).
+fn held_by_value(
+  model: &Model,
+  reprs: &Reprs,
+  facts: &Facts,
+  nodes: &[Node<'_>],
+  is_node: &[bool],
+) -> BTreeSet<(DefId, u32)> {
+  let mut held: BTreeSet<(DefId, u32)> = BTreeSet::new();
+  let mut waiters: BTreeMap<(DefId, u32), Vec<(DefId, TyId)>> = BTreeMap::new();
+  let mut walk: Vec<(DefId, TyId)> = Vec::new();
+  for node in nodes {
+    walk.extend(
+      node
+        .member_types(model)
+        .filter(|&(member, _)| !crate::types::wrap::has_heap(model, model.member(member)))
+        .map(|(_, ty)| (node.def, ty)),
+    );
+  }
+  while let Some((owner, ty_id)) = walk.pop() {
+    #[cfg(test)]
+    crate::steps::tick();
+    match model.ty(ty_id).kind() {
+      TyKind::Param(param) if param.def() == owner => {
+        let fact = (owner, param.index());
+        if held.insert(fact)
+          && let Some(waiting) = waiters.remove(&fact)
+        {
+          walk.extend(waiting);
+        }
+      }
+      TyKind::Named(named) => {
+        let target = named.def();
+        if reprs.is_routed(target) {
+          if reprs.holds_args_by_value(model, facts, target) {
+            walk.extend(named.args().iter().map(|&arg| (owner, arg)));
+          }
+          continue;
+        }
+        if reprs.is_builtin_collection(target) || !is_node[target.get() as usize] {
+          continue;
+        }
+        for (idx, &arg) in named.args().iter().enumerate() {
+          let key = (target, idx as u32);
+          if held.contains(&key) {
+            walk.push((owner, arg));
+          } else {
+            waiters.entry(key).or_default().push((owner, arg));
+          }
+        }
+      }
+      // Lists (`Vec`) and unresolved types hold no parameter by value.
+      _ => {}
+    }
+  }
+  held
+}
+
+/// 3. The B-tree-keyed parameters, in O(V + E) via a reverse-dependency worklist (design §7.4,
+/// CG6).
+///
+/// It walks positions that no run writes, such as a member's that every plan leaves out: a type
+/// past the ceiling is passed over.
+fn btree_keyed(
+  model: &Model,
+  reprs: &Reprs,
+  sizes: &Sizes,
+  nodes: &[Node<'_>],
+) -> BTreeSet<(DefId, u32)> {
+  let is_node = mask(model, nodes);
+  let mut keyed: BTreeSet<(DefId, u32)> = BTreeSet::new();
+  let mut rev: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
+  let mut worklist: Vec<(DefId, u32)> = Vec::new();
+  for node in nodes {
+    let members = node.member_types(model).map(|(_, ty)| ty);
+    let defaults = node.default_types(model).map(|(_, ty)| ty);
+    for ty in members.chain(defaults) {
+      if sizes.fits(model, ty) {
+        seed_btree_keyed(
+          model,
+          reprs,
+          &is_node,
+          node.def,
+          ty,
+          &mut keyed,
+          &mut worklist,
+          &mut rev,
+        );
+      }
+    }
+  }
+  propagate_param_facts(&mut keyed, &mut worklist, &rev);
+  keyed
+}
+
+/// 4. The parameters that need a nullable argument, each with the field that asks for one, in
+/// O(V + E) via a reverse-dependency worklist. A schema with no such field costs one look at each
+/// member.
 fn asks_null(
   model: &Model,
   rust_attrs: &RustAttrs,
   reprs: &Reprs,
-  emitted_generics: &[(DefId, Kind)],
-  is_emitted_generic: &[bool],
-  emit_flags_by_def: &[Vec<bool>],
+  nodes: &[Node<'_>],
+  is_node: &[bool],
 ) -> BTreeMap<(DefId, u32), MemberId> {
   // The parameter of `owner` that `ty` is, written bare.
   let bare = |owner: DefId, ty: TyId| {
@@ -320,25 +333,17 @@ fn asks_null(
       _ => None,
     }
   };
-  // The type `member` is mapped by, `None` under an `@repr` of its own.
-  let mapped = |member: MemberId| {
-    let member = model.member(member);
-    if position_repr(model, member).is_some() {
-      return None;
-    }
-    Some(model.type_expr(member.ty()?).ty())
-  };
 
   let mut asked: BTreeMap<(DefId, u32), MemberId> = BTreeMap::new();
   let mut worklist: Vec<(DefId, u32)> = Vec::new();
-  for &(owner, kind) in emitted_generics {
-    for member in kind.members(model.def(owner)) {
+  for node in nodes {
+    for (member, ty) in node.member_types(model) {
       if rust_attrs.presence(member)
-        && let Some(index) = mapped(member).and_then(|ty| bare(owner, ty))
-        && let Entry::Vacant(entry) = asked.entry((owner, index))
+        && let Some(index) = bare(node.def, ty)
+        && let Entry::Vacant(entry) = asked.entry((node.def, index))
       {
         entry.insert(member);
-        worklist.push((owner, index));
+        worklist.push((node.def, index));
       }
     }
   }
@@ -348,19 +353,11 @@ fn asks_null(
 
   // Each parameter that is passed bare, by the parameter it is passed to.
   let mut passed: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
-  for (&(owner, kind), emitted) in emitted_generics.iter().zip(emit_flags_by_def) {
-    let def = model.def(owner);
-    let defaults = def
-      .type_params()
-      .zip(emitted)
-      .filter(|&(_, &emitted)| emitted)
-      .filter_map(|(param, _)| Some(model.type_expr(param.default()?).ty()));
-    let mut stack: Vec<TyId> = kind
-      .members(def)
-      .into_iter()
-      .filter_map(mapped)
-      .chain(defaults)
-      .collect();
+  for node in nodes {
+    let owner = node.def;
+    let members = node.member_types(model).map(|(_, ty)| ty);
+    let defaults = node.default_types(model).map(|(_, ty)| ty);
+    let mut stack: Vec<TyId> = members.chain(defaults).collect();
     while let Some(ty) = stack.pop() {
       #[cfg(test)]
       crate::steps::tick();
@@ -374,10 +371,7 @@ fn asks_null(
             }
             continue;
           }
-          let generic = is_emitted_generic
-            .get(target.get() as usize)
-            .copied()
-            .unwrap_or(false);
+          let generic = is_node[target.get() as usize];
           for (index, &arg) in named.args().iter().enumerate() {
             if generic && let Some(own) = bare(owner, arg) {
               passed
@@ -435,7 +429,7 @@ fn propagate_param_facts(
 fn seed_bounded(
   model: &Model,
   reprs: &Reprs,
-  is_emitted_generic: &[bool],
+  is_node: &[bool],
   owner: DefId,
   root_ty: TyId,
   force_non_null: bool,
@@ -468,10 +462,7 @@ fn seed_bounded(
           }
           continue;
         }
-        let target_is_generic = is_emitted_generic
-          .get(target.get() as usize)
-          .copied()
-          .unwrap_or(false);
+        let target_is_generic = is_node[target.get() as usize];
         for (idx, &arg_ty_id) in named.args().iter().enumerate() {
           // Rule 2: passing `P` or `P!` to a bounded parameter of unrouted `target` bounds `P`.
           if target_is_generic
@@ -503,7 +494,7 @@ fn seed_bounded(
 fn seed_btree_keyed(
   model: &Model,
   reprs: &Reprs,
-  is_emitted_generic: &[bool],
+  is_node: &[bool],
   owner: DefId,
   root_ty: TyId,
   keyed: &mut BTreeSet<(DefId, u32)>,
@@ -546,10 +537,7 @@ fn seed_btree_keyed(
             worklist.push(fact);
           }
         }
-        let target_is_generic = is_emitted_generic
-          .get(target.get() as usize)
-          .copied()
-          .unwrap_or(false);
+        let target_is_generic = is_node[target.get() as usize];
         for (idx, &arg_ty_id) in named.args().iter().enumerate() {
           if target_is_generic
             && let TyKind::Param(param) = model.ty(arg_ty_id).kind()
@@ -571,8 +559,8 @@ fn seed_btree_keyed(
 /// Computes, for each type parameter of `def`, whether its default may be emitted in Rust as part
 /// of a trailing suffix (design §5.4, CG4): a parameter keeps its default iff it has one, that
 /// default names no parameter of `def` at or after its own index, and every later parameter keeps
-/// its default too.
-pub(crate) fn emitted_default_flags(model: &Model, def: Def<'_>) -> Vec<bool> {
+/// its default too. A default past the ceiling, which no run writes, is not emitted.
+pub(crate) fn emitted_default_flags(model: &Model, def: Def<'_>, sizes: &Sizes) -> Vec<bool> {
   let params: Vec<_> = def.type_params().collect();
   let mut flags = vec![false; params.len()];
   let mut suffix_open = true;
@@ -587,7 +575,7 @@ pub(crate) fn emitted_default_flags(model: &Model, def: Def<'_>) -> Vec<bool> {
       continue;
     };
     let ty_id = model.type_expr(default_expr).ty();
-    if mentions_param_from(model, def.id(), ty_id, i as u32) {
+    if !sizes.fits(model, ty_id) || mentions_param_from(model, def.id(), ty_id, i as u32) {
       suffix_open = false;
     } else {
       flags[i] = true;
@@ -647,7 +635,7 @@ pub(crate) fn build_generics(cx: &GenCx<'_, '_>, def: Def<'_>) -> SynGenerics {
     return SynGenerics::default();
   }
 
-  let emit_flags = emitted_default_flags(cx.model(), def);
+  let emit_flags = emitted_default_flags(cx.model(), def, cx.tables().sizes());
   let scope_path = cx.scope_path();
   let vitrina_path = cx.options().vitrina();
   let nullness: Path = parse_quote!(#vitrina_path::Nullness<#scope_path>);

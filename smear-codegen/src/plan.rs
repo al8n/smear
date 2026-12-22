@@ -1,0 +1,83 @@
+//! What a run is told before it starts, by whoever starts it.
+
+use std::collections::BTreeSet;
+
+use smear_compiler::graphqlx::{Analysis, DefId, MemberId, Model};
+
+/// What a run decides before it starts: which definitions get no item, and which members an item
+/// does not have.
+///
+/// Its ids are one analysis's: that of the analysis the plan is made from, and the run is made over
+/// that very analysis. A clone of it is another analysis here.
+///
+/// ```
+/// use smear_codegen::{
+///   Base, CodegenOptions, Plan, Run, generate_run,
+///   graphqlx::{
+///     Layout, Limits, Namespace, Options, Package, SourceFile, Tier, analyze,
+///   },
+/// };
+///
+/// let root = Package::new("app", Layout::Flat, Tier::Std).with_files([SourceFile::new(
+///   "app.graphqlx",
+///   "type Post { id: ID! }\ntype Query { post: Post }",
+/// )]);
+/// let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
+/// let texts = analysis.sources().bind(&root, &[]);
+/// let query = analysis.model().lookup(Namespace::Type, "^::app::Query").expect("`Query`");
+///
+/// let mut plan = Plan::new(&analysis);
+/// plan.skip(query);
+/// let base = Base::new(CodegenOptions::new());
+/// let output = generate_run(Run::new(&base).with_plan(plan), &analysis, &texts);
+/// let file = output.file().expect("a file");
+/// assert!(file.contains("pub struct Post") && !file.contains("pub struct Query"));
+/// ```
+#[derive(Clone, Debug)]
+pub struct Plan<'a> {
+  model: &'a Model,
+  skipped: BTreeSet<DefId>,
+  left_out: BTreeSet<MemberId>,
+}
+
+impl<'a> Plan<'a> {
+  /// The plan that writes every definition, and holds each where it is named.
+  pub fn new(analysis: &'a Analysis) -> Self {
+    Self {
+      model: analysis.model(),
+      skipped: BTreeSet::new(),
+      left_out: BTreeSet::new(),
+    }
+  }
+
+  /// `def` gets no item, and no hook is called for it. A position of the tree that names it is
+  /// `smear::codegen::unsupported`.
+  pub fn skip(&mut self, def: DefId) -> &mut Self {
+    self.skipped.insert(def);
+    self
+  }
+
+  /// `member`, a field of an object or an interface, is not in its item. A member that a request
+  /// writes, or an enum's value, cannot be left out: the run is then `smear::codegen::model-error`
+  /// at it.
+  pub fn leave_out(&mut self, member: MemberId) -> &mut Self {
+    self.left_out.insert(member);
+    self
+  }
+
+  /// Whether the plan was made from the analysis that holds `model`. Two models that are alive have
+  /// two addresses, and the plan keeps its own alive.
+  pub(crate) fn is_of(&self, model: &Model) -> bool {
+    core::ptr::eq(self.model, model)
+  }
+
+  /// The definitions that get no item.
+  pub(crate) const fn skipped(&self) -> &BTreeSet<DefId> {
+    &self.skipped
+  }
+
+  /// The members left out of their items.
+  pub(crate) const fn left_out(&self) -> &BTreeSet<MemberId> {
+    &self.left_out
+  }
+}

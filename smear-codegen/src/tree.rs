@@ -15,6 +15,7 @@ use tokora::diagnostic::Location;
 use crate::{
   CodegenOptions, DiagnosticKind,
   names::Names,
+  outline::Outline,
   print::{self, Emitted},
   walk::Disposition,
 };
@@ -68,14 +69,14 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
-  /// Stage 5: the tree of the model's definitions, as `dispositions` emit them and `names` name
+  /// Stage 5: the tree of the model's definitions, as `outline` places them and `names` name
   /// them, under `options`.
   ///
   /// The tier is `options`' override, or else the greater of the root package's declared tier and
   /// the greatest `Def::tier()` among the definitions emitted (design §5.6).
   pub(crate) fn build(
     model: &Model,
-    dispositions: &[Disposition],
+    outline: &Outline,
     names: &Names,
     options: &CodegenOptions,
   ) -> Self {
@@ -88,7 +89,7 @@ impl Tree {
     let mut inferred = model.package(model.root_package()).tier();
     let mut items = BTreeMap::new();
     for id in model.defs() {
-      let Some(Disposition::Emit(_)) = dispositions.get(id.get() as usize).copied() else {
+      let Disposition::Emit(_) = outline.disposition(id) else {
         continue;
       };
       inferred = inferred.max(model.def(id).tier());

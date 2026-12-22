@@ -96,6 +96,10 @@ impl RustAttrs {
   /// arguments among them, with each field's arguments after the field's, and last the schema's:
   /// every place smear's walk reaches an application at. Which fields of an input object tell absent
   /// from null is decided once its own applications and its fields' are read.
+  #[allow(
+    clippy::disallowed_methods,
+    reason = "it judges what is written, on a member that a run leaves out too"
+  )]
   pub(crate) fn read(cx: &mut Cx<'_>, lookups: Lookups) -> Self {
     let mut attrs = Self {
       names: BTreeMap::new(),
@@ -156,6 +160,10 @@ impl RustAttrs {
   /// Decides which fields of the input object `id` tell absent from null: each that asks for it, or
   /// that says nothing in an object that asks, and that has a use for it. A field whose type did
   /// not resolve has none.
+  #[allow(
+    clippy::disallowed_methods,
+    reason = "a field's `Presence` is the schema's, whatever a run leaves out"
+  )]
   fn settle_presence(&mut self, model: &Model, id: DefId) {
     let object = self.written_presence.get(&Place::Def(id)) == Some(&true);
     for member in model.def(id).input_fields() {

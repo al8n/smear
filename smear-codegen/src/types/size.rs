@@ -5,6 +5,7 @@
 //! `F<F<F<Int>>>` writes `Int` 27 times. The model shares each type, and the output cannot, so no
 //! cache helps. The size is bounded instead, and asked before anything walks or writes a type.
 
+use core::cell::RefCell;
 use std::collections::BTreeMap;
 
 use smear_compiler::graphqlx::{Cx, Diagnostic, Model, TyId, TyKind};
@@ -13,6 +14,7 @@ use tokora::diagnostic::Location;
 use crate::{
   DiagnosticKind,
   fragment::LIMIT,
+  outline::Outline,
   types::position_repr,
   walk::{Disposition, Kind},
 };
@@ -82,32 +84,52 @@ pub(crate) fn excess(model: &Model, root: TyId) -> Option<Excess> {
   None
 }
 
+/// What each type passes that was asked about, each read once. It outlives [`positions_fit`], for a
+/// walk of a position that no run writes, whose type nothing judged: a type past the ceiling can
+/// take more steps to walk than there are.
+#[derive(Default)]
+pub(crate) struct Sizes {
+  asked: RefCell<BTreeMap<TyId, Option<Excess>>>,
+}
+
+impl Sizes {
+  /// What `ty` passes, as [`excess`] says.
+  fn excess(&self, model: &Model, ty: TyId) -> Option<Excess> {
+    if let Some(&answer) = self.asked.borrow().get(&ty) {
+      return answer;
+    }
+    let answer = excess(model, ty);
+    self.asked.borrow_mut().insert(ty, answer);
+    answer
+  }
+
+  /// Whether `ty` is of a size that is written, and so is walked in a bounded number of steps.
+  pub(crate) fn fits(&self, model: &Model, ty: TyId) -> bool {
+    self.excess(model, ty).is_none()
+  }
+}
+
 /// Reports each position of an emitted object or input object whose type is not written, and
 /// answers whether there is none: each member with no `@repr(lang: "rust")` of its own, and each
-/// type parameter's default.
-pub(crate) fn positions_fit(cx: &mut Cx<'_>, dispositions: &[Disposition]) -> bool {
+/// type parameter's default. Each answer stays in `sizes`.
+pub(crate) fn positions_fit(cx: &mut Cx<'_>, outline: &Outline, sizes: &Sizes) -> bool {
   let model = cx.model();
-  // The answer for each type asked, which many positions may share.
-  let mut asked: BTreeMap<TyId, Option<Excess>> = BTreeMap::new();
   let mut fit = true;
   for id in model.defs() {
-    let Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { .. }))) =
-      dispositions.get(id.get() as usize).copied()
-    else {
+    let Disposition::Emit(Kind::Object | Kind::InputObject { .. }) = outline.disposition(id) else {
       continue;
     };
     let def = model.def(id);
     let defaults = def.type_params().filter_map(|param| param.default());
-    let members = kind
-      .members(def)
-      .into_iter()
-      .map(|member| model.member(member))
+    let members = outline
+      .members(id)
+      .iter()
+      .map(|&member| model.member(member))
       .filter(|&member| position_repr(model, member).is_none())
       .filter_map(|member| member.ty());
     for position in defaults.chain(members) {
       let position = model.type_expr(position);
-      let ty = position.ty();
-      if let Some(excess) = *asked.entry(ty).or_insert_with(|| excess(model, ty)) {
+      if let Some(excess) = sizes.excess(model, position.ty()) {
         cx.report(refusal(excess, position.location()));
         fit = false;
       }

@@ -82,13 +82,13 @@ impl Ctors {
   pub(crate) fn starts(model: &Model, tables: &Tables) -> Self {
     let mut ctors = Self::empty();
     for id in model.defs() {
-      let Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { one_of: false })) =
+      let Disposition::Emit(Kind::Object | Kind::InputObject { one_of: false }) =
         tables.disposition(id)
       else {
         continue;
       };
       let mut params = Vec::new();
-      for member in kind.members(model.def(id)) {
+      for &member in tables.outline().members(id) {
         // A field with no type was lost by the stage that maps it.
         let Some(rust_type) = tables.field_type(member) else {
           continue;
