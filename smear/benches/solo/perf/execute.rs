@@ -98,7 +98,7 @@ use smear::{
 
 use crate::perf::{Family, Region, Workload, parse_executable_document, parse_sdl};
 
-/// Unstripped-binary control for `ci/perf/run.sh`'s F2 structural `nm` check.
+/// Unstripped-binary control for `ci/perf/run.sh`'s structural `nm` check.
 ///
 /// Called from `wall_clock`'s `main` so release LTO/GC retains the symbol; without it, `nm`
 /// running over a stripped binary would print nothing and look clean.
@@ -1666,7 +1666,7 @@ fn lends_bytes(n: usize, region: &mut Region<'_>) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// owned-holder twins (F3), behind `--cfg smear_perf_owned_rows`
+// owned-holder twins, behind `--cfg smear_perf_owned_rows`
 // ---------------------------------------------------------------------------------------------
 
 #[cfg(smear_perf_owned_rows)]

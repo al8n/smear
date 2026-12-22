@@ -3187,8 +3187,8 @@ where
 
   /// Fragment-name bytes the index pass has hashed, counted independently of what it charged.
   ///
-  /// The charge in front of a pass and the pass itself agree by construction, so a ledger that
-  /// priced this one in *definitions* read as consistent with itself while `Table::fill` hashed
+  /// The charge in front of a pass and the pass itself agree by construction, so a ledger pricing
+  /// this one in *definitions* would read as consistent with itself while `Table::fill` hashed
   /// whatever the document wrote. Only this count separates "the pass was refused" from "the pass
   /// ran and the refusal came afterwards". See `collect::table`.
   #[cfg(test)]
@@ -3491,11 +3491,9 @@ where
     // Step 8. Its failure is a *request* error here and a field error everywhere else in draft §6,
     // for the reason `SourceFieldArguments` gives: there is no response yet to null a field in.
     //
-    // **Two failures, two refusals.** The row `coerce_arguments` recorded is about to be discarded
-    // by the `reset`, so whatever a caller is going to learn has to be read off the return value
-    // before it — which is why `Coercion::Refused` carries the ceiling rather than leaving it to be
-    // fetched from a ledger the next line replaces. A valid subscription that ran out of budget is
-    // not a subscription with a bad argument, and it used to be told it was.
+    // **Two failures, two refusals.** The `reset` discards the row `coerce_arguments` recorded,
+    // so `Coercion::Refused` carries the ceiling on the return value: a valid subscription that ran
+    // out of budget is not one with a bad argument.
     match self.coerce_arguments(holder, ctx, source) {
       Coercion::Coerced => {}
       Coercion::FieldError => {
@@ -3511,14 +3509,10 @@ where
     // are lent by `source_field` for as long as this state lasts. `on_entry` is what would
     // otherwise retire the second of them, and it does not while the stream is `Creating`.
     //
-    // **There is deliberately no assertion here, and it is a repair rather than an omission.** One
-    // was written — that the root is still `State::Object` — and it duplicated `source_field`'s
-    // own `unreachable!`, which covers the identical condition unconditionally and at the reader.
-    // A duplicate check one step earlier on the same path is not free: measured, it *moved* where
-    // two planted faults fired. Accepting `__typename` as a source field leaves the root expired,
-    // and accepting two collected entries leaves it holding two children — both tripped the new
-    // line rather than the checks that own them, so the step 5 count's own gate went green under a
-    // fault it exists to catch. Put the guard where the value is read, once.
+    // **There is deliberately no assertion here** that the root is still `State::Object`:
+    // `source_field`'s `unreachable!` checks that where the value is read. A second check here
+    // fires first when `__typename` or two collected entries are wrongly accepted, taking the
+    // failure from the check that owns it, so the step 5 count's gate passes under that fault.
     self.phase = Phase::Subscription(Subscribing {
       stage: Stage::Creating,
       set,
@@ -3652,10 +3646,9 @@ where
       };
       self.slots[slot as usize].state = State::List;
       // Elements are appended one at a time and a later one can be refused, so the arm is a branch
-      // that fails after allocating — the shape `expand`'s rollback was added for, in a path that
-      // rollback never reached. Without this an over-budget list nulled itself and went on holding
-      // the positions of the elements it had already built, so a sibling that fitted in the correct
-      // degraded response was refused to pay for a list that is not in the response at all.
+      // that fails after allocating. Without the rollback an over-budget list nulls itself and goes
+      // on holding the positions of the elements already built, so a sibling that fits in the
+      // degraded response is refused to pay for a list that is not in it.
       let mark = self.mark(slot);
       for index in 0..len {
         // `len` is the driver's answer about the driver's own value, so it is bounded by nothing
@@ -3861,7 +3854,7 @@ where
       State::Object(PendingObject { ty, .. }) => Some((*ty, None)),
       State::MetaObject(entity) => Some((self.slots[slot as usize].ty.base_id(), Some(*entity))),
       // Enumerated for the reason the offer path is. `Expanded` cannot appear because a slot
-      // expands once; the rest are the not-an-object cases this always returned on.
+      // expands once; the rest are the not-an-object cases.
       State::Expanded
       | State::Ready
       | State::InFlight
@@ -4085,8 +4078,7 @@ where
           // sites that *name* a ceiling carry the refusal instead — see `Unstored`.
           //
           // A spelling that is not a name shortens the same sentence, through `variable_key`'s
-          // `None` rather than through a ceiling. It used to be interned raw and rendered as
-          // `""` on the way out, so the honest branch printed `$` with nothing after it — see
+          // `None`: interned raw it would render as `""`, leaving `$` with nothing after it.
           // al8n/smear#139.
           variable_key(bytes).and_then(|name| self.interner.intern(name, &mut self.visits).ok()),
         ))
@@ -4297,12 +4289,10 @@ where
     // `fail_at` rather than `fail`, and the span is the refused selection's own.
     //
     // `fail` reads the slot's stored locations run, and the *root's* run is empty by
-    // construction — `start` builds it empty because the root has no field to have a span.
-    // So a budget tripped at the top level reached the driver with `locations()` empty, against
-    // this crate's own contract that every observable error has at least one. Pointing at the
-    // selection that was refused fixes the root and sharpens every other budget error with it:
-    // the narrower node rather than the parent's whole merged group, which is the line draft
-    // §6.4.1's argument errors already draw.
+    // construction, because the root has no field to have a span: a budget tripped at the top level
+    // would reach the driver with `locations()` empty, and every observable error has at least one.
+    // The refused selection is also the narrower node than the parent's whole merged group, which
+    // is the line draft §6.4.1's argument errors already draw.
     self.fail_at(slot, raw, location);
   }
 
@@ -4547,38 +4537,20 @@ where
         None => (None, false, false),
         Some(val_out) => match &*val_out {
           InputValue::Variable(_) => {
-            // **The value's own spelling, which the precharge above does not measure.**
-            //
-            // That charge is over `argument.name()` — the key §6.4.1 step 5's scan compares — and a
-            // variable written for it is a *second*, independent name the request chose. Every byte
-            // of it is read twice more: once by `variable_key`'s draft §2.1.9 pass, and once by the
-            // driver's lookup, which hashes or compares the whole key. Both run here, once per
-            // runtime position.
-            //
-            // So `a: $<L bytes>` over `P` list elements performed `P × L` bytes of work for about `P`
-            // units, and the ledger could not see it: measured at `P` = 4,096 with the schema
-            // declaring one argument, the smallest `max_selection_visits` that accepts the operation
-            // was **24,580 at every one of `L` = 1 k, 4 k, 16 k and 64 k** — 0.000 in the exponent —
-            // while the wall clock went 8.7 ms to 751 ms, 1.06 in the same one. Charged, the ledger
-            // reads 540,676 to 32,796,676 over that ladder, which is 0.99. A list child's arguments
-            // are written **once** in the document and the same node is re-read at every element, so
-            // the position count says nothing whatever about how much the client had to write. Draft
-            // §6.3's condition reads a variable the same way and is charged in
-            // `collect::condition_is_true`. al8n/smear#198.
+            // **The value's own spelling, which the precharge above does not measure.** That charge
+            // is over `argument.name()`; the variable written for it is a second name the client
+            // chose, read twice more, by `variable_key`'s draft §2.1.9 pass and by the driver's
+            // lookup, at every runtime position. A list child's arguments are written once and
+            // re-read at every element, so uncharged, `a: $<L bytes>` over `P` elements does
+            // `P × L` work for about `P` units. Draft §6.3's condition is charged for the same read
+            // in `collect::condition_is_true`. al8n/smear#198.
             //
             // **Metered as the §2.1.9 pass examines bytes, and not over the assembled length.**
-            //
-            // `is_name` stops at the first byte outside the production, so a spelling rejected at
-            // its *first* one does about one byte of work — and charging the whole length in front
-            // of it turned that spelling into a resource refusal. The consequence is worse here than
-            // at §6.3's site, because step 5.d's answer for an unreadable spelling is
-            // `hasValue = false`, which for an **optional** argument with no default is `continue`:
-            // a request this executor was about to serve was instead given `ArgumentBudget` with the
-            // field nulled, or — at a subscription's source field —
-            // `StartError::SourceFieldArgumentBudget`. That is exactly the
-            // `Coercion::FieldError`-versus-`Coercion::Refused` distinction two rounds of this issue
-            // built, defeated by the charge standing in front of the work rather than beside it.
-            // al8n/smear#198.
+            // `is_name` stops at the first byte outside the production. Charging the whole length
+            // up front would turn a spelling rejected at its first byte into a resource refusal:
+            // step 5.d reads it as `hasValue = false`, which for an **optional** argument with no
+            // default is `continue`, not `ArgumentBudget` (or, at a subscription's source field,
+            // `StartError::SourceFieldArgumentBudget`). al8n/smear#198.
             let spelling_out = H::project(
               val_out,
               |val| match val {
@@ -4733,8 +4705,7 @@ where
       };
       // The *schema's* name for the argument, which its own arena already holds as a `str`: the
       // builder admits nothing outside draft §2.1.9 (`smear_compiler::schema::is_name`), so there
-      // is no conversion to get wrong. The two `from_utf8(..).unwrap_or("")`s that used to stand
-      // here read the same arena the long way round.
+      // is no conversion to get wrong.
       let arg_name = H::store(
         H::project(schema_out, move |schema| schema.name(arg_sym), TOKEN),
         TOKEN,

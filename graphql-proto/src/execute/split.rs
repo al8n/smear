@@ -37,7 +37,7 @@ use super::{Entry, Meta, Phase};
 /// borrow. **So every public method taking `&mut self` must call `on_entry` before it does
 /// anything else** — or discharge the same obligation another way and say which.
 ///
-/// ## Axis 2 — the phase, which is now two axes
+/// ## Axis 2 — the phase, which is two axes
 ///
 /// One *execution* is in one of three phases: **Idle** (`!started`), **Running**
 /// (`started && !delivered`), **Delivered** (`started && delivered`). A method is not owed a call
@@ -74,11 +74,11 @@ use super::{Entry, Meta, Phase};
 /// A row with no stream state performs no `Phase` test, and means the same thing under every
 /// operation kind. That is a claim about the code and it is checked as one, in both directions.
 ///
-/// **Two rows read the slot without gating on it, and both arrived in the same review round.**
-/// `start` refuses the states it does not name, and `poll_response` performs a transition in the
-/// one it does. Neither is the column drifting: both are the claim it exists to make — that the
-/// method does not mean the same thing under every operation kind — and a row that read `Phase`
-/// while naming no state would fail the check either way.
+/// **Two rows read the slot without gating on it.** `start` refuses the states it does not name,
+/// and `poll_response` performs a transition in the one it does. Neither is the column drifting:
+/// both are the claim it exists to make — that the method does not mean the same thing under every
+/// operation kind — and a row that read `Phase` while naming no state would fail the check either
+/// way.
 ///
 /// ## What holds the table to the code
 ///
@@ -93,22 +93,12 @@ use super::{Entry, Meta, Phase};
 /// `execute::tests::every_public_entry_point_settles_the_previous_call` drives each of them with
 /// both lends open and fails on one that does not close them.
 ///
-/// **Both axes are here because review found a defect on each, and they were one mistake.**
-/// `set_extensions` and `take_extensions` shipped without `on_entry`, so a driver could drop a
-/// `FieldRequest`, call one of them, and leave a handle open with nothing in the response to show
-/// for it. `set_extensions` then also accepted a map before `start` — which the next `start`
-/// dropped — and after delivery, where no response could carry it. The first table was complete
-/// along the release axis and blind along the phase one. The obligation had been written down for
-/// years, on `on_entry` itself, in a comment that even predicted which later phases would inherit
-/// it. Prose one level away from the decision is not a mechanism, and **a table is only as wide as
-/// its columns**: when a ninth entry point arrives, the failure to expect is not a missing row.
-///
-/// Five arrived, and the prediction held exactly. Draft §6.2.3's entry points are legal or illegal
-/// on a dimension the two flags cannot express — a subscription that has completed still has
-/// `started` and `delivered` saying whatever the last event left them saying — so the stream-state
-/// column is the third one, added with the rows rather than after them. It carries its own
-/// two-way check for the reason the other two do: a column whose entries nothing compares against
-/// the code is a list, and a list is what this table exists instead of.
+/// **Both axes are needed.** A missed release leaves a handle open with nothing in the response to
+/// show for it, and a method accepted from the wrong phase reports success for work that will never
+/// happen: a table complete along one axis is blind along the other. **A table is only as wide as
+/// its columns**: a new entry point may need a new column as much as a new row. The stream-state
+/// column is one, because a completed subscription still has `started` and `delivered` saying
+/// whatever the last event left them saying, and it carries its own two-way check as the others do.
 pub struct Executor<'h, S, V, H = Borrowed<'h, S>>
 where
   V: Values,
@@ -135,7 +125,7 @@ where
   ///
   /// Indexed on the first fragment spread and **charged against
   /// [`max_selection_visits`](Limits::max_selection_visits) when it is**, then kept across every
-  /// [`reset`](Self::reset). Indexing in the constructor instead made an executor built per
+  /// [`reset`](Self::reset). Indexing in the constructor instead would make an executor built per
   /// execution pay `executions × definitions` before any ceiling existed, and filling a table from
   /// names the *document* chooses without charging for it is a hole a charged lookup does not
   /// close. See `collect::Fragments`.
@@ -143,7 +133,7 @@ where
   /// The **table** survives a reset; the **charge** does not. Every operation pays the pass, and an
   /// operation that finds the table already built pays exactly what building it would have cost, so
   /// a request's answer does not depend on what this executor was asked before it. See
-  /// `collect::Fragments::build` for the retry that used to be admitted.
+  /// `collect::Fragments::build` for the retry this keeps out.
   pub(super) fragments: Fragments<'h, S, H::Store>,
   pub(super) limits: Limits,
   /// `__typename`'s symbol in this schema, resolved once so that `expand` recognises the
@@ -229,11 +219,10 @@ where
   /// shapes cannot be written; everything below is representation, so each value is one `V::Value`
   /// the driver hands over and nothing here reads.
   ///
-  /// This was an opaque `V::Value` for the whole entry first, and review corrected it. That version
-  /// let safe driver code reach a `Response` carrying `"extensions": null` with no error anywhere,
-  /// and `proto` could not detect it: `Values` has no `is_map`, and must not grow one, because each
-  /// of its methods discharges a numbered draft §6 step. `extensions.rs` carries the full argument
-  /// and prices the container.
+  /// An opaque `V::Value` for the whole entry would let safe driver code reach a `Response`
+  /// carrying `"extensions": null` with no error anywhere, and `proto` could not detect it:
+  /// `Values` has no `is_map`, and must not grow one, because each of its methods discharges a
+  /// numbered draft §6 step. `extensions.rs` carries the full argument and prices the container.
   ///
   /// # It is released like an argument, not like a slot
   ///

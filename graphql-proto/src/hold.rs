@@ -872,9 +872,8 @@ impl<S: 'static> Raw<'static, S> for Owned<S> {
     o.r
   }
 
-  /// Safe: verifies that `self.schema` declares a default at `(args, at)` and refuses (`None`)
-  /// when `at` does not fit `u32`, recording only `(args, at)` coordinates in `DefaultAt` with no
-  /// pointer and no `unsafe`.
+  /// Keeps only the coordinates; `None` when `(args, at)` declares no default or `at` does not fit
+  /// `u32`.
   #[inline]
   fn input_default<'r>(
     &'r self,

@@ -1539,7 +1539,7 @@ jobs:
       run: cargo test -p smear --release --features rowan_0_17,validator --test byte_identity -- --include-ignored
 
   # Compile the owned-executor benchmark twins behind `--cfg smear_perf_owned_rows` on every push
-  # and pull request so F3's rows cannot rot between `perf.yml` dispatches.
+  # and pull request so the owned rows cannot rot between `perf.yml` dispatches.
   perf-owned-rows-build:
     name: perf-owned-rows-build
     runs-on: ubuntu-latest
