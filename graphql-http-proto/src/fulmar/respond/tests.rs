@@ -159,9 +159,9 @@ fn buffer_too_small_grows_once() {
   let mut tx = make_tx();
   feed_ok(&mut conn, b"GET /graphql HTTP/1.1\r\nHost: h\r\n\r\n");
 
-  // A head larger than `INITIAL_HEAD_CAP` (256 B) triggers `BufferTooSmall`, grows the tail run
-  // to `need`, and succeeds on the retry.
-  let long_value = vec![b'x'; 1_024];
+  // A head larger than `INITIAL_HEAD_CAP` triggers `BufferTooSmall`, grows the tail run to `need`,
+  // and succeeds on the retry.
+  let long_value = vec![b'x'; super::INITIAL_HEAD_CAP];
   head(
     &mut conn,
     200,
@@ -212,6 +212,83 @@ fn buffer_too_small_grows_once() {
   assert!(matches!(err, Err(RespondError::InvalidState(_))));
   assert_eq!(tx3.bytes(), 8);
   assert_eq!(tx3.head(), Transmit::Bytes(b"existing"));
+}
+
+#[test]
+fn a_preflight_head_fits_the_first_reservation() {
+  let mut conn = H1::new();
+  let mut tx = make_tx();
+  feed_ok(&mut conn, b"OPTIONS /graphql HTTP/1.1\r\nHost: h\r\n\r\n");
+
+  let date = imf_fixdate(1_700_000_000).unwrap();
+  head(
+    &mut conn,
+    204,
+    b"No Content",
+    &Fields(&[
+      ("Date", &date),
+      ("Access-Control-Allow-Origin", b"https://app.example.com"),
+      ("Access-Control-Allow-Credentials", b"true"),
+      ("Access-Control-Allow-Methods", b"GET, POST"),
+      (
+        "Access-Control-Allow-Headers",
+        b"Content-Type, Authorization, GraphQL-Require-Preflight, Apollo-Require-Preflight, X-Apollo-Operation-Name",
+      ),
+      ("Access-Control-Max-Age", b"600"),
+      (
+        "Vary",
+        b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+      ),
+    ]),
+    Plan::Empty,
+    &mut tx,
+  )
+  .unwrap();
+  assert!(
+    tx.bytes() <= super::INITIAL_HEAD_CAP,
+    "a preflight head of {} bytes is encoded twice",
+    tx.bytes()
+  );
+}
+
+#[test]
+fn body_writes_what_send_body_writes() {
+  type Case = (&'static [(&'static str, &'static [u8])], Plan);
+  let cases: [Case; 3] = [
+    (&[("Content-Length", b"300")], Plan::Counted(300)),
+    (&[("Transfer-Encoding", b"chunked")], Plan::Chunked),
+    (&[], Plan::CloseDelimited),
+  ];
+  let first = [b'a'; 280];
+  let parts: [&[u8]; 3] = [&first, b"", &[b'b'; 20]];
+
+  for (fields, plan) in cases {
+    let open = || {
+      let mut conn = H1::new();
+      let mut tx = make_tx();
+      feed_ok(&mut conn, b"GET /graphql HTTP/1.1\r\nHost: h\r\n\r\n");
+      head(&mut conn, 200, b"OK", &Fields(fields), plan, &mut tx).unwrap();
+      (conn, tx)
+    };
+
+    let (mut conn, mut tx) = open();
+    let (mut reference, mut expected) = open();
+    for part in parts {
+      body(&mut conn, part, &mut tx).unwrap();
+      let mut out = [0u8; 512];
+      let written = reference.send_body(part, &mut out).unwrap();
+      expected.push_run(&out[..written]);
+    }
+    assert_eq!(tx.head(), expected.head(), "under {plan:?}");
+    assert_eq!(tx.bytes(), expected.bytes());
+
+    // One octet past a counted body is refused, and nothing of it is queued.
+    if matches!(plan, Plan::Counted(_)) {
+      let refused = body(&mut conn, b"x", &mut tx);
+      assert!(matches!(refused, Err(RespondError::InvalidState(_))));
+      assert_eq!(tx.bytes(), expected.bytes());
+    }
+  }
 }
 
 #[test]

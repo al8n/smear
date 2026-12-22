@@ -186,16 +186,24 @@ impl TxQueue {
   /// with a splice point, ends with a partially drained run lacking contiguous tail space, or
   /// extending the tail run would exceed a representable layout. Empty slices are ignored.
   pub(crate) fn push_run(&mut self, data: &[u8]) {
+    self.push_run_with_room(data, 0);
+  }
+
+  /// Appends `data` as [`push_run`](Self::push_run) does, and leaves capacity for `room` more bytes
+  /// behind it, so that a short append which follows does not double a large run.
+  pub(crate) fn push_run_with_room(&mut self, data: &[u8], room: usize) {
     if data.is_empty() {
       return;
     }
     for chunk in data.chunks(MAX_ALLOC_BYTES) {
-      if self.can_coalesce_tail(chunk.len())
+      let capacity = chunk.len().saturating_add(room).min(MAX_ALLOC_BYTES);
+      if self.can_coalesce_tail(capacity)
         && let Some(Segment::Bytes { buf, .. }) = self.segments.back_mut()
       {
+        buf.reserve(capacity);
         buf.extend_from_slice(chunk);
       } else {
-        let mut buf = BytesMut::with_capacity(chunk.len());
+        let mut buf = BytesMut::with_capacity(capacity);
         buf.extend_from_slice(chunk);
         self.segments.push_back(Segment::Bytes { buf, consumed: 0 });
       }

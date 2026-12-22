@@ -13,11 +13,12 @@ use crate::connection::transmit::TxQueue;
   reason = "used by response adapter helpers, called by PR 8b"
 )]
 const INITIAL_INTERIM_CAP: usize = 64;
+/// Holds the CORS heads a browser is answered with. A head that does not fit is encoded again.
 #[allow(
   dead_code,
   reason = "used by response adapter helpers, called by PR 8b"
 )]
-const INITIAL_HEAD_CAP: usize = 256;
+const INITIAL_HEAD_CAP: usize = 1_024;
 #[allow(
   dead_code,
   reason = "used by response adapter helpers, called by PR 12"
@@ -28,11 +29,6 @@ const INITIAL_FRAMING_CAP: usize = 32;
   reason = "used by response adapter helpers, called by PR 8b"
 )]
 const INITIAL_FINISH_CAP: usize = 16;
-#[allow(
-  dead_code,
-  reason = "used by response adapter helpers, called by PR 8b"
-)]
-const CHUNK_OVERHEAD_GUESS: usize = 32;
 
 /// The server-side HTTP/1.1 connection type wrapped by this adapter.
 #[allow(dead_code, reason = "used by build.rs and PR 8b HTTP phase")]
@@ -173,13 +169,18 @@ pub(crate) fn error_head(
   })
 }
 
-/// Queues body octets via `send_body`.
+/// Queues body octets, framed as the response's plan requires.
+///
+/// The octets go out between the prefix and the suffix of [`framing`], which are the bytes
+/// `send_body` writes around them. So they are copied once, into space that was never zeroed.
 #[allow(dead_code, reason = "called by HTTP/SSE/download writers in PR 8b–12")]
 pub(crate) fn body(c: &mut H1, data: &[u8], tx: &mut TxQueue) -> Result<(), RespondError> {
-  let initial_cap = data.len().saturating_add(CHUNK_OVERHEAD_GUESS);
-  encode_into_tx(tx, initial_cap, |out| {
-    c.send_body(data, out).map(|written| (written, ()))
-  })
+  let n = u64::try_from(data.len())
+    .map_err(|_| RespondError::InvalidState("response body length overflow"))?;
+  let Framing { suffix } = framing(c, n, tx)?;
+  tx.push_run_with_room(data, suffix.len());
+  tx.push_run(suffix);
+  Ok(())
 }
 
 /// Appends part S's framing prefix as a byte run and returns its suffix (§14 step 6).

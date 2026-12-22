@@ -2,7 +2,7 @@ use core::num::NonZeroU32;
 
 use ::fulmar::proto::h1::{Connection, General, Item, Server};
 
-use super::{Advance, AdvanceError, Splice, Transmit, TxQueue};
+use super::{Advance, AdvanceError, Segment, Splice, Transmit, TxQueue};
 use crate::ids::ExchangeId;
 
 fn exchange_id() -> ExchangeId {
@@ -152,6 +152,26 @@ fn segments_preserve_fifo_order_and_reject_contract_violations() {
   assert_eq!(tx.head(), Transmit::Bytes(b"\r\n"));
   tx.advance(Advance::Bytes(2)).unwrap();
   assert_eq!(tx.head(), Transmit::Empty);
+}
+
+#[test]
+fn room_behind_a_run_takes_the_next_append_without_growing() {
+  let tail_capacity = |tx: &TxQueue| match tx.segments.back() {
+    Some(Segment::Bytes { buf, .. }) => buf.capacity(),
+    _ => panic!("expected a byte run at the tail"),
+  };
+
+  // Once into an empty queue, and once behind a chunk line already queued.
+  for prefix in [&b""[..], b"1000\r\n"] {
+    let mut tx = TxQueue::new(NonZeroU32::new(262_144).unwrap());
+    tx.push_run(prefix);
+    tx.push_run_with_room(&[b'a'; 4_096], 2);
+    let capacity = tail_capacity(&tx);
+    tx.push_run(b"\r\n");
+    assert_eq!(tail_capacity(&tx), capacity);
+    assert_eq!(tx.segments.len(), 1);
+    assert_eq!(tx.bytes(), prefix.len() + 4_098);
+  }
 }
 
 #[test]
