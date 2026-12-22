@@ -51,6 +51,19 @@ pub(crate) enum Offer {
 }
 
 impl<A: App> Connection<A> {
+/// How an operation that has not opened is dropped where one that runs ends as `why`.
+pub(crate) const fn unopened(why: EndReason) -> DropReason {
+  match why {
+    EndReason::Revoked => DropReason::Revoked,
+    EndReason::Expired => DropReason::Expired,
+    EndReason::Complete
+    | EndReason::Cancelled
+    | EndReason::Closed
+    | EndReason::Reset
+    | EndReason::Failed => DropReason::Closed,
+  }
+}
+
   /// Makes the operation of `request` ready to open, or answers the request.
   ///
   /// The binding takes it as given that the operation, the principal, the request and the transport
@@ -113,6 +126,9 @@ impl<A: App> Connection<A> {
   /// Whether an operation is ready to open.
   pub(crate) fn has_ready_operation(&self) -> bool {
     matches!(
+    if let Some(socket) = self.phase.socket() {
+      return socket.has_ready_operation();
+    }
       self.phase.exchange(),
       Some(exchange) if matches!(exchange.stage, Stage::Ready { .. })
     )
@@ -303,7 +319,7 @@ impl<A: App> Connection<A> {
   }
 
   /// Panics under `assert-contracts` unless `holds`, which only a defect of this crate makes false.
-  fn expects(&self, holds: bool) {
+  pub(crate) fn expects(&self, holds: bool) {
     if cfg!(feature = "assert-contracts") {
       assert!(
         holds,
@@ -318,15 +334,7 @@ impl<A: App> Connection<A> {
     let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
-    let unopened = match why {
-      EndReason::Revoked => DropReason::Revoked,
-      EndReason::Expired => DropReason::Expired,
-      EndReason::Complete
-      | EndReason::Cancelled
-      | EndReason::Closed
-      | EndReason::Reset
-      | EndReason::Failed => DropReason::Closed,
-    };
+    let unopened = unopened(why);
     match exchange.take_stage() {
       Stage::Ready { prepared, .. } => {
         let had_opened = self.end_op(prepared.op(), why, unopened);
@@ -345,7 +353,7 @@ impl<A: App> Connection<A> {
   ///
   /// The session says which. A cancel of an operation that has not opened would change nothing, and
   /// the operation would open when its turn came.
-  fn end_op(&mut self, op: OpId, why: EndReason, unopened: DropReason) -> bool {
+  pub(crate) fn end_op(&mut self, op: OpId, why: EndReason, unopened: DropReason) -> bool {
     if self.ops.drop_unopened(op, unopened, &mut self.events) {
       return false;
     }

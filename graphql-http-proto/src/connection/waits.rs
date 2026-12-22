@@ -7,7 +7,8 @@ use super::{
   timers::{Timer, Wait},
 };
 use crate::{
-  App, Event, Instant, LimitKind,
+  App, EndReason, Event, Instant, LimitKind,
+  binding::BoundHandle,
   http::{Http, Rest, credential::Cause},
 };
 
@@ -49,6 +50,8 @@ pub(super) enum End {
   /// Nothing was said on a stream for a while: say something.
   KeepAlive,
   /// Everything is written, and enough of what the client still sent was read.
+  /// The client had its time to say who it is.
+  Init,
   Close,
   /// The principal's credential has expired.
   Expired,
@@ -147,8 +150,12 @@ impl<A: App> Connection<A> {
       // one thing that still runs then, a mutation.
       Timer::SseKeepalive => (self.is_streaming() && !self.eof && self.tx.is_empty())
         .then(|| Row::since(options.sse_keepalive(), self.tx.queued(), End::KeepAlive)),
-      // Nothing starts these waits yet.
-      Timer::Init | Timer::UploadWaitSpool => None,
+      Timer::Init => {
+        let waits = self.is_reading() && self.phase.socket().is_some_and(Socket::awaits_init);
+        waits.then(|| Row::since(options.init_timeout(), 0, End::Init))
+      }
+      // Nothing starts this wait yet.
+      Timer::UploadWaitSpool => None,
     }
   }
 
@@ -188,6 +195,7 @@ impl<A: App> Connection<A> {
       }
       End::KeepAlive => self.keep_stream_alive(),
       End::Close => self.raise(TransportState::Closed),
+      End::Init => self.close(Code::INIT_TIMEOUT, EndReason::Closed),
       End::Expired => self.credential_ended(Cause::Expired),
       End::Drained => self.drained(),
     }

@@ -64,6 +64,8 @@ impl<A: App> Connection<A> {
     // Before the pump, which would read the end of input inside a request's content as a violation.
     self.end_unwanted_stream();
     self.pump();
+    // Behind the pump, which may have just made the connection a WebSocket.
+    self.move_socket();
     self.forward();
     self.keep_timers();
   }
@@ -78,6 +80,6 @@ impl<A: App> Connection<A> {
       ended = true;
       self.run_out(timer);
     }
-    ended
+    ended | self.expire_socket()
   }
 }

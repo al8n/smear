@@ -328,10 +328,7 @@ impl<A: App> Connection<A> {
   /// It is the last call that reports something. What the driver still has to do comes from
   /// [`poll_action`](Self::poll_action).
   pub fn handle_reset(&mut self, now: Now) {
-    self.turn(now, |connection| {
-      connection.leave(EndReason::Reset);
-      connection.cut();
-    });
+    self.turn(now, |connection| connection.cut_as(EndReason::Reset));
   }
 
   /// Runs what is ready: opens an operation whose request was read, lends `handler` at most
@@ -411,7 +408,10 @@ impl<A: App> Connection<A> {
 
   /// When to call [`handle_timeout`](Self::handle_timeout), unless another call comes first.
   pub fn poll_timeout(&self) -> Option<Instant> {
-    self.timers.next()
+    match (self.timers.next(), self.socket_timeout()) {
+      (Some(own), Some(socket)) => Some(own.min(socket)),
+      (own, socket) => own.or(socket),
+    }
   }
 
   /// The next thing the driver has to do for the connection.
@@ -419,6 +419,9 @@ impl<A: App> Connection<A> {
     self.actions.pop_front()
   }
 
+  ///
+  /// On a WebSocket the instant may have passed already. One
+  /// [`handle_timeout`](Self::handle_timeout) at the clock's own time moves it on.
   /// The next notice, for logs and metrics.
   pub fn poll_event(&mut self) -> Option<Event> {
     self.events.pop_front()
@@ -464,7 +467,13 @@ impl<A: App> Connection<A> {
 
   /// Ends the connection and writes nothing more. An operation that runs ends with it.
   pub(crate) fn cut(&mut self) {
-    self.leave(EndReason::Closed);
+    self.cut_as(EndReason::Closed);
+  }
+
+  /// Cuts the connection, whose operations end as `why`.
+  fn cut_as(&mut self, why: EndReason) {
+    self.leave(why);
+    self.cut_socket(why);
     self.tx.clear();
     self.input.clear();
     self.end_http();

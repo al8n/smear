@@ -4,6 +4,7 @@ use super::{Connection, TransportState};
 use crate::{
   App,
   http::{Hold, Http, Rest},
+  ws::socket::Socket,
 };
 
 /// The length of `HTTP/1.1 100 \r\n\r\n`, which may stand between what was queued before a request
@@ -12,6 +13,9 @@ const INVITATION: u64 = 17;
 
 /// The length of `0\r\n\r\n`, which ends a stream whatever the mark says.
 const LAST_CHUNK: u64 = 5;
+
+/// What websocket-proto may have queued by itself: 19 frames of at most 127 octets.
+const FRAMES: u64 = 2_413;
 
 /// What the checks remember.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -73,9 +77,17 @@ impl<A: App> Connection<A> {
       Some(Rest::Held(hold)) => self.assert_held(hold),
       Some(Rest::Over) | None => {}
     }
+    if let Some(socket) = self.phase.socket() {
+      self.assert_socket(socket);
+    }
     let most = u64::from(self.options.transmit_high_water().get())
       .saturating_add(INVITATION)
       .saturating_add(LAST_CHUNK)
+      .saturating_add(if self.phase.socket().is_some() {
+        FRAMES
+      } else {
+        0
+      })
       .saturating_add(self.records.largest);
     let queued = u64::try_from(self.tx.bytes()).unwrap_or(u64::MAX);
     assert!(
@@ -101,6 +113,36 @@ impl<A: App> Connection<A> {
     assert!(
       self.demands.is_empty() || !self.tx.under_high_water(),
       "a source waits to be asked for an event, and there is room for it"
+    );
+  }
+
+  /// Checks that a socket has read what it could, holds no more than it may of what it could not,
+  /// and has a record of each operation the session has.
+  fn assert_socket(&self, socket: &Socket<A>) {
+    let unread = socket.unread();
+    let has_room = self.is_reading() && self.tx.under_high_water();
+    let waits = unread.waits || !self.input.is_empty() || self.eof;
+    assert!(
+      !(has_room && waits),
+      "what the client sent waits, and there is room to answer it"
+    );
+    let most = [self.options.ws_feed_chunk(), self.options.ws_max_message()]
+      .map(|octets| u64::from(octets.get()))
+      .into_iter()
+      .fold(0, u64::saturating_add);
+    let held = u64::try_from(unread.octets).unwrap_or(u64::MAX);
+    assert!(
+      held <= most,
+      "{held} octets of messages wait, more than one slice and one message"
+    );
+    assert!(
+      u32::try_from(socket.operations()) == Ok(self.ops.live()),
+      "the socket's records and the session's operations differ"
+    );
+    let now = self.clock.mono();
+    assert!(
+      self.socket_timeout().is_none_or(|at| at > now),
+      "a deadline of websocket-proto that has passed was not told"
     );
   }
 
