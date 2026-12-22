@@ -8,7 +8,8 @@ use std::{
 
 use bytes_1::Bytes;
 use graphql_http_proto::{
-  App, ClassConfig, Handler, Principal, RequestContext, SchemaClass, SchemaSet, UploadId, WriteLeaf,
+  App, ClassConfig, Handler, Principal, RequestContext, SchemaClass, SchemaSet, Ticket, UploadId,
+  WriteLeaf,
 };
 use graphql_proto::{
   ArgumentSourceRef, FieldRequest, Leaf, Owned, SourceField,
@@ -89,6 +90,8 @@ impl Classes {
         Class::Incurious => self.incurious,
         Class::Foreign => self.foreign,
       },
+      ticket: None,
+      expires: None,
     }
   }
 }
@@ -101,6 +104,33 @@ fn schema(sdl: &str) -> Arc<Schema> {
 #[derive(Clone)]
 pub struct TestPrincipal {
   class: SchemaClass,
+  /// The ticket it was answered for, where the harness gave the answer.
+  pub ticket: Option<Ticket>,
+  /// When its credential ends, by the harness's clocks.
+  pub expires: Option<Expires>,
+}
+
+/// The end of a credential, as each of the harness's clocks tells it.
+#[derive(Clone, Copy)]
+pub struct Expires {
+  unix: i64,
+  /// In milliseconds of the monotonic clock. `None` where the clock cannot reach it.
+  mono: Option<u64>,
+}
+
+impl Expires {
+  /// The end of an answer that arrives at `mono` and `now` and names the second `unix`.
+  pub fn answered(unix: i64, mono: u64, now: i64) -> Self {
+    let left = u64::try_from(unix.saturating_sub(now)).unwrap_or(0);
+    let mono = left
+      .checked_mul(1_000)
+      .and_then(|left| mono.checked_add(left));
+    Self { unix, mono }
+  }
+
+  fn is_over(self, mono: u64, unix: i64) -> bool {
+    self.unix <= unix || self.mono.is_some_and(|end| end <= mono)
+  }
 }
 
 impl Principal for TestPrincipal {
@@ -271,6 +301,25 @@ pub struct TestHandler {
   pub waiting: Vec<Waiting>,
   pub attached: Vec<Attached>,
   pub sources: Vec<Source>,
+  /// The clocks of the harness, which it sets before each poll.
+  pub mono: u64,
+  pub unix: i64,
+  /// The tickets whose principals were withdrawn.
+  pub revoked: Vec<Ticket>,
+  /// Each operation that asked for a field or a source, once.
+  #[allow(dead_code, reason = "the fuzz targets alone read it")]
+  pub ran: Vec<OpId>,
+  /// How many sources a subscription asked for.
+  #[allow(dead_code, reason = "the fuzz targets alone read it")]
+  pub sourced: usize,
+}
+
+impl TestHandler {
+  fn ran(&mut self, op: OpId) {
+    if !self.ran.contains(&op) {
+      self.ran.push(op);
+    }
+  }
 }
 
 type Cx<'c> = FieldCx<'c, Bytes, TestSpace, RequestContext<TestApp>>;
@@ -281,25 +330,30 @@ impl Resolve<'static, Bytes, TestSpace, RequestContext<TestApp>, Owned<Bytes>> f
     cx: &mut Cx<'_>,
     field: &FieldRequest<'_, 'static, Bytes, TestValue, Owned<Bytes>>,
   ) -> Resolution<TestValue> {
+    self.ran(cx.op());
     match field.name() {
       "hello" => Resolution::Value(TestValue::Text("world".to_owned())),
       "big" => {
         let n = match field.arguments().get(0).unwrap().source() {
           ArgumentSourceRef::Literal(literal) => match &*literal {
-            InputValue::Int(n) => core::str::from_utf8(n.source()).unwrap().parse().unwrap(),
+            InputValue::Int(n) => core::str::from_utf8(n.source())
+              .ok()
+              .and_then(|n| n.parse().ok())
+              .unwrap_or(0),
             _ => panic!("`n` is an integer"),
           },
           ArgumentSourceRef::Variable(variable) => match variable.value() {
-            TestValue::Int(n) => usize::try_from(*n).unwrap(),
+            TestValue::Int(n) => usize::try_from(*n).unwrap_or(0),
             value => panic!("`n` is {value:?}"),
           },
           _ => panic!("`n` has no default"),
         };
-        Resolution::Value(TestValue::Text("x".repeat(n)))
+        // A client names the length, so it has a bound.
+        Resolution::Value(TestValue::Text("x".repeat(n.min(300_000))))
       }
       "tag" => {
-        let tag = cx.context().head().header("X-Tag").unwrap();
-        Resolution::Value(TestValue::Text(String::from_utf8(tag.to_vec()).unwrap()))
+        let tag = cx.context().head().header("X-Tag").unwrap_or_default();
+        Resolution::Value(TestValue::Text(String::from_utf8_lossy(tag).into_owned()))
       }
       "ticks" => Resolution::Value(field.parent_value().clone()),
       name => {
@@ -307,8 +361,10 @@ impl Resolve<'static, Bytes, TestSpace, RequestContext<TestApp>, Owned<Bytes>> f
           let mut numbers = Vec::new();
           let mut index = 0;
           while let Some(argument) = field.arguments().get(index) {
+            // A list that is written out around variables is valid, and these fields take
+            // none.
             let ArgumentSourceRef::Variable(variable) = argument.source() else {
-              panic!("an upload is a variable");
+              return Resolution::Error(FieldError::new("an upload is a variable"));
             };
             match variable.value() {
               TestValue::Opaque(upload) => numbers.push(*upload),
@@ -342,6 +398,8 @@ impl Resolve<'static, Bytes, TestSpace, RequestContext<TestApp>, Owned<Bytes>> f
     cx: &mut Cx<'_>,
     field: &SourceField<'_, 'static, Bytes, TestValue, Owned<Bytes>>,
   ) -> Resolution<()> {
+    self.ran(cx.op());
+    self.sourced += 1;
     let mut sources = self.sources.iter_mut();
     let source = sources.find(|source| source.op.is_none() && source.field == field.name());
     // One that no row scripted opens, and gives nothing.
@@ -357,7 +415,20 @@ impl Resolve<'static, Bytes, TestSpace, RequestContext<TestApp>, Owned<Bytes>> f
 }
 
 impl Handler<TestApp> for TestHandler {
-  fn begin(&mut self, _: &RequestContext<TestApp>) -> (TestSpace, TestValue) {
+  fn begin(&mut self, cx: &RequestContext<TestApp>) -> (TestSpace, TestValue) {
+    let principal = cx.principal();
+    if let Some(ticket) = principal.ticket {
+      assert!(
+        !self.revoked.contains(&ticket),
+        "an operation began for a principal that was withdrawn"
+      );
+    }
+    if let Some(expires) = principal.expires {
+      assert!(
+        !expires.is_over(self.mono, self.unix),
+        "an operation began for a principal whose credential had ended"
+      );
+    }
     self.begun += 1;
     (TestSpace, TestValue::Null)
   }

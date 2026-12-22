@@ -1,0 +1,17 @@
+--b
+Content-Disposition: form-data; name="operations"
+
+{"query":"mutation ($f: Upload!) { upload(file: $f) }","variables":{"f":null}}
+--b
+Content-Disposition: form-data; name="map"
+
+{"0":["variables.f"]}
+--b
+Content-Disposition: form-data; name="9"; filename="a.txt"
+
+nobody
+--b
+Content-Disposition: form-data; name="0"; filename="a.txt"
+
+hello
+--b--

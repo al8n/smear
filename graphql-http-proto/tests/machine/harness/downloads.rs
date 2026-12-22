@@ -38,7 +38,7 @@ pub enum Reads {
 }
 
 /// A question or a read that was not answered.
-enum Due {
+pub(super) enum Due {
   Open {
     exchange: ExchangeId,
   },
@@ -54,9 +54,9 @@ enum Due {
 pub struct Downloads {
   /// The answers to the openings to come.
   scripts: VecDeque<Result<DownloadScript, DownloadError>>,
-  due: VecDeque<Due>,
+  pub(super) due: VecDeque<Due>,
   /// What is open.
-  open: Vec<(ExchangeId, DownloadScript)>,
+  pub(super) open: Vec<(ExchangeId, DownloadScript)>,
   /// Every opening asked for: its target, its method and the path of its head.
   asked: Vec<(String, DownloadMethod)>,
   /// How many reads the row lets through.
@@ -243,7 +243,9 @@ impl Harness {
     let from = usize::try_from(offset).unwrap();
     let most = usize::try_from(max).unwrap();
     let whole = script.octets.len();
-    let until = |end: usize| script.octets[from..end.min(whole).min(from + most)].to_vec();
+    // A range can begin behind the octet a script fails at, and then it gets none.
+    let until =
+      |end: usize| script.octets[from..end.min(whole).min(from + most).max(from)].to_vec();
     let answer = match script.reads {
       Reads::Hold | Reads::AtOnce if from == whole => Err(Ok(())),
       Reads::Hold | Reads::AtOnce => Ok(until(whole)),

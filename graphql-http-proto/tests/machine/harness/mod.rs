@@ -6,6 +6,7 @@ mod answers;
 mod clock;
 mod downloads;
 mod ends;
+mod probe;
 mod socket;
 mod source;
 mod spools;
@@ -56,6 +57,9 @@ pub struct Harness {
   uploads: uploads::Uploads,
   spools: spools::Spools,
   handler: TestHandler,
+  /// How many splice points were written.
+  #[allow(dead_code, reason = "the fuzz targets alone read it")]
+  spliced: usize,
 }
 
 impl Harness {
@@ -91,6 +95,7 @@ impl Harness {
       uploads: uploads::Uploads::default(),
       spools: spools::Spools::default(),
       handler: TestHandler::default(),
+      spliced: 0,
     };
     harness.assert_invariants();
     harness.run();
@@ -105,6 +110,8 @@ impl Harness {
   /// Polls once.
   fn poll(&mut self) -> usize {
     let now = self.clock.now();
+    self.handler.mono = self.clock.mono();
+    self.handler.unix = now.unix;
     let lent = self.connection.poll_resolve(now, &mut self.handler, BUDGET);
     self.assert_invariants();
     while let Some(action) = self.connection.poll_action() {
@@ -183,6 +190,7 @@ impl Harness {
         self.output.extend_from_slice(&octets[..n]);
         let n = u64::try_from(n).unwrap();
         self.connection.handle_spliced(self.clock.now(), n);
+        self.spliced += 1;
       }
       Transmit::Empty => panic!("there are no octets to write"),
     }

@@ -8,7 +8,7 @@ use graphql_http_proto::{
 use graphql_proto::session::{FieldError, OpId, ResolveToken};
 
 use super::Harness;
-use crate::app::{Class, Classes, TestApp, TestPrincipal, TestValue};
+use crate::app::{Class, Classes, Expires, TestApp, TestPrincipal, TestValue};
 
 /// An answer to a question of who sent a request.
 pub type Who = Result<Authorized<TestPrincipal>, Denial>;
@@ -158,6 +158,16 @@ impl Harness {
   }
 
   pub fn authenticate_ticket(&mut self, ticket: Ticket, answer: Who) {
+    // The test application holds its principal to the ticket and the expiry it came with.
+    let (mono, unix) = (self.clock.mono(), self.clock.now().unix);
+    let answer = answer.map(|mut answer| {
+      answer.principal.ticket = Some(ticket);
+      answer.principal.expires = answer
+        .expires
+        .as_ref()
+        .map(|expiry| Expires::answered(expiry.unix, mono, unix));
+      answer
+    });
     self.call(|connection, now| connection.handle_authenticated(now, ticket, answer));
     self.run();
   }

@@ -23,13 +23,13 @@ pub enum SpoolMode {
 
 /// The spool of one part.
 #[derive(Default)]
-struct Spool {
+pub(super) struct Spool {
   /// The place in the part of its first octet.
   from: Option<u64>,
   octets: Vec<u8>,
   written: u64,
   finished: bool,
-  discarded: bool,
+  pub(super) discarded: bool,
 }
 
 impl Spool {
@@ -50,7 +50,7 @@ impl Spool {
 pub struct Spools {
   mode: SpoolMode,
   rng: Rng,
-  spools: BTreeMap<PartId, Spool>,
+  pub(super) spools: BTreeMap<PartId, Spool>,
 }
 
 impl Default for Spools {

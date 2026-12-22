@@ -9,6 +9,7 @@ use super::Harness;
 impl Harness {
   /// The application withdraws the principal that `ticket` was answered with.
   pub fn revoke(&mut self, ticket: Ticket, reason: &'static str) {
+    self.handler.revoked.push(ticket);
     self.call(|connection, now| connection.handle_revoke(now, ticket, reason));
     self.run();
   }

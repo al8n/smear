@@ -32,14 +32,14 @@ pub enum Reader {
 
 /// What the driver knows of one upload.
 #[derive(Default)]
-struct Upload {
+pub(super) struct Upload {
   filename: Option<Bytes>,
-  started: bool,
+  pub(super) started: bool,
   content: Vec<u8>,
-  end: Option<Result<(), UploadError>>,
-  released: bool,
+  pub(super) end: Option<Result<(), UploadError>>,
+  pub(super) released: bool,
   /// What was offered from its spool: the first octet, and how many.
-  replay: Option<(u64, u64)>,
+  pub(super) replay: Option<(u64, u64)>,
   /// What its reader asked for and did not get yet.
   out: u64,
 }
@@ -69,7 +69,7 @@ pub struct Uploads {
   readers: BTreeMap<u32, Reader>,
   passes: Vec<(OpId, UploadPasses)>,
   fields: Vec<Field>,
-  known: BTreeMap<UploadId, Upload>,
+  pub(super) known: BTreeMap<UploadId, Upload>,
 }
 
 impl Uploads {
@@ -125,8 +125,13 @@ impl Uploads {
       self.passes.push((attached.op, UploadPasses::new()));
       self.passes.len() - 1
     });
+    let mut attached = attached;
+    // A document can name one variable twice. The second reader of its file is refused, as an
+    // application's is, and reads nothing.
+    attached
+      .uploads
+      .retain(|(_, upload)| self.passes[index].1.attach(*upload).is_ok());
     for (_, upload) in &attached.uploads {
-      assert_eq!(self.passes[index].1.attach(*upload), Ok(()));
       self.known.entry(*upload).or_default();
     }
     self.fields.push(Field { attached, at });
@@ -202,7 +207,7 @@ impl Uploads {
     let value = if attached.is_list {
       TestValue::List(texts)
     } else {
-      texts.remove(0)
+      texts.into_iter().next().unwrap_or(TestValue::Null)
     };
     Some((attached.key, Ok(value)))
   }

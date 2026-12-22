@@ -30,6 +30,11 @@ impl TestClock {
     self.mono
   }
 
+  #[allow(dead_code, reason = "the fuzz targets alone read it")]
+  pub fn unix(&self) -> i64 {
+    self.unix
+  }
+
   pub fn set_mono(&mut self, ms: u64) {
     self.mono = ms;
   }
