@@ -96,9 +96,9 @@ impl<A: App> Connection<A> {
   /// Drops what is left of the content of the request in flight. h1-proto's items for it are read
   /// from here on only to find what stands behind it.
   ///
-  /// No other place drops a form's side while the connection still reads, since a form has octets
-  /// in the input that nobody else may take. Whether the connection stays is asked before this:
-  /// those octets are still to come.
+  /// Every response that is over comes through here, since a form has octets in the input that
+  /// nobody else may take. Whether the connection stays is asked before this: those octets are
+  /// still to come.
   pub(in crate::http) fn drop_content(&mut self) {
     let Some(exchange) = self.phase.exchange_mut() else {
       return;

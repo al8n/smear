@@ -14,7 +14,7 @@ use crate::{
       head::{self, Parts},
       window::{self, Decision},
     },
-    exchange::{BodySide, Stage},
+    exchange::Stage,
     status::{self, Answer, Head, Status},
   },
 };
@@ -213,11 +213,11 @@ impl<A: App> Connection<A> {
     }
     self.leave(EndReason::Complete);
     if let Some(exchange) = self.phase.exchange_mut() {
-      exchange.body = BodySide::Dropped;
       exchange.answered = true;
     }
     // Asked again: the server may be shutting down by now, or the client's side have ended.
     let stays = self.stays(closes);
+    self.drop_content();
     self.follow(stays);
   }
 

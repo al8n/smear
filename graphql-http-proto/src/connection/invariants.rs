@@ -116,6 +116,11 @@ impl<A: App> Connection<A> {
       !kept,
       "an exchange that was answered still holds its principal"
     );
+    let form = self
+      .phase
+      .exchange()
+      .is_some_and(|exchange| exchange.is_through() && exchange.form().is_some());
+    assert!(!form, "an exchange that was answered still reads its form");
     assert!(
       self.notes.is_empty(),
       "the end of an operation was noted and never came"
