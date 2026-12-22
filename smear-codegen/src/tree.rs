@@ -17,8 +17,8 @@ use crate::{
   names::Names,
   outline::{Outline, package_of},
   plugin::By,
-  print::{self, Emitted, parts::parts},
-  spans::{Page, Places},
+  print::{self, Emitted},
+  spans::Page,
   walk::Disposition,
 };
 
@@ -200,8 +200,8 @@ impl Tree {
   /// description's doc comments, its `pub mod` line and its closing brace, are the base's, and are
   /// written here.
   ///
-  /// With `places`, the page holds a mark for each part of each item a hook returned, at the
-  /// position `places` answers for it. The scope marker, the identity impls and a module's own
+  /// With `marked`, the page holds each item a hook returned, for [`Page::mark`] to mark its
+  /// parts. The scope marker, the identity impls and a module's own
   /// lines are no definition's, and have none.
   pub(crate) fn assemble(
     &self,
@@ -210,7 +210,7 @@ impl Tree {
     identity: Vec<Emitted>,
     mut modules: Vec<Vec<Emitted>>,
     program: Vec<Emitted>,
-    places: Option<Places<'_>>,
+    marked: bool,
   ) -> Page {
     let model = cx.model();
     let count = model.modules().len() as usize;
@@ -241,8 +241,8 @@ impl Tree {
         .get_mut(index)
         .map(core::mem::take)
         .unwrap_or_default();
-      for item in &items {
-        add(cx, &mut body, item, depth + 1, places);
+      for item in items {
+        add(cx, &mut body, item, depth + 1, marked);
       }
       for child in view.children() {
         if let Some(child) = built[child.get() as usize].take() {
@@ -293,8 +293,8 @@ impl Tree {
         out.append(module);
       }
     }
-    for item in &program {
-      add(cx, &mut out, item, 0, places);
+    for item in program {
+      add(cx, &mut out, item, 0, marked);
     }
     out
   }
@@ -435,19 +435,14 @@ fn path(segments: Vec<Ident>) -> Path {
   }
 }
 
-/// Appends `emitted`, an item a hook returned, at `depth` to `page`, with a mark for each of its
-/// parts when `places` says where those came from.
-fn add(
-  cx: &mut Cx<'_>,
-  page: &mut Page,
-  emitted: &Emitted,
-  depth: usize,
-  places: Option<Places<'_>>,
-) {
-  let text = published(cx, emitted, depth);
-  match places {
-    Some(place) => page.item(&text, parts(&emitted.tokens), |part| place(emitted, part)),
-    None => page.push_str(&text),
+/// Appends `emitted`, an item a hook returned, at `depth` to `page`, which holds it when its parts
+/// are `marked`.
+fn add(cx: &mut Cx<'_>, page: &mut Page, emitted: Emitted, depth: usize, marked: bool) {
+  let text = published(cx, &emitted, depth);
+  if marked {
+    page.hold(&text, emitted);
+  } else {
+    page.push_str(&text);
   }
 }
 
