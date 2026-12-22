@@ -32,6 +32,9 @@ use crate::{
 /// sees fields of the type `AuthorRef`, and never that item. So whoever adds `AuthorRef` adds to it
 /// what other libraries need of it, a derive or an impl, as it does for its own.
 ///
+/// A doc attribute's text is printed right after `///`, so a `#[doc = "…"]` that a plugin writes
+/// begins its text with a space.
+///
 /// # Examples
 ///
 /// A plugin that adds a unit struct beside each object:
@@ -58,7 +61,7 @@ use crate::{
 ///       return Items::new();
 ///     };
 ///     let name = format_ident!("{}Columns", item.ident());
-///     let doc = format!("The {} columns of `{}`.", item.fields().count(), item.ident());
+///     let doc = format!(" The {} columns of `{}`.", item.fields().count(), item.ident());
 ///     Items::new().with(Item::syn(
 ///       def.location(),
 ///       parse_quote!(#[doc = #doc] pub struct #name;),
