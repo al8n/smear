@@ -26,7 +26,7 @@
 //! argument, and a selftest that makes the verdict fire. Its subject is one sentence in
 //! `smear-parser/src/lossless/depth.rs` that three consecutive sweeps wrote wrong.
 //!
-//! Seven modules carry the design and each states its own reasoning:
+//! Nine modules carry the design and each states its own reasoning:
 //!
 //! * [`surface`] — which entries a consumer can reach, derived from the code rather than listed.
 //! * [`rule`] — what counts as a parameter carrying source text, which is the whole judgement.
@@ -35,6 +35,8 @@
 //! * [`diagnose::probe`] — why D2 hands the trait question to `rustc` instead of answering it.
 //! * [`diagnose::exempt`] — the types recorded as outside the contract, and their arguments.
 //! * [`roots`] — who calls the functions that judge, mint and spend a document root's verdict.
+//! * [`hold`] — the source rules that the soundness of `graphql-proto`'s owned holder rests on.
+//! * [`binding`] — who names what `graphql-http-proto`'s principal binding is made of.
 //!
 //! # What makes this gate non-vacuous
 //!
@@ -52,6 +54,7 @@
 //!   a claim about absence, and absence is only evidence once the instrument has been shown to
 //!   find things.
 
+mod binding;
 mod census;
 mod diagnose;
 mod exempt;
@@ -231,7 +234,7 @@ fn main() -> ExitCode {
   // Reads a directory rather than a mounted crate root, because its subject is `pub(crate)` and
   // therefore invisible to `surface`. It is skipped when `--crate-root` points this tool at some
   // other workspace, where `smear-parser/src` is not there to read.
-  let (roots_ok, hold_ok) = if defaulted {
+  let (roots_ok, hold_ok, binding_ok) = if defaulted {
     match roots::repository_root() {
       Ok(repository) => {
         let report = roots::detect(&repository);
@@ -241,20 +244,24 @@ fn main() -> ExitCode {
         let hold_report = hold::detect(&repository);
         hold::render(&hold_report, verbose);
         let h_ok = hold::verdict(&hold_report);
-        (r_ok, h_ok)
+
+        let binding_report = binding::detect(&repository);
+        binding::render(&binding_report);
+        let b_ok = binding::verdict(&binding_report);
+        (r_ok, h_ok, b_ok)
       }
       Err(message) => {
         error(&format!(
-          "the caller/hold censuses could not be run at all: {message}"
+          "the caller/hold/binding censuses could not be run at all: {message}"
         ));
-        (false, false)
+        (false, false, false)
       }
     }
   } else {
-    (true, true)
+    (true, true, true)
   };
 
-  if source_ok && contract_ok && probe_ok && roots_ok && hold_ok {
+  if source_ok && contract_ok && probe_ok && roots_ok && hold_ok && binding_ok {
     ExitCode::SUCCESS
   } else {
     ExitCode::FAILURE
@@ -298,6 +305,16 @@ fn selftests() -> ExitCode {
     Ok(cases) => println!("hold-census selftest OK: {cases} cases"),
     Err(problems) => {
       error("the hold soundness census did not catch every plant `hold`'s header claims");
+      for problem in problems {
+        println!("  - {problem}");
+      }
+      ok = false;
+    }
+  }
+  match binding::selftest() {
+    Ok(cases) => println!("binding-census selftest OK: {cases} cases"),
+    Err(problems) => {
+      error("the binding census did not refuse what `binding`'s header claims it refuses");
       for problem in problems {
         println!("  - {problem}");
       }
