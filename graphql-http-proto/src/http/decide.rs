@@ -1,6 +1,9 @@
 //! What a request's head decides alone.
 
-use ::fulmar::proto::http_semantics::{auth, grammar::list_elements, media::media_type};
+use ::fulmar::proto::{
+  h1::Version,
+  http_semantics::{auth, grammar::list_elements, media::media_type},
+};
 
 use crate::{
   Event, LimitKind, Options, RequestHead,
@@ -11,6 +14,7 @@ use crate::{
     route::Route,
     status::{Answer, Field, ReplyHead, Status, vary},
   },
+  ws::upgrade,
 };
 
 /// What a head decides.
@@ -18,8 +22,20 @@ use crate::{
 pub(crate) struct Decision {
   /// What every answer to the request states.
   pub(crate) reply: ReplyHead,
-  /// What to answer it in, or the answer to a request that is refused.
-  pub(crate) verdict: Result<Media, Refused>,
+  /// What the request asks for, or the answer to one that is refused.
+  pub(crate) verdict: Result<Asks, Refused>,
+}
+
+/// What a request that is not refused asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Asks {
+  /// The answer to a GraphQL request, in this.
+  Graphql(Media),
+  /// A WebSocket.
+  WebSocket {
+    /// Whether the client offers to speak graphql-transport-ws on it.
+    speaks: bool,
+  },
 }
 
 /// The answer to a request that its head alone refuses.
@@ -31,14 +47,14 @@ pub(crate) struct Refused {
 }
 
 impl Refused {
-  const fn of(status: Status) -> Self {
+  pub(crate) const fn of(status: Status) -> Self {
     Self {
       answer: Answer::bare(status),
       event: None,
     }
   }
 
-  const fn with_field(status: Status, name: &'static str, value: &'static str) -> Self {
+  pub(crate) const fn with_field(status: Status, name: &'static str, value: &'static str) -> Self {
     let mut refused = Self::of(status);
     refused.answer.field = Some(Field {
       name,
@@ -52,6 +68,7 @@ impl Refused {
 /// wins. A `refusing` connection serves nothing.
 pub(crate) fn decide(
   head: &RequestHead,
+  version: Version,
   content: Content,
   options: &Options,
   refusing: bool,
@@ -62,12 +79,23 @@ pub(crate) fn decide(
   let Some(route) = Route::of(head.path_and_query(), options) else {
     return unrouted(Answer::bare(Status::NOT_FOUND));
   };
+  // A WebSocket has a list of origins of its own, so its request is told apart before the origin is
+  // looked at. CORS is no part of its answer.
+  if route == Route::Graphql && upgrade::asks_for_a_socket(head, version) {
+    return Decision {
+      reply: ReplyHead {
+        vary: Some(vary(route, false)),
+        cors: None,
+      },
+      verdict: upgrade::judge(head, content, options).map(|speaks| Asks::WebSocket { speaks }),
+    };
+  }
   let policy = options.cors();
   // A browser names its origin on every preflight, so one without is an `OPTIONS` like any other.
   let preflight = head.method() == "OPTIONS"
     && head.header("Origin").is_some()
     && head.header("Access-Control-Request-Method").is_some();
-  let routed = |verdict: Result<Media, Refused>, cors: Option<Cors>| Decision {
+  let routed = |verdict: Result<Asks, Refused>, cors: Option<Cors>| Decision {
     reply: ReplyHead {
       vary: Some(vary(route, preflight)),
       cors,
@@ -89,7 +117,7 @@ pub(crate) fn decide(
     return routed(Err(Refused::of(status)), cors);
   }
   routed(
-    judge(head, content, route, options),
+    judge(head, content, route, options).map(Asks::Graphql),
     allowed.map(|allowed| Cors::response(allowed, route, policy)),
   )
 }
@@ -213,7 +241,7 @@ fn is_json(head: &RequestHead) -> bool {
 }
 
 /// Whether the request states its credentials once and readably, or not at all.
-fn has_readable_credentials(head: &RequestHead) -> bool {
+pub(crate) fn has_readable_credentials(head: &RequestHead) -> bool {
   let mut values = head.headers("Authorization");
   match (values.next(), values.next()) {
     (None, _) => true,

@@ -6,7 +6,7 @@
 use ::fulmar::proto::{
   h1,
   websocket::{
-    connection::{Connection, ConnectionConfig, role::Server},
+    connection::{self, ConnectionConfig, role::Server},
     negotiation::Negotiated,
   },
 };
@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// The server's side of one WebSocket.
-pub(crate) type Proto = Connection<Instant, Server>;
+pub(crate) type Proto = connection::Connection<Instant, Server>;
 
 /// Every fulmar protocol machine the server uses is built here.
 pub(crate) struct Protos {

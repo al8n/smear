@@ -19,6 +19,7 @@ pub(crate) struct Status {
 }
 
 impl Status {
+  pub(crate) const SWITCHING_PROTOCOLS: Self = Self::new(101, "Switching Protocols");
   pub(crate) const OK: Self = Self::new(200, "OK");
   pub(crate) const NO_CONTENT: Self = Self::new(204, "No Content");
   pub(crate) const BAD_REQUEST: Self = Self::new(400, "Bad Request");
@@ -31,6 +32,7 @@ impl Status {
   pub(crate) const CONTENT_TOO_LARGE: Self = Self::new(413, "Content Too Large");
   pub(crate) const UNSUPPORTED_MEDIA_TYPE: Self = Self::new(415, "Unsupported Media Type");
   pub(crate) const EXPECTATION_FAILED: Self = Self::new(417, "Expectation Failed");
+  pub(crate) const UPGRADE_REQUIRED: Self = Self::new(426, "Upgrade Required");
   pub(crate) const TOO_MANY_REQUESTS: Self = Self::new(429, "Too Many Requests");
   pub(crate) const INTERNAL_SERVER_ERROR: Self = Self::new(500, "Internal Server Error");
   pub(crate) const SERVICE_UNAVAILABLE: Self = Self::new(503, "Service Unavailable");
@@ -220,7 +222,8 @@ pub(crate) const fn vary(route: Route, preflight: bool) -> &'static str {
 /// Writes `answer` as the final response of the exchange in flight, which states `close` when the
 /// connection carries no request after it.
 ///
-/// Every final response states its fields in this order: `Date`; the answer's own field;
+/// Every final response states its fields in this order: `Date`; the answer's own field, and
+/// `Upgrade` behind that of a 426;
 /// `Content-Type` and `Cache-Control`, when it has a body; its framing; `Vary`; the
 /// `Access-Control-*` fields; `Connection`.
 pub(crate) fn write(
@@ -243,6 +246,12 @@ pub(crate) fn write(
   }
   if let Some(field) = answer.field {
     fields.push((field.name, field.value));
+  }
+  // A 426 names the protocol it requires (RFC 9110 §15.5.22), and whoever sends `Upgrade` sends the
+  // option that goes with it (§7.8).
+  let upgrades = answer.status == Status::UPGRADE_REQUIRED;
+  if upgrades {
+    fields.push(("Upgrade", b"websocket"));
   }
   let plan = match answer.body {
     Some(Body::Whole { media, .. }) => {
@@ -274,8 +283,14 @@ pub(crate) fn write(
   if let Some(cors) = &head.cors {
     cors.write(&mut fields);
   }
-  if close {
-    fields.push(("Connection", b"close"));
+  let options: Option<&[u8]> = match (upgrades, close) {
+    (true, true) => Some(b"upgrade, close"),
+    (true, false) => Some(b"upgrade"),
+    (false, true) => Some(b"close"),
+    (false, false) => None,
+  };
+  if let Some(options) = options {
+    fields.push(("Connection", options));
   }
   respond::head(
     h1,

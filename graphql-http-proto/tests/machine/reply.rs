@@ -76,6 +76,29 @@ pub fn request(line: &str, fields: &[&str]) -> String {
   out
 }
 
+/// The 101 to an upgrade that offers graphql-transport-ws.
+pub const SWITCHED: &str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                            Connection: Upgrade\r\n\
+                            Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
+                            Sec-WebSocket-Protocol: graphql-transport-ws\r\n\r\n";
+pub const OFFER: &str = "Sec-WebSocket-Protocol: graphql-transport-ws";
+
+/// A request for a WebSocket with the key of RFC 6455 §1.3, and `fields`.
+pub fn upgrade_with(fields: &[&str]) -> String {
+  let mut all = vec![
+    "Upgrade: websocket",
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+    "Sec-WebSocket-Version: 13",
+  ];
+  all.extend(fields);
+  request("GET /graphql", &all)
+}
+
+/// An upgrade that offers graphql-transport-ws.
+pub fn upgrade() -> String {
+  upgrade_with(&["Connection: Upgrade", OFFER])
+}
+
 /// The head of a POST of `length` octets of JSON that asks for a reply in `G`, then `fields`.
 pub fn post_head(length: usize, fields: &[&str]) -> String {
   let length = format!("Content-Length: {length}");

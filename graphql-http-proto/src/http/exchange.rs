@@ -74,6 +74,9 @@ pub(crate) enum BodySide {
   reason = "a connection has one exchange, which is not moved while an operation waits"
 )]
 pub(crate) enum Stage<A: App> {
+  /// It asks for a WebSocket, and the rest of it is read. Whether the client `speaks` what this
+  /// server speaks on one was read from its head.
+  Upgrading { speaks: bool },
   /// The application was asked who sent the request.
   Asked { pending: Pending },
   /// The request is read under its principal.
@@ -208,7 +211,11 @@ impl<A: App> Exchange<A> {
   pub(crate) const fn run(&self) -> Option<&Running> {
     match &self.stage {
       Stage::Running { run, .. } => Some(run),
-      Stage::Asked { .. } | Stage::Reading { .. } | Stage::Ready { .. } | Stage::Answered => None,
+      Stage::Upgrading { .. }
+      | Stage::Asked { .. }
+      | Stage::Reading { .. }
+      | Stage::Ready { .. }
+      | Stage::Answered => None,
     }
   }
 
@@ -226,7 +233,7 @@ impl<A: App> Exchange<A> {
       Stage::Reading { bound } | Stage::Ready { bound, .. } | Stage::Running { bound, .. } => {
         Some(bound)
       }
-      Stage::Asked { .. } | Stage::Answered => None,
+      Stage::Upgrading { .. } | Stage::Asked { .. } | Stage::Answered => None,
     }
   }
 
@@ -235,7 +242,7 @@ impl<A: App> Exchange<A> {
   pub(crate) const fn waits_for_the_application(&self) -> bool {
     match self.stage {
       Stage::Asked { .. } | Stage::Ready { .. } | Stage::Running { .. } => true,
-      Stage::Reading { .. } | Stage::Answered => false,
+      Stage::Upgrading { .. } | Stage::Reading { .. } | Stage::Answered => false,
     }
   }
 }

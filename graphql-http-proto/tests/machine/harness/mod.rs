@@ -5,17 +5,21 @@ mod ack;
 mod answers;
 mod clock;
 mod ends;
+mod socket;
 mod source;
 
 use std::{collections::VecDeque, sync::Arc};
 
-use graphql_http_proto::{Connection, Event, Options, Ticket, Transmit, TransportState};
+use graphql_http_proto::{
+  Action, AuthInput, Connection, Event, Options, Ticket, Transmit, TransportState,
+};
 use graphql_proto::session::OpId;
 
 pub use ack::Ack;
 use ack::Rng;
 pub use answers::{Seen, Who, who, who_until};
 use clock::{TestClock, millis};
+pub use socket::{Frame, closes, done, failed, next, subscribe, tick, ws_frame, ws_text};
 pub use source::ticks;
 
 use crate::app::{Classes, TestApp, TestHandler};
@@ -39,6 +43,8 @@ pub struct Harness {
   seen: Vec<Seen>,
   /// The questions that are open, the oldest first.
   open: VecDeque<Ticket>,
+  /// What each `connection_init` was asked about with.
+  inits: Vec<AuthInput>,
   /// The operations whose source was asked for an event, and has not given it.
   demanded: VecDeque<OpId>,
   handler: TestHandler,
@@ -71,6 +77,7 @@ impl Harness {
       events: Vec::new(),
       seen: Vec::new(),
       open: VecDeque::new(),
+      inits: Vec::new(),
       demanded: VecDeque::new(),
       handler: TestHandler::default(),
     };
@@ -92,11 +99,18 @@ impl Harness {
     while let Some(action) = self.connection.poll_action() {
       let seen = Seen::from(&action);
       match seen {
-        Seen::Authenticate { ticket } => self.open.push_back(ticket),
+        Seen::Authenticate { ticket } | Seen::Init { ticket } => self.open.push_back(ticket),
         Seen::SourceDemand { op } => self.demanded.push_back(op),
         _ => {}
       }
       self.seen.push(seen);
+      if let Action::Authenticate {
+        input: input @ AuthInput::WsInit { .. },
+        ..
+      } = action
+      {
+        self.inits.push(input);
+      }
     }
     while let Some(event) = self.connection.poll_event() {
       self.events.push(event);
@@ -237,6 +251,11 @@ impl Harness {
     self.clock.set_mono(end);
     self.pace();
     self.run();
+  }
+
+  /// When the connection wants to be told the time, in milliseconds.
+  pub fn next_timeout(&self) -> Option<u64> {
+    self.connection.poll_timeout().map(millis)
   }
 
   /// Lets `ms` pass and calls nothing, as a loop that runs late does.

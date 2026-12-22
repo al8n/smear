@@ -2,8 +2,8 @@
 
 pub(crate) mod credential;
 pub(crate) mod date;
-mod decide;
-mod decode;
+pub(crate) mod decide;
+pub(crate) mod decode;
 pub(crate) mod encode;
 pub(crate) mod exchange;
 pub(crate) mod negotiate;
@@ -12,7 +12,7 @@ mod origin;
 mod query;
 mod rest;
 mod route;
-mod status;
+pub(crate) mod status;
 mod stream;
 
 use std::{
@@ -29,7 +29,7 @@ use crate::{
   binding::{Authenticated, Pending, bind},
   fulmar::respond::{self, Fields, H1},
   http::{
-    decide::decide,
+    decide::{Asks, decide},
     exchange::{BodySide, Content, Exchange, Stage},
     negotiate::Media,
     rest::{Standing, keeps},
@@ -62,12 +62,12 @@ pub(crate) enum Hold {
 
 /// The HTTP phase of a connection.
 pub(crate) struct Http<A: App> {
-  h1: H1,
+  pub(crate) h1: H1,
   /// The exchange whose request or answer is not finished.
   pub(crate) exchange: Option<Exchange<A>>,
-  rest: Rest,
+  pub(crate) rest: Rest,
   /// Heads ever taken.
-  heads: u64,
+  pub(crate) heads: u64,
 }
 
 impl<A: App> Http<A> {
@@ -246,16 +246,27 @@ impl<A: App> Connection<A> {
     let decision = decide(
       &head,
       Content::of(&head),
+      version,
       &self.options,
       self.schemas.is_none(),
     );
-    let media = decision.verdict.unwrap_or(Media::Json(ResponseMedia::Json));
+    let media = match decision.verdict {
+      Ok(Asks::Graphql(media)) => media,
+      Ok(Asks::WebSocket { .. }) | Err(_) => Media::Json(ResponseMedia::Json),
+    };
     if let Some(http) = self.phase.http_mut() {
       http.heads = http.heads.saturating_add(1);
       http.exchange = Some(Exchange::new(id, head, version, decision.reply, media));
     }
     match decision.verdict {
-      Ok(_) => self.ask(),
+      Ok(Asks::Graphql(_)) => self.ask(),
+      Ok(Asks::WebSocket { speaks }) => {
+        // The switch waits for the end of the request, which is the next item. It has no content.
+        if let Some(exchange) = self.phase.exchange_mut() {
+          exchange.stage = Stage::Upgrading { speaks };
+          exchange.body = BodySide::Dropped;
+        }
+      }
       Err(refused) => {
         self.events.extend(refused.event);
         self.answer(&refused.answer, EndReason::Closed);
@@ -553,6 +564,10 @@ impl<A: App> Connection<A> {
       _ => {
         self.sound(false);
       }
+    if let Stage::Upgrading { speaks } = exchange.stage {
+      self.upgrade(speaks);
+      return;
+    }
     }
   }
 

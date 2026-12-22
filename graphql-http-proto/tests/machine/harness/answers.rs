@@ -1,6 +1,8 @@
 //! What the application answers, and what it was asked.
 
-use graphql_http_proto::{Action, Authorized, Connection, Denial, EndReason, Expiry, Now, Ticket};
+use graphql_http_proto::{
+  Action, AuthInput, Authorized, Connection, Denial, EndReason, Expiry, Now, Ticket,
+};
 use graphql_proto::session::{FieldError, OpId, ResolveToken};
 
 use super::Harness;
@@ -24,15 +26,30 @@ pub fn who_until(class: Class, expires: Option<Expiry>) -> Who {
 /// An [`Action`] without its payload: its kind, and what names the thing it is about.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Seen {
-  Authenticate { ticket: Ticket },
-  SourceDemand { op: OpId },
-  OpEnded { op: OpId, reason: EndReason },
+  Authenticate {
+    ticket: Ticket,
+  },
+  /// The same, over a `connection_init`.
+  Init {
+    ticket: Ticket,
+  },
+  SourceDemand {
+    op: OpId,
+  },
+  OpEnded {
+    op: OpId,
+    reason: EndReason,
+  },
   Other,
 }
 
 impl From<&Action<TestApp>> for Seen {
   fn from(action: &Action<TestApp>) -> Self {
     match *action {
+      Action::Authenticate {
+        ticket,
+        input: AuthInput::WsInit { .. },
+      } => Self::Init { ticket },
       Action::Authenticate { ticket, .. } => Self::Authenticate { ticket },
       Action::SourceDemand { op } => Self::SourceDemand { op },
       Action::OpEnded { op, reason } => Self::OpEnded { op, reason },
@@ -87,7 +104,7 @@ impl Harness {
     let seen = self.seen.iter();
     seen
       .filter_map(|seen| match seen {
-        Seen::Authenticate { ticket } => Some(*ticket),
+        Seen::Authenticate { ticket } | Seen::Init { ticket } => Some(*ticket),
         _ => None,
       })
       .collect()

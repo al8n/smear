@@ -336,7 +336,7 @@ impl<A: App> Connection<A> {
         let had_opened = self.end_op(run.op, why, unopened);
         self.expects(had_opened);
       }
-      Stage::Asked { .. } | Stage::Reading { .. } | Stage::Answered => {}
+      Stage::Upgrading { .. } | Stage::Asked { .. } | Stage::Reading { .. } | Stage::Answered => {}
     }
   }
 

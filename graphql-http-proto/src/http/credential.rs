@@ -36,7 +36,7 @@ impl<A: App> Connection<A> {
       Stage::Reading { bound } | Stage::Ready { bound, .. } | Stage::Running { bound, .. } => {
         (bound.ticket(), Named::Principal)
       }
-      Stage::Answered => return Named::Nothing,
+      Stage::Upgrading { .. } | Stage::Answered => return Named::Nothing,
     };
     if own == ticket { named } else { Named::Nothing }
   }
@@ -83,7 +83,7 @@ impl<A: App> Connection<A> {
     let (bound, spared) = match &exchange.stage {
       Stage::Reading { bound } | Stage::Ready { bound, .. } => (bound, false),
       Stage::Running { bound, run } => (bound, run.begun_mutation()),
-      Stage::Asked { .. } | Stage::Answered => return,
+      Stage::Upgrading { .. } | Stage::Asked { .. } | Stage::Answered => return,
     };
     match (cause, spared) {
       (Cause::Expired, true) => exchange.outlives_expiry = true,

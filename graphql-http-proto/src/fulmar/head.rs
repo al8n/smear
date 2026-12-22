@@ -24,10 +24,6 @@ impl RequestHead {
   }
 
   /// The head as a view, for the upgrade and for preconditions.
-  #[allow(
-    dead_code,
-    reason = "read by the upgrade and by preconditions, which later tasks add"
-  )]
   pub(crate) fn view(&self) -> HeadView<'_> {
     self.inner.view()
   }

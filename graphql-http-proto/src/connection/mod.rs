@@ -117,8 +117,7 @@ pub struct Connection<A: App> {
   pub(crate) options: Arc<Options>,
   /// `None` is a connection over the server's limit, which refuses every request.
   pub(crate) schemas: Option<Arc<SchemaSet>>,
-  #[allow(dead_code, reason = "builds the WebSocket's half after an upgrade")]
-  protos: Protos,
+  pub(crate) protos: Protos,
   pub(crate) clock: Clock,
   /// The faults the clock showed at the last call.
   faults: Faults,
@@ -213,6 +212,7 @@ impl<A: App> Connection<A> {
   }
 
   /// Reports that `n` octets were read into the front of what [`read_buffer`](Self::read_buffer)
+        Phase::WebSocket(_) | Phase::Switching => self.is_reading(),
   /// lent, with no other call into the connection between the two.
   pub fn handle_read(&mut self, now: Now, n: usize) {
     self.turn(now, |connection| {
