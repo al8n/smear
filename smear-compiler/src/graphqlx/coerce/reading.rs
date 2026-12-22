@@ -1,0 +1,257 @@
+//! What a tree is read under.
+//!
+//! A value may write a type before it, its head, and a head may name the type parameters in scope
+//! where it is written: those of the definition the tree stands in, its owner. So one tree reads
+//! differently at each instantiation of its owner, and whatever is kept of a reading is kept by the
+//! tree and by that instantiation together.
+//!
+//! The two are one value here, made in one place: [`Coercion::reading`] makes a [`Reading`] of a
+//! tree, a type and the instantiation of the tree's owner, and no other file takes one apart. An
+//! instantiation of another definition gives a tree nothing: a default is read under its own
+//! definition's instantiation, whatever literal leaves it out.
+//!
+//! A tree in which no head names a type parameter has no environment, and what is kept of a node
+//! under which none stands is kept without one: a string is read once, whatever the instantiation.
+
+use std::vec::Vec;
+
+use crate::graphqlx::{
+  id::{DefId, TyId, TypeExprId},
+  raw::{RawHead, RawNode, RawTree},
+  types::Stop,
+};
+
+use super::Coercion;
+
+/// The instantiation of its owner that a tree's heads are read under, in its nullable form: none
+/// for a tree in which no head names a type parameter. The owner's own type, its parameters for its
+/// arguments, reads each head as it is written.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct TreeEnv(Option<TyId>);
+
+/// A tree with what its heads are read under: one value, so that neither stands beside another's.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct TreeRead {
+  /// The tree.
+  tree: u32,
+  /// What its heads are read under.
+  env: TreeEnv,
+}
+
+/// A tree and what it is read as: what its count is kept by.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Reading {
+  /// The tree, and what its heads are read under.
+  read: TreeRead,
+  /// The type it is read against.
+  ty: Option<TyId>,
+}
+
+impl Reading {
+  /// The tree.
+  pub(super) const fn tree(self) -> u32 {
+    self.read.tree
+  }
+
+  /// The type it is read against.
+  pub(super) const fn ty(self) -> Option<TyId> {
+    self.ty
+  }
+
+  /// The tree, and what its heads are read under.
+  pub(super) const fn read(self) -> TreeRead {
+    self.read
+  }
+}
+
+impl Coercion<'_, '_, '_> {
+  /// The tree `tree` read against `ty`, where its owner is instantiated as `of`: the one maker of a
+  /// reading.
+  pub(super) fn reading(&mut self, tree: u32, ty: Option<TyId>, of: Option<TyId>) -> Reading {
+    Reading {
+      read: TreeRead {
+        tree,
+        env: self.tree_env(tree, of),
+      },
+      ty,
+    }
+  }
+
+  /// The tree `tree` read against `ty` where it is written: each head as it is.
+  pub(super) fn written_reading(&mut self, tree: u32, ty: Option<TyId>) -> Reading {
+    // The owner's own type is a type of the model from then on: it is made for a tree that needs
+    // it alone.
+    let of = if self.open_head_in(tree) {
+      self
+        .tree_owner(tree)
+        .map(|owner: DefId| self.own_type(owner))
+    } else {
+      None
+    };
+    self.reading(tree, ty, of)
+  }
+
+  /// `recorded`, a reading that names type parameters of `def`, under `of`, a named type of `def`:
+  /// the type, when it is written open, rebuilt, charged and kept; and what its heads are read
+  /// under, `of` itself for `def`'s own type, and otherwise rebuilt too. `None` where a rebuild
+  /// finds no parameter of `def`.
+  pub(super) fn read_under(
+    &mut self,
+    recorded: Reading,
+    of: TyId,
+    def: DefId,
+  ) -> Result<Option<Reading>, Stop> {
+    let ty = match recorded.ty {
+      Some(ty) if !self.builder.ty_closed(ty) => match self.rebuilt(ty, of, def)? {
+        Some(under) => Some(under),
+        None => return Ok(None),
+      },
+      ty => ty,
+    };
+    let env = match recorded.read.env.0 {
+      Some(env) if !self.builder.ty_closed(env) => {
+        if env == self.own_type(def) {
+          Some(self.nullable(of, def))
+        } else {
+          match self.rebuilt(env, of, def)? {
+            Some(under) => Some(under),
+            None => return Ok(None),
+          }
+        }
+      }
+      env => env,
+    };
+    Ok(Some(Reading {
+      read: TreeRead {
+        tree: recorded.read.tree,
+        env: TreeEnv(env),
+      },
+      ty,
+    }))
+  }
+
+  /// Whether `reading` is another at each instantiation of the definition it is written in: its
+  /// type names a type parameter, or what its heads are read under does.
+  pub(super) fn is_open(&self, reading: Reading) -> bool {
+    [reading.ty, reading.read.env.0]
+      .into_iter()
+      .flatten()
+      .any(|ty: TyId| !self.builder.ty_closed(ty))
+  }
+
+  /// Whether `reading`, of a default left out, is not the one the default was judged by where it is
+  /// written: its type was `rebuilt`, or its heads are read under an instantiation.
+  pub(super) const fn is_judged(reading: Reading, rebuilt: bool) -> bool {
+    rebuilt || reading.read.env.0.is_some()
+  }
+
+  /// The type of the head `head` where `read` reads it: its occurrence's, with the environment's
+  /// arguments for the owner's parameters, unless the environment is the owner's own type. `None`
+  /// for one with no type. The one reader of an environment.
+  pub(super) fn head_ty(&mut self, head: u32, read: TreeRead) -> Result<Option<TyId>, Stop> {
+    let occurrence = self
+      .raw
+      .heads
+      .get(head as usize)
+      .map(|head: &RawHead| head.occurrence);
+    let Some(ty) = occurrence
+      .and_then(|occurrence: TypeExprId| self.builder.occurrence(occurrence))
+      .and_then(|occurrence| occurrence.ty)
+    else {
+      return Ok(None);
+    };
+    if self.builder.ty_closed(ty) {
+      return Ok(Some(ty));
+    }
+    let (Some(env), Some(owner)) = (read.env.0, self.tree_owner(read.tree)) else {
+      debug_assert!(
+        false,
+        "a tree with an open head is read under an instantiation of its owner"
+      );
+      return Ok(Some(ty));
+    };
+    if env == self.own_type(owner) {
+      return Ok(Some(ty));
+    }
+    Ok(Some(self.rebuilt(ty, env, owner)?.unwrap_or(ty)))
+  }
+
+  /// Whether what `read`'s heads are read under still names a type parameter.
+  #[cfg(debug_assertions)]
+  pub(super) fn is_env_open(&self, read: TreeRead) -> bool {
+    read
+      .env
+      .0
+      .is_some_and(|env: TyId| !self.builder.ty_closed(env))
+  }
+
+  /// What `read`'s heads are read under, for what is kept of `node` alone: none when no head under
+  /// it names a type parameter.
+  pub(super) fn env_at(&self, node: u32, read: TreeRead) -> TreeEnv {
+    if read.env.0.is_some() && self.open_head_under(node) {
+      read.env
+    } else {
+      TreeEnv(None)
+    }
+  }
+
+  /// The tree that `read` reads.
+  pub(super) fn raw_tree(&self, read: TreeRead) -> Option<RawTree> {
+    self.raw.trees.get(read.tree as usize).copied()
+  }
+
+  /// `def`'s type with its own type parameters for its arguments, nullable: made once, and no
+  /// occurrence's.
+  pub(super) fn own_type(&mut self, def: DefId) -> TyId {
+    if let Some(&own) = self.own_types.get(&def) {
+      return own;
+    }
+    let count = self.builder.type_param_count(def);
+    let mut args: Vec<TyId> = Vec::with_capacity(count as usize);
+    for index in 0..count {
+      args.push(self.builder.intern_param(def, index, false));
+    }
+    let own = self.builder.intern_named(def, &args, false);
+    self.own_types.insert(def, own);
+    own
+  }
+
+  /// What the heads of the tree `tree` are read under where its owner is instantiated as `of`:
+  /// `of`'s nullable form, when one of them names a type parameter and `of` is a type of the owner.
+  fn tree_env(&mut self, tree: u32, of: Option<TyId>) -> TreeEnv {
+    let (Some(of), Some(owner)) = (of, self.tree_owner(tree)) else {
+      return TreeEnv(None);
+    };
+    if !self.open_head_in(tree) || !self.is_named(of, owner) {
+      return TreeEnv(None);
+    }
+    TreeEnv(Some(self.nullable(of, owner)))
+  }
+
+  /// The definition whose type parameters are in scope where the tree `tree` is written.
+  fn tree_owner(&self, tree: u32) -> Option<DefId> {
+    self.raw.trees.get(tree as usize)?.owner
+  }
+
+  /// Whether a head of the tree `tree` names a type parameter.
+  pub(super) fn open_head_in(&self, tree: u32) -> bool {
+    !self.raw.open_heads.is_empty()
+      && self
+        .raw
+        .trees
+        .get(tree as usize)
+        .is_some_and(|tree: &RawTree| self.open_head_under(tree.root))
+  }
+
+  /// Whether a head at `node`, or under it, names a type parameter.
+  fn open_head_under(&self, node: u32) -> bool {
+    let heads: &[u32] = &self.raw.open_heads;
+    let after = self
+      .raw
+      .nodes
+      .get(node as usize)
+      .map_or(node, |raw: &RawNode| raw.after);
+    let first = heads.partition_point(|&head: &u32| head < node);
+    heads.get(first).is_some_and(|&head: &u32| head < after)
+  }
+}

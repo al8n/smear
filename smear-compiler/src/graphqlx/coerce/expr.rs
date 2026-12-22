@@ -30,11 +30,12 @@ use crate::graphqlx::{
 
 use super::{
   Base, Coded, Coercion, Count, FloatBase, HeldSlot, Ident, Making, MismatchContext, Mode, Names,
-  NodeCount, Range, Refused, Scalar, Why,
+  NodeCount, NodeRead, Range, Refused, Scalar, Why,
   bigint::{self, BigInt},
   constant::{ConstValKind, FloatRowSrc},
   number::{self, ExactFloat},
   range_help,
+  reading::TreeRead,
 };
 
 /// Mandatory help for a left shift that overflows under `FinalValue` or `EveryStep` (§5.3, 2S8).
@@ -98,8 +99,9 @@ pub(super) struct ExprState {
   u32_ty: Option<TyId>,
   /// Cached nullable `u8` `TyId` for expressions inside `bytes` lists.
   u8_ty: Option<TyId>,
-  /// What each expression came to at each target it was read at, by its root node and the target.
-  kept: BTreeMap<(u32, ExprTarget), KeptExpr>,
+  /// What each expression came to at each target it was read at, by its root node, what the heads
+  /// under it were read under, and the target.
+  kept: BTreeMap<(NodeRead, ExprTarget), KeptExpr>,
   /// Per-node results for successful cached expressions (`root..raw.after`).
   nodes: Vec<CachedNode>,
   /// Stored failure payloads referenced by `ExprOutcome::Failed` and `Why::ExprFailed`.
@@ -449,14 +451,14 @@ impl Coercion<'_, '_, '_> {
   /// Evaluates an expression inside a `bytes` list element (`const { [1 + 2, 0xFF] }`) at `u8`.
   /// Returns `Ok(byte)` or `Err(fail_idx)`. Does not emit child `ValueRow`s or unused `IntRow`s;
   /// `Coercion::byte_strings` keeps the list's bytes, with the steps its elements spent.
-  pub(super) fn eval_byte_list_expr(&mut self, node: u32, tree: RawTree) -> Result<u8, u32> {
+  pub(super) fn eval_byte_list_expr(&mut self, node: u32, read: TreeRead) -> Result<u8, u32> {
     let target = ExprTarget::Int {
       signed: false,
       width: 8,
       non_zero: false,
     };
     let operand_ty = self.u8_ty();
-    match self.eval_expr_loop(node, tree, target, operand_ty, None) {
+    match self.eval_expr_loop(node, read, target, operand_ty, None) {
       Ok(EvalVal::Int(val)) => Ok(val.to_u32().unwrap_or(0) as u8),
       Ok(_) => Err(self.push_expr_fail(ExprFail::Silent)),
       Err(fail) => Err(self.push_expr_fail(fail)),
@@ -471,11 +473,14 @@ impl Coercion<'_, '_, '_> {
     let Making {
       node,
       ty,
-      tree,
+      read,
       mode,
       ..
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
+      return;
+    };
+    let Some(tree) = self.raw_tree(read) else {
       return;
     };
     let Some(target) = ExprTarget::from_base(base) else {
@@ -495,7 +500,7 @@ impl Coercion<'_, '_, '_> {
       return;
     };
     let operand_ty = self.operand_ty_of(ty, base);
-    match self.read_expr(node, tree, target, operand_ty) {
+    match self.read_expr(node, read, target, operand_ty) {
       ExprOutcome::Made(MadeExpr { nodes, root }) => {
         self.write_expr_rows(id, node, raw.after, tree, ty, mode, nodes);
         if let Some(last) = self.idents.last_mut() {
@@ -542,7 +547,7 @@ impl Coercion<'_, '_, '_> {
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return Ok(());
     };
-    let Some(tree) = self.counted_tree() else {
+    let Some(read) = self.counted_read() else {
       return Ok(());
     };
     let Some(target) = ExprTarget::from_base(base) else {
@@ -554,15 +559,19 @@ impl Coercion<'_, '_, '_> {
     let under = raw.after.saturating_sub(node).saturating_sub(1);
     if names == Names::Unread
       && self.pays()
-      && self.kept_expr(node, target).is_none()
+      && self.kept_expr(node, read, target).is_none()
       && !self.charge(under)
     {
       return Err(Count::Past);
     }
-    let read = self.read_expr(node, tree, target, operand_ty);
+    let outcome = self.read_expr(node, read, target, operand_ty);
     let open = names == Names::Open;
     if open {
-      self.exprs_mut().kept.remove(&(node, target));
+      let env = self.env_at(node, read);
+      self
+        .exprs_mut()
+        .kept
+        .remove(&(NodeRead { node, env }, target));
     }
     self.hold(
       slot,
@@ -572,7 +581,7 @@ impl Coercion<'_, '_, '_> {
         open,
       },
     );
-    let ident = match read {
+    let ident = match outcome {
       ExprOutcome::Made(MadeExpr { root, .. }) => {
         let ident = root_ident(root);
         self.put(out, here, ty, ident, ConstValKind::Scalar(root));
@@ -608,14 +617,20 @@ impl Coercion<'_, '_, '_> {
 
   /// Whether the expression `node` is still to be read where `base` is expected. Where no operator
   /// is evaluated it is never read, so no constant it names is needed.
-  pub(super) fn expr_unread(&self, node: u32, base: Base) -> bool {
+  pub(super) fn expr_unread(&self, node: u32, base: Base, read: TreeRead) -> bool {
     ExprTarget::from_base(base)
-      .is_some_and(|target: ExprTarget| self.kept_expr(node, target).is_none())
+      .is_some_and(|target: ExprTarget| self.kept_expr(node, read, target).is_none())
   }
 
-  /// What the expression `node` came to at `target`, when it was read there.
-  fn kept_expr(&self, node: u32, target: ExprTarget) -> Option<KeptExpr> {
-    self.exprs.as_ref()?.kept.get(&(node, target)).copied()
+  /// What the expression `node`, as `read` reads it, came to at `target`, when it was read there.
+  fn kept_expr(&self, node: u32, read: TreeRead, target: ExprTarget) -> Option<KeptExpr> {
+    let env = self.env_at(node, read);
+    self
+      .exprs
+      .as_ref()?
+      .kept
+      .get(&(NodeRead { node, env }, target))
+      .copied()
   }
 
   /// What the expression `node` comes to at `target`: read the first time it is asked, and kept, a
@@ -626,11 +641,11 @@ impl Coercion<'_, '_, '_> {
   fn read_expr(
     &mut self,
     node: u32,
-    tree: RawTree,
+    read: TreeRead,
     target: ExprTarget,
     operand_ty: Option<TyId>,
   ) -> ExprOutcome {
-    if let Some(KeptExpr { steps, outcome }) = self.kept_expr(node, target) {
+    if let Some(KeptExpr { steps, outcome }) = self.kept_expr(node, read, target) {
       if !self.checking_instantiations {
         debug_assert!(
           !matches!(outcome, ExprOutcome::Judged(_)),
@@ -649,20 +664,21 @@ impl Coercion<'_, '_, '_> {
       };
     }
     let before = self.expr_steps.left();
-    let read = if self.checking_instantiations {
-      self.eval_expr_judged(node, tree, target, operand_ty)
+    let evaluated = if self.checking_instantiations {
+      self.eval_expr_judged(node, read, target, operand_ty)
     } else {
-      self.eval_expr_materialize(node, tree, target, operand_ty)
+      self.eval_expr_materialize(node, read, target, operand_ty)
     };
-    let outcome = match read {
+    let outcome = match evaluated {
       Ok(outcome) => outcome,
       Err(fail) => ExprOutcome::Failed(self.push_expr_fail(fail)),
     };
     let steps = before.saturating_sub(self.expr_steps.left());
-    self
-      .exprs_mut()
-      .kept
-      .insert((node, target), KeptExpr { steps, outcome });
+    let env = self.env_at(node, read);
+    self.exprs_mut().kept.insert(
+      (NodeRead { node, env }, target),
+      KeptExpr { steps, outcome },
+    );
     outcome
   }
 
@@ -694,7 +710,7 @@ impl Coercion<'_, '_, '_> {
   fn eval_expr_materialize(
     &mut self,
     root_node: u32,
-    tree: RawTree,
+    read: TreeRead,
     target: ExprTarget,
     operand_ty: Option<TyId>,
   ) -> Result<ExprOutcome, ExprFail> {
@@ -707,7 +723,7 @@ impl Coercion<'_, '_, '_> {
     let count = raw.after.saturating_sub(root_node) as usize;
     let mut local_nodes: Vec<CachedNode> = vec![CachedNode::default(); count];
     let root_val =
-      self.eval_expr_loop(root_node, tree, target, operand_ty, Some(&mut local_nodes))?;
+      self.eval_expr_loop(root_node, read, target, operand_ty, Some(&mut local_nodes))?;
 
     let root_cached = local_nodes[0];
     let root = match (target, root_val, root_cached.val) {
@@ -739,11 +755,11 @@ impl Coercion<'_, '_, '_> {
   fn eval_expr_judged(
     &mut self,
     root_node: u32,
-    tree: RawTree,
+    read: TreeRead,
     target: ExprTarget,
     operand_ty: Option<TyId>,
   ) -> Result<ExprOutcome, ExprFail> {
-    let root_val = self.eval_expr_loop(root_node, tree, target, operand_ty, None)?;
+    let root_val = self.eval_expr_loop(root_node, read, target, operand_ty, None)?;
     let ident = match (target, &root_val) {
       (ExprTarget::Int { .. }, EvalVal::Int(val)) => {
         let start = dense(self.magnitudes.len());
@@ -772,11 +788,12 @@ impl Coercion<'_, '_, '_> {
   fn eval_expr_loop(
     &mut self,
     root_node: u32,
-    tree: RawTree,
+    read: TreeRead,
     target: ExprTarget,
     operand_ty: Option<TyId>,
     mut out_nodes: Option<&mut [CachedNode]>,
   ) -> Result<EvalVal, ExprFail> {
+    let tree = self.raw_tree(read).ok_or(ExprFail::Silent)?;
     let arithmetic = self.types.options().integer_arithmetic();
     let judge = out_nodes.is_none();
 
@@ -1379,7 +1396,8 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// Evaluates a single leaf operand (`Int`, `Float`, `Boolean`, `Path`, etc.) inside an expression.
+  /// Evaluates a single leaf operand (`Int`, `Float`, `Boolean`, `Path`, etc.) inside an
+  /// expression.
   #[allow(
     clippy::too_many_arguments,
     reason = "operand evaluation needs node, raw, tree, target, expected operand type, position flag, switch, and judge flag"

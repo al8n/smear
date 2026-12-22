@@ -281,6 +281,9 @@ pub(crate) struct RawTree {
   /// any depth, an object literal may be of an object type, and a field it leaves out is the
   /// field's own default or else its type's. Anywhere else GraphQL's rules hold.
   pub(crate) leans: bool,
+  /// The definition whose type parameters are in scope where it is written: `None` for one the
+  /// schema's applications write.
+  pub(crate) owner: Option<DefId>,
 }
 
 /// One argument an application writes that its directive declares.
@@ -319,6 +322,9 @@ pub(crate) struct RawValues<'p> {
   /// The heads that have an owner, by row, sorted by the owner's definition and contribution once
   /// lowering ends: what [`heads_of`](Self::heads_of) searches.
   by_owner: Vec<u32>,
+  /// The nodes whose head names a type parameter, itself or in an argument, ascending: under them
+  /// alone a tree reads differently at each instantiation of its owner.
+  pub(crate) open_heads: Vec<u32>,
   /// Block metadata for nodes inside a `const { … }` block, sorted by node index. Empty (zero
   /// allocations) for programs that write no block.
   pub(crate) block_meta: Vec<(u32, BlockNodeMeta)>,
@@ -360,6 +366,7 @@ impl<'p> RawValues<'p> {
       typed_objects: Vec::new(),
       heads_from: TypeExprId::new(0),
       by_owner: Vec::new(),
+      open_heads: Vec::new(),
       block_meta: Vec::new(),
       trees: Vec::new(),
       leans: false,
@@ -421,8 +428,16 @@ impl<'p> RawValues<'p> {
   }
 
   /// Appends the tree whose first node is `root`, written in the source `source` and in the module
-  /// `module`, which leans on types' defaults when `leans`: its index.
-  pub(crate) fn push_tree(&mut self, root: u32, source: u32, module: ModuleId, leans: bool) -> u32 {
+  /// `module`, with `owner`'s type parameters in scope, which leans on types' defaults when
+  /// `leans`: its index.
+  pub(crate) fn push_tree(
+    &mut self,
+    root: u32,
+    source: u32,
+    module: ModuleId,
+    owner: Option<DefId>,
+    leans: bool,
+  ) -> u32 {
     let tree = dense(self.trees.len());
     self.leans |= leans;
     self.trees.push(RawTree {
@@ -430,22 +445,24 @@ impl<'p> RawValues<'p> {
       source,
       module,
       leans,
+      owner,
     });
     tree
   }
 
   /// Appends a value lowering did not read, written at `span` in the source `source` and in the
-  /// module `module`: one node of [`RawKind::Refused`], closed, and its tree, which leans on types'
-  /// defaults when `leans`. Its tree's index.
+  /// module `module`, with `owner`'s type parameters in scope: one node of [`RawKind::Refused`],
+  /// closed, and its tree, which leans on types' defaults when `leans`. Its tree's index.
   pub(crate) fn push_refused(
     &mut self,
     span: SimpleSpan,
     source: u32,
     module: ModuleId,
+    owner: Option<DefId>,
     leans: bool,
   ) -> u32 {
     let root = self.push_node(RawKind::Refused, span);
-    self.push_tree(root, source, module, leans)
+    self.push_tree(root, source, module, owner, leans)
   }
 
   /// The text written at `span` in the source `source`: none for a span that does not fit its

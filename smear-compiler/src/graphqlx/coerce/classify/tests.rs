@@ -46,6 +46,7 @@ const SOURCES: &[(&str, &str, &[&str])] = &[
     ],
   ),
   ("defaults.rs", include_str!("../defaults.rs"), &[]),
+  ("reading.rs", include_str!("../reading.rs"), &[]),
   ("derived.rs", include_str!("../derived.rs"), &[]),
   ("number.rs", include_str!("../number.rs"), &[]),
   ("spelling.rs", include_str!("../spelling.rs"), &[]),

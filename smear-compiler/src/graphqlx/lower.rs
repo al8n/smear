@@ -372,6 +372,8 @@ struct Head {
   source: u32,
   names: HeadName,
   owner: Option<HeadOwner>,
+  /// Whether it names a type parameter, itself or in a type nested in it.
+  open: bool,
 }
 
 /// One type a head writes, itself or one nested in it.
@@ -2466,7 +2468,13 @@ impl Lowering<'_, '_, '_> {
         ConstInputValue::Map(_) => RawKind::Map,
         ConstInputValue::Object(object) => RawKind::Object(self.object_fields(object.fields())),
       };
+      // The head just read is this node's.
+      let open = matches!(kind, RawKind::Typed(_) | RawKind::TypedObject(_))
+        && self.heads.last().is_some_and(|head: &Head| head.open);
       let at = self.values.push_node(kind, span);
+      if open {
+        self.values.open_heads.push(at);
+      }
       if ctx.in_block {
         self.values.push_block_meta(
           at,
@@ -2550,7 +2558,11 @@ impl Lowering<'_, '_, '_> {
         "a value reads exactly the literals it was charged for"
       );
     }
-    Some(self.values.push_tree(root, source, site.module, leans))
+    Some(
+      self
+        .values
+        .push_tree(root, source, site.module, site.owner, leans),
+    )
   }
 
   /// Appends the rows of `fields`, the whole run an object writes, before any object nested in it
@@ -2588,6 +2600,7 @@ impl Lowering<'_, '_, '_> {
     if matches!(resolve::root(path, site.source), resolve::Root::Unknown(_)) {
       self.unknown(site.source.get(), *path.span());
     }
+    let mut open = matches!(resolved, Resolved::Param(_));
     let ty = self.push_head_type(
       HeadTypeKind::Path(HeadPath {
         root,
@@ -2629,6 +2642,7 @@ impl Lowering<'_, '_, '_> {
           let resolved = self
             .scopes
             .resolve(&*self.builder, self.reporter, &request, path);
+          open |= matches!(resolved, Resolved::Param(_));
           let at = self.push_head_type(
             HeadTypeKind::Path(HeadPath {
               root,
@@ -2656,6 +2670,7 @@ impl Lowering<'_, '_, '_> {
         part: site.contribution,
         application: site.application,
       }),
+      open,
     });
     Some(head)
   }
@@ -2786,7 +2801,9 @@ impl Lowering<'_, '_, '_> {
         .help("raise the limit with `Limits::with_max_values`, or write smaller values")
         .build(),
     );
-    self.values.push_refused(span, source, site.module, leans)
+    self
+      .values
+      .push_refused(span, source, site.module, site.owner, leans)
   }
 
   /// The id of the next direct member of the definition the second walk is in.

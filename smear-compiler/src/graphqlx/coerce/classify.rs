@@ -9,11 +9,11 @@
 use crate::graphqlx::{
   id::{DefId, MemberId, TyId},
   model::{DefKind, ModelBuilder, Shape},
-  raw::{RawKind, RawTree},
+  raw::RawKind,
   resolve::{AmbiguousConstant, ConstantLookup},
 };
 
-use super::{Base, Coercion, Collision, MapTypes, RequiredField, Why};
+use super::{Base, Coercion, Collision, MapTypes, RequiredField, Why, reading::TreeRead};
 
 /// A node and what it is read against: everything [`Coercion::classify`] decides from, but for the
 /// walk's definition and the constants' values.
@@ -21,8 +21,8 @@ use super::{Base, Coercion, Collision, MapTypes, RequiredField, Why};
 pub(super) struct At {
   /// The node.
   pub(super) node: u32,
-  /// The tree it is of.
-  pub(super) tree: RawTree,
+  /// The tree it is of, and what that is read under.
+  pub(super) read: TreeRead,
   /// The type it is read against.
   pub(super) ty: Option<TyId>,
   /// What it may not be where it stands, whatever its type.
@@ -121,7 +121,10 @@ impl Coercion<'_, '_, '_> {
   /// What the node of `at` becomes against its type. Every walk that makes, counts or evaluates a
   /// value acts on this answer, and reads no raw kind of its own to decide it.
   pub(super) fn classify(&self, at: At) -> Class {
-    let At { node, tree, ty, .. } = at;
+    let At { node, read, ty, .. } = at;
+    let Some(tree) = self.raw_tree(read) else {
+      return Class::Refused;
+    };
     if let Some(why) = self.forbidden(at) {
       return Class::Unfit(why);
     }
@@ -192,9 +195,9 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// The constant whose value [`reads_as_null`](Self::reads_as_null) reads for the node of `at`: the
-  /// node is a path; its type is closed, or there is none; the name is found, and is not ambiguous;
-  /// and it does not collide with a value of the enum expected.
+  /// The constant whose value [`reads_as_null`](Self::reads_as_null) reads for the node of `at`:
+  /// the node is a path; its type is closed, or there is none; the name is found, and is not
+  /// ambiguous; and it does not collide with a value of the enum expected.
   fn names_for_null(&self, at: At) -> Option<DefId> {
     let RawKind::Path(row) = self.kind(at.node) else {
       return None;
@@ -202,7 +205,7 @@ impl Coercion<'_, '_, '_> {
     if at.ty.is_some_and(|ty: TyId| !self.builder.ty_closed(ty)) {
       return None;
     }
-    let ConstantLookup::Found(constant) = self.lookup_constant(row, at.tree) else {
+    let ConstantLookup::Found(constant) = self.lookup_constant(row, self.raw_tree(at.read)?) else {
       return None;
     };
     at.ty

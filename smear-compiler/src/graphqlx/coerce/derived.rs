@@ -137,7 +137,8 @@ use std::{
 use tokora::diagnostic::Location;
 
 use super::{
-  Checked, CoerceStop, Coercion, CountKey, OmittedArgument, Owed, OwedValue, Recorded, UnfitRow,
+  Checked, CoerceStop, Coercion, OmittedArgument, Owed, OwedValue, Recorded, UnfitRow,
+  reading::Reading,
 };
 use crate::graphqlx::{
   code::schema,
@@ -1220,20 +1221,11 @@ impl Coercion<'_, '_, '_> {
     verdict
   }
 
-  /// Whether the row recorded at `unfit.row` is a value whose count against `unfit.ty` a report
-  /// owns already.
+  /// Whether `unfit` is a value whose count, as it is read there, a report owns already.
   fn owned_row(&self, unfit: UnfitRow) -> bool {
-    let Some(Recorded {
-      owed: Owed::Value(OwedValue { tree, .. }),
-      ..
-    }) = self.recorded.get(unfit.row as usize).copied()
-    else {
-      return false;
-    };
-    self.owned_counts.contains(&CountKey {
-      tree,
-      ty: Some(unfit.ty),
-    })
+    unfit
+      .reading
+      .is_some_and(|reading: Reading| self.owned_counts.contains(&reading))
   }
 
   /// The first instantiation the occurrence `of` makes whose own verdict holds and that `blamed`
@@ -1351,22 +1343,21 @@ impl Coercion<'_, '_, '_> {
     let used = self.used(user);
     let derives = self.place_location(place);
     match recorded.owed {
-      Owed::Value(OwedValue { tree, site }) => {
-        let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
+      Owed::Value(OwedValue { site, .. }) => {
+        let Some(reading) = unfit.reading else {
+          return;
+        };
+        let Some(RawTree { root, source, .. }) = self.raw_tree(reading.read()) else {
           return;
         };
         let Some(node) = self.raw.nodes.get(root as usize).copied() else {
           return;
         };
-        let key = CountKey {
-          tree,
-          ty: Some(unfit.ty),
-        };
         let said = format!(
           "{used} with type arguments that derive an instantiation of `{}`",
           DefName::of(self.builder, def)
         );
-        if self.report_counted_missing(at, &said, key, derives) {
+        if self.report_counted_missing(at, &said, reading, derives) {
           return;
         }
         let message = format!(
@@ -1381,7 +1372,7 @@ impl Coercion<'_, '_, '_> {
           report = report.label(derives, DERIVES);
         }
         report = report.label(Location::new(source, node.span), "this value");
-        if let Some(help) = self.suffixed_mismatch_help(key) {
+        if let Some(help) = self.suffixed_mismatch_help(reading) {
           report = report.help(help);
         }
         self.reporter.report(report.build());
@@ -1389,6 +1380,7 @@ impl Coercion<'_, '_, '_> {
       Owed::Omitted(OmittedArgument {
         application,
         argument,
+        ..
       }) => {
         let Some(Applied {
           directive: resolution,

@@ -1,11 +1,11 @@
 //! Which types have a default, and what an object literal that leaves fields out needs of them.
 //!
-//! An output field's default leans on types' defaults: an object literal in it may leave out a field
-//! whose default is its own, or else its type's. This module says which types have one, in one
-//! place: `has_default` answers for a type, for a definition's closed fields and for a written
+//! An output field's default leans on types' defaults: an object literal in it may leave out a
+//! field whose default is its own, or else its type's. This module says which types have one, in
+//! one place: `has_default` answers for a type, for a definition's closed fields and for a written
 //! default, and `needs` says what each of them needs. It is a least fixed point: a need is met when
-//! everything it needs is, and one that leads back to itself is not. Every need is a conjunction, so
-//! one that is not met settles each that waits for it.
+//! everything it needs is, and one that leads back to itself is not. Every need is a conjunction,
+//! so one that is not met settles each that waits for it.
 //!
 //! What a written default needs is read from what is written and not from whether it fits: a value
 //! that does not fit is reported once, where it is written, and nothing that leans on it is refused
@@ -14,17 +14,18 @@
 //!
 //! A question is asked once every type an occurrence writes is known, and so no answer turns on the
 //! order of a program: a written literal that leaves something out is queued by the walk and judged
-//! when it ends, a value read at an instantiation is counted later still, and each type's own answer
-//! is written last of all, after the check of what implements an interface has built its types.
+//! when it ends, a value read at an instantiation is counted later still, and each type's own
+//! answer is written last of all, after the check of what implements an interface has built its
+//! types.
 //!
 //! A definition that grows derives instantiations without end. One that no occurrence writes is not
 //! read: it has no default, and neither has a field of it whose type is read under its arguments.
 //!
-//! What a definition writes closed is answered once for the definition, whatever its instantiations,
-//! and costs no step. A step is paid for each field an object literal leaves out, each time the
-//! literal is read, whatever type it is read against: no byte of the source pays for what it does
-//! not write. So is one for each field read under type arguments, and for each node of a default
-//! read against another type than its own. A limit that stops an answer keeps none.
+//! What a definition writes closed is answered once for the definition, whatever its
+//! instantiations, and costs no step. A step is paid for each field an object literal leaves out,
+//! each time the literal is read, whatever type it is read against: no byte of the source pays for
+//! what it does not write. So is one for each field read under type arguments, and for each node of
+//! a default read against another type than its own. A limit that stops an answer keeps none.
 
 use std::{
   borrow::Cow,
@@ -47,11 +48,12 @@ use crate::graphqlx::{
 };
 
 use super::{
-  Coercion, CountKey, Fields, Frame, FrameKey, ListLevels, MapTypes, SetField,
+  Coercion, Fields, Frame, FrameKey, ListLevels, MapTypes, ObjEnv, SetField,
   classify::{At, Class, Forbid, ObjectClass},
+  reading::Reading,
 };
 
-/// How many needs a search for the help of one report reads.
+/// How many fields and nodes a search for the help of one report looks at.
 const MAX_NEEDS: u32 = 1024;
 
 /// How many links a chain in the help of a report names.
@@ -62,11 +64,12 @@ const MAX_LINKS: usize = 16;
 enum Need {
   /// The default of this closed type, an instantiation of a generic definition.
   Ty(TyId),
-  /// The defaults of the fields of this definition whose types are written closed: one answer for
-  /// every instantiation of it, and the whole answer for a definition of no type parameter.
+  /// The defaults of the fields of this definition that name no type parameter, by their types or
+  /// in a head of their own defaults: one answer for every instantiation of it, and the whole
+  /// answer for a definition of no type parameter.
   Closed(DefId),
   /// What the written default of this reading leaves to types' defaults.
-  Written(CountKey),
+  Written(Reading),
 }
 
 /// What is known of a need. One a limit stopped is not kept.
@@ -95,7 +98,7 @@ enum Known {
   /// Nothing: it is met when each need given is.
   Nothing,
   /// It is not met: something it needs has no default, and is the last need given when it is a
-  /// type. So it says too where the sink takes no more, which only a search's does.
+  /// type. So it says too where no more may be looked at, which only a search's sink says.
   Unmet,
 }
 
@@ -188,21 +191,27 @@ struct Answering {
 struct Sink {
   /// What was given.
   needs: Vec<Needed>,
-  /// How many more it takes; `None` for as many as there are.
+  /// How much more may be looked at for it; `None` for as much as there is.
   left: Option<u32>,
 }
 
 impl Sink {
-  /// Takes `needed`, or answers that it takes no more.
-  fn give(&mut self, needed: Needed) -> bool {
-    if let Some(left) = &mut self.left {
-      let Some(rest) = left.checked_sub(1) else {
-        return false;
-      };
-      *left = rest;
-    }
-    self.needs.push(needed);
+  /// Whether one field more, or one node, may be looked at: counted as it is looked at, whether or
+  /// not it needs anything.
+  fn look(&mut self) -> bool {
+    let Some(left) = &mut self.left else {
+      return true;
+    };
+    let Some(rest) = left.checked_sub(1) else {
+      return false;
+    };
+    *left = rest;
     true
+  }
+
+  /// Takes `needed`.
+  fn give(&mut self, needed: Needed) {
+    self.needs.push(needed);
   }
 }
 
@@ -241,7 +250,7 @@ pub(super) struct Defaults {
   answering: Vec<Answering>,
   /// What they need that is still to be asked.
   pending: Sink,
-  /// The fields of generic definitions whose types name a type parameter, one run for each
+  /// The fields of generic definitions that name a type parameter, one run for each
   /// definition read.
   open_fields: Vec<MemberId>,
   /// Each such run, by its definition.
@@ -251,7 +260,7 @@ pub(super) struct Defaults {
   /// The written literals that leave something out, in the walk's order.
   leaning: Vec<Leaning>,
   /// The first literal of each count that leaves out a field with no default.
-  missing: BTreeMap<CountKey, CountedMissing>,
+  missing: BTreeMap<Reading, CountedMissing>,
 }
 
 impl Coercion<'_, '_, '_> {
@@ -284,8 +293,8 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Answers `need` and each need it waits for, leaving in `answering` those still open when one is
-  /// not met, or a limit stops it: every need is a conjunction, so what is not met settles each that
-  /// waits for it.
+  /// not met, or a limit stops it: every need is a conjunction, so what is not met settles each
+  /// that waits for it.
   fn answer(
     &mut self,
     need: Need,
@@ -332,19 +341,19 @@ impl Coercion<'_, '_, '_> {
         let Some(Shape::Named(def)) = self.builder.ty_shape(ty) else {
           return Ok(Known::Unmet);
         };
-        let closed = Needed {
+        sink.give(Needed {
           need: Need::Closed(def),
           field: None,
-        };
-        if !sink.give(closed) {
-          return Ok(Known::Unmet);
-        }
+        });
         let PoolRange { start, end } = self.open_fields(def);
         for at in start..end {
           self.types.tick();
           let Some(&field) = self.defaults.open_fields.get(at as usize) else {
             break;
           };
+          if !sink.look() {
+            return Ok(Known::Unmet);
+          }
           if !self.charge(1) {
             return Err(Stop::Steps);
           }
@@ -357,6 +366,9 @@ impl Coercion<'_, '_, '_> {
       Need::Closed(def) => {
         for field in self.builder.def_members(def) {
           self.types.tick();
+          if !sink.look() {
+            return Ok(Known::Unmet);
+          }
           // One that names a type parameter is each instantiation's to ask.
           if self.names_param(field) {
             continue;
@@ -384,20 +396,18 @@ impl Coercion<'_, '_, '_> {
       FieldNeed::Unmet(need) => (need, Known::Unmet),
       FieldNeed::Need(need) => (Some(need), Known::Nothing),
     };
-    if let Some(need) = need
-      && !sink.give(Needed {
+    if let Some(need) = need {
+      sink.give(Needed {
         need,
         field: Some(field),
-      })
-    {
-      return Ok(Known::Unmet);
+      });
     }
     Ok(known)
   }
 
   /// What `field` of `def` needs where nothing sets it, its type read under the arguments of `of`,
-  /// an instantiation of `def`, when it names a type parameter: its own default, or else its type's.
-  /// An input field's own default needs nothing, since GraphQL's rule fills it.
+  /// an instantiation of `def`, when it names a type parameter: its own default, or else its
+  /// type's. An input field's own default needs nothing, since GraphQL's rule fills it.
   fn field_need(
     &mut self,
     def: DefId,
@@ -418,7 +428,7 @@ impl Coercion<'_, '_, '_> {
       if self.derived_growing(of, def) {
         return Ok(FieldNeed::Unmet(Some(Need::Ty(of))));
       }
-      let Some(under) = self.under(field, Some((of, def)))?.ty else {
+      let Some(under) = self.under(field, Some(ObjEnv { ty: of, def }))?.ty else {
         return Ok(FieldNeed::Unmet(None));
       };
       ty = under;
@@ -426,10 +436,8 @@ impl Coercion<'_, '_, '_> {
     if let Some(tree) = default
       && !matches!(self.builder.ty_shape(ty), Some(Shape::Unresolved) | None)
     {
-      return Ok(FieldNeed::Need(Need::Written(CountKey {
-        tree,
-        ty: Some(ty),
-      })));
+      let reading = self.reading(tree, Some(ty), of);
+      return Ok(FieldNeed::Need(Need::Written(reading)));
     }
     Ok(match self.given(ty) {
       Given::Met => FieldNeed::Nothing,
@@ -515,14 +523,20 @@ impl Coercion<'_, '_, '_> {
     !self.written.contains(&nullable)
   }
 
-  /// Whether the type `field` is written with names a type parameter.
+  /// Whether `field` is another at each instantiation of its definition: the type it is written
+  /// with names a type parameter, or a head of its own default does.
   fn names_param(&self, field: MemberId) -> bool {
     self
       .member_type(field)
       .is_some_and(|ty: TyId| !self.builder.ty_closed(ty))
+      || self
+        .raw
+        .defaults
+        .get(&field)
+        .is_some_and(|&tree: &u32| self.open_head_in(tree))
   }
 
-  /// The fields of `def` whose types name a type parameter, a run of [`Defaults::open_fields`]:
+  /// The fields of `def` that name a type parameter, a run of [`Defaults::open_fields`]:
   /// found once.
   fn open_fields(&mut self, def: DefId) -> PoolRange {
     if let Some(&run) = self.defaults.open.get(&def) {
@@ -545,26 +559,30 @@ impl Coercion<'_, '_, '_> {
 
   // ---- What a written default leaves to types' defaults -----------------------------------------
 
-  /// Gives `sink` what the default `key` reads needs: each field an object literal of it leaves out,
-  /// at any depth. What a leaf, a constant or a node that does not fit is needs nothing.
-  fn written_needs(&mut self, key: CountKey, sink: &mut Sink) -> Result<Known, Stop> {
-    let Some(tree) = self.raw.trees.get(key.tree as usize).copied() else {
+  /// Gives `sink` what the default `key` reads needs: each field an object literal of it leaves
+  /// out, at any depth. What a leaf, a constant or a node that does not fit is needs nothing.
+  fn written_needs(&mut self, key: Reading, sink: &mut Sink) -> Result<Known, Stop> {
+    let read = key.read();
+    let Some(tree) = self.raw_tree(read) else {
       return Ok(Known::Nothing);
     };
-    // Against the type it is written with, its own bytes paid.
-    let paid = self.written_type(key.tree) != key.ty;
+    // Read as it is written, its own bytes paid.
+    let paid = self.owned_reading(key.tree()) != Some(key);
     let mut stack: Vec<Against> = vec![Against {
       node: tree.root,
-      ty: key.ty,
+      ty: key.ty(),
     }];
     while let Some(Against { node, ty }) = stack.pop() {
       self.types.tick();
+      if !sink.look() {
+        return Ok(Known::Unmet);
+      }
       if paid && !self.charge(1) {
         return Err(Stop::Steps);
       }
       match self.classify(At {
         node,
-        tree,
+        read,
         ty,
         forbid: Forbid::Nothing,
       }) {
@@ -579,12 +597,15 @@ impl Coercion<'_, '_, '_> {
           if self.one_of.binary_search(&def).is_err() {
             let mut omitted = self.omitted(def, fields);
             while let Some(field) = self.next_omitted(&mut omitted)? {
+              if !sink.look() {
+                return Ok(Known::Unmet);
+              }
               if let Known::Unmet = self.give_field(def, ty, field, sink)? {
                 return Ok(Known::Unmet);
               }
             }
           }
-          let env = ty.map(|ty: TyId| (ty, def));
+          let env = ty.map(|ty: TyId| ObjEnv { ty, def });
           for at in fields.start..fields.start.saturating_add(fields.len) {
             self.types.tick();
             let Some(set) = self.set_fields.get(at as usize).copied() else {
@@ -657,10 +678,11 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// The type the output field whose default's tree is `tree` is written with.
-  fn written_type(&self, tree: u32) -> Option<TyId> {
+  /// The default of an output field whose tree is `tree`, as it is read where it is written.
+  fn owned_reading(&mut self, tree: u32) -> Option<Reading> {
     let &field = self.defaults.owners.get(&tree)?;
-    self.member_type(field)
+    let ty = self.member_type(field);
+    Some(self.written_reading(tree, ty))
   }
 
   /// The fields of `def` that a literal that sets `fields` leaves out, to be passed.
@@ -827,12 +849,9 @@ impl Coercion<'_, '_, '_> {
             "this literal leaves out {}",
             self.left_out_text(def, missing)
           );
-          let tree = dense(index);
-          let key = CountKey {
-            tree,
-            ty: self.written_type(tree),
-          };
-          self.report_missing(at, message, key, missing, None);
+          if let Some(reading) = self.owned_reading(dense(index)) {
+            self.report_missing(at, message, reading, missing, None);
+          }
         }
         Err(stop) => self.object_starved(at, stop),
       }
@@ -840,9 +859,9 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Writes whether each type of the model has a default, those the service builds as it answers
-  /// among them: the last thing asked. A limit is reported once, at the first occurrence of the type
-  /// it stopped, or at its definition's name; from there on nothing more is asked, and a type not
-  /// answered says it has none.
+  /// among them: the last thing asked. A limit is reported once, at the first occurrence of the
+  /// type it stopped, or at its definition's name; from there on nothing more is asked, and a type
+  /// not answered says it has none.
   pub(super) fn mark_defaults(&mut self) {
     let mut stopped = false;
     let mut index: u32 = 0;
@@ -920,13 +939,13 @@ impl Coercion<'_, '_, '_> {
     &mut self,
     at: Location,
     said: &str,
-    key: CountKey,
+    key: Reading,
     derives: Option<Location>,
   ) -> bool {
     let Some(&CountedMissing { def, missing, .. }) = self.defaults.missing.get(&key) else {
       return false;
     };
-    let Some(RawTree { root, source, .. }) = self.raw.trees.get(key.tree as usize).copied() else {
+    let Some(RawTree { root, source, .. }) = self.raw_tree(key.read()) else {
       return false;
     };
     let Some(root) = self.raw.nodes.get(root as usize).copied() else {
@@ -948,7 +967,7 @@ impl Coercion<'_, '_, '_> {
     &mut self,
     at: Location,
     message: String,
-    key: CountKey,
+    key: Reading,
     missing: Missing,
     used: Option<UsedAt>,
   ) {
@@ -962,7 +981,7 @@ impl Coercion<'_, '_, '_> {
       if let Some(derives) = derives {
         report = report.label(derives, DERIVES);
       }
-      report = report.label(self.root_location(key.tree), "this value");
+      report = report.label(self.root_location(key.tree()), "this value");
     }
     if let Some(declared) = self.builder.member_location(missing.field)
       && !declared.is_entire()
@@ -973,11 +992,11 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Why `missing`, which the default `key` reads leaves out, has no default, and how to mend it:
-  /// the fields that lead from it back to the default itself; or that it needs an instantiation that
-  /// is not read, a definition that grows deriving it.
-  fn missing_help(&mut self, key: CountKey, missing: Missing) -> String {
+  /// the fields that lead from it back to the default itself; or that it needs an instantiation
+  /// that is not read, a definition that grows deriving it.
+  fn missing_help(&mut self, key: Reading, missing: Missing) -> String {
     let this = Need::Written(key);
-    if let Some(&owner) = self.defaults.owners.get(&key.tree)
+    if let Some(&owner) = self.defaults.owners.get(&key.tree())
       && let Some(Found { links, .. }) = self.search(missing, |_: &Self, need: Need| need == this)
     {
       return format!(

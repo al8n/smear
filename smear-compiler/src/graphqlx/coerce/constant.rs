@@ -38,16 +38,16 @@
 //!
 //! What a stopped frame had still to read is let go unread. So where a type without end stops a
 //! constant that is also on a cycle, whether `constant-cycle` is reported beside `resource-limit`
-//! can turn on the order of an input object's fields: on whether the read that closes the cycle came
-//! before the stop or after it.
+//! can turn on the order of an input object's fields: on whether the read that closes the cycle
+//! came before the stop or after it.
 //!
 //! # A use
 //!
 //! A use at the constant's own type, but for the outer `!`, is its value, for nothing. At another
 //! type the value is read once for each type, part by part, in a frame of its own, and that reading
 //! is kept: the value it comes to, how many rows it is, and the first part that does not fit. Every
-//! use at that type is the kept reading's, whoever asks. The rows of a use are then written from the
-//! value, and the writer decides nothing.
+//! use at that type is the kept reading's, whoever asks. The rows of a use are then written from
+//! the value, and the writer decides nothing.
 
 use std::{
   borrow::Cow,
@@ -78,11 +78,14 @@ use crate::graphqlx::{
 
 use super::{
   AtUse, Base, Budget, Class, CloseCount, CloseObjectTask, CloseTask, Coded, CoerceStop, Coercion,
-  Collision, Count, CountKey, Counted, EnumAlias, FillCount, FloatBase, Frame, FrameKey, GivenRun,
-  Held, HeldCount, HeldSlot, ID_RANGE, Ident, ListLevels, Making, Mode, Names, NamesCount,
-  NodeCount, PartCount, Range, Refused, Scalar, SchemaCode, Site, Task, ValueRead, Why, WriteValue,
+  Collision, Count, Counted, EnumAlias, FillCount, FloatBase, Frame, FrameKey, GivenRun, Held,
+  HeldCount, HeldSlot, ID_RANGE, Ident, ListLevels, Making, Mode, Names, NamesCount, NodeCount,
+  NodeRead, ObjEnv, PartCount, Range, Refused, Scalar, SchemaCode, Site, Task, ValueRead, Why,
+  WriteValue,
   number::{self, ExactFloat},
-  range_help, unbuilt_count,
+  range_help,
+  reading::{Reading, TreeRead},
+  unbuilt_count,
 };
 
 /// The order of a frame that has none: one of a constant's value, which reads what is final, and
@@ -128,12 +131,12 @@ pub(super) struct Constants {
   /// Whether the constants are being evaluated: what follows is used then alone, and cleared.
   running: bool,
   /// The value made with each default's count.
-  defaults: BTreeMap<CountKey, u32>,
+  defaults: BTreeMap<Reading, u32>,
   /// What is open, in the order it was opened: each default or constant whose component is not
   /// closed. Its place is its order.
   opened: Vec<Opened>,
   /// The order of each default that is open.
-  open: BTreeMap<CountKey, u32>,
+  open: BTreeMap<Reading, u32>,
   /// The reads of what is open, for the labels of a cycle.
   log: Vec<OpenRead>,
 }
@@ -142,10 +145,8 @@ pub(super) struct Constants {
 #[derive(Clone, Copy)]
 pub(super) struct ConstEntry {
   def: DefId,
-  /// The tree of its value.
-  pub(super) tree: u32,
-  /// The type it declares.
-  ty: Option<TyId>,
+  /// Its value, against the type it declares.
+  pub(super) reading: Reading,
   /// Its value, in [`Constants::vals`], once its frame is opened.
   val: u32,
   state: ConstState,
@@ -341,17 +342,19 @@ impl Coercion<'_, '_, '_> {
     trees.sort_by_key(|&(def, _): &(DefId, u32)| def);
     let entries: Vec<ConstEntry> = trees
       .into_iter()
-      .map(|(def, tree): (DefId, u32)| ConstEntry {
-        def,
-        tree,
-        ty: self
+      .map(|(def, tree): (DefId, u32)| {
+        let ty = self
           .builder
           .def_constant_ty(def)
           .and_then(|id| self.builder.occurrence(id))
-          .and_then(|occurrence| occurrence.ty),
-        val: u32::MAX,
-        state: ConstState::Pending,
-        open: None,
+          .and_then(|occurrence| occurrence.ty);
+        ConstEntry {
+          def,
+          reading: self.written_reading(tree, ty),
+          val: u32::MAX,
+          state: ConstState::Pending,
+          open: None,
+        }
       })
       .collect();
     let count = dense(entries.len());
@@ -389,16 +392,13 @@ impl Coercion<'_, '_, '_> {
   /// Makes the rows of `def`'s value, when `def` is a constant, where it is written. A limit that
   /// stopped its value and that making them did not say is said at its name.
   pub(super) fn constant(&mut self, def: DefId) {
-    let Some(ConstEntry {
-      tree, ty, state, ..
-    }) = self.constant_of(def)
-    else {
+    let Some(ConstEntry { reading, state, .. }) = self.constant_of(def) else {
       return;
     };
     let limits = self.limits_said;
     #[cfg(debug_assertions)]
     let errors = self.reporter.errors();
-    let Some(value) = self.value(tree, ty, Mode::Written(Site::Constant)) else {
+    let Some(value) = self.value(reading, Mode::Written(Site::Constant)) else {
       return;
     };
     self.builder.set_constant_value(def, value);
@@ -461,7 +461,8 @@ impl Coercion<'_, '_, '_> {
     matches!(self.known_value(constant), Some(ConstValKind::Null))
   }
 
-  // ---- Names -------------------------------------------------------------------------------------
+  // ---- Names
+  // -------------------------------------------------------------------------------------
 
   /// Silently checks whether the path at `row` of `tree` names a constant in scope (C2).
   pub(super) fn lookup_constant(&self, row: u32, tree: RawTree) -> ConstantLookup {
@@ -521,8 +522,9 @@ impl Coercion<'_, '_, '_> {
       .report_ambiguous_constant(self.reporter, name, ambig);
   }
 
-  /// Resolves the whole path at `row` of `tree` in the type/constant namespace (`Wanted::TypeOrConstant`),
-  /// sharing `path.failed` with other readings so failures report at most once.
+  /// Resolves the whole path at `row` of `tree` in the type/constant namespace
+  /// (`Wanted::TypeOrConstant`), sharing `path.failed` with other readings so failures report at
+  /// most once.
   fn resolve_type_or_constant(&mut self, row: u32, path: RawPath, tree: RawTree) -> Resolved {
     let builder: &ModelBuilder = &*self.builder;
     let all = self.raw.path_segments(path);
@@ -692,25 +694,17 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// Opens the constant of `entry`, whose order is `order`, its value to be made in `out`: its tree
-  /// and the type it declares.
-  pub(super) fn open_constant(
-    &mut self,
-    entry: u32,
-    order: u32,
-    out: u32,
-  ) -> (Option<u32>, Option<TyId>) {
-    let Some(entry) = self
+  /// Opens the constant of `entry`, whose order is `order`, its value to be made in `out`: its
+  /// reading.
+  pub(super) fn open_constant(&mut self, entry: u32, order: u32, out: u32) -> Option<Reading> {
+    let entry = self
       .constants
       .as_mut()
-      .and_then(|constants| constants.entry_mut(entry))
-    else {
-      return (None, None);
-    };
+      .and_then(|constants| constants.entry_mut(entry))?;
     entry.state = ConstState::Open;
     entry.open = Some(order);
     entry.val = out;
-    (Some(entry.tree), entry.ty)
+    Some(entry.reading)
   }
 
   /// Keeps `count` as what the frame of the constant of `entry` came to: its state is told when its
@@ -732,7 +726,7 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Keeps `out` as the value made with the count of the default `key`.
-  pub(super) fn keep_default(&mut self, key: CountKey, out: u32) {
+  pub(super) fn keep_default(&mut self, key: Reading, out: u32) {
     if let Some(constants) = self.constants.as_mut() {
       constants.defaults.insert(key, out);
     }
@@ -1059,11 +1053,15 @@ impl Coercion<'_, '_, '_> {
   /// Whether the constants named under `node`, of the class `class`, are to be read before it: the
   /// evaluator reads an expression, and `leaf` a `bytes` list, in one go. One whose reading is kept
   /// needs none: each was final then.
-  pub(super) fn reads_names(&self, node: u32, class: Class) -> bool {
+  pub(super) fn reads_names(&self, node: u32, class: Class, read: TreeRead) -> bool {
     match class {
-      Class::Expr(base) => self.expr_unread(node, base),
+      Class::Expr(base) => self.expr_unread(node, base, read),
       Class::Leaf(Base::Bytes) => {
-        matches!(self.kind(node), RawKind::List) && !self.byte_strings.contains_key(&node)
+        matches!(self.kind(node), RawKind::List)
+          && !self.byte_strings.contains_key(&NodeRead {
+            node,
+            env: self.env_at(node, read),
+          })
       }
       Class::Leaf(_)
       | Class::NoValue
@@ -1085,7 +1083,10 @@ impl Coercion<'_, '_, '_> {
   /// what reads the node over them reaches each: opens the first with no value yet, to go on from
   /// it after; and marks the node, next on the count's stack, when one is open.
   pub(super) fn count_names(&mut self, names: NamesCount) {
-    let Some(tree) = self.counted_tree() else {
+    let Some(tree) = self
+      .counted_read()
+      .and_then(|read: TreeRead| self.raw_tree(read))
+    else {
       return;
     };
     let NamesCount { next, after } = names;
@@ -1123,7 +1124,7 @@ impl Coercion<'_, '_, '_> {
   /// evaluated.
   pub(super) fn fill_read(&self, fill: FillCount) -> Option<ReadAt> {
     let field = self.const_field(fill.out?)?.field;
-    let source = self.counted_tree()?.source;
+    let source = self.raw_tree(self.counted_read()?)?.source;
     let literal = self.raw.nodes.get(fill.literal as usize)?;
     Some(ReadAt {
       at: Location::new(source, literal.span),
@@ -1132,10 +1133,10 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Notes that `fill` reads the default `key`, when it is open, and answers whether the read is
-  /// cut there: the default is still being counted, and a constant's frame stands between. A copy of
-  /// it does not hold a copy of itself: the constant needs its own value, and the component says
+  /// cut there: the default is still being counted, and a constant's frame stands between. A copy
+  /// of it does not hold a copy of itself: the constant needs its own value, and the component says
   /// so. Nothing is counted, poisoned or reported.
-  pub(super) fn cut_by_constant(&mut self, fill: FillCount, key: CountKey) -> bool {
+  pub(super) fn cut_by_constant(&mut self, fill: FillCount, key: Reading) -> bool {
     let Some(order) = self
       .constants
       .as_ref()
@@ -1155,7 +1156,7 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Gives the field that `fill` leaves out the value of the default `key`, where one is made.
-  pub(super) fn take_value(&mut self, fill: FillCount, key: CountKey) {
+  pub(super) fn take_value(&mut self, fill: FillCount, key: Reading) {
     if let Some(place) = fill.out
       && let Some(constants) = self.constants.as_mut()
     {
@@ -1330,8 +1331,8 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Schedules the closing of the value `out`, a list, a set, a map or an object, when there is
-  /// one, under what it holds, which is scheduled over it; `refused` when it is one unresolved value
-  /// whatever it holds. Answers where it stands on the count's stack, for
+  /// one, under what it holds, which is scheduled over it; `refused` when it is one unresolved
+  /// value whatever it holds. Answers where it stands on the count's stack, for
   /// [`give_children`](Self::give_children).
   pub(super) fn open_value(&mut self, out: Option<u32>, refused: bool) -> Option<usize> {
     let out = out?;
@@ -1547,8 +1548,8 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// The reading on top of the count, to change what is kept of it.
-  fn reading(&mut self) -> Option<&mut KeptRead> {
+  /// The reading of a value on top of the count, to change what is kept of it.
+  fn top_read(&mut self) -> Option<&mut KeptRead> {
     let FrameKey::Value(read) = self.frames.last()?.key else {
       return None;
     };
@@ -1559,7 +1560,7 @@ impl Coercion<'_, '_, '_> {
   /// Notes that a part of the value read on top does not fit `ty`, as `mismatch` says: the first is
   /// kept.
   pub(super) fn unfit_read(&mut self, mismatch: ConstMismatch, ty: TyId) {
-    if let Some(kept) = self.reading()
+    if let Some(kept) = self.top_read()
       && kept.unfit.is_none()
     {
       kept.unfit = Some((mismatch, ty));
@@ -1633,7 +1634,7 @@ impl Coercion<'_, '_, '_> {
           .frames
           .last()
           .is_some_and(|frame: &Frame| frame.out == Some(out));
-        if root && let Some(kept) = self.reading() {
+        if root && let Some(kept) = self.top_read() {
           kept.levels = levels;
         }
         let inner = self.make_levels(out, value.at, ty, levels)?;
@@ -1757,7 +1758,7 @@ impl Coercion<'_, '_, '_> {
   /// type under the arguments the object is read at, unless one that is required there is left out:
   /// it is then one unresolved value. A field that is absent stays absent.
   fn count_fields(&mut self, part: PartCount, def: DefId, fields: PoolRange) -> Result<(), Count> {
-    let env = Some((part.ty, def));
+    let env = Some(ObjEnv { ty: part.ty, def });
     let mut left = self.left_out_by(def, GivenRun::Value(fields));
     if let Some(field) = self.next_left_out(&mut left, env).map_err(unbuilt_count)? {
       self.unfit_read(ConstMismatch::MissingField { def, field }, part.ty);
@@ -1818,8 +1819,8 @@ impl Coercion<'_, '_, '_> {
 
   /// What `kind`, a scalar of a constant's value, is where `base`, of the definition
   /// `expected_def`, is expected, of another type than its own, with its identity; or why it does
-  /// not fit. When `materialize` is `false`, in a check that comes after the walk, no row is made of
-  /// it, and nothing is kept in the model.
+  /// not fit. When `materialize` is `false`, in a check that comes after the walk, no row is made
+  /// of it, and nothing is kept in the model.
   fn coerce_const_scalar(
     &mut self,
     kind: Scalar,
@@ -1966,7 +1967,8 @@ impl Coercion<'_, '_, '_> {
             Some(Ident::Float(ident_bits)),
           ));
         }
-        // `f64` constant at `f32`: exact by default, rounded under `Options::rounded_float_constants`.
+        // `f64` constant at `f32`: exact by default, rounded under
+        // `Options::rounded_float_constants`.
         let narrow = value as f32;
         if !narrow.is_finite() {
           return Err(ConstMismatch::Single);
@@ -2070,11 +2072,11 @@ impl Coercion<'_, '_, '_> {
     let Making {
       node,
       ty,
-      tree,
+      read,
       mode,
       ..
     } = making;
-    let Some(ty) = ty else {
+    let (Some(ty), Some(tree)) = (ty, self.raw_tree(read)) else {
       return;
     };
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {

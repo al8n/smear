@@ -145,13 +145,13 @@
 //! An output field's default is coerced as any other value is, but it leans on types' defaults: in
 //! it, at any depth, an object literal may be of an object type as of an input object, and a field
 //! it leaves out is the field's own default, or else its type's. So the literal's row holds the
-//! fields it writes, and no copy of another; no field of it is required; and a `null` its field does
-//! not take is refused with the site's code. A OneOf input object keeps its own rule there. Each
-//! field left out must have a default: otherwise the literal is `missing-default`, once, labelled at
-//! the first such field, in the definition's order. Whether a type has a default is the `defaults`
-//! module's to say, once the walk has ended, and so is what [`Ty::has_default`] answers, after
-//! every type of the model is made. A default whose type names type parameters is judged at each
-//! instantiation, as any other is.
+//! fields it writes, and no copy of another; no field of it is required; and a `null` its field
+//! does not take is refused with the site's code. A OneOf input object keeps its own rule there.
+//! Each field left out must have a default: otherwise the literal is `missing-default`, once,
+//! labelled at the first such field, in the definition's order. Whether a type has a default is the
+//! `defaults` module's to say, once the walk has ended, and so is what [`Ty::has_default`] answers,
+//! after every type of the model is made. A default whose type names type parameters is judged at
+//! each instantiation, as any other is.
 //!
 //! An interface's value and a union's have no meaning yet: whatever is written for one, `null`
 //! among them, is one unresolved row, and `unknown-item`, once a source with every other.
@@ -512,6 +512,7 @@ mod defaults;
 mod derived;
 mod expr;
 mod number;
+mod reading;
 mod spelling;
 
 use classify::{AmbiguousUse, At, Class, Forbid, GivenField, ObjectClass};
@@ -519,6 +520,7 @@ use constant::{ConstField, ConstMismatch, ConstValKind, Constants, KeptRead, Rea
 use defaults::{Defaults, Leaning};
 use expr::ExprState;
 use number::{Float, Scanned};
+use reading::{Reading, TreeEnv, TreeRead};
 use spelling::Growth;
 
 /// The width an integer is read in where a float is expected: an integer longer than one of this
@@ -706,6 +708,7 @@ pub(crate) fn coerce(
     enum_aliases: BTreeMap::new(),
     bare_aliases: None,
     constants: None,
+    own_types: BTreeMap::new(),
     defaults: Defaults::default(),
     limits_said: 0,
     exprs: None,
@@ -862,7 +865,17 @@ enum Left {
 struct Applying {
   application: ApplicationId,
   at: Location,
-  env: Option<(TyId, DefId)>,
+  env: Option<ObjEnv>,
+}
+
+/// The instantiation a member's type is read under: a named type, and its definition, the
+/// member's own. It is never what a tree is read under.
+#[derive(Clone, Copy)]
+struct ObjEnv {
+  /// The instantiation.
+  ty: TyId,
+  /// Its definition.
+  def: DefId,
 }
 
 /// The type a member's value takes, read under an instantiation's arguments.
@@ -888,20 +901,19 @@ struct Input {
 }
 
 /// What a generic definition holds that each closed instantiation of it checks, a type's written
-/// or a directive's applied: its definition, its type, which names the definition's type
-/// parameters, and what the instantiation's type arguments are asked of it.
+/// or a directive's applied: its definition, and what the instantiation's type arguments are asked
+/// of it.
 #[derive(Clone, Copy)]
 struct Recorded {
   def: DefId,
-  ty: TyId,
   owed: Owed,
 }
 
 /// What a recorded row asks of an instantiation's type arguments.
 #[derive(Clone, Copy)]
 enum Owed {
-  /// That the value of the tree `tree`, written at `site`, which says the code it is refused
-  /// with, fit the type they give it.
+  /// That the value, written at the site that says the code it is refused with, fit the type they
+  /// give it, its heads read under them too.
   Value(OwedValue),
   /// That the argument `argument`, which the application `application` leaves out with no
   /// default, its type a bare nullable type parameter of the definition, take no non-null type
@@ -914,8 +926,8 @@ enum Owed {
 /// A value owed a fit: [`Owed::Value`]'s payload.
 #[derive(Clone, Copy)]
 struct OwedValue {
-  /// The tree whose value is owed.
-  tree: u32,
+  /// The value's reading, open where its definition is.
+  reading: Reading,
   /// Where it is written, which says the code it is refused with.
   site: Site,
 }
@@ -927,6 +939,8 @@ struct OmittedArgument {
   application: ApplicationId,
   /// The argument it leaves out.
   argument: MemberId,
+  /// The argument's type there, a type parameter of the definition.
+  ty: TyId,
 }
 
 /// What stopped coercion's checking or filling of a value under type arguments.
@@ -971,8 +985,8 @@ impl CoerceStop {
 enum Checked {
   /// Each holds.
   Fits,
-  /// The recorded row at `row`, the first in the walk's order, does not hold under `ty`: a value
-  /// that does not fit `ty`, or an argument left out that the arguments make required.
+  /// The recorded row at `row`, the first in the walk's order, does not hold: a value that does
+  /// not fit as `reading` reads it, or an argument left out that the arguments make required.
   Unfit(UnfitRow),
   /// A limit stopped the check before it was known.
   Stopped(CoerceStop),
@@ -984,8 +998,8 @@ enum Checked {
 struct UnfitRow {
   /// The recorded row's index.
   row: u32,
-  /// The row's type rebuilt under the instantiation's arguments.
-  ty: TyId,
+  /// The value read under the instantiation's arguments: `None` for an argument left out.
+  reading: Option<Reading>,
 }
 
 /// What kind of mismatch a suffixed literal met in a judged count.
@@ -1039,8 +1053,7 @@ enum Counted {
   /// being searched. `paid` when its step was charged where it was scheduled, as a child of a
   /// list, a set, a map or an object literal is.
   Node(NodeCount),
-  /// A read: the count of the default whose tree is `tree`, against `ty`, judged when `ty` is not
-  /// the type the default is written against.
+  /// A read: the count of a default, judged when the reading is not the one it is written under.
   Fill(FillCount),
   /// In a judged count, the set or the map literal `node`, as `held` says, whose elements or keys,
   /// read against `of`, counted since have their identities from the slot `start` on: searched for
@@ -1048,7 +1061,8 @@ enum Counted {
   Held(HeldCount),
   /// The values under a list, a set, a map or an object are made: it gets its kind and its rows.
   Close(CloseCount),
-  /// The constants named under an expression or a `bytes` list, which the evaluator reads in one go.
+  /// The constants named under an expression or a `bytes` list, which the evaluator reads in one
+  /// go.
   Names(NamesCount),
   /// A part of a constant's value, read against another type.
   Part(PartCount),
@@ -1162,11 +1176,9 @@ struct Search {
 /// A read of a default to count: [`Counted::Fill`]'s payload.
 #[derive(Clone, Copy)]
 struct FillCount {
-  /// The default's tree.
-  tree: u32,
-  /// The type it is counted against.
-  ty: Option<TyId>,
-  /// Whether `ty` is not the type the default is written against.
+  /// The default, and what it is read as.
+  reading: Reading,
+  /// Whether it is read otherwise than where it is written.
   judged: bool,
   /// Whether the default's declaration refuses it, and so owns what its copy does not fit.
   owned: bool,
@@ -1191,8 +1203,8 @@ struct HeldCount {
 /// What a frame of the count fills.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameKey {
-  /// A default left out, against the type it takes.
-  Default(CountKey),
+  /// A default left out, as it is read there.
+  Default(Reading),
   /// The constant of this entry, against the type it declares.
   Constant(u32),
   /// A constant's value, read at another type than its own.
@@ -1840,13 +1852,14 @@ struct Spelling {
   growths: PoolRange,
 }
 
-/// A node to make: the node, the type it is made against, the tree it is of, how, and what it may
+/// A node to make: the node, the type it is made against, the tree it is of and what that is read
+/// under, how, and what it may
 /// not be where it stands.
 #[derive(Clone, Copy)]
 struct Making {
   node: u32,
   ty: Option<TyId>,
-  tree: RawTree,
+  read: TreeRead,
   mode: Mode,
   forbid: Forbid,
 }
@@ -2023,23 +2036,25 @@ struct DirectiveRun {
   run: PoolRange,
 }
 
-/// A default counted so far: its tree, and the type it is counted against.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct CountKey {
-  /// The default's tree.
-  tree: u32,
-  /// The type it is counted against.
-  ty: Option<TyId>,
-}
-
-/// A set or a map literal a judged count searched: its node, and the type its identities were read
-/// against.
+/// A set or a map literal a judged count searched: its node, the type its identities were read
+/// against, and what the heads under it were read under.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SearchKey {
   /// The literal's node.
   node: u32,
   /// The type its identities were read against.
   ty: TyId,
+  /// What the heads under it were read under.
+  env: TreeEnv,
+}
+
+/// A literal read in one go: its node, and what the heads under it are read under.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct NodeRead {
+  /// The literal's node.
+  node: u32,
+  /// What the heads under it are read under.
+  env: TreeEnv,
 }
 
 /// How many levels of list a list type is, and the type under them.
@@ -2082,8 +2097,8 @@ struct Coercion<'c, 'p, 'x> {
   /// definition `i`.
   primitives: &'c [(Primitive, DefId)],
   builtins: Builtins,
-  /// Every enum's values and every input object's fields, and every object type's where a tree leans
-  /// on types' defaults, by the definition and the name, the first of each name.
+  /// Every enum's values and every input object's fields, and every object type's where a tree
+  /// leans on types' defaults, by the definition and the name, the first of each name.
   members: BTreeMap<(DefId, Sym), MemberId>,
   /// The input objects their own package applies `core`'s `@oneOf` to, in id order.
   one_of: Vec<DefId>,
@@ -2148,9 +2163,9 @@ struct Coercion<'c, 'p, 'x> {
   scratch: String,
   /// The bytes of the list being read as a `bytes` value.
   octets: Vec<u8>,
-  /// Each node read as a `bytes` value, by its index: its bytes, or why it is none, and what its
-  /// reading spent.
-  byte_strings: BTreeMap<u32, KeptBytes>,
+  /// Each node read as a `bytes` value, by its index and what the heads under it are read under:
+  /// its bytes, or why it is none, and what its reading spent.
+  byte_strings: BTreeMap<NodeRead, KeptBytes>,
   /// Each string node read as a `char` under `Options::char_from_string`, by its index: the one
   /// character it decodes to, or `None` for any other length or a spelling the decoder refuses.
   char_strings: BTreeMap<u32, Option<char>>,
@@ -2180,14 +2195,14 @@ struct Coercion<'c, 'p, 'x> {
   /// Each directive that has such arguments, with its run of `listed`, by `DefId`: what an
   /// application looks its directive's run up by.
   runs: Vec<DirectiveRun>,
-  /// Each default counted so far, by its tree and the type it is counted against: its count.
-  counts: BTreeMap<CountKey, Count>,
+  /// Each default counted so far, by what it is read as: its count.
+  counts: BTreeMap<Reading, Count>,
   /// The counts, by the same key, made under a type their default is not written against whose
   /// copy does not fit it.
-  unfit: BTreeSet<CountKey>,
+  unfit: BTreeSet<Reading>,
   /// For each judged count in `unfit` whose failure met a suffixed number mismatch, the earliest
   /// failing suffixed literal and its expected type, so generic reports carry the wrong-type help.
-  mismatches: BTreeMap<CountKey, SuffixedMismatch>,
+  mismatches: BTreeMap<Reading, SuffixedMismatch>,
   /// What the count being made has still to count: nodes, and reads of other counts.
   counting: Vec<Counted>,
   /// The defaults the count being made is counting: the one asked for first, and each later one
@@ -2246,13 +2261,13 @@ struct Coercion<'c, 'p, 'x> {
   /// them, and each count beneath the default an application reports. The check of a derived
   /// instantiation passes over a row whose value, counted against the type it takes there, is one
   /// of them.
-  owned_counts: BTreeSet<CountKey>,
+  owned_counts: BTreeSet<Reading>,
   /// Each judged count that does not fit because a count it reads does not, with each such count:
   /// what a report that owns the first owns too.
-  beneath: BTreeMap<CountKey, Vec<CountKey>>,
+  beneath: BTreeMap<Reading, Vec<Reading>>,
   /// Each count whose counts beneath it were claimed: an application's report of the same default
   /// claims them once, however many applications leave it out.
-  claimed: BTreeSet<CountKey>,
+  claimed: BTreeSet<Reading>,
   /// The rows of every count a copy was made of, charged or not.
   paid: u64,
   /// The rows made of copies: what `paid` is when the phase ends, since a copy and its count are
@@ -2265,6 +2280,9 @@ struct Coercion<'c, 'p, 'x> {
   chain: Vec<TyId>,
   /// Evaluated constants and constant copy caches (`None` when the program declares no constant).
   constants: Option<Box<Constants>>,
+  /// Each definition's type with its own type parameters for its arguments, for those whose values
+  /// write a head that names one.
+  own_types: BTreeMap<DefId, TyId>,
   /// What is known of types' defaults, and of the literals that lean on them.
   defaults: Defaults,
   /// How many times a `resource-limit` was asked for, said or said there before: what tells whether
@@ -2282,9 +2300,10 @@ impl<'p> Coercion<'_, 'p, '_> {
   fn member(&mut self, member: MemberId) {
     if let Some(&tree) = self.raw.defaults.get(&member) {
       let ty = self.member_type(member);
+      let reading = self.written_reading(tree, ty);
       // A default that is a whole `null` no instantiation takes is refused as it is made, once,
       // and recorded nowhere: this declaration owns every copy of it.
-      if let Some(value) = self.value(tree, ty, Mode::Written(Site::Default)) {
+      if let Some(value) = self.value(reading, Mode::Written(Site::Default)) {
         self.builder.set_member_default(member, value);
       }
       // A generic directive's argument's default is judged otherwise where an application leaves
@@ -2293,7 +2312,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         .owner
         .is_some_and(|owner: DefId| self.builder.def_kind(owner) == Some(DefKind::Directive));
       if !argument && !self.owned(member, tree) {
-        self.record(tree, ty, Site::Default);
+        self.record(reading, Site::Default);
       }
     }
     let count = self.builder.member_applications(member).len();
@@ -2350,9 +2369,16 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// argument or element of a node rebuilt, each new type completed as an occurrence's is, with its
   /// own `!`. A rebuild is remembered by the written type and `env`'s nullable form, whose
   /// arguments are its own, what stopped it included: a second costs nothing.
-  fn under(&mut self, member: MemberId, env: Option<(TyId, DefId)>) -> Result<Expected, Stop> {
+  fn under(&mut self, member: MemberId, env: Option<ObjEnv>) -> Result<Expected, Stop> {
     let unbuilt = self.written_expected(member);
-    let (Some(written), Some((env, owner))) = (unbuilt.ty, env) else {
+    let (
+      Some(written),
+      Some(ObjEnv {
+        ty: env,
+        def: owner,
+      }),
+    ) = (unbuilt.ty, env)
+    else {
       return Ok(unbuilt);
     };
     if self.builder.ty_closed(written) {
@@ -2469,23 +2495,22 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.refused_members.binary_search(&member).is_ok()
   }
 
-  /// Records the value of the tree `tree`, of the type `ty`, written at `site` in the definition
-  /// the walk is in, when that is a generic definition and `ty` names its type parameters: each
-  /// closed instantiation of it checks the value, a type's written or a directive's applied. A
-  /// whole `null` no instantiation takes is refused instead, and never recorded: its callers ask
-  /// first, as [`never_null`](Self::never_null) says. Nor is anything a contribution the orphan
-  /// rule refuses writes, nor an application it refuses, as `refusing` says; nor a value lowering
-  /// refused, which fits every type and was reported where it is written: checking it could only
-  /// spend steps.
-  fn record(&mut self, tree: u32, ty: Option<TyId>, site: Site) {
-    let (Some(def), Some(ty), false) = (self.owner, ty, self.refusing) else {
+  /// Records `reading`, a value written at `site` in the definition the walk is in, when that is a
+  /// generic definition and the reading names its type parameters, by its type or by what its heads
+  /// are read under: each closed instantiation of it checks the value, a type's written or a
+  /// directive's applied. A whole `null` no instantiation takes is refused instead, and never
+  /// recorded: its callers ask first, as [`never_null`](Self::never_null) says. Nor is anything a
+  /// contribution the orphan rule refuses writes, nor an application it refuses, as `refusing`
+  /// says; nor a value lowering refused, which fits every type and was reported where it is
+  /// written: checking it could only spend steps.
+  fn record(&mut self, reading: Reading, site: Site) {
+    let (Some(def), false) = (self.owner, self.refusing) else {
       return;
     };
-    if !self.builder.ty_closed(ty) && !self.refused_tree(tree) {
+    if self.is_open(reading) && !self.refused_tree(reading.tree()) {
       self.recorded.push(Recorded {
         def,
-        ty,
-        owed: Owed::Value(OwedValue { tree, site }),
+        owed: Owed::Value(OwedValue { reading, site }),
       });
     }
   }
@@ -2508,10 +2533,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     if param && !self.builder.ty_non_null(ty) {
       self.recorded.push(Recorded {
         def,
-        ty,
         owed: Owed::Omitted(OmittedArgument {
           application,
           argument,
+          ty,
         }),
       });
     }
@@ -2702,10 +2727,10 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// What the rows recorded at `start..end`, all `def`'s, come to under `ty`, a closed
   /// instantiation of `def`: each in turn, a step paid before it is asked, its type read under
   /// `ty`'s arguments, until one does not hold. A value's count is judged under that type, and an
-  /// argument left out holds where that type is nullable. A count that meets itself is judged as
-  /// an exact one is, by what it reached: the cycle is reported where the count meets itself, and
-  /// no value that does not fit is passed for it. A step that cannot be paid, a count past the budget and a type
-  /// that cannot be built stop the check.
+  /// argument left out holds where that type is nullable. A count that meets itself is judged as an
+  /// exact one is, by what it reached: the cycle is reported where the count meets itself, and no
+  /// value that does not fit is passed for it. A step that cannot be paid, a count past the budget
+  /// and a type that cannot be built stop the check.
   fn check(&mut self, def: DefId, ty: TyId, start: usize, end: usize) -> Checked {
     for row in start..end {
       let Some(recorded) = self.recorded.get(row).copied() else {
@@ -2714,34 +2739,32 @@ impl<'p> Coercion<'_, 'p, '_> {
       if !self.charge(1) {
         return Checked::Stopped(CoerceStop::ValueSteps);
       }
-      let under = match self.rebuilt(recorded.ty, ty, def) {
-        Ok(Some(under)) => under,
-        Ok(None) => continue,
-        Err(stop) => return Checked::Stopped(CoerceStop::from_stop(stop)),
-      };
-      let tree = match recorded.owed {
-        Owed::Value(OwedValue { tree, .. }) => tree,
+      let reading = match recorded.owed {
+        Owed::Value(OwedValue { reading, .. }) => match self.read_under(reading, ty, def) {
+          Ok(Some(under)) => under,
+          Ok(None) => continue,
+          Err(stop) => return Checked::Stopped(CoerceStop::from_stop(stop)),
+        },
         // Required where the arguments make its type non-null.
-        Owed::Omitted(_) => {
-          if self.builder.ty_non_null(under) {
-            return Checked::Unfit(UnfitRow {
-              row: dense(row),
-              ty: under,
-            });
+        Owed::Omitted(OmittedArgument { ty: written, .. }) => {
+          match self.rebuilt(written, ty, def) {
+            Ok(Some(under)) if self.builder.ty_non_null(under) => {
+              return Checked::Unfit(UnfitRow {
+                row: dense(row),
+                reading: None,
+              });
+            }
+            Ok(_) => continue,
+            Err(stop) => return Checked::Stopped(CoerceStop::from_stop(stop)),
           }
-          continue;
         }
       };
-      let key = CountKey {
-        tree,
-        ty: Some(under),
-      };
-      match self.count(FrameKey::Default(key), true) {
+      match self.count(FrameKey::Default(reading), true) {
         Count::Rows(_) | Count::Poisoned | Count::Counting => {
-          if self.unfit.contains(&key) {
+          if self.unfit.contains(&reading) {
             return Checked::Unfit(UnfitRow {
               row: dense(row),
-              ty: under,
+              reading: Some(reading),
             });
           }
         }
@@ -2776,27 +2799,31 @@ impl<'p> Coercion<'_, 'p, '_> {
     };
     let used = self.used(def);
     match recorded.owed {
-      Owed::Value(OwedValue { tree, site }) => self.report_value(at, &used, tree, unfit.ty, site),
+      Owed::Value(OwedValue { site, .. }) => {
+        if let Some(reading) = unfit.reading {
+          self.report_value(at, &used, reading, site);
+        }
+      }
       Owed::Omitted(OmittedArgument {
         application,
         argument,
+        ..
       }) => self.report_omitted(at, &used, application, argument),
     }
   }
 
-  /// Reports, at `at`, a use `used` says begins the report with, that the value of the tree
-  /// `tree`, written at `site`, does not fit `ty`, the type the use's type arguments give it: with
-  /// the site's code, labelled at the value; or `missing-default`, when a literal of it leaves out a
-  /// field that has no default there.
-  fn report_value(&mut self, at: Location, used: &str, tree: u32, ty: TyId, site: Site) {
-    let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
+  /// Reports, at `at`, a use `used` says begins the report with, that the value `reading`, written
+  /// at `site`, does not fit the type the use's type arguments give it: with the site's code,
+  /// labelled at the value; or `missing-default`, when a literal of it leaves out a field that has
+  /// no default there.
+  fn report_value(&mut self, at: Location, used: &str, reading: Reading, site: Site) {
+    let Some(RawTree { root, source, .. }) = self.raw_tree(reading.read()) else {
       return;
     };
     let Some(node) = self.raw.nodes.get(root as usize).copied() else {
       return;
     };
-    let key = CountKey { tree, ty: Some(ty) };
-    if self.report_counted_missing(at, &format!("{used} with type arguments"), key, None) {
+    if self.report_counted_missing(at, &format!("{used} with type arguments"), reading, None) {
       return;
     }
     let message = format!(
@@ -2809,7 +2836,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       .message(message)
       .primary_label(label)
       .label(Location::new(source, node.span), "this value");
-    if let Some(help) = self.suffixed_mismatch_help(key) {
+    if let Some(help) = self.suffixed_mismatch_help(reading) {
       report = report.help(help);
     }
     self.reporter.report(report.build());
@@ -2950,7 +2977,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.metered = at.source() >= self.supplied;
     // Its directive's instantiation, when it has one: its arguments are read under it.
     let env = match (directive, self.builder.application_ty(application)) {
-      (Some(def), Some(ty)) if self.is_named(ty, def) => Some((ty, def)),
+      (Some(def), Some(ty)) if self.is_named(ty, def) => Some(ObjEnv { ty, def }),
       _ => None,
     };
     let applying = Applying {
@@ -3089,7 +3116,9 @@ impl<'p> Coercion<'_, 'p, '_> {
     // A default its declaration refuses, such a `null`, is that declaration's to report: its copy
     // is judged and charged as any other, and reports nothing.
     let owned = self.owned(left.argument, tree);
-    let (rows, fits) = match self.ask(tree, ty, expected.rebuilt) {
+    // Its heads name its directive's type parameters, whatever definition the application is on.
+    let reading = self.reading(tree, ty, env.map(|env: ObjEnv| env.ty));
+    let (rows, fits) = match self.ask(reading, Self::is_judged(reading, expected.rebuilt)) {
       Asked::Copy(CopiedRows { rows, fits }) => (Some(rows), fits),
       // Absent, its copy holding a copy of itself: what its count reached is judged all the same.
       Asked::Absent(AbsentRows { fits }) => (None, fits),
@@ -3115,20 +3144,20 @@ impl<'p> Coercion<'_, 'p, '_> {
     // copy that is a whole `null` no instantiation takes is recorded for none either: it is the
     // application's to report, once, or its declaration's.
     if env.is_some() && !self.whole_null(tree, ty) {
-      self.record(tree, ty, Site::Default);
+      self.record(reading, Site::Default);
     }
     if !fits && !*reported && !owned {
       *reported = true;
-      self.unfit_default(at, left.argument, tree, ty);
+      self.unfit_default(at, left.argument, reading);
       // The report owns each count beneath the default's that does not fit, whether or not a copy
       // is made (W:979); the default's own count is this application's omission alone.
-      self.claim_beneath(CountKey { tree, ty });
+      self.claim_beneath(reading);
     }
     let Some(rows) = rows else {
       return true;
     };
     let before = self.builder.value_count();
-    if let Some(value) = self.value(tree, ty, Mode::Copied) {
+    if let Some(value) = self.value(reading, Mode::Copied) {
       debug_assert_eq!(
         self.builder.value_count().saturating_sub(before),
         rows,
@@ -3278,36 +3307,32 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.inputs.get(at).copied()
   }
 
-  /// What asking for the default whose tree is `tree`, of the type `ty`, where it is left out does:
-  /// its count is asked for, and charged as the meter says. A count made already is read first, a
-  /// step, as a count's own reads are, paid before the count is used and apart from the rows a copy
-  /// then pays; one that cannot be paid starves the asker. Exact, its rows are charged, all or
-  /// none, as steps and as values of `Limits::max_values` alike, the steps asked first, and a copy
-  /// is made: steps that cannot be paid starve the asker, and values that cannot leave it full.
-  /// Past the budget, the asker is starved; a default that needs itself costs one step and is
-  /// absent, and makes no value. Steps its count's reads paid stay spent whatever the copy.
-  /// `judged` when `ty` is not the type the default is written against: the count then judges
-  /// whether the copy fits it, and whether what an absent one's count reached fits it. A default
-  /// lowering refused is one row, which fits whatever the type: no count of it is read or made, and
-  /// its copy's row is charged as every copy's rows are. Nothing copies a default that leans on
-  /// types' defaults, an output field's.
-  fn ask(&mut self, tree: u32, ty: Option<TyId>, judged: bool) -> Asked {
+  /// What asking for the default `reading`, where it is left out, does: its count is asked for, and
+  /// charged as the meter says. A count made already is read first, a step, as a count's own reads
+  /// are, paid before the count is used and apart from the rows a copy then pays; one that cannot
+  /// be paid starves the asker. Exact, its rows are charged, all or none, as steps and as values of
+  /// `Limits::max_values` alike, the steps asked first, and a copy is made: steps that cannot be
+  /// paid starve the asker, and values that cannot leave it full. Past the budget, the asker is
+  /// starved; a default that needs itself costs one step and is absent, and makes no value. Steps
+  /// its count's reads paid stay spent whatever the copy. `judged` when it is read otherwise than
+  /// where it is written: the count then judges whether the copy fits it, and whether what an
+  /// absent one's count reached fits it. A default lowering refused is one row, which fits whatever
+  /// the type: no count of it is read or made, and its copy's row is charged as every copy's rows
+  /// are. Nothing copies a default that leans on types' defaults, an output field's.
+  fn ask(&mut self, reading: Reading, judged: bool) -> Asked {
     debug_assert!(
       self
-        .raw
-        .trees
-        .get(tree as usize)
-        .is_none_or(|tree: &RawTree| !tree.leans),
+        .raw_tree(reading.read())
+        .is_none_or(|tree: RawTree| !tree.leans),
       "an output field's default is copied nowhere"
     );
-    let counted = if self.refused_tree(tree) {
+    let counted = if self.refused_tree(reading.tree()) {
       Count::Rows(1)
     } else {
-      let key = CountKey { tree, ty };
-      if self.counts.contains_key(&key) && !self.charge(1) {
+      if self.counts.contains_key(&reading) && !self.charge(1) {
         return Asked::Starved;
       }
-      self.count(FrameKey::Default(key), judged)
+      self.count(FrameKey::Default(reading), judged)
     };
     match counted {
       Count::Rows(rows) => {
@@ -3320,7 +3345,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         self.paid = self.paid.saturating_add(u64::from(rows));
         Asked::Copy(CopiedRows {
           rows,
-          fits: !self.unfit.contains(&CountKey { tree, ty }),
+          fits: !self.unfit.contains(&reading),
         })
       }
       Count::Past => Asked::Starved,
@@ -3332,7 +3357,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           return Asked::Starved;
         }
         Asked::Absent(AbsentRows {
-          fits: !self.unfit.contains(&CountKey { tree, ty }),
+          fits: !self.unfit.contains(&reading),
         })
       }
     }
@@ -3466,10 +3491,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// Counts `fill`, a read of a default an object literal leaves out: takes the count kept for it,
   /// or puts the read back and opens the default's frame.
   fn count_fill(&mut self, fill: FillCount) -> Result<(), Count> {
-    let key = CountKey {
-      tree: fill.tree,
-      ty: fill.ty,
-    };
+    let key = fill.reading;
     if self.evaluating() {
       if self.cut_by_constant(fill, key) {
         return Ok(());
@@ -3528,10 +3550,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// for it, and its value where one is made. A default that would need a copy of itself leaves its
   /// field absent.
   fn take(&mut self, fill: FillCount, count: Count) -> Result<(), Count> {
-    let key = CountKey {
-      tree: fill.tree,
-      ty: fill.ty,
-    };
+    let key = fill.reading;
     match count {
       Count::Rows(rows) => {
         self.take_fit(fill, key);
@@ -3560,7 +3579,7 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// A copy that holds one that does not fit does not fit, but for one whose declaration refuses
   /// it, which owns that: what `fill` reads by `key` says so to the default counted on top.
-  fn take_fit(&mut self, fill: FillCount, key: CountKey) {
+  fn take_fit(&mut self, fill: FillCount, key: Reading) {
     if !fill.owned && self.unfit.contains(&key) {
       self.misfit_by(key);
     }
@@ -3575,7 +3594,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let opened = self.open_order(key, read);
     let base = self.counting.len();
     let held = dense(self.held.len());
-    let (out, tree, ty) = match key {
+    let (out, reading) = match key {
       FrameKey::Default(key) => {
         self.counts.insert(key, Count::Counting);
         // Each default a constant's own literal leaves out is a count of its own, and reports the
@@ -3584,17 +3603,16 @@ impl<'p> Coercion<'_, 'p, '_> {
           self.met = false;
         }
         let out = self.evaluating().then(|| self.reserve());
-        (out, Some(key.tree), key.ty)
+        (out, Some(key))
       }
       FrameKey::Constant(entry) => {
         let out = self.reserve();
-        let (tree, ty) = self.open_constant(entry, opened, out);
-        (Some(out), tree, ty)
+        (Some(out), self.open_constant(entry, opened, out))
       }
       FrameKey::Value(read) => {
         let out = self.reserve();
         self.open_read(read, out);
-        (Some(out), None, None)
+        (Some(out), None)
       }
     };
     self.frames.push(Frame {
@@ -3621,13 +3639,12 @@ impl<'p> Coercion<'_, 'p, '_> {
         paid: false,
         leans: true,
       }));
-    } else if let Some(root) = tree
-      .and_then(|tree: u32| self.raw.trees.get(tree as usize))
-      .map(|tree: &RawTree| tree.root)
+    } else if let Some(reading) = reading
+      && let Some(RawTree { root, .. }) = self.raw_tree(reading.read())
     {
       self.counting.push(Counted::Node(NodeCount {
         out,
-        ..NodeCount::of(root, ty)
+        ..NodeCount::of(root, reading.ty())
       }));
     }
   }
@@ -3679,7 +3696,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// The copy of the default counted on top does not fit because the one `child` counts does not,
   /// when it is judged: as [`misfit`](Self::misfit), and `child` kept beneath it, so that a report
   /// that owns the top one owns `child` too. Each read is kept once: a count is made once.
-  fn misfit_by(&mut self, child: CountKey) {
+  fn misfit_by(&mut self, child: Reading) {
     let child_mismatch = self.mismatches.get(&child).copied();
     let Some(frame) = self.frames.last_mut() else {
       return;
@@ -3707,7 +3724,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// default's own, `key`, that does not fit, as [`claim`](Self::claim) does, but not `key`: a row
   /// that holds that default under a definition is another application's omission, a mistake of its
   /// own, which this report does not own.
-  fn claim_beneath(&mut self, key: CountKey) {
+  fn claim_beneath(&mut self, key: Reading) {
     // Claimed beneath already, by this report's default or by a claim of the default itself.
     if self.owned_counts.contains(&key) || !self.claimed.insert(key) {
       return;
@@ -3717,7 +3734,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       let Some(&child) = self
         .beneath
         .get(&key)
-        .and_then(|below: &Vec<CountKey>| below.get(index))
+        .and_then(|below: &Vec<Reading>| below.get(index))
       else {
         break;
       };
@@ -3729,8 +3746,8 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// as [`misfit_by`](Self::misfit_by) kept them: each mistake has one owner (W:979), and the check
   /// of a derived instantiation passes over a row whose count is claimed. A count claimed already
   /// is not walked again, so all the claims together walk each kept read once.
-  fn claim(&mut self, key: CountKey) {
-    let mut stack: Vec<CountKey> = vec![key];
+  fn claim(&mut self, key: Reading) {
+    let mut stack: Vec<Reading> = vec![key];
     while let Some(key) = stack.pop() {
       if !self.owned_counts.insert(key) {
         continue;
@@ -3766,7 +3783,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// them, once for each field, as needing a copy of itself under the type arguments a use gives it
   /// when one of those frames is judged. It reads the frames above the one met, each opened by a
   /// read the count paid for, and charges nothing.
-  fn cycle(&mut self, key: CountKey) {
+  fn cycle(&mut self, key: Reading) {
     let Some(start) = self
       .frames
       .iter()
@@ -3778,10 +3795,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     let mut judged = false;
     for frame in self.frames.get(start..).unwrap_or(&[]) {
       judged |= frame.judged;
-      let FrameKey::Default(CountKey { tree, .. }) = frame.key else {
+      let FrameKey::Default(reading) = frame.key else {
         continue;
       };
-      if let Some(&(field, def)) = self.cycled.get(&tree)
+      if let Some(&(field, def)) = self.cycled.get(&reading.tree())
         && least.is_none_or(|(first, _): (MemberId, DefId)| field < first)
       {
         least = Some((field, def));
@@ -3851,14 +3868,13 @@ impl<'p> Coercion<'_, 'p, '_> {
       .is_some_and(|frame: &Frame| matches!(frame.key, FrameKey::Constant(_)))
   }
 
-  /// The tree of the default, or the constant, counted on top.
-  fn counted_tree(&self) -> Option<RawTree> {
-    let tree = match self.frames.last()?.key {
-      FrameKey::Default(CountKey { tree, .. }) => tree,
-      FrameKey::Constant(entry) => self.constant_entry(entry)?.tree,
-      FrameKey::Value(_) => return None,
-    };
-    self.raw.trees.get(tree as usize).copied()
+  /// The tree of the default, or the constant, counted on top, and what its heads are read under.
+  fn counted_read(&self) -> Option<TreeRead> {
+    match self.frames.last()?.key {
+      FrameKey::Default(reading) => Some(reading.read()),
+      FrameKey::Constant(entry) => Some(self.constant_entry(entry)?.reading.read()),
+      FrameKey::Value(_) => None,
+    }
   }
 
   /// Adds `rows` to the default being counted on top: a sum past `u32::MAX`, or, when what is read
@@ -3898,7 +3914,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return Ok(());
     };
-    let Some(tree) = self.counted_tree() else {
+    let Some(read) = self.counted_read() else {
+      return Ok(());
+    };
+    let Some(tree) = self.raw_tree(read) else {
       return Ok(());
     };
     // Under a type its default is not written against, a node is a step, paid before it is
@@ -3912,7 +3931,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let here = Location::new(tree.source, raw.span);
     let at = At {
       node,
-      tree,
+      read,
       ty,
       forbid,
     };
@@ -3930,7 +3949,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       return self.count_constant_use(count, constant, here);
     }
     // The constants under a node the evaluator reads in one go are read before it, once.
-    if evaluating && names == Names::Unread && self.reads_names(node, class) {
+    if evaluating && names == Names::Unread && self.reads_names(node, class, read) {
       if self.pays() && !self.charge(raw.after.saturating_sub(node).saturating_sub(1)) {
         return Err(Count::Past);
       }
@@ -4027,8 +4046,8 @@ impl<'p> Coercion<'_, 'p, '_> {
     Ok(())
   }
 
-  /// Counts what the node of `count`, an object literal of `tree` against `def`, an input object, or
-  /// an object type where `tree` leans on types' defaults, holds, its fields' rows of the trees
+  /// Counts what the node of `count`, an object literal of `tree` against `def`, an input object,
+  /// or an object type where `tree` leans on types' defaults, holds, its fields' rows of the trees
   /// starting at `first`: the fields it sets, and a read of each default it leaves out, but where
   /// `tree` leans, which copies none.
   fn count_object(
@@ -4056,7 +4075,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       return Err(Count::Past);
     }
     // Each field's type is read under the object's type arguments, as the copy reads it.
-    let env = ty.map(|ty: TyId| (ty, def));
+    let env = ty.map(|ty: TyId| ObjEnv { ty, def });
     let one_of = self.one_of.binary_search(&def).is_ok();
     // Nothing is filled there, as where the literal is written.
     let leans = tree.leans && !one_of;
@@ -4147,10 +4166,11 @@ impl<'p> Coercion<'_, 'p, '_> {
           } else {
             let expected = self.under(field, env).map_err(unbuilt_count)?;
             let place = out.map(|_: u32| self.push_field(absent));
+            // Its heads name the type parameters of the definition it is a field of.
+            let reading = self.reading(tree, expected.ty, ty);
             self.counting.push(Counted::Fill(FillCount {
-              tree,
-              ty: expected.ty,
-              judged: expected.rebuilt,
+              reading,
+              judged: Self::is_judged(reading, expected.rebuilt),
               owned: self.owned(field, tree),
               out: place,
               literal: node,
@@ -4184,7 +4204,8 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// it and writing no row: one it refuses does not fit, but for a node lowering reported, as
   /// [`reported_by_lowering`](Self::reported_by_lowering) says. A conversion the budget cannot pay
   /// for is past it. Its identity, an element's or a key's, goes in its slot, and its value, `here`
-  /// being where it is written, in its `out`. What was read under a constant still open is not kept.
+  /// being where it is written, in its `out`. What was read under a constant still open is not
+  /// kept.
   fn judge_leaf(&mut self, count: NodeCount, base: Base, here: Location) -> Result<(), Count> {
     let NodeCount {
       node,
@@ -4193,8 +4214,15 @@ impl<'p> Coercion<'_, 'p, '_> {
       names,
       ..
     } = count;
-    let Some(tree) = self.counted_tree() else {
+    let Some(read) = self.counted_read() else {
       return Ok(());
+    };
+    let Some(tree) = self.raw_tree(read) else {
+      return Ok(());
+    };
+    let kept = NodeRead {
+      node,
+      env: self.env_at(node, read),
     };
     // A `bytes` list is a leaf that holds nodes: in a count that is the first to read it, each is a
     // step, as every other node is.
@@ -4203,7 +4231,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       && matches!(base, Base::Bytes)
       && let Some(raw) = self.raw.nodes.get(node as usize).copied()
       && matches!(raw.kind, RawKind::List)
-      && !self.byte_strings.contains_key(&node)
+      && !self.byte_strings.contains_key(&kept)
       && !self.charge(raw.after.saturating_sub(node).saturating_sub(1))
     {
       return Err(Count::Past);
@@ -4214,9 +4242,9 @@ impl<'p> Coercion<'_, 'p, '_> {
       Keep::Nothing
     };
     let open = names == Names::Open;
-    let read = self.leaf(node, tree, base, keep);
+    let read = self.leaf(node, read, base, keep);
     if open {
-      self.byte_strings.remove(&node);
+      self.byte_strings.remove(&kept);
     }
     self.hold(
       count.slot,
@@ -4296,7 +4324,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     &mut self,
     def: DefId,
     fields: Fields,
-    env: Option<(TyId, DefId)>,
+    env: Option<ObjEnv>,
   ) -> Result<bool, Count> {
     if fields.written > fields.len {
       return Ok(false);
@@ -4341,7 +4369,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   fn next_left_out(
     &mut self,
     walk: &mut LeftOut,
-    env: Option<(TyId, DefId)>,
+    env: Option<ObjEnv>,
   ) -> Result<Option<MemberId>, Stop> {
     while walk.row < walk.end {
       self.types.tick();
@@ -4562,13 +4590,13 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// Pushes each child of the node of `count`, a list, a set or a map as `held` says, whose node is
-  /// `raw`, to be counted: those at even places against `types.key`, and those at odd places against
-  /// `types.value`, a last key with no value dropped; for a list or a set, both are the element's.
-  /// In a judged count each child of a set or a map has a slot for its identity, under the entry
-  /// that searches them; unless a search of the node against that type was made already, whose
-  /// verdict is read instead. Where each node is a step, each child's is charged before it is looked
-  /// at, and it is pushed paid: a budget that cannot pay is past it, and nothing more is pushed.
-  /// Where a value is made of the node, one is reserved for each child, all together.
+  /// `raw`, to be counted: those at even places against `types.key`, and those at odd places
+  /// against `types.value`, a last key with no value dropped; for a list or a set, both are the
+  /// element's. In a judged count each child of a set or a map has a slot for its identity, under
+  /// the entry that searches them; unless a search of the node against that type was made already,
+  /// whose verdict is read instead. Where each node is a step, each child's is charged before it is
+  /// looked at, and it is pushed paid: a budget that cannot pay is past it, and nothing more is
+  /// pushed. Where a value is made of the node, one is reserved for each child, all together.
   fn count_items(
     &mut self,
     count: NodeCount,
@@ -4582,9 +4610,13 @@ impl<'p> Coercion<'_, 'p, '_> {
     let first = self.value_count();
     let mut slots = false;
     if self.judged() && !matches!(held, Held::List) {
+      let Some(read) = self.counted_read() else {
+        return Ok(());
+      };
       let key = SearchKey {
         node,
         ty: types.key,
+        env: self.env_at(node, read),
       };
       match self.searched.get(&key).copied() {
         Some(true) => {}
@@ -5003,10 +5035,10 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// Reports, at the object literal `at` that leaves `field` out, whose type a rebuild under type
-  /// arguments made, that the copy of its default, whose tree is `tree`, does not fit the type
-  /// those arguments give it, labelled at the default: the one diagnostic of that copy.
-  fn unfit_field(&mut self, at: Location, field: MemberId, tree: u32, ty: Option<TyId>) {
-    let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
+  /// arguments made, that the copy of its default, `reading`, does not fit the type those arguments
+  /// give it, labelled at the default: the one diagnostic of that copy.
+  fn unfit_field(&mut self, at: Location, field: MemberId, reading: Reading) {
+    let Some(RawTree { root, source, .. }) = self.raw_tree(reading.read()) else {
       return;
     };
     let Some(node) = self.raw.nodes.get(root as usize).copied() else {
@@ -5027,17 +5059,17 @@ impl<'p> Coercion<'_, 'p, '_> {
       .message(message)
       .primary_label(label)
       .label(Location::new(source, node.span), "this default");
-    if let Some(help) = self.suffixed_mismatch_help(CountKey { tree, ty }) {
+    if let Some(help) = self.suffixed_mismatch_help(reading) {
       report = report.help(help);
     }
     self.reporter.report(report.build());
   }
 
   /// Reports, at the path `at` of an application that leaves `argument` out, that the copy of its
-  /// default, whose tree is `tree`, does not fit `ty`, the type the application's type arguments
-  /// give it, labelled at the default: the one diagnostic of that copy.
-  fn unfit_default(&mut self, at: Location, argument: MemberId, tree: u32, ty: Option<TyId>) {
-    let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
+  /// default, `reading`, does not fit the type the application's type arguments give it, labelled
+  /// at the default: the one diagnostic of that copy.
+  fn unfit_default(&mut self, at: Location, argument: MemberId, reading: Reading) {
+    let Some(RawTree { root, source, .. }) = self.raw_tree(reading.read()) else {
       return;
     };
     let Some(node) = self.raw.nodes.get(root as usize).copied() else {
@@ -5058,7 +5090,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       .message(message)
       .primary_label(label)
       .label(Location::new(source, node.span), "this default");
-    if let Some(help) = self.suffixed_mismatch_help(CountKey { tree, ty }) {
+    if let Some(help) = self.suffixed_mismatch_help(reading) {
       report = report.help(help);
     }
     self.reporter.report(report.build());
@@ -5079,7 +5111,8 @@ impl<'p> Coercion<'_, 'p, '_> {
     let application = applying.application;
     if self.refused_tree(argument.tree) {
       let written = self.member_type(argument.argument);
-      if let Some(value) = self.value(argument.tree, written, Mode::Written(Site::Argument)) {
+      let reading = self.written_reading(argument.tree, written);
+      if let Some(value) = self.value(reading, Mode::Written(Site::Argument)) {
         self.builder.push_application_argument(
           application,
           argument.argument,
@@ -5105,21 +5138,19 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
     };
     let (ty, non_null) = (expected.ty, expected.non_null);
+    // Its heads name the type parameters of the definition the application is on, where it is
+    // written, and never its directive's.
+    let reading = self.written_reading(argument.tree, ty);
     let required = (non_null || self.forced(ty).is_some())
       && !self.raw.defaults.contains_key(&argument.argument);
-    let null = self
-      .raw
-      .trees
-      .get(argument.tree as usize)
-      .copied()
-      .is_some_and(|tree: RawTree| {
-        self.reads_as_null(At {
-          node: tree.root,
-          tree,
-          ty,
-          forbid: Forbid::Nothing,
-        })
-      });
+    let null = self.raw_tree(reading.read()).is_some_and(|tree: RawTree| {
+      self.reads_as_null(At {
+        node: tree.root,
+        read: reading.read(),
+        ty,
+        forbid: Forbid::Nothing,
+      })
+    });
     let value = if required && null {
       // Required under the application's own arguments, open or not, is required under every
       // instantiation of them, and so is a collection's key or element, which every
@@ -5130,10 +5161,13 @@ impl<'p> Coercion<'_, 'p, '_> {
       // Any other whole `null` no instantiation takes is refused as it is made, as `null` for a
       // non-null type is, once, and recorded nowhere: a default stands in for the argument only
       // where it is left out.
-      if applying.env.is_some() && !self.whole_null(argument.tree, ty) {
-        self.record(argument.tree, ty, Site::Argument);
+      // With no complete type arguments, a type that is open names the directive's own parameters,
+      // which no instantiation of the walk's definition fills; a closed one names none.
+      let judged = applying.env.is_some() || ty.is_some_and(|ty: TyId| self.builder.ty_closed(ty));
+      if judged && !self.whole_null(argument.tree, ty) {
+        self.record(reading, Site::Argument);
       }
-      self.value(argument.tree, ty, Mode::Written(Site::Argument))
+      self.value(reading, Mode::Written(Site::Argument))
     };
     if let Some(value) = value {
       self.builder.push_application_argument(
@@ -5217,10 +5251,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     Some(id)
   }
 
-  /// Makes the rows of the tree `tree` against `ty`, as `mode` says: the value, then what it holds,
-  /// in pre-order. Answers the value's id, `None` for a tree lowering did not make.
-  fn value(&mut self, tree: u32, ty: Option<TyId>, mode: Mode) -> Option<ValueId> {
-    let tree = self.raw.trees.get(tree as usize).copied()?;
+  /// Makes the rows of `reading`, as `mode` says: the value, then what it holds, in pre-order.
+  /// Answers the value's id, `None` for a tree lowering did not make.
+  fn value(&mut self, reading: Reading, mode: Mode) -> Option<ValueId> {
+    let tree = self.raw_tree(reading.read())?;
     // A copy is its asker's to pay for, whoever wrote the default.
     if mode.written() {
       self.metered = tree.source >= self.supplied;
@@ -5228,8 +5262,8 @@ impl<'p> Coercion<'_, 'p, '_> {
     let base = self.items.len();
     self.stack.push(Task::Make(Making {
       node: tree.root,
-      ty,
-      tree,
+      ty: reading.ty(),
+      read: reading.read(),
       mode,
       forbid: Forbid::Nothing,
     }));
@@ -5263,16 +5297,19 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Making {
       node,
       ty,
-      tree,
+      read,
       mode,
       forbid,
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return;
     };
+    let Some(tree) = self.raw_tree(read) else {
+      return;
+    };
     let class = self.classify(At {
       node,
-      tree,
+      read,
       ty,
       forbid,
     });
@@ -5354,7 +5391,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       Class::Expr(base) => self.make_expr(id, making, base),
       Class::Leaf(base) => {
         self.path(id, raw.kind);
-        match self.leaf(node, tree, base, Keep::Rows) {
+        match self.leaf(node, read, base, Keep::Rows) {
           Ok(Read { scalar, ident }) => {
             if let Some(scalar) = scalar {
               self.give(id, scalar);
@@ -5385,14 +5422,18 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Some(raw) = self.raw.nodes.get(making.node as usize).copied() else {
       return;
     };
+    let Some(tree) = self.raw_tree(making.read) else {
+      return;
+    };
     let from = self.items.len();
     let check = match held {
       Held::Set | Held::Map if making.mode.written() => Some(Searched {
-        tree: making.tree,
-        at: Location::new(making.tree.source, raw.span),
+        tree,
+        at: Location::new(tree.source, raw.span),
         key: SearchKey {
           node: making.node,
           ty: types.key,
+          env: self.env_at(making.node, making.read),
         },
       }),
       Held::List | Held::Set | Held::Map => None,
@@ -5725,25 +5766,28 @@ impl<'p> Coercion<'_, 'p, '_> {
     );
   }
 
-  /// Makes `id`, the row of `making`'s node, an object literal against `def`, an input object, or an
-  /// object type where the tree leans on types' defaults, whose fields' rows of the trees start at
-  /// `first`, and pushes its entries in `def`'s order, then the task that closes it: each field it
-  /// sets, and each default it leaves out, a copy. Where the tree leans on types' defaults nothing
-  /// is copied, and no field is required, but for a OneOf input object's. Where it is written, its
-  /// unknown fields are reported, a OneOf input object's count of fields, and the required fields
-  /// it leaves out, before any default is filled; a default is asked for as [`ask`](Self::ask)
-  /// says, one left absent judged as a copy is, and once the budget, or `Limits::max_values` for a
-  /// copy's values, cannot pay, the literal is reported once and its written fields alone are read
-  /// on. A default lowering refused is read under no type arguments: its copy is one row of the
-  /// type its field is written with, which fits, and no type is rebuilt for it. In a copy each
-  /// default it leaves out is copied with nothing asked and no count read: the count the copy was
-  /// charged for read each of their counts and found it exact, so their rows are among those it
-  /// paid for.
+  /// Makes `id`, the row of `making`'s node, an object literal against `def`, an input object, or
+  /// an object type where the tree leans on types' defaults, whose fields' rows of the trees start
+  /// at `first`, and pushes its entries in `def`'s order, then the task that closes it: each field
+  /// it sets, and each default it leaves out, a copy. Where the tree leans on types' defaults
+  /// nothing is copied, and no field is required, but for a OneOf input object's. Where it is
+  /// written, its unknown fields are reported, a OneOf input object's count of fields, and the
+  /// required fields it leaves out, before any default is filled; a default is asked for as
+  /// [`ask`](Self::ask) says, one left absent judged as a copy is, and once the budget, or
+  /// `Limits::max_values` for a copy's values, cannot pay, the literal is reported once and its
+  /// written fields alone are read on. A default lowering refused is read under no type arguments:
+  /// its copy is one row of the type its field is written with, which fits, and no type is rebuilt
+  /// for it. In a copy each default it leaves out is copied with nothing asked and no count read:
+  /// the count the copy was charged for read each of their counts and found it exact, so their rows
+  /// are among those it paid for.
   fn object(&mut self, id: ValueId, making: Making, def: DefId, first: u32) {
     let Making {
-      node, tree, mode, ..
+      node, read, mode, ..
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
+      return;
+    };
+    let Some(tree) = self.raw_tree(read) else {
       return;
     };
     let source = tree.source;
@@ -5762,7 +5806,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       merge.default = merge.default_end;
     }
     // Each field's type is read under the object's type arguments.
-    let env = making.ty.map(|ty: TyId| (ty, def));
+    let env = making.ty.map(|ty: TyId| ObjEnv { ty, def });
     if mode.written() {
       self.unknown_fields(node, def, first, source);
       if one_of && fields.written != 1 {
@@ -5805,7 +5849,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     while let Some(next) = self.next(&mut merge) {
       let (field, default) = match next {
         Next::Set(set) => {
-          let task = self.entry_task(making, def, set, alone, env);
+          let task = self.entry_task(making, tree, set, alone, env);
           self.stack.push(task);
           continue;
         }
@@ -5813,9 +5857,6 @@ impl<'p> Coercion<'_, 'p, '_> {
           field,
           tree: default,
         }) => (field, default),
-      };
-      let Some(default_tree) = self.raw.trees.get(default as usize).copied() else {
-        continue;
       };
       // A default lowering refused is read under no type arguments, as a written argument lowering
       // refused is: one row of the type its field is written with, which fits, no type rebuilt for
@@ -5835,12 +5876,17 @@ impl<'p> Coercion<'_, 'p, '_> {
           }
         }
       };
-      let ty = expected.ty;
+      // Its heads name the type parameters of the definition it is a field of, and never those of
+      // the definition the literal is written in.
+      let reading = self.reading(default, expected.ty, making.ty);
+      let Some(default_tree) = self.raw_tree(reading.read()) else {
+        continue;
+      };
       // In a copy nothing is asked and no count is read: the count the copy was charged for read
       // this default's count, through this same reading of the literal, and it was exact, or no
       // copy would be made. So its rows are among those already paid for.
       if mode.written() {
-        let (fits, made) = match self.ask(default, ty, expected.rebuilt) {
+        let (fits, made) = match self.ask(reading, Self::is_judged(reading, expected.rebuilt)) {
           Asked::Copy(CopiedRows { fits, .. }) => (fits, true),
           // Absent, its copy holding a copy of itself: what its count reached is judged all the
           // same.
@@ -5876,10 +5922,10 @@ impl<'p> Coercion<'_, 'p, '_> {
             && *written.get_or_insert_with(|| self.checked_where_written(making.ty, def));
           if !left {
             met = true;
-            self.unfit_field(at, field, default, ty);
+            self.unfit_field(at, field, reading);
             // The literal owns the default's count, and each one beneath it that does not fit
             // (W:979).
-            self.claim(CountKey { tree: default, ty });
+            self.claim(reading);
           }
         }
         if !made {
@@ -5893,8 +5939,8 @@ impl<'p> Coercion<'_, 'p, '_> {
       });
       self.stack.push(Task::Make(Making {
         node: default_tree.root,
-        ty,
-        tree: default_tree,
+        ty: reading.ty(),
+        read: reading.read(),
         mode: Mode::Copied,
         forbid: Forbid::Nothing,
       }));
@@ -5904,20 +5950,20 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// The task that makes the value of `set`, a field an object literal of the input object `def`,
-  /// made as `making` says, sets, and its entry, now open: the field's value against its type under
+  /// The task that makes the value of `set`, a field an object literal of `tree`, made as `making`
+  /// says, sets, and its entry, now open: the field's value against its type under
   /// `env`, which may be no `null` when the field is required there, or when it is the one field,
   /// `alone`, of a OneOf input object's literal. A type that cannot be built under `env` makes the
   /// value one unresolved row, typed with the type the field is written with.
   fn entry_task(
     &mut self,
     making: Making,
-    def: DefId,
+    tree: RawTree,
     set: SetField,
     alone: bool,
-    env: Option<(TyId, DefId)>,
+    env: Option<ObjEnv>,
   ) -> Task {
-    let name = Location::new(making.tree.source, set.name);
+    let name = Location::new(tree.source, set.name);
     self.entries.push(ObjectEntry {
       field: set.field,
       name: Some(name),
@@ -5938,7 +5984,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       forbid: Forbid::Field(GivenField {
         def,
         field: set.field,
-        non_null: expected.non_null && !making.tree.leans,
+        non_null: expected.non_null && !tree.leans,
         alone,
       }),
       ..making.child(set.node, expected.ty)
@@ -6102,7 +6148,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     def: DefId,
     fields: Fields,
     at: Location,
-    env: Option<(TyId, DefId)>,
+    env: Option<ObjEnv>,
   ) -> bool {
     let mut left = self.left_out_of(def, fields);
     loop {
@@ -6187,11 +6233,14 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Making {
       node,
       ty,
-      tree,
+      read,
       mode,
       ..
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
+      return;
+    };
+    let Some(tree) = self.raw_tree(read) else {
       return;
     };
     let id = self.push(Location::new(tree.source, raw.span), mode, node);
@@ -6338,14 +6387,15 @@ impl<'p> Coercion<'_, 'p, '_> {
       .map(|&(primitive, _): &(Primitive, DefId)| primitive)
   }
 
-  /// Reads `node`, a leaf of `tree`, as what `base` takes of it, and writes no row: its scalar,
-  /// with its records in the model when `keep` says a row is made of it, and its identity, when it
-  /// has one. Whoever asks reads the node through the same kept reads; what does not fit is told by
-  /// what tells it where the node is written.
-  fn leaf(&mut self, node: u32, tree: RawTree, base: Base, keep: Keep) -> Result<Read, Refused> {
+  /// Reads `node`, a leaf of the tree `read` reads, as what `base` takes of it, and writes no row:
+  /// its scalar, with its records in the model when `keep` says a row is made of it, and its
+  /// identity, when it has one. Whoever asks reads the node through the same kept reads; what does
+  /// not fit is told by what tells it where the node is written.
+  fn leaf(&mut self, node: u32, read: TreeRead, base: Base, keep: Keep) -> Result<Read, Refused> {
+    let refused = move |why: Why| Refused { node, why };
+    let tree = self.raw_tree(read).ok_or(refused(Why::Silent))?;
     let source = tree.source;
     let kind = self.kind(node);
-    let refused = move |why: Why| Refused { node, why };
     match (base, kind) {
       (Base::Kept, _) => {
         if self.raw.in_block(node) {
@@ -6425,7 +6475,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         self.float(node, tree, single, keep)
       }
       (Base::Bytes, RawKind::String | RawKind::Bytes | RawKind::List) => {
-        let (scalar, ident) = match self.read_bytes(node, tree)? {
+        let (scalar, ident) = match self.read_bytes(node, read)? {
           ByteIdent::Model(bytes) => (keep.scalar(Scalar::Bytes(bytes)), Ident::Bytes(bytes)),
           ByteIdent::Scratch(span) => (None, Ident::ScratchBytes(span)),
         };
@@ -6581,8 +6631,12 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// is on, for the copy that follows a count, and in the phase's own pool by a check, which comes
   /// after it and makes no row. A check pays again for a kept one the steps its elements spent, as
   /// [`read_expr`](Self::read_expr) says of an expression.
-  fn read_bytes(&mut self, node: u32, tree: RawTree) -> Result<ByteIdent, Refused> {
-    if let Some(&KeptBytes { steps, read }) = self.byte_strings.get(&node) {
+  fn read_bytes(&mut self, node: u32, read: TreeRead) -> Result<ByteIdent, Refused> {
+    let key = NodeRead {
+      node,
+      env: self.env_at(node, read),
+    };
+    if let Some(&KeptBytes { steps, read }) = self.byte_strings.get(&key) {
       let stopped = read.is_err_and(|refused: Refused| self.is_stopped(refused));
       if self.checking_instantiations && !stopped {
         self
@@ -6595,7 +6649,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       return read;
     }
     let before = self.expr_steps.left();
-    let read = match self.decode_bytes_into_scratch(node, tree) {
+    let bytes = match self.decode_bytes_into_scratch(node, read) {
       Ok(decoded) => {
         let bytes: &[u8] = match decoded {
           DecodedBytes::Scratch => self.scratch.as_bytes(),
@@ -6615,8 +6669,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       Err(refused) => Err(refused),
     };
     let steps = before.saturating_sub(self.expr_steps.left());
-    self.byte_strings.insert(node, KeptBytes { steps, read });
-    read
+    self
+      .byte_strings
+      .insert(key, KeptBytes { steps, read: bytes });
+    bytes
   }
 
   /// Decodes `node` (a string, a `b"…"` literal, or a list of bytes) into `self.scratch` or
@@ -6624,10 +6680,11 @@ impl<'p> Coercion<'_, 'p, '_> {
   fn decode_bytes_into_scratch(
     &mut self,
     node: u32,
-    tree: RawTree,
+    read: TreeRead,
   ) -> Result<DecodedBytes, Refused> {
-    let source = tree.source;
     let refused = move |why: Why| Refused { node, why };
+    let tree = self.raw_tree(read).ok_or(refused(Why::Silent))?;
+    let source = tree.source;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return Err(refused(Why::Kind));
     };
@@ -6697,7 +6754,7 @@ impl<'p> Coercion<'_, 'p, '_> {
             }
             RawKind::Unary(_) | RawKind::Binary(_) => {
               let byte = self
-                .eval_byte_list_expr(child, tree)
+                .eval_byte_list_expr(child, read)
                 .map_err(|fail_idx| Refused {
                   node: child,
                   why: Why::ExprFailed(fail_idx),
@@ -7384,7 +7441,7 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// The wrong-type help for a judged count `key` whose failure met a suffixed number mismatch, if
   /// any.
-  fn suffixed_mismatch_help(&self, key: CountKey) -> Option<String> {
+  fn suffixed_mismatch_help(&self, key: Reading) -> Option<String> {
     let mismatch = *self.mismatches.get(&key)?;
     let raw = self.raw.nodes.get(mismatch.node as usize).copied()?;
     let actual = self.literal_suffix(mismatch.node, mismatch.source)?;
