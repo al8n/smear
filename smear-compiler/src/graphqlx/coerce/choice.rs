@@ -682,9 +682,9 @@ impl Coercion<'_, '_, '_> {
           key: element,
           value: element,
         };
-        Fit::Under(self.children(node, types, false, exact))
+        Fit::Under(self.cursor_over(node, types, false, exact))
       }
-      Class::Map(types) => Fit::Under(self.children(node, types, true, exact)),
+      Class::Map(types) => Fit::Under(self.cursor_over(node, types, true, exact)),
       Class::Leaf(base) => match self.raw_tree(read) {
         Some(tree) => Fit::when(
           self
@@ -731,7 +731,7 @@ impl Coercion<'_, '_, '_> {
 
   /// The cursor over what the literal `node` holds, each child against its type of `types`, a map's
   /// in `pairs`.
-  fn children(&self, node: u32, types: MapTypes, pairs: bool, exact: bool) -> ChildrenCount {
+  fn cursor_over(&self, node: u32, types: MapTypes, pairs: bool, exact: bool) -> ChildrenCount {
     ChildrenCount {
       next: node.saturating_add(1),
       after: self
