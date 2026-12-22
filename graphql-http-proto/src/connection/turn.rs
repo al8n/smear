@@ -61,8 +61,9 @@ impl<A: App> Connection<A> {
   /// [`turn`](Self::turn) calls it, and [`poll_resolve`](Self::poll_resolve) once more after its
   /// own work. Nothing else does.
   pub(super) fn settle(&mut self) {
-    self.pump();
+    // Before the pump, which would read the end of input inside a request's content as a violation.
     self.end_unwanted_stream();
+    self.pump();
     self.forward();
     self.keep_timers();
   }

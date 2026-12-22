@@ -413,7 +413,9 @@ fn a_stream_waits_for_room_to_open() {
   let options = Options::new().with_transmit_high_water(NonZeroU32::MIN);
   let invitation = "HTTP/1.1 100 \r\n\r\n";
   let input = post(TICKS, &[EXACT, "Expect: 100-continue"]);
-  let mut harness = sent(options, &input, |harness| harness.set_ack(Ack::Hold));
+  let (head_only, content) = input.split_at(input.len() - asks_for(TICKS).len());
+  let mut harness = sent(options, head_only, |harness| harness.set_ack(Ack::Hold));
+  harness.feed(content.as_bytes());
   assert_eq!(harness.queued(), invitation.len());
   assert_eq!(harness.begun(), 0);
   harness.ack(invitation.len());
@@ -458,7 +460,12 @@ fn mutating(options: Options) -> Harness {
 
 #[test]
 fn the_client_leaves() {
-  for input in [request(GET_TICKS, &[EXACT]), post(TICKS, &[EXACT])] {
+  // The content of the last is cut short.
+  for input in [
+    request(GET_TICKS, &[EXACT]),
+    post(TICKS, &[EXACT]),
+    request(GET_TICKS, &[EXACT, "Content-Length: 5"]) + "abc",
+  ] {
     let mut harness = sent(Options::new(), &input, |_| {});
     harness.eof();
     assert_stream(&harness.take_output(), false, &[K, LAST]);
