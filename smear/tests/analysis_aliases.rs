@@ -1,7 +1,8 @@
-//! GraphQLx type aliases (Z §4.6, §7.3): definitions, transparent expansion, parameterized aliases
-//! with defaults and `where` bounds, every valid and invalid type position, cycles
-//! (`smear::graphqlx::alias-cycle`), extension refusal (`smear::graphqlx::alias-misuse`), tiers,
-//! compile-time metadata, budgets, iterative deep chains, both parser layers, and determinism.
+//! GraphQLx type aliases: definitions, transparent expansion, parameterized aliases with defaults
+//! and `where` bounds, every valid and invalid type position, what an occurrence is judged for,
+//! cycles (`smear::graphqlx::alias-cycle`), extension refusal (`smear::graphqlx::alias-misuse`),
+//! tiers, compile-time metadata, budgets, iterative deep chains, both parser layers, and
+//! determinism.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
@@ -1039,17 +1040,14 @@ fn both_layers_agree_on_aliases() {
   }
 }
 
-/// Regression tests for shared exponential alias DAGs (`written_types` and
-/// `self_referential_directive`), open alias expansions hiding closed invalid defaults, repeated
-/// wide alias diagnostic amplification, non-null interface aliases, defaulted bound-cache hits,
-/// fully defaulted generic enum alias prefixes, erased metadata arguments, and wide generic alias
-/// rule checks.
+/// Aliases that double at every level name few types, however many paths lead to them, and the
+/// analysis reads the types and not the paths.
 #[test]
 fn shared_dag_scaling_and_directive_cycle_with_aliases() {
   use std::fmt::Write as _;
 
-  // 35-level doubling DAG (2^35 - 1 paths, 36 distinct nodes): exercises both `written_types`
-  // (via omitted default on `Box`) and `self_referential_directive` (via `input Pair`).
+  // 35-level doubling DAG (2^35 - 1 paths, 36 distinct nodes). `Box`'s omitted default has the
+  // rules list the types occurrences have, and the graph of the directives' cycles holds `Pair`.
   let mut src = String::from(
     "input Pair<X, Y> { x: X y: Y }\n\
      input Box<T = Int> { t: T }\n\
@@ -1260,12 +1258,11 @@ fn defaulted_generic_enum_alias_prefix_and_erased_metadata_args() {
   assert_eq!(codes(&alias_revoked), [TIER_CODE]);
 }
 
-/// Regression tests for R2/R3 findings and the 2026-12-18 §4.6 delta: discarded substituted
-/// types are not phantom instantiations and do not enter `Model::instantiations`, while written
-/// arguments, alias bounds, and defaults on the alias definition stay checked; zero-parameter and
-/// defaulted enum prefixes share the fill table and `max_substitutions` budget; non-null object
-/// aliases are refused at union member sites; and wide shared failing/clean subgraphs scale
-/// linearly.
+/// A substituted type the expansion discards is no instantiation of the program and does not enter
+/// `Model::instantiations`, while written arguments, alias bounds, and defaults on the alias
+/// definition stay checked; zero-parameter and defaulted enum prefixes share the fill table and
+/// `max_substitutions` budget; non-null object aliases are refused at union member sites; and wide
+/// shared subgraphs, failing or clean, scale linearly.
 #[test]
 fn discarded_args_budget_sharing_scaling_and_non_null_union() {
   use std::fmt::Write as _;
@@ -1395,7 +1392,7 @@ fn discarded_args_budget_sharing_scaling_and_non_null_union() {
     ]
   );
 
-  // Non-null object alias in a union member is rejected consistently with direct `O!` (Z5).
+  // Non-null object alias in a union member is rejected consistently with direct `O!`.
   let non_null_union = analyze_one(
     "\
     type O { id: i32 }\n\
@@ -1408,11 +1405,11 @@ fn discarded_args_budget_sharing_scaling_and_non_null_union() {
     ["smear::schema::union-member-not-object"]
   );
 
-  // Linear scaling witnesses (R2 & R3):
+  // Linear scaling:
   // 1) M input objects sharing wide alias `SharedWide = Wide<S0..SN>` (directive SCC vertices);
   // 2) M fields with distinct erased args `Erased<i32, S_i>` expanding to `Big<i32, ..., i32>`;
-  // 3) M fields `Wrap<Choice<i32!>, S_i>` sharing failing subgraph `Fan<Choice<i32!>>` under
-  //    distinct outer `Pair<Fan<X>, Y>` (suppression-aware subtree memoization);
+  // 3) M fields `WrapFail<Choice<i32!>, S_i>` sharing `WideBig<Choice<i32!>>`, whose argument
+  //    fails, under distinct outer `Pair<WideBig<X>, Y>`;
   // 4) M fields typed `Wide!` beside an alias.
   let mut wide = String::from("input Choice<T> @oneOf { x: T }\nscalar Pair<A, B>\n");
   let n = 40;
@@ -1466,9 +1463,9 @@ fn discarded_args_budget_sharing_scaling_and_non_null_union() {
   let wide_res = analyze_one(&wide);
   assert!(wide_res.is_ok(), "{:#?}", wide_res.diagnostics());
 
-  // Suppression-aware subtree memoization witness: M fields `WrapFail<Choice<i32!>, S_i>` report
-  // exactly M `one-of-field-not-nullable` diagnostics (each at the written `Choice<i32!>` arg),
-  // never re-walking `WideBig<Choice<i32!>>` per field.
+  // M fields `WrapFail<Choice<i32!>, S_i>` report exactly M `one-of-field-not-nullable`
+  // diagnostics, each at the written `Choice<i32!>` argument, and none for the
+  // `WideBig<Choice<i32!>>` they share.
   let mut supp = wide;
   supp.push_str("extend type Query {\n");
   for j in 0..m {
@@ -1484,69 +1481,70 @@ fn discarded_args_budget_sharing_scaling_and_non_null_union() {
   );
 }
 
-/// Regression tests for Codex R4 findings:
-/// 1) distinct failing argument sets sharing a wide clean subtree (`A<Out<Bad<Int>>, Out<Bad<Si>>>`)
-///    stay linear in time and cache size;
-/// 2) chained omitted defaults (`T0 = Box<Bad>, T1 = T0, ..., Tn = Tprev`) across M fields report
-///    once at `T0` in linear time;
-/// 3) alias expansion preserves independent implementation diagnostics (both required-argument and
-///    duplicate `implements` entry);
-/// 4) deep list alias chains share list suffix memoization across `TypeRefMisuse`,
-///    `MemberTypeKind`, and `UnboundedInstantiation`.
+/// Through aliases:
+/// 1) distinct failing argument sets that share a wide clean subtree
+///    (`A<Out<Bad<i32>>, Out<Bad<S_i>>>`) report each failing argument, in linear time;
+/// 2) a chain of omitted defaults (`T0 = Box<Bad>, T1 = T0, ..., Tn = Tprev`) that M fields leave
+///    out reports once, at `T0`, in linear time;
+/// 3) an expansion keeps both of the implementation check's diagnostics, the required argument and
+///    the duplicate `implements` entry;
+/// 4) deep chains of list aliases are peeled once for each of `TypeRefMisuse`, `MemberTypeKind`,
+///    and `UnboundedInstantiation`.
 #[test]
-fn round_4_scaling_independent_implement_and_list_suffixes() {
+fn shared_subtrees_default_chains_implementations_and_deep_lists() {
   use std::fmt::Write as _;
 
   // 1) Distinct failing argument sets sharing `Wide<X> = Bag<X, S1..Sn>`.
   let n = 40;
   let m = 40;
-  let mut r4_f1 = String::from(
+  let mut shared = String::from(
     "input Bad<T> { v: T }\n\
      type Out<T> { v: T }\n\
      type Pair<X, Y> { x: X y: Y }\n",
   );
   for i in 1..=n {
-    let _ = writeln!(r4_f1, "scalar S{i}");
+    let _ = writeln!(shared, "scalar S{i}");
   }
-  let _ = write!(r4_f1, "type Bag<P0");
+  let _ = write!(shared, "type Bag<P0");
   for i in 1..=n {
-    let _ = write!(r4_f1, ", P{i}");
+    let _ = write!(shared, ", P{i}");
   }
-  r4_f1.push_str("> { v: P0 }\ntype Wide<X> = Bag<X");
+  shared.push_str("> { v: P0 }\ntype Wide<X> = Bag<X");
   for i in 1..=n {
-    let _ = write!(r4_f1, ", S{i}");
+    let _ = write!(shared, ", S{i}");
   }
-  r4_f1.push_str(">\ntype A<X, Y> = Pair<Wide<X>, Y>\ntype Query {\n");
+  shared.push_str(">\ntype A<X, Y> = Pair<Wide<X>, Y>\ntype Query {\n");
   for i in 1..=m {
     let _ = writeln!(
-      r4_f1,
+      shared,
       "  f{i}: A<Out<Bad<i32>>, Out<Bad<S{}>>>",
       ((i - 1) % n) + 1
     );
   }
-  r4_f1.push_str("}\n");
-  let f1_res = analyze_one(&r4_f1);
-  assert_eq!(f1_res.diagnostics().error_count(), 2 * m);
+  shared.push_str("}\n");
+  let shared_res = analyze_one(&shared);
+  assert_eq!(shared_res.diagnostics().error_count(), 2 * m);
   assert!(
-    codes(&f1_res)
+    codes(&shared_res)
       .into_iter()
       .all(|code| code == "smear::schema::field-type-not-output-type")
   );
 
   // 2) Chained omitted defaults `T0 = Box<Bad>, T1 = T0, ..., Tn = Tprev` across M fields.
-  let mut r4_f2 = String::from("input Bad { x: i32 }\ntype Box<T> { x: T }\ntype A<T0 = Box<Bad>");
+  let mut chained =
+    String::from("input Bad { x: i32 }\ntype Box<T> { x: T }\ntype A<T0 = Box<Bad>");
   for i in 1..=n {
-    let _ = write!(r4_f2, ", T{i} = T{}", i - 1);
+    let _ = write!(chained, ", T{i} = T{}", i - 1);
   }
-  let _ = writeln!(r4_f2, "> = T{n}");
-  r4_f2.push_str("type Query {\n");
+  let _ = writeln!(chained, "> = T{n}");
+  chained.push_str("type Query {\n");
   for i in 0..m {
-    let _ = writeln!(r4_f2, "  a{i}: A");
+    let _ = writeln!(chained, "  a{i}: A");
   }
-  r4_f2.push_str("}\n");
-  let f2_res = analyze_one(&r4_f2);
+  chained.push_str("}\n");
+  let chained_res = analyze_one(&chained);
   assert_eq!(
-    codes(&f2_res),
+    codes(&chained_res),
     ["smear::schema::field-type-not-output-type"]
   );
 
