@@ -26,18 +26,22 @@ mod clock;
 mod conn;
 mod handler;
 mod options;
+mod pieces;
 mod revoke;
 mod server;
 mod shutdown;
+mod spool;
 mod task;
 #[cfg(all(test, feature = "tokio"))]
 mod tests;
+mod uploads;
 mod wire;
 
 pub use bytes_1::Bytes;
 pub use futures_util::{future::BoxFuture, stream::BoxStream};
 pub use graphql_http_proto::{
-  self, App, AuthInput, Authorized, Denial, Event, RequestContext, Ticket,
+  self, App, AuthInput, Authorized, Denial, Event, RequestContext, Ticket, UploadContentType,
+  UploadError,
 };
 pub use graphql_proto::{
   self, FieldRequest, Owned, SourceField,
@@ -48,3 +52,4 @@ pub use options::{Options, OptionsError, Resolved};
 pub use revoke::Revoker;
 pub use server::Server;
 pub use shutdown::{Shutdown, ShutdownTrigger, shutdown};
+pub use uploads::{UploadHandle, UploadReader, Uploads};

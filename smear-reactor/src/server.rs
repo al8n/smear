@@ -21,6 +21,7 @@ use crate::{
   clock::Clock,
   conn::Conn,
   revoke::Row,
+  spool::Spool,
   wire::Wire,
 };
 
@@ -108,17 +109,34 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Server<A, H> {
   ///
   /// # Errors
   ///
-  /// None yet. An error of the listener does not end the server: the application is told of it, by
-  /// [`ServerEvent::AcceptFailed`], and the server goes on.
+  /// The directory for uploads cannot be made. Nobody is accepted then. An error of the listener
+  /// does not end the server: the application is told of it, by [`ServerEvent::AcceptFailed`], and
+  /// the server goes on.
   pub async fn serve<L: TcpListener>(self, listener: L, shutdown: Shutdown) -> io::Result<()> {
-    self.run(listener, shutdown).await;
-    Ok(())
+    self.run(listener, shutdown).await
+  }
+
+  /// Makes the spool, on a thread that may block. There is none where no request may have an
+  /// upload.
+  async fn spool<R: RuntimeLite>(
+    &self,
+    running: mpsc::Sender<Infallible>,
+  ) -> io::Result<Option<Arc<Spool>>> {
+    if self.options.machine.max_uploads() == 0 {
+      return Ok(None);
+    }
+    let options = self.options.spool.clone();
+    let made = R::spawn_blocking(move || Spool::create(&options, running)).await;
+    let spool = made.map_err(Into::<io::Error>::into)??;
+    Ok(Some(Arc::new(spool)))
   }
 
   /// [`serve`](Self::serve), over sockets from anywhere.
-  pub(crate) async fn run<S: Accepts>(self, sockets: S, shutdown: Shutdown) {
+  pub(crate) async fn run<S: Accepts>(self, sockets: S, shutdown: Shutdown) -> io::Result<()> {
     let (running, mut ended) = mpsc::channel(0);
+    let spool = self.spool::<S::Runtime>(running.clone()).await?;
     let mut accepting = Accepting {
+      spool,
       admission: Arc::new(Admission::new(&self.options)),
       server: self,
       next: ConnectionId::FIRST,
@@ -147,8 +165,10 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Server<A, H> {
     // New clients go elsewhere from here on, and are not left to wait for those that are served.
     drop(sockets);
     drop(accepting);
-    // Nothing is ever sent. It ends when every connection has dropped its own end.
+    // Nothing is ever sent. It ends when every connection has dropped its own end, and the spool,
+    // which every spooled file holds, has too.
     let _ = ended.next().await;
+    Ok(())
   }
 }
 
@@ -156,6 +176,7 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Server<A, H> {
 struct Accepting<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> {
   server: Server<A, H>,
   admission: Arc<Admission>,
+  spool: Option<Arc<Spool>>,
   next: ConnectionId,
   running: mpsc::Sender<Infallible>,
   /// Never polled, so that each connection hears it from its clone.
@@ -212,7 +233,14 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Accepting<A, H> {
     let clock = Clock::<S::Runtime>::new();
     let options = Arc::clone(&self.server.options.machine);
     let machine = Connection::new(options, Arc::clone(&self.server.schemas), clock.now());
-    let host = Adapter::<A, H, S::Runtime>::new(handler, Some(connection), peer, revocations);
+    let host = Adapter::<A, H, S::Runtime>::new(
+      handler,
+      Some(connection),
+      peer,
+      revocations,
+      self.spool.clone(),
+      self.server.options.machine.upload_credit_max(),
+    );
     let conn = Conn::new(machine, host, stream, clock, self.shutdown.clone());
     <S::Runtime as RuntimeLite>::spawn_detach(conn.serve(holds));
   }
@@ -230,7 +258,8 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Accepting<A, H> {
     let machine = Connection::refusing(options, clock.now());
     let handler = Arc::clone(&self.server.handler);
     let (_, revocations) = mpsc::unbounded();
-    let host = Adapter::<A, H, S::Runtime>::new(handler, None, peer, revocations);
+    let credit = self.server.options.refusing.upload_credit_max();
+    let host = Adapter::<A, H, S::Runtime>::new(handler, None, peer, revocations, None, credit);
     let conn = Conn::new(machine, host, stream, clock, self.shutdown.clone());
     <S::Runtime as RuntimeLite>::spawn_detach(conn.serve(holds));
   }
