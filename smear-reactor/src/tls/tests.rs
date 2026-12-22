@@ -320,14 +320,16 @@ async fn a_cut_has_no_alert() {
 }
 
 #[test]
-fn h2_is_refused() {
+fn a_protocol_that_is_not_spoken_is_refused() {
   let (mut config, _) = configs();
   assert!(check(&config).is_ok());
   config.alpn_protocols = vec![b"http/1.1".to_vec()];
   assert!(check(&config).is_ok());
-  config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-  let refused = check(&config).unwrap_err();
-  assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+  for other in ["h2", "http/1.0", "acme-tls/1"] {
+    config.alpn_protocols = vec![b"http/1.1".to_vec(), other.as_bytes().to_vec()];
+    let refused = check(&config).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{other}");
+  }
 }
 
 #[test]

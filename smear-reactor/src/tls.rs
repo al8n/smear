@@ -65,16 +65,16 @@ fn compiled_in() -> CryptoProvider {
 ///
 /// # Errors
 ///
-/// [`InvalidInput`](io::ErrorKind::InvalidInput) where it offers `h2`, and where it accepts early
-/// data: that comes by a way of its own, which nothing here reads, and a request in it would be
-/// lost without a word.
+/// [`InvalidInput`](io::ErrorKind::InvalidInput) where it offers a protocol other than `http/1.1`,
+/// which a client could agree to and would not get. And where it accepts early data: that comes by
+/// a way of its own, which nothing here reads, and a request in it would be lost without a word.
 pub(crate) fn check(config: &ServerConfig) -> io::Result<()> {
   if config
     .alpn_protocols
     .iter()
-    .any(|protocol| protocol == b"h2")
+    .any(|protocol| protocol != b"http/1.1")
   {
-    let error = "the TLS configuration offers `h2`, and this server speaks HTTP/1.1";
+    let error = "the TLS configuration offers a protocol that is not `http/1.1`";
     return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
   }
   if config.max_early_data_size != 0 {

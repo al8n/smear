@@ -126,8 +126,8 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Server<A, H> {
   /// # Errors
   ///
   /// Those of [`serve`](Self::serve), and [`InvalidInput`](io::ErrorKind::InvalidInput) for a
-  /// configuration that offers `h2`, or whose `max_early_data_size` is not 0: early data is not
-  /// read here, and a request in it would be lost. Nobody is accepted then.
+  /// configuration that offers any protocol but `http/1.1`, or whose `max_early_data_size` is not
+  /// 0: early data is not read here, and a request in it would be lost. Nobody is accepted then.
   #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
   #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
   pub async fn serve_tls<L: TcpListener>(
