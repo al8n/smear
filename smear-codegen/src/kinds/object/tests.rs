@@ -6,7 +6,7 @@ use syn::{
 use tokora::diagnostic::Diagnose;
 
 use crate::{
-  CodegenOptions, DiagnosticKind,
+  CodegenOptions, Derives, DiagnosticKind,
   test_support::{analyze, analyze_with_base, generate},
 };
 
@@ -326,5 +326,69 @@ fn routed_packvec_keys_and_whole_position_collections_carry_mutable_key_allow() 
   assert!(
     !plain_allow,
     "PlainInt must not carry #[allow(clippy::mutable_key_type)]"
+  );
+}
+
+#[test]
+fn the_serde_attribute_stands_on_presence_fields_alone() {
+  let schema = "use ^::codegen::rust\n\
+     input I @rust(presence: true) { id: ID!  a: Int  b: String  c: Int = 1 }\n\
+     input Plain { a: Int }\n";
+  // The fields that carry a `serde` attribute, each with it, and the whole text.
+  let generated = |options: CodegenOptions| {
+    let file = generate_parsed(schema, &options);
+    let items = app_items(&file);
+    let mut found = Vec::new();
+    for owner in ["I", "Plain"] {
+      for field in &find_struct(items, owner).fields {
+        for attr in &field.attrs {
+          if attr.path().is_ident("serde") {
+            let name = field.ident.as_ref().expect("a named field");
+            found.push(format!(
+              "{owner}.{name} {}",
+              attr.to_token_stream().to_string().replace(' ', "")
+            ));
+          }
+        }
+      }
+    }
+    (found, file.to_token_stream().to_string())
+  };
+  let derived = |path: syn::Path| {
+    waive_query_root().with_derives(Derives::new().with_structs([parse_quote!(Debug), path]))
+  };
+
+  for path in [
+    parse_quote!(::serde::Serialize),
+    parse_quote!(serde_derive::Deserialize),
+    parse_quote!(crate::serde::Serialize),
+    parse_quote!(Serialize),
+  ] {
+    let (found, _) = generated(derived(path));
+    assert_eq!(
+      found,
+      [
+        r#"I.a #[serde(default,skip_serializing_if="::vitrina::Presence::is_absent")]"#,
+        r#"I.b #[serde(default,skip_serializing_if="::vitrina::Presence::is_absent")]"#,
+      ]
+    );
+  }
+
+  let (found, text) = generated(waive_query_root());
+  assert!(found.is_empty(), "{found:?}");
+  assert!(!text.contains("serde"), "{text}");
+
+  let (found, _) = generated(derived(parse_quote!(::rkyv::Serialize)));
+  assert!(found.is_empty(), "{found:?}");
+
+  let (found, _) = generated(
+    derived(parse_quote!(::serde::Serialize)).with_vitrina(parse_quote!(crate::rt::vitrina)),
+  );
+  assert_eq!(
+    found,
+    [
+      r#"I.a #[serde(default,skip_serializing_if="crate::rt::vitrina::Presence::is_absent")]"#,
+      r#"I.b #[serde(default,skip_serializing_if="crate::rt::vitrina::Presence::is_absent")]"#,
+    ]
   );
 }

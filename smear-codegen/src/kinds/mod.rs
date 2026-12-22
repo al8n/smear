@@ -132,6 +132,33 @@ pub(crate) fn merge_derives(mut base: Vec<Path>, extra: &[Path]) -> Vec<Path> {
   base
 }
 
+/// Whether `derives` hold serde's `Serialize` or `Deserialize`: the last segment is one of the two
+/// names, and the path is that segment alone or names one that begins with `serde`.
+pub(crate) fn derives_serde(derives: &[Path]) -> bool {
+  derives.iter().any(|path| {
+    let mut segments = path.segments.iter().map(|segment| segment.ident.unraw());
+    segments
+      .next_back()
+      .is_some_and(|last| last == "Serialize" || last == "Deserialize")
+      && (path.segments.len() == 1
+        || segments.any(|segment| segment.to_string().starts_with("serde")))
+  })
+}
+
+/// The attribute that lets serde's derives leave an absent `Presence` out and read a missing one as
+/// absent; `vitrina` is the path to vitrina's runtime.
+pub(crate) fn presence_serde_attr(vitrina: &Path) -> Attribute {
+  let mut is_absent = String::new();
+  for (index, segment) in vitrina.segments.iter().enumerate() {
+    if index > 0 || vitrina.leading_colon.is_some() {
+      is_absent.push_str("::");
+    }
+    is_absent.push_str(&segment.ident.to_string());
+  }
+  is_absent.push_str("::Presence::is_absent");
+  parse_quote!(#[serde(default, skip_serializing_if = #is_absent)])
+}
+
 /// `#[allow(non_camel_case_types)]`, attached to items whose schema name (or type parameter name)
 /// triggers rustc's lint (design §6.1, §10.2).
 pub(crate) fn camel_allow_attr() -> Attribute {

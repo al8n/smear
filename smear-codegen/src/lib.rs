@@ -22,7 +22,7 @@
 //!
 //! The file needs Rust 1.95 and edition 2024: vitrina's floor is 1.87, and packvec 0.1, which the
 //! default type table names, needs 1.95. It needs the vitrina 0.1.1 and packvec 0.1 runtimes,
-//! which the including crate depends on. In a no_std tree, depend on both with `default-features =
+//! which the including crate depends on; a tree that holds a `Presence` needs vitrina 0.1.3. In a no_std tree, depend on both with `default-features =
 //! false` and the `alloc` feature, and write `extern crate alloc;` in the including crate for a
 //! tree whose tier is `Alloc`.
 //!
@@ -48,6 +48,22 @@
 //!   parameter and that the schema itself never passes takes a one-line impl in the crate that
 //!   includes the tree (or in the crate that defines the type):
 //!   `impl vitrina::Nullness<schema::Scope> for MyType { type NonNull = Self; }`.
+//!
+//! # Absent, null and a value
+//!
+//! A nullable input field is an `Option`, which holds an absent field and a written null alike. With
+//! `@rust(presence: true)`, on the field or on its input object, it is vitrina's `Presence`, which
+//! holds the three apart in the accessors, in `new`, where the field starts absent, and in a literal
+//! of the schema. On an input object the argument stands for each nullable field that has no
+//! default: a field with one stays an `Option`.
+//!
+//! - **serde:** a tree whose structs derive serde's traits needs vitrina's feature `serde_1` for its
+//!   `Presence` fields, which then carry
+//!   `#[serde(default, skip_serializing_if = "::vitrina::Presence::is_absent")]`. The attribute is
+//!   serde's: under another serializer's derive a `Presence` gets none.
+//! - **A default is not serde's:** under serde's derive alone, a nullable field with a default reads
+//!   a missing key as `None`, and writes `None` as `null`. A GraphQL executor fills the default in;
+//!   the derive does not.
 //!
 //! # Features and the `analysis` fence
 //!

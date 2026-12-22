@@ -1,10 +1,10 @@
 use quote::ToTokens;
 use smear_compiler::graphqlx::{Def, Member, schema};
-use syn::{FnArg, ImplItem, ImplItemFn, Item, Meta};
+use syn::{FnArg, ImplItem, ImplItemFn, Item, Meta, parse_quote};
 use vitrina_codegen::FieldModel;
 
 use crate::{
-  Base, CodegenOptions, GenCx, Generator,
+  Base, CodegenOptions, Derives, GenCx, Generator, Position, RustType, Shape,
   kinds::ctor::ORDER_HAZARD_DOC,
   test_support::{analyze_with_base, generate_with},
 };
@@ -357,4 +357,55 @@ fn a_const_new_calls_only_const_news() {
       assert_constness(app_items(&file), owner, not_const);
     }
   }
+}
+
+/// Answers a `Presence` of its own for every position.
+struct OwnPresence(CodegenOptions);
+
+impl Generator for OwnPresence {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn rust_type(&self, _cx: &mut GenCx<'_, '_>, _at: Position<'_>) -> Option<RustType> {
+    Some(RustType::new(
+      parse_quote!(::vitrina::Presence<::core::primitive::i32>),
+      Shape::Presence {
+        inner: parse_quote!(::core::primitive::i32),
+      },
+    ))
+  }
+}
+
+#[test]
+fn an_owners_own_presence_starts_absent() {
+  let derives = Derives::new().with_structs([
+    parse_quote!(::serde::Serialize),
+    parse_quote!(::serde::Deserialize),
+  ]);
+  let file = generate_parsed_with(
+    &OwnPresence(waive_query_root().with_derives(derives)),
+    "input I { n: Int }\n",
+  );
+  let items = app_items(&file);
+  assert!(param_names(find_new(items, "I")).is_empty());
+  let text = file.to_token_stream().to_string().replace(' ', "");
+  assert!(text.contains("::vitrina::Presence::Absent"), "{text}");
+  let attrs: Vec<String> = items
+    .iter()
+    .find_map(|item| match item {
+      Item::Struct(item) if item.ident == "I" => item.fields.iter().next(),
+      _ => None,
+    })
+    .expect("the field `n`")
+    .attrs
+    .iter()
+    .map(|attr| attr.to_token_stream().to_string().replace(' ', ""))
+    .collect();
+  assert_eq!(
+    attrs,
+    [r#"#[serde(default,skip_serializing_if="::vitrina::Presence::is_absent")]"#]
+  );
 }

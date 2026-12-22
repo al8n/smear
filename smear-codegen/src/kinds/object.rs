@@ -17,7 +17,8 @@ use crate::{
   kinds::{
     camel_allow_attr, check_implements,
     ctor::{self, Start},
-    deprecated_attr, has_packvec_key, mutable_key_allow_attr, needs_snake_allow, snake_allow_attr,
+    deprecated_attr, has_packvec_key, mutable_key_allow_attr, needs_snake_allow,
+    presence_serde_attr, snake_allow_attr,
   },
   names::methods,
 };
@@ -364,6 +365,11 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
   }
   if let Some(attr) = deprecated_attr(cx.model(), field) {
     model.push_attr(attr);
+  }
+  if let Some(presence) = &presence
+    && cx.tables().derives_serde()
+  {
+    model.push_attr(presence_serde_attr(&presence.vitrina));
   }
 
   let ctors = cx.tables().ctors();

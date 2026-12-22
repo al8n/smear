@@ -102,6 +102,12 @@ pub trait Generator {
   /// of every `new` whose default builds this struct, which the base judged from the schema. The
   /// item [`object`](Self::object) or [`input_object`](Self::input_object) returns carries it, and
   /// [`CtorModel::common_mut`](vitrina_codegen::CtorModel::common_mut) changes it.
+  ///
+  /// A field whose shape is [`Shape::Presence`](crate::Shape::Presence) gets serde's attribute when
+  /// [`CodegenOptions::derives`] hold serde's `Serialize` or `Deserialize` for structs, and by
+  /// nothing else. A hook that adds serde's derives to one item writes
+  /// `#[serde(default, skip_serializing_if = "::vitrina::Presence::is_absent")]` on that item's
+  /// `Presence` fields itself.
   fn field(&self, cx: &mut GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Option<FieldModel> {
     cx.default_field(self, owner, field)
   }

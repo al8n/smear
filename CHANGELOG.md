@@ -10,7 +10,8 @@ All notable changes to Smear are documented in this file.
   iterative recursion boxing and view/shape classification, unit enums, structs and `@oneOf` value
   enums with vitrina families (including `map` and `members` collection shapes) and method-name
   claiming, `new` constructors with lowered schema defaults, and generic definitions with
-  `vitrina::Nullness<Scope>` identity impls.
+  `vitrina::Nullness<Scope>` identity impls. `@rust(presence: true)` gives a nullable input field
+  vitrina's `Presence`, which tells an absent field from a null one.
 - `smear-compiler`: GraphQLx typed number literals and `char` analysis.
   - **Suffixed number literals:** suffixed integers (`1u8`, `-128i8`, `0xFF_u8`, `1u7`, …) and
     suffixed floats (`1.5f32`, `1f64`, `0x1p3f32`, …) match their exact type (or `NonZero` of it)

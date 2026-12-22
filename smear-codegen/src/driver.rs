@@ -23,7 +23,7 @@ use crate::{
   base::{self, Lookups, RustAttrs},
   cx::Reports,
   facts::Facts,
-  kinds::{ctor::Ctors, enumeration, families::Claims, members::Members, one_of},
+  kinds::{ctor::Ctors, derives_serde, enumeration, families::Claims, members::Members, one_of},
   names::Names,
   print::{self, Emitted},
   tree::{self, Tree},
@@ -307,6 +307,8 @@ pub(crate) struct Tables {
   claims: Claims,
   /// Stage 11: the constructor of each emitted struct, and each default lowered.
   ctors: Ctors,
+  /// Whether the options derive serde's traits for structs.
+  derives_serde: bool,
 }
 
 impl Tables {
@@ -363,6 +365,12 @@ impl Tables {
   /// Stage 11's constructors, and the defaults they start fields at.
   pub(crate) const fn ctors(&self) -> &Ctors {
     &self.ctors
+  }
+
+  /// Whether the options derive serde's traits for structs, whose `Presence` fields then take
+  /// serde's attribute.
+  pub(crate) const fn derives_serde(&self) -> bool {
+    self.derives_serde
   }
 
   /// The tree.
@@ -596,6 +604,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       ordered_enums: BTreeSet::new(),
       claims: Claims::empty(),
       ctors: Ctors::empty(),
+      derives_serde: derives_serde(&self.options.derives().structs()),
     });
     // 7. Each type parameter default and field's `RustType`, through `Generator::rust_type`.
     let mut param_defaults = BTreeMap::new();
