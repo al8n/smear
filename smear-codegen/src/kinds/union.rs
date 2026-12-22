@@ -6,7 +6,7 @@ use vitrina_codegen::{ItemModel, VariantModel};
 use crate::{
   GenCx, Generator, Item, Items,
   kinds::{
-    check_implements, has_packvec_key, mutable_key_allow_attr,
+    check_implements, has_packvec_key, mutable_key_allow_attr, serde,
     value_enum::{add_families, check_params, enum_model},
   },
   types::generics::check_bounds,
@@ -29,11 +29,22 @@ pub(crate) fn default_union<G: Generator + ?Sized>(
   }
 
   let mut model = enum_model(cx, def, ident);
+  let tagged = serde::switched(cx.options()).is_some();
+  if tagged {
+    serde::check_members(cx, def);
+    model.push_item_attr(serde::tag());
+  }
   let mut packvec_key = false;
   for &member in def.union_members() {
     let written = cx.model().type_expr(member);
-    if let Some(variant) = g.union_member(cx, def, written) {
+    if let Some(mut variant) = g.union_member(cx, def, written) {
       packvec_key |= cx.union_type(member).is_some_and(has_packvec_key);
+      if tagged
+        && let Some(object) = serde::tagged_object(cx, written)
+        && let Some(attr) = serde::rename(object, variant.ident())
+      {
+        variant.push_attr(attr);
+      }
       model.push_variant(variant);
     }
   }

@@ -13,10 +13,11 @@ use crate::{
   docs::{attribute, of_definition, rustdoc},
   interfaces::getters::{Getter, answer, read},
   kinds::{
-    camel_allow_attr, check_implements, deprecated_attr, is_deprecated, needs_snake_allow,
+    camel_allow_attr, check_implements, deprecated_attr, is_deprecated, needs_snake_allow, serde,
     snake_allow_attr, value_enum::add_families,
   },
   names::{TYPENAME, is_camel_case},
+  options::DeriveKind,
   tree,
   types::{
     Reader,
@@ -252,17 +253,28 @@ fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<Items> {
   let mut model = EnumModel::new(ident.clone())
     .with_vis(parse_quote!(pub))
     .with_crate_path(cx.options().vitrina())
-    .with_derives(cx.options().derives().value_enums())
+    .with_derives(cx.options().derives_of(DeriveKind::ValueEnum))
     .with_view_impl(ViewImpl::ByRef)
     .with_item_attr(parse_quote!(#[allow(clippy::large_enum_variant)]))
     .with_docs(of_definition(cx, def, Some(&note)));
   if let Some(camel) = camel(ident) {
     model.push_item_attr(camel);
   }
+  // A generic interface has no value enum: its path alone is written.
+  let tagged = serde::switched(cx.options()).is_some();
+  if tagged {
+    for attr in serde::item_attrs(cx, def) {
+      model.push_item_attr(attr);
+    }
+    model.push_item_attr(serde::tag());
+  }
   let plans = tables.claims().value_variants(id);
   for ((&object, &variant), plan) in objects.iter().zip(&variants).zip(plans) {
     let payload = cx.path_to(object)?;
     let mut variant = VariantModel::new(variant.clone()).with_payload(parse_quote!(#payload));
+    if tagged && let Some(attr) = serde::rename(cx.model().def(object).name(), variant.ident()) {
+      variant.push_attr(attr);
+    }
     add_families(&mut variant, Some(plan));
     model.push_variant(variant);
   }
