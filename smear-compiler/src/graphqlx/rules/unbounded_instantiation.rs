@@ -191,7 +191,7 @@ impl UnboundedInstantiation {
     model: &Model,
     sources: &SourceMap,
   ) -> Result<growth::Grown, growth::Overflow> {
-    growth::grown(model, sources, Meanings::of(model), true)
+    growth::grown(model, sources, Meanings::of(model), None, true)
   }
 }
 

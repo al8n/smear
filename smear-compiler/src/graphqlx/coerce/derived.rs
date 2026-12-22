@@ -16,8 +16,9 @@
 //! for each check: each closed instantiation it makes is a root, with every argument written.
 //!
 //! An instantiation's expansion reads what a copy of it needs under its arguments: each of its
-//! definition's members' types, its `implements` entries and union members, and the complete type
-//! of each application on the definition or on one of its members, rebuilt as the check at a
+//! definition's members' types, its `implements` entries and union members, the complete type of
+//! each application on the definition or on one of its members, and each type a value written in it
+//! writes, rebuilt as the check at a
 //! written instantiation rebuilds a member's type, through the same remembered rebuild. Each
 //! instantiation of a generic definition the rebuilt types hold, at any depth, is derived, with the
 //! type or the application that derives it; a written one is no child, being judged where it is
@@ -650,12 +651,13 @@ impl Coercion<'_, '_, '_> {
   /// Appends to `into` each open position of `def` that a contribution the orphan rule accepts
   /// writes, as `rules::accepted` answers: its `implements` entries and, for a union, its members,
   /// those whose types resolved, as the implementation check reads them; the complete types of its
-  /// applications the rule accepts; and each of its members' types and their applications' complete
-  /// types, a field's arguments' too. What a contribution the rule refuses writes derives nothing.
+  /// applications the rule accepts; each of its members' types and their applications' complete
+  /// types, a field's arguments' too; and the types its values write, the ones the growth graph
+  /// follows. What a contribution the rule refuses writes derives nothing.
   fn push_positions(&self, def: DefId, into: &mut Vec<Position>) {
     let model = self.builder.so_far();
     let union = self.builder.def_kind(def) == Some(DefKind::Union);
-    for part in model.def(def).contributions() {
+    for (index, part) in (0..).zip(model.def(def).contributions()) {
       let judged = accepted(model, self.sources, def, &part);
       if judged == Accepted::Refused {
         continue;
@@ -676,6 +678,12 @@ impl Coercion<'_, '_, '_> {
         for argument in self.builder.member_arguments(member) {
           self.push_member(def, argument, into);
         }
+      }
+      for head in self
+        .raw
+        .followed_heads(model, self.meanings, judged, def, index)
+      {
+        self.push_type(def, head, into);
       }
     }
   }
