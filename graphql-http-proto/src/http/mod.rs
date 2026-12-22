@@ -161,6 +161,20 @@ impl Pulled {
 
 /// Somebody took octets that are not there, which only a defect of this crate or of a parser does.
 const OVERRUN: h1::Error = h1::Error::InvalidState("more octets were consumed than were offered");
+/// Something stands behind a chunk in what its item covers. A form reads the chunk out of the input
+/// and finds it by that end, so it would read other octets.
+const MISPLACED: h1::Error = h1::Error::InvalidState("an item covers octets behind its chunk");
+
+/// Whether `chunk`, which stands in `covered`, is the last of it.
+fn is_last_of(covered: &[u8], chunk: &[u8]) -> bool {
+  covered.as_ptr_range().end == chunk.as_ptr_range().end
+}
+
+/// Whether h1-proto took the end of input and had nothing to say for it. An item there would be the
+/// end of a request, and nobody would read it.
+const fn took_the_end(told: &Result<Option<h1::Item<'_>>, h1::Error>) -> bool {
+  matches!(told, Ok(None))
+}
 
 impl<A: App> Connection<A> {
   /// Reads all that can be read of what is buffered, and answers it, until something is missing.
@@ -215,20 +229,25 @@ impl<A: App> Connection<A> {
     let Some(Http { h1, exchange, .. }) = self.phase.http_mut() else {
       return Pulled::Nothing;
     };
-    let mut items = h1.handle(self.input.buffered());
+    let buffered = self.input.buffered();
+    let mut items = h1.handle(buffered);
     let mut left = 0;
     let pulled = match items.next() {
       Ok(Some(h1::Item::BodyChunk { data, .. })) => {
         if let Some(exchange) = exchange {
           left = exchange.take_content(data);
         }
-        Pulled::Other
+        let covered = buffered.get(..items.consumed()).unwrap_or(buffered);
+        if left == 0 || is_last_of(covered, data) {
+          Pulled::Other
+        } else {
+          Pulled::Failed(MISPLACED)
+        }
       }
       Ok(Some(item)) => Pulled::of(item),
       Ok(None) => Pulled::Nothing,
       Err(error) => Pulled::Failed(error),
     };
-    // A chunk is the last of what its item covers.
     let consumed = items.consumed().saturating_sub(left);
     match self.input.consume(consumed) {
       Ok(()) => pulled,
@@ -259,8 +278,8 @@ impl<A: App> Connection<A> {
       // h1-proto hears of the end of input here and nowhere earlier. From then on it reads as
       // ending, and an answer would state `close` although a whole request waits behind it. Only
       // the next pull can say that a request was cut short.
-      let told = http.h1.handle_eof().is_ok();
-      self.sound(told);
+      let told = http.h1.handle_eof();
+      self.sound(took_the_end(&told));
       return None;
     }
     if http.exchange.is_some() {
@@ -708,3 +727,6 @@ impl<A: App> Connection<A> {
     self.answer(&Answer::last(status), EndReason::Closed);
   }
 }
+
+#[cfg(all(test, feature = "std"))]
+mod tests;
