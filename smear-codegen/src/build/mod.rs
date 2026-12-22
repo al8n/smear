@@ -1,4 +1,4 @@
-//! The `build.rs` helper (design §14): packages in, one Rust file out.
+//! The `build.rs` helper (design §14): packages in, one Rust file out, or one for each of several runs.
 //!
 //! The helper is Sans-I/O as smear is, but for [`Directory`], which reads a directory, and
 //! [`write()`], which writes the file. A [`Schema`] is made from the generator and the packages. It
@@ -36,6 +36,9 @@
 //! A schema's error stops the build with its rendering: `Failed`'s `Debug` writes what its
 //! `Display` writes, which is what a `main` that returns a `Result` prints. A warning is printed as
 //! `cargo:warning=` lines.
+//!
+//! [`write_runs`] writes several trees from one analysis: a run's plan can then find an item in the
+//! tree of an earlier one.
 //!
 //! # Including the output
 //!
@@ -77,10 +80,11 @@
 //! error there names a line of the generated file, and the table leads from it to the schema.
 
 use std::{
+  collections::BTreeSet,
   ffi::OsString,
   fmt, fs,
   io::{self, Write},
-  panic,
+  iter, panic,
   path::{Path, PathBuf},
   sync::atomic::{AtomicUsize, Ordering},
   thread,
@@ -89,9 +93,12 @@ use std::{
 use smear_compiler::graphqlx::{
   Analysis, Bound, Diagnostics, Layout, Limits, Options, Package, SourceFile, Tier, analyze,
 };
-use tokora::diagnostic::{Diagnose, Severity};
+use tokora::diagnostic::{Code, Diagnose, Severity};
 
-use crate::{BaseForm, Generator, Output, Plugin, Run, SpanTable, generate_run, waivers};
+use crate::{
+  BaseForm, CodegenOptions, Generator, Output, Plugin, Run, SpanTable, Written, agree::refusal,
+  generate_run, tree, waivers,
+};
 
 mod directory;
 mod render;
@@ -226,12 +233,18 @@ pub fn write<G: Generator + Sync + ?Sized>(
   options: &Options,
   file_name: &str,
 ) -> Result<PathBuf, Failed> {
-  let Some(dir) = std::env::var_os("OUT_DIR") else {
-    return Err(Failed::new(String::from(
-      "error: `OUT_DIR` is not set: `smear_codegen::build::write` runs in a build script",
-    )));
-  };
-  write_into(Path::new(&dir), schema, limits, options, file_name)
+  write_into(&out_dir()?, schema, limits, options, file_name)
+}
+
+/// The directory cargo gives the build script for its files.
+fn out_dir() -> Result<PathBuf, Failed> {
+  std::env::var_os("OUT_DIR")
+    .map(PathBuf::from)
+    .ok_or_else(|| {
+      Failed::new(String::from(
+        "error: `OUT_DIR` is not set: `smear_codegen::build::write` runs in a build script",
+      ))
+    })
 }
 
 /// Analyzes and generates `schema`, prints each warning as `cargo:warning=` lines, and writes the
@@ -269,9 +282,9 @@ pub fn write_into<G: Generator + Sync + ?Sized>(
   options: &Options,
   file_name: &str,
 ) -> Result<PathBuf, Failed> {
-  let path = dir.join(file_name);
-  let built = on_stack(|| Ok(build(schema, limits, options, &path)))?;
-  publish(built, path, &mut io::stdout())
+  let built = on_stack(|| Ok(build(schema, limits, options, dir, file_name)))?;
+  publish(built, &mut io::stdout())?;
+  Ok(dir.join(file_name))
 }
 
 /// The stack of the build helper's thread, in bytes: 64 MiB. It holds smear's analysis, calibrated
@@ -313,85 +326,263 @@ fn on_stack<T: Send>(work: impl FnOnce() -> Result<T, Failed> + Send) -> Result<
   })
 }
 
-/// What the build's thread answers: owned text, for the caller's thread to write.
-pub(crate) struct Built {
-  /// The lines cargo reads, `cargo:warning=` lines, in order.
-  lines: Vec<String>,
-  /// The file's text, or, when the build fails, the errors rendered.
-  file: Result<String, String>,
-  /// The file's span table as JSON, when there is a file and a table of it.
+/// Analyzes `schema` once, hands the analysis to `runs` on the build's thread, and writes each file
+/// that it generated to `OUT_DIR`: every one of them, or none when a run was refused.
+/// [`write_runs_into`] with the directory cargo gives the build script.
+///
+/// # Errors
+///
+/// [`Failed`], as [`write_runs_into`] says; and when `OUT_DIR` is not set.
+///
+/// # Panics
+///
+/// As [`write_runs_into`] says.
+pub fn write_runs<G: Generator + Sync + ?Sized>(
+  schema: &Schema<'_, G>,
+  limits: &Limits,
+  options: &Options,
+  runs: impl for<'a> FnOnce(&mut Runs<'a>) + Send,
+) -> Result<Vec<PathBuf>, Failed> {
+  write_runs_into(&out_dir()?, schema, limits, options, runs)
+}
+
+/// Analyzes `schema` once, hands the analysis to `runs` on the build's thread, and writes each file
+/// that it generated to `dir`, returning their paths in the order of the runs: every one of them, or
+/// none when a run was refused.
+///
+/// Each run brings its own plugins, and its generator's options name the base's directives as the
+/// schema's do. The reports of the analysis and of every run are one list, in which two equal ones are
+/// shown once. An error of the analysis is passed over only when every run waives it.
+///
+/// Each file, and its span table after it, is written whole or left as it was. They are written one
+/// after another, so a disk that fails between two may leave the first one new.
+///
+/// The thread, its stack and what is printed are as [`write_into`] says.
+///
+/// # Errors
+///
+/// [`Failed`], as [`write_into`] says, for all the files together.
+///
+/// # Panics
+///
+/// If `schema` has plugins of its own, which no run would call; and as [`Runs::run`] says.
+pub fn write_runs_into<G: Generator + Sync + ?Sized>(
+  dir: &Path,
+  schema: &Schema<'_, G>,
+  limits: &Limits,
+  options: &Options,
+  runs: impl for<'a> FnOnce(&mut Runs<'a>) + Send,
+) -> Result<Vec<PathBuf>, Failed> {
+  assert!(
+    schema.plugins.is_empty(),
+    "the schema has plugins of its own, which no run calls: give each run its plugins with \
+     `Run::with_plugins`"
+  );
+  let built = on_stack(|| Ok(build_runs(schema, limits, options, dir, runs)))?;
+  publish(built, &mut io::stdout())
+}
+
+/// The runs of one build, which read one analysis.
+pub struct Runs<'a> {
+  analysis: &'a Analysis,
+  texts: &'a Bound<'a>,
+  limits: &'a Limits,
+  dir: &'a Path,
+  /// The options that the schema's base was added by.
+  base: &'a CodegenOptions,
+  /// The files that the runs were given, and their span tables.
+  paths: BTreeSet<PathBuf>,
+  trees: Vec<Tree>,
+  /// Every run's reports.
+  diagnostics: Diagnostics,
+  /// What the ceiling dropped of them, a block for each file.
+  omitted: Vec<String>,
+  /// The codes that every run so far waives; `None` before the first.
+  waived: Option<Vec<Code>>,
+  runs: usize,
+  /// Whether a run wrote no file.
+  refused: bool,
+}
+
+impl<'a> Runs<'a> {
+  /// The analysis that every run reads.
+  pub const fn analysis(&self) -> &'a Analysis {
+    self.analysis
+  }
+
+  /// Generates one tree for the file `file_name`, and answers what it wrote, which a later run's plan
+  /// takes in. `None` when the run was refused: the build then fails, and no file is written.
+  ///
+  /// # Panics
+  ///
+  /// If `file_name` was given to an earlier run, or is the name of its span table.
+  pub fn run<H: Generator + ?Sized>(
+    &mut self,
+    file_name: &str,
+    run: Run<'_, 'a, H>,
+  ) -> Option<Written<'a>> {
+    let path = self.dir.join(file_name);
+    let fresh = self.paths.insert(table_beside(&path)) && self.paths.insert(path.clone());
+    assert!(
+      fresh,
+      "two runs of this build write the file `{file_name}`, or its span table"
+    );
+    self.runs += 1;
+    let options = run.options();
+    let waives = |code: &Code| options.waived().contains(code) && waivers::waivable(*code);
+    match &mut self.waived {
+      Some(waived) => waived.retain(waives),
+      None => self.waived = Some(options.waived().iter().copied().filter(waives).collect()),
+    }
+
+    let model = self.analysis.model();
+    let named_alike = options.base_form() == self.base.base_form()
+      && options.base_names() == self.base.base_names();
+    if !named_alike {
+      let report = refusal(
+        tree::package_source(model, model.root_package()),
+        "this run's options name the base's directives otherwise than the schema was built with, so \
+         it would read no `@rust`",
+        "give every run the base names of the schema's options",
+      );
+      self.diagnostics.merge(iter::once(report).collect());
+      self.refused = true;
+      return None;
+    }
+
+    let generated = generate_run(run, self.analysis, self.texts);
+    let written = generated.written().cloned();
+    let output = generated.into_output();
+    let warning_count = output.warning_count();
+    let spans = output.spans().map(SpanTable::to_json);
+    let (file, walked) = output.into_parts();
+    if let Some(omitted) = Omitted::of(&walked, warning_count) {
+      let package = model.package(model.root_package()).name();
+      let block = omitted.block(&path, package, self.limits.max_diagnostics());
+      self.omitted.push(block);
+    }
+    self.diagnostics.merge(walked);
+    match file {
+      Some(text) => self.trees.push(Tree { path, text, spans }),
+      None => self.refused = true,
+    }
+    written
+  }
+}
+
+/// One tree of a build: owned text, for the caller's thread to write.
+pub(crate) struct Tree {
+  path: PathBuf,
+  text: String,
+  /// The file's span table as JSON, when there is one.
   spans: Option<String>,
 }
 
-/// [`write_into`]'s computation, on the build's thread: the analysis, the generation, and the text
-/// of every line and of the file, the file's path, `path`, named in them.
+/// What the build's thread answers.
+pub(crate) struct Built {
+  /// The lines cargo reads, `cargo:warning=` lines, in order.
+  lines: Vec<String>,
+  /// The files, or, when the build fails, the errors rendered.
+  files: Result<Vec<Tree>, String>,
+}
+
+/// [`write_into`]'s computation, on the build's thread: [`build_runs`], of one run of the schema's
+/// generator and plugins.
 pub(crate) fn build<G: Generator + ?Sized>(
   schema: &Schema<'_, G>,
   limits: &Limits,
   options: &Options,
-  path: &Path,
+  dir: &Path,
+  file_name: &str,
+) -> Built {
+  build_runs(schema, limits, options, dir, |runs| {
+    let run = Run::new(schema.generator()).with_plugins(&schema.plugins);
+    runs.run(file_name, run);
+  })
+}
+
+/// [`write_runs_into`]'s computation, on the build's thread: the analysis, each generation, and the
+/// text of every line and of every file, with the files' paths named in them.
+pub(crate) fn build_runs<G: Generator + ?Sized>(
+  schema: &Schema<'_, G>,
+  limits: &Limits,
+  options: &Options,
+  dir: &Path,
+  runs: impl for<'a> FnOnce(&mut Runs<'a>),
 ) -> Built {
   let analysis = schema.analyze(limits, options);
-  let output = schema.generate(&analysis);
-  let warning_count = output.warning_count();
-  let spans = output.spans().map(SpanTable::to_json);
-  let (file, walked) = output.into_parts();
-  let model = analysis.model();
-  let omitted = Omitted::of(&walked, warning_count).map(|omitted| {
-    omitted.block(
-      path,
-      model.package(model.root_package()).name(),
-      limits.max_diagnostics(),
-    )
-  });
-  let waived = schema.generator().options().as_ref().waived();
+  let texts = schema.bind(&analysis);
+  let mut all = Runs {
+    analysis: &analysis,
+    texts: &texts,
+    limits,
+    dir,
+    base: schema.generator().options().as_ref(),
+    paths: BTreeSet::new(),
+    trees: Vec::new(),
+    diagnostics: iter::empty().collect(),
+    omitted: Vec::new(),
+    waived: None,
+    runs: 0,
+    refused: false,
+  };
+  runs(&mut all);
+  let Runs {
+    trees,
+    diagnostics: walked,
+    omitted,
+    waived,
+    runs,
+    refused,
+    ..
+  } = all;
 
-  // The analysis's own errors that the run waived are not the user's to read.
+  // The analysis's own errors that every run waived are not the user's to read.
+  let waived = waived.unwrap_or_default();
   let mut diagnostics: Diagnostics = analysis
     .diagnostics()
     .iter()
-    .filter(|diagnostic| {
-      diagnostic.severity() != Severity::Error
-        || !(waived.contains(&diagnostic.code()) && waivers::waivable(diagnostic.code()))
-    })
+    .filter(|report| report.severity() != Severity::Error || !waived.contains(&report.code()))
     .cloned()
     .collect();
   diagnostics.merge(walked);
+  let refused = refused || diagnostics.has_errors();
 
-  let texts = schema.bind(&analysis);
   // Each diagnostic is rendered once: the warnings' lines and a failure's text share the blocks.
-  let blocks = render::blocks(&diagnostics, &texts, model);
-  let lines = warning_lines(&diagnostics, &blocks);
-  match file {
-    None => {
-      let mut rendered = blocks.join("\n");
-      if let Some(omitted) = omitted {
-        if !rendered.is_empty() {
-          rendered.push('\n');
-        }
-        rendered.push_str(&omitted);
-      }
-      Built {
-        lines,
-        file: Err(rendered),
-        spans: None,
-      }
-    }
-    Some(file) => Built {
-      lines: lines
-        .into_iter()
-        .chain(omitted.iter().flat_map(|omitted| cargo_warnings(omitted)))
-        .collect(),
-      file: Ok(file),
-      spans,
-    },
+  let mut blocks = render::blocks(&diagnostics, &texts, analysis.model());
+  if runs > 1 {
+    // What two runs say alike is said once.
+    let (mut told, mut kept) = (BTreeSet::new(), Vec::new());
+    diagnostics = diagnostics
+      .iter()
+      .zip(blocks)
+      .filter(|(_, block)| told.insert(block.clone()))
+      .map(|(report, block)| {
+        kept.push(block);
+        report.clone()
+      })
+      .collect();
+    blocks = kept;
+  }
+  let mut lines = warning_lines(&diagnostics, &blocks);
+  if refused {
+    blocks.extend(omitted);
+    return Built {
+      lines,
+      files: Err(blocks.join("\n")),
+    };
+  }
+  lines.extend(omitted.iter().flat_map(|omitted| cargo_warnings(omitted)));
+  Built {
+    lines,
+    files: Ok(trees),
   }
 }
 
-/// [`write_into`]'s writes, on the caller's thread: `built`'s lines to `out`, then, when the build
-/// did not fail, its file to `path` and then its span table beside it.
-pub(crate) fn publish(built: Built, path: PathBuf, out: &mut dyn Write) -> Result<PathBuf, Failed> {
-  let file = match built.file {
+/// The writes, on the caller's thread: `built`'s lines to `out`, then, when the build did not fail,
+/// each file and then its span table beside it. The files' paths, in order.
+pub(crate) fn publish(built: Built, out: &mut dyn Write) -> Result<Vec<PathBuf>, Failed> {
+  let trees = match built.files {
     // The schema's errors stand first, whatever stdout does.
     Err(rendered) => {
       return Err(match print_lines(out, built.lines) {
@@ -402,22 +593,31 @@ pub(crate) fn publish(built: Built, path: PathBuf, out: &mut dyn Write) -> Resul
         ),
       });
     }
-    Ok(file) => file,
+    Ok(trees) => trees,
   };
   print_lines(out, built.lines).map_err(|error| {
+    let paths: Vec<String> = trees
+      .iter()
+      .map(|tree| tree.path.display().to_string())
+      .collect();
+    let verb = if paths.len() == 1 { "is" } else { "are" };
     Failed::io(
       format!(
-        "error: could not write the warnings to stdout, so {} is not written: {error}",
-        path.display()
+        "error: could not write the warnings to stdout, so {} {verb} not written: {error}",
+        paths.join(", ")
       ),
       error,
     )
   })?;
-  store(&path, file.as_bytes())?;
-  if let Some(spans) = built.spans {
-    store(&table_beside(&path), spans.as_bytes())?;
+  let mut paths = Vec::with_capacity(trees.len());
+  for Tree { path, text, spans } in trees {
+    store(&path, text.as_bytes())?;
+    if let Some(spans) = spans {
+      store(&table_beside(&path), spans.as_bytes())?;
+    }
+    paths.push(path);
   }
-  Ok(path)
+  Ok(paths)
 }
 
 /// [`write_whole`], its failure a [`Failed`] that names `path`.

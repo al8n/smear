@@ -783,9 +783,14 @@ fn a_write_to_stdout_that_fails_is_returned() {
     &[],
   );
   let schema = Schema::new(&generator, &root, &[]);
-  let path = scratch.0.join("out.rs");
-  let built = build(&schema, &Limits::new(), &Options::new(), &path);
-  let failed = publish(built, path, &mut Closed).unwrap_err();
+  let built = build(
+    &schema,
+    &Limits::new(),
+    &Options::new(),
+    &scratch.0,
+    "out.rs",
+  );
+  let failed = publish(built, &mut Closed).unwrap_err();
   assert_eq!(
     failed.io_error().map(std::io::Error::kind),
     Some(std::io::ErrorKind::BrokenPipe)
@@ -804,9 +809,14 @@ fn a_write_to_stdout_that_fails_is_returned() {
     &[],
   );
   let schema = Schema::new(&generator, &root, &[]);
-  let path = scratch.0.join("out.rs");
-  let built = build(&schema, &Limits::new(), &Options::new(), &path);
-  let failed = publish(built, path, &mut Closed).unwrap_err();
+  let built = build(
+    &schema,
+    &Limits::new(),
+    &Options::new(),
+    &scratch.0,
+    "out.rs",
+  );
+  let failed = publish(built, &mut Closed).unwrap_err();
   let text = failed.to_string();
   assert!(
     text.starts_with("warning[smear::codegen::left-out]"),
@@ -1422,11 +1432,16 @@ fn a_failed_build_renders_each_diagnostic_once() {
     &[],
   );
   let schema = Schema::new(&generator, &root, &[]);
-  let path = scratch.0.join("out.rs");
   RENDERED.with(|rendered| rendered.set(0));
-  let built = build(&schema, &Limits::new(), &Options::new(), &path);
+  let built = build(
+    &schema,
+    &Limits::new(),
+    &Options::new(),
+    &scratch.0,
+    "out.rs",
+  );
   let rendered = RENDERED.with(std::cell::Cell::get);
-  let failed = publish(built, path, &mut Vec::new()).unwrap_err();
+  let failed = publish(built, &mut Vec::new()).unwrap_err();
   let text = failed.to_string();
   let warnings = text.matches("\nwarning[").count() + usize::from(text.starts_with("warning["));
   let errors = text.matches("\nerror[").count() + usize::from(text.starts_with("error["));
