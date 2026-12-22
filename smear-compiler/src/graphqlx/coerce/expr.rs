@@ -443,9 +443,9 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// Charges `steps` against `Limits::max_expression_steps` (skipped for built-in library sources).
-  fn charge_expr_steps(&mut self, steps: u64, library: bool) -> bool {
-    if library {
+  /// Charges `steps` against `Limits::max_expression_steps`, as the meter says.
+  fn charge_expr_steps(&mut self, steps: u64) -> bool {
+    if !self.metered {
       return true;
     }
     match u32::try_from(steps) {
@@ -576,33 +576,21 @@ impl Coercion<'_, '_, '_> {
   /// Remember `count_node` has ALREADY added `1` row for `node` before matching `Class::Leaf`.
   /// When the expression succeeds, this adds the remaining `(raw.after - node) - 1` operand rows.
   /// When it fails, no extra rows are added (matching `make_expr`'s single unresolved row).
-  #[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors count_node's own arguments plus the classified Base"
-  )]
   pub(super) fn count_expr(
     &mut self,
     node: u32,
     ty: Option<TyId>,
     base: Base,
     slot: Option<u32>,
-    charged: bool,
-    judged: bool,
   ) -> Result<(), Count> {
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return Ok(());
     };
-    let Some(tree) = self
-      .frames
-      .last()
-      .and_then(|frame| self.raw.trees.get(frame.tree as usize).copied())
-    else {
+    let Some(tree) = self.counted_tree() else {
       return Ok(());
     };
     let Some(target) = ExprTarget::from_base(base) else {
-      if judged {
-        self.misfit();
-      }
+      self.misfit();
       return Ok(());
     };
     let operand_ty = self.operand_ty_of(ty, base);
@@ -621,14 +609,12 @@ impl Coercion<'_, '_, '_> {
           }
           let extra = raw.after.saturating_sub(node).saturating_sub(1);
           if extra > 0 {
-            self.add_rows(extra, charged)?;
+            self.add_rows(extra)?;
           }
           Ok(())
         }
         JudgeExprOutcome::Unfit => {
-          if judged {
-            self.misfit();
-          }
+          self.misfit();
           Ok(())
         }
         JudgeExprOutcome::ExprLimit => Err(Count::PastExpr),
@@ -644,7 +630,7 @@ impl Coercion<'_, '_, '_> {
           }
           let extra = raw.after.saturating_sub(node).saturating_sub(1);
           if extra > 0 {
-            self.add_rows(extra, charged)?;
+            self.add_rows(extra)?;
           }
           Ok(())
         }
@@ -655,9 +641,7 @@ impl Coercion<'_, '_, '_> {
           if self.is_expr_value_limit(fail_idx) {
             return Err(Count::Past);
           }
-          if judged {
-            self.misfit();
-          }
+          self.misfit();
           Ok(())
         }
       }
@@ -797,7 +781,6 @@ impl Coercion<'_, '_, '_> {
     operand_ty: Option<TyId>,
     mut out_nodes: Option<&mut [CachedNode]>,
   ) -> Result<EvalVal, ExprFail> {
-    let library = tree.source < self.supplied;
     let arithmetic = self.types.options().integer_arithmetic();
     let judge = out_nodes.is_none();
 
@@ -932,7 +915,7 @@ impl Coercion<'_, '_, '_> {
             .map_or(SimpleSpan::new(0, 0), |n| n.span);
           let (res_val, out_of_range) = match (target, operand_val) {
             (ExprTarget::Bool, EvalVal::Bool(flag)) => {
-              if !self.charge_expr_steps(1, library) {
+              if !self.charge_expr_steps(1) {
                 return Err(ExprFail::ExprLimit {
                   operator: unary.operator,
                 });
@@ -940,7 +923,7 @@ impl Coercion<'_, '_, '_> {
               (EvalVal::Bool(!flag), false)
             }
             (ExprTarget::Float { single }, EvalVal::Float(v)) => {
-              if !self.charge_expr_steps(1, library) {
+              if !self.charge_expr_steps(1) {
                 return Err(ExprFail::ExprLimit {
                   operator: unary.operator,
                 });
@@ -957,7 +940,7 @@ impl Coercion<'_, '_, '_> {
               EvalVal::Int(a),
             ) => {
               let op_cost = 1u64.saturating_add(a.limb_count());
-              if !self.charge_expr_steps(op_cost, library) {
+              if !self.charge_expr_steps(op_cost) {
                 return Err(ExprFail::ExprLimit {
                   operator: unary.operator,
                 });
@@ -965,7 +948,7 @@ impl Coercion<'_, '_, '_> {
               let res = match unary.op {
                 UnaryOp::Neg => {
                   let r = a.neg();
-                  if !self.charge_expr_steps(r.limb_count(), library) {
+                  if !self.charge_expr_steps(r.limb_count()) {
                     return Err(ExprFail::ExprLimit {
                       operator: unary.operator,
                     });
@@ -987,7 +970,7 @@ impl Coercion<'_, '_, '_> {
                 UnaryOp::Not => {
                   if signed {
                     let r = a.not_signed();
-                    if !self.charge_expr_steps(r.limb_count(), library) {
+                    if !self.charge_expr_steps(r.limb_count()) {
                       return Err(ExprFail::ExprLimit {
                         operator: unary.operator,
                       });
@@ -1018,7 +1001,7 @@ impl Coercion<'_, '_, '_> {
                       });
                     }
                     let res_limbs = a.not_unsigned_result_limbs(width);
-                    if !self.charge_expr_steps(res_limbs, library) {
+                    if !self.charge_expr_steps(res_limbs) {
                       return Err(ExprFail::ExprLimit {
                         operator: unary.operator,
                       });
@@ -1080,7 +1063,7 @@ impl Coercion<'_, '_, '_> {
 
           let (res_val, out_of_range) = match (target, left_val, right_val) {
             (ExprTarget::Float { single }, EvalVal::Float(a), EvalVal::Float(b)) => {
-              if !self.charge_expr_steps(1, library) {
+              if !self.charge_expr_steps(1) {
                 return Err(ExprFail::ExprLimit {
                   operator: binary.operator,
                 });
@@ -1138,7 +1121,7 @@ impl Coercion<'_, '_, '_> {
               EvalVal::OutOfRangeShift(shift_node),
             ) if matches!(binary.op, BinaryOp::Shl | BinaryOp::Shr) => {
               let op_cost = 1u64.saturating_add(a.limb_count());
-              if !self.charge_expr_steps(op_cost, library) {
+              if !self.charge_expr_steps(op_cost) {
                 return Err(ExprFail::ExprLimit {
                   operator: binary.operator,
                 });
@@ -1181,7 +1164,7 @@ impl Coercion<'_, '_, '_> {
                   .saturating_add(a.limb_count())
                   .saturating_add(b.limb_count()),
               };
-              if !self.charge_expr_steps(op_cost, library) {
+              if !self.charge_expr_steps(op_cost) {
                 return Err(ExprFail::ExprLimit {
                   operator: binary.operator,
                 });
@@ -1194,7 +1177,7 @@ impl Coercion<'_, '_, '_> {
                     BinaryOp::Mul => a.mul(&b),
                     _ => unreachable!(),
                   };
-                  if !self.charge_expr_steps(r.limb_count(), library) {
+                  if !self.charge_expr_steps(r.limb_count()) {
                     return Err(ExprFail::ExprLimit {
                       operator: binary.operator,
                     });
@@ -1226,7 +1209,7 @@ impl Coercion<'_, '_, '_> {
                   } else {
                     rem
                   };
-                  if !self.charge_expr_steps(r.limb_count(), library) {
+                  if !self.charge_expr_steps(r.limb_count()) {
                     return Err(ExprFail::ExprLimit {
                       operator: binary.operator,
                     });
@@ -1255,7 +1238,7 @@ impl Coercion<'_, '_, '_> {
                     BinaryOp::BitXor => a.bitxor(&b),
                     _ => unreachable!(),
                   };
-                  if !self.charge_expr_steps(r.limb_count(), library) {
+                  if !self.charge_expr_steps(r.limb_count()) {
                     return Err(ExprFail::ExprLimit {
                       operator: binary.operator,
                     });
@@ -1274,7 +1257,7 @@ impl Coercion<'_, '_, '_> {
                   };
                   if arithmetic == IntegerArithmetic::Rust {
                     let plan = a.plan_shl_rust(shift, signed, width);
-                    if !self.charge_expr_steps(plan.result_limbs(), library) {
+                    if !self.charge_expr_steps(plan.result_limbs()) {
                       return Err(ExprFail::ExprLimit {
                         operator: binary.operator,
                       });
@@ -1302,7 +1285,7 @@ impl Coercion<'_, '_, '_> {
                     } else {
                       a.bit_length().saturating_add(u64::from(shift)).div_ceil(64)
                     };
-                    if !self.charge_expr_steps(res_limbs, library) {
+                    if !self.charge_expr_steps(res_limbs) {
                       return Err(ExprFail::ExprLimit {
                         operator: binary.operator,
                       });
@@ -1321,7 +1304,7 @@ impl Coercion<'_, '_, '_> {
                     });
                   };
                   let r = a.shr_floor(shift);
-                  if !self.charge_expr_steps(r.limb_count(), library) {
+                  if !self.charge_expr_steps(r.limb_count()) {
                     return Err(ExprFail::ExprLimit {
                       operator: binary.operator,
                     });

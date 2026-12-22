@@ -946,7 +946,7 @@ impl Coercion<'_, '_, '_> {
       let Some(&Position { place, ty, .. }) = building.positions.get(index as usize) else {
         break;
       };
-      if let Some(under) = self.rebuilt(ty, node.ty, node.def, false)? {
+      if let Some(under) = self.rebuilt(ty, node.ty, node.def)? {
         self.collect(building, under, place)?;
       }
     }

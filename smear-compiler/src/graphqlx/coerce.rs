@@ -602,6 +602,7 @@ pub(crate) fn coerce(
     objects: BTreeMap::new(),
     entries: Vec::new(),
     supplied: sources.package_sources(ROOT).start(),
+    metered: true,
     values: Counter::new(max_steps),
     expr_steps: Counter::new(max_expr_steps),
     rebuilds: BTreeMap::new(),
@@ -704,6 +705,7 @@ pub(crate) fn coerce(
     }
   }
   coercion.checking_instantiations = true;
+  coercion.metered = true;
   coercion.instantiations();
   coercion.derived();
   debug_assert_eq!(
@@ -792,14 +794,12 @@ enum Left {
   Maybe,
 }
 
-/// An application whose arguments are being merged: its id, its directive's path, whether the
-/// built-in library wrote it, and its type with its directive, the instantiation its arguments are
-/// read under, when it has its directive's.
+/// An application whose arguments are being merged: its id, its directive's path, and its type with
+/// its directive, the instantiation its arguments are read under, when it has its directive's.
 #[derive(Clone, Copy)]
 struct Applying {
   application: ApplicationId,
   at: Location,
-  library: bool,
   env: Option<(TyId, DefId)>,
 }
 
@@ -1773,6 +1773,10 @@ struct Coercion<'c, 'p, 'x> {
   entries: Vec<ObjectEntry>,
   /// The first source of a supplied package: every source below it is the built-in library's.
   supplied: u32,
+  /// Whether what is read now is paid for. A written value and an application each set it where
+  /// they are entered, by who writes them: the built-in library's cost nothing, and neither does
+  /// anything read for them. What is checked once the walk has ended is always paid for.
+  metered: bool,
   /// `Limits::max_value_steps`, and the steps spent: completing values, and reading types and
   /// counting under type arguments.
   values: Counter,
@@ -1999,19 +2003,14 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// The type `member`'s value takes under `env`, when it is given: a named type of `owner`, the
-  /// member's own definition, whose arguments the member's type is read under, `library` when the
-  /// built-in library writes what asks. A type written closed, or with no `env`, is the type as
-  /// instantiation typed it, with the `!` it is written with; one that names `owner`'s parameters
-  /// is rebuilt with `env`'s arguments in their place, a step of `Limits::max_value_steps` for its
-  /// root and one for each argument or element of a node rebuilt, each new type completed as an
-  /// occurrence's is, with its own `!`. A rebuild is remembered by the written type and `env`'s
-  /// nullable form, whose arguments are its own, what stopped it included: a second costs nothing.
-  fn under(
-    &mut self,
-    member: MemberId,
-    env: Option<(TyId, DefId)>,
-    library: bool,
-  ) -> Result<Expected, Stop> {
+  /// member's own definition, whose arguments the member's type is read under. A type written
+  /// closed, or with no `env`, is the type as instantiation typed it, with the `!` it is written
+  /// with; one that names `owner`'s parameters is rebuilt with `env`'s arguments in their place,
+  /// charged as the meter says, a step of `Limits::max_value_steps` for its root and one for each
+  /// argument or element of a node rebuilt, each new type completed as an occurrence's is, with its
+  /// own `!`. A rebuild is remembered by the written type and `env`'s nullable form, whose
+  /// arguments are its own, what stopped it included: a second costs nothing.
+  fn under(&mut self, member: MemberId, env: Option<(TyId, DefId)>) -> Result<Expected, Stop> {
     let unbuilt = self.written_expected(member);
     let (Some(written), Some((env, owner))) = (unbuilt.ty, env) else {
       return Ok(unbuilt);
@@ -2022,7 +2021,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     if !self.is_named(env, owner) {
       return Ok(unbuilt);
     }
-    Ok(match self.rebuilt(written, env, owner, library)? {
+    Ok(match self.rebuilt(written, env, owner)? {
       Some(ty) => Expected {
         ty: Some(ty),
         rebuilt: true,
@@ -2033,18 +2032,12 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// `written`, a type that names type parameters of `owner`, with the arguments of `env`, a named
-  /// type of `owner`, in their place, `library` when the built-in library writes what asks: rebuilt
-  /// the first time it is asked, a step of `Limits::max_value_steps` for the root and one for each
-  /// argument or element of a node rebuilt, and remembered by `written` and `env`'s nullable form,
-  /// what stopped it included. `None` when it names no parameter of `owner`. A rebuild remembered
-  /// reads none of `env`'s arguments.
-  fn rebuilt(
-    &mut self,
-    written: TyId,
-    env: TyId,
-    owner: DefId,
-    library: bool,
-  ) -> Result<Option<TyId>, Stop> {
+  /// type of `owner`, in their place: rebuilt the first time it is asked, charged as the meter
+  /// says, a step of `Limits::max_value_steps` for the root and one for each argument or element of
+  /// a node rebuilt, and remembered by `written` and `env`'s nullable form, what stopped it
+  /// included. `None` when it names no parameter of `owner`. A rebuild remembered reads none of
+  /// `env`'s arguments.
+  fn rebuilt(&mut self, written: TyId, env: TyId, owner: DefId) -> Result<Option<TyId>, Stop> {
     let nullable = self.nullable(env, owner);
     let key = RebuildKey {
       written,
@@ -2056,7 +2049,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let made = self.types.derived.rebuild(
       self.builder,
       &mut self.values,
-      library,
+      !self.metered,
       written,
       nullable,
       owner,
@@ -2381,7 +2374,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       if !self.charge(1) {
         return Checked::Stopped(CoerceStop::ValueSteps);
       }
-      let under = match self.rebuilt(recorded.ty, ty, def, false) {
+      let under = match self.rebuilt(recorded.ty, ty, def) {
         Ok(Some(under)) => under,
         Ok(None) => continue,
         Err(stop) => return Checked::Stopped(CoerceStop::from_stop(stop)),
@@ -2399,7 +2392,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           continue;
         }
       };
-      match self.count(tree, Some(under), true, true) {
+      match self.count(tree, Some(under), true) {
         Count::Rows(_) | Count::Poisoned | Count::Counting => {
           if self.unfit.contains(&CountKey {
             tree,
@@ -2580,10 +2573,10 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// The arguments of `application`, in its directive's order: its written run, found by one binary
   /// search, merged with its directive's listed run. A written argument is coerced as written. A
   /// listed one it leaves out is filled with a copy of its default, or, required, reported left
-  /// out, each charged first, but on an application the built-in library writes. With no complete
-  /// type arguments, the listed ones that may be required are passed over, each run of them at
-  /// once. Once a charge fails the application is reported once, at its path, and its written run
-  /// alone is read on. An application whose directive did not resolve has no argument.
+  /// out, each charged first, as the meter says. With no complete type arguments, the listed ones
+  /// that may be required are passed over, each run of them at once. Once a charge fails the
+  /// application is reported once, at its path, and its written run alone is read on. An
+  /// application whose directive did not resolve has no argument.
   fn application(&mut self, application: ApplicationId) {
     let mut written = self
       .raw
@@ -2608,7 +2601,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       .map_or((0, 0), |entry: DirectiveRun| {
         (entry.run.start as usize, entry.run.end as usize)
       });
-    let library = at.source() < self.supplied;
+    self.metered = at.source() >= self.supplied;
     // Its directive's instantiation, when it has one: its arguments are read under it.
     let env = match (directive, self.builder.application_ty(application)) {
       (Some(def), Some(ty)) if self.is_named(ty, def) => Some((ty, def)),
@@ -2617,7 +2610,6 @@ impl<'p> Coercion<'_, 'p, '_> {
     let applying = Applying {
       application,
       at,
-      library,
       env,
     };
     let mut starved = false;
@@ -2668,37 +2660,35 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// Does what `left`, an argument the application `applying` says leaves out, asks, its type read
   /// under the application's type arguments: a copy of its default, as [`ask`](Self::ask) says;
-  /// required, a report that it is left out; and one that may be required, a step, then that
-  /// report when its type under the arguments is non-null, recorded for each instantiation to
-  /// check when that type is a nullable type parameter of the generic definition the walk is in,
-  /// and passed over with no step when the application has no complete type arguments. Where that
-  /// parameter is a collection's key or element, which every instantiation makes non-null, the
-  /// argument is required in each: it is reported at the application, once, and recorded for none.
-  /// Each is charged first, but on an application the built-in library writes. A copy under the
-  /// arguments that does not fit them is reported at the application, the first of its arguments'
-  /// copies alone, as `reported` keeps, and so is a default left absent, its copy holding a copy of
-  /// itself, whose count reached a node that does not fit them. Under open type arguments, a copy
-  /// that is a whole `null` no instantiation takes does not fit them, and is recorded for none; any
-  /// other is recorded for each instantiation to check once it is made, or left absent and judged
-  /// all the same, and for none when a budget keeps it from being made, the argument then absent
-  /// and the application reported. A copy of a default its declaration refuses, such a `null`, is
-  /// judged and charged as any other, but that declaration owns its report, and it is recorded for
-  /// none. A default lowering refused is read under no type arguments: its copy is one row of the
-  /// type the argument is written with, which fits, and no type is rebuilt for it. Answers
-  /// `false`, and reports the application once, when the budget, or `Limits::max_values` for a
-  /// copy's values, cannot pay, or when a type the argument takes cannot be built under the
-  /// arguments.
+  /// required, a report that it is left out; and one that may be required, a step, then that report
+  /// when its type under the arguments is non-null, recorded for each instantiation to check when
+  /// that type is a nullable type parameter of the generic definition the walk is in, and passed
+  /// over with no step when the application has no complete type arguments. Where that parameter is
+  /// a collection's key or element, which every instantiation makes non-null, the argument is
+  /// required in each: it is reported at the application, once, and recorded for none. Each is
+  /// charged first, as the meter says. A copy under the arguments that does not fit them is
+  /// reported at the application, the first of its arguments' copies alone, as `reported` keeps,
+  /// and so is a default left absent, its copy holding a copy of itself, whose count reached a node
+  /// that does not fit them. Under open type arguments, a copy that is a whole `null` no
+  /// instantiation takes does not fit them, and is recorded for none; any other is recorded for
+  /// each instantiation to check once it is made, or left absent and judged all the same, and for
+  /// none when a budget keeps it from being made, the argument then absent and the application
+  /// reported. A copy of a default its declaration refuses, such a `null`, is judged and charged as
+  /// any other, but that declaration owns its report, and it is recorded for none. A default
+  /// lowering refused is read under no type arguments: its copy is one row of the type the argument
+  /// is written with, which fits, and no type is rebuilt for it. Answers `false`, and reports the
+  /// application once, when the budget, or `Limits::max_values` for a copy's values, cannot pay, or
+  /// when a type the argument takes cannot be built under the arguments.
   fn left_out(&mut self, applying: Applying, left: Listed, reported: &mut bool) -> bool {
     let Applying {
       application,
       at,
-      library,
       env,
     } = applying;
     let tree = match left.left {
       Left::Default(tree) => tree,
       Left::Required => {
-        if !library && !self.charge(1) {
+        if !self.charge(1) {
           self.starved(at, Stop::Steps);
           return false;
         }
@@ -2709,11 +2699,11 @@ impl<'p> Coercion<'_, 'p, '_> {
         if env.is_none() {
           return true;
         }
-        if !library && !self.charge(1) {
+        if !self.charge(1) {
           self.starved(at, Stop::Steps);
           return false;
         }
-        return match self.under(left.argument, env, library) {
+        return match self.under(left.argument, env) {
           Ok(expected) => {
             if expected.non_null {
               self.missing(application, left.argument, at);
@@ -2741,7 +2731,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let expected = if self.refused_tree(tree) {
       self.written_expected(left.argument)
     } else {
-      match self.under(left.argument, env, library) {
+      match self.under(left.argument, env) {
         Ok(expected) => expected,
         Err(stop) => {
           self.starved(at, stop);
@@ -2753,7 +2743,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     // A default its declaration refuses, such a `null`, is that declaration's to report: its copy
     // is judged and charged as any other, and reports nothing.
     let owned = self.owned(left.argument, tree);
-    let (rows, fits) = match self.ask(tree, ty, library, expected.rebuilt) {
+    let (rows, fits) = match self.ask(tree, ty, expected.rebuilt) {
       Asked::Copy(CopiedRows { rows, fits }) => (Some(rows), fits),
       // Absent, its copy holding a copy of itself: what its count reached is judged all the same.
       Asked::Absent(AbsentRows { fits }) => (None, fits),
@@ -2942,31 +2932,30 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.inputs.get(at).copied()
   }
 
-  /// What asking for the default whose tree is `tree`, of the type `ty`, where it is left out
-  /// does, the asker the built-in library's when `library`: its count is asked for, and charged
-  /// unless `library`. A count made already is read first, a step, as a count's own reads are,
-  /// paid before the count is used and apart from the rows a copy then pays; one that cannot be
-  /// paid starves the asker. Exact, its rows are charged, all or none, as steps and as values of
-  /// `Limits::max_values` alike, the steps asked first, and a copy is made: steps that cannot be
-  /// paid starve the asker, and values that cannot leave it full. Past the budget, the asker is
-  /// starved; a default that needs itself costs one step and is absent, and makes no value.
-  /// Steps its count's reads paid stay spent whatever the copy. `judged` when `ty` is not the type
-  /// the default is written against: the count then judges whether the copy fits it, and whether
-  /// what an absent one's count reached fits it. A default lowering refused is one row, which fits
-  /// whatever the type: no count of it is read or made, and its copy's row is charged as every
-  /// copy's rows are.
-  fn ask(&mut self, tree: u32, ty: Option<TyId>, library: bool, judged: bool) -> Asked {
+  /// What asking for the default whose tree is `tree`, of the type `ty`, where it is left out does:
+  /// its count is asked for, and charged as the meter says. A count made already is read first, a
+  /// step, as a count's own reads are, paid before the count is used and apart from the rows a copy
+  /// then pays; one that cannot be paid starves the asker. Exact, its rows are charged, all or
+  /// none, as steps and as values of `Limits::max_values` alike, the steps asked first, and a copy
+  /// is made: steps that cannot be paid starve the asker, and values that cannot leave it full.
+  /// Past the budget, the asker is starved; a default that needs itself costs one step and is
+  /// absent, and makes no value. Steps its count's reads paid stay spent whatever the copy.
+  /// `judged` when `ty` is not the type the default is written against: the count then judges
+  /// whether the copy fits it, and whether what an absent one's count reached fits it. A default
+  /// lowering refused is one row, which fits whatever the type: no count of it is read or made, and
+  /// its copy's row is charged as every copy's rows are.
+  fn ask(&mut self, tree: u32, ty: Option<TyId>, judged: bool) -> Asked {
     let counted = if self.refused_tree(tree) {
       Count::Rows(1)
     } else {
-      if !library && self.counts.contains_key(&CountKey { tree, ty }) && !self.charge(1) {
+      if self.counts.contains_key(&CountKey { tree, ty }) && !self.charge(1) {
         return Asked::Starved;
       }
-      self.count(tree, ty, !library, judged)
+      self.count(tree, ty, judged)
     };
     match counted {
       Count::Rows(rows) => {
-        if !library && let Err(budget) = self.charge_rows(rows) {
+        if let Err(budget) = self.charge_rows(rows) {
           return match budget {
             Budget::Steps => Asked::Starved,
             Budget::Values => Asked::Full,
@@ -2983,7 +2972,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       Count::Unbuilt(limit) => Asked::Unbuilt(limit),
       // A count asked for is never one being made: a count makes no copy and asks for none.
       Count::Poisoned | Count::Counting => {
-        if !library && !self.charge(1) {
+        if !self.charge(1) {
           return Asked::Starved;
         }
         Asked::Absent(AbsentRows {
@@ -2999,16 +2988,16 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// its tree's written nodes through [`classify`](Self::classify), as a copy makes them: one row
   /// each, a list's elements, a lone value's levels of list from its type and then the value
   /// against the type under them, and the fields an object literal sets; and for each default an
-  /// object literal leaves out, a step charged when `charged` before anything is pushed for it,
+  /// object literal leaves out, a step charged as the meter says before anything is pushed for it,
   /// then a read of that default's count, or, for a default lowering refused, one row, which fits,
   /// with no read and no type rebuilt for it. A read of a kept count adds its rows; of one not
   /// counted yet, opens its frame.
   ///
   /// A frame with nothing left is exact, kept, and its rows added to the frame that read it. A
-  /// verdict is every open frame's, each reading the one above it: a read of one past the budget,
-  /// a read that cannot be paid for, and rows that pass `u32::MAX`, or `Limits::max_value_steps`
-  /// when `charged`, are past it. So a count past the budget is never added up further, and an
-  /// exact one is exact whatever the limit.
+  /// verdict is every open frame's, each reading the one above it: a read of one past the budget, a
+  /// read that cannot be paid for, and rows that pass `u32::MAX`, or `Limits::max_value_steps` when
+  /// what is read is paid for, are past it. So a count past the budget is never added up further,
+  /// and an exact one is exact whatever the limit.
   ///
   /// A read of a count being made, or of a poisoned one, poisons the frame that reads it, and
   /// so every frame on the way to it, each when the frame above it ends: its copy would hold a
@@ -3028,7 +3017,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// fits: its default was judged where it is written. A default its declaration refuses is judged
   /// and charged all the same, but what its copy does not fit is that declaration's, and makes no
   /// copy that holds it not fit. What does not fit is kept beside the count.
-  fn count(&mut self, tree: u32, ty: Option<TyId>, charged: bool, judged: bool) -> Count {
+  fn count(&mut self, tree: u32, ty: Option<TyId>, judged: bool) -> Count {
     if let Some(&kept) = self.counts.get(&CountKey { tree, ty }) {
       return kept;
     }
@@ -3072,7 +3061,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           self.poison();
           continue;
         }
-        if let Err(verdict) = self.add_rows(frame.rows, charged) {
+        if let Err(verdict) = self.add_rows(frame.rows) {
           return self.verdict(verdict);
         }
         continue;
@@ -3086,7 +3075,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           ty,
           slot,
           paid,
-        }) => self.count_node(node, ty, slot, charged, paid),
+        }) => self.count_node(node, ty, slot, paid),
         // A poisoned frame makes no copy, and a default its type is written against holds nothing
         // it judges: the read is passed over.
         Counted::Fill(FillCount { judged: false, .. }) if self.poisoned() => Ok(()),
@@ -3101,7 +3090,7 @@ impl<'p> Coercion<'_, 'p, '_> {
               if !owned && self.unfit.contains(&CountKey { tree, ty }) {
                 self.misfit_by(CountKey { tree, ty });
               }
-              self.add_rows(rows, charged)
+              self.add_rows(rows)
             }
             // The read is cut: the copy would hold a copy of itself. The count's first meeting
             // reports the cycle.
@@ -3132,7 +3121,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           held,
           node,
           of,
-        }) => match self.held_once(start, held, charged) {
+        }) => match self.held_once(start, held) {
           Ok(once) => {
             // What a search finds depends on its literal and the type its identities are read
             // against alone, and is kept by the two.
@@ -3372,10 +3361,21 @@ impl<'p> Coercion<'_, 'p, '_> {
       .is_some_and(|frame: &Frame| frame.poisoned)
   }
 
-  /// Adds `rows` to the default being counted on top: a sum past `u32::MAX`, or, when `charged`,
-  /// past `Limits::max_value_steps`, is past the budget. A poisoned one adds nothing: it makes no
-  /// copy.
-  fn add_rows(&mut self, rows: u32, charged: bool) -> Result<(), Count> {
+  /// Whether the default counted on top is judged.
+  fn judged(&self) -> bool {
+    self.frames.last().is_some_and(|frame: &Frame| frame.judged)
+  }
+
+  /// The tree of the default counted on top.
+  fn counted_tree(&self) -> Option<RawTree> {
+    let frame = self.frames.last()?;
+    self.raw.trees.get(frame.tree as usize).copied()
+  }
+
+  /// Adds `rows` to the default being counted on top: a sum past `u32::MAX`, or, when what is read
+  /// is paid for, past `Limits::max_value_steps`, is past the budget. A poisoned one adds nothing:
+  /// it makes no copy.
+  fn add_rows(&mut self, rows: u32) -> Result<(), Count> {
     let max = self.values.max();
     let Some(frame) = self.frames.last_mut() else {
       return Ok(());
@@ -3384,7 +3384,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       return Ok(());
     }
     match frame.rows.checked_add(rows) {
-      Some(sum) if !charged || sum <= max => {
+      Some(sum) if !self.metered || sum <= max => {
         frame.rows = sum;
         Ok(())
       }
@@ -3401,24 +3401,22 @@ impl<'p> Coercion<'_, 'p, '_> {
     node: u32,
     ty: Option<TyId>,
     slot: Option<u32>,
-    charged: bool,
     paid: bool,
   ) -> Result<(), Count> {
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return Ok(());
     };
-    let judged = self.frames.last().is_some_and(|frame: &Frame| frame.judged);
+    let judged = self.judged();
     // Under a type its default is not written against, a node is a step, paid before it is
     // scheduled, and so before it is counted: its source paid for it under that type alone. A
     // frame's root, and a lone value counted again under its lists, are paid here, as they are
     // counted; a child where its parent schedules it, so that no work is queued that a verdict
     // could discard unpaid.
-    let pay = judged && charged;
-    if pay && !paid && !self.charge(1) {
+    if judged && !paid && !self.charge(1) {
       return Err(Count::Past);
     }
     if self.raw.is_block(node) && self.is_kept_scalar_ty(ty) {
-      self.add_rows(1, charged)?;
+      self.add_rows(1)?;
       if judged {
         self.misfit();
       }
@@ -3427,24 +3425,21 @@ impl<'p> Coercion<'_, 'p, '_> {
     if let RawKind::Path(row) = raw.kind
       && self.constants.is_some()
       && let Some(closed_ty) = ty.filter(|&t| self.takes_value(Some(t)))
-      && let Some(tree) = self
-        .frames
-        .last()
-        .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied())
+      && let Some(tree) = self.counted_tree()
     {
       match self.lookup_constant(row, tree) {
         ConstantLookup::Found(const_def) => {
-          return self.count_constant_use(row, closed_ty, tree, const_def, slot, charged, judged);
+          return self.count_constant_use(row, closed_ty, const_def, slot);
         }
         ConstantLookup::Ambiguous(ambig) => {
           self.report_ambiguous_constant_once(row, ambig);
-          self.add_rows(1, charged)?;
+          self.add_rows(1)?;
           return Ok(());
         }
         ConstantLookup::NotConstant => {}
       }
     }
-    self.add_rows(1, charged)?;
+    self.add_rows(1)?;
     match self.classify(raw.kind, ty) {
       // A value lowering refused is one row of its copy, and fits whatever the type.
       Class::NoValue | Class::Null | Class::Refused => {}
@@ -3456,7 +3451,7 @@ impl<'p> Coercion<'_, 'p, '_> {
               self.misfit();
             }
           } else {
-            self.count_expr(node, ty, base, slot, charged, judged)?;
+            self.count_expr(node, ty, base, slot)?;
           }
         } else if judged {
           self.judge_leaf(node, ty, base, slot)?;
@@ -3467,7 +3462,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           key: element,
           value: element,
         };
-        self.count_items(node, raw, types, None, pay)?;
+        self.count_items(node, raw, types, None)?;
       }
       Class::Set(element) => {
         let searched = judged.then_some((Held::Set, element));
@@ -3475,12 +3470,12 @@ impl<'p> Coercion<'_, 'p, '_> {
           key: element,
           value: element,
         };
-        self.count_items(node, raw, types, searched, pay)?;
+        self.count_items(node, raw, types, searched)?;
       }
       Class::Map(types) => {
         // A last key with no value is dropped, as the copy drops it: looked at, it is paid for.
         let searched = judged.then_some((Held::Map, types.key));
-        if self.count_items(node, raw, types, searched, pay)? % 2 == 1 {
+        if self.count_items(node, raw, types, searched)? % 2 == 1 {
           let _ = self.counting.pop();
         }
       }
@@ -3489,11 +3484,11 @@ impl<'p> Coercion<'_, 'p, '_> {
           depth: levels,
           element: under,
         } = self.list_levels(element);
-        self.add_rows(levels, charged)?;
+        self.add_rows(levels)?;
         if self.is_list(under) {
           // A list type whose element was not interned before it, which interning never makes:
           // the value is one row more, and nothing is under it.
-          self.add_rows(1, charged)?;
+          self.add_rows(1)?;
         } else {
           // Counted next, before anything else is scheduled: it pays its step as it is counted.
           self.counting.push(Counted::Node(NodeCount {
@@ -3506,32 +3501,25 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       Class::Object(ObjectClass { def, first }) => {
         // Each field the literal writes is a step the first time it is read against `def`.
-        let fields = self
-          .fields_of(node, def, first, charged)
-          .ok_or(Count::Past)?;
+        let fields = self.fields_of(node, def, first).ok_or(Count::Past)?;
         // Each field the literal sets is a node this count schedules below: in a judged count its
         // step is paid here, all of them at once and before any is looked at, so that neither the
         // search for the required fields nor a field whose type cannot be built leaves work done
         // that no step paid for.
-        if pay && !self.charge(fields.len) {
+        if judged && !self.charge(fields.len) {
           return Err(Count::Past);
         }
         // Each field's type is read under the object's type arguments, as the copy reads it.
         let env = ty.map(|ty: TyId| (ty, def));
-        let tree = self
-          .frames
-          .last()
-          .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied());
-        if judged && !self.object_fits(def, fields, charged, env, tree)? {
+        let tree = self.counted_tree();
+        if judged && !self.object_fits(def, fields, env, tree)? {
           self.misfit();
         }
         let mut merge = self.merge(def, fields);
         while let Some(next) = self.next(&mut merge) {
           match next {
             Next::Set(set) => {
-              let expected = self
-                .under(set.field, env, !charged)
-                .map_err(unbuilt_count)?;
+              let expected = self.under(set.field, env).map_err(unbuilt_count)?;
               self.counting.push(Counted::Node(NodeCount {
                 node: set.node,
                 ty: expected.ty,
@@ -3543,16 +3531,16 @@ impl<'p> Coercion<'_, 'p, '_> {
               // Each default left out is a step, paid before anything is pushed or added for it:
               // no charge covers work done before it, and a count's walk is bounded by its steps
               // however many defaults it passes.
-              if charged && !self.charge(1) {
+              if !self.charge(1) {
                 return Err(Count::Past);
               }
               if self.refused_tree(tree) {
                 // A default lowering refused is one row of the copy, which fits whatever the type:
                 // counted here, with no read and no type rebuilt for it, as the copy makes it
                 // under no type arguments.
-                self.add_rows(1, charged)?;
+                self.add_rows(1)?;
               } else {
-                let expected = self.under(field, env, !charged).map_err(unbuilt_count)?;
+                let expected = self.under(field, env).map_err(unbuilt_count)?;
                 self.counting.push(Counted::Fill(FillCount {
                   tree,
                   ty: expected.ty,
@@ -3579,11 +3567,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     base: Base,
     slot: Option<u32>,
   ) -> Result<(), Count> {
-    let tree = self
-      .frames
-      .last()
-      .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied());
-    let Some(tree) = tree else {
+    let Some(tree) = self.counted_tree() else {
       return Ok(());
     };
     match self.leaf(None, node, tree, base, slot.is_some()) {
@@ -3649,7 +3633,6 @@ impl<'p> Coercion<'_, 'p, '_> {
     &mut self,
     def: DefId,
     fields: Fields,
-    charged: bool,
     env: Option<(TyId, DefId)>,
     tree: Option<RawTree>,
   ) -> Result<bool, Count> {
@@ -3668,9 +3651,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           && matches!(self.kind(first_set.node), RawKind::Path(_))
           && let Some(tree) = tree
         {
-          let expected = self
-            .under(first_set.field, env, !charged)
-            .map_err(unbuilt_count)?;
+          let expected = self.under(first_set.field, env).map_err(unbuilt_count)?;
           if self.is_null_value(first_set.node, expected.ty, tree) {
             return Ok(false);
           }
@@ -3701,15 +3682,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       if set < set_end && self.set_field_at(set) == Some(field) {
         continue;
       }
-      if charged && !self.charge(1) {
+      if !self.charge(1) {
         return Err(Count::Past);
       }
-      if maybe
-        && !self
-          .under(field, env, !charged)
-          .map_err(unbuilt_count)?
-          .non_null
-      {
+      if maybe && !self.under(field, env).map_err(unbuilt_count)?.non_null {
         continue;
       }
       return Ok(false);
@@ -3719,9 +3695,9 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// Whether the elements of a set, or the keys of a map, as `held` says, whose identities are the
   /// slots from `start` on, hold none twice: each identity rendered once, the shared kernel finding
-  /// the first of each. When `charged`, each rendering pays a step of `Limits::max_value_steps` for
-  /// each `RENDERED` bytes it renders, or part of them, before it is made, and one the budget cannot
-  /// pay for ends the search past it. The slots are let go.
+  /// the first of each. Each rendering pays, as the meter says, a step of `Limits::max_value_steps`
+  /// for each `RENDERED` bytes it renders, or part of them, before it is made, and one the budget
+  /// cannot pay for ends the search past it. The slots are let go.
   ///
   /// The comparisons are paid for by the renderings. Two identities compared read no more than the
   /// shorter of the two, and an identity is compared with at most the sixty-four before it while
@@ -3729,7 +3705,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// sorts: a bounded multiple of the bytes rendered. A literal is searched once against each type
   /// its identities are read against, its verdict kept by the two, so no comparison is made again
   /// without its renderings.
-  fn held_once(&mut self, start: u32, held: Held, charged: bool) -> Result<bool, Count> {
+  fn held_once(&mut self, start: u32, held: Held) -> Result<bool, Count> {
     let step = match held {
       Held::Map => 2,
       Held::List | Held::Set => 1,
@@ -3741,7 +3717,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       let Some(ident) = ident else {
         continue;
       };
-      if charged && !self.charge(dense(self.rendered_len(ident).div_ceil(RENDERED))) {
+      if !self.charge(dense(self.rendered_len(ident).div_ceil(RENDERED))) {
         self.held.truncate(start as usize);
         if start == 0 {
           self.judge_expr_bytes.clear();
@@ -3880,17 +3856,17 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// element's. When `searched` says the node is a set
   /// or a map a judged count searches, and the type its identities are read against, each child
   /// has a slot for its identity, under the entry that searches them; unless a search of the node
-  /// against that type was made already, whose verdict is read instead. When `pay`, each child is
-  /// a step, charged before it is looked at, and pushed paid: a budget that cannot pay is past it,
-  /// and nothing more is pushed. Answers how many it pushed.
+  /// against that type was made already, whose verdict is read instead. In a judged count each child
+  /// is a step, charged before it is looked at, and pushed paid: a budget that cannot pay is past
+  /// it, and nothing more is pushed. Answers how many it pushed.
   fn count_items(
     &mut self,
     node: u32,
     raw: RawNode,
     types: MapTypes,
     searched: Option<(Held, TyId)>,
-    pay: bool,
   ) -> Result<u32, Count> {
+    let judged = self.judged();
     let mut slots = false;
     if let Some((held, of)) = searched {
       match self.searched.get(&SearchKey { node, ty: of }).copied() {
@@ -3911,7 +3887,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let mut pushed: u32 = 0;
     let mut child = node.saturating_add(1);
     while child < raw.after {
-      if pay && !self.charge(1) {
+      if judged && !self.charge(1) {
         return Err(Count::Past);
       }
       let ty = if pushed % 2 == 1 {
@@ -4380,7 +4356,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       return;
     }
-    let expected = match self.under(argument.argument, applying.env, applying.library) {
+    let expected = match self.under(argument.argument, applying.env) {
       Ok(expected) => expected,
       Err(stop) => {
         let written = self.member_type(argument.argument);
@@ -4517,6 +4493,10 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// in pre-order. Answers the value's id, `None` for a tree lowering did not make.
   fn value(&mut self, tree: u32, ty: Option<TyId>, mode: Mode) -> Option<ValueId> {
     let tree = self.raw.trees.get(tree as usize).copied()?;
+    // A copy is its asker's to pay for, whoever wrote the default.
+    if mode.written() {
+      self.metered = tree.source >= self.supplied;
+    }
     let base = self.items.len();
     self.stack.push(Task::Make(Making {
       node: tree.root,
@@ -4641,9 +4621,9 @@ impl<'p> Coercion<'_, 'p, '_> {
       ),
       Class::Map(types) => self.open_items(id, making, Held::Map, types),
       Class::Lone(element) => {
-        // A level is a step and a value, where a supplied package writes it; a copy's levels are
-        // among the rows its count charged.
-        let paid = if mode.written() && source >= self.supplied {
+        // A level is a step and a value, where it is written; a copy's levels are among the rows
+        // its count charged.
+        let paid = if mode.written() {
           self.charge_rows(1)
         } else {
           Ok(())
@@ -5034,10 +5014,12 @@ impl<'p> Coercion<'_, 'p, '_> {
     };
     let source = tree.source;
     let at = Location::new(source, raw.span);
-    let library = source < self.supplied;
     // Where the literal is written its bytes pay for its reading, and in a copy the count the copy
     // was charged for read it already: uncharged, the reading is always made.
-    let Some(fields) = self.fields_of(node, def, first, false) else {
+    let metered = core::mem::replace(&mut self.metered, false);
+    let fields = self.fields_of(node, def, first);
+    self.metered = metered;
+    let Some(fields) = fields else {
       return;
     };
     let one_of = self.one_of.binary_search(&def).is_ok();
@@ -5053,7 +5035,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         });
         self.refuse(Refused { node, why }, tree, making.ty, mode);
       }
-      if !self.required_left_out(def, fields, at, library, env) {
+      if !self.required_left_out(def, fields, at, env) {
         merge.default = merge.default_end;
       }
     }
@@ -5095,7 +5077,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       let expected = if self.refused_tree(default) {
         self.written_expected(field)
       } else {
-        match self.under(field, env, library) {
+        match self.under(field, env) {
           Ok(expected) => expected,
           Err(stop) => {
             if mode.written() {
@@ -5111,7 +5093,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       // this default's count, through this same reading of the literal, and it was exact, or no
       // copy would be made. So its rows are among those already paid for.
       if mode.written() {
-        let (fits, made) = match self.ask(default, ty, library, expected.rebuilt) {
+        let (fits, made) = match self.ask(default, ty, expected.rebuilt) {
           Asked::Copy(CopiedRows { fits, .. }) => (fits, true),
           // Absent, its copy holding a copy of itself: what its count reached is judged all the
           // same.
@@ -5193,8 +5175,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       name: Some(name),
       value: ValueId::new(0),
     });
-    let library = making.tree.source < self.supplied;
-    let expected = match self.under(set.field, env, library) {
+    let expected = match self.under(set.field, env) {
       Ok(expected) => expected,
       Err(stop) => {
         let written = self.member_type(set.field);
@@ -5234,11 +5215,11 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// name, and the fields it sets are sorted by the field, one set twice kept in written order.
   ///
   /// Where a literal is written, its bytes pay for its reading. A count reads a default's literals
-  /// against each input object a type argument makes their type, which no byte pays for: so when
-  /// `charged`, a count's reading not kept yet pays a step of `Limits::max_value_steps` for each
-  /// field it looks at, one its input object does not declare included, before it looks at it, and
-  /// `None` is the budget that cannot pay, nothing kept. A reading kept costs nothing more.
-  fn fields_of(&mut self, node: u32, def: DefId, first: u32, charged: bool) -> Option<Fields> {
+  /// against each input object a type argument makes their type, which no byte pays for: so a
+  /// count's reading not kept yet pays, as the meter says, a step of `Limits::max_value_steps` for
+  /// each field it looks at, one its input object does not declare included, before it looks at it,
+  /// and `None` is the budget that cannot pay, nothing kept. A reading kept costs nothing more.
+  fn fields_of(&mut self, node: u32, def: DefId, first: u32) -> Option<Fields> {
     if let Some(&kept) = self.objects.get(&ObjectKey { node, def }) {
       return Some(kept);
     }
@@ -5252,7 +5233,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let mut child = node.saturating_add(1);
     let mut row = first;
     while child < after {
-      if charged && !self.charge(1) {
+      if !self.charge(1) {
         self.set_fields.truncate(start);
         return None;
       }
@@ -5356,17 +5337,16 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.reporter.report(report.build());
   }
 
-  /// Reports each required field of the input object `def` that the object literal at `at`
-  /// leaves out, its fields set being `fields`, each a step charged first, but where the built-in
-  /// library writes it, `library`; one that may be required is reported when its type under `env`
-  /// is non-null. Answers `false`, once it has reported the literal past the budget, when the
-  /// budget cannot pay, or a type cannot be built under `env`: the rest is not read.
+  /// Reports each required field of the input object `def` that the object literal at `at` leaves
+  /// out, its fields set being `fields`, each a step charged first, as the meter says; one that may
+  /// be required is reported when its type under `env` is non-null. Answers `false`, once it has
+  /// reported the literal past the budget, when the budget cannot pay, or a type cannot be built
+  /// under `env`: the rest is not read.
   fn required_left_out(
     &mut self,
     def: DefId,
     fields: Fields,
     at: Location,
-    library: bool,
     env: Option<(TyId, DefId)>,
   ) -> bool {
     let Some(input) = self.input(def) else {
@@ -5394,12 +5374,12 @@ impl<'p> Coercion<'_, 'p, '_> {
       if set < set_end && self.set_field_at(set) == Some(field) {
         continue;
       }
-      if !library && !self.charge(1) {
+      if !self.charge(1) {
         self.object_starved(at, Stop::Steps);
         return false;
       }
       if maybe {
-        match self.under(field, env, library) {
+        match self.under(field, env) {
           Ok(expected) if !expected.non_null => continue,
           Ok(_) => {}
           Err(stop) => {
@@ -6856,13 +6836,12 @@ impl<'p> Coercion<'_, 'p, '_> {
     if let Some(converted) = self.read(slot).converted {
       return converted;
     }
-    // A long decimal integer's conversion is quadratic in its digits: it is paid for first, unless
-    // the built-in library writes it.
+    // A long decimal integer's conversion is quadratic in its digits: it is paid for first.
     let cost = match radix {
       Radix::Decimal => number::decimal_cost(scanned.significant),
       Radix::Hex | Radix::Octal | Radix::Binary => 0,
     };
-    if cost > 0 && source >= self.supplied && !self.charge(cost) {
+    if cost > 0 && !self.charge(cost) {
       self.update(slot, |kept: &mut Kept| kept.converted = Some(None));
       return None;
     }
@@ -6991,15 +6970,19 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// Spends `steps` of `Limits::max_value_steps`, or spends none and answers that the budget
-  /// cannot pay them.
+  /// cannot pay them. What the meter leaves unpaid for spends none, and is always made.
   fn charge(&mut self, steps: u32) -> bool {
-    self.values.charge(steps)
+    !self.metered || self.values.charge(steps)
   }
 
   /// Spends `rows` steps of `Limits::max_value_steps` and `rows` values of `Limits::max_values`,
   /// for as many rows that no literal writes: all of both or none, the steps asked first. `Err`
-  /// with the budget that cannot pay, nothing spent.
+  /// with the budget that cannot pay, nothing spent. What the meter leaves unpaid for spends none,
+  /// and is always made.
   fn charge_rows(&mut self, rows: u32) -> Result<(), Budget> {
+    if !self.metered {
+      return Ok(());
+    }
     if rows > self.values.left() {
       return Err(Budget::Steps);
     }

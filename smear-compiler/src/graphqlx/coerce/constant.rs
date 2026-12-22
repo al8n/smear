@@ -679,6 +679,8 @@ impl Coercion<'_, '_, '_> {
   /// reports `constant-cycle` once per cyclic constant SCC, and evaluates non-cyclic constants in
   /// topological order into `self.constants`.
   pub(super) fn prepare_constants(&mut self) {
+    // The built-in library declares no constant.
+    self.metered = true;
     let mut pairs: Vec<(DefId, u32)> = self.raw.constants.clone();
     pairs.sort_by_key(|&(def, _): &(DefId, u32)| def);
     let n = pairs.len();
@@ -805,12 +807,11 @@ impl Coercion<'_, '_, '_> {
               self.push_raw_map_children(node, raw, types, tree, &mut scan_stack);
             }
             Class::Object(ObjectClass { def, first }) => {
-              let Some(fields) = self.fields_of(node, def, first, charged) else {
+              let Some(fields) = self.fields_of(node, def, first) else {
                 graph_stop = Some((owner_at, Stop::Steps));
                 break 'graph;
               };
               let env = Some((ty, def));
-              let library = !charged;
               let mut merge = self.merge(def, fields);
               while let Some(next) = self.next(&mut merge) {
                 if charged && !self.charge(1) {
@@ -818,7 +819,7 @@ impl Coercion<'_, '_, '_> {
                   break 'graph;
                 }
                 match next {
-                  Next::Set(set) => match self.under(set.field, env, library) {
+                  Next::Set(set) => match self.under(set.field, env) {
                     Ok(expected) => scan_stack.push((set.node, expected.ty, tree)),
                     Err(stop) => {
                       graph_stop = Some((owner_at, stop));
@@ -832,7 +833,7 @@ impl Coercion<'_, '_, '_> {
                     if self.refused_tree(default_tree) {
                       continue;
                     }
-                    let expected = match self.under(field, env, library) {
+                    let expected = match self.under(field, env) {
                       Ok(expected) => expected,
                       Err(stop) => {
                         graph_stop = Some((owner_at, stop));
@@ -1567,11 +1568,10 @@ impl Coercion<'_, '_, '_> {
               self.push_eval_items(node, raw, Held::Map, types, tree, &mut stack);
             }
             Class::Object(ObjectClass { def, first }) => {
-              let Some(fields) = self.fields_of(node, def, first, charged) else {
+              let Some(fields) = self.fields_of(node, def, first) else {
                 return Err(ConstEvalStop::Steps);
               };
               let env = ty.map(|t| (t, def));
-              let library = !charged;
               let one_of = self.one_of.binary_search(&def).is_ok();
               // Validate unknown fields, OneOf count/null (including null constants), and required
               // fields silently.
@@ -1584,7 +1584,7 @@ impl Coercion<'_, '_, '_> {
                   if matches!(self.kind(first_set.node), RawKind::Null) {
                     valid = false;
                   } else if matches!(self.kind(first_set.node), RawKind::Path(_)) {
-                    match self.under(first_set.field, env, library) {
+                    match self.under(first_set.field, env) {
                       Ok(expected) => {
                         if self.is_null_value(first_set.node, expected.ty, tree) {
                           valid = false;
@@ -1597,7 +1597,7 @@ impl Coercion<'_, '_, '_> {
                 }
               }
               if valid {
-                match self.object_fits(def, fields, charged, env, Some(tree)) {
+                match self.object_fits(def, fields, env, Some(tree)) {
                   Ok(fits) => valid = fits,
                   Err(Count::Past) => return Err(ConstEvalStop::Steps),
                   Err(Count::Unbuilt(limit)) => return Err(ConstEvalStop::Built(limit)),
@@ -1633,7 +1633,7 @@ impl Coercion<'_, '_, '_> {
               while let Some(next) = self.next(&mut merge) {
                 match next {
                   Next::Set(set) => {
-                    let expected = match self.under(set.field, env, library) {
+                    let expected = match self.under(set.field, env) {
                       Ok(expected) => expected,
                       Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
                       Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
@@ -1656,7 +1656,7 @@ impl Coercion<'_, '_, '_> {
                     else {
                       continue;
                     };
-                    let expected = match self.under(field, env, library) {
+                    let expected = match self.under(field, env) {
                       Ok(expected) => expected,
                       Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
                       Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
@@ -2468,8 +2468,7 @@ impl Coercion<'_, '_, '_> {
                     c.fields[start as usize..start as usize + len as usize].to_vec()
                   };
                   let env = Some((ty, expected_def));
-                  let library = !charged;
-                  match self.const_object_missing_required(expected_def, &fields, env, library) {
+                  match self.const_object_missing_required(expected_def, &fields, env) {
                     Ok(Some(_)) => {
                       let v = self.try_push_const_val(
                         out_at,
@@ -2492,7 +2491,7 @@ impl Coercion<'_, '_, '_> {
                   let mut child_tasks: Vec<CoerceTask> = Vec::with_capacity(fields.len());
                   let mut ok = true;
                   for f in &fields {
-                    let expected = match self.under(f.field, env, library) {
+                    let expected = match self.under(f.field, env) {
                       Ok(expected) => expected,
                       Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
                       Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
@@ -2874,7 +2873,6 @@ impl Coercion<'_, '_, '_> {
     def: DefId,
     fields: &[ConstField],
     env: Option<(TyId, DefId)>,
-    library: bool,
   ) -> Result<Option<MemberId>, Stop> {
     let Some(input) = self.input(def) else {
       return Ok(None);
@@ -2893,7 +2891,7 @@ impl Coercion<'_, '_, '_> {
         continue;
       }
       if req.may_be_required {
-        let expected = self.under(req.field, env, library)?;
+        let expected = self.under(req.field, env)?;
         if !expected.non_null {
           continue;
         }
@@ -2906,20 +2904,14 @@ impl Coercion<'_, '_, '_> {
   /// Iteratively computes the exact row count, lone-value list wrapper depth, fit verdict, and
   /// root identity for copying `root_val` against `ty`, enforcing `row_limit` and charging
   /// `max_value_steps` during cross-type traversals when `pay_steps` is true.
-  #[allow(
-    clippy::too_many_arguments,
-    reason = "planner takes root value, target type, source, budget cap, step-charging flag, and judge flag"
-  )]
   fn plan_const_copy(
     &mut self,
     root_val: u32,
     ty: TyId,
-    source: u32,
     row_limit: Option<(u32, u32)>,
     pay_steps: bool,
     judged: bool,
   ) -> Result<CopyPlan, PlanStop> {
-    let library = source < self.supplied;
     let check_limit = |total: u32| -> Result<(), PlanStop> {
       if let Some((steps_lim, vals_lim)) = row_limit {
         if total > steps_lim {
@@ -3171,7 +3163,7 @@ impl Coercion<'_, '_, '_> {
                   let env = Some((ty, expected_def));
                   if judged
                     && self
-                      .const_object_missing_required(expected_def, &fields, env, library)
+                      .const_object_missing_required(expected_def, &fields, env)
                       .map_err(|stop| match stop {
                         Stop::Steps => PlanStop::Budget(Budget::Steps),
                         Stop::Built(limit) => PlanStop::Built(limit),
@@ -3182,13 +3174,10 @@ impl Coercion<'_, '_, '_> {
                   }
                   let mut planned_fields: Vec<(u32, TyId)> = Vec::with_capacity(fields.len());
                   for f in &fields {
-                    let expected =
-                      self
-                        .under(f.field, env, library)
-                        .map_err(|stop| match stop {
-                          Stop::Steps => PlanStop::Budget(Budget::Steps),
-                          Stop::Built(limit) => PlanStop::Built(limit),
-                        })?;
+                    let expected = self.under(f.field, env).map_err(|stop| match stop {
+                      Stop::Steps => PlanStop::Budget(Budget::Steps),
+                      Stop::Built(limit) => PlanStop::Built(limit),
+                    })?;
                     if let Some(field_ty) = expected.ty {
                       planned_fields.push((f.val, field_ty));
                     } else {
@@ -3249,72 +3238,57 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Handles a constant reference during `count_node`.
-  #[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors count_node's own arguments plus the resolved constant and path row"
-  )]
   pub(super) fn count_constant_use(
     &mut self,
     row: u32,
     ty: TyId,
-    tree: RawTree,
     const_def: DefId,
     slot: Option<u32>,
-    charged: bool,
-    judged: bool,
   ) -> Result<(), Count> {
     if self.constant_enum_collision(row, ty).is_some() {
-      self.add_rows(1, charged)?;
-      if judged {
-        self.misfit();
-      }
+      self.add_rows(1)?;
+      self.misfit();
       return Ok(());
     }
     let root_val = {
       let Some(constants) = self.constants.as_ref() else {
-        self.add_rows(1, charged)?;
+        self.add_rows(1)?;
         return Ok(());
       };
       let Some(idx) = constants.index_of(const_def) else {
-        self.add_rows(1, charged)?;
+        self.add_rows(1)?;
         return Ok(());
       };
       match constants.entries[idx].state {
         ConstState::Ready(v) => {
           if matches!(constants.vals[v as usize].kind, ConstValKind::Unresolved) {
-            self.add_rows(1, charged)?;
+            self.add_rows(1)?;
             return Ok(());
           }
           v
         }
         ConstState::Pending | ConstState::Cyclic | ConstState::LimitExceeded => {
-          self.add_rows(1, charged)?;
+          self.add_rows(1)?;
           return Ok(());
         }
       }
     };
 
-    let row_limit = charged.then(|| (self.values.max(), u32::MAX));
+    let judged = self.judged();
+    let row_limit = Some((self.values.max(), u32::MAX));
     let plan = self
-      .plan_const_copy(
-        root_val,
-        ty,
-        tree.source,
-        row_limit,
-        judged && charged,
-        judged,
-      )
+      .plan_const_copy(root_val, ty, row_limit, judged, judged)
       .map_err(|stop| match stop {
         PlanStop::Budget(_) => Count::Past,
         PlanStop::Built(limit) => unbuilt_count(Stop::Built(limit)),
       })?;
-    self.add_rows(plan.total_rows, charged)?;
+    self.add_rows(plan.total_rows)?;
     if let Some(slot) = slot
       && let Some(held) = self.held.get_mut(slot as usize)
     {
       *held = plan.root_ident;
     }
-    if judged && !plan.fits {
+    if !plan.fits {
       self.misfit();
     }
     Ok(())
@@ -3389,14 +3363,7 @@ impl Coercion<'_, '_, '_> {
         self.raw.budget.left().saturating_add(1),
       )
     });
-    let plan = match self.plan_const_copy(
-      root_val,
-      ty,
-      source,
-      row_limit,
-      enforce_written_budget,
-      false,
-    ) {
+    let plan = match self.plan_const_copy(root_val, ty, row_limit, enforce_written_budget, false) {
       Ok(plan) => plan,
       Err(stop) => {
         let id = self.push(use_at, mode, node);
@@ -3436,7 +3403,6 @@ impl Coercion<'_, '_, '_> {
     }
 
     // Step 5: emit lone-value list wrappers (if any), then the constant's root and children.
-    let library = source < self.supplied;
     let mut write_stack: Vec<WriteTask> = Vec::new();
     let mut current_ty = ty;
     for _ in 0..plan.list_wrappers {
@@ -3682,7 +3648,7 @@ impl Coercion<'_, '_, '_> {
                   if mode.written()
                     && !reported_error
                     && let Ok(Some(missing)) =
-                      self.const_object_missing_required(expected_def, &fields, env, library)
+                      self.const_object_missing_required(expected_def, &fields, env)
                   {
                     reported_error = true;
                     self.report_const_mismatch(
@@ -3712,7 +3678,7 @@ impl Coercion<'_, '_, '_> {
                       name: f.name,
                       value: ValueId::new(0),
                     });
-                    let field_ty = self.under(f.field, env, library).ok().and_then(|e| e.ty);
+                    let field_ty = self.under(f.field, env).ok().and_then(|e| e.ty);
                     if let Some(field_ty) = field_ty {
                       pending_fields.push(WriteTask::Val {
                         val_idx: f.val,
