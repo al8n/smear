@@ -1,4 +1,4 @@
-//! Named connection timers and the clamped connection clock (§5.6, §16, gate 19).
+//! Named connection timers and the clamped connection clock.
 
 use core::time::Duration;
 
@@ -13,12 +13,12 @@ macro_rules! timers {
   ($($timer:ident),+ $(,)?) => {
     /// Named deadlines owned by the connection state machine, declared in firing order.
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-    #[allow(dead_code, reason = "armed and handled by Connection in PR 8b–12")]
+    #[allow(dead_code, reason = "nothing arms or handles these timers yet")]
     pub(crate) enum Timer {
       $($timer),+
     }
 
-    #[allow(dead_code, reason = "used by Timers, owned by Connection in PR 8b")]
+    #[allow(dead_code, reason = "used by Timers, which no connection owns yet")]
     impl Timer {
       const COUNT: usize = [$(Self::$timer),+].len();
 
@@ -45,7 +45,7 @@ timers! {
 
 /// Fixed-capacity set of due timers yielded by [`Timers::fire_due`] in deterministic order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "drained by Connection::handle_timeout in PR 8b")]
+#[allow(dead_code, reason = "nothing drains due timers yet")]
 pub(crate) struct DueTimers {
   items: [Option<Timer>; Timer::COUNT],
   len: usize,
@@ -54,7 +54,7 @@ pub(crate) struct DueTimers {
 
 #[allow(
   dead_code,
-  reason = "used by Timers::fire_due, owned by Connection in PR 8b"
+  reason = "used by Timers::fire_due, which nothing calls yet"
 )]
 impl DueTimers {
   const fn new() -> Self {
@@ -88,7 +88,7 @@ impl Iterator for DueTimers {
 
 /// The connection's set of named monotonic deadlines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-#[allow(dead_code, reason = "owned by Connection in PR 8b")]
+#[allow(dead_code, reason = "no connection owns the timers or clock yet")]
 pub(crate) struct Timers {
   header: Option<Instant>,
   idle: Option<Instant>,
@@ -105,7 +105,7 @@ pub(crate) struct Timers {
   shutdown_grace: Option<Instant>,
 }
 
-#[allow(dead_code, reason = "driven by Connection in PR 8b")]
+#[allow(dead_code, reason = "no connection drives the timers or clock yet")]
 impl Timers {
   /// Creates an empty timer set with no deadline armed.
   pub(crate) const fn new() -> Self {
@@ -217,8 +217,7 @@ impl Timers {
     fired
   }
 
-  /// Gate-19 invariant check: verifies that no timer whose deadline is at or before `now` remains
-  /// armed.
+  /// Verifies that no timer whose deadline is at or before `now` remains armed.
   pub(crate) fn assert_no_due(&self, now: Instant) -> Result<(), Timer> {
     for timer in Timer::ALL {
       if let Some(at) = *self.slot(timer)
@@ -231,9 +230,9 @@ impl Timers {
   }
 }
 
-/// Result of observing a caller-supplied [`Now`] on the connection clock (§5.6).
+/// Result of observing a caller-supplied [`Now`] on the connection clock.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "mapped to Event by Connection in PR 8b")]
+#[allow(dead_code, reason = "nothing acts on an observation yet")]
 pub(crate) enum ClockObservation {
   /// Monotonic clock did not rewind and wall-clock `unix` formats as `IMF-fixdate`.
   Forward,
@@ -246,15 +245,15 @@ pub(crate) enum ClockObservation {
 }
 
 /// Connection clock that clamps rewound monotonic readings and flags unreasonable wall-clock
-/// instants (§5.6).
+/// instants.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code, reason = "owned by Connection in PR 8b")]
+#[allow(dead_code, reason = "no connection owns the timers or clock yet")]
 pub(crate) struct Clock {
   mono: Instant,
   unix: i64,
 }
 
-#[allow(dead_code, reason = "driven by Connection in PR 8b")]
+#[allow(dead_code, reason = "no connection drives the timers or clock yet")]
 impl Clock {
   /// Initialises the clock from the connection's opening timestamp.
   pub(crate) const fn new(now: Now) -> Self {

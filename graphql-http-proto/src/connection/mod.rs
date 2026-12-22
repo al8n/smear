@@ -1,4 +1,4 @@
-//! Connection-level buffers, transmit queue, timers and clock (§5.5, §5.6, §6.3).
+//! Connection-level buffers, transmit queue, timers and clock.
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub(crate) mod input;
@@ -7,7 +7,7 @@ pub(crate) mod transmit;
 
 pub use transmit::{Splice, Transmit};
 
-/// The transport's close level, polled by the driver after every call (§6.3).
+/// The transport's close level, polled by the driver after every call.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TransportState {
   /// The transport is open for reading and writing.

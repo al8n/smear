@@ -1,4 +1,4 @@
-//! Outbound transmit queue of byte runs and splice points (§5.5, §6.3, re-read 10).
+//! Outbound transmit queue of byte runs and splice points.
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use core::{alloc::Layout, num::NonZeroU32};
@@ -13,17 +13,17 @@ use crate::ids::ExchangeId;
 /// Upper bound on any single byte-run allocation so `BytesMut::with_capacity` and `Vec`'s 2x
 /// growth never exceed `isize::MAX` and panic with capacity overflow.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-#[allow(dead_code, reason = "used by TxQueue, owned by Connection in PR 8b")]
+#[allow(dead_code, reason = "used by TxQueue, which no connection owns yet")]
 const MAX_ALLOC_BYTES: usize = (isize::MAX as usize) >> 1;
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-#[allow(dead_code, reason = "used by TxQueue, owned by Connection in PR 8b")]
+#[allow(dead_code, reason = "used by TxQueue, which no connection owns yet")]
 fn layout_fits(len: usize) -> bool {
   len <= MAX_ALLOC_BYTES && Layout::array::<u8>(len).is_ok()
 }
 
 /// A splice segment at the head of the transmit queue: `n` payload octets of `exchange`'s
-/// representation starting at `offset` (§5.5, §6.3, re-read 10).
+/// representation starting at `offset`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Splice {
   /// The exchange whose download representation is being spliced.
@@ -34,7 +34,7 @@ pub struct Splice {
   pub n: u64,
 }
 
-/// What remains of the head segment of the transmit queue (§6.3).
+/// What remains of the head segment of the transmit queue.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Transmit<'a> {
   /// Unsent bytes of the head byte run.
@@ -49,10 +49,7 @@ pub enum Transmit<'a> {
 /// Driver acknowledgement for the head segment of [`TxQueue`].
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(
-  dead_code,
-  reason = "used by Connection::handle_transmitted / handle_spliced in PR 8b"
-)]
+#[allow(dead_code, reason = "nothing reports progress to the queue yet")]
 pub(crate) enum Advance {
   /// `n` bytes of the head byte run were written to the socket.
   Bytes(usize),
@@ -63,7 +60,7 @@ pub(crate) enum Advance {
 /// Refusal returned when a driver progress report violates the transmit queue's state.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "checked by Connection in PR 8b")]
+#[allow(dead_code, reason = "nothing checks this yet")]
 pub(crate) enum AdvanceError {
   /// The queue has no head segment to advance.
   Empty,
@@ -78,11 +75,11 @@ pub(crate) enum AdvanceError {
 /// Refusal of a splice whose last octet lies past `u64::MAX`, so no report could ever finish it.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "checked by the download writer")]
+#[allow(dead_code, reason = "nothing checks this yet")]
 pub(crate) struct SpliceEndOverflow;
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-#[allow(dead_code, reason = "stored in TxQueue, owned by Connection in PR 8b")]
+#[allow(dead_code, reason = "stored in TxQueue, which no connection owns yet")]
 enum Segment {
   Bytes {
     buf: BytesMut,
@@ -93,12 +90,12 @@ enum Segment {
   Splice(Splice),
 }
 
-/// FIFO transmit queue holding in-memory byte runs and zero-copy splice points (§5.5).
+/// FIFO transmit queue holding in-memory byte runs and zero-copy splice points.
 ///
 /// Spliced payload is not held in memory and does not count toward [`bytes`](Self::bytes) or
 /// [`under_high_water`](Self::under_high_water).
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-#[allow(dead_code, reason = "owned by Connection in PR 8b")]
+#[allow(dead_code, reason = "no connection owns the queue yet")]
 pub(crate) struct TxQueue {
   segments: VecDeque<Segment>,
   bytes: usize,
@@ -160,7 +157,10 @@ impl Drop for RunReservation<'_> {
 }
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-#[allow(dead_code, reason = "driven by Connection and fulmar/respond.rs")]
+#[allow(
+  dead_code,
+  reason = "used by fulmar/respond.rs; no connection drives the queue yet"
+)]
 impl TxQueue {
   /// Creates an empty transmit queue with the configured high-water mark in bytes.
   pub(crate) fn new(high_water: NonZeroU32) -> Self {
@@ -267,7 +267,7 @@ impl TxQueue {
     Ok(())
   }
 
-  /// Returns what remains of the head segment (§6.3).
+  /// Returns what remains of the head segment.
   pub(crate) fn head(&self) -> Transmit<'_> {
     match self.segments.front() {
       Some(Segment::Bytes { buf, .. }) => Transmit::Bytes(buf.as_ref()),
@@ -278,7 +278,8 @@ impl TxQueue {
 
   /// Advances the head segment by the reported progress, popping it once drained.
   ///
-  /// For a partial splice report, advances `offset` by `n` and reduces `n` by `n` (re-read 10).
+  /// For a partial splice report of `n` octets, advances the splice's `offset` by `n` and shrinks
+  /// its `n` by as much.
   pub(crate) fn advance(&mut self, progress: Advance) -> Result<(), AdvanceError> {
     match (self.segments.front_mut(), progress) {
       (None, _) => Err(AdvanceError::Empty),
@@ -320,7 +321,7 @@ impl TxQueue {
   }
 
   /// Whether production may admit one more item: stops strictly above `transmit_high_water`,
-  /// admitting one item at or below high-water (§5.5).
+  /// admitting one item at or below high-water.
   #[inline]
   pub(crate) const fn under_high_water(&self) -> bool {
     self.bytes <= self.high_water

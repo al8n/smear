@@ -12,7 +12,7 @@ const MAX_ALLOC_BYTES: usize = isize::MAX as usize;
 
 /// An error from an out-of-bounds read commit or consumption on [`InputBuffer`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "checked by Connection in PR 8b")]
+#[allow(dead_code, reason = "nothing checks this yet")]
 pub(crate) enum InputError {
   /// The driver reported more bytes read than `read_buffer()` offered.
   ReadOverflow,
@@ -32,7 +32,7 @@ pub(crate) enum InputError {
 ///
 /// Both are paid for by the bytes that went before them, so reading costs amortised constant time
 /// per byte.
-#[allow(dead_code, reason = "owned by Connection in PR 8b")]
+#[allow(dead_code, reason = "no connection owns the buffer yet")]
 pub(crate) struct InputBuffer {
   /// Backing storage. Its length is the initialised capacity, at most `max`.
   buf: Vec<u8>,
@@ -47,7 +47,7 @@ pub(crate) struct InputBuffer {
   max: usize,
 }
 
-#[allow(dead_code, reason = "driven by Connection in PR 8b")]
+#[allow(dead_code, reason = "no connection drives the buffer yet")]
 impl InputBuffer {
   /// Creates an empty input buffer bounded at `max` bytes. Nothing is allocated until the first
   /// read.

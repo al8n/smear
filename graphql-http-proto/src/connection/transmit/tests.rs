@@ -42,7 +42,7 @@ fn a_partial_splice_report_advances_its_offset() {
     n: 50,
   })
   .unwrap();
-  // Spliced payload is not in memory and does not count toward queued bytes (§5.5).
+  // Spliced payload is not in memory and does not count toward queued bytes.
   assert_eq!(tx.bytes(), 0);
   assert_eq!(
     tx.head(),

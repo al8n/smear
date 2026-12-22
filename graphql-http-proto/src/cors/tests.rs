@@ -39,7 +39,7 @@ fn null_with_credentials_is_refused() {
 }
 
 #[test]
-fn cors_defaults_match_the_ruled_table() {
+fn cors_defaults_are_the_expected_values() {
   let policy = CorsPolicy::default();
   assert_eq!(
     policy.allowed_origins(),

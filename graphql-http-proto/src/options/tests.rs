@@ -4,14 +4,14 @@ use super::{Options, ResponseMedia, RoutePath};
 use crate::cors::{AllowedOrigins, CorsPolicy, HeaderName, Origin};
 
 #[test]
-fn the_defaults_are_the_ruled_values() {
+fn the_defaults_are_the_expected_values() {
   let opts = Options::default();
 
-  // Routes (§16.2, O15).
+  // Routes.
   assert_eq!(opts.graphql_path().as_str(), "/graphql");
   assert_eq!(opts.download_prefix(), None);
 
-  // Buffers and WebSocket feed slice (O13).
+  // Buffers and WebSocket feed slice.
   assert_eq!(opts.input_buffer_max().get(), 65_536);
   assert_eq!(opts.transmit_high_water().get(), 262_144);
   assert_eq!(opts.ws_feed_chunk().get(), 16_384);
@@ -60,7 +60,7 @@ fn the_defaults_are_the_ruled_values() {
   // Downloads splice chunk.
   assert_eq!(opts.splice_chunk_max().get(), 4_194_304);
 
-  // CORS, WebSocket origins, CSRF, negotiation and expiry switches (O14, Q5).
+  // CORS, WebSocket origins, CSRF, negotiation and expiry switches.
   assert_eq!(opts.cors(), &CorsPolicy::default());
   assert!(opts.ws_allowed_origins().is_empty());
   let csrf: Vec<&str> = opts.csrf_headers().iter().map(HeaderName::as_str).collect();
@@ -174,7 +174,7 @@ fn ws_origins_resolve_at_use_whatever_the_order() {
   let inherited = Options::new().with_cors(cors_list.clone());
   assert_eq!(inherited.ws_allowed_origins(), &[http_origin]);
 
-  // Under `AllowedOrigins::Any`, an unset WS list still admits no origin (gate 12).
+  // Under `AllowedOrigins::Any`, an unset WS list still admits no origin.
   let any_cors = CorsPolicy::new(AllowedOrigins::Any, false).unwrap();
   let from_any = Options::new().with_cors(any_cors);
   assert!(from_any.ws_allowed_origins().is_empty());

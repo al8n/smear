@@ -1,4 +1,4 @@
-//! Response-writing adapter over `h1-proto` (§4.1).
+//! Response-writing adapter over `h1-proto`.
 //!
 //! `Error::BufferTooSmall` never leaves this module: when the initial tail reservation is too
 //! small, the tail byte run grows to the exact `need` reported by `h1-proto` and the encode is
@@ -10,38 +10,41 @@ use crate::connection::transmit::TxQueue;
 
 #[allow(
   dead_code,
-  reason = "used by response adapter helpers, called by PR 8b"
+  reason = "used by response adapter helpers, which nothing calls yet"
 )]
 const INITIAL_INTERIM_CAP: usize = 64;
 /// Holds the CORS heads a browser is answered with. A head that does not fit is encoded again.
 #[allow(
   dead_code,
-  reason = "used by response adapter helpers, called by PR 8b"
+  reason = "used by response adapter helpers, which nothing calls yet"
 )]
 const INITIAL_HEAD_CAP: usize = 1_024;
 #[allow(
   dead_code,
-  reason = "used by response adapter helpers, called by PR 12"
+  reason = "used by response adapter helpers, which nothing calls yet"
 )]
 const INITIAL_FRAMING_CAP: usize = 32;
 #[allow(
   dead_code,
-  reason = "used by response adapter helpers, called by PR 8b"
+  reason = "used by response adapter helpers, which nothing calls yet"
 )]
 const INITIAL_FINISH_CAP: usize = 16;
 
 /// The server-side HTTP/1.1 connection type wrapped by this adapter.
-#[allow(dead_code, reason = "used by build.rs and PR 8b HTTP phase")]
+#[allow(
+  dead_code,
+  reason = "used by build.rs and this adapter, which nothing calls yet"
+)]
 pub(crate) type H1 = h1::Connection<h1::Server, h1::General>;
 
 /// A response head's fields, in written order. Names are field-name tokens and values are checked
 /// field values.
-#[allow(dead_code, reason = "used by HTTP response writers in PR 8b")]
+#[allow(dead_code, reason = "nothing writes an HTTP response yet")]
 pub(crate) struct Fields<'a>(pub(crate) &'a [(&'a str, &'a [u8])]);
 
 /// Outbound response body framing plan.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "used by HTTP response writers in PR 8b–12")]
+#[allow(dead_code, reason = "nothing writes an HTTP response yet")]
 pub(crate) enum Plan {
   Empty,
   Counted(u64),
@@ -49,7 +52,7 @@ pub(crate) enum Plan {
   CloseDelimited,
 }
 
-#[allow(dead_code, reason = "called by respond::head in PR 8b")]
+#[allow(dead_code, reason = "called by head, which nothing calls yet")]
 impl Plan {
   const fn into_body_plan(self) -> BodyPlan {
     match self {
@@ -63,21 +66,27 @@ impl Plan {
 
 /// What [`framing`] leaves to write after the `n` spliced payload octets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "used by download splicing in PR 12")]
+#[allow(
+  dead_code,
+  reason = "returned by framing; nothing splices a download yet"
+)]
 pub(crate) struct Framing {
   pub(crate) suffix: &'static [u8],
 }
 
 /// Errors surfaced by the response adapter (`BufferTooSmall` is handled internally).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "handled by HTTP response writers in PR 8b")]
+#[allow(dead_code, reason = "nothing handles these errors yet")]
 pub(crate) enum RespondError {
   InvalidState(&'static str),
   Refused,
   Protocol,
 }
 
-#[allow(dead_code, reason = "called by encode_into_tx in PR 8b")]
+#[allow(
+  dead_code,
+  reason = "used by response adapter helpers, which nothing calls yet"
+)]
 fn map_error(error: h1::Error) -> RespondError {
   match error {
     h1::Error::InvalidState(reason) => RespondError::InvalidState(reason),
@@ -91,7 +100,10 @@ fn map_error(error: h1::Error) -> RespondError {
 }
 
 /// Encodes into `tx`'s tail byte run, growing to `need` and retrying once on `BufferTooSmall`.
-#[allow(dead_code, reason = "called by response adapter functions in PR 8b")]
+#[allow(
+  dead_code,
+  reason = "used by response adapter helpers, which nothing calls yet"
+)]
 fn encode_into_tx<T>(
   tx: &mut TxQueue,
   initial_cap: usize,
@@ -123,7 +135,7 @@ fn encode_into_tx<T>(
 }
 
 /// Queues a 1xx interim response via `send_interim` (empty reason: `HTTP/1.1 100 \r\n\r\n`).
-#[allow(dead_code, reason = "called by Expect: 100-continue handling in PR 8b")]
+#[allow(dead_code, reason = "nothing handles `Expect: 100-continue` yet")]
 pub(crate) fn interim(
   c: &mut H1,
   code: u16,
@@ -136,7 +148,7 @@ pub(crate) fn interim(
 }
 
 /// Queues a final response head via `send_response`.
-#[allow(dead_code, reason = "called by HTTP status/response writers in PR 8b")]
+#[allow(dead_code, reason = "nothing writes an HTTP response yet")]
 pub(crate) fn head(
   c: &mut H1,
   code: u16,
@@ -155,7 +167,7 @@ pub(crate) fn head(
 /// Queues the single bodiless error head from a latched `Error::Protocol` via
 /// `send_error_response`; fulmar appends `Connection: close` after `f`, so `f` states no
 /// `Connection` and no `Content-Length` above 0.
-#[allow(dead_code, reason = "called by protocol error handling in PR 8b")]
+#[allow(dead_code, reason = "nothing handles protocol errors yet")]
 pub(crate) fn error_head(
   c: &mut H1,
   code: u16,
@@ -173,7 +185,7 @@ pub(crate) fn error_head(
 ///
 /// The octets go out between the prefix and the suffix of [`framing`], which are the bytes
 /// `send_body` writes around them. So they are copied once, into space that was never zeroed.
-#[allow(dead_code, reason = "called by HTTP/SSE/download writers in PR 8b–12")]
+#[allow(dead_code, reason = "no HTTP, SSE or download writer calls this yet")]
 pub(crate) fn body(c: &mut H1, data: &[u8], tx: &mut TxQueue) -> Result<(), RespondError> {
   let n = u64::try_from(data.len())
     .map_err(|_| RespondError::InvalidState("response body length overflow"))?;
@@ -183,8 +195,8 @@ pub(crate) fn body(c: &mut H1, data: &[u8], tx: &mut TxQueue) -> Result<(), Resp
   Ok(())
 }
 
-/// Appends part S's framing prefix as a byte run and returns its suffix (§14 step 6).
-#[allow(dead_code, reason = "called by download splicing in PR 12")]
+/// Appends the framing prefix of `n` body octets as a byte run and returns its suffix.
+#[allow(dead_code, reason = "called by body; nothing splices a download yet")]
 pub(crate) fn framing(c: &mut H1, n: u64, tx: &mut TxQueue) -> Result<Framing, RespondError> {
   encode_into_tx(tx, INITIAL_FRAMING_CAP, |out| {
     c.send_body_framing(n, out)
@@ -193,7 +205,7 @@ pub(crate) fn framing(c: &mut H1, n: u64, tx: &mut TxQueue) -> Result<Framing, R
 }
 
 /// Ends the response body via `finish_body` with no trailers.
-#[allow(dead_code, reason = "called by HTTP/SSE/download writers in PR 8b–12")]
+#[allow(dead_code, reason = "no HTTP, SSE or download writer calls this yet")]
 pub(crate) fn finish(c: &mut H1, tx: &mut TxQueue) -> Result<(), RespondError> {
   encode_into_tx(tx, INITIAL_FINISH_CAP, |out| {
     c.finish_body(NO_TRAILERS, out).map(|written| (written, ()))

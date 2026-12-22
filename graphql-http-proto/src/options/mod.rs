@@ -1,4 +1,4 @@
-//! Machine configuration: [`Options`], [`RoutePath`], and [`ResponseMedia`] (§16.2).
+//! Machine configuration: [`Options`], [`RoutePath`], and [`ResponseMedia`].
 
 use core::{fmt, num::NonZeroU32, time::Duration};
 use std::{string::String, vec::Vec};
@@ -12,7 +12,6 @@ const fn nz(value: u32) -> NonZeroU32 {
   NonZeroU32::MIN.saturating_add(value.saturating_sub(1))
 }
 
-// Ruled defaults of design §16 / §16.2.
 const DEFAULT_GRAPHQL_PATH: &str = "/graphql";
 const DEFAULT_INPUT_BUFFER_MAX: NonZeroU32 = nz(65_536);
 const DEFAULT_TRANSMIT_HIGH_WATER: NonZeroU32 = nz(262_144);
@@ -54,7 +53,7 @@ const DEFAULT_SPLICE_CHUNK_MAX: NonZeroU32 = nz(4_194_304);
 const MIN_INPUT_BUFFER_MAX: NonZeroU32 = nz(16_384);
 const _: () = assert!(MIN_INPUT_BUFFER_MAX.get() as usize >= h1::MAX_HEAD_BYTES);
 
-/// Default non-simple header names satisfying the CSRF check (§10.7, plan §1 row 14).
+/// Default non-simple header names satisfying the CSRF check.
 const DEFAULT_CSRF_HEADERS: &[&str] = &[
   "GraphQL-Require-Preflight",
   "Apollo-Require-Preflight",
@@ -101,7 +100,7 @@ impl fmt::Display for RoutePathError {
 impl core::error::Error for RoutePathError {}
 
 /// An origin-form absolute path: starts with `/`, holds no `?` and no `#`, and uses only
-/// RFC 3986 path characters checked by `http-semantics`'s target grammar (O15, §16.2).
+/// RFC 3986 path characters checked by `http-semantics`'s target grammar.
 ///
 /// Validated at construction and, under `serde`, at deserialisation.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -165,22 +164,22 @@ impl<'de> serde::Deserialize<'de> for RoutePath {
   }
 }
 
-/// Which JSON media type an HTTP request with an absent `Accept` field negotiates (Q5, §10.3).
+/// Which JSON media type an HTTP request with an absent `Accept` field negotiates.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ResponseMedia {
-  /// `application/json; charset=utf-8` (the default, Q5).
+  /// `application/json; charset=utf-8` (the default).
   #[default]
   Json,
   /// `application/graphql-response+json; charset=utf-8`.
   GraphqlResponseJson,
 }
 
-/// Configuration for one `Connection` state machine (§16.2).
+/// Configuration for one `Connection` state machine.
 ///
-/// Every field is private and starts at the ruled default of design §16.2. Under `serde`, omitted
-/// fields take their defaults, unknown fields are refused, and [`RoutePath`], [`Origin`],
-/// [`HeaderName`] and [`CorsPolicy`] are validated as they deserialise.
+/// Every field is private and starts at its default. Under `serde`, omitted fields take their
+/// defaults, unknown fields are refused, and [`RoutePath`], [`Origin`], [`HeaderName`] and
+/// [`CorsPolicy`] are validated as they deserialise.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
@@ -451,7 +450,7 @@ impl Default for Options {
 }
 
 impl Options {
-  /// Creates options with every ruled default of design §16.2 (`Default` returns the same value).
+  /// Creates options with every default (`Default` returns the same value).
   pub fn new() -> Self {
     Self {
       graphql_path: default_graphql_path(),
@@ -500,14 +499,14 @@ impl Options {
     }
   }
 
-  /// Sets the GraphQL HTTP and WebSocket route path (default `/graphql`, O15).
+  /// Sets the GraphQL HTTP and WebSocket route path (default `/graphql`).
   #[must_use]
   pub fn with_graphql_path(mut self, path: RoutePath) -> Self {
     self.graphql_path = path;
     self
   }
 
-  /// Sets the download route prefix (unset by default; GraphQL path wins where covered, O15).
+  /// Sets the download route prefix (unset by default; GraphQL path wins where covered).
   #[must_use]
   pub fn with_download_prefix(mut self, prefix: RoutePath) -> Self {
     self.download_prefix = Some(prefix);
@@ -760,8 +759,7 @@ impl Options {
     self
   }
 
-  /// Sets the drain timeout bounding begun mutations after revocation or expiry (default 30 s,
-  /// O19).
+  /// Sets the drain timeout bounding begun mutations after revocation or expiry (default 30 s).
   #[must_use]
   pub const fn with_drain_timeout(mut self, bound: Duration) -> Self {
     self.drain_timeout = bound;
@@ -785,7 +783,7 @@ impl Options {
   /// Sets the explicit allowed origins for WebSocket upgrades.
   ///
   /// When unset, WebSocket upgrades inherit the explicit entries of [`CorsPolicy`] (never `Any`),
-  /// resolved at use regardless of builder call order (O15, §16.2).
+  /// resolved at use regardless of builder call order.
   #[must_use]
   pub fn with_ws_allowed_origins(mut self, origins: Vec<Origin>) -> Self {
     self.ws_allowed_origins = Some(origins);
@@ -799,8 +797,8 @@ impl Options {
     self
   }
 
-  /// Sets the media type chosen when an HTTP request omits `Accept` (default [`ResponseMedia::Json`],
-  /// Q5).
+  /// Sets the media type chosen when an HTTP request omits `Accept`
+  /// (default [`ResponseMedia::Json`]).
   #[must_use]
   pub const fn with_absent_accept(mut self, media: ResponseMedia) -> Self {
     self.absent_accept = media;
@@ -814,25 +812,25 @@ impl Options {
     self
   }
 
-  /// Sets whether a principal's expiry terminates downloads in flight (default `false`, O14).
+  /// Sets whether a principal's expiry terminates downloads in flight (default `false`).
   #[must_use]
   pub const fn with_expiry_ends_downloads(mut self, on: bool) -> Self {
     self.expiry_ends_downloads = on;
     self
   }
 
-  #[allow(dead_code, reason = "read by routing, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn graphql_path(&self) -> &RoutePath {
     &self.graphql_path
   }
 
-  #[allow(dead_code, reason = "read by routing, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn download_prefix(&self) -> Option<&RoutePath> {
     self.download_prefix.as_ref()
   }
 
   /// Effective input buffer maximum, at least [`MIN_INPUT_BUFFER_MAX`].
-  #[allow(dead_code, reason = "read by the connection buffer, which H2a/H2b add")]
+  #[allow(dead_code, reason = "read by ws_feed_chunk, which nothing calls yet")]
   pub(crate) const fn input_buffer_max(&self) -> NonZeroU32 {
     if self.input_buffer_max.get() < MIN_INPUT_BUFFER_MAX.get() {
       MIN_INPUT_BUFFER_MAX
@@ -841,13 +839,13 @@ impl Options {
     }
   }
 
-  #[allow(dead_code, reason = "read by the transmit queue, which H2a/H2b add")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn transmit_high_water(&self) -> NonZeroU32 {
     self.transmit_high_water
   }
 
   /// Effective WebSocket feed slice, at most the effective input buffer maximum.
-  #[allow(dead_code, reason = "read by the WebSocket feed, which PR 10 adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn ws_feed_chunk(&self) -> NonZeroU32 {
     let max = self.input_buffer_max();
     if self.ws_feed_chunk.get() < max.get() {
@@ -858,13 +856,13 @@ impl Options {
   }
 
   /// Effective plain body limit, at most `max_body_bytes`.
-  #[allow(dead_code, reason = "read by HTTP body limits, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn plain_body_max(&self) -> u64 {
     self.capped_by_max_body(self.plain_body_max)
   }
 
   /// Effective multipart body limit, at most `max_body_bytes`.
-  #[allow(dead_code, reason = "read by multipart limits, which PR 11 adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn upload_total_max(&self) -> u64 {
     self.capped_by_max_body(self.upload_total_max)
   }
@@ -880,58 +878,58 @@ impl Options {
     }
   }
 
-  #[allow(dead_code, reason = "read by fulmar/build.rs, which H2a adds")]
+  #[allow(dead_code, reason = "read by fulmar/build.rs")]
   pub(crate) const fn max_body_bytes(&self) -> u64 {
     self.max_body_bytes
   }
 
-  #[allow(dead_code, reason = "read by fulmar/build.rs, which H2a adds")]
+  #[allow(dead_code, reason = "read by fulmar/build.rs")]
   pub(crate) const fn max_chunk_framing_bytes(&self) -> u64 {
     self.max_chunk_framing_bytes
   }
 
-  #[allow(dead_code, reason = "read by fulmar/build.rs, which PR 8b/10 add")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn ws_max_frame(&self) -> NonZeroU32 {
     self.ws_max_frame
   }
 
-  #[allow(dead_code, reason = "read by fulmar/build.rs, which PR 8b/10 add")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn ws_max_message(&self) -> NonZeroU32 {
     self.ws_max_message
   }
 
-  #[allow(dead_code, reason = "read by fulmar/build.rs, which PR 8b/10 add")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn ws_keepalive(&self) -> Option<Duration> {
     self.ws_keepalive
   }
 
-  #[allow(dead_code, reason = "read by fulmar/build.rs, which PR 8b/10 add")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn ws_close_timeout(&self) -> Duration {
     self.ws_close_timeout
   }
 
-  #[allow(dead_code, reason = "read by multipart limits, which PR 11 adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn part_head_max(&self) -> NonZeroU32 {
     self.part_head_max
   }
 
-  #[allow(dead_code, reason = "read by multipart decoder, which PR 11 adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn operations_max(&self) -> NonZeroU32 {
     self.operations_max
   }
 
-  #[allow(dead_code, reason = "read by multipart decoder, which PR 11 adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn map_max(&self) -> NonZeroU32 {
     self.map_max
   }
 
-  #[allow(dead_code, reason = "read by multipart limits, which PR 11 adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn max_uploads(&self) -> u16 {
     self.max_uploads
   }
 
   /// Effective limit per uploaded file: the effective `upload_total_max` when unset.
-  #[allow(dead_code, reason = "read by multipart delivery, which PR 11 adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn bytes_per_upload(&self) -> u64 {
     match self.bytes_per_upload {
       Some(bytes) => bytes,
@@ -939,108 +937,108 @@ impl Options {
     }
   }
 
-  #[allow(dead_code, reason = "read by multipart flow control, which PR 11 adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn upload_credit_max(&self) -> NonZeroU32 {
     self.upload_credit_max
   }
 
-  #[allow(dead_code, reason = "read by multipart spooling, which PR 11 adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn spool_inflight_max(&self) -> NonZeroU32 {
     self.spool_inflight_max
   }
 
-  #[allow(dead_code, reason = "read by multipart spooling, which PR 11 adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn upload_wait_spool(&self) -> Duration {
     self.upload_wait_spool
   }
 
-  #[allow(dead_code, reason = "read by JSON decoding, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn json_max_depth(&self) -> NonZeroU32 {
     self.json_max_depth
   }
 
-  #[allow(dead_code, reason = "read by request decoding, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn document_bytes_max(&self) -> NonZeroU32 {
     self.document_bytes_max
   }
 
-  #[allow(dead_code, reason = "read by response encoding, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn response_bytes_max(&self) -> NonZeroU32 {
     self.response_bytes_max
   }
 
-  #[allow(dead_code, reason = "read by WebSocket init timer, which PR 8b/10 add")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn init_timeout(&self) -> Duration {
     self.init_timeout
   }
 
-  #[allow(dead_code, reason = "read by connection timers, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn header_timeout(&self) -> Duration {
     self.header_timeout
   }
 
-  #[allow(dead_code, reason = "read by connection timers, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn idle_timeout(&self) -> Duration {
     self.idle_timeout
   }
 
-  #[allow(dead_code, reason = "read by connection timers, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn body_idle_timeout(&self) -> Duration {
     self.body_idle_timeout
   }
 
-  #[allow(dead_code, reason = "read by connection timers, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn write_stall_timeout(&self) -> Duration {
     self.write_stall_timeout
   }
 
-  #[allow(dead_code, reason = "read by connection rates, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn min_request_rate(&self) -> NonZeroU32 {
     self.min_request_rate
   }
 
-  #[allow(dead_code, reason = "read by connection rates, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn min_response_rate(&self) -> NonZeroU32 {
     self.min_response_rate
   }
 
-  #[allow(dead_code, reason = "read by connection rates, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn rate_window(&self) -> Duration {
     self.rate_window
   }
 
-  #[allow(dead_code, reason = "read by SSE keepalive, which PR 9 adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn sse_keepalive(&self) -> Duration {
     self.sse_keepalive
   }
 
-  #[allow(dead_code, reason = "read by early responses, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn discard_max(&self) -> u64 {
     self.discard_max
   }
 
-  #[allow(dead_code, reason = "read by lingering close, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn linger_timeout(&self) -> Duration {
     self.linger_timeout
   }
 
-  #[allow(dead_code, reason = "read by revocation drain, which PR 8b/10 add")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn drain_timeout(&self) -> Duration {
     self.drain_timeout
   }
 
-  #[allow(dead_code, reason = "read by downloads, which PR 12 adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn splice_chunk_max(&self) -> NonZeroU32 {
     self.splice_chunk_max
   }
 
-  #[allow(dead_code, reason = "read by HTTP CORS handling, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn cors(&self) -> &CorsPolicy {
     &self.cors
   }
 
-  /// Resolved allowed origins for WebSocket upgrades (O15, §10.7, §16.2).
-  #[allow(dead_code, reason = "read by WebSocket upgrade, which PR 8b adds")]
+  /// Resolved allowed origins for WebSocket upgrades.
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn ws_allowed_origins(&self) -> &[Origin] {
     match &self.ws_allowed_origins {
       Some(origins) => origins.as_slice(),
@@ -1048,22 +1046,22 @@ impl Options {
     }
   }
 
-  #[allow(dead_code, reason = "read by CSRF check, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn csrf_headers(&self) -> &[HeaderName] {
     &self.csrf_headers
   }
 
-  #[allow(dead_code, reason = "read by content negotiation, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn absent_accept(&self) -> ResponseMedia {
     self.absent_accept
   }
 
-  #[allow(dead_code, reason = "read by CSRF check, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn csrf_on_get(&self) -> bool {
     self.csrf_on_get
   }
 
-  #[allow(dead_code, reason = "read by download expiry, which PR 12 adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn expiry_ends_downloads(&self) -> bool {
     self.expiry_ends_downloads
   }

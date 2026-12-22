@@ -1,4 +1,4 @@
-//! Single construction seam for every fulmar protocol machine the server embeds (§4.4).
+//! Single construction seam for every fulmar protocol machine the server embeds.
 //!
 //! When fulmar's constructors accept a scanning tier, this struct gains that one field and no
 //! other module changes.
@@ -7,13 +7,13 @@ use ::fulmar::proto::h1;
 
 use crate::{fulmar::respond::H1, options::Options};
 
-/// Every fulmar protocol machine the server uses is built here (§4.4).
-#[allow(dead_code, reason = "owned by Connection in PR 8b")]
+/// Every fulmar protocol machine the server uses is built here.
+#[allow(dead_code, reason = "no connection owns this yet")]
 pub(crate) struct Protos {
   h1: h1::Limits,
 }
 
-#[allow(dead_code, reason = "constructed by Connection in PR 8b")]
+#[allow(dead_code, reason = "nothing constructs this yet")]
 impl Protos {
   /// Captures protocol limits from `options`.
   pub(crate) fn new(options: &Options) -> Self {

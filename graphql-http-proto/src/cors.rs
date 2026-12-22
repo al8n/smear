@@ -1,4 +1,4 @@
-//! CORS policy, serialised origins and validated HTTP header names (§10.7).
+//! CORS policy, serialised origins and validated HTTP header names.
 
 use core::{
   cmp::Ordering,
@@ -10,10 +10,10 @@ use std::{string::String, vec::Vec};
 
 use ::fulmar::proto::http_semantics::grammar::{is_token, is_valid_authority};
 
-/// Default preflight cache lifetime (`Access-Control-Max-Age`), 600 seconds (§10.7, §16.2).
+/// Default preflight cache lifetime (`Access-Control-Max-Age`), 600 seconds.
 const DEFAULT_MAX_AGE: Duration = Duration::from_secs(600);
 
-/// Default `Access-Control-Allow-Headers` entries (§10.7, revision 2's table).
+/// Default `Access-Control-Allow-Headers` entries.
 const DEFAULT_ALLOWED_HEADERS: &[&str] = &[
   "Content-Type",
   "Authorization",
@@ -22,10 +22,10 @@ const DEFAULT_ALLOWED_HEADERS: &[&str] = &[
   "X-Apollo-Operation-Name",
 ];
 
-/// Default `Access-Control-Expose-Headers` entries on GraphQL responses (§10.7).
+/// Default `Access-Control-Expose-Headers` entries on GraphQL responses.
 const DEFAULT_EXPOSE_GRAPHQL: &[&str] = &["Retry-After", "WWW-Authenticate"];
 
-/// Default `Access-Control-Expose-Headers` entries on download responses (§10.7).
+/// Default `Access-Control-Expose-Headers` entries on download responses.
 const DEFAULT_EXPOSE_DOWNLOADS: &[&str] = &[
   "Content-Length",
   "Content-Range",
@@ -388,8 +388,8 @@ pub struct CorsPolicy {
 }
 
 impl CorsPolicy {
-  /// Builds a policy with the given origin rule and credential flag and the ruled defaults for
-  /// header lists and `max_age`.
+  /// Builds a policy with the given origin rule and credential flag and the default header lists
+  /// and `max_age`.
   ///
   /// # Errors
   ///
@@ -441,43 +441,42 @@ impl CorsPolicy {
     self
   }
 
-  #[allow(dead_code, reason = "read by the HTTP CORS layer, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn allowed_origins(&self) -> &AllowedOrigins {
     &self.allowed_origins
   }
 
-  #[allow(dead_code, reason = "read by the HTTP CORS layer, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn allow_credentials(&self) -> bool {
     self.allow_credentials
   }
 
-  #[allow(dead_code, reason = "read by the HTTP CORS layer, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn allowed_headers(&self) -> &[HeaderName] {
     &self.allowed_headers
   }
 
-  #[allow(dead_code, reason = "read by the HTTP CORS layer, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn expose_graphql(&self) -> &[HeaderName] {
     &self.expose_graphql
   }
 
-  #[allow(dead_code, reason = "read by the HTTP CORS layer, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn expose_downloads(&self) -> &[HeaderName] {
     &self.expose_downloads
   }
 
-  #[allow(dead_code, reason = "read by the HTTP CORS layer, which PR 8b adds")]
+  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn max_age(&self) -> Duration {
     self.max_age
   }
 
   /// The explicitly listed origins, or empty under [`AllowedOrigins::Any`].
   ///
-  /// Used when `Options::ws_allowed_origins` is unset: `Any` never covers a WebSocket upgrade
-  /// (gate 12, §10.7).
+  /// Used when `Options::ws_allowed_origins` is unset: `Any` never covers a WebSocket upgrade.
   #[allow(
     dead_code,
-    reason = "resolved by Options::ws_allowed_origins and the WebSocket upgrade path"
+    reason = "called by Options::ws_allowed_origins, which nothing calls yet"
   )]
   pub(crate) fn explicit_origins(&self) -> &[Origin] {
     match &self.allowed_origins {

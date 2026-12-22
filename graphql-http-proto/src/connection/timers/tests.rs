@@ -79,7 +79,7 @@ fn no_due_timer_is_left_armed() {
   let fired: Vec<Timer> = timers.fire_due(instant(10)).collect();
   assert_eq!(fired, [Timer::Header, Timer::BodyIdle, Timer::Drain]);
 
-  // Gate 19: after firing due timers at `now`, no due timer may remain armed.
+  // After firing due timers at `now`, no due timer may remain armed.
   assert_eq!(
     timers.assert_no_due(instant(10)),
     Ok(()),
