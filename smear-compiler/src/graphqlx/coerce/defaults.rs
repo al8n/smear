@@ -1034,8 +1034,13 @@ impl Coercion<'_, '_, '_> {
   /// Writes whether each type of the model has a default, those the service builds as it answers
   /// among them: the last thing asked. A limit is reported once, at the first occurrence of the
   /// type it stopped, or at its definition's name; from there on nothing more is asked, and a type
-  /// not answered says it has none.
+  /// not answered says it has none. A path it is the first to read as a type is asked in silence,
+  /// and lists nothing: nobody would judge what it makes.
   pub(super) fn mark_defaults(&mut self) {
+    debug_assert!(
+      self.paths.settled,
+      "what paths make is settled before the last pass"
+    );
     let mut stopped = false;
     let mut index: u32 = 0;
     while index < self.builder.ty_count() {

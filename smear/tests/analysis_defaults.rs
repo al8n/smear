@@ -1200,7 +1200,8 @@ fn a_constant_can_take_a_cycle_report_from_what_does_not_name_it() {
 // What none of it may turn on
 // ---------------------------------------------------------------------------------------------
 
-/// A definition: its text up to its fields, and the fields.
+/// A definition: its text up to its fields, and the fields; one that starts with `=` is the
+/// definition's own default, written after them.
 type Written = (&'static str, &'static [&'static str]);
 
 /// `definitions`, each with its fields, as a program; in reverse, fields and all, when `reversed`.
@@ -1208,11 +1209,19 @@ fn program(definitions: &[Written], reversed: bool) -> String {
   let mut parts: Vec<String> = definitions
     .iter()
     .map(|&(head, fields): &Written| {
-      let mut fields: Vec<&str> = fields.to_vec();
+      let (own, mut fields): (Vec<&str>, Vec<&str>) = fields
+        .iter()
+        .copied()
+        .partition(|field: &&str| field.starts_with('='));
       if reversed {
         fields.reverse();
       }
-      format!("{head} {{ {} }}\n", fields.join("  "))
+      let body = if fields.is_empty() {
+        String::new()
+      } else {
+        format!(" {{ {} }}", fields.join("  "))
+      };
+      format!("{head}{body} {}\n", own.concat())
     })
     .collect();
   if reversed {
@@ -1272,6 +1281,49 @@ const PROGRAMS: &[&[Written]] = &[
     ("type B", &["x: i32! = \"bad\"", "n: i32!"]),
     ("type A", &["b: B! = {}", "c: B! = { n: 2 }"]),
     ("type Query", &["a: A!", "f(i: In!, b: Bare!): i32"]),
+  ],
+  &[
+    ("enum Color", &["RED", "GREEN", "= GREEN"]),
+    ("scalar Size", &["= 1"]),
+    ("interface Shape", &["area: i32!", "= Square"]),
+    (
+      "type Square implements Shape",
+      &["area: i32!", "side: Size!", "color: Color!"],
+    ),
+    (
+      "type Query",
+      &[
+        "s: Shape!",
+        "t: Shape! = Square { area: i32(2) }",
+        "q: Square! = Square({ color: Color(RED) })",
+      ],
+    ),
+  ],
+  &[
+    ("interface I", &["x: i32!", "= A"]),
+    ("type A implements I", &["x: i32!", "next: I!"]),
+    ("type Query", &["i: I!", "a: A! = {}"]),
+  ],
+  &[
+    ("interface I", &["x: i32"]),
+    (
+      "type Impl<U = i32> implements I",
+      &["x: i32", "value: U = 1"],
+    ),
+    ("type Holder<T = i32>", &["t: T", "i: I = Impl<T> { x: 1 }"]),
+    ("type Query", &["h: Holder<bool>", "k: Holder<i32>! = {}"]),
+  ],
+  &[
+    ("interface I<X>", &["n: i32"]),
+    ("type Box<A = i32>", &["v: A = 1"]),
+    (
+      "type Nest<T = string> implements I<T>",
+      &["n: i32", "b: Box<T>"],
+    ),
+    ("type Mid<V>", &["i: I<V> = Nest"]),
+    ("type Uses<W>", &["x: Nest<W>"]),
+    ("type Top<W>", &["m: Mid<W>", "u: Uses<W>"]),
+    ("type Query", &["t: Top<string>"]),
   ],
 ];
 
@@ -2546,6 +2598,155 @@ fn a_name_only_a_derived_check_reads_is_judged() {
   );
   let analysis = analyze_text(&text("E"));
   assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+}
+
+/// The interface and the box that the programs of paths share: `Box<string>` holds a `1` that does
+/// not fit.
+const BOXED: &str = "interface I<X> { n: i32 }\ntype Box<A = i32> { v: A = 1 }\n";
+
+#[test]
+fn a_name_that_nobody_reads_is_not_judged() {
+  for (kept, query) in [
+    ("type Mid<V> { i: I<V> = Nest }\n", "b: Box<i32>"),
+    (
+      "enum Color { Nest }\ntype G<V> { c: V = Nest }\n",
+      "b: Box<i32>  g: G<Color>",
+    ),
+  ] {
+    let analysis = analyze_text(&format!(
+      "{BOXED}interface J<X> {{ n: i32 }}\n\
+       type Leaf<T = string> implements J<T> {{ n: i32  b: Box<T> }}\n\
+       type Nest<T = string> implements I<T> {{ n: i32  j: J<T> = Leaf }}\n\
+       {kept}type Query {{ {query} }}\n"
+    ));
+    assert!(analysis.is_ok(), "{kept}: {:?}", analysis.diagnostics());
+  }
+}
+
+#[test]
+fn a_name_is_judged_whoever_reads_it_first() {
+  for nest in [
+    // What a default fills derives the failure.
+    "type Nest<T = string, U = Box<T>> implements I<T> { n: i32  u: U }\n\
+     type Top<W> { m: Mid<W> }\n",
+    // The definition grows.
+    "type Nest<T = string> implements I<T> { n: i32  next: Nest<[T]>  b: Box<T> }\n\
+     type Top<W> { m: Mid<W> }\n",
+    // Another instantiation derives what the path writes.
+    "type Nest<T = string> implements I<T> { n: i32  b: Box<T> }\n\
+     type Uses<W> { x: Nest<W> }\ntype Top<W> { m: Mid<W>  u: Uses<W> }\n",
+  ] {
+    // Read first by the check of a derived instantiation, and by that of a written one.
+    for query in ["t: Top<string>", "t: Top<string>  m: Mid<string>"] {
+      let text =
+        format!("{BOXED}{nest}type Mid<V> {{ i: I<V> = Nest }}\ntype Query {{ {query} }}\n");
+      let analysis = analyze_text(&text);
+      assert_eq!(
+        places(&analysis),
+        [(
+          INVALID_DEFAULT,
+          after(schema_file(&analysis), &text, "i: I<V> = ", "Nest")
+        )],
+        "{text}"
+      );
+    }
+  }
+}
+
+#[test]
+fn a_name_of_an_alias_makes_what_the_alias_writes() {
+  let text = format!(
+    "{BOXED}type Nest<T> implements I<string> {{ n: i32  u: T }}\n\
+     type N<X = string> = Nest<Box<X>>\n\
+     type Query {{ i: I<string> = N  again: I<string> = N }}\n"
+  );
+  let analysis = analyze_text(&text);
+  let schema = schema_file(&analysis);
+  assert_eq!(
+    places(&analysis),
+    [
+      (
+        INVALID_DEFAULT,
+        after(schema, &text, "i: I<string> = ", "N")
+      ),
+      (
+        INVALID_DEFAULT,
+        after(schema, &text, "again: I<string> = ", "N")
+      ),
+    ]
+  );
+}
+
+/// A type written before a value is judged once, where it is written, in every place a value may
+/// stand, and nothing is said beside it.
+#[test]
+fn every_head_is_judged_where_it_stands() {
+  for (ty, program) in [
+    ("S", "scalar S = Bad<[i32]>(1)\ntype Query { ok: Int }\n"),
+    (
+      "E",
+      "enum E { A } = Bad<[i32]>(A)\ntype Query { ok: Int }\n",
+    ),
+    (
+      "I",
+      "interface I { n: Int } = Bad<[i32]>(Obj)\ntype Obj implements I { n: Int }\n\
+       type Query { ok: Int }\n",
+    ),
+    (
+      "Obj",
+      "interface I { n: Int } = Bad<[i32]> { n: 1 }\ntype Obj implements I { n: Int }\n\
+       type Query { ok: Int }\n",
+    ),
+    (
+      "Obj",
+      "type Obj { n: Int }\ntype Query { o: Obj = Bad<[i32]> { n: 1 } }\n",
+    ),
+    (
+      "In",
+      "input In { n: Int }\ntype Query { f(a: In = Bad<[i32]> { n: 1 }): Int }\n",
+    ),
+    (
+      "i32",
+      "const K: i32 = Bad<[i32]>(1)\ntype Query { ok: Int }\n",
+    ),
+    (
+      "i32",
+      "input In { n: i32 = Bad<[i32]>(1) }\ntype Query { ok: Int }\n",
+    ),
+    (
+      "i32",
+      "input G<T> { v: T = Bad<[i32]>(1) }\ntype Query { f(g: G<i32>): Int }\n",
+    ),
+    (
+      "i32",
+      "directive @d(x: i32) on OBJECT\ntype Query @d(x: Bad<[i32]>(1)) { ok: Int }\n",
+    ),
+    (
+      "i32",
+      "directive @d(x: i32 = Bad<[i32]>(1)) on OBJECT\ntype Query { ok: Int }\n",
+    ),
+    (
+      "i32",
+      "type Query { ok: Int }\nschema @d(x: Bad<[i32]>(1)) { query: Query }\n\
+       directive @d(x: i32) on SCHEMA\n",
+    ),
+    (
+      "i32",
+      "type Query { xs: [i32] = const { [1, 1 + Bad<[i32]>(1)] } }\n",
+    ),
+    ("u8", "type Query { b: bytes = [Bad<[i32]>(1)] }\n"),
+  ] {
+    let text = format!("type Bad<X> = {ty} where X: MapKey\n{program}");
+    let analysis = analyze_text(&text);
+    assert_eq!(
+      places(&analysis),
+      [(
+        UNSATISFIED_BOUND,
+        after(schema_file(&analysis), &text, "", "Bad<[i32]>")
+      )],
+      "{text}"
+    );
+  }
 }
 
 #[test]

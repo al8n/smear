@@ -166,7 +166,7 @@ use super::{
     Applied, DefKind, ModelBuilder, NamedTy, Occurrence, Resolution, Shape, TyKind, TypeParamRef,
     Written, WrittenParam,
   },
-  positions::{AliasUse, Derived, Expanded, Expansions, PathType},
+  positions::{AliasUse, Derived, Expanded, Expansions, PathName, PathType, PathUse},
   source::SourceMap,
   types::{Counter, Limit, Spent, Stop, Types},
 };
@@ -200,6 +200,7 @@ pub(crate) fn implement(
   let steps = Counter::new(types.limits().max_implementation_steps());
   let expansions = core::mem::take(&mut types.expansions);
   let path_types = core::mem::take(&mut types.path_types);
+  let path_uses = core::mem::take(&mut types.path_uses);
   let mut implementing = Implementing {
     builder,
     reporter,
@@ -234,6 +235,7 @@ pub(crate) fn implement(
     made: BTreeMap::new(),
     expansions,
     path_types,
+    path_uses,
   };
   implementing.definitions();
   implementing.occurrences();
@@ -443,8 +445,10 @@ struct Implementing<'p> {
   made: BTreeMap<TyId, Made>,
   /// What the occurrences of type aliases supplied packages write make.
   expansions: Expansions,
-  /// The generic types bare paths write, each with its place, as coercion read them.
+  /// The instantiations bare paths make, as coercion read them.
   path_types: Vec<PathType>,
+  /// Those paths.
+  path_uses: Vec<PathUse>,
 }
 
 impl Implementing<'_> {
@@ -950,8 +954,24 @@ impl Implementing<'_> {
       self.occurrence(TypeExprId::new(index), &mut walks);
     }
     for index in 0..self.path_types.len() {
-      if let Some(&PathType { at, def, ty }) = self.path_types.get(index) {
-        self.check_occurrence_ty(at, ty, def);
+      if let Some(&PathType { def, ty, .. }) = self.path_types.get(index) {
+        self.judge_made(ty, def, &mut walks);
+      }
+    }
+    for index in 0..self.path_uses.len() {
+      let Some(&PathUse { at, ty, names }) = self.path_uses.get(index) else {
+        break;
+      };
+      match names {
+        PathName::Named(def) => self.check_occurrence_ty(at, ty, def),
+        PathName::Alias(alias) => {
+          let of = AliasUse {
+            alias,
+            ty,
+            written: 0,
+          };
+          self.report_failed(of, at, &mut walks);
+        }
       }
     }
   }
@@ -1008,17 +1028,29 @@ impl Implementing<'_> {
       let Some(Expanded { def, ty, .. }) = self.expansions.get(made) else {
         break;
       };
-      walks.failed |= !matches!(self.made_by(ty, def), Made::Nothing);
-      if let Some(listed) = self.listed(def) {
-        walks.failed |= !matches!(
-          self.verdict(ty, def, listed),
-          Verdict::Compared(Comparison {
-            entries: None,
-            members: None
-          })
-        );
-      }
+      self.judge_made(ty, def, walks);
     }
+    self.report_failed(of, at, walks);
+  }
+
+  /// Judges `ty`, an instantiation of `def` that an occurrence of a type alias or a bare path
+  /// makes, and notes in `walks` when a check of it fails.
+  fn judge_made(&mut self, ty: TyId, def: DefId, walks: &mut Walks) {
+    walks.failed |= !matches!(self.made_by(ty, def), Made::Nothing);
+    if let Some(listed) = self.listed(def) {
+      walks.failed |= !matches!(
+        self.verdict(ty, def, listed),
+        Verdict::Compared(Comparison {
+          entries: None,
+          members: None
+        })
+      );
+    }
+  }
+
+  /// Reports at `at`, where the occurrence `of` of a type alias is written, the first of the
+  /// instantiations it makes that fails, for each check on its own.
+  fn report_failed(&mut self, of: AliasUse, at: Location, walks: &mut Walks) {
     if !walks.failed {
       return;
     }

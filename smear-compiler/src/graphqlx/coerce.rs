@@ -513,7 +513,7 @@ use super::{
     ModelBuilder, NamedTy, ObjectEntry, Origin, Primitive, Resolution, Shape, Text, TyKind,
     TypeParamRef, Written,
   },
-  positions::{AliasUse, Derived, Expanded, Expansions, PathType},
+  positions::{AliasUse, Derived, Expanded, Expansions},
   raw::{
     FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawHead, RawKind, RawNode,
     RawPath, RawTree, RawValues, UNREAD,
@@ -542,7 +542,7 @@ use classify::{
 use constant::{ConstField, ConstMismatch, ConstValKind, Constants, KeptRead, ReadAt};
 use defaults::{Defaults, Leaning, LeaningObject, LeaningPath};
 use expr::{ExprState, OperandHead};
-use forms::PathNames;
+use forms::Paths;
 use number::{Float, Scanned};
 use reading::{Reading, TreeEnv, TreeRead};
 use spelling::Growth;
@@ -746,10 +746,7 @@ pub(crate) fn coerce(
     own_types: BTreeMap::new(),
     keys,
     implementing: BTreeMap::new(),
-    path_names: BTreeMap::new(),
-    path_types: Vec::new(),
-    kept_written: Vec::new(),
-    candidates: Vec::new(),
+    paths: Paths::default(),
     written_whole: false,
     defaults: Defaults::default(),
     limits_said: 0,
@@ -2369,16 +2366,8 @@ struct Coercion<'c, 'p, 'x> {
   /// Whether each object type asked about implements an interface, by the two, both nullable, or
   /// what stopped the answer.
   implementing: BTreeMap<(TyId, TyId), Result<bool, Stop>>,
-  /// What each path read as a type where an interface's value is expected names, by its row.
-  path_names: BTreeMap<u32, PathNames>,
-  /// Each generic type such a path makes, with its place, in the order the paths were first read.
-  path_types: Vec<PathType>,
-  /// The nodes kept as they were written in trees that lean on types' defaults, until the walk
-  /// ends.
-  kept_written: Vec<u32>,
-  /// The generic types that the paths under those nodes could name, each once, but for those an
-  /// occurrence or a path read by then writes.
-  candidates: Vec<PathType>,
+  /// What the paths read as types where an interface's value is expected name and make.
+  paths: Paths,
   /// Whether [`Coercion::written`] holds every type that is written: nothing asks it of a
   /// definition that grows before, and nothing is added to it after.
   written_whole: bool,
@@ -2788,19 +2777,10 @@ impl<'p> Coercion<'_, 'p, '_> {
           }
           // Each instantiation it makes was judged here, or at the occurrence before it that makes
           // it first.
-          let model = self.builder.so_far();
-          let (checked, nullables) = (&self.checked, &self.nullables);
-          let first = walk.expansion(model, of, |made: TyId| {
-            let TyKind::Named(NamedTy { def, .. }) = model.ty(made).kind() else {
-              return None;
-            };
-            let verdict = *checked.get(nullables.get(&made).unwrap_or(&made))?;
-            (!matches!(verdict, Checked::Fits)).then_some((def, verdict))
-          });
-          match first {
-            Some((_, (def, Checked::Unfit(unfit)))) => self.report_unfit(at, def, unfit),
-            Some((_, (def, Checked::Stopped(stop)))) => self.report_unchecked(at, def, stop),
-            Some((_, (_, Checked::Fits))) | None => {}
+          match self.first_failed(&mut walk, of) {
+            Some((def, Checked::Unfit(unfit))) => self.report_unfit(at, def, unfit),
+            Some((def, Checked::Stopped(stop))) => self.report_unchecked(at, def, stop),
+            Some((_, Checked::Fits)) | None => {}
           }
         }
         Written::Param(_) | Written::List(_) | Written::Unresolved => {}
@@ -2824,6 +2804,26 @@ impl<'p> Coercion<'_, 'p, '_> {
       };
       self.instantiation(at, def, ty);
     }
+  }
+
+  /// The first instantiation the occurrence `of` of a type alias makes whose own verdict, made
+  /// already, fails, or that a limit stopped: its definition, and the verdict.
+  fn first_failed(
+    &self,
+    walk: &mut Derived<(DefId, Checked)>,
+    of: AliasUse,
+  ) -> Option<(DefId, Checked)> {
+    let model = self.builder.so_far();
+    let first = walk.expansion(model, of, |made: TyId| {
+      let TyKind::Named(NamedTy { def, .. }) = model.ty(made).kind() else {
+        return None;
+      };
+      let verdict = *self
+        .checked
+        .get(self.nullables.get(&made).unwrap_or(&made))?;
+      (!matches!(verdict, Checked::Fits)).then_some((def, verdict))
+    });
+    first.map(|(_, found): (TyId, (DefId, Checked))| found)
   }
 
   /// Judges each closed instantiation that `id`, an occurrence of a type alias, is the first to
@@ -5586,9 +5586,14 @@ impl<'p> Coercion<'_, 'p, '_> {
     );
     match class {
       Class::NoValue => {
-        // A path it writes may be read as a type once an instantiation gives it one.
-        if tree.leans {
-          self.kept_written.push(node);
+        // A path it writes may be read as a type once an instantiation gives it one: kept because
+        // the type expected, or a head's, names a type parameter. One kept for any other reason is
+        // never read again.
+        if tree.leans
+          && (ty.is_some_and(|ty: TyId| !self.builder.ty_closed(ty))
+            || self.is_open_under(node, read))
+        {
+          self.paths.kept.push(node);
         }
         self.literal(id, node, tree);
         self.path(id, raw.kind);

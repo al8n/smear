@@ -386,16 +386,19 @@ impl Coercion<'_, '_, '_> {
       RawKind::Path(row) => row,
       _ => return Class::Unfit(Why::Kind),
     };
-    let written = match self.path_type(row, tree) {
-      PathNames::Type(written) => written,
+    let named = match self.path_type(row, tree) {
+      PathNames::Type(named) => named,
       PathNames::Other => return Class::Unfit(Why::Kind),
       PathNames::Refused => return Class::Refused,
     };
-    match self.stands_for(written, ty) {
-      Ok(Some(ObjectType { member, .. })) => Class::Variant(Variant {
-        member,
-        under: Under::Own,
-      }),
+    match self.stands_for(named.ty, ty) {
+      Ok(Some(ObjectType { member, .. })) => {
+        self.list_path(row, tree, named);
+        Class::Variant(Variant {
+          member,
+          under: Under::Own,
+        })
+      }
       Ok(None) => Class::Unfit(Why::Kind),
       Err(stop) => Class::Stopped(stop),
     }

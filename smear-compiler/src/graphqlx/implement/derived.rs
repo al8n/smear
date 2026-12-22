@@ -39,7 +39,7 @@ use crate::graphqlx::{
   diagnostic::{DefName, Diagnostic, Excerpt},
   id::{ApplicationId, DefId, TyId, TypeExprId, dense},
   model::{Applied, NamedTy, Occurrence, Resolution, Shape, TyKind, Written},
-  positions::{AliasUse, Derived, PathType},
+  positions::{AliasUse, Derived, PathName, PathUse},
   set::ROOT,
   types::{
     Spent, Stop,
@@ -168,9 +168,24 @@ impl Implementing<'_> {
         Written::Param(_) | Written::List(_) | Written::Unresolved => {}
       }
     }
-    for index in 0..self.path_types.len() {
-      if let Some(&PathType { at, def, ty }) = self.path_types.get(index) {
-        self.report_derived(&closure, &checks, &mut roots, at, def, ty);
+    for index in 0..self.path_uses.len() {
+      let Some(&PathUse { at, ty, names }) = self.path_uses.get(index) else {
+        break;
+      };
+      match names {
+        PathName::Named(def) => {
+          self.report_derived(&closure, &checks, &mut roots, at, def, ty);
+        }
+        PathName::Alias(alias) => {
+          let of = AliasUse {
+            alias,
+            ty,
+            written: 0,
+          };
+          for blamed in &mut checks {
+            self.report_expansion(&closure, blamed, &mut roots, at, of);
+          }
+        }
       }
     }
     for index in 0..self.builder.application_count() {

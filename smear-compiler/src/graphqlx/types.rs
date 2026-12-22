@@ -44,7 +44,7 @@ use crate::graphqlx::{
   limits::Limits,
   model::{ModelBuilder, Shape, TypeParamRef},
   options::Options,
-  positions::{Expansions, PathType},
+  positions::{Expansions, PathType, PathUse},
   raw::RawValues,
   rules::Meanings,
   source::SourceMap,
@@ -218,9 +218,11 @@ pub(crate) struct Types {
   /// What the occurrences of type aliases make: listed by coercion, taken by the implementation
   /// check.
   pub(crate) expansions: Expansions,
-  /// The generic types that bare paths write where a value of an interface is expected, each with
-  /// its place: written there, though no occurrence of the table is.
+  /// The instantiations that bare paths make where they stand for an interface's value: written
+  /// there, though no occurrence of the table is.
   pub(crate) path_types: Vec<PathType>,
+  /// Those paths.
+  pub(crate) path_uses: Vec<PathUse>,
   /// Saved instantiation and bound-checking caches for a definition that a value names with no type
   /// argument; `None` when the program declares no alias and no value leans on types' defaults.
   pub(crate) bare_aliases: Option<crate::graphqlx::instantiate::BareAliases>,
@@ -259,6 +261,7 @@ impl Types {
       closure: closure::Closure::default(),
       expansions: Expansions::default(),
       path_types: Vec::new(),
+      path_uses: Vec::new(),
       bare_aliases: None,
       said: BTreeSet::new(),
       #[cfg(feature = "test-support")]
