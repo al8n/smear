@@ -1,4 +1,4 @@
-use ^::interfaces::people::User
+use ~::people::User
 
 interface Kept @marker
 

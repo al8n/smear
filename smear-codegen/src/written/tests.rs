@@ -331,7 +331,13 @@ fn a_found_item_is_what_the_hooks_of_its_run_made_it() {
         if let ItemBody::Model(ItemModel::Enum(item)) = item.body_mut()
           && def.name() == "Color"
         {
-          item.derives_mut().retain(|derive| !derive.is_ident("Copy"));
+          let kept: Vec<_> = item
+            .derives()
+            .iter()
+            .filter(|derive| !derive.is_ident("Copy"))
+            .cloned()
+            .collect();
+          item.set_derives(kept);
         }
       }
     },
@@ -364,9 +370,13 @@ fn a_found_item_is_what_the_hooks_of_its_run_made_it() {
         if let ItemBody::Model(ItemModel::Struct(item)) = item.body_mut()
           && def.name() == "Range"
         {
-          item
-            .derives_mut()
-            .retain(|derive| !derive.is_ident("Debug"));
+          let kept: Vec<_> = item
+            .derives()
+            .iter()
+            .filter(|derive| !derive.is_ident("Debug"))
+            .cloned()
+            .collect();
+          item.set_derives(kept);
         }
       }
     },

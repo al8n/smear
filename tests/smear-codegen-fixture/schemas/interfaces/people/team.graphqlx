@@ -1,4 +1,4 @@
-use ^::interfaces::Listing
+use ~::Listing
 
 type Team implements Listing {
   users: [User!]!
