@@ -1,37 +1,26 @@
 //! Identity `vitrina::Nullness<Scope>` impls emitted in the tree's root module after `Scope`
 //! (design §5.4, §10.1; CG3, CG5).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use proc_macro2::Span;
+use quote::quote;
 use smear_compiler::graphqlx::{DefId, MemberId, Model};
-use syn::{GenericArgument, Ident, Item, Path, PathArguments, Type, parse_quote};
+use syn::{Item, Path, Type, parse_quote};
 
 use crate::{
-  CodegenOptions, Place, RustType,
-  facts::{self, TypeKey, canonical, canonical_path},
+  CodegenOptions, Place, RustType, facts,
   names::Names,
   outline::Outline,
   rust_type::{Leaf, Lower},
   tree::Tree,
   types::{
-    generics::{Generics, impl_params},
+    generics::Generics,
+    impls::{Impls, applied_path},
     render::Render,
     size::Sizes,
   },
   walk::{Disposition, Kind},
 };
-
-/// One pending identity impl, collected in first-reached order.
-enum Pending {
-  /// A generated item's.
-  Generated(DefId),
-  /// A generic path's, for any arguments: the path as first reached, and the largest count of type
-  /// arguments reached.
-  Generic { path: Path, args: usize },
-  /// One type's.
-  Concrete(Type),
-}
 
 /// The root-module identity `vitrina::Nullness<Scope>` impls built from Stage 7's mapped types.
 pub(crate) struct Identity {
@@ -71,10 +60,7 @@ impl Identity {
       },
       outline,
       generics,
-      generated: BTreeSet::new(),
-      paths: BTreeMap::new(),
-      concrete: BTreeSet::new(),
-      pending: Vec::new(),
+      impls: Impls::new(),
     };
 
     for def_id in model.defs() {
@@ -131,32 +117,16 @@ impl Identity {
       }
     }
 
-    collector.join_concrete();
-
     let vitrina = options.vitrina();
     // Qualify with `self::` so a generic item parameter named `Scope` (or a scope marker configured
     // as `A0`) can never shadow the root module's scope marker inside an identity `impl`.
     let scope = crate::tree::scope_path(model, None, options.scope());
-    let mut items = Vec::new();
-    for entry in collector.pending {
-      match entry {
-        Pending::Generated(def_id) => {
-          if let Some(item) = emit_generated(model, names, tree, generics, def_id, &vitrina, &scope)
-          {
-            items.push(item);
-          }
-        }
-        Pending::Generic { path, args } => {
-          items.push(emit_generic_path(&path, args, &vitrina, &scope));
-        }
-        Pending::Concrete(ty) => items.push(parse_quote! {
-          impl #vitrina::Nullness<#scope> for #ty {
-            type NonNull = Self;
-          }
-        }),
-      }
-    }
-
+    let nullness: Path = parse_quote!(#vitrina::Nullness<#scope>);
+    let Collector { render, impls, .. } = collector;
+    let body = quote!(
+      type NonNull = Self;
+    );
+    let items = impls.emit(&render, generics, &nullness, &nullness, &body);
     Self { items }
   }
 
@@ -171,13 +141,7 @@ struct Collector<'a> {
   render: Render<'a>,
   outline: &'a Outline,
   generics: &'a Generics,
-  /// The generated items reached.
-  generated: BTreeSet<DefId>,
-  /// Each generic path reached, by its key, with its place in `pending`.
-  paths: BTreeMap<TypeKey, usize>,
-  /// The concrete types reached.
-  concrete: BTreeSet<TypeKey>,
-  pending: Vec<Pending>,
+  impls: Impls,
 }
 
 impl Collector<'_> {
@@ -243,18 +207,16 @@ impl Collector<'_> {
         if !args.is_empty() && self.outline.place(*def) == Place::OtherCrate =>
       {
         if let Some((path, args)) = self.render.applied(inner) {
-          self.record_path(path, args.len());
+          self.impls.record_path(path, args.len());
         }
       }
       Lower::Leaf(Leaf::Generated { def, .. }) => {
-        if self.generated.insert(*def) {
-          self.pending.push(Pending::Generated(*def));
-        }
+        self.impls.record_generated(*def);
       }
       Lower::Vec(..)
       | Lower::Leaf(Leaf::Map { .. } | Leaf::Set { .. } | Leaf::ExternGeneric { .. }) => {
         if let Some((path, args)) = self.render.applied(inner) {
-          self.record_path(path, args.len());
+          self.impls.record_path(path, args.len());
         }
       }
       _ => {
@@ -265,118 +227,17 @@ impl Collector<'_> {
     }
   }
 
-  /// Records `path` reached with `args` type arguments.
-  fn record_path(&mut self, path: Path, args: usize) {
-    let key = canonical_path(&path, 0);
-    if let Some(&at) = self.paths.get(&key) {
-      if let Some(Pending::Generic { args: most, .. }) = self.pending.get_mut(at) {
-        *most = args.max(*most);
-      }
-      return;
-    }
-    self.paths.insert(key, self.pending.len());
-    self.pending.push(Pending::Generic { path, args });
-  }
-
   /// Records the concrete type `ty`. One whose path is a standard container's reaches the path: no
   /// container bounds its parameters.
   fn record_concrete(&mut self, ty: &Type) {
     if let Some((path, args)) = applied_path(ty)
       && facts::is_std_container(&path)
     {
-      self.record_path(path, args);
+      self.impls.record_path(path, args);
       return;
     }
-    if self.concrete.insert(canonical(ty)) {
-      self.pending.push(Pending::Concrete(ty.clone()));
-    }
+    self.impls.record_concrete(ty);
   }
-
-  /// Joins each concrete type to its path's impl, where the path has one: two would overlap.
-  fn join_concrete(&mut self) {
-    let mut pending = Vec::with_capacity(self.pending.len());
-    let mut most: BTreeMap<TypeKey, usize> = BTreeMap::new();
-    for entry in core::mem::take(&mut self.pending) {
-      #[cfg(test)]
-      crate::steps::tick();
-      if let Pending::Concrete(ty) = &entry
-        && let Some((path, args)) = applied_path(ty)
-      {
-        let key = canonical_path(&path, 0);
-        if self.paths.contains_key(&key) {
-          let count = most.entry(key).or_default();
-          *count = args.max(*count);
-          continue;
-        }
-      }
-      pending.push(entry);
-    }
-    for entry in &mut pending {
-      if let Pending::Generic { path, args } = entry
-        && let Some(&count) = most.get(&canonical_path(path, 0))
-      {
-        *args = count.max(*args);
-      }
-    }
-    self.pending = pending;
-  }
-}
-
-/// The path of `ty` without its arguments, and their count, when `ty` is a path whose arguments,
-/// one or more, are all types.
-fn applied_path(ty: &Type) -> Option<(Path, usize)> {
-  let Type::Path(ty) = facts::unwrap_parens(ty) else {
-    return None;
-  };
-  if ty.qself.is_some() {
-    return None;
-  }
-  let mut path = ty.path.clone();
-  let last = path.segments.last_mut()?;
-  let PathArguments::AngleBracketed(arguments) = core::mem::take(&mut last.arguments) else {
-    return None;
-  };
-  let types = arguments
-    .args
-    .iter()
-    .all(|argument| matches!(argument, GenericArgument::Type(_)));
-  (types && !arguments.args.is_empty() && path.segments.iter().all(|seg| seg.arguments.is_none()))
-    .then(|| (path, arguments.args.len()))
-}
-
-/// Emits `impl<A0, …> #vitrina::Nullness<#scope> for #path<A0, …> { type NonNull = Self; }`.
-fn emit_generic_path(path: &Path, arity: usize, vitrina: &Path, scope: &Path) -> Item {
-  let params: Vec<Ident> = (0..arity)
-    .map(|i| Ident::new(&format!("A{i}"), Span::call_site()))
-    .collect();
-  parse_quote! {
-    impl<#(#params),*> #vitrina::Nullness<#scope> for #path<#(#params),*> {
-      type NonNull = Self;
-    }
-  }
-}
-
-/// Emits the identity impl for a generated item `def_id` from the root module (`self::…`).
-fn emit_generated(
-  model: &Model,
-  names: &Names,
-  tree: &Tree,
-  generics: &Generics,
-  def_id: DefId,
-  vitrina: &Path,
-  scope: &Path,
-) -> Option<Item> {
-  let path = tree.path_to(model, None, def_id)?;
-  let nullness: Path = parse_quote!(#vitrina::Nullness<#scope>);
-  let params = impl_params(names, generics, model.def(def_id), &nullness)?;
-  let (camel, open) = (params.camel_allow(), params.declared());
-  let applied = params.applied(&path);
-  Some(parse_quote! {
-    #camel
-    impl #open #nullness for #applied {
-      type NonNull = Self;
-    }
-  })
 }
 
 #[cfg(test)]

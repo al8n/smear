@@ -627,7 +627,7 @@ fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
     };
     let read = match kind {
       Kind::Object | Kind::InputObject { .. } | Kind::Enum => true,
-      Kind::Interface => tables.interfaces().has_trait(id),
+      Kind::Interface => tables.interfaces().is_written(id),
       Kind::Union | Kind::Other => false,
     };
     if !read {

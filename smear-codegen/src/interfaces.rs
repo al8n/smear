@@ -47,6 +47,8 @@ pub(crate) struct Interfaces {
   pairs: BTreeSet<(DefId, DefId)>,
   /// The members of each object that lists an interface with fields, by their schema names.
   storages: BTreeMap<DefId, BTreeMap<String, MemberId>>,
+  /// The markers, each with every definition that lists it, and its entry, in id order.
+  markers: BTreeMap<DefId, Vec<(DefId, TypeExprId)>>,
 }
 
 impl Interfaces {
@@ -81,6 +83,23 @@ impl Interfaces {
         )
       })
       .collect();
+    let mut markers: BTreeMap<DefId, Vec<(DefId, TypeExprId)>> = model
+      .defs()
+      .into_iter()
+      .filter(|&id| written(id) && model.def(id).is_marker())
+      .map(|id| (id, Vec::new()))
+      .collect();
+    if !markers.is_empty() {
+      for id in model.defs() {
+        for entry in listed(model, model.def(id)) {
+          #[cfg(test)]
+          crate::steps::tick();
+          if let Some(listers) = markers.get_mut(&entry.interface) {
+            listers.push((id, entry.at));
+          }
+        }
+      }
+    }
     let mut entries = BTreeMap::new();
     let mut pairs = BTreeSet::new();
     let mut storages = BTreeMap::new();
@@ -137,6 +156,7 @@ impl Interfaces {
       entries,
       pairs,
       storages,
+      markers,
     }
   }
 
@@ -153,6 +173,17 @@ impl Interfaces {
   /// Whether `def` is an interface with fields that the tree writes a trait for.
   pub(crate) fn has_trait(&self, def: DefId) -> bool {
     self.interfaces.contains_key(&def)
+  }
+
+  /// Whether the tree writes a trait for `def`: an interface with fields or a marker.
+  pub(crate) fn is_written(&self, def: DefId) -> bool {
+    self.has_trait(def) || self.markers.contains_key(&def)
+  }
+
+  /// Every definition that lists the marker `def`, with its entry, in id order, whatever the tree
+  /// makes of it; `None` when `def` is no marker that the tree writes.
+  pub(crate) fn listers(&self, def: DefId) -> Option<&[(DefId, TypeExprId)]> {
+    self.markers.get(&def).map(Vec::as_slice)
   }
 
   /// What `def`, an object or an interface, lists: interfaces with fields and markers, in the order

@@ -4,9 +4,10 @@ use smear_codegen_fixture::{
   interfaces::{
     Typename,
     interfaces::{
+      Kept, Listing,
       code::Repo,
       nodes::{Node, NodeExt, NodeValue, Resource, ResourceExt},
-      people::User,
+      people::{Team, User},
     },
   },
 };
@@ -60,4 +61,20 @@ fn a_value_holds_any_implementor() {
     printed.contains("inner") && printed.contains("someone"),
     "{printed}"
   );
+}
+
+#[test]
+fn a_trait_of_another_module_reads_a_type_of_the_schema() {
+  let team = Team::new(vec![user("u")]);
+  let listing: &dyn Listing = &team;
+  assert_eq!(listing.users().len(), 1);
+}
+
+#[test]
+fn a_marker_bounds_what_lists_it() {
+  fn kept<T: Kept>(value: T) -> T {
+    value
+  }
+  assert_eq!(kept(user("u")).id(), "u");
+  assert_eq!(kept(3_u64), 3);
 }

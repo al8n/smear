@@ -659,3 +659,82 @@ fn each_part_of_an_interface_has_its_place() {
   );
   assert_eq!(start("pub enum NodeValue", "User"), at("Node"));
 }
+
+/// The self type of each impl of the trait `trait_`, among `items`, in order.
+fn implementors(items: &[Item], trait_: &str) -> Vec<String> {
+  items
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(item) if compact(&item.trait_.as_ref()?.0) == trait_ => {
+        assert!(item.items.is_empty());
+        Some(compact(&item.self_ty))
+      }
+      _ => None,
+    })
+    .collect()
+}
+
+#[test]
+fn an_interface_has_its_markers_as_supertraits() {
+  let output = run(
+    "interface Mark @marker\n\
+     interface Node implements Mark { id: ID! }\n\
+     type T implements Mark & Node { id: ID! }\n",
+  );
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  let supers = app.iter().find_map(|item| match item {
+    Item::Trait(item) if item.ident == "Node" => Some(compact(&item.supertraits)),
+    _ => None,
+  });
+  assert_eq!(supers.as_deref(), Some("super::Typename+super::app::Mark"));
+  assert_eq!(
+    implementors(&app, "super::app::Mark"),
+    ["super::app::NodeValue", "super::app::T"]
+  );
+}
+
+#[test]
+fn a_marker_is_implemented_once_for_each_rust_type() {
+  let output = run(
+    "interface Mark @marker\n\
+     scalar A implements Mark @extern(lang: \"rust\", type: \"String\")\n\
+     scalar B implements Mark @extern(lang: \"rust\", type: \"std::string::String\")\n\
+     enum E implements Mark { X }\n\
+     type O implements Mark { a: Int }\n\
+     scalar Lost implements Mark\n",
+  );
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  assert_eq!(
+    implementors(&app, "super::app::Mark"),
+    ["::std::string::String", "super::app::E", "super::app::O"]
+  );
+}
+
+#[test]
+fn a_marker_is_for_the_type_the_schema_names() {
+  let output = run(
+    "schema @repr(for: User, lang: \"rust\", type: \"crate::MyUser\") { query: Query }\n\
+     type Query { ok: Int }\n\
+     interface Mark @marker\n\
+     scalar Ints implements Mark @extern(lang: \"rust\", type: \"Vec<i32>\")\n\
+     type User implements Mark { a: Int }\n",
+  );
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  assert_eq!(
+    implementors(&app, "super::app::Mark"),
+    [
+      "::std::vec::Vec<::core::primitive::i32>",
+      "super::app::User",
+      "crate::MyUser",
+    ]
+  );
+
+  let text = "interface Mark @marker\nextend scalar String implements Mark\n";
+  let output = run(text);
+  assert_eq!(codes(&output), ["smear::codegen::unsupported"]);
+  let (at, ..) = report(&output, DiagnosticKind::Unsupported);
+  assert_eq!(at, text.rfind("Mark"));
+}

@@ -185,6 +185,12 @@ const ROWS: &[Row] = &[
       each(n, |i| format!("type T{i} implements N {{ id: ID! }}"))
     ))
   }),
+  ("what lists one marker", MANY, |n| {
+    one(&format!(
+      "interface M @marker {}",
+      each(n, |i| format!("type T{i} implements M {{ a: Int }}"))
+    ))
+  }),
   ("interfaces of one object", MANY, |n| {
     one(&format!(
       "{} type T implements {} {{ {} }}",

@@ -1,0 +1,42 @@
+"What a log can keep."
+interface Kept @marker
+
+interface Sealed implements Kept @marker
+
+"An interface in another module than one of its implementors."
+interface Listing implements Kept {
+  "The users it lists, as each module spells their type."
+  users: [User!]!
+  first: User
+}
+
+type User {
+  name: String
+}
+
+type Here implements Kept & Listing {
+  users: [User!]!
+  first: User
+}
+
+type Page<T> implements Kept {
+  item: T
+}
+
+enum Level implements Kept & Sealed {
+  LOW
+  HIGH
+}
+
+input Search implements Kept {
+  text: String!
+}
+
+scalar Stamp implements Kept @extern(lang: "rust", type: "u64")
+
+mod inner {
+  type There implements ^::app::Kept & ^::app::Listing {
+    users: [^::app::User!]!
+    first: ^::app::User
+  }
+}

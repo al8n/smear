@@ -302,8 +302,9 @@ impl<'w, 'a> GenCx<'w, 'a> {
     crate::kinds::enumeration::default_enum(self, g, def)
   }
 
-  /// The base's interface: its trait, its extension trait and its value enum. A marker and a generic
-  /// interface are `smear::codegen::unsupported` in this release.
+  /// The base's interface: its trait, its extension trait and its value enum. A marker is
+  /// its trait, and an impl for each Rust type whose definition lists it. One with type parameters is
+  /// `smear::codegen::unsupported` in this release.
   pub fn default_interface<G: Generator + ?Sized>(&mut self, g: &G, def: Def<'_>) -> Items {
     let _ = g;
     crate::kinds::interface::default_interface(self, def)

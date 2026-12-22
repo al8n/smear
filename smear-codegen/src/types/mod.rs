@@ -25,6 +25,7 @@ use crate::{
 
 pub(crate) mod generics;
 pub(crate) mod identity;
+pub(crate) mod impls;
 pub(crate) mod recursion;
 pub(crate) mod render;
 pub(crate) mod route;
@@ -32,6 +33,8 @@ pub(crate) mod size;
 pub(crate) mod views;
 pub(crate) mod wrap;
 
+use impls::Impls;
+use render::Render;
 use route::{Route, Target};
 
 /// Result of reading a schema `@repr(for:)` or scalar `@extern(lang: "rust")` string, or a type the
@@ -210,6 +213,27 @@ impl<'r> Seen<'r> {
   /// `def`'s generated item.
   pub(crate) fn is_routed(self, def: DefId) -> bool {
     self.route(def).is_some()
+  }
+
+  /// Records in `impls` the Rust type that holds `def` in place of its item, as `render`'s module
+  /// spells it: nothing when no route maps it, or when its string or the tree's tier has none, which a
+  /// position that uses it reports.
+  pub(crate) fn record(self, def: Def<'_>, render: &Render<'_>, impls: &mut Impls) {
+    let Some(route) = self
+      .valid(def.id())
+      .filter(|route| route.missing().is_none())
+    else {
+      return;
+    };
+    if let Target::Type(ty) = route.target() {
+      impls.record_concrete(ty);
+    } else if let Some(path) = render.routed(route) {
+      if route.takes_args() {
+        impls.record_path(path, def.type_params().count());
+      } else {
+        impls.record_concrete(&parse_quote!(#path));
+      }
+    }
   }
 
   /// Whether `def` is mapped to a generic Rust path.

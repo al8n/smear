@@ -1,6 +1,7 @@
+use ^::interfaces::Kept
 use ^::interfaces::nodes::Node
 
-type User implements Node {
+type User implements Kept & Node {
   id: ID!
   name: String!
 }

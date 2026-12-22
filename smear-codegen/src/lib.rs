@@ -39,9 +39,13 @@
 //! by the interface holds. `Typename`, once in the tree's root, answers an object's name.
 //! [`InterfaceOptions`] turns the two off, or names them otherwise.
 //!
+//! A marker is an empty trait, with an impl for each Rust type whose definition lists it: an item of the
+//! tree's own, an interface's value enum, and the type a scalar or a `@repr(for:)` names.
+//!
 //! A getter that some object cannot answer from its own field is left out with a warning. Its limits:
 //!
-//! - a marker and an interface with type parameters are `smear::codegen::unsupported`;
+//! - a marker or an interface with type parameters is `smear::codegen::unsupported`, and so is a marker
+//!   on a built-in type;
 //! - a generic object that implements an interface leaves it without a value enum, and `TYPENAME` of
 //!   one is its definition's name;
 //! - a method that two unrelated interfaces declare is ambiguous on a trait object that extends both,

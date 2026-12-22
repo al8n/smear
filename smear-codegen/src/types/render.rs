@@ -154,7 +154,7 @@ impl Render<'_> {
   }
 
   /// The path `route` names, with no arguments; `None` for a whole type.
-  fn routed(&self, route: &Route) -> Option<Path> {
+  pub(crate) fn routed(&self, route: &Route) -> Option<Path> {
     match route.target() {
       Target::Type(_) => None,
       Target::Path(path) => Some(path.clone()),

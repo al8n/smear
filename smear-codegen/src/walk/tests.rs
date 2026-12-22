@@ -232,10 +232,10 @@ fn what_can_hold_a_typeref_is_smears_reach() {
 }
 
 #[test]
-fn generic_interfaces_unions_and_markers_are_unsupported() {
+fn generic_interfaces_unions_and_generic_markers_are_unsupported() {
   let analysis = analyze(&[(
     "schema.graphqlx",
-    "interface Node<T> { id: ID  v: T }\ntype A { id: ID }\nunion U = A\ninterface Mark @marker\n",
+    "interface Node<T> { id: ID  v: T }\ntype A { id: ID }\nunion U = A\ninterface Mark<T> @marker\n",
   )]);
   let model = analysis.model();
   let output = generate(&analysis, &waive_query_root());

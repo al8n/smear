@@ -494,3 +494,28 @@ fn interfaces() {
     );
   });
 }
+
+#[test]
+fn markers() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("markers", options, |file| {
+    let items = app_module(file);
+    let count = |name: &str| {
+      items
+        .iter()
+        .filter(|item| match item {
+          syn::Item::Impl(item) => item.trait_.as_ref().is_some_and(|(path, ..)| {
+            path
+              .segments
+              .last()
+              .is_some_and(|segment| segment.ident == name)
+          }),
+          _ => false,
+        })
+        .count()
+    };
+    // The value enum, `Here`, `Page`, `Level`, `Search`, `u64` and `inner`'s `There`.
+    assert_eq!(count("Kept"), 7);
+    assert_eq!(count("Sealed"), 1);
+  });
+}
