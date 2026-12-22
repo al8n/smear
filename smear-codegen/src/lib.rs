@@ -31,11 +31,41 @@
 //! [`fragment`] module is the door a schema's Rust strings are parsed through, under a stated
 //! limit, which smear-codegen uses for its own and a hook uses for the schema strings it reads.
 //!
+//! # A run by a plan
+//!
+//! [`generate_run`] takes a [`Run`]: a generator, and a [`Plan`] of what the run decides before it
+//! starts. A plan skips a definition, leaves a field out of an object's item, and holds a definition
+//! as another Rust type wherever a position names it. It checks what it is told, and nothing it does
+//! not write is lost in silence: a position that names a skipped definition is
+//! `smear::codegen::unsupported` until the plan holds it as a type or leaves the position out.
+//!
+//! ```rust,ignore
+//! let mut plan = Plan::new(&analysis);
+//! plan.at(parse_quote!(crate::rows));
+//! plan.leave_out(posts);
+//! plan.hold_as(author, HeldType::beside(format_ident!("AuthorRef")));
+//! let output = generate_run(Run::new(&owner).with_plan(plan), &analysis, &texts);
+//! ```
+//!
+//! # Items in another crate
+//!
+//! [`CodegenOptions::with_extern_packages`] states the packages whose items one crate holds for
+//! every other. A run names the items of a stated dependency at their path, and writes none of them;
+//! a stated root package is written in the form that others read. [`ExternPackage`] says what that
+//! form is, and what the generator cannot check of it.
+//!
 //! # Generics and `Nullness`
 //!
 //! Generic schema items emit generic Rust items bounded by `vitrina::Nullness<Scope>` on every
 //! type parameter whose non-null form (`T::NonNull`) is read, with identity impls in the root
-//! module for every Rust type that reaches a bounded parameter. Three limits are recorded:
+//! module for every Rust type that reaches a bounded parameter.
+//!
+//! An item that others name asks for less, since a crate cannot implement a trait of another for a
+//! type of a third: a parameter that the definition reads only as `T!` is the non-null type itself,
+//! `Equal<T> { eq: T }`, with no bound, and takes its argument so. That is every generic item of a
+//! stated package, and of a tree whose plan says where it is ([`Plan::at`]).
+//!
+//! Three limits are recorded:
 //!
 //! - **Spellings:** identity impls are deduplicated by canonical Rust type key; two spellings of
 //!   one Rust type that the canonical form does not join (such as a type alias or re-export) are

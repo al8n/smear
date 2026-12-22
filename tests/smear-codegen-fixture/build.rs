@@ -1,9 +1,78 @@
+use std::{env, fs, path::Path, thread};
+
 use smear_codegen::{
-  Base, BaseForm, CodegenOptions, Derives,
+  Base, BaseForm, CodegenOptions, Derives, ExternPackage, GenCx, Generator, HeldType, Item, Items,
+  Plan, Run, TypeInfo,
   build::{self, Directory, Schema},
-  graphqlx::{Layout, Limits, Options, Tier, schema},
+  generate_run,
+  graphqlx::{Def, DefId, Layout, Limits, MemberId, Namespace, Options, Tier, schema},
   syn::parse_quote,
 };
+
+/// The generator of the `planned` tree, which adds what the plan holds an `Author` as.
+struct Planned(CodegenOptions);
+
+impl Generator for Planned {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn extra_items(&self, _cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    if def.name() != "Author" {
+      return Items::new();
+    }
+    Items::new().with(Item::syn(
+      def.location(),
+      parse_quote! {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct AuthorRef(pub u64);
+      },
+    ))
+  }
+}
+
+/// The text of the `planned` tree: a run by a plan, which needs the stack `generate` states.
+fn planned(directory: &Directory) -> String {
+  let generator = Planned(CodegenOptions::new());
+  let package = directory.package();
+  let packages = Schema::new(&generator, &package, &[]);
+  let analysis = packages.analyze(&Limits::new(), &Options::new());
+  let model = analysis.model();
+  let def = |name: &str| -> DefId {
+    model
+      .lookup(Namespace::Type, format!("^::planned::{name}"))
+      .unwrap_or_else(|| panic!("no type `{name}`"))
+  };
+  let field = |owner: &str, name: &str| -> MemberId {
+    model
+      .def(def(owner))
+      .fields()
+      .into_iter()
+      .find(|&id| model.member(id).name() == name)
+      .unwrap_or_else(|| panic!("no field `{owner}.{name}`"))
+  };
+
+  let mut plan = Plan::new(&analysis);
+  plan
+    .at(parse_quote!(crate::planned))
+    .skip(def("Query"))
+    .leave_out(field("Author", "posts"))
+    .leave_out(field("Post", "related"))
+    .leave_out(field("Links", "posts"))
+    .hold_as(
+      def("Author"),
+      HeldType::beside(parse_quote!(AuthorRef)).with_info(TypeInfo::new().with_copy(true)),
+    );
+  let output = generate_run(
+    Run::new(&generator).with_plan(plan),
+    &analysis,
+    &packages.bind(&analysis),
+  );
+  let (file, diagnostics) = output.into_parts();
+  file.unwrap_or_else(|| panic!("the `planned` tree: {diagnostics:#?}"))
+}
 
 fn main() -> Result<(), build::Failed> {
   // 1. `app`: GraphQLx, Directory layout, with a `models/` submodule and every kind C1–C4 emit.
@@ -103,6 +172,56 @@ fn main() -> Result<(), build::Failed> {
   let patch_pkg = patch_dir.package();
   let patch_schema = Schema::new(&patch_gen, &patch_pkg, &[]);
   build::write(&patch_schema, &Limits::new(), &Options::new(), "patch.rs")?;
+
+  // 7. `borrowed`: a tree that names the items `smear-codegen-ops` holds, at arguments that are
+  // foreign to both crates.
+  let borrowed_dir = Directory::read("borrowed", "schemas/borrowed", Layout::Flat, Tier::Std)
+    .expect("schemas/borrowed is readable")
+    .with_dependencies(["ops"]);
+  let ops_dir = Directory::read(
+    "ops",
+    "../smear-codegen-ops/schemas/ops",
+    Layout::Flat,
+    Tier::Std,
+  )
+  .expect("the schemas of `smear-codegen-ops` are readable");
+  borrowed_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  ops_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let borrowed_opts = CodegenOptions::new()
+    .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+    .with_extern_packages([ExternPackage::new(
+      "ops",
+      parse_quote!(::smear_codegen_ops::schema::ops),
+    )]);
+  let borrowed_gen = Base::new(borrowed_opts);
+  let borrowed_pkg = borrowed_dir.package();
+  let ops_pkgs = [ops_dir.package()];
+  let borrowed_schema = Schema::new(&borrowed_gen, &borrowed_pkg, &ops_pkgs);
+  build::write(
+    &borrowed_schema,
+    &Limits::new(),
+    &Options::new(),
+    "borrowed.rs",
+  )?;
+
+  // 8. `planned`: a tree by a plan, which no build helper takes.
+  let planned_dir = Directory::read("planned", "schemas/planned", Layout::Flat, Tier::Std)
+    .expect("schemas/planned is readable");
+  planned_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let planned_text = thread::Builder::new()
+    .stack_size(build::STACK)
+    .spawn(move || planned(&planned_dir))
+    .expect("the thread starts")
+    .join()
+    .expect("the `planned` tree is generated");
+  let out = env::var_os("OUT_DIR").expect("cargo sets `OUT_DIR`");
+  fs::write(Path::new(&out).join("planned.rs"), planned_text).expect("`OUT_DIR` is writable");
 
   Ok(())
 }

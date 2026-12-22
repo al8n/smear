@@ -1,0 +1,26 @@
+type Author {
+  id: ID!
+  posts: [Post!]!
+}
+
+type Post {
+  id: ID!
+  author: Author!
+  related: [Post!]
+}
+
+type Links {
+  posts: [Post!]!
+}
+
+input Range<T = Int> {
+  max: T!
+}
+
+input PostFilter {
+  ids: Range<ID>
+}
+
+type Query {
+  post(id: ID!): Post
+}

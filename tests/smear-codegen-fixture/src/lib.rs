@@ -107,3 +107,31 @@ pub mod routes {
 pub mod patch {
   include!(concat!(env!("OUT_DIR"), "/patch.rs"));
 }
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod borrowed {
+  include!(concat!(env!("OUT_DIR"), "/borrowed.rs"));
+}
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod planned {
+  include!(concat!(env!("OUT_DIR"), "/planned.rs"));
+}
