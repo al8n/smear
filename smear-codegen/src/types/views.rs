@@ -144,6 +144,29 @@ fn deref_view(render: &Render<'_>, facts: &Facts, ty: &Type, lower: &Lower) -> O
   }
 }
 
+/// What is recorded about the type of `lower`, its `Option`, `Presence` and `Box` aside: `None`
+/// for a list, a map or a set written as such, for a type parameter and a generated item, and when
+/// nothing is recorded of the type.
+pub(crate) fn record<'f>(
+  render: &Render<'_>,
+  facts: &'f Facts,
+  lower: &'f Lower,
+) -> Option<&'f TypeInfo> {
+  let mut lower = lower;
+  while let Lower::Option(inner) | Lower::Presence(inner) | Lower::Box(inner) = lower {
+    lower = inner;
+  }
+  let Lower::Leaf(leaf) = lower else {
+    return None;
+  };
+  match leaf {
+    Leaf::Map { .. } | Leaf::Set { .. } | Leaf::Param { .. } | Leaf::Generated { .. } => None,
+    Leaf::Routed(route) => route.info(facts),
+    Leaf::ExternGeneric { .. } => leaf_info(facts, &render.ty(lower)?, leaf),
+    _ => facts.get_type(&render.ty(lower)?),
+  }
+}
+
 /// What is known of the type `ty` of `leaf`, when a route chose it.
 fn leaf_info<'f>(facts: &'f Facts, ty: &Type, leaf: &'f Leaf) -> Option<&'f TypeInfo> {
   match leaf {
@@ -152,7 +175,7 @@ fn leaf_info<'f>(facts: &'f Facts, ty: &Type, leaf: &'f Leaf) -> Option<&'f Type
     Leaf::ExternGeneric { route, args, .. } if args.iter().any(|arg| arg.mentions_param()) => {
       route.info(facts)
     }
-    Leaf::ExternGeneric { route, .. } => route.info(facts).or_else(|| facts.get_type(ty)),
+    Leaf::ExternGeneric { route, .. } => route.info_of(ty, facts),
     Leaf::Routed(route) => route.info(facts),
     _ => None,
   }

@@ -241,6 +241,17 @@ impl Route {
       .or_else(|| by(&self.path_key))
   }
 
+  /// What is known of `ty`, the type a position writes with its arguments after this route: what
+  /// the plan says of one beside its definition, then what is recorded of `ty` whole, then what
+  /// [`info`](Self::info) answers, so that one Rust type has one record at every position.
+  pub(crate) fn info_of<'f>(&'f self, ty: &Type, facts: &'f Facts) -> Option<&'f TypeInfo> {
+    self
+      .own
+      .as_ref()
+      .or_else(|| facts.get_type(ty))
+      .or_else(|| self.info(facts))
+  }
+
   /// The fixed-width primitive the type is, if it is one.
   pub(crate) fn primitive(&self) -> Option<RoutedPrim> {
     self.key.as_ref().and_then(routed_primitive)

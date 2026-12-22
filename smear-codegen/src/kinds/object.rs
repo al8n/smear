@@ -21,6 +21,7 @@ use crate::{
     presence_serde_attr, snake_allow_attr,
   },
   names::methods,
+  types::views::record,
 };
 
 /// The base's `Generator::object` implementation (design §7.1).
@@ -360,6 +361,12 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
   }
   if let Some(attr) = deprecated_attr(cx.model(), field) {
     model.push_attr(attr);
+  }
+  // What `TypeFacts` states for every field of the type.
+  if let Some(info) = record(&cx.render(), cx.tables().facts(), rt.lower()) {
+    for attr in info.field_attrs() {
+      model.push_attr(attr.clone());
+    }
   }
   if let Some(presence) = &presence
     && cx.tables().derives_serde()
