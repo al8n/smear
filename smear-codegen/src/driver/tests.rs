@@ -217,6 +217,18 @@ fn a_code_outside_the_waivable_class_cannot_be_waived() {
   // is declared.
   let analysis = analyze(&[("schema.graphqlx", "type Query { a: Int = 1 }\n")]);
   not_honoured(&analysis, SmearKind::UnknownItem.code());
+
+  // What the model keeps and the generator has no item for: an enum with a type parameter, and a `@oneOf`
+  // field that is non-null, as written and as an instantiation gives it.
+  let analysis = analyze(&[("schema.graphqlx", "enum E<T> { A }\n")]);
+  not_honoured(&analysis, SmearKind::GenericEnum.code());
+  let analysis = analyze(&[("schema.graphqlx", "input C @oneOf { x: Int! }\n")]);
+  not_honoured(&analysis, schema::ONE_OF_FIELD_NOT_NULLABLE);
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "input Choice<T> @oneOf { x: T }\ninput Holder { pick: Choice<Int!> }\n",
+  )]);
+  not_honoured(&analysis, schema::ONE_OF_FIELD_NOT_NULLABLE);
 }
 
 #[test]

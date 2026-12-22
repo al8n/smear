@@ -78,21 +78,6 @@ pub(crate) fn default_one_of_field<G: Generator + ?Sized>(
   _owner: Def<'_>,
   field: Member<'_>,
 ) -> Option<VariantModel> {
-  // Under a waived `one-of-field-not-nullable`, refuse the non-null field rather than emitting
-  // misleading code (design §2.2).
-  if let Some(expr_id) = field.ty()
-    && cx.model().ty(cx.model().type_expr(expr_id).ty()).non_null()
-  {
-    let kind = DiagnosticKind::Unsupported;
-    cx.report(
-      Diagnostic::builder(kind.code(), field.location())
-        .severity(kind.severity())
-        .message("a non-null field on a `@oneOf` input object is not supported")
-        .build(),
-    );
-    return None;
-  }
-
   let ident = cx.tables().variant_name(field.id()).cloned()?;
   let rt = cx.field_type(field.id()).cloned()?;
 

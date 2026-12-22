@@ -176,26 +176,6 @@ fn a_one_of_that_implements_map_key_is_unsupported() {
 }
 
 #[test]
-fn a_waived_non_null_one_of_field_is_unsupported() {
-  let analysis = analyze(&[(
-    "schema.graphqlx",
-    "input Bad @oneOf { id: ID!  name: String }\n",
-  )]);
-  let options = CodegenOptions::new().with_waived([
-    schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
-    schema::ONE_OF_FIELD_NOT_NULLABLE,
-  ]);
-  let output = generate(&analysis, &options);
-  assert!(output.file().is_none());
-  let unsupported: Vec<_> = output
-    .diagnostics()
-    .iter()
-    .filter(|d| d.code() == DiagnosticKind::Unsupported.code())
-    .collect();
-  assert_eq!(unsupported.len(), 1, "{:#?}", output.diagnostics());
-}
-
-#[test]
 fn mutually_recursive_generic_one_of_enums_are_rejected_and_well_founded_chain_passes() {
   // Mutually recursive generic `@oneOf` enums where neither uses its parameter outside the cycle.
   let bad = analyze(&[(

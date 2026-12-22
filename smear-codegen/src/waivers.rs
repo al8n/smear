@@ -1,12 +1,20 @@
 //! The waivable class: the codes of smear's catalogue whose waiver smear-codegen honours.
 //!
-//! Deny by default. A waiver is honoured only for a code whose refusal keeps in the model what it
-//! refuses, so that the generator's own rules still see it: each such shape the generator has no
-//! rule for is then `smear::codegen::unsupported` or `smear::codegen::unresolved`, never a file
-//! that leaves it out in silence. Every other code's waiver is ignored, and `analysis-not-ok`'s
-//! help says so. That covers the `smear::syntax` family, `unknown-item`, `invalid-directory-name`
-//! and `resource-limit`, each of which removes content from the model, and every code a later smear
-//! adds, until a person classifies it.
+//! Deny by default. A waiver is honoured only for a code that meets two conditions:
+//!
+//! 1. **Its refusal keeps in the model what it refuses,** so that the generator's own rules still
+//!    see it: each such shape the generator has no rule for is then `smear::codegen::unsupported`
+//!    or `smear::codegen::unresolved`, never a file that leaves it out in silence. That denies the
+//!    `smear::syntax` family, `unknown-item`, `invalid-directory-name` and `resource-limit`, each
+//!    of which removes content from the model.
+//! 2. **The generator can write what it refuses,** in this release or in a planned one, so that the
+//!    waiver can buy a file. Where the generator would refuse every instance, a waiver buys another
+//!    error code and nothing else. That denies `generic-enum` and `one-of-field-not-nullable`: the
+//!    generator has no item for an enum with a type parameter, and no variant for a non-null field
+//!    of a `@oneOf`.
+//!
+//! Every other code's waiver is ignored, and `analysis-not-ok`'s help says so. So is that of a code
+//! a later smear adds, until a person classifies it.
 //!
 //! A code joins the class only with a test of what the model keeps for it, and the golden
 //! `tests/golden/waivers.txt` lists every code of the catalogue with its class, so a code smear adds
@@ -32,7 +40,7 @@
 //! al8n/smear#339 asks smear to keep a trace of what each drops; `waivers::tests` pins both shapes,
 //! and fails once smear keeps one, when the code may be classified again.
 
-use smear_compiler::graphqlx::{DiagnosticKind, schema};
+use smear_compiler::graphqlx::schema;
 use tokora::diagnostic::Code;
 
 /// The codes whose waiver is honoured, each with what the model keeps for it and the test that
@@ -42,13 +50,9 @@ pub(crate) const WAIVABLE: &[Code] = &[
   // root. Pinned by `a_library_without_a_query_root_generates_once_the_code_is_waived`.
   schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
   // Keeps the union and its members, a member that is no object type included. Pinned by
-  // `a_waived_non_object_union_member_reaches_a_report_not_a_panic`.
+  // `a_waived_non_object_union_member_reaches_a_report_not_a_panic`. This release generates no
+  // union yet, whatever its members.
   schema::UNION_MEMBER_NOT_OBJECT,
-  // Keeps the enum and its type parameters. Pinned by `a_waived_generic_enum_is_unsupported`.
-  DiagnosticKind::GenericEnum.code(),
-  // Keeps the field, written non-null. Pinned by
-  // `a_waived_non_null_one_of_field_is_unsupported`.
-  schema::ONE_OF_FIELD_NOT_NULLABLE,
 ];
 
 /// Whether a waiver of `code` is honoured: whether `code` is in the waivable class.

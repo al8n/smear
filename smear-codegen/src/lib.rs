@@ -13,9 +13,10 @@
 //! [`generate`] walks an analysis with a [`Generator`]: [`Base`] is the base's own, and a
 //! downstream implements the trait and overrides the hooks it needs. It runs only on an analysis
 //! with no error left but those of the codes [`CodegenOptions::with_waived`] waives, and it honours
-//! a waiver only of a code whose refusal keeps in the model what it refuses: a library analyzed as
-//! the root package waives its missing query root. An error a hook or a rule reports during the
-//! walk writes no file either, and the [`Output`] then holds the diagnostics alone.
+//! a waiver only of a code whose refusal keeps in the model what it refuses, and that it can
+//! generate past: a library analyzed as the root package waives its missing query root. An error a
+//! hook or a rule reports during the walk writes no file either, and the [`Output`] then holds the
+//! diagnostics alone.
 //!
 //! # The output
 //!

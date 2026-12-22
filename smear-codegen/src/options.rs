@@ -130,8 +130,9 @@ impl CodegenOptions {
   /// The codes of the analysis's errors that this run waives (design §2.2).
   ///
   /// A waiver is honoured only for a code of smear-codegen's waivable class: a code whose refusal
-  /// keeps in the model what it refuses, so that generating past it drops nothing in silence. An
-  /// error of any other code stops the run whether it is waived or not, and the
+  /// keeps in the model what it refuses, so that generating past it drops nothing in silence, and
+  /// that refuses what smear-codegen can write, so that the waiver can buy a file. An error of any
+  /// other code stops the run whether it is waived or not, and the
   /// `smear::codegen::analysis-not-ok` it makes says so.
   #[inline]
   pub fn waived(&self) -> &[Code] {

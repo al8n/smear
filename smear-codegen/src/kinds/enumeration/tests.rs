@@ -1,10 +1,9 @@
 use quote::ToTokens;
-use smear_compiler::graphqlx::{Def, DiagnosticKind as SmearKind, schema};
+use smear_compiler::graphqlx::{Def, schema};
 use syn::{ImplItem, Item, ItemEnum, ItemImpl, Meta, parse_quote};
-use tokora::diagnostic::Diagnose;
 
 use crate::{
-  CodegenOptions, Derives, DiagnosticKind, GenCx, Generator, Items,
+  CodegenOptions, Derives, GenCx, Generator, Items,
   kinds::enumeration::ORDERED_DOC,
   test_support::{analyze, generate, generate_with},
 };
@@ -316,23 +315,6 @@ fn a_deprecated_value_is_a_deprecated_variant() {
     .find(|a| a.path().is_ident("deprecated"))
     .expect("#[deprecated] attribute");
   assert!(dep.to_token_stream().to_string().contains("use ACTIVE"));
-}
-
-#[test]
-fn a_waived_generic_enum_is_unsupported() {
-  let analysis = analyze(&[("schema.graphqlx", "enum E<T> { A }\n")]);
-  let options = CodegenOptions::new().with_waived([
-    schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
-    SmearKind::GenericEnum.code(),
-  ]);
-  let output = generate(&analysis, &options);
-  assert!(output.file().is_none());
-  let unsupported: Vec<_> = output
-    .diagnostics()
-    .iter()
-    .filter(|d| d.code() == DiagnosticKind::Unsupported.code())
-    .collect();
-  assert_eq!(unsupported.len(), 1, "{:#?}", output.diagnostics());
 }
 
 #[test]

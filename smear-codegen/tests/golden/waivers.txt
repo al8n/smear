@@ -26,7 +26,7 @@ smear::graphqlx::nonzero-zero denied
 smear::graphqlx::collection-literal denied
 smear::graphqlx::schema-outside-root denied
 smear::graphqlx::orphan-extension denied
-smear::graphqlx::generic-enum waivable
+smear::graphqlx::generic-enum denied
 smear::graphqlx::marker-misuse denied
 smear::graphqlx::collection-arity denied
 smear::graphqlx::typeref-misuse denied
@@ -76,7 +76,7 @@ smear::schema::self-implementing-interface denied
 smear::schema::union-member-not-object waivable
 smear::schema::deprecated-required-argument denied
 smear::schema::deprecated-required-input-field denied
-smear::schema::one-of-field-not-nullable waivable
+smear::schema::one-of-field-not-nullable denied
 smear::schema::one-of-field-has-default denied
 smear::schema::one-of-on-input-object-extension denied
 smear::schema::unsupported-directive-location denied

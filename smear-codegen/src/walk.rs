@@ -35,9 +35,6 @@ pub(crate) enum LeftOut {
 /// Why a definition of a kind the base emits is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
-  /// It declares a type parameter: a generic item needs vitrina's projection, which this release
-  /// does not write.
-  Generic,
   /// It comes from an origin this release does not know.
   Origin,
 }
@@ -98,9 +95,6 @@ fn disposition(def: Def<'_>, holders: &[(DefId, MemberId)]) -> Disposition {
     .is_ok()
   {
     return Disposition::LeftOut(LeftOut::TypeRef);
-  }
-  if kind == Kind::Enum && def.type_params().next().is_some() {
-    return Disposition::Unsupported(Refusal::Generic);
   }
   Disposition::Emit(kind)
 }
