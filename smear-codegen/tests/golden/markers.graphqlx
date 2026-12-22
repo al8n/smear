@@ -35,8 +35,8 @@ input Search implements Kept {
 scalar Stamp implements Kept @extern(lang: "rust", type: "u64")
 
 mod inner {
-  type There implements ^::app::Kept & ^::app::Listing {
-    users: [^::app::User!]!
-    first: ^::app::User
+  type There implements ~::Kept & ~::Listing {
+    users: [~::User!]!
+    first: ~::User
   }
 }
