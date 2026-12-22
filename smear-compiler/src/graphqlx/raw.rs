@@ -24,10 +24,7 @@
 //! whole value is written. The budget travels with the trees: lowering spends it on the literals it
 //! reads, and coercion goes on spending it on the values it makes that no literal writes.
 
-use std::{
-  collections::{BTreeMap, BTreeSet},
-  vec::Vec,
-};
+use std::{collections::BTreeMap, vec::Vec};
 
 use tokora::{SimpleSpan, diagnostic::Location};
 
