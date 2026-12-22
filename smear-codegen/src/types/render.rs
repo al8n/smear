@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use proc_macro2::Span;
-use smear_compiler::graphqlx::{Model, ModuleId};
+use smear_compiler::graphqlx::{DefId, Model, ModuleId};
 use syn::{
   AngleBracketedGenericArguments, GenericArgument, Ident, Path, PathArguments, Type, TypePath,
   parse_quote,
@@ -86,7 +86,11 @@ impl Render<'_> {
         Target::Path(_) => return None,
       },
       // A path and its arguments, one of whose names is missing.
-      Leaf::Map { .. } | Leaf::Set { .. } | Leaf::Generated { .. } | Leaf::ExternGeneric { .. } => {
+      Leaf::Map { .. }
+      | Leaf::Set { .. }
+      | Leaf::Generated { .. }
+      | Leaf::Interface { .. }
+      | Leaf::ExternGeneric { .. } => {
         return None;
       }
     })
@@ -122,6 +126,8 @@ impl Render<'_> {
         self.tree.path_to(self.model, self.from, *def)?,
         args.iter().map(Rc::as_ref).collect(),
       ),
+      // The enum is not generic: it holds each instantiation that implements the interface.
+      Lower::Leaf(Leaf::Interface { def, .. }) => (self.value(*def)?, Vec::new()),
       Lower::Leaf(Leaf::ExternGeneric { route, args, .. }) => {
         (self.routed(route)?, args.iter().map(Rc::as_ref).collect())
       }
@@ -129,17 +135,30 @@ impl Render<'_> {
     })
   }
 
+  /// The path to the interface `def`'s value enum, or `None` when it has none.
+  pub(crate) fn value(&self, def: DefId) -> Option<Path> {
+    self.beside(def, self.names.value(def)?)
+  }
+
+  /// The path to the interface `def`'s extension trait, or `None` when it has none.
+  pub(crate) fn ext(&self, def: DefId) -> Option<Path> {
+    self.beside(def, self.names.ext(def)?)
+  }
+
+  /// The path to `name` in `def`'s module.
+  fn beside(&self, def: DefId, name: &Ident) -> Option<Path> {
+    let module = self.model.def(def).module();
+    self
+      .tree
+      .path_in(self.model, self.from, module, name.clone())
+  }
+
   /// The path `route` names, with no arguments; `None` for a whole type.
   fn routed(&self, route: &Route) -> Option<Path> {
     match route.target() {
       Target::Type(_) => None,
       Target::Path(path) => Some(path.clone()),
-      Target::Beside { def, name, .. } => {
-        let module = self.model.def(*def).module();
-        self
-          .tree
-          .path_in(self.model, self.from, module, name.clone())
-      }
+      Target::Beside { def, name, .. } => self.beside(*def, name),
     }
   }
 }

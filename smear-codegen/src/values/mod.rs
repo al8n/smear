@@ -1000,7 +1000,7 @@ fn dispatch_leaf(
     Leaf::Generated { def, args } => {
       dispatch_generated(cx, value_id, *def, args, work, results, calls)
     }
-    Leaf::Param { .. } => Err(unlowered_value(model, value_id)),
+    Leaf::Param { .. } | Leaf::Interface { .. } => Err(unlowered_value(model, value_id)),
     Leaf::Routed(route) => {
       results.push(lower_routed(cx, value_id, route)?);
       Ok(())

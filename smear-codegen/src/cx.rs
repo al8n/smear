@@ -3,6 +3,7 @@
 use core::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
+use proc_macro2::Span;
 use smear_compiler::graphqlx::{
   Cx, Def, DefId, Diagnostic, Member, MemberId, Model, ModuleId, SourceMap, TypeExpr,
 };
@@ -12,7 +13,7 @@ use vitrina_codegen::{FieldModel, VariantModel};
 
 use crate::{
   CodegenOptions, DiagnosticKind, Generator, Items, Place, Position, RustType, TypeInfo,
-  driver::Tables, tree, types::render::Render, values::Refused,
+  driver::Tables, names::TYPENAME, tree, types::render::Render, values::Refused,
 };
 
 /// Set of already-reported unresolved `(source_id, span)` keys shared across stages and hooks.
@@ -203,6 +204,27 @@ impl<'w, 'a> GenCx<'w, 'a> {
   /// skips, leaves out or refuses.
   pub fn path_to(&self, def: DefId) -> Option<Path> {
     self.tables.tree().path_to(self.model(), self.module, def)
+  }
+
+  /// The path from the module being emitted to the value enum of `interface`, `super::app::NodeValue`,
+  /// which a field typed by the interface holds. `None` when it has none. The path to the interface's
+  /// trait is [`path_to`](Self::path_to)'s.
+  pub fn value_path(&self, interface: DefId) -> Option<Path> {
+    self.render().value(interface)
+  }
+
+  /// The path to the extension trait of `interface`, `super::app::NodeExt`, or `None` when it has
+  /// none.
+  pub fn ext_path(&self, interface: DefId) -> Option<Path> {
+    self.render().ext(interface)
+  }
+
+  /// The path to the trait that answers an object's name, `super::Typename`, or `None` when the tree
+  /// has no interface with fields.
+  pub fn typename_path(&self) -> Option<Path> {
+    let name = || Ident::new(TYPENAME, Span::call_site());
+    let any = self.tables.interfaces().any();
+    any.then(|| tree::scope_path(self.model(), self.module, name()))
   }
 
   /// The members that `def`'s item has: those the run's plan does not leave out, in order. For an

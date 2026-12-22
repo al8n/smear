@@ -213,7 +213,11 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
           stack.push(value.as_ref());
         }
         Lower::Leaf(Leaf::Set { member, .. }) => stack.push(member.as_ref()),
-        Lower::Leaf(Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. }) => {
+        Lower::Leaf(
+          Leaf::Generated { args, .. }
+          | Leaf::Interface { args, .. }
+          | Leaf::ExternGeneric { args, .. },
+        ) => {
           stack.extend(args.iter().map(Rc::as_ref));
         }
         Lower::Leaf(_) => {}
@@ -255,7 +259,11 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
           return true;
         }
       }
-      Lower::Leaf(Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. }) => {
+      Lower::Leaf(
+        Leaf::Generated { args, .. }
+        | Leaf::Interface { args, .. }
+        | Leaf::ExternGeneric { args, .. },
+      ) => {
         stack.extend(args.iter().map(Rc::as_ref));
       }
       Lower::Leaf(_) => {}

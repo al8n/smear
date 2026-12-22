@@ -182,7 +182,7 @@ pub(crate) fn compute_used_params(
             }
           }
         }
-        Leaf::ExternGeneric { args, .. } => {
+        Leaf::Interface { args, .. } | Leaf::ExternGeneric { args, .. } => {
           for arg in args {
             walk.push((owner, arg.as_ref()));
           }
@@ -267,7 +267,9 @@ fn collect_variant_projections(owner: DefId, root: &Lower, used_projections: &mu
           stack.push(value.as_ref());
         }
         Leaf::Set { member, .. } => stack.push(member.as_ref()),
-        Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. } => {
+        Leaf::Generated { args, .. }
+        | Leaf::Interface { args, .. }
+        | Leaf::ExternGeneric { args, .. } => {
           stack.extend(args.iter().map(Rc::as_ref));
         }
         _ => {}

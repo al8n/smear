@@ -129,7 +129,12 @@ pub(crate) fn positions_fit(cx: &mut Cx<'_>, outline: &Outline, sizes: &Sizes) -
     let (Disposition::Emit(kind) | Disposition::Extern(kind)) = disposition else {
       continue;
     };
-    if !matches!(kind, Kind::Object | Kind::InputObject { .. }) {
+    let read = match kind {
+      Kind::Object | Kind::InputObject { .. } => true,
+      Kind::Interface => def.type_params().next().is_none(),
+      _ => false,
+    };
+    if !read {
       continue;
     }
     let defaults = def.type_params().filter_map(|param| param.default());

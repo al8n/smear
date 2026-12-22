@@ -74,11 +74,13 @@ impl Identity {
     };
 
     for def_id in model.defs() {
-      let Disposition::Emit(Kind::Object | Kind::InputObject { .. }) = outline.disposition(def_id)
-      else {
-        continue;
-      };
       let def = model.def(def_id);
+      match outline.disposition(def_id) {
+        Disposition::Emit(Kind::Object | Kind::InputObject { .. }) => {}
+        // Its getters name the types of its fields.
+        Disposition::Emit(Kind::Interface) if def.type_params().next().is_none() => {}
+        _ => continue,
+      }
       let emit_flags = crate::types::generics::emitted_default_flags(model, def, sizes);
       // CG4 guarantees emitted parameter defaults only reference strictly earlier parameters, so
       // one forward pass resolves every chained default target in O(n).
@@ -200,7 +202,7 @@ impl Collector<'_> {
             self.walk_lower(arg_lower);
           }
         }
-        Leaf::ExternGeneric { args, .. } => {
+        Leaf::Interface { args, .. } | Leaf::ExternGeneric { args, .. } => {
           for arg in args {
             self.walk_lower(arg);
           }

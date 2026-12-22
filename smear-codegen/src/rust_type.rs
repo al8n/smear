@@ -340,6 +340,8 @@ pub(crate) enum Leaf {
   Set { kind: SetKind, member: Rc<Lower> },
   /// A generated item (struct or enum), with its type arguments when generic.
   Generated { def: DefId, args: Vec<Rc<Lower>> },
+  /// The value enum of an interface, with the interface's type arguments when it is generic.
+  Interface { def: DefId, args: Vec<Rc<Lower>> },
   /// A type parameter of the enclosing generic definition (`T` or `T::NonNull`).
   Param {
     def: DefId,
@@ -393,7 +395,9 @@ impl Lower {
             stack.push(value.as_ref());
           }
           Leaf::Set { member, .. } => stack.push(member.as_ref()),
-          Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. } => {
+          Leaf::Generated { args, .. }
+          | Leaf::Interface { args, .. }
+          | Leaf::ExternGeneric { args, .. } => {
             stack.extend(args.iter().map(Rc::as_ref));
           }
           _ => {}

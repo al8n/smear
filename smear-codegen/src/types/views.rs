@@ -286,7 +286,9 @@ fn classify_non_option(
         let get_view = if is_copy { by_copy() } else { by_ref() };
         (Shape::Plain, get_view, by_ref(), is_copy, false)
       }
-      Leaf::Param { .. } => (Shape::Plain, by_ref(), by_ref(), false, false),
+      Leaf::Param { .. } | Leaf::Interface { .. } => {
+        (Shape::Plain, by_ref(), by_ref(), false, false)
+      }
       Leaf::ExternGeneric { args, .. } => {
         let info = leaf_info(facts, ty, leaf);
         let arg = |index: usize| args.get(index).and_then(|arg| render.ty(arg));

@@ -11,6 +11,8 @@ use syn::{Ident, ext::IdentExt};
 use crate::{
   CodegenOptions,
   base::{Place, RustAttrs},
+  interfaces::Interfaces,
+  options::InterfaceOptions,
   outline::Outline,
   safe_ident::SafeIdent,
   tree,
@@ -22,6 +24,10 @@ pub(crate) mod defined;
 pub(crate) mod methods;
 
 use collide::{HELP_ESCAPE, HELP_MODULE, HELP_PARAM, Scope};
+
+/// The trait in the tree's root that answers an object's name, whichever interface is asked. No schema
+/// takes the name: the root holds modules, in snake_case, and the scope marker.
+pub(crate) const TYPENAME: &str = "Typename";
 
 /// `name` in snake_case, spelled as a Rust 2024 identifier, or `None` when it becomes none.
 #[cfg_attr(
@@ -91,17 +97,34 @@ pub(crate) struct Names {
   variants: BTreeMap<MemberId, SafeIdent>,
   type_params: BTreeMap<(DefId, u32), SafeIdent>,
   camel_allows: BTreeSet<DefId>,
+  /// Each interface's extension trait.
+  exts: BTreeMap<DefId, Ident>,
+  /// Each interface's value enum.
+  values: BTreeMap<DefId, Ident>,
+  /// The variants of each value enum, in the implementors' order.
+  value_variants: BTreeMap<DefId, Vec<Option<Ident>>>,
 }
+
+/// The scopes that [`Names::build`] claimed names in: the root's, and each module's.
+pub(crate) struct Scopes {
+  root: Scope,
+  modules: BTreeMap<ModuleId, Scope>,
+}
+
+/// Help text for a collision of a name made from an interface's.
+const HELP_DERIVED: &str = "set a distinct Rust name for the interface with `@rust(name: \"…\")`, \
+                            or change the suffix with `CodegenOptions::with_interfaces`";
 
 impl Names {
   /// Stage 4: names every supplied package, supplied module, emitted definition and its members,
-  /// checking each Rust namespace for collisions in id order.
+  /// checking each Rust namespace for collisions in id order; and the scopes it claimed them in, for
+  /// [`derive`](Self::derive).
   pub(crate) fn build(
     cx: &mut Cx<'_>,
     outline: &Outline,
     rust_attrs: &RustAttrs,
     options: &CodegenOptions,
-  ) -> Self {
+  ) -> (Self, Scopes) {
     let model = cx.model();
 
     let mut root_scope = Scope::new();
@@ -326,7 +349,7 @@ impl Names {
       }
     }
 
-    Self {
+    let names = Self {
       packages,
       modules,
       defs,
@@ -334,7 +357,99 @@ impl Names {
       variants,
       type_params,
       camel_allows,
+      exts: BTreeMap::new(),
+      values: BTreeMap::new(),
+      value_variants: BTreeMap::new(),
+    };
+    let scopes = Scopes {
+      root: root_scope,
+      modules: module_scopes,
+    };
+    (names, scopes)
+  }
+
+  /// Names what each interface has beside its trait. Every definition has its own name by then, and
+  /// keeps it. A name is claimed only when its item is written.
+  pub(crate) fn derive(
+    &mut self,
+    cx: &mut Cx<'_>,
+    mut scopes: Scopes,
+    interfaces: &Interfaces,
+    options: &InterfaceOptions,
+  ) {
+    let model = cx.model();
+    if interfaces.any()
+      && let Some(typename) = SafeIdent::as_written(TYPENAME)
+    {
+      scopes.root.claim(
+        cx,
+        &typename,
+        format!("the trait `{TYPENAME}`"),
+        tree::package_source(model, model.root_package()),
+        HELP_MODULE,
+      );
     }
+    for id in interfaces.ids() {
+      let Some(name) = self.def(id).map(|name| name.unraw().to_string()) else {
+        continue;
+      };
+      let def = model.def(id);
+      let scope = scopes.modules.entry(def.module()).or_default();
+      let mut claim = |cx: &mut Cx<'_>, suffix: &str, what: &str| {
+        let safe = SafeIdent::as_written(&format!("{name}{suffix}"))?;
+        let what = format!("the {what} of `{}`", def.name());
+        scope
+          .claim(cx, &safe, what, def.location(), HELP_DERIVED)
+          .then(|| safe.into_ident())
+      };
+      let ext = options
+        .ext_trait()
+        .then(|| claim(cx, options.ext_suffix(), "extension trait"));
+      if let Some(ext) = ext.flatten() {
+        self.exts.insert(id, ext);
+      }
+      if !interfaces.has_value(id) {
+        continue;
+      }
+      if let Some(value) = claim(cx, options.value_suffix(), "value enum") {
+        self.values.insert(id, value);
+      }
+      let mut variants = Scope::new();
+      let named = interfaces
+        .implementors(id)
+        .iter()
+        .map(|&(object, entry)| {
+          let name = self.def(object)?.unraw().to_string();
+          let safe = if is_camel_case(&name) {
+            SafeIdent::as_written(&name)
+          } else {
+            SafeIdent::upper_camel_case(&name)
+          }?;
+          let what = format!("the variant `{name}`");
+          let at = model.type_expr(entry).location();
+          variants
+            .claim(cx, &safe, what, at, HELP_ESCAPE)
+            .then(|| safe.into_ident())
+        })
+        .collect();
+      self.value_variants.insert(id, named);
+    }
+  }
+
+  /// The Rust name of the interface `def`'s extension trait, or `None` when it has none.
+  pub(crate) fn ext(&self, def: DefId) -> Option<&Ident> {
+    self.exts.get(&def)
+  }
+
+  /// The Rust name of the interface `def`'s value enum, or `None` when it has none.
+  pub(crate) fn value(&self, def: DefId) -> Option<&Ident> {
+    self.values.get(&def)
+  }
+
+  /// The variants of the interface `def`'s value enum, in the implementors' order, each `None` after
+  /// a report.
+  pub(crate) fn value_variants(&self, def: DefId) -> &[Option<Ident>] {
+    self.value_variants.get(&def).map_or(&[], Vec::as_slice)
   }
 
   /// The Rust name of `def`'s item, or `None` when none was recorded or it was refused.

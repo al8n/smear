@@ -25,6 +25,7 @@ use crate::{
   cx::Reports,
   docs, externs,
   facts::Facts,
+  interfaces::Interfaces,
   kinds::{ctor::Ctors, derives_serde, enumeration, families::Claims, members::Members, one_of},
   names::{Names, defined},
   outline::{self, Outline, package_of},
@@ -327,6 +328,8 @@ pub(crate) struct Tables {
   facts: Facts,
   /// What a position that names a definition holds in place of its item.
   routes: Routes,
+  /// The interfaces the tree writes, and what lists them.
+  interfaces: Interfaces,
   /// Stage 3: what the run decided before the first name.
   outline: Outline,
   /// Stage 4: the Rust names.
@@ -386,6 +389,11 @@ impl Tables {
   /// What a position that names a definition holds in place of its item.
   pub(crate) const fn routes(&self) -> &Routes {
     &self.routes
+  }
+
+  /// The interfaces the tree writes, and what lists them.
+  pub(crate) const fn interfaces(&self) -> &Interfaces {
+    &self.interfaces
   }
 
   /// `def`'s disposition.
@@ -802,13 +810,22 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let program = walk::dispositions(model, cx.sources(), &self.holders);
     let outline = Outline::settle(cx, program, self.plan, self.options, self.plugins);
     // 4. The Rust names, and every namespace's collisions.
-    let names = Names::build(cx, &outline, &rust_attrs, self.options);
+    let (mut names, scopes) = Names::build(cx, &outline, &rust_attrs, self.options);
     // 5. The tree: its tier, and the paths between its items.
     let tree = Tree::build(model, &outline, &names, self.options);
     // 2. The facts recorded about Rust types (using the tree's tier for std alternatives), and what
     // a position that names a definition holds: the plan's types bring facts of their own.
     let mut facts = Facts::builtin(tree.tier());
     let routes = Routes::read(cx, &tree, &outline, self.plan, &mut facts);
+    // What each interface has beside its trait, and the names of that, which the definitions' come
+    // before.
+    let interfaces = Interfaces::build(
+      model,
+      &outline,
+      routes.seen_by(Reader::Run),
+      self.options.interfaces(),
+    );
+    names.derive(cx, scopes, &interfaces, self.options.interfaces());
     // Before anything walks a type: a type past the ceiling was reported, and no table is built.
     let sizes = Sizes::default();
     if !size::positions_fit(cx, &outline, &sizes) {
@@ -824,6 +841,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       rust_attrs,
       facts,
       routes,
+      interfaces,
       outline,
       names,
       defined_at: self.defined_at.clone(),
@@ -846,10 +864,14 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let mut param_defaults = BTreeMap::new();
     let mut field_types = BTreeMap::new();
     for id in model.defs() {
-      let Disposition::Emit(Kind::Object | Kind::InputObject { .. }) = tables.disposition(id)
-      else {
+      if !(tables.interfaces.has_trait(id)
+        || matches!(
+          tables.disposition(id),
+          Disposition::Emit(Kind::Object | Kind::InputObject { .. })
+        ))
+      {
         continue;
-      };
+      }
       let def = model.def(id);
       for param in def.type_params() {
         if param.default().is_none() {
@@ -886,6 +908,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let boxes = Boxes::build(
       cx,
       &tables.outline,
+      &tables.interfaces,
       &tables.facts,
       &tables.tree,
       &tables.names,
