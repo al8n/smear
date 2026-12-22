@@ -136,6 +136,7 @@ pub use quote;
 pub use run::{Run, generate_run};
 pub use rust_type::{Role, RoleView, RustType, Shape};
 pub use smear_compiler::graphqlx;
+pub use spans::SpanTable;
 pub use syn;
 pub use tokora::diagnostic;
 pub use vitrina_codegen;
@@ -152,6 +153,7 @@ mod held;
 mod items;
 mod keyword;
 mod kinds;
+mod locate;
 mod names;
 mod options;
 mod outline;
@@ -160,6 +162,7 @@ mod print;
 mod run;
 mod rust_type;
 mod safe_ident;
+mod spans;
 #[cfg(test)]
 mod steps;
 #[cfg(test)]

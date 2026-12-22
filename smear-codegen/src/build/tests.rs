@@ -423,6 +423,50 @@ fn the_file_is_written_whole_or_not_at_all() {
       .unwrap()
       .contains("pub enum Scope {}")
   );
+  assert_eq!(entries(&scratch.0), ["out.rs", "out.rs.spans.json"]);
+}
+
+#[test]
+fn the_table_is_written_beside_the_file() {
+  let scratch = Scratch::new("beside");
+  let generator = library();
+  let root = package("app", &[("schema.graphqlx", "type T { a: Int }\n")], &[]);
+  let schema = Schema::new(&generator, &root, &[]);
+  let limits = Limits::new();
+  let path = write_into(&scratch.0, &schema, &limits, &Options::new(), "out.rs").unwrap();
+  assert_eq!(entries(&scratch.0), ["out.rs", "out.rs.spans.json"]);
+  let file = fs::read_to_string(&path).unwrap();
+  let table = fs::read_to_string(scratch.0.join("out.rs.spans.json")).unwrap();
+  let output = schema.generate(&schema.analyze(&limits, &Options::new()));
+  let expected = output.spans().expect("a table");
+  assert!(expected.is_of(&file));
+  assert_eq!(table, expected.to_json());
+
+  // A schema with an error leaves the old pair as it was.
+  let strict = Base::new(CodegenOptions::new());
+  let bad = package(
+    "app",
+    &[("schema.graphqlx", "type Query { a: Missing }\n")],
+    &[],
+  );
+  let bad = Schema::new(&strict, &bad, &[]);
+  write_into(&scratch.0, &bad, &limits, &Options::new(), "out.rs").unwrap_err();
+  assert_eq!(entries(&scratch.0), ["out.rs", "out.rs.spans.json"]);
+  assert_eq!(fs::read_to_string(&path).unwrap(), file);
+  assert_eq!(
+    fs::read_to_string(scratch.0.join("out.rs.spans.json")).unwrap(),
+    table
+  );
+
+  // With the option off, the file is written alone.
+  let scratch = Scratch::new("alone");
+  let generator = Base::new(
+    CodegenOptions::new()
+      .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+      .with_span_table(false),
+  );
+  let schema = Schema::new(&generator, &root, &[]);
+  write_into(&scratch.0, &schema, &limits, &Options::new(), "out.rs").unwrap();
   assert_eq!(entries(&scratch.0), ["out.rs"]);
 }
 
@@ -1268,7 +1312,8 @@ fn naive_line_and_column(text: &str, offset: usize) -> (usize, usize) {
 
 #[test]
 fn rendering_scans_each_source_once_however_many_diagnostics_stand_in_it() {
-  use super::render::counters::{RENDERED, SCANNED};
+  use super::render::counters::RENDERED;
+  use crate::locate::counters::SCANNED;
 
   // A source of some 1 MiB, each line's `é` two bytes, with the diagnostics at its very end.
   let mut text = String::new();

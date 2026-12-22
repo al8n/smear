@@ -38,12 +38,14 @@ pub struct CodegenOptions {
   waived: Vec<Code>,
   extern_packages: Vec<ExternPackage>,
   derives: Derives,
+  span_table: bool,
+  defined_at: bool,
 }
 
 impl CodegenOptions {
   /// The design's defaults: the base as a package of its own named `codegen`, the scope marker
   /// `Scope`, vitrina at `::vitrina`, the tree's tier read off what it emits, no code waived, no
-  /// package stated, and design §11's derives.
+  /// package stated, design §11's derives, a span table, and on each item where it is defined.
   pub fn new() -> Self {
     Self {
       base_form: BaseForm::Package,
@@ -54,6 +56,8 @@ impl CodegenOptions {
       waived: Vec::new(),
       extern_packages: Vec::new(),
       derives: Derives::new(),
+      span_table: true,
+      defined_at: true,
     }
   }
 
@@ -183,6 +187,34 @@ impl CodegenOptions {
   #[must_use]
   pub fn with_derives(mut self, derives: Derives) -> Self {
     self.derives = derives;
+    self
+  }
+
+  /// Whether a run that writes a file also answers its [`SpanTable`](crate::SpanTable), which the
+  /// build helper writes beside the file.
+  #[inline]
+  pub const fn span_table(&self) -> bool {
+    self.span_table
+  }
+
+  /// The same options, answering a span table or not.
+  #[must_use]
+  pub fn with_span_table(mut self, span_table: bool) -> Self {
+    self.span_table = span_table;
+    self
+  }
+
+  /// Whether each item the base makes for a definition ends its docs with where the schema defines
+  /// it.
+  #[inline]
+  pub const fn defined_at(&self) -> bool {
+    self.defined_at
+  }
+
+  /// The same options, saying on each item where it is defined or not.
+  #[must_use]
+  pub fn with_defined_at(mut self, defined_at: bool) -> Self {
+    self.defined_at = defined_at;
     self
   }
 }

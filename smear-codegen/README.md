@@ -50,6 +50,21 @@ serializer's derive it carries none.
 Under serde's derive alone, a nullable field with a default reads a missing key as `None`, and writes
 `None` as `null`. A GraphQL executor fills the default in; the derive does not.
 
+## Where an item came from
+
+Each item made for a definition ends its docs with where the schema defines it, as in
+``Defined at `schema.graphqlx:12:3`.`` (`CodegenOptions::with_defined_at`).
+
+The build helper also writes `<file_name>.spans.json` beside the file
+(`CodegenOptions::with_span_table`): for each item, field, variant and method, its lines, its bytes
+and the schema position it came from. A `build.rs` cannot rewrite the messages rustc reports for the
+crate that includes the file, so an error there names a line of the generated file, and the table
+leads from it to the schema.
+
+The table names the file it is of by length and hash, over the bytes on the disk. A generated file
+that is checked in must keep its `\n` line ends: a checkout that turns them into `\r\n` makes
+another file, which the table is not of. `*.rs text eol=lf` in `.gitattributes` holds them.
+
 ## Including generated code
 
 Include the generated file inside a module of its own with the allows below:

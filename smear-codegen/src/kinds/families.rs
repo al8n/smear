@@ -218,7 +218,13 @@ fn family_const(rust_type: &RustType, family: Family, is_copy: bool, is_option: 
 pub(crate) struct Claims {
   fields: BTreeMap<MemberId, FieldPlan>,
   variants: BTreeMap<MemberId, VariantPlan>,
+  /// For each definition, the member each method name was given to.
+  methods: BTreeMap<DefId, BTreeMap<String, MemberId>>,
 }
+
+/// The method names one item has given away, each with the member it was given to, `None` for a
+/// method of the item itself, and what a report calls the claim.
+type Claimed = BTreeMap<String, (Option<MemberId>, String)>;
 
 impl Claims {
   /// An empty table, before Stage 10 runs.
@@ -226,6 +232,7 @@ impl Claims {
     Self {
       fields: BTreeMap::new(),
       variants: BTreeMap::new(),
+      methods: BTreeMap::new(),
     }
   }
 
@@ -253,14 +260,14 @@ impl Claims {
         Disposition::Emit(Kind::InputObject { one_of }) => {
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
           if one_of {
-            claims.claim_one_of(&mut gen_cx, members);
+            claims.claim_one_of(&mut gen_cx, def_id, members);
           } else {
             claims.claim_struct(&mut gen_cx, generator, def_id, members);
           }
         }
         Disposition::Emit(Kind::Enum) => {
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
-          claims.claim_unit_enum(&mut gen_cx, members);
+          claims.claim_unit_enum(&mut gen_cx, def_id, members);
         }
         _ => {}
       }
@@ -279,12 +286,27 @@ impl Claims {
     self.variants.get(&member)
   }
 
+  /// The member whose claim holds the method `name` of `def`'s item, or `None` when no member's
+  /// does.
+  pub(crate) fn method_member(&self, def: DefId, name: &str) -> Option<MemberId> {
+    self.methods.get(&def)?.get(name).copied()
+  }
+
+  /// Records what `claimed`, `def`'s, gave to members.
+  fn record(&mut self, def: DefId, claimed: Claimed) {
+    let methods = claimed
+      .into_iter()
+      .filter_map(|(name, (member, _))| Some((name, member?)))
+      .collect();
+    self.methods.insert(def, methods);
+  }
+
   /// Claims method names for a struct (`new`, then getters, then remaining families).
   fn claim_struct<G: Generator + ?Sized>(
     &mut self,
     cx: &mut GenCx<'_, '_>,
     generator: &G,
-    _def_id: DefId,
+    def_id: DefId,
     members: &[MemberId],
   ) {
     let model = cx.model();
@@ -320,9 +342,12 @@ impl Claims {
       planned.push((member_id, stem, singular_str, field_plan));
     }
 
-    let mut claimed: BTreeMap<String, String> = BTreeMap::new();
+    let mut claimed = Claimed::new();
     // Phase 1: the item's own methods (`new`).
-    claimed.insert(String::from("new"), String::from("the constructor `new`"));
+    claimed.insert(
+      String::from("new"),
+      (None, String::from("the constructor `new`")),
+    );
 
     // Phase 2: each field's getter, in member order.
     for (member_id, stem, singular_str, field_plan) in &mut planned {
@@ -334,11 +359,12 @@ impl Claims {
         continue;
       };
       let member = model.member(*member_id);
-      if let Some(winner) = claimed.get(&name) {
+      if let Some((_, winner)) = claimed.get(&name) {
         field_plan.drop_family(Family::Get);
         report_method_dropped(cx, member.location(), &name, winner);
       } else {
-        claimed.insert(name, format!("the getter of field `{}`", member.name()));
+        let claim = format!("the getter of field `{}`", member.name());
+        claimed.insert(name, (Some(*member_id), claim));
       }
     }
 
@@ -355,14 +381,12 @@ impl Claims {
         let Some(name) = methods::field_method_name(stem, family, singular_str.as_deref()) else {
           continue;
         };
-        if let Some(winner) = claimed.get(&name) {
+        if let Some((_, winner)) = claimed.get(&name) {
           field_plan.drop_family(family);
           report_method_dropped(cx, member.location(), &name, winner);
         } else {
-          claimed.insert(
-            name.clone(),
-            format!("`{name}` of field `{}`", member.name()),
-          );
+          let claim = format!("`{name}` of field `{}`", member.name());
+          claimed.insert(name, (Some(*member_id), claim));
         }
       }
     }
@@ -370,13 +394,17 @@ impl Claims {
     for (member_id, _, _, field_plan) in planned {
       self.fields.insert(member_id, field_plan);
     }
+    self.record(def_id, claimed);
   }
 
   /// Claims method names for a unit enum (`as_str`, then each variant's `is_` predicate).
-  fn claim_unit_enum(&mut self, cx: &mut GenCx<'_, '_>, members: &[MemberId]) {
+  fn claim_unit_enum(&mut self, cx: &mut GenCx<'_, '_>, def_id: DefId, members: &[MemberId]) {
     let model = cx.model();
-    let mut claimed: BTreeMap<String, String> = BTreeMap::new();
-    claimed.insert(String::from("as_str"), String::from("the enum's `as_str`"));
+    let mut claimed = Claimed::new();
+    claimed.insert(
+      String::from("as_str"),
+      (None, String::from("the enum's `as_str`")),
+    );
 
     for &member_id in members {
       let Some(ident) = cx.tables().variant_name(member_id).cloned() else {
@@ -390,22 +418,21 @@ impl Claims {
         try_unwrap: false,
         skipped: Vec::new(),
       };
-      if let Some(winner) = claimed.get(&name) {
+      if let Some((_, winner)) = claimed.get(&name) {
         plan.drop_family(VariantFamily::Is);
         report_method_dropped(cx, member.location(), &name, winner);
       } else {
-        claimed.insert(
-          name,
-          format!("the predicate of variant `{}`", member.name()),
-        );
+        let claim = format!("the predicate of variant `{}`", member.name());
+        claimed.insert(name, (Some(member_id), claim));
       }
       self.variants.insert(member_id, plan);
     }
+    self.record(def_id, claimed);
   }
 
   /// Claims method names for a `@oneOf` value enum (`is_` predicates, then `unwrap` and
   /// `try_unwrap` variant by variant).
-  fn claim_one_of(&mut self, cx: &mut GenCx<'_, '_>, members: &[MemberId]) {
+  fn claim_one_of(&mut self, cx: &mut GenCx<'_, '_>, def_id: DefId, members: &[MemberId]) {
     let model = cx.model();
     let mut planned: Vec<(MemberId, String, VariantPlan)> = Vec::with_capacity(members.len());
 
@@ -428,20 +455,18 @@ impl Claims {
       ));
     }
 
-    let mut claimed: BTreeMap<String, String> = BTreeMap::new();
+    let mut claimed = Claimed::new();
 
     // Phase 2: `is_` predicates in variant order.
     for (member_id, stem, variant_plan) in &mut planned {
       let name = methods::variant_is_name(stem);
       let member = model.member(*member_id);
-      if let Some(winner) = claimed.get(&name) {
+      if let Some((_, winner)) = claimed.get(&name) {
         variant_plan.drop_family(VariantFamily::Is);
         report_method_dropped(cx, member.location(), &name, winner);
       } else {
-        claimed.insert(
-          name,
-          format!("the predicate of variant `{}`", member.name()),
-        );
+        let claim = format!("the predicate of variant `{}`", member.name());
+        claimed.insert(name, (Some(*member_id), claim));
       }
     }
 
@@ -457,16 +482,14 @@ impl Claims {
       ] {
         if let Some((conflict_name, winner)) = triple
           .iter()
-          .find_map(|name| claimed.get(name).map(|winner| (name, winner.clone())))
+          .find_map(|name| claimed.get(name).map(|(_, winner)| (name, winner.clone())))
         {
           variant_plan.drop_family(family);
           report_method_dropped(cx, member.location(), conflict_name, &winner);
         } else {
           for name in triple {
-            claimed.insert(
-              name.clone(),
-              format!("`{name}` of variant `{}`", member.name()),
-            );
+            let claim = format!("`{name}` of variant `{}`", member.name());
+            claimed.insert(name, (Some(*member_id), claim));
           }
         }
       }
@@ -475,6 +498,7 @@ impl Claims {
     for (member_id, _, variant_plan) in planned {
       self.variants.insert(member_id, variant_plan);
     }
+    self.record(def_id, claimed);
   }
 }
 

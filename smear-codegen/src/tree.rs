@@ -16,7 +16,8 @@ use crate::{
   CodegenOptions, DiagnosticKind,
   names::Names,
   outline::{Outline, package_of},
-  print::{self, Emitted},
+  print::{self, Emitted, parts::parts},
+  spans::{Page, Places},
   walk::Disposition,
 };
 
@@ -181,6 +182,10 @@ impl Tree {
   /// `smear::codegen::model-error` at its origin, and is not written. A module's own lines, its
   /// description's doc comments, its `pub mod` line and its closing brace, are the base's, and are
   /// written here.
+  ///
+  /// With `places`, the page holds a mark for each part of each item a hook returned, at the
+  /// position `places` answers for it. The scope marker, the identity impls and a module's own
+  /// lines are no definition's, and have none.
   pub(crate) fn assemble(
     &self,
     cx: &mut Cx<'_>,
@@ -188,7 +193,8 @@ impl Tree {
     identity: Vec<Emitted>,
     mut modules: Vec<Vec<Emitted>>,
     program: Vec<Emitted>,
-  ) -> String {
+    places: Option<Places<'_>>,
+  ) -> Page {
     let model = cx.model();
     let count = model.modules().len() as usize;
 
@@ -208,7 +214,7 @@ impl Tree {
     }
 
     // Each written module's text, built after every module below it, at its depth.
-    let mut built: Vec<Option<String>> = (0..count).map(|_| None).collect();
+    let mut built: Vec<Option<Page>> = (0..count).map(|_| None).collect();
     for module in model.modules().into_iter().rev() {
       let index = module.get() as usize;
       if !written[index] {
@@ -220,23 +226,23 @@ impl Tree {
       };
       let depth = view.path().len();
       let indent = print::INDENT.repeat(depth);
-      let mut text = String::new();
+      let mut text = Page::default();
       if let Some(description) = view.description() {
         for line in crate::docs::rustdoc(description.text()) {
           text.push_str(&doc_line(&indent, &line));
         }
       }
-      let mut body = String::new();
+      let mut body = Page::default();
       let items = modules
         .get_mut(index)
         .map(core::mem::take)
         .unwrap_or_default();
       for item in &items {
-        body.push_str(&published(cx, item, depth + 1));
+        add(cx, &mut body, item, depth + 1, places);
       }
       for child in view.children() {
         if let Some(child) = built[child.get() as usize].take() {
-          body.push_str(&child);
+          body.append(child);
         }
       }
       // A module whose every child this release cannot name holds nothing, and is written on one
@@ -244,7 +250,9 @@ impl Tree {
       if body.is_empty() {
         text.push_str(&format!("{indent}pub mod {name} {{}}\n"));
       } else {
-        text.push_str(&format!("{indent}pub mod {name} {{\n{body}{indent}}}\n"));
+        text.push_str(&format!("{indent}pub mod {name} {{\n"));
+        text.append(body);
+        text.push_str(&format!("{indent}}}\n"));
       }
       built[index] = Some(text);
     }
@@ -254,10 +262,12 @@ impl Tree {
       tokens: scope.to_token_stream(),
       item: scope,
       at: package_source(model, model.root_package()),
+      def: None,
     };
     // The scope marker's name is the options', and no hook's: it is checked as every item's tokens
     // are before they are emitted, so that a name rustc would normalize is refused here.
-    let mut out = if let Some(unspellable) = print::unspellable(&scope.tokens) {
+    let mut out = Page::default();
+    if let Some(unspellable) = print::unspellable(&scope.tokens) {
       let kind = DiagnosticKind::ModelError;
       cx.report(
         Diagnostic::builder(kind.code(), scope.at)
@@ -266,21 +276,20 @@ impl Tree {
           .help("the scope marker's name is `CodegenOptions::with_scope`'s")
           .build(),
       );
-      String::new()
     } else {
-      published(cx, &scope, 0)
-    };
+      out.push_str(&published(cx, &scope, 0));
+    }
     for item in &identity {
       out.push_str(&published(cx, item, 0));
     }
     for package in model.packages() {
       let root = model.package(package).root_module();
       if let Some(module) = built[root.get() as usize].take() {
-        out.push_str(&module);
+        out.append(module);
       }
     }
     for item in &program {
-      out.push_str(&published(cx, item, 0));
+      add(cx, &mut out, item, 0, places);
     }
     out
   }
@@ -360,6 +369,22 @@ fn path(segments: Vec<Ident>) -> Path {
   Path {
     leading_colon: None,
     segments: segments.into_iter().map(syn::PathSegment::from).collect(),
+  }
+}
+
+/// Appends `emitted`, an item a hook returned, at `depth` to `page`, with a mark for each of its
+/// parts when `places` says where those came from.
+fn add(
+  cx: &mut Cx<'_>,
+  page: &mut Page,
+  emitted: &Emitted,
+  depth: usize,
+  places: Option<Places<'_>>,
+) {
+  let text = published(cx, emitted, depth);
+  match places {
+    Some(place) => page.item(&text, parts(&emitted.tokens), |part| place(emitted, part)),
+    None => page.push_str(&text),
   }
 }
 

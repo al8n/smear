@@ -9,7 +9,7 @@ use vitrina_codegen::{AsStrSpec, CommonOptions, EnumModel, ItemModel, VariantMod
 
 use crate::{
   GenCx, Generator, Item, Items,
-  docs::rustdoc,
+  docs::{of_definition, rustdoc},
   kinds::{camel_allow_attr, check_implements, deprecated_attr, merge_derives},
   outline::Outline,
   types::{
@@ -201,22 +201,11 @@ pub(crate) fn default_enum<G: Generator + ?Sized>(
     ViewImpl::ByRef
   };
 
-  let mut docs = def
-    .description()
-    .map(|desc| rustdoc(desc.text()))
-    .unwrap_or_default();
-  if ordered {
-    if !docs.is_empty() {
-      docs.push(String::new());
-    }
-    docs.push(String::from(ORDERED_DOC));
-  }
-
   let mut model = EnumModel::new(ident)
     .with_vis(parse_quote!(pub))
     .with_crate_path(cx.options().vitrina())
     .with_derives(derives)
-    .with_docs(docs)
+    .with_docs(of_definition(cx, def))
     .with_as_str(AsStrSpec::new().with_common(CommonOptions::new().with_constness(true)))
     .with_view_impl(view_impl);
 

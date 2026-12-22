@@ -12,6 +12,7 @@ use smear_compiler::graphqlx::{
 };
 use syn::{
   Ident, Type,
+  ext::IdentExt,
   parse::{ParseStream, Parser},
 };
 use tokora::diagnostic::{Diagnose, Location, Severity};
@@ -22,13 +23,17 @@ use crate::{
   RustType, TypeInfo,
   base::{self, Lookups, RustAttrs},
   cx::Reports,
-  externs,
+  docs, externs,
   facts::Facts,
   kinds::{ctor::Ctors, derives_serde, enumeration, families::Claims, members::Members, one_of},
   names::Names,
   outline::{self, Outline, package_of},
-  print::{self, Emitted},
+  print::{
+    self, Emitted,
+    parts::{Part, PartKind, between},
+  },
   run::generate_run,
+  spans::{Page, Places, SpanTable},
   tree::{self, Tree},
   types::{
     Reader, Routes,
@@ -62,8 +67,10 @@ use crate::{
 /// the output depends on a hasher or on the order the caller passed the packages in.
 ///
 /// `texts` are the analysis's sources bound to the packages it was made from
-/// ([`SourceMap::bind`](crate::graphqlx::SourceMap::bind)). This release reads one of them: the
-/// base's, which identifies the base the build injected. The base is the file at the place the
+/// ([`SourceMap::bind`](crate::graphqlx::SourceMap::bind)). It reads the base's, which identifies
+/// the base the build injected, and each definition's, for the line and column that
+/// [`CodegenOptions::defined_at`] writes on its item and that the [`Output::spans`] table holds; a
+/// definition whose text is not bound has neither. The base is the file at the place the
 /// generator's options name whose bound text is the very text those options hold, as
 /// [`build::Schema`](crate::build::Schema) adds it; a schema analyzed without that injection, a
 /// file of its own at that place included, is read as one without the base. All options of the same
@@ -118,6 +125,7 @@ pub(crate) fn run<G: Generator + ?Sized>(
   if let Some(refusal) = precondition(analysis, options) {
     return Output {
       file: None,
+      spans: None,
       diagnostics: core::iter::once(refusal).collect(),
       warnings: 0,
     };
@@ -126,7 +134,7 @@ pub(crate) fn run<G: Generator + ?Sized>(
   let injected = base::injected(analysis.model(), analysis.sources(), texts, options);
   let mut walk = (
     UnboundedInstantiation::default(),
-    Driver::new(generator, options, plan, analysis, injected),
+    Driver::new(generator, options, plan, analysis, injected, texts),
   );
   let mut diagnostics = visit(analysis, Packages::Supplied, &mut walk);
   let (_, driver) = walk;
@@ -136,13 +144,24 @@ pub(crate) fn run<G: Generator + ?Sized>(
   {
     diagnostics.merge(core::iter::once(lost(at, what)).collect());
   }
-  let file = if diagnostics.has_errors() {
+  let page = if diagnostics.has_errors() {
     None
   } else {
-    driver.file
+    driver.page
+  };
+  let (file, spans) = match page {
+    Some(page) => {
+      let (file, marks) = page.into_parts();
+      let spans = options
+        .span_table()
+        .then(|| SpanTable::new(&file, marks, analysis, texts));
+      (Some(file), spans)
+    }
+    None => (None, None),
   };
   Output {
     file,
+    spans,
     diagnostics,
     warnings: driver.reports.warnings.get(),
   }
@@ -177,6 +196,7 @@ fn lost(at: Location, what: &str) -> Diagnostic {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
   file: Option<String>,
+  spans: Option<SpanTable>,
   diagnostics: Diagnostics,
   /// The warnings the walk reported, kept or dropped.
   warnings: usize,
@@ -187,6 +207,13 @@ impl Output {
   #[inline]
   pub fn file(&self) -> Option<&str> {
     self.file.as_deref()
+  }
+
+  /// Where each part of the file stands, and the schema position it came from: there when the
+  /// file is and [`CodegenOptions::span_table`] is on.
+  #[inline]
+  pub const fn spans(&self) -> Option<&SpanTable> {
+    self.spans.as_ref()
   }
 
   /// The walk's diagnostics, or the one `smear::codegen::analysis-not-ok` of an analysis that is
@@ -302,6 +329,10 @@ pub(crate) struct Tables {
   outline: Outline,
   /// Stage 4: the Rust names.
   names: Names,
+  /// The line each definition's item says where it is defined with, when it says so.
+  defined_at: BTreeMap<DefId, String>,
+  /// Each definition's members by their Rust names, without `r#`.
+  by_name: BTreeMap<DefId, ByName>,
   /// Stage 5: the tree.
   tree: Tree,
   /// Which types are of a size that is written.
@@ -373,6 +404,30 @@ impl Tables {
   /// Stage 4's Rust names.
   pub(crate) const fn names(&self) -> &Names {
     &self.names
+  }
+
+  /// The line that says where `def` is defined, or `None` when its item says nothing of it.
+  pub(crate) fn defined_at(&self, def: DefId) -> Option<&str> {
+    self.defined_at.get(&def).map(String::as_str)
+  }
+
+  /// Where in the schema the part `name`, of kind `kind`, of `def`'s own item stands: the field or
+  /// variant of that Rust name, or the member a method's name was claimed for. `None` for the item
+  /// itself and for a part that is no member's.
+  pub(crate) fn member_of(
+    &self,
+    model: &Model,
+    def: DefId,
+    kind: PartKind,
+    name: &str,
+  ) -> Option<Location> {
+    let member = match kind {
+      PartKind::Item => None,
+      PartKind::Field => self.by_name.get(&def)?.fields.get(name).copied(),
+      PartKind::Variant => self.by_name.get(&def)?.variants.get(name).copied(),
+      PartKind::Method => self.claims.method_member(def, name),
+    }?;
+    Some(model.member(member).location())
   }
 
   /// Whether parameter `index` of generic `@oneOf` enum `def` has a well-founded non-recursive use.
@@ -450,6 +505,74 @@ impl Tables {
   /// What is recorded about the Rust type `ty`, or `None` when nothing is recorded for it.
   pub(crate) fn type_info(&self, ty: &Type) -> Option<&TypeInfo> {
     self.facts.get_type(ty)
+  }
+}
+
+/// One definition's members by their Rust names, without `r#`: as fields, and as variants.
+#[derive(Default)]
+struct ByName {
+  fields: BTreeMap<String, MemberId>,
+  variants: BTreeMap<String, MemberId>,
+}
+
+/// The members each definition's item has, by the Rust names `names` records for them, the first of a
+/// name kept. A member the plan leaves out is not among them: a field of its name is the owner's own.
+fn members_by_name(model: &Model, names: &Names, outline: &Outline) -> BTreeMap<DefId, ByName> {
+  let mut out = BTreeMap::new();
+  for id in model.defs() {
+    let mut by_name = ByName::default();
+    for &member in outline.members(id) {
+      if let Some(name) = names.member(member) {
+        by_name
+          .fields
+          .entry(name.unraw().to_string())
+          .or_insert(member);
+      }
+      if let Some(name) = names.variant(member) {
+        by_name
+          .variants
+          .entry(name.unraw().to_string())
+          .or_insert(member);
+      }
+    }
+    out.insert(id, by_name);
+  }
+  out
+}
+
+/// Where in the schema `part` of `emitted` came from: its member's position, when the item is its
+/// definition's own and the part is a member's, and otherwise the item's.
+fn place_of(model: &Model, tables: &Tables, emitted: &Emitted, part: &Part) -> Location {
+  emitted
+    .def
+    .filter(|&def| {
+      tables
+        .rust_name(def)
+        .is_some_and(|name| is_own(&emitted.item, name))
+    })
+    .and_then(|def| tables.member_of(model, def, part.kind, &part.name))
+    .unwrap_or(emitted.at)
+}
+
+/// Whether `item` is the item of the definition whose Rust name is `name`: a struct or an enum of
+/// that name, or an inherent `impl` of that type. Another item a hook returned for the definition
+/// may share a name with a member by chance.
+fn is_own(item: &syn::Item, name: &Ident) -> bool {
+  match item {
+    syn::Item::Struct(item) => item.ident == *name,
+    syn::Item::Enum(item) => item.ident == *name,
+    syn::Item::Impl(item) => {
+      item.trait_.is_none()
+        && matches!(
+          item.self_ty.as_ref(),
+          Type::Path(path)
+            if path.qself.is_none()
+              && path.path.leading_colon.is_none()
+              && path.path.segments.len() == 1
+              && path.path.segments.first().is_some_and(|segment| segment.ident == *name)
+        )
+    }
+    _ => false,
   }
 }
 
@@ -532,25 +655,29 @@ pub(crate) struct Driver<'g, G: ?Sized> {
   /// The input objects that can hold a `TypeRef` value, in id order: smear's answer, which stage 3
   /// reads.
   holders: Vec<(DefId, MemberId)>,
+  /// The line that says where each definition is defined, when the options ask for it, which
+  /// `begin` puts in the tables: the texts it is read from are the caller's.
+  defined_at: BTreeMap<DefId, String>,
   /// Built in `begin`.
   tables: Option<Box<Tables>>,
   /// The items filed under each module, by module id, in the order they are printed.
   filed: Vec<Vec<Filed>>,
-  /// The printed file, once `end` has run.
-  file: Option<String>,
+  /// The printed file and its marks, once `end` has run.
+  page: Option<Page>,
   /// What the run keeps beside smear's list, which every hook's context shares.
   reports: Reports,
 }
 
 impl<'g, G: Generator + ?Sized> Driver<'g, G> {
   /// The driver of a run of `generator` by `plan` over `analysis`, under `options`, its options'
-  /// `CodegenOptions`.
+  /// `CodegenOptions`, and `texts`, its sources' texts.
   pub(crate) fn new(
     generator: &'g G,
     options: &'g CodegenOptions,
     plan: Option<&'g Plan<'g>>,
     analysis: &Analysis,
     injected: Option<SourceId>,
+    texts: &Bound<'_>,
   ) -> Self {
     Self {
       generator,
@@ -558,9 +685,14 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
       plan,
       injected,
       holders: analysis.type_ref_holders(),
+      defined_at: if options.defined_at() {
+        docs::defined_at(analysis, texts)
+      } else {
+        BTreeMap::new()
+      },
       tables: None,
       filed: Vec::new(),
-      file: None,
+      page: None,
       reports: Reports::default(),
     }
   }
@@ -629,6 +761,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     externs::check_items(cx, &outline, &routes);
     // 6. Bounded, held-by-value and B-tree-keyed type parameters across generic definitions.
     let generics = Generics::build(model, &outline, &rust_attrs, &routes, &facts, &sizes);
+    let by_name = members_by_name(model, &names, &outline);
     let members = Members::build(model, &outline, &rust_attrs);
     let mut tables = Box::new(Tables {
       rust_attrs,
@@ -636,6 +769,8 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       routes,
       outline,
       names,
+      defined_at: self.defined_at.clone(),
+      by_name,
       tree,
       sizes,
       generics,
@@ -747,7 +882,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     }
     self.tables = Some(tables);
     self.filed = (0..model.modules().len()).map(|_| Vec::new()).collect();
-    self.file = None;
+    self.page = None;
   }
 
   fn enter_def(&mut self, cx: &mut Cx<'_>, id: DefId) {
@@ -887,11 +1022,16 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       emit(cx, tables, None, item, &mut root);
     }
 
-    self.file = Some(
-      tables
-        .tree()
-        .assemble(cx, options, identity_emitted, modules, root),
-    );
+    let places =
+      |emitted: &Emitted, part: &Part| -> Location { place_of(model, tables, emitted, part) };
+    self.page = Some(tables.tree().assemble(
+      cx,
+      options,
+      identity_emitted,
+      modules,
+      root,
+      options.span_table().then_some(&places as Places<'_>),
+    ));
   }
 }
 
@@ -962,11 +1102,12 @@ fn emit(
     }
     EmittedTokens::Tokens { at, tokens, whose } => match parse_items(tokens) {
       Ok(items) => {
-        out.extend(
-          items
-            .into_iter()
-            .map(|(item, tokens)| Emitted { item, tokens, at }),
-        );
+        out.extend(items.into_iter().map(|(item, tokens)| Emitted {
+          item,
+          tokens,
+          at,
+          def: owner,
+        }));
         return;
       }
       Err(error) => (at, format!("{whose} do not parse as Rust items: {error}")),
@@ -1004,17 +1145,7 @@ fn parse_items(tokens: TokenStream) -> syn::Result<Vec<(syn::Item, TokenStream)>
     while !input.is_empty() {
       let begin = input.cursor();
       let item: syn::Item = input.parse()?;
-      let end = input.cursor();
-      let mut own = TokenStream::new();
-      let mut at = begin;
-      while at != end {
-        let Some((tree, next)) = at.token_tree() else {
-          break;
-        };
-        own.extend([tree]);
-        at = next;
-      }
-      items.push((item, own));
+      items.push((item, between(begin, input.cursor())));
     }
     Ok(items)
   };
@@ -1030,10 +1161,6 @@ fn definition(model: &Model, owner: Option<DefId>, origin: Location) -> Location
 /// The schema position of `error`'s site (design §3.3): a field site's member, found by the field's
 /// Rust name among the definition's members; a variant site's, by the variant's; and otherwise the
 /// definition.
-#[allow(
-  clippy::disallowed_methods,
-  reason = "it finds a place for a report, whatever a run leaves out"
-)]
 fn site(
   model: &Model,
   tables: &Tables,
@@ -1042,24 +1169,21 @@ fn site(
   error: &ModelError,
 ) -> Location {
   let at_definition = definition(model, owner, origin);
-  let Some(def) = owner.map(|id| model.def(id)) else {
+  let Some(def) = owner else {
     return at_definition;
   };
-  let mut members = def
-    .fields()
-    .into_iter()
-    .chain(def.input_fields())
-    .chain(def.enum_values());
   let found = match error.site().target() {
-    Target::Field(field) => field
-      .name()
-      .and_then(|name| members.find(|member| tables.member_name(*member) == Some(name))),
+    Target::Field(field) => field.name().and_then(|name| {
+      let name = name.unraw().to_string();
+      tables.member_of(model, def, PartKind::Field, &name)
+    }),
     Target::Variant(variant) => {
-      members.find(|member| tables.variant_name(*member) == Some(variant.name()))
+      let name = variant.name().unraw().to_string();
+      tables.member_of(model, def, PartKind::Variant, &name)
     }
     _ => None,
   };
-  found.map_or(at_definition, |member| model.member(member).location())
+  found.unwrap_or(at_definition)
 }
 
 #[cfg(test)]

@@ -60,6 +60,21 @@
 //! ```
 //!
 //! The module holds nothing else: the generated items reach one another through it.
+//!
+//! # Where an item came from
+//!
+//! Each item made for a definition ends its docs with where the schema defines it,
+//! ``Defined at `schema.graphqlx:12:3`.``, unless
+//! [`CodegenOptions::with_defined_at`](crate::CodegenOptions::with_defined_at) turns that off.
+//!
+//! Beside the file, `<file_name>.spans.json` is written: the file's
+//! [`SpanTable`](crate::SpanTable), which says for each item, field, variant and method its lines,
+//! its bytes and the schema position it came from, and names the file it is of by length and hash.
+//! [`CodegenOptions::with_span_table`](crate::CodegenOptions::with_span_table) turns it off; none is
+//! then written, and one that is there is left.
+//!
+//! A `build.rs` cannot rewrite the messages rustc reports for the crate that includes the file: an
+//! error there names a line of the generated file, and the table leads from it to the schema.
 
 use std::{
   ffi::OsString,
@@ -76,7 +91,7 @@ use smear_compiler::graphqlx::{
 };
 use tokora::diagnostic::{Diagnose, Severity};
 
-use crate::{BaseForm, Generator, Output, generate, waivers};
+use crate::{BaseForm, Generator, Output, SpanTable, generate, waivers};
 
 mod directory;
 mod render;
@@ -212,6 +227,9 @@ pub fn write<G: Generator + Sync + ?Sized>(
 /// and the file's, and the caller's thread writes them, to stdout and to the file: a build script
 /// that holds stdout's lock meanwhile still writes, since the lock is its own thread's.
 ///
+/// The span table, `<file_name>.spans.json`, is written after the file, each whole or not at all,
+/// unless [`CodegenOptions::span_table`](crate::CodegenOptions::span_table) is off.
+///
 /// The file is written only when none is refused: the analysis's errors the generator waives, and
 /// honours, are passed over, and any other error, the analysis's or the walk's, writes nothing.
 /// The diagnostics are the analysis's merged with the walk's.
@@ -283,6 +301,8 @@ pub(crate) struct Built {
   lines: Vec<String>,
   /// The file's text, or, when the build fails, the errors rendered.
   file: Result<String, String>,
+  /// The file's span table as JSON, when there is a file and a table of it.
+  spans: Option<String>,
 }
 
 /// [`write_into`]'s computation, on the build's thread: the analysis, the generation, and the text
@@ -296,6 +316,7 @@ pub(crate) fn build<G: Generator + ?Sized>(
   let analysis = schema.analyze(limits, options);
   let output = schema.generate(&analysis);
   let warning_count = output.warning_count();
+  let spans = output.spans().map(SpanTable::to_json);
   let (file, walked) = output.into_parts();
   let model = analysis.model();
   let omitted = Omitted::of(&walked, warning_count).map(|omitted| {
@@ -335,6 +356,7 @@ pub(crate) fn build<G: Generator + ?Sized>(
       Built {
         lines,
         file: Err(rendered),
+        spans: None,
       }
     }
     Some(file) => Built {
@@ -343,12 +365,13 @@ pub(crate) fn build<G: Generator + ?Sized>(
         .chain(omitted.iter().flat_map(|omitted| cargo_warnings(omitted)))
         .collect(),
       file: Ok(file),
+      spans,
     },
   }
 }
 
 /// [`write_into`]'s writes, on the caller's thread: `built`'s lines to `out`, then, when the build
-/// did not fail, its file to `path`.
+/// did not fail, its file to `path` and then its span table beside it.
 pub(crate) fn publish(built: Built, path: PathBuf, out: &mut dyn Write) -> Result<PathBuf, Failed> {
   let file = match built.file {
     // The schema's errors stand first, whatever stdout does.
@@ -372,7 +395,16 @@ pub(crate) fn publish(built: Built, path: PathBuf, out: &mut dyn Write) -> Resul
       error,
     )
   })?;
-  write_whole(&path, file.as_bytes()).map_err(|error| {
+  store(&path, file.as_bytes())?;
+  if let Some(spans) = built.spans {
+    store(&table_beside(&path), spans.as_bytes())?;
+  }
+  Ok(path)
+}
+
+/// [`write_whole`], its failure a [`Failed`] that names `path`.
+fn store(path: &Path, bytes: &[u8]) -> Result<(), Failed> {
+  write_whole(path, bytes).map_err(|error| {
     Failed::io(
       format!(
         "error: the file {} could not be written: {error}",
@@ -380,8 +412,14 @@ pub(crate) fn publish(built: Built, path: PathBuf, out: &mut dyn Write) -> Resul
       ),
       error,
     )
-  })?;
-  Ok(path)
+  })
+}
+
+/// Where the span table of the file at `path` is written: its name, and `.spans.json`.
+fn table_beside(path: &Path) -> PathBuf {
+  let mut name = path.file_name().map(OsString::from).unwrap_or_default();
+  name.push(".spans.json");
+  path.with_file_name(name)
 }
 
 /// Writes each of `lines` to `out`, one to a line, and flushes it.

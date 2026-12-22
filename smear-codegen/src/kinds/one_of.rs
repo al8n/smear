@@ -11,7 +11,7 @@ use vitrina_codegen::{EnumModel, ItemModel, TryUnwrapSpec, UnwrapSpec, VariantMo
 
 use crate::{
   DiagnosticKind, GenCx, Generator, Item, Items, RustType,
-  docs::rustdoc,
+  docs::{of_definition, rustdoc},
   kinds::{
     camel_allow_attr, check_implements, deprecated_attr, has_packvec_key, mutable_key_allow_attr,
   },
@@ -48,9 +48,7 @@ pub(crate) fn default_one_of<G: Generator + ?Sized>(
     model.set_generics(generics);
   }
 
-  if let Some(desc) = def.description() {
-    model.set_docs(rustdoc(desc.text()));
-  }
+  model.set_docs(of_definition(cx, def));
   if cx.tables().names().camel_allow(def.id()) {
     model.push_item_attr(camel_allow_attr());
   }

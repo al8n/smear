@@ -32,8 +32,14 @@ fn cases() -> PathBuf {
 }
 
 /// Generates the case `name` under `options`, asserts its design values with `check` on the
-/// output parsed with syn, and then compares the output with its golden.
+/// output parsed with syn, and then compares the output with its golden. No item says where it is
+/// defined: every line of a schema would move the golden.
 fn case(name: &str, options: CodegenOptions, check: impl FnOnce(&syn::File)) {
+  case_as_given(name, options.with_defined_at(false), check);
+}
+
+/// [`case`], under `options` as they are.
+fn case_as_given(name: &str, options: CodegenOptions, check: impl FnOnce(&syn::File)) {
   let path = format!("{name}.graphqlx");
   let schema = std::fs::read_to_string(cases().join(&path))
     .unwrap_or_else(|error| panic!("the case `{name}` could not be read: {error}"));
@@ -432,6 +438,31 @@ fn presence() {
         ("eq", "::vitrina::Presence<T::NonNull>"),
         ("any", "::vitrina::Presence<::std::vec::Vec<T::NonNull>>"),
       ])
+    );
+  });
+}
+
+#[test]
+fn defined_at() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case_as_given("defined_at", options, |file| {
+    let items = app_module(file);
+    let docs: Vec<String> = items
+      .iter()
+      .filter_map(|item| match item {
+        syn::Item::Enum(item) => item.attrs.iter().rfind(|attr| attr.path().is_ident("doc")),
+        _ => None,
+      })
+      .map(|attr| attr.to_token_stream().to_string())
+      .collect();
+    assert_eq!(docs.len(), 2, "{docs:?}");
+    assert!(
+      docs[0].contains("Defined at `defined_at.graphqlx:4:6`."),
+      "{docs:?}"
+    );
+    assert!(
+      docs[1].contains("Defined at `defined_at.graphqlx:10:6`."),
+      "{docs:?}"
     );
   });
 }

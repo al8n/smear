@@ -54,7 +54,7 @@
 use std::panic::{self, AssertUnwindSafe};
 
 use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
-use smear_compiler::graphqlx::Limits;
+use smear_compiler::graphqlx::{DefId, Limits};
 use syn::{
   Attribute, Expr, ForeignItem, Ident, ImplItem, Item, ItemMod, Lit, Macro, Pat, TraitItem, Type,
   TypeParamBound, Visibility, visit::Visit,
@@ -65,6 +65,7 @@ use self::lexer::Flat;
 
 mod layout;
 pub(crate) mod lexer;
+pub(crate) mod parts;
 
 /// The name of the modules an item is printed inside, which no item of the output has.
 const WRAPPER: &str = "__smear_codegen_print";
@@ -93,6 +94,9 @@ pub(crate) struct Emitted {
   pub(crate) tokens: TokenStream,
   /// Where a refusal of it stands: its definition, or the hook's origin.
   pub(crate) at: Location,
+  /// The definition whose hook returned it, `None` for an item of `program`'s and for the base's
+  /// own items at the file's root.
+  pub(crate) def: Option<DefId>,
 }
 
 /// What no source spells, among tokens as they were emitted.

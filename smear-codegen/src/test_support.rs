@@ -175,13 +175,10 @@ fn begin_with<G: Generator + ?Sized>(
   plan: Option<&Plan<'_>>,
   injected: Option<SourceId>,
 ) -> (Tables, Diagnostics) {
-  let mut driver = Driver::new(
-    generator,
-    generator.options().as_ref(),
-    plan,
-    analysis,
-    injected,
-  );
+  let options = generator.options().as_ref();
+  let mut driver = with_base_bound(generator, analysis, |texts| {
+    Driver::new(generator, options, plan, analysis, injected, texts)
+  });
   let reported = visit(analysis, Packages::Supplied, &mut BeginOnly(&mut driver));
   let tables = driver.into_tables().expect("`begin` builds the tables");
   (tables, reported)
@@ -193,7 +190,9 @@ fn begin_with<G: Generator + ?Sized>(
 pub(crate) fn walk(analysis: &Analysis, options: &CodegenOptions) -> Diagnostics {
   let base = Base::new(options.clone());
   let injected = injected(&base, analysis);
-  let mut driver = Driver::new(&base, base.options(), None, analysis, injected);
+  let mut driver = with_base_bound(&base, analysis, |texts| {
+    Driver::new(&base, base.options(), None, analysis, injected, texts)
+  });
   visit(analysis, Packages::Supplied, &mut driver)
 }
 

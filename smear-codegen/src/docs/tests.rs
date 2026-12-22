@@ -1,4 +1,7 @@
+use smear_compiler::graphqlx::{Layout, Limits, Options, Package, SourceFile, Tier, schema};
+
 use super::{inline_code_span, rustdoc};
+use crate::{Base, CodegenOptions, build::Schema};
 
 #[test]
 fn an_untagged_fence_is_tagged_text() {
@@ -348,5 +351,79 @@ fn inline_code_span_neutralizes_newlines_and_backticks() {
   assert!(
     encoded.starts_with("````") && encoded.ends_with("````"),
     "{encoded}"
+  );
+}
+
+#[test]
+fn an_item_says_where_it_is_defined() {
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new(
+      "schema.graphqlx",
+      "\"A root type.\"\ntype Described { a: Int }\ntype Bare { a: Int }\n",
+    )])
+    .with_dependencies(["geo"]);
+  let geo: Package<&str> =
+    Package::new("geo", Layout::Flat, Tier::Std).with_files([SourceFile::new(
+      "schema.graphqlx",
+      "\"A point.\"\ntype Point { x: Int }\ntype Line { y: Int }\n",
+    )]);
+  let generator =
+    Base::new(CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]));
+  let schema = Schema::new(&generator, &root, core::slice::from_ref(&geo));
+  let output = schema.generate(&schema.analyze(&Limits::new(), &Options::new()));
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+
+  let file = syn::parse_file(file).expect("the file parses");
+  let structs: Vec<&syn::ItemStruct> = file
+    .items
+    .iter()
+    .filter_map(|item| match item {
+      syn::Item::Mod(module) => module.content.as_ref(),
+      _ => None,
+    })
+    .flat_map(|(_, items)| items)
+    .filter_map(|item| match item {
+      syn::Item::Struct(item) => Some(item),
+      _ => None,
+    })
+    .collect();
+  let docs = |name: &str| -> Vec<String> {
+    let item = structs
+      .iter()
+      .find(|item| item.ident == name)
+      .unwrap_or_else(|| panic!("no struct `{name}`"));
+    item
+      .attrs
+      .iter()
+      .filter_map(|attr| match &attr.meta {
+        syn::Meta::NameValue(pair) if pair.path.is_ident("doc") => match &pair.value {
+          syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+          }) => Some(text.value().trim().to_owned()),
+          _ => None,
+        },
+        _ => None,
+      })
+      .collect()
+  };
+  assert_eq!(
+    docs("Described"),
+    ["A root type.", "", "Defined at `schema.graphqlx:2:6`."]
+  );
+  assert_eq!(docs("Bare"), ["Defined at `schema.graphqlx:3:6`."]);
+  assert_eq!(
+    docs("Point"),
+    [
+      "A point.",
+      "",
+      "Defined at `schema.graphqlx:2:6` in package `geo`."
+    ]
+  );
+  assert_eq!(
+    docs("Line"),
+    ["Defined at `schema.graphqlx:3:6` in package `geo`."]
   );
 }
