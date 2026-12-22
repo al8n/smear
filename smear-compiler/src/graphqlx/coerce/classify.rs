@@ -240,7 +240,7 @@ impl Coercion<'_, '_, '_> {
       RawKind::Typed(head) => Some(Form { head, fields: None }),
       RawKind::TypedObject(row) => {
         let typed = self.raw.typed_objects.get(row as usize).copied();
-        typed.map(|RawTypedObject { head, fields }: RawTypedObject| Form {
+        typed.map(|RawTypedObject { head, fields, .. }: RawTypedObject| Form {
           head,
           fields: Some(fields),
         })
