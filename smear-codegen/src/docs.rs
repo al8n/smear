@@ -13,9 +13,65 @@
 //!   intact;
 //! - bare `http://` and `https://` URLs outside code and link labels are wrapped in `<…>`.
 
-use std::{borrow::Cow, ops::Range};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
+use smear_compiler::graphqlx::{Analysis, Bound, Def, DefId, PackageKind, SourceId};
+use tokora::diagnostic::Location;
+
+use crate::{GenCx, kinds::enumeration::ORDERED_DOC, locate};
+
+/// The docs of the item the base makes for `def`: its description as rustdoc lines; for an enum
+/// ordered by declaration, that it is; and last where the schema defines it, when the run records
+/// that. A blank line stands between each two.
+pub(crate) fn of_definition(cx: &GenCx<'_, '_>, def: Def<'_>) -> Vec<String> {
+  let tables = cx.tables();
+  let mut docs = def
+    .description()
+    .map(|description| rustdoc(description.text()))
+    .unwrap_or_default();
+  let ordered = tables.ordered_enum(def.id()).then_some(ORDERED_DOC);
+  for line in ordered.into_iter().chain(tables.defined_at(def.id())) {
+    if !docs.is_empty() {
+      docs.push(String::new());
+    }
+    docs.push(line.to_owned());
+  }
+  docs
+}
+
+/// The line that says where each definition of a supplied package is defined, for each whose text
+/// `texts` binds.
+pub(crate) fn defined_at(analysis: &Analysis, texts: &Bound<'_>) -> BTreeMap<DefId, String> {
+  let model = analysis.model();
+  let mut definitions = Vec::new();
+  let mut locations: Vec<Location> = Vec::new();
+  for id in model.defs() {
+    let at = model.def(id).location();
+    let Some(package) = analysis.sources().written_by(at) else {
+      continue;
+    };
+    if matches!(
+      model.package(package).kind(),
+      PackageKind::Root | PackageKind::Dependency
+    ) {
+      definitions.push((id, package));
+      locations.push(at);
+    }
+  }
+
+  let positions = locate::locate_all(&locations, texts);
+  let mut lines = BTreeMap::new();
+  for (((id, package), at), position) in definitions.into_iter().zip(locations).zip(positions) {
+    let (Some(position), Some(path)) = (position, texts.path(SourceId::new(at.source()))) else {
+      continue;
+    };
+    let other = (package != model.root_package()).then(|| model.package(package).name());
+    let written = locate::written(path, Some(position), other, inline_code_span);
+    lines.insert(id, format!("Defined at {written}."));
+  }
+  lines
+}
 
 /// Rewrites a GraphQL/GraphQLx description into rustdoc lines under design §10.3's policy.
 pub(crate) fn rustdoc(text: &str) -> Vec<String> {

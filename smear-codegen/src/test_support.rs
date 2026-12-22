@@ -125,7 +125,10 @@ fn begin_with<G: Generator + ?Sized>(
   generator: &G,
   injected: Option<SourceId>,
 ) -> (Tables, Diagnostics) {
-  let mut driver = Driver::new(generator, generator.options().as_ref(), analysis, injected);
+  let options = generator.options().as_ref();
+  let mut driver = with_base_bound(generator, analysis, |texts| {
+    Driver::new(generator, options, analysis, injected, texts)
+  });
   let reported = visit(analysis, Packages::Supplied, &mut BeginOnly(&mut driver));
   let tables = driver.into_tables().expect("`begin` builds the tables");
   (tables, reported)
@@ -137,7 +140,9 @@ fn begin_with<G: Generator + ?Sized>(
 pub(crate) fn walk(analysis: &Analysis, options: &CodegenOptions) -> Diagnostics {
   let base = Base::new(options.clone());
   let injected = injected(&base, analysis);
-  let mut driver = Driver::new(&base, base.options(), analysis, injected);
+  let mut driver = with_base_bound(&base, analysis, |texts| {
+    Driver::new(&base, base.options(), analysis, injected, texts)
+  });
   visit(analysis, Packages::Supplied, &mut driver)
 }
 

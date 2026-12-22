@@ -13,7 +13,7 @@ use vitrina_codegen::{
 
 use crate::{
   GenCx, Generator, Item, Items, Role, Shape,
-  docs::rustdoc,
+  docs::{of_definition, rustdoc},
   kinds::{
     camel_allow_attr, check_implements,
     ctor::{self, Start},
@@ -66,9 +66,7 @@ fn build_struct<G: Generator + ?Sized>(
     model.set_generics(generics);
   }
 
-  if let Some(desc) = def.description() {
-    model.set_docs(rustdoc(desc.text()));
-  }
+  model.set_docs(of_definition(cx, def));
   if cx.tables().names().camel_allow(def.id()) {
     model.push_item_attr(camel_allow_attr());
   }

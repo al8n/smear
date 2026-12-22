@@ -23,6 +23,7 @@ use crate::{
   TypeInfo,
   base::{self, Lookups, RustAttrs},
   cx::Reports,
+  docs,
   facts::Facts,
   kinds::{ctor::Ctors, derives_serde, enumeration, families::Claims, members::Members, one_of},
   names::Names,
@@ -30,7 +31,7 @@ use crate::{
     self, Emitted,
     parts::{Part, PartKind, between},
   },
-  spans::{Page, SpanTable},
+  spans::{Page, Places, SpanTable},
   tree::{self, Tree},
   types::{
     Reprs,
@@ -62,8 +63,10 @@ use crate::{
 /// the output depends on a hasher or on the order the caller passed the packages in.
 ///
 /// `texts` are the analysis's sources bound to the packages it was made from
-/// ([`SourceMap::bind`](crate::graphqlx::SourceMap::bind)). This release reads one of them: the
-/// base's, which identifies the base the build injected. The base is the file at the place the
+/// ([`SourceMap::bind`](crate::graphqlx::SourceMap::bind)). It reads the base's, which identifies
+/// the base the build injected, and each definition's, for the line and column that
+/// [`CodegenOptions::defined_at`] writes on its item and that the [`Output::spans`] table holds; a
+/// definition whose text is not bound has neither. The base is the file at the place the
 /// generator's options name whose bound text is the very text those options hold, as
 /// [`build::Schema`](crate::build::Schema) adds it; a schema analyzed without that injection, a
 /// file of its own at that place included, is read as one without the base.
@@ -116,7 +119,7 @@ pub fn generate<G: Generator + ?Sized>(
   let injected = base::injected(analysis.model(), analysis.sources(), texts, options);
   let mut walk = (
     UnboundedInstantiation::default(),
-    Driver::new(generator, options, analysis, injected),
+    Driver::new(generator, options, analysis, injected, texts),
   );
   let mut diagnostics = visit(analysis, Packages::Supplied, &mut walk);
   let (_, driver) = walk;
@@ -134,8 +137,10 @@ pub fn generate<G: Generator + ?Sized>(
   let (file, spans) = match page {
     Some(page) => {
       let (file, marks) = page.into_parts();
-      let spans = SpanTable::new(&file, marks, analysis, texts);
-      (Some(file), Some(spans))
+      let spans = options
+        .span_table()
+        .then(|| SpanTable::new(&file, marks, analysis, texts));
+      (Some(file), spans)
     }
     None => (None, None),
   };
@@ -190,7 +195,7 @@ impl Output {
   }
 
   /// Where each part of the file stands, and the schema position it came from: there when the
-  /// file is.
+  /// file is and [`CodegenOptions::span_table`] is on.
   #[inline]
   pub const fn spans(&self) -> Option<&SpanTable> {
     self.spans.as_ref()
@@ -308,6 +313,8 @@ pub(crate) struct Tables {
   dispositions: Vec<Disposition>,
   /// Stage 4: the Rust names.
   names: Names,
+  /// The line each definition's item says where it is defined with, when it says so.
+  defined_at: BTreeMap<DefId, String>,
   /// Each definition's members by their Rust names, without `r#`.
   by_name: BTreeMap<DefId, ByName>,
   /// Stage 5: the tree.
@@ -370,6 +377,11 @@ impl Tables {
   /// Stage 4's Rust names.
   pub(crate) const fn names(&self) -> &Names {
     &self.names
+  }
+
+  /// The line that says where `def` is defined, or `None` when its item says nothing of it.
+  pub(crate) fn defined_at(&self, def: DefId) -> Option<&str> {
+    self.defined_at.get(&def).map(String::as_str)
   }
 
   /// Where in the schema the part `name`, of kind `kind`, of `def`'s own item stands: the field or
@@ -617,6 +629,9 @@ pub(crate) struct Driver<'g, G: ?Sized> {
   /// The input objects that can hold a `TypeRef` value, in id order: smear's answer, which stage 3
   /// reads.
   holders: Vec<(DefId, MemberId)>,
+  /// The line that says where each definition is defined, when the options ask for it, which
+  /// `begin` puts in the tables: the texts it is read from are the caller's.
+  defined_at: BTreeMap<DefId, String>,
   /// Built in `begin`.
   tables: Option<Box<Tables>>,
   /// The items filed under each module, by module id, in the order they are printed.
@@ -629,18 +644,24 @@ pub(crate) struct Driver<'g, G: ?Sized> {
 
 impl<'g, G: Generator + ?Sized> Driver<'g, G> {
   /// The driver of a run of `generator` over `analysis`, under `options`, its options'
-  /// `CodegenOptions`.
+  /// `CodegenOptions`, and `texts`, its sources' texts.
   pub(crate) fn new(
     generator: &'g G,
     options: &'g CodegenOptions,
     analysis: &Analysis,
     injected: Option<SourceId>,
+    texts: &Bound<'_>,
   ) -> Self {
     Self {
       generator,
       options,
       injected,
       holders: analysis.type_ref_holders(),
+      defined_at: if options.defined_at() {
+        docs::defined_at(analysis, texts)
+      } else {
+        BTreeMap::new()
+      },
       tables: None,
       filed: Vec::new(),
       page: None,
@@ -711,6 +732,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       reprs,
       dispositions,
       names,
+      defined_at: self.defined_at.clone(),
       by_name,
       tree,
       generics,
@@ -952,12 +974,14 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
 
     let places =
       |emitted: &Emitted, part: &Part| -> Location { place_of(model, tables, emitted, part) };
-    self.page =
-      Some(
-        tables
-          .tree()
-          .assemble(cx, options, identity_emitted, modules, root, Some(&places)),
-      );
+    self.page = Some(tables.tree().assemble(
+      cx,
+      options,
+      identity_emitted,
+      modules,
+      root,
+      options.span_table().then_some(&places as Places<'_>),
+    ));
   }
 }
 
