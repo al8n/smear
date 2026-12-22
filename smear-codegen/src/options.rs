@@ -38,6 +38,7 @@ pub struct CodegenOptions {
   waived: Vec<Code>,
   extern_packages: Vec<ExternPackage>,
   derives: Derives,
+  interfaces: InterfaceOptions,
   span_table: bool,
   defined_at: bool,
 }
@@ -56,6 +57,7 @@ impl CodegenOptions {
       waived: Vec::new(),
       extern_packages: Vec::new(),
       derives: Derives::new(),
+      interfaces: InterfaceOptions::new(),
       span_table: true,
       defined_at: true,
     }
@@ -187,6 +189,19 @@ impl CodegenOptions {
   #[must_use]
   pub fn with_derives(mut self, derives: Derives) -> Self {
     self.derives = derives;
+    self
+  }
+
+  /// What the base writes for an interface beside its trait.
+  #[inline]
+  pub const fn interfaces(&self) -> &InterfaceOptions {
+    &self.interfaces
+  }
+
+  /// The same options, with `interfaces`.
+  #[must_use]
+  pub fn with_interfaces(mut self, interfaces: InterfaceOptions) -> Self {
+    self.interfaces = interfaces;
     self
   }
 
@@ -634,6 +649,114 @@ impl Default for Derives {
   fn default() -> Self {
     Self::new()
   }
+}
+
+/// What the base writes for an interface beside its trait, and how it names it: for `Node`, the
+/// extension trait `NodeExt` and the value enum `NodeValue`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterfaceOptions {
+  ext_trait: bool,
+  value_enum: bool,
+  ext: String,
+  value: String,
+}
+
+impl InterfaceOptions {
+  /// Both, under the suffixes `Ext` and `Value`.
+  pub fn new() -> Self {
+    Self {
+      ext_trait: true,
+      value_enum: true,
+      ext: String::from("Ext"),
+      value: String::from("Value"),
+    }
+  }
+
+  /// Whether an interface has an extension trait: the object's name as a constant, and the
+  /// conversion into the value enum, which no trait object can carry.
+  #[inline]
+  pub const fn ext_trait(&self) -> bool {
+    self.ext_trait
+  }
+
+  /// The same options, writing the extension traits or not.
+  #[must_use]
+  pub fn with_ext_trait(mut self, on: bool) -> Self {
+    self.ext_trait = on;
+    self
+  }
+
+  /// Whether an interface has a value enum, which holds any object that implements it. Without one a
+  /// field typed by an interface is `smear::codegen::value-enum-required`.
+  #[inline]
+  pub const fn value_enum(&self) -> bool {
+    self.value_enum
+  }
+
+  /// The same options, writing the value enums or not.
+  #[must_use]
+  pub fn with_value_enum(mut self, on: bool) -> Self {
+    self.value_enum = on;
+    self
+  }
+
+  /// What follows an interface's name in its extension trait's.
+  #[inline]
+  pub fn ext_suffix(&self) -> &str {
+    &self.ext
+  }
+
+  /// The same options, with the extension traits named by `suffix`.
+  ///
+  /// # Panics
+  ///
+  /// If `suffix` is not one or more ASCII letters, digits or `_`.
+  #[must_use]
+  pub fn with_ext_suffix(mut self, suffix: impl Into<String>) -> Self {
+    self.ext = one_suffix(suffix.into(), "with_ext_suffix");
+    self
+  }
+
+  /// What follows an interface's name in its value enum's.
+  #[inline]
+  pub fn value_suffix(&self) -> &str {
+    &self.value
+  }
+
+  /// The same options, with the value enums named by `suffix`.
+  ///
+  /// # Panics
+  ///
+  /// If `suffix` is not one or more ASCII letters, digits or `_`.
+  #[must_use]
+  pub fn with_value_suffix(mut self, suffix: impl Into<String>) -> Self {
+    self.value = one_suffix(suffix.into(), "with_value_suffix");
+    self
+  }
+}
+
+impl Default for InterfaceOptions {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// `suffix`, which the setter `setter` was given, once it is checked to go on a name.
+///
+/// # Panics
+///
+/// If it does not, as [`InterfaceOptions::with_ext_suffix`] says.
+fn one_suffix(suffix: String, setter: &str) -> String {
+  assert!(
+    !suffix.is_empty()
+      && suffix
+        .bytes()
+        .all(|byte| byte == b'_' || byte.is_ascii_alphanumeric()),
+    "`InterfaceOptions::{setter}({suffix:?})`: a suffix is one or more ASCII letters, digits or `_`, \
+     since it ends a Rust name"
+  );
+  suffix
 }
 
 /// `value` printed, as an option holds it, once its text is checked to parse back as a `T` and to
