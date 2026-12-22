@@ -38,12 +38,15 @@ name: Plants
 #
 # `hold-controls` is the other half of each verdict: `hold`'s own tests, with no plant, under the
 # same `MIRIFLAGS` and both models, must pass. A lane that failed the controls as well would say
-# nothing about a plant. `miri.yml`'s `graphql-proto` cells run these tests too, but that workflow
-# can be disabled for its cost, and the `unsafe` is gated on Miri, so the gate is kept here. Three
-# targets are that cell's Linux three: 64-bit, 32-bit, where an inline `hipstr` holds 11 bytes
-# rather than 23, and big-endian. The fourth, `powerpc-unknown-linux-gnu`, is 32-bit with no 64-bit
-# atomics, so the holders' brand counter there is `portable-atomic`'s, and the counter's own test
-# runs over it. The filter is the module path, `hold::`, and ASan reads the same tests in
+# nothing about a plant. It runs the executor's owned-holder tests too, which reach the same `unsafe`
+# the way an executor does: they keep pointers, move the executor and load the pointers again.
+# `miri.yml`'s `graphql-proto` cells run these tests as well, but that workflow can be disabled for
+# its cost, and the `unsafe` is gated on Miri, so the gate is kept here. Three targets are that
+# cell's Linux three: 64-bit, 32-bit, where an inline `hipstr` holds 11 bytes rather than 23, and
+# big-endian. The fourth, `powerpc-unknown-linux-gnu`, is 32-bit with no 64-bit atomics, so the
+# holders' brand counter there is `portable-atomic`'s, and the counter's own test runs over it. The
+# filters are two module-path prefixes, `hold::` and `execute::tests::owned_`, each in a run of its
+# own so that one matching no test cannot hide behind the other, and ASan reads the same tests in
 # `.github/workflows/sanitizers.yml`.
 
 on:
@@ -317,15 +320,17 @@ jobs:
             MIRIFLAGS="$MIRIFLAGS -Zmiri-tree-borrows"
           fi
           export MIRIFLAGS
-          LOG="$(mktemp)"
-          cargo +nightly miri test -p graphql-proto --target "$TARGET" --lib -- hold:: 2>&1 | tee "$LOG"
-          STATUS=${PIPESTATUS[0]}
-          if [ "$STATUS" -ne 0 ]; then
-            echo "::error::hold's controls failed under $LANE on $TARGET (exit $STATUS)"
-            exit 1
-          fi
-          if grep -q 'running 0 tests' "$LOG" || ! grep -q 'test result: ok' "$LOG"; then
-            echo "::error::the filter 'hold::' ran no test, so this cell checked nothing"
-            exit 1
-          fi
-          grep -E '^running [0-9]+ tests?' "$LOG" || true
+          for FILTER in 'hold::' 'execute::tests::owned_'; do
+            LOG="$(mktemp)"
+            cargo +nightly miri test -p graphql-proto --target "$TARGET" --lib -- "$FILTER" 2>&1 | tee "$LOG"
+            STATUS=${PIPESTATUS[0]}
+            if [ "$STATUS" -ne 0 ]; then
+              echo "::error::${FILTER} controls failed under $LANE on $TARGET (exit $STATUS)"
+              exit 1
+            fi
+            if grep -q 'running 0 tests' "$LOG" || ! grep -q 'test result: ok' "$LOG"; then
+              echo "::error::the filter '${FILTER}' ran no test, so this cell checked nothing"
+              exit 1
+            fi
+            grep -E '^running [0-9]+ tests?' "$LOG" || true
+          done
