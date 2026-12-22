@@ -20,7 +20,7 @@ fn analyzed(text: &str) -> Analysis {
 /// The definition `name` of the root package.
 fn def(model: &Model, name: &str) -> DefId {
   model
-    .lookup(Namespace::Type, &format!("^::app::{name}"))
+    .lookup(Namespace::Type, format!("^::app::{name}"))
     .unwrap_or_else(|| panic!("`{name}` is not declared"))
 }
 
