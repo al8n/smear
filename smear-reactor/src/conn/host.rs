@@ -3,7 +3,8 @@
 use core::task::{Context, Poll};
 
 use graphql_http_proto::{
-  Action, App, Authorized, Connection, Denial, Event, Handler, Now, Splice, Ticket,
+  Action, App, Authorized, Connection, Denial, DownloadError, Event, ExchangeId, Handler, Now,
+  PartId, Representation, Splice, SpoolError, Ticket,
 };
 use graphql_proto::session::{FieldError, OpId, ResolveToken, SourceEnd};
 
@@ -64,6 +65,13 @@ pub(crate) enum Done<A: App> {
   SourceEvent { op: OpId, value: A::Value },
   /// A subscription's source has ended.
   SourceEnded { op: OpId, end: SourceEnd<A::Value> },
+  /// The application opened what a client wants to download, or did not.
+  DownloadOpened {
+    exchange: ExchangeId,
+    answer: Result<Representation, DownloadError>,
+  },
+  /// A file could not be stored.
+  SpoolFailed { part: PartId, error: SpoolError },
   /// The connection cannot go on: it is reset.
   Broken,
 }
@@ -84,6 +92,10 @@ pub(crate) fn answer<A: App>(machine: &mut Connection<A>, now: Now, done: Done<A
     Done::SourceOpened { op, answer } => machine.handle_source_opened(now, op, answer),
     Done::SourceEvent { op, value } => machine.handle_source_event(now, op, value),
     Done::SourceEnded { op, end } => machine.handle_source_ended(now, op, end),
+    Done::DownloadOpened { exchange, answer } => {
+      machine.handle_download_opened(now, exchange, answer);
+    }
+    Done::SpoolFailed { part, error } => machine.handle_spool_failed(now, part, error),
     Done::Broken => return false,
   }
   true
