@@ -262,10 +262,20 @@ impl<A: App> Connection<A> {
 
   /// Reports that the first `n` octets of the [`Transmit::Splice`] that
   /// [`transmit`](Self::transmit) named were written.
+  ///
+  /// The file stays open until the report that its last octet was. A driver that finds it shorter
+  /// than it was said to be calls [`handle_download_ended`](Self::handle_download_ended) with an
+  /// error.
   pub fn handle_spliced(&mut self, now: Now, n: u64) {
     self.turn(now, |connection| {
-      let holds = n == 0 || connection.tx.advance(Advance::Splice(n)).is_ok();
-      connection.taken(holds);
+      if n == 0 {
+        return;
+      }
+      let advanced = connection.tx.advance(Advance::Splice(n));
+      connection.taken(advanced.is_ok());
+      if advanced == Ok(true) {
+        connection.piece_written();
+      }
     });
   }
 
@@ -444,7 +454,8 @@ impl<A: App> Connection<A> {
   /// Takes the end of what the application opened for `exchange`.
   ///
   /// `Ok` answers a [`Action::ReadDownload`] of a file whose length was not known. The end of any
-  /// other is known without it. An error ends every file, at any time, and cuts the connection.
+  /// other is known without it. An error ends every file, at any time, one that is spliced
+  /// included, and cuts the connection.
   pub fn handle_download_ended(
     &mut self,
     now: Now,

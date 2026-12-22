@@ -26,7 +26,7 @@ impl Window {
   /// How many octets come next, at most `most` of them. `None` while some are on their way, and
   /// when none are left.
   fn next_piece(&self, most: NonZeroU32) -> Option<NonZeroU32> {
-    if self.asked.is_some() {
+    if self.out.is_some() {
       return None;
     }
     let left = self
@@ -105,7 +105,8 @@ impl<A: App> Connection<A> {
         download.window = Some(Window {
           next: from,
           end,
-          asked: None,
+          out: None,
+          splices: checked.splices,
         });
         end == Some(from)
       }
@@ -116,9 +117,10 @@ impl<A: App> Connection<A> {
     }
   }
 
-  /// Asks for the next octets of the download in flight, if there is room for them and none are on
-  /// their way. So of a file of any length one piece is in memory beside what is queued.
-  pub(crate) fn ask_for_octets(&mut self) {
+  /// Asks for the next octets of the download in flight, or queues them as a splice point, if there
+  /// is room for them and none are on their way. So of a file of any length one piece is in memory
+  /// beside what is queued.
+  pub(crate) fn move_download(&mut self) {
     if !self.tx.under_high_water() {
       return;
     }
@@ -132,15 +134,25 @@ impl<A: App> Connection<A> {
     let Some(window) = &mut download.window else {
       return;
     };
-    let Some(max) = window.next_piece(READ_MAX) else {
+    let most = if window.splices {
+      self.options.splice_chunk_max()
+    } else {
+      READ_MAX
+    };
+    let Some(max) = window.next_piece(most) else {
       return;
     };
-    window.asked = Some(max);
-    self.actions.push_back(Action::ReadDownload {
-      exchange: id,
-      offset: window.next,
-      max,
-    });
+    window.out = Some(max);
+    let offset = window.next;
+    if window.splices {
+      self.queue_piece(id, offset, max);
+    } else {
+      self.actions.push_back(Action::ReadDownload {
+        exchange: id,
+        offset,
+        max,
+      });
+    }
   }
 
   /// Sends `data`, the octets that the download of `exchange` was asked for last.
@@ -149,7 +161,10 @@ impl<A: App> Connection<A> {
       .download(exchange)
       .and_then(|download| download.window.as_mut());
     let Some((window, asked)) = window.and_then(|window| {
-      let asked = window.asked.take()?;
+      if window.splices {
+        return None;
+      }
+      let asked = window.out.take()?;
       Some((window, asked))
     }) else {
       self.taken(false);

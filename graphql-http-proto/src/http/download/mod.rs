@@ -21,6 +21,7 @@ use crate::{
 
 mod body;
 mod head;
+mod splice;
 mod window;
 
 /// The download of one exchange.
@@ -68,8 +69,11 @@ struct Window {
   next: u64,
   /// The place behind its last one, or `None` for a file whose length nobody knows.
   end: Option<u64>,
-  /// How many octets the application was asked for and has not given.
-  asked: Option<NonZeroU32>,
+  /// How many octets come next and are on their way: the application was asked for them, or they
+  /// are spliced and were not all written.
+  out: Option<NonZeroU32>,
+  /// The driver puts the octets into the transport itself.
+  splices: bool,
 }
 
 /// How a download was left.
@@ -95,7 +99,14 @@ impl Download {
   #[cfg(feature = "assert-contracts")]
   pub(crate) const fn waits(&self) -> bool {
     matches!(self.source, Source::Asked)
-      || matches!(self.window, Some(Window { asked: Some(_), .. }))
+      || matches!(
+        self.window,
+        Some(Window {
+          out: Some(_),
+          splices: false,
+          ..
+        })
+      )
   }
 
   /// Leaves it for good.
@@ -202,7 +213,8 @@ impl<A: App> Connection<A> {
     match result {
       // No status can say so any more. The client can tell, since the response is not whole.
       Err(_) => self.cut(),
-      Ok(()) if window.asked.is_none() => {
+      // The length of a file that is spliced is known, and the machine sees its end.
+      Ok(()) if window.splices || window.out.is_none() => {
         self.taken(false);
       }
       Ok(()) if window.end.is_none() => self.end_download(),

@@ -283,7 +283,6 @@ impl TxQueue {
   /// [`bytes`](Self::bytes).
   ///
   /// A splice whose `offset + n` overflows `u64` is refused and queues nothing.
-  #[allow(dead_code, reason = "queues a download's content")]
   pub(crate) fn push_splice(&mut self, splice: Splice) -> Result<(), SpliceEndOverflow> {
     if splice.offset.checked_add(splice.n).is_none() {
       return Err(SpliceEndOverflow);
@@ -307,7 +306,9 @@ impl TxQueue {
   ///
   /// For a partial splice report of `n` octets, advances the splice's `offset` by `n` and shrinks
   /// its `n` by as much.
-  pub(crate) fn advance(&mut self, progress: Advance) -> Result<(), AdvanceError> {
+  ///
+  /// Returns whether the whole segment is gone.
+  pub(crate) fn advance(&mut self, progress: Advance) -> Result<bool, AdvanceError> {
     match (self.segments.front_mut(), progress) {
       (None, _) => Err(AdvanceError::Empty),
       (Some(Segment::Bytes { buf, consumed }), Advance::Bytes(n)) => {
@@ -318,10 +319,11 @@ impl TxQueue {
         *consumed = consumed.saturating_add(n);
         self.bytes = self.bytes.saturating_sub(n);
         self.written = self.written.saturating_add(octets(n));
-        if buf.is_empty() {
+        let is_gone = buf.is_empty();
+        if is_gone {
           let _ = self.segments.pop_front();
         }
-        Ok(())
+        Ok(is_gone)
       }
       (Some(Segment::Splice(splice)), Advance::Splice(n)) => {
         let Some(remaining) = splice.n.checked_sub(n) else {
@@ -332,10 +334,11 @@ impl TxQueue {
         };
         splice.offset = next_offset;
         splice.n = remaining;
-        if splice.n == 0 {
+        let is_gone = splice.n == 0;
+        if is_gone {
           let _ = self.segments.pop_front();
         }
-        Ok(())
+        Ok(is_gone)
       }
       (Some(Segment::Bytes { .. }), Advance::Splice(_))
       | (Some(Segment::Splice(_)), Advance::Bytes(_)) => Err(AdvanceError::WrongSegment),

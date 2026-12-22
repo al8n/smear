@@ -57,6 +57,8 @@ pub(super) struct Checked<'r> {
   /// `None` when nobody knows it.
   pub(super) length: Option<u64>,
   pub(super) seekable: bool,
+  /// The driver puts its octets into the transport itself.
+  pub(super) splices: bool,
 }
 
 /// An entity-tag, as it is written and as it is compared.
@@ -119,9 +121,9 @@ pub(super) fn check(
       return Err("the value of an extra header is no field value");
     }
   }
-  let length = match *body {
-    Body::Pull { length } => length,
-    Body::Splice { .. } => return Err("the machine cannot splice"),
+  let (length, splices) = match *body {
+    Body::Pull { length } => (length, false),
+    Body::Splice { length } => (Some(length), true),
   };
   Ok(Checked {
     content_type,
@@ -130,6 +132,7 @@ pub(super) fn check(
     extras: extra_headers,
     length,
     seekable: *seekable,
+    splices,
   })
 }
 

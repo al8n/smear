@@ -1008,7 +1008,6 @@ impl Options {
     self.drain_timeout
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn splice_chunk_max(&self) -> NonZeroU32 {
     self.splice_chunk_max
   }
