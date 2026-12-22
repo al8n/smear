@@ -7,6 +7,7 @@ use vitrina_codegen::{PinnedView, ViewSpec};
 use crate::{
   CodegenOptions, RoleView, Shape, TypeInfo,
   facts::Facts,
+  options::DeriveKind,
   rust_type::{Leaf, Lower},
   tree::{Heap, Tree},
   types::render::Render,
@@ -15,8 +16,7 @@ use crate::{
 /// Whether `options.derives().unit_enums()` includes `Copy` (matched by last path segment).
 pub(crate) fn unit_enums_derive_copy(options: &CodegenOptions) -> bool {
   options
-    .derives()
-    .unit_enums()
+    .derives_of(DeriveKind::UnitEnum)
     .iter()
     .any(|path| path.segments.last().is_some_and(|seg| seg.ident == "Copy"))
 }

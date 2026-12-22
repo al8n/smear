@@ -20,6 +20,7 @@ pub(crate) mod interface;
 pub(crate) mod members;
 pub(crate) mod object;
 pub(crate) mod one_of;
+pub(crate) mod serde;
 pub(crate) mod union;
 pub(crate) mod value_enum;
 
@@ -142,17 +143,20 @@ pub(crate) fn merge_derives(mut base: Vec<Path>, extra: &[Path]) -> Vec<Path> {
   base
 }
 
-/// Whether `derives` hold serde's `Serialize` or `Deserialize`: the last segment is one of the two
-/// names, and the path is that segment alone or names one that begins with `serde`.
+/// Whether `derives` hold serde's `Serialize` or `Deserialize`.
 pub(crate) fn derives_serde(derives: &[Path]) -> bool {
-  derives.iter().any(|path| {
-    let mut segments = path.segments.iter().map(|segment| segment.ident.unraw());
-    segments
-      .next_back()
-      .is_some_and(|last| last == "Serialize" || last == "Deserialize")
-      && (path.segments.len() == 1
-        || segments.any(|segment| segment.to_string().starts_with("serde")))
-  })
+  derives
+    .iter()
+    .any(|path| is_serde_derive(path, "Serialize") || is_serde_derive(path, "Deserialize"))
+}
+
+/// Whether `path` is serde's derive `name`: its last segment is that name, and it is that segment
+/// alone or names one that begins with `serde`.
+pub(crate) fn is_serde_derive(path: &Path, name: &str) -> bool {
+  let mut segments = path.segments.iter().map(|segment| segment.ident.unraw());
+  segments.next_back().is_some_and(|last| last == name)
+    && (path.segments.len() == 1
+      || segments.any(|segment| segment.to_string().starts_with("serde")))
 }
 
 /// The attribute that lets serde's derives leave an absent `Presence` out and read a missing one as

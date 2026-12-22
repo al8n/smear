@@ -39,6 +39,7 @@ use crate::{
     value_enum,
   },
   names::{Names, defined},
+  options::DeriveKind,
   outline::{self, Outline, package_of},
   plugin::{Added, By, Layouts},
   print::{
@@ -953,7 +954,16 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     }
     externs::check_items(cx, &outline, &routes);
     // 6. Bounded, held-by-value and B-tree-keyed type parameters across generic definitions.
-    let generics = Generics::build(model, &outline, &rust_attrs, &routes, &facts, &sizes);
+    let derives_keys = crate::kinds::serde::switched(self.options).is_some();
+    let generics = Generics::build(
+      model,
+      &outline,
+      &rust_attrs,
+      &routes,
+      &facts,
+      &sizes,
+      derives_keys,
+    );
     let by_name = members_by_name(model, &names, &outline);
     let members = Members::build(model, &outline, &rust_attrs);
     let mut tables = Box::new(Tables {
@@ -980,7 +990,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       claims: Claims::empty(),
       ctors: Ctors::empty(),
       defaultable: Defaultable::empty(),
-      derives_serde: derives_serde(&self.options.derives().structs()),
+      derives_serde: derives_serde(&self.options.derives_of(DeriveKind::Struct)),
     });
     // 7. Each type parameter default and field's `RustType`, through `Generator::rust_type`.
     let mut param_defaults = BTreeMap::new();

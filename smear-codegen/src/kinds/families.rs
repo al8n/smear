@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use smear_compiler::graphqlx::{Cx, Def, DefId, Diagnostic, MemberId, TypeExprId};
+use smear_compiler::graphqlx::{Cx, Def, DefId, DefKind, Diagnostic, MemberId, TypeExprId};
 use syn::{Ident, ext::IdentExt};
 use tokora::diagnostic::Location;
 use vitrina_codegen::{Family, MapRow, SetRow, VariantFamily, VecKey};
@@ -386,11 +386,26 @@ impl Claims {
     }
 
     let mut claimed = Claimed::new();
-    // Phase 1: the item's own methods (`new`).
+    // Phase 1: the item's own methods: `new`, and the functions serde's derive calls for a missing
+    // field of an input object that has a default.
     claimed.insert(
       String::from("new"),
       (None, String::from("the constructor `new`")),
     );
+    if model.def(def_id).kind() == DefKind::InputObject
+      && crate::kinds::serde::switched(cx.options()).is_some_and(|serde| serde.deserialize())
+    {
+      for (member_id, stem, ..) in &planned {
+        let member = model.member(*member_id);
+        if member.default().is_some() || cx.tables().rust_attrs().default(*member_id).is_some() {
+          let claim = format!("serde's default of field `{}`", member.name());
+          claimed.insert(
+            format!("__default_{stem}"),
+            (Some(member.location()), claim),
+          );
+        }
+      }
+    }
 
     // Phase 2: each field's getter, in member order.
     for (member_id, stem, singular_str, field_plan) in &mut planned {

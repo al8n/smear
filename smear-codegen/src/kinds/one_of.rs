@@ -7,7 +7,7 @@ use crate::{
   GenCx, Generator, Item, Items,
   docs::rustdoc,
   kinds::{
-    check_implements, deprecated_attr, has_packvec_key, mutable_key_allow_attr,
+    check_implements, deprecated_attr, has_packvec_key, mutable_key_allow_attr, serde,
     value_enum::{add_families, check_params, enum_model},
   },
 };
@@ -32,7 +32,12 @@ pub(crate) fn default_one_of<G: Generator + ?Sized>(
   let mut need_mutable_key_allow = false;
   for &field_id in cx.tables().outline().members(def.id()) {
     let field = cx.model().member(field_id);
-    if let Some(variant) = g.one_of_field(cx, def, field) {
+    if let Some(mut variant) = g.one_of_field(cx, def, field) {
+      if serde::switched(cx.options()).is_some()
+        && let Some(attr) = serde::rename(field.name(), variant.ident())
+      {
+        variant.push_attr(attr);
+      }
       if cx.field_type(field_id).is_some_and(has_packvec_key) {
         need_mutable_key_allow = true;
       }

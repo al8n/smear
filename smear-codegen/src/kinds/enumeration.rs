@@ -12,7 +12,8 @@ use vitrina_codegen::{
 use crate::{
   GenCx, Generator, Item, Items,
   docs::{of_definition, rustdoc},
-  kinds::{camel_allow_attr, check_implements, deprecated_attr, merge_derives},
+  kinds::{camel_allow_attr, check_implements, deprecated_attr, merge_derives, serde},
+  options::DeriveKind,
   outline::Outline,
   types::{
     Seen,
@@ -195,7 +196,7 @@ pub(crate) fn default_enum<G: Generator + ?Sized>(
   };
 
   let ordered = cx.tables().ordered_enum(def.id());
-  let mut derives = cx.options().derives().unit_enums();
+  let mut derives = cx.options().derives_of(DeriveKind::UnitEnum);
   if ordered {
     derives = merge_derives(derives, &[parse_quote!(PartialOrd), parse_quote!(Ord)]);
   }
@@ -217,6 +218,9 @@ pub(crate) fn default_enum<G: Generator + ?Sized>(
   if cx.tables().names().camel_allow(def.id()) {
     model.push_item_attr(camel_allow_attr());
   }
+  for attr in serde::item_attrs(cx, def) {
+    model.push_item_attr(attr);
+  }
   if cx.options().display() {
     model.set_display(true);
     // With no name for its error, which was reported, an enum is not read from a string.
@@ -227,7 +231,12 @@ pub(crate) fn default_enum<G: Generator + ?Sized>(
 
   for &value_id in cx.tables().outline().members(def.id()) {
     let value = cx.model().member(value_id);
-    if let Some(variant) = g.enum_value(cx, def, value) {
+    if let Some(mut variant) = g.enum_value(cx, def, value) {
+      if serde::switched(cx.options()).is_some()
+        && let Some(attr) = serde::rename(value.name(), variant.ident())
+      {
+        variant.push_attr(attr);
+      }
       model.push_variant(variant);
     }
   }

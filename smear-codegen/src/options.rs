@@ -6,6 +6,7 @@ use std::{
   sync::{Arc, Mutex, PoisonError},
 };
 
+use proc_macro2::Span;
 use quote::ToTokens;
 use smear_compiler::graphqlx::{Collection, Tier};
 use syn::{
@@ -18,6 +19,7 @@ use crate::{
   ExternPackage,
   fragment::{self, Fragment},
   keyword::{self, Names},
+  kinds::is_serde_derive,
 };
 
 /// The base's switches for one run: where its directives come from, the names of the tree's
@@ -49,6 +51,7 @@ pub struct CodegenOptions {
   default_impls: bool,
   schema_defaults: bool,
   display: bool,
+  serde: Option<SerdeOptions>,
 }
 
 impl CodegenOptions {
@@ -72,6 +75,7 @@ impl CodegenOptions {
       default_impls: false,
       schema_defaults: false,
       display: false,
+      serde: None,
     }
   }
 
@@ -300,6 +304,138 @@ impl CodegenOptions {
   pub fn with_display(mut self, display: bool) -> Self {
     self.display = display;
     self
+  }
+
+  /// How the output reads and writes serde's formats, when it derives serde's traits. `None` unless
+  /// set.
+  #[inline]
+  pub const fn serde(&self) -> Option<&SerdeOptions> {
+    self.serde.as_ref()
+  }
+
+  /// The same options, deriving serde's traits as `serde` says, or not at all.
+  #[must_use]
+  pub fn with_serde(mut self, serde: Option<SerdeOptions>) -> Self {
+    self.serde = serde;
+    self
+  }
+
+  /// The derives of an item of `kind`: those [`derives`](Self::derives) holds, and serde's that
+  /// [`serde`](Self::serde) asks for and the list does not hold already.
+  pub(crate) fn derives_of(&self, kind: DeriveKind) -> Vec<Path> {
+    let mut derives = match kind {
+      DeriveKind::Struct => self.derives.structs(),
+      DeriveKind::UnitEnum => self.derives.unit_enums(),
+      DeriveKind::ValueEnum => self.derives.value_enums(),
+    };
+    if let Some(serde) = &self.serde {
+      let path = serde.path();
+      for (on, name) in [
+        (serde.serialize(), "Serialize"),
+        (serde.deserialize(), "Deserialize"),
+      ] {
+        if on {
+          let name = Ident::new(name, Span::call_site());
+          let written: Path = syn::parse_quote!(#path::#name);
+          if !derives
+            .iter()
+            .any(|derive| *derive == written || is_serde_derive(derive, &name.to_string()))
+          {
+            derives.push(written);
+          }
+        }
+      }
+    }
+    derives
+  }
+}
+
+/// Which list of derives an item takes.
+#[derive(Clone, Copy)]
+pub(crate) enum DeriveKind {
+  /// A struct's.
+  Struct,
+  /// A unit enum's.
+  UnitEnum,
+  /// A value enum's: a `@oneOf`'s, a union's and an interface's.
+  ValueEnum,
+}
+
+/// How the output reads and writes serde's formats.
+///
+/// Every name is the schema's: a field, a variant and the `__typename` of a union are written as the
+/// schema writes them, whatever Rust calls them. An absent value is written as `null`. A field of an
+/// input that has a default in the schema reads a missing value as it; a field of an object does
+/// not, since there a missing value means null or not selected.
+///
+/// The including crate turns on serde's feature `derive`, packvec's `serde`, and vitrina's `serde_1`
+/// for a `Presence` field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SerdeOptions {
+  serialize: bool,
+  deserialize: bool,
+  /// A path, printed.
+  path: String,
+}
+
+impl SerdeOptions {
+  /// Both traits, from `::serde`.
+  pub fn new() -> Self {
+    Self {
+      serialize: true,
+      deserialize: true,
+      path: String::from("::serde"),
+    }
+  }
+
+  /// Whether the items derive `Serialize`.
+  #[inline]
+  pub const fn serialize(&self) -> bool {
+    self.serialize
+  }
+
+  /// The same options, deriving `Serialize` or not.
+  #[must_use]
+  pub const fn with_serialize(mut self, on: bool) -> Self {
+    self.serialize = on;
+    self
+  }
+
+  /// Whether the items derive `Deserialize`.
+  #[inline]
+  pub const fn deserialize(&self) -> bool {
+    self.deserialize
+  }
+
+  /// The same options, deriving `Deserialize` or not.
+  #[must_use]
+  pub const fn with_deserialize(mut self, on: bool) -> Self {
+    self.deserialize = on;
+    self
+  }
+
+  /// The path the output reaches serde by.
+  pub fn path(&self) -> Path {
+    reparse(&self.path)
+  }
+
+  /// The same options, with serde reached through `path`. Any but `::serde` is written as
+  /// `#[serde(crate = "…")]` on each item.
+  ///
+  /// # Panics
+  ///
+  /// As [`CodegenOptions::with_vitrina`] does.
+  #[must_use]
+  pub fn with_path(mut self, path: Path) -> Self {
+    self.path = printed(&path, "serde's path");
+    self
+  }
+}
+
+impl Default for SerdeOptions {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
   }
 }
 

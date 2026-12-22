@@ -1,8 +1,8 @@
 //! Objects and non-`@oneOf` input objects (design §7.1, §7.2, §7.10).
 
 use proc_macro2::Span;
-use smear_compiler::graphqlx::{Def, Member};
-use syn::{Ident, Path, Type, ext::IdentExt, parse_quote};
+use smear_compiler::graphqlx::{Def, DefKind, Member};
+use syn::{Ident, Path, Type, Visibility, ext::IdentExt, parse_quote};
 use vitrina_codegen::{
   ClearSpec, CommonOptions, Conversion, CtorRole, DefaultConstSpec, DefaultFnSpec, DefaultMode,
   DefaultModel, DefaultSource, Families, Family, FieldDefault, FieldIdent, FieldModel, FieldShape,
@@ -22,9 +22,10 @@ use crate::{
     families::FieldPlan,
     has_packvec_key,
     interface::{Kept, implementations},
-    mutable_key_allow_attr, needs_snake_allow, presence_serde_attr, snake_allow_attr,
+    mutable_key_allow_attr, needs_snake_allow, presence_serde_attr, serde, snake_allow_attr,
   },
   names::methods,
+  options::DeriveKind,
   types::views::record,
 };
 
@@ -58,7 +59,7 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
   let mut model = StructModel::new(ident.clone(), StructShape::Named)
     .with_vis(parse_quote!(pub))
     .with_crate_path(cx.options().vitrina())
-    .with_derives(cx.options().derives().structs())
+    .with_derives(cx.options().derives_of(DeriveKind::Struct))
     .with_view_impl(ViewImpl::ByRef);
 
   let generics = crate::types::generics::build_generics(cx, def);
@@ -108,10 +109,17 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
   if need_mutable_key_allow {
     model.push_item_attr(mutable_key_allow_attr());
   }
+  for attr in serde::item_attrs(cx, def) {
+    model.push_item_attr(attr);
+  }
 
-  if let Some(phantom) = crate::types::generics::build_phantom_field(cx, def) {
+  if let Some(mut phantom) = crate::types::generics::build_phantom_field(cx, def) {
+    if serde::switched(cx.options()).is_some() {
+      phantom.push_attr(serde::skip());
+    }
     model.push_field(phantom);
   }
+  serde::fields(cx, def, &mut model, &member_ids);
 
   let has_init_value = model.fields().iter().any(|field| {
     field
@@ -120,8 +128,8 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
       .any(|role| matches!(role.init(), Some(Init::Value(_))))
   });
   // A derive of `Default` is the impl already, and two are E0119.
-  let delegated =
-    cx.tables().defaultable().has(def.id()) && !derives_default(&cx.options().derives().structs());
+  let delegated = cx.tables().defaultable().has(def.id())
+    && !derives_default(&cx.options().derives_of(DeriveKind::Struct));
   if delegated {
     let new = Ident::new("new", Span::call_site());
     model.set_default(DefaultModel::new().with_mode(DefaultMode::Delegate(new)));
@@ -390,10 +398,11 @@ fn build_families(
 pub(crate) fn default_field<G: Generator + ?Sized>(
   cx: &mut GenCx<'_, '_>,
   _g: &G,
-  _owner: Def<'_>,
+  owner: Def<'_>,
   field: Member<'_>,
 ) -> Option<FieldModel> {
   let ident = cx.tables().member_name(field.id()).cloned()?;
+  let ident_stem = methods::field_stem(&ident);
   let rt = cx.tables().field_type(field.id())?;
   let plan = cx.tables().claims().plan(field.id())?;
 
@@ -447,14 +456,16 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
     Some(Start::Rust) => {
       if let Some(expr) = cx.tables().rust_attrs().default(field.id()) {
         let default = FieldDefault::new(DefaultSource::Value(expr.clone()));
-        model.set_default(with_helpers(default, plan, false));
+        let default = with_helpers(default, plan, false);
+        model.set_default(for_serde(cx, owner, default, plan, &ident_stem, false));
       }
     }
     Some(Start::Schema(value)) => match ctors.default(field.id()) {
       Some(Ok(lowered)) => {
         let default = FieldDefault::new(DefaultSource::Value(lowered.expr().clone()));
         let constant = ctors.starts_const(field.id());
-        model.set_default(with_helpers(default, plan, constant));
+        let default = with_helpers(default, plan, constant);
+        model.set_default(for_serde(cx, owner, default, plan, &ident_stem, constant));
       }
       Some(Err(refused)) => cx.refuse(refused, cx.model().value(value).location()),
       None => cx.lose(
@@ -465,6 +476,29 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
   }
 
   Some(model)
+}
+
+/// `default`, with the function serde's derive calls for a missing field of an input object, when
+/// the field has no public one: `__default_<field>`, private.
+fn for_serde(
+  cx: &GenCx<'_, '_>,
+  owner: Def<'_>,
+  mut default: FieldDefault,
+  plan: &FieldPlan,
+  stem: &str,
+  constant: bool,
+) -> FieldDefault {
+  let called = serde::switched(cx.options()).is_some_and(|serde| serde.deserialize())
+    && owner.kind() == DefKind::InputObject;
+  if called && !plan.default_fn() {
+    let name = Ident::new(&format!("__default_{stem}"), Span::call_site());
+    let common = CommonOptions::new()
+      .with_name(name)
+      .with_vis(Visibility::Inherited)
+      .with_constness(constant);
+    default = default.with_func(DefaultFnSpec::new().with_common(common));
+  }
+  default
 }
 
 /// `default`, with the public function and constant that `plan` claimed names for: a `const fn`

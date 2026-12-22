@@ -12,7 +12,7 @@ use crate::{
   CodegenOptions, DiagnosticKind, MemberState, Plan,
   facts::canonical,
   held::Spelling,
-  options::reparse,
+  options::{DeriveKind, reparse},
   outline::{Outline, package_of},
   walk::{Disposition, Kind},
   written::{Record, WrittenDef, derive_name, named_by, named_in},
@@ -108,8 +108,11 @@ impl Finder<'_> {
   /// Reports each trait that this run's structs or value enums derive, by its options, and that the
   /// found item does not: what holds the item could not derive it.
   fn check_derives(&self, cx: &mut Cx<'_>, found: &WrittenDef, def: Def<'_>) {
-    let derives = self.options.derives();
-    let paths = derives.structs().into_iter().chain(derives.value_enums());
+    let options = self.options;
+    let paths = options
+      .derives_of(DeriveKind::Struct)
+      .into_iter()
+      .chain(options.derives_of(DeriveKind::ValueEnum));
     let wanted: BTreeSet<String> = paths.filter_map(|path| derive_name(&path)).collect();
     for derive in wanted {
       if found.derives(&derive) == Some(false) {

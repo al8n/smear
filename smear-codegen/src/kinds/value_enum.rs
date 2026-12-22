@@ -14,7 +14,8 @@ use vitrina_codegen::{EnumModel, ItemModel, TryUnwrapSpec, UnwrapSpec, VariantMo
 use crate::{
   DiagnosticKind, GenCx, ItemBody, Items, RustType,
   docs::of_definition,
-  kinds::{camel_allow_attr, families::VariantPlan},
+  kinds::{camel_allow_attr, families::VariantPlan, serde},
+  options::DeriveKind,
   outline::Outline,
   rust_type::{Leaf, Lower},
   types::generics::build_generics,
@@ -26,7 +27,7 @@ pub(crate) fn enum_model(cx: &GenCx<'_, '_>, def: Def<'_>, ident: Ident) -> Enum
   let mut model = EnumModel::new(ident)
     .with_vis(parse_quote!(pub))
     .with_crate_path(cx.options().vitrina())
-    .with_derives(cx.options().derives().value_enums())
+    .with_derives(cx.options().derives_of(DeriveKind::ValueEnum))
     .with_view_impl(ViewImpl::ByRef)
     .with_item_attr(parse_quote!(#[allow(clippy::large_enum_variant)]));
   let generics = build_generics(cx, def);
@@ -36,6 +37,9 @@ pub(crate) fn enum_model(cx: &GenCx<'_, '_>, def: Def<'_>, ident: Ident) -> Enum
   model.set_docs(of_definition(cx, def, None));
   if cx.tables().names().camel_allow(def.id()) {
     model.push_item_attr(camel_allow_attr());
+  }
+  for attr in serde::item_attrs(cx, def) {
+    model.push_item_attr(attr);
   }
   model
 }

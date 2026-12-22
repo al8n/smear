@@ -1618,6 +1618,25 @@ fn dropped_builder(at: Location, method: &str) -> Refused {
   )
 }
 
+/// Whether `value` holds a literal kept as written at a type that names a type parameter, which no
+/// Rust expression of the generic item gives.
+pub(crate) fn holds_literal_at_param(model: &Model, value: ValueId) -> bool {
+  let mut stack = vec![value];
+  while let Some(id) = stack.pop() {
+    #[cfg(test)]
+    crate::steps::tick();
+    let value = model.value(id);
+    match value.kind() {
+      ValueKind::Literal(_) if ty_mentions_param(model, value.ty()) => return true,
+      ValueKind::List(held) | ValueKind::Set(held) => stack.extend(held.iter().copied()),
+      ValueKind::Map(held) => stack.extend(held.iter().flat_map(|&(key, held)| [key, held])),
+      ValueKind::Object(held) => stack.extend(held.iter().map(|entry| entry.value())),
+      _ => {}
+    }
+  }
+  false
+}
+
 /// Whether `root_ty` names any type parameter anywhere inside it (T4 population 2).
 fn ty_mentions_param(model: &Model, root_ty: TyId) -> bool {
   let mut stack = vec![root_ty];

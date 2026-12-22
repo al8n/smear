@@ -239,7 +239,9 @@ pub use facts::TypeInfo;
 pub use generator::{Base, Generator, Position};
 pub use held::HeldType;
 pub use items::{Item, ItemBody, Items};
-pub use options::{BaseForm, BaseNames, CodegenOptions, Derives, InterfaceOptions, TypeFacts};
+pub use options::{
+  BaseForm, BaseNames, CodegenOptions, Derives, InterfaceOptions, SerdeOptions, TypeFacts,
+};
 pub use outline::Place;
 pub use owners::PerDefinition;
 pub use plan::Plan;
