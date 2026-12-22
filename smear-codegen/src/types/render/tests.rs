@@ -65,9 +65,9 @@ fn a_type_is_spelled_for_the_module_it_stands_in() {
       "shop/types.graphqlx",
       "input Wrap<T> { inner: T }\n\
        input Stop {\n\
-         field: ^::app::geo::Pin<Int>\n\
-         argument: Wrap<^::app::geo::Pin<Int>>\n\
-         literal: ^::app::geo::Pin<^::app::geo::Color> = {}\n\
+         field: ~::geo::Pin<Int>\n\
+         argument: Wrap<~::geo::Pin<Int>>\n\
+         literal: ~::geo::Pin<~::geo::Color> = {}\n\
        }\n",
     ),
     SourceFile::new(
