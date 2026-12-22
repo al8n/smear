@@ -916,6 +916,17 @@ jobs:
         cargo bench --no-run -p smear --features rowan_0_17,validator \
           --bench apollo_comparison --bench validator_comparison
 
+    # The Windows and the macOS workflow are switched off, and the reactor is what differs between
+    # platforms. `--tests` because its loop has no caller outside its tests yet, and with it both
+    # are read.
+    - name: Check the reactor for the other platforms
+      run: |
+        rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
+        for target in x86_64-pc-windows-msvc aarch64-apple-darwin; do
+          cargo check -p smear-reactor --tests --no-default-features --features tokio,smol \
+            --target "$target"
+        done
+
   test:
     name: test
     strategy:
@@ -1816,12 +1827,15 @@ jobs:
         #   - `materialized-numbers`: `IntOverflow::checked`, `MaterializedInt` and the last
         #     `value::nesting` fence (3), all behind `#[cfg(feature = "materialized-numbers")]` or
         #     a `cfg_attr` on it
+        # `smear-reactor/tokio` is named because the crate's tests need a runtime: with none they
+        # are compiled out, and this leg would stay green over a crate it never ran.
+        #
         # Adding a coded fence behind a feature this list does not name, or a fence that must fail
         # because a feature is off, means this step needs a second leg; do not rely on the
         # smoke member's edge to carry it.
         run: |
           cargo llvm-cov --no-default-features \
-            --features std,graphql,graphqlx,validator,analysis,rowan_0_17,parser,materialized-numbers,smear/bytes_1 \
+            --features std,graphql,graphqlx,validator,analysis,rowan_0_17,parser,materialized-numbers,smear/bytes_1,smear-reactor/tokio \
             --doctests --workspace \
             --cobertura --output-path cobertura.xml
       - name: Upload to codecov.io
