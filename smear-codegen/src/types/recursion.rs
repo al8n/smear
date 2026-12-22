@@ -1,7 +1,11 @@
 //! Stage 8: iterative recursion-cycle detection and boxing (design §5.3).
 //!
-//! Nodes are emitted structs (objects and input objects) and `@oneOf` value enums. Edges follow
-//! every definition held by value (`RustType::holds`), walked iteratively in `DefId` order and
+//! Nodes are emitted structs (objects and input objects), `@oneOf` value enums, and the value enums
+//! of interfaces. A value enum of an interface holds its implementors by value and is never boxed, so
+//! a cycle through one is cut at each field that holds, by value, an enum that can hold the field's
+//! owner again. The rest is a walk of the structs alone.
+//!
+//! Its edges follow every definition held by value (`RustType::holds`), walked iteratively in `DefId` order and
 //! member order. A back edge reaching a node currently on the explicit stack marks its field or
 //! variant, which is then wrapped in `Box<…>` (inside the `Option<…>` or the `Presence<…>` of a
 //! nullable struct field).
@@ -16,6 +20,8 @@ use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, MemberId};
 use crate::{
   CodegenOptions, DiagnosticKind, RustType,
   facts::Facts,
+  graph,
+  interfaces::Interfaces,
   names::Names,
   outline::Outline,
   rust_type::Lower,
@@ -23,6 +29,66 @@ use crate::{
   types::{render::Render, views, wrap},
   walk::{Disposition, Kind},
 };
+
+/// What a node of the by-value graph holds.
+enum Node {
+  /// A struct's fields or a `@oneOf` enum's variants: each may be boxed.
+  Boxable(Vec<(MemberId, Vec<DefId>)>),
+  /// An interface's value enum: its implementors, none of them boxed.
+  Open(Vec<DefId>),
+}
+
+impl Node {
+  /// Each definition it holds by value.
+  fn targets(&self) -> Vec<DefId> {
+    match self {
+      Self::Boxable(members) => members
+        .iter()
+        .flat_map(|(_, targets)| targets.iter().copied())
+        .collect(),
+      Self::Open(implementors) => implementors.clone(),
+    }
+  }
+}
+
+/// Each member that holds, by value, a value enum of an interface that can hold the member's owner
+/// again: one in the owner's own component.
+fn through_interfaces(nodes: &[Option<Node>]) -> BTreeSet<MemberId> {
+  let ids: Vec<DefId> = (0..nodes.len() as u32)
+    .map(DefId::new)
+    .filter(|id| nodes[id.get() as usize].is_some())
+    .collect();
+  let is_open = |id: DefId| matches!(nodes[id.get() as usize], Some(Node::Open(_)));
+  if !ids.iter().any(|&id| is_open(id)) {
+    return BTreeSet::new();
+  }
+  let edges: Vec<Vec<DefId>> = nodes
+    .iter()
+    .map(|node| {
+      let targets = node.as_ref().map(Node::targets).unwrap_or_default();
+      targets
+        .into_iter()
+        .filter(|target| nodes[target.get() as usize].is_some())
+        .collect()
+    })
+    .collect();
+  let component = graph::components(nodes.len(), &ids, &edges);
+  let mut marked = BTreeSet::new();
+  for (own, node) in component.iter().zip(nodes) {
+    let Some(Node::Boxable(members)) = node else {
+      continue;
+    };
+    for (member, targets) in members {
+      if targets
+        .iter()
+        .any(|&target| is_open(target) && component[target.get() as usize] == *own)
+      {
+        marked.insert(*member);
+      }
+    }
+  }
+  marked
+}
 
 /// Three-color state for iterative DFS over recursion-graph nodes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,9 +114,14 @@ impl Boxes {
   /// Stage 8: finds every back edge in the recursion graph iteratively, marks its field or
   /// variant, and wraps that entry in `field_types` with `Box<…>` (updating its views, shape and
   /// lowering).
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "it reads the tables apart, before they are whole"
+  )]
   pub(crate) fn build(
     cx: &mut Cx<'_>,
     outline: &Outline,
+    interfaces: &Interfaces,
     facts: &Facts,
     tree: &Tree,
     names: &Names,
@@ -60,15 +131,19 @@ impl Boxes {
     let model = cx.model();
     let def_count = model.defs().len() as usize;
 
-    type Adjacency = Vec<Option<Vec<(MemberId, Vec<DefId>)>>>;
-    // Adjacency list indexed by `DefId::get()`: `Some` iff the definition is a recursion node.
-    let mut adj: Adjacency = vec![None; def_count];
+    // By `DefId::get()`: `Some` iff the definition is a node.
+    let mut nodes: Vec<Option<Node>> = (0..def_count).map(|_| None).collect();
     for id in model.defs() {
+      if interfaces.has_value(id) {
+        let implementors = interfaces.implementors(id);
+        let held = implementors.iter().map(|&(object, _)| object).collect();
+        nodes[id.get() as usize] = Some(Node::Open(held));
+      }
       let Disposition::Emit(Kind::Object | Kind::InputObject { .. }) = outline.disposition(id)
       else {
         continue;
       };
-      let edges = outline
+      let members = outline
         .members(id)
         .iter()
         .map(|&member_id| {
@@ -81,11 +156,24 @@ impl Boxes {
           (member_id, targets)
         })
         .collect();
-      adj[id.get() as usize] = Some(edges);
+      nodes[id.get() as usize] = Some(Node::Boxable(members));
     }
 
+    let mut marked = through_interfaces(&nodes);
+    // The walk of the structs alone: a marked member holds nothing by value any more.
+    type Adjacency = Vec<Option<Vec<(MemberId, Vec<DefId>)>>>;
+    let adj: Adjacency = nodes
+      .into_iter()
+      .map(|node| match node? {
+        Node::Boxable(mut members) => {
+          members.retain(|(member, _)| !marked.contains(member));
+          Some(members)
+        }
+        Node::Open(_) => None,
+      })
+      .collect();
+
     let mut state = vec![State::Unvisited; def_count];
-    let mut marked = BTreeSet::new();
     let mut stack: Vec<(usize, usize, usize)> = Vec::new();
 
     for id in model.defs() {
