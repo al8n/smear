@@ -1,9 +1,7 @@
-//! A typed form, a definition's default, and a union member that is a list or written with `!`,
-//! before the analyzer gives each its meaning: lowering reports each as an item of a kind it does
-//! not know, once for a file and at the form. A value form it lowers as one refused node, of which
-//! coercion says nothing, and a default or such a member it lowers not at all. A typed form is one
-//! node whatever it holds. A custom scalar keeps a list with one inside it whole, and the list's
-//! refused node is never read.
+//! A union's own default, a value of a union, and a union member that is a list or written with
+//! `!`, before the analyzer gives each its meaning: each is an item of a kind it does not know,
+//! said once for a file and at the form. Lowering says it of a default and of such a member, of
+//! which it lowers nothing, and coercion of a value, which is one unresolved row.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
@@ -61,123 +59,18 @@ fn found(analysis: &Analysis) -> Vec<(&'static str, Location)> {
     .collect()
 }
 
-/// Two interim value forms in one file are one report, at the first, and the second reaches no
-/// coercion that could report it.
+/// The default a union writes at its end is one `unknown-item` at the default, from its `=` to its
+/// value's end, and nothing else; and with a member before it that has no meaning either, the first
+/// of the two alone is said.
 #[test]
-fn the_report_is_once_for_a_file() {
-  let text = "input I {\n  a: u8 = u8(1)\n  b: u8 = u8(2)\n}\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [(UNKNOWN_ITEM, after(schema, text, "a: u8 = ", "u8(1)"))]
-  );
-}
-
-/// An interim form inside a `bytes` list is reported once, by lowering. The list's reading meets
-/// the reported element without asking what it is, and says nothing of it, where the default is
-/// written and where an instantiation judges it: the value is left unresolved, and no
-/// `invalid-default-value` joins the report. An element that is no byte keeps its report.
-#[test]
-fn a_typed_form_in_bytes_is_reported_once() {
-  for (text, before) in [
-    ("input I { data: bytes = [u8(1)] }\n", "data: bytes = ["),
-    (
-      "type Query {\n  f(b: Box<bytes>): Int\n}\ninput Box<T> {\n  v: T = [u8(1)]\n}\n",
-      "v: T = [",
-    ),
+fn a_unions_default_is_an_unknown_item_and_nothing_more() {
+  const TYPES: &str = "type A { a: Int }\ntype B { b: Int }\n";
+  for (union, at) in [
+    ("union U = A | B = A\n", (16, 19)),
+    ("union U = [A] | B = B\n", (10, 13)),
   ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(UNKNOWN_ITEM, after(schema, text, before, "u8(1)"))],
-      "{text:?}"
-    );
-  }
-
-  let text = "input I { data: bytes = [u8(1), \"a\"] }\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [
-      (UNKNOWN_ITEM, after(schema, text, "[", "u8(1)")),
-      (
-        "smear::schema::invalid-default-value",
-        after(schema, text, "u8(1), ", "\"a\"")
-      ),
-    ]
-  );
-}
-
-/// A typed object is one `unknown-item` at the whole form, and nothing else: its fields' values are
-/// held against no type, so no `invalid-default-value` follows it.
-#[test]
-fn a_typed_object_is_an_unknown_item_and_nothing_more() {
-  let text = "input P { x: u8 }\ninput I { p: P = P { x: 1 } }\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [(UNKNOWN_ITEM, after(schema, text, "p: P = ", "P { x: 1 }"))]
-  );
-  assert!(!analysis.is_ok(), "a reported form is an error");
-}
-
-/// A typed value is one `unknown-item` at the whole form, and nothing else.
-#[test]
-fn a_typed_value_is_an_unknown_item_and_nothing_more() {
-  let text = "input I { u: u8 = u8(1) }\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [(UNKNOWN_ITEM, after(schema, text, "u: u8 = ", "u8(1)"))]
-  );
-  assert!(!analysis.is_ok(), "a reported form is an error");
-}
-
-/// A typed form in a list is read with each literal it holds, so the count lowering charged holds
-/// and nothing panics. A custom scalar keeps the list whole.
-#[test]
-fn a_typed_form_in_a_list_keeps_the_count() {
-  for text in [
-    "input L { xs: [u8] = [1, u8(2), 3] }\n",
-    "scalar Json\ninput J { s: Json = [1, u8([2, 3]), 4] }\n",
-  ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    let form = if text.contains("u8([2, 3])") {
-      "u8([2, 3])"
-    } else {
-      "u8(2)"
-    };
-    assert_eq!(
-      found(&analysis),
-      [(UNKNOWN_ITEM, after(schema, text, "1, ", form))],
-      "{text:?}"
-    );
-  }
-}
-
-/// The default a scalar, an enum, an interface or a union writes at its end is one `unknown-item`
-/// at the default, from its `=` to its value's end, and nothing else.
-#[test]
-fn a_definitions_default_is_an_unknown_item_and_nothing_more() {
-  for (text, at) in [
-    ("scalar S = 0\n", (9, 12)),
-    ("enum E { A B } = A\n", (15, 18)),
-    (
-      "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
-      (23, 26),
-    ),
-    (
-      "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
-      (16, 19),
-    ),
-  ] {
-    let analysis = analyze_text(text);
+    let text = format!("{union}{TYPES}");
+    let analysis = analyze_text(&text);
     let schema = schema_file(&analysis);
     assert_eq!(
       found(&analysis),
@@ -220,35 +113,37 @@ fn a_list_or_non_null_union_member_is_an_unknown_item() {
   }
 }
 
-/// A form with no meaning yet that lowering never reaches is reported all the same, once, where
-/// it is written: inside an extension whose type is not found, beside the extension's own refusal,
-/// and inside a schema definition that gives the schema nothing, a second one. The collect walk
-/// reports it, from what the width pass found as it read the item.
+/// A form with no meaning yet that lowering never reaches is reported all the same, once, where it
+/// is written: inside an extension whose type is not found, beside the extension's own refusal. The
+/// collect walk reports it, from what the width pass found as it read the item.
 #[test]
 fn a_form_lowering_never_reaches_is_still_reported() {
-  for (text, at) in [
-    ("extend type Missing { f: Int = u8(1) }\n", (31, 36)),
-    ("extend interface Missing { f: Int = u8(1) }\n", (36, 41)),
-    ("extend union Missing = [A]\n", (23, 26)),
-    ("extend input Missing { a: u8 = u8(1) }\n", (31, 36)),
-    (
-      "type Q { a: Int }\nschema { query: Q }\nschema @d(x: u8(1)) { query: Q }\n",
-      (51, 56),
-    ),
-  ] {
-    let analysis = analyze_text(text);
+  let text = "extend union Missing = [A]\n";
+  let analysis = analyze_text(text);
+  let schema = schema_file(&analysis);
+  let unknown: Vec<Location> = found(&analysis)
+    .into_iter()
+    .filter(|(code, _)| *code == UNKNOWN_ITEM)
+    .map(|(_, location)| location)
+    .collect();
+  assert_eq!(
+    unknown,
+    [Location::new(schema.get(), SimpleSpan::new(23, 26))],
+    "{text}"
+  );
+  assert!(!analysis.is_ok(), "{text}");
+}
+
+/// A union's value has no meaning yet whatever is written for one, `null` among them: one
+/// `unknown-item` at the value, once a file.
+#[test]
+fn a_unions_value_is_an_unknown_item() {
+  for value in ["A", "null", "A { a: 1 }", "A({ a: 1 })"] {
+    let text = format!("type A {{ a: Int }}\nunion U = A\ntype T {{ u: U = {value}  v: U = 1 }}\n");
+    let analysis = analyze_text(&text);
     let schema = schema_file(&analysis);
-    let unknown: Vec<Location> = found(&analysis)
-      .into_iter()
-      .filter(|(code, _)| *code == UNKNOWN_ITEM)
-      .map(|(_, location)| location)
-      .collect();
-    assert_eq!(
-      unknown,
-      [Location::new(schema.get(), SimpleSpan::new(at.0, at.1))],
-      "{text}"
-    );
-    assert!(!analysis.is_ok(), "{text}");
+    let place = after(schema, &text, "u: U = ", value);
+    assert_eq!(found(&analysis), [(UNKNOWN_ITEM, place)], "{text}");
   }
 }
 

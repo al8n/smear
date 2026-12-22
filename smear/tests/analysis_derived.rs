@@ -36,8 +36,6 @@ const MARKER_MISUSE: &str = "smear::graphqlx::marker-misuse";
 const DUPLICATE_ARGUMENT: &str = "smear::schema::duplicate-argument-name";
 /// The code of an extension a package may not write.
 const ORPHAN: &str = "smear::graphqlx::orphan-extension";
-/// The code of a value form the analyzer gives no meaning yet, a typed one among them.
-const UNKNOWN_ITEM: &str = "smear::graphqlx::unknown-item";
 /// The code of the rule that refuses a definition that grows without end.
 const UNBOUNDED: &str = "smear::graphqlx::unbounded-instantiation";
 /// The label at the type that derives the instantiation a report names.
@@ -1877,14 +1875,6 @@ fn unbounded(analysis: &Analysis, packages: Packages) -> Vec<Diagnostic> {
     .collect()
 }
 
-/// What `analysis`, of a program that writes a typed form, says but for the form's `unknown-item`.
-fn beside_the_form(analysis: &Analysis) -> Vec<(&'static str, Location)> {
-  found(analysis)
-    .into_iter()
-    .filter(|&(code, _): &(&'static str, Location)| code != UNKNOWN_ITEM)
-    .collect()
-}
-
 /// Growth follows the types that values write: `Nest<T>`, whose default writes `Nest<[T]>` before
 /// its value, grows, and the rule, whose own graph has no such type, reports it once, at its name.
 /// Refuses a graph that does not see the type, and a rule that says nothing of what it answers.
@@ -1954,14 +1944,12 @@ fn a_growth_a_dependency_wrote_is_said_to_who_asks_for_it() {
   }
 }
 
-/// The type a value writes in an extension the orphan rule refuses grows nothing. The constant
-/// before it takes the file's one report of a typed form, since the orphan rule says nothing of an
-/// extension that holds an error. Refuses a graph that reads the types of values past the orphan
-/// rule.
+/// The type a value writes in an extension the orphan rule refuses grows nothing. Refuses a graph
+/// that reads the types of values past the orphan rule.
 #[test]
 fn a_head_in_a_refused_contribution_grows_nothing() {
   let theirs = "scalar Json\ninput Nest<T> { v: T }\n";
-  let ours = "const FIRST: i32 = i32(1)\ntype Query { ok: Int }\n\
+  let ours = "type Query { ok: Int }\n\
               extend input ^::dep::Nest<T> { n: ^::dep::Json = ^::dep::Nest<[T]> {} }\n";
   let analysis = analyze_beside(ours, theirs, &Limits::new());
   assert!(
@@ -1973,12 +1961,10 @@ fn a_head_in_a_refused_contribution_grows_nothing() {
 }
 
 /// The type a value writes in an application the orphan rule refuses, in an extension of a built-in
-/// it otherwise reads, grows nothing. As above, the constant takes the file's one report of a typed
-/// form. Refuses a graph that asks of the extension alone.
+/// it otherwise reads, grows nothing. Refuses a graph that asks of the extension alone.
 #[test]
 fn a_head_in_a_refused_application_grows_nothing() {
-  let text = "const FIRST: i32 = i32(1)\n\
-              extend scalar HashMap<K, V> @extern(lang: HashMap<K, [V]>({}), type: \"x\")\n\
+  let text = "extend scalar HashMap<K, V> @extern(lang: HashMap<K, [V]>({}), type: \"x\")\n\
               type Query { ok: Int }\n";
   let analysis = analyze_text(text, &Limits::new());
   assert!(
@@ -1991,21 +1977,22 @@ fn a_head_in_a_refused_application_grows_nothing() {
 
 /// What the type of a value needs is derived with the definition that writes it: `Outer<u8>` needs
 /// `Inner<u8>`, which only a default names, and under which `300` does not fit. It is reported at
-/// `Outer<u8>`, labelled at the type the default writes. Refuses a closure that does not read the
-/// types of values.
+/// `Outer<u8>`, labelled at the type the default writes, which is no field's type. Refuses a
+/// closure that does not read the types of values.
 #[test]
 fn a_head_derives_what_its_definition_needs() {
-  let text = "input Inner<T = u32> { n: T = 300 }\nscalar Json\n\
-              input Outer<T> { v: T  j: Json = Inner<T> {} }\n\
-              type Query { f(a: Outer<u8>): Int }\n";
+  let text = "interface Held { ok: Int }\n\
+              type Inner<T = u32> implements Held { ok: Int  n: T = 300 }\n\
+              type Outer<T> { v: T  j: Held = Inner<T> {} }\n\
+              type Query { f: Outer<u8> }\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let outer = at(schema, text, "Outer<u8>", 0);
-  assert_eq!(beside_the_form(&analysis), [(DEFAULT, outer)]);
+  assert_eq!(found(&analysis), [(DEFAULT, outer)]);
   assert_eq!(
     labels(the(&analysis, DEFAULT, outer)),
     [
-      (after(schema, text, "j: Json = ", "Inner<T>"), DERIVES),
+      (after(schema, text, "j: Held = ", "Inner<T>"), DERIVES),
       (at(schema, text, "300", 0), "this value"),
     ]
   );
@@ -2018,24 +2005,25 @@ fn a_head_derives_what_its_definition_needs() {
 fn a_head_that_names_an_alias_makes_what_it_makes() {
   let program = |head: &str| -> String {
     format!(
-      "type In<T> = Inner<T>\ninput Inner<T = u32> {{ n: T = 300 }}\nscalar Json\n\
-       input Outer<T> {{ v: T  j: Json = {head} {{}} }}\ntype Query {{ f(a: Outer<u8>): Int }}\n"
+      "type In<T> = Inner<T>\ninterface Held {{ ok: Int }}\n\
+       type Inner<T = u32> implements Held {{ ok: Int  n: T = 300 }}\n\
+       type Outer<T> {{ v: T  j: Held = {head} {{}} }}\ntype Query {{ f: Outer<u8> }}\n"
     )
   };
   let open = program("In<T>");
   let analysis = analyze_text(&open, &Limits::new());
   let schema = schema_file(&analysis);
   let outer = at(schema, &open, "Outer<u8>", 0);
-  assert_eq!(beside_the_form(&analysis), [(DEFAULT, outer)]);
+  assert_eq!(found(&analysis), [(DEFAULT, outer)]);
   assert_eq!(
     labels(the(&analysis, DEFAULT, outer)).first(),
-    Some(&(after(schema, &open, "j: Json = ", "In<T>"), DERIVES))
+    Some(&(after(schema, &open, "j: Held = ", "In<T>"), DERIVES))
   );
 
   let closed = program("In<u8>");
   let analysis = analyze_text(&closed, &Limits::new());
   assert_eq!(
-    beside_the_form(&analysis),
+    found(&analysis),
     [(DEFAULT, at(schema_file(&analysis), &closed, "In<u8>", 0))]
   );
 }

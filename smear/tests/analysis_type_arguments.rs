@@ -37,9 +37,6 @@ const ARGUMENT: &str = "smear::schema::invalid-directive-argument-value";
 /// GraphQL's code for a required directive argument left out or given `null`.
 const MISSING: &str = "smear::schema::missing-required-directive-argument";
 
-/// The code of a value form the analyzer gives no meaning yet, a typed one among them.
-const UNKNOWN_ITEM: &str = "smear::graphqlx::unknown-item";
-
 /// The codes coercion reports values with. A program another rule refuses, an input object as a
 /// directive's type argument among them, is asserted on these alone.
 const PHASE: [&str; 4] = [DEFAULT, ARGUMENT, MISSING, LIMIT];
@@ -2805,23 +2802,6 @@ fn a_trees_spelling_is_kept_once_whatever_reads_its_nodes() {
   }
 }
 
-/// What `analysis`, of a program that writes a typed form, says besides the one `unknown-item` of
-/// the form, in one order.
-fn beside_the_form(analysis: &Analysis) -> Vec<(&'static str, Location)> {
-  assert_eq!(
-    found_of(analysis, &[UNKNOWN_ITEM]).len(),
-    1,
-    "{:#?}",
-    analysis.diagnostics()
-  );
-  sorted(
-    found(analysis)
-      .into_iter()
-      .filter(|&(code, _): &(&'static str, Location)| code != UNKNOWN_ITEM)
-      .collect(),
-  )
-}
-
 /// The type a value writes before it is judged where it is written as a field's type is, wherever
 /// the value stands and whatever type it is read against, one that names type parameters among
 /// them. Refuses a place whose values' types nothing judges, and one that judges them twice.
@@ -2829,24 +2809,41 @@ fn beside_the_form(analysis: &Analysis) -> Vec<(&'static str, Location)> {
 fn a_head_is_judged_like_any_type() {
   for program in [
     "input G<T = [i32]> { v: T = Key<[i32]>([]) }\ntype Query { f(g: G<[i32]>): Int }\n",
-    "const K: i32 = Key<[i32]>(1)\ntype Query { ok: Int }\n",
-    "type Query { f(a: i32 = Key<[i32]>(1)): Int }\n",
-    "directive @d(x: i32) on OBJECT\ntype Query @d(x: Key<[i32]>(1)) { ok: Int }\n",
-    "type Query { ok: Int }\nschema @d(x: Key<[i32]>(1)) { query: Query }\n\
-     directive @d(x: i32) on SCHEMA\n",
-    "input I { a: [i32] = [Key<[i32]>(1)] }\ntype Query { ok: Int }\n",
-    "input I { a: i32 = const { Key<[i32]>(1) } }\ntype Query { ok: Int }\n",
-    "input I { a: i32 = const { 1 + Key<[i32]>(1) } }\ntype Query { ok: Int }\n",
+    "const K: [i32] = Key<[i32]>([1])\ntype Query { ok: Int }\n",
+    "type Query { f(a: [i32] = Key<[i32]>([1])): Int }\n",
+    "directive @d(x: [i32]) on OBJECT\ntype Query @d(x: Key<[i32]>([1])) { ok: Int }\n",
+    "type Query { ok: Int }\nschema @d(x: Key<[i32]>([1])) { query: Query }\n\
+     directive @d(x: [i32]) on SCHEMA\n",
+    "input I { a: [[i32]] = [Key<[i32]>([1])] }\ntype Query { ok: Int }\n",
+    "input I { a: [i32] = const { Key<[i32]>([1]) } }\ntype Query { ok: Int }\n",
+    "scalar Json\ninput I { a: Json = { b: Key<[i32]>([1]) } }\ntype Query { ok: Int }\n",
   ] {
     let text = format!("type Key<X> = X where X: MapKey\n{program}");
     let analysis = analyze_text(&text, &Limits::new());
     let schema = schema_file(&analysis);
     assert_eq!(
-      beside_the_form(&analysis),
+      found(&analysis),
       [(BOUND, at(schema, &text, "Key<[i32]>", 0))],
       "{text}"
     );
   }
+}
+
+/// The type an operand writes is judged where it is written, and beside it the operator refuses one
+/// that is not the type it computes at.
+#[test]
+fn a_head_of_an_operand_is_judged_like_any_type() {
+  let text = "type Key<X> = X where X: MapKey\n\
+              input I { a: i32 = const { 1 + Key<[i32]>([1]) } }\ntype Query { ok: Int }\n";
+  let analysis = analyze_text(text, &Limits::new());
+  let mut codes: Vec<&str> = found(&analysis)
+    .into_iter()
+    .map(|(code, _): (&'static str, Location)| code)
+    .collect();
+  codes.sort_unstable();
+  let mut expected = [BOUND, "smear::graphqlx::invalid-operand"];
+  expected.sort_unstable();
+  assert_eq!(codes, expected);
 }
 
 /// The type arguments a value's type writes are counted, and each is resolved, as anywhere: a
@@ -2859,7 +2856,7 @@ fn a_heads_arity_and_arguments_are_checked() {
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   assert_eq!(
-    beside_the_form(&analysis),
+    sorted(found(&analysis)),
     [
       (ARITY, at(schema, text, "S<i32>", 0)),
       (UNDEFINED_TYPE, at(schema, text, "Missing", 0)),
@@ -2867,28 +2864,40 @@ fn a_heads_arity_and_arguments_are_checked() {
   );
 }
 
-/// The name of a value's type that names nothing is not reported yet: what to say of it turns on
-/// the type expected of the value. Refuses an `undefined-type` beside the form's report.
+/// The name of a value's type that names nothing is `undefined-type` at the name, once. Refuses a
+/// value refused beside it.
 #[test]
-fn a_head_that_names_nothing_waits() {
+fn a_head_that_names_nothing_is_said_at_its_name() {
   let text = "const K: i32 = Missing(1)\ntype Query { ok: Int }\n";
-  let reported = beside_the_form(&analyze_text(text, &Limits::new()));
-  assert!(reported.is_empty(), "{reported:#?}");
+  let analysis = analyze_text(text, &Limits::new());
+  assert_eq!(
+    found(&analysis),
+    [(
+      UNDEFINED_TYPE,
+      at(schema_file(&analysis), text, "Missing", 0)
+    )]
+  );
 }
 
-/// The finished model holds no occurrence of the types that values write: a program that writes one
-/// with a type argument holds as many occurrences as the same program without it. Refuses rows
-/// left past those the model's walk reaches.
+/// The finished model holds the occurrences of the types its values were written with, and of no
+/// other: a default kept as it was written keeps none, and one that is coerced keeps its own.
+/// Refuses rows left past those the model's walk reaches.
 #[test]
-fn the_model_holds_no_row_of_a_head() {
-  let occurrences = |default: &str| -> u32 {
-    let text = format!(
-      "scalar S<A>\nscalar Json\ninput I {{ j: Json = {default} }}\ntype Query {{ ok: Int }}\n"
-    );
+fn the_model_holds_the_heads_of_its_values() {
+  let occurrences = |params: &str, ty: &str, default: &str| -> u32 {
+    let text =
+      format!("scalar S<A>\ninput I{params} {{ j: {ty} = {default} }}\ntype Query {{ ok: Int }}\n");
     let analysis = analyze_text(&text, &Limits::new());
     test_support::counts(analysis.model()).type_exprs
   };
-  assert_eq!(occurrences("S<[i32]>(1)"), occurrences("1"));
+  assert_eq!(
+    occurrences("<T>", "T", "S<[i32]>(1)"),
+    occurrences("<T>", "T", "1")
+  );
+  assert_eq!(
+    occurrences("", "S<[i32]>", "S<[i32]>(1)"),
+    occurrences("", "S<[i32]>", "1") + 3
+  );
 }
 
 /// The path a value keeps outlives the occurrences of the types that values write, whose own paths
@@ -2899,7 +2908,7 @@ fn a_values_path_outlives_the_block() {
   let text = "enum E { A }\nscalar Json\ninput I { e: E = A  j: Json = Json(1) }\n\
               type Query { ok: Int }\n";
   let analysis = analyze_text(text, &Limits::new());
-  let reported = beside_the_form(&analysis);
+  let reported = found(&analysis);
   assert!(reported.is_empty(), "{reported:#?}");
   let model = analysis.model();
   let field = model
