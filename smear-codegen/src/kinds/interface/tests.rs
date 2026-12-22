@@ -312,6 +312,20 @@ fn a_getter_answers_from_each_storage() {
 }
 
 #[test]
+fn a_field_held_as_another_type_lends_no_trait_object() {
+  let text = "schema @repr(for: U, lang: \"rust\", type: \"crate::U\") { query: Query }\n\
+              type Query { ok: Int }\n\
+              interface Node { id: ID! }\n\
+              type U implements Node { id: ID! }\n\
+              interface I { x: Node! }\n\
+              type T implements I { x: U! }\n";
+  let output = run(text);
+  assert_eq!(codes(&output), ["smear::codegen::getter-left-out"]);
+  let (at, labelled, _) = report(&output, DiagnosticKind::GetterLeftOut);
+  assert_eq!((at, labelled), (text.find("x: Node!"), true));
+}
+
+#[test]
 fn an_interface_nothing_implements_has_an_empty_enum() {
   let output = run("interface Lonely { n: Int! }\ntype Q { l: Lonely }\n");
   let (_, app) = parsed(&output);
@@ -533,7 +547,7 @@ fn an_implementor_may_leave_an_interface_with_no_value_enum() {
   for (text, header, reason) in [
     (
       generic,
-      "impl<T>super::app::Nodeforsuper::app::Page<T>",
+      "impl<T:::vitrina::Nullness<super::Scope>>super::app::Nodeforsuper::app::Page<T>",
       "`Page`",
     ),
     (
