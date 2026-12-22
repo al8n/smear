@@ -11,7 +11,7 @@ use syn::ext::IdentExt;
 use tokora::diagnostic::Location;
 
 use crate::{
-  DiagnosticKind, GenCx, Generator, Plan, Position, RustType, TypeInfo,
+  DiagnosticKind, GenCx, Generator, Place, Plan, Position, RustType, TypeInfo,
   externs::unsteady_scalar,
   facts::{Facts, TypeKey},
   held::Spelling,
@@ -480,7 +480,7 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
       }
       complete_rust_type(cx, lower)
     }
-    Position::TypeParamDefault { param, .. } => {
+    Position::TypeParamDefault { def, param } => {
       let expr_id = param.default()?;
       let expr = model.type_expr(expr_id);
       if matches!(expr.kind(), TypeExprKind::Unresolved)
@@ -489,7 +489,8 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
         report_unresolved(cx, unresolved_location(model, expr_id));
         return None;
       }
-      let lower = map_ty(cx, expr.ty(), expr_id, false, false)?;
+      let plain = cx.tables().generics().is_plain(def.id(), param.index());
+      let lower = map_ty(cx, expr.ty(), expr_id, plain, false)?;
       complete_rust_type(cx, lower)
     }
     Position::UnionMember { member, .. } => {
@@ -559,12 +560,13 @@ fn map_ty_at(
     }
     TyKind::Param(param) => {
       // A type parameter keeps its own nullness: `T` is bare, never `Option<T>`, and `T!` is the
-      // projection `T::NonNull`. One with no name was refused, and reported.
+      // projection `T::NonNull`, but for a parameter that is the non-null type already. One with no
+      // name was refused, and reported.
       cx.tables().names().type_param(param.def(), param.index())?;
       let lower = Lower::Leaf(Leaf::Param {
         def: param.def(),
         index: param.index(),
-        non_null,
+        non_null: non_null && !cx.tables().generics().is_plain(param.def(), param.index()),
       });
       return if heap {
         map_heap(cx, lower, at)
@@ -792,7 +794,9 @@ fn written_args(model: &Model, expr_id: Option<TypeExprId>) -> &[TypeExprId] {
 }
 
 /// Maps all type arguments of `named`, keeping each argument's nullness as `NamedTy::args()`
-/// holds it (collection keys and members are already non-null there).
+/// holds it (collection keys and members are already non-null there), but for an argument whose
+/// parameter stands for its non-null form. `None` after a report at an argument that only the tree
+/// that holds the item could pass on.
 fn map_type_args(
   cx: &mut GenCx<'_, '_>,
   named: NamedTy<'_>,
@@ -805,7 +809,14 @@ fn map_type_args(
   for (index, &arg_ty_id) in named.args().iter().enumerate() {
     let arg_expr = written.get(index).copied();
     let arg_at = arg_expr.map_or(at, |id| model.type_expr(id).location());
-    let arg = map_ty_at(cx, arg_ty_id, arg_at, arg_expr, false, false)?;
+    let (def, index) = (named.def(), index as u32);
+    let generics = cx.tables().generics();
+    if cx.place(def) == Place::OtherCrate && generics.is_read_both_ways(def, index) {
+      report_read_both_ways(cx, model.def(def), index, arg_at);
+      return None;
+    }
+    let plain = generics.is_plain(def, index);
+    let arg = map_ty_at(cx, arg_ty_id, arg_at, arg_expr, plain, false)?;
     out.push(Rc::new(arg));
   }
   Some(out)
@@ -1061,6 +1072,32 @@ fn report_no_item(cx: &mut GenCx<'_, '_>, def: Def<'_>, at: Location) {
       .severity(kind.severity())
       .message(format!("`{}` has no Rust type here: {why}", def.name()))
       .help(help)
+      .build(),
+  );
+}
+
+/// Reports `smear::codegen::unsupported` at `at`, an argument for the parameter `index` of `def`,
+/// whose item is elsewhere and reads it both as it stands and as `T!`.
+fn report_read_both_ways(cx: &mut GenCx<'_, '_>, def: Def<'_>, index: u32, at: Location) {
+  let path = cx
+    .path_to(def.id())
+    .map(|path| compact(&path.to_token_stream().to_string()))
+    .unwrap_or_default();
+  let param = def.type_params().nth(index as usize);
+  let param = param.map_or("", |param| param.name());
+  let kind = DiagnosticKind::Unsupported;
+  cx.report(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(format!(
+        "`{}`, at `{path}`, reads `{param}` both as it stands and as `{param}!`: only the tree that \
+         holds it can say what `{param}!` is for this argument",
+        def.name()
+      ))
+      .help(format!(
+        "read `{param}` one way there, or map this position with `@repr(lang: \"rust\", type: \
+         \"…\")`"
+      ))
       .build(),
   );
 }

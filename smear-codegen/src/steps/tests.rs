@@ -7,9 +7,9 @@ use smear_compiler::graphqlx::{
 use tokora::diagnostic::Diagnose;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, Output,
+  Base, CodegenOptions, DiagnosticKind, Output, Plan,
   steps::counted,
-  test_support::{analyze, analyze_with_base, generate},
+  test_support::{analyze, analyze_with_base, generate, run_with, stating},
   types::size::MAX_TYPES,
 };
 
@@ -252,5 +252,46 @@ fn a_type_of_any_size_is_refused_in_few_steps() {
       assert_eq!(errors, [DiagnosticKind::Unsupported.code()], "{text}");
       assert!(steps < 16 * MAX_TYPES as usize, "{text}: {steps} steps");
     }
+  });
+}
+
+/// Asserts that `steps` counts at most 2.4 times as many steps for twice [`MANY`].
+fn at_most_twice(steps: impl Fn(usize) -> usize) {
+  let (small, large) = (steps(MANY), steps(2 * MANY));
+  assert!(small >= MANY, "{small} steps count nothing");
+  assert!(large * 10 <= small * 24, "{small} steps, and {large}");
+}
+
+#[test]
+fn a_chain_of_items_that_others_name_takes_steps_by_its_length() {
+  at_most_twice(|n| {
+    let analysis = one(&format!(
+      "{} type A{n}<T> {{ x: T! }}",
+      each(n, |i| format!("type A{i}<T> {{ x: A{}<T> }}", i + 1))
+    ));
+    let options = stating(&[("app", "::app_items")]);
+    let (output, steps) = counted(|| generate(&analysis, &options));
+    assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+    steps
+  });
+}
+
+#[test]
+fn a_plan_takes_steps_by_what_it_leaves_out() {
+  at_most_twice(|n| {
+    let analysis = one(&each(n, |i| {
+      format!("type T{i} {{ a: Int  b: Int  c: Int  d: Int }}")
+    }));
+    let model = analysis.model();
+    let mut plan = Plan::new(&analysis);
+    for def in model.defs() {
+      for member in model.def(def).fields().into_iter().skip(2) {
+        plan.leave_out(member);
+      }
+    }
+    let base = Base::new(stating(&[]));
+    let (output, steps) = counted(|| run_with(&base, plan, &analysis));
+    assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+    steps
   });
 }

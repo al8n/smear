@@ -6,9 +6,12 @@ use syn::{FnArg, GenericParam, ImplItem, ImplItemFn, Item, ItemEnum, ItemStruct,
 use tokora::diagnostic::Diagnose;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Role, RoleView, Shape,
+  Base, CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Plan, Role, RoleView, Shape,
   kinds::enumeration::ORDERED_DOC,
-  test_support::{analyze, analyze_with_base, begin, generate, generate_with},
+  test_support::{
+    analyze, analyze_all, analyze_with_base, begin, begin_run, generate, generate_with, run_with,
+    stating,
+  },
 };
 use vitrina_codegen::ViewSpec;
 
@@ -843,4 +846,337 @@ fn a_presence_written_as_a_bare_parameter_needs_a_nullable_argument() {
       "{schema}: {report:#?}"
     );
   }
+}
+
+/// How a definition reads a parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+  /// Only as `T!`.
+  Plain,
+  /// Only as it stands, or not at all.
+  AsItStands,
+  /// Both ways.
+  Both,
+}
+
+#[test]
+fn what_a_definition_reads() {
+  use Form::{AsItStands, Both, Plain};
+
+  let rows: &[(&str, &[(&str, u32, Form)])] = &[
+    ("input X<T> { a: T! }", &[("X", 0, Plain)]),
+    ("input X<T> { a: [T!] }", &[("X", 0, Plain)]),
+    ("input X<T> @oneOf { a: T  b: Int }", &[("X", 0, Plain)]),
+    ("input X<T> { a: Equal<T> }", &[("X", 0, Plain)]),
+    ("input X<T> { a: Slot<T!> }", &[("X", 0, Plain)]),
+    (
+      "input X<T> where T: MapKey { m: HashMap<T, Int>! }",
+      &[("X", 0, Plain)],
+    ),
+    (
+      "input X<T> @rust(presence: true) { eq: T  all: [T!] }",
+      &[("X", 0, Plain)],
+    ),
+    ("input X<T> { a: T }", &[("X", 0, AsItStands)]),
+    ("input X<T> { a: [T]! }", &[("X", 0, AsItStands)]),
+    ("input X<T> { a: Slot<T> }", &[("X", 0, AsItStands)]),
+    ("input X<T> { a: Equal<[T]> }", &[("X", 0, AsItStands)]),
+    (
+      "input X<T> { m: HashMap<String, T>! }",
+      &[("X", 0, AsItStands)],
+    ),
+    ("input X<T> { n: Int }", &[("X", 0, AsItStands)]),
+    ("input X<T> { a: T!  b: T }", &[("X", 0, Both)]),
+    ("input X<T> { a: Equal<T>  b: T }", &[("X", 0, Both)]),
+    ("input X<T> { a: Unread<T>  b: T! }", &[("X", 0, Both)]),
+    ("input X<T> { a: Pair<T> }", &[("X", 0, Both)]),
+    ("input X<T> { a: Pair<T!> }", &[("X", 0, Both)]),
+    (
+      "input X<T> { a: T!  n: Int @repr(lang: \"rust\", type: \"::std::vec::Vec<T::NonNull>\") }",
+      &[("X", 0, Both)],
+    ),
+    (
+      "input X<T> { a: T!  n: Int @repr(lang: \"rust\", type: \"::std::vec::Vec<T>\") }",
+      &[("X", 0, Both)],
+    ),
+    (
+      "input X<T> { a: [T!]! @rust(default: \"::std::vec::Vec::<T::NonNull>::new()\") }",
+      &[("X", 0, Both)],
+    ),
+    (
+      "input X<T> { n: Int @repr(lang: \"rust\", type: \"::std::vec::Vec<T>\") }",
+      &[("X", 0, AsItStands)],
+    ),
+    (
+      "input X<T> { b: Y<T>  v: T! }\ninput Y<T> { a: X<T> }",
+      &[("X", 0, Plain), ("Y", 0, Plain)],
+    ),
+    (
+      "input X<A, B = A> { a: A!  b: B! }",
+      &[("X", 0, Plain), ("X", 1, Plain)],
+    ),
+    (
+      "input X<A, B = A> { a: A!  b: B }",
+      &[("X", 0, Both), ("X", 1, AsItStands)],
+    ),
+  ];
+  for (definition, expected) in rows {
+    let analysis = analyze_all(&[(
+      "app",
+      &format!(
+        "use ^::codegen::rust\n\
+         input Equal<T> {{ eq: T!  any: [T!] }}\n\
+         input Slot<T> {{ value: T }}\n\
+         input Pair<T> {{ a: T!  b: T }}\n\
+         input Unread<T> {{ n: Int }}\n\
+         {definition}\n"
+      ),
+    )]);
+    let (tables, reported) = begin(&analysis, &stating(&[("app", "::app_items")]));
+    assert!(reported.is_empty(), "{definition}: {reported:#?}");
+    let generics = tables.generics();
+    for &(name, index, form) in *expected {
+      let def = def_id(analysis.model(), &format!("^::app::{name}"));
+      let found = match (
+        generics.is_plain(def, index),
+        generics.is_read_both_ways(def, index),
+      ) {
+        (true, false) => Plain,
+        (false, false) => AsItStands,
+        (false, true) => Both,
+        (true, true) => panic!("{definition}: `{name}` has two answers"),
+      };
+      assert_eq!(found, form, "{definition}: {name}, {index}");
+    }
+  }
+}
+
+/// The bounds and the default of the one type parameter of `item`, as they are printed.
+fn only_param(item: &ItemStruct) -> (String, String) {
+  let [GenericParam::Type(param)] = item.generics.params.iter().collect::<Vec<_>>()[..] else {
+    panic!("not one type parameter: {:#?}", item.generics);
+  };
+  (
+    param.bounds.to_token_stream().to_string().replace(' ', ""),
+    param
+      .default
+      .as_ref()
+      .map(|(_, ty)| compact_ty(ty))
+      .unwrap_or_default(),
+  )
+}
+
+#[test]
+fn a_tree_that_others_name_writes_plain_parameters() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "input Equal<T> { eq: T!  any: [T!] }\n\
+     input Pair<T> { a: T!  b: T }\n\
+     input Holds<P> { p: Pair<P!> }\n\
+     input Range<T = Int> { max: T! }\n\
+     input Use { e: Equal<String>! }\n",
+  )]);
+  let at = || {
+    let mut plan = Plan::new(&analysis);
+    plan.at(parse_quote!(crate::rows));
+    plan
+  };
+  let stated = stating(&[("app", "::app_items")]);
+  let nullness = "::vitrina::Nullness<super::Scope>";
+  let field = |name: &str, ty: &str| (String::from(name), String::from(ty));
+  for (options, plan, named) in [
+    (stated, Plan::new(&analysis), true),
+    (waive_query_root(), at(), true),
+    (waive_query_root(), Plan::new(&analysis), false),
+  ] {
+    let output = run_with(&Base::new(options), plan, &analysis);
+    let text = output
+      .file()
+      .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+    let file = syn::parse_file(text).expect("the file parses");
+    let items = app_items(&file);
+
+    let equal = find_struct(items, "Equal");
+    let range = find_struct(items, "Range");
+    let uses = struct_fields(find_struct(items, "Use"));
+    if named {
+      assert_eq!(only_param(equal), (String::new(), String::new()));
+      assert_eq!(
+        struct_fields(equal),
+        [
+          field("eq", "T"),
+          field("any", "::core::option::Option<::std::vec::Vec<T>>"),
+          field("__phantom", "::core::marker::PhantomData<fn()->(T,)>"),
+        ]
+      );
+      assert_eq!(only_param(range).1, "::core::primitive::i32");
+      assert_eq!(uses[0].1, "super::app::Equal<::packvec::Utf8Bytes>");
+      assert!(!text.contains("for ::packvec::Utf8Bytes"), "{text}");
+    } else {
+      assert_eq!(only_param(equal).0, nullness);
+      assert_eq!(struct_fields(equal)[0].1, "T::NonNull");
+      assert_eq!(
+        only_param(range).1,
+        "::core::option::Option<::core::primitive::i32>"
+      );
+      assert_eq!(
+        uses[0].1,
+        "super::app::Equal<::core::option::Option<::packvec::Utf8Bytes>>"
+      );
+      assert!(text.contains("for ::packvec::Utf8Bytes"), "{text}");
+    }
+
+    let pair = find_struct(items, "Pair");
+    assert_eq!(only_param(pair).0, nullness);
+    assert_eq!(struct_fields(pair)[0].1, "T::NonNull");
+    let holds = find_struct(items, "Holds");
+    assert_eq!(only_param(holds).0, nullness);
+    assert_eq!(
+      struct_fields(holds)[0].1,
+      "::core::option::Option<super::app::Pair<P::NonNull>>"
+    );
+  }
+}
+
+/// The items `ops` holds for the tests of its consumers.
+const OPS: &str = "input Equal<T> { eq: T!  any: [T!] }\n\
+                   input Slot<T> { value: T }\n\
+                   input Pair<T> { a: T!  b: T }\n\
+                   input Page<T> { items: [T!]!  first: Slot<T!> }\n";
+
+#[test]
+fn an_argument_takes_the_form_the_item_reads() {
+  let analysis = analyze_all(&[
+    (
+      "app",
+      "input Filter {\n\
+         a: ^::ops::Equal<String>!\n\
+         b: ^::ops::Equal<String!>!\n\
+         c: ^::ops::Slot<String>!\n\
+         d: ^::ops::Slot<String!>!\n\
+         e: ^::ops::Equal<[Int]>!\n\
+       }\n\
+       input Wrap<P> { eq: ^::ops::Equal<P>! }\n\
+       input Keep<P> { slot: ^::ops::Slot<P>! }\n",
+    ),
+    ("ops", OPS),
+  ]);
+  let options = stating(&[("ops", "::ops_items")]);
+  let model = analysis.model();
+  let (tables, reported) = begin(&analysis, &options);
+  assert!(reported.is_empty(), "{reported:#?}");
+  for (owner, name, expected) in [
+    ("Filter", "a", "::ops_items::Equal<::packvec::Utf8Bytes>"),
+    ("Filter", "b", "::ops_items::Equal<::packvec::Utf8Bytes>"),
+    (
+      "Filter",
+      "c",
+      "::ops_items::Slot<::core::option::Option<::packvec::Utf8Bytes>>",
+    ),
+    ("Filter", "d", "::ops_items::Slot<::packvec::Utf8Bytes>"),
+    (
+      "Filter",
+      "e",
+      "::ops_items::Equal<::std::vec::Vec<::core::option::Option<::core::primitive::i32>>>",
+    ),
+    ("Wrap", "eq", "::ops_items::Equal<P::NonNull>"),
+    ("Keep", "slot", "::ops_items::Slot<P>"),
+  ] {
+    let owner = model.def(def_id(model, &format!("^::app::{owner}")));
+    let field = owner
+      .input_fields()
+      .into_iter()
+      .find(|&id| model.member(id).name() == name)
+      .expect("a field");
+    let ty = tables.field_type(field).expect("a type");
+    assert_eq!(compact_ty(ty.ty()), expected, "{name}");
+  }
+  assert_eq!(
+    tables.generics().bounded(def_id(model, "^::app::Wrap")),
+    &[0]
+  );
+  assert!(
+    tables
+      .generics()
+      .bounded(def_id(model, "^::app::Keep"))
+      .is_empty()
+  );
+
+  let app = "input Filter { p: ^::ops::Pair<String> }\n";
+  let output = generate(&analyze_all(&[("app", app), ("ops", OPS)]), &options);
+  assert!(output.file().is_none());
+  let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+    panic!("not one report: {:#?}", output.diagnostics());
+  };
+  assert_eq!(report.code(), DiagnosticKind::Unsupported.code());
+  assert_eq!(
+    report.primary().span().map(|span| span.start()),
+    app.find("String")
+  );
+  assert!(
+    report
+      .to_string()
+      .contains("`Pair`, at `::ops_items::Pair`, reads `T` both"),
+    "{report}"
+  );
+}
+
+#[test]
+fn a_generic_extern_item_has_its_identity_impl() {
+  let analysis = analyze_all(&[
+    (
+      "app",
+      "type Page<T> { first: T! }\ntype Use { p: Page<^::ops::Equal<String>> }\n",
+    ),
+    ("ops", OPS),
+  ]);
+  let output = generate(&analysis, &stating(&[("ops", "::ops_items")]));
+  let text = output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+  let expected = "impl<A0> ::vitrina::Nullness<self::Scope> for ::ops_items::Equal<A0>";
+  assert!(text.contains(expected), "{text}");
+}
+
+#[test]
+fn both_runs_give_one_type() {
+  let types = [
+    "@Equal<Int>",
+    "@Equal<Int!>",
+    "@Equal<[Int]>",
+    "@Slot<Int>",
+    "@Slot<Int!>",
+    "@Slot<@Equal<Int>>",
+    "@Equal<@Slot<Int>>",
+    "@Page<String>",
+    "@Page<@Equal<[Int!]>!>",
+    "@Equal<@Page<@Slot<[String]>>>",
+  ];
+  let filter = |prefix: &str| {
+    let fields: Vec<String> = types
+      .iter()
+      .enumerate()
+      .map(|(index, ty)| format!("f{index}: {}", ty.replace('@', prefix)))
+      .collect();
+    format!("input Filter {{ {} }}\n", fields.join("  "))
+  };
+  let held = |analysis: &smear_compiler::graphqlx::Analysis, owner: &str, path: &str| {
+    let (tables, reported) = begin(analysis, &stating(&[("ops", "::ops_items")]));
+    assert!(reported.is_empty(), "{reported:#?}");
+    let model = analysis.model();
+    let owner = model.def(def_id(model, owner));
+    owner
+      .input_fields()
+      .into_iter()
+      .map(|id| compact_ty(tables.field_type(id).expect("a type").ty()).replace(path, "OPS::"))
+      .collect::<Vec<String>>()
+  };
+  let consumer = filter("^::ops::");
+  let consumer = analyze_all(&[("app", &consumer), ("ops", OPS)]);
+  let root = format!("{OPS}{}", filter(""));
+  let root = analyze_all(&[("ops", &root)]);
+  assert_eq!(
+    held(&consumer, "^::app::Filter", "::ops_items::"),
+    held(&root, "^::ops::Filter", "super::ops::")
+  );
 }

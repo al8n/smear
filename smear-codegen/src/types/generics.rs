@@ -8,20 +8,26 @@
 //!    uses to derive `PartialOrd`/`Ord` on enums passed through them;
 //! 4. **asking for a null**: parameters a `Presence` field stands around, which need a nullable
 //!    argument.
+//!
+//! And before them, for the definitions whose items others name, how each reads its parameters: only
+//! as `T!`, or both ways.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use proc_macro2::Span;
+use proc_macro2::{Span, TokenStream, TokenTree};
+use quote::ToTokens;
 use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Model, TyId, TyKind};
 use syn::{
-  GenericParam, Generics as SynGenerics, Ident, Path, Type, TypeParam, TypeParamBound, parse_quote,
+  GenericParam, Generics as SynGenerics, Ident, Path, Type, TypeParam, TypeParamBound,
+  ext::IdentExt, parse_quote,
 };
 
 use crate::{
   DiagnosticKind, GenCx,
   base::RustAttrs,
   facts::Facts,
-  outline::Outline,
+  fragment::LIMIT,
+  outline::{Outline, package_of},
   types::{Reader, Routes, Seen, position_repr, render::Render, size::Sizes},
   walk::{Disposition, Kind},
 };
@@ -36,6 +42,11 @@ pub(crate) struct Generics {
   btree_keyed: BTreeSet<(DefId, u32)>,
   /// The parameters that need a nullable argument, each with the field that asks for one.
   asks_null: BTreeMap<(DefId, u32), MemberId>,
+  /// The parameters that stand for their argument's non-null form: their definition reads them, and
+  /// never as they stand.
+  plain: BTreeSet<(DefId, u32)>,
+  /// Those that their definition reads both ways.
+  both: BTreeSet<(DefId, u32)>,
 }
 
 /// A generic definition whose positions a fixed point reads.
@@ -114,50 +125,59 @@ impl Generics {
       })
       .map(|id| (id, emitted_default_flags(model, model.def(id), sizes)))
       .collect();
-    // The node of `def`, by its disposition: `None` for one with no item.
-    let node = |def: DefId, disposition: Disposition, members, by: Reader| {
+    // The node of `def` as `by` reads it, by its disposition there: `None` for one with no item. Only
+    // the run reads what the plan leaves out, and an item elsewhere is read from its schema alone.
+    let node = |def: DefId, by: Reader| {
+      let (disposition, members) = match by {
+        Reader::Run => (outline.disposition(def), outline.members(def)),
+        Reader::Program | Reader::Shipped => (outline.in_program(def), outline.schema_members(def)),
+      };
       let elsewhere = matches!(disposition, Disposition::Extern(_));
       Some(Node {
         def,
         one_of: one_of(disposition)?,
-        members: if elsewhere {
-          outline.schema_members(def)
-        } else {
-          members
-        },
+        members,
         emitted: &emitted[&def],
         routes: routes.seen_by(if elsewhere { Reader::Shipped } else { by }),
       })
     };
-    let (written, elsewhere): (Vec<Node<'_>>, Vec<Node<'_>>) = emitted
+    let named: Vec<Node<'_>> = emitted
       .keys()
-      .filter_map(|&def| {
-        node(
-          def,
-          outline.disposition(def),
-          outline.members(def),
-          Reader::Run,
-        )
-      })
-      .partition(|node| matches!(outline.disposition(node.def), Disposition::Emit(_)));
-    let named: Vec<Node<'_>> = written.iter().chain(&elsewhere).copied().collect();
+      .filter_map(|&def| node(def, Reader::Run))
+      .collect();
+    let written: Vec<Node<'_>> = named
+      .iter()
+      .filter(|node| matches!(outline.disposition(node.def), Disposition::Emit(_)))
+      .copied()
+      .collect();
     let program: Vec<Node<'_>> = emitted
       .keys()
+      .filter_map(|&def| node(def, Reader::Program))
+      .collect();
+    // What others read of a stated package's items, they read from its schema alone, so its own run
+    // reads the same. Any other item's table is read from what this run writes.
+    let shared: Vec<Node<'_>> = emitted
+      .keys()
       .filter_map(|&def| {
-        node(
-          def,
-          outline.in_program(def),
-          outline.schema_members(def),
-          Reader::Program,
-        )
+        let package = package_of(model, model.def(def));
+        if outline.stated(package).is_some() {
+          node(def, Reader::Shipped)
+        } else if outline.hands_non_null(package) {
+          node(def, Reader::Run)
+        } else {
+          None
+        }
       })
       .collect();
+    let (plain, both) = forms(model, rust_attrs, &shared);
 
     Self {
-      bounded: bounded(model, rust_attrs, &written),
+      bounded: bounded(model, rust_attrs, &written, &plain),
       held_by_value: held_by_value(model, facts, &named),
       btree_keyed: btree_keyed(model, sizes, &program),
       asks_null: asks_null(model, rust_attrs, &named),
+      plain,
+      both,
     }
   }
 
@@ -171,6 +191,20 @@ impl Generics {
   #[inline]
   pub(crate) fn is_bounded(&self, def: DefId, index: u32) -> bool {
     self.bounded(def).binary_search(&index).is_ok()
+  }
+
+  /// Whether parameter `index` of `def` stands for its argument's non-null form, so that `T` is the
+  /// schema's `T!`.
+  #[inline]
+  pub(crate) fn is_plain(&self, def: DefId, index: u32) -> bool {
+    self.plain.contains(&(def, index))
+  }
+
+  /// Whether `def`, whose item others name, reads its parameter `index` both as it stands and as
+  /// `T!`.
+  #[inline]
+  pub(crate) fn is_read_both_ways(&self, def: DefId, index: u32) -> bool {
+    self.both.contains(&(def, index))
   }
 
   /// Whether parameter `index` of `def` is held by value without indirection (design §5.3).
@@ -199,11 +233,137 @@ impl Generics {
   }
 }
 
+/// One type parameter written somewhere in a definition's positions.
+struct Occurrence {
+  param: (DefId, u32),
+  /// The argument it is of its definition, when it is a whole argument, and not in a list. A
+  /// parameter's default stands where its argument does.
+  at: Option<(DefId, u32)>,
+  /// Whether it is read as `T!` whatever it is an argument of.
+  non_null: bool,
+}
+
+/// How the definitions of `nodes` read their parameters: those they read only as `T!`, and those
+/// they read both as `T!` and as they stand.
+///
+/// Two least fixed points, the second over the first: in one pass, two definitions that name each
+/// other would have two answers.
+fn forms(
+  model: &Model,
+  rust_attrs: &RustAttrs,
+  nodes: &[Node<'_>],
+) -> (BTreeSet<(DefId, u32)>, BTreeSet<(DefId, u32)>) {
+  let mut occurrences: Vec<Occurrence> = Vec::new();
+  // In a member's own Rust strings `T` is the argument as it stands, and `T::NonNull` its
+  // projection, which the parameter has only under its bound.
+  let mut stands: BTreeSet<(DefId, u32)> = BTreeSet::new();
+  for node in nodes {
+    let def = model.def(node.def);
+    for &member in node.members {
+      let repr = position_repr(model, model.member(member))
+        // A string past the limit is no type, and one that does not parse names nothing.
+        .filter(|(text, _)| text.len() <= LIMIT)
+        .and_then(|(text, _)| text.parse::<TokenStream>().ok());
+      let default = rust_attrs.default(member).map(ToTokens::to_token_stream);
+      for tokens in repr.into_iter().chain(default) {
+        stands.extend(named_params(def, tokens).map(|index| (node.def, index)));
+      }
+    }
+
+    // A `Presence` holds the null itself, and a value enum's variant holds none, so a bare `T` that
+    // is the whole type of either is read as `T!`.
+    let members = node
+      .member_types(model)
+      .map(|(member, ty)| (ty, None, node.one_of || rust_attrs.presence(member)));
+    let defaults = node
+      .default_types(model)
+      .map(|(index, ty)| (ty, Some((node.def, index)), false));
+    let mut stack: Vec<_> = members.chain(defaults).collect();
+    while let Some((ty, at, forced)) = stack.pop() {
+      #[cfg(test)]
+      crate::steps::tick();
+      let ty = model.ty(ty);
+      match ty.kind() {
+        TyKind::Param(param) if param.def() == node.def => occurrences.push(Occurrence {
+          param: (node.def, param.index()),
+          at,
+          non_null: forced || ty.non_null(),
+        }),
+        TyKind::List(element) => stack.push((element, None, false)),
+        // A route that replaces the definition takes its arguments as its item does.
+        TyKind::Named(named) => stack.extend(
+          named
+            .args()
+            .iter()
+            .enumerate()
+            .map(|(index, &arg)| (arg, Some((named.def(), index as u32)), false)),
+        ),
+        _ => {}
+      }
+    }
+  }
+
+  // Read as `T!`: written so, or passed on, bare, where it is read so.
+  let mut found: BTreeSet<(DefId, u32)> = BTreeSet::new();
+  let mut rev: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
+  for one in &occurrences {
+    if one.non_null {
+      found.insert(one.param);
+    } else if let Some(at) = one.at {
+      rev.entry(at).or_default().push(one.param);
+    }
+  }
+  let mut worklist: Vec<(DefId, u32)> = found.iter().copied().collect();
+  propagate_param_facts(&mut found, &mut worklist, &rev);
+
+  // Read as it stands: bare where nothing reads it as `T!`; or passed on, either way, where it is
+  // read as it stands too. There the item keeps its bound, which only a parameter that has it meets.
+  let mut rev: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
+  for one in &occurrences {
+    match one.at.filter(|at| found.contains(at)) {
+      Some(at) => rev.entry(at).or_default().push(one.param),
+      None if !one.non_null => {
+        stands.insert(one.param);
+      }
+      None => {}
+    }
+  }
+  let mut worklist: Vec<(DefId, u32)> = stands.iter().copied().collect();
+  propagate_param_facts(&mut stands, &mut worklist, &rev);
+
+  let both = found.intersection(&stands).copied().collect();
+  let plain = found.difference(&stands).copied().collect();
+  (plain, both)
+}
+
+/// The type parameters of `def` that `tokens` name: each whose name is an identifier of theirs, raw
+/// or not.
+fn named_params(def: Def<'_>, tokens: TokenStream) -> impl Iterator<Item = u32> {
+  let mut names: BTreeSet<String> = BTreeSet::new();
+  let mut stack = vec![tokens];
+  while let Some(tokens) = stack.pop() {
+    for tree in tokens {
+      match tree {
+        TokenTree::Group(group) => stack.push(group.stream()),
+        TokenTree::Ident(ident) => {
+          names.insert(ident.unraw().to_string());
+        }
+        TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+      }
+    }
+  }
+  def
+    .type_params()
+    .filter(move |param| names.contains(param.name()))
+    .map(|param| param.index())
+}
+
 /// 1. The bounded parameters, in O(V + E) via a reverse-dependency worklist (design §5.4).
 fn bounded(
   model: &Model,
   rust_attrs: &RustAttrs,
   written: &[Node<'_>],
+  plain: &BTreeSet<(DefId, u32)>,
 ) -> BTreeMap<DefId, Vec<u32>> {
   let is_written = mask(model, written);
   let mut facts: BTreeSet<(DefId, u32)> = BTreeSet::new();
@@ -215,12 +375,15 @@ fn bounded(
       .member_types(model)
       .map(|(member, ty)| (ty, node.one_of || rust_attrs.presence(member)));
     // Any `P!` or bounded occurrence in an emitted default also bounds `P`.
-    let defaults = node.default_types(model).map(|(_, ty)| (ty, false));
+    let defaults = node
+      .default_types(model)
+      .map(|(index, ty)| (ty, plain.contains(&(node.def, index))));
     for (ty, forced) in members.chain(defaults) {
       seed_bounded(
         model,
         node.routes,
         &is_written,
+        plain,
         node.def,
         ty,
         forced,
@@ -431,6 +594,9 @@ fn propagate_param_facts(
 /// Seeds direct Rule 1 `bounded` facts and records Rule 2 reverse-dependency edges in one pass
 /// (design §5.4). Replaced generic definitions (`routes.is_routed`) never pass their own schema
 /// bounds to callers; their mapped type arguments are still traversed.
+///
+/// A parameter in `plain` is the non-null type already, and is never bounded; an argument for one is
+/// read as `T!`.
 #[allow(
   clippy::too_many_arguments,
   reason = "single-pass worklist seeder passes the read-only model/tables alongside three outputs"
@@ -439,6 +605,7 @@ fn seed_bounded(
   model: &Model,
   routes: Seen<'_>,
   is_node: &[bool],
+  plain: &BTreeSet<(DefId, u32)>,
   owner: DefId,
   root_ty: TyId,
   force_non_null: bool,
@@ -453,11 +620,9 @@ fn seed_bounded(
     let ty = model.ty(ty_id);
     match ty.kind() {
       TyKind::Param(param) if param.def() == owner => {
-        if forced || ty.non_null() {
-          let fact = (owner, param.index());
-          if bounded.insert(fact) {
-            worklist.push(fact);
-          }
+        let fact = (owner, param.index());
+        if (forced || ty.non_null()) && !plain.contains(&fact) && bounded.insert(fact) {
+          worklist.push(fact);
         }
       }
       TyKind::List(elem) => stack.push((elem, false)),
@@ -465,8 +630,8 @@ fn seed_bounded(
         let target = named.def();
         if routes.is_routed(target) {
           if routes.is_generic_routed(target) {
-            for &arg_ty_id in named.args() {
-              stack.push((arg_ty_id, false));
+            for (idx, &arg_ty_id) in named.args().iter().enumerate() {
+              stack.push((arg_ty_id, plain.contains(&(target, idx as u32))));
             }
           }
           continue;
@@ -477,6 +642,7 @@ fn seed_bounded(
           if target_is_generic
             && let TyKind::Param(param) = model.ty(arg_ty_id).kind()
             && param.def() == owner
+            && !plain.contains(&(owner, param.index()))
           {
             rev
               .entry((target, idx as u32))
@@ -485,7 +651,7 @@ fn seed_bounded(
           }
           // Recurse into every argument (note: collection keys/members are already `non_null()`
           // in `NamedTy::args()`, so Rule 1 naturally fires on them here).
-          stack.push((arg_ty_id, false));
+          stack.push((arg_ty_id, plain.contains(&(target, idx as u32))));
         }
       }
       _ => {}

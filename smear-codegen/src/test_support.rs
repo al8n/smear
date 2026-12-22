@@ -6,12 +6,13 @@ use core::cell::RefCell;
 use quote::format_ident;
 use smear_compiler::graphqlx::{
   Analysis, Bound, Cx, Def, DefKind, Diagnostics, Layout, Limits, Options, Package, Packages,
-  SourceFile, SourceId, Tier, Visitor, analyze as analyze_packages, visit,
+  SourceFile, SourceId, Tier, Visitor, analyze as analyze_packages, schema, visit,
 };
 use syn::parse_quote;
+use tokora::diagnostic::Diagnose;
 
 use crate::{
-  Base, BaseForm, CodegenOptions, GenCx, Generator, Item, Items, Output, Plan, Run,
+  Base, BaseForm, CodegenOptions, ExternPackage, GenCx, Generator, Item, Items, Output, Plan, Run,
   base::{self, Lookups},
   build::Schema,
   driver::{Driver, Tables},
@@ -38,6 +39,42 @@ pub(crate) fn analyze_with_base(files: &[(&str, &str)], options: &CodegenOptions
   );
   let generator = Base::new(options.clone());
   Schema::new(&generator, &root, &[]).analyze(&Limits::new(), &Options::new())
+}
+
+/// `packages`, each a name and its one file, analyzed with the base: the first is the root, and
+/// each declares every one after it. Nothing is reported but a missing query root.
+pub(crate) fn analyze_all(packages: &[(&str, &str)]) -> Analysis {
+  let mut all: Vec<Package<&str>> = packages
+    .iter()
+    .enumerate()
+    .map(|(index, &(name, text))| {
+      Package::new(name, Layout::Flat, Tier::Std)
+        .with_files([SourceFile::new("schema.graphqlx", text)])
+        .with_dependencies(packages[index + 1..].iter().map(|(name, _)| *name))
+    })
+    .collect();
+  let root = all.remove(0);
+  let analysis = Schema::new(&Base::new(CodegenOptions::new()), &root, &all)
+    .analyze(&Limits::new(), &Options::new());
+  let unexpected: Vec<_> = analysis
+    .diagnostics()
+    .iter()
+    .filter(|report| report.code() != schema::MISSING_QUERY_ROOT_OPERATION_TYPE)
+    .collect();
+  assert!(unexpected.is_empty(), "{unexpected:#?}");
+  analysis
+}
+
+/// The options that waive the query root a library has not, and state each of `packages`, a name
+/// and a path.
+pub(crate) fn stating(packages: &[(&str, &str)]) -> CodegenOptions {
+  CodegenOptions::new()
+    .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+    .with_extern_packages(
+      packages
+        .iter()
+        .map(|&(name, path)| ExternPackage::new(name, syn::parse_str(path).expect("a path"))),
+    )
 }
 
 /// Runs `run` with `analysis`'s sources bound as a build binds them for `generator`, to the base

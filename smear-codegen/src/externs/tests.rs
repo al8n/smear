@@ -2,10 +2,7 @@ use core::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use quote::ToTokens;
-use smear_compiler::graphqlx::{
-  Analysis, Def, DefId, Layout, Limits, Member, MemberId, Model, Namespace, Options, Package,
-  SourceFile, Tier, schema,
-};
+use smear_compiler::graphqlx::{Def, DefId, Member, MemberId, Model, Namespace};
 use syn::{Path, Type, parse_quote};
 use tokora::diagnostic::{Diagnose, Location};
 use vitrina_codegen::{FieldModel, VariantModel};
@@ -13,48 +10,11 @@ use vitrina_codegen::{FieldModel, VariantModel};
 use super::ExternPackage;
 use crate::{
   Base, CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Output, Place, Plan,
-  build::Schema,
   driver::Tables,
-  test_support::{begin, generate, generate_with, run_with},
+  test_support::{analyze_all, begin, generate, generate_with, run_with, stating},
   tree,
   types::compact,
 };
-
-/// The options that waive the query root a library has not, and state each of `packages`, a name
-/// and a path.
-fn stating(packages: &[(&str, &str)]) -> CodegenOptions {
-  CodegenOptions::new()
-    .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
-    .with_extern_packages(
-      packages.iter().map(|&(name, path)| {
-        ExternPackage::new(name, syn::parse_str::<Path>(path).expect("a path"))
-      }),
-    )
-}
-
-/// `packages`, each a name and its one file, analyzed with the base: the first is the root, and
-/// each declares every one after it.
-fn analyzed(packages: &[(&str, &str)]) -> Analysis {
-  let mut all: Vec<Package<&str>> = packages
-    .iter()
-    .enumerate()
-    .map(|(index, &(name, text))| {
-      Package::new(name, Layout::Flat, Tier::Std)
-        .with_files([SourceFile::new("schema.graphqlx", text)])
-        .with_dependencies(packages[index + 1..].iter().map(|(name, _)| *name))
-    })
-    .collect();
-  let root = all.remove(0);
-  let analysis = Schema::new(&Base::new(CodegenOptions::new()), &root, &all)
-    .analyze(&Limits::new(), &Options::new());
-  let unexpected: Vec<_> = analysis
-    .diagnostics()
-    .iter()
-    .filter(|report| report.code() != schema::MISSING_QUERY_ROOT_OPERATION_TYPE)
-    .collect();
-  assert!(unexpected.is_empty(), "{unexpected:#?}");
-  analysis
-}
 
 fn def(model: &Model, canonical: &str) -> DefId {
   model
@@ -107,7 +67,7 @@ fn refused(output: &Output, kind: DiagnosticKind, message: &str) -> Location {
 
 #[test]
 fn who_may_say_where_a_packages_items_are() {
-  let analysis = analyzed(&[
+  let analysis = analyze_all(&[
     ("app", "input Filter { m: ^::ops::Mark }\n"),
     ("ops", "input Mark { n: Int }\n"),
   ]);
@@ -250,7 +210,7 @@ impl Generator for Recorder {
 
 #[test]
 fn no_hook_sees_a_definition_of_a_stated_package() {
-  let analysis = analyzed(&[
+  let analysis = analyze_all(&[
     ("app", "input Filter { m: ^::ops::Mark }\n"),
     (
       "ops",
@@ -279,7 +239,7 @@ fn no_hook_sees_a_definition_of_a_stated_package() {
 
 #[test]
 fn a_stated_package_claims_no_module() {
-  let analysis = analyzed(&[
+  let analysis = analyze_all(&[
     ("app", "input Filter { a: ^::ops::A  b: ^::Ops::B }\n"),
     ("ops", "input A { n: Int }\n"),
     ("Ops", "input B { n: Int }\n"),
@@ -299,7 +259,7 @@ fn a_shipped_item_names_only_items_that_are_held() {
     "input Cart { a: ^::money::Amount<Int>  b: ^::money::Amount<Int> }\n",
   );
   let money = ("money", "input Amount<T> { v: T! }\n");
-  let consumer = analyzed(&[("app", "input Filter { c: ^::shop::Cart }\n"), shop, money]);
+  let consumer = analyze_all(&[("app", "input Filter { c: ^::shop::Cart }\n"), shop, money]);
   let held = "`Cart` is held by another crate, at `::shop_items`, and names `Amount`";
   let at = refused(
     &generate(&consumer, &stating(&[("shop", "::shop_items")])),
@@ -313,7 +273,7 @@ fn a_shipped_item_names_only_items_that_are_held() {
     .expect("a type");
   assert_eq!(at, model.type_expr(written).location());
 
-  let root = analyzed(&[shop, money]);
+  let root = analyze_all(&[shop, money]);
   refused(
     &generate(&root, &stating(&[("shop", "::shop_items")])),
     DiagnosticKind::ModelError,
@@ -345,8 +305,8 @@ fn a_shipped_scalar_is_spelled_from_outside() {
   ] {
     let ops = scalar(ty);
     let ops = ops.as_str();
-    let consumer = analyzed(&[("app", filter), ("ops", ops)]);
-    let root = analyzed(&[("ops", ops)]);
+    let consumer = analyze_all(&[("app", filter), ("ops", ops)]);
+    let root = analyze_all(&[("ops", ops)]);
     for analysis in [consumer, root] {
       let at = refused(
         &generate(&analysis, &stating(&[("ops", path)])),
@@ -369,7 +329,7 @@ fn a_shipped_scalar_is_spelled_from_outside() {
   ] {
     let ops = scalar(ty);
     let ops = ops.as_str();
-    let analysis = analyzed(&[("app", filter), ("ops", ops)]);
+    let analysis = analyze_all(&[("app", filter), ("ops", ops)]);
     let stated: Vec<_> = statement.map(|path| ("ops", path)).into_iter().collect();
     silent(&generate(&analysis, &stating(&stated)));
   }
@@ -377,7 +337,7 @@ fn a_shipped_scalar_is_spelled_from_outside() {
   // The schema of this run maps it, so its own type stands nowhere in the file.
   let ops = scalar("crate::Stamp");
   let ops = ops.as_str();
-  let analysis = analyzed(&[
+  let analysis = analyze_all(&[
     (
       "app",
       "use ^::ops::Stamp\n\
@@ -411,7 +371,7 @@ impl Generator for NoLike {
 fn a_default_builds_no_struct_that_is_elsewhere() {
   let ops = ("ops", "mod text { input Like { pattern: String! } }\n");
   let app = "input Filter { like: ^::ops::text::Like = { pattern: \"a\" } }\n";
-  let analysis = analyzed(&[("app", app), ops]);
+  let analysis = analyze_all(&[("app", app), ops]);
   let options = stating(&[("ops", "::ops_items")]);
   let at = refused(
     &generate(&analysis, &options),
@@ -421,7 +381,7 @@ fn a_default_builds_no_struct_that_is_elsewhere() {
   assert_eq!(at.span().map(|span| span.start()), app.find("{ pattern"));
   silent(&generate_with(&NoLike(options.clone()), &analysis));
 
-  let analysis = analyzed(&[
+  let analysis = analyze_all(&[
     ("app", "input Filter { like: ^::ops::text::Like = null }\n"),
     ops,
   ]);
@@ -430,7 +390,7 @@ fn a_default_builds_no_struct_that_is_elsewhere() {
 
 #[test]
 fn a_deprecated_value_of_an_extern_enum_is_allowed() {
-  let analysis = analyzed(&[
+  let analysis = analyze_all(&[
     ("app", "input Filter { order: ^::ops::Order = ASC }\n"),
     ("ops", "enum Order { ASC @deprecated  DESC }\n"),
   ]);
@@ -442,7 +402,7 @@ fn a_deprecated_value_of_an_extern_enum_is_allowed() {
 
 #[test]
 fn an_enum_keyed_through_an_extern_item_is_ordered() {
-  let analysis = analyzed(&[
+  let analysis = analyze_all(&[
     (
       "app",
       "enum Color implements MapKey { RED }\ninput Filter { i: ^::ops::Index<Color!> }\n",
@@ -459,7 +419,7 @@ fn an_enum_keyed_through_an_extern_item_is_ordered() {
 
 #[test]
 fn a_list_in_an_extern_item_needs_no_box() {
-  let analysis = analyzed(&[
+  let analysis = analyze_all(&[
     ("app", "input Node { page: ^::ops::Page<Node> }\n"),
     ("ops", "input Page<T> { items: [T!]! }\n"),
   ]);
@@ -470,7 +430,7 @@ fn a_list_in_an_extern_item_needs_no_box() {
 
 #[test]
 fn a_member_past_the_ceiling_in_a_stated_root_is_refused_left_out_or_not() {
-  let analysis = analyzed(&[(
+  let analysis = analyze_all(&[(
     "app",
     "type F<T, A = T, B = T> { v: T }\n\
      type Filter { id: ID!  v: F<F<F<F<F<F<F<F<Int>>>>>>>> }\n",
@@ -485,4 +445,118 @@ fn a_member_past_the_ceiling_in_a_stated_root_is_refused_left_out_or_not() {
       "more than 1024 Rust types",
     );
   }
+}
+
+#[test]
+fn a_stated_package_is_named_and_not_written() {
+  let app = "input Filter {\n\
+               name: ^::ops::Equal<String>\n\
+               like: ^::ops::text::Like!\n\
+               slot: ^::ops::Slot<Int>!\n\
+               order: ^::ops::Order = DESC\n\
+               all: ^::ops::Each<Filter>\n\
+             }\n";
+  let ops = "use ^::codegen::rust\n\
+             enum Order { ASC  DESC @rust(name: \"Down\") }\n\
+             input Equal<T> { eq: T!  any: [T!] }\n\
+             input Slot<T> { value: T }\n\
+             input Each<F> { all: F! }\n\
+             mod text { input Like { pattern: String! } }\n";
+  let analysis = analyze_all(&[("app", app), ("ops", ops)]);
+  let model = analysis.model();
+  let options = stating(&[("ops", "::ops_items")]);
+  let (tables, reported) = begin(&analysis, &options);
+  assert!(reported.is_empty(), "{reported:#?}");
+  for (name, expected) in [
+    (
+      "name",
+      parse_quote!(::core::option::Option<::ops_items::Equal<::packvec::Utf8Bytes>>),
+    ),
+    ("like", parse_quote!(::ops_items::text::Like)),
+    (
+      "slot",
+      parse_quote!(::ops_items::Slot<::core::option::Option<::core::primitive::i32>>),
+    ),
+    (
+      "order",
+      parse_quote!(::core::option::Option<::ops_items::Order>),
+    ),
+    (
+      "all",
+      parse_quote!(
+        ::core::option::Option<::std::boxed::Box<::ops_items::Each<super::app::Filter>>>
+      ),
+    ),
+  ] {
+    assert_field(&tables, model, name, expected);
+  }
+  let output = generate(&analysis, &options);
+  let file = silent(&output);
+  assert!(!file.contains("mod ops"), "{file}");
+  assert!(file.contains("::ops_items::Order::Down"), "{file}");
+  assert!(file.contains("pub const fn new("), "{file}");
+
+  let options = stating(&[]);
+  let (tables, reported) = begin(&analysis, &options);
+  assert!(reported.is_empty(), "{reported:#?}");
+  assert_field(
+    &tables,
+    model,
+    "name",
+    parse_quote!(
+      ::core::option::Option<super::ops::Equal<::core::option::Option<::packvec::Utf8Bytes>>>
+    ),
+  );
+  assert!(silent(&generate(&analysis, &options)).contains("pub mod ops"));
+}
+
+#[test]
+fn a_route_of_ours_says_nothing_inside_a_stated_package() {
+  let analysis = analyze_all(&[
+    (
+      "app",
+      "use ^::ops::Wrapper\n\
+       schema @repr(for: Wrapper, lang: \"rust\", type: \"crate::W\") { query: Query }\n\
+       type Query { ok: Int }\n\
+       input Filter { u: ^::ops::Uses<String>! }\n",
+    ),
+    (
+      "ops",
+      "input Wrapper<T> { v: T! }\ninput Uses<T> { w: Wrapper<T> }\n",
+    ),
+  ]);
+  let (tables, reported) = begin(&analysis, &stating(&[("ops", "::ops_items")]));
+  assert!(reported.is_empty(), "{reported:#?}");
+  assert_field(
+    &tables,
+    analysis.model(),
+    "u",
+    parse_quote!(::ops_items::Uses<::packvec::Utf8Bytes>),
+  );
+}
+
+#[test]
+fn a_presence_in_a_stated_package_asks_for_a_nullable_argument() {
+  let ops = (
+    "ops",
+    "use ^::codegen::rust\ninput D<T> { x: T @rust(presence: true) }\n",
+  );
+  let options = stating(&[("ops", "::ops_items")]);
+  let analysis = analyze_all(&[("app", "input Filter { d: ^::ops::D<Int> }\n"), ops]);
+  let (tables, reported) = begin(&analysis, &options);
+  assert!(reported.is_empty(), "{reported:#?}");
+  assert_field(
+    &tables,
+    analysis.model(),
+    "d",
+    parse_quote!(::core::option::Option<::ops_items::D<::core::primitive::i32>>),
+  );
+
+  let app = "input Filter { d: ^::ops::D<Int!> }\n";
+  let at = refused(
+    &generate(&analyze_all(&[("app", app), ops]), &options),
+    DiagnosticKind::Unsupported,
+    "this argument is non-null",
+  );
+  assert_eq!(at.span().map(|span| span.start()), app.find("Int!"));
 }

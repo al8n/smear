@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use smear_compiler::graphqlx::{Analysis, DefId, MemberId, Model};
+use syn::Path;
 
-use crate::HeldType;
+use crate::{HeldType, externs::rooted};
 
 /// What a run decides before it starts: which definitions get no item, which members an item does
-/// not have, and what a position that names a definition holds.
+/// not have, what a position that names a definition holds, and whether others name the tree's items.
 ///
 /// Its ids are one analysis's: that of the analysis the plan is made from, and the run is made over
 /// that very analysis. A clone of it is another analysis here.
@@ -38,6 +39,8 @@ use crate::HeldType;
 #[derive(Clone, Debug)]
 pub struct Plan<'a> {
   model: &'a Model,
+  /// Where the tree is, printed, when others name its items.
+  root: Option<String>,
   skipped: BTreeSet<DefId>,
   left_out: BTreeSet<MemberId>,
   held: BTreeMap<DefId, HeldType>,
@@ -48,10 +51,25 @@ impl<'a> Plan<'a> {
   pub fn new(analysis: &'a Analysis) -> Self {
     Self {
       model: analysis.model(),
+      root: None,
       skipped: BTreeSet::new(),
       left_out: BTreeSet::new(),
       held: BTreeMap::new(),
     }
+  }
+
+  /// This tree's root module is at `root`, so other trees may name its items. The tree itself names
+  /// them by relative paths all the same.
+  ///
+  /// Each of its generic items then takes the form that [`ExternPackage`](crate::ExternPackage)
+  /// states for one that others name.
+  ///
+  /// # Panics
+  ///
+  /// As [`ExternPackage::new`](crate::ExternPackage::new) says.
+  pub fn at(&mut self, root: Path) -> &mut Self {
+    self.root = Some(rooted(&root, "the path of a tree's root module"));
+    self
   }
 
   /// `def` gets no item, and no hook is called for it. A position of the tree that names it is
@@ -80,6 +98,11 @@ impl<'a> Plan<'a> {
   /// two addresses, and the plan keeps its own alive.
   pub(crate) fn is_of(&self, model: &Model) -> bool {
     core::ptr::eq(self.model, model)
+  }
+
+  /// Whether other trees may name this tree's items.
+  pub(crate) const fn is_named(&self) -> bool {
+    self.root.is_some()
   }
 
   /// The definitions that get no item.

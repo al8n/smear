@@ -237,6 +237,9 @@ impl<'w, 'a> GenCx<'w, 'a> {
 
   /// The indices of `def`'s type parameters that carry `vitrina::Nullness<Scope>`, in parameter
   /// order (design §5.4). Empty when `def` is not generic or bounds no parameter.
+  ///
+  /// A hook that writes a type of its own for a member writes the schema's `T!` as `T::NonNull` when
+  /// `T` is listed here, and as `T` when it is not.
   #[inline]
   pub fn bounded(&self, def: DefId) -> &[u32] {
     self.tables.generics().bounded(def)
