@@ -762,7 +762,8 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
     added
   }
 
-  /// The context of a hook of the plugin `name` whose items go in `module`, `None` for the tree's root.
+  /// The context of a hook of the plugin `name` whose items go in `module`, `None` for the tree's
+  /// root.
   fn plugin_cx<'w, 'a>(
     &'w self,
     cx: &'w mut Cx<'a>,
