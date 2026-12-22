@@ -8,7 +8,6 @@ const FIRST_SECOND: i64 = -2_208_988_800;
 const LAST_SECOND: i64 = 253_402_300_799;
 
 /// Whether [`imf_fixdate`] can format `unix`, without formatting it.
-#[allow(dead_code, reason = "used by the connection clock")]
 pub(crate) fn has_imf_fixdate(unix: i64) -> bool {
   (FIRST_SECOND..=LAST_SECOND).contains(&unix)
 }
@@ -17,7 +16,6 @@ pub(crate) fn has_imf_fixdate(unix: i64) -> bool {
 ///
 /// Returns `None` when `unix` falls outside the years 1900–9999 representable by `IMF-fixdate`;
 /// callers omit the `Date` field and report `Event::ClockUnreasonable`.
-#[allow(dead_code, reason = "nothing encodes a response date yet")]
 pub(crate) fn imf_fixdate(unix: i64) -> Option<[u8; IMF_FIXDATE_LEN]> {
   let date = HttpDate::from_unix_seconds(unix).ok()?;
   let mut out = [0u8; IMF_FIXDATE_LEN];

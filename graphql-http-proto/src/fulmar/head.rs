@@ -17,10 +17,6 @@ pub struct RequestHead {
 
 impl RequestHead {
   /// Copies `view`'s head block.
-  #[allow(
-    dead_code,
-    reason = "called when an exchange keeps its head, which a later task adds"
-  )]
   pub(crate) fn keep(view: &HeadView<'_>) -> Self {
     Self {
       inner: OwnedHead::from(*view),
