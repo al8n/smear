@@ -10,7 +10,7 @@ use proc_macro2::Span;
 use smear_compiler::graphqlx::{
   Collection, Def, DefId, MemberId, Model, ObjectEntry, SourceMap, TyKind, ValueId, ValueKind,
 };
-use syn::{Ident, Type, parse_quote};
+use syn::{Ident, parse_quote};
 use vitrina_codegen::{CtorModel, Family};
 
 use crate::{
@@ -18,7 +18,6 @@ use crate::{
   base::RustAttrs,
   facts::Facts,
   kinds::families::Claims,
-  names::Names,
   rust_type::{Leaf, Lower, MapKind, SetKind},
   values::{is_null_value, opaque_recipe, routed_literal_text, substitute_lower},
   walk::{Disposition, Kind},
@@ -64,7 +63,6 @@ pub(crate) fn is_new_param(model: &Model, rust_attrs: &RustAttrs, member_id: Mem
 struct ConstEnv<'a> {
   model: &'a Model,
   sources: &'a SourceMap,
-  names: &'a Names,
   rust_attrs: &'a RustAttrs,
   facts: &'a Facts,
   field_types: &'a BTreeMap<MemberId, RustType>,
@@ -96,15 +94,10 @@ impl Ctors {
 
   /// Computes `new`'s `const`ness, cached `new` parameter lists, and eager constructor call SCCs
   /// across all emitted non-`@oneOf` structs without recursion (plan §1 row 21; Review Focus 3).
-  #[allow(
-    clippy::too_many_arguments,
-    reason = "Stage 10.5 reads the immutable tables assembled before hooks run"
-  )]
   pub(crate) fn build(
     model: &Model,
     sources: &SourceMap,
     dispositions: &[Disposition],
-    names: &Names,
     rust_attrs: &RustAttrs,
     facts: &Facts,
     field_types: &BTreeMap<MemberId, RustType>,
@@ -140,7 +133,6 @@ impl Ctors {
     let env = ConstEnv {
       model,
       sources,
-      names,
       rust_attrs,
       facts,
       field_types,
@@ -471,7 +463,7 @@ fn analyze_field_default(
       ScanTask::Value(val_id, recipe) => {
         let value = env.model.value(val_id);
         match recipe.as_ref() {
-          Lower::Option(_, inner) => {
+          Lower::Option(inner) => {
             if !is_null_value(value.kind()) {
               work.push(ScanTask::Value(val_id, Rc::clone(inner)));
             }
@@ -480,7 +472,7 @@ fn analyze_field_default(
             const_ok = false;
             work.push(ScanTask::Value(val_id, Rc::clone(inner)));
           }
-          Lower::Vec(_, elem) => match value.kind() {
+          Lower::Vec(elem) => match value.kind() {
             ValueKind::List([]) => {}
             ValueKind::List(items) => {
               const_ok = false;
@@ -596,7 +588,7 @@ fn analyze_field_default(
                 }
               }
             }
-            Leaf::Generated { def, args, arg_tys } => match value.kind() {
+            Leaf::Generated { def, args } => match value.kind() {
               ValueKind::Enum(_) => {}
               ValueKind::Object(entries) => {
                 let target = env.model.def(*def);
@@ -605,9 +597,7 @@ fn analyze_field_default(
                     && let Some(field_rt) = env.field_types.get(&entry.field())
                   {
                     let sub = match field_rt.lower_rc() {
-                      Some(base_recipe) => {
-                        substitute_lower(env.names, &base_recipe, *def, args, arg_tys)
-                      }
+                      Some(base_recipe) => substitute_lower(&base_recipe, *def, args),
                       None => opaque_recipe(field_rt),
                     };
                     work.push(ScanTask::Value(entry.value(), sub));
@@ -619,7 +609,6 @@ fn analyze_field_default(
                     env,
                     *def,
                     args,
-                    arg_tys,
                     entries,
                     called_news,
                     &mut work,
@@ -638,15 +627,10 @@ fn analyze_field_default(
   const_ok
 }
 
-#[allow(
-  clippy::too_many_arguments,
-  reason = "passes analysis environment, instantiated generic arguments, object entries, and outputs"
-)]
 fn enqueue_object(
   env: &ConstEnv<'_>,
   def_id: DefId,
   args: &[Rc<Lower>],
-  arg_tys: &[Type],
   entries: &[ObjectEntry],
   called_news: &mut Vec<DefId>,
   work: &mut Vec<ScanTask>,
@@ -669,13 +653,13 @@ fn enqueue_object(
         continue;
       };
       let recipe = match field_rt.lower_rc() {
-        Some(base_recipe) => substitute_lower(env.names, &base_recipe, def_id, args, arg_tys),
+        Some(base_recipe) => substitute_lower(&base_recipe, def_id, args),
         None => opaque_recipe(field_rt),
       };
       let Some(entry) = by_field.get(&field_id) else {
         // Omitted bare parameters lower through the instantiated recipe: only an unboxed `Option`
         // (`Option::None`) is `const`; any outer `Box` (`@heap`) allocates and is non-`const`.
-        if !(is_bare_param(env.model, field_id) && matches!(recipe.as_ref(), Lower::Option(_, _))) {
+        if !(is_bare_param(env.model, field_id) && matches!(recipe.as_ref(), Lower::Option(_))) {
           *const_ok = false;
         }
         continue;
@@ -711,11 +695,11 @@ fn enqueue_object(
         *const_ok = false;
       }
       let recipe = match field_rt.lower_rc() {
-        Some(base_recipe) => substitute_lower(env.names, &base_recipe, def_id, args, arg_tys),
+        Some(base_recipe) => substitute_lower(&base_recipe, def_id, args),
         None => opaque_recipe(field_rt),
       };
       let unwrapped = match recipe.as_ref() {
-        Lower::Option(_, inner) => Rc::clone(inner),
+        Lower::Option(inner) => Rc::clone(inner),
         _ => Rc::clone(&recipe),
       };
       work.push(ScanTask::Value(entry.value(), unwrapped));

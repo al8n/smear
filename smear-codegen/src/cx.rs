@@ -12,7 +12,7 @@ use vitrina_codegen::{FieldModel, VariantModel};
 
 use crate::{
   CodegenOptions, DiagnosticKind, Generator, Items, Position, RustType, TypeInfo, driver::Tables,
-  tree,
+  tree, types::render::Render,
 };
 
 /// Set of already-reported unresolved `(source_id, span)` keys shared across stages and hooks.
@@ -83,6 +83,17 @@ impl<'w, 'a> GenCx<'w, 'a> {
   #[inline]
   pub(crate) const fn tables(&self) -> &'w Tables {
     self.tables
+  }
+
+  /// The speller of a type as the module being emitted names it.
+  pub(crate) fn render(&self) -> Render<'w> {
+    Render {
+      model: self.cx.model(),
+      tree: self.tables.tree(),
+      names: self.tables.names(),
+      from: self.module,
+      qualified: None,
+    }
   }
 
   /// Records that `what`, which the item being emitted needs at `at`, is missing: when nothing

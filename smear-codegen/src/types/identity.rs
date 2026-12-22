@@ -13,7 +13,7 @@ use crate::{
   names::{Names, is_camel_case},
   rust_type::{Leaf, Lower},
   tree::Tree,
-  types::generics::Generics,
+  types::{generics::Generics, render::Render},
   walk::{Disposition, Kind},
 };
 
@@ -55,6 +55,13 @@ impl Identity {
     options: &CodegenOptions,
   ) -> Self {
     let mut collector = Collector {
+      render: Render {
+        model,
+        tree,
+        names,
+        from: None,
+        qualified: None,
+      },
       generics,
       generated: BTreeSet::new(),
       paths: BTreeMap::new(),
@@ -80,7 +87,7 @@ impl Identity {
         }
         if let Some(rt) = param_defaults.get(&(def_id, param.index())) {
           let inner_lower = rt.lower().map(|l| match l {
-            Lower::Option(_, inner) => inner.as_ref(),
+            Lower::Option(inner) => inner.as_ref(),
             other => other,
           });
           let terminal = match inner_lower {
@@ -152,6 +159,8 @@ impl Identity {
 }
 
 struct Collector<'a> {
+  /// The speller at the tree's root, where the impls stand.
+  render: Render<'a>,
   generics: &'a Generics,
   /// The generated items reached.
   generated: BTreeSet<DefId>,
@@ -173,7 +182,7 @@ impl Collector<'_> {
 
   fn walk_lower(&mut self, lower: &Lower) {
     match lower {
-      Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => {
+      Lower::Option(inner) | Lower::Box(inner) | Lower::Vec(inner) => {
         self.walk_lower(inner);
       }
       Lower::Leaf(leaf) => match leaf {
@@ -184,10 +193,10 @@ impl Collector<'_> {
         Leaf::Set { member, .. } => {
           self.walk_lower(member);
         }
-        Leaf::Generated { def, args, arg_tys } => {
-          for (idx, (arg_lower, arg_ty)) in args.iter().zip(arg_tys.iter()).enumerate() {
+        Leaf::Generated { def, args } => {
+          for (idx, arg_lower) in args.iter().enumerate() {
             if self.generics.is_bounded(*def, idx as u32) {
-              self.record_reached(arg_lower, arg_ty);
+              self.record_reached(arg_lower);
             }
             self.walk_lower(arg_lower);
           }
@@ -205,7 +214,7 @@ impl Collector<'_> {
   /// Records a mapped `RustType` (base or opaque override) reaching a bounded parameter.
   fn record_reached_rust_type(&mut self, rt: &RustType) {
     if let Some(lower) = rt.lower() {
-      self.record_reached(lower, rt.ty());
+      self.record_reached(lower);
       return;
     }
     let target = match rt.shape() {
@@ -227,14 +236,14 @@ impl Collector<'_> {
   }
 
   /// Records a type reaching a bounded parameter (unwrapping outer `Option` and skipping `P`/`P!`).
-  fn record_reached(&mut self, lower: &Lower, ty: &Type) {
+  fn record_reached(&mut self, lower: &Lower) {
     // Unwrap outer `Option<T>`: vitrina's blanket `Option<T>` impl delegates to `T`.
-    let (inner_lower, inner_ty) = match lower {
-      Lower::Option(inner_ty, inner) => (inner.as_ref(), inner_ty.as_ref()),
-      other => (other, ty),
+    let inner = match lower {
+      Lower::Option(inner) => inner.as_ref(),
+      other => other,
     };
 
-    match inner_lower {
+    match inner {
       // `P` and `P!` reach no key: `P` is bounded instead.
       Lower::Leaf(Leaf::Param { .. }) => {}
       Lower::Leaf(Leaf::Generated { def, .. }) => {
@@ -244,13 +253,15 @@ impl Collector<'_> {
       }
       Lower::Vec(..)
       | Lower::Leaf(Leaf::Map { .. } | Leaf::Set { .. } | Leaf::ExternGeneric { .. }) => {
-        if let Some((path, args)) = applied_path(inner_ty) {
-          self.record_path(path, args);
+        if let Some((path, args)) = self.render.applied(inner) {
+          self.record_path(path, args.len());
         }
       }
       _ => {
-        if !facts::is_option_type(inner_ty) {
-          self.record_concrete(inner_ty);
+        if let Some(ty) = self.render.ty(inner)
+          && !facts::is_option_type(&ty)
+        {
+          self.record_concrete(&ty);
         }
       }
     }

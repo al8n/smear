@@ -2,15 +2,11 @@
 
 use std::{collections::BTreeMap, rc::Rc};
 
-use proc_macro2::Span;
 use smear_compiler::graphqlx::{
   ApplicationId, Cx, Def, DefId, DefKind, Diagnostic, Member, Model, NamedTy, Namespace, Origin,
   Primitive, Resolution, TyId, TyKind, TypeExprId, TypeExprKind, ValueKind,
 };
-use syn::{
-  AngleBracketedGenericArguments, GenericArgument, Ident, Path, PathArguments, Type, ext::IdentExt,
-  parse_quote,
-};
+use syn::ext::IdentExt;
 use tokora::diagnostic::Location;
 
 use crate::{
@@ -24,6 +20,7 @@ use crate::{
 pub(crate) mod generics;
 pub(crate) mod identity;
 pub(crate) mod recursion;
+pub(crate) mod render;
 pub(crate) mod route;
 pub(crate) mod views;
 pub(crate) mod wrap;
@@ -285,34 +282,18 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
         if !check_tier(cx, &route, arg_at) {
           return None;
         }
-        // A string read with no arity is a whole type.
-        let Target::Type(parsed) = route.target() else {
-          return None;
-        };
-        let (mut inner_ty, mut inner_lower) =
-          (parsed.clone(), Lower::Leaf(Leaf::Routed(Rc::clone(&route))));
+        let mut lower = Lower::Leaf(Leaf::Routed(route));
         if heap {
-          let Some(box_path) = cx.tables().tree().heap(Heap::Box) else {
-            report_unsupported(
-              cx,
-              expr.location(),
-              "this tree's tier has no `Box` path for `@heap`",
-            );
-            return None;
-          };
-          (inner_ty, inner_lower) = wrap::wrap_box(&box_path, inner_ty, inner_lower);
+          lower = map_heap(cx, lower, expr.location())?;
         }
-        let non_null = force_non_null || model.ty(ty_id).non_null();
-        let (final_ty, final_lower) = if non_null {
-          (inner_ty, inner_lower)
-        } else {
-          wrap::wrap_option(inner_ty, inner_lower)
-        };
-        return Some(complete_rust_type(cx, final_ty, final_lower));
+        if !(force_non_null || model.ty(ty_id).non_null()) {
+          lower = wrap::wrap_option(lower);
+        }
+        return complete_rust_type(cx, lower);
       }
 
-      let (ty, lower) = map_ty(cx, ty_id, expr_id, force_non_null, heap)?;
-      Some(complete_rust_type(cx, ty, lower))
+      let lower = map_ty(cx, ty_id, expr_id, force_non_null, heap)?;
+      complete_rust_type(cx, lower)
     }
     Position::TypeParamDefault { param, .. } => {
       let expr_id = param.default()?;
@@ -323,8 +304,8 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
         report_unresolved(cx, unresolved_location(model, expr_id));
         return None;
       }
-      let (ty, lower) = map_ty(cx, expr.ty(), expr_id, false, false)?;
-      Some(complete_rust_type(cx, ty, lower))
+      let lower = map_ty(cx, expr.ty(), expr_id, false, false)?;
+      complete_rust_type(cx, lower)
     }
     Position::UnionMember { member, .. } => {
       let expr_id = member.id();
@@ -334,8 +315,8 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
         report_unresolved(cx, unresolved_location(model, expr_id));
         return None;
       }
-      let (ty, lower) = map_ty(cx, member.ty(), expr_id, true, false)?;
-      Some(complete_rust_type(cx, ty, lower))
+      let lower = map_ty(cx, member.ty(), expr_id, true, false)?;
+      complete_rust_type(cx, lower)
     }
     Position::Aliased(def) => {
       report_unsupported(
@@ -356,14 +337,14 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
   }
 }
 
-/// Maps `ty_id` (whose written occurrence is `expr_id`) to a `syn::Type` and its [`Lower`].
+/// Maps `ty_id` (whose written occurrence is `expr_id`) to its recipe.
 fn map_ty(
   cx: &mut GenCx<'_, '_>,
   ty_id: TyId,
   expr_id: TypeExprId,
   force_non_null: bool,
   heap: bool,
-) -> Option<(Type, Lower)> {
+) -> Option<Lower> {
   let model = cx.model();
   let at = model.type_expr(expr_id).location();
   map_ty_at(cx, ty_id, at, Some(expr_id), force_non_null, heap)
@@ -378,61 +359,45 @@ fn map_ty_at(
   expr_id: Option<TypeExprId>,
   force_non_null: bool,
   heap: bool,
-) -> Option<(Type, Lower)> {
+) -> Option<Lower> {
   let model = cx.model();
   let ty = model.ty(ty_id);
   let non_null = force_non_null || ty.non_null();
 
-  let (mut inner_ty, mut inner_lower) = match ty.kind() {
+  let mut lower = match ty.kind() {
     TyKind::Unresolved => {
       let spot = expr_id.map_or(at, |id| unresolved_location(model, id));
       report_unresolved(cx, spot);
       return None;
     }
     TyKind::Param(param) => {
-      // Design §5.4: a type parameter keeps its own nullness: `T` is bare (never `Option<T>`),
-      // and `T!` is the unqualified projection `T::NonNull`.
-      let param_ident = cx
-        .tables()
-        .names()
-        .type_param(param.def(), param.index())
-        .cloned()?;
-      let mut param_ty: Type = if non_null {
-        parse_quote!(#param_ident::NonNull)
-      } else {
-        parse_quote!(#param_ident)
-      };
-      let mut param_lower = Lower::Leaf(Leaf::Param {
+      // A type parameter keeps its own nullness: `T` is bare, never `Option<T>`, and `T!` is the
+      // projection `T::NonNull`. One with no name was refused, and reported.
+      cx.tables().names().type_param(param.def(), param.index())?;
+      let lower = Lower::Leaf(Leaf::Param {
         def: param.def(),
         index: param.index(),
         non_null,
       });
-      if heap {
-        let Some(box_path) = cx.tables().tree().heap(Heap::Box) else {
-          report_unsupported(cx, at, "this tree's tier has no `Box` path for `@heap`");
-          return None;
-        };
-        (param_ty, param_lower) = wrap::wrap_box(&box_path, param_ty, param_lower);
-      }
-      return Some((param_ty, param_lower));
+      return if heap {
+        map_heap(cx, lower, at)
+      } else {
+        Some(lower)
+      };
     }
     TyKind::List(elem_id) => {
-      let Some(vec_path) = cx.tables().tree().heap(Heap::Vec) else {
+      if cx.tables().tree().heap(Heap::Vec).is_none() {
         report_unsupported(cx, at, "this tree's tier has no `Vec` path for a list type");
         return None;
-      };
+      }
       let elem_expr = expr_id.and_then(|id| match model.type_expr(id).kind() {
         TypeExprKind::List(inner) => Some(inner),
         _ => None,
       });
       let elem_at = elem_expr.map_or(at, |id| model.type_expr(id).location());
-      let (elem_ty, elem_lower) = map_ty_at(cx, elem_id, elem_at, elem_expr, false, false)?;
-      wrap::wrap_vec(&vec_path, elem_ty, elem_lower)
+      wrap::wrap_vec(map_ty_at(cx, elem_id, elem_at, elem_expr, false, false)?)
     }
-    TyKind::Named(named) => {
-      let (leaf_ty, leaf) = map_named(cx, named, at, expr_id)?;
-      (leaf_ty, Lower::Leaf(leaf))
-    }
+    TyKind::Named(named) => Lower::Leaf(map_named(cx, named, at, expr_id)?),
     _ => {
       report_unsupported(
         cx,
@@ -444,18 +409,21 @@ fn map_ty_at(
   };
 
   if heap {
-    let Some(box_path) = cx.tables().tree().heap(Heap::Box) else {
-      report_unsupported(cx, at, "this tree's tier has no `Box` path for `@heap`");
-      return None;
-    };
-    (inner_ty, inner_lower) = wrap::wrap_box(&box_path, inner_ty, inner_lower);
+    lower = map_heap(cx, lower, at)?;
   }
+  if !non_null {
+    lower = wrap::wrap_option(lower);
+  }
+  Some(lower)
+}
 
-  if non_null {
-    Some((inner_ty, inner_lower))
-  } else {
-    Some(wrap::wrap_option(inner_ty, inner_lower))
+/// `lower` in the `Box` of `@heap`, or `None` after a report at `at` when the tree's tier has none.
+fn map_heap(cx: &mut GenCx<'_, '_>, lower: Lower, at: Location) -> Option<Lower> {
+  if cx.tables().tree().heap(Heap::Box).is_none() {
+    report_unsupported(cx, at, "this tree's tier has no `Box` path for `@heap`");
+    return None;
   }
+  Some(wrap::wrap_box(lower))
 }
 
 /// Maps a named type (`NamedTy`) by design §5.1's four-step precedence:
@@ -468,7 +436,7 @@ fn map_named(
   named: NamedTy<'_>,
   at: Location,
   expr_id: Option<TypeExprId>,
-) -> Option<(Type, Leaf)> {
+) -> Option<Leaf> {
   let model = cx.model();
   let def_id = named.def();
   let def = model.def(def_id);
@@ -485,13 +453,13 @@ fn map_named(
   }
   let builtins = model.builtins();
   if def_id == builtins.string() {
-    return Some((parse_quote!(::packvec::Utf8Bytes), Leaf::String));
+    return Some(Leaf::String);
   }
   if def_id == builtins.id() {
-    return Some((parse_quote!(::packvec::Utf8Bytes), Leaf::Id));
+    return Some(Leaf::Id);
   }
   if def_id == builtins.bytes() {
-    return Some((parse_quote!(::packvec::Bytes), Leaf::Bytes));
+    return Some(Leaf::Bytes);
   }
   if def_id == builtins.non_zero() {
     return map_non_zero(cx, named, at, expr_id);
@@ -537,33 +505,14 @@ fn map_named(
       None
     }
     DefKind::Object | DefKind::InputObject | DefKind::Enum => {
-      let Some(path) = cx.path_to(def_id) else {
+      if cx.path_to(def_id).is_none() {
         report_no_item(cx, def, at);
         return None;
-      };
-      if named.args().is_empty() {
-        Some((
-          parse_quote!(#path),
-          Leaf::Generated {
-            def: def_id,
-            args: Vec::new(),
-            arg_tys: Vec::new(),
-          },
-        ))
-      } else {
-        let mapped = map_type_args(cx, named, at, expr_id)?;
-        let (arg_tys, raw_args): (Vec<Type>, Vec<Lower>) = mapped.into_iter().unzip();
-        let args = raw_args.into_iter().map(Rc::new).collect();
-        let ty = apply_path_args(path, &arg_tys);
-        Some((
-          ty,
-          Leaf::Generated {
-            def: def_id,
-            args,
-            arg_tys,
-          },
-        ))
       }
+      Some(Leaf::Generated {
+        def: def_id,
+        args: map_type_args(cx, named, at, expr_id)?,
+      })
     }
     _ => {
       report_unsupported(
@@ -584,7 +533,7 @@ fn apply_route(
   named: NamedTy<'_>,
   at: Location,
   expr_id: Option<TypeExprId>,
-) -> Option<(Type, Leaf)> {
+) -> Option<Leaf> {
   let ParsedRoute::Ok(route) = route else {
     return None;
   };
@@ -592,23 +541,13 @@ fn apply_route(
     return None;
   }
   match route.target() {
-    Target::Type(ty) => Some((ty.clone(), Leaf::Routed(Rc::clone(route)))),
-    Target::Path(path) => {
-      let mapped = map_type_args(cx, named, at, expr_id)?;
-      let (arg_tys, raw_args): (Vec<Type>, Vec<Lower>) = mapped.into_iter().unzip();
-      let args: Vec<Rc<Lower>> = raw_args.into_iter().map(Rc::new).collect();
-      let ty = apply_path_args(path.clone(), &arg_tys);
-      Some((
-        ty,
-        Leaf::ExternGeneric {
-          def: def_id,
-          route: Rc::clone(route),
-          collection: cx.model().def(def_id).collection(),
-          args,
-          arg_tys,
-        },
-      ))
-    }
+    Target::Type(_) => Some(Leaf::Routed(Rc::clone(route))),
+    Target::Path(_) => Some(Leaf::ExternGeneric {
+      def: def_id,
+      route: Rc::clone(route),
+      collection: cx.model().def(def_id).collection(),
+      args: map_type_args(cx, named, at, expr_id)?,
+    }),
   }
 }
 
@@ -619,7 +558,7 @@ fn map_type_args(
   named: NamedTy<'_>,
   at: Location,
   expr_id: Option<TypeExprId>,
-) -> Option<Vec<(Type, Lower)>> {
+) -> Option<Vec<Rc<Lower>>> {
   let model = cx.model();
   let written: &[TypeExprId] = expr_id
     .and_then(|id| match model.type_expr(id).kind() {
@@ -632,55 +571,25 @@ fn map_type_args(
   for (index, &arg_ty_id) in named.args().iter().enumerate() {
     let arg_expr = written.get(index).copied();
     let arg_at = arg_expr.map_or(at, |id| model.type_expr(id).location());
-    let pair = map_ty_at(cx, arg_ty_id, arg_at, arg_expr, false, false)?;
-    out.push(pair);
+    let arg = map_ty_at(cx, arg_ty_id, arg_at, arg_expr, false, false)?;
+    out.push(Rc::new(arg));
   }
   Some(out)
 }
 
-/// Appends `<arg_tys...>` to the final segment of `path` and returns it as a `syn::Type`.
-fn apply_path_args(mut path: Path, arg_tys: &[Type]) -> Type {
-  if !arg_tys.is_empty()
-    && let Some(last) = path.segments.last_mut()
-  {
-    last.arguments = PathArguments::AngleBracketed(AngleBracketedGenericArguments {
-      colon2_token: None,
-      lt_token: Default::default(),
-      args: arg_tys.iter().cloned().map(GenericArgument::Type).collect(),
-      gt_token: Default::default(),
-    });
-  }
-  parse_quote!(#path)
-}
-
 /// Maps a `core` intrinsic [`Primitive`] under design §5.2.
-fn map_primitive(
-  cx: &mut GenCx<'_, '_>,
-  primitive: Primitive,
-  at: Location,
-) -> Option<(Type, Leaf)> {
+fn map_primitive(cx: &mut GenCx<'_, '_>, primitive: Primitive, at: Location) -> Option<Leaf> {
   match primitive {
-    Primitive::Bool => Some((parse_quote!(::core::primitive::bool), Leaf::Bool)),
-    Primitive::Char => Some((parse_quote!(::core::primitive::char), Leaf::Char)),
-    Primitive::F32 => Some((
-      parse_quote!(::core::primitive::f32),
-      Leaf::Float(FloatWidth::F32),
-    )),
-    Primitive::F64 => Some((
-      parse_quote!(::core::primitive::f64),
-      Leaf::Float(FloatWidth::F64),
-    )),
+    Primitive::Bool => Some(Leaf::Bool),
+    Primitive::Char => Some(Leaf::Char),
+    Primitive::F32 => Some(Leaf::Float(FloatWidth::F32)),
+    Primitive::F64 => Some(Leaf::Float(FloatWidth::F64)),
     Primitive::Int(int) => {
       if matches!(int.width(), 8 | 16 | 32 | 64 | 128) {
-        let name = format!("{}{}", if int.is_signed() { "i" } else { "u" }, int.width());
-        let ident = Ident::new(&name, Span::call_site());
-        Some((
-          parse_quote!(::core::primitive::#ident),
-          Leaf::Int {
-            signed: int.is_signed(),
-            width: int.width(),
-          },
-        ))
+        Some(Leaf::Int {
+          signed: int.is_signed(),
+          width: int.width(),
+        })
       } else {
         let name = format!("{}{}", if int.is_signed() { "i" } else { "u" }, int.width());
         report_unmapped_width(cx, &name, at);
@@ -704,7 +613,7 @@ fn map_non_zero(
   named: NamedTy<'_>,
   at: Location,
   expr_id: Option<TypeExprId>,
-) -> Option<(Type, Leaf)> {
+) -> Option<Leaf> {
   let model = cx.model();
   let Some(&arg_id) = named.args().first() else {
     report_unsupported(cx, at, "`NonZero` has no type argument");
@@ -719,15 +628,10 @@ fn map_non_zero(
     }
     TyKind::Named(inner) => match model.def(inner.def()).intrinsic() {
       Some(Primitive::Int(int)) if matches!(int.width(), 8 | 16 | 32 | 64 | 128) => {
-        let name = format!("{}{}", if int.is_signed() { "i" } else { "u" }, int.width());
-        let ident = Ident::new(&name, Span::call_site());
-        Some((
-          parse_quote!(::core::num::NonZero<::core::primitive::#ident>),
-          Leaf::NonZero {
-            signed: int.is_signed(),
-            width: int.width(),
-          },
-        ))
+        Some(Leaf::NonZero {
+          signed: int.is_signed(),
+          width: int.width(),
+        })
       }
       Some(Primitive::Int(int)) => {
         let name = format!(
@@ -766,33 +670,21 @@ fn map_builtin_map(
   named: NamedTy<'_>,
   at: Location,
   expr_id: Option<TypeExprId>,
-) -> Option<(Type, Leaf)> {
-  let Some(path) = cx.tables().tree().heap(heap) else {
+) -> Option<Leaf> {
+  if cx.tables().tree().heap(heap).is_none() {
     let message = match kind {
       MapKind::BTree => "this tree's tier has no `BTreeMap` path",
       MapKind::Hash => "this tree's tier has no `HashMap` path",
     };
     report_unsupported(cx, at, message);
     return None;
-  };
+  }
   let mut args = map_type_args(cx, named, at, expr_id)?.into_iter();
-  let (Some((key_ty, key)), Some((value_ty, value)), None) =
-    (args.next(), args.next(), args.next())
-  else {
+  let (Some(key), Some(value), None) = (args.next(), args.next(), args.next()) else {
     report_unsupported(cx, at, "a map type must carry two type arguments");
     return None;
   };
-  let ty = parse_quote!(#path<#key_ty, #value_ty>);
-  Some((
-    ty,
-    Leaf::Map {
-      kind,
-      key: Rc::new(key),
-      value: Rc::new(value),
-      key_ty: Box::new(key_ty),
-      value_ty: Box::new(value_ty),
-    },
-  ))
+  Some(Leaf::Map { kind, key, value })
 }
 
 /// Maps `BTreeSet<T>` or `HashSet<T>`.
@@ -803,46 +695,36 @@ fn map_builtin_set(
   named: NamedTy<'_>,
   at: Location,
   expr_id: Option<TypeExprId>,
-) -> Option<(Type, Leaf)> {
-  let Some(path) = cx.tables().tree().heap(heap) else {
+) -> Option<Leaf> {
+  if cx.tables().tree().heap(heap).is_none() {
     let message = match kind {
       SetKind::BTree => "this tree's tier has no `BTreeSet` path",
       SetKind::Hash => "this tree's tier has no `HashSet` path",
     };
     report_unsupported(cx, at, message);
     return None;
-  };
+  }
   let mut args = map_type_args(cx, named, at, expr_id)?.into_iter();
-  let (Some((member_ty, member)), None) = (args.next(), args.next()) else {
+  let (Some(member), None) = (args.next(), args.next()) else {
     report_unsupported(cx, at, "a set type must carry one type argument");
     return None;
   };
-  let ty = parse_quote!(#path<#member_ty>);
-  Some((
-    ty,
-    Leaf::Set {
-      kind,
-      member: Rc::new(member),
-      member_ty: Box::new(member_ty),
-    },
-  ))
+  Some(Leaf::Set { kind, member })
 }
 
-/// Builds a complete `RustType` with its shape, four views, `Copy`/`Default` flags, recursion
-/// edges and lowering recipe.
-fn complete_rust_type(cx: &GenCx<'_, '_>, ty: Type, lower: Lower) -> RustType {
+/// Builds a complete `RustType` with its type as the module being emitted spells it, its shape, four
+/// views, `Copy`/`Default` flags, recursion edges and recipe.
+fn complete_rust_type(cx: &GenCx<'_, '_>, lower: Lower) -> Option<RustType> {
   let model = cx.model();
   let tables = cx.tables();
-  let (shape, role_views, copy, default) = views::classify(
-    model,
-    tables.facts(),
-    tables.tree(),
-    cx.options(),
-    &ty,
-    &lower,
-  );
+  let render = cx.render();
+  let ty = render.ty(&lower)?;
+  let (shape, role_views, copy, default) =
+    views::classify(&render, tables.facts(), cx.options(), &ty, &lower)?;
   let holds = wrap::holds_of(model, tables.generics(), tables.facts(), &lower);
-  RustType::from_base(ty, shape, role_views, copy, default, holds, lower)
+  Some(RustType::from_base(
+    ty, shape, role_views, copy, default, holds, lower,
+  ))
 }
 
 /// Finds the innermost unresolved written `TypeExpr` inside `expr_id`.

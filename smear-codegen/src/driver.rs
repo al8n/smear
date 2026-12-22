@@ -637,6 +637,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       &tables.dispositions,
       &tables.facts,
       &tables.tree,
+      &tables.names,
       self.options,
       &mut field_types,
     );
@@ -659,7 +660,6 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       cx.model(),
       cx.sources(),
       &tables.dispositions,
-      &tables.names,
       &tables.rust_attrs,
       &tables.facts,
       &tables.field_types,

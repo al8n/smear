@@ -12,11 +12,7 @@ use syn::{
   AngleBracketedGenericArguments, Attribute, Block, Expr, ExprArray, ExprBlock, ExprCall,
   ExprMacro, ExprMethodCall, ExprPath, ExprTuple, GenericArgument, Ident, LitByteStr, Local,
   LocalInit, Macro, MacroDelimiter, Pat, PatIdent, Path, PathArguments, PathSegment, Stmt, Token,
-  Type, TypePath,
-  ext::IdentExt,
-  parse_quote,
-  punctuated::Punctuated,
-  visit_mut::{self, VisitMut},
+  Type, parse_quote, punctuated::Punctuated,
 };
 use tokora::diagnostic::Location;
 use vitrina_codegen::Family;
@@ -24,10 +20,10 @@ use vitrina_codegen::Family;
 use crate::{
   DiagnosticKind, GenCx, RustType, Shape, base,
   kinds::{ctor, is_deprecated},
-  names::{Names, methods},
-  rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
+  names::methods,
+  rust_type::{Leaf, Lower, MapKind, SetKind},
   tree::Heap,
-  types::route::{Route, RoutedPrim, Target},
+  types::route::{Route, RoutedPrim},
 };
 
 pub(crate) mod number;
@@ -71,10 +67,9 @@ pub(crate) fn lower(
 /// Synthesizes the lowering recipe for an opaque `RustType` (`lower == None`, plan §1 row 15).
 pub(crate) fn opaque_recipe(at: &RustType) -> Rc<Lower> {
   Rc::new(match at.shape() {
-    Shape::Option { inner } => Lower::Option(
-      Box::new(inner.clone()),
-      Rc::new(Lower::Leaf(Leaf::Routed(Rc::new(Route::opaque(inner))))),
-    ),
+    Shape::Option { inner } => Lower::Option(Rc::new(Lower::Leaf(Leaf::Routed(Rc::new(
+      Route::opaque(inner),
+    ))))),
     _ => Lower::Leaf(Leaf::Routed(Rc::new(Route::opaque(at.ty())))),
   })
 }
@@ -86,281 +81,71 @@ pub(crate) fn is_null_value(kind: ValueKind<'_>) -> bool {
     || matches!(kind, ValueKind::Literal(lit) if lit.kind() == LiteralKind::Null)
 }
 
-/// Substitutes instantiated generic arguments `(args, arg_tys)` of `owner` into a field's `Lower`
-/// recipe (design §8.2, CG2), sharing the recipe in O(1) when no parameter substitution applies.
-pub(crate) fn substitute_lower(
-  names: &Names,
-  recipe: &Rc<Lower>,
-  owner: DefId,
-  args: &[Rc<Lower>],
-  arg_tys: &[Type],
-) -> Rc<Lower> {
+/// `recipe` with each type parameter of `owner` replaced by its argument, and shared when it names
+/// none.
+pub(crate) fn substitute_lower(recipe: &Rc<Lower>, owner: DefId, args: &[Rc<Lower>]) -> Rc<Lower> {
   if args.is_empty() || !recipe.mentions_param() {
     return Rc::clone(recipe);
   }
-  let mut bindings: Vec<(String, Type, Type)> = Vec::with_capacity(args.len());
-  for (idx, (arg_lower, arg_ty)) in args.iter().zip(arg_tys.iter()).enumerate() {
-    if let Some(ident) = names.type_param(owner, idx as u32) {
-      let non_null_ty = match arg_lower.as_ref() {
-        Lower::Option(inner_ty, _) => (**inner_ty).clone(),
-        _ => arg_ty.clone(),
+  substitute_lower_inner(recipe, owner, args)
+}
+
+fn substitute_lower_inner(recipe: &Rc<Lower>, owner: DefId, args: &[Rc<Lower>]) -> Rc<Lower> {
+  let inner = |recipe: &Rc<Lower>| substitute_lower_inner(recipe, owner, args);
+  let leaf = match recipe.as_ref() {
+    Lower::Option(value) => return Rc::new(Lower::Option(inner(value))),
+    Lower::Box(value) => return Rc::new(Lower::Box(inner(value))),
+    Lower::Vec(element) => return Rc::new(Lower::Vec(inner(element))),
+    Lower::Leaf(leaf) => leaf,
+  };
+  Rc::new(Lower::Leaf(match leaf {
+    Leaf::Param {
+      def,
+      index,
+      non_null,
+    } if *def == owner => {
+      let Some(arg) = args.get(*index as usize) else {
+        return Rc::clone(recipe);
       };
-      bindings.push((ident.unraw().to_string(), arg_ty.clone(), non_null_ty));
-    }
-  }
-  substitute_lower_inner(recipe, owner, args, &bindings)
-}
-
-fn substitute_lower_inner(
-  recipe: &Rc<Lower>,
-  owner: DefId,
-  args: &[Rc<Lower>],
-  bindings: &[(String, Type, Type)],
-) -> Rc<Lower> {
-  match recipe.as_ref() {
-    Lower::Option(ty, inner) => Rc::new(Lower::Option(
-      Box::new(substitute_type(ty, bindings)),
-      substitute_lower_inner(inner, owner, args, bindings),
-    )),
-    Lower::Box(inner) => Rc::new(Lower::Box(substitute_lower_inner(
-      inner, owner, args, bindings,
-    ))),
-    Lower::Vec(ty, elem) => Rc::new(Lower::Vec(
-      Box::new(substitute_type(ty, bindings)),
-      substitute_lower_inner(elem, owner, args, bindings),
-    )),
-    Lower::Leaf(leaf) => match leaf {
-      Leaf::Param {
-        def,
-        index,
-        non_null,
-      } if *def == owner => {
-        let Some(arg) = args.get(*index as usize) else {
-          return Rc::clone(recipe);
-        };
-        if *non_null {
-          match arg.as_ref() {
-            Lower::Option(_, inner) => Rc::clone(inner),
-            Lower::Leaf(Leaf::Param { def, index, .. }) => Rc::new(Lower::Leaf(Leaf::Param {
-              def: *def,
-              index: *index,
-              non_null: true,
-            })),
-            _ => Rc::clone(arg),
-          }
-        } else {
-          Rc::clone(arg)
-        }
+      if !*non_null {
+        return Rc::clone(arg);
       }
-      Leaf::Map {
-        kind,
-        key,
-        value,
-        key_ty,
-        value_ty,
-      } => Rc::new(Lower::Leaf(Leaf::Map {
-        kind: *kind,
-        key: substitute_lower_inner(key, owner, args, bindings),
-        value: substitute_lower_inner(value, owner, args, bindings),
-        key_ty: Box::new(substitute_type(key_ty, bindings)),
-        value_ty: Box::new(substitute_type(value_ty, bindings)),
-      })),
-      Leaf::Set {
-        kind,
-        member,
-        member_ty,
-      } => Rc::new(Lower::Leaf(Leaf::Set {
-        kind: *kind,
-        member: substitute_lower_inner(member, owner, args, bindings),
-        member_ty: Box::new(substitute_type(member_ty, bindings)),
-      })),
-      Leaf::Generated {
-        def,
-        args: nested_args,
-        arg_tys: nested_tys,
-      } => Rc::new(Lower::Leaf(Leaf::Generated {
-        def: *def,
-        args: nested_args
-          .iter()
-          .map(|a| substitute_lower_inner(a, owner, args, bindings))
-          .collect(),
-        arg_tys: nested_tys
-          .iter()
-          .map(|t| substitute_type(t, bindings))
-          .collect(),
-      })),
-      Leaf::ExternGeneric {
-        def,
-        route,
-        collection,
-        args: nested_args,
-        arg_tys: nested_tys,
-      } => Rc::new(Lower::Leaf(Leaf::ExternGeneric {
-        def: *def,
-        route: Rc::clone(route),
-        collection: *collection,
-        args: nested_args
-          .iter()
-          .map(|a| substitute_lower_inner(a, owner, args, bindings))
-          .collect(),
-        arg_tys: nested_tys
-          .iter()
-          .map(|t| substitute_type(t, bindings))
-          .collect(),
-      })),
-      _ => Rc::clone(recipe),
+      match arg.as_ref() {
+        Lower::Option(value) => return Rc::clone(value),
+        Lower::Leaf(Leaf::Param { def, index, .. }) => Leaf::Param {
+          def: *def,
+          index: *index,
+          non_null: true,
+        },
+        _ => return Rc::clone(arg),
+      }
+    }
+    Leaf::Map { kind, key, value } => Leaf::Map {
+      kind: *kind,
+      key: inner(key),
+      value: inner(value),
     },
-  }
-}
-
-struct TypeSubst<'a> {
-  bindings: &'a [(String, Type, Type)],
-}
-
-impl VisitMut for TypeSubst<'_> {
-  fn visit_type_mut(&mut self, ty: &mut Type) {
-    if let Type::Path(tp) = ty
-      && tp.qself.is_none()
-      && tp.path.leading_colon.is_none()
-    {
-      let segs: Vec<_> = tp.path.segments.iter().collect();
-      if segs.len() == 1 && segs[0].arguments.is_none() {
-        let name = segs[0].ident.unraw().to_string();
-        if let Some((_, arg_ty, _)) = self.bindings.iter().find(|(n, _, _)| *n == name) {
-          *ty = arg_ty.clone();
-          return;
-        }
-      } else if segs.len() == 2
-        && segs[0].arguments.is_none()
-        && segs[1].ident == "NonNull"
-        && segs[1].arguments.is_none()
-      {
-        let name = segs[0].ident.unraw().to_string();
-        if let Some((_, _, non_null_ty)) = self.bindings.iter().find(|(n, _, _)| *n == name) {
-          *ty = non_null_ty.clone();
-          return;
-        }
-      }
-    }
-    visit_mut::visit_type_mut(self, ty);
-  }
-}
-
-fn substitute_type(ty: &Type, bindings: &[(String, Type, Type)]) -> Type {
-  let mut out = ty.clone();
-  TypeSubst { bindings }.visit_type_mut(&mut out);
-  out
-}
-
-/// Rebuilds a `syn::Type` from a `Lower` recipe relative to the current `GenCx`'s emitting module,
-/// preserving user-supplied Rust paths (`@repr`, `@extern`) while computing every generated item's
-/// `super::…` path for `cx.module()`.
-fn render_lower_type(cx: &GenCx<'_, '_>, lower: &Lower) -> Option<Type> {
-  match lower {
-    Lower::Option(_, inner) => {
-      let inner_ty = render_lower_type(cx, inner)?;
-      Some(path_to_type(
-        parse_quote!(::core::option::Option),
-        vec![inner_ty],
-      ))
-    }
-    Lower::Box(inner) => {
-      let box_path = cx.tables().tree().heap(Heap::Box)?;
-      let inner_ty = render_lower_type(cx, inner)?;
-      Some(path_to_type(box_path, vec![inner_ty]))
-    }
-    Lower::Vec(_, elem) => {
-      let vec_path = cx.tables().tree().heap(Heap::Vec)?;
-      let elem_ty = render_lower_type(cx, elem)?;
-      Some(path_to_type(vec_path, vec![elem_ty]))
-    }
-    Lower::Leaf(leaf) => match leaf {
-      Leaf::Bool => Some(parse_quote!(::core::primitive::bool)),
-      Leaf::Char => Some(parse_quote!(::core::primitive::char)),
-      Leaf::Float(FloatWidth::F32) => Some(parse_quote!(::core::primitive::f32)),
-      Leaf::Float(FloatWidth::F64) => Some(parse_quote!(::core::primitive::f64)),
-      Leaf::Int { signed, width } => {
-        let name = format!("{}{}", if *signed { "i" } else { "u" }, width);
-        let ident = Ident::new(&name, Span::call_site());
-        Some(parse_quote!(::core::primitive::#ident))
-      }
-      Leaf::NonZero { signed, width } => {
-        let name = format!("{}{}", if *signed { "i" } else { "u" }, width);
-        let ident = Ident::new(&name, Span::call_site());
-        Some(parse_quote!(::core::num::NonZero<::core::primitive::#ident>))
-      }
-      Leaf::String | Leaf::Id => Some(parse_quote!(::packvec::Utf8Bytes)),
-      Leaf::Bytes => Some(parse_quote!(::packvec::Bytes)),
-      Leaf::Map {
-        kind, key, value, ..
-      } => {
-        let heap = match kind {
-          MapKind::BTree => Heap::BTreeMap,
-          MapKind::Hash => Heap::HashMap,
-        };
-        let path = cx.tables().tree().heap(heap)?;
-        let k = render_lower_type(cx, key)?;
-        let v = render_lower_type(cx, value)?;
-        Some(path_to_type(path, vec![k, v]))
-      }
-      Leaf::Set { kind, member, .. } => {
-        let heap = match kind {
-          SetKind::BTree => Heap::BTreeSet,
-          SetKind::Hash => Heap::HashSet,
-        };
-        let path = cx.tables().tree().heap(heap)?;
-        let m = render_lower_type(cx, member)?;
-        Some(path_to_type(path, vec![m]))
-      }
-      Leaf::Generated { def, args, .. } => {
-        let path = cx.path_to(*def)?;
-        let rendered: Option<Vec<Type>> =
-          args.iter().map(|arg| render_lower_type(cx, arg)).collect();
-        Some(path_to_type(path, rendered?))
-      }
-      Leaf::Param {
-        def,
-        index,
-        non_null,
-      } => {
-        let ident = cx.tables().names().type_param(*def, *index)?.clone();
-        if *non_null {
-          Some(parse_quote!(#ident::NonNull))
-        } else {
-          Some(parse_quote!(#ident))
-        }
-      }
-      Leaf::ExternGeneric { route, args, .. } => {
-        let path = route.path()?.clone();
-        let rendered: Option<Vec<Type>> =
-          args.iter().map(|arg| render_lower_type(cx, arg)).collect();
-        Some(path_to_type(path, rendered?))
-      }
-      Leaf::Routed(route) => match route.target() {
-        Target::Type(ty) => Some(ty.clone()),
-        Target::Path(_) => None,
-      },
+    Leaf::Set { kind, member } => Leaf::Set {
+      kind: *kind,
+      member: inner(member),
     },
-  }
-}
-
-/// Attaches `type_args` (if non-empty) to `path`'s last segment and wraps it in `Type::Path`.
-fn path_to_type(mut path: Path, type_args: Vec<Type>) -> Type {
-  if !type_args.is_empty()
-    && let Some(last) = path.segments.last_mut()
-  {
-    last.arguments = PathArguments::AngleBracketed(AngleBracketedGenericArguments {
-      colon2_token: None,
-      lt_token: Default::default(),
-      args: type_args.into_iter().map(GenericArgument::Type).collect(),
-      gt_token: Default::default(),
-    });
-  }
-  Type::Path(TypePath {
-    attrs: Vec::new(),
-    qself: None,
-    path,
-  })
+    Leaf::Generated { def, args } => Leaf::Generated {
+      def: *def,
+      args: args.iter().map(inner).collect(),
+    },
+    Leaf::ExternGeneric {
+      def,
+      route,
+      collection,
+      args,
+    } => Leaf::ExternGeneric {
+      def: *def,
+      route: Rc::clone(route),
+      collection: *collection,
+      args: args.iter().map(inner).collect(),
+    },
+    _ => return Rc::clone(recipe),
+  }))
 }
 
 /// Lowered intermediate expression with its `const`ness, AST nesting depth, and consecutive
@@ -605,7 +390,7 @@ fn lower_iterative(
         dispatch_lower(cx, owner_def, value_id, recipe, &mut work, &mut results)?;
       }
       Task::LowerOmittedNull { value_id, recipe } => match recipe.as_ref() {
-        Lower::Option(_, _) => {
+        Lower::Option(_) => {
           results.push(ValueResult::new(option_none_expr(), true, 0));
         }
         Lower::Box(inner) => {
@@ -920,7 +705,7 @@ fn dispatch_lower(
   }
 
   match recipe.as_ref() {
-    Lower::Option(_, inner) => {
+    Lower::Option(inner) => {
       if is_null_value(value.kind()) {
         results.push(ValueResult::new(option_none_expr(), true, 0));
         return Some(());
@@ -944,7 +729,7 @@ fn dispatch_lower(
       });
       Some(())
     }
-    Lower::Vec(_, elem_lower) => {
+    Lower::Vec(elem_lower) => {
       let ValueKind::List(items) = value.kind() else {
         report_unlowered_value(cx, value_id);
         return None;
@@ -1165,7 +950,6 @@ fn dispatch_leaf(
       kind,
       key,
       value: val_lower,
-      ..
     } => dispatch_map(
       cx,
       value_id,
@@ -1176,7 +960,7 @@ fn dispatch_leaf(
       work,
       results,
     ),
-    Leaf::Set { kind, member, .. } => dispatch_set(
+    Leaf::Set { kind, member } => dispatch_set(
       cx,
       value_id,
       Some(*kind),
@@ -1215,8 +999,8 @@ fn dispatch_leaf(
         None
       }
     },
-    Leaf::Generated { def, args, arg_tys } => {
-      dispatch_generated(cx, owner_def, value_id, *def, args, arg_tys, work, results)
+    Leaf::Generated { def, args } => {
+      dispatch_generated(cx, owner_def, value_id, *def, args, work, results)
     }
     Leaf::Param { .. } => {
       report_unlowered_value(cx, value_id);
@@ -1329,17 +1113,12 @@ fn dispatch_set(
 }
 
 /// Dispatches a value of a generated item: unit enum, `@oneOf` value enum, or input object struct.
-#[allow(
-  clippy::too_many_arguments,
-  reason = "passes lowering context, enclosing owner def, value id, target def, generic args, and stacks"
-)]
 fn dispatch_generated(
   cx: &mut GenCx<'_, '_>,
   owner_def: DefId,
   value_id: ValueId,
   def_id: DefId,
   args: &[Rc<Lower>],
-  arg_tys: &[Type],
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
 ) -> Option<()> {
@@ -1361,11 +1140,9 @@ fn dispatch_generated(
     ValueKind::Object(entries) => {
       let def = model.def(def_id);
       if base::is_one_of(model, cx.sources(), def) {
-        dispatch_one_of(cx, def_id, args, arg_tys, entries, value_id, work)
+        dispatch_one_of(cx, def_id, args, entries, value_id, work)
       } else {
-        dispatch_input_object(
-          cx, owner_def, def_id, args, arg_tys, entries, value_id, work,
-        )
+        dispatch_input_object(cx, owner_def, def_id, args, entries, value_id, work)
       }
     }
     _ => {
@@ -1381,7 +1158,6 @@ fn dispatch_one_of(
   cx: &mut GenCx<'_, '_>,
   def_id: DefId,
   args: &[Rc<Lower>],
-  arg_tys: &[Type],
   entries: &[ObjectEntry],
   value_id: ValueId,
   work: &mut Vec<Task>,
@@ -1391,14 +1167,15 @@ fn dispatch_one_of(
     return None;
   };
   let enum_path = cx.path_to(def_id)?;
-  let rendered_args: Vec<Type> = args
+  let render = cx.render();
+  let rendered_args = args
     .iter()
-    .map(|arg| render_lower_type(cx, arg))
-    .collect::<Option<Vec<_>>>()?;
+    .map(|arg| render.ty(arg))
+    .collect::<Option<Vec<Type>>>()?;
   let variant = cx.tables().variant_name(entry.field()).cloned()?;
   let field_rt = cx.field_type(entry.field()).cloned()?;
   let recipe = match field_rt.lower_rc() {
-    Some(base_recipe) => substitute_lower(cx.tables().names(), &base_recipe, def_id, args, arg_tys),
+    Some(base_recipe) => substitute_lower(&base_recipe, def_id, args),
     None => opaque_recipe(&field_rt),
   };
   let deprecated = is_deprecated(cx.model(), cx.model().member(entry.field()));
@@ -1418,16 +1195,11 @@ fn dispatch_one_of(
 /// Dispatches a regular input object value to `Path::new(…)` plus builder steps (design §8.2;
 /// plan §1 row 21, Review Focus 3, PG4, CG2), rebuilding generic type arguments relative to the
 /// current emitting module and never descending into filled entries `new` already initializes.
-#[allow(
-  clippy::too_many_arguments,
-  reason = "passes lowering context, owner def, target def, generic args, object entries, and work stack"
-)]
 fn dispatch_input_object(
   cx: &mut GenCx<'_, '_>,
   owner_def: DefId,
   def_id: DefId,
   args: &[Rc<Lower>],
-  arg_tys: &[Type],
   entries: &[ObjectEntry],
   value_id: ValueId,
   work: &mut Vec<Task>,
@@ -1439,10 +1211,11 @@ fn dispatch_input_object(
 
   let model = cx.model();
   let struct_path = cx.path_to(def_id)?;
-  let rendered_args: Vec<Type> = args
+  let render = cx.render();
+  let rendered_args = args
     .iter()
-    .map(|arg| render_lower_type(cx, arg))
-    .collect::<Option<Vec<_>>>()?;
+    .map(|arg| render.ty(arg))
+    .collect::<Option<Vec<Type>>>()?;
 
   let new_params = cx.tables().ctors().new_params(def_id);
   let ctor_const = cx.tables().ctors().is_const(def_id);
@@ -1455,9 +1228,7 @@ fn dispatch_input_object(
     for &field_id in new_params {
       let field_rt = cx.field_type(field_id).cloned()?;
       let recipe = match field_rt.lower_rc() {
-        Some(base_recipe) => {
-          substitute_lower(cx.tables().names(), &base_recipe, def_id, args, arg_tys)
-        }
+        Some(base_recipe) => substitute_lower(&base_recipe, def_id, args),
         None => opaque_recipe(&field_rt),
       };
       let Some(entry) = by_field.get(&field_id) else {
@@ -1519,11 +1290,11 @@ fn dispatch_input_object(
         return None;
       }
       let base_recipe = match field_rt.lower_rc() {
-        Some(r) => substitute_lower(cx.tables().names(), &r, def_id, args, arg_tys),
+        Some(r) => substitute_lower(&r, def_id, args),
         None => opaque_recipe(&field_rt),
       };
       let unwrapped = match base_recipe.as_ref() {
-        Lower::Option(_, inner) => Rc::clone(inner),
+        Lower::Option(inner) => Rc::clone(inner),
         _ => Rc::clone(&base_recipe),
       };
       let name = methods::field_method_name(&stem, Family::With, None)?;

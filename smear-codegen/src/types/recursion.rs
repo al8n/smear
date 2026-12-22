@@ -15,9 +15,10 @@ use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, MemberId};
 use crate::{
   CodegenOptions, DiagnosticKind, RustType,
   facts::Facts,
+  names::Names,
   rust_type::Lower,
   tree::{Heap, Tree},
-  types::{views, wrap},
+  types::{render::Render, views, wrap},
   walk::{Disposition, Kind},
 };
 
@@ -50,6 +51,7 @@ impl Boxes {
     dispositions: &[Disposition],
     facts: &Facts,
     tree: &Tree,
+    names: &Names,
     options: &CodegenOptions,
     field_types: &mut BTreeMap<MemberId, RustType>,
   ) -> Self {
@@ -140,7 +142,7 @@ impl Boxes {
 
     // Wrap each marked field or variant in `Box<…>` (inside `Option<…>` when nullable).
     for &member_id in &marked {
-      let Some(box_path) = tree.heap(Heap::Box) else {
+      if tree.heap(Heap::Box).is_none() {
         let kind = DiagnosticKind::Unsupported;
         cx.report(
           Diagnostic::builder(kind.code(), model.member(member_id).location())
@@ -150,23 +152,32 @@ impl Boxes {
         );
         field_types.remove(&member_id);
         continue;
-      };
+      }
       let Some(rt) = field_types.get_mut(&member_id) else {
         continue;
       };
       let Some(lower) = rt.lower_rc() else {
         continue;
       };
-      let (new_ty, new_lower) = match lower.as_ref() {
-        Lower::Option(inner_ty, inner_lower) => {
-          let (boxed_ty, boxed_lower) =
-            wrap::wrap_box_rc(&box_path, (**inner_ty).clone(), Rc::clone(inner_lower));
-          wrap::wrap_option(boxed_ty, boxed_lower)
-        }
-        _ => wrap::wrap_box_rc(&box_path, rt.ty().clone(), Rc::clone(&lower)),
+      let new_lower = match lower.as_ref() {
+        Lower::Option(inner) => wrap::wrap_option(Lower::Box(Rc::clone(inner))),
+        _ => Lower::Box(Rc::clone(&lower)),
       };
-      let (shape, role_views, copy, default) =
-        views::classify(model, facts, tree, options, &new_ty, &new_lower);
+      let render = Render {
+        model,
+        tree,
+        names,
+        from: Some(model.def(model.member(member_id).owner()).module()),
+        qualified: None,
+      };
+      let Some(new_ty) = render.ty(&new_lower) else {
+        continue;
+      };
+      let Some((shape, role_views, copy, default)) =
+        views::classify(&render, facts, options, &new_ty, &new_lower)
+      else {
+        continue;
+      };
       *rt = RustType::from_base(
         new_ty,
         shape,

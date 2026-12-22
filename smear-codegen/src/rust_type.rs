@@ -304,26 +304,16 @@ pub(crate) enum Leaf {
   Id,
   /// `bytes` (`::packvec::Bytes`).
   Bytes,
-  /// Built-in map (`BTreeMap` or `HashMap`), with its mapped key and value types.
+  /// Built-in map (`BTreeMap` or `HashMap`), with its key and value.
   Map {
     kind: MapKind,
     key: Rc<Lower>,
     value: Rc<Lower>,
-    key_ty: Box<Type>,
-    value_ty: Box<Type>,
   },
-  /// Built-in set (`BTreeSet` or `HashSet`), with its mapped member type.
-  Set {
-    kind: SetKind,
-    member: Rc<Lower>,
-    member_ty: Box<Type>,
-  },
-  /// A generated item (struct or enum), with its mapped type arguments when generic.
-  Generated {
-    def: DefId,
-    args: Vec<Rc<Lower>>,
-    arg_tys: Vec<Type>,
-  },
+  /// Built-in set (`BTreeSet` or `HashSet`), with its member.
+  Set { kind: SetKind, member: Rc<Lower> },
+  /// A generated item (struct or enum), with its type arguments when generic.
+  Generated { def: DefId, args: Vec<Rc<Lower>> },
   /// A type parameter of the enclosing generic definition (`T` or `T::NonNull`).
   Param {
     def: DefId,
@@ -337,23 +327,23 @@ pub(crate) enum Leaf {
     route: Rc<Route>,
     collection: Option<Collection>,
     args: Vec<Rc<Lower>>,
-    arg_tys: Vec<Type>,
   },
   /// A whole type a route chose.
   Routed(Rc<Route>),
 }
 
-/// How a value lowers at a type the base built, which the lowering of defaults reads (design
-/// §8.2), and which B4's views and recursion graph inspect.
+/// What a type the base built is, and so how a value lowers at it. It holds no tokens but a
+/// route's: how a module of the output spells the type is
+/// [`Render`](crate::types::render::Render)'s to say.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lower {
-  /// `::core::option::Option<T>`, holding the inner type and its lowering.
-  Option(Box<Type>, Rc<Lower>),
-  /// `::std::boxed::Box<T>` or `::alloc::boxed::Box<T>`, holding its inner lowering.
+  /// `Option<T>`.
+  Option(Rc<Lower>),
+  /// `Box<T>`.
   Box(Rc<Lower>),
-  /// `::std::vec::Vec<T>` or `::alloc::vec::Vec<T>`, holding the element type and its lowering.
-  Vec(Box<Type>, Rc<Lower>),
-  /// A leaf type from design §5.1 or §5.2.
+  /// `Vec<T>`.
+  Vec(Rc<Lower>),
+  /// A type with no wrapper.
   Leaf(Leaf),
 }
 
@@ -363,7 +353,7 @@ impl Lower {
     let mut stack = vec![self];
     while let Some(current) = stack.pop() {
       match current {
-        Self::Option(_, inner) | Self::Box(inner) | Self::Vec(_, inner) => {
+        Self::Option(inner) | Self::Box(inner) | Self::Vec(inner) => {
           stack.push(inner.as_ref());
         }
         Self::Leaf(leaf) => match leaf {

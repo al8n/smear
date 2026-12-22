@@ -155,7 +155,7 @@ pub(crate) fn compute_used_params(
 
   while let Some((owner, lower)) = walk.pop() {
     match lower {
-      Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => {
+      Lower::Option(inner) | Lower::Box(inner) | Lower::Vec(inner) => {
         walk.push((owner, inner.as_ref()));
       }
       Lower::Leaf(leaf) => match leaf {
@@ -258,7 +258,7 @@ fn collect_variant_projections(owner: DefId, root: &Lower, used_projections: &mu
   let mut stack = vec![root];
   while let Some(lower) = stack.pop() {
     match lower {
-      Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => {
+      Lower::Option(inner) | Lower::Box(inner) | Lower::Vec(inner) => {
         stack.push(inner.as_ref());
       }
       Lower::Leaf(leaf) => match leaf {

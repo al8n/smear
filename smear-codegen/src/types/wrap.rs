@@ -4,7 +4,6 @@
 use std::rc::Rc;
 
 use smear_compiler::graphqlx::{DefId, DefKind, Member, Model, Resolution};
-use syn::{Path, Type, parse_quote};
 
 use crate::{
   facts::Facts,
@@ -21,27 +20,19 @@ pub(crate) fn has_heap(model: &Model, member: Member<'_>) -> bool {
     .any(|&id| model.application(id).directive() == Resolution::Resolved(heap))
 }
 
-/// Wraps `(inner_ty, inner)` in `::core::option::Option<…>`.
-pub(crate) fn wrap_option(inner_ty: Type, inner: Lower) -> (Type, Lower) {
-  let ty = parse_quote!(::core::option::Option<#inner_ty>);
-  (ty, Lower::Option(Box::new(inner_ty), Rc::new(inner)))
+/// `inner` in an `Option`.
+pub(crate) fn wrap_option(inner: Lower) -> Lower {
+  Lower::Option(Rc::new(inner))
 }
 
-/// Wraps `(inner_ty, inner)` in `#box_path<…>`.
-pub(crate) fn wrap_box(box_path: &Path, inner_ty: Type, inner: Lower) -> (Type, Lower) {
-  wrap_box_rc(box_path, inner_ty, Rc::new(inner))
+/// `inner` in a `Box`.
+pub(crate) fn wrap_box(inner: Lower) -> Lower {
+  Lower::Box(Rc::new(inner))
 }
 
-/// Wraps `(inner_ty, inner)` in `#box_path<…>`, sharing an existing `Rc<Lower>`.
-pub(crate) fn wrap_box_rc(box_path: &Path, inner_ty: Type, inner: Rc<Lower>) -> (Type, Lower) {
-  let ty = parse_quote!(#box_path<#inner_ty>);
-  (ty, Lower::Box(inner))
-}
-
-/// Wraps `(elem_ty, elem)` in `#vec_path<…>`.
-pub(crate) fn wrap_vec(vec_path: &Path, elem_ty: Type, elem: Lower) -> (Type, Lower) {
-  let ty = parse_quote!(#vec_path<#elem_ty>);
-  (ty, Lower::Vec(Box::new(elem_ty), Rc::new(elem)))
+/// `element` in a `Vec`.
+pub(crate) fn wrap_vec(element: Lower) -> Lower {
+  Lower::Vec(Rc::new(element))
 }
 
 /// Collects every recursion-graph node (`Object` or `InputObject`, `@oneOf` included) held by
@@ -58,8 +49,8 @@ pub(crate) fn holds_of(
   let mut stack = vec![lower];
   while let Some(current) = stack.pop() {
     match current {
-      Lower::Option(_, inner) => stack.push(inner.as_ref()),
-      Lower::Box(_) | Lower::Vec(_, _) => {}
+      Lower::Option(inner) => stack.push(inner.as_ref()),
+      Lower::Box(_) | Lower::Vec(_) => {}
       Lower::Leaf(Leaf::Generated { def, args, .. }) => {
         if matches!(
           model.def(*def).kind(),
