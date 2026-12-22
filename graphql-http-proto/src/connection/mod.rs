@@ -366,7 +366,7 @@ impl<A: App> Connection<A> {
       }
       connection.drain(Code::GOING_AWAY, EndReason::Closed);
       match Bound::after(grace, connection.clock.mono()) {
-        Bound::AtOnce => connection.stop(),
+        Bound::AtOnce => connection.end_everything(),
         Bound::At(at) => {
           let nearest = connection.closes_at.map_or(at, |earlier| earlier.min(at));
           connection.closes_at = Some(nearest);
@@ -595,7 +595,7 @@ impl<A: App> Connection<A> {
 
   /// Ends the transport, and with it everything that runs. A shutdown alone calls this, when its
   /// grace is over: what is spared past that would end with the process.
-  fn stop(&mut self) {
+  fn end_everything(&mut self) {
     self.cut();
     self.end_outliving(EndReason::Closed);
   }

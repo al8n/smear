@@ -170,7 +170,7 @@ impl<A: App> Connection<A> {
     };
     match row.end {
       End::Cut => self.cut(),
-      End::Stop => self.stop(),
+      End::Stop => self.end_everything(),
       End::TimeOut => self.time_out(),
       End::RequestWindow => {
         if self.lags(timer, self.read, self.options.min_request_rate()) {
