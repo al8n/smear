@@ -62,6 +62,25 @@ All notable changes to Smear are documented in this file.
   - **Growth follows values:** `Def::grows()` answers `true` for a definition that reaches itself
     with a larger type argument through a type that a default or a directive's argument names, and
     `UnboundedInstantiation` reports a definition that grows through one alone at its name.
+- `smear-compiler`!: a GraphQLx union's members are types of any kind.
+  - **Members.** A scalar, an enum, an input object, an interface, a list, an instantiation, a type
+    parameter, a type alias or another union, whose own members are then the outer union's:
+    `union Json = string | f64 | [Json]`. A list member and one written with `!` are lowered, and are
+    no `smear::graphqlx::unknown-item` any more.
+  - **Three refusals,** by the `UnionMembers` rule: `DiagnosticKind::UnionMemberNonNull`
+    (`smear::graphqlx::union-member-non-null`), at a member that is non-null and at an instantiation
+    that makes one so; `DiagnosticKind::UnionCycle` (`smear::graphqlx::union-cycle`), once for each
+    group of unions that contain one another; and `DiagnosticKind::MixedUnion`
+    (`smear::graphqlx::mixed-union`), for a member no input position takes beside one no output
+    position takes. **`graphqlx::schema::UNION_MEMBER_NOT_OBJECT` is gone,** with the rule that
+    reported it. GraphQL's schema builder keeps its `SchemaErrorKind::UnionMemberNotObject`.
+  - **Duplicates.** `smear::schema::duplicate-union-member` compares flattened members, at the
+    definition and at each instantiation that makes two of them one type, and names a list.
+  - **Subtyping.** A type is a subtype of a union when it is one of a flattened member, through
+    interfaces, lists and type arguments; and a union is one when each of its members is.
+  - **Positions.** A union with an input object among its members is no output type, and what an
+    instantiation gives a union is judged where the union stands. A union is no input type yet,
+    whatever its members, and its default still has no meaning.
 - `smear-compiler`: GraphQLx type aliases analysis.
   - **Model and visitor:** `DefKind::Alias`, `Def::aliased()`, `TypeExprKind::Alias(AliasTypeExpr)`
     (`def()` and `args()`), and `Site::AliasedType`. `TypeExpr::ty()` holds the fully expanded
@@ -214,9 +233,6 @@ All notable changes to Smear are documented in this file.
     the clause over any member type, which `UnionTypeDefinition` and `UnionTypeExtension` hold, so a
     GraphQLx-only consumer builds a non-empty clause for a `Ty` that is not `Type`.
     `UnionMemberTypes` is that clause over `Type`, as before.
-- `smear-compiler`: a GraphQLx union member that is a list, or that is written with `!`, is reported
-  as `smear::graphqlx::unknown-item`, once for a file, at the member, and lowered not at all until
-  the analyzer gives it its meaning. A path member written with no `!` is lowered as before.
 - `smear-parser`!: a GraphQLx scalar, enum, interface or union definition may write a default at its
   end, after its last part, in both layers: `scalar Url = "x"`, `enum E { A B } = A`, `interface
   I { a: Int } = Impl`, `union U = A | B = A`. A union with no members writes none, since its first

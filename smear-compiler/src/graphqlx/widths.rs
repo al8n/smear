@@ -25,8 +25,8 @@
 //! values and `use` groups are walked with explicit stacks.
 //!
 //! The pass reads every item the walk keeps, whether or not lowering reaches it later, so it is
-//! also where a form with no meaning yet is found: a union's default, and a union member that is a
-//! list or written with `!`. The first of an item's, by where it starts, is what
+//! also where a form with no meaning yet is found: a union's own default. The first of an item's,
+//! by where it starts, is what
 //! [`Widths::interim`] answers, so that the walk reports it where it is written whether or not the
 //! item's extension finds its target, or its schema definition gives the schema anything.
 
@@ -197,7 +197,7 @@ impl<'p> Widths<'p> {
           if let Some(members) = union.member_types() {
             self.clause(members.where_clause());
             for member in members.target().members() {
-              self.union_member(member);
+              self.ty(member);
             }
           }
           if let Some(default) = union.default_value() {
@@ -289,7 +289,7 @@ impl<'p> Widths<'p> {
           if let Some(members) = union.member_types() {
             self.clause(members.where_clause());
             for member in members.target().members() {
-              self.union_member(member);
+              self.ty(member);
             }
           }
         }
@@ -394,24 +394,6 @@ impl<'p> Widths<'p> {
       for argument in arguments.params() {
         self.ty(argument);
       }
-    }
-  }
-
-  /// Reads a union member that is a path written with no `!`, as a path with type arguments. A
-  /// list member, or a member written with `!`, has no meaning yet: it is noted, and nothing of it
-  /// is read.
-  fn union_member<S: AsRef<[u8]>>(&mut self, member: &Type<S>) {
-    if let Type::Path(path) = member
-      && !path.required()
-    {
-      self.path(path.path());
-      if let Some(arguments) = path.type_generics() {
-        for argument in arguments.params() {
-          self.ty(argument);
-        }
-      }
-    } else {
-      self.form(*member.span());
     }
   }
 

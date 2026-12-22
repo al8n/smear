@@ -55,6 +55,7 @@ use super::{
   },
   package::{IntegerProvider, Layout, Tier},
   set::ROOT,
+  types::unions::UnionFacts,
 };
 use table::{
   AliasRow, ApplicationRow, BuiltinsRow, ContributionRow, DefRow, ExternRow, FloatRow, IntRow,
@@ -159,6 +160,9 @@ pub struct Model {
   text: String,
   /// Whether the model holds any type alias definition or alias occurrence.
   has_aliases: bool,
+  /// What each union is, found once every occurrence had its type: nothing, for a model finished
+  /// before that and for one built by hand.
+  unions: UnionFacts,
 }
 
 /// Which kind of package a package is.
@@ -222,6 +226,7 @@ impl Model {
       paths: Vec::new(),
       text: String::new(),
       has_aliases: false,
+      unions: UnionFacts::default(),
     }
   }
 
@@ -259,6 +264,12 @@ impl Model {
   #[inline]
   pub(crate) const fn has_aliases(&self) -> bool {
     self.has_aliases
+  }
+
+  /// What each union of the model is, once the type services found it, after instantiation.
+  #[inline]
+  pub(crate) const fn unions(&self) -> &UnionFacts {
+    &self.unions
   }
 
   /// How many members, type occurrences, values, applications and types it holds: the tables its

@@ -1,7 +1,6 @@
-//! A union's own default, a value of a union, and a union member that is a list or written with
-//! `!`, before the analyzer gives each its meaning: each is an item of a kind it does not know,
-//! said once for a file and at the form. Lowering says it of a default and of such a member, of
-//! which it lowers nothing, and coercion of a value, which is one unresolved row.
+//! A union's own default, and a value of a union, before the analyzer gives each its meaning: each
+//! is an item of a kind it does not know, said once for a file and at the form. Lowering says it of a
+//! default, of which it lowers nothing, and coercion of a value, which is one unresolved row.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
@@ -60,78 +59,20 @@ fn found(analysis: &Analysis) -> Vec<(&'static str, Location)> {
 }
 
 /// The default a union writes at its end is one `unknown-item` at the default, from its `=` to its
-/// value's end, and nothing else; and with a member before it that has no meaning either, the first
-/// of the two alone is said.
+/// value's end, and nothing else.
 #[test]
 fn a_unions_default_is_an_unknown_item_and_nothing_more() {
-  const TYPES: &str = "type A { a: Int }\ntype B { b: Int }\n";
-  for (union, at) in [
-    ("union U = A | B = A\n", (16, 19)),
-    ("union U = [A] | B = B\n", (10, 13)),
-  ] {
-    let text = format!("{union}{TYPES}");
-    let analysis = analyze_text(&text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(
-        UNKNOWN_ITEM,
-        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
-      )],
-      "{text:?}"
-    );
-    assert!(
-      !analysis.is_ok(),
-      "{text:?}: a reported default is an error"
-    );
-  }
-}
-
-/// A union member that is a list, or that is written with `!`, is one `unknown-item` at the member,
-/// and the first of several is the file's one report. A path member beside it is lowered as one is
-/// today.
-#[test]
-fn a_list_or_non_null_union_member_is_an_unknown_item() {
-  const TYPES: &str = "type A { a: Int }\ntype B { b: Int }\n";
-  for (members, at) in [
-    ("union U = [A] | B\n", (10, 13)),
-    ("union U = A! | B\n", (10, 12)),
-    ("union U = [A] | B!\n", (10, 13)),
-  ] {
-    let text = format!("{members}{TYPES}");
-    let analysis = analyze_text(&text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(
-        UNKNOWN_ITEM,
-        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
-      )],
-      "{text:?}"
-    );
-    assert!(!analysis.is_ok(), "{text:?}: a reported member is an error");
-  }
-}
-
-/// A form with no meaning yet that lowering never reaches is reported all the same, once, where it
-/// is written: inside an extension whose type is not found, beside the extension's own refusal. The
-/// collect walk reports it, from what the width pass found as it read the item.
-#[test]
-fn a_form_lowering_never_reaches_is_still_reported() {
-  let text = "extend union Missing = [A]\n";
+  let text = "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n";
   let analysis = analyze_text(text);
   let schema = schema_file(&analysis);
-  let unknown: Vec<Location> = found(&analysis)
-    .into_iter()
-    .filter(|(code, _)| *code == UNKNOWN_ITEM)
-    .map(|(_, location)| location)
-    .collect();
   assert_eq!(
-    unknown,
-    [Location::new(schema.get(), SimpleSpan::new(23, 26))],
-    "{text}"
+    found(&analysis),
+    [(
+      UNKNOWN_ITEM,
+      Location::new(schema.get(), SimpleSpan::new(16, 19))
+    )]
   );
-  assert!(!analysis.is_ok(), "{text}");
+  assert!(!analysis.is_ok(), "a reported default is an error");
 }
 
 /// A union's value has no meaning yet whatever is written for one, `null` among them: one
@@ -147,8 +88,7 @@ fn a_unions_value_is_an_unknown_item() {
   }
 }
 
-/// The two parser layers lower a typed form, a default, and a list or non-null union member alike:
-/// the same codes at the same places.
+/// The two parser layers lower a typed form and a default alike: the same codes at the same places.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn both_layers_agree() {
@@ -166,12 +106,8 @@ fn both_layers_agree() {
     "enum E { A B } = A\n",
     "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
     "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
-    "union U = [A] | B\ntype A { a: Int }\ntype B { b: Int }\n",
-    "union U = A! | B\ntype A { a: Int }\ntype B { b: Int }\n",
-    "union U = [A] | B!\ntype A { a: Int }\ntype B { b: Int }\n",
     "extend type Missing { f: Int = u8(1) }\n",
     "extend interface Missing { f: Int = u8(1) }\n",
-    "extend union Missing = [A]\n",
     "extend input Missing { a: u8 = u8(1) }\n",
     "type Q { a: Int }\nschema { query: Q }\nschema @d(x: u8(1)) { query: Q }\n",
   ] {

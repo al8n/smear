@@ -149,7 +149,8 @@ model_id! {
   /// definition holds derives, at each closed instantiation of a type the program writes, in the
   /// order of its occurrences, and then at each closed application of a generic directive, in
   /// application order. Last come those that checking implementations derives, definition by
-  /// definition in id order, each entry it checks in turn: the `implements` entries of the
+  /// definition in id order: for a union, the members of the unions among its members, each under
+  /// its arguments; and each entry it checks in turn: the `implements` entries of the
   /// interfaces it reads, then the interface's fields' types, and the entries and union members
   /// comparing them reads, and its fields' arguments' types, each under the type arguments that
   /// reach it, in the order first needed, each type's arguments before it; and then those that

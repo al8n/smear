@@ -14,12 +14,14 @@
 //! A scalar that is no collection is a type of every position, whatever its type arguments. A
 //! collection, a scalar `core`'s `@set` or `@map` makes one, holds values of its arguments, so they
 //! stand where it stands and are judged here, its complete type's, through every collection and
-//! list it holds: `HashMap<string, User>` is no input type. One of a kind the position does not
-//! take is reported at the deepest occurrence that writes the way to it; one in a slot the
-//! occurrence leaves to its default, at the occurrence, with a label at the default. A type
-//! parameter is a type of every position, and so is a path that names nothing, which name
-//! resolution refused. A marker is an interface: one as an argument's type is this rule's refusal,
-//! and the marker rule's beside it.
+//! list it holds: `HashMap<string, User>` is no input type. A union stands where each of its
+//! flattened members does, and each of its arguments a value of it holds: a union with an input
+//! object among its members is no output type, and no union is an input type yet, whatever its
+//! members. One of a kind the position does not take is reported at the deepest occurrence that
+//! writes the way to it; one in a slot the occurrence leaves to its default, at the occurrence,
+//! with a label at the default. A type parameter is a type of every position, and so is a path that
+//! names nothing, which name resolution refused. A marker is an interface: one as an argument's
+//! type is this rule's refusal, and the marker rule's beside it.
 //!
 //! The same rule is met after substitution. A type parameter stands where its definition puts it,
 //! through lists, collections and the definitions it is passed to, as the table of where each
@@ -62,7 +64,10 @@ use crate::graphqlx::{
   code::schema,
   diagnostic::Excerpt,
   id::dense,
-  positions::{Class, Derived, Fill, Fits, Place, Positions, default_of, named, parameter},
+  positions::{
+    Class, Derived, Fill, Fits, Place, Positions, Through, default_of, named, parameter,
+  },
+  types::unions::Sides,
 };
 
 use super::{Silence, own_contribution, supplied};
@@ -77,9 +82,9 @@ const POSITIONS: [Position; 4] = [
 ];
 
 /// Reports each member of a definition a supplied package wrote whose type's base, under its
-/// lists, names a definition its position does not take, or a collection that holds one; and each
-/// occurrence and application whose type gives a type parameter, or whose fill gives one, a type
-/// of a kind where the parameter stands does not take.
+/// lists, names a definition its position does not take, or a collection or a union that holds one;
+/// and each occurrence and application whose type gives a type parameter, or whose fill gives one,
+/// a type of a kind where the parameter stands does not take.
 ///
 /// It finds where each type parameter stands in the `begin` hook, reads who wrote each definition
 /// in the `enter_def` hook, each member's type in the `enter_member` hook, a field's arguments
@@ -336,25 +341,42 @@ impl MemberTypeKind {
       TypeExprKind::Param(_) | TypeExprKind::Unresolved | TypeExprKind::List(_) => return,
     };
     let definition = model.def(named_def);
-    if definition.collection().is_some() {
-      // A collection is a scalar, which the base check never refuses: its arguments are judged.
+    // A collection, a scalar, holds its arguments, and a union its members: what they hold is
+    // judged.
+    let container = if definition.collection().is_some() {
+      Some("collection")
+    } else if definition.kind() == DefKind::Union {
+      Some("union")
+    } else {
+      None
+    };
+    if let Some(container) = container {
       let Some(misfit) = self
         .fits
         .misfit(model, base.ty(), position.class(), Some(base.id()))
       else {
         return;
       };
-      let leaf = model.def(misfit.leaf);
-      let at = misfit.at.unwrap_or(base.id());
-      let mut report = Diagnostic::builder(position.code(), model.type_expr(at).location())
-        .message(format!(
-          "{} is typed by the collection `{}`, whose argument is {} `{}`, and {}",
-          subject(),
-          Excerpt(definition.name().as_bytes()),
+      let what = subject();
+      let name = Excerpt(definition.name().as_bytes());
+      let message = if misfit.through == Through::Direct {
+        // A union whose own members do not fit, whatever its arguments.
+        format!(
+          "{what} is typed by the {container} `{name}`, and {}",
+          position.takes()
+        )
+      } else {
+        let leaf = model.def(misfit.leaf);
+        format!(
+          "{what} is typed by the {container} `{name}`, whose argument is {} `{}`, and {}",
           named(leaf.kind()),
           Excerpt(leaf.name().as_bytes()),
           position.takes()
-        ))
+        )
+      };
+      let at = misfit.at.unwrap_or(base.id());
+      let mut report = Diagnostic::builder(position.code(), model.type_expr(at).location())
+        .message(message)
         .primary_label(position.label());
       if let Some(default) = misfit
         .filled
@@ -365,14 +387,7 @@ impl MemberTypeKind {
       cx.report(report.help(position.help()).build());
       return;
     }
-    let refused = match position.class() {
-      Class::Output => definition.kind() == DefKind::InputObject,
-      Class::Input => matches!(
-        definition.kind(),
-        DefKind::Object | DefKind::Interface | DefKind::Union
-      ),
-    };
-    if !refused {
+    if !Sides::of(definition.kind()).refuses(position.class()) {
       return;
     }
     cx.report(
@@ -452,8 +467,8 @@ impl MemberTypeKind {
           model,
           &lead,
           misfit.leaf,
-          misfit.nested && given.is_some(),
-          misfit.nested,
+          misfit.through != Through::Direct && given.is_some(),
+          misfit.through,
           &name,
           position,
         );
@@ -508,7 +523,7 @@ impl MemberTypeKind {
           &lead,
           misfit.leaf,
           false,
-          misfit.nested,
+          misfit.through,
           &name,
           position,
         );
@@ -564,24 +579,24 @@ fn verdict(
 
 /// The message for an argument a type parameter `name` takes that does not fit where it stands in
 /// `position`, of `model`: `lead`, which names who takes it, then what does not fit, of the
-/// definition `leaf`, named before the parameter, or after it when `after` is set, as lying in a
-/// collection when `nested` is set.
+/// definition `leaf`, named before the parameter, or after it when `after` is set, as lying in the
+/// collection or the union it is reached `through`.
 fn phrase(
   model: &Model,
   lead: &str,
   leaf: DefId,
   after: bool,
-  nested: bool,
+  through: Through,
   name: &Excerpt<'_>,
   position: Position,
 ) -> String {
   let leaf = model.def(leaf);
   let kind = named(leaf.kind());
   let leaf = Excerpt(leaf.name().as_bytes());
-  let thing = if nested {
-    format!("a collection whose argument is {kind} `{leaf}`")
-  } else {
-    format!("{kind} `{leaf}`")
+  let thing = match through {
+    Through::Collection => format!("a collection whose argument is {kind} `{leaf}`"),
+    Through::Union => format!("a union whose argument is {kind} `{leaf}`"),
+    Through::Direct => format!("{kind} `{leaf}`"),
   };
   let stands = position.stands();
   let takes = position.takes();

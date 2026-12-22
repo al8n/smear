@@ -463,8 +463,8 @@ fn aliases_in_unions_roots_enums_typeref_and_nonzero() {
     ValueKind::Type(user_alias)
   );
 
-  // Non-object alias as union member -> `union-member-not-object`.
-  let bad_union = analyze_one(
+  // An alias of a scalar and one of a list are members like any other.
+  let alias_union = analyze_one(
     "\
     scalar S\n\
     type SAlias = S\n\
@@ -472,13 +472,7 @@ fn aliases_in_unions_roots_enums_typeref_and_nonzero() {
     union U = SAlias | UList\n\
     type Query { u: U }\n",
   );
-  assert_eq!(
-    codes(&bad_union),
-    [
-      "smear::schema::union-member-not-object",
-      "smear::schema::union-member-not-object",
-    ]
-  );
+  assert_eq!(codes(&alias_union), Vec::<&str>::new());
 
   // Non-object alias as root operation -> `root-operation-type-not-object`.
   let bad_root = analyze_one(
@@ -1392,7 +1386,7 @@ fn discarded_args_budget_sharing_scaling_and_non_null_union() {
     ]
   );
 
-  // Non-null object alias in a union member is rejected consistently with direct `O!`.
+  // An alias of a non-null object is refused as a union's member, as `O!` is.
   let non_null_union = analyze_one(
     "\
     type O { id: i32 }\n\
@@ -1402,7 +1396,7 @@ fn discarded_args_budget_sharing_scaling_and_non_null_union() {
   );
   assert_eq!(
     codes(&non_null_union),
-    ["smear::schema::union-member-not-object"]
+    ["smear::graphqlx::union-member-non-null"]
   );
 
   // Linear scaling:
