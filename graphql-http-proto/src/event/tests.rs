@@ -60,6 +60,9 @@ fn event_and_sub_enums_carry_expected_variants_and_traits() {
     Event::OpDropped {
       reason: DropReason::Completed,
     },
+    Event::OpDropped {
+      reason: DropReason::Draining,
+    },
     Event::Stale {
       what: StaleKind::Contract,
     },

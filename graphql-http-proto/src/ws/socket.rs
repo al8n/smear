@@ -5,6 +5,7 @@ use std::{
   boxed::Box,
   collections::{BTreeMap, VecDeque},
   sync::Arc,
+  vec::Vec,
 };
 
 use ::fulmar::proto::websocket::connection::Event as Frame;
@@ -12,15 +13,19 @@ use bytes_1::Bytes;
 use graphql_proto::session::OpId;
 
 use crate::{
-  App, Connection, Instant, RequestHead,
+  App, Connection, EndReason, Instant, RequestHead, Ticket,
   binding::{BoundHandle, Pending, Prepared},
-  connection::phase::{Opened, Phase},
+  connection::{
+    phase::{Opened, Phase},
+    waits::Bound,
+  },
   fulmar::{
     build::Proto,
     respond::RespondError,
     ws_message::{Assembled, WsAssembler},
   },
   http::exchange::Running,
+  ws::close::Code,
 };
 
 /// The longest frame websocket-proto writes by itself: a control frame's header and its payload.
@@ -44,6 +49,10 @@ pub(crate) struct Socket<A: App> {
   /// The operations that wait to be opened, in arrival order. The order of `ops` is another, since
   /// an id is made of a place that is used again.
   pub(super) ready: VecDeque<OpId>,
+  /// How many octets the connection had queued once the last message of a mutation was among them.
+  /// No other operation's message counts, or a client that does not read its events would hold a
+  /// revoked socket open.
+  pub(super) last_told: u64,
 }
 
 /// How far a socket is.
@@ -54,8 +63,34 @@ pub(crate) enum State<A: App> {
   Authenticating { pending: Pending },
   /// Operations run, under this principal.
   Acked { bound: BoundHandle<A> },
+  /// It closes when the mutations that had begun are through. No principal is held, so nothing new
+  /// can be prepared. Each of those mutations has its own share.
+  Draining(Drain),
   /// Nothing more is read or said, apart from what the closing itself takes.
   Closing,
+}
+
+/// How a socket drains.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Drain {
+  /// The ticket its principal was answered for, which a revocation still names it by.
+  pub(super) ticket: Ticket,
+  /// What it closes with: that the principal is gone, or that the server is.
+  pub(super) code: Code,
+  /// What a mutation ends as that does not finish in time.
+  pub(super) why: EndReason,
+  /// How long it may take, where the grace of a shutdown is not what says that.
+  pub(super) bound: Option<Bound>,
+}
+
+impl Drain {
+  pub(crate) const fn ticket(&self) -> Ticket {
+    self.ticket
+  }
+
+  pub(crate) const fn bound(&self) -> Option<Bound> {
+    self.bound
+  }
 }
 
 /// One operation of a socket.
@@ -63,6 +98,16 @@ pub(crate) struct SocketOp<A: App> {
   /// The client's own id for it.
   pub(super) id: Box<str>,
   pub(super) stage: SocketStage<A>,
+}
+
+impl<A: App> SocketOp<A> {
+  /// Whether it is a mutation that has begun.
+  pub(super) const fn is_begun_mutation(&self) -> bool {
+    match &self.stage {
+      SocketStage::Running(run) => run.begun_mutation(),
+      SocketStage::Ready { .. } => false,
+    }
+  }
 }
 
 #[allow(
@@ -96,6 +141,7 @@ impl<A: App> Socket<A> {
       ack: false,
       ops: BTreeMap::new(),
       ready: VecDeque::new(),
+      last_told: 0,
     }
   }
 
@@ -103,15 +149,74 @@ impl<A: App> Socket<A> {
   pub(crate) const fn bound(&self) -> Option<&BoundHandle<A>> {
     match &self.state {
       State::Acked { bound } => Some(bound),
-      State::AwaitingInit | State::Authenticating { .. } | State::Closing => None,
+      State::AwaitingInit | State::Authenticating { .. } | State::Draining(_) | State::Closing => {
+        None
+      }
     }
+  }
+
+  /// How it drains, if it does.
+  pub(crate) const fn drain(&self) -> Option<&Drain> {
+    match &self.state {
+      State::Draining(drain) => Some(drain),
+      State::AwaitingInit | State::Authenticating { .. } | State::Acked { .. } | State::Closing => {
+        None
+      }
+    }
+  }
+
+  /// Gives up the principal and drains, if operations ran under one. Answers whether it does.
+  pub(super) fn start_draining(
+    &mut self,
+    code: Code,
+    why: EndReason,
+    bound: Option<Bound>,
+  ) -> bool {
+    match mem::replace(&mut self.state, State::Closing) {
+      State::Acked { bound: principal } => {
+        self.state = State::Draining(Drain {
+          ticket: principal.into_ticket(),
+          code,
+          why,
+          bound,
+        });
+        true
+      }
+      state => {
+        self.state = state;
+        false
+      }
+    }
+  }
+
+  /// The mutations that have begun.
+  pub(super) fn mutations(&self) -> impl Iterator<Item = &SocketOp<A>> {
+    self
+      .ops
+      .values()
+      .filter(|record| record.is_begun_mutation())
+  }
+
+  /// Forgets every operation but the mutations that have begun, and hands them out to be ended,
+  /// each with whether it had opened.
+  pub(super) fn take_unspared(&mut self) -> Vec<(OpId, bool)> {
+    self.ready.clear();
+    let mut ended = Vec::new();
+    self.ops.retain(|op, record| {
+      let spared = record.is_begun_mutation();
+      if !spared {
+        ended.push((*op, matches!(record.stage, SocketStage::Running(_))));
+      }
+      spared
+    });
+    ended
   }
 
   /// The question of who sent its `connection_init`, while it is open.
   pub(crate) const fn pending(&self) -> Option<&Pending> {
     match &self.state {
       State::Authenticating { pending } => Some(pending),
-      State::AwaitingInit | State::Acked { .. } | State::Closing => None,
+      State::AwaitingInit | State::Acked { .. } | State::Draining(_) | State::Closing => None,
     }
   }
 
@@ -210,6 +315,8 @@ impl<A: App> Connection<A> {
         self.feed();
       } else if self.eof {
         self.client_left();
+      } else if socket.has_drained(self.tx.written()) {
+        self.close_drained();
       } else {
         return;
       }

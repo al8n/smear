@@ -301,7 +301,8 @@ impl<A: App> Connection<A> {
   /// is spent: the application's answer to it is stale when it comes. A mutation that has begun is
   /// not cut in half. It runs on, for `drain_timeout` at most.
   ///
-  /// A WebSocket is closed at once with 4403, and what runs on it ends.
+  /// A WebSocket is closed with 4403, and what runs on it ends without a word. Only the mutations
+  /// that have begun are finished first, and nothing new starts meanwhile.
   ///
   /// Raises [`Event::Revoked`] with `reason`, which is never written to the client, or
   /// [`Event::Stale`] with [`StaleKind::Ticket`] where the ticket names nothing any more.
@@ -309,8 +310,8 @@ impl<A: App> Connection<A> {
     self.turn(now, |connection| connection.revoke(ticket, reason));
   }
 
-  /// Finishes what runs, and closes. No other request is read. A WebSocket is closed at once with
-  /// 1001, and what runs on it ends.
+  /// Finishes what runs, and closes. No other request is read. A WebSocket is closed with 1001 once
+  /// the mutations that have begun on it are finished, and everything else on it ends.
   ///
   /// `grace` after `now` the connection is closed whatever still runs, and with a zero `grace` at
   /// once. A second call may bring that nearer and never puts it off.
@@ -320,7 +321,7 @@ impl<A: App> Connection<A> {
       if let Some(http) = connection.phase.http_mut() {
         http.close();
       }
-      connection.close(Code::GOING_AWAY, EndReason::Closed);
+      connection.drain(Code::GOING_AWAY, EndReason::Closed);
       match Bound::after(grace, connection.clock.mono()) {
         Bound::AtOnce => connection.cut(),
         Bound::At(at) => {

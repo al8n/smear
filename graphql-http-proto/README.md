@@ -17,7 +17,8 @@ that principal.
 A request can also turn the connection into a WebSocket that speaks graphql-transport-ws, without
 compression. The question is then its `connection_init`. What the client sent is read before
 anything is written to it, so its `complete` stops whatever it can still stop. When the principal is
-revoked, when its credential expires and when the server shuts down, the socket closes at once.
+revoked, when its credential expires and when the server shuts down, the socket closes. A mutation
+that has begun is finished first, for a bounded time, and nothing else is.
 
 ## Principals and classes
 

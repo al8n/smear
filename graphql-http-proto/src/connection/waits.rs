@@ -56,7 +56,7 @@ pub(super) enum End {
   Close,
   /// The principal's credential has expired.
   Expired,
-  /// A mutation that was spared at a revocation had its time.
+  /// The mutations that were spared when the principal went had their time.
   Drained,
 }
 
@@ -137,12 +137,10 @@ impl<A: App> Connection<A> {
         .expiring()
         .and_then(BoundHandle::deadline)
         .map(|at| Row::until(at, End::Expired)),
-      Timer::Drain => exchange
-        .filter(|exchange| exchange.bound().is_some())
-        .and_then(|exchange| match exchange.drain {
-          Some(Bound::At(at)) => Some(Row::until(at, End::Drained)),
-          Some(Bound::AtOnce | Bound::Never) | None => None,
-        }),
+      Timer::Drain => match self.draining()? {
+        Bound::At(at) => Some(Row::until(at, End::Drained)),
+        Bound::AtOnce | Bound::Never => None,
+      },
       Timer::ShutdownGrace => self
         .closes_at
         .filter(|_| !self.is_finished())

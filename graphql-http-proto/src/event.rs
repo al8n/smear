@@ -53,6 +53,9 @@ pub enum DropReason {
   Closed,
   /// Its client completed it over its WebSocket first.
   Completed,
+  /// Its WebSocket was about to close, and started nothing new. It is reported for a `subscribe`
+  /// that was not read, and its client is not answered.
+  Draining,
 }
 
 /// One observability notice emitted by the machine and drained through `Connection::poll_event`.

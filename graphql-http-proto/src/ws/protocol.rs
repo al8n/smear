@@ -52,6 +52,7 @@ impl<A: App> Connection<A> {
   /// | `pong` | ever | nothing |
   /// | `subscribe` | before the ack | closes 4401 |
   /// | | after it | [`subscribe`](Self::subscribe) |
+  /// | | the socket drains | closes 4409 over an id in use, and is not answered otherwise |
   /// | `complete` | ever | [`complete`](Self::complete) |
   pub(super) fn read_message(&mut self, message: &Assembled) {
     let Some(socket) = self.phase.socket() else {
@@ -70,6 +71,8 @@ impl<A: App> Connection<A> {
       Ok(ClientMessage::Subscribe { id, request }) => {
         if socket.bound().is_some() {
           self.subscribe(id, request);
+        } else if socket.drain().is_some() {
+          self.subscribe_too_late(&id);
         } else {
           self.close(Code::UNAUTHORIZED, EndReason::Closed);
         }
@@ -155,6 +158,18 @@ impl<A: App> Connection<A> {
       // It was reserved just now.
       Err(PrepareRefused::NotReserved) => self.stale_operation(),
     }
+  }
+
+  /// Drops a `subscribe` to a socket that drains. Nothing of it is reserved or parsed, and a client
+  /// that reconnects sends it again.
+  fn subscribe_too_late(&mut self, id: &str) {
+    if self.ops.op_by_key(id.as_bytes()).is_some() {
+      self.close_duplicate(id);
+      return;
+    }
+    self.events.push_back(Event::OpDropped {
+      reason: DropReason::Draining,
+    });
   }
 
   /// Ends the operation that the client calls `id`, if one does. It hears nothing more of it.
@@ -277,17 +292,23 @@ impl<A: App> Connection<A> {
       .socket_mut()
       .and_then(|socket| socket.ops.remove(&op));
     self.expects(record.is_some());
-    let Some(SocketOp { id, .. }) = record else {
+    let Some(record) = record else {
       return;
     };
+    let id = &*record.id;
     match output {
       Offer::Next(written) => {
         let had_opened = self.end_op(op, EndReason::Failed, DropReason::Closed);
         self.expects(had_opened);
-        self.say_last(&id, written, false);
+        self.say_last(id, written, false);
       }
-      Offer::Complete => self.say(&mut encode::complete(&id), None),
-      Offer::Failed { written, opened } => self.say_last(&id, written, !opened),
+      Offer::Complete => self.say(&mut encode::complete(id), None),
+      Offer::Failed { written, opened } => self.say_last(id, written, !opened),
+    }
+    if record.is_begun_mutation()
+      && let Some(socket) = self.phase.socket_mut()
+    {
+      socket.last_told = self.tx.queued();
     }
   }
 }

@@ -123,6 +123,10 @@ impl<A: App> Connection<A> {
     let has_room = self.is_reading() && self.tx.under_high_water();
     let waits = unread.waits || !self.input.is_empty() || self.eof;
     assert!(
+      !(has_room && socket.has_drained(self.tx.written())),
+      "a socket that owes nothing any more was not closed"
+    );
+    assert!(
       !(has_room && waits),
       "what the client sent waits, and there is room to answer it"
     );
