@@ -1128,7 +1128,7 @@ fn one_place_reads_a_value_at_a_type() {
   let files = rust_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
   let mut lowering = 0;
   for (name, text) in &files {
-    let holds: Vec<&str> = ["List", "Object", "Map", "Set"]
+    let holds: Vec<&str> = ["List", "Object", "Map", "Set", "Variant"]
       .into_iter()
       .filter(|kind| text.contains(&format!("ValueKind::{kind}(")))
       .collect();
@@ -1145,7 +1145,7 @@ fn one_place_reads_a_value_at_a_type() {
       "`{name}` reads a value of the kinds {holds:?}: ask `values::lower`"
     );
   }
-  assert_eq!(lowering, 4, "the lowering reads each of the four kinds");
+  assert_eq!(lowering, 5, "the lowering reads each of the five kinds");
 }
 
 #[test]
@@ -1251,9 +1251,15 @@ fn refused(text: &str, options: &CodegenOptions) -> Vec<(usize, String)> {
 }
 
 /// `text` generated under `options`, which holds each of `parts`, all without spaces and without the
-/// comma that a call laid out over lines ends with.
+/// comma that a list laid out over lines ends with.
 fn holds(text: &str, options: &CodegenOptions, parts: &[&str]) -> String {
-  let plain = |text: &str| text.replace(' ', "").replace(",)", ")").replace(",]", "]");
+  let plain = |text: &str| {
+    text
+      .replace(' ', "")
+      .replace(",)", ")")
+      .replace(",]", "]")
+      .replace(",>", ">")
+  };
   let out = plain(&compact(&generate_text(text, options)));
   for part in parts {
     let part = plain(part);
@@ -1463,5 +1469,85 @@ fn defaults_that_name_the_next_twice_are_bounded() {
     &text,
     &waive_query_root().with_default_impls(true),
     &["super::app::C0::new(<super::app::I1Value as ::core::default::Default>::default()"],
+  );
+}
+
+#[test]
+fn a_unions_value_is_its_members_variant() {
+  let text = "use ^::codegen::rust\n\
+              input ByName { name: String! }\n\
+              enum Color { RED }\n\
+              scalar Day @extern(lang: \"rust\", type: \"crate::Day\") @rust(literal: \"crate::day\")\n\
+              union Filter = Int | ByName | [Int!]\n\
+              union Half = f64\n\
+              union Either = Color | ByName\n\
+              union When = Day | ByName\n\
+              input Search {\n\
+                filter: Filter! = ByName { name: \"a\" }\n\
+                limit: Filter = 5\n\
+                many: [Filter!]! = [1]\n\
+                list: Filter! = [1, 2]\n\
+                half: Half! = 5\n\
+                color: Either! = RED\n\
+                day: When! = Day(\"monday\")\n\
+              }\n";
+  holds(
+    text,
+    &waive_query_root(),
+    &[
+      "super::app::Filter::ByName(super::app::ByName::new(\
+       <::packvec::Utf8Bytes>::from_static(\"a\")))",
+      "::core::option::Option::Some(super::app::Filter::Int(5i32))",
+      "vec![super::app::Filter::Int(1i32)]",
+      "super::app::Filter::IntList(::std::vec![1i32, 2i32])",
+      "super::app::Half::F64(5.0f64)",
+      "super::app::Either::Color(super::app::Color::Red)",
+      "super::app::When::Day(crate::day(\"monday\"))",
+    ],
+  );
+}
+
+#[test]
+fn the_member_smear_chose_is_the_variant() {
+  // Both are lists, and what the literal holds says which.
+  holds(
+    "union L = [Int!] | [String!]\ninput I { l: L! = [\"a\"]  n: L! = [1] }\n",
+    &waive_query_root(),
+    &[
+      "super::app::L::StringList(::std::vec![<::packvec::Utf8Bytes>::from_static(\"a\")])",
+      "super::app::L::IntList(::std::vec![1i32])",
+    ],
+  );
+}
+
+#[test]
+fn a_nested_union_nests() {
+  holds(
+    "input ByName { name: String! }\nunion In = Int | String\nunion Out = In | ByName\n\
+     input I { o: Out! = 5 }\n",
+    &waive_query_root(),
+    &["super::app::Out::In(super::app::In::Int(5i32))"],
+  );
+}
+
+#[test]
+fn a_generic_unions_value() {
+  holds(
+    "input ByName { name: String! }\nunion E<A, B> = A | B\n\
+     input I { e: E<ByName, Int>! = ByName { name: \"a\" } }\n",
+    &waive_query_root(),
+    &[
+      "super::app::E::<::core::option::Option<super::app::ByName>, \
+       ::core::option::Option<::core::primitive::i32>>::A(super::app::ByName::new(",
+    ],
+  );
+}
+
+#[test]
+fn a_generic_unions_own_default() {
+  holds(
+    "union E<A, B> = A | B = A\ntype T { e: E<Int, String>! }\ntype Q { t: T! = {} }\n",
+    &waive_query_root().with_default_impls(true),
+    &["::A(0i32)", "Default for T"],
   );
 }

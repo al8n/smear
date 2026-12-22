@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use heck::ToLowerCamelCase;
 use smear_compiler::graphqlx::{
   Cx, DefId, Diagnostic, MemberId, Model, ModuleId, PackageId, PackageKind, TypeExprId,
   TypeExprKind,
@@ -693,19 +694,6 @@ fn name_union_members(
           }
           None => collide::no_identifier(cx, &name, "member", written.location(), HELP_ESCAPE),
         },
-        Err(part) if matches!(model.type_expr(part).kind(), TypeExprKind::List(_)) => {
-          let kind = DiagnosticKind::Unsupported;
-          cx.report(
-            Diagnostic::builder(kind.code(), written.location())
-              .severity(kind.severity())
-              .message(format!(
-                "this release names no variant after a list, here `{}`",
-                spelled(model, part)
-              ))
-              .help("hold the list in a field of an object, and make the object the member")
-              .build(),
-          );
-        }
         Err(part) if matches!(model.type_expr(part).kind(), TypeExprKind::Alias(_)) => {
           let kind = DiagnosticKind::Unsupported;
           cx.report(
@@ -728,20 +716,29 @@ fn name_union_members(
 }
 
 /// The name of the variant that `member` is: the last segment of its path, then its written
-/// arguments' names, each a variant's own, and each definition's Rust name where the schema's own
-/// name is written. Else the part that has no name: a list, a type alias, or one that
-/// does not resolve.
+/// arguments' names, each a variant's own, `List` after a list's element, and each definition's Rust
+/// name in `defs` where the schema's own name is written. Else the part that has no name: a type alias,
+/// or one that does not resolve.
 fn member_name(
   model: &Model,
   defs: &BTreeMap<DefId, SafeIdent>,
   member: TypeExprId,
 ) -> Result<String, TypeExprId> {
   let mut name = String::new();
-  let mut stack = vec![member];
-  while let Some(id) = stack.pop() {
+  // `None` stands after a list's element.
+  let mut stack = vec![Some(member)];
+  while let Some(next) = stack.pop() {
     #[cfg(test)]
     crate::steps::tick();
+    let Some(id) = next else {
+      name.push_str("List");
+      continue;
+    };
     let part = model.type_expr(id);
+    if let TypeExprKind::List(element) = part.kind() {
+      stack.extend([None, Some(element)]);
+      continue;
+    }
     let last = part.path().and_then(|path| path.segments().last().copied());
     let written = model.name(last.ok_or(id)?);
     let own = match part.kind() {
@@ -754,9 +751,16 @@ fn member_name(
     let own = own.map(|own| own.ident().unraw().to_string());
     let part_name = camel(own.as_deref().unwrap_or(written)).ok_or(id)?;
     name.push_str(&part_name.ident().unraw().to_string());
-    stack.extend(part.written_args().iter().rev());
+    stack.extend(part.written_args().iter().rev().copied().map(Some));
   }
   Ok(name)
+}
+
+/// The name of `member`, a union's, as the field of the OneOf input object that the union stands for:
+/// what the schema writes, and no Rust name, in lowerCamelCase.
+pub(crate) fn member_key(model: &Model, member: TypeExprId) -> Option<String> {
+  let name = member_name(model, &BTreeMap::new(), member).ok()?;
+  Some(name.to_lower_camel_case())
 }
 
 /// `ty` as the schema writes it, but for a path before a name.

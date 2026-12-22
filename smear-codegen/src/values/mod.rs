@@ -15,7 +15,7 @@ use proc_macro2::Span;
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
   Collection, Def, DefId, DefKind, Diagnostic, LiteralKind, MemberId, Model, ObjectEntry, TyId,
-  TyKind, ValueId, ValueKind,
+  TyKind, ValueId, ValueKind, VariantValue,
 };
 use smear_lexer::decode_string_value_to_string;
 use syn::{
@@ -1124,7 +1124,7 @@ fn dispatch_set(
   Ok(())
 }
 
-/// Dispatches a value of a generated item: unit enum, `@oneOf` value enum, or input object struct.
+/// Dispatches a value of a generated item: a unit enum, a union, a `@oneOf` value enum, or a struct.
 fn dispatch_generated(
   cx: &GenCx<'_, '_>,
   value_id: ValueId,
@@ -1153,9 +1153,10 @@ fn dispatch_generated(
       results.push(ValueResult::new(expr, true, depth));
       Ok(())
     }
-    ValueKind::Object(_) if cx.place(def_id).is_elsewhere() => {
+    ValueKind::Object(_) | ValueKind::Variant(_) if cx.place(def_id).is_elsewhere() => {
       Err(value_elsewhere(cx, def_id, value.location()))
     }
+    ValueKind::Variant(chosen) => dispatch_member(cx, value_id, def_id, args, chosen, work),
     ValueKind::Object(entries) => {
       // The literal writes its type's arguments, which may be larger than any position's: each
       // level of a chain can double them. Asked before either arm writes one.
@@ -1172,6 +1173,49 @@ fn dispatch_generated(
     }
     _ => Err(unlowered_value(model, value_id)),
   }
+}
+
+/// Dispatches a value of the union `union` to the variant of the member that smear chose, with the
+/// union's arguments in place of its parameters: with what is written of it, or, for a name alone, at
+/// the member's own default.
+fn dispatch_member(
+  cx: &GenCx<'_, '_>,
+  value_id: ValueId,
+  union: DefId,
+  args: &[Rc<Lower>],
+  chosen: VariantValue,
+  work: &mut Vec<Task>,
+) -> Result<(), Refused> {
+  let model = cx.model();
+  let value = model.value(value_id);
+  if !args.is_empty()
+    && let Some(excess) = size::excess(model, value.ty())
+  {
+    return Err(Refused::report(size::refusal(excess, value.location())));
+  }
+  let member = chosen
+    .index()
+    .and_then(|index| model.def(union).union_members().get(index as usize))
+    .copied()
+    .ok_or_else(|| unlowered_value(model, value_id))?;
+  let held = cx.union_type(member).ok_or(Refused::Missing)?;
+  let recipe = substitute_lower(held.lower(), union, args);
+  let render = cx.render();
+  work.push(Task::BuildOneOf {
+    enum_path: cx.path_to(union).ok_or(Refused::Missing)?,
+    rendered_args: args
+      .iter()
+      .map(|arg| render.ty(arg))
+      .collect::<Option<Vec<Type>>>()
+      .ok_or(Refused::Missing)?,
+    variant: cx.union_variant(member).cloned().ok_or(Refused::Missing)?,
+    deprecated: false,
+  });
+  work.push(match chosen.value() {
+    Some(value_id) => Task::Lower { value_id, recipe },
+    None => type_default::named(chosen.member(), recipe, value.location()),
+  });
+  Ok(())
 }
 
 /// Dispatches a value of the interface `interface` to the variant of its value enum that holds the
