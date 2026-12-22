@@ -6812,6 +6812,7 @@ fn an_executor_over_a_non_sync_document_is_not_send() {
 
   use bytes_1::Bytes;
 
+  use super::split::ExecState;
   use crate::{Executor, Leaf, Owned, Values};
 
   struct SendSpace;
@@ -6862,6 +6863,10 @@ fn an_executor_over_a_non_sync_document_is_not_send() {
   <Executor<'static, Cell<u8>, SendSpace, Owned<Cell<u8>>> as NotSend<_>>::check();
   <Executor<'_, Cell<u8>, SendSpace> as NotSend<_>>::check();
   <Executor<'static, Rc<str>, SendSpace, Owned<Rc<str>>> as NotSend<_>>::check();
+  // An executor's own handle on such a document, an `Arc` or a reference, is `!Send` by itself, so
+  // the executor rows never reach the bound on a kept pointer's `Send`. The state alone holds kept
+  // pointers and no handle.
+  <ExecState<'static, Cell<u8>, SendSpace, Owned<Cell<u8>>> as NotSend<_>>::check();
   #[cfg(feature = "std")]
   <Executor<
     'static,
