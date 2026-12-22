@@ -2960,11 +2960,12 @@ fn a_limit_on_a_lone_value_decides_nothing_else() {
   // `A` grows, so whether it has a default turns on whether `A<i32>` is written. Each program's
   // literals take the whole of `Limits::max_values`, so the row under `xs`'s default is one too
   // many.
-  for (value, literals) in [("A", 3), ("A {}", 3)] {
+  for (ty, value, literals) in [("[I]", "A", 3), ("J", "B { i: A }", 4)] {
     let text = format!(
       "interface I {{ n: i32 }}\n\
        type A<X = i32> implements I {{ n: i32 = 0  more: A<[X]> }}\n\
-       type Q {{ xs: [I] = {value} }}\ntype R {{ q: Q! }}\ntype S {{ r: R! = {{}} }}\n\
+       interface J {{ i: I }}\ntype B implements J {{ i: I }}\n\
+       type Q {{ xs: {ty} = {value} }}\ntype R {{ q: Q! }}\ntype S {{ r: R! = {{}} }}\n\
        type Query {{ s: S }}\n"
     );
     let free = analyze_text(&text);
@@ -2978,7 +2979,12 @@ fn a_limit_on_a_lone_value_decides_nothing_else() {
       places(&analysis),
       [(
         LIMIT,
-        after(schema_file(&analysis), &text, "xs: [I] = ", value)
+        after(
+          schema_file(&analysis),
+          &text,
+          &format!("xs: {ty} = "),
+          value
+        )
       )],
       "{value}"
     );
@@ -3018,6 +3024,44 @@ fn a_custom_scalar_keeps_the_object_without_its_type() {
   assert_eq!(entries.len(), 3);
   for entry in entries {
     assert_eq!(text(entry.value()), "{ a: 1 }");
+  }
+}
+
+#[test]
+fn a_name_under_a_parameter_is_refused_where_it_is_instantiated() {
+  // `RED` is right where it is written, a value of `Color`, and is no type.
+  const TYPES: &str = "enum Color { RED }\ninterface Shape { x: i32 }\n\
+                       type Impl<U> implements Shape { x: i32  u: U }\n\
+                       type Pair<P, S> { first: P  second: S }\n";
+  for (ty, value) in [
+    ("V", "RED"),
+    ("[V]", "[RED]"),
+    ("[V]", "RED"),
+    ("Pair<V, i32>", "{ first: RED }"),
+    // A type that no default fills: under `Color` it is a name that is none of its values.
+    ("V", "Impl"),
+  ] {
+    let text = format!(
+      "{TYPES}type G<V = Color> {{ c: {ty} = {value} }}\ntype Query {{ a: G<Color>  b: G<Shape> }}\n"
+    );
+    let analysis = analyze_text(&text);
+    let schema = schema_file(&analysis);
+    let refused = (INVALID_DEFAULT, after(schema, &text, "b: ", "G<Shape>"));
+    let found: Vec<(&'static str, Location)> = places(&analysis)
+      .into_iter()
+      .filter(|&(_, at): &(&'static str, Location)| at == refused.1)
+      .collect();
+    assert_eq!(found, [refused], "{ty} = {value}");
+    assert!(
+      codes(&analysis)
+        .iter()
+        .all(|&code: &&'static str| code == INVALID_DEFAULT),
+      "{ty} = {value}: {:?}",
+      analysis.diagnostics()
+    );
+    if value != "Impl" {
+      assert_eq!(codes(&analysis).len(), 1, "{ty} = {value}");
+    }
   }
 }
 

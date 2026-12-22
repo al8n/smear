@@ -542,7 +542,7 @@ use classify::{
 use constant::{ConstField, ConstMismatch, ConstValKind, Constants, KeptRead, ReadAt};
 use defaults::{Defaults, Leaning, LeaningObject, LeaningPath};
 use expr::{ExprState, OperandHead};
-use forms::Paths;
+use forms::{KeptNode, Paths};
 use number::{Float, Scanned};
 use reading::{Reading, TreeEnv, TreeRead};
 use spelling::Growth;
@@ -5598,7 +5598,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           && (ty.is_some_and(|ty: TyId| !self.builder.ty_closed(ty))
             || self.is_open_under(node, read))
         {
-          self.paths.kept.push(node);
+          self.paths.kept.push(KeptNode { node, ty });
         }
         self.literal(id, node, tree);
         self.path(id, raw.kind);
@@ -5642,7 +5642,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         };
         if let Err(budget) = paid {
           self.path(id, raw.kind);
-          self.leave_unread(node, tree);
+          self.leave_unread(making, tree);
           self.lone_limit(at, budget);
         } else {
           let from = self.items.len();
@@ -5775,7 +5775,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           && let Err(budget) = self.charge_rows(1)
         {
           let at = self.form_at(making, tree);
-          self.leave_unread(node, tree);
+          self.leave_unread(making, tree);
           self.variant_limit(at, budget);
           return;
         }
@@ -5792,12 +5792,13 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Notes that a limit keeps what is under `node`, one of `tree`'s, from being made: a path there
+  /// Notes that a limit keeps what is under `making`'s node, one of `tree`'s, from being made: a path there
   /// may still be read as a type, by what asks which types have a default, and what it could make
   /// counts as written, as under a node kept as it was written.
-  fn leave_unread(&mut self, node: u32, tree: RawTree) {
+  fn leave_unread(&mut self, making: Making, tree: RawTree) {
+    let Making { node, ty, .. } = making;
     if tree.leans {
-      self.paths.kept.push(node);
+      self.paths.kept.push(KeptNode { node, ty });
     }
   }
 
