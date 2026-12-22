@@ -2,17 +2,22 @@
 //! after every call, before the next one could settle what the last forgot.
 
 mod ack;
+mod answers;
 mod clock;
 
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
-use graphql_http_proto::{Connection, Event, Options, SchemaSet, Transmit, TransportState};
+use graphql_http_proto::{Connection, Event, Options, Ticket, Transmit, TransportState};
 
 pub use ack::Ack;
 use ack::Rng;
+pub use answers::{Seen, who, who_until};
 use clock::{TestClock, millis};
 
-use crate::app::TestApp;
+use crate::app::{Classes, TestApp, TestHandler};
+
+/// How many fields one poll may lend.
+const BUDGET: usize = 32;
 
 pub struct Harness {
   connection: Connection<TestApp>,
@@ -23,12 +28,16 @@ pub struct Harness {
   unread: Vec<u8>,
   output: Vec<u8>,
   events: Vec<Event>,
+  seen: Vec<Seen>,
+  /// The questions that are open, the oldest first.
+  open: VecDeque<Ticket>,
+  handler: TestHandler,
 }
 
 impl Harness {
   pub fn new(options: Options) -> Self {
     let clock = TestClock::new();
-    let schemas = Arc::new(SchemaSet::new());
+    let schemas = Arc::clone(&Classes::get().set);
     let connection = Connection::new(Arc::new(options), schemas, clock.now());
     Self::drive(connection, clock)
   }
@@ -48,6 +57,9 @@ impl Harness {
       unread: Vec::new(),
       output: Vec::new(),
       events: Vec::new(),
+      seen: Vec::new(),
+      open: VecDeque::new(),
+      handler: TestHandler::default(),
     };
     harness.assert_invariants();
     harness.run();
@@ -59,15 +71,39 @@ impl Harness {
     self.connection.assert_invariants();
   }
 
+  /// Polls once.
+  fn poll(&mut self) -> usize {
+    let now = self.clock.now();
+    let lent = self.connection.poll_resolve(now, &mut self.handler, BUDGET);
+    self.assert_invariants();
+    while let Some(action) = self.connection.poll_action() {
+      let seen = Seen::from(&action);
+      if let Seen::Authenticate { ticket } = seen {
+        self.open.push_back(ticket);
+      }
+      self.seen.push(seen);
+    }
+    while let Some(event) = self.connection.poll_event() {
+      self.events.push(event);
+    }
+    lent
+  }
+
+  /// Checks that there is nothing left to do: one more poll does nothing.
+  fn assert_quiet(&mut self) {
+    let before = (self.seen.len(), self.events.len(), self.queued());
+    assert_eq!(self.poll(), 0, "a field was left to lend");
+    let after = (self.seen.len(), self.events.len(), self.queued());
+    assert_eq!(before, after, "a quiet connection had something to do");
+  }
+
   /// One turn of the loop: what the machine asks for, then the level, then what it wants written.
   fn turn(&mut self) {
     loop {
-      assert!(
-        self.connection.poll_action().is_none(),
-        "a head asks nothing of the driver"
-      );
-      while let Some(event) = self.connection.poll_event() {
-        self.events.push(event);
+      let mut polls = 0;
+      while self.poll() == BUDGET || self.connection.wants_poll() {
+        polls += 1;
+        assert!(polls < 10_000, "a poll never does what it is wanted for");
       }
       if matches!(
         self.connection.transport(),
@@ -98,21 +134,32 @@ impl Harness {
     self.assert_invariants();
   }
 
-  /// Turns the loop, and gives the connection what waits in the socket while it has room.
+  /// Reads once from the socket, if something waits there and the connection has room.
+  fn read(&mut self) -> bool {
+    if self.unread.is_empty() {
+      return false;
+    }
+    let Some(buffer) = self.connection.read_buffer() else {
+      return false;
+    };
+    let n = buffer.len().min(self.unread.len());
+    buffer[..n].copy_from_slice(&self.unread[..n]);
+    self.unread.drain(..n);
+    self.connection.handle_read(self.clock.now(), n);
+    self.assert_invariants();
+    true
+  }
+
+  /// Turns the loop until nothing is left to do. What waits in the socket is read before anything
+  /// else, so that a loop that runs late reports it before it asks what else is due.
   fn run(&mut self) {
     loop {
+      let read = self.read();
       self.turn();
-      if self.unread.is_empty() {
+      self.assert_quiet();
+      if !read && (self.unread.is_empty() || !self.read_buffer_open()) {
         return;
       }
-      let Some(buffer) = self.connection.read_buffer() else {
-        return;
-      };
-      let n = buffer.len().min(self.unread.len());
-      buffer[..n].copy_from_slice(&self.unread[..n]);
-      self.unread.drain(..n);
-      self.connection.handle_read(self.clock.now(), n);
-      self.assert_invariants();
     }
   }
 
@@ -191,6 +238,11 @@ impl Harness {
   /// All that was written.
   pub fn output(&self) -> &[u8] {
     &self.output
+  }
+
+  /// All that was written since the last call, as text.
+  pub fn take_output(&mut self) -> String {
+    String::from_utf8(core::mem::take(&mut self.output)).unwrap()
   }
 
   pub fn events(&self) -> &[Event] {

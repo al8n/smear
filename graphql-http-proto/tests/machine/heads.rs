@@ -5,12 +5,11 @@ use graphql_http_proto::{Event, LimitKind, Options, RoutePath, TransportState};
 use crate::{
   harness::{Harness, assert_output, check, every_split},
   reply::{
-    ACCEPT, CLOSE, NO_BODY, VARY, VARY_DOWNLOAD, answers, not_found, not_implemented, reply,
+    ACCEPT, CLOSE, JSON, NO_BODY, VARY, VARY_DOWNLOAD, answers, is_admitted, not_found, reply,
     request, statuses, unsupported,
   },
 };
 
-const JSON: &str = "Content-Type: application/json";
 const EMPTY: &str = "Content-Length: 0";
 const ALLOW: &str = "Allow: GET, POST, OPTIONS";
 const ALLOW_DOWNLOAD: &str = "Allow: GET, HEAD, OPTIONS";
@@ -125,11 +124,7 @@ fn these_types_are_accepted() {
     "Content-Type: Application/JSON; Charset=UTF-8",
     "Content-Type: application/json;charset=\"utf-8\"",
   ] {
-    open(
-      Options::new,
-      request("POST /graphql", &[EMPTY, media]),
-      &not_implemented(),
-    );
+    is_admitted(Options::new, request("POST /graphql", &[EMPTY, media]));
   }
 }
 
@@ -144,13 +139,12 @@ fn a_coded_body_is_415_and_says_so() {
       "",
     ),
   );
-  open(
+  is_admitted(
     Options::new,
     request(
       "POST /graphql",
       &[EMPTY, JSON, "Content-Encoding: identity"],
     ),
-    &not_implemented(),
   );
 }
 
@@ -196,10 +190,9 @@ fn a_declared_length_over_the_limit_is_413() {
     },
     &reply("413 Content Too Large", &[NO_BODY, VARY, CLOSE], ""),
   );
-  open(
+  is_admitted(
     Options::new,
     request("POST /graphql", &[JSON, "Content-Length: 1048576"]),
-    &not_implemented(),
   );
 }
 
@@ -211,10 +204,9 @@ fn csrf_on_get() {
     request("GET /graphql?query=x", &[]),
     &reply("400 Bad Request", &[NO_BODY, VARY], ""),
   );
-  open(
+  is_admitted(
     options,
     request("GET /graphql?query=x", &["GraphQL-Require-Preflight: 1"]),
-    &not_implemented(),
   );
 }
 
@@ -306,12 +298,13 @@ fn every_split_gives_the_same_octets() {
     "{}".to_owned(),
   ]
   .concat();
-  let expected = [unsupported(), not_found(), not_implemented()].concat();
+  let expected = [unsupported(), not_found()].concat();
   every_split(input.as_bytes(), 1, |cuts| {
     let mut harness = Harness::new(Options::new());
     harness.feed_split(input.as_bytes(), cuts);
     assert_output(&harness, &expected, &format!("cut at {cuts:?}"));
     assert_eq!(harness.transport(), TransportState::Open);
-    assert_eq!(statuses(&harness), [415, 404, 501]);
+    assert_eq!(statuses(&harness), [415, 404]);
+    assert_eq!(harness.tickets().len(), 1, "cut at {cuts:?}");
   });
 }
