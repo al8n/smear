@@ -13,39 +13,39 @@ use crate::{
   },
 };
 
-const ETAG: &str = "ETag: \"x\"";
+pub const ETAG: &str = "ETag: \"x\"";
 /// A day before the harness's clock, that day, and two days before.
-const MODIFIED: &str = "Last-Modified: Mon, 13 Nov 2023 22:13:20 GMT";
+pub const MODIFIED: &str = "Last-Modified: Mon, 13 Nov 2023 22:13:20 GMT";
 const YESTERDAY: &str = "Mon, 13 Nov 2023 22:13:20 GMT";
 const TODAY: &str = "Tue, 14 Nov 2023 22:13:20 GMT";
 const EARLIER: &str = "Sun, 12 Nov 2023 22:13:20 GMT";
 const NOW: i64 = 1_700_000_000;
 const RANGES: &str = "Accept-Ranges: bytes";
-const TYPE: &str = "Content-Type: application/octet-stream";
+pub const TYPE: &str = "Content-Type: application/octet-stream";
 const LENGTH: &str = "Content-Length: 1000";
 const CHUNKED: &str = "Transfer-Encoding: chunked";
-const GET: &str = "GET /files/a";
+pub const GET: &str = "GET /files/a";
 
 const STALE: Event = Event::Stale {
   what: StaleKind::Download,
 };
 
 /// What the application answers an opening with.
-type Opening = Result<DownloadScript, DownloadError>;
+pub type Opening = Result<DownloadScript, DownloadError>;
 
-fn options() -> Options {
+pub fn options() -> Options {
   Options::new().with_download_prefix(RoutePath::new("/files").unwrap())
 }
 
 /// The octets of a file with this length.
-fn octets(length: usize) -> Vec<u8> {
+pub fn octets(length: usize) -> Vec<u8> {
   (0..length)
     .map(|i| u8::try_from((i * 7 + 3) % 251).unwrap())
     .collect()
 }
 
 /// A file with this length, which it states.
-fn file_of(length: usize) -> DownloadScript {
+pub fn file_of(length: usize) -> DownloadScript {
   DownloadScript {
     representation: Representation {
       content_type: Box::from(&b"application/octet-stream"[..]),
@@ -62,18 +62,18 @@ fn file_of(length: usize) -> DownloadScript {
   }
 }
 
-fn file() -> DownloadScript {
+pub fn file() -> DownloadScript {
   file_of(1_000)
 }
 
 /// `file`, with its representation changed by `change`.
-fn with(change: impl FnOnce(&mut Representation)) -> DownloadScript {
+pub fn with(change: impl FnOnce(&mut Representation)) -> DownloadScript {
   let mut script = file();
   change(&mut script.representation);
   script
 }
 
-fn unknown_length() -> DownloadScript {
+pub fn unknown_length() -> DownloadScript {
   with(|file| file.body = Body::Pull { length: None })
 }
 
@@ -83,7 +83,13 @@ fn extra(name: &str, value: &[u8]) -> (Box<str>, Box<[u8]>) {
 
 /// Sends `input` in the pieces that `cuts` makes, and answers every question of who sent it. The
 /// openings are answered from `scripts`, in order.
-fn serve(options: Options, ack: Ack, input: &[u8], cuts: &[usize], scripts: &[Opening]) -> Harness {
+pub fn serve(
+  options: Options,
+  ack: Ack,
+  input: &[u8],
+  cuts: &[usize],
+  scripts: &[Opening],
+) -> Harness {
   let mut harness = Harness::new(options);
   harness.set_ack(ack);
   for script in scripts {
@@ -97,14 +103,14 @@ fn serve(options: Options, ack: Ack, input: &[u8], cuts: &[usize], scripts: &[Op
 }
 
 /// How often what the application opened was released, by what it was asked.
-fn closes(harness: &Harness) -> usize {
+pub fn closes(harness: &Harness) -> usize {
   let seen = harness.actions().iter();
   seen
     .filter(|seen| matches!(seen, Seen::CloseDownload { .. }))
     .count()
 }
 
-fn reads(harness: &Harness) -> Vec<(u64, u32)> {
+pub fn reads(harness: &Harness) -> Vec<(u64, u32)> {
   let seen = harness.actions().iter();
   seen
     .filter_map(|seen| match seen {
@@ -114,9 +120,23 @@ fn reads(harness: &Harness) -> Vec<(u64, u32)> {
     .collect()
 }
 
+/// The same file, which the driver puts into the transport itself. `None` for one whose length is
+/// not known.
+pub fn spliced(script: &DownloadScript) -> Option<DownloadScript> {
+  let Body::Pull {
+    length: Some(length),
+  } = script.representation.body
+  else {
+    return None;
+  };
+  let mut script = script.clone();
+  script.representation.body = Body::Splice { length };
+  Some(script)
+}
+
 /// Checks that `input` is answered with `expected` and leaves the connection at `level`, however
-/// the client's octets come and however the server's go. Every file that was opened is released
-/// once.
+/// the client's octets come and however the server's go, and whether the files are pulled or
+/// spliced. Every file that was opened is released once.
 fn answered(
   options: impl Fn() -> Options,
   input: &str,
@@ -126,7 +146,7 @@ fn answered(
 ) {
   let input = input.as_bytes();
   let opened = scripts.iter().filter(|script| script.is_ok()).count();
-  let check = |ack: Ack, cuts: &[usize]| {
+  let check = |ack: Ack, cuts: &[usize], scripts: &[Opening]| {
     let harness = serve(options(), ack, input, cuts, scripts);
     assert!(
       harness.output() == expected,
@@ -138,11 +158,20 @@ fn answered(
     assert_eq!(harness.open_files(), 0);
     assert_eq!(closes(&harness), opened);
   };
-  for seed in 0..8 {
-    check(Ack::Pieces { seed }, &[]);
+  let splices: Option<Vec<Opening>> = scripts
+    .iter()
+    .map(|script| match script {
+      Ok(script) => spliced(script).map(Ok),
+      Err(error) => Some(Err(*error)),
+    })
+    .collect();
+  for scripts in [Some(scripts), splices.as_deref()].into_iter().flatten() {
+    for seed in 0..8 {
+      check(Ack::Pieces { seed }, &[], scripts);
+    }
+    check(Ack::Whole, &[], scripts);
   }
-  check(Ack::Whole, &[]);
-  every_split(input, 7, |cuts| check(Ack::Whole, cuts));
+  every_split(input, 7, |cuts| check(Ack::Whole, cuts, scripts));
 }
 
 /// [`answered`] for one GET with `fields` of the file `script`.
@@ -157,14 +186,14 @@ fn get(fields: &[&str], script: &DownloadScript, expected: &[u8]) {
 }
 
 /// A response with `status`, `fields` and `body`.
-fn response(status: &str, fields: &[&str], body: &[u8]) -> Vec<u8> {
+pub fn response(status: &str, fields: &[&str], body: &[u8]) -> Vec<u8> {
   let mut out = reply(status, fields, "").into_bytes();
   out.extend_from_slice(body);
   out
 }
 
 /// The 200 with all of [`file`].
-fn whole() -> Vec<u8> {
+pub fn whole() -> Vec<u8> {
   let fields = [ETAG, MODIFIED, RANGES, TYPE, LENGTH, VARY_DOWNLOAD];
   response("200 OK", &fields, &octets(1_000))
 }
@@ -406,7 +435,7 @@ fn an_empty_file() {
 }
 
 /// A request over HTTP/1.0.
-fn old(request: &str) -> String {
+pub fn old(request: &str) -> String {
   request.replacen("HTTP/1.1", "HTTP/1.0", 1)
 }
 

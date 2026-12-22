@@ -8,10 +8,11 @@ use graphql_http_proto::{
 
 use crate::{
   app::{Class, TestValue},
-  harness::{Harness, Who, check, who, who_until},
+  downloads,
+  harness::{Ack, DownloadScript, Harness, Reads, Who, check, who, who_until},
   reply::{
-    CLOSE, G, NO_BODY, SLOW, VARY, asks_for, hello, json, post, post_head, post_hello, reply,
-    request, statuses,
+    CLOSE, G, NO_BODY, SLOW, VARY, VARY_DOWNLOAD, asks_for, hello, json, post, post_head,
+    post_hello, reply, request, statuses,
   },
 };
 
@@ -444,4 +445,127 @@ fn an_expiry_the_clock_cannot_reach() {
     output.ends_with(r#"{"data":{"hello":"world"}}"#),
     "{output}"
   );
+}
+
+/// A GET of a file under a credential that expires after 5 s. It is opened from `script`, or not
+/// yet.
+fn download_until(options: Options, script: Option<DownloadScript>) -> Harness {
+  let mut harness = Harness::new(options);
+  if let Some(script) = script {
+    harness.download(Ok(script));
+  }
+  harness.feed(request(downloads::GET, &[]).as_bytes());
+  let expiry = Expiry {
+    unix: 1_700_000_005,
+    challenge: Challenge::new(b"Bearer").unwrap(),
+  };
+  harness.authenticate(who_until(Class::Operator, Some(expiry)));
+  harness
+}
+
+/// A file that the application reads when the row says so.
+fn held() -> DownloadScript {
+  let mut script = downloads::file();
+  script.reads = Reads::Hold;
+  script
+}
+
+const STALE_DOWNLOAD: Event = Event::Stale {
+  what: StaleKind::Download,
+};
+
+/// Checks that `harness` has written `status` with `fields` before `close` and nothing of a file,
+/// which is opened only now.
+fn assert_refused(mut harness: Harness, status: &str, fields: &[&str]) {
+  let mut all = fields.to_vec();
+  all.extend([NO_BODY, VARY_DOWNLOAD, CLOSE]);
+  let expected = reply(status, &all, "");
+  assert_eq!(harness.transport(), TransportState::CloseAfterFlush);
+  assert_eq!(downloads::closes(&harness), 0);
+  harness.download(Ok(downloads::file()));
+  assert_eq!(harness.take_output(), expected);
+  assert_eq!(harness.raised(STALE_DOWNLOAD), 1);
+  assert_eq!(downloads::closes(&harness), 1);
+}
+
+#[test]
+fn revoked_before_the_head() {
+  let mut harness = download_until(downloads::options(), None);
+  let ticket = harness.last_ticket();
+  harness.revoke(ticket, "withdrawn");
+  assert_refused(harness, "403 Forbidden", &[]);
+}
+
+#[test]
+fn revoked_in_flight() {
+  let mut chunked = downloads::unknown_length();
+  chunked.reads = Reads::Hold;
+  let spliced = downloads::spliced(&downloads::file()).unwrap();
+  for script in [spliced, chunked] {
+    let mut harness = Harness::new(downloads::options());
+    harness.set_ack(Ack::Hold);
+    harness.download(Ok(script));
+    harness.feed(request(downloads::GET, &[]).as_bytes());
+    harness.authenticate(who(Class::Operator));
+    harness.ack(harness.queued());
+    harness.take_output_octets();
+    let ticket = harness.last_ticket();
+    harness.revoke(ticket, "withdrawn");
+    harness.set_ack(Ack::Whole);
+    harness.tick();
+    assert_eq!(harness.transport(), TransportState::Closed);
+    assert!(harness.output().is_empty());
+    assert_eq!(downloads::closes(&harness), 1);
+  }
+}
+
+#[test]
+fn expired_with_the_switch_off() {
+  let mut by_deadline = download_until(downloads::options(), Some(held()));
+  by_deadline.advance(6_000);
+  let mut by_wall_clock = download_until(downloads::options(), Some(held()));
+  by_wall_clock.set_unix(1_700_000_006);
+  by_wall_clock.tick();
+  for mut harness in [by_deadline, by_wall_clock] {
+    harness.read_download();
+    assert_eq!(harness.output(), downloads::whole());
+    assert_eq!(harness.transport(), TransportState::Open);
+  }
+}
+
+#[test]
+fn expired_with_the_switch_on() {
+  let options = || downloads::options().with_expiry_ends_downloads(true);
+  let mut harness = download_until(options(), None);
+  harness.advance(5_000);
+  assert_refused(harness, "401 Unauthorized", &["WWW-Authenticate: Bearer"]);
+
+  let steady = download_until(options(), Some(held()));
+  let mut stepped_back = download_until(options(), Some(held()));
+  stepped_back.set_unix(1_700_000_000 - 86_400);
+  stepped_back.tick();
+  for mut harness in [steady, stepped_back] {
+    harness.advance(4_999);
+    assert_eq!(harness.transport(), TransportState::Open);
+    harness.advance(1);
+    assert_eq!(harness.transport(), TransportState::Closed);
+    assert_eq!(downloads::closes(&harness), 1);
+  }
+}
+
+#[test]
+fn an_earlier_response_goes_with_it() {
+  let mut harness = Harness::new(downloads::options());
+  harness.set_ack(Ack::Hold);
+  harness.download(Ok(held()));
+  let input = request("GET /nope", &[]) + &request(downloads::GET, &[]);
+  harness.feed(input.as_bytes());
+  harness.authenticate(who(Class::Operator));
+  assert!(harness.queued() > 0);
+  let ticket = harness.last_ticket();
+  harness.revoke(ticket, "withdrawn");
+  harness.set_ack(Ack::Whole);
+  harness.tick();
+  assert_eq!(harness.transport(), TransportState::Closed);
+  assert!(harness.output().is_empty());
 }

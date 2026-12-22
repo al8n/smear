@@ -2,7 +2,9 @@
 
 use std::collections::VecDeque;
 
-use graphql_http_proto::{Action, Body, DownloadError, DownloadMethod, ExchangeId, Representation};
+use graphql_http_proto::{
+  Action, Body, DownloadError, DownloadMethod, ExchangeId, Representation, Splice, Transmit,
+};
 
 use super::{Harness, Seen};
 use crate::app::TestApp;
@@ -110,6 +112,15 @@ impl Downloads {
     }
   }
 
+  /// The octets that `splice` stands for. The file is still open.
+  pub fn spliced(&self, splice: Splice) -> &[u8] {
+    let script = self.script(splice.exchange);
+    let script = script.expect("only what is open is spliced");
+    assert!(matches!(script.representation.body, Body::Splice { .. }));
+    let from = usize::try_from(splice.offset).unwrap();
+    &script.octets[from..from + usize::try_from(splice.n).unwrap()]
+  }
+
   fn script(&self, exchange: ExchangeId) -> Option<&DownloadScript> {
     let open = self.open.iter().find(|(open, _)| *open == exchange);
     open.map(|(_, script)| script)
@@ -157,6 +168,29 @@ impl Harness {
   pub fn call_opened(&mut self, opening: Result<DownloadScript, DownloadError>) {
     let exchange = self.last_download();
     self.answer_opening(exchange, opening);
+    self.run();
+  }
+
+  /// The splice point that is written next, as its offset and its length.
+  pub fn splice(&self) -> Option<(u64, u64)> {
+    match self.connection.transmit() {
+      Transmit::Splice(splice) => Some((splice.offset, splice.n)),
+      Transmit::Bytes(_) | Transmit::Empty => None,
+    }
+  }
+
+  /// Reports `n` octets of the splice point as written, and renders none of them.
+  pub fn report_spliced(&mut self, n: u64) {
+    self.call(|connection, now| connection.handle_spliced(now, n));
+    self.run();
+  }
+
+  /// The file of the last [`Action::OpenDownload`] fails.
+  pub fn fail_download(&mut self) {
+    let exchange = self.last_download();
+    self.call(|connection, now| {
+      connection.handle_download_ended(now, exchange, Err(DownloadError::Failed));
+    });
     self.run();
   }
 

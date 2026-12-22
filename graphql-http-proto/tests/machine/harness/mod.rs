@@ -163,11 +163,19 @@ impl Harness {
 
   /// Writes the first `n` octets of what is offered, and reports them.
   fn write(&mut self, n: usize) {
-    let Transmit::Bytes(bytes) = self.connection.transmit() else {
-      panic!("there are no octets to write");
-    };
-    self.output.extend_from_slice(&bytes[..n]);
-    self.connection.handle_transmitted(self.clock.now(), n);
+    match self.connection.transmit() {
+      Transmit::Bytes(bytes) => {
+        self.output.extend_from_slice(&bytes[..n]);
+        self.connection.handle_transmitted(self.clock.now(), n);
+      }
+      Transmit::Splice(splice) => {
+        let octets = self.downloads.spliced(splice);
+        self.output.extend_from_slice(&octets[..n]);
+        let n = u64::try_from(n).unwrap();
+        self.connection.handle_spliced(self.clock.now(), n);
+      }
+      Transmit::Empty => panic!("there are no octets to write"),
+    }
     self.assert_invariants();
   }
 
@@ -321,11 +329,11 @@ impl Harness {
     self.connection.read_buffer().is_some()
   }
 
-  /// How many octets are offered and not written.
+  /// How many octets are offered and not written: those of one run, or of one splice point.
   pub fn queued(&self) -> usize {
     match self.connection.transmit() {
       Transmit::Bytes(bytes) => bytes.len(),
-      Transmit::Splice(splice) => panic!("nothing is spliced: {splice:?}"),
+      Transmit::Splice(splice) => usize::try_from(splice.n).unwrap(),
       Transmit::Empty => 0,
     }
   }
