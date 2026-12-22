@@ -99,6 +99,7 @@ pub use proc_macro2;
 pub use quote;
 pub use rust_type::{Role, RoleView, RustType, Shape};
 pub use smear_compiler::graphqlx;
+pub use spans::SpanTable;
 pub use syn;
 pub use tokora::diagnostic;
 pub use vitrina_codegen;
@@ -119,6 +120,7 @@ mod options;
 mod print;
 mod rust_type;
 mod safe_ident;
+mod spans;
 #[cfg(test)]
 mod steps;
 #[cfg(test)]
