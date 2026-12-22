@@ -15,7 +15,8 @@ use tokora::{
 
 use super::*;
 use crate::{
-  Base, BaseForm, BaseNames, CodegenOptions, DiagnosticKind, Item, Items, PluginCx,
+  Base, BaseForm, BaseNames, CodegenOptions, DiagnosticKind, Downstream, Item, Items, PluginCx,
+  Scalar,
   base::{Place, RustAttrs},
   test_support::begin,
 };
@@ -1685,4 +1686,276 @@ fn a_schema_with_plugins_of_its_own_panics() {
     &Options::new(),
     |_| {},
   );
+}
+
+/// The downstream `query`, of one scalar, `Money`.
+fn query(options: &CodegenOptions) -> Downstream {
+  Downstream::new("query", options).with_scalar(Scalar::new(
+    "Money",
+    "rust_decimal::Decimal",
+    Tier::Alloc,
+  ))
+}
+
+/// The options of a library: no query root, and in `form`.
+fn library_in(form: BaseForm) -> CodegenOptions {
+  CodegenOptions::new()
+    .with_base_form(form)
+    .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+}
+
+/// The file generated for `schema`, or what refused it, rendered.
+fn generated(schema: &Schema<'_, Base>) -> Result<String, String> {
+  let analysis = schema.analyze(&Limits::new(), &Options::new());
+  let output = schema.generate(&analysis);
+  match output.file() {
+    Some(file) => Ok(file.to_string()),
+    None => {
+      let mut all: Diagnostics = analysis.diagnostics().iter().cloned().collect();
+      all.merge(output.diagnostics().iter().cloned().collect());
+      Err(render(&all, &schema.bind(&analysis), analysis.model()))
+    }
+  }
+}
+
+#[test]
+fn a_scalar_reaches_the_root_and_a_dependency() {
+  let options = library_in(BaseForm::Package);
+  let query = query(&options);
+  let generator = Base::new(options);
+  let root = package(
+    "app",
+    &[(
+      "schema.graphqlx",
+      "use ^::geo::Point\ntype Cart { total: ^::query::Money!  at: Point }\n",
+    )],
+    &["geo"],
+  );
+  let geo = package(
+    "geo",
+    &[(
+      "geo.graphqlx",
+      "use ^::query::Money\ntype Point { fee: Money! }\n",
+    )],
+    &[],
+  );
+  let downstreams = [&query];
+  let schema =
+    Schema::new(&generator, &root, core::slice::from_ref(&geo)).with_downstreams(&downstreams);
+  assert_eq!(declared(schema.root()), ["geo", "codegen", "query"]);
+  let [geo, base, added] = schema.dependencies() else {
+    panic!("the given dependency, the base and the downstream");
+  };
+  assert_eq!(declared(geo), ["codegen", "query"]);
+  assert_eq!(declared(base), Vec::<String>::new());
+  assert_eq!(added.name(), b"query");
+  assert_eq!(added.tier(), Tier::Std);
+  assert_eq!(declared(added), ["codegen"]);
+  let file = generated(&schema).unwrap_or_else(|refused| panic!("{refused}"));
+  assert!(file.contains("rust_decimal::Decimal"), "{file}");
+}
+
+#[test]
+fn the_file_form_adds_two_files() {
+  let options = library_in(BaseForm::File);
+  let query = query(&options).with_route("String", "i64");
+  let generator = Base::new(options);
+  let root = package(
+    "app",
+    &[(
+      "schema.graphql",
+      "type Cart { total: Money!  name: String }\n",
+    )],
+    &[],
+  );
+  let downstreams = [&query];
+  let schema = Schema::new(&generator, &root, &[]).with_downstreams(&downstreams);
+  let paths: Vec<&[u8]> = schema.root().files().iter().map(SourceFile::path).collect();
+  assert_eq!(
+    paths,
+    [
+      b"schema.graphql".as_slice(),
+      b"codegen.graphqlx",
+      b"query-builtin.graphqlx",
+      b"query-routes.graphqlx",
+    ]
+  );
+  assert!(schema.dependencies().is_empty());
+}
+
+#[test]
+fn two_downstreams_in_the_file_form() {
+  let options = library_in(BaseForm::File);
+  let query = query(&options);
+  let wire = Downstream::new("wire", &options).with_scalar(Scalar::new("Raw", "u8", Tier::Core));
+  let generator = Base::new(options);
+  let root = package(
+    "app",
+    &[("schema.graphql", "type Cart { total: Money!  raw: Raw! }\n")],
+    &[],
+  );
+  let downstreams = [&query, &wire];
+  let schema = Schema::new(&generator, &root, &[]).with_downstreams(&downstreams);
+  let file = generated(&schema).unwrap_or_else(|refused| panic!("{refused}"));
+  assert!(file.contains("rust_decimal::Decimal"), "{file}");
+}
+
+#[test]
+fn routes_alone_add_no_package() {
+  for (form, of) in [(BaseForm::Package, "string"), (BaseForm::File, "String")] {
+    let options = CodegenOptions::new().with_base_form(form);
+    let routed = Downstream::new("query", &options).with_route(of, "i64");
+    let generator = Base::new(options);
+    let root = package(
+      "app",
+      &[("schema.graphqlx", "type Query { name: String! }\n")],
+      &[],
+    );
+    let downstreams = [&routed];
+    let schema = Schema::new(&generator, &root, &[]).with_downstreams(&downstreams);
+    assert!(
+      schema
+        .dependencies()
+        .iter()
+        .all(|one| one.name() != b"query"),
+      "{form:?}"
+    );
+    let file = generated(&schema).unwrap_or_else(|refused| panic!("{form:?}: {refused}"));
+    assert!(file.contains("i64"), "{form:?}: {file}");
+  }
+}
+
+#[test]
+fn a_route_holds_everywhere_but_where_a_position_says() {
+  let options = CodegenOptions::new();
+  let routed = Downstream::new("query", &options).with_route("string", "::std::string::String");
+  let generator = Base::new(options);
+  let root = package(
+    "app",
+    &[(
+      "schema.graphqlx",
+      "use ^::geo::Point\ntype Query { own: string! @repr(lang: \"rust\", type: \"crate::Own\")  \
+       at: Point }\n",
+    )],
+    &["geo"],
+  );
+  let geo = package(
+    "geo",
+    &[("geo.graphqlx", "type Point { label: string! }\n")],
+    &[],
+  );
+  let downstreams = [&routed];
+  let schema =
+    Schema::new(&generator, &root, core::slice::from_ref(&geo)).with_downstreams(&downstreams);
+  let file = generated(&schema).unwrap_or_else(|refused| panic!("{refused}"));
+  assert!(file.contains("::std::string::String"), "{file}");
+  assert!(file.contains("crate::Own"), "{file}");
+}
+
+#[test]
+fn a_library_takes_a_route() {
+  let text = "type Cart { name: string! }\n";
+  for (waived, takes) in [
+    (
+      vec![
+        schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
+        schema::SCHEMA_EXTENSION_WITHOUT_SCHEMA,
+      ],
+      true,
+    ),
+    (vec![schema::MISSING_QUERY_ROOT_OPERATION_TYPE], false),
+  ] {
+    let options = CodegenOptions::new().with_waived(waived);
+    let routed = Downstream::new("query", &options).with_route("string", "::std::string::String");
+    let generator = Base::new(options);
+    let root = package("app", &[("schema.graphqlx", text)], &[]);
+    let downstreams = [&routed];
+    let schema = Schema::new(&generator, &root, &[]).with_downstreams(&downstreams);
+    match generated(&schema) {
+      Ok(file) => {
+        assert!(takes, "{file}");
+        assert!(file.contains("::std::string::String"), "{file}");
+      }
+      Err(refused) => {
+        assert!(!takes, "{refused}");
+        assert!(
+          refused.contains("smear::codegen::analysis-not-ok"),
+          "{refused}"
+        );
+        assert!(
+          refused.contains("CodegenOptions::with_waived")
+            && refused.contains("smear::schema::schema-extension-without-schema"),
+          "{refused}"
+        );
+      }
+    }
+  }
+}
+
+#[test]
+fn a_mistake_in_a_registration_has_a_place() {
+  for (form, place) in [
+    (BaseForm::Package, "builtin.graphqlx:1:"),
+    (BaseForm::File, "query-builtin.graphqlx:1:"),
+  ] {
+    let options = library_in(form);
+    let bad =
+      Downstream::new("query", &options).with_scalar(Scalar::new("Bad", "Vec<", Tier::Alloc));
+    let generator = Base::new(options);
+    let field = match form {
+      BaseForm::Package => "type Cart { bad: ^::query::Bad! }\n",
+      _ => "type Cart { bad: Bad! }\n",
+    };
+    let root = package("app", &[("schema.graphqlx", field)], &[]);
+    let downstreams = [&bad];
+    let schema = Schema::new(&generator, &root, &[]).with_downstreams(&downstreams);
+    let refused = generated(&schema).expect_err("`Vec<` is no type");
+    assert!(refused.contains(place), "{form:?}: {refused}");
+    if form == BaseForm::Package {
+      assert!(refused.contains("in package `query`"), "{refused}");
+    }
+  }
+}
+
+#[test]
+fn each_scalar_states_its_tier() {
+  for (tier, fits) in [(Tier::Alloc, true), (Tier::Std, false)] {
+    let options = library_in(BaseForm::Package);
+    let held = Downstream::new("query", &options).with_scalar(Scalar::new("Held", "u8", tier));
+    let generator = Base::new(options);
+    let root = Package::new("app", Layout::Flat, Tier::Alloc).with_files([SourceFile::new(
+      "schema.graphqlx",
+      "type Cart { held: ^::query::Held! }\n",
+    )]);
+    let downstreams = [&held];
+    let schema = Schema::new(&generator, &root, &[]).with_downstreams(&downstreams);
+    match generated(&schema) {
+      Ok(_) => assert!(fits),
+      Err(refused) => {
+        assert!(!fits, "{refused}");
+        let code = smear_compiler::graphqlx::DiagnosticKind::Tier.code();
+        assert!(refused.contains(code.as_str()), "{refused}");
+        assert!(refused.contains("schema.graphqlx:1:"), "{refused}");
+      }
+    }
+  }
+}
+
+#[test]
+fn two_downstreams_of_one_name() {
+  let options = library_in(BaseForm::Package);
+  let one = query(&options);
+  let other = Downstream::new("query", &options).with_scalar(Scalar::new("Raw", "u8", Tier::Core));
+  let generator = Base::new(options);
+  let root = package("app", &[("schema.graphqlx", "scalar Own\n")], &[]);
+  let downstreams = [&one, &other];
+  let schema = Schema::new(&generator, &root, &[]).with_downstreams(&downstreams);
+  let analysis = schema.analyze(&Limits::new(), &Options::new());
+  let code = smear_compiler::graphqlx::DiagnosticKind::DuplicatePackageName.code();
+  let reported = analysis
+    .diagnostics()
+    .iter()
+    .filter(|report| report.code() == code)
+    .count();
+  assert_eq!(reported, 1, "{:#?}", analysis.diagnostics());
 }

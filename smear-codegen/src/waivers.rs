@@ -52,6 +52,10 @@ pub(crate) const WAIVABLE: &[Code] = &[
   // Keeps the union and its members, a member that is no object type included. Pinned by
   // `a_waived_non_object_union_member_is_a_variant`.
   schema::UNION_MEMBER_NOT_OBJECT,
+  // Keeps the extension and everything it gives the schema, a route included: a library has no
+  // schema to extend, and a downstream's route is an `extend schema`. Pinned by
+  // `a_library_takes_a_route`.
+  schema::SCHEMA_EXTENSION_WITHOUT_SCHEMA,
 ];
 
 /// Whether a waiver of `code` is honoured: whether `code` is in the waivable class.

@@ -86,7 +86,7 @@ smear::schema::self-referential-directive denied
 smear::schema::specified-by-on-built-in-scalar denied
 smear::schema::root-operation-type-not-object denied
 smear::schema::shared-root-operation-type denied
-smear::schema::schema-extension-without-schema denied
+smear::schema::schema-extension-without-schema waivable
 smear::schema::missing-query-root-operation-type waivable
 smear::schema::invalid-default-value denied
 smear::schema::invalid-directive-argument-value denied

@@ -56,12 +56,13 @@ fn every_waivable_code_is_in_smears_catalogue() {
 }
 
 #[test]
-fn the_class_is_the_two() {
+fn the_class_is_the_three() {
   assert_eq!(
     WAIVABLE,
     [
       schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
       schema::UNION_MEMBER_NOT_OBJECT,
+      schema::SCHEMA_EXTENSION_WITHOUT_SCHEMA,
     ]
   );
   for code in catalogue() {

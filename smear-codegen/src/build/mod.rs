@@ -96,8 +96,8 @@ use smear_compiler::graphqlx::{
 use tokora::diagnostic::{Code, Diagnose, Severity};
 
 use crate::{
-  BaseForm, CodegenOptions, Generator, Output, Plugin, Run, SpanTable, Written, agree::refusal,
-  generate_run, tree, waivers,
+  BaseForm, CodegenOptions, Downstream, Generator, Output, Plugin, Run, SpanTable, Written,
+  agree::refusal, generate_run, tree, waivers,
 };
 
 mod directory;
@@ -112,11 +112,15 @@ pub use render::render;
 /// given package declare it: a dependency writes `@rust` on its own types, so the root alone would
 /// be too few. The File form adds one more file to the root package.
 ///
-/// The base's text is borrowed from the generator's [`BaseNames`](crate::BaseNames).
+/// The base's text is borrowed from the generator's [`BaseNames`](crate::BaseNames), and what a
+/// downstream registers from its [`Downstream`].
 pub struct Schema<'t, G: Generator + ?Sized> {
   generator: &'t G,
   root: Package<&'t str>,
   dependencies: Vec<Package<&'t str>>,
+  /// How many of `dependencies` were given: they stand first, before the base's package and the
+  /// downstreams'.
+  given: usize,
   plugins: Vec<&'t dyn Plugin>,
 }
 
@@ -130,44 +134,75 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
     let names = options.base_names();
     match options.base_form() {
       BaseForm::Package => {
-        let declaring = |package: &Package<&'t str>| {
-          let mut names_declared: Vec<Vec<u8>> =
-            package.dependencies().map(<[u8]>::to_vec).collect();
-          if !names_declared
-            .iter()
-            .any(|declared| declared == names.package().as_bytes())
-          {
-            names_declared.push(names.package().as_bytes().to_vec());
-          }
-          package.clone().with_dependencies(names_declared)
-        };
         // `Alloc`: the base's directives take `^::alloc::string`, which a tier rule that judges
         // metadata judges against the base's own tier, and not against the tiers of the packages
         // that apply them.
         let base = Package::new(names.package(), Layout::Flat, Tier::Alloc)
           .with_files([SourceFile::new(names.file(), names.text())]);
-        let mut all: Vec<Package<&'t str>> = dependencies.iter().map(declaring).collect();
+        let mut all: Vec<Package<&'t str>> = dependencies
+          .iter()
+          .map(|package| declaring(package, names.package()))
+          .collect();
         all.push(base);
         Self {
           generator,
-          root: declaring(root),
+          root: declaring(root, names.package()),
           dependencies: all,
+          given: dependencies.len(),
           plugins: Vec::new(),
         }
       }
       BaseForm::File => Self {
         generator,
-        root: root.clone().with_files(
-          root
-            .files()
-            .iter()
-            .cloned()
-            .chain([SourceFile::new(names.file(), names.text())]),
-        ),
+        root: adding(root, [SourceFile::new(names.file(), names.text())]),
         dependencies: dependencies.to_vec(),
+        given: dependencies.len(),
         plugins: Vec::new(),
       },
     }
+  }
+
+  /// The same packages, with what each of `downstreams` adds, beside what was added before.
+  ///
+  /// In the Package form a downstream with definitions or scalars is a package of its name (`Flat`,
+  /// `Std`, its one file), which declares the base, and which the root and every given dependency
+  /// declare. It is `Std` so that it may hold a scalar of any tier, each of which states its own.
+  /// Its routes are one more file of the root, so one with routes alone adds no package. In the
+  /// File form both files are the root's.
+  #[must_use]
+  pub fn with_downstreams(mut self, downstreams: &'t [&'t Downstream]) -> Self {
+    let options = self.generator.options().as_ref();
+    let base = options.base_names().package();
+    let routes = downstreams
+      .iter()
+      .filter_map(|downstream| downstream.routes())
+      .map(|(path, text)| SourceFile::new(path, text));
+    let supplying = downstreams
+      .iter()
+      .filter(|downstream| !downstream.text().is_empty());
+    match options.base_form() {
+      BaseForm::Package => {
+        self.root = adding(&self.root, routes);
+        for downstream in supplying {
+          let name = downstream.package();
+          self.root = declaring(&self.root, name);
+          for package in &mut self.dependencies[..self.given] {
+            *package = declaring(package, name);
+          }
+          let file = SourceFile::new(downstream.file(), downstream.text());
+          self.dependencies.push(
+            Package::new(name, Layout::Flat, Tier::Std)
+              .with_files([file])
+              .with_dependencies([base]),
+          );
+        }
+      }
+      BaseForm::File => {
+        let files = supplying.map(|one| SourceFile::new(one.file(), one.text()));
+        self.root = adding(&self.root, files.chain(routes));
+      }
+    }
+    self
   }
 
   /// The same packages, with `plugins` beside the generator in place of those given before.
@@ -195,8 +230,8 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
     &self.root
   }
 
-  /// The dependencies, each declaring the base, and the base's package after them in the Package
-  /// form.
+  /// The dependencies: in the Package form the given ones, each declaring the base, then the
+  /// base's package, then the downstreams'.
   #[inline]
   pub fn dependencies(&self) -> &[Package<&'t str>] {
     &self.dependencies
@@ -219,6 +254,25 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
     let run = Run::new(self.generator).with_plugins(&self.plugins);
     run.output(analysis, &self.bind(analysis))
   }
+}
+
+/// `package`, declaring `name` too when it does not yet.
+fn declaring<'t>(package: &Package<&'t str>, name: &str) -> Package<&'t str> {
+  let mut declared: Vec<Vec<u8>> = package.dependencies().map(<[u8]>::to_vec).collect();
+  if !declared.iter().any(|one| one == name.as_bytes()) {
+    declared.push(name.as_bytes().to_vec());
+  }
+  package.clone().with_dependencies(declared)
+}
+
+/// `package`, with `files` after its own.
+fn adding<'t>(
+  package: &Package<&'t str>,
+  files: impl IntoIterator<Item = SourceFile<&'t str>>,
+) -> Package<&'t str> {
+  package
+    .clone()
+    .with_files(package.files().iter().cloned().chain(files))
 }
 
 /// Analyzes and generates `schema`, and writes the file to `OUT_DIR/<file_name>`: [`write_into`]
