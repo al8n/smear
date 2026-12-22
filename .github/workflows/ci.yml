@@ -1827,14 +1827,15 @@ jobs:
         #     `value::nesting` fence (3), all behind `#[cfg(feature = "materialized-numbers")]` or
         #     a `cfg_attr` on it
         # `smear-reactor/tokio` is named because the crate's tests need a runtime: with none they
-        # are compiled out, and this leg would stay green over a crate it never ran.
+        # are compiled out, and this leg would stay green over a crate it never ran. Those of TLS
+        # need `smear-reactor/tls` too.
         #
         # Adding a coded fence behind a feature this list does not name, or a fence that must fail
         # because a feature is off, means this step needs a second leg; do not rely on the
         # smoke member's edge to carry it.
         run: |
           cargo llvm-cov --no-default-features \
-            --features std,graphql,graphqlx,validator,analysis,rowan_0_17,parser,materialized-numbers,smear/bytes_1,smear-reactor/tokio \
+            --features std,graphql,graphqlx,validator,analysis,rowan_0_17,parser,materialized-numbers,smear/bytes_1,smear-reactor/tokio,smear-reactor/tls \
             --doctests --workspace \
             --cobertura --output-path cobertura.xml
       - name: Upload to codecov.io

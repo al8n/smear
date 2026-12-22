@@ -119,6 +119,28 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Server<A, H> {
     self.run(listener, shutdown).await
   }
 
+  /// As [`serve`](Self::serve), over TLS.
+  ///
+  /// `tls` is the application's own. It offers `http/1.1` by ALPN, or nothing, and leaves
+  /// `max_early_data_size` at 0: early data is not read here, and a request in it would be lost.
+  ///
+  /// # Errors
+  ///
+  /// Those of [`serve`](Self::serve), and [`InvalidInput`](io::ErrorKind::InvalidInput) for a
+  /// configuration that offers `h2`. Nobody is accepted then.
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+  pub async fn serve_tls<L: TcpListener>(
+    self,
+    listener: L,
+    tls: Arc<crate::tls::rustls::ServerConfig>,
+    shutdown: Shutdown,
+  ) -> io::Result<()> {
+    crate::tls::check(&tls)?;
+    let sockets = crate::tls::TlsListener::new(listener, tls);
+    self.run(sockets, shutdown).await
+  }
+
   /// Makes the spool, on a thread that may block. There is none where no request may have an
   /// upload.
   async fn spool<R: RuntimeLite>(
@@ -228,6 +250,7 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Accepting<A, H> {
       spool: self.spool.clone(),
       place: Arc::clone(&permit),
       credit: self.server.options.machine.upload_credit_max(),
+      copy_buffer: self.server.options.splice_copy_buffer,
     };
     let holds = Holds {
       _row: Some(row),
@@ -255,6 +278,7 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Accepting<A, H> {
       spool: None,
       place: Arc::clone(&permit),
       credit: self.server.options.refusing.upload_credit_max(),
+      copy_buffer: self.server.options.splice_copy_buffer,
     };
     let holds = Holds::<A, H> {
       _row: None,

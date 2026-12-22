@@ -24,6 +24,7 @@ mod adapter;
 mod admission;
 mod clock;
 mod conn;
+mod download;
 mod handler;
 mod options;
 mod pieces;
@@ -34,14 +35,18 @@ mod spool;
 mod task;
 #[cfg(all(test, feature = "tokio"))]
 mod tests;
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+pub mod tls;
 mod uploads;
 mod wire;
 
 pub use bytes_1::Bytes;
+pub use download::{Download, DownloadRequest, DownloadSource, PullSource};
 pub use futures_util::{future::BoxFuture, stream::BoxStream};
 pub use graphql_http_proto::{
-  self, App, AuthInput, Authorized, Denial, Event, RequestContext, Ticket, UploadContentType,
-  UploadError,
+  self, App, AuthInput, Authorized, Body, Denial, DownloadError, DownloadMethod, Event,
+  Representation, RequestContext, Ticket, UploadContentType, UploadError,
 };
 pub use graphql_proto::{
   self, FieldRequest, Owned, SourceField,
