@@ -679,7 +679,7 @@ fn programs() -> Vec<Program> {
        }\n",
     ),
     one_file(
-      "analysis_defaults::generic_defaults_d9_and_d10",
+      "analysis_defaults::defaults_under_type_parameters",
       Tier::Std,
       "scalar Tags<T> @set = set!{}\n\
        scalar Dict<K, V> @map = map!{}\n\

@@ -1,9 +1,9 @@
 //! An output field's default and which types have one: a default coerced against its field's type,
 //! an object literal of an object type and the fields it may leave out, `missing-default` with why
 //! it is said, `Ty::has_default` for every kind of type and for the cycles of them, generic
-//! definitions at each instantiation, a default under a type parameter, a definition's own default, a type written before a value, an
-//! interface's value and what a union's is until it has a meaning, and what none of it may turn on:
-//! the order of a program, or a budget.
+//! definitions at each instantiation, a default under a type parameter, a definition's own default,
+//! a type written before a value, an interface's value and what a union's is until it has a
+//! meaning, and what none of it may turn on: the order of a program, or a budget.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use std::{collections::BTreeMap, fmt::Write as _};

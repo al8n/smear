@@ -2151,7 +2151,8 @@ fn a_judged_bytes_list_is_read_once() {
 #[test]
 fn each_reading_pays_an_expressions_steps_again() {
   // `Inner<S0, u8>` to `Inner<S9, u8>` are ten types, and the default is read at each, and once
-  // more by its own definition, at `Inner<i32, u8>`. `1 + 2` costs four steps: one, a limb of each operand, and a limb of the result.
+  // more by its own definition, at `Inner<i32, u8>`. `1 + 2` costs four steps: one, a limb of each
+  // operand, and a limb of the result.
   let text = over_scalars(
     "input Inner<A, B> { s: A  n: B }\n\
      input Outer<A = i32, B = u8> { p: Inner<A, B> = { n: const { 1 + 2 } } }\n",
