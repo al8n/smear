@@ -461,8 +461,7 @@ impl Coercion<'_, '_, '_> {
     matches!(self.known_value(constant), Some(ConstValKind::Null))
   }
 
-  // ---- Names
-  // -------------------------------------------------------------------------------------
+  // ---- Names ------------------------------------------------------------------------------------
 
   /// Silently checks whether the path at `row` of `tree` names a constant in scope (C2).
   pub(super) fn lookup_constant(&self, row: u32, tree: RawTree) -> ConstantLookup {

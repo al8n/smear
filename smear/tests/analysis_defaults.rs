@@ -25,7 +25,6 @@ const UNDEFINED_INPUT_FIELD: &str = "smear::schema::undefined-input-object-field
 const DEFAULT_CYCLE: &str = "smear::schema::input-object-default-value-cycle";
 const FIELD_TYPE_NOT_OUTPUT: &str = "smear::schema::field-type-not-output-type";
 const ARGUMENT_NOT_INPUT: &str = "smear::schema::argument-type-not-input-type";
-
 const INVALID_ARGUMENT: &str = "smear::schema::invalid-directive-argument-value";
 const UNDEFINED_TYPE: &str = "smear::schema::undefined-type";
 

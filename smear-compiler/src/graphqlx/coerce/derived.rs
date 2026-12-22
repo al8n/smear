@@ -23,8 +23,8 @@
 //! An instantiation's expansion reads what a copy of it needs under its arguments: each of its
 //! definition's members' types, its `implements` entries and union members, the complete type of
 //! each application on the definition or on one of its members, and each type a value written in it
-//! writes, rebuilt as the check at a
-//! written instantiation rebuilds a member's type, through the same remembered rebuild. Each
+//! writes, rebuilt as the check at a written instantiation rebuilds a member's type, through the
+//! same remembered rebuild. Each
 //! instantiation of a generic definition the rebuilt types hold, at any depth, is derived, with the
 //! type or the application that derives it; a written one is no child, being judged where it is
 //! written and expanded as a root, and what it holds is its own. A root's expansion reads the
@@ -248,6 +248,15 @@ struct Declared {
   added: Vec<Sym>,
   /// The interfaces the definition being asked about's own entries name, each once.
   interfaces: Vec<DefId>,
+}
+
+/// What each node of the closure is blamed for, by the node: empty when nothing derived failed.
+#[derive(Default)]
+struct Blames {
+  /// The failure its expansion reaches first.
+  blamed: Vec<Option<Blame>>,
+  /// The confirmed failure it reaches first, when a limit stopped another check.
+  confirmed: Option<Vec<Option<Blame>>>,
 }
 
 impl Coercion<'_, '_, '_> {
@@ -1141,7 +1150,7 @@ impl Coercion<'_, '_, '_> {
     if self.recorded.is_empty() {
       return;
     }
-    let (blamed, confirmed) = self.judge_occurrences(closure);
+    let Blames { blamed, confirmed } = self.judge_occurrences(closure);
     let mut index: usize = 0;
     while let Some(&PathType { at, def, ty }) = self.path_types.get(index) {
       index = index.saturating_add(1);
@@ -1153,10 +1162,7 @@ impl Coercion<'_, '_, '_> {
   /// Judges what `closure` derives and reports it at each occurrence and each application, as
   /// [`judge_derived`](Self::judge_derived) says: what each node is blamed for, and, when a limit
   /// stopped a check, for a confirmed failure alone.
-  fn judge_occurrences(
-    &mut self,
-    closure: &Closure,
-  ) -> (Vec<Option<Blame>>, Option<Vec<Option<Blame>>>) {
+  fn judge_occurrences(&mut self, closure: &Closure) -> Blames {
     let mut failing: Vec<u32> = Vec::new();
     let mut confirmed: Vec<u32> = Vec::new();
     for at in 0..closure.len() {
@@ -1176,7 +1182,7 @@ impl Coercion<'_, '_, '_> {
       }
     }
     if failing.is_empty() {
-      return (Vec::new(), None);
+      return Blames::default();
     }
     let blamed = closure.blame(&failing);
     // An occurrence whose first failure is a check a limit stopped, of a kind said where it is
@@ -1248,7 +1254,10 @@ impl Coercion<'_, '_, '_> {
       };
       self.report_derived(closure, &blamed, confirmed, at, def, ty);
     }
-    (blamed, kept)
+    Blames {
+      blamed,
+      confirmed: kept,
+    }
   }
 
   /// The verdict of `ty`, the nullable form of an instantiation of `def` the closure derives: made

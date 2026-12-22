@@ -1908,8 +1908,7 @@ struct Spelling {
 }
 
 /// A node to make: the node, the type it is made against, the tree it is of and what that is read
-/// under, how, and what it may
-/// not be where it stands.
+/// under, how, and what it may not be where it stands.
 #[derive(Clone, Copy)]
 struct Making {
   node: u32,
@@ -6344,10 +6343,10 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// The task that makes the value of `set`, a field an object literal of `tree`, made as `making`
-  /// says, sets, and its entry, now open: the field's value against its type under
-  /// `env`, which may be no `null` when the field is required there, or when it is the one field,
-  /// `alone`, of a OneOf input object's literal. A type that cannot be built under `env` makes the
-  /// value one unresolved row, typed with the type the field is written with.
+  /// says, sets, and its entry, now open: the field's value against its type under `env`, which may
+  /// be no `null` when the field is required there, or when it is the one field, `alone`, of a
+  /// OneOf input object's literal. A type that cannot be built under `env` makes the value one
+  /// unresolved row, typed with the type the field is written with.
   fn entry_task(
     &mut self,
     making: Making,

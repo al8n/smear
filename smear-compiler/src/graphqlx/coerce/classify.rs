@@ -350,8 +350,8 @@ impl Coercion<'_, '_, '_> {
       HeadName::Type => {}
     }
     // What did not resolve, or could not be built, was said where it is written.
-    let Some(written) =
-      written.filter(|&written: &TyId| self.builder.ty_shape(written) != Some(Shape::Unresolved))
+    let Some(written) = written
+      .filter(|&written: &TyId| !matches!(self.builder.ty_shape(written), Some(Shape::Unresolved)))
     else {
       return Class::Refused;
     };

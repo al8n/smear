@@ -14,7 +14,9 @@ const SOURCES: &[(&str, &str, &[&str])] = &[
     include_str!("../../coerce.rs"),
     &[
       "judge_leaf",
+      "reported_by_lowering",
       "unknown_root",
+      "refused_tree",
       "whole_null",
       "leaf",
       "decode_bytes_into_scratch",

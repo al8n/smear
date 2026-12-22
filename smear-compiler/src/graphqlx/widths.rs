@@ -25,11 +25,10 @@
 //! values and `use` groups are walked with explicit stacks.
 //!
 //! The pass reads every item the walk keeps, whether or not lowering reaches it later, so it is
-//! also where a form with no meaning yet is found: a union's default, and a union member that is
-//! a list or written with `!`. The first of an item's, by where
-//! it starts, is what [`Widths::interim`] answers, so that the walk reports it where it is written
-//! whether or not the item's extension finds its target, or its schema definition gives the schema
-//! anything.
+//! also where a form with no meaning yet is found: a union's default, and a union member that is a
+//! list or written with `!`. The first of an item's, by where it starts, is what
+//! [`Widths::interim`] answers, so that the walk reports it where it is written whether or not the
+//! item's extension finds its target, or its schema definition gives the schema anything.
 
 use std::{
   collections::{BTreeMap, btree_map::Entry},
@@ -434,8 +433,8 @@ impl<'p> Widths<'p> {
 
   /// Reads a constant value and every value it holds: an enum value's path may name a type, as a
   /// `TypeRef` argument's does, a suffixed number's suffix writes its primitive width, and a shift
-  /// operator writes `u32` for its right operand's position. The type a
-  /// typed form writes is read with what it holds.
+  /// operator writes `u32` for its right operand's position. The type a typed form writes is
+  /// read with what it holds.
   fn value<S: AsRef<[u8]>>(&mut self, value: &ConstInputValue<S>) {
     enum Step<'v, S> {
       Value(&'v ConstInputValue<S>),
