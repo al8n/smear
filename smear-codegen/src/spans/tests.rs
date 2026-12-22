@@ -13,7 +13,7 @@ use crate::{
   Base, CodegenOptions, DiagnosticKind, GenCx, Generator, Item, Items,
   build::Schema,
   print::{
-    self,
+    self, Emitted,
     parts::{PartKind, parts},
   },
   test_support::{analyze, generate, generate_with},
@@ -95,10 +95,16 @@ fn every_entry_holds(file: &str, table: &SpanTable) {
 fn paged(tokens: &TokenStream) -> (String, Vec<Mark>) {
   let item: syn::Item = syn::parse2(tokens.clone()).expect("an item");
   let text = print::item(&item, tokens, 0).expect("a published text");
-  let found = parts(tokens);
-  let count = found.len();
+  let count = parts(tokens).len();
   let mut page = Page::default();
-  page.item(&text, found, |_| Location::entire(0));
+  let held = Emitted {
+    item,
+    tokens: tokens.clone(),
+    at: Location::entire(0),
+    def: None,
+  };
+  page.hold(&text, held);
+  page.mark(&|emitted, _| emitted.at);
   let (text, marks) = page.into_parts();
   assert_eq!(marks.len(), count, "a part has no mark:\n{text}");
   for mark in &marks {

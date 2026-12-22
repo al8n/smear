@@ -5,6 +5,7 @@
 use std::{
   collections::{BTreeMap, BTreeSet},
   fmt::Write as _,
+  ops::Range,
 };
 
 use smear_compiler::graphqlx::{Analysis, Bound, SourceId};
@@ -14,7 +15,7 @@ use crate::{
   locate,
   print::{
     Emitted, lexer,
-    parts::{Part, PartKind},
+    parts::{Part, PartKind, parts},
   },
 };
 
@@ -243,10 +244,16 @@ pub(crate) struct Mark {
   at: Location,
 }
 
-/// A text being assembled, with a mark for each part of it.
+/// A text being assembled, with the items whose parts are to be marked, and their marks once
+/// [`mark`](Self::mark) has made them.
+///
+/// The parts are found only for a file that is written: finding them reads every token of every
+/// item, which a refused run owes nobody.
 #[derive(Default)]
 pub(crate) struct Page {
   text: String,
+  /// Each held item, and the bytes its published text stands at.
+  held: Vec<(Range<usize>, Emitted)>,
   marks: Vec<Mark>,
 }
 
@@ -256,16 +263,29 @@ impl Page {
     self.text.push_str(text);
   }
 
-  /// Appends `text`, one item's published text, with a mark for each of `parts`, its parts, each
-  /// from the position `at` answers.
+  /// Appends `text`, `emitted`'s published text, whose parts are to be marked.
+  pub(crate) fn hold(&mut self, text: &str, emitted: Emitted) {
+    let from = self.text.len();
+    self.text.push_str(text);
+    self.held.push((from..self.text.len(), emitted));
+  }
+
+  /// Makes a mark for each part of each held item, in the text's order, each from the position
+  /// `places` answers.
   ///
   /// A published text lexes to the item's tokens one for one, so a part begins at the first byte
   /// that is no whitespace after the token before it, and ends where its last token does.
-  pub(crate) fn item(&mut self, text: &str, parts: Vec<Part>, at: impl Fn(&Part) -> Location) {
-    let shift = self.text.len();
-    if let Some(lexed) = lexer::lex(text) {
+  pub(crate) fn mark(&mut self, places: Places<'_>) {
+    for (range, emitted) in std::mem::take(&mut self.held) {
+      let shift = range.start;
+      let Some(text) = self.text.get(range) else {
+        continue;
+      };
+      let Some(lexed) = lexer::lex(text) else {
+        continue;
+      };
       let end = |token: usize| lexed.get(token).map(|&(_, end)| end);
-      for part in parts {
+      for part in parts(&emitted.tokens) {
         let after = part.first.checked_sub(1).map_or(Some(0), end);
         let to = part.last.checked_sub(1).and_then(end);
         let (Some(after), Some(to)) = (after, to) else {
@@ -275,22 +295,28 @@ impl Page {
           continue;
         };
         let from = after + (rest.len() - rest.trim_start().len());
-        let place = at(&part);
+        let at = places(&emitted, &part);
         self.marks.push(Mark {
           from: shift + from,
           to: shift + to,
           kind: part.kind,
           name: part.name,
-          at: place,
+          at,
         });
       }
     }
-    self.text.push_str(text);
   }
 
-  /// Appends `other`, its marks moved past what stands before it.
+  /// Appends `other`, its held items and marks moved past what stands before it.
   pub(crate) fn append(&mut self, other: Page) {
     let shift = self.text.len();
+    self
+      .held
+      .extend(other.held.into_iter().map(|(range, emitted)| {
+        #[cfg(test)]
+        crate::steps::tick();
+        (shift + range.start..shift + range.end, emitted)
+      }));
     self.marks.extend(other.marks.into_iter().map(|mut mark| {
       #[cfg(test)]
       crate::steps::tick();

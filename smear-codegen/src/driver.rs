@@ -31,7 +31,7 @@ use crate::{
     self, Emitted,
     parts::{Part, PartKind, between},
   },
-  spans::{Page, Places, SpanTable},
+  spans::{Page, SpanTable},
   tree::{self, Tree},
   types::{
     Reprs,
@@ -135,7 +135,11 @@ pub fn generate<G: Generator + ?Sized>(
     driver.page
   };
   let (file, spans) = match page {
-    Some(page) => {
+    Some(mut page) => {
+      if let Some(tables) = driver.tables.as_deref() {
+        let model = analysis.model();
+        page.mark(&|emitted: &Emitted, part: &Part| place_of(model, tables, emitted, part));
+      }
       let (file, marks) = page.into_parts();
       let spans = options
         .span_table()
@@ -972,15 +976,13 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       emit(cx, tables, None, item, &mut root);
     }
 
-    let places =
-      |emitted: &Emitted, part: &Part| -> Location { place_of(model, tables, emitted, part) };
     self.page = Some(tables.tree().assemble(
       cx,
       options,
       identity_emitted,
       modules,
       root,
-      options.span_table().then_some(&places as Places<'_>),
+      options.span_table(),
     ));
   }
 }
