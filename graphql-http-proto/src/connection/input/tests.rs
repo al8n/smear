@@ -246,3 +246,17 @@ fn out_of_bounds_commit_and_consume_are_refused() {
   input.consume(4).unwrap();
   assert!(input.is_empty());
 }
+
+#[test]
+fn the_front_is_changed_in_place() {
+  let mut input = buffer(64);
+  let spare = input.read_buffer(true).unwrap();
+  spare[..5].copy_from_slice(b"abcde");
+  input.commit_read(5).unwrap();
+  input.consume(1).unwrap();
+  input.front_mut(2).copy_from_slice(b"BC");
+  assert_eq!(input.buffered(), b"BCde");
+  assert_eq!(input.front_mut(9).len(), 4);
+  input.consume(4).unwrap();
+  assert!(input.front_mut(9).is_empty());
+}

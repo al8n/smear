@@ -588,14 +588,16 @@ impl Options {
     self
   }
 
-  /// Sets the WebSocket keepalive ping interval (default 30 s; `None` or zero disables keepalive).
+  /// Sets how long a WebSocket may be quiet before it is sent a ping (default 30 s). `None` and
+  /// zero both mean that it never is.
   #[must_use]
   pub const fn with_ws_keepalive(mut self, interval: Option<Duration>) -> Self {
     self.ws_keepalive = interval;
     self
   }
 
-  /// Sets the WebSocket close-handshake timeout (default 5 s).
+  /// Sets how long the server waits for a client to answer its WebSocket Close (default 5 s). With
+  /// zero it does not wait: the connection closes once its own Close is written.
   #[must_use]
   pub const fn with_ws_close_timeout(mut self, timeout: Duration) -> Self {
     self.ws_close_timeout = timeout;
@@ -682,7 +684,8 @@ impl Options {
     self
   }
 
-  /// Sets the `graphql-transport-ws` `connection_init` timeout (default 3 s; zero is no limit).
+  /// Sets how long a WebSocket may take to send its `connection_init` (default 3 s). Zero is no
+  /// limit.
   #[must_use]
   pub const fn with_init_timeout(mut self, timeout: Duration) -> Self {
     self.init_timeout = timeout;
@@ -787,6 +790,9 @@ impl Options {
   ///
   /// When unset, WebSocket upgrades inherit the explicit entries of [`CorsPolicy`] (never `Any`),
   /// resolved at use regardless of builder call order.
+  ///
+  /// A WebSocket never accepts the origin `null`, even where the [`CorsPolicy`] admits it. An
+  /// upgrade without an `Origin` is not a browser's, and is not judged by this list.
   #[must_use]
   pub fn with_ws_allowed_origins(mut self, origins: Vec<Origin>) -> Self {
     self.ws_allowed_origins = Some(origins);
@@ -844,7 +850,6 @@ impl Options {
   }
 
   /// Effective WebSocket feed slice, at most the effective input buffer maximum.
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn ws_feed_chunk(&self) -> NonZeroU32 {
     let max = self.input_buffer_max();
     if self.ws_feed_chunk.get() < max.get() {
@@ -883,22 +888,18 @@ impl Options {
     self.max_chunk_framing_bytes
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn ws_max_frame(&self) -> NonZeroU32 {
     self.ws_max_frame
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn ws_max_message(&self) -> NonZeroU32 {
     self.ws_max_message
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn ws_keepalive(&self) -> Option<Duration> {
     self.ws_keepalive
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn ws_close_timeout(&self) -> Duration {
     self.ws_close_timeout
   }
@@ -959,7 +960,6 @@ impl Options {
     self.response_bytes_max
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn init_timeout(&self) -> Duration {
     self.init_timeout
   }
@@ -1018,7 +1018,6 @@ impl Options {
   }
 
   /// Resolved allowed origins for WebSocket upgrades.
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn ws_allowed_origins(&self) -> &[Origin] {
     match &self.ws_allowed_origins {
       Some(origins) => origins.as_slice(),

@@ -3,13 +3,29 @@
 //! When fulmar's constructors accept a scanning tier, this struct gains that one field and no
 //! other module changes.
 
-use ::fulmar::proto::h1;
+use ::fulmar::proto::{
+  h1,
+  websocket::{
+    connection::{Connection, ConnectionConfig, role::Server},
+    negotiation::Negotiated,
+  },
+};
 
-use crate::{fulmar::respond::H1, options::Options};
+use crate::{
+  Instant,
+  fulmar::{respond::H1, ws_message::WsAssembler},
+  options::Options,
+};
+
+/// The server's side of one WebSocket.
+pub(crate) type Proto = Connection<Instant, Server>;
 
 /// Every fulmar protocol machine the server uses is built here.
 pub(crate) struct Protos {
   h1: h1::Limits,
+  ws: ConnectionConfig,
+  /// How long one WebSocket message may be.
+  ws_max_message: usize,
 }
 
 impl Protos {
@@ -18,12 +34,35 @@ impl Protos {
     let h1 = H1::default_limits()
       .with_max_body_bytes(options.max_body_bytes())
       .with_max_chunk_framing_bytes(options.max_chunk_framing_bytes());
-    Self { h1 }
+    // An interval of zero would be due again at the instant it was met.
+    let keepalive = options
+      .ws_keepalive()
+      .filter(|interval| !interval.is_zero());
+    let ws = ConnectionConfig::new()
+      .with_max_frame_payload(u64::from(options.ws_max_frame().get()))
+      .with_max_message_size(u64::from(options.ws_max_message().get()))
+      .with_keepalive(keepalive)
+      .with_close_timeout(options.ws_close_timeout());
+    Self {
+      h1,
+      ws,
+      ws_max_message: usize::try_from(options.ws_max_message().get()).unwrap_or(usize::MAX),
+    }
   }
 
   /// Builds an HTTP/1.1 server connection configured with the captured limits.
   pub(crate) fn h1(&self) -> H1 {
     H1::with_limits(self.h1)
+  }
+
+  /// Builds the WebSocket that a handshake `negotiated`, as of `now`.
+  pub(crate) fn ws(&self, negotiated: &Negotiated, now: Instant) -> Proto {
+    Proto::new(negotiated, self.ws, Server::new(), now)
+  }
+
+  /// Builds what puts the messages of one WebSocket together.
+  pub(crate) fn ws_assembler(&self) -> WsAssembler {
+    WsAssembler::new(self.ws_max_message)
   }
 }
 
