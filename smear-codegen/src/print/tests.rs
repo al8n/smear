@@ -1,7 +1,7 @@
 use quote::ToTokens;
 use syn::{Item, parse_quote};
 
-use super::{INDENT, item, lexer, pretty, printable};
+use super::{item, layout, lexer, pretty, printable};
 
 /// The item `text` spells: a string, so that no formatter of this file changes its punctuation.
 fn parsed(text: &str) -> Item {
@@ -13,9 +13,9 @@ fn published(one: &Item, depth: usize) -> Option<String> {
   item(one, &one.to_token_stream(), depth)
 }
 
-/// `one`'s tokens written by `Display`, on one line indented for `depth`.
+/// `one`'s tokens laid out over lines at `depth`.
 fn written(one: &Item, depth: usize) -> String {
-  format!("{}{}\n", INDENT.repeat(depth), one.to_token_stream())
+  layout::write(&lexer::flatten(&one.to_token_stream()), depth)
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn an_item_with_a_macro_is_written_from_its_tokens() {
 fn an_attribute_outside_the_typed_built_ins_is_written_from_its_tokens() {
   // prettyplease prints `# "x"` among an opaque attribute's tokens as `#"x"`, a guarded string Rust
   // 2024 refuses even under a false `cfg_attr`, and `name #arg` as `name#arg`, a reserved prefix.
-  // proc-macro2's `Display` keeps apart the tokens that are not joint.
+  // The layout keeps apart the tokens that are not joint.
   for (text, apart) in [
     (
       "#[cfg_attr(any(), dummy(# \"x\"))] pub struct S;",
@@ -95,9 +95,9 @@ fn an_attribute_outside_the_typed_built_ins_is_written_from_its_tokens() {
       "#[cfg_attr(any(), dummy(name #arg))] pub struct S;",
       "name # arg",
     ),
-    ("#[custom((1,))] pub struct S;", "(1 ,)"),
-    ("#[rustfmt::skip] pub struct S;", "rustfmt :: skip"),
-    ("#[tokio::main] async fn main() {}", "tokio :: main"),
+    ("#[custom((1,))] pub struct S;", "(1,)"),
+    ("#[rustfmt::skip] pub struct S;", "rustfmt::skip"),
+    ("#[tokio::main] async fn main() {}", "tokio::main"),
   ] {
     let one = parsed(text);
     assert!(!printable(&one), "{text}");
@@ -267,8 +267,7 @@ fn a_joint_pair_the_text_separates_falls_back() {
   let one = parsed(text);
   assert_eq!(pretty(&one, 0).as_deref(), Some("pub const A: i8 = -1;\n"));
   let published = published_as_lexed(&one, text, 0).expect("a published text");
-  assert_eq!(published, format!("{}\n", lexed(text)));
-  assert!(published.contains("=-"), "{published}");
+  assert_eq!(published, "pub const A: i8 =-1;\n");
 }
 
 #[test]
@@ -359,17 +358,14 @@ fn a_doc_attribute_that_holds_a_control_stays_escaped() {
     let one = parsed(text);
     let text = published(&one, 0).expect("a published text");
     assert_eq!(text, written(&one, 0));
-    assert!(
-      text.contains("#[doc =") || text.contains("# [doc ="),
-      "{text}"
-    );
+    assert!(text.contains("#[doc ="), "{text}");
   }
 }
 
 #[test]
 fn a_joint_slash_before_a_star_is_no_source() {
-  // Codex's case: a `/` joint to what follows, before `*`, which `Display` writes as `/*`, the
-  // start of a comment that rustc refuses or that swallows the macro's input.
+  // A `/` joint to what follows, before `*`, which every writer writes as `/*`, the start of a
+  // comment that rustc refuses or that swallows the macro's input.
   let slash = quote::quote!(/=).into_iter().next().expect("a slash");
   let probe: Item = parse_quote!(
     probe!(#slash *);
@@ -437,7 +433,7 @@ fn a_joint_mark_ending_an_items_stream_is_published() {
   tokens.extend([TokenTree::Punct(Punct::new(';', Spacing::Joint))]);
   let one = Item::Verbatim(tokens.clone());
   let text = item(&one, &tokens, 0).expect("the item is published");
-  assert_eq!(text, "struct A ;\n");
+  assert_eq!(text, "struct A;\n");
   let flat: Vec<_> = lexer::lex(&text)
     .expect("a lexed text")
     .into_iter()

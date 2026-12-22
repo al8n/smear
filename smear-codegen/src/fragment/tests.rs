@@ -45,11 +45,11 @@ const SHAPES: [&str; 10] = [
 
 /// What the pipeline does with the shape `name` at `depth`. For a fragment: syn's parse, the walk
 /// for a bare keyword, an item that holds it, its tokens checked for a group with no delimiter, and
-/// published through the one boundary, each printer's text lexed back and its tokens compared:
-/// prettyplease's, and `Display`'s, which the boundary falls back to when prettyplease's differs,
-/// and which it alone writes past the deepest depth; and the drops. The door's limit is passed
-/// over, so that a trial can go past it. For `modules`: an item printed inside `depth` modules,
-/// past the boundary's own bound.
+/// published through the one boundary, each writer's text lexed back and its tokens compared:
+/// prettyplease's, and the layout's, which the boundary falls back to when prettyplease's differs,
+/// and which it writes past the deepest depth; `Display`, the boundary's last net; and the drops.
+/// The door's limit is passed over, so that a trial can go past it. For `modules`: an item printed
+/// inside `depth` modules, past the boundary's own bound.
 fn work(name: &str, depth: usize) {
   if name == "modules" {
     let unit: Item = parse_quote!(
@@ -83,6 +83,7 @@ fn work(name: &str, depth: usize) {
     let printed = crate::print::item(&item, &tokens, depth).expect("a published text");
     assert!(printed.ends_with('\n'));
   }
+  assert!(!tokens.to_string().is_empty());
 }
 
 /// One trial: the work of `shape` at `depth`, on a thread of `stack` bytes. A stack too small

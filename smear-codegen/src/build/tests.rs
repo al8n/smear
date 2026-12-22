@@ -1048,11 +1048,11 @@ fn a_fragment_at_the_limit_is_read_and_one_byte_longer_is_refused() {
 fn a_fragment_at_the_limit_prints_on_the_builds_stack() {
   // What a later part does with a fragment, in an item it emits: printed by prettyplease at the
   // deepest depth an item is printed at, and published through the one boundary there and past it,
-  // where `Display` writes it, each text lexed back and its tokens compared, and dropped, on the
-  // build's thread.
+  // where it is laid out from its tokens, each text lexed back and its tokens compared, written by
+  // `Display`, the boundary's last net, and dropped, on the build's thread.
   use crate::print::{INDENT, MAX_DEPTH};
   for (shape, argument, text) in shapes(crate::fragment::LIMIT) {
-    let (pretty, published, written) = on_stack(|| {
+    let (pretty, published, laid_out, displayed) = on_stack(|| {
       let item: syn::Item = match argument {
         "view" => {
           let ty: syn::Type = syn::parse_str(&text).expect("a type");
@@ -1068,15 +1068,17 @@ fn a_fragment_at_the_limit_prints_on_the_builds_stack() {
       Ok((
         crate::print::pretty(&item, MAX_DEPTH),
         crate::print::item(&item, &tokens, MAX_DEPTH),
-        // `Display`'s text, which the boundary writes past the deepest depth.
+        // The layout's text, which the boundary writes past the deepest depth.
         crate::print::item(&item, &tokens, MAX_DEPTH + 1),
+        tokens.to_string(),
       ))
     })
     .unwrap();
     assert!(pretty.is_some(), "{shape}");
     let published = published.unwrap_or_else(|| panic!("{shape} is not published"));
     assert!(published.starts_with(&INDENT.repeat(MAX_DEPTH)), "{shape}");
-    assert!(written.is_some(), "{shape}");
+    assert!(laid_out.is_some(), "{shape}");
+    assert!(!displayed.is_empty(), "{shape}");
   }
 }
 
@@ -1098,10 +1100,10 @@ fn an_item_at_the_deepest_depth_prints_on_the_builds_stack() {
     at.as_deref(),
     Some(format!("{}pub struct Unit;\n", INDENT.repeat(MAX_DEPTH)).as_str())
   );
-  // One deeper, it is kept as written: its tokens, which their `Display` spaces apart.
+  // One deeper, it is laid out from its tokens.
   assert_eq!(
     past.as_deref(),
-    Some(format!("{}pub struct Unit ;\n", INDENT.repeat(MAX_DEPTH + 1)).as_str())
+    Some(format!("{}pub struct Unit;\n", INDENT.repeat(MAX_DEPTH + 1)).as_str())
   );
 }
 

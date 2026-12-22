@@ -321,7 +321,7 @@ fn doc(out: &mut Vec<(Flat, usize)>, style: DocStyle, content: &str, end: usize)
 
 /// The source text of the string literal rustc hands a procedural macro for a doc comment whose
 /// text is `content`: each character escaped by `char::escape_debug`, between double quotes.
-fn doc_text(content: &str) -> String {
+pub(crate) fn doc_text(content: &str) -> String {
   let mut text = String::with_capacity(content.len() + 2);
   text.push('"');
   text.extend(content.chars().flat_map(char::escape_debug));

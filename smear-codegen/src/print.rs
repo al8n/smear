@@ -31,10 +31,14 @@
 //! `Alone` and the text joins to the next mark, so that `Vec<Vec<u8> >` keeps prettyplease's
 //! layout. Its text that fails the invariant still, a mark the item holds `Joint` that the text
 //! separates, `.0.0` that rustc reads as a float, a comma prettyplease adds or drops, or a doc
-//! comment for a literal rustc would hand back otherwise among them, falls back to the item's
-//! tokens written by proc-macro2's `Display`, on one line. A `Display` text that fails it, a joint
-//! `/` before `*` that it writes as a comment's start, or `##` among them, is no source of the
-//! item: the item is `smear::codegen::model-error` at its origin.
+//! comment for a literal rustc would hand back otherwise among them, falls back to the item's own
+//! tokens.
+//!
+//! [`layout`] writes those over lines, whitespace between them and nothing else, so it adds and
+//! drops no token; its text is held to the invariant all the same. The last net is the tokens
+//! written by proc-macro2's `Display`, on one line. A `Display` text that fails the invariant too,
+//! a joint `/` before `*` that it writes as a comment's start, or `##` among them, is no source of
+//! the item: the item is `smear::codegen::model-error` at its origin.
 //!
 //! smear-codegen's own items carry doc literals escaped as rustc hands a doc comment to a
 //! procedural macro ([`lexer::doc_literal`]), so they print, and keep their formatting.
@@ -42,8 +46,7 @@
 //! An item is printed at the depth it stands at, inside as many modules, so that prettyplease
 //! indents it, a literal's lines and a comment's untouched. Printing recurses once for each of
 //! those modules, so an item deeper than [`MAX_DEPTH`], which smear's default limits never place,
-//! is written from its tokens. An item written from its tokens is one line, which a literal of more
-//! lines continues.
+//! is written from its tokens by [`layout`], which does not recurse.
 //!
 //! The default panic hook writes a caught panic's message to stderr before the fallback runs, and a
 //! build that sets `panic = "abort"` loses the fallback with the process.
@@ -60,6 +63,7 @@ use tokora::diagnostic::Location;
 
 use self::lexer::Flat;
 
+mod layout;
 pub(crate) mod lexer;
 
 /// The name of the modules an item is printed inside, which no item of the output has.
@@ -70,8 +74,8 @@ pub(crate) const INDENT: &str = "    ";
 
 /// The deepest an item is printed at: smear's default
 /// [`max_module_depth`](smear_compiler::graphqlx::Limits::max_module_depth), 64, and one more, for
-/// the items of a module that deep. Under limits a caller raised, an item deeper than this is kept
-/// as written, at the cost of its formatting and never of the stack.
+/// the items of a module that deep. Under limits a caller raised, an item deeper than this is laid
+/// out from its tokens, at the cost of prettyplease's formatting and never of the stack.
 pub(crate) const MAX_DEPTH: usize = 1 + Limits::new().max_module_depth() as usize;
 
 /// The most stack one module an item is printed inside was measured to cost, in bytes, in the debug
@@ -179,8 +183,9 @@ pub(crate) fn unspellable(tokens: &TokenStream) -> Option<Unspellable> {
 
 /// The published text of `item`, emitted as `tokens`, standing `depth` modules below the file's
 /// root: prettyplease's, repaired, when prettyplease may print it and the text holds the
-/// invariant, else `tokens` written by `Display`, on one line indented for `depth`, when that text
-/// holds it; `None` when neither does, as the module's docs say. The text ends in a newline.
+/// invariant, else `tokens` laid out over lines by [`layout::write`], when that text holds it, else
+/// `tokens` written by `Display`, on one line indented for `depth`, when that text does; `None` when
+/// none does, as the module's docs say. The text ends in a newline.
 pub(crate) fn item(item: &Item, tokens: &TokenStream, depth: usize) -> Option<String> {
   let emitted = lexer::flatten(tokens);
   if depth <= MAX_DEPTH
@@ -188,6 +193,10 @@ pub(crate) fn item(item: &Item, tokens: &TokenStream, depth: usize) -> Option<St
     && let Some(text) = pretty(item, depth)
     && let Some(text) = respaced(&text, &emitted)
   {
+    return Some(text);
+  }
+  let text = layout::write(&emitted, depth);
+  if publishes(&text, &emitted) {
     return Some(text);
   }
   let text = format!("{}{tokens}\n", INDENT.repeat(depth));

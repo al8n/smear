@@ -374,8 +374,8 @@ fn app_items(output: &Output) -> Vec<String> {
 
 #[test]
 fn an_item_syn_holds_as_verbatim_is_kept_as_written() {
-  // syn 3 keeps a grouped import of absolute paths as `Item::Verbatim`: the item is kept as its
-  // tokens, unformatted, and the file holds it whole.
+  // syn 3 keeps a grouped import of absolute paths as `Item::Verbatim`: the item is laid out from
+  // its tokens, and the file holds it whole.
   let item = || -> syn::Item {
     parse_quote!(
       use {::core::fmt, ::core::mem};
@@ -391,7 +391,10 @@ fn an_item_syn_holds_as_verbatim_is_kept_as_written() {
   let written = quote::ToTokens::to_token_stream(&item()).to_string();
   assert_eq!(app_items(&output), std::slice::from_ref(&written));
   let file = output.file().expect("a file");
-  assert!(file.contains(&format!("    {written}\n")), "{file}");
+  assert!(
+    file.contains("\n    use { ::core::fmt, ::core::mem };\n"),
+    "{file}"
+  );
 }
 
 #[test]
@@ -411,13 +414,13 @@ fn a_type_syn_holds_as_verbatim_is_kept_as_written() {
   assert_eq!(app_items(&output).len(), 1, "{:#?}", output.diagnostics());
   let file = output.file().expect("a file");
   assert!(
-    file.contains("\n    type T = unsafe < 'a > & 'a u8 ;\n"),
+    file.contains("\n    type T = unsafe<'a> &'a u8;\n"),
     "{file}"
   );
 
-  // vitrina's struct, and each item that names the field's type, are kept as written, each on one
-  // line; its impls that do not name it are printed, and prettyplease's `<'a` and `&'a` stand, a
-  // mark before a lifetime being `Alone` for rustc and `quote!` alike.
+  // vitrina's struct, and each item that names the field's type, are laid out from their tokens;
+  // its impls that do not name it are printed, and prettyplease's `<'a` and `&'a` stand, a mark
+  // before a lifetime being `Alone` for rustc and `quote!` alike.
   let output = generate_with(
     &Modelled {
       options: waive_query_root(),
@@ -426,7 +429,7 @@ fn a_type_syn_holds_as_verbatim_is_kept_as_written() {
   );
   let file = output.file().expect("a file");
   assert!(
-    file.contains("\n    struct SHeld { held : unsafe <'a > &'a u8 , }\n"),
+    file.contains("\n    struct SHeld { held: unsafe<'a> &'a u8, }\n"),
     "{file}"
   );
   for printed in [

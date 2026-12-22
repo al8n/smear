@@ -43,8 +43,8 @@ use crate::{
 ///
 /// Then it walks the root package and every supplied dependency, composed with smear's
 /// [`UnboundedInstantiation`]: it builds the tables, calls each definition's hooks in id order, and
-/// prints the tree, each item through one printing boundary that keeps an item prettyplease cannot
-/// print faithfully as written. Each unresolved type, value or directive the walk reaches is
+/// prints the tree, each item through one printing boundary that lays an item prettyplease cannot
+/// print faithfully out from its own tokens. Each unresolved type, value or directive the walk reaches is
 /// `smear::codegen::unresolved`, where it stands, on a definition that emits no item too. The file
 /// is dropped when the walk found an error, a hook's or the rule's; a warning keeps it. Nothing in
 /// the output depends on a hasher or on the order the caller passed the packages in.

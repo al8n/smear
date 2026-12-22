@@ -17,10 +17,10 @@
 //!
 //! The limit is measured. `fragment::tests::measure_frames` runs what the pipeline does with a
 //! fragment in the debug profile, which is how a build script compiles: the parse, the walk, an
-//! item that holds the fragment published, prettyplease's text and `Display`'s each lexed by
-//! rustc's lexer and its tokens compared, and the drops. For each shape it finds the deepest depth
-//! that fits a stack of 4 MiB and of 8 MiB, and the bytes a level costs between them. On aarch64
-//! macOS with rustc 1.102.0-nightly (2026-12-10):
+//! item that holds the fragment published, each text lexed by rustc's lexer and its tokens
+//! compared, `Display` of the tokens, and the drops. For each shape it finds the deepest depth that
+//! fits a stack of 4 MiB and of 8 MiB, and the bytes a level costs between them. On aarch64 macOS
+//! with rustc 1.102.0-nightly (2026-12-10):
 //!
 //! | Shape | Bytes a level |
 //! | --- | --- |
