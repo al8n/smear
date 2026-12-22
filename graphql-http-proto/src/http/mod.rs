@@ -5,7 +5,7 @@ pub(crate) mod date;
 mod decide;
 mod decode;
 pub(crate) mod encode;
-mod exchange;
+pub(crate) mod exchange;
 pub(crate) mod negotiate;
 pub(crate) mod op;
 mod origin;
@@ -96,7 +96,7 @@ impl<A: App> Http<A> {
   }
 
   /// Reads no more, and forgets the exchange.
-  pub(crate) fn end(&mut self) {
+  fn end(&mut self) {
     self.exchange = None;
     self.rest = Rest::Over;
   }
@@ -146,7 +146,7 @@ impl Pulled {
 impl<A: App> Connection<A> {
   /// Reads all that can be read of what is buffered, and answers it, until something is missing.
   pub(crate) fn pump(&mut self) {
-    while self.is_reading() {
+    while self.is_reading() && self.phase.http().is_some() {
       if let Some(hold) = self.held() {
         self.stop(Rest::Held(hold));
         return;
@@ -174,7 +174,7 @@ impl<A: App> Connection<A> {
   /// What keeps the next item from being pulled. Each request has an answer, so its head waits for
   /// room to queue one; what follows the head of a request does not.
   fn held(&self) -> Option<Hold> {
-    match &self.http.exchange {
+    match self.phase.exchange() {
       None => (!self.tx.under_high_water()).then_some(Hold::Mark),
       Some(exchange) => (!exchange.pulls()).then_some(Hold::Body),
     }
@@ -183,7 +183,9 @@ impl<A: App> Connection<A> {
   /// Offers h1-proto all that is buffered, takes one item, and drops the octets it covers. Content
   /// goes to the exchange from here, since it is borrowed from the buffer.
   fn pull(&mut self) -> Pulled {
-    let Http { h1, exchange, .. } = &mut self.http;
+    let Some(Http { h1, exchange, .. }) = self.phase.http_mut() else {
+      return Pulled::Nothing;
+    };
     let mut items = h1.handle(self.input.buffered());
     let pulled = match items.next() {
       Ok(Some(h1::Item::BodyChunk { data, .. })) => {
@@ -207,7 +209,9 @@ impl<A: App> Connection<A> {
 
   /// The inbound side stops for `rest`.
   fn stop(&mut self, rest: Rest) {
-    self.http.rest = rest;
+    if let Some(http) = self.phase.http_mut() {
+      http.rest = rest;
+    }
     #[cfg(feature = "assert-contracts")]
     self
       .records
@@ -216,18 +220,21 @@ impl<A: App> Connection<A> {
 
   /// Why nothing came of what is buffered, or `None` when there is more to ask.
   fn exhausted(&mut self) -> Option<Rest> {
-    if self.http.h1.wants_read() {
+    let Some(http) = self.phase.http_mut() else {
+      return Some(Rest::Over);
+    };
+    if http.h1.wants_read() {
       if !self.eof {
         return Some(Rest::Starved);
       }
       // h1-proto hears of the end of input here and nowhere earlier. From then on it reads as
       // ending, and an answer would state `close` although a whole request waits behind it. Only
       // the next pull can say that a request was cut short.
-      let told = self.http.h1.handle_eof().is_ok();
+      let told = http.h1.handle_eof().is_ok();
       self.sound(told);
       return None;
     }
-    if self.http.exchange.is_some() {
+    if http.exchange.is_some() {
       return Some(Rest::Held(Hold::Answer));
     }
     self.raise(TransportState::CloseAfterFlush);
@@ -236,7 +243,6 @@ impl<A: App> Connection<A> {
 
   /// Answers the request whose head was read, or asks the application who sent it.
   fn begin(&mut self, id: ExchangeId, head: Arc<RequestHead>, version: h1::Version) {
-    self.http.heads = self.http.heads.saturating_add(1);
     let decision = decide(
       &head,
       Content::of(&head),
@@ -244,7 +250,10 @@ impl<A: App> Connection<A> {
       self.schemas.is_none(),
     );
     let media = decision.verdict.unwrap_or(Media::Json(ResponseMedia::Json));
-    self.http.exchange = Some(Exchange::new(id, head, version, decision.reply, media));
+    if let Some(http) = self.phase.http_mut() {
+      http.heads = http.heads.saturating_add(1);
+      http.exchange = Some(Exchange::new(id, head, version, decision.reply, media));
+    }
     match decision.verdict {
       Ok(_) => self.ask(),
       Err(refused) => {
@@ -257,7 +266,7 @@ impl<A: App> Connection<A> {
   /// Asks the application who sent the request in flight. Until it answers, none of the content is
   /// taken from the input buffer.
   fn ask(&mut self) {
-    let Some(exchange) = &mut self.http.exchange else {
+    let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
     let head = Arc::clone(&exchange.head);
@@ -270,15 +279,17 @@ impl<A: App> Connection<A> {
       // The connection's own ceiling is the largest of any route. A chunked body states no length,
       // so this is what bounds it.
       let limit = self.options.plain_body_max();
-      let mut items = self.http.h1.handle(self.input.buffered());
-      let narrowed = items.limit_body(limit).is_ok();
-      self.sound(narrowed);
+      if let Some(http) = self.phase.http_mut() {
+        let mut items = http.h1.handle(self.input.buffered());
+        let narrowed = items.limit_body(limit).is_ok();
+        self.sound(narrowed);
+      }
     }
   }
 
   /// The question that is open, taken out of its exchange.
   pub(crate) fn take_question(&mut self) -> Option<Pending> {
-    let exchange = self.http.exchange.as_mut()?;
+    let exchange = self.phase.exchange_mut()?;
     match exchange.take_stage() {
       Stage::Asked { pending } => Some(pending),
       other => {
@@ -290,7 +301,7 @@ impl<A: App> Connection<A> {
 
   /// Takes an answer that is not for the open question, if there is one, which stays open.
   pub(crate) fn stale_answer(&mut self, open: Option<Pending>) {
-    if let (Some(pending), Some(exchange)) = (open, self.http.exchange.as_mut()) {
+    if let (Some(pending), Some(exchange)) = (open, self.phase.exchange_mut()) {
       exchange.stage = Stage::Asked { pending };
     }
     self.events.push_back(Event::Stale {
@@ -347,7 +358,7 @@ impl<A: App> Connection<A> {
       self.deliver(Outcome::Unanswerable, &[], EndReason::Failed);
       return;
     };
-    let Some(exchange) = &mut self.http.exchange else {
+    let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
     exchange.stage = Stage::Reading { bound };
@@ -375,7 +386,7 @@ impl<A: App> Connection<A> {
   /// that was answered from its head may not be content.
   fn invite(&mut self) {
     if !matches!(
-      &self.http.exchange,
+      self.phase.exchange(),
       Some(Exchange {
         stage: Stage::Reading { .. },
         ..
@@ -384,14 +395,12 @@ impl<A: App> Connection<A> {
       return;
     }
     let invited = self.queue(|connection| {
-      respond::interim(
-        &mut connection.http.h1,
-        100,
-        &Fields(&[]),
-        &mut connection.tx,
-      )
+      let Some(http) = connection.phase.http_mut() else {
+        return Ok(());
+      };
+      respond::interim(&mut http.h1, 100, &Fields(&[]), &mut connection.tx)
     });
-    if let (true, Some(exchange)) = (invited, &mut self.http.exchange) {
+    if let (true, Some(exchange)) = (invited, self.phase.exchange_mut()) {
       exchange.awaits_continue = false;
       exchange.invited_at = self.tx.queued();
     }
@@ -400,7 +409,7 @@ impl<A: App> Connection<A> {
   /// Gives the exchange in flight its one final response. An operation it still has ends as `why`.
   pub(crate) fn answer(&mut self, answer: &Answer<'_>, why: EndReason) {
     self.leave(why);
-    let Some(exchange) = &mut self.http.exchange else {
+    let Some(exchange) = self.phase.exchange_mut() else {
       self.sound(false);
       return;
     };
@@ -409,8 +418,12 @@ impl<A: App> Connection<A> {
     let id = exchange.id;
     let stays = self.stays(answer.close);
     let written = self.queue(|connection| {
-      let Http { h1, exchange, .. } = &mut connection.http;
-      let Some(exchange) = exchange else {
+      let Some(Http {
+        h1,
+        exchange: Some(exchange),
+        ..
+      }) = connection.phase.http_mut()
+      else {
         return Ok(());
       };
       let unix = connection.clock.unix();
@@ -426,7 +439,7 @@ impl<A: App> Connection<A> {
     if !written {
       return;
     }
-    if let Some(exchange) = &mut self.http.exchange {
+    if let Some(exchange) = self.phase.exchange_mut() {
       exchange.answered = true;
     }
     self.events.push_back(Event::ExchangeDone {
@@ -439,13 +452,18 @@ impl<A: App> Connection<A> {
   /// Whether the connection carries another request after the one in flight, whose answer
   /// `asks_to_close` or does not.
   fn stays(&self, asks_to_close: bool) -> bool {
-    let Some(exchange) = &self.http.exchange else {
+    let Some(Http {
+      h1,
+      exchange: Some(exchange),
+      ..
+    }) = self.phase.http()
+    else {
       return false;
     };
-    let progress = self.http.h1.body_progress();
+    let progress = h1.body_progress();
     keeps(&Standing {
       open: matches!(self.transport(), TransportState::Open)
-        && matches!(self.http.h1.transport(), h1::Transport::Live),
+        && matches!(h1.transport(), h1::Transport::Live),
       persists: matches!(exchange.version, h1::Version::Http11) && !asks_to_close,
       ended: self.eof && self.input.is_empty(),
       content: exchange.content,
@@ -459,7 +477,7 @@ impl<A: App> Connection<A> {
 
   /// Ends a wait for the client's content that lasted too long.
   pub(crate) fn time_out(&mut self) {
-    match &self.http.exchange {
+    match self.phase.exchange() {
       Some(exchange) if !exchange.answered => {
         self.answer(&Answer::last(Status::REQUEST_TIMEOUT), EndReason::Closed);
       }
@@ -470,18 +488,18 @@ impl<A: App> Connection<A> {
   /// What comes after the last octet of a final response, when the connection carries another
   /// request (`stays`) and when it does not.
   fn follow(&mut self, stays: bool) {
-    let Some(exchange) = &self.http.exchange else {
+    let Some(exchange) = self.phase.exchange() else {
       return;
     };
     if stays {
       if exchange.received {
-        self.http.exchange = None;
+        self.forget_exchange();
       }
       return;
     }
     let lingers =
       exchange.has_more_to_come() && !self.eof && !self.options.linger_timeout().is_zero();
-    self.http.end();
+    self.end_http();
     if lingers {
       // What is buffered will never be read, and a full buffer would leave no room to drain the
       // rest into.
@@ -492,14 +510,28 @@ impl<A: App> Connection<A> {
     }
   }
 
+  /// Makes room for the next exchange: this one was read, and answered.
+  fn forget_exchange(&mut self) {
+    if let Some(http) = self.phase.http_mut() {
+      http.exchange = None;
+    }
+  }
+
+  /// Reads no other request, and forgets the exchange.
+  pub(crate) fn end_http(&mut self) {
+    if let Some(http) = self.phase.http_mut() {
+      http.end();
+    }
+  }
+
   /// The request in flight was read to its end.
   fn received(&mut self) {
-    let Some(exchange) = &mut self.http.exchange else {
+    let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
     exchange.received = true;
     if exchange.is_through() {
-      self.http.exchange = None;
+      self.forget_exchange();
       return;
     }
     if !matches!(exchange.body, BodySide::Json(_)) {
@@ -528,22 +560,29 @@ impl<A: App> Connection<A> {
   /// was cut short by the end of input.
   fn violated(&mut self, status: Status) {
     self.leave(EndReason::Closed);
-    if self.http.h1.is_awaiting_send() {
+    let is_owed = self
+      .phase
+      .http()
+      .is_some_and(|http| http.h1.is_awaiting_send());
+    if is_owed {
       let written = self.queue(|connection| {
         let unix = connection.clock.unix();
-        status::write_violation(&mut connection.http.h1, status, unix, &mut connection.tx)
+        let Some(http) = connection.phase.http_mut() else {
+          return Ok(());
+        };
+        status::write_violation(&mut http.h1, status, unix, &mut connection.tx)
       });
       if !written {
         return;
       }
-      if let Some(exchange) = &self.http.exchange {
+      if let Some(exchange) = self.phase.exchange() {
         self.events.push_back(Event::ExchangeDone {
           exchange: exchange.id,
           status: status.code(),
         });
       }
     }
-    self.http.end();
+    self.end_http();
     self.raise(TransportState::CloseAfterFlush);
   }
 

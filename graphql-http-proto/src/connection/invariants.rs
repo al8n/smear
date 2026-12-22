@@ -3,7 +3,7 @@
 use super::{Connection, TransportState};
 use crate::{
   App,
-  http::{Hold, Rest},
+  http::{Hold, Http, Rest},
 };
 
 /// The length of `HTTP/1.1 100 \r\n\r\n`, which may stand between what was queued before a request
@@ -63,15 +63,15 @@ impl<A: App> Connection<A> {
       due.is_ok(),
       "a deadline that has passed is still armed: {due:?}"
     );
-    match self.http.rest() {
-      Rest::Starved => assert!(
+    match self.phase.http().map(Http::rest) {
+      Some(Rest::Starved) => assert!(
         self.records.seen == Some(self.input.len()),
         "it waits for octets and has not looked at all it holds: saw {:?} of {}",
         self.records.seen,
         self.input.len()
       ),
-      Rest::Held(hold) => self.assert_held(hold),
-      Rest::Over => {}
+      Some(Rest::Held(hold)) => self.assert_held(hold),
+      Some(Rest::Over) | None => {}
     }
     let most = u64::from(self.options.transmit_high_water().get())
       .saturating_add(INVITATION)
@@ -87,9 +87,8 @@ impl<A: App> Connection<A> {
       "a buffer would be offered after the end of input"
     );
     let kept = self
-      .http
-      .exchange
-      .as_ref()
+      .phase
+      .exchange()
       .is_some_and(|exchange| exchange.is_through() && exchange.bound().is_some());
     assert!(
       !kept,
@@ -107,7 +106,7 @@ impl<A: App> Connection<A> {
 
   /// Checks that what holds the inbound side is still there, and that a call is still to come.
   fn assert_held(&self, hold: Hold) {
-    let exchange = self.http.exchange.as_ref();
+    let exchange = self.phase.exchange();
     match hold {
       Hold::Mark => assert!(
         !self.tx.under_high_water(),

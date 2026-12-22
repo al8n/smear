@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
   App, Event, Instant, LimitKind,
-  http::{Rest, credential::Cause},
+  http::{Http, Rest, credential::Cause},
 };
 
 /// How long something may still take, from an option or an argument that says so.
@@ -95,8 +95,10 @@ impl<A: App> Connection<A> {
   /// The row of `timer`, or `None` while the connection does not wait for what it bounds.
   pub(super) fn row(&self, timer: Timer) -> Option<Row> {
     let options = &self.options;
-    let starved = self.is_reading() && matches!(self.http.rest(), Rest::Starved);
-    let exchange = self.http.exchange.as_ref();
+    let http = self.phase.http();
+    let starved =
+      self.is_reading() && http.is_some_and(|http| matches!(http.rest(), Rest::Starved));
+    let exchange = self.phase.exchange();
     let between = exchange.is_none();
     // A client may wait for its 100 (Continue) before it sends the content.
     let invited = exchange.is_some_and(|exchange| self.tx.written() >= exchange.invited_at);
@@ -105,8 +107,13 @@ impl<A: App> Connection<A> {
     match timer {
       // One call can end a head and begin the next, which must not inherit what is left of the
       // first one's time. So this row watches the heads taken.
-      Timer::Header => (starved && between && !self.input.is_empty())
-        .then(|| Row::since(options.header_timeout(), self.http.heads(), End::Cut)),
+      Timer::Header => (starved && between && !self.input.is_empty()).then(|| {
+        Row::since(
+          options.header_timeout(),
+          http.map_or(0, Http::heads),
+          End::Cut,
+        )
+      }),
       Timer::Idle => (starved && between && self.input.is_empty() && self.tx.is_empty())
         .then(|| Row::since(options.idle_timeout(), 0, End::Cut)),
       Timer::BodyIdle => (starved && invited)

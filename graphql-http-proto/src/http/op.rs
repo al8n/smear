@@ -67,7 +67,7 @@ impl<A: App> Connection<A> {
         return;
       }
     };
-    let Some(exchange) = &mut self.http.exchange else {
+    let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
     let streams = matches!(exchange.media, Media::EventStream { .. });
@@ -113,7 +113,7 @@ impl<A: App> Connection<A> {
   /// Whether an operation is ready to open.
   pub(crate) fn has_ready_operation(&self) -> bool {
     matches!(
-      &self.http.exchange,
+      self.phase.exchange(),
       Some(exchange) if matches!(exchange.stage, Stage::Ready { .. })
     )
   }
@@ -123,7 +123,7 @@ impl<A: App> Connection<A> {
     if !self.tx.under_high_water() || !self.has_ready_operation() {
       return;
     }
-    let Some(exchange) = &mut self.http.exchange else {
+    let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
     let Stage::Ready {
@@ -209,11 +209,7 @@ impl<A: App> Connection<A> {
 
   /// Takes one output from the session, if one is ready, and writes its result into the scratch.
   fn next_output(&mut self) -> Option<Offered> {
-    let source = match &self.http.exchange.as_ref()?.stage {
-      Stage::Running { run, .. } => run.source.clone(),
-      _ => return None,
-    };
-    let document = core::str::from_utf8(&source).unwrap_or_default();
+    let phase = &self.phase;
     let mut offered = None;
     let scratch = &mut self.scratch;
     self.ops.poll_output(
@@ -226,6 +222,11 @@ impl<A: App> Connection<A> {
           })),
           Output::Failed(failed) => Offer::Failed {
             written: scratch.fill(|out| {
+              // It is the query of a request that was decoded from UTF-8.
+              let document = phase
+                .opened(op)
+                .and_then(|opened| core::str::from_utf8(&opened.run.source).ok())
+                .unwrap_or_default();
               write_request_error_result_with(out, failed.errors(), document, |value, json| {
                 failed.space().write_leaf(value, json)
               })
@@ -274,7 +275,7 @@ impl<A: App> Connection<A> {
   /// Answers the request in flight with `outcome`, whose body is `octets` if it has one. An
   /// operation the request still has ends as `why`.
   pub(crate) fn deliver(&mut self, outcome: Outcome, octets: &[u8], why: EndReason) {
-    let Some(exchange) = &self.http.exchange else {
+    let Some(exchange) = self.phase.exchange() else {
       return;
     };
     let cell = of_outcome(outcome, exchange.media);
@@ -314,7 +315,7 @@ impl<A: App> Connection<A> {
   /// Leaves the stage of the exchange in flight, and is the only way out of one. Its operation ends
   /// as `why`, its question is closed, and its principal goes.
   pub(crate) fn leave(&mut self, why: EndReason) {
-    let Some(exchange) = &mut self.http.exchange else {
+    let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
     let unopened = match why {
@@ -388,8 +389,8 @@ impl<A: App> Connection<A> {
   /// Asks for the next event of each source that may give one: its operation still runs, and there
   /// is room for the event's result. So a client that reads slowly holds back the source it reads.
   fn hand_on_demands(&mut self) {
-    let running = self.running();
-    self.demands.retain(|op| running == Some(*op));
+    let phase = &self.phase;
+    self.demands.retain(|op| phase.opened(*op).is_some());
     while self.tx.under_high_water()
       && let Some(op) = self.demands.pop_front()
     {
@@ -403,18 +404,9 @@ impl<A: App> Connection<A> {
     self.demands.retain(|waiting| *waiting != op);
   }
 
-  /// The operation that runs, if one does.
-  fn running(&self) -> Option<OpId> {
-    self
-      .http
-      .exchange
-      .as_ref()
-      .and_then(|exchange| exchange.running())
-  }
-
   /// Raises an event for an answer to `op`, unless that operation runs.
   pub(crate) fn check_running(&mut self, op: OpId) {
-    if self.running() != Some(op) {
+    if self.phase.opened(op).is_none() {
       self.events.push_back(Event::Stale {
         what: StaleKind::Operation,
       });

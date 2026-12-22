@@ -19,6 +19,7 @@ use crate::{
   binding::{AuthRefused, Ops, authenticated},
   connection::{
     input::InputBuffer,
+    phase::Phase,
     timers::{Clock, Timers},
     transmit::{Advance, TxQueue},
     turn::Faults,
@@ -36,6 +37,8 @@ pub(crate) mod input;
   target_has_atomic = "ptr"
 ))]
 mod invariants;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+pub(crate) mod phase;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub(crate) mod timers;
 pub(crate) mod transmit;
@@ -129,7 +132,7 @@ pub struct Connection<A: App> {
   level: TransportState,
   /// When a shutdown ends whatever still runs.
   closes_at: Option<Instant>,
-  pub(crate) http: Http<A>,
+  pub(crate) phase: Phase<A>,
   pub(crate) ops: Ops<A>,
   /// Why each operation ended whose end the session has not said yet. Empty between two calls.
   pub(crate) notes: Vec<Note>,
@@ -171,7 +174,7 @@ impl<A: App> Connection<A> {
       timers: Timers::new(),
       level: TransportState::Open,
       closes_at: None,
-      http: Http::new(protos.h1()),
+      phase: Phase::Http(Http::new(protos.h1())),
       protos,
       ops,
       notes: Vec::new(),
@@ -196,14 +199,16 @@ impl<A: App> Connection<A> {
     if !self.offers() {
       return None;
     }
-    let starved = matches!(self.http.rest(), Rest::Starved);
+    let starved = matches!(self.phase.http().map(Http::rest), Some(Rest::Starved));
     self.input.read_buffer(starved)
   }
 
   /// Whether more of the client's octets are wanted, if there is room for them.
   fn offers(&self) -> bool {
-    let reads =
-      matches!(self.level, TransportState::Lingering) || !matches!(self.http.rest(), Rest::Over);
+    let reads = matches!(self.level, TransportState::Lingering)
+      || match &self.phase {
+        Phase::Http(http) => !matches!(http.rest(), Rest::Over),
+      };
     reads && !self.eof
   }
 
@@ -304,7 +309,9 @@ impl<A: App> Connection<A> {
   pub fn shutdown(&mut self, now: Now, grace: Duration) {
     self.turn(now, |connection| {
       connection.raise(TransportState::Draining);
-      connection.http.close();
+      if let Some(http) = connection.phase.http_mut() {
+        http.close();
+      }
       match Bound::after(grace, connection.clock.mono()) {
         Bound::AtOnce => connection.cut(),
         Bound::At(at) => {
@@ -460,7 +467,7 @@ impl<A: App> Connection<A> {
     self.leave(EndReason::Closed);
     self.tx.clear();
     self.input.clear();
-    self.http.end();
+    self.end_http();
     self.raise(TransportState::Closed);
   }
 

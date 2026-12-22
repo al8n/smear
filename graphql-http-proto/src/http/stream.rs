@@ -41,9 +41,8 @@ impl<A: App> Connection<A> {
   /// Whether the request in flight is answered by a stream that has begun and has not ended.
   pub(crate) fn is_streaming(&self) -> bool {
     self
-      .http
-      .exchange
-      .as_ref()
+      .phase
+      .exchange()
       .is_some_and(|exchange| exchange.streams)
   }
 
@@ -73,8 +72,12 @@ impl<A: App> Connection<A> {
   ) -> bool {
     let stays = self.stays(false);
     let written = self.queue(|connection| {
-      let Http { h1, exchange, .. } = &mut connection.http;
-      let Some(exchange) = exchange else {
+      let Some(Http {
+        h1,
+        exchange: Some(exchange),
+        ..
+      }) = connection.phase.http_mut()
+      else {
         return Ok(());
       };
       let answer = Answer {
@@ -98,7 +101,7 @@ impl<A: App> Connection<A> {
       respond::body(h1, &[COMMENT], &mut connection.tx)?;
       write(h1, &mut connection.tx)
     });
-    if let (true, Some(exchange)) = (written, &mut self.http.exchange) {
+    if let (true, Some(exchange)) = (written, self.phase.exchange_mut()) {
       exchange.answered = true;
       exchange.streams = true;
     }
@@ -110,7 +113,10 @@ impl<A: App> Connection<A> {
     &mut self,
     write: impl FnOnce(&mut H1, &mut TxQueue) -> Result<(), RespondError>,
   ) -> bool {
-    self.queue(|connection| write(&mut connection.http.h1, &mut connection.tx))
+    self.queue(|connection| match connection.phase.http_mut() {
+      Some(http) => write(&mut http.h1, &mut connection.tx),
+      None => Ok(()),
+    })
   }
 
   /// Writes one output of the stream's operation, whose result is in the scratch.
@@ -168,7 +174,9 @@ impl<A: App> Connection<A> {
   /// The head can no longer say that the connection closes. So it closes unannounced.
   pub(crate) fn end_stream(&mut self, why: EndReason) {
     self.leave(why);
-    self.http.close();
+    if let Some(http) = self.phase.http_mut() {
+      http.close();
+    }
     if self.write_stream(respond::finish) {
       self.stream_ended(false);
     }
@@ -177,7 +185,7 @@ impl<A: App> Connection<A> {
   /// Ends the exchange of a stream whose last octet is queued, and goes on to the next one where
   /// the connection `stays`.
   fn stream_ended(&mut self, stays: bool) {
-    let Some(exchange) = &mut self.http.exchange else {
+    let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
     exchange.streams = false;
@@ -196,9 +204,8 @@ impl<A: App> Connection<A> {
   /// since the application had not said by then who sent the request.
   pub(crate) fn end_unwanted_stream(&mut self) {
     let runs_on = self
-      .http
-      .exchange
-      .as_ref()
+      .phase
+      .exchange()
       .is_none_or(|exchange| !exchange.streams || exchange.is_spared());
     if runs_on {
       return;

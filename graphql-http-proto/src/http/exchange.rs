@@ -205,18 +205,18 @@ impl<A: App> Exchange<A> {
   }
 
   /// The operation that runs, if one does.
-  pub(crate) const fn running(&self) -> Option<OpId> {
+  pub(crate) const fn run(&self) -> Option<&Running> {
     match &self.stage {
-      Stage::Running { run, .. } => Some(run.op),
+      Stage::Running { run, .. } => Some(run),
       Stage::Asked { .. } | Stage::Reading { .. } | Stage::Ready { .. } | Stage::Answered => None,
     }
   }
 
   /// Whether its operation is a mutation that has begun.
   pub(crate) const fn is_spared(&self) -> bool {
-    match &self.stage {
-      Stage::Running { run, .. } => run.begun_mutation(),
-      Stage::Asked { .. } | Stage::Reading { .. } | Stage::Ready { .. } | Stage::Answered => false,
+    match self.run() {
+      Some(run) => run.begun_mutation(),
+      None => false,
     }
   }
 

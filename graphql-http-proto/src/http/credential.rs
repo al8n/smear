@@ -28,7 +28,7 @@ enum Named {
 impl<A: App> Connection<A> {
   /// What `ticket` names now.
   fn named(&self, ticket: Ticket) -> Named {
-    let Some(exchange) = &self.http.exchange else {
+    let Some(exchange) = self.phase.exchange() else {
       return Named::Nothing;
     };
     let (own, named) = match &exchange.stage {
@@ -77,7 +77,7 @@ impl<A: App> Connection<A> {
   /// writes behind. A 401 would then have the client send it again, since the status says that the
   /// request was not applied (RFC 9110 §15.5.2).
   pub(crate) fn credential_ended(&mut self, cause: Cause) {
-    let Some(exchange) = &mut self.http.exchange else {
+    let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
     let (bound, spared) = match &exchange.stage {
@@ -132,7 +132,7 @@ impl<A: App> Connection<A> {
   /// acted on. Answers whether it did.
   pub(crate) fn expire_credential(&mut self) -> bool {
     let now = self.clock.now();
-    let has_expired = self.http.exchange.as_ref().is_some_and(|exchange| {
+    let has_expired = self.phase.exchange().is_some_and(|exchange| {
       !exchange.outlives_expiry && exchange.bound().is_some_and(|bound| bound.expired(now))
     });
     if has_expired {
