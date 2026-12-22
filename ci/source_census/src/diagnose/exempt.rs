@@ -486,10 +486,12 @@ pub const EXEMPTIONS: &[Exemption] = &[
     issue: None,
     reason: "The four stages at which `Session::open` can refuse an operation: `Request` \
              (GetOperation or `Executor::start`), `Variables` (draft §6.1 coercion), `Cost` \
-             (`cost::measure`), and `KindNotAllowed` (transport operation-kind admission). Like \
+             (`cost::measure`), and `KindNotAllowed` (transport operation-kind admission); and \
+             `NotReserved`, for a caller whose op id names no reservation. Like \
              `validator::schema::IntrospectionError`, it is a door's return type rather than a \
              diagnostic, and its error arms answer through their own `RequestErrorResult` \
-             payloads while `KindNotAllowed` names the disallowed `OperationKind`.",
+             payloads while `KindNotAllowed` names the disallowed `OperationKind` and \
+             `NotReserved` has no request to speak about.",
   },
   Exemption {
     path: "smear::proto::session::FieldError",

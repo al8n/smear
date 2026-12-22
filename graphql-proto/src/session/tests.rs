@@ -567,14 +567,14 @@ fn open_on_already_open_op_leaves_live_op_untouched() {
   );
   assert!(matches!(
     session.open(op, req2),
-    Err(OpenRefusal::Request(_))
+    Err(OpenRefusal::NotReserved)
   ));
   assert_eq!(session.op_by_key(b"k"), Some(op));
   assert_eq!(session.live(), 1);
 }
 
 #[test]
-fn open_on_stale_op_returns_request_refusal() {
+fn open_on_stale_op_is_not_a_request_refusal() {
   let schema = build_schema("type Query { a: String } type Mutation { m: String }");
   let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
   let vars_root = vars.root();
@@ -584,7 +584,7 @@ fn open_on_stale_op_returns_request_refusal() {
   session.cancel(op);
 
   // Even when the document is a disallowed mutation under `OperationKinds::QUERY`, a stale op
-  // refuses immediately as `Request`, not `KindNotAllowed`.
+  // refuses immediately as `NotReserved`, not `KindNotAllowed`.
   let req = OpRequest::new(
     build_holder(&schema, "mutation { m }"),
     None,
@@ -598,7 +598,7 @@ fn open_on_stale_op_returns_request_refusal() {
   );
   assert!(matches!(
     session.open(op, req),
-    Err(OpenRefusal::Request(_))
+    Err(OpenRefusal::NotReserved)
   ));
   assert_eq!(session.live(), 0);
 
@@ -620,7 +620,7 @@ fn open_on_stale_op_returns_request_refusal() {
   );
   assert!(matches!(
     session.open(op, req2),
-    Err(OpenRefusal::Request(_))
+    Err(OpenRefusal::NotReserved)
   ));
   assert_eq!(session.live(), 1);
   assert_eq!(session.op_by_key(b"k"), Some(fresh));

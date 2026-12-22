@@ -122,11 +122,14 @@ impl SessionLimits {
 
 /// Why [`Session::open`](super::Session::open) refused to open an operation.
 ///
-/// Separating the four refusal stages lets transports map each stage according to its protocol:
+/// Separating the refusal stages lets transports map each stage according to its protocol:
 /// for example, SSE streams coercion errors (and validation/cost refusals under exact
 /// `Accept: text/event-stream`) while answering `GetOperation` failures with HTTP 400 JSON, and
 /// `graphql-transport-ws` answers coercion errors with `next` + `complete` while answering
 /// `GetOperation` and cost refusals with `error`.
+///
+/// [`NotReserved`](Self::NotReserved) is not one of those stages. It reports how the caller used
+/// the session rather than anything the client sent, so a transport writes nothing for it.
 #[derive(IsVariant, Unwrap, TryUnwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
@@ -144,6 +147,15 @@ pub enum OpenRefusal<V> {
   Cost(RequestErrorResult<V>),
   /// The selected operation's [`OperationKind`] is not permitted by [`OpRequest`]'s allowed kinds.
   KindNotAllowed(OperationKind),
+  /// The [`OpId`](super::OpId) names no reservation: its operation is already open, or it was
+  /// cancelled, refused or ended.
+  ///
+  /// Nothing of the request was read and no operation changed: one already open under the id keeps
+  /// running. This is the caller's own sequencing, so it carries no error result to send. A client
+  /// that completed the id meanwhile, for one, must hear nothing more about it.
+  #[unwrap(ignore)]
+  #[try_unwrap(ignore)]
+  NotReserved,
 }
 
 impl<V> fmt::Debug for OpenRefusal<V> {
@@ -153,6 +165,7 @@ impl<V> fmt::Debug for OpenRefusal<V> {
       Self::Variables(result) => f.debug_tuple("Variables").field(result).finish(),
       Self::Cost(result) => f.debug_tuple("Cost").field(result).finish(),
       Self::KindNotAllowed(kind) => f.debug_tuple("KindNotAllowed").field(kind).finish(),
+      Self::NotReserved => f.write_str("NotReserved"),
     }
   }
 }
@@ -170,6 +183,7 @@ impl<V> fmt::Display for OpenRefusal<V> {
         Ok(())
       }
       Self::KindNotAllowed(kind) => write!(f, "operation kind `{kind}` is not allowed"),
+      Self::NotReserved => f.write_str("the operation id names no reservation"),
     }
   }
 }

@@ -347,14 +347,15 @@ where
   /// draft §6.2.3.1 source creation inside [`Executor::start`] (source field argument coercion,
   /// argument visit budget, or root selection refusal), the operation still opens directly into its
   /// failed-output state so [`poll_output`](Self::poll_output) yields [`Output::Failed`] followed
-  /// by [`SessionAction::Ended`] without invoking [`Resolve::source`]. On any refusal, releases the
-  /// reserved slot and its key before returning (leaving already-open operations untouched if `op`
-  /// was already open).
+  /// by [`SessionAction::Ended`] without invoking [`Resolve::source`]. On any refusal but
+  /// [`OpenRefusal::NotReserved`], releases the reserved slot and its key before returning;
+  /// `NotReserved` leaves every operation untouched.
   ///
   /// # Errors
   ///
-  /// - [`OpenRefusal::Request`] on a `GetOperation` or structural [`Executor::start`] refusal, or
-  ///   when `op` is stale or already open.
+  /// - [`OpenRefusal::NotReserved`] when `op` is stale or already open, checked before anything of
+  ///   `request` is read.
+  /// - [`OpenRefusal::Request`] on a `GetOperation` or structural [`Executor::start`] refusal.
   /// - [`OpenRefusal::KindNotAllowed`] when the selected operation's kind is not permitted.
   /// - [`OpenRefusal::Variables`] on a draft §6.1 variable coercion failure.
   /// - [`OpenRefusal::Cost`] when [`cost::measure`] refuses the operation.
@@ -373,23 +374,13 @@ where
   ) -> Result<OperationKind, OpenRefusal<Sp::Value>> {
     let parts = request.into_parts();
 
-    // Validate brand immediately and ensure an already-open or stale op is rejected before any
-    // lookup, coercion, cost check, or slot mutation runs.
-    if self.slots.get(op).is_some() {
-      return Err(OpenRefusal::Request(request_error_from_message(
-        &parts.limits,
-        "operation is already open",
-        None,
-      )));
-    }
+    // Validate the brand immediately (`get` asserts it) and reject an already-open or stale op
+    // before any lookup, coercion, cost check, or slot mutation runs.
+    let is_open = self.slots.get(op).is_some();
     let idx = op.index() as usize;
     let is_reserved = matches!(self.ops.get(idx), Some(SlotState::Reserved(id)) if *id == op);
-    if !is_reserved {
-      return Err(OpenRefusal::Request(request_error_from_message(
-        &parts.limits,
-        "operation reservation is stale",
-        None,
-      )));
+    if is_open || !is_reserved {
+      return Err(OpenRefusal::NotReserved);
     }
 
     let (kind, space) = {
