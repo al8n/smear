@@ -922,16 +922,16 @@ fn what_a_definition_reads() {
       "input X<A, B = A> { a: A!  b: B }",
       &[("X", 0, Both), ("X", 1, AsItStands)],
     ),
-    ("type A { n: Int }\nunion X<T> = T | A", &[("X", 0, Plain)]),
-    (
+    Row("type A { n: Int }\nunion X<T> = T | A", &[("X", 0, Plain)]),
+    Row(
       "type Held<T> { v: T }\nunion X<T> = T | Held<T>",
       &[("X", 0, Both)],
     ),
-    (
+    Row(
       "type Two<T> { a: T!  b: T }\nunion X<T> = Two<T>",
       &[("X", 0, Both)],
     ),
-    (
+    Row(
       "type Held<T> { v: T }\nunion X<T> = Held<T>",
       &[("X", 0, AsItStands)],
     ),
@@ -951,7 +951,7 @@ fn what_a_definition_reads() {
     let (tables, reported) = begin(&analysis, &stating(&[("app", "::app_items")]));
     assert!(reported.is_empty(), "{definition}: {reported:#?}");
     let generics = tables.generics();
-    for &(name, index, form) in *expected {
+    for &(name, index, form) in expected.iter() {
       let def = def_id(analysis.model(), &format!("^::app::{name}"));
       let found = match (
         generics.is_plain(def, index),
