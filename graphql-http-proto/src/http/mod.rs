@@ -1,5 +1,6 @@
 //! The HTTP phase: reads requests one item at a time, and answers each before the next.
 
+pub(crate) mod credential;
 pub(crate) mod date;
 mod decide;
 mod decode;
@@ -85,6 +86,11 @@ impl<A: App> Http<A> {
   /// How many heads were taken so far.
   pub(crate) const fn heads(&self) -> u64 {
     self.heads
+  }
+
+  /// Begins no other exchange. One in flight goes on to its answer.
+  pub(crate) fn close(&mut self) {
+    self.h1.close();
   }
 
   /// Reads no more, and forgets the exchange.

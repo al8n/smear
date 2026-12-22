@@ -5,6 +5,8 @@
 //! timers. What the connection reads and answers is [`crate::http`]'s.
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+use core::time::Duration;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use std::{collections::VecDeque, sync::Arc, vec::Vec};
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
@@ -20,6 +22,7 @@ use crate::{
     timers::{Clock, Timers},
     transmit::{Advance, TxQueue},
     turn::Faults,
+    waits::Bound,
   },
   fulmar::{build::Protos, respond::RespondError},
   http::{Http, Rest, encode::Scratch, op::Note},
@@ -39,7 +42,7 @@ pub(crate) mod transmit;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod turn;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-mod waits;
+pub(crate) mod waits;
 
 pub use transmit::{Splice, Transmit};
 
@@ -124,6 +127,8 @@ pub struct Connection<A: App> {
   pub(crate) tx: TxQueue,
   timers: Timers,
   level: TransportState,
+  /// When a shutdown ends whatever still runs.
+  closes_at: Option<Instant>,
   pub(crate) http: Http<A>,
   pub(crate) ops: Ops<A>,
   /// Why each operation ended whose end the session has not said yet. Empty between two calls.
@@ -163,6 +168,7 @@ impl<A: App> Connection<A> {
       tx: TxQueue::new(options.transmit_high_water()),
       timers: Timers::new(),
       level: TransportState::Open,
+      closes_at: None,
       http: Http::new(protos.h1()),
       protos,
       ops,
@@ -276,6 +282,48 @@ impl<A: App> Connection<A> {
     });
   }
 
+  /// Withdraws the principal that answers, or answered, `ticket`.
+  ///
+  /// The request it was asked about is answered `403 Forbidden`, and a question that is still open
+  /// is spent: the application's answer to it is stale when it comes. A mutation that has begun is not
+  /// cut in half. It runs on, for `drain_timeout` at most.
+  ///
+  /// Raises [`Event::Revoked`] with `reason`, which is never written to the client, or
+  /// [`Event::Stale`] with [`StaleKind::Ticket`] where the ticket names nothing any more.
+  pub fn handle_revoke(&mut self, now: Now, ticket: Ticket, reason: &'static str) {
+    self.turn(now, |connection| connection.revoke(ticket, reason));
+  }
+
+  /// Finishes what runs, and closes. No other request is read.
+  ///
+  /// `grace` after `now` the connection is closed whatever still runs, and with a zero `grace` at
+  /// once. A second call may bring that nearer and never puts it off.
+  pub fn shutdown(&mut self, now: Now, grace: Duration) {
+    self.turn(now, |connection| {
+      connection.raise(TransportState::Draining);
+      connection.http.close();
+      match Bound::after(grace, connection.clock.mono()) {
+        Bound::AtOnce => connection.cut(),
+        Bound::At(at) => {
+          let nearest = connection.closes_at.map_or(at, |earlier| earlier.min(at));
+          connection.closes_at = Some(nearest);
+        }
+        Bound::Never => {}
+      }
+    });
+  }
+
+  /// Reports that the transport failed. Everything that runs ends, and nothing more is written.
+  ///
+  /// It is the last call that reports something. What the driver still has to do comes from
+  /// [`poll_action`](Self::poll_action).
+  pub fn handle_reset(&mut self, now: Now) {
+    self.turn(now, |connection| {
+      connection.leave(EndReason::Reset);
+      connection.cut();
+    });
+  }
+
   /// Runs what is ready: opens an operation whose request was read, lends `handler` at most
   /// `budget` fields to resolve, and queues the results that are complete.
   ///
@@ -377,6 +425,15 @@ impl<A: App> Connection<A> {
   /// Whether the connection still reads requests and answers them.
   pub(crate) fn is_reading(&self) -> bool {
     matches!(self.level, TransportState::Open | TransportState::Draining)
+  }
+
+  /// Whether nothing more is read or written.
+  pub(crate) fn is_finished(&self) -> bool {
+    match self.level {
+      TransportState::Closed | TransportState::Abort => true,
+      TransportState::CloseAfterFlush => self.tx.is_empty(),
+      TransportState::Open | TransportState::Draining | TransportState::Lingering => false,
+    }
   }
 
   /// Moves the level forward to `level`. One that is not further leaves it where it is.
