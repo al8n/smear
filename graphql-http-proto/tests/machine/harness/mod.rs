@@ -336,7 +336,9 @@ impl Harness {
   }
 
   pub fn read_buffer_open(&mut self) -> bool {
-    self.connection.read_buffer().is_some()
+    let wants_read = self.connection.wants_read();
+    assert_eq!(wants_read, self.connection.read_buffer().is_some());
+    wants_read
   }
 
   /// How many octets are offered and not written: those of one run, or of one splice point.

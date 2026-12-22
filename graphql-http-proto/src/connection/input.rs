@@ -19,6 +19,17 @@ pub(crate) enum InputError {
   ConsumeOverflow,
 }
 
+/// Where the spare space behind the unread bytes comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Room {
+  /// It is there.
+  Spare,
+  /// The unread bytes move to the front.
+  Compact,
+  /// The allocation grows.
+  Grow,
+}
+
 /// Bounded input buffer whose consumptions move a cursor and never the unread backlog.
 ///
 /// The unread bytes are `buf[start..start + filled]`. Everything behind them is spare space that
@@ -71,16 +82,21 @@ impl InputBuffer {
   ///   whole backlog for a few bytes of space.
   pub(crate) fn read_buffer(&mut self, starved: bool) -> Option<&mut [u8]> {
     self.offered = 0;
-    if self.filled >= self.max {
-      return None;
-    }
-    if self.unread_end() >= self.buf.len() && !self.make_room(starved) {
-      return None;
+    match self.room(starved)? {
+      Room::Spare => {}
+      Room::Compact => self.compact(),
+      Room::Grow => self.grow(),
     }
     let end = self.unread_end();
     let spare = self.buf.get_mut(end..)?;
     self.offered = spare.len();
     Some(spare)
+  }
+
+  /// Whether [`read_buffer`](Self::read_buffer) would return a slice. It moves and allocates
+  /// nothing.
+  pub(crate) fn has_room(&self, starved: bool) -> bool {
+    self.room(starved).is_some()
   }
 
   /// Commits `n` newly read bytes from the slice most recently returned by
@@ -156,23 +172,26 @@ impl InputBuffer {
     self.start.saturating_add(self.filled)
   }
 
-  /// Makes spare space behind the unread bytes, or returns `false` to defer.
-  fn make_room(&mut self, starved: bool) -> bool {
+  /// How there is spare space behind the unread bytes, or `None` to defer.
+  fn room(&self, starved: bool) -> Option<Room> {
+    if self.filled >= self.max {
+      return None;
+    }
+    if self.unread_end() < self.buf.len() {
+      return Some(Room::Spare);
+    }
     // With `start >= filled` the bytes moved are covered by bytes already consumed.
     if self.start > 0 && self.start >= self.filled {
-      self.compact();
-      return true;
+      return Some(Room::Compact);
     }
     if self.buf.len() < self.max {
-      self.grow();
-      return true;
+      return Some(Room::Grow);
     }
     // A starved unit is consumed whole once it is complete, so its own bytes cover this move.
     if starved && self.start > 0 {
-      self.compact();
-      return true;
+      return Some(Room::Compact);
     }
-    false
+    None
   }
 
   /// Moves the unread bytes to the front of the allocation.

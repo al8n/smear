@@ -35,6 +35,7 @@ impl Stream {
   fn fill(&mut self, starved: bool, available: usize) -> Option<usize> {
     let before = self.input.buffered().as_ptr() as usize;
     let written = self.written;
+    let has_room = self.input.has_room(starved);
     let take = self.input.read_buffer(starved).map(|spare| {
       assert!(!spare.is_empty(), "an offer must hold at least one byte");
       let take = spare.len().min(available);
@@ -43,6 +44,7 @@ impl Stream {
       }
       take
     });
+    assert_eq!(has_room, take.is_some());
     if self.input.buffered().as_ptr() as usize != before {
       self.moved += self.input.len();
     }

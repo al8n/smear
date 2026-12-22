@@ -246,8 +246,20 @@ impl<A: App> Connection<A> {
     if !self.offers() {
       return None;
     }
-    let starved = matches!(self.phase.http().map(Http::rest), Some(Rest::Starved));
+    let starved = self.is_starved();
     self.input.read_buffer(starved)
+  }
+
+  /// Whether [`read_buffer`](Self::read_buffer) lends a slice now. A driver asks it after its other
+  /// calls, any of which can make room, before it waits for its socket.
+  #[must_use]
+  pub fn wants_read(&self) -> bool {
+    self.offers() && self.input.has_room(self.is_starved())
+  }
+
+  /// Whether nothing comes of what is buffered until more arrives.
+  fn is_starved(&self) -> bool {
+    matches!(self.phase.http().map(Http::rest), Some(Rest::Starved))
   }
 
   /// Whether more of the client's octets are wanted, if there is room for them.
