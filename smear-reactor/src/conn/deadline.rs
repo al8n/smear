@@ -60,8 +60,8 @@ impl<R: RuntimeLite> Sleeper<R> {
 impl<R: RuntimeLite> Alarm for Sleeper<R> {
   fn poll_until(&mut self, cx: &mut Context<'_>, at: Option<Instant>) -> Poll<()> {
     let Some((at, wakes)) = at.and_then(|at| Some((at, self.clock.at(at)?))) else {
-      self.sleep = None;
-      self.armed = None;
+      // The sleep is kept, so that a request that waits for the application allocates none behind
+      // it. It may still wake the task once, for nothing.
       return Poll::Pending;
     };
     let mut sleep = match self.sleep.take() {
@@ -80,5 +80,5 @@ impl<R: RuntimeLite> Alarm for Sleeper<R> {
   }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio"))]
 mod tests;

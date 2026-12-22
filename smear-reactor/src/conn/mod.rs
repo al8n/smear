@@ -148,9 +148,14 @@ where
     }
   }
 
-  /// Serves the connection until it is over.
-  pub(crate) fn serve(mut self) -> impl Future<Output = ()> {
-    poll_fn(move |cx| self.poll(cx))
+  /// Serves the connection until it is over. `holds` is what it has until then: it is dropped
+  /// behind the connection, and so behind all that runs for it, however the task ends.
+  pub(crate) fn serve<T>(self, holds: T) -> impl Future<Output = ()> {
+    let mut tenancy = Tenancy {
+      conn: self,
+      _holds: holds,
+    };
+    poll_fn(move |cx| tenancy.poll(cx))
   }
 
   /// Goes on until there is nothing to do but to wait, or for as long as one task may.
@@ -173,14 +178,14 @@ where
   }
 
   /// What the loop waits for behind `pass`.
-  fn end_of(&mut self, pass: Pass) -> End {
+  fn end_of(&self, pass: Pass) -> End {
     let is_ready = self.wire.is_some() && !pass.wire_waits;
     let writes = self.write != Write::Idle || !self.machine.transmit().is_empty();
     End {
       was_ready: pass.was_ready,
       wants_poll: self.machine.wants_poll(),
       read: Half {
-        is_armed: is_ready && self.machine.read_buffer().is_some(),
+        is_armed: is_ready && self.machine.wants_read(),
         was_polled: pass.has_read,
       },
       write: Half {
@@ -207,6 +212,9 @@ where
       pass.was_ready = true;
     }
     for _ in 0..ANSWERS {
+      // The host lets go of what the machine has ended before it is asked for an answer. It would
+      // give the answer of an operation that this very pass has ended.
+      self.act();
       let Poll::Ready(done) = self.host.poll_done(cx) else {
         break;
       };
@@ -220,9 +228,7 @@ where
       pass.lent = self.machine.poll_resolve(now, &mut self.host, BUDGET);
     }
 
-    while let Some(action) = self.machine.poll_action() {
-      self.host.act(action);
-    }
+    self.act();
     while let Some(event) = self.machine.poll_event() {
       self.host.event(event);
     }
@@ -243,6 +249,13 @@ where
       cx,
     );
     pass
+  }
+
+  /// Hands every action to the host.
+  fn act(&mut self) {
+    while let Some(action) = self.machine.poll_action() {
+      self.host.act(action);
+    }
   }
 
   /// Reads once and writes once, while there is a wire.
@@ -313,13 +326,15 @@ where
           }
           Poll::Ready(nothing) => {
             pass.was_ready = true;
-            if nothing == Err(SpliceError::Unsupported) {
-              self.reset(now);
-            } else {
-              let failed = Err(DownloadError::Failed);
-              self
-                .machine
-                .handle_download_ended(now, splice.exchange, failed);
+            // A file that gives no octet where it owes one is shorter than it claimed.
+            match nothing.err().unwrap_or(SpliceError::Source) {
+              SpliceError::Unsupported => self.reset(now),
+              SpliceError::Source => {
+                let failed = Err(DownloadError::Failed);
+                self
+                  .machine
+                  .handle_download_ended(now, splice.exchange, failed);
+              }
             }
             return;
           }
@@ -417,6 +432,24 @@ where
   }
 }
 
+/// A connection, and what its task holds. The connection is dropped first.
+struct Tenancy<A: App, H, W, R: RuntimeLite, T> {
+  conn: Conn<A, H, W, R>,
+  _holds: T,
+}
+
+impl<A, H, W, R, T> Tenancy<A, H, W, R, T>
+where
+  A: App,
+  H: Host<A>,
+  W: Wire,
+  R: RuntimeLite,
+{
+  fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    self.conn.poll(cx)
+  }
+}
+
 /// Writes the front of `octets`, as much of it as `wire` takes at once.
 fn write_some<W: Wire>(
   wire: &mut W,
@@ -427,5 +460,5 @@ fn write_some<W: Wire>(
   AsyncWrite::poll_write(Pin::new(wire), cx, octets)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio"))]
 mod tests;
