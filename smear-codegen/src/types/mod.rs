@@ -22,6 +22,7 @@ pub(crate) mod identity;
 pub(crate) mod recursion;
 pub(crate) mod render;
 pub(crate) mod route;
+pub(crate) mod size;
 pub(crate) mod views;
 pub(crate) mod wrap;
 

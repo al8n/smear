@@ -132,6 +132,11 @@ pub trait Generator {
   ///
   /// `None` after a report: a position of an emitted definition with no type and no error reported
   /// is `smear::codegen::model-error`, whether or not [`field`](Self::field) drops the field.
+  ///
+  /// A position's type may write out at most 1024 Rust types, each type argument counted at every
+  /// place it stands and a filled default's included, nested at most 256 levels deep. That is asked
+  /// of every position before the first call of this hook, so a hook cannot lift it: map the
+  /// position with `@repr(lang: "rust", type: "…")`, which is not judged.
   fn rust_type(&self, cx: &mut GenCx<'_, '_>, at: Position<'_>) -> Option<RustType> {
     cx.default_rust_type(self, at)
   }

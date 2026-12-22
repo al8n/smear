@@ -22,7 +22,10 @@ use crate::{
   names::methods,
   rust_type::{Leaf, Lower, MapKind, SetKind},
   tree::Heap,
-  types::route::{Route, RoutedPrim},
+  types::{
+    route::{Route, RoutedPrim},
+    size,
+  },
 };
 
 pub(crate) mod number;
@@ -1137,6 +1140,14 @@ fn dispatch_generated(
       Some(())
     }
     ValueKind::Object(entries) => {
+      // The literal writes its type's arguments, which may be larger than any position's: each
+      // level of a chain can double them. Asked before either arm writes one.
+      if !args.is_empty()
+        && let Some(excess) = size::excess(model, value.ty())
+      {
+        cx.report(size::refusal(excess, value.location()));
+        return None;
+      }
       if cx.tables().is_one_of(def_id) {
         dispatch_one_of(cx, def_id, args, entries, value_id, work)
       } else {

@@ -23,8 +23,9 @@ pub enum DiagnosticKind {
   /// at a type that takes none (design §8.2).
   Unresolved,
   /// A kind of definition, or a construct, that this release does not generate (design §3.1): what
-  /// a later part emits (design §16), a shape a waiver lets through (design §2.2), a generic value
-  /// enum design §5.4 refuses, and a key or member design §7.4 refuses.
+  /// a later part emits (design §16), a shape a waiver lets through (design §2.2), a type that
+  /// writes out more Rust types than one position may, a generic value enum design §5.4 refuses,
+  /// and a key or member design §7.4 refuses.
   Unsupported,
   /// A position with no Rust type (design §5.1).
   UnmappedType,

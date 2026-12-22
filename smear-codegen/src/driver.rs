@@ -32,6 +32,7 @@ use crate::{
     generics::{Generics, emitted_default_flags},
     identity::Identity,
     recursion::Boxes,
+    size,
   },
   waivers,
   walk::{self, Disposition, Kind, LeftOut, Refusal},
@@ -261,7 +262,8 @@ fn precondition(analysis: &Analysis, options: &CodegenOptions) -> Option<Diagnos
 /// 3. each definition's disposition, design §4's table;
 /// 4. the Rust names;
 /// 5. the tree: its tier, and the paths between its items;
-/// 6. the bounded, held-by-value and B-tree-keyed parameters;
+/// 6. the bounded, held-by-value and B-tree-keyed parameters, once every position's type is known
+///    to be of a size that is written: a type past the ceiling is reported, and no table is built;
 /// 7. each position's `RustType`, through `Generator::rust_type`;
 /// 8. the recursion boxes;
 /// 9. the enums' order;
@@ -567,6 +569,11 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     // pre-parsed schema `@repr(for:)` and scalar `@extern(lang: "rust")` routes.
     let facts = Facts::builtin(tree.tier());
     let reprs = Reprs::read(cx, &tree);
+    // Before anything walks a type: a type past the ceiling was reported, and no table is built.
+    if !size::positions_fit(cx, &dispositions) {
+      self.tables = None;
+      return;
+    }
     // 6. Bounded, held-by-value and B-tree-keyed type parameters across generic definitions.
     let generics = Generics::build(model, &dispositions, &reprs, &facts);
     let members = Members::build(model, &dispositions);
