@@ -55,7 +55,7 @@ fn content_at_the_rate_goes_on() {
     |harness| {
       harness.feed(post_head(body.len(), &[]).as_bytes());
       harness.authenticate(who(Class::Operator));
-      for octets in body.chunks_exact(2_048) {
+      for octets in body.as_chunks::<2_048>().0 {
         harness.feed(octets);
         harness.advance(1_000);
       }
