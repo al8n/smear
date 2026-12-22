@@ -20,6 +20,10 @@ pub fn next_counter() -> i32 {
   })
 }
 
+/// A wrapper that holds its argument inline, which the `routes` tree's `Wrapper` is routed to.
+#[derive(Debug, Clone)]
+pub struct Inline<T>(pub T);
+
 #[allow(
   dead_code,
   missing_docs,
@@ -74,4 +78,18 @@ pub mod names {
 )]
 pub mod generic {
   include!(concat!(env!("OUT_DIR"), "/generic.rs"));
+}
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod routes {
+  include!(concat!(env!("OUT_DIR"), "/routes.rs"));
 }

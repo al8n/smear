@@ -70,5 +70,17 @@ fn main() -> Result<(), build::Failed> {
     "generic.rs",
   )?;
 
+  // 5. `routes`: each form of a Rust type string, beside items and a type parameter that share a
+  // name with what the strings mean.
+  let routes_dir = Directory::read("routes", "schemas/routes", Layout::Flat, Tier::Std)
+    .expect("schemas/routes is readable");
+  routes_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let routes_gen = Base::new(CodegenOptions::new());
+  let routes_pkg = routes_dir.package();
+  let routes_schema = Schema::new(&routes_gen, &routes_pkg, &[]);
+  build::write(&routes_schema, &Limits::new(), &Options::new(), "routes.rs")?;
+
   Ok(())
 }
