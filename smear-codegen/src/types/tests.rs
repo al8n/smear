@@ -8,7 +8,7 @@ use tokora::diagnostic::Diagnose;
 
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Position, RustType, Shape,
-  test_support::{analyze, begin, generate, generate_with},
+  test_support::{analyze, analyze_with_base, begin, generate, generate_with},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -588,4 +588,69 @@ fn a_hooks_shape_makes_its_recipe() {
       expected
     );
   }
+}
+
+#[test]
+fn a_presence_stands_outside_everything_but_null() {
+  let options = waive_query_root();
+  let analysis = analyze_with_base(
+    &[(
+      "schema.graphqlx",
+      "use ^::codegen::rust\n\
+       input I @rust(presence: true) {\n\
+         a: Int\n\
+         b: [Int]\n\
+         c: Int @heap\n\
+         d: String @repr(lang: \"rust\", type: \"crate::Text\")\n\
+         e: I\n\
+       }\n\
+       input D<T> { f: T @rust(presence: true) }\n",
+    )],
+    &options,
+  );
+  let (tables, reported) = begin(&analysis, &options);
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  let rows: [(&str, &str, Type); 6] = [
+    (
+      "^::app::I",
+      "a",
+      parse_quote!(::vitrina::Presence<::core::primitive::i32>),
+    ),
+    (
+      "^::app::I",
+      "b",
+      parse_quote!(
+        ::vitrina::Presence<::std::vec::Vec<::core::option::Option<::core::primitive::i32>>>
+      ),
+    ),
+    (
+      "^::app::I",
+      "c",
+      parse_quote!(::vitrina::Presence<::std::boxed::Box<::core::primitive::i32>>),
+    ),
+    (
+      "^::app::I",
+      "d",
+      parse_quote!(::vitrina::Presence<crate::Text>),
+    ),
+    (
+      "^::app::I",
+      "e",
+      parse_quote!(::vitrina::Presence<::std::boxed::Box<super::app::I>>),
+    ),
+    (
+      "^::app::D",
+      "f",
+      parse_quote!(::vitrina::Presence<T::NonNull>),
+    ),
+  ];
+  for (owner, name, expected) in rows {
+    assert_field_ty(&tables, model, owner, name, expected);
+  }
+  assert_eq!(
+    tables.generics().bounded(def_id(model, "^::app::D")),
+    &[0],
+    "`T` is read as `T!`"
+  );
 }

@@ -31,6 +31,8 @@ use crate::{
 pub struct TypeInfo {
   view: Option<PinnedView>,
   view_const: bool,
+  /// Whether the type derefs to what its recorded view borrows.
+  view_derefs: bool,
   copy: bool,
   default: bool,
   literal: Option<ExprPath>,
@@ -51,6 +53,13 @@ impl TypeInfo {
   #[inline]
   pub(crate) const fn is_view_const(&self) -> bool {
     self.view_const
+  }
+
+  /// Whether the type derefs to what its recorded view borrows, as a `String` does to the `str` of
+  /// its `&str`: a view through a reference to it is then its `Deref`'s.
+  #[inline]
+  pub(crate) const fn view_derefs(&self) -> bool {
+    self.view_derefs
   }
 
   /// Whether the type is recorded `Copy`.
@@ -96,6 +105,7 @@ impl TypeInfo {
     Self {
       view: None,
       view_const: false,
+      view_derefs: false,
       copy: true,
       default,
       literal: None,
@@ -782,6 +792,7 @@ fn insert_packvec_utf8(entries: &mut BTreeMap<TypeKey, TypeInfo>) {
         parse_quote!(<::packvec::Utf8Bytes>::as_str),
       )),
       view_const: false,
+      view_derefs: true,
       copy: false,
       default: true,
       literal: None,
@@ -803,6 +814,7 @@ fn insert_packvec_bytes(entries: &mut BTreeMap<TypeKey, TypeInfo>) {
         parse_quote!(<::packvec::Bytes>::as_slice),
       )),
       view_const: false,
+      view_derefs: true,
       copy: false,
       default: true,
       literal: None,
@@ -825,6 +837,7 @@ fn insert_collection_entry(
     TypeInfo {
       view: None,
       view_const: false,
+      view_derefs: false,
       copy: false,
       default: true,
       literal: None,
@@ -874,6 +887,7 @@ fn insert_std_string(entries: &mut BTreeMap<TypeKey, TypeInfo>, string_path: Pat
         parse_quote!(#string_path::as_str),
       )),
       view_const: true,
+      view_derefs: true,
       copy: false,
       default: true,
       literal: Some(parse_quote!(#string_path::from)),
@@ -895,6 +909,7 @@ fn insert_std_vec_u8(entries: &mut BTreeMap<TypeKey, TypeInfo>, vec_path: Path) 
         parse_quote!(#vec_path::as_slice),
       )),
       view_const: true,
+      view_derefs: true,
       copy: false,
       default: true,
       literal: None,

@@ -91,6 +91,7 @@ impl<'w, 'a> GenCx<'w, 'a> {
       model: self.cx.model(),
       tree: self.tables.tree(),
       names: self.tables.names(),
+      options: self.options,
       from: self.module,
       qualified: None,
     }

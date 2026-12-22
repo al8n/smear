@@ -371,3 +371,67 @@ fn collections() {
     assert!(!doc_methods.iter().any(|n| n == "maybe_tags_insert"));
   });
 }
+
+#[test]
+fn presence() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("presence", options, |file| {
+    let items = app_module(file);
+    let types = |owner: &str| {
+      let item = items
+        .iter()
+        .find_map(|item| match item {
+          syn::Item::Struct(item) if item.ident == owner => Some(item),
+          _ => None,
+        })
+        .unwrap_or_else(|| panic!("no struct `{owner}`"));
+      item
+        .fields
+        .iter()
+        .map(|field| {
+          let name = field.ident.as_ref().expect("a named field").to_string();
+          let ty = field.ty.to_token_stream().to_string().replace(' ', "");
+          (name, ty)
+        })
+        .collect::<Vec<_>>()
+    };
+    let expected = |rows: &[(&str, &str)]| {
+      rows
+        .iter()
+        .map(|&(name, ty)| (name.to_owned(), ty.to_owned()))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+      types("Patch"),
+      expected(&[
+        ("id", "::packvec::Utf8Bytes"),
+        ("bio", "::vitrina::Presence<::packvec::Utf8Bytes>"),
+        ("count", "::vitrina::Presence<::core::primitive::i32>"),
+        ("data", "::vitrina::Presence<::packvec::Bytes>"),
+        (
+          "tags",
+          "::vitrina::Presence<::std::vec::Vec<::packvec::Utf8Bytes>>"
+        ),
+        ("color", "::vitrina::Presence<super::app::Color>"),
+        (
+          "parent",
+          "::vitrina::Presence<::std::boxed::Box<super::app::Patch>>"
+        ),
+        (
+          "boxed",
+          "::vitrina::Presence<::std::boxed::Box<super::app::Color>>"
+        ),
+        ("text", "::vitrina::Presence<::std::string::String>"),
+        ("limit", "::core::option::Option<::core::primitive::i32>"),
+        ("note", "::core::option::Option<::packvec::Utf8Bytes>"),
+      ])
+    );
+    assert_eq!(
+      types("Comparison")[..2],
+      expected(&[
+        ("eq", "::vitrina::Presence<T::NonNull>"),
+        ("any", "::vitrina::Presence<::std::vec::Vec<T::NonNull>>"),
+      ])
+    );
+  });
+}

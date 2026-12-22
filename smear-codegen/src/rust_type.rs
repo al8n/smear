@@ -178,11 +178,12 @@ impl RustType {
 }
 
 /// The recipe of the type `ty` a hook wrote, of the shape `shape`: a route to the type, or to the
-/// one inside its `Option`.
+/// one inside its `Option` or its `Presence`.
 fn hooks_recipe(ty: &Type, shape: &Shape) -> Rc<Lower> {
   let routed = |ty: &Type| Lower::Leaf(Leaf::Routed(Rc::new(Route::opaque(ty))));
   Rc::new(match shape {
     Shape::Option { inner } => Lower::Option(Rc::new(routed(inner))),
+    Shape::Presence { inner } => Lower::Presence(Rc::new(routed(inner))),
     _ => routed(ty),
   })
 }
@@ -203,6 +204,11 @@ pub enum Shape {
   /// `option`: an `Option`, with the type inside it stated.
   Option {
     /// The type inside the `Option`.
+    inner: Type,
+  },
+  /// `vitrina::Presence`: an input field that tells absent from null, with the type inside stated.
+  Presence {
+    /// The type without its null.
     inner: Type,
   },
   /// `vec`: a list, with its element's type stated.
@@ -359,6 +365,8 @@ pub(crate) enum Leaf {
 pub(crate) enum Lower {
   /// `Option<T>`.
   Option(Rc<Lower>),
+  /// `vitrina::Presence<T>`, which stands outside everything else.
+  Presence(Rc<Lower>),
   /// `Box<T>`.
   Box(Rc<Lower>),
   /// `Vec<T>`.
@@ -373,7 +381,7 @@ impl Lower {
     let mut stack = vec![self];
     while let Some(current) = stack.pop() {
       match current {
-        Self::Option(inner) | Self::Box(inner) | Self::Vec(inner) => {
+        Self::Option(inner) | Self::Presence(inner) | Self::Box(inner) | Self::Vec(inner) => {
           stack.push(inner.as_ref());
         }
         Self::Leaf(leaf) => match leaf {

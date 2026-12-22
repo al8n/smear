@@ -1,12 +1,11 @@
-//! Field shapes (design §7.2), views (design §5.5), and `Copy` / `Default` classification
-//! (design §5.2).
+//! Field shapes, views, and `Copy` / `Default` classification.
 
 use smear_compiler::graphqlx::{Collection, DefKind};
-use syn::{Type, parse_quote};
+use syn::{ExprPath, Path, Type, parse_quote};
 use vitrina_codegen::{PinnedView, ViewSpec};
 
 use crate::{
-  CodegenOptions, RoleView, Shape,
+  CodegenOptions, RoleView, Shape, TypeInfo,
   facts::Facts,
   rust_type::{Leaf, Lower},
   tree::{Heap, Tree},
@@ -46,6 +45,15 @@ pub(crate) fn classify(
     ));
   }
 
+  if let Lower::Presence(inner) = lower {
+    let inner_ty = render.ty(inner)?;
+    let (_, inner_get, _, inner_copy, _) =
+      classify_non_option(render, facts, options, &inner_ty, inner)?;
+    let derefs = deref_view(render, facts, &inner_ty, inner);
+    let views = presence_views(&options.vitrina(), &inner_ty, &inner_get, derefs);
+    return Some((Shape::Presence { inner: inner_ty }, views, inner_copy, true));
+  }
+
   let (shape, get_view, mut_view, copy, default) =
     classify_non_option(render, facts, options, ty, lower)?;
   let by_ref = RoleView::new(ViewSpec::ByRef, true);
@@ -76,6 +84,77 @@ fn option_views(inner: &Lower, inner_get: RoleView) -> (RoleView, RoleView) {
       as_ref(),
     ),
     _ => (as_ref(), as_ref()),
+  }
+}
+
+/// The four views of a `Presence<inner>`, whose value alone views as `inner_get`, and through its
+/// `Deref` as `derefs` when it has one the base knows of.
+#[inline(never)]
+fn presence_views(
+  vitrina: &Path,
+  inner: &Type,
+  inner_get: &RoleView,
+  derefs: Option<Type>,
+) -> [RoleView; 4] {
+  let through = |ty: Type, func: ExprPath, constness: bool| {
+    RoleView::new(ViewSpec::Pinned(PinnedView::new(ty, func)), constness)
+  };
+  let by_ref = through(
+    parse_quote!(#vitrina::Presence<&#inner>),
+    parse_quote!(#vitrina::Presence::as_ref),
+    true,
+  );
+  let by_mut = through(
+    parse_quote!(#vitrina::Presence<&mut #inner>),
+    parse_quote!(#vitrina::Presence::as_mut),
+    true,
+  );
+  let get = match (inner_get.spec(), derefs) {
+    (ViewSpec::ByCopy, _) => RoleView::new(ViewSpec::ByCopy, true),
+    (_, Some(view)) => through(
+      parse_quote!(#vitrina::Presence<#view>),
+      parse_quote!(#vitrina::Presence::as_deref),
+      false,
+    ),
+    (_, None) => by_ref.clone(),
+  };
+  [get, by_mut.clone(), by_ref, by_mut]
+}
+
+/// The type of the view that a value of `lower`, whose type is `ty`, gives through its `Deref`, when
+/// the base knows that it has one: a borrow of what it derefs to.
+#[inline(never)]
+fn deref_view(render: &Render<'_>, facts: &Facts, ty: &Type, lower: &Lower) -> Option<Type> {
+  match lower {
+    Lower::Box(inner) => {
+      let inner = render.ty(inner)?;
+      Some(parse_quote!(&#inner))
+    }
+    Lower::Vec(element) => {
+      let element = render.ty(element)?;
+      Some(parse_quote!(&[#element]))
+    }
+    Lower::Leaf(Leaf::String | Leaf::Id) => Some(parse_quote!(&::core::primitive::str)),
+    Lower::Leaf(Leaf::Bytes) => Some(parse_quote!(&[::core::primitive::u8])),
+    Lower::Leaf(leaf) => leaf_info(facts, ty, leaf)
+      .filter(|info| info.view_derefs())
+      .and_then(TypeInfo::view)
+      .map(|view| view.ty().clone()),
+    Lower::Option(_) | Lower::Presence(_) => None,
+  }
+}
+
+/// What is recorded about the type `ty` of `leaf`, when a route chose it.
+fn leaf_info<'f>(facts: &'f Facts, ty: &Type, leaf: &Leaf) -> Option<&'f TypeInfo> {
+  match leaf {
+    // An open generic carrying a type parameter (e.g. `Holder<u8>` passing param `u8` to `Vec`)
+    // must never match a concrete fact entry such as `Vec<primitive::u8>`.
+    Leaf::ExternGeneric { route, args, .. } if args.iter().any(|arg| arg.mentions_param()) => {
+      route.info(facts)
+    }
+    Leaf::ExternGeneric { route, .. } => route.info(facts).or_else(|| facts.get_type(ty)),
+    Leaf::Routed(route) => route.info(facts),
+    _ => None,
   }
 }
 
@@ -150,6 +229,16 @@ fn classify_non_option(
       true,
     ),
 
+    Lower::Presence(inner) => (
+      Shape::Presence {
+        inner: render.ty(inner)?,
+      },
+      by_ref(),
+      by_ref(),
+      false,
+      true,
+    ),
+
     Lower::Box(_) => (
       Shape::Plain,
       RoleView::new(ViewSpec::Trait, true),
@@ -198,14 +287,8 @@ fn classify_non_option(
         (Shape::Plain, get_view, by_ref(), is_copy, false)
       }
       Leaf::Param { .. } => (Shape::Plain, by_ref(), by_ref(), false, false),
-      Leaf::ExternGeneric { route, args, .. } => {
-        // An open generic carrying a type parameter (e.g. `Holder<u8>` passing param `u8` to
-        // `Vec`) must never match a concrete fact entry such as `Vec<primitive::u8>`.
-        let info = if args.iter().any(|arg| arg.mentions_param()) {
-          route.info(facts)
-        } else {
-          route.info(facts).or_else(|| facts.get_type(ty))
-        };
+      Leaf::ExternGeneric { args, .. } => {
+        let info = leaf_info(facts, ty, leaf);
         let arg = |index: usize| args.get(index).and_then(|arg| render.ty(arg));
         let shape = match info.and_then(|i| i.collection()) {
           Some(Collection::Map) => Shape::Map {
@@ -218,8 +301,8 @@ fn classify_non_option(
         let (get_view, copy, default) = view_from_info(info);
         (shape, get_view, by_ref(), copy, default)
       }
-      Leaf::Routed(route) => {
-        let info = route.info(facts);
+      Leaf::Routed(_) => {
+        let info = leaf_info(facts, ty, leaf);
         // A routed position states no collection type arguments (CG11).
         let shape = match info.and_then(|i| i.collection()) {
           Some(Collection::Map) => Shape::Map {
@@ -238,7 +321,7 @@ fn classify_non_option(
 
 /// Extracts `(get RoleView, copy, default)` from a recorded [`TypeInfo`], falling back to `&T`,
 /// non-`Copy`, non-`Default`.
-fn view_from_info(info: Option<&crate::TypeInfo>) -> (RoleView, bool, bool) {
+fn view_from_info(info: Option<&TypeInfo>) -> (RoleView, bool, bool) {
   let Some(info) = info else {
     return (RoleView::new(ViewSpec::ByRef, true), false, false);
   };

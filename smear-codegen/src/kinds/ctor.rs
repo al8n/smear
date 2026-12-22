@@ -23,8 +23,10 @@ use crate::{
 pub(crate) const ORDER_HAZARD_DOC: &str = "Parameters follow the field order of the schema; \
   reordering fields of the same Rust type changes the argument order without a compile error.";
 
-/// Whether `member_id` is written as a bare nullable type parameter `T` (design §7.3, CG2):
-/// always a parameter of `new`, never given `Option::None` or a lowered default.
+/// Whether `member_id` is written as a bare nullable type parameter `T`, for the stages before
+/// [`Members`](crate::kinds::members::Members) is built. That set leaves out a `Presence` field,
+/// and every other it holds is always a parameter of `new`, never given `Option::None` or a lowered
+/// default.
 pub(crate) fn is_bare_param(model: &Model, member_id: MemberId) -> bool {
   let member = model.member(member_id);
   if crate::types::position_repr(model, member).is_some() {
@@ -44,6 +46,8 @@ pub(crate) enum Start {
   Param,
   /// `Option::None`.
   Empty,
+  /// `Presence::Absent`.
+  Absent,
   /// The expression of `@rust(default:)`, whose `const` the base cannot read.
   Rust,
   /// The schema's default, which [`Ctors::default`] holds lowered.
@@ -95,10 +99,12 @@ impl Ctors {
           Start::Rust
         } else if let Some(value) = model.member(member).default() {
           Start::Schema(value)
-        } else if matches!(rust_type.shape(), Shape::Option { .. }) {
-          Start::Empty
         } else {
-          Start::Param
+          match rust_type.shape() {
+            Shape::Option { .. } => Start::Empty,
+            Shape::Presence { .. } => Start::Absent,
+            _ => Start::Param,
+          }
         };
         if start == Start::Param {
           params.push(member);
@@ -171,7 +177,7 @@ impl Ctors {
     let mut queue: Vec<DefId> = Vec::new();
     for (&member, &start) in &self.starts {
       let own_const = match start {
-        Start::Param | Start::Empty => true,
+        Start::Param | Start::Empty | Start::Absent => true,
         Start::Rust => false,
         Start::Schema(_) => match defaults.get(&member) {
           Some(Ok(lowered)) => {
@@ -227,7 +233,7 @@ impl Ctors {
   /// Whether `new` starts `member` at a `const` expression.
   pub(crate) fn starts_const(&self, member: MemberId) -> bool {
     match self.start(member) {
-      Some(Start::Param | Start::Empty) => true,
+      Some(Start::Param | Start::Empty | Start::Absent) => true,
       Some(Start::Schema(_)) => {
         matches!(self.default(member), Some(Ok(lowered)) if self.is_const_value(lowered))
       }

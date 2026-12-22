@@ -720,3 +720,63 @@ fn item_applies_to_a_non_null_list_map_or_set() {
     .collect();
   assert_eq!(misuse.len(), 2, "{reported:#?}");
 }
+
+#[test]
+fn a_presence_field_has_the_methods_of_a_nullable_one() {
+  let options = waive_query_root();
+  let generated = |schema: &str| {
+    let text = format!("use ^::codegen::rust\n{schema}\n");
+    let analysis = analyze_with_base(&[("schema.graphqlx", &text)], &options);
+    let output = generate(&analysis, &options);
+    let file = output
+      .file()
+      .unwrap_or_else(|| panic!("{schema}: {:#?}", output.diagnostics()));
+    let dropped = output
+      .diagnostics()
+      .iter()
+      .filter(|diagnostic| diagnostic.code() == DiagnosticKind::MethodDropped.code())
+      .count();
+    (syn::parse_file(file).expect("valid Rust"), dropped)
+  };
+  // The methods a reader calls: vitrina's own helpers are no part of them.
+  let names = |file: &syn::File, owner: &str| {
+    app_methods(file, owner)
+      .iter()
+      .map(|method| method.sig.ident.to_string())
+      .filter(|name| !name.starts_with("__"))
+      .collect::<Vec<_>>()
+  };
+
+  for ty in ["Int", "String", "[Int!]", "Color", "Other"] {
+    let (file, _) = generated(&format!(
+      "enum Color {{ RED }}  input Other {{ y: Int }}  \
+       input Asks {{ x: {ty} @rust(presence: true) }}  input Plain {{ x: {ty} }}"
+    ));
+    let (mut asks, mut plain) = (names(&file, "Asks"), names(&file, "Plain"));
+    asks.sort();
+    plain.sort();
+    assert!(plain.iter().any(|name| name == "maybe_set_x"), "{plain:?}");
+    assert_eq!(asks, plain, "{ty}");
+  }
+
+  // `set_x` is the getter of the second field, so the setter of the first is dropped. Its
+  // `maybe_set_x`, an entry of the same family to vitrina, stays.
+  let (file, dropped) = generated("input I { x: Int @rust(presence: true)  set_x: Int }");
+  assert_eq!(dropped, 1);
+  let methods = app_methods(&file, "I");
+  let set_x: Vec<_> = methods
+    .iter()
+    .filter(|method| method.sig.ident == "set_x")
+    .collect();
+  assert_eq!(set_x.len(), 1);
+  assert_eq!(
+    set_x[0].sig.inputs.len(),
+    1,
+    "the getter takes `&self` alone"
+  );
+  assert!(
+    methods
+      .iter()
+      .any(|method| method.sig.ident == "maybe_set_x")
+  );
+}

@@ -11,6 +11,7 @@ use syn::{
 };
 
 use crate::{
+  CodegenOptions,
   names::Names,
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
   tree::{Heap, Tree},
@@ -24,6 +25,8 @@ pub(crate) struct Render<'a> {
   pub(crate) model: &'a Model,
   pub(crate) tree: &'a Tree,
   pub(crate) names: &'a Names,
+  /// They say through which path the output reaches vitrina's `Presence`.
+  pub(crate) options: &'a CodegenOptions,
   /// The module the type is written in; `None` for the tree's root.
   pub(crate) from: Option<ModuleId>,
   /// In a type parameter's default, the trait `T::NonNull` is qualified with there, since rustc
@@ -90,6 +93,10 @@ impl Render<'_> {
     let heap = |heap: Heap| self.tree.heap(heap);
     Some(match recipe {
       Lower::Option(inner) => (parse_quote!(::core::option::Option), vec![inner.as_ref()]),
+      Lower::Presence(inner) => {
+        let vitrina = self.options.vitrina();
+        (parse_quote!(#vitrina::Presence), vec![inner.as_ref()])
+      }
       Lower::Box(inner) => (heap(Heap::Box)?, vec![inner.as_ref()]),
       Lower::Vec(element) => (heap(Heap::Vec)?, vec![element.as_ref()]),
       Lower::Leaf(Leaf::Map { kind, key, value }) => (

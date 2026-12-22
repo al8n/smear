@@ -1038,3 +1038,60 @@ fn one_place_reads_a_value_at_a_type() {
   }
   assert_eq!(lowering, 4, "the lowering reads each of the four kinds");
 }
+
+#[test]
+fn a_literal_says_which_of_the_three() {
+  for (literal, expected, constness) in [
+    ("{}", parse_quote!(super::app::P::new()), true),
+    (
+      "{ a: 3 }",
+      parse_quote!(super::app::P::new().with_a(3i32)),
+      true,
+    ),
+    (
+      "{ a: null }",
+      parse_quote!(super::app::P::new().maybe_with_a(::vitrina::Presence::Null)),
+      true,
+    ),
+    (
+      "{ s: null }",
+      parse_quote!(super::app::P::new().maybe_with_s(::vitrina::Presence::Null)),
+      false,
+    ),
+  ] {
+    let text = generate_text(
+      &format!(
+        "use ^::codegen::rust\n\
+         input P {{ a: Int @rust(presence: true)  s: String @rust(presence: true) }}\n\
+         input Q {{ p: P! = {literal} }}\n"
+      ),
+      &waive_query_root(),
+    );
+    let file = syn::parse_file(&text).expect("valid Rust");
+    let items = app_items(&file);
+    // vitrina writes a field's default as the body of a function of its own.
+    let written = items
+      .iter()
+      .filter_map(|item| match item {
+        Item::Impl(imp)
+          if imp.trait_.is_none() && imp.self_ty.to_token_stream().to_string() == "Q" =>
+        {
+          Some(&imp.items)
+        }
+        _ => None,
+      })
+      .flatten()
+      .find_map(|item| match item {
+        ImplItem::Fn(func) if func.sig.ident == "__vitrina_ctor_0_0" => Some(&func.block.stmts),
+        _ => None,
+      })
+      .unwrap_or_else(|| panic!("{literal}: no default in `Q`:\n{text}"));
+    assert_eq!(
+      quote::quote!(#(#written)*).to_string().replace(' ', ""),
+      compact_expr(expected),
+      "{literal}"
+    );
+    assert_eq!(new_is_const(items, "Q"), constness, "{literal}");
+    assert!(new_is_const(items, "P"));
+  }
+}

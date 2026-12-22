@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use smear_compiler::graphqlx::{MemberId, Model};
 
 use crate::{
+  base::RustAttrs,
   kinds::{ctor::is_bare_param, is_deprecated},
   walk::Disposition,
 };
@@ -18,7 +19,7 @@ pub(crate) struct Members {
 
 impl Members {
   /// Reads the members of each definition `dispositions` emit.
-  pub(crate) fn build(model: &Model, dispositions: &[Disposition]) -> Self {
+  pub(crate) fn build(model: &Model, dispositions: &[Disposition], rust_attrs: &RustAttrs) -> Self {
     let mut members = Self {
       bare: BTreeSet::new(),
       deprecated: BTreeSet::new(),
@@ -28,7 +29,7 @@ impl Members {
         continue;
       };
       for member in kind.members(model.def(id)) {
-        if is_bare_param(model, member) {
+        if is_bare_param(model, member) && !rust_attrs.presence(member) {
           members.bare.insert(member);
         }
         if is_deprecated(model, model.member(member)) {
@@ -39,7 +40,7 @@ impl Members {
     members
   }
 
-  /// Whether `member`'s type is a type parameter written bare, `T`.
+  /// Whether `member`'s type is a type parameter written bare, `T`, with no `Presence` around it.
   pub(crate) fn is_bare_param(&self, member: MemberId) -> bool {
     self.bare.contains(&member)
   }

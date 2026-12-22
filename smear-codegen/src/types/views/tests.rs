@@ -5,7 +5,7 @@ use vitrina_codegen::{PinnedView, ViewSpec};
 
 use crate::{
   CodegenOptions, Derives, Role, RoleView, RustType, Shape,
-  test_support::{analyze, begin},
+  test_support::{analyze, analyze_with_base, begin},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -360,4 +360,126 @@ fn primitive_shadowing_type_param_does_not_select_concrete_vec_u8_view() {
     field_rt(&tables, model, "^::app::Projected", "data").view(Role::Get),
     &by_ref
   );
+}
+
+#[test]
+fn a_presence_is_viewed_as_an_option_is() {
+  let options = waive_query_root();
+  let analysis = analyze_with_base(
+    &[(
+      "schema.graphqlx",
+      "use ^::codegen::rust\n\
+       enum Color { RED }\n\
+       input Other { x: Int }\n\
+       input I @rust(presence: true) {\n\
+         a: Int\n\
+         color: Color\n\
+         text: String\n\
+         data: bytes\n\
+         std: String @repr(lang: \"rust\", type: \"String\")\n\
+         list: [Int]\n\
+         boxed: Int @heap\n\
+         own: String @repr(lang: \"rust\", type: \"crate::Text\")\n\
+         other: Other\n\
+         back: I\n\
+       }\n\
+       input D<T> { x: T @rust(presence: true) }\n",
+    )],
+    &options,
+  );
+  let (tables, reported) = begin(&analysis, &options);
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  let pinned = |ty: Type, func: syn::ExprPath, constness: bool| {
+    RoleView::new(ViewSpec::Pinned(PinnedView::new(ty, func)), constness)
+  };
+
+  // Each field, the type inside its `Presence`, whether that is `Copy`, and the view it derefs to.
+  let rows: [(&str, &str, Type, bool, Option<Type>); 11] = [
+    ("I", "a", parse_quote!(::core::primitive::i32), true, None),
+    ("I", "color", parse_quote!(super::app::Color), true, None),
+    (
+      "I",
+      "text",
+      parse_quote!(::packvec::Utf8Bytes),
+      false,
+      Some(parse_quote!(&::core::primitive::str)),
+    ),
+    (
+      "I",
+      "data",
+      parse_quote!(::packvec::Bytes),
+      false,
+      Some(parse_quote!(&[::core::primitive::u8])),
+    ),
+    (
+      "I",
+      "std",
+      parse_quote!(::std::string::String),
+      false,
+      Some(parse_quote!(&::core::primitive::str)),
+    ),
+    (
+      "I",
+      "list",
+      parse_quote!(::std::vec::Vec<::core::option::Option<::core::primitive::i32>>),
+      false,
+      Some(parse_quote!(
+        &[::core::option::Option<::core::primitive::i32>]
+      )),
+    ),
+    (
+      "I",
+      "boxed",
+      parse_quote!(::std::boxed::Box<::core::primitive::i32>),
+      false,
+      Some(parse_quote!(&::core::primitive::i32)),
+    ),
+    ("I", "own", parse_quote!(crate::Text), false, None),
+    ("I", "other", parse_quote!(super::app::Other), false, None),
+    (
+      "I",
+      "back",
+      parse_quote!(::std::boxed::Box<super::app::I>),
+      false,
+      Some(parse_quote!(&super::app::I)),
+    ),
+    ("D", "x", parse_quote!(T::NonNull), false, None),
+  ];
+  for (owner, name, inner, copy, derefs) in rows {
+    let ty = field_rt(&tables, model, &format!("^::app::{owner}"), name);
+    assert_eq!(
+      ty.shape(),
+      &Shape::Presence {
+        inner: inner.clone()
+      },
+      "{name}"
+    );
+    assert_eq!(ty.is_copy(), copy, "{name}");
+    assert!(ty.is_default(), "{name}");
+
+    let by_ref = pinned(
+      parse_quote!(::vitrina::Presence<&#inner>),
+      parse_quote!(::vitrina::Presence::as_ref),
+      true,
+    );
+    let by_mut = pinned(
+      parse_quote!(::vitrina::Presence<&mut #inner>),
+      parse_quote!(::vitrina::Presence::as_mut),
+      true,
+    );
+    let get = match derefs {
+      _ if copy => RoleView::new(ViewSpec::ByCopy, true),
+      Some(view) => pinned(
+        parse_quote!(::vitrina::Presence<#view>),
+        parse_quote!(::vitrina::Presence::as_deref),
+        false,
+      ),
+      None => by_ref.clone(),
+    };
+    assert_eq!(ty.view(Role::Get), &get, "{name}");
+    assert_eq!(ty.view(Role::Mut), &by_mut, "{name}");
+    assert_eq!(ty.view(Role::Ref), &by_ref, "{name}");
+    assert_eq!(ty.view(Role::RefMut), &by_mut, "{name}");
+  }
 }

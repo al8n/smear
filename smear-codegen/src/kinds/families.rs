@@ -117,6 +117,7 @@ pub(crate) fn plan(rust_type: &RustType, singular: Option<&Ident>) -> FieldPlan 
   let is_copy = rust_type.is_copy();
   let is_default = rust_type.is_default();
   let is_option = matches!(shape, Shape::Option { .. });
+  let is_presence = matches!(shape, Shape::Presence { .. });
   let is_bool = matches!(shape, Shape::Bool);
   let is_vec = matches!(shape, Shape::Vec { .. });
   let is_map = matches!(shape, Shape::Map { .. });
@@ -135,6 +136,7 @@ pub(crate) fn plan(rust_type: &RustType, singular: Option<&Ident>) -> FieldPlan 
       | Family::Update => true,
       Family::Clear | Family::Without | Family::Take => {
         is_option
+          || is_presence
           || is_vec
           || is_map
           || is_set
@@ -142,7 +144,7 @@ pub(crate) fn plan(rust_type: &RustType, singular: Option<&Ident>) -> FieldPlan 
           || is_default
           || rust_type.mentions_param()
       }
-      Family::MaybeSet | Family::MaybeWith => is_option,
+      Family::MaybeSet | Family::MaybeWith => is_option || is_presence,
       Family::Toggle | Family::SetIf | Family::WithIf => is_bool,
       _ => false,
     };
@@ -176,7 +178,7 @@ pub(crate) fn plan(rust_type: &RustType, singular: Option<&Ident>) -> FieldPlan 
         enabled.push((Family::Members(row), false));
       }
     }
-    Shape::Plain | Shape::Bool | Shape::Option { .. } => {}
+    Shape::Plain | Shape::Bool | Shape::Option { .. } | Shape::Presence { .. } => {}
   }
 
   let kept_singular = if is_vec || is_map || is_set {
@@ -199,8 +201,15 @@ fn family_const(rust_type: &RustType, family: Family, is_copy: bool, is_option: 
     Family::Mut => rust_type.view(Role::Mut).is_const(),
     Family::Ref => rust_type.view(Role::Ref).is_const(),
     Family::RefMut => rust_type.view(Role::RefMut).is_const(),
-    Family::Set | Family::With | Family::Toggle | Family::SetIf | Family::WithIf => is_copy,
-    Family::Clear | Family::Without | Family::MaybeSet | Family::MaybeWith => is_option && is_copy,
+    Family::Set
+    | Family::With
+    | Family::MaybeSet
+    | Family::MaybeWith
+    | Family::Toggle
+    | Family::SetIf
+    | Family::WithIf => is_copy,
+    // Any other shape clears through `Default`, which no `const fn` calls.
+    Family::Clear | Family::Without => is_option && is_copy,
     _ => false,
   }
 }

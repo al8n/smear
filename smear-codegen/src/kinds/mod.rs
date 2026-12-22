@@ -168,7 +168,7 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
     let mut stack = vec![lower];
     while let Some(cur) = stack.pop() {
       match cur {
-        Lower::Option(inner) | Lower::Box(inner) | Lower::Vec(inner) => {
+        Lower::Option(inner) | Lower::Presence(inner) | Lower::Box(inner) | Lower::Vec(inner) => {
           stack.push(inner.as_ref());
         }
         Lower::Leaf(Leaf::String | Leaf::Id | Leaf::Bytes) => return true,
@@ -194,7 +194,7 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
   let mut stack = vec![lower];
   while let Some(cur) = stack.pop() {
     match cur {
-      Lower::Option(inner) | Lower::Box(inner) | Lower::Vec(inner) => {
+      Lower::Option(inner) | Lower::Presence(inner) | Lower::Box(inner) | Lower::Vec(inner) => {
         stack.push(inner.as_ref());
       }
       Lower::Leaf(Leaf::Map { key, value, .. }) => {

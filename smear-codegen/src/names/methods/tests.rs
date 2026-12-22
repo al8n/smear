@@ -5,10 +5,10 @@ use smear_compiler::graphqlx::{DefId, MemberId, Model, Namespace, schema};
 use syn::{Ident, ImplItem, Item, Type, parse_quote};
 use tokora::diagnostic::{Diagnose, Severity};
 use vitrina_codegen::{
-  ClearSpec, Families, Family, FieldIdent, FieldModel, FieldShape, GetterSpec, IntoSpec, MapRow,
-  MapShape, MaybeSetSpec, MaybeWithSpec, MutSpec, OptionShape, RefMutSpec, RefSpec, SetIfSpec,
-  SetRow, SetShape, SetterSpec, StructModel, StructShape, TakeSpec, ToggleSpec, UpdateSpec, VecKey,
-  VecShape, WithIfSpec, WithSpec, WithoutSpec,
+  ClearSpec, CommonOptions, Families, Family, FieldIdent, FieldModel, FieldShape, GetterSpec,
+  IntoSpec, MapRow, MapShape, MaybeSetSpec, MaybeWithSpec, MutSpec, OptionShape, RefMutSpec,
+  RefSpec, SetIfSpec, SetRow, SetShape, SetterSpec, StructModel, StructShape, TakeSpec, ToggleSpec,
+  UpdateSpec, VecKey, VecShape, WithIfSpec, WithSpec, WithoutSpec,
 };
 
 use super::{field_method_name, field_stem, names};
@@ -73,6 +73,18 @@ fn vitrina_method_names(
         .push_maybe_set(MaybeSetSpec::new())
         .push_maybe_with(MaybeWithSpec::new());
       FieldShape::Option(OptionShape::new().with_inner(inner.clone()))
+    }
+    Shape::Presence { .. } => {
+      // To vitrina the field is plain, and each of the two is one more entry of a setter's family.
+      let stem = field_stem(&field_ident);
+      let named = |family| {
+        let name = field_method_name(&stem, family, None).expect("a name");
+        CommonOptions::new().with_name(Ident::new(&name, Span::call_site()))
+      };
+      families
+        .push_setter(SetterSpec::new().with_common(named(Family::MaybeSet)))
+        .push_with(WithSpec::new().with_common(named(Family::MaybeWith)));
+      FieldShape::Plain
     }
     Shape::Vec { element } => {
       for key in VecKey::ALL {
@@ -172,6 +184,15 @@ fn the_base_names_every_method_as_vitrina_does() {
       Ident::new("title", Span::call_site()),
       parse_quote!(::core::option::Option<::core::primitive::i32>),
       Shape::Option {
+        inner: parse_quote!(::core::primitive::i32),
+      },
+      None,
+    ),
+    (
+      "presence",
+      Ident::new("bio", Span::call_site()),
+      parse_quote!(::vitrina::Presence<::core::primitive::i32>),
+      Shape::Presence {
         inner: parse_quote!(::core::primitive::i32),
       },
       None,

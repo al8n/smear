@@ -85,7 +85,6 @@ impl RustAttrs {
 
   /// Whether the input field `member` tells absent from null, by its own `@rust(presence:)` or its
   /// input object's.
-  #[cfg_attr(not(test), expect(dead_code, reason = "the type mapping asks it"))]
   pub(crate) fn presence(&self, member: MemberId) -> bool {
     self.presence.contains(&member)
   }

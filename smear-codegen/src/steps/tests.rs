@@ -9,7 +9,7 @@ use tokora::diagnostic::Diagnose;
 use crate::{
   CodegenOptions, DiagnosticKind, Output,
   steps::counted,
-  test_support::{analyze, generate},
+  test_support::{analyze, analyze_with_base, generate},
   types::size::MAX_TYPES,
 };
 
@@ -40,6 +40,12 @@ fn nested(n: usize, open: &str, inner: &str, close: &str) -> String {
 /// The schema `text`, one file.
 fn one(text: &str) -> Analysis {
   analyze(&[("schema.graphqlx", text)])
+}
+
+/// The schema `text`, one file, with the base's directives beside it.
+fn one_with_base(text: &str) -> Analysis {
+  let text = format!("use ^::codegen::rust\n{text}");
+  analyze_with_base(&[("schema.graphqlx", &text)], &CodegenOptions::new())
 }
 
 const ROWS: &[Row] = &[
@@ -164,6 +170,12 @@ const ROWS: &[Row] = &[
       "input Q {{ v: {} = [{}] }}",
       nested(n, "[", "Int", "]"),
       listed(n, |_| String::from("null"))
+    ))
+  }),
+  ("generic definitions before a `Presence`", MANY, |n| {
+    one_with_base(&format!(
+      "{} input I{n}<T> {{ v: T @rust(presence: true) }} input Q {{ a: I0<Int> }}",
+      each(n, |i| format!("input I{i}<T> {{ v: I{}<T> }}", i + 1))
     ))
   }),
   ("generic definitions in reverse order", MANY, |n| {

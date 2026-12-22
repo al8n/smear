@@ -86,7 +86,9 @@ pub(crate) fn names(stem: &str, shape: &Shape, singular: Option<&Ident>) -> Vec<
 
   for family in Family::WORDS {
     let admitted = match family {
-      Family::MaybeSet | Family::MaybeWith => matches!(shape, Shape::Option { .. }),
+      Family::MaybeSet | Family::MaybeWith => {
+        matches!(shape, Shape::Option { .. } | Shape::Presence { .. })
+      }
       Family::Toggle | Family::SetIf | Family::WithIf => matches!(shape, Shape::Bool),
       _ => true,
     };
@@ -120,7 +122,7 @@ pub(crate) fn names(stem: &str, shape: &Shape, singular: Option<&Ident>) -> Vec<
         }
       }
     }
-    Shape::Plain | Shape::Bool | Shape::Option { .. } => {}
+    Shape::Plain | Shape::Bool | Shape::Option { .. } | Shape::Presence { .. } => {}
   }
 
   out

@@ -262,8 +262,8 @@ fn precondition(analysis: &Analysis, options: &CodegenOptions) -> Option<Diagnos
 /// 3. each definition's disposition, design §4's table;
 /// 4. the Rust names;
 /// 5. the tree: its tier, and the paths between its items;
-/// 6. the bounded, held-by-value and B-tree-keyed parameters, once every position's type is known
-///    to be of a size that is written: a type past the ceiling is reported, and no table is built;
+/// 6. the bounded, held-by-value and B-tree-keyed parameters, and those that need a nullable
+///    argument, once every position's type is known to be of a size that is written: a type past the ceiling is reported, and no table is built;
 /// 7. each position's `RustType`, through `Generator::rust_type`;
 /// 8. the recursion boxes;
 /// 9. the enums' order;
@@ -287,7 +287,7 @@ pub(crate) struct Tables {
   names: Names,
   /// Stage 5: the tree.
   tree: Tree,
-  /// Stage 6: the three least fixed points over generic definitions.
+  /// Stage 6: the four least fixed points over generic definitions.
   generics: Generics,
   /// What a literal asks of the members it names.
   members: Members,
@@ -577,8 +577,8 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       return;
     }
     // 6. Bounded, held-by-value and B-tree-keyed type parameters across generic definitions.
-    let generics = Generics::build(model, &dispositions, &reprs, &facts);
-    let members = Members::build(model, &dispositions);
+    let generics = Generics::build(model, &dispositions, &rust_attrs, &reprs, &facts);
+    let members = Members::build(model, &dispositions, &rust_attrs);
     let mut tables = Box::new(Tables {
       rust_attrs,
       facts,

@@ -1,29 +1,31 @@
-//! Stage 6: the three least fixed points over generic definitions (design §5.3, §5.4, §7.4; CG4,
-//! CG6):
+//! Stage 6: the four least fixed points over generic definitions:
 //!
 //! 1. **bounded** (`T: ::vitrina::Nullness<…Scope>`): parameters whose non-null projection `T::NonNull`
 //!    the item reads directly or passes to another bounded parameter;
 //! 2. **held by value**: parameters a generic struct or `@oneOf` enum holds without indirection,
 //!    which Stage 8's recursion graph follows through generic instantiations;
 //! 3. **B-tree-keyed**: parameters that reach a `BTreeMap` key or `BTreeSet` member, which Stage 9
-//!    uses to derive `PartialOrd`/`Ord` on enums passed through them.
+//!    uses to derive `PartialOrd`/`Ord` on enums passed through them;
+//! 4. **asking for a null**: parameters a `Presence` field stands around, which need a nullable
+//!    argument.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use proc_macro2::Span;
-use smear_compiler::graphqlx::{Def, DefId, Diagnostic, Model, TyId, TyKind};
+use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Model, TyId, TyKind};
 use syn::{
   GenericParam, Generics as SynGenerics, Ident, Path, Type, TypeParam, TypeParamBound, parse_quote,
 };
 
 use crate::{
   DiagnosticKind, GenCx,
+  base::RustAttrs,
   facts::Facts,
   types::{Reprs, position_repr, render::Render},
   walk::{Disposition, Kind},
 };
 
-/// Stage 6's three least fixed points across all emitted generic definitions.
+/// Stage 6's four least fixed points across all emitted generic definitions.
 pub(crate) struct Generics {
   /// Sorted bounded parameter indices per generic definition.
   bounded: BTreeMap<DefId, Vec<u32>>,
@@ -31,14 +33,17 @@ pub(crate) struct Generics {
   held_by_value: BTreeSet<(DefId, u32)>,
   /// `(def, param_index)` pairs reaching a `BTreeMap` key or `BTreeSet` member.
   btree_keyed: BTreeSet<(DefId, u32)>,
+  /// The parameters that need a nullable argument, each with the field that asks for one.
+  asks_null: BTreeMap<(DefId, u32), MemberId>,
 }
 
 impl Generics {
-  /// Stage 6: computes `bounded`, `held_by_value`, and `btree_keyed` as least fixed points over
-  /// every emitted generic definition.
+  /// Stage 6: computes `bounded`, `held_by_value`, `btree_keyed` and `asks_null` as least fixed
+  /// points over every emitted generic definition.
   pub(crate) fn build(
     model: &Model,
     dispositions: &[Disposition],
+    rust_attrs: &RustAttrs,
     reprs: &Reprs,
     facts: &Facts,
   ) -> Self {
@@ -91,7 +96,8 @@ impl Generics {
           &is_emitted_generic,
           def_id,
           ty_id,
-          is_one_of,
+          // A `Presence` holds the null itself, so a bare `T` inside one is read as `T!`.
+          is_one_of || rust_attrs.presence(member_id),
           &mut bounded_set,
           &mut bounded_work,
           &mut bounded_rev,
@@ -241,10 +247,20 @@ impl Generics {
     }
     propagate_param_facts(&mut btree_keyed, &mut btree_work, &btree_rev);
 
+    let asks_null = asks_null(
+      model,
+      rust_attrs,
+      reprs,
+      &emitted_generics,
+      &is_emitted_generic,
+      &emit_flags_by_def,
+    );
+
     Self {
       bounded,
       held_by_value,
       btree_keyed,
+      asks_null,
     }
   }
 
@@ -277,6 +293,117 @@ impl Generics {
   pub(crate) fn btree_keyed_entries(&self) -> &BTreeSet<(DefId, u32)> {
     &self.btree_keyed
   }
+
+  /// The field that makes parameter `index` of `def` need a nullable argument: a `Presence` around
+  /// the parameter written bare, in `def` or in an item `def` passes the parameter to.
+  #[inline]
+  pub(crate) fn asks_null(&self, def: DefId, index: u32) -> Option<MemberId> {
+    self.asks_null.get(&(def, index)).copied()
+  }
+}
+
+/// The parameters that need a nullable argument, each with the field that asks for one, in O(V + E)
+/// via a reverse-dependency worklist. A schema with no such field costs one look at each member.
+fn asks_null(
+  model: &Model,
+  rust_attrs: &RustAttrs,
+  reprs: &Reprs,
+  emitted_generics: &[(DefId, Kind)],
+  is_emitted_generic: &[bool],
+  emit_flags_by_def: &[Vec<bool>],
+) -> BTreeMap<(DefId, u32), MemberId> {
+  // The parameter of `owner` that `ty` is, written bare.
+  let bare = |owner: DefId, ty: TyId| {
+    let ty = model.ty(ty);
+    match ty.kind() {
+      TyKind::Param(param) if param.def() == owner && !ty.non_null() => Some(param.index()),
+      _ => None,
+    }
+  };
+  // The type `member` is mapped by, `None` under an `@repr` of its own.
+  let mapped = |member: MemberId| {
+    let member = model.member(member);
+    if position_repr(model, member).is_some() {
+      return None;
+    }
+    Some(model.type_expr(member.ty()?).ty())
+  };
+
+  let mut asked: BTreeMap<(DefId, u32), MemberId> = BTreeMap::new();
+  let mut worklist: Vec<(DefId, u32)> = Vec::new();
+  for &(owner, kind) in emitted_generics {
+    for member in kind.members(model.def(owner)) {
+      if rust_attrs.presence(member)
+        && let Some(index) = mapped(member).and_then(|ty| bare(owner, ty))
+        && let Entry::Vacant(entry) = asked.entry((owner, index))
+      {
+        entry.insert(member);
+        worklist.push((owner, index));
+      }
+    }
+  }
+  if worklist.is_empty() {
+    return asked;
+  }
+
+  // Each parameter that is passed bare, by the parameter it is passed to.
+  let mut passed: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
+  for (&(owner, kind), emitted) in emitted_generics.iter().zip(emit_flags_by_def) {
+    let def = model.def(owner);
+    let defaults = def
+      .type_params()
+      .zip(emitted)
+      .filter(|&(_, &emitted)| emitted)
+      .filter_map(|(param, _)| Some(model.type_expr(param.default()?).ty()));
+    let mut stack: Vec<TyId> = kind
+      .members(def)
+      .into_iter()
+      .filter_map(mapped)
+      .chain(defaults)
+      .collect();
+    while let Some(ty) = stack.pop() {
+      #[cfg(test)]
+      crate::steps::tick();
+      match model.ty(ty).kind() {
+        TyKind::List(element) => stack.push(element),
+        TyKind::Named(named) => {
+          let target = named.def();
+          if reprs.is_routed(target) {
+            if reprs.is_generic_routed(target) {
+              stack.extend(named.args().iter().copied());
+            }
+            continue;
+          }
+          let generic = is_emitted_generic
+            .get(target.get() as usize)
+            .copied()
+            .unwrap_or(false);
+          for (index, &arg) in named.args().iter().enumerate() {
+            if generic && let Some(own) = bare(owner, arg) {
+              passed
+                .entry((target, index as u32))
+                .or_default()
+                .push((owner, own));
+            }
+            stack.push(arg);
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  while let Some(parameter) = worklist.pop() {
+    #[cfg(test)]
+    crate::steps::tick();
+    let field = asked[&parameter];
+    for &passes in passed.get(&parameter).into_iter().flatten() {
+      if let Entry::Vacant(entry) = asked.entry(passes) {
+        entry.insert(field);
+        worklist.push(passes);
+      }
+    }
+  }
+  asked
 }
 
 /// Propagates parameter-slot facts backwards along reverse-dependency edges in O(V + E).

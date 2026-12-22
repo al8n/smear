@@ -8,7 +8,7 @@ use tokora::diagnostic::Diagnose;
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Role, RoleView, Shape,
   kinds::enumeration::ORDERED_DOC,
-  test_support::{analyze, begin, generate, generate_with},
+  test_support::{analyze, analyze_with_base, begin, generate, generate_with},
 };
 use vitrina_codegen::ViewSpec;
 
@@ -748,4 +748,99 @@ fn projected_generic_defaults_qualify_nullness_and_keep_field_shorthand() {
       ),
     ]
   );
+}
+
+#[test]
+fn a_presence_written_as_a_bare_parameter_needs_a_nullable_argument() {
+  const D: &str = "input D<T> { x: T @rust(presence: true) }";
+  let generated = |schema: &str| {
+    let options = waive_query_root();
+    let text = format!("use ^::codegen::rust\n{schema}\n");
+    let analysis = analyze_with_base(&[("schema.graphqlx", &text)], &options);
+    (generate(&analysis, &options), text)
+  };
+
+  for schema in [
+    format!("{D}  input H {{ d: D<Int> }}"),
+    format!("{D}  input H {{ d: D<[Int!]> }}"),
+    format!("{D}  input W<P> {{ d: D<P> }}  input H {{ w: W<Int> }}"),
+    // A route's definition is not the generated item, which alone holds a `Presence`.
+    format!(
+      "{D}  type Query {{ ok: Int }}  \
+       extend schema @repr(for: D, lang: \"rust\", type: \"crate::D\")  \
+       input H {{ d: D<Int!> }}"
+    ),
+  ] {
+    let (output, _) = generated(&schema);
+    assert!(
+      output.file().is_some(),
+      "{schema}: {:#?}",
+      output.diagnostics()
+    );
+  }
+
+  // Each schema, what is written up to the place the report stands at, and the field it names.
+  let default = "input D<T, U = T> { x: U @rust(presence: true) }";
+  let object = "input D<T> @rust(presence: true) { eq: T  all: [T!]  n: T! }";
+  for (schema, before, field) in [
+    (format!("{D}  input H {{ d: D<Int!> }}"), "H { d: D<", "x"),
+    (
+      format!("{D}  input W<P> {{ d: D<P> }}  input H {{ w: W<Int!> }}"),
+      "w: W<",
+      "x",
+    ),
+    (
+      format!("{D}  input W<P> {{ d: D<P!> }}  input H {{ w: W<Int> }}"),
+      "d: D<",
+      "x",
+    ),
+    (
+      format!("{D}  input W<P = D<Int!>> {{ p: P }}"),
+      "W<P = D<",
+      "x",
+    ),
+    // The argument that is refused is a filled default, so the whole occurrence is named.
+    (
+      format!("{default}  input H {{ d: D<Int!> }}"),
+      "H { d: ",
+      "x",
+    ),
+    (
+      format!("{default}  input W<P> {{ d: D<P> }}  input H {{ w: W<Int!> }}"),
+      "w: W<",
+      "x",
+    ),
+    (
+      format!("{object}  input H {{ d: D<Int!> }}"),
+      "H { d: D<",
+      "eq",
+    ),
+  ] {
+    let (output, text) = generated(&schema);
+    assert!(output.file().is_none(), "{schema}");
+    let reported: Vec<_> = output.diagnostics().iter().collect();
+    assert_eq!(reported.len(), 1, "{schema}: {reported:#?}");
+    let report = reported[0];
+    assert_eq!(
+      report.code(),
+      DiagnosticKind::Unsupported.code(),
+      "{schema}"
+    );
+    let at = text.find(before).expect("in the schema") + before.len();
+    let start = |location: tokora::diagnostic::Location| location.span().map(|span| span.start());
+    assert_eq!(start(report.primary()), Some(at), "{schema}: {report:#?}");
+    assert_eq!(report.labels(), 1, "{schema}");
+    let label = report.label(0).expect("one label");
+    let named = start(label.location()).expect("a place in the schema");
+    assert!(
+      text[named..].starts_with(&format!("{field}: ")),
+      "{schema}: {report:#?}"
+    );
+    assert!(
+      report
+        .to_string()
+        .starts_with(&format!("`D` tells an absent `{field}` from a null one")),
+      "{schema}: {report:#?}"
+    );
+  }
 }

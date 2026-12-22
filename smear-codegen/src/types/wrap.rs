@@ -1,4 +1,4 @@
-//! Outside-in wrappers (`Option`, `Vec`, `@heap`'s `Box`) and recursion-edge extraction
+//! Outside-in wrappers (`Option`, `Presence`, `Vec`, `@heap`'s `Box`) and recursion-edge extraction
 //! (design §5.3).
 
 use std::rc::Rc;
@@ -25,6 +25,11 @@ pub(crate) fn wrap_option(inner: Lower) -> Lower {
   Lower::Option(Rc::new(inner))
 }
 
+/// `inner` in a `Presence`.
+pub(crate) fn wrap_presence(inner: Lower) -> Lower {
+  Lower::Presence(Rc::new(inner))
+}
+
 /// `inner` in a `Box`.
 pub(crate) fn wrap_box(inner: Lower) -> Lower {
   Lower::Box(Rc::new(inner))
@@ -36,7 +41,7 @@ pub(crate) fn wrap_vec(element: Lower) -> Lower {
 }
 
 /// Collects every recursion-graph node (`Object` or `InputObject`, `@oneOf` included) held by
-/// value inside `lower`: through `Option`, through a generic definition's arguments held by value
+/// value inside `lower`: through `Option` and `Presence`, through a generic definition's arguments held by value
 /// (design §5.3), and through the arguments a generic route holds inline, and never through
 /// `Box`, `Vec`, a collection, or a whole routed type.
 pub(crate) fn holds_of(
@@ -49,7 +54,7 @@ pub(crate) fn holds_of(
   let mut stack = vec![lower];
   while let Some(current) = stack.pop() {
     match current {
-      Lower::Option(inner) => stack.push(inner.as_ref()),
+      Lower::Option(inner) | Lower::Presence(inner) => stack.push(inner.as_ref()),
       Lower::Box(_) | Lower::Vec(_) => {}
       Lower::Leaf(Leaf::Generated { def, args, .. }) => {
         if matches!(

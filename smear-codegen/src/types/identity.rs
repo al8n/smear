@@ -59,6 +59,7 @@ impl Identity {
         model,
         tree,
         names,
+        options,
         from: None,
         qualified: None,
       },
@@ -89,7 +90,7 @@ impl Identity {
         }
         if let Some(rt) = param_defaults.get(&(def_id, param.index())) {
           let inner = match rt.lower().as_ref() {
-            Lower::Option(inner) => inner.as_ref(),
+            Lower::Option(inner) | Lower::Presence(inner) => inner.as_ref(),
             other => other,
           };
           let terminal = match inner {
@@ -177,7 +178,7 @@ impl Collector<'_> {
     #[cfg(test)]
     crate::steps::tick();
     match lower {
-      Lower::Option(inner) | Lower::Box(inner) | Lower::Vec(inner) => {
+      Lower::Option(inner) | Lower::Presence(inner) | Lower::Box(inner) | Lower::Vec(inner) => {
         self.walk_lower(inner);
       }
       Lower::Leaf(leaf) => match leaf {
@@ -221,7 +222,7 @@ impl Collector<'_> {
   fn record_reached(&mut self, lower: &Lower) {
     // Unwrap outer `Option<T>`: vitrina's blanket `Option<T>` impl delegates to `T`.
     let inner = match lower {
-      Lower::Option(inner) => inner.as_ref(),
+      Lower::Option(inner) | Lower::Presence(inner) => inner.as_ref(),
       other => other,
     };
 

@@ -3,7 +3,8 @@
 //! Nodes are emitted structs (objects and input objects) and `@oneOf` value enums. Edges follow
 //! every definition held by value (`RustType::holds`), walked iteratively in `DefId` order and
 //! member order. A back edge reaching a node currently on the explicit stack marks its field or
-//! variant, which is then wrapped in `Box<…>` (inside `Option<…>` for a nullable struct field).
+//! variant, which is then wrapped in `Box<…>` (inside the `Option<…>` or the `Presence<…>` of a
+//! nullable struct field).
 
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -140,7 +141,8 @@ impl Boxes {
       }
     }
 
-    // Wrap each marked field or variant in `Box<…>` (inside `Option<…>` when nullable).
+    // Wrap each marked field or variant in `Box<…>` (inside `Option<…>` or `Presence<…>` when
+    // nullable).
     for &member_id in &marked {
       #[cfg(test)]
       crate::steps::tick();
@@ -162,12 +164,14 @@ impl Boxes {
       let lower = Rc::clone(rt.lower());
       let new_lower = match lower.as_ref() {
         Lower::Option(inner) => wrap::wrap_option(Lower::Box(Rc::clone(inner))),
+        Lower::Presence(inner) => wrap::wrap_presence(Lower::Box(Rc::clone(inner))),
         _ => Lower::Box(Rc::clone(&lower)),
       };
       let render = Render {
         model,
         tree,
         names,
+        options,
         from: Some(model.def(model.member(member_id).owner()).module()),
         qualified: None,
       };

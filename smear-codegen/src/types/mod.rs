@@ -255,7 +255,9 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
       let expr_id = member.ty()?;
       let expr = model.type_expr(expr_id);
       let owner = model.def(member.owner());
-      let force_non_null = cx.tables().is_one_of(owner.id());
+      // A `Presence` holds the null itself, so what it wraps is the type without its null.
+      let presence = cx.tables().rust_attrs().presence(member.id());
+      let force_non_null = presence || cx.tables().is_one_of(owner.id());
       let ty_id = expr.ty();
 
       if matches!(expr.kind(), TypeExprKind::Unresolved)
@@ -289,13 +291,18 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
         if heap {
           lower = map_heap(cx, lower, expr.location())?;
         }
-        if !(force_non_null || model.ty(ty_id).non_null()) {
+        if presence {
+          lower = wrap::wrap_presence(lower);
+        } else if !(force_non_null || model.ty(ty_id).non_null()) {
           lower = wrap::wrap_option(lower);
         }
         return complete_rust_type(cx, lower);
       }
 
-      let lower = map_ty(cx, ty_id, expr_id, force_non_null, heap)?;
+      let mut lower = map_ty(cx, ty_id, expr_id, force_non_null, heap)?;
+      if presence {
+        lower = wrap::wrap_presence(lower);
+      }
       complete_rust_type(cx, lower)
     }
     Position::TypeParamDefault { param, .. } => {
@@ -514,6 +521,7 @@ fn map_named(
         report_no_item(cx, def, at);
         return None;
       }
+      check_nullable_args(cx, named, at, expr_id)?;
       Some(Leaf::Generated {
         def: def_id,
         args: map_type_args(cx, named, at, expr_id)?,
@@ -556,6 +564,57 @@ fn apply_route(
   }
 }
 
+/// Checks that each argument of `named`, an occurrence of a generated item, is nullable where the
+/// item needs one: a `Presence` stands around the parameter, and a non-null argument would make the
+/// field required. `None` after a report at the first that is not.
+fn check_nullable_args(
+  cx: &mut GenCx<'_, '_>,
+  named: NamedTy<'_>,
+  at: Location,
+  expr_id: Option<TypeExprId>,
+) -> Option<()> {
+  let model = cx.model();
+  let asked = cx.tables().generics();
+  let refused = named
+    .args()
+    .iter()
+    .enumerate()
+    .filter(|&(_, &arg)| model.ty(arg).non_null())
+    .find_map(|(index, _)| Some((index, asked.asks_null(named.def(), index as u32)?)));
+  let Some((index, field)) = refused else {
+    return Some(());
+  };
+  let field = model.member(field);
+  let name = field.name();
+  let owner = model.def(field.owner()).name();
+  let at = written_args(model, expr_id)
+    .get(index)
+    .map_or(at, |&id| model.type_expr(id).location());
+  let kind = DiagnosticKind::Unsupported;
+  cx.report(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(format!(
+        "`{owner}` tells an absent `{name}` from a null one, and this argument is non-null, so \
+         here `{name}` is required and cannot be absent"
+      ))
+      .label(field.location(), "the field")
+      .help("pass a nullable argument, or write `@rust(presence: false)` on the field")
+      .build(),
+  );
+  None
+}
+
+/// The type arguments written at the occurrence `expr_id`: a filled default is not one.
+fn written_args(model: &Model, expr_id: Option<TypeExprId>) -> &[TypeExprId] {
+  expr_id
+    .and_then(|id| match model.type_expr(id).kind() {
+      TypeExprKind::Named(expr) => Some(expr.args()),
+      _ => None,
+    })
+    .unwrap_or(&[])
+}
+
 /// Maps all type arguments of `named`, keeping each argument's nullness as `NamedTy::args()`
 /// holds it (collection keys and members are already non-null there).
 fn map_type_args(
@@ -565,13 +624,7 @@ fn map_type_args(
   expr_id: Option<TypeExprId>,
 ) -> Option<Vec<Rc<Lower>>> {
   let model = cx.model();
-  let written: &[TypeExprId] = expr_id
-    .and_then(|id| match model.type_expr(id).kind() {
-      TypeExprKind::Named(expr) => Some(expr.args()),
-      _ => None,
-    })
-    .unwrap_or(&[]);
-
+  let written = written_args(model, expr_id);
   let mut out = Vec::with_capacity(named.args().len());
   for (index, &arg_ty_id) in named.args().iter().enumerate() {
     let arg_expr = written.get(index).copied();

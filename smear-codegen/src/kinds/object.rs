@@ -1,13 +1,14 @@
 //! Objects and non-`@oneOf` input objects (design §7.1, §7.2, §7.10).
 
+use proc_macro2::Span;
 use smear_compiler::graphqlx::{Def, IdRange, Member, MemberId};
-use syn::{ext::IdentExt, parse_quote};
+use syn::{Ident, Path, Type, ext::IdentExt, parse_quote};
 use vitrina_codegen::{
-  ClearSpec, CommonOptions, CtorRole, DefaultSource, Families, Family, FieldDefault, FieldIdent,
-  FieldModel, FieldShape, GetterSpec, Init, IntoSpec, ItemModel, MapShape, MaybeSetSpec,
-  MaybeWithSpec, MutSpec, OptionShape, RefMutSpec, RefSpec, SetIfSpec, SetShape, SetterSpec,
-  StructModel, StructShape, TakeSpec, ToggleSpec, UpdateSpec, VecShape, ViewImpl, WithIfSpec,
-  WithSpec, WithoutSpec,
+  ClearSpec, CommonOptions, Conversion, CtorRole, DefaultSource, Families, Family, FieldDefault,
+  FieldIdent, FieldModel, FieldShape, FnConversion, GetterSpec, Init, IntoSpec, ItemModel,
+  MapShape, MaybeSetSpec, MaybeWithSpec, MutSpec, OptionShape, RefMutSpec, RefSpec, SetIfSpec,
+  SetShape, SetterSpec, StructModel, StructShape, TakeSpec, ToggleSpec, UpdateSpec, VecShape,
+  ViewImpl, WithIfSpec, WithSpec, WithoutSpec,
 };
 
 use crate::{
@@ -18,6 +19,7 @@ use crate::{
     ctor::{self, Start},
     deprecated_attr, has_packvec_key, mutable_key_allow_attr, needs_snake_allow, snake_allow_attr,
   },
+  names::methods,
 };
 
 /// The base's `Generator::object` implementation (design §7.1).
@@ -127,7 +129,7 @@ fn build_struct<G: Generator + ?Sized>(
 #[inline(never)]
 fn build_field_shape(shape: &Shape, singular: Option<&syn::Ident>) -> FieldShape {
   match shape {
-    Shape::Plain | Shape::Bool => FieldShape::Plain,
+    Shape::Plain | Shape::Bool | Shape::Presence { .. } => FieldShape::Plain,
     Shape::Option { inner } => FieldShape::Option(OptionShape::new().with_inner(inner.clone())),
     Shape::Vec { element } => {
       let mut vs = VecShape::new().with_element(element.clone());
@@ -162,11 +164,62 @@ fn build_field_shape(shape: &Shape, singular: Option<&syn::Ident>) -> FieldShape
   }
 }
 
+/// What the setters of a `Presence` field are built from. vitrina has no shape for one: to it the
+/// field is plain, and its `set_x` and `maybe_set_x` are two entries of the one family `set`, as its
+/// `with_x` and `maybe_with_x` are of `with`.
+struct PresenceSetters<'a> {
+  /// The type of the value.
+  inner: &'a Type,
+  /// The path to vitrina's runtime.
+  vitrina: Path,
+  /// The field's stem.
+  stem: String,
+}
+
+impl PresenceSetters<'_> {
+  /// What makes the field of the value `set_x` and `with_x` take.
+  fn value(&self) -> Conversion {
+    let vitrina = &self.vitrina;
+    let func = FnConversion::new(parse_quote!(#vitrina::Presence::Value));
+    Conversion::from(func.with_ty(self.inner.clone()))
+  }
+
+  /// The options of `maybe_set_x` or `maybe_with_x`, which takes the field's own type.
+  fn whole(&self, family: Family, is_const: bool) -> CommonOptions {
+    let stem = &self.stem;
+    let mut common = CommonOptions::new();
+    if let Some(name) = methods::field_method_name(stem, family, None) {
+      common.set_name(Ident::new(&name, Span::call_site()));
+    }
+    if is_const {
+      common.set_constness(true);
+    }
+    common.set_doc(if family == Family::MaybeWith {
+      format!("Sets `{stem}` to `value`: absent, null or a value, and returns `self`.")
+    } else {
+      format!("Sets `{stem}` to `value`: absent, null or a value.")
+    });
+    common
+  }
+}
+
 #[inline(never)]
-fn build_families(rt: &crate::RustType, plan: &crate::kinds::families::FieldPlan) -> Families {
+fn build_families(
+  rt: &crate::RustType,
+  plan: &crate::kinds::families::FieldPlan,
+  presence: Option<&PresenceSetters<'_>>,
+) -> Families {
   let mut families = Families::new();
   for &skipped in plan.skipped() {
-    families.push_skip(skipped);
+    // vitrina refuses a skip of a family that has an entry, and the other method of the pair is
+    // one. A plain field gets none of the four by itself, so leaving the entry out drops it.
+    let paired = matches!(
+      skipped,
+      Family::Set | Family::With | Family::MaybeSet | Family::MaybeWith
+    );
+    if !(paired && presence.is_some()) {
+      families.push_skip(skipped);
+    }
   }
 
   let role_common = |is_const: bool| CommonOptions::new().with_constness(is_const);
@@ -212,10 +265,18 @@ fn build_families(rt: &crate::RustType, plan: &crate::kinds::families::FieldPlan
         families.push_into(IntoSpec::new());
       }
       Family::Set => {
-        families.push_setter(SetterSpec::new().with_common(mutator_common(is_const)));
+        let mut setter = SetterSpec::new().with_common(mutator_common(is_const));
+        if let Some(presence) = presence {
+          setter.set_conversion(presence.value());
+        }
+        families.push_setter(setter);
       }
       Family::With => {
-        families.push_with(WithSpec::new().with_common(mutator_common(is_const)));
+        let mut with = WithSpec::new().with_common(mutator_common(is_const));
+        if let Some(presence) = presence {
+          with.set_conversion(presence.value());
+        }
+        families.push_with(with);
       }
       Family::Clear => {
         families.push_clear(ClearSpec::new().with_common(mutator_common(is_const)));
@@ -223,12 +284,24 @@ fn build_families(rt: &crate::RustType, plan: &crate::kinds::families::FieldPlan
       Family::Update => {
         families.push_update(UpdateSpec::new());
       }
-      Family::MaybeSet => {
-        families.push_maybe_set(MaybeSetSpec::new().with_common(mutator_common(is_const)));
-      }
-      Family::MaybeWith => {
-        families.push_maybe_with(MaybeWithSpec::new().with_common(mutator_common(is_const)));
-      }
+      Family::MaybeSet => match presence {
+        Some(presence) => {
+          let common = presence.whole(family, is_const);
+          families.push_setter(SetterSpec::new().with_common(common));
+        }
+        None => {
+          families.push_maybe_set(MaybeSetSpec::new().with_common(mutator_common(is_const)));
+        }
+      },
+      Family::MaybeWith => match presence {
+        Some(presence) => {
+          let common = presence.whole(family, is_const);
+          families.push_with(WithSpec::new().with_common(common));
+        }
+        None => {
+          families.push_maybe_with(MaybeWithSpec::new().with_common(mutator_common(is_const)));
+        }
+      },
       Family::Without => {
         families.push_without(WithoutSpec::new().with_common(mutator_common(is_const)));
       }
@@ -272,7 +345,15 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
   let plan = cx.tables().claims().plan(field.id())?;
 
   let shape = build_field_shape(rt.shape(), plan.singular());
-  let families = build_families(rt, plan);
+  let presence = match rt.shape() {
+    Shape::Presence { inner } => Some(PresenceSetters {
+      inner,
+      vitrina: cx.options().vitrina(),
+      stem: methods::field_stem(&ident),
+    }),
+    _ => None,
+  };
+  let families = build_families(rt, plan, presence.as_ref());
 
   let mut model = FieldModel::new(FieldIdent::Named(ident), rt.ty().clone())
     .with_shape(shape)
@@ -291,6 +372,12 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
     Some(Start::Empty) => {
       model.push_ctor_role(
         CtorRole::new().with_init(Init::Value(parse_quote!(::core::option::Option::None))),
+      );
+    }
+    Some(Start::Absent) => {
+      let vitrina = cx.options().vitrina();
+      model.push_ctor_role(
+        CtorRole::new().with_init(Init::Value(parse_quote!(#vitrina::Presence::Absent))),
       );
     }
     Some(Start::Rust) => {

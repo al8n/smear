@@ -23,7 +23,7 @@ use tokora::diagnostic::Location;
 use vitrina_codegen::Family;
 
 use crate::{
-  DiagnosticKind, GenCx, RustType,
+  DiagnosticKind, GenCx, RustType, Shape,
   kinds::ctor::Start,
   names::methods,
   rust_type::{Leaf, Lower, MapKind, SetKind},
@@ -134,6 +134,7 @@ fn substitute_lower_inner(recipe: &Rc<Lower>, owner: DefId, args: &[Rc<Lower>]) 
   let inner = |recipe: &Rc<Lower>| substitute_lower_inner(recipe, owner, args);
   let leaf = match recipe.as_ref() {
     Lower::Option(value) => return Rc::new(Lower::Option(inner(value))),
+    Lower::Presence(value) => return Rc::new(Lower::Presence(inner(value))),
     Lower::Box(value) => return Rc::new(Lower::Box(inner(value))),
     Lower::Vec(element) => return Rc::new(Lower::Vec(inner(element))),
     Lower::Leaf(leaf) => leaf,
@@ -151,7 +152,7 @@ fn substitute_lower_inner(recipe: &Rc<Lower>, owner: DefId, args: &[Rc<Lower>]) 
         return Rc::clone(arg);
       }
       match arg.as_ref() {
-        Lower::Option(value) => return Rc::clone(value),
+        Lower::Option(value) | Lower::Presence(value) => return Rc::clone(value),
         Lower::Leaf(Leaf::Param { def, index, .. }) => Leaf::Param {
           def: *def,
           index: *index,
@@ -327,10 +328,20 @@ fn bound_ordered_slice(
   }
 }
 
+/// How a field spells its null.
+#[derive(Clone, Copy)]
+enum Null {
+  /// `Option::None`.
+  Option,
+  /// `Presence::Null`.
+  Presence,
+}
+
 /// One chained builder call on an input object constructor.
 enum BuilderStep {
-  /// `.maybe_with_<field>(::core::option::Option::None)`.
-  MaybeWithNone {
+  /// `.maybe_with_<field>(<null>)`.
+  MaybeWithNull {
+    null: Null,
     method: Ident,
     is_const: bool,
     deprecated: bool,
@@ -369,6 +380,8 @@ enum Task {
     recipe: Rc<Lower>,
   },
   WrapSome,
+  /// `Presence::Value(<child>)`.
+  WrapValue,
   WrapBox {
     box_path: Path,
   },
@@ -434,6 +447,10 @@ fn lower_iterative(
         Lower::Option(_) => {
           results.push(ValueResult::new(option_none_expr(), true, 0));
         }
+        // Only a hook gives a parameter this type: a field the literal leaves out is absent.
+        Lower::Presence(_) => {
+          results.push(ValueResult::new(presence_expr(cx, "Absent"), true, 0));
+        }
         Lower::Box(inner) => {
           let at = cx.model().value(value_id).location();
           let Some(box_path) = cx.tables().tree().heap(Heap::Box) else {
@@ -455,6 +472,13 @@ fn lower_iterative(
         flushed_len = flushed_len.min(results.len());
         let child = bound_single(&mut hoist, &mut results, &mut flushed_len, raw);
         let expr = expr_call(parse_quote!(::core::option::Option::Some), vec![child.expr]);
+        results.push(ValueResult::new(expr, child.constant, child.depth + 1));
+      }
+      Task::WrapValue => {
+        let raw = results.pop().expect("WrapValue child");
+        flushed_len = flushed_len.min(results.len());
+        let child = bound_single(&mut hoist, &mut results, &mut flushed_len, raw);
+        let expr = expr_call(presence_path(cx, "Value"), vec![child.expr]);
         results.push(ValueResult::new(expr, child.constant, child.depth + 1));
       }
       Task::WrapBox { box_path } => {
@@ -649,7 +673,8 @@ fn lower_iterative(
         results.push(ValueResult::new(expr, is_const, max_arg_depth + 1));
       }
       Task::ApplyBuilder(step) => match step {
-        BuilderStep::MaybeWithNone {
+        BuilderStep::MaybeWithNull {
+          null,
           method,
           is_const: step_const,
           deprecated,
@@ -662,7 +687,11 @@ fn lower_iterative(
             recv.depth = 0;
             recv.chain_len = 0;
           }
-          let call = expr_method_call(recv.expr, method, vec![option_none_expr()]);
+          let null = match null {
+            Null::Option => option_none_expr(),
+            Null::Presence => presence_expr(cx, "Null"),
+          };
+          let call = expr_method_call(recv.expr, method, vec![null]);
           let expr = if deprecated {
             expr_allow_deprecated(call)
           } else {
@@ -749,6 +778,18 @@ fn dispatch_lower(
         return Ok(());
       }
       work.push(Task::WrapSome);
+      work.push(Task::Lower {
+        value_id,
+        recipe: Rc::clone(inner),
+      });
+      Ok(())
+    }
+    Lower::Presence(inner) => {
+      if is_null_value(value.kind()) {
+        results.push(ValueResult::new(presence_expr(cx, "Null"), true, 0));
+        return Ok(());
+      }
+      work.push(Task::WrapValue);
       work.push(Task::Lower {
         value_id,
         recipe: Rc::clone(inner),
@@ -1235,7 +1276,11 @@ fn dispatch_input_object(
       let name =
         methods::field_method_name(&stem, Family::MaybeWith, None).ok_or(Refused::Missing)?;
       builder_ops.push(BuilderOp {
-        step: BuilderStep::MaybeWithNone {
+        step: BuilderStep::MaybeWithNull {
+          null: match field_rt.shape() {
+            Shape::Presence { .. } => Null::Presence,
+            _ => Null::Option,
+          },
           method: Ident::new(&name, Span::call_site()),
           is_const: plan.is_const(Family::MaybeWith),
           deprecated,
@@ -1248,7 +1293,7 @@ fn dispatch_input_object(
       }
       let base_recipe = substitute_lower(field_rt.lower(), def_id, args);
       let unwrapped = match base_recipe.as_ref() {
-        Lower::Option(inner) => Rc::clone(inner),
+        Lower::Option(inner) | Lower::Presence(inner) => Rc::clone(inner),
         _ => Rc::clone(&base_recipe),
       };
       let name = methods::field_method_name(&stem, Family::With, None).ok_or(Refused::Missing)?;
@@ -1354,6 +1399,20 @@ fn routed_literal_text(model: &Model, kind: ValueKind<'_>) -> Option<String> {
 /// Direct AST constructors avoiding `parse_quote!` reparsing of arbitrarily large child expressions.
 fn option_none_expr() -> Expr {
   parse_quote!(::core::option::Option::None)
+}
+
+/// The path to `variant` of vitrina's `Presence`.
+fn presence_path(cx: &GenCx<'_, '_>, variant: &str) -> Path {
+  let mut path = cx.options().vitrina();
+  for name in ["Presence", variant] {
+    path = path_append_ident(path, Ident::new(name, Span::call_site()));
+  }
+  path
+}
+
+/// `variant` of vitrina's `Presence`, which holds no value.
+fn presence_expr(cx: &GenCx<'_, '_>, variant: &str) -> Expr {
+  expr_path(presence_path(cx, variant))
 }
 
 fn ident_expr(ident: Ident) -> Expr {
