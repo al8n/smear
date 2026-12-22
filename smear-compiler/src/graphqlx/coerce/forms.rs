@@ -92,8 +92,8 @@ pub(super) struct Paths {
   pub(super) uses: Vec<PathUse>,
   /// The walk of what the aliases they name make: each type is met once, whichever makes it.
   walk: Option<Derived<()>>,
-  /// The nodes kept as they were written because a type parameter was not known there, in trees
-  /// that lean on types' defaults, until the walk ends.
+  /// The nodes kept as they were written because a type parameter was not known there, and those a
+  /// limit kept from being made, in trees that lean on types' defaults, until the walk ends.
   pub(super) kept: Vec<u32>,
   /// Whether every check that may read a path was made: from then on a path is asked in silence,
   /// and nothing is listed, since nobody would judge it.

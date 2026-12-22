@@ -5639,6 +5639,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         };
         if let Err(budget) = paid {
           self.path(id, raw.kind);
+          self.leave_unread(node, tree);
           self.lone_limit(at, budget);
         } else {
           let from = self.items.len();
@@ -5771,6 +5772,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           && let Err(budget) = self.charge_rows(1)
         {
           let at = self.form_at(making, tree);
+          self.leave_unread(node, tree);
           self.variant_limit(at, budget);
           return;
         }
@@ -5784,6 +5786,15 @@ impl<'p> Coercion<'_, 'p, '_> {
         let value = self.push_formed(object, tree, false);
         self.object(value, object, def, first);
       }
+    }
+  }
+
+  /// Notes that a limit keeps what is under `node`, one of `tree`'s, from being made: a path there
+  /// may still be read as a type, by what asks which types have a default, and what it could make
+  /// counts as written, as under a node kept as it was written.
+  fn leave_unread(&mut self, node: u32, tree: RawTree) {
+    if tree.leans {
+      self.paths.kept.push(node);
     }
   }
 

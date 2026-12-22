@@ -2951,11 +2951,37 @@ fn a_directive_that_is_not_instantiated_keeps_its_default() {
   ] {
     let text = format!("directive @d<T>({argument}) on OBJECT\ntype Query @d {{ ok: Int }}\n");
     let analysis = analyze_text(&text);
-    let codes: Vec<&'static str> = codes(&analysis)
-      .into_iter()
-      .filter(|&code: &&'static str| code != "smear::graphqlx::parameter-typed-default")
-      .collect();
-    assert_eq!(codes, [GENERIC_ARITY], "{text}");
+    assert_eq!(codes(&analysis), [GENERIC_ARITY], "{text}");
+  }
+}
+
+#[test]
+fn a_limit_on_a_lone_value_decides_nothing_else() {
+  // `A` grows, so whether it has a default turns on whether `A<i32>` is written. Each program's
+  // literals take the whole of `Limits::max_values`, so the row under `xs`'s default is one too
+  // many.
+  for (value, literals) in [("A", 3), ("A {}", 3)] {
+    let text = format!(
+      "interface I {{ n: i32 }}\n\
+       type A<X = i32> implements I {{ n: i32 = 0  more: A<[X]> }}\n\
+       type Q {{ xs: [I] = {value} }}\ntype R {{ q: Q! }}\ntype S {{ r: R! = {{}} }}\n\
+       type Query {{ s: S }}\n"
+    );
+    let free = analyze_text(&text);
+    assert!(free.is_ok(), "{value}: {:?}", free.diagnostics());
+    let analysis = analyze_with_opts(
+      &text,
+      &Limits::new().with_max_values(literals),
+      &Options::new(),
+    );
+    assert_eq!(
+      places(&analysis),
+      [(
+        LIMIT,
+        after(schema_file(&analysis), &text, "xs: [I] = ", value)
+      )],
+      "{value}"
+    );
   }
 }
 
