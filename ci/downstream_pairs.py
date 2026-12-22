@@ -93,6 +93,8 @@ MEMBERS = ("smear-lexer", "smear-parser", "smear-compiler", "graphql-proto")
 UNMOUNTED = {
   "graphql-http-proto": "the GraphQL server machine; the facade mounts it as `smear::http` (design "
   "§17.6) in O2, once the owner decides to publish it, and O2 removes this entry in that commit",
+  "smear-reactor": "the async driver of that machine, which is not published either; the facade "
+  "does not depend on it, and its features choose a runtime, which no dependent of `smear` has",
 }
 
 # THE ONLY ESCAPE FROM BEING ASSERTED IS TO NAME A DIFFERENT TWIN, never to be left out.

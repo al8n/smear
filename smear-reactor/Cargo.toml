@@ -1,0 +1,39 @@
+[package]
+name = "smear-reactor"
+# Not published until the owner decides to publish it.
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+description = "The async driver for smear's GraphQL server machine, over tokio or smol."
+readme = "README.md"
+
+[dependencies]
+graphql-http-proto = { workspace = true, features = ["std"] }
+graphql-proto = { workspace = true, features = ["std"] }
+bytes_1 = { workspace = true, features = ["std"] }
+agnostic-lite = { version = "0.7.1", default-features = false, features = ["std", "time"] }
+agnostic-net = { version = "0.4.1", default-features = false, features = ["std"] }
+futures-channel = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
+serde = { workspace = true, optional = true }
+
+[features]
+default = ["tokio"]
+# The two runtimes are independent, and a build may have both. One with neither has the options and
+# nothing that runs.
+tokio = ["agnostic-lite/tokio", "agnostic-net/tokio"]
+smol = ["agnostic-lite/smol", "agnostic-net/smol"]
+serde = ["dep:serde", "serde/std", "graphql-http-proto/serde"]
+
+[dev-dependencies]
+# The schema of the application that the loop's tests serve.
+smear-compiler = { workspace = true, features = ["std", "graphql"] }
+smear-parser = { workspace = true, features = ["std", "graphql"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "test-util", "time"] }
+
+[lints]
+workspace = true
