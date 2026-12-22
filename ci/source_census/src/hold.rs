@@ -1,13 +1,13 @@
-//! Enforces `graphql-proto`'s `hold` soundness boundary (§8.4.2 rule 4 and §8.4.3's module rules).
+//! Enforces the source rules `graphql-proto`'s `hold` soundness argument rests on.
 //!
 //! # Why a census rather than a comment
 //!
 //! `Owned::load` rests on two premises that the borrow checker cannot prove on its own across a
-//! generic executor:
+//! generic executor, numbered as in `graphql-proto/src/hold.rs`:
 //!
-//! - **P2** — the loading holder is the storing holder — rests on field privacy in
-//!   `execute/split.rs` and `request/mod.rs`, plus three structural rules over `execute/`,
-//!   `collect/` and `request/`:
+//! - **P2** — the loading holder is the storing holder — which `load` asserts by brand and the
+//!   callers also keep by construction: field privacy in `execute/split.rs` and `request/mod.rs`,
+//!   plus three structural rules over `execute/`, `collect/` and `request/`:
 //!   - **(i) one of each in reach**: at most one parameter (receiver included) mentioning
 //!     `Executor`, `ExecState` or a lend, and at most one holder parameter; no helper returning a
 //!     `Stored` or `StoredPtr`; no `static`, `thread_local!` or non-allowlisted struct/enum field
@@ -15,10 +15,11 @@
 //!   - **(ii) seal confinement**: `Token` and `TOKEN` are named only in `hold.rs`, `execute/`,
 //!     `collect/` and `request/`, and no `pub` item anywhere in the crate returns a `Token`,
 //!     publishes a `Token` constant/static, or passes one to a caller's closure.
-//!   - **(iii) state-field takes**: `mem::take`, `mem::replace` or `mem::swap` on an `ExecState`
-//!     field is admitted only when the taken value is written back to the same field on every path
-//!     within the same function (covering `expand`'s two scratch takes).
-//! - **P4 and the text premise** rest on four rules over `hold.rs` and the crate:
+//!   - **(iii) state-field takes**: `mem::take` or `mem::replace` on an `ExecState` field is
+//!     admitted only as a `let` in the function's top-level block whose value is written back to
+//!     the same field on every path (`expand`'s two scratch takes); `mem::swap` never is.
+//! - **P4, and the source text being captured once**, rest on four rules over `hold.rs` and the
+//!   crate:
 //!   - `as_ref` on the source is called at exactly one site in `hold.rs`, inside `capture` (apart
 //!     from `NonNull::as_ref` on `stored.ptr` inside `load`);
 //!   - `hold.rs` never names `get_mut`, `make_mut`, `try_unwrap`, `into_inner` or
@@ -27,8 +28,8 @@
 //!     outside `hold/plants.rs`;
 //!   - `hold.rs` hands out no `&mut` from any function or method.
 //!
-//! `--selftest` runs every plant of §8.4.7 (f) against synthetic trees and requires each to fire on
-//! its named rule, alongside a positive control and the real-tree check.
+//! `--selftest` runs every case of `PLANT_CASES` against a synthetic tree: each plant must fire on
+//! its named rule, and the positive control must pass.
 
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -95,7 +96,7 @@ const ALLOWED_STORAGE_TYPES: &[(&str, &str)] = &[
   ("request/mod.rs", "SourceField"),
 ];
 
-/// One violation of §8.4.2 rule 4 or §8.4.3's module rules.
+/// One violation of a rule in this module's header.
 #[derive(Debug, Clone)]
 pub struct Finding {
   pub rule: &'static str,
@@ -820,7 +821,6 @@ fn check_function(
     scan_tokens_for_forbidden_token(ctx, sig, report);
   }
 
-  // Module rule 4: `hold.rs` hands out no `&mut`.
   if ctx.is_hold
     && let ReturnType::Type(_, ret_ty) = &sig.output
     && type_contains_mut_ref(ret_ty)
@@ -1482,7 +1482,7 @@ fn is_ptr_field_expr(expr: &Expr) -> bool {
   }
 }
 
-// ── Rule (iii): `mem::take` / `mem::replace` / `mem::swap` on `ExecState` fields ─────────────────
+// Rule (iii): `mem::take` / `mem::replace` / `mem::swap` on `ExecState` fields.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MemOp {
@@ -1951,8 +1951,6 @@ fn expr_always_diverges(expr: &Expr) -> bool {
     _ => false,
   }
 }
-
-// ── Selftest: every plant of §8.4.7 (f) plus positive control ────────────────────────────────────
 
 struct PlantCase {
   name: &'static str,

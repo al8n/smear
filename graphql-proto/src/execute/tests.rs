@@ -6140,7 +6140,6 @@ mod owned_support {
     ($label:expr, $sdl:expr, $query:expr, $drive:ident) => {{
       let schema = build_schema($sdl);
 
-      // S = &'static str
       let str_doc = parse_str_doc($query);
       let borrowed_str = $drive(Executor::new(&schema, &str_doc), $query, false);
       let owned_holder =
@@ -6157,7 +6156,6 @@ mod owned_support {
         $label
       );
 
-      // S = Bytes
       let raw = Bytes::from_static($query.as_bytes());
       let bytes_doc = parse_bytes_doc(&raw);
       let borrowed_bytes = $drive(Executor::new(&schema, &bytes_doc), $query, false);
@@ -6183,7 +6181,7 @@ mod owned_support {
   pub(super) use run_query_parity;
 }
 
-/// All twelve B1–B12 workload shapes from `smear/benches/solo/perf/execute.rs`, shrunk to small
+/// All twelve workload shapes from `smear/benches/solo/perf/execute.rs`, shrunk to small
 /// sizes (every list and fan-out at most four elements so Miri runs every case), produce
 /// byte-identical `write_response_with` output under `Borrowed` and `Owned` at both
 /// `S = &'static str` and `S = Bytes`.
@@ -6204,7 +6202,6 @@ fn owned_and_borrowed_write_the_same_bytes() {
 
   use crate::{Executor, Limits, Owned};
 
-  // B1: trivial leaf fields
   fn drive_leaves<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
     mut exec: Executor<'h, S, ParitySpace, H>,
     source: &str,
@@ -6230,7 +6227,7 @@ fn owned_and_borrowed_write_the_same_bytes() {
     drive_leaves
   );
 
-  // B2: deep chains (4 deep, 2 chains)
+  // Deep chains (4 deep, 2 chains)
   fn drive_deep<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
     mut exec: Executor<'h, S, ParitySpace, H>,
     source: &str,
@@ -6259,7 +6256,7 @@ fn owned_and_borrowed_write_the_same_bytes() {
     drive_deep
   );
 
-  // B3: fragment-heavy reuse (4 fragments spread into 2 objects)
+  // Fragment-heavy reuse (4 fragments spread into 2 objects)
   run_query_parity!(
     "B3 fragments",
     "type Query { item: Item } type Item { a: Int b: Int c: Int d: Int }",
@@ -6269,7 +6266,7 @@ fn owned_and_borrowed_write_the_same_bytes() {
     drive_leaves
   );
 
-  // B4: object lists (2 lists of 4 elements each)
+  // Object lists (2 lists of 4 elements each)
   const FOUR_ITEMS: &[ParityValue] = &[
     ParityValue::Obj("Item"),
     ParityValue::Obj("Item"),
@@ -6308,7 +6305,7 @@ fn owned_and_borrowed_write_the_same_bytes() {
     drive_lists
   );
 
-  // B5: subscription events (3 events through one executor, moving the owned executor mid-stream)
+  // Subscription events (3 events through one executor, moving the owned executor mid-stream)
   {
     const SUB_SDL: &str = "type Query { ok: Int } type Subscription { tick(ch: String = \"main\"): Event } \
        type Event { id: Int }";
@@ -6447,7 +6444,6 @@ fn owned_and_borrowed_write_the_same_bytes() {
     assert_eq!(o_bytes, b_str, "B5 events (Bytes vs &str) diverged");
   }
 
-  // B6: introspection query
   run_query_parity!(
     "B6 introspection",
     "type Query { hello(name: String = \"world\"): String @deprecated(reason: \"old\") }",
@@ -6456,7 +6452,7 @@ fn owned_and_borrowed_write_the_same_bytes() {
     drive_leaves
   );
 
-  // B7: arguments (literal, variable, nested input object, schema default)
+  // Arguments (literal, variable, nested input object, schema default)
   fn drive_args<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
     mut exec: Executor<'h, S, ParitySpace, H>,
     source: &str,
@@ -6484,7 +6480,7 @@ fn owned_and_borrowed_write_the_same_bytes() {
     drive_args
   );
 
-  // B8: duplicate response keys (merged selection sets)
+  // Duplicate response keys (merged selection sets)
   fn drive_merged<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
     mut exec: Executor<'h, S, ParitySpace, H>,
     source: &str,
@@ -6517,7 +6513,7 @@ fn owned_and_borrowed_write_the_same_bytes() {
     drive_merged
   );
 
-  // B9: fragment spreads on an abstract type (interface with 4 concrete object types)
+  // Fragment spreads on an abstract type (interface with 4 concrete object types)
   const FOUR_ABSTRACT: &[ParityValue] = &[
     ParityValue::Obj("A"),
     ParityValue::Obj("B"),
@@ -6557,7 +6553,7 @@ fn owned_and_borrowed_write_the_same_bytes() {
     drive_abstract
   );
 
-  // B10: async answers in reverse order
+  // Async answers in reverse order
   fn drive_reverse<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
     mut exec: Executor<'h, S, ParitySpace, H>,
     source: &str,
@@ -6584,7 +6580,7 @@ fn owned_and_borrowed_write_the_same_bytes() {
     drive_reverse
   );
 
-  // B11: null-propagating error + poll_abandoned
+  // Null-propagating error + poll_abandoned
   fn drive_null_error<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
     mut exec: Executor<'h, S, ParitySpace, H>,
     source: &str,
@@ -6631,7 +6627,7 @@ fn owned_and_borrowed_write_the_same_bytes() {
     drive_null_error
   );
 
-  // B12: resolver reading lends (with owned executor moved mid-execution)
+  // Resolver reading lends (with owned executor moved mid-execution)
   {
     const LEND_SDL: &str =
       "type Query { node(id: Int): Node } type Node { child(k: Int): Node leaf(k: Int): Int }";
@@ -6977,8 +6973,8 @@ fn owned_lends_read_the_same_values() {
   );
 }
 
-/// Plant (e), second half: an executor over a `!Sync` document is `!Send`, while an owned
-/// executor over a `Send + Sync` source and a `Send` value space is `Send`.
+/// An executor over a `!Sync` document is `!Send`, while an owned executor over a `Send + Sync`
+/// source and a `Send` value space is `Send`.
 #[cfg(target_has_atomic = "ptr")]
 #[test]
 fn an_executor_over_a_non_sync_document_is_not_send() {

@@ -929,8 +929,8 @@ if [ "$want_icount" -eq 1 ]; then
     echo "NOT MEASURED: nm is not installed" > "$PERF_WORK/icount.outcome"
     status=1
   else
-    # F2 structural check: confirm `perf_marker` survived into the head binary (proving it is not
-    # stripped), then refuse any out-of-line `<Borrowed<_> as Raw<_>>` hold-family symbol.
+    # Confirm `perf_marker` survived into the head binary (proving it is not stripped), then refuse
+    # any out-of-line `<Borrowed<_> as Raw<_>>` hold-family symbol.
     nm -C "$wall_head" > "$PERF_WORK/head.nm"
     if ! grep -F "perf_marker" "$PERF_WORK/head.nm" > /dev/null; then
       echo "::error::perf: the binary is stripped or the marker moved"
