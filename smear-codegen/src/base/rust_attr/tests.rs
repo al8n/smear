@@ -6,9 +6,9 @@ use tokora::diagnostic::Diagnose;
 
 use super::*;
 use crate::{
-  BaseForm, CodegenOptions, DiagnosticKind, GenCx, Generator, Items,
+  BaseForm, BaseNames, CodegenOptions, DiagnosticKind, GenCx, Generator, Items,
   driver::Tables,
-  test_support::{analyze_with_base, begin, generate_with},
+  test_support::{analyze_with_base, begin, generate, generate_with},
 };
 
 /// The schema every test starts with: the base's two directives in scope.
@@ -465,15 +465,58 @@ fn part_2_arguments_are_judged_and_not_read() {
 }
 
 #[test]
-fn default_applications_are_unsupported_until_part_2() {
+fn default_states_a_fields_default() {
   let run = Run::new("type Query { a: Int @default(value: 1) b: Int }\n");
-  assert_eq!(run.reported.len(), 1, "{:#?}", run.reported);
-  let diagnostic = run.reported.iter().next().unwrap();
+  assert!(run.reported.is_empty(), "{:#?}", run.reported);
+  let field = run.model().member(run.member("Query", "a"));
+  let default = field.default().expect("a default");
+  assert!(run.model().value(default).kind().is_int());
+
+  // Either form and any name of the directive, and the field starts at it.
+  let named = BaseNames::new().with_default_directive("dflt");
+  for (options, name) in [
+    (CodegenOptions::new(), "^::codegen::default"),
+    (
+      CodegenOptions::new().with_base_form(BaseForm::File),
+      "default",
+    ),
+    (
+      CodegenOptions::new().with_base_names(named),
+      "^::codegen::dflt",
+    ),
+  ] {
+    let text = format!("type Query {{ a: Int! @{name}(value: 7) }}\n");
+    let analysis = analyze_with_base(&[("schema.graphqlx", &text)], &options);
+    let output = generate(&analysis, &options);
+    assert!(
+      output.diagnostics().is_empty(),
+      "{text}: {:#?}",
+      output.diagnostics()
+    );
+    let file = output.file().expect("a file");
+    assert!(file.contains("pub const fn new() -> Self"), "{file}");
+    assert!(file.contains("7i32"), "{file}");
+    assert!(!file.contains("DefaultLiteral"), "{file}");
+  }
+}
+
+#[test]
+fn default_is_unsupported_where_the_analysis_reads_none() {
+  let options = CodegenOptions::new().with_default_directive_read(false);
+  let text = "type Query { a: Int @^::codegen::default(value: 1) }\n";
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], &options);
+  let (_, reported) = begin(&analysis, &options);
+  let [diagnostic] = reported.iter().collect::<Vec<_>>()[..] else {
+    panic!("not one report: {reported:#?}");
+  };
   assert_eq!(diagnostic.code(), DiagnosticKind::Unsupported.code());
   let span = diagnostic.primary().span().expect("the application");
-  assert_eq!(&run.text[span.start()..span.end()], "@default(value: 1)");
+  assert_eq!(
+    &text[span.start()..span.end()],
+    "@^::codegen::default(value: 1)"
+  );
   let help = diagnostic.help().expect("a help");
-  assert!(help.contains("Z4"), "{help}");
+  assert!(help.contains("with_default_directive"), "{help}");
 }
 
 #[test]
@@ -579,7 +622,7 @@ fn an_argument_given_twice_is_refused() {
 
 #[test]
 fn default_is_judged_wherever_an_application_stands() {
-  // Every `@default` is refused in this release, on an argument and on the schema too.
+  // It states the default of an output field alone, and of no argument and no schema.
   let run = Run::any(
     "schema @default(value: 1) { query: Query }\n\
      type Query { f(a: Int @default(value: 1)): Int }\n",

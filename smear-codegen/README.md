@@ -40,6 +40,15 @@ is `enum SearchResult { User(User), Repo(Repo) }`. The variant of `Page<User>` i
 A constant is a function, and a `const` item too where its value can be one: `const LIMIT: Int = 10` is
 `LIMIT` and `limit()`.
 
+## Defaults of a field in GraphQL's syntax
+
+GraphQL has no `limit: Int! = 10` on a field of an object. A schema written in it says the same with the
+base's directive, `limit: Int! @default(value: 10)`, which the analysis reads as it reads `= 10`: any
+value that may stand there may stand in the directive. `BaseNames::with_default_directive` renames it,
+and `CodegenOptions::with_default_directive_read(false)` turns it off, which makes each `@default`
+an error. A build that does not go through `build::Schema` names the directive to the analysis itself,
+with `Package::with_default_directive`.
+
 ## Several trees and crates
 
 A run takes a plan, which skips definitions, leaves fields out, and holds a definition as another

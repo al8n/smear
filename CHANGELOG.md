@@ -29,7 +29,8 @@ All notable changes to Smear are documented in this file.
   default is lowered where a literal leaves a field out, and under `default_impls` each struct, enum
   and value enum that has one in the schema implements `Default` with it. A union's value is
   its member's variant, and a member that is a list is named after its element, `IntList`. A type
-  alias is `smear::codegen::unsupported`, where the schema writes it.
+  alias is `smear::codegen::unsupported`, where the schema writes it. `@default(value: …)` on a field
+  is the field's default, as `= …` is, unless `CodegenOptions::with_default_directive_read(false)`.
 - `smear-codegen`: a `Downstream` registers definitions, scalars bound to Rust types and routes from
   Rust, as GraphQLx source that `build::Schema::with_downstreams` adds to a build.
   `smear::schema::schema-extension-without-schema` can be waived.
@@ -48,6 +49,19 @@ All notable changes to Smear are documented in this file.
   manifest `smear-codegen.toml` names, and `check` fails when a file is not what would be written.
   `smear-codegen` gains `build::prepare`, which generates and writes nothing, and makes
   `build::write_file` and `build::table_beside` public.
+- `smear-compiler`: a directive that states a field's default, for a schema in GraphQL's syntax.
+  - **`Package::with_default_directive("default")`** says that `@default(value: …)`, which the
+    package's root module defines, states the default of the output field it stands on:
+    `Member::default()` answers it as if the field had written `= …`, coerced by the same rules
+    against the field's type. No name means anything by itself, and `Def::states_default()` tells
+    which directives are read so.
+  - **The argument quotes the value:** in the model it is a `ValueKind::Literal`, the text as
+    written, so that `null`, a constant, a `const { … }` block and a typed value may stand there
+    whatever its type is.
+  - **Diagnostics:** `DiagnosticKind::DuplicateDefault` (`smear::graphqlx::duplicate-default`), for a
+    field that writes both.
+- `smear-compiler`: `union_member_key` names the field that stands for a union's member in the
+  `@oneOf` input object the union is in GraphQL: `byName`, `intList`, `pageUser`.
 - `smear-compiler`: a GraphQLx union's own default, and with it every form of the language.
   - **`union Id = u64 | string = 0u64`** is a value of the union: `Def::default()` answers it, and
     the walk reaches it at `Site::TypeDefault`. `= A`, a member's name, is that member's own default,

@@ -132,6 +132,14 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
   pub fn new(generator: &'t G, root: &Package<&'t str>, dependencies: &[Package<&'t str>]) -> Self {
     let options = generator.options().as_ref();
     let names = options.base_names();
+    // The package that defines `@default` says that it states a field's default.
+    let stating = |package: Package<&'t str>| {
+      if options.reads_default_directive() {
+        package.with_default_directive(names.default_directive())
+      } else {
+        package
+      }
+    };
     match options.base_form() {
       BaseForm::Package => {
         // `Alloc`: the base's directives take `^::alloc::string`, which a tier rule that judges
@@ -143,7 +151,7 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
           .iter()
           .map(|package| declaring(package, names.package()))
           .collect();
-        all.push(base);
+        all.push(stating(base));
         Self {
           generator,
           root: declaring(root, names.package()),
@@ -154,7 +162,7 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
       }
       BaseForm::File => Self {
         generator,
-        root: adding(root, [SourceFile::new(names.file(), names.text())]),
+        root: stating(adding(root, [SourceFile::new(names.file(), names.text())])),
         dependencies: dependencies.to_vec(),
         given: dependencies.len(),
         plugins: Vec::new(),

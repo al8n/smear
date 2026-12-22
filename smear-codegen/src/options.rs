@@ -52,6 +52,7 @@ pub struct CodegenOptions {
   schema_defaults: bool,
   display: bool,
   serde: Option<SerdeOptions>,
+  default_directive_read: bool,
 }
 
 impl CodegenOptions {
@@ -76,6 +77,7 @@ impl CodegenOptions {
       schema_defaults: false,
       display: false,
       serde: None,
+      default_directive_read: true,
     }
   }
 
@@ -97,6 +99,23 @@ impl CodegenOptions {
   #[inline]
   pub const fn base_names(&self) -> &BaseNames {
     &self.base_names
+  }
+
+  /// Whether [`build::Schema`](crate::build::Schema) names the base's `@default` to the analysis, so
+  /// that `@default(value: …)` on a field of an object or an interface is the field's default, as
+  /// `= …` is. On unless it is turned off, and then each `@default` is
+  /// `smear::codegen::unsupported`. So is one in the File form whose file
+  /// [`BaseNames::with_file`] puts in a module: the analysis reads a directive of a root module.
+  #[inline]
+  pub const fn reads_default_directive(&self) -> bool {
+    self.default_directive_read
+  }
+
+  /// The same options, with the base's `@default` read as a field's default or not.
+  #[must_use]
+  pub fn with_default_directive_read(mut self, read: bool) -> Self {
+    self.default_directive_read = read;
+    self
   }
 
   /// The same options, with the base's definitions under `names`.
@@ -373,7 +392,8 @@ pub(crate) enum DeriveKind {
 ///
 /// A union of objects and an interface's value enum are told by `__typename`, so each holds objects of
 /// different schema names. A union with an input object among its members is written as the OneOf
-/// input object it stands for: one key, the member's name in lowerCamelCase, and its value. Any other
+/// input object it stands for: one key, which
+/// [`union_member_key`](smear_compiler::graphqlx::union_member_key) answers, and its value. Any other
 /// union is refused. A union is checked on its members as the schema
 /// writes them: a `union_member` hook that changes a variant's payload is not checked again, and the
 /// tag, and the map it stands in, are then the hook's to keep right.
