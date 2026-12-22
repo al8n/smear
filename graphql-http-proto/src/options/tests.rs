@@ -120,6 +120,43 @@ fn the_input_buffer_holds_at_least_the_largest_request_head() {
 }
 
 #[test]
+fn the_body_limits_resolve_against_each_other() {
+  const GIB: u64 = 1_073_741_824;
+  let read = |opts: &Options| {
+    (
+      opts.plain_body_max(),
+      opts.upload_total_max(),
+      opts.bytes_per_upload(),
+    )
+  };
+
+  // The ceiling caps the route limits, and an unset file limit follows the total.
+  let low = Options::new().with_max_body_bytes(1_000);
+  assert_eq!(read(&low), (1_000, 1_000, 1_000));
+
+  // Raising a route limit alone stops at the ceiling, which nothing raises implicitly.
+  let total = Options::new().with_upload_total_max(4 * GIB);
+  assert_eq!(read(&total), (1_048_576, GIB, GIB));
+  assert_eq!(total.max_body_bytes(), GIB);
+  let plain = Options::new().with_plain_body_max(4 * GIB);
+  assert_eq!(read(&plain), (GIB, GIB, GIB));
+
+  // Raising both moves the file limit too, in either order.
+  let both = Options::new()
+    .with_upload_total_max(4 * GIB)
+    .with_max_body_bytes(8 * GIB);
+  assert_eq!(read(&both), (1_048_576, 4 * GIB, 4 * GIB));
+  let reversed = Options::new()
+    .with_max_body_bytes(8 * GIB)
+    .with_upload_total_max(4 * GIB);
+  assert_eq!(reversed, both);
+
+  // A file limit that is set stays as set.
+  let per_file = both.with_bytes_per_upload(5);
+  assert_eq!(read(&per_file), (1_048_576, 4 * GIB, 5));
+}
+
+#[test]
 fn ws_origins_resolve_at_use_whatever_the_order() {
   let http_origin = Origin::new("https://http.example").unwrap();
   let ws_origin = Origin::new("https://ws.example").unwrap();

@@ -29,7 +29,6 @@ const DEFAULT_PART_HEAD_MAX: NonZeroU32 = nz(8_192);
 const DEFAULT_OPERATIONS_MAX: NonZeroU32 = nz(1_048_576);
 const DEFAULT_MAP_MAX: NonZeroU32 = nz(65_536);
 const DEFAULT_MAX_UPLOADS: u16 = 64;
-const DEFAULT_BYTES_PER_UPLOAD: u64 = 1_073_741_824;
 const DEFAULT_UPLOAD_CREDIT_MAX: NonZeroU32 = nz(262_144);
 const DEFAULT_SPOOL_INFLIGHT_MAX: NonZeroU32 = nz(1_048_576);
 const DEFAULT_UPLOAD_WAIT_SPOOL: Duration = Duration::from_secs(1);
@@ -220,8 +219,8 @@ pub struct Options {
   map_max: NonZeroU32,
   #[cfg_attr(feature = "serde", serde(default = "default_max_uploads"))]
   max_uploads: u16,
-  #[cfg_attr(feature = "serde", serde(default = "default_bytes_per_upload"))]
-  bytes_per_upload: u64,
+  #[cfg_attr(feature = "serde", serde(default))]
+  bytes_per_upload: Option<u64>,
   #[cfg_attr(feature = "serde", serde(default = "default_upload_credit_max"))]
   upload_credit_max: NonZeroU32,
   #[cfg_attr(feature = "serde", serde(default = "default_spool_inflight_max"))]
@@ -350,11 +349,6 @@ const fn default_max_uploads() -> u16 {
 }
 
 #[cfg(feature = "serde")]
-const fn default_bytes_per_upload() -> u64 {
-  DEFAULT_BYTES_PER_UPLOAD
-}
-
-#[cfg(feature = "serde")]
 const fn default_upload_credit_max() -> NonZeroU32 {
   DEFAULT_UPLOAD_CREDIT_MAX
 }
@@ -477,7 +471,7 @@ impl Options {
       operations_max: DEFAULT_OPERATIONS_MAX,
       map_max: DEFAULT_MAP_MAX,
       max_uploads: DEFAULT_MAX_UPLOADS,
-      bytes_per_upload: DEFAULT_BYTES_PER_UPLOAD,
+      bytes_per_upload: None,
       upload_credit_max: DEFAULT_UPLOAD_CREDIT_MAX,
       spool_inflight_max: DEFAULT_SPOOL_INFLIGHT_MAX,
       upload_wait_spool: DEFAULT_UPLOAD_WAIT_SPOOL,
@@ -545,6 +539,9 @@ impl Options {
   }
 
   /// Sets the maximum plain JSON request body size in bytes (default 1 MiB).
+  ///
+  /// Read as at most [`with_max_body_bytes`](Self::with_max_body_bytes), whatever the order of the
+  /// calls.
   #[must_use]
   pub const fn with_plain_body_max(mut self, bytes: u64) -> Self {
     self.plain_body_max = bytes;
@@ -552,13 +549,19 @@ impl Options {
   }
 
   /// Sets the maximum multipart upload request body size in bytes (default 1 GiB).
+  ///
+  /// Read as at most [`with_max_body_bytes`](Self::with_max_body_bytes), whatever the order of the
+  /// calls: raise both to accept a larger upload.
   #[must_use]
   pub const fn with_upload_total_max(mut self, bytes: u64) -> Self {
     self.upload_total_max = bytes;
     self
   }
 
-  /// Sets the connection body ceiling passed to `h1-proto` (default 1 GiB).
+  /// Sets the ceiling on every request body of the connection, in bytes (default 1 GiB).
+  ///
+  /// It caps both [`with_plain_body_max`](Self::with_plain_body_max) and
+  /// [`with_upload_total_max`](Self::with_upload_total_max), and raises neither.
   #[must_use]
   pub const fn with_max_body_bytes(mut self, bytes: u64) -> Self {
     self.max_body_bytes = bytes;
@@ -628,10 +631,13 @@ impl Options {
     self
   }
 
-  /// Sets the maximum number of bytes per uploaded file (default 1 GiB).
+  /// Sets the maximum number of bytes per uploaded file.
+  ///
+  /// When unset, a file may be as large as the effective
+  /// [`with_upload_total_max`](Self::with_upload_total_max), whatever the order of the calls.
   #[must_use]
   pub const fn with_bytes_per_upload(mut self, bytes: u64) -> Self {
-    self.bytes_per_upload = bytes;
+    self.bytes_per_upload = Some(bytes);
     self
   }
 
@@ -851,14 +857,27 @@ impl Options {
     }
   }
 
+  /// Effective plain body limit, at most `max_body_bytes`.
   #[allow(dead_code, reason = "read by HTTP body limits, which PR 8b adds")]
   pub(crate) const fn plain_body_max(&self) -> u64 {
-    self.plain_body_max
+    self.capped_by_max_body(self.plain_body_max)
   }
 
+  /// Effective multipart body limit, at most `max_body_bytes`.
   #[allow(dead_code, reason = "read by multipart limits, which PR 11 adds")]
   pub(crate) const fn upload_total_max(&self) -> u64 {
-    self.upload_total_max
+    self.capped_by_max_body(self.upload_total_max)
+  }
+
+  /// `limit`, or the connection's body ceiling when that is lower. `h1-proto` enforces the ceiling
+  /// without reporting it, so a limit read above it would be one no request can reach.
+  #[allow(dead_code, reason = "read by the body limits above")]
+  const fn capped_by_max_body(&self, limit: u64) -> u64 {
+    if limit < self.max_body_bytes {
+      limit
+    } else {
+      self.max_body_bytes
+    }
   }
 
   #[allow(dead_code, reason = "read by fulmar/build.rs, which H2a adds")]
@@ -911,9 +930,13 @@ impl Options {
     self.max_uploads
   }
 
+  /// Effective limit per uploaded file: the effective `upload_total_max` when unset.
   #[allow(dead_code, reason = "read by multipart delivery, which PR 11 adds")]
   pub(crate) const fn bytes_per_upload(&self) -> u64 {
-    self.bytes_per_upload
+    match self.bytes_per_upload {
+      Some(bytes) => bytes,
+      None => self.upload_total_max(),
+    }
   }
 
   #[allow(dead_code, reason = "read by multipart flow control, which PR 11 adds")]
