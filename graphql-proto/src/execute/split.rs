@@ -85,11 +85,11 @@ use super::{Entry, Meta, Phase};
 /// Two tests, and neither is sufficient alone — a table can be complete and wrong, and a release
 /// can be real and unlisted.
 /// `execute::tests::every_public_entry_point_declares_its_discharge_and_its_phases` derives the set
-/// of public `&mut self` methods from `execute/mod.rs`'s own source and fails on one the table
-/// does not name, one whose body does not *open* with the discharge it claims, one whose declared
-/// flag tests are not the flag tests the body performs, an excluded phase with neither a guard nor
-/// a structural reason, or a row whose stream-state column disagrees with whether the body reads
-/// `Phase` at all.
+/// of `&mut self` methods from `execute/mod.rs`'s own source, the crate-visible ones as well as the
+/// public ones this table lists, and fails on one the test's copy of the table does not name, one
+/// whose body does not *open* with the discharge it claims, one whose declared flag tests are not
+/// the flag tests the body performs, an excluded phase with neither a guard nor a structural
+/// reason, or a row whose stream-state column disagrees with whether the body reads `Phase` at all.
 /// `execute::tests::every_public_entry_point_settles_the_previous_call` drives each of them with
 /// both lends open and fails on one that does not close them.
 ///
