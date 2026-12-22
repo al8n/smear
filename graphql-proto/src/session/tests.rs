@@ -1390,6 +1390,7 @@ fn subscription_source_end_and_failures() {
       let Output::Failed(failed) = out else {
         panic!("expected Failed, got {out:?}");
       };
+      assert!(!failed.source_opened(), "the source never opened");
       err_json = Some(encode_failed(&failed));
       Flow::Continue
     });
@@ -1453,6 +1454,7 @@ fn subscription_source_end_and_failures() {
       let Output::Failed(failed) = out else {
         panic!("expected Failed, got {out:?}");
       };
+      assert!(!failed.source_opened(), "the source never opened");
       err_json = Some(encode_failed(&failed));
       Flow::Continue
     });
@@ -1600,7 +1602,10 @@ fn subscription_source_end_and_failures() {
     let offered = session.poll_output(&mut |_, out| {
       match out {
         Output::Next(next) => events.push(encode_next(&next)),
-        Output::Failed(failed) => events.push(encode_failed(&failed)),
+        Output::Failed(failed) => {
+          assert!(failed.source_opened(), "the source opened synchronously");
+          events.push(encode_failed(&failed));
+        }
         Output::Complete => panic!("expected Failed, not Complete"),
       }
       Flow::Continue
@@ -1615,6 +1620,68 @@ fn subscription_source_end_and_failures() {
     );
     assert_eq!(drain_actions(&mut session), [SessionAction::Ended(op)]);
   }
+}
+
+/// A source that opens synchronously and ends before the first demand is polled leaves no
+/// `SourceDemand` behind, so only `Failed::source_opened` can say that it had opened.
+#[test]
+fn a_source_that_fails_before_its_first_demand_is_polled_had_opened() {
+  let schema = build_schema("type Query { ok: String } type Subscription { ticks: Int }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(1));
+  let op = session.reserve(None).expect("room");
+  session
+    .open(
+      op,
+      OpRequest::new(
+        build_holder(&schema, "subscription { ticks }"),
+        None,
+        &vars.root(),
+        TestSpace::default(),
+        Val::Obj(Vec::new()),
+        (),
+        OperationKinds::SUBSCRIPTION,
+        None,
+        Limits::default(),
+      ),
+    )
+    .expect("opens");
+
+  struct OpensAtOnce;
+  impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for OpensAtOnce {
+    fn field(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<Val> {
+      panic!("no event was supplied")
+    }
+
+    fn source(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<()> {
+      Resolution::Value(())
+    }
+  }
+
+  assert_eq!(session.poll_resolve(&mut OpensAtOnce, 4), 1);
+  session.handle_source_ended(op, SourceEnd::Error(FieldError::new("lost")));
+  assert_eq!(drain_actions(&mut session), []);
+
+  let mut opened = None;
+  assert_eq!(
+    session.poll_output(&mut |_, out| {
+      let Output::Failed(failed) = out else {
+        panic!("expected Failed, got {out:?}");
+      };
+      opened = Some(failed.source_opened());
+      Flow::Continue
+    }),
+    1
+  );
+  assert_eq!(opened, Some(true));
 }
 
 /// Answers `big` with four objects at once, and keeps the token of every other field.
@@ -2796,6 +2863,7 @@ fn subscription_source_creation_failures_surface_as_failed_output() {
         let Output::Failed(failed) = out else {
           panic!("expected Output::Failed, got {out:?}");
         };
+        assert!(!failed.source_opened(), "no source was created");
         saw_error = failed.errors().error();
         write_request_error_result_with(&mut failed_json, failed.errors(), "", write_val)
           .expect("encodes request error result");
@@ -2878,6 +2946,7 @@ fn subscription_source_creation_failures_surface_as_failed_output() {
         let Output::Failed(failed) = out else {
           panic!("expected Output::Failed, got {out:?}");
         };
+        assert!(!failed.source_opened(), "no source was created");
         saw_error = failed.errors().error();
         Flow::Continue
       }),

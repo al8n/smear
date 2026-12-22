@@ -122,7 +122,10 @@ enum OpState<V> {
   },
   /// A subscription whose source failed to create, failed to open, or ended with an error,
   /// waiting for [`Session::poll_output`] to offer [`Output::Failed`].
-  PendingFailed(Box<RequestErrorResult<V>>),
+  PendingFailed {
+    errors: Box<RequestErrorResult<V>>,
+    source_opened: bool,
+  },
 }
 
 /// One open operation stored beside its slot in [`Session`].
@@ -308,7 +311,7 @@ where
         OpState::Executing | OpState::Streaming { .. } => {
           active.executor.has_ready_resolve(active.queued_abandoned)
         }
-        OpState::AwaitingSourceOpen | OpState::Completing | OpState::PendingFailed(_) => false,
+        OpState::AwaitingSourceOpen | OpState::Completing | OpState::PendingFailed { .. } => false,
       },
       SlotState::Empty | SlotState::Reserved(_) => false,
     })
@@ -319,7 +322,7 @@ where
   pub fn has_ready_output(&self) -> bool {
     self.ops.iter().any(|entry| match entry {
       SlotState::Open(active) => match active.state {
-        OpState::Completing | OpState::PendingFailed(_) => true,
+        OpState::Completing | OpState::PendingFailed { .. } => true,
         OpState::Executing | OpState::Streaming { .. } => active.executor.has_ready_response(),
         OpState::AwaitingSourceOffer | OpState::AwaitingSourceOpen => false,
       },
@@ -470,7 +473,10 @@ where
           "source-creation StartError can only arise for subscriptions"
         );
         space.clear_variables();
-        OpState::PendingFailed(Box::new(RequestErrorResult::new(&parts.limits, err)))
+        OpState::PendingFailed {
+          errors: Box::new(RequestErrorResult::new(&parts.limits, err)),
+          source_opened: false,
+        }
       }
       Err(err) => {
         self.release_reserved(op);
@@ -660,7 +666,10 @@ where
         let error_result = request_error_from_message(active.executor.limits(), &msg, ext);
         let _ = active.executor.unsubscribe();
         active.space.clear_variables();
-        active.state = OpState::PendingFailed(Box::new(error_result));
+        active.state = OpState::PendingFailed {
+          errors: Box::new(error_result),
+          source_opened: false,
+        };
       }
     }
   }
@@ -755,7 +764,10 @@ where
           *pending_end = Some(PendingSourceEnd::Failed(Box::new(error_result)));
         } else {
           active.space.clear_variables();
-          active.state = OpState::PendingFailed(Box::new(error_result));
+          active.state = OpState::PendingFailed {
+            errors: Box::new(error_result),
+            source_opened: true,
+          };
         }
       }
     }
@@ -880,7 +892,10 @@ where
               let result = request_error_from_message(active.executor.limits(), &msg, None);
               let _ = active.executor.unsubscribe();
               active.space.clear_variables();
-              active.state = OpState::PendingFailed(Box::new(result));
+              active.state = OpState::PendingFailed {
+                errors: Box::new(result),
+                source_opened: false,
+              };
             }
             Resolution::Pending => {
               active.executor.retire_source_offer();
@@ -935,7 +950,7 @@ where
             Resolution::Pending => {}
           }
         }
-        OpState::AwaitingSourceOpen | OpState::Completing | OpState::PendingFailed(_) => break,
+        OpState::AwaitingSourceOpen | OpState::Completing | OpState::PendingFailed { .. } => break,
       }
     }
     self.settle_ready(op);
@@ -981,8 +996,14 @@ where
           let flow = visit(op, Output::Complete);
           Step::Finish(flow)
         }
-        OpState::PendingFailed(err) => {
-          let flow = visit(op, Output::Failed(Failed::new(err, active.space.app())));
+        OpState::PendingFailed {
+          errors,
+          source_opened,
+        } => {
+          let flow = visit(
+            op,
+            Output::Failed(Failed::new(errors, *source_opened, active.space.app())),
+          );
           Step::Finish(flow)
         }
         OpState::AwaitingSourceOffer | OpState::AwaitingSourceOpen => return None,
@@ -1004,7 +1025,11 @@ where
         if let SlotState::Open(active) = &mut self.ops[idx] {
           active.executor.retire_delivered_response();
           active.space.clear_variables();
-          active.state = OpState::PendingFailed(err);
+          // Only a stream that had opened can owe a failure behind an event's result.
+          active.state = OpState::PendingFailed {
+            errors: err,
+            source_opened: true,
+          };
         }
         Some(flow)
       }
