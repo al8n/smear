@@ -58,6 +58,10 @@ pub enum DropReason {
 #[non_exhaustive]
 pub enum Event {
   /// An HTTP exchange finished with HTTP status code `status`.
+  ///
+  /// For an event stream that is when it ends, by its last event or early. An exchange that is cut
+  /// after its response has begun has none: a timer ran out, or the client broke the protocol in
+  /// the content of its request.
   ExchangeDone {
     /// The completed HTTP exchange.
     exchange: ExchangeId,
