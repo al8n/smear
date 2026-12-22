@@ -1,5 +1,6 @@
 //! Types of the right kind: a member's type is of the kind its position takes, and so is what an
-//! instantiation gives a type parameter where the parameter stands.
+//! instantiation gives a type parameter where the parameter stands. A constant's type is judged as
+//! one more position, an input type.
 //!
 //! GraphQL refuses a field whose type is an input object, and an argument, a directive's argument
 //! or an input field whose type is an object, an interface or a union: a field's type is an output
@@ -168,7 +169,12 @@ impl Visitor for MemberTypeKind {
     if own_contribution(cx, def).is_none_or(|(part, _): (Contribution<'_>, _)| part.has_errors()) {
       return;
     }
-    self.check_constant_type(cx, def, constant.ty());
+    self.check_position(cx, constant.ty(), Position::Constant, || {
+      format!(
+        "the constant `{}`",
+        Excerpt(model.def(def).name().as_bytes())
+      )
+    });
   }
 
   fn enter_member(&mut self, cx: &mut Cx<'_>, member: MemberId) {
@@ -189,74 +195,7 @@ impl Visitor for MemberTypeKind {
     let Some(position) = Position::of(written) else {
       return;
     };
-    // The base: under the member's own lists, one step for each `[` its type writes.
-    let mut base = model.type_expr(ty);
-    while let TypeExprKind::List(element) = base.kind() {
-      base = model.type_expr(element);
-    }
-    let named_def = match base.kind() {
-      TypeExprKind::Named(NamedTypeExpr { def, .. }) => def,
-      TypeExprKind::Alias(_) => {
-        let Some(def) = self.peel_named(model, base.ty()) else {
-          return;
-        };
-        def
-      }
-      TypeExprKind::Param(_) | TypeExprKind::Unresolved | TypeExprKind::List(_) => return,
-    };
-    let definition = model.def(named_def);
-    if definition.collection().is_some() {
-      // A collection is a scalar, which the base check never refuses: its arguments are judged.
-      let Some(misfit) = self
-        .fits
-        .misfit(model, base.ty(), position.class(), Some(base.id()))
-      else {
-        return;
-      };
-      let leaf = model.def(misfit.leaf);
-      let at = misfit.at.unwrap_or(base.id());
-      let mut report = Diagnostic::builder(position.code(), model.type_expr(at).location())
-        .message(format!(
-          "{} is typed by the collection `{}`, whose argument is {} `{}`, and {}",
-          what(model, written, position),
-          Excerpt(definition.name().as_bytes()),
-          named(leaf.kind()),
-          Excerpt(leaf.name().as_bytes()),
-          position.takes()
-        ))
-        .primary_label(position.label());
-      if let Some(default) = misfit
-        .filled
-        .and_then(|param: TypeParamRef| default_of(model, param.def(), param.index()))
-      {
-        report = report.label(default, "filled from this default");
-      }
-      cx.report(report.help(position.help()).build());
-      return;
-    }
-    let refused = match position.class() {
-      Class::Output => definition.kind() == DefKind::InputObject,
-      Class::Input => matches!(
-        definition.kind(),
-        DefKind::Object | DefKind::Interface | DefKind::Union
-      ),
-    };
-    if !refused {
-      return;
-    }
-    cx.report(
-      Diagnostic::builder(position.code(), base.location())
-        .message(format!(
-          "{} is typed by {} `{}`, and {}",
-          what(model, written, position),
-          named(definition.kind()),
-          Excerpt(definition.name().as_bytes()),
-          position.takes()
-        ))
-        .primary_label(position.label())
-        .help(position.help())
-        .build(),
-    );
+    self.check_position(cx, ty, position, || what(model, written, position));
   }
 
   fn type_expr(&mut self, cx: &mut Cx<'_>, ty: TypeExprId) {
@@ -370,11 +309,18 @@ impl MemberTypeKind {
     answer
   }
 
-  /// Judges a constant's type against [`Class::Input`], reporting
-  /// [`DiagnosticKind::ConstantTypeNotInputType`] when its base or a collection argument is not an
-  /// input type.
-  fn check_constant_type(&mut self, cx: &mut Cx<'_>, def: DefId, ty: TypeExprId) {
+  /// Judges `ty`, a type written in `position`: reports it when its base, under its lists, is of a
+  /// kind the position does not take, or is a collection that holds one. `subject` is how the
+  /// message names what is typed, made for a report alone, since nearly every type fits.
+  fn check_position(
+    &mut self,
+    cx: &mut Cx<'_>,
+    ty: TypeExprId,
+    position: Position,
+    subject: impl FnOnce() -> String,
+  ) {
     let model = cx.model();
+    // The base: under its own lists, one step for each `[` it writes.
     let mut base = model.type_expr(ty);
     while let TypeExprKind::List(element) = base.kind() {
       base = model.type_expr(element);
@@ -390,54 +336,56 @@ impl MemberTypeKind {
       TypeExprKind::Param(_) | TypeExprKind::Unresolved | TypeExprKind::List(_) => return,
     };
     let definition = model.def(named_def);
-    let constant_name = Excerpt(model.def(def).name().as_bytes());
-    let kind = DiagnosticKind::ConstantTypeNotInputType;
-    let help = "a constant's type must be a scalar, enum or input object.";
     if definition.collection().is_some() {
+      // A collection is a scalar, which the base check never refuses: its arguments are judged.
       let Some(misfit) = self
         .fits
-        .misfit(model, base.ty(), Class::Input, Some(base.id()))
+        .misfit(model, base.ty(), position.class(), Some(base.id()))
       else {
         return;
       };
       let leaf = model.def(misfit.leaf);
       let at = misfit.at.unwrap_or(base.id());
-      let mut report = Diagnostic::builder(kind.code(), model.type_expr(at).location())
-        .severity(kind.severity())
+      let mut report = Diagnostic::builder(position.code(), model.type_expr(at).location())
         .message(format!(
-          "the constant `{constant_name}` is typed by the collection `{}`, whose argument is {} \
-           `{}`, and a constant's type is an input type",
+          "{} is typed by the collection `{}`, whose argument is {} `{}`, and {}",
+          subject(),
           Excerpt(definition.name().as_bytes()),
           named(leaf.kind()),
           Excerpt(leaf.name().as_bytes()),
+          position.takes()
         ))
-        .primary_label(kind.title());
+        .primary_label(position.label());
       if let Some(default) = misfit
         .filled
         .and_then(|param: TypeParamRef| default_of(model, param.def(), param.index()))
       {
         report = report.label(default, "filled from this default");
       }
-      cx.report(report.help(help).build());
+      cx.report(report.help(position.help()).build());
       return;
     }
-    if !matches!(
-      definition.kind(),
-      DefKind::Object | DefKind::Interface | DefKind::Union
-    ) {
+    let refused = match position.class() {
+      Class::Output => definition.kind() == DefKind::InputObject,
+      Class::Input => matches!(
+        definition.kind(),
+        DefKind::Object | DefKind::Interface | DefKind::Union
+      ),
+    };
+    if !refused {
       return;
     }
     cx.report(
-      Diagnostic::builder(kind.code(), base.location())
-        .severity(kind.severity())
+      Diagnostic::builder(position.code(), base.location())
         .message(format!(
-          "the constant `{constant_name}` is typed by {} `{}`, and a constant's type is an input \
-           type",
+          "{} is typed by {} `{}`, and {}",
+          subject(),
           named(definition.kind()),
           Excerpt(definition.name().as_bytes()),
+          position.takes()
         ))
-        .primary_label(kind.title())
-        .help(help)
+        .primary_label(position.label())
+        .help(position.help())
         .build(),
     );
   }
@@ -516,7 +464,9 @@ impl MemberTypeKind {
         let mut report = Diagnostic::builder(position.code(), at)
           .message(message)
           .primary_label(position.label());
-        if let Some(witness) = self.positions.witness(def, slot, position.place()) {
+        if let Some(place) = position.place()
+          && let Some(witness) = self.positions.witness(def, slot, place)
+        {
           report = report.label(witness, format!("`{name}` stands here"));
         }
         if written.is_some()
@@ -565,7 +515,9 @@ impl MemberTypeKind {
         let mut report = Diagnostic::builder(position.code(), whole)
           .message(message)
           .primary_label(position.label());
-        if let Some(witness) = self.positions.witness(derived_def, slot, position.place()) {
+        if let Some(place) = position.place()
+          && let Some(witness) = self.positions.witness(derived_def, slot, place)
+        {
           report = report.label(witness, format!("`{name}` stands here"));
         }
         if let Some(default) = default_of(model, def, filled) {
@@ -595,7 +547,9 @@ fn verdict(
     'arguments: for (slot, argument) in args.iter().enumerate() {
       let slot = dense(slot);
       for position in POSITIONS {
-        if positions.witness(def, slot, position.place()).is_some()
+        if position
+          .place()
+          .is_some_and(|place: Place| positions.witness(def, slot, place).is_some())
           && !fits.fits(model, *argument, position.class())
         {
           found = Some(Own { slot, position });
@@ -640,7 +594,8 @@ fn phrase(
   }
 }
 
-/// The four positions whose types the rule judges, each with its class and GraphQL's words.
+/// The positions whose types the rule judges, each with its class and its words: GraphQL's, but for
+/// a constant's, which GraphQL has not.
 #[derive(Clone, Copy)]
 enum Position {
   /// A field's type.
@@ -651,6 +606,8 @@ enum Position {
   DirectiveArgument,
   /// An input field's type.
   InputField,
+  /// A constant's type.
+  Constant,
 }
 
 impl Position {
@@ -665,23 +622,26 @@ impl Position {
     }
   }
 
-  /// The place a type parameter stands in when it stands in this position.
-  const fn place(self) -> Place {
+  /// The place a type parameter stands in when it stands in this position: `None` for a constant's
+  /// type, since a constant has no type parameter.
+  const fn place(self) -> Option<Place> {
     match self {
-      Self::Field => Place::Field,
-      Self::Argument => Place::Argument,
-      Self::DirectiveArgument => Place::DirectiveArgument,
-      Self::InputField => Place::InputField,
+      Self::Field => Some(Place::Field),
+      Self::Argument => Some(Place::Argument),
+      Self::DirectiveArgument => Some(Place::DirectiveArgument),
+      Self::InputField => Some(Place::InputField),
+      Self::Constant => None,
     }
   }
 
-  /// GraphQL's code for a type of a kind the position does not take.
+  /// The code for a type of a kind the position does not take.
   fn code(self) -> Code {
     match self {
       Self::Field => schema::FIELD_TYPE_NOT_OUTPUT_TYPE,
       Self::Argument => schema::ARGUMENT_TYPE_NOT_INPUT_TYPE,
       Self::DirectiveArgument => schema::DIRECTIVE_ARGUMENT_TYPE_NOT_INPUT_TYPE,
       Self::InputField => schema::INPUT_FIELD_TYPE_NOT_INPUT_TYPE,
+      Self::Constant => DiagnosticKind::ConstantTypeNotInputType.code(),
     }
   }
 
@@ -689,7 +649,7 @@ impl Position {
   fn class(self) -> Class {
     match self {
       Self::Field => Class::Output,
-      Self::Argument | Self::DirectiveArgument | Self::InputField => Class::Input,
+      Self::Argument | Self::DirectiveArgument | Self::InputField | Self::Constant => Class::Input,
     }
   }
 
@@ -700,6 +660,7 @@ impl Position {
       Self::Argument => "a field argument's type",
       Self::DirectiveArgument => "a directive argument's type",
       Self::InputField => "an input field's type",
+      Self::Constant => "a constant's type",
     }
   }
 
@@ -710,20 +671,22 @@ impl Position {
       Self::Argument => "an argument's type is an input type",
       Self::DirectiveArgument => "a directive's argument's type is an input type",
       Self::InputField => "an input field's type is an input type",
+      Self::Constant => "a constant's type is an input type",
     }
   }
 
-  /// GraphQL's primary label.
+  /// The primary label.
   fn label(self) -> &'static str {
     match self {
       Self::Field => "field type is not an output type",
       Self::Argument => "argument type is not an input type",
       Self::DirectiveArgument => "directive argument type is not an input type",
       Self::InputField => "input field type is not an input type",
+      Self::Constant => DiagnosticKind::ConstantTypeNotInputType.title(),
     }
   }
 
-  /// GraphQL's help.
+  /// The help.
   fn help(self) -> &'static str {
     match self {
       Self::Field => {
@@ -735,6 +698,7 @@ impl Position {
         "a directive argument's type must be a scalar, enum or input object."
       }
       Self::InputField => "an input field's type must be a scalar, enum or input object.",
+      Self::Constant => "a constant's type must be a scalar, enum or input object.",
     }
   }
 }
@@ -754,5 +718,7 @@ fn what(model: &Model, member: Member<'_>, position: Position) -> String {
       format!("the argument `{name}` of the directive `@{owner}`")
     }
     (Position::InputField, _) => format!("the input field `{name}` of `{owner}`"),
+    // A constant is no member; its own name is all it has.
+    (Position::Constant, _) => format!("the constant `{name}`"),
   }
 }
