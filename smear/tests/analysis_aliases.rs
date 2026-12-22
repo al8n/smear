@@ -28,6 +28,7 @@ const UNBOUNDED: &str = "smear::graphqlx::unbounded-instantiation";
 const ONE_OF: &str = "smear::schema::one-of-field-not-nullable";
 const FIELD_TYPE: &str = "smear::schema::field-type-not-output-type";
 const DEPRECATED_INPUT_FIELD: &str = "smear::schema::deprecated-required-input-field";
+const INVALID_DEFAULT: &str = "smear::schema::invalid-default-value";
 
 fn analyze_one(text: &str) -> Analysis {
   analyze_tier(Tier::Std, text)
@@ -1785,4 +1786,118 @@ fn a_cycle_of_defaults_an_aliased_parameter_leads_to_ends() {
   );
   let codes = codes(&analysis);
   assert!(codes.contains(&GENERIC_DEFAULT), "{codes:?}");
+}
+
+/// `Bad`'s default fits a number type alone: `Bad<bool>` is refused.
+const BAD: &str = "input Bad<T> { n: T = 1 }\n";
+
+/// Coercion checks what a generic definition holds at each instantiation an occurrence of an alias
+/// makes, as at one that is written, and reports each mistake once: where the type is written, or
+/// at each occurrence that makes it.
+#[test]
+fn a_generic_definitions_values_are_checked_where_an_alias_makes_the_type() {
+  let rows: &[(&str, &[&str])] = &[
+    // An argument, or the definition, writes the type.
+    (
+      "type Id<T> = T\ntype Query { f(x: Id<Bad<bool>>): i32 }\n",
+      &["Bad<bool>"],
+    ),
+    (
+      "type Id<T> = T\ntype Query { f(x: Id<Id<Bad<bool>>>!): i32 }\n",
+      &["Bad<bool>"],
+    ),
+    (
+      "type List<T> = [T!]!\ntype Query { f(x: List<Bad<bool>>): i32 }\n",
+      &["Bad<bool>"],
+    ),
+    (
+      "type R = Bad<bool>\ntype Query { f(x: R): i32 g(x: R!): i32 }\n",
+      &["Bad<bool>"],
+    ),
+    // The occurrence makes it, or makes what derives it.
+    (
+      "input Pair<A, B> { a: A b: B }\n\
+       type Two<A, B> = Pair<A, Bad<B>>\n\
+       type Query { f(x: Two<i32, bool>): i32 g(x: Two<i32, bool>): i32 }\n",
+      &["Two<i32, bool>", "Two<i32, bool>"],
+    ),
+    (
+      "input Hold<T> { b: Bad<T> }\n\
+       type H<T> = Hold<T>\n\
+       type Query { f(x: H<bool>): i32 }\n",
+      &["H<bool>"],
+    ),
+    // `Gap<T, bool>` leaves `C` to its default, and nothing judges what fills it where the
+    // occurrence is open: `Mid<T>` answers for it, whether or not another field has that type.
+    (
+      "input Cell<T> { c: T }\n\
+       input Gap<A, B, C = Bad<B>> { a: A b: B c: C }\n\
+       type Mid<T> = Cell<Gap<T, bool>>\n\
+       input Unused<T> { p: Mid<T> }\n\
+       type Query { ok: i32 }\n",
+      &["Mid<T>"],
+    ),
+    (
+      "input Cell<T> { c: T }\n\
+       input Gap<A, B, C = Bad<B>> { a: A b: B c: C }\n\
+       type Mid<T> = Cell<Gap<T, bool>>\n\
+       input Unused<T> { p: Mid<T> q: Gap<T, bool> }\n\
+       type Query { ok: i32 }\n",
+      &["Mid<T>"],
+    ),
+    // The same a level deeper, where the other field writes every argument of its own type.
+    (
+      "input Cell<T> { c: T }\n\
+       input Pair<A, B> { a: A b: B }\n\
+       input Gap<A, B, C = Bad<B>> { a: A b: B c: C }\n\
+       type Mid<T> = Pair<T, Cell<Gap<T, bool>>>\n\
+       input Unused<T> { p: Mid<T> q: Cell<Gap<T, bool>> }\n\
+       type Query { ok: i32 }\n",
+      &["Mid<T>"],
+    ),
+    // And where the definition that fills it grows, which nothing judges where it is derived.
+    (
+      "input Cell<T> { c: T }\n\
+       input Nest<T> { v: Bad<T> d: Nest<[T]> }\n\
+       input Gap<A, B, C = Nest<B>> { a: A b: B c: C }\n\
+       type Mid<T> = Cell<Gap<T, bool>>\n\
+       type Query { f(x: Mid<i32>): i32 }\n",
+      &["Mid<i32>"],
+    ),
+    (
+      "input Cell<T> { c: T }\n\
+       input Nest<T> { v: Bad<T> d: Nest<[T]> }\n\
+       input Gap<A, B, C = Nest<B>> { a: A b: B c: C }\n\
+       type Mid<T> = Cell<Gap<T, bool>>\n\
+       type Query { f(x: Mid<i32>): i32 g(y: Gap<i32, bool>): i32 }\n",
+      &["Mid<i32>"],
+    ),
+    (
+      "input Cell<T> { c: T }\n\
+       input Nest<T> { v: Bad<T> d: Nest<[T]> }\n\
+       input Gap<A, B, C = Nest<B>> { a: A b: B c: C }\n\
+       type Mid<T> = Cell<Gap<T, bool>>\n\
+       type G = Gap<i32, bool>\n\
+       type Query { f(x: Mid<i32>): i32 g(y: G): i32 }\n",
+      &["Mid<i32>"],
+    ),
+    (
+      "input Cell<T> { c: T }\n\
+       input Pair<A, B> { a: A b: B }\n\
+       input Nest<T> { v: Bad<T> d: Nest<[T]> }\n\
+       input Gap<A, B, C = Nest<B>> { a: A b: B c: C }\n\
+       type Mid<T> = Pair<T, Cell<Gap<T, bool>>>\n\
+       type Query { f(x: Mid<i32>): i32 g(y: Cell<Gap<i32, bool>>): i32 }\n",
+      &["Mid<i32>"],
+    ),
+  ];
+  for &(program, at) in rows {
+    let text = format!("{BAD}{program}");
+    let expected: Vec<(&str, &str)> = at.iter().map(|&at: &&str| (INVALID_DEFAULT, at)).collect();
+    assert_eq!(
+      reported(analyze_one(&text).diagnostics(), &text),
+      expected,
+      "{program}"
+    );
+  }
 }

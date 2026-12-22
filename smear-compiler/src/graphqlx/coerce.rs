@@ -453,9 +453,10 @@ use super::{
   },
   instantiate::{applies, binding, own_package},
   model::{
-    Applied, Bytes, Collection, DefKind, IntPrimitive, LiteralKind, ModelBuilder, ObjectEntry,
-    Primitive, Resolution, Shape, Text, TypeParamRef, Written,
+    Applied, Bytes, Collection, DefKind, IntPrimitive, LiteralKind, ModelBuilder, NamedTy,
+    ObjectEntry, Primitive, Resolution, Shape, Text, TyKind, TypeParamRef, Written,
   },
+  positions::{AliasUse, Derived, Expanded, Expansions},
   raw::{
     FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawKind, RawNode, RawPath,
     RawTree, RawValues, UNREAD,
@@ -631,6 +632,7 @@ pub(crate) fn coerce(
     recorded: Vec::new(),
     checked: BTreeMap::new(),
     written: BTreeSet::new(),
+    expansions: Expansions::default(),
     owned_counts: BTreeSet::new(),
     beneath: BTreeMap::new(),
     claimed: BTreeSet::new(),
@@ -1107,17 +1109,6 @@ enum EnumAlias {
   Unresolved,
   /// One expanding to a non-named type (e.g. a list): does not fit.
   Other,
-}
-
-/// Memoized first coercion verdict across an expanded type alias tree.
-#[derive(Clone, Copy)]
-enum AliasChecked {
-  /// Every closed generic instantiation in the tree fits.
-  Fits,
-  /// The first failing closed generic instantiation in the tree.
-  Unfit(DefId, UnfitRow),
-  /// The first stopped closed generic instantiation in the tree.
-  Stopped(DefId, Stop),
 }
 
 /// What a named type takes.
@@ -1728,11 +1719,14 @@ struct Coercion<'c, 'p, 'x> {
   /// Lazily initialized bare-alias expander for generic aliases used as qualified enum prefixes.
   bare_aliases: Option<crate::graphqlx::instantiate::BareAliases>,
   /// The nullable form of each closed instantiation of a generic definition that a type occurrence
-  /// a supplied package writes has, read before the walk: the types `instantiations` reads at type
-  /// occurrences, checking the rows recorded under each one's definition, when it records any,
-  /// where it is written. A written object literal of one of them leaves a copy that does not fit
-  /// to that check; of any other type it reports the copy itself.
+  /// a supplied package writes has, or, an occurrence of a type alias, makes, read before the walk:
+  /// the types `instantiations` reads at type occurrences, checking the rows recorded under each
+  /// one's definition, when it records any, where it is written. A written object literal of one of
+  /// them leaves a copy that does not fit to that check; of any other type it reports the copy
+  /// itself.
   written: BTreeSet<TyId>,
+  /// What the occurrences of type aliases supplied packages write make, read with `written`.
+  expansions: Expansions,
   /// Each count that does not fit that a report already owns (W:979): the copy a written object
   /// literal reports and each count beneath it that does not fit, as [`claim`](Self::claim) finds
   /// them, and each count beneath the default an application reports. The check of a derived
@@ -2010,65 +2004,38 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// Lists [`Coercion::written`], before the walk: for each type occurrence in id order whose type
   /// is a closed named type of a generic definition, written by a supplied package, that type's
-  /// nullable form. The same types `instantiations` reads at type occurrences, by the same test.
-  /// One look at each occurrence, and one at the nullable form of each distinct non-null type, as
-  /// `instantiation` makes: linear in the occurrences, and paid as the walk over them is, by the
-  /// source that wrote them.
+  /// nullable form; and that of each closed instantiation an occurrence of a type alias makes, as
+  /// [`Coercion::expansions`], listed here, holds them. The same types `instantiations` reads at
+  /// type occurrences, by the same test. One look at each occurrence, and one at the nullable form
+  /// of each distinct non-null type, as `instantiation` makes: linear in the occurrences and in
+  /// what those of type aliases make, and paid as the walk over them is, by the source that wrote
+  /// them.
   fn list_written(&mut self) {
-    let mut stack: Vec<TyId> = Vec::new();
-    let mut alias_seen: BTreeSet<TyId> = BTreeSet::new();
     for index in 0..self.builder.type_expr_count() {
       let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
         continue;
       };
-      let Some(ty) = occurrence.ty else {
+      let (Written::Named(def), Some(ty)) = (occurrence.written, occurrence.ty) else {
         continue;
       };
-      if occurrence.location.source() < self.supplied {
+      if occurrence.location.source() < self.supplied
+        || self.builder.type_param_count(def) == 0
+        || !self.builder.ty_closed(ty)
+        || !self.is_named(ty, def)
+      {
         continue;
       }
-      match occurrence.written {
-        Written::Named(def) => {
-          if !self.builder.ty_closed(ty)
-            || self.builder.type_param_count(def) == 0
-            || !self.is_named(ty, def)
-          {
-            continue;
-          }
-          let nullable = self.nullable(ty, def);
-          self.written.insert(nullable);
-        }
-        Written::Alias(_) => {
-          if !alias_seen.insert(ty) {
-            continue;
-          }
-          stack.clear();
-          stack.push(ty);
-          while let Some(current) = stack.pop() {
-            match self.builder.ty_shape(current) {
-              Some(Shape::Named(def)) => {
-                if self.builder.type_param_count(def) > 0 {
-                  if self.builder.ty_closed(current) {
-                    let nullable = self.nullable(current, def);
-                    self.written.insert(nullable);
-                  }
-                  for &arg in self.builder.ty_args(current) {
-                    if alias_seen.insert(arg) {
-                      stack.push(arg);
-                    }
-                  }
-                }
-              }
-              Some(Shape::List(element)) => {
-                if alias_seen.insert(element) {
-                  stack.push(element);
-                }
-              }
-              Some(Shape::Param(_) | Shape::Unresolved) | None => {}
-            }
-          }
-        }
-        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+      let nullable = self.nullable(ty, def);
+      self.written.insert(nullable);
+    }
+    self.expansions = Expansions::of(self.builder.so_far(), self.supplied);
+    for at in 0..self.expansions.len() {
+      let Some(Expanded { def, ty, .. }) = self.expansions.get(at) else {
+        break;
+      };
+      if self.builder.ty_closed(ty) {
+        let nullable = self.nullable(ty, def);
+        self.written.insert(nullable);
       }
     }
   }
@@ -2093,15 +2060,20 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// supplied package writes: every type occurrence of a type in id order, then every application
   /// of a directive in id order. One verdict for each instantiation, both nullnesses sharing it,
   /// is made the first time it is asked and kept, and each occurrence, or application, of one
-  /// whose verdict fails or that a limit stopped is reported once.
+  /// whose verdict fails or that a limit stopped is reported once. So is each closed instantiation
+  /// an occurrence of a type alias makes, which reports the first that fails, in its expansion's
+  /// order.
   fn instantiations(&mut self) {
     if self.recorded.is_empty() {
       return;
     }
-    let mut alias_checked: BTreeMap<TyId, AliasChecked> = BTreeMap::new();
-    let mut cursor_stack: Vec<crate::graphqlx::types::TyCursor> = Vec::new();
+    let mut walk: Derived<(DefId, Checked)> = self.expansions.walk();
+    // Whether something an occurrence of a type alias read so far makes failed: until then, no
+    // such occurrence has anything to report.
+    let mut failed = false;
     for index in 0..self.builder.type_expr_count() {
-      let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
+      let id = TypeExprId::new(index);
+      let Some(occurrence) = self.builder.occurrence(id) else {
         continue;
       };
       let Some(ty) = occurrence.ty else {
@@ -2110,14 +2082,31 @@ impl<'p> Coercion<'_, 'p, '_> {
       let at = occurrence.location;
       match occurrence.written {
         Written::Named(def) => self.instantiation(at, def, ty),
-        Written::Alias(_) => {
-          if at.source() < self.supplied {
+        Written::Alias(alias) => {
+          let of = AliasUse {
+            alias,
+            ty,
+            written: dense(occurrence.args.len()),
+          };
+          failed |= self.check_made(id);
+          if !failed || at.source() < self.supplied {
             continue;
           }
-          match self.alias_instantiation_verdict(ty, &mut alias_checked, &mut cursor_stack) {
-            AliasChecked::Fits => {}
-            AliasChecked::Unfit(def, unfit) => self.report_unfit(at, def, unfit),
-            AliasChecked::Stopped(def, stop) => self.report_unchecked(at, def, stop),
+          // Each instantiation it makes was judged here, or at the occurrence before it that makes
+          // it first.
+          let model = self.builder.so_far();
+          let (checked, nullables) = (&self.checked, &self.nullables);
+          let first = walk.expansion(model, of, |made: TyId| {
+            let TyKind::Named(NamedTy { def, .. }) = model.ty(made).kind() else {
+              return None;
+            };
+            let verdict = *checked.get(nullables.get(&made).unwrap_or(&made))?;
+            (!matches!(verdict, Checked::Fits)).then_some((def, verdict))
+          });
+          match first {
+            Some((_, (def, Checked::Unfit(unfit)))) => self.report_unfit(at, def, unfit),
+            Some((_, (def, Checked::Stopped(stop)))) => self.report_unchecked(at, def, stop),
+            Some((_, (_, Checked::Fits))) | None => {}
           }
         }
         Written::Param(_) | Written::List(_) | Written::Unresolved => {}
@@ -2143,6 +2132,21 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
+  /// Judges each closed instantiation that `id`, an occurrence of a type alias, is the first to
+  /// make, as one an occurrence writes, and answers whether one is refused, or stopped by a limit.
+  fn check_made(&mut self, id: TypeExprId) -> bool {
+    let mut failed = false;
+    for at in self.expansions.first_at(id) {
+      let Some(Expanded { def, ty, .. }) = self.expansions.get(at) else {
+        break;
+      };
+      if self.builder.ty_closed(ty) {
+        failed |= !matches!(self.check_instantiation_verdict(def, ty), Checked::Fits);
+      }
+    }
+    failed
+  }
+
   /// Checks one closed instantiation `ty` of `def` against `self.recorded`, reusing `self.checked`
   /// without reporting.
   fn check_instantiation_verdict(&mut self, def: DefId, ty: TyId) -> Checked {
@@ -2164,76 +2168,6 @@ impl<'p> Coercion<'_, 'p, '_> {
         verdict
       }
     }
-  }
-
-  /// Memoized iterative DAG walk finding the first failing or stopped closed generic instantiation
-  /// under an expanded alias type `root`, descending open outer nodes too so closed nested
-  /// instantiations are validated and repeated alias uses cost a single lookup.
-  fn alias_instantiation_verdict(
-    &mut self,
-    root: TyId,
-    cache: &mut BTreeMap<TyId, AliasChecked>,
-    stack: &mut Vec<crate::graphqlx::types::TyCursor>,
-  ) -> AliasChecked {
-    if let Some(&cached) = cache.get(&root) {
-      return cached;
-    }
-    let settle = |this: &mut Self, ty: TyId| -> Option<AliasChecked> {
-      match this.builder.ty_shape(ty) {
-        Some(Shape::Named(def)) => {
-          if this.builder.type_param_count(def) > 0 && this.builder.ty_closed(ty) {
-            match this.check_instantiation_verdict(def, ty) {
-              Checked::Fits => {}
-              Checked::Unfit(unfit) => return Some(AliasChecked::Unfit(def, unfit)),
-              Checked::Stopped(stop) => return Some(AliasChecked::Stopped(def, stop)),
-            }
-          }
-          if this.builder.ty_args(ty).is_empty() {
-            Some(AliasChecked::Fits)
-          } else {
-            None
-          }
-        }
-        Some(Shape::List(_)) => None,
-        Some(Shape::Param(_) | Shape::Unresolved) | None => Some(AliasChecked::Fits),
-      }
-    };
-    if let Some(answer) = settle(self, root) {
-      cache.insert(root, answer);
-      return answer;
-    }
-    stack.clear();
-    stack.push(crate::graphqlx::types::TyCursor { ty: root, next: 0 });
-    while let Some(&crate::graphqlx::types::TyCursor { ty, next }) = stack.last() {
-      let child = match self.builder.ty_shape(ty) {
-        Some(Shape::Named(_)) => self.builder.ty_args(ty).get(next as usize).copied(),
-        Some(Shape::List(element)) => (next == 0).then_some(element),
-        _ => None,
-      };
-      let Some(child) = child else {
-        cache.insert(ty, AliasChecked::Fits);
-        stack.pop();
-        continue;
-      };
-      match cache.get(&child).copied() {
-        Some(AliasChecked::Fits) => {
-          if let Some(top) = stack.last_mut() {
-            top.next = next.saturating_add(1);
-          }
-        }
-        Some(hit) => {
-          cache.insert(ty, hit);
-          stack.pop();
-        }
-        None => match settle(self, child) {
-          Some(answer) => {
-            cache.insert(child, answer);
-          }
-          None => stack.push(crate::graphqlx::types::TyCursor { ty: child, next: 0 }),
-        },
-      }
-    }
-    cache.get(&root).copied().unwrap_or(AliasChecked::Fits)
   }
 
   /// Checks what `def` records under `ty`, written at `at`, when a supplied package writes it, `ty`
