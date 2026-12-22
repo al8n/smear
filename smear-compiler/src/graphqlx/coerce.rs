@@ -5792,9 +5792,9 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Notes that a limit keeps what is under `making`'s node, one of `tree`'s, from being made: a path there
-  /// may still be read as a type, by what asks which types have a default, and what it could make
-  /// counts as written, as under a node kept as it was written.
+  /// Notes that a limit keeps what is under `making`'s node, one of `tree`'s, from being made: a
+  /// path there may still be read as a type, by what asks which types have a default, and what it
+  /// could make counts as written, as under a node kept as it was written.
   fn leave_unread(&mut self, making: Making, tree: RawTree) {
     let Making { node, ty, .. } = making;
     if tree.leans {
