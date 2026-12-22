@@ -5,7 +5,7 @@ use core::{
   panic::AssertUnwindSafe,
   task::{Context, Poll, ready},
 };
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, vec::Vec};
+use std::{collections::HashMap, net::SocketAddr, panic::catch_unwind, sync::Arc, vec::Vec};
 
 use agnostic_lite::RuntimeLite;
 use bytes_1::Bytes;
@@ -278,7 +278,11 @@ where
     cx: &mut Cx<'_, A>,
     field: &FieldRequest<'_, 'static, Bytes, A::Value, Owned<Bytes>>,
   ) -> Resolution<A::Value> {
-    let answer = match self.handler.field(cx, field) {
+    // Caught here and not further out, so that this unwinding does not cross the machine: the other
+    // operations of the connection, a mutation that has begun among them, go on.
+    let handler = &self.handler;
+    let answer = catch_unwind(AssertUnwindSafe(|| handler.field(cx, field)));
+    let answer = match answer.unwrap_or_else(|_| Answer::Now(Err(internal()))) {
       Answer::Now(Ok(value)) => return Resolution::Value(value),
       Answer::Now(Err(error)) => return Resolution::Error(error),
       Answer::Later(answer) => answer,
@@ -303,7 +307,11 @@ where
     let answering = self.answering.clone();
     // One demand is out at a time, and a channel holds one for each of its senders.
     let (demand, demands) = mpsc::channel(0);
-    let (task, resolution) = match self.handler.source(cx, field) {
+    // As in `field`.
+    let handler = &self.handler;
+    let answer = catch_unwind(AssertUnwindSafe(|| handler.source(cx, field)));
+    let answer = answer.unwrap_or_else(|_| SourceAnswer::Now(Err(internal())));
+    let (task, resolution) = match answer {
       SourceAnswer::Now(Ok(events)) => {
         let task = Task::spawn(pull(op, events, demands, answering));
         (task, Resolution::Value(()))

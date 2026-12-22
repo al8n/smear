@@ -335,7 +335,7 @@ async fn a_panic_leaves_nothing() {
   let place = Place::new();
   let site = site(&place);
   let operations = concat!(
-    r#"{"query":"mutation ($f: Upload!) { write(v: 1) explodes upload(file: $f) }","#,
+    r#"{"query":"mutation ($f: Upload!) { write(v: 1) upload(file: $f) }","#,
     r#""variables":{"f":null}}"#
   );
   let client = site.enter();
@@ -343,9 +343,15 @@ async fn a_panic_leaves_nothing() {
   client.pipe().send_octets(&request[..90_000]);
   pass(1_100).await;
   assert_eq!(place.files().len(), 1);
-  site.office.answer("write", TestValue::Int(1));
+  // The connection's task panics at its next notice.
+  site.office.book().panics_at = Some(|told| matches!(told, Told::Notice(..)));
+  let (connection, ticket) = {
+    let book = site.office.book();
+    (book.asked[0].connection, book.asked[0].ticket)
+  };
+  site.revoker.revoke(connection, ticket, "withdrawn");
   pass(1).await;
-  assert_eq!(site.office.told(|told| matches!(told, Told::Closed(_))), 1);
+  assert_eq!(site.closed(), 1);
   assert_empty(&place);
 }
 
