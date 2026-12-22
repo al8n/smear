@@ -780,3 +780,33 @@ fn a_presence_field_has_the_methods_of_a_nullable_one() {
       .any(|method| method.sig.ident == "maybe_set_x")
   );
 }
+
+#[test]
+fn a_field_of_a_defaultable_struct_can_be_cleared() {
+  let opts = "enum Color { RED GREEN }\n\
+              input Opts { limit: Int! = 10  color: Color! = RED  tags: [String!]! = [\"a\"] }\n";
+  let three = ["clear_opts", "without_opts", "take_opts"];
+  for (query, on, off) in [
+    ("input Q { opts: Opts! = {}  after: String }\n", true, false),
+    (
+      "input Q { opts: Opts! @heap  after: String }\n",
+      true,
+      false,
+    ),
+    // An `Option`'s own methods, with the switch or without.
+    ("input Q { opts: Opts  after: String }\n", true, true),
+  ] {
+    for (switch, expected) in [(true, on), (false, off)] {
+      let options = waive_query_root().with_default_impls(switch);
+      let analysis = analyze_with_base(&[("schema.graphqlx", &format!("{opts}{query}"))], &options);
+      let output = generate(&analysis, &options);
+      let file = output
+        .file()
+        .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+      for name in three {
+        let method = format!("fn {name}(");
+        assert_eq!(file.contains(&method), expected, "{query}{switch}: {name}");
+      }
+    }
+  }
+}

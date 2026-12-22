@@ -409,3 +409,77 @@ fn an_owners_own_presence_starts_absent() {
     [r#"#[serde(default,skip_serializing_if="::vitrina::Presence::is_absent")]"#]
   );
 }
+
+/// The names of the types that `items` implement `Default` for.
+fn defaulted(items: &[Item]) -> Vec<String> {
+  items
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(imp)
+        if imp.trait_.as_ref().is_some_and(|(path, ..)| {
+          path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "Default")
+        }) =>
+      {
+        match imp.self_ty.as_ref() {
+          syn::Type::Path(ty) => ty
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string()),
+          _ => None,
+        }
+      }
+      _ => None,
+    })
+    .collect()
+}
+
+/// A generator that drops the field `a`.
+struct DropsA(CodegenOptions);
+
+impl Generator for DropsA {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn field(&self, cx: &mut GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Option<FieldModel> {
+    if field.name() == "a" {
+      return None;
+    }
+    cx.default_field(self, owner, field)
+  }
+}
+
+#[test]
+fn a_struct_that_starts_by_itself_has_a_default() {
+  let options = waive_query_root().with_default_impls(true);
+  let base = Base::new(options.clone());
+  for (text, expected) in [
+    ("type T { a: Int  b: String }\n", &["T"][..]),
+    ("type T { a: Int! }\n", &[]),
+    ("input I { a: Int! = 1 }\n", &["I"]),
+    (
+      "use ^::codegen::rust\ninput I { a: Int! @rust(default: \"1i32\") }\n",
+      &["I"],
+    ),
+    ("type P<T> { a: T }\n", &[]),
+    ("type P<T> { a: [T!]  b: Int }\n", &["P"]),
+    ("input I { a: J! }\ninput J { b: Int }\n", &["J"]),
+  ] {
+    let file = generate_parsed_with(&base, text);
+    assert_eq!(defaulted(app_items(&file)), expected, "{text}");
+  }
+
+  // The table is read before the hooks, so a dropped parameter makes no impl.
+  let file = generate_parsed_with(&DropsA(options), "type T { a: Int!  b: Int }\n");
+  assert!(defaulted(app_items(&file)).is_empty());
+
+  // With the switch off there is none.
+  let file = generate_parsed("type T { a: Int }\n");
+  assert!(defaulted(app_items(&file)).is_empty());
+}

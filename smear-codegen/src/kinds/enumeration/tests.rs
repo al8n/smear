@@ -433,3 +433,27 @@ fn an_enum_is_ordered_for_every_run_of_the_program() {
     assert!(tables.ordered_enum(def("Color")));
   }
 }
+
+#[test]
+fn an_enum_is_read_from_its_value_names() {
+  let options = waive_query_root().with_display(true);
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "enum Color { RED old_red @deprecated }\n",
+  )]);
+  let output = generate_with(&crate::Base::new(options), &analysis);
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()));
+  let compact: String = file.split_whitespace().collect();
+  for written in [
+    "::core::fmt::DisplayforColor",
+    "::core::str::FromStrforColor",
+    "::core::convert::TryFrom<&'__vitrina::core::primitive::str>forColor",
+    "fntry_from_str",
+    "structParseColorError",
+    "Self::OldRed=>\"old_red\"",
+  ] {
+    assert!(compact.contains(written), "{written}:\n{file}");
+  }
+}

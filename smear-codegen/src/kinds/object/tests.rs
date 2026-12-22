@@ -1,13 +1,14 @@
 use quote::ToTokens;
-use smear_compiler::graphqlx::{DefId, Model, Namespace, schema};
+use smear_compiler::graphqlx::{Def, DefId, Model, Namespace, schema};
 use syn::{
   Fields, ImplItem, ImplItemFn, Item, ItemStruct, ReturnType, Type, Visibility, parse_quote,
 };
 use tokora::diagnostic::Diagnose;
+use vitrina_codegen::{FieldIdent, FieldModel, ItemModel};
 
 use crate::{
-  CodegenOptions, Derives, DiagnosticKind,
-  test_support::{analyze, analyze_with_base, generate},
+  CodegenOptions, Derives, DiagnosticKind, GenCx, Generator, ItemBody, Items,
+  test_support::{analyze, analyze_with_base, generate, generate_with},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -390,5 +391,213 @@ fn the_serde_attribute_stands_on_presence_fields_alone() {
       r#"I.a #[serde(default,skip_serializing_if="crate::rt::vitrina::Presence::is_absent")]"#,
       r#"I.b #[serde(default,skip_serializing_if="crate::rt::vitrina::Presence::is_absent")]"#,
     ]
+  );
+}
+
+/// Each `default_*` function of `name`, and whether it is `const`, and each associated constant.
+fn defaults_of(items: &[Item], name: &str) -> (Vec<(String, bool)>, Vec<String>) {
+  let functions = methods_of(items, name)
+    .iter()
+    .filter(|function| function.sig.ident.to_string().starts_with("default_"))
+    .map(|function| {
+      (
+        function.sig.ident.to_string(),
+        function.sig.constness.is_some(),
+      )
+    })
+    .collect();
+  let constants = items
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(imp)
+        if imp.trait_.is_none() && imp.self_ty.to_token_stream().to_string() == name =>
+      {
+        Some(&imp.items)
+      }
+      _ => None,
+    })
+    .flatten()
+    .filter_map(|item| match item {
+      ImplItem::Const(constant) => Some(constant.ident.to_string()),
+      _ => None,
+    })
+    .collect();
+  (functions, constants)
+}
+
+/// The file of `text` under `options`, parsed, and the messages of the `method-dropped`s.
+fn dropped(text: &str, options: &CodegenOptions) -> (syn::File, Vec<String>) {
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], options);
+  let output = generate(&analysis, options);
+  let messages = output
+    .diagnostics()
+    .iter()
+    .filter(|report| report.code() == DiagnosticKind::MethodDropped.code())
+    .map(ToString::to_string)
+    .collect();
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()));
+  (
+    syn::parse_file(file).expect("generated Rust parses"),
+    messages,
+  )
+}
+
+#[test]
+fn each_default_has_a_function() {
+  let options = waive_query_root().with_schema_defaults(true);
+  let file = generate_parsed(
+    "use ^::codegen::rust\n\
+     enum Color { RED GREEN }\n\
+     input Opts {\n\
+       limit: Int! = 10\n\
+       color: Color! = RED\n\
+       tags: [String!]! = [\"a\"]\n\
+       s: String! = \"hi\"\n\
+       d: Int = 5 @rust(default: \"Some(7i32)\")\n\
+       x: Int\n\
+     }\n\
+     input Query { opts: Opts! = {}  after: String }\n",
+    &options,
+  );
+  let items = app_items(&file);
+  let named = |names: &[(&str, bool)]| -> Vec<(String, bool)> {
+    names
+      .iter()
+      .map(|&(name, is_const)| (name.to_owned(), is_const))
+      .collect()
+  };
+  let (functions, constants) = defaults_of(items, "Opts");
+  assert_eq!(
+    functions,
+    named(&[
+      ("default_limit", true),
+      ("default_color", true),
+      ("default_tags", false),
+      ("default_s", true),
+      ("default_d", false),
+    ])
+  );
+  assert_eq!(constants, ["DEFAULT_LIMIT", "DEFAULT_COLOR", "DEFAULT_S"]);
+  let (functions, constants) = defaults_of(items, "Query");
+  assert_eq!(functions, named(&[("default_opts", false)]));
+  assert!(constants.is_empty(), "{constants:?}");
+}
+
+#[test]
+fn a_default_names_meet() {
+  let options = waive_query_root().with_schema_defaults(true);
+
+  // The getter of the field `default_limit` is claimed first.
+  let (file, messages) = dropped(
+    "input O { limit: Int! = 1  default_limit: Int }\n",
+    &options,
+  );
+  let [message] = messages.as_slice() else {
+    panic!("not one: {messages:#?}");
+  };
+  assert!(message.contains("`default_limit`"), "{message}");
+  let (_, constants) = defaults_of(app_items(&file), "O");
+  assert_eq!(constants, ["DEFAULT_LIMIT"]);
+
+  // `a` and `A` make two functions and one constant.
+  let (file, messages) = dropped(
+    "use ^::codegen::rust\ninput O { a: Int! = 1  b: Int! = 2 @rust(name: \"A\") }\n",
+    &options,
+  );
+  let [message] = messages.as_slice() else {
+    panic!("not one: {messages:#?}");
+  };
+  assert!(message.contains("`DEFAULT_A`"), "{message}");
+  let (functions, constants) = defaults_of(app_items(&file), "O");
+  assert_eq!(functions.len(), 2, "{functions:?}");
+  assert_eq!(constants, ["DEFAULT_A"]);
+}
+
+#[test]
+fn a_constant_meets_a_getter() {
+  let options = waive_query_root().with_schema_defaults(true);
+  let (file, messages) = dropped(
+    "use ^::codegen::rust\ninput O { a: Int! = 1  x: Int @rust(name: \"DEFAULT_A\") }\n",
+    &options,
+  );
+  let [message] = messages.as_slice() else {
+    panic!("not one: {messages:#?}");
+  };
+  assert!(message.contains("`DEFAULT_A`"), "{message}");
+  let items = app_items(&file);
+  let (_, constants) = defaults_of(items, "O");
+  assert!(constants.is_empty(), "{constants:?}");
+  assert!(
+    methods_of(items, "O")
+      .iter()
+      .any(|function| function.sig.ident == "DEFAULT_A")
+  );
+}
+
+#[test]
+fn a_derived_default_is_not_written_twice() {
+  let derives = Derives::new().with_structs([
+    parse_quote!(Debug),
+    parse_quote!(Clone),
+    parse_quote!(Default),
+  ]);
+  let options = waive_query_root()
+    .with_default_impls(true)
+    .with_derives(derives);
+  let file = generate_parsed("type T { a: Int }\n", &options);
+  let written = app_items(&file).iter().any(|item| match item {
+    Item::Impl(imp) => imp.trait_.as_ref().is_some_and(|(path, ..)| {
+      path
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "Default")
+    }),
+    _ => false,
+  });
+  assert!(!written);
+  let derived = find_struct(app_items(&file), "T")
+    .attrs
+    .iter()
+    .any(|attr| attr.to_token_stream().to_string().contains("Default"));
+  assert!(derived);
+}
+
+/// A generator that adds to each struct a field that nothing starts.
+struct AddsAField(CodegenOptions);
+
+impl Generator for AddsAField {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn object(&self, cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    let mut items = cx.default_object(self, def);
+    for item in items.iter_mut() {
+      if let ItemBody::Model(ItemModel::Struct(model)) = item.body_mut() {
+        let name = FieldIdent::Named(parse_quote!(added));
+        model.push_field(FieldModel::new(name, parse_quote!(u8)));
+      }
+    }
+    items
+  }
+}
+
+#[test]
+fn a_hook_that_adds_a_parameter_is_told() {
+  let options = waive_query_root().with_default_impls(true);
+  let analysis = analyze_with_base(&[("schema.graphqlx", "type T { a: Int }\n")], &options);
+  let output = generate_with(&AddsAField(options), &analysis);
+  assert!(output.file().is_none());
+  assert!(
+    output.diagnostics().iter().any(|report| {
+      report.code() == DiagnosticKind::ModelError.code()
+        && report.to_string().contains("vitrina refused")
+    }),
+    "{:#?}",
+    output.diagnostics()
   );
 }

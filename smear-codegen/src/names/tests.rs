@@ -253,3 +253,19 @@ fn field_rename_colliding_with_phantom_marker_is_refused_on_generic_structs() {
   let (_, reported_plain) = begin(&non_generic, &options);
   assert!(reported_plain.is_empty(), "{reported_plain:#?}");
 }
+
+#[test]
+fn a_parse_error_meets_a_type() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "enum Color { RED }\ntype ParseColorError { a: Int }\n",
+  )]);
+  for (display, expected) in [(true, 1), (false, 0)] {
+    let (_, reported) = begin(&analysis, &waive_query_root().with_display(display));
+    let collisions = reported
+      .iter()
+      .filter(|report| report.code() == DiagnosticKind::NameCollision.code())
+      .count();
+    assert_eq!(collisions, expected, "{display}: {reported:#?}");
+  }
+}

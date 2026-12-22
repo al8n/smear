@@ -563,3 +563,34 @@ fn facts() {
     assert_eq!(news, [true, false]);
   });
 }
+
+#[test]
+fn switches() {
+  let options = CodegenOptions::new()
+    .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+    .with_default_impls(true)
+    .with_schema_defaults(true)
+    .with_display(true);
+  case("switches", options, |file| {
+    let implemented: Vec<String> = app_module(file)
+      .iter()
+      .filter_map(|item| match item {
+        syn::Item::Impl(imp) => {
+          let (path, ..) = imp.trait_.as_ref()?;
+          let name = path.segments.last()?.ident.to_string();
+          let of = imp.self_ty.to_token_stream().to_string();
+          ["Default", "Display"]
+            .contains(&name.as_str())
+            .then(|| format!("{name} for {of}"))
+        }
+        _ => None,
+      })
+      .collect();
+    for expected in ["Default for Opts", "Default for Query", "Display for Color"] {
+      assert!(
+        implemented.iter().any(|found| found == expected),
+        "{expected}: {implemented:?}"
+      );
+    }
+  });
+}

@@ -460,5 +460,27 @@ fn main() -> Result<(), build::Failed> {
   let facts_schema = Schema::new(&facts_gen, &facts_pkg, &[]);
   build::write(&facts_schema, &Limits::new(), &Options::new(), "facts.rs")?;
 
+  // The `switches` tree: every switch that is off unless set.
+  let switches_dir = Directory::read("switches", "schemas/switches", Layout::Flat, Tier::Std)
+    .expect("schemas/switches is readable");
+  switches_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let switches_gen = Base::new(
+    CodegenOptions::new()
+      .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+      .with_default_impls(true)
+      .with_schema_defaults(true)
+      .with_display(true),
+  );
+  let switches_pkg = switches_dir.package();
+  let switches_schema = Schema::new(&switches_gen, &switches_pkg, &[]);
+  build::write(
+    &switches_schema,
+    &Limits::new(),
+    &Options::new(),
+    "switches.rs",
+  )?;
+
   Ok(())
 }

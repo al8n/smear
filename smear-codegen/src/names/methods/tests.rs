@@ -5,13 +5,14 @@ use smear_compiler::graphqlx::{DefId, MemberId, Model, Namespace, schema};
 use syn::{Ident, ImplItem, Item, Type, parse_quote};
 use tokora::diagnostic::{Diagnose, Severity};
 use vitrina_codegen::{
-  ClearSpec, CommonOptions, Families, Family, FieldIdent, FieldModel, FieldShape, GetterSpec,
-  IntoSpec, MapRow, MapShape, MaybeSetSpec, MaybeWithSpec, MutSpec, OptionShape, RefMutSpec,
-  RefSpec, SetIfSpec, SetRow, SetShape, SetterSpec, StructModel, StructShape, TakeSpec, ToggleSpec,
-  UpdateSpec, VecKey, VecShape, WithIfSpec, WithSpec, WithoutSpec,
+  ClearSpec, CommonOptions, DefaultConstSpec, DefaultFnSpec, DefaultSource, Families, Family,
+  FieldDefault, FieldIdent, FieldModel, FieldShape, GetterSpec, IntoSpec, MapRow, MapShape,
+  MaybeSetSpec, MaybeWithSpec, MutSpec, OptionShape, RefMutSpec, RefSpec, SetIfSpec, SetRow,
+  SetShape, SetterSpec, StructModel, StructShape, TakeSpec, ToggleSpec, UpdateSpec, VecKey,
+  VecShape, WithIfSpec, WithSpec, WithoutSpec,
 };
 
-use super::{field_method_name, field_stem, names};
+use super::{default_const_name, default_fn_name, field_method_name, field_stem, names};
 use crate::{
   CodegenOptions, DiagnosticKind, Shape,
   test_support::{analyze, analyze_with_base, begin},
@@ -425,5 +426,32 @@ fn the_escape_recovers_a_dropped_method() {
       .plan(field_id(model, "^::app::Doc", "items"))
       .unwrap()
       .has(Family::Vec(VecKey::Len))
+  );
+}
+
+#[test]
+fn the_default_names_are_vitrinas() {
+  let stem = "first_Name2";
+  let default = FieldDefault::new(DefaultSource::Default)
+    .with_func(DefaultFnSpec::new())
+    .with_constant(DefaultConstSpec::new());
+  let mut field = FieldModel::new(
+    FieldIdent::Named(Ident::new(stem, Span::call_site())),
+    parse_quote!(u8),
+  );
+  field.set_default(default);
+  let mut model = StructModel::new(Ident::new("S", Span::call_site()), StructShape::Named);
+  model.push_field(field);
+  let sources = model.default_sources(0).expect("a function and a constant");
+  let compact = |tokens: Option<&proc_macro2::TokenStream>| {
+    tokens.map(|tokens| tokens.to_string().replace(' ', ""))
+  };
+  assert_eq!(
+    compact(sources.function()),
+    Some(format!("Self::{}", default_fn_name(stem)))
+  );
+  assert_eq!(
+    compact(sources.constant()),
+    Some(format!("Self::{}", default_const_name(stem)))
   );
 }
