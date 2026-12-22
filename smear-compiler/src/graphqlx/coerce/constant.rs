@@ -1791,7 +1791,7 @@ impl Coercion<'_, '_, '_> {
         {
           (ConstValKind::Unresolved, None)
         } else {
-          match self.int(None, node, tree, radix, range) {
+          match self.integer(node, source, radix, range) {
             Ok(SignedConversion {
               negative,
               converted,
@@ -1826,7 +1826,7 @@ impl Coercion<'_, '_, '_> {
           radix,
           suffix_len: 0,
         }),
-      ) => match self.int(None, node, tree, radix, ID_RANGE) {
+      ) => match self.integer(node, source, radix, ID_RANGE) {
         Ok(SignedConversion {
           negative,
           converted,

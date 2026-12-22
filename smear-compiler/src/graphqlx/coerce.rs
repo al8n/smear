@@ -1335,6 +1335,87 @@ struct Refused {
   why: Why,
 }
 
+/// What a leaf reads as: what a row of it is given.
+#[allow(
+  dead_code,
+  reason = "a row is given a number's record alone; the rest is for who keeps the value"
+)]
+#[derive(Clone, Copy)]
+enum Scalar {
+  Bool(bool),
+  Char(char),
+  /// An integer: its record in the model, and what tells which types hold it.
+  Int {
+    /// Its row of the model's integer table.
+    row: u32,
+    /// Whether it is written below zero.
+    negative: bool,
+    /// Its magnitude's bit length.
+    bits: u64,
+    /// Whether its magnitude is a power of two.
+    power: bool,
+  },
+  /// A float: its record in the model, its value there, and whether that is an `f32`'s.
+  Float {
+    /// Its row of the model's float table.
+    row: u32,
+    /// Its value there.
+    value: f64,
+    /// Whether the value is an `f32`'s.
+    single: bool,
+  },
+  String(Text),
+  Bytes(Bytes),
+  /// An enum's value.
+  Enum {
+    /// The enum.
+    def: DefId,
+    /// The value.
+    member: MemberId,
+  },
+  /// The record of a literal a custom scalar keeps as it is written.
+  Literal(u32),
+  /// The definition a `TypeRef` names.
+  Type(DefId),
+}
+
+/// What [`Coercion::leaf`] read.
+#[derive(Clone, Copy)]
+struct Read {
+  /// What its row is given; `None` when no record is kept, and for a leaf that something else
+  /// already reported, whose row stays unresolved.
+  scalar: Option<Scalar>,
+  /// Its identity, when it has one: what a set or a map tells its elements or its keys apart by.
+  ident: Option<Ident>,
+}
+
+impl Read {
+  /// Of a leaf something else reported: no scalar and no identity, and nothing more to say.
+  const REPORTED: Self = Self {
+    scalar: None,
+    ident: None,
+  };
+}
+
+/// Whether what is read is kept in the model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+  /// Its records are, for a row that is made of it.
+  Rows,
+  /// Nothing is: it is judged.
+  Nothing,
+}
+
+impl Keep {
+  /// `scalar`, when a row is made of it.
+  fn scalar(self, scalar: Scalar) -> Option<Scalar> {
+    match self {
+      Self::Rows => Some(scalar),
+      Self::Nothing => None,
+    }
+  }
+}
+
 /// What tells a value that fits from another of its type, for a set's elements and a map's keys:
 /// two values of one type are one when their identities render alike. A value that is no leaf,
 /// a custom scalar's, and one that did not fit have none.
@@ -1481,6 +1562,17 @@ struct SignedConversion {
   negative: bool,
   /// Its magnitude.
   converted: Converted,
+}
+
+impl SignedConversion {
+  /// The digits it is told apart by: `-0` is `0`.
+  fn digits(self) -> Digits {
+    Digits {
+      negative: self.negative && self.converted.len != 0,
+      start: self.converted.start,
+      len: self.converted.len,
+    }
+  }
 }
 
 /// What coercion has read of one node, each part read the first time it is asked for and kept, so
@@ -3545,8 +3637,8 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Some(tree) = self.counted_tree() else {
       return Ok(());
     };
-    match self.leaf(None, node, tree, base, slot.is_some()) {
-      Ok(ident) => {
+    match self.leaf(node, tree, base, Keep::Nothing) {
+      Ok(Read { ident, .. }) => {
         if let Some(slot) = slot
           && let Some(held) = self.held.get_mut(slot as usize)
         {
@@ -4580,8 +4672,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       Class::Expr(base) => self.make_expr(id, making, base),
       Class::Leaf(base) => {
         self.path(id, raw.kind);
-        match self.leaf(Some(id), node, tree, base, false) {
-          Ok(ident) => {
+        match self.leaf(node, tree, base, Keep::Rows) {
+          Ok(Read { scalar, ident }) => {
+            if let Some(scalar) = scalar {
+              self.give(id, scalar);
+            }
             if let Some(last) = self.idents.last_mut() {
               last.ident = ident;
             }
@@ -5531,17 +5626,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       .map(|&(primitive, _): &(Primitive, DefId)| primitive)
   }
 
-  /// Makes `id`, the row of `node`, of `tree`, what `base` takes of it. Answers its identity, when
-  /// it has one. With no `id` it reads the node exactly so, through the same kept reads, and writes
-  /// no row: what does not fit is told by what tells it where the node is written.
-  fn leaf(
-    &mut self,
-    id: Option<ValueId>,
-    node: u32,
-    tree: RawTree,
-    base: Base,
-    need_ident: bool,
-  ) -> Result<Option<Ident>, Refused> {
+  /// Reads `node`, a leaf of `tree`, as what `base` takes of it, and writes no row: its scalar,
+  /// with its records in the model when `keep` says a row is made of it, and its identity, when it
+  /// has one. Whoever asks reads the node through the same kept reads; what does not fit is told by
+  /// what tells it where the node is written.
+  fn leaf(&mut self, node: u32, tree: RawTree, base: Base, keep: Keep) -> Result<Read, Refused> {
     let source = tree.source;
     let kind = self.kind(node);
     let refused = move |why: Why| Refused { node, why };
@@ -5558,38 +5647,38 @@ impl<'p> Coercion<'_, 'p, '_> {
             why: Why::BlockForKept,
           });
         }
-        if let Some(id) = id {
-          self.literal(id, node, tree);
-        }
-        Ok(None)
+        let scalar = match keep {
+          Keep::Rows => self.literal_row(node, tree).map(Scalar::Literal),
+          Keep::Nothing => None,
+        };
+        Ok(Read {
+          scalar,
+          ident: None,
+        })
       }
-      (Base::Enum(def), RawKind::Path(row)) => self.enum_value(id, node, row, def, tree),
-      (Base::TypeRef, RawKind::Path(row)) => self.type_value(id, node, row, tree),
-      (Base::Bool, RawKind::Boolean(flag)) => {
-        if let Some(id) = id {
-          self.builder.set_bool(id, flag);
-        }
-        Ok(Some(Ident::Bool(flag)))
-      }
-      (Base::Char, RawKind::Char(ch)) => {
-        if let Some(id) = id {
-          self.builder.set_char(id, ch);
-        }
-        Ok(Some(Ident::Char(ch)))
-      }
+      (Base::Enum(def), RawKind::Path(row)) => self.enum_value(node, row, def, tree, keep),
+      (Base::TypeRef, RawKind::Path(row)) => self.type_value(node, row, tree, keep),
+      (Base::Bool, RawKind::Boolean(flag)) => Ok(Read {
+        scalar: keep.scalar(Scalar::Bool(flag)),
+        ident: Some(Ident::Bool(flag)),
+      }),
+      (Base::Char, RawKind::Char(ch)) => Ok(Read {
+        scalar: keep.scalar(Scalar::Char(ch)),
+        ident: Some(Ident::Char(ch)),
+      }),
       (Base::Char, RawKind::String) if self.types.options().char_from_string() => {
         let ch = self.single_char(node, source).ok_or(refused(Why::Kind))?;
-        if let Some(id) = id {
-          self.builder.set_char(id, ch);
-        }
-        Ok(Some(Ident::Char(ch)))
+        Ok(Read {
+          scalar: keep.scalar(Scalar::Char(ch)),
+          ident: Some(Ident::Char(ch)),
+        })
       }
       (Base::String | Base::Id, RawKind::String) | (Base::Id, RawKind::Id) => {
         let text = self.cooked(node, source).ok_or(refused(Why::Kind))?;
-        if let Some(id) = id {
-          self.builder.give_string(id, text);
-        }
-        Ok(Some(Ident::Text(text)))
+        Ok(Read {
+          scalar: keep.scalar(Scalar::String(text)),
+          ident: Some(Ident::Text(text)),
+        })
       }
       (Base::Int(range), RawKind::Int(IntSpelling { radix, suffix_len })) => {
         if suffix_len > 0
@@ -5598,15 +5687,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         {
           return Err(refused(Why::Kind));
         }
-        let SignedConversion {
-          negative,
-          converted,
-        } = self.int(id, node, tree, radix, range)?;
-        Ok(Some(Ident::Int(Digits {
-          negative: negative && converted.len != 0,
-          start: converted.start,
-          len: converted.len,
-        })))
+        self.int(node, tree, radix, range, keep, Ident::Int)
       }
       (
         Base::Id,
@@ -5614,17 +5695,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           radix,
           suffix_len: 0,
         }),
-      ) => {
-        let SignedConversion {
-          negative,
-          converted,
-        } = self.int(id, node, tree, radix, ID_RANGE)?;
-        Ok(Some(Ident::Decimal(Digits {
-          negative: negative && converted.len != 0,
-          start: converted.start,
-          len: converted.len,
-        })))
-      }
+      ) => self.int(node, tree, radix, ID_RANGE, keep, Ident::Decimal),
       (Base::Float(FloatBase { single }), RawKind::Float(FloatSpelling { suffix, .. })) => {
         if let Some(suffix) = suffix {
           let expected = if single {
@@ -5636,24 +5707,25 @@ impl<'p> Coercion<'_, 'p, '_> {
             return Err(refused(Why::Kind));
           }
         }
-        let bits = self.float(id, node, tree, single)?;
-        Ok(Some(Ident::Float(bits)))
+        self.float(node, tree, single, keep)
       }
       (Base::Float(FloatBase { single }), RawKind::Int(IntSpelling { suffix_len: 0, .. })) => {
-        let bits = self.float(id, node, tree, single)?;
-        Ok(Some(Ident::Float(bits)))
+        self.float(node, tree, single, keep)
       }
       (Base::Bytes, RawKind::String | RawKind::Bytes | RawKind::List) => {
-        if let Some(id) = id {
-          let bytes = self.bytes(node, tree)?;
-          self.builder.give_bytes(id, bytes);
-          Ok(Some(Ident::Bytes(bytes)))
-        } else if self.checking_instantiations {
-          self.judge_bytes(node, tree, need_ident)
-        } else {
-          let bytes = self.bytes(node, tree)?;
-          Ok(Some(Ident::Bytes(bytes)))
+        if keep == Keep::Nothing && self.checking_instantiations {
+          return self
+            .judge_bytes(node, tree)
+            .map(|ident: Option<Ident>| Read {
+              scalar: None,
+              ident,
+            });
         }
+        let bytes = self.bytes(node, tree)?;
+        Ok(Read {
+          scalar: keep.scalar(Scalar::Bytes(bytes)),
+          ident: Some(Ident::Bytes(bytes)),
+        })
       }
       // Every literal a base does not take: a collection takes its own literal alone, and a
       // collection literal is a value of its collection alone.
@@ -5661,7 +5733,10 @@ impl<'p> Coercion<'_, 'p, '_> {
         if let RawKind::Path(row) = kind
           && let Some(resolved) = self.check_non_constant_qualified_path(row, tree)
         {
-          return resolved;
+          return resolved.map(|ident: Option<Ident>| Read {
+            scalar: None,
+            ident,
+          });
         }
         let expected = match base {
           Base::Set(_) => Some(Collection::Set),
@@ -5677,18 +5752,62 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Makes `id` the integer `node`, one of `tree`'s, is, of `radix`, when it is in `range`, and no
-  /// row with no `id`. Its digits are counted first, and a count past what the width holds refuses
-  /// it unconverted. Answers whether it is written below zero, and its magnitude.
+  /// Gives the row `id` what `scalar` says.
+  fn give(&mut self, id: ValueId, scalar: Scalar) {
+    match scalar {
+      Scalar::Bool(flag) => self.builder.set_bool(id, flag),
+      Scalar::Char(ch) => self.builder.set_char(id, ch),
+      Scalar::Int { row, .. } => self.builder.give_int(id, row),
+      Scalar::Float { row, .. } => self.builder.give_float(id, row),
+      Scalar::String(text) => self.builder.give_string(id, text),
+      Scalar::Bytes(bytes) => self.builder.give_bytes(id, bytes),
+      Scalar::Enum { def, member } => self.builder.set_enum(id, def, member),
+      Scalar::Literal(row) => self.builder.give_literal(id, row),
+      Scalar::Type(def) => self.builder.set_type_value(id, def),
+    }
+  }
+
+  /// The integer `node`, one of `tree`'s, of `radix`, as [`integer`](Self::integer) reads it in
+  /// `range`, its identity made of its digits by `ident`.
   fn int(
     &mut self,
-    id: Option<ValueId>,
     node: u32,
     tree: RawTree,
     radix: Radix,
     range: Range,
+    keep: Keep,
+    ident: fn(Digits) -> Ident,
+  ) -> Result<Read, Refused> {
+    let read = self.integer(node, tree.source, radix, range)?;
+    let SignedConversion {
+      negative,
+      converted,
+    } = read;
+    let scalar = match keep {
+      Keep::Rows => Some(Scalar::Int {
+        row: self.int_row(node, tree, negative, converted),
+        negative,
+        bits: converted.bits,
+        power: converted.power,
+      }),
+      Keep::Nothing => None,
+    };
+    Ok(Read {
+      scalar,
+      ident: Some(ident(read.digits())),
+    })
+  }
+
+  /// The integer `node`, written in `source` in `radix`, when it is in `range`, with no record made
+  /// of it. Its digits are counted first, and a count past what the width holds refuses it
+  /// unconverted.
+  fn integer(
+    &mut self,
+    node: u32,
+    source: u32,
+    radix: Radix,
+    range: Range,
   ) -> Result<SignedConversion, Refused> {
-    let source = tree.source;
     let refused = move |why: Why| Refused { node, why };
     let scanned = self
       .scanned(node, source, radix)
@@ -5712,47 +5831,41 @@ impl<'p> Coercion<'_, 'p, '_> {
     ) {
       return Err(refused(out));
     }
-    if let Some(id) = id {
-      let row = self.int_row(node, tree, scanned.negative, converted);
-      self.builder.give_int(id, row);
-    }
     Ok(SignedConversion {
       negative: scanned.negative,
       converted,
     })
   }
 
-  /// Makes `id` the float `node`, one of `tree`'s, a float or an integer, reads as in `f32` when
-  /// `single` and in `f64` otherwise, when it is finite there, and no row with no `id`: an `f32` is
-  /// the literal rounded once to `f32`, never its `f64` rounded again, and is kept widened to an
-  /// `f64`, which is exact. Answers its identity: the bits of its value in its type, `-0.0` made
-  /// `0.0`.
-  fn float(
-    &mut self,
-    id: Option<ValueId>,
-    node: u32,
-    tree: RawTree,
-    single: bool,
-  ) -> Result<u64, Refused> {
+  /// The float `node`, one of `tree`'s, a float or an integer, reads as in `f32` when `single` and
+  /// in `f64` otherwise, when it is finite there: an `f32` is the literal rounded once to `f32`,
+  /// never its `f64` rounded again, and is kept widened to an `f64`, which is exact. Its identity
+  /// is the bits of its value in its type, `-0.0` made `0.0`.
+  fn float(&mut self, node: u32, tree: RawTree, single: bool, keep: Keep) -> Result<Read, Refused> {
     let refused = move |why: Why| Refused { node, why };
     let read = self
       .float_read(node, tree.source)
       .ok_or(refused(Why::Kind))?;
     // Adding `0.0` makes `-0.0` `0.0`, and leaves every other value as it is.
-    if single {
+    let (value, bits) = if single {
       let narrow = read.single.ok_or(refused(Why::Single))?;
-      if let Some(id) = id {
-        let row = self.float_row(node, tree, f64::from(narrow), true);
-        self.builder.give_float(id, row);
-      }
-      return Ok(u64::from((narrow + 0.0).to_bits()));
-    }
-    let value = read.value.ok_or(refused(Why::Infinite))?;
-    if let Some(id) = id {
-      let row = self.float_row(node, tree, value, false);
-      self.builder.give_float(id, row);
-    }
-    Ok((value + 0.0).to_bits())
+      (f64::from(narrow), u64::from((narrow + 0.0).to_bits()))
+    } else {
+      let value = read.value.ok_or(refused(Why::Infinite))?;
+      (value, (value + 0.0).to_bits())
+    };
+    let scalar = match keep {
+      Keep::Rows => Some(Scalar::Float {
+        row: self.float_row(node, tree, value, single),
+        value,
+        single,
+      }),
+      Keep::Nothing => None,
+    };
+    Ok(Read {
+      scalar,
+      ident: Some(Ident::Float(bits)),
+    })
   }
 
   /// The bytes `node`, a string, a `b"…"` literal, or a list, is as a `bytes` value, kept: a
@@ -5775,12 +5888,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// anything to `model.magnitudes` (§5.4). Non-expression literals are cached once in coercion's
   /// temporary scratch pool; expression-bearing `bytes` lists re-evaluate on every instantiation so
   /// `max_expression_steps` is charged per instantiation while keeping zero model storage.
-  fn judge_bytes(
-    &mut self,
-    node: u32,
-    tree: RawTree,
-    need_ident: bool,
-  ) -> Result<Option<Ident>, Refused> {
+  fn judge_bytes(&mut self, node: u32, tree: RawTree) -> Result<Option<Ident>, Refused> {
     let has_expr = self.bytes_list_has_expr(node);
     if !has_expr {
       if let Some(&cached) = self.byte_strings.get(&node) {
@@ -5810,9 +5918,6 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     match self.decode_bytes_into_scratch(node, tree)? {
       DecodedBytes::Scratch => {
-        if !need_ident {
-          return Ok(None);
-        }
         let start = dense(self.judge_expr_bytes.len());
         let bytes = self.scratch.as_bytes();
         let len = dense(bytes.len());
@@ -5820,9 +5925,6 @@ impl<'p> Coercion<'_, 'p, '_> {
         Ok(Some(Ident::TransientBytes(ByteSpan { start, len })))
       }
       DecodedBytes::Octets => {
-        if !need_ident {
-          return Ok(None);
-        }
         let start = dense(self.judge_expr_bytes.len());
         let len = dense(self.octets.len());
         self.judge_expr_bytes.extend_from_slice(&self.octets);
@@ -5985,20 +6087,19 @@ impl<'p> Coercion<'_, 'p, '_> {
     Ok(self.magnitude(converted).first().copied().unwrap_or(0))
   }
 
-  /// Makes `id` the value of the enum `def` that `node`, the path at `row` of `tree`, names. A
-  /// bare name is looked up under `def` and nothing else. A qualified one's segments but the last
-  /// are resolved once, as a type, where the value is written, and must name `def`: another enum,
-  /// a parameter, `NonZero` or a module does not fit, and a prefix the resolver refused leaves the
-  /// value unresolved and says nothing more, the resolver having said why. Answers the value's
-  /// identity, its member, when it names one. With no `id` it makes no row.
+  /// The value of the enum `def` that `node`, the path at `row` of `tree`, names. A bare name is
+  /// looked up under `def` and nothing else. A qualified one's segments but the last are resolved
+  /// once, as a type, where the value is written, and must name `def`: another enum, a parameter,
+  /// `NonZero` or a module does not fit, and a prefix the resolver refused leaves the value
+  /// unresolved and says nothing more, the resolver having said why. Its identity is its member.
   fn enum_value(
     &mut self,
-    id: Option<ValueId>,
     node: u32,
     row: u32,
     def: DefId,
     tree: RawTree,
-  ) -> Result<Option<Ident>, Refused> {
+    keep: Keep,
+  ) -> Result<Read, Refused> {
     let refused = move |why: Why| Refused { node, why };
     let Some(path) = self.raw.paths.get(row as usize).copied() else {
       return Err(refused(Why::Kind));
@@ -6021,23 +6122,21 @@ impl<'p> Coercion<'_, 'p, '_> {
         Resolved::Def(found) if self.builder.def_kind(found) == Some(DefKind::Alias) => {
           match self.enum_alias(found, row, path, tree) {
             EnumAlias::Enum(target) if target == def => {}
-            EnumAlias::Unresolved => return Ok(None),
+            EnumAlias::Unresolved => return Ok(Read::REPORTED),
             EnumAlias::Enum(_) | EnumAlias::Other => return Err(refused(Why::Kind)),
           }
         }
-        Resolved::Unresolved => return Ok(None),
+        Resolved::Unresolved => return Ok(Read::REPORTED),
         Resolved::Def(_) | Resolved::NonZero(_) | Resolved::Module(_) | Resolved::Param(_) => {
           return Err(refused(Why::Kind));
         }
       }
     }
     match self.members.get(&(def, last)) {
-      Some(&member) => {
-        if let Some(id) = id {
-          self.builder.set_enum(id, def, member);
-        }
-        Ok(Some(Ident::Member(member)))
-      }
+      Some(&member) => Ok(Read {
+        scalar: keep.scalar(Scalar::Enum { def, member }),
+        ident: Some(Ident::Member(member)),
+      }),
       None => Err(refused(Why::NoValue(NoSuchValue { def, name: last }))),
     }
   }
@@ -6172,19 +6271,18 @@ impl<'p> Coercion<'_, 'p, '_> {
     resolved
   }
 
-  /// Makes `id` the type value that `node`, the path at `row` of `tree`, names: its whole path
-  /// resolved once, as a type, where the value is written. A definition of any kind is a type
-  /// value; a type parameter, an alias such as `NonZeroU32`, which names an instantiation, and a
-  /// module do not fit; a path the resolver refused leaves the value unresolved and says nothing
-  /// more, the resolver having said why, whoever asked first. A type value has no identity. With
-  /// no `id` it makes no row.
+  /// The type value that `node`, the path at `row` of `tree`, names: its whole path resolved once,
+  /// as a type, where the value is written. A definition of any kind is a type value; a type
+  /// parameter, an alias such as `NonZeroU32`, which names an instantiation, and a module do not
+  /// fit; a path the resolver refused leaves the value unresolved and says nothing more, the
+  /// resolver having said why, whoever asked first. A type value has no identity.
   fn type_value(
     &mut self,
-    id: Option<ValueId>,
     node: u32,
     row: u32,
     tree: RawTree,
-  ) -> Result<Option<Ident>, Refused> {
+    keep: Keep,
+  ) -> Result<Read, Refused> {
     let refused = move |why: Why| Refused { node, why };
     let Some(path) = self.raw.paths.get(row as usize).copied() else {
       return Err(refused(Why::Kind));
@@ -6193,13 +6291,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       return Err(refused(Why::Kind));
     }
     match self.named(row, path, tree) {
-      Resolved::Def(def) => {
-        if let Some(id) = id {
-          self.builder.set_type_value(id, def);
-        }
-        Ok(None)
-      }
-      Resolved::Unresolved => Ok(None),
+      Resolved::Def(def) => Ok(Read {
+        scalar: keep.scalar(Scalar::Type(def)),
+        ident: None,
+      }),
+      Resolved::Unresolved => Ok(Read::REPORTED),
       // A module is never answered where a type is wanted: the resolver refuses it, and reports it.
       Resolved::Param(_) | Resolved::NonZero(_) | Resolved::Module(_) => Err(refused(Why::Kind)),
     }
