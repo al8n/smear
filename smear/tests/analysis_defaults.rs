@@ -3006,7 +3006,7 @@ fn a_custom_scalar_keeps_the_object_without_its_type() {
   let def = model
     .lookup(Namespace::Type, "^::app::P")
     .expect("the input object `P`");
-  for field in model.def(def).members() {
+  for field in model.def(def).input_fields() {
     let value = model.member(field).default().expect("a default");
     assert_eq!(text(value), "{ a: 1 }");
     assert!(model.value(value).typed().is_some());
@@ -3076,7 +3076,12 @@ fn a_list_around_a_lone_value_has_no_head() {
     let def = model
       .lookup(Namespace::Type, "^::app::I")
       .expect("the input object `I`");
-    let xs = model.def(def).members().into_iter().next().expect("`xs`");
+    let xs = model
+      .def(def)
+      .input_fields()
+      .into_iter()
+      .next()
+      .expect("`xs`");
     let mut value = model.member(xs).default().expect("`xs`'s default");
     for _ in 0..lists {
       assert!(model.value(value).typed().is_none(), "{ty}");
