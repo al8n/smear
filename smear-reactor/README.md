@@ -5,8 +5,8 @@ and over WebSockets. The protocols are `graphql-http-proto`'s, a state machine t
 This crate joins it to sockets, through `agnostic-net` and `agnostic-lite`. It is not published
 (`publish = false`) until the owner decides to publish it.
 
-A request can bring files, which resolvers read as streams. Files are not served yet: a download is
-answered 500.
+A request can bring files, which resolvers read as streams, and the application can serve files
+beside its GraphQL endpoint.
 
 ## An application
 
@@ -106,6 +106,43 @@ gone still reads the files that had come whole.
 
 The name of a file is the client's word. Never use it as a path.
 
+## Downloads
+
+A path under the machine's `download_prefix` is a download. `AsyncHandler::open_download` is asked
+for it, with its raw target and the principal of its own request, and answers with a
+`Representation` and a source: octets that the application gives piece by piece (`PullSource`), or a
+`File` that the server reads by itself.
+
+**The target is the client's word.** Decode it by segment, and refuse `..`, `%2F` and `%00`, before
+it goes near a file system.
+
+## TLS
+
+With the feature `tls-aws-lc-rs` (or `tls`, which is the same) or `tls-ring`, `Server::serve_tls`
+serves the same over TLS, with a configuration of your own:
+
+```rust,ignore
+use std::sync::Arc;
+
+use smear_reactor::tls::{provider, rustls::ServerConfig};
+
+let config = ServerConfig::builder_with_provider(provider())
+  .with_safe_default_protocol_versions()?
+  .with_no_client_auth()
+  .with_single_cert(certificates, key)?;
+server.serve_tls(listener, Arc::new(config), stopped).await?;
+```
+
+- Use `builder_with_provider`. `ServerConfig::builder` panics where both providers are compiled in
+  and none is installed.
+- Offer `http/1.1` by ALPN, or nothing. A configuration that offers `h2` is refused.
+- Leave `max_early_data_size` at 0. Early data is not read here.
+- The handshake counts as the wait for the first request, and `idle_timeout` bounds it.
+- Under TLS a client's progress is seen by the record, 16,384 octets. With the defaults a client has
+  to take two records in each window of 30 s, about 1,093 octets a second. A `rate_window` or a
+  `write_stall_timeout` that is shorter than a record takes at `min_response_rate` cuts honest
+  clients.
+
 ## What it holds to
 
 - What a late loop finds in a socket is told to the machine before anything else, so a request that
@@ -126,6 +163,7 @@ The name of a file is the client's word. Never use it as a path.
 | `with_spool_total` | 16 GiB |
 | `with_spool_share` | 4 GiB |
 | `with_spool_dir` | the system's temporary directory |
+| `with_splice_copy_buffer` | 64 KiB |
 
 A client over the first two is answered 503, and one over the third is closed without an answer.
 
@@ -167,4 +205,5 @@ reads.
 ## Features
 
 - `tokio` (default) and `smol`: the runtimes.
+- `tls-aws-lc-rs` (also `tls`) and `tls-ring`: TLS, by which provider of cryptography.
 - `serde`: `Options` as configuration.
