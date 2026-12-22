@@ -4,11 +4,12 @@ use proc_macro2::Span;
 use smear_compiler::graphqlx::{Def, Member};
 use syn::{Ident, Path, Type, ext::IdentExt, parse_quote};
 use vitrina_codegen::{
-  ClearSpec, CommonOptions, Conversion, CtorRole, DefaultMode, DefaultModel, DefaultSource,
-  Families, Family, FieldDefault, FieldIdent, FieldModel, FieldShape, FnConversion, GetterSpec,
-  Init, IntoSpec, ItemModel, MapShape, MaybeSetSpec, MaybeWithSpec, MutSpec, OptionShape,
-  RefMutSpec, RefSpec, SetIfSpec, SetShape, SetterSpec, StructModel, StructShape, TakeSpec,
-  ToggleSpec, UpdateSpec, VecShape, ViewImpl, WithIfSpec, WithSpec, WithoutSpec,
+  ClearSpec, CommonOptions, Conversion, CtorRole, DefaultConstSpec, DefaultFnSpec, DefaultMode,
+  DefaultModel, DefaultSource, Families, Family, FieldDefault, FieldIdent, FieldModel, FieldShape,
+  FnConversion, GetterSpec, Init, IntoSpec, ItemModel, MapShape, MaybeSetSpec, MaybeWithSpec,
+  MutSpec, OptionShape, RefMutSpec, RefSpec, SetIfSpec, SetShape, SetterSpec, StructModel,
+  StructShape, TakeSpec, ToggleSpec, UpdateSpec, VecShape, ViewImpl, WithIfSpec, WithSpec,
+  WithoutSpec,
 };
 
 use crate::{
@@ -17,7 +18,9 @@ use crate::{
   kinds::{
     camel_allow_attr, check_implements,
     ctor::{self, Start},
-    deprecated_attr, has_packvec_key,
+    deprecated_attr,
+    families::FieldPlan,
+    has_packvec_key,
     interface::{Kept, implementations},
     mutable_key_allow_attr, needs_snake_allow, presence_serde_attr, snake_allow_attr,
   },
@@ -443,14 +446,15 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
     }
     Some(Start::Rust) => {
       if let Some(expr) = cx.tables().rust_attrs().default(field.id()) {
-        model.set_default(FieldDefault::new(DefaultSource::Value(expr.clone())));
+        let default = FieldDefault::new(DefaultSource::Value(expr.clone()));
+        model.set_default(with_helpers(default, plan, false));
       }
     }
     Some(Start::Schema(value)) => match ctors.default(field.id()) {
       Some(Ok(lowered)) => {
-        model.set_default(FieldDefault::new(DefaultSource::Value(
-          lowered.expr().clone(),
-        )));
+        let default = FieldDefault::new(DefaultSource::Value(lowered.expr().clone()));
+        let constant = ctors.starts_const(field.id());
+        model.set_default(with_helpers(default, plan, constant));
       }
       Some(Err(refused)) => cx.refuse(refused, cx.model().value(value).location()),
       None => cx.lose(
@@ -461,6 +465,21 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
   }
 
   Some(model)
+}
+
+/// `default`, with the public function and constant that `plan` claimed names for: a `const fn`
+/// and a constant only when the expression is `const`, as `constant` says. vitrina's `new` then
+/// calls one of them, so the value has one source.
+fn with_helpers(mut default: FieldDefault, plan: &FieldPlan, constant: bool) -> FieldDefault {
+  let public = || CommonOptions::new().with_vis(parse_quote!(pub));
+  if plan.default_fn() {
+    let common = public().with_constness(constant);
+    default = default.with_func(DefaultFnSpec::new().with_common(common));
+  }
+  if constant && plan.default_const() {
+    default = default.with_constant(DefaultConstSpec::new().with_common(public()));
+  }
+  default
 }
 
 #[cfg(test)]

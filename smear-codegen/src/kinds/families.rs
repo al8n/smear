@@ -11,6 +11,7 @@ use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Role, RustType, Shape,
   cx::Reports,
   driver::Tables,
+  kinds::ctor::Start,
   names::methods,
   walk::{Disposition, Kind},
 };
@@ -24,6 +25,10 @@ pub(crate) struct FieldPlan {
   skipped: Vec<Family>,
   /// Singular element/entry/member identifier, when the shape admits one and a singular was given.
   singular: Option<Ident>,
+  /// Whether the field's default has its function, `default_<field>`.
+  default_fn: bool,
+  /// Whether the field's default, when it is `const`, has its constant, `DEFAULT_<FIELD>`.
+  default_const: bool,
 }
 
 impl FieldPlan {
@@ -63,6 +68,16 @@ impl FieldPlan {
   /// Singular identifier for table rows (`Vec`, `Map`, `Set`), if any.
   pub(crate) fn singular(&self) -> Option<&Ident> {
     self.singular.as_ref()
+  }
+
+  /// Whether the field's default has its function.
+  pub(crate) const fn default_fn(&self) -> bool {
+    self.default_fn
+  }
+
+  /// Whether the field's default, when it is `const`, has its constant.
+  pub(crate) const fn default_const(&self) -> bool {
+    self.default_const
   }
 
   /// Drops `family` from `enabled` and records it in `skipped`.
@@ -191,6 +206,8 @@ pub(crate) fn plan(rust_type: &RustType, singular: Option<&Ident>) -> FieldPlan 
     enabled,
     skipped: Vec::new(),
     singular: kept_singular,
+    default_fn: false,
+    default_const: false,
   }
 }
 
@@ -415,6 +432,7 @@ impl Claims {
           claimed.insert(name, (Some(member.location()), claim));
         }
       }
+      claim_default(cx, &mut claimed, *member_id, stem, field_plan);
     }
 
     for (member_id, _, _, field_plan) in planned {
@@ -579,6 +597,44 @@ impl Claims {
     }
     self.record(def_id, claimed);
     plans
+  }
+}
+
+/// Claims the names of the function and the constant of `member`'s default, after its families,
+/// when the options ask for them and `new` starts the field at a default: the schema's, or
+/// `@rust(default:)`'s, which is never `const` and has no constant. A constant and a method of one
+/// name are a duplicate definition, so both are claimed among the methods.
+///
+/// Whether the schema's default is `const` is known once it is lowered, which reads these claims: its
+/// constant's name is claimed for each.
+fn claim_default(
+  cx: &mut GenCx<'_, '_>,
+  claimed: &mut Claimed,
+  member: MemberId,
+  stem: &str,
+  plan: &mut FieldPlan,
+) {
+  if !cx.options().schema_defaults() {
+    return;
+  }
+  let schema = match cx.tables().ctors().start(member) {
+    Some(Start::Schema(_)) => true,
+    Some(Start::Rust) => false,
+    _ => return,
+  };
+  let member = cx.model().member(member);
+  let mut claim = |name: String, what: &str| {
+    if let Some((_, winner)) = claimed.get(&name) {
+      report_method_dropped(cx, member.location(), &name, winner);
+      return false;
+    }
+    let claim = format!("the default {what} of field `{}`", member.name());
+    claimed.insert(name, (Some(member.location()), claim));
+    true
+  };
+  plan.default_fn = claim(methods::default_fn_name(stem), "function");
+  if schema {
+    plan.default_const = claim(methods::default_const_name(stem), "constant");
   }
 }
 

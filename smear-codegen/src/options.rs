@@ -47,6 +47,7 @@ pub struct CodegenOptions {
   defined_at: bool,
   type_facts: Vec<TypeFacts>,
   default_impls: bool,
+  schema_defaults: bool,
 }
 
 impl CodegenOptions {
@@ -68,6 +69,7 @@ impl CodegenOptions {
       defined_at: true,
       type_facts: Vec::new(),
       default_impls: false,
+      schema_defaults: false,
     }
   }
 
@@ -267,6 +269,20 @@ impl CodegenOptions {
   #[must_use]
   pub fn with_default_impls(mut self, default_impls: bool) -> Self {
     self.default_impls = default_impls;
+    self
+  }
+
+  /// Whether a field with a default gets `default_<field>()`, and `DEFAULT_<FIELD>` when the value
+  /// is `const`, which `new` then calls. Off unless set.
+  #[inline]
+  pub const fn schema_defaults(&self) -> bool {
+    self.schema_defaults
+  }
+
+  /// The same options, writing those functions and constants or not.
+  #[must_use]
+  pub fn with_schema_defaults(mut self, schema_defaults: bool) -> Self {
+    self.schema_defaults = schema_defaults;
     self
   }
 }

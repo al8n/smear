@@ -128,6 +128,16 @@ pub(crate) fn names(stem: &str, shape: &Shape, singular: Option<&Ident>) -> Vec<
   out
 }
 
+/// The name vitrina gives the function that answers the default of the field of unraw `stem`.
+pub(crate) fn default_fn_name(stem: &str) -> String {
+  format!("default_{stem}")
+}
+
+/// The name vitrina gives the constant of the default of the field of unraw `stem`.
+pub(crate) fn default_const_name(stem: &str) -> String {
+  format!("DEFAULT_{}", stem.to_ascii_uppercase())
+}
+
 /// The `is_<stem>` predicate name for a variant with snake_case `stem`.
 pub(crate) fn variant_is_name(stem: &str) -> String {
   method_name(&format!("is_{stem}"))
