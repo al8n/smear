@@ -431,8 +431,8 @@ struct Carried {
 }
 
 impl Carried {
-  /// What the type parameters of `inputs`, of `model`, carry, `choices` being the OneOfs among
-  /// them.
+  /// What the type parameters of `inputs`, of `model`, carry, `choices` being the OneOfs and
+  /// the unions among them.
   fn of(model: &Model, inputs: &[DefId], choices: &BTreeSet<DefId>) -> Self {
     let base = bases(model);
     let count = base.last().copied().unwrap_or(0) as usize;
@@ -1084,7 +1084,8 @@ struct Edge {
   link: Option<MemberId>,
 }
 
-/// A frame of the coloured walk: a node, its next edge, what the path down to it passes, and the link field of the input object it was reached through.
+/// A frame of the coloured walk: a node, its next edge, what the path down to it passes, and the
+/// link field of the input object it was reached through.
 #[derive(Clone, Copy)]
 struct Frame {
   /// The node.
@@ -1133,7 +1134,7 @@ struct Requirements<'g> {
   model: &'g Model,
   /// The input objects and the unions, in id order: the first nodes.
   inputs: &'g [DefId],
-  /// The OneOfs among them.
+  /// The choices among them: the OneOfs and the unions.
   choices: &'g BTreeSet<DefId>,
   /// What their type parameters carry.
   carried: &'g Carried,
