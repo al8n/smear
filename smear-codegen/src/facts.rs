@@ -8,17 +8,32 @@ use std::collections::BTreeMap;
 
 use proc_macro2::Span;
 use quote::ToTokens;
-use smear_compiler::graphqlx::{Collection, Tier};
+use smear_compiler::graphqlx::{Collection, Cx, DefId, Diagnostic, Tier};
 use syn::{
   Attribute, ExprPath, GenericArgument, Ident, Path, PathArguments, PathSegment, ReturnType, Type,
-  TypePath, ext::IdentExt, parse_quote,
+  TypePath, ext::IdentExt, parse::Parser, parse_quote,
 };
+use tokora::diagnostic::Location;
 use vitrina_codegen::PinnedView;
 
 use crate::{
+  CodegenOptions, DiagnosticKind, Plan,
+  base::RustAttrs,
+  externs::{unsteady_expr, unsteady_type},
+  held::Spelling,
+  options::reparse,
+  outline::{Outline, package_of},
   rust_type::{MapKind, SetKind},
-  tree::Heap,
+  tree::{Heap, Tree, package_source},
+  types::{
+    Reader, Routes, compact,
+    route::{spell_expr_path, spell_type},
+  },
 };
+
+use self::ledger::{Arguments, Fact, Ledger, Origin, Stated, conflict, enter, held_conflict};
+
+mod ledger;
 
 /// What the base knows about one Rust type, recorded for the type and never for a scalar
 /// (design §3.4): its view, whether it is `Copy` and implements `Default`, its literal
@@ -39,6 +54,9 @@ pub struct TypeInfo {
   literal_const: bool,
   collection: Option<Collection>,
   field_attrs: Vec<Attribute>,
+  /// The first name the base knows, in what is recorded of the type, that the tree's tier has no
+  /// path for.
+  missing: Option<Heap>,
 }
 
 impl Default for TypeInfo {
@@ -61,6 +79,7 @@ impl TypeInfo {
       literal_const: false,
       collection: None,
       field_attrs: Vec::new(),
+      missing: None,
     }
   }
 
@@ -134,6 +153,13 @@ impl TypeInfo {
   #[inline]
   pub const fn field_attrs(&self) -> &[Attribute] {
     self.field_attrs.as_slice()
+  }
+
+  /// The first name that what is recorded of the type holds and the tree's tier has no path for: a
+  /// position of the type is unsupported.
+  #[inline]
+  pub(crate) const fn missing(&self) -> Option<Heap> {
+    self.missing
   }
 
   /// A `Copy` type with the given `Default` fact and no pinned view.
@@ -764,14 +790,298 @@ impl Facts {
     Self { entries }
   }
 
+  /// Every fact recorded about a Rust type: the base's table of built-ins, then what a run's plan
+  /// says of a type it holds, then each scalar's `@rust`, then the Rust API's. The only place a
+  /// record is written.
+  ///
+  /// A record is of one Rust type, or of one generic path with its count of arguments, and the two
+  /// never conflict. Two statements of one of them are compared as their sources are:
+  ///
+  /// - **The plan with the plan, and with the base:** as whole records, by `==`. A plan's
+  ///   [`TypeInfo`] says everything of its type, so one that says nothing differs from one that says
+  ///   `Copy`.
+  /// - **Every other pair**, the schema with the schema, the base, the plan or the Rust API, and the
+  ///   Rust API with itself, the base or the plan: fact by fact. A fact that only one states joins
+  ///   the record, two that agree are one, and two that differ are `smear::codegen::fact-conflict`.
+  ///   Types are compared by [`canonical`] and functions by [`canonical_expr_path`]. Of the plan's
+  ///   record, what states a fact is its `Copy`, and `Default` when it has it.
+  ///
+  /// A conflict stands at the schema's argument when one of the two is the schema's, at the later
+  /// of two; at the definition the plan holds, between the plan and the plan or the base; and
+  /// otherwise at the root package's source.
+  #[inline(never)]
+  pub(crate) fn build(
+    cx: &mut Cx<'_>,
+    tree: &Tree,
+    outline: &Outline,
+    routes: &Routes,
+    plan: Option<&Plan<'_>>,
+    attrs: &RustAttrs,
+    options: &CodegenOptions,
+  ) -> Self {
+    let mut facts = Self::builtin(tree.tier());
+    let mut ledger = Ledger::new();
+    for (key, info) in &facts.entries {
+      enter(&mut ledger, key, info, Origin::Base);
+    }
+    facts.add_held(cx, routes, plan, &mut ledger);
+    facts.add_scalars(cx, tree, outline, routes, attrs, &mut ledger);
+    facts.add_api(cx, tree, options, &mut ledger);
+    facts
+  }
+
+  /// Records what `plan` says of each type it holds a definition as.
+  fn add_held(
+    &mut self,
+    cx: &mut Cx<'_>,
+    routes: &Routes,
+    plan: Option<&Plan<'_>>,
+    ledger: &mut Ledger<'_>,
+  ) {
+    let model = cx.model();
+    // The first definition that is held as each type the plan says something of.
+    let mut told: BTreeMap<TypeKey, (DefId, &TypeInfo)> = BTreeMap::new();
+    for (&id, held) in plan.into_iter().flat_map(Plan::held) {
+      let (Some(info), Some(route), Spelling::Type(spelled)) =
+        (held.info(), routes.held(id), held.spelling())
+      else {
+        continue;
+      };
+      let Some(key) = route.fact_key() else {
+        continue;
+      };
+      let def = model.def(id);
+      let text = compact(&spelled.to_token_stream().to_string());
+      if let Some(&(earlier, known)) = told.get(key) {
+        if known != info {
+          cx.report(held_conflict(def, Some(model.def(earlier)), &text));
+        }
+      } else if route.info(self).is_some_and(|known| known != info) {
+        cx.report(held_conflict(def, None, &text));
+      } else {
+        told.insert(key.clone(), (id, info));
+      }
+    }
+    for (key, (_, info)) in told {
+      // One the base records already is equal to the base's.
+      if !self.entries.contains_key(&key) {
+        enter(ledger, &key, info, Origin::Plan);
+        self.entries.insert(key, info.clone());
+      }
+    }
+  }
+
+  /// Records what each scalar's `@rust` says of the Rust type of its own `@extern`.
+  fn add_scalars<'m>(
+    &mut self,
+    cx: &mut Cx<'m>,
+    tree: &Tree,
+    outline: &Outline,
+    routes: &Routes,
+    attrs: &RustAttrs,
+    ledger: &mut Ledger<'m>,
+  ) {
+    let model = cx.model();
+    // A scalar's own `@extern`: neither the schema's `@repr(for:)` nor the type the plan holds is
+    // one that `@rust` speaks of.
+    let own = routes.seen_by(Reader::Shipped);
+    for (id, said) in attrs.scalars() {
+      let Some(route) = own.valid(id) else {
+        continue;
+      };
+      let Some(key) = route.fact_key() else {
+        continue;
+      };
+      let def = model.def(id);
+      let ty = def
+        .externs()
+        .find(|found| found.lang() == "rust")
+        .map_or_else(String::new, |found| found.r#type().to_owned());
+      let package = package_of(model, def);
+      let stated = outline
+        .stated(package)
+        .map(|path| (path, model.package(package).name()));
+      let origin = Origin::Schema(def.name());
+
+      if let (Some((view, view_at)), Some((via, via_at))) = (&said.view, &said.via) {
+        if def.type_params().next().is_some() {
+          cx.report(refused(
+            DiagnosticKind::Unsupported,
+            *view_at,
+            String::from(
+              "a view of a generic scalar is not read by this release, so a field of it is lent by \
+               reference",
+            ),
+          ));
+        } else {
+          if let Some((path, package)) = stated {
+            for report in [
+              unsteady_type(def, package, path, view, *view_at),
+              unsteady_expr(def, package, path, via, *via_at),
+            ]
+            .into_iter()
+            .flatten()
+            {
+              cx.report(report);
+            }
+          }
+          let view = spell_type(view.clone(), &[], tree);
+          let via = spell_expr_path(via.clone(), &[], tree);
+          self.lack(key, view.missing.or(via.missing));
+          let at = Arguments {
+            main: *view_at,
+            function: *via_at,
+            constness: said.via_const.unwrap_or(*via_at),
+          };
+          let fact = Fact::View(
+            PinnedView::new(view.what, via.what),
+            said.via_const.is_some(),
+          );
+          let stated = Stated::schema(fact, origin, at);
+          self.state(cx, ledger, key, &ty, stated, *view_at);
+        }
+      }
+
+      if let Some(at) = said.copy {
+        let stated = Stated::schema(Fact::Copy, origin, Arguments::one(at));
+        self.state(cx, ledger, key, &ty, stated, at);
+      }
+
+      if let Some((literal, at)) = &said.literal {
+        if let Some((path, package)) = stated
+          && let Some(report) = unsteady_expr(def, package, path, literal, *at)
+        {
+          cx.report(report);
+        }
+        let scope: Vec<String> = def
+          .type_params()
+          .map(|param| param.name().to_owned())
+          .collect();
+        let literal = spell_expr_path(literal.clone(), &scope, tree);
+        if literal.open {
+          cx.report(refused(
+            DiagnosticKind::InvalidRustType,
+            *at,
+            format!(
+              "write the path without `{}`, which rustc infers",
+              scope.join("`, `")
+            ),
+          ));
+        } else {
+          self.lack(key, literal.missing);
+          let arguments = Arguments {
+            main: *at,
+            function: *at,
+            constness: said.literal_const.unwrap_or(*at),
+          };
+          let fact = Fact::Literal(literal.what, said.literal_const.is_some());
+          let stated = Stated::schema(fact, origin, arguments);
+          self.state(cx, ledger, key, &ty, stated, *at);
+        }
+      }
+
+      if let Some(at) = said.collection
+        && let Some(collection) = def.collection()
+      {
+        let stated = Stated::schema(Fact::Collection(collection), origin, Arguments::one(at));
+        self.state(cx, ledger, key, &ty, stated, at);
+      }
+    }
+  }
+
+  /// Records what the options' [`TypeFacts`](crate::TypeFacts) say.
+  fn add_api(
+    &mut self,
+    cx: &mut Cx<'_>,
+    tree: &Tree,
+    options: &CodegenOptions,
+    ledger: &mut Ledger<'_>,
+  ) {
+    let model = cx.model();
+    let at = package_source(model, model.root_package());
+    for said in options.type_facts() {
+      let key = match said.args {
+        None => canonical(&reparse::<Type>(&said.ty)),
+        Some(args) => canonical_path(&reparse::<Path>(&said.ty), args),
+      };
+      let mut facts = Vec::new();
+      if let Some((view, via, is_const)) = &said.view {
+        let view = spell_type(reparse(view), &[], tree);
+        let via = spell_expr_path(reparse(via), &[], tree);
+        self.lack(&key, view.missing.or(via.missing));
+        facts.push(Fact::View(PinnedView::new(view.what, via.what), *is_const));
+      }
+      if said.copy {
+        facts.push(Fact::Copy);
+      }
+      if let Some((literal, is_const)) = &said.literal {
+        let literal = spell_expr_path(reparse(literal), &[], tree);
+        self.lack(&key, literal.missing);
+        facts.push(Fact::Literal(literal.what, *is_const));
+      }
+      if let Some(collection) = said.collection {
+        facts.push(Fact::Collection(collection));
+      }
+      if said.default {
+        facts.push(Fact::Default(true));
+      }
+      for fact in facts {
+        let stated = Stated {
+          fact,
+          origin: Origin::Api,
+          at: None,
+        };
+        self.state(cx, ledger, &key, &said.ty, stated, at);
+      }
+      for text in &said.field_attrs {
+        // The setter parsed it.
+        let parsed = Attribute::parse_outer.parse_str(text).unwrap_or_default();
+        let info = self.entries.entry(key.clone()).or_default();
+        for attr in parsed {
+          if !info.field_attrs.contains(&attr) {
+            info.field_attrs.push(attr);
+          }
+        }
+      }
+    }
+  }
+
+  /// Records that what is recorded of `key` names `missing`, which the tree's tier has no path for.
+  fn lack(&mut self, key: &TypeKey, missing: Option<Heap>) {
+    if missing.is_some() {
+      let info = self.entries.entry(key.clone()).or_default();
+      info.missing = info.missing.or(missing);
+    }
+  }
+
+  /// Adds `new`, a fact of the type `key`, which is written `ty`: recorded when nothing states it,
+  /// passed over when it is stated alike, and a `fact-conflict` when it is stated otherwise, at
+  /// `package` when neither is the schema's.
+  fn state<'m>(
+    &mut self,
+    cx: &mut Cx<'_>,
+    ledger: &mut Ledger<'m>,
+    key: &TypeKey,
+    ty: &str,
+    new: Stated<'m>,
+    package: Location,
+  ) {
+    let slot = (key.clone(), new.fact.slot());
+    match ledger.get(&slot) {
+      Some(old) if old.fact.same(&new.fact) => {}
+      Some(old) => cx.report(conflict(ty, old, &new, package)),
+      None => {
+        new
+          .fact
+          .record(self.entries.entry(key.clone()).or_default());
+        ledger.insert(slot, new);
+      }
+    }
+  }
+
   /// Looks up a fact directly by canonical [`TypeKey`].
   pub(crate) fn get(&self, key: &TypeKey) -> Option<&TypeInfo> {
     self.entries.get(key)
-  }
-
-  /// Records `info` for the type `key`.
-  pub(crate) fn insert(&mut self, key: TypeKey, info: TypeInfo) {
-    self.entries.insert(key, info);
   }
 
   /// Looks up what is recorded about `ty`: first by its exact canonical key, then by its outer
@@ -782,6 +1092,51 @@ impl Facts {
     }
     outer_canonical_path(ty).and_then(|key| self.entries.get(&key))
   }
+}
+
+/// A report of `kind` at `at`.
+fn refused(kind: DiagnosticKind, at: Location, message: String) -> Diagnostic {
+  Diagnostic::builder(kind.code(), at)
+    .severity(kind.severity())
+    .message(message)
+    .build()
+}
+
+/// The form two spellings of one function are equal in: no leading `::`, the type it is of in
+/// [`canonical`] form, and `<T>::f` and `T::f` as one path.
+pub(crate) fn canonical_expr_path(path: &ExprPath) -> String {
+  let mut segments: Vec<PathSegment> = match &path.qself {
+    None => Vec::new(),
+    Some(qself) => match unwrap_parens(&qself.ty) {
+      Type::Path(TypePath {
+        qself: None, path, ..
+      }) if qself.as_token.is_none() => path.segments.iter().cloned().collect(),
+      // A trait's function, or one of a type that is no path, is as it is written.
+      ty => {
+        return format!("<{}> {}", canonical(ty).as_str(), path.to_token_stream());
+      }
+    },
+  };
+  segments.extend(path.path.segments.iter().cloned());
+  let Some(last) = segments.pop() else {
+    return String::new();
+  };
+  if segments.is_empty() {
+    return last.into_token_stream().to_string();
+  }
+  let of = Type::Path(TypePath {
+    attrs: Vec::new(),
+    qself: None,
+    path: Path {
+      leading_colon: None,
+      segments: segments.into_iter().collect(),
+    },
+  });
+  format!(
+    "{} :: {}",
+    canonical(&of).as_str(),
+    last.into_token_stream()
+  )
 }
 
 #[inline(never)]
@@ -830,6 +1185,7 @@ fn insert_packvec_utf8(entries: &mut BTreeMap<TypeKey, TypeInfo>) {
       literal_const: false,
       collection: None,
       field_attrs: Vec::new(),
+      missing: None,
     },
   );
 }
@@ -852,6 +1208,7 @@ fn insert_packvec_bytes(entries: &mut BTreeMap<TypeKey, TypeInfo>) {
       literal_const: false,
       collection: None,
       field_attrs: Vec::new(),
+      missing: None,
     },
   );
 }
@@ -875,6 +1232,7 @@ fn insert_collection_entry(
       literal_const: false,
       collection: Some(collection),
       field_attrs: Vec::new(),
+      missing: None,
     },
   );
 }
@@ -925,6 +1283,7 @@ fn insert_std_string(entries: &mut BTreeMap<TypeKey, TypeInfo>, string_path: Pat
       literal_const: false,
       collection: None,
       field_attrs: Vec::new(),
+      missing: None,
     },
   );
 }
@@ -947,6 +1306,7 @@ fn insert_std_vec_u8(entries: &mut BTreeMap<TypeKey, TypeInfo>, vec_path: Path) 
       literal_const: false,
       collection: None,
       field_attrs: Vec::new(),
+      missing: None,
     },
   );
 }

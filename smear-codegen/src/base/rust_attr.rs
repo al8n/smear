@@ -40,7 +40,7 @@ pub(crate) struct RustAttrs {
   names: BTreeMap<Place, Ident>,
   items: BTreeMap<MemberId, (Ident, Location)>,
   defaults: BTreeMap<MemberId, (Expr, Location)>,
-  /// Part 2 reads a scalar's view, literal constructor and collection fact.
+  /// What each scalar's `@rust` says of its Rust type.
   scalars: BTreeMap<DefId, ScalarFacts>,
   /// What `@rust(presence:)` says at each place that writes it, and that it applies at.
   written_presence: BTreeMap<Place, bool>,
@@ -50,16 +50,24 @@ pub(crate) struct RustAttrs {
   read: BTreeSet<Place>,
 }
 
-/// Part 2's arguments of one scalar's `@rust`, parsed.
+/// The arguments of one scalar's `@rust` that say something of its Rust type, parsed, each with
+/// where it stands. A flag is kept when it is `true`: `false` says what leaving it out says.
 #[derive(Default)]
-struct ScalarFacts {
-  view: Option<Type>,
-  via: Option<ExprPath>,
-  via_const: bool,
-  copy: bool,
-  literal: Option<ExprPath>,
-  literal_const: bool,
-  collection: bool,
+pub(crate) struct ScalarFacts {
+  /// `view:`, the type the Rust type views as.
+  pub(crate) view: Option<(Type, Location)>,
+  /// `via:`, the function that makes the view.
+  pub(crate) via: Option<(ExprPath, Location)>,
+  /// `viaConst: true`.
+  pub(crate) via_const: Option<Location>,
+  /// `copy: true`.
+  pub(crate) copy: Option<Location>,
+  /// `literal:`, the function that makes the Rust type from a literal's text.
+  pub(crate) literal: Option<(ExprPath, Location)>,
+  /// `literalConst: true`.
+  pub(crate) literal_const: Option<Location>,
+  /// `collection: true`.
+  pub(crate) collection: Option<Location>,
 }
 
 impl RustAttrs {
@@ -81,6 +89,11 @@ impl RustAttrs {
   /// The expression `@rust(default:)` gives the field or input field `member`.
   pub(crate) fn default(&self, member: MemberId) -> Option<&Expr> {
     self.defaults.get(&member).map(|(expr, _)| expr)
+  }
+
+  /// What each scalar's `@rust` says of its Rust type, in id order.
+  pub(crate) fn scalars(&self) -> impl Iterator<Item = (DefId, &ScalarFacts)> {
+    self.scalars.iter().map(|(&def, facts)| (def, facts))
   }
 
   /// Whether the input field `member` tells absent from null, by its own `@rust(presence:)` or its
@@ -353,20 +366,22 @@ impl RustAttrs {
       }
       ("view", Value::Text(text)) => {
         let view = parse::<Type>(one, text, "a type")?;
-        self.scalar(place).view = Some(view);
+        self.scalar(place).view = Some((view, one.at));
       }
       ("via", Value::Text(text)) => {
         let via = parse::<ExprPath>(one, text, "a path")?;
-        self.scalar(place).via = Some(via);
+        self.scalar(place).via = Some((via, one.at));
       }
       ("literal", Value::Text(text)) => {
         let literal = parse::<ExprPath>(one, text, "a path")?;
-        self.scalar(place).literal = Some(literal);
+        self.scalar(place).literal = Some((literal, one.at));
       }
-      ("viaConst", Value::Flag(flag)) => self.scalar(place).via_const = *flag,
-      ("copy", Value::Flag(flag)) => self.scalar(place).copy = *flag,
-      ("literalConst", Value::Flag(flag)) => self.scalar(place).literal_const = *flag,
-      ("collection", Value::Flag(flag)) => self.scalar(place).collection = *flag,
+      ("viaConst", Value::Flag(flag)) => self.scalar(place).via_const = flag.then_some(one.at),
+      ("copy", Value::Flag(flag)) => self.scalar(place).copy = flag.then_some(one.at),
+      ("literalConst", Value::Flag(flag)) => {
+        self.scalar(place).literal_const = flag.then_some(one.at);
+      }
+      ("collection", Value::Flag(flag)) => self.scalar(place).collection = flag.then_some(one.at),
       ("presence", Value::Flag(flag)) => {
         self.written_presence.insert(place, *flag);
       }

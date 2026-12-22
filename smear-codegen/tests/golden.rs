@@ -541,3 +541,25 @@ fn unions() {
     assert_eq!(variants("Edge"), ["A", "PageA"]);
   });
 }
+
+#[test]
+fn facts() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("facts", options, |file| {
+    let items = app_module(file);
+    let news: Vec<bool> = items
+      .iter()
+      .filter_map(|item| match item {
+        syn::Item::Impl(imp) if imp.trait_.is_none() => Some(&imp.items),
+        _ => None,
+      })
+      .flatten()
+      .filter_map(|item| match item {
+        syn::ImplItem::Fn(f) if f.sig.ident == "new" => Some(f.sig.constness.is_some()),
+        _ => None,
+      })
+      .collect();
+    // `Price::new` calls a `const fn` alone, and `Page::new` does not.
+    assert_eq!(news, [true, false]);
+  });
+}

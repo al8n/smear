@@ -173,6 +173,16 @@ const ROWS: &[Row] = &[
       listed(n, |_| String::from("null"))
     ))
   }),
+  ("scalars with facts, each used by one field", MANY, |n| {
+    one_with_base(&format!(
+      "{} input Q {{ {} }}",
+      each(n, |i| format!(
+        "scalar S{i} @extern(lang: \"rust\", type: \"crate::S{i}\") \
+         @rust(copy: true, literal: \"crate::s\")"
+      )),
+      each(n, |i| format!("f{i}: S{i}! = 1"))
+    ))
+  }),
   ("generic definitions before a `Presence`", MANY, |n| {
     one_with_base(&format!(
       "{} input I{n}<T> {{ v: T @rust(presence: true) }} input Q {{ a: I0<Int> }}",

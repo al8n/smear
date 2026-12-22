@@ -14,7 +14,7 @@ use vitrina_codegen::ViewSpec;
 use crate::{
   DiagnosticKind, GenCx, Generator, Plan, Position, RoleView, RustType, Shape, TypeInfo,
   externs::unsteady_scalar,
-  facts::{Facts, TypeKey},
+  facts::Facts,
   held::Spelling,
   interfaces::NoValue,
   outline::{Outline, package_of},
@@ -87,13 +87,12 @@ type Written<'m> = BTreeMap<DefId, (&'m str, Location)>;
 impl Routes {
   /// Reads and validates every schema `@repr(for:, lang: "rust", type:)`, every user scalar's
   /// `@extern(lang: "rust", type:)` and every type `plan` holds a definition as, once, spelled for
-  /// `tree`'s tier, before Stage 7. What the plan knows of those types joins `facts`.
+  /// `tree`'s tier, before Stage 7.
   pub(crate) fn read(
     cx: &mut Cx<'_>,
     tree: &Tree,
     outline: &Outline,
     plan: Option<&Plan<'_>>,
-    facts: &mut Facts,
   ) -> Self {
     let model = cx.model();
     let repr_dir = model.builtins().repr();
@@ -128,7 +127,7 @@ impl Routes {
       }
     }
 
-    let held = read_held(cx, tree, outline, plan, (&schema, &written), facts);
+    let held = read_held(cx, tree, outline, plan, (&schema, &written));
 
     let mut externs = BTreeMap::new();
     for id in model.defs() {
@@ -166,6 +165,14 @@ impl Routes {
     }
   }
 
+  /// The route of the type the plan holds `def` as, when it was read.
+  pub(crate) fn held(&self, def: DefId) -> Option<&Route> {
+    match self.held.get(&def)? {
+      ParsedRoute::Ok(route) => Some(route),
+      ParsedRoute::Invalid => None,
+    }
+  }
+
   /// The routes as `by` sees them.
   pub(crate) const fn seen_by(&self, by: Reader) -> Seen<'_> {
     Seen { routes: self, by }
@@ -191,7 +198,7 @@ impl<'r> Seen<'r> {
   }
 
   /// The route that maps `def`, when its string was read.
-  fn valid(self, def: DefId) -> Option<&'r Route> {
+  pub(crate) fn valid(self, def: DefId) -> Option<&'r Route> {
     match self.route(def)? {
       ParsedRoute::Ok(route) => Some(route),
       ParsedRoute::Invalid => None,
@@ -308,19 +315,16 @@ fn read_route(cx: &mut Cx<'_>, def: Def<'_>, text: &str, at: Location, tree: &Tr
 
 /// Reads what `plan` holds each definition as, reporting what refuses it: a type the tree cannot
 /// spell, or another than the one the schema's `@repr(for:)` maps the definition to, whose routes and
-/// strings are given. What the plan knows of a type joins `facts`.
+/// strings are given.
 fn read_held(
   cx: &mut Cx<'_>,
   tree: &Tree,
   outline: &Outline,
   plan: Option<&Plan<'_>>,
   (schema, written): (&BTreeMap<DefId, ParsedRoute>, &Written<'_>),
-  facts: &mut Facts,
 ) -> BTreeMap<DefId, ParsedRoute> {
   let model = cx.model();
   let mut held = BTreeMap::new();
-  // The first definition that is held as each type the plan says something of.
-  let mut told: BTreeMap<TypeKey, (DefId, &TypeInfo)> = BTreeMap::new();
   for (&id, ty) in plan.into_iter().flat_map(Plan::held) {
     let def = model.def(id);
     let (parsed, text) = match ty.spelling() {
@@ -358,51 +362,10 @@ fn read_held(
             .build(),
         );
       }
-      if let Some(info) = ty.info()
-        && let Some(key) = route.fact_key()
-      {
-        let earlier = told.get(key).copied();
-        if let Some((earlier, known)) = earlier {
-          if known != info {
-            cx.report(fact_conflict(def, Some(model.def(earlier)), &text));
-          }
-        } else if route.info(facts).is_some_and(|known| known != info) {
-          cx.report(fact_conflict(def, None, &text));
-        } else {
-          told.insert(key.clone(), (id, info));
-        }
-      }
     }
     held.insert(id, parsed);
   }
-  for (key, (_, info)) in told {
-    facts.insert(key, info.clone());
-  }
   held
-}
-
-/// The report of facts that differ for the type `text`, which the plan holds `def` as: from those
-/// it gives with `earlier`, or, with none, from the base's own.
-fn fact_conflict(def: Def<'_>, earlier: Option<Def<'_>>, text: &str) -> Diagnostic {
-  let kind = DiagnosticKind::FactConflict;
-  let report = Diagnostic::builder(kind.code(), def.location()).severity(kind.severity());
-  match earlier {
-    Some(earlier) => report
-      .message(format!(
-        "`{}` and `{}` are both held as `{text}`, and the plan knows two different things of it",
-        earlier.name(),
-        def.name()
-      ))
-      .label(earlier.location(), "held as it too")
-      .help("give the type the same `TypeInfo` wherever the plan holds it"),
-    None => report
-      .message(format!(
-        "`{}` is held as `{text}`, and the plan knows other things of it than the base",
-        def.name()
-      ))
-      .help("hold it with no `TypeInfo`: the base knows this type"),
-  }
-  .build()
 }
 
 /// The printed Rust `text`, with no space around a `::`, as a message shows it.
@@ -1119,11 +1082,16 @@ fn report_unresolved(cx: &mut GenCx<'_, '_>, at: Location) {
   cx.report_unresolved(at, "this type did not resolve");
 }
 
-/// Whether the tree's tier has a path for every name of `route` the base knows. A position that
-/// uses a route it has not is `smear::codegen::unsupported` at `at`; a route no position uses is
-/// never asked.
+/// Whether the tree's tier has a path for every name of `route`, and of what is recorded of its
+/// type, that the base knows. A position that uses a route it has not is
+/// `smear::codegen::unsupported` at `at`; a route no position uses is never asked.
+///
+/// What is recorded is what the route answers. A record of one whole instance of a generic scalar,
+/// `crate::Bag<u8>`, is not asked here: rustc reports a name it holds in the file.
 fn check_tier(cx: &mut GenCx<'_, '_>, route: &Route, at: Location) -> bool {
-  let Some(heap) = route.missing() else {
+  let facts = cx.tables().facts();
+  let recorded = || route.info(facts).and_then(TypeInfo::missing);
+  let Some(heap) = route.missing().or_else(recorded) else {
     return true;
   };
   let name = heap.name();
@@ -1133,8 +1101,8 @@ fn check_tier(cx: &mut GenCx<'_, '_>, route: &Route, at: Location) -> bool {
     Diagnostic::builder(kind.code(), at)
       .severity(kind.severity())
       .message(format!(
-        "this position's Rust type names `{name}`, which this tree's tier, `{tier:?}`, has no path \
-         for"
+        "this position's Rust type, or what is recorded of it, names `{name}`, which this tree's \
+         tier, `{tier:?}`, has no path for"
       ))
       .help("name a type the tier has, or raise the tree's tier with `CodegenOptions::with_tier`")
       .build(),

@@ -1,0 +1,24 @@
+use ^::codegen::rust
+
+scalar Cents @extern(lang: "rust", type: "crate::facts_types::Cents")
+  @rust(copy: true, literal: "crate::facts_types::cents", literalConst: true)
+
+scalar Url @extern(lang: "rust", type: "crate::facts_types::Url")
+  @rust(view: "&str", via: "crate::facts_types::Url::as_str", literal: "crate::facts_types::url")
+
+scalar Tagged<T> @extern(lang: "rust", type: "crate::facts_types::Tagged")
+  @rust(literal: "crate::facts_types::tagged")
+
+scalar Table<K, V> @map @extern(lang: "rust", type: "crate::facts_types::Table")
+  @rust(collection: true)
+
+input Price {
+  amount: Cents! = 5
+}
+
+input Page {
+  home: Url! = "https://a.example"
+  price: Cents! = 5
+  tagged: Tagged<Int!>! = "x"
+  table: Table<string, Int!>! @rust(item: "row")
+}

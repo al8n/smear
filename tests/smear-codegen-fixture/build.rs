@@ -448,5 +448,17 @@ fn main() -> Result<(), build::Failed> {
     two_trees(runs, &runs_gen);
   })?;
 
+  // 9. `facts`: what `@rust` says of types of the fixture's own.
+  let facts_dir = Directory::read("facts", "schemas/facts", Layout::Flat, Tier::Std)
+    .expect("schemas/facts is readable");
+  facts_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let facts_gen =
+    Base::new(CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]));
+  let facts_pkg = facts_dir.package();
+  let facts_schema = Schema::new(&facts_gen, &facts_pkg, &[]);
+  build::write(&facts_schema, &Limits::new(), &Options::new(), "facts.rs")?;
+
   Ok(())
 }

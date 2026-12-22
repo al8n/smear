@@ -887,10 +887,18 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let (mut names, scopes) = Names::build(cx, &outline, &rust_attrs, self.options);
     // 5. The tree: its tier, and the paths between its items.
     let tree = Tree::build(model, &outline, &names, self.options);
-    // 2. The facts recorded about Rust types (using the tree's tier for std alternatives), and what
-    // a position that names a definition holds: the plan's types bring facts of their own.
-    let mut facts = Facts::builtin(tree.tier());
-    let routes = Routes::read(cx, &tree, &outline, self.plan, &mut facts);
+    // 2. What a position that names a definition holds, and the facts recorded about Rust types
+    // (using the tree's tier for std alternatives), which the routes' types and the plan's bring.
+    let routes = Routes::read(cx, &tree, &outline, self.plan);
+    let facts = Facts::build(
+      cx,
+      &tree,
+      &outline,
+      &routes,
+      self.plan,
+      &rust_attrs,
+      self.options,
+    );
     // What each interface has beside its trait, and the names of that, which the definitions' come
     // before.
     let interfaces = Interfaces::build(
