@@ -1,10 +1,10 @@
 use ::fulmar::proto::h1::Item;
 
-use super::negotiate;
+use super::{Media, negotiate};
 use crate::{RequestHead, ResponseMedia, fulmar::respond::H1};
 
 /// What a request with these `Accept` lines is answered in, when none would be answered in JSON.
-fn picked(lines: &[&str]) -> Option<ResponseMedia> {
+fn picked(lines: &[&str]) -> Option<Media> {
   let mut request = String::from("GET /graphql HTTP/1.1\r\nHost: x\r\n");
   for line in lines {
     request.push_str(&format!("Accept: {line}\r\n"));
@@ -18,8 +18,8 @@ fn picked(lines: &[&str]) -> Option<ResponseMedia> {
   negotiate(&RequestHead::keep(&view), ResponseMedia::Json)
 }
 
-const JSON: Option<ResponseMedia> = Some(ResponseMedia::Json);
-const GRAPHQL: Option<ResponseMedia> = Some(ResponseMedia::GraphqlResponseJson);
+const JSON: Option<Media> = Some(Media::Json(ResponseMedia::Json));
+const GRAPHQL: Option<Media> = Some(Media::Json(ResponseMedia::GraphqlResponseJson));
 
 #[test]
 fn json_is_picked() {
@@ -90,4 +90,34 @@ fn a_request_that_names_nothing_gets_what_the_options_say() {
     negotiate(&head, ResponseMedia::GraphqlResponseJson),
     GRAPHQL
   );
+}
+
+#[test]
+fn a_stream_is_picked_by_its_name() {
+  let loose = Some(Media::EventStream { exact: false });
+  for accept in [
+    "text/event-stream, application/json",
+    "application/json, text/event-stream",
+    "text/event-stream, text/html",
+    "text/event-stream;q=0.5, application/json;q=0.5",
+    "text/event-stream; charset=utf-8",
+    "text/event-stream, */*",
+  ] {
+    assert_eq!(picked(&[accept]), loose, "{accept:?}");
+  }
+  let exact = Some(Media::EventStream { exact: true });
+  for accept in ["text/event-stream", " Text/Event-Stream "] {
+    assert_eq!(picked(&[accept]), exact, "{accept:?}");
+  }
+  for accept in [
+    "text/event-stream;q=0.5, application/json",
+    "text/event-stream;q=0, */*",
+    "text/event-stream; charset=latin1, application/json",
+    "text/*, */*;q=0.1",
+  ] {
+    assert_eq!(picked(&[accept]), JSON, "{accept:?}");
+  }
+  for accept in ["text/event-stream;q=0", "text/*"] {
+    assert_eq!(picked(&[accept]), None, "{accept:?}");
+  }
 }

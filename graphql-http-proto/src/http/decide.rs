@@ -3,10 +3,10 @@
 use ::fulmar::proto::http_semantics::{auth, grammar::list_elements, media::media_type};
 
 use crate::{
-  Event, LimitKind, Options, RequestHead, ResponseMedia,
+  Event, LimitKind, Options, RequestHead,
   http::{
     exchange::{Content, expectations},
-    negotiate::negotiate,
+    negotiate::{Media, negotiate},
     origin::{Admission, Cors, admit},
     route::Route,
     status::{Answer, Field, ReplyHead, Status, vary},
@@ -18,8 +18,8 @@ use crate::{
 pub(crate) struct Decision {
   /// What every answer to the request states.
   pub(crate) reply: ReplyHead,
-  /// The media type to answer it in, or the answer to a request that is refused.
-  pub(crate) verdict: Result<ResponseMedia, Refused>,
+  /// What to answer it in, or the answer to a request that is refused.
+  pub(crate) verdict: Result<Media, Refused>,
 }
 
 /// The answer to a request that its head alone refuses.
@@ -67,7 +67,7 @@ pub(crate) fn decide(
   let preflight = head.method() == "OPTIONS"
     && head.header("Origin").is_some()
     && head.header("Access-Control-Request-Method").is_some();
-  let routed = |verdict: Result<ResponseMedia, Refused>, cors: Option<Cors>| Decision {
+  let routed = |verdict: Result<Media, Refused>, cors: Option<Cors>| Decision {
     reply: ReplyHead {
       vary: Some(vary(route, preflight)),
       cors,
@@ -114,7 +114,7 @@ fn judge(
   content: Content,
   route: Route,
   options: &Options,
-) -> Result<ResponseMedia, Refused> {
+) -> Result<Media, Refused> {
   let method = head.method();
   if method == "OPTIONS" {
     return Err(Refused::with_field(
