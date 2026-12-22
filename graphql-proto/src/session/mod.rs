@@ -246,6 +246,22 @@ where
     self.slots.by_key(key)
   }
 
+  /// Returns whether `op` is reserved and has not been opened.
+  ///
+  /// `false` for an open operation and for a stale id. [`open`](Self::open) asks this first, and
+  /// refuses with [`OpenRefusal::NotReserved`] on `false`, so a caller with work of its own to do
+  /// before an operation opens can ask before that work.
+  ///
+  /// # Panics
+  ///
+  /// When `op` was minted by another [`Session`].
+  pub fn is_reserved(&self, op: OpId) -> bool {
+    // `get` asserts the id's brand, and finds an open operation only.
+    let is_open = self.slots.get(op).is_some();
+    let entry = self.ops.get(op.index() as usize);
+    !is_open && matches!(entry, Some(SlotState::Reserved(id)) if *id == op)
+  }
+
   /// Pops the next queued [`SessionAction`], if any.
   ///
   /// Any [`SessionAction::SourceDemand`] whose operation has since been cancelled, ended, or
@@ -377,14 +393,12 @@ where
   ) -> Result<OperationKind, OpenRefusal<Sp::Value>> {
     let parts = request.into_parts();
 
-    // Validate the brand immediately (`get` asserts it) and reject an already-open or stale op
-    // before any lookup, coercion, cost check, or slot mutation runs.
-    let is_open = self.slots.get(op).is_some();
-    let idx = op.index() as usize;
-    let is_reserved = matches!(self.ops.get(idx), Some(SlotState::Reserved(id)) if *id == op);
-    if is_open || !is_reserved {
+    // Reject another session's id, by panic, and an already-open or stale op before any lookup,
+    // coercion, cost check, or slot mutation runs.
+    if !self.is_reserved(op) {
       return Err(OpenRefusal::NotReserved);
     }
+    let idx = op.index() as usize;
 
     let (kind, space) = {
       let schema = parts.holder.schema();
