@@ -9,6 +9,7 @@
 use std::{collections::BTreeMap, rc::Rc};
 
 use proc_macro2::Span;
+use quote::ToTokens;
 use smear_compiler::graphqlx::{
   Collection, DefId, Diagnostic, LiteralKind, MemberId, Model, ObjectEntry, TyId, TyKind, ValueId,
   ValueKind,
@@ -23,12 +24,13 @@ use tokora::diagnostic::Location;
 use vitrina_codegen::Family;
 
 use crate::{
-  DiagnosticKind, GenCx, RustType, Shape,
+  DiagnosticKind, GenCx, Place, RustType, Shape,
   kinds::ctor::Start,
   names::methods,
   rust_type::{Leaf, Lower, MapKind, SetKind},
   tree::Heap,
   types::{
+    compact,
     route::{Route, RoutedPrim},
     size,
   },
@@ -1129,6 +1131,9 @@ fn dispatch_generated(
       results.push(ValueResult::new(expr, true, depth));
       Ok(())
     }
+    ValueKind::Object(_) if cx.place(def_id) == Place::OtherCrate => {
+      Err(value_elsewhere(cx, def_id, value.location()))
+    }
     ValueKind::Object(entries) => {
       // The literal writes its type's arguments, which may be larger than any position's: each
       // level of a chain can double them. Asked before either arm writes one.
@@ -1580,6 +1585,26 @@ fn ty_mentions_param(model: &Model, root_ty: TyId) -> bool {
     }
   }
   false
+}
+
+/// `smear::codegen::unlowered-value` at the literal `at` of `def`, whose item another crate holds.
+fn value_elsewhere(cx: &GenCx<'_, '_>, def: DefId, at: Location) -> Refused {
+  let path = cx
+    .path_to(def)
+    .map(|path| compact(&path.to_token_stream().to_string()))
+    .unwrap_or_default();
+  let kind = DiagnosticKind::UnloweredValue;
+  Refused::report(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(format!(
+        "this default builds a value of `{}`, whose item is elsewhere, at `{path}`: this release \
+         builds values of the items it writes",
+        cx.model().def(def).name()
+      ))
+      .help("leave the default out, and set the value in Rust")
+      .build(),
+  )
 }
 
 /// `smear::codegen::unlowered-value` at `value_id`, with the help its kind of value needs.

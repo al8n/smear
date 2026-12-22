@@ -12,9 +12,10 @@ use tokora::diagnostic::Location;
 
 use crate::{
   DiagnosticKind, GenCx, Generator, Plan, Position, RustType, TypeInfo,
+  externs::unsteady_scalar,
   facts::{Facts, TypeKey},
   held::Spelling,
-  outline::Outline,
+  outline::{Outline, package_of},
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
   tree::{Heap, Tree},
   walk::{Disposition, LeftOut},
@@ -63,6 +64,9 @@ pub(crate) enum Reader {
   Run,
   /// The whole program, for what no one run decides: all but the plan's.
   Program,
+  /// A stated package, for what every tree that names its items must read alike: each scalar's own
+  /// `@extern` alone.
+  Shipped,
 }
 
 /// [`Routes`] as one [`Reader`] sees them.
@@ -134,7 +138,16 @@ impl Routes {
         .application()
         .and_then(|app_id| type_arg_location(model, app_id))
         .unwrap_or_else(|| def.location());
-      externs.insert(id, read_route(cx, def, ext.r#type(), at, tree));
+      let route = read_route(cx, def, ext.r#type(), at, tree);
+      let package = package_of(model, def);
+      if let ParsedRoute::Ok(route) = &route
+        && let Some(path) = outline.stated(package)
+        && !(schema.contains_key(&id) || held.contains_key(&id))
+        && let Some(report) = unsteady_scalar(def, model.package(package).name(), path, route, at)
+      {
+        cx.report(report);
+      }
+      externs.insert(id, route);
     }
 
     Self {
@@ -164,13 +177,12 @@ impl<'r> Seen<'r> {
       externs,
       ..
     } = self.routes;
-    let held = match self.by {
-      Reader::Run => held.get(&def),
-      Reader::Program => None,
+    let ours = match self.by {
+      Reader::Run => held.get(&def).or_else(|| schema.get(&def)),
+      Reader::Program => schema.get(&def),
+      Reader::Shipped => None,
     };
-    held
-      .or_else(|| schema.get(&def))
-      .or_else(|| externs.get(&def))
+    ours.or_else(|| externs.get(&def))
   }
 
   /// The route that maps `def`, when its string was read.
@@ -1027,7 +1039,7 @@ fn report_unsupported(cx: &mut GenCx<'_, '_>, at: Location, message: &'static st
 fn report_no_item(cx: &mut GenCx<'_, '_>, def: Def<'_>, at: Location) {
   let disposition = cx.tables().disposition(def.id());
   let why = match disposition {
-    Disposition::Emit(_) => return,
+    Disposition::Emit(_) | Disposition::Extern(_) => return,
     Disposition::Skip => {
       "it is one of smear's or GraphQL's own definitions, which this release gives no Rust type"
     }

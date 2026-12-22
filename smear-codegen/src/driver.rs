@@ -22,10 +22,11 @@ use crate::{
   RustType, TypeInfo,
   base::{self, Lookups, RustAttrs},
   cx::Reports,
+  externs,
   facts::Facts,
   kinds::{ctor::Ctors, derives_serde, enumeration, families::Claims, members::Members, one_of},
   names::Names,
-  outline::{self, Outline},
+  outline::{self, Outline, package_of},
   print::{self, Emitted},
   run::generate_run,
   tree::{self, Tree},
@@ -609,7 +610,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let rust_attrs = RustAttrs::read(cx, lookups);
     // 3. What the run decided: every later stage reads it, the names first.
     let program = walk::dispositions(model, cx.sources(), &self.holders);
-    let outline = Outline::settle(cx, program, self.plan);
+    let outline = Outline::settle(cx, program, self.plan, self.options);
     // 4. The Rust names, and every namespace's collisions.
     let names = Names::build(cx, &outline, &rust_attrs, self.options);
     // 5. The tree: its tier, and the paths between its items.
@@ -624,6 +625,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       self.tables = None;
       return;
     }
+    externs::check_items(cx, &outline, &routes);
     // 6. Bounded, held-by-value and B-tree-keyed type parameters across generic definitions.
     let generics = Generics::build(model, &outline, &rust_attrs, &routes, &facts, &sizes);
     let members = Members::build(model, &outline, &rust_attrs);
@@ -753,9 +755,15 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       return;
     };
     let def = cx.model().def(id);
+    // Its package's own run calls the hooks for it, and reports what is left out.
+    if tables.outline().is_elsewhere(package_of(cx.model(), def)) {
+      return;
+    }
     let mut cx = GenCx::new(cx, tables, options, Some(def.module()), &self.reports);
     let mut items = match tables.disposition(id) {
-      Disposition::Skip | Disposition::LeftOut(LeftOut::Metadata | LeftOut::Planned) => return,
+      Disposition::Skip
+      | Disposition::LeftOut(LeftOut::Metadata | LeftOut::Planned)
+      | Disposition::Extern(_) => return,
       Disposition::LeftOut(LeftOut::TypeRef) => {
         let kind = DiagnosticKind::LeftOut;
         cx.report(

@@ -118,6 +118,12 @@ impl Names {
         modules.push(None);
         continue;
       }
+      let elsewhere = outline.is_elsewhere(pkg_id);
+      // The root module of a package whose items are elsewhere is its stated path.
+      if elsewhere && module.parent().is_none() {
+        modules.push(None);
+        continue;
+      }
       let (raw, what) = match module.path().last() {
         Some(&segment) => (model.name(segment), "module"),
         None => (package.name(), "package"),
@@ -130,6 +136,11 @@ impl Names {
         modules.push(None);
         continue;
       };
+      // Its names are of another tree, whose own run reports what collides there.
+      if elsewhere {
+        modules.push(Some(safe));
+        continue;
+      }
       let scope = match module.parent() {
         Some(parent) => module_scopes.entry(parent).or_default(),
         None => &mut root_scope,
@@ -158,8 +169,10 @@ impl Names {
     let mut camel_allows = BTreeSet::new();
 
     for id in model.defs() {
-      let Disposition::Emit(kind) = outline.disposition(id) else {
-        continue;
+      let (kind, elsewhere) = match outline.disposition(id) {
+        Disposition::Emit(kind) => (kind, false),
+        Disposition::Extern(kind) => (kind, true),
+        _ => continue,
       };
       if kind == Kind::Other {
         continue;
@@ -169,6 +182,23 @@ impl Names {
         Some(override_ident) => Some(SafeIdent::from_override(def.name(), override_ident.clone())),
         None => SafeIdent::as_written(def.name()),
       };
+      if elsewhere {
+        match def_name {
+          None => collide::no_identifier(cx, def.name(), "definition", def.location(), HELP_ESCAPE),
+          Some(safe) => {
+            defs.insert(id, safe);
+          }
+        }
+        // A default names an enum's value. Nothing here names a field or a type parameter.
+        if kind == Kind::Enum {
+          for &value in outline.schema_members(id) {
+            if let Some(safe) = variant_name(cx, model, rust_attrs, value, "enum value") {
+              variants.insert(value, safe);
+            }
+          }
+        }
+        continue;
+      }
       match def_name {
         None => collide::no_identifier(cx, def.name(), "definition", def.location(), HELP_ESCAPE),
         Some(safe) => {
@@ -404,6 +434,29 @@ fn name_fields(
   }
 }
 
+/// The name of the variant `id` in UpperCamelCase (or its `@rust(name:)` escape); `None` after a
+/// report.
+fn variant_name(
+  cx: &mut Cx<'_>,
+  model: &Model,
+  rust_attrs: &RustAttrs,
+  id: MemberId,
+  what: &str,
+) -> Option<SafeIdent> {
+  let member = model.member(id);
+  let safe = match rust_attrs.name(Place::Member(id)) {
+    Some(override_ident) => Some(SafeIdent::from_override(
+      member.name(),
+      override_ident.clone(),
+    )),
+    None => SafeIdent::upper_camel_case(member.name()),
+  };
+  if safe.is_none() {
+    collide::no_identifier(cx, member.name(), what, member.location(), HELP_ESCAPE);
+  }
+  safe
+}
+
 /// Names every variant in `ids` in UpperCamelCase (or its `@rust(name:)` escape), checking
 /// collisions in member order.
 fn name_variants(
@@ -417,15 +470,7 @@ fn name_variants(
   let mut scope = Scope::new();
   for &id in ids {
     let member = model.member(id);
-    let safe = match rust_attrs.name(Place::Member(id)) {
-      Some(override_ident) => Some(SafeIdent::from_override(
-        member.name(),
-        override_ident.clone(),
-      )),
-      None => SafeIdent::upper_camel_case(member.name()),
-    };
-    let Some(safe) = safe else {
-      collide::no_identifier(cx, member.name(), what, member.location(), HELP_ESCAPE);
+    let Some(safe) = variant_name(cx, model, rust_attrs, id, what) else {
       continue;
     };
     if scope.claim(

@@ -22,6 +22,8 @@ pub(crate) enum Disposition {
   Unsupported(Refusal),
   /// Emitted through its kind's hook, then `extra_items`.
   Emit(Kind),
+  /// Held elsewhere, since its package is stated: named at its place there, and not written.
+  Extern(Kind),
 }
 
 /// Why a definition is left out.

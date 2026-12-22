@@ -8,7 +8,7 @@ use smear_compiler::graphqlx::{DefId, MemberId, Model};
 use syn::{GenericArgument, Ident, Item, Path, PathArguments, Type, ext::IdentExt, parse_quote};
 
 use crate::{
-  CodegenOptions, RustType,
+  CodegenOptions, Place, RustType,
   facts::{self, TypeKey, canonical, canonical_path},
   names::{Names, is_camel_case},
   outline::Outline,
@@ -65,6 +65,7 @@ impl Identity {
         from: None,
         qualified: None,
       },
+      outline,
       generics,
       generated: BTreeSet::new(),
       paths: BTreeMap::new(),
@@ -162,6 +163,7 @@ impl Identity {
 struct Collector<'a> {
   /// The speller at the tree's root, where the impls stand.
   render: Render<'a>,
+  outline: &'a Outline,
   generics: &'a Generics,
   /// The generated items reached.
   generated: BTreeSet<DefId>,
@@ -230,6 +232,14 @@ impl Collector<'_> {
     match inner {
       // `P` and `P!` reach no key: `P` is bounded instead.
       Lower::Leaf(Leaf::Param { .. }) => {}
+      // Its type parameters have no name in this tree, and it bounds none.
+      Lower::Leaf(Leaf::Generated { def, args })
+        if !args.is_empty() && self.outline.place(*def) == Place::OtherCrate =>
+      {
+        if let Some((path, args)) = self.render.applied(inner) {
+          self.record_path(path, args.len());
+        }
+      }
       Lower::Leaf(Leaf::Generated { def, .. }) => {
         if self.generated.insert(*def) {
           self.pending.push(Pending::Generated(*def));

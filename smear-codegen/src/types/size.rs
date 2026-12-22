@@ -14,7 +14,7 @@ use tokora::diagnostic::Location;
 use crate::{
   DiagnosticKind,
   fragment::LIMIT,
-  outline::Outline,
+  outline::{Outline, package_of},
   types::position_repr,
   walk::{Disposition, Kind},
 };
@@ -112,17 +112,28 @@ impl Sizes {
 /// Reports each position of an emitted object or input object whose type is not written, and
 /// answers whether there is none: each member with no `@repr(lang: "rust")` of its own, and each
 /// type parameter's default. Each answer stays in `sizes`.
+///
+/// So is each position of a stated package's definitions, a member that the plan leaves out
+/// included: what others read of them is read from their schema alone.
 pub(crate) fn positions_fit(cx: &mut Cx<'_>, outline: &Outline, sizes: &Sizes) -> bool {
   let model = cx.model();
   let mut fit = true;
   for id in model.defs() {
-    let Disposition::Emit(Kind::Object | Kind::InputObject { .. }) = outline.disposition(id) else {
+    let def = model.def(id);
+    let shared = outline.stated(package_of(model, def)).is_some();
+    let (disposition, members) = if shared {
+      (outline.in_program(id), outline.schema_members(id))
+    } else {
+      (outline.disposition(id), outline.members(id))
+    };
+    let (Disposition::Emit(kind) | Disposition::Extern(kind)) = disposition else {
       continue;
     };
-    let def = model.def(id);
+    if !matches!(kind, Kind::Object | Kind::InputObject { .. }) {
+      continue;
+    }
     let defaults = def.type_params().filter_map(|param| param.default());
-    let members = outline
-      .members(id)
+    let members = members
       .iter()
       .map(|&member| model.member(member))
       .filter(|&member| position_repr(model, member).is_none())

@@ -680,11 +680,7 @@ fn placed(output: &Output) -> Vec<(DiagnosticKind, Location, bool)> {
         .copied()
         .find(|kind| kind.code() == report.code())
         .expect("a code of the family");
-      (
-        kind,
-        report.primary(),
-        report.labels().iter().next().is_some(),
-      )
+      (kind, report.primary(), report.labels() > 0)
     })
     .collect()
 }

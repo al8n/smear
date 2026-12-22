@@ -3,14 +3,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use quote::ToTokens;
 use smear_compiler::graphqlx::{
-  Cx, Def, DefId, Diagnostic, Member, MemberId, MemberKind, Model, PackageKind,
+  Cx, Def, DefId, Diagnostic, Member, MemberId, MemberKind, Model, PackageId, PackageKind,
 };
+use syn::Path;
+use tokora::diagnostic::Location;
 
 use crate::{
-  DiagnosticKind, Plan,
+  CodegenOptions, DiagnosticKind, Plan,
   held::Spelling,
   tree,
+  types::compact,
   walk::{Disposition, LeftOut},
 };
 
@@ -36,23 +40,39 @@ pub(crate) struct Outline {
   schema: Vec<Vec<MemberId>>,
   /// The members of each item the plan leaves one out of.
   kept: BTreeMap<DefId, Vec<MemberId>>,
+  /// Where the items of each stated package are, the root's included.
+  stated: BTreeMap<PackageId, Path>,
+  root: PackageId,
 }
 
 impl Outline {
-  /// Settles what `plan` says over `program`, each definition's disposition with no plan, and
-  /// reports what it may not say. The plan was made from the model `cx` reads.
+  /// Settles what `options` and `plan` say over `program`, each definition's disposition with
+  /// neither, and reports what they may not say. The plan was made from the model `cx` reads.
   pub(crate) fn settle(
     cx: &mut Cx<'_>,
-    program: Vec<Disposition>,
+    mut program: Vec<Disposition>,
     plan: Option<&Plan<'_>>,
+    options: &CodegenOptions,
   ) -> Self {
     let model = cx.model();
+    let root = model.root_package();
+    let stated = read_statements(cx, options);
+    for id in model.defs() {
+      let package = package_of(model, model.def(id));
+      let slot = &mut program[id.get() as usize];
+      if let Disposition::Emit(kind) = *slot
+        && package != root
+        && stated.contains_key(&package)
+      {
+        *slot = Disposition::Extern(kind);
+      }
+    }
     let schema: Vec<Vec<MemberId>> = model
       .defs()
       .into_iter()
       .zip(&program)
       .map(|(id, disposition)| match disposition {
-        Disposition::Emit(kind) => kind
+        Disposition::Emit(kind) | Disposition::Extern(kind) => kind
           .members(model.def(id))
           .into_iter()
           .inspect(|_| {
@@ -69,7 +89,10 @@ impl Outline {
     if let Some(plan) = plan {
       for &def in plan.skipped() {
         let slot = &mut run[def.get() as usize];
-        if matches!(slot, Disposition::Emit(_) | Disposition::NoItem) {
+        if matches!(
+          slot,
+          Disposition::Emit(_) | Disposition::Extern(_) | Disposition::NoItem
+        ) {
           *slot = Disposition::LeftOut(LeftOut::Planned);
         }
       }
@@ -100,6 +123,8 @@ impl Outline {
       program,
       schema,
       kept,
+      stated,
+      root,
     };
     for (&id, held) in plan.into_iter().flat_map(Plan::held) {
       let def = model.def(id);
@@ -110,10 +135,21 @@ impl Outline {
     outline
   }
 
-  /// Whether this tree has a module for the module `def` stands in: smear's own packages have none.
+  /// Whether this tree has a module for the module `def` stands in: smear's own packages have none,
+  /// and neither has one whose items are elsewhere.
   pub(crate) fn has_module(&self, model: &Model, def: Def<'_>) -> bool {
-    let package = model.module(def.module()).package();
-    model.package(package).kind() != PackageKind::BuiltIn
+    let package = package_of(model, def);
+    model.package(package).kind() != PackageKind::BuiltIn && !self.is_elsewhere(package)
+  }
+
+  /// Where the items of `package` are, when the options state it: others name them.
+  pub(crate) fn stated(&self, package: PackageId) -> Option<&Path> {
+    self.stated.get(&package)
+  }
+
+  /// Whether the items of `package` are elsewhere, so that this run writes none.
+  pub(crate) fn is_elsewhere(&self, package: PackageId) -> bool {
+    package != self.root && self.stated.contains_key(&package)
   }
 
   /// `def`'s disposition in this run.
@@ -122,7 +158,8 @@ impl Outline {
     self.run[def.get() as usize]
   }
 
-  /// The same with no plan: for what the whole program decides, and no one run.
+  /// The same with no plan, and by the options alone: for what the whole program decides, and no one
+  /// run.
   pub(crate) fn in_program(&self, def: DefId) -> Disposition {
     self.program[def.get() as usize]
   }
@@ -145,9 +182,65 @@ impl Outline {
   pub(crate) fn place(&self, def: DefId) -> Place {
     match self.disposition(def) {
       Disposition::Emit(_) => Place::Here,
+      Disposition::Extern(_) => Place::OtherCrate,
       _ => Place::Nowhere,
     }
   }
+}
+
+/// The package `def` is of.
+pub(crate) fn package_of(model: &Model, def: Def<'_>) -> PackageId {
+  model.module(def.module()).package()
+}
+
+/// Where the options say the items of each package are, reporting what they may not say.
+fn read_statements(cx: &mut Cx<'_>, options: &CodegenOptions) -> BTreeMap<PackageId, Path> {
+  let model = cx.model();
+  let mut stated = BTreeMap::new();
+  let mut refuse = |at: Location, message: String, help: &'static str| {
+    let kind = DiagnosticKind::ModelError;
+    cx.report(
+      Diagnostic::builder(kind.code(), at)
+        .severity(kind.severity())
+        .message(message)
+        .help(help)
+        .build(),
+    );
+  };
+  for one in options.extern_packages() {
+    let name = one.package();
+    let found = model.packages().into_iter().find(|&package| {
+      let package = model.package(package);
+      package.name() == name && package.kind() != PackageKind::BuiltIn
+    });
+    let Some(package) = found else {
+      refuse(
+        tree::package_source(model, model.root_package()),
+        format!(
+          "the options say where the items of the package `{name}` are, and this program has no such \
+           package"
+        ),
+        "state a package by the name it is supplied under: one of smear's own has no item",
+      );
+      continue;
+    };
+    let path = one.path();
+    match stated.get(&package) {
+      Some(earlier) if *earlier != path => refuse(
+        tree::package_source(model, package),
+        format!(
+          "the options say that the items of the package `{name}` are at `{}`, and at `{}`",
+          compact(&earlier.to_token_stream().to_string()),
+          compact(&path.to_token_stream().to_string())
+        ),
+        "state each package once",
+      ),
+      _ => {
+        stated.insert(package, path);
+      }
+    }
+  }
+  stated
 }
 
 /// The report of a plan that was made from another analysis than the one that holds `model`.

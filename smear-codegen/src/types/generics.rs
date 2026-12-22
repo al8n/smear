@@ -47,6 +47,8 @@ struct Node<'n> {
   members: &'n [MemberId],
   /// Which parameters' defaults its item emits.
   emitted: &'n [bool],
+  /// What its positions hold in place of an item, as whoever wrote it saw it.
+  routes: Seen<'n>,
 }
 
 impl Node<'_> {
@@ -85,8 +87,9 @@ fn mask(model: &Model, nodes: &[Node<'_>]) -> Vec<bool> {
 }
 
 impl Generics {
-  /// Stage 6: computes `bounded`, `held_by_value` and `asks_null` as least fixed points over the
-  /// generic definitions this run writes, and `btree_keyed` over the whole program's.
+  /// Stage 6: computes `bounded` as a least fixed point over the generic definitions this run
+  /// writes; `held_by_value` and `asks_null` over those and the ones held elsewhere, which are read
+  /// from their schema alone; and `btree_keyed` over the whole program's.
   pub(crate) fn build(
     model: &Model,
     outline: &Outline,
@@ -95,50 +98,66 @@ impl Generics {
     facts: &Facts,
     sizes: &Sizes,
   ) -> Self {
-    let generic = |disposition: Disposition, id: DefId| match disposition {
-      Disposition::Emit(Kind::Object) => model.def(id).type_params().next().map(|_| false),
-      Disposition::Emit(Kind::InputObject { one_of }) => {
-        model.def(id).type_params().next().map(|_| one_of)
-      }
+    // Whether a generic struct or value enum is a `@oneOf`, by its disposition.
+    let one_of = |disposition: Disposition| match disposition {
+      Disposition::Emit(Kind::Object) | Disposition::Extern(Kind::Object) => Some(false),
+      Disposition::Emit(Kind::InputObject { one_of })
+      | Disposition::Extern(Kind::InputObject { one_of }) => Some(one_of),
       _ => None,
     };
     // The defaults each generic definition's item emits.
     let emitted: BTreeMap<DefId, Vec<bool>> = model
       .defs()
       .into_iter()
-      .filter(|&id| generic(outline.in_program(id), id).is_some())
+      .filter(|&id| {
+        one_of(outline.in_program(id)).is_some() && model.def(id).type_params().next().is_some()
+      })
       .map(|id| (id, emitted_default_flags(model, model.def(id), sizes)))
       .collect();
-    let written: Vec<Node<'_>> = emitted
-      .iter()
-      .filter_map(|(&def, emitted)| {
-        Some(Node {
-          def,
-          one_of: generic(outline.disposition(def), def)?,
-          members: outline.members(def),
-          emitted,
-        })
+    // The node of `def`, by its disposition: `None` for one with no item.
+    let node = |def: DefId, disposition: Disposition, members, by: Reader| {
+      let elsewhere = matches!(disposition, Disposition::Extern(_));
+      Some(Node {
+        def,
+        one_of: one_of(disposition)?,
+        members: if elsewhere {
+          outline.schema_members(def)
+        } else {
+          members
+        },
+        emitted: &emitted[&def],
+        routes: routes.seen_by(if elsewhere { Reader::Shipped } else { by }),
       })
-      .collect();
+    };
+    let (written, elsewhere): (Vec<Node<'_>>, Vec<Node<'_>>) = emitted
+      .keys()
+      .filter_map(|&def| {
+        node(
+          def,
+          outline.disposition(def),
+          outline.members(def),
+          Reader::Run,
+        )
+      })
+      .partition(|node| matches!(outline.disposition(node.def), Disposition::Emit(_)));
+    let named: Vec<Node<'_>> = written.iter().chain(&elsewhere).copied().collect();
     let program: Vec<Node<'_>> = emitted
-      .iter()
-      .filter_map(|(&def, emitted)| {
-        Some(Node {
+      .keys()
+      .filter_map(|&def| {
+        node(
           def,
-          one_of: generic(outline.in_program(def), def)?,
-          members: outline.schema_members(def),
-          emitted,
-        })
+          outline.in_program(def),
+          outline.schema_members(def),
+          Reader::Program,
+        )
       })
       .collect();
-    let is_written = mask(model, &written);
-    let run = routes.seen_by(Reader::Run);
 
     Self {
-      bounded: bounded(model, rust_attrs, run, &written, &is_written),
-      held_by_value: held_by_value(model, run, facts, &written, &is_written),
-      btree_keyed: btree_keyed(model, routes.seen_by(Reader::Program), sizes, &program),
-      asks_null: asks_null(model, rust_attrs, run, &written, &is_written),
+      bounded: bounded(model, rust_attrs, &written),
+      held_by_value: held_by_value(model, facts, &named),
+      btree_keyed: btree_keyed(model, sizes, &program),
+      asks_null: asks_null(model, rust_attrs, &named),
     }
   }
 
@@ -184,10 +203,9 @@ impl Generics {
 fn bounded(
   model: &Model,
   rust_attrs: &RustAttrs,
-  routes: Seen<'_>,
   written: &[Node<'_>],
-  is_written: &[bool],
 ) -> BTreeMap<DefId, Vec<u32>> {
+  let is_written = mask(model, written);
   let mut facts: BTreeSet<(DefId, u32)> = BTreeSet::new();
   let mut rev: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
   let mut worklist: Vec<(DefId, u32)> = Vec::new();
@@ -201,8 +219,8 @@ fn bounded(
     for (ty, forced) in members.chain(defaults) {
       seed_bounded(
         model,
-        routes,
-        is_written,
+        node.routes,
+        &is_written,
         node.def,
         ty,
         forced,
@@ -222,27 +240,23 @@ fn bounded(
 }
 
 /// 2. The parameters held by value, in O(V + E) via a waiter queue (design §5.3).
-fn held_by_value(
-  model: &Model,
-  routes: Seen<'_>,
-  facts: &Facts,
-  nodes: &[Node<'_>],
-  is_node: &[bool],
-) -> BTreeSet<(DefId, u32)> {
+fn held_by_value(model: &Model, facts: &Facts, nodes: &[Node<'_>]) -> BTreeSet<(DefId, u32)> {
+  let is_node = mask(model, nodes);
   let mut held: BTreeSet<(DefId, u32)> = BTreeSet::new();
-  let mut waiters: BTreeMap<(DefId, u32), Vec<(DefId, TyId)>> = BTreeMap::new();
-  let mut walk: Vec<(DefId, TyId)> = Vec::new();
+  let mut waiters: BTreeMap<(DefId, u32), Vec<(Node<'_>, TyId)>> = BTreeMap::new();
+  let mut walk: Vec<(Node<'_>, TyId)> = Vec::new();
   for node in nodes {
     walk.extend(
       node
         .member_types(model)
         .filter(|&(member, _)| !crate::types::wrap::has_heap(model, model.member(member)))
-        .map(|(_, ty)| (node.def, ty)),
+        .map(|(_, ty)| (*node, ty)),
     );
   }
-  while let Some((owner, ty_id)) = walk.pop() {
+  while let Some((node, ty_id)) = walk.pop() {
     #[cfg(test)]
     crate::steps::tick();
+    let (owner, routes) = (node.def, node.routes);
     match model.ty(ty_id).kind() {
       TyKind::Param(param) if param.def() == owner => {
         let fact = (owner, param.index());
@@ -256,7 +270,7 @@ fn held_by_value(
         let target = named.def();
         if routes.is_routed(target) {
           if routes.holds_args_by_value(model, facts, target) {
-            walk.extend(named.args().iter().map(|&arg| (owner, arg)));
+            walk.extend(named.args().iter().map(|&arg| (node, arg)));
           }
           continue;
         }
@@ -266,9 +280,9 @@ fn held_by_value(
         for (idx, &arg) in named.args().iter().enumerate() {
           let key = (target, idx as u32);
           if held.contains(&key) {
-            walk.push((owner, arg));
+            walk.push((node, arg));
           } else {
-            waiters.entry(key).or_default().push((owner, arg));
+            waiters.entry(key).or_default().push((node, arg));
           }
         }
       }
@@ -284,12 +298,7 @@ fn held_by_value(
 ///
 /// It walks positions that no run writes, such as a member's that every plan leaves out: a type
 /// past the ceiling is passed over.
-fn btree_keyed(
-  model: &Model,
-  routes: Seen<'_>,
-  sizes: &Sizes,
-  nodes: &[Node<'_>],
-) -> BTreeSet<(DefId, u32)> {
+fn btree_keyed(model: &Model, sizes: &Sizes, nodes: &[Node<'_>]) -> BTreeSet<(DefId, u32)> {
   let is_node = mask(model, nodes);
   let mut keyed: BTreeSet<(DefId, u32)> = BTreeSet::new();
   let mut rev: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
@@ -301,7 +310,7 @@ fn btree_keyed(
       if sizes.fits(model, ty) {
         seed_btree_keyed(
           model,
-          routes,
+          node.routes,
           &is_node,
           node.def,
           ty,
@@ -322,10 +331,9 @@ fn btree_keyed(
 fn asks_null(
   model: &Model,
   rust_attrs: &RustAttrs,
-  routes: Seen<'_>,
   nodes: &[Node<'_>],
-  is_node: &[bool],
 ) -> BTreeMap<(DefId, u32), MemberId> {
+  let is_node = mask(model, nodes);
   // The parameter of `owner` that `ty` is, written bare.
   let bare = |owner: DefId, ty: TyId| {
     let ty = model.ty(ty);
@@ -355,7 +363,7 @@ fn asks_null(
   // Each parameter that is passed bare, by the parameter it is passed to.
   let mut passed: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
   for node in nodes {
-    let owner = node.def;
+    let (owner, routes) = (node.def, node.routes);
     let members = node.member_types(model).map(|(_, ty)| ty);
     let defaults = node.default_types(model).map(|(_, ty)| ty);
     let mut stack: Vec<TyId> = members.chain(defaults).collect();

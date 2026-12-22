@@ -8,7 +8,10 @@ use smear_compiler::graphqlx::Tier;
 use syn::{Ident, Path, parse::Parse};
 use tokora::diagnostic::Code;
 
-use crate::keyword::{self, Names};
+use crate::{
+  ExternPackage,
+  keyword::{self, Names},
+};
 
 /// The base's switches for one run: where its directives come from, the names of the tree's
 /// runtime paths and scope marker, its tier, the waived codes and the derives (design §11, §12).
@@ -28,13 +31,14 @@ pub struct CodegenOptions {
   vitrina: String,
   tier: Option<Tier>,
   waived: Vec<Code>,
+  extern_packages: Vec<ExternPackage>,
   derives: Derives,
 }
 
 impl CodegenOptions {
   /// The design's defaults: the base as a package of its own named `codegen`, the scope marker
-  /// `Scope`, vitrina at `::vitrina`, the tree's tier read off what it emits, no code waived, and
-  /// design §11's derives.
+  /// `Scope`, vitrina at `::vitrina`, the tree's tier read off what it emits, no code waived, no
+  /// package stated, and design §11's derives.
   pub fn new() -> Self {
     Self {
       base_form: BaseForm::Package,
@@ -43,6 +47,7 @@ impl CodegenOptions {
       vitrina: String::from("::vitrina"),
       tier: None,
       waived: Vec::new(),
+      extern_packages: Vec::new(),
       derives: Derives::new(),
     }
   }
@@ -143,6 +148,23 @@ impl CodegenOptions {
   #[must_use]
   pub fn with_waived(mut self, codes: impl IntoIterator<Item = Code>) -> Self {
     self.waived = codes.into_iter().collect();
+    self
+  }
+
+  /// The packages whose items one crate holds for every other: a supplied one's, which this run
+  /// names and does not write, or the root's own, which it writes in the form others read.
+  #[inline]
+  pub fn extern_packages(&self) -> &[ExternPackage] {
+    &self.extern_packages
+  }
+
+  /// The same options, stating `packages` in place of those stated before.
+  ///
+  /// A package the program does not have, one of smear's own, and one stated at two paths are each
+  /// `smear::codegen::model-error`.
+  #[must_use]
+  pub fn with_extern_packages(mut self, packages: impl IntoIterator<Item = ExternPackage>) -> Self {
+    self.extern_packages = packages.into_iter().collect();
     self
   }
 
@@ -603,7 +625,7 @@ fn all_printed(paths: impl IntoIterator<Item = Path>) -> Vec<String> {
 }
 
 /// The text an option holds, parsed back as a `T`.
-fn reparse<T: Parse>(text: &str) -> T {
+pub(crate) fn reparse<T: Parse>(text: &str) -> T {
   // An option holds no text but its default, which parses, and what `printed` checked to parse
   // back when it was stored, so this parse cannot fail.
   syn::parse_str(text).expect("an option's text was checked to parse back when it was stored")

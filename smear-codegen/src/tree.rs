@@ -15,7 +15,7 @@ use tokora::diagnostic::Location;
 use crate::{
   CodegenOptions, DiagnosticKind,
   names::Names,
-  outline::Outline,
+  outline::{Outline, package_of},
   print::{self, Emitted},
   walk::Disposition,
 };
@@ -66,6 +66,8 @@ pub(crate) struct Tree {
   modules: Vec<Option<Ident>>,
   /// Each emitted definition's Rust item name, taken from stage 4 (`Names`).
   items: BTreeMap<DefId, Ident>,
+  /// The path to the item of each definition of a package whose items are elsewhere.
+  elsewhere: BTreeMap<DefId, Path>,
 }
 
 impl Tree {
@@ -88,10 +90,18 @@ impl Tree {
 
     let mut inferred = model.package(model.root_package()).tier();
     let mut items = BTreeMap::new();
+    let mut elsewhere = BTreeMap::new();
     for id in model.defs() {
-      let Disposition::Emit(_) = outline.disposition(id) else {
-        continue;
-      };
+      match outline.disposition(id) {
+        Disposition::Emit(_) => {}
+        Disposition::Extern(_) => {
+          if let Some(path) = path_elsewhere(model, outline, names, id) {
+            elsewhere.insert(id, path);
+          }
+          continue;
+        }
+        _ => continue,
+      }
       inferred = inferred.max(model.def(id).tier());
       if let Some(name) = names.def(id) {
         items.insert(id, name.clone());
@@ -102,6 +112,7 @@ impl Tree {
       tier: options.tier().unwrap_or(inferred),
       modules,
       items,
+      elsewhere,
     }
   }
 
@@ -127,7 +138,12 @@ impl Tree {
   /// for `from` and each module above it, and goes down through the package's module and the
   /// module path, even into `from` itself. `None` when `def` has no Rust item, or a name on the way
   /// cannot be written.
+  ///
+  /// An item elsewhere is at one absolute path, from every module.
   pub(crate) fn path_to(&self, model: &Model, from: Option<ModuleId>, def: DefId) -> Option<Path> {
+    if let Some(path) = self.elsewhere.get(&def) {
+      return Some(path.clone());
+    }
     let name = self.items.get(&def)?.clone();
     self.path_in(model, from, model.def(def).module(), name)
   }
@@ -268,6 +284,22 @@ impl Tree {
     }
     out
   }
+}
+
+/// The path to the item of `def`, whose package's items are elsewhere: the stated path, each module
+/// below the package's root, and the item. `None` when a name cannot be written.
+fn path_elsewhere(model: &Model, outline: &Outline, names: &Names, def: DefId) -> Option<Path> {
+  let mut path = outline.stated(package_of(model, model.def(def)))?.clone();
+  let mut down = vec![names.def(def)?.clone()];
+  let mut module = model.module(model.def(def).module());
+  while let Some(parent) = module.parent() {
+    down.push(names.module(module.id())?.clone());
+    module = model.module(parent);
+  }
+  path
+    .segments
+    .extend(down.into_iter().rev().map(syn::PathSegment::from));
+  Some(path)
 }
 
 /// The absolute path to `heap` for `tier`, or `None` when `tier` has none (plan §1 row 22, PG7):

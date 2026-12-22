@@ -8,7 +8,7 @@ use crate::{
   base::RustAttrs,
   kinds::{ctor::is_bare_param, is_deprecated},
   outline::Outline,
-  walk::Disposition,
+  walk::{Disposition, Kind},
 };
 
 /// Facts of the members of the emitted definitions, each of which costs a walk of the directives
@@ -19,14 +19,15 @@ pub(crate) struct Members {
 }
 
 impl Members {
-  /// Reads the members of each definition `outline` emits.
+  /// Reads the members of each definition `outline` emits, and the values of each enum elsewhere,
+  /// which a default may name.
   pub(crate) fn build(model: &Model, outline: &Outline, rust_attrs: &RustAttrs) -> Self {
     let mut members = Self {
       bare: BTreeSet::new(),
       deprecated: BTreeSet::new(),
     };
     for id in model.defs() {
-      let Disposition::Emit(_) = outline.disposition(id) else {
+      let (Disposition::Emit(_) | Disposition::Extern(Kind::Enum)) = outline.disposition(id) else {
         continue;
       };
       for &member in outline.members(id) {

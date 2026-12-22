@@ -175,7 +175,8 @@ impl<'w, 'a> GenCx<'w, 'a> {
 
   /// The path from the module being emitted to `def`'s item, which climbs to the tree's root and
   /// goes down (design §5.6): `self::app::User` from the root module, `super::app::User` from
-  /// `app`, even within `app`, and `super::super::geo::Point` from `app::models`.
+  /// `app`, even within `app`, and `super::super::geo::Point` from `app::models`. The item of a
+  /// stated package is at its absolute path, `::geo::Point`.
   ///
   /// `None` when the definition has no Rust item: a scalar, a directive, or a definition the base
   /// skips, leaves out or refuses.
