@@ -187,6 +187,20 @@ impl PresenceSetters<'_> {
     Conversion::from(func.with_ty(self.inner.clone()))
   }
 
+  /// `common`, for the entry of `clear`, `without` or `take`, with its doc: each leaves the field
+  /// absent, which is not to write its null.
+  fn absent(&self, family: Family, mut common: CommonOptions) -> CommonOptions {
+    let stem = &self.stem;
+    common.set_doc(match family {
+      Family::Without => {
+        format!("Leaves `{stem}` out: absent, not null, and returns `self`.")
+      }
+      Family::Take => format!("Takes `{stem}` out and leaves it absent."),
+      _ => format!("Leaves `{stem}` out: absent, not null."),
+    });
+    common
+  }
+
   /// The options of `maybe_set_x` or `maybe_with_x`, which takes the field's own type.
   fn whole(&self, family: Family, is_const: bool) -> CommonOptions {
     let stem = &self.stem;
@@ -232,6 +246,12 @@ fn build_families(
       common.set_constness(true);
     }
     common
+  };
+
+  // The options of an entry that clears the field, which a `Presence` documents in its own words.
+  let clearing = |family: Family, common: CommonOptions| match presence {
+    Some(presence) => presence.absent(family, common),
+    None => common,
   };
 
   for &(family, is_const) in plan.enabled() {
@@ -282,7 +302,8 @@ fn build_families(
         families.push_with(with);
       }
       Family::Clear => {
-        families.push_clear(ClearSpec::new().with_common(mutator_common(is_const)));
+        let common = clearing(family, mutator_common(is_const));
+        families.push_clear(ClearSpec::new().with_common(common));
       }
       Family::Update => {
         families.push_update(UpdateSpec::new());
@@ -306,10 +327,12 @@ fn build_families(
         }
       },
       Family::Without => {
-        families.push_without(WithoutSpec::new().with_common(mutator_common(is_const)));
+        let common = clearing(family, mutator_common(is_const));
+        families.push_without(WithoutSpec::new().with_common(common));
       }
       Family::Take => {
-        families.push_take(TakeSpec::new());
+        let common = clearing(family, CommonOptions::new());
+        families.push_take(TakeSpec::new().with_common(common));
       }
       Family::Toggle => {
         families.push_toggle(ToggleSpec::new().with_common(mutator_common(is_const)));
