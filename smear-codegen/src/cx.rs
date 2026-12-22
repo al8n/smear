@@ -12,8 +12,12 @@ use tokora::diagnostic::{Diagnose, Location, Severity};
 use vitrina_codegen::{FieldModel, VariantModel};
 
 use crate::{
-  CodegenOptions, DiagnosticKind, Generator, Items, Place, Position, RustType, TypeInfo,
-  driver::Tables, names::TYPENAME, tree, types::render::Render, values::Refused,
+  CodegenOptions, DiagnosticKind, Generator, Items, Layer, Place, Position, RustType, TypeInfo,
+  driver::Tables,
+  names::TYPENAME,
+  tree,
+  types::{layer, render::Render},
+  values::Refused,
 };
 
 /// Set of already-reported unresolved `(source_id, span)` keys shared across stages and hooks.
@@ -265,6 +269,13 @@ impl<'w, 'a> GenCx<'w, 'a> {
   #[inline]
   pub fn field_type(&self, member: MemberId) -> Option<&RustType> {
     self.tables.field_type(member)
+  }
+
+  /// How the schema reads `member`'s type, layer by layer: `None` when it has none, did not
+  /// resolve, or writes out more types than a position may. See [`Layer`](crate::Layer).
+  #[inline]
+  pub fn layers(&self, member: MemberId) -> Option<Layer> {
+    layer::of(self.model(), self.tables, member)
   }
 
   /// The Rust name recorded for the variant that `member` of a union is, or `None` when none is.

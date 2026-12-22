@@ -26,6 +26,7 @@ use crate::{
 pub(crate) mod generics;
 pub(crate) mod identity;
 pub(crate) mod impls;
+pub(crate) mod layer;
 pub(crate) mod recursion;
 pub(crate) mod render;
 pub(crate) mod route;

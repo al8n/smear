@@ -11,8 +11,8 @@ use tokora::diagnostic::Location;
 use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, VariantModel};
 
 use crate::{
-  CodegenOptions, DiagnosticKind, ExternPackage, GenCx, Item, ItemBody, Items, Place, RustType,
-  TypeInfo, driver::Tables, outline::package_of, spans::SpanKind, types::compact,
+  CodegenOptions, DiagnosticKind, ExternPackage, GenCx, Item, ItemBody, Items, Layer, Place,
+  RustType, TypeInfo, driver::Tables, outline::package_of, spans::SpanKind, types::compact,
 };
 
 /// A generator of items beside the layout owner's: it adds items, and changes none.
@@ -177,6 +177,11 @@ impl<'w, 'a> PluginCx<'w, 'a> {
   /// The path from [`module`](Self::module) to the tree's scope marker.
   pub fn scope_path(&self) -> Path {
     self.cx.scope_path()
+  }
+
+  /// How the schema reads `member`'s type, as [`GenCx::layers`](crate::GenCx::layers) answers it.
+  pub fn layers(&self, member: MemberId) -> Option<Layer> {
+    self.cx.layers(member)
   }
 
   /// The Rust name recorded for `def`'s item, or `None` when none is.

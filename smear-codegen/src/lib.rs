@@ -252,6 +252,7 @@ pub use smear_compiler::graphqlx;
 pub use spans::{SpanKind, SpanPart, SpanPlace, SpanSource, SpanTable};
 pub use syn;
 pub use tokora::diagnostic;
+pub use types::layer::Layer;
 pub use vitrina_codegen;
 pub use written::{MemberState, Written, WrittenDef, WrittenMember};
 
