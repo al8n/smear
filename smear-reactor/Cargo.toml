@@ -33,7 +33,7 @@ serde = ["dep:serde", "serde/std", "graphql-http-proto/serde"]
 # The schema of the application that the loop's tests serve.
 smear-compiler = { workspace = true, features = ["std", "graphql"] }
 smear-parser = { workspace = true, features = ["std", "graphql"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "test-util", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 
 [lints]
 workspace = true
