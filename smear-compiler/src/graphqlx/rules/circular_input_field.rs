@@ -72,7 +72,8 @@
 //! a program with type parameters, in two places, each a recorded gap:
 //!
 //! - An alternative that is an open input object type, a field of the OneOf such as `a: Wrap<T>`,
-//!   an open union's among them, or an argument such as the `Wrap<U>` of `Choice<Wrap<U>>`, is finite under a use's arguments
+//!   an open union's among them, or an argument such as the `Wrap<U>` of `Choice<Wrap<U>>`, is
+//!   finite under a use's arguments
 //!   as a substitution of them would say. It is judged with the type parameters it names taken as
 //!   finite instead, which requires no more than any substitution of them would. With
 //!   `input Hard<T> { h: T! }` and `input Choice<T> @oneOf { a: Hard<T> }`,
@@ -117,7 +118,8 @@ use super::one_of;
 ///
 /// It costs, once per walk: one look at each input object's applications, to tell a OneOf; one
 /// pass over each input object's fields, and a fixed number over each union's members, with the
-/// arguments of the open unions among them; each open input object type their complete types hold read once, its arguments once, whichever fields hold it, and a closed one passed over at once;
+/// arguments of the open unions among them; each open input object type their complete types hold
+/// read once, its arguments once, whichever fields hold it, and a closed one passed over at once;
 /// a group made at most once for each open type held, passed on once through each open type held
 /// of its input object, an input object keeping groups naming at most twice its type parameters
 /// and two more; one node for each input object and union and for each instantiation a link requires, each
