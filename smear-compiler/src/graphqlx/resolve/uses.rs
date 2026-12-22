@@ -88,8 +88,8 @@ use crate::graphqlx::{
 
 use super::{
   Bound, ExplicitKey, Failure, FoundTarget, Glob, GlobKey, KindMismatch, Level, Lookup,
-  ModuleWanted, ModuleWithin, NotInModule, Position, Query, Scopes, Target, Wanted, Why, Within,
-  quoted,
+  ModuleWanted, ModuleWithin, NotInModule, Position, Query, Request, Scopes, Target, Wanted, Why,
+  Within, quoted,
 };
 
 /// Resolves every `use` item of `declarations` into `scopes`, module by module, and reports what
@@ -672,14 +672,16 @@ impl<'x> Run<'_, 'x> {
 
   /// Reports `failure`, a path of a `use` item of the module.
   fn fail_now(&mut self, failure: &Failure<'_>) {
-    self.scopes.report(
-      &*self.names,
-      &mut *self.reporter,
-      self.module,
-      Position::Other,
-      &[],
-      failure,
-    );
+    let request = Request {
+      module: self.module,
+      source: SourceId::new(failure.at.source()),
+      wanted: Wanted::Module,
+      position: Position::Other,
+      params: &[],
+    };
+    self
+      .scopes
+      .report(&*self.names, &mut *self.reporter, &request, failure, None);
   }
 
   /// What `head` finds in the module's scope, the bindings and the globs of the item `exclude`
