@@ -17,11 +17,15 @@ use graphql_proto::{
 use smear_compiler::schema::Schema;
 use smear_parser::graphql::{Syntactic, ast::InputValue};
 
+use super::reactor::Uploads;
+
 const SDL: &str = "scalar Upload \
                    type Query { hello: String slow: String users(n: Int!): [User] whoami: String \
-                     pair: Pair panics: String explodes: String take(file: Upload!): String } \
+                     pair: Pair panics: String explodes: String take(file: Upload!): String \
+                     upload(file: Upload!): String all(files: [Upload!]!): String } \
                    type Pair { slow: String must: String! } \
-                   type Mutation { write(v: Int): Int } \
+                   type Mutation { write(v: Int): Int upload(file: Upload!): String \
+                     explodes: String } \
                    type Subscription { ticks: Int shut: Int late: Int breaks: Int } \
                    type User { id: Int }";
 
@@ -30,6 +34,18 @@ const MANY: NonZeroU32 = NonZeroU32::new(10_000_000).unwrap();
 
 /// A field of the application's.
 pub(crate) type Field<'r> = FieldRequest<'r, 'static, Bytes, TestValue, Owned<Bytes>>;
+
+/// The number of the upload that `field` takes.
+pub(crate) fn upload(field: &Field<'_>) -> u32 {
+  let argument = field.arguments().get(0).unwrap();
+  let ArgumentSourceRef::Variable(variable) = argument.source() else {
+    panic!("a file is a variable");
+  };
+  let TestValue::Upload(upload) = variable.value() else {
+    panic!("it is no file");
+  };
+  *upload
+}
 
 /// What `users` and `id` are.
 pub(crate) fn user(field: &Field<'_>) -> TestValue {
@@ -116,10 +132,15 @@ pub(crate) enum TestValue {
   Users(i32),
   /// An object, by its number.
   User(i32),
-  Upload,
+  /// An upload, by its number in the variables.
+  Upload(u32),
+  List(Vec<TestValue>),
 }
 
-pub(crate) struct TestSpace;
+#[derive(Default)]
+pub(crate) struct TestSpace {
+  pub(crate) uploads: Uploads,
+}
 
 impl Build for TestSpace {
   type Value = TestValue;
@@ -148,8 +169,8 @@ impl Build for TestSpace {
     TestValue::Null
   }
 
-  fn list(&mut self, _: Vec<TestValue>) -> TestValue {
-    TestValue::Null
+  fn list(&mut self, items: Vec<TestValue>) -> TestValue {
+    TestValue::List(items)
   }
 
   fn object(&mut self, _: Vec<(&str, TestValue)>) -> TestValue {
@@ -158,7 +179,7 @@ impl Build for TestSpace {
 
   fn custom_scalar(&mut self, _: &str, value: &impl Input) -> Result<TestValue, Refusal> {
     match value.kind() {
-      InputKind::Opaque(_) => Ok(TestValue::Upload),
+      InputKind::Opaque(upload) => Ok(TestValue::Upload(upload)),
       _ => Err(Refusal::new("unsupported")),
     }
   }

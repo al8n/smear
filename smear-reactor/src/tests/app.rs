@@ -176,7 +176,7 @@ impl Resolve<'static, Bytes, TestSpace, RequestContext<TestApp>, Owned<Bytes>> f
 
 impl Handler<TestApp> for Script {
   fn begin(&mut self, _: &RequestContext<TestApp>) -> (TestSpace, TestValue) {
-    (TestSpace, TestValue::Null)
+    (TestSpace::default(), TestValue::Null)
   }
 }
 

@@ -4,6 +4,7 @@ mod accept;
 mod adapter;
 pub(crate) mod app;
 mod ends;
+pub(crate) mod forms;
 mod office;
 mod pace;
 pub(crate) mod pipe;
@@ -11,6 +12,7 @@ mod rig;
 pub(crate) mod schema;
 mod serve;
 mod site;
+mod uploads;
 
 use core::time::Duration;
 

@@ -67,7 +67,7 @@ pub(crate) struct Site {
   pub(crate) office: Office,
   pub(crate) revoker: Revoker,
   trigger: Option<ShutdownTrigger>,
-  serves: JoinHandle<()>,
+  serves: JoinHandle<io::Result<()>>,
 }
 
 /// The other end of one socket.
@@ -145,6 +145,11 @@ impl Site {
   /// Whether `serve` has returned.
   pub(crate) fn is_over(&self) -> bool {
     self.serves.is_finished()
+  }
+
+  /// What `serve` has returned.
+  pub(crate) async fn returned(self) -> io::Result<()> {
+    self.serves.await.unwrap()
   }
 
   /// How many connections were told of as closed.

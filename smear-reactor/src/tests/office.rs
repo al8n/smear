@@ -8,7 +8,8 @@ use std::{
 
 use futures_channel::oneshot;
 use futures_util::{
-  future::ready,
+  StreamExt as _,
+  future::{pending, ready},
   stream::{iter, unfold},
 };
 
@@ -16,10 +17,10 @@ use super::{
   reactor::{
     Answer, AsyncHandler, AuthInput, Authorized, BoxFuture, Bytes, ConnectionId, Denial, Event,
     FieldCx, FieldError, Owned, RequestContext, Revoker, ServerEvent, SourceAnswer, SourceField,
-    Ticket,
+    Ticket, UploadError, UploadHandle, UploadReader, Uploads,
     graphql_proto::{Extensions, Limits},
   },
-  schema::{Field, Member, TestApp, TestSpace, TestValue, user},
+  schema::{Field, Member, TestApp, TestSpace, TestValue, upload, user},
 };
 
 /// How a question is answered.
@@ -66,9 +67,39 @@ pub(crate) struct Book {
   /// How many items `ticks` gave.
   pub(crate) pulled: usize,
   pub(crate) told: Vec<Told>,
+  /// How the upload with a number is read, where a row says so.
+  pub(crate) readers: HashMap<u32, Reads>,
+  /// What each reader got.
+  pub(crate) files: HashMap<u32, Got>,
+  /// The handles that the application keeps.
+  pub(crate) kept: Vec<UploadHandle>,
   /// The answers that were dropped before they were given, by their fields.
   pub(crate) dropped: Vec<String>,
   waiting: HashMap<String, oneshot::Sender<TestValue>>,
+}
+
+/// How a resolver reads its file.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Reads {
+  /// It asks what the part says first.
+  pub(crate) name_first: bool,
+  /// It waits for the row before it reads, by the key `read` and the upload's number.
+  pub(crate) waits: bool,
+  /// It lets go behind this many octets.
+  pub(crate) stops_at: Option<usize>,
+  /// It keeps the handle and reads nothing.
+  pub(crate) keeps: bool,
+  /// It reads on a task of the application's own.
+  pub(crate) on_its_own: bool,
+}
+
+/// What a reader got.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Got {
+  pub(crate) name: Option<String>,
+  pub(crate) octets: Vec<u8>,
+  /// How it ended, once it has.
+  pub(crate) end: Option<Result<(), UploadError>>,
 }
 
 /// The application. Each clone has the same book.
@@ -115,6 +146,85 @@ impl Office {
     self.book().told.iter().filter(|told| is(told)).count()
   }
 
+  /// What the reader of the upload `number` got so far.
+  pub(crate) fn got(&self, number: u32) -> Got {
+    self.book().files.get(&number).cloned().unwrap_or_default()
+  }
+
+  /// Reads the upload `number` as the row says, and answers with its name and its length.
+  fn read(
+    &self,
+    number: u32,
+    handle: UploadHandle,
+  ) -> BoxFuture<'static, Result<TestValue, FieldError<TestValue>>> {
+    let reads = self
+      .book()
+      .readers
+      .get(&number)
+      .copied()
+      .unwrap_or_default();
+    let office = self.clone();
+    if reads.keeps {
+      self.book().kept.push(handle);
+      return Box::pin(ready(Ok(TestValue::Null)));
+    }
+    let gate = reads.waits.then(|| self.held(format!("read{number}")));
+    let answer = async move {
+      let result = office.take(number, handle, reads, gate).await;
+      if !matches!(result, Err(UploadError::Taken)) {
+        office.book().files.entry(number).or_default().end = Some(result);
+      }
+      result.map_err(|error| FieldError::new(error.to_string()))?;
+      let got = office.got(number);
+      let name = got.name.unwrap_or_default();
+      Ok(TestValue::Text(format!("{name}:{}", got.octets.len())))
+    };
+    if reads.on_its_own {
+      tokio::spawn(answer);
+      return Box::pin(pending());
+    }
+    Box::pin(answer)
+  }
+
+  async fn take(
+    &self,
+    number: u32,
+    handle: UploadHandle,
+    reads: Reads,
+    gate: Option<impl Future<Output = TestValue>>,
+  ) -> Result<(), UploadError> {
+    let mut reader = handle.attach()?;
+    if reads.name_first {
+      self.note_name(number, &mut reader).await?;
+    }
+    if let Some(gate) = gate {
+      gate.await;
+    }
+    let mut read = 0;
+    while let Some(octets) = reader.next().await {
+      let octets = octets?;
+      read += octets.len();
+      self.note_octets(number, &octets);
+      if reads.stops_at.is_some_and(|at| read >= at) {
+        return Ok(());
+      }
+    }
+    self.note_name(number, &mut reader).await
+  }
+
+  fn note_octets(&self, number: u32, octets: &[u8]) {
+    let mut book = self.book();
+    let got = book.files.entry(number).or_default();
+    got.octets.extend_from_slice(octets);
+  }
+
+  async fn note_name(&self, number: u32, reader: &mut UploadReader) -> Result<(), UploadError> {
+    let (name, _) = reader.metadata().await?;
+    let name = name.map(|name| String::from_utf8(name.to_vec()).unwrap());
+    self.book().files.entry(number).or_default().name = name;
+    Ok(())
+  }
+
   /// An answer that waits for the row.
   fn held(&self, key: String) -> impl Future<Output = TestValue> + Send + use<> {
     let (sender, receiver) = oneshot::channel();
@@ -147,9 +257,12 @@ fn error(message: &str) -> FieldError<TestValue> {
 type Cx<'c> = FieldCx<'c, Bytes, TestSpace, RequestContext<TestApp>>;
 
 impl AsyncHandler<TestApp> for Office {
-  fn begin(&self, _: &RequestContext<TestApp>) -> (TestSpace, TestValue) {
+  fn begin(&self, _: &RequestContext<TestApp>, uploads: &Uploads) -> (TestSpace, TestValue) {
     self.book().begun += 1;
-    (TestSpace, TestValue::Null)
+    let space = TestSpace {
+      uploads: uploads.clone(),
+    };
+    (space, TestValue::Null)
   }
 
   fn field(&self, cx: &mut Cx<'_>, field: &Field<'_>) -> Answer<TestValue> {
@@ -165,6 +278,11 @@ impl AsyncHandler<TestApp> for Office {
       "whoami" => TestValue::Text(cx.context().principal().name.clone()),
       "pair" => TestValue::User(0),
       "ticks" | "breaks" => field.parent_value().clone(),
+      "upload" => {
+        let number = upload(field);
+        let handle = cx.space().uploads.get(number).unwrap();
+        return Answer::Later(self.read(number, handle));
+      }
       "must" => return Answer::Now(Err(FieldError::new("must"))),
       "panics" => return Answer::Later(Box::pin(panics("a secret"))),
       "explodes" => panic!("a field that panics in the call"),
