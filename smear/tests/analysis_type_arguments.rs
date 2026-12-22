@@ -2970,7 +2970,7 @@ fn a_values_path_outlives_the_block() {
   let model = analysis.model();
   let field = model
     .def(type_def(model, "I"))
-    .members()
+    .input_fields()
     .into_iter()
     .next()
     .expect("the field `e`");
