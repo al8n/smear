@@ -1396,7 +1396,7 @@ impl Coercion<'_, '_, '_> {
     judge: bool,
   ) -> Result<(EvalVal, CachedNode), ExprFail> {
     let source = tree.source;
-    if matches!(raw.kind, RawKind::Refused) {
+    if raw.kind.is_reported() {
       return Err(ExprFail::Silent);
     }
     if let RawKind::Path(row) = raw.kind {

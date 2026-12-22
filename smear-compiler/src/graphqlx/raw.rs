@@ -12,6 +12,13 @@
 //! coercion ends. What coercion reads of a node is kept outside the node, in coercion's own tables,
 //! which the node's one slot indexes.
 //!
+//! A value may write a type before it, `Url("…")` or `Circle<f32> { r: 1 }`: its head. A head is a
+//! type occurrence like any other, a row of the model's one table of them, and so are the type
+//! arguments it writes. The rows of heads are the block at that table's end, which lowering appends
+//! once everything else is lowered, so that every phase that reads the occurrences reads them; the
+//! table keeps the walk's order without them once the last such phase is done. What a node keeps of
+//! its head is a row of the heads here.
+//!
 //! A value a supplied package writes whose literals are more than `Limits::max_values` had left
 //! when lowering came to it is read no further: its tree is one node, a refused one, where the
 //! whole value is written. The budget travels with the trees: lowering spends it on the literals it
@@ -25,9 +32,10 @@ use std::{
 use tokora::{SimpleSpan, diagnostic::Location};
 
 use super::{
-  id::{ApplicationId, DefId, MemberId, ModuleId, Sym, dense},
-  model::{BinaryOp, PathRoot, Run, Segments, UnaryOp},
+  id::{ApplicationId, DefId, MemberId, ModuleId, Sym, TypeExprId, dense},
+  model::{BinaryOp, Model, PathRoot, Run, Segments, UnaryOp},
   resolve::{Failed, Resolved, Root},
+  rules::{Accepted, Meanings, accepts_application},
   types::Counter,
 };
 
@@ -68,11 +76,18 @@ pub(crate) enum RawKind {
   /// A binary operator application: its row of the table's binaries. Its left operand is the node
   /// directly after it, and its right operand starts at the left operand's `after`.
   Binary(u32),
+  /// A typed value, `T(v)`: its head's row of the table's heads. Its one child is the node directly
+  /// after it.
+  // Coercion gives a typed form no meaning yet, so nothing reads which head this is.
+  Typed(#[allow(dead_code)] u32),
+  /// A typed object, `T { … }`: its row of the table's typed objects. Its children are its fields'
+  /// values, in written order.
+  // As for `Typed`.
+  TypedObject(#[allow(dead_code)] u32),
   /// A value lowering did not read: one with its literals past `Limits::max_values`, as the one
-  /// node of its tree, where the whole value is written; a suffixed integer whose width the
-  /// package may not have, reported as `undefined-type`; or a typed form, which lowering reports
-  /// as an item of a kind it does not know, as one node whatever it holds. Coercion makes it one
-  /// unresolved row, and says nothing, lowering having said why.
+  /// node of its tree, where the whole value is written; or a suffixed integer whose width the
+  /// package may not have, reported as `undefined-type`. Coercion makes it one unresolved row, and
+  /// says nothing, lowering having said why.
   Refused,
 }
 
@@ -84,6 +99,13 @@ impl RawKind {
       Self::Float(FloatSpelling { suffix, .. }) => suffix.is_some(),
       _ => false,
     }
+  }
+
+  /// Whether lowering reported this node, so that coercion makes it one unresolved row and says
+  /// nothing of it: a value lowering did not read, or a typed form, which lowering reads and
+  /// reports as an item of a kind it does not know. A typed form's children are never asked about.
+  pub(crate) const fn is_reported(self) -> bool {
+    matches!(self, Self::Refused | Self::Typed(_) | Self::TypedObject(_))
   }
 }
 
@@ -185,6 +207,58 @@ pub(crate) struct RawBinary {
   pub(crate) operator: SimpleSpan,
 }
 
+/// The type a value writes before it.
+#[derive(Clone, Copy)]
+pub(crate) struct RawHead {
+  /// Its occurrence, in the block at the end of the table of occurrences.
+  pub(crate) occurrence: TypeExprId,
+  /// What its name is.
+  // Only coercion can say what a head that names no type is refused for, and it reads none yet.
+  #[allow(dead_code)]
+  pub(crate) names: HeadName,
+  /// The definition whose type parameters are in scope where it is written: `None` for one the
+  /// schema's applications write.
+  pub(crate) owner: Option<HeadOwner>,
+}
+
+/// Where a definition writes a head: [`RawHead`]'s owner.
+#[derive(Clone, Copy)]
+pub(crate) struct HeadOwner {
+  /// The definition.
+  pub(crate) def: DefId,
+  /// The contribution's place among the definition's, its own being the first.
+  pub(crate) part: u32,
+  /// The application on the definition itself, one of whose arguments the head stands in. `None`
+  /// for a head anywhere else, in an argument of a member's application too.
+  pub(crate) application: Option<ApplicationId>,
+}
+
+/// What the name of a head is, as a type is wanted there.
+#[derive(Clone, Copy)]
+pub(crate) enum HeadName {
+  /// A type: a definition's, an alias's, a type parameter, or one of the names of `NonZero`. So is
+  /// a path whose root lowering does not know, which it reported.
+  Type,
+  /// A constant: a name, and no type.
+  Constant,
+  /// A module: a name, and no type.
+  Module,
+  /// Nothing. It is not reported: what to say turns on the type expected, which coercion knows.
+  Nothing,
+}
+
+/// A typed object: [`RawKind::TypedObject`]'s row.
+// Coercion gives a typed form no meaning yet, so nothing reads one.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub(crate) struct RawTypedObject {
+  /// Its head's row of the table's heads.
+  pub(crate) head: u32,
+  /// Its first row of the table's fields, the row of its first field, each later field the next
+  /// row.
+  pub(crate) fields: u32,
+}
+
 /// Metadata kept for a node written inside a `const { … }` block.
 #[derive(Clone, Copy)]
 pub(crate) struct BlockNodeMeta {
@@ -229,12 +303,22 @@ pub(crate) struct RawValues<'p> {
   pub(crate) paths: Vec<RawPath>,
   /// Every path's segments, each a symbol and where it is written, each path's one run.
   pub(crate) segments: Vec<(Sym, SimpleSpan)>,
-  /// Every field an object writes, each object's one run, in written order.
+  /// Every field an object writes, a typed object among them, each object's one run, in written
+  /// order.
   pub(crate) fields: Vec<RawField>,
   /// Every prefix operator application, indexed by [`RawKind::Unary`].
   pub(crate) unaries: Vec<RawUnary>,
   /// Every binary operator application, indexed by [`RawKind::Binary`].
   pub(crate) binaries: Vec<RawBinary>,
+  /// Every head, in the order lowering read them, and so in their occurrences'.
+  pub(crate) heads: Vec<RawHead>,
+  /// Every typed object, indexed by [`RawKind::TypedObject`].
+  pub(crate) typed_objects: Vec<RawTypedObject>,
+  /// The first row of the block of heads: every occurrence from it on is a head's or nested in one.
+  pub(crate) heads_from: TypeExprId,
+  /// The heads that have an owner, by row, sorted by the owner's definition and contribution once
+  /// lowering ends: what [`heads_of`](Self::heads_of) searches.
+  by_owner: Vec<u32>,
   /// Block metadata for nodes inside a `const { … }` block, sorted by node index. Empty (zero
   /// allocations) for programs that write no block.
   pub(crate) block_meta: Vec<(u32, BlockNodeMeta)>,
@@ -272,6 +356,10 @@ impl<'p> RawValues<'p> {
       fields: Vec::new(),
       unaries: Vec::new(),
       binaries: Vec::new(),
+      heads: Vec::new(),
+      typed_objects: Vec::new(),
+      heads_from: TypeExprId::new(0),
+      by_owner: Vec::new(),
       block_meta: Vec::new(),
       trees: Vec::new(),
       leans: false,
@@ -387,6 +475,69 @@ impl<'p> RawValues<'p> {
     index
   }
 
+  /// Appends a typed object of the head `head`, whose fields' rows start at `fields`: its row.
+  pub(crate) fn push_typed_object(&mut self, head: u32, fields: u32) -> u32 {
+    let row = dense(self.typed_objects.len());
+    self.typed_objects.push(RawTypedObject { head, fields });
+    row
+  }
+
+  /// Keeps `heads`, every head the program writes, whose occurrences start at `from`.
+  pub(crate) fn set_heads(&mut self, heads: Vec<RawHead>, from: TypeExprId) {
+    let mut by_owner: Vec<u32> = (0..)
+      .zip(&heads)
+      .filter(|(_, head): &(u32, &RawHead)| head.owner.is_some())
+      .map(|(row, _): (u32, &RawHead)| row)
+      .collect();
+    // A stable sort: one contribution's heads keep the order they are written in.
+    by_owner.sort_by_key(|&row: &u32| place_of(&heads, row));
+    self.heads = heads;
+    self.heads_from = from;
+    self.by_owner = by_owner;
+  }
+
+  /// The heads the contribution `part` of `def` writes, by row, in the order lowering read them: a
+  /// binary search of the heads that have an owner.
+  fn heads_of(&self, def: DefId, part: u32) -> &[u32] {
+    let wanted = Some((def, part));
+    let start = self
+      .by_owner
+      .partition_point(|&row: &u32| place_of(&self.heads, row) < wanted);
+    let end = self
+      .by_owner
+      .partition_point(|&row: &u32| place_of(&self.heads, row) <= wanted);
+    self.by_owner.get(start..end).unwrap_or_default()
+  }
+
+  /// The occurrences of the heads that the contribution `part` of `def` writes and a copy of `def`
+  /// needs, `judged` being what the orphan rule accepts of that contribution: each head, but one in
+  /// an argument of an application the rule refuses.
+  ///
+  /// The growth graph and the closure of derived instantiations both follow this one list: a type
+  /// the closure expanded and the graph did not see would expand until a limit stopped it.
+  pub(crate) fn followed_heads<'r>(
+    &'r self,
+    model: &'r Model,
+    meanings: Meanings,
+    judged: Accepted,
+    def: DefId,
+    part: u32,
+  ) -> impl Iterator<Item = TypeExprId> + 'r {
+    self
+      .heads_of(def, part)
+      .iter()
+      .filter_map(move |&row: &u32| self.heads.get(row as usize))
+      .filter(move |head: &&RawHead| {
+        head
+          .owner
+          .and_then(|owner: HeadOwner| owner.application)
+          .is_none_or(|application: ApplicationId| {
+            accepts_application(model, meanings, judged, application)
+          })
+      })
+      .map(|head: &RawHead| head.occurrence)
+  }
+
   /// Records block metadata for `node`, called in strictly increasing `node` order.
   pub(crate) fn push_block_meta(&mut self, node: u32, meta: BlockNodeMeta) {
     debug_assert!(
@@ -457,4 +608,12 @@ impl<'p> RawValues<'p> {
       .and_then(|meta| meta.literal_span)
       .unwrap_or_else(|| self.nodes[node as usize].span)
   }
+}
+
+/// The definition and the contribution that write the head at `row` of `heads`.
+fn place_of(heads: &[RawHead], row: u32) -> Option<(DefId, u32)> {
+  heads
+    .get(row as usize)?
+    .owner
+    .map(|owner: HeadOwner| (owner.def, owner.part))
 }

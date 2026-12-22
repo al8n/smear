@@ -634,9 +634,11 @@ impl<'a> Def<'a> {
   ///
   /// The graph this is read off is the one
   /// [`UnboundedInstantiation`](crate::graphqlx::UnboundedInstantiation) builds, over every
-  /// package's definitions: a definition grows when one of its type parameters lies on a cycle of
-  /// that graph that holds an edge that grows. Every definition whose parameter lies on such a
-  /// cycle grows, where the rule reports the occurrence that writes the growing argument:
+  /// package's definitions, and over the types that their values write as well, which this model
+  /// does not keep: `input Nest<T> { v: T, next: Json = Nest<[T]> {} }` grows through its default,
+  /// and the rule reports it at its name. A definition grows when one of its type parameters lies
+  /// on a cycle of that graph that holds an edge that grows. Every definition whose parameter lies
+  /// on such a cycle grows, where the rule reports the occurrence that writes the growing argument:
   /// with `type A<T> { b: B<[T]> }` and `type B<U> { a: A<U> }` both grow, and the rule reports
   /// `B<[T]>`. Passing a type parameter on as it is, `Swap<U, T>` inside `type Swap<T, U>`, is no
   /// growth, and a definition with no type parameter never grows. A contribution the orphan rule

@@ -16,7 +16,9 @@
 //! - members, by lowering: owner by owner, the direct members by contribution and as written, then
 //!   each field's arguments, field by field;
 //! - type occurrences and applications, by lowering, and values, by coercion: in the order of the
-//!   walk over every package, an occurrence before what it nests (`order` spells the walk out);
+//!   walk over every package, an occurrence before what it nests (`order` spells the walk out).
+//!   After them all lowering appends the occurrences of the types that values write, which no walk
+//!   reaches, and `take_occurrences` takes them off again before the tier phase;
 //! - types, by interning as instantiation reaches each type occurrence, and then as it judges the
 //!   bounds of each: a type's arguments before it;
 //! - names, by interning, in the order the analysis first interns them, phase by phase: the
@@ -119,6 +121,20 @@ impl Symbol for Sym {
   fn index(self) -> u32 {
     self.get()
   }
+}
+
+/// The occurrences [`ModelBuilder::take_occurrences`] took off the table, as the pools held them: a
+/// row's arguments are still told by their place in the pool they were cut from, and each id is the
+/// one it had.
+// No value of the model keeps the type it was written with yet, so nothing reads them.
+#[allow(dead_code)]
+pub(crate) struct TakenOccurrences {
+  /// The rows, in id order.
+  rows: Vec<TypeExprRow>,
+  /// Their arguments' pool.
+  args: Vec<TypeExprId>,
+  /// The aliases of `NonZero` among them, each with its primitive.
+  non_zero: Vec<(TypeExprId, DefId)>,
 }
 
 /// A model being written: the tables, and what only writing them needs.
@@ -865,6 +881,35 @@ impl ModelBuilder {
       "aliases are noted in id order"
     );
     self.non_zero.push((type_expr, primitive));
+  }
+
+  /// Takes off the table of type occurrences the block that starts at `from`, those of the types
+  /// that values write, once no later phase reads or names one: the finished model holds the types
+  /// they have, and none of them.
+  ///
+  /// Only lowering appends an occurrence, an occurrence's arguments or a note of `NonZero`, and the
+  /// block comes last, so its rows are the end of all three pools. Not of the paths': that pool
+  /// also holds the segments coercion keeps for the values, after the block's own. The block's
+  /// segments stay there, where the rows answered still point.
+  pub(crate) fn take_occurrences(&mut self, from: TypeExprId) -> TakenOccurrences {
+    let start = self.model.type_exprs.len().min(from.get() as usize);
+    let rows = self.model.type_exprs.split_off(start);
+    let args = rows
+      .iter()
+      .filter(|row: &&TypeExprRow| row.args.len > 0)
+      .map(|row: &TypeExprRow| row.args.start as usize)
+      .min()
+      .unwrap_or(self.model.type_expr_args.len());
+    let args = self.model.type_expr_args.split_off(args);
+    let notes = self
+      .non_zero
+      .partition_point(|&(noted, _): &(TypeExprId, DefId)| noted < from);
+    let non_zero = self.non_zero.split_off(notes);
+    TakenOccurrences {
+      rows,
+      args,
+      non_zero,
+    }
   }
 
   /// Gives `type_expr` its type.

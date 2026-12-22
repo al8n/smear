@@ -97,8 +97,9 @@
 //! directive no operation can apply and applications' type arguments reach,
 //! [`is_metadata`](Def::is_metadata); and whether it grows, one of its type parameters reaching
 //! itself with a type argument that wraps what it was given, [`grows`](Def::grows), read off the
-//! graph [`UnboundedInstantiation`] builds. A definition, a contribution and a member each answer
-//! `has_errors()`: whether a phase or a rule reported an error in it, a syntax error aside.
+//! graph [`UnboundedInstantiation`] builds, over the types that values write as well. A definition,
+//! a contribution and a member each answer `has_errors()`: whether a phase or a rule reported an
+//! error in it, a syntax error aside.
 //! GraphQL's introspection meta-types are definitions of [`Origin::Compat`], which a code
 //! generator skips.
 //!
@@ -433,10 +434,10 @@
 //!
 //! [`UnboundedInstantiation`] refuses a generic definition that reaches itself with a type argument
 //! that grows, which a backend that makes one copy per instantiation could never finish.
-//! [`analyze`] never runs it, so [`Analysis::is_ok`] means what it meant. A backend composes it into
-//! its own [`visit`], and its verdict is the conjunction of the two. The analysis builds the rule's
-//! graph once itself, after instantiation, and [`Def::grows`] answers which definitions it finds
-//! to grow.
+//! [`analyze`] never runs it, so [`Analysis::is_ok`] means what it meant. A backend composes it
+//! into its own [`visit`], and its verdict is the conjunction of the two. The analysis builds the
+//! rule's graph once itself, after instantiation, over the types that values write as well, and
+//! [`Def::grows`] answers which definitions it finds to grow.
 //!
 //! # Sources and rendering
 //!

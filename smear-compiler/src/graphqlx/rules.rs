@@ -68,8 +68,9 @@
 //!
 //! One rule is in no set: `UnboundedInstantiation`, which is public, which `analyze` never runs,
 //! and which a backend composes into its own walk. It reads the public model alone, through the
-//! graph of `types::growth`, which reads the public views alone: the graph the analysis builds once
-//! after instantiation, so that the rule and `Def::grows` read one fact.
+//! graph of `types::growth`, which reads the public views alone there: the graph the analysis
+//! builds once after instantiation, over the types that values write as well, and `Def::grows`
+//! tells the rule what only that one found.
 
 mod alias_misuse;
 mod circular_input_field;

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use smear::{
   analysis::graphqlx::{
     Analysis, DefId, Diagnostic, Layout, Limits, Model, Namespace, Options, Package, PackageId,
-    SourceFile, SourceId, Tier, analyze, test_support,
+    Packages, SourceFile, SourceId, Tier, UnboundedInstantiation, analyze, test_support, visit,
   },
   diagnostic::{Diagnose, Location},
   lexer::tokora::SimpleSpan,
@@ -36,6 +36,10 @@ const MARKER_MISUSE: &str = "smear::graphqlx::marker-misuse";
 const DUPLICATE_ARGUMENT: &str = "smear::schema::duplicate-argument-name";
 /// The code of an extension a package may not write.
 const ORPHAN: &str = "smear::graphqlx::orphan-extension";
+/// The code of a value form the analyzer gives no meaning yet, a typed one among them.
+const UNKNOWN_ITEM: &str = "smear::graphqlx::unknown-item";
+/// The code of the rule that refuses a definition that grows without end.
+const UNBOUNDED: &str = "smear::graphqlx::unbounded-instantiation";
 /// The label at the type that derives the instantiation a report names.
 const DERIVES: &str = "this derives that instantiation";
 
@@ -1859,5 +1863,179 @@ fn an_extension_of_a_generic_built_in_is_judged_before_the_model_is_finished() {
     [(ORPHAN, at(schema, refused, "map", 0))],
     "{:#?}",
     analysis.diagnostics()
+  );
+}
+
+/// A definition that grows through the type its field's default writes, and through nothing else.
+const NEST_BY_DEFAULT: &str = "scalar Json\ninput Nest<T> { v: T  n: Json = Nest<[T]> {} }\n";
+
+/// What the opt-in rule reports walking `packages` of `analysis`: the diagnostics, in order.
+fn unbounded(analysis: &Analysis, packages: Packages) -> Vec<Diagnostic> {
+  visit(analysis, packages, &mut UnboundedInstantiation::new())
+    .iter()
+    .cloned()
+    .collect()
+}
+
+/// What `analysis`, of a program that writes a typed form, says but for the form's `unknown-item`.
+fn beside_the_form(analysis: &Analysis) -> Vec<(&'static str, Location)> {
+  found(analysis)
+    .into_iter()
+    .filter(|&(code, _): &(&'static str, Location)| code != UNKNOWN_ITEM)
+    .collect()
+}
+
+/// Growth follows the types that values write: `Nest<T>`, whose default writes `Nest<[T]>` before
+/// its value, grows, and the rule, whose own graph has no such type, reports it once, at its name.
+/// Refuses a graph that does not see the type, and a rule that says nothing of what it answers.
+#[test]
+fn a_definition_grows_through_a_default_alone() {
+  let text = format!("{NEST_BY_DEFAULT}type Query {{ f(a: Nest<i32>): Int }}\n");
+  let analysis = analyze_text(&text, &Limits::new());
+  let model = analysis.model();
+  assert_eq!(names(model, &grown(model)), ["Nest"]);
+  let reported = unbounded(&analysis, Packages::Root);
+  let [report] = reported.as_slice() else {
+    panic!("one report: {reported:#?}");
+  };
+  assert_eq!(report.code().as_str(), UNBOUNDED);
+  assert_eq!(
+    report.primary(),
+    named(schema_file(&analysis), &text, "input ", "Nest", 0)
+  );
+  assert_eq!(
+    report.to_string(),
+    "`Nest` grows without end through a type that a value names"
+  );
+}
+
+/// A definition that grows through a field's type is reported where it was, at the occurrence that
+/// grows it, and not at its name as well.
+#[test]
+fn growth_through_a_type_is_reported_where_it_was() {
+  let text = "input Nest<T> { v: T  n: Nest<[T]> = {} }\ntype Query { f(a: Nest<i32>): Int }\n";
+  let analysis = analyze_text(text, &Limits::new());
+  let model = analysis.model();
+  assert_eq!(names(model, &grown(model)), ["Nest"]);
+  let schema = schema_file(&analysis);
+  let reported = unbounded(&analysis, Packages::Root);
+  let [report] = reported.as_slice() else {
+    panic!("one report: {reported:#?}");
+  };
+  assert_eq!(report.primary(), at(schema, text, "Nest<[T]>", 0));
+  assert_eq!(
+    labels(report)
+      .into_iter()
+      .map(|(place, _): (Location, &str)| place)
+      .collect::<Vec<Location>>(),
+    [at(schema, text, "[T]", 0)]
+  );
+}
+
+/// A growth a dependency's default writes is said to a walk that covers the dependency and to no
+/// other, though the root package's refused extension of the definition makes the walk enter it.
+/// Refuses a report made in `begin`, and one made for whatever contribution the walk covers.
+#[test]
+fn a_growth_a_dependency_wrote_is_said_to_who_asks_for_it() {
+  let used = "type Query { f(a: ^::dep::Nest<i32>): Int }\n";
+  let extended = format!("{used}extend input ^::dep::Nest<T> {{ extra: Int }}\n");
+  for ours in [used, extended.as_str()] {
+    let analysis = analyze_beside(ours, NEST_BY_DEFAULT, &Limits::new());
+    assert_eq!(unbounded(&analysis, Packages::Root).len(), 0, "{ours}");
+    let reported = unbounded(&analysis, Packages::Supplied);
+    let [report] = reported.as_slice() else {
+      panic!("one report: {reported:#?}");
+    };
+    let nest = analysis
+      .model()
+      .lookup(Namespace::Type, "^::dep::Nest")
+      .expect("the dependency's `Nest`");
+    assert_eq!(report.primary(), analysis.model().def(nest).location());
+  }
+}
+
+/// The type a value writes in an extension the orphan rule refuses grows nothing. The constant
+/// before it takes the file's one report of a typed form, since the orphan rule says nothing of an
+/// extension that holds an error. Refuses a graph that reads the types of values past the orphan
+/// rule.
+#[test]
+fn a_head_in_a_refused_contribution_grows_nothing() {
+  let theirs = "scalar Json\ninput Nest<T> { v: T }\n";
+  let ours = "const FIRST: i32 = i32(1)\ntype Query { ok: Int }\n\
+              extend input ^::dep::Nest<T> { n: ^::dep::Json = ^::dep::Nest<[T]> {} }\n";
+  let analysis = analyze_beside(ours, theirs, &Limits::new());
+  assert!(
+    !codes_at(&analysis, ORPHAN).is_empty(),
+    "{:#?}",
+    analysis.diagnostics()
+  );
+  assert!(grown(analysis.model()).is_empty());
+}
+
+/// The type a value writes in an application the orphan rule refuses, in an extension of a built-in
+/// it otherwise reads, grows nothing. As above, the constant takes the file's one report of a typed
+/// form. Refuses a graph that asks of the extension alone.
+#[test]
+fn a_head_in_a_refused_application_grows_nothing() {
+  let text = "const FIRST: i32 = i32(1)\n\
+              extend scalar HashMap<K, V> @extern(lang: HashMap<K, [V]>({}), type: \"x\")\n\
+              type Query { ok: Int }\n";
+  let analysis = analyze_text(text, &Limits::new());
+  assert!(
+    !codes_at(&analysis, ORPHAN).is_empty(),
+    "{:#?}",
+    analysis.diagnostics()
+  );
+  assert!(grown(analysis.model()).is_empty());
+}
+
+/// What the type of a value needs is derived with the definition that writes it: `Outer<u8>` needs
+/// `Inner<u8>`, which only a default names, and under which `300` does not fit. It is reported at
+/// `Outer<u8>`, labelled at the type the default writes. Refuses a closure that does not read the
+/// types of values.
+#[test]
+fn a_head_derives_what_its_definition_needs() {
+  let text = "input Inner<T = u32> { n: T = 300 }\nscalar Json\n\
+              input Outer<T> { v: T  j: Json = Inner<T> {} }\n\
+              type Query { f(a: Outer<u8>): Int }\n";
+  let analysis = analyze_text(text, &Limits::new());
+  let schema = schema_file(&analysis);
+  let outer = at(schema, text, "Outer<u8>", 0);
+  assert_eq!(beside_the_form(&analysis), [(DEFAULT, outer)]);
+  assert_eq!(
+    labels(the(&analysis, DEFAULT, outer)),
+    [
+      (after(schema, text, "j: Json = ", "Inner<T>"), DERIVES),
+      (at(schema, text, "300", 0), "this value"),
+    ]
+  );
+}
+
+/// A value's type that names a type alias makes what the alias expands to, as an occurrence of the
+/// alias anywhere does: an open one derives it with its definition, and a closed one is judged
+/// where it is written. Refuses an expansion that is lost.
+#[test]
+fn a_head_that_names_an_alias_makes_what_it_makes() {
+  let program = |head: &str| -> String {
+    format!(
+      "type In<T> = Inner<T>\ninput Inner<T = u32> {{ n: T = 300 }}\nscalar Json\n\
+       input Outer<T> {{ v: T  j: Json = {head} {{}} }}\ntype Query {{ f(a: Outer<u8>): Int }}\n"
+    )
+  };
+  let open = program("In<T>");
+  let analysis = analyze_text(&open, &Limits::new());
+  let schema = schema_file(&analysis);
+  let outer = at(schema, &open, "Outer<u8>", 0);
+  assert_eq!(beside_the_form(&analysis), [(DEFAULT, outer)]);
+  assert_eq!(
+    labels(the(&analysis, DEFAULT, outer)).first(),
+    Some(&(after(schema, &open, "j: Json = ", "In<T>"), DERIVES))
+  );
+
+  let closed = program("In<u8>");
+  let analysis = analyze_text(&closed, &Limits::new());
+  assert_eq!(
+    beside_the_form(&analysis),
+    [(DEFAULT, at(schema_file(&analysis), &closed, "In<u8>", 0))]
   );
 }

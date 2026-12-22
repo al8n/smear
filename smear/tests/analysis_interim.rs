@@ -75,7 +75,7 @@ fn the_report_is_once_for_a_file() {
 }
 
 /// An interim form inside a `bytes` list is reported once, by lowering. The list's reading meets
-/// the refused element without asking what it is, and says nothing of it, where the default is
+/// the reported element without asking what it is, and says nothing of it, where the default is
 /// written and where an instantiation judges it: the value is left unresolved, and no
 /// `invalid-default-value` joins the report. An element that is no byte keeps its report.
 #[test]
@@ -111,8 +111,8 @@ fn a_typed_form_in_bytes_is_reported_once() {
   );
 }
 
-/// A typed object is one `unknown-item` at the whole form, and nothing else: neither its type, a
-/// declared input object, nor its fields are read, so no `invalid-default-value` follows it.
+/// A typed object is one `unknown-item` at the whole form, and nothing else: its fields' values are
+/// held against no type, so no `invalid-default-value` follows it.
 #[test]
 fn a_typed_object_is_an_unknown_item_and_nothing_more() {
   let text = "input P { x: u8 }\ninput I { p: P = P { x: 1 } }\n";
@@ -138,8 +138,8 @@ fn a_typed_value_is_an_unknown_item_and_nothing_more() {
   assert!(!analysis.is_ok(), "a reported form is an error");
 }
 
-/// A typed form in a list is one node, whatever it holds, so the count lowering charged holds and
-/// nothing panics. A custom scalar keeps the list whole, and its refused node is never read.
+/// A typed form in a list is read with each literal it holds, so the count lowering charged holds
+/// and nothing panics. A custom scalar keeps the list whole.
 #[test]
 fn a_typed_form_in_a_list_keeps_the_count() {
   for text in [
