@@ -34,6 +34,8 @@ pub enum StaleKind {
   Ticket,
   /// An answer names an operation that no longer runs.
   Operation,
+  /// An answer names a download that is over.
+  Download,
 }
 
 /// Why a reserved or prepared operation was dropped before reaching `Handler::begin`.
@@ -74,6 +76,14 @@ pub enum Event {
     exchange: ExchangeId,
     /// The HTTP status code written for the exchange.
     status: u16,
+  },
+  /// What the application opened for a download cannot be sent, and the client got a `500 Internal
+  /// Server Error`.
+  DownloadRefused {
+    /// The exchange that asked for it.
+    exchange: ExchangeId,
+    /// What is wrong with it.
+    why: &'static str,
   },
   /// A WebSocket phase closed with close code `code`.
   WsClosed {

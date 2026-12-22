@@ -84,7 +84,7 @@ impl<A: App> Connection<A> {
     let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
-    let streams = matches!(exchange.media, Media::EventStream { .. });
+    let streams = matches!(exchange.asks.media(), Media::EventStream { .. });
     let transport = match (exchange.head.method() == "POST", streams) {
       (true, false) => Transport::PostJson,
       (false, false) => Transport::GetJson,
@@ -163,7 +163,7 @@ impl<A: App> Connection<A> {
           bound,
           run: Running { op, kind, source },
         };
-        if matches!(exchange.media, Media::EventStream { .. }) {
+        if matches!(exchange.asks.media(), Media::EventStream { .. }) {
           self.open_stream();
         }
         return;
@@ -315,7 +315,7 @@ impl<A: App> Connection<A> {
     let Some(exchange) = self.phase.exchange() else {
       return;
     };
-    let cell = of_outcome(outcome, exchange.media);
+    let cell = of_outcome(outcome, exchange.asks.media());
     let body = match cell.media {
       Some(Media::Json(media)) => Some(Body::Whole { media, octets }),
       Some(Media::EventStream { .. }) => {
@@ -350,11 +350,15 @@ impl<A: App> Connection<A> {
   }
 
   /// Leaves the stage of the exchange in flight, and is the only way out of one. Its operation ends
-  /// as `why`, its question is closed, and its principal goes.
+  /// as `why`, its question is closed, what it downloads is released, and its principal goes.
+  ///
+  /// A download reports here that its exchange is done, whether it ended or was cut, since its head
+  /// went out long before.
   pub(crate) fn leave(&mut self, why: EndReason) {
     let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
+    let id = exchange.id;
     let unopened = unopened(why);
     match exchange.take_stage() {
       Stage::Ready { prepared, .. } => {
@@ -364,6 +368,20 @@ impl<A: App> Connection<A> {
       Stage::Running { run, .. } => {
         let had_opened = self.end_op(run.op, why, unopened);
         self.expects(had_opened);
+      }
+      Stage::Download { download, .. } => {
+        let left = download.leave();
+        if left.releases {
+          self
+            .actions
+            .push_back(Action::CloseDownload { exchange: id });
+        }
+        if let Some(status) = left.status {
+          self.events.push_back(Event::ExchangeDone {
+            exchange: id,
+            status: status.code(),
+          });
+        }
       }
       Stage::Upgrading { .. } | Stage::Asked { .. } | Stage::Reading { .. } | Stage::Answered => {}
     }

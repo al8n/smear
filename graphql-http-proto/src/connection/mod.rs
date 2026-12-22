@@ -10,12 +10,14 @@ use core::time::Duration;
 use std::{collections::VecDeque, sync::Arc, vec::Vec};
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+use bytes_1::Bytes;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use graphql_proto::session::{FieldError, OpId, ResolveToken, SessionLimits, SourceEnd};
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use crate::{
-  Action, App, Authorized, Denial, EndReason, Event, Handler, Instant, Now, Options, SchemaSet,
-  StaleKind, Ticket,
+  Action, App, Authorized, Denial, DownloadError, EndReason, Event, ExchangeId, Handler, Instant,
+  Now, Options, Representation, SchemaSet, StaleKind, Ticket,
   binding::{AuthRefused, Ops, authenticated},
   connection::{
     input::InputBuffer,
@@ -114,6 +116,9 @@ impl TransportState {
 /// A request can turn the connection into a WebSocket that speaks graphql-transport-ws. It is asked
 /// about once, when the client's `connection_init` arrives, and all its operations run under that
 /// one principal.
+///
+/// Under the [`Options`]' download prefix it serves files: [`Action::OpenDownload`] asks for one
+/// once its request is authenticated, and [`Action::ReadDownload`] for its octets.
 ///
 /// An answer that comes too late is ignored, and raises [`Event::Stale`]. A [`ResolveToken`] or an
 /// [`OpId`] of another connection panics, in every build.
@@ -411,6 +416,46 @@ impl<A: App> Connection<A> {
     });
   }
 
+  /// Takes the answer to [`Action::OpenDownload`]: what the application opened for `exchange`, or
+  /// why it did not.
+  ///
+  /// What it opened is released with one [`Action::CloseDownload`], whatever becomes of the
+  /// exchange. So an answer that comes after the exchange has ended is told to release it again,
+  /// beside [`Event::Stale`] with [`StaleKind::Download`].
+  pub fn handle_download_opened(
+    &mut self,
+    now: Now,
+    exchange: ExchangeId,
+    result: Result<Representation, DownloadError>,
+  ) {
+    self.turn(now, |connection| {
+      connection.download_opened(exchange, result)
+    });
+  }
+
+  /// Takes the answer to [`Action::ReadDownload`]: the octets from the offset it named on, at least
+  /// one and at most as many as it asked for.
+  ///
+  /// None, or too many, cut the connection: the client was promised something else.
+  pub fn handle_download_data(&mut self, now: Now, exchange: ExchangeId, data: Bytes) {
+    self.turn(now, |connection| connection.download_data(exchange, &data));
+  }
+
+  /// Takes the end of what the application opened for `exchange`.
+  ///
+  /// `Ok` answers a [`Action::ReadDownload`] of a file whose length was not known. The end of any
+  /// other is known without it. An error ends every file, at any time, and cuts the connection.
+  pub fn handle_download_ended(
+    &mut self,
+    now: Now,
+    exchange: ExchangeId,
+    result: Result<(), DownloadError>,
+  ) {
+    self.turn(now, |connection| {
+      connection.download_ended(exchange, result)
+    });
+  }
+
   /// What to write next.
   pub fn transmit(&self) -> Transmit<'_> {
     self.tx.head()
@@ -491,7 +536,7 @@ impl<A: App> Connection<A> {
   }
 
   /// Takes what a driver reported, or refuses it when it cannot be true.
-  fn taken(&mut self, holds: bool) -> bool {
+  pub(crate) fn taken(&mut self, holds: bool) -> bool {
     #[cfg(feature = "assert-contracts")]
     assert!(
       holds,

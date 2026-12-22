@@ -8,7 +8,7 @@ use crate::{
   RequestHead, ResponseMedia,
   app::tests::MockApp,
   fulmar::respond::H1,
-  http::{negotiate::Media, status::ReplyHead},
+  http::{decide::Asks, negotiate::Media, status::ReplyHead},
 };
 
 /// Reads the head of `request`, and what h1-proto says of its content right after: the octets it
@@ -71,7 +71,7 @@ fn a_declared_length_costs_no_memory() {
       vary: None,
       cors: None,
     },
-    Media::Json(ResponseMedia::Json),
+    Asks::Graphql(Media::Json(ResponseMedia::Json)),
   );
   exchange.read_content();
   exchange.take_content(b"a");

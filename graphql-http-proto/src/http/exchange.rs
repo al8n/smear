@@ -15,7 +15,7 @@ use crate::{
   App, ExchangeId, RequestHead,
   binding::{BoundHandle, Pending, Prepared},
   connection::waits::Bound,
-  http::{negotiate::Media, status::ReplyHead},
+  http::{decide::Asks, download::Download, status::ReplyHead},
 };
 
 /// How a request frames its content.
@@ -88,6 +88,11 @@ pub(crate) enum Stage<A: App> {
     /// The query, for the places its errors point at.
     source: Bytes,
   },
+  /// The application serves a file for it.
+  Download {
+    bound: BoundHandle<A>,
+    download: Download,
+  },
   /// Its operation runs.
   Running { bound: BoundHandle<A>, run: Running },
   /// Nothing more is done for it.
@@ -135,8 +140,8 @@ pub(crate) struct Exchange<A: App> {
   pub(crate) streams: bool,
   /// What each answer to it states.
   pub(crate) reply: ReplyHead,
-  /// What its result is written as.
-  pub(crate) media: Media,
+  /// What it asks for.
+  pub(crate) asks: Asks,
 }
 
 impl<A: App> Exchange<A> {
@@ -145,7 +150,7 @@ impl<A: App> Exchange<A> {
     head: Arc<RequestHead>,
     version: Version,
     reply: ReplyHead,
-    media: Media,
+    asks: Asks,
   ) -> Self {
     let content = Content::of(&head);
     // An HTTP/1.0 client knows no interim response, and content that does not come needs none
@@ -168,7 +173,7 @@ impl<A: App> Exchange<A> {
       answered: false,
       streams: false,
       reply,
-      media,
+      asks,
     }
   }
 
@@ -215,6 +220,7 @@ impl<A: App> Exchange<A> {
       | Stage::Asked { .. }
       | Stage::Reading { .. }
       | Stage::Ready { .. }
+      | Stage::Download { .. }
       | Stage::Answered => None,
     }
   }
@@ -230,9 +236,10 @@ impl<A: App> Exchange<A> {
   /// The principal the request runs under, while the exchange holds it.
   pub(crate) const fn bound(&self) -> Option<&BoundHandle<A>> {
     match &self.stage {
-      Stage::Reading { bound } | Stage::Ready { bound, .. } | Stage::Running { bound, .. } => {
-        Some(bound)
-      }
+      Stage::Reading { bound }
+      | Stage::Ready { bound, .. }
+      | Stage::Download { bound, .. }
+      | Stage::Running { bound, .. } => Some(bound),
       Stage::Upgrading { .. } | Stage::Asked { .. } | Stage::Answered => None,
     }
   }
@@ -240,7 +247,8 @@ impl<A: App> Exchange<A> {
   /// Whether the application owes the exchange its next step.
   #[cfg(feature = "assert-contracts")]
   pub(crate) const fn waits_for_the_application(&self) -> bool {
-    match self.stage {
+    match &self.stage {
+      Stage::Download { download, .. } => download.waits(),
       Stage::Asked { .. } | Stage::Ready { .. } | Stage::Running { .. } => true,
       Stage::Upgrading { .. } | Stage::Reading { .. } | Stage::Answered => false,
     }

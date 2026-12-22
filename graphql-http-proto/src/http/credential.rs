@@ -53,9 +53,10 @@ impl<A: App> Connection<A> {
     };
     let (own, named) = match &exchange.stage {
       Stage::Asked { pending } => (pending.ticket(), Named::Question),
-      Stage::Reading { bound } | Stage::Ready { bound, .. } | Stage::Running { bound, .. } => {
-        (bound.ticket(), Named::Principal)
-      }
+      Stage::Reading { bound }
+      | Stage::Ready { bound, .. }
+      | Stage::Download { bound, .. }
+      | Stage::Running { bound, .. } => (bound.ticket(), Named::Principal),
       Stage::Upgrading { .. } | Stage::Answered => return Named::Nothing,
     };
     if own == ticket { named } else { Named::Nothing }
@@ -90,6 +91,7 @@ impl<A: App> Connection<A> {
   /// | is read, or its operation is ready | 403 and `close` | 401 with its challenge, and `close` |
   /// | its operation runs | the same | the same |
   /// | its mutation runs | it runs on, for `drain_timeout` at most | it runs on |
+  /// | it downloads a file | the connection is cut | the same |
   /// | the connection is a WebSocket | 4403, once its begun mutations are through | the same |
   ///
   /// Where the answer is an event stream that has begun, no other status can be stated. The stream
@@ -116,6 +118,10 @@ impl<A: App> Connection<A> {
     let (bound, spared) = match &exchange.stage {
       Stage::Reading { bound } | Stage::Ready { bound, .. } => (bound, false),
       Stage::Running { bound, run } => (bound, run.begun_mutation()),
+      Stage::Download { .. } => {
+        self.cut();
+        return;
+      }
       Stage::Upgrading { .. } | Stage::Asked { .. } | Stage::Answered => return,
     };
     match (cause, spared) {

@@ -54,6 +54,13 @@ fn event_and_sub_enums_carry_expected_variants_and_traits() {
     Event::Stale {
       what: StaleKind::Operation,
     },
+    Event::Stale {
+      what: StaleKind::Download,
+    },
+    Event::DownloadRefused {
+      exchange,
+      why: "its ETag is no entity-tag",
+    },
     Event::OpDropped {
       reason: DropReason::Closed,
     },

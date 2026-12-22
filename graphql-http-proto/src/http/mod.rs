@@ -4,6 +4,7 @@ pub(crate) mod credential;
 pub(crate) mod date;
 pub(crate) mod decide;
 pub(crate) mod decode;
+pub(crate) mod download;
 pub(crate) mod encode;
 pub(crate) mod exchange;
 pub(crate) mod negotiate;
@@ -251,16 +252,15 @@ impl<A: App> Connection<A> {
       &self.options,
       self.schemas.is_none(),
     );
-    let media = match decision.verdict {
-      Ok(Asks::Graphql(media)) => media,
-      Ok(Asks::WebSocket { .. }) | Err(_) => Media::Json(ResponseMedia::Json),
-    };
+    let asks = decision
+      .verdict
+      .unwrap_or(Asks::Graphql(Media::Json(ResponseMedia::Json)));
     if let Some(http) = self.phase.http_mut() {
       http.heads = http.heads.saturating_add(1);
-      http.exchange = Some(Exchange::new(id, head, version, decision.reply, media));
+      http.exchange = Some(Exchange::new(id, head, version, decision.reply, asks));
     }
     match decision.verdict {
-      Ok(Asks::Graphql(_)) => self.ask(),
+      Ok(Asks::Graphql(_) | Asks::Download(_)) => self.ask(),
       Ok(Asks::WebSocket { speaks }) => {
         // The switch waits for the end of the request, which is the next item. It has no content.
         if let Some(exchange) = self.phase.exchange_mut() {
@@ -391,6 +391,10 @@ impl<A: App> Connection<A> {
     let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
+    if let Asks::Download(method) = exchange.asks {
+      self.open_download(bound, method);
+      return;
+    }
     exchange.stage = Stage::Reading { bound };
     if exchange.head.method() == "POST" {
       exchange.read_content();
@@ -481,7 +485,7 @@ impl<A: App> Connection<A> {
 
   /// Whether the connection carries another request after the one in flight, whose answer
   /// `asks_to_close` or does not.
-  fn stays(&self, asks_to_close: bool) -> bool {
+  pub(crate) fn stays(&self, asks_to_close: bool) -> bool {
     let Some(Http {
       h1,
       exchange: Some(exchange),

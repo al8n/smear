@@ -6,7 +6,7 @@ use ::fulmar::proto::{
 };
 
 use crate::{
-  Event, LimitKind, Options, RequestHead,
+  DownloadMethod, Event, LimitKind, Options, RequestHead, ResponseMedia,
   http::{
     exchange::{Content, expectations},
     negotiate::{Media, negotiate},
@@ -31,11 +31,23 @@ pub(crate) struct Decision {
 pub(crate) enum Asks {
   /// The answer to a GraphQL request, in this.
   Graphql(Media),
+  /// What a target under the download prefix names.
+  Download(DownloadMethod),
   /// A WebSocket.
   WebSocket {
     /// Whether the client offers to speak graphql-transport-ws on it.
     speaks: bool,
   },
+}
+
+impl Asks {
+  /// What an answer of the machine's own is written in. Only a GraphQL request says so itself.
+  pub(crate) const fn media(self) -> Media {
+    match self {
+      Self::Graphql(media) => media,
+      Self::Download(_) | Self::WebSocket { .. } => Media::Json(ResponseMedia::Json),
+    }
+  }
 }
 
 /// The answer to a request that its head alone refuses.
@@ -117,7 +129,7 @@ pub(crate) fn decide(
     return routed(Err(Refused::of(status)), cors);
   }
   routed(
-    judge(head, content, route, options).map(Asks::Graphql),
+    judge(head, content, route, options),
     allowed.map(|allowed| Cors::response(allowed, route, policy)),
   )
 }
@@ -142,7 +154,7 @@ fn judge(
   content: Content,
   route: Route,
   options: &Options,
-) -> Result<Media, Refused> {
+) -> Result<Asks, Refused> {
   let method = head.method();
   if method == "OPTIONS" {
     return Err(Refused::with_field(
@@ -162,7 +174,14 @@ fn judge(
     return Err(Refused::of(Status::EXPECTATION_FAILED));
   }
   if route == Route::Download {
-    return Err(Refused::of(Status::NOT_FOUND));
+    if !has_readable_credentials(head) {
+      return Err(Refused::of(Status::BAD_REQUEST));
+    }
+    return Ok(Asks::Download(if method == "HEAD" {
+      DownloadMethod::Head
+    } else {
+      DownloadMethod::Get
+    }));
   }
   let refused = if method == "POST" {
     refuse_content(head, content, options)
@@ -182,7 +201,7 @@ fn judge(
   if !has_readable_credentials(head) {
     return Err(Refused::of(Status::BAD_REQUEST));
   }
-  Ok(media)
+  Ok(Asks::Graphql(media))
 }
 
 /// Refuses a GET that any page could have a browser send, where the options ask for proof that a
