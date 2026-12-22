@@ -110,8 +110,15 @@ impl TransportState {
 /// 6. drop the connection once [`is_finished`](Self::is_finished) says so.
 ///
 /// A report that cannot be true, such as more octets than were lent, is a defect of the driver. It
-/// is refused, changes nothing and raises [`Event::Stale`] with [`StaleKind::Contract`]. With the
-/// `assert-contracts` feature it panics instead.
+/// is refused, and raises [`Event::Stale`] with [`StaleKind::Contract`]. With the `assert-contracts`
+/// feature it panics instead. One about an answer or a file changes nothing. One about the
+/// transport's octets, which is [`handle_read`](Self::handle_read),
+/// [`handle_transmitted`](Self::handle_transmitted) or [`handle_spliced`](Self::handle_spliced),
+/// cuts the connection: octets are missing from a stream then, or stand in it twice, and one
+/// request could be read out of another.
+///
+/// Another call can cut the connection while the driver writes. At [`TransportState::Closed`] and
+/// [`TransportState::Abort`] a report of octets is dropped, and raises nothing.
 ///
 /// # What it asks of the application
 ///
@@ -258,19 +265,22 @@ impl<A: App> Connection<A> {
   }
 
   /// Reports that `n` octets were read into the front of what [`read_buffer`](Self::read_buffer)
-  /// lent, with no other call into the connection between the two.
+  /// lent, with no other call into the connection between the two. A call between them takes the
+  /// buffer back, and the octets in it are lost.
   pub fn handle_read(&mut self, now: Now, n: usize) {
     self.turn(now, |connection| {
-      let possible = n == 0 || !connection.eof;
-      let holds = possible && connection.input.commit_read(n).is_ok();
-      if !connection.taken(holds) {
-        return;
-      }
-      let octets = u64::try_from(n).unwrap_or(u64::MAX);
-      connection.read = connection.read.saturating_add(octets);
-      if matches!(connection.level, TransportState::Lingering) {
-        connection.input.clear();
-      }
+      connection.take_octets(|connection| {
+        let possible = n == 0 || !connection.eof;
+        if !possible || connection.input.commit_read(n).is_err() {
+          return false;
+        }
+        let octets = u64::try_from(n).unwrap_or(u64::MAX);
+        connection.read = connection.read.saturating_add(octets);
+        if matches!(connection.level, TransportState::Lingering) {
+          connection.input.clear();
+        }
+        true
+      });
     });
   }
 
@@ -294,8 +304,8 @@ impl<A: App> Connection<A> {
   /// lent were written.
   pub fn handle_transmitted(&mut self, now: Now, n: usize) {
     self.turn(now, |connection| {
-      let holds = n == 0 || connection.tx.advance(Advance::Bytes(n)).is_ok();
-      connection.taken(holds);
+      connection
+        .take_octets(|connection| n == 0 || connection.tx.advance(Advance::Bytes(n)).is_ok());
     });
   }
 
@@ -307,14 +317,16 @@ impl<A: App> Connection<A> {
   /// error.
   pub fn handle_spliced(&mut self, now: Now, n: u64) {
     self.turn(now, |connection| {
-      if n == 0 {
-        return;
-      }
-      let advanced = connection.tx.advance(Advance::Splice(n));
-      connection.taken(advanced.is_ok());
-      if advanced == Ok(true) {
-        connection.piece_written();
-      }
+      connection.take_octets(|connection| {
+        if n == 0 {
+          return true;
+        }
+        let advanced = connection.tx.advance(Advance::Splice(n));
+        if advanced == Ok(true) {
+          connection.piece_written();
+        }
+        advanced.is_ok()
+      });
     });
   }
 
@@ -680,6 +692,22 @@ impl<A: App> Connection<A> {
     } else {
       TransportState::Closed
     });
+  }
+
+  /// Takes a report of octets that crossed the transport. `report` applies it, and answers whether
+  /// it can be true.
+  ///
+  /// One that cannot be cuts the connection: from there on nobody knows what stands in the stream.
+  /// One that comes behind a cut is no mistake. The driver was writing when another call cut the
+  /// connection, and what it wrote is not queued any more.
+  fn take_octets(&mut self, report: impl FnOnce(&mut Self) -> bool) {
+    if matches!(self.level, TransportState::Closed | TransportState::Abort) {
+      return;
+    }
+    let holds = report(self);
+    if !self.taken(holds) {
+      self.cut();
+    }
   }
 
   /// Takes what a driver reported, or refuses it when it cannot be true.

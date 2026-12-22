@@ -33,7 +33,8 @@ pub enum LimitKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum StaleKind {
-  /// A driver call violated the machine's state contract (panics under `assert-contracts`).
+  /// A driver call violated the machine's state contract (panics under `assert-contracts`). One that
+  /// reported octets of the transport has cut the connection too.
   Contract,
   /// An answer names a question that is not open: it was answered, or its exchange has ended.
   Ticket,
