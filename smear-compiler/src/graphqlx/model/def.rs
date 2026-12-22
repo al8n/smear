@@ -527,6 +527,39 @@ impl<'a> Def<'a> {
     self.row().repeatable
   }
 
+  /// Whether an application of a directive definition states the default of the field it stands on,
+  /// as `= …` does: its package names it, with
+  /// [`Package::with_default_directive`](crate::graphqlx::Package::with_default_directive), and it
+  /// has an argument `value`, no type parameter, and is not `repeatable`.
+  ///
+  /// The default is then [`Member::default`](crate::graphqlx::Member::default)'s to answer, as any
+  /// other is.
+  ///
+  /// ```
+  /// use smear_compiler::graphqlx::{
+  ///   Layout, Limits, Namespace, Options, Package, SourceFile, Tier, analyze,
+  /// };
+  ///
+  /// let text = "scalar Any\n\
+  ///             directive @default(value: Any!) on FIELD_DEFINITION\n\
+  ///             type Query { ok: Int }\n";
+  /// let root = Package::new("app", Layout::Flat, Tier::Core)
+  ///   .with_files([SourceFile::new("schema.graphqlx", text)]);
+  /// for (package, states) in [
+  ///   (root.clone(), false),
+  ///   (root.with_default_directive("default"), true),
+  /// ] {
+  ///   let analysis = analyze(&package, &[], &Limits::new(), &Options::new());
+  ///   let model = analysis.model();
+  ///   let default = model.lookup(Namespace::Directive, "@^::app::default");
+  ///   assert_eq!(model.def(default.expect("`@default`")).states_default(), states);
+  /// }
+  /// ```
+  #[inline]
+  pub fn states_default(&self) -> bool {
+    self.row().states_default
+  }
+
   /// Its directive applications, its definition's and then each extension's.
   #[inline]
   pub fn applications(&self) -> &'a [ApplicationId] {
