@@ -1,5 +1,5 @@
 //! A whole server over `smear-reactor`, which the clients of `smear-reactor/oracles` are run
-//! against.
+//! against. Its mutations take files too.
 //!
 //! It listens on `127.0.0.1`, on the port of its first argument, until its standard input ends.
 //! Then it shuts down with a grace of 5 s, and exits once every connection has ended, one whose
@@ -26,12 +26,12 @@ use smear_parser::graphql::{Syntactic, ast::InputValue};
 use smear_reactor::{
   Answer, App, AsyncHandler, AuthInput, AuthRequest, Authorized, BoxFuture, Bytes, Denial, FieldCx,
   FieldError, FieldRequest, Options, Owned, RequestContext, Server, SourceAnswer, SourceField,
-  Uploads,
+  UploadContentType, UploadError, UploadHandle, Uploads,
   agnostic_net::tokio::TcpListener,
   graphql_http_proto::{ClassConfig, Principal, SchemaClass, SchemaSet, WriteLeaf},
   graphql_proto::{
     ArgumentSourceRef, Arguments, Leaf,
-    coerce::{Build, Input, Literal, Refusal},
+    coerce::{Build, Input, InputKind, Literal, Refusal},
     json,
     session::Space,
   },
@@ -39,6 +39,14 @@ use smear_reactor::{
 };
 
 const SDL: &str = "
+# A file of a multipart request. It is only ever a variable.
+scalar Upload
+# A file as it was received.
+type File {
+  name: String
+  type: String
+  text: String
+}
 type Query {
   hello: String
   slow(ms: Int!): String
@@ -49,6 +57,12 @@ type Query {
 }
 type Mutation {
   slow(ms: Int!): String
+  # Each of these reads its files to their ends.
+  one(file: Upload): File
+  two(a: Upload, b: Upload): [File]
+  many(files: [Upload!]!): [File]
+  # This one never asks for its file.
+  ignore(file: Upload): Boolean
 }
 type Subscription {
   # The numbers from 1 to `to`, one every `ms` milliseconds, or as fast as they are taken.
@@ -75,10 +89,24 @@ enum Value {
   Float(f64),
   Text(String),
   List(Vec<Value>),
+  /// A file that was not read yet, by its number in the variables.
+  Upload(u32),
+  File(Arc<Received>),
 }
 
-/// Where the values of one operation live. These ones hold themselves, so there is nothing to keep.
-struct Store;
+/// A file that was read. All of it is the client's word.
+#[derive(Debug)]
+struct Received {
+  name: Option<String>,
+  content_type: Option<String>,
+  text: String,
+}
+
+/// Where the values of one operation live. These ones hold themselves, so what is kept here is the
+/// way from the number of an upload to its file.
+struct Store {
+  uploads: Uploads,
+}
 
 impl Build for Store {
   type Value = Value;
@@ -116,13 +144,16 @@ impl Build for Store {
     Value::Null
   }
 
-  // The schema has no scalar of its own.
-  fn custom_scalar(&mut self, _: &str, _: &impl Input) -> Result<Value, Refusal> {
-    Err(Refusal::new("there is no such scalar"))
+  // `Upload` is the schema's one scalar of its own. A file of a request arrives as a number.
+  fn custom_scalar(&mut self, _: &str, input: &impl Input) -> Result<Value, Refusal> {
+    match input.kind() {
+      InputKind::Opaque(upload) => Ok(Value::Upload(upload)),
+      _ => Err(Refusal::new("an `Upload` is a file of a multipart request")),
+    }
   }
 
   fn custom_scalar_literal(&mut self, _: &str, _: &impl Literal) -> Result<Value, Refusal> {
-    Err(Refusal::new("there is no such scalar"))
+    Err(Refusal::new("an `Upload` cannot be written out"))
   }
 }
 
@@ -181,8 +212,8 @@ impl WriteLeaf for Store {
       Value::Int(value) => json.int_leaf(i64::from(*value)),
       Value::Float(value) => json.double(*value),
       Value::Text(text) => json.string(text),
-      // Neither is a leaf of this schema.
-      Value::Null | Value::List(_) => json.null(),
+      // None of these is a leaf of this schema.
+      Value::Null | Value::List(_) | Value::Upload(_) | Value::File(_) => json.null(),
     }
   }
 }
@@ -241,6 +272,69 @@ fn int(arguments: Arguments<'_, Bytes, Value>, name: &str) -> Option<i32> {
   }
 }
 
+/// What the variable of the argument `name` holds. An argument that is written out, or missing, is
+/// `null` here.
+fn variable(arguments: Arguments<'_, Bytes, Value>, name: &str) -> Value {
+  let argument = arguments.iter().find(|argument| argument.name() == name);
+  match argument.map(|argument| argument.source()) {
+    Some(ArgumentSourceRef::Variable(variable)) => variable.value().clone(),
+    _ => Value::Null,
+  }
+}
+
+/// The file that `value` stands for, if it stands for one.
+fn upload(store: &Store, value: &Value) -> Option<UploadHandle> {
+  match value {
+    Value::Upload(upload) => store.uploads.get(*upload),
+    _ => None,
+  }
+}
+
+/// What the client is told of a file that could not be read.
+fn failed(error: UploadError) -> FieldError<Value> {
+  FieldError::new(error.to_string())
+}
+
+/// Reads a file to its end. Where there is none, the result is `null`.
+async fn read(file: Option<UploadHandle>) -> Result<Value, FieldError<Value>> {
+  let Some(file) = file else {
+    return Ok(Value::Null);
+  };
+  let mut reader = file.attach().map_err(failed)?;
+  let metadata = reader.metadata().await.map_err(failed)?;
+  let name = metadata
+    .filename
+    .map(|name| String::from_utf8_lossy(name).into_owned());
+  let content_type = match metadata.content_type {
+    UploadContentType::Readable(media) => Some(String::from_utf8_lossy(media).into_owned()),
+    UploadContentType::Absent | UploadContentType::Unreadable(_) => None,
+  };
+  // A file of any size would do for an example that stays on one machine. A real application
+  // bounds what it keeps in memory, or writes the pieces out as they come.
+  let mut octets = Vec::new();
+  while let Some(piece) = reader.next().await {
+    octets.extend_from_slice(&piece.map_err(failed)?);
+  }
+  Ok(Value::File(Arc::new(Received {
+    name,
+    content_type,
+    text: String::from_utf8_lossy(&octets).into_owned(),
+  })))
+}
+
+/// The field of a `File`.
+fn of_file(file: &Value, field: &str) -> Value {
+  let Value::File(file) = file else {
+    return Value::Null;
+  };
+  let text = match field {
+    "name" => file.name.clone(),
+    "type" => file.content_type.clone(),
+    _ => Some(file.text.clone()),
+  };
+  text.map_or(Value::Null, Value::Text)
+}
+
 /// A time in milliseconds. A negative one is none.
 fn millis(ms: Option<i32>) -> Duration {
   Duration::from_millis(ms.and_then(|ms| u64::try_from(ms).ok()).unwrap_or(0))
@@ -252,13 +346,16 @@ fn count(counter: &AtomicU32) -> Value {
 }
 
 impl AsyncHandler<Audit> for Application {
-  fn begin(&self, _: &RequestContext<Audit>, _: &Uploads) -> (Store, Value) {
-    (Store, Value::Null)
+  fn begin(&self, _: &RequestContext<Audit>, uploads: &Uploads) -> (Store, Value) {
+    let store = Store {
+      uploads: uploads.clone(),
+    };
+    (store, Value::Null)
   }
 
   fn field(
     &self,
-    _: &mut FieldCx<'_, Bytes, Store, RequestContext<Audit>>,
+    cx: &mut FieldCx<'_, Bytes, Store, RequestContext<Audit>>,
     field: &FieldRequest<'_, 'static, Bytes, Value, Owned<Bytes>>,
   ) -> Answer<Value> {
     let value = match (field.parent_type(), field.name()) {
@@ -276,6 +373,33 @@ impl AsyncHandler<Audit> for Application {
           Ok(Value::Text("slow".to_owned()))
         }));
       }
+      ("Mutation", "one") => {
+        let file = upload(cx.space(), &variable(field.arguments(), "file"));
+        return Answer::Later(Box::pin(read(file)));
+      }
+      ("Mutation", "two") => {
+        let a = upload(cx.space(), &variable(field.arguments(), "a"));
+        let b = upload(cx.space(), &variable(field.arguments(), "b"));
+        return Answer::Later(Box::pin(async move {
+          Ok::<_, FieldError<Value>>(Value::List(vec![read(a).await?, read(b).await?]))
+        }));
+      }
+      ("Mutation", "many") => {
+        let store = cx.space();
+        let files: Vec<_> = match variable(field.arguments(), "files") {
+          Value::List(values) => values.iter().map(|value| upload(store, value)).collect(),
+          _ => Vec::new(),
+        };
+        return Answer::Later(Box::pin(async move {
+          let mut read_files = Vec::with_capacity(files.len());
+          for file in files {
+            read_files.push(read(file).await?);
+          }
+          Ok::<_, FieldError<Value>>(Value::List(read_files))
+        }));
+      }
+      ("Mutation", "ignore") => Value::Boolean(true),
+      ("File", name) => of_file(field.parent_value(), name),
       // Each event of the source is the value of the field.
       ("Subscription", "count") => field.parent_value().clone(),
       _ => return Answer::Now(Err(FieldError::new("there is no such field"))),

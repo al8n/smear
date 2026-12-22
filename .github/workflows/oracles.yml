@@ -2,8 +2,8 @@ name: Oracles
 
 # ── THE PROTOCOLS' OWN CLIENTS AGAINST `smear-reactor` ──────────────────────────────────────
 #
-# graphql-http's server audits and the clients of graphql-ws and graphql-sse, run over real sockets
-# against `smear-reactor/examples/audit_server.rs`. Their versions are pinned by
+# graphql-http's server audits, the clients of graphql-ws and graphql-sse, and the cases of
+# graphql-upload's tests, run over real sockets against `smear-reactor/examples/audit_server.rs`. Their versions are pinned by
 # `smear-reactor/oracles/package-lock.json`.
 #
 # One job, so that the server is built once, and a step for each script. Every step runs where an
@@ -78,3 +78,6 @@ jobs:
       - name: A shutdown while a mutation runs
         if: success() || failure()
         run: bash smear-reactor/oracles/run.sh shutdown
+      - name: graphql-upload's cases
+        if: success() || failure()
+        run: bash smear-reactor/oracles/run.sh upload-cases

@@ -3,7 +3,7 @@
 # Runs one of the scripts beside this file against the audit server. It is how they are run, by the
 # workflow and by hand alike:
 #
-#     smear-reactor/oracles/run.sh http-audit | ws-client | sse-client | shutdown
+#     smear-reactor/oracles/run.sh http-audit | ws-client | sse-client | shutdown | upload-cases
 #
 # It installs what `package-lock.json` pins, builds the example `audit_server`, starts it, waits
 # until it answers, gives the script its URL, stops it and prints its log. `shutdown` is given the
