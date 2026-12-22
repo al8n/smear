@@ -638,12 +638,6 @@ fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
   None
 }
 
-/// One item a hook returned, with the definition it was returned for: `None` for `program`'s.
-struct Filed {
-  owner: Option<DefId>,
-  item: Item,
-}
-
 /// The visitor that does the work of one run: it builds the tables in `begin`, calls each
 /// definition's hooks in `enter_def`, and assembles and prints the tree in `end`.
 pub(crate) struct Driver<'g, G: ?Sized> {
@@ -660,8 +654,8 @@ pub(crate) struct Driver<'g, G: ?Sized> {
   defined_at: BTreeMap<DefId, String>,
   /// Built in `begin`.
   tables: Option<Box<Tables>>,
-  /// The items filed under each module, by module id, in the order they are printed.
-  filed: Vec<Vec<Filed>>,
+  /// The items the hooks returned for each definition, by its id, in the order they are printed.
+  filed: Vec<Vec<Item>>,
   /// The printed file and its marks, once `end` has run.
   page: Option<Page>,
   /// What the run keeps beside smear's list, which every hook's context shares.
@@ -881,7 +875,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       self.reports.lose(at, what);
     }
     self.tables = Some(tables);
-    self.filed = (0..model.modules().len()).map(|_| Vec::new()).collect();
+    self.filed = vec![Vec::new(); model.defs().len() as usize];
     self.page = None;
   }
 
@@ -944,11 +938,8 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     for item in generator.extra_items(&mut cx, def) {
       items.push(item);
     }
-    if let Some(module) = self.filed.get_mut(def.module().get() as usize) {
-      module.extend(items.into_iter().map(|item| Filed {
-        owner: Some(id),
-        item,
-      }));
+    if let Some(filed) = self.filed.get_mut(id.get() as usize) {
+      filed.extend(items);
     }
   }
 
@@ -1009,13 +1000,16 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         &mut identity_emitted,
       );
     }
-    let mut modules: Vec<Vec<Emitted>> = Vec::with_capacity(self.filed.len());
-    for items in core::mem::take(&mut self.filed) {
-      let mut emitted = Vec::with_capacity(items.len());
-      for Filed { owner, item } in items {
-        emit(cx, tables, owner, item, &mut emitted);
+    let mut modules: Vec<Vec<Emitted>> = (0..model.modules().len()).map(|_| Vec::new()).collect();
+    for (id, items) in model
+      .defs()
+      .into_iter()
+      .zip(core::mem::take(&mut self.filed))
+    {
+      let module = &mut modules[model.def(id).module().get() as usize];
+      for item in items {
+        emit(cx, tables, Some(id), item, module);
       }
-      modules.push(emitted);
     }
     let mut root = Vec::with_capacity(program.len());
     for item in program {
