@@ -2,7 +2,7 @@ use core::num::NonZeroU32;
 
 use ::fulmar::proto::h1::{Connection, General, Item, Server};
 
-use super::{Advance, AdvanceError, Segment, Splice, Transmit, TxQueue};
+use super::{Advance, AdvanceError, Segment, Splice, SpliceEndOverflow, Transmit, TxQueue};
 use crate::ids::ExchangeId;
 
 fn exchange_id() -> ExchangeId {
@@ -40,7 +40,8 @@ fn a_partial_splice_report_advances_its_offset() {
     exchange,
     offset: 100,
     n: 50,
-  });
+  })
+  .unwrap();
   // Spliced payload is not in memory and does not count toward queued bytes (§5.5).
   assert_eq!(tx.bytes(), 0);
   assert_eq!(
@@ -64,6 +65,34 @@ fn a_partial_splice_report_advances_its_offset() {
 
   tx.advance(Advance::Splice(30)).unwrap();
   assert_eq!(tx.head(), Transmit::Empty);
+  assert!(tx.is_empty());
+}
+
+#[test]
+fn a_splice_that_ends_past_u64_is_refused() {
+  let mut tx = TxQueue::new(NonZeroU32::new(262_144).unwrap());
+  let exchange = exchange_id();
+  let offset = u64::MAX - 5;
+
+  assert_eq!(
+    tx.push_splice(Splice {
+      exchange,
+      offset,
+      n: 6,
+    }),
+    Err(SpliceEndOverflow)
+  );
+  assert!(tx.is_empty());
+
+  // The last splice that fits drains to the end.
+  tx.push_splice(Splice {
+    exchange,
+    offset,
+    n: 5,
+  })
+  .unwrap();
+  tx.advance(Advance::Splice(2)).unwrap();
+  tx.advance(Advance::Splice(3)).unwrap();
   assert!(tx.is_empty());
 }
 
@@ -94,7 +123,8 @@ fn production_stops_above_high_water_admitting_one() {
     exchange: exchange_id(),
     offset: 0,
     n: 4_194_304,
-  });
+  })
+  .unwrap();
   assert_eq!(tx.bytes(), 262_145);
 
   // Draining 1 byte brings queued bytes back to 262 144 and re-opens production.
@@ -117,7 +147,8 @@ fn segments_preserve_fifo_order_and_reject_contract_violations() {
     exchange,
     offset: 0,
     n: 0,
-  });
+  })
+  .unwrap();
   assert_eq!(tx.head(), Transmit::Empty);
 
   // Prefix -> Splice -> Suffix stays in order.
@@ -126,7 +157,8 @@ fn segments_preserve_fifo_order_and_reject_contract_violations() {
     exchange,
     offset: 10,
     n: 5,
-  });
+  })
+  .unwrap();
   tx.push_run(b"\r\n");
 
   assert_eq!(

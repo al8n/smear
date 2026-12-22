@@ -75,6 +75,12 @@ pub(crate) enum AdvanceError {
   OffsetOverflow,
 }
 
+/// Refusal of a splice whose last octet lies past `u64::MAX`, so no report could ever finish it.
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code, reason = "checked by the download writer")]
+pub(crate) struct SpliceEndOverflow;
+
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[allow(dead_code, reason = "stored in TxQueue, owned by Connection in PR 8b")]
 enum Segment {
@@ -249,11 +255,16 @@ impl TxQueue {
 
   /// Appends a splice point. Zero-length splices are ignored; spliced payload does not add to
   /// [`bytes`](Self::bytes).
-  pub(crate) fn push_splice(&mut self, splice: Splice) {
-    if splice.n == 0 {
-      return;
+  ///
+  /// A splice whose `offset + n` overflows `u64` is refused and queues nothing.
+  pub(crate) fn push_splice(&mut self, splice: Splice) -> Result<(), SpliceEndOverflow> {
+    if splice.offset.checked_add(splice.n).is_none() {
+      return Err(SpliceEndOverflow);
     }
-    self.segments.push_back(Segment::Splice(splice));
+    if splice.n > 0 {
+      self.segments.push_back(Segment::Splice(splice));
+    }
+    Ok(())
   }
 
   /// Returns what remains of the head segment (§6.3).
