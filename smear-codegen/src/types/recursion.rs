@@ -1,9 +1,10 @@
 //! Stage 8: iterative recursion-cycle detection and boxing (design §5.3).
 //!
-//! Nodes are emitted structs (objects and input objects), `@oneOf` value enums, and the value enums
-//! of interfaces. A value enum of an interface holds its implementors by value and is never boxed, so
-//! a cycle through one is cut at each field that holds, by value, an enum that can hold the field's
-//! owner again. The rest is a walk of the structs alone.
+//! Nodes are emitted structs (objects and input objects), `@oneOf` value enums, and the open enums: the
+//! value enums of interfaces, and unions. An open enum holds its implementors or its members by value
+//! and is never boxed, so a cycle through one is cut at each field that holds, by value, an open enum
+//! that can hold the field's owner again. A cycle of open enums alone has no such field, and is
+//! refused. The rest is a walk of the structs alone.
 //!
 //! Its edges follow every definition held by value (`RustType::holds`), walked iteratively in `DefId` order and
 //! member order. A back edge reaching a node currently on the explicit stack marks its field or
@@ -15,7 +16,7 @@ use std::{
   rc::Rc,
 };
 
-use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, MemberId};
+use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, MemberId, Model, TypeExprId, TypeExprKind};
 
 use crate::{
   CodegenOptions, DiagnosticKind, RustType,
@@ -34,7 +35,7 @@ use crate::{
 enum Node {
   /// A struct's fields or a `@oneOf` enum's variants: each may be boxed.
   Boxable(Vec<(MemberId, Vec<DefId>)>),
-  /// An interface's value enum: its implementors, none of them boxed.
+  /// An open enum: what its implementors or its members hold, none of them boxed.
   Open(Vec<DefId>),
 }
 
@@ -46,14 +47,14 @@ impl Node {
         .iter()
         .flat_map(|(_, targets)| targets.iter().copied())
         .collect(),
-      Self::Open(implementors) => implementors.clone(),
+      Self::Open(held) => held.clone(),
     }
   }
 }
 
-/// Each member that holds, by value, a value enum of an interface that can hold the member's owner
+/// Each member that holds, by value, an open enum that can hold the member's owner
 /// again: one in the owner's own component.
-fn through_interfaces(nodes: &[Option<Node>]) -> BTreeSet<MemberId> {
+fn through_open_enums(nodes: &[Option<Node>]) -> BTreeSet<MemberId> {
   let ids: Vec<DefId> = (0..nodes.len() as u32)
     .map(DefId::new)
     .filter(|id| nodes[id.get() as usize].is_some())
@@ -88,6 +89,91 @@ fn through_interfaces(nodes: &[Option<Node>]) -> BTreeSet<MemberId> {
     }
   }
   marked
+}
+
+/// Reports each group of open enums that hold themselves by value with no field between, once, at the
+/// first member of its first union that closes it.
+fn refuse_open_cycles(
+  cx: &mut Cx<'_>,
+  nodes: &[Option<Node>],
+  union_types: &BTreeMap<TypeExprId, RustType>,
+) {
+  let model = cx.model();
+  let mut ids: Vec<DefId> = Vec::new();
+  let mut edges: Vec<Vec<DefId>> = vec![Vec::new(); nodes.len()];
+  for id in model.defs() {
+    if let Some(Node::Open(held)) = &nodes[id.get() as usize] {
+      let open = |def: &DefId| matches!(nodes[def.get() as usize], Some(Node::Open(_)));
+      edges[id.get() as usize] = held.iter().copied().filter(open).collect();
+      ids.push(id);
+    }
+  }
+  let component = graph::components(nodes.len(), &ids, &edges);
+  let mut told = BTreeSet::new();
+  for id in ids {
+    let own = component[id.get() as usize];
+    // An edge within a group closes a cycle; one enum alone has such an edge only to itself.
+    let closes = |member: &&TypeExprId| {
+      let held = union_types.get(*member).map_or(&[][..], RustType::holds);
+      held.iter().any(|def| component[def.get() as usize] == own)
+    };
+    if told.contains(&own) {
+      continue;
+    }
+    let Some(&member) = model.def(id).union_members().iter().find(closes) else {
+      continue;
+    };
+    told.insert(own);
+    let written = model.type_expr(member);
+    let passes = match written.kind() {
+      TypeExprKind::Named(named) if !named.args().is_empty() => format!(
+        "mark the field of `{}` that holds its parameter `@heap`, ",
+        model.def(named.def()).name()
+      ),
+      _ => String::new(),
+    };
+    let kind = DiagnosticKind::Unsupported;
+    cx.report(
+      Diagnostic::builder(kind.code(), written.location())
+        .severity(kind.severity())
+        .message(format!(
+          "union `{}` holds itself by value through `{}`",
+          model.def(id).name(),
+          spelled(model, member)
+        ))
+        .help(format!(
+          "hold it in a list, {passes}or put an object with no type parameter between them"
+        ))
+        .build(),
+    );
+  }
+}
+
+/// `ty` as the schema writes it, but for a path before a name.
+fn spelled(model: &Model, ty: TypeExprId) -> String {
+  let written = model.type_expr(ty);
+  let mut out = match written.kind() {
+    TypeExprKind::List(element) => format!("[{}]", spelled(model, element)),
+    _ => {
+      let path = written.path();
+      let last = path.and_then(|path| path.segments().last().copied());
+      last
+        .map(|name| String::from(model.name(name)))
+        .unwrap_or_default()
+    }
+  };
+  let args: Vec<String> = written
+    .written_args()
+    .iter()
+    .map(|&arg| spelled(model, arg))
+    .collect();
+  if !args.is_empty() {
+    out.push_str(&format!("<{}>", args.join(", ")));
+  }
+  if written.non_null() {
+    out.push('!');
+  }
+  out
 }
 
 /// Three-color state for iterative DFS over recursion-graph nodes.
@@ -127,6 +213,7 @@ impl Boxes {
     names: &Names,
     options: &CodegenOptions,
     field_types: &mut BTreeMap<MemberId, RustType>,
+    union_types: &BTreeMap<TypeExprId, RustType>,
   ) -> Self {
     let model = cx.model();
     let def_count = model.defs().len() as usize;
@@ -137,6 +224,16 @@ impl Boxes {
       if interfaces.has_value(id) {
         let implementors = interfaces.implementors(id);
         let held = implementors.iter().map(|&(object, _)| object).collect();
+        nodes[id.get() as usize] = Some(Node::Open(held));
+      }
+      if outline.disposition(id) == Disposition::Emit(Kind::Union) {
+        let members = model.def(id).union_members().iter();
+        let held = members.filter_map(|member| {
+          #[cfg(test)]
+          crate::steps::tick();
+          union_types.get(member)
+        });
+        let held = held.flat_map(|ty| ty.holds().iter().copied()).collect();
         nodes[id.get() as usize] = Some(Node::Open(held));
       }
       let Disposition::Emit(Kind::Object | Kind::InputObject { .. }) = outline.disposition(id)
@@ -159,7 +256,8 @@ impl Boxes {
       nodes[id.get() as usize] = Some(Node::Boxable(members));
     }
 
-    let mut marked = through_interfaces(&nodes);
+    refuse_open_cycles(cx, &nodes, union_types);
+    let mut marked = through_open_enums(&nodes);
     // The walk of the structs alone: a marked member holds nothing by value any more.
     type Adjacency = Vec<Option<Vec<(MemberId, Vec<DefId>)>>>;
     let adj: Adjacency = nodes

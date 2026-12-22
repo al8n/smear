@@ -32,7 +32,7 @@ use crate::{
   },
   kinds::{
     ctor::Ctors, derives_serde, enumeration, families::Claims, interface::typename_trait,
-    members::Members, one_of,
+    members::Members, value_enum,
   },
   names::{Names, defined},
   outline::{self, Outline, package_of},
@@ -363,8 +363,8 @@ pub(crate) struct Tables {
   identity: Identity,
   /// Stage 8: the fields and `@oneOf` variants marked for recursion boxing.
   boxes: Boxes,
-  /// Well-founded `(one_of_def, param_index)` parameter uses across emitted generic `@oneOf` enums.
-  one_of_used_params: BTreeSet<(DefId, u32)>,
+  /// Well-founded `(value_enum, param_index)` parameter uses across emitted generic value enums.
+  used_params: BTreeSet<(DefId, u32)>,
   /// Stage 9: emitted enums that a B-tree collection keys on, which derive `PartialOrd` and `Ord`.
   ordered_enums: BTreeSet<DefId>,
   /// The getters that the trait of each interface declares.
@@ -469,9 +469,9 @@ impl Tables {
     }
   }
 
-  /// Whether parameter `index` of generic `@oneOf` enum `def` has a well-founded non-recursive use.
-  pub(crate) fn one_of_param_used(&self, def: DefId, index: u32) -> bool {
-    self.one_of_used_params.contains(&(def, index))
+  /// Whether parameter `index` of the generic value enum `def` has a well-founded non-recursive use.
+  pub(crate) fn param_used(&self, def: DefId, index: u32) -> bool {
+    self.used_params.contains(&(def, index))
   }
 
   /// Whether `def` is an emitted enum that a B-tree collection keys on (stage 9).
@@ -917,7 +917,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       union_types: BTreeMap::new(),
       identity: Identity::empty(),
       boxes: Boxes::empty(),
-      one_of_used_params: BTreeSet::new(),
+      used_params: BTreeSet::new(),
       ordered_enums: BTreeSet::new(),
       getters: BTreeMap::new(),
       claims: Claims::empty(),
@@ -988,9 +988,11 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       &tables.names,
       self.options,
       &mut field_types,
+      &union_types,
     );
-    // Well-founded parameter usage across mutually recursive generic `@oneOf` enums.
-    let one_of_used_params = one_of::compute_used_params(model, &tables.outline, &field_types);
+    // Well-founded parameter usage across mutually recursive generic value enums.
+    let used_params =
+      value_enum::compute_used_params(model, &tables.outline, &field_types, &union_types);
     // 9. Enums ordered by declaration because a B-tree collection keys on them.
     let ordered_enums = enumeration::ordered_enums(
       model,
@@ -1004,7 +1006,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     tables.union_types = union_types;
     tables.identity = identity;
     tables.boxes = boxes;
-    tables.one_of_used_params = one_of_used_params;
+    tables.used_params = used_params;
     tables.ordered_enums = ordered_enums;
     // What each trait asks of the objects that implement it, whose fields have their boxes by now.
     let mut gen_cx = GenCx::new(cx, &tables, self.options, None, &self.reports);

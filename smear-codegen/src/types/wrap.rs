@@ -40,9 +40,9 @@ pub(crate) fn wrap_vec(element: Lower) -> Lower {
   Lower::Vec(Rc::new(element))
 }
 
-/// Collects every recursion-graph node (`Object` or `InputObject`, `@oneOf` included, or an interface
-/// for its value enum) held by value inside `lower`: through `Option` and `Presence`, through a generic definition's arguments held by value
-/// (design §5.3), and through the arguments a generic route holds inline, and never through
+/// Collects every recursion-graph node (`Object` or `InputObject`, `@oneOf` included, a union, or an
+/// interface for its value enum) held by value inside `lower`: through `Option` and `Presence`, through
+/// a generic definition's arguments held by value (design §5.3), and through the arguments a generic route holds inline, and never through
 /// `Box`, `Vec`, a collection, or a whole routed type.
 pub(crate) fn holds_of(
   model: &Model,
@@ -59,7 +59,7 @@ pub(crate) fn holds_of(
       Lower::Leaf(Leaf::Generated { def, args, .. }) => {
         if matches!(
           model.def(*def).kind(),
-          DefKind::Object | DefKind::InputObject
+          DefKind::Object | DefKind::InputObject | DefKind::Union
         ) && !out.contains(def)
         {
           out.push(*def);
