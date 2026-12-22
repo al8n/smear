@@ -47,6 +47,8 @@ pub(crate) fn ordered_enums(
       continue;
     }
     for &ty_id in model.instantiations(collection_id) {
+      #[cfg(test)]
+      crate::steps::tick();
       if let TyKind::Named(named) = model.ty(ty_id).kind()
         && let Some(&key_ty) = named.args().first()
       {
@@ -63,6 +65,8 @@ pub(crate) fn ordered_enums(
       continue;
     }
     for &ty_id in model.instantiations(def_id) {
+      #[cfg(test)]
+      crate::steps::tick();
       if let TyKind::Named(named) = model.ty(ty_id).kind()
         && let Some(&arg_ty) = named.args().get(param_idx as usize)
       {
@@ -83,6 +87,8 @@ pub(crate) fn ordered_enums(
     let def = model.def(def_id);
     let mut stack: Vec<TyId> = Vec::new();
     for member_id in kind.members(def) {
+      #[cfg(test)]
+      crate::steps::tick();
       let member = model.member(member_id);
       if position_repr(model, member).is_some() {
         continue;
@@ -97,6 +103,8 @@ pub(crate) fn ordered_enums(
     // forward pass resolves every chained default target in O(n).
     let mut resolved_defaults: Vec<Option<TyId>> = vec![None; params.len()];
     for (idx, (param, &emitted)) in params.iter().zip(emit_flags.iter()).enumerate() {
+      #[cfg(test)]
+      crate::steps::tick();
       if !emitted {
         continue;
       }
@@ -124,6 +132,8 @@ pub(crate) fn ordered_enums(
       }
     }
     while let Some(ty_id) = stack.pop() {
+      #[cfg(test)]
+      crate::steps::tick();
       match model.ty(ty_id).kind() {
         TyKind::List(elem) => stack.push(elem),
         TyKind::Named(named) => {

@@ -217,6 +217,8 @@ pub(crate) fn position_repr<'a>(
 ) -> Option<(&'a str, Location)> {
   let repr_dir = model.builtins().repr();
   for &app_id in member.applications() {
+    #[cfg(test)]
+    crate::steps::tick();
     let app = model.application(app_id);
     if app.directive() != Resolution::Resolved(repr_dir) {
       continue;
@@ -361,6 +363,8 @@ fn map_ty_at(
   force_non_null: bool,
   heap: bool,
 ) -> Option<Lower> {
+  #[cfg(test)]
+  crate::steps::tick();
   let model = cx.model();
   let ty = model.ty(ty_id);
   let non_null = force_non_null || ty.non_null();

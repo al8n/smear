@@ -42,6 +42,8 @@ pub(crate) fn excess(model: &Model, root: TyId) -> Option<Excess> {
   // Each type still to read, and whether what it holds was read.
   let mut stack = vec![(root, false)];
   while let Some((id, expanded)) = stack.pop() {
+    #[cfg(test)]
+    crate::steps::tick();
     if read.contains_key(&id) {
       continue;
     }

@@ -34,6 +34,8 @@ pub(crate) struct Render<'a> {
 impl Render<'_> {
   /// `recipe`'s type; `None` when a name or a path is missing, which the mapping reported.
   pub(crate) fn ty(&self, recipe: &Lower) -> Option<Type> {
+    #[cfg(test)]
+    crate::steps::tick();
     if let Some((path, args)) = self.applied(recipe) {
       let args = args
         .into_iter()

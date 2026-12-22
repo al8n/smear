@@ -104,10 +104,11 @@ pub(crate) fn deprecated_attr(model: &Model, member: Member<'_>) -> Option<Attri
 /// Whether `member` carries GraphQL's `@deprecated` directive.
 pub(crate) fn is_deprecated(model: &Model, member: Member<'_>) -> bool {
   let deprecated = model.builtins().deprecated();
-  member
-    .applications()
-    .iter()
-    .any(|&app_id| model.application(app_id).directive() == Resolution::Resolved(deprecated))
+  member.applications().iter().any(|&app_id| {
+    #[cfg(test)]
+    crate::steps::tick();
+    model.application(app_id).directive() == Resolution::Resolved(deprecated)
+  })
 }
 
 /// Appends each path in `extra` to `base` unless `base` already holds a derive with the same last

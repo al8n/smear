@@ -82,6 +82,8 @@ impl Identity {
       let mut resolved_defaults: Vec<Option<&RustType>> = vec![None; emit_flags.len()];
 
       for (idx, (param, &emitted)) in def.type_params().zip(emit_flags.iter()).enumerate() {
+        #[cfg(test)]
+        crate::steps::tick();
         if !emitted {
           continue;
         }
@@ -112,6 +114,8 @@ impl Identity {
       }
 
       for member_id in kind.members(def) {
+        #[cfg(test)]
+        crate::steps::tick();
         if let Some(rt) = field_types.get(&member_id) {
           collector.walk_rust_type(rt);
         }
@@ -176,6 +180,8 @@ impl Collector<'_> {
   }
 
   fn walk_lower(&mut self, lower: &Lower) {
+    #[cfg(test)]
+    crate::steps::tick();
     match lower {
       Lower::Option(inner) | Lower::Box(inner) | Lower::Vec(inner) => {
         self.walk_lower(inner);
@@ -294,6 +300,8 @@ impl Collector<'_> {
     let mut pending = Vec::with_capacity(self.pending.len());
     let mut most: BTreeMap<TypeKey, usize> = BTreeMap::new();
     for entry in core::mem::take(&mut self.pending) {
+      #[cfg(test)]
+      crate::steps::tick();
       if let Pending::Concrete(ty) = &entry
         && let Some((path, args)) = applied_path(ty)
       {

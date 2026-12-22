@@ -396,6 +396,8 @@ fn analyze_field_default(
   let mut work: Vec<ScanTask> = vec![ScanTask::Value(value_id, root)];
 
   while let Some(task) = work.pop() {
+    #[cfg(test)]
+    crate::steps::tick();
     match task {
       ScanTask::List {
         list_id,

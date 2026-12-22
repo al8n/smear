@@ -1,7 +1,7 @@
 use smear_compiler::graphqlx::{Collection, Tier};
 use syn::{Path, Type, parse_quote};
 
-use super::{Facts, NORMALIZE_VISITS, canonical, canonical_path, is_option_path, is_option_type};
+use super::{Facts, canonical, canonical_path, is_option_path, is_option_type};
 
 #[test]
 fn canonical_keys_join_what_section_3_4_lists() {
@@ -248,9 +248,7 @@ fn nested_custom_generic_normalization_is_linear() {
   assert!(src.len() <= crate::fragment::LIMIT);
   let ty: syn::Type = syn::parse_str(&src).expect("nested custom generic type");
 
-  NORMALIZE_VISITS.with(|count| count.set(0));
-  let key = canonical(&ty);
-  let visits = NORMALIZE_VISITS.with(core::cell::Cell::get);
+  let (key, visits) = crate::steps::counted(|| canonical(&ty));
 
   assert_eq!(visits, DEPTH + 1, "each nested node must be visited once");
   assert!(key.as_str().contains("core :: primitive :: u8"), "{key:?}");

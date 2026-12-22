@@ -93,6 +93,8 @@ pub(crate) fn substitute_lower(recipe: &Rc<Lower>, owner: DefId, args: &[Rc<Lowe
 }
 
 fn substitute_lower_inner(recipe: &Rc<Lower>, owner: DefId, args: &[Rc<Lower>]) -> Rc<Lower> {
+  #[cfg(test)]
+  crate::steps::tick();
   let inner = |recipe: &Rc<Lower>| substitute_lower_inner(recipe, owner, args);
   let leaf = match recipe.as_ref() {
     Lower::Option(value) => return Rc::new(Lower::Option(inner(value))),
@@ -387,6 +389,8 @@ fn lower_iterative(
   let mut hoist = HoistCtx::new();
 
   while let Some(task) = work.pop() {
+    #[cfg(test)]
+    crate::steps::tick();
     match task {
       Task::Lower { value_id, recipe } => {
         dispatch_lower(cx, owner_def, value_id, recipe, &mut work, &mut results)?;

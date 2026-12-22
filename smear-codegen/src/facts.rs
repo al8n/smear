@@ -397,15 +397,10 @@ pub(crate) fn unwrap_parens(mut ty: &Type) -> &Type {
   }
 }
 
-#[cfg(test)]
-std::thread_local! {
-  static NORMALIZE_VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-}
-
 /// Normalizes `ty` recursively into §3.4's canonical form, visiting each AST node once.
 fn normalize_type(ty: &Type) -> Type {
   #[cfg(test)]
-  NORMALIZE_VISITS.with(|count| count.set(count.get() + 1));
+  crate::steps::tick();
 
   match unwrap_parens(ty) {
     Type::Path(tp) => {

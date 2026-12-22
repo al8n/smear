@@ -75,6 +75,8 @@ impl Generics {
       let is_one_of = kind == Kind::InputObject { one_of: true };
       let def = model.def(def_id);
       for member_id in kind.members(def) {
+        #[cfg(test)]
+        crate::steps::tick();
         let member = model.member(member_id);
         if position_repr(model, member).is_some() {
           continue;
@@ -132,6 +134,8 @@ impl Generics {
     for &(def_id, kind) in &emitted_generics {
       let def = model.def(def_id);
       for member_id in kind.members(def) {
+        #[cfg(test)]
+        crate::steps::tick();
         let member = model.member(member_id);
         if position_repr(model, member).is_some() || crate::types::wrap::has_heap(model, member) {
           continue;
@@ -143,6 +147,8 @@ impl Generics {
       }
     }
     while let Some((owner, ty_id)) = held_walk.pop() {
+      #[cfg(test)]
+      crate::steps::tick();
       match model.ty(ty_id).kind() {
         TyKind::Param(param) if param.def() == owner => {
           let fact = (owner, param.index());
@@ -193,6 +199,8 @@ impl Generics {
     for (&(def_id, kind), emit_flags) in emitted_generics.iter().zip(emit_flags_by_def.iter()) {
       let def = model.def(def_id);
       for member_id in kind.members(def) {
+        #[cfg(test)]
+        crate::steps::tick();
         let member = model.member(member_id);
         if position_repr(model, member).is_some() {
           continue;
@@ -278,6 +286,8 @@ fn propagate_param_facts(
   rev: &BTreeMap<(DefId, u32), Vec<(DefId, u32)>>,
 ) {
   while let Some(fact) = worklist.pop() {
+    #[cfg(test)]
+    crate::steps::tick();
     if let Some(dependents) = rev.get(&fact) {
       for &dep in dependents {
         if facts.insert(dep) {
@@ -308,6 +318,8 @@ fn seed_bounded(
 ) {
   let mut stack = vec![(root_ty, force_non_null)];
   while let Some((ty_id, forced)) = stack.pop() {
+    #[cfg(test)]
+    crate::steps::tick();
     let ty = model.ty(ty_id);
     match ty.kind() {
       TyKind::Param(param) if param.def() == owner => {
@@ -373,6 +385,8 @@ fn seed_btree_keyed(
 ) {
   let mut stack = vec![root_ty];
   while let Some(ty_id) = stack.pop() {
+    #[cfg(test)]
+    crate::steps::tick();
     match model.ty(ty_id).kind() {
       TyKind::List(elem) => stack.push(elem),
       TyKind::Named(named) => {
@@ -436,6 +450,8 @@ pub(crate) fn emitted_default_flags(model: &Model, def: Def<'_>) -> Vec<bool> {
   let mut flags = vec![false; params.len()];
   let mut suffix_open = true;
   for i in (0..params.len()).rev() {
+    #[cfg(test)]
+    crate::steps::tick();
     if !suffix_open {
       continue;
     }
@@ -457,6 +473,8 @@ pub(crate) fn emitted_default_flags(model: &Model, def: Def<'_>) -> Vec<bool> {
 fn mentions_param_from(model: &Model, owner: DefId, root_ty: TyId, min_index: u32) -> bool {
   let mut stack = vec![root_ty];
   while let Some(ty_id) = stack.pop() {
+    #[cfg(test)]
+    crate::steps::tick();
     match model.ty(ty_id).kind() {
       TyKind::Param(param) if param.def() == owner && param.index() >= min_index => return true,
       TyKind::List(elem) => stack.push(elem),
@@ -519,6 +537,8 @@ pub(crate) fn build_generics(cx: &GenCx<'_, '_>, def: Def<'_>) -> SynGenerics {
   };
 
   for (param, &emit_default) in params_list.iter().zip(emit_flags.iter()) {
+    #[cfg(test)]
+    crate::steps::tick();
     let Some(ident) = cx.tables().names().type_param(def.id(), param.index()) else {
       continue;
     };

@@ -103,6 +103,8 @@ mod print;
 mod rust_type;
 mod safe_ident;
 #[cfg(test)]
+mod steps;
+#[cfg(test)]
 mod test_support;
 mod tree;
 mod types;

@@ -708,6 +708,8 @@ pub(crate) fn is_one_of(model: &Model, sources: &SourceMap, def: Def<'_>) -> boo
   let one_of = model.builtins().one_of();
   let writer = model.module(def.module()).package();
   def.applications().iter().any(|&id| {
+    #[cfg(test)]
+    crate::steps::tick();
     let application = model.application(id);
     matches!(application.directive(), Resolution::Resolved(found) if found == one_of)
       && sources.written_by(application.path_location()) == Some(writer)

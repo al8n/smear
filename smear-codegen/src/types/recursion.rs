@@ -71,6 +71,8 @@ impl Boxes {
         .members(def)
         .into_iter()
         .map(|member_id| {
+          #[cfg(test)]
+          crate::steps::tick();
           let targets = field_types
             .get(&member_id)
             .map(|rt| rt.holds().to_vec())
@@ -99,6 +101,8 @@ impl Boxes {
           let (node, member_idx, edge_idx) = stack.last_mut().expect("non-empty DFS stack");
           let node_edges = adj[*node].as_deref().unwrap_or(&[]);
           while *member_idx < node_edges.len() {
+            #[cfg(test)]
+            crate::steps::tick();
             let (member_id, targets) = &node_edges[*member_idx];
             if *edge_idx < targets.len() {
               let target = targets[*edge_idx].get() as usize;
@@ -138,6 +142,8 @@ impl Boxes {
 
     // Wrap each marked field or variant in `Box<…>` (inside `Option<…>` when nullable).
     for &member_id in &marked {
+      #[cfg(test)]
+      crate::steps::tick();
       if tree.heap(Heap::Box).is_none() {
         let kind = DiagnosticKind::Unsupported;
         cx.report(

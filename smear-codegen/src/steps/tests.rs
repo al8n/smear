@@ -1,0 +1,244 @@
+//! How the work grows with the schema: for each thing a schema can have more of, twice as many of
+//! it takes at most about twice the steps. A shape found to grow faster is a new row.
+
+use smear_compiler::graphqlx::{
+  Analysis, Layout, Limits, Options, Package, SourceFile, Tier, analyze as analyze_packages, schema,
+};
+use tokora::diagnostic::Diagnose;
+
+use crate::{
+  CodegenOptions, DiagnosticKind, Output,
+  steps::counted,
+  test_support::{analyze, generate},
+  types::size::MAX_TYPES,
+};
+
+/// The brackets a schema may nest are 24 at the parser's default: what nests that way starts here.
+const NESTED: usize = 10;
+/// Where any other row starts.
+const MANY: usize = 64;
+
+/// What grows; the smaller size it is measured at, the greater being twice it; and the schema of a
+/// size.
+type Row = (&'static str, usize, fn(usize) -> Analysis);
+
+/// `n` of what `one` writes, a space between them.
+fn each(n: usize, one: impl Fn(usize) -> String) -> String {
+  (0..n).map(one).collect::<Vec<_>>().join(" ")
+}
+
+/// `n` type arguments or parameters, a comma between them.
+fn listed(n: usize, one: impl Fn(usize) -> String) -> String {
+  (0..n).map(one).collect::<Vec<_>>().join(", ")
+}
+
+/// `inner` inside `n` pairs of `open` and `close`.
+fn nested(n: usize, open: &str, inner: &str, close: &str) -> String {
+  format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+}
+
+/// The schema `text`, one file.
+fn one(text: &str) -> Analysis {
+  analyze(&[("schema.graphqlx", text)])
+}
+
+const ROWS: &[Row] = &[
+  ("definitions", MANY, |n| {
+    one(&each(n, |i| format!("type T{i} {{ a: Int }}")))
+  }),
+  ("members of one definition", MANY, |n| {
+    one(&format!(
+      "type Q {{ {} }}",
+      each(n, |i| format!("f{i}: Int"))
+    ))
+  }),
+  ("type parameters of one definition", MANY, |n| {
+    one(&format!(
+      "type P<{}> {{ v: Int }}",
+      listed(n, |i| format!("T{i}"))
+    ))
+  }),
+  ("nesting of a list", NESTED, |n| {
+    one(&format!("type Q {{ v: {} }}", nested(n, "[", "Int", "]")))
+  }),
+  ("nesting of a generic type", NESTED, |n| {
+    one(&format!(
+      "type W<T> {{ v: T }} type Q {{ v: {} }}",
+      nested(n, "W<", "Int", ">")
+    ))
+  }),
+  ("occurrences of one generic definition", MANY, |n| {
+    one(&format!(
+      "type W<T> {{ v: T }} type Q {{ {} }}",
+      each(n, |i| format!("f{i}: W<Int>"))
+    ))
+  }),
+  ("a literal's width", MANY, |n| {
+    one(&format!(
+      "input Q {{ v: [Int!]! = [{}] }}",
+      listed(n, |_| String::from("1"))
+    ))
+  }),
+  ("a literal's written depth", NESTED, |n| {
+    one(&format!(
+      "input R {{ next: R  v: Int }} input Q {{ r: R = {} }}",
+      nested(n, "{ next: ", "{ v: 1 }", " }")
+    ))
+  }),
+  ("a literal's filled depth", MANY, |n| {
+    one(&format!(
+      "{} input I{n} {{ v: Int = 1 }}",
+      each(n, |i| format!("input I{i} {{ next: I{} = {{}} }}", i + 1))
+    ))
+  }),
+  ("directives applied to one definition", MANY, |n| {
+    one(&format!(
+      "directive @tag repeatable on INPUT_OBJECT input C {} {{ v: Int }}",
+      each(n, |_| String::from("@tag"))
+    ))
+  }),
+  ("directives applied to one member", MANY, |n| {
+    one(&format!(
+      "directive @tag repeatable on INPUT_FIELD_DEFINITION input C {{ v: Int {} }}",
+      each(n, |_| String::from("@tag"))
+    ))
+  }),
+  ("modules", MANY, |n| {
+    let paths: Vec<String> = (0..n).map(|i| format!("m{i}/t.graphqlx")).collect();
+    let root: Package<&str> = Package::new("app", Layout::Directory, Tier::Std).with_files(
+      paths
+        .iter()
+        .map(|path| SourceFile::new(path.as_str(), "type T { a: Int }")),
+    );
+    analyze_packages(&root, &[], &Limits::new(), &Options::new())
+  }),
+  ("a chain of parameter defaults", MANY, |n| {
+    one(&format!(
+      "type C<T0 = Int, {}> {{ v: Int }}",
+      listed(n, |i| format!("T{} = T{i}", i + 1))
+    ))
+  }),
+  // Two things together.
+  (
+    "type parameters, members, and a literal of them",
+    MANY,
+    |n| {
+      one(&format!(
+        "input P<{}> {{ {} }} input Q {{ p: P<{}> = {{ {} }} }}",
+        listed(n, |i| format!("T{i}")),
+        each(n, |i| format!("f{i}: T{i}")),
+        listed(n, |_| String::from("Int")),
+        each(n, |i| format!("f{i}: 1"))
+      ))
+    },
+  ),
+  ("directives on a `@oneOf`, and literals of it", MANY, |n| {
+    one(&format!(
+      "directive @tag repeatable on INPUT_OBJECT \
+         input C {} @oneOf {{ a: Int  b: Int }} input Q {{ {} }}",
+      each(n, |_| String::from("@tag")),
+      each(n, |i| format!("f{i}: C = {{ a: 1 }}"))
+    ))
+  }),
+  (
+    "directives on a member, and literals that name it",
+    MANY,
+    |n| {
+      one(&format!(
+        "directive @tag repeatable on INPUT_FIELD_DEFINITION \
+         input C {{ a: Int {} }} input Q {{ {} }}",
+        each(n, |_| String::from("@tag")),
+        each(n, |i| format!("f{i}: C = {{ a: 1 }}"))
+      ))
+    },
+  ),
+  ("members, and empty literals", MANY, |n| {
+    one(&format!(
+      "input S {{ {} }} input Q {{ v: [S!]! = [{}] }}",
+      each(n, |i| format!("f{i}: Int")),
+      listed(n, |_| String::from("{}"))
+    ))
+  }),
+  ("a type's depth, and a literal's width", NESTED, |n| {
+    one(&format!(
+      "input Q {{ v: {} = [{}] }}",
+      nested(n, "[", "Int", "]"),
+      listed(n, |_| String::from("null"))
+    ))
+  }),
+  ("generic definitions in reverse order", MANY, |n| {
+    one(&format!(
+      "{} type A{n}<T> {{ x: T! }} type Q {{ a: A0<Int> }}",
+      each(n, |i| format!("type A{i}<T> {{ x: A{}<T> }}", i + 1))
+    ))
+  }),
+];
+
+/// `generate` over `analysis`, and the steps it took.
+fn generated(analysis: &Analysis) -> (Output, usize) {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  counted(|| generate(analysis, &options))
+}
+
+/// Runs `test` on the stack a build runs on.
+fn on_a_builds_stack(test: fn()) {
+  std::thread::Builder::new()
+    .stack_size(crate::build::STACK)
+    .spawn(test)
+    .expect("the thread starts")
+    .join()
+    .expect("the test passes");
+}
+
+#[test]
+fn twice_the_schema_takes_twice_the_steps() {
+  on_a_builds_stack(|| {
+    for (what, n, schema) in ROWS {
+      let steps = |size: usize| {
+        let (output, steps) = generated(&schema(size));
+        assert!(
+          output.file().is_some(),
+          "{what}, {size}: {:#?}",
+          output.diagnostics()
+        );
+        steps
+      };
+      let (small, large) = (steps(*n), steps(2 * n));
+      assert!(small >= *n, "{what}: {small} steps at {n} count nothing");
+      assert!(
+        large * 10 <= small * 24,
+        "{what}: {small} steps at {n}, and {large} at {}",
+        2 * n
+      );
+    }
+  });
+}
+
+#[test]
+fn a_type_of_any_size_is_refused_in_few_steps() {
+  on_a_builds_stack(|| {
+    // Each asks for thousands of types: a position's defaulted parameters, three at each level, and
+    // a literal whose type doubles at each level while every position stays small.
+    let position = format!(
+      "type F<T, A = T, B = T> {{ v: T }} type Q {{ v: {} }}",
+      nested(8, "F<", "Int", ">")
+    );
+    let literal = format!(
+      "input Pair<A, B> {{ a: A  b: B }} {} input P12<T> {{ n: Int  v: T }} \
+       input Root {{ p: P1<Int> = {} }}",
+      each(11, |i| format!(
+        "input P{}<T> {{ n: Int  x: P{}<Pair<T, T>> }}",
+        i + 1,
+        i + 2
+      )),
+      nested(11, "{ x: ", "{ n: 1 }", " }")
+    );
+    for text in [position, literal] {
+      let (output, steps) = generated(&one(&text));
+      assert!(output.file().is_none(), "{text}");
+      let errors: Vec<_> = output.diagnostics().iter().map(Diagnose::code).collect();
+      assert_eq!(errors, [DiagnosticKind::Unsupported.code()], "{text}");
+      assert!(steps < 16 * MAX_TYPES as usize, "{text}: {steps} steps");
+    }
+  });
+}
