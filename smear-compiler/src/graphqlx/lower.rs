@@ -1992,7 +1992,7 @@ impl Lowering<'_, '_, '_> {
           return;
         };
         self.field_default(member, tree);
-        native = Some(Location::new(site.source.get(), *default.value().span()));
+        native = Some(Location::new(site.source.get(), *default.value().as_span()));
       }
       let on = AppliedOn::Field(StatedField {
         field: member,
