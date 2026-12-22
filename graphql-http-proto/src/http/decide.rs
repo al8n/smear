@@ -3,80 +3,79 @@
 use ::fulmar::proto::http_semantics::{auth, grammar::list_elements, media::media_type};
 
 use crate::{
-  Event, LimitKind, Options, RequestHead,
+  Event, LimitKind, Options, RequestHead, ResponseMedia,
   http::{
     exchange::{Content, expectations},
     negotiate::negotiate,
     origin::{Admission, Cors, admit},
     route::Route,
-    status::{Field, Reply, Status, vary},
+    status::{Answer, Field, ReplyHead, Status, vary},
   },
 };
 
 /// What a head decides.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct Decision<'h> {
-  pub(crate) reply: Reply<'h>,
+pub(crate) struct Decision {
+  /// What every answer to the request states.
+  pub(crate) reply: ReplyHead,
+  /// The media type to answer it in, or the answer to a request that is refused.
+  pub(crate) verdict: Result<ResponseMedia, Refused>,
+}
+
+/// The answer to a request that its head alone refuses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Refused {
+  pub(crate) answer: Answer<'static>,
   /// What to tell the driver beside the answer.
   pub(crate) event: Option<Event>,
 }
 
-/// The part of a decision that the request's route and origin do not add to.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Verdict {
-  status: Status,
-  field: Option<Field>,
-  close: bool,
-  event: Option<Event>,
-}
-
-impl Verdict {
+impl Refused {
   const fn of(status: Status) -> Self {
     Self {
-      status,
-      field: None,
-      close: false,
+      answer: Answer::bare(status),
       event: None,
     }
   }
 
-  const fn with_field(mut self, name: &'static str, value: &'static str) -> Self {
-    self.field = Some(Field { name, value });
-    self
+  const fn with_field(status: Status, name: &'static str, value: &'static str) -> Self {
+    let mut refused = Self::of(status);
+    refused.answer.field = Some(Field {
+      name,
+      value: value.as_bytes(),
+    });
+    refused
   }
 }
 
 /// Decides the request of `head`, whose content is framed as `content`. The first step that answers
 /// wins. A `refusing` connection serves nothing.
-pub(crate) fn decide<'h>(
-  head: &'h RequestHead,
+pub(crate) fn decide(
+  head: &RequestHead,
   content: Content,
   options: &Options,
   refusing: bool,
-) -> Decision<'h> {
+) -> Decision {
   if refusing {
-    return unrouted(Status::SERVICE_UNAVAILABLE, true);
+    return unrouted(Answer::last(Status::SERVICE_UNAVAILABLE));
   }
   let Some(route) = Route::of(head.path_and_query(), options) else {
-    return unrouted(Status::NOT_FOUND, false);
+    return unrouted(Answer::bare(Status::NOT_FOUND));
   };
   let policy = options.cors();
   // A browser names its origin on every preflight, so one without is an `OPTIONS` like any other.
   let preflight = head.method() == "OPTIONS"
     && head.header("Origin").is_some()
     && head.header("Access-Control-Request-Method").is_some();
-  let routed = |verdict: Verdict, cors: Option<Cors<'h>>| Decision {
-    reply: Reply {
-      status: verdict.status,
-      field: verdict.field,
+  let routed = |verdict: Result<ResponseMedia, Refused>, cors: Option<Cors>| Decision {
+    reply: ReplyHead {
       vary: Some(vary(route, preflight)),
       cors,
-      close: verdict.close,
     },
-    event: verdict.event,
+    verdict,
   };
   let allowed = match admit(head, policy) {
-    Admission::Refused => return routed(Verdict::of(Status::FORBIDDEN), None),
+    Admission::Refused => return routed(Err(Refused::of(Status::FORBIDDEN)), None),
     Admission::Allowed(allowed) => Some(allowed),
     Admission::Absent => None,
   };
@@ -87,7 +86,7 @@ pub(crate) fn decide<'h>(
     } else {
       Status::FORBIDDEN
     };
-    return routed(Verdict::of(status), cors);
+    return routed(Err(Refused::of(status)), cors);
   }
   routed(
     judge(head, content, route, options),
@@ -95,85 +94,99 @@ pub(crate) fn decide<'h>(
   )
 }
 
-/// An answer to a request that named no route, or was not asked for one.
-fn unrouted(status: Status, close: bool) -> Decision<'static> {
+/// The answer to a request that named no route, or was not asked for one.
+const fn unrouted(answer: Answer<'static>) -> Decision {
   Decision {
-    reply: Reply {
-      status,
-      field: None,
+    reply: ReplyHead {
       vary: None,
       cors: None,
-      close,
     },
-    event: None,
+    verdict: Err(Refused {
+      answer,
+      event: None,
+    }),
   }
 }
 
 /// Decides a request to `route` that its origin may make.
-fn judge(head: &RequestHead, content: Content, route: Route, options: &Options) -> Verdict {
+fn judge(
+  head: &RequestHead,
+  content: Content,
+  route: Route,
+  options: &Options,
+) -> Result<ResponseMedia, Refused> {
   let method = head.method();
   if method == "OPTIONS" {
-    return Verdict::of(Status::NO_CONTENT).with_field("Allow", route.allow_value());
+    return Err(Refused::with_field(
+      Status::NO_CONTENT,
+      "Allow",
+      route.allow_value(),
+    ));
   }
   if !route.methods().contains(&method) {
-    return Verdict::of(Status::METHOD_NOT_ALLOWED).with_field("Allow", route.allow_value());
+    return Err(Refused::with_field(
+      Status::METHOD_NOT_ALLOWED,
+      "Allow",
+      route.allow_value(),
+    ));
   }
   if expectations(head).has_other() {
-    return Verdict::of(Status::EXPECTATION_FAILED);
+    return Err(Refused::of(Status::EXPECTATION_FAILED));
   }
   if route == Route::Download {
-    return Verdict::of(Status::NOT_FOUND);
+    return Err(Refused::of(Status::NOT_FOUND));
   }
   let refused = if method == "POST" {
     refuse_content(head, content, options)
   } else {
     refuse_simple_get(head, options)
   };
-  if let Some(verdict) = refused {
-    return verdict;
+  if let Some(refused) = refused {
+    return Err(refused);
   }
-  if negotiate(head, options.absent_accept()).is_none() {
-    return Verdict::of(Status::NOT_ACCEPTABLE).with_field(
+  let Some(media) = negotiate(head, options.absent_accept()) else {
+    return Err(Refused::with_field(
+      Status::NOT_ACCEPTABLE,
       "Accept",
       "application/graphql-response+json; charset=utf-8, application/json; charset=utf-8",
-    );
-  }
+    ));
+  };
   if !has_readable_credentials(head) {
-    return Verdict::of(Status::BAD_REQUEST);
+    return Err(Refused::of(Status::BAD_REQUEST));
   }
-  Verdict::of(Status::NOT_IMPLEMENTED)
+  Ok(media)
 }
 
 /// Refuses a GET that any page could have a browser send, where the options ask for proof that a
 /// script sent it. A script needs a preflight to send one of the fields that prove it.
-fn refuse_simple_get(head: &RequestHead, options: &Options) -> Option<Verdict> {
+fn refuse_simple_get(head: &RequestHead, options: &Options) -> Option<Refused> {
   let proven = !options.csrf_on_get()
     || options
       .csrf_headers()
       .iter()
       .any(|name| head.header(name.as_str()).is_some());
-  (!proven).then_some(Verdict::of(Status::BAD_REQUEST))
+  (!proven).then_some(Refused::of(Status::BAD_REQUEST))
 }
 
 /// Refuses a POST whose content cannot be a JSON request within the limit.
-fn refuse_content(head: &RequestHead, content: Content, options: &Options) -> Option<Verdict> {
+fn refuse_content(head: &RequestHead, content: Content, options: &Options) -> Option<Refused> {
   if !is_json(head) {
-    return Some(Verdict::of(Status::UNSUPPORTED_MEDIA_TYPE));
+    return Some(Refused::of(Status::UNSUPPORTED_MEDIA_TYPE));
   }
   let coded = head
     .headers("Content-Encoding")
     .flat_map(list_elements)
     .any(|coding| !coding.eq_ignore_ascii_case(b"identity"));
   if coded {
-    return Some(
-      Verdict::of(Status::UNSUPPORTED_MEDIA_TYPE).with_field("Accept-Encoding", "identity"),
-    );
+    return Some(Refused::with_field(
+      Status::UNSUPPORTED_MEDIA_TYPE,
+      "Accept-Encoding",
+      "identity",
+    ));
   }
   match content {
-    Content::Counted(declared) if declared.get() > options.plain_body_max() => Some(Verdict {
-      status: Status::CONTENT_TOO_LARGE,
-      field: None,
-      close: true,
+    Content::Counted(declared) if declared.get() > options.plain_body_max() => Some(Refused {
+      answer: Answer::last(Status::CONTENT_TOO_LARGE),
       event: Some(Event::LimitHit {
         limit: LimitKind::RequestBody,
       }),

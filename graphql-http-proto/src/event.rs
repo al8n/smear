@@ -10,6 +10,10 @@ use crate::ExchangeId;
 pub enum LimitKind {
   /// The content of a request is larger than its route takes.
   RequestBody,
+  /// The framing of a chunked request spends more octets than `max_chunk_framing_bytes`.
+  ChunkFraming,
+  /// The result of an operation is longer than `response_bytes_max`.
+  ResponseBytes,
 }
 
 /// Which kind of stale identifier or contract violation raised [`Event::Stale`].
@@ -20,6 +24,10 @@ pub enum LimitKind {
 pub enum StaleKind {
   /// A driver call violated the machine's state contract (panics under `assert-contracts`).
   Contract,
+  /// An answer names a question that is not open: it was answered, or its exchange has ended.
+  Ticket,
+  /// An answer names an operation that no longer runs.
+  Operation,
 }
 
 /// Why a reserved or prepared operation was dropped before reaching `Handler::begin`.
@@ -35,6 +43,8 @@ pub enum DropReason {
   /// Its request was refused: the document was too long, had a syntax error, or was not valid
   /// against the schema of its principal's class.
   Refused,
+  /// Its exchange or its connection ended first.
+  Closed,
 }
 
 /// One observability notice emitted by the machine and drained through `Connection::poll_event`.

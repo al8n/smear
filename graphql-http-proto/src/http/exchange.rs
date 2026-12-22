@@ -1,14 +1,21 @@
 //! One request and its answer.
 
 use core::num::NonZeroU64;
-use std::sync::Arc;
+use std::{sync::Arc, vec::Vec};
 
 use ::fulmar::proto::{
   h1::{Version, validate::parse_content_length},
   http_semantics::grammar::{Expectations, list_elements},
 };
 
-use crate::{ExchangeId, RequestHead};
+use bytes_1::Bytes;
+use graphql_proto::session::{OpId, OperationKind};
+
+use crate::{
+  App, ExchangeId, RequestHead, ResponseMedia,
+  binding::{BoundHandle, Pending, Prepared},
+  http::status::ReplyHead,
+};
 
 /// How a request frames its content.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,65 +53,113 @@ pub(crate) fn expectations(head: &RequestHead) -> Expectations {
   expectations
 }
 
-/// One request and its answer, from the head until both are through.
-pub(crate) struct Exchange {
-  id: ExchangeId,
-  head: Arc<RequestHead>,
-  version: Version,
-  content: Content,
-  /// The request was read to its end.
-  received: bool,
-  /// The final response was queued.
-  answered: bool,
+/// What becomes of a request's content.
+pub(crate) enum BodySide {
+  /// It waits in the input buffer: the application has not said who sent the request, or all of it
+  /// was read.
+  Held,
+  /// It is read into the request's one JSON text. It grows with what arrives and never with what
+  /// was declared, which costs a client nothing to state.
+  Json(Vec<u8>),
+  /// It is read and dropped.
+  Dropped,
 }
 
-impl Exchange {
-  pub(crate) const fn new(
+/// What the machine does for the client of an exchange.
+///
+/// Each stage holds what the next is made of, so nothing of one request outlives its exchange.
+#[allow(
+  clippy::large_enum_variant,
+  reason = "a connection has one exchange, which is not moved while an operation waits"
+)]
+pub(crate) enum Stage<A: App> {
+  /// The application was asked who sent the request.
+  Asked { pending: Pending },
+  /// The request is read under its principal.
+  Reading { bound: BoundHandle<A> },
+  /// Its operation waits to be opened.
+  Ready {
+    bound: BoundHandle<A>,
+    prepared: Prepared<A>,
+    /// The query, for the places its errors point at.
+    source: Bytes,
+  },
+  /// Its operation runs.
+  Running {
+    #[allow(
+      dead_code,
+      reason = "read when the principal expires or is revoked while the operation runs"
+    )]
+    bound: BoundHandle<A>,
+    run: Running,
+  },
+  /// Nothing more is done for it.
+  Answered,
+}
+
+/// An operation that opened.
+pub(crate) struct Running {
+  pub(crate) op: OpId,
+  #[allow(
+    dead_code,
+    reason = "decides whether an operation may be ended when its principal is revoked"
+  )]
+  pub(crate) kind: OperationKind,
+  #[allow(dead_code, reason = "a source that fails has errors with places in it")]
+  pub(crate) source: Bytes,
+}
+
+/// One request and its answer, from the head until both are through.
+pub(crate) struct Exchange<A: App> {
+  pub(crate) id: ExchangeId,
+  pub(crate) head: Arc<RequestHead>,
+  pub(crate) version: Version,
+  pub(crate) content: Content,
+  /// The request was read to its end.
+  pub(crate) received: bool,
+  /// The request asks for a 100 (Continue) before its content, and was not sent one.
+  pub(crate) awaits_continue: bool,
+  /// How many octets the connection had queued once this exchange's 100 (Continue) was among them.
+  /// The client may wait for it, so the time for its content starts when these are written.
+  pub(crate) invited_at: u64,
+  pub(crate) body: BodySide,
+  pub(crate) stage: Stage<A>,
+  /// The final response was queued.
+  pub(crate) answered: bool,
+  /// What each answer to it states.
+  pub(crate) reply: ReplyHead,
+  /// What its result is written as.
+  pub(crate) media: ResponseMedia,
+}
+
+impl<A: App> Exchange<A> {
+  pub(crate) fn new(
     id: ExchangeId,
     head: Arc<RequestHead>,
     version: Version,
-    content: Content,
+    reply: ReplyHead,
+    media: ResponseMedia,
   ) -> Self {
+    let content = Content::of(&head);
+    // An HTTP/1.0 client knows no interim response, and content that does not come needs none
+    // (RFC 9110 §10.1.1).
+    let awaits_continue = matches!(version, Version::Http11)
+      && !matches!(content, Content::None)
+      && expectations(&head).expects_continue();
     Self {
       id,
       head,
       version,
       content,
       received: false,
+      awaits_continue,
+      invited_at: 0,
+      body: BodySide::Held,
+      stage: Stage::Answered,
       answered: false,
+      reply,
+      media,
     }
-  }
-
-  pub(crate) const fn id(&self) -> ExchangeId {
-    self.id
-  }
-
-  pub(crate) fn head(&self) -> &RequestHead {
-    &self.head
-  }
-
-  pub(crate) const fn version(&self) -> Version {
-    self.version
-  }
-
-  pub(crate) const fn content(&self) -> Content {
-    self.content
-  }
-
-  pub(crate) const fn is_received(&self) -> bool {
-    self.received
-  }
-
-  pub(crate) const fn set_received(&mut self) {
-    self.received = true;
-  }
-
-  pub(crate) const fn is_answered(&self) -> bool {
-    self.answered
-  }
-
-  pub(crate) const fn set_answered(&mut self) {
-    self.answered = true;
   }
 
   /// Whether some of the content has not been read.
@@ -112,10 +167,55 @@ impl Exchange {
     !self.received && !matches!(self.content, Content::None)
   }
 
-  /// Whether the body side takes the next item. The content of a request that was answered from its
-  /// head is dropped as it comes, so it always does.
+  /// Whether the body side takes the next item.
   pub(crate) const fn pulls(&self) -> bool {
-    true
+    match self.body {
+      BodySide::Held => false,
+      BodySide::Json(_) | BodySide::Dropped => true,
+    }
+  }
+
+  /// Reads the content from here on.
+  pub(crate) fn read_content(&mut self) {
+    self.body = BodySide::Json(Vec::new());
+  }
+
+  /// Takes the next octets of the content.
+  pub(crate) fn take_content(&mut self, octets: &[u8]) {
+    if let BodySide::Json(body) = &mut self.body {
+      body.extend_from_slice(octets);
+    }
+  }
+
+  /// Leaves the stage for good, and hands over what it held.
+  pub(crate) fn take_stage(&mut self) -> Stage<A> {
+    core::mem::replace(&mut self.stage, Stage::Answered)
+  }
+
+  /// The operation that runs, if one does.
+  pub(crate) const fn running(&self) -> Option<OpId> {
+    match &self.stage {
+      Stage::Running { run, .. } => Some(run.op),
+      Stage::Asked { .. } | Stage::Reading { .. } | Stage::Ready { .. } | Stage::Answered => None,
+    }
+  }
+
+  /// Whether the exchange holds its principal.
+  #[cfg(feature = "assert-contracts")]
+  pub(crate) const fn holds_principal(&self) -> bool {
+    match self.stage {
+      Stage::Reading { .. } | Stage::Ready { .. } | Stage::Running { .. } => true,
+      Stage::Asked { .. } | Stage::Answered => false,
+    }
+  }
+
+  /// Whether the application owes the exchange its next step.
+  #[cfg(feature = "assert-contracts")]
+  pub(crate) const fn waits_for_the_application(&self) -> bool {
+    match self.stage {
+      Stage::Asked { .. } | Stage::Ready { .. } | Stage::Running { .. } => true,
+      Stage::Reading { .. } | Stage::Answered => false,
+    }
   }
 }
 

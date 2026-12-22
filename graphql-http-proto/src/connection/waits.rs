@@ -13,6 +13,9 @@ use crate::{App, http::Rest};
 pub(super) enum End {
   /// The client had its time: write nothing more, and close.
   Cut,
+  /// The client had its time for the content of a request: answer that, or cut a connection that
+  /// has answered already.
+  TimeOut,
   /// Everything is written, and enough of what the client still sent was read.
   Close,
 }
@@ -37,9 +40,11 @@ impl<A: App> Connection<A> {
   /// The row of `timer`, or `None` while the connection does not wait for what it bounds.
   pub(super) fn row(&self, timer: Timer) -> Option<Row> {
     let options = &self.options;
-    let reads = matches!(self.level, TransportState::Open | TransportState::Draining);
-    let starved = reads && matches!(self.http.rest(), Rest::Starved);
-    let between = self.http.exchange.is_none();
+    let starved = self.is_reading() && matches!(self.http.rest(), Rest::Starved);
+    let exchange = self.http.exchange.as_ref();
+    let between = exchange.is_none();
+    // A client may wait for its 100 (Continue) before it sends the content.
+    let invited = exchange.is_some_and(|exchange| self.tx.written() >= exchange.invited_at);
     match timer {
       // One call can end a head and begin the next, which must not inherit what is left of the
       // first one's time. So this row watches the heads taken.
@@ -48,7 +53,7 @@ impl<A: App> Connection<A> {
       Timer::Idle => (starved && between && self.input.is_empty() && self.tx.is_empty())
         .then(|| Row::new(options.idle_timeout(), 0, End::Cut)),
       Timer::BodyIdle => {
-        (starved && !between).then(|| Row::new(options.body_idle_timeout(), self.read, End::Cut))
+        (starved && invited).then(|| Row::new(options.body_idle_timeout(), self.read, End::TimeOut))
       }
       Timer::WriteStall => (!self.tx.is_empty())
         .then(|| Row::new(options.write_stall_timeout(), self.tx.written(), End::Cut)),
@@ -79,6 +84,7 @@ impl<A: App> Connection<A> {
   pub(super) fn run_out(&mut self, end: End) {
     match end {
       End::Cut => self.cut(),
+      End::TimeOut => self.time_out(),
       End::Close => self.raise(TransportState::Closed),
     }
   }

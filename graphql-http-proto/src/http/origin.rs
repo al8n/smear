@@ -1,6 +1,9 @@
 //! Which origins may read a response, and what the response tells their browsers.
 
-use std::string::{String, ToString};
+use std::{
+  boxed::Box,
+  string::{String, ToString},
+};
 
 use ::fulmar::proto::http_semantics::grammar::list_elements;
 
@@ -10,27 +13,27 @@ use crate::{
 };
 
 /// What a request's `Origin` comes to under the policy.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Admission<'h> {
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Admission {
   /// The request names no origin.
   Absent,
   /// The origin may read the response.
-  Allowed(Allowed<'h>),
+  Allowed(Allowed),
   /// The origin is not allowed, or there is more than one.
   Refused,
 }
 
 /// How a response names the origin it allows.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Allowed<'h> {
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Allowed {
   /// Every origin is allowed, and what the client sent is never written back.
   Any,
   /// The origin as the client sent it.
-  Sent(&'h [u8]),
+  Sent(Box<[u8]>),
 }
 
 /// Reads the request's `Origin` under `policy`.
-pub(crate) fn admit<'h>(head: &'h RequestHead, policy: &CorsPolicy) -> Admission<'h> {
+pub(crate) fn admit(head: &RequestHead, policy: &CorsPolicy) -> Admission {
   let mut values = head.headers("Origin");
   let Some(value) = values.next() else {
     return Admission::Absent;
@@ -50,7 +53,7 @@ pub(crate) fn admit<'h>(head: &'h RequestHead, policy: &CorsPolicy) -> Admission
           .is_some_and(|origin| origins.contains(&origin))
       };
       if listed {
-        Admission::Allowed(Allowed::Sent(value))
+        Admission::Allowed(Allowed::Sent(Box::from(value)))
       } else {
         Admission::Refused
       }
@@ -60,8 +63,8 @@ pub(crate) fn admit<'h>(head: &'h RequestHead, policy: &CorsPolicy) -> Admission
 
 /// What a response tells a browser whose origin is allowed.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct Cors<'h> {
-  allowed: Allowed<'h>,
+pub(crate) struct Cors {
+  allowed: Allowed,
   credentials: bool,
   answer: CorsAnswer,
 }
@@ -82,9 +85,9 @@ enum CorsAnswer {
   },
 }
 
-impl<'h> Cors<'h> {
+impl Cors {
   /// For a response that is no preflight's.
-  pub(crate) fn response(allowed: Allowed<'h>, route: Route, policy: &CorsPolicy) -> Self {
+  pub(crate) fn response(allowed: Allowed, route: Route, policy: &CorsPolicy) -> Self {
     let names = match route {
       Route::Graphql => policy.expose_graphql(),
       Route::Download => policy.expose_downloads(),
@@ -102,7 +105,7 @@ impl<'h> Cors<'h> {
 
   /// For a preflight, or `None` when it asks for a method or a field that is not allowed.
   pub(crate) fn preflight(
-    allowed: Allowed<'h>,
+    allowed: Allowed,
     head: &RequestHead,
     route: Route,
     policy: &CorsPolicy,
@@ -138,7 +141,7 @@ impl<'h> Cors<'h> {
 
   /// Appends the fields, in their one order.
   pub(crate) fn write<'f>(&'f self, fields: &mut FieldList<'f>) {
-    let origin: &[u8] = match self.allowed {
+    let origin: &[u8] = match &self.allowed {
       Allowed::Any => b"*",
       Allowed::Sent(origin) => origin,
     };

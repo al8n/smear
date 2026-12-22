@@ -6,6 +6,10 @@ use crate::{
   http::{Hold, Rest},
 };
 
+/// The length of `HTTP/1.1 100 \r\n\r\n`, which may stand between what was queued before a request
+/// and its answer.
+const INVITATION: u64 = 17;
+
 /// What the checks remember.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Records {
@@ -66,8 +70,9 @@ impl<A: App> Connection<A> {
       Rest::Held(hold) => self.assert_held(hold),
       Rest::Over => {}
     }
-    let most =
-      u64::from(self.options.transmit_high_water().get()).saturating_add(self.records.largest);
+    let most = u64::from(self.options.transmit_high_water().get())
+      .saturating_add(INVITATION)
+      .saturating_add(self.records.largest);
     let queued = u64::try_from(self.tx.bytes()).unwrap_or(u64::MAX);
     assert!(
       queued <= most,
@@ -76,6 +81,19 @@ impl<A: App> Connection<A> {
     assert!(
       !(self.eof && self.offers()),
       "a buffer would be offered after the end of input"
+    );
+    let kept = self
+      .http
+      .exchange
+      .as_ref()
+      .is_some_and(|exchange| exchange.answered && exchange.holds_principal());
+    assert!(
+      !kept,
+      "an exchange that was answered still holds its principal"
+    );
+    assert!(
+      self.notes.is_empty(),
+      "the end of an operation was noted and never came"
     );
   }
 
@@ -92,13 +110,16 @@ impl<A: App> Connection<A> {
         "it is held by its exchange's body side, which would take more"
       ),
       Hold::Answer => assert!(
-        exchange.is_some_and(|exchange| !exchange.is_answered()),
+        exchange.is_some_and(|exchange| !exchange.answered),
         "it is held for an answer that was given"
       ),
     }
-    // The report of what is written is the one call that can still come.
+    // What can still come is a report of what is written, a step of the application's, or a poll.
+    let owed = !self.tx.is_empty()
+      || self.wants_poll()
+      || exchange.is_some_and(|exchange| exchange.waits_for_the_application());
     assert!(
-      !self.tx.is_empty(),
+      owed,
       "it is held with nothing queued, and nobody owes it a call"
     );
   }

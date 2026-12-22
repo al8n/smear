@@ -350,10 +350,6 @@ impl TxQueue {
 
   /// Octets ever queued, spliced ones aside. What a caller has queued so far is all written once
   /// [`written`](Self::written) reaches the value this has now.
-  #[cfg_attr(
-    not(feature = "assert-contracts"),
-    allow(dead_code, reason = "read by the connection's invariants")
-  )]
   #[inline]
   pub(crate) const fn queued(&self) -> u64 {
     self.queued

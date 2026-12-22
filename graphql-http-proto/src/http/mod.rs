@@ -2,25 +2,35 @@
 
 pub(crate) mod date;
 mod decide;
+mod decode;
+pub(crate) mod encode;
 mod exchange;
 mod negotiate;
+pub(crate) mod op;
 mod origin;
+mod query;
 mod rest;
 mod route;
 mod status;
 
-use std::sync::Arc;
+use std::{
+  boxed::Box,
+  string::{String, ToString},
+  sync::Arc,
+};
 
 use ::fulmar::proto::h1;
 
 use crate::{
-  App, Connection, Event, ExchangeId, RequestHead, TransportState,
-  fulmar::respond::H1,
+  App, AuthInput, Connection, Denial, EndReason, Event, ExchangeId, LimitKind, RequestHead,
+  StaleKind, TransportState,
+  binding::{Authenticated, Pending, bind},
+  fulmar::respond::{self, Fields, H1},
   http::{
     decide::decide,
-    exchange::{Content, Exchange, expectations},
+    exchange::{BodySide, Content, Exchange, Stage},
     rest::{Standing, keeps},
-    status::{Reply, Status},
+    status::{Answer, Field, Outcome, Status},
   },
 };
 
@@ -48,16 +58,16 @@ pub(crate) enum Hold {
 }
 
 /// The HTTP phase of a connection.
-pub(crate) struct Http {
+pub(crate) struct Http<A: App> {
   h1: H1,
   /// The exchange whose request or answer is not finished.
-  pub(crate) exchange: Option<Exchange>,
+  pub(crate) exchange: Option<Exchange<A>>,
   rest: Rest,
   /// Heads ever taken.
   heads: u64,
 }
 
-impl Http {
+impl<A: App> Http<A> {
   pub(crate) const fn new(h1: H1) -> Self {
     Self {
       h1,
@@ -92,9 +102,11 @@ enum Pulled {
     head: Arc<RequestHead>,
     version: h1::Version,
   },
+  /// The client asks whether to send the content.
+  Expectation,
   /// The end of the request in flight.
   Complete,
-  /// An item nothing is done with.
+  /// An item that is dealt with.
   Other,
   /// No item comes of what is buffered.
   Nothing,
@@ -114,9 +126,10 @@ impl Pulled {
         head: Arc::new(RequestHead::keep(&view)),
         version: line.version,
       },
+      h1::Item::ExpectContinue { .. } => Self::Expectation,
       h1::Item::ExchangeComplete { .. } => Self::Complete,
-      // Content is read only once its request was answered, and then dropped. An expectation is
-      // read from the head.
+      // A trailer field says nothing here, and an expectation that cannot be met was read from the
+      // head.
       _ => Self::Other,
     }
   }
@@ -125,10 +138,7 @@ impl Pulled {
 impl<A: App> Connection<A> {
   /// Reads all that can be read of what is buffered, and answers it, until something is missing.
   pub(crate) fn pump(&mut self) {
-    while matches!(
-      self.transport(),
-      TransportState::Open | TransportState::Draining
-    ) {
+    while self.is_reading() {
       if let Some(hold) = self.held() {
         self.stop(Rest::Held(hold));
         return;
@@ -139,6 +149,7 @@ impl<A: App> Connection<A> {
           head,
           version,
         } => self.begin(exchange, head, version),
+        Pulled::Expectation => self.invite(),
         Pulled::Complete => self.received(),
         Pulled::Other => {}
         Pulled::Nothing => {
@@ -161,10 +172,18 @@ impl<A: App> Connection<A> {
     }
   }
 
-  /// Offers h1-proto all that is buffered, takes one item, and drops the octets it covers.
+  /// Offers h1-proto all that is buffered, takes one item, and drops the octets it covers. Content
+  /// goes to the exchange from here, since it is borrowed from the buffer.
   fn pull(&mut self) -> Pulled {
-    let mut items = self.http.h1.handle(self.input.buffered());
+    let Http { h1, exchange, .. } = &mut self.http;
+    let mut items = h1.handle(self.input.buffered());
     let pulled = match items.next() {
+      Ok(Some(h1::Item::BodyChunk { data, .. })) => {
+        if let Some(exchange) = exchange {
+          exchange.take_content(data);
+        }
+        Pulled::Other
+      }
       Ok(Some(item)) => Pulled::of(item),
       Ok(None) => Pulled::Nothing,
       Err(error) => Pulled::Failed(error),
@@ -207,30 +226,190 @@ impl<A: App> Connection<A> {
     Some(Rest::Over)
   }
 
-  /// Answers the request whose head was read.
+  /// Answers the request whose head was read, or asks the application who sent it.
   fn begin(&mut self, id: ExchangeId, head: Arc<RequestHead>, version: h1::Version) {
     self.http.heads = self.http.heads.saturating_add(1);
-    let content = Content::of(&head);
-    self.http.exchange = Some(Exchange::new(id, Arc::clone(&head), version, content));
-    let options = Arc::clone(&self.options);
-    let decision = decide(&head, content, &options, self.schemas.is_none());
-    self.events.extend(decision.event);
-    self.answer(&decision.reply);
+    let decision = decide(
+      &head,
+      Content::of(&head),
+      &self.options,
+      self.schemas.is_none(),
+    );
+    let media = decision.verdict.unwrap_or_default();
+    self.http.exchange = Some(Exchange::new(id, head, version, decision.reply, media));
+    match decision.verdict {
+      Ok(_) => self.ask(),
+      Err(refused) => {
+        self.events.extend(refused.event);
+        self.answer(&refused.answer, EndReason::Closed);
+      }
+    }
   }
 
-  /// Gives the exchange in flight its one final response.
-  fn answer(&mut self, reply: &Reply<'_>) {
-    let Some(exchange) = &self.http.exchange else {
+  /// Asks the application who sent the request in flight. Until it answers, none of the content is
+  /// taken from the input buffer.
+  fn ask(&mut self) {
+    let Some(exchange) = &mut self.http.exchange else {
+      return;
+    };
+    let head = Arc::clone(&exchange.head);
+    let credential = head.header("Authorization").map(Box::from);
+    let reads_content = head.method() == "POST";
+    let input = AuthInput::Http { credential, head };
+    let pending = self.ops.authenticate(input, &mut self.actions);
+    exchange.stage = Stage::Asked { pending };
+    if reads_content {
+      // The connection's own ceiling is the largest of any route. A chunked body states no length,
+      // so this is what bounds it.
+      let limit = self.options.plain_body_max();
+      let mut items = self.http.h1.handle(self.input.buffered());
+      let narrowed = items.limit_body(limit).is_ok();
+      self.sound(narrowed);
+    }
+  }
+
+  /// The question that is open, taken out of its exchange.
+  pub(crate) fn take_question(&mut self) -> Option<Pending> {
+    let exchange = self.http.exchange.as_mut()?;
+    match exchange.take_stage() {
+      Stage::Asked { pending } => Some(pending),
+      other => {
+        exchange.stage = other;
+        None
+      }
+    }
+  }
+
+  /// Takes an answer that is not for the open question, if there is one, which stays open.
+  pub(crate) fn stale_answer(&mut self, open: Option<Pending>) {
+    if let (Some(pending), Some(exchange)) = (open, self.http.exchange.as_mut()) {
+      exchange.stage = Stage::Asked { pending };
+    }
+    self.events.push_back(Event::Stale {
+      what: StaleKind::Ticket,
+    });
+  }
+
+  /// Answers a request that the application did not authenticate. `close` when its credential ended
+  /// after it was first accepted.
+  pub(crate) fn deny(&mut self, denial: &Denial, why: EndReason, close: bool) {
+    let seconds = match denial {
+      Denial::Quota {
+        retry_after: Some(seconds),
+      } => seconds.to_string(),
+      _ => String::new(),
+    };
+    let (status, field) = match denial {
+      Denial::Unauthenticated(challenge) => (
+        Status::UNAUTHORIZED,
+        Some(Field {
+          name: "WWW-Authenticate",
+          value: challenge.as_bytes(),
+        }),
+      ),
+      Denial::Forbidden => (Status::FORBIDDEN, None),
+      Denial::Quota {
+        retry_after: Some(_),
+      } => (
+        Status::TOO_MANY_REQUESTS,
+        Some(Field {
+          name: "Retry-After",
+          value: seconds.as_bytes(),
+        }),
+      ),
+      Denial::Quota { retry_after: None } => (Status::TOO_MANY_REQUESTS, None),
+    };
+    let answer = Answer {
+      status,
+      field,
+      body: None,
+      close,
+    };
+    self.answer(&answer, why);
+  }
+
+  /// Reads the request in flight under the principal the application answered.
+  pub(crate) fn authorize(&mut self, who: Authenticated<A::Principal>) {
+    // A connection without classes refuses every request at its head, and asks nothing.
+    let bound = self
+      .schemas
+      .as_ref()
+      .and_then(|schemas| bind::<A>(schemas, who).ok());
+    let Some(bound) = bound else {
+      self.deliver(Outcome::Unanswerable, &[], EndReason::Failed);
+      return;
+    };
+    let Some(exchange) = &mut self.http.exchange else {
+      return;
+    };
+    exchange.stage = Stage::Reading { bound };
+    if exchange.head.method() == "POST" {
+      exchange.read_content();
+      return;
+    }
+    // A GET's content has no meaning (RFC 9110 §9.3.1). It is read and dropped, unless the client
+    // still waits to be asked for it, which it never is.
+    if !matches!(exchange.content, Content::None) && !exchange.awaits_continue {
+      exchange.body = BodySide::Dropped;
+    }
+    let head = Arc::clone(&exchange.head);
+    let target = head.path_and_query().unwrap_or_default();
+    let request = query::decode(target, self.json_depth(), Arc::clone(&head));
+    self.prepare(request);
+  }
+
+  /// How deep the JSON of a request may nest.
+  fn json_depth(&self) -> usize {
+    usize::try_from(self.options.json_max_depth().get()).unwrap_or(usize::MAX)
+  }
+
+  /// Invites the content of a request that is read, and of no other: the next octets of a request
+  /// that was answered from its head may not be content.
+  fn invite(&mut self) {
+    if !matches!(
+      &self.http.exchange,
+      Some(Exchange {
+        stage: Stage::Reading { .. },
+        ..
+      })
+    ) {
+      return;
+    }
+    let invited = self.queue(|connection| {
+      respond::interim(
+        &mut connection.http.h1,
+        100,
+        &Fields(&[]),
+        &mut connection.tx,
+      )
+    });
+    if let (true, Some(exchange)) = (invited, &mut self.http.exchange) {
+      exchange.awaits_continue = false;
+      exchange.invited_at = self.tx.queued();
+    }
+  }
+
+  /// Gives the exchange in flight its one final response. An operation it still has ends as `why`.
+  pub(crate) fn answer(&mut self, answer: &Answer<'_>, why: EndReason) {
+    self.leave(why);
+    let Some(exchange) = &mut self.http.exchange else {
       self.sound(false);
       return;
     };
-    let id = exchange.id();
-    let stays = keeps(&self.standing(exchange, reply.close));
+    // What is left of the request is read only to find the next one behind it.
+    exchange.body = BodySide::Dropped;
+    let id = exchange.id;
+    let stays = self.stays(answer.close);
     let written = self.queue(|connection| {
+      let Http { h1, exchange, .. } = &mut connection.http;
+      let Some(exchange) = exchange else {
+        return Ok(());
+      };
       let unix = connection.clock.unix();
       status::write(
-        &mut connection.http.h1,
-        reply,
+        h1,
+        &exchange.reply,
+        answer,
         !stays,
         unix,
         &mut connection.tx,
@@ -240,29 +419,43 @@ impl<A: App> Connection<A> {
       return;
     }
     if let Some(exchange) = &mut self.http.exchange {
-      exchange.set_answered();
+      exchange.answered = true;
     }
     self.events.push_back(Event::ExchangeDone {
       exchange: id,
-      status: reply.status.code(),
+      status: answer.status.code(),
     });
     self.follow(stays);
   }
 
-  /// What decides whether the connection carries another request after `exchange`.
-  fn standing(&self, exchange: &Exchange, asks_to_close: bool) -> Standing {
+  /// Whether the connection carries another request after the one in flight, whose answer
+  /// `asks_to_close` or does not.
+  fn stays(&self, asks_to_close: bool) -> bool {
+    let Some(exchange) = &self.http.exchange else {
+      return false;
+    };
     let progress = self.http.h1.body_progress();
-    Standing {
+    keeps(&Standing {
       open: matches!(self.transport(), TransportState::Open)
         && matches!(self.http.h1.transport(), h1::Transport::Live),
-      persists: matches!(exchange.version(), h1::Version::Http11) && !asks_to_close,
+      persists: matches!(exchange.version, h1::Version::Http11) && !asks_to_close,
       ended: self.eof && self.input.is_empty(),
-      content: exchange.content(),
-      received: exchange.is_received(),
-      awaits_continue: expectations(exchange.head()).expects_continue(),
+      content: exchange.content,
+      received: exchange.received,
+      awaits_continue: exchange.awaits_continue,
       delivered: progress.map_or(0, |progress| progress.received),
       limit: progress.map_or(0, |progress| progress.limit),
       discard_max: self.options.discard_max(),
+    })
+  }
+
+  /// Ends a wait for the client's content that lasted too long.
+  pub(crate) fn time_out(&mut self) {
+    match &self.http.exchange {
+      Some(exchange) if !exchange.answered => {
+        self.answer(&Answer::last(Status::REQUEST_TIMEOUT), EndReason::Closed);
+      }
+      _ => self.cut(),
     }
   }
 
@@ -273,7 +466,7 @@ impl<A: App> Connection<A> {
       return;
     };
     if stays {
-      if exchange.is_received() {
+      if exchange.received {
         self.http.exchange = None;
       }
       return;
@@ -296,21 +489,37 @@ impl<A: App> Connection<A> {
     let Some(exchange) = &mut self.http.exchange else {
       return;
     };
-    exchange.set_received();
-    if exchange.is_answered() {
+    exchange.received = true;
+    if exchange.answered {
       self.http.exchange = None;
+      return;
+    }
+    if !matches!(exchange.body, BodySide::Json(_)) {
+      return;
+    }
+    if let BodySide::Json(body) = core::mem::replace(&mut exchange.body, BodySide::Held) {
+      let head = Arc::clone(&exchange.head);
+      let request = decode::json(body, self.json_depth(), head);
+      self.prepare(request);
     }
   }
 
-  /// Ends the connection over what h1-proto refused to read.
+  /// Ends the connection over what h1-proto refused to read. An operation may run by now.
   fn failed(&mut self, error: &h1::Error) {
-    // A refused body cannot come here: it is never kept once its request was answered. Every other
-    // error is a call made in the wrong state.
-    let h1::Error::Protocol(violation) = error else {
-      self.sound(false);
-      return;
-    };
-    let status = Status::from(violation.suggested_status());
+    match error {
+      h1::Error::Protocol(violation) => self.violated(Status::from(violation.suggested_status())),
+      h1::Error::Refused(refusal) => self.outgrown(refusal),
+      // Every other error is a call made in the wrong state.
+      _ => {
+        self.sound(false);
+      }
+    }
+  }
+
+  /// The client broke the protocol. It is told so with `status` unless its request was answered, or
+  /// was cut short by the end of input.
+  fn violated(&mut self, status: Status) {
+    self.leave(EndReason::Closed);
     if self.http.h1.is_awaiting_send() {
       let written = self.queue(|connection| {
         let unix = connection.clock.unix();
@@ -319,16 +528,29 @@ impl<A: App> Connection<A> {
       if !written {
         return;
       }
-    }
-    if let Some(exchange) = &self.http.exchange
-      && !exchange.is_answered()
-    {
-      self.events.push_back(Event::ExchangeDone {
-        exchange: exchange.id(),
-        status: status.code(),
-      });
+      if let Some(exchange) = &self.http.exchange {
+        self.events.push_back(Event::ExchangeDone {
+          exchange: exchange.id,
+          status: status.code(),
+        });
+      }
     }
     self.http.end();
     self.raise(TransportState::CloseAfterFlush);
+  }
+
+  /// The content of the request in flight passed a limit. That happens only before its answer: what
+  /// is kept to be dropped afterwards is within every limit.
+  fn outgrown(&mut self, refusal: &h1::Refusal) {
+    let (status, limit) = match refusal {
+      h1::Refusal::BodyTooLarge { .. } => (Status::CONTENT_TOO_LARGE, LimitKind::RequestBody),
+      h1::Refusal::ChunkFramingTooLarge { .. } => (Status::BAD_REQUEST, LimitKind::ChunkFraming),
+      _ => {
+        self.sound(false);
+        return;
+      }
+    };
+    self.events.push_back(Event::LimitHit { limit });
+    self.answer(&Answer::last(status), EndReason::Closed);
   }
 }

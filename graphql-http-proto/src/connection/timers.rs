@@ -308,10 +308,6 @@ impl Clock {
   }
 
   /// The current clamped monotonic instant paired with the latest wall-clock seconds.
-  #[allow(
-    dead_code,
-    reason = "judges a principal's expiry, which has both clocks"
-  )]
   #[inline]
   pub(crate) const fn now(&self) -> Now {
     Now {
