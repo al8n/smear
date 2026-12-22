@@ -1,7 +1,10 @@
 //! The application the rows talk to: two classes of principals, and four fields.
 
 use core::fmt;
-use std::sync::{Arc, OnceLock};
+use std::{
+  collections::VecDeque,
+  sync::{Arc, OnceLock},
+};
 
 use bytes_1::Bytes;
 use graphql_http_proto::{
@@ -12,7 +15,7 @@ use graphql_proto::{
   coerce::{Build, Input, Literal, Refusal},
   cost::CostPolicy,
   json::{Error, Json},
-  session::{FieldCx, Resolution, Resolve, ResolveToken, Space},
+  session::{FieldCx, FieldError, OpId, Resolution, Resolve, ResolveToken, Space},
 };
 use smear_compiler::schema::Schema;
 use smear_parser::graphql::{Syntactic, ast::InputValue};
@@ -209,12 +212,36 @@ pub struct Waiting {
   pub token: ResolveToken,
 }
 
-/// `hello`, `big` and `tag` answer at once. `slow` and `write` wait.
+/// What the source of a subscription does.
+pub struct Source {
+  /// The field it is the source of.
+  pub field: String,
+  /// The operation that opened it.
+  pub op: Option<OpId>,
+  /// Why it does not open, if it does not.
+  pub refusal: Option<&'static str>,
+  /// What it gives, one for each time it is asked.
+  pub steps: VecDeque<SourceStep>,
+}
+
+/// One thing a source gives.
+pub enum SourceStep {
+  /// An event.
+  Value(TestValue),
+  /// Its end.
+  End,
+  /// An error, which ends it.
+  Fail(&'static str),
+}
+
+/// `hello`, `big` and `tag` answer at once, and so does `ticks` with its event. `slow` and `write`
+/// wait.
 #[derive(Default)]
 pub struct TestHandler {
   /// How often an operation began.
   pub begun: usize,
   pub waiting: Vec<Waiting>,
+  pub sources: Vec<Source>,
 }
 
 type Cx<'c> = FieldCx<'c, Bytes, TestSpace, RequestContext<TestApp>>;
@@ -245,6 +272,7 @@ impl Resolve<'static, Bytes, TestSpace, RequestContext<TestApp>, Owned<Bytes>> f
         let tag = cx.context().head().header("X-Tag").unwrap();
         Resolution::Value(TestValue::Text(String::from_utf8(tag.to_vec()).unwrap()))
       }
+      "ticks" => Resolution::Value(field.parent_value().clone()),
       _ => {
         self.waiting.push(Waiting {
           key: field.path().to_string(),
@@ -257,10 +285,20 @@ impl Resolve<'static, Bytes, TestSpace, RequestContext<TestApp>, Owned<Bytes>> f
 
   fn source(
     &mut self,
-    _: &mut Cx<'_>,
-    _: &SourceField<'_, 'static, Bytes, TestValue, Owned<Bytes>>,
+    cx: &mut Cx<'_>,
+    field: &SourceField<'_, 'static, Bytes, TestValue, Owned<Bytes>>,
   ) -> Resolution<()> {
-    panic!("no subscription opens")
+    let mut sources = self.sources.iter_mut();
+    let source = sources.find(|source| source.op.is_none() && source.field == field.name());
+    // One that no row scripted opens, and gives nothing.
+    let Some(source) = source else {
+      return Resolution::Value(());
+    };
+    source.op = Some(cx.op());
+    match source.refusal {
+      None => Resolution::Value(()),
+      Some(message) => Resolution::Error(FieldError::new(message)),
+    }
   }
 }
 

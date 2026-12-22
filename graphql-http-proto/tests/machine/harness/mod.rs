@@ -5,15 +5,18 @@ mod ack;
 mod answers;
 mod clock;
 mod ends;
+mod source;
 
 use std::{collections::VecDeque, sync::Arc};
 
 use graphql_http_proto::{Connection, Event, Options, Ticket, Transmit, TransportState};
+use graphql_proto::session::OpId;
 
 pub use ack::Ack;
 use ack::Rng;
 pub use answers::{Seen, Who, who, who_until};
 use clock::{TestClock, millis};
+pub use source::ticks;
 
 use crate::app::{Classes, TestApp, TestHandler};
 
@@ -36,6 +39,8 @@ pub struct Harness {
   seen: Vec<Seen>,
   /// The questions that are open, the oldest first.
   open: VecDeque<Ticket>,
+  /// The operations whose source was asked for an event, and has not given it.
+  demanded: VecDeque<OpId>,
   handler: TestHandler,
 }
 
@@ -66,6 +71,7 @@ impl Harness {
       events: Vec::new(),
       seen: Vec::new(),
       open: VecDeque::new(),
+      demanded: VecDeque::new(),
       handler: TestHandler::default(),
     };
     harness.assert_invariants();
@@ -85,8 +91,10 @@ impl Harness {
     self.assert_invariants();
     while let Some(action) = self.connection.poll_action() {
       let seen = Seen::from(&action);
-      if let Seen::Authenticate { ticket } = seen {
-        self.open.push_back(ticket);
+      match seen {
+        Seen::Authenticate { ticket } => self.open.push_back(ticket),
+        Seen::SourceDemand { op } => self.demanded.push_back(op),
+        _ => {}
       }
       self.seen.push(seen);
     }
@@ -111,6 +119,9 @@ impl Harness {
       while self.poll() == BUDGET || self.connection.wants_poll() {
         polls += 1;
         assert!(polls < 10_000, "a poll never does what it is wanted for");
+      }
+      if self.serve_source() {
+        continue;
       }
       if matches!(
         self.connection.transport(),

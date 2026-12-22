@@ -46,6 +46,8 @@ pub(super) enum End {
   RequestWindow,
   /// Cut the connection, unless the client read enough in the window.
   ResponseWindow,
+  /// Nothing was said on a stream for a while: say something.
+  KeepAlive,
   /// Everything is written, and enough of what the client still sent was read.
   Close,
   /// The principal's credential has expired.
@@ -134,8 +136,12 @@ impl<A: App> Connection<A> {
         .closes_at
         .filter(|_| !self.is_finished())
         .map(|at| Row::until(at, End::Cut)),
+      // Written to a client that has closed its socket it would draw a reset, which would cut the
+      // one thing that still runs then, a mutation.
+      Timer::SseKeepalive => (self.is_streaming() && !self.eof && self.tx.is_empty())
+        .then(|| Row::since(options.sse_keepalive(), self.tx.queued(), End::KeepAlive)),
       // Nothing starts these waits yet.
-      Timer::Init | Timer::SseKeepalive | Timer::UploadWaitSpool => None,
+      Timer::Init | Timer::UploadWaitSpool => None,
     }
   }
 
@@ -173,6 +179,7 @@ impl<A: App> Connection<A> {
           self.cut();
         }
       }
+      End::KeepAlive => self.keep_stream_alive(),
       End::Close => self.raise(TransportState::Closed),
       End::Expired => self.credential_ended(Cause::Expired),
       End::Drained => self.drained(),

@@ -25,6 +25,7 @@ pub fn who_until(class: Class, expires: Option<Expiry>) -> Who {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Seen {
   Authenticate { ticket: Ticket },
+  SourceDemand { op: OpId },
   OpEnded { op: OpId, reason: EndReason },
   Other,
 }
@@ -33,6 +34,7 @@ impl From<&Action<TestApp>> for Seen {
   fn from(action: &Action<TestApp>) -> Self {
     match *action {
       Action::Authenticate { ticket, .. } => Self::Authenticate { ticket },
+      Action::SourceDemand { op } => Self::SourceDemand { op },
       Action::OpEnded { op, reason } => Self::OpEnded { op, reason },
       _ => Self::Other,
     }
@@ -86,7 +88,7 @@ impl Harness {
     seen
       .filter_map(|seen| match seen {
         Seen::Authenticate { ticket } => Some(*ticket),
-        Seen::OpEnded { .. } | Seen::Other => None,
+        _ => None,
       })
       .collect()
   }
@@ -97,7 +99,7 @@ impl Harness {
     seen
       .filter_map(|seen| match seen {
         Seen::OpEnded { op, reason } => Some((*op, *reason)),
-        Seen::Authenticate { .. } | Seen::Other => None,
+        _ => None,
       })
       .collect()
   }

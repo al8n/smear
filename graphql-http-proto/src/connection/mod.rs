@@ -133,6 +133,8 @@ pub struct Connection<A: App> {
   pub(crate) ops: Ops<A>,
   /// Why each operation ended whose end the session has not said yet. Empty between two calls.
   pub(crate) notes: Vec<Note>,
+  /// The operations whose source is to be asked for an event, once there is room for its result.
+  pub(crate) demands: VecDeque<OpId>,
   /// Where a result is written before any of it is queued.
   pub(crate) scratch: Scratch,
   pub(crate) actions: VecDeque<Action<A>>,
@@ -173,6 +175,7 @@ impl<A: App> Connection<A> {
       protos,
       ops,
       notes: Vec::new(),
+      demands: VecDeque::new(),
       scratch: Scratch::new(options.response_bytes_max()),
       actions: VecDeque::new(),
       events: VecDeque::new(),
@@ -285,8 +288,8 @@ impl<A: App> Connection<A> {
   /// Withdraws the principal that answers, or answered, `ticket`.
   ///
   /// The request it was asked about is answered `403 Forbidden`, and a question that is still open
-  /// is spent: the application's answer to it is stale when it comes. A mutation that has begun is not
-  /// cut in half. It runs on, for `drain_timeout` at most.
+  /// is spent: the application's answer to it is stale when it comes. A mutation that has begun is
+  /// not cut in half. It runs on, for `drain_timeout` at most.
   ///
   /// Raises [`Event::Revoked`] with `reason`, which is never written to the client, or
   /// [`Event::Stale`] with [`StaleKind::Ticket`] where the ticket names nothing any more.
@@ -380,6 +383,7 @@ impl<A: App> Connection<A> {
   pub fn handle_source_event(&mut self, now: Now, op: OpId, value: A::Value) {
     self.turn(now, |connection| {
       connection.check_running(op);
+      connection.withdraw_demand(op);
       connection.ops.handle_source_event(op, value);
     });
   }
@@ -388,6 +392,7 @@ impl<A: App> Connection<A> {
   pub fn handle_source_ended(&mut self, now: Now, op: OpId, end: SourceEnd<A::Value>) {
     self.turn(now, |connection| {
       connection.check_running(op);
+      connection.withdraw_demand(op);
       connection.ops.handle_source_ended(op, end);
     });
   }
@@ -434,6 +439,11 @@ impl<A: App> Connection<A> {
       TransportState::CloseAfterFlush => self.tx.is_empty(),
       TransportState::Open | TransportState::Draining | TransportState::Lingering => false,
     }
+  }
+
+  /// Whether a shutdown has begun, and something still runs.
+  pub(crate) fn is_draining(&self) -> bool {
+    matches!(self.level, TransportState::Draining)
   }
 
   /// Moves the level forward to `level`. One that is not further leaves it where it is.

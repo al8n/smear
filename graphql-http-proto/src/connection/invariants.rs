@@ -10,6 +10,9 @@ use crate::{
 /// and its answer.
 const INVITATION: u64 = 17;
 
+/// The length of `0\r\n\r\n`, which ends a stream whatever the mark says.
+const LAST_CHUNK: u64 = 5;
+
 /// What the checks remember.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Records {
@@ -72,6 +75,7 @@ impl<A: App> Connection<A> {
     }
     let most = u64::from(self.options.transmit_high_water().get())
       .saturating_add(INVITATION)
+      .saturating_add(LAST_CHUNK)
       .saturating_add(self.records.largest);
     let queued = u64::try_from(self.tx.bytes()).unwrap_or(u64::MAX);
     assert!(
@@ -86,7 +90,7 @@ impl<A: App> Connection<A> {
       .http
       .exchange
       .as_ref()
-      .is_some_and(|exchange| exchange.answered && exchange.bound().is_some());
+      .is_some_and(|exchange| exchange.is_through() && exchange.bound().is_some());
     assert!(
       !kept,
       "an exchange that was answered still holds its principal"
@@ -94,6 +98,10 @@ impl<A: App> Connection<A> {
     assert!(
       self.notes.is_empty(),
       "the end of an operation was noted and never came"
+    );
+    assert!(
+      self.demands.is_empty() || !self.tx.under_high_water(),
+      "a source waits to be asked for an event, and there is room for it"
     );
   }
 
@@ -110,7 +118,7 @@ impl<A: App> Connection<A> {
         "it is held by its exchange's body side, which would take more"
       ),
       Hold::Answer => assert!(
-        exchange.is_some_and(|exchange| !exchange.answered),
+        exchange.is_some_and(|exchange| !exchange.is_through()),
         "it is held for an answer that was given"
       ),
     }

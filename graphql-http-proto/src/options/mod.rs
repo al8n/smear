@@ -992,7 +992,6 @@ impl Options {
     self.rate_window
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn sse_keepalive(&self) -> Duration {
     self.sse_keepalive
   }

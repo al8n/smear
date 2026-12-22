@@ -62,6 +62,7 @@ impl<A: App> Connection<A> {
   /// own work. Nothing else does.
   pub(super) fn settle(&mut self) {
     self.pump();
+    self.end_unwanted_stream();
     self.forward();
     self.keep_timers();
   }
