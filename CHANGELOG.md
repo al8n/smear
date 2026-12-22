@@ -26,6 +26,10 @@ All notable changes to Smear are documented in this file.
   `smear::codegen::fact-conflict`, and a custom scalar's literal lowers through its constructor.
   `CodegenOptions` gains three switches, off unless set: `default_impls`, `schema_defaults` and
   `display`.
+- `smear-codegen-cli`: the `smear-codegen` command (`publish = false`). `generate` writes what the
+  manifest `smear-codegen.toml` names, and `check` fails when a file is not what would be written.
+  `smear-codegen` gains `build::prepare`, which generates and writes nothing, and makes
+  `build::write_file` and `build::table_beside` public.
 - `smear-compiler`: GraphQLx typed number literals and `char` analysis.
   - **Suffixed number literals:** suffixed integers (`1u8`, `-128i8`, `0xFF_u8`, `1u7`, …) and
     suffixed floats (`1.5f32`, `1f64`, `0x1p3f32`, …) match their exact type (or `NonZero` of it)
