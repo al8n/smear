@@ -32,7 +32,8 @@ lists it. Generic interfaces are not generated yet.
 ## Unions
 
 A union is an enum with a newtype variant for each member, in order: `union SearchResult = User | Repo`
-is `enum SearchResult { User(User), Repo(Repo) }`. The variant of `Page<User>` is `PageUser`.
+is `enum SearchResult { User(User), Repo(Repo) }`. The variant of `Page<User>` is `PageUser`, and that of
+`[Int!]` is `IntList`. A default of a union is the variant of the member it is of.
 
 ## Constants
 
@@ -102,7 +103,8 @@ a type is `Default`, and an attribute for each field of it.
 
 `CodegenOptions::with_serde(Some(SerdeOptions::new()))` makes every item serde's `Serialize` and
 `Deserialize`, in the JSON that GraphQL speaks: the schema's names, `null` for an absent value, and a
-union or an interface's value told by `__typename`. A field of an input with a default in the schema
+union of objects or an interface's value told by `__typename`. A union with an input object among its
+members is the OneOf input object it stands for, one key and its value: `{"byName": {…}}`. A field of an input with a default in the schema
 reads a missing value as it; a field of an object does not. A field with a default in the schema and
 one of `@rust` reads as Rust's.
 
@@ -117,8 +119,8 @@ What it does not do:
   JSON;
 - a type of another crate that asks more of its argument than serde's traits, such as a map that
   hashes its key, does not compile under the bound: a hook writes the item's own;
-- a union of a generic object's instantiations, or of anything that is not an object, has no tag and
-  is refused.
+- a union of a generic object's instantiations, of an object beside a scalar, an enum or a list, of
+  scalars, enums and lists alone, or with a union among its members, is refused.
 
 ## Absent, null and a value
 
@@ -163,7 +165,7 @@ Each is a runtime option of `CodegenOptions`, off unless set.
 
 | Switch | What it adds | What it does not |
 |---|---|---|
-| `default_impls` | `impl Default`, by the schema's defaults: for a struct each of whose fields has one, its own or its type's, and for an enum and an interface's value enum that write one; fields of such a type gain `clear_x`, `without_x` and `take_x` | no parameter fewer in `new`; no `Default` where a field's type has none in the schema or Rust cannot state it, nor where the derives hold it already; a scalar's Rust type keeps its own, which `clear_x` puts back |
+| `default_impls` | `impl Default`, by the schema's defaults: for a struct each of whose fields has one, its own or its type's, and for an enum, an interface's value enum and a union that write one; fields of such a type gain `clear_x`, `without_x` and `take_x` | no parameter fewer in `new`; no `Default` where a field's type has none in the schema or Rust cannot state it, nor where the derives hold it already; a scalar's Rust type keeps its own, which `clear_x` puts back |
 | `schema_defaults` | `default_<field>()` for each default, and `DEFAULT_<FIELD>` when the value is `const`; `new` calls them | no constant for `@rust(default:)`, and nothing for a field written as a bare `T` |
 | `display` | on each enum, `Display`, `FromStr`, `TryFrom<&str>` and `try_from_str` over the schema's value names, with `Parse<Enum>Error` | no trimming, no other case; nothing on a union's or a `@oneOf`'s enum |
 

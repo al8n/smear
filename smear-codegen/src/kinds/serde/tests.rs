@@ -1,10 +1,12 @@
 use quote::ToTokens;
-use smear_compiler::graphqlx::{Namespace, schema};
+use smear_compiler::graphqlx::{Def, Namespace, TypeExpr, schema};
 use syn::{Attribute, Fields, Item, parse_quote};
+use tokora::diagnostic::Diagnose;
+use vitrina_codegen::VariantModel;
 
 use crate::{
-  CodegenOptions, Derives, DiagnosticKind, ExternPackage, Plan, SerdeOptions,
-  test_support::{analyze_with_base, generate, run_with},
+  CodegenOptions, Derives, DiagnosticKind, ExternPackage, GenCx, Generator, Plan, SerdeOptions,
+  test_support::{analyze_with_base, generate, generate_with, run_with},
 };
 
 /// The options that waive the query root a library has not, with the switch `serde`.
@@ -385,6 +387,115 @@ fn a_member_with_no_map_is_refused() {
       output.diagnostics()
     );
   }
+}
+
+/// Each report of `text` under the switch, all `unsupported`: where it starts, and its message.
+fn unwritten(text: &str) -> Vec<(usize, String)> {
+  let options = plain();
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], &options);
+  let output = generate(&analysis, &options);
+  assert!(output.file().is_none(), "{text}");
+  let mut out = Vec::new();
+  for report in output.diagnostics().iter() {
+    assert_eq!(
+      report.code(),
+      DiagnosticKind::Unsupported.code(),
+      "{report:#?}"
+    );
+    let at = report.primary().span().expect("a span").start();
+    out.push((at, report.to_string()));
+  }
+  out
+}
+
+#[test]
+fn an_input_union_is_one_key() {
+  let by_name = "input ByName { name: String! }\n";
+  let items = items(
+    &format!("{by_name}union Filter = Int | ByName | [Int!]\n"),
+    &plain(),
+  );
+  assert!(item(&items, "Filter").0.is_empty());
+  for (variant, key) in [("Int", "int"), ("ByName", "byName"), ("IntList", "intList")] {
+    assert_eq!(
+      part(&items, "Filter", variant),
+      [format!("#[serde(rename=\"{key}\")]")]
+    );
+  }
+
+  let alone = "union IdOrSlug = ID | String\n";
+  let nested = format!("{by_name}union In = Int | ByName\nunion Out = In | ByName\n");
+  for (text, at, part) in [
+    (alone.to_owned(), "IdOrSlug", "nothing in `IdOrSlug` says"),
+    (
+      format!("{alone}input Find {{ by: IdOrSlug }}\n"),
+      "IdOrSlug",
+      "nothing in `IdOrSlug` says",
+    ),
+    (nested, "In | ByName", "form is flat"),
+    (
+      String::from("type User { a: Int }\nunion U = User | Int\n"),
+      "Int\n",
+      "`__typename`",
+    ),
+  ] {
+    let reports = unwritten(&text);
+    let [(found, message)] = reports.as_slice() else {
+      panic!("{text}: not one report: {reports:#?}");
+    };
+    let expected = if at == "Int\n" {
+      text.rfind(at)
+    } else {
+      text.find(at)
+    };
+    assert_eq!(Some(*found), expected, "{text}");
+    assert!(message.contains(part), "{text}: {message}");
+  }
+}
+
+/// The base, but for the variant `Int`, which is named `Whole`.
+struct Whole(CodegenOptions);
+
+impl Generator for Whole {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn union_member(
+    &self,
+    cx: &mut GenCx<'_, '_>,
+    owner: Def<'_>,
+    member: TypeExpr<'_>,
+  ) -> Option<VariantModel> {
+    let mut variant = cx.default_union_member(self, owner, member)?;
+    if variant.ident() == "Int" {
+      variant.set_ident(parse_quote!(Whole));
+    }
+    Some(variant)
+  }
+}
+
+#[test]
+fn a_key_is_the_schemas_name() {
+  let text = "use ^::codegen::rust\n\
+              input ByName @rust(name: \"NameFilter\") { name: String! }\n\
+              union Filter = Int | ByName\n";
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], &plain());
+  let output = generate_with(&Whole(plain()), &analysis);
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+  let items = flatten(syn::parse_file(file).expect("the output parses").items);
+  assert_eq!(
+    part(&items, "Filter", "Whole"),
+    ["#[serde(rename=\"int\")]"]
+  );
+  assert_eq!(
+    part(&items, "Filter", "NameFilter"),
+    ["#[serde(rename=\"byName\")]"]
+  );
 }
 
 #[test]

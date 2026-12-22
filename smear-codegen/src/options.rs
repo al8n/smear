@@ -265,8 +265,8 @@ impl CodegenOptions {
   }
 
   /// Whether each generated type that has a default in the schema implements `Default`, with that
-  /// default: a struct each of whose fields has one, its own or its type's, an enum, and an
-  /// interface's value enum, whose definitions write one. Off unless set.
+  /// default: a struct each of whose fields has one, its own or its type's, and an enum, an
+  /// interface's value enum and a union with no type parameter whose definitions write one. Off unless set.
   ///
   /// With it off, a type's default shows where a value of the schema leans on it, and nowhere else.
   #[inline]
@@ -371,8 +371,10 @@ pub(crate) enum DeriveKind {
 /// input that has a default in the schema reads a missing value as it; a field of an object does
 /// not, since there a missing value means null or not selected.
 ///
-/// A union and an interface's value enum are told by `__typename`, so each holds objects of
-/// different schema names; anything else is refused. A union is checked on its members as the schema
+/// A union of objects and an interface's value enum are told by `__typename`, so each holds objects of
+/// different schema names. A union with an input object among its members is written as the OneOf
+/// input object it stands for: one key, the member's name in lowerCamelCase, and its value. Any other
+/// union is refused. A union is checked on its members as the schema
 /// writes them: a `union_member` hook that changes a variant's payload is not checked again, and the
 /// tag, and the map it stands in, are then the hook's to keep right.
 ///

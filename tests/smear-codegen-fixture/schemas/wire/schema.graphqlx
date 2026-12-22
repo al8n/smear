@@ -72,3 +72,13 @@ type Holder {
   hit: Hit
   color: Color!
 }
+
+input ByName {
+  name: String!
+}
+
+union Filter = Int | ByName | [Int!]
+
+input Search {
+  filter: Filter! = ByName { name: "a" }
+}

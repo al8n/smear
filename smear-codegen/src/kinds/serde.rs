@@ -1,7 +1,7 @@
 //! What serde's derives are told: the schema's names, an input's defaults, a generic item's bounds
 //! and a union's tag.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt::Display};
 
 use smear_compiler::graphqlx::{Def, DefKind, Diagnostic, MemberId, TypeExpr, TypeExprKind};
 use syn::{Attribute, ExprPath, Ident, ext::IdentExt, parse_quote};
@@ -11,6 +11,7 @@ use vitrina_codegen::{FieldIdent, StructModel};
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, SerdeOptions,
   kinds::ctor::Start,
+  names::{member_key, spelled},
   rust_type::{Leaf, Lower},
   values::holds_literal_at_param,
   walk::{Disposition, Kind},
@@ -83,6 +84,100 @@ pub(crate) fn rename(schema: &str, rust: &Ident) -> Option<Attribute> {
   (rust.unraw() != schema).then(|| parse_quote!(#[serde(rename = #schema)]))
 }
 
+/// How serde tells the members of a union apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Form {
+  /// By the `__typename` in the map of the object it holds, as a result has it.
+  Tagged,
+  /// By the one key of a map, whose value is the member's, as the OneOf input object that the union
+  /// stands for has it.
+  Keyed,
+}
+
+/// The help of a union that serde's derives cannot write.
+const UNION_HELP: &str = "write the union's enum, and how serde tags it, in the `union` hook";
+
+/// The form of the union `def` under the switch, by its members alone, or `None` with the switch off and
+/// after a report.
+pub(crate) fn union_form(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Option<Form> {
+  switched(cx.options())?;
+  let model = cx.model();
+  let (mut inputs, mut lone, mut nested) = (false, true, false);
+  for &member in def.union_members() {
+    #[cfg(test)]
+    crate::steps::tick();
+    let written = model.type_expr(member);
+    match written.kind() {
+      TypeExprKind::Named(named) => match model.def(named.def()).kind() {
+        DefKind::Scalar | DefKind::Enum => {}
+        DefKind::InputObject => {
+          inputs = true;
+          lone = false;
+        }
+        DefKind::Union => {
+          nested = true;
+          refuse(
+            cx,
+            written.location(),
+            format!(
+              "`{}` is a union in the union `{}`: GraphQL's form is flat, and names the member \
+               that a value is of and no union between",
+              spelled(model, member),
+              def.name()
+            ),
+            "write the members of that union in this one, or write the enum in the `union` hook",
+          );
+        }
+        _ => lone = false,
+      },
+      TypeExprKind::List(_) => {}
+      _ => lone = false,
+    }
+  }
+  if nested {
+    return None;
+  }
+  if lone {
+    refuse(
+      cx,
+      def.location(),
+      format!(
+        "a union with no object and no input object has one form in an input and another in a \
+         result, and nothing in `{}` says which this is",
+        def.name()
+      ),
+      UNION_HELP,
+    );
+    return None;
+  }
+  if !inputs {
+    check_members(cx, def);
+    return Some(Form::Tagged);
+  }
+  let mut keys = BTreeSet::new();
+  for &member in def.union_members() {
+    let written = model.type_expr(member);
+    if matches!(written.kind(), TypeExprKind::Param(_)) {
+      refuse(
+        cx,
+        written.location(),
+        String::from("a type parameter beside an input object has no key of its own"),
+        UNION_HELP,
+      );
+    } else if let Some(key) = member_key(model, member) {
+      distinct(
+        cx,
+        &mut keys,
+        key,
+        written.location(),
+        &format!("two members of the union `{}`", def.name()),
+        UNION_HELP,
+      );
+    }
+  }
+  Some(Form::Keyed)
+}
+
 /// The attribute that tags a union, or an interface's value enum, by the name of the object it
 /// holds.
 pub(crate) fn tag() -> Attribute {
@@ -123,7 +218,7 @@ pub(crate) fn tagged_object<'a>(cx: &GenCx<'_, 'a>, member: TypeExpr<'a>) -> Opt
 
 /// Reports each member of the union `def` that a tag of `__typename` cannot tell from another, or
 /// cannot be written beside: serde writes the tag into the map that the variant's payload makes.
-pub(crate) fn check_members(cx: &mut GenCx<'_, '_>, def: Def<'_>) {
+fn check_members(cx: &mut GenCx<'_, '_>, def: Def<'_>) {
   let model = cx.model();
   let mut tags = BTreeSet::new();
   for &member in def.union_members() {
@@ -137,7 +232,7 @@ pub(crate) fn check_members(cx: &mut GenCx<'_, '_>, def: Def<'_>) {
         name,
         written.location(),
         &format!("two members of the union `{}`", def.name()),
-        "write the union's enum, and how serde tags it, in the `union` hook",
+        UNION_HELP,
       ),
       None => refuse(
         cx,
@@ -145,7 +240,7 @@ pub(crate) fn check_members(cx: &mut GenCx<'_, '_>, def: Def<'_>) {
         String::from(
           "a union tagged by `__typename` holds object types with no type parameter alone",
         ),
-        "write the union's enum, and how serde tags it, in the `union` hook",
+        UNION_HELP,
       ),
     }
   }
@@ -179,15 +274,15 @@ pub(crate) fn check_implementors(cx: &mut GenCx<'_, '_>, def: Def<'_>) {
 /// The one rule of a tag, for both enums that have one: each variant's is its object's schema name,
 /// and serde reads two of one tag as the first of them. Adds `name` to `tags`, and reports at `at`
 /// that `two` are tagged by it when it is there already.
-fn distinct<'a>(
+fn distinct<N: Ord + Clone + Display>(
   cx: &mut GenCx<'_, '_>,
-  tags: &mut BTreeSet<&'a str>,
-  name: &'a str,
+  tags: &mut BTreeSet<N>,
+  name: N,
   at: Location,
   two: &str,
   help: &'static str,
 ) {
-  if !tags.insert(name) {
+  if !tags.insert(name.clone()) {
     refuse(cx, at, format!("{two} are tagged `{name}`"), help);
   }
 }

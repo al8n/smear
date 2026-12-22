@@ -3,8 +3,8 @@
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{from_str, to_string};
 use smear_codegen_fixture::wire::wire::{
-  Both, Color, Holder, Listed, NodeValue, Opts, Page, Patch, Pick, Range, Repo, Scores, Shelf,
-  Taken, User, Wrapped,
+  Both, Color, Filter, Holder, Listed, NodeValue, Opts, Page, Patch, Pick, Range, Repo, Scores,
+  Search, Shelf, Taken, User, Wrapped,
 };
 
 /// What `json` reads as, written again.
@@ -117,4 +117,17 @@ fn a_union_and_an_interface_are_tagged_by_the_types_name() {
 #[test]
 fn a_map_keyed_by_an_integer_reads_back_on_its_own_object() {
   round::<Scores>(r#"{"scores":{"1":2}}"#);
+}
+
+#[test]
+fn an_input_union_reads_back() {
+  round::<Filter>(r#"{"byName":{"name":"a"}}"#);
+  round::<Filter>(r#"{"int":5}"#);
+  round::<Filter>(r#"{"intList":[1]}"#);
+  refused::<Filter>(r#"{"int":null}"#);
+  refused::<Filter>(r#"{"int":5,"intList":[1]}"#);
+  assert_eq!(
+    read::<Search>("{}"),
+    r#"{"filter":{"byName":{"name":"a"}}}"#
+  );
 }

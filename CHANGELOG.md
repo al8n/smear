@@ -27,15 +27,17 @@ All notable changes to Smear are documented in this file.
   `CodegenOptions` gains three switches, off unless set: `default_impls`, `schema_defaults` and
   `display`. A constant is a function, and a `const` item where its value is one. A type's own
   default is lowered where a literal leaves a field out, and under `default_impls` each struct, enum
-  and value enum that has one in the schema implements `Default` with it. A type alias and a union's
-  own default are `smear::codegen::unsupported`, where the schema writes them.
+  and value enum that has one in the schema implements `Default` with it. A union's value is
+  its member's variant, and a member that is a list is named after its element, `IntList`. A type
+  alias is `smear::codegen::unsupported`, where the schema writes it.
 - `smear-codegen`: a `Downstream` registers definitions, scalars bound to Rust types and routes from
   Rust, as GraphQLx source that `build::Schema::with_downstreams` adds to a build.
   `smear::schema::schema-extension-without-schema` can be waived.
 - `smear-codegen`: `CodegenOptions::with_serde` makes every generated item serde's `Serialize` and
   `Deserialize`, under the schema's names, with a nullable value written as `null`, an input's
-  defaults read for missing fields, bounds on each generic item's parameters, and unions and
-  interfaces tagged by `__typename`.
+  defaults read for missing fields, bounds on each generic item's parameters, unions and
+  interfaces of objects tagged by `__typename`, and a union with an input object written as the
+  OneOf input object it stands for, `{"byName": {…}}`.
 - `smear-codegen`: `Layer` says how the schema reads a member's type, layer by layer, whatever Rust
   type holds it: `GenCx::layers` and `PluginCx::layers`.
 - `smear-codegen-cli`: `smear-codegen explain` reads cargo's JSON messages and says which lines of
