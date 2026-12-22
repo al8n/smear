@@ -261,26 +261,26 @@
 //!
 //! # At each instantiation
 //!
-//! A value of a generic definition whose expected type names its type parameters stays a
-//! `Literal`, but for a default made of empty lists, sets and maps alone, which is a value like any
-//! other, of a type that names them; and is recorded under the definition, in the walk's order: of a type, a default of
-//! one of its members, an input field's or a field argument's; and an argument of an application
-//! on the definition or on one of its members, a directive's arguments among them, whose type,
-//! under the application's open type arguments, names them, written or copied from its
+//! A value of a generic definition whose expected type names its type parameters stays a `Literal`,
+//! but for a default made of empty lists, sets and maps alone, which is a value like any other, of
+//! a type that names them; and is recorded under the definition, in the walk's order: of a type, a
+//! default of one of its members, an input field's or a field argument's; and an argument of an
+//! application on the definition or on one of its members, a directive's arguments among them,
+//! whose type, under the application's open type arguments, names them, written or copied from its
 //! directive's default. So is an argument such an application leaves out with no default, whose
 //! type there is a bare nullable type parameter of the definition: whether it is required is each
 //! instantiation's to say. But where that parameter is a collection's key or element, which every
-//! instantiation makes non-null however it is written or filled, the argument is required in
-//! each: left out, it is the application's own mistake, `missing-required-directive-argument` at
-//! its path, with a label at the argument, reported once whatever uses the collection has, and
-//! recorded nowhere. Nor is a value no instantiation takes recorded: it is refused at once, as the
-//! next section says. Nor is anything a contribution the orphan rule refuses writes, nor an
-//! application it refuses, as `rules::accepted` answers: what it writes is coerced where it is
-//! written all the same, and judged at no instantiation, written or derived. Its members still
-//! shape the definition every check reads, where a value is written and at each instantiation,
-//! written or derived alike: an input object's fields and an enum's values are indexed from every
-//! contribution, a refused extension's among them. A generic directive's own arguments' defaults
-//! are judged where its applications leave them out, but for such a value, and recorded nowhere.
+//! instantiation makes non-null however it is written or filled, the argument is required in each:
+//! left out, it is the application's own mistake, `missing-required-directive-argument` at its
+//! path, with a label at the argument, reported once whatever uses the collection has, and recorded
+//! nowhere. Nor is a value no instantiation takes recorded: it is refused at once, as the next
+//! section says. Nor is anything a contribution the orphan rule refuses writes, nor an application
+//! it refuses, as `rules::accepted` answers: what it writes is coerced where it is written all the
+//! same, and judged at no instantiation, written or derived. Its members still shape the definition
+//! every check reads, where a value is written and at each instantiation, written or derived alike:
+//! an input object's fields and an enum's values are indexed from every contribution, a refused
+//! extension's among them. A generic directive's own arguments' defaults are judged where its
+//! applications leave them out, but for such a value, and recorded nowhere.
 //!
 //! Before any instantiation, the definition judges its own defaults of such a type, a directive
 //! among them, each once, under its own default type arguments, as the `generic_defaults` module
