@@ -13,10 +13,6 @@ pub struct PartId {
 
 impl PartId {
   /// The machine mints these as it reads a request's `map`; the application only receives them.
-  #[allow(
-    dead_code,
-    reason = "minted by the multipart pump, which a later task adds"
-  )]
   #[inline]
   pub(crate) const fn new(exchange: ExchangeId, file: u16) -> Self {
     Self { exchange, file }
@@ -45,10 +41,6 @@ pub struct UploadId {
 
 impl UploadId {
   /// The machine mints these as it reads a request's `map`; the application only receives them.
-  #[allow(
-    dead_code,
-    reason = "minted by the multipart pump, which a later task adds"
-  )]
   #[inline]
   pub(crate) const fn new(part: PartId, path: u16) -> Self {
     Self { part, path }

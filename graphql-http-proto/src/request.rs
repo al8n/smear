@@ -9,7 +9,10 @@ use graphql_proto::{
   json::{Tape, Value},
 };
 
-use crate::{RequestHead, UploadId};
+use crate::{
+  RequestHead, UploadId,
+  http::upload::mapped::{Mapped, MappedInput},
+};
 
 /// Maps opaque upload placeholder indices produced during multipart variable coercion to their
 /// [`UploadId`]s.
@@ -29,10 +32,6 @@ impl UploadTable {
   }
 
   /// Builds an upload table from `entries` in opaque-index order.
-  #[allow(
-    dead_code,
-    reason = "constructed by multipart request decoding, which a later task adds"
-  )]
   pub(crate) fn from_uploads(entries: Vec<UploadId>) -> Self {
     if entries.is_empty() {
       Self::empty()
@@ -86,6 +85,8 @@ impl fmt::Debug for UploadTable {
 pub(crate) struct VariablesAt {
   tape: Option<Tape>,
   path: &'static [&'static str],
+  /// Where uploads stand in them, if any does.
+  mapped: Option<Mapped>,
 }
 
 impl VariablesAt {
@@ -94,6 +95,7 @@ impl VariablesAt {
     Self {
       tape: None,
       path: &[],
+      mapped: None,
     }
   }
 
@@ -103,6 +105,15 @@ impl VariablesAt {
     Self {
       tape: Some(tape),
       path,
+      mapped: None,
+    }
+  }
+
+  /// The same variables, with uploads where `mapped` has them. It was resolved against these.
+  pub(crate) fn mapped(self, mapped: Mapped) -> Self {
+    Self {
+      mapped: Some(mapped),
+      ..self
     }
   }
 
@@ -118,9 +129,10 @@ impl VariablesAt {
         _ => None,
       };
     }
-    match found {
-      None | Some(Value::Null) => Variables::Absent,
-      Some(value) => Variables::Json(value),
+    match (found, &self.mapped) {
+      (None | Some(Value::Null), _) => Variables::Absent,
+      (Some(value), None) => Variables::Json(value),
+      (Some(value), Some(mapped)) => Variables::Mapped(mapped.view(value)),
     }
   }
 }
@@ -169,6 +181,26 @@ pub(crate) enum Variables<'a> {
   Absent,
   /// A decoded JSON value borrowing its owning [`Tape`].
   Json(Value<'a>),
+  /// The same, with uploads in it.
+  Mapped(MappedInput<'a>),
+}
+
+/// The children of a container, by whichever view it has.
+enum Children<J, M> {
+  Json(J),
+  Mapped(M),
+}
+
+impl<J: Iterator, M: Iterator<Item = J::Item>> Iterator for Children<J, M> {
+  type Item = J::Item;
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    match self {
+      Self::Json(children) => children.next(),
+      Self::Mapped(children) => children.next(),
+    }
+  }
 }
 
 impl Input for Variables<'_> {
@@ -177,6 +209,7 @@ impl Input for Variables<'_> {
     match self {
       Self::Absent => InputKind::Object,
       Self::Json(value) => value.kind(),
+      Self::Mapped(value) => value.kind(),
     }
   }
 
@@ -185,6 +218,7 @@ impl Input for Variables<'_> {
     match self {
       Self::Absent => None,
       Self::Json(value) => value.as_bool(),
+      Self::Mapped(value) => value.as_bool(),
     }
   }
 
@@ -193,6 +227,7 @@ impl Input for Variables<'_> {
     match self {
       Self::Absent => None,
       Self::Json(value) => value.as_number(),
+      Self::Mapped(value) => value.as_number(),
     }
   }
 
@@ -201,6 +236,7 @@ impl Input for Variables<'_> {
     match self {
       Self::Absent => None,
       Self::Json(value) => value.as_str(),
+      Self::Mapped(value) => value.as_str(),
     }
   }
 
@@ -208,8 +244,9 @@ impl Input for Variables<'_> {
   fn elements(&self) -> Option<impl Iterator<Item = Self> + '_> {
     match self {
       Self::Absent => None,
-      Self::Json(Value::Array(elements)) => Some(elements.clone().map(Self::Json)),
+      Self::Json(Value::Array(elements)) => Some(Children::Json(elements.clone().map(Self::Json))),
       Self::Json(_) => None,
+      Self::Mapped(value) => Some(Children::Mapped(value.elements()?.map(Self::Mapped))),
     }
   }
 
@@ -220,11 +257,16 @@ impl Input for Variables<'_> {
       (k, Variables::Json(v))
     }
     match self {
-      Self::Absent => Some(None.into_iter().flatten().map(wrap)),
-      Self::Json(Value::Object(members)) => {
-        Some(Some(members.clone()).into_iter().flatten().map(wrap))
-      }
+      Self::Absent => Some(Children::Json(None.into_iter().flatten().map(wrap))),
+      Self::Json(Value::Object(members)) => Some(Children::Json(
+        Some(members.clone()).into_iter().flatten().map(wrap),
+      )),
       Self::Json(_) => None,
+      Self::Mapped(value) => Some(Children::Mapped(
+        value
+          .members()?
+          .map(|(name, value)| (name, Self::Mapped(value))),
+      )),
     }
   }
 }

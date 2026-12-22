@@ -15,6 +15,7 @@ mod rest;
 mod route;
 pub(crate) mod status;
 mod stream;
+pub(crate) mod upload;
 
 use std::{
   boxed::Box,
