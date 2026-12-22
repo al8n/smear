@@ -316,6 +316,8 @@ impl<A: App> Connection<A> {
   /// is spent: the application's answer to it is stale when it comes. A mutation that has begun is
   /// not cut in half. It runs on, for `drain_timeout` at most.
   ///
+  /// A download whose head was not sent is answered the same, and one that is under way is cut.
+  ///
   /// A WebSocket is closed with 4403, and what runs on it ends without a word. Only the mutations
   /// that have begun are finished first, and nothing new starts meanwhile.
   ///

@@ -1036,7 +1036,6 @@ impl Options {
     self.csrf_on_get
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn expiry_ends_downloads(&self) -> bool {
     self.expiry_ends_downloads
   }

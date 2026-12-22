@@ -109,6 +109,11 @@ impl Download {
       )
   }
 
+  /// Whether its head was queued. What was sent since cannot be taken back.
+  pub(crate) const fn has_head(&self) -> bool {
+    self.sent.is_some()
+  }
+
   /// Leaves it for good.
   pub(crate) fn leave(mut self) -> Left {
     Left {
@@ -140,6 +145,7 @@ impl<A: App> Connection<A> {
       principal: bound.principal().clone(),
       head: Arc::clone(&exchange.head),
     });
+    exchange.outlives_expiry = !self.options.expiry_ends_downloads();
     exchange.stage = Stage::Download {
       bound,
       download: Download::asked(method),

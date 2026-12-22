@@ -91,8 +91,12 @@ impl<A: App> Connection<A> {
   /// | is read, or its operation is ready | 403 and `close` | 401 with its challenge, and `close` |
   /// | its operation runs | the same | the same |
   /// | its mutation runs | it runs on, for `drain_timeout` at most | it runs on |
-  /// | it downloads a file | the connection is cut | the same |
+  /// | a file is opened for it | 403 and `close` | 401 with its challenge, and `close` |
+  /// | the head of its file was queued | the connection is cut | the same |
   /// | the connection is a WebSocket | 4403, once its begun mutations are through | the same |
+  ///
+  /// An expiry ends a download only where the options say so. Where they do not, the exchange
+  /// outlives it from the start, and nobody asks here.
   ///
   /// Where the answer is an event stream that has begun, no other status can be stated. The stream
   /// ends in its place, without `complete`.
@@ -118,9 +122,13 @@ impl<A: App> Connection<A> {
     let (bound, spared) = match &exchange.stage {
       Stage::Reading { bound } | Stage::Ready { bound, .. } => (bound, false),
       Stage::Running { bound, run } => (bound, run.begun_mutation()),
-      Stage::Download { .. } => {
-        self.cut();
-        return;
+      Stage::Download { bound, download } => {
+        // No other status can be stated any more, and what was sent must not pass for the file.
+        if download.has_head() {
+          self.cut();
+          return;
+        }
+        (bound, false)
       }
       Stage::Upgrading { .. } | Stage::Asked { .. } | Stage::Answered => return,
     };

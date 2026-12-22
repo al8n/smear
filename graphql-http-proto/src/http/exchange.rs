@@ -130,7 +130,8 @@ pub(crate) struct Exchange<A: App> {
   pub(crate) invited_at: u64,
   pub(crate) body: BodySide,
   pub(crate) stage: Stage<A>,
-  /// The principal's credential has expired, and its mutation runs on.
+  /// Nobody asks any more whether the principal's credential has expired: it has, and its mutation
+  /// runs on, or it is for a download, which an expiry does not end.
   pub(crate) outlives_expiry: bool,
   /// How long the mutation may still run, once its principal was revoked.
   pub(crate) drain: Option<Bound>,
