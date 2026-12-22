@@ -2272,6 +2272,25 @@ fn an_order_turns_no_choice() {
   }
 }
 
+/// One default read against two types in one question awaits the member of a list and that of an
+/// element of it, and making the first makes the second.
+#[test]
+fn a_question_awaits_a_node_and_a_node_it_holds() {
+  let src = "union V = i32 | string\nunion U = [V] | bool\ntype G<T = U> { xs: T! = [1] }\n\
+             type H { a: G<U>!  b: G<[V]>! }\ntype Query { h: H! = {} }\n";
+  let analysis = analyze_text(src);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let model = analysis.model();
+  let h = model
+    .def(definition(model, "Query"))
+    .fields()
+    .into_iter()
+    .next()
+    .and_then(|field: MemberId| model.member(field).ty())
+    .expect("the type of `h`");
+  assert!(model.ty(model.type_expr(h).ty()).has_default());
+}
+
 // ---------------------------------------------------------------------------------------------
 // A union's own default
 // ---------------------------------------------------------------------------------------------

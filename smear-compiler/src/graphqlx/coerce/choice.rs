@@ -454,14 +454,14 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Makes each choice that the question about defaults just asked met and that was not made.
-  /// Asked outside a count alone. Each is kept from then on, whatever it comes to: whoever asks the
-  /// question again until it waits for none goes on for that alone.
+  /// Asked outside a count alone. One of them may make another: a question that reads one default
+  /// against two types awaits a node, and a node it holds. Each is kept from then on, whatever it
+  /// comes to: whoever asks the question again until it waits for none goes on for that alone.
   pub(super) fn make_awaited(&mut self) {
     for key in core::mem::take(&mut self.choices.awaited) {
-      debug_assert!(
-        !self.choices.kept.contains_key(&key),
-        "a choice that was made is awaited by nobody"
-      );
+      if self.choices.kept.contains_key(&key) {
+        continue;
+      }
       self.count(FrameKey::Choice(key), false);
       debug_assert!(
         self.choices.kept.contains_key(&key),
