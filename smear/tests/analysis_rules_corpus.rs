@@ -796,7 +796,8 @@ fn three_packages() -> [Package<&'static str>; 3] {
        missing: Nowhere<Int>\n}\n\
        enum Color {\n  RED\n  GREEN\n}\n\
        input Filter {\n  color: Color = RED\n  tags: [String] = [\"a\", \"b\"]\n}\n\
-       union Either = Query | ^::geo::Point\n",
+       union Either = Query | ^::geo::Point = ^::geo::Point\n\
+       union Count = u64 | string = 0u64\n",
     )],
   )
   .with_dependencies(["astro", "geo"]);

@@ -110,7 +110,15 @@ fn whole_or_limited(text: &str, free: &Analysis, first: u32) {
 fn analyze_opts(text: &str, limits: &Limits, options: &Options) -> Analysis {
   let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
     .with_files([SourceFile::new("schema.graphqlx", text)]);
-  analyze(&root, &[], limits, options)
+  let analysis = analyze(&root, &[], limits, options);
+  assert!(
+    !analysis
+      .diagnostics()
+      .iter()
+      .any(|d: &Diagnostic| d.code() == DiagnosticKind::UnknownItem.code()),
+    "every form of the language has its meaning: {text}"
+  );
+  analysis
 }
 
 fn analyze_wide(text: &str, limits: &Limits, options: &Options) -> Analysis {
