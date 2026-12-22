@@ -9,7 +9,7 @@ use super::{
   office::{Reads, Told},
   post,
   schema::TestValue,
-  site::{Client, Site, pass},
+  site::{Client, Site, pass, settle},
 };
 use crate::Options;
 
@@ -424,13 +424,6 @@ async fn a_directory_that_cannot_be_made() {
   client.send(&post("{ hello }"));
   assert!(site.returned().await.is_err());
   assert_eq!(client.text(), "");
-}
-
-/// Lets every task run that can, while the clock stands still.
-async fn settle() {
-  for _ in 0..100 {
-    tokio::task::yield_now().await;
-  }
 }
 
 /// What a client leaves on a disk that is stuck is still its own: it has no other place until that

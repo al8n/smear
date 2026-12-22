@@ -45,6 +45,8 @@ pub(crate) struct Pipe {
   pub(crate) wakes_then_waits: bool,
   is_waiting: bool,
   pub(crate) write_fails: bool,
+  /// The most octets that one write takes, chosen anew for each by this seed, up to 5,000.
+  pub(crate) seed: Option<u64>,
   /// A write is taken, and none of its octets.
   pub(crate) takes_nothing: bool,
   pub(crate) flush: Flush,
@@ -103,6 +105,17 @@ impl Pipe {
     self.wake();
   }
 
+  /// How much the next write takes.
+  fn most(&mut self) -> usize {
+    let Some(seed) = &mut self.seed else {
+      return usize::MAX;
+    };
+    *seed = seed
+      .wrapping_mul(6_364_136_223_846_793_005)
+      .wrapping_add(1_442_695_040_888_963_407);
+    usize::try_from((*seed >> 33) % 5_000).unwrap() + 1
+  }
+
   /// Something about the socket has changed.
   pub(crate) fn wake(&mut self) {
     let wakers = [self.reader.take(), self.writer.take()];
@@ -128,6 +141,7 @@ impl<const MAX: usize> Near<MAX> {
       wakes_then_waits: false,
       is_waiting: false,
       write_fails: false,
+      seed: None,
       takes_nothing: false,
       flush: Flush::Done,
       close_never_ends: false,
@@ -225,7 +239,8 @@ impl<const MAX: usize> AsyncWrite for Near<MAX> {
       return Poll::Pending;
     }
     pipe.writes += 1;
-    let octets = &octets[..octets.len().min(room)];
+    let most = pipe.most();
+    let octets = &octets[..octets.len().min(room).min(most)];
     pipe.received.extend_from_slice(octets);
     Poll::Ready(Ok(octets.len()))
   }

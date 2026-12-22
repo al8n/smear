@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use graphql_http_proto::{Event, Options, RoutePath, StaleKind};
+use graphql_http_proto::{Event, Options, StaleKind};
 
 use super::{
   TWO,
@@ -128,7 +128,7 @@ fn part(named: &str, content: &str) -> String {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_file_nobody_can_read_is_read_past() {
+async fn a_file_nobody_reads_is_read_past() {
   let operations = r#"{"query":"query ($f: Upload!) { take(file: $f) }","variables":{"f":null}}"#;
   let file = "x".repeat(3_000_000);
   let body = [
@@ -155,20 +155,6 @@ async fn a_file_nobody_can_read_is_read_past() {
   let text = client.text();
   assert_eq!(text.matches("HTTP/1.1 200 OK\r\n").count(), 2, "{text}");
   assert!(!text.contains("Connection: close"), "{text}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_download_is_a_500_for_now() {
-  let prefix = RoutePath::new("/files").unwrap();
-  let site = Site::with(Options::new().with_download_prefix(prefix));
-  let client = site.enter();
-  client.send("GET /files/a HTTP/1.1\r\nHost: x\r\n\r\n");
-  pass(5_000).await;
-  let text = client.text();
-  assert!(text.starts_with("HTTP/1.1 500 "), "{text}");
-  client.send(&post("{ hello }"));
-  pass(5).await;
-  assert!(client.text().ends_with(r#"{"data":{"hello":"world"}}"#));
 }
 
 #[tokio::test(start_paused = true)]

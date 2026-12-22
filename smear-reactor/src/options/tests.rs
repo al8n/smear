@@ -34,6 +34,8 @@ fn each_setter_sets_its_own() {
   assert_eq!(resolved.max_connections_per_address, THREE);
   let resolved = Options::new().with_max_refusing(THREE).resolve().unwrap();
   assert_eq!(resolved.max_refusing, THREE);
+  let copies = Options::new().with_splice_copy_buffer(THREE);
+  assert_eq!(copies.resolve().unwrap().splice_copy_buffer, THREE);
 }
 
 #[test]

@@ -18,9 +18,9 @@ use super::{
   pipe::{Near, Pipe},
   schema::{TestApp, schemas},
 };
-use crate::{Options, Revoker, Server, ShutdownTrigger, server::Accepts, shutdown};
+use crate::{AsyncHandler, Options, Revoker, Server, ShutdownTrigger, server::Accepts, shutdown};
 
-type Socket = Near<{ usize::MAX }>;
+pub(crate) type Socket = Near<{ usize::MAX }>;
 
 /// What comes to the listener.
 enum Comes {
@@ -33,7 +33,7 @@ enum Comes {
 }
 
 /// A listener that a row lets sockets come to.
-struct Door {
+pub(crate) struct Door {
   comes: Mutex<mpsc::UnboundedReceiver<Comes>>,
 }
 
@@ -95,8 +95,19 @@ impl Client {
 impl Site {
   pub(crate) fn open(options: Options) -> Self {
     let office = Office::default();
+    Self::run(options, office.clone(), office, |door| door)
+  }
+
+  /// One whose application is `handler`, which may tell `office` of what it hears. Its sockets are
+  /// what `wrap` makes of those that come to the door.
+  pub(crate) fn run<H: AsyncHandler<TestApp>, S: Accepts + 'static>(
+    options: Options,
+    handler: H,
+    office: Office,
+    wrap: impl FnOnce(Door) -> S,
+  ) -> Self {
     let resolved = options.resolve().unwrap();
-    let server = Server::<TestApp, Office>::new(resolved, schemas(), office.clone());
+    let server = Server::<TestApp, H>::new(resolved, schemas(), handler);
     let revoker = server.revoker();
     let (door, comes) = mpsc::unbounded();
     let (trigger, shutdown) = shutdown();
@@ -108,7 +119,7 @@ impl Site {
       office,
       revoker,
       trigger: Some(trigger),
-      serves: tokio::spawn(server.run(door_within, shutdown)),
+      serves: tokio::spawn(server.run(wrap(door_within), shutdown)),
     }
   }
 
@@ -161,4 +172,11 @@ impl Site {
 /// Lets `ms` pass, and everything run that has something to do in it.
 pub(crate) async fn pass(ms: u64) {
   sleep(Duration::from_millis(ms)).await;
+}
+
+/// Lets every task run that can, while the clock stands still.
+pub(crate) async fn settle() {
+  for _ in 0..100 {
+    tokio::task::yield_now().await;
+  }
 }

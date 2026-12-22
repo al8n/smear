@@ -1,8 +1,12 @@
 //! What the application answers, at once or when a row says so.
 
+use core::num::NonZeroU32;
 use std::{
   collections::HashMap,
+  fs::File,
+  io,
   net::SocketAddr,
+  path::PathBuf,
   sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -15,8 +19,9 @@ use futures_util::{
 
 use super::{
   reactor::{
-    Answer, AsyncHandler, AuthInput, Authorized, BoxFuture, Bytes, ConnectionId, Denial, Event,
-    FieldCx, FieldError, Owned, RequestContext, Revoker, ServerEvent, SourceAnswer, SourceField,
+    Answer, AsyncHandler, AuthInput, Authorized, Body, BoxFuture, Bytes, ConnectionId, Denial,
+    Download, DownloadError, DownloadRequest, DownloadSource, Event, FieldCx, FieldError, Owned,
+    PullSource, Representation, RequestContext, Revoker, ServerEvent, SourceAnswer, SourceField,
     Ticket, UploadError, UploadHandle, UploadReader, Uploads,
     graphql_proto::{Extensions, Limits},
   },
@@ -73,6 +78,10 @@ pub(crate) struct Book {
   pub(crate) files: HashMap<u32, Got>,
   /// The handles that the application keeps.
   pub(crate) kept: Vec<UploadHandle>,
+  /// What each target stands for.
+  pub(crate) downloads: HashMap<String, Opens>,
+  /// Each target that was opened, and for whom.
+  pub(crate) opened: Vec<(String, String)>,
   /// The answers that were dropped before they were given, by their fields.
   pub(crate) dropped: Vec<String>,
   waiting: HashMap<String, oneshot::Sender<TestValue>>,
@@ -100,6 +109,51 @@ pub(crate) struct Got {
   pub(crate) octets: Vec<u8>,
   /// How it ended, once it has.
   pub(crate) end: Option<Result<(), UploadError>>,
+}
+
+/// What a target stands for.
+#[derive(Clone)]
+pub(crate) struct Opens {
+  /// What the representation states.
+  pub(crate) body: Body,
+  pub(crate) source: OpensAs,
+  /// It is opened when the row says so, by the key `open` and who asks.
+  pub(crate) waits: bool,
+}
+
+#[derive(Clone)]
+pub(crate) enum OpensAs {
+  /// These octets, pulled.
+  Pull(Arc<Vec<u8>>),
+  /// The file at this path.
+  File(PathBuf),
+  /// Nothing: the opening panics.
+  Panics,
+  /// A source whose first read panics.
+  PanicsAtRead,
+  /// A source that never answers a read.
+  Never,
+}
+
+/// A source of the application's. Its drop is noted as `source`.
+struct Pulls {
+  source: OpensAs,
+  _guard: Guard,
+}
+
+impl PullSource for Pulls {
+  fn read(&mut self, offset: u64, max: NonZeroU32) -> BoxFuture<'_, io::Result<Bytes>> {
+    match &self.source {
+      OpensAs::Pull(octets) => {
+        let from = usize::try_from(offset).unwrap();
+        let most = usize::try_from(max.get()).unwrap();
+        let until = octets.len().min(from + most);
+        Box::pin(ready(Ok(Bytes::copy_from_slice(&octets[from..until]))))
+      }
+      OpensAs::PanicsAtRead => panic!("a read that panics in the call"),
+      _ => Box::pin(pending()),
+    }
+  }
 }
 
 /// The application. Each clone has the same book.
@@ -357,6 +411,51 @@ impl AsyncHandler<TestApp> for Office {
         authorized
       }),
     }
+  }
+
+  fn open_download(
+    &self,
+    _: ConnectionId,
+    request: DownloadRequest<TestApp>,
+  ) -> BoxFuture<'static, Result<Download, DownloadError>> {
+    let who = request.principal.name;
+    let target = request.target.to_string();
+    let opens = self.book().downloads.get(&target).cloned();
+    let Some(opens) = opens else {
+      return Box::pin(ready(Err(DownloadError::NotFound)));
+    };
+    let gate = opens.waits.then(|| self.held(format!("open{who}")));
+    let office = self.clone();
+    Box::pin(async move {
+      if let Some(gate) = gate {
+        gate.await;
+      }
+      office.book().opened.push((target, who));
+      let source = match opens.source {
+        OpensAs::Panics => panic!("an opening that panics"),
+        OpensAs::File(path) => DownloadSource::File(File::open(path).unwrap()),
+        source => DownloadSource::Pull(Box::new(Pulls {
+          source,
+          _guard: Guard {
+            office,
+            key: "source".to_owned(),
+            is_given: false,
+          },
+        })),
+      };
+      let representation = Representation {
+        content_type: Box::from(&b"text/plain"[..]),
+        etag: None,
+        last_modified_unix: None,
+        extra_headers: Vec::new(),
+        body: opens.body,
+        seekable: true,
+      };
+      Ok(Download {
+        representation,
+        source,
+      })
+    })
   }
 
   fn event(&self, event: ServerEvent<'_>) {

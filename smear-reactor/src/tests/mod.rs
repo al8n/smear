@@ -3,15 +3,16 @@
 mod accept;
 mod adapter;
 pub(crate) mod app;
+mod downloads;
 mod ends;
 pub(crate) mod forms;
-mod office;
+pub(crate) mod office;
 mod pace;
 pub(crate) mod pipe;
 mod rig;
 pub(crate) mod schema;
 mod serve;
-mod site;
+pub(crate) mod site;
 mod uploads;
 
 use core::time::Duration;
@@ -22,12 +23,12 @@ use tokio::time::advance;
 use crate as reactor;
 
 /// A POST of `query`, which needs no escape.
-fn post(query: &str) -> String {
+pub(crate) fn post(query: &str) -> String {
   post_with(query, "")
 }
 
 /// The same, with `fields`, each of which ends its line.
-fn post_with(query: &str, fields: &str) -> String {
+pub(crate) fn post_with(query: &str, fields: &str) -> String {
   let body = format!(r#"{{"query":"{query}"}}"#);
   let length = body.len();
   format!(
