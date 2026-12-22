@@ -14,11 +14,9 @@ use crate::ids::ExchangeId;
 /// Upper bound on any single byte-run allocation so `BytesMut::with_capacity` and `Vec`'s 2x
 /// growth never exceed `isize::MAX` and panic with capacity overflow.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-#[allow(dead_code, reason = "used by TxQueue, which no connection owns yet")]
 const MAX_ALLOC_BYTES: usize = (isize::MAX as usize) >> 1;
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-#[allow(dead_code, reason = "used by TxQueue, which no connection owns yet")]
 fn layout_fits(len: usize) -> bool {
   len <= MAX_ALLOC_BYTES && Layout::array::<u8>(len).is_ok()
 }
@@ -70,7 +68,6 @@ impl fmt::Debug for Transmit<'_> {
 /// Driver acknowledgement for the head segment of [`TxQueue`].
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "nothing reports progress to the queue yet")]
 pub(crate) enum Advance {
   /// `n` bytes of the head byte run were written to the socket.
   Bytes(usize),
@@ -81,7 +78,6 @@ pub(crate) enum Advance {
 /// Refusal returned when a driver progress report violates the transmit queue's state.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "nothing checks this yet")]
 pub(crate) enum AdvanceError {
   /// The queue has no head segment to advance.
   Empty,
@@ -96,11 +92,9 @@ pub(crate) enum AdvanceError {
 /// Refusal of a splice whose last octet lies past `u64::MAX`, so no report could ever finish it.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "nothing checks this yet")]
 pub(crate) struct SpliceEndOverflow;
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-#[allow(dead_code, reason = "stored in TxQueue, which no connection owns yet")]
 enum Segment {
   Bytes {
     buf: BytesMut,
@@ -116,7 +110,6 @@ enum Segment {
 /// Spliced payload is not held in memory and does not count toward [`bytes`](Self::bytes) or
 /// [`under_high_water`](Self::under_high_water).
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-#[allow(dead_code, reason = "no connection owns the queue yet")]
 pub(crate) struct TxQueue {
   segments: VecDeque<Segment>,
   bytes: usize,
@@ -138,7 +131,6 @@ fn octets(n: usize) -> u64 {
 /// Dropping without calling [`commit`](Self::commit) rolls the tail byte run back to its previous
 /// length so a refused or retried encode queues nothing.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-#[allow(dead_code, reason = "used by fulmar/respond.rs")]
 pub(crate) struct RunReservation<'a> {
   queue: &'a mut TxQueue,
   start: usize,
@@ -147,7 +139,6 @@ pub(crate) struct RunReservation<'a> {
 }
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-#[allow(dead_code, reason = "used by fulmar/respond.rs")]
 impl RunReservation<'_> {
   /// The reserved writable slice at the tail of the byte run.
   pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -188,10 +179,6 @@ impl Drop for RunReservation<'_> {
 }
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-#[allow(
-  dead_code,
-  reason = "used by fulmar/respond.rs; no connection drives the queue yet"
-)]
 impl TxQueue {
   /// Creates an empty transmit queue with the configured high-water mark in bytes.
   pub(crate) fn new(high_water: NonZeroU32) -> Self {
@@ -296,6 +283,7 @@ impl TxQueue {
   /// [`bytes`](Self::bytes).
   ///
   /// A splice whose `offset + n` overflows `u64` is refused and queues nothing.
+  #[allow(dead_code, reason = "queues a download's content")]
   pub(crate) fn push_splice(&mut self, splice: Splice) -> Result<(), SpliceEndOverflow> {
     if splice.offset.checked_add(splice.n).is_none() {
       return Err(SpliceEndOverflow);
@@ -362,6 +350,10 @@ impl TxQueue {
 
   /// Octets ever queued, spliced ones aside. What a caller has queued so far is all written once
   /// [`written`](Self::written) reaches the value this has now.
+  #[cfg_attr(
+    not(feature = "assert-contracts"),
+    allow(dead_code, reason = "read by the connection's invariants")
+  )]
   #[inline]
   pub(crate) const fn queued(&self) -> u64 {
     self.queued
@@ -374,6 +366,10 @@ impl TxQueue {
   }
 
   /// Total queued in-memory bytes (excluding spliced payload).
+  #[cfg_attr(
+    not(feature = "assert-contracts"),
+    allow(dead_code, reason = "read by the connection's invariants")
+  )]
   #[inline]
   pub(crate) const fn bytes(&self) -> usize {
     self.bytes

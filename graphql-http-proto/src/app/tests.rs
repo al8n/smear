@@ -67,7 +67,7 @@ fn denial_variants_carry_their_payloads() {
 }
 
 #[derive(Clone, Debug)]
-enum MockValue {
+pub(crate) enum MockValue {
   Null,
   Int(i32),
   Float(f64),
@@ -75,7 +75,7 @@ enum MockValue {
   Bool(bool),
 }
 
-struct MockSpace;
+pub(crate) struct MockSpace;
 
 impl Build for MockSpace {
   type Value = MockValue;
@@ -159,7 +159,7 @@ impl WriteLeaf for MockSpace {
 }
 
 #[derive(Clone)]
-struct MockPrincipal {
+pub(crate) struct MockPrincipal {
   class: SchemaClass,
   key: Box<[u8]>,
 }
@@ -174,7 +174,7 @@ impl Principal for MockPrincipal {
   }
 }
 
-struct MockApp;
+pub(crate) struct MockApp;
 
 impl App for MockApp {
   type Value = MockValue;

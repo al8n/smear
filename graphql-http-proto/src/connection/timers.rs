@@ -13,16 +13,14 @@ macro_rules! timers {
   ($($timer:ident),+ $(,)?) => {
     /// Named deadlines owned by the connection state machine, declared in firing order.
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-    #[allow(dead_code, reason = "nothing arms or handles these timers yet")]
     pub(crate) enum Timer {
       $($timer),+
     }
 
-    #[allow(dead_code, reason = "used by Timers, which no connection owns yet")]
     impl Timer {
       const COUNT: usize = [$(Self::$timer),+].len();
 
-      const ALL: [Self; Self::COUNT] = [$(Self::$timer),+];
+      pub(crate) const ALL: [Self; Self::COUNT] = [$(Self::$timer),+];
     }
   };
 }
@@ -45,17 +43,12 @@ timers! {
 
 /// Fixed-capacity set of due timers yielded by [`Timers::fire_due`] in deterministic order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "nothing drains due timers yet")]
 pub(crate) struct DueTimers {
   items: [Option<Timer>; Timer::COUNT],
   len: usize,
   index: usize,
 }
 
-#[allow(
-  dead_code,
-  reason = "used by Timers::fire_due, which nothing calls yet"
-)]
 impl DueTimers {
   const fn new() -> Self {
     Self {
@@ -88,7 +81,6 @@ impl Iterator for DueTimers {
 
 /// The connection's set of named monotonic deadlines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-#[allow(dead_code, reason = "no connection owns the timers or clock yet")]
 pub(crate) struct Timers {
   header: Option<Instant>,
   idle: Option<Instant>,
@@ -103,9 +95,19 @@ pub(crate) struct Timers {
   expiry: Option<Instant>,
   drain: Option<Instant>,
   shutdown_grace: Option<Instant>,
+  /// What each timer watched when [`keep`](Self::keep) last started it, in the order of `Timer`.
+  marks: [u64; Timer::COUNT],
 }
 
-#[allow(dead_code, reason = "no connection drives the timers or clock yet")]
+/// What a timer that is wanted runs by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Wait {
+  /// How long it runs.
+  pub(crate) length: Duration,
+  /// What it watches. It starts again when this changes.
+  pub(crate) mark: u64,
+}
+
 impl Timers {
   /// Creates an empty timer set with no deadline armed.
   pub(crate) const fn new() -> Self {
@@ -123,6 +125,7 @@ impl Timers {
       expiry: None,
       drain: None,
       shutdown_grace: None,
+      marks: [0; Timer::COUNT],
     }
   }
 
@@ -163,6 +166,7 @@ impl Timers {
   }
 
   /// Arms `timer` to fire at `at`.
+  #[allow(dead_code, reason = "arms a deadline that is fixed beforehand")]
   pub(crate) fn arm(&mut self, timer: Timer, at: Instant) {
     *self.slot_mut(timer) = Some(at);
   }
@@ -178,12 +182,30 @@ impl Timers {
     };
   }
 
+  /// Brings `timer` in line with what is wanted of it: starts it when it is wanted and does not
+  /// run, starts it again when its mark changed, and stops it when it is not wanted.
+  pub(crate) fn keep(&mut self, timer: Timer, now: Instant, wanted: Option<Wait>) {
+    let Some(wait) = wanted else {
+      self.disarm(timer);
+      return;
+    };
+    let slot = timer as usize;
+    if self.deadline(timer).is_some() && self.marks.get(slot) == Some(&wait.mark) {
+      return;
+    }
+    self.arm_after(timer, now, wait.length);
+    if let Some(mark) = self.marks.get_mut(slot) {
+      *mark = wait.mark;
+    }
+  }
+
   /// Disarms `timer`.
   pub(crate) fn disarm(&mut self, timer: Timer) {
     *self.slot_mut(timer) = None;
   }
 
   /// Disarms every timer.
+  #[allow(dead_code, reason = "each timer is stopped by its row")]
   pub(crate) fn disarm_all(&mut self) {
     *self = Self::new();
   }
@@ -223,6 +245,10 @@ impl Timers {
   }
 
   /// Verifies that no timer whose deadline is at or before `now` remains armed.
+  #[cfg_attr(
+    not(feature = "assert-contracts"),
+    allow(dead_code, reason = "read by the connection's invariants")
+  )]
   pub(crate) fn assert_no_due(&self, now: Instant) -> Result<(), Timer> {
     for timer in Timer::ALL {
       if let Some(at) = *self.slot(timer)
@@ -237,7 +263,6 @@ impl Timers {
 
 /// Result of observing a caller-supplied [`Now`] on the connection clock.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "nothing acts on an observation yet")]
 pub(crate) enum ClockObservation {
   /// Monotonic clock did not rewind and wall-clock `unix` formats as `IMF-fixdate`.
   Forward,
@@ -252,13 +277,11 @@ pub(crate) enum ClockObservation {
 /// Connection clock that clamps rewound monotonic readings and flags unreasonable wall-clock
 /// instants.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code, reason = "no connection owns the timers or clock yet")]
 pub(crate) struct Clock {
   mono: Instant,
   unix: i64,
 }
 
-#[allow(dead_code, reason = "no connection drives the timers or clock yet")]
 impl Clock {
   /// Initialises the clock from the connection's opening timestamp.
   pub(crate) const fn new(now: Now) -> Self {
@@ -285,6 +308,10 @@ impl Clock {
   }
 
   /// The current clamped monotonic instant paired with the latest wall-clock seconds.
+  #[allow(
+    dead_code,
+    reason = "judges a principal's expiry, which has both clocks"
+  )]
   #[inline]
   pub(crate) const fn now(&self) -> Now {
     Now {

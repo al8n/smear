@@ -12,7 +12,6 @@ const MAX_ALLOC_BYTES: usize = isize::MAX as usize;
 
 /// An error from an out-of-bounds read commit or consumption on [`InputBuffer`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "nothing checks this yet")]
 pub(crate) enum InputError {
   /// The driver reported more bytes read than `read_buffer()` offered.
   ReadOverflow,
@@ -32,7 +31,6 @@ pub(crate) enum InputError {
 ///
 /// Both are paid for by the bytes that went before them, so reading costs amortised constant time
 /// per byte.
-#[allow(dead_code, reason = "no connection owns the buffer yet")]
 pub(crate) struct InputBuffer {
   /// Backing storage. Its length is the initialised capacity, at most `max`.
   buf: Vec<u8>,
@@ -47,7 +45,6 @@ pub(crate) struct InputBuffer {
   max: usize,
 }
 
-#[allow(dead_code, reason = "no connection drives the buffer yet")]
 impl InputBuffer {
   /// Creates an empty input buffer bounded at `max` bytes. Nothing is allocated until the first
   /// read.
@@ -123,6 +120,10 @@ impl InputBuffer {
   }
 
   /// Number of unread bytes currently buffered.
+  #[cfg_attr(
+    not(feature = "assert-contracts"),
+    allow(dead_code, reason = "read by the connection's invariants")
+  )]
   #[inline]
   pub(crate) const fn len(&self) -> usize {
     self.filled
@@ -135,6 +136,7 @@ impl InputBuffer {
   }
 
   /// Maximum number of unread bytes.
+  #[allow(dead_code, reason = "bounds a WebSocket's feed")]
   #[inline]
   pub(crate) const fn max(&self) -> usize {
     self.max

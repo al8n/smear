@@ -8,12 +8,10 @@ use ::fulmar::proto::h1;
 use crate::{fulmar::respond::H1, options::Options};
 
 /// Every fulmar protocol machine the server uses is built here.
-#[allow(dead_code, reason = "no connection owns this yet")]
 pub(crate) struct Protos {
   h1: h1::Limits,
 }
 
-#[allow(dead_code, reason = "nothing constructs this yet")]
 impl Protos {
   /// Captures protocol limits from `options`.
   pub(crate) fn new(options: &Options) -> Self {

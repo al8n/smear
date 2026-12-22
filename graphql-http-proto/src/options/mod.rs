@@ -822,18 +822,15 @@ impl Options {
     self
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn graphql_path(&self) -> &RoutePath {
     &self.graphql_path
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn download_prefix(&self) -> Option<&RoutePath> {
     self.download_prefix.as_ref()
   }
 
   /// Effective input buffer maximum, at least [`MIN_INPUT_BUFFER_MAX`].
-  #[allow(dead_code, reason = "read by ws_feed_chunk, which nothing calls yet")]
   pub(crate) const fn input_buffer_max(&self) -> NonZeroU32 {
     if self.input_buffer_max.get() < MIN_INPUT_BUFFER_MAX.get() {
       MIN_INPUT_BUFFER_MAX
@@ -842,7 +839,6 @@ impl Options {
     }
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn transmit_high_water(&self) -> NonZeroU32 {
     self.transmit_high_water
   }
@@ -859,7 +855,6 @@ impl Options {
   }
 
   /// Effective plain body limit, at most `max_body_bytes`.
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn plain_body_max(&self) -> u64 {
     self.capped_by_max_body(self.plain_body_max)
   }
@@ -872,7 +867,6 @@ impl Options {
 
   /// `limit`, or the connection's body ceiling when that is lower. `h1-proto` enforces the ceiling
   /// without reporting it, so a limit read above it would be one no request can reach.
-  #[allow(dead_code, reason = "read by the body limits above")]
   const fn capped_by_max_body(&self, limit: u64) -> u64 {
     if limit < self.max_body_bytes {
       limit
@@ -881,12 +875,10 @@ impl Options {
     }
   }
 
-  #[allow(dead_code, reason = "read by fulmar/build.rs")]
   pub(crate) const fn max_body_bytes(&self) -> u64 {
     self.max_body_bytes
   }
 
-  #[allow(dead_code, reason = "read by fulmar/build.rs")]
   pub(crate) const fn max_chunk_framing_bytes(&self) -> u64 {
     self.max_chunk_framing_bytes
   }
@@ -975,22 +967,18 @@ impl Options {
     self.init_timeout
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn header_timeout(&self) -> Duration {
     self.header_timeout
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn idle_timeout(&self) -> Duration {
     self.idle_timeout
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn body_idle_timeout(&self) -> Duration {
     self.body_idle_timeout
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn write_stall_timeout(&self) -> Duration {
     self.write_stall_timeout
   }
@@ -1015,12 +1003,10 @@ impl Options {
     self.sse_keepalive
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn discard_max(&self) -> u64 {
     self.discard_max
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn linger_timeout(&self) -> Duration {
     self.linger_timeout
   }
@@ -1035,7 +1021,6 @@ impl Options {
     self.splice_chunk_max
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn cors(&self) -> &CorsPolicy {
     &self.cors
   }
@@ -1049,17 +1034,14 @@ impl Options {
     }
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn csrf_headers(&self) -> &[HeaderName] {
     &self.csrf_headers
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn absent_accept(&self) -> ResponseMedia {
     self.absent_accept
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn csrf_on_get(&self) -> bool {
     self.csrf_on_get
   }

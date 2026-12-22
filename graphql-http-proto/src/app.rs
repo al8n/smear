@@ -174,4 +174,4 @@ pub enum Denial {
 }
 
 #[cfg(all(test, feature = "std"))]
-mod tests;
+pub(crate) mod tests;

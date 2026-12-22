@@ -46,6 +46,7 @@ mod connection;
 mod cors;
 mod event;
 mod fulmar;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod http;
 mod ids;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
@@ -61,6 +62,7 @@ pub use crate::connection::{Splice, Transmit, TransportState};
   doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
 )]
 pub use crate::{
+  connection::Connection,
   cors::{AllowedOrigins, CorsError, CorsPolicy, HeaderName, HeaderNameError, Origin, OriginError},
   fulmar::RequestHead,
   options::{Options, ResponseMedia, RoutePath, RoutePathError},
