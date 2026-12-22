@@ -48,6 +48,11 @@ smear-parser = { workspace = true, features = ["std", "graphql"] }
 smol = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 
+# A server and its load for a run of half an hour, which `soak/run.sh` watches.
+[[example]]
+name = "soak"
+required-features = ["tokio"]
+
 [[test]]
 name = "descriptors"
 required-features = ["tokio"]
