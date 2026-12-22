@@ -438,7 +438,7 @@ fn one_file(origin: &'static str, tier: Tier, text: &'static str) -> Program {
 /// together they write generic definitions with defaults and their instantiations, a generic
 /// directive applied with written and filled type arguments and with defaulted arguments, object
 /// literals and their copies, enum values, collections and lone values in values, `@extern`, the
-/// implementation of interfaces, definitions only compile-time metadata reaches, and packages at
+/// implementation of interfaces, unions, definitions only compile-time metadata reaches, and packages at
 /// `core` and `alloc`, where the tier invariant says something that a corpus file, every one at
 /// `std`, does not.
 fn programs() -> Vec<Program> {
@@ -586,6 +586,25 @@ fn programs() -> Vec<Program> {
        type Color = Shade\n\
        type User implements NodeAlias { id: Id }\n\
        type Query {\n  ids: Ids\n  dict: Dict<string>\n  user(c: Color = Color::RED): User\n}\n",
+    ),
+    // `analysis_unions.rs`: unions of members of every kind, and a type that implements through them.
+    one_file(
+      "unions_of_members_of_any_type",
+      Tier::Std,
+      "interface Node { id: id! }\n\
+       type User implements Node { id: id!  name: string! }\n\
+       type Note { body: string! }\n\
+       input InA { x: i32! }\n\
+       input InB { y: string! }\n\
+       union Inner = i32 | string\n\
+       union Outer = Inner | bool\n\
+       union Entity = Node | Note\n\
+       union InU = InA | InB\n\
+       union Either<A, B> = A | B\n\
+       union Json = string | f64 | bool | [Json] | HashMap<string, Json>\n\
+       interface HasEntity { e: Entity  es: [Entity] }\n\
+       type Query implements HasEntity {\n  e: User\n  es: [User]\n  o: Outer!\n  \
+         eb: Either<i32, string>!\n  j: Json\n}\n",
     ),
     one_file(
       "metadata_type_alias_in_core_package",

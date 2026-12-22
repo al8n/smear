@@ -83,9 +83,9 @@ pub(crate) struct UnionFacts {
 struct Row {
   /// The union.
   def: DefId,
-  /// Its own members, a run of [`UnionFacts::members`].
+  /// Its own members, a run of `UnionFacts::members`.
   members: PoolRange,
-  /// Its type parameters, a run of [`UnionFacts::slots`].
+  /// Its type parameters, a run of `UnionFacts::slots`.
   slots: PoolRange,
   /// The least union of the group through which it contains itself.
   cycle: Option<DefId>,

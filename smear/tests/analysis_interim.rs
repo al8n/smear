@@ -1,9 +1,9 @@
-//! A typed form, a `const { … }` block, a field's default, a definition's, and a union member
-//! that is a list or written with `!`, before the analyzer gives each its meaning: lowering
-//! reports each as an item of a kind it does not know, once for a file and at the form. A value
-//! form it lowers as one refused node, of which coercion says nothing, and a default or such a
-//! member it lowers not at all. A typed form and a block are each one node whatever they hold. A
-//! custom scalar keeps a list with one inside it whole, and the list's refused node is never read.
+//! A typed form, a `const { … }` block, a field's default and a definition's, before the analyzer
+//! gives each its meaning: lowering reports each as an item of a kind it does not know, once for a
+//! file and at the form. A value form it lowers as one refused node, of which coercion says
+//! nothing, and a default it lowers not at all. A typed form and a block are each one node whatever
+//! they hold. A custom scalar keeps a list with one inside it whole, and the list's refused node is
+//! never read.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
@@ -283,32 +283,6 @@ fn a_definitions_default_is_an_unknown_item_and_nothing_more() {
   }
 }
 
-/// A union member that is a list, or that is written with `!`, is one `unknown-item` at the member,
-/// and the first of several is the file's one report. A path member beside it is lowered as one is
-/// today.
-#[test]
-fn a_list_or_non_null_union_member_is_an_unknown_item() {
-  const TYPES: &str = "type A { a: Int }\ntype B { b: Int }\n";
-  for (members, at) in [
-    ("union U = [A] | B\n", (10, 13)),
-    ("union U = A! | B\n", (10, 12)),
-    ("union U = [A] | B!\n", (10, 13)),
-  ] {
-    let text = format!("{members}{TYPES}");
-    let analysis = analyze_text(&text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(
-        UNKNOWN_ITEM,
-        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
-      )],
-      "{text:?}"
-    );
-    assert!(!analysis.is_ok(), "{text:?}: a reported member is an error");
-  }
-}
-
 /// A constant is one `unknown-item`, at the item, from the collect walk, which declares nothing of
 /// it. The walk finds every other form with no meaning yet too, so a file holding one and then a
 /// constant has its one report at the form, the first: a field's default, or a typed form.
@@ -344,7 +318,6 @@ fn a_form_lowering_never_reaches_is_still_reported() {
   for (text, at) in [
     ("extend type Missing { f: Int = 1 }\n", (29, 32)),
     ("extend interface Missing { f: Int = 1 }\n", (34, 37)),
-    ("extend union Missing = [A]\n", (23, 26)),
     ("extend input Missing { a: u8 = u8(1) }\n", (31, 36)),
     (
       "extend type Missing { f(a: u8 = const { 1 }): Int }\n",
@@ -371,8 +344,8 @@ fn a_form_lowering_never_reaches_is_still_reported() {
   }
 }
 
-/// The two parser layers lower a typed form, a block, a default, a list or non-null union member,
-/// and a constant alike: the same codes at the same places.
+/// The two parser layers lower a typed form, a block, a default and a constant alike: the same
+/// codes at the same places.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn both_layers_agree() {
@@ -397,9 +370,6 @@ fn both_layers_agree() {
     "enum E { A B } = A\n",
     "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
     "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
-    "union U = [A] | B\ntype A { a: Int }\ntype B { b: Int }\n",
-    "union U = A! | B\ntype A { a: Int }\ntype B { b: Int }\n",
-    "union U = [A] | B!\ntype A { a: Int }\ntype B { b: Int }\n",
     "const KB: u32 = 1024\n",
     "\"doc\" const X: i32 = 1\n",
     "mod m { const X: i32 = 1 }\n",
@@ -407,7 +377,6 @@ fn both_layers_agree() {
     "input I { n: u8 = u8(1) }\nconst X: i32 = 1\n",
     "extend type Missing { f: Int = 1 }\n",
     "extend interface Missing { f: Int = 1 }\n",
-    "extend union Missing = [A]\n",
     "extend input Missing { a: u8 = u8(1) }\n",
     "extend type Missing { f(a: u8 = const { 1 }): Int }\n",
     "type Q { a: Int }\nschema { query: Q }\nschema @d(x: u8(1)) { query: Q }\n",

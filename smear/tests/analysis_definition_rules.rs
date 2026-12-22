@@ -64,8 +64,11 @@ const SELF_IMPLEMENTING: &str = "smear::schema::self-implementing-interface";
 /// implementation phase's.
 const TRANSITIVE: &str = "smear::schema::missing-transitive-interface";
 
-/// GraphQL's code for a union member that is no object type.
-const UNION_MEMBER: &str = "smear::schema::union-member-not-object";
+/// The codes of a union's non-null member, of a union that contains itself, and of one of input and
+/// output types.
+const UNION_MEMBER_NON_NULL: &str = "smear::graphqlx::union-member-non-null";
+const UNION_CYCLE: &str = "smear::graphqlx::union-cycle";
+const MIXED_UNION: &str = "smear::graphqlx::mixed-union";
 
 /// The code of a union member that names nothing, a phase's.
 const UNDEFINED_MEMBER: &str = "smear::schema::undefined-union-member";
@@ -2068,46 +2071,12 @@ const UNIONS: &str = "type Query {\n  ok: Int\n}\ntype Obj {\n  o: Int\n}\ntype 
                       union Good = Obj | Page<Obj>\nunion Either<A, B> = A | B\n";
 
 #[test]
-fn a_unions_members_are_object_types() {
+fn a_unions_members_are_types_of_any_kind() {
   let analysis = analyze_one(UNIONS);
-  let schema = schema_file(&analysis);
-  let member = |before: &str, name: &str| -> (&'static str, Location, Option<Location>) {
-    (UNION_MEMBER, named(schema, UNIONS, before, name, 0), None)
-  };
-  assert_eq!(
-    found(&analysis),
-    [
-      member("U1 = ", "Face"),
-      member("U2 = ", "Sca"),
-      member("U3 = ", "Enu"),
-      member("U4 = ", "Inp"),
-      member("U5 = ", "Inner"),
-      (UNION_MEMBER, at(schema, UNIONS, "Box<Int>", 0), None),
-    ],
+  assert!(
+    analysis.diagnostics().is_empty(),
     "{:#?}",
     analysis.diagnostics()
-  );
-  assert_eq!(
-    messages(&analysis),
-    [
-      "the union `U1` holds `Face`, which is an interface and no object type",
-      "the union `U2` holds `Sca`, which is a scalar and no object type",
-      "the union `U3` holds `Enu`, which is an enum and no object type",
-      "the union `U4` holds `Inp`, which is an input object and no object type",
-      "the union `U5` holds `Inner`, which is a union and no object type",
-      "the union `U6` holds `Box`, which is a scalar and no object type",
-    ]
-  );
-  let first = analysis.diagnostics().iter().next().expect("a diagnostic");
-  assert_eq!(
-    (first.primary_label(), first.help()),
-    (
-      Some("union member is not an object type"),
-      Some(
-        "a union's members must be object types: a union of interfaces or of unions has no \
-         concrete member set."
-      )
-    )
   );
 }
 
@@ -3664,9 +3633,23 @@ fn a_rule_of_this_part_says_nothing_where_a_phase_spoke() {
   );
   silent_beside(
     UNDEFINED_MEMBER,
-    UNION_MEMBER,
-    "type Query {\n  ok: Int\n}\ninterface Face {\n  f: Int\n}\nunion U = Face | Missing\n",
-    "type Query {\n  ok: Int\n}\ninterface Face {\n  f: Int\n}\nunion U = Face\nunion V = Missing\n",
+    UNION_MEMBER_NON_NULL,
+    "type Query {\n  ok: Int\n}\nunion U = Int! | Missing\n",
+    "type Query {\n  ok: Int\n}\nunion U = Int!\nunion V = Missing\n",
+  );
+  silent_beside(
+    UNDEFINED_MEMBER,
+    UNION_CYCLE,
+    "type Query {\n  ok: Int\n}\nunion U = U | Missing\n",
+    "type Query {\n  ok: Int\n}\nunion U = U\nunion V = Missing\n",
+  );
+  silent_beside(
+    UNDEFINED_MEMBER,
+    MIXED_UNION,
+    "type Query {\n  ok: Int\n}\ntype Obj {\n  o: Int\n}\ninput In {\n  i: Int\n}\n\
+     union U = Obj | In | Missing\n",
+    "type Query {\n  ok: Int\n}\ntype Obj {\n  o: Int\n}\ninput In {\n  i: Int\n}\n\
+     union U = Obj | In\nunion V = Missing\n",
   );
   silent_beside_a_phase(
     DEPRECATED_ARGUMENT,
@@ -3754,7 +3737,12 @@ fn long_names_in_these_rules_are_quoted_as_excerpts() {
       "type Query {{\n  ok: Int\n}}\ninterface {owner} implements {owner} {{\n  id: ID\n}}\n"
     ),
     format!(
-      "type Query {{\n  ok: Int\n}}\ninterface {plain} {{\n  f: Int\n}}\nunion {owner} = {plain}\n"
+      "type Query {{\n  ok: Int\n}}\ninterface {plain} {{\n  f: Int\n}}\nunion {owner} = {plain}!\n"
+    ),
+    format!("type Query {{\n  ok: Int\n}}\nunion {owner} = {owner}\n"),
+    format!(
+      "type Query {{\n  ok: Int\n}}\ntype {owner} {{\n  a: Int\n}}\n\
+       input {plain} {{\n  b: Int\n}}\nunion U = {owner} | {plain}\n"
     ),
     format!(
       "type Query {{\n  ok: Int\n}}\ntype {owner} {{\n  f({plain}: Int! @deprecated): Int\n}}\n"
