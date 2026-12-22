@@ -622,6 +622,10 @@ impl<A: App> Connection<A> {
   /// writes behind. It can still read the files that had come whole. It has `drain_timeout` for
   /// that, or what is left of a time it had been given or of a shutdown's grace.
   ///
+  /// It has begun once [`poll_resolve`](Self::poll_resolve) has opened it. One that is read together
+  /// with its client's Close, or whose client goes before that call, never starts, and leaves no
+  /// write behind.
+  ///
   /// No event says that a mutation outlives its client. A driver sees it here: the
   /// [`transport`](Self::transport) is over, and this is still false. The mutation's
   /// [`Action::OpEnded`] then says how it ended, in the words of one whose client is there.

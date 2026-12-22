@@ -23,8 +23,10 @@ credential expires and when the server shuts down, the socket closes. A mutation
 finished first, for a bounded time, and nothing else is.
 
 A mutation that has begun also runs on when its client goes, over HTTP and over a WebSocket alike,
-for a bounded time. The transport does not wait for it. Files that had come whole can still be read
-then. Everything else ends with its client.
+for a bounded time. It has begun once `Connection::poll_resolve` has opened it. One that is read
+together with its client's Close, or whose client goes before that call, never starts. The transport
+does not wait for one that runs on. Files that had come whole can still be read then. Everything else
+ends with its client.
 
 A status says why an exchange ended. It never says how far a mutation got: a 400 behind a body that
 broke, a 403 once the time of a revocation is over and a 500 once the time of a client is over can
