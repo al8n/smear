@@ -181,6 +181,15 @@ impl ModelBuilder {
       .map(|row: &MemberRow| row.name)
   }
 
+  /// The definition `member` belongs to.
+  pub(crate) fn member_owner(&self, member: MemberId) -> Option<DefId> {
+    self
+      .model
+      .members
+      .get(member.get() as usize)
+      .map(|row: &MemberRow| row.owner)
+  }
+
   /// Where `member`'s name is written.
   pub(crate) fn member_location(&self, member: MemberId) -> Option<Location> {
     self

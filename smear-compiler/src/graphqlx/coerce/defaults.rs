@@ -1,0 +1,1089 @@
+//! Which types have a default, and what an object literal that leaves fields out needs of them.
+//!
+//! An output field's default leans on types' defaults: an object literal in it may leave out a field
+//! whose default is its own, or else its type's. This module says which types have one, in one
+//! place: `has_default` answers for a type, for a definition's closed fields and for a written
+//! default, and `needs` says what each of them needs. It is a least fixed point: a need is met when
+//! everything it needs is, and one that leads back to itself is not. Every need is a conjunction, so
+//! one that is not met settles each that waits for it.
+//!
+//! What a written default needs is read from what is written and not from whether it fits: a value
+//! that does not fit is reported once, where it is written, and nothing that leans on it is refused
+//! again. It is one fold over [`Class`], with no arm for the rest, so a form added to the language
+//! says here what it needs.
+//!
+//! A question is asked once every type an occurrence writes is known, and so no answer turns on the
+//! order of a program: a written literal that leaves something out is queued by the walk and judged
+//! when it ends, a value read at an instantiation is counted later still, and each type's own answer
+//! is written last of all, after the check of what implements an interface has built its types.
+//!
+//! A definition that grows derives instantiations without end. One that no occurrence writes is not
+//! read: it has no default, and neither has a field of it whose type is read under its arguments.
+//!
+//! What a definition writes closed is answered once for the definition, whatever its instantiations,
+//! and costs no step, and so does a written default against the type it is written with. A step is
+//! paid for each field read under type arguments, and for each node of a default read against
+//! another type than its own and each field it leaves out. A limit that stops an answer keeps none.
+
+use std::{
+  borrow::Cow,
+  collections::{BTreeMap, BTreeSet},
+  format,
+  string::String,
+  vec,
+  vec::Vec,
+};
+
+use tokora::diagnostic::Location;
+
+use crate::graphqlx::{
+  code::DiagnosticKind,
+  diagnostic::{Diagnostic, Excerpt, Message},
+  id::{DefId, MemberId, PoolRange, Sym, TyId, TypeExprId, dense},
+  model::{Collection, DefKind, ModelBuilder, Occurrence, Shape},
+  raw::{RawNode, RawTree},
+  types::{Stop, closure::DERIVES},
+};
+
+use super::{
+  Coercion, CountKey, Fields, Frame, FrameKey, ListLevels, MapTypes, SetField,
+  classify::{At, Class, Forbid, ObjectClass},
+};
+
+/// How many needs a search for the help of one report reads.
+const MAX_NEEDS: u32 = 1024;
+
+/// How many links a chain in the help of a report names.
+const MAX_LINKS: usize = 16;
+
+/// What a default leans on.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Need {
+  /// The default of this closed type, an instantiation of a generic definition.
+  Ty(TyId),
+  /// The defaults of the fields of this definition whose types are written closed: one answer for
+  /// every instantiation of it, and the whole answer for a definition of no type parameter.
+  Closed(DefId),
+  /// What the written default of this reading leaves to types' defaults.
+  Written(CountKey),
+}
+
+/// What is known of a need. One a limit stopped is not kept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+  /// It is being answered: a need of it that leads back here is not met.
+  Open,
+  /// Everything it needs has a default.
+  Met,
+  /// Something it needs has none.
+  Unmet,
+}
+
+/// A thing a need needs, with the field it is needed for, when it is for one.
+#[derive(Clone, Copy)]
+struct Needed {
+  /// What is needed.
+  need: Need,
+  /// The field.
+  field: Option<MemberId>,
+}
+
+/// What reading the needs of one says at once.
+#[derive(Clone, Copy)]
+enum Known {
+  /// Nothing: it is met when each need given is.
+  Nothing,
+  /// It is not met: something it needs has no default, and is the last need given when it is a
+  /// type. So it says too where the sink takes no more, which only a search's does.
+  Unmet,
+}
+
+/// What a type says of its default at once.
+#[derive(Clone, Copy)]
+enum Given {
+  /// It has one.
+  Met,
+  /// It has none.
+  Unmet,
+  /// Its fields say.
+  Ask(Need),
+}
+
+/// What a field left out needs.
+#[derive(Clone, Copy)]
+enum FieldNeed {
+  /// Nothing: it has a default.
+  Nothing,
+  /// It has none: the type that has none, when the field has one.
+  Unmet(Option<Need>),
+  /// This.
+  Need(Need),
+}
+
+/// The first field an object literal leaves out that has no default.
+#[derive(Clone, Copy)]
+pub(super) struct Missing {
+  /// The field.
+  field: MemberId,
+  /// What it needs, that is not met; `None` for a field with no type.
+  need: Option<Need>,
+}
+
+/// A [`Missing`] that a count met.
+#[derive(Clone, Copy)]
+struct CountedMissing {
+  /// The object literal.
+  node: u32,
+  /// Its definition.
+  def: DefId,
+  /// What it leaves out.
+  missing: Missing,
+}
+
+/// A written object literal that leaves something out, to be judged when the walk ends.
+#[derive(Clone, Copy)]
+pub(super) struct Leaning {
+  /// The literal.
+  pub(super) node: u32,
+  /// The definition it is made against.
+  pub(super) def: DefId,
+  /// Its type.
+  pub(super) ty: TyId,
+  /// The fields it sets.
+  pub(super) fields: Fields,
+}
+
+/// The fields a literal leaves out, being passed.
+#[derive(Clone, Copy)]
+struct Omitted {
+  /// The definition.
+  def: DefId,
+  /// The next of its members, and the end of them.
+  members: PoolRange,
+  /// What the literal sets from there on, a run of [`Coercion::set_fields`].
+  set: PoolRange,
+}
+
+/// A node of a written default, and the type it is read against.
+#[derive(Clone, Copy)]
+struct Against {
+  /// The node.
+  node: u32,
+  /// The type.
+  ty: Option<TyId>,
+}
+
+/// A need being answered.
+#[derive(Clone, Copy)]
+struct Answering {
+  /// The need.
+  need: Need,
+  /// Where its own needs start among those pending.
+  base: usize,
+}
+
+/// Where [`Coercion::needs`] gives what it finds.
+#[derive(Default)]
+struct Sink {
+  /// What was given.
+  needs: Vec<Needed>,
+  /// How many more it takes; `None` for as many as there are.
+  left: Option<u32>,
+}
+
+impl Sink {
+  /// Takes `needed`, or answers that it takes no more.
+  fn give(&mut self, needed: Needed) -> bool {
+    if let Some(left) = &mut self.left {
+      let Some(rest) = left.checked_sub(1) else {
+        return false;
+      };
+      *left = rest;
+    }
+    self.needs.push(needed);
+    true
+  }
+}
+
+/// A use whose type arguments give a default its type.
+#[derive(Clone, Copy)]
+struct UsedAt {
+  /// Where what derives the instantiation is written, when the use derives it.
+  derives: Option<Location>,
+}
+
+/// A need a search read, and how it came to it.
+#[derive(Clone, Copy)]
+struct Reached {
+  /// The need.
+  need: Need,
+  /// The field it is needed for.
+  field: Option<MemberId>,
+  /// Where what needs it is among those reached.
+  from: Option<usize>,
+}
+
+/// What a search found.
+struct Found {
+  /// The need it looked for.
+  need: Need,
+  /// The fields on the way to it, the one left out first.
+  links: Vec<MemberId>,
+}
+
+/// What coercion keeps of defaults.
+#[derive(Default)]
+pub(super) struct Defaults {
+  /// Each need asked for so far.
+  answers: BTreeMap<Need, Answer>,
+  /// The needs being answered, each needed by the one before it.
+  answering: Vec<Answering>,
+  /// What they need that is still to be asked.
+  pending: Sink,
+  /// The fields of generic definitions whose types name a type parameter, one run for each
+  /// definition read.
+  open_fields: Vec<MemberId>,
+  /// Each such run, by its definition.
+  open: BTreeMap<DefId, PoolRange>,
+  /// The output field each default that leans on types' defaults is written for, by its tree.
+  owners: BTreeMap<u32, MemberId>,
+  /// The written literals that leave something out, in the walk's order.
+  leaning: Vec<Leaning>,
+  /// The first literal of each count that leaves out a field with no default.
+  missing: BTreeMap<CountKey, CountedMissing>,
+}
+
+impl Coercion<'_, '_, '_> {
+  // ---- Which types have a default ---------------------------------------------------------------
+
+  /// Whether `need` is met, on an explicit stack: kept once it is known. A limit that stops it
+  /// keeps nothing of what was open, so that no type has no default because a budget ended.
+  fn has_default(&mut self, need: Need) -> Result<bool, Stop> {
+    match self.defaults.answers.get(&need) {
+      Some(Answer::Met) => return Ok(true),
+      Some(Answer::Unmet | Answer::Open) => return Ok(false),
+      None => {}
+    }
+    let mut answering = core::mem::take(&mut self.defaults.answering);
+    let mut pending = core::mem::take(&mut self.defaults.pending);
+    answering.clear();
+    pending.needs.clear();
+    let answered = self.answer(need, &mut answering, &mut pending);
+    // What is left open is settled by what ended it: not met, or not known.
+    for &Answering { need, .. } in &answering {
+      if answered.is_ok() {
+        self.defaults.answers.insert(need, Answer::Unmet);
+      } else {
+        self.defaults.answers.remove(&need);
+      }
+    }
+    self.defaults.answering = answering;
+    self.defaults.pending = pending;
+    answered
+  }
+
+  /// Answers `need` and each need it waits for, leaving in `answering` those still open when one is
+  /// not met, or a limit stops it: every need is a conjunction, so what is not met settles each that
+  /// waits for it.
+  fn answer(
+    &mut self,
+    need: Need,
+    answering: &mut Vec<Answering>,
+    pending: &mut Sink,
+  ) -> Result<bool, Stop> {
+    let mut next = Some(need);
+    loop {
+      self.types.tick();
+      if let Some(need) = next.take() {
+        self.defaults.answers.insert(need, Answer::Open);
+        answering.push(Answering {
+          need,
+          base: pending.needs.len(),
+        });
+        if let Known::Unmet = self.needs(need, pending)? {
+          return Ok(false);
+        }
+      }
+      let Some(&Answering { need, base }) = answering.last() else {
+        return Ok(true);
+      };
+      if pending.needs.len() <= base {
+        self.defaults.answers.insert(need, Answer::Met);
+        answering.pop();
+        continue;
+      }
+      let Some(Needed { need, .. }) = pending.needs.pop() else {
+        continue;
+      };
+      match self.defaults.answers.get(&need) {
+        Some(Answer::Met) => {}
+        Some(Answer::Open | Answer::Unmet) => return Ok(false),
+        None => next = Some(need),
+      }
+    }
+  }
+
+  /// Gives `sink` each thing `need` needs, with the field it is needed for, and says what is known
+  /// at once.
+  fn needs(&mut self, need: Need, sink: &mut Sink) -> Result<Known, Stop> {
+    match need {
+      Need::Ty(ty) => {
+        let Some(Shape::Named(def)) = self.builder.ty_shape(ty) else {
+          return Ok(Known::Unmet);
+        };
+        let closed = Needed {
+          need: Need::Closed(def),
+          field: None,
+        };
+        if !sink.give(closed) {
+          return Ok(Known::Unmet);
+        }
+        let PoolRange { start, end } = self.open_fields(def);
+        for at in start..end {
+          self.types.tick();
+          let Some(&field) = self.defaults.open_fields.get(at as usize) else {
+            break;
+          };
+          if !self.charge(1) {
+            return Err(Stop::Steps);
+          }
+          if let Known::Unmet = self.give_field(def, Some(ty), field, sink)? {
+            return Ok(Known::Unmet);
+          }
+        }
+        Ok(Known::Nothing)
+      }
+      Need::Closed(def) => {
+        for field in self.builder.def_members(def) {
+          self.types.tick();
+          // One that names a type parameter is each instantiation's to ask.
+          if self.names_param(field) {
+            continue;
+          }
+          if let Known::Unmet = self.give_field(def, None, field, sink)? {
+            return Ok(Known::Unmet);
+          }
+        }
+        Ok(Known::Nothing)
+      }
+      Need::Written(key) => self.written_needs(key, sink),
+    }
+  }
+
+  /// Gives `sink` what `field` of `def` needs, its type read under `of`'s arguments.
+  fn give_field(
+    &mut self,
+    def: DefId,
+    of: Option<TyId>,
+    field: MemberId,
+    sink: &mut Sink,
+  ) -> Result<Known, Stop> {
+    let (need, known) = match self.field_need(def, of, field)? {
+      FieldNeed::Nothing => return Ok(Known::Nothing),
+      FieldNeed::Unmet(need) => (need, Known::Unmet),
+      FieldNeed::Need(need) => (Some(need), Known::Nothing),
+    };
+    if let Some(need) = need
+      && !sink.give(Needed {
+        need,
+        field: Some(field),
+      })
+    {
+      return Ok(Known::Unmet);
+    }
+    Ok(known)
+  }
+
+  /// What `field` of `def` needs where nothing sets it, its type read under the arguments of `of`,
+  /// an instantiation of `def`, when it names a type parameter: its own default, or else its type's.
+  /// An input field's own default needs nothing, since GraphQL's rule fills it.
+  fn field_need(
+    &mut self,
+    def: DefId,
+    of: Option<TyId>,
+    field: MemberId,
+  ) -> Result<FieldNeed, Stop> {
+    let default = self.raw.defaults.get(&field).copied();
+    if default.is_some() && self.builder.def_kind(def) == Some(DefKind::InputObject) {
+      return Ok(FieldNeed::Nothing);
+    }
+    let Some(mut ty) = self.member_type(field) else {
+      return Ok(FieldNeed::Unmet(None));
+    };
+    if !self.builder.ty_closed(ty) {
+      let Some(of) = of else {
+        return Ok(FieldNeed::Unmet(None));
+      };
+      if self.derived_growing(of, def) {
+        return Ok(FieldNeed::Unmet(Some(Need::Ty(of))));
+      }
+      let Some(under) = self.under(field, Some((of, def)))?.ty else {
+        return Ok(FieldNeed::Unmet(None));
+      };
+      ty = under;
+    }
+    if let Some(tree) = default
+      && !matches!(self.builder.ty_shape(ty), Some(Shape::Unresolved) | None)
+    {
+      return Ok(FieldNeed::Need(Need::Written(CountKey {
+        tree,
+        ty: Some(ty),
+      })));
+    }
+    Ok(match self.given(ty) {
+      Given::Met => FieldNeed::Nothing,
+      Given::Unmet => FieldNeed::Unmet(Some(Need::Ty(ty))),
+      Given::Ask(need) => FieldNeed::Need(need),
+    })
+  }
+
+  /// What `ty` says of its default at once: `null` for a nullable type, an empty one for a
+  /// collection, and what the fields say for an object type and an input object. An enum, a custom
+  /// scalar, an interface and a union declare theirs, which has no meaning yet: they have none.
+  fn given(&self, ty: TyId) -> Given {
+    let builder: &ModelBuilder = &*self.builder;
+    if !builder.ty_closed(ty) {
+      return Given::Unmet;
+    }
+    let def = match builder.ty_shape(ty) {
+      Some(Shape::Named(def)) => def,
+      Some(Shape::List(_)) => return Given::Met,
+      Some(Shape::Param(_) | Shape::Unresolved) | None => return Given::Unmet,
+    };
+    let kind = match builder.def_kind(def) {
+      // No value is of one.
+      Some(DefKind::Directive | DefKind::Constant | DefKind::Alias) | None => return Given::Unmet,
+      Some(kind) => kind,
+    };
+    if !builder.ty_non_null(ty) {
+      return Given::Met;
+    }
+    let met = |met: bool| if met { Given::Met } else { Given::Unmet };
+    match kind {
+      DefKind::Object | DefKind::InputObject => {
+        if self.one_of.binary_search(&def).is_ok() || self.derived_growing(ty, def) {
+          Given::Unmet
+        } else if builder.type_param_count(def) == 0 {
+          Given::Ask(Need::Closed(def))
+        } else {
+          Given::Ask(Need::Ty(ty))
+        }
+      }
+      DefKind::Scalar => {
+        if let Some(collection) = builder.def_collection(def) {
+          let takes = matches!(
+            (collection, builder.ty_args(ty)),
+            (Collection::Set, &[_]) | (Collection::Map, &[_, _])
+          );
+          return met(takes && self.both.binary_search(&def).is_err());
+        }
+        let builtins = self.builtins;
+        met(
+          self.primitive(def).is_some()
+            || Some(def) == builtins.string
+            || Some(def) == builtins.bytes,
+        )
+      }
+      DefKind::Enum
+      | DefKind::Interface
+      | DefKind::Union
+      | DefKind::Directive
+      | DefKind::Constant
+      | DefKind::Alias => Given::Unmet,
+    }
+  }
+
+  /// Whether `ty`, a type of `def`, is an instantiation of a definition that grows that no
+  /// occurrence a supplied package writes has: one that is not read, since what it derives has no
+  /// end.
+  fn derived_growing(&self, ty: TyId, def: DefId) -> bool {
+    let builder: &ModelBuilder = &*self.builder;
+    if !builder.def_grows(def) || builder.type_param_count(def) == 0 {
+      return false;
+    }
+    let nullable = if builder.ty_non_null(ty) {
+      self
+        .nullables
+        .get(&ty)
+        .copied()
+        .or_else(|| builder.find_named(def, builder.ty_args(ty), false))
+        .unwrap_or(ty)
+    } else {
+      ty
+    };
+    !self.written.contains(&nullable)
+  }
+
+  /// Whether the type `field` is written with names a type parameter.
+  fn names_param(&self, field: MemberId) -> bool {
+    self
+      .member_type(field)
+      .is_some_and(|ty: TyId| !self.builder.ty_closed(ty))
+  }
+
+  /// The fields of `def` whose types name a type parameter, a run of [`Defaults::open_fields`]:
+  /// found once.
+  fn open_fields(&mut self, def: DefId) -> PoolRange {
+    if let Some(&run) = self.defaults.open.get(&def) {
+      return run;
+    }
+    let start = dense(self.defaults.open_fields.len());
+    for field in self.builder.def_members(def) {
+      self.types.tick();
+      if self.names_param(field) {
+        self.defaults.open_fields.push(field);
+      }
+    }
+    let run = PoolRange {
+      start,
+      end: dense(self.defaults.open_fields.len()),
+    };
+    self.defaults.open.insert(def, run);
+    run
+  }
+
+  // ---- What a written default leaves to types' defaults -----------------------------------------
+
+  /// Gives `sink` what the default `key` reads needs: each field an object literal of it leaves out,
+  /// at any depth. What a leaf, a constant or a node that does not fit is needs nothing.
+  fn written_needs(&mut self, key: CountKey, sink: &mut Sink) -> Result<Known, Stop> {
+    let Some(tree) = self.raw.trees.get(key.tree as usize).copied() else {
+      return Ok(Known::Nothing);
+    };
+    // Against the type it is written with, its own bytes paid.
+    let paid = self.written_type(key.tree) != key.ty;
+    let mut stack: Vec<Against> = vec![Against {
+      node: tree.root,
+      ty: key.ty,
+    }];
+    while let Some(Against { node, ty }) = stack.pop() {
+      self.types.tick();
+      if paid && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      match self.classify(At {
+        node,
+        tree,
+        ty,
+        forbid: Forbid::Nothing,
+      }) {
+        Class::Object(ObjectClass { def, first }) => {
+          let fields = if paid {
+            self.fields_of(node, def, first)
+          } else {
+            self.fields_unpaid(node, def, first)
+          }
+          .ok_or(Stop::Steps)?;
+          // A OneOf input object's field left out is absent.
+          if self.one_of.binary_search(&def).is_err() {
+            let mut omitted = self.omitted(def, fields);
+            while let Some(field) = self.next_omitted(&mut omitted, paid)? {
+              if let Known::Unmet = self.give_field(def, ty, field, sink)? {
+                return Ok(Known::Unmet);
+              }
+            }
+          }
+          let env = ty.map(|ty: TyId| (ty, def));
+          for at in fields.start..fields.start.saturating_add(fields.len) {
+            self.types.tick();
+            let Some(set) = self.set_fields.get(at as usize).copied() else {
+              break;
+            };
+            stack.push(Against {
+              node: set.node,
+              ty: self.under(set.field, env)?.ty,
+            });
+          }
+        }
+        Class::List(element) | Class::Set(element) => {
+          let types = MapTypes {
+            key: element,
+            value: element,
+          };
+          self.push_items(node, types, &mut stack);
+        }
+        Class::Map(types) => self.push_items(node, types, &mut stack),
+        Class::Lone(element) => {
+          let ListLevels { element: under, .. } = self.list_levels(element);
+          if !self.is_list(under) {
+            stack.push(Against {
+              node,
+              ty: Some(under),
+            });
+          }
+        }
+        Class::Leaf(_)
+        | Class::Expr(_)
+        | Class::Constant(_)
+        | Class::Null
+        | Class::NotNull
+        | Class::NoValue
+        | Class::Ambiguous(_)
+        | Class::Refused
+        | Class::Unfit(_) => {}
+      }
+    }
+    Ok(Known::Nothing)
+  }
+
+  /// Pushes each node the list, the set or the map `node` holds, those at even places against
+  /// `types.key` and those at odd places against `types.value`: for a list or a set, both are the
+  /// element's.
+  fn push_items(&mut self, node: u32, types: MapTypes, stack: &mut Vec<Against>) {
+    let after = self
+      .raw
+      .nodes
+      .get(node as usize)
+      .map_or(node, |raw: &RawNode| raw.after);
+    let mut child = node.saturating_add(1);
+    let mut odd = false;
+    while child < after {
+      self.types.tick();
+      stack.push(Against {
+        node: child,
+        ty: Some(if odd { types.value } else { types.key }),
+      });
+      odd = !odd;
+      let next = self
+        .raw
+        .nodes
+        .get(child as usize)
+        .map_or(after, |held: &RawNode| held.after);
+      if next <= child {
+        break;
+      }
+      child = next;
+    }
+  }
+
+  /// The type the output field whose default's tree is `tree` is written with.
+  fn written_type(&self, tree: u32) -> Option<TyId> {
+    let &field = self.defaults.owners.get(&tree)?;
+    self.member_type(field)
+  }
+
+  /// The fields of `def` that a literal that sets `fields` leaves out, to be passed.
+  fn omitted(&self, def: DefId, fields: Fields) -> Omitted {
+    let members = self.builder.def_members(def);
+    Omitted {
+      def,
+      members: PoolRange {
+        start: members.start(),
+        end: members.end(),
+      },
+      set: PoolRange {
+        start: fields.start,
+        end: fields.start.saturating_add(fields.len),
+      },
+    }
+  }
+
+  /// The next field that `omitted`'s literal leaves out, in member order, a step when `paid`: one it
+  /// sets no value for, and the first of its name, since no literal can set a later one.
+  fn next_omitted(&mut self, omitted: &mut Omitted, paid: bool) -> Result<Option<MemberId>, Stop> {
+    while omitted.members.start < omitted.members.end {
+      self.types.tick();
+      let field = MemberId::new(omitted.members.start);
+      omitted.members.start = omitted.members.start.saturating_add(1);
+      // What the literal sets is in member order too.
+      let mut set = self.next_set(omitted.set);
+      while set.is_some_and(|set: MemberId| set < field) {
+        self.types.tick();
+        omitted.set.start = omitted.set.start.saturating_add(1);
+        set = self.next_set(omitted.set);
+      }
+      let first = self
+        .builder
+        .member_name(field)
+        .and_then(|name: Sym| self.members.get(&(omitted.def, name)));
+      if set == Some(field) || first != Some(&field) {
+        continue;
+      }
+      if paid && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      return Ok(Some(field));
+    }
+    Ok(None)
+  }
+
+  /// The first field `run`, a run of [`Coercion::set_fields`], sets.
+  fn next_set(&self, run: PoolRange) -> Option<MemberId> {
+    if run.start >= run.end {
+      return None;
+    }
+    self
+      .set_fields
+      .get(run.start as usize)
+      .map(|set: &SetField| set.field)
+  }
+
+  /// The first field, in member order, that a literal of `def` made against `ty`, setting `fields`,
+  /// leaves out and that has no default. Each field left out is a step where the default counted on
+  /// top is read against another type than its own.
+  pub(super) fn first_missing(
+    &mut self,
+    def: DefId,
+    ty: TyId,
+    fields: Fields,
+  ) -> Result<Option<Missing>, Stop> {
+    let paid = self.pays();
+    let mut omitted = self.omitted(def, fields);
+    while let Some(field) = self.next_omitted(&mut omitted, paid)? {
+      let need = match self.field_need(def, Some(ty), field)? {
+        FieldNeed::Nothing => continue,
+        FieldNeed::Unmet(need) => need,
+        FieldNeed::Need(need) => {
+          if self.has_default(need)? {
+            continue;
+          }
+          Some(need)
+        }
+      };
+      return Ok(Some(Missing { field, need }));
+    }
+    Ok(None)
+  }
+
+  /// Keeps beside the default counted on top that `missing` is left out by its literal `node`, of
+  /// `def`: the first literal of the default is kept.
+  pub(super) fn count_missing(&mut self, node: u32, def: DefId, missing: Missing) {
+    let Some(FrameKey::Default(key)) = self.frames.last().map(|frame: &Frame| frame.key) else {
+      return;
+    };
+    let counted = CountedMissing { node, def, missing };
+    let kept = self.defaults.missing.entry(key).or_insert(counted);
+    if node < kept.node {
+      *kept = counted;
+    }
+  }
+
+  // ---- When the walk has ended ------------------------------------------------------------------
+
+  /// Lists the output field of each default that leans on types' defaults, by its tree.
+  pub(super) fn list_owners(&mut self) {
+    if !self.raw.leans {
+      return;
+    }
+    for (&member, &tree) in &self.raw.defaults {
+      if self
+        .raw
+        .trees
+        .get(tree as usize)
+        .is_some_and(|tree: &RawTree| tree.leans)
+      {
+        self.defaults.owners.insert(tree, member);
+      }
+    }
+  }
+
+  /// Queues `leaning`, a written literal, when it leaves out a field of its definition.
+  pub(super) fn lean(&mut self, leaning: Leaning) {
+    let Fields { start, len, .. } = leaning.fields;
+    let run: &[SetField] = self
+      .set_fields
+      .get(start as usize..start.saturating_add(len) as usize)
+      .unwrap_or(&[]);
+    // One set twice is one, and what is set is in member order.
+    let set = run
+      .chunk_by(|a: &SetField, b: &SetField| a.field == b.field)
+      .count();
+    if dense(set) < self.builder.def_members(leaning.def).len() {
+      self.defaults.leaning.push(leaning);
+    }
+  }
+
+  /// Judges each written literal queued: one that leaves out a field with no default is
+  /// `missing-default`, once, at the literal, labelled at the first such field.
+  pub(super) fn judge_leaning(&mut self) {
+    for Leaning {
+      node,
+      def,
+      ty,
+      fields,
+    } in core::mem::take(&mut self.defaults.leaning)
+    {
+      // Each tree's nodes follow the tree's before it.
+      let after = self
+        .raw
+        .trees
+        .partition_point(|tree: &RawTree| tree.root <= node);
+      let Some(index) = after.checked_sub(1) else {
+        continue;
+      };
+      let (Some(tree), Some(raw)) = (
+        self.raw.trees.get(index).copied(),
+        self.raw.nodes.get(node as usize).copied(),
+      ) else {
+        continue;
+      };
+      let at = Location::new(tree.source, raw.span);
+      match self.first_missing(def, ty, fields) {
+        Ok(None) => {}
+        Ok(Some(missing)) => {
+          let message = format!(
+            "this literal leaves out {}",
+            self.left_out_text(def, missing)
+          );
+          let tree = dense(index);
+          let key = CountKey {
+            tree,
+            ty: self.written_type(tree),
+          };
+          self.report_missing(at, message, key, missing, None);
+        }
+        Err(stop) => self.object_starved(at, stop),
+      }
+    }
+  }
+
+  /// Writes whether each type of the model has a default, those the service builds as it answers
+  /// among them: the last thing asked. A limit is reported once, at the first occurrence of the type
+  /// it stopped, or at its definition's name; from there on nothing more is asked, and a type not
+  /// answered says it has none.
+  pub(super) fn mark_defaults(&mut self) {
+    let mut stopped = false;
+    let mut index: u32 = 0;
+    while index < self.builder.ty_count() {
+      self.types.tick();
+      let ty = TyId::new(index);
+      let has = match self.given(ty) {
+        Given::Met => true,
+        Given::Unmet => false,
+        Given::Ask(need) if stopped => self.defaults.answers.get(&need) == Some(&Answer::Met),
+        Given::Ask(need) => self.has_default(need).unwrap_or_else(|stop: Stop| {
+          stopped = true;
+          self.report_unanswered(ty, stop);
+          false
+        }),
+      };
+      self.builder.set_ty_has_default(ty, has);
+      index = index.saturating_add(1);
+    }
+  }
+
+  // ---- What is reported -------------------------------------------------------------------------
+
+  /// Reports that `stop` kept whether `ty` has a default from being known, at the first occurrence
+  /// a supplied package writes of it, or else at its definition's name.
+  fn report_unanswered(&mut self, ty: TyId, stop: Stop) {
+    let builder: &ModelBuilder = &*self.builder;
+    let written = (0..builder.type_expr_count())
+      .filter_map(|index: u32| builder.occurrence(TypeExprId::new(index)))
+      .find(|occurrence: &Occurrence<'_>| {
+        occurrence.ty == Some(ty) && occurrence.location.source() >= self.supplied
+      })
+      .map(|occurrence: Occurrence<'_>| occurrence.location);
+    let at = written
+      .or_else(|| match builder.ty_shape(ty) {
+        Some(Shape::Named(def)) => Some(builder.def_location(def)),
+        _ => None,
+      })
+      .filter(|at: &Location| at.source() >= self.supplied)
+      .unwrap_or_else(|| Location::entire(self.supplied));
+    let message = match stop {
+      Stop::Steps => Message {
+        text: format!(
+          "whether `{}` has a default could not be told within `Limits::max_value_steps`, {}, the \
+           steps the analysis may take to complete values",
+          self.expected_name(Some(ty)),
+          self.values.max()
+        ),
+        help: Cow::Borrowed(
+          "raise the limit with `Limits::with_max_value_steps`, or instantiate fewer types",
+        ),
+      },
+      Stop::Built(_) => self.stopped(stop, "a field of this type takes"),
+    };
+    self.limit(at, stop, message);
+  }
+
+  /// What a report says of `missing`, a field of `def` left out.
+  fn left_out_text(&self, def: DefId, missing: Missing) -> String {
+    let name: &[u8] = match self.builder.member_name(missing.field) {
+      Some(sym) => self.builder.spelling(sym),
+      None => b"",
+    };
+    format!(
+      "`{}` of `{}`, which has no default",
+      Excerpt(name),
+      Excerpt(self.builder.def_name(def))
+    )
+  }
+
+  /// Reports, at `at`, that the default `key` reads does not fit the type a use's type arguments
+  /// give it when that is because a literal of it leaves out a field with no default: `said` begins
+  /// the report, and `derives` is where what derives the instantiation is. Answers whether it was.
+  pub(super) fn report_counted_missing(
+    &mut self,
+    at: Location,
+    said: &str,
+    key: CountKey,
+    derives: Option<Location>,
+  ) -> bool {
+    let Some(&CountedMissing { def, missing, .. }) = self.defaults.missing.get(&key) else {
+      return false;
+    };
+    let Some(RawTree { root, source, .. }) = self.raw.trees.get(key.tree as usize).copied() else {
+      return false;
+    };
+    let Some(root) = self.raw.nodes.get(root as usize).copied() else {
+      return false;
+    };
+    let message = format!(
+      "{said} under which `{}`, a value it holds, leaves out {}",
+      Excerpt(self.raw.text(source, root.span)),
+      self.left_out_text(def, missing)
+    );
+    self.report_missing(at, message, key, missing, Some(UsedAt { derives }));
+    true
+  }
+
+  /// Reports `missing-default` at `at`, saying `message`, labelled at the field `missing` that a
+  /// literal of the default `key` reads leaves out, and, at a use whose type arguments give the
+  /// default its type, at what derives the instantiation, when something does, and at the default.
+  fn report_missing(
+    &mut self,
+    at: Location,
+    message: String,
+    key: CountKey,
+    missing: Missing,
+    used: Option<UsedAt>,
+  ) {
+    let help = self.missing_help(key, missing);
+    let kind = DiagnosticKind::MissingDefault;
+    let mut report = Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(message)
+      .primary_label(kind.title());
+    if let Some(UsedAt { derives }) = used {
+      if let Some(derives) = derives {
+        report = report.label(derives, DERIVES);
+      }
+      report = report.label(self.root_location(key.tree), "this value");
+    }
+    if let Some(declared) = self.builder.member_location(missing.field)
+      && !declared.is_entire()
+    {
+      report = report.label(declared, "this field has no default");
+    }
+    self.reporter.report(report.help(help).build());
+  }
+
+  /// Why `missing`, which the default `key` reads leaves out, has no default, and how to mend it:
+  /// the fields that lead from it back to the default itself; or that it needs an instantiation that
+  /// is not read, a definition that grows deriving it.
+  fn missing_help(&mut self, key: CountKey, missing: Missing) -> String {
+    let this = Need::Written(key);
+    if let Some(&owner) = self.defaults.owners.get(&key.tree)
+      && let Some(Found { links, .. }) = self.search(missing, |_: &Self, need: Need| need == this)
+    {
+      return format!(
+        "this default needs itself: {}; write the field, or give one of them a default that does \
+         not lead back",
+        self.chain(owner, &links)
+      );
+    }
+    let growing = self.search(missing, |coercion: &Self, need: Need| {
+      coercion.growing_def(need).is_some()
+    });
+    if let Some(def) = growing.and_then(|found: Found| self.growing_def(found.need)) {
+      return format!(
+        "the type arguments of the growing definition `{}` nest without end, so an instantiation of \
+         it that no type writes is not read, and has no default: write that type somewhere, or \
+         write the field",
+        Excerpt(self.builder.def_name(def))
+      );
+    }
+    String::from("write the field in this literal, or give the field or its type a default")
+  }
+
+  /// The definition that grows whose instantiation `need` is, when that is one that is not read.
+  fn growing_def(&self, need: Need) -> Option<DefId> {
+    let Need::Ty(ty) = need else {
+      return None;
+    };
+    match self.builder.ty_shape(ty) {
+      Some(Shape::Named(def)) if self.derived_growing(ty, def) => Some(def),
+      _ => None,
+    }
+  }
+
+  /// The nearest need that `wanted` answers for among what `missing` needs, and the fields on the
+  /// way: it reads at most [`MAX_NEEDS`] needs, for one report alone, and charges nothing. What the
+  /// service has not answered is not read further, so that nothing is built for a report.
+  fn search(&mut self, missing: Missing, wanted: impl Fn(&Self, Need) -> bool) -> Option<Found> {
+    let need = missing.need?;
+    let mut reached: Vec<Reached> = vec![Reached {
+      need,
+      field: Some(missing.field),
+      from: None,
+    }];
+    let mut seen: BTreeSet<Need> = BTreeSet::from([need]);
+    let mut sink = Sink {
+      needs: Vec::new(),
+      left: Some(MAX_NEEDS),
+    };
+    let metered = core::mem::replace(&mut self.metered, false);
+    let mut found: Option<usize> = None;
+    let mut at: usize = 0;
+    while let Some(&Reached { need, .. }) = reached.get(at) {
+      if wanted(self, need) {
+        found = Some(at);
+        break;
+      }
+      if self.defaults.answers.get(&need) == Some(&Answer::Unmet) {
+        sink.needs.clear();
+        // Whatever it knows at once, and wherever a limit once stopped it, what it gave stands.
+        let _ = self.needs(need, &mut sink);
+        for &Needed { need, field } in &sink.needs {
+          if seen.insert(need) {
+            reached.push(Reached {
+              need,
+              field,
+              from: Some(at),
+            });
+          }
+        }
+      }
+      at = at.saturating_add(1);
+    }
+    self.metered = metered;
+    let mut links: Vec<MemberId> = Vec::new();
+    let mut from = found;
+    while let Some(link) = from.and_then(|at: usize| reached.get(at)) {
+      links.extend(link.field);
+      from = link.from;
+    }
+    links.reverse();
+    let &Reached { need, .. } = reached.get(found?)?;
+    Some(Found { need, links })
+  }
+
+  /// `owner`, then `links`, as a chain of fields: the first [`MAX_LINKS`] of them, and the last.
+  fn chain(&self, owner: MemberId, links: &[MemberId]) -> String {
+    let mut chain = format!("`{}`", self.field_text(owner));
+    for &link in links.iter().take(MAX_LINKS) {
+      chain.push_str(&format!(" -> `{}`", self.field_text(link)));
+    }
+    if links.len() > MAX_LINKS
+      && let Some(&last) = links.last()
+    {
+      chain.push_str(&format!(" -> … -> `{}`", self.field_text(last)));
+    }
+    chain
+  }
+
+  /// `field` with its definition's name before it.
+  fn field_text(&self, field: MemberId) -> String {
+    let owner: &[u8] = match self.builder.member_owner(field) {
+      Some(def) => self.builder.def_name(def),
+      None => b"",
+    };
+    let name: &[u8] = match self.builder.member_name(field) {
+      Some(sym) => self.builder.spelling(sym),
+      None => b"",
+    };
+    format!("{}.{}", Excerpt(owner), Excerpt(name))
+  }
+}

@@ -534,6 +534,22 @@ impl<'a> Ty<'a> {
     self.row().tier
   }
 
+  /// Whether it has a default: what an output field of it holds when nothing writes one.
+  ///
+  /// A nullable type's is `null`, and a list's, a set's and a map's is empty. `bool`, each integer
+  /// and each float, `string`, `bytes` and `char` have one; `id`, `NonZero` and `TypeRef` have none.
+  /// An object type and an input object have one when every field has: the field's own, or else its
+  /// type's. A OneOf input object has none; nor has an enum, a custom scalar, an interface or a
+  /// union, whose own default has no meaning yet; nor has a type that names a type parameter.
+  ///
+  /// A default that needs itself is none, and so is one that needs an instantiation no type writes
+  /// of a generic definition whose type arguments nest without end. Nothing reads a type's default
+  /// where a caller leaves a value out.
+  #[inline]
+  pub fn has_default(&self) -> bool {
+    self.row().has_default
+  }
+
   /// Whether it names no type parameter, in itself or in any argument or element.
   #[inline]
   pub fn is_closed(&self) -> bool {

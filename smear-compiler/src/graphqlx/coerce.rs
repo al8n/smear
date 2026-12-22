@@ -26,10 +26,10 @@
 //!    type that still names a type parameter, inside a generic definition or under an application
 //!    with no complete type arguments, which only an instantiation can check, but for a `null`
 //!    none takes, as a section below says; the unresolved type, an object type, an interface or a
-//!    union, but where an output field's default says otherwise, below, or a directive; `NonZero` of what is no nullable integer primitive at least one bit wide;
-//!    and a collection of another count of type arguments than its collection has, or one its own
-//!    package makes both a set and a map. The type is another rule's or phase's to refuse, and
-//!    that is asked before `null` is.
+//!    union, but in an output field's default, as a section below says; a directive; `NonZero` of
+//!    what is no nullable integer primitive at least one bit wide; and a collection of another
+//!    count of type arguments than its collection has, or one its own package makes both a set and
+//!    a map. The type is another rule's or phase's to refuse, and that is asked before `null` is.
 //! 2. `null` is `null` where its type is nullable, and does not fit where it is not.
 //! 3. By the type, without its `!`: a list takes a list, each element coerced against its
 //!    element, and any other node is a lone value, which stands for the one-element list that
@@ -139,6 +139,27 @@
 //! it that is not UTF-8 replaced by one U+FFFD: a node is written inside its root, so however
 //! many nodes of a tree are kept as written, under whatever types, applications and
 //! instantiations, the texts the model keeps are bounded by the source written.
+//!
+//! # An output field's default
+//!
+//! An output field's default is coerced as any other value is, but it leans on types' defaults: in
+//! it, at any depth, an object literal may be of an object type as of an input object, and a field
+//! it leaves out is the field's own default, or else its type's. So the literal's row holds the
+//! fields it writes, and no copy of another; no field of it is required; and a `null` its field does
+//! not take is refused with the site's code. A OneOf input object keeps its own rule there. Each
+//! field left out must have a default: otherwise the literal is `missing-default`, once, labelled at
+//! the first such field, in the definition's order. Whether a type has a default is the `defaults`
+//! module's to say, once the walk has ended, and so is what [`Ty::has_default`] answers, after
+//! every type of the model is made. A default whose type names type parameters is judged at each
+//! instantiation, as any other is.
+//!
+//! An interface's value and a union's have no meaning yet: whatever is written for one, `null`
+//! among them, is one unresolved row, and `unknown-item`, once a source with every other.
+//!
+//! Anywhere else, in an argument, an input field's default or a constant, nothing reads a type's
+//! default to fill what a literal leaves out.
+//!
+//! [`Ty::has_default`]: crate::graphqlx::Ty::has_default
 //!
 //! # An application's arguments
 //!
@@ -486,6 +507,7 @@ use super::{
 mod bigint;
 mod classify;
 mod constant;
+mod defaults;
 mod derived;
 mod expr;
 mod number;
@@ -493,6 +515,7 @@ mod spelling;
 
 use classify::{AmbiguousUse, At, Class, Forbid, GivenField, ObjectClass};
 use constant::{ConstField, ConstMismatch, ConstValKind, Constants, KeptRead, ReadAt};
+use defaults::{Defaults, Leaning};
 use expr::ExprState;
 use number::{Float, Scanned};
 use spelling::Growth;
@@ -514,7 +537,13 @@ const FORCED_HELP: &str = "a set's element and a map's key are non-null however 
 /// Makes the model's values of `raw`, the values lowering read, in `builder`, whose declarations
 /// are `declarations`, whose scopes are `scopes` and whose sources `sources` numbers, with the type
 /// services and limits of `types`, reporting into `reporter`: each member's default and each
-/// application's arguments, in the model's walk; then the check of the model's arenas.
+/// application's arguments, in the model's walk; then the checks at each instantiation; then
+/// `between`, once; and last whether each type has a default. `between` is what makes the last of
+/// the model's types: each is asked, whoever made it.
+#[allow(
+  clippy::too_many_arguments,
+  reason = "each is a phase's own answer or a store the phases share"
+)]
 pub(crate) fn coerce(
   raw: RawValues<'_>,
   declarations: &Declarations<'_, '_>,
@@ -523,6 +552,7 @@ pub(crate) fn coerce(
   types: &mut Types,
   builder: &mut ModelBuilder,
   reporter: &mut Reporter,
+  between: impl FnOnce(&mut Types, &mut ModelBuilder, &mut Reporter),
 ) {
   let builtins = Builtins {
     non_zero: binding(declarations, builder, CORE, TYPE, b"NonZero"),
@@ -675,6 +705,7 @@ pub(crate) fn coerce(
     enum_aliases: BTreeMap::new(),
     bare_aliases: None,
     constants: None,
+    defaults: Defaults::default(),
     limits_said: 0,
     exprs: None,
     checking_instantiations: false,
@@ -684,6 +715,7 @@ pub(crate) fn coerce(
   coercion.list_cycled();
   coercion.list_written();
   coercion.list_refused();
+  coercion.list_owners();
   if !coercion.raw.constants.is_empty() {
     coercion.evaluate_constants();
   }
@@ -720,12 +752,19 @@ pub(crate) fn coerce(
   }
   coercion.checking_instantiations = true;
   coercion.metered = true;
+  coercion.judge_leaning();
   coercion.instantiations();
   coercion.derived();
   debug_assert_eq!(
     coercion.paid, coercion.copied,
     "the copies make exactly the rows they were counted to"
   );
+  between(
+    &mut *coercion.types,
+    &mut *coercion.builder,
+    &mut *coercion.reporter,
+  );
+  coercion.mark_defaults();
   #[cfg(feature = "test-support")]
   {
     coercion.types.spent = super::test_support::Spent {
@@ -2227,6 +2266,8 @@ struct Coercion<'c, 'p, 'x> {
   chain: Vec<TyId>,
   /// Evaluated constants and constant copy caches (`None` when the program declares no constant).
   constants: Option<Box<Constants>>,
+  /// What is known of types' defaults, and of the literals that lean on them.
+  defaults: Defaults,
   /// How many times a `resource-limit` was asked for, said or said there before: what tells whether
   /// a constant's own rows said the limit that stopped its value.
   limits_said: u32,
@@ -2746,7 +2787,8 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// Reports, at `at`, a use `used` says begins the report with, that the value of the tree
   /// `tree`, written at `site`, does not fit `ty`, the type the use's type arguments give it: with
-  /// the site's code, labelled at the value.
+  /// the site's code, labelled at the value; or `missing-default`, when a literal of it leaves out a
+  /// field that has no default there.
   fn report_value(&mut self, at: Location, used: &str, tree: u32, ty: TyId, site: Site) {
     let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
       return;
@@ -2754,6 +2796,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Some(node) = self.raw.nodes.get(root as usize).copied() else {
       return;
     };
+    let key = CountKey { tree, ty: Some(ty) };
+    if self.report_counted_missing(at, &format!("{used} with type arguments"), key, None) {
+      return;
+    }
     let message = format!(
       "{used} with type arguments under which `{}`, a value it holds, does not fit the type it \
        takes",
@@ -2764,7 +2810,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       .message(message)
       .primary_label(label)
       .label(Location::new(source, node.span), "this value");
-    if let Some(help) = self.suffixed_mismatch_help(CountKey { tree, ty: Some(ty) }) {
+    if let Some(help) = self.suffixed_mismatch_help(key) {
       report = report.help(help);
     }
     self.reporter.report(report.build());
@@ -4031,6 +4077,13 @@ impl<'p> Coercion<'_, 'p, '_> {
     } else if leans {
       if fields.written > fields.len {
         self.misfit();
+      }
+      // Each field left out must have a default, under the object's type arguments.
+      if let Some(ty) = ty
+        && let Some(missing) = self.first_missing(def, ty, fields).map_err(unbuilt_count)?
+      {
+        self.misfit();
+        self.count_missing(node, def, missing);
       }
     } else if self.judged() && !self.object_fits(def, fields, env)? {
       self.misfit();
@@ -5720,7 +5773,17 @@ impl<'p> Coercion<'_, 'p, '_> {
         });
         self.refuse(Refused { node, why }, tree, making.ty, mode);
       }
-      if !leans && !self.required_left_out(def, fields, at, env) {
+      if leans {
+        // Whether each field it leaves out has a default is asked when the walk has ended.
+        if let Some(ty) = making.ty {
+          self.lean(Leaning {
+            node,
+            def,
+            ty,
+            fields,
+          });
+        }
+      } else if !self.required_left_out(def, fields, at, env) {
         merge.default = merge.default_end;
       }
     }

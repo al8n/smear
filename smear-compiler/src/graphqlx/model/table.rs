@@ -340,6 +340,8 @@ pub(super) struct TyRow {
   pub(super) depth: u32,
   /// The tier it requires: `Core` until the tier phase computes it.
   pub(super) tier: Tier,
+  /// Whether it has a default: `false` until coercion says it, when every type is made.
+  pub(super) has_default: bool,
 }
 
 /// One value occurrence. Appended in the walk's order, a value before what it holds.

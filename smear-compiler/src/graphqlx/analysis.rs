@@ -918,21 +918,19 @@ fn finish_with<'a>(
     &mut types,
     &mut builder,
     &mut reporter,
-  );
-  if builder.arenas_overflowed() {
-    report_arena_limit(
-      false,
-      &mut reporter,
-      Location::entire(sources.package_sources(ROOT).start()),
-    );
-  }
-  bind::bind(&declarations, &sources, &mut builder);
-  implement::implement(
-    &declarations,
-    &sources,
-    &mut types,
-    &mut builder,
-    &mut reporter,
+    // The implementation check builds types of its own, and each type of the model is asked whether
+    // it has a default.
+    |types: &mut Types, builder: &mut ModelBuilder, reporter: &mut Reporter| {
+      if builder.arenas_overflowed() {
+        report_arena_limit(
+          false,
+          reporter,
+          Location::entire(sources.package_sources(ROOT).start()),
+        );
+      }
+      bind::bind(&declarations, &sources, builder);
+      implement::implement(&declarations, &sources, types, builder, reporter);
+    },
   );
   tiers::tiers(&declarations, &mut builder);
 

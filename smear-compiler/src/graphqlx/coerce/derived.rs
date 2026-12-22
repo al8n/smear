@@ -1350,10 +1350,19 @@ impl Coercion<'_, '_, '_> {
         let Some(node) = self.raw.nodes.get(root as usize).copied() else {
           return;
         };
+        let key = CountKey {
+          tree,
+          ty: Some(unfit.ty),
+        };
+        let said = format!(
+          "{used} with type arguments that derive an instantiation of `{}`",
+          DefName::of(self.builder, def)
+        );
+        if self.report_counted_missing(at, &said, key, derives) {
+          return;
+        }
         let message = format!(
-          "{used} with type arguments that derive an instantiation of `{}` under which `{}`, a \
-           value it holds, does not fit the type it takes",
-          DefName::of(self.builder, def),
+          "{said} under which `{}`, a value it holds, does not fit the type it takes",
           Excerpt(self.raw.text(source, node.span))
         );
         let (code, label) = site.refusal();
@@ -1364,10 +1373,7 @@ impl Coercion<'_, '_, '_> {
           report = report.label(derives, DERIVES);
         }
         report = report.label(Location::new(source, node.span), "this value");
-        if let Some(help) = self.suffixed_mismatch_help(CountKey {
-          tree,
-          ty: Some(unfit.ty),
-        }) {
+        if let Some(help) = self.suffixed_mismatch_help(key) {
           report = report.help(help);
         }
         self.reporter.report(report.build());

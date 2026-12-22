@@ -47,6 +47,7 @@ const SOURCES: &[(&str, &str, &[&str])] = &[
       "operator_span_and_str",
     ],
   ),
+  ("defaults.rs", include_str!("../defaults.rs"), &[]),
   ("derived.rs", include_str!("../derived.rs"), &[]),
   ("number.rs", include_str!("../number.rs"), &[]),
   ("spelling.rs", include_str!("../spelling.rs"), &[]),

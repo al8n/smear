@@ -547,6 +547,13 @@ impl ModelBuilder {
     self.model.tys[ty.get() as usize].tier = tier;
   }
 
+  /// Says whether `ty` has a default.
+  pub fn set_ty_has_default(&mut self, ty: TyId, has_default: bool) {
+    if let Some(row) = self.model.tys.get_mut(ty.get() as usize) {
+      row.has_default = has_default;
+    }
+  }
+
   /// Adds to `def`, after the externs it has, the binding `application` writes: its `lang` and its
   /// `type`, the runs coercion kept for those strings, and its effective tier. It writes no text.
   ///
@@ -896,6 +903,7 @@ impl ModelBuilder {
       closed,
       depth,
       tier: Tier::Core,
+      has_default: false,
     };
     self.intern_type(row, args)
   }
@@ -912,6 +920,7 @@ impl ModelBuilder {
       closed: false,
       depth: 0,
       tier: Tier::Core,
+      has_default: false,
     };
     self.intern_type(row, &[])
   }
@@ -930,6 +939,7 @@ impl ModelBuilder {
       closed,
       depth,
       tier: Tier::Core,
+      has_default: false,
     };
     self.intern_type(row, &[])
   }
@@ -1670,6 +1680,7 @@ fn unresolved_ty() -> TyRow {
     closed: true,
     depth: 0,
     tier: Tier::Core,
+    has_default: false,
   }
 }
 
