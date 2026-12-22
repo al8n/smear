@@ -1,3 +1,5 @@
+use std::panic::{self, AssertUnwindSafe};
+
 use smear_codegen::{
   Base, BaseForm, CodegenOptions, Derives, Downstream, ExternPackage, GenCx, Generator, HeldType,
   Item, ItemBody, Items, MemberState, PerDefinition, Plan, Plugin, PluginCx, Position, Run,
@@ -249,7 +251,30 @@ fn two_trees(runs: &mut Runs<'_>, first: &Base) {
   runs.run("api.rs", run);
 }
 
-fn main() -> Result<(), build::Failed> {
+/// Generates the tree `name` by `build`. What refuses it, or panics, is printed, and its name is
+/// kept in `failed`, so that each tree behind it is generated all the same.
+fn tree(
+  failed: &mut Vec<&'static str>,
+  name: &'static str,
+  build: impl FnOnce() -> Result<(), build::Failed>,
+) {
+  match panic::catch_unwind(AssertUnwindSafe(build)) {
+    Ok(Ok(())) => {}
+    Ok(Err(error)) => {
+      eprintln!("the `{name}` tree:\n{error}");
+      failed.push(name);
+    }
+    // A panic's message is printed by its hook, before it is caught here.
+    Err(_) => {
+      eprintln!("the `{name}` tree panicked");
+      failed.push(name);
+    }
+  }
+}
+
+fn main() {
+  // The trees that failed: the script fails at its end when there is one.
+  let mut failed = Vec::new();
   // 1. `app`: GraphQLx, Directory layout, with a `models/` submodule and every kind C1–C4 emit.
   let app_dir = Directory::read("app", "schemas/app", Layout::Directory, Tier::Std)
     .expect("schemas/app is readable");
@@ -260,7 +285,9 @@ fn main() -> Result<(), build::Failed> {
   let app_gen = Base::new(app_opts);
   let app_pkg = app_dir.package();
   let app_schema = Schema::new(&app_gen, &app_pkg, &[]);
-  build::write(&app_schema, &Limits::new(), &Options::new(), "app.rs")?;
+  tree(&mut failed, "app", || {
+    build::write(&app_schema, &Limits::new(), &Options::new(), "app.rs").map(drop)
+  });
 
   // 2. `legacy`: GraphQL, Flat layout, File form.
   let legacy_dir = Directory::read("legacy", "schemas/legacy", Layout::Flat, Tier::Std)
@@ -272,7 +299,9 @@ fn main() -> Result<(), build::Failed> {
   let legacy_gen = Base::new(legacy_opts);
   let legacy_pkg = legacy_dir.package();
   let legacy_schema = Schema::new(&legacy_gen, &legacy_pkg, &[]);
-  build::write(&legacy_schema, &Limits::new(), &Options::new(), "legacy.rs")?;
+  tree(&mut failed, "legacy", || {
+    build::write(&legacy_schema, &Limits::new(), &Options::new(), "legacy.rs").map(drop)
+  });
 
   // 3. `names`: Review Focus 2 — Rust keywords, prelude types, primitives, `str` module, and
   // dependency packages named `vitrina` and `packvec`.
@@ -297,7 +326,9 @@ fn main() -> Result<(), build::Failed> {
   let names_pkg = names_dir.package();
   let dep_pkgs = [vitrina_dir.package(), packvec_dir.package()];
   let names_schema = Schema::new(&names_gen, &names_pkg, &dep_pkgs);
-  build::write(&names_schema, &Limits::new(), &Options::new(), "names.rs")?;
+  tree(&mut failed, "names", || {
+    build::write(&names_schema, &Limits::new(), &Options::new(), "names.rs").map(drop)
+  });
 
   // 4. `generic`: E16's Part 1 generic items, CG2's default fixture, and map/set collections.
   let generic_dir = Directory::read("generic", "schemas/generic", Layout::Flat, Tier::Std)
@@ -308,12 +339,15 @@ fn main() -> Result<(), build::Failed> {
   let generic_gen = Base::new(CodegenOptions::new());
   let generic_pkg = generic_dir.package();
   let generic_schema = Schema::new(&generic_gen, &generic_pkg, &[]);
-  build::write(
-    &generic_schema,
-    &Limits::new(),
-    &Options::new(),
-    "generic.rs",
-  )?;
+  tree(&mut failed, "generic", || {
+    build::write(
+      &generic_schema,
+      &Limits::new(),
+      &Options::new(),
+      "generic.rs",
+    )
+    .map(drop)
+  });
 
   // 5. `routes`: each form of a Rust type string, beside items and a type parameter that share a
   // name with what the strings mean.
@@ -325,7 +359,9 @@ fn main() -> Result<(), build::Failed> {
   let routes_gen = Base::new(CodegenOptions::new());
   let routes_pkg = routes_dir.package();
   let routes_schema = Schema::new(&routes_gen, &routes_pkg, &[]);
-  build::write(&routes_schema, &Limits::new(), &Options::new(), "routes.rs")?;
+  tree(&mut failed, "routes", || {
+    build::write(&routes_schema, &Limits::new(), &Options::new(), "routes.rs").map(drop)
+  });
 
   // 6. `patch`: an input object whose fields tell absent from null, read and written by serde.
   let patch_dir = Directory::read("patch", "schemas/patch", Layout::Flat, Tier::Std)
@@ -346,7 +382,9 @@ fn main() -> Result<(), build::Failed> {
   let patch_gen = Base::new(patch_opts);
   let patch_pkg = patch_dir.package();
   let patch_schema = Schema::new(&patch_gen, &patch_pkg, &[]);
-  build::write(&patch_schema, &Limits::new(), &Options::new(), "patch.rs")?;
+  tree(&mut failed, "patch", || {
+    build::write(&patch_schema, &Limits::new(), &Options::new(), "patch.rs").map(drop)
+  });
 
   // 7. `borrowed`: a tree that names the items `smear-codegen-ops` holds, at arguments that are
   // foreign to both crates. A plugin states the package, and the options say nothing of it.
@@ -377,12 +415,15 @@ fn main() -> Result<(), build::Failed> {
   let ops_pkgs = [ops_dir.package()];
   let borrowed_schema =
     Schema::new(&borrowed_gen, &borrowed_pkg, &ops_pkgs).with_plugins(&[&bridge]);
-  build::write(
-    &borrowed_schema,
-    &Limits::new(),
-    &Options::new(),
-    "borrowed.rs",
-  )?;
+  tree(&mut failed, "borrowed", || {
+    build::write(
+      &borrowed_schema,
+      &Limits::new(),
+      &Options::new(),
+      "borrowed.rs",
+    )
+    .map(drop)
+  });
 
   // 8. `plugged`: a tree that a plugin adds to, beside a generator that changes its layout.
   let plugged_dir = Directory::read("plugged", "schemas/plugged", Layout::Flat, Tier::Std)
@@ -394,12 +435,15 @@ fn main() -> Result<(), build::Failed> {
     Plugged(CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]));
   let plugged_pkg = plugged_dir.package();
   let plugged_schema = Schema::new(&plugged_gen, &plugged_pkg, &[]).with_plugins(&[&Columns]);
-  build::write(
-    &plugged_schema,
-    &Limits::new(),
-    &Options::new(),
-    "plugged.rs",
-  )?;
+  tree(&mut failed, "plugged", || {
+    build::write(
+      &plugged_schema,
+      &Limits::new(),
+      &Options::new(),
+      "plugged.rs",
+    )
+    .map(drop)
+  });
 
   // 9. `interfaces`: an interface in one module, and objects that implement it in two others.
   let interfaces_dir = Directory::read(
@@ -416,12 +460,15 @@ fn main() -> Result<(), build::Failed> {
     Base::new(CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]));
   let interfaces_pkg = interfaces_dir.package();
   let interfaces_schema = Schema::new(&interfaces_gen, &interfaces_pkg, &[]);
-  build::write(
-    &interfaces_schema,
-    &Limits::new(),
-    &Options::new(),
-    "interfaces.rs",
-  )?;
+  tree(&mut failed, "interfaces", || {
+    build::write(
+      &interfaces_schema,
+      &Limits::new(),
+      &Options::new(),
+      "interfaces.rs",
+    )
+    .map(drop)
+  });
 
   // 10. `unions`: a recursive one, a generic one, and one that reads its parameter both ways.
   let unions_dir = Directory::read("unions", "schemas/unions", Layout::Flat, Tier::Std)
@@ -433,7 +480,9 @@ fn main() -> Result<(), build::Failed> {
     Base::new(CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]));
   let unions_pkg = unions_dir.package();
   let unions_schema = Schema::new(&unions_gen, &unions_pkg, &[]);
-  build::write(&unions_schema, &Limits::new(), &Options::new(), "unions.rs")?;
+  tree(&mut failed, "unions", || {
+    build::write(&unions_schema, &Limits::new(), &Options::new(), "unions.rs").map(drop)
+  });
 
   // 11. `rows` and `api`: two trees of one schema that share their values.
   let runs_dir = Directory::read("app", "schemas/runs", Layout::Flat, Tier::Std)
@@ -444,9 +493,12 @@ fn main() -> Result<(), build::Failed> {
   let runs_gen = Base::new(CodegenOptions::new());
   let runs_pkg = runs_dir.package();
   let runs_schema = Schema::new(&runs_gen, &runs_pkg, &[]);
-  build::write_runs(&runs_schema, &Limits::new(), &Options::new(), |runs| {
-    two_trees(runs, &runs_gen);
-  })?;
+  tree(&mut failed, "runs", || {
+    build::write_runs(&runs_schema, &Limits::new(), &Options::new(), |runs| {
+      two_trees(runs, &runs_gen);
+    })
+    .map(drop)
+  });
 
   // 9. `facts`: what `@rust` says of types of the fixture's own.
   let facts_dir = Directory::read("facts", "schemas/facts", Layout::Flat, Tier::Std)
@@ -458,7 +510,9 @@ fn main() -> Result<(), build::Failed> {
     Base::new(CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]));
   let facts_pkg = facts_dir.package();
   let facts_schema = Schema::new(&facts_gen, &facts_pkg, &[]);
-  build::write(&facts_schema, &Limits::new(), &Options::new(), "facts.rs")?;
+  tree(&mut failed, "facts", || {
+    build::write(&facts_schema, &Limits::new(), &Options::new(), "facts.rs").map(drop)
+  });
 
   // The `switches` tree: every switch that is off unless set.
   let switches_dir = Directory::read("switches", "schemas/switches", Layout::Flat, Tier::Std)
@@ -475,12 +529,15 @@ fn main() -> Result<(), build::Failed> {
   );
   let switches_pkg = switches_dir.package();
   let switches_schema = Schema::new(&switches_gen, &switches_pkg, &[]);
-  build::write(
-    &switches_schema,
-    &Limits::new(),
-    &Options::new(),
-    "switches.rs",
-  )?;
+  tree(&mut failed, "switches", || {
+    build::write(
+      &switches_schema,
+      &Limits::new(),
+      &Options::new(),
+      "switches.rs",
+    )
+    .map(drop)
+  });
 
   // The `registered` trees: what a downstream registers from Rust, over a GraphQLx root and over a
   // GraphQL one. Each root is a library, whose schema the route extends with none to extend.
@@ -520,7 +577,9 @@ fn main() -> Result<(), build::Failed> {
     let downstreams = [&shop];
     let registered_schema =
       Schema::new(&registered_gen, &registered_pkg, &[]).with_downstreams(&downstreams);
-    build::write(&registered_schema, &Limits::new(), &Options::new(), file)?;
+    tree(&mut failed, file, || {
+      build::write(&registered_schema, &Limits::new(), &Options::new(), file).map(drop)
+    });
   }
 
   // The `wire` tree: serde's traits on every item.
@@ -536,7 +595,13 @@ fn main() -> Result<(), build::Failed> {
   );
   let wire_pkg = wire_dir.package();
   let wire_schema = Schema::new(&wire_gen, &wire_pkg, &[]);
-  build::write(&wire_schema, &Limits::new(), &Options::new(), "wire.rs")?;
+  tree(&mut failed, "wire", || {
+    build::write(&wire_schema, &Limits::new(), &Options::new(), "wire.rs").map(drop)
+  });
 
-  Ok(())
+  assert!(
+    failed.is_empty(),
+    "these trees failed: {}",
+    failed.join(", ")
+  );
 }
