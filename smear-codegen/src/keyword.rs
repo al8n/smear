@@ -9,7 +9,7 @@
 //! not model, a grouped import among it. A bare `gen` there reaches the file, and rustc reports
 //! it there. The check is finite, by syn's model, and no scan of tokens stands in for it.
 
-use syn::{Expr, ExprPath, Ident, Lifetime, Path, Type, visit::Visit};
+use syn::{Attribute, Expr, ExprPath, Ident, Lifetime, Path, Type, visit::Visit};
 
 /// Rust 2024's strict keywords, then its reserved ones: an identifier is spelled as none of them
 /// but raw.
@@ -88,6 +88,12 @@ impl Names for ExprPath {
 impl Names for Expr {
   fn walk(&self, finder: &mut Finder) {
     finder.visit_expr(self);
+  }
+}
+
+impl Names for Attribute {
+  fn walk(&self, finder: &mut Finder) {
+    finder.visit_attribute(self);
   }
 }
 

@@ -7,12 +7,16 @@ use std::{
 };
 
 use quote::ToTokens;
-use smear_compiler::graphqlx::Tier;
-use syn::{Ident, Path, parse::Parse};
+use smear_compiler::graphqlx::{Collection, Tier};
+use syn::{
+  Attribute, ExprPath, Ident, Path, Type,
+  parse::{Parse, Parser},
+};
 use tokora::diagnostic::Code;
 
 use crate::{
   ExternPackage,
+  fragment::{self, Fragment},
   keyword::{self, Names},
 };
 
@@ -38,6 +42,7 @@ pub struct CodegenOptions {
   waived: Vec<Code>,
   extern_packages: Vec<ExternPackage>,
   derives: Derives,
+  type_facts: Vec<TypeFacts>,
 }
 
 impl CodegenOptions {
@@ -54,6 +59,7 @@ impl CodegenOptions {
       waived: Vec::new(),
       extern_packages: Vec::new(),
       derives: Derives::new(),
+      type_facts: Vec::new(),
     }
   }
 
@@ -185,6 +191,21 @@ impl CodegenOptions {
     self.derives = derives;
     self
   }
+
+  /// What the Rust API says of Rust types, beside what the schema's `@rust` says of them.
+  #[inline]
+  pub fn type_facts(&self) -> &[TypeFacts] {
+    &self.type_facts
+  }
+
+  /// The same options, with `facts` in place of the facts stated before. Two that differ for one
+  /// Rust type, or that differ from the schema's, the plan's or the base's, are
+  /// `smear::codegen::fact-conflict`.
+  #[must_use]
+  pub fn with_type_facts(mut self, facts: impl IntoIterator<Item = TypeFacts>) -> Self {
+    self.type_facts = facts.into_iter().collect();
+    self
+  }
 }
 
 impl Default for CodegenOptions {
@@ -192,6 +213,223 @@ impl Default for CodegenOptions {
   fn default() -> Self {
     Self::new()
   }
+}
+
+/// What the generator should know about one Rust type, given in Rust: what `@rust` says beside an
+/// `@extern`, and two facts that no directive states, `Default` and a field's attributes.
+///
+/// A fact belongs to the Rust type, and holds at every position of the tree that has it, whatever
+/// scalar the schema wrote there.
+///
+/// Each setter takes Rust text, and reads it as [`fragment::parse`](crate::fragment::parse) does.
+///
+/// # Panics
+///
+/// Every setter that takes text panics on text of more than
+/// [`fragment::LIMIT`](crate::fragment::LIMIT) bytes, on text that does not parse, and on a keyword
+/// of Rust 2024 written bare.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeFacts {
+  /// The type, or the bare path of a generic one.
+  pub(crate) ty: String,
+  /// The count of type arguments of a generic type.
+  pub(crate) args: Option<usize>,
+  /// The view, the function that makes it, and whether that is a `const fn`.
+  pub(crate) view: Option<(String, String, bool)>,
+  pub(crate) copy: bool,
+  /// The literal constructor, and whether it is a `const fn`.
+  pub(crate) literal: Option<(String, bool)>,
+  pub(crate) collection: Option<Collection>,
+  pub(crate) default: bool,
+  pub(crate) field_attrs: Vec<String>,
+}
+
+impl TypeFacts {
+  /// Facts of the Rust type `ty`: `jiff::Timestamp`, `Vec<u8>`.
+  ///
+  /// # Panics
+  ///
+  /// As the type's docs say.
+  pub fn of(ty: &str) -> Self {
+    Self::empty(checked::<Type>(ty, "of"), None)
+  }
+
+  /// Facts of the generic Rust type at `path`, `smallvec::SmallVec`, with any `args` type
+  /// arguments.
+  ///
+  /// # Panics
+  ///
+  /// If `path` has arguments of its own, if `args` is zero, and as the type's docs say.
+  pub fn of_generic(path: &str, args: usize) -> Self {
+    let checked = checked::<Path>(path, "of_generic");
+    let bare: Path = reparse(&checked);
+    assert!(
+      bare
+        .segments
+        .iter()
+        .all(|segment| segment.arguments.is_none()),
+      "`TypeFacts::of_generic({path:?})`: a generic type is named by its bare path"
+    );
+    assert!(
+      args > 0,
+      "`TypeFacts::of_generic({path:?}, 0)`: a type with no argument is `TypeFacts::of`'s"
+    );
+    Self::empty(checked, Some(args))
+  }
+
+  fn empty(ty: String, args: Option<usize>) -> Self {
+    Self {
+      ty,
+      args,
+      view: None,
+      copy: false,
+      literal: None,
+      collection: None,
+      default: false,
+      field_attrs: Vec::new(),
+    }
+  }
+
+  /// The same facts, of a type that views as `view` through the function at `via`.
+  ///
+  /// # Panics
+  ///
+  /// After [`of_generic`](Self::of_generic), whose view this release does not read; after
+  /// [`with_copy`](Self::with_copy); and as the type's docs say.
+  #[must_use]
+  pub fn with_view(self, view: &str, via: &str) -> Self {
+    self.viewed(view, via, false, "with_view")
+  }
+
+  /// [`with_view`](Self::with_view), through a function that is a `const fn`.
+  ///
+  /// # Panics
+  ///
+  /// As [`with_view`](Self::with_view) does.
+  #[must_use]
+  pub fn with_const_view(self, view: &str, via: &str) -> Self {
+    self.viewed(view, via, true, "with_const_view")
+  }
+
+  fn viewed(mut self, view: &str, via: &str, is_const: bool, setter: &str) -> Self {
+    assert!(
+      self.args.is_none(),
+      "`TypeFacts::{setter}({view:?}, {via:?})`: a view of a generic type is not read by this \
+       release"
+    );
+    assert!(
+      !self.copy,
+      "`TypeFacts::{setter}({view:?}, {via:?})`: `{}` views by copy already",
+      self.ty
+    );
+    self.view = Some((
+      checked::<Type>(view, setter),
+      checked::<ExprPath>(via, setter),
+      is_const,
+    ));
+    self
+  }
+
+  /// The same facts, of a type that is `Copy`, and views by value.
+  ///
+  /// # Panics
+  ///
+  /// After [`with_view`](Self::with_view) or [`with_const_view`](Self::with_const_view): a type
+  /// views in one way.
+  #[must_use]
+  pub fn with_copy(mut self) -> Self {
+    assert!(
+      self.view.is_none(),
+      "`TypeFacts::with_copy`: `{}` views through a function already",
+      self.ty
+    );
+    self.copy = true;
+    self
+  }
+
+  /// The same facts, of a type whose literal constructor, a `fn(&str) -> T` that returns the value
+  /// or panics, is at `path`. It panics when `new` runs.
+  ///
+  /// # Panics
+  ///
+  /// As the type's docs say.
+  #[must_use]
+  pub fn with_literal(mut self, path: &str) -> Self {
+    self.literal = Some((checked::<ExprPath>(path, "with_literal"), false));
+    self
+  }
+
+  /// [`with_literal`](Self::with_literal), with a `const fn`, which panics when the crate is built.
+  ///
+  /// # Panics
+  ///
+  /// As the type's docs say.
+  #[must_use]
+  pub fn with_const_literal(mut self, path: &str) -> Self {
+    self.literal = Some((checked::<ExprPath>(path, "with_const_literal"), true));
+    self
+  }
+
+  /// The same facts, of a type that implements vitrina's `Mapping` or `Set`, so that a non-null
+  /// field of it is `map`- or `set`-shaped.
+  #[must_use]
+  pub const fn with_collection(mut self, collection: Collection) -> Self {
+    self.collection = Some(collection);
+    self
+  }
+
+  /// The type implements `Default`: a field of it gains `clear_x`, `without_x` and `take_x`.
+  #[must_use]
+  pub const fn with_default(mut self) -> Self {
+    self.default = true;
+    self
+  }
+
+  /// An attribute on each field of the type, nullable or not: `#[sqlx(json)]`. One that differs
+  /// for a nullable field, as `#[serde(with = "…")]` does, is the
+  /// [`Generator::field`](crate::Generator::field) hook's to write.
+  ///
+  /// # Panics
+  ///
+  /// If `attr` is not one outer attribute, and as the type's docs say.
+  #[must_use]
+  pub fn with_field_attr(mut self, attr: &str) -> Self {
+    assert!(
+      attr.len() <= fragment::LIMIT,
+      "`TypeFacts::with_field_attr`: the attribute holds {} bytes, past the {} a Rust fragment may \
+       hold",
+      attr.len(),
+      fragment::LIMIT
+    );
+    let parsed = Attribute::parse_outer
+      .parse_str(attr)
+      .unwrap_or_else(|error| panic!("`TypeFacts::with_field_attr({attr:?})`: {error}"));
+    let [one] = parsed.as_slice() else {
+      panic!("`TypeFacts::with_field_attr({attr:?})`: it is not one outer attribute");
+    };
+    if let Some(bare) = keyword::bare(one) {
+      panic!(
+        "`TypeFacts::with_field_attr({attr:?})`: it names `{}`, a keyword of Rust 2024: {}",
+        bare.word(),
+        bare.advice()
+      );
+    }
+    self.field_attrs.push(attr.to_owned());
+    self
+  }
+}
+
+/// `text`, which the setter `setter` of [`TypeFacts`] was given, once it parses as a `T` through
+/// the one door of a Rust fragment.
+///
+/// # Panics
+///
+/// If it does not.
+fn checked<T: Fragment>(text: &str, setter: &str) -> String {
+  if let Err(refused) = fragment::parse::<T>(text) {
+    panic!("`TypeFacts::{setter}({text:?})`: {refused}");
+  }
+  text.to_owned()
 }
 
 /// `CodegenOptions` is its own `AsRef`, so that the base's own generator, `Base`, holds it as its

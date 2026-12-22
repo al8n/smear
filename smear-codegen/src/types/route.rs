@@ -20,7 +20,7 @@
 
 use smear_compiler::graphqlx::{DefId, Diagnostic};
 use syn::{
-  Ident, Path, Type, TypePath,
+  ExprPath, Ident, Path, PathSegment, Type, TypePath,
   ext::IdentExt,
   visit_mut::{self, VisitMut},
 };
@@ -86,12 +86,7 @@ impl Route {
     scope: &[String],
     tree: &Tree,
   ) -> Result<Self, Box<Diagnostic>> {
-    let mut speller = Speller {
-      scope,
-      tree,
-      open: false,
-      missing: None,
-    };
+    let mut speller = Speller::new(scope, tree);
     let Some(arity) = arity else {
       let mut ty = fragment::parse::<Type>(text)
         .map_err(|refused| invalid(at, refused_message(refused, text, "a Rust type")))?;
@@ -274,6 +269,48 @@ impl Route {
   }
 }
 
+/// A Rust fragment with each path the base knows written absolutely.
+pub(crate) struct Spelled<T> {
+  /// The fragment.
+  pub(crate) what: T,
+  /// It names one of the scope it was read in.
+  pub(crate) open: bool,
+  /// The first name the base knows that the tree's tier has no path for.
+  pub(crate) missing: Option<Heap>,
+}
+
+/// `ty`, a type a string names beside a route's, read by the module's rule.
+pub(crate) fn spell_type(mut ty: Type, scope: &[String], tree: &Tree) -> Spelled<Type> {
+  let mut speller = Speller::new(scope, tree);
+  speller.visit_type_mut(&mut ty);
+  speller.spelled(ty)
+}
+
+/// `path`, an expression's path a string names, read by the module's rule. It is judged by its
+/// prefix: in `String::as_str` the type is `String`, and `as_str` a name of it. A path of one
+/// segment, and one whose prefix the base does not know, stays as written.
+pub(crate) fn spell_expr_path(
+  mut path: ExprPath,
+  scope: &[String],
+  tree: &Tree,
+) -> Spelled<ExprPath> {
+  let mut speller = Speller::new(scope, tree);
+  speller.visit_expr_path_mut(&mut path);
+  if path.qself.is_none() && path.path.segments.len() > 1 {
+    let mut segments: Vec<PathSegment> = path.path.segments.iter().cloned().collect();
+    if let Some(last) = segments.pop() {
+      let mut prefix = Path {
+        leading_colon: path.path.leading_colon,
+        segments: segments.into_iter().collect(),
+      };
+      speller.spell(&mut prefix);
+      prefix.segments.push(last);
+      path.path = prefix;
+    }
+  }
+  speller.spelled(path)
+}
+
 /// The path of `ty`, when it is one with no qualified self.
 fn outer_path(ty: &Type) -> Option<&Path> {
   match facts::unwrap_parens(ty) {
@@ -295,7 +332,26 @@ struct Speller<'s> {
   missing: Option<Heap>,
 }
 
-impl Speller<'_> {
+impl<'s> Speller<'s> {
+  /// The walk of one string, in `scope`, spelled for `tree`.
+  fn new(scope: &'s [String], tree: &'s Tree) -> Self {
+    Self {
+      scope,
+      tree,
+      open: false,
+      missing: None,
+    }
+  }
+
+  /// `what`, with what the walk of it found.
+  fn spelled<T>(self, what: T) -> Spelled<T> {
+    Spelled {
+      what,
+      open: self.open,
+      missing: self.missing,
+    }
+  }
+
   /// Whether `path` names a type parameter of the position's owner.
   fn in_scope(&self, path: &Path) -> bool {
     path.leading_colon.is_none()

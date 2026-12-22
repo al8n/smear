@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use quote::ToTokens;
 use smear_compiler::graphqlx::{Cx, Def, Diagnostic, PackageId, TyKind};
 use syn::{
-  Path,
+  ExprPath, Path, Type,
   ext::IdentExt,
   visit::{self, Visit},
 };
@@ -228,59 +228,59 @@ pub(crate) fn unsteady_scalar(
   route: &Route,
   at: Location,
 ) -> Option<Diagnostic> {
-  let outside = path.leading_colon.is_some();
-  let mut find = Unsteady {
-    outside,
-    found: None,
-  };
+  let mut find = Unsteady::of(path);
   match route.target() {
     Target::Type(ty) => find.visit_type(ty),
     Target::Path(path) => find.visit_path(path),
     Target::Beside { .. } => {}
   }
-  let segments = find.found?;
-  let written = segments.join("::");
-  let message = if segments.first().is_some_and(|first| first == "crate") {
-    format!(
-      "`{written}` is written in the package `{package}`, which other crates name, and there \
-       `crate` is another crate"
-    )
+  find.report(def, package, path, at)
+}
+
+/// [`unsteady_scalar`], of a type that `@rust` names.
+pub(crate) fn unsteady_type(
+  def: Def<'_>,
+  package: &str,
+  path: &Path,
+  ty: &Type,
+  at: Location,
+) -> Option<Diagnostic> {
+  let mut find = Unsteady::of(path);
+  find.visit_type(ty);
+  find.report(def, package, path, at)
+}
+
+/// [`unsteady_scalar`], of an expression's path that `@rust` names. It is judged by its prefix, as
+/// [`spell_expr_path`](crate::types::route::spell_expr_path) reads it: in `String::from` the type
+/// is `String`, and `parse` alone is one name.
+pub(crate) fn unsteady_expr(
+  def: Def<'_>,
+  package: &str,
+  path: &Path,
+  expr: &ExprPath,
+  at: Location,
+) -> Option<Diagnostic> {
+  let mut find = Unsteady::of(path);
+  if expr.qself.is_none() && expr.path.segments.len() > 1 {
+    let mut prefix = expr.path.clone();
+    prefix.segments = expr
+      .path
+      .segments
+      .iter()
+      .take(expr.path.segments.len() - 1)
+      .cloned()
+      .collect();
+    if find.reads_apart(&prefix) {
+      find.keep(&expr.path);
+    }
+    // The arguments of each segment are types of their own.
+    for segment in &expr.path.segments {
+      find.visit_path_arguments(&segment.arguments);
+    }
   } else {
-    format!(
-      "`{written}` is written in the package `{package}`, whose items another tree names, and there \
-       it is read from another module"
-    )
-  };
-  let rest: Vec<&str> = segments
-    .iter()
-    .map(String::as_str)
-    .skip_while(|segment| ["crate", "self", "super"].contains(segment))
-    .collect();
-  let rest = rest.join("::");
-  let holder = path
-    .segments
-    .first()
-    .map(|first| first.ident.to_string())
-    .unwrap_or_default();
-  let steady = if outside {
-    format!(
-      "write the path from outside, `::{holder}::{rest}`, with `extern crate self as {holder};` in \
-       the crate that holds it"
-    )
-  } else {
-    format!("write the path from the crate, `crate::{rest}`")
-  };
-  let kind = DiagnosticKind::InvalidRustType;
-  Some(
-    Diagnostic::builder(kind.code(), at)
-      .severity(kind.severity())
-      .message(message)
-      .help(format!(
-        "{steady}, or map it here with `@repr(for: {}, lang: \"rust\", type: \"…\")`",
-        def.name()
-      ))
-      .build(),
-  )
+    find.visit_expr_path(expr);
+  }
+  find.report(def, package, path, at)
 }
 
 /// Finds the first path of a type that two modules may read apart.
@@ -291,15 +291,81 @@ struct Unsteady {
   found: Option<Vec<String>>,
 }
 
-impl<'ast> Visit<'ast> for Unsteady {
-  fn visit_path(&mut self, path: &'ast Path) {
-    if self.found.is_none() && self.reads_apart(path) {
+impl Unsteady {
+  /// The search of a string of a package whose items are at `path`.
+  fn of(path: &Path) -> Self {
+    Self {
+      outside: path.leading_colon.is_some(),
+      found: None,
+    }
+  }
+
+  /// Keeps `path`, unless one was found before.
+  fn keep(&mut self, path: &Path) {
+    if self.found.is_none() {
       let segments = path.segments.iter();
       self.found = Some(
         segments
           .map(|segment| segment.ident.unraw().to_string())
           .collect(),
       );
+    }
+  }
+
+  /// The report of the path that was found in a string at `at` of the scalar `def` of the package
+  /// `package`, whose items are at `path`.
+  fn report(self, def: Def<'_>, package: &str, path: &Path, at: Location) -> Option<Diagnostic> {
+    let outside = self.outside;
+    let segments = self.found?;
+    let written = segments.join("::");
+    let message = if segments.first().is_some_and(|first| first == "crate") {
+      format!(
+        "`{written}` is written in the package `{package}`, which other crates name, and there \
+         `crate` is another crate"
+      )
+    } else {
+      format!(
+        "`{written}` is written in the package `{package}`, whose items another tree names, and \
+         there it is read from another module"
+      )
+    };
+    let rest: Vec<&str> = segments
+      .iter()
+      .map(String::as_str)
+      .skip_while(|segment| ["crate", "self", "super"].contains(segment))
+      .collect();
+    let rest = rest.join("::");
+    let holder = path
+      .segments
+      .first()
+      .map(|first| first.ident.to_string())
+      .unwrap_or_default();
+    let steady = if outside {
+      format!(
+        "write the path from outside, `::{holder}::{rest}`, with `extern crate self as {holder};` \
+         in the crate that holds it"
+      )
+    } else {
+      format!("write the path from the crate, `crate::{rest}`")
+    };
+    let kind = DiagnosticKind::InvalidRustType;
+    Some(
+      Diagnostic::builder(kind.code(), at)
+        .severity(kind.severity())
+        .message(message)
+        .help(format!(
+          "{steady}, or map it here with `@repr(for: {}, lang: \"rust\", type: \"…\")`",
+          def.name()
+        ))
+        .build(),
+    )
+  }
+}
+
+impl<'ast> Visit<'ast> for Unsteady {
+  fn visit_path(&mut self, path: &'ast Path) {
+    if self.reads_apart(path) {
+      self.keep(path);
     }
     visit::visit_path(self, path);
   }

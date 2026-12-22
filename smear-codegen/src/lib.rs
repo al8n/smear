@@ -128,7 +128,7 @@ pub use facts::TypeInfo;
 pub use generator::{Base, Generator, Position};
 pub use held::HeldType;
 pub use items::{Item, ItemBody, Items};
-pub use options::{BaseForm, BaseNames, CodegenOptions, Derives};
+pub use options::{BaseForm, BaseNames, CodegenOptions, Derives, TypeFacts};
 pub use outline::Place;
 pub use plan::Plan;
 pub use proc_macro2;
