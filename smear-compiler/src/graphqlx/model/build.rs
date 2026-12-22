@@ -86,6 +86,7 @@ use crate::graphqlx::{
     dense,
   },
   package::{IntegerProvider, Layout, Tier},
+  types::unions::UnionFacts,
 };
 
 use super::{
@@ -530,6 +531,11 @@ impl ModelBuilder {
   /// argument that grows.
   pub fn set_grows(&mut self, def: DefId) {
     self.model.defs[def.get() as usize].grows = true;
+  }
+
+  /// Records `unions`: what each union the model holds is, once every occurrence has its type.
+  pub(crate) fn set_unions(&mut self, unions: UnionFacts) {
+    self.model.unions = unions;
   }
 
   /// Records `entries`: each definition compile-time metadata reaches that a type outside it

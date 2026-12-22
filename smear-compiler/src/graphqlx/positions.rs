@@ -1150,7 +1150,7 @@ impl Spread<'_> {
 }
 
 /// The run of `sorted`, sorted by `source`, whose source is `node`.
-fn run<T>(sorted: &[T], node: u32, source: fn(&T) -> u32) -> &[T] {
+pub(crate) fn run<T>(sorted: &[T], node: u32, source: fn(&T) -> u32) -> &[T] {
   let from = sorted.partition_point(|item: &T| source(item) < node);
   let to = sorted.partition_point(|item: &T| source(item) <= node);
   sorted.get(from..to).unwrap_or(&[])

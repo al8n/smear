@@ -892,6 +892,7 @@ fn finish_with<'a>(
   // The model's built-ins answer nothing until it is finished: `core`'s declarations do.
   let meanings = Meanings::declared(&declarations, &builder);
   types::grow(&mut builder, &sources, meanings);
+  types::relate(&mut builder, &sources);
   coerce::coerce(
     raw,
     &declarations,

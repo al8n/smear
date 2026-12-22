@@ -365,8 +365,8 @@ impl ModelBuilder {
   }
 
   /// The model as the phases have written it so far, for a routine that reads it through the
-  /// finished model's views: the growth graph, once instantiation has typed every occurrence and
-  /// completed every application. Such a routine reads only rows written by then: names, the marks
+  /// finished model's views: the growth graph and what each union is, once instantiation has typed
+  /// every occurrence and completed every application. Such a routine reads only rows written by then: names, the marks
   /// and each definition's instantiations are written when the model is finished.
   pub(crate) fn so_far(&self) -> &Model {
     &self.model

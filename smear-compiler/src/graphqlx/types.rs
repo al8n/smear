@@ -17,6 +17,9 @@
 //! marks each on the model: the `growth` graph, the one `UnboundedInstantiation` builds. Every
 //! phase after instantiation reads the mark, and `Def::grows` answers it.
 //!
+//! What a union is, whether it contains itself and what its members refuse, is found once too,
+//! right after, by [`relate`], which keeps it on the model as [`UnionFacts`].
+//!
 //! What each written instantiation derives through the definitions that do not grow is the
 //! `closure`, which coercion builds once its walk has ended, paying for its rebuilds from
 //! `Limits::max_value_steps`, and keeps here for the implementation check, which judges the same
@@ -48,8 +51,11 @@ use crate::graphqlx::{
   source::SourceMap,
 };
 
+use unions::UnionFacts;
+
 pub(crate) mod closure;
 pub(crate) mod growth;
+pub(crate) mod unions;
 
 /// Marks each definition of `builder` that grows, once instantiation has typed every occurrence
 /// and completed every application: one of its type parameters reaches itself, through the
@@ -68,6 +74,14 @@ pub(crate) fn grow(builder: &mut ModelBuilder, sources: &SourceMap, meanings: Me
   for def in grown.defs {
     builder.set_grows(def);
   }
+}
+
+/// Finds what each union of `builder` is, whose files `sources` holds, once instantiation has typed
+/// every occurrence, and keeps it on the model: [`UnionFacts`], which every phase and rule after it
+/// reads.
+pub(crate) fn relate(builder: &mut ModelBuilder, sources: &SourceMap) {
+  let facts = UnionFacts::of(builder.so_far(), sources);
+  builder.set_unions(facts);
 }
 
 /// A type being walked, with the index of the next of its children to look at: a walk's stack
