@@ -4,7 +4,7 @@ use graphql_http_proto::{Body, Challenge, Expiry, TransportState};
 
 use crate::{
   app::Class,
-  downloads::{GET, closes, file_of, old, options, serve},
+  downloads::{GET, closes, file_of, octets, old, options, serve},
   harness::{Ack, DownloadScript, Harness, Reads, who_until},
   reply::{request, statuses},
 };
@@ -113,19 +113,30 @@ fn the_last_flush_can_be_cut_too() {
   is_aborted(&harness);
 }
 
+/// The client has all of the file, and the connection ends as one that is well does.
+fn is_whole(harness: &Harness) {
+  assert_eq!(harness.transport(), TransportState::CloseAfterFlush);
+  assert_eq!(harness.queued(), 0);
+  assert_eq!(closes(harness), 1);
+  assert_eq!(statuses(harness), [200]);
+  assert!(harness.output().ends_with(&octets(1_000)));
+}
+
 #[test]
-fn a_clean_end() {
-  // The end comes before the last octet is written, and after it.
-  let mut held = begun(Ack::Hold, &[], unknown(1_000, Reads::AtOnce));
-  held.set_ack(Ack::Whole);
-  held.tick();
-  let mut written = under_way();
-  written.read_download();
-  for harness in [held, written] {
-    assert_eq!(harness.transport(), TransportState::CloseAfterFlush);
-    assert_eq!(harness.queued(), 0);
-    assert_eq!(statuses(&harness), [200]);
-  }
+fn a_clean_end_before_the_last_octet_is_written() {
+  let mut harness = begun(Ack::Hold, &[], unknown(1_000, Reads::AtOnce));
+  assert!(harness.queued() > 0);
+  harness.set_ack(Ack::Whole);
+  harness.tick();
+  is_whole(&harness);
+}
+
+#[test]
+fn a_clean_end_after_the_last_octet_is_written() {
+  let mut harness = under_way();
+  assert_eq!(harness.queued(), 0);
+  harness.read_download();
+  is_whole(&harness);
 }
 
 #[test]

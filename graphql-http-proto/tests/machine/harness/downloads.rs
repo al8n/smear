@@ -21,7 +21,7 @@ pub struct DownloadScript {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reads {
   AtOnce,
-  /// When the row says so.
+  /// As at once, each when the row says so.
   Hold,
   /// With an error, once it is at this octet.
   FailAt {
@@ -238,18 +238,15 @@ impl Harness {
   }
 
   fn serve_read(&mut self, exchange: ExchangeId, offset: u64, max: u32) {
+    self.downloads.let_through = 0;
     let script = self.downloads.script(exchange).unwrap();
     let from = usize::try_from(offset).unwrap();
     let most = usize::try_from(max).unwrap();
     let whole = script.octets.len();
     let until = |end: usize| script.octets[from..end.min(whole).min(from + most)].to_vec();
     let answer = match script.reads {
-      Reads::AtOnce if from == whole => Err(Ok(())),
-      Reads::Hold | Reads::AtOnce => {
-        self.downloads.let_through = 0;
-        let script = self.downloads.script(exchange).unwrap();
-        Ok(script.octets[from..whole.min(from + most)].to_vec())
-      }
+      Reads::Hold | Reads::AtOnce if from == whole => Err(Ok(())),
+      Reads::Hold | Reads::AtOnce => Ok(until(whole)),
       Reads::FailAt { octet } if offset == octet => Err(Err(DownloadError::Failed)),
       Reads::EndAt { octet } if offset == octet => Err(Ok(())),
       Reads::FailAt { octet } | Reads::EndAt { octet } => {
