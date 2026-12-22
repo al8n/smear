@@ -637,7 +637,7 @@ paired_escalation_check "decoupled J1 row is read again past J1's bound" "j1_wid
 paired_escalation_check "a decoupled row already NOT MEASURED is not read again" "none" \
   schema_valid:0.5:0.0:0.0:0.0:refused
 
-# ── `icount.py`'s `--owned-ratio` report (F3) ─────────────────────────────────────────────────
+# ── `icount.py`'s `--owned-ratio` report ──────────────────────────────────────────────────────
 owned_ratio_check() {
   local name="$1" want_ok="$2" want_text="$3"
   shift 3
