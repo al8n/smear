@@ -36,6 +36,11 @@
 //! Its own rows are made by the walk, which says most limits where they are met; one that says none
 //! is reported at the constant's name.
 //!
+//! What a stopped frame had still to read is let go unread. So where a type without end stops a
+//! constant that is also on a cycle, whether `constant-cycle` is reported beside `resource-limit`
+//! can turn on the order of an input object's fields: on whether the read that closes the cycle came
+//! before the stop or after it.
+//!
 //! # A use
 //!
 //! A use at the constant's own type, but for the outer `!`, is its value, for nothing. At another
@@ -772,8 +777,9 @@ impl Coercion<'_, '_, '_> {
     order
   }
 
-  /// Notes that the frame on top reads what is open at `order`: it reaches as low.
-  fn edge(&mut self, order: u32, read: ReadAt) {
+  /// Notes that the frame on top reads what is open at `order`: it reaches as low, whether or not
+  /// `read`, the label a cycle would give the read, is known.
+  fn edge(&mut self, order: u32, read: Option<ReadAt>) {
     let Some(from) = self.frames.last().map(|frame: &Frame| frame.opened) else {
       return;
     };
@@ -782,11 +788,13 @@ impl Coercion<'_, '_, '_> {
     };
     if let Some(reader) = constants.opened.get_mut(from as usize) {
       reader.least = reader.least.min(order);
-      constants.log.push(OpenRead {
-        from,
-        to: order,
-        read,
-      });
+      if let Some(read) = read {
+        constants.log.push(OpenRead {
+          from,
+          to: order,
+          read,
+        });
+      }
     }
   }
 
@@ -1000,10 +1008,10 @@ impl Coercion<'_, '_, '_> {
     if let Some(order) = open {
       self.edge(
         order,
-        ReadAt {
+        Some(ReadAt {
           at,
           kind: EdgeKind::ConstRef(constant),
-        },
+        }),
       );
       return Met::Open;
     }
@@ -1136,9 +1144,8 @@ impl Coercion<'_, '_, '_> {
     else {
       return false;
     };
-    if let Some(read) = self.fill_read(fill) {
-      self.edge(order, read);
-    }
+    let read = self.fill_read(fill);
+    self.edge(order, read);
     let constant = self
       .frames
       .last()

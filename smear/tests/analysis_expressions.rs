@@ -2266,3 +2266,13 @@ fn a_cycle_the_evaluator_never_reaches() {
     found.diagnostics()
   );
 }
+
+#[test]
+fn a_name_under_an_operator_nothing_evaluates_is_no_need() {
+  assert_eq!(
+    codes(&analyze_text(
+      "const S: string = const { S + 1 }\ntype Query { ok: Int }\n"
+    )),
+    [INVALID_OP]
+  );
+}

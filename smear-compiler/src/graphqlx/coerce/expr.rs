@@ -606,11 +606,11 @@ impl Coercion<'_, '_, '_> {
     Ok(())
   }
 
-  /// Whether the expression `node` is still to be read where `base` is expected: where nothing is
-  /// evaluated, it is never read.
+  /// Whether the expression `node` is still to be read where `base` is expected. Where no operator
+  /// is evaluated it is never read, so no constant it names is needed.
   pub(super) fn expr_unread(&self, node: u32, base: Base) -> bool {
     ExprTarget::from_base(base)
-      .is_none_or(|target: ExprTarget| self.kept_expr(node, target).is_none())
+      .is_some_and(|target: ExprTarget| self.kept_expr(node, target).is_none())
   }
 
   /// What the expression `node` came to at `target`, when it was read there.
