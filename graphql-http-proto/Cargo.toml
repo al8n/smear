@@ -23,8 +23,8 @@ smear-compiler = { workspace = true, features = ["graphql"] }
 
 # fulmar's umbrella from crates.io. Its defaults (`std`, `websocket`, `trace`, `tokio`) are off, and
 # `tokio` would turn on its reactor. Every 0.0.x release is semver-incompatible with the last, so
-# the pin is exact; a later fulmar is a change of its own. `formdata` joins the list with uploads.
-fulmar = { version = "=0.0.1", default-features = false, features = ["websocket"] }
+# the pin is exact; a later fulmar is a change of its own.
+fulmar = { version = "=0.0.1", default-features = false, features = ["websocket", "formdata"] }
 
 # The two tiers turn `bytes_1` on and nothing else does: heap code needs it, and it links `alloc`
 # whatever its features, so as a required dependency it would put `alloc` into the build with no

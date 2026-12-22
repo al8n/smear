@@ -1,6 +1,7 @@
 use core::{num::NonZeroU32, time::Duration};
 
 use ::fulmar::proto::{
+  formdata::{Event as FormEvent, FormDataError},
   h1::{Error, Refusal},
   websocket::{connection::Event, frame::CloseCode, negotiation::Negotiated},
 };
@@ -92,4 +93,66 @@ fn a_websocket_has_the_limits_of_the_options() {
     let expected = (!admitted).then_some(CloseCode::MessageTooBig);
     assert_eq!(code, expected, "{options:?}");
   }
+}
+
+const FORM: &[u8] = b"multipart/form-data; boundary=b";
+
+/// A part named `name` with the content `content`, behind the delimiter that begins it.
+fn part(name: &str, content: &str) -> String {
+  format!("--b\r\nContent-Disposition: form-data; name={name}\r\n\r\n{content}\r\n")
+}
+
+/// How many parts of `body` a parser with the limits of `options` reads, and why it stops.
+fn parts(options: &Options, body: &str) -> (usize, Option<FormDataError>) {
+  let protos = Protos::new(options);
+  let mut parser = protos.form(FORM, protos.form_scratch()).unwrap();
+  let mut parts = 0;
+  let mut events = parser.feed(body.as_bytes());
+  while let Some(event) = events.next() {
+    match event {
+      Ok(FormEvent::Part(_)) => parts += 1,
+      Ok(_) => {}
+      Err(error) => return (parts, Some(error)),
+    }
+  }
+  (parts, None)
+}
+
+#[test]
+fn a_form_takes_its_limits_from_the_options() {
+  let options = || Options::new().with_max_uploads(1);
+  let three = part("a", "x").repeat(3) + "--b--\r\n";
+  assert_eq!(parts(&options(), &three), (3, None));
+  let four = part("a", "x").repeat(4) + "--b--\r\n";
+  assert_eq!(
+    parts(&options(), &four),
+    (3, Some(FormDataError::TooManyParts))
+  );
+
+  let limit = u64::try_from(three.len()).unwrap();
+  let exact = options().with_upload_total_max(limit);
+  assert_eq!(parts(&exact, &three), (3, None));
+  let short = options().with_upload_total_max(limit - 1);
+  assert_eq!(parts(&short, &three).1, Some(FormDataError::TotalTooLarge));
+
+  // The line's own end is a part of the head.
+  let head = "Content-Disposition: form-data; name=a\r\n";
+  let head = u32::try_from(head.len()).unwrap();
+  let exact = options().with_part_head_max(NonZeroU32::new(head).unwrap());
+  assert_eq!(parts(&exact, &three), (3, None));
+  let short = options().with_part_head_max(NonZeroU32::new(head - 1).unwrap());
+  assert!(matches!(
+    parts(&short, &three),
+    (0, Some(FormDataError::Framing(_)))
+  ));
+}
+
+#[test]
+fn the_scratch_comes_back() {
+  let protos = Protos::new(&Options::new());
+  let scratch = protos.form_scratch();
+  assert_eq!(scratch.len(), 8_192);
+  let place = scratch.as_ptr();
+  let parser = protos.form(FORM, scratch).unwrap();
+  assert_eq!(parser.into_scratch().as_ptr(), place);
 }

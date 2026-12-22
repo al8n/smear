@@ -898,7 +898,6 @@ impl Options {
   }
 
   /// Effective multipart body limit, at most `max_body_bytes`.
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn upload_total_max(&self) -> u64 {
     self.capped_by_max_body(self.upload_total_max)
   }
@@ -937,22 +936,18 @@ impl Options {
     self.ws_close_timeout
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn part_head_max(&self) -> NonZeroU32 {
     self.part_head_max
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn operations_max(&self) -> NonZeroU32 {
     self.operations_max
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn map_max(&self) -> NonZeroU32 {
     self.map_max
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn max_uploads(&self) -> u16 {
     self.max_uploads
   }
@@ -966,7 +961,6 @@ impl Options {
     }
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn upload_credit_max(&self) -> NonZeroU32 {
     self.upload_credit_max
   }
