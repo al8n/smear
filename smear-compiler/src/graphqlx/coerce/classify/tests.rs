@@ -32,6 +32,11 @@ const SOURCES: &[(&str, &str, &[&str])] = &[
     ],
   ),
   (
+    "choice.rs",
+    include_str!("../choice.rs"),
+    &["fits_leaf", "scan_expr", "unmatched_help", "tie_help"],
+  ),
+  (
     "constant.rs",
     include_str!("../constant.rs"),
     &["constant_at", "reads_names"],

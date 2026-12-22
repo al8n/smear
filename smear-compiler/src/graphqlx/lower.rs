@@ -307,7 +307,6 @@ pub(crate) fn lower<'p>(
   if !lowering.builder.names_refused() {
     lowering.lower_heads();
   }
-  lowering.values.reported_unknown = lowering.reported_unknown;
   lowering.values
 }
 

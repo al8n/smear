@@ -30,8 +30,8 @@ use crate::graphqlx::{
 };
 
 use super::{
-  Base, Coded, Coercion, Count, FloatBase, HeldSlot, Ident, Making, MismatchContext, Mode, Names,
-  NodeCount, NodeRead, Range, Refused, Scalar, Why,
+  Base, Coded, Coercion, Count, FloatBase, HeldSlot, Ident, Making, MemberIdent, MismatchContext,
+  Mode, Names, NodeCount, NodeRead, Range, Refused, Scalar, Why,
   bigint::{self, BigInt},
   constant::{ConstValKind, FloatRowSrc},
   number::{self, ExactFloat},
@@ -568,7 +568,7 @@ impl Coercion<'_, '_, '_> {
       ExprOutcome::Made(MadeExpr { nodes, root }) => {
         self.write_expr_rows(id, node, raw.after, tree, ty, mode, nodes);
         if let Some(last) = self.idents.last_mut() {
-          last.ident = root_ident(root);
+          last.ident = root_ident(root).map(MemberIdent::of);
         }
       }
       // A row is made in the walk alone, and nothing is only judged there.
@@ -671,7 +671,7 @@ impl Coercion<'_, '_, '_> {
     self.hold(
       slot,
       HeldSlot {
-        ident,
+        ident: ident.map(MemberIdent::of),
         given: false,
         open,
       },

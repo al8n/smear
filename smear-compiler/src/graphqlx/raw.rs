@@ -343,9 +343,6 @@ pub(crate) struct RawValues<'p> {
   /// reads, and coercion a value for each list a lone value stands for and for each value of a
   /// copy.
   pub(crate) budget: Counter,
-  /// The sources whose one `unknown-item` was said, by the walk or by lowering: a value of a type
-  /// no value has a meaning at yet is reported by coercion, once a source with every other.
-  pub(crate) reported_unknown: BTreeSet<u32>,
 }
 
 impl<'p> RawValues<'p> {
@@ -374,7 +371,6 @@ impl<'p> RawValues<'p> {
       arguments: Vec::new(),
       texts,
       budget: Counter::new(max_values),
-      reported_unknown: BTreeSet::new(),
     }
   }
 

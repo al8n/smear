@@ -293,6 +293,7 @@ impl Coercion<'_, '_, '_> {
         self.paths.types.len(),
         self.checked.len(),
         self.counts.len(),
+        self.choices.made(),
       ];
       built = self.derive_closure();
       debug_assert_eq!(
@@ -300,9 +301,10 @@ impl Coercion<'_, '_, '_> {
           self.paths.types.len(),
           self.checked.len(),
           self.counts.len(),
+          self.choices.made(),
         ],
         settled,
-        "the second build lists nothing and counts nothing"
+        "the second build lists nothing, counts nothing and chooses no member"
       );
     }
     self.judge_derived(&built.closure);

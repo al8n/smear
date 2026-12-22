@@ -1,10 +1,10 @@
-//! What a path names as a type where an interface's value is expected, whether a type implements an
-//! interface, and what is said of a head that names no type.
+//! What a path names as a type where an interface's value or a union's is expected, whether a type
+//! implements an interface, and what is said of a head that names no type.
 //!
 //! `= Impl` writes the type it names, as a head does: `Nest`, with a default for its one type
 //! parameter, writes `Nest<string>`, and nobody else may. A head is a row of the table of
 //! occurrences, which every check goes through, and a path is none. So what a path makes is listed
-//! when the path stands for a value of an interface, and the checks at each instantiation go
+//! when the path stands for a value of an interface or of a union, and the checks at each instantiation go
 //! through the list after the occurrences. A definition's own name makes its one type, each
 //! argument a default's fill; the name of an alias is an occurrence of that alias with nothing
 //! written, and makes each closed instantiation such an occurrence makes. A path that does not
@@ -16,6 +16,9 @@
 //! before anything asks. So the types those paths could make are found when the walk ends, in
 //! silence, and count as written there. They are candidates for that alone: nobody judges one, and
 //! nothing is said of a path that nobody reads as a type.
+//!
+//! Where a union is expected a path may name a member, of any kind, or a value of a member enum. So
+//! it is asked in silence what type it names, and only one that names a member is then read aloud.
 //!
 //! Which check reads a path first turns on nothing the author wrote, so nothing may show it: the
 //! `derived` module settles the list before anything is blamed, and nothing is listed after.
@@ -49,7 +52,7 @@ use super::Coercion;
 pub(super) enum PathNames {
   /// A type.
   Type(NamedType),
-  /// Something else than an object type, or an alias of a type.
+  /// Something else than what was wanted.
   Other,
   /// Nothing, or a type that cannot be built: what stops it was said at the path.
   Refused,
@@ -57,10 +60,19 @@ pub(super) enum PathNames {
   Stopped(Stop),
 }
 
+/// What a path is asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wanting {
+  /// An object type, or an alias, which may be of one: what stands for an interface.
+  Object,
+  /// A type of any kind: a union's member.
+  Member,
+}
+
 /// A type a path names: [`PathNames::Type`]'s payload.
 #[derive(Clone, Copy)]
 pub(super) struct NamedType {
-  /// The definition the path names, an object type or an alias.
+  /// The definition the path names, a named type's or an alias's.
   def: DefId,
   /// The type, its type parameters filled by their defaults.
   pub(super) ty: TyId,
@@ -77,11 +89,15 @@ struct MadeType {
   written: u32,
 }
 
-/// What coercion keeps of the paths read as types where an interface's value is expected.
+/// What coercion keeps of the paths read as types where an interface's value or a union's is
+/// expected.
 #[derive(Default)]
 pub(super) struct Paths {
   /// What each path names, by its row.
   names: BTreeMap<u32, PathNames>,
+  /// The type each path asked about in silence names, or the limit that kept it from being built,
+  /// by its row: apart from `names`, since nothing was said of a path here.
+  silent: BTreeMap<u32, Result<Option<NamedType>, Stop>>,
   /// The rows of those that stand, and were listed.
   listed: BTreeSet<u32>,
   /// What `types` holds, each once.
@@ -163,20 +179,22 @@ fn spelled<'a>(
 impl<'p> Coercion<'_, 'p, '_> {
   // ---- What a path names ------------------------------------------------------------------------
 
-  /// What the path at `row` of `tree` names where an interface's value is expected: made once for a
-  /// path and kept by its row. What stops it is reported at the path, by whoever reads it first,
-  /// but once the list of what paths make is settled: the last pass asks in silence.
-  pub(super) fn path_type(&mut self, row: u32, tree: RawTree) -> PathNames {
-    if let Some(&kept) = self.paths.names.get(&row) {
+  /// What the path at `row` of `tree` names where `wanting` is wanted: made once for a path and
+  /// kept by its row. What stops it is reported at the path, by whoever reads it first, but once
+  /// the list of what paths make is settled: the last pass asks in silence.
+  pub(super) fn path_type(&mut self, row: u32, tree: RawTree, wanting: Wanting) -> PathNames {
+    if let Some(&kept) = self.paths.names.get(&row)
+      && !(matches!(kept, PathNames::Other) && wanting == Wanting::Member)
+    {
       return kept;
     }
-    let names = self.read_path_type(row, tree);
+    let names = self.read_path_type(row, tree, wanting);
     self.paths.names.insert(row, names);
     names
   }
 
   /// What [`path_type`](Self::path_type) answers, the first time it is asked.
-  fn read_path_type(&mut self, row: u32, tree: RawTree) -> PathNames {
+  fn read_path_type(&mut self, row: u32, tree: RawTree, wanting: Wanting) -> PathNames {
     let Some(path) = self.raw.paths.get(row as usize).copied() else {
       return PathNames::Refused;
     };
@@ -195,10 +213,14 @@ impl<'p> Coercion<'_, 'p, '_> {
       Resolved::Unresolved => return PathNames::Refused,
       Resolved::NonZero(_) | Resolved::Module(_) | Resolved::Param(_) => return PathNames::Other,
     };
-    if !matches!(
-      self.builder.def_kind(def),
-      Some(DefKind::Object | DefKind::Alias)
-    ) {
+    let wanted = match wanting {
+      Wanting::Object => matches!(
+        self.builder.def_kind(def),
+        Some(DefKind::Object | DefKind::Alias)
+      ),
+      Wanting::Member => self.is_type(def),
+    };
+    if !wanted {
       return PathNames::Other;
     }
     let at = self.path_at(path, tree);
@@ -215,32 +237,95 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
+  /// The type the path at `row` of `tree` names, asked in silence, and kept by the row apart from
+  /// what [`path_type`](Self::path_type) keeps: `None` when it names none, or one that cannot be
+  /// built, and nothing is said of either.
+  pub(super) fn silent_type(&mut self, row: u32, tree: RawTree) -> Result<Option<NamedType>, Stop> {
+    self.types.tick();
+    if let Some(&kept) = self.paths.silent.get(&row) {
+      return kept;
+    }
+    let named = self.read_silent_type(row, tree);
+    self.paths.silent.insert(row, named);
+    named
+  }
+
+  /// What [`silent_type`](Self::silent_type) answers, the first time it is asked.
+  fn read_silent_type(&mut self, row: u32, tree: RawTree) -> Result<Option<NamedType>, Stop> {
+    let Some(path) = self.raw.paths.get(row as usize).copied() else {
+      return Ok(None);
+    };
+    if path.written.is_none() {
+      return Ok(None);
+    }
+    let Resolved::Def(def) = self.type_in_silence(path, tree) else {
+      return Ok(None);
+    };
+    if !self.is_type(def) {
+      return Ok(None);
+    }
+    let ty = if self.builder.def_kind(def) != Some(DefKind::Alias)
+      && self.builder.type_param_count(def) == 0
+    {
+      // Its one type, which nothing has to fill.
+      Some(self.builder.intern_named(def, &[], false))
+    } else {
+      let at = self.path_at(path, tree);
+      self.bare_type(def, at, Door::Silent)?
+    };
+    Ok(ty.map(|ty: TyId| NamedType { def, ty }))
+  }
+
+  /// Whether `def` is a type, or an alias of one.
+  fn is_type(&self, def: DefId) -> bool {
+    match self.builder.def_kind(def) {
+      Some(
+        DefKind::Scalar
+        | DefKind::Object
+        | DefKind::Interface
+        | DefKind::Union
+        | DefKind::Enum
+        | DefKind::InputObject
+        | DefKind::Alias,
+      ) => true,
+      Some(DefKind::Directive | DefKind::Constant) | None => false,
+    }
+  }
+
   /// Lists what the path at `row` of `tree` makes, which names `named` and stands for a value of an
-  /// interface: once for a path, and nothing once the list is settled.
+  /// interface or of a union: once for a path, and nothing once the list is settled. An alias may
+  /// be of a list, which makes what it holds.
   pub(super) fn list_path(&mut self, row: u32, tree: RawTree, named: NamedType) {
     if self.paths.settled || !self.paths.listed.insert(row) {
       return;
     }
     let NamedType { def: names, ty } = named;
-    let (Some(path), Some(Shape::Named(def))) = (
-      self.raw.paths.get(row as usize).copied(),
-      self.builder.ty_shape(ty),
-    ) else {
+    let Some(path) = self.raw.paths.get(row as usize).copied() else {
       return;
     };
-    if self.builder.type_param_count(def) == 0 {
+    let alias = self.builder.def_kind(names) == Some(DefKind::Alias);
+    let generic = match self.builder.ty_shape(ty) {
+      Some(Shape::Named(def)) => (self.builder.type_param_count(def) > 0).then_some(def),
+      _ => None,
+    };
+    let listed = match self.builder.ty_shape(ty) {
+      Some(Shape::List(_)) => alias,
+      _ => generic.is_some(),
+    };
+    if !listed {
       return;
     }
     let at = self.path_at(path, tree);
-    self.builder.push_instantiation(def, ty);
-    let alias = self.builder.def_kind(names) == Some(DefKind::Alias);
+    if let Some(def) = generic {
+      self.builder.push_instantiation(def, ty);
+    }
     self.paths.uses.push(PathUse {
       at,
       ty,
       names: if alias {
         PathName::Alias(names)
       } else {
-        PathName::Named(def)
+        PathName::Named(names)
       },
     });
     let made = if alias {
@@ -251,7 +336,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       made_by(self.builder.so_far(), walk, named)
     } else {
       vec![MadeType {
-        def,
+        def: names,
         ty,
         written: 0,
       }]
@@ -275,7 +360,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// Where the whole of `path`, one of `tree`'s, is written.
-  fn path_at(&self, path: RawPath, tree: RawTree) -> Location {
+  pub(super) fn path_at(&self, path: RawPath, tree: RawTree) -> Location {
     let segments = self.raw.path_segments(path);
     match (segments.first(), segments.last()) {
       (Some(&(_, first)), Some(&(_, last))) => {
@@ -368,9 +453,9 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.written_whole = true;
   }
 
-  /// Counts as written what the path at `row` of `tree` could make, when it names a generic object
-  /// type with a default for each type parameter, or an alias of an object type with a default for
-  /// each of the alias's own: in silence, since the path may name an enum's value or a constant,
+  /// Counts as written what the path at `row` of `tree` could make, when it names a generic type
+  /// with a default for each type parameter, or an alias with a default for each of its own: a type
+  /// of any kind, since a union's member may be one. It is asked in silence, since the path may name an enum's value or a constant,
   /// and nothing is kept by it.
   fn candidate(&mut self, row: u32, tree: RawTree, walk: &mut Option<Derived<()>>) {
     let Some(path) = self.raw.paths.get(row as usize).copied() else {
@@ -382,25 +467,16 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Resolved::Def(names) = self.type_in_silence(path, tree) else {
       return;
     };
-    let alias = match self.builder.def_kind(names) {
-      Some(DefKind::Object) if self.builder.type_param_count(names) > 0 => false,
-      Some(DefKind::Alias) => true,
-      _ => return,
-    };
+    let alias = self.builder.def_kind(names) == Some(DefKind::Alias);
+    if !alias && (!self.is_type(names) || self.builder.type_param_count(names) == 0) {
+      return;
+    }
     let at = self.path_at(path, tree);
     let Ok(Some(ty)) = self.bare_type(names, at, Door::Silent) else {
       return;
     };
-    let Some(Shape::Named(def)) = self.builder.ty_shape(ty) else {
-      return;
-    };
-    if self.builder.def_kind(def) != Some(DefKind::Object)
-      || self.builder.type_param_count(def) == 0
-    {
-      return;
-    }
     if !alias {
-      let nullable = self.nullable(ty, def);
+      let nullable = self.nullable(ty, names);
       self.written.insert(nullable);
       return;
     }
@@ -414,7 +490,23 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// What `path`, one of `tree`'s, names as a type, in silence.
   fn type_in_silence(&self, path: RawPath, tree: RawTree) -> Resolved {
-    let Spelled { segments, param } = spelled(&*self.builder, &self.raw, path, tree);
+    self.resolved_in_silence(tree, path, spelled(&*self.builder, &self.raw, path, tree))
+  }
+
+  /// What the segments but the last of `path`, one of `tree`'s, name as a type, in silence: nothing
+  /// for a path of one.
+  pub(super) fn prefix_in_silence(&self, path: RawPath, tree: RawTree) -> Resolved {
+    let mut spelled = spelled(&*self.builder, &self.raw, path, tree);
+    spelled.segments.pop();
+    if spelled.segments.is_empty() {
+      return Resolved::Unresolved;
+    }
+    self.resolved_in_silence(tree, path, spelled)
+  }
+
+  /// What `spelled`, segments of `path`, one of `tree`'s, name as a type, in silence.
+  fn resolved_in_silence(&self, tree: RawTree, path: RawPath, spelled: Spelled<'_>) -> Resolved {
+    let Spelled { segments, param } = spelled;
     let request = Request {
       module: tree.module,
       source: SourceId::new(tree.source),
@@ -428,7 +520,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// The tree the node `node` is of: each tree's nodes follow those of the tree before it.
-  fn tree_of(&self, node: u32) -> Option<RawTree> {
+  pub(super) fn tree_of(&self, node: u32) -> Option<RawTree> {
     let after = self
       .raw
       .trees

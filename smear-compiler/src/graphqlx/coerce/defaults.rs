@@ -12,6 +12,12 @@
 //! again. It is one fold over [`Class`], with no arm for the rest, so a form added to the language
 //! says here what it needs.
 //!
+//! What a node of a union needs turns on the member chosen for it, which a frame of the count finds.
+//! A question makes no choice itself, since the count asks it too: it goes on past each node that
+//! waits for one, answers that it waits, and names them all, and whoever asked has them made and
+//! asks again. An object literal's fields are met only once its member is known, so it is asked at
+//! most once more for each level of literals under a union.
+//!
 //! A question is asked once every type an occurrence writes is known, and so no answer turns on the
 //! order of a program: a written literal that leaves something out is queued by the walk and judged
 //! when it ends, a value read at an instantiation is counted later still, and each type's own
@@ -77,6 +83,10 @@ enum Need {
 enum Answer {
   /// It is being answered: a need of it that leads back here is not met.
   Open,
+  /// What it needs turns on a union's member that is not chosen yet, and nothing it was seen to
+  /// need is not met. It is kept for the question being asked alone, so that a need met twice in it
+  /// is read once.
+  Waits,
   /// Everything it needs has a default.
   Met,
   /// Something it needs has none.
@@ -101,6 +111,28 @@ struct Needed {
   link: Option<Link>,
 }
 
+/// Whether a need is met.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Told {
+  /// It is.
+  Met,
+  /// It is not.
+  Unmet,
+  /// Not known: it turns on the choices in `Choices::awaited`, which are to be made first.
+  Wait,
+}
+
+/// What a value leaves to types' defaults.
+#[derive(Clone, Copy)]
+pub(super) enum Leaves {
+  /// Nothing that has none.
+  Nothing,
+  /// This, which has none.
+  Missing(Missing),
+  /// Not known: it turns on the choices in `Choices::awaited`, which are to be made first.
+  Wait,
+}
+
 /// What reading the needs of one says at once.
 #[derive(Clone, Copy)]
 enum Known {
@@ -109,6 +141,9 @@ enum Known {
   /// It is not met: something it needs has no default, and is the last need given when it is a
   /// type. So it says too where no more may be looked at, which only a search's sink says.
   Unmet,
+  /// Not all it needs is known: a node of it waits for the choice of a union's member. What was
+  /// given stands all the same, and one that is not met answers for it.
+  Wait,
 }
 
 /// What a type says of its default at once.
@@ -210,6 +245,19 @@ struct Against {
   node: u32,
   /// The type.
   ty: Option<TyId>,
+  /// Whether its head was read already.
+  headed: bool,
+}
+
+impl Against {
+  /// `node` against `ty`, its head to be read.
+  const fn of(node: u32, ty: Option<TyId>) -> Self {
+    Self {
+      node,
+      ty,
+      headed: false,
+    }
+  }
 }
 
 /// A need being answered.
@@ -217,6 +265,8 @@ struct Against {
 struct Answering {
   /// The need.
   need: Need,
+  /// Whether it, or a need of it answered already, waits for a choice.
+  waits: bool,
   /// Where its own needs start among those pending.
   base: usize,
 }
@@ -281,6 +331,9 @@ struct Found {
 pub(super) struct Defaults {
   /// Each need asked for so far.
   answers: BTreeMap<Need, Answer>,
+  /// The needs among them that wait for a choice, which the question being asked lets go when it
+  /// ends.
+  waiting: Vec<Need>,
   /// The needs being answered, each needed by the one before it.
   answering: Vec<Answering>,
   /// What they need that is still to be asked.
@@ -299,15 +352,28 @@ pub(super) struct Defaults {
   missing: BTreeMap<Reading, CountedMissing>,
 }
 
+/// Marks the need on top of `answering` as one that waits for a choice.
+fn wait_on(answering: &mut [Answering]) {
+  if let Some(top) = answering.last_mut() {
+    top.waits = true;
+  }
+}
+
 impl Coercion<'_, '_, '_> {
   // ---- Which types have a default ---------------------------------------------------------------
 
   /// Whether `need` is met, on an explicit stack: kept once it is known. A limit that stops it
   /// keeps nothing of what was open, so that no type has no default because a budget ended.
-  fn has_default(&mut self, need: Need) -> Result<bool, Stop> {
+  ///
+  /// It makes no choice of a union's member, since the count asks it. It goes on past a node that
+  /// waits for one: one need that is not met answers the question whatever the others say, and else
+  /// every choice it met is asked for at once. Whoever asks lets go of what waited, with
+  /// [`settle_waits`](Self::settle_waits), once the whole question is asked.
+  fn has_default(&mut self, need: Need) -> Result<Told, Stop> {
     match self.defaults.answers.get(&need) {
-      Some(Answer::Met) => return Ok(true),
-      Some(Answer::Unmet | Answer::Open) => return Ok(false),
+      Some(Answer::Met) => return Ok(Told::Met),
+      Some(Answer::Unmet | Answer::Open) => return Ok(Told::Unmet),
+      Some(Answer::Waits) => return Ok(Told::Wait),
       None => {}
     }
     let mut answering = core::mem::take(&mut self.defaults.answering);
@@ -315,7 +381,8 @@ impl Coercion<'_, '_, '_> {
     answering.clear();
     pending.needs.clear();
     let answered = self.answer(need, &mut answering, &mut pending);
-    // What is left open is settled by what ended it: not met, or not known.
+    // What is left open is settled by what ended it: not met, or not known. Nothing is left where
+    // all was read.
     for &Answering { need, .. } in &answering {
       if answered.is_ok() {
         self.defaults.answers.insert(need, Answer::Unmet);
@@ -328,6 +395,20 @@ impl Coercion<'_, '_, '_> {
     answered
   }
 
+  /// Lets go of the needs that wait for a choice, when the question that met them ends: what they
+  /// need is known once the choice is made. The choices themselves are let go too, unless the
+  /// answer `waits` for them: one that was answered without them is not asked for.
+  fn settle_waits(&mut self, waits: bool) {
+    if !waits {
+      self.choices.awaited.clear();
+    }
+    for need in core::mem::take(&mut self.defaults.waiting) {
+      if self.defaults.answers.get(&need) == Some(&Answer::Waits) {
+        self.defaults.answers.remove(&need);
+      }
+    }
+  }
+
   /// Answers `need` and each need it waits for, leaving in `answering` those still open when one is
   /// not met, or a limit stops it: every need is a conjunction, so what is not met settles each
   /// that waits for it.
@@ -336,26 +417,38 @@ impl Coercion<'_, '_, '_> {
     need: Need,
     answering: &mut Vec<Answering>,
     pending: &mut Sink,
-  ) -> Result<bool, Stop> {
+  ) -> Result<Told, Stop> {
+    let mut told = Told::Met;
     let mut next = Some(need);
     loop {
       self.types.tick();
       if let Some(need) = next.take() {
         self.defaults.answers.insert(need, Answer::Open);
+        let base = pending.needs.len();
         answering.push(Answering {
           need,
-          base: pending.needs.len(),
+          waits: false,
+          base,
         });
-        if let Known::Unmet = self.needs(need, pending)? {
-          return Ok(false);
+        match self.needs(need, pending)? {
+          Known::Unmet => return Ok(Told::Unmet),
+          Known::Nothing => {}
+          Known::Wait => wait_on(answering),
         }
       }
-      let Some(&Answering { need, base }) = answering.last() else {
-        return Ok(true);
+      let Some(&Answering { need, waits, base }) = answering.last() else {
+        return Ok(told);
       };
       if pending.needs.len() <= base {
-        self.defaults.answers.insert(need, Answer::Met);
         answering.pop();
+        if waits {
+          self.defaults.answers.insert(need, Answer::Waits);
+          self.defaults.waiting.push(need);
+          wait_on(answering);
+          told = Told::Wait;
+        } else {
+          self.defaults.answers.insert(need, Answer::Met);
+        }
         continue;
       }
       let Some(Needed { need, .. }) = pending.needs.pop() else {
@@ -363,7 +456,8 @@ impl Coercion<'_, '_, '_> {
       };
       match self.defaults.answers.get(&need) {
         Some(Answer::Met) => {}
-        Some(Answer::Open | Answer::Unmet) => return Ok(false),
+        Some(Answer::Waits) => wait_on(answering),
+        Some(Answer::Open | Answer::Unmet) => return Ok(Told::Unmet),
         None => next = Some(need),
       }
     }
@@ -635,7 +729,9 @@ impl Coercion<'_, '_, '_> {
   // ---- What a written default leaves to types' defaults -----------------------------------------
 
   /// Gives `sink` what the default `key` reads needs: each field an object literal of it leaves
-  /// out, at any depth. What a leaf, a constant or a node that does not fit is needs nothing.
+  /// out, at any depth. What a leaf, a constant or a node that does not fit is needs nothing. A
+  /// node whose member of a union is not chosen yet is passed: the choice is awaited, and what the
+  /// rest needs is given all the same.
   fn written_needs(&mut self, key: Reading, sink: &mut Sink) -> Result<Known, Stop> {
     let read = key.read();
     let Some(tree) = self.raw_tree(read) else {
@@ -643,11 +739,9 @@ impl Coercion<'_, '_, '_> {
     };
     // Read as it is written, its own bytes paid.
     let paid = self.owned_reading(key.tree()) != Some(key);
-    let mut stack: Vec<Against> = vec![Against {
-      node: tree.root,
-      ty: key.ty(),
-    }];
-    while let Some(Against { node, ty }) = stack.pop() {
+    let mut known = Known::Nothing;
+    let mut stack: Vec<Against> = vec![Against::of(tree.root, key.ty())];
+    while let Some(Against { node, ty, headed }) = stack.pop() {
       self.types.tick();
       if !sink.look() {
         return Ok(Known::Unmet);
@@ -660,13 +754,19 @@ impl Coercion<'_, '_, '_> {
         read,
         ty,
         forbid: Forbid::Nothing,
+        headed,
+        trial: false,
       }) {
+        Class::Waits(choice) => {
+          self.choices.awaited.insert(choice);
+          known = Known::Wait;
+        }
         Class::Object(object) => {
           if let Known::Unmet = self.object_needs(node, object, ty, key, sink, &mut stack)? {
             return Ok(Known::Unmet);
           }
         }
-        Class::Variant(Variant { member, under }) => {
+        Class::Variant(Variant { member, under, .. }) => {
           let held = self.builder.intern_nullness(member, true);
           match under {
             Under::Own => {
@@ -687,9 +787,11 @@ impl Coercion<'_, '_, '_> {
                 return Ok(Known::Unmet);
               }
             }
-            Under::Value(inner) => stack.push(Against {
-              node: inner,
+            Under::Value(inner) => stack.push(Against::of(inner, Some(held))),
+            Under::Same => stack.push(Against {
+              node,
               ty: Some(held),
+              headed: true,
             }),
             Under::Fields(object) => {
               if let Known::Unmet =
@@ -700,7 +802,7 @@ impl Coercion<'_, '_, '_> {
             }
           }
         }
-        Class::Ascribed(Ascribed { inner, .. }) => stack.push(Against { node: inner, ty }),
+        Class::Ascribed(Ascribed { inner, .. }) => stack.push(Against::of(inner, ty)),
         Class::Stopped(stop) => return Err(stop),
         Class::List(element) | Class::Set(element) => {
           let types = MapTypes {
@@ -713,10 +815,7 @@ impl Coercion<'_, '_, '_> {
         Class::Lone(element) => {
           let ListLevels { element: under, .. } = self.list_levels(element);
           if !self.is_list(under) {
-            stack.push(Against {
-              node,
-              ty: Some(under),
-            });
+            stack.push(Against::of(node, Some(under)));
           }
         }
         Class::Leaf(_)
@@ -730,7 +829,7 @@ impl Coercion<'_, '_, '_> {
         | Class::Unfit(_) => {}
       }
     }
-    Ok(Known::Nothing)
+    Ok(known)
   }
 
   /// Gives `sink` what the object literal `node` of the default `key`, made against `object` and of
@@ -769,10 +868,7 @@ impl Coercion<'_, '_, '_> {
       let Some(set) = self.set_fields.get(at as usize).copied() else {
         break;
       };
-      stack.push(Against {
-        node: set.node,
-        ty: self.under(set.field, env)?.ty,
-      });
+      stack.push(Against::of(set.node, self.under(set.field, env)?.ty));
     }
     Ok(Known::Nothing)
   }
@@ -790,10 +886,10 @@ impl Coercion<'_, '_, '_> {
     let mut odd = false;
     while child < after {
       self.types.tick();
-      stack.push(Against {
-        node: child,
-        ty: Some(if odd { types.value } else { types.key }),
-      });
+      stack.push(Against::of(
+        child,
+        Some(if odd { types.value } else { types.key }),
+      ));
       odd = !odd;
       let next = self
         .raw
@@ -879,51 +975,67 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// The first field, in member order, that a literal of `def` made against `ty`, setting `fields`,
-  /// leaves out and that has no default.
+  /// leaves out and that has no default. While a field before it waits for a choice it may be the
+  /// first, so the choices are asked for, and what comes after is looked at for more of them.
   pub(super) fn first_missing(
     &mut self,
     def: DefId,
     ty: TyId,
     fields: Fields,
-  ) -> Result<Option<Missing>, Stop> {
+  ) -> Result<Leaves, Stop> {
+    let left = self.find_missing(def, ty, fields);
+    self.settle_waits(matches!(left, Ok(Leaves::Wait)));
+    left
+  }
+
+  /// What [`first_missing`](Self::first_missing) answers.
+  fn find_missing(&mut self, def: DefId, ty: TyId, fields: Fields) -> Result<Leaves, Stop> {
+    let mut left = Leaves::Nothing;
     let mut omitted = self.omitted(def, fields);
     while let Some(field) = self.next_omitted(&mut omitted)? {
       let need = match self.field_need(def, Some(ty), field)? {
         FieldNeed::Nothing => continue,
         FieldNeed::Unmet(need) => need,
-        FieldNeed::Need(need) => {
-          if self.has_default(need)? {
+        FieldNeed::Need(need) => match self.has_default(need)? {
+          Told::Met => continue,
+          Told::Wait => {
+            left = Leaves::Wait;
             continue;
           }
-          Some(need)
-        }
+          Told::Unmet => Some(need),
+        },
       };
-      return Ok(Some(Missing {
-        def,
-        field: Some(field),
-        need,
-      }));
+      if let Leaves::Nothing = left {
+        return Ok(Leaves::Missing(Missing {
+          def,
+          field: Some(field),
+          need,
+        }));
+      }
     }
-    Ok(None)
+    Ok(left)
   }
 
-  /// What `member`, a non-null object type that a bare path names for its own default, needs, when
-  /// it has none.
-  pub(super) fn missing_own(&mut self, member: TyId) -> Result<Option<Missing>, Stop> {
+  /// What `member`, a non-null type that a bare path names for its own default, needs, when it has
+  /// none.
+  pub(super) fn missing_own(&mut self, member: TyId) -> Result<Leaves, Stop> {
     let need = match self.given(member) {
-      Given::Met => return Ok(None),
+      Given::Met => return Ok(Leaves::Nothing),
       Given::Unmet => Need::Ty(member),
       Given::Ask(need) => {
-        if self.has_default(need)? {
-          return Ok(None);
+        let told = self.has_default(need);
+        self.settle_waits(matches!(told, Ok(Told::Wait)));
+        match told? {
+          Told::Met => return Ok(Leaves::Nothing),
+          Told::Wait => return Ok(Leaves::Wait),
+          Told::Unmet => need,
         }
-        need
       }
     };
     let Some(Shape::Named(def)) = self.builder.ty_shape(member) else {
-      return Ok(None);
+      return Ok(Leaves::Nothing);
     };
-    Ok(Some(Missing {
+    Ok(Leaves::Missing(Missing {
       def,
       field: None,
       need: Some(need),
@@ -1012,15 +1124,22 @@ impl Coercion<'_, '_, '_> {
         continue;
       };
       let at = Location::new(tree.source, raw.span);
-      let missing = match leaning {
-        Leaning::Object(LeaningObject {
-          def, ty, fields, ..
-        }) => self.first_missing(def, ty, fields),
-        Leaning::Own(LeaningPath { member, .. }) => self.missing_own(member),
+      let missing = loop {
+        let left = match leaning {
+          Leaning::Object(LeaningObject {
+            def, ty, fields, ..
+          }) => self.first_missing(def, ty, fields),
+          Leaning::Own(LeaningPath { member, .. }) => self.missing_own(member),
+        };
+        // Each choice it waits for is made, and kept: a level of what it needs is known more.
+        match left {
+          Ok(Leaves::Wait) => self.make_awaited(),
+          left => break left,
+        }
       };
       match missing {
-        Ok(None) => {}
-        Ok(Some(missing)) => {
+        Ok(Leaves::Nothing | Leaves::Wait) => {}
+        Ok(Leaves::Missing(missing)) => {
           let message = format!("this value {}", self.missing_text(missing));
           if let Some(reading) = self.owned_reading(dense(index)) {
             self.report_missing(at, message, reading, missing, None);
@@ -1050,15 +1169,44 @@ impl Coercion<'_, '_, '_> {
         Given::Met => true,
         Given::Unmet => false,
         Given::Ask(need) if stopped => self.defaults.answers.get(&need) == Some(&Answer::Met),
-        Given::Ask(need) => self.has_default(need).unwrap_or_else(|stop: Stop| {
-          stopped = true;
-          self.report_unanswered(ty, stop);
-          false
-        }),
+        Given::Ask(need) => match self.answered(need) {
+          Ok(met) => met,
+          Err(stop) => {
+            stopped = true;
+            self.report_unanswered(ty, stop);
+            false
+          }
+        },
       };
       self.builder.set_ty_has_default(ty, has);
       index = index.saturating_add(1);
     }
+  }
+
+  /// Whether `need` is met, each choice of a union's member it turns on made as it is met.
+  fn answered(&mut self, need: Need) -> Result<bool, Stop> {
+    loop {
+      let told = self.has_default(need);
+      self.settle_waits(matches!(told, Ok(Told::Wait)));
+      match told? {
+        Told::Met => return Ok(true),
+        Told::Unmet => return Ok(false),
+        Told::Wait => self.make_awaited(),
+      }
+    }
+  }
+
+  /// Whether `node` stands in a definition's own default, which ends its item: a name followed by
+  /// `{` there would begin the next.
+  pub(super) fn ends_item(&self, node: u32) -> bool {
+    let after = self
+      .raw
+      .trees
+      .partition_point(|tree: &RawTree| tree.root <= node);
+    after
+      .checked_sub(1)
+      .and_then(|tree: usize| self.defaults.owners.get(&dense(tree)))
+      .is_some_and(|owner: &Link| matches!(owner, Link::Def(_)))
   }
 
   // ---- What is reported -------------------------------------------------------------------------
@@ -1242,8 +1390,10 @@ impl Coercion<'_, '_, '_> {
       }
       if self.defaults.answers.get(&need) == Some(&Answer::Unmet) {
         sink.needs.clear();
-        // Whatever it knows at once, and wherever a limit once stopped it, what it gave stands.
+        // Whatever it knows at once, and wherever a limit once stopped it, what it gave stands. No
+        // choice is made for a report.
         let _ = self.needs(need, &mut sink);
+        self.choices.awaited.clear();
         for &Needed { need, link } in &sink.needs {
           if seen.insert(need) {
             reached.push(Reached {

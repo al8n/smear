@@ -41,6 +41,12 @@
 //! type once, the way to each, and each type two of the union's own members both give. A type's
 //! members are read under its arguments, which derives types, so it costs steps, which the phase
 //! that asks pays from its own budget.
+//!
+//! A value of a union is a value of one of those members, and may name one of a hundred thousand in
+//! a few bytes. So what tells which is made with the flattening, and paid by its steps: where each
+//! type stands ([`Types::flat_place`]), and which members are interfaces
+//! ([`Types::flat_interfaces`]). Where an enum's value stands ([`Types::flat_enum`]) is made when
+//! it is first asked. No reader goes through the members to find one.
 
 use std::{
   collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -50,7 +56,8 @@ use std::{
 
 use crate::{
   graphqlx::{
-    DefId, DefKind, Model, NamedTy, SourceMap, TyId, TyKind, TypeExprId, TypeParamRef,
+    DefId, DefKind, MemberId, Model, NamedTy, SourceMap, Sym, TyId, TyKind, TypeExprId,
+    TypeParamRef,
     id::{PoolRange, dense},
     model::{ModelBuilder, Shape},
     positions::{Class, run},
@@ -213,7 +220,7 @@ impl UnionFacts {
   /// What the flattened members of `def` that name no type parameter refuse.
   #[allow(
     dead_code,
-    reason = "read by the choice of a member for a value, which no value of a union has yet"
+    reason = "read where a union's own default is judged, which none has a meaning for yet"
   )]
   pub(crate) fn written_sides(&self, def: DefId) -> Sides {
     self
@@ -292,14 +299,45 @@ pub(crate) struct Flat {
   unions: PoolRange,
   /// What two of its own members both give, of [`Flats::repeats`].
   repeats: PoolRange,
+  /// Where each type of the two stands, by the type, of [`Flats::places`].
+  places: PoolRange,
+  /// The members that are interfaces, of [`Flats::interfaces`].
+  interfaces: PoolRange,
+  /// Whether it has a member, and none of them is a union.
+  whole: bool,
+}
+
+/// Where a type stands in a flattened union.
+#[derive(Clone, Copy)]
+pub(crate) enum FlatPlace {
+  /// Among its members, at this place.
+  Member(u32),
+  /// Among the unions passed on the way to them, at this place.
+  Union(u32),
+}
+
+/// A type, and where it stands in a flattened union.
+#[derive(Clone, Copy)]
+struct Placed {
+  /// The type, without its `!`.
+  ty: TyId,
+  /// Where it stands.
+  place: FlatPlace,
+}
+
+/// An enum's value, by its name, among the members of a flattened union.
+#[derive(Clone, Copy)]
+struct Named {
+  /// The value's name.
+  name: Sym,
+  /// The enum.
+  of: DefId,
+  /// The value.
+  value: MemberId,
 }
 
 /// One of them, or a union passed on the way.
 #[derive(Clone, Copy)]
-#[allow(
-  dead_code,
-  reason = "read where a value chooses a member, which none does yet"
-)]
 pub(crate) struct FlatMember {
   /// Its type, without its `!`. A union only when it cannot be flattened: on a cycle, or empty.
   pub(crate) ty: TyId,
@@ -309,10 +347,6 @@ pub(crate) struct FlatMember {
 
 /// One step of a way: the member taken at one level.
 #[derive(Clone, Copy)]
-#[allow(
-  dead_code,
-  reason = "read where a value chooses a member, which none does yet"
-)]
 pub(crate) struct FlatStep {
   /// The step before it; `None` in the union asked about.
   pub(crate) before: Option<u32>,
@@ -320,6 +354,8 @@ pub(crate) struct FlatStep {
   pub(crate) ty: TyId,
   /// Its place among that union's `Def::union_members()`.
   pub(crate) index: u32,
+  /// How many steps the way to it is, itself the last.
+  pub(crate) number: u32,
 }
 
 /// A type that two members of the union asked about both give.
@@ -346,6 +382,15 @@ pub(crate) struct Flats {
   repeats: Vec<Repeat>,
   /// The steps of every way, each after the step before it.
   steps: Vec<FlatStep>,
+  /// Where each type of each stands, a run for each in the types' order.
+  places: Vec<Placed>,
+  /// The members of each that are interfaces, a run for each.
+  interfaces: Vec<FlatMember>,
+  /// The values of the enums among the members of each asked for one, a run for each in the names'
+  /// order, each name once.
+  values: Vec<Named>,
+  /// Each such run, by where the members it was made of start.
+  named: BTreeMap<u32, PoolRange>,
 }
 
 /// How long each of [`Flats`]' pools is.
@@ -368,17 +413,60 @@ impl Flats {
     }
   }
 
-  /// What was pushed since the pools were as long as `start`.
-  fn since(&self, start: Ends) -> Flat {
+  /// What was pushed since the pools were as long as `start`, with where each type of it stands:
+  /// `builder` says which are interfaces, and which unions.
+  fn since(&mut self, builder: &ModelBuilder, start: Ends) -> Flat {
     let run = |start: usize, end: usize| PoolRange {
       start: dense(start),
       end: dense(end),
     };
     let end = self.ends();
+    let members = run(start.members, end.members);
+    let unions = run(start.unions, end.unions);
+    let kind = |member: &FlatMember| match builder.ty_shape(member.ty) {
+      Some(Shape::Named(def)) => builder.def_kind(def),
+      Some(_) | None => None,
+    };
+    let own = pooled(&self.members, members);
+    let whole = !own.is_empty()
+      && !own
+        .iter()
+        .any(|member: &FlatMember| kind(member) == Some(DefKind::Union));
+    let interfaces = self.interfaces.len();
+    self.interfaces.extend(
+      own
+        .iter()
+        .filter(|&member: &&FlatMember| kind(member) == Some(DefKind::Interface)),
+    );
+    let places = self.places.len();
+    self.places.extend(
+      own
+        .iter()
+        .zip(0..)
+        .map(|(member, at): (&FlatMember, u32)| Placed {
+          ty: member.ty,
+          place: FlatPlace::Member(at),
+        }),
+    );
+    self
+      .places
+      .extend(pooled(&self.unions, unions).iter().zip(0..).map(
+        |(union, at): (&FlatMember, u32)| Placed {
+          ty: union.ty,
+          place: FlatPlace::Union(at),
+        },
+      ));
+    // Each type is met once, so no two are of one.
+    if let Some(made) = self.places.get_mut(places..) {
+      made.sort_unstable_by_key(|placed: &Placed| placed.ty);
+    }
     Flat {
-      members: run(start.members, end.members),
-      unions: run(start.unions, end.unions),
+      members,
+      unions,
       repeats: run(start.repeats, end.repeats),
+      places: run(places, self.places.len()),
+      interfaces: run(interfaces, self.interfaces.len()),
+      whole,
     }
   }
 
@@ -426,7 +514,7 @@ impl Types {
     let start = self.flats.ends();
     match self.flatten(builder, steps, of) {
       Ok(()) => {
-        let flat = self.flats.since(start);
+        let flat = self.flats.since(builder, start);
         self.flats.kept.insert(of, Ok(flat));
         Ok(flat)
       }
@@ -441,19 +529,11 @@ impl Types {
   }
 
   /// The members of `flat`, each type once, in the order the unions write them.
-  #[allow(
-    dead_code,
-    reason = "asked where a value chooses a member, which none does yet"
-  )]
   pub(crate) fn flat_members(&self, flat: Flat) -> &[FlatMember] {
     pooled(&self.flats.members, flat.members)
   }
 
   /// The unions passed on the way to them, each type once, in the order they are met.
-  #[allow(
-    dead_code,
-    reason = "asked where a value chooses a member, which none does yet"
-  )]
   pub(crate) fn flat_unions(&self, flat: Flat) -> &[FlatMember] {
     pooled(&self.flats.unions, flat.unions)
   }
@@ -464,11 +544,94 @@ impl Types {
     pooled(&self.flats.repeats, flat.repeats)
   }
 
+  /// Where `ty`, nullable, stands among the members of `flat` and the unions passed on the way.
+  pub(crate) fn flat_place(&self, flat: Flat, ty: TyId) -> Option<FlatPlace> {
+    let places = pooled(&self.flats.places, flat.places);
+    let at = places
+      .binary_search_by_key(&ty, |placed: &Placed| placed.ty)
+      .ok()?;
+    places.get(at).map(|placed: &Placed| placed.place)
+  }
+
+  /// The members of `flat` that are interfaces, in order.
+  pub(crate) fn flat_interfaces(&self, flat: Flat) -> &[FlatMember] {
+    pooled(&self.flats.interfaces, flat.interfaces)
+  }
+
+  /// Whether `flat` has a member, and none of them is a union: one stays among them only when it is
+  /// on a cycle, or empty.
+  pub(crate) const fn flat_whole(&self, flat: Flat) -> bool {
+    flat.whole
+  }
+
+  /// The first enum among the members of `flat` that has a value named `name`, and that value: the
+  /// values are entered the first time one is asked for, a step of `steps` for each, and kept. A
+  /// budget that could not pay for them keeps nothing.
+  pub(crate) fn flat_enum(
+    &mut self,
+    builder: &ModelBuilder,
+    steps: &mut Counter,
+    flat: Flat,
+    name: Sym,
+  ) -> Result<Option<(DefId, MemberId)>, Stop> {
+    // One with no member shares where its members start with the next made, and has no enum.
+    if flat.members.start == flat.members.end {
+      return Ok(None);
+    }
+    let run = match self.flats.named.get(&flat.members.start) {
+      Some(&run) => run,
+      None => {
+        let start = self.flats.values.len();
+        for member in pooled(&self.flats.members, flat.members) {
+          let Some(Shape::Named(of)) = builder.ty_shape(member.ty) else {
+            continue;
+          };
+          if builder.def_kind(of) != Some(DefKind::Enum) {
+            continue;
+          }
+          for value in builder.def_members(of) {
+            if !steps.charge(1) {
+              self.flats.values.truncate(start);
+              return Err(Stop::Steps);
+            }
+            if let Some(name) = builder.member_name(value) {
+              self.flats.values.push(Named { name, of, value });
+            }
+          }
+        }
+        let mut made = self.flats.values.split_off(start);
+        // A stable sort: the first enum that has a name stays before the others that do.
+        made.sort_by_key(|named: &Named| named.name);
+        made.dedup_by_key(|named: &mut Named| named.name);
+        self.flats.values.append(&mut made);
+        let run = PoolRange {
+          start: dense(start),
+          end: dense(self.flats.values.len()),
+        };
+        self.flats.named.insert(flat.members.start, run);
+        run
+      }
+    };
+    let values = pooled(&self.flats.values, run);
+    Ok(
+      values
+        .binary_search_by_key(&name, |named: &Named| named.name)
+        .ok()
+        .and_then(|at: usize| values.get(at))
+        .map(|named: &Named| (named.of, named.value)),
+    )
+  }
+
+  /// How many steps the way whose last is `way` has.
+  pub(crate) fn flat_steps(&self, way: u32) -> u32 {
+    self
+      .flats
+      .steps
+      .get(way as usize)
+      .map_or(0, |step: &FlatStep| step.number)
+  }
+
   /// The steps to `way`, the outermost first.
-  #[allow(
-    dead_code,
-    reason = "asked where a value chooses a member, which none does yet"
-  )]
   pub(crate) fn flat_way(&self, way: u32) -> Vec<FlatStep> {
     let mut steps: Vec<FlatStep> = Vec::new();
     let mut at = Some(way);
@@ -561,10 +724,12 @@ impl Types {
         continue;
       }
       let way = dense(self.flats.steps.len());
+      let before = level.before.map_or(0, |step: u32| self.flat_steps(step));
       self.flats.steps.push(FlatStep {
         before: level.before,
         ty,
         index: member.index,
+        number: before.saturating_add(1),
       });
       let flat = FlatMember { ty, way };
       let facts = builder.so_far().unions();
