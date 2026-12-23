@@ -253,8 +253,8 @@ impl CodegenOptions {
   ///
   /// Each object and each interface that a run writes has one for each of its fields with arguments, one
   /// that the run's plan leaves out too. It is built as an input object of those fields is. An argument
-  /// that names a type parameter of the type, and [`with_serde`](Self::with_serde) beside this, are
-  /// `smear::codegen::unsupported` in this release.
+  /// that names a type parameter of the type is `smear::codegen::unsupported` in this release. A plugin that
+  /// answers [`needs_arguments`](crate::Plugin::needs_arguments) turns these on by itself.
   #[must_use]
   pub fn with_arguments(mut self, arguments: Option<ArgumentOptions>) -> Self {
     self.arguments = arguments;
@@ -410,8 +410,8 @@ pub(crate) enum DeriveKind {
 ///
 /// Every name is the schema's: a field, a variant and the `__typename` of a union are written as the
 /// schema writes them, whatever Rust calls them. An absent value is written as `null`. A field of an
-/// input that has a default in the schema reads a missing value as it; a field of an object does
-/// not, since there a missing value means null or not selected.
+/// input, or an argument, that has a default in the schema reads a missing value as it; a field of an
+/// object does not, since there a missing value means null or not selected.
 ///
 /// A union of objects and an interface's value enum are told by `__typename`, so each holds objects of
 /// different schema names. A union with an input object among its members is written as the OneOf

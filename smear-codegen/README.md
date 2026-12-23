@@ -44,8 +44,11 @@ Each object and each interface has its own for a field that both declare: an obj
 state other defaults. A field that the run's plan leaves out has one too, since a resolver answers it. A
 type that the run does not write has none.
 
-An argument that names a type parameter of the type is `smear::codegen::unsupported` in this release, and
-so is `with_serde` beside these structs.
+`@rust` stands on an argument as on an input field, with `name`, `item`, `default` and `presence`. The
+hooks of a generator are `arguments` and `argument`, apart from `object` and `field`. A plugin reads the
+structs with `PluginCx::arguments`, and `Plugin::needs_arguments` turns them on by itself.
+
+An argument that names a type parameter of the type is `smear::codegen::unsupported` in this release.
 
 ## Generics
 
@@ -148,7 +151,7 @@ a type is `Default`, and an attribute for each field of it.
 `CodegenOptions::with_serde(Some(SerdeOptions::new()))` makes every item serde's `Serialize` and
 `Deserialize`, in the JSON that GraphQL speaks: the schema's names, `null` for an absent value, and a
 union of objects or an interface's value told by `__typename`. A union with an input object among its
-members is the OneOf input object it stands for, one key and its value: `{"byName": {…}}`. A field of an input with a default in the schema
+members is the OneOf input object it stands for, one key and its value: `{"byName": {…}}`. A field of an input, or an argument, with a default in the schema
 reads a missing value as it; a field of an object does not. A field with a default in the schema and
 one of `@rust` reads as Rust's.
 

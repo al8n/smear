@@ -1,9 +1,9 @@
 use std::panic::{self, AssertUnwindSafe};
 
 use smear_codegen::{
-  ArgumentOptions, Base, BaseForm, CodegenOptions, Derives, Downstream, ExternPackage, GenCx,
-  Generator, HeldType, Item, ItemBody, Items, MemberState, PerDefinition, Plan, Plugin, PluginCx,
-  Position, Run, RustType, Scalar, SerdeOptions, TypeInfo, Written,
+  Base, BaseForm, CodegenOptions, Derives, Downstream, ExternPackage, GenCx, Generator, HeldType,
+  Item, ItemBody, Items, MemberState, PerDefinition, Plan, Plugin, PluginCx, Position, Run,
+  RustType, Scalar, SerdeOptions, TypeInfo, Written,
   build::{self, Directory, Runs, Schema},
   graphqlx::{Def, DefId, Layout, Limits, MemberId, Namespace, Options, Tier, schema},
   quote::{format_ident, quote},
@@ -88,6 +88,38 @@ impl Plugin for Columns {
     .fold(Items::new(), |items, added| {
       items.with(Item::syn(def.location(), added))
     })
+  }
+}
+
+/// Writes a trait for each field with arguments, whose one method takes them.
+struct Answers;
+
+impl Plugin for Answers {
+  fn name(&self) -> &str {
+    "answers"
+  }
+
+  fn needs_arguments(&self) -> bool {
+    true
+  }
+
+  fn items(&self, cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+    let mut items = Items::new();
+    for &field in cx.members(def.id()) {
+      let (Some(held), Some(path)) = (cx.arguments(field), cx.arguments_path(field)) else {
+        continue;
+      };
+      let name = format_ident!("Answers{}", held.ident());
+      items.push(Item::syn(
+        def.location(),
+        parse_quote! {
+          pub trait #name {
+            fn answer(&self, args: &#path) -> ::std::string::String;
+          }
+        },
+      ));
+    }
+    items
   }
 }
 
@@ -729,15 +761,15 @@ fn main() {
     .map(drop)
   });
 
-  // The `arguments` tree: a struct for the arguments of each field.
+  // The `arguments` tree: a struct for the arguments of each field, which a plugin turns on, under serde.
   let arguments_dir = Directory::read("app", "schemas/arguments", Layout::Flat, Tier::Std)
     .expect("schemas/arguments is readable");
   arguments_dir
     .rerun_if_changed()
     .expect("cargo reads rerun-if-changed lines");
-  let arguments_gen = Base::new(CodegenOptions::new().with_arguments(Some(ArgumentOptions::new())));
+  let arguments_gen = Base::new(CodegenOptions::new().with_serde(Some(SerdeOptions::new())));
   let arguments_pkg = arguments_dir.package();
-  let arguments_schema = Schema::new(&arguments_gen, &arguments_pkg, &[]);
+  let arguments_schema = Schema::new(&arguments_gen, &arguments_pkg, &[]).with_plugins(&[&Answers]);
   tree(&mut failed, "arguments", || {
     build::write(
       &arguments_schema,

@@ -13,10 +13,7 @@ use crate::{
   base::RustAttrs,
   docs::of_arguments,
   fragment::LIMIT,
-  kinds::{
-    object::{named_struct, with_members},
-    serde,
-  },
+  kinds::object::{named_struct, with_members},
   names::is_camel_case,
   outline::Whose,
   types::{generics::named_params, position_repr},
@@ -52,12 +49,6 @@ pub(crate) fn refused(
   field: Member<'_>,
 ) -> BTreeSet<MemberId> {
   let (model, rust_attrs) = (cx.model(), cx.tables().rust_attrs());
-  if serde::switched(cx.options()).is_some() {
-    cx.unsupported(
-      field.location(),
-      "the struct of a field's arguments does not derive serde's traits in this release",
-    );
-  }
   let mut refused = BTreeSet::new();
   for &argument in cx.tables().outline().arguments_of(field.id()) {
     if !params_named(model, rust_attrs, owner, &[argument]).is_empty() {

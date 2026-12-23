@@ -3,7 +3,7 @@ enum Order {
   OLDEST
 }
 
-scalar Cursor @extern(lang: "rust", type: "crate::facts_types::Url")
+scalar Cursor @extern(lang: "rust", type: "::std::string::String")
 
 input Range {
   from: Int

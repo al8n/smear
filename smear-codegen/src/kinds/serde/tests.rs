@@ -5,7 +5,8 @@ use tokora::diagnostic::Diagnose;
 use vitrina_codegen::VariantModel;
 
 use crate::{
-  CodegenOptions, Derives, DiagnosticKind, ExternPackage, GenCx, Generator, Plan, SerdeOptions,
+  ArgumentOptions, CodegenOptions, Derives, DiagnosticKind, ExternPackage, GenCx, Generator, Plan,
+  SerdeOptions,
   test_support::{analyze_with_base, generate, generate_with, run_with},
 };
 
@@ -597,4 +598,27 @@ fn two_implementors_of_one_name_are_refused() {
   let analysis = analyze_with_base(&[("schema.graphqlx", text)], &off);
   let output = generate(&analysis, &off);
   assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+}
+
+#[test]
+fn the_declaring_types_bounds_are_not_its_arguments() {
+  let options = plain().with_arguments(Some(ArgumentOptions::new()));
+  let items = items(
+    "type Page<T> { v: T  n(a: Int, inOrder: Int! = 1): Int }\n",
+    &options,
+  );
+  bound(&items, "Page");
+  let (attrs, derives) = item(&items, "PageNArgs");
+  assert!(attrs.is_empty(), "{attrs:?}");
+  assert!(
+    derives.contains("::serde::Serialize") && derives.contains("::serde::Deserialize"),
+    "{derives}"
+  );
+  // The schema's name, and the default that a missing value reads as.
+  let attrs = part(&items, "PageNArgs", "in_order").concat();
+  assert!(attrs.contains("rename=\"inOrder\""), "{attrs}");
+  assert!(
+    attrs.contains("default=\"super::app::PageNArgs::__default_in_order\""),
+    "{attrs}"
+  );
 }

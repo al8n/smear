@@ -133,7 +133,8 @@ fn read_as_same(items: &[Item], name: &str) -> Vec<String> {
 #[test]
 fn it_is_built_as_an_input_object_is() {
   let switches = on().with_default_impls(true).with_schema_defaults(true);
-  for options in [on(), switches] {
+  let serde = on().with_serde(Some(SerdeOptions::new()));
+  for options in [on(), switches, serde] {
     let items = app(silent(&output(ALIKE, &options)));
     let (same, arguments) = (
       read_as_same(&items, "Same"),
@@ -257,16 +258,6 @@ fn an_argument_that_names_a_type_parameter_is_refused() {
     &[at("a(x"), at("b(x"), at("c(x")],
   );
   silent(&output(text, &waive_query_root()));
-}
-
-#[test]
-fn serde_beside_it_is_refused() {
-  let text = "type Q { f(a: Int): Int  g: Int }\n";
-  let at = text.find("f(").expect("the field");
-  let serde = Some(SerdeOptions::new());
-  let options = on().with_serde(serde.clone());
-  refused(&output(text, &options), DiagnosticKind::Unsupported, &[at]);
-  silent(&output(text, &waive_query_root().with_serde(serde)));
 }
 
 #[test]

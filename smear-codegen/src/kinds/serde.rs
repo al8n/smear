@@ -14,6 +14,7 @@ use crate::{
   CodegenOptions, DiagnosticKind, GenCx, SerdeOptions,
   kinds::ctor::Start,
   names::spelled,
+  outline::Whose,
   rust_type::{Leaf, Lower},
   values::holds_literal_at_param,
   walk::{Disposition, Kind},
@@ -32,10 +33,16 @@ pub(crate) fn crate_attr(cx: &GenCx<'_, '_>) -> Option<Attribute> {
   (path != "::serde").then(|| parse_quote!(#[serde(crate = #path)]))
 }
 
-/// The attributes of the item of `def`: [`crate_attr`], and, on a generic item, its bounds.
-pub(crate) fn item_attrs(cx: &GenCx<'_, '_>, def: Def<'_>) -> Vec<Attribute> {
-  let bounds =
-    switched(cx.options()).and_then(|serde| bounds(cx, def, serde, &tight(&serde.path())));
+/// The attributes of `whose` item: [`crate_attr`], and, on a generic item, its bounds.
+pub(crate) fn item_attrs(cx: &GenCx<'_, '_>, whose: Whose) -> Vec<Attribute> {
+  let bounds = match whose {
+    Whose::Def(def) => {
+      let def = cx.model().def(def);
+      switched(cx.options()).and_then(|serde| bounds(cx, def, serde, &tight(&serde.path())))
+    }
+    // The type that declares the field may have type parameters, and this struct has none.
+    Whose::Arguments(_) => None,
+  };
   crate_attr(cx).into_iter().chain(bounds).collect()
 }
 
@@ -312,20 +319,20 @@ fn refuse(cx: &mut GenCx<'_, '_>, at: Location, message: String, help: &'static 
   );
 }
 
-/// Adds to `model`, the struct of `def` whose first fields are those of `members`, in order, each
-/// field's name in the schema and, to an input object's, what a missing one reads as.
+/// Adds to `model`, `whose` struct, whose first fields are those of `members`, in order, each field's name
+/// in the schema and, to one that holds what a client writes, what a missing one reads as.
 ///
 /// An object's field gets no default: an absent field of a result means null or not selected.
 pub(crate) fn fields(
   cx: &mut GenCx<'_, '_>,
-  def: Def<'_>,
+  whose: Whose,
   model: &mut StructModel,
   members: &[MemberId],
 ) {
   let Some(serde) = switched(cx.options()).cloned() else {
     return;
   };
-  let input = serde.deserialize() && def.kind() == DefKind::InputObject;
+  let input = serde.deserialize() && whose.is_input(cx.model());
   for (index, &id) in members.iter().enumerate() {
     #[cfg(test)]
     crate::steps::tick();
@@ -335,7 +342,7 @@ pub(crate) fn fields(
       attrs.extend(rename(member.name(), name));
     }
     if input {
-      attrs.extend(missing(cx, def, model, index, id, &serde));
+      attrs.extend(missing(cx, whose, model, index, id, &serde));
     }
     if let Some(field) = model.fields_mut().get_mut(index) {
       for attr in attrs {
@@ -345,12 +352,12 @@ pub(crate) fn fields(
   }
 }
 
-/// What the input field `id`, at `index` of `model`, reads when it is missing: the default of the
+/// What the input field or the argument `id`, at `index` of `model`, reads when it is missing: the default of the
 /// schema or of `@rust`, by the function the struct has for it; an error, for a field whose default
 /// no Rust expression can give; and `None` for what serde says by itself.
 fn missing(
   cx: &mut GenCx<'_, '_>,
-  def: Def<'_>,
+  whose: Whose,
   model: &StructModel,
   index: usize,
   id: MemberId,
@@ -376,7 +383,7 @@ fn missing(
       if matches!(start, Start::Schema(_)) && !matches!(ctors.default(id), Some(Ok(_))) {
         return None;
       }
-      let function = host(cx, def)
+      let function = host(cx, whose)
         .and_then(|host| model.default_sources_for(index, &host))
         .and_then(|sources| sources.function().map(tight));
       let Some(function) = function else {
@@ -388,7 +395,7 @@ fn missing(
               "the field `{}` of `{}` has a default and no function that gives it, so serde \
                would read a missing value as no value",
               member.name(),
-              def.name()
+              whose.shown(cx.model())
             ))
             .help("leave the field's default to the base: a hook may not take its function away")
             .build(),
@@ -401,9 +408,13 @@ fn missing(
   }
 }
 
-/// The path of the item of `def`, with its parameters, as the derives beside it name it: serde's
+/// The path of `whose` item, with its parameters, as the derives beside it name it: serde's
 /// own `Self` is its visitor.
-fn host(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<ExprPath> {
+fn host(cx: &GenCx<'_, '_>, whose: Whose) -> Option<ExprPath> {
+  let def = match whose {
+    Whose::Def(def) => cx.model().def(def),
+    Whose::Arguments(field) => return syn::parse_str(&tight(&cx.arguments_path(field)?)).ok(),
+  };
   let mut text = tight(&cx.path_to(def.id())?);
   let params: Vec<String> = def
     .type_params()
