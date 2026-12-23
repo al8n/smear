@@ -2989,7 +2989,7 @@ fn a_values_path_outlives_the_block() {
 /// A directive on `schema` takes type arguments from text, and both layers read them alike.
 #[test]
 fn a_directive_on_the_schema_takes_type_arguments() {
-  let text = "directive @named<T>(name: String!, of: TypeRef = T) on SCHEMA\n\
+  let text = "directive @named<T>(name: String!) on SCHEMA\n\
               schema @named<Page<Product>>(name: \"ProductPage\") { query: Query }\n\
               type Product { id: ID! }\n\
               type Page<T> { items: [T!]! }\n\
