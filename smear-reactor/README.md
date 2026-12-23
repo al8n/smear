@@ -92,6 +92,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 An application that names `smear` beside this crate turns on `smear`'s `proto` and `bytes_1`
 features. The README of `graphql-http-proto` says why.
 
+## Headers of its own
+
+The code that runs an operation can add headers to its answer: a trace id where it begins, a cookie
+where a field signs its client in.
+
+```rust,ignore
+fn begin(&self, cx: &RequestContext<Shop>, uploads: &Uploads) -> (ShopSpace, ShopValue) {
+  if let Ok(headers) = cx.response_headers() {
+    let _ = headers.insert("X-Trace-Id", trace_id());
+  }
+  (ShopSpace::with(uploads.clone()), ShopValue::Root)
+}
+
+/// The field `login`.
+fn login(cx: &RequestContext<Shop>, name: String, password: String) -> Answer<ShopValue> {
+  // A WebSocket and an event stream take no headers. That is known before anything is done.
+  let Ok(headers) = cx.response_headers() else {
+    return Answer::Now(Err(FieldError::new("sign in with a plain request")));
+  };
+  Answer::Later(Box::pin(async move {
+    let session = Session::of(name, password).await?;
+    // The cookie first. It is refused where the client has gone meanwhile, and then no session is
+    // stored that nobody knows of.
+    let cookie = format!("session={}; HttpOnly; Secure; SameSite=Lax", session.token());
+    headers
+      .append("Set-Cookie", cookie)
+      .map_err(|_| FieldError::new("nobody waits for this session"))?;
+    session.store().await?;
+    Ok(ShopValue::Bool(true))
+  }))
+}
+```
+
+- **Store the session behind its cookie.** A mutation that has begun runs on when its client goes, so
+  a login can be in the middle of its work then. If storing fails, the client has an error and a
+  cookie that opens nothing.
+- `Ok` says that the header stands in the answer, and not that the client reads it. So let a session
+  that nobody uses expire.
+- Every refusal is a `ResponseHeaderError` at the call: a name that the server states itself, a value
+  that would split the response, more than the machine's `max_response_headers`, or a response that
+  takes no more.
+- A `Cache-Control` of yours takes the place of the `no-store` that a `GET` is answered with, but not
+  in an answer that has an error in it or sets a cookie.
+- A page of another origin reads a header only if `CorsPolicy::with_expose_graphql` lists it.
+
 ## Uploads
 
 `UploadHandle::attach` gives the one reader of a file, a `Stream` of its octets. They come from the

@@ -47,7 +47,8 @@ pub use download::{Download, DownloadRequest, DownloadSource, PullSource};
 pub use futures_util::{future::BoxFuture, stream::BoxStream};
 pub use graphql_http_proto::{
   self, App, AuthInput, Authorized, Body, Denial, DownloadError, DownloadMethod, Event,
-  Representation, RequestContext, Ticket, UploadContentType, UploadError,
+  Representation, RequestContext, ResponseHeaderError, ResponseHeaders, Ticket, UploadContentType,
+  UploadError,
 };
 pub use graphql_proto::{
   self, FieldRequest, Owned, SourceField,

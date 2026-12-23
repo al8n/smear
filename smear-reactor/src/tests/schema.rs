@@ -25,7 +25,7 @@ const SDL: &str = "scalar Upload \
                      upload(file: Upload!): String all(files: [Upload!]!): String } \
                    type Pair { slow: String must: String! } \
                    type Mutation { write(v: Int): Int upload(file: Upload!): String \
-                     explodes: String } \
+                     explodes: String login: String } \
                    type Subscription { ticks: Int shut: Int late: Int breaks: Int pends: Int \
                      bursts: Int } \
                    type User { id: Int }";

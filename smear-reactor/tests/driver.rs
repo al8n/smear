@@ -4,7 +4,7 @@ use std::{future::Future, io, net::SocketAddr, num::NonZeroU32, time::Duration};
 
 use agnostic_net::TcpStream as _;
 use smear_reactor::{
-  ConnectionId, Event, Options, Revoker, Server, ShutdownTrigger, Ticket,
+  ConnectionId, Event, Options, ResponseHeaderError, Revoker, Server, ShutdownTrigger, Ticket,
   graphql_http_proto::StaleKind, shutdown,
 };
 use tokio::{
@@ -164,6 +164,22 @@ async fn serves_two_clients() {
   second.hello().await;
   let ids = [0, 1].map(|nth| asked(&running.office, nth).0);
   assert_ne!(ids[0], ids[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_sets_its_cookie() {
+  let running = start(Options::new()).await;
+  let mut client = Client::connect(&running).await;
+  client.ask("mutation { login }").await;
+  until("it is asked", || running.office.is_waiting("login")).await;
+  let name = TestValue::Text("ada".to_owned());
+  running.office.answer("login", name);
+  let text = client.read_to(r#"{"data":{"login":"ada"}}"#).await;
+  let cookie = "\r\nSet-Cookie: session=1; HttpOnly\r\n";
+  assert!(text.contains(cookie), "{text}");
+  // The application still has the handle.
+  let late = running.office.book().headers[0].append("X-Late", "1");
+  assert_eq!(late, Err(ResponseHeaderError::TooLate));
 }
 
 #[tokio::test(flavor = "multi_thread")]

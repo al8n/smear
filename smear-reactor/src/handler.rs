@@ -74,6 +74,8 @@ pub trait AsyncHandler<A: App<Peer = SocketAddr>>: Send + Sync + 'static {
   /// `uploads` are the files of its request. A space that keeps a clone can turn the number that an
   /// upload scalar is given into the file.
   ///
+  /// [`RequestContext::response_headers`] adds headers to the response, here and in each field.
+  ///
   /// One whose principal has expired or was revoked by then never gets here.
   ///
   /// It has no error to return, and a panic here ends the connection, a mutation that has begun on

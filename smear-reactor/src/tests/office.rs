@@ -20,8 +20,9 @@ use super::{
   reactor::{
     Answer, AsyncHandler, AuthInput, AuthRequest, Authorized, Body, BoxFuture, Bytes, ConnectionId,
     Denial, Download, DownloadError, DownloadRequest, DownloadSource, Event, FieldCx, FieldError,
-    Owned, PullSource, Representation, RequestContext, Revoker, ServerEvent, SourceAnswer,
-    SourceField, Ticket, UploadError, UploadHandle, UploadReader, Uploads,
+    Owned, PullSource, Representation, RequestContext, ResponseHeaderError, ResponseHeaders,
+    Revoker, ServerEvent, SourceAnswer, SourceField, Ticket, UploadError, UploadHandle,
+    UploadReader, Uploads,
     graphql_proto::{Extensions, Limits},
   },
   schema::{Field, Member, TestApp, TestSpace, TestValue, upload, user},
@@ -84,6 +85,10 @@ pub(crate) struct Book {
   pub(crate) opened: Vec<(String, String)>,
   /// The answers that were dropped before they were given, by their fields.
   pub(crate) dropped: Vec<String>,
+  /// What each login had for the headers of its response, which the application keeps.
+  pub(crate) headers: Vec<ResponseHeaders>,
+  /// How many logins stored a session.
+  pub(crate) sessions: usize,
   waiting: HashMap<String, oneshot::Sender<TestValue>>,
 }
 
@@ -279,6 +284,26 @@ impl Office {
     Ok(())
   }
 
+  /// Signs the client in, once the row has looked at its password. The cookie comes first, and the
+  /// session is stored behind it.
+  fn login(&self, cx: &Cx<'_>) -> Answer<TestValue> {
+    let refused = |error: ResponseHeaderError| FieldError::new(error.to_string());
+    let headers = match cx.context().response_headers() {
+      Ok(headers) => headers,
+      Err(error) => return Answer::Now(Err(refused(error))),
+    };
+    self.book().headers.push(headers.clone());
+    let looked_at = self.held("login".to_owned());
+    let office = self.clone();
+    Answer::Later(Box::pin(async move {
+      let name = looked_at.await;
+      let added = headers.append("Set-Cookie", "session=1; HttpOnly");
+      added.map_err(refused)?;
+      office.book().sessions += 1;
+      Ok(name)
+    }))
+  }
+
   /// An answer that waits for the row.
   fn held(&self, key: String) -> impl Future<Output = TestValue> + Send + use<> {
     let (sender, receiver) = oneshot::channel();
@@ -340,6 +365,7 @@ impl AsyncHandler<TestApp> for Office {
         let handle = cx.space().uploads.get(number).unwrap();
         return Answer::Later(self.read(number, handle));
       }
+      "login" => return self.login(cx),
       "must" => return Answer::Now(Err(FieldError::new("must"))),
       "panics" => return Answer::Later(Box::pin(panics("a secret"))),
       "explodes" => panic!("a field that panics in the call"),
