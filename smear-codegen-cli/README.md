@@ -93,8 +93,9 @@ A Rust fact of a scalar has no key: the schema's `@rust` states it.
 ### `[analysis]`
 
 One table for the manifest: `extern-collections-as-written`, `judged-metadata`,
-`char-from-string`, and one key for each limit, such as `max-value-steps`. A schema that meets a
-limit is told to raise it, and this is where.
+`char-from-string`, `rounded-float-constants`, `integer-operands-in-floats`,
+`integer-arithmetic` (`"final-value"`, `"every-step"` or `"rust"`), and one key for each limit, such
+as `max-value-steps`. A schema that meets a limit is told to raise it, and this is where.
 
 ## Exit code
 
