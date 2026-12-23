@@ -157,7 +157,7 @@ fn traits_of_bounds<'a>(
 ) -> impl Iterator<Item = (u32, TypeExprId, DefId)> + 'a {
   // Rust enforces none on a type alias, so none is written there.
   let bounds = if def.kind() == DefKind::Alias {
-    &[]
+    &[][..]
   } else {
     def.bounds()
   };
