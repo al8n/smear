@@ -139,7 +139,10 @@ impl<'a> NamePart<'a> {
 /// assert_eq!(users, "UserNonNullList");
 /// assert_eq!(instance_name("Page", [NamePart::new(&users)]), "PageUserNonNullList");
 /// ```
-pub fn instance_name<'a>(definition: &str, args: impl IntoIterator<Item = NamePart<'a>>) -> String {
+pub fn instance_name<'a, I>(definition: &str, args: I) -> String
+where
+  I: IntoIterator<Item = NamePart<'a>>,
+{
   let mut name = String::from(definition);
   for arg in args {
     arg.push_to(&mut name);
