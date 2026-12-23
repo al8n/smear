@@ -49,7 +49,7 @@ fn printed<K: Holds<T>, T: Output<K> + Clone>(value: T) -> String {
   owned
 }
 
-fn object<K: Kind>(value: Value<K>) -> Object<K> {
+fn as_object<K: Kind>(value: Value<K>) -> Object<K> {
   match value {
     Value::Object(object) => object,
     value => panic!("no object: {value:?}"),
@@ -110,7 +110,7 @@ fn a_list_is_taken_by_index<K: Holds<Vec<Option<i32>>> + Holds<Vec<Vec<Option<i3
 }
 
 fn an_object_is_its_row_and_its_name<K: Holds<Product> + Holds<Money> + Holds<Review>>() {
-  let tea = object::<K>(product("tea", None).into_value());
+  let tea = as_object::<K>(product("tea", None).into_value());
   assert_eq!(
     (tea.name(), format!("{tea:?}")),
     ("Product", "Object(\"Product\")".to_owned())
@@ -126,7 +126,7 @@ fn an_object_is_its_row_and_its_name<K: Holds<Product> + Holds<Money> + Holds<Re
   assert_eq!((price.name(), tax.clone().name()), ("Price", "Tax"));
   assert_eq!(tax.get::<Money>().map(|tax| tax.cents), Some(5));
   // A resolver may answer an object of whichever type it is.
-  let any = object::<K>(Object::<K>::new(Review).into_value());
+  let any = as_object::<K>(Object::<K>::new(Review).into_value());
   assert_eq!(
     (any.name(), <Object<K> as Output<K>>::describe()),
     ("Review", Type::Object)
@@ -141,7 +141,7 @@ fn an_object_is_a_part<K: Holds<Vec<Product>> + Holds<Money>>() {
       format!("{:?}", Output::<K>::view(cup.part(|cup| &cup.stars))),
       "Null"
     );
-    object(Output::<K>::view(cup.part(|cup| &cup.price)))
+    as_object(Output::<K>::view(cup.part(|cup| &cup.price)))
   };
   assert_eq!(price.get::<Money>().map(|price| price.cents), Some(250));
 }
@@ -159,12 +159,12 @@ where
   };
   let owned: Vec<_> = found()
     .into_iter()
-    .map(|one| object::<K>(one.into_value()))
+    .map(|one| as_object::<K>(one.into_value()))
     .collect();
   let Value::List(seen) = Output::<K>::into_value(found()) else {
     panic!("a list");
   };
-  let seen: Vec<_> = seen.iter().map(object).collect();
+  let seen: Vec<_> = seen.iter().map(as_object).collect();
   for objects in [owned, seen] {
     let names: Vec<_> = objects.iter().map(Object::name).collect();
     assert_eq!(names, ["FoundInt", "Product", "Review"]);
@@ -172,13 +172,13 @@ where
     assert!(objects[1].get::<Product>().is_some() && objects[2].get::<Review>().is_some());
   }
   let priced = Held::<_, K>::new(Priced::Product(product("cup", None)));
-  assert_eq!(object(Priced::view(priced.lend())).name(), "Product");
+  assert_eq!(as_object(Priced::view(priced.lend())).name(), "Product");
 }
 
 fn a_box_is_what_stands_in_it<K: Holds<Box<i32>> + Holds<Box<Money>> + Holds<Money>>() {
   assert_eq!(printed::<K, _>(Box::new(4)), "Int(4)");
   let boxed = Held::<_, K>::new(Box::new(Money { cents: 8 }));
-  let money = object(Output::<K>::view(boxed.lend()));
+  let money = as_object(Output::<K>::view(boxed.lend()));
   drop(boxed);
   assert_eq!(money.get::<Money>().map(|money| money.cents), Some(8));
 }
@@ -263,7 +263,7 @@ fn a_row_that_lives_for_ever() {
     panic!("a list");
   };
   let cents = prices.iter().map(|price| {
-    let price = object(price);
+    let price = as_object(price);
     price.get::<Money>().map(|price| price.cents)
   });
   assert_eq!(cents.collect::<Vec<_>>(), [Some(1), Some(2)]);

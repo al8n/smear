@@ -64,7 +64,8 @@ pub trait Resolver: 'static {
   }
 
   /// Is told what a client reads as "internal error": the field, as `Product.reviews`, and what was
-  /// given to [`Failure::internal`]. It is told once for a call, however many parents that has.
+  /// given to [`Failure::internal`]. Of one call it is told the first of these, however many of its
+  /// parents failed.
   ///
   /// This body writes a line to standard error, until the application has a better place for it.
   fn report(&self, _context: &Self::Context, field: &str, error: &(dyn Error + 'static)) {
@@ -115,6 +116,15 @@ impl<'c, R: Resolver + ?Sized, W: Copy> Cx<'c, R, W> {
 }
 
 impl<'c, R: Resolver + ?Sized> Cx<'c, R> {
+  /// What a call lends.
+  pub(crate) const fn new(context: &'c R::Context, parts: &'c dyn Parts, want: Want<'c>) -> Self {
+    Self {
+      context,
+      parts,
+      want,
+    }
+  }
+
   /// The same, with names on what is wanted.
   pub fn wanting<W: From<Want<'c>>>(self) -> Cx<'c, R, W> {
     Cx {
@@ -155,7 +165,7 @@ impl<R: Resolver + ?Sized, W> fmt::Debug for Cx<'_, R, W> {
 ///
 /// It is `Sync` in every kind of program. A [`Cx`] is one type for all of them, and in a shared one
 /// it goes with a future from thread to thread.
-trait Parts: Sync {
+pub(crate) trait Parts: Sync {
   /// Fills `part` if there is one. It is an `Option<P>`, for the type `P` that a resolver asks for.
   fn part(&self, part: &mut dyn Any);
 }
@@ -166,7 +176,7 @@ trait Parts: Sync {
 ///
 /// For an interface or a union, the number is that of the object type among its members, and what
 /// is below it is what is wanted of an object of that type.
-trait Wanted: Sync {
+pub(crate) trait Wanted: Sync {
   /// Whether the field is wanted.
   fn has(&self, field: u32) -> bool;
 
@@ -179,6 +189,13 @@ trait Wanted: Sync {
 /// A field that is not wanted is not read, so a resolver may leave anything in its place.
 #[derive(Clone, Copy)]
 pub struct Want<'w>(&'w dyn Wanted);
+
+impl<'w> Want<'w> {
+  /// What `wanted` says.
+  pub(crate) const fn new(wanted: &'w dyn Wanted) -> Self {
+    Self(wanted)
+  }
+}
 
 impl Want<'_> {
   /// Whether the field of this number is wanted.
@@ -199,7 +216,7 @@ impl fmt::Debug for Want<'_> {
 }
 
 /// Every field is wanted, and there are no parts.
-struct Everything;
+pub(crate) struct Everything;
 
 impl Wanted for Everything {
   fn has(&self, _: u32) -> bool {

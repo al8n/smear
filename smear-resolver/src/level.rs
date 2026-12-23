@@ -88,6 +88,11 @@ impl<P: fmt::Debug> fmt::Debug for Level<'_, P> {
 pub struct Each<T>(Vec<Result<T, Failure>>);
 
 impl<T> Each<T> {
+  /// The answer of a level of one.
+  pub(crate) fn one(value: T) -> Self {
+    Self(std::vec![Ok(value)])
+  }
+
   /// How many answers it has.
   pub const fn len(&self) -> usize {
     self.0.len()

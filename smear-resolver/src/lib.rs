@@ -28,6 +28,11 @@ mod level;
 #[cfg(doctest)]
 mod refusals;
 mod resolver;
+#[cfg_attr(
+  not(test),
+  expect(dead_code, reason = "whoever serves a schema calls a table")
+)]
+mod table;
 #[cfg(test)]
 mod testing;
 mod value;
@@ -39,4 +44,8 @@ pub use kind::{Boxed, Boxes, Kind, Local, Shared, pin};
 pub use level::{Each, Level};
 pub use packvec_0_1::Utf8Bytes;
 pub use resolver::{Cx, Resolver, Want};
+pub use table::{
+  Answer, Answers, ObjectAnswers, Root, blocking, lend, lend_option, level, now, object, read,
+  root, try_lend, try_read,
+};
 pub use value::{List, Object, ObjectType, Output, Type, Value};

@@ -72,6 +72,11 @@ impl<K: Kind> Object<K> {
   pub fn get<T: 'static>(&self) -> Option<&T> {
     K::plain(self.value.get()).downcast_ref()
   }
+
+  /// Its row, for a part of it.
+  pub(crate) fn lend(&self) -> Lent<'_, K::Any, K> {
+    self.value.lend()
+  }
 }
 
 impl<K: Kind> Clone for Object<K> {
