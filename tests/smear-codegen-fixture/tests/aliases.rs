@@ -28,8 +28,9 @@ fn an_alias_is_the_type_a_field_holds() {
 
 #[test]
 fn an_alias_takes_its_arguments() {
-  let both: app::Both<Option<i32>> = [(1, None)].into();
-  assert_eq!(both.get(&1), Some(&None));
+  // It asks for an impl of `Nullness`, which the tree has for what `Page` is passed.
+  let both: app::Both<Option<Color>> = [(Color::Red, None)].into();
+  assert_eq!(both.get(&Color::Red), Some(&None));
   let named: app::Named = [(text("a"), Some(1))].into();
   assert_eq!(named.len(), 1);
   let same: app::Same<i32> = 3;
