@@ -1392,6 +1392,17 @@ fn an_objects_default_needs_its_impl() {
 }
 
 #[test]
+fn a_parameter_left_out_is_at_its_arguments_default() {
+  for argument in ["Int", "Int!"] {
+    holds(
+      &format!("type Holder<T> {{ v: T! }}\ntype Q {{ h: Holder<{argument}>! = {{}} }}\n"),
+      &waive_query_root(),
+      &["::new(0i32)"],
+    );
+  }
+}
+
+#[test]
 fn a_field_left_out_is_the_schemas() {
   let text = "use ^::codegen::rust\n\
               type C {\n\
@@ -1528,6 +1539,23 @@ fn a_nested_union_nests() {
     &waive_query_root(),
     &["super::app::Out::In(super::app::In::Int(5i32))"],
   );
+}
+
+#[test]
+fn an_input_objects_literal_leaves_fields_out_of_a_types_default() {
+  let options = waive_query_root().with_default_impls(true);
+  // `new` starts the field at Rust's default, and the schema's is 10.
+  holds(
+    "use ^::codegen::rust\n\
+     input Both { n: Int = 10 @rust(default: \"::core::option::Option::Some(7i32)\") }\n\
+     input Other { x: Int }\nunion In = Both | Other = const { Both {} }\n",
+    &options,
+    &["super::app::In::Both(super::app::Both::new().with_n(10i32))"],
+  );
+  // The default of a parameter's type is not the field's own, and that one has no value at `Int`.
+  let text = "input Range<T = Int> { max: T = 10  min: T }\ninput Open { all: Boolean }\n\
+              union Bound = Range<Int> | Open = const { Range<Int> {} }\n";
+  assert!(!refused(text, &options).is_empty());
 }
 
 #[test]
