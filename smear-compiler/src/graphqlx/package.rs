@@ -18,7 +18,7 @@ pub struct SourceFile<S> {
 impl<S> SourceFile<S> {
   /// A file at `path` holding `text`.
   ///
-  /// `path` is relative to the package's root and `/`-separated, as `media/vision.graphqlx` is.
+  /// `path` is relative to the package's root and `/`-separated, as `store/orders.graphqlx` is.
   /// Nothing is checked here: a path that is absolute, uses `\`, is not UTF-8, or has an empty, `.`
   /// or `..` segment is reported by the analysis as `smear::graphqlx::invalid-file-path`, at the
   /// package as a whole.
@@ -46,8 +46,8 @@ impl<S> SourceFile<S> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IsVariant)]
 #[non_exhaustive]
 pub enum Layout {
-  /// Directory modules: a file's path is its module's path, so `media/vision.graphqlx` is the
-  /// module `~::media::vision`.
+  /// Directory modules: a file's path is its module's path, so `store/orders.graphqlx` is the
+  /// module `~::store::orders`.
   Directory,
   /// One module for the whole package, every file merged into it, as a GraphQL schema split across
   /// files is merged.

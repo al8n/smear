@@ -395,6 +395,17 @@ fn typename_is_the_traits_own() {
 }
 
 #[test]
+fn two_getters_of_one_name_are_one() {
+  let text = "interface Thing { type: Int  type_: Int }\n";
+  let output = run(text);
+  assert_eq!(codes(&output), ["smear::codegen::method-dropped"]);
+  let (at, _, _) = report(&output, DiagnosticKind::MethodDropped);
+  assert_eq!(at, text.find("type_"));
+  let (_, app) = parsed(&output);
+  assert_eq!(getters(&app, "Thing").len(), 1);
+}
+
+#[test]
 fn a_getter_that_meets_an_inherited_name_is_dropped() {
   let parent = "interface A { x: Int! @rust(name: \"key\") }\n";
   let child = "interface B implements A { x: Int!  key: Int! }\n";
@@ -491,10 +502,12 @@ fn a_hooks_view_stays_in_its_module() {
   let root = "interface Node { items: [User!]! }\n\
               type User { a: Int }\n\
               type Here implements Node { items: [User!]! }\n";
-  let models = "type There implements ~::Node { items: [~::User!]! }\n";
-  for elsewhere in [false, true] {
+  let object = "type There implements ~::Node { items: [~::User!]! }\n";
+  // Its value enum answers for `Node` in this module, and no object does.
+  let interface = "interface There implements ~::Node { items: [~::User!]! }\n";
+  for elsewhere in [None, Some((object, true)), Some((interface, false))] {
     let mut files = vec![SourceFile::new("schema.graphqlx", root)];
-    if elsewhere {
+    if let Some((models, _)) = elsewhere {
       files.push(SourceFile::new("models/there.graphqlx", models));
     }
     let package: Package<&str> =
@@ -502,10 +515,14 @@ fn a_hooks_view_stays_in_its_module() {
     let analysis = packages(&package, &[], &Limits::new(), &Options::new());
     let output = generate_with(&Viewed(waive_query_root()), &analysis);
     let (_, app) = parsed(&output);
-    if elsewhere {
-      assert_eq!(codes(&output), ["smear::codegen::getter-left-out"]);
+    if let Some((models, of_object)) = elsewhere {
+      assert_eq!(
+        codes(&output),
+        ["smear::codegen::getter-left-out"],
+        "{models}"
+      );
       let (at, labelled, _) = report(&output, DiagnosticKind::GetterLeftOut);
-      assert_eq!((at, labelled), (root.find("items"), true));
+      assert_eq!((at, labelled), (root.find("items"), of_object), "{models}");
     } else {
       assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
       assert_eq!(

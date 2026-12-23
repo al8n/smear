@@ -54,13 +54,13 @@ fn misspelt() -> (Package<&'static str>, Package<&'static str>) {
     &[
       (
         "schema.graphqlx",
-        "use ^::geograpy::Point\nuse ~::lib::Thnig\nuse medai::Image\n",
+        "use ^::geograpy::Point\nuse ~::lib::Thnig\nuse stoer::Entry\n",
       ),
       (
         "lib/a.graphqlx",
         "scalar Thing\ndirective @marked on FIELD_DEFINITION\n",
       ),
-      ("media/m.graphqlx", "scalar Image\n"),
+      ("store/m.graphqlx", "scalar Entry\n"),
     ],
   )
   .with_dependencies(["geography"]);
@@ -84,7 +84,7 @@ fn a_name_that_does_not_resolve_is_offered_the_nearest_visible_one() {
     ),
     (
       code(DiagnosticKind::UnresolvedPath),
-      "did you mean `media`?",
+      "did you mean `store`?",
     ),
   ];
   for ((code, help), (want, suggestion)) in found.iter().zip(expected) {
