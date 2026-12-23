@@ -151,10 +151,14 @@ pub(crate) fn default_interface(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
       },
     ));
   }
-  if has_value && serde::switched(cx.options()).is_some() {
-    serde::check_implementors(cx, def);
-  }
-  if has_value && let Some(value) = value_enum(cx, def) {
+  if has_value {
+    if serde::switched(cx.options()).is_some() {
+      serde::check_implementors(cx, def);
+    }
+    let Some(value) = value_enum(cx, def) else {
+      cx.lose(at, "a part of this interface's value enum");
+      return items;
+    };
     for item in value {
       items.push(item);
     }
@@ -302,10 +306,10 @@ fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<Items> {
   if let Some(camel) = camel(ident) {
     model.push_item_attr(camel);
   }
-  // An interface with a value enum has no type parameter: its path alone is written.
   let tagged = serde::switched(cx.options()).is_some();
   if tagged {
-    for attr in serde::item_attrs(cx, def) {
+    // The enum has no type parameter, whatever the interface has.
+    if let Some(attr) = serde::crate_attr(cx) {
       model.push_item_attr(attr);
     }
     model.push_item_attr(serde::tag());
@@ -386,7 +390,10 @@ fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<Items> {
 /// interface with fields it lists the trait's and the extension trait's. They stand in the struct's
 /// module, and read its private fields.
 pub(crate) fn implementations(cx: &mut GenCx<'_, '_>, def: Def<'_>, kept: &Kept) -> Items {
-  implemented(cx, def, kept).unwrap_or_default()
+  implemented(cx, def, kept).unwrap_or_else(|| {
+    cx.lose(def.location(), "a part of this object's impls");
+    Items::new()
+  })
 }
 
 /// [`implementations`]; `None` when a name is missing, which was reported.

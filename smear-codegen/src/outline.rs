@@ -163,9 +163,12 @@ impl Outline {
         Err(report) => cx.report(*report),
         Ok((kind, item)) => {
           run[def.get() as usize] = Disposition::Extern(kind);
-          let members = item.members().iter();
-          let has = members.filter(|member| member.state() != MemberState::LeftOut);
-          kept.insert(def, has.map(WrittenMember::id).collect());
+          // Of an item in another crate no run knows more than its schema.
+          if item.place() != Place::OtherCrate {
+            let members = item.members().iter();
+            let has = members.filter(|member| member.state() != MemberState::LeftOut);
+            kept.insert(def, has.map(WrittenMember::id).collect());
+          }
           found.insert(def, Arc::clone(written.record()));
         }
       }
@@ -385,7 +388,10 @@ fn find<'w>(
       "let this run write its own, or skip it",
     );
   }
-  if !written.record().placed {
+  let item = written.def(def.id());
+  // The path of one that the run found elsewhere, or that another crate holds, is whole.
+  let here = item.is_none_or(|item| item.place() == Place::Here);
+  if here && !written.record().placed {
     return refused(
       at,
       format!(
@@ -394,7 +400,7 @@ fn find<'w>(
       "say where that tree is with `Plan::at`",
     );
   }
-  match (kind, written.def(def.id())) {
+  match (kind, item) {
     (Some(kind), Some(item)) => Ok((kind, item)),
     _ => refused(
       at,

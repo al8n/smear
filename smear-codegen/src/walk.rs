@@ -14,7 +14,7 @@ pub(crate) enum Disposition {
   /// Skipped in silence: a definition of `core`, `alloc` or `std`, even one a supplied package
   /// extends, which a position maps instead; or one of GraphQL's introspection meta-types.
   Skip,
-  /// Left out, so that no hook is called for it, `extra_items` included.
+  /// Left out, so that no hook is called for it: `extra_items` alone, for one that the plan skips.
   LeftOut(LeftOut),
   /// A scalar or a directive definition: it has no item of its own, and `extra_items` is called.
   NoItem,

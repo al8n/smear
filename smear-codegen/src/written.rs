@@ -281,7 +281,7 @@ impl Record {
         place,
         path: String::new(),
         members: Vec::new(),
-        params: forms(def, tables),
+        params: forms(def, place, tables),
         derives: None,
         plugins: Arc::clone(&ours),
         run: Arc::clone(&run),
@@ -485,8 +485,10 @@ fn getters(
   whole.collect()
 }
 
-/// The form in which `def`'s item takes each of its type parameters.
-fn forms(def: Def<'_>, tables: &Tables) -> Vec<Form> {
+/// The form in which `def`'s item, at `place`, takes each of its type parameters. What bounds one is
+/// decided for the items that a run writes, and one that is read both ways has the bound wherever its
+/// item is.
+fn forms(def: Def<'_>, place: Place, tables: &Tables) -> Vec<Form> {
   let (generics, id) = (tables.generics(), def.id());
   def
     .type_params()
@@ -494,7 +496,8 @@ fn forms(def: Def<'_>, tables: &Tables) -> Vec<Form> {
       let index = param.index();
       Form {
         plain: generics.is_plain(id, index),
-        bounded: generics.is_bounded(id, index),
+        bounded: generics.is_bounded(id, index)
+          || (place.is_elsewhere() && generics.is_read_both_ways(id, index)),
         held: generics.held_by_value(id, index),
         asks_null: generics.asks_null(id, index),
       }

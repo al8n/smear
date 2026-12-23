@@ -233,17 +233,18 @@ fn the_bounds_are_the_parameters_own() {
       both("U"),
     ),
     (
-      "type I<K, V> { m: HashMap<K, V>!  k: K }",
+      "type I<K, V> where K: MapKey { m: HashMap<K, V>!  k: K }",
       "I",
       format!("{},{}", keyed("K", HASHED), de("V", "")),
     ),
     (
-      "type I<K, V> { m: HashMap<K, V>!  k: K }\ntype J<K> { i: I<K, Int>! }",
+      "type I<K, V> where K: MapKey { m: HashMap<K, V>!  k: K }\n\
+       type J<K> where K: MapKey { i: I<K, Int>! }",
       "J",
       keyed("K", HASHED),
     ),
     (
-      "type B<K> { s: BTreeSet<K>!  k: K }",
+      "type B<K> where K: MapKey { s: BTreeSet<K>!  k: K }",
       "B",
       keyed("K", ORDERED),
     ),
@@ -275,7 +276,7 @@ fn the_bounds_are_the_parameters_own() {
 #[test]
 fn a_key_that_no_run_writes_is_not_asked() {
   let options = plain();
-  let text = "use ^::codegen::rust\ntype L<K> { s: BTreeSet<K>!  k: K }\n";
+  let text = "use ^::codegen::rust\ntype L<K> where K: MapKey { s: BTreeSet<K>!  k: K }\n";
   let analysis = analyze_with_base(&[("schema.graphqlx", text)], &options);
   let model = analysis.model();
   let def = model.lookup(Namespace::Type, "^::app::L").expect("`L`");
@@ -301,7 +302,7 @@ fn a_tree_that_others_name_bounds_the_plain_parameter_alone() {
   let options =
     plain().with_extern_packages([ExternPackage::new("app", parse_quote!(::app_items))]);
   let items = items(
-    "type C<T> { a: T! }\ntype H<K> { m: HashMap<K, Int>! }\n",
+    "type C<T> { a: T! }\ntype H<K> where K: MapKey { m: HashMap<K, Int>! }\n",
     &options,
   );
   assert_eq!(bound(&items, "C"), de("T", ""));

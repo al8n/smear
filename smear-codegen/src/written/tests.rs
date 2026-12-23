@@ -202,6 +202,65 @@ fn rows(plan: &mut Plan<'_>, model: &Model) {
 }
 
 #[test]
+fn a_record_keeps_how_another_crates_item_reads_a_parameter() {
+  let ops = "enum Unit { S @deprecated  MS }\ninput Pair<T> { a: T!  b: T }\n";
+  let owner = Owner {
+    options: stating(&[("ops", "::ops_items")]),
+    ..Owner::new()
+  };
+  // An argument that `Pair` takes from no other tree; and a deprecated value of its own crate's enum.
+  let refused = "input Filter { p: ^::ops::Pair<String> }\n";
+  let named = "input Filter { u: ^::ops::Unit = S }\n";
+  for app in [refused, named] {
+    let analysis = analyze_all(&[("app", app), ("ops", ops)]);
+    let model = analysis.model();
+    let filter = def(model, "Filter");
+    let first = run(&analysis, &owner, "rows", |plan| {
+      plan.skip(filter);
+    });
+    let first = written(&first);
+    let second = run(&analysis, &owner, "api", |plan| {
+      for item in first.defs() {
+        plan.find_in(item.id(), &first);
+      }
+    });
+    if app == named {
+      let alone = run(&analysis, &owner, "api", |_| {});
+      let text = file(&second);
+      assert_eq!(text, file(&alone));
+      assert!(text.contains("#[allow(deprecated)]"), "{text}");
+      continue;
+    }
+    let reports = second.output().diagnostics();
+    let [report] = reports.iter().collect::<Vec<_>>()[..] else {
+      panic!("not one report: {reports:#?}");
+    };
+    assert_eq!(report.code(), DiagnosticKind::Unsupported.code());
+    assert_eq!(
+      report.primary().span().map(|span| span.start()),
+      app.find("String")
+    );
+  }
+}
+
+#[test]
+fn an_item_found_twice_is_where_its_own_run_was() {
+  let analysis = one("type A { n: Int }\ntype Q { a: A }\n");
+  let a = def(analysis.model(), "A");
+  let owner = Owner::new();
+  let first = written(&run(&analysis, &owner, "rows", |_| {}));
+  // This one is not told where its tree is, and says of `A` what the first does.
+  let mut plan = Plan::new(&analysis);
+  plan.find_in(a, &first);
+  let middle = record_with(&owner, Run::new(&owner).with_plan(plan), &analysis);
+  let middle = written(&middle);
+  let last = file(&run(&analysis, &owner, "api", |plan| {
+    plan.find_in(a, &middle);
+  }));
+  assert!(last.contains("crate::rows::app::A"), "{last}");
+}
+
+#[test]
 fn a_record_says_what_became_of_each_member() {
   use MemberState::{Held, HeldAs, LeftOut};
   let analysis = one(SCHEMA);
