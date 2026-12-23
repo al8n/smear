@@ -76,6 +76,18 @@ All notable changes to Smear are documented in this file.
   that GraphQL names are read by their type, so `i32` and `Int` are both `int`.
 - `smear-compiler`: `graphql_scalar` and `written_scalar` answer GraphQL's name of such a scalar,
   and `instance_name` and `list_name` put the name of an instantiation and of a list together.
+- `smear-compiler`: `Lowering` says which GraphQL types a GraphQLx schema has, and what each is
+  called: `Lowering::new().lower(&analysis)` answers a `Lowered`.
+  - **What a root reaches** is in it, a type for each instantiation that is reached: `PageUser` for
+    `Page<User>`. An interface that a field names brings the objects that declare it.
+    `Lowering::without` leaves members out, and `Lowering::with_type` adds a root.
+  - **What GraphQL has not** gets a type of its own: `FoundInt` around a member of a union that is
+    no object, `IdInput` for a union that an input holds, `StringIntEntry` for the entries of a map,
+    `U64` and `Bytes`.
+  - **Two codes:** `lowered-name-collision`, for two types of one name, and `invalid-graphql-name`,
+    for a made-up name of more than 255 octets. An instantiation of a definition that grows is
+    `unbounded-instantiation` unless the program writes it, and `Lowering::with_max_rows` bounds the
+    whole.
 - `smear-compiler`: a GraphQLx union's own default, and with it every form of the language.
   - **`union Id = u64 | string = 0u64`** is a value of the union: `Def::default()` answers it, and
     the walk reaches it at `Site::TypeDefault`. `= A`, a member's name, is that member's own default,

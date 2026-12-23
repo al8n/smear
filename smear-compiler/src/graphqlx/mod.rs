@@ -507,9 +507,29 @@
 //!
 //! # Lowering to GraphQL
 //!
-//! This crate analyzes GraphQLx into a [`Model`], and emits no GraphQL. The table says what a
-//! lowerer that emits it makes of each thing the language adds to GraphQL, and what the model keeps
-//! for that:
+//! This crate analyzes GraphQLx into a [`Model`], and emits no GraphQL. [`Lowering`] says which
+//! GraphQL types a schema has and what each is called: those that its roots reach, a type for each
+//! instantiation of a generic definition among them. [`Lowered::types`] answers them in the order
+//! of a text that a consumer writes, and [`LoweredType::stands_for`] what each is in GraphQLx.
+//!
+//! ```
+//! use smear_compiler::graphqlx::{
+//!   Layout, Limits, Lowering, Options, Package, SourceFile, Tier, analyze,
+//! };
+//!
+//! let text = "type Product { id: ID! }
+//!             union Found = Product | i32
+//!             type Query { find(ids: HashMap<string, u64>): [Found!] }";
+//! let root = Package::new("app", Layout::Flat, Tier::Std)
+//!   .with_files([SourceFile::new("schema.graphqlx", text)]);
+//! let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
+//! let lowered = Lowering::new().lower(&analysis).expect("no name is there twice");
+//! let names: Vec<&str> = lowered.types().map(|ty| ty.name()).collect();
+//! assert_eq!(names, ["Product", "Found", "FoundInt", "Query", "StringU64EntryInput", "U64"]);
+//! ```
+//!
+//! The table says what a lowerer that emits GraphQL makes of each thing the language adds to it,
+//! and what the model keeps for that:
 //!
 //! | GraphQLx addition | In standard GraphQL | What [`Model`] keeps for it |
 //! |---|---|---|
@@ -523,9 +543,13 @@
 //! | An output field's default, or a definition's default | Nothing: standard GraphQL has neither | [`Member::default`], [`Def::default`] |
 //! | An input union | A `@oneOf` input object with one field for each flattened member; a value is `{ field: value }`, which is also the wire form | [`Def::union_members`], and each value's [`ValueKind::Variant`] |
 //! | An output union of object types | A GraphQL `union` | [`Def::union_members`] |
-//! | An output union with a scalar, enum, or list member | A wrapper object for each such member, e.g. `type UInt { value: Int! }` | [`Def::union_members`] |
-//! | An interface member of a union | The object types that implement it | [`Model::satisfies_ty`] |
-//! | A union standing on both input and output sides | Two types: the output type keeps the union's name, and the input type is the name followed by `Input` | The input and output positions the union stands in |
+//! | An output union with a scalar, enum, or list member | A wrapper object for each such member, e.g. `type UInt { value: Int! }` | [`Def::union_members`], and [`Stands::Wrapper`] |
+//! | An interface member of a union | The object types of the schema that implement it | [`LoweredType::union_members`] |
+//! | A union that an input holds | The input type is the union's name followed by `Input`, whether or not a result holds the union too; it is the name alone for a union that only an input can hold | [`Stands::Input`] |
+//! | An instantiation of a generic definition | A type of its own, `PageUser` for `Page<User>`; `Page<User>` and `Page<User!>` are one when the definition reads its parameter as `T!` alone | [`ClosedType`] |
+//! | A map | A list of its entries, an object or an input object: `StringIntEntry` | [`Stands::Entry`] |
+//! | A set, and `NonZero` | A list, and what it holds | [`Def::collection`] |
+//! | An integer wider than `i32` | A scalar of its name with a capital: `U64` | [`Stands::Scalar`] |
 //!
 //! ## Default lowered member names
 //!
@@ -537,10 +561,13 @@
 //! - A compound member is named from its parts: an instantiation by its definition's name followed
 //!   by its arguments' names (`pageUser`), a list by its element's name followed by `List`
 //!   (`pointList`), and a member written through a type alias by the alias's name.
-//! - Two lowered members sharing one name, or colliding with an existing definition name, is the
-//!   lowerer's error. Explicit member-naming syntax is left to the lowerer's own design.
-//! - Standard GraphQL has no built-in spelling for `bytes`, so `bytes` and `b"…"` follow whatever
-//!   representation the lowerer chooses for non-GraphQL scalar types.
+//! - A member that is a type parameter is named as its argument is: `Either<Page<User>, i32>` has
+//!   the members `pageUser` and `int`.
+//! - Two types of one name are [`Lowering`]'s error, GraphQL's own scalars counted, and so is a
+//!   name that it makes of more than 255 octets. Explicit member-naming syntax is left to a
+//!   lowerer's own design.
+//! - Standard GraphQL has no built-in spelling for `bytes`: its name is `Bytes`, and `b"…"` follows
+//!   whatever representation the lowerer chooses for it.
 //!
 //! # What is not here
 //!
