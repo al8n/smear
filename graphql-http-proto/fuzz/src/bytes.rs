@@ -78,11 +78,29 @@ pub fn multipart(data: &[u8]) -> Reach {
     "the output follows how the input was cut"
   );
   if matches!(reader, Reader::All | Reader::Each { .. }) {
-    assert_eq!(
-      read_files(&whole.0),
-      read_files(&cut.0),
-      "what a reader got follows how the input was cut"
-    );
+    // How the input was cut decides whether a reader had taken a file's octets when the machine met
+    // an error behind them. So of a failed upload one reader may have got more than the other.
+    let mut others = read_files(&cut.0);
+    for (upload, (content, end)) in read_files(&whole.0) {
+      let Some((other, other_end)) = others.remove(&upload) else {
+        panic!("{upload:?} ends only where the input is in one piece");
+      };
+      assert_eq!(
+        end, other_end,
+        "how {upload:?} ends follows how the input was cut"
+      );
+      let same = match end {
+        Ok(()) => content == other,
+        Err(_) => content.starts_with(&other) || other.starts_with(&content),
+      };
+      assert!(
+        same,
+        "what was read of {upload:?} follows how the input was cut"
+      );
+    }
+    if let Some(upload) = others.keys().next() {
+      panic!("{upload:?} ends only where the input is cut");
+    }
   }
   finish(whole.0, cut.0, &MULTIPART, whole.1)
 }
