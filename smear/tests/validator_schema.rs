@@ -260,14 +260,26 @@ const BRANCHES: &[(SchemaErrorKind, &str, &[SchemaErrorKind])] = &[
   ),
   // -- §3.13's value check, over the coercion arms one scalar row cannot reach -------------------
   //
-  // The census row for `InvalidDirectiveArgumentValue` is a string offered to an `Int`. `ID`'s
-  // integer arm is a *range* check the audit forced to `true` with nothing noticing — apollo does
-  // not range-check `ID`, so no differential can see it. `validator_rules.rs` holds the same branch
-  // at the executable door; this is the SDL one, and the two share the coercion table.
+  // The census row for `InvalidDirectiveArgumentValue` is a string offered to an `Int`. `ID`
+  // accepts arbitrary-size integers and refuses floats (such as `4.0` and `1e2`), while `Int`
+  // refuses integers outside 32-bit signed range. `validator_rules.rs` holds the matching checks
+  // at the executable door.
   (
     SchemaErrorKind::InvalidDirectiveArgumentValue,
     "directive @d(id: ID) on OBJECT
-     type Query @d(id: 99999999999999) { ok: Int }",
+     type Query @d(id: 4.0) { ok: Int }",
+    &[SchemaErrorKind::InvalidDirectiveArgumentValue],
+  ),
+  (
+    SchemaErrorKind::InvalidDirectiveArgumentValue,
+    "directive @d(id: ID) on OBJECT
+     type Query @d(id: 1e2) { ok: Int }",
+    &[SchemaErrorKind::InvalidDirectiveArgumentValue],
+  ),
+  (
+    SchemaErrorKind::InvalidDirectiveArgumentValue,
+    "directive @d(n: Int) on OBJECT
+     type Query @d(n: 2147483648) { ok: Int }",
     &[SchemaErrorKind::InvalidDirectiveArgumentValue],
   ),
   // -- §3.6.1(2.4.4.1) at the other `InputValueDefinition` position ----------------------------

@@ -152,5 +152,16 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   # that has pointer-width atomics, so the `noatomic` job compiles that arm on its host. Declared
   # here because every member takes `[lints] workspace = true`, which a member cannot extend.
   'cfg(smear_seam_fallback)',
+  # `graphql-proto/src/hold/plants.rs`: each plants one defect in the owned holder, for a build
+  # that must fail, and no other build sets one.
+  'cfg(graphql_proto_plant_inline_holder)',
+  'cfg(graphql_proto_plant_box_holder)',
+  'cfg(graphql_proto_plant_cross_holder)',
+  'cfg(graphql_proto_plant_rederive_source)',
+  'cfg(graphql_proto_plant_capture_before_arc)',
+  'cfg(graphql_proto_plant_unchecked_load)',
+  'cfg(graphql_proto_plant_projection_capture)',
+  # `smear/benches/solo/perf/execute.rs`: enables the owned-executor benchmark twins.
+  'cfg(smear_perf_owned_rows)',
 ] }
 
