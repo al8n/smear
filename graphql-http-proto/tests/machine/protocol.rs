@@ -62,6 +62,7 @@ fn a_socket_is_acknowledged() {
       credential,
       head,
       payload,
+      ..
     },
   ] = harness.inits()
   else {

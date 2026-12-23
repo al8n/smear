@@ -190,7 +190,8 @@ impl fmt::Debug for InitPayload {
 /// Another way to authenticate may come, so a `match` on this has a last arm, for an input that the
 /// application does not know. **That arm refuses**, with the [`Denial`](crate::Denial) of a missing
 /// credential. An application that admits anonymous clients refuses it too: this client did show
-/// something, and nobody has looked at it.
+/// something, and nobody has looked at it. Each of the two may come to say more, so a pattern of
+/// one ends in `..`.
 ///
 /// `Debug` never prints raw `credential` bytes or `InitPayload` contents.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
@@ -198,6 +199,7 @@ impl fmt::Debug for InitPayload {
 #[non_exhaustive]
 pub enum AuthInput {
   /// Authentication input for an HTTP exchange.
+  #[non_exhaustive]
   Http {
     /// The `Authorization` field value as sent, OWS-trimmed, after `http-semantics` accepted it;
     /// `None` when the field was absent.
@@ -206,6 +208,7 @@ pub enum AuthInput {
     head: Arc<RequestHead>,
   },
   /// Authentication input for a `graphql-transport-ws` `connection_init` message.
+  #[non_exhaustive]
   WsInit {
     /// The upgrade request's `Authorization` field value as sent, OWS-trimmed; `None` when absent.
     credential: Option<Box<[u8]>>,
