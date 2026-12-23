@@ -1,4 +1,4 @@
-use super::{Modified, OWNED_NAMES, check, is_owned};
+use super::{Modified, check};
 use crate::{Body, Representation};
 
 const NOW: i64 = 1_700_000_000;
@@ -27,7 +27,7 @@ fn what_can_be_stated_is_taken() {
   for (name, value) in [
     ("Content-Disposition", &b"attachment; filename=\"a\""[..]),
     ("Vary", b"Accept"),
-    ("Access-Control", b"1"),
+    ("Content-Encoding", b"gzip"),
     ("X-Empty", b""),
   ] {
     assert!(check(&with(name, value), NOW).is_ok(), "{name}");
@@ -36,10 +36,12 @@ fn what_can_be_stated_is_taken() {
 
 #[test]
 fn what_cannot_is_refused() {
-  let mut refused = vec![
+  let refused = [
     with("X-A", b"a\r\nX-B: b"),
-    with("", b"a"),
     with("X A", b"a"),
+    with("content-length", b"1"),
+    with("Allow", b"GET"),
+    with("access-control-allow-origin", b"*"),
     Representation {
       etag: Some(Box::from(&b"x"[..])),
       ..plain()
@@ -53,15 +55,9 @@ fn what_cannot_is_refused() {
       ..plain()
     },
   ];
-  for name in OWNED_NAMES {
-    refused.push(with(name, b"a"));
-    refused.push(with(&name.to_ascii_lowercase(), b"a"));
-  }
-  refused.push(with("access-control-allow-origin", b"*"));
   for representation in refused {
     assert!(check(&representation, NOW).is_err(), "{representation:?}");
   }
-  assert!(!is_owned("Content"));
 }
 
 #[test]

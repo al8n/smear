@@ -546,6 +546,7 @@ fn extras() {
     file.extra_headers = vec![
       extra("Content-Disposition", b"attachment"),
       extra("Cache-Control", b"no-store"),
+      extra("Content-Encoding", b"gzip"),
       extra("X-Any", b"1"),
       extra("vary", b"Accept"),
     ];
@@ -556,6 +557,7 @@ fn extras() {
     RANGES,
     "Content-Disposition: attachment",
     "Cache-Control: no-store",
+    "Content-Encoding: gzip",
     "X-Any: 1",
     TYPE,
     LENGTH,
@@ -596,6 +598,7 @@ fn a_name_the_machine_owns() {
     "Keep-Alive",
     "Proxy-Connection",
     "Date",
+    "Allow",
     "Content-Type",
     "ETag",
     "Last-Modified",

@@ -278,9 +278,10 @@ pub struct Representation {
   /// Other fields of the response, each a token and a field value.
   ///
   /// None may have a name that the machine writes itself: the framing, `Connection` and its kin,
-  /// `Date`, `Content-Type`, `ETag`, `Last-Modified`, `Content-Range`, `Accept-Ranges`, and all
-  /// that begin with `Access-Control-`. `Host` and `Expect`, which only a request has, are refused
-  /// too. A `Vary` is joined to the machine's own.
+  /// `Date`, `Allow`, `Content-Type`, `ETag`, `Last-Modified`, `Content-Range`, `Accept-Ranges`,
+  /// and all that begin with `Access-Control-`. `Host` and `Expect`, which only a request has, are
+  /// refused too. A `Vary` is joined to the machine's own. A file that was encoded states its
+  /// `Content-Encoding` here.
   pub extra_headers: Vec<(Box<str>, Box<[u8]>)>,
   /// Whether the payload is pulled through [`Action::ReadDownload`] or spliced by the driver.
   pub body: Body,

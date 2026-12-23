@@ -6,7 +6,7 @@ use ::fulmar::proto::{
   h1::Version,
   http_semantics::{
     date::{HttpDate, IMF_FIXDATE_LEN},
-    grammar::{is_token, validate_field_value},
+    grammar::validate_field_value,
     validator::EntityTag,
   },
 };
@@ -19,34 +19,8 @@ use crate::{
     download::window::{Decision, Stop},
     status::{Field, Status},
   },
+  response_headers::{self, Fault, Of},
 };
-
-/// The names the machine writes for itself, and those that speak of the connection or of a request.
-/// Beside them stand all that begin with [`CORS`]. `Vary` is no such name: it is joined.
-///
-/// A second value of one of these would leave the client to choose between the two.
-const OWNED_NAMES: &[&str] = &[
-  "Content-Length",
-  "Transfer-Encoding",
-  "Trailer",
-  "TE",
-  "Upgrade",
-  "Connection",
-  "Keep-Alive",
-  "Proxy-Connection",
-  "Date",
-  "Content-Type",
-  "ETag",
-  "Last-Modified",
-  "Content-Range",
-  "Accept-Ranges",
-  "Host",
-  "Expect",
-];
-
-/// Who may read a response is decided by the CORS policy, and by nothing the application says of
-/// one file.
-const CORS: &[u8] = b"Access-Control-";
 
 /// A [`Representation`] of which every part can be stated.
 pub(super) struct Checked<'r> {
@@ -111,15 +85,11 @@ pub(super) fn check(
     }),
   };
   for (name, value) in extra_headers {
-    if !is_token(name.as_bytes()) {
-      return Err("the name of an extra header is no token");
-    }
-    if is_owned(name) {
-      return Err("an extra header has a name that the machine writes itself");
-    }
-    if validate_field_value(value).is_err() {
-      return Err("the value of an extra header is no field value");
-    }
+    response_headers::check(name, value, Of::File).map_err(|fault| match fault {
+      Fault::Name => "the name of an extra header is no token",
+      Fault::Reserved => "an extra header has a name that the application may not state",
+      Fault::Value => "the value of an extra header is no field value",
+    })?;
   }
   let (length, splices) = match *body {
     Body::Pull { length } => (length, false),
@@ -134,18 +104,6 @@ pub(super) fn check(
     seekable: *seekable,
     splices,
   })
-}
-
-/// Whether an extra header may not have `name`, in any case of letters.
-fn is_owned(name: &str) -> bool {
-  let is_cors = name
-    .as_bytes()
-    .get(..CORS.len())
-    .is_some_and(|start| start.eq_ignore_ascii_case(CORS));
-  is_cors
-    || OWNED_NAMES
-      .iter()
-      .any(|owned| owned.eq_ignore_ascii_case(name))
 }
 
 /// What the head of a download states beside what every head does.
