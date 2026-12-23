@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use smear_compiler::graphqlx::{
   Collection, Def, DefId, DefKind, Diagnostic, Literal, LiteralKind, Model, Origin, Primitive,
-  TyId, TyKind, TypeExprId, ValueId,
+  TyId, TyKind, TypeExprId, ValueId, ValueKind,
 };
 use syn::parse_quote;
 use tokora::diagnostic::Location;
@@ -146,6 +146,48 @@ pub(super) fn named_member(
     });
     written.written_args().is_empty() && name == Some(literal.text().trim())
   })
+}
+
+/// The object of the instance `at` of the interface `def` that `literal`, the default of an interface with
+/// type parameters kept as it is written, names alone: one of the interface's own module.
+pub(super) fn named_object(
+  cx: &GenCx<'_, '_>,
+  def: Def<'_>,
+  at: u32,
+  literal: Literal<'_>,
+) -> Option<DefId> {
+  if literal.kind() != LiteralKind::Enum {
+    return None;
+  }
+  let model = cx.model();
+  let instances = cx.tables().interfaces().instances(def.id());
+  let mut objects = instances.get(at as usize)?.implementors.iter();
+  let found = objects.find(|&&(object, _)| {
+    #[cfg(test)]
+    crate::steps::tick();
+    let object = model.def(object);
+    object.name() == literal.text().trim() && object.module() == def.module()
+  });
+  found.map(|&(object, _)| object)
+}
+
+/// Whether the default that the interface `def` writes is a value of its instance `at`: it names an object
+/// that lists it so.
+pub(crate) fn writes_default(cx: &GenCx<'_, '_>, def: Def<'_>, at: u32) -> bool {
+  let model = cx.model();
+  let chosen = match def.default().map(|value| model.value(value).kind()) {
+    Some(ValueKind::Variant(chosen)) => chosen,
+    Some(ValueKind::Literal(literal)) if def.type_params().next().is_some() => {
+      return named_object(cx, def, at, literal).is_some();
+    }
+    // Lowering it reports what it is.
+    found => return found.is_some() && def.type_params().next().is_none(),
+  };
+  let TyKind::Named(named) = model.ty(chosen.member()).kind() else {
+    return false;
+  };
+  let interfaces = cx.tables().interfaces();
+  interfaces.implementor(def.id(), at, named.def()).is_some()
 }
 
 /// The definition that `ty` names.
