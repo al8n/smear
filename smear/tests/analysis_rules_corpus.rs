@@ -541,9 +541,6 @@ fn owners(model: &Model, count: u32) -> Vec<Location> {
         own_member(model, &mut owner, argument);
       }
     }
-    if let Some(default) = definition.default() {
-      own(model, &mut owner, default, definition.location());
-    }
   }
   for &application in model.schema().applications() {
     own_arguments(model, &mut owner, application);
