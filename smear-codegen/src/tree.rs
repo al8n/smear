@@ -205,11 +205,11 @@ impl Tree {
     });
     let items = self.items.iter().map(|(&def, name)| {
       let module = Some(model.def(def).module());
-      ((module, name.unraw().to_string()), Named::Item(def))
+      ((module, name.unraw().to_string()), Named::Item(def, 0))
     });
-    let values = names.values().map(|(def, name)| {
+    let values = names.values().map(|((def, at), name)| {
       let module = Some(model.def(def).module());
-      ((module, name.unraw().to_string()), Named::Item(def))
+      ((module, name.unraw().to_string()), Named::Item(def, at))
     });
     Index {
       entries: modules.chain(values).chain(items).collect(),
@@ -355,15 +355,22 @@ pub(crate) struct Index {
 #[derive(Clone, Copy)]
 enum Named {
   Module(ModuleId),
-  Item(DefId),
+  /// A definition's item; for a value enum, its interface and the instance.
+  Item(DefId, u32),
 }
 
 impl Index {
   /// The definition whose item `path` names from the module `from`, `None` for the root: the inverse
   /// of [`Tree::path_to`] for this tree's items, for any path that climbs with `self` and `super` or
-  /// starts at a name. A value enum's is its interface's. The last segment's arguments are not read. `None` for a path that starts with
+  /// starts at a name. A value enum's is its interface, with the instance it is of, which is 0 for
+  /// every other item. The last segment's arguments are not read. `None` for a path that starts with
   /// `crate` or `::`, that climbs past the root, or that names no definition's item.
-  pub(crate) fn def_at(&self, model: &Model, from: Option<ModuleId>, path: &Path) -> Option<DefId> {
+  pub(crate) fn def_at(
+    &self,
+    model: &Model,
+    from: Option<ModuleId>,
+    path: &Path,
+  ) -> Option<(DefId, u32)> {
     if path.leading_colon.is_some() {
       return None;
     }
@@ -381,7 +388,7 @@ impl Index {
       let name = segment.ident.unraw().to_string();
       match *self.entries.get(&(at, name))? {
         Named::Module(module) => at = Some(module),
-        Named::Item(def) => return segments.next().is_none().then_some(def),
+        Named::Item(def, at) => return segments.next().is_none().then_some((def, at)),
       }
     }
     None

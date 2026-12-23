@@ -159,7 +159,8 @@ struct Claims<'e, 't> {
   tables: &'t Tables,
   index: Index,
   names: BTreeMap<(Option<ModuleId>, Space, String), Holder<'e>>,
-  associated: BTreeMap<(DefId, String), Holder<'e>>,
+  /// A value enum's are by its interface and the instance.
+  associated: BTreeMap<((DefId, u32), String), Holder<'e>>,
 }
 
 /// Reports each name that two generators give in one scope, when one of the two is a plugin, and
@@ -258,11 +259,14 @@ impl<'e> Claims<'e, '_> {
       Item::Enum(item) if emitted.by == By::Owner => {
         // `Grade::A` is the variant, whatever else has the name.
         if let Some(def) = emitted.def
-          && [self.tables.rust_name(def), self.tables.names().value(def)]
-            .contains(&Some(&item.ident))
+          && let Some(at) = self
+            .tables
+            .names()
+            .instance(def, &item.ident)
+            .or_else(|| (self.tables.rust_name(def) == Some(&item.ident)).then_some(0))
         {
           for variant in &item.variants {
-            let key = (def, unraw(&variant.ident));
+            let key = ((def, at), unraw(&variant.ident));
             self.associated.insert(key, Holder::Item(emitted));
           }
         }
@@ -301,7 +305,13 @@ impl<'e> Claims<'e, '_> {
   }
 
   /// Claims `name` for `emitted`, an inherent `impl` of `def`'s item.
-  fn claim_method(&mut self, cx: &mut Cx<'_>, def: DefId, name: &Ident, emitted: &'e Emitted) {
+  fn claim_method(
+    &mut self,
+    cx: &mut Cx<'_>,
+    def: (DefId, u32),
+    name: &Ident,
+    emitted: &'e Emitted,
+  ) {
     let model = cx.model();
     let other = match self.associated.entry((def, unraw(name))) {
       Entry::Vacant(slot) => {
@@ -319,11 +329,11 @@ impl<'e> Claims<'e, '_> {
     }
     let (other, at) = other.described(model);
     // A trait has no inherent `impl`, so an interface stands for its value enum here.
-    let item = self.tables.names().value(def).map(unraw);
+    let item = self.tables.names().value(def.0, def.1).map(unraw);
     let message = format!(
       "the plugin `{plugin}` adds `{name}` to `{}`, which has a function, a constant or a variant \
        of that name already, from {other}",
-      item.unwrap_or_else(|| String::from(model.def(def).name()))
+      item.unwrap_or_else(|| String::from(model.def(def.0).name()))
     );
     report_collision(cx, emitted.at, message, &other, at);
   }

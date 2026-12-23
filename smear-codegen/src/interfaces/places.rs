@@ -8,7 +8,7 @@ use syn::{Item, Path, PathArguments, ext::IdentExt};
 use tokora::diagnostic::Location;
 
 use crate::{
-  driver::{Tables, is_own},
+  driver::{Tables, self_name},
   print::{Emitted, parts::Part},
   spans::SpanKind,
 };
@@ -18,8 +18,8 @@ pub(crate) struct ThroughInterfaces {
   /// The interface each trait's path names, as the module of the definition beside it spells it: a
   /// definition's own, and those it lists.
   traits: BTreeMap<(DefId, String), DefId>,
-  /// The entry each variant of a value enum is for, by the interface and the variant's name.
-  variants: BTreeMap<(DefId, String), Location>,
+  /// The entry each variant of a value enum is for, by the interface, the instance and the variant's name.
+  variants: BTreeMap<(DefId, u32, String), Location>,
 }
 
 /// `path`, a trait's, as a key: what it passes for the trait's type parameters is no part of it.
@@ -49,13 +49,15 @@ impl ThroughInterfaces {
       }
     }
     for interface in interfaces.ids() {
-      let names = tables.names().value_variants(interface);
-      for (&(_, entry), name) in interfaces.implementors(interface).iter().zip(names) {
-        #[cfg(test)]
-        crate::steps::tick();
-        if let Some(name) = name {
-          let at = model.type_expr(entry).location();
-          variants.insert((interface, name.unraw().to_string()), at);
+      for (of, instance) in interfaces.enums(interface) {
+        let names = tables.names().value_variants(interface, of);
+        for (&(_, entry), name) in instance.implementors.iter().zip(names) {
+          #[cfg(test)]
+          crate::steps::tick();
+          if let Some(name) = name {
+            let at = model.type_expr(entry).location();
+            variants.insert((interface, of, name.unraw().to_string()), at);
+          }
         }
       }
     }
@@ -84,7 +86,7 @@ impl ThroughInterfaces {
       };
       Some(model.member(read).location())
     };
-    let value = tables.names().value(def);
+    let own = |name| tables.names().instance(def, name);
     match (&emitted.item, part.kind) {
       (Item::Trait(item), SpanKind::Method) if tables.rust_name(def) == Some(&item.ident) => {
         read(def, None)
@@ -93,11 +95,13 @@ impl ThroughInterfaces {
         let &interface = self.traits.get(&(def, spelled(trait_)))?;
         read(interface, (!interfaces.has_trait(def)).then_some(def))
       }
-      (Item::Enum(item), SpanKind::Variant) if value == Some(&item.ident) => {
-        self.variants.get(&(def, part.name.clone())).copied()
+      (Item::Enum(item), SpanKind::Variant) => {
+        let key = (def, own(&item.ident)?, part.name.clone());
+        self.variants.get(&key).copied()
       }
-      (item, SpanKind::Method) if value.is_some_and(|name| is_own(item, name)) => {
-        tables.claims().method_at(def, &part.name)
+      (Item::Impl(item), SpanKind::Method) => {
+        let at = own(self_name(item)?)?;
+        tables.claims().method_at(def, at, &part.name)
       }
       _ => None,
     }

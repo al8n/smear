@@ -221,7 +221,7 @@ fn own_answer(tables: &Tables, render: &Render<'_>, field: MemberId) -> Result<A
     Lower::Option(inner) => (inner.as_ref(), true),
     _ => (recipe, false),
   };
-  if let Lower::Leaf(Leaf::Interface { def, args }) = inner {
+  if let Lower::Leaf(Leaf::Interface { def, args, .. }) = inner {
     let path = render.trait_(*def, args).ok_or_else(untyped)?;
     let ty = if nullable {
       parse_quote!(::core::option::Option<&dyn #path>)
@@ -384,7 +384,8 @@ fn lends(
   interface: DefId,
   lent: &[Rc<Lower>],
 ) -> bool {
-  let Lower::Leaf(Leaf::Generated { def, args } | Leaf::Interface { def, args }) = stored else {
+  let Lower::Leaf(Leaf::Generated { def, args } | Leaf::Interface { def, args, .. }) = stored
+  else {
     return false;
   };
   let interfaces = tables.interfaces();
@@ -392,17 +393,16 @@ fn lends(
     return interfaces.is(*def, interface);
   }
   let owner = render.model.def(render.model.member(storage).owner());
-  interfaces
-    .listed(*def)
-    .filter(|entry| entry.interface == interface)
-    .any(|entry| {
-      let passed: Vec<Rc<Lower>> = tables
-        .trait_args(entry.at)
-        .iter()
-        .map(|arg| substitute_lower(arg, *def, args))
-        .collect();
-      meet(render, owner, &passed, lent) == Some(Meet::Same)
-    })
+  let same = |passed: &[Rc<Lower>]| meet(render, owner, passed, lent) == Some(Meet::Same);
+  *def == interface && same(args)
+    || interfaces
+      .listed(*def)
+      .filter(|entry| entry.interface == interface)
+      .any(|entry| {
+        let passed = tables.trait_args(entry.at).iter();
+        let passed = passed.map(|arg| substitute_lower(arg, *def, args));
+        same(&passed.collect::<Vec<_>>())
+      })
 }
 
 impl Read {
@@ -564,7 +564,7 @@ fn whole(render: &Render<'_>, recipe: &Lower) -> Option<Type> {
     Lower::Option(inner) => (inner.as_ref(), true),
     other => (other, false),
   };
-  let Lower::Leaf(Leaf::Interface { def, args }) = inner else {
+  let Lower::Leaf(Leaf::Interface { def, args, .. }) = inner else {
     return render.ty(recipe);
   };
   let path = render.trait_(*def, args)?;

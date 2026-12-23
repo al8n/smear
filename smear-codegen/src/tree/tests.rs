@@ -568,14 +568,17 @@ fn def_at_reads_back_each_path() {
     };
     for &from in &modules {
       let path = tree.path_to(model, from, def).expect("a path");
-      assert_eq!(index.def_at(model, from, &path), Some(def), "{path:?}");
+      assert_eq!(index.def_at(model, from, &path), Some((def, 0)), "{path:?}");
       read += 1;
     }
     let own = Some(model.def(def).module());
-    assert_eq!(index.def_at(model, own, &parse_quote!(#name)), Some(def));
+    assert_eq!(
+      index.def_at(model, own, &parse_quote!(#name)),
+      Some((def, 0))
+    );
     assert_eq!(
       index.def_at(model, own, &parse_quote!(#name<u8>)),
-      Some(def)
+      Some((def, 0))
     );
     assert_eq!(index.def_at(model, None, &parse_quote!(#name)), None);
   }

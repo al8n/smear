@@ -19,6 +19,7 @@ use crate::{
   facts::Facts,
   held::Spelling,
   interfaces::{NoValue, apart::held_by_a_crate},
+  names::spelled,
   outline::{Outline, package_of},
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
   tree::{Heap, Tree},
@@ -686,7 +687,11 @@ fn lent_interface(cx: &mut GenCx<'_, '_>, ty_id: TyId, expr_id: TypeExprId) -> O
   let args = trait_args(cx, expr_id)?;
   let path = cx.render().trait_(def, &args)?;
   let lent: Type = parse_quote!(dyn #path);
-  let leaf = Lower::Leaf(Leaf::Interface { def, args });
+  let leaf = Lower::Leaf(Leaf::Interface {
+    def,
+    args,
+    instance: None,
+  });
   let (ty, shape, lower) = if ty.non_null() {
     (lent, Shape::Plain, leaf)
   } else {
@@ -773,7 +778,7 @@ fn map_ty_at(
       let elem_at = elem_expr.map_or(at, |id| model.type_expr(id).location());
       wrap::wrap_vec(map_ty_at(cx, elem_id, elem_at, elem_expr, false, false)?)
     }
-    TyKind::Named(named) => Lower::Leaf(map_named(cx, named, at, expr_id)?),
+    TyKind::Named(named) => Lower::Leaf(map_named(cx, ty_id, named, at, expr_id)?),
     _ => {
       report_unsupported(
         cx,
@@ -802,13 +807,14 @@ fn map_heap(cx: &mut GenCx<'_, '_>, lower: Lower, at: Location) -> Option<Lower>
   Some(wrap::wrap_box(lower))
 }
 
-/// Maps a named type (`NamedTy`) by design §5.1's four-step precedence:
+/// Maps the named type `named_ty`, `named`, by design §5.1's four-step precedence:
 /// 1. schema `@repr(for:)`, or the type the run's plan holds the definition as;
 /// 2. scalar `@extern(lang: "rust")`;
 /// 3. design §5.2's built-in table;
 /// 4. the generated item.
 fn map_named(
   cx: &mut GenCx<'_, '_>,
+  named_ty: TyId,
   named: NamedTy<'_>,
   at: Location,
   expr_id: Option<TypeExprId>,
@@ -878,13 +884,16 @@ fn map_named(
     }
     DefKind::Interface => match cx.place(def_id) {
       Place::Here | Place::OtherTree => {
-        if let Err(reason) = cx.tables().interfaces().value_enum(def_id) {
-          report_no_value_enum(cx, def, reason, at);
+        let interfaces = cx.tables().interfaces();
+        let instance = interfaces.instance_of(model, named_ty);
+        if let Err(reason) = interfaces.value_enum(def_id, instance) {
+          report_no_value_enum(cx, def, reason, at, expr_id);
           return None;
         }
         Some(Leaf::Interface {
           def: def_id,
-          args: Vec::new(),
+          args: map_type_args(cx, named, at, expr_id)?,
+          instance,
         })
       }
       Place::OtherCrate => {
@@ -994,7 +1003,7 @@ fn check_nullable_args(
 }
 
 /// The type arguments written at the occurrence `expr_id`: a filled default is not one.
-fn written_args(model: &Model, expr_id: Option<TypeExprId>) -> &[TypeExprId] {
+pub(crate) fn written_args(model: &Model, expr_id: Option<TypeExprId>) -> &[TypeExprId] {
   expr_id
     .and_then(|id| match model.type_expr(id).kind() {
       TypeExprKind::Named(expr) => Some(expr.args()),
@@ -1041,6 +1050,21 @@ pub(crate) fn trait_args(cx: &mut GenCx<'_, '_>, expr_id: TypeExprId) -> Option<
     return None;
   };
   map_type_args(cx, named, expr.location(), Some(expr_id))
+}
+
+/// `args`, what `of` is given for its type parameters, as [`map_type_args`] maps an occurrence's. `None`
+/// after a report at `at`.
+pub(crate) fn args_of(
+  cx: &mut GenCx<'_, '_>,
+  of: DefId,
+  args: &[TyId],
+  at: Location,
+) -> Option<Vec<Rc<Lower>>> {
+  let args = (0..).zip(args).map(|(index, &arg)| {
+    let plain = cx.tables().generics().is_plain(of, index);
+    map_ty_at(cx, arg, at, None, plain, false).map(Rc::new)
+  });
+  args.collect()
 }
 
 /// Maps a `core` intrinsic [`Primitive`] under design §5.2.
@@ -1348,19 +1372,28 @@ fn report_read_both_ways(cx: &mut GenCx<'_, '_>, def: Def<'_>, index: u32, at: L
 }
 
 /// Reports `smear::codegen::value-enum-required` at `at`, which names the interface `def`, for the
-/// `reason` it has none; for one that never has any, `smear::codegen::unsupported`.
-fn report_no_value_enum(cx: &mut GenCx<'_, '_>, def: Def<'_>, reason: NoValue, at: Location) {
-  let why = why_no_value(cx.model(), cx.tables(), def.id(), reason);
-  let (kind, message, help) = if reason == NoValue::Parameters {
+/// `reason` it has none, where the type is written at `written`.
+fn report_no_value_enum(
+  cx: &mut GenCx<'_, '_>,
+  def: Def<'_>,
+  reason: NoValue,
+  at: Location,
+  written: Option<TypeExprId>,
+) {
+  let kind = DiagnosticKind::ValueEnumRequired;
+  let (message, help) = if reason == NoValue::Parameters {
+    let written = written.map(|at| spelled(cx.model(), at));
     (
-      DiagnosticKind::Unsupported,
-      format!("`{}` {why}", def.name()),
+      format!(
+        "`{}` has a value enum for each type the schema writes, and none for a parameter",
+        written.as_deref().unwrap_or(def.name())
+      ),
       "give the interface no parameter, or map this position with `@repr(lang: \"rust\", type: \
        \"…\")`",
     )
   } else {
+    let why = why_no_value(cx.model(), cx.tables(), def.id(), reason);
     (
-      DiagnosticKind::ValueEnumRequired,
       format!(
         "this position holds a `{}`, which has no value enum: {why}",
         def.name()
@@ -1387,9 +1420,7 @@ pub(crate) fn why_no_value(
 ) -> String {
   let name = |id: DefId| model.def(id).name();
   match reason {
-    NoValue::Parameters => {
-      String::from("takes a type parameter, and this release writes no value enum for it")
-    }
+    NoValue::Parameters => String::from("each of its instantiations has one of its own"),
     NoValue::Off => String::from("`InterfaceOptions::with_value_enum` turns it off"),
     NoValue::Generic(object) => {
       format!("the generic object `{}` implements it", name(object))

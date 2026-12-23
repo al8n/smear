@@ -105,10 +105,12 @@ pub(crate) struct Names {
   constants: BTreeMap<DefId, ConstantNames>,
   /// Each interface's extension trait.
   exts: BTreeMap<DefId, Ident>,
-  /// Each interface's value enum.
-  values: BTreeMap<DefId, Ident>,
+  /// The value enum of each instance of each interface.
+  values: BTreeMap<(DefId, u32), Ident>,
+  /// Which instance of its interface each is of, by its name.
+  instances: BTreeMap<(DefId, String), u32>,
   /// The variants of each value enum, in the implementors' order.
-  value_variants: BTreeMap<DefId, Vec<Option<Ident>>>,
+  value_variants: BTreeMap<(DefId, u32), Vec<Option<Ident>>>,
   /// Each enum's parse error, when enums are read from strings.
   parse_errors: BTreeMap<DefId, Ident>,
 }
@@ -398,6 +400,7 @@ impl Names {
       constants,
       exts: BTreeMap::new(),
       values: BTreeMap::new(),
+      instances: BTreeMap::new(),
       value_variants: BTreeMap::new(),
       parse_errors: BTreeMap::new(),
     };
@@ -438,40 +441,53 @@ impl Names {
       };
       let def = model.def(id);
       let scope = scopes.modules.entry(def.module()).or_default();
-      let mut claim = |cx: &mut Cx<'_>, suffix: &str, what: &str| {
-        let safe = SafeIdent::as_written(&format!("{name}{suffix}"))?;
-        let what = format!("the {what} of `{}`", def.name());
+      let mut claim = |cx: &mut Cx<'_>, args: &str, suffix: &str, what: String| {
+        let safe = SafeIdent::as_written(&format!("{name}{args}{suffix}"))?;
         scope
           .claim(cx, &safe, what, def.location(), HELP_DERIVED)
           .then(|| safe.into_ident())
       };
-      let ext = suffixes
-        .ext_trait()
-        .then(|| claim(cx, suffixes.ext_suffix(), "extension trait"));
+      let ext = suffixes.ext_trait().then(|| {
+        let what = format!("the extension trait of `{}`", def.name());
+        claim(cx, "", suffixes.ext_suffix(), what)
+      });
       if let Some(ext) = ext.flatten() {
         self.exts.insert(id, ext);
       }
-      if !interfaces.has_value(id) {
-        continue;
+      let part = |id: DefId| {
+        let own = self
+          .defs
+          .get(&id)
+          .map(|own| own.ident().unraw().to_string());
+        let name = own.unwrap_or_else(|| String::from(model.def(id).name()));
+        camel(&name).map_or(name, |name| name.ident().unraw().to_string())
+      };
+      for (at, instance) in interfaces.enums(id) {
+        #[cfg(test)]
+        crate::steps::tick();
+        let args = instance.shown.args_name(&part);
+        let what = format!("the value enum of `{}`", instance.written);
+        if let Some(value) = claim(cx, &args, suffixes.value_suffix(), what) {
+          let name = value.unraw().to_string();
+          self.instances.insert((id, name), at);
+          self.values.insert((id, at), value);
+        }
+        let mut variants = Scope::new();
+        let named = instance
+          .implementors
+          .iter()
+          .map(|&(object, entry)| {
+            let name = self.defs.get(&object)?.ident().unraw().to_string();
+            let safe = camel(&name)?;
+            let what = format!("the variant `{name}`");
+            let at = model.type_expr(entry).location();
+            variants
+              .claim(cx, &safe, what, at, HELP_ESCAPE)
+              .then(|| safe.into_ident())
+          })
+          .collect();
+        self.value_variants.insert((id, at), named);
       }
-      if let Some(value) = claim(cx, suffixes.value_suffix(), "value enum") {
-        self.values.insert(id, value);
-      }
-      let mut variants = Scope::new();
-      let named = interfaces
-        .implementors(id)
-        .iter()
-        .map(|&(object, entry)| {
-          let name = self.def(object)?.unraw().to_string();
-          let safe = camel(&name)?;
-          let what = format!("the variant `{name}`");
-          let at = model.type_expr(entry).location();
-          variants
-            .claim(cx, &safe, what, at, HELP_ESCAPE)
-            .then(|| safe.into_ident())
-        })
-        .collect();
-      self.value_variants.insert(id, named);
     }
     if !options.display() {
       return;
@@ -505,20 +521,30 @@ impl Names {
     self.exts.get(&def)
   }
 
-  /// The Rust name of the interface `def`'s value enum, or `None` when it has none.
-  pub(crate) fn value(&self, def: DefId) -> Option<&Ident> {
-    self.values.get(&def)
+  /// The Rust name of the value enum of the instance `at` of the interface `def`, or `None` when it has
+  /// none.
+  pub(crate) fn value(&self, def: DefId, at: u32) -> Option<&Ident> {
+    self.values.get(&(def, at))
   }
 
-  /// Each value enum's name, with its interface.
-  pub(crate) fn values(&self) -> impl Iterator<Item = (DefId, &Ident)> {
-    self.values.iter().map(|(&def, name)| (def, name))
+  /// Each value enum's name, with its interface and the instance.
+  pub(crate) fn values(&self) -> impl Iterator<Item = ((DefId, u32), &Ident)> {
+    self.values.iter().map(|(&of, name)| (of, name))
   }
 
-  /// The variants of the interface `def`'s value enum, in the implementors' order, each `None` after
-  /// a report.
-  pub(crate) fn value_variants(&self, def: DefId) -> &[Option<Ident>] {
-    self.value_variants.get(&def).map_or(&[], Vec::as_slice)
+  /// The instance of the interface `def` whose value enum has the name `name`.
+  pub(crate) fn instance(&self, def: DefId, name: &Ident) -> Option<u32> {
+    let key = (def, name.unraw().to_string());
+    self.instances.get(&key).copied()
+  }
+
+  /// The variants of the value enum of the instance `at` of the interface `def`, in the implementors'
+  /// order, each `None` after a report.
+  pub(crate) fn value_variants(&self, def: DefId, at: u32) -> &[Option<Ident>] {
+    self
+      .value_variants
+      .get(&(def, at))
+      .map_or(&[], Vec::as_slice)
   }
 
   /// The Rust name of `def`'s item, or `None` when none was recorded or it was refused.

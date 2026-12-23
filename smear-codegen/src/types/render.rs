@@ -130,8 +130,10 @@ impl Render<'_> {
         self.tree.path_to(self.model, self.from, *def)?,
         args.iter().map(Rc::as_ref).collect(),
       ),
-      // The enum is not generic: it holds each instantiation that implements the interface.
-      Lower::Leaf(Leaf::Interface { def, .. }) => (self.value(*def)?, Vec::new()),
+      // The enum is not generic: it is of one instantiation.
+      Lower::Leaf(Leaf::Interface { def, instance, .. }) => {
+        (self.value(*def, (*instance)?)?, Vec::new())
+      }
       Lower::Leaf(Leaf::ExternGeneric { route, args, .. }) => {
         (self.routed(route)?, args.iter().map(Rc::as_ref).collect())
       }
@@ -155,10 +157,10 @@ impl Render<'_> {
     Some(apply(path, args))
   }
 
-  /// The path to the interface `def`'s value enum, or `None` when it has none.
-  pub(crate) fn value(&self, def: DefId) -> Option<Path> {
+  /// The path to the value enum of the instance `at` of the interface `def`, or `None` when it has none.
+  pub(crate) fn value(&self, def: DefId, at: u32) -> Option<Path> {
     let elsewhere = self.tree.value_elsewhere(def).cloned();
-    elsewhere.or_else(|| self.beside(def, self.names.value(def)?))
+    elsewhere.or_else(|| self.beside(def, self.names.value(def, at)?))
   }
 
   /// The path to the interface `def`'s extension trait, or `None` when it has none.

@@ -137,6 +137,13 @@ impl Identity {
       }
     }
 
+    // The impls of a value enum pass these, whether or not a position's own type still does.
+    for id in tables.interfaces().ids() {
+      for (at, _) in tables.interfaces().enums(id) {
+        collector.walk_args(id, tables.instance_args(id, at).unwrap_or_default());
+      }
+    }
+
     let vitrina = options.vitrina();
     // Qualify with `self::` so a generic item parameter named `Scope` (or a scope marker configured
     // as `A0`) can never shadow the root module's scope marker inside an identity `impl`.
@@ -182,7 +189,7 @@ impl Collector<'_> {
         Leaf::Set { member, .. } => {
           self.walk_lower(member);
         }
-        Leaf::Generated { def, args } | Leaf::Interface { def, args } => {
+        Leaf::Generated { def, args } | Leaf::Interface { def, args, .. } => {
           self.walk_args(*def, args);
         }
         Leaf::ExternGeneric { args, .. } => {
