@@ -3,7 +3,7 @@
 use core::fmt;
 use std::vec::Vec;
 
-use futures_util::future::join_all;
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 
 use crate::{Failure, Held, Holds, Output, Value};
 
@@ -144,7 +144,25 @@ impl<T, E: Into<Failure>, F: Future<Output = Result<T, E>>> Each<F> {
   /// }
   /// ```
   pub async fn join(self) -> Each<T> {
-    let one = |answer: Result<F, Failure>| async { answer?.await.map_err(Into::into) };
-    Each(join_all(self.0.into_iter().map(one)).await)
+    // In a `FuturesUnordered` each future has an allocation of its own, and is polled when it was
+    // woken itself. `join_all` and `FuturesOrdered` make a shared reference to a future at each
+    // poll, and that ends a mutable one which the future holds into itself.
+    let mut waiting = FuturesUnordered::new();
+    let start = |(at, future): (usize, Result<F, Failure>)| match future {
+      Ok(future) => {
+        waiting.push(async move { (at, future.await) });
+        None
+      }
+      Err(failure) => Some(Err(failure)),
+    };
+    let futures = self.0.into_iter().enumerate();
+    let mut answers: Vec<Option<Result<T, Failure>>> = futures.map(start).collect();
+    while let Some((at, answer)) = waiting.next().await {
+      if let Some(place) = answers.get_mut(at) {
+        *place = Some(answer.map_err(Into::into));
+      }
+    }
+    let told = |answer: Option<_>| answer.unwrap_or_else(|| Err(Failure::unknown()));
+    Each(answers.into_iter().map(told).collect())
   }
 }

@@ -1,6 +1,10 @@
 use core::{
+  cell::{Cell, RefCell},
   convert::Infallible,
+  future::poll_fn,
+  pin::pin,
   sync::atomic::{AtomicUsize, Ordering},
+  task::{Context, Poll, Waker},
 };
 
 use super::{Each, Level};
@@ -70,7 +74,6 @@ async fn meet(here: &AtomicUsize, all: usize, number: usize) -> Result<usize, Fa
 
 #[test]
 fn a_level_is_awaited_side_by_side() {
-  // `join_all` has a way of its own for more than thirty.
   for all in [1, 8, 64] {
     let numbers: Vec<usize> = (0..all).collect();
     let parents: Vec<&usize> = numbers.iter().collect();
@@ -83,6 +86,56 @@ fn a_level_is_awaited_side_by_side() {
     });
     assert_eq!(told(&each), expected.collect::<Vec<_>>());
   }
+}
+
+/// A level of a thousand can be woken a thousand times.
+#[test]
+fn a_future_that_is_woken_is_polled_alone() {
+  let polls = [const { Cell::new(0) }; 3];
+  let wakers = RefCell::new([const { None }; 3]);
+  let parents = [&0, &1, &2];
+  let answer = |&at: &usize| {
+    let (polls, wakers) = (&polls[at], &wakers);
+    poll_fn(move |cx| {
+      wakers.borrow_mut()[at] = Some(cx.waker().clone());
+      match polls.replace(polls.get() + 1) {
+        0 => Poll::Pending,
+        _ => Poll::Ready(Ok::<_, Failure>(at)),
+      }
+    })
+  };
+  let polled = || polls.each_ref().map(Cell::get);
+  let wake = |at: usize| {
+    let waker: Option<Waker> = wakers.borrow_mut()[at].take();
+    waker.expect("it waits").wake();
+  };
+
+  let mut joined = pin!(Level::of(&parents).map(answer).join());
+  let mut cx = Context::from_waker(Waker::noop());
+  assert!(joined.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(polled(), [1, 1, 1]);
+  wake(1);
+  assert!(joined.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(polled(), [1, 2, 1]);
+  wake(2);
+  wake(0);
+  let Poll::Ready(each) = joined.as_mut().poll(&mut cx) else {
+    panic!("each was woken");
+  };
+  assert_eq!(told(&each), [Ok(0), Ok(1), Ok(2)]);
+}
+
+#[test]
+fn a_parent_without_a_future_fails_alone() {
+  let each = Level::of(&[&4, &0, &5]).try_map(|&number| match number {
+    0 => Err(Failure::new("nobody knows it")),
+    _ => Ok(async move {
+      step_back(1).await;
+      Ok::<_, Failure>(number)
+    }),
+  });
+  let each = block_on(each.join());
+  assert_eq!(told(&each), [Ok(4), Err("nobody knows it"), Ok(5)]);
 }
 
 in_both_kinds!(the_values_of_a_level_are_parts_of_one_list);
