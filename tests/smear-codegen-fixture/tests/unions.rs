@@ -28,7 +28,7 @@ fn a_generic_union_holds_what_is_never_null() {
   // A parameter that is never read as it stands is the non-null type, and one read both ways has its
   // argument's nullness.
   let pair: Either<User, Repo> = Either::A(user("someone"));
-  let edge: Edge<Option<User>> = Edge::PageA(Page::new(user("first")));
+  let edge: Edge<Option<User>> = Edge::PageA(Page::new(user("first"), None));
   let shelf = Shelf::new(pair, edge);
   assert!(shelf.pair().is_a());
   assert_eq!(shelf.pair().unwrap_a_ref().name(), "someone");

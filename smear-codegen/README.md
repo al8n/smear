@@ -51,7 +51,8 @@ generated items write the type out. One that Rust cannot write is left out with 
 ## Constants
 
 A constant is a function, and a `const` item too where its value can be one: `const LIMIT: Int = 10` is
-`LIMIT` and `limit()`.
+`LIMIT` and `limit()`. Clippy's `borrow_interior_mutable_const` may speak where you borrow a constant of
+a packvec handle; copying it first, `let region = REGION;`, is the way.
 
 ## Defaults of a field in GraphQL's syntax
 

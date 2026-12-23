@@ -480,6 +480,29 @@ fn each_default_has_a_function() {
     ])
   );
   assert_eq!(constants, ["DEFAULT_LIMIT", "DEFAULT_COLOR", "DEFAULT_S"]);
+  // A constant of a packvec handle alone carries the allow its type asks for.
+  let allowed: Vec<String> = items
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(imp) => Some(&imp.items),
+      _ => None,
+    })
+    .flatten()
+    .filter_map(|item| match item {
+      ImplItem::Const(constant)
+        if constant.attrs.iter().any(|attr| {
+          attr
+            .to_token_stream()
+            .to_string()
+            .contains("declare_interior_mutable_const")
+        }) =>
+      {
+        Some(constant.ident.to_string())
+      }
+      _ => None,
+    })
+    .collect();
+  assert_eq!(allowed, ["DEFAULT_S"]);
   let (functions, constants) = defaults_of(items, "Query");
   assert_eq!(functions, named(&[("default_opts", false)]));
   assert!(constants.is_empty(), "{constants:?}");
