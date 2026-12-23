@@ -66,3 +66,9 @@ type Page {
   rows: Row<User>!
   named: Named
 }
+
+type Tally {
+  one: Count<Int>
+  other: Count<Int!>
+  edges: [Edge<User>!]!
+}

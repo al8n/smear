@@ -375,8 +375,31 @@ fn each_field_that_can_hold_its_owner_through_an_interface_is_boxed() {
       &[],
     ),
   ];
-  for Row(types, boxed, unboxed) in rows {
-    let text = format!("interface N {{ id: ID! }}\n{types}\n");
+  let instances = &[
+    Row(
+      "type A implements S<Int> { v: Int  s: S<Int> }",
+      &[("A", "s")],
+      &[],
+    ),
+    Row(
+      "type A implements S<Int> { v: Int  s: S<Int!> }\ntype B implements S<Int!> { v: Int!  a: A }",
+      &[("A", "s")],
+      &[("B", "a")],
+    ),
+    // One node for an interface: `SI32NonNullValue` holds no `A`.
+    Row(
+      "type A implements S<Int> { v: Int  s: S<Int!> }\ntype B implements S<Int!> { v: Int! }",
+      &[("A", "s")],
+      &[],
+    ),
+    Row(
+      "type A implements S<Int> { v: Int  all: [S<Int>!]! }",
+      &[],
+      &[("A", "all")],
+    ),
+  ];
+  for Row(types, boxed, unboxed) in rows.iter().chain(instances) {
+    let text = format!("interface N {{ id: ID! }}\ninterface S<T> {{ v: T }}\n{types}\n");
     let analysis = analyze(&[("schema.graphqlx", &text)]);
     let (tables, reported) = begin(&analysis, &waive_query_root());
     assert!(reported.is_empty(), "{types}: {reported:#?}");

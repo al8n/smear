@@ -66,3 +66,28 @@ type Page {
   rows: Row<User>!
   named: Named
 }
+
+"Two traits that are one at `id`."
+interface Both<T> implements Count<T> & Count<string> {
+  n: Int
+}
+
+type Label implements Both<id> & Count<id> & Count<string> {
+  n: Int
+}
+
+interface Link<T> {
+  v: T
+}
+
+type Chain implements Link<Int> {
+  v: Int
+  next: Link<Int>
+}
+
+type Board {
+  one: Count<Int>
+  other: Count<Int!>
+  both: Both<id>
+  edge: Edge<User>
+}

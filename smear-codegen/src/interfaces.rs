@@ -47,6 +47,8 @@ struct Interface {
   /// Why none of its instances has a value enum.
   whole: Result<(), NoValue>,
   instances: Vec<Instance>,
+  /// Whether each instance that an object of this run lists has a value enum.
+  ext: bool,
 }
 
 /// An interface as one value enum holds it: at one list of arguments, when it has parameters.
@@ -129,6 +131,7 @@ impl Interfaces {
           implementors: Vec::new(),
           whole,
           instances: Vec::new(),
+          ext: false,
         };
         (id, interface)
       })
@@ -410,16 +413,8 @@ impl Interfaces {
   /// Whether the extension trait of `interface` answers a value enum: every implementor gives the
   /// associated type, so each instance that an object of this run lists has one.
   pub(crate) fn ext_has_value(&self, interface: DefId) -> bool {
-    let Some(written) = self.interfaces.get(&interface) else {
-      return false;
-    };
-    let mut instances = written.instances.iter();
-    written.whole.is_ok()
-      && instances.all(|instance| {
-        let mut objects = instance.implementors.iter();
-        let here = |(object, _): &(DefId, TypeExprId)| self.entries.contains_key(object);
-        instance.value.is_ok() || !objects.any(here)
-      })
+    let written = self.interfaces.get(&interface);
+    written.is_some_and(|written| written.ext)
   }
 
   /// Takes in the instances that `named` lists, in the model's order: every closed type that this run
@@ -465,6 +460,11 @@ impl Interfaces {
         let none = objects.find_map(|(object, _)| self.speak.get(object));
         instance.value = interface.whole.and(none.map_or(Ok(()), |&none| Err(none)));
       }
+      interface.ext = interface.whole.is_ok()
+        && interface.instances.iter().all(|instance| {
+          let mut objects = instance.implementors.iter();
+          instance.value.is_ok() || !objects.any(|(object, _)| self.entries.contains_key(object))
+        });
     }
   }
 }

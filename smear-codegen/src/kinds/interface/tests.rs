@@ -8,9 +8,9 @@ use tokora::diagnostic::Diagnose;
 use vitrina_codegen::{FieldIdent, FieldModel, PinnedView, ViewSpec};
 
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, InterfaceOptions, Output, Position, Role,
-  RoleView, RustType,
-  test_support::{analyze, analyze_with_base, generate, generate_with},
+  Base, CodegenOptions, DiagnosticKind, GenCx, Generator, InterfaceOptions, Output, Plan, Position,
+  Role, RoleView, RustType,
+  test_support::{analyze, analyze_with_base, generate, generate_with, run_with},
 };
 
 const SECTION: &str = "interface Node { id: ID!  name: String }\n\
@@ -1114,11 +1114,9 @@ fn an_object_with_two_traits_is_called_by_the_trait() {
 #[test]
 fn a_position_that_names_a_generic_interface() {
   let interface = "interface H<T> { n: Int }\n";
-  let text = format!("{interface}type Q {{ h: H<Int> }}\n");
-  let output = run(&text);
-  let (at, _, message) = report(&output, DiagnosticKind::Unsupported);
-  assert_eq!(at, text.rfind("H<Int>"));
-  assert!(message.contains("takes a type parameter"), "{message}");
+  let output = run(&format!("{interface}type Q {{ h: H<Int> }}\n"));
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  assert!(dense(&output).contains("h:::core::option::Option<super::app::HI32Value>"));
 
   let output = run(&format!(
     "{interface}interface Rack {{ h: H<Int> }}\ntype A implements H<Int> {{ n: Int }}\n\
@@ -1182,4 +1180,318 @@ fn a_getter_reads_what_the_arguments_make_of_it() {
       "{entry}"
     );
   }
+}
+
+/// `output`'s file with no white space, which was written with nothing reported.
+fn dense(output: &Output) -> String {
+  assert!(codes(output).is_empty(), "{:#?}", output.diagnostics());
+  let file = output.file().expect("a file");
+  file.chars().filter(|char| !char.is_whitespace()).collect()
+}
+
+/// The interfaces that the schemas below are over: `S` shows an argument's `!`, `G` does not, and `H` shows
+/// it and never names its parameter.
+const INSTANTIATED: &str = "interface S<T> { v: T }\ninterface G<T> { v: T! }\n\
+                            interface H<T> { n: Int }\n";
+
+fn instantiated(types: &str) -> Output {
+  run(&format!("{INSTANTIATED}{types}\n"))
+}
+
+/// The value enums among `items`, each with its variants.
+fn value_enums(items: &[Item]) -> Vec<String> {
+  let enums = items.iter().filter_map(|item| match item {
+    Item::Enum(item) if item.ident.to_string().ends_with("Value") => {
+      let variants: Vec<String> = item
+        .variants
+        .iter()
+        .map(|variant| format!("{}{}", variant.ident, compact(&variant.fields)))
+        .collect();
+      Some(format!("{} {}", item.ident, variants.join(" ")))
+    }
+    _ => None,
+  });
+  enums
+    .map(|text| text.trim_end().replace("super::app::", ""))
+    .collect()
+}
+
+const I32: &str = "::core::option::Option<::core::primitive::i32>";
+
+#[test]
+fn an_instantiation_has_its_own_enum() {
+  let output = instantiated(
+    "type A implements S<Int> { v: Int }\ntype B implements S<Int!> { v: Int! }\n\
+     type Q { x: S<Int>  y: S<Int!> }",
+  );
+  let text = dense(&output);
+  for field in [
+    "x:::core::option::Option<super::app::SI32Value>",
+    "y:::core::option::Option<super::app::SI32NonNullValue>",
+  ] {
+    assert!(text.contains(field), "no `{field}`: {text}");
+  }
+  let (_, app) = parsed(&output);
+  assert_eq!(
+    value_enums(&app),
+    ["SI32Value A(A)", "SI32NonNullValue B(B)"]
+  );
+}
+
+#[test]
+fn two_types_that_rust_does_not_tell_apart_have_one() {
+  let output = instantiated(
+    "type A implements G<Int> { v: Int! }\ntype B implements G<Int!> { v: Int! }\n\
+     type Q { x: G<Int>  y: G<Int!> }",
+  );
+  assert_eq!(
+    dense(&output)
+      .matches("Option<super::app::GI32Value>")
+      .count(),
+    2
+  );
+  assert_eq!(value_enums(&parsed(&output).1), ["GI32Value A(A) B(B)"]);
+
+  let output = instantiated(
+    "type User { a: Int }\ntype Conn<T> { items: [T!]! }\n\
+     type C implements G<Conn<User>> { v: Conn<User>! }\ntype Q { x: G<Conn<User!>> }",
+  );
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  assert_eq!(value_enums(&parsed(&output).1), ["GConnUserValue C(C)"]);
+}
+
+#[test]
+fn each_name_says_what_rust_shows() {
+  for (position, name) in [
+    ("G<[Int]>", "GI32ListValue"),
+    ("G<[Int!]!>", "GI32NonNullListValue"),
+    ("S<[Int!]!>", "SI32NonNullListNonNullValue"),
+    ("G<^::std::HashMap<String!, Int>>", "GHashMapStringI32Value"),
+    ("G<user_row>", "GUserRowValue"),
+  ] {
+    let output = instantiated(&format!(
+      "type user_row {{ a: Int }}\ntype Q {{ x: {position} }}"
+    ));
+    assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+    assert_eq!(value_enums(&parsed(&output).1), [name], "{position}");
+  }
+}
+
+#[test]
+fn two_scalars_of_one_rust_type_have_two() {
+  let output = instantiated(
+    "scalar Email @extern(lang: \"rust\", type: \"String\")\n\
+     scalar Url @extern(lang: \"rust\", type: \"String\")\n\
+     type A implements H<Email> { n: Int }\ntype B implements H<Url> { n: Int }\n\
+     type P implements H<Email> & H<Url> { n: Int }\ntype Q { x: H<Email>  y: H<Url> }",
+  );
+  let (_, app) = parsed(&output);
+  assert_eq!(
+    value_enums(&app),
+    ["HEmailValue A(A) P(P)", "HUrlValue B(B) P(P)"]
+  );
+  let text = dense(&output);
+  let string = "<::core::option::Option<::std::string::String>>forsuper::app::P{";
+  assert_eq!(text.matches(&format!("::H{string}")).count(), 1, "{text}");
+  assert_eq!(
+    text.matches(&format!("::HExt{string}")).count(),
+    1,
+    "{text}"
+  );
+  let ext = text.split(&format!("::HExt{string}")).nth(1).expect("it");
+  let value = ext.find("typeValue=super::app::HEmailValue;");
+  assert!(value.is_some_and(|at| at < 120), "{ext}");
+}
+
+#[test]
+fn an_object_in_two_enums_is_called_by_its_trait() {
+  let output =
+    instantiated("type P implements H<Int> & H<Int!> { n: Int }\ntype Q { x: H<Int>  y: H<Int!> }");
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  assert_eq!(
+    value_enums(&app),
+    ["HI32Value P(P)", "HI32NonNullValue P(P)"]
+  );
+  for (name, arg) in [
+    ("HI32Value", I32),
+    ("HI32NonNullValue", "::core::primitive::i32"),
+  ] {
+    let trait_ = format!("super::app::H<{arg}>");
+    let found = body(&app, &format!("impl{trait_}forsuper::app::{name}"), "n");
+    assert!(
+      found.contains(&format!("=><super::app::Pas{trait_}>::n(__value)")),
+      "{found}"
+    );
+  }
+}
+
+#[test]
+fn an_enum_implements_what_its_interface_lists() {
+  let output = instantiated(
+    "interface Mark @marker\ninterface N implements Mark { id: ID! }\n\
+     interface S2<T> implements S<T> & N & Mark { v: T  id: ID! }\n\
+     type A implements S2<Int> & S<Int> & N & Mark { v: Int  id: ID! }\ntype Q { x: S2<Int> }",
+  );
+  let text = dense(&output);
+  for trait_ in [
+    String::from("super::Typename"),
+    format!("super::app::S2<{I32}>"),
+    format!("super::app::S<{I32}>"),
+    String::from("super::app::N"),
+    String::from("super::app::Mark"),
+  ] {
+    let header = format!("impl{trait_}forsuper::app::S2I32Value{{");
+    assert_eq!(text.matches(&header).count(), 1, "{header}: {text}");
+  }
+}
+
+#[test]
+fn two_traits_of_an_enum_can_be_one() {
+  let output = instantiated(
+    "interface S3<T> implements H<T> & H<string> { n: Int }\n\
+     type A implements S3<id> & H<id> & H<string> { n: Int }\ntype Q { x: S3<id> }",
+  );
+  let text = dense(&output);
+  let bytes = "::core::option::Option<::packvec::Utf8Bytes>";
+  let (_, app) = parsed(&output);
+  assert_eq!(
+    trait_head(&app, "S3"),
+    format!("pubtraitS3<T>:super::Typename+super::app::H<T>+super::app::H<{bytes}>{{}}")
+  );
+  for of in ["S3IdValue", "A"] {
+    let header = format!("implsuper::app::H<{bytes}>forsuper::app::{of}{{");
+    assert_eq!(text.matches(&header).count(), 1, "{header}: {text}");
+  }
+}
+
+#[test]
+fn an_instantiation_nothing_implements_has_an_empty_enum() {
+  let output = instantiated("type Q { x: S<Int> }");
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  assert_eq!(value_enums(&app), ["SI32Value"]);
+  let header = format!("implsuper::app::S<{I32}>forsuper::app::SI32Value");
+  assert_eq!(body(&app, &header, "v"), "match*self{}");
+}
+
+#[test]
+fn a_position_that_can_have_none_says_why() {
+  let off = InterfaceOptions::new().with_value_enum(false);
+  for (types, at, reason, options) in [
+    (
+      "type Box<T> { s: S<T> }",
+      "S<T> }",
+      "`S<T>` has a value enum for each type the schema writes, and none for a parameter",
+      waive_query_root(),
+    ),
+    (
+      "type Row<T> implements S<T> { v: T }\ntype Q { x: S<Int> }",
+      "S<Int> }",
+      "the generic object `Row` implements it",
+      waive_query_root(),
+    ),
+    (
+      "type Q { x: S<Int> }",
+      "S<Int> }",
+      "`InterfaceOptions::with_value_enum` turns it off",
+      waive_query_root().with_interfaces(off),
+    ),
+  ] {
+    let text = format!("{INSTANTIATED}{types}\n");
+    let output = generate(&one(&text), &options);
+    assert_eq!(
+      codes(&output),
+      ["smear::codegen::value-enum-required"],
+      "{types}"
+    );
+    let (found, _, message) = report(&output, DiagnosticKind::ValueEnumRequired);
+    assert_eq!(found, text.rfind(at), "{types}");
+    assert!(message.contains(reason), "{message}");
+  }
+}
+
+#[test]
+fn a_held_implementor_speaks_for_its_own_instance() {
+  let text = |fields: &str| {
+    format!(
+      "schema @repr(for: A, lang: \"rust\", type: \"crate::A\") {{ query: Q }}\n{INSTANTIATED}\
+       type A implements H<Int> {{ n: Int }}\ntype B implements H<String> {{ n: Int }}\n\
+       type Q {{ {fields}y: H<String> }}\n"
+    )
+  };
+  let whole = text("x: H<Int>  ");
+  let output = run(&whole);
+  assert_eq!(codes(&output), ["smear::codegen::value-enum-required"]);
+  let (at, _, message) = report(&output, DiagnosticKind::ValueEnumRequired);
+  assert_eq!(at, whole.find("x: H").map(|at| at + 3));
+  assert!(
+    message.contains("`A` implements it, and is held as `crate::A`"),
+    "{message}"
+  );
+
+  let output = run(&text(""));
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  assert_eq!(value_enums(&app), ["HStringValue B(B)"]);
+  assert!(!dense(&output).contains("typeValue"));
+}
+
+#[test]
+fn only_what_the_run_maps_has_one() {
+  let text = format!(
+    "{INSTANTIATED}type Secret {{ n: Int }}\ntype S1 implements G<Secret> {{ v: Secret! }}\n\
+     type Q {{ x: G<Secret>  y: Int }}\n"
+  );
+  let analysis = one(&text);
+  let model = analysis.model();
+  let def = |name: &str| {
+    let mut defs = model.defs().into_iter();
+    defs
+      .find(|&id| model.def(id).name() == name)
+      .unwrap_or_else(|| panic!("no `{name}`"))
+  };
+  let mut plan = Plan::new(&analysis);
+  let field = model.def(def("Q")).fields().into_iter().next();
+  plan
+    .leave_out(field.expect("`x`"))
+    .skip(def("Secret"))
+    .skip(def("S1"));
+  let base = Base::new(waive_query_root());
+  let output = run_with(&base, plan, &[], &analysis);
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  assert!(value_enums(&parsed(&output).1).is_empty());
+}
+
+#[test]
+fn two_enums_of_one_name_collide() {
+  let output = run(
+    "interface Holder<T> { v: T }\ninterface HolderI32 { n: Int }\ntype Q { x: Holder<Int> }\n",
+  );
+  assert_eq!(codes(&output), ["smear::codegen::name-collision"]);
+  let (.., message) = report(&output, DiagnosticKind::NameCollision);
+  for part in ["the value enum of `Holder<Int>`", "`HolderI32Value`"] {
+    assert!(message.contains(part), "{message}");
+  }
+}
+
+#[test]
+fn a_field_of_an_instantiation_lends_its_trait_object() {
+  let output = instantiated(
+    "interface Rack { h: H<Int> }\ntype A implements H<Int> { n: Int }\n\
+     type R implements Rack { h: H<Int> }",
+  );
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  assert!(answered(&app, "super::app::Rack", "h").is_some());
+}
+
+#[test]
+fn an_instantiation_has_the_default_that_is_one_of_its_values() {
+  let text = "interface S<T> { v: T } = A\ntype A implements S<Int> { v: Int }\n\
+              type Q { x: S<Int>! }\n";
+  let options = waive_query_root().with_default_impls(true);
+  let text = dense(&generate(&one(text), &options));
+  let header = "impl::core::default::Defaultforsuper::app::SI32Value{";
+  assert!(text.contains(header), "{text}");
 }

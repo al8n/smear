@@ -80,6 +80,15 @@ const ROWS: &[Row] = &[
       each(n, |i| format!("f{i}: W<Int>"))
     ))
   }),
+  ("instantiations of one interface", MANY, |n| {
+    one(&format!(
+      "interface S<T> {{ v: T }} {} type Q {{ {} }}",
+      each(n, |i| format!(
+        "type U{i} {{ a: Int }} type A{i} implements S<U{i}> {{ v: U{i} }}"
+      )),
+      each(n, |i| format!("f{i}: S<U{i}>"))
+    ))
+  }),
   ("a literal's width", MANY, |n| {
     one(&format!(
       "input Q {{ v: [Int!]! = [{}] }}",

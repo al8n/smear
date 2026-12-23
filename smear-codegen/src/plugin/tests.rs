@@ -471,6 +471,44 @@ fn a_variant_says_what_it_is_of() {
 }
 
 #[test]
+fn a_plugin_reads_each_value_enum() {
+  let plugin = Reader {
+    read: |cx, def| {
+      if def.kind() != DefKind::Interface {
+        return Vec::new();
+      }
+      assert!(cx.value_enum(def.id()).is_none() && cx.value_path(def.id()).is_none());
+      let items = cx.value_enums(def.id()).map(|item| {
+        let [arg] = item.args() else {
+          panic!("one argument");
+        };
+        let non_null = cx.model().ty(*arg).non_null();
+        let of: Vec<&str> = item
+          .variants()
+          .map(|variant| match variant.of() {
+            Some(VariantOf::Implementor(object)) => cx.model().def(object).name(),
+            _ => "-",
+          })
+          .collect();
+        format!("{} {non_null} {}", item.ident(), of.join(" "))
+      });
+      items.collect()
+    },
+    ..Reader::new("columns")
+  };
+  let analysis = one(
+    "interface S<T> { v: T }\ntype A implements S<Int> { v: Int }\n\
+                      type B implements S<Int!> { v: Int! }\ntype Q { x: S<Int>  y: S<Int!> }\n",
+  );
+  let output = run(&Owner::new(), &[&plugin], &analysis);
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+  assert_eq!(
+    plugin.seen(),
+    ["SI32Value false A", "SI32NonNullValue true B"]
+  );
+}
+
+#[test]
 fn what_the_owner_dropped_has_no_item() {
   let analysis = one("type A { n: Int }\ntype B { n: Int }\n");
   let drops: [ItemsHook; 3] = [
