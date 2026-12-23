@@ -109,10 +109,7 @@ pub(crate) fn uploads(count: usize) -> UploadTable {
     }
     while let Some(action) = machine.poll_action() {
       if let Action::Authenticate { ticket, .. } = action {
-        let answer = Ok(Authorized {
-          principal: Member::named("member"),
-          expires: None,
-        });
+        let answer = Ok(Authorized::new(Member::named("member")));
         machine.handle_authenticated(now, ticket, answer);
       }
     }

@@ -57,10 +57,7 @@ impl Desk {
     let ticket = *self.tickets.last().expect("a question was asked");
     self.push(Done::Authenticated {
       ticket,
-      answer: Ok(Authorized {
-        principal: Member::named("member"),
-        expires: None,
-      }),
+      answer: Ok(Authorized::new(Member::named("member"))),
     });
   }
 

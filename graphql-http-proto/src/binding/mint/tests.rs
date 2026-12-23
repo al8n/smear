@@ -354,7 +354,9 @@ impl Fixture {
   ) -> Result<Authenticated<TestPrincipal>, AuthRefused> {
     let pending = self.ops.authenticate(asker(), &mut self.actions);
     let ticket = pending.ticket;
-    authenticated(pending, ticket, Ok(Authorized { principal, expires }), now)
+    let mut answer = Authorized::new(principal);
+    answer.expires = expires;
+    authenticated(pending, ticket, Ok(answer), now)
   }
 
   /// `ada`, an operator, answered at `now` with an expiry at `unix`.
@@ -509,10 +511,7 @@ fn a_stale_ticket_mints_nothing() {
   let earlier = fx.ops.authenticate(asker(), &mut fx.actions).ticket;
   let pending = fx.ops.authenticate(asker(), &mut fx.actions);
   let asked = pending.ticket;
-  let ada = || Authorized {
-    principal: principal("ada", fx.operator),
-    expires: None,
-  };
+  let ada = || Authorized::new(principal("ada", fx.operator));
 
   let Err(AuthRefused::Stale(pending)) = authenticated(pending, earlier, Ok(ada()), NOW) else {
     panic!("the ticket is of an earlier question");
@@ -538,10 +537,7 @@ fn a_foreign_ticket_mints_nothing() {
   let foreign = other.ops.authenticate(asker(), &mut other.actions).ticket;
   assert_eq!(asked.ticket.count, foreign.count);
 
-  let answer = Authorized {
-    principal: principal("ada", fx.operator),
-    expires: None,
-  };
+  let answer = Authorized::new(principal("ada", fx.operator));
   let Err(AuthRefused::Stale(asked)) = authenticated(asked, foreign, Ok(answer), NOW) else {
     panic!("the ticket is of another connection's question");
   };
@@ -1345,10 +1341,7 @@ fn only_an_ordinary_documents_working_memory_is_kept() {
 #[test]
 fn an_answer_prints_no_principal() {
   let fx = Fixture::new();
-  let answer = Authorized {
-    principal: principal("ada", fx.operator),
-    expires: Some(expiry(NOW.unix)),
-  };
+  let answer = Authorized::new(principal("ada", fx.operator)).with_expiry(expiry(NOW.unix));
   let printed = format!("{answer:?}");
   assert!(!printed.contains("ada"), "{printed}");
   assert!(printed.contains(&NOW.unix.to_string()), "{printed}");

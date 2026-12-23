@@ -352,12 +352,7 @@ impl AsyncHandler<Soak> for Application {
     _: AuthRequest,
   ) -> BoxFuture<'static, Result<Authorized<Visitor>, Denial>> {
     let principal = Visitor { class: self.class };
-    Box::pin(async move {
-      Ok(Authorized {
-        principal,
-        expires: None,
-      })
-    })
+    Box::pin(async move { Ok(Authorized::new(principal)) })
   }
 
   fn open_download(

@@ -63,10 +63,7 @@ impl AsyncHandler<Shop> for Handler {
   ) -> BoxFuture<'static, Result<Authorized<User>, Denial>> {
     Box::pin(async move {
       let principal = User::of(request.input).await.ok_or(Denial::Forbidden)?;
-      Ok(Authorized {
-        principal,
-        expires: None,
-      })
+      Ok(Authorized::new(principal))
     })
   }
 }

@@ -10,8 +10,9 @@
 //! - **One session.** `Session`, `OpRequest` and `Owned` are public types of `graphql-proto`, so
 //!   any module could open a second session beside the connection's, with operation ids of its own.
 //!   They are named only in [`BINDING_FILES`], apart from [`EXEMPT`].
-//! - **No answer made up.** `Authorized` has public fields, because the application fills it in.
-//!   The machine builds none.
+//! - **No answer made up.** `Authorized` has a public constructor and public fields, because the
+//!   application fills it in. The machine writes one out in [`ANSWER_NEW`] alone, and names no
+//!   function of it anywhere.
 //! - **One place that redeems an answer.** Only [`REDEEMED_BY`], where the application's answers
 //!   arrive, names `authenticated`.
 //! - **One ticket counter.** Only [`BUILT_BY`] name `Ops::new`, once each, so a connection counts
@@ -40,9 +41,9 @@
 //!
 //! `smear-reactor` hands the application's answer to the machine and could build one as well, and
 //! then whom a request runs as would be the driver's to say. So its tree is read too, by the rules
-//! about `Authorized` alone: it builds none, takes none apart, and touches neither of its fields,
-//! `principal` and `expires`, on any value. The session's types, `authenticated` and `Ops` are the
-//! machine's, and their rules stay with its tree.
+//! about `Authorized` alone: it builds none, takes none apart, touches neither of its fields,
+//! `principal` and `expires`, on any value, and does not call [`ANSWER_SETTER`]. The session's
+//! types, `authenticated` and `Ops` are the machine's, and their rules stay with its tree.
 //!
 //! None of these names `Authorized`, so the census cannot see them, and a reader of the driver has
 //! to:
@@ -60,8 +61,8 @@ use std::{collections::BTreeMap, fs, mem, path::Path};
 
 use proc_macro2::{TokenStream, TokenTree};
 use syn::{
-  Attribute, ExprField, ExprPath, ExprStruct, Ident, ImplItem, ImplItemType, Item, ItemImpl,
-  ItemMod, ItemType, Macro, Member, PatStruct, TraitItem, Type, UseRename,
+  Attribute, ExprField, ExprMethodCall, ExprPath, ExprStruct, Ident, ImplItem, ImplItemType, Item,
+  ItemImpl, ItemMod, ItemType, Macro, Member, PatStruct, TraitItem, Type, UseRename,
   ext::IdentExt as _,
   spanned::Spanned as _,
   visit::{self, Visit},
@@ -111,6 +112,9 @@ impl Tree {
 /// The fields of an `Authorized`, neither of which the driver has a use for.
 const ANSWER_FIELDS: &[&str] = &["principal", "expires"];
 
+/// The method that sets the second of them.
+const ANSWER_SETTER: &str = "with_expiry";
+
 /// The files that are `binding`, its tests aside. A file that joins it is a change to this list.
 const BINDING_FILES: &[&str] = &["binding/mod.rs", "binding/mint.rs"];
 
@@ -136,9 +140,13 @@ const BUILT_BY: &[&str] = &["impl Connection::fn new", "impl Connection::fn refu
 /// The one function that writes an `Ops` out field by field.
 const OPS_NEW: &str = "impl Ops::fn new";
 
+/// The one function that writes an `Authorized` out field by field. Only the application calls it.
+const ANSWER_NEW: &str = "impl Authorized::fn new";
+
 /// What the rules above watch. Each is declared once, under `binding`, or a rule watches nothing.
 const DECLARED: &[&str] = &[
   "struct Authorized",
+  ANSWER_NEW,
   "fn authenticated",
   "struct Ops",
   OPS_NEW,
@@ -500,6 +508,17 @@ impl Walk<'_> {
     }
   }
 
+  /// A method is called in the driver that changes an answer, whatever the value is.
+  fn answer_method(&mut self, rule: &'static str, name: &str, line: usize) {
+    if self.tree == Tree::Driver && name == ANSWER_SETTER {
+      self.refuse(
+        rule,
+        line,
+        format!("`{name}` is called here, and an answer is the application's to change"),
+      );
+    }
+  }
+
   fn tokens(&mut self, tokens: TokenStream) {
     let mut is_field = false;
     for token in tokens {
@@ -511,6 +530,7 @@ impl Walk<'_> {
           let line = line_of(&ident);
           if is_field {
             self.answer_field("macro", &name, line);
+            self.answer_method("macro", &name, line);
           }
           if let Some(name) = one_of(SESSION_TYPES, &name) {
             self.session_type(name, line);
@@ -654,10 +674,10 @@ impl<'ast> Visit<'ast> for Walk<'_> {
   fn visit_expr_struct(&mut self, literal: &'ast ExprStruct) {
     let line = literal.path.span().start().line;
     match self.meant(last(&literal.path)).as_deref() {
-      Some("Authorized") => self.refuse(
+      Some("Authorized") if !self.inside || self.owner() != ANSWER_NEW => self.refuse(
         "answer",
         line,
-        "an `Authorized` is built here, and only the application builds one".to_owned(),
+        format!("an `Authorized` is written out here, and only `{ANSWER_NEW}` does that"),
       ),
       Some("Ops") if self.tree == Tree::Machine && (!self.inside || self.owner() != OPS_NEW) => {
         self.refuse(
@@ -693,11 +713,12 @@ impl<'ast> Visit<'ast> for Walk<'_> {
     visit::visit_expr_field(self, field);
   }
 
+  fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
+    self.answer_method("answer", &plain(&call.method), line_of(&call.method));
+    visit::visit_expr_method_call(self, call);
+  }
+
   fn visit_expr_path(&mut self, node: &'ast ExprPath) {
-    if self.tree == Tree::Driver {
-      visit::visit_expr_path(self, node);
-      return;
-    }
     let mut names = node
       .path
       .segments
@@ -706,18 +727,24 @@ impl<'ast> Visit<'ast> for Walk<'_> {
       .map(|segment| &segment.ident);
     if let Some(name) = names.next() {
       let line = line_of(name);
-      match plain(name).as_str() {
-        "authenticated" => self.redeemed(line),
-        "new" => {
-          let of = names
-            .next()
-            .map(plain)
-            .or_else(|| node.qself.as_ref().and_then(|qself| named(&qself.ty)));
-          if self.meant(of).as_deref() == Some("Ops") {
-            self.built(line);
-          }
+      let of = names
+        .next()
+        .map(plain)
+        .or_else(|| node.qself.as_ref().and_then(|qself| named(&qself.ty)));
+      let of = self.meant(of);
+      if of.as_deref() == Some("Authorized") {
+        let name = plain(name);
+        self.refuse(
+          "answer",
+          line,
+          format!("`Authorized::{name}` is named here, and only the application builds an answer"),
+        );
+      } else if self.tree == Tree::Machine {
+        match plain(name).as_str() {
+          "authenticated" => self.redeemed(line),
+          "new" if of.as_deref() == Some("Ops") => self.built(line),
+          _ => {}
         }
-        _ => {}
       }
     }
     visit::visit_expr_path(self, node);
@@ -799,6 +826,17 @@ const BASE: &[(&str, &str)] = &[
 
     pub struct Authorized<P> { pub principal: P, pub expires: Option<Expiry> }
 
+    impl<P> Authorized<P> {
+      pub const fn new(principal: P) -> Self {
+        Self { principal, expires: None }
+      }
+
+      pub fn with_expiry(mut self, expiry: Expiry) -> Self {
+        self.expires = Some(expiry);
+        self
+      }
+    }
+
     pub(crate) fn authenticated<P>(
       pending: Pending,
       answer: Result<Authorized<P>, Denial>,
@@ -833,7 +871,7 @@ const BASE: &[(&str, &str)] = &[
 
     fn asked() {
       let mut ops = Ops::new(SessionLimits::new(8));
-      let answer = Authorized { principal: Name("ada"), expires: None };
+      let answer = Authorized::new(Name("ada"));
       authenticated(ops.authenticate(), Ok(answer));
     }
     "#,
@@ -874,7 +912,7 @@ const BASE: &[(&str, &str)] = &[
 
     #[cfg(test)]
     fn answer() -> Authorized<Name> {
-      Authorized { principal: Name("ada"), expires: None }
+      Authorized::new(Name("ada"))
     }
     "#,
   ),
@@ -958,6 +996,30 @@ const PLANTS: &[Plant] = &[
     what: "an answer made up",
     file: "http/post.rs",
     text: "fn admit<P>(principal: P) -> Authorized<P> { Authorized { principal, expires: None } }",
+    rule: "answer",
+  },
+  Plant {
+    what: "an answer made up by its constructor",
+    file: "http/post.rs",
+    text: "fn admit<P>(principal: P) -> Authorized<P> { Authorized::new(principal) }",
+    rule: "answer",
+  },
+  Plant {
+    what: "the constructor of an answer, by its type in angle brackets",
+    file: "http/post.rs",
+    text: "fn admit<P>(principal: P) -> Authorized<P> { <Authorized<P>>::new(principal) }",
+    rule: "answer",
+  },
+  Plant {
+    what: "the constructor of an answer handed on as a value",
+    file: "http/post.rs",
+    text: "fn admits<P>() -> Admits<P> { crate::binding::Authorized::new }",
+    rule: "answer",
+  },
+  Plant {
+    what: "an answer that is there by default",
+    file: "binding/mod.rs",
+    text: "impl<P: Default> Default for Authorized<P> { fn default() -> Self { Self::new(d()) } }",
     rule: "answer",
   },
   Plant {
@@ -1056,6 +1118,7 @@ const PLANTS: &[Plant] = &[
     file: "binding/mint.rs",
     text: "use graphql_proto::{Owned, session::{OpRequest, Session}};
       pub struct Authorized<P> { pub principal: P }
+      impl<P> Authorized<P> { pub fn new(principal: P) -> Self { Self { principal } } }
       pub(crate) struct Ops;
       impl Ops { fn new() -> Self { Self } }",
     rule: "declared",
@@ -1142,7 +1205,7 @@ const DRIVER_BASE: &[(&str, &str)] = &[
   (
     "tests/app.rs",
     r#"
-    fn admit() -> Authorized<Member> { Authorized { principal: Member, expires: None } }
+    fn admit() -> Authorized<Member> { Authorized::new(Member).with_expiry(LATER) }
     "#,
   ),
 ];
@@ -1153,6 +1216,30 @@ const DRIVER_PLANTS: &[Plant] = &[
     file: "admit.rs",
     text: "fn admit<P>(principal: P) -> Authorized<P> { Authorized { principal, expires: None } }",
     rule: "answer",
+  },
+  Plant {
+    what: "an answer made up by the driver, by its constructor",
+    file: "admit.rs",
+    text: "fn admit<P>(principal: P) -> Authorized<P> { Authorized::new(principal) }",
+    rule: "answer",
+  },
+  Plant {
+    what: "an expiry put on an answer",
+    file: "admit.rs",
+    text: "fn extend<P>(a: Authorized<P>, e: Expiry) -> Authorized<P> { a.with_expiry(e) }",
+    rule: "answer",
+  },
+  Plant {
+    what: "an expiry put on an answer, by the method's path",
+    file: "admit.rs",
+    text: "fn extend<P>(a: Authorized<P>, e: Expiry) { Authorized::with_expiry(a, e); }",
+    rule: "answer",
+  },
+  Plant {
+    what: "an expiry put on an answer in a macro",
+    file: "admit.rs",
+    text: "fn extend<P>(a: Authorized<P>, e: Expiry) { dbg!(a.with_expiry(e)); }",
+    rule: "macro",
   },
   Plant {
     what: "an answer made up under `Self`",

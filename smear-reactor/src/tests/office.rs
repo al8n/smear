@@ -424,10 +424,7 @@ impl AsyncHandler<TestApp> for Office {
     let credential = credential.map_or_else(String::new, |octets| {
       String::from_utf8(octets.into_vec()).unwrap()
     });
-    let authorized = Ok(Authorized {
-      principal: Member::named(&credential),
-      expires: None,
-    });
+    let authorized = Ok(Authorized::new(Member::named(&credential)));
     let auth = self.book().auth.clone();
     self.book().asked.push(Asked {
       connection,

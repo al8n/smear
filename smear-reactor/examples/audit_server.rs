@@ -457,10 +457,7 @@ impl AsyncHandler<Audit> for Application {
       if denied {
         return Err(Denial::Forbidden);
       }
-      Ok(Authorized {
-        principal,
-        expires: None,
-      })
+      Ok(Authorized::new(principal))
     })
   }
 }

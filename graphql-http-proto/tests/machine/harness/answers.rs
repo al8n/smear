@@ -19,10 +19,9 @@ pub fn who(class: Class) -> Who {
 }
 
 pub fn who_until(class: Class, expires: Option<Expiry>) -> Who {
-  Ok(Authorized {
-    principal: Classes::get().principal(class),
-    expires,
-  })
+  let mut answer = Authorized::new(Classes::get().principal(class));
+  answer.expires = expires;
+  Ok(answer)
 }
 
 /// An [`Action`] without what cannot be compared: its kind, what names the thing it is about, and

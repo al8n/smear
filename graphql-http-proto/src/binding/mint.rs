@@ -231,6 +231,7 @@ fn next_connection(counters: &[AtomicUsize]) -> Option<(usize, u64)> {
 ///
 /// The application alone builds one, to answer [`Action::Authenticate`]. It is not `Clone`: an
 /// answer authenticates the one exchange or socket that asked.
+#[non_exhaustive]
 pub struct Authorized<P> {
   /// The principal the operations of that exchange or socket run under.
   pub principal: P,
@@ -239,6 +240,23 @@ pub struct Authorized<P> {
   /// An expiry that has already passed when the answer arrives is a denial, as though the answer
   /// were [`Denial::Unauthenticated`] with this expiry's challenge.
   pub expires: Option<Expiry>,
+}
+
+impl<P> Authorized<P> {
+  /// An answer with `principal`, whose credential does not expire.
+  pub const fn new(principal: P) -> Self {
+    Self {
+      principal,
+      expires: None,
+    }
+  }
+
+  /// The same answer, with a credential that ends at `expiry`.
+  #[must_use]
+  pub fn with_expiry(mut self, expiry: Expiry) -> Self {
+    self.expires = Some(expiry);
+    self
+  }
 }
 
 /// Prints no principal, which is the application's to print.

@@ -33,8 +33,8 @@
 //! **Read from the source**, by the binding census of `ci/source_census`:
 //! - the session's types are named only here, apart from `Owned` in `Handler`'s bound, so a
 //!   connection has one session and one space of operation ids;
-//! - the machine makes up no answer: it builds no `Authorized`, and it redeems one only in
-//!   `Connection::handle_authenticated`;
+//! - the machine makes up no answer: it never calls the constructor of `Authorized`, which is the
+//!   one place that writes one out, and it redeems one only in `Connection::handle_authenticated`;
 //! - only the connection's constructors build an `Ops`, so its tickets are counted once.
 //!
 //! **Kept by the connection**, and by nothing here:
