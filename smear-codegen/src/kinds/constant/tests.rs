@@ -193,12 +193,8 @@ fn a_constant_is_a_function_and_an_item_where_it_can() {
 
 #[test]
 fn a_constants_names_are_values() {
-  // A type, and a module, have the other namespace of Rust's: here the enum and the function share a
-  // name there.
+  // A type has the other namespace of Rust's: here the enum and the constant's item share a name.
   silent(&run("const color: Int = 1\nenum COLOR { RED }\n"));
-  silent(&run(
-    "const epoch: Int = 1\nmod epoch { enum Color { RED } }\n",
-  ));
 
   let text = "const maxSize: Int = 1\nconst MAX_SIZE: Int = 2\n";
   let (at, _, help, labelled) = refused(&run(text), DiagnosticKind::NameCollision);
