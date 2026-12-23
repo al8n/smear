@@ -629,16 +629,20 @@ fn values_of_correct_type_reads_the_whole_coercion_table() {
     ("{ arguments { floatArgField(floatArg: 1.5) } }", &[]),
     ("{ arguments { floatArgField(floatArg: 1e400) } }", &bad),
     (r#"{ arguments { floatArgField(floatArg: "1.5") } }"#, &bad),
-    // `ID`: a string of any length, or an integer *in `Int`'s range*. The second half is the
-    // branch that was reachable by nothing.
+    // `ID`: any string or integer literal without `Int`'s 32-bit range bound, refusing floats
+    // (including integer-valued spellings such as `4.0` and `1e2`).
     (
       r#"{ arguments { idArgField(idArg: "99999999999999") } }"#,
       &[],
     ),
+    ("{ arguments { idArgField(idArg: -0) } }", &[]),
     ("{ arguments { idArgField(idArg: 2147483647) } }", &[]),
     ("{ arguments { idArgField(idArg: -2147483648) } }", &[]),
-    ("{ arguments { idArgField(idArg: 2147483648) } }", &bad),
-    ("{ arguments { idArgField(idArg: 99999999999999) } }", &bad),
+    ("{ arguments { idArgField(idArg: 2147483648) } }", &[]),
+    ("{ arguments { idArgField(idArg: 3000000000) } }", &[]),
+    ("{ arguments { idArgField(idArg: 99999999999999) } }", &[]),
+    ("{ arguments { idArgField(idArg: 4.0) } }", &bad),
+    ("{ arguments { idArgField(idArg: 1e2) } }", &bad),
     ("{ arguments { idArgField(idArg: 1.5) } }", &bad),
     ("{ arguments { idArgField(idArg: true) } }", &bad),
     // `String` and `Boolean` take their own spelling and nothing else.
@@ -731,15 +735,19 @@ fn the_two_coercion_tables_agree() {
   const LITERALS: &[&str] = &[
     "1",
     "0",
+    "-0",
     "-1",
     "2147483647",
     "-2147483648",
     "2147483648",
     "-2147483649",
+    "3000000000",
     "99999999999999",
     "1.5",
     "-1.5e3",
     "1.0",
+    "4.0",
+    "1e2",
     "1e400",
     "\"x\"",
     "\"99999999999999\"",
@@ -799,18 +807,41 @@ fn the_two_coercion_tables_agree() {
   );
 
   // The census must not pass vacuously: if the pair of doors ever stopped rejecting anything, the
-  // loop above would agree on every case and say nothing.
-  let schema = build("scalar Custom\ntype Query { ok: Int f(v: ID): Int }");
+  // loop above would agree on every case and say nothing. Verify both acceptance of arbitrary-size
+  // `ID` integers and refusal of floats on `ID` and out-of-range integers on `Int` at both doors.
+  let id_schema = build("scalar Custom\ntype Query { ok: Int f(v: ID): Int n(v: Int): Int }");
   assert!(
-    !fired(&schema, "{ f(v: 99999999999999) }").is_empty(),
-    "an out-of-range `ID` integer is the case this test exists for"
+    fired(&id_schema, "{ f(v: 99999999999999) }").is_empty(),
+    "`ID` must accept an arbitrary-size integer on the request door"
   );
   assert!(
     Schema::build(&parse_type_system(
       "directive @d(v: ID) on OBJECT\ntype Query @d(v: 99999999999999) { ok: Int }"
     ))
+    .is_ok(),
+    "`ID` must accept an arbitrary-size integer on the build door"
+  );
+  assert!(
+    !fired(&id_schema, "{ f(v: 4.0) }").is_empty(),
+    "`ID` must refuse a float spelling on the request door"
+  );
+  assert!(
+    Schema::build(&parse_type_system(
+      "directive @d(v: ID) on OBJECT\ntype Query @d(v: 4.0) { ok: Int }"
+    ))
     .is_err(),
-    "an out-of-range `ID` integer is the case this test exists for, on the build door"
+    "`ID` must refuse a float spelling on the build door"
+  );
+  assert!(
+    !fired(&id_schema, "{ n(v: 2147483648) }").is_empty(),
+    "`Int` must refuse a 32-bit overflow on the request door"
+  );
+  assert!(
+    Schema::build(&parse_type_system(
+      "directive @d(v: Int) on OBJECT\ntype Query @d(v: 2147483648) { ok: Int }"
+    ))
+    .is_err(),
+    "`Int` must refuse a 32-bit overflow on the build door"
   );
 }
 
@@ -1171,6 +1202,63 @@ fn an_explicit_null_in_a_required_position_reports_once() {
     fired(&schema, "{ requiredInput(input: { req: null }) }"),
     [Rule::InputObjectRequiredFields]
   );
+}
+
+/// Draft 5.6.4 walks the schema's attention table: missing required fields are reported in
+/// declaration order even when symbol interning order differs, while optional and defaulted fields
+/// are never reported.
+#[test]
+fn input_object_required_fields_uses_attention_table_in_declaration_order() {
+  // Intern `alpha` before `zeta` via an earlier type so `input_fields_of` (`Sym` order) puts
+  // `alpha` ahead of `zeta`, while `Mix` declares `zeta` ahead of `alpha`.
+  let schema = build(
+    "type Early { alpha: Int mid: Int }
+     input Mix {
+       optA: Int
+       zeta: Int!
+       defA: Int = 1
+       alpha: Int!
+       defNonNull: String! = \"ok\"
+       optB: String
+       mid: Boolean!
+     }
+     type Query { f(input: Mix!): Boolean early: Early }",
+  );
+
+  let missing_all = diagnose(&schema, "{ f(input: {}) }");
+  let reported: Vec<&str> = missing_all
+    .iter()
+    .map(|d| {
+      assert_eq!(d.rule(), Rule::InputObjectRequiredFields);
+      match d.context_of() {
+        Context::Member(member) => schema.name(member.name()),
+        other => panic!("expected Context::Member, got {other:?}"),
+      }
+    })
+    .collect();
+  assert_eq!(reported, ["zeta", "alpha", "mid"]);
+
+  let missing_two = diagnose(&schema, "{ f(input: { alpha: 1 }) }");
+  let reported: Vec<&str> = missing_two
+    .iter()
+    .map(|d| {
+      assert_eq!(d.rule(), Rule::InputObjectRequiredFields);
+      match d.context_of() {
+        Context::Member(member) => schema.name(member.name()),
+        other => panic!("expected Context::Member, got {other:?}"),
+      }
+    })
+    .collect();
+  assert_eq!(reported, ["zeta", "mid"]);
+
+  assert!(
+    diagnose(&schema, "{ f(input: { zeta: 1, alpha: 2, mid: true }) }").is_empty(),
+    "supplying all required fields should satisfy 5.6.4 without optional or defaulted fields"
+  );
+
+  let explicit_null = diagnose(&schema, "{ f(input: { zeta: null, alpha: 2, mid: true }) }");
+  assert_eq!(explicit_null.len(), 1);
+  assert_eq!(explicit_null[0].rule(), Rule::InputObjectRequiredFields);
 }
 
 /// A mistake at an unresolved position does not cascade: an unknown field's subselections are left

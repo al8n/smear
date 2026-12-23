@@ -73,16 +73,16 @@ definition_parser!(
   FieldsDefinition<GraphqlxSlice<'inp, Src>>,
   [contextual, expressions],
   {
-    // `{}` is refused at its `}`, where the lossless layer reports it.
-    refuse_empty_delimited(inp, Delimiters::Braces, Expectation::Name)?;
-    field_definition
+    let Spanned { span, data } = field_definition
       .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
-      .at_least(1)
       .delimited_by_braces()
       .collect_with(Vec::new())
       .spanned_trimmed()
-      .parse_input(inp)
-      .map(|Spanned { span, data }| FieldsDefinition::new(span, data))
+      .parse_input(inp)?;
+    if data.is_empty() {
+      refuse_empty_delimited(inp, span, SyntacticTokenKind::RBrace, Expectation::Name)?;
+    }
+    Ok(FieldsDefinition::new(span, data))
   }
 );
 
