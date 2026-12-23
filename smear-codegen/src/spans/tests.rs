@@ -48,6 +48,7 @@ fn name_of(kind: SpanKind, text: &str) -> String {
       syn::Item::Trait(item) => item.ident,
       syn::Item::Const(item) => item.ident,
       syn::Item::Fn(item) => item.sig.ident,
+      syn::Item::Type(item) => item.ident,
       syn::Item::Impl(item) => match *item.self_ty {
         syn::Type::Path(path) => match path.path.segments.last() {
           Some(segment) => segment.ident.clone(),
