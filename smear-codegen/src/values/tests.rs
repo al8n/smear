@@ -1392,6 +1392,17 @@ fn an_objects_default_needs_its_impl() {
 }
 
 #[test]
+fn a_parameter_left_out_is_at_its_arguments_default() {
+  for argument in ["Int", "Int!"] {
+    holds(
+      &format!("type Holder<T> {{ v: T! }}\ntype Q {{ h: Holder<{argument}>! = {{}} }}\n"),
+      &waive_query_root(),
+      &["::new(0i32)"],
+    );
+  }
+}
+
+#[test]
 fn a_field_left_out_is_the_schemas() {
   let text = "use ^::codegen::rust\n\
               type C {\n\
