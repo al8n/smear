@@ -251,13 +251,30 @@ async fn a_source_that_fails() {
   client.send(&streams("subscription { breaks }"));
   pass(5).await;
   let text = client.text();
-  let parts = [r#"{"breaks":1}"#, r#"{"breaks":2}"#, r#""message":"broke""#];
-  let places = parts.map(|part| {
+  let places = [r#"{"breaks":1}"#, r#"{"breaks":2}"#].map(|part| {
     text
       .find(part)
       .unwrap_or_else(|| panic!("{part} in {text}"))
   });
   assert!(places.is_sorted(), "{text}");
+  // A stream that failed ends without `complete`, by which its client tells.
+  assert!(!text.contains("event: complete"), "{text}");
+  assert!(text.ends_with("\r\n0\r\n\r\n"), "{text}");
+}
+
+/// A WebSocket's client is told why.
+#[tokio::test(start_paused = true)]
+async fn a_source_that_fails_on_a_socket() {
+  let site = Site::with(Options::new());
+  let client = socket(&site).await;
+  let breaks = subscribe("1", "subscription { breaks }");
+  client.pipe().send_octets(&breaks);
+  pass(5).await;
+  let text = client.text();
+  assert!(text.contains(r#"{"breaks":2}"#), "{text}");
+  assert!(text.contains(r#""id":"1","type":"error""#), "{text}");
+  assert!(text.contains(r#""message":"broke""#), "{text}");
+  assert!(!text.contains(r#""type":"complete""#), "{text}");
 }
 
 /// The channel wakes the task for what the adapter answers by itself.
@@ -273,7 +290,9 @@ async fn a_source_that_fails_at_once_is_told_at_once() {
   pass(5).await;
   assert!(site.office.is_waiting("slow"));
   let text = client.text();
-  assert!(text.contains(r#""id":"2","type":"error""#), "{text}");
+  // A source that never opened is told of by a result, as graphql-ws's own server tells it.
+  assert!(text.contains(r#""message":"shut""#), "{text}");
+  assert!(text.contains(r#""id":"2","type":"complete""#), "{text}");
 }
 
 /// A client whose WebSocket is acknowledged.
