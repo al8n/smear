@@ -11,7 +11,8 @@ use crate::{HeldType, externs::rooted};
 /// not have, what a position that names a definition holds, and whether others name the tree's items.
 ///
 /// Its ids are one analysis's: that of the analysis the plan is made from, and the run is made over
-/// that very analysis. A clone of it is another analysis here.
+/// that very analysis. A clone of it is another analysis here, and the run panics at an id past the
+/// analysis's own.
 ///
 /// ```
 /// use smear_codegen::{
@@ -72,8 +73,10 @@ impl<'a> Plan<'a> {
     self
   }
 
-  /// `def` gets no item, and no hook is called for it. A position of the tree that names it is
-  /// `smear::codegen::unsupported`, unless the plan holds it as another type.
+  /// `def` gets no item, and the hook of its kind is not called.
+  /// [`Generator::extra_items`](crate::Generator::extra_items) is: the type that
+  /// [`HeldType::beside`](crate::HeldType::beside) names is written there. A position of the tree
+  /// that names `def` is `smear::codegen::unsupported`, unless the plan holds it as another type.
   pub fn skip(&mut self, def: DefId) -> &mut Self {
     self.skipped.insert(def);
     self

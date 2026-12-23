@@ -164,7 +164,8 @@ pub trait Generator {
 
   /// A downstream's own items for a definition: `Ref`, `Partial`, `Filter`, …
   ///
-  /// It is called for every definition the base does not skip or leave out (design §4), a scalar
+  /// It is called for every definition the base does not skip or leave out (design §4), one that the
+  /// run's [`Plan`](crate::Plan) skips, a scalar
   /// and a directive definition included, after the hook of the definition's kind; its items join
   /// that hook's in the definition's module. The default returns nothing.
   fn extra_items(&self, cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
