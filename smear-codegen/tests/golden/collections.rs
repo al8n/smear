@@ -4,9 +4,6 @@
 /// does not implement, takes `impl vitrina::Nullness<Scope> for MyType { type NonNull = Self; }`
 /// in this crate, or in the crate that defines `MyType`.
 pub enum Scope {}
-impl ::vitrina::Nullness<self::Scope> for ::packvec::Utf8Bytes {
-    type NonNull = Self;
-}
 pub mod app {
     #[derive(Debug, Clone)]
     #[allow(clippy::mutable_key_type)]
@@ -989,17 +986,17 @@ pub mod app {
         const OPTION_VIEWER_MUT: ::vitrina::OptionRefMutViewer<Self> = ::vitrina::OptionRefMutViewer::new();
     }
     #[derive(Debug, Clone)]
-    pub struct Index<K: ::vitrina::Nullness<super::Scope> , V> {
-        m: ::std::collections::HashMap<K::NonNull, V> ,
-        s: ::std::collections::BTreeSet<K::NonNull> ,
-        __phantom: ::core::marker::PhantomData<fn() -> (K, V, K::NonNull)> ,
+    pub struct Index<K, V> {
+        m: ::std::collections::HashMap<K, V> ,
+        s: ::std::collections::BTreeSet<K> ,
+        __phantom: ::core::marker::PhantomData<fn() -> (K, V)> ,
     }
-    impl<K: ::vitrina::Nullness<super::Scope> , V> Index<K, V> {
+    impl<K, V> Index<K, V> {
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
         const fn __vitrina_ctor_0(
-            __vitrina_m: ::std::collections::HashMap<K::NonNull, V> ,
-            __vitrina_s: ::std::collections::BTreeSet<K::NonNull>
+            __vitrina_m: ::std::collections::HashMap<K, V> ,
+            __vitrina_s: ::std::collections::BTreeSet<K>
         ) -> Self {
             Self { m: __vitrina_m, s: __vitrina_s, __phantom: ::core::marker::PhantomData, }
         }
@@ -1007,38 +1004,33 @@ pub mod app {
         ///
         /// Parameters follow the field order of the schema; reordering fields of the same Rust type changes the argument order without a compile error.
         pub const fn new(
-            m: ::std::collections::HashMap<K::NonNull, V> ,
-            s: ::std::collections::BTreeSet<K::NonNull>
+            m: ::std::collections::HashMap<K, V> ,
+            s: ::std::collections::BTreeSet<K>
         ) -> Self {
             Self::__vitrina_ctor_0(m, s)
         }
         /// Returns a reference to `m`.
-        pub const fn m(&self,) -> & ::std::collections::HashMap<K::NonNull, V> {
+        pub const fn m(&self,) -> & ::std::collections::HashMap<K, V> {
             &self.m
         }
         /// Returns a mutable reference to `m`.
-        pub const fn m_mut(&mut self,) -> &mut ::std::collections::HashMap<K::NonNull, V> {
+        pub const fn m_mut(&mut self,) -> &mut ::std::collections::HashMap<K, V> {
             &mut self.m
         }
         /// Returns a reference to `m`.
-        pub const fn m_ref(&self,) -> & ::std::collections::HashMap<K::NonNull, V> {
+        pub const fn m_ref(&self,) -> & ::std::collections::HashMap<K, V> {
             &self.m
         }
         /// Returns a mutable reference to `m`.
-        pub const fn m_ref_mut(&mut self,) -> &mut ::std::collections::HashMap<K::NonNull, V> {
+        pub const fn m_ref_mut(&mut self,) -> &mut ::std::collections::HashMap<K, V> {
             &mut self.m
         }
         /// Returns `m` by value, consuming `self`.
-        pub fn into_m(self,) -> ::std::collections::HashMap<K::NonNull, V>
-        where
-            Self: ::core::marker::Sized {
+        pub fn into_m(self,) -> ::std::collections::HashMap<K, V> where Self: ::core::marker::Sized {
             self.m
         }
         /// Sets `m`.
-        pub fn set_m(
-            &mut self,
-            __vitrina_value: ::std::collections::HashMap<K::NonNull, V>
-        ) -> &mut Self {
+        pub fn set_m(&mut self, __vitrina_value: ::std::collections::HashMap<K, V>) -> &mut Self {
             self.m = __vitrina_value;
             self
         }
@@ -1046,7 +1038,7 @@ pub mod app {
         #[must_use]
         pub fn with_m(
             mut self,
-            __vitrina_value: ::std::collections::HashMap<K::NonNull, V>
+            __vitrina_value: ::std::collections::HashMap<K, V>
         ) -> Self where Self: ::core::marker::Sized {
             self.m = __vitrina_value;
             self
@@ -1054,16 +1046,14 @@ pub mod app {
         /// Clears `m`.
         pub fn clear_m(&mut self,) -> &mut Self
         where
-            ::std::collections::HashMap<K::NonNull, V> : ::vitrina::Mapping {
-            < ::std::collections::HashMap<K::NonNull, V> as ::vitrina::Mapping> ::clear(
-                &mut self.m
-            );
+            ::std::collections::HashMap<K, V> : ::vitrina::Mapping {
+            < ::std::collections::HashMap<K, V> as ::vitrina::Mapping> ::clear(&mut self.m);
             self
         }
         /// Updates `m` in place with `f`.
         pub fn update_m(
             &mut self,
-            __vitrina_f: impl ::core::ops::FnOnce(&mut ::std::collections::HashMap<K::NonNull, V>)
+            __vitrina_f: impl ::core::ops::FnOnce(&mut ::std::collections::HashMap<K, V>)
         ) -> &mut Self {
             __vitrina_f(&mut self.m);
             self
@@ -1072,48 +1062,40 @@ pub mod app {
         #[must_use]
         pub fn without_m(mut self,) -> Self
         where
-            ::std::collections::HashMap<K::NonNull, V> : ::vitrina::Mapping,
+            ::std::collections::HashMap<K, V> : ::vitrina::Mapping,
             Self: ::core::marker::Sized {
-            < ::std::collections::HashMap<K::NonNull, V> as ::vitrina::Mapping> ::clear(
-                &mut self.m
-            );
+            < ::std::collections::HashMap<K, V> as ::vitrina::Mapping> ::clear(&mut self.m);
             self
         }
         /// Takes `m` out, leaving its default value.
-        pub fn take_m(&mut self,) -> ::std::collections::HashMap<K::NonNull, V>
+        pub fn take_m(&mut self,) -> ::std::collections::HashMap<K, V>
         where
-            ::std::collections::HashMap<K::NonNull, V> : ::vitrina::__private::TakeDefault {
-            < ::std::collections::HashMap<K::NonNull, V> as ::vitrina::__private::TakeDefault> ::take_default(
+            ::std::collections::HashMap<K, V> : ::vitrina::__private::TakeDefault {
+            < ::std::collections::HashMap<K, V> as ::vitrina::__private::TakeDefault> ::take_default(
                 &mut self.m
             )
         }
         /// Returns the number of entries in `m`.
-        pub fn m_len(
-            &self,
-        ) -> ::core::primitive::usize
+        pub fn m_len(&self,) -> ::core::primitive::usize
         where
-            ::std::collections::HashMap<K::NonNull, V> : ::vitrina::Mapping {
-            < ::std::collections::HashMap<K::NonNull, V> as ::vitrina::Mapping> ::len(&self.m)
+            ::std::collections::HashMap<K, V> : ::vitrina::Mapping {
+            < ::std::collections::HashMap<K, V> as ::vitrina::Mapping> ::len(&self.m)
         }
         /// Returns whether `m` has no entry.
-        pub fn m_is_empty(
-            &self,
-        ) -> ::core::primitive::bool
+        pub fn m_is_empty(&self,) -> ::core::primitive::bool
         where
-            ::std::collections::HashMap<K::NonNull, V> : ::vitrina::Mapping {
-            < ::std::collections::HashMap<K::NonNull, V> as ::vitrina::Mapping> ::is_empty(
-                &self.m
-            )
+            ::std::collections::HashMap<K, V> : ::vitrina::Mapping {
+            < ::std::collections::HashMap<K, V> as ::vitrina::Mapping> ::is_empty(&self.m)
         }
         /// Returns the value under `key` in `m`, if any.
         pub fn m_get<__VitrinaI: ? ::core::marker::Sized>(
             &self,
             __vitrina_key: &__VitrinaI
-        ) -> ::core::option::Option< & ::vitrina::Value< ::std::collections::HashMap<K::NonNull, V> > >
+        ) -> ::core::option::Option< & ::vitrina::Value< ::std::collections::HashMap<K, V> > >
         where
-            ::std::collections::HashMap<K::NonNull, V> : ::vitrina::MapLookup<__VitrinaI> ,
-            ::vitrina::__private::ValueCtx<Self> : ::vitrina::__private::Witness<V, Out = ::vitrina::Value< ::std::collections::HashMap<K::NonNull, V> > > {
-            < ::std::collections::HashMap<K::NonNull, V> as ::vitrina::MapLookup<__VitrinaI> > ::get(
+            ::std::collections::HashMap<K, V> : ::vitrina::MapLookup<__VitrinaI> ,
+            ::vitrina::__private::ValueCtx<Self> : ::vitrina::__private::Witness<V, Out = ::vitrina::Value< ::std::collections::HashMap<K, V> > > {
+            < ::std::collections::HashMap<K, V> as ::vitrina::MapLookup<__VitrinaI> > ::get(
                 &self.m,
                 __vitrina_key
             )
@@ -1122,11 +1104,11 @@ pub mod app {
         pub fn m_get_mut<__VitrinaI: ? ::core::marker::Sized>(
             &mut self,
             __vitrina_key: &__VitrinaI
-        ) -> ::core::option::Option< &mut ::vitrina::Value< ::std::collections::HashMap<K::NonNull, V> > >
+        ) -> ::core::option::Option< &mut ::vitrina::Value< ::std::collections::HashMap<K, V> > >
         where
-            ::std::collections::HashMap<K::NonNull, V> : ::vitrina::MapLookup<__VitrinaI> ,
-            ::vitrina::__private::ValueCtx<Self> : ::vitrina::__private::Witness<V, Out = ::vitrina::Value< ::std::collections::HashMap<K::NonNull, V> > > {
-            < ::std::collections::HashMap<K::NonNull, V> as ::vitrina::MapLookup<__VitrinaI> > ::get_mut(
+            ::std::collections::HashMap<K, V> : ::vitrina::MapLookup<__VitrinaI> ,
+            ::vitrina::__private::ValueCtx<Self> : ::vitrina::__private::Witness<V, Out = ::vitrina::Value< ::std::collections::HashMap<K, V> > > {
+            < ::std::collections::HashMap<K, V> as ::vitrina::MapLookup<__VitrinaI> > ::get_mut(
                 &mut self.m,
                 __vitrina_key
             )
@@ -1137,8 +1119,8 @@ pub mod app {
             __vitrina_key: &__VitrinaI
         ) -> ::core::primitive::bool
         where
-            ::std::collections::HashMap<K::NonNull, V> : ::vitrina::MapLookup<__VitrinaI> {
-            < ::std::collections::HashMap<K::NonNull, V> as ::vitrina::MapLookup<__VitrinaI> > ::contains_key(
+            ::std::collections::HashMap<K, V> : ::vitrina::MapLookup<__VitrinaI> {
+            < ::std::collections::HashMap<K, V> as ::vitrina::MapLookup<__VitrinaI> > ::contains_key(
                 &self.m,
                 __vitrina_key
             )
@@ -1146,14 +1128,14 @@ pub mod app {
         /// Inserts `value` under `key` in `m`, and returns the value it replaces, if any.
         pub fn m_insert(
             &mut self,
-            __vitrina_key: ::vitrina::Key< ::std::collections::HashMap<K::NonNull, V> > ,
-            __vitrina_value: ::vitrina::Value< ::std::collections::HashMap<K::NonNull, V> >
-        ) -> ::core::option::Option< ::vitrina::Value< ::std::collections::HashMap<K::NonNull, V> > >
+            __vitrina_key: ::vitrina::Key< ::std::collections::HashMap<K, V> > ,
+            __vitrina_value: ::vitrina::Value< ::std::collections::HashMap<K, V> >
+        ) -> ::core::option::Option< ::vitrina::Value< ::std::collections::HashMap<K, V> > >
         where
-            ::std::collections::HashMap<K::NonNull, V> : ::vitrina::Mapping,
-            ::vitrina::__private::KeyCtx<Self> : ::vitrina::__private::Witness<K::NonNull, Out = ::vitrina::Key< ::std::collections::HashMap<K::NonNull, V> > > ,
-            ::vitrina::__private::ValueCtx<Self> : ::vitrina::__private::Witness<V, Out = ::vitrina::Value< ::std::collections::HashMap<K::NonNull, V> > > {
-            < ::std::collections::HashMap<K::NonNull, V> as ::vitrina::Mapping> ::insert(
+            ::std::collections::HashMap<K, V> : ::vitrina::Mapping,
+            ::vitrina::__private::KeyCtx<Self> : ::vitrina::__private::Witness<K, Out = ::vitrina::Key< ::std::collections::HashMap<K, V> > > ,
+            ::vitrina::__private::ValueCtx<Self> : ::vitrina::__private::Witness<V, Out = ::vitrina::Value< ::std::collections::HashMap<K, V> > > {
+            < ::std::collections::HashMap<K, V> as ::vitrina::Mapping> ::insert(
                 &mut self.m,
                 __vitrina_key,
                 __vitrina_value
@@ -1163,15 +1145,15 @@ pub mod app {
         pub fn m_extend(
             &mut self,
             __vitrina_iter: impl ::core::iter::IntoIterator<Item = (
-                ::vitrina::Key< ::std::collections::HashMap<K::NonNull, V> > ,
-                ::vitrina::Value< ::std::collections::HashMap<K::NonNull, V> >
+                ::vitrina::Key< ::std::collections::HashMap<K, V> > ,
+                ::vitrina::Value< ::std::collections::HashMap<K, V> >
             )>
         ) -> &mut Self
         where
-            ::std::collections::HashMap<K::NonNull, V> : ::vitrina::Mapping,
-            ::vitrina::__private::KeyCtx<Self> : ::vitrina::__private::Witness<K::NonNull, Out = ::vitrina::Key< ::std::collections::HashMap<K::NonNull, V> > > ,
-            ::vitrina::__private::ValueCtx<Self> : ::vitrina::__private::Witness<V, Out = ::vitrina::Value< ::std::collections::HashMap<K::NonNull, V> > > {
-            < ::std::collections::HashMap<K::NonNull, V> as ::vitrina::Mapping> ::extend_from(
+            ::std::collections::HashMap<K, V> : ::vitrina::Mapping,
+            ::vitrina::__private::KeyCtx<Self> : ::vitrina::__private::Witness<K, Out = ::vitrina::Key< ::std::collections::HashMap<K, V> > > ,
+            ::vitrina::__private::ValueCtx<Self> : ::vitrina::__private::Witness<V, Out = ::vitrina::Value< ::std::collections::HashMap<K, V> > > {
+            < ::std::collections::HashMap<K, V> as ::vitrina::Mapping> ::extend_from(
                 &mut self.m,
                 __vitrina_iter
             );
@@ -1181,11 +1163,11 @@ pub mod app {
         pub fn m_remove<__VitrinaI: ? ::core::marker::Sized>(
             &mut self,
             __vitrina_key: &__VitrinaI
-        ) -> ::core::option::Option< ::vitrina::Value< ::std::collections::HashMap<K::NonNull, V> > >
+        ) -> ::core::option::Option< ::vitrina::Value< ::std::collections::HashMap<K, V> > >
         where
-            ::std::collections::HashMap<K::NonNull, V> : ::vitrina::MapLookup<__VitrinaI> ,
-            ::vitrina::__private::ValueCtx<Self> : ::vitrina::__private::Witness<V, Out = ::vitrina::Value< ::std::collections::HashMap<K::NonNull, V> > > {
-            < ::std::collections::HashMap<K::NonNull, V> as ::vitrina::MapLookup<__VitrinaI> > ::remove(
+            ::std::collections::HashMap<K, V> : ::vitrina::MapLookup<__VitrinaI> ,
+            ::vitrina::__private::ValueCtx<Self> : ::vitrina::__private::Witness<V, Out = ::vitrina::Value< ::std::collections::HashMap<K, V> > > {
+            < ::std::collections::HashMap<K, V> as ::vitrina::MapLookup<__VitrinaI> > ::remove(
                 &mut self.m,
                 __vitrina_key
             )
@@ -1194,47 +1176,42 @@ pub mod app {
         pub fn m_retain(
             &mut self,
             __vitrina_f: impl ::core::ops::FnMut(
-                & ::vitrina::Key< ::std::collections::HashMap<K::NonNull, V> > ,
-                &mut ::vitrina::Value< ::std::collections::HashMap<K::NonNull, V> >
+                & ::vitrina::Key< ::std::collections::HashMap<K, V> > ,
+                &mut ::vitrina::Value< ::std::collections::HashMap<K, V> >
             ) -> ::core::primitive::bool
         ) -> &mut Self
         where
-            ::std::collections::HashMap<K::NonNull, V> : ::vitrina::Mapping,
-            ::vitrina::__private::KeyCtx<Self> : ::vitrina::__private::Witness<K::NonNull, Out = ::vitrina::Key< ::std::collections::HashMap<K::NonNull, V> > > ,
-            ::vitrina::__private::ValueCtx<Self> : ::vitrina::__private::Witness<V, Out = ::vitrina::Value< ::std::collections::HashMap<K::NonNull, V> > > {
-            < ::std::collections::HashMap<K::NonNull, V> as ::vitrina::Mapping> ::retain(
+            ::std::collections::HashMap<K, V> : ::vitrina::Mapping,
+            ::vitrina::__private::KeyCtx<Self> : ::vitrina::__private::Witness<K, Out = ::vitrina::Key< ::std::collections::HashMap<K, V> > > ,
+            ::vitrina::__private::ValueCtx<Self> : ::vitrina::__private::Witness<V, Out = ::vitrina::Value< ::std::collections::HashMap<K, V> > > {
+            < ::std::collections::HashMap<K, V> as ::vitrina::Mapping> ::retain(
                 &mut self.m,
                 __vitrina_f
             );
             self
         }
         /// Returns a reference to `s`.
-        pub const fn s(&self,) -> & ::std::collections::BTreeSet<K::NonNull> {
+        pub const fn s(&self,) -> & ::std::collections::BTreeSet<K> {
             &self.s
         }
         /// Returns a mutable reference to `s`.
-        pub const fn s_mut(&mut self,) -> &mut ::std::collections::BTreeSet<K::NonNull> {
+        pub const fn s_mut(&mut self,) -> &mut ::std::collections::BTreeSet<K> {
             &mut self.s
         }
         /// Returns a reference to `s`.
-        pub const fn s_ref(&self,) -> & ::std::collections::BTreeSet<K::NonNull> {
+        pub const fn s_ref(&self,) -> & ::std::collections::BTreeSet<K> {
             &self.s
         }
         /// Returns a mutable reference to `s`.
-        pub const fn s_ref_mut(&mut self,) -> &mut ::std::collections::BTreeSet<K::NonNull> {
+        pub const fn s_ref_mut(&mut self,) -> &mut ::std::collections::BTreeSet<K> {
             &mut self.s
         }
         /// Returns `s` by value, consuming `self`.
-        pub fn into_s(
-            self,
-        ) -> ::std::collections::BTreeSet<K::NonNull> where Self: ::core::marker::Sized {
+        pub fn into_s(self,) -> ::std::collections::BTreeSet<K> where Self: ::core::marker::Sized {
             self.s
         }
         /// Sets `s`.
-        pub fn set_s(
-            &mut self,
-            __vitrina_value: ::std::collections::BTreeSet<K::NonNull>
-        ) -> &mut Self {
+        pub fn set_s(&mut self, __vitrina_value: ::std::collections::BTreeSet<K>) -> &mut Self {
             self.s = __vitrina_value;
             self
         }
@@ -1242,7 +1219,7 @@ pub mod app {
         #[must_use]
         pub fn with_s(
             mut self,
-            __vitrina_value: ::std::collections::BTreeSet<K::NonNull>
+            __vitrina_value: ::std::collections::BTreeSet<K>
         ) -> Self where Self: ::core::marker::Sized {
             self.s = __vitrina_value;
             self
@@ -1250,52 +1227,48 @@ pub mod app {
         /// Clears `s`.
         pub fn clear_s(
             &mut self,
-        ) -> &mut Self where ::std::collections::BTreeSet<K::NonNull> : ::vitrina::Set {
-            < ::std::collections::BTreeSet<K::NonNull> as ::vitrina::Set> ::clear(&mut self.s);
+        ) -> &mut Self where ::std::collections::BTreeSet<K> : ::vitrina::Set {
+            < ::std::collections::BTreeSet<K> as ::vitrina::Set> ::clear(&mut self.s);
             self
         }
         /// Updates `s` in place with `f`.
         pub fn update_s(
             &mut self,
-            __vitrina_f: impl ::core::ops::FnOnce(&mut ::std::collections::BTreeSet<K::NonNull>)
+            __vitrina_f: impl ::core::ops::FnOnce(&mut ::std::collections::BTreeSet<K>)
         ) -> &mut Self {
             __vitrina_f(&mut self.s);
             self
         }
         /// Clears `s` and returns `self`.
         #[must_use]
-        pub fn without_s(
-            mut self,
-        ) -> Self
+        pub fn without_s(mut self,) -> Self
         where
-            ::std::collections::BTreeSet<K::NonNull> : ::vitrina::Set,
+            ::std::collections::BTreeSet<K> : ::vitrina::Set,
             Self: ::core::marker::Sized {
-            < ::std::collections::BTreeSet<K::NonNull> as ::vitrina::Set> ::clear(&mut self.s);
+            < ::std::collections::BTreeSet<K> as ::vitrina::Set> ::clear(&mut self.s);
             self
         }
         /// Takes `s` out, leaving its default value.
         pub fn take_s(
             &mut self,
-        ) -> ::std::collections::BTreeSet<K::NonNull>
+        ) -> ::std::collections::BTreeSet<K>
         where
-            ::std::collections::BTreeSet<K::NonNull> : ::vitrina::__private::TakeDefault {
-            < ::std::collections::BTreeSet<K::NonNull> as ::vitrina::__private::TakeDefault> ::take_default(
+            ::std::collections::BTreeSet<K> : ::vitrina::__private::TakeDefault {
+            < ::std::collections::BTreeSet<K> as ::vitrina::__private::TakeDefault> ::take_default(
                 &mut self.s
             )
         }
         /// Returns the number of members of `s`.
         pub fn s_len(
             &self,
-        ) -> ::core::primitive::usize
-        where
-            ::std::collections::BTreeSet<K::NonNull> : ::vitrina::Set {
-            < ::std::collections::BTreeSet<K::NonNull> as ::vitrina::Set> ::len(&self.s)
+        ) -> ::core::primitive::usize where ::std::collections::BTreeSet<K> : ::vitrina::Set {
+            < ::std::collections::BTreeSet<K> as ::vitrina::Set> ::len(&self.s)
         }
         /// Returns whether `s` has no member.
         pub fn s_is_empty(
             &self,
-        ) -> ::core::primitive::bool where ::std::collections::BTreeSet<K::NonNull> : ::vitrina::Set {
-            < ::std::collections::BTreeSet<K::NonNull> as ::vitrina::Set> ::is_empty(&self.s)
+        ) -> ::core::primitive::bool where ::std::collections::BTreeSet<K> : ::vitrina::Set {
+            < ::std::collections::BTreeSet<K> as ::vitrina::Set> ::is_empty(&self.s)
         }
         /// Returns whether `s` holds `member`.
         pub fn s_contains<__VitrinaI: ? ::core::marker::Sized>(
@@ -1303,8 +1276,8 @@ pub mod app {
             __vitrina_member: &__VitrinaI
         ) -> ::core::primitive::bool
         where
-            ::std::collections::BTreeSet<K::NonNull> : ::vitrina::SetLookup<__VitrinaI> {
-            < ::std::collections::BTreeSet<K::NonNull> as ::vitrina::SetLookup<__VitrinaI> > ::contains(
+            ::std::collections::BTreeSet<K> : ::vitrina::SetLookup<__VitrinaI> {
+            < ::std::collections::BTreeSet<K> as ::vitrina::SetLookup<__VitrinaI> > ::contains(
                 &self.s,
                 __vitrina_member
             )
@@ -1312,12 +1285,12 @@ pub mod app {
         /// Adds `member` to `s`, and returns whether it was not there.
         pub fn s_insert(
             &mut self,
-            __vitrina_member: ::vitrina::Member< ::std::collections::BTreeSet<K::NonNull> >
+            __vitrina_member: ::vitrina::Member< ::std::collections::BTreeSet<K> >
         ) -> ::core::primitive::bool
         where
-            ::std::collections::BTreeSet<K::NonNull> : ::vitrina::Set,
-            Self: ::vitrina::__private::Witness<K::NonNull, Out = ::vitrina::Member< ::std::collections::BTreeSet<K::NonNull> > > {
-            < ::std::collections::BTreeSet<K::NonNull> as ::vitrina::Set> ::insert(
+            ::std::collections::BTreeSet<K> : ::vitrina::Set,
+            Self: ::vitrina::__private::Witness<K, Out = ::vitrina::Member< ::std::collections::BTreeSet<K> > > {
+            < ::std::collections::BTreeSet<K> as ::vitrina::Set> ::insert(
                 &mut self.s,
                 __vitrina_member
             )
@@ -1325,12 +1298,12 @@ pub mod app {
         /// Adds every member of `iter` to `s`.
         pub fn s_extend(
             &mut self,
-            __vitrina_iter: impl ::core::iter::IntoIterator<Item = ::vitrina::Member< ::std::collections::BTreeSet<K::NonNull> > >
+            __vitrina_iter: impl ::core::iter::IntoIterator<Item = ::vitrina::Member< ::std::collections::BTreeSet<K> > >
         ) -> &mut Self
         where
-            ::std::collections::BTreeSet<K::NonNull> : ::vitrina::Set,
-            Self: ::vitrina::__private::Witness<K::NonNull, Out = ::vitrina::Member< ::std::collections::BTreeSet<K::NonNull> > > {
-            < ::std::collections::BTreeSet<K::NonNull> as ::vitrina::Set> ::extend_from(
+            ::std::collections::BTreeSet<K> : ::vitrina::Set,
+            Self: ::vitrina::__private::Witness<K, Out = ::vitrina::Member< ::std::collections::BTreeSet<K> > > {
+            < ::std::collections::BTreeSet<K> as ::vitrina::Set> ::extend_from(
                 &mut self.s,
                 __vitrina_iter
             );
@@ -1342,8 +1315,8 @@ pub mod app {
             __vitrina_member: &__VitrinaI
         ) -> ::core::primitive::bool
         where
-            ::std::collections::BTreeSet<K::NonNull> : ::vitrina::SetLookup<__VitrinaI> {
-            < ::std::collections::BTreeSet<K::NonNull> as ::vitrina::SetLookup<__VitrinaI> > ::remove(
+            ::std::collections::BTreeSet<K> : ::vitrina::SetLookup<__VitrinaI> {
+            < ::std::collections::BTreeSet<K> as ::vitrina::SetLookup<__VitrinaI> > ::remove(
                 &mut self.s,
                 __vitrina_member
             )
@@ -1352,20 +1325,17 @@ pub mod app {
         pub fn s_retain(
             &mut self,
             __vitrina_f: impl ::core::ops::FnMut(
-                & ::vitrina::Member< ::std::collections::BTreeSet<K::NonNull> >
+                & ::vitrina::Member< ::std::collections::BTreeSet<K> >
             ) -> ::core::primitive::bool
         ) -> &mut Self
         where
-            ::std::collections::BTreeSet<K::NonNull> : ::vitrina::Set,
-            Self: ::vitrina::__private::Witness<K::NonNull, Out = ::vitrina::Member< ::std::collections::BTreeSet<K::NonNull> > > {
-            < ::std::collections::BTreeSet<K::NonNull> as ::vitrina::Set> ::retain(
-                &mut self.s,
-                __vitrina_f
-            );
+            ::std::collections::BTreeSet<K> : ::vitrina::Set,
+            Self: ::vitrina::__private::Witness<K, Out = ::vitrina::Member< ::std::collections::BTreeSet<K> > > {
+            < ::std::collections::BTreeSet<K> as ::vitrina::Set> ::retain(&mut self.s, __vitrina_f);
             self
         }
     }
-    impl<K: ::vitrina::Nullness<super::Scope> , V> ::vitrina::Viewable for Index<K, V> {
+    impl<K, V> ::vitrina::Viewable for Index<K, V> {
         type View<'a> = &'a Self where Self: 'a;
         type Ref<'a> = &'a Self where Self: 'a;
         fn view(&self) -> <Self as ::vitrina::Viewable> ::View<'_> {
@@ -1375,8 +1345,7 @@ pub mod app {
             self
         }
     }
-    impl<K: ::vitrina::Nullness<super::Scope> , V> ::vitrina::ViewableMut
-    for Index<K, V> {
+    impl<K, V> ::vitrina::ViewableMut for Index<K, V> {
         type ViewMut<'a> = &'a mut Self where Self: 'a;
         type RefMut<'a> = &'a mut Self where Self: 'a;
         fn view_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::ViewMut<'_> {
@@ -1386,30 +1355,26 @@ pub mod app {
             self
         }
     }
-    impl<K: ::vitrina::Nullness<super::Scope> , V> ::vitrina::ConstViewable
-    for Index<K, V> {
+    impl<K, V> ::vitrina::ConstViewable for Index<K, V> {
         type Viewer = ::vitrina::RefViewer<Self> ;
         const VIEWER: ::vitrina::RefViewer<Self> = ::vitrina::RefViewer::new();
     }
-    impl<K: ::vitrina::Nullness<super::Scope> , V> ::vitrina::ConstViewableMut
-    for Index<K, V> {
+    impl<K, V> ::vitrina::ConstViewableMut for Index<K, V> {
         type ViewerMut = ::vitrina::RefMutViewer<Self> ;
         const VIEWER_MUT: ::vitrina::RefMutViewer<Self> = ::vitrina::RefMutViewer::new();
     }
-    impl<K: ::vitrina::Nullness<super::Scope> , V> ::vitrina::ConstOptionViewable
-    for Index<K, V> {
+    impl<K, V> ::vitrina::ConstOptionViewable for Index<K, V> {
         type OptionViewer = ::vitrina::OptionRefViewer<Self> ;
         const OPTION_VIEWER: ::vitrina::OptionRefViewer<Self> = ::vitrina::OptionRefViewer::new();
     }
-    impl<K: ::vitrina::Nullness<super::Scope> , V> ::vitrina::ConstOptionViewableMut
-    for Index<K, V> {
+    impl<K, V> ::vitrina::ConstOptionViewableMut for Index<K, V> {
         type OptionViewerMut = ::vitrina::OptionRefMutViewer<Self> ;
         const OPTION_VIEWER_MUT: ::vitrina::OptionRefMutViewer<Self> = ::vitrina::OptionRefMutViewer::new();
     }
     #[derive(Debug, Clone)]
     pub struct Query {
         doc: super::app::Doc,
-        idx: super::app::Index< ::core::option::Option< ::packvec::Utf8Bytes> , ::core::option::Option< ::core::primitive::i32> > ,
+        idx: super::app::Index< ::packvec::Utf8Bytes, ::core::option::Option< ::core::primitive::i32> > ,
     }
     impl Query {
         /// Creates a new `Query`.
@@ -1417,7 +1382,7 @@ pub mod app {
         /// Parameters follow the field order of the schema; reordering fields of the same Rust type changes the argument order without a compile error.
         pub const fn new(
             doc: super::app::Doc,
-            idx: super::app::Index< ::core::option::Option< ::packvec::Utf8Bytes> , ::core::option::Option< ::core::primitive::i32> >
+            idx: super::app::Index< ::packvec::Utf8Bytes, ::core::option::Option< ::core::primitive::i32> >
         ) -> Self {
             Self { doc, idx, }
         }
@@ -1461,37 +1426,29 @@ pub mod app {
             self
         }
         /// Returns a reference to `idx`.
-        pub const fn idx(
-            &self,
-        ) -> &super::app::Index< ::core::option::Option< ::packvec::Utf8Bytes> , ::core::option::Option< ::core::primitive::i32> > {
+        pub const fn idx(&self,) -> &super::app::Index< ::packvec::Utf8Bytes, ::core::option::Option< ::core::primitive::i32> > {
             &self.idx
         }
         /// Returns a mutable reference to `idx`.
-        pub const fn idx_mut(
-            &mut self,
-        ) -> &mut super::app::Index< ::core::option::Option< ::packvec::Utf8Bytes> , ::core::option::Option< ::core::primitive::i32> > {
+        pub const fn idx_mut(&mut self,) -> &mut super::app::Index< ::packvec::Utf8Bytes, ::core::option::Option< ::core::primitive::i32> > {
             &mut self.idx
         }
         /// Returns a reference to `idx`.
-        pub const fn idx_ref(
-            &self,
-        ) -> &super::app::Index< ::core::option::Option< ::packvec::Utf8Bytes> , ::core::option::Option< ::core::primitive::i32> > {
+        pub const fn idx_ref(&self,) -> &super::app::Index< ::packvec::Utf8Bytes, ::core::option::Option< ::core::primitive::i32> > {
             &self.idx
         }
         /// Returns a mutable reference to `idx`.
-        pub const fn idx_ref_mut(
-            &mut self,
-        ) -> &mut super::app::Index< ::core::option::Option< ::packvec::Utf8Bytes> , ::core::option::Option< ::core::primitive::i32> > {
+        pub const fn idx_ref_mut(&mut self,) -> &mut super::app::Index< ::packvec::Utf8Bytes, ::core::option::Option< ::core::primitive::i32> > {
             &mut self.idx
         }
         /// Returns `idx` by value, consuming `self`.
-        pub fn into_idx(self,) -> super::app::Index< ::core::option::Option< ::packvec::Utf8Bytes> , ::core::option::Option< ::core::primitive::i32> > {
+        pub fn into_idx(self,) -> super::app::Index< ::packvec::Utf8Bytes, ::core::option::Option< ::core::primitive::i32> > {
             self.idx
         }
         /// Sets `idx`.
         pub fn set_idx(
             &mut self,
-            __vitrina_value: super::app::Index< ::core::option::Option< ::packvec::Utf8Bytes> , ::core::option::Option< ::core::primitive::i32> >
+            __vitrina_value: super::app::Index< ::packvec::Utf8Bytes, ::core::option::Option< ::core::primitive::i32> >
         ) -> &mut Self {
             self.idx = __vitrina_value;
             self
@@ -1500,7 +1457,7 @@ pub mod app {
         #[must_use]
         pub fn with_idx(
             mut self,
-            __vitrina_value: super::app::Index< ::core::option::Option< ::packvec::Utf8Bytes> , ::core::option::Option< ::core::primitive::i32> >
+            __vitrina_value: super::app::Index< ::packvec::Utf8Bytes, ::core::option::Option< ::core::primitive::i32> >
         ) -> Self {
             self.idx = __vitrina_value;
             self
@@ -1509,7 +1466,7 @@ pub mod app {
         pub fn update_idx(
             &mut self,
             __vitrina_f: impl ::core::ops::FnOnce(
-                &mut super::app::Index< ::core::option::Option< ::packvec::Utf8Bytes> , ::core::option::Option< ::core::primitive::i32> >
+                &mut super::app::Index< ::packvec::Utf8Bytes, ::core::option::Option< ::core::primitive::i32> >
             )
         ) -> &mut Self {
             __vitrina_f(&mut self.idx);
