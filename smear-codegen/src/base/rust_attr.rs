@@ -589,17 +589,17 @@ fn written_non_null(model: &Model, member: MemberId) -> Option<bool> {
   (!matches!(ty.kind(), TyKind::Unresolved)).then(|| ty.non_null())
 }
 
-/// Why an input field has no use for a `Presence`, or `None` when it has: the one rule of a field's
+/// Why an input value has no use for a `Presence`, or `None` when it has: the one rule of its
 /// `presence` and of its input object's. `has_default` counts `@rust(default:)` too.
 const fn settled(non_null: bool, has_default: bool) -> Option<&'static str> {
   if non_null {
     return Some(
-      "a non-null field is always written, so it has no absent and no null to tell apart",
+      "a non-null value is always written, so it has no absent and no null to tell apart",
     );
   }
   if has_default {
     return Some(
-      "an absent field takes its default and a written null is `None`, so `Option` tells the two \
+      "an absent value takes its default and a written null is `None`, so `Option` tells the two \
        apart already",
     );
   }
