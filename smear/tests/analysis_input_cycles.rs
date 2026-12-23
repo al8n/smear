@@ -671,8 +671,8 @@ fn a_union_ends_when_one_of_its_members_does() {
     ("union U<T> = V<T>", false),
     ("union U<T> = W<T>\nunion W<T> = V<T>", false),
     ("union U<T> = V<V<T>>", false),
-    ("union U<T> = Two<T, T>", false),
-    ("union U<T> = Two<T, A>", false),
+    ("union U<T> = Two<B, T>\ninput B { a: A! }", false),
+    ("union U<T> = Two<V<T>, B>\ninput B { a: A! }", false),
     ("union U<T> = Two<T, B>\ninput B { a: A! }", false),
     ("union U<T> = Two<T, i32>", true),
     ("union U<T> = Two<T, [T]>", true),
@@ -691,6 +691,18 @@ fn a_union_ends_when_one_of_its_members_does() {
         "{text}: {codes:?}"
       );
     }
+  }
+  // One whose members come to one type is refused for that, and by nothing else.
+  for union in ["union U<T> = Two<T, T>", "union U<T> = Two<T, A>"] {
+    let text = format!("type Query {{ ok: Int }}\ninput A {{ u: U<A>! }}\n{unions}{union}\n");
+    let codes = codes(&analyze_text(&text));
+    assert!(
+      !codes.is_empty()
+        && codes
+          .iter()
+          .all(|&code: &&str| code == "smear::schema::duplicate-union-member"),
+      "{text}: {codes:?}"
+    );
   }
   // Through an input object that holds the union for its own type parameter.
   assert_eq!(
