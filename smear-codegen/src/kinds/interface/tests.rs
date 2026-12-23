@@ -876,61 +876,70 @@ fn each_implementor_implements_its_own_instantiation() {
   }
 }
 
+/// An interface's field; an object with its entry; the trait it implements; and what the method
+/// answers and does, or none for one left out.
+struct Row(
+  &'static str,
+  &'static str,
+  &'static str,
+  Option<(&'static str, &'static str)>,
+);
+
 #[test]
 fn a_getter_under_arguments() {
   let some = "::core::option::Option";
   // The interface's field, the object with its entry, the trait it implements, and what the method
   // answers and does; none for one left out.
-  let rows: &[(&str, &str, &str, Option<(&str, &str)>)] = &[
-    (
+  let rows = &[
+    Row(
       "v: T!",
       "type O implements H<User> { v: User! }",
       "H<super::app::User>",
       Some(("&super::app::User", "&self.v")),
     ),
-    (
+    Row(
       "v: T!",
       "type O implements H<User!> { v: User! }",
       "H<super::app::User>",
       Some(("&super::app::User", "&self.v")),
     ),
-    (
+    Row(
       "v: T!",
       "type O implements H<User> { v: User! @heap }",
       "H<super::app::User>",
       Some(("&super::app::User", "&*self.v")),
     ),
-    (
+    Row(
       "v: T",
       "type O implements H<User> { v: User }",
       "H<OPTION<super::app::User>>",
       Some(("&OPTION<super::app::User>", "&self.v")),
     ),
-    (
+    Row(
       "v: T",
       "type O implements H<User> { v: User! }",
       "H<OPTION<super::app::User>>",
       None,
     ),
-    (
+    Row(
       "v: T",
       "type O implements H<User!> { v: User! }",
       "H<super::app::User>",
       Some(("&super::app::User", "&self.v")),
     ),
-    (
+    Row(
       "v: T",
       "type O implements H<Int> { v: Int }",
       "H<OPTION<::core::primitive::i32>>",
       Some(("&OPTION<::core::primitive::i32>", "&self.v")),
     ),
-    (
+    Row(
       "v: [T!]!",
       "type O implements H<User> { v: [User!]! }",
       "H<super::app::User>",
       Some(("&[super::app::User]", "::std::vec::Vec::as_slice(&self.v)")),
     ),
-    (
+    Row(
       "v: [T]",
       "type O implements H<User> { v: [User]! }",
       "H<OPTION<super::app::User>>",
@@ -939,32 +948,32 @@ fn a_getter_under_arguments() {
         "OPTION::Some(::std::vec::Vec::as_slice(&self.v))",
       )),
     ),
-    (
+    Row(
       "v: T!",
       "type O<P> implements H<P> { v: P! }",
       "H<P>",
       Some(("&P", "&self.v")),
     ),
-    (
+    Row(
       "v: T!  w: T",
       "type O<P> implements H<P> { v: P!  w: P }",
       "H<P>",
       Some(("&P::NonNull", "&self.v")),
     ),
-    (
+    Row(
       "v: T!  w: T",
       "type O<P> implements H<P!> { v: P!  w: P! }",
       "H<P::NonNull>",
       Some(("&P::NonNull", "&self.v")),
     ),
-    (
+    Row(
       "v: Int! @repr(lang: \"rust\", type: \"crate::W<T>\")",
       "type O<T> implements H<[T!]!> { v: Int! @repr(lang: \"rust\", type: \"crate::W<T>\") }",
       "H<::std::vec::Vec<T::NonNull>>",
       None,
     ),
   ];
-  for &(field, object, trait_, expected) in rows {
+  for &Row(field, object, trait_, expected) in rows {
     let output = run(&format!(
       "type User {{ a: Int }}\ninterface H<T> {{ {field} }}\n{object}\n"
     ));
