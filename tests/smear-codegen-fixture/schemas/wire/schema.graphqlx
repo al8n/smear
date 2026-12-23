@@ -91,3 +91,7 @@ input Search {
 type Slot<T> where T: Node {
   value: T
 }
+
+interface Edge<T> { node: T! }
+
+type UserEdge implements Edge<User> { node: User! }

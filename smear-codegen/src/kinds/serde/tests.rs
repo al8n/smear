@@ -351,6 +351,24 @@ fn a_union_is_tagged_by_its_types_names() {
 }
 
 #[test]
+fn an_instances_enum_has_no_bound_of_its_interface() {
+  let text = "interface Edge<T> { node: T! }\ntype User { id: ID! }\n\
+              type UserEdge implements Edge<User> { node: User! }\n";
+  let tag = "#[serde(tag=\"__typename\")]";
+  let elsewhere = SerdeOptions::new().with_path(parse_quote!(crate::serde));
+  for (options, expected) in [
+    (plain(), &[tag][..]),
+    (
+      switched(elsewhere),
+      &["#[serde(crate=\"crate::serde\")]", tag],
+    ),
+  ] {
+    let (attrs, _) = item(&items(text, &options), "EdgeUserValue");
+    assert_eq!(attrs, expected);
+  }
+}
+
+#[test]
 fn a_member_with_no_map_is_refused() {
   for text in [
     "union E<A> = A\n",
