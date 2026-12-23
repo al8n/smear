@@ -1102,7 +1102,7 @@ pub(crate) fn declare(
         }
       });
     let bounds: Punctuated<TypeParamBound, Token![+]> = bounded(index)
-      .then(|| parse_quote!(#nullness))
+      .then(|| -> TypeParamBound { parse_quote!(#nullness) })
       .into_iter()
       .collect();
     generics.params.push(GenericParam::Type(TypeParam {
