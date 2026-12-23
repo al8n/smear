@@ -1,7 +1,10 @@
 //! The Sink runner: binds a source to a `cst::Sink`, drives the document production, and
 //! materializes a `rowan` tree.
 
-use smear_lexer::limits::LosslessLimits;
+use smear_lexer::{
+  graphql::error::{LexerError, LexerErrorData, LexerErrors},
+  limits::LosslessLimits,
+};
 use tokora::{
   Source,
   cst::{CstProfile, KindValidator},
