@@ -381,11 +381,12 @@ impl<A: App> Connection<A> {
       None => None,
     };
     let mut added = exchange.close_headers();
-    withhold_cache_control(&mut added, outcome.has_errors());
+    let no_store = withhold_cache_control(&mut added, outcome.has_errors());
     let answer = Answer {
       status: cell.status,
       field: cell.field,
       added: &added,
+      no_store,
       body,
       close: false,
     };

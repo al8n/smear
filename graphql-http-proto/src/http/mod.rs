@@ -412,6 +412,7 @@ impl<A: App> Connection<A> {
       status,
       field,
       added: &[],
+      no_store: false,
       body: None,
       close,
     };

@@ -115,18 +115,21 @@ pub(crate) fn rules_caches(name: &str, value: &[u8]) -> bool {
 }
 
 /// Takes the application's `Cache-Control` out of `lines`, where the answer they stand in is not
-/// one that a cache may keep: it `has_errors`, or it sets a cookie.
+/// one that a cache may keep: it `has_errors`, or it sets a cookie. Answers whether it took one
+/// out, and then the answer states `no-store`.
 ///
 /// Whoever added it could not know, since only the whole answer shows either. An error can be about
 /// this client alone, as that of a quota which is used up. A cookie names a client, and keeps no
 /// cache from storing the answer (RFC 9111 §7.3).
-pub(crate) fn withhold_cache_control(lines: &mut Vec<Line>, has_errors: bool) {
+pub(crate) fn withhold_cache_control(lines: &mut Vec<Line>, has_errors: bool) -> bool {
   let sets_a_cookie = lines
     .iter()
     .any(|(name, _)| name.eq_ignore_ascii_case(SET_COOKIE));
+  let count = lines.len();
   if has_errors || sets_a_cookie {
     lines.retain(|(name, _)| !name.eq_ignore_ascii_case(CACHE_CONTROL));
   }
+  lines.len() < count
 }
 
 /// How much an operation may add to its response.

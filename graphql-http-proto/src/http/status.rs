@@ -127,6 +127,8 @@ pub(crate) struct Answer<'a> {
   pub(crate) field: Option<Field<'a>>,
   /// What the application added to it.
   pub(crate) added: &'a [Line],
+  /// No cache may keep it, though the application said that one may.
+  pub(crate) no_store: bool,
   pub(crate) body: Option<Body<'a>>,
   /// No request can follow this answer.
   pub(crate) close: bool,
@@ -139,6 +141,7 @@ impl Answer<'_> {
       status,
       field: None,
       added: &[],
+      no_store: false,
       body: None,
       close: false,
     }
@@ -150,6 +153,7 @@ impl Answer<'_> {
       status,
       field: None,
       added: &[],
+      no_store: false,
       body: None,
       close: true,
     }
@@ -280,16 +284,17 @@ pub(crate) fn write(
   let is_ruled = own
     .iter()
     .any(|field| rules_caches(field.name, field.value));
+  let is_of_get = answer.body.is_some_and(|body| body.of_get);
   let head = Head {
     status: answer.status,
     own: &own,
     // A shared cache may store the answer to a GET and give it to the next client. It leaves alone
     // what was asked for with `Authorization` (RFC 9111 §3.5), but a cookie names a client too. So
     // this is what a GET states, unless the application knows better.
-    cache_control: match answer.body {
-      Some(body) if body.of_get && !is_ruled => Some(b"no-store"),
-      _ => None,
-    },
+    //
+    // Where the application's rule was withheld, any answer states it. Another field of the
+    // application's can let a cache keep it, that of a POST too (RFC 9110 §9.3.3).
+    cache_control: (answer.no_store || (is_of_get && !is_ruled)).then_some(&b"no-store"[..]),
     content_type: answer.body.map(|body| content_type(body.media)),
     // RFC 9110 §8.6: a 204 states no length.
     length: (answer.status != Status::NO_CONTENT).then_some(length),

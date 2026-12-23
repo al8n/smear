@@ -106,7 +106,8 @@ fn a_rule_for_caches_is_withheld() {
     (&[], true, &[]),
   ] {
     let mut lines: Vec<Line> = names.iter().copied().map(line).collect();
-    withhold_cache_control(&mut lines, has_errors);
+    let withheld = withhold_cache_control(&mut lines, has_errors);
+    assert_eq!(withheld, left.len() < names.len());
     let names: Vec<&str> = lines.iter().map(|(name, _)| &**name).collect();
     assert_eq!(names, left);
   }

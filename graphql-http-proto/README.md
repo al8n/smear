@@ -42,8 +42,8 @@ since one could be a cookie for the session that was withdrawn.
 
 The JSON answer to a GET states `Cache-Control: no-store`, unless the application states a rule of
 its own. A cache in front of the server cannot see whom a cookie names, and would give one client's
-result to the next. So the application's rule is left out of an answer that has an error in it or
-sets a cookie.
+result to the next. So an answer that has an error in it or sets a cookie states `no-store` in the
+place of the application's rule, whatever the method.
 
 A request can bring files, as a multipart form with the parts `operations` and `map` in front. It
 needs one of the fields that a page cannot make a browser send. Its operation starts once `map` is
