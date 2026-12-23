@@ -2704,7 +2704,7 @@ fn every_head_is_judged_where_it_stands() {
     ),
     (
       "Obj",
-      "interface I { n: Int } = Bad<[i32]> { n: 1 }\ntype Obj implements I { n: Int }\n\
+      "interface I { n: Int } = const { Bad<[i32]> { n: 1 } }\ntype Obj implements I { n: Int }\n\
        type Query { ok: Int }\n",
     ),
     (
@@ -3106,7 +3106,7 @@ fn a_copy_has_no_head() {
   let model = analysis.model();
   let of = |name: &str| {
     let def = model
-      .lookup(Namespace::Type, &format!("^::app::{name}"))
+      .lookup(Namespace::Type, format!("^::app::{name}"))
       .expect("a type");
     let definition = model.def(def);
     let fields = if definition.kind() == DefKind::InputObject {
@@ -3137,7 +3137,8 @@ fn a_copy_has_no_head() {
 #[test]
 fn four_doors() {
   const TYPES: &str = "enum E { RED }\nscalar Json\ninput P { x: i32 }\n\
-                       input Pick @oneOf { a: i32  b: i32 }\ntype N = i32!\ntype L = [i32]\n";
+                       input Pick @oneOf { a: i32  b: i32 }\ntype N = i32!\ntype L = [i32]\n\
+                       type LL = [[i32]]\n";
   for (value, ty, fits) in [
     ("i32(1)", "i32", true),
     ("i32(1)", "u32", false),
@@ -3149,6 +3150,12 @@ fn four_doors() {
     ("L([1, 2])", "[i32]", true),
     ("L(1)", "[i32]", true),
     ("L(1)", "[[i32]]", true),
+    ("L(null)", "[[i32]]", true),
+    ("L(\"a\")", "[[i32]]", false),
+    ("L(1)", "[[u32]]", false),
+    ("LL(1)", "[[[i32]]]", true),
+    ("LL(1)", "[[i32]]", true),
+    ("LL(1)", "[i32]", false),
     ("E(RED)", "E", true),
     ("E(BLUE)", "E", false),
     ("Json({ a: 1 })", "Json", true),
@@ -3170,21 +3177,57 @@ fn four_doors() {
     ("i32(i32(1))", "i32", true),
     ("i32(u8(1))", "i32", false),
   ] {
-    let doors = [
+    let mut doors = vec![
       format!("type Query {{ f(a: {ty} = {value}): Int }}\n"),
       format!(
         "input Held {{ v: {ty} = {value} }}\ninput Holder {{ h: Held = {{}} }}\n\
          type Query {{ f(a: Holder = {{}}): Int }}\n"
       ),
       format!("input G<T> {{ v: T = {value} }}\ntype Query {{ f(a: G<{ty}>): Int }}\n"),
-      format!("const K: {ty} = {value}\ntype Query {{ f(a: {ty} = K): Int }}\n"),
     ];
+    let object = value
+      .split_once(' ')
+      .is_some_and(|(head, held): (&str, &str)| {
+        head != "const" && head.chars().all(char::is_alphanumeric) && held.starts_with('{')
+      });
+    // A constant's value is an item's end, where a typed object is written in a block. A custom
+    // scalar takes no block, so none of its constants is one.
+    if !object {
+      doors.push(format!(
+        "const K: {ty} = {value}\ntype Query {{ f(a: {ty} = K): Int }}\n"
+      ));
+    } else if ty != "Json" {
+      doors.push(format!(
+        "const K: {ty} = const {{ {value} }}\ntype Query {{ f(a: {ty} = K): Int }}\n"
+      ));
+    }
     for door in doors {
       let analysis = analyze_text(&format!("{TYPES}{door}"));
       assert_eq!(
         analysis.is_ok(),
         fits,
         "`{value}` at `{ty}`: {door}{:?}",
+        analysis.diagnostics()
+      );
+    }
+  }
+}
+
+/// A list a type is written for is read there, though a list of it is expected: what its object
+/// leaves out is asked for as if the type were not written.
+#[test]
+fn a_list_in_a_lone_value_leaves_out_what_its_object_does() {
+  for (field, given) in [("i32!", true), ("id!", false)] {
+    for value in ["{}", "Items({})", "Item {}"] {
+      let analysis = analyze_text(&format!(
+        "type Items = [Item]\ntype Item {{ x: {field} }}\n\
+         type Holder {{ items: [[Item]] = {value} }}\ntype Query {{ h: Holder! }}\n"
+      ));
+      let model = analysis.model();
+      assert_eq!(
+        model.ty(field_ty(model, "Query", "h")).has_default(),
+        given,
+        "{field}, {value}: {:?}",
         analysis.diagnostics()
       );
     }
@@ -3222,7 +3265,7 @@ fn a_type_that_a_value_writes_is_reached_before_what_it_holds() {
   }
 
   let analysis = analyze_text(
-    "interface I { x: i32 } = Impl { x: i32(1) }\ntype Impl implements I { x: i32 }\n\
+    "interface I { x: i32 } = const { Impl { x: i32(1) } }\ntype Impl implements I { x: i32 }\n\
      type Query { i: I = I(Impl({ x: 2 })) }\n",
   );
   assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
