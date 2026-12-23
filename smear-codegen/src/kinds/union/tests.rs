@@ -178,7 +178,8 @@ fn a_generic_union_takes_its_arguments_non_null() {
     file.contains("e:super::app::Either<super::app::User,super::app::Repo>"),
     "{file}"
   );
-  assert!(!file.contains("Nullness<"), "{file}");
+  // The docs of the scope marker name `vitrina::Nullness` too, with no `::` before it.
+  assert!(!file.contains("::vitrina::Nullness<"), "{file}");
 }
 
 #[test]
