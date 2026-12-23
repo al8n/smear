@@ -964,7 +964,8 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
       injected,
       holders: analysis.type_ref_holders(),
       defined_at: if options.defined_at() {
-        docs::defined_at(analysis, texts, options.arguments().is_some())
+        let fields = outline::argument_options(options, plugins).is_some();
+        docs::defined_at(analysis, texts, fields)
       } else {
         BTreeMap::new()
       },

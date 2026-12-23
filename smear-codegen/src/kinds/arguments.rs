@@ -31,7 +31,7 @@ pub(crate) fn default_arguments<G: Generator + ?Sized>(
     return Items::new();
   };
   let camel_allow = !is_camel_case(&ident.unraw().to_string());
-  let docs = of_arguments(cx, owner, field);
+  let docs = of_arguments(cx, field);
   let model = named_struct(cx, ident, docs, camel_allow);
   let arguments = cx.tables().outline().arguments_of(field.id());
   let whose = Whose::Arguments(field.id());

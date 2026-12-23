@@ -113,6 +113,12 @@ pub trait Plugin: Sync {
   fn extern_packages(&self) -> &[ExternPackage] {
     &[]
   }
+
+  /// Whether it reads the structs of fields' arguments. The run then writes them whatever its options say,
+  /// and names them as [`ArgumentOptions::new`](crate::ArgumentOptions::new) does where they say nothing.
+  fn needs_arguments(&self) -> bool {
+    false
+  }
 }
 
 /// What a plugin's hook is handed: the schema, the run's tables, and the items the file holds.
@@ -225,9 +231,76 @@ impl<'w, 'a> PluginCx<'w, 'a> {
       schema: self.model(),
       tables: self.tables,
       def,
+      field: None,
       layout: layouts.by_def.get(&def)?,
       args: &[],
     })
+  }
+
+  /// The struct that the file holds for the arguments of `field`; `None` when this run writes none.
+  pub fn arguments(&self, field: MemberId) -> Option<DefItem<'w, 'a>> {
+    let (schema, layouts) = (self.model(), self.layouts);
+    Some(DefItem {
+      schema,
+      tables: self.tables,
+      def: schema.member(field).owner(),
+      field: Some(field),
+      layout: layouts.arguments.get(&field)?,
+      args: &[],
+    })
+  }
+
+  /// The path from [`module`](Self::module) to that struct, as
+  /// [`GenCx::arguments_path`](crate::GenCx::arguments_path) answers it.
+  pub fn arguments_path(&self, field: MemberId) -> Option<Path> {
+    self.cx.arguments_path(field)
+  }
+
+  /// Whether the file holds that struct, and `smear::codegen::unsupported` at `at`, with why, when it holds
+  /// none.
+  pub fn require_arguments(&mut self, field: MemberId, at: Location) -> bool {
+    if self.arguments(field).is_some() {
+      return true;
+    }
+    let model = self.model();
+    let member = model.member(field);
+    let (owner, whose) = (member.owner(), Whose::Arguments(field).shown(model));
+    let item = model.def(owner).name();
+    let (message, help) = if member.arguments().is_empty() {
+      (
+        format!("`{whose}` takes no argument, so it has no struct for them"),
+        "ask for a field that has arguments",
+      )
+    } else if self.place(owner) == Place::Nowhere {
+      (
+        format!("`{item}` has no item in this run, and so `{whose}` no struct for its arguments"),
+        "the run's plan skips it, or a definition of its kind has none",
+      )
+    } else if self.place(owner).is_elsewhere() {
+      (
+        format!("the item of `{item}` is elsewhere, and this run writes nothing for `{whose}`"),
+        "let this run write the type: one names no arguments' struct of another tree in this release",
+      )
+    } else if self.tables.outline().argument_options().is_none() {
+      (
+        format!("this run writes no struct for the arguments of `{whose}`"),
+        "answer `true` from `Plugin::needs_arguments`, or set `CodegenOptions::with_arguments`",
+      )
+    } else {
+      (
+        format!("the file holds no struct for the arguments of `{whose}`"),
+        "a hook of the generator left it out, or gave it another name",
+      )
+    };
+    let kind = DiagnosticKind::Unsupported;
+    self.report(
+      Diagnostic::builder(kind.code(), at)
+        .severity(kind.severity())
+        .message(message)
+        .help(help)
+        .build(),
+    );
+    false
   }
 
   /// The value enum of `interface`, as the file holds it; `None` when this run writes none, and for an
@@ -255,6 +328,7 @@ impl<'w, 'a> PluginCx<'w, 'a> {
         schema,
         tables,
         def,
+        field: None,
         layout,
         args: instance.map_or(&[], |instance| instance.args.as_slice()),
       }
@@ -338,12 +412,13 @@ impl<'w, 'a> PluginCx<'w, 'a> {
   }
 }
 
-/// The struct or the enum that the file holds for a definition.
+/// The struct or the enum that the file holds for a definition, or for the arguments of a field.
 #[derive(Clone, Copy)]
 pub struct DefItem<'w, 'a> {
   schema: &'a Model,
   tables: &'w Tables,
   def: DefId,
+  field: Option<MemberId>,
   layout: &'w Layout<'w>,
   args: &'w [TyId],
 }
@@ -355,9 +430,15 @@ impl<'w, 'a> DefItem<'w, 'a> {
     self.args
   }
 
-  /// The definition.
+  /// The definition; for the struct of a field's arguments, the type that declares the field.
   pub fn def(&self) -> Def<'a> {
     self.schema.def(self.def)
+  }
+
+  /// The field whose arguments the struct holds; `None` for every other item. Each
+  /// [`DefField::member`] is then an argument.
+  pub fn field(&self) -> Option<Member<'a>> {
+    self.field.map(|field| self.schema.member(field))
   }
 
   /// The item's name.
@@ -429,7 +510,7 @@ pub struct DefField<'w, 'a> {
 }
 
 impl<'w, 'a> DefField<'w, 'a> {
-  /// The schema's field; `None` for a field the owner added or renamed, and for the marker of a
+  /// The schema's field, or its argument; `None` for a field the owner added or renamed, and for the marker of a
   /// generic struct.
   pub fn member(&self) -> Option<Member<'a>> {
     self.member.map(|member| self.schema.member(member))
@@ -522,9 +603,11 @@ pub(crate) struct Layouts<'w> {
   by_def: BTreeMap<DefId, Layout<'w>>,
   /// The value enum of each instance of an interface that has one here.
   values: BTreeMap<(DefId, u32), Layout<'w>>,
+  /// The struct of each field's arguments.
+  arguments: BTreeMap<MemberId, Layout<'w>>,
 }
 
-/// One definition's item, and the member each of its fields or variants came from, in order.
+/// One item, and the member each of its fields or variants came from, in order.
 struct Layout<'w> {
   item: &'w ItemModel,
   members: Vec<Option<MemberId>>,
@@ -545,8 +628,25 @@ impl<'w> Layouts<'w> {
   pub(crate) fn build(cx: &GenCx<'_, '_>, filed: &'w [Vec<Item>]) -> Self {
     let (model, tables) = (cx.model(), cx.tables());
     let (mut by_def, mut values) = (BTreeMap::new(), BTreeMap::new());
+    let mut arguments = BTreeMap::new();
     for (index, items) in filed.iter().enumerate() {
       let def = DefId::new(index as u32);
+      if !tables.outline().arguments(def).is_empty() {
+        for item in items {
+          #[cfg(test)]
+          crate::steps::tick();
+          if let ItemBody::Model(item) = item.body()
+            && let Some(field) = tables.names().arguments_named(def, ident(item))
+          {
+            let whose = Whose::Arguments(field);
+            arguments.entry(field).or_insert_with(|| Layout {
+              item,
+              members: members(tables, whose, item),
+              held: variants(item).iter().map(|_| None).collect(),
+            });
+          }
+        }
+      }
       if model.def(def).kind() == DefKind::Interface {
         for item in items {
           let ItemBody::Model(item) = item.body() else {
@@ -571,26 +671,7 @@ impl<'w> Layouts<'w> {
       }) else {
         continue;
       };
-      let member = |kind: SpanKind, name: &Ident| {
-        #[cfg(test)]
-        crate::steps::tick();
-        tables.member_named(Whose::Def(def), kind, &name.unraw().to_string())
-      };
-      let members = match item {
-        ItemModel::Struct(item) => item
-          .fields()
-          .iter()
-          .map(|field| match field.ident() {
-            FieldIdent::Named(name) => member(SpanKind::Field, name),
-            FieldIdent::Index(_) => None,
-          })
-          .collect(),
-        ItemModel::Enum(item) => item
-          .variants()
-          .iter()
-          .map(|variant| member(SpanKind::Variant, variant.ident()))
-          .collect(),
-      };
+      let members = members(tables, Whose::Def(def), item);
       let held = variants(item)
         .iter()
         .map(|variant| {
@@ -610,7 +691,11 @@ impl<'w> Layouts<'w> {
         },
       );
     }
-    Self { by_def, values }
+    Self {
+      by_def,
+      values,
+      arguments,
+    }
   }
 
   /// The struct or the enum that the file holds for `def`.
@@ -665,6 +750,30 @@ impl<'w> Layouts<'w> {
     members
       .filter_map(|(&member, name)| Some((member?, name?)))
       .collect()
+  }
+}
+
+/// The member that each field or variant of `item`, `whose`, came from, in order.
+fn members(tables: &Tables, whose: Whose, item: &ItemModel) -> Vec<Option<MemberId>> {
+  let member = |kind: SpanKind, name: &Ident| {
+    #[cfg(test)]
+    crate::steps::tick();
+    tables.member_named(whose, kind, &name.unraw().to_string())
+  };
+  match item {
+    ItemModel::Struct(item) => item
+      .fields()
+      .iter()
+      .map(|field| match field.ident() {
+        FieldIdent::Named(name) => member(SpanKind::Field, name),
+        FieldIdent::Index(_) => None,
+      })
+      .collect(),
+    ItemModel::Enum(item) => item
+      .variants()
+      .iter()
+      .map(|variant| member(SpanKind::Variant, variant.ident()))
+      .collect(),
   }
 }
 

@@ -63,6 +63,17 @@ impl Whose {
       .map_or_else(|| Self::Def(member.owner()), Self::Arguments)
   }
 
+  /// What a message calls it: `User`, and `User.orders` for the arguments of that field.
+  pub(crate) fn shown(self, model: &Model) -> String {
+    match self {
+      Self::Def(def) => String::from(model.def(def).name()),
+      Self::Arguments(field) => {
+        let field = model.member(field);
+        format!("{}.{}", model.def(field.owner()).name(), field.name())
+      }
+    }
+  }
+
   /// Whether it holds what a client writes, so that an absent value reads its default.
   pub(crate) fn is_input(self, model: &Model) -> bool {
     match self {
@@ -207,7 +218,7 @@ impl Outline {
       }
     }
 
-    let argument_options = options.arguments().cloned();
+    let argument_options = argument_options(options, plugins);
     let (mut arguments, mut arguments_of) = (BTreeMap::new(), BTreeMap::new());
     if argument_options.is_some() {
       for id in model.defs() {
@@ -501,6 +512,20 @@ fn find<'w>(
       "find it in the run that wrote it, or let this run write it",
     ),
   }
+}
+
+/// How a run under `options` with `plugins` names the structs of fields' arguments: as the options say, or,
+/// where they say nothing, as [`ArgumentOptions::new`] does when a plugin needs them. `None` when it writes
+/// none.
+pub(crate) fn argument_options(
+  options: &CodegenOptions,
+  plugins: &[&dyn Plugin],
+) -> Option<ArgumentOptions> {
+  let needed = || {
+    let needs = plugins.iter().any(|plugin| plugin.needs_arguments());
+    needs.then(ArgumentOptions::new)
+  };
+  options.arguments().cloned().or_else(needed)
 }
 
 /// The package `def` is of.

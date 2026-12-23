@@ -16,6 +16,7 @@ use crate::{
   facts,
   held::Spelling,
   names::TYPENAME,
+  outline::Whose,
   plugin::By,
   print::Emitted,
   tree::{self, Index},
@@ -160,7 +161,7 @@ struct Claims<'e, 't> {
   index: Index,
   names: BTreeMap<(Option<ModuleId>, Space, String), Holder<'e>>,
   /// A value enum's are by its interface and the instance.
-  associated: BTreeMap<((DefId, u32), String), Holder<'e>>,
+  associated: BTreeMap<((Whose, u32), String), Holder<'e>>,
 }
 
 /// Reports each name that two generators give in one scope, when one of the two is a plugin, and
@@ -266,7 +267,7 @@ impl<'e> Claims<'e, '_> {
             .or_else(|| (self.tables.rust_name(def) == Some(&item.ident)).then_some(0))
         {
           for variant in &item.variants {
-            let key = ((def, at), unraw(&variant.ident));
+            let key = ((Whose::Def(def), at), unraw(&variant.ident));
             self.associated.insert(key, Holder::Item(emitted));
           }
         }
@@ -278,7 +279,7 @@ impl<'e> Claims<'e, '_> {
         if ty.qself.is_some() {
           return;
         }
-        let Some(def) = self.index.def_at(model, from, &ty.path) else {
+        let Some(whose) = self.index.whose_at(model, from, &ty.path) else {
           return;
         };
         for item in &item.items {
@@ -296,7 +297,7 @@ impl<'e> Claims<'e, '_> {
             }
           };
           if !under_cfg(attributes) {
-            self.claim_method(cx, def, name, emitted);
+            self.claim_method(cx, whose, name, emitted);
           }
         }
       }
@@ -308,12 +309,12 @@ impl<'e> Claims<'e, '_> {
   fn claim_method(
     &mut self,
     cx: &mut Cx<'_>,
-    def: (DefId, u32),
+    (whose, at): (Whose, u32),
     name: &Ident,
     emitted: &'e Emitted,
   ) {
     let model = cx.model();
-    let other = match self.associated.entry((def, unraw(name))) {
+    let other = match self.associated.entry(((whose, at), unraw(name))) {
       Entry::Vacant(slot) => {
         slot.insert(Holder::Item(emitted));
         return;
@@ -327,15 +328,19 @@ impl<'e> Claims<'e, '_> {
     if matches!(other, Holder::Item(other) if other.by == emitted.by) {
       return;
     }
-    let (other, at) = other.described(model);
-    // A trait has no inherent `impl`, so an interface stands for its value enum here.
-    let item = self.tables.names().value(def.0, def.1).map(unraw);
+    let (other, other_at) = other.described(model);
+    let names = self.tables.names();
+    let item = match whose {
+      // A trait has no inherent `impl`, so an interface stands for its value enum here.
+      Whose::Def(def) => names.value(def, at),
+      Whose::Arguments(field) => names.arguments(field),
+    };
     let message = format!(
       "the plugin `{plugin}` adds `{name}` to `{}`, which has a function, a constant or a variant \
        of that name already, from {other}",
-      item.unwrap_or_else(|| String::from(model.def(def.0).name()))
+      item.map_or_else(|| whose.shown(model), unraw)
     );
-    report_collision(cx, emitted.at, message, &other, at);
+    report_collision(cx, emitted.at, message, &other, other_at);
   }
 }
 

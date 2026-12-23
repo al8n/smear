@@ -44,13 +44,12 @@ pub(crate) fn of_definition(cx: &GenCx<'_, '_>, def: Def<'_>, note: Option<&str>
   docs
 }
 
-/// The docs of the struct of the arguments of `field`, which `owner` declares: whose they are, and where
+/// The docs of the struct of the arguments of `field`: whose they are, and where
 /// the schema defines the field, when the run records that. The field's own description is of its value.
-pub(crate) fn of_arguments(cx: &GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Vec<String> {
+pub(crate) fn of_arguments(cx: &GenCx<'_, '_>, field: Member<'_>) -> Vec<String> {
   let mut docs = vec![format!(
-    "The arguments of `{}.{}`.",
-    owner.name(),
-    field.name()
+    "The arguments of `{}`.",
+    Whose::Arguments(field.id()).shown(cx.model())
   )];
   if let Some(line) = cx.tables().defined_at(Whose::Arguments(field.id())) {
     docs.extend([String::new(), line.to_owned()]);

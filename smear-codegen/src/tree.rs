@@ -13,7 +13,7 @@ use crate::{
   CodegenOptions, DiagnosticKind, WrittenDef,
   docs::attribute,
   names::Names,
-  outline::{Outline, package_of},
+  outline::{Outline, Whose, package_of},
   plugin::By,
   print::{self, Emitted},
   spans::Page,
@@ -196,7 +196,8 @@ impl Tree {
     Some(path(segments))
   }
 
-  /// The tree's modules and items by name, the value enums that `names` hold among them.
+  /// The tree's modules and items by name, the value enums and the structs of fields' arguments that `names`
+  /// hold among them.
   pub(crate) fn index(&self, model: &Model, names: &Names) -> Index {
     let modules = model.modules().into_iter().filter_map(|module| {
       let name = self.module_name(module)?.unraw().to_string();
@@ -205,14 +206,26 @@ impl Tree {
     });
     let items = self.items.iter().map(|(&def, name)| {
       let module = Some(model.def(def).module());
-      ((module, name.unraw().to_string()), Named::Item(def, 0))
+      (
+        (module, name.unraw().to_string()),
+        Named::Item(Whose::Def(def), 0),
+      )
     });
     let values = names.values().map(|((def, at), name)| {
       let module = Some(model.def(def).module());
-      ((module, name.unraw().to_string()), Named::Item(def, at))
+      (
+        (module, name.unraw().to_string()),
+        Named::Item(Whose::Def(def), at),
+      )
     });
+    let arguments = names.all_arguments().map(|(field, name)| {
+      let owner = model.def(model.member(field).owner());
+      let key = (Some(owner.module()), name.unraw().to_string());
+      (key, Named::Item(Whose::Arguments(field), 0))
+    });
+    let made = values.chain(arguments);
     Index {
-      entries: modules.chain(values).chain(items).collect(),
+      entries: modules.chain(made).chain(items).collect(),
     }
   }
 
@@ -355,22 +368,23 @@ pub(crate) struct Index {
 #[derive(Clone, Copy)]
 enum Named {
   Module(ModuleId),
-  /// A definition's item; for a value enum, its interface and the instance.
-  Item(DefId, u32),
+  /// A definition's item, or the struct of a field's arguments; for a value enum, its interface and the
+  /// instance.
+  Item(Whose, u32),
 }
 
 impl Index {
-  /// The definition whose item `path` names from the module `from`, `None` for the root: the inverse
+  /// Whose item `path` names from the module `from`, `None` for the root: the inverse
   /// of [`Tree::path_to`] for this tree's items, for any path that climbs with `self` and `super` or
   /// starts at a name. A value enum's is its interface, with the instance it is of, which is 0 for
   /// every other item. The last segment's arguments are not read. `None` for a path that starts with
-  /// `crate` or `::`, that climbs past the root, or that names no definition's item.
-  pub(crate) fn def_at(
+  /// `crate` or `::`, that climbs past the root, or that names no such item.
+  pub(crate) fn whose_at(
     &self,
     model: &Model,
     from: Option<ModuleId>,
     path: &Path,
-  ) -> Option<(DefId, u32)> {
+  ) -> Option<(Whose, u32)> {
     if path.leading_colon.is_some() {
       return None;
     }
@@ -388,7 +402,7 @@ impl Index {
       let name = segment.ident.unraw().to_string();
       match *self.entries.get(&(at, name))? {
         Named::Module(module) => at = Some(module),
-        Named::Item(def, at) => return segments.next().is_none().then_some((def, at)),
+        Named::Item(whose, at) => return segments.next().is_none().then_some((whose, at)),
       }
     }
     None

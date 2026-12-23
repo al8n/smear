@@ -15,7 +15,7 @@ use crate::{
   CodegenOptions, DiagnosticKind, VariantOf, WrittenDef,
   base::{Place, RustAttrs},
   interfaces::{Interfaces, marked::numbered},
-  outline::Outline,
+  outline::{Outline, Whose},
   safe_ident::SafeIdent,
   tree,
   walk::{Disposition, Kind},
@@ -590,7 +590,8 @@ impl Names {
         let Some(safe) = SafeIdent::as_written(&format!("{name}{own}{suffix}")) else {
           continue;
         };
-        let what = format!("the arguments of `{}.{}`", def.name(), member.name());
+        let whose = Whose::Arguments(field).shown(model);
+        let what = format!("the arguments of `{whose}`");
         if scope.claim(cx, &safe, what, member.location(), HELP_ARGUMENTS) {
           let ident = safe.into_ident();
           self
@@ -605,6 +606,11 @@ impl Names {
   /// The name of the struct of `field`'s arguments, or `None` when it has none or it was refused.
   pub(crate) fn arguments(&self, field: MemberId) -> Option<&Ident> {
     self.arguments.get(&field)
+  }
+
+  /// Each such struct's name, with the field.
+  pub(crate) fn all_arguments(&self) -> impl Iterator<Item = (MemberId, &Ident)> {
+    self.arguments.iter().map(|(&field, name)| (field, name))
   }
 
   /// The field of `def` whose arguments' struct has the name `name`.

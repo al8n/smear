@@ -11,6 +11,7 @@ use tokora::diagnostic::Diagnose;
 
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Output,
+  outline::Whose,
   test_support::{Markers, analyze, analyze_all, begin, generate, generate_with},
 };
 
@@ -538,7 +539,7 @@ fn a_scope_marker_not_in_nfc_is_refused_at_the_root_package() {
 }
 
 #[test]
-fn def_at_reads_back_each_path() {
+fn whose_at_reads_back_each_path() {
   let analysis = analyze_all(&[
     (
       "app",
@@ -568,19 +569,23 @@ fn def_at_reads_back_each_path() {
     };
     for &from in &modules {
       let path = tree.path_to(model, from, def).expect("a path");
-      assert_eq!(index.def_at(model, from, &path), Some((def, 0)), "{path:?}");
+      assert_eq!(
+        index.whose_at(model, from, &path),
+        Some((Whose::Def(def), 0)),
+        "{path:?}"
+      );
       read += 1;
     }
     let own = Some(model.def(def).module());
     assert_eq!(
-      index.def_at(model, own, &parse_quote!(#name)),
-      Some((def, 0))
+      index.whose_at(model, own, &parse_quote!(#name)),
+      Some((Whose::Def(def), 0))
     );
     assert_eq!(
-      index.def_at(model, own, &parse_quote!(#name<u8>)),
-      Some((def, 0))
+      index.whose_at(model, own, &parse_quote!(#name<u8>)),
+      Some((Whose::Def(def), 0))
     );
-    assert_eq!(index.def_at(model, None, &parse_quote!(#name)), None);
+    assert_eq!(index.whose_at(model, None, &parse_quote!(#name)), None);
   }
   assert_eq!(read, 4 * modules.len());
 
@@ -592,6 +597,6 @@ fn def_at_reads_back_each_path() {
     parse_quote!(super::app),
     parse_quote!(User::User),
   ] {
-    assert_eq!(index.def_at(model, app, &path), None, "{path:?}");
+    assert_eq!(index.whose_at(model, app, &path), None, "{path:?}");
   }
 }
