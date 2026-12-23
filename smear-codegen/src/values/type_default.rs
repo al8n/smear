@@ -53,15 +53,20 @@ pub(crate) fn fixed_default(cx: &GenCx<'_, '_>, ty: TyId, at: &RustType) -> Opti
 }
 
 /// The default `value` that `def` writes, an enum, an interface or a union, as an expression of the item this
-/// run writes for it.
+/// run writes for it: of the value enum of its instance `at`, for an interface.
 pub(crate) fn own_default(
   cx: &GenCx<'_, '_>,
   def: Def<'_>,
+  at: u32,
   value: ValueId,
 ) -> Result<Lowered, Refused> {
   let (id, args) = (def.id(), Vec::new());
   let leaf = if def.kind() == DefKind::Interface {
-    Leaf::Interface { def: id, args }
+    Leaf::Interface {
+      def: id,
+      args,
+      instance: Some(at),
+    }
   } else {
     Leaf::Generated { def: id, args }
   };
@@ -211,9 +216,11 @@ pub(super) fn dispatch(
         }
       },
       // So would the literal an interface writes, which leaves fields out as another does.
-      Leaf::Interface { def, .. } if cx.tables().defaultable().has(*def) => {
-        default_call(cx, &recipe)?
-      }
+      Leaf::Interface {
+        def,
+        instance: Some(at),
+        ..
+      } if cx.tables().defaultable().has_at(*def, *at) => default_call(cx, &recipe)?,
       Leaf::Interface { def, .. } => {
         work.push(written(*def)?);
         return Ok(());

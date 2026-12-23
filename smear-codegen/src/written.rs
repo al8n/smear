@@ -303,16 +303,17 @@ impl Record {
               written_member(model, tables, plan, name.cloned(), member)
             })
             .collect();
-          let value = layouts.value(id);
+          let plain = def.type_params().next().is_none();
+          let value = layouts.value(id).filter(|_| plain);
           written.derives = value.map(derives);
-          let name = tables.names().value(id).filter(|_| value.is_some());
+          let name = tables.names().value(id, 0).filter(|_| value.is_some());
           let path = name.and_then(|name| {
             let tree = tables.tree();
             tree.path_in(model, None, def.module(), name.clone())
           });
           written.value = path.map(|path| from_root(&path));
           written.no_value = value.is_none().then(|| {
-            let reason = tables.interfaces().value_enum(id).err();
+            let reason = tables.interfaces().value_enum(id, Some(0)).err();
             reason.map_or_else(
               || String::from("a hook left it out"),
               |reason| why_no_value(model, tables, id, reason),
@@ -330,7 +331,7 @@ impl Record {
         } else {
           continue;
         }
-        if matches!(def.kind(), DefKind::Union | DefKind::Interface) {
+        if def.kind() == DefKind::Union || written.value.is_some() {
           let variants = layouts.variants(id);
           written.variants = variants
             .map(|(name, of)| WrittenVariant {

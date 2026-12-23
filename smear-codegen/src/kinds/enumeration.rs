@@ -249,7 +249,7 @@ pub(crate) fn default_enum<G: Generator + ?Sized>(
   let mut items = Items::new().with(Item::model(def.location(), ItemModel::Enum(model)));
   if !derived
     && let Some(path) = cx.path_to(def.id())
-    && let Some(item) = default_impl(cx, def, &path)
+    && let Some(item) = default_impl(cx, def, 0, &path)
   {
     items.push(item);
   }

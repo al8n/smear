@@ -119,13 +119,19 @@ pub(crate) fn deprecated_attr(model: &Model, member: Member<'_>) -> Option<Attri
 }
 
 /// `impl Default` for the item at `path`, which `def` writes a default for, an enum, an interface or a union:
-/// its value. `None` when the item has none, and after a report.
-pub(crate) fn default_impl(cx: &mut GenCx<'_, '_>, def: Def<'_>, path: &Path) -> Option<Item> {
-  if !cx.tables().defaultable().has(def.id()) {
+/// its value. An interface's item is the value enum of its instance `at`, which is 0 for any other. `None`
+/// when the item has none, and after a report.
+pub(crate) fn default_impl(
+  cx: &mut GenCx<'_, '_>,
+  def: Def<'_>,
+  at: u32,
+  path: &Path,
+) -> Option<Item> {
+  if !cx.tables().defaultable().has_at(def.id(), at) {
     return None;
   }
   let value = def.default()?;
-  match own_default(cx, def, value) {
+  match own_default(cx, def, at, value) {
     Ok(lowered) => {
       let value = lowered.expr();
       Some(Item::syn(

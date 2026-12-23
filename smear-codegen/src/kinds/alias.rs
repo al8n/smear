@@ -74,7 +74,12 @@ fn untyped(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<String> {
     let of = model.def(id);
     let why = if of.is_marker() {
       "a marker, which is no type"
-    } else if of.kind() == DefKind::Interface && !tables.interfaces().has_value(id) {
+    } else if of.kind() == DefKind::Interface
+      && let interfaces = tables.interfaces()
+      && interfaces
+        .value_enum(id, interfaces.instance_of(model, ty))
+        .is_err()
+    {
       "an interface with no value enum, which is an interface's Rust type"
     } else if matches!(tables.disposition(id), Disposition::LeftOut(_))
       || of.origin() == Origin::Compat

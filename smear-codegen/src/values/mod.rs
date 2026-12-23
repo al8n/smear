@@ -996,7 +996,9 @@ fn dispatch_leaf(
     Leaf::Generated { def, args } => {
       dispatch_generated(cx, value_id, *def, args, work, results, calls)
     }
-    Leaf::Interface { def, .. } => dispatch_implementor(cx, value_id, *def, work),
+    Leaf::Interface { def, instance, .. } => {
+      dispatch_implementor(cx, value_id, *def, instance.unwrap_or_default(), work)
+    }
     Leaf::Param { .. } => Err(unlowered_value(model, value_id)),
     Leaf::Routed(route) => {
       results.push(lower_routed(cx, value_id, route)?);
@@ -1218,12 +1220,13 @@ fn dispatch_member(
   Ok(())
 }
 
-/// Dispatches a value of the interface `interface` to the variant of its value enum that holds the
+/// Dispatches a value of the instance `at` of `interface` to the variant of its value enum that holds the
 /// object the value is of: with what is written of it, or, for a name alone, at its own default.
 fn dispatch_implementor(
   cx: &GenCx<'_, '_>,
   value_id: ValueId,
   interface: DefId,
+  at: u32,
   work: &mut Vec<Task>,
 ) -> Result<(), Refused> {
   let (model, tables) = (cx.model(), cx.tables());
@@ -1238,12 +1241,16 @@ fn dispatch_implementor(
     return Err(unlowered_value(model, value_id));
   };
   let object = named.def();
-  let index = tables.interfaces().implementor(interface, object);
-  let variant = index
-    .and_then(|index| tables.names().value_variants(interface).get(index)?.clone())
-    .ok_or(Refused::Missing)?;
+  // An object that lists the interface at other arguments is no value of this enum.
+  let index = tables
+    .interfaces()
+    .implementor(interface, at, object)
+    .ok_or_else(|| unlowered_value(model, value_id))?;
+  let variants = tables.names().value_variants(interface, at);
+  let variant = variants.get(index).cloned().flatten();
+  let variant = variant.ok_or(Refused::Missing)?;
   work.push(Task::BuildOneOf {
-    enum_path: cx.value_path(interface).ok_or(Refused::Missing)?,
+    enum_path: cx.render().value(interface, at).ok_or(Refused::Missing)?,
     rendered_args: Vec::new(),
     variant,
     deprecated: false,

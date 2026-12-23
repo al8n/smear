@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{
-  DefId, DefKind, Diagnostic, MemberId, Model, TyKind, ValueId, ValueKind,
+  Def, DefId, DefKind, Diagnostic, MemberId, Model, TyKind, ValueId, ValueKind,
 };
 use syn::{Ident, parse_quote};
 use vitrina_codegen::CtorModel;
@@ -250,6 +250,8 @@ impl Ctors {
 /// Which generated items implement `Default`, each by the default that the schema gives its type.
 pub(crate) struct Defaultable {
   defs: BTreeSet<DefId>,
+  /// The value enums that do, each by its interface and the instance it is of.
+  values: BTreeSet<(DefId, u32)>,
 }
 
 /// What a parameter of `new` asks, for its struct to have a `Default`.
@@ -267,6 +269,7 @@ impl Defaultable {
   pub(crate) const fn empty() -> Self {
     Self {
       defs: BTreeSet::new(),
+      values: BTreeSet::new(),
     }
   }
 
@@ -299,10 +302,12 @@ impl Defaultable {
         {
           out.defs.insert(id);
         }
-        Disposition::Emit(Kind::Interface)
-          if def.default().is_some() && tables.interfaces().has_value(id) =>
-        {
-          out.defs.insert(id);
+        Disposition::Emit(Kind::Interface) => {
+          for (at, _) in tables.interfaces().enums(id) {
+            if writes_default(cx, def, at) {
+              out.values.insert((id, at));
+            }
+          }
         }
         Disposition::Emit(Kind::Object | Kind::InputObject { one_of: false }) => {
           let params = tables.ctors().params(id);
@@ -357,6 +362,28 @@ impl Defaultable {
   pub(crate) fn has(&self, def: DefId) -> bool {
     self.defs.contains(&def)
   }
+
+  /// The same of `def`'s item at `at`: of the value enum of that instance of an interface, and at 0 of any
+  /// other definition's item.
+  pub(crate) fn has_at(&self, def: DefId, at: u32) -> bool {
+    self.values.contains(&(def, at)) || (at == 0 && self.has(def))
+  }
+}
+
+/// Whether the default that the interface `def` writes is a value of its instance `at`: it names an object
+/// that lists it so.
+fn writes_default(cx: &GenCx<'_, '_>, def: Def<'_>, at: u32) -> bool {
+  let model = cx.model();
+  let Some(ValueKind::Variant(chosen)) = def.default().map(|value| model.value(value).kind())
+  else {
+    // Lowering it reports what it is.
+    return def.default().is_some() && def.type_params().next().is_none();
+  };
+  let TyKind::Named(named) = model.ty(chosen.member()).kind() else {
+    return false;
+  };
+  let interfaces = cx.tables().interfaces();
+  interfaces.implementor(def.id(), at, named.def()).is_some()
 }
 
 /// What the parameter `member` of a `new` asks for its struct's `Default`. A position that holds
@@ -391,11 +418,14 @@ fn asks(cx: &GenCx<'_, '_>, member: MemberId) -> Asks {
     {
       Asks::Struct(of)
     }
-    (Lower::Leaf(Leaf::Generated { def, .. }), DefKind::Enum | DefKind::Union)
-    | (Lower::Leaf(Leaf::Interface { def, .. }), DefKind::Interface)
-      if *def == of =>
-    {
+    (Lower::Leaf(Leaf::Generated { def, .. }), DefKind::Enum | DefKind::Union) if *def == of => {
       Asks::Nothing
+    }
+    (Lower::Leaf(Leaf::Interface { def, instance, .. }), DefKind::Interface) if *def == of => {
+      match instance {
+        Some(at) if writes_default(cx, model.def(of), *at) => Asks::Nothing,
+        _ => Asks::Never,
+      }
     }
     (Lower::Leaf(Leaf::Routed(_) | Leaf::ExternGeneric { .. }), DefKind::Scalar)
       if !rust_type.is_opaque()

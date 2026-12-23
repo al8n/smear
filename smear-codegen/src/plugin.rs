@@ -4,7 +4,7 @@ use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
 
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
-  Def, DefId, DefKind, Diagnostic, Member, MemberId, Model, ModuleId, SourceMap, TypeExprId,
+  Def, DefId, DefKind, Diagnostic, Member, MemberId, Model, ModuleId, SourceMap, TyId, TypeExprId,
 };
 use syn::{Ident, Path, Type, ext::IdentExt};
 use tokora::diagnostic::Location;
@@ -221,29 +221,57 @@ impl<'w, 'a> PluginCx<'w, 'a> {
   /// no variant. [`value_enum`](Self::value_enum) answers the enum beside it.
   pub fn item(&self, def: DefId) -> Option<DefItem<'w, 'a>> {
     let layouts = self.layouts;
-    Some(self.laid_out(def, layouts.by_def.get(&def)?))
+    Some(DefItem {
+      schema: self.model(),
+      tables: self.tables,
+      def,
+      layout: layouts.by_def.get(&def)?,
+      args: &[],
+    })
   }
 
-  /// The value enum of `interface`, as the file holds it; `None` when this run writes none.
+  /// The value enum of `interface`, as the file holds it; `None` when this run writes none, and for an
+  /// interface with type parameters, each of whose instantiations has one:
+  /// [`value_enums`](Self::value_enums) answers those.
   pub fn value_enum(&self, interface: DefId) -> Option<DefItem<'w, 'a>> {
-    let layouts = self.layouts;
-    Some(self.laid_out(interface, layouts.values.get(&interface)?))
+    let mut params = self.model().def(interface).type_params();
+    let mut enums = self.value_enums(interface);
+    params.next().is_none().then(|| enums.next())?
+  }
+
+  /// Each value enum of `interface` that the file holds: one for an interface with no parameter.
+  pub fn value_enums(
+    &self,
+    interface: DefId,
+  ) -> impl Iterator<Item = DefItem<'w, 'a>> + use<'w, 'a> {
+    let (schema, tables) = (self.model(), self.tables);
+    let of = self
+      .layouts
+      .values
+      .range((interface, 0)..=(interface, u32::MAX));
+    of.map(move |(&(def, at), layout)| {
+      let instance = tables.interfaces().instances(def).get(at as usize);
+      DefItem {
+        schema,
+        tables,
+        def,
+        layout,
+        args: instance.map_or(&[], |instance| instance.args.as_slice()),
+      }
+    })
   }
 
   /// The path from [`module`](Self::module) to the value enum of `interface`, wherever it is; `None`
-  /// when it has none. [`path_to`](Self::path_to) answers the trait's.
+  /// when it has none, and for an interface with type parameters. [`path_to`](Self::path_to) answers the
+  /// trait's.
   pub fn value_path(&self, interface: DefId) -> Option<Path> {
     self.cx.value_path(interface)
   }
 
-  /// The item `layout`, of `def`.
-  fn laid_out(&self, def: DefId, layout: &'w Layout<'w>) -> DefItem<'w, 'a> {
-    DefItem {
-      schema: self.model(),
-      tables: self.tables,
-      def,
-      layout,
-    }
+  /// The path of the value enum that a position of the interface type `ty` holds, its `!` aside, as
+  /// [`GenCx::value_path_at`](crate::GenCx::value_path_at) answers it.
+  pub fn value_path_at(&self, ty: TyId) -> Option<Path> {
+    self.cx.value_path_at(ty)
   }
 
   /// Whether what this plugin adds to an item stands on `def`'s: this run writes the item, or its
@@ -317,9 +345,16 @@ pub struct DefItem<'w, 'a> {
   tables: &'w Tables,
   def: DefId,
   layout: &'w Layout<'w>,
+  args: &'w [TyId],
 }
 
 impl<'w, 'a> DefItem<'w, 'a> {
+  /// The arguments that a value enum is for, as the schema writes them; empty for every other item. A `!`
+  /// that Rust does not show is as the first such type writes it.
+  pub const fn args(&self) -> &'w [TyId] {
+    self.args
+  }
+
   /// The definition.
   pub fn def(&self) -> Def<'a> {
     self.schema.def(self.def)
@@ -485,8 +520,8 @@ fn ident(item: &ItemModel) -> &Ident {
 /// The item the file holds for each definition that has one, read once off the layout owner's items.
 pub(crate) struct Layouts<'w> {
   by_def: BTreeMap<DefId, Layout<'w>>,
-  /// The value enum of each interface that has one here.
-  values: BTreeMap<DefId, Layout<'w>>,
+  /// The value enum of each instance of an interface that has one here.
+  values: BTreeMap<(DefId, u32), Layout<'w>>,
 }
 
 /// One definition's item, and the member each of its fields or variants came from, in order.
@@ -512,13 +547,22 @@ impl<'w> Layouts<'w> {
     let (mut by_def, mut values) = (BTreeMap::new(), BTreeMap::new());
     for (index, items) in filed.iter().enumerate() {
       let def = DefId::new(index as u32);
-      let interface = model.def(def).kind() == DefKind::Interface;
-      let name = if interface {
-        tables.names().value(def)
-      } else {
-        tables.rust_name(def)
-      };
-      let Some(name) = name else {
+      if model.def(def).kind() == DefKind::Interface {
+        for item in items {
+          let ItemBody::Model(item) = item.body() else {
+            continue;
+          };
+          if let Some(at) = tables.names().instance(def, ident(item)) {
+            values.entry((def, at)).or_insert_with(|| Layout {
+              item,
+              members: vec![None; variants(item).len()],
+              held: value_variants(cx, (def, at), item),
+            });
+          }
+        }
+        continue;
+      }
+      let Some(name) = tables.rust_name(def) else {
         continue;
       };
       let Some(item) = items.iter().find_map(|item| match item.body() {
@@ -527,15 +571,6 @@ impl<'w> Layouts<'w> {
       }) else {
         continue;
       };
-      if interface {
-        let layout = Layout {
-          item,
-          members: vec![None; variants(item).len()],
-          held: value_variants(cx, def, item),
-        };
-        values.insert(def, layout);
-        continue;
-      }
       let member = |kind: SpanKind, name: &Ident| {
         #[cfg(test)]
         crate::steps::tick();
@@ -583,9 +618,9 @@ impl<'w> Layouts<'w> {
     self.by_def.get(&def).map(|layout| layout.item)
   }
 
-  /// The value enum that the file holds for the interface `def`.
+  /// The value enum that the file holds for the interface `def`, one with no type parameter.
   pub(crate) fn value(&self, def: DefId) -> Option<&'w ItemModel> {
-    self.values.get(&def).map(|layout| layout.item)
+    self.values.get(&(def, 0)).map(|layout| layout.item)
   }
 
   /// The variants of the enum that the file holds for the union or the interface `def`, each with what it
@@ -594,7 +629,8 @@ impl<'w> Layouts<'w> {
     &self,
     def: DefId,
   ) -> impl Iterator<Item = (&'w Ident, Option<VariantOf>)> {
-    let layout = self.by_def.get(&def).or_else(|| self.values.get(&def));
+    let layout = self.by_def.get(&def);
+    let layout = layout.or_else(|| self.values.get(&(def, 0)));
     layout.into_iter().flat_map(|layout| {
       let of = layout.held.iter();
       let of = of.map(|held| held.as_ref().map(|held| held.of));
@@ -640,11 +676,18 @@ fn variants(item: &ItemModel) -> &[VariantModel] {
   }
 }
 
-/// What each variant of `item`, the value enum of `interface`, holds.
-fn value_variants(cx: &GenCx<'_, '_>, interface: DefId, item: &ItemModel) -> Vec<Option<Held>> {
+/// What each variant of `item`, the value enum of the instance `at` of `interface`, holds.
+fn value_variants(
+  cx: &GenCx<'_, '_>,
+  (interface, at): (DefId, u32),
+  item: &ItemModel,
+) -> Vec<Option<Held>> {
   let tables = cx.tables();
-  let names = tables.names().value_variants(interface).iter();
-  let objects = tables.interfaces().implementors(interface).iter();
+  let names = tables.names().value_variants(interface, at).iter();
+  let instance = tables.interfaces().instances(interface).get(at as usize);
+  let objects = instance
+    .into_iter()
+    .flat_map(|instance| &instance.implementors);
   let by_name: BTreeMap<String, DefId> = names
     .zip(objects)
     .filter_map(|(name, &(object, _))| Some((name.as_ref()?.unraw().to_string(), object)))

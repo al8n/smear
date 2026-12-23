@@ -32,7 +32,7 @@ use crate::{
     Interfaces,
     apart::{Apart, Marks},
     getters::{self, Getters},
-    meet,
+    instances, meet,
     places::ThroughInterfaces,
   },
   kinds::{
@@ -394,6 +394,9 @@ pub(crate) struct Tables {
   union_types: BTreeMap<TypeExprId, RustType>,
   /// Stage 7: what each bound and entry passes to a generic interface, by its occurrence.
   trait_args: BTreeMap<TypeExprId, Vec<Rc<Lower>>>,
+  /// Stage 7: what each instance of an interface with type parameters passes for them, where it has a
+  /// value enum.
+  instance_args: BTreeMap<(DefId, u32), Vec<Rc<Lower>>>,
   /// Stage 7: each constant's type.
   constant_types: BTreeMap<DefId, RustType>,
   /// Stage 7: what each type alias stands for, or why Rust has no alias for it.
@@ -455,6 +458,15 @@ impl Tables {
   /// no type parameter, and after a report.
   pub(crate) fn trait_args(&self, at: TypeExprId) -> &[Rc<Lower>] {
     self.trait_args.get(&at).map_or(&[], Vec::as_slice)
+  }
+
+  /// What the instance `at` of `interface` passes for its type parameters: `None` when a type is missing,
+  /// which was reported.
+  pub(crate) fn instance_args(&self, interface: DefId, at: u32) -> Option<&[Rc<Lower>]> {
+    let instance = self.interfaces.instances(interface).get(at as usize)?;
+    let args = self.instance_args.get(&(interface, at));
+    let args = args.map_or(&[][..], Vec::as_slice);
+    (args.len() == instance.args.len()).then_some(args)
   }
 
   /// The path to the trait that the bound or the entry written at `at` names, `of`'s, with its arguments
@@ -520,7 +532,7 @@ impl Tables {
     name: &str,
   ) -> Option<Location> {
     if kind == SpanKind::Method {
-      return self.claims.method_at(def, name);
+      return self.claims.method_at(def, 0, name);
     }
     if kind == SpanKind::Variant
       && let Some(member) = self.union_member_named(def, name)
@@ -655,9 +667,14 @@ fn mark_defaults(field_types: &mut BTreeMap<MemberId, RustType>, defaultable: &D
       Lower::Box(inner) => inner.as_ref(),
       other => other,
     };
-    if let Lower::Leaf(Leaf::Generated { def, .. } | Leaf::Interface { def, .. }) = held
-      && defaultable.has(*def)
-    {
+    let has = match held {
+      Lower::Leaf(Leaf::Generated { def, .. }) => defaultable.has(*def),
+      Lower::Leaf(Leaf::Interface { def, instance, .. }) => {
+        instance.is_some_and(|at| defaultable.has_at(*def, at))
+      }
+      _ => false,
+    };
+    if has {
       rust_type.set_default(true);
     }
   }
@@ -731,22 +748,27 @@ fn place_of(
 /// Whether `item` is the item of the definition whose Rust name is `name`: a struct or an enum of
 /// that name, or an inherent `impl` of that type. Another item a hook returned for the definition
 /// may share a name with a member by chance.
-pub(crate) fn is_own(item: &syn::Item, name: &Ident) -> bool {
+fn is_own(item: &syn::Item, name: &Ident) -> bool {
   match item {
     syn::Item::Struct(item) => item.ident == *name,
     syn::Item::Enum(item) => item.ident == *name,
-    syn::Item::Impl(item) => {
-      item.trait_.is_none()
-        && matches!(
-          item.self_ty.as_ref(),
-          Type::Path(path)
-            if path.qself.is_none()
-              && path.path.leading_colon.is_none()
-              && path.path.segments.len() == 1
-              && path.path.segments.first().is_some_and(|segment| segment.ident == *name)
-        )
-    }
+    syn::Item::Impl(item) => self_name(item) == Some(name),
     _ => false,
+  }
+}
+
+/// The type that `item` is an inherent `impl` of, when it is named by its name alone.
+pub(crate) fn self_name(item: &syn::ItemImpl) -> Option<&Ident> {
+  match item.self_ty.as_ref() {
+    Type::Path(path)
+      if item.trait_.is_none()
+        && path.qself.is_none()
+        && path.path.leading_colon.is_none()
+        && path.path.segments.len() == 1 =>
+    {
+      path.path.segments.first().map(|segment| &segment.ident)
+    }
+    _ => None,
   }
 }
 
@@ -1025,9 +1047,8 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       &rust_attrs,
       self.options,
     );
-    // What each interface has beside its trait, and the names of that, which the definitions' come
-    // before.
-    let interfaces = Interfaces::build(
+    // Which interfaces have a trait here, and what lists them.
+    let mut interfaces = Interfaces::build(
       model,
       &outline,
       routes.seen_by(Reader::Run),
@@ -1052,7 +1073,6 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     for report in left_out.into_iter().chain(refused) {
       self.reports.report(cx, report);
     }
-    names.derive(cx, scopes, &outline, &interfaces, self.options);
     // Before anything walks a type: a type past the ceiling was reported, and no table is built.
     let sizes = Sizes::default();
     if !size::positions_fit(cx, &outline, &sizes) {
@@ -1071,6 +1091,12 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       &sizes,
       derives_keys,
     );
+    // What each interface has beside its trait, one value enum for each instantiation, and the names of
+    // that, which the definitions' come before.
+    let routed = routes.seen_by(Reader::Run);
+    let named = instances::named(model, &outline, &interfaces, &generics, routed, &sizes);
+    interfaces.instantiate(model, &generics, named);
+    names.derive(cx, scopes, &outline, &interfaces, self.options);
     let by_name = members_by_name(model, &names, &outline);
     let members = Members::build(model, &outline, &rust_attrs);
     let mut tables = Box::new(Tables {
@@ -1091,6 +1117,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       field_types: BTreeMap::new(),
       union_types: BTreeMap::new(),
       trait_args: BTreeMap::new(),
+      instance_args: BTreeMap::new(),
       constant_types: BTreeMap::new(),
       aliases: BTreeMap::new(),
       constants: BTreeMap::new(),
@@ -1173,6 +1200,23 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       }
     }
     tables.trait_args = trait_args;
+    let mut instance_args = BTreeMap::new();
+    for id in tables.interfaces.ids() {
+      for (at, instance) in tables.interfaces.enums(id) {
+        let args = match instance.implementors.first() {
+          Some(&(_, entry)) => Some(tables.trait_args(entry).to_vec()),
+          // An error was told where the type stands.
+          None if self.reports.failed() => None,
+          None => {
+            let module = Some(model.def(id).module());
+            let mut gen_cx = GenCx::new(cx, &tables, self.options, module, &self.reports);
+            types::args_of(&mut gen_cx, id, &instance.args, instance.at)
+          }
+        };
+        instance_args.extend(args.map(|args| ((id, at), args)));
+      }
+    }
+    tables.instance_args = instance_args;
     let mut gen_cx = GenCx::new(cx, &tables, self.options, None, &self.reports);
     let again = meet::joined(&mut gen_cx);
     tables.interfaces.join(&again);

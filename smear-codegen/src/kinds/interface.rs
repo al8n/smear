@@ -1,6 +1,6 @@
 //! Interfaces: the trait, its extension trait and its value enum, and the impls of an object.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -14,9 +14,10 @@ use crate::{
   DiagnosticKind, GenCx, Item, Items,
   docs::{attribute, of_definition, rustdoc},
   interfaces::{
-    Entry,
+    Entry, Instance,
     getters::{Getter, answer, read},
     listed,
+    meet::{Meet, meet},
   },
   kinds::{
     camel_allow_attr, check_implements, default_impl, deprecated_attr, is_deprecated,
@@ -24,12 +25,14 @@ use crate::{
   },
   names::{TYPENAME, is_camel_case},
   options::DeriveKind,
+  rust_type::Lower,
   tree,
   types::{
     Reader,
     generics::{camel_params, check_bounds, declare},
     impls::Impls,
   },
+  values::substitute_lower,
   walk::{Disposition, Kind},
 };
 
@@ -56,7 +59,7 @@ pub(crate) fn typename_trait(cx: &GenCx<'_, '_>) -> Item {
 }
 
 /// The base's interface: its trait; the extension trait, when the options ask for one; and the value
-/// enum, when it has one, with the impls that make it an implementor.
+/// enum of each of its instances that has one, with the impls that make it an implementor.
 pub(crate) fn default_interface(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
   check_implements(cx, def, false);
   check_bounds(cx, def);
@@ -119,7 +122,6 @@ pub(crate) fn default_interface(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
     },
   ));
 
-  let has_value = tables.interfaces().has_value(id);
   if let Some(ext) = tables.names().ext(id) {
     let docs = lines(vec![format!(
       "What every object that implements `{}` has and no trait object can carry.",
@@ -127,7 +129,7 @@ pub(crate) fn default_interface(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
     )]);
     let camel = camel(ext).or_else(|| camel_params(tables.names(), def));
     let (_, applied, _) = generics.split_for_impl();
-    let value: Option<TokenStream> = has_value.then(|| {
+    let value: Option<TokenStream> = tables.interfaces().ext_has_value(id).then(|| {
       let of = attribute("The enum that holds any object that implements the interface.");
       let into = attribute("This object, as a value of that enum.");
       quote! {
@@ -151,16 +153,17 @@ pub(crate) fn default_interface(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
       },
     ));
   }
-  if has_value && serde::switched(cx.options()).is_some() {
+  if serde::switched(cx.options()).is_some() {
     serde::check_implementors(cx, def);
   }
-  if has_value && let Some(value) = value_enum(cx, def) {
-    for item in value {
+  let derived = derives_default(&cx.options().derives_of(DeriveKind::ValueEnum));
+  for (at, instance) in tables.interfaces().enums(id) {
+    for item in value_enum(cx, def, at, instance).unwrap_or_else(Items::new) {
       items.push(item);
     }
-    if !derives_default(&cx.options().derives_of(DeriveKind::ValueEnum))
-      && let Some(path) = cx.value_path(id)
-      && let Some(item) = default_impl(cx, def, &path)
+    if !derived
+      && let Some(path) = cx.render().value(id, at)
+      && let Some(item) = default_impl(cx, def, at, &path)
     {
       items.push(item);
     }
@@ -215,7 +218,7 @@ fn marker(cx: &mut GenCx<'_, '_>, def: Def<'_>, listers: &[(DefId, TypeExprId)])
         impls.record_generated(lister);
       }
       Disposition::Emit(Kind::Interface) | Disposition::Extern(Kind::Interface) => {
-        if let Some(value) = cx.value_path(lister) {
+        for value in cx.value_paths(lister) {
           impls.record_concrete(&parse_quote!(#value));
         }
       }
@@ -246,7 +249,7 @@ fn marker(cx: &mut GenCx<'_, '_>, def: Def<'_>, listers: &[(DefId, TypeExprId)])
 }
 
 /// The impls that the item of `def`, which this run writes, has of the markers it lists that another tree
-/// or another crate holds, whose own hook does not run here. An interface's item is its value enum.
+/// or another crate holds, whose own hook does not run here. An interface's items are its value enums.
 pub(crate) fn marks_elsewhere(cx: &GenCx<'_, '_>, def: Def<'_>) -> Items {
   let (tables, id) = (cx.tables(), def.id());
   let mut items = Items::new();
@@ -257,8 +260,10 @@ pub(crate) fn marks_elsewhere(cx: &GenCx<'_, '_>, def: Def<'_>) -> Items {
     let mut impls = Impls::new();
     if def.kind() != DefKind::Interface {
       impls.record_generated(id);
-    } else if let Some(value) = cx.value_path(id) {
-      impls.record_concrete(&parse_quote!(#value));
+    } else {
+      for value in cx.value_paths(id) {
+        impls.record_concrete(&parse_quote!(#value));
+      }
     }
     if let Some(trait_) = cx.path_to(entry.interface) {
       for item in impls.emit(&cx.render(), tables, &trait_, &TokenStream::new()) {
@@ -269,28 +274,24 @@ pub(crate) fn marks_elsewhere(cx: &GenCx<'_, '_>, def: Def<'_>) -> Items {
   items
 }
 
-/// The value enum of the interface `def`, and its impls of `Typename`, of the interface's trait, and
-/// of each one it lists. `None` when a name is missing, which was reported.
-fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<Items> {
-  let (tables, id, at) = (cx.tables(), def.id(), def.location());
-  let ident = tables.names().value(id)?;
-  let path = cx.value_path(id)?;
-  let objects: Vec<DefId> = tables
-    .interfaces()
-    .implementors(id)
-    .iter()
-    .map(|&(object, _)| object)
-    .collect();
+/// The value enum of `instance`, the one at `at` of the interface `def`, and its impls of `Typename`, of
+/// the interface's trait, and of each one it lists. `None` when a name is missing, which was reported.
+fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>, at: u32, instance: &Instance) -> Option<Items> {
+  let (tables, id, origin) = (cx.tables(), def.id(), def.location());
+  let ident = tables.names().value(id, at)?;
+  let path = cx.render().value(id, at)?;
+  let objects = instance.implementors.iter().map(|&(object, _)| object);
+  let objects: Vec<DefId> = objects.collect();
   let variants: Vec<&Ident> = tables
     .names()
-    .value_variants(id)
+    .value_variants(id, at)
     .iter()
     .map(Option::as_ref)
     .collect::<Option<_>>()?;
 
   let note = format!(
     "A value of any object type that implements `{}`.",
-    def.name()
+    instance.written
   );
   let mut model = EnumModel::new(ident.clone())
     .with_vis(parse_quote!(pub))
@@ -302,7 +303,6 @@ fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<Items> {
   if let Some(camel) = camel(ident) {
     model.push_item_attr(camel);
   }
-  // An interface with a value enum has no type parameter: its path alone is written.
   let tagged = serde::switched(cx.options()).is_some();
   if tagged {
     for attr in serde::item_attrs(cx, def) {
@@ -310,7 +310,7 @@ fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<Items> {
     }
     model.push_item_attr(serde::tag());
   }
-  let plans = tables.claims().value_variants(id);
+  let plans = tables.claims().value_variants(id, at);
   for ((&object, &variant), plan) in objects.iter().zip(&variants).zip(plans) {
     let payload = cx.path_to(object)?;
     let mut variant = VariantModel::new(variant.clone()).with_payload(parse_quote!(#payload));
@@ -320,7 +320,7 @@ fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<Items> {
     add_families(&mut variant, Some(plan));
     model.push_variant(variant);
   }
-  let mut items = Items::new().with(Item::model(at, ItemModel::Enum(model)));
+  let mut items = Items::new().with(Item::model(origin, ItemModel::Enum(model)));
 
   // One arm for each variant, each a call by path of what the variant holds.
   let arms_of = |methods: &[TokenStream]| -> Expr {
@@ -338,21 +338,32 @@ fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<Items> {
   let typename = cx.typename_path()?;
   let body = arms(quote!(#typename::typename));
   items.push(Item::syn(
-    at,
+    origin,
     parse_quote! {
       impl #typename for #path {
         fn typename(&self) -> &'static ::core::primitive::str { #body }
       }
     },
   ));
-  let listed = tables.interfaces().listed(id);
-  let listed = listed.map(|entry| (entry.interface, Some(entry.at)));
-  for (interface, at_entry) in [(id, None)].into_iter().chain(listed) {
-    let args = at_entry.map_or(&[][..], |at| tables.trait_args(at));
-    let trait_ = match at_entry {
-      Some(at) => tables.trait_at(&cx.render(), interface, at)?,
-      None => cx.path_to(interface)?,
-    };
+  // Each trait with what it is passed here.
+  let own = tables.instance_args(id, at)?;
+  let mut traits: Vec<(DefId, Vec<Rc<Lower>>)> = vec![(id, own.to_vec())];
+  for entry in tables.interfaces().listed(id) {
+    let args = tables.trait_args(entry.at).iter();
+    let args: Vec<_> = args.map(|arg| substitute_lower(arg, id, own)).collect();
+    // Two that the interface lists can be one trait at these arguments, and one impl serves both.
+    let again = traits.iter().any(|(of, earlier)| {
+      #[cfg(test)]
+      crate::steps::tick();
+      *of == entry.interface && meet(&cx.render(), def, earlier, &args) == Some(Meet::Same)
+    });
+    if !again {
+      traits.push((entry.interface, args));
+    }
+  }
+  for (interface, args) in &traits {
+    let (interface, args) = (*interface, args.as_slice());
+    let trait_ = cx.render().trait_(interface, args)?;
     let mut allow = None;
     let mut methods: Vec<TokenStream> = Vec::new();
     for Getter { field, method } in tables.getters(interface).iter() {
@@ -375,7 +386,7 @@ fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<Items> {
       methods.push(quote!(fn #method(&self) -> #ty { #body }));
     }
     items.push(Item::syn(
-      at,
+      origin,
       parse_quote!(#allow impl #trait_ for #path { #(#methods)* }),
     ));
   }
@@ -453,17 +464,20 @@ fn implemented(cx: &mut GenCx<'_, '_>, def: Def<'_>, kept: &Kept) -> Option<Item
       continue;
     };
     let ext = cx.render().with_args(ext, args)?;
-    let value: Option<TokenStream> = match cx.value_path(interface) {
-      Some(value) => {
-        let index = tables.interfaces().implementor(interface, id)?;
-        let variants = tables.names().value_variants(interface);
-        let variant = variants.get(index)?.as_ref()?;
-        Some(quote! {
-          type Value = #value;
-          fn into_value(self) -> #value { #value::#variant(self) }
-        })
-      }
-      None => None,
+    let interfaces = tables.interfaces();
+    let value: Option<TokenStream> = if interfaces.ext_has_value(interface) {
+      let model = cx.model();
+      let instance = interfaces.instance_of(model, model.type_expr(entry).ty())?;
+      let value = cx.render().value(interface, instance)?;
+      let index = interfaces.implementor(interface, instance, id)?;
+      let variants = tables.names().value_variants(interface, instance);
+      let variant = variants.get(index)?.as_ref()?;
+      Some(quote! {
+        type Value = #value;
+        fn into_value(self) -> #value { #value::#variant(self) }
+      })
+    } else {
+      None
     };
     items.push(Item::syn(
       at,
