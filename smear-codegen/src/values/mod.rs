@@ -15,7 +15,7 @@ use proc_macro2::Span;
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
   Collection, Def, DefId, Diagnostic, LiteralKind, MemberId, Model, ObjectEntry, TyId, TyKind,
-  ValueId, ValueKind, VariantValue,
+  TypeExprId, ValueId, ValueKind,
 };
 use smear_lexer::decode_string_value_to_string;
 use syn::{
@@ -45,7 +45,7 @@ pub(crate) mod number;
 mod type_default;
 
 use type_default::Leaned;
-pub(crate) use type_default::{fixed_default, is_fixed, own_default, type_default};
+pub(crate) use type_default::{fixed_default, is_fixed, own_default, type_default, writes_default};
 
 /// How many defaults that may leave something out in their turn one expression writes for what its
 /// literals leave out: each may name the next twice, and the expression would double at each.
@@ -1158,7 +1158,31 @@ fn dispatch_generated(
     ValueKind::Object(_) | ValueKind::Variant(_) if cx.place(def_id).is_elsewhere() => {
       Err(value_elsewhere(cx, def_id, value.location()))
     }
-    ValueKind::Variant(chosen) => dispatch_member(cx, value_id, def_id, args, chosen, work),
+    ValueKind::Variant(chosen) => {
+      let member = chosen
+        .index()
+        .and_then(|index| model.def(def_id).union_members().get(index as usize))
+        .copied()
+        .ok_or_else(|| unlowered_value(model, value_id))?;
+      let held = Held {
+        ty: chosen.member(),
+        value: chosen.value(),
+      };
+      dispatch_member(cx, value_id, def_id, args, member, held, work)
+    }
+    // A generic union's own default is kept as it is written: `= A`, whatever `A` is here.
+    ValueKind::Literal(literal)
+      if let Some(member) = type_default::named_member(model, model.def(def_id), literal) =>
+    {
+      if cx.place(def_id).is_elsewhere() {
+        return Err(value_elsewhere(cx, def_id, value.location()));
+      }
+      let held = Held {
+        ty: model.type_expr(member).ty(),
+        value: None,
+      };
+      dispatch_member(cx, value_id, def_id, args, member, held, work)
+    }
     ValueKind::Object(entries) => {
       // The literal writes its type's arguments, which may be larger than any position's: each
       // level of a chain can double them. Asked before either arm writes one.
@@ -1177,15 +1201,23 @@ fn dispatch_generated(
   }
 }
 
-/// Dispatches a value of the union `union` to the variant of the member that smear chose, with the
-/// union's arguments in place of its parameters: with what is written of it, or, for a name alone, at
-/// the member's own default.
+/// What a variant is written with.
+struct Held {
+  /// The type of the member or of the object.
+  ty: TyId,
+  /// What is written of it; `None` for a name alone, which stands for the type's own default.
+  value: Option<ValueId>,
+}
+
+/// Dispatches a value of the union `union` to the variant of `member`, with the union's arguments in
+/// place of its parameters.
 fn dispatch_member(
   cx: &GenCx<'_, '_>,
   value_id: ValueId,
   union: DefId,
   args: &[Rc<Lower>],
-  chosen: VariantValue,
+  member: TypeExprId,
+  held: Held,
   work: &mut Vec<Task>,
 ) -> Result<(), Refused> {
   let model = cx.model();
@@ -1195,13 +1227,8 @@ fn dispatch_member(
   {
     return Err(Refused::report(size::refusal(excess, value.location())));
   }
-  let member = chosen
-    .index()
-    .and_then(|index| model.def(union).union_members().get(index as usize))
-    .copied()
-    .ok_or_else(|| unlowered_value(model, value_id))?;
-  let held = cx.union_type(member).ok_or(Refused::Missing)?;
-  let recipe = substitute_lower(held.lower(), union, args);
+  let recorded = cx.union_type(member).ok_or(Refused::Missing)?;
+  let recipe = substitute_lower(recorded.lower(), union, args);
   let render = cx.render();
   work.push(Task::BuildOneOf {
     enum_path: cx.path_to(union).ok_or(Refused::Missing)?,
@@ -1213,9 +1240,9 @@ fn dispatch_member(
     variant: cx.union_variant(member).cloned().ok_or(Refused::Missing)?,
     deprecated: false,
   });
-  work.push(match chosen.value() {
+  work.push(match held.value {
     Some(value_id) => Task::Lower { value_id, recipe },
-    None => type_default::named(chosen.member(), recipe, value.location()),
+    None => type_default::named(held.ty, recipe, value.location()),
   });
   Ok(())
 }
@@ -1234,13 +1261,31 @@ fn dispatch_implementor(
   if cx.place(interface).is_elsewhere() {
     return Err(value_elsewhere(cx, interface, value.location()));
   }
-  let ValueKind::Variant(chosen) = value.kind() else {
-    return Err(unlowered_value(model, value_id));
+  let (object, held) = match value.kind() {
+    ValueKind::Variant(chosen) => {
+      let TyKind::Named(named) = model.ty(chosen.member()).kind() else {
+        return Err(unlowered_value(model, value_id));
+      };
+      let held = Held {
+        ty: chosen.member(),
+        value: chosen.value(),
+      };
+      (named.def(), held)
+    }
+    // The default of an interface with type parameters is kept as it is written.
+    ValueKind::Literal(literal) => {
+      let object = type_default::named_object(cx, model.def(interface), at, literal);
+      let held = Held {
+        ty: value.ty(),
+        value: None,
+      };
+      (
+        object.ok_or_else(|| unlowered_value(model, value_id))?,
+        held,
+      )
+    }
+    _ => return Err(unlowered_value(model, value_id)),
   };
-  let TyKind::Named(named) = model.ty(chosen.member()).kind() else {
-    return Err(unlowered_value(model, value_id));
-  };
-  let object = named.def();
   // An object that lists the interface at other arguments is no value of this enum.
   let index = tables
     .interfaces()
@@ -1260,9 +1305,9 @@ fn dispatch_implementor(
     def: object,
     args: Vec::new(),
   }));
-  work.push(match chosen.value() {
+  work.push(match held.value {
     Some(value_id) => Task::Lower { value_id, recipe },
-    None => type_default::named(chosen.member(), recipe, value.location()),
+    None => type_default::named(held.ty, recipe, value.location()),
   });
   Ok(())
 }

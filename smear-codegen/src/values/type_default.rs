@@ -4,7 +4,8 @@
 use std::rc::Rc;
 
 use smear_compiler::graphqlx::{
-  Collection, Def, DefId, DefKind, Diagnostic, Model, Origin, Primitive, TyId, TyKind, ValueId,
+  Collection, Def, DefId, DefKind, Diagnostic, Literal, LiteralKind, Model, Origin, Primitive,
+  TyId, TyKind, TypeExprId, ValueId, ValueKind,
 };
 use syn::parse_quote;
 use tokora::diagnostic::Location;
@@ -120,6 +121,73 @@ pub(super) fn leaned(
 /// that names a type alone, `= Circle`, stands for.
 pub(super) fn named(ty: TyId, recipe: Rc<Lower>, asked: Location) -> Task {
   Task::Default(Leaned { ty, recipe, asked })
+}
+
+/// The member of the union `def` that `literal`, its own default kept as it is written, names alone: by
+/// a type parameter, or by the one name that the member is written with. What names nothing but an enum's
+/// value is none.
+pub(super) fn named_member(
+  model: &Model,
+  def: Def<'_>,
+  literal: Literal<'_>,
+) -> Option<TypeExprId> {
+  if literal.kind() != LiteralKind::Enum {
+    return None;
+  }
+  let mut members = def.union_members().iter().copied();
+  members.find(|&member| {
+    #[cfg(test)]
+    crate::steps::tick();
+    let written = model.type_expr(member);
+    let path = written.path();
+    let name = path.as_ref().and_then(|path| match path.segments() {
+      &[name] => Some(model.name(name)),
+      _ => None,
+    });
+    written.written_args().is_empty() && name == Some(literal.text().trim())
+  })
+}
+
+/// The object of the instance `at` of the interface `def` that `literal`, the default of an interface with
+/// type parameters kept as it is written, names alone: one of the interface's own module.
+pub(super) fn named_object(
+  cx: &GenCx<'_, '_>,
+  def: Def<'_>,
+  at: u32,
+  literal: Literal<'_>,
+) -> Option<DefId> {
+  if literal.kind() != LiteralKind::Enum {
+    return None;
+  }
+  let model = cx.model();
+  let instances = cx.tables().interfaces().instances(def.id());
+  let mut objects = instances.get(at as usize)?.implementors.iter();
+  let found = objects.find(|&&(object, _)| {
+    #[cfg(test)]
+    crate::steps::tick();
+    let object = model.def(object);
+    object.name() == literal.text().trim() && object.module() == def.module()
+  });
+  found.map(|&(object, _)| object)
+}
+
+/// Whether the default that the interface `def` writes is a value of its instance `at`: it names an object
+/// that lists it so.
+pub(crate) fn writes_default(cx: &GenCx<'_, '_>, def: Def<'_>, at: u32) -> bool {
+  let model = cx.model();
+  let chosen = match def.default().map(|value| model.value(value).kind()) {
+    Some(ValueKind::Variant(chosen)) => chosen,
+    Some(ValueKind::Literal(literal)) if def.type_params().next().is_some() => {
+      return named_object(cx, def, at, literal).is_some();
+    }
+    // Lowering it reports what it is.
+    found => return found.is_some() && def.type_params().next().is_none(),
+  };
+  let TyKind::Named(named) = model.ty(chosen.member()).kind() else {
+    return false;
+  };
+  let interfaces = cx.tables().interfaces();
+  interfaces.implementor(def.id(), at, named.def()).is_some()
 }
 
 /// The definition that `ty` names.

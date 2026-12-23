@@ -20,7 +20,7 @@ use crate::{
   names::Names,
   rust_type::{Leaf, Lower},
   types::position_repr,
-  values::{Call, Lowered, Refused, fixed_default, is_fixed},
+  values::{Call, Lowered, Refused, fixed_default, is_fixed, writes_default},
   walk::{Disposition, Kind},
 };
 
@@ -368,22 +368,6 @@ impl Defaultable {
   pub(crate) fn has_at(&self, def: DefId, at: u32) -> bool {
     self.values.contains(&(def, at)) || (at == 0 && self.has(def))
   }
-}
-
-/// Whether the default that the interface `def` writes is a value of its instance `at`: it names an object
-/// that lists it so.
-fn writes_default(cx: &GenCx<'_, '_>, def: Def<'_>, at: u32) -> bool {
-  let model = cx.model();
-  let Some(ValueKind::Variant(chosen)) = def.default().map(|value| model.value(value).kind())
-  else {
-    // Lowering it reports what it is.
-    return def.default().is_some() && def.type_params().next().is_none();
-  };
-  let TyKind::Named(named) = model.ty(chosen.member()).kind() else {
-    return false;
-  };
-  let interfaces = cx.tables().interfaces();
-  interfaces.implementor(def.id(), at, named.def()).is_some()
 }
 
 /// What the parameter `member` of a `new` asks for its struct's `Default`. A position that holds
