@@ -20,6 +20,7 @@ use crate::{
 const WRITE: &str = "mutation { write(v: 1) }";
 const WRITTEN: &str = r#"{"data":{"write":1}}"#;
 const TRACE: &str = "X-Trace-Id: 7";
+const NO_STORE: &str = "Cache-Control: no-store";
 
 type Told = Result<(), ResponseHeaderError>;
 const TAKEN: Told = Ok(());
@@ -381,9 +382,9 @@ struct Caching {
 
 #[test]
 fn a_rule_for_caches() {
-  const NO_STORE: &str = "Cache-Control: no-store";
   const RULE: &str = "Cache-Control: max-age=60";
   const COOKIE: &str = "Set-Cookie: a=b";
+  const EXPIRES: &str = "Expires: Thu, 01 Jan 2099 00:00:00 GMT";
   let get = request(SLOW, &[]);
   let post = post(&asks_for("{ slow }"));
   let rows = [
@@ -403,13 +404,20 @@ fn a_rule_for_caches() {
       adds: &[RULE],
       fails: true,
       by_get: &[NO_STORE],
-      by_post: &[],
+      by_post: &[NO_STORE],
     },
     Caching {
       adds: &[RULE, COOKIE],
       fails: false,
       by_get: &[COOKIE, NO_STORE],
-      by_post: &[COOKIE],
+      by_post: &[COOKIE, NO_STORE],
+    },
+    // An `Expires` alone would let a cache keep the cookie for the next client, to a POST too.
+    Caching {
+      adds: &[COOKIE, EXPIRES, RULE],
+      fails: false,
+      by_get: &[COOKIE, EXPIRES, NO_STORE],
+      by_post: &[COOKIE, EXPIRES, NO_STORE],
     },
     Caching {
       adds: &[COOKIE],
@@ -448,6 +456,30 @@ fn a_rule_for_caches() {
       assert_eq!(body.contains("errors"), fails, "{body}");
       assert_eq!(output, json_with("200 OK", stated, media, body));
     }
+  }
+}
+
+#[test]
+fn a_500_keeps_no_rule_for_caches() {
+  let get = request("GET /graphql?query=%7Bhello%7D", &[]);
+  for (input, adds, stated) in [
+    (&get, None, &[NO_BODY, VARY][..]),
+    (&get, Some("max-age=60"), &[NO_STORE, NO_BODY, VARY]),
+    (
+      &post_hello(),
+      Some("max-age=60"),
+      &[NO_STORE, NO_BODY, VARY],
+    ),
+  ] {
+    let options = Options::new().with_response_bytes_max(NonZeroU32::MIN);
+    let mut harness = Harness::new(options);
+    if let Some(rule) = adds {
+      harness.adds("begin", "Cache-Control", rule);
+    }
+    harness.feed(input.as_bytes());
+    harness.authenticate(who(Class::Operator));
+    let expected = reply("500 Internal Server Error", stated, "");
+    assert_eq!(harness.take_output(), expected);
   }
 }
 

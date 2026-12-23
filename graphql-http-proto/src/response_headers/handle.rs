@@ -57,9 +57,9 @@ impl ResponseHeaders {
   /// This is for `Set-Cookie`, and for a header whose value is a list. No other may stand in a
   /// response twice (RFC 9110 §5.3): [`insert`](Self::insert) it.
   ///
-  /// **A `Cache-Control` is not always stated.** It is left out of an answer that has an error in
-  /// it or sets a cookie, which no cache may keep for the next client. A `GET` then states
-  /// `no-store`, as it does where the application says nothing.
+  /// **A `Cache-Control` is not always stated.** An answer that has an error in it or sets a cookie
+  /// states `no-store` in its place, since no cache may keep that answer for the next client. A
+  /// `GET` states it too where the application says nothing.
   ///
   /// # Errors
   ///
@@ -71,9 +71,9 @@ impl ResponseHeaders {
   /// Adds the header `name: value` in the place of each one of that name that the application has
   /// added.
   ///
-  /// **A `Cache-Control` is not always stated.** It is left out of an answer that has an error in
-  /// it or sets a cookie, which no cache may keep for the next client. A `GET` then states
-  /// `no-store`, as it does where the application says nothing.
+  /// **A `Cache-Control` is not always stated.** An answer that has an error in it or sets a cookie
+  /// states `no-store` in its place, since no cache may keep that answer for the next client. A
+  /// `GET` states it too where the application says nothing.
   ///
   /// # Errors
   ///

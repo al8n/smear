@@ -133,8 +133,9 @@ fn login(cx: &RequestContext<Shop>, name: String, password: String) -> Answer<Sh
 - Every refusal is a `ResponseHeaderError` at the call: a name that the server states itself, a value
   that would split the response, more than the machine's `max_response_headers`, or a response that
   takes no more.
-- A `Cache-Control` of yours takes the place of the `no-store` that a `GET` is answered with, but not
-  in an answer that has an error in it or sets a cookie.
+- A `Cache-Control` of yours takes the place of the `no-store` that a `GET` is answered with. In the
+  place of yours, an answer that has an error in it or sets a cookie states `no-store`, whatever the
+  method.
 - A page of another origin reads a header only if `CorsPolicy::with_expose_graphql` lists it.
 
 ## Uploads
