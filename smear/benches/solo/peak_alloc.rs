@@ -31,8 +31,8 @@
 //!
 //! # Usage
 //!
-//!     cargo bench -p smear --features validator --bench peak_alloc
-//!     cargo bench -p smear --features validator --bench peak_alloc -- --json out.json
+//!     cargo bench -p smear --features validator,analysis --bench peak_alloc
+//!     cargo bench -p smear --features validator,analysis --bench peak_alloc -- --json out.json
 //!
 //! `benches/solo/perf/mod.rs` carries the workloads, the two sizes each declares, and why the
 //! ratio between them is the reading that matters.

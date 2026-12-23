@@ -56,8 +56,8 @@
 //!
 //! # Usage
 //!
-//!     cargo bench -p smear --features proto,bytes_1 --bench wall_clock
-//!     cargo bench -p smear --features proto,bytes_1 --bench wall_clock -- --rounds 7 --json o.json
+//!     cargo bench -p smear --features analysis,proto,bytes_1 --bench wall_clock
+//!     cargo bench -p smear --features analysis,proto,bytes_1 --bench wall_clock -- --json o.json
 //!     <binary> --list
 //!     <binary> --only parse_executable --size hi --iterations 10
 

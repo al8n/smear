@@ -406,12 +406,12 @@ icount_j1_rows+=,execute_reverse_bytes,execute_null_error_bytes,execute_lends_by
 # ── THE INSTRUMENT, AS CARGO KNOWS IT ───────────────────────────────────────────────────────
 #
 # Two bench targets of one package, built with every feature their `required-features` name:
-# `graphqlx` and `validator` for both, and `proto` and `bytes_1` for `wall_clock` alone, whose
-# execute family runs the executor over a `&str` and over a `bytes::Bytes` source and is not read
-# by `peak_alloc`. The merge-base must declare both, at the same paths; every file they read is
+# `graphqlx`, `validator` and `analysis` for both, and `proto` and `bytes_1` for `wall_clock`
+# alone, whose execute family runs the executor over a `&str` and over a `bytes::Bytes` source and
+# is not read by `peak_alloc`. The merge-base must declare both, at the same paths; every file they read is
 # derived from their sources (see the header), so nothing in this script names one.
 perf_package=smear
-perf_features=graphqlx,validator,proto,bytes_1
+perf_features=graphqlx,validator,analysis,proto,bytes_1
 perf_targets=(peak_alloc wall_clock)
 
 # ── THE BUILD PROFILE, PINNED FOR BOTH SIDES ────────────────────────────────────────────────
