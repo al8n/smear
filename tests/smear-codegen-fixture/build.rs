@@ -186,7 +186,7 @@ impl Plugin for FromRows<'_> {
 
   fn items(&self, cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
     if def.name() == "Subject" {
-      return self.same(cx, def).unwrap_or_else(Items::new);
+      return self.same(cx, def).unwrap_or_default();
     }
     let (Some(item), Some(to), Some(row)) = (
       cx.item(def.id()).filter(|_| def.name() == "Post"),
