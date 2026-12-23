@@ -1,9 +1,9 @@
 use std::panic::{self, AssertUnwindSafe};
 
 use smear_codegen::{
-  Base, BaseForm, CodegenOptions, Derives, Downstream, ExternPackage, GenCx, Generator, HeldType,
-  Item, ItemBody, Items, MemberState, PerDefinition, Plan, Plugin, PluginCx, Position, Run,
-  RustType, Scalar, SerdeOptions, TypeInfo, Written,
+  ArgumentOptions, Base, BaseForm, CodegenOptions, Derives, Downstream, ExternPackage, GenCx,
+  Generator, HeldType, Item, ItemBody, Items, MemberState, PerDefinition, Plan, Plugin, PluginCx,
+  Position, Run, RustType, Scalar, SerdeOptions, TypeInfo, Written,
   build::{self, Directory, Runs, Schema},
   graphqlx::{Def, DefId, Layout, Limits, MemberId, Namespace, Options, Tier, schema},
   quote::{format_ident, quote},
@@ -725,6 +725,25 @@ fn main() {
       &Limits::new(),
       &Options::new(),
       "aliases.rs",
+    )
+    .map(drop)
+  });
+
+  // The `arguments` tree: a struct for the arguments of each field.
+  let arguments_dir = Directory::read("app", "schemas/arguments", Layout::Flat, Tier::Std)
+    .expect("schemas/arguments is readable");
+  arguments_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let arguments_gen = Base::new(CodegenOptions::new().with_arguments(Some(ArgumentOptions::new())));
+  let arguments_pkg = arguments_dir.package();
+  let arguments_schema = Schema::new(&arguments_gen, &arguments_pkg, &[]);
+  tree(&mut failed, "arguments", || {
+    build::write(
+      &arguments_schema,
+      &Limits::new(),
+      &Options::new(),
+      "arguments.rs",
     )
     .map(drop)
   });

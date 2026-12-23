@@ -48,6 +48,9 @@ All notable changes to Smear are documented in this file.
   defaults read for missing fields, bounds on each generic item's parameters, unions and
   interfaces of objects tagged by `__typename`, and a union with an input object written as the
   OneOf input object it stands for, `{"byName": {…}}`.
+- `smear-codegen`: `CodegenOptions::with_arguments` writes a struct for the arguments of each field of an
+  object and an interface, `UserOrdersArgs` for `User.orders`, built as an input object is.
+  `ArgumentOptions` names it, and `[output.arguments]` in the manifest turns it on.
 - `smear-codegen`: `Layer` says how the schema reads a member's type, layer by layer, whatever Rust
   type holds it: `GenCx::layers` and `PluginCx::layers`.
 - `smear-codegen-cli`: `smear-codegen explain` reads cargo's JSON messages and says which lines of

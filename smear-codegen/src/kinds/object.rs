@@ -1,7 +1,7 @@
 //! Objects and non-`@oneOf` input objects (design §7.1, §7.2, §7.10).
 
 use proc_macro2::Span;
-use smear_compiler::graphqlx::{Def, DefKind, Member};
+use smear_compiler::graphqlx::{Def, Member, MemberId};
 use syn::{Ident, Path, Type, Visibility, ext::IdentExt, parse_quote};
 use vitrina_codegen::{
   ClearSpec, CommonOptions, Conversion, CtorRole, DefaultConstSpec, DefaultFnSpec, DefaultMode,
@@ -27,6 +27,7 @@ use crate::{
   },
   names::methods,
   options::DeriveKind,
+  outline::Whose,
   types::views::record,
   values,
 };
@@ -58,29 +59,63 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
     return Items::new();
   };
 
-  let mut model = StructModel::new(ident.clone(), StructShape::Named)
-    .with_vis(parse_quote!(pub))
-    .with_crate_path(cx.options().vitrina())
-    .with_derives(cx.options().derives_of(DeriveKind::Struct))
-    .with_view_impl(ViewImpl::ByRef);
-
+  let docs = of_definition(cx, def, None);
+  let camel_allow = cx.tables().names().camel_allow(def.id());
+  let mut model = named_struct(cx, ident, docs, camel_allow);
   let generics = crate::types::generics::build_generics(cx, def);
   if !generics.params.is_empty() {
     model.set_generics(generics);
   }
 
-  model.set_docs(of_definition(cx, def, None));
-  if cx.tables().names().camel_allow(def.id()) {
+  let members = cx.tables().outline().members(def.id());
+  let whose = Whose::Def(def.id());
+  let (model, kept) = with_members(cx, whose, model, members, |cx, member| {
+    g.field(cx, def, member)
+  });
+
+  let mut items = Items::new().with(Item::model(def.location(), ItemModel::Struct(model)));
+  let implemented = implementations(cx, def, &kept).into_iter();
+  for item in implemented.chain(marks_elsewhere(cx, def)) {
+    items.push(item);
+  }
+  items
+}
+
+/// The struct `ident` with no field yet, as each struct of the base begins.
+pub(crate) fn named_struct(
+  cx: &GenCx<'_, '_>,
+  ident: Ident,
+  docs: Vec<String>,
+  camel_allow: bool,
+) -> StructModel {
+  let mut model = StructModel::new(ident, StructShape::Named)
+    .with_vis(parse_quote!(pub))
+    .with_crate_path(cx.options().vitrina())
+    .with_derives(cx.options().derives_of(DeriveKind::Struct))
+    .with_view_impl(ViewImpl::ByRef);
+  model.set_docs(docs);
+  if camel_allow {
     model.push_item_attr(camel_allow_attr());
   }
+  model
+}
 
+/// `model`, `whose` struct, with the field that `field` answers for each of `members`, and what follows from
+/// them: the attributes, `Default` and `new`. Beside it the fields that were kept.
+pub(crate) fn with_members(
+  cx: &mut GenCx<'_, '_>,
+  whose: Whose,
+  mut model: StructModel,
+  members: &[MemberId],
+  mut field: impl FnMut(&mut GenCx<'_, '_>, Member<'_>) -> Option<FieldModel>,
+) -> (StructModel, Kept) {
   let mut member_ids = Vec::new();
   let mut kept = Kept::new();
   let mut need_snake_allow = false;
   let mut need_mutable_key_allow = false;
-  for &member_id in cx.tables().outline().members(def.id()) {
+  for &member_id in members {
     let member = cx.model().member(member_id);
-    if let Some(field) = g.field(cx, def, member) {
+    if let Some(field) = field(cx, member) {
       if let FieldIdent::Named(name) = field.ident()
         && needs_snake_allow(&name.unraw().to_string())
       {
@@ -111,17 +146,20 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
   if need_mutable_key_allow {
     model.push_item_attr(mutable_key_allow_attr());
   }
-  for attr in serde::item_attrs(cx, def) {
-    model.push_item_attr(attr);
-  }
-
-  if let Some(mut phantom) = crate::types::generics::build_phantom_field(cx, def) {
-    if serde::switched(cx.options()).is_some() {
-      phantom.push_attr(serde::skip());
+  // The struct of a field's arguments has no type parameter, and serde beside it was refused.
+  if let Whose::Def(def) = whose {
+    let def = cx.model().def(def);
+    for attr in serde::item_attrs(cx, def) {
+      model.push_item_attr(attr);
     }
-    model.push_field(phantom);
+    if let Some(mut phantom) = crate::types::generics::build_phantom_field(cx, def) {
+      if serde::switched(cx.options()).is_some() {
+        phantom.push_attr(serde::skip());
+      }
+      model.push_field(phantom);
+    }
+    serde::fields(cx, def, &mut model, &member_ids);
   }
-  serde::fields(cx, def, &mut model, &member_ids);
 
   let has_init_value = model.fields().iter().any(|field| {
     field
@@ -129,7 +167,7 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
       .iter()
       .any(|role| matches!(role.init(), Some(Init::Value(_))))
   });
-  let own_default = has_own_default(cx, def);
+  let own_default = has_own_default(cx, whose);
   let ctors = cx.tables().ctors();
   // A field whose default was refused, which was reported, is a parameter of `new` too.
   let delegated = own_default
@@ -144,6 +182,7 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
     };
     model.set_default(DefaultModel::new().with_mode(mode));
   }
+  let ident = model.ident().clone();
   let (ctor_model, item_too_many_args) = ctor::build_new(
     cx.model(),
     cx.tables(),
@@ -156,19 +195,13 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
     model.push_item_attr(parse_quote!(#[allow(clippy::too_many_arguments)]));
   }
   model.push_ctor(ctor_model);
-
-  let mut items = Items::new().with(Item::model(def.location(), ItemModel::Struct(model)));
-  let implemented = implementations(cx, def, &kept).into_iter();
-  for item in implemented.chain(marks_elsewhere(cx, def)) {
-    items.push(item);
-  }
-  items
+  (model, kept)
 }
 
-/// Whether the struct of `def` gets an `impl Default` of the schema's. A derive of `Default` is one
-/// already, and two are E0119.
-fn has_own_default(cx: &GenCx<'_, '_>, def: Def<'_>) -> bool {
-  cx.tables().defaultable().has(def.id())
+/// Whether `whose` struct gets an `impl Default` of the schema's. A derive of `Default` is one already,
+/// and two are E0119.
+fn has_own_default(cx: &GenCx<'_, '_>, whose: Whose) -> bool {
+  cx.tables().defaultable().has_struct(whose)
     && !derives_default(&cx.options().derives_of(DeriveKind::Struct))
 }
 
@@ -411,14 +444,16 @@ fn build_families(
   families
 }
 
-/// The base's `Generator::field` implementation (design §7.1, §7.2, §7.10; plan §1 row 18).
+/// The base's `Generator::field` implementation (design §7.1, §7.2, §7.10; plan §1 row 18). An argument
+/// is a field of the struct of its field's arguments, and not of its owner's.
 #[inline(never)]
 pub(crate) fn default_field<G: Generator + ?Sized>(
   cx: &mut GenCx<'_, '_>,
   _g: &G,
-  owner: Def<'_>,
+  _owner: Def<'_>,
   field: Member<'_>,
 ) -> Option<FieldModel> {
+  let whose = Whose::of(field);
   let ident = cx.tables().member_name(field.id()).cloned()?;
   let ident_stem = methods::field_stem(&ident);
   let rt = cx.tables().field_type(field.id())?;
@@ -462,7 +497,7 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
     None => {}
     // It stays a parameter: what its type is worth is `Default`'s to say, and not `new`'s.
     Some(Start::Param) => {
-      if has_own_default(cx, owner)
+      if has_own_default(cx, whose)
         && let Some(ty) = field.ty()
       {
         let ty = cx.model().type_expr(ty).ty();
@@ -491,7 +526,7 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
       if let Some(expr) = cx.tables().rust_attrs().default(field.id()) {
         let default = FieldDefault::new(DefaultSource::Value(expr.clone()));
         let default = with_helpers(default, plan, false, rt.ty());
-        model.set_default(for_serde(cx, owner, default, plan, &ident_stem, false));
+        model.set_default(for_serde(cx, whose, default, plan, &ident_stem, false));
       }
     }
     Some(Start::Schema(value)) => match ctors.default(field.id()) {
@@ -499,7 +534,7 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
         let default = FieldDefault::new(DefaultSource::Value(lowered.expr().clone()));
         let constant = ctors.starts_const(field.id());
         let default = with_helpers(default, plan, constant, rt.ty());
-        model.set_default(for_serde(cx, owner, default, plan, &ident_stem, constant));
+        model.set_default(for_serde(cx, whose, default, plan, &ident_stem, constant));
       }
       Some(Err(refused)) => cx.refuse(refused, cx.model().value(value).location()),
       None => cx.lose(
@@ -512,18 +547,18 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
   Some(model)
 }
 
-/// `default`, with the function serde's derive calls for a missing field of an input object, when
-/// the field has no public one: `__default_<field>`, private.
+/// `default`, with the function serde's derive calls for a missing field of `whose` struct, when that
+/// holds what a client writes and the field has no public one: `__default_<field>`, private.
 fn for_serde(
   cx: &GenCx<'_, '_>,
-  owner: Def<'_>,
+  whose: Whose,
   mut default: FieldDefault,
   plan: &FieldPlan,
   stem: &str,
   constant: bool,
 ) -> FieldDefault {
   let called = serde::switched(cx.options()).is_some_and(|serde| serde.deserialize())
-    && owner.kind() == DefKind::InputObject;
+    && whose.is_input(cx.model());
   if called && !plan.default_fn() {
     let name = Ident::new(&format!("__default_{stem}"), Span::call_site());
     let common = CommonOptions::new()

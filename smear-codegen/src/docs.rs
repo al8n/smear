@@ -17,11 +17,11 @@ use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
 use proc_macro2::Span;
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
-use smear_compiler::graphqlx::{Analysis, Bound, Def, DefId, PackageKind, SourceId};
+use smear_compiler::graphqlx::{Analysis, Bound, Def, DefKind, Member, PackageKind, SourceId};
 use syn::{AttrStyle, Attribute, Expr, ExprLit, Ident, Lit, Meta, MetaNameValue, Path};
 use tokora::diagnostic::Location;
 
-use crate::{GenCx, locate, print};
+use crate::{GenCx, locate, outline::Whose, print, walk::Kind};
 
 /// The docs of an item the base makes for `def`: its description as rustdoc lines; `note`, a line on
 /// this item; and last where the schema defines it, when the run records
@@ -32,11 +32,28 @@ pub(crate) fn of_definition(cx: &GenCx<'_, '_>, def: Def<'_>, note: Option<&str>
     .description()
     .map(|description| rustdoc(description.text()))
     .unwrap_or_default();
-  for line in note.into_iter().chain(tables.defined_at(def.id())) {
+  for line in note
+    .into_iter()
+    .chain(tables.defined_at(Whose::Def(def.id())))
+  {
     if !docs.is_empty() {
       docs.push(String::new());
     }
     docs.push(line.to_owned());
+  }
+  docs
+}
+
+/// The docs of the struct of the arguments of `field`, which `owner` declares: whose they are, and where
+/// the schema defines the field, when the run records that. The field's own description is of its value.
+pub(crate) fn of_arguments(cx: &GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Vec<String> {
+  let mut docs = vec![format!(
+    "The arguments of `{}.{}`.",
+    owner.name(),
+    field.name()
+  )];
+  if let Some(line) = cx.tables().defined_at(Whose::Arguments(field.id())) {
+    docs.extend([String::new(), line.to_owned()]);
   }
   docs
 }
@@ -65,13 +82,35 @@ pub(crate) fn attribute(line: &str) -> Attribute {
 }
 
 /// The line that says where each definition of a supplied package is defined, for each whose text
-/// `texts` binds.
-pub(crate) fn defined_at(analysis: &Analysis, texts: &Bound<'_>) -> BTreeMap<DefId, String> {
+/// `texts` binds; and with `fields`, where each field with arguments of an object and an interface is, for
+/// the struct of those.
+pub(crate) fn defined_at(
+  analysis: &Analysis,
+  texts: &Bound<'_>,
+  fields: bool,
+) -> BTreeMap<Whose, String> {
   let model = analysis.model();
-  let mut definitions = Vec::new();
-  let mut locations: Vec<Location> = Vec::new();
+  let mut places: Vec<(Whose, Location)> = Vec::new();
   for id in model.defs() {
-    let at = model.def(id).location();
+    let def = model.def(id);
+    places.push((Whose::Def(id), def.location()));
+    let kind = match def.kind() {
+      DefKind::Object if fields => Kind::Object,
+      DefKind::Interface if fields => Kind::Interface,
+      _ => continue,
+    };
+    for field in kind.members(def) {
+      #[cfg(test)]
+      crate::steps::tick();
+      let member = model.member(field);
+      if !member.arguments().is_empty() {
+        places.push((Whose::Arguments(field), member.location()));
+      }
+    }
+  }
+  let mut items = Vec::new();
+  let mut locations: Vec<Location> = Vec::new();
+  for (whose, at) in places {
     let Some(package) = analysis.sources().written_by(at) else {
       continue;
     };
@@ -79,20 +118,20 @@ pub(crate) fn defined_at(analysis: &Analysis, texts: &Bound<'_>) -> BTreeMap<Def
       model.package(package).kind(),
       PackageKind::Root | PackageKind::Dependency
     ) {
-      definitions.push((id, package));
+      items.push((whose, package));
       locations.push(at);
     }
   }
 
   let positions = locate::locate_all(&locations, texts);
   let mut lines = BTreeMap::new();
-  for (((id, package), at), position) in definitions.into_iter().zip(locations).zip(positions) {
+  for (((whose, package), at), position) in items.into_iter().zip(locations).zip(positions) {
     let (Some(position), Some(path)) = (position, texts.path(SourceId::new(at.source()))) else {
       continue;
     };
     let other = (package != model.root_package()).then(|| model.package(package).name());
     let written = locate::written(path, Some(position), other, inline_code_span);
-    lines.insert(id, format!("Defined at {written}."));
+    lines.insert(whose, format!("Defined at {written}."));
   }
   lines
 }

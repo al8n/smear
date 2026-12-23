@@ -32,6 +32,21 @@ is a generic trait, and a bound on a type parameter is a bound of the Rust item.
 instantiation has a value enum of its own: a field typed by `Edge<User>` holds an `EdgeUserValue`. One
 that names a type parameter has none, nor has an interface that a generic object implements.
 
+## Arguments
+
+`CodegenOptions::with_arguments` writes a struct for the arguments of each field that has some, for a
+server's resolvers and a client alike: `User.orders(first: Int! = 10)` has `UserOrdersArgs`, behind the
+items of `User`. It is built as an input object of those fields is, with the schema's defaults in `new`.
+The name is the type's, the field's, by `@rust(name:)` where it has one, and `Args`, or the suffix of
+`ArgumentOptions::with_suffix`.
+
+Each object and each interface has its own for a field that both declare: an object may add arguments and
+state other defaults. A field that the run's plan leaves out has one too, since a resolver answers it. A
+type that the run does not write has none.
+
+An argument that names a type parameter of the type is `smear::codegen::unsupported` in this release, and
+so is `with_serde` beside these structs.
+
 ## Generics
 
 A type parameter that its definition reads only as `T!` is the non-null type itself: the schema's

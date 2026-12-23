@@ -638,7 +638,7 @@ fn an_argument_reaches_a_bounded_parameter() {
   let on = waive_query_root().with_arguments(Some(ArgumentOptions::new()));
   for (options, expected) in [
     (on, &["::core::primitive::i32"][..]),
-    (waive_query_root(), &[]),
+    (waive_query_root(), &[][..]),
   ] {
     let parsed = syn::parse_file(&generate_text(text, &options)).unwrap();
     assert_eq!(identity_self_types(&parsed), expected);

@@ -510,7 +510,7 @@ fn rust_type<'w>(
 }
 
 /// The name of `item`.
-fn ident(item: &ItemModel) -> &Ident {
+pub(crate) fn ident(item: &ItemModel) -> &Ident {
   match item {
     ItemModel::Struct(item) => item.ident(),
     ItemModel::Enum(item) => item.ident(),

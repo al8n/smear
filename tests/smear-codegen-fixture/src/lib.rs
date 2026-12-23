@@ -444,3 +444,17 @@ pub mod generic_interfaces {
 pub mod aliases {
   include!(concat!(env!("OUT_DIR"), "/aliases.rs"));
 }
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod arguments {
+  include!(concat!(env!("OUT_DIR"), "/arguments.rs"));
+}
