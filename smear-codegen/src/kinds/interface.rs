@@ -267,10 +267,10 @@ fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<Items> {
   if let Some(camel) = camel(ident) {
     model.push_item_attr(camel);
   }
-  // A generic interface has no value enum: its path alone is written.
   let tagged = serde::switched(cx.options()).is_some();
   if tagged {
-    for attr in serde::item_attrs(cx, def) {
+    // The enum has no type parameter, whatever the interface has.
+    if let Some(attr) = serde::crate_attr(cx) {
       model.push_item_attr(attr);
     }
     model.push_item_attr(serde::tag());
