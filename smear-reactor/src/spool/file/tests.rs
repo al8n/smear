@@ -95,8 +95,9 @@ fn the_modes() {
   let file = file(&place, 0);
   file.write(0, &[Bytes::from_static(b"octets")]).unwrap();
   let mode = |path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-  assert_eq!(mode(&place.directories()[0]), 0o700);
-  assert_eq!(mode(&place.files()[0]), 0o600);
+  let (directories, files) = (place.directories(), place.files());
+  assert_eq!(mode(&directories[0]), 0o700);
+  assert_eq!(mode(&files[0]), 0o600);
 }
 
 #[test]
