@@ -165,10 +165,7 @@ fn ws_origins_resolve_at_use_whatever_the_order() {
   let ws_origin = Origin::new("https://ws.example").unwrap();
 
   let cors_list = CorsPolicy::new(
-    AllowedOrigins::List {
-      origins: vec![http_origin.clone()],
-      null: true,
-    },
+    AllowedOrigins::list(vec![http_origin.clone()]).with_null(true),
     false,
   )
   .unwrap();

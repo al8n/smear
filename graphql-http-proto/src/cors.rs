@@ -300,6 +300,7 @@ impl<'de> serde::Deserialize<'de> for HeaderName {
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub enum AllowedOrigins {
   /// An explicit allow-list of origins, optionally admitting the literal `null` origin.
+  #[non_exhaustive]
   List {
     /// Serialised origins admitted by this policy.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -313,12 +314,29 @@ pub enum AllowedOrigins {
   Any,
 }
 
-impl Default for AllowedOrigins {
-  fn default() -> Self {
+impl AllowedOrigins {
+  /// A [`List`](Self::List) of `origins` and no other, not even the literal `null` origin.
+  pub const fn list(origins: Vec<Origin>) -> Self {
     Self::List {
-      origins: Vec::new(),
+      origins,
       null: false,
     }
+  }
+
+  /// Sets whether a [`List`](Self::List) admits the literal `null` origin too.
+  /// [`Any`](Self::Any) admits it already, and stays as it is.
+  #[must_use]
+  pub fn with_null(mut self, on: bool) -> Self {
+    if let Self::List { null, .. } = &mut self {
+      *null = on;
+    }
+    self
+  }
+}
+
+impl Default for AllowedOrigins {
+  fn default() -> Self {
+    Self::list(Vec::new())
   }
 }
 

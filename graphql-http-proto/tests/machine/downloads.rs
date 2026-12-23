@@ -480,10 +480,7 @@ fn the_target_is_raw() {
 #[test]
 fn what_a_page_may_read() {
   let from = || {
-    let origins = AllowedOrigins::List {
-      origins: vec![Origin::new("https://app.example").unwrap()],
-      null: false,
-    };
+    let origins = AllowedOrigins::list(vec![Origin::new("https://app.example").unwrap()]);
     options().with_cors(CorsPolicy::new(origins, false).unwrap())
   };
   let fields = [

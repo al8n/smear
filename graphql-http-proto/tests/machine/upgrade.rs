@@ -136,12 +136,7 @@ fn a_socket_has_a_list_of_its_own() {
     &forbidden,
     open,
   );
-  let with_null = || {
-    http_from(AllowedOrigins::List {
-      origins: vec![ours()],
-      null: true,
-    })
-  };
+  let with_null = || http_from(AllowedOrigins::list(vec![ours()]).with_null(true));
   answers(with_null, from("null"), &forbidden, open);
   answers(with_null, from("https://ws.example"), SWITCHED, open);
 }

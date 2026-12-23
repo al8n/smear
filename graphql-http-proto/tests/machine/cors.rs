@@ -15,10 +15,8 @@ const POST: &str = "Access-Control-Request-Method: POST";
 const CONTENT_TYPE: &str = "Access-Control-Request-Headers: content-type";
 
 fn listed(null: bool, credentials: bool) -> Options {
-  let origins = AllowedOrigins::List {
-    origins: vec![Origin::new("https://app.example").unwrap()],
-    null,
-  };
+  let origins = vec![Origin::new("https://app.example").unwrap()];
+  let origins = AllowedOrigins::list(origins).with_null(null);
   Options::new().with_cors(CorsPolicy::new(origins, credentials).unwrap())
 }
 

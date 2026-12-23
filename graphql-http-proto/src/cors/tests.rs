@@ -11,24 +11,28 @@ fn any_with_credentials_is_refused() {
   assert!(CorsPolicy::new(AllowedOrigins::Any, false).is_ok());
 
   let origin = Origin::new("https://app.example").unwrap();
-  assert!(
-    CorsPolicy::new(
-      AllowedOrigins::List {
-        origins: vec![origin],
-        null: false,
-      },
-      true,
-    )
-    .is_ok()
-  );
+  assert!(CorsPolicy::new(AllowedOrigins::list(vec![origin]), true).is_ok());
+}
+
+/// Catches a list that admits `null` unasked, a setter that only ever sets, and one that makes
+/// something else of `Any`.
+#[test]
+fn a_list_admits_null_only_when_it_is_told_to() {
+  let list = || AllowedOrigins::list(vec![Origin::new("https://app.example").unwrap()]);
+  let stated = |null| AllowedOrigins::List {
+    origins: vec![Origin::new("https://app.example").unwrap()],
+    null,
+  };
+  assert_eq!(list(), stated(false));
+  assert_eq!(list().with_null(true), stated(true));
+  assert_eq!(list().with_null(true).with_null(false), stated(false));
+  assert_eq!(AllowedOrigins::Any.with_null(false), AllowedOrigins::Any);
 }
 
 #[test]
 fn null_with_credentials_is_refused() {
-  let listing_null = || AllowedOrigins::List {
-    origins: vec![Origin::new("https://app.example").unwrap()],
-    null: true,
-  };
+  let listing_null =
+    || AllowedOrigins::list(vec![Origin::new("https://app.example").unwrap()]).with_null(true);
   assert_eq!(
     CorsPolicy::new(listing_null(), true),
     Err(CorsError::NullWithCredentials)
@@ -182,10 +186,7 @@ fn explicit_origins_never_expose_any() {
 
   let origin = Origin::new("https://a.example").unwrap();
   let list = CorsPolicy::new(
-    AllowedOrigins::List {
-      origins: vec![origin.clone()],
-      null: true,
-    },
+    AllowedOrigins::list(vec![origin.clone()]).with_null(true),
     false,
   )
   .unwrap();
