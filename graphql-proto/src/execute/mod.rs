@@ -73,7 +73,9 @@ use core::{fmt, num::NonZeroU32};
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::{SimpleSpan, span::AsSpan};
 
-use smear_compiler::schema::{PackedType, Range32, RootOperation, Schema, Sym, TypeId, TypeKind};
+use smear_compiler::schema::{
+  FieldRow, PackedType, Range32, RootOperation, Schema, TypeId, TypeKind,
+};
 use smear_parser::graphql::ast::{
   ExecutableDocument, Field, InputValue, OperationDefinition, OperationType, SelectionSet,
 };
@@ -1837,9 +1839,18 @@ struct Meta<'h, S: 'h, St: Store<'h>> {
   locations: FlatRun,
   /// The object type the field was selected on, for a `Type.field` message.
   parent_type: TypeId,
-  /// The field's name as a schema symbol.
-  field_sym: Sym,
+  /// The field's row in the schema, or [`NO_ROW`] for the root, which has no field.
+  field_row: FieldRow,
 }
+
+/// The row the root holds, which no field has: [`Schema::field_at`] answers `None` for it.
+const NO_ROW: FieldRow = FieldRow::new(NONE);
+
+// One for each position of a response, so its size is bounded for each way to keep a reference.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Meta<'static, &str, crate::hold::Ref<'static>>>() <= 32);
+#[cfg(all(target_pointer_width = "64", target_has_atomic = "ptr"))]
+const _: () = assert!(size_of::<Meta<'static, &str, crate::hold::Ptr>>() <= 40);
 
 /// Draft §6.2.3.2's two source-stream endings that an already-accepted event's execution result is
 /// queued in front of.
@@ -2334,7 +2345,7 @@ where
       state.interner.spans(),
       slot,
       &state.merged[start as usize..(start + len) as usize],
-      meta.field_sym,
+      meta.field_row,
       meta.parent_type,
       parent_value,
       state.slots[slot as usize].ty,
@@ -2817,7 +2828,7 @@ where
       H::get(holder.schema(TOKEN), TOKEN),
       field,
       &state.merged[start as usize..(start + len) as usize],
-      meta.field_sym,
+      meta.field_row,
       meta.parent_type,
       value,
       state.slots[source as usize].ty,
@@ -3588,7 +3599,7 @@ where
       merged: FlatRun { start: 0, len: 0 },
       locations: FlatRun { start: 0, len: 0 },
       parent_type: root_type,
-      field_sym: root_name,
+      field_row: NO_ROW,
     });
 
     let entries = self.expand_set(holder, schema, ctx, 0, set);
@@ -4139,7 +4150,7 @@ where
         // document cannot reach this. Omitting the key is the only response that cannot invent one.
         continue;
       };
-      let Some(definition) = schema.field(object_type, sym) else {
+      let Some((field_row, definition)) = schema.field_row(object_type, sym) else {
         continue;
       };
       // Decided before a single entry is appended, and it has to be: a group that is refused
@@ -4235,7 +4246,7 @@ where
           len: group.len,
         },
         parent_type: object_type,
-        field_sym: sym,
+        field_row,
       };
       let Some(child) = self.push_child_with_meta(
         slot,
@@ -4319,12 +4330,9 @@ where
     // Also the release point for a candidate that raised at step 5 with earlier arguments already
     // pushed: `poll_resolve` loops on to the next ready slot, and that slot's coercion starts here.
     self.retire_arguments();
-    let meta = &self.meta[slot as usize];
-    if meta.field.is_none() {
-      return Coercion::Coerced;
-    }
     let schema = H::get(holder.schema(TOKEN), TOKEN);
-    let Some(definition) = schema.field(meta.parent_type, meta.field_sym) else {
+    let Some(definition) = schema.field_at(self.meta[slot as usize].field_row) else {
+      // The root, which has no field and so no arguments.
       return Coercion::Coerced;
     };
     let args = definition.args();
@@ -4346,7 +4354,7 @@ where
     'h: 'r,
   {
     let meta = &self.meta[slot as usize];
-    let field_sym = meta.field_sym;
+    let field_row = meta.field_row;
     let parent_type = meta.parent_type;
     let Some(node_stored) = meta.field else {
       return Coercion::Coerced;
@@ -4502,7 +4510,7 @@ where
           slot,
           Raw::ArgumentBudget(FieldBudget {
             parent: parent_type,
-            field: field_sym,
+            field: field_row,
             limit,
           }),
         );
@@ -4581,7 +4589,7 @@ where
                 slot,
                 Raw::ArgumentBudget(FieldBudget {
                   parent: parent_type,
-                  field: field_sym,
+                  field: field_row,
                   limit,
                 }),
               );
@@ -4617,6 +4625,7 @@ where
             TOKEN,
           );
           self.scratch_args.push(Argument::from_parts(
+            index,
             arg_name,
             ty,
             ArgumentSource::SchemaDefault(literal),
@@ -4651,7 +4660,7 @@ where
             self.fail_at(
               slot,
               Raw::ArgumentVariableMissing(ArgumentVariableMissing {
-                field: field_sym,
+                field: field_row,
                 argument: arg_sym,
                 ty,
                 variable,
@@ -4662,7 +4671,7 @@ where
           None => self.fail_at(
             slot,
             Raw::ArgumentMissing(ArgumentRef {
-              field: field_sym,
+              field: field_row,
               argument: arg_sym,
               ty,
             }),
@@ -4680,7 +4689,7 @@ where
         self.fail_at(
           slot,
           Raw::ArgumentNull(ArgumentRef {
-            field: field_sym,
+            field: field_row,
             argument: arg_sym,
             ty,
           }),
@@ -4712,7 +4721,7 @@ where
       );
       self
         .scratch_args
-        .push(Argument::from_parts(arg_name, ty, source, TOKEN));
+        .push(Argument::from_parts(index, arg_name, ty, source, TOKEN));
     }
     Coercion::Coerced
   }
@@ -5224,7 +5233,7 @@ where
       merged: parent_meta.merged,
       locations: parent_meta.locations,
       parent_type: parent_meta.parent_type,
-      field_sym: parent_meta.field_sym,
+      field_row: parent_meta.field_row,
     };
     self.push_child_with_meta(parent, key, ty, state, inherited)
   }
@@ -5771,10 +5780,10 @@ where
     self.free = index;
   }
 
-  /// Returns the `Type.field` pair a message names this position by.
-  fn owner(&self, slot: u32) -> (TypeId, Sym) {
+  /// Returns the type and the field's row that a message's `Type.field` names this position by.
+  fn owner(&self, slot: u32) -> (TypeId, FieldRow) {
     let meta = &self.meta[slot as usize];
-    (meta.parent_type, meta.field_sym)
+    (meta.parent_type, meta.field_row)
   }
 
   fn leaf<'r>(schema: &'r Schema, base: TypeId, kind: TypeKind) -> Leaf<'r> {

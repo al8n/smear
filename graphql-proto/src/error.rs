@@ -24,9 +24,10 @@
 //!
 //! Only [`Kind::Resolver`] carries text at all, because only the driver's message is
 //! unpredictable, and even that is interned rather than owned per error. Every specified message
-//! is a function of the schema and the field, so the error row keeps the symbols and [`Error`]'s
-//! `Display` writes the sentence. A response with four hundred
-//! `Cannot return null for non-nullable field` errors allocates four hundred times nothing.
+//! is a function of the schema and the field, so the error row keeps the field's row in the schema
+//! and the symbols of what else it names, and [`Error`]'s `Display` writes the sentence. A response
+//! with four hundred `Cannot return null for non-nullable field` errors allocates four hundred
+//! times nothing.
 //!
 //! The wording follows the reference implementation's, not because `graphql-js` is normative — the
 //! specification does not prescribe message text — but because the oracle in
@@ -51,11 +52,12 @@ use core::fmt;
 use derive_more::IsVariant;
 use tokora::SimpleSpan;
 
-use smear_compiler::schema::{PackedType, Schema, Sym, TypeId};
+use smear_compiler::schema::{FieldRow, PackedType, Schema, Sym, TypeId};
 
 use super::{
   Extensions,
   collect::Unstored,
+  request::field_name,
   response::{FlatRun, NONE, Path, Slot},
 };
 
@@ -248,8 +250,8 @@ pub(super) enum ConditionFault {
 pub(super) struct FieldCoordinate {
   /// The type the field is selected on.
   pub(super) parent: TypeId,
-  /// The field.
-  pub(super) field: Sym,
+  /// The field's row.
+  pub(super) field: FieldRow,
 }
 
 /// [`Raw::LeafCoercion`]'s payload: the leaf type a value could not be serialised as, and where.
@@ -259,8 +261,8 @@ pub(super) struct LeafCoercion {
   pub(super) leaf: Sym,
   /// The type the field is selected on.
   pub(super) parent: TypeId,
-  /// The field.
-  pub(super) field: Sym,
+  /// The field's row.
+  pub(super) field: FieldRow,
 }
 
 /// [`Raw::AbstractUnresolved`]'s payload: the abstract type no concrete type was named for, and
@@ -271,8 +273,8 @@ pub(super) struct AbstractUnresolved {
   pub(super) abstract_ty: TypeId,
   /// The type the field is selected on.
   pub(super) parent: TypeId,
-  /// The field.
-  pub(super) field: Sym,
+  /// The field's row.
+  pub(super) field: FieldRow,
 }
 
 /// [`Raw::AbstractNotPossible`]'s payload: the abstract type, and the name the driver gave for it.
@@ -298,8 +300,8 @@ pub(super) struct AbstractNotPossibleUnnamed {
 /// more carry — [`Raw::ArgumentMissing`], [`Raw::ArgumentNull`] and [`Raw::ArgumentCoercion`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ArgumentRef {
-  /// The field the argument belongs to.
-  pub(super) field: Sym,
+  /// The row of the field the argument belongs to.
+  pub(super) field: FieldRow,
   /// The argument.
   pub(super) argument: Sym,
   /// The argument's declared type.
@@ -310,8 +312,8 @@ pub(super) struct ArgumentRef {
 /// argument named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ArgumentVariableMissing {
-  /// The field the argument belongs to.
-  pub(super) field: Sym,
+  /// The row of the field the argument belongs to.
+  pub(super) field: FieldRow,
   /// The argument.
   pub(super) argument: Sym,
   /// The argument's declared type.
@@ -335,8 +337,8 @@ pub(super) struct ArgumentVariableMissing {
 pub(super) struct FieldBudget {
   /// The type the field is selected on.
   pub(super) parent: TypeId,
-  /// The field.
-  pub(super) field: Sym,
+  /// The field's row.
+  pub(super) field: FieldRow,
   /// The ceiling that refused.
   pub(super) limit: u32,
 }
@@ -349,8 +351,8 @@ pub(super) struct RuntimeTypeBudget {
   pub(super) abstract_ty: TypeId,
   /// The type the field is selected on.
   pub(super) parent: TypeId,
-  /// The field.
-  pub(super) field: Sym,
+  /// The field's row.
+  pub(super) field: FieldRow,
   /// The ceiling that refused.
   pub(super) limit: u32,
 }
@@ -714,25 +716,23 @@ impl<V> fmt::Display for Error<'_, V> {
     let schema = self.schema;
     // A field's owner is rendered as `Type.field`, which is how every implementation spells it and
     // what draft §6.4.3's prose calls the field.
-    let owner = |f: &mut fmt::Formatter<'_>, parent: TypeId, field: Sym| -> fmt::Result {
+    let owner = |f: &mut fmt::Formatter<'_>, parent: TypeId, field: FieldRow| -> fmt::Result {
       write!(
         f,
         "{}.{}",
         schema.name(schema.type_def(parent).name()),
-        schema.name(field)
+        field_name(schema, field)
       )
     };
     // How a budget refusal names the position it could not complete.
     //
-    // The `Type.field` form is a lie at the root: `start` fills the root's `field_sym` with the
-    // root *type's* own name, so `owner` renders `Query.Query` — a field that does not exist. And
-    // `slot == 0` **is** the root, by construction, because `start` pushes it before anything else.
-    // A field genuinely named `Query` on `Query` still renders `Query.Query`, because its slot is
-    // not zero, so there is no sentinel to collide with.
+    // The root is no field, so it has no row and no `Type.field` form: `owner` would render
+    // `Query.`, with nothing after the dot. `slot == 0` **is** the root, by construction, because
+    // `start` pushes it before anything else, so the slot decides here and the row is not read.
     //
     // "the operation's" rather than "the query's": draft §6.2.2 made the root a mutation's as well,
-    // and a message that names the wrong operation kind is the same class of lie as the one above.
-    let position = |f: &mut fmt::Formatter<'_>, parent: TypeId, field: Sym| -> fmt::Result {
+    // and a message that names the wrong operation kind is as false as one that names no field.
+    let position = |f: &mut fmt::Formatter<'_>, parent: TypeId, field: FieldRow| -> fmt::Result {
       if self.row.slot == 0 {
         f.write_str("Cannot complete the operation's root selection set")
       } else {
