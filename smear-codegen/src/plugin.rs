@@ -238,6 +238,9 @@ impl<'w, 'a> PluginCx<'w, 'a> {
   }
 
   /// The struct that the file holds for the arguments of `field`; `None` when this run writes none.
+  ///
+  /// Ask it for each field of a definition, one that the plan leaves out too:
+  /// [`members`](Self::members) holds only what the plan left in the item.
   pub fn arguments(&self, field: MemberId) -> Option<DefItem<'w, 'a>> {
     let (schema, layouts) = (self.model(), self.layouts);
     Some(DefItem {
@@ -252,6 +255,9 @@ impl<'w, 'a> PluginCx<'w, 'a> {
 
   /// The path from [`module`](Self::module) to that struct, as
   /// [`GenCx::arguments_path`](crate::GenCx::arguments_path) answers it.
+  ///
+  /// It answers the name the run recorded: call [`require_arguments`](Self::require_arguments)
+  /// before an item names it.
   pub fn arguments_path(&self, field: MemberId) -> Option<Path> {
     self.cx.arguments_path(field)
   }
@@ -289,7 +295,8 @@ impl<'w, 'a> PluginCx<'w, 'a> {
     } else {
       (
         format!("the file holds no struct for the arguments of `{whose}`"),
-        "a hook of the generator left it out, or gave it another name",
+        "a hook of the generator left it out, gave it another name, or returned it as tokens, which \
+         have no fields to read",
       )
     };
     let kind = DiagnosticKind::Unsupported;

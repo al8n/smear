@@ -6,6 +6,10 @@
 //! own rules judged it: a rule says nothing within a contribution a phase refused something in, so
 //! an `@rust` where its definition lists no location, a second `@rust` at one place, and an argument
 //! given twice are each refused here too, as `smear::codegen::rust-misuse`.
+//!
+//! What [`misuse`] judges is judged in every run, one that writes no struct for a field's arguments
+//! too. What only such a struct shows, `item` on an argument that is no list and two arguments of
+//! one Rust name, is judged where the struct is written.
 
 use std::collections::{BTreeMap, BTreeSet};
 

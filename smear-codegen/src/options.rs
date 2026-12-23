@@ -242,7 +242,9 @@ impl CodegenOptions {
     self
   }
 
-  /// How the arguments of each field are written as a struct. `None` unless set: then there is none.
+  /// What the options say of the structs of fields' arguments. `None` when they say nothing: a plugin
+  /// may still turn these on, so ask [`GenCx::arguments_path`](crate::GenCx::arguments_path) whether
+  /// a field has one.
   #[inline]
   pub const fn arguments(&self) -> Option<&ArgumentOptions> {
     self.arguments.as_ref()
