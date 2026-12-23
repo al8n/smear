@@ -72,11 +72,21 @@ pub fn multipart(data: &[u8]) -> Reach {
   let options = pick / 6;
   let whole = fed(options, &input, &[], setup);
   let cut = fed(options, &input, &cuts(content, input.len()), setup);
-  assert_eq!(
-    read::upto_switch(whole.0.output()),
-    read::upto_switch(cut.0.output()),
-    "the output follows how the input was cut"
-  );
+  // A failure that finds a reader still holding its upload errors the field, and one behind a reader
+  // that let go is never told to it. Both answers are right, and the cut decides which is given.
+  let raced = match reader {
+    Reader::StopsAt { octets } => {
+      failed_past_let_go(&whole.0, &cut.0, octets) || failed_past_let_go(&cut.0, &whole.0, octets)
+    }
+    _ => false,
+  };
+  if !raced {
+    assert_eq!(
+      read::upto_switch(whole.0.output()),
+      read::upto_switch(cut.0.output()),
+      "the output follows how the input was cut"
+    );
+  }
   if matches!(reader, Reader::All | Reader::Each { .. }) {
     // How the input was cut decides whether a reader had taken a file's octets when the machine met
     // an error behind them. So of a failed upload one reader may have got more than the other.
@@ -151,6 +161,16 @@ fn cuts(seed: &[u8], length: usize) -> Vec<usize> {
   cuts.sort_unstable();
   cuts.dedup();
   cuts
+}
+
+/// Whether an upload failed in `one` whose reader had let go of it in `other`: there it got the
+/// `octets` it stops at, and was told of no end.
+fn failed_past_let_go(one: &Harness, other: &Harness, octets: u64) -> bool {
+  let told = read_files(other);
+  read_files(one).into_iter().any(|(upload, (_, end))| {
+    let got = u64::try_from(other.content(upload).len()).unwrap();
+    end.is_err() && !told.contains_key(&upload) && got >= octets
+  })
 }
 
 /// What each reader was told of its upload: the octets it got, and how it ended.
