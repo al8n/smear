@@ -174,30 +174,48 @@ fn expiring(harness: &mut Harness) {
   harness.authenticate(who_until(Class::Operator, Some(expiry)));
 }
 
+/// A way an operation is turned away, and the status that says so.
+struct Refusal {
+  status: &'static str,
+  end: fn(&mut Harness),
+}
+
 #[test]
 fn an_answer_that_turns_the_client_away_states_none() {
   let slow = |harness: &mut Harness| {
     harness.feed(request(SLOW, &["Transfer-Encoding: chunked"]).as_bytes());
   };
-  let ends: [(&str, fn(&mut Harness)); 4] = [
-    ("401", |harness| {
-      expiring(harness);
-      harness.advance(5_000);
-    }),
-    ("403", |harness| {
-      harness.authenticate(who(Class::Operator));
-      withdraw(harness);
-    }),
-    ("413", |harness| {
-      harness.authenticate(who(Class::Operator));
-      harness.feed(b"b\r\naaaaaaaaaaa\r\n");
-    }),
-    ("400", |harness| {
-      harness.authenticate(who(Class::Operator));
-      harness.feed(b"zz\r\n");
-    }),
+  let ends = [
+    Refusal {
+      status: "401",
+      end: |harness| {
+        expiring(harness);
+        harness.advance(5_000);
+      },
+    },
+    Refusal {
+      status: "403",
+      end: |harness| {
+        harness.authenticate(who(Class::Operator));
+        withdraw(harness);
+      },
+    },
+    Refusal {
+      status: "413",
+      end: |harness| {
+        harness.authenticate(who(Class::Operator));
+        harness.feed(b"b\r\naaaaaaaaaaa\r\n");
+      },
+    },
+    Refusal {
+      status: "400",
+      end: |harness| {
+        harness.authenticate(who(Class::Operator));
+        harness.feed(b"zz\r\n");
+      },
+    },
   ];
-  for (status, end) in ends {
+  for Refusal { status, end } in ends {
     let options = || Options::new().with_max_body_bytes(10);
     let [plain, added] = twice(options, |harness| {
       slow(harness);
@@ -352,6 +370,15 @@ fn a_stream_and_a_socket_take_none() {
   assert_eq!(harness.told(), [STREAMED; 2]);
 }
 
+/// What is added to the answer of one field, whether the field fails, and what is stated of caches
+/// for a GET and for a POST.
+struct Caching {
+  adds: &'static [&'static str],
+  fails: bool,
+  by_get: &'static [&'static str],
+  by_post: &'static [&'static str],
+}
+
 #[test]
 fn a_rule_for_caches() {
   const NO_STORE: &str = "Cache-Control: no-store";
@@ -359,22 +386,52 @@ fn a_rule_for_caches() {
   const COOKIE: &str = "Set-Cookie: a=b";
   let get = request(SLOW, &[]);
   let post = post(&asks_for("{ slow }"));
-  // What is added, whether the field fails, and what is stated for a GET and for a POST.
-  let rows: [(&[&str], bool, &[&str], &[&str]); 6] = [
-    (&[], false, &[NO_STORE], &[]),
-    (&[RULE], false, &[RULE], &[RULE]),
-    (&[RULE], true, &[NO_STORE], &[]),
-    (&[RULE, COOKIE], false, &[COOKIE, NO_STORE], &[COOKIE]),
-    (&[COOKIE], true, &[COOKIE, NO_STORE], &[COOKIE]),
+  let rows = [
+    Caching {
+      adds: &[],
+      fails: false,
+      by_get: &[NO_STORE],
+      by_post: &[],
+    },
+    Caching {
+      adds: &[RULE],
+      fails: false,
+      by_get: &[RULE],
+      by_post: &[RULE],
+    },
+    Caching {
+      adds: &[RULE],
+      fails: true,
+      by_get: &[NO_STORE],
+      by_post: &[],
+    },
+    Caching {
+      adds: &[RULE, COOKIE],
+      fails: false,
+      by_get: &[COOKIE, NO_STORE],
+      by_post: &[COOKIE],
+    },
+    Caching {
+      adds: &[COOKIE],
+      fails: true,
+      by_get: &[COOKIE, NO_STORE],
+      by_post: &[COOKIE],
+    },
     // It says nothing, so it leaves the server's word as it is.
-    (
-      &["Cache-Control: ,"],
-      false,
-      &["Cache-Control: ,", NO_STORE],
-      &["Cache-Control: ,"],
-    ),
+    Caching {
+      adds: &["Cache-Control: ,"],
+      fails: false,
+      by_get: &["Cache-Control: ,", NO_STORE],
+      by_post: &["Cache-Control: ,"],
+    },
   ];
-  for (adds, fails, by_get, by_post) in rows {
+  for Caching {
+    adds,
+    fails,
+    by_get,
+    by_post,
+  } in rows
+  {
     for (input, media, stated) in [(&get, J, by_get), (&post, G, by_post)] {
       let (mut harness, headers) = waiting(input);
       for line in adds {
