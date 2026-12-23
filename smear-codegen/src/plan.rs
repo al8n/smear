@@ -104,7 +104,8 @@ impl<'a> Plan<'a> {
   /// An object that is found has no impl of an interface which this run writes, since an impl here cannot
   /// read its fields. That is a `smear::codegen::left-out` warning at the entry; the interface has no
   /// value enum, and no getter lends such an object as the trait's. Where a bound of this tree asks for
-  /// that impl, rustc says so, E0277, and the crate that includes the tree may write it.
+  /// that impl, rustc says so, E0277, and the crate that includes the tree may write it. So it does where
+  /// an object and a marker are found in two different trees, neither of which wrote the impl.
   ///
   /// A marker reads nothing, so it and what lists it are found apart: each impl is written here, for the
   /// trait or for the item at its path. A Rust type that no run writes, a scalar's or the one a plan holds

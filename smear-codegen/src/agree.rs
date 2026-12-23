@@ -71,14 +71,14 @@ impl Finder<'_> {
     }
     self.check_derives(cx, found, def);
     if interface && !def.is_marker() && self.outline.place(def.id()) == Place::OtherTree {
-      self.check_kin(cx, found, def);
+      self.check_kin(cx, record, found, def);
     }
   }
 
   /// Reports the first definition, by id, that the found interface `def` is not found with: each
   /// interface with fields that it lists, and each interface and each object that lists it. The value
   /// enum there holds the objects of that tree, and an impl here reads none of their fields.
-  fn check_kin(&self, cx: &mut Cx<'_>, found: &WrittenDef, def: Def<'_>) {
+  fn check_kin(&self, cx: &mut Cx<'_>, record: &Record, found: &WrittenDef, def: Def<'_>) {
     let model = cx.model();
     let parents: BTreeSet<DefId> = listed(model, def)
       .map(|entry| entry.interface)
@@ -105,15 +105,27 @@ impl Finder<'_> {
     } else {
       ("implements it", "every type that implements it")
     };
-    cx.report(refusal(
-      def.location(),
-      format!(
-        "`{name}` is found at `{}`, and `{kin}`, which {how}, is not found there: a trait is found with \
-         {with}",
-        found.spelled()
-      ),
-      format!("find `{kin}` there too, or let this run write its own `{name}`"),
-    ));
+    let path = found.spelled();
+    // The run that wrote the interface may have been told to write no item for this one.
+    let theirs = record.def(lost);
+    let (message, help) = if theirs.is_some_and(|theirs| theirs.is_of_the_run_of(found)) {
+      (
+        format!(
+          "`{name}` is found at `{path}`, and `{kin}`, which {how}, is not found there: a trait is \
+           found with {with}"
+        ),
+        format!("find `{kin}` there too, or let this run write its own `{name}`"),
+      )
+    } else {
+      (
+        format!(
+          "`{name}` is found at `{path}`, and the run that wrote it wrote no `{kin}`, which {how}: a \
+           trait is found with {with}"
+        ),
+        format!("let that run write `{kin}` too, or let this run write its own `{name}`"),
+      )
+    };
+    cx.report(refusal(def.location(), message, help));
   }
 
   /// Whether a position that names `def` holds one Rust type in the run of `record` and in this one.

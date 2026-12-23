@@ -908,6 +908,31 @@ fn an_interface_is_found_whole() {
     );
   }
 
+  // One that the first run was told to skip is found nowhere.
+  let short = written(&run(&analysis, &Owner::new(), "rows", |plan| {
+    plan
+      .skip(def(model, "Taxed"))
+      .skip(def(model, "Fee"))
+      .skip(def(model, "Charge"))
+      .leave_out(member(model, "Order.charge"))
+      .leave_out(member(model, "Order.priced"));
+  }));
+  let second = finding(&analysis, &short, &["Priced", "Money"], false);
+  let report = second
+    .output()
+    .diagnostics()
+    .iter()
+    .find(|report| report.code() == DiagnosticKind::ModelError.code())
+    .expect("the report");
+  assert!(
+    report
+      .to_string()
+      .contains("the run that wrote it wrote no `Taxed`"),
+    "{report}"
+  );
+  let help = report.help().unwrap_or_default();
+  assert!(help.contains("let that run write `Taxed` too"), "{help}");
+
   let found = errors(&finding(&analysis, &first, &["Charge"], false));
   assert!(
     found.iter().any(|text| text.contains("`Money`")),
