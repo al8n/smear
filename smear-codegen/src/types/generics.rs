@@ -158,7 +158,7 @@ fn traits_of_bounds<'a>(
 ) -> impl Iterator<Item = (u32, TypeExprId, DefId)> + 'a {
   // Rust enforces none on a type alias, so none is written there.
   let bounds = if def.kind() == DefKind::Alias {
-    &[]
+    &[][..]
   } else {
     def.bounds()
   };
@@ -1118,7 +1118,7 @@ pub(crate) fn declare(
         }
       });
     let bounds: Punctuated<TypeParamBound, Token![+]> = bounded(index)
-      .then(|| parse_quote!(#nullness))
+      .then(|| -> TypeParamBound { parse_quote!(#nullness) })
       .into_iter()
       .collect();
     generics.params.push(GenericParam::Type(TypeParam {
