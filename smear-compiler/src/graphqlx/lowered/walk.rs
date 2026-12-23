@@ -17,7 +17,9 @@
 //! An interface that the type of a position names brings each object that declares it and has no
 //! type parameter, since a value there may be any of them. One that stands in `implements` entries
 //! alone brings none. A generic object is never brought: it could stand for any number of types, so
-//! an instantiation of it is reached where one is written on the way.
+//! an instantiation of it is reached where one is written on the way. A union that has an interface
+//! for a member holds every object of the schema that declares it, those instantiations too, so the
+//! objects of each interface are noted as they are reached.
 //!
 //! # What is not judged
 //!
@@ -39,24 +41,23 @@ use std::{
   collections::{BTreeMap, BTreeSet},
   format,
   string::ToString,
-  vec,
   vec::Vec,
 };
 
-use tokora::{SimpleSpan, diagnostic::Location};
+use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
   analysis::Analysis,
   code::DiagnosticKind,
-  diagnostic::{Collector, Diagnostic, Diagnostics, Excerpt},
-  id::{DefId, IdRange, MemberId, PoolRange, TyId, TypeExprId, dense},
+  diagnostic::{Diagnostics, Excerpt},
+  id::{DefId, IdRange, MemberId, TyId, TypeExprId},
   model::{Collection, Def, DefKind, Member, Model, NamedTy, Origin, Root, RootOperation, TyKind},
-  types::unions::Sides,
 };
 
 use super::{
   Side,
-  closed::{Arg, ClosedType, Closer, Head, Passed, RowId, Rows},
+  closed::{Arg, ClosedType, Closer, Head, Passed, RowId},
+  reports::Reports,
 };
 
 /// A type to start from beside the schema's roots.
@@ -90,26 +91,17 @@ pub(super) struct Node {
   named: bool,
 }
 
-/// A member of a flattened union.
+/// A member of a flattened union: a member of it or of a union among its members, however often its
+/// type comes.
 #[derive(Clone, Copy)]
 pub(super) struct FlatMember {
-  /// Its type, which is no union and no interface.
+  /// Its type, which is no union. An interface stands for the objects of the schema that declare
+  /// it, which are known when the walk has ended.
   pub(super) ty: RowId,
   /// The union that writes it: the one flattened, or one of its members.
   pub(super) union: RowId,
-  /// Its occurrence there, which for an object may be that of an interface it declares.
+  /// Its occurrence there.
   pub(super) at: TypeExprId,
-}
-
-/// The object that holds a member of a union that is no object itself.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Wrapped {
-  /// The union that writes the member.
-  pub(super) union: RowId,
-  /// The member.
-  pub(super) at: TypeExprId,
-  /// The member's type.
-  pub(super) ty: RowId,
 }
 
 /// An entry of a map: one for every map of one key and one value.
@@ -124,17 +116,20 @@ pub(super) struct MapEntry {
 }
 
 /// What a walk found.
-pub(super) struct Reached {
-  /// Every closed type it made, the reached ones among them.
-  pub(super) rows: Rows,
+pub(super) struct Reached<'a> {
+  /// The closed types it made, the reached ones among them, and what is left of the budget.
+  pub(super) closer: Closer<'a>,
   /// The nodes, in the order they were entered.
   pub(super) nodes: Vec<Node>,
-  /// The members of the reached unions, a run for each.
-  pub(super) members: Vec<FlatMember>,
-  /// Each reached union's run of `members`.
-  pub(super) flat: BTreeMap<RowId, PoolRange>,
-  /// The wrappers that the reached unions need in a result.
-  pub(super) wrapped: BTreeSet<Wrapped>,
+  /// Whether each field, argument and input field of a reached type is left out.
+  pub(super) asked: BTreeMap<MemberId, bool>,
+  /// The reached objects that declare each interface, generic ones among them.
+  pub(super) implementing: BTreeMap<RowId, BTreeSet<RowId>>,
+  /// The members of each reached union, as [`FlatMember`] has them.
+  pub(super) flat: BTreeMap<RowId, Vec<FlatMember>>,
+  /// The members that a reached union needs a wrapper for in a result, by the union that writes
+  /// them, each with its type.
+  pub(super) wrapped: BTreeMap<RowId, BTreeMap<TypeExprId, RowId>>,
   /// The entries of the reached maps, each with where a map of it was reached first.
   pub(super) entries: BTreeMap<MapEntry, Location>,
 }
@@ -186,19 +181,6 @@ struct Level {
   next: usize,
 }
 
-/// Where a report stands and what it says, by which one is said once.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Said {
-  /// Its source.
-  source: u32,
-  /// Where its span starts.
-  start: usize,
-  /// Where its span ends.
-  end: usize,
-  /// Its code.
-  kind: DiagnosticKind,
-}
-
 /// The walk over one analysis.
 struct Walk<'a, 'l, F> {
   /// The model.
@@ -222,29 +204,29 @@ struct Walk<'a, 'l, F> {
   declarers: BTreeMap<RowId, Vec<Declarer>>,
   /// The instantiations that the program writes of each definition that grows and was met.
   written: BTreeMap<DefId, BTreeSet<RowId>>,
-  /// The members of the unions flattened, a run for each.
-  members: Vec<FlatMember>,
-  /// Each one's run.
-  flat: BTreeMap<RowId, PoolRange>,
+  /// What `leaves_out` answered of each member, asked once.
+  asked: BTreeMap<MemberId, bool>,
+  /// The objects entered that declare each interface.
+  implementing: BTreeMap<RowId, BTreeSet<RowId>>,
+  /// The members of each union flattened.
+  flat: BTreeMap<RowId, Vec<FlatMember>>,
   /// The wrappers met.
-  wrapped: BTreeSet<Wrapped>,
+  wrapped: BTreeMap<RowId, BTreeMap<TypeExprId, RowId>>,
   /// The entries of maps met.
   map_entries: BTreeMap<MapEntry, Location>,
   /// The reports.
-  reports: Collector,
-  /// Which were said.
-  said: BTreeSet<Said>,
+  reports: Reports,
 }
 
 /// Walks what the schema of `analysis`, which is ok, and `further` reach, but for the fields,
 /// arguments and input fields that `leaves_out` answers `true` for, within a budget of `max` rows.
 /// `Err` with what was refused.
-pub(super) fn walk<F: Fn(Member<'_>) -> bool>(
-  analysis: &Analysis,
+pub(super) fn walk<'a, F: Fn(Member<'_>) -> bool>(
+  analysis: &'a Analysis,
   leaves_out: &F,
   further: &[Further],
   max: u32,
-) -> Result<Reached, Diagnostics> {
+) -> Result<Reached<'a>, Diagnostics> {
   let model = analysis.model();
   let mut walk = Walk {
     model,
@@ -257,34 +239,33 @@ pub(super) fn walk<F: Fn(Member<'_>) -> bool>(
     entries: entries(model),
     declarers: BTreeMap::new(),
     written: BTreeMap::new(),
-    members: Vec::new(),
+    asked: BTreeMap::new(),
+    implementing: BTreeMap::new(),
     flat: BTreeMap::new(),
-    wrapped: BTreeSet::new(),
+    wrapped: BTreeMap::new(),
     map_entries: BTreeMap::new(),
-    reports: Collector::new(analysis.ceiling()),
-    said: BTreeSet::new(),
+    reports: Reports::new(analysis.ceiling()),
   };
   if let Err(Passed) = walk.run(further) {
-    walk.report_passed();
+    walk.reports.passed(walk.at, walk.closer.max());
   }
   let Walk {
     closer,
     nodes,
-    members,
+    asked,
+    implementing,
     flat,
     wrapped,
     map_entries,
     reports,
     ..
   } = walk;
-  let reports = reports.finish();
-  if reports.has_errors() {
-    return Err(reports);
-  }
+  reports.finish()?;
   Ok(Reached {
-    rows: closer.into_rows(),
+    closer,
     nodes,
-    members,
+    asked,
+    implementing,
     flat,
     wrapped,
     entries: map_entries,
@@ -319,7 +300,9 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
       RootOperation::Subscription,
     ] {
       match schema.root(operation) {
-        Some(Root::Written(at)) => self.follow(at, None, Side::Output, true)?,
+        Some(Root::Written(at)) => {
+          self.follow(at, None, Side::Output, true)?;
+        }
         Some(Root::Presumed(def)) => self.presumed(def)?,
         None => {}
       }
@@ -327,7 +310,8 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
     for &Further { ty, at } in further {
       self.at = at;
       let ty = self.closer.close(ty, None)?;
-      self.enter(ty, self.side_of(ty), Lead { at, within: None }, true);
+      let side = self.closer.side_of(ty);
+      self.enter(ty, side, Lead { at, within: None }, true);
     }
     let mut next: usize = 0;
     while let Some(&step) = self.steps.get(next) {
@@ -347,20 +331,20 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
     let at = of.location();
     self.at = at;
     if of.type_params().len() != 0 {
-      let name = Excerpt(of.name().as_bytes());
-      let kind = DiagnosticKind::GenericArity;
-      let report = Diagnostic::builder(kind.code(), at)
-        .severity(kind.severity())
-        .message(format!(
-          "`{name}` is a root operation type by its name, which gives its type parameters nothing"
-        ))
-        .primary_label(kind.title())
-        .help(
-          "write the instantiation that is the root in a `schema` definition, or take the type \
-           parameters away",
-        )
-        .build();
-      self.report(at, kind, report);
+      if let Some(report) = self.reports.start(DiagnosticKind::GenericArity, at) {
+        let name = Excerpt(of.name().as_bytes());
+        self.reports.keep(
+          report
+            .message(format!(
+              "`{name}` is a root operation type by its name, which gives its type parameters \
+               nothing"
+            ))
+            .help(
+              "write the instantiation that is the root in a `schema` definition, or take the type \
+               parameters away",
+            ),
+        );
+      }
       return Ok(());
     }
     let ty = self.closer.plain(def)?;
@@ -369,14 +353,14 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
   }
 
   /// Enters the type that the occurrence `at` writes in a position of `within`, or in none for a
-  /// root, under the arguments of `within`. `named` says that a value stands there.
+  /// root, under the arguments of `within`, and answers it. `named` says that a value stands there.
   fn follow(
     &mut self,
     at: TypeExprId,
     within: Option<RowId>,
     side: Side,
     named: bool,
-  ) -> Result<(), Passed> {
+  ) -> Result<RowId, Passed> {
     let occurrence = self.model.type_expr(at);
     self.at = occurrence.location();
     let ty = self.closer.close(occurrence.ty(), within)?;
@@ -385,7 +369,7 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
       within: within.and_then(|within: RowId| self.closer.rows().def(within)),
     };
     self.enter(ty, side, lead, named);
-    Ok(())
+    Ok(ty)
   }
 
   /// Enters the node of `ty` on `side`, when it is new, and says that a position names it when
@@ -480,12 +464,7 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
 
   /// Notes the entry of the map `node`.
   fn map_entry(&mut self, node: Node) {
-    if let &[key, value] = self.closer.rows().args(node.ty) {
-      let entry = MapEntry {
-        key: key.ty,
-        value,
-        side: node.side,
-      };
+    if let Some(entry) = MapEntry::of(self.model, self.closer.rows(), node.ty, node.side) {
       self.map_entries.entry(entry).or_insert(node.lead.at);
     }
   }
@@ -509,12 +488,14 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
     Ok(())
   }
 
-  /// Follows the type of `member`, under `ty`, unless it is left out: whether it was followed.
-  fn position(&mut self, member: MemberId, ty: RowId, side: Side) -> Result<bool, Passed> {
-    let member = self.model.member(member);
+  /// Follows the type of the member `id`, under `ty`, unless it is left out: whether it was
+  /// followed.
+  fn position(&mut self, id: MemberId, ty: RowId, side: Side) -> Result<bool, Passed> {
+    let member = self.model.member(id);
     self.at = member.location();
     self.closer.charge(1)?;
-    if (self.leaves_out)(member) {
+    let leaves_out = self.leaves_out;
+    if *self.asked.entry(id).or_insert_with(|| leaves_out(member)) {
       return Ok(false);
     }
     if let Some(at) = member.ty() {
@@ -523,12 +504,16 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
     Ok(true)
   }
 
-  /// Enters each interface that `of`, an object or an interface, declares under `ty`.
+  /// Enters each interface that `of`, an object or an interface, declares under `ty`, and notes an
+  /// object under it.
   fn declared(&mut self, ty: RowId, of: Def<'a>) -> Result<(), Passed> {
     for &entry in of.implements() {
       self.at = self.model.type_expr(entry).location();
       self.closer.charge(1)?;
-      self.follow(entry, Some(ty), Side::Output, false)?;
+      let interface = self.follow(entry, Some(ty), Side::Output, false)?;
+      if of.kind() == DefKind::Object {
+        self.implementing.entry(interface).or_default().insert(ty);
+      }
     }
     Ok(())
   }
@@ -575,38 +560,58 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
     Ok(self.declarers.get(&interface).cloned().unwrap_or_default())
   }
 
-  /// Enters the members of the union `ty`, and in a result notes the wrapper of each that is no
-  /// object.
+  /// Enters the members of the union `ty`: for an interface, each object that declares it, since
+  /// GraphQL's unions hold objects alone.
+  ///
+  /// Two members may be one type in GraphQL, though the analysis tells them apart. In a result they
+  /// are one, and in an input they are refused, since a value would not say which of them it is.
   fn union(&mut self, ty: RowId, side: Side) -> Result<(), Passed> {
-    let members = self.flatten(ty)?;
-    for at in members.start..members.end {
-      let FlatMember { ty, union, at } = self.members[at as usize];
+    let mut met: BTreeMap<RowId, TypeExprId> = BTreeMap::new();
+    for FlatMember {
+      ty: member,
+      union,
+      at,
+    } in self.flatten(ty)?
+    {
       let lead = Lead {
         at: self.model.type_expr(at).location(),
         within: self.closer.rows().def(union),
       };
-      if side == Side::Output && self.kind(ty) != Some(DefKind::Object) {
-        self.wrapped.insert(Wrapped { union, at, ty });
+      self.at = lead.at;
+      let kind = self.kind(member);
+      if kind == Some(DefKind::Interface) {
+        for Declarer { object, .. } in self.declaring(member)? {
+          self.closer.charge(1)?;
+          self.enter(object, side, lead, true);
+        }
+        continue;
       }
-      self.enter(ty, side, lead, true);
+      if let Some(&first) = met.get(&member) {
+        if side == Side::Input {
+          self.report_twin(ty, member, lead.at, first);
+        }
+        continue;
+      }
+      met.insert(member, at);
+      if side == Side::Output && kind != Some(DefKind::Object) {
+        self.wrapped.entry(union).or_default().insert(at, member);
+      }
+      self.enter(member, side, lead, true);
     }
     Ok(())
   }
 
   /// The members of the union `union`, in order, found once. One that is a union stands for its own
-  /// members, in its place, and one that is an interface for the objects that declare it. An object
-  /// that comes twice is kept at its first place, and a union that comes twice is not entered
-  /// again.
+  /// members, in its place, and one that comes twice is not entered again.
   ///
   /// A union that is no member of itself leads to finitely many, which the analysis has seen to.
-  fn flatten(&mut self, union: RowId) -> Result<PoolRange, Passed> {
-    if let Some(&found) = self.flat.get(&union) {
-      return Ok(found);
+  fn flatten(&mut self, union: RowId) -> Result<Vec<FlatMember>, Passed> {
+    if let Some(found) = self.flat.get(&union) {
+      return Ok(found.clone());
     }
     let model: &'a Model = self.model;
-    let start = dense(self.members.len());
+    let mut found: Vec<FlatMember> = Vec::new();
     let mut entered: BTreeSet<RowId> = BTreeSet::from([union]);
-    let mut objects: BTreeSet<RowId> = BTreeSet::new();
     let mut levels: Vec<Level> = Vec::new();
     levels.extend(self.level(union));
     while let Some(level) = levels.last_mut() {
@@ -620,47 +625,22 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
       self.at = occurrence.location();
       self.closer.charge(1)?;
       let ty = self.closer.close(occurrence.ty(), Some(union))?;
-      match self.kind(ty) {
-        Some(DefKind::Union) => {
-          if entered.insert(ty)
-            && let Some(level) = self.level(ty)
-            && self.judged(
-              ty,
-              level.def,
-              Lead {
-                at: self.at,
-                within: Some(def),
-              },
-            )?
-          {
-            levels.push(level);
-          }
-        }
-        Some(DefKind::Interface) => {
-          for Declarer { object, .. } in self.declaring(ty)? {
-            self.closer.charge(1)?;
-            if objects.insert(object) {
-              self.members.push(FlatMember {
-                ty: object,
-                union,
-                at,
-              });
-            }
-          }
-        }
-        Some(DefKind::Object) => {
-          if objects.insert(ty) {
-            self.members.push(FlatMember { ty, union, at });
-          }
-        }
-        Some(_) | None => self.members.push(FlatMember { ty, union, at }),
+      if self.kind(ty) != Some(DefKind::Union) {
+        found.push(FlatMember { ty, union, at });
+        continue;
+      }
+      let lead = Lead {
+        at: self.at,
+        within: Some(def),
+      };
+      if entered.insert(ty)
+        && let Some(level) = self.level(ty)
+        && self.judged(ty, level.def, lead)?
+      {
+        levels.push(level);
       }
     }
-    let found = PoolRange {
-      start,
-      end: dense(self.members.len()),
-    };
-    self.flat.insert(union, found);
+    self.flat.insert(union, found.clone());
     Ok(found)
   }
 
@@ -678,51 +658,6 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
   fn kind(&self, ty: RowId) -> Option<DefKind> {
     let def = self.closer.rows().def(ty)?;
     Some(self.model.def(def).kind())
-  }
-
-  /// The side that `ty` stands on where nothing says it: the input side when only an input can hold
-  /// it, for what lies in it under lists, collections and unions, and else the output side.
-  ///
-  /// What a union holds is the analysis's to say, for all its instantiations at once, so this reads
-  /// the parts of `ty` alone and follows no member.
-  fn side_of(&self, ty: RowId) -> Side {
-    let model: &'a Model = self.model;
-    let (rows, unions) = (self.closer.rows(), model.unions());
-    let mut met: BTreeSet<RowId> = BTreeSet::new();
-    let mut pending: Vec<RowId> = vec![ty];
-    while let Some(ty) = pending.pop() {
-      if !met.insert(ty) {
-        continue;
-      }
-      let held = rows.args(ty).iter().map(|arg: &Arg| arg.ty);
-      let Head::Def(def) = rows.head(ty) else {
-        pending.extend(held);
-        continue;
-      };
-      let of = model.def(def);
-      let sides = if of.kind() == DefKind::Union {
-        pending.extend(
-          (0..)
-            .zip(held)
-            .filter(|&(index, _): &(u32, RowId)| unions.holds(def, index))
-            .map(|(_, ty): (u32, RowId)| ty),
-        );
-        unions.refuses(def)
-      } else if of.collection().is_some() {
-        pending.extend(held);
-        Sides::default()
-      } else {
-        Sides::of(of.kind())
-      };
-      // The analysis has refused a union of both.
-      if sides.no_output {
-        return Side::Input;
-      }
-      if sides.no_input {
-        return Side::Output;
-      }
-    }
-    Side::Output
   }
 
   /// Whether the analysis judged `ty`, a type of `def` that `lead` led to: whether `def` does not
@@ -756,60 +691,53 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
   /// Reports `ty`, an instantiation of `def`, which grows, that `lead` led to and that is
   /// written nowhere.
   fn report_unwritten(&mut self, ty: RowId, def: DefId, lead: Lead) {
+    let kind = DiagnosticKind::UnboundedInstantiation;
+    let Some(report) = self.reports.start(kind, lead.at) else {
+      return;
+    };
     let text = ClosedType::new(self.model, self.closer.rows(), ty).to_string();
     let written = Excerpt(text.as_bytes());
     let name = Excerpt(self.model.def(def).name().as_bytes());
     let mut help = format!(
       "only an instantiation that the program writes is judged and lowered: write `{written}` \
-       once, as in `type {name}Alias = {written}`"
+       itself once, as in `type {name}Alias = {written}`, and not by an alias that takes type \
+       arguments"
     );
     if lead.within == Some(def) {
       help
         .push_str("; it leads to a larger one in turn, so leave the member out, or end the growth");
     }
-    let kind = DiagnosticKind::UnboundedInstantiation;
-    let report = Diagnostic::builder(kind.code(), lead.at)
-      .severity(kind.severity())
-      .message(format!(
-        "the instantiation `{written}` of a definition that grows is written nowhere"
-      ))
-      .primary_label("this derives it")
-      .help(help)
-      .build();
-    self.report(lead.at, kind, report);
+    self.reports.keep(
+      report
+        .message(format!(
+          "the instantiation `{written}` of a definition that grows is written nowhere"
+        ))
+        .primary_label("this derives it")
+        .help(help),
+    );
   }
 
-  /// Reports that the budget is passed, at the occurrence being followed.
-  fn report_passed(&mut self) {
-    let kind = DiagnosticKind::ResourceLimit;
-    let report = Diagnostic::builder(kind.code(), self.at)
-      .severity(kind.severity())
-      .message(format!(
-        "the lowering makes more rows than `Lowering::with_max_rows`, {}, admits",
-        self.closer.max()
-      ))
-      .primary_label(kind.title())
-      .help(
-        "raise the bound with `Lowering::with_max_rows`, or leave members out with \
-         `Lowering::without`",
-      )
-      .build();
-    self.report(self.at, kind, report);
-  }
-
-  /// Keeps `report`, of `kind` and at `at`, unless one of its code was said there: many
-  /// instantiations may repeat one mistake.
-  fn report(&mut self, at: Location, kind: DiagnosticKind, report: Diagnostic) {
-    let new = at.span().is_none_or(|span: SimpleSpan| {
-      self.said.insert(Said {
-        source: at.source(),
-        start: span.start(),
-        end: span.end(),
-        kind,
-      })
-    });
-    if new {
-      self.reports.report(report);
-    }
+  /// Reports that the member at `at` of the union `union`, which an input holds, is `member`, as
+  /// the one at `first` is.
+  fn report_twin(&mut self, union: RowId, member: RowId, at: Location, first: TypeExprId) {
+    let Some(report) = self.reports.start(DiagnosticKind::LoweredNameCollision, at) else {
+      return;
+    };
+    let rows = self.closer.rows();
+    let member = ClosedType::new(self.model, rows, member).to_string();
+    let union = ClosedType::new(self.model, rows, union).to_string();
+    let (member, union) = (Excerpt(member.as_bytes()), Excerpt(union.as_bytes()));
+    self.reports.keep(
+      report
+        .message(format!(
+          "`{member}` is a member of `{union}` twice in GraphQL, where an input could not say \
+           which of the two it is"
+        ))
+        .label(
+          self.model.type_expr(first).location(),
+          "the other member is here",
+        )
+        .help("keep one of the two: they differ by a `!` that GraphQL does not tell apart"),
+    );
   }
 }

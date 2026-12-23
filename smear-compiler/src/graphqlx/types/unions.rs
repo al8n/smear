@@ -147,7 +147,7 @@ impl Sides {
   }
 
   /// What either refuses.
-  const fn with(self, other: Self) -> Self {
+  pub(crate) const fn with(self, other: Self) -> Self {
     Self {
       no_input: self.no_input || other.no_input,
       no_output: self.no_output || other.no_output,
