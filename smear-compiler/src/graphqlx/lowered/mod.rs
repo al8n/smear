@@ -9,13 +9,21 @@ use super::{
   analysis::Analysis,
   builtin::{ALIASES, BuiltinAlias, BuiltinName, Target},
   diagnostic::Diagnostics,
-  id::{TyId, TypeExprId},
-  model::{Def, Member, Model, NamedTy, Origin, TyKind, TypeExpr, TypeExprKind},
+  id::{DefId, MemberId, TyId, TypeExprId},
+  model::{
+    Def, Member, Model, NamedTy, Origin, Path, TyKind, TypeExpr, TypeExprKind, TypeParamRef,
+  },
 };
+
+use closed::RowId;
+use names::{Around, Called, Named, Of, Position};
+use walk::{FlatMember, MapEntry};
 
 pub use closed::{ClosedArg, ClosedType};
 
 mod closed;
+mod names;
+mod reports;
 mod shows;
 mod walk;
 
@@ -28,9 +36,26 @@ const MAX_ROWS: u32 = 1 << 20;
 /// that [`with_type`](Self::with_type) adds. It is reached through the types of fields, of their
 /// arguments and of input fields, through `implements` entries and the members of unions, and
 /// through what a list, a set, a map and a `NonZero` hold; and an object that has no type parameter
-/// is reached through an interface it declares, where a field, an argument or another type holds
-/// that interface. A definition that takes type arguments is a type for each set of them that is
-/// reached.
+/// is reached through an interface it declares, where a field or another type holds that interface,
+/// or [`with_type`](Self::with_type) adds it. A definition that takes type arguments is a type for
+/// each set of them that is reached.
+///
+/// # Names
+///
+/// A definition with no type argument has its own name, whatever its module is. An instantiation's
+/// is put together, as [`instance_name`] does, with GraphQL's names for its scalars:
+///
+/// | The type | Its name |
+/// |---|---|
+/// | `Page<User>` | `PageUser` |
+/// | `Box<User!>`, where the `!` tells two types apart | `BoxUserNonNull` |
+/// | `Page<i32>`, `Page<u64>` | `PageInt`, `PageU64` |
+/// | the member `i32` of the union `Found`, in a result | `FoundInt`, an object around it |
+/// | the union `Id`, where an input holds it | `IdInput`, unless only an input can hold it |
+/// | an entry of `HashMap<string, i32>` | `StringIntEntry`, and in an input `StringIntEntryInput` |
+/// | `u64`, `bytes`, which GraphQL has not | `U64`, `Bytes` |
+///
+/// Two types of one name are refused, as is a made-up name of more than 255 octets.
 ///
 /// # Budgets
 ///
@@ -38,7 +63,8 @@ const MAX_ROWS: u32 = 1 << 20;
 /// instantiations. [`with_max_rows`](Self::with_max_rows) bounds what is made of it. A row is spent
 /// for each closed type put together, and for each of its arguments; for each type reached; and for
 /// each field, argument, input field, `implements` entry and member of a union that is looked at,
-/// in each type that has it. Past it the answer is a
+/// in each type that has it, an interface among a union's members counting once for each object.
+/// Past it the answer is a
 /// [`ResourceLimit`](super::DiagnosticKind::ResourceLimit).
 #[derive(Clone)]
 pub struct Lowering<F = fn(Member<'_>) -> bool> {
@@ -99,7 +125,10 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
 
   /// Adds `ty` as a root: a closed type that the program writes, as one of
   /// [`Model::instantiations`] is, which no root reaches. An input object stands on the input side,
-  /// as does a union that only an input can hold, and any other type on the output side.
+  /// as does what only an input can hold, such as a union or a list of one, and any other type on
+  /// the output side. So a type that both can hold, an enum or a union of scalars, is added to the
+  /// results alone: the input form of such a union is there only where an argument reaches it. An
+  /// interface comes with the objects that declare it and have no type parameter.
   ///
   /// [`lower`](Self::lower) panics when `ty` is not of the analysis, as [`Model::ty`] does, and
   /// when it names a type parameter.
@@ -123,7 +152,9 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
   ///
   /// The analysis judges each instantiation that the program writes, and those that these lead to
   /// through definitions that do not grow. Any other that is reached is refused, as an
-  /// [`UnboundedInstantiation`](super::DiagnosticKind::UnboundedInstantiation).
+  /// [`UnboundedInstantiation`](super::DiagnosticKind::UnboundedInstantiation). A root that the
+  /// schema presumes by its name and that has type parameters, `type Query<T>`, is a
+  /// [`GenericArity`](super::DiagnosticKind::GenericArity): nothing writes its type arguments.
   ///
   /// # Panics
   ///
@@ -138,7 +169,7 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
     let reached = walk::walk(analysis, &self.leaves_out, &further, self.max_rows)?;
     Ok(Lowered {
       model,
-      reached,
+      named: names::name(model, reached, analysis.ceiling())?,
       warnings: Diagnostics::from_iter([]),
     })
   }
@@ -190,29 +221,296 @@ fn defined(model: &Model, mut ty: TyId) -> Location {
 }
 
 /// A schema in GraphQL: its types, by name, and what each is in GraphQLx.
+///
+/// # Examples
+///
+/// ```
+/// use smear_compiler::graphqlx::{
+///   Layout, Limits, Lowering, Options, Package, SourceFile, Stands, Tier, analyze,
+/// };
+///
+/// let root = Package::new("app", Layout::Flat, Tier::Std).with_files([SourceFile::new(
+///   "schema.graphqlx",
+///   "type Page<T> { items: [T!]! } type User { id: ID! } type Query { users: Page<User> n: u64 }",
+/// )]);
+/// let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
+/// let lowered = Lowering::new().lower(&analysis).expect("GraphQL can say all of it");
+///
+/// let names: Vec<&str> = lowered.types().map(|ty| ty.name()).collect();
+/// assert_eq!(names, ["PageUser", "User", "Query", "U64"]);
+///
+/// let page = lowered.named("PageUser").expect("a field holds it");
+/// let Stands::Type(ty) = page.stands_for() else { panic!("a definition with its arguments") };
+/// assert_eq!(ty.to_string(), "Page<User>");
+/// assert!(page.member("items").is_some());
+/// ```
 pub struct Lowered<'a> {
   /// The model it was made of.
   model: &'a Model,
-  /// What its roots reach.
-  reached: walk::Reached,
+  /// The types that its roots reach.
+  named: Named<'a>,
   /// What is no error.
   warnings: Diagnostics,
 }
 
 impl Lowered<'_> {
+  /// Every type, in the order of the text: those of each definition in the model's order, its
+  /// instantiations by their names, and a union's wrappers and its input form behind it; then the
+  /// entries of maps, and then the scalars that GraphQL has none of, both by their names. GraphQL's
+  /// own scalars are none of them.
+  #[inline]
+  pub fn types(&self) -> impl ExactSizeIterator<Item = LoweredType<'_>> + '_ {
+    (0..self.named.types.len()).map(|at: usize| LoweredType { lowered: self, at })
+  }
+
+  /// The type that GraphQL calls `name`; `None` for its own scalars.
+  pub fn named(&self, name: &str) -> Option<LoweredType<'_>> {
+    let types = &self.named.types;
+    let place = self
+      .named
+      .by_name
+      .binary_search_by(|&at: &usize| (*types[at].name).cmp(name))
+      .ok()?;
+    let at = *self.named.by_name.get(place)?;
+    Some(LoweredType { lowered: self, at })
+  }
+
+  /// What GraphQL calls `ty` where a result, or an input, holds it: `Int` for `i32`, and the name
+  /// of its entry for a map, which is a list of them. A `NonZero` is called as what it holds is.
+  /// `None` for a list and a set, which have no name, and for a type that no root reaches there.
+  pub fn name_of(&self, ty: ClosedType<'_>, side: Side) -> Option<&str> {
+    let mut ty = ty.row_in(&self.named.closed.rows)?;
+    if self.named.closed.rows.def(ty) == Some(self.model.builtins().non_zero()) {
+      ty = self.named.closed.rows.args(ty).first()?.ty;
+    }
+    Some(match *self.named.called.get(&Position { ty, side })? {
+      Called::Type(at) => &*self.named.types.get(at)?.name,
+      Called::Specified(name) => name,
+    })
+  }
+
+  /// `ty`, a type the program writes, as this lowering has it: `None` when it was not met, neither
+  /// by itself nor as an argument, and when it names a type parameter.
+  ///
+  /// # Panics
+  ///
+  /// When `ty` is not of the analysis, as [`Model::ty`] does.
+  pub fn closed(&self, ty: TyId) -> Option<ClosedType<'_>> {
+    let row = self.named.closed.find(self.model, ty)?;
+    Some(self.closed_type(row))
+  }
+
   /// What is no error.
   #[inline]
   pub const fn warnings(&self) -> &Diagnostics {
     &self.warnings
+  }
+
+  /// The type of `row`.
+  fn closed_type(&self, row: RowId) -> ClosedType<'_> {
+    ClosedType::new(self.model, &self.named.closed.rows, row)
   }
 }
 
 impl core::fmt::Debug for Lowered<'_> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("Lowered")
-      .field("reached", &self.reached.nodes.len())
+      .field("types", &self.named.types.len())
       .field("warnings", &self.warnings)
       .finish_non_exhaustive()
+  }
+}
+
+/// One type of the lowered schema.
+///
+/// `Copy`: it borrows the [`Lowered`].
+#[derive(Clone, Copy)]
+pub struct LoweredType<'l> {
+  /// The schema.
+  lowered: &'l Lowered<'l>,
+  /// Its place among the types.
+  at: usize,
+}
+
+impl<'l> LoweredType<'l> {
+  /// What GraphQL calls it.
+  #[inline]
+  pub fn name(&self) -> &'l str {
+    &self.row().name
+  }
+
+  /// Where it comes from: the definition's name for a definition with no argument, the member for a
+  /// wrapper, and else the occurrence that reached it first.
+  #[inline]
+  pub fn location(&self) -> Location {
+    self.row().at
+  }
+
+  /// What it is in GraphQLx.
+  pub fn stands_for(&self) -> Stands<'l> {
+    let lowered = self.lowered;
+    match self.row().of {
+      Of::Type(row) => Stands::Type(lowered.closed_type(row)),
+      Of::Input(row) => Stands::Input(lowered.closed_type(row)),
+      Of::Wrapper {
+        union,
+        member,
+        value,
+      } => Stands::Wrapper(Wrapper {
+        union: lowered.closed_type(union),
+        member,
+        value: lowered.closed_type(value),
+      }),
+      Of::Entry(MapEntry { key, value, side }) => Stands::Entry(Entry {
+        key: lowered.closed_type(key),
+        value: ClosedArg::new(lowered.closed_type(value.ty), value.non_null),
+        side,
+      }),
+      Of::Scalar(def) => Stands::Scalar(def),
+    }
+  }
+
+  /// The field, input field or enum value of this name: `items` of `PageUser` is `Page`'s own.
+  /// `None` for a member that was left out, and for a type that the lowering made up.
+  pub fn member(&self, name: &str) -> Option<MemberId> {
+    let Of::Type(row) = self.row().of else {
+      return None;
+    };
+    let model = self.lowered.model;
+    let def = model.def(self.lowered.named.closed.rows.def(row)?);
+    def
+      .fields()
+      .into_iter()
+      .chain(def.input_fields())
+      .chain(def.enum_values())
+      .find(|member: &MemberId| model.member(*member).name() == name)
+      .filter(|member: &MemberId| self.lowered.named.left_out.get(member) != Some(&true))
+  }
+
+  /// The members of a union as a result has them, in order: its objects, among them each one of the
+  /// schema that declares an interface which is a member, and the wrapper of each other member.
+  /// Empty for every other type, the input form of a union among them.
+  pub fn union_members(&self) -> impl Iterator<Item = LoweredType<'l>> + use<'l> {
+    let lowered = self.lowered;
+    let members: &'l [FlatMember] = match self.row().of {
+      Of::Type(union) => lowered
+        .named
+        .members
+        .get(&union)
+        .map_or(&[], |members: &Vec<FlatMember>| members.as_slice()),
+      Of::Input(_) | Of::Wrapper { .. } | Of::Entry(_) | Of::Scalar(_) => &[],
+    };
+    members.iter().filter_map(move |member: &FlatMember| {
+      let around = Around {
+        union: member.union,
+        member: member.at,
+      };
+      let place = match lowered.named.wrappers.get(&around) {
+        Some(&at) => at,
+        None => match lowered.named.called.get(&Position {
+          ty: member.ty,
+          side: Side::Output,
+        })? {
+          Called::Type(at) => *at,
+          Called::Specified(_) => return None,
+        },
+      };
+      Some(LoweredType { lowered, at: place })
+    })
+  }
+
+  /// The record of it.
+  fn row(&self) -> &'l names::Type<'l> {
+    &self.lowered.named.types[self.at]
+  }
+}
+
+impl core::fmt::Debug for LoweredType<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("LoweredType")
+      .field("name", &self.name())
+      .field("stands_for", &self.stands_for())
+      .finish()
+  }
+}
+
+/// What a type of the lowered schema is in GraphQLx.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum Stands<'l> {
+  /// A definition, with its arguments. A union's output form is one, and so is the only form of a
+  /// union that no result can hold.
+  Type(ClosedType<'l>),
+  /// The input form of a union that a result could hold too: `IdInput` for `Id`.
+  Input(ClosedType<'l>),
+  /// The object around a member of a union that is no object: `FoundInt`.
+  Wrapper(Wrapper<'l>),
+  /// An entry of a map.
+  Entry(Entry<'l>),
+  /// A scalar that GraphQL has none of: `U64` for `u64`, `Bytes` for `bytes`.
+  Scalar(DefId),
+}
+
+/// The object that holds, in a result, a member of a union that is no object:
+/// [`Stands::Wrapper`]'s payload.
+#[derive(Clone, Copy, Debug)]
+pub struct Wrapper<'l> {
+  /// The union.
+  union: ClosedType<'l>,
+  /// The member.
+  member: TypeExprId,
+  /// The member's type.
+  value: ClosedType<'l>,
+}
+
+impl<'l> Wrapper<'l> {
+  /// The union that writes the member, which may be a member of the one that is used.
+  #[inline]
+  pub const fn union(&self) -> ClosedType<'l> {
+    self.union
+  }
+
+  /// The member, one of the union's [`union_members`](Def::union_members).
+  #[inline]
+  pub const fn member(&self) -> TypeExprId {
+    self.member
+  }
+
+  /// What the wrapper holds.
+  #[inline]
+  pub const fn value(&self) -> ClosedType<'l> {
+    self.value
+  }
+}
+
+/// An entry of a map, one for every map of its key and its value: [`Stands::Entry`]'s payload.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry<'l> {
+  /// The key.
+  key: ClosedType<'l>,
+  /// The value.
+  value: ClosedArg<'l>,
+  /// The side.
+  side: Side,
+}
+
+impl<'l> Entry<'l> {
+  /// The key, which is never null.
+  #[inline]
+  pub const fn key(&self) -> ClosedType<'l> {
+    self.key
+  }
+
+  /// The value.
+  #[inline]
+  pub const fn value(&self) -> ClosedArg<'l> {
+    self.value
+  }
+
+  /// Whether it is an entry of a result or of an input.
+  #[inline]
+  pub const fn side(&self) -> Side {
+    self.side
   }
 }
 
@@ -257,29 +555,65 @@ pub enum Side {
 /// | `[[Point]]` | `pointListList` |
 /// | `Page<User>` | `pageUser` |
 pub fn union_member_key(model: &Model, member: TypeExprId) -> Option<String> {
+  member_key(model, member, |_: TypeParamRef| None, usize::MAX).ok()
+}
+
+/// Why a union's member has no key.
+#[derive(Debug, Clone, Copy)]
+enum NoKey {
+  /// It would be no GraphQL Name, or names what has no name.
+  NoName,
+  /// It would be too long.
+  TooLong,
+}
+
+/// [`union_member_key`] of `member`, with what `argument` answers in place of each type parameter,
+/// when it has `most` octets at most. A name in it that is longer is not read.
+fn member_key<'n>(
+  model: &'n Model,
+  member: TypeExprId,
+  argument: impl Fn(TypeParamRef) -> Option<&'n str>,
+  most: usize,
+) -> Result<String, NoKey> {
   let mut key = String::new();
   // `None` stands after a list's element.
   let mut pending: Vec<Option<TypeExprId>> = vec![Some(member)];
   while let Some(next) = pending.pop() {
-    let Some(part) = next else {
-      push_words(&mut key, "List");
-      continue;
-    };
-    let part = model.type_expr(part);
-    match part.kind() {
-      TypeExprKind::List(element) => pending.extend([None, Some(element)]),
-      TypeExprKind::Named(_) | TypeExprKind::Alias(_) => {
-        let name = part.path()?.segments().last().copied()?;
-        let scalar = written_scalar(model, part);
-        push_words(&mut key, scalar.unwrap_or_else(|| model.name(name)));
-        pending.extend(part.written_args().iter().rev().copied().map(Some));
+    let name = match next {
+      None => "List",
+      Some(part) => {
+        let part = model.type_expr(part);
+        match part.kind() {
+          TypeExprKind::List(element) => {
+            pending.extend([None, Some(element)]);
+            continue;
+          }
+          TypeExprKind::Named(_) | TypeExprKind::Alias(_) => {
+            let name = part
+              .path()
+              .and_then(|path: Path<'n>| path.segments().last().copied())
+              .ok_or(NoKey::NoName)?;
+            pending.extend(part.written_args().iter().rev().copied().map(Some));
+            written_scalar(model, part).unwrap_or_else(|| model.name(name))
+          }
+          TypeExprKind::Param(param) => argument(param).ok_or(NoKey::NoName)?,
+          TypeExprKind::Unresolved => return Err(NoKey::NoName),
+        }
       }
-      TypeExprKind::Param(_) | TypeExprKind::Unresolved => return None,
+    };
+    if name.len() > most {
+      return Err(NoKey::TooLong);
+    }
+    push_words(&mut key, name);
+    if key.len() > most {
+      return Err(NoKey::TooLong);
     }
   }
-  key
-    .starts_with(|first: char| first.is_ascii_alphabetic())
-    .then_some(key)
+  if key.starts_with(|first: char| first.is_ascii_alphabetic()) {
+    Ok(key)
+  } else {
+    Err(NoKey::NoName)
+  }
 }
 
 /// GraphQL's own name of `def`, when it is one of the five scalars that GraphQL names: `Int` for
@@ -331,6 +665,12 @@ impl<'a> NamePart<'a> {
   /// Whether its `!` is told in the name.
   pub const fn with_non_null(self, non_null: bool) -> Self {
     Self { non_null, ..self }
+  }
+
+  /// How many octets it adds to a name.
+  const fn len(self) -> usize {
+    let told = if self.non_null { "NonNull".len() } else { 0 };
+    self.name.len().saturating_add(told)
   }
 
   /// Appends the part to `out`.
