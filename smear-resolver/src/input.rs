@@ -160,6 +160,9 @@ impl<K: Kind> FromIterator<(Utf8Bytes, Written<K>)> for Fields<K> {
 
 /// A Rust type that an argument, or a field of an input object, is read into.
 ///
+/// A reader names one type of the schema, by [`describe`](Self::describe). So no `Input` stands for
+/// whatever was written, which a gateway that hands arguments on would want.
+///
 /// A scalar of the schema's own says its name and reads what was written for it:
 ///
 /// ```
