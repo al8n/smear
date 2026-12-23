@@ -238,11 +238,7 @@ pub(crate) fn unsteady_scalar(
   at: Location,
 ) -> Option<Diagnostic> {
   let mut find = Unsteady::of(path);
-  match route.target() {
-    Target::Type(ty) => find.visit_type(ty),
-    Target::Path(path) => find.visit_path(path),
-    Target::Beside { .. } => {}
-  }
+  find.visit_route(route);
   find.report(def, package, at)
 }
 
@@ -292,6 +288,28 @@ pub(crate) fn unsteady_expr(
   find.report(def, package, at)
 }
 
+/// The report of `route`, the type that a run's plan holds `def` as: `None` when every module of the
+/// tree reads the type alike.
+pub(crate) fn unsteady_held(def: Def<'_>, route: &Route) -> Option<Diagnostic> {
+  let mut find = Unsteady {
+    outside: false,
+    found: None,
+  };
+  find.visit_route(route);
+  let written = find.found?.join("::");
+  let kind = DiagnosticKind::InvalidRustType;
+  Some(
+    Diagnostic::builder(kind.code(), def.location())
+      .severity(kind.severity())
+      .message(format!(
+        "this run's plan holds `{}` as a type that names `{written}`, which two modules may read apart",
+        def.name()
+      ))
+      .help("write the path from the crate, `crate::…`, or from a crate's name, `::…`")
+      .build(),
+  )
+}
+
 /// Finds the first path of a type that two modules may read apart.
 struct Unsteady {
   /// Whether the modules are of two crates.
@@ -301,6 +319,15 @@ struct Unsteady {
 }
 
 impl Unsteady {
+  /// Reads the type of `route`.
+  fn visit_route(&mut self, route: &Route) {
+    match route.target() {
+      Target::Type(ty) => self.visit_type(ty),
+      Target::Path(path) => self.visit_path(path),
+      Target::Beside { .. } => {}
+    }
+  }
+
   /// The search of a string of a package whose items are at `path`.
   fn of(path: &Path) -> Self {
     Self {
