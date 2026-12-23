@@ -135,14 +135,17 @@ fn a_one_of_of_a_stated_package_is_one_too() {
 fn a_type_past_the_ceiling_has_no_layers() {
   let params: Vec<String> = (0..MAX_TYPES).map(|i| format!("T{i}")).collect();
   let text = format!(
-    "type G<{}> {{ v: Int }}\ntype Q {{ g: G<{}> }}\n",
+    "type G<{}> {{ v: Int }}\ntype Q {{ n: Int  g: G<{}> }}\n",
     params.join(", "),
     vec!["Int!"; params.len()].join(", ")
   );
   let analysis = analyze(&[("schema.graphqlx", &text)]);
   let model = analysis.model();
-  let (tables, _) = begin(&analysis, &CodegenOptions::new());
   let member = member_id(model, "^::app::Q", "g");
+  // A run that writes the position stops at it, so only one that leaves it out can ask.
+  let mut plan = Plan::new(&analysis);
+  plan.leave_out(member);
+  let (tables, _) = begin_run(&analysis, &CodegenOptions::new(), &plan);
   let (found, steps) = crate::steps::counted(|| of(model, &tables, member));
   assert_eq!(found, None);
   assert!(steps < 16 * MAX_TYPES as usize, "{steps} steps");
