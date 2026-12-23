@@ -121,6 +121,16 @@ pub const EXEMPTIONS: &[Exemption] = &[
              resolved views, never by aggregates. Its elements are `SchemaError`, which is a \
              contract row and which D2 asserts.",
   },
+  Exemption {
+    path: "smear::analysis::graphqlx::Diagnostics",
+    kind: Kind::Aggregate,
+    element: Some("smear::analysis::graphqlx::Diagnostic"),
+    issue: None,
+    reason: "The ordered list of what an analysis or a lowering reports, which a refused lowering \
+             hands back. A collection is not a diagnostic — it has no code, no primary span and no \
+             severity of its own, and one may be empty — and its elements are `Diagnostic`, which \
+             is a contract row and which D2 asserts.",
+  },
   // ── Unresolved: the resolved view answers ────────────────────────────────────────────────────
   Exemption {
     path: "smear::validator::Diagnostic",

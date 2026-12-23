@@ -103,6 +103,13 @@ const ANALYZED_NAME: &str = "One name, and no document: a definition's, as `Def:
      4 convicts it because neither a part of a name nor a free function over names has a source \
      type to hold.";
 
+/// A key into a lowered schema.
+const LOWERED_KEY: &str = "A key to look up, and no document: the GraphQL name of a type or of a \
+     member, compared with the names of a schema that was analyzed and named before. The schema \
+     owns those as `&str`, whatever type its sources had, and a name that is no UTF-8 is none of \
+     them. Test 3 does not acquit it because `Lowered` borrows the model, which has no source type \
+     to hold.";
+
 /// `ArgumentSource::Variable`'s payload, whose three name parameters are one key space.
 const VARIABLE_NAME: &str = "A variable's name as `ArgumentSource::Variable` carries it: the key \
      the request's `variableValues` are looked up by, which the executor reads out of the \
@@ -622,6 +629,22 @@ pub const EXEMPTIONS: &[Exemption] = &[
     kind: Kind::NotSource,
     issue: None,
     reason: ANALYZED_NAME,
+  },
+  Exemption {
+    module: "smear::analysis::graphqlx::lowered",
+    entry: "Lowered::named",
+    param: "name",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: LOWERED_KEY,
+  },
+  Exemption {
+    module: "smear::analysis::graphqlx::lowered",
+    entry: "LoweredType::member",
+    param: "name",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: LOWERED_KEY,
   },
   // ── The lexer's whole-slice re-cook doors, whose input is one token and not a document ───────
   Exemption {
