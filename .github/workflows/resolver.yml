@@ -74,7 +74,8 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
           cargo +nightly miri setup
-      # Three test binaries, and each has to have run tests: cargo exits 0 on `running 0 tests`.
+      # Three test binaries, and each has to have run tests: cargo exits 0 on `running 0 tests`. Miri
+      # ends a binary at its first defect, and `--no-fail-fast` runs the others behind it.
       - name: Every test passes under Miri
         env:
           FLAG: ${{ matrix.flag }}
@@ -83,7 +84,7 @@ jobs:
           set +e -uo pipefail
           export MIRIFLAGS="$COMMON_FLAGS $FLAG"
           LOG="$(mktemp)"
-          cargo +nightly miri test -p smear-resolver --lib --tests 2>&1 | tee "$LOG"
+          cargo +nightly miri test -p smear-resolver --lib --tests --no-fail-fast 2>&1 | tee "$LOG"
           STATUS=${PIPESTATUS[0]}
           if [ "$STATUS" -ne 0 ]; then
             echo "::error::a test failed under Miri (exit $STATUS)"
