@@ -13,7 +13,7 @@ use vitrina_codegen::ViewSpec;
 
 use crate::{
   DiagnosticKind, GenCx, Generator, Plan, Position, RoleView, RustType, Shape, TypeInfo,
-  externs::unsteady_scalar,
+  externs::{unsteady_held, unsteady_scalar},
   facts::{Facts, TypeKey},
   held::Spelling,
   interfaces::NoValue,
@@ -335,7 +335,15 @@ fn read_held(
       }
       Spelling::Type(spelled) => {
         let text = spelled.to_token_stream().to_string();
-        let parsed = read_route(cx, def, &text, def.location(), tree);
+        let mut parsed = read_route(cx, def, &text, def.location(), tree);
+        let report = match &parsed {
+          ParsedRoute::Ok(route) => unsteady_held(def, route),
+          ParsedRoute::Invalid => None,
+        };
+        if let Some(report) = report {
+          cx.report(report);
+          parsed = ParsedRoute::Invalid;
+        }
         (parsed, compact(&text))
       }
     };

@@ -28,7 +28,9 @@ pub(crate) enum Spelling {
 }
 
 impl HeldType {
-  /// `ty`, spelled so that every module of the tree reads it alike. For a definition with type
+  /// `ty`, spelled so that every module of the tree reads it alike: a path that starts with `self` or
+  /// `super`, or that is one name the base does not know, is `smear::codegen::invalid-rust-type`.
+  /// For a definition with type
   /// parameters it is a bare path, which takes the arguments. The limit of a Rust fragment, 256
   /// bytes, holds for its printed text, which is longer than its source.
   pub fn new(ty: Type) -> Self {

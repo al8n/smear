@@ -145,14 +145,9 @@ impl BuiltInScalar {
       },
       Self::String => shape == LiteralShape::String,
       Self::Boolean => shape == LiteralShape::Boolean,
-      // `ID` accepts both spellings an identifier is written with, and its integer arm is the
-      // *same* range an `Int` literal is allowed to carry in the first place — which is why it
-      // reads the same verdict rather than a `fits_id` of its own.
-      Self::ID => match shape {
-        LiteralShape::String => true,
-        LiteralShape::Int(IntShape { fits_i32, .. }) => fits_i32,
-        _ => false,
-      },
+      // Draft §3.5.5: `ID` accepts any string or integer literal without `Int`'s 32-bit range
+      // bound, and refuses floats (including integer-valued spellings such as `4.0` or `1e2`).
+      Self::ID => matches!(shape, LiteralShape::String | LiteralShape::Int(_)),
     }
   }
 }
@@ -258,19 +253,19 @@ mod tests {
     assert!(!BuiltInScalar::Int.accepts(int(b"2147483648")));
     assert!(BuiltInScalar::Float.accepts(int(b"2147483648")));
 
-    // `ID`'s integer arm is the *same* range, and it is the branch `accepts` reaches only from
-    // inside the range in the case above. A completeness audit forced that arm to `true` and every
-    // gate in the repository stayed green, including a differential oracle over six hundred
-    // documents — apollo-compiler 1.32.0 does not range-check `ID` at all, so nothing differential
-    // can ever see it. These assertions and
-    // `values_of_correct_type_reads_the_whole_coercion_table` in `tests/validator_rules.rs` are
-    // what make the branch reachable by a gate.
+    // Draft §3.5.5: `ID` accepts any integer literal without `Int`'s 32-bit bound, as well as any
+    // string literal, and refuses floats (including integer-valued ones like `4.0` and `1e2`).
+    assert!(BuiltInScalar::ID.accepts(int(b"0")));
+    assert!(BuiltInScalar::ID.accepts(int(b"-0")));
     assert!(BuiltInScalar::ID.accepts(int(b"2147483647")));
     assert!(BuiltInScalar::ID.accepts(int(b"-2147483648")));
-    assert!(!BuiltInScalar::ID.accepts(int(b"2147483648")));
-    assert!(!BuiltInScalar::ID.accepts(int(b"-2147483649")));
-    assert!(!BuiltInScalar::ID.accepts(int(b"99999999999999")));
-    // A *string* `ID` is unbounded, which is what the range arm must not accidentally constrain.
+    assert!(BuiltInScalar::ID.accepts(int(b"2147483648")));
+    assert!(BuiltInScalar::ID.accepts(int(b"-2147483649")));
+    assert!(BuiltInScalar::ID.accepts(int(b"3000000000")));
+    assert!(BuiltInScalar::ID.accepts(int(b"99999999999999")));
+    assert!(!BuiltInScalar::ID.accepts(float(b"4.0")));
+    assert!(!BuiltInScalar::ID.accepts(float(b"1e2")));
+    assert!(!BuiltInScalar::ID.accepts(float(b"1.5")));
     assert!(BuiltInScalar::ID.accepts(LiteralShape::String));
 
     assert!(is_finite(b"1.0"));
@@ -340,13 +335,13 @@ mod tests {
           finite,
           "{written}"
         );
-        // Far out of `Int`'s range, and so of `ID`'s integer arm, finite or not.
+        // Far out of `Int`'s 32-bit range, while `ID` accepts any integer literal (§3.5.5).
         assert!(
           !BuiltInScalar::Int.accepts(int(written.as_bytes())),
           "{written}"
         );
         assert!(
-          !BuiltInScalar::ID.accepts(int(written.as_bytes())),
+          BuiltInScalar::ID.accepts(int(written.as_bytes())),
           "{written}"
         );
       }

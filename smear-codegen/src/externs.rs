@@ -235,16 +235,7 @@ pub(crate) fn unsteady_scalar(
   at: Location,
 ) -> Option<Diagnostic> {
   let outside = path.leading_colon.is_some();
-  let mut find = Unsteady {
-    outside,
-    found: None,
-  };
-  match route.target() {
-    Target::Type(ty) => find.visit_type(ty),
-    Target::Path(path) => find.visit_path(path),
-    Target::Beside { .. } => {}
-  }
-  let segments = find.found?;
+  let segments = first_unsteady(route, outside)?;
   let written = segments.join("::");
   let message = if segments.first().is_some_and(|first| first == "crate") {
     format!(
@@ -269,6 +260,37 @@ pub(crate) fn unsteady_scalar(
       ))
       .build(),
   )
+}
+
+/// The report of `route`, the type that a run's plan holds `def` as: `None` when every module of the
+/// tree reads the type alike.
+pub(crate) fn unsteady_held(def: Def<'_>, route: &Route) -> Option<Diagnostic> {
+  let written = first_unsteady(route, false)?.join("::");
+  let kind = DiagnosticKind::InvalidRustType;
+  Some(
+    Diagnostic::builder(kind.code(), def.location())
+      .severity(kind.severity())
+      .message(format!(
+        "this run's plan holds `{}` as a type that names `{written}`, which two modules may read apart",
+        def.name()
+      ))
+      .help("write the path from the crate, `crate::…`, or from a crate's name, `::…`")
+      .build(),
+  )
+}
+
+/// The first path of `route`'s type that two modules, of two crates when `outside`, may read apart.
+fn first_unsteady(route: &Route, outside: bool) -> Option<Vec<String>> {
+  let mut find = Unsteady {
+    outside,
+    found: None,
+  };
+  match route.target() {
+    Target::Type(ty) => find.visit_type(ty),
+    Target::Path(path) => find.visit_path(path),
+    Target::Beside { .. } => {}
+  }
+  find.found
 }
 
 /// Finds the first path of a type that two modules may read apart.
