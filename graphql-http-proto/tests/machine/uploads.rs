@@ -392,7 +392,9 @@ fn a_disk_that_fails() {
       harness.spool(SpoolMode::FailsAt { octets: 5_000, e });
       harness.reader(0, Reader::AfterStart { number: 1 });
     });
-    assert_eq!(ends(&harness), [Err(error), Ok(())]);
+    // The second file ends first: the whole form is read at its reader's demand, and the disk
+    // reports only afterwards.
+    assert_eq!(ends(&harness), [Ok(()), Err(error)]);
     assert_eq!(harness.content(starts(&harness)[1]), b"bye");
     assert_eq!(discards(&harness), 1);
     assert_eq!(statuses(&harness), [200]);
