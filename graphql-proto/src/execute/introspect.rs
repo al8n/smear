@@ -92,10 +92,11 @@ use crate::{
   ArgumentSource, Values,
   collect::{Visits, byte_units},
   error::{ArgumentRef, FieldBudget, FieldCoordinate, Raw},
+  hold::{Hold, TOKEN},
   response::{Entity, FlatRun, Key, MetaKind, MetaLeaf, NONE, State, TypeMember, TypeRef},
 };
 
-use super::{Coercion, Executor, Mark};
+use super::{Coercion, ExecState, Mark};
 
 // `std` as well as `test`: its cases read the crate's counting allocator, which only a `std` build
 // of its tests installs.
@@ -143,19 +144,20 @@ impl Pending {
   };
 }
 
-impl<'a, S, V> Executor<'a, S, V>
+impl<'h, S, V, H> ExecState<'h, S, V, H>
 where
-  S: AsRef<[u8]>,
+  S: AsRef<[u8]> + 'h,
   V: Values,
+  H: Hold<'h, S>,
 {
   /// Whether `sym` on `object_type` is one of the two meta-fields only the query root type has.
   ///
   /// The symbols first, because they are what an ordinary field fails on: two integer comparisons,
-  /// and the root is read only for a field that is spelled `__schema` or `__type`.
+  /// and the cached root type is tested only for a field that is spelled `__schema` or `__type`.
   #[inline]
   pub(super) fn answers_at_root(&self, object_type: TypeId, sym: Sym) -> bool {
     (Some(sym) == self.schema_field || Some(sym) == self.type_field)
-      && self.schema.root(RootOperation::Query) == Some(object_type)
+      && self.query_root == Some(object_type)
   }
 
   /// Answers every draft §4 placeholder `expand` committed under `object`, and every meta object
@@ -164,28 +166,53 @@ where
   /// `object_type` is the object's concrete type. Only the query root type can hold a placeholder
   /// that is not itself under a meta object, so any other type returns at once and an ordinary
   /// object pays one comparison.
-  pub(super) fn introspect(&mut self, ctx: &mut V, object: u32, object_type: TypeId) {
-    if self.schema.root(RootOperation::Query) != Some(object_type)
-      || self.slots[object as usize].discarded
-    {
+  #[inline]
+  pub(super) fn introspect<'r>(
+    &mut self,
+    holder: &'r H,
+    ctx: &mut V,
+    object: u32,
+    object_type: TypeId,
+  ) where
+    'h: 'r,
+  {
+    if self.query_root != Some(object_type) || self.slots[object as usize].discarded {
       return;
     }
+    self.introspect_query_root(holder, ctx, object);
+  }
+
+  fn introspect_query_root<'r>(&mut self, holder: &'r H, ctx: &mut V, object: u32)
+  where
+    'h: 'r,
+  {
+    let schema = H::get(holder.schema(TOKEN), TOKEN);
     let mut pending = Pending::EMPTY;
-    self.answer_fields(ctx, object, &mut pending);
+    self.answer_fields(holder, ctx, object, &mut pending);
     while let Some(meta_object) = self.next_pending(&mut pending) {
       // Discarded after it was queued: a refusal under a sibling reached an ancestor, and nothing
       // may be created under a discarded position.
       if self.slots[meta_object as usize].discarded {
         continue;
       }
-      self.merge_selection_sets(meta_object);
-      let _ = self.expand(ctx, meta_object);
+      let FlatRun { start, len } = self.meta[meta_object as usize].merged;
+      if len == 1 {
+        let field = holder.load(self.merged[start as usize], TOKEN);
+        if let Some(set) = H::project_opt(field, |field| field.selection_set(), TOKEN) {
+          let _ = self.expand_set(holder, schema, ctx, meta_object, set);
+        } else {
+          self.settle_pending(meta_object, 0);
+        }
+      } else {
+        self.merge_selection_sets(holder, meta_object);
+        let _ = self.expand(holder, schema, ctx, meta_object);
+      }
       // A refused collection has already failed the object, and restored what it committed.
       if self.slots[meta_object as usize].discarded {
         continue;
       }
       self.slots[meta_object as usize].state = State::Expanded;
-      self.answer_fields(ctx, meta_object, &mut pending);
+      self.answer_fields(holder, ctx, meta_object, &mut pending);
     }
   }
 
@@ -194,12 +221,16 @@ where
   ///
   /// A list element shares its field's metadata, so an element of `types` collects the
   /// sub-selections of every `types` selection merged into that response key.
-  fn merge_selection_sets(&mut self, slot: u32) {
+  fn merge_selection_sets<'r>(&mut self, holder: &'r H, slot: u32)
+  where
+    'h: 'r,
+  {
     let FlatRun { start, len } = self.meta[slot as usize].merged;
     self.scratch_sets.clear();
-    for field in &self.merged[start as usize..(start + len) as usize] {
-      if let Some(set) = field.selection_set() {
-        self.scratch_sets.push(set);
+    for &field in &self.merged[start as usize..(start + len) as usize] {
+      let field = holder.load(field, TOKEN);
+      if let Some(set) = H::project_opt(field, |field| field.selection_set(), TOKEN) {
+        self.scratch_sets.push(H::store(set, TOKEN));
       }
     }
   }
@@ -208,14 +239,17 @@ where
   ///
   /// Stops when one of them takes `object` with it: a non-null meta field that fails propagates,
   /// and the siblings after it are already discarded by the time this would reach them.
-  fn answer_fields(&mut self, ctx: &mut V, object: u32, pending: &mut Pending) {
+  fn answer_fields<'r>(&mut self, holder: &'r H, ctx: &mut V, object: u32, pending: &mut Pending)
+  where
+    'h: 'r,
+  {
     let mut child = self.slots[object as usize].first_child;
     while child != NONE {
       // Read first: answering a child may restore positions created under it, but never a sibling
       // `expand` created before any of them.
       let next = self.slots[child as usize].next_sibling;
       if let State::MetaField(of) = self.slots[child as usize].state {
-        self.answer(ctx, child, of, pending);
+        self.answer(holder, ctx, child, of, pending);
         if self.slots[object as usize].discarded {
           return;
         }
@@ -229,15 +263,18 @@ where
   /// Dispatched on the meta-schema's own spelling of the field, which `expand` found in the meta
   /// type's field table — so a field no arm names is one the meta-schema declares and draft §4 does
   /// not, and `null` is the answer that invents nothing.
-  fn answer(&mut self, ctx: &mut V, slot: u32, of: Entity, pending: &mut Pending) {
-    let schema = self.schema;
+  fn answer<'r>(&mut self, holder: &'r H, ctx: &mut V, slot: u32, of: Entity, pending: &mut Pending)
+  where
+    'h: 'r,
+  {
+    let schema = H::get(holder.schema(TOKEN), TOKEN);
     let field = schema.name(self.meta[slot as usize].field_sym);
     let answer = match of {
       // `__schema` and `__type` are fields of the query root type, answered as fields of the
       // schema itself; `__Schema` has neither, so the two arms cannot meet a field of its own.
       Entity::Schema => match field {
         builtin::SCHEMA_FIELD => Answer::Object(Entity::Schema),
-        builtin::TYPE_FIELD => match self.named_type(ctx, slot) {
+        builtin::TYPE_FIELD => match self.named_type(holder, ctx, slot) {
           Some(answer) => answer,
           None => return,
         },
@@ -256,7 +293,7 @@ where
         "mutationType" => root(schema, RootOperation::Mutation),
         "subscriptionType" => root(schema, RootOperation::Subscription),
         "directives" => {
-          let Some(include) = self.include_deprecated(ctx, slot) else {
+          let Some(include) = self.include_deprecated(holder, ctx, slot) else {
             return;
           };
           let meta = schema.directive_meta();
@@ -273,7 +310,7 @@ where
         }
         _ => Answer::Null,
       },
-      Entity::Type(ty) => return self.answer_type(ctx, slot, ty, field, pending),
+      Entity::Type(ty) => return self.answer_type(holder, ctx, slot, ty, field, pending),
       Entity::Field(TypeMember { owner, at }) => {
         let (Some(def), Some(meta)) = (
           schema.fields_of(owner).get(at as usize),
@@ -284,7 +321,7 @@ where
         match field {
           "name" => Answer::Leaf(MetaLeaf::Name(def.name())),
           "description" => text(meta.description()),
-          "args" => return self.arguments(ctx, slot, def.args(), pending),
+          "args" => return self.arguments(holder, ctx, slot, def.args(), pending),
           "type" => Answer::Object(Entity::Type(TypeRef::of(def.ty()))),
           "isDeprecated" => Answer::Leaf(MetaLeaf::Bool(meta.deprecation().is_deprecated())),
           "deprecationReason" => text(meta.deprecation().reason()),
@@ -339,7 +376,7 @@ where
               Some(Element::Leaf(MetaLeaf::Location(location)))
             });
           }
-          "args" => return self.arguments(ctx, slot, def.args(), pending),
+          "args" => return self.arguments(holder, ctx, slot, def.args(), pending),
           "isRepeatable" => Answer::Leaf(MetaLeaf::Bool(def.is_repeatable())),
           "isDeprecated" => Answer::Leaf(MetaLeaf::Bool(meta.deprecation().is_deprecated())),
           "deprecationReason" => text(meta.deprecation().reason()),
@@ -364,19 +401,22 @@ where
   /// first, once, on every `__Type` — a scalar, which has none of the three lists, and a wrapper
   /// reference as much as the kind that has the list — and a `null` for it is a field error on all
   /// of them. Only then does the kind choose between the list and `null`.
-  fn answer_type(
+  fn answer_type<'r>(
     &mut self,
+    holder: &'r H,
     ctx: &mut V,
     slot: u32,
     ty: TypeRef,
     field: &str,
     pending: &mut Pending,
-  ) {
-    let schema = self.schema;
+  ) where
+    'h: 'r,
+  {
+    let schema = H::get(holder.schema(TOKEN), TOKEN);
     // Before the wrapper branch and before the kind is looked at, for the reason above. The other
     // fields declare no such argument, so `include` is not read for them.
     let include = if matches!(field, "fields" | "enumValues" | "inputFields") {
-      let Some(include) = self.include_deprecated(ctx, slot) else {
+      let Some(include) = self.include_deprecated(holder, ctx, slot) else {
         return;
       };
       include
@@ -485,11 +525,20 @@ where
 
   /// `__Field.args` or `__Directive.args`: an argument group, in declaration order, filtered by
   /// `includeDeprecated`.
-  fn arguments(&mut self, ctx: &mut V, slot: u32, args: Range32, pending: &mut Pending) {
-    let Some(include) = self.include_deprecated(ctx, slot) else {
+  fn arguments<'r>(
+    &mut self,
+    holder: &'r H,
+    ctx: &mut V,
+    slot: u32,
+    args: Range32,
+    pending: &mut Pending,
+  ) where
+    'h: 'r,
+  {
+    let Some(include) = self.include_deprecated(holder, ctx, slot) else {
       return;
     };
-    let schema = self.schema;
+    let schema = H::get(holder.schema(TOKEN), TOKEN);
     let start = args.start();
     let meta = schema.input_meta(args);
     self.list(
@@ -619,27 +668,36 @@ where
   /// the request did not supply, is the default, read as `false` here rather than off the literal
   /// [`ArgumentSource::SchemaDefault`] carries. An explicit `null` — written, or a variable's value
   /// — is draft §6.4.1 step 5.i.i's field error, which
-  /// [`coerce_arguments`](Executor::coerce_arguments) has raised before this reads anything, so no
+  /// [`coerce_arguments`](ExecState::coerce_arguments) has raised before this reads anything, so no
   /// `null` reaches the match below. A variable is read through [`Values::as_bool`], as `@skip`'s
   /// is.
   ///
   /// Every site that declares the argument asks for it before it chooses an answer, and not only
   /// when the answer will be a list: `answer_type` asks for the three `__Type` lists on every type,
   /// so a `null` is a field error wherever it is written.
-  fn include_deprecated(&mut self, ctx: &mut V, slot: u32) -> Option<bool> {
-    if self.coerce_arguments(ctx, slot) != Coercion::Coerced {
+  fn include_deprecated<'r>(&mut self, holder: &'r H, ctx: &mut V, slot: u32) -> Option<bool>
+  where
+    'h: 'r,
+  {
+    if self.coerce_arguments(holder, ctx, slot) != Coercion::Coerced {
       return None;
     }
-    let read = match self.scratch_args.first().map(|argument| &argument.source) {
+    let read = match self
+      .scratch_args
+      .first()
+      .map(|argument| argument.stored_source(TOKEN))
+    {
       None | Some(ArgumentSource::SchemaDefault(_)) => Some(false),
-      Some(ArgumentSource::Literal(InputValue::Boolean(literal))) => Some(literal.value()),
-      Some(ArgumentSource::Variable(v)) => ctx.as_bool(v.value()),
-      Some(ArgumentSource::Literal(_)) => None,
+      Some(ArgumentSource::Literal(literal)) => match &*holder.load(*literal, TOKEN) {
+        InputValue::Boolean(literal) => Some(literal.value()),
+        _ => None,
+      },
+      Some(ArgumentSource::Variable(v)) => ctx.as_bool(v.value_ref()),
     };
     // The values are this walk's to drop: it is their only reader, and it has read them.
     self.retire_arguments();
     if read.is_none() {
-      self.refuse_argument(slot);
+      self.refuse_argument(holder, slot);
     }
     read
   }
@@ -652,16 +710,26 @@ where
   /// string, and `__type` raises rather than looking up a name nobody wrote. A variable is read
   /// through [`Values::as_str`]. A name no type has answers `null`, with no error — draft §4.4's
   /// own answer for it.
-  fn named_type(&mut self, ctx: &mut V, slot: u32) -> Option<Answer> {
-    if self.coerce_arguments(ctx, slot) != Coercion::Coerced {
+  fn named_type<'r>(&mut self, holder: &'r H, ctx: &mut V, slot: u32) -> Option<Answer>
+  where
+    'h: 'r,
+  {
+    if self.coerce_arguments(holder, ctx, slot) != Coercion::Coerced {
       return None;
     }
-    let schema = self.schema;
-    let read = match self.scratch_args.first().map(|argument| &argument.source) {
-      Some(ArgumentSource::Literal(InputValue::String(literal))) => {
-        literal_type(schema, literal.source().as_ref(), &mut self.visits)
-      }
-      Some(ArgumentSource::Variable(v)) => match ctx.as_str(v.value()) {
+    let schema = H::get(holder.schema(TOKEN), TOKEN);
+    let read = match self
+      .scratch_args
+      .first()
+      .map(|argument| argument.stored_source(TOKEN))
+    {
+      Some(ArgumentSource::Literal(literal)) => match &*holder.load(*literal, TOKEN) {
+        InputValue::String(literal) => {
+          literal_type(schema, literal.source().as_ref(), &mut self.visits)
+        }
+        _ => Read::Invalid,
+      },
+      Some(ArgumentSource::Variable(v)) => match ctx.as_str(v.value_ref()) {
         Some(name) if self.visits.take_bytes(name.len()) => {
           Read::Named(schema.type_by_name(name.as_bytes()).map(|(id, _)| id))
         }
@@ -677,7 +745,7 @@ where
       Read::Named(Some(id)) => Some(Answer::Object(Entity::Type(TypeRef::named(id)))),
       Read::Named(None) => Some(Answer::Null),
       Read::Invalid => {
-        self.refuse_argument(slot);
+        self.refuse_argument(holder, slot);
         None
       }
       Read::Refused => {
@@ -689,8 +757,11 @@ where
 
   /// Raises draft §6.4.1 step 5.j's field error for the one argument of the meta field at `slot`,
   /// located at the value the document wrote for it.
-  fn refuse_argument(&mut self, slot: u32) {
-    let Some(argument) = self.declared_argument(slot) else {
+  fn refuse_argument<'r>(&mut self, holder: &'r H, slot: u32)
+  where
+    'h: 'r,
+  {
+    let Some(argument) = self.declared_argument(holder, slot) else {
       // Unreachable against a meta-schema that declares the argument, which every schema this
       // crate builds does. Without one there was no value to refuse, so the position is answered
       // as a field with no argument would be — `null`, or step 1's error where null is not allowed
@@ -702,12 +773,13 @@ where
       self.slots[slot as usize].state = State::Null;
       return;
     };
+    let arg_name = argument.name();
     let raw = Raw::ArgumentCoercion(ArgumentRef {
       field: self.meta[slot as usize].field_sym,
-      argument: argument.name(),
+      argument: arg_name,
       ty: argument.ty(),
     });
-    match self.written_value(slot, argument.name()) {
+    match self.written_value(holder, slot, arg_name) {
       Some(location) => self.fail_at(slot, raw, location),
       None => self.fail(slot, raw),
     }
@@ -729,8 +801,11 @@ where
 
   /// The single argument the meta field at `slot` declares: `includeDeprecated`, or `__type`'s
   /// `name`.
-  fn declared_argument(&self, slot: u32) -> Option<&'a InputValueDef> {
-    let schema: &'a Schema = self.schema;
+  fn declared_argument<'r>(&self, holder: &'r H, slot: u32) -> Option<&'r InputValueDef>
+  where
+    'h: 'r,
+  {
+    let schema = H::get(holder.schema(TOKEN), TOKEN);
     let meta = &self.meta[slot as usize];
     let definition = schema.field(meta.parent_type, meta.field_sym)?;
     schema.inputs(definition.args()).first()
@@ -741,10 +816,13 @@ where
   /// The scan stops at the first entry spelled like the argument, which is the entry draft §6.4.1's
   /// scan stopped at — so it reads only entries that scan already paid for, once more, on a path
   /// taken at most once per position.
-  fn written_value(&self, slot: u32, argument: Sym) -> Option<SimpleSpan> {
-    let name = self.schema.name_bytes(argument);
-    self.meta[slot as usize]
-      .field?
+  fn written_value<'r>(&self, holder: &'r H, slot: u32, argument: Sym) -> Option<SimpleSpan>
+  where
+    'h: 'r,
+  {
+    let name = H::get(holder.schema(TOKEN), TOKEN).name_bytes(argument);
+    let field = holder.load(self.meta[slot as usize].field?, TOKEN);
+    field
       .arguments()?
       .arguments()
       .iter()

@@ -305,6 +305,19 @@ pub const EXEMPTIONS: &[Exemption] = &[
              back the substrate's own enum, which is the machine-readable part a code would \
              otherwise have carried.",
   },
+  // ── The owned holder's door: a refusal of the source text a caller handed it ────────────────
+  Exemption {
+    path: "smear::proto::NotUtf8",
+    kind: Kind::Verdict,
+    element: None,
+    issue: None,
+    reason: "Why `Owned::new` refused to build a holder: the source text the caller handed it, \
+             beside a document the caller had already parsed, is not UTF-8. Its subject is a value \
+             the caller assembled rather than a span of a document this crate parsed, which is the \
+             class `MintError` records, so `Diagnose::primary` would have to invent a position \
+             for a refusal about the whole value. It carries nothing but the refusal, and nothing \
+             in this crate puts it in a response.",
+  },
   // ── §6 execution — al8n/smear#126 phase D ────────────────────────────────────────────────────
   //
   // The two are recorded separately and for different reasons, because they are different animals:
@@ -386,6 +399,73 @@ pub const EXEMPTIONS: &[Exemption] = &[
              is about. It is the writer's sibling in phase D of al8n/smear#126 — the §7 boundary, \
              decided with `json::Error` and `proto::StartError` — and giving it codes first would \
              settle half of that phase's open question by accident. Recorded, not accepted.",
+  },
+  Exemption {
+    path: "smear::proto::coerce::Refusal",
+    kind: Kind::Verdict,
+    element: None,
+    issue: None,
+    reason: "A driver-supplied refusal message returned from `Build::custom_scalar` or \
+             `Build::custom_scalar_literal` back into `graphql-proto`'s coercion walk. It carries \
+             no source span of its own and never reaches a consumer directly as a diagnostic: \
+             `coerce_variable_values` wraps it in a `VariableError` anchored at the variable \
+             definition's span, and `coerce_literal` wraps it in a `LiteralError`.",
+  },
+  Exemption {
+    path: "smear::proto::coerce::VariableError",
+    kind: Kind::Tracked,
+    element: None,
+    issue: Some(126),
+    reason: "One draft §6.1 variable coercion failure anchored at its variable definition's span, \
+             converting into a draft §7.1.3 `RequestErrorResult` entry via \
+             `VariableErrors::to_request_error_result`. It belongs to `graphql-proto`'s phase D \
+             adoption of the diagnostic contract under al8n/smear#126 alongside `proto::Error` \
+             and `proto::StartError`, so assigning diagnostic codes before phase D would settle \
+             that phase's open questions prematurely. Recorded, not accepted.",
+  },
+  Exemption {
+    path: "smear::proto::coerce::VariableErrors",
+    kind: Kind::Tracked,
+    element: None,
+    issue: Some(126),
+    reason: "The non-empty collection of draft §6.1 `VariableError` entries returned by \
+             `coerce_variable_values`. Like `VariableError`, it belongs to phase D of \
+             al8n/smear#126; it cannot be recorded as an `Aggregate` until its element type \
+             `VariableError` joins the contract in that phase. Recorded, not accepted.",
+  },
+  Exemption {
+    path: "smear::proto::coerce::LiteralError",
+    kind: Kind::Tracked,
+    element: None,
+    issue: Some(126),
+    reason: "Why `coerce_literal` refused to coerce a GraphQL AST literal or schema default \
+             against a declared input type. It carries no document span of its own because it \
+             also covers schema-stored `DefaultNode` literals, and it belongs to `graphql-proto`'s \
+             phase D adoption under al8n/smear#126 alongside `proto::StartError` and \
+             `proto::coerce::VariableError`. Recorded, not accepted.",
+  },
+  Exemption {
+    path: "smear::proto::cost::CostRefusal",
+    kind: Kind::Tracked,
+    element: None,
+    issue: Some(126),
+    reason: "Why `cost::measure` refused an operation before execution: estimated complexity \
+             over ceiling, selection depth over ceiling, or introspection disabled. Like \
+             `proto::StartError`, it is a whole-operation request refusal with no single source \
+             span (so `primary()` would need `Location::entire`, which `diagnostic_codes.rs` pins \
+             at one user) and belongs to phase D of al8n/smear#126. Recorded, not accepted.",
+  },
+  Exemption {
+    path: "smear::proto::cost::TooManySlicingArguments",
+    kind: Kind::Verdict,
+    element: None,
+    issue: None,
+    reason: "Why `CostPolicy::with_slicing_arguments` refused a caller-supplied list of slicing \
+             argument names: its length exceeded `MAX_SLICING_ARGUMENTS`. Like \
+             `RequestErrorCeiling` and `Full`, it reports a service-configuration ceiling on a \
+             value the caller built, with no GraphQL document behind it and no source span to \
+             point at; it never reaches a draft §7 response, and its `count()` / `max()` accessors \
+             carry the machine-readable fields.",
   },
   // ── Draft §2 syntax errors: the containers ──────────────────────────────────────────────────
   //

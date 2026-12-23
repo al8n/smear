@@ -157,8 +157,8 @@ fn input_default(model: &Model, owner: &str, field: &str) -> ValueId {
 #[test]
 fn a_scalars_externs_are_its_own_packages_applications() {
   let a = "type Query {\n  x: Int\n}\n\
-           scalar MediaId @extern(lang: \"rust\", type: \"crate::MediaId\")\n";
-  let b = "extend scalar MediaId @extern(lang: \"typescript\", type: \"string\")\n";
+           scalar EntryId @extern(lang: \"rust\", type: \"crate::EntryId\")\n";
+  let b = "extend scalar EntryId @extern(lang: \"typescript\", type: \"string\")\n";
   for files in [
     [("a.graphqlx", a), ("b.graphqlx", b)],
     [("b.graphqlx", b), ("a.graphqlx", a)],
@@ -175,9 +175,9 @@ fn a_scalars_externs_are_its_own_packages_applications() {
       analysis.diagnostics()
     );
     assert_eq!(
-      externs(analysis.model(), "^::app::MediaId"),
+      externs(analysis.model(), "^::app::EntryId"),
       [
-        ("rust", "crate::MediaId", Tier::Std),
+        ("rust", "crate::EntryId", Tier::Std),
         ("typescript", "string", Tier::Std),
       ]
     );
@@ -520,8 +520,8 @@ fn extern_on_a_replaced_built_in_is_refused() {
 #[test]
 fn a_package_binding_its_own_scalar_says_nothing() {
   let a = "type Query {\n  x: Int\n}\n\
-           scalar MediaId @extern(lang: \"rust\", type: \"crate::MediaId\")\n";
-  let b = "extend scalar MediaId @extern(lang: \"typescript\", type: \"string\")\n";
+           scalar EntryId @extern(lang: \"rust\", type: \"crate::EntryId\")\n";
+  let b = "extend scalar EntryId @extern(lang: \"typescript\", type: \"string\")\n";
   let analysis = analyze(
     &package("app", Tier::Std, &[("a.graphqlx", a), ("b.graphqlx", b)]),
     &[],

@@ -457,6 +457,80 @@ where
   })
 }
 
+/// Emits the normalized empty-collection diagnostic on the failure path, reporting the committed
+/// closer as an unexpected token against `expected` — the code and span the lossless layer reports
+/// there.
+///
+/// Called only after an unbounded delimited repetition returns zero elements, so valid input pays
+/// no upfront lookahead. Routing through [`InputRef::emit_error`] preserves any earlier diagnostic
+/// recorded in an accepting emitter (such as a lexer error inside `{?}`) and honours the emitter's
+/// recovery decision (`Fatal` returns `Err`; `Verbose` records the diagnostic and continues). When
+/// `inp.span().start() <= span.start()`, either the opener or the closer was absent (reachable
+/// only under an accepting emitter after tokora has already recorded a wrong-opener or
+/// unclosed-delimiter diagnostic); no closer exists to blame, so nothing is emitted.
+#[cold]
+#[inline(never)]
+fn refuse_empty_delimited<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+  span: SimpleSpan,
+  closer: SyntacticTokenKind,
+  expected: Expectation,
+) -> Result<(), GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  let closer_span = *inp.span();
+  if closer_span.start() > span.start() {
+    let err = DialectGraphqlxError::unexpected_token(closer, expected, closer_span).into();
+    return inp.emit_error(Spanned::new(closer_span, err));
+  }
+  Ok(())
+}
+
+/// Emits the normalized empty-document diagnostic on the failure path, reporting an unexpected end
+/// of input against `expected` where the first entry would stand — the code the lossless layer
+/// reports there.
+///
+/// Called only after a root repetition returns zero entries, so valid input pays no upfront
+/// lookahead. Routing through [`InputRef::emit_error`] preserves any earlier lexer diagnostic
+/// recorded in an accepting emitter and honours the emitter's recovery decision.
+#[cold]
+#[inline(never)]
+fn refuse_empty_document<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+  expected: Expectation,
+) -> Result<(), GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  let offset = inp.span().end();
+  let span = SimpleSpan::new(offset, offset);
+  let err = DialectGraphqlxError::maybe_unexpected_token(None, expected, span).into();
+  inp.emit_error(Spanned::new(span, err))
+}
+
 impl<S> ast::Name<S> {
   /// Parses one committed GraphQLx name.
   ///
