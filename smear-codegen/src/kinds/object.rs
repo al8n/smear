@@ -131,10 +131,11 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
   });
   let own_default = has_own_default(cx, def);
   let ctors = cx.tables().ctors();
+  // A field whose default was refused, which was reported, is a parameter of `new` too.
   let delegated = own_default
-    && !member_ids
-      .iter()
-      .any(|&member| ctors.start(member) == Some(Start::Param));
+    && !member_ids.iter().any(|&member| {
+      ctors.start(member) == Some(Start::Param) || matches!(ctors.default(member), Some(Err(_)))
+    });
   if own_default {
     let mode = if delegated {
       DefaultMode::Delegate(Ident::new("new", Span::call_site()))
