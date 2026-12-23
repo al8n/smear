@@ -332,6 +332,7 @@ where
 pub struct Argument<'h, S, V, St: Store<'h> = Ref<'h>> {
   name: St::Stored<str>,
   ty: PackedType,
+  index: u32,
   source: ArgumentSource<'h, S, V, St>,
 }
 
@@ -353,14 +354,23 @@ where
 
 impl<'h, S: 'h, V, St: Store<'h>> Argument<'h, S, V, St> {
   /// Builds an argument entry from holder-kept parts.
+  ///
+  /// `index` is a place among the arguments that one field declares, of which the schema admits no
+  /// more than [`MAX_FIELD_ARGUMENTS`](smear_compiler::schema::MAX_FIELD_ARGUMENTS), so it narrows.
   #[inline]
   pub(crate) const fn from_parts(
+    index: usize,
     name: St::Stored<str>,
     ty: PackedType,
     source: ArgumentSource<'h, S, V, St>,
     _: Token,
   ) -> Self {
-    Self { name, ty, source }
+    Self {
+      name,
+      ty,
+      index: index as u32,
+      source,
+    }
   }
 
   /// Returns the stored argument source generically across storage markers.
@@ -375,6 +385,15 @@ impl<'a, S: 'a, V> Argument<'a, S, V> {
   #[inline]
   pub const fn name(&self) -> &'a str {
     self.name
+  }
+
+  /// Returns the argument's place among those that the field declares:
+  /// `schema.inputs(field.args())[index]`, with [`Schema::inputs`].
+  ///
+  /// It is no place among the arguments that are lent, since one that has no value is not lent.
+  #[inline]
+  pub const fn index(&self) -> usize {
+    self.index as usize
   }
 
   /// Returns the argument's declared type.
@@ -518,6 +537,15 @@ impl<'r, S: 'static, V> ArgumentRef<'r, S, V> {
     Owned::<S>::get(self.holder.load(self.argument.name, TOKEN), TOKEN)
   }
 
+  /// Returns the argument's place among those that the field declares:
+  /// `schema.inputs(field.args())[index]`, with [`Schema::inputs`].
+  ///
+  /// It is no place among the arguments that are lent, since one that has no value is not lent.
+  #[inline]
+  pub const fn index(&self) -> usize {
+    self.argument.index as usize
+  }
+
   /// Returns the argument's declared type.
   #[inline]
   pub const fn ty(&self) -> PackedType {
@@ -604,7 +632,7 @@ impl<'r, S: 'static, V> Arguments<'r, S, V> {
       .map(|argument| ArgumentRef::new(self.holder, argument, TOKEN))
   }
 
-  /// Iterates the surviving arguments in schema declaration order.
+  /// Iterates the surviving arguments in the order of [`Schema::inputs`].
   #[inline]
   pub fn iter(
     &self,
@@ -779,6 +807,15 @@ where
   #[inline]
   pub fn name(&self) -> &'r str {
     field_name(self.schema, self.row)
+  }
+
+  /// Returns the field's row in the schema, which is a number below [`Schema::field_count`].
+  ///
+  /// A driver that keeps what answers each field in an array by it reads no name.
+  /// [`Schema::field_at`] reads the row's definition.
+  #[inline]
+  pub const fn row(&self) -> FieldRow {
+    self.row
   }
 
   /// Returns the object type the field was selected on.
@@ -1019,6 +1056,15 @@ where
   #[inline]
   pub fn name(&self) -> &'r str {
     field_name(self.schema, self.row)
+  }
+
+  /// Returns the field's row in the schema, which is a number below [`Schema::field_count`].
+  ///
+  /// A driver that keeps what answers each field in an array by it reads no name.
+  /// [`Schema::field_at`] reads the row's definition.
+  #[inline]
+  pub const fn row(&self) -> FieldRow {
+    self.row
   }
 
   /// Returns the root Subscription type the field was selected on.

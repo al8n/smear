@@ -4625,6 +4625,7 @@ where
             TOKEN,
           );
           self.scratch_args.push(Argument::from_parts(
+            index,
             arg_name,
             ty,
             ArgumentSource::SchemaDefault(literal),
@@ -4720,7 +4721,7 @@ where
       );
       self
         .scratch_args
-        .push(Argument::from_parts(arg_name, ty, source, TOKEN));
+        .push(Argument::from_parts(index, arg_name, ty, source, TOKEN));
     }
     Coercion::Coerced
   }
