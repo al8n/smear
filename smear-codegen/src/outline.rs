@@ -13,8 +13,8 @@ use smear_compiler::graphqlx::{
 use syn::Path;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, ExternPackage, MemberState, Plan, Plugin, Written, WrittenDef,
-  WrittenMember,
+  ArgumentOptions, CodegenOptions, DiagnosticKind, ExternPackage, MemberState, Plan, Plugin,
+  Written, WrittenDef, WrittenMember,
   agree::{self, Finder, refusal},
   held::Spelling,
   interfaces::{Entry, listed},
@@ -42,6 +42,33 @@ impl Place {
   /// Whether this run names an item that it does not write.
   pub(crate) const fn is_elsewhere(self) -> bool {
     matches!(self, Self::OtherCrate | Self::OtherTree)
+  }
+}
+
+/// Whose item a struct is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Whose {
+  /// A definition's own item.
+  Def(DefId),
+  /// The struct of this field's arguments.
+  Arguments(MemberId),
+}
+
+impl Whose {
+  /// Whose item `member` is a part of. [`Member::owner`] of a field's argument is the type that declares
+  /// the field, and its item is the struct of that field's arguments.
+  pub(crate) fn of(member: Member<'_>) -> Self {
+    member
+      .parent()
+      .map_or_else(|| Self::Def(member.owner()), Self::Arguments)
+  }
+
+  /// Whether it holds what a client writes, so that an absent value reads its default.
+  pub(crate) fn is_input(self, model: &Model) -> bool {
+    match self {
+      Self::Def(def) => model.def(def).kind() == DefKind::InputObject,
+      Self::Arguments(_) => true,
+    }
   }
 }
 
@@ -76,6 +103,12 @@ pub(crate) struct Outline {
   /// What is said of each stated package, the root included.
   stated: BTreeMap<PackageId, Statement>,
   root: PackageId,
+  /// How the structs of fields' arguments are named; `None` when the run writes none.
+  argument_options: Option<ArgumentOptions>,
+  /// The fields of each definition that the run writes such a struct for.
+  arguments: BTreeMap<DefId, Vec<MemberId>>,
+  /// The arguments of each of those fields.
+  arguments_of: BTreeMap<MemberId, Vec<MemberId>>,
 }
 
 impl Outline {
@@ -174,6 +207,30 @@ impl Outline {
       }
     }
 
+    let argument_options = options.arguments().cloned();
+    let (mut arguments, mut arguments_of) = (BTreeMap::new(), BTreeMap::new());
+    if argument_options.is_some() {
+      for id in model.defs() {
+        let Disposition::Emit(Kind::Object | Kind::Interface) = run[id.get() as usize] else {
+          continue;
+        };
+        // A field that the plan leaves out is answered by a resolver, which takes its arguments.
+        let mut fields = Vec::new();
+        for &field in &schema[id.get() as usize] {
+          #[cfg(test)]
+          crate::steps::tick();
+          let of: Vec<MemberId> = model.member(field).arguments().into_iter().collect();
+          if !of.is_empty() {
+            fields.push(field);
+            arguments_of.insert(field, of);
+          }
+        }
+        if !fields.is_empty() {
+          arguments.insert(id, fields);
+        }
+      }
+    }
+
     let outline = Self {
       run,
       program,
@@ -182,6 +239,9 @@ impl Outline {
       found,
       stated,
       root,
+      argument_options,
+      arguments,
+      arguments_of,
     };
     for (&id, held) in plan.into_iter().flat_map(Plan::held) {
       let def = model.def(id);
@@ -341,6 +401,39 @@ impl Outline {
   /// any run.
   pub(crate) fn schema_members(&self, def: DefId) -> &[MemberId] {
     &self.schema[def.get() as usize]
+  }
+
+  /// How the structs of fields' arguments are named; `None` when this run writes none.
+  pub(crate) const fn argument_options(&self) -> Option<&ArgumentOptions> {
+    self.argument_options.as_ref()
+  }
+
+  /// The fields of `def` that this run writes a struct of arguments for, in id order, one that the plan
+  /// leaves out too. None when the run writes no such struct, and none for an item that is not here.
+  pub(crate) fn arguments(&self, def: DefId) -> &[MemberId] {
+    self.arguments.get(&def).map_or(&[], Vec::as_slice)
+  }
+
+  /// The arguments of `field`, one of those, in order.
+  pub(crate) fn arguments_of(&self, field: MemberId) -> &[MemberId] {
+    self.arguments_of.get(&field).map_or(&[], Vec::as_slice)
+  }
+
+  /// Each struct this run writes, with its members: an object's or an input object's own, and behind each
+  /// definition those of its fields' arguments.
+  pub(crate) fn structs(&self) -> impl Iterator<Item = (Whose, &[MemberId])> {
+    (0..).zip(&self.run).flat_map(move |(index, disposition)| {
+      let id = DefId::new(index);
+      let own = matches!(
+        disposition,
+        Disposition::Emit(Kind::Object | Kind::InputObject { one_of: false })
+      )
+      .then(|| (Whose::Def(id), self.members(id)));
+      let arguments = self.arguments(id).iter();
+      let arguments =
+        arguments.map(move |&field| (Whose::Arguments(field), self.arguments_of(field)));
+      own.into_iter().chain(arguments)
+    })
   }
 
   /// Where `def`'s item is.

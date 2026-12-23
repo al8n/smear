@@ -277,7 +277,7 @@ fn the_manifest_may_stand_anywhere() {
 fn each_mistake_of_the_manifest_is_named() {
   let both = format!("{PACKAGE}{OUTPUT}");
   // A line added after `both` is the manifest's line 10.
-  let cases: [(&str, String, &[&str]); 10] = [
+  let cases: [(&str, String, &[&str]); 11] = [
     (
       "unknown key",
       format!("{both}colour = true\n"),
@@ -302,6 +302,11 @@ fn each_mistake_of_the_manifest_is_named() {
       "a keyword",
       format!("{both}scope = \"fn\"\n"),
       &[":10: `scope` is not one: `fn`"],
+    ),
+    (
+      "no suffix",
+      format!("{both}[output.arguments]\nsuffix = \"a b\"\n"),
+      &[":11: `suffix` is one or more ASCII letters, digits or `_`, not `a b`"],
     ),
     (
       "two packages of one name",
@@ -341,6 +346,32 @@ fn each_mistake_of_the_manifest_is_named() {
     assert!(!scratch.path("out/app.rs").exists(), "{name}");
     assert_eq!(scratch.read("app/schema.graphqlx"), SCHEMA, "{name}");
     assert_eq!(scratch.read(MANIFEST), manifest, "{name}");
+  }
+}
+
+#[test]
+fn a_table_turns_the_arguments_structs_on() {
+  let scratch = one_output("arguments");
+  scratch.write(
+    "app/schema.graphqlx",
+    "type Query { article(id: ID!): Int }\n",
+  );
+  for (table, expected) in [
+    ("", None),
+    ("[output.arguments]\n", Some("QueryArticleArgs")),
+    (
+      "[output.arguments]\nsuffix = \"Input\"\n",
+      Some("QueryArticleInput"),
+    ),
+  ] {
+    scratch.write(MANIFEST, &format!("{PACKAGE}{OUTPUT}{table}"));
+    let (code, _, err) = scratch.run(Command::Generate);
+    assert_eq!(code, 0, "{err}");
+    let file = scratch.read("out/app.rs");
+    assert_eq!(file.contains("QueryArticle"), expected.is_some(), "{file}");
+    if let Some(name) = expected {
+      assert!(file.contains(&format!("pub struct {name} {{")), "{file}");
+    }
   }
 }
 

@@ -113,6 +113,10 @@ pub(crate) struct Names {
   value_variants: BTreeMap<(DefId, u32), Vec<Option<Ident>>>,
   /// Each enum's parse error, when enums are read from strings.
   parse_errors: BTreeMap<DefId, Ident>,
+  /// The struct of the arguments of each field that this run writes one for.
+  arguments: BTreeMap<MemberId, Ident>,
+  /// Which field each is of, by the type that declares it and the struct's name.
+  argument_fields: BTreeMap<(DefId, String), MemberId>,
 }
 
 /// The names of what a constant is written as.
@@ -131,6 +135,10 @@ pub(crate) struct Scopes {
 
 /// Help text for a collision of the name of an enum's parse error.
 const HELP_PARSE_ERROR: &str = "set a distinct Rust name for the enum with `@rust(name: \"…\")`";
+
+/// Help text for a collision of the name of the struct of a field's arguments.
+const HELP_ARGUMENTS: &str = "set a distinct Rust name for the field with `@rust(name: \"…\")`, or \
+                              change the suffix with `ArgumentOptions::with_suffix`";
 
 /// Help text for a collision of a name made from an interface's.
 const HELP_DERIVED: &str = "set a distinct Rust name for the interface with `@rust(name: \"…\")`, \
@@ -345,6 +353,18 @@ impl Names {
         // Its members' names are made of the definitions', which have theirs after this loop.
         Kind::Union | Kind::Constant | Kind::Alias | Kind::Other => {}
       }
+      for &field in outline.arguments(id) {
+        let arguments = outline.arguments_of(field);
+        name_fields(
+          cx,
+          model,
+          rust_attrs,
+          arguments,
+          "argument",
+          false,
+          &mut members,
+        );
+      }
 
       // Name type parameters as written, checking collisions against the item, fields (for
       // structs), and earlier type parameters, and adding `non_camel_case_types` allow when needed
@@ -413,6 +433,8 @@ impl Names {
       instances: BTreeMap::new(),
       value_variants: BTreeMap::new(),
       parse_errors: BTreeMap::new(),
+      arguments: BTreeMap::new(),
+      argument_fields: BTreeMap::new(),
     };
     let scopes = Scopes {
       root: root_scope,
@@ -421,15 +443,16 @@ impl Names {
     (names, scopes)
   }
 
-  /// Names what is made of a definition's name: what each interface has beside its trait, and each
-  /// enum's parse error. Every definition has its own name by then, and keeps it. A name is claimed
-  /// only when its item is written.
+  /// Names what is made of a definition's name: what each interface has beside its trait, each enum's
+  /// parse error, and last the struct of each field's arguments. Every definition has its own name by
+  /// then, and keeps it. A name is claimed only when its item is written.
   pub(crate) fn derive(
     &mut self,
     cx: &mut Cx<'_>,
     mut scopes: Scopes,
     outline: &Outline,
     interfaces: &Interfaces,
+    rust_attrs: &RustAttrs,
     options: &CodegenOptions,
   ) {
     let model = cx.model();
@@ -499,11 +522,8 @@ impl Names {
         self.value_variants.insert((id, at), named);
       }
     }
-    if !options.display() {
-      return;
-    }
     for id in model.defs() {
-      if outline.disposition(id) != Disposition::Emit(Kind::Enum) {
+      if !options.display() || outline.disposition(id) != Disposition::Emit(Kind::Enum) {
         continue;
       }
       let Some(name) = self.def(id).map(|name| name.unraw().to_string()) else {
@@ -519,6 +539,66 @@ impl Names {
         self.parse_errors.insert(id, safe.into_ident());
       }
     }
+    if let Some(options) = outline.argument_options() {
+      self.name_arguments(cx, scopes, outline, rust_attrs, options.suffix());
+    }
+  }
+
+  /// Names the struct of the arguments of each field that has one: the type's Rust name, the field's in
+  /// UpperCamelCase, and `suffix`. The field's name is the schema's or `@rust(name:)`'s, and never the one
+  /// of the item's field: one that the plan leaves out has none there.
+  fn name_arguments(
+    &mut self,
+    cx: &mut Cx<'_>,
+    mut scopes: Scopes,
+    outline: &Outline,
+    rust_attrs: &RustAttrs,
+    suffix: &str,
+  ) {
+    let model = cx.model();
+    for id in model.defs() {
+      let fields = outline.arguments(id);
+      if fields.is_empty() {
+        continue;
+      }
+      let Some(name) = self.def(id).map(|name| name.unraw().to_string()) else {
+        continue;
+      };
+      let def = model.def(id);
+      let scope = scopes.modules.entry(def.module()).or_default();
+      for &field in fields {
+        #[cfg(test)]
+        crate::steps::tick();
+        let member = model.member(field);
+        let own = rust_attrs.name(Place::Member(field)).map_or_else(
+          || String::from(member.name()),
+          |name| name.unraw().to_string(),
+        );
+        let own = camel(&own).map_or(own, |name| name.ident().unraw().to_string());
+        let Some(safe) = SafeIdent::as_written(&format!("{name}{own}{suffix}")) else {
+          continue;
+        };
+        let what = format!("the arguments of `{}.{}`", def.name(), member.name());
+        if scope.claim(cx, &safe, what, member.location(), HELP_ARGUMENTS) {
+          let ident = safe.into_ident();
+          self
+            .argument_fields
+            .insert((id, ident.unraw().to_string()), field);
+          self.arguments.insert(field, ident);
+        }
+      }
+    }
+  }
+
+  /// The name of the struct of `field`'s arguments, or `None` when it has none or it was refused.
+  pub(crate) fn arguments(&self, field: MemberId) -> Option<&Ident> {
+    self.arguments.get(&field)
+  }
+
+  /// The field of `def` whose arguments' struct has the name `name`.
+  pub(crate) fn arguments_named(&self, def: DefId, name: &Ident) -> Option<MemberId> {
+    let key = (def, name.unraw().to_string());
+    self.argument_fields.get(&key).copied()
   }
 
   /// The name of the parse error of the enum `def`, or `None` when it has none.
@@ -563,7 +643,7 @@ impl Names {
     self.defs.get(&id).map(SafeIdent::ident)
   }
 
-  /// The Rust name of field or non-`@oneOf` input field `member`, or `None` after a report.
+  /// The Rust name of field, non-`@oneOf` input field or argument `member`, or `None` after a report.
   #[inline]
   pub(crate) fn member(&self, id: MemberId) -> Option<&Ident> {
     self.members.get(&id).map(SafeIdent::ident)

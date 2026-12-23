@@ -1096,7 +1096,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let routed = routes.seen_by(Reader::Run);
     let named = instances::named(model, &outline, &interfaces, &generics, routed, &sizes);
     interfaces.instantiate(model, &generics, named);
-    names.derive(cx, scopes, &outline, &interfaces, self.options);
+    names.derive(cx, scopes, &outline, &interfaces, &rust_attrs, self.options);
     let by_name = members_by_name(model, &names, &outline);
     let members = Members::build(model, &outline, &rust_attrs);
     let mut tables = Box::new(Tables {

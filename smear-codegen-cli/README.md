@@ -82,6 +82,7 @@ span-table = false
 | `scope`, `vitrina`, `tier` | the library's | the scope marker's name, the path to vitrina, the tree's tier |
 | `[output.derives]`: `structs`, `unit-enums`, `value-enums` | the library's | lists of derive paths |
 | `[output.interfaces]`: `ext-trait`, `value-enum`, `ext-suffix`, `value-suffix` | the library's | what an interface is written as |
+| `[output.arguments]`: `suffix` | off | the table, empty or not, writes a struct for the arguments of each field; the key says what its name ends with, `Args` unless set |
 | `[[output.extern-packages]]`: `package`, `path` | none | a package whose items another crate holds, at `path` |
 | `span-table` | on | `<file>.spans.json` beside the file |
 | `defined-at` | **off**, where the library has it on | each item's docs say where the schema defines it; in a file that is checked in, the line changes with every edit above the definition |

@@ -5,8 +5,8 @@ use std::{collections::BTreeSet, ops::Range};
 
 use serde::Deserialize;
 use smear_codegen::{
-  BaseForm, BaseNames, CodegenOptions, Derives, DiagnosticKind as CodegenKind, ExternPackage,
-  InterfaceOptions, SerdeOptions,
+  ArgumentOptions, BaseForm, BaseNames, CodegenOptions, Derives, DiagnosticKind as CodegenKind,
+  ExternPackage, InterfaceOptions, SerdeOptions,
   diagnostic::Code,
   fragment::{self, Fragment},
   graphqlx::{DiagnosticKind, IntegerArithmetic, Layout, Limits, Options, Tier, schema},
@@ -344,6 +344,9 @@ fn options(written: &RawOutput, mistakes: &mut Mistakes<'_>) -> CodegenOptions {
   if let Some(interfaces) = &written.interfaces {
     options = options.with_interfaces(self::interfaces(interfaces, mistakes));
   }
+  if let Some(arguments) = &written.arguments {
+    options = options.with_arguments(Some(self::arguments(arguments, mistakes)));
+  }
   let stated: Vec<ExternPackage> = written
     .extern_packages
     .iter()
@@ -466,24 +469,40 @@ fn interfaces(written: &RawInterfaces, mistakes: &mut Mistakes<'_>) -> Interface
   if let Some(on) = written.value_enum {
     interfaces = interfaces.with_value_enum(on);
   }
-  let suffix = |suffix: &str| {
-    !suffix.is_empty()
-      && suffix
-        .bytes()
-        .all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
-  };
-  let what = "one or more ASCII letters, digits or `_`";
   if let Some(ext) = &written.ext_suffix
-    && let Some(ext) = mistakes.checked(ext, "ext-suffix", suffix, what)
+    && let Some(ext) = mistakes.checked(ext, "ext-suffix", is_suffix, SUFFIX)
   {
     interfaces = interfaces.with_ext_suffix(ext);
   }
   if let Some(value) = &written.value_suffix
-    && let Some(value) = mistakes.checked(value, "value-suffix", suffix, what)
+    && let Some(value) = mistakes.checked(value, "value-suffix", is_suffix, SUFFIX)
   {
     interfaces = interfaces.with_value_suffix(value);
   }
   interfaces
+}
+
+/// How the structs of fields' arguments are named, the library's but for the key `[output.arguments]`
+/// writes.
+fn arguments(written: &RawArguments, mistakes: &mut Mistakes<'_>) -> ArgumentOptions {
+  let mut arguments = ArgumentOptions::new();
+  if let Some(suffix) = &written.suffix
+    && let Some(suffix) = mistakes.checked(suffix, "suffix", is_suffix, SUFFIX)
+  {
+    arguments = arguments.with_suffix(suffix);
+  }
+  arguments
+}
+
+/// What a suffix of a made name is.
+const SUFFIX: &str = "one or more ASCII letters, digits or `_`";
+
+/// Whether `suffix` is [`SUFFIX`].
+fn is_suffix(suffix: &str) -> bool {
+  !suffix.is_empty()
+    && suffix
+      .bytes()
+      .all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
 }
 
 /// How the output reads and writes serde's formats, the library's but for the keys `[output.serde]`
@@ -568,6 +587,7 @@ struct RawOutput {
   tier: Option<RawTier>,
   derives: Option<RawDerives>,
   interfaces: Option<RawInterfaces>,
+  arguments: Option<RawArguments>,
   #[serde(default)]
   extern_packages: Vec<RawExtern>,
   span_table: Option<bool>,
@@ -607,6 +627,13 @@ struct RawInterfaces {
   value_enum: Option<bool>,
   ext_suffix: Option<Spanned<String>>,
   value_suffix: Option<Spanned<String>>,
+}
+
+/// `[output.arguments]`, which turns the structs on.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawArguments {
+  suffix: Option<Spanned<String>>,
 }
 
 /// `[output.serde]`, which turns the switch on.
