@@ -209,6 +209,8 @@ EXEMPT_MEMBERS = {
   "smear-noatomic": "compiles the schema representation for a core with no atomics by "
   "`#[path]`-including `smear`'s own files; it has an empty `[dependencies]` table, which CI "
   "asserts, so there is no edge for a feature to travel",
+  "smear-resolver": "what a resolver is given and answers, for any transport; it is not published, "
+  "`smear` does not mount it, and it declares no feature yet",
   "smear-smoke": "consumes `smear` the way a dependent does and is `publish = false`; it is the "
   "far side of this gate, not a member with a surface to forward",
   "source-census": "reads `smear`'s source as text and links nothing in this workspace",

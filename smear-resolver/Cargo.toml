@@ -1,0 +1,19 @@
+[package]
+name = "smear-resolver"
+# Not published until the owner decides to publish it.
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+description = "Resolvers with types: what a resolver is given and what it answers, for any transport and any runtime."
+readme = "README.md"
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+packvec_0_1 = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true
