@@ -33,7 +33,7 @@ use super::{
   closed::{Arg, Closed, ClosedType, Closer, Head, Passed, RowId, Rows},
   graphql_scalar, instance_name, list_name, member_key,
   reports::Reports,
-  walk::{FlatMember, MapEntry, Node, Reached},
+  walk::{Declared, FlatMember, Held, MapEntry, Node, Reached, RootType, Use},
 };
 
 /// How many octets a name that a lowering makes has at most: what the name of a file may have,
@@ -119,6 +119,14 @@ pub(super) struct Named<'a> {
   pub(super) members: BTreeMap<RowId, Vec<FlatMember>>,
   /// Whether each field, argument and input field of these types is left out.
   pub(super) left_out: BTreeMap<MemberId, bool>,
+  /// The type of each field, argument and input field of these types.
+  pub(super) uses: BTreeMap<Held, Use>,
+  /// The interfaces that each of these types declares.
+  pub(super) implements: BTreeMap<RowId, Vec<Declared>>,
+  /// The roots, by operation: query, mutation and subscription.
+  pub(super) roots: [Option<RootType>; 3],
+  /// What each row is called as a part of a name; `None` for a name that is too long.
+  pub(super) parts: Vec<Option<Cow<'a, str>>>,
 }
 
 /// Where a closed type was reached first on each side.
@@ -174,6 +182,10 @@ pub(super) fn name<'a>(
     flat,
     wrapped,
     entries,
+    uses,
+    implements,
+    roots,
+    required: _,
   } = reached;
   let mut namer = Namer {
     model,
@@ -198,6 +210,7 @@ pub(super) fn name<'a>(
   let by_name = namer.claim();
   let Namer {
     closer,
+    parts,
     types,
     called,
     wrappers,
@@ -213,6 +226,10 @@ pub(super) fn name<'a>(
     wrappers,
     members,
     left_out: asked,
+    uses,
+    implements,
+    roots,
+    parts,
   })
 }
 

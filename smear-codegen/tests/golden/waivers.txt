@@ -55,6 +55,7 @@ smear::graphqlx::mixed-union denied
 smear::graphqlx::unbounded-instantiation denied
 smear::graphqlx::lowered-name-collision denied
 smear::graphqlx::invalid-graphql-name denied
+smear::graphqlx::unsupported-in-graphql denied
 smear::graphqlx::resource-limit denied
 smear::schema::duplicate-type-name denied
 smear::schema::duplicate-directive-definition denied

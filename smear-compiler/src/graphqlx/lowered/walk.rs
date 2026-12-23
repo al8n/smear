@@ -51,7 +51,10 @@ use crate::graphqlx::{
   code::DiagnosticKind,
   diagnostic::{Diagnostics, Excerpt},
   id::{DefId, IdRange, MemberId, TyId, TypeExprId},
-  model::{Collection, Def, DefKind, Member, Model, NamedTy, Origin, Root, RootOperation, TyKind},
+  model::{
+    Collection, Def, DefKind, Member, MemberKind, Model, NamedTy, Origin, Root, RootOperation,
+    TyKind,
+  },
 };
 
 use super::{
@@ -76,6 +79,13 @@ pub(super) struct Lead {
   pub(super) at: Location,
   /// The definition in which that occurrence stands; `None` for a root.
   within: Option<DefId>,
+}
+
+impl Lead {
+  /// The definition in which the occurrence stands; `None` for a root and for an added type.
+  pub(super) const fn within(&self) -> Option<DefId> {
+    self.within
+  }
 }
 
 /// A closed type on one side.
@@ -115,6 +125,42 @@ pub(super) struct MapEntry {
   pub(super) side: Side,
 }
 
+/// The type of a field, an argument or an input field as it stands in one closed type.
+#[derive(Clone, Copy)]
+pub(super) struct Use {
+  /// The type.
+  pub(super) ty: RowId,
+  /// Whether it is non-null there.
+  pub(super) non_null: bool,
+}
+
+/// The closed type that has a member, and the member.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Held {
+  /// The type.
+  pub(super) ty: RowId,
+  /// The member.
+  pub(super) member: MemberId,
+}
+
+/// An interface that a reached type declares.
+#[derive(Clone, Copy)]
+pub(super) struct Declared {
+  /// The interface.
+  pub(super) interface: RowId,
+  /// The first `implements` entry that declares it.
+  pub(super) at: TypeExprId,
+}
+
+/// The root of one operation.
+#[derive(Clone, Copy)]
+pub(super) struct RootType {
+  /// The type.
+  pub(super) ty: RowId,
+  /// Where the schema says so, or where its definition is when its name alone does.
+  pub(super) at: Location,
+}
+
 /// What a walk found.
 pub(super) struct Reached<'a> {
   /// The closed types it made, the reached ones among them, and what is left of the budget.
@@ -132,6 +178,16 @@ pub(super) struct Reached<'a> {
   pub(super) wrapped: BTreeMap<RowId, BTreeMap<TypeExprId, RowId>>,
   /// The entries of the reached maps, each with where a map of it was reached first.
   pub(super) entries: BTreeMap<MapEntry, Location>,
+  /// The type of each member that was followed, in each closed type that has it.
+  pub(super) uses: BTreeMap<Held, Use>,
+  /// The interfaces that each reached object and interface declares, in the order of its
+  /// entries, each once and no marker.
+  pub(super) implements: BTreeMap<RowId, Vec<Declared>>,
+  /// The roots, by operation: query, mutation and subscription.
+  pub(super) roots: [Option<RootType>; 3],
+  /// The arguments and input fields that are left out though some type has them as non-null and
+  /// with no default.
+  pub(super) required: Vec<MemberId>,
 }
 
 /// What a node is entered by: a type is one node on each side.
@@ -214,19 +270,28 @@ struct Walk<'a, 'l, F> {
   wrapped: BTreeMap<RowId, BTreeMap<TypeExprId, RowId>>,
   /// The entries of maps met.
   map_entries: BTreeMap<MapEntry, Location>,
+  /// The type of each member followed.
+  uses: BTreeMap<Held, Use>,
+  /// The interfaces declared.
+  implements: BTreeMap<RowId, Vec<Declared>>,
+  /// The roots.
+  roots: [Option<RootType>; 3],
+  /// What is left out and cannot be.
+  required: Vec<MemberId>,
   /// The reports.
   reports: Reports,
 }
 
 /// Walks what the schema of `analysis`, which is ok, and `further` reach, but for the fields,
 /// arguments and input fields that `leaves_out` answers `true` for, within a budget of `max` rows.
-/// `Err` with what was refused.
+/// It answers what it found and the reports so far, to which more may be added; `Err` with them
+/// when the budget was passed.
 pub(super) fn walk<'a, F: Fn(Member<'_>) -> bool>(
   analysis: &'a Analysis,
   leaves_out: &F,
   further: &[Further],
   max: u32,
-) -> Result<Reached<'a>, Diagnostics> {
+) -> Result<(Reached<'a>, Reports), Diagnostics> {
   let model = analysis.model();
   let mut walk = Walk {
     model,
@@ -244,9 +309,14 @@ pub(super) fn walk<'a, F: Fn(Member<'_>) -> bool>(
     flat: BTreeMap::new(),
     wrapped: BTreeMap::new(),
     map_entries: BTreeMap::new(),
+    uses: BTreeMap::new(),
+    implements: BTreeMap::new(),
+    roots: [None; 3],
+    required: Vec::new(),
     reports: Reports::new(analysis.ceiling()),
   };
-  if let Err(Passed) = walk.run(further) {
+  let passed = walk.run(further).is_err();
+  if passed {
     walk.reports.passed(walk.at, walk.closer.max());
   }
   let Walk {
@@ -257,11 +327,17 @@ pub(super) fn walk<'a, F: Fn(Member<'_>) -> bool>(
     flat,
     wrapped,
     map_entries,
+    uses,
+    implements,
+    roots,
+    required,
     reports,
     ..
   } = walk;
-  reports.finish()?;
-  Ok(Reached {
+  if passed {
+    return Err(reports.into_list());
+  }
+  let reached = Reached {
     closer,
     nodes,
     asked,
@@ -269,7 +345,12 @@ pub(super) fn walk<'a, F: Fn(Member<'_>) -> bool>(
     flat,
     wrapped,
     entries: map_entries,
-  })
+    uses,
+    implements,
+    roots,
+    required,
+  };
+  Ok((reached, reports))
 }
 
 /// The `implements` entries of each object of `model` that has no type parameter, by the definition
@@ -294,18 +375,22 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
   /// Enters the roots, and does what there is to do until nothing is left.
   fn run(&mut self, further: &[Further]) -> Result<(), Passed> {
     let schema = self.model.schema();
-    for operation in [
+    for (place, operation) in [
       RootOperation::Query,
       RootOperation::Mutation,
       RootOperation::Subscription,
-    ] {
-      match schema.root(operation) {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+      self.roots[place] = match schema.root(operation) {
         Some(Root::Written(at)) => {
-          self.follow(at, None, Side::Output, true)?;
+          let ty = self.follow(at, None, Side::Output, true)?;
+          Some(RootType { ty, at: self.at })
         }
         Some(Root::Presumed(def)) => self.presumed(def)?,
-        None => {}
-      }
+        None => None,
+      };
     }
     for &Further { ty, at } in further {
       self.at = at;
@@ -326,7 +411,7 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
 
   /// Enters the root `def`, which the schema presumes by its name. One with type parameters is
   /// refused: nothing writes their arguments.
-  fn presumed(&mut self, def: DefId) -> Result<(), Passed> {
+  fn presumed(&mut self, def: DefId) -> Result<Option<RootType>, Passed> {
     let of = self.model.def(def);
     let at = of.location();
     self.at = at;
@@ -345,11 +430,11 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
             ),
         );
       }
-      return Ok(());
+      return Ok(None);
     }
     let ty = self.closer.plain(def)?;
     self.enter(ty, Side::Output, Lead { at, within: None }, true);
-    Ok(())
+    Ok(Some(RootType { ty, at }))
   }
 
   /// Enters the type that the occurrence `at` writes in a position of `within`, or in none for a
@@ -494,12 +579,31 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
     let member = self.model.member(id);
     self.at = member.location();
     self.closer.charge(1)?;
+    let model: &'a Model = self.model;
     let leaves_out = self.leaves_out;
+    let written = member
+      .ty()
+      .map(|at: TypeExprId| (at, model.type_expr(at).ty()));
     if *self.asked.entry(id).or_insert_with(|| leaves_out(member)) {
+      // It is asked under each type that has the member, since an argument may bring the `!`.
+      if matches!(member.kind(), MemberKind::Argument | MemberKind::InputField)
+        && member.default().is_none()
+        && written.is_some_and(|(_, written): (_, TyId)| self.closer.non_null(written, Some(ty)))
+      {
+        self.required.push(id);
+      }
       return Ok(false);
     }
-    if let Some(at) = member.ty() {
-      self.follow(at, Some(ty), side, true)?;
+    if let Some((at, written)) = written {
+      let followed = self.follow(at, Some(ty), side, true)?;
+      let non_null = self.closer.non_null(written, Some(ty));
+      self.uses.insert(
+        Held { ty, member: id },
+        Use {
+          ty: followed,
+          non_null,
+        },
+      );
     }
     Ok(true)
   }
@@ -507,12 +611,24 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
   /// Enters each interface that `of`, an object or an interface, declares under `ty`, and notes an
   /// object under it.
   fn declared(&mut self, ty: RowId, of: Def<'a>) -> Result<(), Passed> {
+    let mut met: BTreeSet<RowId> = BTreeSet::new();
     for &entry in of.implements() {
       self.at = self.model.type_expr(entry).location();
       self.closer.charge(1)?;
       let interface = self.follow(entry, Some(ty), Side::Output, false)?;
       if of.kind() == DefKind::Object {
         self.implementing.entry(interface).or_default().insert(ty);
+      }
+      let marker = self
+        .closer
+        .rows()
+        .def(interface)
+        .is_some_and(|def: DefId| self.model.def(def).is_marker());
+      if !marker && met.insert(interface) {
+        self.implements.entry(ty).or_default().push(Declared {
+          interface,
+          at: entry,
+        });
       }
     }
     Ok(())

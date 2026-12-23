@@ -1,13 +1,13 @@
 //! What a GraphQLx schema is in GraphQL: which types its roots reach, what each is called and in
-//! which order they stand, what is refused, and that neither files, dependencies nor fields in
-//! another order change an answer.
+//! which order they stand, the text that says so, what is refused, and that neither files,
+//! dependencies nor fields in another order change an answer.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, ClosedArg, ClosedType, DefId, Diagnostic, DiagnosticKind, Diagnostics, Layout,
-    Limits, Lowered, LoweredType, Lowering, Member, MemberId, Model, Namespace, Options, Package,
-    Side, SourceFile, Stands, Tier, TyId, TyKind, analyze,
+    Analysis, ClosedArg, ClosedType, DefId, Diagnostic, DiagnosticKind, Diagnostics,
+    IntegerProvider, Layout, Limits, Lowered, LoweredType, Lowering, Member, MemberId, Model,
+    Namespace, Options, Package, Side, SourceFile, Stands, Tier, TyId, TyKind, analyze,
   },
   diagnostic::Diagnose,
 };
@@ -17,6 +17,11 @@ const COLLISION: &str = DiagnosticKind::LoweredNameCollision.code().as_str();
 const INVALID_NAME: &str = DiagnosticKind::InvalidGraphqlName.code().as_str();
 const RESOURCE_LIMIT: &str = DiagnosticKind::ResourceLimit.code().as_str();
 const GENERIC_ARITY: &str = DiagnosticKind::GenericArity.code().as_str();
+const UNSUPPORTED: &str = DiagnosticKind::UnsupportedInGraphql.code().as_str();
+
+/// A schema in GraphQLx, and its text in GraphQL without `Product.cost`.
+const MARKET: &str = include_str!("goldenlowered/market.graphqlx");
+const MARKET_SDL: &str = include_str!("goldenlowered/market.graphql");
 
 const USER: &str = "type User { id: ID! }";
 const PAGE: &str = "type Page<T> { items: [T!]! }";
@@ -332,9 +337,12 @@ fn a_map_is_known_by_its_entry() {
     "type Query { m: HashMap<string, u16!> n: BTreeMap<string, u16!> s: HashSet<string> }",
     "Query StringU16NonNullEntry",
   );
-  has(
-    "type Query { f(m: HashMap<string, i32>): HashMap<string, i32> }",
-    "Query StringIntEntry StringIntEntryInput",
+  assert_eq!(
+    refused(
+      "type Query { f(m: HashMap<string, i32>): HashMap<string, i32> }",
+      &[]
+    ),
+    one(UNSUPPORTED, "HashMap<string, i32>")
   );
 }
 
@@ -368,7 +376,12 @@ fn an_added_type_is_a_root() {
     .flat_map(|field: MemberId| model.member(field).arguments())
     .find_map(|argument: MemberId| model.member(argument).ty())
     .expect("`f` has an argument");
-  assert_eq!(with(model.type_expr(find).ty()), "In Find Query");
+  // It is not lowered yet.
+  let refused = Lowering::new()
+    .with_type(model.type_expr(find).ty())
+    .lower(&analysis)
+    .expect_err("an input holds a union");
+  assert_eq!(said(&text, &refused), one(UNSUPPORTED, "Find"));
 }
 
 #[test]
@@ -432,22 +445,22 @@ fn a_union_of_a_result() {
   );
 }
 
-/// The input form of a union has its own name, unless no result can hold the union.
+/// A union that an input holds is not lowered yet.
 #[test]
-fn a_union_of_an_input() {
+fn a_union_of_an_input_is_refused() {
   let id = "union Id = i32 | string";
-  has(
-    &format!("{id} type Query {{ f(id: Id): Id }}"),
-    "Id IdInt IdString IdInput Query",
-  );
-  has(
-    &format!("{id} type Query {{ f(id: Id): Int }}"),
-    "IdInput Query",
-  );
-  has(
-    "input ByName { n: String } union Find = Int | ByName type Query { f(x: Find): Int }",
-    "ByName Find Query",
-  );
+  for (text, at) in [
+    (format!("{id} type Query {{ f(id: Id): Id }}"), "Id"),
+    (format!("{id} type Query {{ f(id: [Id!]): Int }}"), "[Id!]"),
+    (
+      String::from(
+        "input ByName { n: String } union Find = Int | ByName type Query { f(x: Find): Int }",
+      ),
+      "Find",
+    ),
+  ] {
+    assert_eq!(refused(&text, &[]), one(UNSUPPORTED, at), "{text}");
+  }
 }
 
 /// An interface among a union's members stands for each object of the schema that declares it:
@@ -506,11 +519,18 @@ fn two_members_that_are_one_type() {
               union U = [Page<In>] | [Page<In!>] type Query { f(u: U): Int }";
   assert_eq!(
     refused(text, &[]),
-    [Said {
-      code: COLLISION,
-      at: "[Page<In!>]",
-      labels: vec!["[Page<In>]"],
-    }]
+    [
+      Said {
+        code: COLLISION,
+        at: "[Page<In!>]",
+        labels: vec!["[Page<In>]"],
+      },
+      Said {
+        code: UNSUPPORTED,
+        at: "U",
+        labels: Vec::new(),
+      },
+    ]
   );
 }
 
@@ -520,7 +540,7 @@ fn a_type_leads_back_to_its_definition() {
   let text = format!(
     "{PAGE} {USER} enum E {{ X Y }} union Id = i32 | Key type Key = u64\n\
      type Query {{ a: Page<User!> n: i32 t: [Int] z: NonZero<u32> e: E c: char s: HashSet<Int>\n\
-       m: HashMap<string, u16!> f(id: Id, k: HashMap<string, u16!>): Id }}\n\
+       m: HashMap<string, u16!> f: Id }}\n\
      type Unused {{ x: Page<Int> }}"
   );
   let analysis = analyzed(&text);
@@ -528,8 +548,7 @@ fn a_type_leads_back_to_its_definition() {
   let lowered = lower(&analysis, &["Query.t"]).expect("nothing is refused");
   assert_eq!(
     names(&lowered).join(" "),
-    "PageUser User E Id IdInt IdKey IdInput Query StringU16NonNullEntry StringU16NonNullEntryInput \
-     U32 U64"
+    "PageUser User E Id IdInt IdKey Query StringU16NonNullEntry U32 U64"
   );
   let shown = |name: &str| -> String {
     match lowered.named(name).expect(name).stands_for() {
@@ -549,10 +568,8 @@ fn a_type_leads_back_to_its_definition() {
   };
   assert_eq!(shown("PageUser"), "type Page<User>");
   assert_eq!(shown("Id"), "type Id");
-  assert_eq!(shown("IdInput"), "input Id");
   assert_eq!(shown("IdKey"), "u64 of Id");
   assert_eq!(shown("StringU16NonNullEntry"), "Output string u16 true");
-  assert_eq!(shown("StringU16NonNullEntryInput"), "Input string u16 true");
   assert_eq!(shown("U64"), "scalar u64");
 
   let member = |ty: &str, name: &str| -> Option<MemberId> { lowered.named(ty)?.member(name) };
@@ -565,7 +582,6 @@ fn a_type_leads_back_to_its_definition() {
     ("Query", "none"),
     ("IdInt", "value"),
     ("StringU16NonNullEntry", "key"),
-    ("IdInput", "int"),
   ] {
     assert!(member(ty, name).is_none(), "{ty}.{name}");
   }
@@ -581,9 +597,9 @@ fn a_type_leads_back_to_its_definition() {
   assert_eq!(called("z", Side::Output), Some("U32"));
   assert_eq!(called("s", Side::Output), None);
   assert_eq!(called("f", Side::Output), Some("Id"));
-  assert_eq!(called("f", Side::Input), Some("IdInput"));
+  assert_eq!(called("f", Side::Input), None);
   assert_eq!(called("m", Side::Output), Some("StringU16NonNullEntry"));
-  assert_eq!(called("m", Side::Input), Some("StringU16NonNullEntryInput"));
+  assert_eq!(called("m", Side::Input), None);
   // Not met: `Unused` is no part of the schema, and `t` was left out.
   assert!(lowered.closed(field_ty(model, "Unused", "x")).is_none());
   assert!(lowered.closed(field_ty(model, "Query", "t")).is_none());
@@ -875,12 +891,26 @@ mod corpus {
 
   use super::*;
 
-  /// Files that are ok, and that a lowering refuses, each with the codes of its reports.
-  const REFUSED: &[(&str, &[&str])] = &[];
+  /// The default of an argument or an input field, which is not lowered yet.
+  const DEFAULTS: &[&str] = &[UNSUPPORTED];
 
-  /// Files of which the sweep must lower at least so many: the three that are named in it. The
+  /// Files that are ok, and that a lowering or its schema refuses, each with the codes of its
+  /// reports, in the order of their paths.
+  const REFUSED: &[(&str, &[&str])] = &[
+    ("valid_x_const_block_nested.graphqlx", DEFAULTS),
+    ("apollo-studio.graphql", DEFAULTS),
+    ("countries.graphql", DEFAULTS),
+    ("github_schema.graphql", DEFAULTS),
+    ("gitlab_schema.graphql", DEFAULTS),
+    ("input_type.graphql", DEFAULTS),
+    ("introspection_agreement.graphql", DEFAULTS),
+    ("introspection_defaults.graphql", DEFAULTS),
+    ("supergraph.graphql", DEFAULTS),
+  ];
+
+  /// Files of which the sweep must lower at least so many: the two that are named in it. The
   /// count it prints is far above it, and is what to write here.
-  const LOWERED: usize = 3;
+  const LOWERED: usize = 2;
 
   /// Every file of the GraphQLx corpus and of the GraphQL schema fixtures, by path.
   fn files() -> Vec<PathBuf> {
@@ -965,14 +995,17 @@ mod corpus {
       if !analysis.is_ok() {
         continue;
       }
+      let codes = |refused: &Diagnostics| -> Vec<&'static str> {
+        let codes: BTreeSet<&'static str> = refused
+          .iter()
+          .map(|report: &Diagnostic| report.code().as_str())
+          .collect();
+        codes.into_iter().collect()
+      };
       let lowered = match Lowering::new().lower(&analysis) {
         Ok(lowered) => lowered,
         Err(refused) => {
-          let codes: BTreeSet<&'static str> = refused
-            .iter()
-            .map(|report: &Diagnostic| report.code().as_str())
-            .collect();
-          reportsfiles.push((name, codes.into_iter().collect()));
+          reportsfiles.push((name, codes(&refused)));
           continue;
         }
       };
@@ -1003,11 +1036,7 @@ mod corpus {
       .map(|&(name, codes): &(&str, &[&'static str])| (String::from(name), codes.to_vec()))
       .collect();
     assert_eq!(reportsfiles, listed);
-    for name in [
-      "countries.graphql",
-      "introspection_agreement.graphql",
-      "introspection_defaults.graphql",
-    ] {
+    for name in ["enum.graphql", "valid_x_bang_folded_into_type.graphqlx"] {
       assert!(
         lowered_files.iter().any(|file: &String| file == name),
         "`{name}` is not lowered: {} files are",
@@ -1095,4 +1124,252 @@ fn a_closed_type_is_read_from_the_outside_in() {
     Some(element.ty())
   );
   assert!(names(&lowered).contains(&String::from("PairUserNonNullListHashMapStringUser")));
+}
+
+/// The text of `analysis` without `left_out`.
+fn sdl_of(analysis: &Analysis, left_out: &[&str]) -> String {
+  let lowered = lower(analysis, left_out).unwrap_or_else(|refused: Diagnostics| {
+    panic!("{refused:?}");
+  });
+  String::from(lowered.sdl())
+}
+
+/// The first line in which `found` is not `expected`, by its number from 1, with both lines.
+fn first_difference<'t>(
+  found: &'t str,
+  expected: &'t str,
+) -> Option<(usize, Option<&'t str>, Option<&'t str>)> {
+  let mut found = found.split('\n');
+  let mut expected = expected.split('\n');
+  let mut line = 0;
+  loop {
+    line += 1;
+    match (found.next(), expected.next()) {
+      (None, None) => return None,
+      (found, expected) if found != expected => return Some((line, found, expected)),
+      _ => {}
+    }
+  }
+}
+
+/// Asserts that `found` is `expected`, and shows the first line that is not.
+fn reads_as(found: &str, expected: &str) {
+  if let Some((line, one, other)) = first_difference(found, expected) {
+    panic!("line {line} is {one:?}, where {other:?} is expected:\n{found}");
+  }
+}
+
+/// Asserts that `text` is written as `expected`.
+fn writes(text: &str, expected: &str) {
+  reads_as(&sdl_of(&analyzed(text), &[]), expected);
+}
+
+#[test]
+fn the_golden_schema_is_written() {
+  // It is a GraphQLx schema, which `analyzed` asserts.
+  let analysis = analyzed(MARKET);
+  let found = sdl_of(&analysis, &["Product.cost"]);
+  reads_as(&found, MARKET_SDL);
+  // A reading that is off by a letter shows its line.
+  let off = MARKET_SDL.replacen("type Money {", "type Honey {", 1);
+  let line = MARKET_SDL
+    .split('\n')
+    .position(|line: &str| line == "type Money {")
+    .expect("the golden has it")
+    + 1;
+  assert_eq!(
+    first_difference(&found, &off),
+    Some((line, Some("type Money {"), Some("type Honey {")))
+  );
+}
+
+#[test]
+fn the_form_of_a_text() {
+  writes("type Query { x: Int }", "type Query {\n  x: Int\n}\n");
+  // `Mutation` is no root, and GraphQL would take it for one.
+  writes(
+    "schema { query: Query } type Query { m: Mutation } type Mutation { x: Int }",
+    "schema {\n  query: Query\n}\n\ntype Query {\n  m: Mutation\n}\n\n\
+     type Mutation {\n  x: Int\n}\n",
+  );
+  // An empty description is one.
+  writes(
+    "\"\" schema { query: Query } type Query { x: Int }",
+    "\"\"\nschema {\n  query: Query\n}\n\ntype Query {\n  x: Int\n}\n",
+  );
+  // A described argument gives each a line of its own, with an empty line before it but the first.
+  writes(
+    "type Query { f(a: Int, \"b\" b: Int, c: Int): Int }",
+    "type Query {\n  f(\n    a: Int\n\n    \"\"\"b\"\"\"\n    b: Int\n    c: Int\n  ): Int\n}\n",
+  );
+  writes(
+    "type Query { f(\"a\" a: Int, b: Int): Int }",
+    "type Query {\n  f(\n    \"\"\"a\"\"\"\n    a: Int\n    b: Int\n  ): Int\n}\n",
+  );
+  // A set's element has its `!`, and a map is a list of its entries.
+  writes(
+    "type Query { a: HashSet<Int> b: [HashSet<Int!>!] c: HashMap<string, [Int!]> }",
+    "type Query {\n  a: [Int!]\n  b: [[Int!]!]\n  c: [StringIntNonNullListEntry!]\n}\n\n\
+     \"\"\"An entry of a map.\"\"\"\ntype StringIntNonNullListEntry {\n  key: String!\n  \
+     value: [Int!]\n}\n",
+  );
+  // A member of a result's union that is no object has one around it.
+  writes(
+    "union Id = i32 | string type Query { id: Id }",
+    "union Id = IdInt | IdString\n\n\
+     \"\"\"The member `Int` of `Id`.\"\"\"\ntype IdInt {\n  value: Int!\n}\n\n\
+     \"\"\"The member `String` of `Id`.\"\"\"\ntype IdString {\n  value: String!\n}\n\n\
+     type Query {\n  id: Id\n}\n",
+  );
+  // A marker is no part of the schema.
+  writes(
+    "interface Mark @marker type A implements Mark { x: Int } type Query { a: A }",
+    "type A {\n  x: Int\n}\n\ntype Query {\n  a: A\n}\n",
+  );
+}
+
+/// An integer that a double holds exactly at every value is a number on the wire, and a wider one
+/// a string.
+#[test]
+fn a_wide_integer_says_its_form_on_the_wire() {
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_integers(IntegerProvider::numo())
+    .with_files([SourceFile::new(
+      "schema.graphqlx",
+      "type Query { a: u53 b: u54 c: i54 d: i55 }",
+    )]);
+  let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  reads_as(
+    &sdl_of(&analysis, &[]),
+    "type Query {\n  a: U53\n  b: U54\n  c: I54\n  d: I55\n}\n\n\
+     \"\"\"A signed integer of 54 bits.\"\"\"\nscalar I54\n\n\
+     \"\"\"A signed integer of 55 bits, written as a string.\"\"\"\nscalar I55\n\n\
+     \"\"\"An unsigned integer of 53 bits.\"\"\"\nscalar U53\n\n\
+     \"\"\"An unsigned integer of 54 bits, written as a string.\"\"\"\nscalar U54\n",
+  );
+}
+
+/// The limit is on the text as it grows: the text of the golden passes at its length, and is
+/// refused one below it.
+#[test]
+fn the_text_is_bounded() {
+  let analysis = analyzed(MARKET);
+  let model = analysis.model();
+  let within = |max: u32| {
+    Lowering::new()
+      .without(|member: Member<'_>| {
+        member.name() == "cost" && model.def(member.owner()).name() == "Product"
+      })
+      .with_max_text_bytes(max)
+      .lower(&analysis)
+  };
+  let length = u32::try_from(MARKET_SDL.len()).expect("the golden is small");
+  let lowered = within(length).expect("it fits");
+  reads_as(lowered.sdl(), MARKET_SDL);
+  let refused = within(length - 1).expect_err("it does not fit");
+  assert_eq!(refused.len(), 1);
+  assert_eq!(said(MARKET, &refused)[0].code, RESOURCE_LIMIT);
+}
+
+/// What the lowering refuses of itself, and where.
+#[test]
+fn what_graphql_cannot_say_is_refused() {
+  let deep = "type Query { x: [[[[[[[[[Int]!]!]!]!]!]!]!]!]! }";
+  let found = refused(deep, &[]);
+  assert_eq!(found.len(), 1, "{found:?}");
+  assert_eq!(found[0].code, UNSUPPORTED);
+  assert!(found[0].at.starts_with("[[[[[[[[[Int]"), "{found:?}");
+
+  let shown = "interface I { x: Int y: Int } type A implements I { x: Int y: Int } \
+               type Query { i: I }";
+  let analysis = analyzed(shown);
+  let reports = lower(&analysis, &["A.y"]).expect_err("`I` shows `y`");
+  let report = reports.iter().next().expect("one report");
+  assert_eq!(reports.len(), 1);
+  assert_eq!(report.code().as_str(), UNSUPPORTED);
+  let start = |at: smear::diagnostic::Location| at.span().expect("a span").start();
+  let y = |at: usize| shown.match_indices("y: Int").nth(at).expect("written").0;
+  assert_eq!(start(report.primary()), y(1));
+  assert_eq!(
+    report
+      .label(0)
+      .map(|label: smear::diagnostic::Label<'_>| start(label.location())),
+    Some(y(0))
+  );
+  // Left out of the interface too, it is nowhere.
+  has_without(shown, &["A.y", "I.y"], "I A Query");
+
+  for (text, left_out, at) in [
+    ("type Query { f(a: Int!): Int }", "Query.f(a)", "a: Int!"),
+    (
+      "input In { a: Int! b: Int } type Query { f(i: In): Int }",
+      "In.a",
+      "a: Int!",
+    ),
+  ] {
+    let analysis = analyzed(text);
+    let reports = lower(&analysis, &[left_out]).expect_err(text);
+    assert_eq!(reports.len(), 1, "{text}");
+    let report = reports.iter().next().expect("one report");
+    assert_eq!(report.code().as_str(), UNSUPPORTED, "{text}");
+    assert_eq!(start(report.primary()), text.find(at).expect("written"));
+  }
+
+  for (text, at) in [
+    ("type Query { f(a: Int = 5): Int }", "5"),
+    ("union Id = i32 | string type Query { f(a: Id): Int }", "Id"),
+    (
+      "type Query { f(a: HashMap<string, Int>): Int }",
+      "HashMap<string, Int>",
+    ),
+  ] {
+    assert_eq!(refused(text, &[]), one(UNSUPPORTED, at), "{text}");
+  }
+  // GraphQL has no default of an output field, and nothing is written of one.
+  writes("type Query { x: Int = 5 }", "type Query {\n  x: Int\n}\n");
+}
+
+/// Where the word of `sdl` that `before` leads to comes from, as the octet of the golden's source.
+fn source_of(lowered: &Lowered<'_>, before: &str, word: &str) -> usize {
+  let offset = lowered
+    .sdl()
+    .find(&format!("{before}{word}"))
+    .unwrap_or_else(|| panic!("no `{before}{word}`"))
+    + before.len();
+  let at = lowered.location(offset).expect("a word has a place");
+  at.span().expect("a span").start()
+}
+
+#[test]
+fn a_word_of_the_text_leads_to_the_source() {
+  let analysis = analyzed(MARKET);
+  let lowered = lower(&analysis, &["Product.cost"]).expect("nothing is refused");
+  // The text begins with a description, which comes from no name.
+  assert!(lowered.location(0).is_none());
+  let at = |part: &str| MARKET.find(part).unwrap_or_else(|| panic!("no `{part}`"));
+  for (before, word, source) in [
+    ("query: ", "Query", at("query: Query") + "query: ".len()),
+    // The first road to it is the argument of `keyed`'s result.
+    ("interface ", "KeyedU64", at("Keyed<u64>\n  shelf")),
+    ("type ", "PageShelf", at("Page<Shelf>")),
+    ("type PageShelf {\n  ", "items", at("items: [T!]!")),
+    ("items: [", "Shelf!", at("[T!]!")),
+    ("Product | ", "PageShelf", at("Page<Shelf>")),
+    ("type ", "FoundInt", at("i32 |")),
+    ("type FoundInt {\n  ", "value", at("i32 |")),
+    (
+      "\"\"\"What to look for.\"\"\"\n    ",
+      "text",
+      at("text: string!"),
+    ),
+    ("exact: ", "Boolean", at("bool\n")),
+    (
+      "type ",
+      "StringU16NonNullEntry",
+      at("HashMap<string, u16!>!"),
+    ),
+  ] {
+    assert_eq!(source_of(&lowered, before, word), source, "{before}{word}");
+  }
 }

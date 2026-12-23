@@ -63,6 +63,23 @@ impl Reports {
     self.kept.report(report.build());
   }
 
+  /// Says that the text of a schema is longer than `max` octets, at the type being written.
+  pub(super) fn full(&mut self, at: Location, max: u32) {
+    let Some(report) = self.start(DiagnosticKind::ResourceLimit, at) else {
+      return;
+    };
+    self.keep(
+      report
+        .message(format!(
+          "the text of the schema is longer than `Lowering::with_max_text_bytes`, {max}, admits"
+        ))
+        .help(
+          "raise the bound with `Lowering::with_max_text_bytes`, or leave members out with \
+           `Lowering::without`",
+        ),
+    );
+  }
+
   /// Says that the budget of `max` rows is passed, at the occurrence being followed.
   pub(super) fn passed(&mut self, at: Location, max: u32) {
     let Some(report) = self.start(DiagnosticKind::ResourceLimit, at) else {
@@ -78,6 +95,11 @@ impl Reports {
            `Lowering::without`",
         ),
     );
+  }
+
+  /// Every report kept.
+  pub(super) fn into_list(self) -> Diagnostics {
+    self.kept.finish()
   }
 
   /// `Err` with the reports, when there is one.

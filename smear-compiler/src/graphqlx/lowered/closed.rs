@@ -408,6 +408,18 @@ impl<'a> Closer<'a> {
     }
   }
 
+  /// Whether `ty` is non-null where it stands under the arguments of `under`, a row of the
+  /// definition whose type parameters it names: by its own `!`, or by that of the argument for the
+  /// bare parameter that it is. It makes no row.
+  pub(super) fn non_null(&self, ty: TyId, under: Option<RowId>) -> bool {
+    let view = self.model.ty(ty);
+    view.non_null()
+      || matches!(view.kind(), TyKind::Param(TypeParamRef { def, index }) if under
+        .filter(|under: &RowId| self.rows.def(*under) == Some(def))
+        .and_then(|under: RowId| self.rows.args(under).get(index as usize))
+        .is_some_and(|argument: &Arg| argument.non_null))
+  }
+
   /// What `ty` is, when it was put together already.
   fn find(&self, ty: TyId) -> Option<Held> {
     self.closed.get(&ty).or_else(|| self.open.get(&ty)).copied()
@@ -430,7 +442,7 @@ impl<'a> Closer<'a> {
         .expect("a type parameter stands in its own definition, under an argument for it");
       return Ok(Held {
         row: argument.ty,
-        non_null: argument.non_null || view.non_null(),
+        non_null: self.non_null(ty, self.under),
       });
     }
     let (closed, open) = (&self.closed, &self.open);

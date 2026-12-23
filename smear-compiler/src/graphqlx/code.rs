@@ -3,10 +3,11 @@
 use tokora::diagnostic::{Code, Severity};
 
 /// Every kind of diagnostic of the GraphQLx analysis's own family, `smear::graphqlx`: the analysis
-/// reports each of them but three: [`UnboundedInstantiation`](Self::UnboundedInstantiation), which
+/// reports each of them but four: [`UnboundedInstantiation`](Self::UnboundedInstantiation), which
 /// the rule a backend composes reports, and a [`Lowering`](crate::graphqlx::Lowering) too; and
-/// [`LoweredNameCollision`](Self::LoweredNameCollision) and
-/// [`InvalidGraphqlName`](Self::InvalidGraphqlName), which a lowering alone does.
+/// [`LoweredNameCollision`](Self::LoweredNameCollision),
+/// [`InvalidGraphqlName`](Self::InvalidGraphqlName) and
+/// [`UnsupportedInGraphql`](Self::UnsupportedInGraphql), which a lowering alone does.
 ///
 /// A diagnostic's [`code`](Self::code) is what a consumer keys off: a rule is waived by filtering
 /// its code out, and the code never changes when the message is reworded. A file that does not
@@ -414,6 +415,14 @@ pub enum DiagnosticKind {
   /// reaches the type first. [`Lowering::lower`](crate::graphqlx::Lowering::lower) alone reports
   /// it.
   InvalidGraphqlName,
+  /// What GraphQL has no words for, or what a lowering does not write yet: a type of more than 15
+  /// lists and `!`s, at the occurrence; an argument or input field left out that is non-null and
+  /// has no default, at the member; a field left out of a type though an interface that the type
+  /// declares shows it, at the field, with a label at the interface's; a `TypeRef`, at the
+  /// occurrence; the default of an argument or an input field, at the value; and a union or a map
+  /// that an input holds, at the occurrence. [`Lowering::lower`](crate::graphqlx::Lowering::lower)
+  /// reports these, and `Lowered::schema` a text that it cannot read back.
+  UnsupportedInGraphql,
 
   // -- Resources ---------------------------------------------------------------------------------
   /// A bound of the analysis's limits was passed, or a lowering's.
@@ -480,6 +489,7 @@ impl DiagnosticKind {
     Self::UnboundedInstantiation,
     Self::LoweredNameCollision,
     Self::InvalidGraphqlName,
+    Self::UnsupportedInGraphql,
     Self::ResourceLimit,
   ];
 
@@ -544,6 +554,7 @@ impl DiagnosticKind {
       Self::UnboundedInstantiation => Code::new("smear::graphqlx::unbounded-instantiation"),
       Self::LoweredNameCollision => Code::new("smear::graphqlx::lowered-name-collision"),
       Self::InvalidGraphqlName => Code::new("smear::graphqlx::invalid-graphql-name"),
+      Self::UnsupportedInGraphql => Code::new("smear::graphqlx::unsupported-in-graphql"),
       Self::ResourceLimit => Code::new("smear::graphqlx::resource-limit"),
     }
   }
@@ -608,6 +619,7 @@ impl DiagnosticKind {
       Self::UnboundedInstantiation => "unbounded instantiation",
       Self::LoweredNameCollision => "one name for two types in GraphQL",
       Self::InvalidGraphqlName => "no name for GraphQL",
+      Self::UnsupportedInGraphql => "unsupported in GraphQL",
       Self::ResourceLimit => "resource limit exceeded",
     }
   }
@@ -672,6 +684,7 @@ impl DiagnosticKind {
       | Self::UnboundedInstantiation
       | Self::LoweredNameCollision
       | Self::InvalidGraphqlName
+      | Self::UnsupportedInGraphql
       | Self::ResourceLimit => Severity::Error,
       Self::ShadowedPrimitive => Severity::Warning,
     }

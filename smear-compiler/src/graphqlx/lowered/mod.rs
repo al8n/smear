@@ -17,18 +17,28 @@ use super::{
 
 use closed::RowId;
 use names::{Around, Called, Named, Of, Position};
+use text::{Mark, Text};
 use walk::{FlatMember, MapEntry};
 
 pub use closed::{ClosedArg, ClosedType};
 
 mod closed;
 mod names;
+mod refuse;
 mod reports;
 mod shows;
+mod text;
 mod walk;
+
+#[cfg(test)]
+mod tests;
 
 /// How many rows a [`Lowering`] makes at most, unless it is told.
 const MAX_ROWS: u32 = 1 << 20;
+
+/// How many octets of text a [`Lowering`] writes at most, unless it is told: as many as the
+/// sources of an analysis may have.
+const MAX_TEXT_BYTES: u32 = 1 << 26;
 
 /// Writes a GraphQLx schema as GraphQL: which types, under which names.
 ///
@@ -65,7 +75,19 @@ const MAX_ROWS: u32 = 1 << 20;
 /// each field, argument, input field, `implements` entry and member of a union that is looked at,
 /// in each type that has it, an interface among a union's members counting once for each object.
 /// Past it the answer is a
-/// [`ResourceLimit`](super::DiagnosticKind::ResourceLimit).
+/// [`ResourceLimit`](super::DiagnosticKind::ResourceLimit). Instantiations copy the descriptions
+/// of their definitions, so the text can be far larger than its source:
+/// [`with_max_text_bytes`](Self::with_max_text_bytes) bounds it, with the same answer.
+///
+/// # What is refused
+///
+/// What GraphQL has no words for is an
+/// [`UnsupportedInGraphql`](super::DiagnosticKind::UnsupportedInGraphql): a type of more than 15
+/// lists and `!`s; an argument or input field left out that is non-null and has no default; a field
+/// left out of a type though an interface that the type declares shows it; and a `TypeRef`. So are,
+/// for now, the default of an argument or an input field, and a union or a map that an input holds.
+/// The default of an output field or of a definition is no error: GraphQL has none, and nothing is
+/// written.
 #[derive(Clone)]
 pub struct Lowering<F = fn(Member<'_>) -> bool> {
   /// Which members are no part of the schema.
@@ -74,6 +96,8 @@ pub struct Lowering<F = fn(Member<'_>) -> bool> {
   types: Vec<TyId>,
   /// The most rows it makes.
   max_rows: u32,
+  /// The most octets of text it writes.
+  max_text_bytes: u32,
 }
 
 /// Leaves out no member.
@@ -89,6 +113,7 @@ impl Lowering {
       leaves_out: nothing,
       types: Vec::new(),
       max_rows: MAX_ROWS,
+      max_text_bytes: MAX_TEXT_BYTES,
     }
   }
 }
@@ -105,6 +130,7 @@ impl<F> core::fmt::Debug for Lowering<F> {
     f.debug_struct("Lowering")
       .field("types", &self.types)
       .field("max_rows", &self.max_rows)
+      .field("max_text_bytes", &self.max_text_bytes)
       .finish_non_exhaustive()
   }
 }
@@ -120,6 +146,7 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
       leaves_out,
       types: self.types,
       max_rows: self.max_rows,
+      max_text_bytes: self.max_text_bytes,
     }
   }
 
@@ -147,6 +174,14 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
     self
   }
 
+  /// The most octets of text a lowering writes: 2^26 by default.
+  #[inline]
+  #[must_use]
+  pub fn with_max_text_bytes(mut self, max: u32) -> Self {
+    self.max_text_bytes = max;
+    self
+  }
+
   /// What `analysis` is in GraphQL; else what GraphQL cannot say of it, or which limit was passed.
   /// `Err` with an empty list when the analysis is not ok: it has said why itself.
   ///
@@ -166,12 +201,30 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
     }
     let model = analysis.model();
     let further = self.further(model);
-    let reached = walk::walk(analysis, &self.leaves_out, &further, self.max_rows)?;
-    Ok(Lowered {
+    let (reached, mut reports) = walk::walk(analysis, &self.leaves_out, &further, self.max_rows)?;
+    refuse::check(model, &reached, &mut reports);
+    reports.finish()?;
+    let mut lowered = Lowered {
       model,
       named: names::name(model, reached, analysis.ceiling())?,
       warnings: Diagnostics::from_iter([]),
-    })
+      sdl: String::new(),
+      marks: Vec::new(),
+      #[cfg(feature = "graphql")]
+      ceiling: analysis.ceiling(),
+    };
+    match text::write(&lowered, self.max_text_bytes) {
+      Ok(Text { sdl, marks }) => {
+        lowered.sdl = sdl;
+        lowered.marks = marks;
+        Ok(lowered)
+      }
+      Err(at) => {
+        let mut reports = reports::Reports::new(analysis.ceiling());
+        reports.full(at, self.max_text_bytes);
+        Err(reports.into_list())
+      }
+    }
   }
 
   /// The added types, each with where the program writes it first: where its definition is, for one
@@ -251,6 +304,13 @@ pub struct Lowered<'a> {
   named: Named<'a>,
   /// What is no error.
   warnings: Diagnostics,
+  /// The schema in GraphQL's own language.
+  sdl: String,
+  /// The places of the words of `sdl`, by their offsets.
+  marks: Vec<Mark>,
+  /// How many reports a list keeps, as the analysis does.
+  #[cfg(feature = "graphql")]
+  ceiling: usize,
 }
 
 impl Lowered<'_> {
@@ -300,10 +360,45 @@ impl Lowered<'_> {
     Some(self.closed_type(row))
   }
 
+  /// The schema in GraphQL's own language, in the form that `printSchema` of graphql-js gives
+  /// one.
+  #[inline]
+  pub fn sdl(&self) -> &str {
+    &self.sdl
+  }
+
+  /// Where in GraphQLx the text at `offset` of [`sdl`](Self::sdl) comes from: what the last word
+  /// that begins at or before it comes from, a type's or member's name or a type. `None` before the
+  /// first of them.
+  pub fn location(&self, offset: usize) -> Option<Location> {
+    let after = self
+      .marks
+      .partition_point(|mark: &Mark| mark.offset <= offset);
+    Some(self.marks.get(after.checked_sub(1)?)?.at)
+  }
+
   /// What is no error.
   #[inline]
   pub const fn warnings(&self) -> &Diagnostics {
     &self.warnings
+  }
+
+  /// The place among the types of the one that stands for `member` in a union of a result.
+  fn member_place(&self, member: &FlatMember) -> Option<usize> {
+    let around = Around {
+      union: member.union,
+      member: member.at,
+    };
+    match self.named.wrappers.get(&around) {
+      Some(&at) => Some(at),
+      None => match self.named.called.get(&Position {
+        ty: member.ty,
+        side: Side::Output,
+      })? {
+        Called::Type(at) => Some(*at),
+        Called::Specified(_) => None,
+      },
+    }
   }
 
   /// The type of `row`.
@@ -401,21 +496,8 @@ impl<'l> LoweredType<'l> {
       Of::Input(_) | Of::Wrapper { .. } | Of::Entry(_) | Of::Scalar(_) => &[],
     };
     members.iter().filter_map(move |member: &FlatMember| {
-      let around = Around {
-        union: member.union,
-        member: member.at,
-      };
-      let place = match lowered.named.wrappers.get(&around) {
-        Some(&at) => at,
-        None => match lowered.named.called.get(&Position {
-          ty: member.ty,
-          side: Side::Output,
-        })? {
-          Called::Type(at) => *at,
-          Called::Specified(_) => return None,
-        },
-      };
-      Some(LoweredType { lowered, at: place })
+      let at = lowered.member_place(member)?;
+      Some(LoweredType { lowered, at })
     })
   }
 
