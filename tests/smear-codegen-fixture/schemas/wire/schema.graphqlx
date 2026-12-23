@@ -87,6 +87,11 @@ input Search {
   filter: Filter! = ByName { name: "a" }
 }
 
+"What passes a `Tag` to the parameter below."
+type Slots {
+  one: Slot<Tag>
+}
+
 "Its bound reads `T!`, and its field `T`."
 type Slot<T> where T: Node {
   value: T
