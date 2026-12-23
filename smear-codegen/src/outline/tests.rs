@@ -1,8 +1,9 @@
-use smear_compiler::graphqlx::{Analysis, DefId, MemberId, Model, Namespace, schema};
+use smear_compiler::graphqlx::{Analysis, Def, DefId, MemberId, Model, Namespace, schema};
+use syn::parse_quote;
 use tokora::diagnostic::{Diagnose, Location};
 
 use crate::{
-  Base, CodegenOptions, DiagnosticKind, Output, Plan,
+  Base, CodegenOptions, DiagnosticKind, GenCx, Generator, HeldType, Item, Items, Output, Plan,
   steps::counted,
   test_support::{analyze, analyze_with_base, begin_run, generate, run_with},
   tree,
@@ -194,6 +195,43 @@ fn a_skipped_definition_is_silent_until_it_is_named() {
   assert_eq!(*kind, DiagnosticKind::Unsupported);
   assert_eq!(*at, model.type_expr(written).location());
   assert!(message.contains("plan gives it no item"), "{message}");
+}
+
+/// The base, which adds what holds an `Author` beside it.
+struct Refs(CodegenOptions);
+
+impl Generator for Refs {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn extra_items(&self, _cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    if def.name() != "Author" {
+      return Items::new();
+    }
+    let item = parse_quote!(
+      #[derive(Debug, Clone)]
+      pub struct AuthorRef;
+    );
+    Items::new().with(Item::syn(def.location(), item))
+  }
+}
+
+#[test]
+fn a_skipped_definition_has_what_stands_beside_it() {
+  let analysis = one("type Post { id: ID!  author: Author! }\ntype Author { id: ID! }\n");
+  let author = def(analysis.model(), "Author");
+  let mut plan = Plan::new(&analysis);
+  plan
+    .skip(author)
+    .hold_as(author, HeldType::beside(parse_quote!(AuthorRef)));
+  let output = run_with(&Refs(waive_query_root()), plan, &analysis);
+  let file = silent(&output);
+  assert_eq!(file.matches("pub struct AuthorRef;").count(), 1, "{file}");
+  assert!(file.contains("author: super::app::AuthorRef"), "{file}");
+  assert!(!file.contains("struct Author "), "{file}");
 }
 
 #[test]

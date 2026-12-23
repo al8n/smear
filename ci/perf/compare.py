@@ -20,11 +20,12 @@ other two do not have:
 
   * a workload `icount.py` could not read is in its readings with the reason, and reads NOT
     MEASURED here: it fails the stage, in the table, and is never dropped from it;
-  * with `--spread-share`, so does a workload whose reading spreads, on either side at either
-    size, past that share of the finest line it is read against — the threshold, or J1's for a J1
-    row — because a reading that uncertain cannot say which side of the line a change fell.
-    `icount.py` has already read such a row again at a longer n; each row says the n it was read
-    at, and two sides that read a row at different n are not compared on it;
+  * with `--spread-share`, so does a workload whose head-minus-base difference spreads at either
+    size past that share of the finest line it is read against — the threshold, or J1's for a J1
+    row — because a reading that uncertain cannot say which side of the line a change fell (falling
+    back to each side's own spread when raw totals are absent). `icount.py` has already read such a
+    row again at a longer n; each row says the n it was read at, and two sides that read a row at
+    different n are not compared on it;
   * the two sides must have been read at the same iteration counts, or nothing is compared;
   * `--j1-rows` names workloads that carry a second verdict at `--j1-threshold`, under the
     threshold, printed in the table and raised as a warning, and never shown as `ok`;
@@ -67,6 +68,7 @@ UNITS = {"alloc": "bytes", "wall": "ns/iter", "icount": "Ir/iter"}
 
 # The reads-and-writes table: each event, and the two together, which is how J1 bounds them.
 DATA_COLUMNS = (("Dr", ("dr",)), ("Dw", ("dw",)), ("Dr+Dw", ("dr", "dw")))
+DATA_EVENTS = {"dr": "Dr", "dw": "Dw"}
 
 # Where `refuse` writes this stage's part of the run's last line; set from `--outcome`.
 OUTCOME = None
@@ -145,22 +147,65 @@ def ratio(row):
   return row["hi"] / row["lo"] if row["lo"] else None
 
 
+def _number(value):
+  return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def paired_spread(base, head, size, event="Ir"):
+  """The spread of the head-minus-base difference at `size` for `event`, as a per cent of base's
+  half, or None when either side's raw totals are absent.
+
+  Each half is the head-minus-base difference over n iterations:
+      early = (H(2n) - H(n)) - (B(2n) - B(n))
+      late  = (H(3n) - H(2n)) - (B(3n) - B(2n))
+  and the spread is `|late - early|` over `(B(3n) - B(n)) / 2`, in per cent. When head and base
+  follow the same allocator placement, identical shifts cancel in each half; when a change alters
+  a row's own allocations and the two stop moving together, this rises toward the sides' spreads.
+  """
+  b_totals = base.get(f"{size}_totals")
+  h_totals = head.get(f"{size}_totals")
+  if not isinstance(b_totals, dict) or not isinstance(h_totals, dict):
+    return None
+  b_points = b_totals.get(event)
+  h_points = h_totals.get(event)
+  if (
+    not isinstance(b_points, (list, tuple))
+    or not isinstance(h_points, (list, tuple))
+    or len(b_points) < 3
+    or len(h_points) < 3
+    or not all(_number(value) for value in b_points[:3])
+    or not all(_number(value) for value in h_points[:3])
+  ):
+    return None
+  base_half = (b_points[2] - b_points[0]) / 2
+  if base_half <= 0:
+    return None
+  early = (h_points[1] - h_points[0]) - (b_points[1] - b_points[0])
+  late = (h_points[2] - h_points[1]) - (b_points[2] - b_points[1])
+  return abs(late - early) / base_half * 100.0
+
+
 def data_delta(base, head, size, keys, bound):
   """The head's change in reads, writes or both at `size`, in per cent, or None if not read.
 
-  A reading whose spread is past `bound` on either side is not shown either: it has no verdict to
-  lose, but a number that uncertain would be read as one.
+  A reading whose spread is past `bound` is not shown either: it has no verdict to lose, but a
+  number that uncertain would be read as one. Like Ir, this judges the head-minus-base difference's
+  spread when raw totals are present, and falls back to each side's spread otherwise.
   """
   values = []
   for row in (base, head):
     parts = [row.get(f"{size}_{key}") for key in keys]
     if any(part is None for part in parts):
       return None
-    if bound is not None and any(
-      (row.get(f"{size}_{key}_spread") or 0.0) > bound for key in keys
-    ):
-      return None
     values.append(sum(parts))
+  if bound is not None:
+    for key in keys:
+      diff = paired_spread(base, head, size, DATA_EVENTS[key])
+      if diff is not None:
+        if diff > bound:
+          return None
+      elif any((row.get(f"{size}_{key}_spread") or 0.0) > bound for row in (base, head)):
+        return None
   return percent(values[0], values[1])
 
 
@@ -211,18 +256,21 @@ def count_heading(head, args, j1_rows):
       finest.append(min(args.threshold, args.j1_threshold) * args.spread_share)
     longer = head.get("escalation")
     again = (
-      f" A workload past that on either side, at either size, is read again on both sides at "
+      f" A workload past that at either size is read again on both sides at "
       f"n = {longer * n}, {2 * longer * n} and {3 * longer * n}, and that reading is used; the "
       "column `n` says which a workload was read at."
       if longer
       else ""
     )
     lines.append(
-      "A reading's **spread** is how far apart the two halves of those iterations read. It may be "
-      f"at most {args.spread_share:.0%} of the finest line its workload is read against: "
+      "A reading's **diff spread** is how far apart the two halves of the head-minus-base "
+      "difference read, as a share of the base's half (falling back to each side's own **spread** "
+      "when raw totals are absent). It may be at most "
+      f"{args.spread_share:.0%} of the finest line its workload is read against: "
       + f"{finest[0]:g}% for the +{args.threshold:g}% line"
       + (f", {finest[1]:g}% for J1's rows" if j1_rows else "")
-      + f".{again} A reading past it still is NOT MEASURED."
+      + f".{again} A reading past it still is NOT MEASURED. Each side's own widest spread stays "
+      "in the `spread` column (on a self-comparison the difference is zero by construction)."
     )
     lines.append("")
   if host.get("arch") in ("x86_64", "amd64", "AMD64"):
@@ -336,18 +384,61 @@ def main():
     row_n = h.get("n", head.get("iterations"))
     if not unmeasured and counting and b.get("n") != h.get("n"):
       unmeasured = f"the two sides read it at different n ({b.get('n')} and {h.get('n')})"
-    # A reading whose two halves disagree by more than its share of the line cannot say which side
-    # of that line a change fell, so it is no reading for this gate, on either side.
+    diff_spreads = (
+      {size: paired_spread(b, h, size, "Ir") for size in ("lo", "hi")}
+      if counting and not unmeasured
+      else {}
+    )
+    diff_spread = max(
+      (value for value in diff_spreads.values() if value is not None), default=None
+    )
+    # A reading whose head-minus-base difference disagrees across its two halves by more than its
+    # share of the line cannot say which side of that line a change fell, so it is no reading for
+    # this gate. When raw totals are absent on either side, fall back to each side's own spread.
     if not unmeasured and args.spread_share is not None:
       bound, line = spread_bound(name, args.threshold, j1_rows, args.j1_threshold, args.spread_share)
-      first = h.get("first")
-      before = f", after {first['spread']:.3f}% at n={first['n']}" if first else ""
-      unmeasured = "; ".join(
-        f"{side} side, {size}: its halves read {value:.3f}% apart at n={row_n}{before}, past the "
-        f"{bound:g}% a reading against the +{line:g}% line may spread"
-        for side, size, value in spreads
-        if value > bound
-      )
+      bf, hf = b.get("first"), h.get("first")
+      problems = []
+      for size in ("lo", "hi"):
+        diff = diff_spreads.get(size)
+        if diff is not None:
+          if diff > bound:
+            before_diff = (
+              paired_spread(bf, hf, size, "Ir")
+              if bf and hf and bf.get("n") == hf.get("n")
+              else None
+            )
+            if before_diff is not None and hf.get("n") is not None:
+              before = f", after {before_diff:.3f}% at n={hf['n']}"
+            elif hf and hf.get("spread") is not None and hf.get("n") is not None:
+              before = f", after {hf['spread']:.3f}% at n={hf['n']}"
+            else:
+              before = ""
+            b_sp, h_sp = b.get(f"{size}_spread"), h.get(f"{size}_spread")
+            sides_note = (
+              f" (base {b_sp:.3f}%, head {h_sp:.3f}%)"
+              if b_sp is not None and h_sp is not None
+              else ""
+            )
+            problems.append(
+              f"{size}: head-minus-base halves read {diff:.3f}% apart at n={row_n}{before}"
+              f"{sides_note}, past the {bound:g}% a reading against the +{line:g}% line may spread"
+            )
+        else:
+          for side, row in (("base", b), ("head", h)):
+            value = row.get(f"{size}_spread")
+            if value is not None and value > bound:
+              first = row.get("first") or hf
+              before = (
+                f", after {first['spread']:.3f}% at n={first['n']}"
+                if first and first.get("spread") is not None and first.get("n") is not None
+                else ""
+              )
+              problems.append(
+                f"{side} side, {size}: its halves read {value:.3f}% apart at n={row_n}{before}, "
+                f"past the {bound:g}% a reading against the +{line:g}% line may spread"
+              )
+      unmeasured = "; ".join(problems)
     if unmeasured:
       rows.append(
         {
@@ -356,7 +447,7 @@ def main():
           "base_hi": None, "head_hi": None, "hi_pct": None,
           "worst": None, "base_ratio": None, "head_ratio": None, "ratio_delta": None,
           "verdict": "NOT MEASURED", "reason": unmeasured, "j1": False, "data": {},
-          "spread": spread, "n": row_n,
+          "spread": spread, "diff_spread": diff_spread, "n": row_n,
         }
       )
       continue
@@ -405,7 +496,7 @@ def main():
           for label, keys in DATA_COLUMNS
           for size in ("lo", "hi")
         } if data else {},
-        "spread": spread, "n": row_n,
+        "spread": spread, "diff_spread": diff_spread, "n": row_n,
       }
     )
 
@@ -413,8 +504,9 @@ def main():
   rows.sort(key=lambda row: (row["measured"], -row["worst"] if row["measured"] else 0.0))
 
   width = max(len(row["name"]) for row in rows)
-  # The count's tables carry each workload's widest spread, so a reading near its bound shows it.
-  spread_title = f"  {'n':>4}  {'spread':>8}" if counting else ""
+  # The count's tables carry each workload's widest per-side spread and paired-difference spread,
+  # so a reading near its bound shows it and a self-comparison still reports each side's spread.
+  spread_title = f"  {'n':>4}  {'spread':>8}  {'diff spread':>11}" if counting else ""
   print()
   print(
     f"{'workload':<{width}}  {'lo delta':>9}  {'hi delta':>9}  "
@@ -422,7 +514,11 @@ def main():
   )
   print("-" * (width + 60 + len(spread_title)))
   for row in rows:
-    spread_cell = f"  {cell(row['n'], 'd'):>4}  {share(row['spread']):>8}" if counting else ""
+    spread_cell = (
+      f"  {cell(row['n'], 'd'):>4}  {share(row['spread']):>8}  {share(row['diff_spread']):>11}"
+      if counting
+      else ""
+    )
     print(
       f"{row['name']:<{width}}  {signed(row['lo_pct']):>9}  {signed(row['hi_pct']):>9}  "
       f"{cell(row['base_ratio'], '.3f'):>10}  {cell(row['head_ratio'], '.3f'):>10}{spread_cell}  "
@@ -497,17 +593,22 @@ def main():
         handle.write(f"### {head['instrument']} vs merge-base\n\n")
       handle.write(
         f"| workload | family | base lo | head lo | base hi | head hi | "
-        f"lo delta | hi delta | base hi/lo | head hi/lo |{' n | spread |' if counting else ''} verdict |\n"
+        f"lo delta | hi delta | base hi/lo | head hi/lo |"
+        f"{' n | spread | diff spread |' if counting else ''} verdict |\n"
       )
       handle.write(
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-        + (" ---: | ---: |" if counting else "") + " --- |\n"
+        + (" ---: | ---: | ---: |" if counting else "") + " --- |\n"
       )
       for row in rows:
         note = ""
         if row["reason"] and (row["verdict"].startswith("accepted") or not row["measured"]):
           note = f" — {row['reason']}"
-        spread_cell = f"{cell(row['n'], 'd')} | {share(row['spread'])} | " if counting else ""
+        spread_cell = (
+          f"{cell(row['n'], 'd')} | {share(row['spread'])} | {share(row['diff_spread'])} | "
+          if counting
+          else ""
+        )
         handle.write(
           f"| `{row['name']}` | {row['family']} | {cell(row['base_lo'], ',.0f')} | "
           f"{cell(row['head_lo'], ',.0f')} | {cell(row['base_hi'], ',.0f')} | "
