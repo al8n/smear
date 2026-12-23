@@ -22,7 +22,8 @@ use crate::{
     families::FieldPlan,
     has_packvec_key,
     interface::{Kept, implementations},
-    mutable_key_allow_attr, needs_snake_allow, presence_serde_attr, serde, snake_allow_attr,
+    interior_mutable_allow_attr, mutable_key_allow_attr, needs_snake_allow, presence_serde_attr,
+    serde, snake_allow_attr,
   },
   names::methods,
   options::DeriveKind,
@@ -456,7 +457,7 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
     Some(Start::Rust) => {
       if let Some(expr) = cx.tables().rust_attrs().default(field.id()) {
         let default = FieldDefault::new(DefaultSource::Value(expr.clone()));
-        let default = with_helpers(default, plan, false);
+        let default = with_helpers(default, plan, false, rt.ty());
         model.set_default(for_serde(cx, owner, default, plan, &ident_stem, false));
       }
     }
@@ -464,7 +465,7 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
       Some(Ok(lowered)) => {
         let default = FieldDefault::new(DefaultSource::Value(lowered.expr().clone()));
         let constant = ctors.starts_const(field.id());
-        let default = with_helpers(default, plan, constant);
+        let default = with_helpers(default, plan, constant, rt.ty());
         model.set_default(for_serde(cx, owner, default, plan, &ident_stem, constant));
       }
       Some(Err(refused)) => cx.refuse(refused, cx.model().value(value).location()),
@@ -504,14 +505,23 @@ fn for_serde(
 /// `default`, with the public function and constant that `plan` claimed names for: a `const fn`
 /// and a constant only when the expression is `const`, as `constant` says. vitrina's `new` then
 /// calls one of them, so the value has one source.
-fn with_helpers(mut default: FieldDefault, plan: &FieldPlan, constant: bool) -> FieldDefault {
+fn with_helpers(
+  mut default: FieldDefault,
+  plan: &FieldPlan,
+  constant: bool,
+  ty: &Type,
+) -> FieldDefault {
   let public = || CommonOptions::new().with_vis(parse_quote!(pub));
   if plan.default_fn() {
     let common = public().with_constness(constant);
     default = default.with_func(DefaultFnSpec::new().with_common(common));
   }
   if constant && plan.default_const() {
-    default = default.with_constant(DefaultConstSpec::new().with_common(public()));
+    let mut common = public();
+    if let Some(attr) = interior_mutable_allow_attr(ty) {
+      common.push_attr(attr);
+    }
+    default = default.with_constant(DefaultConstSpec::new().with_common(common));
   }
   default
 }
