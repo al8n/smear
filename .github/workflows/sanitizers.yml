@@ -126,6 +126,8 @@ jobs:
   # TLS provider is not instrumented, and would report races that are none. `-Zbuild-std`
   # instruments the standard library too, whose synchronisation ThreadSanitizer would not see
   # otherwise.
+  #
+  # `ci/tsan.supp` silences one report that is false, and says why it is.
   tsan-reactor:
     name: tsan-reactor
     runs-on: ubuntu-latest
@@ -148,6 +150,8 @@ jobs:
       - name: ThreadSanitizer
         env:
           RUSTFLAGS: -Dwarnings -Zsanitizer=thread
+          # Named in full: cargo runs each test binary in the directory of its package.
+          TSAN_OPTIONS: suppressions=${{ github.workspace }}/ci/tsan.supp
         run: |
           set +e -uo pipefail
           LOG="$(mktemp)"
