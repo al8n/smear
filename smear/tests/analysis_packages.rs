@@ -180,14 +180,14 @@ fn the_built_ins_come_first_then_the_root_then_the_dependencies_by_name() {
 
 #[test]
 fn each_package_has_a_package_source_then_its_files_by_path_segment_by_segment() {
-  // `media/vision.graphqlx` comes before `media.graphqlx`: segment by segment, `media` is a prefix
-  // of `media.graphqlx`, where comparing the whole paths bytewise would put `.` before `/`.
+  // `store/orders.graphqlx` comes before `store.graphqlx`: segment by segment, `store` is a prefix
+  // of `store.graphqlx`, where comparing the whole paths bytewise would put `.` before `/`.
   let root = package(
     "app",
     &[
       ("schema.graphqlx", OK),
-      ("media.graphqlx", "scalar Media\n"),
-      ("media/vision.graphqlx", "scalar Image\n"),
+      ("store.graphqlx", "scalar Store\n"),
+      ("store/orders.graphqlx", "scalar Entry\n"),
     ],
   );
   let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
@@ -222,9 +222,9 @@ fn each_package_has_a_package_source_then_its_files_by_path_segment_by_segment()
     described[6..],
     [
       (3, "", 0, true),
-      (3, "media/vision.graphqlx", "scalar Image\n".len(), false),
-      (3, "media.graphqlx", "scalar Media\n".len(), false),
       (3, "schema.graphqlx", OK.len(), false),
+      (3, "store/orders.graphqlx", "scalar Entry\n".len(), false),
+      (3, "store.graphqlx", "scalar Store\n".len(), false),
     ]
   );
   assert_eq!(sources.len(), 10);

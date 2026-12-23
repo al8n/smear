@@ -895,36 +895,38 @@ where
       return ControlFlow::Continue(());
     }
 
-    // 5.6.4 — every required field is supplied. The same cross product 5.4.3's presence half is,
-    // and charged the same way and for the same reason.
+    // 5.6.4 — every required field is supplied. Walk the schema's attention table (fields that are
+    // required or defaulted, in declaration order) rather than every declared field, so wide input
+    // objects with optional fields do not scan or bill requests for unexamined declarations.
     if self.on(Rule::InputObjectRequiredFields) {
-      // The same scan over the schema's population, reached once per literal a request writes.
-      // See 5.4.3's presence half for the argument.
-      let count = self.schema.input_fields_of(object).len();
-      self.spend(count as u32, value.value_span())?;
-      for index in 0..count {
-        let field_definition = self.schema.input_fields_of(object)[index];
-        if !field_definition.is_required() {
-          continue;
-        }
-        // The same short circuit one rule over. See 5.4.3's presence half.
-        let schema = self.schema;
-        let mut supplied = false;
-        for field in fields {
-          let spelling = name_bytes(field.field_name());
-          self.spend(units(spelling.len()), value.value_span())?;
-          if schema.sym(spelling) == Some(field_definition.name()) {
-            supplied = true;
-            break;
+      let attention = self.schema.input_field_required_or_defaulted_of(object);
+      if !attention.is_empty() {
+        let declared = self.schema.input_fields_of(object);
+        self.spend(attention.len() as u32, value.value_span())?;
+        for &index in attention {
+          let field_definition = declared[index as usize];
+          if !field_definition.is_required() {
+            continue;
           }
-        }
-        if !supplied {
-          let diagnostic = Diagnostic::new(Rule::InputObjectRequiredFields, value.value_span())
-            .context(Context::Member(MemberContext::new(
-              definition.name(),
-              field_definition.name(),
-            )));
-          self.emit(diagnostic)?;
+          // The same short circuit one rule over. See 5.4.3's presence half.
+          let schema = self.schema;
+          let mut supplied = false;
+          for field in fields {
+            let spelling = name_bytes(field.field_name());
+            self.spend(units(spelling.len()), value.value_span())?;
+            if schema.sym(spelling) == Some(field_definition.name()) {
+              supplied = true;
+              break;
+            }
+          }
+          if !supplied {
+            let diagnostic = Diagnostic::new(Rule::InputObjectRequiredFields, value.value_span())
+              .context(Context::Member(MemberContext::new(
+                definition.name(),
+                field_definition.name(),
+              )));
+            self.emit(diagnostic)?;
+          }
         }
       }
     }
@@ -1411,12 +1413,18 @@ fn fits_i32(spelling: &str) -> bool {
   spelling.parse::<i32>().is_ok()
 }
 
-/// Whether an `Int` literal may stand for an `ID`.
+/// Whether an `Int` literal's spelling may stand for an `ID`.
 ///
-/// The specification's `ID` input coercion accepts integer values, and the range that matters is
-/// the one an `Int` literal is allowed to carry in the first place.
+/// Draft §3.5.5 accepts any integer input value for an `ID` without `Int`'s 32-bit range bound,
+/// while refusing float or non-integer spellings.
 fn fits_id(spelling: &str) -> bool {
-  fits_i32(spelling)
+  let bytes = spelling.as_bytes();
+  let rest = bytes.strip_prefix(b"-").unwrap_or(bytes);
+  match rest {
+    [b'0'] => true,
+    [b'1'..=b'9', tail @ ..] => tail.iter().all(u8::is_ascii_digit),
+    _ => false,
+  }
 }
 
 /// Whether a numeric literal's spelling, a `Float`'s or an `Int`'s, names a finite double: a zero,
@@ -1434,7 +1442,7 @@ fn is_finite(spelling: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-  use super::{are_types_compatible, fits_i32, is_finite};
+  use super::{are_types_compatible, fits_i32, fits_id, is_finite};
   use crate::schema::{PackedType, Sym, TypeId};
 
   fn named(id: u32) -> PackedType {
@@ -1472,6 +1480,27 @@ mod tests {
     assert!(!fits_i32("2147483648"));
     assert!(!fits_i32("-2147483649"));
     assert!(!fits_i32("99999999999999999999"));
+  }
+
+  #[test]
+  fn id_accepts_any_integer_and_refuses_floats() {
+    assert!(fits_id("0"));
+    assert!(fits_id("-0"));
+    assert!(fits_id("42"));
+    assert!(fits_id("2147483647"));
+    assert!(fits_id("-2147483648"));
+    assert!(fits_id("2147483648"));
+    assert!(fits_id("-2147483649"));
+    assert!(fits_id("3000000000"));
+    assert!(fits_id("99999999999999999999"));
+    assert!(fits_id("-99999999999999999999"));
+    assert!(!fits_id("4.0"));
+    assert!(!fits_id("1e2"));
+    assert!(!fits_id("1.5"));
+    assert!(!fits_id("01"));
+    assert!(!fits_id("-01"));
+    assert!(!fits_id(""));
+    assert!(!fits_id("-"));
   }
 
   #[test]

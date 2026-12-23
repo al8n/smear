@@ -467,6 +467,10 @@ impl TypeFacts {
 
   /// The same facts, of a type that implements vitrina's `Mapping` or `Set`, so that a non-null
   /// field of it is `map`- or `set`-shaped.
+  ///
+  /// It says nothing of a schema's literal. An empty one at such a type, or at any map or set that is no
+  /// B-tree, is `Default::default()`, and another one is `FromIterator::from_iter`: a type without them
+  /// takes no such default.
   #[must_use]
   pub const fn with_collection(mut self, collection: Collection) -> Self {
     self.collection = Some(collection);
@@ -907,6 +911,10 @@ impl Derives {
   }
 
   /// The same derives, with `paths` for a unit enum.
+  ///
+  /// The base adds `PartialOrd` and `Ord` to an enum that keys a B-tree map or set of the schema. It reads
+  /// no Rust string: an enum that only a position's own `@repr(lang: "rust")` keys one by takes the two
+  /// here.
   ///
   /// # Panics
   ///
