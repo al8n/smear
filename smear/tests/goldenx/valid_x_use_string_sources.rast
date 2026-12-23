@@ -8,23 +8,23 @@ Root@0..88
           InlineString@4..15 "\"../shared\""
         PathSeparator@15..17 "::"
         Path@17..25
-          Name@17..24 "MediaId"
+          Name@17..24 "EntryId"
           Newline@24..25 "\n"
     UseDefinition@25..60
       Name@25..28 "use"
       Space@28..29 " "
       UseTree@29..60
         StringValue@29..38
-          InlineString@29..38 "\"./media\""
+          InlineString@29..38 "\"./store\""
         PathSeparator@38..40 "::"
         Path@40..54
-          Name@40..46 "vision"
+          Name@40..46 "orders"
           PathSeparator@46..48 "::"
-          Name@48..53 "Image"
+          Name@48..53 "Entry"
           Space@53..54 " "
         Name@54..56 "as"
         Space@56..57 " "
-        Name@57..60 "Img"
+        Name@57..60 "Ent"
     Newline@60..61 "\n"
     UseDefinition@61..88
       Name@61..64 "use"
@@ -36,6 +36,6 @@ Root@0..88
         LBrace@78..79 "{"
         UseTree@79..86
           Path@79..86
-            Name@79..86 "MediaId"
+            Name@79..86 "EntryId"
         RBrace@86..87 "}"
         Newline@87..88 "\n"

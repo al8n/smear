@@ -73,7 +73,7 @@ fn a_comparison_reads_no_further_than_the_paths_agree() {
     (b"src/a", b"src.a", 3),
     (b"a/b", b"a.b", 1),
     (b"x//y", b"x/y", 2),
-    (b"media/vision.graphqlx", b"media.graphqlx", 5),
+    (b"store/orders.graphqlx", b"store.graphqlx", 5),
   ];
   for (a, b, k) in agreeing {
     assert_eq!(
@@ -127,7 +127,7 @@ fn the_documented_examples_keep_their_order() {
   let ordered: [(&[u8], &[u8]); 8] = [
     (b"a/b", b"a.b"),
     (b"a/z", b"a.b"),
-    (b"media/vision.graphqlx", b"media.graphqlx"),
+    (b"store/orders.graphqlx", b"store.graphqlx"),
     (b"a", b"a/b"),
     (b"a", b"ab"),
     (b"", b"a"),

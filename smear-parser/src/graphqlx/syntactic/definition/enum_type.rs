@@ -72,16 +72,16 @@ definition_parser!(
   EnumValuesDefinition<GraphqlxSlice<'inp, Src>>,
   [contextual, expressions],
   {
-    // `{}` is refused at its `}`, where the lossless layer reports it.
-    refuse_empty_delimited(inp, Delimiters::Braces, Expectation::EnumValue)?;
-    enum_value_definition
+    let Spanned { span, data } = enum_value_definition
       .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
-      .at_least(1)
       .delimited_by_braces()
       .collect_with(Vec::new())
       .spanned_trimmed()
-      .parse_input(inp)
-      .map(|Spanned { span, data }| EnumValuesDefinition::new(span, data))
+      .parse_input(inp)?;
+    if data.is_empty() {
+      refuse_empty_delimited(inp, span, SyntacticTokenKind::RBrace, Expectation::EnumValue)?;
+    }
+    Ok(EnumValuesDefinition::new(span, data))
   }
 );
 
