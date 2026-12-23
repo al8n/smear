@@ -70,7 +70,10 @@ All notable changes to Smear are documented in this file.
   - **Diagnostics:** `DiagnosticKind::DuplicateDefault` (`smear::graphqlx::duplicate-default`), for a
     field that writes both.
 - `smear-compiler`: `union_member_key` names the field that stands for a union's member in the
-  `@oneOf` input object the union is in GraphQL: `byName`, `intList`, `pageUser`.
+  `@oneOf` input object the union is in GraphQL: `byName`, `intList`, `pageUser`. The five scalars
+  that GraphQL names are read by their type, so `i32` and `Int` are both `int`.
+- `smear-compiler`: `graphql_scalar` and `written_scalar` answer GraphQL's name of such a scalar,
+  and `instance_name` and `list_name` put the name of an instantiation and of a list together.
 - `smear-compiler`: a GraphQLx union's own default, and with it every form of the language.
   - **`union Id = u64 | string = 0u64`** is a value of the union: `Def::default()` answers it, and
     the walk reaches it at `Site::TypeDefault`. `= A`, a member's name, is that member's own default,
