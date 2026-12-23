@@ -469,3 +469,208 @@ mod the_short_form_in_an_async_fn {}
 /// arguments!(Paint { colour: "colour" });
 /// ```
 mod an_argument_that_nothing_reads {}
+
+/// The arguments of a field say what they hold.
+///
+/// ```compile_fail,E0277
+/// use smear_resolver::{Answer, Failure, Resolver, now, object};
+///
+/// struct Shop;
+/// impl Resolver for Shop {
+///   type Context = ();
+///   type Error = Failure;
+/// }
+///
+/// struct Product;
+/// struct Size {
+///   size: i32,
+/// }
+///
+/// let picture: Answer<Shop, Product> =
+///   now(|_: &Shop, _: &Product, args: &Size, _| Ok::<_, Failure>(args.size));
+/// ```
+///
+/// ```
+/// use smear_resolver::{Answer, Failure, Resolver, arguments, now, object};
+///
+/// struct Shop;
+/// impl Resolver for Shop {
+///   type Context = ();
+///   type Error = Failure;
+/// }
+///
+/// struct Product;
+/// struct Size {
+///   size: i32,
+/// }
+/// arguments!(Size { size: "size" });
+///
+/// let picture: Answer<Shop, Product> =
+///   now(|_: &Shop, _: &Product, args: &Size, _| Ok::<_, Failure>(args.size));
+/// ```
+mod arguments_that_say_nothing {}
+
+/// A shared table has no shop that stays on its thread, whether its answers wait or block.
+///
+/// ```compile_fail,E0277
+/// use std::cell::RefCell;
+///
+/// use smear_resolver::{Answer, Failure, Level, Resolver, Shared, blocking};
+///
+/// struct Till(RefCell<i32>);
+/// impl Resolver for Till {
+///   type Context = ();
+///   type Error = Failure;
+/// }
+///
+/// struct Product;
+///
+/// let stock: Answer<Till, Product, Shared> =
+///   blocking(|till: &Till, products: Level<'_, Product>, _: &(), _| {
+///     Ok::<_, Failure>(products.map(|_| 1))
+///   });
+/// ```
+///
+/// ```
+/// use std::cell::RefCell;
+///
+/// use smear_resolver::{Answer, Failure, Level, Local, Resolver, blocking};
+///
+/// struct Till(RefCell<i32>);
+/// impl Resolver for Till {
+///   type Context = ();
+///   type Error = Failure;
+/// }
+///
+/// struct Product;
+///
+/// let stock: Answer<Till, Product, Local> =
+///   blocking(|till: &Till, products: Level<'_, Product>, _: &(), _| {
+///     Ok::<_, Failure>(products.map(|_| 1))
+///   });
+/// ```
+mod a_local_shop_in_a_shared_table {}
+
+/// Nor a row that cannot cross threads among its answers.
+///
+/// ```compile_fail,E0277
+/// use std::rc::Rc;
+///
+/// use smear_resolver::{Answer, Failure, Level, Resolver, Shared, blocking, object};
+///
+/// struct Shop;
+/// impl Resolver for Shop {
+///   type Context = ();
+///   type Error = Failure;
+/// }
+///
+/// struct Product;
+/// struct Review(Rc<str>);
+/// object!(Review = "Review");
+///
+/// let best: Answer<Shop, Product, Shared> =
+///   blocking(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+///     Ok::<_, Failure>(products.map(|_| Review("good".into())))
+///   });
+/// ```
+///
+/// ```
+/// use std::rc::Rc;
+///
+/// use smear_resolver::{Answer, Failure, Level, Local, Resolver, blocking, object};
+///
+/// struct Shop;
+/// impl Resolver for Shop {
+///   type Context = ();
+///   type Error = Failure;
+/// }
+///
+/// struct Product;
+/// struct Review(Rc<str>);
+/// object!(Review = "Review");
+///
+/// let best: Answer<Shop, Product, Local> =
+///   blocking(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+///     Ok::<_, Failure>(products.map(|_| Review("good".into())))
+///   });
+/// ```
+mod a_local_row_from_a_shared_table {}
+
+/// The answers of one object read one Rust type.
+///
+/// ```compile_fail,E0308
+/// use smear_resolver::{Failure, ObjectAnswers, Resolver, object, read};
+///
+/// struct Shop;
+/// impl Resolver for Shop {
+///   type Context = ();
+///   type Error = Failure;
+/// }
+///
+/// struct Product(i32);
+/// struct Review(i32);
+///
+/// let product: ObjectAnswers<Shop> = object(
+///   "Product",
+///   [
+///     ("id", read(|product: &Product| product.0)),
+///     ("stars", read(|review: &Review| review.0)),
+///   ],
+/// );
+/// ```
+///
+/// ```
+/// use smear_resolver::{Failure, ObjectAnswers, Resolver, object, read};
+///
+/// struct Shop;
+/// impl Resolver for Shop {
+///   type Context = ();
+///   type Error = Failure;
+/// }
+///
+/// struct Product(i32);
+///
+/// let product: ObjectAnswers<Shop> = object(
+///   "Product",
+///   [
+///     ("id", read(|product: &Product| product.0)),
+///     ("stars", read(|product: &Product| product.0)),
+///   ],
+/// );
+/// ```
+mod two_parents_of_one_object {}
+
+/// A level is answered for each of its parents.
+///
+/// ```compile_fail,E0308
+/// use smear_resolver::{Answer, Failure, Level, Resolver, level, pin};
+///
+/// struct Shop;
+/// impl Resolver for Shop {
+///   type Context = ();
+///   type Error = Failure;
+/// }
+///
+/// struct Product;
+///
+/// let stock: Answer<Shop, Product> = level(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+///   pin(async move { Ok::<_, Failure>(1) })
+/// });
+/// ```
+///
+/// ```
+/// use smear_resolver::{Answer, Failure, Level, Resolver, level, pin};
+///
+/// struct Shop;
+/// impl Resolver for Shop {
+///   type Context = ();
+///   type Error = Failure;
+/// }
+///
+/// struct Product;
+///
+/// let stock: Answer<Shop, Product> = level(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+///   pin(async move { Ok::<_, Failure>(products.map(|_| 1)) })
+/// });
+/// ```
+mod one_answer_for_a_level {}
