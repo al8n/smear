@@ -822,7 +822,7 @@ fn both_layers_agree() {
 /// The definition `name` of the root package.
 fn definition(model: &Model, name: &str) -> DefId {
   model
-    .lookup(Namespace::Type, &format!("^::app::{name}"))
+    .lookup(Namespace::Type, format!("^::app::{name}"))
     .unwrap_or_else(|| panic!("`{name}` is not declared"))
 }
 
