@@ -1431,7 +1431,9 @@ fn an_entry_for_a_member_left_out_is_refused() {
     );
     let analysis = analyze(&[("schema.graphqlx", &text)]);
     let model = analysis.model();
-    let circle = model.lookup(Namespace::Type, "Circle").expect("the object");
+    let circle = model
+      .lookup(Namespace::Type, "^::app::Circle")
+      .expect("the object");
     let radius = model
       .def(circle)
       .fields()
