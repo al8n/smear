@@ -784,12 +784,17 @@ fn trait_head(items: &[Item], name: &str) -> String {
     .unwrap_or_else(|| panic!("no trait `{name}`"))
 }
 
-/// The headers of the impls of the trait `name` among `items`.
+/// Whether `item` is for a value enum, which implements what the objects it holds do.
+fn is_for_an_enum(item: &syn::ItemImpl) -> bool {
+  compact(&item.self_ty).ends_with("Value")
+}
+
+/// The headers of the objects' impls of the trait `name` among `items`.
 fn impls_of(items: &[Item], name: &str) -> Vec<String> {
   items
     .iter()
     .filter_map(|item| match item {
-      Item::Impl(item) => {
+      Item::Impl(item) if !is_for_an_enum(item) => {
         let (path, _) = item.trait_.as_ref()?;
         (path.segments.last()?.ident == name).then(|| compact(path))
       }
@@ -798,13 +803,13 @@ fn impls_of(items: &[Item], name: &str) -> Vec<String> {
     .collect()
 }
 
-/// The one method `name` of the impl of `trait_` for `of`: its return type and its body.
+/// The method `name` of the first object's impl of `trait_`: its return type and its body.
 fn answered(items: &[Item], trait_: &str, name: &str) -> Option<(String, String)> {
   items.iter().find_map(|item| {
     let Item::Impl(item) = item else {
       return None;
     };
-    if compact(&item.trait_.as_ref()?.0) != trait_ {
+    if compact(&item.trait_.as_ref()?.0) != trait_ || is_for_an_enum(item) {
       return None;
     }
     item.items.iter().find_map(|item| match item {
@@ -1273,11 +1278,13 @@ fn two_types_that_rust_does_not_tell_apart_have_one() {
     "type A implements G<Int> { v: Int! }\ntype B implements G<Int!> { v: Int! }\n\
      type Q { x: G<Int>  y: G<Int!> }",
   );
-  assert_eq!(
-    dense(&output)
-      .matches("Option<super::app::GI32Value>")
-      .count(),
-    2
+  let text = dense(&output);
+  assert!(
+    text.contains(
+      "pubstructQ{x:::core::option::Option<super::app::GI32Value>,\
+       y:::core::option::Option<super::app::GI32Value>,}"
+    ),
+    "{text}"
   );
   assert_eq!(value_enums(&parsed(&output).1), ["GI32Value A(A) B(B)"]);
 
@@ -1463,7 +1470,14 @@ fn a_held_implementor_speaks_for_its_own_instance() {
   assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
   let (_, app) = parsed(&output);
   assert_eq!(value_enums(&app), ["HStringValue B(B)"]);
-  assert!(!dense(&output).contains("typeValue"));
+  // Every implementor would give the type, and `A` has none.
+  let text = dense(&output);
+  let ext = text.split("pubtraitHExt<T>").nth(1).expect("the trait");
+  let ext = ext.split_once('}').expect("its end").0;
+  assert!(
+    ext.contains("TYPENAME") && !ext.contains("typeValue"),
+    "{ext}"
+  );
 }
 
 #[test]
