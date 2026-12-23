@@ -664,6 +664,26 @@ fn main() {
     .map(drop)
   });
 
+  // The `aliases` tree.
+  let aliases_dir = Directory::read("app", "schemas/aliases", Layout::Flat, Tier::Std)
+    .expect("schemas/aliases is readable");
+  aliases_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let aliases_gen =
+    Base::new(CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]));
+  let aliases_pkg = aliases_dir.package();
+  let aliases_schema = Schema::new(&aliases_gen, &aliases_pkg, &[]);
+  tree(&mut failed, "aliases", || {
+    build::write(
+      &aliases_schema,
+      &Limits::new(),
+      &Options::new(),
+      "aliases.rs",
+    )
+    .map(drop)
+  });
+
   assert!(
     failed.is_empty(),
     "these trees failed: {}",
