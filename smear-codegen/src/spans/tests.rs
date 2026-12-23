@@ -48,6 +48,7 @@ fn name_of(kind: PartKind, text: &str) -> String {
     PartKind::Item => match parsed(syn::parse_str::<syn::Item>(text), text) {
       syn::Item::Struct(item) => item.ident,
       syn::Item::Enum(item) => item.ident,
+      syn::Item::Trait(item) => item.ident,
       syn::Item::Impl(item) => match *item.self_ty {
         syn::Type::Path(path) => match path.path.segments.last() {
           Some(segment) => segment.ident.clone(),
@@ -61,10 +62,11 @@ fn name_of(kind: PartKind, text: &str) -> String {
       .ident
       .expect("a named field"),
     PartKind::Variant => parsed(syn::parse_str::<syn::Variant>(text), text).ident,
+    // A trait's has no body, and an `impl`'s may have a visibility.
     PartKind::Method => {
-      parsed(syn::parse_str::<syn::ImplItemFn>(text), text)
-        .sig
-        .ident
+      let of_impl = syn::parse_str::<syn::ImplItemFn>(text).map(|item| item.sig);
+      let sig = of_impl.or_else(|_| syn::parse_str::<syn::TraitItemFn>(text).map(|item| item.sig));
+      parsed(sig, text).ident
     }
   };
   ident.unraw().to_string()
