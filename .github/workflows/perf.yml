@@ -95,6 +95,13 @@ on:
         required: false
         default: ''
         type: string
+      owned_rows:
+        description: >-
+          Run a --self instruction-count pass with --cfg smear_perf_owned_rows on both Linux
+          images and print each owned twin's ratio against its borrowed twin (F3).
+        required: false
+        default: false
+        type: boolean
   # NO `schedule`. A gate that compares a branch against its own merge-base has nothing to say
   # about the passage of time: with no new commits there is no delta to measure, and `--self` on an
   # unchanged tree re-proves what the previous push already proved. `ci.yml`'s cron is the lane
@@ -108,7 +115,7 @@ concurrency:
   # bases on one ref run side by side rather than the later cancelling the earlier, while a repeat
   # of the same base replaces the one before it. Without the input the suffix is empty, and a push
   # or a pull request gets the group it always got.
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}${{ inputs.base && format('-against-{0}', inputs.base) || '' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}${{ inputs.base && format('-against-{0}', inputs.base) || '' }}${{ inputs.owned_rows && '-owned-rows' || '' }}
   cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
 
 # Every `run:` here is bash — the same block every other workflow here carries, and `ci.yml`'s has
@@ -200,7 +207,7 @@ jobs:
     # request reads it.
     if: >-
       github.event_name != 'pull_request'
-      && !(github.event_name == 'workflow_dispatch' && inputs.base != '')
+      && !(github.event_name == 'workflow_dispatch' && (inputs.base != '' || inputs.owned_rows))
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -236,7 +243,7 @@ jobs:
   # variable, never through the text of the command.
   perf-against:
     name: perf-against
-    if: github.event_name == 'workflow_dispatch' && inputs.base != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.base != '' && !inputs.owned_rows
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -354,13 +361,19 @@ jobs:
     - name: ci/perf/run.sh ${{ github.base_ref }}, counts only
       if: github.event_name == 'pull_request'
       run: ci/perf/run.sh "origin/${{ github.base_ref }}"
+    - name: ci/perf/run.sh --self, counts only (owned rows F3)
+      if: github.event_name == 'workflow_dispatch' && inputs.owned_rows
+      env:
+        RUSTFLAGS: -C debuginfo=0 --cfg smear_perf_owned_rows
+        PERF_OWNED_RATIO: '1'
+      run: ci/perf/run.sh --self
     - name: ci/perf/run.sh --self, counts only
       if: >-
         github.event_name != 'pull_request'
-        && !(github.event_name == 'workflow_dispatch' && inputs.base != '')
+        && !(github.event_name == 'workflow_dispatch' && (inputs.base != '' || inputs.owned_rows))
       run: ci/perf/run.sh --self
     - name: ci/perf/run.sh --against "$PERF_BASE", counts only
-      if: github.event_name == 'workflow_dispatch' && inputs.base != ''
+      if: github.event_name == 'workflow_dispatch' && inputs.base != '' && !inputs.owned_rows
       env:
         PERF_BASE: ${{ inputs.base }}
       run: ci/perf/run.sh --against "$PERF_BASE"

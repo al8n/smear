@@ -69,9 +69,16 @@
 //! No row attaches an `Extensions` map. Under `std` its keys hash with `RandomState`, whose seed
 //! differs from one process to the next, and a count would read that difference.
 
+#[cfg(smear_perf_owned_rows)]
+use std::sync::Arc;
 use std::{fmt::Write as _, hint::black_box};
 
 use bytes_1::Bytes;
+#[cfg(smear_perf_owned_rows)]
+use smear::{
+  lexer::tokora::utils::IntoComponents as _,
+  proto::{Limits, Owned},
+};
 use smear::{
   parser::{
     graphql::{Syntactic, ast::ExecutableDocument},
@@ -82,6 +89,15 @@ use smear::{
 };
 
 use crate::perf::{Family, Region, Workload, parse_executable_document, parse_sdl};
+
+/// Unstripped-binary control for `ci/perf/run.sh`'s structural `nm` check.
+///
+/// Called from `wall_clock`'s `main` so release LTO/GC retains the symbol; without it, `nm`
+/// running over a stripped binary would print nothing and look clean.
+#[inline(never)]
+pub fn perf_marker() {
+  black_box(());
+}
 
 pub const WORKLOADS: &[Workload] = &[
   Workload {
@@ -251,6 +267,198 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 256,
     hi: 512,
     run: lends_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_leaves_str_owned",
+    family: Family::Execute,
+    lo: 10_000,
+    hi: 20_000,
+    run: owned::leaves_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_leaves_bytes_owned",
+    family: Family::Execute,
+    lo: 10_000,
+    hi: 20_000,
+    run: owned::leaves_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_deep_str_owned",
+    family: Family::Execute,
+    lo: 128,
+    hi: 256,
+    run: owned::deep_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_deep_bytes_owned",
+    family: Family::Execute,
+    lo: 128,
+    hi: 256,
+    run: owned::deep_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_fragments_str_owned",
+    family: Family::Execute,
+    lo: 256,
+    hi: 512,
+    run: owned::fragments_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_fragments_bytes_owned",
+    family: Family::Execute,
+    lo: 256,
+    hi: 512,
+    run: owned::fragments_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_lists_str_owned",
+    family: Family::Execute,
+    lo: 2,
+    hi: 4,
+    run: owned::lists_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_lists_bytes_owned",
+    family: Family::Execute,
+    lo: 2,
+    hi: 4,
+    run: owned::lists_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_events_str_owned",
+    family: Family::Execute,
+    lo: 1_000,
+    hi: 2_000,
+    run: owned::events_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_events_bytes_owned",
+    family: Family::Execute,
+    lo: 1_000,
+    hi: 2_000,
+    run: owned::events_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_introspection_str_owned",
+    family: Family::Execute,
+    lo: 64,
+    hi: 128,
+    run: owned::introspection_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_introspection_bytes_owned",
+    family: Family::Execute,
+    lo: 64,
+    hi: 128,
+    run: owned::introspection_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_arguments_str_owned",
+    family: Family::Execute,
+    lo: 512,
+    hi: 1_024,
+    run: owned::arguments_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_arguments_bytes_owned",
+    family: Family::Execute,
+    lo: 512,
+    hi: 1_024,
+    run: owned::arguments_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_duplicate_keys_str_owned",
+    family: Family::Execute,
+    lo: 256,
+    hi: 512,
+    run: owned::duplicate_keys_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_duplicate_keys_bytes_owned",
+    family: Family::Execute,
+    lo: 256,
+    hi: 512,
+    run: owned::duplicate_keys_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_abstract_str_owned",
+    family: Family::Execute,
+    lo: 512,
+    hi: 1_024,
+    run: owned::abstract_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_abstract_bytes_owned",
+    family: Family::Execute,
+    lo: 512,
+    hi: 1_024,
+    run: owned::abstract_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_reverse_str_owned",
+    family: Family::Execute,
+    lo: 1_024,
+    hi: 2_048,
+    run: owned::reverse_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_reverse_bytes_owned",
+    family: Family::Execute,
+    lo: 1_024,
+    hi: 2_048,
+    run: owned::reverse_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_null_error_str_owned",
+    family: Family::Execute,
+    lo: 128,
+    hi: 256,
+    run: owned::null_error_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_null_error_bytes_owned",
+    family: Family::Execute,
+    lo: 128,
+    hi: 256,
+    run: owned::null_error_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_lends_str_owned",
+    family: Family::Execute,
+    lo: 256,
+    hi: 512,
+    run: owned::lends_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_lends_bytes_owned",
+    family: Family::Execute,
+    lo: 256,
+    hi: 512,
+    run: owned::lends_bytes,
   },
 ];
 
@@ -1431,4 +1639,751 @@ fn lends_bytes(n: usize, region: &mut Region<'_>) {
     n,
     region,
   );
+}
+
+// ---------------------------------------------------------------------------------------------
+// owned-holder twins, behind `--cfg smear_perf_owned_rows`
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(smear_perf_owned_rows)]
+mod owned {
+  use super::*;
+
+  fn build_owned<S>(
+    row: &str,
+    sdl: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+  ) -> Executor<'static, S, Space, Owned<S>>
+  where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let schema = build_schema(sdl);
+    valid(row, &schema, &document);
+    let holder =
+      Owned::new(Arc::new(schema), Arc::new(document), source).expect("benchmark source is UTF-8");
+    Executor::from_holder(holder, Limits::default())
+  }
+
+  fn leaves<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let mut space = Space;
+    let mut executor = build_owned(row, LEAF_SDL, document, source);
+    let mut operation = || {
+      let mut tally = Tally::default();
+      executor
+        .start(&mut space, None, Value::Root)
+        .expect("the operation starts");
+      resolve_each!(executor, space, tally, |request| Value::Plain);
+      tally.errors = executor
+        .poll_response()
+        .expect("every request was answered")
+        .error_count();
+      tally
+    };
+    let expected = Tally {
+      offered: n,
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn leaves_str(n: usize, region: &mut Region<'_>) {
+    let source: &'static str = Box::leak(leaves_source(n).into_boxed_str());
+    leaves(
+      "execute_leaves_str_owned",
+      parse_executable_document(source),
+      source,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn leaves_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from(leaves_source(n));
+    let document = parse_bytes(&source).into_components().document;
+    leaves("execute_leaves_bytes_owned", document, source, n, region);
+  }
+
+  fn deep<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let mut space = Space;
+    let mut executor = build_owned(row, DEEP_SDL, document, source);
+    let mut operation = || {
+      let mut tally = Tally::default();
+      executor
+        .start(&mut space, None, Value::Root)
+        .expect("the operation starts");
+      resolve_each!(executor, space, tally, |request| Value::Plain);
+      tally.errors = executor
+        .poll_response()
+        .expect("every request was answered")
+        .error_count();
+      tally
+    };
+    let expected = Tally {
+      offered: n * DEPTH,
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn deep_str(n: usize, region: &mut Region<'_>) {
+    let source: &'static str = Box::leak(deep_source(n).into_boxed_str());
+    deep(
+      "execute_deep_str_owned",
+      parse_executable_document(source),
+      source,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn deep_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from(deep_source(n));
+    let document = parse_bytes(&source).into_components().document;
+    deep("execute_deep_bytes_owned", document, source, n, region);
+  }
+
+  fn fragments<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let sdl = fragments_sdl();
+    let mut space = Space;
+    let mut executor = build_owned(row, &sdl, document, source);
+    let mut operation = || {
+      let mut tally = Tally::default();
+      executor
+        .start(&mut space, None, Value::Root)
+        .expect("the operation starts");
+      resolve_each!(executor, space, tally, |request| Value::Plain);
+      tally.errors = executor
+        .poll_response()
+        .expect("every request was answered")
+        .error_count();
+      tally
+    };
+    let expected = Tally {
+      offered: n * (1 + SPREADS),
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn fragments_str(n: usize, region: &mut Region<'_>) {
+    let source: &'static str = Box::leak(fragments_source(n).into_boxed_str());
+    fragments(
+      "execute_fragments_str_owned",
+      parse_executable_document(source),
+      source,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn fragments_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from(fragments_source(n));
+    let document = parse_bytes(&source).into_components().document;
+    fragments("execute_fragments_bytes_owned", document, source, n, region);
+  }
+
+  fn lists<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let mut space = Space;
+    let mut executor = build_owned(row, LIST_SDL, document, source);
+    let mut operation = || {
+      let mut tally = Tally::default();
+      executor
+        .start(&mut space, None, Value::Root)
+        .expect("the operation starts");
+      resolve_each!(
+        executor,
+        space,
+        tally,
+        |request| match request.parent_value() {
+          Value::Root => Value::List {
+            len: LIST_LEN,
+            types: &["Item"],
+          },
+          _ => Value::Plain,
+        }
+      );
+      tally.errors = executor
+        .poll_response()
+        .expect("every request was answered")
+        .error_count();
+      tally
+    };
+    let expected = Tally {
+      offered: n + n * LIST_LEN as usize,
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn lists_str(n: usize, region: &mut Region<'_>) {
+    let source: &'static str = Box::leak(lists_source(n).into_boxed_str());
+    lists(
+      "execute_lists_str_owned",
+      parse_executable_document(source),
+      source,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn lists_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from(lists_source(n));
+    let document = parse_bytes(&source).into_components().document;
+    lists("execute_lists_bytes_owned", document, source, n, region);
+  }
+
+  fn events<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let mut space = Space;
+    let mut executor = build_owned(row, EVENT_SDL, document, source);
+    let mut operation = || {
+      let mut tally = Tally::default();
+      executor
+        .start(&mut space, None, Value::Root)
+        .expect("the subscription starts");
+      let found = executor.source_field().is_some();
+      let opened = found && executor.handle_source_stream();
+      for _ in 0..n {
+        executor
+          .handle_source_event(&mut space, Value::Root)
+          .expect("the stream is open and the last result was taken");
+        resolve_each!(executor, space, tally, |request| Value::Plain);
+        tally.errors += executor
+          .poll_response()
+          .expect("the event's requests were answered")
+          .error_count();
+      }
+      let completed = executor.handle_source_complete();
+      tally.streams = usize::from(opened && completed);
+      tally
+    };
+    let expected = Tally {
+      offered: n * 3,
+      streams: 1,
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn events_str(n: usize, region: &mut Region<'_>) {
+    events(
+      "execute_events_str_owned",
+      parse_executable_document(EVENT_DOCUMENT),
+      EVENT_DOCUMENT,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn events_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from_static(EVENT_DOCUMENT.as_bytes());
+    let document = parse_bytes(&source).into_components().document;
+    events("execute_events_bytes_owned", document, source, n, region);
+  }
+
+  fn introspection<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let sdl = introspection_sdl(n);
+    let mut space = Space;
+    let mut executor = build_owned(row, &sdl, document, source);
+    let mut operation = || {
+      let mut tally = Tally::default();
+      executor
+        .start(&mut space, None, Value::Root)
+        .expect("the operation starts");
+      resolve_each!(executor, space, tally, |request| Value::Plain);
+      tally.errors = executor
+        .poll_response()
+        .expect("nothing was offered")
+        .error_count();
+      tally
+    };
+    checked(row, operation(), Tally::default());
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn introspection_str(n: usize, region: &mut Region<'_>) {
+    introspection(
+      "execute_introspection_str_owned",
+      parse_executable_document(INTROSPECTION_QUERY),
+      INTROSPECTION_QUERY,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn introspection_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from_static(INTROSPECTION_QUERY.as_bytes());
+    let document = parse_bytes(&source).into_components().document;
+    introspection(
+      "execute_introspection_bytes_owned",
+      document,
+      source,
+      n,
+      region,
+    );
+  }
+
+  fn arguments<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let mut space = Space;
+    let mut executor = build_owned(row, ARGUMENT_SDL, document, source);
+    let mut operation = || {
+      let mut tally = Tally::default();
+      executor
+        .start(&mut space, None, Value::Root)
+        .expect("the operation starts");
+      resolve_each!(executor, space, tally, |request| {
+        let arguments = request.arguments();
+        tally.reads += arguments.len();
+        for argument in arguments.iter() {
+          black_box(argument);
+        }
+        Value::Plain
+      });
+      tally.errors = executor
+        .poll_response()
+        .expect("every request was answered")
+        .error_count();
+      tally
+    };
+    let expected = Tally {
+      offered: n,
+      reads: n * 3,
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn arguments_str(n: usize, region: &mut Region<'_>) {
+    let source: &'static str = Box::leak(arguments_source(n).into_boxed_str());
+    arguments(
+      "execute_arguments_str_owned",
+      parse_executable_document(source),
+      source,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn arguments_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from(arguments_source(n));
+    let document = parse_bytes(&source).into_components().document;
+    arguments("execute_arguments_bytes_owned", document, source, n, region);
+  }
+
+  fn duplicate_keys<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let mut space = Space;
+    let mut executor = build_owned(row, DUPLICATE_SDL, document, source);
+    let mut operation = || {
+      let mut tally = Tally::default();
+      executor
+        .start(&mut space, None, Value::Root)
+        .expect("the operation starts");
+      resolve_each!(executor, space, tally, |request| Value::Plain);
+      tally.errors = executor
+        .poll_response()
+        .expect("every request was answered")
+        .error_count();
+      tally
+    };
+    let expected = Tally {
+      offered: n * (1 + DUPLICATES.len()),
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn duplicate_keys_str(n: usize, region: &mut Region<'_>) {
+    let source: &'static str = Box::leak(duplicate_keys_source(n).into_boxed_str());
+    duplicate_keys(
+      "execute_duplicate_keys_str_owned",
+      parse_executable_document(source),
+      source,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn duplicate_keys_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from(duplicate_keys_source(n));
+    let document = parse_bytes(&source).into_components().document;
+    duplicate_keys(
+      "execute_duplicate_keys_bytes_owned",
+      document,
+      source,
+      n,
+      region,
+    );
+  }
+
+  fn abstract_spread<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let len = u32::try_from(n).expect("the list's length fits a u32");
+    let mut space = Space;
+    let mut executor = build_owned(row, ABSTRACT_SDL, document, source);
+    let mut operation = || {
+      let mut tally = Tally::default();
+      executor
+        .start(&mut space, None, Value::Root)
+        .expect("the operation starts");
+      resolve_each!(
+        executor,
+        space,
+        tally,
+        |request| match request.parent_value() {
+          Value::Root => Value::List {
+            len,
+            types: ABSTRACT_TYPES,
+          },
+          _ => Value::Plain,
+        }
+      );
+      tally.errors = executor
+        .poll_response()
+        .expect("every request was answered")
+        .error_count();
+      tally
+    };
+    let expected = Tally {
+      offered: 1 + n * 2,
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn abstract_str(n: usize, region: &mut Region<'_>) {
+    abstract_spread(
+      "execute_abstract_str_owned",
+      parse_executable_document(ABSTRACT_DOCUMENT),
+      ABSTRACT_DOCUMENT,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn abstract_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from_static(ABSTRACT_DOCUMENT.as_bytes());
+    let document = parse_bytes(&source).into_components().document;
+    abstract_spread("execute_abstract_bytes_owned", document, source, n, region);
+  }
+
+  fn reverse<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let mut space = Space;
+    let mut executor = build_owned(row, LEAF_SDL, document, source);
+    let ceiling = executor.limits().max_in_flight().get() as usize;
+    let mut pending = Vec::with_capacity(ceiling);
+    let mut operation = || {
+      let mut tally = Tally::default();
+      executor
+        .start(&mut space, None, Value::Root)
+        .expect("the operation starts");
+      loop {
+        pending.clear();
+        while let Some(request) = executor.poll_resolve(&mut space) {
+          pending.push(request.id());
+        }
+        if pending.is_empty() {
+          break;
+        }
+        tally.offered += pending.len();
+        tally.widest = tally.widest.max(pending.len());
+        for &id in pending.iter().rev() {
+          executor.handle_resolved(&mut space, id, Value::Plain);
+        }
+      }
+      tally.errors = executor
+        .poll_response()
+        .expect("every request was answered")
+        .error_count();
+      tally
+    };
+    let expected = Tally {
+      offered: n,
+      widest: ceiling.min(n),
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn reverse_str(n: usize, region: &mut Region<'_>) {
+    let source: &'static str = Box::leak(leaves_source(n).into_boxed_str());
+    reverse(
+      "execute_reverse_str_owned",
+      parse_executable_document(source),
+      source,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn reverse_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from(leaves_source(n));
+    let document = parse_bytes(&source).into_components().document;
+    reverse("execute_reverse_bytes_owned", document, source, n, region);
+  }
+
+  fn null_error<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let mut space = Space;
+    let mut executor = build_owned(row, NULL_ERROR_SDL, document, source);
+    let ceiling = executor.limits().max_in_flight().get() as usize;
+    assert_eq!(
+      ceiling % (1 + SIBLINGS),
+      0,
+      "`{row}`'s batches must hold whole objects"
+    );
+    let mut pending = Vec::with_capacity(ceiling);
+    let mut operation = || {
+      let mut tally = Tally::default();
+      executor
+        .start(&mut space, None, Value::Root)
+        .expect("the operation starts");
+      loop {
+        pending.clear();
+        while let Some(request) = executor.poll_resolve(&mut space) {
+          let object = matches!(request.parent_value(), Value::Root);
+          let fatal = request.field_type().is_non_null();
+          let id = request.id();
+          tally.offered += 1;
+          if object {
+            executor.handle_resolved(&mut space, id, Value::Plain);
+          } else {
+            pending.push((id, fatal));
+          }
+        }
+        if pending.is_empty() {
+          break;
+        }
+        for &(id, fatal) in &pending {
+          if fatal {
+            executor.handle_field_error(id, "the parent is unavailable");
+          }
+        }
+        while let Some(id) = executor.poll_abandoned() {
+          black_box(id);
+          tally.abandoned += 1;
+        }
+      }
+      tally.errors = executor
+        .poll_response()
+        .expect("every request was answered or retired")
+        .error_count();
+      tally
+    };
+    let expected = Tally {
+      offered: n * (2 + SIBLINGS),
+      errors: n,
+      abandoned: n * SIBLINGS,
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn null_error_str(n: usize, region: &mut Region<'_>) {
+    let source: &'static str = Box::leak(null_error_source(n).into_boxed_str());
+    null_error(
+      "execute_null_error_str_owned",
+      parse_executable_document(source),
+      source,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn null_error_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from(null_error_source(n));
+    let document = parse_bytes(&source).into_components().document;
+    null_error(
+      "execute_null_error_bytes_owned",
+      document,
+      source,
+      n,
+      region,
+    );
+  }
+
+  fn lends<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let mut space = Space;
+    let mut executor = build_owned(row, LEND_SDL, document, source);
+    let mut operation = || {
+      let mut tally = Tally::default();
+      executor
+        .start(&mut space, None, Value::Root)
+        .expect("the operation starts");
+      resolve_each!(executor, space, tally, |request| {
+        let arguments = request.arguments();
+        tally.reads += arguments.len();
+        for argument in arguments.iter() {
+          black_box(argument);
+        }
+        tally.reads += usize::from(black_box(request.selection_set()).is_some());
+        let merged = request.merged();
+        tally.reads += merged.len();
+        for field in merged.iter() {
+          black_box(field);
+        }
+        for segment in request.path().ancestors() {
+          black_box(segment);
+          tally.reads += 1;
+        }
+        Value::Plain
+      });
+      tally.errors = executor
+        .poll_response()
+        .expect("every request was answered")
+        .error_count();
+      tally
+    };
+    let expected = Tally {
+      offered: n * 4,
+      reads: n * LEND_READS,
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn lends_str(n: usize, region: &mut Region<'_>) {
+    let source: &'static str = Box::leak(lends_source(n).into_boxed_str());
+    lends(
+      "execute_lends_str_owned",
+      parse_executable_document(source),
+      source,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn lends_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from(lends_source(n));
+    let document = parse_bytes(&source).into_components().document;
+    lends("execute_lends_bytes_owned", document, source, n, region);
+  }
 }

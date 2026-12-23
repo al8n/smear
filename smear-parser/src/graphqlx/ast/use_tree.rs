@@ -31,7 +31,7 @@ use crate::value::{Absent, NestNode, Nestable, Sealed, Worklist};
 ///
 /// A path binds its last segment and a string source binds its last name, or the name of the
 /// directory it points at when no name follows it; `as` renames either. Which binding a source
-/// gives is analysis's to decide — the parser accepts `use "./vision"` with or without `as`.
+/// gives is analysis's to decide — the parser accepts `use "./orders"` with or without `as`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, IsVariant, Unwrap, TryUnwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
@@ -43,14 +43,14 @@ pub enum UsePrefix<S, Span = SimpleSpan> {
   /// A path, which is never empty. Inside a group it is always a
   /// [`Relative`](PathRoot::Relative) one.
   Path(Path<S, Span>),
-  /// A string source and the names written after it: `use "./vision"`,
-  /// `use "../shared"::MediaId`.
+  /// A string source and the names written after it: `use "./orders"`,
+  /// `use "../shared"::EntryId`.
   Source(SourcePrefix<S, Span>),
 }
 
 /// A string source and the names written after it: [`UsePrefix::Source`]'s payload.
 ///
-/// `use "./vision"`, `use "../shared"::MediaId`. Built with [`new`](Self::new); edited in place
+/// `use "./orders"`, `use "../shared"::EntryId`. Built with [`new`](Self::new); edited in place
 /// with the `set_*` setters or by value with the `with_*` ones.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourcePrefix<S, Span = SimpleSpan> {

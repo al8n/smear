@@ -25,9 +25,9 @@ use super::{
     executable_definition_name, try_definition_name, try_executable_definition_type_generics,
     try_where_clause,
   },
-  keyword_of, peek_kind,
+  keyword_of, refuse_empty_delimited, refuse_empty_document,
   selection::{selection_set, type_condition},
-  ty::{Delimiters, refuse_empty_delimited, ty},
+  ty::ty,
   unexpected_here,
   use_tree::use_definition_after_keyword,
   value::default_value,
@@ -529,19 +529,20 @@ executable_parser!(
     // token, so a caller that left a peek in the cache would anchor this absent collection past
     // the token that follows it. See tokora's `InputRef::span_since_trimmed`.
     let start = inp.span().end();
-    // `()` is refused at its `)`, where the lossless layer reports it. A variable is asked for as
-    // `variable_definition` asks, by its `$`.
-    refuse_empty_delimited(inp, Delimiters::Parens, Expectation::Dollar)?;
     let parsed = (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| variable_definition(inp))
       .repeated_while::<_, U1>(decide_variable_definition_tail::<Src, Ctx>)
-      .at_least(1)
       .delimited_by_parens()
       .collect_with(Vec::new())
       .spanned_trimmed()
       .peek_then_try::<_, U1>(decide_variables_definition_opener::<Src, Ctx>)
       .try_parse_input(inp)?;
     Ok(match parsed {
-      ParseAttempt::Accept(Spanned { span, data }) => VariablesDefinition::new(span, data),
+      ParseAttempt::Accept(Spanned { span, data }) => {
+        if data.is_empty() {
+          refuse_empty_delimited(inp, span, SyntacticTokenKind::RParen, Expectation::Dollar)?;
+        }
+        VariablesDefinition::new(span, data)
+      }
       ParseAttempt::Decline => VariablesDefinition::new(SimpleSpan::new(start, start), Vec::new()),
     })
   }
@@ -986,27 +987,23 @@ executable_parser!(
     GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
   ],
   {
-    // An empty input holds no entry to count against the repetition's minimum: it is refused at the
-    // end where the first would stand, as the lossless layer reports it and as the entry parser
-    // refuses the end of input behind nothing.
-    if peek_kind(inp)?.is_none() {
-      return unexpected_here(
-        inp,
-        Expectation::Production("a use item or an executable definition"),
-      );
-    }
     let Spanned { span, data: definitions }: Spanned<
       Vec<UseOrExecutableDefinition<GraphqlxSlice<'inp, Src>>>,
       SimpleSpan,
     > = use_or_executable_definition
       .repeated_while::<_, U1>(decide_executable_document_tail::<Src, Ctx>)
-      .at_least(1)
       .collect_with(Vec::new())
       .map(
         |definitions: Vec<UseOrExecutableDefinition<GraphqlxSlice<'inp, Src>>>| definitions,
       )
       .spanned_trimmed()
       .parse_input(inp)?;
+    if definitions.is_empty() {
+      refuse_empty_document(
+        inp,
+        Expectation::Production("a use item or an executable definition"),
+      )?;
+    }
     Ok(ExecutableDocument::new(span, definitions))
   }
 );
