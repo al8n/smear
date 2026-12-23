@@ -634,8 +634,13 @@ fn an_unwritten_instantiation_of_what_grows_is_refused() {
     &format!("{plain} {outer} type Query {{ o: Outer<Int!> c: Box<Int> }}"),
     "BoxInt OuterInt Query",
   );
-  // An alias that takes arguments does not write it, and one that takes none does.
-  let shelf = "type Shelf<T> = Box<T>";
+  // An alias that is an instantiation writes it where it is used. What one only holds is written
+  // nowhere.
+  has(
+    &format!("{GROWS} type Shelf<T> = Box<T> type Query {{ s: Shelf<Int> }}"),
+    "BoxInt Query",
+  );
+  let shelf = "type Shelf<T> = [Box<T>]";
   let text = format!("{GROWS} {shelf} type Query {{ s: Shelf<Int> }}");
   assert_eq!(refused(&text, &[]), one(UNBOUNDED, "Shelf<Int>"));
   has(
@@ -757,11 +762,19 @@ fn a_name_that_is_too_long_is_refused() {
   }
   text.push_str("type A9<T> { v: T }\ntype Query { a: A0<Int> }\n");
   let found = refused(&text, &[]);
-  // The argument of `A5` is a pair five deep, of 127 octets, and that of `A6` has 255.
+  // The argument of `A6` is a pair six deep, whose own name has 255 octets, the most there are.
+  // `A9` has a field of its argument, a pair nine deep, which holds one eight deep in turn.
   let at: Vec<&str> = found.iter().map(|said: &Said<'_>| said.at).collect();
   assert_eq!(
     at,
-    ["A6<P<T, T>>", "A7<P<T, T>>", "A8<P<T, T>>", "A9<P<T, T>>"]
+    [
+      "X",
+      "A6<P<T, T>>",
+      "A7<P<T, T>>",
+      "A8<P<T, T>>",
+      "A9<P<T, T>>",
+      "T"
+    ]
   );
   assert!(
     found
@@ -878,8 +891,7 @@ mod corpus {
   /// Files that are ok, and that a lowering refuses, each with the codes of its reports.
   const REFUSED: &[(&str, &[&str])] = &[];
 
-  /// Files of which the sweep must lower at least so many: the three that are named in it. The
-  /// count it prints is far above it, and is what to write here.
+  /// Files of which the sweep must lower at least so many: the three that are named in it.
   const LOWERED: usize = 3;
 
   /// Every file of the GraphQLx corpus and of the GraphQL schema fixtures, by path.

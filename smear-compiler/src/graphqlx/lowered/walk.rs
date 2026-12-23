@@ -700,8 +700,8 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
     let name = Excerpt(self.model.def(def).name().as_bytes());
     let mut help = format!(
       "only an instantiation that the program writes is judged and lowered: write `{written}` \
-       itself once, as in `type {name}Alias = {written}`, and not by an alias that takes type \
-       arguments"
+       itself once, as in `type {name}Alias = {written}`; one that an alias only holds, under a \
+       list or in an argument, is not written by it"
     );
     if lead.within == Some(def) {
       help
