@@ -408,14 +408,6 @@ fn every_struct_of_the_goldens_has_a_field_for_each_member() {
       .file()
       .unwrap_or_else(|| panic!("{}: {:#?}", path.display(), output.diagnostics()));
     let file = syn::parse_file(file).expect("the file parses");
-    let app: &[syn::Item] = file
-      .items
-      .iter()
-      .find_map(|item| match item {
-        syn::Item::Mod(module) if module.ident == "app" => module.content.as_ref(),
-        _ => None,
-      })
-      .map_or(&[], |(_, items)| items.as_slice());
 
     let model = analysis.model();
     let (tables, _) = begin(&analysis, &options);
@@ -429,7 +421,20 @@ fn every_struct_of_the_goldens_has_a_field_for_each_member() {
         _ => continue,
       };
       let name = tables.rust_name(id).expect("a Rust name");
-      let item = app
+      // The items of the definition's own module.
+      let below = model.module(def.module()).path().iter();
+      let below = below.map(|&segment| model.name(segment));
+      let module = ["app"]
+        .into_iter()
+        .chain(below)
+        .fold(file.items.as_slice(), |items, name| {
+          let found = items.iter().find_map(|item| match item {
+            syn::Item::Mod(module) if module.ident == name => module.content.as_ref(),
+            _ => None,
+          });
+          found.map_or(&[][..], |(_, items)| items.as_slice())
+        });
+      let item = module
         .iter()
         .find_map(|item| match item {
           syn::Item::Struct(item) if item.ident == *name => Some(item),
