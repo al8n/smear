@@ -30,7 +30,9 @@ All notable changes to Smear are documented in this file.
   `display`. A constant is a function, and a `const` item where its value is one. A type's own
   default is lowered where a literal leaves a field out, and under `default_impls` each struct, enum
   and value enum that has one in the schema implements `Default` with it. A union's value is
-  its member's variant, and a member that is a list is named after its element, `IntList`. A type
+  its member's variant, and a member that is a list is named after its element, `IntList`. The five
+  scalars that GraphQL names are `Int`, `Float`, `Boolean`, `String` and `Id` in a variant and in a
+  value enum's name, however the schema writes them. A type
   alias is a Rust alias, which no generated item names, and one that Rust cannot write is left out with a
   warning; a route, a union's member and an `implements` entry follow one. `@default(value: …)` on a field
   is the field's default, as `= …` is, unless `CodegenOptions::with_default_directive_read(false)`.

@@ -386,7 +386,7 @@ fn each_field_that_can_hold_its_owner_through_an_interface_is_boxed() {
       &[("A", "s")],
       &[("B", "a")],
     ),
-    // One node for an interface: `SI32NonNullValue` holds no `A`.
+    // One node for an interface: `SIntNonNullValue` holds no `A`.
     Row(
       "type A implements S<Int> { v: Int  s: S<Int!> }\ntype B implements S<Int!> { v: Int! }",
       &[("A", "s")],

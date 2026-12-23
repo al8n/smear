@@ -65,8 +65,10 @@
 //!
 //! Each closed instantiation that the schema names has a value enum of its own, which a field typed by it
 //! holds: `EdgeUserValue` for `Edge<User>`. Its name is the interface's, each argument's, and the suffix. A
-//! list is its element's name and `List`, a scalar is by its name in the schema, `I32` for `Int`, and a `!`
-//! that Rust shows is `NonNull`: `SI32NonNullValue` for `S<Int!>` where `S` reads `T` as it stands.
+//! list is its element's name and `List`, and a `!` that Rust shows is `NonNull`: `SIntNonNullValue` for
+//! `S<Int!>` where `S` reads `T` as it stands. The five scalars that GraphQL names are `Int`, `Float`,
+//! `Boolean`, `String` and `Id`, however the schema writes them, so `S<i32>` is `S<Int>`. Every other
+//! definition is by its own name.
 //! [`GenCx::value_path_at`] answers the enum of a type.
 //! The limits of the two:
 //!
@@ -103,7 +105,9 @@
 //!
 //! A union is an enum with a newtype variant for each member, in order. A variant is named as its member
 //! is written, the alias of an import included, with the names of its type arguments after it:
-//! `PageUser` for `Page<User>`. A hook, [`Generator::union_member`], names it otherwise. Its limits:
+//! `PageUser` for `Page<User>`. One of the five scalars that GraphQL names, written by either of its
+//! names, is `Int`, `Float`, `Boolean`, `String` or `Id`: `union U = i32 | id` has the variants `Int`
+//! and `Id`. A hook, [`Generator::union_member`], names it otherwise. Its limits:
 //!
 //! - a variant is never null, so `Either<A, B> = A | B` is `Either<A, B>` of the two non-null types;
 //! - a union that passes on a parameter to an item that reads it both ways, `C<A> = Page<A>` where

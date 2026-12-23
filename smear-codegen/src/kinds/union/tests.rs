@@ -257,7 +257,23 @@ fn a_member_is_named_as_it_is_written() {
       "Member(super::app::geo::Person)",
     ),
     ("", "Int", "Int(::core::primitive::i32)"),
-    ("", "i32", "I32(::core::primitive::i32)"),
+    ("", "i32", "Int(::core::primitive::i32)"),
+    ("", "^::core::i32", "Int(::core::primitive::i32)"),
+    ("", "Float", "Float(::core::primitive::f64)"),
+    ("", "f64", "Float(::core::primitive::f64)"),
+    ("", "Boolean", "Boolean(::core::primitive::bool)"),
+    ("", "bool", "Boolean(::core::primitive::bool)"),
+    ("", "String", "String(::packvec::Utf8Bytes)"),
+    ("", "string", "String(::packvec::Utf8Bytes)"),
+    ("", "ID", "Id(::packvec::Utf8Bytes)"),
+    ("", "id", "Id(::packvec::Utf8Bytes)"),
+    ("", "u8", "U8(::core::primitive::u8)"),
+    ("type Key = i32\n", "Key", "Key(::core::primitive::i32)"),
+    (
+      "use ^::core::i32 as Count\n",
+      "Count",
+      "Count(::core::primitive::i32)",
+    ),
     (
       "",
       "[Int!]",
@@ -378,6 +394,33 @@ fn two_members_of_one_name_collide() {
   let (at, _, help, _) = refused(&run(text), DiagnosticKind::NameCollision);
   assert_eq!(at, text.find("Page<User!>"));
   assert_eq!(help, "rename one in the `union_member` hook");
+}
+
+/// A module's own scalar of one of GraphQL's names, or of what Rust writes for one, is another
+/// definition with the same variant.
+#[test]
+fn a_built_in_and_a_scalar_of_its_name_collide() {
+  let geo = "mod geo { scalar Float @extern(lang: \"rust\", type: \"crate::Float\")\n\
+             scalar Id @extern(lang: \"rust\", type: \"crate::Id\") }\n";
+  for (built_in, own, name) in [("f64", "Float", "Float"), ("ID", "Id", "Id")] {
+    let text = format!("{geo}union U = {built_in} | ~::geo::{own}\n");
+    let (at, message, help, labelled) = refused(&run(&text), DiagnosticKind::NameCollision);
+    assert_eq!((at, labelled), (text.rfind("~::geo::"), true), "{text}");
+    assert!(message.contains(&format!("named `{name}`")), "{message}");
+    assert!(
+      help.contains("as GeoUser") && help.contains("@rust(name:"),
+      "{help}"
+    );
+
+    let text = format!("use ~::geo::{own} as Geo\n{geo}union U = {built_in} | Geo\n");
+    let output = run(&text);
+    silent(&output);
+    let [first, second] = &variants(&output, "U")[..] else {
+      panic!("not two variants");
+    };
+    assert!(first.starts_with(&format!("{name}(")), "{first}");
+    assert!(second.starts_with("Geo("), "{second}");
+  }
 }
 
 #[test]

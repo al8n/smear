@@ -1513,7 +1513,7 @@ fn a_unions_value_is_its_members_variant() {
       "::core::option::Option::Some(super::app::Filter::Int(5i32))",
       "vec![super::app::Filter::Int(1i32)]",
       "super::app::Filter::IntList(::std::vec![1i32, 2i32])",
-      "super::app::Half::F64(5.0f64)",
+      "super::app::Half::Float(5.0f64)",
       "super::app::Either::Color(super::app::Color::Red)",
       "super::app::When::Day(crate::day(\"monday\"))",
     ],
