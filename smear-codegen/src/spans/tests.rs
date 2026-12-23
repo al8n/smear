@@ -317,8 +317,14 @@ fn an_item_says_who_added_it() {
   let base = Base::new(waive_query_root());
   let output = run_with(&base, Plan::new(&analysis), &[&Beside], &analysis);
   let table = output.spans().expect("a table");
-  assert_eq!(only(table, SpanKind::Item, "T").by(), None);
-  assert_eq!(only(table, SpanKind::Field, "name").by(), None);
+  // The struct, and each impl of it.
+  let mut own = table.entries().iter();
+  assert!(own.any(|entry| entry.kind == SpanKind::Item && entry.name == "T"));
+  let mut own = table
+    .entries()
+    .iter()
+    .filter(|entry| entry.name != "TBeside");
+  assert!(own.all(|entry| entry.by().is_none()));
   assert_eq!(only(table, SpanKind::Item, "TBeside").by(), Some("beside"));
   let json = table.to_json();
   assert!(json.contains(",\"beside\"]") && json.contains(",null]"));

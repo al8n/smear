@@ -1473,8 +1473,9 @@ fn a_bound_that_is_not_written_reads_nothing() {
     (String::from("<T>"), Vec::new())
   );
 
-  let app = "type W<T> where T: ^::lib::Mark { v: T }\n";
-  let analysis = analyze_all(&[("app", app), ("lib", "interface Mark @marker\n")]);
+  // An interface of another crate, whose trait this tree does not write.
+  let app = "type W<T> where T: ^::lib::Named { v: T }\n";
+  let analysis = analyze_all(&[("app", app), ("lib", "interface Named { a: Int }\n")]);
   let output = generate(&analysis, &stating(&[("lib", "::lib_items")]));
   let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
     panic!("not one report: {:#?}", output.diagnostics());
