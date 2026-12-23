@@ -94,7 +94,7 @@ pub(super) struct Position {
   pub(super) side: Side,
 }
 
-/// A wrapper, by the member it is around.
+/// A member of a union as one closed union has it, by which its wrapper and its field are known.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Around {
   /// The union that writes the member.
@@ -117,6 +117,10 @@ pub(super) struct Named<'a> {
   pub(super) wrappers: BTreeMap<Around, usize>,
   /// The members of each reached union, each type once and none an interface.
   pub(super) members: BTreeMap<RowId, Vec<FlatMember>>,
+  /// The ways to those members, as [`FlatMember::way`] says.
+  pub(super) ways: Vec<u32>,
+  /// What the field of each member is called in the input form of a union that has it.
+  pub(super) keys: BTreeMap<Around, String>,
   /// Whether each field, argument and input field of these types is left out.
   pub(super) left_out: BTreeMap<MemberId, bool>,
   /// The type of each field, argument and input field of these types.
@@ -164,6 +168,8 @@ struct Namer<'a> {
   called: BTreeMap<Position, Called>,
   /// The place of each wrapper.
   wrappers: BTreeMap<Around, usize>,
+  /// What the field of each member is called.
+  keys: BTreeMap<Around, String>,
   /// The reports.
   reports: Reports,
 }
@@ -180,6 +186,7 @@ pub(super) fn name<'a>(
     asked,
     implementing,
     flat,
+    ways,
     wrapped,
     entries,
     uses,
@@ -195,6 +202,7 @@ pub(super) fn name<'a>(
     types: Vec::new(),
     called: BTreeMap::new(),
     wrappers: BTreeMap::new(),
+    keys: BTreeMap::new(),
     reports: Reports::new(ceiling),
   };
   let members = match namer.members(flat, &implementing) {
@@ -204,7 +212,7 @@ pub(super) fn name<'a>(
       BTreeMap::new()
     }
   };
-  namer.definitions(&wrapped);
+  namer.definitions(&wrapped, &members);
   namer.entries(&entries);
   namer.scalars();
   let by_name = namer.claim();
@@ -214,6 +222,7 @@ pub(super) fn name<'a>(
     types,
     called,
     wrappers,
+    keys,
     reports,
     ..
   } = namer;
@@ -225,6 +234,8 @@ pub(super) fn name<'a>(
     called,
     wrappers,
     members,
+    ways,
+    keys,
     left_out: asked,
     uses,
     implements,
@@ -387,8 +398,12 @@ impl<'a> Namer<'a> {
   }
 
   /// Adds the types that are definitions, with what a union has beside it: `wrapped` holds the
-  /// members that need a wrapper.
-  fn definitions(&mut self, wrapped: &BTreeMap<RowId, BTreeMap<TypeExprId, RowId>>) {
+  /// members that need a wrapper, and `members` those of each union.
+  fn definitions(
+    &mut self,
+    wrapped: &BTreeMap<RowId, BTreeMap<TypeExprId, RowId>>,
+    members: &BTreeMap<RowId, Vec<FlatMember>>,
+  ) {
     let model: &'a Model = self.model;
     let mut found: BTreeMap<DefId, BTreeMap<RowId, Reach>> = BTreeMap::new();
     for (at, node) in self.nodes.iter().enumerate() {
@@ -424,6 +439,12 @@ impl<'a> Namer<'a> {
       for (row, reach) in rows {
         if union {
           self.union(def, row, reach, wrapped.get(&row));
+          if reach.input.is_some() {
+            self.fields(
+              row,
+              members.get(&row).map(Vec::as_slice).unwrap_or_default(),
+            );
+          }
         } else if let Some(at) = reach.first() {
           let at = self.location(row, at);
           if let Some(name) = self.part(row).cloned() {
@@ -496,6 +517,95 @@ impl<'a> Namer<'a> {
     }
   }
 
+  /// The key of `member`, a member that the union `union` writes.
+  fn key(&self, union: RowId, member: TypeExprId) -> Result<String, NoKey> {
+    let (rows, parts) = (self.closer.rows(), &self.parts);
+    member_key(
+      self.model,
+      member,
+      // A type parameter is called as its argument is.
+      |param: TypeParamRef| {
+        let arg = rows.args(union).get(param.index() as usize)?;
+        parts.get(arg.ty.index())?.as_deref()
+      },
+      LONGEST,
+    )
+  }
+
+  /// Names the fields of the input form of `union`, one for each of `members`: no two of them may
+  /// have one name.
+  fn fields(&mut self, union: RowId, members: &[FlatMember]) {
+    let model: &'a Model = self.model;
+    let mut met: BTreeMap<String, FlatMember> = BTreeMap::new();
+    for &member in members {
+      let at = model.type_expr(member.at).location();
+      let key = match self.key(member.union, member.at) {
+        Ok(key) => key,
+        Err(why) => {
+          self.no_field(union, member, at, why);
+          continue;
+        }
+      };
+      let first = match met.entry(key.clone()) {
+        Slot::Vacant(slot) => {
+          slot.insert(member);
+          let around = Around {
+            union: member.union,
+            member: member.at,
+          };
+          self.keys.insert(around, key);
+          continue;
+        }
+        Slot::Occupied(slot) => *slot.get(),
+      };
+      let Some(report) = self.reports.start(DiagnosticKind::LoweredNameCollision, at) else {
+        continue;
+      };
+      let message = format!(
+        "the members `{}` and `{}` of `{}` are both the field `{}` where an input holds it",
+        Excerpt(self.path(first.ty).as_bytes()),
+        Excerpt(self.path(member.ty).as_bytes()),
+        Excerpt(self.path(union).as_bytes()),
+        Excerpt(key.as_bytes())
+      );
+      self.reports.keep(
+        report
+          .message(message)
+          .label(
+            model.type_expr(first.at).location(),
+            "the other member is here",
+          )
+          .help("write one of them by a type alias, whose name its field then has"),
+      );
+    }
+  }
+
+  /// Reports that the field of `member`, which stands at `at`, has no name in the input form of
+  /// `union`.
+  fn no_field(&mut self, union: RowId, member: FlatMember, at: Location, why: NoKey) {
+    let Some(report) = self.reports.start(DiagnosticKind::InvalidGraphqlName, at) else {
+      return;
+    };
+    let field = format!(
+      "the field of the member `{}` of `{}`",
+      Excerpt(self.text(member.ty).as_bytes()),
+      Excerpt(self.path(union).as_bytes())
+    );
+    let message = match why {
+      NoKey::NoName => {
+        format!("{field} has no name: that of the member gives none that GraphQL can have")
+      }
+      NoKey::TooLong => {
+        format!("the name that is made for {field} is longer than {LONGEST} octets")
+      }
+    };
+    self.reports.keep(
+      report
+        .message(message)
+        .help("write the member by a type alias, whose name it then has, as in `type First = _1`"),
+    );
+  }
+
   /// Adds the wrapper of `member`, a member of the union `union`, which is called `name`, around
   /// `value`.
   fn wrapper(&mut self, name: &str, union: RowId, member: TypeExprId, value: RowId) {
@@ -505,18 +615,7 @@ impl<'a> Namer<'a> {
       member,
       value,
     };
-    let (rows, parts) = (self.closer.rows(), &self.parts);
-    let key = member_key(
-      self.model,
-      member,
-      // A type parameter is called as its argument is.
-      |param: TypeParamRef| {
-        let arg = rows.args(union).get(param.index() as usize)?;
-        parts.get(arg.ty.index())?.as_deref()
-      },
-      LONGEST,
-    );
-    match key {
+    match self.key(union, member) {
       Ok(key) => match joined(&[name, &capital(&key)]) {
         Some(name) => {
           let place = self.push(Cow::Owned(name), at, of);

@@ -50,7 +50,7 @@ use crate::graphqlx::{
   analysis::Analysis,
   code::DiagnosticKind,
   diagnostic::{Diagnostics, Excerpt},
-  id::{DefId, IdRange, MemberId, TyId, TypeExprId},
+  id::{DefId, IdRange, MemberId, PoolRange, TyId, TypeExprId, dense},
   model::{
     Collection, Def, DefKind, Member, MemberKind, Model, NamedTy, Origin, Root, RootOperation,
     TyKind,
@@ -81,13 +81,6 @@ pub(super) struct Lead {
   within: Option<DefId>,
 }
 
-impl Lead {
-  /// The definition in which the occurrence stands; `None` for a root and for an added type.
-  pub(super) const fn within(&self) -> Option<DefId> {
-    self.within
-  }
-}
-
 /// A closed type on one side.
 #[derive(Clone, Copy)]
 pub(super) struct Node {
@@ -112,6 +105,9 @@ pub(super) struct FlatMember {
   pub(super) union: RowId,
   /// Its occurrence there.
   pub(super) at: TypeExprId,
+  /// The way to it, a run of [`Reached::ways`]: its place among the members of the union
+  /// flattened, or that of the union through which it comes, and so on down.
+  pub(super) way: PoolRange,
 }
 
 /// An entry of a map: one for every map of one key and one value.
@@ -173,6 +169,8 @@ pub(super) struct Reached<'a> {
   pub(super) implementing: BTreeMap<RowId, BTreeSet<RowId>>,
   /// The members of each reached union, as [`FlatMember`] has them.
   pub(super) flat: BTreeMap<RowId, Vec<FlatMember>>,
+  /// The ways to the members of the unions, a run for each.
+  pub(super) ways: Vec<u32>,
   /// The members that a reached union needs a wrapper for in a result, by the union that writes
   /// them, each with its type.
   pub(super) wrapped: BTreeMap<RowId, BTreeMap<TypeExprId, RowId>>,
@@ -266,6 +264,8 @@ struct Walk<'a, 'l, F> {
   implementing: BTreeMap<RowId, BTreeSet<RowId>>,
   /// The members of each union flattened.
   flat: BTreeMap<RowId, Vec<FlatMember>>,
+  /// The ways to those members.
+  ways: Vec<u32>,
   /// The wrappers met.
   wrapped: BTreeMap<RowId, BTreeMap<TypeExprId, RowId>>,
   /// The entries of maps met.
@@ -307,6 +307,7 @@ pub(super) fn walk<'a, F: Fn(Member<'_>) -> bool>(
     asked: BTreeMap::new(),
     implementing: BTreeMap::new(),
     flat: BTreeMap::new(),
+    ways: Vec::new(),
     wrapped: BTreeMap::new(),
     map_entries: BTreeMap::new(),
     uses: BTreeMap::new(),
@@ -325,6 +326,7 @@ pub(super) fn walk<'a, F: Fn(Member<'_>) -> bool>(
     asked,
     implementing,
     flat,
+    ways,
     wrapped,
     map_entries,
     uses,
@@ -343,6 +345,7 @@ pub(super) fn walk<'a, F: Fn(Member<'_>) -> bool>(
     asked,
     implementing,
     flat,
+    ways,
     wrapped,
     entries: map_entries,
     uses,
@@ -687,6 +690,7 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
       ty: member,
       union,
       at,
+      ..
     } in self.flatten(ty)?
     {
       let lead = Lead {
@@ -742,7 +746,19 @@ impl<'a, F: Fn(Member<'_>) -> bool> Walk<'a, '_, F> {
       self.closer.charge(1)?;
       let ty = self.closer.close(occurrence.ty(), Some(union))?;
       if self.kind(ty) != Some(DefKind::Union) {
-        found.push(FlatMember { ty, union, at });
+        // The way is as long as the unions are deep, and is paid for as it is written.
+        self.closer.charge(dense(levels.len()).saturating_sub(1))?;
+        let start = dense(self.ways.len());
+        self.ways.extend(
+          levels
+            .iter()
+            .map(|level: &Level| dense(level.next).saturating_sub(1)),
+        );
+        let way = PoolRange {
+          start,
+          end: dense(self.ways.len()),
+        };
+        found.push(FlatMember { ty, union, at, way });
         continue;
       }
       let lead = Lead {

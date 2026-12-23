@@ -5,7 +5,7 @@
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, ClosedArg, ClosedType, DefId, Diagnostic, DiagnosticKind, Diagnostics,
+    Analysis, Choice, ClosedArg, ClosedType, DefId, Diagnostic, DiagnosticKind, Diagnostics,
     IntegerProvider, Layout, Limits, Lowered, LoweredType, Lowering, Member, MemberId, Model,
     Namespace, Options, Package, Side, SourceFile, Stands, Tier, TyId, TyKind, analyze,
   },
@@ -337,12 +337,14 @@ fn a_map_is_known_by_its_entry() {
     "type Query { m: HashMap<string, u16!> n: BTreeMap<string, u16!> s: HashSet<string> }",
     "Query StringU16NonNullEntry",
   );
-  assert_eq!(
-    refused(
-      "type Query { f(m: HashMap<string, i32>): HashMap<string, i32> }",
-      &[]
-    ),
-    one(UNSUPPORTED, "HashMap<string, i32>")
+  has(
+    "type Query { f(m: HashMap<string, i32>): HashMap<string, i32> }",
+    "Query StringIntEntry StringIntEntryInput",
+  );
+  has(
+    "union Id = i32 | Key type Key = u64\n\
+     type Query { m: HashMap<string, u16!> f(id: Id, k: HashMap<string, u16!>): Id }",
+    "Id IdInt IdKey IdInput Query StringU16NonNullEntry StringU16NonNullEntryInput U64",
   );
 }
 
@@ -376,12 +378,7 @@ fn an_added_type_is_a_root() {
     .flat_map(|field: MemberId| model.member(field).arguments())
     .find_map(|argument: MemberId| model.member(argument).ty())
     .expect("`f` has an argument");
-  // It is not lowered yet.
-  let refused = Lowering::new()
-    .with_type(model.type_expr(find).ty())
-    .lower(&analysis)
-    .expect_err("an input holds a union");
-  assert_eq!(said(&text, &refused), one(UNSUPPORTED, "Find"));
+  assert_eq!(with(model.type_expr(find).ty()), "In Find Query");
 }
 
 #[test]
@@ -445,22 +442,148 @@ fn a_union_of_a_result() {
   );
 }
 
-/// A union that an input holds is not lowered yet.
+/// A union that an input holds is an input object beside what it is in a result, and has the
+/// union's own name where no result can hold it.
 #[test]
-fn a_union_of_an_input_is_refused() {
+fn a_union_of_an_input() {
   let id = "union Id = i32 | string";
-  for (text, at) in [
-    (format!("{id} type Query {{ f(id: Id): Id }}"), "Id"),
-    (format!("{id} type Query {{ f(id: [Id!]): Int }}"), "[Id!]"),
-    (
-      String::from(
-        "input ByName { n: String } union Find = Int | ByName type Query { f(x: Find): Int }",
-      ),
-      "Find",
+  has(
+    &format!("{id} type Query {{ f(id: Id): Id }}"),
+    "Id IdInt IdString IdInput Query",
+  );
+  has(
+    &format!("{id} type Query {{ f(id: [Id!]): Int }}"),
+    "IdInput Query",
+  );
+  has(
+    "input ByName { n: String } union Find = Int | ByName type Query { f(x: Find): Int }",
+    "ByName Find Query",
+  );
+  // A union among its members is no type of its own.
+  has(
+    "union Inner = i32 | string union Outer = bool | Inner type Query { f(x: Outer): Int }",
+    "OuterInput Query",
+  );
+}
+
+/// The fields of the one union of `text` that an input holds: each key, its member's type, and the
+/// way to that.
+fn choices(text: &str) -> Vec<String> {
+  let analysis = analyzed(text);
+  let lowered = lower(&analysis, &[]).unwrap_or_else(|refused: Diagnostics| {
+    panic!("{text}: {refused:?}");
+  });
+  lowered
+    .types()
+    .flat_map(|ty: LoweredType<'_>| ty.choices())
+    .map(|choice: Choice<'_>| format!("{}: {} {:?}", choice.key(), choice.ty(), choice.way()))
+    .collect()
+}
+
+/// Each field of a union's input form stands for one member, wherever that is written.
+#[test]
+fn a_field_of_an_input_s_union_says_its_member() {
+  assert_eq!(
+    choices(
+      "type Key = u64 union Find = Key | ByName | [Key!] input ByName { name: string! }\n\
+       type Query { f(by: Find!): Int }"
     ),
-  ] {
-    assert_eq!(refused(&text, &[]), one(UNSUPPORTED, at), "{text}");
+    ["key: u64 [0]", "byName: ByName [1]", "keyList: [u64!] [2]"]
+  );
+  let nested = "union Inner = i32 | string union Outer = bool | Inner union Relay<T> = T | bool";
+  assert_eq!(
+    choices(&format!("{nested} type Query {{ f(a: Outer): Int }}")),
+    [
+      "boolean: bool [0]",
+      "int: i32 [1, 0]",
+      "string: string [1, 1]"
+    ]
+  );
+  assert_eq!(
+    choices(&format!(
+      "{nested} type Query {{ f(a: Relay<Inner>): Int }}"
+    )),
+    [
+      "int: i32 [0, 0]",
+      "string: string [0, 1]",
+      "boolean: bool [1]"
+    ]
+  );
+  assert_eq!(
+    choices("union Either<A, B> = A | B type Query { f(a: Either<u64, [string!]>): Int }"),
+    ["u64: u64 [0]", "stringNonNullList: [string!] [1]"]
+  );
+  assert_eq!(
+    choices("enum _1 { X } type First = _1 union U = First | i32 type Query { f(u: U): Int }"),
+    ["first: _1 [0]", "int: i32 [1]"]
+  );
+}
+
+/// Each form of a union answers for itself alone.
+#[test]
+fn a_form_of_a_union_has_its_own_members() {
+  let analysis = analyzed(
+    "scalar Day input In { x: Int } union Id = Day | i32 union Find = Day | In\n\
+     type Query { d: Day f(id: Id, find: Find): Id }",
+  );
+  let lowered = lower(&analysis, &[]).expect("nothing is refused");
+  assert_eq!(members(&lowered, "Id"), ["IdDay", "IdInt"]);
+  let keys = |name: &str| -> Vec<&str> {
+    lowered
+      .named(name)
+      .unwrap_or_else(|| panic!("no type is called `{name}`"))
+      .choices()
+      .map(|choice: Choice<'_>| choice.key())
+      .collect()
+  };
+  assert!(keys("Id").is_empty());
+  assert_eq!(keys("IdInput"), ["day", "int"]);
+  assert_eq!(keys("Find"), ["day", "in"]);
+  assert!(keys("In").is_empty());
+  for name in ["IdInput", "Find", "Day"] {
+    assert!(members(&lowered, name).is_empty(), "{name}");
   }
+}
+
+/// Two fields of one input object cannot have one name.
+#[test]
+fn two_members_of_one_key_are_refused() {
+  assert_eq!(
+    refused(
+      "input IntList { x: Int } union U = [Int] | IntList type Query { f(u: U): Int }",
+      &[]
+    ),
+    [Said {
+      code: COLLISION,
+      at: "IntList",
+      labels: vec!["[Int]"],
+    }]
+  );
+  // The two types have one name besides.
+  assert_eq!(
+    refused(
+      "mod x { input P { a: Int } } mod y { input P { b: Int } } union U = ~::x::P | ~::y::P\n\
+       type Query { f(u: U): Int }",
+      &[]
+    ),
+    [
+      Said {
+        code: COLLISION,
+        at: "P",
+        labels: vec!["P"],
+      },
+      Said {
+        code: COLLISION,
+        at: "~::y::P",
+        labels: vec!["~::x::P"],
+      },
+    ]
+  );
+  // A result holds the two, each in an object of its own name.
+  has(
+    "enum IntList { X } union U = [Int] | Listed type Listed = IntList type Query { u: U }",
+    "IntList U UIntList UListed Query",
+  );
 }
 
 /// An interface among a union's members stands for each object of the schema that declares it:
@@ -519,18 +642,11 @@ fn two_members_that_are_one_type() {
               union U = [Page<In>] | [Page<In!>] type Query { f(u: U): Int }";
   assert_eq!(
     refused(text, &[]),
-    [
-      Said {
-        code: COLLISION,
-        at: "[Page<In!>]",
-        labels: vec!["[Page<In>]"],
-      },
-      Said {
-        code: UNSUPPORTED,
-        at: "U",
-        labels: Vec::new(),
-      },
-    ]
+    [Said {
+      code: COLLISION,
+      at: "[Page<In!>]",
+      labels: vec!["[Page<In>]"],
+    }]
   );
 }
 
@@ -799,11 +915,22 @@ fn a_name_that_is_too_long_is_refused() {
   );
 }
 
-/// A member whose name gives none cannot have an object around it.
+/// A member whose name gives none has no object around it in a result, and no field in an input.
 #[test]
 fn a_member_with_no_key_is_refused() {
-  let text = "enum _1 { X } union U = _1 | i32 type Query { u: U }";
-  assert_eq!(refused(text, &[]), one(INVALID_NAME, "_1"));
+  let union = "enum _1 { X } union U = _1 | i32";
+  for query in ["u: U", "f(u: U): Int", "f(u: U): U"] {
+    let text = format!("{union} type Query {{ {query} }}");
+    assert_eq!(refused(&text, &[]), one(INVALID_NAME, "_1"), "{text}");
+  }
+  // The name of a list is made for the field alone.
+  let long = "L".repeat(250);
+  let text =
+    format!("input {long} {{ x: Int }} union U = [[{long}]] | i32 type Query {{ f(u: U): Int }}");
+  assert_eq!(
+    refused(&text, &[]),
+    one(INVALID_NAME, &format!("[[{long}]]"))
+  );
 }
 
 #[test]
@@ -822,6 +949,7 @@ fn the_budget_answers_all_or_says_so() {
     "type A<T> { b: B<T> } type B<T> { c: C<T> } type C<T> { a: A<T> v: T } type Query { a: A<Int> }",
     "interface N { id: ID } type A implements N { id: ID } type G<T> implements N { id: ID v: T }\n\
      union U = N | Int type Query { u: U g: G<Int> }",
+    "union A = i32 | B union B = string | C union C = bool | u64 type Query { f(a: A): Int }",
   ] {
     let analysis = analyzed(text);
     let all = names(&lower(&analysis, &[]).expect("nothing is refused"));
@@ -1243,6 +1371,16 @@ fn the_form_of_a_text() {
     "input C @oneOf { a: Int b: Int } type Query { f(c: C): Int }",
     "input C @oneOf {\n  a: Int\n  b: Int\n}\n\ntype Query {\n  f(c: C): Int\n}\n",
   );
+  // A union that an input holds is one, of a field for each member.
+  writes(
+    "\"By what.\" union Find = i32 | [ByName!] input ByName { n: string! }\n\
+     type Query { f(by: Find!, m: HashMap<string, u16!>): Int }",
+    "\"\"\"By what.\"\"\"\ninput Find @oneOf {\n  int: Int\n  byNameList: [ByName!]\n}\n\n\
+     input ByName {\n  n: String!\n}\n\n\
+     type Query {\n  f(by: Find!, m: [StringU16NonNullEntryInput!]): Int\n}\n\n\
+     \"\"\"An entry of a map.\"\"\"\ninput StringU16NonNullEntryInput {\n  key: String!\n  \
+     value: Int!\n}\n",
+  );
   // A marker is no part of the schema.
   writes(
     "interface Mark @marker type A implements Mark { x: Int } type Query { a: A }",
@@ -1340,10 +1478,9 @@ fn what_graphql_cannot_say_is_refused() {
 
   for (text, at) in [
     ("type Query { f(a: Int = 5): Int }", "5"),
-    ("union Id = i32 | string type Query { f(a: Id): Int }", "Id"),
     (
-      "type Query { f(a: HashMap<string, Int>): Int }",
-      "HashMap<string, Int>",
+      "union U = [[[[[[[[Int!]!]!]!]!]!]!]!] | string type Query { f(u: U): Int }",
+      "[[[[[[[[Int!]!]!]!]!]!]!]!]",
     ),
   ] {
     assert_eq!(refused(text, &[]), one(UNSUPPORTED, at), "{text}");

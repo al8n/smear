@@ -9,8 +9,8 @@ use crate::{
   graphqlx::{
     code::DiagnosticKind,
     diagnostic::Excerpt,
-    id::{DefId, MemberId},
-    model::{Collection, DefKind, MemberKind, Model},
+    id::MemberId,
+    model::{Collection, MemberKind, Model},
   },
   schema::MAX_WRAPPERS,
 };
@@ -19,7 +19,7 @@ use super::{
   Side,
   closed::{Head, RowId, Rows},
   reports::Reports,
-  walk::{Declared, Held, Reached, Use},
+  walk::{Declared, FlatMember, Reached},
 };
 
 /// The help of a type that has too many lists and `!`s.
@@ -35,7 +35,7 @@ pub(super) fn check(model: &Model, reached: &Reached<'_>, reports: &mut Reports)
   checks.required(reached, reports);
   checks.shown(reached, reports);
   checks.types(reached, reports);
-  checks.later(reached, reports);
+  checks.defaults(reached, reports);
 }
 
 /// What the checks read.
@@ -117,7 +117,8 @@ impl Checks<'_> {
     }
   }
 
-  /// Every type that is written: of the members, of a union's wrappers and of a map's values.
+  /// Every type that is written: of the members, of a union's wrappers and of its fields in an
+  /// input, and of a map's values.
   fn depths(&self, reached: &Reached<'_>, reports: &mut Reports) {
     for (held, used) in &reached.uses {
       if let Some(written) = self.model.member(held.member).ty() {
@@ -129,6 +130,15 @@ impl Checks<'_> {
       for (&member, &value) in members {
         let at = self.model.type_expr(member).location();
         self.depth(value, true, at, reports);
+      }
+    }
+    for node in &reached.nodes {
+      if node.side != Side::Input {
+        continue;
+      }
+      for &FlatMember { ty, at, .. } in reached.flat.get(&node.ty).into_iter().flatten() {
+        let at = self.model.type_expr(at).location();
+        self.depth(ty, false, at, reports);
       }
     }
     for (entry, &at) in &reached.entries {
@@ -225,15 +235,13 @@ impl Checks<'_> {
     }
   }
 
-  /// What is not lowered yet: the default of an argument or an input field, and a union or a map
-  /// that an input holds.
-  fn later(&self, reached: &Reached<'_>, reports: &mut Reports) {
-    for (&Held { member, .. }, &Use { ty, .. }) in &reached.uses {
-      let of = self.model.member(member);
-      if !matches!(of.kind(), MemberKind::Argument | MemberKind::InputField) {
-        continue;
-      }
-      if let Some(default) = of.default() {
+  /// What is not lowered yet: the default of an argument or an input field.
+  fn defaults(&self, reached: &Reached<'_>, reports: &mut Reports) {
+    for held in reached.uses.keys() {
+      let of = self.model.member(held.member);
+      if matches!(of.kind(), MemberKind::Argument | MemberKind::InputField)
+        && let Some(default) = of.default()
+      {
         refuse(
           reports,
           self.model.value(default).location(),
@@ -242,66 +250,6 @@ impl Checks<'_> {
           None,
         );
       }
-      if let Some(written) = of.ty() {
-        let at = self.model.type_expr(written).location();
-        self.on_input(ty, at, reports);
-      }
-    }
-    // An added type stands at no member.
-    for node in &reached.nodes {
-      if node.side == Side::Input && node.lead.within().is_none() {
-        self.on_input(node.ty, node.lead.at, reports);
-      }
     }
   }
-
-  /// Reports `ty`, which an input holds at `at`, when it is a union or a map, or a list of one.
-  fn on_input(&self, mut ty: RowId, at: Location, reports: &mut Reports) {
-    loop {
-      let Head::Def(def) = self.rows.head(ty) else {
-        let Some(arg) = self.rows.args(ty).first() else {
-          return;
-        };
-        ty = arg.ty;
-        continue;
-      };
-      let message = match self.collection_or_union(def) {
-        Some(Input::Map) => "a map that an input holds is not lowered yet",
-        Some(Input::Union) => "a union that an input holds is not lowered yet",
-        Some(Input::Through) => {
-          let Some(arg) = self.rows.args(ty).first() else {
-            return;
-          };
-          ty = arg.ty;
-          continue;
-        }
-        None => return,
-      };
-      refuse(reports, at, message.into(), None, None);
-      return;
-    }
-  }
-
-  /// What `def` is where an input holds it, when that matters.
-  fn collection_or_union(&self, def: DefId) -> Option<Input> {
-    if def == self.model.builtins().non_zero() {
-      return Some(Input::Through);
-    }
-    let of = self.model.def(def);
-    match of.collection() {
-      Some(Collection::Map) => Some(Input::Map),
-      Some(Collection::Set) => Some(Input::Through),
-      None => (of.kind() == DefKind::Union).then_some(Input::Union),
-    }
-  }
-}
-
-/// What a definition is where an input holds it.
-enum Input {
-  /// A map.
-  Map,
-  /// A union.
-  Union,
-  /// What holds the values of its one argument.
-  Through,
 }

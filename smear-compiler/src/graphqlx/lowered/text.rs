@@ -395,8 +395,7 @@ impl<'l, 'a> Writer<'l, 'a> {
     let made = made.as_deref();
     match of {
       Of::Type(row) => self.declared(name, at, row),
-      // The input form of a union is refused before anything is written.
-      Of::Input(_) => Ok(()),
+      Of::Input(row) => self.input_union(name, at, row),
       Of::Wrapper { value, .. } => {
         self.begin(made, "type", name, at)?;
         self.push(" {\n  ")?;
@@ -464,6 +463,7 @@ impl<'l, 'a> Writer<'l, 'a> {
         self.begin(description, "enum", name, at)?;
         self.members(row, of.enum_values(), None)
       }
+      DefKind::Union if self.lowered.is_input_union(row) => self.input_union(name, at, row),
       DefKind::Union => {
         self.begin(description, "union", name, at)?;
         self.union_members(row)
@@ -521,6 +521,40 @@ impl<'l, 'a> Writer<'l, 'a> {
       self.word(&lowered.named.types[place].name, at)?;
     }
     self.push("\n")
+  }
+
+  /// Adds the input form of the union `row`, which is called `name` and comes from `at`: an input
+  /// object of one field for each member, of which a value has one.
+  fn input_union(&mut self, name: &str, at: Location, row: RowId) -> Written {
+    let lowered = self.lowered;
+    let model = lowered.model;
+    let description = lowered
+      .named
+      .closed
+      .rows
+      .def(row)
+      .and_then(|def: DefId| model.def(def).description())
+      .map(|described: Description<'a>| described.text());
+    self.begin(description, "input", name, at)?;
+    self.push(" @oneOf {\n")?;
+    let members: &[FlatMember] = lowered
+      .named
+      .members
+      .get(&row)
+      .map_or(&[], |members: &Vec<FlatMember>| members.as_slice());
+    for member in members {
+      let Some(key) = lowered.member_field(member) else {
+        continue;
+      };
+      let at = model.type_expr(member.at).location();
+      self.push("  ")?;
+      self.word(key, at)?;
+      self.push(": ")?;
+      let spelled = self.spell(member.ty, false, Side::Input);
+      self.word(&spelled, at)?;
+      self.push("\n")?;
+    }
+    self.push("}\n")
   }
 
   /// Adds the members of the type of `row` that are kept, between braces when there is one: each

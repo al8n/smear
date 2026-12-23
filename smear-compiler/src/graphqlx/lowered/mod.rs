@@ -9,7 +9,7 @@ use super::{
   analysis::Analysis,
   builtin::{ALIASES, BuiltinAlias, BuiltinName, Target},
   diagnostic::Diagnostics,
-  id::{DefId, MemberId, TyId, TypeExprId},
+  id::{DefId, MemberId, PoolRange, TyId, TypeExprId},
   model::{
     Def, Member, Model, NamedTy, Origin, Path, TyKind, TypeExpr, TypeExprKind, TypeParamRef,
   },
@@ -31,9 +31,6 @@ mod reports;
 mod shows;
 mod text;
 mod walk;
-
-#[cfg(test)]
-mod tests;
 
 /// How many rows a [`Lowering`] makes at most, unless it is told.
 const MAX_ROWS: u32 = 1 << 20;
@@ -75,8 +72,8 @@ const MAX_TEXT_BYTES: u32 = 1 << 26;
 /// instantiations. [`with_max_rows`](Self::with_max_rows) bounds what is made of it. A row is spent
 /// for each closed type put together, and for each of its arguments; for each type reached; and for
 /// each field, argument, input field, `implements` entry and member of a union that is looked at,
-/// in each type that has it, an interface among a union's members counting once for each object.
-/// Past it the answer is a
+/// in each type that has it, an interface among a union's members counting once for each object,
+/// and what lies in a union in a union once for each of the two. Past it the answer is a
 /// [`ResourceLimit`](super::DiagnosticKind::ResourceLimit). Instantiations copy the descriptions
 /// of their definitions, so the text can be far larger than its source:
 /// [`with_max_text_bytes`](Self::with_max_text_bytes) bounds it, with the same answer.
@@ -86,8 +83,9 @@ const MAX_TEXT_BYTES: u32 = 1 << 26;
 /// What GraphQL has no words for is an
 /// [`UnsupportedInGraphql`](super::DiagnosticKind::UnsupportedInGraphql): a type of more than 15
 /// lists and `!`s; an argument or input field left out that is non-null and has no default; a field
-/// left out of a type though an interface that the type declares shows it; and a `TypeRef`. So are,
-/// for now, the default of an argument or an input field, and a union or a map that an input holds.
+/// left out of a type though an interface that the type declares shows it; and a `TypeRef`. So is,
+/// for now, the default of an argument or an input field. Two members of a union that an input
+/// holds may not have one name there, which [`union_member_key`] gives.
 /// The default of an output field or of a definition is no error: GraphQL has none, and nothing is
 /// written.
 #[derive(Clone)]
@@ -403,6 +401,23 @@ impl Lowered<'_> {
     }
   }
 
+  /// What the field that stands for `member` is called in the input form of a union.
+  fn member_field(&self, member: &FlatMember) -> Option<&str> {
+    let around = Around {
+      union: member.union,
+      member: member.at,
+    };
+    self.named.keys.get(&around).map(String::as_str)
+  }
+
+  /// Whether the union `row` has one form, that of an input: no result holds it.
+  fn is_input_union(&self, row: RowId) -> bool {
+    !self.named.called.contains_key(&Position {
+      ty: row,
+      side: Side::Output,
+    })
+  }
+
   /// The type of `row`.
   fn closed_type(&self, row: RowId) -> ClosedType<'_> {
     ClosedType::new(self.model, &self.named.closed.rows, row)
@@ -490,16 +505,36 @@ impl<'l> LoweredType<'l> {
   pub fn union_members(&self) -> impl Iterator<Item = LoweredType<'l>> + use<'l> {
     let lowered = self.lowered;
     let members: &'l [FlatMember] = match self.row().of {
-      Of::Type(union) => lowered
+      Of::Type(union) if !lowered.is_input_union(union) => lowered
         .named
         .members
         .get(&union)
         .map_or(&[], |members: &Vec<FlatMember>| members.as_slice()),
-      Of::Input(_) | Of::Wrapper { .. } | Of::Entry(_) | Of::Scalar(_) => &[],
+      _ => &[],
     };
     members.iter().filter_map(move |member: &FlatMember| {
       let at = lowered.member_place(member)?;
       Some(LoweredType { lowered, at })
+    })
+  }
+
+  /// The fields of a union's input form, in order: which member each stands for. Empty for every
+  /// other type.
+  pub fn choices(&self) -> impl Iterator<Item = Choice<'l>> + use<'l> {
+    let lowered = self.lowered;
+    let members: &'l [FlatMember] = match self.row().of {
+      Of::Input(union) => Some(union),
+      Of::Type(union) if lowered.is_input_union(union) => Some(union),
+      _ => None,
+    }
+    .and_then(|union: RowId| lowered.named.members.get(&union))
+    .map_or(&[], |members: &Vec<FlatMember>| members.as_slice());
+    members.iter().filter_map(move |member: &'l FlatMember| {
+      Some(Choice {
+        lowered,
+        member,
+        key: lowered.member_field(member)?,
+      })
     })
   }
 
@@ -564,6 +599,47 @@ impl<'l> Wrapper<'l> {
   #[inline]
   pub const fn value(&self) -> ClosedType<'l> {
     self.value
+  }
+}
+
+/// A field of the `@oneOf` input object that a union is in an input.
+#[derive(Clone, Copy)]
+pub struct Choice<'l> {
+  /// The schema.
+  lowered: &'l Lowered<'l>,
+  /// The member.
+  member: &'l FlatMember,
+  /// What the field is called.
+  key: &'l str,
+}
+
+impl<'l> Choice<'l> {
+  /// The field: `byName`.
+  #[inline]
+  pub const fn key(&self) -> &'l str {
+    self.key
+  }
+
+  /// The member's type.
+  pub fn ty(&self) -> ClosedType<'l> {
+    self.lowered.closed_type(self.member.ty)
+  }
+
+  /// The places to go through among [`Def::union_members`], of the union and then of each union
+  /// that is a member: `[1, 0]` is the first member of the union that is the second.
+  pub fn way(&self) -> &'l [u32] {
+    let PoolRange { start, end } = self.member.way;
+    &self.lowered.named.ways[start as usize..end as usize]
+  }
+}
+
+impl core::fmt::Debug for Choice<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Choice")
+      .field("key", &self.key)
+      .field("ty", &self.ty())
+      .field("way", &self.way())
+      .finish()
   }
 }
 
