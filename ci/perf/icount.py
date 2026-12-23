@@ -19,11 +19,13 @@ ratio is gated by the code that gates the other two instruments' ratios.
 ITS SPREAD. The cost of one iteration is not a constant on every row: where an iteration builds and
 frees many heap objects, it depends on where the allocator's free lists left them, and that moves
 from iteration to iteration even after the warm-up. So each reading carries how far its two halves
-disagree, `|(Ir(3n) - Ir(2n)) - (Ir(2n) - Ir(n))|` over half of `Ir(3n) - Ir(n)`, in per cent.
-`compare.py` holds a reading to a bound for the lines it is read against, and `run.sh` says how the
-bound was set. Given the same bound here (`--spread-share` and the lines), a row whose reading is
-past it, on either side at either size, is read again on BOTH sides at `ESCALATION` times n, and
-that reading replaces the first; each row's readings say the n it was read at.
+disagree, `|(Ir(3n) - Ir(2n)) - (Ir(2n) - Ir(n))|` over half of `Ir(3n) - Ir(n)`, in per cent, and
+its raw totals at n, 2n and 3n. `compare.py` holds the spread of the head-minus-base difference to
+a bound for the lines it is read against (falling back to each side's own spread when raw totals
+are absent), and `run.sh` says how the bound was set. Given the same bound here (`--spread-share`
+and the lines), a row whose difference spreads past it at either size is read again on BOTH sides
+at `ESCALATION` times n, and that reading replaces the first; each row's readings say the n it was
+read at.
 
 WHAT A ROW HAS TO SHOW BEFORE IT IS A READING AT ALL. Each (side, row, size) is run four times: at
 n, 2n and 3n, and at n again; a row read again is run at its longer n, 2n and 3n. Every run's
@@ -61,10 +63,11 @@ import subprocess
 import sys
 import time
 
-# `compare.py` holds the bound a reading's spread is held to; the row this reads again is the row
-# that gate would refuse. Imported without leaving bytecode beside the scripts.
+# `compare.py` holds the bound a reading's spread is held to and the paired-difference spread
+# itself; the row this reads again is the row that gate would refuse. Imported without leaving
+# bytecode beside the scripts.
 sys.dont_write_bytecode = True
-from compare import spread_bound  # noqa: E402
+from compare import paired_spread, spread_bound  # noqa: E402
 
 NOT_MEASURED = 3
 
@@ -384,17 +387,24 @@ def read_row(results, side, binary, name, row, points, data, label):
 
 
 def escalations(workloads, bound_of):
-  """The workloads to read again at a longer baseline: a reading on both sides whose spread, on
-  either side at either size, is past `bound_of(name)`."""
+  """The workloads to read again at a longer baseline: a reading on both sides whose
+  head-minus-base difference spreads past `bound_of(name)` at either size (falling back to each
+  side's own spread when raw totals are absent)."""
   again = []
   for name in workloads["head"]:
-    sides = [workloads[side][name] for side in ("head", "base")]
-    if any(row["not_measured"] for row in sides):
+    head, base = workloads["head"][name], workloads["base"][name]
+    if head["not_measured"] or base["not_measured"]:
       continue
-    if any(
-      (row.get(f"{size}_spread") or 0.0) > bound_of(name) for row in sides for size in ("lo", "hi")
-    ):
-      again.append(name)
+    bound = bound_of(name)
+    for size in ("lo", "hi"):
+      diff = paired_spread(base, head, size, GATED)
+      if diff is not None:
+        past = diff > bound
+      else:
+        past = any((row.get(f"{size}_spread") or 0.0) > bound for row in (base, head))
+      if past:
+        again.append(name)
+        break
   return again
 
 
@@ -413,6 +423,11 @@ def main():
   parser.add_argument("--j1-rows", default="", help="comma-separated workloads with J1's verdict")
   parser.add_argument("--j1-threshold", type=float, help="J1's allowance, in per cent")
   parser.add_argument("--spread-share", type=float, help="the share of its finest line a reading may spread")
+  parser.add_argument(
+    "--owned-ratio",
+    action="store_true",
+    help="print each <row>_owned twin's Ir/iter ratio against <row> (F3)",
+  )
   args = parser.parse_args()
 
   n = args.iterations
@@ -511,8 +526,9 @@ def main():
     for side, binary in binaries.items()
   }
 
-  # The rows whose reading spreads past its bound, read again on both sides at a longer baseline.
-  # The repeat at n has already shown each of them deterministic, so the longer reading takes none.
+  # The rows whose head-minus-base difference spreads past its bound, read again on both sides at a
+  # longer baseline. The repeat at n has already shown each of them deterministic, so the longer
+  # reading takes none.
   again = []
   if args.spread_share is not None:
     again = escalations(
@@ -525,7 +541,7 @@ def main():
     longer = ESCALATION * n
     print(
       f"icount: read again at n = {longer}, {2 * longer} and {3 * longer}, on both sides, for the "
-      f"spread past their bound: {', '.join(again)}"
+      f"head-minus-base spread past their bound: {', '.join(again)}"
     )
     results = run_all(
       [
@@ -571,7 +587,55 @@ def main():
     with open(os.path.join(args.out, f"{side}.json"), "w", encoding="utf-8") as handle:
       json.dump(document, handle, indent=2)
       handle.write("\n")
+
+  if args.owned_ratio:
+    lines, ok = owned_ratio_lines(workloads["head"])
+    print("icount: === owned / borrowed ratios (F3) ===")
+    for line in lines:
+      print(line)
+      if "[OVER BOUND]" in line or "MISSING BORROWED TWIN" in line or "NOT MEASURED" in line:
+        print(f"::warning::{line}")
+    with open(os.path.join(args.out, "owned_ratio.txt"), "w", encoding="utf-8") as handle:
+      for line in lines:
+        handle.write(line + "\n")
+    if not any(name.endswith("_owned") for name in workloads["head"]):
+      fail(args.outcome, "--owned-ratio was requested but no *_owned rows were built")
+    if not ok:
+      print("icount: one or more owned/borrowed ratios exceeded 1.02 or were not measured (see lines above)")
   return 0
+
+
+def owned_ratio_lines(workloads, bound=1.02):
+  """Returns `(lines, ok)` comparing each `<row>_owned` twin's `Ir/iter` against `<row>`."""
+  owned_rows = [name for name in workloads if name.endswith("_owned")]
+  if not owned_rows:
+    return ["owned_ratio: no *_owned rows in reading"], False
+  lines = []
+  ok = True
+  for owned_name in owned_rows:
+    base_name = owned_name[: -len("_owned")]
+    if base_name not in workloads:
+      lines.append(f"{base_name} owned/borrowed = MISSING BORROWED TWIN (bound {bound:.2f})")
+      ok = False
+      continue
+    owned_row = workloads[owned_name]
+    base_row = workloads[base_name]
+    if owned_row.get("not_measured") or base_row.get("not_measured"):
+      why = owned_row.get("not_measured") or base_row.get("not_measured")
+      lines.append(f"{base_name} owned/borrowed = NOT MEASURED ({why}; bound {bound:.2f})")
+      ok = False
+      continue
+    lo_ratio = owned_row["lo"] / base_row["lo"]
+    hi_ratio = owned_row["hi"] / base_row["hi"]
+    ratio = max(lo_ratio, hi_ratio)
+    flag = " [OVER BOUND]" if ratio > bound else ""
+    if ratio > bound:
+      ok = False
+    lines.append(
+      f"{base_name} owned/borrowed = {ratio:.4f} (bound {bound:.2f}) "
+      f"[lo={lo_ratio:.4f}, hi={hi_ratio:.4f}]{flag}"
+    )
+  return lines, ok
 
 
 if __name__ == "__main__":

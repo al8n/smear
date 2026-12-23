@@ -55,6 +55,7 @@
 mod census;
 mod diagnose;
 mod exempt;
+mod hold;
 mod roots;
 mod rule;
 mod selftest;
@@ -230,25 +231,30 @@ fn main() -> ExitCode {
   // Reads a directory rather than a mounted crate root, because its subject is `pub(crate)` and
   // therefore invisible to `surface`. It is skipped when `--crate-root` points this tool at some
   // other workspace, where `smear-parser/src` is not there to read.
-  let roots_ok = if defaulted {
+  let (roots_ok, hold_ok) = if defaulted {
     match roots::repository_root() {
       Ok(repository) => {
         let report = roots::detect(&repository);
         roots::render(&report, verbose);
-        roots::verdict(&report)
+        let r_ok = roots::verdict(&report);
+
+        let hold_report = hold::detect(&repository);
+        hold::render(&hold_report, verbose);
+        let h_ok = hold::verdict(&hold_report);
+        (r_ok, h_ok)
       }
       Err(message) => {
         error(&format!(
-          "the caller census could not be run at all: {message}"
+          "the caller/hold censuses could not be run at all: {message}"
         ));
-        false
+        (false, false)
       }
     }
   } else {
-    true
+    (true, true)
   };
 
-  if source_ok && contract_ok && probe_ok && roots_ok {
+  if source_ok && contract_ok && probe_ok && roots_ok && hold_ok {
     ExitCode::SUCCESS
   } else {
     ExitCode::FAILURE
@@ -282,6 +288,16 @@ fn selftests() -> ExitCode {
     Ok(cases) => println!("caller-census selftest OK: {cases} cases"),
     Err(problems) => {
       error("the caller census did not read the shapes `roots`'s header claims it reads");
+      for problem in problems {
+        println!("  - {problem}");
+      }
+      ok = false;
+    }
+  }
+  match hold::selftest() {
+    Ok(cases) => println!("hold-census selftest OK: {cases} cases"),
+    Err(problems) => {
+      error("the hold soundness census did not catch every plant `hold`'s header claims");
       for problem in problems {
         println!("  - {problem}");
       }
