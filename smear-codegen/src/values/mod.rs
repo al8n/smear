@@ -1228,6 +1228,9 @@ fn dispatch_implementor(
 ) -> Result<(), Refused> {
   let (model, tables) = (cx.model(), cx.tables());
   let value = model.value(value_id);
+  if cx.place(interface).is_elsewhere() {
+    return Err(value_elsewhere(cx, interface, value.location()));
+  }
   let ValueKind::Variant(chosen) = value.kind() else {
     return Err(unlowered_value(model, value_id));
   };

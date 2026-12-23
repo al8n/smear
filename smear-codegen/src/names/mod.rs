@@ -12,7 +12,7 @@ use smear_compiler::graphqlx::{
 use syn::{Ident, ext::IdentExt};
 
 use crate::{
-  CodegenOptions, DiagnosticKind, WrittenDef,
+  CodegenOptions, DiagnosticKind, VariantOf, WrittenDef,
   base::{Place, RustAttrs},
   interfaces::Interfaces,
   outline::Outline,
@@ -691,7 +691,20 @@ fn name_union_members(
   let model = cx.model();
   let mut out = BTreeMap::new();
   for id in model.defs() {
-    if outline.disposition(id) != Disposition::Emit(Kind::Union) {
+    let (Disposition::Emit(Kind::Union) | Disposition::Extern(Kind::Union)) =
+      outline.disposition(id)
+    else {
+      continue;
+    };
+    // One that another run wrote has the names that it gave them.
+    if outline.place(id) == crate::Place::OtherTree {
+      for variant in outline.found(id).map_or(&[][..], WrittenDef::variants) {
+        if let Some(VariantOf::Member(member)) = variant.of() {
+          let name = variant.name();
+          let written = name.unraw().to_string();
+          out.insert(member, SafeIdent::from_override(&written, name));
+        }
+      }
       continue;
     }
     for &member in model.def(id).union_members() {

@@ -214,7 +214,7 @@ fn marker(cx: &mut GenCx<'_, '_>, def: Def<'_>, listers: &[(DefId, TypeExprId)])
       Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Enum | Kind::Union) => {
         impls.record_generated(lister);
       }
-      Disposition::Emit(Kind::Interface) => {
+      Disposition::Emit(Kind::Interface) | Disposition::Extern(Kind::Interface) => {
         if let Some(value) = cx.value_path(lister) {
           impls.record_concrete(&parse_quote!(#value));
         }

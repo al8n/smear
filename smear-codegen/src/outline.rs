@@ -206,6 +206,7 @@ impl Outline {
         outline: &outline,
         plan,
         mapped: agree::mapped(model),
+        listers: agree::listers(model),
       };
       for (&def, record) in &outline.found {
         finder.check(cx, record, model.def(def));
@@ -374,11 +375,14 @@ fn find<'w>(
       "analyze once, and give every run that analysis",
     );
   }
-  if kind == Some(Kind::Interface) && !def.is_marker() {
+  if kind == Some(Kind::Interface) && !def.is_marker() && def.type_params().next().is_some() {
     return refused(
       at,
-      format!("`{name}` is an interface, and this release finds none in another run's tree"),
-      "let each run write its own, or hold it as another type",
+      format!(
+        "`{name}` is a generic interface, and none is found in another run's tree: a generic interface \
+         is written by each tree that needs it"
+      ),
+      "let this run write its own, or skip it",
     );
   }
   if !written.record().placed {

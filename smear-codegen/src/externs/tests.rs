@@ -9,7 +9,7 @@ use vitrina_codegen::{FieldModel, VariantModel};
 
 use super::ExternPackage;
 use crate::{
-  Base, CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Output, Place, Plan,
+  Base, CodegenOptions, DiagnosticKind, GenCx, Generator, HeldType, Items, Output, Place, Plan,
   driver::Tables,
   test_support::{analyze_all, begin, generate, generate_with, run_with, stating},
   tree,
@@ -599,4 +599,127 @@ fn a_union_of_a_stated_package_is_named_and_judged_as_an_object_is() {
   let model = consumer.model();
   let member = model.def(def(model, "^::shop::Any")).union_members()[0];
   assert_eq!(at, model.type_expr(member).location());
+}
+
+/// `text` with no white space.
+fn dense(text: &str) -> String {
+  text.chars().filter(|char| !char.is_whitespace()).collect()
+}
+
+#[test]
+fn what_a_stated_package_may_hold() {
+  let ops = (
+    "ops",
+    "interface Priced { cents: Int! }\n\
+     interface Taxed implements Priced { cents: Int!  rate: Int! }\n\
+     type Money implements Priced { cents: Int! }\n\
+     type Fee implements Priced & Taxed { cents: Int!  rate: Int! }\n\
+     union Charge = Money | Fee\ninterface Mark @marker\n\
+     type Wrap<T> where T: Mark { v: T! }\n",
+  );
+  let options = stating(&[("ops", "::ops_items")]);
+  let app = "type Order { c: ^::ops::Charge! }\n\
+             type Tag implements ^::ops::Mark { a: Int }\n\
+             type Held { w: ^::ops::Wrap<Tag> }\n\
+             union U = ^::ops::Money | Order\n";
+  let text = dense(silent(&generate(
+    &analyze_all(&[("app", app), ops]),
+    &options,
+  )));
+  for part in [
+    "c:::ops_items::Charge,",
+    "impl::ops_items::Markforsuper::app::Tag{}",
+    "w:::core::option::Option<::ops_items::Wrap<super::app::Tag>>",
+    "Money(::ops_items::Money)",
+  ] {
+    assert!(text.contains(part), "no `{part}`: {text}");
+  }
+
+  let said = "`Priced` is held by another crate, at `::ops_items::Priced`, whose value enum holds that \
+              crate's own types alone";
+  for (app, at) in [
+    ("type Order { p: ^::ops::Priced }\n", "^::ops::Priced"),
+    (
+      "type Mine implements ^::ops::Priced { cents: Int! }\n",
+      "^::ops::Priced",
+    ),
+    (
+      "type Row<T> where T: ^::ops::Priced { v: T! }\n",
+      "T: ^::ops::Priced",
+    ),
+  ] {
+    let analysis = analyze_all(&[("app", app), ops]);
+    let found = refused(
+      &generate(&analysis, &options),
+      DiagnosticKind::Unsupported,
+      said,
+    );
+    assert_eq!(found.span().map(|span| span.start()), app.find(at), "{app}");
+  }
+
+  let analysis = analyze_all(&[("app", "type Order { p: ^::ops::Priced }\n"), ops]);
+  let mut plan = Plan::new(&analysis);
+  plan.hold_as(
+    def(analysis.model(), "^::ops::Priced"),
+    HeldType::new(parse_quote!(::t::Price)),
+  );
+  let output = run_with(&Base::new(options), plan, &[], &analysis);
+  assert!(dense(silent(&output)).contains("p:::core::option::Option<::t::Price>"));
+}
+
+#[test]
+fn a_scalar_and_a_marker_of_another_crate() {
+  let run = |ty: &str, at: &str| {
+    let app = format!("scalar S implements ^::ops::Mark @extern(lang: \"rust\", type: \"{ty}\")\n");
+    let analysis = analyze_all(&[("app", &app), ("ops", "interface Mark @marker\n")]);
+    (app, generate(&analysis, &stating(&[("ops", at)])))
+  };
+  let types = ["::t::Stamp", "::std::vec::Vec<crate::Tag>", "crate::Stamp"];
+  for ty in types {
+    let (app, output) = run(ty, "::ops_items");
+    if ty == "crate::Stamp" {
+      let text = dense(silent(&output));
+      assert!(
+        text.contains("impl::ops_items::Markforcrate::Stamp{}"),
+        "{text}"
+      );
+      continue;
+    }
+    let at = refused(
+      &output,
+      DiagnosticKind::Unsupported,
+      "only the crate that holds `Mark` could implement it for that type",
+    );
+    assert_eq!(at.span().map(|span| span.start()), app.find("^::ops::Mark"));
+
+    let (_, output) = run(ty, "crate::ops");
+    let text = dense(silent(&output));
+    assert!(
+      text.contains(&format!("implcrate::ops::Markfor{ty}{{}}")),
+      "{text}"
+    );
+  }
+}
+
+#[test]
+fn a_stated_object_that_lists_an_interface_of_ours_is_refused() {
+  for money in [
+    "interface Priced { cents: Int! }\n",
+    "interface Priced @marker\n",
+  ] {
+    let shop = "type Item implements ^::money::Priced { cents: Int! }\n";
+    let analysis = analyze_all(&[
+      ("app", "type Q { i: ^::shop::Item }\n"),
+      ("shop", shop),
+      ("money", money),
+    ]);
+    let at = refused(
+      &generate(&analysis, &stating(&[("shop", "::shop_items")])),
+      DiagnosticKind::ModelError,
+      "`Item`, whose items other crates name at `::shop_items`, names `Priced`",
+    );
+    assert_eq!(at.span().map(|span| span.start()), shop.find("^::money"));
+    let both = stating(&[("shop", "::shop_items"), ("money", "::money_items")]);
+    silent(&generate(&analysis, &both));
+  }
 }

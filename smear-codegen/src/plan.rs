@@ -73,6 +73,12 @@ impl<'a> Plan<'a> {
 
   /// `def` gets no item, and no hook is called for it. A position of the tree that names it is
   /// `smear::codegen::unsupported`, unless the plan holds it as another type.
+  ///
+  /// An interface that is skipped has no trait, no extension trait and no value enum. An `implements`
+  /// entry or a bound that names it, or a marker, is passed over, and an interface that lists it declares
+  /// each of its fields itself. An interface that a skipped object implements has no value enum, since the
+  /// enum holds every object that the schema says: a position that names it is
+  /// `smear::codegen::value-enum-required`.
   pub fn skip(&mut self, def: DefId) -> &mut Self {
     self.found.remove(&def);
     self.skipped.insert(def);
@@ -91,8 +97,18 @@ impl<'a> Plan<'a> {
   /// holds the item could not. A trait that a hook of this run adds to one struct is not looked for,
   /// and rustc reports one that is missing.
   ///
-  /// An interface or a marker is not found: each tree has a trait of its own. An object that lists an
-  /// interface which this run writes is not found either, since an impl here cannot read its fields.
+  /// An interface with fields is found with all its kin, in one run: each interface with fields that it
+  /// lists, and each interface and object that lists it. Its fields may differ from this run's, and what
+  /// they name may not. One with type parameters is not found: each tree that needs it writes it.
+  ///
+  /// An object that is found has no impl of an interface which this run writes, since an impl here cannot
+  /// read its fields. That is a `smear::codegen::left-out` warning at the entry; the interface has no
+  /// value enum, and no getter lends such an object as the trait's. Where a bound of this tree asks for
+  /// that impl, rustc says so, E0277, and the crate that includes the tree may write it.
+  ///
+  /// A marker reads nothing, so it and what lists it are found apart: each impl is written here, for the
+  /// trait or for the item at its path. A Rust type that no run writes, a scalar's or the one a plan holds
+  /// a definition as, has one impl of a found marker, from the first run that needs it.
   pub fn find_in(&mut self, def: DefId, run: &Written<'a>) -> &mut Self {
     self.skipped.remove(&def);
     self.found.insert(def, run.clone());
@@ -102,6 +118,10 @@ impl<'a> Plan<'a> {
   /// `member`, a field of an object or an interface, is not in its item. A member that a request
   /// writes, or an enum's value, cannot be left out: the run is then `smear::codegen::model-error`
   /// at it.
+  ///
+  /// The trait of an interface has no getter for a field that is left out of it, and one that lists that
+  /// interface and has the field declares it. A field of an object that such a trait still reads is
+  /// `smear::codegen::model-error`: leave it out of the interface too.
   pub fn leave_out(&mut self, member: MemberId) -> &mut Self {
     self.left_out.insert(member);
     self
@@ -109,6 +129,10 @@ impl<'a> Plan<'a> {
 
   /// A position that names `def` holds `ty`, and not `def`'s item. The last word on what a
   /// definition is held as stands.
+  ///
+  /// The item is written all the same, an interface's trait and an object's impls too, unless
+  /// [`skip`](Self::skip) says otherwise. An interface that a held object implements has no value enum,
+  /// since no getter of `ty` is known. `ty` has an impl of each marker that the definition lists.
   pub fn hold_as(&mut self, def: DefId, ty: HeldType) -> &mut Self {
     self.held.insert(def, ty);
     self

@@ -68,6 +68,8 @@ pub(crate) struct Tree {
   items: BTreeMap<DefId, Ident>,
   /// The path to the item of each definition of a package whose items are elsewhere.
   elsewhere: BTreeMap<DefId, Path>,
+  /// The path to the value enum of each interface that another run of this build wrote with one.
+  values: BTreeMap<DefId, Path>,
   /// Whether each item that another run of this build wrote is `Copy`.
   copies: BTreeMap<DefId, bool>,
 }
@@ -93,6 +95,7 @@ impl Tree {
     let mut inferred = model.package(model.root_package()).tier();
     let mut items = BTreeMap::new();
     let mut elsewhere = BTreeMap::new();
+    let mut values = BTreeMap::new();
     let mut copies = BTreeMap::new();
     for id in model.defs() {
       match outline.disposition(id) {
@@ -101,6 +104,9 @@ impl Tree {
           let found = outline.found(id);
           if let Some(copy) = found.and_then(|item| item.derives("Copy")) {
             copies.insert(id, copy);
+          }
+          if let Some(value) = found.and_then(WrittenDef::value_path) {
+            values.insert(id, value);
           }
           let path = found
             .map(WrittenDef::path)
@@ -123,6 +129,7 @@ impl Tree {
       modules,
       items,
       elsewhere,
+      values,
       copies,
     }
   }
@@ -157,6 +164,11 @@ impl Tree {
     }
     let name = self.items.get(&def)?.clone();
     self.path_in(model, from, model.def(def).module(), name)
+  }
+
+  /// The path to the value enum of the interface `def`, which another run of this build wrote.
+  pub(crate) fn value_elsewhere(&self, def: DefId) -> Option<&Path> {
+    self.values.get(&def)
   }
 
   /// Whether `def`'s item, which another run of this build wrote, is `Copy`; `None` for any other.

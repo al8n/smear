@@ -157,7 +157,8 @@ impl Render<'_> {
 
   /// The path to the interface `def`'s value enum, or `None` when it has none.
   pub(crate) fn value(&self, def: DefId) -> Option<Path> {
-    self.beside(def, self.names.value(def)?)
+    let elsewhere = self.tree.value_elsewhere(def).cloned();
+    elsewhere.or_else(|| self.beside(def, self.names.value(def)?))
   }
 
   /// The path to the interface `def`'s extension trait, or `None` when it has none.

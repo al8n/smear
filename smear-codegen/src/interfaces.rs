@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use smear_compiler::graphqlx::{Def, DefId, DefKind, MemberId, Model, TyKind, TypeExprId};
 
 use crate::{
+  WrittenDef,
   options::InterfaceOptions,
   outline::{Outline, Place},
   types::Seen,
@@ -33,6 +34,8 @@ pub(crate) enum NoValue {
   /// This object implements it, and this tree does not write the object: the plan skips it, or its item
   /// is elsewhere.
   NotHere(DefId),
+  /// The run that wrote the interface gives it none, for a reason that its record holds.
+  There,
 }
 
 /// An interface with fields, as the tree writes it.
@@ -55,6 +58,9 @@ pub(crate) struct Interfaces {
   markers: BTreeMap<DefId, Vec<(DefId, TypeExprId)>>,
   /// The same for the markers that another tree, or another crate, holds.
   markers_elsewhere: BTreeMap<DefId, Vec<(DefId, TypeExprId)>>,
+  /// The interfaces with fields that another run of this build wrote, each with whether it has a value
+  /// enum there. Everything that implements one is found with it.
+  found: BTreeMap<DefId, Result<(), NoValue>>,
 }
 
 impl Interfaces {
@@ -78,7 +84,7 @@ impl Interfaces {
       let named = if def.is_marker() {
         !generic
       } else {
-        place == Place::Here
+        place == Place::Here || place == Place::OtherTree
       };
       named.then_some(place)
     };
@@ -130,20 +136,30 @@ impl Interfaces {
         }
       }
     }
+    let found = model
+      .defs()
+      .into_iter()
+      .filter(|&id| !model.def(id).is_marker() && trait_at(id) == Some(Place::OtherTree))
+      .map(|id| {
+        let value = outline.found(id).and_then(WrittenDef::value_path);
+        (id, value.map(|_| ()).ok_or(NoValue::There))
+      })
+      .collect();
     let mut entries = BTreeMap::new();
     let mut pairs = BTreeSet::new();
     let mut storages = BTreeMap::new();
     for id in model.defs() {
       let object = match outline.in_program(id) {
         Disposition::Emit(Kind::Object) | Disposition::Extern(Kind::Object) => true,
-        Disposition::Emit(Kind::Interface) => false,
+        Disposition::Emit(Kind::Interface) | Disposition::Extern(Kind::Interface) => false,
         _ => continue,
       };
       let def = model.def(id);
       let listed: Vec<Entry> = listed(model, def)
         .filter(|entry| trait_at(entry.interface).is_some())
         .collect();
-      let here = outline.place(id) == Place::Here;
+      let place = outline.place(id);
+      let here = place == Place::Here;
       if object {
         let none = if def.type_params().next().is_some() {
           Err(NoValue::Generic(id))
@@ -163,9 +179,14 @@ impl Interfaces {
           }
         }
       }
-      if here {
-        let both = listed.iter().filter(|entry| written(entry.interface));
+      if matches!(place, Place::Here | Place::OtherTree) {
+        // The outline asked that a found interface and what lists it are of one run.
+        let both = listed
+          .iter()
+          .filter(|entry| trait_at(entry.interface) == Some(place));
         pairs.extend(both.map(|entry| (id, entry.interface)));
+      }
+      if here {
         if object
           && listed
             .iter()
@@ -189,6 +210,7 @@ impl Interfaces {
       storages,
       markers,
       markers_elsewhere,
+      found,
     }
   }
 
@@ -221,6 +243,12 @@ impl Interfaces {
     self.interfaces.contains_key(&def)
   }
 
+  /// Whether `def` is an interface with fields whose trait object a getter here can lend: the tree
+  /// writes its trait, or finds it.
+  pub(crate) fn is_lent(&self, def: DefId) -> bool {
+    self.has_trait(def) || self.found.contains_key(&def)
+  }
+
   /// Whether the tree writes a trait for `def`: an interface with fields or a marker.
   pub(crate) fn is_written(&self, def: DefId) -> bool {
     self.has_trait(def) || self.markers.contains_key(&def)
@@ -229,7 +257,7 @@ impl Interfaces {
   /// Whether the tree can name the trait of `def` where it stands, here or elsewhere: one that a bound
   /// and an entry may name.
   pub(crate) fn is_named(&self, def: DefId) -> bool {
-    self.is_written(def) || self.is_marker_elsewhere(def)
+    self.is_written(def) || self.is_marker_elsewhere(def) || self.found.contains_key(&def)
   }
 
   /// Whether `def` is a marker that another tree, or another crate, holds, and that this one names.
@@ -308,15 +336,18 @@ impl Interfaces {
       .ok()
   }
 
-  /// Whether `interface` has a value enum.
+  /// Whether `interface` has a value enum, here or in the tree it is found in.
   pub(crate) fn value_enum(&self, interface: DefId) -> Result<(), NoValue> {
-    self
+    let here = self
       .interfaces
       .get(&interface)
-      .map_or(Err(NoValue::Off), |interface| interface.value)
+      .map(|interface| interface.value);
+    here
+      .or_else(|| self.found.get(&interface).copied())
+      .unwrap_or(Err(NoValue::Off))
   }
 
-  /// Whether the tree writes a value enum for `def`.
+  /// Whether `def` has a value enum, here or in the tree it is found in.
   pub(crate) fn has_value(&self, def: DefId) -> bool {
     self.value_enum(def).is_ok()
   }

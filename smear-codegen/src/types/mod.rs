@@ -12,7 +12,9 @@ use tokora::diagnostic::Location;
 use vitrina_codegen::ViewSpec;
 
 use crate::{
-  DiagnosticKind, GenCx, Generator, Plan, Position, RoleView, RustType, Shape, TypeInfo,
+  DiagnosticKind, GenCx, Generator, Place, Plan, Position, RoleView, RustType, Shape, TypeInfo,
+  WrittenDef,
+  driver::Tables,
   externs::unsteady_scalar,
   facts::Facts,
   held::Spelling,
@@ -663,14 +665,14 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
 }
 
 /// Whether the getter of an interface's own field of the type `ty_id` lends a trait object: the type is
-/// an interface that the tree writes a trait for, its `!` aside.
+/// an interface that the tree writes or finds a trait for, its `!` aside.
 fn lends_trait_object(cx: &GenCx<'_, '_>, ty_id: TyId) -> bool {
   let TyKind::Named(named) = cx.model().ty(ty_id).kind() else {
     return false;
   };
   let def = named.def();
   let tables = cx.tables();
-  tables.interfaces().has_trait(def) && !tables.routes().seen_by(Reader::Run).is_routed(def)
+  tables.interfaces().is_lent(def) && !tables.routes().seen_by(Reader::Run).is_routed(def)
 }
 
 /// The type of such a field, written at `expr_id`: what the getter lends, which needs no value enum.
@@ -874,8 +876,8 @@ fn map_named(
       );
       None
     }
-    DefKind::Interface => match cx.tables().disposition(def_id) {
-      Disposition::Emit(_) => {
+    DefKind::Interface => match cx.place(def_id) {
+      Place::Here | Place::OtherTree => {
         if let Err(reason) = cx.tables().interfaces().value_enum(def_id) {
           report_no_value_enum(cx, def, reason, at);
           return None;
@@ -885,7 +887,7 @@ fn map_named(
           args: Vec::new(),
         })
       }
-      Disposition::Extern(_) => {
+      Place::OtherCrate => {
         let kind = DiagnosticKind::Unsupported;
         let path = cx.path_to(def_id);
         cx.report(
@@ -897,7 +899,7 @@ fn map_named(
         );
         None
       }
-      _ => {
+      Place::Nowhere => {
         report_no_item(cx, def, at);
         None
       }
@@ -1348,25 +1350,45 @@ fn report_read_both_ways(cx: &mut GenCx<'_, '_>, def: Def<'_>, index: u32, at: L
 /// Reports `smear::codegen::value-enum-required` at `at`, which names the interface `def`, for the
 /// `reason` it has none; for one that never has any, `smear::codegen::unsupported`.
 fn report_no_value_enum(cx: &mut GenCx<'_, '_>, def: Def<'_>, reason: NoValue, at: Location) {
-  let model = cx.model();
+  let why = why_no_value(cx.model(), cx.tables(), def.id(), reason);
+  let (kind, message, help) = if reason == NoValue::Parameters {
+    (
+      DiagnosticKind::Unsupported,
+      format!("`{}` {why}", def.name()),
+      "give the interface no parameter, or map this position with `@repr(lang: \"rust\", type: \
+       \"…\")`",
+    )
+  } else {
+    (
+      DiagnosticKind::ValueEnumRequired,
+      format!(
+        "this position holds a `{}`, which has no value enum: {why}",
+        def.name()
+      ),
+      "turn the value enum on with `InterfaceOptions::with_value_enum`, or map this position with \
+       `@repr(lang: \"rust\", type: \"…\")`",
+    )
+  };
+  cx.report(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(message)
+      .help(help)
+      .build(),
+  );
+}
+
+/// The `reason` that `interface` has no value enum, as a report says it.
+pub(crate) fn why_no_value(
+  model: &Model,
+  tables: &Tables,
+  interface: DefId,
+  reason: NoValue,
+) -> String {
   let name = |id: DefId| model.def(id).name();
-  let why = match reason {
+  match reason {
     NoValue::Parameters => {
-      let kind = DiagnosticKind::Unsupported;
-      cx.report(
-        Diagnostic::builder(kind.code(), at)
-          .severity(kind.severity())
-          .message(format!(
-            "`{}` takes a type parameter, and this release writes no value enum for it",
-            def.name()
-          ))
-          .help(
-            "give the interface no parameter, or map this position with `@repr(lang: \"rust\", type: \
-             \"…\")`",
-          )
-          .build(),
-      );
-      return;
+      String::from("takes a type parameter, and this release writes no value enum for it")
     }
     NoValue::Off => String::from("`InterfaceOptions::with_value_enum` turns it off"),
     NoValue::Generic(object) => {
@@ -1375,9 +1397,9 @@ fn report_no_value_enum(cx: &mut GenCx<'_, '_>, def: Def<'_>, reason: NoValue, a
     NoValue::Held(object) => format!(
       "`{}` implements it, and is held as `{}`",
       name(object),
-      cx.tables().routes().seen_by(Reader::Run).shown(object)
+      tables.routes().seen_by(Reader::Run).shown(object)
     ),
-    NoValue::NotHere(object) => match cx.path_to(object) {
+    NoValue::NotHere(object) => match tables.tree().path_to(model, None, object) {
       Some(path) => format!(
         "`{}` implements it, and its item is at `{}`",
         name(object),
@@ -1388,21 +1410,12 @@ fn report_no_value_enum(cx: &mut GenCx<'_, '_>, def: Def<'_>, reason: NoValue, a
         name(object)
       ),
     },
-  };
-  let kind = DiagnosticKind::ValueEnumRequired;
-  cx.report(
-    Diagnostic::builder(kind.code(), at)
-      .severity(kind.severity())
-      .message(format!(
-        "this position holds a `{}`, which has no value enum: {why}",
-        def.name()
-      ))
-      .help(
-        "turn the value enum on with `InterfaceOptions::with_value_enum`, or map this position with \
-         `@repr(lang: \"rust\", type: \"…\")`",
-      )
-      .build(),
-  );
+    NoValue::There => {
+      let found = tables.outline().found(interface);
+      let why = found.and_then(WrittenDef::no_value).unwrap_or_default();
+      format!("the run that wrote it gives it none, since {why}")
+    }
+  }
 }
 
 /// Reports `smear::codegen::unmapped-type` for a custom scalar with no Rust mapping.

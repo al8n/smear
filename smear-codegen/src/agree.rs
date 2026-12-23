@@ -1,6 +1,6 @@
 //! Whether an item that another run wrote fits this one: both would give it one shape.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use smear_compiler::graphqlx::{
   Cx, Def, DefId, DefKind, Diagnostic, MemberId, MemberKind, Model, Resolution, ValueKind,
@@ -9,9 +9,10 @@ use syn::Type;
 use tokora::diagnostic::Location;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, MemberState, Plan,
+  CodegenOptions, DiagnosticKind, MemberState, Place, Plan,
   facts::canonical,
   held::Spelling,
+  interfaces::listed,
   options::{DeriveKind, reparse},
   outline::{Outline, package_of},
   types::routed_by,
@@ -26,6 +27,8 @@ pub(crate) struct Finder<'f> {
   pub(crate) plan: &'f Plan<'f>,
   /// The definitions that the schema maps, for every run alike.
   pub(crate) mapped: BTreeSet<DefId>,
+  /// The objects and interfaces that list each interface, by id.
+  pub(crate) listers: BTreeMap<DefId, Vec<DefId>>,
 }
 
 impl Finder<'_> {
@@ -37,6 +40,8 @@ impl Finder<'_> {
     let Some(found) = record.def(def.id()) else {
       return;
     };
+    // Nothing here is written of a found interface, so its fields may differ, and their types may not.
+    let interface = def.kind() == DefKind::Interface;
     let mut named = BTreeSet::new();
     for member in found.members() {
       let id = member.id();
@@ -45,7 +50,7 @@ impl Finder<'_> {
       // An input's field and an enum's value cannot be left out, which is reported apart.
       let field = model.member(id).kind() == MemberKind::Field;
       let differs = if field { there == left_out } else { !there };
-      if differs {
+      if differs && !interface {
         cx.report(other_members(model, def, found, id, there));
       }
       if there {
@@ -65,6 +70,50 @@ impl Finder<'_> {
       }
     }
     self.check_derives(cx, found, def);
+    if interface && !def.is_marker() && self.outline.place(def.id()) == Place::OtherTree {
+      self.check_kin(cx, found, def);
+    }
+  }
+
+  /// Reports the first definition, by id, that the found interface `def` is not found with: each
+  /// interface with fields that it lists, and each interface and each object that lists it. The value
+  /// enum there holds the objects of that tree, and an impl here reads none of their fields.
+  fn check_kin(&self, cx: &mut Cx<'_>, found: &WrittenDef, def: Def<'_>) {
+    let model = cx.model();
+    let parents: BTreeSet<DefId> = listed(model, def)
+      .map(|entry| entry.interface)
+      .filter(|&id| !model.def(id).is_marker())
+      .collect();
+    let children = self.listers.get(&def.id()).into_iter().flatten().copied();
+    let kin: BTreeSet<DefId> = parents.iter().copied().chain(children).collect();
+    let lost = kin.into_iter().find(|&id| {
+      #[cfg(test)]
+      crate::steps::tick();
+      let item = matches!(
+        self.outline.in_program(id),
+        Disposition::Emit(_) | Disposition::Extern(_)
+      );
+      let theirs = self.outline.found(id);
+      item && !theirs.is_some_and(|theirs| theirs.is_of_the_run_of(found))
+    });
+    let Some(lost) = lost else {
+      return;
+    };
+    let (name, kin) = (def.name(), model.def(lost).name());
+    let (how, with) = if parents.contains(&lost) {
+      ("it lists", "each one that it extends")
+    } else {
+      ("implements it", "every type that implements it")
+    };
+    cx.report(refusal(
+      def.location(),
+      format!(
+        "`{name}` is found at `{}`, and `{kin}`, which {how}, is not found there: a trait is found with \
+         {with}",
+        found.spelled()
+      ),
+      format!("find `{kin}` there too, or let this run write its own `{name}`"),
+    ));
   }
 
   /// Whether a position that names `def` holds one Rust type in the run of `record` and in this one.
@@ -159,6 +208,23 @@ pub(crate) fn mapped(model: &Model) -> BTreeSet<DefId> {
     .collect()
 }
 
+/// The objects and interfaces that list each interface, by id.
+pub(crate) fn listers(model: &Model) -> BTreeMap<DefId, Vec<DefId>> {
+  let mut out: BTreeMap<DefId, Vec<DefId>> = BTreeMap::new();
+  for id in model.defs() {
+    let def = model.def(id);
+    if !matches!(def.kind(), DefKind::Object | DefKind::Interface) || def.is_marker() {
+      continue;
+    }
+    for entry in listed(model, def) {
+      #[cfg(test)]
+      crate::steps::tick();
+      out.entry(entry.interface).or_default().push(id);
+    }
+  }
+  out
+}
+
 /// A `model-error` at `at`.
 pub(crate) fn refusal(
   at: Location,
@@ -213,10 +279,9 @@ fn other_members(
 /// The report of `def`'s item, which holds `other` by another type than this run would.
 fn other_type(def: Def<'_>, found: &WrittenDef, other: Def<'_>) -> Diagnostic {
   let (name, named) = (def.name(), other.name());
+  // A marker has no Rust type to be held as.
   let find = if other.is_marker() {
     "find"
-  } else if other.kind() == DefKind::Interface {
-    "hold"
   } else {
     "find or hold"
   };

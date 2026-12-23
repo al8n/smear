@@ -47,7 +47,9 @@ use crate::{
 ///    One that a consumer may key a B-tree map or set on derives `PartialOrd` and `Ord`: the
 ///    consumer's tree cannot add them. With this generator, key a B-tree on it in the package, or
 ///    add the two to [`Derives::unit_enums`](crate::Derives::unit_enums).
-/// 5. A union is an enum with a newtype variant for each member, in order.
+/// 5. A union is an enum with one newtype variant for each member, in order, by the name this generator
+///    gives it. A marker is an empty trait of its name. An interface with fields is no part of this: its
+///    value enum holds that crate's own types alone.
 /// 6. It has what the structs that hold it derive: `Debug` and `Clone` at least.
 /// 7. It holds a parameter inline only where the definition does: not where the schema has it in a
 ///    list, a set or a map, or under `@heap`.
