@@ -422,12 +422,12 @@ struct Reach {
 ///
 /// A member, a type occurrence and an application are each reached exactly when the walk covers
 /// the package that wrote it, which is the package of the source its own location is in; a value,
-/// when the walk covers the package that wrote its owner, the member whose default holds it or the
-/// application whose argument holds it; a definition, when the walk covers one of its
-/// contributions; and a module and a package, when the walk covers the package or one of the
-/// definitions it holds is entered. The rows of the four tables the public model answers no range
-/// of are numbered from 0 to the counts the test-support door answers, so over every package this
-/// is each table whole.
+/// when the walk covers the package that wrote its owner, the member or the definition whose default
+/// holds it, the constant whose value it is of, or the application whose argument holds it; a
+/// definition, when the walk covers one of its contributions; and a module and a package, when the
+/// walk covers the package or one of the definitions it holds is entered. The rows of the four
+/// tables the public model answers no range of are numbered from 0 to the counts the test-support
+/// door answers, so over every package this is each table whole.
 ///
 /// A value is read by its owner because a copy of a default that fills an application's argument
 /// is located where the default is written, which may be another package's source than the
@@ -507,10 +507,11 @@ fn must_reach(analysis: &Analysis, packages: Packages) -> Reach {
   }
 }
 
-/// Where the owner of each of the `count` values of `model` is: the member whose default holds it,
-/// or the application whose argument holds it. Each definition's applications, then each of its
-/// direct members, right after each its arguments, a member's default and then its applications;
-/// then the schema's applications; and under each the values it holds.
+/// Where the owner of each of the `count` values of `model` is: the member or the definition whose
+/// default holds it, the constant whose value it is of, or the application whose argument holds it.
+/// Each definition's own value, its applications, and then each of its direct members, right after
+/// each its arguments, a member's default and then its applications; then the schema's
+/// applications; and under each the values it holds.
 ///
 /// # Panics
 ///
@@ -521,6 +522,9 @@ fn owners(model: &Model, count: u32) -> Vec<Location> {
     let definition = model.def(def);
     if let Some(constant) = definition.constant() {
       own(model, &mut owner, constant.value(), definition.location());
+    }
+    if let Some(default) = definition.default() {
+      own(model, &mut owner, default, definition.location());
     }
     for &application in definition.applications() {
       own_arguments(model, &mut owner, application);
@@ -593,11 +597,7 @@ fn own(model: &Model, owner: &mut [Option<Location>], root: ValueId, at: Locatio
       ValueKind::Object(entries) => {
         stack.extend(entries.iter().map(|entry: &ObjectEntry| entry.value()));
       }
-      ValueKind::Variant(variant) => {
-        if let Some(inner) = variant.value() {
-          stack.push(inner);
-        }
-      }
+      ValueKind::Variant(variant) => stack.extend(variant.value()),
       _ => {}
     }
     if let Some(expr) = value.expr() {
