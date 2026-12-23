@@ -4,9 +4,6 @@
 /// does not implement, takes `impl vitrina::Nullness<Scope> for MyType { type NonNull = Self; }`
 /// in this crate, or in the crate that defines `MyType`.
 pub enum Scope {}
-impl ::vitrina::Nullness<self::Scope> for ::core::primitive::i32 {
-    type NonNull = Self;
-}
 pub mod app {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum Color {
@@ -1017,12 +1014,12 @@ pub mod app {
         const OPTION_VIEWER_MUT: ::vitrina::OptionRefMutViewer<Self> = ::vitrina::OptionRefMutViewer::new();
     }
     #[derive(Debug, Clone)]
-    pub struct Comparison<T: ::vitrina::Nullness<super::Scope> > {
-        eq: ::vitrina::Presence<T::NonNull> ,
-        any: ::vitrina::Presence< ::std::vec::Vec<T::NonNull> > ,
-        __phantom: ::core::marker::PhantomData<fn() -> (T, T::NonNull)> ,
+    pub struct Comparison<T> {
+        eq: ::vitrina::Presence<T> ,
+        any: ::vitrina::Presence< ::std::vec::Vec<T> > ,
+        __phantom: ::core::marker::PhantomData<fn() -> (T,)> ,
     }
-    impl<T: ::vitrina::Nullness<super::Scope> > Comparison<T> {
+    impl<T> Comparison<T> {
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
         #[allow(clippy::new_without_default)]
@@ -1041,47 +1038,41 @@ pub mod app {
             Self::__vitrina_ctor_0()
         }
         /// Returns the pinned view of `eq`.
-        pub const fn eq(&self,) -> ::vitrina::Presence< &T::NonNull> {
+        pub const fn eq(&self,) -> ::vitrina::Presence< &T> {
             ::vitrina::Presence::as_ref(&self.eq)
         }
         /// Returns the pinned mutable view of `eq`.
-        pub const fn eq_mut(&mut self,) -> ::vitrina::Presence< &mut T::NonNull> {
+        pub const fn eq_mut(&mut self,) -> ::vitrina::Presence< &mut T> {
             ::vitrina::Presence::as_mut(&mut self.eq)
         }
         /// Returns the pinned view of `eq`.
-        pub const fn eq_ref(&self,) -> ::vitrina::Presence< &T::NonNull> {
+        pub const fn eq_ref(&self,) -> ::vitrina::Presence< &T> {
             ::vitrina::Presence::as_ref(&self.eq)
         }
         /// Returns the pinned mutable view of `eq`.
-        pub const fn eq_ref_mut(&mut self,) -> ::vitrina::Presence< &mut T::NonNull> {
+        pub const fn eq_ref_mut(&mut self,) -> ::vitrina::Presence< &mut T> {
             ::vitrina::Presence::as_mut(&mut self.eq)
         }
         /// Returns `eq` by value, consuming `self`.
-        pub fn into_eq(self,) -> ::vitrina::Presence<T::NonNull> where Self: ::core::marker::Sized {
+        pub fn into_eq(self,) -> ::vitrina::Presence<T> where Self: ::core::marker::Sized {
             self.eq
         }
         /// Sets `eq`.
-        pub fn set_eq(
-            &mut self,
-            __vitrina_value: T::NonNull
-        ) -> &mut Self where T::NonNull: ::core::marker::Sized {
+        pub fn set_eq(&mut self, __vitrina_value: T) -> &mut Self where T: ::core::marker::Sized {
             self.eq = ::vitrina::Presence::Value(__vitrina_value);
             self
         }
         /// Sets `eq` to `value`: absent, null or a value.
-        pub fn maybe_set_eq(
-            &mut self,
-            __vitrina_value: ::vitrina::Presence<T::NonNull>
-        ) -> &mut Self {
+        pub fn maybe_set_eq(&mut self, __vitrina_value: ::vitrina::Presence<T>) -> &mut Self {
             self.eq = __vitrina_value;
             self
         }
         /// Sets `eq` and returns `self`.
         #[must_use]
-        pub fn with_eq(
-            mut self,
-            __vitrina_value: T::NonNull
-        ) -> Self where T::NonNull: ::core::marker::Sized, Self: ::core::marker::Sized {
+        pub fn with_eq(mut self, __vitrina_value: T) -> Self
+        where
+            T: ::core::marker::Sized,
+            Self: ::core::marker::Sized {
             self.eq = ::vitrina::Presence::Value(__vitrina_value);
             self
         }
@@ -1089,7 +1080,7 @@ pub mod app {
         #[must_use]
         pub fn maybe_with_eq(
             mut self,
-            __vitrina_value: ::vitrina::Presence<T::NonNull>
+            __vitrina_value: ::vitrina::Presence<T>
         ) -> Self where Self: ::core::marker::Sized {
             self.eq = __vitrina_value;
             self
@@ -1097,14 +1088,14 @@ pub mod app {
         /// Leaves `eq` out: absent, not null.
         pub fn clear_eq(
             &mut self,
-        ) -> &mut Self where ::vitrina::Presence<T::NonNull> : ::core::default::Default {
+        ) -> &mut Self where ::vitrina::Presence<T> : ::core::default::Default {
             self.eq = ::core::default::Default::default();
             self
         }
         /// Updates `eq` in place with `f`.
         pub fn update_eq(
             &mut self,
-            __vitrina_f: impl ::core::ops::FnOnce(&mut ::vitrina::Presence<T::NonNull>)
+            __vitrina_f: impl ::core::ops::FnOnce(&mut ::vitrina::Presence<T>)
         ) -> &mut Self {
             __vitrina_f(&mut self.eq);
             self
@@ -1115,7 +1106,7 @@ pub mod app {
             mut self,
         ) -> Self
         where
-            ::vitrina::Presence<T::NonNull> : ::core::default::Default,
+            ::vitrina::Presence<T> : ::core::default::Default,
             Self: ::core::marker::Sized {
             self.eq = ::core::default::Default::default();
             self
@@ -1123,46 +1114,40 @@ pub mod app {
         /// Takes `eq` out and leaves it absent.
         pub fn take_eq(
             &mut self,
-        ) -> ::vitrina::Presence<T::NonNull>
-        where
-            ::vitrina::Presence<T::NonNull> : ::core::default::Default {
+        ) -> ::vitrina::Presence<T> where ::vitrina::Presence<T> : ::core::default::Default {
             ::core::mem::take(&mut self.eq)
         }
         /// Returns the pinned view of `any`.
-        pub fn any(&self,) -> ::vitrina::Presence< &[T::NonNull]> {
+        pub fn any(&self,) -> ::vitrina::Presence< &[T]> {
             ::vitrina::Presence::as_deref(&self.any)
         }
         /// Returns the pinned mutable view of `any`.
-        pub const fn any_mut(
-            &mut self,
-        ) -> ::vitrina::Presence< &mut ::std::vec::Vec<T::NonNull> > {
+        pub const fn any_mut(&mut self,) -> ::vitrina::Presence< &mut ::std::vec::Vec<T> > {
             ::vitrina::Presence::as_mut(&mut self.any)
         }
         /// Returns the pinned view of `any`.
-        pub const fn any_ref(&self,) -> ::vitrina::Presence< & ::std::vec::Vec<T::NonNull> > {
+        pub const fn any_ref(&self,) -> ::vitrina::Presence< & ::std::vec::Vec<T> > {
             ::vitrina::Presence::as_ref(&self.any)
         }
         /// Returns the pinned mutable view of `any`.
-        pub const fn any_ref_mut(
-            &mut self,
-        ) -> ::vitrina::Presence< &mut ::std::vec::Vec<T::NonNull> > {
+        pub const fn any_ref_mut(&mut self,) -> ::vitrina::Presence< &mut ::std::vec::Vec<T> > {
             ::vitrina::Presence::as_mut(&mut self.any)
         }
         /// Returns `any` by value, consuming `self`.
         pub fn into_any(
             self,
-        ) -> ::vitrina::Presence< ::std::vec::Vec<T::NonNull> > where Self: ::core::marker::Sized {
+        ) -> ::vitrina::Presence< ::std::vec::Vec<T> > where Self: ::core::marker::Sized {
             self.any
         }
         /// Sets `any`.
-        pub fn set_any(&mut self, __vitrina_value: ::std::vec::Vec<T::NonNull>) -> &mut Self {
+        pub fn set_any(&mut self, __vitrina_value: ::std::vec::Vec<T>) -> &mut Self {
             self.any = ::vitrina::Presence::Value(__vitrina_value);
             self
         }
         /// Sets `any` to `value`: absent, null or a value.
         pub fn maybe_set_any(
             &mut self,
-            __vitrina_value: ::vitrina::Presence< ::std::vec::Vec<T::NonNull> >
+            __vitrina_value: ::vitrina::Presence< ::std::vec::Vec<T> >
         ) -> &mut Self {
             self.any = __vitrina_value;
             self
@@ -1171,7 +1156,7 @@ pub mod app {
         #[must_use]
         pub fn with_any(
             mut self,
-            __vitrina_value: ::std::vec::Vec<T::NonNull>
+            __vitrina_value: ::std::vec::Vec<T>
         ) -> Self where Self: ::core::marker::Sized {
             self.any = ::vitrina::Presence::Value(__vitrina_value);
             self
@@ -1180,7 +1165,7 @@ pub mod app {
         #[must_use]
         pub fn maybe_with_any(
             mut self,
-            __vitrina_value: ::vitrina::Presence< ::std::vec::Vec<T::NonNull> >
+            __vitrina_value: ::vitrina::Presence< ::std::vec::Vec<T> >
         ) -> Self where Self: ::core::marker::Sized {
             self.any = __vitrina_value;
             self
@@ -1188,18 +1173,14 @@ pub mod app {
         /// Leaves `any` out: absent, not null.
         pub fn clear_any(
             &mut self,
-        ) -> &mut Self
-        where
-            ::vitrina::Presence< ::std::vec::Vec<T::NonNull> > : ::core::default::Default {
+        ) -> &mut Self where ::vitrina::Presence< ::std::vec::Vec<T> > : ::core::default::Default {
             self.any = ::core::default::Default::default();
             self
         }
         /// Updates `any` in place with `f`.
         pub fn update_any(
             &mut self,
-            __vitrina_f: impl ::core::ops::FnOnce(
-                &mut ::vitrina::Presence< ::std::vec::Vec<T::NonNull> >
-            )
+            __vitrina_f: impl ::core::ops::FnOnce(&mut ::vitrina::Presence< ::std::vec::Vec<T> >)
         ) -> &mut Self {
             __vitrina_f(&mut self.any);
             self
@@ -1210,7 +1191,7 @@ pub mod app {
             mut self,
         ) -> Self
         where
-            ::vitrina::Presence< ::std::vec::Vec<T::NonNull> > : ::core::default::Default,
+            ::vitrina::Presence< ::std::vec::Vec<T> > : ::core::default::Default,
             Self: ::core::marker::Sized {
             self.any = ::core::default::Default::default();
             self
@@ -1218,13 +1199,13 @@ pub mod app {
         /// Takes `any` out and leaves it absent.
         pub fn take_any(
             &mut self,
-        ) -> ::vitrina::Presence< ::std::vec::Vec<T::NonNull> >
+        ) -> ::vitrina::Presence< ::std::vec::Vec<T> >
         where
-            ::vitrina::Presence< ::std::vec::Vec<T::NonNull> > : ::core::default::Default {
+            ::vitrina::Presence< ::std::vec::Vec<T> > : ::core::default::Default {
             ::core::mem::take(&mut self.any)
         }
     }
-    impl<T: ::vitrina::Nullness<super::Scope> > ::vitrina::Viewable for Comparison<T> {
+    impl<T> ::vitrina::Viewable for Comparison<T> {
         type View<'a> = &'a Self where Self: 'a;
         type Ref<'a> = &'a Self where Self: 'a;
         fn view(&self) -> <Self as ::vitrina::Viewable> ::View<'_> {
@@ -1234,7 +1215,7 @@ pub mod app {
             self
         }
     }
-    impl<T: ::vitrina::Nullness<super::Scope> > ::vitrina::ViewableMut for Comparison<T> {
+    impl<T> ::vitrina::ViewableMut for Comparison<T> {
         type ViewMut<'a> = &'a mut Self where Self: 'a;
         type RefMut<'a> = &'a mut Self where Self: 'a;
         fn view_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::ViewMut<'_> {
@@ -1244,29 +1225,25 @@ pub mod app {
             self
         }
     }
-    impl<T: ::vitrina::Nullness<super::Scope> > ::vitrina::ConstViewable
-    for Comparison<T> {
+    impl<T> ::vitrina::ConstViewable for Comparison<T> {
         type Viewer = ::vitrina::RefViewer<Self> ;
         const VIEWER: ::vitrina::RefViewer<Self> = ::vitrina::RefViewer::new();
     }
-    impl<T: ::vitrina::Nullness<super::Scope> > ::vitrina::ConstViewableMut
-    for Comparison<T> {
+    impl<T> ::vitrina::ConstViewableMut for Comparison<T> {
         type ViewerMut = ::vitrina::RefMutViewer<Self> ;
         const VIEWER_MUT: ::vitrina::RefMutViewer<Self> = ::vitrina::RefMutViewer::new();
     }
-    impl<T: ::vitrina::Nullness<super::Scope> > ::vitrina::ConstOptionViewable
-    for Comparison<T> {
+    impl<T> ::vitrina::ConstOptionViewable for Comparison<T> {
         type OptionViewer = ::vitrina::OptionRefViewer<Self> ;
         const OPTION_VIEWER: ::vitrina::OptionRefViewer<Self> = ::vitrina::OptionRefViewer::new();
     }
-    impl<T: ::vitrina::Nullness<super::Scope> > ::vitrina::ConstOptionViewableMut
-    for Comparison<T> {
+    impl<T> ::vitrina::ConstOptionViewableMut for Comparison<T> {
         type OptionViewerMut = ::vitrina::OptionRefMutViewer<Self> ;
         const OPTION_VIEWER_MUT: ::vitrina::OptionRefMutViewer<Self> = ::vitrina::OptionRefMutViewer::new();
     }
     #[derive(Debug, Clone)]
     pub struct Filter {
-        count: ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > ,
+        count: ::core::option::Option<super::app::Comparison< ::core::primitive::i32> > ,
         patch: super::app::Patch,
     }
     impl Filter {
@@ -1295,43 +1272,43 @@ pub mod app {
         /// Returns `count` as an `Option` of a reference.
         pub const fn count(
             &self,
-        ) -> ::core::option::Option< &super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > {
-            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > >();
+        ) -> ::core::option::Option< &super::app::Comparison< ::core::primitive::i32> > {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::primitive::i32> > >();
             ::core::option::Option::as_ref(&self.count)
         }
         /// Returns `count` as an `Option` of a mutable reference.
         pub const fn count_mut(
             &mut self,
-        ) -> ::core::option::Option< &mut super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > {
-            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > >();
+        ) -> ::core::option::Option< &mut super::app::Comparison< ::core::primitive::i32> > {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::primitive::i32> > >();
             ::core::option::Option::as_mut(&mut self.count)
         }
         /// Returns `count` as an `Option` of a reference.
         pub const fn count_ref(
             &self,
-        ) -> ::core::option::Option< &super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > {
-            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > >();
+        ) -> ::core::option::Option< &super::app::Comparison< ::core::primitive::i32> > {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::primitive::i32> > >();
             ::core::option::Option::as_ref(&self.count)
         }
         /// Returns `count` as an `Option` of a mutable reference.
         pub const fn count_ref_mut(
             &mut self,
-        ) -> ::core::option::Option< &mut super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > {
-            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > >();
+        ) -> ::core::option::Option< &mut super::app::Comparison< ::core::primitive::i32> > {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::primitive::i32> > >();
             ::core::option::Option::as_mut(&mut self.count)
         }
         /// Returns `count` by value, consuming `self`.
         pub fn into_count(
             self,
-        ) -> ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > {
+        ) -> ::core::option::Option<super::app::Comparison< ::core::primitive::i32> > {
             self.count
         }
         /// Sets `count`.
         pub fn set_count(
             &mut self,
-            __vitrina_value: super::app::Comparison< ::core::option::Option< ::core::primitive::i32> >
+            __vitrina_value: super::app::Comparison< ::core::primitive::i32>
         ) -> &mut Self {
-            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > >();
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::primitive::i32> > >();
             self.count = ::core::option::Option::Some(__vitrina_value);
             self
         }
@@ -1339,15 +1316,15 @@ pub mod app {
         #[must_use]
         pub fn with_count(
             mut self,
-            __vitrina_value: super::app::Comparison< ::core::option::Option< ::core::primitive::i32> >
+            __vitrina_value: super::app::Comparison< ::core::primitive::i32>
         ) -> Self {
-            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > >();
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::primitive::i32> > >();
             self.count = ::core::option::Option::Some(__vitrina_value);
             self
         }
         /// Clears `count`.
         pub fn clear_count(&mut self,) -> &mut Self {
-            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > >();
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::primitive::i32> > >();
             self.count = ::core::option::Option::None;
             self
         }
@@ -1355,7 +1332,7 @@ pub mod app {
         pub fn update_count(
             &mut self,
             __vitrina_f: impl ::core::ops::FnOnce(
-                &mut ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > >
+                &mut ::core::option::Option<super::app::Comparison< ::core::primitive::i32> >
             )
         ) -> &mut Self {
             __vitrina_f(&mut self.count);
@@ -1364,9 +1341,9 @@ pub mod app {
         /// Sets `count` to `value` (or `None` to clear it).
         pub fn maybe_set_count(
             &mut self,
-            __vitrina_value: ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > >
+            __vitrina_value: ::core::option::Option<super::app::Comparison< ::core::primitive::i32> >
         ) -> &mut Self {
-            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > >();
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::primitive::i32> > >();
             self.count = __vitrina_value;
             self
         }
@@ -1374,23 +1351,23 @@ pub mod app {
         #[must_use]
         pub fn maybe_with_count(
             mut self,
-            __vitrina_value: ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > >
+            __vitrina_value: ::core::option::Option<super::app::Comparison< ::core::primitive::i32> >
         ) -> Self {
-            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > >();
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::primitive::i32> > >();
             self.count = __vitrina_value;
             self
         }
         /// Clears `count` and returns `self`.
         #[must_use]
         pub fn without_count(mut self,) -> Self {
-            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > >();
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Comparison< ::core::primitive::i32> > >();
             self.count = ::core::option::Option::None;
             self
         }
         /// Takes `count` out, leaving its default value.
         pub fn take_count(
             &mut self,
-        ) -> ::core::option::Option<super::app::Comparison< ::core::option::Option< ::core::primitive::i32> > > {
+        ) -> ::core::option::Option<super::app::Comparison< ::core::primitive::i32> > {
             ::core::mem::take(&mut self.count)
         }
         /// Returns a reference to `patch`.

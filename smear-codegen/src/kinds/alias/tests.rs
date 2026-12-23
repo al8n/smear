@@ -147,7 +147,7 @@ fn an_alias_rust_cannot_write_is_left_out() {
       "does not name its type parameter `T`",
     ),
     ("type Ids = Mark", "`Mark`, a marker"),
-    ("type Ids = [Holder<Int>]", "no value enum"),
+    ("type Ids<T> = [Holder<T>]", "no value enum"),
   ] {
     let text = format!("interface Mark @marker\ninterface Holder<T> {{ v: T }}\n{alias}\n");
     let output = run(&text);
