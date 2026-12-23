@@ -1128,9 +1128,10 @@ fn a_missing_struct_says_why() {
       assert!(report.contains(wanted), "{report}");
     }
   };
+  // In the list's order: by the text, for reports of one place and one code.
   let why = [
-    "`User.id` takes no argument",
     "`Skipped` has no item in this run",
+    "`User.id` takes no argument",
     "this run writes no struct for the arguments of `User.orders`",
   ];
   let (answers, reports) = ask(true);

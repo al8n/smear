@@ -422,15 +422,16 @@ fn with_base(text: &str, options: &CodegenOptions) -> Output {
 #[test]
 fn a_presence_among_the_arguments() {
   let text = "type Q { f(a: Int @rust(presence: true)): Int }\n";
-  let items = app(silent(&with_base(text, &on())));
+  let output = with_base(text, &on());
+  let file = silent(&output);
+  let items = app(file);
   assert_eq!(
     type_of(struct_named(&items, "QFArgs"), "a"),
     "::vitrina::Presence<::core::primitive::i32>"
   );
-  let new = new_of(&items, "QFArgs");
-  assert!(new.sig.inputs.is_empty());
-  let body = new.to_token_stream().to_string().replace(' ', "");
-  assert!(body.contains("::vitrina::Presence::Absent"), "{body}");
+  assert!(new_of(&items, "QFArgs").sig.inputs.is_empty());
+  // The value stands in a function that `new` calls.
+  assert!(file.contains("::vitrina::Presence::Absent"), "{file}");
   silent(&with_base(text, &waive_query_root()));
 }
 

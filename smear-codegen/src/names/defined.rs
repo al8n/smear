@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, Model, ModuleId};
+use smear_compiler::graphqlx::{Cx, Diagnostic, Model, ModuleId};
 use syn::{Attribute, Fields, Ident, ImplItem, Item, Type, ext::IdentExt};
 use tokora::diagnostic::Location;
 
