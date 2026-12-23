@@ -7,9 +7,6 @@ pub enum Scope {}
 impl ::vitrina::Nullness<self::Scope> for self::app::User {
     type NonNull = Self;
 }
-impl ::vitrina::Nullness<self::Scope> for self::app::Repo {
-    type NonNull = Self;
-}
 pub mod app {
     /// Someone.
     #[derive(Debug, Clone)]
@@ -886,18 +883,18 @@ pub mod app {
     }
     #[derive(Debug, Clone)]
     #[allow(clippy::large_enum_variant)]
-    pub enum Either<A: ::vitrina::Nullness<super::Scope> , B: ::vitrina::Nullness<super::Scope> > {
-        A(A::NonNull),
-        B(B::NonNull),
+    pub enum Either<A, B> {
+        A(A),
+        B(B),
     }
     #[allow(clippy::large_enum_variant)]
-    impl<A: ::vitrina::Nullness<super::Scope> , B: ::vitrina::Nullness<super::Scope> > Either<A, B> {
+    impl<A, B> Either<A, B> {
         /// Returns whether `self` is `A`.
         pub const fn is_a(&self,) -> ::core::primitive::bool {
             ::core::matches!(self, Self::A(..))
         }
         /// Returns the payload of `A`, panicking on any other variant.
-        pub fn unwrap_a(self,) -> A::NonNull {
+        pub fn unwrap_a(self,) -> A {
             match self {
                 Self::A(__vitrina_value) => __vitrina_value,
                 ref __vitrina_other => ::core::panic!(
@@ -907,35 +904,35 @@ pub mod app {
             }
         }
         /// Returns a reference to the payload of `A`, panicking on any other variant.
-        pub const fn unwrap_a_ref(&self,) -> &A::NonNull {
+        pub const fn unwrap_a_ref(&self,) -> &A {
             match *self {
                 Self::A(ref __vitrina_value) => __vitrina_value,
                 _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
             }
         }
         /// Returns a mutable reference to the payload of `A`, panicking on any other variant.
-        pub const fn unwrap_a_mut(&mut self,) -> &mut A::NonNull {
+        pub const fn unwrap_a_mut(&mut self,) -> &mut A {
             match *self {
                 Self::A(ref mut __vitrina_value) => __vitrina_value,
                 _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
             }
         }
         /// Returns the payload of `A`, or `Err(self)` on any other variant.
-        pub fn try_unwrap_a(self,) -> ::core::result::Result<A::NonNull, Self> {
+        pub fn try_unwrap_a(self,) -> ::core::result::Result<A, Self> {
             match self {
                 Self::A(__vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
                 __vitrina_other => ::core::result::Result::Err(__vitrina_other),
             }
         }
         /// Returns a reference to the payload of `A`, or `Err(self)` on any other variant.
-        pub const fn try_unwrap_a_ref(&self,) -> ::core::result::Result< &A::NonNull, &Self> {
+        pub const fn try_unwrap_a_ref(&self,) -> ::core::result::Result< &A, &Self> {
             match *self {
                 Self::A(ref __vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
                 _ => ::core::result::Result::Err(self),
             }
         }
         /// Returns a mutable reference to the payload of `A`, or `Err(self)` on any other variant.
-        pub const fn try_unwrap_a_mut(&mut self,) -> ::core::result::Result< &mut A::NonNull, &mut Self> {
+        pub const fn try_unwrap_a_mut(&mut self,) -> ::core::result::Result< &mut A, &mut Self> {
             match *self {
                 Self::A(ref mut __vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
                 _ => ::core::result::Result::Err(self),
@@ -946,7 +943,7 @@ pub mod app {
             ::core::matches!(self, Self::B(..))
         }
         /// Returns the payload of `B`, panicking on any other variant.
-        pub fn unwrap_b(self,) -> B::NonNull {
+        pub fn unwrap_b(self,) -> B {
             match self {
                 Self::B(__vitrina_value) => __vitrina_value,
                 ref __vitrina_other => ::core::panic!(
@@ -956,35 +953,35 @@ pub mod app {
             }
         }
         /// Returns a reference to the payload of `B`, panicking on any other variant.
-        pub const fn unwrap_b_ref(&self,) -> &B::NonNull {
+        pub const fn unwrap_b_ref(&self,) -> &B {
             match *self {
                 Self::B(ref __vitrina_value) => __vitrina_value,
                 _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
             }
         }
         /// Returns a mutable reference to the payload of `B`, panicking on any other variant.
-        pub const fn unwrap_b_mut(&mut self,) -> &mut B::NonNull {
+        pub const fn unwrap_b_mut(&mut self,) -> &mut B {
             match *self {
                 Self::B(ref mut __vitrina_value) => __vitrina_value,
                 _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
             }
         }
         /// Returns the payload of `B`, or `Err(self)` on any other variant.
-        pub fn try_unwrap_b(self,) -> ::core::result::Result<B::NonNull, Self> {
+        pub fn try_unwrap_b(self,) -> ::core::result::Result<B, Self> {
             match self {
                 Self::B(__vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
                 __vitrina_other => ::core::result::Result::Err(__vitrina_other),
             }
         }
         /// Returns a reference to the payload of `B`, or `Err(self)` on any other variant.
-        pub const fn try_unwrap_b_ref(&self,) -> ::core::result::Result< &B::NonNull, &Self> {
+        pub const fn try_unwrap_b_ref(&self,) -> ::core::result::Result< &B, &Self> {
             match *self {
                 Self::B(ref __vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
                 _ => ::core::result::Result::Err(self),
             }
         }
         /// Returns a mutable reference to the payload of `B`, or `Err(self)` on any other variant.
-        pub const fn try_unwrap_b_mut(&mut self,) -> ::core::result::Result< &mut B::NonNull, &mut Self> {
+        pub const fn try_unwrap_b_mut(&mut self,) -> ::core::result::Result< &mut B, &mut Self> {
             match *self {
                 Self::B(ref mut __vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
                 _ => ::core::result::Result::Err(self),
@@ -998,40 +995,44 @@ pub mod app {
         }
     }
     #[allow(clippy::large_enum_variant)]
-    impl<A: ::vitrina::Nullness<super::Scope> , B: ::vitrina::Nullness<super::Scope> > ::vitrina::Viewable for Either<A, B> {
+    impl<A, B> ::vitrina::Viewable for Either<A, B> {
         type View<'a> = &'a Self where Self: 'a;
         type Ref<'a> = &'a Self where Self: 'a;
         fn view(&self) -> <Self as ::vitrina::Viewable> ::View<'_> {
             self
         }
-        fn view_ref(&self) -> <Self as ::vitrina::Viewable> ::Ref<'_> { self }
+        fn view_ref(&self) -> <Self as ::vitrina::Viewable> ::Ref<'_> {
+            self
+        }
     }
     #[allow(clippy::large_enum_variant)]
-    impl<A: ::vitrina::Nullness<super::Scope> , B: ::vitrina::Nullness<super::Scope> > ::vitrina::ViewableMut for Either<A, B> {
+    impl<A, B> ::vitrina::ViewableMut for Either<A, B> {
         type ViewMut<'a> = &'a mut Self where Self: 'a;
         type RefMut<'a> = &'a mut Self where Self: 'a;
         fn view_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::ViewMut<'_> {
             self
         }
-        fn view_ref_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::RefMut<'_> { self }
+        fn view_ref_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::RefMut<'_> {
+            self
+        }
     }
     #[allow(clippy::large_enum_variant)]
-    impl<A: ::vitrina::Nullness<super::Scope> , B: ::vitrina::Nullness<super::Scope> > ::vitrina::ConstViewable for Either<A, B> {
+    impl<A, B> ::vitrina::ConstViewable for Either<A, B> {
         type Viewer = ::vitrina::RefViewer<Self> ;
         const VIEWER: ::vitrina::RefViewer<Self> = ::vitrina::RefViewer::new();
     }
     #[allow(clippy::large_enum_variant)]
-    impl<A: ::vitrina::Nullness<super::Scope> , B: ::vitrina::Nullness<super::Scope> > ::vitrina::ConstViewableMut for Either<A, B> {
+    impl<A, B> ::vitrina::ConstViewableMut for Either<A, B> {
         type ViewerMut = ::vitrina::RefMutViewer<Self> ;
         const VIEWER_MUT: ::vitrina::RefMutViewer<Self> = ::vitrina::RefMutViewer::new();
     }
     #[allow(clippy::large_enum_variant)]
-    impl<A: ::vitrina::Nullness<super::Scope> , B: ::vitrina::Nullness<super::Scope> > ::vitrina::ConstOptionViewable for Either<A, B> {
+    impl<A, B> ::vitrina::ConstOptionViewable for Either<A, B> {
         type OptionViewer = ::vitrina::OptionRefViewer<Self> ;
         const OPTION_VIEWER: ::vitrina::OptionRefViewer<Self> = ::vitrina::OptionRefViewer::new();
     }
     #[allow(clippy::large_enum_variant)]
-    impl<A: ::vitrina::Nullness<super::Scope> , B: ::vitrina::Nullness<super::Scope> > ::vitrina::ConstOptionViewableMut for Either<A, B> {
+    impl<A, B> ::vitrina::ConstOptionViewableMut for Either<A, B> {
         type OptionViewerMut = ::vitrina::OptionRefMutViewer<Self> ;
         const OPTION_VIEWER_MUT: ::vitrina::OptionRefMutViewer<Self> = ::vitrina::OptionRefMutViewer::new();
     }
@@ -1390,14 +1391,14 @@ pub mod app {
     #[derive(Debug, Clone)]
     pub struct Shelf {
         hit: ::core::option::Option<super::app::SearchResult> ,
-        pair: super::app::Either< ::core::option::Option<super::app::User> , ::core::option::Option<super::app::Repo> > ,
+        pair: super::app::Either<super::app::User, super::app::Repo> ,
         edge: ::core::option::Option<super::app::Edge< ::core::option::Option<super::app::User> > > ,
     }
     impl Shelf {
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
         const fn __vitrina_ctor_0(
-            __vitrina_pair: super::app::Either< ::core::option::Option<super::app::User> , ::core::option::Option<super::app::Repo> >
+            __vitrina_pair: super::app::Either<super::app::User, super::app::Repo>
         ) -> Self {
             Self {
                 hit: ::core::option::Option::None,
@@ -1408,9 +1409,7 @@ pub mod app {
         /// Creates a new `Shelf`.
         ///
         /// Parameters follow the field order of the schema; reordering fields of the same Rust type changes the argument order without a compile error.
-        pub const fn new(
-            pair: super::app::Either< ::core::option::Option<super::app::User> , ::core::option::Option<super::app::Repo> >
-        ) -> Self {
+        pub const fn new(pair: super::app::Either<super::app::User, super::app::Repo>) -> Self {
             Self::__vitrina_ctor_0(pair)
         }
         /// Returns `hit` as an `Option` of a reference.
@@ -1499,35 +1498,29 @@ pub mod app {
             ::core::mem::take(&mut self.hit)
         }
         /// Returns a reference to `pair`.
-        pub const fn pair(&self,) -> &super::app::Either< ::core::option::Option<super::app::User> , ::core::option::Option<super::app::Repo> > {
+        pub const fn pair(&self,) -> &super::app::Either<super::app::User, super::app::Repo> {
             &self.pair
         }
         /// Returns a mutable reference to `pair`.
-        pub const fn pair_mut(
-            &mut self,
-        ) -> &mut super::app::Either< ::core::option::Option<super::app::User> , ::core::option::Option<super::app::Repo> > {
+        pub const fn pair_mut(&mut self,) -> &mut super::app::Either<super::app::User, super::app::Repo> {
             &mut self.pair
         }
         /// Returns a reference to `pair`.
-        pub const fn pair_ref(
-            &self,
-        ) -> &super::app::Either< ::core::option::Option<super::app::User> , ::core::option::Option<super::app::Repo> > {
+        pub const fn pair_ref(&self,) -> &super::app::Either<super::app::User, super::app::Repo> {
             &self.pair
         }
         /// Returns a mutable reference to `pair`.
-        pub const fn pair_ref_mut(
-            &mut self,
-        ) -> &mut super::app::Either< ::core::option::Option<super::app::User> , ::core::option::Option<super::app::Repo> > {
+        pub const fn pair_ref_mut(&mut self,) -> &mut super::app::Either<super::app::User, super::app::Repo> {
             &mut self.pair
         }
         /// Returns `pair` by value, consuming `self`.
-        pub fn into_pair(self,) -> super::app::Either< ::core::option::Option<super::app::User> , ::core::option::Option<super::app::Repo> > {
+        pub fn into_pair(self,) -> super::app::Either<super::app::User, super::app::Repo> {
             self.pair
         }
         /// Sets `pair`.
         pub fn set_pair(
             &mut self,
-            __vitrina_value: super::app::Either< ::core::option::Option<super::app::User> , ::core::option::Option<super::app::Repo> >
+            __vitrina_value: super::app::Either<super::app::User, super::app::Repo>
         ) -> &mut Self {
             self.pair = __vitrina_value;
             self
@@ -1536,7 +1529,7 @@ pub mod app {
         #[must_use]
         pub fn with_pair(
             mut self,
-            __vitrina_value: super::app::Either< ::core::option::Option<super::app::User> , ::core::option::Option<super::app::Repo> >
+            __vitrina_value: super::app::Either<super::app::User, super::app::Repo>
         ) -> Self {
             self.pair = __vitrina_value;
             self
@@ -1545,7 +1538,7 @@ pub mod app {
         pub fn update_pair(
             &mut self,
             __vitrina_f: impl ::core::ops::FnOnce(
-                &mut super::app::Either< ::core::option::Option<super::app::User> , ::core::option::Option<super::app::Repo> >
+                &mut super::app::Either<super::app::User, super::app::Repo>
             )
         ) -> &mut Self {
             __vitrina_f(&mut self.pair);

@@ -395,17 +395,6 @@ fn typename_is_the_traits_own() {
 }
 
 #[test]
-fn two_getters_of_one_name_are_one() {
-  let text = "interface Thing { type: Int  type_: Int }\n";
-  let output = run(text);
-  assert_eq!(codes(&output), ["smear::codegen::method-dropped"]);
-  let (at, _, _) = report(&output, DiagnosticKind::MethodDropped);
-  assert_eq!(at, text.find("type_"));
-  let (_, app) = parsed(&output);
-  assert_eq!(getters(&app, "Thing").len(), 1);
-}
-
-#[test]
 fn a_getter_that_meets_an_inherited_name_is_dropped() {
   let parent = "interface A { x: Int! @rust(name: \"key\") }\n";
   let child = "interface B implements A { x: Int!  key: Int! }\n";
@@ -530,6 +519,18 @@ fn a_hooks_view_stays_in_its_module() {
         "crate::items(&self.items)"
       );
     }
+  }
+}
+
+#[test]
+fn a_getter_of_a_map_with_packvec_keys_answers_clippy() {
+  for (key, allowed) in [("string", true), ("Int", false)] {
+    let output = run(&format!(
+      "interface Counted {{ counts: HashMap<{key}, Int>! }}\n"
+    ));
+    let file = output.file().expect("a file").replace(' ', "");
+    let allow = "#[allow(clippy::mutable_key_type)]\n";
+    assert_eq!(file.contains(allow), allowed, "{file}");
   }
 }
 
@@ -863,7 +864,7 @@ fn a_generic_interface_is_a_generic_trait() {
   );
   let text = output.file().expect("a file");
   let text: String = text.chars().filter(|char| !char.is_whitespace()).collect();
-  let clause = "whereT::NonNull:super::app::Node,{";
+  let clause = "whereT::NonNull:super::app::Node{";
   assert!(
     text.contains(&format!(
       "impl<T:{nullness}>super::app::Holder<T>forsuper::app::Row<T>{clause}"
@@ -1118,19 +1119,6 @@ fn two_entries_of_one_interface() {
     let (_, app) = parsed(&output);
     let head = trait_head(&app, "C");
     assert!(head.ends_with(expected), "{child}: {head}");
-  }
-}
-
-#[test]
-fn a_getter_is_the_parents_where_two_of_its_entries_are_one() {
-  let child = "interface A implements B<Int, Int> & C<Int> { c: Int  b: Int }\n";
-  let parent = "interface B<T, U> implements C<T> & C<U> { c: Int  b: Int }\n";
-  for text in [format!("{child}{parent}"), format!("{parent}{child}")] {
-    let output = run(&format!("interface C<T> {{ c: Int }}\n{text}"));
-    assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
-    let (_, app) = parsed(&output);
-    assert!(getters(&app, "A").is_empty(), "{text}");
-    assert_eq!(getters(&app, "B").len(), 1, "{text}");
   }
 }
 

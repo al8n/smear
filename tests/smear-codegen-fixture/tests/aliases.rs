@@ -1,4 +1,8 @@
 //! The `aliases` tree: a schema's aliases, named by Rust code.
+#![allow(
+  clippy::mutable_key_type,
+  reason = "clippy takes packvec's text for a key that can change"
+)]
 
 use packvec::Utf8Bytes;
 use smear_codegen_fixture::aliases::app::{self, Color, Found, Page, Query, User};

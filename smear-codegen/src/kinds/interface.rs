@@ -19,8 +19,9 @@ use crate::{
     listed,
   },
   kinds::{
-    camel_allow_attr, check_implements, default_impl, deprecated_attr, is_deprecated,
-    needs_snake_allow, object::derives_default, serde, snake_allow_attr, value_enum::add_families,
+    camel_allow_attr, check_implements, default_impl, deprecated_attr, has_packvec_key,
+    is_deprecated, mutable_key_allow_attr, needs_snake_allow, object::derives_default, serde,
+    snake_allow_attr, value_enum::add_families,
   },
   names::{TYPENAME, is_camel_case},
   options::DeriveKind,
@@ -98,6 +99,13 @@ pub(crate) fn default_interface(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
     .any(|getter| needs_snake_allow(&getter.method.to_string()))
   {
     attrs.push(snake_allow_attr());
+  }
+  // clippy reads the signatures that a trait declares, and not those of an impl of it.
+  if getters
+    .iter()
+    .any(|getter| cx.field_type(getter.field).is_some_and(has_packvec_key))
+  {
+    attrs.push(mutable_key_allow_attr());
   }
   for getter in getters.iter() {
     let Ok(answer) = answer(tables, &cx.render(), getter.field, &[]) else {
@@ -494,9 +502,11 @@ fn kept_field<'k>(
   member: MemberId,
   kept: &'k Kept,
 ) -> Option<&'k Ident> {
+  // One with no Rust type has no field, which was reported where the type stands.
+  let recorded = cx.field_type(member)?;
   let trait_ = cx.model().def(interface).name();
   let (message, help) = match kept.get(&member) {
-    Some((ident, ty)) if cx.field_type(member).is_some_and(|held| held.ty() == ty) => {
+    Some((ident, ty)) if recorded.ty() == ty => {
       return Some(ident);
     }
     Some(_) => (
