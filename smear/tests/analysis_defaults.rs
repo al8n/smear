@@ -4055,7 +4055,7 @@ fn a_copy_has_no_head() {
   let model = analysis.model();
   let of = |name: &str| {
     let def = model
-      .lookup(Namespace::Type, &format!("^::app::{name}"))
+      .lookup(Namespace::Type, format!("^::app::{name}"))
       .expect("a type");
     let definition = model.def(def);
     let fields = if definition.kind() == DefKind::InputObject {
