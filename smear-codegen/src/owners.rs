@@ -97,6 +97,19 @@ where
     forward!(self, owner, field(cx, owner, field))
   }
 
+  fn arguments(&self, cx: &mut GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Items {
+    forward!(self, owner, arguments(cx, owner, field))
+  }
+
+  fn argument(
+    &self,
+    cx: &mut GenCx<'_, '_>,
+    owner: Def<'_>,
+    argument: Member<'_>,
+  ) -> Option<FieldModel> {
+    forward!(self, owner, argument(cx, owner, argument))
+  }
+
   fn enum_value(
     &self,
     cx: &mut GenCx<'_, '_>,

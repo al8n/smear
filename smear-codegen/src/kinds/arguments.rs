@@ -36,7 +36,7 @@ pub(crate) fn default_arguments<G: Generator + ?Sized>(
   let arguments = cx.tables().outline().arguments_of(field.id());
   let whose = Whose::Arguments(field.id());
   let (model, _) = with_members(cx, whose, model, arguments, |cx, argument| {
-    cx.default_field(g, owner, argument)
+    g.argument(cx, owner, argument)
   });
   Items::new().with(Item::model(field.location(), ItemModel::Struct(model)))
 }

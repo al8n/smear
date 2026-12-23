@@ -1466,7 +1466,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     }
     for &field in tables.outline().arguments(id) {
       let field = cx.model().member(field);
-      for item in cx.in_hook(|cx| arguments::default_arguments(cx, generator, def, field)) {
+      for item in cx.in_hook(|cx| generator.arguments(cx, def, field)) {
         items.push(item);
       }
     }
