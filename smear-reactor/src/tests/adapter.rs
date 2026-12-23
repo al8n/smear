@@ -262,6 +262,21 @@ async fn a_source_that_fails() {
   assert!(text.ends_with("\r\n0\r\n\r\n"), "{text}");
 }
 
+/// A WebSocket's client is told why.
+#[tokio::test(start_paused = true)]
+async fn a_source_that_fails_on_a_socket() {
+  let site = Site::with(Options::new());
+  let client = socket(&site).await;
+  let breaks = subscribe("1", "subscription { breaks }");
+  client.pipe().send_octets(&breaks);
+  pass(5).await;
+  let text = client.text();
+  assert!(text.contains(r#"{"breaks":2}"#), "{text}");
+  assert!(text.contains(r#""id":"1","type":"error""#), "{text}");
+  assert!(text.contains(r#""message":"broke""#), "{text}");
+  assert!(!text.contains(r#""type":"complete""#), "{text}");
+}
+
 /// The channel wakes the task for what the adapter answers by itself.
 #[tokio::test(start_paused = true)]
 async fn a_source_that_fails_at_once_is_told_at_once() {
