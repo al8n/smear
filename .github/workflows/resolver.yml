@@ -42,8 +42,9 @@ defaults:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # `ci/miri_sb.sh`'s and `ci/miri_tb.sh`'s.
-  MIRI: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check
+  # `ci/miri_sb.sh`'s and `ci/miri_tb.sh`'s. The name is not `MIRI`, which cargo-miri takes for the
+  # path of its program.
+  COMMON_FLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check
 
 jobs:
   controls:
@@ -80,7 +81,7 @@ jobs:
           RUSTFLAGS: -Dwarnings
         run: |
           set +e -uo pipefail
-          export MIRIFLAGS="$MIRI $FLAG"
+          export MIRIFLAGS="$COMMON_FLAGS $FLAG"
           LOG="$(mktemp)"
           cargo +nightly miri test -p smear-resolver --lib --tests 2>&1 | tee "$LOG"
           STATUS=${PIPESTATUS[0]}
@@ -122,8 +123,8 @@ jobs:
           while IFS=';' read -r PLANT MODELS EXPECT; do
             for MODEL in $MODELS; do
               case "$MODEL" in
-                stacked) export MIRIFLAGS="$MIRI" ;;
-                tree) export MIRIFLAGS="$MIRI -Zmiri-tree-borrows" ;;
+                stacked) export MIRIFLAGS="$COMMON_FLAGS" ;;
+                tree) export MIRIFLAGS="$COMMON_FLAGS -Zmiri-tree-borrows" ;;
               esac
               export RUSTFLAGS="-Dwarnings --cfg smear_resolver_plant_$PLANT"
               LOG="$(mktemp)"
