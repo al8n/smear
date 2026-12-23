@@ -268,7 +268,9 @@ impl CodegenOptions {
   /// default: a struct each of whose fields has one, its own or its type's, an enum, and an
   /// interface's value enum, whose definitions write one. Off unless set.
   ///
-  /// With it off, a type's default shows where a value of the schema leans on it, and nowhere else.
+  /// With it off, a type's default shows where a value of the schema leans on it, and nowhere else. A
+  /// struct's is a call of its `Default`, so a value that leans on one is then
+  /// `smear::codegen::unlowered-value`.
   #[inline]
   pub const fn default_impls(&self) -> bool {
     self.default_impls

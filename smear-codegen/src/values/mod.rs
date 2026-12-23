@@ -1317,7 +1317,14 @@ fn dispatch_input_object(
           None => {
             let ty = field_type_at(model, field_id, value.ty())
               .ok_or_else(|| unlowered_value(model, value_id))?;
-            type_default::leaned(cx, ty, recipe, value.location())?
+            // A field written `T!` holds no null, whatever its argument allows.
+            let written = model.member(field_id).ty();
+            let non_null = |id| model.ty(model.type_expr(id).ty()).non_null();
+            if written.is_some_and(non_null) {
+              type_default::named(ty, recipe, value.location())
+            } else {
+              type_default::leaned(cx, ty, recipe, value.location())?
+            }
           }
         });
         continue;
