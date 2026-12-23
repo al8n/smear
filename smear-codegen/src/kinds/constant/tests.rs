@@ -205,6 +205,13 @@ fn a_constants_names_are_values() {
     "{help}"
   );
 
+  // Both cases of a name with no letter are one name, which is the function's.
+  let file = silent(&run("const _1: Int = 1\n"));
+  assert!(
+    file.contains("pubconstfn_1()->::core::primitive::i32{1i32}") && !file.contains("pubconst_1"),
+    "{file}"
+  );
+
   let file = silent(&run("const type: Int = 1\n"));
   assert!(
     file.contains("pubconstTYPE:") && file.contains("pubconstfnr#type()"),

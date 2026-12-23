@@ -115,8 +115,8 @@ pub(crate) struct Names {
 
 /// The names of what a constant is written as.
 pub(crate) struct ConstantNames {
-  /// The `const` item's, in SCREAMING_SNAKE_CASE.
-  pub(crate) item: SafeIdent,
+  /// The `const` item's, in SCREAMING_SNAKE_CASE; `None` where that is the function's too.
+  pub(crate) item: Option<SafeIdent>,
   /// The function's, in snake_case.
   pub(crate) function: SafeIdent,
 }
@@ -610,12 +610,15 @@ fn name_constants(
       collide::no_identifier(cx, def.name(), "constant", at, HELP_CONSTANT);
       continue;
     };
+    // Of a name with no letter, `_1`, the two are one, and the function alone has it.
+    let item = Some(item).filter(|item| item.ident().unraw() != function.ident().unraw());
     let scope = scopes.entry(def.module()).or_default();
     let what = || format!("the constant `{}`", def.name());
-    if scope.claim(cx, &item, what(), at, HELP_CONSTANT)
-      && scope.claim(cx, &function, what(), at, HELP_CONSTANT)
-    {
-      items.insert((def.module(), item.ident().unraw().to_string()), id);
+    let mut names = item.iter().chain([&function]);
+    if names.all(|name| scope.claim(cx, name, what(), at, HELP_CONSTANT)) {
+      if let Some(item) = &item {
+        items.insert((def.module(), item.ident().unraw().to_string()), id);
+      }
       out.insert(id, ConstantNames { item, function });
     }
   }
