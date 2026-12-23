@@ -147,7 +147,7 @@
 //! So `Conn<User>` and `Conn<User!>` are one Rust type. A parameter read both ways has the bound
 //! `vitrina::Nullness<Scope>`, and every Rust type that reaches one has an identity impl in the root
 //! module. A crate cannot implement a trait of another for a type of a third, so an item that is read
-//! both ways takes no argument from another crate.
+//! both ways takes no argument from another crate, or from another tree of this one.
 //!
 //! A new field that reads the parameter the other way changes the item's argument for everyone who
 //! names it, so it is a breaking change of the package.
