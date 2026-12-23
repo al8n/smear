@@ -44,7 +44,11 @@ impl Render<'_> {
         .into_iter()
         .map(|arg| self.ty(arg))
         .collect::<Option<Vec<Type>>>()?;
-      return Some(apply(path, args));
+      return Some(Type::Path(TypePath {
+        attrs: Vec::new(),
+        qself: None,
+        path: apply(path, args),
+      }));
     }
     let Lower::Leaf(leaf) = recipe else {
       return None;
@@ -135,6 +139,22 @@ impl Render<'_> {
     })
   }
 
+  /// The path to the trait of the interface `def`, with `args` for its type parameters; `None` when a
+  /// name or a path is missing.
+  pub(crate) fn trait_(&self, def: DefId, args: &[Rc<Lower>]) -> Option<Path> {
+    let path = self.tree.path_to(self.model, self.from, def)?;
+    self.with_args(path, args)
+  }
+
+  /// `path`, a trait's, with `args` for its type parameters.
+  pub(crate) fn with_args(&self, path: Path, args: &[Rc<Lower>]) -> Option<Path> {
+    let args = args
+      .iter()
+      .map(|arg| self.ty(arg))
+      .collect::<Option<Vec<Type>>>()?;
+    Some(apply(path, args))
+  }
+
   /// The path to the interface `def`'s value enum, or `None` when it has none.
   pub(crate) fn value(&self, def: DefId) -> Option<Path> {
     self.beside(def, self.names.value(def)?)
@@ -170,7 +190,7 @@ fn int(signed: bool, width: u32) -> Ident {
 }
 
 /// `path` with `args`, when there are any, on its last segment.
-fn apply(mut path: Path, args: Vec<Type>) -> Type {
+fn apply(mut path: Path, args: Vec<Type>) -> Path {
   if !args.is_empty()
     && let Some(last) = path.segments.last_mut()
   {
@@ -181,11 +201,7 @@ fn apply(mut path: Path, args: Vec<Type>) -> Type {
       gt_token: Default::default(),
     });
   }
-  Type::Path(TypePath {
-    attrs: Vec::new(),
-    qself: None,
-    path,
-  })
+  path
 }
 
 #[cfg(test)]

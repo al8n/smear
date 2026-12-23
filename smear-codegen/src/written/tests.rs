@@ -733,7 +733,7 @@ fn a_found_item_carries_what_its_run_added() {
 
 #[test]
 fn a_refused_run_has_no_record() {
-  let analysis = one("interface Node<T> { v: T }\n");
+  let analysis = one("interface Node<T> @marker\n");
   let base = Base::new(stating(&[]));
   let generated = record_with(&base, Run::new(&base), &analysis);
   assert!(generated.output().file().is_none() && generated.written().is_none());

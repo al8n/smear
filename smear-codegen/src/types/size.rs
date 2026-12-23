@@ -15,7 +15,7 @@ use crate::{
   DiagnosticKind,
   fragment::LIMIT,
   outline::{Outline, package_of},
-  types::position_repr,
+  types::{generics::generic_traits, position_repr},
   walk::{Disposition, Kind},
 };
 
@@ -111,7 +111,8 @@ impl Sizes {
 
 /// Reports each position of an emitted object, input object, union or constant whose type is not written, and
 /// answers whether there is none: each member with no `@repr(lang: "rust")` of its own, a
-/// union's members, a constant's type, and each type parameter's default. Each answer stays in `sizes`.
+/// union's members, a constant's type, each type parameter's default, and what a bound or an entry
+/// passes to an interface. Each answer stays in `sizes`.
 ///
 /// So is each position of a stated package's definitions, a member that the plan leaves out
 /// included: what others read of them is read from their schema alone.
@@ -129,11 +130,10 @@ pub(crate) fn positions_fit(cx: &mut Cx<'_>, outline: &Outline, sizes: &Sizes) -
     let (Disposition::Emit(kind) | Disposition::Extern(kind)) = disposition else {
       continue;
     };
-    let read = match kind {
-      Kind::Object | Kind::InputObject { .. } | Kind::Union | Kind::Constant => true,
-      Kind::Interface => def.type_params().next().is_none(),
-      _ => false,
-    };
+    let read = matches!(
+      kind,
+      Kind::Object | Kind::InputObject { .. } | Kind::Union | Kind::Constant | Kind::Interface
+    );
     if !read {
       continue;
     }
@@ -145,7 +145,8 @@ pub(crate) fn positions_fit(cx: &mut Cx<'_>, outline: &Outline, sizes: &Sizes) -
       .filter_map(|member| member.ty())
       .chain(def.union_members().iter().copied())
       .chain(def.constant().map(|constant| constant.ty()));
-    for position in defaults.chain(members) {
+    let traits = generic_traits(model, def).map(|(at, _)| at);
+    for position in defaults.chain(members).chain(traits) {
       let position = model.type_expr(position);
       if let Some(excess) = sizes.excess(model, position.ty()) {
         cx.report(refusal(excess, position.location()));

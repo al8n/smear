@@ -1,7 +1,10 @@
 //! The driver (design §3.5): `generate`, the precondition it checks first, and the walk that builds
 //! the tables, calls the hooks, and prints the tree.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  rc::Rc,
+};
 
 use proc_macro2::TokenStream;
 use quote::ToTokens;
@@ -11,7 +14,7 @@ use smear_compiler::graphqlx::{
   UnboundedInstantiation, ValueId, ValueKind, Visitor, visit,
 };
 use syn::{
-  Ident, Type,
+  Ident, Path, Type,
   ext::IdentExt,
   parse::{ParseStream, Parser},
 };
@@ -28,6 +31,7 @@ use crate::{
   interfaces::{
     Interfaces,
     getters::{self, Getters},
+    meet,
     places::ThroughInterfaces,
   },
   kinds::{
@@ -50,10 +54,11 @@ use crate::{
   spans::{Page, SpanKind, SpanTable},
   tree::{self, Tree},
   types::{
-    Reader, Routes,
-    generics::{Generics, emitted_default_flags},
+    self, Reader, Routes,
+    generics::{Generics, emitted_default_flags, generic_traits},
     identity::Identity,
     recursion::Boxes,
+    render::Render,
     size::{self, Sizes},
   },
   values, waivers,
@@ -338,7 +343,8 @@ fn precondition(analysis: &Analysis, options: &CodegenOptions) -> Option<Diagnos
 /// 5. the tree: its tier, and the paths between its items;
 /// 6. the bounded, held-by-value and B-tree-keyed parameters, and those that need a nullable
 ///    argument, once every position's type is known to be of a size that is written: a type past the ceiling is reported, and no table is built;
-/// 7. each position's `RustType`, through `Generator::rust_type`;
+/// 7. each position's `RustType`, through `Generator::rust_type`, and what each bound and entry passes
+///    to a generic interface;
 /// 8. the recursion boxes;
 /// 9. the enums' order;
 /// 10. the method claims;
@@ -379,6 +385,8 @@ pub(crate) struct Tables {
   field_types: BTreeMap<MemberId, RustType>,
   /// Stage 7: the type each member of a union holds.
   union_types: BTreeMap<TypeExprId, RustType>,
+  /// Stage 7: what each bound and entry passes to a generic interface, by its occurrence.
+  trait_args: BTreeMap<TypeExprId, Vec<Rc<Lower>>>,
   /// Stage 7: each constant's type.
   constant_types: BTreeMap<DefId, RustType>,
   /// Stage 11: each constant's value, lowered at its type, or why it has no expression.
@@ -426,6 +434,23 @@ impl Tables {
   /// What a position that names a definition holds in place of its item.
   pub(crate) const fn routes(&self) -> &Routes {
     &self.routes
+  }
+
+  /// What the bound or the entry written at `at` passes to the interface it names: nothing to one with
+  /// no type parameter, and after a report.
+  pub(crate) fn trait_args(&self, at: TypeExprId) -> &[Rc<Lower>] {
+    self.trait_args.get(&at).map_or(&[], Vec::as_slice)
+  }
+
+  /// The path to the trait that the bound or the entry written at `at` names, `of`'s, with its arguments
+  /// as the module `render` writes for spells them; `None` when a name or a type is missing, which was
+  /// reported.
+  pub(crate) fn trait_at(&self, render: &Render<'_>, of: DefId, at: TypeExprId) -> Option<Path> {
+    let args = self.trait_args(at);
+    let count = render.model.def(of).type_params().count();
+    (args.len() == count)
+      .then(|| render.trait_(of, args))
+      .flatten()
   }
 
   /// The interfaces the tree writes, and what lists them.
@@ -1006,6 +1031,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       param_defaults: BTreeMap::new(),
       field_types: BTreeMap::new(),
       union_types: BTreeMap::new(),
+      trait_args: BTreeMap::new(),
       constant_types: BTreeMap::new(),
       constants: BTreeMap::new(),
       identity: Identity::empty(),
@@ -1023,6 +1049,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let mut field_types = BTreeMap::new();
     let mut union_types = BTreeMap::new();
     let mut constant_types = BTreeMap::new();
+    let mut trait_args = BTreeMap::new();
     for id in model.defs() {
       if !(tables.interfaces.has_trait(id)
         || matches!(
@@ -1059,6 +1086,15 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
           union_types.insert(member_id, rust_type);
         }
       }
+      for (at, of) in generic_traits(model, def) {
+        // One that no trait is written for is refused where it stands, or is the plan's to pass over.
+        if tables.interfaces.has_trait(of) {
+          let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
+          if let Some(args) = types::trait_args(&mut gen_cx, at) {
+            trait_args.insert(at, args);
+          }
+        }
+      }
       if def.constant().is_some() {
         let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
         let at = Position::Constant(def);
@@ -1067,14 +1103,14 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         }
       }
     }
+    tables.trait_args = trait_args;
+    let mut gen_cx = GenCx::new(cx, &tables, self.options, None, &self.reports);
+    let again = meet::joined(&mut gen_cx);
+    tables.interfaces.join(&again);
     // Identity `vitrina::Nullness<Scope>` impls collected in Stage-7 first-reached order.
     let identity = Identity::build(
       model,
-      &tables.outline,
-      &tables.sizes,
-      &tables.names,
-      &tables.tree,
-      &tables.generics,
+      &tables,
       &param_defaults,
       &field_types,
       &union_types,

@@ -1,23 +1,22 @@
 //! Identity `vitrina::Nullness<Scope>` impls emitted in the tree's root module after `Scope`
 //! (design §5.4, §10.1; CG3, CG5).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 use quote::quote;
 use smear_compiler::graphqlx::{DefId, MemberId, Model, TypeExprId};
 use syn::{Item, Path, Type, parse_quote};
 
 use crate::{
-  CodegenOptions, RustType, facts,
-  names::Names,
+  CodegenOptions, RustType,
+  driver::Tables,
+  facts,
   outline::Outline,
   rust_type::{Leaf, Lower},
-  tree::Tree,
   types::{
-    generics::Generics,
+    generics::{Generics, generic_traits},
     impls::{Impls, applied_path},
     render::Render,
-    size::Sizes,
   },
   walk::{Disposition, Kind},
 };
@@ -40,22 +39,19 @@ impl Identity {
   )]
   pub(crate) fn build(
     model: &Model,
-    outline: &Outline,
-    sizes: &Sizes,
-    names: &Names,
-    tree: &Tree,
-    generics: &Generics,
+    tables: &Tables,
     param_defaults: &BTreeMap<(DefId, u32), RustType>,
     field_types: &BTreeMap<MemberId, RustType>,
     union_types: &BTreeMap<TypeExprId, RustType>,
     constant_types: &BTreeMap<DefId, RustType>,
     options: &CodegenOptions,
   ) -> Self {
+    let (outline, generics) = (tables.outline(), tables.generics());
     let mut collector = Collector {
       render: Render {
         model,
-        tree,
-        names,
+        tree: tables.tree(),
+        names: tables.names(),
         options,
         from: None,
         qualified: None,
@@ -69,13 +65,12 @@ impl Identity {
       let def = model.def(def_id);
       match outline.disposition(def_id) {
         Disposition::Emit(
-          Kind::Object | Kind::InputObject { .. } | Kind::Union | Kind::Constant,
+          // An interface's getters name the types of its fields.
+          Kind::Object | Kind::InputObject { .. } | Kind::Union | Kind::Constant | Kind::Interface,
         ) => {}
-        // Its getters name the types of its fields.
-        Disposition::Emit(Kind::Interface) if def.type_params().next().is_none() => {}
         _ => continue,
       }
-      let emit_flags = crate::types::generics::emitted_default_flags(model, def, sizes);
+      let emit_flags = crate::types::generics::emitted_default_flags(model, def, tables.sizes());
       // CG4 guarantees emitted parameter defaults only reference strictly earlier parameters, so
       // one forward pass resolves every chained default target in O(n).
       let mut resolved_defaults: Vec<Option<&RustType>> = vec![None; emit_flags.len()];
@@ -127,6 +122,9 @@ impl Identity {
           collector.walk_lower(rt.lower());
         }
       }
+      for (at, of) in generic_traits(model, def) {
+        collector.walk_args(of, tables.trait_args(at));
+      }
     }
 
     let vitrina = options.vitrina();
@@ -138,7 +136,7 @@ impl Identity {
     let body = quote!(
       type NonNull = Self;
     );
-    let items = impls.emit(&render, generics, &nullness, &nullness, &body);
+    let items = impls.emit(&render, tables, &nullness, &body);
     Self { items }
   }
 
@@ -174,21 +172,26 @@ impl Collector<'_> {
         Leaf::Set { member, .. } => {
           self.walk_lower(member);
         }
-        Leaf::Generated { def, args } => {
-          for (idx, arg_lower) in args.iter().enumerate() {
-            if self.generics.is_bounded(*def, idx as u32) {
-              self.record_reached(arg_lower);
-            }
-            self.walk_lower(arg_lower);
-          }
+        Leaf::Generated { def, args } | Leaf::Interface { def, args } => {
+          self.walk_args(*def, args);
         }
-        Leaf::Interface { args, .. } | Leaf::ExternGeneric { args, .. } => {
+        Leaf::ExternGeneric { args, .. } => {
           for arg in args {
             self.walk_lower(arg);
           }
         }
         _ => {}
       },
+    }
+  }
+
+  /// Walks `args`, those of the item or the trait of `def`.
+  fn walk_args(&mut self, def: DefId, args: &[Rc<Lower>]) {
+    for (index, arg) in (0..).zip(args) {
+      if self.generics.is_bounded(def, index) {
+        self.record_reached(arg);
+      }
+      self.walk_lower(arg);
     }
   }
 

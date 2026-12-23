@@ -592,17 +592,17 @@ fn a_btree_key_through_a_parameter_orders_the_enum() {
 }
 
 #[test]
-fn a_bound_waits_for_part_3_and_map_key_is_dropped() {
+fn a_bound_of_a_marker_with_parameters_is_unsupported_and_map_key_is_dropped() {
   // `where K: MapKey` is dropped cleanly.
   let file = generate_parsed("type MapBox<K, V> where K: MapKey { m: HashMap<K, V>! }\n");
   let map_box = find_struct(app_items(&file), "MapBox");
   assert!(map_box.generics.where_clause.is_none());
 
-  // Any other bound (`where T: Node`) is `unsupported` in Part 1.
+  // A marker with type parameters has no trait yet.
   let analysis = analyze(&[(
     "schema.graphqlx",
-    "interface Node { id: ID }\n\
-     type Held<T> where T: Node { item: T }\n",
+    "interface Tag<X> @marker\n\
+     type Held<T> where T: Tag<Int> { item: T }\n",
   )]);
   let output = generate(&analysis, &waive_query_root());
   assert!(output.file().is_none());
@@ -1272,4 +1272,212 @@ fn where_a_tree_stands_does_not_change_it() {
   let alone = written(waive_query_root(), false);
   assert_eq!(written(waive_query_root(), true), alone);
   assert_eq!(written(stating(&[("app", "::x::app")]), false), alone);
+}
+
+/// The generics of the item `name`, a struct, an enum or a trait: its parameters, and its predicates.
+fn declared(items: &[Item], name: &str) -> (String, Vec<String>) {
+  let generics = items
+    .iter()
+    .find_map(|item| match item {
+      Item::Struct(item) if item.ident == name => Some(&item.generics),
+      Item::Enum(item) if item.ident == name => Some(&item.generics),
+      Item::Trait(item) if item.ident == name => Some(&item.generics),
+      _ => None,
+    })
+    .unwrap_or_else(|| panic!("no `{name}`"));
+  let compact = |tokens: &dyn ToTokens| tokens.to_token_stream().to_string().replace(' ', "");
+  let predicates = generics
+    .where_clause
+    .iter()
+    .flat_map(|clause| &clause.predicates)
+    .map(|predicate| compact(predicate))
+    .collect();
+  (compact(generics), predicates)
+}
+
+#[test]
+fn a_bound_stands_on_the_non_null_form() {
+  let nullness = "<T:::vitrina::Nullness<super::Scope>>";
+  let rows: &[(&str, &str, &str, &[&str])] = &[
+    (
+      "type W<T> where T: Node { v: T! }",
+      "W",
+      "<T>",
+      &["T:super::app::Node"],
+    ),
+    (
+      "type W<T> where T: Node { n: Int }",
+      "W",
+      "<T>",
+      &["T:super::app::Node"],
+    ),
+    (
+      "type W<T> where T: Node { v: T }",
+      "W",
+      nullness,
+      &["T::NonNull:super::app::Node"],
+    ),
+    (
+      "type W<T> where T: Same<T> { v: T! }",
+      "W",
+      nullness,
+      &["T::NonNull:super::app::Same<T>"],
+    ),
+    (
+      "type W<T> where T: Same<T!> { v: T! }",
+      "W",
+      "<T>",
+      &["T:super::app::Same<T>"],
+    ),
+    (
+      "type W<T> where T: Edge<T> { v: T! }",
+      "W",
+      "<T>",
+      &["T:super::app::Edge<T>"],
+    ),
+    (
+      "type W<T> where T: Edge<T> { v: T }",
+      "W",
+      nullness,
+      &["T::NonNull:super::app::Edge<T::NonNull>"],
+    ),
+    ("type W<K> where K: MapKey { k: K }", "W", "<K>", &[]),
+    (
+      "type W<T> where T: Node & Mark { v: T! }",
+      "W",
+      "<T>",
+      &["T:super::app::Node", "T:super::app::Mark"],
+    ),
+    (
+      "union E<A> = A where A: Node",
+      "E",
+      "<A>",
+      &["A:super::app::Node"],
+    ),
+    (
+      "input C<T> @oneOf where T: Mark { x: T }",
+      "C",
+      "<T>",
+      &["T:super::app::Mark"],
+    ),
+    (
+      "interface Shape<S> where S: Shape<S> { id: ID }",
+      "Shape",
+      "<S>",
+      &["S:super::app::Shape<S>"],
+    ),
+  ];
+  for &(definition, name, params, predicates) in rows {
+    let file = generate_parsed(&format!(
+      "interface Node {{ id: ID! }}\ninterface Mark @marker\n\
+       interface Same<T> {{ same: Boolean! }}\ninterface Edge<T> {{ node: T! }}\n{definition}\n"
+    ));
+    let (found, clause) = declared(app_items(&file), name);
+    assert_eq!(found, params, "{definition}");
+    assert_eq!(clause, predicates, "{definition}");
+  }
+}
+
+#[test]
+fn a_bound_and_an_entry_read_their_parameters() {
+  use Form::{AsItStands, Both, Plain};
+
+  let rows = &[
+    Row("type W<T> where T: I { n: Int }", &[("W", 0, Plain)]),
+    Row("type W<T> where T: I { v: T }", &[("W", 0, Both)]),
+    Row(
+      "type W<T> implements H<T> { n: Int }",
+      &[("W", 0, AsItStands)],
+    ),
+    Row("type W<T> implements H<T!> { n: Int }", &[("W", 0, Plain)]),
+    Row("type W<T> implements S<T> { v: T! }", &[("W", 0, Plain)]),
+    Row(
+      "type W<T> implements B<T> { v: T!  w: T }",
+      &[("W", 0, Both)],
+    ),
+    Row(
+      "interface C<T> implements S<T> { v: T! }",
+      &[("C", 0, Plain)],
+    ),
+    Row(
+      "interface C<T> implements H<T> { n: Int  v: T! }",
+      &[("C", 0, Both)],
+    ),
+    Row(
+      "type W<T, U> where U: H<T> { u: U! }",
+      &[("W", 0, AsItStands), ("W", 1, Plain)],
+    ),
+    Row(
+      "type W<T> where T: MapKey { v: T }",
+      &[("W", 0, AsItStands)],
+    ),
+  ];
+  for Row(definition, expected) in rows {
+    let analysis = analyze(&[(
+      "schema.graphqlx",
+      &format!(
+        "interface I {{ a: Int }}\ninterface H<T> {{ n: Int }}\ninterface S<T> {{ v: T! }}\n\
+         interface B<T> {{ v: T!  w: T }}\n{definition}\n"
+      ),
+    )]);
+    let (tables, reported) = begin(&analysis, &waive_query_root());
+    assert!(reported.is_empty(), "{definition}: {reported:#?}");
+    let generics = tables.generics();
+    for &(name, index, form) in expected.iter() {
+      let def = def_id(analysis.model(), &format!("^::app::{name}"));
+      let found = match (
+        generics.is_plain(def, index),
+        generics.is_read_both_ways(def, index),
+      ) {
+        (true, _) => Plain,
+        (false, true) => Both,
+        (false, false) => AsItStands,
+      };
+      assert_eq!(found, form, "{definition}: {name}, {index}");
+      assert_eq!(
+        generics.is_bounded(def, index),
+        form == Both,
+        "{definition}"
+      );
+    }
+  }
+
+  // A scalar has no item, so its parameters stand as they are written.
+  let file = generate_parsed(
+    "interface I { a: Int }\ntype User implements I { a: Int }\n\
+     scalar X<T> where T: I @extern(lang: \"rust\", type: \"crate::X\")\ntype Q { x: X<User> }\n",
+  );
+  assert_eq!(
+    struct_fields(find_struct(app_items(&file), "Q"))[0].1,
+    "::core::option::Option<crate::X<::core::option::Option<super::app::User>>>"
+  );
+}
+
+#[test]
+fn a_bound_that_is_not_written_reads_nothing() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "interface Node { id: ID! }\ntype W<T> where T: Node { v: T }\n",
+  )]);
+  let mut plan = Plan::new(&analysis);
+  plan.skip(def_id(analysis.model(), "^::app::Node"));
+  let output = run_with(&Base::new(waive_query_root()), plan, &[], &analysis);
+  assert!(
+    output.diagnostics().is_empty(),
+    "{:#?}",
+    output.diagnostics()
+  );
+  let file = syn::parse_file(output.file().expect("a file")).expect("the file parses");
+  assert_eq!(
+    declared(app_items(&file), "W"),
+    (String::from("<T>"), Vec::new())
+  );
+
+  let app = "type W<T> where T: ^::lib::Mark { v: T }\n";
+  let analysis = analyze_all(&[("app", app), ("lib", "interface Mark @marker\n")]);
+  let output = generate(&analysis, &stating(&[("lib", "::lib_items")]));
+  let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+    panic!("not one report: {:#?}", output.diagnostics());
+  };
+  assert_eq!(report.code(), DiagnosticKind::Unsupported.code());
 }

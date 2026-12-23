@@ -8,9 +8,10 @@ use smear_compiler::graphqlx::DefId;
 use syn::{GenericArgument, Ident, Item, Path, PathArguments, Type, parse_quote};
 
 use crate::{
+  driver::Tables,
   facts::{self, TypeKey, canonical, canonical_path},
   types::{
-    generics::{Generics, impl_params},
+    generics::{camel_params, declare},
     render::Render,
   },
 };
@@ -105,13 +106,12 @@ impl Impls {
   }
 
   /// `impl trait_ for … { body }` for each type, in first-reached order, as `render`'s module spells
-  /// it. `nullness` bounds the type parameters of a generated item that its own item bounds. One with
-  /// a name missing, which was reported, has none.
+  /// it. A generated item's has the bounds of the item. One with a name missing, which was reported,
+  /// has none.
   pub(crate) fn emit(
     self,
     render: &Render<'_>,
-    generics: &Generics,
-    nullness: &Path,
+    tables: &Tables,
     trait_: &Path,
     body: &TokenStream,
   ) -> Vec<Item> {
@@ -119,10 +119,11 @@ impl Impls {
       Some(match entry {
         Pending::Generated(id) => {
           let path = render.tree.path_to(render.model, render.from, id)?;
-          let params = impl_params(render.names, generics, render.model.def(id), nullness)?;
-          let (camel, open) = (params.camel_allow(), params.declared());
-          let applied = params.applied(&path);
-          parse_quote!(#camel impl #open #trait_ for #applied { #body })
+          let def = render.model.def(id);
+          let generics = declare(tables, render, def, false)?;
+          let (open, applied, clause) = generics.split_for_impl();
+          let camel = camel_params(render.names, def);
+          parse_quote!(#camel impl #open #trait_ for #path #applied #clause { #body })
         }
         Pending::Generic { path, args } => {
           let params: Vec<Ident> = (0..args)
