@@ -174,6 +174,13 @@ fn a_constant_is_a_function_and_an_item_where_it_can() {
       "{constant}: no `{function}`: {file}"
     );
     assert_eq!(file.contains("pubconstX:"), item, "{constant}: {file}");
+    // The item of a packvec handle alone carries the allow its type asks for.
+    let allowed = "#[allow(clippy::declare_interior_mutable_const)]pubconstX:";
+    assert_eq!(
+      file.contains(allowed),
+      item && ty.contains("::packvec::"),
+      "{constant}: {file}"
+    );
   }
 
   let text =
