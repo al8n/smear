@@ -4,7 +4,7 @@
 //!
 //! `binding` makes "this operation runs under its own principal, class and schema" a fact of
 //! construction: each value between the question and the open operation has private fields, and is
-//! made in one place out of the value before it. Four facts that argument needs are about the code
+//! made in one place out of the value before it. Five facts that argument needs are about the code
 //! around the module, where its private fields say nothing:
 //!
 //! - **One session.** `Session`, `OpRequest` and `Owned` are public types of `graphql-proto`, so
@@ -13,6 +13,8 @@
 //! - **No answer made up.** `Authorized` has a public constructor and public fields, because the
 //!   application fills it in. The machine writes one out in [`ANSWER_NEW`] alone, and names no
 //!   function of it anywhere.
+//! - **None derived.** A `Clone` or a `Default` that is derived builds one too, and no file spells
+//!   how. So no `derive` stands on `Authorized`, nor on `Ops`.
 //! - **One place that redeems an answer.** Only [`REDEEMED_BY`], where the application's answers
 //!   arrive, names `authenticated`.
 //! - **One ticket counter.** Only [`BUILT_BY`] name `Ops::new`, once each, so a connection counts
@@ -31,7 +33,7 @@
 //! The source is parsed. So prose is not code, and `let Authorized { principal, expires } = answer`
 //! takes an answer apart and builds none. A macro's body is tokens and not syntax: a session type
 //! is read there as anywhere else, and the other watched names are refused, because nothing there
-//! says whether one is built, called or only mentioned.
+//! says whether one is built, called or only mentioned. `Self` is the type it means, there too.
 //!
 //! What the walk does not read is refused as well: a file that does not parse, an `include!`, a
 //! `#[path]`, and a `mod tests;` that is not test-only, since the walk skips the files of that
@@ -62,7 +64,7 @@ use std::{collections::BTreeMap, fs, mem, path::Path};
 use proc_macro2::{TokenStream, TokenTree};
 use syn::{
   Attribute, ExprField, ExprMethodCall, ExprPath, ExprStruct, Ident, ImplItem, ImplItemType, Item,
-  ItemImpl, ItemMod, ItemType, Macro, Member, PatStruct, TraitItem, Type, UseRename,
+  ItemImpl, ItemMod, ItemStruct, ItemType, Macro, Member, PatStruct, TraitItem, Type, UseRename,
   ext::IdentExt as _,
   spanned::Spanned as _,
   visit::{self, Visit},
@@ -480,7 +482,7 @@ impl Walk<'_> {
           .to_owned(),
       );
     }
-    if module.attrs.iter().any(is_moved) {
+    if module.attrs.iter().any(|attribute| says(attribute, "path")) {
       self.refuse(
         "unread",
         line,
@@ -526,12 +528,13 @@ impl Walk<'_> {
       match token {
         TokenTree::Group(group) => self.tokens(group.stream()),
         TokenTree::Ident(ident) => {
-          let name = plain(&ident);
+          let written = plain(&ident);
           let line = line_of(&ident);
           if is_field {
-            self.answer_field("macro", &name, line);
-            self.answer_method("macro", &name, line);
+            self.answer_field("macro", &written, line);
+            self.answer_method("macro", &written, line);
           }
+          let name = self.meant(Some(written.clone())).unwrap_or(written);
           if let Some(name) = one_of(SESSION_TYPES, &name) {
             self.session_type(name, line);
           } else if one_of(self.tree.names(), &name).is_some() {
@@ -616,6 +619,26 @@ impl<'ast> Visit<'ast> for Walk<'_> {
     };
     let line = item.span().start().line;
     self.within(owner, line, |walk| visit::visit_trait_item(walk, item));
+  }
+
+  fn visit_item_struct(&mut self, item: &'ast ItemStruct) {
+    let name = plain(&item.ident);
+    let rule = match name.as_str() {
+      "Authorized" => Some("answer"),
+      "Ops" => Some("ops"),
+      _ => None,
+    };
+    if let Some(rule) = rule
+      && self.tree == Tree::Machine
+      && item.attrs.iter().any(|attribute| says(attribute, "derive"))
+    {
+      self.refuse(
+        rule,
+        line_of(&item.ident),
+        format!("a `derive` stands on `{name}`, and could build one where no rule looks"),
+      );
+    }
+    visit::visit_item_struct(self, item);
   }
 
   fn visit_item_impl(&mut self, item: &'ast ItemImpl) {
@@ -768,15 +791,15 @@ fn is_test_file(file: &str) -> bool {
     .any(|part| matches!(part, "tests" | "tests.rs"))
 }
 
-/// Whether an attribute of a `mod` can say which file it is.
-fn is_moved(attribute: &Attribute) -> bool {
+/// Whether an attribute is `word`, or can be it under a `cfg`.
+fn says(attribute: &Attribute, word: &str) -> bool {
   let path = attribute.path();
-  path.is_ident("path")
+  last(path).as_deref() == Some(word)
     || (path.is_ident("cfg_attr")
       && attribute
         .meta
         .require_list()
-        .is_ok_and(|list| list.tokens.to_string().contains("path")))
+        .is_ok_and(|list| list.tokens.to_string().contains(word)))
 }
 
 fn one_of(names: &'static [&'static str], name: &str) -> Option<&'static str> {
@@ -928,6 +951,22 @@ const BASE: &[(&str, &str)] = &[
   ),
 ];
 
+/// The mints in short, with one attribute on `Authorized` and one on `Ops`.
+macro_rules! mints {
+  ($answer:literal, $ops:literal) => {
+    concat!(
+      "use graphql_proto::{Owned, session::{OpRequest, Session}};\n",
+      $answer,
+      " pub struct Authorized<P> { pub principal: P }\n",
+      "impl<P> Authorized<P> { pub fn new(principal: P) -> Self { Self { principal } } }\n",
+      "pub(crate) fn authenticated() {}\n",
+      $ops,
+      " pub(crate) struct Ops;\n",
+      "impl Ops { fn new() -> Self { Self } }\n",
+    )
+  };
+}
+
 /// One file, added to [`BASE`] or put in place of its own, that turns the census red.
 struct Plant {
   what: &'static str,
@@ -1035,6 +1074,24 @@ const PLANTS: &[Plant] = &[
     rule: "macro",
   },
   Plant {
+    what: "an answer made up in a macro, under `Self`",
+    file: "binding/mod.rs",
+    text: "impl<P> Authorized<P> { fn again(p: P) -> Self { dbg!(Self { principal: p }) } }",
+    rule: "macro",
+  },
+  Plant {
+    what: "an answer that can be cloned",
+    file: "binding/mint.rs",
+    text: mints!("#[derive(Clone)]", ""),
+    rule: "answer",
+  },
+  Plant {
+    what: "an answer that can be cloned under one feature",
+    file: "binding/mint.rs",
+    text: mints!("#[cfg_attr(feature = \"x\", derive(Clone))]", ""),
+    rule: "answer",
+  },
+  Plant {
     what: "an answer imported under another name",
     file: "http/post.rs",
     text: "use crate::binding::Authorized as Answer;",
@@ -1093,6 +1150,18 @@ const PLANTS: &[Plant] = &[
     what: "a counter written out by a second function",
     file: "binding/mod.rs",
     text: "impl<A: App> Ops<A> { fn again(self) -> Self { Self { tickets: START, ..self } } }",
+    rule: "ops",
+  },
+  Plant {
+    what: "a counter written out in a macro, under `Self`",
+    file: "binding/mod.rs",
+    text: "impl<A: App> Ops<A> { fn next(self) -> Self { dbg!(Self { tickets: START, ..self }) } }",
+    rule: "macro",
+  },
+  Plant {
+    what: "a counter that is there by a `derive`",
+    file: "binding/mint.rs",
+    text: mints!("", "#[derive(Default)]"),
     rule: "ops",
   },
   Plant {
@@ -1248,6 +1317,12 @@ const DRIVER_PLANTS: &[Plant] = &[
     rule: "answer",
   },
   Plant {
+    what: "an answer made up in a macro, under `Self`",
+    file: "admit.rs",
+    text: "impl<P> From<P> for Authorized<P> { fn from(p: P) -> Self { dbg!(Self::new(p)) } }",
+    rule: "macro",
+  },
+  Plant {
     what: "an answer made out of another",
     file: "admit.rs",
     text: "fn again<P>(answer: Authorized<P>) -> Authorized<P> { Authorized { ..answer } }",
@@ -1338,9 +1413,16 @@ pub(crate) fn selftest() -> Result<usize, Vec<String>> {
   if !uncalled.findings.is_empty() {
     problems.push(format!("no caller at all: {:?}", uncalled.findings));
   }
+  // What a plant puts on these is all that turns them red.
+  let mut files = planted(BASE, "binding/mint.rs", None);
+  files.push(("binding/mint.rs".to_owned(), Ok(mints!("", "").to_owned())));
+  let bare = read(Tree::Machine, &files, 5);
+  if !bare.findings.is_empty() {
+    problems.push(format!("the mints in short: {:?}", bare.findings));
+  }
 
   if problems.is_empty() {
-    Ok(PLANTS.len() + DRIVER_PLANTS.len() + 5)
+    Ok(PLANTS.len() + DRIVER_PLANTS.len() + 6)
   } else {
     Err(problems)
   }
