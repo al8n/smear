@@ -403,6 +403,14 @@ struct Leaving {
   code: u16,
 }
 
+/// A socket whose mutation is drained, why it is, and how long its mutation has once the client has
+/// left.
+struct Drained {
+  draining: fn() -> Harness,
+  reason: EndReason,
+  left: u64,
+}
+
 #[test]
 fn a_client_that_leaves_a_drain() {
   let revoked = || {
@@ -421,12 +429,29 @@ fn a_client_that_leaves_a_drain() {
     harness
   };
   // The grace gives no time of its own, so there it runs from where the client left.
-  let drains: [(fn() -> Harness, EndReason, u64); 3] = [
-    (revoked, EndReason::Revoked, 20_000),
-    (expired, EndReason::Expired, 20_000),
-    (shut_down, EndReason::Closed, 30_000),
+  let drains = [
+    Drained {
+      draining: revoked,
+      reason: EndReason::Revoked,
+      left: 20_000,
+    },
+    Drained {
+      draining: expired,
+      reason: EndReason::Expired,
+      left: 20_000,
+    },
+    Drained {
+      draining: shut_down,
+      reason: EndReason::Closed,
+      left: 30_000,
+    },
   ];
-  for (draining, reason, left) in drains {
+  for Drained {
+    draining,
+    reason,
+    left,
+  } in drains
+  {
     for leaving in [
       Leaving {
         act: Harness::eof,
