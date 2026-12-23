@@ -3,7 +3,8 @@
 //!
 //! It asks what the walk and the naming found, and reads no type under arguments itself. Every
 //! piece is counted before it is added, so the text never passes its bound, and no more of the
-//! model is read for it than what it writes, but for members that are left out.
+//! model is read for it than what it writes, but for members that are left out and the fields that
+//! a default does not write. The defaults are written in `values`, by the same writer.
 
 use std::{
   collections::BTreeMap,
@@ -16,10 +17,11 @@ use tokora::diagnostic::Location;
 
 use crate::{
   graphqlx::{
+    diagnostic::Diagnostics,
     id::{ApplicationId, DefId, IdRange, MemberId},
     model::{
-      Application, ApplicationArgument, Collection, Def, DefKind, Description, Member, Model,
-      Primitive, Resolution, ValueKind,
+      Application, ApplicationArgument, Collection, Def, DefKind, Description, IntPrimitive,
+      Member, Model, Primitive, Resolution, ValueKind,
     },
   },
   kernel::escape::escape,
@@ -29,6 +31,8 @@ use super::{
   Lowered, Side,
   closed::{Arg, Head, RowId},
   names::{Called, Of, Position},
+  reports::Reports,
+  values::Defaults,
   walk::{FlatMember, Held, RootType},
 };
 
@@ -70,44 +74,54 @@ pub(super) struct Text {
 }
 
 /// The limit was passed: no more is written.
-struct Full;
+pub(super) struct Full;
 
 /// Whether a piece was written.
-type Written = Result<(), Full>;
+pub(super) type Written = Result<(), Full>;
 
 /// The text being written.
-struct Writer<'l, 'a> {
+pub(super) struct Writer<'l, 'a> {
   /// The schema.
-  lowered: &'l Lowered<'a>,
+  pub(super) lowered: &'l Lowered<'a>,
   /// The text so far.
-  text: String,
+  pub(super) text: String,
   /// The places of its words.
-  marks: Vec<Mark>,
+  pub(super) marks: Vec<Mark>,
+  /// Where the type being written comes from.
+  pub(super) at: Location,
+  /// The defaults met so far.
+  pub(super) defaults: Defaults<'a>,
+  /// What is refused.
+  pub(super) reports: Reports,
   /// The most octets it has.
   max: usize,
   /// What `@deprecated` says of each member that was asked, read once however many types have it.
   deprecations: BTreeMap<MemberId, Option<Option<&'a str>>>,
 }
 
-/// Writes `lowered`, in `max` octets at most; `Err` with where the type that was being written
-/// comes from.
-pub(super) fn write(lowered: &Lowered<'_>, max: u32) -> Result<Text, Location> {
+/// Writes `lowered`, in `max` octets at most, keeping `ceiling` reports; `Err` with them, when a
+/// default was refused or the limit was passed.
+pub(super) fn write(lowered: &Lowered<'_>, max: u32, ceiling: usize) -> Result<Text, Diagnostics> {
   let mut writer = Writer {
     lowered,
     text: String::new(),
     marks: Vec::new(),
+    at: lowered
+      .named
+      .roots
+      .iter()
+      .flatten()
+      .next()
+      .map_or_else(|| Location::entire(0), |root: &RootType| root.at),
+    defaults: Defaults::default(),
+    reports: Reports::new(ceiling),
     max: max as usize,
     deprecations: BTreeMap::new(),
   };
-  if writer.schema_block().is_err() {
-    let root = lowered.named.roots.iter().flatten().next();
-    return Err(root.map_or_else(|| Location::entire(0), |root: &RootType| root.at));
+  if writer.schema().is_err() {
+    writer.reports.full(writer.at, max);
   }
-  for ty in &lowered.named.types {
-    if writer.definition(&ty.name, ty.at, ty.of).is_err() {
-      return Err(ty.at);
-    }
-  }
+  writer.reports.finish()?;
   Ok(Text {
     sdl: writer.text,
     marks: writer.marks,
@@ -163,15 +177,25 @@ fn applied<'a>(
   )
 }
 
+/// Whether the wire has the integers of `int` as strings: those that a double does not hold are.
+pub(super) fn is_text_integer(int: IntPrimitive) -> bool {
+  let number = if int.is_signed() {
+    SIGNED_NUMBER
+  } else {
+    UNSIGNED_NUMBER
+  };
+  int.width() > number
+}
+
 /// What a scalar that GraphQL has none of says of itself, and of its form on the wire.
 fn scalar_description(model: &Model, def: DefId) -> String {
   if let Some(Primitive::Int(int)) = model.def(def).intrinsic() {
-    let (kind, number) = if int.is_signed() {
-      ("A signed", SIGNED_NUMBER)
+    let kind = if int.is_signed() {
+      "A signed"
     } else {
-      ("An unsigned", UNSIGNED_NUMBER)
+      "An unsigned"
     };
-    let form = if int.width() > number {
+    let form = if is_text_integer(int) {
       ", written as a string"
     } else {
       ""
@@ -182,17 +206,35 @@ fn scalar_description(model: &Model, def: DefId) -> String {
 }
 
 impl<'l, 'a> Writer<'l, 'a> {
-  /// Adds `piece`.
-  fn push(&mut self, piece: &str) -> Written {
-    if piece.len() > self.max - self.text.len() {
-      return Err(Full);
+  /// Adds the whole schema.
+  fn schema(&mut self) -> Written {
+    let lowered = self.lowered;
+    self.schema_block()?;
+    for ty in &lowered.named.types {
+      self.at = ty.at;
+      self.definition(&ty.name, ty.at, ty.of)?;
     }
+    Ok(())
+  }
+
+  /// Whether `len` more octets are within the bound.
+  pub(super) fn room(&self, len: usize) -> Written {
+    if len > self.max - self.text.len() {
+      Err(Full)
+    } else {
+      Ok(())
+    }
+  }
+
+  /// Adds `piece`.
+  pub(super) fn push(&mut self, piece: &str) -> Written {
+    self.room(piece.len())?;
     self.text.push_str(piece);
     Ok(())
   }
 
   /// Says that what is written next comes from `at`.
-  fn mark(&mut self, at: Location) {
+  pub(super) fn mark(&mut self, at: Location) {
     self.marks.push(Mark {
       offset: self.text.len(),
       at,
@@ -243,7 +285,7 @@ impl<'l, 'a> Writer<'l, 'a> {
   }
 
   /// Adds a string with quotes.
-  fn quoted(&mut self, text: &str) -> Written {
+  pub(super) fn quoted(&mut self, text: &str) -> Written {
     self.push("\"")?;
     escape(text, |piece: &str| self.push(piece))?;
     self.push("\"")
@@ -595,7 +637,7 @@ impl<'l, 'a> Writer<'l, 'a> {
   }
 
   /// Whether the field, argument or input field `member` was left out.
-  fn is_left_out(&self, member: MemberId) -> bool {
+  pub(super) fn is_left_out(&self, member: MemberId) -> bool {
     self.lowered.named.left_out.get(&member) == Some(&true)
   }
 
@@ -639,7 +681,8 @@ impl<'l, 'a> Writer<'l, 'a> {
     self.push(")")
   }
 
-  /// Adds `: ` and the type that `member` has in the type of `row`.
+  /// Adds `: ` and the type that `member` has in the type of `row`, and the default of an argument
+  /// or an input field. GraphQL has none of a result's field.
   fn typed(&mut self, row: RowId, member: MemberId, side: Side) -> Written {
     let model = self.lowered.model;
     let used = self.lowered.named.uses.get(&Held { ty: row, member });
@@ -648,7 +691,11 @@ impl<'l, 'a> Writer<'l, 'a> {
     };
     self.push(": ")?;
     let spelled = self.spell(used.ty, used.non_null, side);
-    self.word(&spelled, model.type_expr(written).location())
+    self.word(&spelled, model.type_expr(written).location())?;
+    match side {
+      Side::Input => self.default(member, row, used),
+      Side::Output => Ok(()),
+    }
   }
 
   /// Adds `@deprecated`, when `member` is.

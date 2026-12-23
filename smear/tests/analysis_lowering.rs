@@ -1032,22 +1032,9 @@ mod corpus {
 
   use super::*;
 
-  /// The default of an argument or an input field, which is not lowered yet.
-  const DEFAULTS: &[&str] = &[UNSUPPORTED];
-
   /// Files that are ok, and that a lowering or its schema refuses, each with the codes of its
   /// reports, in the order of their paths.
-  const REFUSED: &[(&str, &[&str])] = &[
-    ("valid_x_const_block_nested.graphqlx", DEFAULTS),
-    ("apollo-studio.graphql", DEFAULTS),
-    ("countries.graphql", DEFAULTS),
-    ("github_schema.graphql", DEFAULTS),
-    ("gitlab_schema.graphql", DEFAULTS),
-    ("input_type.graphql", DEFAULTS),
-    ("introspection_agreement.graphql", DEFAULTS),
-    ("introspection_defaults.graphql", DEFAULTS),
-    ("supergraph.graphql", DEFAULTS),
-  ];
+  const REFUSED: &[(&str, &[&str])] = &[];
 
   /// Files of which the sweep must lower at least so many: the two that are named in it.
   const LOWERED: usize = 2;
@@ -1476,17 +1463,14 @@ fn what_graphql_cannot_say_is_refused() {
     assert_eq!(start(report.primary()), text.find(at).expect("written"));
   }
 
-  for (text, at) in [
-    ("type Query { f(a: Int = 5): Int }", "5"),
-    (
+  // The field of a union's member has its type.
+  assert_eq!(
+    refused(
       "union U = [[[[[[[[Int!]!]!]!]!]!]!]!] | string type Query { f(u: U): Int }",
-      "[[[[[[[[Int!]!]!]!]!]!]!]!]",
+      &[]
     ),
-  ] {
-    assert_eq!(refused(text, &[]), one(UNSUPPORTED, at), "{text}");
-  }
-  // GraphQL has no default of an output field, and nothing is written of one.
-  writes("type Query { x: Int = 5 }", "type Query {\n  x: Int\n}\n");
+    one(UNSUPPORTED, "[[[[[[[[Int!]!]!]!]!]!]!]!]")
+  );
 }
 
 /// Where the word of `sdl` that `before` leads to comes from, as the octet of the golden's source.

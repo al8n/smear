@@ -406,22 +406,24 @@ pub enum DiagnosticKind {
   /// Two types of a lowered schema have one name in GraphQL: two definitions of one name in two
   /// modules, a definition named as an instantiation is, or a type named as one of GraphQL's own
   /// scalars. Reported at the later of the two, with a label at the earlier. So is a member of a
-  /// union that an input holds and that is one type in GraphQL with an earlier member, at the later
-  /// member. [`Lowering::lower`](crate::graphqlx::Lowering::lower) alone reports it.
+  /// union that an input holds and that is one type in GraphQL with an earlier member, or
+  /// whose field has the name of an earlier one's, at the later member.
+  /// [`Lowering::lower`](crate::graphqlx::Lowering::lower) alone reports it.
   LoweredNameCollision,
-  /// The name that a lowering makes for a type is longer than 255 octets, or there is none, for the
-  /// object around a union's member whose own name gives none. Reported at the definition of a type
-  /// with no type argument, at the member for such an object, and else at the occurrence that
-  /// reaches the type first. [`Lowering::lower`](crate::graphqlx::Lowering::lower) alone reports
-  /// it.
+  /// The name that a lowering makes for a type, or for the field of a union's member in an input, is
+  /// longer than 255 octets, or there is none, for that field or the object around a union's member
+  /// whose own name gives none. Reported at the definition of a type with no type argument, at the
+  /// member for such a field or object, and else at the occurrence that reaches the type first.
+  /// [`Lowering::lower`](crate::graphqlx::Lowering::lower) alone reports it.
   InvalidGraphqlName,
-  /// What GraphQL has no words for, or what a lowering does not write yet: a type of more than 15
-  /// lists and `!`s, at the occurrence; an argument or input field left out that is non-null and
-  /// has no default, at the member; a field left out of a type though an interface that the type
-  /// declares shows it, at the field, with a label at the interface's; a `TypeRef`, at the
-  /// occurrence; the default of an argument or an input field, at the value; and a union or a map
-  /// that an input holds, at the occurrence. [`Lowering::lower`](crate::graphqlx::Lowering::lower)
-  /// reports these, and `Lowered::schema` a text that it cannot read back.
+  /// What GraphQL has no words for: a type of more than 15 lists and `!`s, at the occurrence; an
+  /// argument or input field left out that is non-null and has no default, at the member; a field
+  /// left out of a type though an interface that the type declares shows it, at the field, with a
+  /// label at the interface's; a `TypeRef`, at the occurrence; and the default of an argument or an
+  /// input field that would be another value in GraphQL, or that GraphQL cannot spell, at the value,
+  /// or at the name of a field that it sets and that is left out.
+  /// [`Lowering::lower`](crate::graphqlx::Lowering::lower) reports these, and `Lowered::schema` a
+  /// text that it cannot read back.
   UnsupportedInGraphql,
 
   // -- Resources ---------------------------------------------------------------------------------

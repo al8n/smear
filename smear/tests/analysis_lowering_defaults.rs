@@ -1,6 +1,6 @@
 //! What a default is once it is lowered to GraphQL: for each kind of value, and under a type
-//! parameter, its text, and what an executor then gives a resolver when a client leaves the argument
-//! out. The two tables were written by hand, from what the value is in GraphQLx.
+//! parameter, its text, and what an executor then gives a resolver when a client leaves the
+//! argument out. The two tables were written by hand, from what the value is in GraphQLx.
 #![cfg(all(
   any(feature = "std", feature = "alloc"),
   feature = "analysis",
@@ -11,8 +11,9 @@ use std::collections::BTreeMap;
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, Diagnostic, DiagnosticKind, Diagnostics, IntegerProvider, Layout, Limits, Lowered,
-    Lowering, Member, Options, Package, SourceFile, Tier, analyze,
+    Analysis, DefId, DefKind, Diagnostic, DiagnosticKind, Diagnostics, IntValue, IntegerProvider,
+    Layout, Limits, Lowered, Lowering, Member, MemberId, Model, Options, Package, Primitive,
+    SourceFile, Stands, Tier, TyId, TyKind, ValueId, ValueKind, analyze, union_member_key,
   },
   diagnostic::{Diagnose, Label, Location},
   proto::coerce::{Build, Coerced, Input, Literal, LiteralKind, Refusal, coerce_literal},
@@ -31,6 +32,7 @@ const NESTED: &str = "union Inner = i32 | string union Outer = bool | Inner";
 const COLOR: &str = "enum Color { RED BLUE }";
 const COLORS: &str = "enum Color { RED BLUE } enum Shade { GREY RED }";
 const DAY: &str = "scalar Day";
+const EITHER: &str = "union N = i32 | string";
 const NULLED: &str = "input I { a: Int = 5 }";
 const OPTS: &str = "input Opts<U> { limit: Int! = 3 v: U }";
 const SETS: &str = "scalar IndexSet<T> @set @extern(lang: \"rust\", type: \"indexmap::IndexSet\")";
@@ -1068,14 +1070,7 @@ fn opens() -> Vec<Open> {
     open(16, "", "i32", "T", "const { 5 }", vec![not_at("i32")]),
     open(16, "", "char", "T", "'x'", vec![not_at("char")]),
     keyed(16, "i32", "HashSet<T>", "set!{1}", vec![not_at("i32")]),
-    open(
-      17,
-      "union N = i32 | string",
-      "i32",
-      "T",
-      "5",
-      vec![not_at("N")],
-    ),
+    open(17, EITHER, "i32", "T", "5", vec![not_at("N")]),
     open(
       18,
       "",
@@ -1285,4 +1280,629 @@ fn two_instantiations_have_a_default_each() {
   }
   let expected = ["10", "3", "\"10\"", "3"].map(|text: &str| Some(String::from(text)));
   assert_eq!(texts, [expected.clone(), expected]);
+}
+
+/// The example of a whole schema: what its inputs hold, their defaults and the places of these.
+#[test]
+fn a_schema_s_inputs_are_written_whole() {
+  let source = r#"
+const PAGE: i32 = 20
+type Key = u64
+input ByName { name: string!  exact: bool! = true }
+union Find = Key | ByName | [Key!]
+type Query {
+  find(by: Find!, first: i32! = PAGE): Int
+  top(like: Find = ByName { name: "tea" }, stock: HashMap<string, u16!> = map!{"tea" => 3}): Int
+}
+"#;
+  let expected = r#"input ByName {
+  name: String!
+  exact: Boolean! = true
+}
+
+input Find @oneOf {
+  key: U64
+  byName: ByName
+  keyList: [U64!]
+}
+
+type Query {
+  find(by: Find!, first: Int! = 20): Int
+  top(like: Find = {byName: {name: "tea"}}, stock: [StringU16NonNullEntryInput!] = [{key: "tea", value: 3}]): Int
+}
+
+"""An entry of a map."""
+input StringU16NonNullEntryInput {
+  key: String!
+  value: Int!
+}
+
+"""An unsigned integer of 64 bits, written as a string."""
+scalar U64
+"#;
+  let analysis = analyzed(source);
+  let lowered = lower(&analysis, &[]).expect("nothing is refused");
+  assert_eq!(lowered.sdl(), expected);
+  built(&lowered);
+  for (default, place) in [
+    ("20): Int", "PAGE)"),
+    ("true\n", "true }"),
+    ("{byName: ", "ByName { name: \"tea\" }"),
+    ("[{key: ", "map!{"),
+  ] {
+    let offset = expected.find(default).expect("written");
+    let at = lowered.location(offset).expect("a default has a place");
+    let start = at.span().expect("a span").start();
+    assert_eq!(Some(start), source.find(place), "{default}");
+  }
+}
+
+// ---- The executor against the model -------------------------------------------------------------
+
+/// A value of the model as an executor should have it, the fields that defaults filled among the
+/// others.
+#[derive(Debug)]
+enum Held {
+  Null,
+  Int(i32),
+  Float(f64),
+  /// An `f32`, which a double stands for.
+  Single(f32),
+  Text(String),
+  Boolean(bool),
+  Name(String),
+  /// Octets, in Base64.
+  Octets(Vec<u8>),
+  /// An integer that `Int` does not hold.
+  Wide {
+    scalar: String,
+    digits: String,
+    quoted: bool,
+  },
+  List(Vec<Held>),
+  Object(BTreeMap<String, Held>),
+  /// A custom scalar's literal, or a value of a member that names a type parameter: the model does
+  /// not say what it is.
+  Untold,
+}
+
+/// How many defaults were compared, and what they held.
+#[derive(Debug, Default)]
+struct Met {
+  /// How many were compared.
+  compared: usize,
+  /// How many have a type that names a type parameter, whose value the model does not hold.
+  open: usize,
+  /// How many values of each kind they held.
+  kinds: BTreeMap<&'static str, usize>,
+}
+
+impl Met {
+  /// Notes a value of `kind`.
+  fn note(&mut self, kind: &'static str) {
+    *self.kinds.entry(kind).or_default() += 1;
+  }
+}
+
+/// `int` in decimal.
+fn digits(int: IntValue<'_>) -> String {
+  // The digits, the last one first.
+  let mut found: Vec<u32> = vec![0];
+  for &octet in int.magnitude().iter().rev() {
+    let mut carry = u32::from(octet);
+    for digit in &mut found {
+      let value = *digit * 256 + carry;
+      *digit = value % 10;
+      carry = value / 10;
+    }
+    while carry != 0 {
+      found.push(carry % 10);
+      carry /= 10;
+    }
+  }
+  let sign = if int.is_negative() && found != [0] {
+    "-"
+  } else {
+    ""
+  };
+  let digits: String = found
+    .iter()
+    .rev()
+    .filter_map(|&digit: &u32| char::from_digit(digit, 10))
+    .collect();
+  format!("{sign}{digits}")
+}
+
+/// The octets that `text` is the Base64 of; `None` when it is none.
+fn octets(text: &str) -> Option<Vec<u8>> {
+  let mut out = Vec::new();
+  if !text.len().is_multiple_of(4) {
+    return None;
+  }
+  let letters = text.trim_end_matches('=');
+  if text.len() - letters.len() > 2 {
+    return None;
+  }
+  let (mut held, mut bits) = (0u32, 0u32);
+  for letter in letters.bytes() {
+    let value = match letter {
+      b'A'..=b'Z' => letter - b'A',
+      b'a'..=b'z' => letter - b'a' + 26,
+      b'0'..=b'9' => letter - b'0' + 52,
+      b'+' => 62,
+      b'/' => 63,
+      _ => return None,
+    };
+    held = (held << 6) | u32::from(value);
+    bits += 6;
+    if bits >= 8 {
+      bits -= 8;
+      out.push(((held >> bits) & 0xff) as u8);
+    }
+  }
+  Some(out)
+}
+
+/// The definition that a value of `ty` is of: what a `NonZero` holds.
+fn definition(model: &Model, mut ty: TyId) -> DefId {
+  loop {
+    let TyKind::Named(named) = model.ty(ty).kind() else {
+      panic!("a leaf has a named type");
+    };
+    if named.def() != model.builtins().non_zero() {
+      return named.def();
+    }
+    ty = named.args()[0];
+  }
+}
+
+/// The value `id`, without the fields that `is_left_out` answers for.
+fn held(model: &Model, id: ValueId, is_left_out: &dyn Fn(MemberId) -> bool, met: &mut Met) -> Held {
+  let value = model.value(id);
+  let list = |items: &[ValueId], met: &mut Met| -> Held {
+    Held::List(
+      items
+        .iter()
+        .map(|&item: &ValueId| held(model, item, is_left_out, met))
+        .collect(),
+    )
+  };
+  match value.kind() {
+    ValueKind::Null => {
+      met.note("null");
+      Held::Null
+    }
+    ValueKind::Bool(is) => {
+      met.note("bool");
+      Held::Boolean(is)
+    }
+    ValueKind::Char(ch) => {
+      met.note("char");
+      Held::Text(String::from(ch))
+    }
+    ValueKind::String(text) => {
+      met.note("string");
+      Held::Text(String::from(text))
+    }
+    ValueKind::Bytes(octets) => {
+      met.note("bytes");
+      Held::Octets(octets.to_vec())
+    }
+    ValueKind::Int(int) => {
+      met.note("int");
+      let def = definition(model, value.ty());
+      if def == model.builtins().id() {
+        return Held::Text(digits(int));
+      }
+      let Some(Primitive::Int(primitive)) = model.def(def).intrinsic() else {
+        panic!("an integer stands at an integer or an `id`");
+      };
+      let (graphql, double) = if primitive.is_signed() {
+        (32, 54)
+      } else {
+        (31, 53)
+      };
+      if primitive.width() <= graphql {
+        return Held::Int(digits(int).parse().expect("`Int` holds it"));
+      }
+      Held::Wide {
+        scalar: model.def(def).name().to_uppercase(),
+        digits: digits(int),
+        quoted: primitive.width() > double,
+      }
+    }
+    ValueKind::Float(float) => {
+      met.note("float");
+      match model.def(definition(model, value.ty())).intrinsic() {
+        Some(Primitive::F32) => Held::Single(float.to_f64() as f32),
+        _ => Held::Float(float.to_f64()),
+      }
+    }
+    ValueKind::Enum(of) => {
+      met.note("enum");
+      Held::Name(String::from(model.member(of.value()).name()))
+    }
+    ValueKind::List(items) => {
+      met.note("list");
+      list(items, met)
+    }
+    ValueKind::Set(items) => {
+      met.note("set");
+      list(items, met)
+    }
+    ValueKind::Map(entries) => {
+      met.note("map");
+      let mut found: Vec<Held> = Vec::new();
+      for &(key, value) in entries {
+        found.push(Held::Object(BTreeMap::from([
+          (String::from("key"), held(model, key, is_left_out, met)),
+          (String::from("value"), held(model, value, is_left_out, met)),
+        ])));
+      }
+      Held::List(found)
+    }
+    ValueKind::Object(entries) => {
+      met.note("object");
+      let mut found: BTreeMap<String, Held> = BTreeMap::new();
+      for entry in entries {
+        if !is_left_out(entry.field()) {
+          found.insert(
+            String::from(model.member(entry.field()).name()),
+            held(model, entry.value(), is_left_out, met),
+          );
+        }
+      }
+      Held::Object(found)
+    }
+    ValueKind::Variant(variant) => {
+      met.note("variant");
+      let inner = variant.value().expect("a value of a member");
+      let under = held(model, inner, is_left_out, met);
+      if matches!(model.value(inner).kind(), ValueKind::Variant(_)) {
+        return under;
+      }
+      let at = variant.index().expect("a union's") as usize;
+      let member = model
+        .def(definition(model, value.ty()))
+        .union_members()
+        .get(at)
+        .copied()
+        .expect("one of the members");
+      match union_member_key(model, member) {
+        Some(key) => Held::Object(BTreeMap::from([(key, under)])),
+        None => Held::Untold,
+      }
+    }
+    ValueKind::Literal(_) => {
+      met.note("literal");
+      Held::Untold
+    }
+    other => panic!("no input holds {other:?}"),
+  }
+}
+
+/// Whether `tree` is what an executor should have of `held`.
+fn agrees(held: &Held, tree: &Tree) -> bool {
+  match (held, tree) {
+    (Held::Untold, _) | (Held::Null, Tree::Null) => true,
+    (Held::Int(int), Tree::Int(given)) => int == given,
+    (Held::Float(float), Tree::Float(given)) => float.to_bits() == given.to_bits(),
+    (Held::Single(float), Tree::Float(given)) => float.to_bits() == (*given as f32).to_bits(),
+    (Held::Text(text), Tree::String(given)) | (Held::Name(text), Tree::Name(given)) => {
+      text == given
+    }
+    (Held::Boolean(is), Tree::Boolean(given)) => is == given,
+    (Held::Octets(expected), Tree::Scalar(name, literal)) => {
+      name == "Bytes"
+        && matches!(&**literal, Tree::String(text) if octets(text).as_ref() == Some(expected))
+    }
+    (
+      Held::Wide {
+        scalar,
+        digits,
+        quoted,
+      },
+      Tree::Scalar(name, literal),
+    ) => {
+      name == scalar
+        && match &**literal {
+          Tree::String(text) => *quoted && text == digits,
+          Tree::Spelled(text) => !quoted && text == digits,
+          _ => false,
+        }
+    }
+    (Held::List(items), Tree::List(given)) => {
+      items.len() == given.len()
+        && items
+          .iter()
+          .zip(given)
+          .all(|(item, given): (&Held, &Tree)| agrees(item, given))
+    }
+    (Held::Object(fields), Tree::Object(given)) => {
+      fields.len() == given.len()
+        && fields
+          .iter()
+          .zip(given)
+          .all(|((name, item), (given, tree))| name == given && agrees(item, tree))
+    }
+    _ => false,
+  }
+}
+
+/// Compares the default `given` that GraphQL has for `member` with the model's: it has one exactly
+/// when the member has, and an executor makes the model's value of it.
+fn compare(
+  model: &Model,
+  member: MemberId,
+  given: Option<Tree>,
+  is_left_out: &dyn Fn(MemberId) -> bool,
+  met: &mut Met,
+) {
+  let of = model.member(member);
+  let name = format!("{}.{}", model.def(of.owner()).name(), of.name());
+  assert_eq!(
+    of.default().is_some(),
+    given.is_some(),
+    "`{name}` has a default on one side alone"
+  );
+  let (Some(default), Some(given)) = (of.default(), given) else {
+    return;
+  };
+  let written = of.ty().expect("an input has a type");
+  if !model.ty(model.type_expr(written).ty()).is_closed() {
+    met.open += 1;
+    return;
+  }
+  let expected = held(model, default, is_left_out, met);
+  assert!(
+    agrees(&expected, &given),
+    "`{name}` is {expected:?}, and an executor has {given}"
+  );
+  met.compared += 1;
+}
+
+/// Holds each argument and each input field of `schema`, built of `lowered`, against its member of
+/// the model of `analysis`.
+fn hold_defaults(
+  analysis: &Analysis,
+  lowered: &Lowered<'_>,
+  schema: &Schema,
+  is_left_out: &dyn Fn(MemberId) -> bool,
+  met: &mut Met,
+) {
+  let model = analysis.model();
+  let named = |id: &MemberId, input: &InputValueDef| -> bool {
+    model.member(*id).name() == schema.name(input.name())
+  };
+  for ty in lowered.types() {
+    let id = type_id(schema, ty.name());
+    let kind = match ty.stands_for() {
+      Stands::Type(of) => of.def().map(|def: DefId| model.def(def).kind()),
+      _ => None,
+    };
+    for (at, input) in schema.input_fields_of(id).iter().enumerate() {
+      let default = schema
+        .input_field_default(id, at)
+        .map(|default: DefaultValue<'_>| given(schema, input.ty(), default));
+      if kind == Some(DefKind::InputObject) {
+        let field = ty
+          .member(schema.name(input.name()))
+          .expect("a field of the definition");
+        compare(model, field, default, is_left_out, met);
+      } else {
+        // A union's input form and an entry of a map have none.
+        assert_eq!(default, None, "{}", ty.name());
+      }
+    }
+    if !matches!(kind, Some(DefKind::Object | DefKind::Interface)) {
+      continue;
+    }
+    for field in schema.fields_of(id) {
+      // GraphQL adds what introspection asks.
+      if schema.name(field.name()).starts_with("__") {
+        continue;
+      }
+      let member = ty
+        .member(schema.name(field.name()))
+        .expect("a field of the definition");
+      for (at, input) in schema.inputs(field.args()).iter().enumerate() {
+        let argument = model
+          .member(member)
+          .arguments()
+          .into_iter()
+          .find(|id: &MemberId| named(id, input))
+          .expect("an argument of the field");
+        let default = schema
+          .input_default(field.args(), at)
+          .map(|default: DefaultValue<'_>| given(schema, input.ty(), default));
+        compare(model, argument, default, is_left_out, met);
+      }
+    }
+  }
+}
+
+/// The model fills what a literal leaves out, and so does an executor from the text: two programs
+/// that share nothing. Every written row is held to that, and every kind of value is met.
+#[test]
+fn an_executor_has_the_value_of_the_model() {
+  let mut met = Met::default();
+  let mut sources: Vec<String> = KINDS
+    .iter()
+    .filter(|kind: &&Kind| kind.is.is_some())
+    .map(schema_of)
+    .collect();
+  for open in opens() {
+    for At { argument, text } in &open.at {
+      if text.is_some() {
+        sources.push(format!(
+          "{} {} type Query {{ f(r: R<{argument}>): Int }}",
+          open.with,
+          definition_of(&open)
+        ));
+      }
+    }
+  }
+  for source in &sources {
+    let analysis = analyzed(source);
+    let lowered = lower(&analysis, &[]).expect(source);
+    let schema = built(&lowered);
+    hold_defaults(&analysis, &lowered, &schema, &|_: MemberId| false, &mut met);
+  }
+  // A field left out is in neither.
+  let source = format!("{BY_NAME} type Query {{ f(a: ByName = {{ name: \"t\" }}): Int }}");
+  let analysis = analyzed(&source);
+  let lowered = lower(&analysis, &["ByName.exact"]).expect(&source);
+  let model = analysis.model();
+  let is_left_out = |id: MemberId| model.member(id).name() == "exact";
+  hold_defaults(
+    &analysis,
+    &lowered,
+    &built(&lowered),
+    &is_left_out,
+    &mut met,
+  );
+
+  println!("{met:?}");
+  assert!(met.compared > 0 && met.open > 0);
+  for kind in [
+    "null", "bool", "int", "float", "char", "string", "bytes", "enum", "list", "set", "map",
+    "object", "variant", "literal",
+  ] {
+    assert!(met.kinds.contains_key(kind), "no default holds a {kind}");
+  }
+}
+
+// ---- The twin of an instantiation ---------------------------------------------------------------
+
+/// What `T` is in turn.
+const ARGUMENTS: &[&str] = &[
+  "i32",
+  "u8",
+  "u64",
+  "u32",
+  "i64",
+  "f64",
+  "f32",
+  "id",
+  "NonZero<u64>",
+  "string",
+  "char",
+  "bytes",
+  "bool",
+  "Day",
+  "Color",
+  "Shade",
+  "N",
+  "[i32]",
+  "[u64]",
+  "[[i32]]",
+];
+
+/// `ty` with `argument` where it names `T`.
+fn with_argument(ty: &str, argument: &str) -> String {
+  let mut out = String::new();
+  let mut last = ' ';
+  let mut letters = ty.chars().peekable();
+  while let Some(letter) = letters.next() {
+    let alone = !last.is_alphanumeric()
+      && letters
+        .peek()
+        .is_none_or(|next: &char| !next.is_alphanumeric());
+    if letter == 'T' && alone {
+      out.push_str(argument);
+    } else {
+      out.push(letter);
+    }
+    last = letter;
+  }
+  out
+}
+
+/// The schema of `open` at each of `arguments`, and for each a definition with no type parameter
+/// that has the argument in its place. The analysis holds the value of the latter's default.
+fn twins(open: &Open, arguments: &[&str]) -> String {
+  let mut text = format!("{COLORS} {DAY} {EITHER} ");
+  if ![COLOR, COLORS, DAY, EITHER].contains(&open.with) {
+    text.push_str(open.with);
+  }
+  text.push_str(&format!(" {}", definition_of(open)));
+  let mut inputs = String::new();
+  for (index, argument) in arguments.iter().enumerate() {
+    let ty = with_argument(open.ty, argument);
+    text.push_str(&format!(
+      " input Twin{index} {{ v: {ty} = {} }}",
+      open.default
+    ));
+    inputs.push_str(&format!(" r{index}: R<{argument}> t{index}: Twin{index}"));
+  }
+  format!("{text} type Query {{ f({inputs} ): Int }}")
+}
+
+/// Asserts that each instantiation of `sdl` among the first `count` has its twin's text.
+fn are_twins(sdl: &str, count: usize, source: &str) {
+  for index in 0..count {
+    let head = format!("input {}", instantiation(sdl, &format!("r{index}")));
+    assert_eq!(
+      stated(sdl, &head, "v"),
+      stated(sdl, &format!("input Twin{index}"), "v"),
+      "{index}: {source}\n{sdl}"
+    );
+  }
+}
+
+/// What an instantiation's default is, read off a text, is what it is where the type is written:
+/// each default at each argument, one by one and then all in one schema.
+#[test]
+fn an_instantiation_has_the_default_of_its_twin() {
+  assert_eq!(with_argument("HashMap<T, Ts>", "u8"), "HashMap<u8, Ts>");
+  let (mut compared, mut refused, mut other) = (0usize, Vec::new(), 0usize);
+  for open in &opens() {
+    let mut written: Vec<&str> = Vec::new();
+    for &argument in ARGUMENTS {
+      let source = twins(open, &[argument]);
+      let analysis = analyzed_with(&source, &Options::new());
+      if !analysis.is_ok() {
+        other += 1;
+        continue;
+      }
+      match lower(&analysis, &[]) {
+        Ok(lowered) => {
+          are_twins(lowered.sdl(), 1, &source);
+          written.push(argument);
+          compared += 1;
+        }
+        Err(reports) => {
+          // The twin may be refused too, but never alone.
+          let twin = source.find(" input Twin0").expect("it is written");
+          let starts: Vec<usize> = reports
+            .iter()
+            .filter_map(|report: &Diagnostic| report.primary().span())
+            .map(|span| span.start())
+            .collect();
+          assert!(
+            starts.iter().any(|&start: &usize| start < twin),
+            "{source}: {reports:?}"
+          );
+          assert!(
+            reports
+              .iter()
+              .all(|report: &Diagnostic| report.code().as_str() == UNSUPPORTED)
+          );
+          refused.push(format!("{} = {} at {argument}", open.ty, open.default));
+        }
+      }
+    }
+    if written.is_empty() {
+      continue;
+    }
+    let source = twins(open, &written);
+    let analysis = analyzed(&source);
+    let lowered = lower(&analysis, &[]).expect(&source);
+    are_twins(lowered.sdl(), written.len(), &source);
+  }
+  println!(
+    "{compared} pairs are compared, {other} are no schema, and {} are refused: {refused:#?}",
+    refused.len()
+  );
+  assert!(compared > 100, "{compared}");
 }

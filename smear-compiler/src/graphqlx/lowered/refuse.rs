@@ -1,5 +1,5 @@
-//! What the lowering refuses of itself: what GraphQL has no words for, and what it cannot write
-//! yet.
+//! What the lowering refuses of the types that a schema reaches: what GraphQL has no words for. A
+//! default is judged as it is written, in `values`.
 
 use std::{borrow::Cow, collections::BTreeMap, format, string::String};
 
@@ -10,7 +10,7 @@ use crate::{
     code::DiagnosticKind,
     diagnostic::Excerpt,
     id::MemberId,
-    model::{Collection, MemberKind, Model},
+    model::{Collection, Model},
   },
   schema::MAX_WRAPPERS,
 };
@@ -35,7 +35,6 @@ pub(super) fn check(model: &Model, reached: &Reached<'_>, reports: &mut Reports)
   checks.required(reached, reports);
   checks.shown(reached, reports);
   checks.types(reached, reports);
-  checks.defaults(reached, reports);
 }
 
 /// What the checks read.
@@ -228,24 +227,6 @@ impl Checks<'_> {
           reports,
           node.lead.at,
           "a `TypeRef`, the name of a definition, is no type of GraphQL".into(),
-          None,
-          None,
-        );
-      }
-    }
-  }
-
-  /// What is not lowered yet: the default of an argument or an input field.
-  fn defaults(&self, reached: &Reached<'_>, reports: &mut Reports) {
-    for held in reached.uses.keys() {
-      let of = self.model.member(held.member);
-      if matches!(of.kind(), MemberKind::Argument | MemberKind::InputField)
-        && let Some(default) = of.default()
-      {
-        refuse(
-          reports,
-          self.model.value(default).location(),
-          "the default of an argument or an input field is not lowered yet".into(),
           None,
           None,
         );

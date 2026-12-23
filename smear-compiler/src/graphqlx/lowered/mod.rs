@@ -30,6 +30,7 @@ mod refuse;
 mod reports;
 mod shows;
 mod text;
+mod values;
 mod walk;
 
 /// How many rows a [`Lowering`] makes at most, unless it is told.
@@ -83,11 +84,13 @@ const MAX_TEXT_BYTES: u32 = 1 << 26;
 /// What GraphQL has no words for is an
 /// [`UnsupportedInGraphql`](super::DiagnosticKind::UnsupportedInGraphql): a type of more than 15
 /// lists and `!`s; an argument or input field left out that is non-null and has no default; a field
-/// left out of a type though an interface that the type declares shows it; and a `TypeRef`. So is,
-/// for now, the default of an argument or an input field. Two members of a union that an input
-/// holds may not have one name there, which [`union_member_key`] gives.
-/// The default of an output field or of a definition is no error: GraphQL has none, and nothing is
-/// written.
+/// left out of a type though an interface that the type declares shows it; and a `TypeRef`. So is
+/// the default of an argument or an input field where GraphQL would not give a resolver the very
+/// value that GraphQLx does: one that sets a field left out, one of a custom scalar that GraphQL
+/// cannot spell, and, where the member's type names a type parameter, one that holds a name that is
+/// no enum's value, or a value of a union or a map. Two members of a union that an input holds may
+/// not have one name there, which [`union_member_key`] gives. The default of an output field or of
+/// a definition is no error: GraphQL has none, and nothing is written.
 #[derive(Clone)]
 pub struct Lowering<F = fn(Member<'_>) -> bool> {
   /// Which members are no part of the schema.
@@ -213,18 +216,10 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
       #[cfg(feature = "graphql")]
       ceiling: analysis.ceiling(),
     };
-    match text::write(&lowered, self.max_text_bytes) {
-      Ok(Text { sdl, marks }) => {
-        lowered.sdl = sdl;
-        lowered.marks = marks;
-        Ok(lowered)
-      }
-      Err(at) => {
-        let mut reports = reports::Reports::new(analysis.ceiling());
-        reports.full(at, self.max_text_bytes);
-        Err(reports.into_list())
-      }
-    }
+    let Text { sdl, marks } = text::write(&lowered, self.max_text_bytes, analysis.ceiling())?;
+    lowered.sdl = sdl;
+    lowered.marks = marks;
+    Ok(lowered)
   }
 
   /// The added types, each with where the program writes it first: where its definition is, for one
@@ -368,8 +363,8 @@ impl Lowered<'_> {
   }
 
   /// Where in GraphQLx the text at `offset` of [`sdl`](Self::sdl) comes from: what the last word
-  /// that begins at or before it comes from, a type's or member's name or a type. `None` before the
-  /// first of them.
+  /// that begins at or before it comes from, a type's or member's name, a type or a default. `None`
+  /// before the first of them.
   pub fn location(&self, offset: usize) -> Option<Location> {
     let after = self
       .marks
