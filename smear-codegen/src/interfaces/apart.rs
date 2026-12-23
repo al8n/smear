@@ -194,7 +194,7 @@ impl Apart<'_> {
   }
 
   /// `path`, one from this tree's root, as every tree names it: `None` when this tree is not named.
-  fn from_outside(&self, path: Path) -> Option<Path> {
+  fn outward(&self, path: Path) -> Option<Path> {
     if path
       .segments
       .first()
@@ -207,14 +207,14 @@ impl Apart<'_> {
     Some(out)
   }
 
-  /// [`from_outside`](Self::from_outside), of a type that stands in place of a definition's item.
+  /// [`outward`](Self::outward), of a type that stands in place of a definition's item.
   fn type_from_outside(&self, ty: &InPlace, beside: bool) -> Option<InPlace> {
     Some(match ty {
       InPlace::Whole(Type::Path(ty)) if beside => InPlace::Whole(Type::Path(TypePath {
-        path: self.from_outside(ty.path.clone())?,
+        path: self.outward(ty.path.clone())?,
         ..ty.clone()
       })),
-      InPlace::Path(path, args) if beside => InPlace::Path(self.from_outside(path.clone())?, *args),
+      InPlace::Path(path, args) if beside => InPlace::Path(self.outward(path.clone())?, *args),
       _ => ty.clone(),
     })
   }
@@ -239,7 +239,7 @@ impl Apart<'_> {
 
     for (marker, listers) in self.interfaces.markers() {
       let path = self.render.tree.path_to(model, None, marker);
-      let Some(name) = path.and_then(|path| self.from_outside(path)) else {
+      let Some(name) = path.and_then(|path| self.outward(path)) else {
         continue;
       };
       let marked = out.all.by_marker.entry(spelled(&name)).or_default();

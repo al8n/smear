@@ -14,7 +14,7 @@ use crate::{
   outline::Outline,
   rust_type::{Leaf, Lower},
   types::{
-    generics::{Generics, generic_traits},
+    generics::{Generics, generic_traits, has_trait_bound},
     impls::{Impls, applied_path},
     render::Render,
   },
@@ -234,11 +234,17 @@ impl Collector<'_> {
     match inner {
       // `P` and `P!` reach no key: `P` is bounded instead.
       Lower::Leaf(Leaf::Param { .. }) => {}
-      // Its type parameters have no name in this tree, and it bounds none.
+      // Its type parameters have no name in this tree. One that the schema bounds is well formed at
+      // what is reached, and not at any argument.
       Lower::Leaf(Leaf::Generated { def, args })
         if !args.is_empty() && self.outline.place(*def).is_elsewhere() =>
       {
-        if let Some((path, args)) = self.render.applied(inner) {
+        let model = self.render.model;
+        if has_trait_bound(model, model.def(*def)) && !inner.mentions_param() {
+          if let Some(ty) = self.render.ty(inner) {
+            self.impls.record_concrete(&ty);
+          }
+        } else if let Some((path, args)) = self.render.applied(inner) {
           self.impls.record_path(path, args.len());
         }
       }

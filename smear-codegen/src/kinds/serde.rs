@@ -26,19 +26,17 @@ pub(crate) fn switched(options: &CodegenOptions) -> Option<&SerdeOptions> {
     .filter(|serde| serde.serialize() || serde.deserialize())
 }
 
-/// The attributes of the item of `def`: serde's path when it is not `::serde`, and, on a generic
-/// item, its bounds.
+/// serde's path, when it is not `::serde`: all that an item with no type parameter of its own is told.
+pub(crate) fn crate_attr(cx: &GenCx<'_, '_>) -> Option<Attribute> {
+  let path = tight(&switched(cx.options())?.path());
+  (path != "::serde").then(|| parse_quote!(#[serde(crate = #path)]))
+}
+
+/// The attributes of the item of `def`: [`crate_attr`], and, on a generic item, its bounds.
 pub(crate) fn item_attrs(cx: &GenCx<'_, '_>, def: Def<'_>) -> Vec<Attribute> {
-  let Some(serde) = switched(cx.options()) else {
-    return Vec::new();
-  };
-  let mut attrs = Vec::new();
-  let path = tight(&serde.path());
-  if path != "::serde" {
-    attrs.push(parse_quote!(#[serde(crate = #path)]));
-  }
-  attrs.extend(bounds(cx, def, serde, &path));
-  attrs
+  let bounds =
+    switched(cx.options()).and_then(|serde| bounds(cx, def, serde, &tight(&serde.path())));
+  crate_attr(cx).into_iter().chain(bounds).collect()
 }
 
 /// The bounds of the impls of the generic item of `def`, written for each parameter; `None` for an
