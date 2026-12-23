@@ -36,7 +36,7 @@ pub(crate) mod value_enum;
 /// - An interface that the plan skips has no trait, and nothing is said.
 /// - An interface that the tree writes a trait for is implemented beside the definition's item, and a
 ///   marker beside the marker's, or beside the item when the marker is elsewhere.
-/// - Any other, a generic marker or an interface of another crate, is `smear::codegen::unsupported`.
+/// - Any other, an interface of another crate among them, is `smear::codegen::unsupported`.
 pub(crate) fn check_implements(cx: &mut GenCx<'_, '_>, def: Def<'_>, allow_map_key: bool) {
   let model = cx.model();
   let map_key = model.builtins().map_key();

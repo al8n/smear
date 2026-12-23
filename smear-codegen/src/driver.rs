@@ -1139,7 +1139,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let mut trait_args = BTreeMap::new();
     let mut aliases = BTreeMap::new();
     for id in model.defs() {
-      if !(tables.interfaces.has_trait(id)
+      if !(tables.interfaces.is_written(id)
         || matches!(
           tables.disposition(id),
           Disposition::Emit(
@@ -1176,15 +1176,6 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
           union_types.insert(member_id, rust_type);
         }
       }
-      for (at, of) in generic_traits(model, def) {
-        // One that no trait is written for is refused where it stands, or is the plan's to pass over.
-        if tables.interfaces.has_trait(of) {
-          let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
-          if let Some(args) = types::trait_args(&mut gen_cx, at) {
-            trait_args.insert(at, args);
-          }
-        }
-      }
       if def.constant().is_some() {
         let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
         let at = Position::Constant(def);
@@ -1196,6 +1187,19 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
         if let Some(alias) = alias::read(&mut gen_cx, self.generator, def) {
           aliases.insert(id, alias);
+        }
+      }
+    }
+    for id in model.defs() {
+      let def = model.def(id);
+      let routed = tables.routes.seen_by(Reader::Run);
+      for (at, of) in generic_traits(model, def) {
+        // One that no trait is named for is refused where it stands, or is the plan's to pass over.
+        if tables.interfaces.passes(&tables.outline, routed, id, of) {
+          let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
+          if let Some(args) = types::trait_args(&mut gen_cx, at) {
+            trait_args.insert(at, args);
+          }
         }
       }
     }
@@ -1220,6 +1224,13 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let mut gen_cx = GenCx::new(cx, &tables, self.options, None, &self.reports);
     let again = meet::joined(&mut gen_cx);
     tables.interfaces.join(&again);
+    // The impls of the markers with type parameters that this run does not write.
+    let root = self.plan.and_then(Plan::root);
+    let (added, refused) = Apart::of(&tables, self.options, model, root).marks_with_args(&tables);
+    for report in refused {
+      self.reports.report(cx, report);
+    }
+    tables.marks.add(added);
     // Identity `vitrina::Nullness<Scope>` impls collected in Stage-7 first-reached order.
     let identity = Identity::build(
       model,

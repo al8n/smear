@@ -68,7 +68,7 @@ pub(crate) struct Instance {
   pub(crate) value: Result<(), NoValue>,
 }
 
-/// The interfaces, and the markers with no type parameter, that the tree writes, and what lists them.
+/// The interfaces and the markers that the tree writes, and what lists them.
 pub(crate) struct Interfaces {
   interfaces: BTreeMap<DefId, Interface>,
   /// Which instance each type is that names an interface with parameters.
@@ -107,13 +107,8 @@ impl Interfaces {
       else {
         return None;
       };
-      let (place, def) = (outline.place(id), model.def(id));
-      let generic = def.type_params().next().is_some();
-      let named = if def.is_marker() {
-        !generic
-      } else {
-        place == Place::Here || place == Place::OtherTree
-      };
+      let place = outline.place(id);
+      let named = model.def(id).is_marker() || matches!(place, Place::Here | Place::OtherTree);
       named.then_some(place)
     };
     let written = |id: DefId| trait_at(id) == Some(Place::Here);
@@ -293,6 +288,25 @@ impl Interfaces {
   /// and an entry may name.
   pub(crate) fn is_named(&self, def: DefId) -> bool {
     self.is_written(def) || self.is_marker_elsewhere(def) || self.found.contains_key(&def)
+  }
+
+  /// Whether this run maps what a bound or an entry of `of` passes to `interface`, whose trait it names:
+  /// for an item that it writes, and for a marker's impl for another tree's item or for the Rust type that
+  /// holds a definition.
+  pub(crate) fn passes(
+    &self,
+    outline: &Outline,
+    routes: Seen<'_>,
+    of: DefId,
+    interface: DefId,
+  ) -> bool {
+    let marker = !self.is_lent(interface);
+    self.is_named(interface)
+      && match outline.place(of) {
+        Place::Here => true,
+        Place::OtherTree => marker,
+        Place::OtherCrate | Place::Nowhere => marker && routes.is_routed(of),
+      }
   }
 
   /// Whether `def` is a marker that another tree, or another crate, holds, and that this one names.
@@ -483,6 +497,7 @@ pub(crate) fn listed<'a>(model: &'a Model, def: Def<'a>) -> impl Iterator<Item =
 pub(crate) mod apart;
 pub(crate) mod getters;
 pub(crate) mod instances;
+pub(crate) mod marked;
 pub(crate) mod meet;
 pub(crate) mod places;
 

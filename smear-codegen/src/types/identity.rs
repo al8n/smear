@@ -1,7 +1,10 @@
 //! Identity `vitrina::Nullness<Scope>` impls emitted in the tree's root module after `Scope`
 //! (design §5.4, §10.1; CG3, CG5).
 
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  rc::Rc,
+};
 
 use quote::quote;
 use smear_compiler::graphqlx::{DefId, MemberId, Model, TypeExprId};
@@ -11,6 +14,7 @@ use crate::{
   CodegenOptions, RustType,
   driver::Tables,
   facts,
+  interfaces::marked,
   outline::Outline,
   rust_type::{Leaf, Lower},
   types::{
@@ -60,7 +64,14 @@ impl Identity {
       outline,
       generics,
       impls: Impls::new(),
+      asked: BTreeMap::new(),
     };
+    for id in model.defs() {
+      let asked = marked::asked(tables, model.def(id), model);
+      if !asked.is_empty() {
+        collector.asked.insert(id, asked);
+      }
+    }
 
     for def_id in model.defs() {
       let def = model.def(def_id);
@@ -74,7 +85,13 @@ impl Identity {
           | Kind::Alias
           | Kind::Interface,
         ) => {}
-        _ => continue,
+        // An impl of a marker for its item, or for its Rust type, passes what an entry does.
+        _ => {
+          for (at, of) in generic_traits(model, def) {
+            collector.walk_args(of, tables.trait_args(at));
+          }
+          continue;
+        }
       }
       let emit_flags = crate::types::generics::emitted_default_flags(model, def, tables.sizes());
       // CG4 guarantees emitted parameter defaults only reference strictly earlier parameters, so
@@ -169,6 +186,9 @@ struct Collector<'a> {
   outline: &'a Outline,
   generics: &'a Generics,
   impls: Impls,
+  /// The type parameters of a definition that a Rust type holds, whose bound an impl of a marker for that
+  /// type asks for.
+  asked: BTreeMap<DefId, BTreeSet<u32>>,
 }
 
 impl Collector<'_> {
@@ -192,8 +212,15 @@ impl Collector<'_> {
         Leaf::Generated { def, args } | Leaf::Interface { def, args, .. } => {
           self.walk_args(*def, args);
         }
-        Leaf::ExternGeneric { args, .. } => {
-          for arg in args {
+        Leaf::ExternGeneric { def, args, .. } => {
+          for (index, arg) in (0..).zip(args) {
+            if self
+              .asked
+              .get(def)
+              .is_some_and(|asked| asked.contains(&index))
+            {
+              self.record_reached(arg);
+            }
             self.walk_lower(arg);
           }
         }

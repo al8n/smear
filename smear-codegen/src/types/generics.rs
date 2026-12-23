@@ -1054,10 +1054,7 @@ pub(crate) fn check_bounds(cx: &mut GenCx<'_, '_>, def: Def<'_>) {
       Diagnostic::builder(kind.code(), bound.location())
         .severity(kind.severity())
         .message(message)
-        .help(
-          "a bound is written on an interface that this tree writes, and on a marker with no type \
-           parameter",
-        )
+        .help("a bound is written on a marker, and on an interface that this tree writes")
         .build(),
     );
   }
@@ -1149,6 +1146,41 @@ pub(crate) fn declare(
     };
     if written.insert(predicate.to_token_stream().to_string()) {
       generics.make_where_clause().predicates.push(predicate);
+    }
+  }
+  Some(generics)
+}
+
+/// The generics of an impl for a Rust type that is no item of this run, a scalar's or the one a definition
+/// is held as: the type parameters of `def`, those of `asked` with their `Nullness` bound, and for those
+/// the `where` clause of the schema's bounds. `None` when a name is missing, which was reported.
+pub(crate) fn declare_impl(
+  tables: &Tables,
+  render: &Render<'_>,
+  def: Def<'_>,
+  asked: &BTreeSet<u32>,
+) -> Option<SynGenerics> {
+  let (model, options) = (render.model, render.options);
+  let vitrina = options.vitrina();
+  let scope = scope_path(model, render.from, options.scope());
+  let mut generics = SynGenerics::default();
+  for param in def.type_params() {
+    let ident = tables.names().type_param(def.id(), param.index())?;
+    generics.params.push(if asked.contains(&param.index()) {
+      parse_quote!(#ident: #vitrina::Nullness<#scope>)
+    } else {
+      parse_quote!(#ident)
+    });
+  }
+  let bounds = traits_of_bounds(model, def);
+  for (index, at, of) in bounds.filter(|(index, ..)| asked.contains(index)) {
+    if tables.interfaces().is_named(of) {
+      let ident = tables.names().type_param(def.id(), index)?;
+      let trait_ = tables.trait_at(render, of, at)?;
+      let clause = generics.make_where_clause();
+      clause
+        .predicates
+        .push(parse_quote!(#ident::NonNull: #trait_));
     }
   }
   Some(generics)

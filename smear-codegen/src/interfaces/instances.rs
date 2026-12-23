@@ -253,6 +253,12 @@ pub(crate) fn named(
     out: Vec::new(),
   };
   for id in model.defs() {
+    let def = model.def(id);
+    for (at, of) in generic_traits(model, def) {
+      if interfaces.passes(outline, routes, id, of) {
+        finder.position(at, false);
+      }
+    }
     let Disposition::Emit(
       Kind::Object
       | Kind::InputObject { .. }
@@ -264,7 +270,6 @@ pub(crate) fn named(
     else {
       continue;
     };
-    let def = model.def(id);
     let defaults = def
       .type_params()
       .zip(emitted_default_flags(model, def, sizes))
@@ -290,11 +295,6 @@ pub(crate) fn named(
     let others = others.chain(def.constant().map(|constant| constant.ty()));
     for at in others.chain(def.aliased()) {
       finder.position(at, true);
-    }
-    for (at, of) in generic_traits(model, def) {
-      if interfaces.is_named(of) {
-        finder.position(at, false);
-      }
     }
     if def.kind() == DefKind::Object {
       for entry in listed(model, def) {

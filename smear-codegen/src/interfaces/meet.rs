@@ -43,6 +43,69 @@ enum Term {
   Other(String),
 }
 
+/// A list of types as rustc compares two impls by it, with the names of the type parameters that it may
+/// use.
+#[derive(Clone, Debug)]
+pub(crate) struct Side {
+  terms: Vec<Term>,
+  params: u32,
+}
+
+impl Side {
+  /// `types`, where `params` are the names of the impl's own type parameters.
+  pub(crate) fn read<'t>(params: &[String], types: impl IntoIterator<Item = &'t Type>) -> Self {
+    Self {
+      terms: types.into_iter().map(|ty| term(params, ty)).collect(),
+      params: params.len() as u32,
+    }
+  }
+
+  /// How it stands to `other`, whose type parameters are other variables unless `shared` says that one
+  /// definition wrote both.
+  pub(crate) fn meets(&self, other: &Self, shared: bool) -> Meet {
+    // One list for one impl, whatever its parameters are called.
+    if numbered(&self.terms) == numbered(&other.terms) {
+      return Meet::Same;
+    }
+    let by = if shared { 0 } else { self.params };
+    let others: Vec<Term> = other
+      .terms
+      .iter()
+      .map(|term| renamed(term, &mut |index| index + by))
+      .collect();
+    if unify(&self.terms, &others) {
+      Meet::Possible
+    } else {
+      Meet::Never
+    }
+  }
+}
+
+/// `terms`, with each type parameter numbered as it first appears.
+fn numbered(terms: &[Term]) -> Vec<Term> {
+  let mut seen: BTreeMap<u32, u32> = BTreeMap::new();
+  let mut number = |index| {
+    let next = seen.len() as u32;
+    *seen.entry(index).or_insert(next)
+  };
+  let terms = terms.iter();
+  terms.map(|term| renamed(term, &mut number)).collect()
+}
+
+/// `term`, with each type parameter as `name` has it.
+fn renamed(term: &Term, name: &mut impl FnMut(u32) -> u32) -> Term {
+  #[cfg(test)]
+  crate::steps::tick();
+  let mut each = |held: &[Term]| held.iter().map(|held| renamed(held, name)).collect();
+  match term {
+    Term::Path(key, held) => Term::Path(key.clone(), each(held)),
+    Term::Shape(what, held) => Term::Shape(what, each(held)),
+    Term::Param(index) => Term::Param(name(*index)),
+    Term::Projection(index) => Term::Projection(name(*index)),
+    Term::Other(text) => Term::Other(text.clone()),
+  }
+}
+
 /// How the arguments `left` and `right`, which two entries of `owner` pass to one interface, stand.
 /// `None` when a name is missing, which was reported.
 pub(crate) fn meet(

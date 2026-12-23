@@ -723,3 +723,21 @@ fn a_stated_object_that_lists_an_interface_of_ours_is_refused() {
     silent(&generate(&analysis, &both));
   }
 }
+
+#[test]
+fn a_marker_with_parameters_of_another_crate() {
+  let ops = ("ops", "interface Tag<X> @marker\n");
+  let options = stating(&[("ops", "::ops_items")]);
+  let app = "type Own implements ^::ops::Tag<Int> { n: Int }\n\
+             scalar Cents implements ^::ops::Tag<Int!> @extern(lang: \"rust\", type: \"crate::Cents\")\n";
+  let text = dense(silent(&generate(
+    &analyze_all(&[("app", app), ops]),
+    &options,
+  )));
+  for part in [
+    "impl::ops_items::Tag<::core::option::Option<::core::primitive::i32>>forsuper::app::Own{}",
+    "impl::ops_items::Tag<::core::primitive::i32>forcrate::Cents{}",
+  ] {
+    assert!(text.contains(part), "no `{part}`: {text}");
+  }
+}

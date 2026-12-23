@@ -1630,12 +1630,16 @@ fn a_marker_of_another_crate_has_one_impl_in_a_build() {
   let scratch = Scratch::new("marker");
   let ops = ExternPackage::new("ops", parse_quote!(::ops));
   let owner = Refs(CodegenOptions::new().with_extern_packages([ops]));
-  let text = "scalar Cents implements ^::ops::Sortable @extern(lang: \"rust\", type: \"crate::Cents\")\n\
+  let text = "scalar Cents implements ^::ops::Sortable & ^::ops::Tag<Int> & ^::ops::Tag<Int!> \
+              @extern(lang: \"rust\", type: \"crate::Cents\")\n\
               type Fee implements ^::ops::Sortable { c: Cents }\ntype Query { fee: Fee }\n";
   let root = package("app", &[("schema.graphqlx", text)], &["ops"]);
   let ops = package(
     "ops",
-    &[("schema.graphqlx", "interface Sortable @marker\n")],
+    &[(
+      "schema.graphqlx",
+      "interface Sortable @marker\ninterface Tag<X> @marker\n",
+    )],
     &[],
   );
   let dependencies = [ops];
@@ -1672,6 +1676,8 @@ fn a_marker_of_another_crate_has_one_impl_in_a_build() {
     counts("impl ::ops::Sortable for crate::Cents {}"),
     [1, 0, 0]
   );
+  // Each of the two that a marker with a parameter has.
+  assert_eq!(counts("impl ::ops::Tag<"), [2, 0, 0]);
   assert_eq!(
     counts("impl ::ops::Sortable for self::app::FeeRef {}"),
     [1, 1, 1]

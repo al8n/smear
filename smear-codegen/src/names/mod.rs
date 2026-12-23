@@ -14,7 +14,7 @@ use syn::{Ident, ext::IdentExt};
 use crate::{
   CodegenOptions, DiagnosticKind, VariantOf, WrittenDef,
   base::{Place, RustAttrs},
-  interfaces::Interfaces,
+  interfaces::{Interfaces, marked::numbered},
   outline::Outline,
   safe_ident::SafeIdent,
   tree,
@@ -215,9 +215,19 @@ impl Names {
 
     for id in model.defs() {
       let (kind, elsewhere) = match outline.disposition(id) {
-        Disposition::Emit(kind) => (kind, false),
-        Disposition::Extern(kind) => (kind, true),
-        _ => continue,
+        Disposition::Emit(kind) => (Some(kind), false),
+        Disposition::Extern(kind) => (Some(kind), true),
+        _ => (None, true),
+      };
+      // An impl for its Rust type is all that names a parameter of one that this run writes no item for.
+      if elsewhere {
+        for param in model.def(id).type_params() {
+          let name = SafeIdent::from_override(param.name(), numbered(param.index()));
+          type_params.insert((id, param.index()), name);
+        }
+      }
+      let Some(kind) = kind else {
+        continue;
       };
       // A constant's names are values: see `name_constants`.
       if matches!(kind, Kind::Constant | Kind::Other) {
@@ -240,7 +250,7 @@ impl Names {
             defs.insert(id, safe);
           }
         }
-        // A default names an enum's value. Nothing here names a field or a type parameter.
+        // A default names an enum's value. Nothing here names a field.
         if kind == Kind::Enum {
           for &value in outline.schema_members(id) {
             if let Some(safe) = variant_name(cx, model, rust_attrs, value, "enum value") {
