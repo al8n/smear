@@ -1,5 +1,7 @@
 //! The names that a lowerer to GraphQL, and a generator of code, give what has none of its own.
 
+mod shows;
+
 use std::{string::String, vec, vec::Vec};
 
 use super::{
