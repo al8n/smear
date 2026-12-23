@@ -532,6 +532,8 @@
 //! - A `@oneOf` field name for an input union member is its member's name in `lowerCamelCase`
 //!   (`int`, `byName`), which [`union_member_key`] answers, and an output wrapper object name is the union's name followed by the
 //!   member's name (`UInt`).
+//! - The five scalars that GraphQL names are read by their type ([`graphql_scalar`]): a member
+//!   written `i32` or `Int` is named `int`. A type alias or an `as` name is the user's, and stays.
 //! - A compound member is named from its parts: an instantiation by its definition's name followed
 //!   by its arguments' names (`pageUser`), a list by its element's name followed by `List`
 //!   (`pointList`), and a member written through a type alias by the alias's name.
@@ -608,7 +610,9 @@ pub use id::{
   TypeExprId, ValueId,
 };
 pub use limits::Limits;
-pub use lowered::union_member_key;
+pub use lowered::{
+  NamePart, graphql_scalar, instance_name, list_name, union_member_key, written_scalar,
+};
 pub use model::{
   AliasTypeExpr, Application, ApplicationArgument, BinaryExpr, BinaryOp, Builtins, CanonicalName,
   Collection, Constant, ConstantUse, Contribution, Contributions, Def, DefKind, Description,

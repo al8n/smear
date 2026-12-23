@@ -504,7 +504,7 @@ fn a_plugin_reads_each_value_enum() {
   assert!(output.file().is_some(), "{:#?}", output.diagnostics());
   assert_eq!(
     plugin.seen(),
-    ["SI32Value false A", "SI32NonNullValue true B"]
+    ["SIntValue false A", "SIntNonNullValue true B"]
   );
 }
 

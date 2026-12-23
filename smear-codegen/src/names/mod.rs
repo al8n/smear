@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use smear_compiler::graphqlx::{
-  Cx, DefId, Diagnostic, MemberId, Model, ModuleId, PackageId, PackageKind, TypeExprId,
-  TypeExprKind,
+  Cx, DefId, Diagnostic, MemberId, Model, ModuleId, NamePart, PackageId, PackageKind, TypeExprId,
+  TypeExprKind, graphql_scalar, instance_name, written_scalar,
 };
 use syn::{Ident, ext::IdentExt};
 
@@ -30,6 +30,11 @@ use collide::{HELP_ALIAS, HELP_ESCAPE, HELP_MODULE, HELP_PARAM, Scope};
 /// The trait in the tree's root that answers an object's name, whichever interface is asked. No schema
 /// takes the name: the root holds modules, in snake_case, and the scope marker.
 pub(crate) const TYPENAME: &str = "Typename";
+
+/// The Rust name of the built-in scalar that GraphQL calls `name`: Rust writes `ID` as `Id`.
+pub(crate) fn scalar_name(name: &'static str) -> &'static str {
+  if name == "ID" { "Id" } else { name }
+}
 
 /// `name` in snake_case, spelled as a Rust 2024 identifier, or `None` when it becomes none.
 #[cfg_attr(
@@ -474,20 +479,23 @@ impl Names {
       };
       let def = model.def(id);
       let scope = scopes.modules.entry(def.module()).or_default();
-      let mut claim = |cx: &mut Cx<'_>, args: &str, suffix: &str, what: String| {
-        let safe = SafeIdent::as_written(&format!("{name}{args}{suffix}"))?;
+      let mut claim = |cx: &mut Cx<'_>, base: &str, suffix: &str, what: String| {
+        let safe = SafeIdent::as_written(&format!("{base}{suffix}"))?;
         scope
           .claim(cx, &safe, what, def.location(), HELP_DERIVED)
           .then(|| safe.into_ident())
       };
       let ext = suffixes.ext_trait().then(|| {
         let what = format!("the extension trait of `{}`", def.name());
-        claim(cx, "", suffixes.ext_suffix(), what)
+        claim(cx, &name, suffixes.ext_suffix(), what)
       });
       if let Some(ext) = ext.flatten() {
         self.exts.insert(id, ext);
       }
       let part = |id: DefId| {
+        if let Some(scalar) = graphql_scalar(model.def(id)) {
+          return String::from(scalar_name(scalar));
+        }
         let own = self
           .defs
           .get(&id)
@@ -498,9 +506,13 @@ impl Names {
       for (at, instance) in interfaces.enums(id) {
         #[cfg(test)]
         crate::steps::tick();
-        let args = instance.shown.args_name(&part);
+        let args = instance.shown.args(&part);
+        let args = args
+          .iter()
+          .map(|(arg, non_null)| NamePart::new(arg).with_non_null(*non_null));
+        let base = instance_name(&name, args);
         let what = format!("the value enum of `{}`", instance.written);
-        if let Some(value) = claim(cx, &args, suffixes.value_suffix(), what) {
+        if let Some(value) = claim(cx, &base, suffixes.value_suffix(), what) {
           let name = value.unraw().to_string();
           self.instances.insert((id, name), at);
           self.values.insert((id, at), value);
@@ -847,8 +859,9 @@ fn name_union_members(
 
 /// The name of the variant that `member` is: the last segment of its path, then its written
 /// arguments' names, each a variant's own, `List` after a list's element, and each definition's Rust
-/// name in `defs` where the schema's own name is written. A type alias has its own name, whatever it
-/// stands for. Else the part that has no name: one that does not resolve.
+/// name in `defs` where the schema's own name is written. One of GraphQL's five scalars is `Int`,
+/// `Float`, `Boolean`, `String` or `Id`, by either of its names. A type alias has its own name,
+/// whatever it stands for. Else the part that has no name: one that does not resolve.
 fn member_name(
   model: &Model,
   defs: &BTreeMap<DefId, SafeIdent>,
@@ -879,7 +892,9 @@ fn member_name(
       _ => return Err(id),
     };
     let own = own.map(|own| own.ident().unraw().to_string());
-    let part_name = camel(own.as_deref().unwrap_or(written)).ok_or(id)?;
+    // One of GraphQL's own scalars is named by its type, as its key is.
+    let scalar = written_scalar(model, part).map(scalar_name);
+    let part_name = camel(scalar.or(own.as_deref()).unwrap_or(written)).ok_or(id)?;
     name.push_str(&part_name.ident().unraw().to_string());
     stack.extend(part.written_args().iter().rev().copied().map(Some));
   }

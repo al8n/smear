@@ -2,8 +2,8 @@
 
 use packvec::Utf8Bytes;
 use smear_codegen_fixture::generic_interfaces::generic_interfaces::{
-  Board, BothIdValue, Chain, Coin, Count, CountI32NonNullValue, CountI32Value, Edge, EdgeExt,
-  EdgeUserValue, Holder, Label, LinkI32Value, NamedValue, Node, Rack, Row, Shelf, Stand, Tag,
+  Board, BothIdValue, Chain, Coin, Count, CountIntNonNullValue, CountIntValue, Edge, EdgeExt,
+  EdgeUserValue, Holder, Label, LinkIntValue, NamedValue, Node, Rack, Row, Shelf, Stand, Tag,
   Twice, User, UserEdge, Users,
 };
 
@@ -63,8 +63,8 @@ fn an_object_of_two_instantiations_is_called_by_the_trait() {
 fn each_instantiation_has_its_own_enum() {
   let twice = || Twice::new().with_n(2);
   let board = Board::new()
-    .with_one(CountI32Value::Twice(twice()))
-    .with_other(CountI32NonNullValue::Twice(twice()))
+    .with_one(CountIntValue::Twice(twice()))
+    .with_other(CountIntNonNullValue::Twice(twice()))
     .with_both(BothIdValue::Label(Label::new().with_n(3)))
     .with_edge(UserEdge::new(user("b")).into_value());
   let one = board.one().expect("one");
@@ -81,7 +81,7 @@ fn each_instantiation_has_its_own_enum() {
 #[test]
 fn an_object_holds_the_enum_that_it_is_a_variant_of() {
   let link = |v, next: Option<Chain>| {
-    let next = next.map(|next| Box::new(LinkI32Value::Chain(next)));
+    let next = next.map(|next| Box::new(LinkIntValue::Chain(next)));
     Chain::new().with_v(v).maybe_with_next(next)
   };
   let chain = link(1, Some(link(2, Some(link(3, None)))));

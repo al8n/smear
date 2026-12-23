@@ -4,7 +4,8 @@
 use std::collections::BTreeSet;
 
 use smear_compiler::graphqlx::{
-  Def, DefId, DefKind, Model, TyId, TyKind, TypeExprId, TypeExprKind,
+  Def, DefId, DefKind, Model, NamePart, TyId, TyKind, TypeExprId, TypeExprKind, instance_name,
+  list_name,
 };
 use tokora::diagnostic::Location;
 
@@ -67,21 +68,26 @@ impl Shown {
     Self::read(model, generics, ty, false)
   }
 
-  /// The names of the interface's arguments, one after another, where `name` answers a definition's.
-  pub(crate) fn args_name(&self, name: &dyn Fn(DefId) -> String) -> String {
-    self.held.iter().map(|arg| arg.name(name)).collect()
+  /// Its arguments, or a list's element, each with its name and whether its `!` is told, where
+  /// `definition` answers a definition's name.
+  pub(crate) fn args(&self, definition: &dyn Fn(DefId) -> String) -> Vec<(String, bool)> {
+    let args = self.held.iter();
+    args
+      .map(|arg| (arg.name(definition), arg.non_null))
+      .collect()
   }
 
-  fn name(&self, name: &dyn Fn(DefId) -> String) -> String {
-    let mut out = self.head.map(name).unwrap_or_default();
-    out.push_str(&self.args_name(name));
-    if self.head.is_none() {
-      out.push_str("List");
+  /// Its name, but for its own `!`, which what holds it tells.
+  fn name(&self, definition: &dyn Fn(DefId) -> String) -> String {
+    let args = self.args(definition);
+    let mut args = args
+      .iter()
+      .map(|(arg, non_null)| NamePart::new(arg).with_non_null(*non_null));
+    match self.head {
+      Some(head) => instance_name(&definition(head), args),
+      // A list holds its element alone.
+      None => args.next().map(list_name).unwrap_or_default(),
     }
-    if self.non_null {
-      out.push_str("NonNull");
-    }
-    out
   }
 }
 

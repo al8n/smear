@@ -438,6 +438,18 @@ fn an_input_union_is_one_key() {
     );
   }
 
+  // A scalar by Rust's name has the key and the variant that it has by GraphQL's.
+  let items = self::items(
+    &format!("{by_name}union Filter = i32 | f64 | bool | ByName\n"),
+    &plain(),
+  );
+  for (variant, key) in [("Int", "int"), ("Float", "float"), ("Boolean", "boolean")] {
+    assert_eq!(
+      part(&items, "Filter", variant),
+      [format!("#[serde(rename=\"{key}\")]")]
+    );
+  }
+
   let alone = "union IdOrSlug = ID | String\n";
   let nested =
     format!("{by_name}input ById {{ id: ID! }}\nunion In = Int | ById\nunion Out = In | ByName\n");

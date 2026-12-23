@@ -1157,7 +1157,7 @@ fn a_position_that_names_a_generic_interface() {
   let interface = "interface H<T> { n: Int }\n";
   let output = run(&format!("{interface}type Q {{ h: H<Int> }}\n"));
   assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
-  assert!(dense(&output).contains("h:::core::option::Option<super::app::HI32Value>"));
+  assert!(dense(&output).contains("h:::core::option::Option<super::app::HIntValue>"));
 
   let output = run(&format!(
     "{interface}interface Rack {{ h: H<Int> }}\ntype A implements H<Int> {{ n: Int }}\n\
@@ -1250,15 +1250,15 @@ fn an_instantiation_has_its_own_enum() {
   );
   let text = dense(&output);
   for field in [
-    "x:::core::option::Option<super::app::SI32Value>",
-    "y:::core::option::Option<super::app::SI32NonNullValue>",
+    "x:::core::option::Option<super::app::SIntValue>",
+    "y:::core::option::Option<super::app::SIntNonNullValue>",
   ] {
     assert!(text.contains(field), "no `{field}`: {text}");
   }
   let (_, app) = parsed(&output);
   assert_eq!(
     value_enums(&app),
-    ["SI32Value A(A)", "SI32NonNullValue B(B)"]
+    ["SIntValue A(A)", "SIntNonNullValue B(B)"]
   );
 }
 
@@ -1270,11 +1270,11 @@ fn two_types_that_rust_does_not_tell_apart_have_one() {
   );
   assert_eq!(
     dense(&output)
-      .matches("Option<super::app::GI32Value>")
+      .matches("Option<super::app::GIntValue>")
       .count(),
     2
   );
-  assert_eq!(value_enums(&parsed(&output).1), ["GI32Value A(A) B(B)"]);
+  assert_eq!(value_enums(&parsed(&output).1), ["GIntValue A(A) B(B)"]);
 
   let output = instantiated(
     "type User { a: Int }\ntype Conn<T> { items: [T!]! }\n\
@@ -1287,11 +1287,17 @@ fn two_types_that_rust_does_not_tell_apart_have_one() {
 #[test]
 fn each_name_says_what_rust_shows() {
   for (position, name) in [
-    ("G<[Int]>", "GI32ListValue"),
-    ("G<[Int!]!>", "GI32NonNullListValue"),
-    ("S<[Int!]!>", "SI32NonNullListNonNullValue"),
-    ("G<^::std::HashMap<String!, Int>>", "GHashMapStringI32Value"),
+    ("G<[Int]>", "GIntListValue"),
+    ("G<[Int!]!>", "GIntNonNullListValue"),
+    ("S<[Int!]!>", "SIntNonNullListNonNullValue"),
+    ("G<^::std::HashMap<String!, Int>>", "GHashMapStringIntValue"),
     ("G<user_row>", "GUserRowValue"),
+    ("G<Float>", "GFloatValue"),
+    ("G<Boolean>", "GBooleanValue"),
+    ("G<ID>", "GIdValue"),
+    ("G<string>", "GStringValue"),
+    ("G<u8>", "GU8Value"),
+    ("G<[ID!]>", "GIdNonNullListValue"),
   ] {
     let output = instantiated(&format!(
       "type user_row {{ a: Int }}\ntype Q {{ x: {position} }}"
@@ -1299,6 +1305,18 @@ fn each_name_says_what_rust_shows() {
     assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
     assert_eq!(value_enums(&parsed(&output).1), [name], "{position}");
   }
+
+  // One scalar by two names is one type, and has one enum.
+  let output = instantiated("type Q { x: G<i32>  y: G<Int> }");
+  assert_eq!(value_enums(&parsed(&output).1), ["GIntValue"]);
+
+  // An alias of the schema's names no enum.
+  let output = instantiated(
+    "type User { a: Int }\ninterface Edge<T> { of: T }\n\
+     type UserEdge = Edge<User>\ntype Q { x: UserEdge }",
+  );
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  assert_eq!(value_enums(&parsed(&output).1), ["EdgeUserValue"]);
 }
 
 #[test]
@@ -1335,11 +1353,11 @@ fn an_object_in_two_enums_is_called_by_its_trait() {
   let (_, app) = parsed(&output);
   assert_eq!(
     value_enums(&app),
-    ["HI32Value P(P)", "HI32NonNullValue P(P)"]
+    ["HIntValue P(P)", "HIntNonNullValue P(P)"]
   );
   for (name, arg) in [
-    ("HI32Value", I32),
-    ("HI32NonNullValue", "::core::primitive::i32"),
+    ("HIntValue", I32),
+    ("HIntNonNullValue", "::core::primitive::i32"),
   ] {
     let trait_ = format!("super::app::H<{arg}>");
     let found = body(&app, &format!("impl{trait_}forsuper::app::{name}"), "n");
@@ -1365,7 +1383,7 @@ fn an_enum_implements_what_its_interface_lists() {
     String::from("super::app::N"),
     String::from("super::app::Mark"),
   ] {
-    let header = format!("impl{trait_}forsuper::app::S2I32Value{{");
+    let header = format!("impl{trait_}forsuper::app::S2IntValue{{");
     assert_eq!(text.matches(&header).count(), 1, "{header}: {text}");
   }
 }
@@ -1394,8 +1412,8 @@ fn an_instantiation_nothing_implements_has_an_empty_enum() {
   let output = instantiated("type Q { x: S<Int> }");
   assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
   let (_, app) = parsed(&output);
-  assert_eq!(value_enums(&app), ["SI32Value"]);
-  let header = format!("implsuper::app::S<{I32}>forsuper::app::SI32Value");
+  assert_eq!(value_enums(&app), ["SIntValue"]);
+  let header = format!("implsuper::app::S<{I32}>forsuper::app::SIntValue");
   assert_eq!(body(&app, &header, "v"), "match*self{}");
 }
 
@@ -1490,13 +1508,24 @@ fn only_what_the_run_maps_has_one() {
 #[test]
 fn two_enums_of_one_name_collide() {
   let output = run(
-    "interface Holder<T> { v: T }\ninterface HolderI32 { n: Int }\ntype Q { x: Holder<Int> }\n",
+    "interface Holder<T> { v: T }\ninterface HolderInt { n: Int }\ntype Q { x: Holder<Int> }\n",
   );
   assert_eq!(codes(&output), ["smear::codegen::name-collision"]);
   let (.., message) = report(&output, DiagnosticKind::NameCollision);
-  for part in ["the value enum of `Holder<Int>`", "`HolderI32Value`"] {
+  for part in ["the value enum of `Holder<Int>`", "`HolderIntValue`"] {
     assert!(message.contains(part), "{message}");
   }
+}
+
+#[test]
+fn two_scalars_that_share_a_name_collide() {
+  let output = run(
+    "mod geo { scalar Float @extern(lang: \"rust\", type: \"crate::Float\") }\n\
+     interface Edge<T> { v: T }\ntype Q { x: Edge<f64>  y: Edge<~::geo::Float> }\n",
+  );
+  assert_eq!(codes(&output), ["smear::codegen::name-collision"]);
+  let (.., message) = report(&output, DiagnosticKind::NameCollision);
+  assert!(message.contains("`EdgeFloatValue`"), "{message}");
 }
 
 #[test]
@@ -1516,7 +1545,7 @@ fn an_instantiation_has_the_default_that_is_one_of_its_values() {
               type Q { x: S<Int>! }\n";
   let options = waive_query_root().with_default_impls(true);
   let text = dense(&generate(&one(text), &options));
-  let header = "impl::core::default::Defaultforsuper::app::SI32Value{";
+  let header = "impl::core::default::Defaultforsuper::app::SIntValue{";
   assert!(text.contains(header), "{text}");
 }
 
@@ -1687,7 +1716,7 @@ fn a_value_enum_has_the_markers_of_its_own_arguments() {
     tags(&parsed(&output).1),
     [
       format!("implTag<{I32}>forA{{}}"),
-      format!("implTag<{I32}>forSI32Value{{}}"),
+      format!("implTag<{I32}>forSIntValue{{}}"),
     ]
   );
 }

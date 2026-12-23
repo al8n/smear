@@ -30,7 +30,9 @@ All notable changes to Smear are documented in this file.
   `display`. A constant is a function, and a `const` item where its value is one. A type's own
   default is lowered where a literal leaves a field out, and under `default_impls` each struct, enum
   and value enum that has one in the schema implements `Default` with it. A union's value is
-  its member's variant, and a member that is a list is named after its element, `IntList`. A type
+  its member's variant, and a member that is a list is named after its element, `IntList`. The five
+  scalars that GraphQL names are `Int`, `Float`, `Boolean`, `String` and `Id` in a variant and in a
+  value enum's name, however the schema writes them. A type
   alias is a Rust alias, which no generated item names, and one that Rust cannot write is left out with a
   warning; a route, a union's member and an `implements` entry follow one. `@default(value: …)` on a field
   is the field's default, as `= …` is, unless `CodegenOptions::with_default_directive_read(false)`.
@@ -73,7 +75,10 @@ All notable changes to Smear are documented in this file.
   - **Diagnostics:** `DiagnosticKind::DuplicateDefault` (`smear::graphqlx::duplicate-default`), for a
     field that writes both.
 - `smear-compiler`: `union_member_key` names the field that stands for a union's member in the
-  `@oneOf` input object the union is in GraphQL: `byName`, `intList`, `pageUser`.
+  `@oneOf` input object the union is in GraphQL: `byName`, `intList`, `pageUser`. The five scalars
+  that GraphQL names are read by their type, so `i32` and `Int` are both `int`.
+- `smear-compiler`: `graphql_scalar` and `written_scalar` answer GraphQL's name of such a scalar,
+  and `instance_name` and `list_name` put the name of an instantiation and of a list together.
 - `smear-compiler`: a GraphQLx union's own default, and with it every form of the language.
   - **`union Id = u64 | string = 0u64`** is a value of the union: `Def::default()` answers it, and
     the walk reaches it at `Site::TypeDefault`. `= A`, a member's name, is that member's own default,
