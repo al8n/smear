@@ -1226,6 +1226,16 @@ fn the_form_of_a_text() {
      \"\"\"The member `String` of `Id`.\"\"\"\ntype IdString {\n  value: String!\n}\n\n\
      type Query {\n  id: Id\n}\n",
   );
+  // An input that takes one of its fields says so, where an extension does too.
+  for text in [
+    "input C @oneOf { a: Int b: Int } type Query { f(c: C): Int }",
+    "input C { a: Int b: Int } extend input C @oneOf type Query { f(c: C): Int }",
+  ] {
+    writes(
+      text,
+      "input C @oneOf {\n  a: Int\n  b: Int\n}\n\ntype Query {\n  f(c: C): Int\n}\n",
+    );
+  }
   // A marker is no part of the schema.
   writes(
     "interface Mark @marker type A implements Mark { x: Int } type Query { a: A }",
@@ -1382,6 +1392,17 @@ fn a_word_of_the_text_leads_to_the_source() {
 /// The schema of the text is built by GraphQL's own builder.
 #[cfg(feature = "validator")]
 mod schema {
+  use smear::{
+    lexer::tokora::{Parse as _, Parser},
+    parser::graphql::{
+      GraphQL,
+      ast::ExecutableDocument,
+      error::GraphqlErrors,
+      syntactic::{GraphqlLexer, executable_document},
+    },
+    validator::{Budget, First, Rule, Scratch, validate_executable},
+  };
+
   use super::*;
 
   /// `text` as a string of GraphQLx.
@@ -1500,6 +1521,42 @@ mod schema {
         Some(case.as_str()),
         "{case:?}"
       );
+    }
+  }
+
+  #[test]
+  fn an_input_of_one_field_stays_one() {
+    let analysis = analyzed("input C @oneOf { a: Int b: Int } type Query { f(c: C): Int }");
+    let lowered = lower(&analysis, &[]).expect("nothing is refused");
+    let schema = lowered.schema().expect("GraphQL accepts it");
+    let (_, input) = schema.type_by_name(b"C").expect("it is there");
+    assert!(input.is_one_of());
+    for (request, valid) in [
+      ("{ f(c: {a: 1}) }", true),
+      ("{ f(c: {a: 1, b: 2}) }", false),
+    ] {
+      let document = Parser::with_parser::<
+        GraphqlLexer<'_, str>,
+        ExecutableDocument<&str>,
+        GraphqlErrors<&str>,
+        _,
+        GraphQL,
+      >(executable_document)
+      .parse_str(request)
+      .expect("the request parses");
+      let mut sink = First::new();
+      let answer = validate_executable(
+        &schema,
+        &document,
+        &mut Scratch::new(),
+        &Budget::default(),
+        &mut sink,
+      );
+      assert_eq!(answer.is_ok(), valid, "{request}");
+      if !valid {
+        let diagnostic = sink.get().expect("a diagnostic");
+        assert_eq!(diagnostic.rule(), Rule::ValuesOfCorrectType);
+      }
     }
   }
 

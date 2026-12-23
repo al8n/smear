@@ -128,6 +128,18 @@ fn is_block(text: &str) -> bool {
       .any(|line: &str| holds(line) && !line.starts_with([' ', '\t']))
 }
 
+/// The first application of `directive` among `applications`.
+fn application<'a>(
+  model: &'a Model,
+  applications: &[ApplicationId],
+  directive: DefId,
+) -> Option<Application<'a>> {
+  applications
+    .iter()
+    .map(|&id: &ApplicationId| model.application(id))
+    .find(|one: &Application<'a>| one.directive() == Resolution::Resolved(directive))
+}
+
 /// The value of the argument `argument` of the first application of `directive` among
 /// `applications`: `None` when the directive is not applied, and `Some(None)` when it gives the
 /// argument no string.
@@ -137,12 +149,8 @@ fn applied<'a>(
   directive: DefId,
   argument: &str,
 ) -> Option<Option<&'a str>> {
-  let application = applications
-    .iter()
-    .map(|&id: &ApplicationId| model.application(id))
-    .find(|one: &Application<'a>| one.directive() == Resolution::Resolved(directive))?;
   Some(
-    application
+    application(model, applications, directive)?
       .arguments()
       .iter()
       .find(|given: &&ApplicationArgument| model.member(given.argument()).name() == argument)
@@ -446,6 +454,10 @@ impl<'l, 'a> Writer<'l, 'a> {
       }
       DefKind::InputObject => {
         self.begin(description, "input", name, at)?;
+        // Without it GraphQL would take a value with two of the fields, or with none.
+        if application(model, of.applications(), model.builtins().one_of()).is_some() {
+          self.push(" @oneOf")?;
+        }
         self.members(row, of.input_fields(), Some(Side::Input))
       }
       DefKind::Enum => {
