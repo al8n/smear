@@ -110,8 +110,8 @@ pub use split::Executor;
 #[cfg(test)]
 mod tests;
 
-/// Enough concurrency that a driver never has to think about the knob, low enough that a runaway
-/// document cannot make the executor hand out unbounded work.
+/// Enough concurrency that a driver that answers each field by itself never has to think about the
+/// knob, low enough that a runaway document cannot make the executor hand out unbounded work.
 const DEFAULT_IN_FLIGHT: NonZeroU32 = NonZeroU32::new(256).expect("256 is not zero");
 
 /// Larger than any response a schema designer meant to return, small enough to be a bound.
@@ -785,6 +785,13 @@ impl Limits {
   /// `poll_resolve` returns `None` at the ceiling even when work remains. This is the whole of the
   /// executor's flow control and it is deliberately the only kind: a driver that resolves fields
   /// against a connection pool of eight sets this to eight and never has to model the pool twice.
+  ///
+  /// **It is also the largest call that a driver can make of one level.** Where it answers the same
+  /// field of many parents at once, it is lent no more of them than this before one is answered: at
+  /// the default, a level of a thousand comes as four calls, one behind the other. Each field beside
+  /// it that waits for an answer of its own takes a place too, and where such fields fill the
+  /// ceiling, the level comes one parent at a time. So a driver that gathers sets this to the size
+  /// of its levels: a parent that waits there is an entry in a table, and no work.
   ///
   /// It bounds outstanding *requests* and deliberately not retained *values*: a completed object's
   /// value is not in this slab, and what bounds its lifetime is the lifetime table's row 2, not this
