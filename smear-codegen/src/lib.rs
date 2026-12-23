@@ -101,6 +101,10 @@
 //! its type parameter, or one of a marker, is left out with a warning. `@repr(for:)` of an alias routes the
 //! definition it stands for, and a union's member written through one is named by it.
 //!
+//! An alias that reads its parameter both ways, `type Both<T> = HashMap<T, T>`, asks for the parameter's
+//! `vitrina::Nullness`. A tree implements that for what its items pass on, and not for what only an
+//! alias is given: Rust code that uses `Both<Option<i32>>` writes that impl, as the scope marker's docs say.
+//!
 //! # Unions
 //!
 //! A union is an enum with a newtype variant for each member, in order. A variant is named as its member
