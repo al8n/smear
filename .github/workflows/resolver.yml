@@ -74,7 +74,7 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
           cargo +nightly miri setup
-      # Three test binaries, and each has to have run tests: cargo exits 0 on `running 0 tests`. Miri
+      # Four test binaries, and each has to have run tests: cargo exits 0 on `running 0 tests`. Miri
       # ends a binary at its first defect, and `--no-fail-fast` runs the others behind it.
       - name: Every test passes under Miri
         env:
@@ -90,7 +90,7 @@ jobs:
             echo "::error::a test failed under Miri (exit $STATUS)"
             exit 1
           fi
-          if grep -q 'running 0 tests' "$LOG" || [ "$(grep -c 'test result: ok' "$LOG")" -ne 3 ]; then
+          if grep -q 'running 0 tests' "$LOG" || [ "$(grep -c 'test result: ok' "$LOG")" -ne 4 ]; then
             echo "::error::a test binary ran no test, so this step checked nothing"
             exit 1
           fi
