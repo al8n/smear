@@ -365,7 +365,7 @@ fn missing(
       }
       let function = host(cx, def)
         .and_then(|host| model.default_sources_for(index, &host))
-        .and_then(|sources| sources.function().map(|function| tight(function)));
+        .and_then(|sources| sources.function().map(tight));
       let Some(function) = function else {
         let kind = DiagnosticKind::ModelError;
         cx.report(
