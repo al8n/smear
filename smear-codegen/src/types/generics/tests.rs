@@ -592,28 +592,11 @@ fn a_btree_key_through_a_parameter_orders_the_enum() {
 }
 
 #[test]
-fn a_bound_of_a_marker_with_parameters_is_unsupported_and_map_key_is_dropped() {
+fn a_bound_of_map_key_is_dropped() {
   // `where K: MapKey` is dropped cleanly.
   let file = generate_parsed("type MapBox<K, V> where K: MapKey { m: HashMap<K, V>! }\n");
   let map_box = find_struct(app_items(&file), "MapBox");
   assert!(map_box.generics.where_clause.is_none());
-
-  // A marker with type parameters has no trait yet.
-  let analysis = analyze(&[(
-    "schema.graphqlx",
-    "interface Tag<X> @marker\n\
-     type Held<T> where T: Tag<Int> { item: T }\n",
-  )]);
-  let output = generate(&analysis, &waive_query_root());
-  assert!(output.file().is_none());
-  assert!(
-    output
-      .diagnostics()
-      .iter()
-      .any(|d| d.code() == DiagnosticKind::Unsupported.code()),
-    "{:#?}",
-    output.diagnostics()
-  );
 }
 
 struct InspectBounded {

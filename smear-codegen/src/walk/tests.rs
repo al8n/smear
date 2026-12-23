@@ -234,27 +234,6 @@ fn what_can_hold_a_typeref_is_smears_reach() {
 }
 
 #[test]
-fn generic_markers_are_unsupported() {
-  let analysis = analyze(&[(
-    "schema.graphqlx",
-    "interface Node<T> @marker\ninterface Mark<T> @marker\n",
-  )]);
-  let model = analysis.model();
-  let output = generate(&analysis, &waive_query_root());
-  for name in ["Node", "Mark"] {
-    let at = type_def(model, &format!("^::app::{name}")).location();
-    assert!(
-      output.diagnostics().iter().any(|diagnostic| {
-        diagnostic.code() == DiagnosticKind::Unsupported.code() && diagnostic.primary() == at
-      }),
-      "`{name}` is not unsupported: {:#?}",
-      output.diagnostics()
-    );
-  }
-  assert!(output.file().is_none());
-}
-
-#[test]
 fn extra_items_reach_scalars_and_directives() {
   let root: Package<&str> = Package::new("app", Layout::Directory, Tier::Std).with_files([
     SourceFile::new("schema.graphqlx", "directive @audit on FIELD_DEFINITION\n"),

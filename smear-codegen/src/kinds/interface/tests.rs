@@ -1594,7 +1594,8 @@ fn a_marker_with_parameters_is_implemented_once() {
     "{text}"
   );
   let (_, app) = parsed(&output);
-  let [found] = &tags(&app)[..] else {
+  let found = tags(&app);
+  let [found] = found.as_slice() else {
     panic!("not one: {text}");
   };
   assert_eq!(
