@@ -55,7 +55,7 @@ use tokora::SimpleSpan;
 
 #[cfg(target_has_atomic = "ptr")]
 use smear_compiler::schema::DefaultValue;
-use smear_compiler::schema::{PackedType, Schema, Sym, TypeId};
+use smear_compiler::schema::{FieldRow, PackedType, Schema, TypeId};
 use smear_parser::graphql::ast::{Field, InputValue, SelectionSet};
 
 #[cfg(target_has_atomic = "ptr")]
@@ -717,7 +717,7 @@ where
   name_spans: &'r [FlatRun],
   slot: u32,
   merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
-  field_sym: Sym,
+  row: FieldRow,
   parent_type: TypeId,
   parent_value: &'r V,
   field_type: PackedType,
@@ -741,7 +741,7 @@ where
     name_spans: &'r [FlatRun],
     slot: u32,
     merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
-    field_sym: Sym,
+    row: FieldRow,
     parent_type: TypeId,
     parent_value: &'r V,
     field_type: PackedType,
@@ -757,7 +757,7 @@ where
       name_spans,
       slot,
       merged,
-      field_sym,
+      row,
       parent_type,
       parent_value,
       field_type,
@@ -778,7 +778,7 @@ where
   /// driver resolves and the key the answer lands under.
   #[inline]
   pub fn name(&self) -> &'r str {
-    self.schema.name(self.field_sym)
+    field_name(self.schema, self.row)
   }
 
   /// Returns the object type the field was selected on.
@@ -974,7 +974,7 @@ where
   schema: &'r Schema,
   field: <H::Store as Store<'h>>::Stored<Field<S>>,
   merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
-  field_sym: Sym,
+  row: FieldRow,
   parent_type: TypeId,
   parent_value: &'r V,
   field_type: PackedType,
@@ -994,7 +994,7 @@ where
     schema: &'r Schema,
     field: <H::Store as Store<'h>>::Stored<Field<S>>,
     merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
-    field_sym: Sym,
+    row: FieldRow,
     parent_type: TypeId,
     parent_value: &'r V,
     field_type: PackedType,
@@ -1006,7 +1006,7 @@ where
       schema,
       field,
       merged,
-      field_sym,
+      row,
       parent_type,
       parent_value,
       field_type,
@@ -1018,7 +1018,7 @@ where
   /// by an alias.
   #[inline]
   pub fn name(&self) -> &'r str {
-    self.schema.name(self.field_sym)
+    field_name(self.schema, self.row)
   }
 
   /// Returns the root Subscription type the field was selected on.
@@ -1126,6 +1126,24 @@ where
       .field("parent_type", &self.parent_type())
       .field("arguments", &self.arguments.len())
       .finish()
+  }
+}
+
+/// Returns the name of the field at `row`, or an empty one for a row that no field of `schema` has.
+#[inline]
+pub(super) fn field_name(schema: &Schema, row: FieldRow) -> &str {
+  match schema.field_at(row) {
+    Some(field) => schema.name(field.name()),
+    None => "",
+  }
+}
+
+/// Returns what [`field_name`] does, as the bytes the schema keeps.
+#[inline]
+pub(super) fn field_name_bytes(schema: &Schema, row: FieldRow) -> &[u8] {
+  match schema.field_at(row) {
+    Some(field) => schema.name_bytes(field.name()),
+    None => &[],
   }
 }
 
