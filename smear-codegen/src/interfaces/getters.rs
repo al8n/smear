@@ -343,13 +343,6 @@ fn declare(
       report_method_dropped(cx, member.location(), &method, &winner);
       continue;
     }
-    // Two fields may give one name: `type` and `type_` do.
-    let of = format!(
-      "`{}`, for its field `{}`",
-      model.def(id).name(),
-      member.name()
-    );
-    taken.insert(method.clone(), of);
     getters.push(Getter {
       field,
       method: Ident::new(&method, Span::call_site()),
