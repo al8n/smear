@@ -299,7 +299,8 @@ async fn written_means_flushed_over_tls() {
 #[tokio::test(start_paused = true)]
 async fn a_cut_has_no_alert() {
   let secure = Secure::open(options());
-  let opens = download(&octets(3, 200_000), Body::Pull { length: None });
+  // More than the machine queues: a file that was given whole is not cut by a revocation.
+  let opens = download(&octets(3, 1 << 20), Body::Pull { length: None });
   secure.site.office.book().downloads.extend([opens]);
   let mut client = secure.enter().await;
   let room = client.socket.pipe().received.len() + 100_000;
