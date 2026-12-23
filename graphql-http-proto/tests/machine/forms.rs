@@ -12,7 +12,7 @@ use crate::{
   harness::{Harness, Reader, Seen, every_split, who, who_until},
   reply::{
     ACCEPT_G, CLOSE, G, J, NO_BODY, VARY, hello, json, one_error, post_hello, reply, request,
-    statuses,
+    statuses, undated,
   },
 };
 
@@ -533,10 +533,12 @@ fn expired_before_it_opens() {
   harness.set_unix(START + 5);
   // Nothing is sent, so the first call of this turn is a poll.
   harness.feed(b"");
-  let fields = ["WWW-Authenticate: Bearer", NO_BODY, VARY, CLOSE];
+  // The date is that of the clock as it was moved.
+  let date = "Date: Tue, 14 Nov 2023 22:13:25 GMT";
+  let fields = [date, "WWW-Authenticate: Bearer", NO_BODY, VARY, CLOSE];
   assert_eq!(
     harness.take_output(),
-    reply("401 Unauthorized", &fields, "")
+    undated("401 Unauthorized", &fields, "")
   );
   assert_unopened(&harness);
 }
