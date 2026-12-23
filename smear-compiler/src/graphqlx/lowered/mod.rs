@@ -22,6 +22,8 @@ use walk::{FlatMember, MapEntry};
 
 pub use closed::{ClosedArg, ClosedType};
 
+#[cfg(feature = "graphql")]
+mod build;
 mod closed;
 mod names;
 mod refuse;

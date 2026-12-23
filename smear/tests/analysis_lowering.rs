@@ -1009,6 +1009,11 @@ mod corpus {
           continue;
         }
       };
+      #[cfg(feature = "validator")]
+      if let Err(refused) = lowered.schema() {
+        reportsfiles.push((name, codes(&refused)));
+        continue;
+      }
       let model = analysis.model();
       let mut names: BTreeSet<&str> = BTreeSet::new();
       for ty in lowered.types() {
@@ -1371,5 +1376,215 @@ fn a_word_of_the_text_leads_to_the_source() {
     ),
   ] {
     assert_eq!(source_of(&lowered, before, word), source, "{before}{word}");
+  }
+}
+
+/// The schema of the text is built by GraphQL's own builder.
+#[cfg(feature = "validator")]
+mod schema {
+  use super::*;
+
+  /// `text` as a string of GraphQLx.
+  fn literal(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+      match ch {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\u{7f}' => out.push_str("\\u007F"),
+        _ => out.push(ch),
+      }
+    }
+    out.push('"');
+    out
+  }
+
+  #[test]
+  fn the_golden_schema_is_one() {
+    let analysis = analyzed(MARKET);
+    let lowered = lower(&analysis, &["Product.cost"]).expect("nothing is refused");
+    lowered.schema().expect("GraphQL accepts it");
+  }
+
+  #[test]
+  fn a_description_reads_back_as_it_is() {
+    let seventy = format!("{} {}", "x".repeat(34), "y".repeat(35));
+    let cases: Vec<String> = [
+      "a",
+      "",
+      " a",
+      "a ",
+      "a\n b",
+      " a\n b",
+      "\na",
+      "a\n",
+      "a\n\nb",
+      "a\n  \nb",
+      "a\"",
+      "a\\",
+      "\"\"\"",
+      "a\"\"\"",
+      "\\\"\"\"",
+      "\ta",
+      "a\tb",
+      "a\r",
+      "\u{7f}",
+      "\u{1f375}",
+    ]
+    .into_iter()
+    .map(String::from)
+    .chain([seventy.clone(), format!("{seventy}y"), "z".repeat(71)])
+    .collect();
+    for case in &cases {
+      let described = literal(case);
+      let text = format!("{described} type Query {{ {described} f({described} a: Int): Int }}");
+      let analysis = analyzed(&text);
+      let lowered = lower(&analysis, &[]).expect("nothing is refused");
+      let schema = lowered.schema().unwrap_or_else(|refused: Diagnostics| {
+        panic!("{case:?}: {refused:?}\n{}", lowered.sdl());
+      });
+      let (query, _) = schema.type_by_name(b"Query").expect("it is there");
+      let expected = Some(case.as_str());
+      let found = schema.text(schema.type_meta(query).description());
+      assert_eq!(found, expected, "a type's: {}", lowered.sdl());
+      let (field, meta) = schema.fields_in_order(query).next().expect("`f`");
+      assert_eq!(
+        schema.text(meta.description()),
+        expected,
+        "a field's: {}",
+        lowered.sdl()
+      );
+      let (_, meta) = schema.inputs_in_order(field.args()).next().expect("`a`");
+      assert_eq!(
+        schema.text(meta.description()),
+        expected,
+        "an argument's: {}",
+        lowered.sdl()
+      );
+    }
+  }
+
+  /// Every string of up to five characters from those that a block string can lose.
+  #[test]
+  fn every_short_description_reads_back() {
+    let mut cases = vec![String::new()];
+    let mut last = 0;
+    for _ in 0..5 {
+      let end = cases.len();
+      for at in last..end {
+        for ch in ['a', ' ', '\t', '\n', '"', '\\'] {
+          let mut longer = cases[at].clone();
+          longer.push(ch);
+          cases.push(longer);
+        }
+      }
+      last = end;
+    }
+    assert_eq!(cases.len(), 9331);
+    let mut text = String::from("type Query { e: E }\nenum E {\n");
+    for (at, case) in cases.iter().enumerate() {
+      text.push_str(&format!("{} V{at}\n", literal(case)));
+    }
+    text.push_str("}\n");
+    let analysis = analyzed(&text);
+    let lowered = lower(&analysis, &[]).expect("nothing is refused");
+    let schema = lowered.schema().expect("GraphQL accepts it");
+    let (values, _) = schema.type_by_name(b"E").expect("it is there");
+    assert_eq!(schema.enum_values_of(values).len(), cases.len());
+    for (case, (_, meta)) in cases.iter().zip(schema.enum_values_in_order(values)) {
+      assert_eq!(
+        schema.text(meta.description()),
+        Some(case.as_str()),
+        "{case:?}"
+      );
+    }
+  }
+
+  /// The one report of the schema of `text`: its code, and whether it stands within `within`.
+  fn refused_by_graphql(text: &str, code: &str, within: &str) {
+    let analysis = analyzed(text);
+    let lowered = lower(&analysis, &[]).expect("the lowering has nothing against it");
+    let reports = lowered.schema().expect_err(text);
+    let codes: Vec<&str> = reports
+      .iter()
+      .map(|report: &Diagnostic| report.code().as_str())
+      .collect();
+    assert_eq!(codes, [code], "{text}: {reports:?}");
+    let report = reports.iter().next().expect("one report");
+    let start = report.primary().span().expect("a span").start();
+    let from = text.find(within).expect("written");
+    assert!(
+      (from..from + within.len()).contains(&start),
+      "{text}: at {start}, {within:?} at {from}"
+    );
+    assert!(
+      report
+        .to_string()
+        .ends_with(", in the GraphQL that this lowers to")
+    );
+  }
+
+  #[test]
+  fn what_graphql_refuses_is_said_at_the_source() {
+    use smear::analysis::graphqlx::schema::INVALID_INTERFACE_FIELD_TYPE;
+
+    let invalid = INVALID_INTERFACE_FIELD_TYPE.as_str();
+    let wrapped = "union V = i32 | string interface I { x: V }";
+    refused_by_graphql(
+      &format!("{wrapped} type A implements I {{ x: i32 }} type Query {{ i: I }}"),
+      invalid,
+      "x: i32",
+    );
+    refused_by_graphql(
+      "type P { a: Int } type R { a: Int } union Wide = P | R | Int union V = P | R \
+       interface I { x: Wide } type A implements I { x: V } type Query { i: I }",
+      invalid,
+      "x: V }",
+    );
+    let page = "interface Node { id: ID! } type U implements Node { id: ID! }";
+    refused_by_graphql(
+      &format!(
+        "{page} type Page<T> {{ v: T }} interface I {{ p: Page<Node> }} \
+         type A implements I {{ p: Page<U> }} type Query {{ i: I }}"
+      ),
+      invalid,
+      "p: Page<U>",
+    );
+    refused_by_graphql(
+      &format!(
+        "{page} interface I {{ p: HashMap<string, Node> }} \
+         type A implements I {{ p: HashMap<string, U> }} type Query {{ i: I }}"
+      ),
+      invalid,
+      "p: HashMap<string, U>",
+    );
+    let arguments: Vec<String> = (0..65).map(|at: u32| format!("a{at}: Int")).collect();
+    let text = format!("type Query {{ f({}): Int }}", arguments.join(" "));
+    refused_by_graphql(
+      &text,
+      "smear::schema::too-many-field-arguments",
+      &text[13..],
+    );
+    // A field of an object left out leaves nothing to select.
+    let text = "type Query { a: S } type S { x: Int }";
+    let analysis = analyzed(text);
+    let lowered = lower(&analysis, &["S.x"]).expect("the lowering has nothing against it");
+    let reports = lowered.schema().expect_err("`S` has no field");
+    assert_eq!(
+      said(text, &reports),
+      one("smear::schema::empty-fields-definition", "S")
+    );
+    // A mistake of a generic definition is said once for all its instantiations.
+    refused_by_graphql(
+      &format!(
+        "type Box<T> implements I {{ x: i32 v: T }} {wrapped} \
+         type Query {{ a: Box<Int> b: Box<string> i: I }}"
+      ),
+      invalid,
+      "x: i32",
+    );
   }
 }
