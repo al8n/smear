@@ -615,7 +615,7 @@ fn an_identity_impl_carries_the_clause() {
     &waive_query_root(),
   );
   let expected = "impl<T:::vitrina::Nullness<self::Scope>>::vitrina::Nullness<self::Scope>for\
-                  self::app::W<T>whereT::NonNull:self::app::Node,{";
+                  self::app::W<T>whereT::NonNull:self::app::Node{";
   assert!(compact(&text).contains(expected), "{text}");
 }
 

@@ -377,7 +377,9 @@ fn two_members_of_one_name_collide() {
   let text = "type User { a: Int }\ntype Page<T> { v: T }\nunion U = Page<User> | Page<User!>\n";
   let (at, _, help, _) = refused(&run(text), DiagnosticKind::NameCollision);
   assert_eq!(at, text.find("Page<User!>"));
-  assert_eq!(help, "rename one in the `union_member` hook");
+  for part in ["type Users = Page<User>", "`union_member` hook"] {
+    assert!(help.contains(part), "{help}");
+  }
 }
 
 #[test]

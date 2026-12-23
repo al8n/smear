@@ -8,6 +8,8 @@ const SIZES: [Int!] = [1, LIMIT]
 
 const EMPTY: [Int!] = []
 
+const COUNTS: HashMap<string, Int> = map!{ "a" => 1 }
+
 const NONE: Int = null
 
 "A type, which a constant below is of."
