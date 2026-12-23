@@ -229,7 +229,7 @@ fn a_skipped_definition_has_what_stands_beside_it() {
   plan
     .skip(author)
     .hold_as(author, HeldType::beside(parse_quote!(AuthorRef)));
-  let output = run_with(&Refs(waive_query_root()), plan, &analysis);
+  let output = run_with(&Refs(waive_query_root()), plan, &[], &analysis);
   let file = silent(&output);
   assert_eq!(file.matches("pub struct AuthorRef;").count(), 1, "{file}");
   assert!(file.contains("author: super::app::AuthorRef"), "{file}");
