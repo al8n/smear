@@ -421,7 +421,8 @@ fn an_input_union_is_one_key() {
   }
 
   let alone = "union IdOrSlug = ID | String\n";
-  let nested = format!("{by_name}union In = Int | ByName\nunion Out = In | ByName\n");
+  let nested =
+    format!("{by_name}input ById {{ id: ID! }}\nunion In = Int | ById\nunion Out = In | ByName\n");
   for (text, at, part) in [
     (alone.to_owned(), "IdOrSlug", "nothing in `IdOrSlug` says"),
     (
