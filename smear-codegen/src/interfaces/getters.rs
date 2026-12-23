@@ -1,6 +1,10 @@
 //! The getters of the tree's traits: what each answers, and how a struct's field gives the answer.
 
-use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
+use std::{
+  borrow::Cow,
+  collections::{BTreeMap, BTreeSet},
+  rc::Rc,
+};
 
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{DefId, Diagnostic, MemberId, ModuleId, TypeExprId};
@@ -435,9 +439,14 @@ impl Read {
 pub(crate) fn settle(cx: &mut GenCx<'_, '_>) -> BTreeMap<DefId, Getters> {
   let tables = cx.tables();
   let interfaces = tables.interfaces();
-  // An interface lists every one that its own list, so it lists more than each of them.
+  // An interface lists every one that its own list, so it lists more than each of them. Each counts
+  // once: of two entries of one interface, an argument may make one.
+  let listed = |id: DefId| -> BTreeSet<DefId> {
+    let entries = interfaces.entries(id).iter();
+    entries.map(|entry| entry.interface).collect()
+  };
   let mut order: Vec<DefId> = interfaces.ids().collect();
-  order.sort_by_key(|&id| (interfaces.entries(id).len(), id));
+  order.sort_by_cached_key(|&id| (listed(id).len(), id));
   let mut declared = BTreeMap::new();
   for id in order {
     let own = declare(cx, id, &declared);

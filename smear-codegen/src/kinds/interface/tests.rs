@@ -1122,6 +1122,19 @@ fn two_entries_of_one_interface() {
 }
 
 #[test]
+fn a_getter_is_the_parents_where_two_of_its_entries_are_one() {
+  let child = "interface A implements B<Int, Int> & C<Int> { c: Int  b: Int }\n";
+  let parent = "interface B<T, U> implements C<T> & C<U> { c: Int  b: Int }\n";
+  for text in [format!("{child}{parent}"), format!("{parent}{child}")] {
+    let output = run(&format!("interface C<T> {{ c: Int }}\n{text}"));
+    assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+    let (_, app) = parsed(&output);
+    assert!(getters(&app, "A").is_empty(), "{text}");
+    assert_eq!(getters(&app, "B").len(), 1, "{text}");
+  }
+}
+
+#[test]
 fn an_object_with_two_traits_is_called_by_the_trait() {
   let output = run(
     "interface H<T> { n: Int }\ninterface Named implements H<Int> { n: Int }\n\
