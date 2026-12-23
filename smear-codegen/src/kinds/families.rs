@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use smear_compiler::graphqlx::{Cx, Def, DefId, DefKind, Diagnostic, MemberId, TypeExprId};
+use smear_compiler::graphqlx::{Cx, Def, DefId, Diagnostic, MemberId, TypeExprId};
 use syn::{Ident, ext::IdentExt};
 use tokora::diagnostic::Location;
 use vitrina_codegen::{Family, MapRow, SetRow, VariantFamily, VecKey};
@@ -13,6 +13,7 @@ use crate::{
   driver::Tables,
   kinds::ctor::Start,
   names::methods,
+  outline::Whose,
   walk::{Disposition, Kind},
 };
 
@@ -235,9 +236,9 @@ fn family_const(rust_type: &RustType, family: Family, is_copy: bool, is_option: 
 pub(crate) struct Claims {
   fields: BTreeMap<MemberId, FieldPlan>,
   variants: BTreeMap<MemberId, VariantPlan>,
-  /// For each definition, where in the schema what each method name was given to stands. An
-  /// interface's are its value enum's.
-  methods: BTreeMap<(DefId, u32), BTreeMap<String, Location>>,
+  /// For each definition and each field's arguments, where in the schema what each method name was given
+  /// to stands. An interface's are its value enum's.
+  methods: BTreeMap<(Whose, u32), BTreeMap<String, Location>>,
   /// The variants of each interface's value enum, in the implementors' order.
   values: BTreeMap<(DefId, u32), Vec<VariantPlan>>,
   /// The variant of each member of a union, but for one whose name an earlier one has.
@@ -279,14 +280,14 @@ impl Claims {
       match disposition {
         Disposition::Emit(Kind::Object) => {
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
-          claims.claim_struct(&mut gen_cx, generator, def_id, members);
+          claims.claim_struct(&mut gen_cx, generator, Whose::Def(def_id), members);
         }
         Disposition::Emit(Kind::InputObject { one_of }) => {
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
           if one_of {
             claims.claim_one_of(&mut gen_cx, def_id, members);
           } else {
-            claims.claim_struct(&mut gen_cx, generator, def_id, members);
+            claims.claim_struct(&mut gen_cx, generator, Whose::Def(def_id), members);
           }
         }
         Disposition::Emit(Kind::Enum) => {
@@ -305,6 +306,11 @@ impl Claims {
         }
         _ => {}
       }
+      for &field in tables.outline().arguments(def_id) {
+        let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
+        let arguments = tables.outline().arguments_of(field);
+        claims.claim_struct(&mut gen_cx, generator, Whose::Arguments(field), arguments);
+      }
     }
 
     claims
@@ -320,10 +326,10 @@ impl Claims {
     self.variants.get(&member)
   }
 
-  /// Where what the method `name` of `def`'s item was given to stands, or `None` when it is the item's
+  /// Where what the method `name` of `whose` item was given to stands, or `None` when it is the item's
   /// own. A value enum's is by the instance it is of, and `at` is 0 for every other item.
-  pub(crate) fn method_at(&self, def: DefId, at: u32, name: &str) -> Option<Location> {
-    self.methods.get(&(def, at))?.get(name).copied()
+  pub(crate) fn method_at(&self, whose: Whose, at: u32, name: &str) -> Option<Location> {
+    self.methods.get(&(whose, at))?.get(name).copied()
   }
 
   /// The variants of the value enum of the instance `at` of the interface `def`, in the implementors'
@@ -338,21 +344,21 @@ impl Claims {
     self.unions.get(&member)
   }
 
-  /// Records what `claimed`, `def`'s, gave to parts of the schema.
-  fn record(&mut self, def: (DefId, u32), claimed: Claimed) {
+  /// Records what `claimed`, that of `whose` item at `at`, gave to parts of the schema.
+  fn record(&mut self, whose: Whose, at: u32, claimed: Claimed) {
     let methods = claimed
       .into_iter()
       .filter_map(|(name, (at, _))| Some((name, at?)))
       .collect();
-    self.methods.insert(def, methods);
+    self.methods.insert((whose, at), methods);
   }
 
-  /// Claims method names for a struct (`new`, then getters, then remaining families).
+  /// Claims method names for `whose` struct (`new`, then getters, then remaining families).
   fn claim_struct<G: Generator + ?Sized>(
     &mut self,
     cx: &mut GenCx<'_, '_>,
     generator: &G,
-    def_id: DefId,
+    whose: Whose,
     members: &[MemberId],
   ) {
     let model = cx.model();
@@ -390,12 +396,12 @@ impl Claims {
 
     let mut claimed = Claimed::new();
     // Phase 1: the item's own methods: `new`, and the functions serde's derive calls for a missing
-    // field of an input object that has a default.
+    // field that has a default, of a struct that holds what a client writes.
     claimed.insert(
       String::from("new"),
       (None, String::from("the constructor `new`")),
     );
-    if model.def(def_id).kind() == DefKind::InputObject
+    if whose.is_input(model)
       && crate::kinds::serde::switched(cx.options()).is_some_and(|serde| serde.deserialize())
     {
       for (member_id, stem, ..) in &planned {
@@ -456,7 +462,7 @@ impl Claims {
     for (member_id, _, _, field_plan) in planned {
       self.fields.insert(member_id, field_plan);
     }
-    self.record((def_id, 0), claimed);
+    self.record(whose, 0, claimed);
   }
 
   /// Claims method names for a unit enum (`as_str`, then each variant's `is_` predicate).
@@ -495,7 +501,7 @@ impl Claims {
       }
       self.variants.insert(member_id, plan);
     }
-    self.record((def_id, 0), claimed);
+    self.record(Whose::Def(def_id), 0, claimed);
   }
 
   /// Claims method names for a `@oneOf` value enum.
@@ -567,13 +573,13 @@ impl Claims {
     self.unions.extend(members.zip(plans));
   }
 
-  /// Claims the method names of `def_id`'s value enum: the `is_` predicates of `variants`, then
+  /// Claims the method names of the value enum of the definition `of.0`, at its instance `of.1`: the `is_` predicates of `variants`, then
   /// `unwrap` and `try_unwrap` variant by variant. Each variant is where it stands in the schema, its
   /// name there, and its Rust name.
   fn claim_variants(
     &mut self,
     cx: &mut GenCx<'_, '_>,
-    def_id: (DefId, u32),
+    of: (DefId, u32),
     variants: &[(Location, &str, Ident)],
   ) -> Vec<VariantPlan> {
     let mut plans = vec![
@@ -622,7 +628,7 @@ impl Claims {
         }
       }
     }
-    self.record(def_id, claimed);
+    self.record(Whose::Def(of.0), of.1, claimed);
     plans
   }
 }

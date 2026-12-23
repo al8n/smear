@@ -46,7 +46,7 @@ use crate::{
   },
   names::{Names, defined},
   options::DeriveKind,
-  outline::{self, Outline, package_of},
+  outline::{self, Outline, Whose, package_of},
   plugin::{Added, By, Layouts},
   print::{
     self, Emitted,
@@ -376,8 +376,9 @@ pub(crate) struct Tables {
   names: Names,
   /// The line each definition's item says where it is defined with, when it says so.
   defined_at: BTreeMap<DefId, String>,
-  /// Each definition's members by their Rust names, without `r#`.
-  by_name: BTreeMap<DefId, ByName>,
+  /// The members of each definition's item, and of the struct of each field's arguments, by their Rust
+  /// names, without `r#`.
+  by_name: BTreeMap<Whose, ByName>,
   /// Stage 5: the tree.
   tree: Tree,
   /// Which types are of a size that is written.
@@ -388,7 +389,8 @@ pub(crate) struct Tables {
   members: Members,
   /// Stage 7: each type parameter default's Rust type.
   param_defaults: BTreeMap<(DefId, u32), RustType>,
-  /// Stage 7: each field and input field's Rust type (with Stage 8 recursion boxes applied).
+  /// Stage 7: the Rust type of each field and input field (with Stage 8 recursion boxes applied), and of
+  /// each argument that a struct holds.
   field_types: BTreeMap<MemberId, RustType>,
   /// Stage 7: the type each member of a union holds.
   union_types: BTreeMap<TypeExprId, RustType>,
@@ -521,34 +523,35 @@ impl Tables {
     self.defined_at.get(&def).map(String::as_str)
   }
 
-  /// Where in the schema the part `name`, of kind `kind`, of `def`'s own item stands: the field or
-  /// variant of that Rust name, or the member a method's name was claimed for. `None` for the item
-  /// itself and for a part that is no member's.
+  /// Where in the schema the part `name`, of kind `kind`, of `whose` item stands: the field or variant of
+  /// that Rust name, or the member a method's name was claimed for. `None` for the item itself and for a
+  /// part that is no member's.
   pub(crate) fn member_of(
     &self,
     model: &Model,
-    def: DefId,
+    whose: Whose,
     kind: SpanKind,
     name: &str,
   ) -> Option<Location> {
     if kind == SpanKind::Method {
-      return self.claims.method_at(def, 0, name);
+      return self.claims.method_at(whose, 0, name);
     }
     if kind == SpanKind::Variant
+      && let Whose::Def(def) = whose
       && let Some(member) = self.union_member_named(def, name)
     {
       return Some(model.type_expr(member).location());
     }
-    let member = self.member_named(def, kind, name)?;
+    let member = self.member_named(whose, kind, name)?;
     Some(model.member(member).location())
   }
 
-  /// The member that the field or the variant `name` of `def`'s own item is.
-  pub(crate) fn member_named(&self, def: DefId, kind: SpanKind, name: &str) -> Option<MemberId> {
+  /// The member that the field or the variant `name` of `whose` item is.
+  pub(crate) fn member_named(&self, whose: Whose, kind: SpanKind, name: &str) -> Option<MemberId> {
     match kind {
       SpanKind::Item | SpanKind::Method => None,
-      SpanKind::Field => self.by_name.get(&def)?.fields.get(name).copied(),
-      SpanKind::Variant => self.by_name.get(&def)?.variants.get(name).copied(),
+      SpanKind::Field => self.by_name.get(&whose)?.fields.get(name).copied(),
+      SpanKind::Variant => self.by_name.get(&whose)?.variants.get(name).copied(),
     }
   }
 
@@ -556,7 +559,7 @@ impl Tables {
   pub(crate) fn union_member_named(&self, def: DefId, name: &str) -> Option<TypeExprId> {
     #[cfg(test)]
     crate::steps::tick();
-    self.by_name.get(&def)?.union.get(name).copied()
+    self.by_name.get(&Whose::Def(def))?.union.get(name).copied()
   }
 
   /// Whether parameter `index` of the generic value enum `def` has a well-founded non-recursive use.
@@ -620,7 +623,8 @@ impl Tables {
     self.names.def(def)
   }
 
-  /// The Rust name recorded for `member`, a field or an input field, or `None` after a report.
+  /// The Rust name recorded for `member`, a field, an input field or an argument that a struct holds, or
+  /// `None` after a report.
   pub(crate) fn member_name(&self, member: MemberId) -> Option<&Ident> {
     self.names.member(member)
   }
@@ -680,7 +684,7 @@ fn mark_defaults(field_types: &mut BTreeMap<MemberId, RustType>, defaultable: &D
   }
 }
 
-/// One definition's members by their Rust names, without `r#`: as fields, and as variants.
+/// One item's members by their Rust names, without `r#`: as fields, and as variants.
 #[derive(Default)]
 struct ByName {
   fields: BTreeMap<String, MemberId>,
@@ -689,9 +693,10 @@ struct ByName {
   union: BTreeMap<String, TypeExprId>,
 }
 
-/// The members each definition's item has, by the Rust names `names` records for them, the first of a
-/// name kept. A member the plan leaves out is not among them: a field of its name is the owner's own.
-fn members_by_name(model: &Model, names: &Names, outline: &Outline) -> BTreeMap<DefId, ByName> {
+/// The members of each definition's item, and those of the struct of each field's arguments, by the Rust
+/// names `names` records for them, the first of a name kept. A member the plan leaves out is not among
+/// them: a field of its name is the owner's own.
+fn members_by_name(model: &Model, names: &Names, outline: &Outline) -> BTreeMap<Whose, ByName> {
   let mut out = BTreeMap::new();
   for id in model.defs() {
     let mut by_name = ByName::default();
@@ -717,7 +722,17 @@ fn members_by_name(model: &Model, names: &Names, outline: &Outline) -> BTreeMap<
           .or_insert(member);
       }
     }
-    out.insert(id, by_name);
+    out.insert(Whose::Def(id), by_name);
+    for &field in outline.arguments(id) {
+      let mut by_name = ByName::default();
+      for &argument in outline.arguments_of(field) {
+        if let Some(name) = names.member(argument) {
+          let name = name.unraw().to_string();
+          by_name.fields.entry(name).or_insert(argument);
+        }
+      }
+      out.insert(Whose::Arguments(field), by_name);
+    }
   }
   out
 }
@@ -741,7 +756,7 @@ fn place_of(
         .rust_name(def)
         .is_some_and(|name| is_own(&emitted.item, name))
     })
-    .and_then(|def| tables.member_of(model, def, part.kind, &part.name))
+    .and_then(|def| tables.member_of(model, Whose::Def(def), part.kind, &part.name))
     .unwrap_or(emitted.at)
 }
 
@@ -862,6 +877,27 @@ fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
       }
       if tables.union_type(member).is_none() {
         return Some((at, "the Rust type of this member"));
+      }
+    }
+  }
+  for (whose, arguments) in tables.outline().structs() {
+    let Whose::Arguments(field) = whose else {
+      continue;
+    };
+    if tables.names().arguments(field).is_none() {
+      let at = model.member(field).location();
+      return Some((at, "the Rust name of the struct of this field's arguments"));
+    }
+    for &argument in arguments {
+      let at = model.member(argument).location();
+      if tables.member_name(argument).is_none() {
+        return Some((at, "the Rust name of this argument"));
+      }
+      if tables.field_type(argument).is_none() {
+        return Some((at, "the Rust type of this argument"));
+      }
+      if tables.claims().plan(argument).is_none() {
+        return Some((at, "the method plan of this argument"));
       }
     }
   }
@@ -1187,6 +1223,19 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
         if let Some(alias) = alias::read(&mut gen_cx, self.generator, def) {
           aliases.insert(id, alias);
+        }
+      }
+    }
+    // Each argument that a struct holds, one of a field that the plan leaves out too.
+    for id in model.defs() {
+      let module = Some(model.def(id).module());
+      for &field in tables.outline().arguments(id) {
+        for &argument in tables.outline().arguments_of(field) {
+          let mut gen_cx = GenCx::new(cx, &tables, self.options, module, &self.reports);
+          let at = Position::Member(model.member(argument));
+          if let Some(rust_type) = gen_cx.in_hook(|cx| self.generator.rust_type(cx, at)) {
+            field_types.insert(argument, rust_type);
+          }
         }
       }
     }
@@ -1692,11 +1741,11 @@ fn site(
   let found = match error.site().target() {
     Target::Field(field) => field.name().and_then(|name| {
       let name = name.unraw().to_string();
-      tables.member_of(model, def, SpanKind::Field, &name)
+      tables.member_of(model, Whose::Def(def), SpanKind::Field, &name)
     }),
     Target::Variant(variant) => {
       let name = variant.name().unraw().to_string();
-      tables.member_of(model, def, SpanKind::Variant, &name)
+      tables.member_of(model, Whose::Def(def), SpanKind::Variant, &name)
     }
     _ => None,
   };

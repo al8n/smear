@@ -137,6 +137,15 @@ impl Identity {
           collector.walk_lower(rt.lower());
         }
       }
+      for &field in outline.arguments(def_id) {
+        for argument in outline.arguments_of(field) {
+          #[cfg(test)]
+          crate::steps::tick();
+          if let Some(rt) = field_types.get(argument) {
+            collector.walk_lower(rt.lower());
+          }
+        }
+      }
       if let Some(rt) = constant_types.get(&def_id) {
         collector.walk_lower(rt.lower());
       }

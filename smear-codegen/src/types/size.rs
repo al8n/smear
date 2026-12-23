@@ -112,7 +112,8 @@ impl Sizes {
 /// Reports each position of an emitted object, input object, union, constant or alias whose type is not written, and
 /// answers whether there is none: each member with no `@repr(lang: "rust")` of its own, a
 /// union's members, a constant's type, what an alias stands for, each type parameter's default, and what a bound or an entry
-/// passes to an interface, an enum's and a scalar's included. Each answer stays in `sizes`.
+/// passes to an interface, an enum's and a scalar's included. So is each argument of a field that the run
+/// writes a struct of arguments for. Each answer stays in `sizes`.
 ///
 /// So is each position of a stated package's definitions, a member that the plan leaves out
 /// included: what others read of them is read from their schema alone.
@@ -139,8 +140,11 @@ pub(crate) fn positions_fit(cx: &mut Cx<'_>, outline: &Outline, sizes: &Sizes) -
       _ => continue,
     };
     let defaults = def.type_params().filter_map(|param| param.default());
+    let arguments = outline.arguments(id).iter();
+    let arguments = arguments.flat_map(|&field| outline.arguments_of(field));
     let members = members
       .iter()
+      .chain(arguments)
       .map(|&member| model.member(member))
       .filter(|&member| position_repr(model, member).is_none())
       .filter_map(|member| member.ty())

@@ -18,6 +18,7 @@ use crate::{
   driver::Tables,
   graph,
   names::Names,
+  outline::Whose,
   rust_type::{Leaf, Lower},
   types::position_repr,
   values::{Call, Lowered, Refused, fixed_default, is_fixed, writes_default},
@@ -64,11 +65,11 @@ pub(crate) enum Start {
 pub(crate) struct Ctors {
   starts: BTreeMap<MemberId, Start>,
   /// `new`'s parameters, in id order, for each emitted struct.
-  params: BTreeMap<DefId, Vec<MemberId>>,
+  params: BTreeMap<Whose, Vec<MemberId>>,
   /// Each schema default a field starts at, lowered, or why it has no expression.
   defaults: BTreeMap<MemberId, Result<Lowered, Refused>>,
   /// The structs whose `new` is `const`, with every field the schema gives them.
-  const_structs: BTreeSet<DefId>,
+  const_structs: BTreeSet<Whose>,
 }
 
 impl Ctors {
@@ -86,14 +87,11 @@ impl Ctors {
   /// literal asks which parameters another struct's `new` has.
   pub(crate) fn starts(model: &Model, tables: &Tables) -> Self {
     let mut ctors = Self::empty();
-    for id in model.defs() {
-      let Disposition::Emit(Kind::Object | Kind::InputObject { one_of: false }) =
-        tables.disposition(id)
-      else {
-        continue;
-      };
+    for (whose, members) in tables.outline().structs() {
       let mut params = Vec::new();
-      for &member in tables.outline().members(id) {
+      for &member in members {
+        #[cfg(test)]
+        crate::steps::tick();
         // A field with no type was lost by the stage that maps it.
         let Some(rust_type) = tables.field_type(member) else {
           continue;
@@ -116,7 +114,7 @@ impl Ctors {
         }
         ctors.starts.insert(member, start);
       }
-      ctors.params.insert(id, params);
+      ctors.params.insert(whose, params);
     }
     ctors
   }
@@ -140,9 +138,10 @@ impl Ctors {
     names: &Names,
     mut defaults: BTreeMap<MemberId, Result<Lowered, Refused>>,
   ) {
-    let owner = |member: MemberId| model.member(member).owner();
+    let whose = |member: MemberId| Whose::of(model.member(member));
 
-    // Each struct's `new` calls those its defaults call. A default the lowering refused calls none.
+    // Each struct's `new` calls those its defaults call. A default the lowering refused calls none. The
+    // `new` of a field's arguments is called by none, so it closes no cycle and stands outside.
     let def_count = model.defs().len() as usize;
     let mut called: Vec<Vec<DefId>> = vec![Vec::new(); def_count];
     for (&member, default) in &defaults {
@@ -152,10 +151,16 @@ impl Ctors {
       for call in lowered.calls() {
         #[cfg(test)]
         crate::steps::tick();
-        called[owner(member).get() as usize].push(call.callee);
+        if let Whose::Def(caller) = whose(member) {
+          called[caller.get() as usize].push(call.callee);
+        }
       }
     }
-    let structs: Vec<DefId> = self.params.keys().copied().collect();
+    let structs = self.params.keys().filter_map(|&whose| match whose {
+      Whose::Def(def) => Some(def),
+      Whose::Arguments(_) => None,
+    });
+    let structs: Vec<DefId> = structs.collect();
     let components = graph::components(def_count, &structs, &called);
 
     // A struct is in its own component, so a default that calls its own struct's `new` is refused
@@ -165,7 +170,10 @@ impl Ctors {
       let Ok(lowered) = &*default else {
         continue;
       };
-      let own = component(owner(member));
+      let Whose::Def(caller) = whose(member) else {
+        continue;
+      };
+      let own = component(caller);
       let cyclic = lowered
         .calls()
         .iter()
@@ -177,9 +185,9 @@ impl Ctors {
     }
 
     // `new` is `const` until a field's start is not, or calls one that is not.
-    let mut is_const: BTreeSet<DefId> = structs.into_iter().collect();
-    let mut callers: BTreeMap<DefId, Vec<DefId>> = BTreeMap::new();
-    let mut queue: Vec<DefId> = Vec::new();
+    let mut is_const: BTreeSet<Whose> = self.params.keys().copied().collect();
+    let mut callers: BTreeMap<DefId, Vec<Whose>> = BTreeMap::new();
+    let mut queue: Vec<Whose> = Vec::new();
     for (&member, &start) in &self.starts {
       let own_const = match start {
         Start::Param | Start::Empty | Start::Absent => true,
@@ -187,19 +195,22 @@ impl Ctors {
         Start::Schema(_) => match defaults.get(&member) {
           Some(Ok(lowered)) => {
             for call in lowered.calls() {
-              callers.entry(call.callee).or_default().push(owner(member));
+              callers.entry(call.callee).or_default().push(whose(member));
             }
             lowered.own_const()
           }
           Some(Err(_)) | None => false,
         },
       };
-      if !own_const && is_const.remove(&owner(member)) {
-        queue.push(owner(member));
+      if !own_const && is_const.remove(&whose(member)) {
+        queue.push(whose(member));
       }
     }
     while let Some(non_const) = queue.pop() {
-      for &caller in callers.get(&non_const).into_iter().flatten() {
+      let Whose::Def(callee) = non_const else {
+        continue;
+      };
+      for &caller in callers.get(&callee).into_iter().flatten() {
         if is_const.remove(&caller) {
           queue.push(caller);
         }
@@ -220,19 +231,23 @@ impl Ctors {
     self.defaults.get(&member)
   }
 
-  /// `new`'s parameters, in id order.
-  pub(crate) fn params(&self, def: DefId) -> &[MemberId] {
-    self.params.get(&def).map_or(&[], Vec::as_slice)
+  /// The parameters of the `new` of `whose` struct, in id order.
+  pub(crate) fn params(&self, whose: Whose) -> &[MemberId] {
+    self.params.get(&whose).map_or(&[], Vec::as_slice)
   }
 
-  /// Whether `def`'s `new` is `const`, with every field the schema gives it.
-  pub(crate) fn is_const(&self, def: DefId) -> bool {
-    self.const_structs.contains(&def)
+  /// Whether the `new` of `whose` struct is `const`, with every field the schema gives it.
+  pub(crate) fn is_const(&self, whose: Whose) -> bool {
+    self.const_structs.contains(&whose)
   }
 
   /// Whether `value`'s expression is `const`: its own tokens, and each `new` it calls.
   pub(crate) fn is_const_value(&self, value: &Lowered) -> bool {
-    value.own_const() && value.calls().iter().all(|call| self.is_const(call.callee))
+    let calls = value.calls().iter();
+    value.own_const()
+      && calls
+        .copied()
+        .all(|call| self.is_const(Whose::Def(call.callee)))
   }
 
   /// Whether `new` starts `member` at a `const` expression.
@@ -250,6 +265,8 @@ impl Ctors {
 /// Which generated items implement `Default`, each by the default that the schema gives its type.
 pub(crate) struct Defaultable {
   defs: BTreeSet<DefId>,
+  /// The fields the struct of whose arguments does.
+  arguments: BTreeSet<MemberId>,
   /// The value enums that do, each by its interface and the instance it is of.
   values: BTreeSet<(DefId, u32)>,
 }
@@ -269,6 +286,7 @@ impl Defaultable {
   pub(crate) const fn empty() -> Self {
     Self {
       defs: BTreeSet::new(),
+      arguments: BTreeSet::new(),
       values: BTreeSet::new(),
     }
   }
@@ -286,10 +304,6 @@ impl Defaultable {
       return out;
     }
     let (model, tables) = (cx.model(), cx.tables());
-    // How many structs each struct waits for, and who waits for each.
-    let mut waits: BTreeMap<DefId, usize> = BTreeMap::new();
-    let mut waiting: BTreeMap<DefId, Vec<DefId>> = BTreeMap::new();
-    let mut ready: Vec<DefId> = Vec::new();
     for id in model.defs() {
       let def = model.def(id);
       match tables.disposition(id) {
@@ -309,40 +323,52 @@ impl Defaultable {
             }
           }
         }
-        Disposition::Emit(Kind::Object | Kind::InputObject { one_of: false }) => {
-          let params = tables.ctors().params(id);
-          if !params.is_empty() && def.type_params().next().is_some() {
-            continue;
-          }
-          let mut structs = BTreeSet::new();
-          let given = params.iter().all(|&member| {
-            #[cfg(test)]
-            crate::steps::tick();
-            match asks(cx, member) {
-              Asks::Nothing => true,
-              Asks::Struct(of) => {
-                structs.insert(of);
-                true
-              }
-              Asks::Never => false,
-            }
-          });
-          if !given {
-            continue;
-          }
-          if structs.is_empty() {
-            ready.push(id);
-          } else {
-            waits.insert(id, structs.len());
-            for of in structs {
-              waiting.entry(of).or_default().push(id);
-            }
-          }
-        }
         _ => {}
       }
     }
-    while let Some(id) = ready.pop() {
+    // How many structs each struct waits for, and who waits for each. None waits for a field's arguments.
+    let mut waits: BTreeMap<Whose, usize> = BTreeMap::new();
+    let mut waiting: BTreeMap<DefId, Vec<Whose>> = BTreeMap::new();
+    let mut ready: Vec<Whose> = Vec::new();
+    for (whose, _) in tables.outline().structs() {
+      let params = tables.ctors().params(whose);
+      let generic = matches!(whose, Whose::Def(id) if model.def(id).type_params().next().is_some());
+      if generic && !params.is_empty() {
+        continue;
+      }
+      let mut structs = BTreeSet::new();
+      let given = params.iter().all(|&member| {
+        #[cfg(test)]
+        crate::steps::tick();
+        match asks(cx, member) {
+          Asks::Nothing => true,
+          Asks::Struct(of) => {
+            structs.insert(of);
+            true
+          }
+          Asks::Never => false,
+        }
+      });
+      if !given {
+        continue;
+      }
+      if structs.is_empty() {
+        ready.push(whose);
+      } else {
+        waits.insert(whose, structs.len());
+        for of in structs {
+          waiting.entry(of).or_default().push(whose);
+        }
+      }
+    }
+    while let Some(whose) = ready.pop() {
+      let id = match whose {
+        Whose::Def(id) => id,
+        Whose::Arguments(field) => {
+          out.arguments.insert(field);
+          continue;
+        }
+      };
       out.defs.insert(id);
       for &waiter in waiting.get(&id).into_iter().flatten() {
         #[cfg(test)]
@@ -361,6 +387,14 @@ impl Defaultable {
   /// Whether the item of `def` implements `Default`.
   pub(crate) fn has(&self, def: DefId) -> bool {
     self.defs.contains(&def)
+  }
+
+  /// Whether `whose` struct does.
+  pub(crate) fn has_struct(&self, whose: Whose) -> bool {
+    match whose {
+      Whose::Def(def) => self.has(def),
+      Whose::Arguments(field) => self.arguments.contains(&field),
+    }
   }
 
   /// The same of `def`'s item at `at`: of the value enum of that instance of an interface, and at 0 of any

@@ -4,7 +4,7 @@ use syn::{ImplItem, Item, Meta, parse_quote};
 use tokora::diagnostic::Diagnose;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Items,
+  ArgumentOptions, CodegenOptions, DiagnosticKind, GenCx, Generator, Items,
   test_support::{analyze, analyze_with_base, generate, generate_with},
 };
 
@@ -629,5 +629,18 @@ fn what_a_bound_and_an_entry_pass_reaches_the_parameter() {
     let text = generate_text(&format!("{both}{more}"), &waive_query_root());
     let parsed = syn::parse_file(&text).expect("valid Rust");
     assert_eq!(identity_self_types(&parsed), ["self::app::User"], "{more}");
+  }
+}
+
+#[test]
+fn an_argument_reaches_a_bounded_parameter() {
+  let text = "input Pair<T> { a: T!  b: T }\ntype Q { f(p: Pair<Int>): Int }\n";
+  let on = waive_query_root().with_arguments(Some(ArgumentOptions::new()));
+  for (options, expected) in [
+    (on, &["::core::primitive::i32"][..]),
+    (waive_query_root(), &[]),
+  ] {
+    let parsed = syn::parse_file(&generate_text(text, &options)).unwrap();
+    assert_eq!(identity_self_types(&parsed), expected);
   }
 }

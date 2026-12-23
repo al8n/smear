@@ -14,7 +14,7 @@ use crate::{
   CodegenOptions, DiagnosticKind, ExternPackage, GenCx, Item, ItemBody, Items, Layer, Place,
   RustType, TypeInfo,
   driver::Tables,
-  outline::package_of,
+  outline::{Whose, package_of},
   spans::SpanKind,
   types::{self, compact},
 };
@@ -574,7 +574,7 @@ impl<'w> Layouts<'w> {
       let member = |kind: SpanKind, name: &Ident| {
         #[cfg(test)]
         crate::steps::tick();
-        tables.member_named(def, kind, &name.unraw().to_string())
+        tables.member_named(Whose::Def(def), kind, &name.unraw().to_string())
       };
       let members = match item {
         ItemModel::Struct(item) => item

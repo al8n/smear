@@ -31,6 +31,7 @@ use crate::{
   DiagnosticKind, GenCx, RustType, Shape, TypeInfo,
   kinds::ctor::Start,
   names::methods,
+  outline::Whose,
   rust_type::{Leaf, Lower, MapKind, SetKind},
   tree::Heap,
   types::{
@@ -1398,7 +1399,7 @@ fn dispatch_input_object(
   // field's default, or in a type's own. Elsewhere the model gives each such field an entry.
   let own_default = |field: MemberId| model.member(field).default();
 
-  let new_params = cx.tables().ctors().params(def_id);
+  let new_params = cx.tables().ctors().params(Whose::Def(def_id));
   let mut new_tasks: Vec<Task> = Vec::with_capacity(new_params.len());
   if !new_params.is_empty() {
     let mut by_field: BTreeMap<MemberId, ObjectEntry> = BTreeMap::new();

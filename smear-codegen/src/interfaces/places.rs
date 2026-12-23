@@ -9,6 +9,7 @@ use tokora::diagnostic::Location;
 
 use crate::{
   driver::{Tables, self_name},
+  outline::Whose,
   print::{Emitted, parts::Part},
   spans::SpanKind,
 };
@@ -101,7 +102,7 @@ impl ThroughInterfaces {
       }
       (Item::Impl(item), SpanKind::Method) => {
         let at = own(self_name(item)?)?;
-        tables.claims().method_at(def, at, &part.name)
+        tables.claims().method_at(Whose::Def(def), at, &part.name)
       }
       _ => None,
     }

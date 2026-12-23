@@ -196,7 +196,8 @@ pub trait Generator {
 /// Where a Rust type is asked for.
 #[non_exhaustive]
 pub enum Position<'a> {
-  /// A field, an input field, or an argument (for a downstream; the base asks for no argument).
+  /// A field, an input field, or an argument, which the base asks for when it writes a struct for the
+  /// arguments of the field ([`CodegenOptions::with_arguments`]).
   /// The only position where `@repr` and `@heap` may be written.
   Member(Member<'a>),
   /// A union's member.
