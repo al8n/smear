@@ -67,6 +67,10 @@ type Shelf<U> {
   page: Page<U>!
 }
 
+type Numbers {
+  page: Page<Int>!
+}
+
 type Holder {
   node: Node
   hit: Hit
