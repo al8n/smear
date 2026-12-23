@@ -76,6 +76,13 @@ All notable changes to Smear are documented in this file.
   that GraphQL names are read by their type, so `i32` and `Int` are both `int`.
 - `smear-compiler`: `graphql_scalar` and `written_scalar` answer GraphQL's name of such a scalar,
   and `instance_name` and `list_name` put the name of an instantiation and of a list together.
+- `smear-compiler`: a lowering writes the schema as GraphQL. `Lowered::sdl` is its text, in the
+  form that `printSchema` of graphql-js gives one; `Lowered::location` leads each word of it back to
+  the GraphQLx source; and, with the `graphql` feature, `Lowered::schema` builds a `Schema` of it
+  and says what GraphQL refuses at the source. `Lowering::with_max_text_bytes` bounds the text, at
+  2^26 octets by default. What GraphQL cannot say is
+  `smear::graphqlx::unsupported-in-graphql`, as are, for now, the default of an argument or an input
+  field, and a union or a map that an input holds, which `lower` therefore refuses.
 - `smear-compiler`: `Lowering` says which GraphQL types a GraphQLx schema has, and what each is
   called: `Lowering::new().lower(&analysis)` answers a `Lowered`.
   - **What a root reaches** is in it, a type for each instantiation that is reached: `PageUser` for

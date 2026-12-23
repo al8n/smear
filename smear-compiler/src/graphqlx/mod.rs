@@ -507,29 +507,41 @@
 //!
 //! # Lowering to GraphQL
 //!
-//! This crate analyzes GraphQLx into a [`Model`], and emits no GraphQL. [`Lowering`] says which
-//! GraphQL types a schema has and what each is called: those that its roots reach, a type for each
-//! instantiation of a generic definition among them. [`Lowered::types`] answers them in the order
-//! of a text that a consumer writes, and [`LoweredType::stands_for`] what each is in GraphQLx.
+//! This crate analyzes GraphQLx into a [`Model`], and [`Lowering`] writes it as the schema that
+//! standard GraphQL has of it: the types that its roots reach, a type for each instantiation of a
+//! generic definition among them. [`Lowered::sdl`] is the text, in the form that `printSchema` of
+//! graphql-js gives one, [`Lowered::location`] where in GraphQLx each word of it comes from, and
+//! `Lowered::schema`, with the `graphql` feature, the [`Schema`](crate::schema::Schema) that
+//! GraphQL's own builder makes of it, what it refuses said at the GraphQLx source.
+//! [`Lowered::types`] answers the types in the order of the text, and [`LoweredType::stands_for`]
+//! what each is in GraphQLx.
 //!
 //! ```
 //! use smear_compiler::graphqlx::{
 //!   Layout, Limits, Lowering, Options, Package, SourceFile, Tier, analyze,
 //! };
 //!
-//! let text = "type Product { id: ID! }
+//! let text = "type Page<T> { items: [T!]! }
+//!             type Product { id: ID! price: u64 }
 //!             union Found = Product | i32
-//!             type Query { find(ids: HashMap<string, u64>): [Found!] }";
+//!             type Query { find: [Found!] page: Page<Product> }";
 //! let root = Package::new("app", Layout::Flat, Tier::Std)
 //!   .with_files([SourceFile::new("schema.graphqlx", text)]);
 //! let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
-//! let lowered = Lowering::new().lower(&analysis).expect("no name is there twice");
+//! let lowered = Lowering::new().lower(&analysis).expect("GraphQL can say all of it");
 //! let names: Vec<&str> = lowered.types().map(|ty| ty.name()).collect();
-//! assert_eq!(names, ["Product", "Found", "FoundInt", "Query", "StringU64EntryInput", "U64"]);
+//! assert_eq!(names, ["PageProduct", "Product", "Found", "FoundInt", "Query", "U64"]);
+//! assert!(lowered.sdl().contains("union Found = Product | FoundInt\n"));
+//!
+//! // Where the text comes from: `price` is written in `Product`.
+//! let price = lowered.sdl().find("price").expect("it is written");
+//! let at = lowered.location(price).and_then(|at| at.span()).expect("it has a place");
+//! assert_eq!(&text[at.start()..at.end()], "price");
 //! ```
 //!
-//! The table says what a lowerer that emits GraphQL makes of each thing the language adds to it,
-//! and what the model keeps for that:
+//! The table says what standard GraphQL has for each thing the language adds to it, and what the
+//! model keeps for that. A default of an argument or an input field, and an input union or map, are
+//! not lowered yet: [`Lowering::lower`] refuses them.
 //!
 //! | GraphQLx addition | In standard GraphQL | What [`Model`] keeps for it |
 //! |---|---|---|
