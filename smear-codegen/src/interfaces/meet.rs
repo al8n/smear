@@ -53,9 +53,9 @@ pub(crate) struct Side {
 
 impl Side {
   /// `types`, where `params` are the names of the impl's own type parameters.
-  pub(crate) fn read<'t>(params: &[String], types: impl IntoIterator<Item = &'t Type>) -> Self {
+  pub(crate) fn read(params: &[String], types: &[Type]) -> Self {
     Self {
-      terms: types.into_iter().map(|ty| term(params, ty)).collect(),
+      terms: types.iter().map(|ty| term(params, ty)).collect(),
       params: params.len() as u32,
     }
   }
