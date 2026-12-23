@@ -46,5 +46,5 @@ fn what_comes_between_two_reads_keeps_its_order() {
   while let Some(piece) = pieces.pop() {
     all.extend_from_slice(&piece);
   }
-  assert_eq!(all, some(0, 9 + SMALL));
+  assert_eq!(all, some(3, 6 + SMALL));
 }

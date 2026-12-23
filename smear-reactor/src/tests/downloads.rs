@@ -233,7 +233,8 @@ async fn a_download_is_opened_for_its_own_principal() {
 /// A file ends by its connection where its client knows no chunks. A cut must not look like that.
 #[tokio::test(start_paused = true)]
 async fn a_cut_resets_where_the_end_is_the_connections() {
-  let some = octets(8, 100_000);
+  // More than the machine queues: a file that was given whole is not cut by a revocation.
+  let some = octets(8, 1 << 20);
   for is_cut in [false, true] {
     let opens = Opens {
       body: Body::Pull { length: None },
