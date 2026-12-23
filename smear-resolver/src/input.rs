@@ -255,13 +255,6 @@ impl<K: Kind> Arguments<K> for () {
 }
 
 /// What a type that is read is made of, for the check at the start of a program.
-#[cfg_attr(
-  not(test),
-  expect(
-    dead_code,
-    reason = "a table reads it, once it is compared with a schema"
-  )
-)]
 pub struct Shape<K: Kind = Shared> {
   /// The Rust type, and its name for a message. Two types can have one name.
   pub(crate) of: TypeId,
@@ -273,13 +266,6 @@ pub struct Shape<K: Kind = Shared> {
 /// Reads a value for its failure alone.
 pub(crate) type Reads<K> = fn(&Written<K>) -> Result<(), Failure>;
 
-#[cfg_attr(
-  not(test),
-  expect(
-    dead_code,
-    reason = "a table reads it, once it is compared with a schema"
-  )
-)]
 pub(crate) enum Made<K: Kind> {
   Leaf,
   Enum(Vec<&'static str>),
@@ -313,13 +299,6 @@ impl<K: Kind> Shape<K> {
 }
 
 /// One argument, or one field of an input object.
-#[cfg_attr(
-  not(test),
-  expect(
-    dead_code,
-    reason = "a table reads it, once it is compared with a schema"
-  )
-)]
 pub struct Member<K: Kind = Shared> {
   pub(crate) name: &'static str,
   pub(crate) ty: Type,
