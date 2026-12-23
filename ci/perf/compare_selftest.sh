@@ -637,6 +637,47 @@ paired_escalation_check "decoupled J1 row is read again past J1's bound" "j1_wid
 paired_escalation_check "a decoupled row already NOT MEASURED is not read again" "none" \
   schema_valid:0.5:0.0:0.0:0.0:refused
 
+# ── `icount.py`'s `--owned-ratio` report ──────────────────────────────────────────────────────
+owned_ratio_check() {
+  local name="$1" want_ok="$2" want_text="$3"
+  shift 3
+  local got
+  set +e
+  got="$("$python" -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import icount
+rows = {}
+for spec in sys.argv[2:]:
+    name, lo, hi = spec.split(":")
+    rows[name] = {"lo": float(lo), "hi": float(hi), "not_measured": None}
+lines, ok = icount.owned_ratio_lines(rows)
+print("OK" if ok else "FAIL")
+for line in lines:
+    print(line)
+' "$here" "$@" 2>&1)"
+  set -e
+  local first_line
+  first_line="$(printf '%s\n' "$got" | head -n 1)"
+  if [ "$first_line" = "$want_ok" ] && printf '%s\n' "$got" | grep -F "$want_text" > /dev/null; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name: got:"
+    printf '%s\n' "$got" | sed 's/^/    /'
+    failures=$((failures + 1))
+  fi
+}
+
+owned_ratio_check "owned twin inside 1.02 reports OK" OK \
+  "execute_leaves_str owned/borrowed = 1.0100 (bound 1.02)" \
+  execute_leaves_str:1000:2000 execute_leaves_str_owned:1010:2010
+owned_ratio_check "owned twin past 1.02 reports OVER BOUND" FAIL \
+  "execute_lends_str owned/borrowed = 1.0300 (bound 1.02) [lo=1.0100, hi=1.0300] [OVER BOUND]" \
+  execute_lends_str:1000:2000 execute_lends_str_owned:1010:2060
+owned_ratio_check "owned twin without borrowed twin fails" FAIL \
+  "execute_orphan owned/borrowed = MISSING BORROWED TWIN (bound 1.02)" \
+  execute_orphan_owned:1000:2000
+
 if [ "$failures" -ne 0 ]; then
   echo "::error::compare.py self-test: $failures case(s) failed"
   exit 1

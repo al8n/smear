@@ -545,6 +545,12 @@ pub use request::{
     TooLarge,
   },
 };
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use request::{ArgumentRef, ArgumentSourceRef, Arguments, Merged, NamedVariableRef};
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use response::{Ancestors, Children, INLINE_SEGMENTS, Node, Path, PathIter, Segment};
