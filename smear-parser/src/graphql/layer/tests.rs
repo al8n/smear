@@ -437,3 +437,111 @@ fn the_doors_refusal_stands_beside_a_full_ceiling() {
   assert_eq!(parse.refused_errors(), 1);
   assert!(parse.has_errors());
 }
+
+/// The door positions an unspanned (`0..0`) lexer state refusal at the emitter record's non-empty
+/// span, leaves an already-positioned state refusal untouched, leaves an empty record span
+/// untouched (never synthesizing a span), and leaves ordinary lexical errors untouched.
+#[test]
+fn state_refusal_positioning_preserves_spans_and_never_synthesizes_empty_ones() {
+  use smear_lexer::{
+    error::BadStateError as _,
+    graphql::error::{LexerError, LexerErrorData, LexerErrors},
+  };
+  use tokora::diagnostic::Diagnose as _;
+
+  let mut depth_limits = LosslessLimits::with_max_nesting_depth(0);
+  depth_limits.increase_recursion();
+  let depth_trip = depth_limits.check().expect_err("depth exceeded");
+
+  let mut token_limits = LosslessLimits::default().with_max_tokens(0);
+  token_limits.increase_token();
+  let token_trip = token_limits.check().expect_err("token exceeded");
+
+  let mut lent: Vec<(SyntaxErrorKind, SimpleSpan, Option<SimpleSpan>)> = Vec::new();
+  let _ = parse_lossless_document(
+    SRC,
+    LosslessLimits::default(),
+    |inp: &mut InputRef<'static, '_, Lx<'static>, Ctx<'static>, GraphQL>, _stop: &mut RootStop| {
+      // Unspanned depth trip at a non-empty token span -> positioned at 9..10.
+      let _ = inp.emit_error(Spanned::new(
+        SimpleSpan::new(9, 10),
+        Errs::from(LexerErrors::from(depth_trip)),
+      ));
+      // Unspanned token trip at offset 0 (0..1) -> positioned at 0..1, not 0..0.
+      let _ = inp.emit_error(Spanned::new(
+        SimpleSpan::new(0, 1),
+        Errs::from(LexerErrors::from(token_trip)),
+      ));
+      // Empty record spans (0..0 and 5..5) -> never synthesized, stay 0..0.
+      let _ = inp.emit_error(Spanned::new(
+        SimpleSpan::new(0, 0),
+        Errs::from(LexerErrors::from(depth_trip)),
+      ));
+      let _ = inp.emit_error(Spanned::new(
+        SimpleSpan::new(5, 5),
+        Errs::from(LexerErrors::from(token_trip)),
+      ));
+      // Pre-positioned state refusal (10..11) at a different record span (20..21) -> preserved.
+      let _ = inp.emit_error(Spanned::new(
+        SimpleSpan::new(20, 21),
+        Errs::from(LexerErrors::bad_state(SimpleSpan::new(10, 11), depth_trip)),
+      ));
+      // Ordinary lexical error -> untouched.
+      let _ = inp.emit_error(Spanned::new(
+        SimpleSpan::new(4, 5),
+        Errs::from(LexerErrors::from(LexerError::unknown_char(
+          SimpleSpan::new(4, 5),
+          '?',
+          4,
+        ))),
+      ));
+      inp.skip_while(|_| true)?;
+      Ok(())
+    },
+    |error: &GraphqlLosslessErrorValue<&'static str>| {
+      if let ErrorData::Lexer(batch) = error.data()
+        && let Some(first) = batch.first()
+        && matches!(first.data(), LexerErrorData::State(_))
+      {
+        assert_eq!(error.span(), SimpleSpan::new(0, 0));
+      }
+      lent.push((error.kind(), error.span(), error.primary().span()));
+    },
+  );
+
+  assert_eq!(
+    lent,
+    [
+      (
+        SyntaxErrorKind::ResourceLimit,
+        SimpleSpan::new(0, 0),
+        Some(SimpleSpan::new(9, 10)),
+      ),
+      (
+        SyntaxErrorKind::ResourceLimit,
+        SimpleSpan::new(0, 0),
+        Some(SimpleSpan::new(0, 1)),
+      ),
+      (
+        SyntaxErrorKind::ResourceLimit,
+        SimpleSpan::new(0, 0),
+        Some(SimpleSpan::new(0, 0)),
+      ),
+      (
+        SyntaxErrorKind::ResourceLimit,
+        SimpleSpan::new(0, 0),
+        Some(SimpleSpan::new(0, 0)),
+      ),
+      (
+        SyntaxErrorKind::ResourceLimit,
+        SimpleSpan::new(0, 0),
+        Some(SimpleSpan::new(10, 11)),
+      ),
+      (
+        SyntaxErrorKind::UnknownCharacter,
+        SimpleSpan::new(0, 0),
+        Some(SimpleSpan::new(4, 5)),
+      ),
+    ]
+  );
+}

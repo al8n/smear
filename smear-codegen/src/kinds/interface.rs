@@ -142,7 +142,11 @@ pub(crate) fn default_interface(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
       },
     ));
   }
-  if has_value && let Some(value) = value_enum(cx, def) {
+  if has_value {
+    let Some(value) = value_enum(cx, def) else {
+      cx.lose(at, "a part of this interface's value enum");
+      return items;
+    };
     for item in value {
       items.push(item);
     }
@@ -313,7 +317,10 @@ fn value_enum(cx: &GenCx<'_, '_>, def: Def<'_>) -> Option<Items> {
 /// interface with fields it lists the trait's and the extension trait's. They stand in the struct's
 /// module, and read its private fields.
 pub(crate) fn implementations(cx: &mut GenCx<'_, '_>, def: Def<'_>, kept: &Kept) -> Items {
-  implemented(cx, def, kept).unwrap_or_default()
+  implemented(cx, def, kept).unwrap_or_else(|| {
+    cx.lose(def.location(), "a part of this object's impls");
+    Items::new()
+  })
 }
 
 /// [`implementations`]; `None` when a name is missing, which was reported.

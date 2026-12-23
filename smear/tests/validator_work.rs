@@ -1721,18 +1721,27 @@ fn a_schema_sized_scan_is_charged_per_position_that_reaches_it() {
   const FIELDS: usize = 200;
   const POSITIONS: usize = 200;
 
-  // Every argument optional and every input field optional, so the loops scan the whole group and
-  // reach no `spend` inside it.
+  // Every argument optional, so 5.4.3 scans the whole argument group and reaches no `spend`
+  // inside it. For 5.6.4, `Wide` has only nullable default-free fields (empty attention table, so
+  // nothing is scanned or billed for its width), whereas `WideDefaulted` puts every field in the
+  // attention table with a default (still not required, so the scan walks every attention entry
+  // and reaches no inner `spend`).
   let args = (0..ARGUMENTS)
     .map(|i| std::format!("a{i}: Int, "))
     .collect::<String>();
-  let fields = (0..FIELDS)
+  let optional_fields = (0..FIELDS)
     .map(|i| std::format!("f{i}: Int "))
+    .collect::<String>();
+  let defaulted_fields = (0..FIELDS)
+    .map(|i| std::format!("f{i}: Int = 0 "))
     .collect::<String>();
   let sdl = std::format!(
     "type Query {{ dog: Dog }} \
-     type Dog {{ name: String manyArgs({args}): Boolean withWide(opts: Wide): Boolean }} \
-     input Wide {{ {fields} }}"
+     type Dog {{ name: String manyArgs({args}): Boolean withWide(opts: Wide): Boolean \
+       withThin(opts: Thin): Boolean withDefs(opts: WideDefaulted): Boolean }} \
+     input Wide {{ {optional_fields} }} \
+     input Thin {{ f0: Int }} \
+     input WideDefaulted {{ {defaulted_fields} }}"
   );
   let schema = build(&sdl);
 
@@ -1756,14 +1765,27 @@ fn a_schema_sized_scan_is_charged_per_position_that_reaches_it() {
     many - one
   );
 
-  // 5.6.4's presence half: the input-field group, reached through an empty literal.
+  // 5.6.4's presence half: optional fields with no defaults are absent from the schema's attention
+  // table, so a wide optional input object costs no more per literal than a single-field one.
   let rules = RuleSet::only(Rule::InputObjectRequiredFields);
-  let one = min_budget(&schema, &positions("withWide(opts: {})", 1), rules);
-  let many = min_budget(&schema, &positions("withWide(opts: {})", POSITIONS), rules);
-  println!("input-field group: 1 position {one} units, {POSITIONS} positions {many} units");
+  let wide = min_budget(&schema, &positions("withWide(opts: {})", POSITIONS), rules);
+  let thin = min_budget(&schema, &positions("withThin(opts: {})", POSITIONS), rules);
+  println!("optional input-field group: {FIELDS}-field {wide} units, 1-field {thin} units");
+  assert_eq!(
+    wide, thin,
+    "5.6.4 billed {FIELDS} optional input fields differently from 1 ({wide} vs {thin})"
+  );
+
+  // 5.6.4's presence half over a populated attention table (defaulted fields): the scan walks and
+  // bills every attention entry per literal.
+  let one = min_budget(&schema, &positions("withDefs(opts: {})", 1), rules);
+  let many = min_budget(&schema, &positions("withDefs(opts: {})", POSITIONS), rules);
+  println!(
+    "attention input-field group: 1 position {one} units, {POSITIONS} positions {many} units"
+  );
   assert!(
     many - one >= ((POSITIONS - 1) * FIELDS) as u32,
-    "{POSITIONS} literals over a {FIELDS}-field group cost {} units",
+    "{POSITIONS} literals over a {FIELDS}-entry attention table cost {} units",
     many - one
   );
 }

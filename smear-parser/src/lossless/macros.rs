@@ -990,6 +990,41 @@ macro_rules! lossless_door {
       ::core::matches!(member.data(), ErrorData::TokenBudgetExhausted)
     }
 
+    /// Positions any unspanned lexer state refusal in `batch` at the emitter record's `span`.
+    ///
+    /// `LogosLexer`'s post-scan check converts a tripped state through `From`, which carries no
+    /// span and mints `0..0`, while tokora's input layer records the offending lexeme's
+    /// `lexer.span()` on the emitter's diagnostic record. Rebuilding only when a `State` entry
+    /// carries `0..0` and `span` is non-empty leaves ordinary lexical errors, pre-positioned state
+    /// errors and empty record spans untouched with zero allocation.
+    #[cold]
+    #[inline(never)]
+    fn position_state_refusal<'inp>(
+      span: ::tokora::SimpleSpan,
+      outer: ::tokora::SimpleSpan,
+      batch: &LexerErrors<char, ::tokora::state::LimitExceeded>,
+    ) -> ::core::option::Option<$value<&'inp str>> {
+      let zero = ::tokora::SimpleSpan::new(0, 0);
+      if span.is_empty() {
+        return ::core::option::Option::None;
+      }
+      if !batch.iter().any(|error| {
+        error.span() == zero && ::core::matches!(error.data(), LexerErrorData::State(_))
+      }) {
+        return ::core::option::Option::None;
+      }
+      let mut positioned = LexerErrors::with_capacity(batch.len());
+      for error in batch.iter() {
+        match error.data() {
+          LexerErrorData::State(limit) if error.span() == zero => {
+            positioned.push(LexerError::const_new(span, LexerErrorData::State(*limit)));
+          }
+          _ => positioned.push(error.clone()),
+        }
+      }
+      ::core::option::Option::Some($value::new(outer, ErrorData::Lexer(positioned)))
+    }
+
     /// The context this door drives its parse under, spelled once.
     ///
     /// `parse_lossless_with_context` re-seats the caller's context around the `Sink` it mints from
@@ -1246,7 +1281,18 @@ macro_rules! lossless_door {
           }
           for member in errs.iter() {
             if !is_budget_refusal(member) {
-              lend(member);
+              match member.data() {
+                ErrorData::Lexer(batch) => {
+                  if let ::core::option::Option::Some(positioned) =
+                    position_state_refusal(span, member.span(), batch)
+                  {
+                    lend(&positioned);
+                  } else {
+                    lend(member);
+                  }
+                }
+                _ => lend(member),
+              }
             }
           }
         },
