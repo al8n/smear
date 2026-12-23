@@ -103,6 +103,7 @@ fn fed(
   setup: impl FnOnce(&mut Harness),
 ) -> (Harness, Reach) {
   let mut harness = Harness::new(options::bytes(pick));
+  harness.bound_big(300_000);
   setup(&mut harness);
   let mut reach = Reach::default();
   let mut from = 0;

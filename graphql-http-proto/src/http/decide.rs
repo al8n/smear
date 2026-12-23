@@ -52,10 +52,14 @@ impl Asks {
   }
 }
 
-/// The answer to a request that its head alone refuses.
+/// The answer to a request that its head alone refuses. It has no body and nothing of the
+/// application's, so it keeps less than an [`Answer`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Refused {
-  pub(crate) answer: Answer<'static>,
+  status: Status,
+  field: Option<Field<'static>>,
+  /// No request can follow it.
+  close: bool,
   /// What to tell the driver beside the answer.
   pub(crate) event: Option<Event>,
 }
@@ -63,18 +67,34 @@ pub(crate) struct Refused {
 impl Refused {
   pub(crate) const fn of(status: Status) -> Self {
     Self {
-      answer: Answer::bare(status),
+      status,
+      field: None,
+      close: false,
       event: None,
     }
   }
 
+  /// The same, and no request can follow it.
+  const fn last(status: Status) -> Self {
+    let mut refused = Self::of(status);
+    refused.close = true;
+    refused
+  }
+
   pub(crate) const fn with_field(status: Status, name: &'static str, value: &'static str) -> Self {
     let mut refused = Self::of(status);
-    refused.answer.field = Some(Field {
+    refused.field = Some(Field {
       name,
       value: value.as_bytes(),
     });
     refused
+  }
+
+  pub(crate) const fn answer(&self) -> Answer<'static> {
+    let mut answer = Answer::bare(self.status);
+    answer.field = self.field;
+    answer.close = self.close;
+    answer
   }
 }
 
@@ -88,10 +108,10 @@ pub(crate) fn decide(
   refusing: bool,
 ) -> Decision {
   if refusing {
-    return unrouted(Answer::last(Status::SERVICE_UNAVAILABLE));
+    return unrouted(Refused::last(Status::SERVICE_UNAVAILABLE));
   }
   let Some(route) = Route::of(head.path_and_query(), options) else {
-    return unrouted(Answer::bare(Status::NOT_FOUND));
+    return unrouted(Refused::of(Status::NOT_FOUND));
   };
   // A WebSocket has a list of origins of its own, so its request is told apart before the origin is
   // looked at. CORS is no part of its answer.
@@ -137,16 +157,13 @@ pub(crate) fn decide(
 }
 
 /// The answer to a request that named no route, or was not asked for one.
-const fn unrouted(answer: Answer<'static>) -> Decision {
+const fn unrouted(refused: Refused) -> Decision {
   Decision {
     reply: ReplyHead {
       vary: None,
       cors: None,
     },
-    verdict: Err(Refused {
-      answer,
-      event: None,
-    }),
+    verdict: Err(refused),
   }
 }
 
@@ -262,10 +279,10 @@ fn judge_content(
   };
   match content {
     Content::Counted(declared) if declared.get() > limit => Err(Refused {
-      answer: Answer::last(Status::CONTENT_TOO_LARGE),
       event: Some(Event::LimitHit {
         limit: LimitKind::RequestBody,
       }),
+      ..Refused::last(Status::CONTENT_TOO_LARGE)
     }),
     Content::None | Content::Counted(_) | Content::Chunked => Ok(posted),
   }

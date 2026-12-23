@@ -317,7 +317,7 @@ impl<A: App> Connection<A> {
       }
       Err(refused) => {
         self.events.extend(refused.event);
-        self.answer(&refused.answer, EndReason::Closed);
+        self.answer(&refused.answer(), EndReason::Closed);
       }
     }
   }

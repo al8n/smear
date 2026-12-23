@@ -419,7 +419,7 @@ fn a_list_does_not_fill_a_response() {
     assert_eq!(told[room..], vec![FULL; 10 - room]);
     let output = harness.take_output();
     assert!(output.starts_with("HTTP/1.1 200 "), "{output}");
-    assert_eq!(output.matches("\r\nLink: </a>\r\n").count(), room);
+    assert_eq!(output.matches("Link: </a>\r\n").count(), room);
   }
   // `Link: </a>` takes 12 octets with the end of its line.
   let options = Options::new().with_response_header_bytes_max(NonZeroU32::new(35).unwrap());

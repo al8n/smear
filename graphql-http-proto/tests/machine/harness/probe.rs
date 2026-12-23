@@ -16,6 +16,11 @@ impl Harness {
     self.run();
   }
 
+  /// Has `big` answer with `most` octets at most. The input names a length, and could name any.
+  pub fn bound_big(&mut self, most: usize) {
+    self.handler.big_max = Some(most);
+  }
+
   /// How many octets the client sent and the connection had no room for yet.
   pub fn unread(&self) -> usize {
     self.unread.len()

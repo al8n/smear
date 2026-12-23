@@ -396,18 +396,20 @@ fn an_expiry_during_a_shutdown() {
   assert!(harness.ws_frames().is_empty());
 }
 
-/// How a client leaves, and what it is told and reported with.
+/// How a client leaves, what it is told and reported with, and the reason its end is said with
+/// when the drain it left has none.
 struct Leaving {
   act: fn(&mut Harness),
   told: Vec<Frame>,
   code: u16,
+  left_as: EndReason,
 }
 
-/// A socket whose mutation is drained, why it is, and how long its mutation has once the client has
-/// left.
-struct Drained {
+/// A drain: how a connection gets into it, its own reason, and how long after the client left its
+/// end is said.
+struct Drain {
   draining: fn() -> Harness,
-  reason: EndReason,
+  reason: Option<EndReason>,
   left: u64,
 }
 
@@ -428,25 +430,27 @@ fn a_client_that_leaves_a_drain() {
     harness.shutdown(60_000);
     harness
   };
-  // The grace gives no time of its own, so there it runs from where the client left.
+  // A revocation and an expiry have a reason of their own and keep it. A shutdown has none while
+  // its grace runs, so its end is said as the client left. The grace gives no time of its own, so
+  // there the time runs from where the client left.
   let drains = [
-    Drained {
+    Drain {
       draining: revoked,
-      reason: EndReason::Revoked,
+      reason: Some(EndReason::Revoked),
       left: 20_000,
     },
-    Drained {
+    Drain {
       draining: expired,
-      reason: EndReason::Expired,
+      reason: Some(EndReason::Expired),
       left: 20_000,
     },
-    Drained {
+    Drain {
       draining: shut_down,
-      reason: EndReason::Closed,
+      reason: None,
       left: 30_000,
     },
   ];
-  for Drained {
+  for Drain {
     draining,
     reason,
     left,
@@ -457,18 +461,22 @@ fn a_client_that_leaves_a_drain() {
         act: Harness::eof,
         told: Vec::new(),
         code: 1_006,
+        left_as: EndReason::Closed,
       },
       Leaving {
         act: |harness| harness.feed(&ws_frame(true, 8, &1_000_u16.to_be_bytes())),
         told: vec![Frame::Close(1_000, String::new())],
         code: 1_000,
+        left_as: EndReason::Closed,
       },
       Leaving {
         act: Harness::reset,
         told: Vec::new(),
         code: 1_006,
+        left_as: EndReason::Reset,
       },
     ] {
+      let reason = reason.unwrap_or(leaving.left_as);
       let mut harness = draining();
       harness.advance(10_000);
       (leaving.act)(&mut harness);
