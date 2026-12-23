@@ -14,8 +14,8 @@ use std::{
 use proc_macro2::Span;
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
-  Collection, Def, DefId, DefKind, Diagnostic, LiteralKind, MemberId, Model, ObjectEntry, TyId,
-  TyKind, ValueId, ValueKind, VariantValue,
+  Collection, Def, DefId, Diagnostic, LiteralKind, MemberId, Model, ObjectEntry, TyId, TyKind,
+  ValueId, ValueKind, VariantValue,
 };
 use smear_lexer::decode_string_value_to_string;
 use syn::{
@@ -1349,10 +1349,9 @@ fn dispatch_input_object(
       ));
     }
   }
-  // In a field's default and in a type's, a literal of an object type leaves out what is at its
-  // default, and the model copies none of it.
-  let leans = model.def(def_id).kind() == DefKind::Object;
-  let own_default = |field: MemberId| model.member(field).default().filter(|_| leans);
+  // A field that has a default and no entry was left out where the model copies none: in an output
+  // field's default, or in a type's own. Elsewhere the model gives each such field an entry.
+  let own_default = |field: MemberId| model.member(field).default();
 
   let new_params = cx.tables().ctors().params(def_id);
   let mut new_tasks: Vec<Task> = Vec::with_capacity(new_params.len());
@@ -1371,7 +1370,14 @@ fn dispatch_input_object(
           None => {
             let ty = field_type_at(model, field_id, value.ty())
               .ok_or_else(|| unlowered_value(model, value_id))?;
-            type_default::leaned(cx, ty, recipe, value.location())?
+            // A field written `T!` holds no null, whatever its argument allows.
+            let written = model.member(field_id).ty();
+            let non_null = |id| model.ty(model.type_expr(id).ty()).non_null();
+            if written.is_some_and(non_null) {
+              type_default::named(ty, recipe, value.location())
+            } else {
+              type_default::leaned(cx, ty, recipe, value.location())?
+            }
           }
         });
         continue;
@@ -1388,15 +1394,13 @@ fn dispatch_input_object(
     .iter()
     .map(|entry| (entry.field(), entry.value(), entry.name().is_some()))
     .collect();
-  if leans {
-    let written: BTreeSet<MemberId> = entries.iter().map(|entry| entry.field()).collect();
-    // `new` starts such a field at Rust's default, and the literal's is the schema's.
-    let left = members.iter().copied().filter(|&field| {
-      !written.contains(&field) && cx.tables().ctors().start(field) == Some(Start::Rust)
-    });
-    set.extend(left.filter_map(|field| Some((field, own_default(field)?, false))));
-    set.sort_by_key(|&(field, ..)| field);
-  }
+  let written: BTreeSet<MemberId> = entries.iter().map(|entry| entry.field()).collect();
+  // `new` starts such a field at Rust's default, and the literal's is the schema's.
+  let left = members.iter().copied().filter(|&field| {
+    !written.contains(&field) && cx.tables().ctors().start(field) == Some(Start::Rust)
+  });
+  set.extend(left.filter_map(|field| Some((field, own_default(field)?, false))));
+  set.sort_by_key(|&(field, ..)| field);
 
   let mut builder_ops: Vec<BuilderOp> = Vec::new();
   for (field_id, set_id, written) in set {

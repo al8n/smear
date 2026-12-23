@@ -271,20 +271,20 @@ impl<'r> Apart<'r> {
   }
 
   /// `path`, one from this tree's root, as every tree names it: `None` when this tree is not named.
-  fn from_outside(&self, mut path: Path) -> Option<Path> {
+  fn outward(&self, mut path: Path) -> Option<Path> {
     let mut outside = FromOutside::new(self.root);
     outside.visit_path_mut(&mut path);
     (!outside.lost).then_some(path)
   }
 
-  /// [`from_outside`](Self::from_outside), of a type that stands in place of a definition's item.
+  /// [`outward`](Self::outward), of a type that stands in place of a definition's item.
   fn type_from_outside(&self, ty: &InPlace, beside: bool) -> Option<InPlace> {
     Some(match ty {
       InPlace::Whole(Type::Path(ty)) if beside => InPlace::Whole(Type::Path(TypePath {
-        path: self.from_outside(ty.path.clone())?,
+        path: self.outward(ty.path.clone())?,
         ..ty.clone()
       })),
-      InPlace::Path(path, args) if beside => InPlace::Path(self.from_outside(path.clone())?, *args),
+      InPlace::Path(path, args) if beside => InPlace::Path(self.outward(path.clone())?, *args),
       _ => ty.clone(),
     })
   }
@@ -312,7 +312,7 @@ impl<'r> Apart<'r> {
         continue;
       }
       let path = self.render.tree.path_to(model, None, marker);
-      let Some(name) = path.and_then(|path| self.from_outside(path)) else {
+      let Some(name) = path.and_then(|path| self.outward(path)) else {
         continue;
       };
       let marked = out.all.by_marker.entry(spelled(&name)).or_default();
@@ -426,7 +426,7 @@ impl<'r> Apart<'r> {
     let in_place = |lister, entry| marked::pairs(tables, render, lister, entry, Which::InPlace);
     for (marker, listers) in self.interfaces.markers() {
       let path = render.tree.path_to(model, None, marker);
-      let name = path.and_then(|path| self.from_outside(path));
+      let name = path.and_then(|path| self.outward(path));
       if let Some(name) = name.filter(|_| self.takes_args(marker)) {
         for &(lister, entry) in listers {
           let pairs = in_place(lister, entry).into_iter();

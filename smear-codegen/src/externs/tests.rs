@@ -568,6 +568,24 @@ fn a_presence_in_a_stated_package_asks_for_a_nullable_argument() {
 }
 
 #[test]
+fn a_struct_that_holds_another_crates_union_has_no_default() {
+  let shapes =
+    "type Circle { r: Int }\ntype Square { a: Int }\nunion Shape = Circle | Square = Circle\n";
+  let analysis = analyze_all(&[
+    ("app", "type Canvas { shape: ^::shapes::Shape! }\n"),
+    ("shapes", shapes),
+  ]);
+  let options = stating(&[("shapes", "::shapes")]).with_default_impls(true);
+  let output = generate(&analysis, &options);
+  assert!(
+    output.diagnostics().is_empty(),
+    "{:#?}",
+    output.diagnostics()
+  );
+  assert!(!output.file().expect("a file").contains("Default for"));
+}
+
+#[test]
 fn a_union_of_a_stated_package_is_named_and_judged_as_an_object_is() {
   let analysis = analyze_all(&[
     (

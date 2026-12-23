@@ -170,6 +170,11 @@ fn traits_of_bounds<'a>(
   })
 }
 
+/// Whether the item of `def` has a predicate of the schema's: a bound on an interface or a marker.
+pub(crate) fn has_trait_bound(model: &Model, def: Def<'_>) -> bool {
+  traits_of_bounds(model, def).next().is_some()
+}
+
 /// The entries of `def` that name an interface or a marker, each with it.
 fn traits_of_entries<'a>(
   model: &'a Model,
