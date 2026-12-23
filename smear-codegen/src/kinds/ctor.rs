@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{
-  Def, DefId, DefKind, Diagnostic, MemberId, Model, TyKind, ValueId, ValueKind,
+  DefId, DefKind, Diagnostic, MemberId, Model, TyKind, ValueId, ValueKind,
 };
 use syn::{Ident, parse_quote};
 use vitrina_codegen::CtorModel;
