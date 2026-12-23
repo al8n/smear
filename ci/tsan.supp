@@ -1,0 +1,15 @@
+# What ThreadSanitizer reports over `smear-reactor` and is no race. The lane is `tsan-reactor` in
+# `.github/workflows/sanitizers.yml`.
+#
+# tokio makes a `ScheduledIo` for a socket, and gives its address to the kernel by
+# `epoll_ctl(EPOLL_CTL_ADD)`. Another thread has the address from `epoll_wait` alone, and so reads
+# what was written before the `epoll_ctl`. ThreadSanitizer knows that order for one epoll
+# descriptor. tokio has two: it waits on the first and registers on a clone of it, which the
+# standard library makes by `fcntl(F_DUPFD_CLOEXEC)`. The sanitizer of LLVM 23 intercepts `dup` and
+# not `fcntl`, takes the two for strangers, and calls the first use of each `ScheduledIo` a race
+# with its making.
+#
+# This names the function that makes one. It matches a report only where one of the two accesses is
+# that making, so a race in this crate's own memory is still reported. LLVM 24 intercepts `fcntl`:
+# once nightly has it, this file goes.
+race:tokio::runtime::io::registration_set::RegistrationSet>::allocate
