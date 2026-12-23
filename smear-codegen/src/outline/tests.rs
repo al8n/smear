@@ -123,7 +123,7 @@ fn a_member_left_out_closes_no_cycle() {
 
 #[test]
 fn a_member_left_out_bounds_no_parameter() {
-  let analysis = one("type P<T> { a: T!  b: Int }\n");
+  let analysis = one("type P<T> { a: T!  b: T }\n");
   let model = analysis.model();
   let mut plan = Plan::new(&analysis);
   plan.leave_out(member(model, "P.a"));

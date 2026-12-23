@@ -31,6 +31,9 @@ All notable changes to Smear are documented in this file.
   its member's variant, and a member that is a list is named after its element, `IntList`. A type
   alias is `smear::codegen::unsupported`, where the schema writes it. `@default(value: …)` on a field
   is the field's default, as `= …` is, unless `CodegenOptions::with_default_directive_read(false)`.
+  A type parameter that its definition reads only as `T!` is its argument's non-null type in every
+  tree, `Conn<User>`, and has no bound. A hook that writes a type of its own asks `GenCx::bounded`
+  before it writes `T::NonNull`: a parameter read only as `T!` has no bound now.
 - `smear-codegen`: a `Downstream` registers definitions, scalars bound to Rust types and routes from
   Rust, as GraphQLx source that `build::Schema::with_downstreams` adds to a build.
   `smear::schema::schema-extension-without-schema` can be waived.

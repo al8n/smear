@@ -445,7 +445,7 @@ fn a_presence_is_viewed_as_an_option_is() {
       false,
       Some(parse_quote!(&super::app::I)),
     ),
-    ("D", "x", parse_quote!(T::NonNull), false, None),
+    ("D", "x", parse_quote!(T), false, None),
   ];
   for (owner, name, inner, copy, derefs) in rows {
     let ty = field_rt(&tables, model, &format!("^::app::{owner}"), name);

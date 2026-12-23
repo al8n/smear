@@ -29,6 +29,12 @@ it. Beside `Node` stand `NodeExt` and the enum `NodeValue`, which a field typed 
 A marker is an empty trait, with an impl for each type that
 lists it. Generic interfaces are not generated yet.
 
+## Generics
+
+A type parameter that its definition reads only as `T!` is the non-null type itself: the schema's
+`Conn<User>` is `Conn<User>` in Rust. One it reads as it stands takes `Option<User>`, and one it reads
+both ways takes `Option<User>` too, under the bound `vitrina::Nullness<Scope>`.
+
 ## Unions
 
 A union is an enum with a newtype variant for each member, in order: `union SearchResult = User | Repo`

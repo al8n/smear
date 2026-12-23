@@ -89,7 +89,7 @@ fn prose(attrs: &[Attribute]) -> String {
 fn scope_docs(scope: &str) -> String {
   format!(
     "The scope of this tree's `vitrina::Nullness` impls. A type that Rust code passes to a \
-     parameter this schema reads as `T!`, and that this tree does not implement, takes \
+     parameter bounded by `vitrina::Nullness`, and that this tree does not implement, takes \
      `impl vitrina::Nullness<{scope}> for MyType {{ type NonNull = Self; }}` in this crate, or in \
      the crate that defines `MyType`."
   )

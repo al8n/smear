@@ -635,6 +635,7 @@ fn a_generic_maps_rows_bind_their_stated_types() {
     "type Index<K, V> where K: MapKey {\n\
        m: HashMap<K, V>!\n\
        s: BTreeSet<K>!\n\
+       k: K\n\
      }\n",
   )]);
   let output = generate(&analysis, &waive_query_root());

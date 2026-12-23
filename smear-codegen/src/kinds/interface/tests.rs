@@ -539,7 +539,8 @@ fn a_deprecated_getter_is_carried() {
 
 #[test]
 fn an_implementor_may_leave_an_interface_with_no_value_enum() {
-  let generic = "interface Node { id: ID! }\ntype Page<T> implements Node { id: ID!  v: T }\n";
+  let generic =
+    "interface Node { id: ID! }\ntype Page<T> implements Node { id: ID!  v: T!  w: T }\n";
   let held = "schema @repr(for: User, lang: \"rust\", type: \"crate::MyUser\") { query: Query }\n\
               type Query { ok: Int }\n\
               interface Node { id: ID! }\n\

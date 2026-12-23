@@ -649,7 +649,7 @@ fn cross_module_generic_defaults_rebuild_paths_for_the_emitting_module() {
     "Root in `app` must spell `Color` as `super::app::sub::Color`: {root_impl}"
   );
   assert!(
-    root_impl.contains("super::app::sub::Choice::<::core::option::Option<super::app::sub::Color>>"),
+    root_impl.contains("super::app::sub::Choice::<super::app::sub::Color>"),
     "Root in `app` must spell generic @oneOf arg relative to `app`: {root_impl}"
   );
   assert!(
@@ -1536,10 +1536,7 @@ fn a_generic_unions_value() {
     "input ByName { name: String! }\nunion E<A, B> = A | B\n\
      input I { e: E<ByName, Int>! = ByName { name: \"a\" } }\n",
     &waive_query_root(),
-    &[
-      "super::app::E::<::core::option::Option<super::app::ByName>, \
-       ::core::option::Option<::core::primitive::i32>>::A(super::app::ByName::new(",
-    ],
+    &["super::app::E::<super::app::ByName, ::core::primitive::i32>::A(super::app::ByName::new("],
   );
 }
 

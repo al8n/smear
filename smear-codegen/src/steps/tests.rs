@@ -252,7 +252,7 @@ const ROWS: &[Row] = &[
   }),
   ("generic definitions in reverse order", MANY, |n| {
     one(&format!(
-      "{} type A{n}<T> {{ x: T! }} type Q {{ a: A0<Int> }}",
+      "{} type A{n}<T> {{ x: T!  y: T }} type Q {{ a: A0<Int> }}",
       each(n, |i| format!("type A{i}<T> {{ x: A{}<T> }}", i + 1))
     ))
   }),

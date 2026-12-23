@@ -61,10 +61,7 @@ impl<'a> Plan<'a> {
   }
 
   /// This tree's root module is at `root`, so other trees may name its items. The tree itself names
-  /// them by relative paths all the same.
-  ///
-  /// Each of its generic items then takes the form that [`ExternPackage`](crate::ExternPackage)
-  /// states for one that others name.
+  /// them by relative paths all the same, and no item of it changes.
   ///
   /// # Panics
   ///
@@ -131,11 +128,6 @@ impl<'a> Plan<'a> {
   /// The run that wrote the item of each definition found elsewhere.
   pub(crate) const fn found(&self) -> &BTreeMap<DefId, Written<'a>> {
     &self.found
-  }
-
-  /// Whether other trees may name this tree's items.
-  pub(crate) const fn is_named(&self) -> bool {
-    self.root.is_some()
   }
 
   /// The definitions that get no item.

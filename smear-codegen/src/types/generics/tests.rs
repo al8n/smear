@@ -148,10 +148,10 @@ fn the_projection_is_never_qualified() {
 fn bounds_propagate_through_occurrences() {
   let analysis = analyze(&[(
     "schema.graphqlx",
-    "type Page<T> { first: T! }\n\
+    "type Page<T> { first: T!  maybe: T }\n\
      type Wrap<T> { value: T }\n\
      type OuterA<U> { p: Page<U> }\n\
-     type OuterB<U> { w: Wrap<U!> }\n\
+     type OuterB<U> { w: Wrap<U!>  u: U }\n\
      type Unbounded<U> { w: Wrap<U> }\n",
   )]);
   let (tables, reported) = begin(&analysis, &waive_query_root());
@@ -186,7 +186,7 @@ fn bounds_propagate_through_occurrences() {
 fn a_list_of_a_parameter_bounds_nothing() {
   let analysis = analyze(&[(
     "schema.graphqlx",
-    "type Page<T> { first: T! }\n\
+    "type Page<T> { first: T!  maybe: T }\n\
      type Listed<P> { p: Page<[P]!>  xs: [P]! }\n",
   )]);
   let (tables, reported) = begin(&analysis, &waive_query_root());
@@ -199,32 +199,39 @@ fn a_list_of_a_parameter_bounds_nothing() {
 }
 
 #[test]
-fn a_collections_key_parameter_is_read_non_null_and_bounded() {
-  let file = generate_parsed("type Index<K, V> where K: MapKey { m: HashMap<K, V>! }\n");
-  let index = find_struct(app_items(&file), "Index");
-  let params: Vec<_> = index.generics.params.iter().collect();
-  assert_eq!(params.len(), 2);
-  let GenericParam::Type(k) = params[0] else {
-    panic!("expected K");
-  };
-  let GenericParam::Type(v) = params[1] else {
-    panic!("expected V");
-  };
-  assert!(!k.bounds.is_empty());
-  assert!(v.bounds.is_empty());
-  assert_eq!(
-    struct_fields(index),
-    [
+fn a_collections_key_parameter_is_read_non_null() {
+  for (more, bounded, key) in [("", false, "K"), ("  k: K", true, "K::NonNull")] {
+    let file = generate_parsed(&format!(
+      "type Index<K, V> where K: MapKey {{ m: HashMap<K, V>!{more} }}\n"
+    ));
+    let index = find_struct(app_items(&file), "Index");
+    let bounds: Vec<bool> = index
+      .generics
+      .params
+      .iter()
+      .map(|param| match param {
+        GenericParam::Type(param) => !param.bounds.is_empty(),
+        _ => panic!("expected a type parameter"),
+      })
+      .collect();
+    assert_eq!(bounds, [bounded, false], "{more}");
+    let fields = struct_fields(index);
+    assert_eq!(
+      fields[0],
       (
         String::from("m"),
-        String::from("::std::collections::HashMap<K::NonNull,V>")
-      ),
-      (
+        format!("::std::collections::HashMap<{key},V>")
+      )
+    );
+    let held = if bounded { "K,V,K::NonNull" } else { "K,V" };
+    assert_eq!(
+      fields.last().expect("the marker"),
+      &(
         String::from("__phantom"),
-        String::from("::core::marker::PhantomData<fn()->(K,V,K::NonNull)>")
-      ),
-    ]
-  );
+        format!("::core::marker::PhantomData<fn()->({held})>")
+      )
+    );
+  }
 }
 
 #[test]
@@ -355,28 +362,32 @@ fn a_parameter_no_field_holds_is_used_by_the_marker() {
 }
 
 #[test]
-fn a_generic_one_of_holds_the_projection() {
-  let file = generate_parsed("input Choice<T> @oneOf { x: T }\n");
-  let choice = find_enum(app_items(&file), "Choice");
-  let [GenericParam::Type(tp)] = choice.generics.params.iter().collect::<Vec<_>>().as_slice()
-  else {
-    panic!("expected one type param");
-  };
-  assert_eq!(tp.ident, "T");
-  assert_eq!(
-    tp.bounds.to_token_stream().to_string().replace(' ', ""),
-    "::vitrina::Nullness<super::Scope>"
-  );
-  assert_eq!(choice.variants.len(), 1);
-  assert_eq!(choice.variants[0].ident, "X");
-  assert_eq!(
-    choice.variants[0]
-      .fields
-      .to_token_stream()
-      .to_string()
-      .replace(' ', ""),
-    "(T::NonNull)"
-  );
+fn a_generic_one_of_holds_what_is_never_null() {
+  let nullness = "::vitrina::Nullness<super::Scope>";
+  for (fields, bound, held) in [
+    ("x: T", "", "(T)"),
+    ("x: T  xs: [T]", nullness, "(T::NonNull)"),
+  ] {
+    let file = generate_parsed(&format!("input Choice<T> @oneOf {{ {fields} }}\n"));
+    let choice = find_enum(app_items(&file), "Choice");
+    let [GenericParam::Type(tp)] = choice.generics.params.iter().collect::<Vec<_>>()[..] else {
+      panic!("expected one type param");
+    };
+    assert_eq!(tp.ident, "T");
+    assert_eq!(
+      tp.bounds.to_token_stream().to_string().replace(' ', ""),
+      bound
+    );
+    assert_eq!(choice.variants[0].ident, "X");
+    assert_eq!(
+      choice.variants[0]
+        .fields
+        .to_token_stream()
+        .to_string()
+        .replace(' ', ""),
+      held
+    );
+  }
 }
 
 #[test]
@@ -393,11 +404,12 @@ fn a_generic_value_enum_that_cannot_use_a_parameter_is_unsupported() {
     output.diagnostics()
   );
 
-  // Also refuse when a bounded parameter's projection is named by no variant payload.
+  // Also refuse when a bounded parameter's projection is named by no variant payload. One that is
+  // the non-null type itself has none to name.
+  let wrap = "input WrapChoice<U> @oneOf { page: Page<U> }\n";
   let analysis = analyze(&[(
     "schema.graphqlx",
-    "input Page<T> { first: T! }\n\
-     input WrapChoice<U> @oneOf { page: Page<U> }\n",
+    &format!("input Page<T> {{ first: T!  maybe: T }}\n{wrap}"),
   )]);
   let output = generate(&analysis, &waive_query_root());
   assert!(output.file().is_none());
@@ -408,6 +420,23 @@ fn a_generic_value_enum_that_cannot_use_a_parameter_is_unsupported() {
       .any(|d| d.code() == DiagnosticKind::Unsupported.code()),
     "{:#?}",
     output.diagnostics()
+  );
+  let file = generate_parsed(&format!("input Page<T> {{ first: T! }}\n{wrap}"));
+  let choice = find_enum(app_items(&file), "WrapChoice");
+  assert!(
+    !choice
+      .generics
+      .to_token_stream()
+      .to_string()
+      .contains("Nullness")
+  );
+  assert_eq!(
+    choice.variants[0]
+      .fields
+      .to_token_stream()
+      .to_string()
+      .replace(' ', ""),
+    "(super::app::Page<U>)"
   );
 }
 
@@ -673,7 +702,7 @@ fn reverse_order_generic_chain_converges_in_linear_time() {
   for i in 0..N - 1 {
     schema.push_str(&format!("type A{i}<T> {{ x: A{}<T> }}\n", i + 1));
   }
-  schema.push_str(&format!("type A{}<T> {{ x: T! }}\n", N - 1));
+  schema.push_str(&format!("type A{}<T> {{ x: T!  y: T }}\n", N - 1));
 
   let analysis = analyze(&[("schema.graphqlx", &schema)]);
   let (tables, reported) = begin(&analysis, &waive_query_root());
@@ -694,6 +723,7 @@ fn projected_generic_defaults_qualify_nullness_and_keep_field_shorthand() {
        a: T!\n\
        b: U\n\
        c: V\n\
+       d: T\n\
      }\n",
   );
   let duo = find_struct(app_items(&file), "Duo");
@@ -744,6 +774,7 @@ fn projected_generic_defaults_qualify_nullness_and_keep_field_shorthand() {
       (String::from("a"), String::from("T::NonNull")),
       (String::from("b"), String::from("U")),
       (String::from("c"), String::from("V")),
+      (String::from("d"), String::from("T")),
       (
         String::from("__phantom"),
         String::from("::core::marker::PhantomData<fn()->(T,U,V,T::NonNull)>"),
@@ -983,7 +1014,7 @@ fn only_param(item: &ItemStruct) -> (String, String) {
 }
 
 #[test]
-fn a_tree_that_others_name_writes_plain_parameters() {
+fn every_tree_writes_plain_parameters() {
   let analysis = analyze(&[(
     "schema.graphqlx",
     "input Equal<T> { eq: T!  any: [T!] }\n\
@@ -1000,10 +1031,10 @@ fn a_tree_that_others_name_writes_plain_parameters() {
   let stated = stating(&[("app", "::app_items")]);
   let nullness = "::vitrina::Nullness<super::Scope>";
   let field = |name: &str, ty: &str| (String::from(name), String::from(ty));
-  for (options, plan, named) in [
-    (stated, Plan::new(&analysis), true),
-    (waive_query_root(), at(), true),
-    (waive_query_root(), Plan::new(&analysis), false),
+  for (options, plan) in [
+    (stated, Plan::new(&analysis)),
+    (waive_query_root(), at()),
+    (waive_query_root(), Plan::new(&analysis)),
   ] {
     let output = run_with(&Base::new(options), plan, &[], &analysis);
     let text = output
@@ -1015,32 +1046,18 @@ fn a_tree_that_others_name_writes_plain_parameters() {
     let equal = find_struct(items, "Equal");
     let range = find_struct(items, "Range");
     let uses = struct_fields(find_struct(items, "Use"));
-    if named {
-      assert_eq!(only_param(equal), (String::new(), String::new()));
-      assert_eq!(
-        struct_fields(equal),
-        [
-          field("eq", "T"),
-          field("any", "::core::option::Option<::std::vec::Vec<T>>"),
-          field("__phantom", "::core::marker::PhantomData<fn()->(T,)>"),
-        ]
-      );
-      assert_eq!(only_param(range).1, "::core::primitive::i32");
-      assert_eq!(uses[0].1, "super::app::Equal<::packvec::Utf8Bytes>");
-      assert!(!text.contains("for ::packvec::Utf8Bytes"), "{text}");
-    } else {
-      assert_eq!(only_param(equal).0, nullness);
-      assert_eq!(struct_fields(equal)[0].1, "T::NonNull");
-      assert_eq!(
-        only_param(range).1,
-        "::core::option::Option<::core::primitive::i32>"
-      );
-      assert_eq!(
-        uses[0].1,
-        "super::app::Equal<::core::option::Option<::packvec::Utf8Bytes>>"
-      );
-      assert!(text.contains("for ::packvec::Utf8Bytes"), "{text}");
-    }
+    assert_eq!(only_param(equal), (String::new(), String::new()));
+    assert_eq!(
+      struct_fields(equal),
+      [
+        field("eq", "T"),
+        field("any", "::core::option::Option<::std::vec::Vec<T>>"),
+        field("__phantom", "::core::marker::PhantomData<fn()->(T,)>"),
+      ]
+    );
+    assert_eq!(only_param(range).1, "::core::primitive::i32");
+    assert_eq!(uses[0].1, "super::app::Equal<::packvec::Utf8Bytes>");
+    assert!(!text.contains("for ::packvec::Utf8Bytes"), "{text}");
 
     let pair = find_struct(items, "Pair");
     assert_eq!(only_param(pair).0, nullness);
@@ -1072,7 +1089,7 @@ fn an_argument_takes_the_form_the_item_reads() {
          d: ^::ops::Slot<String!>!\n\
          e: ^::ops::Equal<[Int]>!\n\
        }\n\
-       input Wrap<P> { eq: ^::ops::Equal<P>! }\n\
+       input Wrap<P> { eq: ^::ops::Equal<P>!  p: P }\n\
        input Keep<P> { slot: ^::ops::Slot<P>! }\n",
     ),
     ("ops", OPS),
@@ -1142,7 +1159,7 @@ fn a_generic_extern_item_has_its_identity_impl() {
   let analysis = analyze_all(&[
     (
       "app",
-      "input Page<T> { first: T! }\ninput Use { p: Page<^::ops::Equal<String>> }\n",
+      "input Page<T> { first: T!  maybe: T }\ninput Use { p: Page<^::ops::Equal<String>> }\n",
     ),
     ("ops", OPS),
   ]);
@@ -1195,4 +1212,64 @@ fn both_runs_give_one_type() {
     held(&consumer, "^::app::Filter", "::ops_items::"),
     held(&root, "^::ops::Filter", "super::ops::")
   );
+}
+
+#[test]
+fn an_argument_of_a_plain_parameter_is_its_non_null_type() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type User { id: ID }\n\
+     type Conn<T> { items: [T!]! }\n\
+     type Query { a: Conn<User>!  b: Conn<User!>! }\n",
+  )]);
+  let output = generate(&analysis, &CodegenOptions::new());
+  let text = output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+  let file = syn::parse_file(text).expect("the file parses");
+  let conn = "super::app::Conn<super::app::User>";
+  assert_eq!(
+    struct_fields(find_struct(app_items(&file), "Query")),
+    [
+      (String::from("a"), String::from(conn)),
+      (String::from("b"), String::from(conn)),
+    ]
+  );
+  assert!(!text.contains("Nullness<self::Scope>"), "{text}");
+}
+
+#[test]
+fn a_plain_parameters_default_is_non_null() {
+  let file = generate_parsed(
+    "type Duo<T, U = T!, V = [T!]!> { a: T!  b: U  c: V }\n\
+     type Range<T = Int> { max: T! }\n",
+  );
+  let signature = |name: &str| {
+    let item = find_struct(app_items(&file), name);
+    item.generics.to_token_stream().to_string().replace(' ', "")
+  };
+  assert_eq!(signature("Duo"), "<T,U=T,V=::std::vec::Vec<T>>");
+  assert_eq!(signature("Range"), "<T=::core::primitive::i32>");
+}
+
+#[test]
+fn where_a_tree_stands_does_not_change_it() {
+  let analysis = analyze(&[(
+    "generics.graphqlx",
+    include_str!("../../../tests/golden/generics.graphqlx"),
+  )]);
+  let written = |options: CodegenOptions, at: bool| {
+    let mut plan = Plan::new(&analysis);
+    if at {
+      plan.at(parse_quote!(crate::a));
+    }
+    let output = run_with(&Base::new(options), plan, &[], &analysis);
+    output
+      .file()
+      .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()))
+      .to_owned()
+  };
+  let alone = written(waive_query_root(), false);
+  assert_eq!(written(waive_query_root(), true), alone);
+  assert_eq!(written(stating(&[("app", "::x::app")]), false), alone);
 }

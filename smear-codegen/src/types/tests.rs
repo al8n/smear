@@ -639,19 +639,15 @@ fn a_presence_stands_outside_everything_but_null() {
       "e",
       parse_quote!(::vitrina::Presence<::std::boxed::Box<super::app::I>>),
     ),
-    (
-      "^::app::D",
-      "f",
-      parse_quote!(::vitrina::Presence<T::NonNull>),
-    ),
+    ("^::app::D", "f", parse_quote!(::vitrina::Presence<T>)),
   ];
   for (owner, name, expected) in rows {
     assert_field_ty(&tables, model, owner, name, expected);
   }
   assert_eq!(
     tables.generics().bounded(def_id(model, "^::app::D")),
-    &[0],
-    "`T` is read as `T!`"
+    &[] as &[u32],
+    "`T` is read only as `T!`"
   );
 }
 

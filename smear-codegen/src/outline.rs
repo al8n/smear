@@ -75,8 +75,6 @@ pub(crate) struct Outline {
   /// What is said of each stated package, the root included.
   stated: BTreeMap<PackageId, Statement>,
   root: PackageId,
-  /// Whether the plan says where this tree is.
-  named: bool,
 }
 
 impl Outline {
@@ -180,7 +178,6 @@ impl Outline {
       found,
       stated,
       root,
-      named: plan.is_some_and(Plan::is_named),
     };
     for (&id, held) in plan.into_iter().flat_map(Plan::held) {
       let def = model.def(id);
@@ -237,13 +234,6 @@ impl Outline {
   pub(crate) fn carries(&self, package: PackageId, plugin: &str) -> bool {
     let plugins = self.stated_plugins(package);
     plugins.iter().any(|name| name == plugin)
-  }
-
-  /// Whether an item of `package` takes its argument's non-null type for a parameter it reads only as
-  /// `T!`: one that others name. A tree elsewhere cannot implement this tree's `Nullness` for a type
-  /// that is foreign to it, so such an item asks for none.
-  pub(crate) fn hands_non_null(&self, package: PackageId) -> bool {
-    self.named || self.stated.contains_key(&package)
   }
 
   /// Whether the items of `package` are elsewhere, so that this run writes none.

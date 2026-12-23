@@ -143,39 +143,17 @@ fn a_generic_union_takes_its_arguments_non_null() {
   let analysis = one(&format!(
     "{TWO}union Either<A, B> = A | B\ntype Q {{ e: Either<User, Repo>! }}\n"
   ));
-  // An ordinary tree: the parameter keeps its nullness, and the variant holds its projection.
-  let output = generate(&analysis, &options());
-  let file = silent(&output);
-  assert_eq!(
-    compact(&item(&output, "Either").generics),
-    "<A:::vitrina::Nullness<super::Scope>,B:::vitrina::Nullness<super::Scope>>"
-  );
-  assert_eq!(
-    variants(&output, "Either"),
-    ["A(A::NonNull)", "B(B::NonNull)"]
-  );
-  assert!(
-    file.contains(
-      "e:super::app::Either<::core::option::Option<super::app::User>,\
-       ::core::option::Option<super::app::Repo>>"
-    ),
-    "{file}"
-  );
-  for of in ["User", "Repo"] {
-    let item = format!("impl::vitrina::Nullness<self::Scope>forself::app::{of}");
-    assert_eq!(file.matches(&item).count(), 1, "{of}: {file}");
+  // No variant is null, so the parameter is the non-null type, wherever the tree is.
+  for output in [generate(&analysis, &options()), placed(&analysis)] {
+    let file = silent(&output);
+    assert_eq!(compact(&item(&output, "Either").generics), "<A,B>");
+    assert_eq!(variants(&output, "Either"), ["A(A)", "B(B)"]);
+    assert!(
+      file.contains("e:super::app::Either<super::app::User,super::app::Repo>"),
+      "{file}"
+    );
+    assert!(!file.contains("Nullness<"), "{file}");
   }
-
-  // One that others name: the parameter is the non-null type.
-  let output = placed(&analysis);
-  let file = silent(&output);
-  assert_eq!(compact(&item(&output, "Either").generics), "<A,B>");
-  assert_eq!(variants(&output, "Either"), ["A(A)", "B(B)"]);
-  assert!(
-    file.contains("e:super::app::Either<super::app::User,super::app::Repo>"),
-    "{file}"
-  );
-  assert!(!file.contains("Nullness<"), "{file}");
 }
 
 #[test]
@@ -214,24 +192,24 @@ fn a_union_that_only_passes_its_parameter_takes_it_as_the_other_does() {
   let held = "s:super::app::S<::core::option::Option<super::app::User>>";
   assert!(silent(&output).contains(held));
 
-  // `Conn`'s derives ask for `T::NonNull: Debug`, and no variant of `C` names the projection.
   let conn = format!(
     "{TWO}type Conn<T> {{ items: [T!]! }}\nunion C<A> = Conn<A>\ntype Q {{ c: C<User>! }}\n"
   );
-  let analysis = one(&conn);
-  let (at, message, help, _) = refused(
-    &generate(&analysis, &options()),
-    DiagnosticKind::Unsupported,
-  );
-  assert_eq!(at, conn.find("A> = Conn"));
-  assert!(message.contains("generic union `C`"), "{message}");
-  assert!(
-    help.contains("`Plan::at`") && help.contains("no type parameter"),
-    "{help}"
-  );
-  let output = placed(&analysis);
+  let output = run(&conn);
   assert_eq!(compact(&item(&output, "C").generics), "<A>");
   assert!(silent(&output).contains("c:super::app::C<super::app::User>"));
+
+  // `Page`'s derives ask for `T::NonNull: Debug`, and no variant of `C` names the projection.
+  let page = format!(
+    "{TWO}type Page<T> {{ first: T!  maybe: T }}\nunion C<A> = Page<A>\ntype Q {{ c: C<User>! }}\n"
+  );
+  let analysis = one(&page);
+  for output in [generate(&analysis, &options()), placed(&analysis)] {
+    let (at, message, help, _) = refused(&output, DiagnosticKind::Unsupported);
+    assert_eq!(at, page.find("A> = Page"));
+    assert!(message.contains("generic union `C`"), "{message}");
+    assert!(help.contains("no type parameter"), "{help}");
+  }
 }
 
 #[test]

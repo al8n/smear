@@ -61,10 +61,10 @@
 //! is written, the alias of an import included, with the names of its type arguments after it:
 //! `PageUser` for `Page<User>`. A hook, [`Generator::union_member`], names it otherwise. Its limits:
 //!
-//! - a variant is never null, so `Either<A, B> = A | B` holds `A::NonNull`, and its parameter carries
-//!   the bound `vitrina::Nullness<Scope>`; in a tree that others name the parameter is the non-null type;
-//! - a union that passes on a parameter whose non-null form no variant holds, `C<A> = Conn<A>` where
-//!   `Conn` holds `[T!]`, is `smear::codegen::unsupported` but in a tree that others name;
+//! - a variant is never null, so `Either<A, B> = A | B` is `Either<A, B>` of the two non-null types;
+//! - a union that passes on a parameter to an item that reads it both ways, `C<A> = Page<A>` where
+//!   `Page` holds `T!` and `T`, and holds its non-null form in no variant, is
+//!   `smear::codegen::unsupported`;
 //! - so is a union that holds itself by value with no field of an object between, since no field can take
 //!   the box.
 //!
@@ -136,14 +136,21 @@
 //!
 //! # Generics and `Nullness`
 //!
-//! Generic schema items emit generic Rust items bounded by `vitrina::Nullness<Scope>` on every
-//! type parameter whose non-null form (`T::NonNull`) is read, with identity impls in the root
-//! module for every Rust type that reaches a bounded parameter.
+//! What a type parameter is in Rust follows from how the definition reads it, and from nothing else:
 //!
-//! An item that others name asks for less, since a crate cannot implement a trait of another for a
-//! type of a third: a parameter that the definition reads only as `T!` is the non-null type itself,
-//! `Equal<T> { eq: T }`, with no bound, and takes its argument so. That is every generic item of a
-//! stated package, and of a tree whose plan says where it is ([`Plan::at`]).
+//! | The definition | reads `T` | In Rust | `User` in the schema is |
+//! |---|---|---|---|
+//! | `Conn<T> { items: [T!]! }` | only as `T!` | `Conn<T> { items: Vec<T> }` | `User` |
+//! | `Slot<T> { value: T }` | only as it stands | `Slot<T> { value: T }` | `Option<User>` |
+//! | `Page<T> { first: T!  maybe: T }` | both ways | `Page<T: Nullness<Scope>> { first: T::NonNull, maybe: T }` | `Option<User>` |
+//!
+//! So `Conn<User>` and `Conn<User!>` are one Rust type. A parameter read both ways has the bound
+//! `vitrina::Nullness<Scope>`, and every Rust type that reaches one has an identity impl in the root
+//! module. A crate cannot implement a trait of another for a type of a third, so an item that is read
+//! both ways takes no argument from another crate.
+//!
+//! A new field that reads the parameter the other way changes the item's argument for everyone who
+//! names it, so it is a breaking change of the package.
 //!
 //! Three limits are recorded:
 //!
@@ -154,8 +161,8 @@
 //!   definition bounds its parameters (for example `SmallVec<A: Array>`), or one targeting a
 //!   `#[fundamental]` type (`Box`, `Pin`), cannot take an unconstrained generic impl in the tree's
 //!   scope; map such scalars per concrete instantiation as non-generic scalars instead.
-//! - **Types passed only from Rust:** a Rust type that caller code passes to a bounded generic
-//!   parameter and that the schema itself never passes takes a one-line impl in the crate that
+//! - **Types passed only from Rust:** a Rust type that caller code passes to a parameter read both
+//!   ways and that the schema itself never passes takes a one-line impl in the crate that
 //!   includes the tree (or in the crate that defines the type):
 //!   `impl vitrina::Nullness<schema::Scope> for MyType { type NonNull = Self; }`.
 //!
