@@ -11,7 +11,7 @@ use crate::{
   ArgumentOptions, Base, CodegenOptions, DiagnosticKind, GenCx, Generator, Output, Position,
   RustType, SerdeOptions, SpanKind,
   build::Schema,
-  test_support::{analyze, generate, generate_with},
+  test_support::{analyze, analyze_with_base, generate, generate_with},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -417,4 +417,62 @@ fn an_argument_has_a_hook_of_its_own() {
     marks_of(struct_named(&items, "UserOrdersArgs")),
     ["first tag(3)"]
   );
+}
+
+/// What the base writes for `text`, with its directive `@rust` in scope, under `options`.
+fn with_base(text: &str, options: &CodegenOptions) -> Output {
+  let text = format!("use ^::codegen::rust\n{text}");
+  generate(
+    &analyze_with_base(&[("schema.graphqlx", &text)], options),
+    options,
+  )
+}
+
+#[test]
+fn a_presence_among_the_arguments() {
+  let text = "type Q { f(a: Int @rust(presence: true)): Int }\n";
+  let items = app(silent(&with_base(text, &on())));
+  assert_eq!(
+    type_of(struct_named(&items, "QFArgs"), "a"),
+    "::vitrina::Presence<::core::primitive::i32>"
+  );
+  let new = new_of(&items, "QFArgs");
+  assert!(new.sig.inputs.is_empty());
+  let body = new.to_token_stream().to_string().replace(' ', "");
+  assert!(body.contains("::vitrina::Presence::Absent"), "{body}");
+  silent(&with_base(text, &waive_query_root()));
+}
+
+#[test]
+fn the_words_on_an_argument_are_those_of_an_input_field() {
+  let text = "type Q {\n\
+                f(a: Int @rust(name: \"kind\", default: \"Some(3)\"), b: [Int!]! @rust(item: \"one\")): Int\n\
+              }\n";
+  let items = app(silent(&with_base(text, &on())));
+  let item = struct_named(&items, "QFArgs");
+  let fields: Vec<String> = item
+    .fields
+    .iter()
+    .map(|field| field.ident.to_token_stream().to_string())
+    .collect();
+  assert_eq!(fields, ["kind", "b"]);
+  let new = new_of(&items, "QFArgs");
+  assert!(new.sig.constness.is_none());
+  assert_eq!(new.sig.inputs.len(), 1);
+  let methods = items.iter().filter_map(|item| match item {
+    Item::Impl(item) if item.self_ty.to_token_stream().to_string() == "QFArgs" => {
+      Some(item.to_token_stream().to_string())
+    }
+    _ => None,
+  });
+  let methods: String = methods.collect();
+  assert!(methods.contains("fn push_one"), "{methods}");
+}
+
+#[test]
+fn a_default_that_names_a_type_parameter_is_refused() {
+  let text = "type Page<T> { v: T  n(a: Int! @rust(default: \"size_of::<T>() as i32\")): Int }\n";
+  let at = text.find("a: Int!").expect("the argument") + "use ^::codegen::rust\n".len();
+  refused(&with_base(text, &on()), DiagnosticKind::Unsupported, &[at]);
+  silent(&with_base(text, &waive_query_root()));
 }

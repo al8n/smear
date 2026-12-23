@@ -521,12 +521,13 @@ fn default_is_unsupported_where_the_analysis_reads_none() {
 
 #[test]
 fn rust_is_judged_wherever_an_application_stands() {
-  // smear's own rule reports each of these too, as `unsupported-directive-location`, but it says
-  // nothing within a contribution a phase refused something in, so stage 1 judges each itself: one
-  // report at each application's path, and nothing kept.
+  // smear's own rule reports the schema's and the directive's too, as `unsupported-directive-location`,
+  // but it says nothing within a contribution a phase refused something in, so stage 1 judges each itself:
+  // one report at each application's path, and nothing kept. The rule passes over a directive's argument,
+  // which stands at the location that a field's does.
   let run = Run::any(
     "schema @rust(name: \"S\") { query: Query }\n\
-     type Query { f(a: Int @rust(name: \"A\")): Int }\n\
+     type Query { f(a: Int @rust(name: \"a_b\")): Int }\n\
      directive @tag(x: Int @rust(item: \"x\")) @rust(name: \"T\") on OBJECT\n",
   );
   // The path follows the `@`.
@@ -535,19 +536,17 @@ fn rust_is_judged_wherever_an_application_stands() {
     run.spots(DiagnosticKind::RustMisuse),
     [
       path("@rust(name: \"S\")"),
-      path("@rust(name: \"A\")"),
       path("@rust(item: \"x\")"),
       path("@rust(name: \"T\")"),
     ]
   );
-  assert_eq!(run.reported.len(), 4, "{:#?}", run.reported);
+  assert_eq!(run.reported.len(), 3, "{:#?}", run.reported);
   let messages: Vec<String> = run.reported.iter().map(ToString::to_string).collect();
-  for (message, what) in messages.iter().zip([
-    "the schema",
-    "an argument",
-    "an argument",
-    "a directive definition",
-  ]) {
+  for (message, what) in
+    messages
+      .iter()
+      .zip(["the schema", "an argument", "a directive definition"])
+  {
     assert!(message.contains(what), "{message}");
   }
 }
@@ -754,4 +753,45 @@ fn presence_stands_where_absent_and_null_differ() {
     );
     assert_eq!(run.reported.len(), 1, "{schema}: {:#?}", run.reported);
   }
+}
+
+#[test]
+fn each_word_on_an_argument() {
+  let run = Run::new(
+    "type Query {\n\
+       f(\n\
+         a: Int @rust(name: \"kind\")\n\
+         b: [Int!]! @rust(item: \"one\")\n\
+         c: Int @rust(default: \"None\")\n\
+         d: Int @rust(presence: true)\n\
+         e: Int! @rust(presence: true)\n\
+         g: Int @rust(view: \"&str\")\n\
+       ): Int\n\
+     }\n",
+  );
+  assert_eq!(
+    run.spots(DiagnosticKind::RustMisuse),
+    [run.arg("e: Int!", "presence"), run.arg("g: Int", "view")]
+  );
+  assert_eq!(run.reported.len(), 2, "{:#?}", run.reported);
+  let model = run.model();
+  let field = model.member(run.member("Query", "f"));
+  let argument = |name: &str| {
+    let mut arguments = field.arguments().into_iter();
+    let found = arguments.find(|&id| model.member(id).name() == name);
+    found.unwrap_or_else(|| panic!("no argument `{name}`"))
+  };
+  let attrs = run.tables.rust_attrs();
+  let name = attrs.name(Place::Member(argument("a")));
+  assert_eq!(name.map(ToString::to_string).as_deref(), Some("kind"));
+  let item = attrs.item(argument("b"));
+  assert_eq!(item.map(ToString::to_string).as_deref(), Some("one"));
+  assert!(attrs.default(argument("c")).is_some());
+  let told: Vec<&str> = field
+    .arguments()
+    .into_iter()
+    .filter(|&id| attrs.presence(id))
+    .map(|id| model.member(id).name())
+    .collect();
+  assert_eq!(told, ["d"]);
 }

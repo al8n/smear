@@ -1,3 +1,5 @@
+use ^::codegen::rust
+
 enum Order {
   NEWEST
   OLDEST
@@ -23,9 +25,10 @@ type User implements Node {
     first: Int! = 10
     after: Cursor
     by: Order! = NEWEST
-    tags: [String!]!
+    tags: [String!]! @rust(item: "tag")
     within: Range! = { from: 1 }
     near: Range @heap
+    note: String @rust(presence: true)
     old: Boolean @deprecated(reason: "use `within`")
   ): Int!
   friends: Int!

@@ -732,7 +732,8 @@ const HELP_CONSTANT: &str = "rename one of them in the schema: a constant takes 
 /// apart from types and modules, so each module has a scope of its own for them.
 ///
 /// A constant's item is a pattern wherever its name stands bare, and `new` has a parameter for a
-/// field: a field of `fields` with an item's name in its struct's module is reported.
+/// field: a field of `fields`, an argument that a struct holds among them, with an item's name in its
+/// struct's module is reported.
 fn name_constants(
   cx: &mut Cx<'_>,
   outline: &Outline,
@@ -772,20 +773,19 @@ fn name_constants(
   if items.is_empty() {
     return out;
   }
-  for id in model.defs() {
-    let Disposition::Emit(Kind::Object | Kind::InputObject { one_of: false }) =
-      outline.disposition(id)
-    else {
-      continue;
+  for (whose, members) in outline.structs() {
+    let part = match whose {
+      Whose::Def(_) => "field",
+      Whose::Arguments(_) => "argument",
     };
-    let def = model.def(id);
-    for &field in outline.members(id) {
+    for &field in members {
       #[cfg(test)]
       crate::steps::tick();
       let Some(name) = fields.get(&field) else {
         continue;
       };
-      let key = (def.module(), name.ident().unraw().to_string());
+      let module = model.def(model.member(field).owner()).module();
+      let key = (module, name.ident().unraw().to_string());
       let Some(&constant) = items.get(&key) else {
         continue;
       };
@@ -795,15 +795,15 @@ fn name_constants(
         Diagnostic::builder(kind.code(), member.location())
           .severity(kind.severity())
           .message(format!(
-            "the field `{}` of `{}` is `{}` in Rust, and as a parameter of `new` that name would be \
+            "the {part} `{}` of `{}` is `{}` in Rust, and as a parameter of `new` that name would be \
              the constant `{}`",
             member.name(),
-            def.name(),
+            whose.shown(model),
             name.ident(),
             constant.name()
           ))
           .label(constant.location(), "the constant")
-          .help("give the field another Rust name")
+          .help(format!("give the {part} another Rust name"))
           .build(),
       );
     }

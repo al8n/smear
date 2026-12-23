@@ -3,12 +3,14 @@
 use std::collections::BTreeSet;
 
 use proc_macro2::TokenStream;
+use quote::ToTokens;
 use smear_compiler::graphqlx::{Def, Member, MemberId, Model, TyId, TyKind};
 use syn::ext::IdentExt;
 use vitrina_codegen::ItemModel;
 
 use crate::{
   GenCx, Generator, Item, Items,
+  base::RustAttrs,
   docs::of_arguments,
   fragment::LIMIT,
   kinds::{
@@ -49,7 +51,7 @@ pub(crate) fn refused(
   owner: Def<'_>,
   field: Member<'_>,
 ) -> BTreeSet<MemberId> {
-  let model = cx.model();
+  let (model, rust_attrs) = (cx.model(), cx.tables().rust_attrs());
   if serde::switched(cx.options()).is_some() {
     cx.unsupported(
       field.location(),
@@ -58,7 +60,7 @@ pub(crate) fn refused(
   }
   let mut refused = BTreeSet::new();
   for &argument in cx.tables().outline().arguments_of(field.id()) {
-    if !params_named(model, owner, &[argument]).is_empty() {
+    if !params_named(model, rust_attrs, owner, &[argument]).is_empty() {
       cx.unsupported(
         model.member(argument).location(),
         "this argument names a type parameter, which the struct of a field's arguments does not take \
@@ -71,8 +73,14 @@ pub(crate) fn refused(
 }
 
 /// The type parameters of `owner`, by index, that `arguments`, each of one of its fields, name: in the
-/// type, at any depth, or in the Rust type that `@repr(lang: "rust")` gives in its place.
-pub(crate) fn params_named(model: &Model, owner: Def<'_>, arguments: &[MemberId]) -> BTreeSet<u32> {
+/// type, at any depth, or in the Rust type that `@repr(lang: "rust")` gives in its place, and in the
+/// expression of `@rust(default:)`.
+pub(crate) fn params_named(
+  model: &Model,
+  rust_attrs: &RustAttrs,
+  owner: Def<'_>,
+  arguments: &[MemberId],
+) -> BTreeSet<u32> {
   let mut named = BTreeSet::new();
   if owner.type_params().next().is_none() {
     return named;
@@ -81,6 +89,9 @@ pub(crate) fn params_named(model: &Model, owner: Def<'_>, arguments: &[MemberId]
   let mut read: BTreeSet<TyId> = BTreeSet::new();
   let mut stack: Vec<TyId> = Vec::new();
   for &argument in arguments {
+    if let Some(default) = rust_attrs.default(argument) {
+      named.extend(named_params(owner, default.to_token_stream()));
+    }
     let argument = model.member(argument);
     if let Some((text, _)) = position_repr(model, argument) {
       // A string past the limit is no type, and one that does not parse names nothing.
