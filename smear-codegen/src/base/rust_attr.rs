@@ -616,12 +616,12 @@ fn written_non_null(model: &Model, member: MemberId) -> Option<bool> {
 const fn settled(non_null: bool, has_default: bool) -> Option<&'static str> {
   if non_null {
     return Some(
-      "a non-null field is always written, so it has no absent and no null to tell apart",
+      "a non-null value is always written, so it has no absent and no null to tell apart",
     );
   }
   if has_default {
     return Some(
-      "an absent field takes its default and a written null is `None`, so `Option` tells the two \
+      "an absent value takes its default and a written null is `None`, so `Option` tells the two \
        apart already",
     );
   }

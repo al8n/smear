@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use smear_compiler::graphqlx::{Cx, Def, DefId, Diagnostic, MemberId, TypeExprId};
+use smear_compiler::graphqlx::{Cx, Def, DefId, Diagnostic, Member, MemberId, TypeExprId};
 use syn::{Ident, ext::IdentExt};
 use tokora::diagnostic::Location;
 use vitrina_codegen::{Family, MapRow, SetRow, VariantFamily, VecKey};
@@ -407,7 +407,7 @@ impl Claims {
       for (member_id, stem, ..) in &planned {
         let member = model.member(*member_id);
         if member.default().is_some() || cx.tables().rust_attrs().default(*member_id).is_some() {
-          let claim = format!("serde's default of field `{}`", member.name());
+          let claim = format!("serde's default of {} `{}`", noun(member), member.name());
           claimed.insert(
             format!("__default_{stem}"),
             (Some(member.location()), claim),
@@ -430,7 +430,7 @@ impl Claims {
         field_plan.drop_family(Family::Get);
         report_method_dropped(cx, member.location(), &name, winner);
       } else {
-        let claim = format!("the getter of field `{}`", member.name());
+        let claim = format!("the getter of {} `{}`", noun(member), member.name());
         claimed.insert(name, (Some(member.location()), claim));
       }
     }
@@ -452,7 +452,7 @@ impl Claims {
           field_plan.drop_family(family);
           report_method_dropped(cx, member.location(), &name, winner);
         } else {
-          let claim = format!("`{name}` of field `{}`", member.name());
+          let claim = format!("`{name}` of {} `{}`", noun(member), member.name());
           claimed.insert(name, (Some(member.location()), claim));
         }
       }
@@ -661,13 +661,22 @@ fn claim_default(
       report_method_dropped(cx, member.location(), &name, winner);
       return false;
     }
-    let claim = format!("the default {what} of field `{}`", member.name());
+    let claim = format!("the default {what} of {} `{}`", noun(member), member.name());
     claimed.insert(name, (Some(member.location()), claim));
     true
   };
   plan.default_fn = claim(methods::default_fn_name(stem), "function");
   if schema {
     plan.default_const = claim(methods::default_const_name(stem), "constant");
+  }
+}
+
+/// What a message calls `member`, a field, an input field or a field's argument.
+fn noun(member: Member<'_>) -> &'static str {
+  if member.parent().is_some() {
+    "argument"
+  } else {
+    "field"
   }
 }
 
@@ -697,8 +706,10 @@ fn report_item_misuse(cx: &mut GenCx<'_, '_>, at: Location) {
   cx.report(
     Diagnostic::builder(kind.code(), at)
       .severity(kind.severity())
-      .message("`@rust(item:)` applies only to a non-null list, map or set field (design §9)")
-      .help("remove `item`, or make the field a non-null list, map or set")
+      .message(
+        "`@rust(item:)` applies only where the type is a non-null list, map or set (design §9)",
+      )
+      .help("remove `item`, or make the type a non-null list, map or set")
       .build(),
   );
 }
