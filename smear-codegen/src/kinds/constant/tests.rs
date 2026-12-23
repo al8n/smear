@@ -189,6 +189,19 @@ fn a_constant_is_a_function_and_an_item_where_it_can() {
 }
 
 #[test]
+fn a_constant_of_a_map_with_packvec_keys_answers_clippy() {
+  for (constant, allowed) in [
+    ("X: HashMap<string, Int> = map!{ \"a\" => 1 }", true),
+    ("X: HashMap<string, Int> = map!{}", true),
+    ("X: HashMap<Int, Int> = map!{ 1 => 1 }", false),
+  ] {
+    let file = silent(&run(&format!("const {constant}\n")));
+    let allow = "#[allow(clippy::mutable_key_type)]pubfnx()";
+    assert_eq!(file.contains(allow), allowed, "{constant}: {file}");
+  }
+}
+
+#[test]
 fn a_constants_names_are_values() {
   // A type has the other namespace of Rust's: here the enum and the constant's item share a name.
   silent(&run("const color: Int = 1\nenum COLOR { RED }\n"));
