@@ -187,9 +187,15 @@ impl fmt::Debug for InitPayload {
 
 /// Transport-specific authentication inputs carried by [`Action::Authenticate`].
 ///
+/// Another way to authenticate may come, so a `match` on this has a last arm, for an input that the
+/// application does not know. **That arm refuses**, with the [`Denial`](crate::Denial) of a missing
+/// credential. An application that admits anonymous clients refuses it too: this client did show
+/// something, and nobody has looked at it.
+///
 /// `Debug` never prints raw `credential` bytes or `InitPayload` contents.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum AuthInput {
   /// Authentication input for an HTTP exchange.
   Http {

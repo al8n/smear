@@ -451,6 +451,8 @@ impl AsyncHandler<Audit> for Application {
         };
         credential.as_deref() == deny || in_payload
       }
+      // This client shows something that the server cannot read, so it is not let in.
+      _ => true,
     };
     let principal = Visitor { class: self.class };
     Box::pin(async move {

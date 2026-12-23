@@ -420,7 +420,9 @@ impl AsyncHandler<TestApp> for Office {
       input,
       ..
     } = request;
-    let (AuthInput::Http { credential, .. } | AuthInput::WsInit { credential, .. }) = input;
+    let (AuthInput::Http { credential, .. } | AuthInput::WsInit { credential, .. }) = input else {
+      return Box::pin(ready(Err(Denial::Forbidden)));
+    };
     let credential = credential.map_or_else(String::new, |octets| {
       String::from_utf8(octets.into_vec()).unwrap()
     });

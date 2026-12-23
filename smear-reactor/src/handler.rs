@@ -101,7 +101,7 @@ pub trait AsyncHandler<A: App<Peer = SocketAddr>>: Send + Sync + 'static {
     field: &SourceField<'_, 'static, Bytes, A::Value, Owned<Bytes>>,
   ) -> SourceAnswer<A::Value>;
 
-  /// Who is asking.
+  /// Who is asking. An input that the application does not know is refused, as [`AuthInput`] says.
   ///
   /// Nothing bounds the answer: a client that has closed its side still waits for it, and holds its
   /// place under the limits. Put a time of your own around what this awaits. A panic is no answer,

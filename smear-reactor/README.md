@@ -62,6 +62,8 @@ impl AsyncHandler<Shop> for Handler {
     request: AuthRequest,
   ) -> BoxFuture<'static, Result<Authorized<User>, Denial>> {
     Box::pin(async move {
+      // `User::of` matches on the input, and its last arm is `None`. So a way to sign in that it
+      // does not know is refused, and nobody comes in by it as anonymous.
       let principal = User::of(request.input).await.ok_or(Denial::Forbidden)?;
       Ok(Authorized::new(principal))
     })
