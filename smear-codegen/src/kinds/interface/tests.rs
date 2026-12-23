@@ -191,10 +191,10 @@ fn an_interface_is_a_trait_an_extension_and_a_value_enum() {
     ),
     "super::app::NodeValue::User(self)"
   );
+  let file = output.file().expect("a file").replace(' ', "");
   assert!(
-    output
-      .file()
-      .is_some_and(|file| file.contains("Option<::std::boxed::Box<super::app::NodeValue>>"))
+    file.contains("owner:::core::option::Option<::std::boxed::Box<super::app::NodeValue>>"),
+    "{file}"
   );
 }
 
@@ -733,7 +733,9 @@ fn a_marker_is_for_the_type_the_schema_names() {
     ]
   );
 
-  let text = "interface Mark @marker\nextend scalar String implements Mark\n";
+  // The package's own `String` stands in the built-in's place, and is the built-in still. An extension
+  // of the built-in that lists a marker is the analysis's to refuse.
+  let text = "interface Mark @marker\nscalar String implements Mark\n";
   let output = run(text);
   assert_eq!(codes(&output), ["smear::codegen::unsupported"]);
   let (at, ..) = report(&output, DiagnosticKind::Unsupported);
