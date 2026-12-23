@@ -1,7 +1,7 @@
 //! The `generic_interfaces` tree: traits with type parameters, bounds, and what implements them.
 
 use packvec::Utf8Bytes;
-use smear_codegen_fixture::generic_interfaces::generic_interfaces::{
+use smear_codegen_fixture::generic_interfaces::app::{
   Count, Edge, Holder, NamedValue, Node, Rack, Row, Shelf, Stand, Twice, User, UserEdge, Users,
 };
 
