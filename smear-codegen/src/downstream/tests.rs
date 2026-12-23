@@ -158,13 +158,13 @@ fn a_bad_name_panics_at_its_setter() {
   };
   panics(
     &|| {
-      Downstream::new("a b", &options);
+      let _ = Downstream::new("a b", &options);
     },
     "Downstream::new",
   );
   panics(
     &|| {
-      Scalar::new("a-b", "u8", Tier::Core);
+      let _ = Scalar::new("a-b", "u8", Tier::Core);
     },
     "Scalar::new",
   );
