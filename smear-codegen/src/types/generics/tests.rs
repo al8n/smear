@@ -1445,7 +1445,7 @@ fn a_bound_and_an_entry_read_their_parameters() {
   // A scalar has no item, so its parameters stand as they are written.
   let file = generate_parsed(
     "interface I { a: Int }\ntype User implements I { a: Int }\n\
-     scalar X<T> where T: I @extern(lang: \"rust\", type: \"crate::X\")\ntype Q { x: X<User> }\n",
+     scalar X<T> @extern(lang: \"rust\", type: \"crate::X\") where T: I\ntype Q { x: X<User> }\n",
   );
   assert_eq!(
     struct_fields(find_struct(app_items(&file), "Q"))[0].1,
