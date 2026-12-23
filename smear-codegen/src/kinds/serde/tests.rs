@@ -359,11 +359,7 @@ fn a_member_with_no_map_is_refused() {
     "interface N { a: Int }\ntype T implements N { a: Int }\nunion U = N | T\n",
   ] {
     let source = format!("use ^::codegen::rust\n{text}");
-    let waived = [
-      schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
-      schema::UNION_MEMBER_NOT_OBJECT,
-    ];
-    let options = plain().with_waived(waived);
+    let options = plain();
     let analysis = analyze_with_base(&[("schema.graphqlx", &source)], &options);
     let output = generate(&analysis, &options);
     assert!(output.file().is_none(), "{text}");
