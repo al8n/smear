@@ -2,12 +2,12 @@
 
 use graphql_http_proto::{
   AllowedOrigins, Body, Challenge, CorsPolicy, Denial, DownloadError, DownloadMethod, EndReason,
-  Event, Options, Origin, Representation, RoutePath, StaleKind, TransportState,
+  Options, Origin, Representation, RoutePath, StaleKind, TransportState,
 };
 
 use crate::{
   app::Class,
-  harness::{Ack, DownloadScript, Harness, Reads, Seen, every_split, who},
+  harness::{Ack, DownloadScript, Event, Harness, Reads, Seen, every_split, who},
   reply::{
     CLOSE, G, NO_BODY, VARY_DOWNLOAD, hello, not_found, post_hello, reply, request, statuses,
   },

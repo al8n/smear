@@ -3,12 +3,14 @@
 use core::{num::NonZeroU32, time::Duration};
 
 use graphql_http_proto::{
-  Challenge, DropReason, EndReason, Event, Expiry, Options, StaleKind, TransportState,
+  Challenge, DropReason, EndReason, Expiry, Options, StaleKind, TransportState,
 };
 
 use crate::{
   app::{Class, TestValue},
-  harness::{Ack, Frame, Harness, closes, subscribe, tick, who, who_until, ws_frame, ws_text},
+  harness::{
+    Ack, Event, Frame, Harness, closes, subscribe, tick, who, who_until, ws_frame, ws_text,
+  },
   reply::{post_hello, upgrade},
 };
 

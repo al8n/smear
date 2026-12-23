@@ -1,10 +1,10 @@
 //! What one request and one result may cost.
 
-use graphql_http_proto::{EndReason, Event, LimitKind, Options, TransportState};
+use graphql_http_proto::{EndReason, LimitKind, Options, TransportState};
 
 use crate::{
   app::Class,
-  harness::{Harness, assert_output, check, who},
+  harness::{Event, Harness, assert_output, check, who},
   reply::{
     ACCEPT_G, CLOSE, G, JSON, NO_BODY, VARY, asks_for, hello, one_error, post, reply, request,
     statuses,

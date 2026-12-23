@@ -3,7 +3,7 @@
 use core::{num::NonZeroU32, time::Duration};
 
 use graphql_http_proto::{
-  Action, Challenge, EndReason, Event, Expiry, LimitKind, Options, PartId, SpoolError, StaleKind,
+  Action, Challenge, EndReason, Expiry, LimitKind, Options, PartId, SpoolError, StaleKind,
   TransportState, UploadError, UploadId,
 };
 
@@ -13,7 +13,7 @@ use crate::{
     END, MAP, QUERY, TWO, answer_all, body, chunked, ends, failed, operations, part, post, reasons,
     sent, starts, uploaded,
   },
-  harness::{Harness, Reader, Rng, Seen, SpoolMode, who_until},
+  harness::{Event, Harness, Reader, Rng, Seen, SpoolMode, who_until},
   reply::{CLOSE, G, J, NO_BODY, VARY, hello, json, post_hello, reply, statuses},
 };
 

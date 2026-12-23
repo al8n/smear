@@ -2,9 +2,9 @@
 
 use core::time::Duration;
 
-use graphql_http_proto::{Event, Ticket};
+use graphql_http_proto::Ticket;
 
-use super::Harness;
+use super::{Event, Harness};
 
 impl Harness {
   /// The application withdraws the principal that `ticket` was answered with.

@@ -1,14 +1,14 @@
 //! graphql-transport-ws: what each message does, and what the server says.
 
 use graphql_http_proto::{
-  AuthInput, Denial, DropReason, EndReason, Event, LimitKind, Options, StaleKind, TransportState,
+  AuthInput, Denial, DropReason, EndReason, LimitKind, Options, StaleKind, TransportState,
 };
 use graphql_proto::json::Value;
 
 use crate::{
   app::{Class, SourceStep, TestValue},
   harness::{
-    Frame, Harness, Seen, closes, done, failed, next, subscribe, tick, ticks, who, ws_frame,
+    Event, Frame, Harness, Seen, closes, done, failed, next, subscribe, tick, ticks, who, ws_frame,
   },
   reply::{G, SWITCHED, asks_for, hello, post, post_hello, upgrade, upgrade_with},
 };

@@ -377,7 +377,7 @@ impl AsyncHandler<Soak> for Application {
   fn event(&self, event: ServerEvent<'_>) {
     // A server that accepts nothing has run out of something. The run shows it as clients that
     // were not served, and this says why.
-    if let ServerEvent::AcceptFailed { error } = event
+    if let ServerEvent::AcceptFailed { error, .. } = event
       && self.refused.fetch_add(1, Ordering::Relaxed) == 0
     {
       eprintln!("accept failed: {error}");

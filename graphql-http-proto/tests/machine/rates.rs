@@ -2,11 +2,11 @@
 
 use core::time::Duration;
 
-use graphql_http_proto::{Event, LimitKind, Options, TransportState};
+use graphql_http_proto::{LimitKind, Options, TransportState};
 
 use crate::{
   app::Class,
-  harness::{Ack, Harness, assert_output, check, who},
+  harness::{Ack, Event, Harness, assert_output, check, who},
   reply::{
     CLOSE, G, NO_BODY, VARY, asks_for, hello, json, post, post_head, reply, request, statuses,
     unsupported,

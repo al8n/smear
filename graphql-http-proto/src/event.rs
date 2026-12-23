@@ -73,6 +73,9 @@ pub enum DropReason {
 /// One observability notice emitted by the machine and drained through `Connection::poll_event`.
 ///
 /// Events are notices only; required driver side effects are emitted through `Action`.
+///
+/// Another may come, and each may come to say more. So a `match` on one has a last arm, and a
+/// pattern of one ends in `..`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Event {
@@ -81,6 +84,7 @@ pub enum Event {
   /// For an event stream that is when it ends, by its last event or early. An exchange that is cut
   /// after its response has begun has none: a timer ran out, or the client broke the protocol in
   /// the content of its request.
+  #[non_exhaustive]
   ExchangeDone {
     /// The completed HTTP exchange.
     exchange: ExchangeId,
@@ -89,6 +93,7 @@ pub enum Event {
   },
   /// What the application opened for a download cannot be sent, and the client got a `500 Internal
   /// Server Error`.
+  #[non_exhaustive]
   DownloadRefused {
     /// The exchange that asked for it.
     exchange: ExchangeId,
@@ -96,16 +101,19 @@ pub enum Event {
     why: &'static str,
   },
   /// A WebSocket phase closed with close code `code`.
+  #[non_exhaustive]
   WsClosed {
     /// The WebSocket close code.
     code: u16,
   },
   /// A configured resource or protocol limit was hit.
+  #[non_exhaustive]
   LimitHit {
     /// Which limit tripped.
     limit: LimitKind,
   },
   /// A stale identifier or driver-contract violation was observed and ignored.
+  #[non_exhaustive]
   Stale {
     /// Which kind of stale identifier or contract violation occurred.
     what: StaleKind,
@@ -115,6 +123,7 @@ pub enum Event {
   /// The wall clock `Now::unix` fell outside the representable range for HTTP dates.
   ClockUnreasonable,
   /// A reserved or prepared operation was dropped before reaching `Handler::begin`.
+  #[non_exhaustive]
   OpDropped {
     /// Why the unopened operation was dropped.
     reason: DropReason,
@@ -122,6 +131,7 @@ pub enum Event {
   /// A principal was revoked through `handle_revoke`.
   ///
   /// The `reason` is for local observability only and is never written on the wire.
+  #[non_exhaustive]
   Revoked {
     /// The static reason string passed to `handle_revoke`.
     reason: &'static str,

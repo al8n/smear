@@ -3,13 +3,13 @@
 use core::{num::NonZeroU32, time::Duration};
 
 use graphql_http_proto::{
-  Action, Challenge, EndReason, Event, Expiry, LimitKind, Options, TransportState, UploadError,
+  Action, Challenge, EndReason, Expiry, LimitKind, Options, TransportState, UploadError,
 };
 
 use crate::{
   app::{Class, SourceStep, TestValue},
   forms,
-  harness::{Ack, Harness, Seen, assert_output, check, every_split, ticks, who, who_until},
+  harness::{Ack, Event, Harness, Seen, assert_output, check, every_split, ticks, who, who_until},
   reply::{
     CLOSE, G, GET_J, J, JSON, VARY, asks_for, hello, one_error, post_hello, reply, request,
     statuses,

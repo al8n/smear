@@ -1,10 +1,10 @@
 //! Who sent a request.
 
-use graphql_http_proto::{Challenge, Denial, Event, Expiry, Options, StaleKind, TransportState};
+use graphql_http_proto::{Challenge, Denial, Expiry, Options, StaleKind, TransportState};
 
 use crate::{
   app::{Class, TestValue},
-  harness::{Ack, Harness, assert_output, check, who, who_until},
+  harness::{Ack, Event, Harness, assert_output, check, who, who_until},
   reply::{
     CLOSE, G, NO_BODY, VARY, asks_for, hello, json, one_error, post, post_head, post_hello, reply,
     request, statuses,

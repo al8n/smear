@@ -1,9 +1,9 @@
 //! What a request's head decides.
 
-use graphql_http_proto::{Event, LimitKind, Options, RoutePath, TransportState};
+use graphql_http_proto::{LimitKind, Options, RoutePath, TransportState};
 
 use crate::{
-  harness::{Harness, assert_output, check, every_split},
+  harness::{Event, Harness, assert_output, check, every_split},
   reply::{
     ACCEPT, CLOSE, JSON, NO_BODY, VARY, VARY_DOWNLOAD, answers, is_admitted, not_found, reply,
     request, statuses, unsupported,

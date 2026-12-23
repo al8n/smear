@@ -17,7 +17,7 @@ fn done() -> TestValue {
 }
 
 fn is_stale(what: StaleKind) -> impl Fn(&Told) -> bool {
-  move |told| matches!(told, Told::Notice(_, Event::Stale { what: told }) if *told == what)
+  move |told| matches!(told, Told::Notice(_, Event::Stale { what: told, .. }) if *told == what)
 }
 
 /// A POST for an event stream of `query`.

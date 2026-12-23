@@ -1,8 +1,8 @@
 //! The requests and the replies the rows are written in.
 
-use graphql_http_proto::{Event, Options, TransportState};
+use graphql_http_proto::{Options, TransportState};
 
-use crate::harness::{Harness, Seen, check};
+use crate::harness::{Event, Harness, Seen, check};
 
 /// The `Date` the harness's clock starts at.
 const DATE: &str = "Date: Tue, 14 Nov 2023 22:13:20 GMT";

@@ -2,10 +2,10 @@
 
 use core::time::Duration;
 
-use graphql_http_proto::{Event, Options, TransportState};
+use graphql_http_proto::{Options, TransportState};
 
 use crate::{
-  harness::{Ack, Harness, assert_output, check},
+  harness::{Ack, Event, Harness, assert_output, check},
   reply::{not_found, request, unsupported, unsupported_and_closed},
 };
 

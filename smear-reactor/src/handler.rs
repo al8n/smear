@@ -133,10 +133,13 @@ pub trait AsyncHandler<A: App<Peer = SocketAddr>>: Send + Sync + 'static {
 }
 
 /// What the server tells the application beside its questions.
+///
+/// As with an [`Event`], another may come, and each may come to say more.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum ServerEvent<'a> {
   /// A notice of one connection.
+  #[non_exhaustive]
   Connection {
     /// The connection.
     connection: ConnectionId,
@@ -152,11 +155,13 @@ pub enum ServerEvent<'a> {
   ///
   /// It can be told from a drop: while a panic unwinds the connection's task, or while the runtime
   /// stops. So wait for no lock here that the code which panicked may hold.
+  #[non_exhaustive]
   Closed {
     /// The connection.
     connection: ConnectionId,
   },
   /// A socket over one of the limits. It has no id, and nothing else is said about it.
+  #[non_exhaustive]
   Refused {
     /// Its client.
     peer: SocketAddr,
@@ -164,6 +169,7 @@ pub enum ServerEvent<'a> {
     answered: bool,
   },
   /// Accepting a socket failed, or making an accepted one ready. The server goes on.
+  #[non_exhaustive]
   AcceptFailed {
     /// Why.
     error: &'a io::Error,

@@ -2,12 +2,12 @@
 
 use core::num::NonZeroU32;
 
-use graphql_http_proto::{EndReason, Event, Options, StaleKind, TransportState};
+use graphql_http_proto::{EndReason, Options, StaleKind, TransportState};
 use graphql_proto::session::{FieldError, SourceEnd};
 
 use crate::{
   app::{Class, TestValue},
-  harness::{Ack, Harness, Seen, assert_output, check, every_split, who},
+  harness::{Ack, Event, Harness, Seen, assert_output, check, every_split, who},
   reply::{
     CLOSE, G, GET_J, NO_BODY, SLOW, VARY, asks_for, hello, json, not_found, post, post_head,
     post_hello, reply, request, statuses,

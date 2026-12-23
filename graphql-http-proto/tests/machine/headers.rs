@@ -5,13 +5,12 @@ use std::thread;
 
 use fulmar::proto::h1;
 use graphql_http_proto::{
-  Challenge, Event, Expiry, Options, ResponseHeaderError, ResponseHeaders, StaleKind,
-  TransportState,
+  Challenge, Expiry, Options, ResponseHeaderError, ResponseHeaders, StaleKind, TransportState,
 };
 
 use crate::{
   app::{Class, TestValue},
-  harness::{Ack, Harness, Rng, who, who_until},
+  harness::{Ack, Event, Harness, Rng, who, who_until},
   reply::{
     CLOSE, G, J, JSON, NO_BODY, SLOW, VARY, asks_for, json, post, post_hello, reply, request,
   },

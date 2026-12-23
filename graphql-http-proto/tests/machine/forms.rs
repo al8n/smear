@@ -3,13 +3,13 @@
 use core::num::NonZeroU32;
 
 use graphql_http_proto::{
-  Challenge, EndReason, Event, Expiry, LimitKind, Options, StaleKind, TransportState,
-  UploadContentType, UploadError, UploadId,
+  Challenge, EndReason, Expiry, LimitKind, Options, StaleKind, TransportState, UploadContentType,
+  UploadError, UploadId,
 };
 
 use crate::{
   app::{Class, TestValue},
-  harness::{Harness, Reader, Seen, every_split, who, who_until},
+  harness::{Event, Harness, Reader, Seen, every_split, who, who_until},
   reply::{
     ACCEPT_G, CLOSE, G, J, NO_BODY, VARY, hello, json, one_error, post_hello, reply, request,
     statuses, undated,

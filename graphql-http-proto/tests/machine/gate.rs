@@ -2,12 +2,13 @@
 
 use core::num::NonZeroU32;
 
-use graphql_http_proto::{Action, DropReason, EndReason, Event, Options};
+use graphql_http_proto::{Action, DropReason, EndReason, Options};
 
 use crate::{
   app::{SourceStep, TestValue},
   harness::{
-    Ack, Frame, Harness, Seen, done, every_split, next, subscribe, tick, ticks, ws_frame, ws_text,
+    Ack, Event, Frame, Harness, Seen, done, every_split, next, subscribe, tick, ticks, ws_frame,
+    ws_text,
   },
 };
 

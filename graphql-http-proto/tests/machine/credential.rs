@@ -3,13 +3,13 @@
 use core::time::Duration;
 
 use graphql_http_proto::{
-  Challenge, DropReason, EndReason, Event, Expiry, Options, StaleKind, TransportState, UploadError,
+  Challenge, DropReason, EndReason, Expiry, Options, StaleKind, TransportState, UploadError,
 };
 
 use crate::{
   app::{Class, TestValue},
   downloads, forms,
-  harness::{Ack, DownloadScript, Harness, Reads, Who, check, who, who_until},
+  harness::{Ack, DownloadScript, Event, Harness, Reads, Who, check, who, who_until},
   reply::{
     CLOSE, G, NO_BODY, SLOW, VARY, VARY_DOWNLOAD, asks_for, hello, json, post, post_head,
     post_hello, reply, request, statuses,

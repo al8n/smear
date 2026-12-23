@@ -1,10 +1,10 @@
 //! What a refused or broken request leaves behind.
 
-use graphql_http_proto::{DropReason, EndReason, Event, LimitKind, Options, TransportState};
+use graphql_http_proto::{DropReason, EndReason, LimitKind, Options, TransportState};
 
 use crate::{
   app::Class,
-  harness::{Harness, assert_output, who},
+  harness::{Event, Harness, assert_output, who},
   reply::{
     CLOSE, G, GET_J, NO_BODY, SLOW, VARY, asks_for, hello, post, post_head, post_hello, reply,
     request, statuses,

@@ -2,11 +2,11 @@
 
 use core::num::NonZeroU32;
 
-use graphql_http_proto::{AllowedOrigins, CorsPolicy, Event, Options, Origin, TransportState};
+use graphql_http_proto::{AllowedOrigins, CorsPolicy, Options, Origin, TransportState};
 
 use crate::{
   app::{Class, TestValue},
-  harness::{Ack, Harness, Seen, assert_output, every_split, who, ws_text},
+  harness::{Ack, Event, Harness, Seen, assert_output, every_split, who, ws_text},
   reply::{
     CLOSE, GET_J, NO_BODY, OFFER, SLOW, SWITCHED, VARY, answers, is_admitted, not_found, reply,
     request, statuses, upgrade, upgrade_with,

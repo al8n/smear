@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use graphql_http_proto::{Action, Body, DownloadMethod, Event, Options, TransportState};
+use graphql_http_proto::{Action, Body, DownloadMethod, Options, TransportState};
 
 use crate::{
   app::Class,
@@ -10,7 +10,7 @@ use crate::{
     ETAG, GET, MODIFIED, TYPE, closes, file, file_of, octets, old, options, reads, response, serve,
     spliced, whole,
   },
-  harness::{Ack, DownloadScript, Harness, who},
+  harness::{Ack, DownloadScript, Event, Harness, who},
   reply::{CLOSE, VARY_DOWNLOAD, request, statuses},
 };
 

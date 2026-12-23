@@ -1,10 +1,10 @@
 //! A server that shuts down, and a transport that fails.
 
-use graphql_http_proto::{DropReason, EndReason, Event, Options, StaleKind, TransportState};
+use graphql_http_proto::{DropReason, EndReason, Options, StaleKind, TransportState};
 
 use crate::{
   app::{Class, TestValue},
-  harness::{Harness, check, who},
+  harness::{Event, Harness, check, who},
   reply::{CLOSE, G, SLOW, VARY, asks_for, post, post_head, post_hello, reply, request},
 };
 

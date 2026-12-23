@@ -1,9 +1,9 @@
 //! Clocks that are wrong.
 
-use graphql_http_proto::{Event, Options, TransportState};
+use graphql_http_proto::{Options, TransportState};
 
 use crate::{
-  harness::{Harness, check},
+  harness::{Event, Harness, check},
   reply::{NO_BODY, request, undated},
 };
 

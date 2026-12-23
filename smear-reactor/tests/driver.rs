@@ -264,9 +264,9 @@ async fn a_revocation_names_its_connection() {
   assert_eq!(running.office.told(notices(second_id)), before);
 
   running.revoker.revoke(second_id, first_ticket, "withdrawn");
-  let is_stale = |told: &Told| {
-    let what = StaleKind::Ticket;
-    *told == Told::Notice(second_id, Event::Stale { what })
+  let is_stale = |told: &Told| match told {
+    Told::Notice(of, Event::Stale { what, .. }) => *of == second_id && *what == StaleKind::Ticket,
+    _ => false,
   };
   until("the second is told", || running.office.told(is_stale) == 1).await;
   running.revoker.revoke(first_id, first_ticket, "withdrawn");

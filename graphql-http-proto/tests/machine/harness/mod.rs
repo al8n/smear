@@ -6,6 +6,7 @@ mod answers;
 mod clock;
 mod downloads;
 mod ends;
+mod event;
 mod headers;
 mod probe;
 mod socket;
@@ -16,7 +17,7 @@ mod uploads;
 use std::{collections::VecDeque, sync::Arc};
 
 use graphql_http_proto::{
-  Action, AuthInput, Connection, Event, Options, Ticket, Transmit, TransportState,
+  Action, AuthInput, Connection, Options, Ticket, Transmit, TransportState,
 };
 use graphql_proto::session::OpId;
 
@@ -24,6 +25,7 @@ pub use ack::{Ack, Rng};
 pub use answers::{Seen, Who, who, who_until};
 use clock::{TestClock, millis};
 pub use downloads::{DownloadScript, Reads};
+pub use event::Event;
 pub use socket::{Frame, closes, done, failed, next, subscribe, tick, ws_frame, ws_text};
 pub use source::ticks;
 pub use spools::SpoolMode;
@@ -135,7 +137,7 @@ impl Harness {
       }
     }
     while let Some(event) = self.connection.poll_event() {
-      self.events.push(event);
+      self.events.push(event.into());
     }
     lent
   }

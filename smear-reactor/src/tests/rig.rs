@@ -112,10 +112,9 @@ impl<const MAX: usize> RigOf<MAX> {
   pub(crate) async fn run(&mut self, ms: u64) -> bool {
     let task = poll_fn(|cx| -> Poll<()> { self.conn.poll(cx) });
     let is_over = timeout(Duration::from_millis(ms), task).await.is_ok();
-    let mistake = Event::Stale {
-      what: StaleKind::Contract,
-    };
-    let is_sound = !self.desk().events.contains(&mistake);
+    let is_mistake =
+      |event: &Event| matches!(event, Event::Stale { what, .. } if *what == StaleKind::Contract);
+    let is_sound = !self.desk().events.iter().any(is_mistake);
     assert!(is_sound, "the loop told the machine what cannot be");
     is_over
   }

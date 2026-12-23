@@ -487,10 +487,12 @@ impl AsyncHandler<TestApp> for Office {
 
   fn event(&self, event: ServerEvent<'_>) {
     let told = match event {
-      ServerEvent::Connection { connection, event } => Told::Notice(connection, *event),
-      ServerEvent::Closed { connection } => Told::Closed(connection),
+      ServerEvent::Connection {
+        connection, event, ..
+      } => Told::Notice(connection, *event),
+      ServerEvent::Closed { connection, .. } => Told::Closed(connection),
       ServerEvent::Refused { answered, .. } => Told::Refused { answered },
-      ServerEvent::AcceptFailed { error } => Told::AcceptFailed(error.raw_os_error()),
+      ServerEvent::AcceptFailed { error, .. } => Told::AcceptFailed(error.raw_os_error()),
       #[allow(
         unreachable_patterns,
         reason = "another crate's tests build this file too"
