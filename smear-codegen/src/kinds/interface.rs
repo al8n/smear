@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use proc_macro2::TokenStream;
 use quote::quote;
-use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Origin, TypeExprId, TypeParam};
+use smear_compiler::graphqlx::{
+  Def, DefId, DefKind, Diagnostic, MemberId, Origin, TypeExprId, TypeParam,
+};
 use syn::{Attribute, Expr, Ident, Path, Type, ext::IdentExt, parse_quote};
 use vitrina_codegen::{EnumModel, ItemModel, VariantModel, ViewImpl};
 
@@ -14,6 +16,7 @@ use crate::{
   interfaces::{
     Entry,
     getters::{Getter, answer, read},
+    listed,
   },
   kinds::{
     camel_allow_attr, check_implements, default_impl, deprecated_attr, is_deprecated,
@@ -162,6 +165,9 @@ pub(crate) fn default_interface(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
       items.push(item);
     }
   }
+  for item in marks_elsewhere(cx, def) {
+    items.push(item);
+  }
   items
 }
 
@@ -235,6 +241,30 @@ fn marker(cx: &mut GenCx<'_, '_>, def: Def<'_>, listers: &[(DefId, TypeExprId)])
   let body = TokenStream::new();
   for item in impls.emit(&render, tables, &trait_, &body) {
     items.push(Item::syn(at, item));
+  }
+  items
+}
+
+/// The impls that the item of `def`, which this run writes, has of the markers it lists that another tree
+/// or another crate holds, whose own hook does not run here. An interface's item is its value enum.
+pub(crate) fn marks_elsewhere(cx: &GenCx<'_, '_>, def: Def<'_>) -> Items {
+  let (tables, id) = (cx.tables(), def.id());
+  let mut items = Items::new();
+  for entry in listed(cx.model(), def) {
+    if !tables.interfaces().is_marker_elsewhere(entry.interface) {
+      continue;
+    }
+    let mut impls = Impls::new();
+    if def.kind() != DefKind::Interface {
+      impls.record_generated(id);
+    } else if let Some(value) = cx.value_path(id) {
+      impls.record_concrete(&parse_quote!(#value));
+    }
+    if let Some(trait_) = cx.path_to(entry.interface) {
+      for item in impls.emit(&cx.render(), tables, &trait_, &TokenStream::new()) {
+        items.push(Item::syn(def.location(), item));
+      }
+    }
   }
   items
 }

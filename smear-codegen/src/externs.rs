@@ -147,8 +147,8 @@ pub(crate) fn rooted(path: &Path, what: &str) -> String {
 }
 
 /// Reports each pair of packages of which an item of the first, which other trees name, names an
-/// item of the second that this run writes: a tree that names the first would have a second of its
-/// own.
+/// item of the second that this run writes, in a member, in an `implements` entry or in a bound: a tree
+/// that names the first would have a second of its own.
 pub(crate) fn check_items(cx: &mut Cx<'_>, outline: &Outline, routes: &Routes) {
   let model = cx.model();
   let mut told: BTreeSet<(PackageId, PackageId)> = BTreeSet::new();
@@ -166,6 +166,9 @@ pub(crate) fn check_items(cx: &mut Cx<'_>, outline: &Outline, routes: &Routes) {
       Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union) => {
         (outline.members(id), Reader::Run)
       }
+      // What their members name is no part of an item.
+      Disposition::Extern(Kind::Enum | Kind::Interface) => (&[][..], Reader::Shipped),
+      Disposition::Emit(Kind::Enum | Kind::Interface) => (&[][..], Reader::Run),
       _ => continue,
     };
     let seen = routes.seen_by(reader);
@@ -176,27 +179,33 @@ pub(crate) fn check_items(cx: &mut Cx<'_>, outline: &Outline, routes: &Routes) {
       .filter_map(|member| member.ty())
       .chain(def.union_members().iter().copied());
     let defaults = def.type_params().filter_map(|param| param.default());
-    for position in members.chain(defaults) {
+    let bounds = def.bounds();
+    let traits = bounds.into_iter().map(|bound| bound.interface());
+    let traits = traits.chain(def.implements().iter().copied());
+    let types = members.chain(defaults).map(|position| (position, false));
+    for (position, is_trait) in types.chain(traits.map(|position| (position, true))) {
       let position = model.type_expr(position);
-      let mut stack = vec![position.ty()];
-      while let Some(ty) = stack.pop() {
+      let mut stack = vec![(position.ty(), is_trait)];
+      while let Some((ty, is_trait)) = stack.pop() {
         #[cfg(test)]
         crate::steps::tick();
         let named = match model.ty(ty).kind() {
           TyKind::List(element) => {
-            stack.push(element);
+            stack.push((element, false));
             continue;
           }
           TyKind::Named(named) => named,
           _ => continue,
         };
-        if seen.is_routed(named.def()) {
+        let args = named.args().iter().map(|&arg| (arg, false));
+        // A route gives an interface a Rust type, and its trait none.
+        if !is_trait && seen.is_routed(named.def()) {
           if seen.is_generic_routed(named.def()) {
-            stack.extend(named.args().iter().copied());
+            stack.extend(args);
           }
           continue;
         }
-        stack.extend(named.args().iter().copied());
+        stack.extend(args);
         let target = model.def(named.def());
         let theirs = package_of(model, target);
         if !matches!(outline.disposition(target.id()), Disposition::Emit(_))
@@ -211,9 +220,10 @@ pub(crate) fn check_items(cx: &mut Cx<'_>, outline: &Outline, routes: &Routes) {
             .severity(kind.severity())
             .message(format!(
               "`{}`, whose items other crates name at `{}`, names `{item}`, whose item this run \
-               writes: a tree that names both would have two types `{item}`",
+               writes: a tree that names both would have two {what} `{item}`",
               def.name(),
               compact(&path.to_token_stream().to_string()),
+              what = if is_trait { "traits" } else { "types" },
               item = target.name()
             ))
             .help(format!(

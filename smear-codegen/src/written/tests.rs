@@ -615,15 +615,10 @@ fn a_record_that_cannot_be_used_is_refused() {
     &find(&whole, def(model, "Node")),
     "this release finds none in another run's tree",
   );
-  // An impl of this tree's trait could not read the found object's fields.
-  says(
-    &find(&whole, def(model, "A")),
-    "an impl of this tree's `Node` cannot read its fields",
-  );
 }
 
 #[test]
-fn a_found_object_is_refused_once_for_the_interfaces_it_lists() {
+fn a_found_object_has_no_impl_of_this_trees_interfaces() {
   let analysis = one(
     "interface Node { id: ID! }\ninterface Named { id: ID! }\n\
      type A implements Node & Named { id: ID! }\ntype B { a: A!  b: A! }\n",
@@ -634,7 +629,27 @@ fn a_found_object_is_refused_once_for_the_interfaces_it_lists() {
   let second = run(&analysis, &owner, "api", |plan| {
     plan.find_in(def(model, "A"), &record);
   });
-  refused(&second, &["skip `Node` in this run's plan"]);
+  let file_of = second.output().file().expect("a file");
+  assert!(!file_of.contains("for crate::rows::app::A"), "{file_of}");
+  // An impl of this tree's trait could not read the found object's fields.
+  let reports: Vec<String> = second
+    .output()
+    .diagnostics()
+    .iter()
+    .map(|report| {
+      assert_eq!(report.code(), DiagnosticKind::LeftOut.code(), "{report}");
+      format!("{report} {}", report.help().unwrap_or_default())
+    })
+    .collect();
+  assert_eq!(second.output().warning_count(), 2);
+  for (report, name) in reports.iter().zip(["Node", "Named"]) {
+    assert!(
+      report.contains(&format!(
+        "`A` does not implement `{name}` in this tree: its item is at `crate::rows::app::A`"
+      )) && report.contains(&format!("skip `{name}` in this run's plan")),
+      "{report}"
+    );
+  }
   file(&run(&analysis, &owner, "api", |plan| {
     plan
       .skip(def(model, "Node"))

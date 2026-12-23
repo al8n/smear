@@ -13,8 +13,8 @@ use crate::{
   GenCx, Generator, Item, Items,
   docs::{of_definition, rustdoc},
   kinds::{
-    camel_allow_attr, check_implements, default_impl, deprecated_attr, merge_derives,
-    object::derives_default, serde,
+    camel_allow_attr, check_implements, default_impl, deprecated_attr, interface::marks_elsewhere,
+    merge_derives, object::derives_default, serde,
   },
   options::DeriveKind,
   outline::Outline,
@@ -251,6 +251,9 @@ pub(crate) fn default_enum<G: Generator + ?Sized>(
     && let Some(path) = cx.path_to(def.id())
     && let Some(item) = default_impl(cx, def, &path)
   {
+    items.push(item);
+  }
+  for item in marks_elsewhere(cx, def) {
     items.push(item);
   }
   items

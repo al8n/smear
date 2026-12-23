@@ -7,7 +7,9 @@ use crate::{
   GenCx, Generator, Item, Items,
   docs::rustdoc,
   kinds::{
-    check_implements, deprecated_attr, has_packvec_key, mutable_key_allow_attr, serde,
+    check_implements, deprecated_attr, has_packvec_key,
+    interface::marks_elsewhere,
+    mutable_key_allow_attr, serde,
     value_enum::{add_families, check_params, enum_model},
   },
 };
@@ -48,7 +50,11 @@ pub(crate) fn default_one_of<G: Generator + ?Sized>(
     model.push_item_attr(mutable_key_allow_attr());
   }
 
-  Items::new().with(Item::model(def.location(), ItemModel::Enum(model)))
+  let mut items = Items::new().with(Item::model(def.location(), ItemModel::Enum(model)));
+  for item in marks_elsewhere(cx, def) {
+    items.push(item);
+  }
+  items
 }
 
 /// The base's `Generator::one_of_field` implementation (design §7.5, §7.10).

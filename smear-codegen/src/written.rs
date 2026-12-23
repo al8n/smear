@@ -14,6 +14,7 @@ use crate::{
   Item, ItemBody, Place, Plan, Plugin,
   driver::Tables,
   held::Spelling,
+  interfaces::apart::Markings,
   options::reparse,
   outline::package_of,
   plugin::Layouts,
@@ -182,6 +183,8 @@ pub(crate) struct Record {
   defs: BTreeMap<DefId, WrittenDef>,
   /// The type the run held each definition as, spelled from the crate's root.
   held: BTreeMap<DefId, String>,
+  /// The impls of markers for types that no run writes: this run's, and those before it in its build.
+  markings: Markings,
 }
 
 impl Record {
@@ -271,7 +274,14 @@ impl Record {
       placed: root.is_some(),
       defs,
       held,
+      markings: tables.marks().all().clone(),
     }
+  }
+
+  /// The impls of markers that this run, and those before it in its build, wrote for types that no run
+  /// writes.
+  pub(crate) const fn markings(&self) -> &Markings {
+    &self.markings
   }
 
   /// What the run made of `def`; `None` when it has no item.

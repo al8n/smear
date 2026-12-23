@@ -54,6 +54,16 @@ impl Reports {
     self.lost.get()
   }
 
+  /// Reports `diagnostic` into the walk's list through `cx`, and counts what the list may drop.
+  pub(crate) fn report(&self, cx: &mut Cx<'_>, diagnostic: Diagnostic) {
+    if diagnostic.severity() == Severity::Warning {
+      self.warnings.set(self.warnings.get().saturating_add(1));
+    } else if diagnostic.severity() == Severity::Error && self.in_hook.get() {
+      self.hook_failed.set(true);
+    }
+    cx.report(diagnostic);
+  }
+
   /// Whether each definition this run writes has all it needs, and no hook of the layout owner
   /// reported an error. An error of a stage that loses nothing is not one.
   pub(crate) fn sound(&self) -> bool {
@@ -186,13 +196,7 @@ impl<'w, 'a> GenCx<'w, 'a> {
   /// [`Cx::report`]. An error anywhere means no file is written.
   #[inline]
   pub fn report(&mut self, diagnostic: Diagnostic) {
-    if diagnostic.severity() == Severity::Warning {
-      let warnings = &self.reports.warnings;
-      warnings.set(warnings.get().saturating_add(1));
-    } else if diagnostic.severity() == Severity::Error && self.reports.in_hook.get() {
-      self.reports.hook_failed.set(true);
-    }
-    self.cx.report(diagnostic);
+    self.reports.report(self.cx, diagnostic);
   }
 
   /// The base's options, as the generator holds them.

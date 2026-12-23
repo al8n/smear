@@ -3,6 +3,7 @@
 use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
 
 use proc_macro2::Span;
+use quote::ToTokens;
 use smear_compiler::graphqlx::{DefId, Diagnostic, MemberId, TypeExprId};
 use syn::{
   Expr, ExprPath, Ident, Type, TypePath,
@@ -21,7 +22,7 @@ use crate::{
   kinds::families::report_method_dropped,
   names::methods,
   rust_type::{Leaf, Lower},
-  types::{render::Render, views},
+  types::{compact, render::Render, views},
   values::substitute_lower,
   walk::Disposition,
 };
@@ -320,9 +321,11 @@ pub(crate) fn read(
     other => (other, false),
   };
   let gives = if let Lend::Dyn(interface, lent) = &answer.lend {
-    lends(tables, render, stored, storage, *interface, lent)
-      .then_some(())
-      .ok_or("its type lends no trait object")
+    if lends(tables, render, stored, storage, *interface, lent) {
+      Ok(())
+    } else {
+      Err(no_impl(tables, render, stored))
+    }
   } else {
     let asked = match recipe(field)? {
       Lower::Option(inner) if answer.nullable => inner.as_ref(),
@@ -337,15 +340,17 @@ pub(crate) fn read(
       (Some(asked), Some(stored)) => canonical(&asked) == canonical(&stored),
       _ => false,
     };
-    same.then_some(()).ok_or("it is another Rust type")
+    same
+      .then_some(())
+      .ok_or(Reason::Borrowed("it is another Rust type"))
   };
   let nullable = !answer.nullable && matches!(recipe(storage)?, Lower::Option(_));
   gives.map_err(|reason| {
-    Reason::Borrowed(if nullable {
-      "it is nullable, and the getter's answer is not"
+    if nullable {
+      Reason::Borrowed("it is nullable, and the getter's answer is not")
     } else {
       reason
-    })
+    }
   })?;
   Ok(Read {
     answer,
@@ -354,8 +359,23 @@ pub(crate) fn read(
   })
 }
 
+/// Why `stored`, what a field holds, lends no object of a trait: the item it names is elsewhere, and
+/// what is written here is no impl of that item, or its type is not one the trait is for.
+fn no_impl(tables: &Tables, render: &Render<'_>, stored: &Lower) -> Reason {
+  if let Lower::Leaf(Leaf::Generated { def, .. }) = stored
+    && tables.outline().place(*def).is_elsewhere()
+    && let Some(path) = render.tree.path_to(render.model, render.from, *def)
+  {
+    let path = compact(&path.to_token_stream().to_string());
+    return Reason::Owned(format!(
+      "its item is at `{path}`, which has no impl of this trait"
+    ));
+  }
+  Reason::Borrowed("its type lends no trait object")
+}
+
 /// Whether `stored`, what the field `storage` holds, lends `&dyn` of `interface` with the arguments
-/// `lent`: its type is of that interface, or lists it so.
+/// `lent`: its type is of that interface, or lists it so in the tree that writes both.
 fn lends(
   tables: &Tables,
   render: &Render<'_>,
@@ -577,20 +597,8 @@ fn answered(cx: &mut GenCx<'_, '_>, id: DefId, getter: &Getter) -> bool {
     if !matches!(tables.disposition(object), Disposition::Emit(_)) {
       continue;
     }
+    // The outline reported one that the plan leaves out.
     let Some(storage) = interfaces.storage(object, model.member(field).name()) else {
-      let kind = DiagnosticKind::ModelError;
-      cx.report(
-        Diagnostic::builder(kind.code(), model.type_expr(entry).location())
-          .severity(kind.severity())
-          .message(format!(
-            "`{}` has no field `{}`, which the trait `{}` reads",
-            model.def(object).name(),
-            model.member(field).name(),
-            model.def(id).name()
-          ))
-          .help("leave the field out of the interface too, or keep it in the object")
-          .build(),
-      );
       continue;
     };
     if tables.field_type(storage).is_none() {

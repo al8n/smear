@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use smear_compiler::graphqlx::{
-  Cx, Def, DefId, DefKind, Diagnostic, MemberId, MemberKind, Model, Resolution, TyKind, ValueKind,
+  Cx, Def, DefId, DefKind, Diagnostic, MemberId, MemberKind, Model, Resolution, ValueKind,
 };
 use syn::Type;
 use tokora::diagnostic::Location;
@@ -15,7 +15,7 @@ use crate::{
   options::{DeriveKind, reparse},
   outline::{Outline, package_of},
   types::routed_by,
-  walk::{Disposition, Kind},
+  walk::Disposition,
   written::{Record, WrittenDef, derive_name, named_by, named_in},
 };
 
@@ -30,8 +30,8 @@ pub(crate) struct Finder<'f> {
 
 impl Finder<'_> {
   /// Reports where `def`, which the plan finds in the run of `record`, is not what this run would make
-  /// of it, or lacks what this run asks of it: its members, what those hold, the traits this run's
-  /// items derive, and the impl of an interface whose trait this run writes.
+  /// of it, or lacks what this run asks of it: its members, what those hold and its bounds name, and the
+  /// traits this run's items derive.
   pub(crate) fn check(&self, cx: &mut Cx<'_>, record: &Record, def: Def<'_>) {
     let model = cx.model();
     let Some(found) = record.def(def.id()) else {
@@ -52,8 +52,10 @@ impl Finder<'_> {
         named.extend(named_by(model, id));
       }
     }
-    for &member in def.union_members() {
-      named.extend(named_in(model, model.type_expr(member).ty()));
+    // A bound is on the trait of the tree that wrote it, which an argument here implements or not.
+    let bounds = def.bounds().iter().map(|bound| bound.interface());
+    for named_at in bounds.chain(def.union_members().iter().copied()) {
+      named.extend(named_in(model, model.type_expr(named_at).ty()));
     }
     for other in named {
       #[cfg(test)]
@@ -63,7 +65,6 @@ impl Finder<'_> {
       }
     }
     self.check_derives(cx, found, def);
-    self.check_impls(cx, found, def);
   }
 
   /// Whether a position that names `def` holds one Rust type in the run of `record` and in this one.
@@ -130,32 +131,6 @@ impl Finder<'_> {
           ),
         ));
       }
-    }
-  }
-
-  /// Reports, once, that an impl of a trait which this run writes cannot stand for the found item: it
-  /// would read the fields of another tree's struct. A marker's reads none, and stands.
-  fn check_impls(&self, cx: &mut Cx<'_>, found: &WrittenDef, def: Def<'_>) {
-    let model = cx.model();
-    let here = def.implements().iter().find_map(|&entry| {
-      let entry = model.type_expr(entry);
-      let TyKind::Named(named) = model.ty(entry.ty()).kind() else {
-        return None;
-      };
-      let interface = model.def(named.def());
-      let written = self.outline.disposition(interface.id()) == Disposition::Emit(Kind::Interface);
-      (written && !interface.is_marker()).then(|| (entry.location(), interface.name()))
-    });
-    if let Some((at, interface)) = here {
-      let name = def.name();
-      cx.report(refusal(
-        at,
-        format!(
-          "`{name}` is found at `{}`, and an impl of this tree's `{interface}` cannot read its fields",
-          found.spelled()
-        ),
-        format!("skip `{interface}` in this run's plan, or let this run write its own `{name}`"),
-      ));
     }
   }
 }
@@ -238,8 +213,9 @@ fn other_members(
 /// The report of `def`'s item, which holds `other` by another type than this run would.
 fn other_type(def: Def<'_>, found: &WrittenDef, other: Def<'_>) -> Diagnostic {
   let (name, named) = (def.name(), other.name());
-  // An interface is found in no other tree.
-  let find = if other.kind() == DefKind::Interface {
+  let find = if other.is_marker() {
+    "find"
+  } else if other.kind() == DefKind::Interface {
     "hold"
   } else {
     "find or hold"

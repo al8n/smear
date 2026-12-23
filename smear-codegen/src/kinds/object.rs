@@ -21,7 +21,7 @@ use crate::{
     deprecated_attr,
     families::FieldPlan,
     has_packvec_key,
-    interface::{Kept, implementations},
+    interface::{Kept, implementations, marks_elsewhere},
     mutable_key_allow_attr, needs_snake_allow, presence_serde_attr, serde, snake_allow_attr,
   },
   names::methods,
@@ -156,7 +156,8 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
   model.push_ctor(ctor_model);
 
   let mut items = Items::new().with(Item::model(def.location(), ItemModel::Struct(model)));
-  for item in implementations(cx, def, &kept) {
+  let implemented = implementations(cx, def, &kept).into_iter();
+  for item in implemented.chain(marks_elsewhere(cx, def)) {
     items.push(item);
   }
   items
