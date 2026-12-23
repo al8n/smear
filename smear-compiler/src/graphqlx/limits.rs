@@ -217,7 +217,7 @@ impl Limits {
   }
 
   /// How deep a module may sit below its package's root module, each directory and each inline
-  /// `mod` counting one level: the files of `media/vision/` are a module two deep, and a `mod`
+  /// `mod` counting one level: the files of `store/orders/` are a module two deep, and a `mod`
   /// written in one of them declares a module three deep.
   ///
   /// An inline `mod` opens a brace, so at the parser's default bracket ceiling, 24, the parser
