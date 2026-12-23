@@ -146,14 +146,14 @@ fn every_form_binds_what_it_names() {
       ("extra/x.graphqlx", "scalar Extra\n"),
     ],
   );
-  let client = "use ~::media::Image\nuse ~::media::Video as Clip\n\
-                use ^::geo::{Point, Circle as Round}\nuse ^::geo::shape\nuse ~::media\nuse ^::geo\n\
-                use ..::media::*\n";
+  let client = "use ~::store::Entry\nuse ~::store::Stock as Cart\n\
+                use ^::geo::{Point, Circle as Round}\nuse ^::geo::shape\nuse ~::store\nuse ^::geo\n\
+                use ..::store::*\n";
   let root = directory(
     "app",
     &[
       ("schema.graphqlx", "scalar Top\n"),
-      ("media/a.graphqlx", "scalar Image\nscalar Video\n"),
+      ("store/a.graphqlx", "scalar Entry\nscalar Stock\n"),
       ("client/b.graphqlx", client),
     ],
   )
@@ -167,10 +167,10 @@ fn every_form_binds_what_it_names() {
     &dependencies,
     "^::app::client",
     &[
-      ("Image", Some("^::app::media::Image")),
+      ("Entry", Some("^::app::store::Entry")),
       // An alias renames; the glob gives the name itself.
-      ("Clip", Some("^::app::media::Video")),
-      ("Video", Some("^::app::media::Video")),
+      ("Cart", Some("^::app::store::Stock")),
+      ("Stock", Some("^::app::store::Stock")),
       ("Point", Some("^::geo::Point")),
       ("Round", Some("^::geo::Circle")),
       ("Circle", None),
@@ -178,12 +178,12 @@ fn every_form_binds_what_it_names() {
       ("@shape", Some("@^::geo::shape")),
       ("shape", None),
       // A `use` of a module binds the module, and of a package its root module.
-      ("mod media", Some("mod ^::app::media")),
-      ("media::Image", Some("^::app::media::Image")),
+      ("mod store", Some("mod ^::app::store")),
+      ("store::Entry", Some("^::app::store::Entry")),
       ("mod geo", Some("mod ^::geo")),
       ("geo::extra::Extra", Some("^::geo::extra::Extra")),
       // What a module's `use` items bind is its own: nothing reaches it through a path.
-      ("~::client::Image", None),
+      ("~::client::Entry", None),
     ],
   );
 }
@@ -1008,15 +1008,15 @@ fn a_package_name_answers_a_use_of_it_alone_and_last() {
 
 #[test]
 fn a_string_source_names_the_module_of_a_directory() {
-  let vision = "scalar Frame\nuse \"../shared\"\nuse \"../shared\" as common\n\
+  let orders = "scalar Price\nuse \"../shared\"\nuse \"../shared\" as common\n\
                 use \"../shared\"::Id\nuse \"..\"::*\nuse \"../..\" as top\nuse \"./\" as here\n";
   let root = directory(
     "app",
     &[
       ("schema.graphqlx", "scalar Root\n"),
-      ("media/m.graphqlx", "scalar InMedia\n"),
-      ("media/shared/s.graphqlx", "scalar Id\n"),
-      ("media/vision/v.graphqlx", vision),
+      ("store/m.graphqlx", "scalar InStore\n"),
+      ("store/shared/s.graphqlx", "scalar Id\n"),
+      ("store/orders/v.graphqlx", orders),
     ],
   );
   let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
@@ -1025,15 +1025,15 @@ fn a_string_source_names_the_module_of_a_directory() {
   all(
     &root,
     &[],
-    "^::app::media::vision",
+    "^::app::store::orders",
     &[
-      ("mod shared", Some("mod ^::app::media::shared")),
-      ("shared::Id", Some("^::app::media::shared::Id")),
-      ("common::Id", Some("^::app::media::shared::Id")),
-      ("Id", Some("^::app::media::shared::Id")),
-      ("InMedia", Some("^::app::media::InMedia")),
+      ("mod shared", Some("mod ^::app::store::shared")),
+      ("shared::Id", Some("^::app::store::shared::Id")),
+      ("common::Id", Some("^::app::store::shared::Id")),
+      ("Id", Some("^::app::store::shared::Id")),
+      ("InStore", Some("^::app::store::InStore")),
       ("top::Root", Some("^::app::Root")),
-      ("here::Frame", Some("^::app::media::vision::Frame")),
+      ("here::Price", Some("^::app::store::orders::Price")),
     ],
   );
 }
@@ -1043,7 +1043,7 @@ fn a_string_source_is_refused_where_it_names_no_directory_module() {
   let outside = "use \"../../outside\"\n";
   let named_file = "use \"./c.graphqlx\" as c\n";
   let url = "use \"https://example.com/geo/v1\" as geo\n";
-  let bare = "use \"vision\" as v\n";
+  let bare = "use \"orders\" as v\n";
   let missing = "use \"./nowhere\" as n\n";
   let unnamed = "use \"..\"\n";
   let root = directory(
@@ -1083,7 +1083,7 @@ fn a_string_source_is_refused_where_it_names_no_directory_module() {
       ),
       (
         code(DiagnosticKind::UnresolvedPath),
-        at(source("bad/e.graphqlx"), bare, "\"vision\"", 0)
+        at(source("bad/e.graphqlx"), bare, "\"orders\"", 0)
       ),
       (
         code(DiagnosticKind::UnresolvedPath),
@@ -1439,26 +1439,26 @@ fn a_use_binds_in_each_namespace_and_types_and_modules_share_one() {
 }
 
 /// A package's root module and a directive of the package's name stand in one scope: `use
-/// ^::ingraph` binds the module in the namespace types and modules share, and
-/// `use ^::ingraph::ingraph` the directive `@ingraph` in the directive namespace.
+/// ^::commons` binds the module in the namespace types and modules share, and
+/// `use ^::commons::commons` the directive `@commons` in the directive namespace.
 #[test]
 fn a_package_and_its_directive_of_one_name_stand_in_one_scope() {
-  let ingraph = directory(
-    "ingraph",
+  let commons = directory(
+    "commons",
     &[(
       "lib.graphqlx",
-      "directive @ingraph on FIELD_DEFINITION\nscalar Node\n",
+      "directive @commons on FIELD_DEFINITION\nscalar Node\n",
     )],
   );
   let root = directory(
     "app",
     &[(
       "schema.graphqlx",
-      "use ^::ingraph\nuse ^::ingraph::ingraph\n",
+      "use ^::commons\nuse ^::commons::commons\n",
     )],
   )
-  .with_dependencies(["ingraph"]);
-  let dependencies = [ingraph];
+  .with_dependencies(["commons"]);
+  let dependencies = [commons];
   let analysis = analyze(&root, &dependencies, &Limits::new(), &Options::new());
   assert!(clean(&analysis), "{:#?}", analysis.diagnostics());
 
@@ -1467,10 +1467,10 @@ fn a_package_and_its_directive_of_one_name_stand_in_one_scope() {
     &dependencies,
     "^::app",
     &[
-      ("mod ingraph", Some("mod ^::ingraph")),
-      ("@ingraph", Some("@^::ingraph::ingraph")),
-      ("ingraph::Node", Some("^::ingraph::Node")),
-      ("ingraph", None),
+      ("mod commons", Some("mod ^::commons")),
+      ("@commons", Some("@^::commons::commons")),
+      ("commons::Node", Some("^::commons::Node")),
+      ("commons", None),
     ],
   );
 }

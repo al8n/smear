@@ -91,11 +91,29 @@ smear-lexer = { workspace = true, optional = true }
 itoa = { version = "1", default-features = false, optional = true }
 zmij = { version = "1", default-features = false, optional = true }
 
+# `hold`'s brand counter on a target with pointer-width atomics and no 64-bit ones: a 64-bit atomic
+# built from the pointer-width ones behind global locks (`fallback`), so that every target counts
+# holder brands in 64 bits and no process runs out. Every other target uses `core`'s, and this
+# crate is not in its graph.
+[target.'cfg(all(target_has_atomic = "ptr", not(target_has_atomic = "64")))'.dependencies]
+portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
+
 [dev-dependencies]
-# The unit tests build a `Schema` from SDL, which is `smear-compiler/graphql`. A dev-dependency
-# rather than a feature: it must not reach a consumer's graph, and cargo unifies it only into
-# targets that need dev-dependencies, so `cargo tree -p graphql-proto` is unaffected.
+# The unit tests build a `Schema` from SDL, which is `smear-compiler/graphql`, and parse
+# `ExecutableDocument<Bytes>` for the owned executor's parity tests, which is
+# `smear-parser/bytes_1`. Dev-dependencies rather than features: neither reaches a consumer's
+# graph, and cargo unifies them only into targets that need dev-dependencies, so
+# `cargo tree -p graphql-proto` is unaffected.
 smear-compiler = { workspace = true, features = ["graphql"] }
+smear-parser = { workspace = true, features = ["graphql", "bytes_1"] }
+
+# `hold`'s controls: an owned holder's source text kept by each first-class backing, two of them
+# short enough to stay inside their own handle, where a move of the handle would move the bytes.
+# `bytes` writes its handle when it is cloned. Test-only, like the schema builder above; `alloc` is
+# the tier that gives `packvec` its heap storage.
+bytes_1 = { workspace = true }
+hipstr_0_8 = { package = "hipstr", version = "0.8", default-features = false }
+packvec_0_1 = { workspace = true, features = ["alloc"] }
 
 [lints]
 workspace = true

@@ -134,7 +134,7 @@ pub use text::{FrozenStr, StrBuf};
 )]
 pub use builder::{
   MAX_CONST_VALUE_DEPTH, MAX_INTERFACE_IMPLEMENTATION_MISMATCHES,
-  MAX_MISSING_TRANSITIVE_INTERFACES, SchemaBuilder,
+  MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS, MAX_MISSING_TRANSITIVE_INTERFACES, SchemaBuilder,
 };
 #[cfg(all(any(feature = "std", feature = "alloc"), feature = "graphql"))]
 #[cfg_attr(

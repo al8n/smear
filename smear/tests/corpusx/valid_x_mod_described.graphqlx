@@ -1,2 +1,2 @@
-"Shared media types."
-mod media {}
+"Shared store types."
+mod store {}
