@@ -63,6 +63,8 @@ pub(crate) enum Kind {
   Union,
   /// `Generator::constant`.
   Constant,
+  /// `Generator::alias`.
+  Alias,
   /// `Generator::other`: a kind this release does not know.
   Other,
 }
@@ -78,7 +80,9 @@ impl Kind {
     match self {
       Self::InputObject { .. } => def.input_fields(),
       Self::Enum => def.enum_values(),
-      Self::Object | Self::Interface | Self::Union | Self::Constant | Self::Other => def.fields(),
+      Self::Object | Self::Interface | Self::Union | Self::Constant | Self::Alias | Self::Other => {
+        def.fields()
+      }
     }
   }
 }
@@ -127,6 +131,7 @@ fn disposition(
     DefKind::Interface => Kind::Interface,
     DefKind::Union => Kind::Union,
     DefKind::Constant => Kind::Constant,
+    DefKind::Alias => Kind::Alias,
     _ => return Disposition::Emit(Kind::Other),
   };
   if holders

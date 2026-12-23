@@ -44,6 +44,7 @@ impl Identity {
     field_types: &BTreeMap<MemberId, RustType>,
     union_types: &BTreeMap<TypeExprId, RustType>,
     constant_types: &BTreeMap<DefId, RustType>,
+    aliases: &BTreeMap<DefId, Result<RustType, String>>,
     options: &CodegenOptions,
   ) -> Self {
     let (outline, generics) = (tables.outline(), tables.generics());
@@ -66,7 +67,12 @@ impl Identity {
       match outline.disposition(def_id) {
         Disposition::Emit(
           // An interface's getters name the types of its fields.
-          Kind::Object | Kind::InputObject { .. } | Kind::Union | Kind::Constant | Kind::Interface,
+          Kind::Object
+          | Kind::InputObject { .. }
+          | Kind::Union
+          | Kind::Constant
+          | Kind::Alias
+          | Kind::Interface,
         ) => {}
         _ => continue,
       }
@@ -115,6 +121,10 @@ impl Identity {
         }
       }
       if let Some(rt) = constant_types.get(&def_id) {
+        collector.walk_lower(rt.lower());
+      }
+      // It may be the one place that names a type.
+      if let Some(Ok(rt)) = aliases.get(&def_id) {
         collector.walk_lower(rt.lower());
       }
       for member in def.union_members() {

@@ -67,10 +67,8 @@ pub trait Generator {
     cx.default_union(self, def)
   }
 
-  /// Z2.
-  ///
-  /// A type alias's items, once smear's model has the kind: no definition reaches this hook
-  /// before then, and having it now breaks no downstream when the kind arrives.
+  /// A type alias's items: a Rust alias of the same name. No generated item names it, since each
+  /// position writes out what it stands for.
   fn alias(&self, cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
     cx.default_alias(self, def)
   }
@@ -214,7 +212,7 @@ pub enum Position<'a> {
     /// The parameter whose default is asked for.
     param: TypeParam<'a>,
   },
-  /// An alias's aliased type (Z2).
+  /// What a type alias stands for, without its outer nullness: each use has its own.
   Aliased(Def<'a>),
   /// A constant's type: the one it is written with, without the outer `Option` unless its value is
   /// `null`.

@@ -29,7 +29,8 @@ All notable changes to Smear are documented in this file.
   default is lowered where a literal leaves a field out, and under `default_impls` each struct, enum
   and value enum that has one in the schema implements `Default` with it. A union's value is
   its member's variant, and a member that is a list is named after its element, `IntList`. A type
-  alias is `smear::codegen::unsupported`, where the schema writes it. `@default(value: …)` on a field
+  alias is a Rust alias, which no generated item names, and one that Rust cannot write is left out with a
+  warning; a route, a union's member and an `implements` entry follow one. `@default(value: …)` on a field
   is the field's default, as `= …` is, unless `CodegenOptions::with_default_directive_read(false)`.
   A type parameter that its definition reads only as `T!` is its argument's non-null type in every
   tree, `Conn<User>`, and has no bound. A bound of the schema is a bound of the item and of its impls,

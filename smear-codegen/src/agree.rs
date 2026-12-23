@@ -14,6 +14,7 @@ use crate::{
   held::Spelling,
   options::{DeriveKind, reparse},
   outline::{Outline, package_of},
+  types::routed_by,
   walk::{Disposition, Kind},
   written::{Record, WrittenDef, derive_name, named_by, named_in},
 };
@@ -176,7 +177,9 @@ pub(crate) fn mapped(model: &Model) -> BTreeSet<DefId> {
           _ => {}
         }
       }
-      target.filter(|_| rust)
+      target
+        .filter(|_| rust)
+        .and_then(|def| routed_by(model, def).ok())
     })
     .collect()
 }

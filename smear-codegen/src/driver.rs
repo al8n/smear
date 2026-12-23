@@ -35,6 +35,7 @@ use crate::{
     places::ThroughInterfaces,
   },
   kinds::{
+    alias,
     ctor::{Ctors, Defaultable},
     derives_serde, enumeration,
     families::Claims,
@@ -389,6 +390,8 @@ pub(crate) struct Tables {
   trait_args: BTreeMap<TypeExprId, Vec<Rc<Lower>>>,
   /// Stage 7: each constant's type.
   constant_types: BTreeMap<DefId, RustType>,
+  /// Stage 7: what each type alias stands for, or why Rust has no alias for it.
+  aliases: BTreeMap<DefId, Result<RustType, String>>,
   /// Stage 11: each constant's value, lowered at its type, or why it has no expression.
   constants: BTreeMap<DefId, Result<values::Lowered, values::Refused>>,
   /// Root-module identity `vitrina::Nullness<Scope>` impls (design §5.4, §10.1).
@@ -434,6 +437,12 @@ impl Tables {
   /// What a position that names a definition holds in place of its item.
   pub(crate) const fn routes(&self) -> &Routes {
     &self.routes
+  }
+
+  /// What the type alias `def` stands for, or why Rust has no alias for it; `None` for one this run does
+  /// not write, and after a report.
+  pub(crate) fn alias(&self, def: DefId) -> Option<&Result<RustType, String>> {
+    self.aliases.get(&def)
   }
 
   /// What the bound or the entry written at `at` passes to the interface it names: nothing to one with
@@ -723,8 +732,7 @@ pub(crate) fn is_own(item: &syn::Item, name: &Ident) -> bool {
   }
 }
 
-/// The first thing an emitted object, input object, union or enum needs that no stage recorded: where, and
-/// what. Each stage reports why it records nothing, so what this answers is only told when no error
+/// The first thing an emitted definition needs that no stage recorded: where, and what. Each stage reports why it records nothing, so what this answers is only told when no error
 /// was reported.
 fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
   for id in model.defs() {
@@ -734,6 +742,16 @@ fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
     let read = match kind {
       Kind::Object | Kind::InputObject { .. } | Kind::Enum | Kind::Union => true,
       Kind::Interface => tables.interfaces().is_written(id),
+      Kind::Alias => match tables.alias(id) {
+        None => {
+          return Some((
+            model.def(id).location(),
+            "the Rust type that this alias stands for",
+          ));
+        }
+        // One that is left out needs no name.
+        Some(alias) => alias.is_ok(),
+      },
       Kind::Constant => {
         let at = model.def(id).location();
         if tables.names().constant(id).is_none() {
@@ -1033,6 +1051,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       union_types: BTreeMap::new(),
       trait_args: BTreeMap::new(),
       constant_types: BTreeMap::new(),
+      aliases: BTreeMap::new(),
       constants: BTreeMap::new(),
       identity: Identity::empty(),
       boxes: Boxes::empty(),
@@ -1050,11 +1069,14 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let mut union_types = BTreeMap::new();
     let mut constant_types = BTreeMap::new();
     let mut trait_args = BTreeMap::new();
+    let mut aliases = BTreeMap::new();
     for id in model.defs() {
       if !(tables.interfaces.has_trait(id)
         || matches!(
           tables.disposition(id),
-          Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union | Kind::Constant)
+          Disposition::Emit(
+            Kind::Object | Kind::InputObject { .. } | Kind::Union | Kind::Constant | Kind::Alias
+          )
         ))
       {
         continue;
@@ -1102,6 +1124,12 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
           constant_types.insert(id, rust_type);
         }
       }
+      if tables.disposition(id) == Disposition::Emit(Kind::Alias) {
+        let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
+        if let Some(alias) = alias::read(&mut gen_cx, self.generator, def) {
+          aliases.insert(id, alias);
+        }
+      }
     }
     tables.trait_args = trait_args;
     let mut gen_cx = GenCx::new(cx, &tables, self.options, None, &self.reports);
@@ -1115,6 +1143,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       &field_types,
       &union_types,
       &constant_types,
+      &aliases,
       self.options,
     );
     // 8. Recursion boxes: iterative DFS over structs and `@oneOf` enums.
@@ -1144,6 +1173,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     tables.field_types = field_types;
     tables.union_types = union_types;
     tables.constant_types = constant_types;
+    tables.aliases = aliases;
     tables.identity = identity;
     tables.boxes = boxes;
     tables.used_params = used_params;
@@ -1258,6 +1288,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         Kind::Interface => generator.interface(cx, def),
         Kind::Union => generator.union(cx, def),
         Kind::Constant => generator.constant(cx, def),
+        Kind::Alias => generator.alias(cx, def),
         Kind::Other => generator.other(cx, def),
       }),
     };

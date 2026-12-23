@@ -260,6 +260,12 @@ const ROWS: &[Row] = &[
         .join(" & ")
     ))
   }),
+  ("aliases, each of the one before", MANY, |n| {
+    one(&format!(
+      "type A0 = Int {} type Q {{ a: A{n} }}",
+      each(n, |i| format!("type A{} = A{i}", i + 1))
+    ))
+  }),
   ("generic definitions in reverse order", MANY, |n| {
     one(&format!(
       "{} type A{n}<T> {{ x: T!  y: T }} type Q {{ a: A0<Int> }}",

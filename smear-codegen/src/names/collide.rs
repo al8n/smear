@@ -21,6 +21,9 @@ pub(crate) const HELP_ESCAPE: &str =
 pub(crate) const HELP_MODULE: &str = "rename one of them in the schema, or set a distinct Rust \
                                       name with `@rust(name: \"…\")` on a conflicting definition";
 
+/// Help text for a collision of a type alias, which renaming alone resolves.
+pub(crate) const HELP_ALIAS: &str = "rename one of them in the schema: an alias takes no directive";
+
 /// Help text for a type parameter collision, which renaming the parameter resolves (design §6.2).
 pub(crate) const HELP_PARAM: &str = "rename the type parameter in the schema";
 

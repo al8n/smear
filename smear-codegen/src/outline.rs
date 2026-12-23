@@ -8,7 +8,7 @@ use std::{
 
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
-  Cx, Def, DefId, Diagnostic, Member, MemberId, MemberKind, Model, PackageId, PackageKind,
+  Cx, Def, DefId, DefKind, Diagnostic, Member, MemberId, MemberKind, Model, PackageId, PackageKind,
 };
 use syn::Path;
 
@@ -181,6 +181,17 @@ impl Outline {
     };
     for (&id, held) in plan.into_iter().flat_map(Plan::held) {
       let def = model.def(id);
+      if def.kind() == DefKind::Alias {
+        cx.report(refusal(
+          def.location(),
+          format!(
+            "this run's plan holds the alias `{}` as a type, and no position names an alias",
+            def.name()
+          ),
+          "hold what it stands for",
+        ));
+        continue;
+      }
       if matches!(held.spelling(), Spelling::Beside(_)) && !outline.has_module(model, def) {
         cx.report(no_module(def));
       }

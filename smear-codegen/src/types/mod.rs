@@ -100,12 +100,15 @@ impl Routes {
 
     let mut schema = BTreeMap::new();
     let mut written = Written::new();
+    // Where each routed definition is named, and whether through an alias.
+    let mut routed_at: BTreeMap<DefId, (Location, bool)> = BTreeMap::new();
     for &app_id in model.schema().applications() {
       let app = model.application(app_id);
       if app.directive() != Resolution::Resolved(repr_dir) {
         continue;
       }
       let (mut lang, mut ty_str, mut target) = (None, None, None);
+      let mut target_at = app.location();
       for arg in app.arguments() {
         let name = model.member(arg.argument()).name();
         let value = model.value(arg.value());
@@ -115,17 +118,48 @@ impl Routes {
             let at = arg.name_location().unwrap_or_else(|| value.location());
             ty_str = Some((text, at));
           }
-          ("for", ValueKind::Type(def)) => target = Some(def),
+          ("for", ValueKind::Type(def)) => {
+            target = Some(def);
+            target_at = value.location();
+          }
           _ => {}
         }
       }
       if lang != Some("rust") {
         continue;
       }
-      if let (Some(def_id), Some((text, at))) = (target, ty_str) {
-        schema.insert(def_id, read_route(cx, model.def(def_id), text, at, tree));
-        written.insert(def_id, (text, at));
+      let (Some(named), Some((text, at))) = (target, ty_str) else {
+        continue;
+      };
+      let def_id = match routed_by(model, named) {
+        Ok(def_id) => def_id,
+        Err(None) => {
+          cx.report(unresolved_alias(model.def(named), target_at));
+          continue;
+        }
+        Err(Some(what)) => {
+          cx.report(unrouted_alias(model.def(named), what, target_at));
+          continue;
+        }
+      };
+      let route = read_route(cx, model.def(def_id), text, at, tree);
+      // smear refuses two of one definition as it is written, and does not follow an alias.
+      if let Some(&(earlier, through_alias)) = routed_at.get(&def_id)
+        && (through_alias || named != def_id)
+      {
+        let one = match (schema.get(&def_id), &route) {
+          (Some(ParsedRoute::Ok(theirs)), ParsedRoute::Ok(ours)) => theirs.same_type(ours),
+          // Reported.
+          _ => true,
+        };
+        if !one {
+          cx.report(routed_twice(model.def(def_id), target_at, earlier));
+        }
+        continue;
       }
+      routed_at.insert(def_id, (target_at, named != def_id));
+      schema.insert(def_id, route);
+      written.insert(def_id, (text, at));
     }
 
     let held = read_held(cx, tree, outline, plan, (&schema, &written));
@@ -313,6 +347,60 @@ impl<'r> Seen<'r> {
     model.def(def).collection().is_none()
       && self.valid(def).is_some_and(|route| route.holds_args(facts))
   }
+}
+
+/// The definition that a schema's `@repr(for:)` of `def` routes: itself, or, for an alias, the one it
+/// stands for. An error for an alias of anything else, with what it is, none when it did not resolve.
+pub(crate) fn routed_by(model: &Model, def: DefId) -> Result<DefId, Option<&'static str>> {
+  let Some(aliased) = model.def(def).aliased() else {
+    return Ok(def);
+  };
+  // The occurrence's type is its whole expansion, through any alias of an alias.
+  match model.ty(model.type_expr(aliased).ty()).kind() {
+    TyKind::Named(named) if named.args().is_empty() => Ok(named.def()),
+    TyKind::Named(_) => Err(Some("an instantiation")),
+    TyKind::List(_) => Err(Some("a list")),
+    TyKind::Param(_) => Err(Some("its type parameter")),
+    _ => Err(None),
+  }
+}
+
+/// The report of a `@repr(for:)` at `at` of the alias `def`, which stands for `what`.
+fn unrouted_alias(def: Def<'_>, what: &str, at: Location) -> Diagnostic {
+  let kind = DiagnosticKind::Unsupported;
+  Diagnostic::builder(kind.code(), at)
+    .severity(kind.severity())
+    .message(format!(
+      "`for` names `{}`, which stands for {what}, and a route is of one definition",
+      def.name()
+    ))
+    .label(def.location(), "the alias")
+    .help("route the type it holds, or give the position its own `@repr`")
+    .build()
+}
+
+/// The report of a `@repr(for:)` at `at` of the alias `def`, which did not resolve.
+fn unresolved_alias(def: Def<'_>, at: Location) -> Diagnostic {
+  let kind = DiagnosticKind::Unresolved;
+  Diagnostic::builder(kind.code(), at)
+    .severity(kind.severity())
+    .message(format!("what `{}` stands for did not resolve", def.name()))
+    .help("correct the alias, and analyze again")
+    .build()
+}
+
+/// The report of a second `@repr(for:)` of `def`, at `at`, whose first, at `earlier`, names another type.
+fn routed_twice(def: Def<'_>, at: Location, earlier: Location) -> Diagnostic {
+  let kind = DiagnosticKind::Unsupported;
+  Diagnostic::builder(kind.code(), at)
+    .severity(kind.severity())
+    .message(format!(
+      "two `@repr(for:)` map `{}` to two Rust types, one of them through an alias",
+      def.name()
+    ))
+    .label(earlier, "the other")
+    .help("remove one of them")
+    .build()
 }
 
 /// Reads the route `text`, written at `at`, that maps `def`, reporting what refuses it.
@@ -523,12 +611,16 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
       complete_rust_type(cx, lower)
     }
     Position::Aliased(def) => {
-      report_unsupported(
-        cx,
-        def.location(),
-        "a type alias is not generated by this release",
-      );
-      None
+      let expr_id = def.aliased()?;
+      let ty = model.ty(model.type_expr(expr_id).ty());
+      if matches!(ty.kind(), TyKind::Unresolved) {
+        report_unresolved(cx, unresolved_location(model, expr_id));
+        return None;
+      }
+      // Each use has its own `Option`, or none. A bare parameter stands for its argument as it is.
+      let bare = matches!(ty.kind(), TyKind::Param(_));
+      let lower = map_ty(cx, ty.id(), expr_id, !bare, false)?;
+      complete_rust_type(cx, lower)
     }
     Position::Constant(def) => {
       let constant = def.constant()?;

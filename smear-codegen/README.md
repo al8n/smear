@@ -42,6 +42,11 @@ A union is an enum with a newtype variant for each member, in order: `union Sear
 is `enum SearchResult { User(User), Repo(Repo) }`. The variant of `Page<User>` is `PageUser`, and that of
 `[Int!]` is `IntList`. A default of a union is the variant of the member it is of.
 
+## Type aliases
+
+A type alias is a Rust alias of the same name, `type Ids = Vec<Utf8Bytes>` for `type Ids = [id!]`. The
+generated items write the type out. One that Rust cannot write is left out with a warning.
+
 ## Constants
 
 A constant is a function, and a `const` item too where its value can be one: `const LIMIT: Int = 10` is

@@ -74,6 +74,14 @@
 //!   schema's object does: the crate that includes the tree writes `impl Node for MyUser` where a bound
 //!   asks for it.
 //!
+//! # Type aliases
+//!
+//! A type alias is a Rust alias of its name, for Rust code to use: `type Ids = [id!]` is
+//! `type Ids = Vec<Utf8Bytes>`, without the nullness that each use has of its own. No generated item names
+//! one: a field's type is written out. One that Rust cannot write, such as one whose type does not read
+//! its type parameter, or one of a marker, is left out with a warning. `@repr(for:)` of an alias routes the
+//! definition it stands for, and a union's member written through one is named by it.
+//!
 //! # Unions
 //!
 //! A union is an enum with a newtype variant for each member, in order. A variant is named as its member

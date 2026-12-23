@@ -1057,19 +1057,3 @@ fn a_types_own_default_asks_for_nothing() {
     );
   }
 }
-
-#[test]
-fn an_alias_is_unsupported_where_it_is_defined() {
-  let text = "type Count = Int\ninput I { n: Count = 5 }\n";
-  let analysis = analyze(&[("schema.graphqlx", text)]);
-  let output = generate(&analysis, &waive_query_root());
-  assert!(output.file().is_none());
-  let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
-    panic!("not one report: {:#?}", output.diagnostics());
-  };
-  assert_eq!(report.code(), DiagnosticKind::Unsupported.code());
-  assert_eq!(
-    report.primary().span().map(|span| span.start()),
-    text.find("Count")
-  );
-}

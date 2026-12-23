@@ -4,7 +4,7 @@
 use std::{collections::BTreeSet, fmt::Display};
 
 use smear_compiler::graphqlx::{
-  Def, DefKind, Diagnostic, MemberId, TypeExpr, TypeExprKind, union_member_key,
+  Def, DefKind, Diagnostic, MemberId, TyKind, TypeExpr, union_member_key,
 };
 use syn::{Attribute, ExprPath, Ident, ext::IdentExt, parse_quote};
 use tokora::diagnostic::Location;
@@ -109,8 +109,9 @@ pub(crate) fn union_form(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Option<Form> {
     #[cfg(test)]
     crate::steps::tick();
     let written = model.type_expr(member);
-    match written.kind() {
-      TypeExprKind::Named(named) => match model.def(named.def()).kind() {
+    // By its type: a member may be written through an alias.
+    match model.ty(written.ty()).kind() {
+      TyKind::Named(named) => match model.def(named.def()).kind() {
         DefKind::Scalar | DefKind::Enum => {}
         DefKind::InputObject => {
           inputs = true;
@@ -132,7 +133,7 @@ pub(crate) fn union_form(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Option<Form> {
         }
         _ => lone = false,
       },
-      TypeExprKind::List(_) => {}
+      TyKind::List(_) => {}
       _ => lone = false,
     }
   }
@@ -196,7 +197,7 @@ pub(crate) fn skip() -> Attribute {
 /// The schema name of the object that `member` of a union holds, when a tag of `__typename` can
 /// name it: an object with no type parameter, held as its own struct.
 pub(crate) fn tagged_object<'a>(cx: &GenCx<'_, 'a>, member: TypeExpr<'a>) -> Option<&'a str> {
-  let TypeExprKind::Named(named) = member.kind() else {
+  let TyKind::Named(named) = cx.model().ty(member.ty()).kind() else {
     return None;
   };
   let id = named.def();
