@@ -10,13 +10,13 @@ const EMPTY: [Int!] = []
 
 const NONE: Int = null
 
-"A type, and a constant of its name."
+"A type, which a constant below is of."
 enum Color {
   RED
   GREEN
 }
 
-const Color: Color = GREEN
+const ACCENT: Color = GREEN
 
 input Page {
   limit: Int! @rust(name: "limit")

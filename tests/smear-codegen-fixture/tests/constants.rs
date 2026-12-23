@@ -22,7 +22,7 @@ fn a_function_answers_each_constant() {
   assert_eq!(app::sizes(), [1, 10]);
   assert!(app::empty().is_empty());
   assert_eq!(app::none(), None);
-  assert_eq!(app::color(), app::Color::Green);
+  assert_eq!(app::accent(), app::Color::Green);
   assert_eq!(app::first().limit(), 10);
   assert_eq!(app::moving().sizes(), &[1]);
 }
