@@ -7,6 +7,7 @@ use tokora::diagnostic::Diagnose;
 use crate::{
   GenCx, Item, Items,
   docs::{attribute, of_definition},
+  kinds::interior_mutable_allow_attr,
   values::Refused,
 };
 
@@ -55,10 +56,11 @@ pub(crate) fn default_constant(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
   else {
     return Items::new();
   };
+  let allow = interior_mutable_allow_attr(ty);
   Items::new()
     .with(Item::syn(
       at,
-      parse_quote!(#(#own)* pub const #item: #ty = #value;),
+      parse_quote!(#(#own)* #allow pub const #item: #ty = #value;),
     ))
     .with(Item::syn(
       at,
