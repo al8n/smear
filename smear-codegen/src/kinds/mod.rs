@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use smear_compiler::graphqlx::{Def, Diagnostic, Member, Model, Resolution, TyKind, ValueKind};
-use syn::{Attribute, Path, ext::IdentExt, parse_quote};
+use syn::{Attribute, Path, Type, ext::IdentExt, parse_quote};
 
 use crate::{
   DiagnosticKind, GenCx, Item, Place, RustType,
@@ -234,6 +234,12 @@ pub(crate) fn needs_snake_allow(name: &str) -> bool {
 /// immutable `Utf8Bytes` or `Bytes` (whose internal inline buffer uses `UnsafeCell<MaybeUninit>`).
 pub(crate) fn mutable_key_allow_attr() -> Attribute {
   parse_quote!(#[allow(clippy::mutable_key_type)])
+}
+
+/// `#[allow(clippy::declare_interior_mutable_const)]`, attached to a constant whose type, as it is
+/// written, mentions a packvec handle: a pointer with a count, which clippy takes for a cell.
+pub(crate) fn interior_mutable_allow_attr(ty: &Type) -> Option<Attribute> {
+  type_mentions_packvec(ty).then(|| parse_quote!(#[allow(clippy::declare_interior_mutable_const)]))
 }
 
 /// Whether `rt` contains a map or set keyed by a packvec byte/UTF-8 type (including routed scalar
