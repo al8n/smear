@@ -298,6 +298,9 @@ pub enum SourceStep {
 pub struct TestHandler {
   /// How often an operation began.
   pub begun: usize,
+  /// The most octets that `big` answers with, whatever its client asks for. The rows about the
+  /// longest result need it to have no bound.
+  pub big_max: Option<usize>,
   pub waiting: Vec<Waiting>,
   pub attached: Vec<Attached>,
   pub sources: Vec<Source>,
@@ -348,8 +351,8 @@ impl Resolve<'static, Bytes, TestSpace, RequestContext<TestApp>, Owned<Bytes>> f
           },
           _ => panic!("`n` has no default"),
         };
-        // A client names the length, so it has a bound.
-        Resolution::Value(TestValue::Text("x".repeat(n.min(300_000))))
+        let n = self.big_max.map_or(n, |most| n.min(most));
+        Resolution::Value(TestValue::Text("x".repeat(n)))
       }
       "tag" => {
         let tag = cx.context().head().header("X-Tag").unwrap_or_default();
