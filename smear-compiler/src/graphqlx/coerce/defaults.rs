@@ -54,7 +54,7 @@ use crate::graphqlx::{
 };
 
 use super::{
-  Coercion, Fields, Frame, FrameKey, ListLevels, MapTypes, ObjEnv, SetField,
+  Coercion, Fields, Frame, FrameKey, LoneLevels, MapTypes, ObjEnv, SetField,
   classify::{Ascribed, At, Class, Forbid, ObjectClass, Under, Variant},
   reading::Reading,
 };
@@ -829,9 +829,9 @@ impl Coercion<'_, '_, '_> {
         }
         Class::Map(types) => self.push_items(node, types, &mut stack),
         Class::Lone(element) => {
-          let ListLevels { element: under, .. } = self.list_levels(element);
-          if !self.is_list(under) {
-            stack.push(Against::of(node, Some(under)));
+          let LoneLevels { under, .. } = self.lone_levels(node, read, element)?;
+          if under.is_some() {
+            stack.push(Against::of(node, under));
           }
         }
         Class::Leaf(_)

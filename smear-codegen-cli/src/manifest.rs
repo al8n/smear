@@ -6,10 +6,10 @@ use std::{collections::BTreeSet, ops::Range};
 use serde::Deserialize;
 use smear_codegen::{
   BaseForm, BaseNames, CodegenOptions, Derives, DiagnosticKind as CodegenKind, ExternPackage,
-  InterfaceOptions,
+  InterfaceOptions, SerdeOptions,
   diagnostic::Code,
   fragment::{self, Fragment},
-  graphqlx::{DiagnosticKind, Layout, Limits, Options, Tier, schema},
+  graphqlx::{DiagnosticKind, IntegerArithmetic, Layout, Limits, Options, Tier, schema},
   syn::{Ident, Path},
 };
 use toml::Spanned;
@@ -214,6 +214,15 @@ fn analysis(written: Option<&RawAnalysis>) -> Options {
   if let Some(allow) = written.char_from_string {
     options = options.with_char_from_string(allow);
   }
+  if let Some(allow) = written.rounded_float_constants {
+    options = options.with_rounded_float_constants(allow);
+  }
+  if let Some(allow) = written.integer_operands_in_floats {
+    options = options.with_integer_operands_in_floats(allow);
+  }
+  if let Some(arithmetic) = written.integer_arithmetic {
+    options = options.with_integer_arithmetic(arithmetic.into());
+  }
   options
 }
 
@@ -353,6 +362,9 @@ fn options(written: &RawOutput, mistakes: &mut Mistakes<'_>) -> CodegenOptions {
   if let Some(display) = written.display {
     options = options.with_display(display);
   }
+  if let Some(serde) = &written.serde {
+    options = options.with_serde(Some(self::serde(serde, mistakes)));
+  }
   options
 }
 
@@ -471,6 +483,24 @@ fn interfaces(written: &RawInterfaces, mistakes: &mut Mistakes<'_>) -> Interface
   interfaces
 }
 
+/// How the output reads and writes serde's formats, the library's but for the keys `[output.serde]`
+/// writes.
+fn serde(written: &RawSerde, mistakes: &mut Mistakes<'_>) -> SerdeOptions {
+  let mut serde = SerdeOptions::new();
+  if let Some(on) = written.serialize {
+    serde = serde.with_serialize(on);
+  }
+  if let Some(on) = written.deserialize {
+    serde = serde.with_deserialize(on);
+  }
+  if let Some(path) = &written.path
+    && let Some(path) = mistakes.parsed::<Path>(path, "path")
+  {
+    serde = serde.with_path(path);
+  }
+  serde
+}
+
 /// The package whose items another crate holds, or nothing after a mistake.
 fn extern_package(written: &RawExtern, mistakes: &mut Mistakes<'_>) -> Option<ExternPackage> {
   let path = mistakes.parsed::<Path>(&written.path, "path")?;
@@ -542,6 +572,7 @@ struct RawOutput {
   default_impls: Option<bool>,
   schema_defaults: Option<bool>,
   display: Option<bool>,
+  serde: Option<RawSerde>,
 }
 
 /// `[output.base-names]`.
@@ -574,6 +605,15 @@ struct RawInterfaces {
   value_suffix: Option<Spanned<String>>,
 }
 
+/// `[output.serde]`, which turns the switch on.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawSerde {
+  serialize: Option<bool>,
+  deserialize: Option<bool>,
+  path: Option<Spanned<String>>,
+}
+
 /// One of `[[output.extern-packages]]`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -589,6 +629,9 @@ struct RawAnalysis {
   extern_collections_as_written: Option<bool>,
   judged_metadata: Option<bool>,
   char_from_string: Option<bool>,
+  rounded_float_constants: Option<bool>,
+  integer_operands_in_floats: Option<bool>,
+  integer_arithmetic: Option<RawArithmetic>,
   max_definitions: Option<u32>,
   max_modules: Option<u32>,
   max_module_depth: Option<u32>,
@@ -625,6 +668,25 @@ impl From<RawLayout> for Layout {
     match layout {
       RawLayout::Flat => Self::Flat,
       RawLayout::Directory => Self::Directory,
+    }
+  }
+}
+
+/// `integer-arithmetic`.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum RawArithmetic {
+  FinalValue,
+  EveryStep,
+  Rust,
+}
+
+impl From<RawArithmetic> for IntegerArithmetic {
+  fn from(arithmetic: RawArithmetic) -> Self {
+    match arithmetic {
+      RawArithmetic::FinalValue => Self::FinalValue,
+      RawArithmetic::EveryStep => Self::EveryStep,
+      RawArithmetic::Rust => Self::Rust,
     }
   }
 }
