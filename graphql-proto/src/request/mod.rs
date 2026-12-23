@@ -42,18 +42,28 @@
 //! [`ArgumentSource::SchemaDefault`] carries the default itself. The schema keeps each declared
 //! default twice: as [`DefaultKind`](smear_compiler::schema::DefaultKind)'s two bits — present,
 //! and null — which are all the validator and draft §6.4.1's decision read, and as the literal the
-//! default was declared with, which a [`DefaultValue`] reads. `proto` decides on the first and
+//! default was declared with, which a [`DefaultValue`](smear_compiler::schema::DefaultValue) reads.
+//! `proto` decides on the first and
 //! hands the driver the second, and building the driver's value from it is the driver's, as it is
 //! for a written literal. The view borrows the schema for as long as the request does, so a driver
 //! that keeps what it reads past that copies it, as it copies a variable's value.
 
+use core::fmt;
+
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::SimpleSpan;
 
-use smear_compiler::schema::{DefaultValue, PackedType, Schema, Sym, TypeId};
+#[cfg(target_has_atomic = "ptr")]
+use smear_compiler::schema::DefaultValue;
+use smear_compiler::schema::{PackedType, Schema, Sym, TypeId};
 use smear_parser::graphql::ast::{Field, InputValue, SelectionSet};
 
-use super::response::{FlatRun, Path, Slot};
+#[cfg(target_has_atomic = "ptr")]
+use super::hold::{Owned, OwnedRef, Ptr, Raw, StoredPtr, TOKEN};
+use super::{
+  hold::{Borrowed, Hold, Ref, Store, Token},
+  response::{FlatRun, Path, Slot},
+};
 
 /// The error types for the request.
 pub mod error;
@@ -123,10 +133,51 @@ impl ReqId {
 ///
 /// [`ArgumentSource::Variable`]'s payload. Built with [`new`](Self::new); edited in place with the
 /// `set_*` setters or by value with the `with_*` ones.
-#[derive(Debug, Clone, Copy)]
-pub struct NamedVariable<'a, V> {
-  pub(crate) name: &'a str,
-  pub(crate) value: V,
+#[allow(private_bounds)] // `Store` stays sealed inside `hold`; widening it would expose `StoredPtr`.
+pub struct NamedVariable<'h, V, St: Store<'h> = Ref<'h>> {
+  name: St::Stored<str>,
+  value: V,
+}
+
+#[allow(private_bounds)] // `Store` stays sealed inside `hold`.
+impl<'h, V: Clone, St: Store<'h>> Clone for NamedVariable<'h, V, St> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      name: self.name,
+      value: self.value.clone(),
+    }
+  }
+}
+
+#[allow(private_bounds)] // `Store` stays sealed inside `hold`.
+impl<'h, V: Copy, St: Store<'h>> Copy for NamedVariable<'h, V, St> {}
+
+#[allow(private_bounds)] // `Store` stays sealed inside `hold`.
+impl<'h, V: fmt::Debug, St: Store<'h>> fmt::Debug for NamedVariable<'h, V, St>
+where
+  St::Stored<str>: fmt::Debug,
+{
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("NamedVariable")
+      .field("name", &self.name)
+      .field("value", &self.value)
+      .finish()
+  }
+}
+
+impl<'h, V, St: Store<'h>> NamedVariable<'h, V, St> {
+  /// Creates a stored variable payload from a holder-kept name and the supplied value.
+  #[inline]
+  pub(crate) const fn from_stored(name: St::Stored<str>, value: V, _: Token) -> Self {
+    Self { name, value }
+  }
+
+  /// Returns the supplied value generically across storage markers.
+  #[inline]
+  pub(crate) const fn value_ref(&self) -> &V {
+    &self.value
+  }
 }
 
 impl<'a, V> NamedVariable<'a, V> {
@@ -198,11 +249,12 @@ impl<'a, V> NamedVariable<'a, V> {
 }
 
 /// Where an argument's value comes from, after draft §6.4.1 has decided.
-#[derive(Debug, IsVariant, Unwrap, TryUnwrap)]
+#[allow(private_bounds)] // `Store` stays sealed inside `hold`; widening it would expose `StoredPtr`.
+#[derive(IsVariant, Unwrap, TryUnwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
 #[non_exhaustive]
-pub enum ArgumentSource<'a, S, V> {
+pub enum ArgumentSource<'h, S: 'h, V, St: Store<'h> = Ref<'h>> {
   /// The document wrote a literal. It may still be the `null` literal — for a nullable argument
   /// that is an explicit null, which §6.4.1 step 5.f keeps distinct from an absent one.
   ///
@@ -224,7 +276,7 @@ pub enum ArgumentSource<'a, S, V> {
   /// vocabulary rather than the request's, so the driver matches them against its own SDL and a
   /// spelling that is not a `Name` matches nothing. That is the same refusal by a different route,
   /// and it is the driver's because the schema is.
-  Literal(&'a InputValue<S>),
+  Literal(St::Stored<InputValue<S>>),
   /// The document wrote `$name` and the request supplied a value for it: this value.
   ///
   /// # Why the value and not just the name
@@ -250,24 +302,75 @@ pub enum ArgumentSource<'a, S, V> {
   /// or a pooled buffer, is handed back inside the operation rather than at the end of it. A
   /// driver that needs it for longer takes its own copy while the request is readable, which the
   /// borrow already requires of anything read out of a [`FieldRequest`].
-  Variable(NamedVariable<'a, V>),
+  Variable(NamedVariable<'h, V, St>),
   /// No value reached the argument and the schema declares a default, so draft §6.4.1 step 5.b
   /// or 5.d says the default applies: this one, the literal the schema declared it with.
   ///
   /// It is the literal as written, as [`Literal`](Self::Literal)'s is, so coercing it to the
   /// argument's type is the driver's too. It borrows from the schema, not from the document.
-  SchemaDefault(DefaultValue<'a>),
+  SchemaDefault(St::Default),
+}
+
+#[allow(private_bounds)] // `Store` stays sealed inside `hold`.
+impl<'h, S: 'h, V: fmt::Debug, St: Store<'h>> fmt::Debug for ArgumentSource<'h, S, V, St>
+where
+  St::Stored<InputValue<S>>: fmt::Debug,
+  St::Stored<str>: fmt::Debug,
+  St::Default: fmt::Debug,
+{
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Literal(value) => f.debug_tuple("Literal").field(value).finish(),
+      Self::Variable(variable) => f.debug_tuple("Variable").field(variable).finish(),
+      Self::SchemaDefault(default) => f.debug_tuple("SchemaDefault").field(default).finish(),
+    }
+  }
 }
 
 /// One argument of a field request.
-#[derive(Debug)]
-pub struct Argument<'a, S, V> {
-  pub(super) name: &'a str,
-  pub(super) ty: PackedType,
-  pub(super) source: ArgumentSource<'a, S, V>,
+#[allow(private_bounds)] // `Store` stays sealed inside `hold`; widening it would expose `StoredPtr`.
+pub struct Argument<'h, S, V, St: Store<'h> = Ref<'h>> {
+  name: St::Stored<str>,
+  ty: PackedType,
+  source: ArgumentSource<'h, S, V, St>,
 }
 
-impl<'a, S, V> Argument<'a, S, V> {
+#[allow(private_bounds)] // `Store` stays sealed inside `hold`.
+impl<'h, S: 'h, V: fmt::Debug, St: Store<'h>> fmt::Debug for Argument<'h, S, V, St>
+where
+  St::Stored<InputValue<S>>: fmt::Debug,
+  St::Stored<str>: fmt::Debug,
+  St::Default: fmt::Debug,
+{
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Argument")
+      .field("name", &self.name)
+      .field("ty", &self.ty)
+      .field("source", &self.source)
+      .finish()
+  }
+}
+
+impl<'h, S: 'h, V, St: Store<'h>> Argument<'h, S, V, St> {
+  /// Builds an argument entry from holder-kept parts.
+  #[inline]
+  pub(crate) const fn from_parts(
+    name: St::Stored<str>,
+    ty: PackedType,
+    source: ArgumentSource<'h, S, V, St>,
+    _: Token,
+  ) -> Self {
+    Self { name, ty, source }
+  }
+
+  /// Returns the stored argument source generically across storage markers.
+  #[inline]
+  pub(crate) const fn stored_source(&self, _: Token) -> &ArgumentSource<'h, S, V, St> {
+    &self.source
+  }
+}
+
+impl<'a, S: 'a, V> Argument<'a, S, V> {
   /// Returns the argument's name, as the schema declares it.
   #[inline]
   pub const fn name(&self) -> &'a str {
@@ -287,29 +390,381 @@ impl<'a, S, V> Argument<'a, S, V> {
   }
 }
 
+/// A borrowed view of a variable's name and value, lent by an [`Owned`] executor's
+/// [`ArgumentSourceRef::Variable`].
+#[cfg(target_has_atomic = "ptr")]
+pub struct NamedVariableRef<'r, V> {
+  name: &'r str,
+  value: &'r V,
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<V> Clone for NamedVariableRef<'_, V> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<V> Copy for NamedVariableRef<'_, V> {}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<V: fmt::Debug> fmt::Debug for NamedVariableRef<'_, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("NamedVariableRef")
+      .field("name", &self.name)
+      .field("value", &self.value)
+      .finish()
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<'r, V> NamedVariableRef<'r, V> {
+  #[inline]
+  const fn new(name: &'r str, value: &'r V, _: Token) -> Self {
+    Self { name, value }
+  }
+
+  /// Returns the variable's name, without the `$`.
+  #[inline]
+  pub const fn name(&self) -> &'r str {
+    self.name
+  }
+
+  /// Returns the value, exactly as [`Values::variable`](super::Values::variable) returned it.
+  #[inline]
+  pub const fn value(&self) -> &'r V {
+    self.value
+  }
+}
+
+/// Where an argument's value comes from, lent by an [`Owned`] executor's [`ArgumentRef::source`].
+#[cfg(target_has_atomic = "ptr")]
+#[derive(IsVariant, Unwrap, TryUnwrap)]
+#[unwrap(ref, ref_mut)]
+#[try_unwrap(ref, ref_mut)]
+#[non_exhaustive]
+pub enum ArgumentSourceRef<'r, S, V> {
+  /// The document wrote a literal.
+  Literal(OwnedRef<'r, InputValue<S>>),
+  /// The document wrote `$name` and the request supplied a value for it.
+  Variable(NamedVariableRef<'r, V>),
+  /// No value reached the argument and the schema declares a default.
+  SchemaDefault(DefaultValue<'r>),
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S, V> Clone for ArgumentSourceRef<'_, S, V> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S, V> Copy for ArgumentSourceRef<'_, S, V> {}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S: fmt::Debug, V: fmt::Debug> fmt::Debug for ArgumentSourceRef<'_, S, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Literal(value) => f.debug_tuple("Literal").field(value).finish(),
+      Self::Variable(variable) => f.debug_tuple("Variable").field(variable).finish(),
+      Self::SchemaDefault(default) => f.debug_tuple("SchemaDefault").field(default).finish(),
+    }
+  }
+}
+
+/// One argument of an [`Owned`] executor's field request, loaded on read through its holder.
+#[cfg(target_has_atomic = "ptr")]
+pub struct ArgumentRef<'r, S: 'static, V> {
+  holder: &'r Owned<S>,
+  argument: &'r Argument<'static, S, V, Ptr>,
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S: 'static, V> Clone for ArgumentRef<'_, S, V> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S: 'static, V> Copy for ArgumentRef<'_, S, V> {}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S: 'static + fmt::Debug, V: fmt::Debug> fmt::Debug for ArgumentRef<'_, S, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ArgumentRef")
+      .field("name", &self.name())
+      .field("ty", &self.ty())
+      .field("source", &self.source())
+      .finish()
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<'r, S: 'static, V> ArgumentRef<'r, S, V> {
+  #[inline]
+  const fn new(holder: &'r Owned<S>, argument: &'r Argument<'static, S, V, Ptr>, _: Token) -> Self {
+    Self { holder, argument }
+  }
+
+  /// Returns the argument's name, as the schema declares it.
+  #[inline]
+  pub fn name(&self) -> &'r str {
+    Owned::<S>::get(self.holder.load(self.argument.name, TOKEN), TOKEN)
+  }
+
+  /// Returns the argument's declared type.
+  #[inline]
+  pub const fn ty(&self) -> PackedType {
+    self.argument.ty
+  }
+
+  /// Returns where the value comes from.
+  #[inline]
+  pub fn source(&self) -> ArgumentSourceRef<'r, S, V> {
+    match &self.argument.source {
+      ArgumentSource::Literal(literal) => {
+        ArgumentSourceRef::Literal(self.holder.load(*literal, TOKEN))
+      }
+      ArgumentSource::Variable(variable) => {
+        let name = Owned::<S>::get(self.holder.load(variable.name, TOKEN), TOKEN);
+        ArgumentSourceRef::Variable(NamedVariableRef::new(name, &variable.value, TOKEN))
+      }
+      ArgumentSource::SchemaDefault(at) => {
+        let default = self
+          .holder
+          .schema()
+          .input_default(at.args(), at.at() as usize)
+          .expect("a DefaultAt is minted only where the holder's own schema answered Some");
+        ArgumentSourceRef::SchemaDefault(default)
+      }
+    }
+  }
+}
+
+/// The surviving arguments of an [`Owned`] executor's field request or source field.
+#[cfg(target_has_atomic = "ptr")]
+pub struct Arguments<'r, S: 'static, V> {
+  holder: &'r Owned<S>,
+  arguments: &'r [Argument<'static, S, V, Ptr>],
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S: 'static, V> Clone for Arguments<'_, S, V> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S: 'static, V> Copy for Arguments<'_, S, V> {}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S: 'static + fmt::Debug, V: fmt::Debug> fmt::Debug for Arguments<'_, S, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_list().entries(self.iter()).finish()
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<'r, S: 'static, V> Arguments<'r, S, V> {
+  #[inline]
+  const fn new(
+    holder: &'r Owned<S>,
+    arguments: &'r [Argument<'static, S, V, Ptr>],
+    _: Token,
+  ) -> Self {
+    Self { holder, arguments }
+  }
+
+  /// Returns how many arguments survived draft §6.4.1.
+  #[inline]
+  pub const fn len(&self) -> usize {
+    self.arguments.len()
+  }
+
+  /// Returns whether no arguments survived draft §6.4.1.
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.arguments.is_empty()
+  }
+
+  /// Returns the argument at `index`, if present.
+  #[inline]
+  pub fn get(&self, index: usize) -> Option<ArgumentRef<'r, S, V>> {
+    self
+      .arguments
+      .get(index)
+      .map(|argument| ArgumentRef::new(self.holder, argument, TOKEN))
+  }
+
+  /// Iterates the surviving arguments in schema declaration order.
+  #[inline]
+  pub fn iter(
+    &self,
+  ) -> impl ExactSizeIterator<Item = ArgumentRef<'r, S, V>>
+  + DoubleEndedIterator
+  + core::iter::FusedIterator
+  + 'r {
+    let holder = self.holder;
+    self
+      .arguments
+      .iter()
+      .map(move |argument| ArgumentRef::new(holder, argument, TOKEN))
+  }
+}
+
+/// Every field that merged into a response key, lent by an [`Owned`] executor.
+#[cfg(target_has_atomic = "ptr")]
+pub struct Merged<'r, S: 'static> {
+  holder: &'r Owned<S>,
+  fields: &'r [StoredPtr<Field<S>>],
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S: 'static> Clone for Merged<'_, S> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S: 'static> Copy for Merged<'_, S> {}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S: 'static + fmt::Debug> fmt::Debug for Merged<'_, S> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_list().entries(self.iter()).finish()
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<'r, S: 'static> Merged<'r, S> {
+  #[inline]
+  const fn new(holder: &'r Owned<S>, fields: &'r [StoredPtr<Field<S>>], _: Token) -> Self {
+    Self { holder, fields }
+  }
+
+  /// Returns how many fields merged into this response key.
+  #[inline]
+  pub const fn len(&self) -> usize {
+    self.fields.len()
+  }
+
+  /// Returns whether the merged field list is empty.
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.fields.is_empty()
+  }
+
+  /// Returns the merged field at `index`, if present.
+  #[inline]
+  pub fn get(&self, index: usize) -> Option<OwnedRef<'r, Field<S>>> {
+    self
+      .fields
+      .get(index)
+      .map(|&field| self.holder.load(field, TOKEN))
+  }
+
+  /// Iterates every merged field in document order.
+  #[inline]
+  pub fn iter(
+    &self,
+  ) -> impl ExactSizeIterator<Item = OwnedRef<'r, Field<S>>>
+  + DoubleEndedIterator
+  + core::iter::FusedIterator
+  + 'r {
+    let holder = self.holder;
+    self
+      .fields
+      .iter()
+      .map(move |&field| holder.load(field, TOKEN))
+  }
+}
+
 /// A field the executor needs a value for.
 ///
 /// Handed out by [`poll_resolve`](super::Executor::poll_resolve) and answered with
 /// [`handle_resolved`](super::Executor::handle_resolved) or
 /// [`handle_field_error`](super::Executor::handle_field_error). Borrowed from the executor, so it
 /// must be consumed — or its [`id`](FieldRequest::id) kept — before the next call in.
-pub struct FieldRequest<'r, 'a, S, V> {
-  pub(super) id: ReqId,
-  pub(super) schema: &'r Schema,
-  pub(super) slots: &'r [Slot<V>],
-  pub(super) names: &'r str,
-  pub(super) name_spans: &'r [FlatRun],
-  pub(super) slot: u32,
-  pub(super) field: &'a Field<S>,
-  pub(super) merged: &'r [&'a Field<S>],
-  pub(super) field_sym: Sym,
-  pub(super) parent_type: TypeId,
-  pub(super) parent_value: &'r V,
-  pub(super) field_type: PackedType,
-  pub(super) arguments: &'r [Argument<'a, S, V>],
+///
+/// # Calling an accessor by path
+///
+/// `location`, `arguments`, `selection_set` and `merged` are each defined once per holder under one
+/// name: for a borrowed executor's request and, on targets with pointer-width atomics, for an owned
+/// one's. A method call, `request.arguments()`, takes the one for the request's holder. Where both
+/// exist, a path with no generic arguments, `FieldRequest::arguments(&request)`, leaves the holder
+/// open and is ambiguous. A turbofish settles it: `FieldRequest::<_, _>::arguments(&request)` takes
+/// the default, borrowed holder, and `FieldRequest::<_, _, Owned<_>>::arguments(&request)` names
+/// the owned one.
+pub struct FieldRequest<'r, 'h, S, V, H = Borrowed<'h, S>>
+where
+  H: Hold<'h, S> + 'r,
+{
+  id: ReqId,
+  holder: H::Lend<'r>,
+  schema: &'r Schema,
+  slots: &'r [Slot<V>],
+  names: &'r str,
+  name_spans: &'r [FlatRun],
+  slot: u32,
+  merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
+  field_sym: Sym,
+  parent_type: TypeId,
+  parent_value: &'r V,
+  field_type: PackedType,
+  arguments: &'r [Argument<'h, S, V, H::Store>],
 }
 
-impl<'r, 'a, S, V> FieldRequest<'r, 'a, S, V> {
+impl<'r, 'h, S, V, H> FieldRequest<'r, 'h, S, V, H>
+where
+  S: 'h,
+  H: Hold<'h, S> + 'r,
+{
+  /// Builds a field request from one executor's holder lend and state slices.
+  #[allow(clippy::too_many_arguments)]
+  #[inline]
+  pub(crate) const fn new(
+    id: ReqId,
+    holder: H::Lend<'r>,
+    schema: &'r Schema,
+    slots: &'r [Slot<V>],
+    names: &'r str,
+    name_spans: &'r [FlatRun],
+    slot: u32,
+    merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
+    field_sym: Sym,
+    parent_type: TypeId,
+    parent_value: &'r V,
+    field_type: PackedType,
+    arguments: &'r [Argument<'h, S, V, H::Store>],
+    _: Token,
+  ) -> Self {
+    Self {
+      id,
+      holder,
+      schema,
+      slots,
+      names,
+      name_spans,
+      slot,
+      merged,
+      field_sym,
+      parent_type,
+      parent_value,
+      field_type,
+      arguments,
+    }
+  }
+
   /// Returns the id to answer this request with.
   #[inline]
   pub const fn id(&self) -> ReqId {
@@ -358,7 +813,13 @@ impl<'r, 'a, S, V> FieldRequest<'r, 'a, S, V> {
   pub fn path(&self) -> Path<'r, V> {
     Path::new(self.slots, self.names, self.name_spans, self.slot)
   }
+}
 
+impl<'r, 'a, S, V> FieldRequest<'r, 'a, S, V, Borrowed<'a, S>>
+where
+  S: 'a,
+  'a: 'r,
+{
   /// Returns the span of the field draft §6.4 takes the name and arguments from.
   ///
   /// One span, and the *first* of possibly several: a response key that merged a group is as many
@@ -368,7 +829,11 @@ impl<'r, 'a, S, V> FieldRequest<'r, 'a, S, V> {
   /// [`Error::locations`](super::Error::locations).
   #[inline]
   pub fn location(&self) -> SimpleSpan {
-    *self.field.span()
+    *self
+      .merged
+      .first()
+      .expect("a field request carries at least one merged field")
+      .span()
   }
 
   /// Returns the arguments that survived draft §6.4.1.
@@ -396,7 +861,7 @@ impl<'r, 'a, S, V> FieldRequest<'r, 'a, S, V> {
   /// name and arguments from.
   #[inline]
   pub fn selection_set(&self) -> Option<&'a SelectionSet<S>> {
-    self.field.selection_set()
+    self.merged.first().and_then(|field| field.selection_set())
   }
 
   /// Returns every field that merged into this response key, in document order.
@@ -410,8 +875,48 @@ impl<'r, 'a, S, V> FieldRequest<'r, 'a, S, V> {
   }
 }
 
-impl<S, V> core::fmt::Debug for FieldRequest<'_, '_, S, V> {
-  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+#[cfg(target_has_atomic = "ptr")]
+impl<'r, S: 'static, V> FieldRequest<'r, 'static, S, V, Owned<S>> {
+  /// Returns the span of the field draft §6.4 takes the name and arguments from.
+  #[inline]
+  pub fn location(&self) -> SimpleSpan {
+    let &field = self
+      .merged
+      .first()
+      .expect("a field request carries at least one merged field");
+    *self.holder.load(field, TOKEN).span()
+  }
+
+  /// Returns the arguments that survived draft §6.4.1.
+  #[inline]
+  pub const fn arguments(&self) -> Arguments<'r, S, V> {
+    Arguments::new(self.holder, self.arguments, TOKEN)
+  }
+
+  /// Returns the field's own selection set, if it has one.
+  #[inline]
+  pub fn selection_set(&self) -> Option<OwnedRef<'r, SelectionSet<S>>> {
+    let &field = self.merged.first()?;
+    Owned::<S>::project_opt(
+      self.holder.load(field, TOKEN),
+      |field| field.selection_set(),
+      TOKEN,
+    )
+  }
+
+  /// Returns every field that merged into this response key, in document order.
+  #[inline]
+  pub const fn merged(&self) -> Merged<'r, S> {
+    Merged::new(self.holder, self.merged, TOKEN)
+  }
+}
+
+impl<'r, 'h, S, V, H> fmt::Debug for FieldRequest<'r, 'h, S, V, H>
+where
+  S: 'h,
+  H: Hold<'h, S> + 'r,
+{
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("FieldRequest")
       .field("id", &self.id)
       .field("parent_type", &self.parent_type())
@@ -452,18 +957,63 @@ impl<S, V> core::fmt::Debug for FieldRequest<'_, '_, S, V> {
 /// declared name and an alias is nowhere in this type. That matches [`FieldRequest::name`], and for
 /// the same reason: the alias is a response key, and a resolver is not being asked about a
 /// response.
-pub struct SourceField<'r, 'a, S, V> {
-  pub(super) schema: &'r Schema,
-  pub(super) field: &'a Field<S>,
-  pub(super) merged: &'r [&'a Field<S>],
-  pub(super) field_sym: Sym,
-  pub(super) parent_type: TypeId,
-  pub(super) parent_value: &'r V,
-  pub(super) field_type: PackedType,
-  pub(super) arguments: &'r [Argument<'a, S, V>],
+///
+/// # Calling an accessor by path
+///
+/// As on [`FieldRequest`], `location`, `arguments` and `merged` are each defined once per holder
+/// under one name. A method call, `source_field.arguments()`, takes the one for its holder. Where
+/// both holders exist, a path with no generic arguments, `SourceField::arguments(&source_field)`,
+/// is ambiguous. A turbofish settles it: `SourceField::<_, _>::arguments(&source_field)` takes the
+/// default, borrowed holder, and `SourceField::<_, _, Owned<_>>::arguments(&source_field)` names
+/// the owned one.
+pub struct SourceField<'r, 'h, S, V, H = Borrowed<'h, S>>
+where
+  H: Hold<'h, S> + 'r,
+{
+  holder: H::Lend<'r>,
+  schema: &'r Schema,
+  field: <H::Store as Store<'h>>::Stored<Field<S>>,
+  merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
+  field_sym: Sym,
+  parent_type: TypeId,
+  parent_value: &'r V,
+  field_type: PackedType,
+  arguments: &'r [Argument<'h, S, V, H::Store>],
 }
 
-impl<'r, 'a, S, V> SourceField<'r, 'a, S, V> {
+impl<'r, 'h, S, V, H> SourceField<'r, 'h, S, V, H>
+where
+  S: 'h,
+  H: Hold<'h, S> + 'r,
+{
+  /// Builds a subscription source field lend from one executor's holder lend and state slices.
+  #[allow(clippy::too_many_arguments)]
+  #[inline]
+  pub(crate) const fn new(
+    holder: H::Lend<'r>,
+    schema: &'r Schema,
+    field: <H::Store as Store<'h>>::Stored<Field<S>>,
+    merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
+    field_sym: Sym,
+    parent_type: TypeId,
+    parent_value: &'r V,
+    field_type: PackedType,
+    arguments: &'r [Argument<'h, S, V, H::Store>],
+    _: Token,
+  ) -> Self {
+    Self {
+      holder,
+      schema,
+      field,
+      merged,
+      field_sym,
+      parent_type,
+      parent_value,
+      field_type,
+      arguments,
+    }
+  }
+
   /// Returns draft §6.2.3.1's `fieldName`: the field's name as the schema declares it, unaffected
   /// by an alias.
   #[inline]
@@ -500,7 +1050,13 @@ impl<'r, 'a, S, V> SourceField<'r, 'a, S, V> {
   pub const fn parent_value(&self) -> &'r V {
     self.parent_value
   }
+}
 
+impl<'r, 'a, S, V> SourceField<'r, 'a, S, V, Borrowed<'a, S>>
+where
+  S: 'a,
+  'a: 'r,
+{
   /// Returns draft §6.2.3.1 step 8's `argumentValues`: the arguments that survived §6.4.1.
   ///
   /// The guarantee is [`FieldRequest::arguments`]', with one difference in what a failure means.
@@ -538,8 +1094,33 @@ impl<'r, 'a, S, V> SourceField<'r, 'a, S, V> {
   }
 }
 
-impl<S, V> core::fmt::Debug for SourceField<'_, '_, S, V> {
-  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+#[cfg(target_has_atomic = "ptr")]
+impl<'r, S: 'static, V> SourceField<'r, 'static, S, V, Owned<S>> {
+  /// Returns draft §6.2.3.1 step 8's `argumentValues`: the arguments that survived §6.4.1.
+  #[inline]
+  pub const fn arguments(&self) -> Arguments<'r, S, V> {
+    Arguments::new(self.holder, self.arguments, TOKEN)
+  }
+
+  /// Returns the span of the field draft §6.2.3.1 takes the name and arguments from.
+  #[inline]
+  pub fn location(&self) -> SimpleSpan {
+    *self.holder.load(self.field, TOKEN).span()
+  }
+
+  /// Returns every field that merged into the source field's response key, in document order.
+  #[inline]
+  pub const fn merged(&self) -> Merged<'r, S> {
+    Merged::new(self.holder, self.merged, TOKEN)
+  }
+}
+
+impl<'r, 'h, S, V, H> fmt::Debug for SourceField<'r, 'h, S, V, H>
+where
+  S: 'h,
+  H: Hold<'h, S> + 'r,
+{
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("SourceField")
       .field("name", &self.name())
       .field("parent_type", &self.parent_type())

@@ -436,6 +436,9 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
+// Outside its tests, all of this crate's `unsafe` is in `hold`, and the compiler holds it there:
+// that module and the test-only counting allocator in `response` are the two items that allow it.
+#![deny(unsafe_code)]
 
 // The alloc-as-std alias: the crate's files spell their allocations `std::boxed::Box`, which
 // resolves to `alloc` in a `no_std` build with `alloc` and to the real `std` in a `std` build.
@@ -474,6 +477,11 @@ mod execute;
 #[cfg(any(feature = "std", feature = "alloc"))]
 mod extensions;
 #[cfg(any(feature = "std", feature = "alloc"))]
+#[allow(unsafe_code)]
+mod hold;
+#[cfg(any(feature = "std", feature = "alloc"))]
+mod operation;
+#[cfg(any(feature = "std", feature = "alloc"))]
 mod request;
 
 #[cfg(any(feature = "std", feature = "alloc"))]
@@ -485,7 +493,22 @@ mod values;
 
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub mod coerce;
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub mod cost;
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub mod json;
+
+// Pointer-width atomics as well as a heap tier: a session's ops own their schema and document
+// through `Arc`s.
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub mod session;
 
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
@@ -503,6 +526,18 @@ pub use execute::{
 pub use extensions::{Ceiling, Extensions, ExtensionsIter, Full};
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use hold::{Borrowed, Hold, Ref};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use hold::{NotUtf8, Owned, OwnedRef};
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use operation::get_operation;
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use request::{
   Argument, ArgumentSource, FieldRequest, NamedVariable, ReqId, SourceField,
   error::{
@@ -510,6 +545,12 @@ pub use request::{
     TooLarge,
   },
 };
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use request::{ArgumentRef, ArgumentSourceRef, Arguments, Merged, NamedVariableRef};
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use response::{Ancestors, Children, INLINE_SEGMENTS, Node, Path, PathIter, Segment};

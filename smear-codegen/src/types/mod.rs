@@ -12,7 +12,7 @@ use tokora::diagnostic::Location;
 
 use crate::{
   DiagnosticKind, GenCx, Generator, Place, Plan, Position, RustType, TypeInfo,
-  externs::unsteady_scalar,
+  externs::{unsteady_held, unsteady_scalar},
   facts::Facts,
   held::Spelling,
   outline::{Outline, package_of},
@@ -302,7 +302,15 @@ fn read_held(
       }
       Spelling::Type(spelled) => {
         let text = spelled.to_token_stream().to_string();
-        let parsed = read_route(cx, def, &text, def.location(), tree);
+        let mut parsed = read_route(cx, def, &text, def.location(), tree);
+        let report = match &parsed {
+          ParsedRoute::Ok(route) => unsteady_held(def, route),
+          ParsedRoute::Invalid => None,
+        };
+        if let Some(report) = report {
+          cx.report(report);
+          parsed = ParsedRoute::Invalid;
+        }
         (parsed, compact(&text))
       }
     };

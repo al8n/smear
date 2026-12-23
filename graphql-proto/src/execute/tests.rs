@@ -213,22 +213,27 @@ fn a_drained_subtree_is_not_walked_again() {
   executor.handle_field_error(inner, "boom");
 
   let root = 0;
-  let nest_slot = executor.slots[root].first_child;
-  let bulk_slot = executor.slots[nest_slot as usize].first_child;
-  let drained = executor.slots[bulk_slot as usize].first_child;
-  let planted = executor.slots[drained as usize].first_child;
-  assert!(
-    executor.slots[drained as usize].discarded,
-    "the failing cell is discarded"
-  );
-  assert!(
-    executor.slots[planted as usize].discarded,
-    "and so is every slot under it, which is what a later discard stops at"
-  );
-  assert!(
-    matches!(executor.slots[planted as usize].state, State::Null),
-    "the cell's own discard emptied it"
-  );
+  let (nest_slot, bulk_slot, drained, planted) = {
+    let slots = &executor.split_ref().1.slots;
+    let nest_slot = slots[root].first_child;
+    let bulk_slot = slots[nest_slot as usize].first_child;
+    let drained = slots[bulk_slot as usize].first_child;
+    let planted = slots[drained as usize].first_child;
+    assert!(
+      slots[drained as usize].discarded,
+      "the failing cell is discarded"
+    );
+    assert!(
+      slots[planted as usize].discarded,
+      "and so is every slot under it, which is what a later discard stops at"
+    );
+    assert!(
+      matches!(slots[planted as usize].state, State::Null),
+      "the cell's own discard emptied it"
+    );
+    (nest_slot, bulk_slot, drained, planted)
+  };
+  let _ = (nest_slot, bulk_slot);
 
   // The remaining cells complete normally, and then `nest` is nulled over the top of the drained
   // one.
@@ -236,16 +241,17 @@ fn a_drained_subtree_is_not_walked_again() {
     let id = request.id();
     executor.handle_resolved(&mut space, id, Value::Text);
   }
-  executor.slots[planted as usize].state = State::Leaf(Value::Text);
+  executor.split().1.slots[planted as usize].state = State::Leaf(Value::Text);
   executor.handle_field_error(outer, "boom");
 
+  let slots = &executor.split_ref().1.slots;
   assert!(
-    matches!(executor.slots[planted as usize].state, State::Leaf(_)),
+    matches!(slots[planted as usize].state, State::Leaf(_)),
     "nulling `nest` walked over the drained cell and not through it"
   );
-  let live = executor.slots[drained as usize].next_sibling;
+  let live = slots[drained as usize].next_sibling;
   assert!(
-    matches!(executor.slots[live as usize].state, State::Null),
+    matches!(slots[live as usize].state, State::Null),
     "while the cells that still held values were emptied"
   );
 
@@ -328,17 +334,18 @@ fn collection_scratch_cannot_outgrow_the_ceiling_that_refuses_it() {
     "the root's selection set is refused for metadata, which is the point of the fixture"
   );
 
+  let scratch = &executor.split_ref().1.scratch;
   assert!(
-    executor.scratch.fields.capacity() <= CAPACITY_BOUND,
+    scratch.fields.capacity() <= CAPACITY_BOUND,
     "the staging buffer grew to {} entries against a ceiling that admits four; before the charge \
      it followed the {WIDTH}-wide selection set instead of the ceiling that refused it",
-    executor.scratch.fields.capacity()
+    scratch.fields.capacity()
   );
   assert!(
-    executor.scratch.groups_capacity() <= CAPACITY_BOUND,
+    scratch.groups_capacity() <= CAPACITY_BOUND,
     "groups grows at most one per selection, so bounding the selections bounds it — {} says \
      otherwise",
-    executor.scratch.groups_capacity()
+    scratch.groups_capacity()
   );
 }
 
@@ -2480,19 +2487,20 @@ fn a_withheld_top_level_field_is_in_the_tree_and_reads_as_null() {
     "`first.text`, never answered"
   );
 
-  let withheld = executor.serial_next;
+  let (_, state) = executor.split_ref();
+  let withheld = state.serial_next;
   assert_ne!(withheld, NONE, "`second` is parked on the withheld cursor");
   assert!(
-    matches!(executor.slots[withheld as usize].state, State::Ready),
+    matches!(state.slots[withheld as usize].state, State::Ready),
     "and it is still `Ready`: withholding is a cut on `next_ready` and nothing else"
   );
 
   const ROOT: u32 = 0;
   let Node::Object(mut fields) = node(
-    executor.schema,
-    &executor.slots,
-    executor.interner.names(),
-    executor.interner.spans(),
+    &schema,
+    &state.slots,
+    state.interner.names(),
+    state.interner.spans(),
     ROOT,
   ) else {
     panic!("the root is an object")
@@ -2545,7 +2553,7 @@ enum Discharge {
 impl Discharge {
   const fn statement(self) -> &'static str {
     match self {
-      Self::OnEntry => "self.on_entry();",
+      Self::OnEntry => "state.on_entry();",
     }
   }
 }
@@ -2607,9 +2615,9 @@ impl Guard {
 
   const fn field(self) -> &'static str {
     match self {
-      Self::Started => "self.started",
-      Self::Delivered => "self.delivered",
-      Self::Stream => "self.phase",
+      Self::Started => "state.started",
+      Self::Delivered => "state.delivered",
+      Self::Stream => "state.phase",
     }
   }
 
@@ -2931,20 +2939,25 @@ fn entry_points(text: &str) -> std::vec::Vec<Entry<'_>> {
   found
 }
 
-/// Returns whether `body`'s first statement is `statement`.
+/// Returns whether `body` splits the executor first and then opens with `statement`.
 ///
-/// "Before it does anything else" is the obligation's actual wording, so first is what is checked
-/// rather than merely present. Line comments are skipped because the release call is often
-/// introduced by one.
+/// "Before it does anything else" is the obligation's actual wording, so `self.split()` followed
+/// immediately by `statement` is what is checked rather than merely present. Line comments are
+/// skipped because the release call is often introduced by one.
 fn opens_with(body: &str, statement: &str) -> bool {
-  for line in body.lines() {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with("//") {
-      continue;
-    }
-    return line == statement;
+  let mut lines = body
+    .lines()
+    .map(str::trim)
+    .filter(|line| !line.is_empty() && !line.starts_with("//"));
+  let Some(first) = lines.next() else {
+    return false;
+  };
+  let splits =
+    first == "let (holder, state) = self.split();" || first == "let (_, state) = self.split();";
+  if !splits {
+    return false;
   }
-  false
+  lines.next() == Some(statement)
 }
 
 /// Returns the phase flags `body` **reads**, which is not the same as the ones it mentions.
@@ -3513,6 +3526,8 @@ fn an_accepted_map_retains_no_capacity_the_executor_never_authorised() {
     .expect("nothing it reports is over a ceiling");
 
   let retained = executor
+    .split_ref()
+    .1
     .extensions
     .as_ref()
     .expect("the map was accepted")
@@ -3580,6 +3595,8 @@ fn a_map_taken_back_and_regrown_re_enters_through_the_same_gate() {
     .set_extensions(back)
     .expect("one entry again, under four");
   let retained = executor
+    .split_ref()
+    .1
     .extensions
     .as_ref()
     .expect("the map was accepted")
@@ -3740,7 +3757,7 @@ fn a_map_over_this_executors_ceilings_comes_back_and_the_error_is_still_recorded
       "the map over the {ceiling} ceiling came back whole"
     );
     assert!(
-      executor.error_extensions.is_empty(),
+      executor.split_ref().1.error_extensions.is_empty(),
       "a map refused over the {ceiling} ceiling was retained anyway"
     );
 
@@ -3783,9 +3800,13 @@ fn a_stale_id_records_nothing_and_hands_the_map_back() {
   refused_as_stale(&mut executor, text, "abandoned");
   // An id already answered.
   refused_as_stale(&mut executor, must, "answered");
-  assert_eq!(executor.errors.len(), 1, "a stale answer recorded an error");
   assert_eq!(
-    executor.error_extensions.len(),
+    executor.split_ref().1.errors.len(),
+    1,
+    "a stale answer recorded an error"
+  );
+  assert_eq!(
+    executor.split_ref().1.error_extensions.len(),
     1,
     "a stale answer attached a map"
   );
@@ -3797,11 +3818,11 @@ fn a_stale_id_records_nothing_and_hands_the_map_back() {
     .expect("a second operation resolves");
   refused_as_stale(&mut executor, nest, "earlier");
   assert!(
-    executor.errors.is_empty(),
+    executor.split_ref().1.errors.is_empty(),
     "an earlier operation's id recorded an error"
   );
   assert!(
-    executor.error_extensions.is_empty(),
+    executor.split_ref().1.error_extensions.is_empty(),
     "an earlier operation's id attached a map"
   );
 }
@@ -3966,7 +3987,7 @@ fn a_map_emptied_under_laxer_ceilings_is_re_derived_on_the_error_path() {
     .handle_field_error_with(plain, "no", map)
     .expect("nothing the map reports is over a ceiling");
 
-  let retained = executor.error_extensions[0].capacity();
+  let retained = executor.split_ref().1.error_extensions[0].capacity();
   assert!(
     retained as u64 <= u64::from(CEILING),
     "the executor is holding room for {retained} entries for one empty map under a ceiling of \
@@ -4726,7 +4747,7 @@ fn coerced_arguments_never_outgrow_one_fields_declared_arguments() {
     "one draft §6.4.1 refusal per alias, which is what put the twelve candidates in one call"
   );
 
-  let held = executor.scratch_args.capacity();
+  let held = executor.split_ref().1.scratch_args.capacity();
   assert!(
     held <= 2 * WIDEST.max(4),
     "`scratch_args` is holding {held} after twelve refused coercions, against a schema whose \
@@ -5537,4 +5558,1697 @@ fn the_declared_factor_is_bounded_at_the_schema_and_not_at_the_ledger() {
     "a field past `MAX_FIELD_ARGUMENTS` was refused for some other reason: {:?}",
     refused.kinds()
   );
+}
+
+// ---------------------------------------------------------------------------------------
+// Owned holder parity, lends, and Send/Sync bounds
+// ---------------------------------------------------------------------------------------
+
+#[cfg(target_has_atomic = "ptr")]
+mod owned_support {
+  use std::{string::String, sync::Arc, vec::Vec};
+
+  use bytes_1::Bytes;
+  use smear_compiler::schema::{DefaultValue, Schema};
+  use smear_parser::{
+    graphql::{
+      GraphQL, Syntactic,
+      ast::{ExecutableDocument, InputValue, TypeSystemDocument},
+      error::GraphqlErrors,
+      syntactic::{GraphqlLexer, executable_document, type_system_document},
+    },
+    lexer::tokora::{Parse as _, Parser},
+  };
+  use tokora::{span::AsSpan, utils::IntoComponents as _};
+
+  use crate::{
+    ArgumentSource, ArgumentSourceRef, Executor, Leaf, Owned, Values, json::write_response_with,
+  };
+
+  /// Moves a value by value through a function boundary so Stacked Borrows retags aggregates.
+  #[inline(never)]
+  pub(super) fn pass<T>(value: T) -> T {
+    value
+  }
+
+  /// Moves an owned executor through a slab reallocation and then by value through a call.
+  pub(super) fn move_owned<S: 'static, V: Values>(
+    executor: Executor<'static, S, V, Owned<S>>,
+  ) -> Executor<'static, S, V, Owned<S>> {
+    let mut slab = Vec::with_capacity(1);
+    slab.push(Some(executor));
+    for _ in 0..4 {
+      slab.push(None);
+    }
+    pass(slab.swap_remove(0).expect("executor stays placed"))
+  }
+
+  pub(super) fn build_schema(sdl: &str) -> Arc<Schema> {
+    let doc = Parser::with_parser::<
+      GraphqlLexer<'_, str>,
+      TypeSystemDocument<&str>,
+      GraphqlErrors<&str>,
+      _,
+      GraphQL,
+    >(type_system_document)
+    .parse_str(sdl)
+    .expect("the SDL parses");
+    Arc::new(Schema::build(&doc).expect("the SDL builds"))
+  }
+
+  pub(super) fn parse_str_doc(source: &'static str) -> ExecutableDocument<&'static str> {
+    Parser::with_parser::<
+      GraphqlLexer<'_, str>,
+      ExecutableDocument<&str>,
+      GraphqlErrors<&str>,
+      _,
+      GraphQL,
+    >(executable_document)
+    .parse_str(source)
+    .expect("the query parses")
+  }
+
+  pub(super) fn parse_bytes_doc(source: &Bytes) -> ExecutableDocument<Bytes> {
+    Syntactic::new()
+      .executable_document(source, &mut ())
+      .expect("the query parses over Bytes")
+      .into_components()
+      .document
+  }
+
+  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+  pub(super) enum ParityValue {
+    Root,
+    Int(i32),
+    Str(&'static str),
+    Obj(&'static str),
+    List(&'static [ParityValue]),
+  }
+
+  pub(super) struct ParitySpace {
+    pub(super) var_int: Option<i32>,
+  }
+
+  impl Values for ParitySpace {
+    type Value = ParityValue;
+
+    fn is_null(&self, _: &ParityValue) -> bool {
+      false
+    }
+
+    fn as_bool(&self, _: &ParityValue) -> Option<bool> {
+      None
+    }
+
+    fn as_str<'a>(&'a self, value: &'a ParityValue) -> Option<&'a str> {
+      match *value {
+        ParityValue::Str(text) => Some(text),
+        _ => None,
+      }
+    }
+
+    fn list_len(&self, value: &ParityValue) -> Option<usize> {
+      match *value {
+        ParityValue::List(items) => Some(items.len()),
+        _ => None,
+      }
+    }
+
+    fn list_item(&mut self, value: &ParityValue, index: usize) -> ParityValue {
+      match *value {
+        ParityValue::List(items) => items[index],
+        _ => ParityValue::Int(0),
+      }
+    }
+
+    fn type_name<'a>(&'a self, value: &'a ParityValue) -> Option<&'a str> {
+      match *value {
+        ParityValue::Obj(name) => Some(name),
+        _ => None,
+      }
+    }
+
+    fn coerce_leaf(&mut self, value: ParityValue, _: Leaf<'_>) -> Option<ParityValue> {
+      Some(value)
+    }
+
+    fn variable(&mut self, name: &str) -> Option<ParityValue> {
+      (name == "v").then_some(self.var_int?).map(ParityValue::Int)
+    }
+  }
+
+  pub(super) fn render_response(
+    response: &crate::Response<'_, ParityValue>,
+    source: &str,
+  ) -> Vec<u8> {
+    let mut out = String::new();
+    write_response_with(&mut out, response, source, |value, json| match *value {
+      ParityValue::Int(n) => json.int_leaf(i64::from(n)),
+      ParityValue::Str(s) => json.string(s),
+      ParityValue::Root | ParityValue::Obj(_) | ParityValue::List(_) => json.null(),
+    })
+    .expect("JSON writer succeeds");
+    out.into_bytes()
+  }
+
+  #[derive(Debug, PartialEq, Eq)]
+  pub(super) enum CapturedArgSource {
+    Literal(tokora::SimpleSpan, Vec<u8>),
+    Variable(String, ParityValue),
+    SchemaDefault(String),
+  }
+
+  #[derive(Debug, PartialEq, Eq)]
+  pub(super) struct CapturedArg {
+    pub(super) name: String,
+    pub(super) ty: smear_compiler::schema::PackedType,
+    pub(super) source: CapturedArgSource,
+  }
+
+  #[derive(Debug, PartialEq, Eq)]
+  pub(super) struct CapturedLend {
+    pub(super) name: String,
+    pub(super) parent_type: String,
+    pub(super) field_type: smear_compiler::schema::PackedType,
+    pub(super) parent_value: ParityValue,
+    pub(super) location: tokora::SimpleSpan,
+    pub(super) selection_set: Option<(tokora::SimpleSpan, usize)>,
+    pub(super) merged: Vec<(Vec<u8>, tokora::SimpleSpan)>,
+    pub(super) arguments: Vec<CapturedArg>,
+    pub(super) path: String,
+  }
+
+  fn describe_default(default: DefaultValue<'_>) -> String {
+    std::format!("{default:?}")
+  }
+
+  fn input_value_bytes<S: AsRef<[u8]>>(value: &InputValue<S>) -> Vec<u8> {
+    match value {
+      InputValue::Int(v) => v.source().as_ref().to_vec(),
+      InputValue::Float(v) => v.source().as_ref().to_vec(),
+      InputValue::String(v) => v.source().as_ref().to_vec(),
+      InputValue::Boolean(v) => {
+        if v.value() {
+          b"true".to_vec()
+        } else {
+          b"false".to_vec()
+        }
+      }
+      InputValue::Enum(v) => v.source().as_ref().to_vec(),
+      InputValue::Variable(v) => v.name().source().as_ref().to_vec(),
+      InputValue::Null(_) => b"null".to_vec(),
+      InputValue::List(_) => b"list".to_vec(),
+      InputValue::Object(_) => b"object".to_vec(),
+    }
+  }
+
+  pub(super) fn capture_borrowed_request<'a, S: AsRef<[u8]> + 'a>(
+    request: &crate::FieldRequest<'_, 'a, S, ParityValue>,
+  ) -> CapturedLend {
+    let args = request.arguments();
+    let mut captured_args = Vec::with_capacity(args.len());
+    for (index, arg) in args.iter().enumerate() {
+      assert!(args.get(index).is_some());
+      let source = match arg.source() {
+        ArgumentSource::Literal(val) => {
+          CapturedArgSource::Literal(*val.as_span(), input_value_bytes(val))
+        }
+        ArgumentSource::Variable(v) => {
+          CapturedArgSource::Variable(String::from(v.name()), *v.value())
+        }
+        ArgumentSource::SchemaDefault(def) => {
+          CapturedArgSource::SchemaDefault(describe_default(*def))
+        }
+      };
+      captured_args.push(CapturedArg {
+        name: String::from(arg.name()),
+        ty: arg.ty(),
+        source,
+      });
+    }
+    assert!(args.get(args.len()).is_none());
+
+    let merged = request.merged();
+    let mut captured_merged = Vec::with_capacity(merged.len());
+    for (index, field) in merged.iter().enumerate() {
+      assert!(merged.get(index).is_some());
+      captured_merged.push((field.name().source().as_ref().to_vec(), *field.span()));
+    }
+    assert!(merged.get(merged.len()).is_none());
+
+    CapturedLend {
+      name: String::from(request.name()),
+      parent_type: String::from(request.parent_type()),
+      field_type: request.field_type(),
+      parent_value: *request.parent_value(),
+      location: request.location(),
+      selection_set: request
+        .selection_set()
+        .map(|set| (*set.span(), set.selections().len())),
+      merged: captured_merged,
+      arguments: captured_args,
+      path: std::format!("{}", request.path()),
+    }
+  }
+
+  pub(super) fn capture_owned_request<S: AsRef<[u8]> + 'static>(
+    request: &crate::FieldRequest<'_, 'static, S, ParityValue, Owned<S>>,
+  ) -> CapturedLend {
+    let args = request.arguments();
+    assert_eq!(args.is_empty(), args.iter().next().is_none());
+    let mut captured_args = Vec::with_capacity(args.len());
+    for (index, arg) in args.iter().enumerate() {
+      let by_index = args.get(index).expect("in-bounds index yields Some");
+      assert_eq!(by_index.name(), arg.name());
+      assert_eq!(by_index.ty(), arg.ty());
+      let source = match arg.source() {
+        ArgumentSourceRef::Literal(val) => {
+          CapturedArgSource::Literal(*val.as_span(), input_value_bytes(&val))
+        }
+        ArgumentSourceRef::Variable(v) => {
+          CapturedArgSource::Variable(String::from(v.name()), *v.value())
+        }
+        ArgumentSourceRef::SchemaDefault(def) => {
+          CapturedArgSource::SchemaDefault(describe_default(def))
+        }
+      };
+      captured_args.push(CapturedArg {
+        name: String::from(arg.name()),
+        ty: arg.ty(),
+        source,
+      });
+    }
+    assert!(args.get(args.len()).is_none());
+
+    let merged = request.merged();
+    assert_eq!(merged.is_empty(), merged.iter().next().is_none());
+    let mut captured_merged = Vec::with_capacity(merged.len());
+    for (index, field) in merged.iter().enumerate() {
+      let by_index = merged
+        .get(index)
+        .expect("in-bounds merged index yields Some");
+      assert_eq!(*by_index.span(), *field.span());
+      captured_merged.push((field.name().source().as_ref().to_vec(), *field.span()));
+    }
+    assert!(merged.get(merged.len()).is_none());
+
+    CapturedLend {
+      name: String::from(request.name()),
+      parent_type: String::from(request.parent_type()),
+      field_type: request.field_type(),
+      parent_value: *request.parent_value(),
+      location: request.location(),
+      selection_set: request
+        .selection_set()
+        .map(|set| (*set.span(), set.selections().len())),
+      merged: captured_merged,
+      arguments: captured_args,
+      path: std::format!("{}", request.path()),
+    }
+  }
+
+  pub(super) fn capture_borrowed_source_field<'a, S: AsRef<[u8]> + 'a>(
+    source_field: &crate::SourceField<'_, 'a, S, ParityValue>,
+  ) -> CapturedLend {
+    let args = source_field.arguments();
+    let mut captured_args = Vec::with_capacity(args.len());
+    for arg in args.iter() {
+      let source = match arg.source() {
+        ArgumentSource::Literal(val) => {
+          CapturedArgSource::Literal(*val.as_span(), input_value_bytes(val))
+        }
+        ArgumentSource::Variable(v) => {
+          CapturedArgSource::Variable(String::from(v.name()), *v.value())
+        }
+        ArgumentSource::SchemaDefault(def) => {
+          CapturedArgSource::SchemaDefault(describe_default(*def))
+        }
+      };
+      captured_args.push(CapturedArg {
+        name: String::from(arg.name()),
+        ty: arg.ty(),
+        source,
+      });
+    }
+
+    let merged = source_field.merged();
+    let captured_merged = merged
+      .iter()
+      .map(|field| (field.name().source().as_ref().to_vec(), *field.span()))
+      .collect();
+
+    CapturedLend {
+      name: String::from(source_field.name()),
+      parent_type: String::from(source_field.parent_type()),
+      field_type: source_field.field_type(),
+      parent_value: *source_field.parent_value(),
+      location: source_field.location(),
+      selection_set: None,
+      merged: captured_merged,
+      arguments: captured_args,
+      path: String::new(),
+    }
+  }
+
+  pub(super) fn capture_owned_source_field<S: AsRef<[u8]> + 'static>(
+    source_field: &crate::SourceField<'_, 'static, S, ParityValue, Owned<S>>,
+  ) -> CapturedLend {
+    let args = source_field.arguments();
+    assert_eq!(args.is_empty(), args.iter().next().is_none());
+    let mut captured_args = Vec::with_capacity(args.len());
+    for (index, arg) in args.iter().enumerate() {
+      assert!(args.get(index).is_some());
+      let source = match arg.source() {
+        ArgumentSourceRef::Literal(val) => {
+          CapturedArgSource::Literal(*val.as_span(), input_value_bytes(&val))
+        }
+        ArgumentSourceRef::Variable(v) => {
+          CapturedArgSource::Variable(String::from(v.name()), *v.value())
+        }
+        ArgumentSourceRef::SchemaDefault(def) => {
+          CapturedArgSource::SchemaDefault(describe_default(def))
+        }
+      };
+      captured_args.push(CapturedArg {
+        name: String::from(arg.name()),
+        ty: arg.ty(),
+        source,
+      });
+    }
+    assert!(args.get(args.len()).is_none());
+
+    let merged = source_field.merged();
+    assert_eq!(merged.is_empty(), merged.iter().next().is_none());
+    let mut captured_merged = Vec::with_capacity(merged.len());
+    for (index, field) in merged.iter().enumerate() {
+      assert!(merged.get(index).is_some());
+      captured_merged.push((field.name().source().as_ref().to_vec(), *field.span()));
+    }
+    assert!(merged.get(merged.len()).is_none());
+
+    CapturedLend {
+      name: String::from(source_field.name()),
+      parent_type: String::from(source_field.parent_type()),
+      field_type: source_field.field_type(),
+      parent_value: *source_field.parent_value(),
+      location: source_field.location(),
+      selection_set: None,
+      merged: captured_merged,
+      arguments: captured_args,
+      path: String::new(),
+    }
+  }
+
+  /// Runs one query shape through a borrowed executor and an owned executor at both `&'static str`
+  /// and `Bytes`, comparing `write_response_with` output byte for byte.
+  macro_rules! run_query_parity {
+    ($label:expr, $sdl:expr, $query:expr, $drive:ident) => {{
+      let schema = build_schema($sdl);
+
+      let str_doc = parse_str_doc($query);
+      let borrowed_str = $drive(Executor::new(&schema, &str_doc), $query, false);
+      let owned_holder =
+        Owned::new(Arc::clone(&schema), Arc::new(str_doc), $query).expect("valid UTF-8");
+      let owned_str = $drive(
+        Executor::from_holder(owned_holder, Limits::default()),
+        $query,
+        true,
+      );
+      assert!(!borrowed_str.is_empty(), "{}: empty response", $label);
+      assert_eq!(
+        owned_str, borrowed_str,
+        "{} (&str): owned and borrowed responses diverged",
+        $label
+      );
+
+      let raw = Bytes::from_static($query.as_bytes());
+      let bytes_doc = parse_bytes_doc(&raw);
+      let borrowed_bytes = $drive(Executor::new(&schema, &bytes_doc), $query, false);
+      let owned_holder =
+        Owned::new(Arc::clone(&schema), Arc::new(bytes_doc), raw).expect("valid UTF-8");
+      let owned_bytes = $drive(
+        Executor::from_holder(owned_holder, Limits::default()),
+        $query,
+        true,
+      );
+      assert_eq!(
+        owned_bytes, borrowed_bytes,
+        "{} (Bytes): owned and borrowed responses diverged",
+        $label
+      );
+      assert_eq!(
+        owned_bytes, borrowed_str,
+        "{} (Bytes vs &str): responses diverged",
+        $label
+      );
+    }};
+  }
+  pub(super) use run_query_parity;
+}
+
+/// All twelve workload shapes from `smear/benches/solo/perf/execute.rs`, shrunk to small
+/// sizes (every list and fan-out at most four elements so Miri runs every case), produce
+/// byte-identical `write_response_with` output under `Borrowed` and `Owned` at both
+/// `S = &'static str` and `S = Bytes`.
+///
+/// Three further shapes make the executor keep the two kinds of pointer the workload shapes never
+/// do: a selection set `walk` suspends on its stack, reached through named and through inline
+/// fragments, and the sub-selection sets introspection merges for a meta object.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn owned_and_borrowed_write_the_same_bytes() {
+  use std::{sync::Arc, vec::Vec};
+
+  use bytes_1::Bytes;
+  use owned_support::{
+    ParitySpace, ParityValue, build_schema, move_owned, parse_bytes_doc, parse_str_doc,
+    render_response, run_query_parity,
+  };
+
+  use crate::{Executor, Limits, Owned};
+
+  fn drive_leaves<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
+    mut exec: Executor<'h, S, ParitySpace, H>,
+    source: &str,
+    _owned: bool,
+  ) -> Vec<u8> {
+    let mut space = ParitySpace { var_int: None };
+    exec
+      .start(&mut space, None, ParityValue::Root)
+      .expect("starts");
+    let mut n = 1;
+    while let Some(req) = exec.poll_resolve(&mut space) {
+      let id = req.id();
+      exec.handle_resolved(&mut space, id, ParityValue::Int(n));
+      n += 1;
+    }
+    let resp = exec.poll_response().expect("response");
+    render_response(&resp, source)
+  }
+  run_query_parity!(
+    "B1 leaves",
+    "type Query { leaf: Int }",
+    "{ a0: leaf a1: leaf a2: leaf a3: leaf }",
+    drive_leaves
+  );
+
+  // Deep chains (4 deep, 2 chains)
+  fn drive_deep<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
+    mut exec: Executor<'h, S, ParitySpace, H>,
+    source: &str,
+    _owned: bool,
+  ) -> Vec<u8> {
+    let mut space = ParitySpace { var_int: None };
+    exec
+      .start(&mut space, None, ParityValue::Root)
+      .expect("starts");
+    while let Some(req) = exec.poll_resolve(&mut space) {
+      let val = if req.name() == "leaf" {
+        ParityValue::Int(42)
+      } else {
+        ParityValue::Obj("Node")
+      };
+      let id = req.id();
+      exec.handle_resolved(&mut space, id, val);
+    }
+    let resp = exec.poll_response().expect("response");
+    render_response(&resp, source)
+  }
+  run_query_parity!(
+    "B2 deep",
+    "type Query { branch: Node } type Node { next: Node leaf: Int }",
+    "{ c0: branch { next { next { next { leaf } } } } c1: branch { next { next { leaf } } } }",
+    drive_deep
+  );
+
+  // Fragment-heavy reuse (4 fragments spread into 2 objects)
+  run_query_parity!(
+    "B3 fragments",
+    "type Query { item: Item } type Item { a: Int b: Int c: Int d: Int }",
+    "query { i0: item { ...F0 ...F1 ...F2 ...F3 } i1: item { ...F3 ...F2 ...F1 ...F0 } } \
+     fragment F0 on Item { a } fragment F1 on Item { b } \
+     fragment F2 on Item { c } fragment F3 on Item { d }",
+    drive_leaves
+  );
+
+  // Object lists (2 lists of 4 elements each)
+  const FOUR_ITEMS: &[ParityValue] = &[
+    ParityValue::Obj("Item"),
+    ParityValue::Obj("Item"),
+    ParityValue::Obj("Item"),
+    ParityValue::Obj("Item"),
+  ];
+  fn drive_lists<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
+    mut exec: Executor<'h, S, ParitySpace, H>,
+    source: &str,
+    _owned: bool,
+  ) -> Vec<u8> {
+    let mut space = ParitySpace { var_int: None };
+    exec
+      .start(&mut space, None, ParityValue::Root)
+      .expect("starts");
+    let mut seq = 0;
+    while let Some(req) = exec.poll_resolve(&mut space) {
+      let val = match req.name() {
+        "items" => ParityValue::List(FOUR_ITEMS),
+        "id" => {
+          seq += 1;
+          ParityValue::Int(seq)
+        }
+        _ => ParityValue::Str("ok"),
+      };
+      let id = req.id();
+      exec.handle_resolved(&mut space, id, val);
+    }
+    let resp = exec.poll_response().expect("response");
+    render_response(&resp, source)
+  }
+  run_query_parity!(
+    "B4 lists",
+    "type Query { items: [Item] } type Item { id: Int name: String }",
+    "{ l0: items { id name } l1: items { id name } }",
+    drive_lists
+  );
+
+  // Subscription events (3 events through one executor, moving the owned executor mid-stream)
+  {
+    const SUB_SDL: &str = "type Query { ok: Int } type Subscription { tick(ch: String = \"main\"): Event } \
+       type Event { id: Int }";
+    const SUB_QUERY: &str = "subscription { tick { id } }";
+    let schema = build_schema(SUB_SDL);
+
+    let drive_sub = |run_owned: bool, use_bytes: bool| -> Vec<Vec<u8>> {
+      let mut space = ParitySpace { var_int: None };
+      if !run_owned {
+        if !use_bytes {
+          let doc = parse_str_doc(SUB_QUERY);
+          let mut exec = Executor::new(&schema, &doc);
+          exec
+            .start(&mut space, None, ParityValue::Root)
+            .expect("sub starts");
+          assert_eq!(exec.source_field().expect("source field").name(), "tick");
+          assert!(exec.handle_source_stream());
+          let mut out = Vec::new();
+          for n in 1..=3 {
+            exec
+              .handle_source_event(&mut space, ParityValue::Root)
+              .expect("event");
+            while let Some(req) = exec.poll_resolve(&mut space) {
+              let id = req.id();
+              let val = if req.name() == "tick" {
+                ParityValue::Obj("Event")
+              } else {
+                ParityValue::Int(n)
+              };
+              exec.handle_resolved(&mut space, id, val);
+            }
+            let resp = exec.poll_response().expect("event response");
+            out.push(render_response(&resp, SUB_QUERY));
+          }
+          assert!(exec.handle_source_complete());
+          out
+        } else {
+          let raw = Bytes::from_static(SUB_QUERY.as_bytes());
+          let doc = parse_bytes_doc(&raw);
+          let mut exec = Executor::new(&schema, &doc);
+          exec
+            .start(&mut space, None, ParityValue::Root)
+            .expect("sub starts");
+          assert_eq!(exec.source_field().expect("source field").name(), "tick");
+          assert!(exec.handle_source_stream());
+          let mut out = Vec::new();
+          for n in 1..=3 {
+            exec
+              .handle_source_event(&mut space, ParityValue::Root)
+              .expect("event");
+            while let Some(req) = exec.poll_resolve(&mut space) {
+              let id = req.id();
+              let val = if req.name() == "tick" {
+                ParityValue::Obj("Event")
+              } else {
+                ParityValue::Int(n)
+              };
+              exec.handle_resolved(&mut space, id, val);
+            }
+            let resp = exec.poll_response().expect("event response");
+            out.push(render_response(&resp, SUB_QUERY));
+          }
+          assert!(exec.handle_source_complete());
+          out
+        }
+      } else if !use_bytes {
+        let doc = parse_str_doc(SUB_QUERY);
+        let holder = Owned::new(Arc::clone(&schema), Arc::new(doc), SUB_QUERY).expect("utf8");
+        let mut exec = Executor::from_holder(holder, Limits::default());
+        exec
+          .start(&mut space, None, ParityValue::Root)
+          .expect("sub starts");
+        exec = move_owned(exec);
+        assert_eq!(exec.source_field().expect("source field").name(), "tick");
+        assert!(exec.handle_source_stream());
+        let mut out = Vec::new();
+        for n in 1..=3 {
+          exec = move_owned(exec);
+          exec
+            .handle_source_event(&mut space, ParityValue::Root)
+            .expect("event");
+          while let Some(req) = exec.poll_resolve(&mut space) {
+            let id = req.id();
+            let val = if req.name() == "tick" {
+              ParityValue::Obj("Event")
+            } else {
+              ParityValue::Int(n)
+            };
+            exec.handle_resolved(&mut space, id, val);
+          }
+          let resp = exec.poll_response().expect("event response");
+          out.push(render_response(&resp, SUB_QUERY));
+        }
+        assert!(exec.handle_source_complete());
+        out
+      } else {
+        let raw = Bytes::from_static(SUB_QUERY.as_bytes());
+        let doc = parse_bytes_doc(&raw);
+        let holder = Owned::new(Arc::clone(&schema), Arc::new(doc), raw).expect("utf8");
+        let mut exec = Executor::from_holder(holder, Limits::default());
+        exec
+          .start(&mut space, None, ParityValue::Root)
+          .expect("sub starts");
+        exec = move_owned(exec);
+        assert_eq!(exec.source_field().expect("source field").name(), "tick");
+        assert!(exec.handle_source_stream());
+        let mut out = Vec::new();
+        for n in 1..=3 {
+          exec = move_owned(exec);
+          exec
+            .handle_source_event(&mut space, ParityValue::Root)
+            .expect("event");
+          while let Some(req) = exec.poll_resolve(&mut space) {
+            let id = req.id();
+            let val = if req.name() == "tick" {
+              ParityValue::Obj("Event")
+            } else {
+              ParityValue::Int(n)
+            };
+            exec.handle_resolved(&mut space, id, val);
+          }
+          let resp = exec.poll_response().expect("event response");
+          out.push(render_response(&resp, SUB_QUERY));
+        }
+        assert!(exec.handle_source_complete());
+        out
+      }
+    };
+
+    let b_str = drive_sub(false, false);
+    let o_str = drive_sub(true, false);
+    let b_bytes = drive_sub(false, true);
+    let o_bytes = drive_sub(true, true);
+    assert_eq!(o_str, b_str, "B5 events (&str) diverged");
+    assert_eq!(o_bytes, b_bytes, "B5 events (Bytes) diverged");
+    assert_eq!(o_bytes, b_str, "B5 events (Bytes vs &str) diverged");
+  }
+
+  run_query_parity!(
+    "B6 introspection",
+    "type Query { hello(name: String = \"world\"): String @deprecated(reason: \"old\") }",
+    "{ __schema { queryType { name } types { name kind fields(includeDeprecated: true) { name isDeprecated args { name defaultValue } } } directives { name locations } } \
+       __type(name: \"Query\") { name kind } }",
+    drive_leaves
+  );
+
+  // Arguments (literal, variable, nested input object, schema default)
+  fn drive_args<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
+    mut exec: Executor<'h, S, ParitySpace, H>,
+    source: &str,
+    _owned: bool,
+  ) -> Vec<u8> {
+    let mut space = ParitySpace { var_int: Some(99) };
+    exec
+      .start(&mut space, None, ParityValue::Root)
+      .expect("starts");
+    let mut seq = 1;
+    while let Some(req) = exec.poll_resolve(&mut space) {
+      let id = req.id();
+      exec.handle_resolved(&mut space, id, ParityValue::Int(seq));
+      seq += 1;
+    }
+    let resp = exec.poll_response().expect("response");
+    render_response(&resp, source)
+  }
+  run_query_parity!(
+    "B7 arguments",
+    "type Query { f(lit: Int, var: Int, obj: Outer, def: Int = 7): Int } \
+     input Outer { a: Int inner: Inner } input Inner { b: Int }",
+    "query ($v: Int) { a0: f(lit: 1, var: $v, obj: {a: 2, inner: {b: 3}}) \
+                       a1: f(lit: 4, var: $v, obj: {a: 5, inner: {b: 6}}) }",
+    drive_args
+  );
+
+  // Duplicate response keys (merged selection sets)
+  fn drive_merged<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
+    mut exec: Executor<'h, S, ParitySpace, H>,
+    source: &str,
+    _owned: bool,
+  ) -> Vec<u8> {
+    let mut space = ParitySpace { var_int: None };
+    exec
+      .start(&mut space, None, ParityValue::Root)
+      .expect("starts");
+    let mut seq = 1;
+    while let Some(req) = exec.poll_resolve(&mut space) {
+      let val = if req.name() == "node" {
+        ParityValue::Obj("Node")
+      } else {
+        let v = ParityValue::Int(seq);
+        seq += 1;
+        v
+      };
+      let id = req.id();
+      exec.handle_resolved(&mut space, id, val);
+    }
+    let resp = exec.poll_response().expect("response");
+    render_response(&resp, source)
+  }
+  run_query_parity!(
+    "B8 duplicate_keys",
+    "type Query { node: Node } type Node { a: Int b: Int c: Int d: Int }",
+    "{ k0: node { a } k0: node { b } k0: node { c } k0: node { d } \
+       k1: node { a } k1: node { b } }",
+    drive_merged
+  );
+
+  // Fragment spreads on an abstract type (interface with 4 concrete object types)
+  const FOUR_ABSTRACT: &[ParityValue] = &[
+    ParityValue::Obj("A"),
+    ParityValue::Obj("B"),
+    ParityValue::Obj("C"),
+    ParityValue::Obj("D"),
+  ];
+  fn drive_abstract<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
+    mut exec: Executor<'h, S, ParitySpace, H>,
+    source: &str,
+    _owned: bool,
+  ) -> Vec<u8> {
+    let mut space = ParitySpace { var_int: None };
+    exec
+      .start(&mut space, None, ParityValue::Root)
+      .expect("starts");
+    let mut seq = 1;
+    while let Some(req) = exec.poll_resolve(&mut space) {
+      let val = if req.name() == "nodes" {
+        ParityValue::List(FOUR_ABSTRACT)
+      } else {
+        let v = ParityValue::Int(seq);
+        seq += 1;
+        v
+      };
+      let id = req.id();
+      exec.handle_resolved(&mut space, id, val);
+    }
+    let resp = exec.poll_response().expect("response");
+    render_response(&resp, source)
+  }
+  run_query_parity!(
+    "B9 abstract",
+    "type Query { nodes: [Node] } interface Node { id: Int } \
+     type A implements Node { id: Int a: Int } type B implements Node { id: Int b: Int } \
+     type C implements Node { id: Int c: Int } type D implements Node { id: Int d: Int }",
+    "{ nodes { __typename id ... on A { a } ... on B { b } ... on C { c } ... on D { d } } }",
+    drive_abstract
+  );
+
+  // Async answers in reverse order
+  fn drive_reverse<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
+    mut exec: Executor<'h, S, ParitySpace, H>,
+    source: &str,
+    _owned: bool,
+  ) -> Vec<u8> {
+    let mut space = ParitySpace { var_int: None };
+    exec
+      .start(&mut space, None, ParityValue::Root)
+      .expect("starts");
+    let mut pending = Vec::new();
+    while let Some(req) = exec.poll_resolve(&mut space) {
+      pending.push(req.id());
+    }
+    for (i, id) in pending.into_iter().rev().enumerate() {
+      exec.handle_resolved(&mut space, id, ParityValue::Int(i as i32 + 10));
+    }
+    let resp = exec.poll_response().expect("response");
+    render_response(&resp, source)
+  }
+  run_query_parity!(
+    "B10 reverse",
+    "type Query { leaf: Int }",
+    "{ a0: leaf a1: leaf a2: leaf a3: leaf }",
+    drive_reverse
+  );
+
+  // Null-propagating error + poll_abandoned
+  fn drive_null_error<'h, S: AsRef<[u8]> + 'h, H: crate::Hold<'h, S>>(
+    mut exec: Executor<'h, S, ParitySpace, H>,
+    source: &str,
+    _owned: bool,
+  ) -> Vec<u8> {
+    let mut space = ParitySpace { var_int: None };
+    exec
+      .start(&mut space, None, ParityValue::Root)
+      .expect("starts");
+    let mut pending = Vec::new();
+    loop {
+      pending.clear();
+      while let Some(req) = exec.poll_resolve(&mut space) {
+        let is_root_child = *req.parent_value() == ParityValue::Root;
+        let is_non_null = req.field_type().is_non_null();
+        let id = req.id();
+        if is_root_child {
+          exec.handle_resolved(&mut space, id, ParityValue::Obj("Obj"));
+        } else {
+          pending.push((id, is_non_null));
+        }
+      }
+      if pending.is_empty() {
+        break;
+      }
+      for &(id, fatal) in &pending {
+        if fatal {
+          exec.handle_field_error(id, "boom");
+        }
+      }
+      let mut retired = 0;
+      while exec.poll_abandoned().is_some() {
+        retired += 1;
+      }
+      assert!(retired > 0, "null propagation abandons sibling requests");
+    }
+    let resp = exec.poll_response().expect("response");
+    render_response(&resp, source)
+  }
+  run_query_parity!(
+    "B11 null_error",
+    "type Query { o0: Obj o1: Obj } type Obj { bad: Int! s0: Int s1: Int s2: Int }",
+    "{ o0 { bad s0 s1 s2 } o1 { bad s0 s1 s2 } }",
+    drive_null_error
+  );
+
+  // Resolver reading lends (with owned executor moved mid-execution)
+  {
+    const LEND_SDL: &str =
+      "type Query { node(id: Int): Node } type Node { child(k: Int): Node leaf(k: Int): Int }";
+    const LEND_QUERY: &str =
+      "{ e0: node(id: 1) { c: child(k: 1) { l: leaf(k: 2) } c: child(k: 1) { m: leaf(k: 3) } } }";
+    let schema = build_schema(LEND_SDL);
+
+    let drive_b12_borrowed = |use_bytes: bool| -> Vec<u8> {
+      let mut space = ParitySpace { var_int: None };
+      if !use_bytes {
+        let doc = parse_str_doc(LEND_QUERY);
+        let mut exec = Executor::new(&schema, &doc);
+        exec
+          .start(&mut space, None, ParityValue::Root)
+          .expect("starts");
+        while let Some(req) = exec.poll_resolve(&mut space) {
+          let score = req.arguments().len()
+            + usize::from(req.selection_set().is_some())
+            + req.merged().len()
+            + req.path().ancestors().count()
+            + req.location().len();
+          let val = if req.name() == "leaf" {
+            ParityValue::Int(score as i32)
+          } else {
+            ParityValue::Obj("Node")
+          };
+          let id = req.id();
+          exec.handle_resolved(&mut space, id, val);
+        }
+        render_response(&exec.poll_response().expect("response"), LEND_QUERY)
+      } else {
+        let raw = Bytes::from_static(LEND_QUERY.as_bytes());
+        let doc = parse_bytes_doc(&raw);
+        let mut exec = Executor::new(&schema, &doc);
+        exec
+          .start(&mut space, None, ParityValue::Root)
+          .expect("starts");
+        while let Some(req) = exec.poll_resolve(&mut space) {
+          let score = req.arguments().len()
+            + usize::from(req.selection_set().is_some())
+            + req.merged().len()
+            + req.path().ancestors().count()
+            + req.location().len();
+          let val = if req.name() == "leaf" {
+            ParityValue::Int(score as i32)
+          } else {
+            ParityValue::Obj("Node")
+          };
+          let id = req.id();
+          exec.handle_resolved(&mut space, id, val);
+        }
+        render_response(&exec.poll_response().expect("response"), LEND_QUERY)
+      }
+    };
+
+    let drive_b12_owned = |use_bytes: bool| -> Vec<u8> {
+      let mut space = ParitySpace { var_int: None };
+      if !use_bytes {
+        let doc = parse_str_doc(LEND_QUERY);
+        let holder = Owned::new(Arc::clone(&schema), Arc::new(doc), LEND_QUERY).expect("utf8");
+        let mut exec = Executor::from_holder(holder, Limits::default());
+        exec
+          .start(&mut space, None, ParityValue::Root)
+          .expect("starts");
+        loop {
+          exec = move_owned(exec);
+          let Some(req) = exec.poll_resolve(&mut space) else {
+            break;
+          };
+          let score = req.arguments().len()
+            + usize::from(req.selection_set().is_some())
+            + req.merged().len()
+            + req.path().ancestors().count()
+            + req.location().len();
+          let val = if req.name() == "leaf" {
+            ParityValue::Int(score as i32)
+          } else {
+            ParityValue::Obj("Node")
+          };
+          let id = req.id();
+          exec.handle_resolved(&mut space, id, val);
+        }
+        render_response(&exec.poll_response().expect("response"), LEND_QUERY)
+      } else {
+        let raw = Bytes::from_static(LEND_QUERY.as_bytes());
+        let doc = parse_bytes_doc(&raw);
+        let holder = Owned::new(Arc::clone(&schema), Arc::new(doc), raw).expect("utf8");
+        let mut exec = Executor::from_holder(holder, Limits::default());
+        exec
+          .start(&mut space, None, ParityValue::Root)
+          .expect("starts");
+        loop {
+          exec = move_owned(exec);
+          let Some(req) = exec.poll_resolve(&mut space) else {
+            break;
+          };
+          let score = req.arguments().len()
+            + usize::from(req.selection_set().is_some())
+            + req.merged().len()
+            + req.path().ancestors().count()
+            + req.location().len();
+          let val = if req.name() == "leaf" {
+            ParityValue::Int(score as i32)
+          } else {
+            ParityValue::Obj("Node")
+          };
+          let id = req.id();
+          exec.handle_resolved(&mut space, id, val);
+        }
+        render_response(&exec.poll_response().expect("response"), LEND_QUERY)
+      }
+    };
+
+    let b_str = drive_b12_borrowed(false);
+    let o_str = drive_b12_owned(false);
+    let b_bytes = drive_b12_borrowed(true);
+    let o_bytes = drive_b12_owned(true);
+    assert_eq!(o_str, b_str, "B12 lends (&str) diverged");
+    assert_eq!(o_bytes, b_bytes, "B12 lends (Bytes) diverged");
+    assert_eq!(o_bytes, b_str, "B12 lends (Bytes vs &str) diverged");
+  }
+
+  // A fragment entered from inside another, each with a selection still to come: `walk` caches one
+  // suspended set, so the second entry stores the outer one on its stack and loads it back later.
+  run_query_parity!(
+    "nested fragment spreads",
+    "type Query { item: Item } type Item { a: Int b: Int x: Int }",
+    "{ item { ...A x } } fragment A on Item { ...B a } fragment B on Item { b }",
+    drive_leaves
+  );
+  run_query_parity!(
+    "nested inline fragments",
+    "type Query { item: Item } type Item { a: Int b: Int x: Int }",
+    "{ item { ... on Item { ... { b } a } x } }",
+    drive_leaves
+  );
+
+  // One response key written twice under a meta object: each element of `types` merges both
+  // sub-selection sets, which introspection stores before collecting them.
+  run_query_parity!(
+    "introspection merged sets",
+    "type Query { ok: Int }",
+    "{ __schema { types { name } types { kind } } }",
+    drive_leaves
+  );
+}
+
+/// Every lend accessor — `selection_set()`, `merged()`, `arguments()`, and `source()` including
+/// `Literal`, `Variable`, and `SchemaDefault` at distinct argument positions — reads identically
+/// under `Borrowed` and `Owned`, on both `FieldRequest` and `SourceField`, at `&'static str` and
+/// `Bytes`.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn owned_lends_read_the_same_values() {
+  use std::{sync::Arc, vec::Vec};
+
+  use bytes_1::Bytes;
+  use owned_support::{
+    CapturedLend, ParitySpace, ParityValue, build_schema, capture_borrowed_request,
+    capture_borrowed_source_field, capture_owned_request, capture_owned_source_field, move_owned,
+    parse_bytes_doc, parse_str_doc,
+  };
+
+  use crate::{Executor, Limits, Owned};
+
+  // Query covering FieldRequest with merged group, selection_set (Some and None), Literal,
+  // Variable, and two distinct SchemaDefaults at indices 2 and 3.
+  const QUERY_SDL: &str = "\
+    type Query { node(lit: Int, var: Int, def1: Int = 7, def2: String = \"hi\"): Node } \
+    type Node { a: Int b: Int }";
+  const QUERY_SRC: &str =
+    "query ($v: Int) { k: node(lit: 11, var: $v) { a } k: node(lit: 11, var: $v) { b } }";
+
+  let query_schema = build_schema(QUERY_SDL);
+  let collect_query_borrowed = |use_bytes: bool| -> Vec<CapturedLend> {
+    let mut space = ParitySpace { var_int: Some(22) };
+    let mut out = Vec::new();
+    if !use_bytes {
+      let doc = parse_str_doc(QUERY_SRC);
+      let mut exec = Executor::new(&query_schema, &doc);
+      exec
+        .start(&mut space, None, ParityValue::Root)
+        .expect("starts");
+      while let Some(req) = exec.poll_resolve(&mut space) {
+        out.push(capture_borrowed_request(&req));
+        let val = if req.name() == "node" {
+          ParityValue::Obj("Node")
+        } else {
+          ParityValue::Int(1)
+        };
+        let id = req.id();
+        exec.handle_resolved(&mut space, id, val);
+      }
+    } else {
+      let raw = Bytes::from_static(QUERY_SRC.as_bytes());
+      let doc = parse_bytes_doc(&raw);
+      let mut exec = Executor::new(&query_schema, &doc);
+      exec
+        .start(&mut space, None, ParityValue::Root)
+        .expect("starts");
+      while let Some(req) = exec.poll_resolve(&mut space) {
+        out.push(capture_borrowed_request(&req));
+        let val = if req.name() == "node" {
+          ParityValue::Obj("Node")
+        } else {
+          ParityValue::Int(1)
+        };
+        let id = req.id();
+        exec.handle_resolved(&mut space, id, val);
+      }
+    }
+    out
+  };
+  let collect_query_owned = |use_bytes: bool| -> Vec<CapturedLend> {
+    let mut space = ParitySpace { var_int: Some(22) };
+    let mut out = Vec::new();
+    if !use_bytes {
+      let doc = parse_str_doc(QUERY_SRC);
+      let holder = Owned::new(Arc::clone(&query_schema), Arc::new(doc), QUERY_SRC).expect("utf8");
+      let mut exec = Executor::from_holder(holder, Limits::default());
+      exec
+        .start(&mut space, None, ParityValue::Root)
+        .expect("starts");
+      loop {
+        exec = move_owned(exec);
+        let Some(req) = exec.poll_resolve(&mut space) else {
+          break;
+        };
+        out.push(capture_owned_request(&req));
+        let val = if req.name() == "node" {
+          ParityValue::Obj("Node")
+        } else {
+          ParityValue::Int(1)
+        };
+        let id = req.id();
+        exec.handle_resolved(&mut space, id, val);
+      }
+    } else {
+      let raw = Bytes::from_static(QUERY_SRC.as_bytes());
+      let doc = parse_bytes_doc(&raw);
+      let holder = Owned::new(Arc::clone(&query_schema), Arc::new(doc), raw).expect("utf8");
+      let mut exec = Executor::from_holder(holder, Limits::default());
+      exec
+        .start(&mut space, None, ParityValue::Root)
+        .expect("starts");
+      loop {
+        exec = move_owned(exec);
+        let Some(req) = exec.poll_resolve(&mut space) else {
+          break;
+        };
+        out.push(capture_owned_request(&req));
+        let val = if req.name() == "node" {
+          ParityValue::Obj("Node")
+        } else {
+          ParityValue::Int(1)
+        };
+        let id = req.id();
+        exec.handle_resolved(&mut space, id, val);
+      }
+    }
+    out
+  };
+
+  let qb_str = collect_query_borrowed(false);
+  let qo_str = collect_query_owned(false);
+  let qb_bytes = collect_query_borrowed(true);
+  let qo_bytes = collect_query_owned(true);
+  assert_eq!(qb_str.len(), 3, "node + a + b");
+  assert_eq!(qb_str[0].merged.len(), 2, "merged group of 2");
+  assert_eq!(qb_str[0].arguments.len(), 4, "lit + var + 2 defaults");
+  assert!(qb_str[0].selection_set.is_some());
+  assert!(qb_str[1].selection_set.is_none());
+  assert_eq!(qo_str, qb_str, "FieldRequest (&str) lends diverged");
+  assert_eq!(qo_bytes, qb_bytes, "FieldRequest (Bytes) lends diverged");
+  assert_eq!(
+    qo_bytes, qb_str,
+    "FieldRequest (Bytes vs &str) lends diverged"
+  );
+
+  // Subscription covering SourceField with merged source field and all three argument sources.
+  const SUB_SDL: &str = "\
+    type Query { ok: Int } \
+    type Subscription { feed(lit: Int, var: Int, def1: Int = 7, def2: String = \"hi\"): Event } \
+    type Event { a: Int b: Int }";
+  const SUB_SRC: &str =
+    "subscription ($v: Int) { s: feed(lit: 3, var: $v) { a } s: feed(lit: 3, var: $v) { b } }";
+
+  let sub_schema = build_schema(SUB_SDL);
+  let collect_sub_borrowed = |use_bytes: bool| -> CapturedLend {
+    let mut space = ParitySpace { var_int: Some(44) };
+    if !use_bytes {
+      let doc = parse_str_doc(SUB_SRC);
+      let mut exec = Executor::new(&sub_schema, &doc);
+      exec
+        .start(&mut space, None, ParityValue::Root)
+        .expect("starts");
+      capture_borrowed_source_field(&exec.source_field().expect("source field"))
+    } else {
+      let raw = Bytes::from_static(SUB_SRC.as_bytes());
+      let doc = parse_bytes_doc(&raw);
+      let mut exec = Executor::new(&sub_schema, &doc);
+      exec
+        .start(&mut space, None, ParityValue::Root)
+        .expect("starts");
+      capture_borrowed_source_field(&exec.source_field().expect("source field"))
+    }
+  };
+  let collect_sub_owned = |use_bytes: bool| -> CapturedLend {
+    let mut space = ParitySpace { var_int: Some(44) };
+    if !use_bytes {
+      let doc = parse_str_doc(SUB_SRC);
+      let holder = Owned::new(Arc::clone(&sub_schema), Arc::new(doc), SUB_SRC).expect("utf8");
+      let mut exec = Executor::from_holder(holder, Limits::default());
+      exec
+        .start(&mut space, None, ParityValue::Root)
+        .expect("starts");
+      exec = move_owned(exec);
+      capture_owned_source_field(&exec.source_field().expect("source field"))
+    } else {
+      let raw = Bytes::from_static(SUB_SRC.as_bytes());
+      let doc = parse_bytes_doc(&raw);
+      let holder = Owned::new(Arc::clone(&sub_schema), Arc::new(doc), raw).expect("utf8");
+      let mut exec = Executor::from_holder(holder, Limits::default());
+      exec
+        .start(&mut space, None, ParityValue::Root)
+        .expect("starts");
+      exec = move_owned(exec);
+      capture_owned_source_field(&exec.source_field().expect("source field"))
+    }
+  };
+
+  let sb_str = collect_sub_borrowed(false);
+  let so_str = collect_sub_owned(false);
+  let sb_bytes = collect_sub_borrowed(true);
+  let so_bytes = collect_sub_owned(true);
+  assert_eq!(sb_str.merged.len(), 2);
+  assert_eq!(sb_str.arguments.len(), 4);
+  assert_eq!(so_str, sb_str, "SourceField (&str) lends diverged");
+  assert_eq!(so_bytes, sb_bytes, "SourceField (Bytes) lends diverged");
+  assert_eq!(
+    so_bytes, sb_str,
+    "SourceField (Bytes vs &str) lends diverged"
+  );
+}
+
+/// An executor over a `!Sync` document is `!Send`, while an owned executor over a `Send + Sync`
+/// source and a `Send` value space is `Send`.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn an_executor_over_a_non_sync_document_is_not_send() {
+  use core::cell::Cell;
+  use std::rc::Rc;
+
+  use bytes_1::Bytes;
+
+  use super::split::ExecState;
+  use crate::{Executor, Leaf, Owned, Values};
+
+  struct SendSpace;
+
+  impl Values for SendSpace {
+    type Value = u32;
+
+    fn is_null(&self, _: &u32) -> bool {
+      false
+    }
+    fn as_bool(&self, _: &u32) -> Option<bool> {
+      None
+    }
+    fn as_str<'a>(&'a self, _: &'a u32) -> Option<&'a str> {
+      None
+    }
+    fn list_len(&self, _: &u32) -> Option<usize> {
+      None
+    }
+    fn list_item(&mut self, _: &u32, _: usize) -> u32 {
+      0
+    }
+    fn type_name<'a>(&'a self, _: &'a u32) -> Option<&'a str> {
+      None
+    }
+    fn coerce_leaf(&mut self, value: u32, _: Leaf<'_>) -> Option<u32> {
+      Some(value)
+    }
+    fn variable(&mut self, _: &str) -> Option<u32> {
+      None
+    }
+  }
+
+  fn send<T: Send + ?Sized>() {}
+
+  trait NotSend<A> {
+    fn check() {}
+  }
+
+  impl<T: ?Sized> NotSend<()> for T {}
+  impl<T: ?Sized + Send> NotSend<u8> for T {}
+
+  send::<Executor<'static, &'static str, SendSpace, Owned<&'static str>>>();
+  send::<Executor<'static, Bytes, SendSpace, Owned<Bytes>>>();
+  send::<Executor<'_, &'static str, SendSpace>>();
+
+  // `Cell<u8>` is `Send` and `!Sync`, so a document over it is `!Sync` and its executor is `!Send`.
+  <Executor<'static, Cell<u8>, SendSpace, Owned<Cell<u8>>> as NotSend<_>>::check();
+  <Executor<'_, Cell<u8>, SendSpace> as NotSend<_>>::check();
+  <Executor<'static, Rc<str>, SendSpace, Owned<Rc<str>>> as NotSend<_>>::check();
+  // An executor's own handle on such a document, an `Arc` or a reference, is `!Send` by itself, so
+  // the executor rows never reach the bound on a kept pointer's `Send`. The state alone holds kept
+  // pointers and no handle.
+  <ExecState<'static, Cell<u8>, SendSpace, Owned<Cell<u8>>> as NotSend<_>>::check();
+  #[cfg(feature = "std")]
+  <Executor<
+    'static,
+    std::sync::MutexGuard<'static, ()>,
+    SendSpace,
+    Owned<std::sync::MutexGuard<'static, ()>>,
+  > as NotSend<_>>::check();
+}
+
+#[cfg(target_has_atomic = "ptr")]
+#[derive(Clone)]
+struct ReadCounter(std::sync::Arc<core::sync::atomic::AtomicUsize>);
+
+#[cfg(target_has_atomic = "ptr")]
+impl ReadCounter {
+  fn new() -> Self {
+    Self(std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0)))
+  }
+
+  fn next(&self) -> usize {
+    self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+  }
+
+  fn get(&self) -> usize {
+    self.0.load(core::sync::atomic::Ordering::Relaxed)
+  }
+}
+
+#[cfg(not(target_has_atomic = "ptr"))]
+#[derive(Clone)]
+struct ReadCounter(std::rc::Rc<core::cell::Cell<usize>>);
+
+#[cfg(not(target_has_atomic = "ptr"))]
+impl ReadCounter {
+  fn new() -> Self {
+    Self(std::rc::Rc::new(core::cell::Cell::new(0)))
+  }
+
+  fn next(&self) -> usize {
+    let seen = self.0.get();
+    self.0.set(seen + 1);
+    seen
+  }
+
+  fn get(&self) -> usize {
+    self.0.get()
+  }
+}
+
+/// Safe `AsRef<[u8]>` backing whose slice alternates on every read while counting calls.
+struct AlternatingSource {
+  first: std::vec::Vec<u8>,
+  second: std::vec::Vec<u8>,
+  reads: ReadCounter,
+}
+
+impl AlternatingSource {
+  fn constant(bytes: &[u8]) -> Self {
+    Self {
+      first: std::vec::Vec::from(bytes),
+      second: std::vec::Vec::from(bytes),
+      reads: ReadCounter::new(),
+    }
+  }
+
+  fn alternating(first: std::vec::Vec<u8>, second: std::vec::Vec<u8>, reads: ReadCounter) -> Self {
+    Self {
+      first,
+      second,
+      reads,
+    }
+  }
+}
+
+impl smear_parser::graphql::ast::Leaf for AlternatingSource {}
+
+impl AsRef<[u8]> for AlternatingSource {
+  fn as_ref(&self) -> &[u8] {
+    let seen = self.reads.next();
+    if (seen & 1) == 0 {
+      &self.first
+    } else {
+      &self.second
+    }
+  }
+}
+
+fn aliased_root_document(
+  alias: AlternatingSource,
+  field: AlternatingSource,
+) -> ExecutableDocument<AlternatingSource> {
+  use smear_parser::graphql::ast::Alias;
+
+  ExecutableDocument::new(
+    assembled_span(),
+    std::vec![Described::new(
+      assembled_span(),
+      None,
+      ExecutableDefinition::Operation(OperationDefinition::Shorthand(SelectionSet::new(
+        assembled_span(),
+        std::vec![Selection::Field(Field::new(
+          assembled_span(),
+          Some(Alias::new(
+            assembled_span(),
+            Name::new(assembled_span(), alias),
+          )),
+          Name::new(assembled_span(), field),
+          None,
+          None,
+          None,
+        ))]
+        .into(),
+      ))),
+    )],
+  )
+}
+
+fn aliased_list_document(
+  alias: AlternatingSource,
+  field: AlternatingSource,
+) -> ExecutableDocument<AlternatingSource> {
+  use smear_parser::graphql::ast::Alias;
+
+  let inner = SelectionSet::new(
+    assembled_span(),
+    std::vec![Selection::Field(Field::new(
+      assembled_span(),
+      Some(Alias::new(
+        assembled_span(),
+        Name::new(assembled_span(), alias),
+      )),
+      Name::new(assembled_span(), field),
+      None,
+      None,
+      None,
+    ))]
+    .into(),
+  );
+  ExecutableDocument::new(
+    assembled_span(),
+    std::vec![Described::new(
+      assembled_span(),
+      None,
+      ExecutableDefinition::Operation(OperationDefinition::Shorthand(SelectionSet::new(
+        assembled_span(),
+        std::vec![Selection::Field(Field::new(
+          assembled_span(),
+          None,
+          Name::new(assembled_span(), AlternatingSource::constant(b"items")),
+          None,
+          None,
+          Some(inner),
+        ))]
+        .into(),
+      ))),
+    )],
+  )
+}
+
+macro_rules! drive_aliased_exec {
+  ($executor:expr, $list_len:expr) => {{
+    let mut executor = $executor;
+    let mut space = Space;
+    executor
+      .start(&mut space, None, Value::Obj)
+      .expect("the operation starts");
+    let mut resolved = std::vec::Vec::new();
+    while let Some(request) = executor.poll_resolve(&mut space) {
+      let id = request.id();
+      resolved.push(request.name().to_string());
+      let list_len: Option<usize> = $list_len;
+      let value = list_len.map_or(Value::Text, Value::List);
+      executor.handle_resolved(&mut space, id, value);
+    }
+    let visits = executor.charges().visits;
+    let response = executor.poll_response().expect("nothing is outstanding");
+    let errors: std::vec::Vec<_> = response
+      .errors()
+      .map(|error| (error.kind(), error.resource()))
+      .collect();
+    (visits, resolved, errors)
+  }};
+}
+
+const ALTERNATING_ALIASED_SDL: &str = "
+  type Query {
+    x: String
+    field_one: String
+    field_two: String
+    items: [Item]
+  }
+  type Item {
+    ok: String
+  }
+";
+
+/// An aliased field's name is read once per commit before charging its bytes, so a safe
+/// `AsRef<[u8]>` backing whose slice changes between calls hits the visit-budget refusal rather
+/// than panicking in debug builds, and nullable list elements refuse without rereading the name.
+#[test]
+fn aliased_field_name_is_read_once_and_refused_under_budget() {
+  const LONG_NAME: usize = 1024;
+  const LIST_BUDGET: u32 = 64;
+  const LIST_ELEMENTS: usize = 3;
+
+  let (schema, _) = compile_against(ALTERNATING_ALIASED_SDL, "{ x }");
+
+  // Baseline cost of `{ a: x }` where `x` is 1 byte (`byte_units(1) == 1`): reusing this visit
+  // count as the limit leaves one visit unit remaining at `commit_groups`'s byte charge.
+  let baseline_doc = aliased_root_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::constant(b"x"),
+  );
+  let (one_unit_left_limit, resolved, errors) =
+    drive_aliased_exec!(Executor::new(&schema, &baseline_doc), None);
+  assert_eq!(resolved, std::vec!["x"]);
+  assert!(errors.is_empty());
+
+  // 1. Tight budget (1 unit remaining) + alternating backing: refuses on `byte_units(9) == 2`
+  //    after reading `field_one` once, with no debug-build reread panic.
+  let tight_reads = ReadCounter::new();
+  let tight_doc = aliased_root_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::alternating(
+      std::vec::Vec::from(&b"field_one"[..]),
+      std::vec::Vec::from(&b"field_two"[..]),
+      tight_reads.clone(),
+    ),
+  );
+  let tight_limits = Limits::default()
+    .with_max_selection_visits(NonZeroU32::new(one_unit_left_limit).expect("not zero"));
+  let (_, resolved, errors) = drive_aliased_exec!(
+    Executor::with_limits(&schema, &tight_doc, tight_limits),
+    None
+  );
+  assert!(resolved.is_empty());
+  assert_eq!(
+    errors,
+    std::vec![(Kind::ExecutorBudget, Some(crate::Resource::SelectionVisits))]
+  );
+  assert_eq!(tight_reads.get(), 1);
+
+  // 2. Ample budget + alternating backing: resolves the first-read field once without rereading.
+  let ok_reads = ReadCounter::new();
+  let ok_doc = aliased_root_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::alternating(
+      std::vec::Vec::from(&b"field_one"[..]),
+      std::vec::Vec::from(&b"field_two"[..]),
+      ok_reads.clone(),
+    ),
+  );
+  let (_, resolved, errors) = drive_aliased_exec!(Executor::new(&schema, &ok_doc), None);
+  assert_eq!(resolved, std::vec!["field_one"]);
+  assert!(errors.is_empty());
+  assert_eq!(ok_reads.get(), 1);
+
+  // 3. Long alternating aliased field across nullable list elements: each element reads the name
+  //    once and refuses cleanly under `LIST_BUDGET` (`byte_units(1024) == 129 > 64`).
+  let list_reads = ReadCounter::new();
+  let list_doc = aliased_list_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::alternating(
+      std::vec![b'a'; LONG_NAME],
+      std::vec![b'b'; LONG_NAME],
+      list_reads.clone(),
+    ),
+  );
+  let list_limits =
+    Limits::default().with_max_selection_visits(NonZeroU32::new(LIST_BUDGET).expect("not zero"));
+  let (_, resolved, errors) = drive_aliased_exec!(
+    Executor::with_limits(&schema, &list_doc, list_limits),
+    Some(LIST_ELEMENTS)
+  );
+  assert_eq!(resolved, std::vec!["items"]);
+  assert_eq!(
+    errors,
+    std::vec![(Kind::ExecutorBudget, Some(crate::Resource::SelectionVisits)); LIST_ELEMENTS]
+  );
+  assert_eq!(list_reads.get(), LIST_ELEMENTS);
+}
+
+/// Owned-holder twin of `aliased_field_name_is_read_once_and_refused_under_budget`.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn owned_aliased_field_name_is_read_once_and_refused_under_budget() {
+  use std::sync::Arc;
+
+  use crate::Owned;
+
+  const LONG_NAME: usize = 1024;
+  const LIST_BUDGET: u32 = 64;
+  const LIST_ELEMENTS: usize = 3;
+
+  let (schema, _) = compile_against(ALTERNATING_ALIASED_SDL, "{ x }");
+  let schema = Arc::new(schema);
+
+  let baseline_doc = aliased_root_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::constant(b"x"),
+  );
+  let baseline_holder = Owned::new(
+    Arc::clone(&schema),
+    Arc::new(baseline_doc),
+    AlternatingSource::constant(b""),
+  )
+  .expect("empty source is UTF-8");
+  let (one_unit_left_limit, resolved, errors) = drive_aliased_exec!(
+    Executor::from_holder(baseline_holder, Limits::default()),
+    None
+  );
+  assert_eq!(resolved, std::vec!["x"]);
+  assert!(errors.is_empty());
+
+  let tight_reads = ReadCounter::new();
+  let tight_doc = aliased_root_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::alternating(
+      std::vec::Vec::from(&b"field_one"[..]),
+      std::vec::Vec::from(&b"field_two"[..]),
+      tight_reads.clone(),
+    ),
+  );
+  let tight_holder = Owned::new(
+    Arc::clone(&schema),
+    Arc::new(tight_doc),
+    AlternatingSource::constant(b""),
+  )
+  .expect("empty source is UTF-8");
+  let tight_limits = Limits::default()
+    .with_max_selection_visits(NonZeroU32::new(one_unit_left_limit).expect("not zero"));
+  let (_, resolved, errors) =
+    drive_aliased_exec!(Executor::from_holder(tight_holder, tight_limits), None);
+  assert!(resolved.is_empty());
+  assert_eq!(
+    errors,
+    std::vec![(Kind::ExecutorBudget, Some(crate::Resource::SelectionVisits))]
+  );
+  assert_eq!(tight_reads.get(), 1);
+
+  let ok_reads = ReadCounter::new();
+  let ok_doc = aliased_root_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::alternating(
+      std::vec::Vec::from(&b"field_one"[..]),
+      std::vec::Vec::from(&b"field_two"[..]),
+      ok_reads.clone(),
+    ),
+  );
+  let ok_holder = Owned::new(
+    Arc::clone(&schema),
+    Arc::new(ok_doc),
+    AlternatingSource::constant(b""),
+  )
+  .expect("empty source is UTF-8");
+  let (_, resolved, errors) =
+    drive_aliased_exec!(Executor::from_holder(ok_holder, Limits::default()), None);
+  assert_eq!(resolved, std::vec!["field_one"]);
+  assert!(errors.is_empty());
+  assert_eq!(ok_reads.get(), 1);
+
+  let list_reads = ReadCounter::new();
+  let list_doc = aliased_list_document(
+    AlternatingSource::constant(b"a"),
+    AlternatingSource::alternating(
+      std::vec![b'a'; LONG_NAME],
+      std::vec![b'b'; LONG_NAME],
+      list_reads.clone(),
+    ),
+  );
+  let list_holder = Owned::new(
+    Arc::clone(&schema),
+    Arc::new(list_doc),
+    AlternatingSource::constant(b""),
+  )
+  .expect("empty source is UTF-8");
+  let list_limits =
+    Limits::default().with_max_selection_visits(NonZeroU32::new(LIST_BUDGET).expect("not zero"));
+  let (_, resolved, errors) = drive_aliased_exec!(
+    Executor::from_holder(list_holder, list_limits),
+    Some(LIST_ELEMENTS)
+  );
+  assert_eq!(resolved, std::vec!["items"]);
+  assert_eq!(
+    errors,
+    std::vec![(Kind::ExecutorBudget, Some(crate::Resource::SelectionVisits)); LIST_ELEMENTS]
+  );
+  assert_eq!(list_reads.get(), LIST_ELEMENTS);
 }
