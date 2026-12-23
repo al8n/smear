@@ -27,7 +27,7 @@ fn a_union_holds_itself_through_an_object() {
 fn a_generic_union_holds_what_is_never_null() {
   // The parameter has its argument's nullness, and the variant holds the projection.
   let pair: Either<Option<User>, Option<Repo>> = Either::A(user("someone"));
-  let edge: Edge<Option<User>> = Edge::PageA(Page::new(user("first")));
+  let edge: Edge<Option<User>> = Edge::PageA(Page::new(user("first"), None));
   let shelf = Shelf::new(pair, edge);
   assert!(shelf.pair().is_a());
   assert_eq!(shelf.pair().unwrap_a_ref().name(), "someone");
