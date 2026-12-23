@@ -603,6 +603,10 @@ impl Derives {
 
   /// The same derives, with `paths` for a unit enum.
   ///
+  /// The base adds `PartialOrd` and `Ord` to an enum that keys a B-tree map or set of the schema. It reads
+  /// no Rust string: an enum that only a position's own `@repr(lang: "rust")` keys one by takes the two
+  /// here.
+  ///
   /// # Panics
   ///
   /// If a path does not parse back from its text, as [`CodegenOptions::with_vitrina`] says.

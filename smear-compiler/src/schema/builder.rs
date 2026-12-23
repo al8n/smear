@@ -147,6 +147,8 @@ const fn max_table_rows(row_bytes: usize) -> u32 {
 struct TableLimits {
   fields: u32,
   inputs: u32,
+  input_field_ranks: u32,
+  input_attention: u32,
   interfaces: u32,
   members: u32,
   enum_values: u32,
@@ -172,6 +174,8 @@ impl TableLimits {
       ),
       core::mem::size_of::<u32>(),
     )),
+    input_field_ranks: max_table_rows(core::mem::size_of::<u32>()),
+    input_attention: max_table_rows(core::mem::size_of::<u32>()),
     interfaces: max_table_rows(max_size(
       core::mem::size_of::<TypeId>(),
       core::mem::size_of::<u32>(),
@@ -197,6 +201,8 @@ impl TableLimits {
     Self {
       fields: min_u32(self.fields, Self::DEFAULT.fields),
       inputs: min_u32(self.inputs, Self::DEFAULT.inputs),
+      input_field_ranks: min_u32(self.input_field_ranks, Self::DEFAULT.input_field_ranks),
+      input_attention: min_u32(self.input_attention, Self::DEFAULT.input_attention),
       interfaces: min_u32(self.interfaces, Self::DEFAULT.interfaces),
       members: min_u32(self.members, Self::DEFAULT.members),
       enum_values: min_u32(self.enum_values, Self::DEFAULT.enum_values),
@@ -204,6 +210,12 @@ impl TableLimits {
     }
   }
 }
+
+const _: () = {
+  // Per-type `Range32` offset tables (`input_rank_of`, `input_attention_of`) are bounded by
+  // `types: Vec<TypeDef>` so they cannot exceed a single allocation on 32-bit targets.
+  assert!(core::mem::size_of::<Range32>() <= core::mem::size_of::<TypeDef>());
+};
 
 /// The growable half of the name arena.
 ///
@@ -1304,12 +1316,13 @@ pub const MAX_CONST_VALUE_DEPTH: usize = 1024;
 
 /// The most `(type, undeclared transitive interface)` pairs one build reports.
 ///
-/// # The first of the two draft §3 rules whose output is not linear in the document that buys it
+/// # The first of the three draft §3 rules whose output is not linear in the document that buys it
 ///
-/// Every refusal in this module but these two is one per element the document wrote: a field, an
-/// argument, a directive usage, a name — the other is
-/// [`MAX_INTERFACE_IMPLEMENTATION_MISMATCHES`]'s, and its header carries the same argument over
-/// the other half of the same pass. Draft §3.6.1/§3.7.1 is not — it obliges a type to declare
+/// Every refusal in this module but these three is one per element the document wrote: a field, an
+/// argument, a directive usage, a name — the other two are
+/// [`MAX_INTERFACE_IMPLEMENTATION_MISMATCHES`]'s (the other half of the same pass) and
+/// [`MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS`]'s (omitted required input-object fields in
+/// constant values). Draft §3.6.1/§3.7.1 is not — it obliges a type to declare
 /// every interface its declared interfaces declare, transitively, and a document may write `Θ(K)`
 /// of SDL whose distinct violations number `Θ(K²)`:
 ///
@@ -1472,6 +1485,45 @@ pub const MAX_MISSING_TRANSITIVE_INTERFACES: usize = 16_384;
 /// included: the ceiling stops one list, not the pass. And the build refuses, because a non-empty
 /// error list is what [`SchemaBuilder::finish`] reads.
 pub const MAX_INTERFACE_IMPLEMENTATION_MISMATCHES: usize = 16_384;
+
+/// The most omitted required input-object field diagnostics one build reports across constant
+/// values.
+///
+/// # The third rule with that shape
+///
+/// Draft §3.10.1 obliges every input-object literal in a constant default value or applied
+/// directive argument to supply every required field of its input object. Unlike declared field
+/// and directive argument lists (which [`MAX_FIELD_ARGUMENTS`] and [`MAX_DIRECTIVE_ARGUMENTS`]
+/// cap at 64), an input object has no small ceiling on its declared fields: an input object with
+/// `R` required fields beside a list default or directive argument carrying `M` empty `{}` object
+/// literals is `Θ(R + M)` of SDL and `R × M` distinct
+/// [`SchemaErrorKind::MissingRequiredInputObjectField`] diagnostics (for instance, `8 192 × 8 192
+/// = 67 108 864` diagnostics from ~100 KiB of SDL).
+///
+/// # Why only omissions are charged, and why the budget is build-wide and separate
+///
+/// An explicit `null` for a required field (`{ x: null }`) requires a written field entry in the
+/// SDL, so those diagnostics are linear in the input and stay uncharged. Only omitted fields —
+/// enumerated when closing an input-object literal — amplify multiplicatively.
+///
+/// The budget spans the whole build across every constant-value check (field argument defaults,
+/// input-field defaults, directive argument defaults, and applied directive arguments), because
+/// `M` separate defaults or usages targeting the same `R`-field input object produce the same
+/// `R × M` product as one list literal. It is separate from [`MAX_MISSING_TRANSITIVE_INTERFACES`]
+/// and [`MAX_INTERFACE_IMPLEMENTATION_MISMATCHES`] so one quadratic diagnostic family never
+/// starves another.
+///
+/// Once the ceiling is exceeded, omitted-field enumeration stops before indexing written entries
+/// or scanning required fields, bounding both diagnostic allocations and the `O(M × R)` scan.
+///
+/// # What a caller past it sees
+///
+/// The first 16 384 omitted required input-object field diagnostics, in the order the builder
+/// found them, and [`SchemaErrors::is_exhaustive`] reading `false` — which `Display` renders.
+/// Every other rule — including written-field checks (undefined fields, explicit `null` for a
+/// required field, value type mismatches) and later passes — still runs and still reports. And
+/// the build refuses, because a non-empty error list is what [`SchemaBuilder::finish`] reads.
+pub const MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS: usize = 16_384;
 
 /// A constant literal, reduced to what a type check reads, with the position to blame.
 #[derive(Debug)]
@@ -2576,12 +2628,71 @@ fn push_related(
   errors.push(error);
 }
 
-/// The three disjoint borrows [`SchemaBuilder::split_indexed`] hands out: the read side, the
-/// errors, and the literal-checking index.
-struct SplitIndexed<'a> {
-  model: Model<'a>,
+/// Build-wide budget for omitted required input-object fields across every
+/// [`SchemaBuilder::check_const_value`] call.
+///
+/// Separate from [`MAX_MISSING_TRANSITIVE_INTERFACES`] and
+/// [`MAX_INTERFACE_IMPLEMENTATION_MISMATCHES`] so one quadratic diagnostic family never starves
+/// another, and held on [`SchemaBuilder`] because `check_const_value` runs across multiple passes.
+#[derive(Debug, Default)]
+struct OmittedInputFields {
+  count: usize,
+  truncated: bool,
+  /// Optional test-only override lowering [`MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS`] so unit
+  /// tests can exercise truncation without 16,385-omission fixtures. `NonZeroUsize` keeps the
+  /// ceiling strictly positive, preserving [`SchemaErrors`]'s invariant that a truncated build
+  /// always carries at least one diagnostic.
+  #[cfg(test)]
+  limit: Option<core::num::NonZeroUsize>,
+}
+
+impl OmittedInputFields {
+  #[cfg(test)]
+  #[inline]
+  fn ceiling(&self) -> usize {
+    self
+      .limit
+      .map_or(MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS, |limit| {
+        limit.get().min(MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS)
+      })
+  }
+
+  /// Whether the omitted-field ceiling has already been exceeded.
+  #[inline]
+  fn is_truncated(&self) -> bool {
+    self.truncated
+  }
+
+  /// Charges one omitted required input-object field against the build-wide budget, returning
+  /// `false` once the ceiling has been exceeded.
+  #[inline]
+  fn charge(&mut self) -> bool {
+    #[cfg(test)]
+    let ceiling = self.ceiling();
+    #[cfg(not(test))]
+    let ceiling = MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS;
+    if self.count >= ceiling {
+      self.truncated = true;
+      return false;
+    }
+    self.count += 1;
+    true
+  }
+}
+
+/// The mutable halves literal checks write to: the error list, the per-type declaration index,
+/// and the build-wide omitted-required-field budget.
+struct LiteralState<'a> {
   errors: &'a mut Vec<SchemaError>,
   names: &'a mut DeclaredNames,
+  omitted: &'a mut OmittedInputFields,
+}
+
+/// The disjoint borrows [`SchemaBuilder::split_indexed`] hands out: the read side and the
+/// mutable literal-checking state.
+struct SplitIndexed<'a> {
+  model: Model<'a>,
+  state: LiteralState<'a>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2598,12 +2709,13 @@ struct SplitIndexed<'a> {
 ///
 /// Every flat aggregate table in a finished [`Schema`] — fields, input values (field arguments,
 /// input-object fields, directive arguments, and the synthetic `__type(name:)` argument),
-/// implemented interfaces, union members, enum values, and the flatten-time implementor table —
-/// holds at most `u32::MAX` rows (and, on a 32-bit target, no more than one allocation of a table,
-/// its parallel metadata, or a raw declaration or extension list can hold). A build past any of
-/// those limits refuses with [`SchemaErrorKind::TooManyNames`], the same refusal path used past
-/// [`MAX_SYMBOLS`], and never wraps or panics. An allocator that refuses memory below the stated
-/// limits aborts the build, as `std`'s collections do.
+/// input-object field ranks and attention lists, implemented interfaces, union members, enum
+/// values, and the flatten-time implementor table — holds at most `u32::MAX` rows (and, on a
+/// 32-bit target, no more than one allocation of a table, its parallel metadata, or a raw
+/// declaration or extension list can hold). A build past any of those limits refuses with
+/// [`SchemaErrorKind::TooManyNames`], the same refusal path used past [`MAX_SYMBOLS`], and never
+/// wraps or panics. An allocator that refuses memory below the stated limits aborts the build, as
+/// `std`'s collections do.
 #[derive(Debug, Default)]
 pub struct SchemaBuilder {
   interner: Interner,
@@ -2647,17 +2759,19 @@ pub struct SchemaBuilder {
   /// One lookup index per input object, shared by every literal validation. Empty until a
   /// declaration is asked; see [`DeclaredNames`].
   declared_names: DeclaredNames,
-  /// Set when either of the two ceilings that stop a list rather than the pass —
-  /// [`MAX_MISSING_TRANSITIVE_INTERFACES`] and [`MAX_INTERFACE_IMPLEMENTATION_MISMATCHES`] —
-  /// stopped one, and read by [`SchemaBuilder::finish`] to decide which [`SchemaErrors`]
-  /// constructor the refusal takes.
+  /// Set when any of the three ceilings that stop a list rather than the pass —
+  /// [`MAX_MISSING_TRANSITIVE_INTERFACES`], [`MAX_INTERFACE_IMPLEMENTATION_MISMATCHES`], and
+  /// [`MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS`] — stopped one, and read by
+  /// [`SchemaBuilder::finish`] to decide which [`SchemaErrors`] constructor the refusal takes.
   ///
-  /// ONE FLAG FOR BOTH, because [`SchemaErrors::is_exhaustive`] answers whether a ceiling stopped
-  /// the list and not which. The budgets are separate — one list truncating must not delete the
-  /// other, which is [`MAX_INTERFACE_IMPLEMENTATION_MISMATCHES`]'s own header — and what a caller
-  /// reads off the result is the same sentence either way: something the builder had to say is
-  /// not here.
+  /// ONE FLAG FOR ALL THREE, because [`SchemaErrors::is_exhaustive`] answers whether a ceiling
+  /// stopped the list and not which. The budgets are separate — one list truncating must not
+  /// delete the others, which is [`MAX_INTERFACE_IMPLEMENTATION_MISMATCHES`]'s own header — and
+  /// what a caller reads off the result is the same sentence either way: something the builder
+  /// had to say is not here.
   truncated: bool,
+  /// Build-wide budget for omitted required input-object fields in constant values.
+  omitted_input_fields: OmittedInputFields,
   /// The strings the finished schema keeps. See [`TextArena`].
   texts: TextArena,
   /// Whether ingest read a bare `@deprecated`, so that
@@ -2725,10 +2839,10 @@ impl SchemaBuilder {
   /// Consumes the builder and produces a schema, or every reason it is not one.
   ///
   /// Refuses with [`SchemaErrorKind::TooManyNames`] if distinct names exceed [`MAX_SYMBOLS`] or if
-  /// any flat aggregate table — fields, input values, implemented interfaces, union members, enum
-  /// values, or implementor pairs — exceeds `u32::MAX` rows (or, on a 32-bit target, what one
-  /// allocation of the table, its parallel metadata, or a raw declaration or extension list can
-  /// hold).
+  /// any flat aggregate table — fields, input values, input-object field ranks and attention lists,
+  /// implemented interfaces, union members, enum values, or implementor pairs — exceeds `u32::MAX`
+  /// rows (or, on a 32-bit target, what one allocation of the table, its parallel metadata, or a
+  /// raw declaration or extension list can hold).
   pub fn finish(self) -> Result<Schema, SchemaErrors> {
     self.finish_within(TableLimits::DEFAULT)
   }
@@ -2778,11 +2892,11 @@ impl SchemaBuilder {
     self.validate();
 
     if !self.errors.is_empty() {
-      // The two ceilings that stop a list rather than the pass: see
-      // [`MAX_MISSING_TRANSITIVE_INTERFACES`] and [`MAX_INTERFACE_IMPLEMENTATION_MISMATCHES`],
-      // which are the two halves of `SchemaBuilder::validate_interface_implementations` and hold
-      // separate budgets against one flag. Every other refusal path below and above this one hands
-      // `SchemaErrors::new` a list that is every reason it has.
+      // The three ceilings that stop a list rather than the pass:
+      // [`MAX_MISSING_TRANSITIVE_INTERFACES`], [`MAX_INTERFACE_IMPLEMENTATION_MISMATCHES`], and
+      // [`MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS`], each holding a separate budget against one
+      // flag. Every other refusal path below and above this one hands `SchemaErrors::new` a list
+      // that is every reason it has.
       return Err(if self.truncated {
         SchemaErrors::truncated(self.errors)
       } else {
@@ -2912,15 +3026,17 @@ impl SchemaBuilder {
 
   /// The read side and the write side, borrowed apart. See [`Model`].
   fn split(&mut self) -> (Model<'_>, &mut Vec<SchemaError>) {
-    let SplitIndexed { model, errors, .. } = self.split_indexed();
-    (model, errors)
+    let SplitIndexed { model, state } = self.split_indexed();
+    (model, state.errors)
   }
 
-  /// [`split`](SchemaBuilder::split), with the literal-checking index as a third disjoint borrow.
+  /// [`split`](SchemaBuilder::split), with the literal-checking index and omitted-field budget
+  /// borrowed apart from the read side.
   ///
-  /// A third field borrow rather than a local, because the index is a function of the declarations
-  /// alone: the checks that read literals are reached from four `&mut self` passes, and an index
-  /// per pass would sort one declaration once for each of them. See [`DeclaredNames`].
+  /// Field borrows rather than locals, because the index is a function of the declarations alone
+  /// and the omitted-field budget is build-wide: the checks that read literals are reached from
+  /// multiple `&mut self` passes, and an index per pass would sort one declaration once for each
+  /// of them. See [`DeclaredNames`] and [`MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS`].
   fn split_indexed(&mut self) -> SplitIndexed<'_> {
     SplitIndexed {
       model: Model {
@@ -2933,8 +3049,11 @@ impl SchemaBuilder {
         literals: &self.literals,
         built_in_document: self.built_in_document,
       },
-      errors: &mut self.errors,
-      names: &mut self.declared_names,
+      state: LiteralState {
+        errors: &mut self.errors,
+        names: &mut self.declared_names,
+        omitted: &mut self.omitted_input_fields,
+      },
     }
   }
 
@@ -4397,7 +4516,11 @@ impl SchemaBuilder {
       let raw = &mut self.types[index];
       extend_within(&mut raw.implements, extension.implements, MAX_TABLE_ROWS)?;
       extend_within(&mut raw.fields, extension.fields, limits.fields)?;
-      extend_within(&mut raw.input_fields, extension.input_fields, limits.inputs)?;
+      extend_within(
+        &mut raw.input_fields,
+        extension.input_fields,
+        limits.inputs.min(limits.input_field_ranks),
+      )?;
       extend_within(&mut raw.members, extension.members, MAX_TABLE_ROWS)?;
       extend_within(
         &mut raw.enum_values,
@@ -4463,6 +4586,10 @@ impl SchemaBuilder {
     }
     row_index(fields, limits.fields)?;
     row_index(input_fields, limits.inputs)?;
+    row_index(input_fields, limits.input_field_ranks)?;
+    if input_fields > u64::from(limits.input_attention) {
+      self.check_input_attention_limit(limits.input_attention)?;
+    }
     row_index(enum_values, limits.enum_values)?;
     row_index(members, limits.members)?;
     let max_fields = fields.saturating_add(composite_types).saturating_add(2);
@@ -4570,6 +4697,25 @@ impl SchemaBuilder {
         total_inputs =
           total_inputs.saturating_add(u64::try_from(declared.len()).unwrap_or(u64::MAX));
         row_index(total_inputs, limits.inputs)?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Counts required or defaulted input-object fields across all input objects, refusing past
+  /// `limit` before `validate` or `flatten` allocates `InputObjectTables::attention`.
+  #[cold]
+  #[inline(never)]
+  fn check_input_attention_limit(&self, limit: u32) -> Result<(), TableLimitExceeded> {
+    let mut attention: u64 = 0;
+    for raw in &self.types {
+      if raw.kind == TypeKind::InputObject {
+        for field in &raw.input_fields {
+          if field.ty.packed.is_non_null() || field.default.is_present() {
+            attention = attention.saturating_add(1);
+            row_index(attention, limit)?;
+          }
+        }
       }
     }
     Ok(())
@@ -4768,6 +4914,7 @@ impl SchemaBuilder {
     self.validate_types();
     self.validate_directive_definitions();
     self.validate_directive_usages();
+    self.truncated |= self.omitted_input_fields.is_truncated();
     self.validate_interface_implementations();
     self.validate_input_object_cycles();
     self.validate_input_object_default_cycles();
@@ -5118,18 +5265,66 @@ impl SchemaBuilder {
   /// field exists to keep proportional. Nothing it reads changes during validation:
   /// [`RawInput::is_required`] is a `Non-Null` wrapper and a `DefaultKind`, both fixed when the
   /// declaration was ingested.
+  ///
+  /// Deduplicated by [`Sym`], keeping the first required declaration of each name in declaration
+  /// order (matching [`DeclaredNames::first`]). Duplicate input field declarations are reported by
+  /// `validate_input_object`; keeping duplicate entries here would let a type declaring `x: Int!`
+  /// `R` times against `M` literals writing `{ x: 1 }` run `R × M` satisfied membership checks
+  /// without ever hitting [`MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS`].
   fn collect_required_input_fields(&mut self) {
+    let mut seen: Vec<u32> = Vec::new();
+    let mut stamp: u32 = 0;
+
     for index in 0..self.types.len() {
       if self.types[index].kind != TypeKind::InputObject {
         continue;
       }
-      let required: Vec<u32> = self.types[index]
-        .input_fields
-        .iter()
-        .enumerate()
-        .filter(|(_, field)| field.is_required())
-        .map(|(at, _)| at as u32)
-        .collect();
+      let fields = &self.types[index].input_fields;
+      let mut required: Vec<u32> = Vec::new();
+      if fields.len() <= NARROW_LIST {
+        for (at, field) in fields.iter().enumerate() {
+          if !field.is_required() {
+            continue;
+          }
+          let sym = field.name.sym;
+          if required
+            .iter()
+            .any(|&earlier| fields[earlier as usize].name.sym == sym)
+          {
+            continue;
+          }
+          required.push(at as u32);
+        }
+      } else {
+        // Allocate the stamp table only when a wide input object has at least two required fields.
+        // `self.types.len() <= MAX_SYMBOLS <= 2^30 < u32::MAX`, so `stamp` never wraps across one
+        // pass over `self.types`.
+        let mut has_stamp = false;
+        for (at, field) in fields.iter().enumerate() {
+          if !field.is_required() {
+            continue;
+          }
+          if required.is_empty() {
+            required.push(at as u32);
+            continue;
+          }
+          if !has_stamp {
+            if seen.len() < self.interner.len() as usize {
+              seen.resize(self.interner.len() as usize, 0);
+            }
+            stamp += 1;
+            let first_sym = fields[required[0] as usize].name.sym;
+            seen[first_sym.get() as usize] = stamp;
+            has_stamp = true;
+          }
+          let slot = field.name.sym.get() as usize;
+          if seen[slot] == stamp {
+            continue;
+          }
+          seen[slot] = stamp;
+          required.push(at as u32);
+        }
+      }
       self.types[index].required_input_fields = required;
     }
   }
@@ -5290,15 +5485,10 @@ impl SchemaBuilder {
       }
 
       let built_in = self.types[index].built_in;
-      let SplitIndexed {
-        model,
-        errors,
-        names,
-      } = self.split_indexed();
+      let SplitIndexed { model, mut state } = self.split_indexed();
       Self::validate_arguments(
         model,
-        errors,
-        names,
+        &mut state,
         ArgumentsOf::Field(FieldOf { ty: index, field }),
         path,
         built_in,
@@ -5321,8 +5511,7 @@ impl SchemaBuilder {
   /// with the gate, saying seven times what the first `let` says once.
   fn validate_arguments(
     model: Model<'_>,
-    errors: &mut Vec<SchemaError>,
-    names: &mut DeclaredNames,
+    state: &mut LiteralState<'_>,
     args: ArgumentsOf,
     owner: Coordinate,
     built_in: bool,
@@ -5349,7 +5538,7 @@ impl SchemaBuilder {
         let name = model.text(at.sym).to_owned();
         let owner = model.owner(owner);
         push_related(
-          errors,
+          state.errors,
           model.built_in_document,
           rules.duplicate,
           &name,
@@ -5362,7 +5551,7 @@ impl SchemaBuilder {
       if !built_in && is_reserved(model.text(at.sym).as_bytes()) {
         let name = model.text(at.sym).to_owned();
         let owner = model.owner(owner);
-        push_owned(errors, rules.reserved, &name, owner, at);
+        push_owned(state.errors, rules.reserved, &name, owner, at);
       }
 
       let base = ty.packed.base_id();
@@ -5373,7 +5562,7 @@ impl SchemaBuilder {
         let path = model.owner(owner.then(at.sym));
         let mut where_ = at;
         where_.span = ty.span;
-        push_owned(errors, rules.not_input, &subject, path, where_);
+        push_owned(state.errors, rules.not_input, &subject, path, where_);
       }
 
       // Draft §3.6.1(2.4.4.1): "if argument type is Non-Null and a default value is not defined,
@@ -5383,7 +5572,7 @@ impl SchemaBuilder {
         let name = model.text(at.sym).to_owned();
         let owner = model.owner(owner);
         push_owned(
-          errors,
+          state.errors,
           SchemaErrorKind::DeprecatedRequiredArgument,
           &name,
           owner,
@@ -5397,8 +5586,7 @@ impl SchemaBuilder {
       if let Some(default) = argument.default_value.as_ref() {
         Self::check_const_value(
           model,
-          errors,
-          names,
+          state,
           default,
           ty.packed,
           Blame {
@@ -5600,19 +5788,14 @@ impl SchemaBuilder {
         .default_value
         .is_some()
       {
-        let SplitIndexed {
-          model,
-          errors,
-          names,
-        } = self.split_indexed();
+        let SplitIndexed { model, mut state } = self.split_indexed();
         let default = model.types[index].input_fields[position]
           .default_value
           .as_ref()
           .expect("just observed to be present");
         Self::check_const_value(
           model,
-          errors,
-          names,
+          &mut state,
           default,
           ty.packed,
           Blame {
@@ -5661,15 +5844,10 @@ impl SchemaBuilder {
         self.push(SchemaErrorKind::TooManyDirectiveArguments, &name, at);
       }
 
-      let SplitIndexed {
-        model,
-        errors,
-        names,
-      } = self.split_indexed();
+      let SplitIndexed { model, mut state } = self.split_indexed();
       Self::validate_arguments(
         model,
-        errors,
-        names,
+        &mut state,
         ArgumentsOf::Directive(index),
         Coordinate::named(at.sym),
         built_in,
@@ -5695,29 +5873,23 @@ impl SchemaBuilder {
   /// be resolved before a value can be checked against it, and after
   /// [`SchemaBuilder::apply_extensions`] because a definition and its extensions are one location.
   fn validate_directive_usages(&mut self) {
-    let SplitIndexed {
-      model,
-      errors,
-      names,
-    } = self.split_indexed();
+    let SplitIndexed { model, mut state } = self.split_indexed();
     Self::check_directive_uses(
       model,
-      errors,
-      names,
+      &mut state,
       DirectivesOf::Schema,
       Coordinate::schema(),
     );
 
     for ty in 0..model.types.len() {
       let owner = Coordinate::named(model.types[ty].name.sym);
-      Self::check_directive_uses(model, errors, names, DirectivesOf::Type(ty), owner);
+      Self::check_directive_uses(model, &mut state, DirectivesOf::Type(ty), owner);
 
       for field in 0..model.types[ty].fields.len() {
         let path = owner.then(model.types[ty].fields[field].name.sym);
         Self::check_directive_uses(
           model,
-          errors,
-          names,
+          &mut state,
           DirectivesOf::Field(FieldOf { ty, field }),
           path,
         );
@@ -5731,8 +5903,7 @@ impl SchemaBuilder {
             let path = path.then(argument.name.sym);
             Self::check_directive_uses(
               model,
-              errors,
-              names,
+              &mut state,
               DirectivesOf::FieldArgument(FieldArgumentOf { ty, field, arg }),
               path,
             );
@@ -5744,8 +5915,7 @@ impl SchemaBuilder {
         let path = owner.then(model.types[ty].input_fields[field].name.sym);
         Self::check_directive_uses(
           model,
-          errors,
-          names,
+          &mut state,
           DirectivesOf::InputField(FieldOf { ty, field }),
           path,
         );
@@ -5755,8 +5925,7 @@ impl SchemaBuilder {
         let path = owner.then(model.types[ty].enum_values[value].name.sym);
         Self::check_directive_uses(
           model,
-          errors,
-          names,
+          &mut state,
           DirectivesOf::EnumValue(EnumValueOf { ty, value }),
           path,
         );
@@ -5765,20 +5934,13 @@ impl SchemaBuilder {
 
     for directive in 0..model.directives.len() {
       let owner = Coordinate::named(model.directives[directive].name.sym);
-      Self::check_directive_uses(
-        model,
-        errors,
-        names,
-        DirectivesOf::Directive(directive),
-        owner,
-      );
+      Self::check_directive_uses(model, &mut state, DirectivesOf::Directive(directive), owner);
       if let Args::Bounded(declared) = model.arguments(ArgumentsOf::Directive(directive)) {
         for (arg, argument) in declared.iter().enumerate() {
           let path = owner.then(argument.name.sym);
           Self::check_directive_uses(
             model,
-            errors,
-            names,
+            &mut state,
             DirectivesOf::DirectiveArgument(DirectiveArgumentOf { directive, arg }),
             path,
           );
@@ -5796,8 +5958,7 @@ impl SchemaBuilder {
   /// before the empty list was looked at.
   fn check_directive_uses(
     model: Model<'_>,
-    errors: &mut Vec<SchemaError>,
-    names: &mut DeclaredNames,
+    state: &mut LiteralState<'_>,
     at: DirectivesOf,
     owner: Coordinate,
   ) {
@@ -5812,7 +5973,7 @@ impl SchemaBuilder {
       let Some(definition) = model.directive_index(used.name.sym) else {
         let name = model.text(used.name.sym).to_owned();
         push_owned(
-          errors,
+          state.errors,
           SchemaErrorKind::UndefinedDirective,
           &name,
           model.owner(owner),
@@ -5829,7 +5990,7 @@ impl SchemaBuilder {
         let first = model.directive_uses(at)[earlier].name;
         let name = model.text(used.name.sym).to_owned();
         push_related(
-          errors,
+          state.errors,
           model.built_in_document,
           SchemaErrorKind::DuplicateDirectiveUse,
           &name,
@@ -5848,7 +6009,7 @@ impl SchemaBuilder {
       {
         let name = model.text(used.name.sym).to_owned();
         push_owned(
-          errors,
+          state.errors,
           SchemaErrorKind::UnsupportedDirectiveLocation,
           &name,
           model.owner(owner),
@@ -5856,15 +6017,14 @@ impl SchemaBuilder {
         );
       }
 
-      Self::check_directive_arguments(model, errors, names, at, index, definition, owner);
+      Self::check_directive_arguments(model, state, at, index, definition, owner);
     }
   }
 
   /// One usage's arguments, against the ones its definition declares.
   fn check_directive_arguments(
     model: Model<'_>,
-    errors: &mut Vec<SchemaError>,
-    names: &mut DeclaredNames,
+    state: &mut LiteralState<'_>,
     at: DirectivesOf,
     index: usize,
     definition: usize,
@@ -5886,7 +6046,7 @@ impl SchemaBuilder {
         let first = used.args[earlier].name;
         let name = model.text(argument.name.sym).to_owned();
         push_related(
-          errors,
+          state.errors,
           model.built_in_document,
           SchemaErrorKind::DuplicateDirectiveArgumentUse,
           &name,
@@ -5909,7 +6069,7 @@ impl SchemaBuilder {
       let Some(expected) = declared.iter().find(|d| d.name.sym == argument.name.sym) else {
         let name = model.text(argument.name.sym).to_owned();
         push_owned(
-          errors,
+          state.errors,
           SchemaErrorKind::UndefinedDirectiveArgument,
           &name,
           model.owner(coordinate),
@@ -5923,7 +6083,7 @@ impl SchemaBuilder {
       if expected.is_required() && matches!(argument.value.shape, RawShape::Null) {
         let name = model.text(argument.name.sym).to_owned();
         push_owned(
-          errors,
+          state.errors,
           SchemaErrorKind::MissingRequiredDirectiveArgument,
           &name,
           model.owner(coordinate),
@@ -5934,8 +6094,7 @@ impl SchemaBuilder {
 
       Self::check_const_value(
         model,
-        errors,
-        names,
+        state,
         &argument.value,
         expected.ty.packed,
         Blame {
@@ -5961,7 +6120,7 @@ impl SchemaBuilder {
       // Nothing was written, so the usage itself is what the omission is blamed on.
       let name = model.text(expected.name.sym).to_owned();
       push_at(
-        errors,
+        state.errors,
         SchemaErrorKind::MissingRequiredDirectiveArgument,
         &name,
         model.owner(coordinate),
@@ -6022,8 +6181,7 @@ impl SchemaBuilder {
   /// which now has an end.
   fn check_const_value(
     model: Model<'_>,
-    errors: &mut Vec<SchemaError>,
-    names: &mut DeclaredNames,
+    state: &mut LiteralState<'_>,
     value: &RawValue,
     expected: PackedType,
     blame: Blame,
@@ -6111,14 +6269,15 @@ impl SchemaBuilder {
           Step::Entry(EntryStep { value: entry, item }) => current = Some((entry, item)),
           Step::Field(FieldStep { field, base }) => {
             let object = Coordinate::named(model.types[base].name.sym);
-            let Some(declared) = names
+            let Some(declared) = state
+              .names
               .first(model.types, base, field.name.sym)
               .map(|at| &model.types[base].input_fields[at])
             else {
               // Draft 5.6.2's SDL twin.
               let name = model.text(field.name.sym).to_owned();
               push_owned(
-                errors,
+                state.errors,
                 SchemaErrorKind::UndefinedInputObjectField,
                 &name,
                 model.owner(object),
@@ -6128,11 +6287,12 @@ impl SchemaBuilder {
             };
             // Draft 5.6.4's SDL twin, the explicit-`null` half. Reported here rather than let
             // through to the value check below so that `{ x: null }` for a required `x` produces
-            // the obligation once, and not also a non-null coercion failure.
+            // the obligation once, and not also a non-null coercion failure. Linear in the written
+            // literal, so it is not charged against `MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS`.
             if declared.is_required() && matches!(field.value.shape, RawShape::Null) {
               let name = model.text(field.name.sym).to_owned();
               push_at(
-                errors,
+                state.errors,
                 SchemaErrorKind::MissingRequiredInputObjectField,
                 &name,
                 model.owner(object),
@@ -6154,30 +6314,41 @@ impl SchemaBuilder {
               // A list level has nothing owed when its entries run out.
               continue;
             };
+            // Check truncation before `Names::over` and the required-field scan so both diagnostic
+            // allocations and the `O(literals × required)` scan stop once the ceiling is exceeded.
+            if state.omitted.is_truncated() {
+              continue;
+            }
+            let required = &model.types[base].required_input_fields;
+            if required.is_empty() {
+              continue;
+            }
             // Draft 5.6.4's SDL twin, the omitted half. Nothing was written, so the literal itself
             // is what the omission is blamed on — the same choice `check_directive_arguments` makes
             // for an omitted required argument.
             //
             // Over the required positions rather than over the declaration, and the literal indexed
-            // rather than rescanned: the two factors of the same product, one bounded by what this
-            // reports and the other by [`Names`] — which stays a value per list here, because what
-            // it indexes is the literal's own entries and no type keys those. It is built once this
-            // level's fields are all done and dropped before the next step, so no second one is
-            // ever live under it. Source order is the declaration's either way, because
-            // `required_input_fields` is filled by ascending position.
+            // rather than rescanned: the two factors of the same product, one bounded by
+            // [`MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS`] and the other by [`Names`] — which stays
+            // a value per list here, because what it indexes is the literal's own entries and no
+            // type keys those. It is built once this level's fields are all done and dropped before
+            // the next step, so no second one is ever live under it. Source order is the
+            // declaration's either way, because `required_input_fields` is filled by ascending
+            // position.
             let object = Coordinate::named(model.types[base].name.sym);
-            let required = &model.types[base].required_input_fields;
             let of_written = Names::over(written.len(), required.len(), |at| written[at].name.sym);
             for &position in required {
               let declared = &model.types[base].input_fields[position as usize];
               if of_written.contains(written.len(), declared.name.sym, |at| written[at].name.sym) {
                 continue;
               }
-              let name = model.text(declared.name.sym).to_owned();
+              if !state.omitted.charge() {
+                break;
+              }
               push_at(
-                errors,
+                state.errors,
                 SchemaErrorKind::MissingRequiredInputObjectField,
-                &name,
+                model.text(declared.name.sym),
                 model.owner(object),
                 span,
                 blame.document,
@@ -6198,7 +6369,7 @@ impl SchemaBuilder {
 
       if matches!(value.shape, RawShape::Null) {
         if expected.is_non_null() {
-          reject(errors, value.span);
+          reject(state.errors, value.span);
         }
         continue;
       }
@@ -6233,7 +6404,7 @@ impl SchemaBuilder {
       match model.types[base].kind {
         TypeKind::InputObject => {
           let RawShape::Object(fields) = &value.shape else {
-            reject(errors, value.span);
+            reject(state.errors, value.span);
             continue;
           };
           // The literal is named by the input object it is being offered to, not by the argument
@@ -6258,14 +6429,15 @@ impl SchemaBuilder {
             match fields.as_slice() {
               [entry] => {
                 if matches!(entry.value.shape, RawShape::Null)
-                  && names
+                  && state
+                    .names
                     .first(model.types, base, entry.name.sym)
                     .is_some_and(|at| !model.types[base].input_fields[at].is_required())
                 {
-                  reject(errors, entry.value.span);
+                  reject(state.errors, entry.value.span);
                 }
               }
-              _ => reject(errors, value.span),
+              _ => reject(state.errors, value.span),
             }
           }
           levels.push(Level::Fields(FieldsLevel {
@@ -6291,11 +6463,11 @@ impl SchemaBuilder {
             RawShape::Enum(spelling) => model
               .interner
               .lookup(model.literals.bytes(*spelling))
-              .is_some_and(|sym| names.has_enum_value(model.types, base, sym)),
+              .is_some_and(|sym| state.names.has_enum_value(model.types, base, sym)),
             _ => false,
           };
           if !member {
-            reject(errors, value.span);
+            reject(state.errors, value.span);
           }
         }
         TypeKind::Scalar => {
@@ -6310,7 +6482,7 @@ impl SchemaBuilder {
             }
           };
           if !accepted {
-            reject(errors, value.span);
+            reject(state.errors, value.span);
           }
         }
         // An object, interface or union declared as an argument type is already the
@@ -7457,11 +7629,9 @@ impl SchemaBuilder {
       position
     }
 
-    let SplitIndexed {
-      model,
-      errors,
-      names,
-    } = self.split_indexed();
+    let SplitIndexed { model, state } = self.split_indexed();
+    let errors = state.errors;
+    let names = state.names;
     let count = model.types.len();
     // A dense id per input field, so path membership is a bit rather than a search.
     let mut field_base: Vec<usize> = vec![0; count + 1];
@@ -8423,11 +8593,47 @@ impl SchemaBuilder {
     // Each declared default's root in the default tables, copied from its input value as the
     // value is placed.
     let mut default_of = vec![NO_DEFAULT; inputs.len()];
+    // Per-input-object tables built in a single sized allocation each so schemas without input
+    // objects (or without required/defaulted input fields) pay no allocation at all:
+    // `input_attention` lists required or defaulted fields in declaration order, and
+    // `input_field_ranks` is the O(1) inverse of `input_order` for each input object.
+    let mut total_input_object_fields: u64 = 0;
+    let mut total_input_attention: u64 = 0;
+    for def in &types {
+      if def.kind() == TypeKind::InputObject {
+        let rows = def.fields().slice(&inputs);
+        total_input_object_fields =
+          total_input_object_fields.saturating_add(u64::try_from(rows.len()).unwrap_or(u64::MAX));
+        for field_def in rows {
+          if field_def.ty().is_non_null() || field_def.default_kind().is_present() {
+            total_input_attention = total_input_attention.saturating_add(1);
+          }
+        }
+      }
+    }
+    let total_input_object_fields = row_index(total_input_object_fields, limits.input_field_ranks)
+      .map_err(TableLimitExceeded::into_schema_errors)?
+      as usize;
+    let total_input_attention = row_index(total_input_attention, limits.input_attention)
+      .map_err(TableLimitExceeded::into_schema_errors)? as usize;
+    let mut input_rank_of: Vec<Range32> = if total_input_object_fields > 0 {
+      vec![Range32::EMPTY; types.len()]
+    } else {
+      Vec::new()
+    };
+    let mut input_field_ranks: Vec<u32> = vec![0u32; total_input_object_fields];
+    let mut input_attention_of: Vec<Range32> = if total_input_attention > 0 {
+      vec![Range32::EMPTY; types.len()]
+    } else {
+      Vec::new()
+    };
+    let mut input_attention: Vec<u32> = Vec::with_capacity(total_input_attention);
+    let mut rank_cursor = 0usize;
 
     // The meta-fields come after a group's declared fields, in the order the loop above appended
     // them, which is also the order their names were interned in.
     let meta_fields = [typename_sym, schema_field_sym, type_field_sym];
-    for (raw, def) in raw_types.iter().zip(&types) {
+    for (type_idx, (raw, def)) in raw_types.iter().zip(&types).enumerate() {
       match raw.kind {
         TypeKind::Object | TypeKind::Interface | TypeKind::Union => {
           let group = def.fields();
@@ -8460,16 +8666,45 @@ impl SchemaBuilder {
           }
           positions.finish();
         }
-        TypeKind::InputObject => place_inputs(
-          Placed {
-            meta: &mut input_meta,
-            order: &mut input_order,
-            default_of: &mut default_of,
-          },
-          &inputs,
-          def.fields(),
-          &raw.input_fields,
-        ),
+        TypeKind::InputObject => {
+          let group = def.fields();
+          place_inputs(
+            Placed {
+              meta: &mut input_meta,
+              order: &mut input_order,
+              default_of: &mut default_of,
+            },
+            &inputs,
+            group,
+            &raw.input_fields,
+          );
+          let rows = group.slice(&inputs);
+          if !rows.is_empty() {
+            let rank_range = row_range(rank_cursor, rows.len(), limits.input_field_ranks)
+              .map_err(TableLimitExceeded::into_schema_errors)?;
+            let ranks =
+              &mut input_field_ranks[rank_range.start() as usize..rank_range.end() as usize];
+            let attn_start = input_attention.len();
+            for (decl_rank, &at_u32) in group.slice(&input_order).iter().enumerate() {
+              let at = at_u32 as usize;
+              ranks[at] = decl_rank as u32;
+              let field_def = rows[at];
+              if field_def.ty().is_non_null() || field_def.default_kind().is_present() {
+                row_range(input_attention.len(), 1, limits.input_attention)
+                  .map_err(TableLimitExceeded::into_schema_errors)?;
+                input_attention.push(at_u32);
+              }
+            }
+            input_rank_of[type_idx] = rank_range;
+            rank_cursor = rank_range.end() as usize;
+            let attn_count = input_attention.len() - attn_start;
+            if attn_count > 0 {
+              input_attention_of[type_idx] =
+                row_range(attn_start, attn_count, limits.input_attention)
+                  .map_err(TableLimitExceeded::into_schema_errors)?;
+            }
+          }
+        }
         TypeKind::Enum => {
           let group = def.enum_values();
           let values = group.slice(&enum_values);
@@ -8596,6 +8831,16 @@ impl SchemaBuilder {
       default_nodes: defaults.nodes.into_boxed_slice(),
       default_strings: defaults.strings.into_boxed_str(),
       default_of: default_of.into_boxed_slice(),
+      input_tables: if input_field_ranks.is_empty() {
+        None
+      } else {
+        Some(std::boxed::Box::new(super::repr::InputObjectTables {
+          attention_of: input_attention_of.into_boxed_slice(),
+          attention: input_attention.into_boxed_slice(),
+          rank_of: input_rank_of.into_boxed_slice(),
+          field_ranks: input_field_ranks.into_boxed_slice(),
+        }))
+      },
     })
   }
 }
