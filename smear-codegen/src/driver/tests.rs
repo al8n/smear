@@ -191,11 +191,6 @@ fn a_code_outside_the_waivable_class_cannot_be_waived() {
   )]);
   not_honoured(&analysis, schema::INVALID_DEFAULT_VALUE);
 
-  // A construct of Z the analyzer gives no meaning yet, an object field's default: nothing of it
-  // is declared.
-  let analysis = analyze(&[("schema.graphqlx", "type Query { a: Int = 1 }\n")]);
-  not_honoured(&analysis, SmearKind::UnknownItem.code());
-
   // What the model keeps and the generator has no item for: an enum with a type parameter, and a `@oneOf`
   // field that is non-null, as written and as an instantiation gives it.
   let analysis = analyze(&[("schema.graphqlx", "enum E<T> { A }\n")]);

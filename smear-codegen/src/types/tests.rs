@@ -783,6 +783,16 @@ fn a_type_that_cannot_be_held_is_refused() {
       DiagnosticKind::InvalidRustType,
     ),
     (
+      "^::app::Author",
+      HeldType::new(parse_quote!(super::Key)),
+      DiagnosticKind::InvalidRustType,
+    ),
+    (
+      "^::app::Author",
+      HeldType::new(parse_quote!(Vec<Key>)),
+      DiagnosticKind::InvalidRustType,
+    ),
+    (
       "^::alloc::string",
       HeldType::beside(parse_quote!(Text)),
       DiagnosticKind::ModelError,

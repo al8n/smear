@@ -1174,9 +1174,11 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     }
     let mut cx = GenCx::new(cx, tables, options, Some(def.module()), &self.reports);
     let mut items = match tables.disposition(id) {
-      Disposition::Skip
-      | Disposition::LeftOut(LeftOut::Metadata | LeftOut::Planned)
-      | Disposition::Extern(_) => return,
+      Disposition::Skip | Disposition::LeftOut(LeftOut::Metadata) | Disposition::Extern(_) => {
+        return;
+      }
+      // It has no item, and what its owner puts beside it.
+      Disposition::LeftOut(LeftOut::Planned) => Items::new(),
       Disposition::LeftOut(LeftOut::TypeRef) => {
         let what = if def.kind() == DefKind::Union {
           "union"

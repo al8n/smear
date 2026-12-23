@@ -391,6 +391,10 @@ fn asks(cx: &GenCx<'_, '_>, member: MemberId) -> Asks {
     {
       Asks::Struct(of)
     }
+    // The default of a union that is elsewhere builds a value of that tree's item.
+    (Lower::Leaf(Leaf::Generated { def, .. }), DefKind::Union) if cx.place(*def).is_elsewhere() => {
+      Asks::Never
+    }
     (Lower::Leaf(Leaf::Generated { def, .. }), DefKind::Enum | DefKind::Union)
     | (Lower::Leaf(Leaf::Interface { def, .. }), DefKind::Interface)
       if *def == of =>
