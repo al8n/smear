@@ -92,7 +92,7 @@ fn an_object_holds_the_enum_that_it_is_a_variant_of() {
 }
 
 #[test]
-fn a_generic_scalar_has_the_impl_that_its_marker_asks_for() {
+fn a_generic_scalar_has_the_impl_of_its_marker() {
   fn tagged<T: Tag<Coin>>(_: &T) {}
   tagged(&smear_codegen_fixture::Inline(Coin::new().with_n(1)));
 }

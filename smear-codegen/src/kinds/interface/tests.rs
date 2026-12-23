@@ -1612,21 +1612,16 @@ fn a_marker_with_parameters_is_implemented_once() {
     assert_eq!(tags(&parsed(&output).1), expected, "{types}");
   }
 
-  // The marker's clause asks for the bound that the scalar states.
+  // An impl that reads the non-null form carries the bound that the scalar states on it.
   let output = run(
-    "interface Mark @marker\ninterface Tag<X> @marker where X: Mark\n\
-     scalar Bag<T> implements Tag<T> @extern(lang: \"rust\", type: \"smallvec::SmallVec\") \
+    "interface Mark @marker\ninterface Tag<X> @marker\n\
+     scalar Bag<T> implements Tag<T!> @extern(lang: \"rust\", type: \"smallvec::SmallVec\") \
      where T: Mark\n",
-  );
-  let text = dense(&output);
-  assert!(
-    text.contains("pubtraitTag<X>whereX:super::app::Mark,{}"),
-    "{text}"
   );
   let (_, app) = parsed(&output);
   let found = tags(&app);
   let [found] = found.as_slice() else {
-    panic!("not one: {text}");
+    panic!("not one: {found:?}");
   };
   assert_eq!(
     found.replace(",{}", "{}"),

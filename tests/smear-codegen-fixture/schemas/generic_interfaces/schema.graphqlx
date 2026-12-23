@@ -94,8 +94,8 @@ type Board {
 
 interface Kept @marker
 
-"A marker that asks something of what it is given."
-interface Tag<X> @marker where X: Kept
+"A marker that says of what a type is a tag."
+interface Tag<X> @marker
 
 type Coin implements Kept {
   n: Int
