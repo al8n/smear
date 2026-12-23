@@ -23,6 +23,7 @@ use crate::{
     upload::Out,
   },
   request::Decoded,
+  response_headers::withhold_cache_control,
 };
 
 /// Why an operation that opened has ended, noted before the session says that it has.
@@ -36,6 +37,8 @@ pub(crate) struct Note {
 struct Offered {
   op: OpId,
   output: Offer,
+  /// It is a result, and fields of it failed.
+  has_errors: bool,
 }
 
 /// One output of an operation, whose result is in the scratch.
@@ -193,7 +196,11 @@ impl<A: App> Connection<A> {
         self.credential_ended(Cause::Expired);
         return;
       }
-      Err(OpenRefused::BySession(refusal)) => refusal,
+      Err(OpenRefused::BySession(refusal)) => {
+        // The answer states the headers that `Handler::begin` added, which stand with the principal.
+        exchange.stage = Stage::Reading { bound };
+        refusal
+      }
     };
     match refusal {
       OpenRefusal::Request(errors) => self.refuse(Outcome::NoOperation, &errors, &source),
@@ -217,7 +224,12 @@ impl<A: App> Connection<A> {
   /// Answers with the results that are ready, while there is room for one.
   pub(crate) fn take_outputs(&mut self) {
     while self.takes_outputs() {
-      let Some(Offered { op, output }) = self.next_output() else {
+      let Some(Offered {
+        op,
+        output,
+        has_errors,
+      }) = self.next_output()
+      else {
         return;
       };
       // The session has ended an operation that has no more to offer. Its end is noted here, before
@@ -248,7 +260,7 @@ impl<A: App> Connection<A> {
         // One result ends the operation. Waiting for the session to say that it is complete would
         // hold the application's space for another turn.
         Offer::Next(written) => {
-          self.deliver_written(written, Outcome::Result, EndReason::Complete);
+          self.deliver_written(written, Outcome::Result { has_errors }, EndReason::Complete);
         }
         // An operation that is ended at its one result has no other output.
         Offer::Complete | Offer::Failed { .. } => self.defect(),
@@ -266,6 +278,10 @@ impl<A: App> Connection<A> {
       &mut |op, output: Output<'_, Bytes, A::Space, RequestContext<A>>| {
         let opened = phase.opened(op);
         let id = opened.and_then(|opened| opened.id);
+        let has_errors = match &output {
+          Output::Next(next) => next.response().errors().next().is_some(),
+          _ => false,
+        };
         let output = match output {
           // Nobody reads this one, so it is not written, and no limit is hit over it.
           Output::Next(_) if outliving.is_some_and(|outliving| outliving.has(op)) => {
@@ -302,7 +318,11 @@ impl<A: App> Connection<A> {
           // The session has no output beside these three.
           _ => Offer::Complete,
         };
-        offered = Some(Offered { op, output });
+        offered = Some(Offered {
+          op,
+          output,
+          has_errors,
+        });
         Flow::Pause
       },
     );
@@ -340,6 +360,9 @@ impl<A: App> Connection<A> {
 
   /// Answers the request in flight with `outcome`, whose body is `octets` if it has one. An
   /// operation the request still has ends as `why`.
+  ///
+  /// This is the operation's own answer, so it states the headers that the operation added. An
+  /// answer from anywhere else states none.
   pub(crate) fn deliver(&mut self, outcome: Outcome, octets: &[u8], why: EndReason) {
     let Some(exchange) = self.phase.exchange() else {
       return;
@@ -357,9 +380,12 @@ impl<A: App> Connection<A> {
       }
       None => None,
     };
+    let mut added = exchange.close_headers();
+    withhold_cache_control(&mut added, outcome.has_errors());
     let answer = Answer {
       status: cell.status,
       field: cell.field,
+      added: &added,
       body,
       close: false,
     };
@@ -383,8 +409,9 @@ impl<A: App> Connection<A> {
   }
 
   /// Leaves the stage of the exchange in flight. Its operation ends as `why`, its question is
-  /// closed, what it downloads is released, and its principal goes. No other place does any of
-  /// that, and [`leave_sparing`](Self::leave_sparing) is the only other way out of a stage.
+  /// closed, what it downloads is released, its response takes no more headers, and its principal
+  /// goes. No other place does any of that, and [`leave_sparing`](Self::leave_sparing) is the only
+  /// other way out of a stage.
   ///
   /// A download reports here that its exchange is done, whether it ended or was cut, since its head
   /// went out long before.
@@ -398,6 +425,7 @@ impl<A: App> Connection<A> {
     };
     let id = exchange.id;
     let unopened = unopened(why);
+    exchange.close_headers();
     match exchange.take_stage() {
       Stage::Ready { prepared, .. } => {
         let had_opened = self.end_op(prepared.op(), why, unopened);
@@ -431,6 +459,8 @@ impl<A: App> Connection<A> {
     let fresh = self.spare(why);
     let mutation = self.phase.exchange_mut().and_then(|exchange| {
       let op = exchange.mutation()?;
+      // It would add to a response that nobody writes.
+      exchange.close_headers();
       // The exchange's share of the principal goes with its stage.
       exchange.take_stage();
       Some((op, exchange.spared))

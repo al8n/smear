@@ -14,7 +14,7 @@ fn cells(media: Media) -> [(u16, Option<Media>); 8] {
     Outcome::Invalid,
     Outcome::NoOperation,
     Outcome::BadVariables,
-    Outcome::Result,
+    Outcome::Result { has_errors: false },
     Outcome::MutationOverGet,
     Outcome::Unanswerable,
   ]

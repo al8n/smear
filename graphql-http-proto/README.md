@@ -33,8 +33,17 @@ broke, a 403 once the time of a revocation is over and a 500 once the time of a 
 each follow a mutation that ran, in part or whole. Only a result says that it was applied.
 `Action::OpEnded` tells the application how it ended.
 
-The JSON answer to a GET states `Cache-Control: no-store`. A cache in front of the server cannot see
-whom a cookie names, and would give one client's result to the next.
+An application can add headers of its own to the answer of an operation, such as a cookie or a trace
+id. `RequestContext::response_headers` hands out what adds them, to `Handler::begin` and to each
+resolver, which can take it along and answer later. What the server states itself cannot be changed,
+and each refusal is an error at the call. An event stream and a WebSocket take none, and that is
+said to whoever asks, before anything is done. Once a principal is withdrawn no answer states any,
+since one could be a cookie for the session that was withdrawn.
+
+The JSON answer to a GET states `Cache-Control: no-store`, unless the application states a rule of
+its own. A cache in front of the server cannot see whom a cookie names, and would give one client's
+result to the next. So the application's rule is left out of an answer that has an error in it or
+sets a cookie.
 
 A request can bring files, as a multipart form with the parts `operations` and `map` in front. It
 needs one of the fields that a page cannot make a browser send. Its operation starts once `map` is

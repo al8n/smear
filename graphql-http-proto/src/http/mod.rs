@@ -38,6 +38,7 @@ use crate::{
     status::{Answer, Field, Outcome, Status},
     upload::Step,
   },
+  response_headers::{Limits, Slot},
   ws::{close::Code, socket::State},
 };
 
@@ -410,6 +411,7 @@ impl<A: App> Connection<A> {
     let answer = Answer {
       status,
       field,
+      added: &[],
       body: None,
       close,
     };
@@ -418,11 +420,16 @@ impl<A: App> Connection<A> {
 
   /// Reads the request in flight, or runs the socket, under the principal the application answered.
   pub(crate) fn authorize(&mut self, who: Authenticated<A::Principal>) {
+    // A socket has no exchange, and an event stream has its head before a field is resolved.
+    let exchange = self.phase.exchange();
+    let limits = exchange
+      .filter(|exchange| matches!(exchange.asks.media(), Media::Json(_)))
+      .map(|_| Limits::of(&self.options));
     // A connection without classes refuses every request at its head, and asks nothing.
     let bound = self
       .schemas
       .as_ref()
-      .and_then(|schemas| bind::<A>(schemas, who).ok());
+      .and_then(|schemas| bind::<A>(schemas, who, Slot::new(limits)).ok());
     if self.phase.socket().is_some() {
       match bound {
         Some(bound) => self.accept_socket(bound),

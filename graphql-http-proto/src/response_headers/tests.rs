@@ -1,4 +1,4 @@
-use super::{Fault, Of, RESERVED, check};
+use super::{Fault, Line, Of, RESERVED, check, rules_caches, withhold_cache_control};
 
 const BOTH: [Of; 2] = [Of::Operation, Of::File];
 
@@ -78,4 +78,36 @@ fn what_would_split_a_response_is_refused() {
   }
   let second = check("X", b"a\r\nSet-Cookie: b=c", Of::Operation);
   assert_eq!(second, Err(Fault::Value));
+}
+
+#[test]
+fn an_empty_rule_for_caches_is_none() {
+  for value in [&b"max-age=60"[..], b"private", b", no-cache"] {
+    assert!(rules_caches("cache-control", value), "{value:?}");
+    assert!(!rules_caches("X-Cache-Control", value), "{value:?}");
+  }
+  for value in [&b""[..], b" ", b",", b" , ,\t"] {
+    assert!(!rules_caches("Cache-Control", value), "{value:?}");
+  }
+}
+
+#[test]
+fn a_rule_for_caches_is_withheld() {
+  let line = |name: &str| -> Line { (Box::from(name), Box::from(&b"1"[..])) };
+  for (names, has_errors, left) in [
+    (
+      &["Cache-Control", "X"][..],
+      false,
+      &["Cache-Control", "X"][..],
+    ),
+    (&["Cache-Control", "X", "cache-control"], true, &["X"]),
+    (&["CACHE-CONTROL", "set-cookie"], false, &["set-cookie"]),
+    (&["Set-Cookie", "X"], true, &["Set-Cookie", "X"]),
+    (&[], true, &[]),
+  ] {
+    let mut lines: Vec<Line> = names.iter().copied().map(line).collect();
+    withhold_cache_control(&mut lines, has_errors);
+    let names: Vec<&str> = lines.iter().map(|(name, _)| &**name).collect();
+    assert_eq!(names, left);
+  }
 }

@@ -33,6 +33,7 @@ use crate::{
   Action, App, AuthInput, Challenge, Denial, DropReason, Event, ExchangeId, Handler, Instant, Now,
   PartId, Principal, RequestHead, UploadId, UploadTable, WriteLeaf,
   request::{Decoded, VariablesAt},
+  response_headers::Slot,
 };
 
 const OPERATOR: &str = "type Query { hello: String } type Mutation { write(v: Int): Int } \
@@ -360,12 +361,12 @@ impl Fixture {
   fn ada_until(&mut self, now: Now, unix: i64) -> BoundHandle<TestApp> {
     let ada = principal("ada", self.operator);
     let who = self.answered(now, ada, Some(expiry(unix))).unwrap();
-    bind::<TestApp>(&self.schemas, who).unwrap()
+    bind::<TestApp>(&self.schemas, who, Slot::new(None)).unwrap()
   }
 
   fn bound(&mut self, name: &'static str, class: SchemaClass) -> BoundHandle<TestApp> {
     let who = self.answered(NOW, principal(name, class), None).unwrap();
-    bind::<TestApp>(&self.schemas, who).unwrap()
+    bind::<TestApp>(&self.schemas, who, Slot::new(None)).unwrap()
   }
 
   /// Prepares `query` for `bound` under a reservation of its own, as a WebSocket carries it.
@@ -708,7 +709,7 @@ fn a_foreign_class_is_misconfigured() {
   for class in [foreign, beyond] {
     let who = fx.answered(NOW, principal("ada", class), None).unwrap();
     assert!(matches!(
-      bind::<TestApp>(&fx.schemas, who),
+      bind::<TestApp>(&fx.schemas, who, Slot::new(None)),
       Err(Misconfigured)
     ));
   }
@@ -734,7 +735,7 @@ fn a_set_without_a_number_binds_nothing() {
     .answered(NOW, principal("ada", handle), None)
     .unwrap();
   assert!(matches!(
-    bind::<TestApp>(&unnumbered, who),
+    bind::<TestApp>(&unnumbered, who, Slot::new(None)),
     Err(Misconfigured)
   ));
 }
@@ -767,7 +768,7 @@ fn a_principal_is_asked_for_its_class_once() {
     asked: Arc::clone(&asked),
   };
   let who = fx.answered(NOW, shifty, None).unwrap();
-  let bound = bind::<TestApp>(&fx.schemas, who).unwrap();
+  let bound = bind::<TestApp>(&fx.schemas, who, Slot::new(None)).unwrap();
 
   assert!(fx.prepare(&bound, WRITE).is_err());
   let hello = fx.prepared(&bound, HELLO);

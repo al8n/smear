@@ -109,6 +109,9 @@ impl<A: App> Connection<A> {
   /// The root fields of a mutation run one after another, so one that is cut leaves half of its
   /// writes behind. A 401 would then have the client send it again, since that status alone says
   /// that the request was not applied (RFC 9110 §15.5.2). No other says how far a mutation got.
+  ///
+  /// The result of a mutation that runs on after a revocation states no headers of the
+  /// application's. After an expiry it states them: the application withdrew nothing.
   pub(crate) fn credential_ended(&mut self, cause: Cause) {
     if self.phase.socket().is_some() {
       let why = match cause {
@@ -149,7 +152,11 @@ impl<A: App> Connection<A> {
         self.deny(&denial, EndReason::Expired, true);
       }
       (Cause::Revoked, false) => self.end_request(EndReason::Revoked),
-      (Cause::Revoked, true) => self.spare_exchange(EndReason::Revoked),
+      (Cause::Revoked, true) => {
+        // One of the headers can be a cookie for the very session that was withdrawn.
+        exchange.close_headers();
+        self.spare_exchange(EndReason::Revoked);
+      }
     }
   }
 

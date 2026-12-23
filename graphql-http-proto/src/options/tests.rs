@@ -42,6 +42,8 @@ fn the_defaults_are_the_expected_values() {
   assert_eq!(opts.json_max_depth().get(), 64);
   assert_eq!(opts.document_bytes_max().get(), 131_072);
   assert_eq!(opts.response_bytes_max().get(), 16_777_216);
+  assert_eq!(opts.max_response_headers(), 32);
+  assert_eq!(opts.response_header_bytes_max().get(), 8_192);
 
   // Timers and minimum rates.
   assert_eq!(opts.init_timeout(), Duration::from_secs(3));

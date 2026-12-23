@@ -9,6 +9,7 @@ use crate::{
   connection::transmit::TxQueue,
   fulmar::respond::{self, Fields, H1, Plan, RespondError},
   http::{date::imf_fixdate, negotiate::Media, origin::Cors, route::Route},
+  response_headers::{Line, rules_caches},
 };
 
 /// A status code and its reason phrase.
@@ -70,6 +71,12 @@ impl Field<'_> {
   }
 }
 
+impl<'a> From<&'a Line> for Field<'a> {
+  fn from((name, value): &'a Line) -> Self {
+    Self { name, value }
+  }
+}
+
 /// The fields of a response head, in written order.
 pub(crate) type FieldList<'f> = Vec<(&'f str, &'f [u8])>;
 
@@ -118,6 +125,8 @@ pub(crate) struct Answer<'a> {
   pub(crate) status: Status,
   /// The field this answer states for itself, as a 405 states `Allow`.
   pub(crate) field: Option<Field<'a>>,
+  /// What the application added to it.
+  pub(crate) added: &'a [Line],
   pub(crate) body: Option<Body<'a>>,
   /// No request can follow this answer.
   pub(crate) close: bool,
@@ -129,6 +138,7 @@ impl Answer<'_> {
     Self {
       status,
       field: None,
+      added: &[],
       body: None,
       close: false,
     }
@@ -139,6 +149,7 @@ impl Answer<'_> {
     Self {
       status,
       field: None,
+      added: &[],
       body: None,
       close: true,
     }
@@ -158,13 +169,23 @@ pub(crate) enum Outcome {
   NoOperation,
   /// Its variables are not of the types the operation declares.
   BadVariables,
-  /// The operation ran, whether or not it met errors.
-  Result,
+  /// The operation ran.
+  Result {
+    /// Fields of it failed.
+    has_errors: bool,
+  },
   /// The request is a mutation, and a GET is safe (RFC 9110 §9.2.1).
   MutationOverGet,
   /// The server cannot answer: its result is too long or cannot be written, its operation had its
   /// time, or it is misconfigured.
   Unanswerable,
+}
+
+impl Outcome {
+  /// Whether its answer says that anything went wrong.
+  pub(crate) const fn has_errors(self) -> bool {
+    !matches!(self, Self::Result { has_errors: false })
+  }
 }
 
 /// The status of an outcome, and what its body is written as.
@@ -204,7 +225,7 @@ pub(crate) const fn of_outcome(outcome: Outcome, media: Media) -> Cell {
         }
       }
     }
-    Outcome::Result => (Status::OK, None, Some(media)),
+    Outcome::Result { .. } => (Status::OK, None, Some(media)),
     Outcome::MutationOverGet => (
       Status::METHOD_NOT_ALLOWED,
       Some(Field {
@@ -253,13 +274,20 @@ pub(crate) fn write(
 ) -> Result<(), RespondError> {
   let octets = answer.body.map(|body| body.octets);
   let length = octets.map_or(0, |octets| u64::try_from(octets.len()).unwrap_or(u64::MAX));
+  // The application may not add one that an answer states for itself, so none is here twice.
+  let added = answer.added.iter().map(Field::from);
+  let own: Vec<Field<'_>> = answer.field.into_iter().chain(added).collect();
+  let is_ruled = own
+    .iter()
+    .any(|field| rules_caches(field.name, field.value));
   let head = Head {
     status: answer.status,
-    own: answer.field.as_slice(),
+    own: &own,
     // A shared cache may store the answer to a GET and give it to the next client. It leaves alone
-    // what was asked for with `Authorization` (RFC 9111 §3.5), but a cookie names a client too.
+    // what was asked for with `Authorization` (RFC 9111 §3.5), but a cookie names a client too. So
+    // this is what a GET states, unless the application knows better.
     cache_control: match answer.body {
-      Some(body) if body.of_get => Some(b"no-store"),
+      Some(body) if body.of_get && !is_ruled => Some(b"no-store"),
       _ => None,
     },
     content_type: answer.body.map(|body| content_type(body.media)),
@@ -282,9 +310,9 @@ pub(crate) fn write(
 /// Writes the head of a final response, which states `close` when the connection carries no request
 /// after it. Every final response has its head from here.
 ///
-/// The fields stand in this order: `Date`; the response's own, and `Upgrade` behind those of a 426;
-/// `Cache-Control`; `Content-Type`; its framing; `Vary`; the `Access-Control-*` fields;
-/// `Connection`.
+/// The fields stand in this order: `Date`; the response's own, the application's among them, and
+/// `Upgrade` behind those of a 426; `Cache-Control`; `Content-Type`; its framing; `Vary`; the
+/// `Access-Control-*` fields; `Connection`.
 pub(crate) fn write_head(
   h1: &mut H1,
   reply: &ReplyHead,

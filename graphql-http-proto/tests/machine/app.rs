@@ -8,8 +8,8 @@ use std::{
 
 use bytes_1::Bytes;
 use graphql_http_proto::{
-  App, ClassConfig, Handler, Principal, RequestContext, SchemaClass, SchemaSet, Ticket, UploadId,
-  WriteLeaf,
+  App, ClassConfig, Handler, Principal, RequestContext, ResponseHeaderError, ResponseHeaders,
+  SchemaClass, SchemaSet, Ticket, UploadId, WriteLeaf,
 };
 use graphql_proto::{
   ArgumentSourceRef, FieldRequest, Leaf, Owned, SourceField,
@@ -292,6 +292,16 @@ pub enum SourceStep {
   Fail(&'static str),
 }
 
+/// A header that the application adds to the response of an operation.
+pub struct Addition {
+  /// `begin`, or the name of the field whose resolver adds it.
+  pub at: &'static str,
+  pub name: String,
+  pub value: Vec<u8>,
+  /// What the application was told, once for each time that it added it.
+  pub told: Vec<Result<(), ResponseHeaderError>>,
+}
+
 /// `hello`, `big` and `tag` answer at once, and so does `ticks` with its event. `slow` and `write`
 /// wait, and so does each field that takes uploads.
 #[derive(Default)]
@@ -306,6 +316,11 @@ pub struct TestHandler {
   pub unix: i64,
   /// The tickets whose principals were withdrawn.
   pub revoked: Vec<Ticket>,
+  /// The headers that it adds, by itself.
+  pub adds: Vec<Addition>,
+  /// What each operation that began had for the headers of its response, for a row that adds them
+  /// as a resolver does that answers later.
+  pub headers: Option<Vec<Result<ResponseHeaders, ResponseHeaderError>>>,
   /// Each operation that asked for a field or a source, once.
   #[allow(dead_code, reason = "the fuzz targets alone read it")]
   pub ran: Vec<OpId>,
@@ -320,6 +335,15 @@ impl TestHandler {
       self.ran.push(op);
     }
   }
+
+  /// Adds the headers that a row has it add at `at`.
+  fn add_headers(&mut self, at: &str, cx: &RequestContext<TestApp>) {
+    for addition in self.adds.iter_mut().filter(|addition| addition.at == at) {
+      let headers = cx.response_headers();
+      let told = headers.and_then(|headers| headers.append(&addition.name, &addition.value));
+      addition.told.push(told);
+    }
+  }
 }
 
 type Cx<'c> = FieldCx<'c, Bytes, TestSpace, RequestContext<TestApp>>;
@@ -331,6 +355,7 @@ impl Resolve<'static, Bytes, TestSpace, RequestContext<TestApp>, Owned<Bytes>> f
     field: &FieldRequest<'_, 'static, Bytes, TestValue, Owned<Bytes>>,
   ) -> Resolution<TestValue> {
     self.ran(cx.op());
+    self.add_headers(field.name(), cx.context());
     match field.name() {
       "hello" => Resolution::Value(TestValue::Text("world".to_owned())),
       "big" => {
@@ -430,6 +455,10 @@ impl Handler<TestApp> for TestHandler {
       );
     }
     self.begun += 1;
+    if let Some(headers) = &mut self.headers {
+      headers.push(cx.response_headers());
+    }
+    self.add_headers("begin", cx);
     (TestSpace, TestValue::Null)
   }
 }

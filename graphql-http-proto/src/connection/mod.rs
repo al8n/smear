@@ -128,7 +128,8 @@ impl TransportState {
 /// Each request is a question first: [`Action::Authenticate`] asks who sent it, and none of its
 /// content is read before [`handle_authenticated`](Self::handle_authenticated) answers. Its
 /// operation then runs under that principal, through the [`Handler`] that `poll_resolve` is given,
-/// and [`Action::OpEnded`] says when and why it ended.
+/// and [`Action::OpEnded`] says when and why it ended. What it adds to the headers of its response
+/// it adds through its context, and the driver has no part in that.
 ///
 /// A request can turn the connection into a WebSocket that speaks graphql-transport-ws. It is asked
 /// about once, when the client's `connection_init` arrives, and all its operations run under that

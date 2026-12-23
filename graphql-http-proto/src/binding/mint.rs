@@ -36,8 +36,10 @@ use smear_parser::{
 use super::{SchemaClass, Ticket};
 use crate::{
   Action, App, AuthInput, Challenge, Denial, DropReason, Event, Handler, Instant, Now, Principal,
-  RequestHead, UploadId, UploadTable, request::Decoded,
+  RequestHead, UploadId, UploadTable, request::Decoded, response_headers::Slot,
 };
+#[cfg(feature = "std")]
+use crate::{ResponseHeaderError, ResponseHeaders};
 
 /// How many operations one WebSocket runs at once where its class does not say: 32.
 const SUBSCRIPTIONS_PER_SOCKET: NonZeroU32 = NonZeroU32::MIN.saturating_add(31);
@@ -414,6 +416,9 @@ struct Bound<A: App> {
   class: Arc<ClassConfig>,
   term: Option<Term>,
   ticket: Ticket,
+  /// The headers that the exchange's operation adds to its response. They stand here since the two
+  /// share nothing else.
+  headers: Slot,
 }
 
 /// A share of one bound principal.
@@ -432,7 +437,7 @@ pub(crate) struct Misconfigured;
 /// Binds an authenticated principal to the class of `set` it names.
 ///
 /// The principal is asked for its class here and never again, so what it would answer later changes
-/// nothing for the operations bound to it.
+/// nothing for the operations bound to it. `headers` takes what those add to the response.
 ///
 /// # Errors
 ///
@@ -440,6 +445,7 @@ pub(crate) struct Misconfigured;
 pub(crate) fn bind<A: App>(
   set: &SchemaSet,
   who: Authenticated<A::Principal>,
+  headers: Slot,
 ) -> Result<BoundHandle<A>, Misconfigured> {
   let Authenticated {
     principal,
@@ -453,6 +459,7 @@ pub(crate) fn bind<A: App>(
       class,
       term,
       ticket,
+      headers,
     }),
   })
 }
@@ -473,6 +480,11 @@ impl<A: App> BoundHandle<A> {
   /// The principal, for the actions that carry one: a spool's and a download's.
   pub(crate) fn principal(&self) -> &A::Principal {
     &self.bound.principal
+  }
+
+  /// The headers that are added to the response.
+  pub(crate) fn headers(&self) -> &Slot {
+    &self.bound.headers
   }
 
   /// The expiry this principal was answered with, if it has one.
@@ -682,8 +694,8 @@ pub(crate) enum OpenRefused<V> {
   BySession(OpenRefusal<V>),
 }
 
-/// What an operation's resolvers run under: its principal, and the head and the uploads of the
-/// request it came in.
+/// What an operation's resolvers run under: its principal, the head and the uploads of the request
+/// it came in, and the headers they add to its response.
 ///
 /// The machine makes one when it opens an operation, and nothing else can: it has no constructor
 /// and no `Clone`. Its principal is the one the operation's document was validated for, against the
@@ -717,6 +729,25 @@ impl<A: App> RequestContext<A> {
   #[inline]
   pub fn uploads(&self) -> &UploadTable {
     &self.uploads
+  }
+
+  /// Adds headers of the application's own to the response, such as a cookie or a trace id.
+  ///
+  /// A resolver that answers later takes the handle along. What it adds is there before its value
+  /// is, so it is too late for its own field only if its client goes or its principal is withdrawn
+  /// meanwhile.
+  ///
+  /// # Errors
+  ///
+  /// - [`ResponseHeaderError::Streamed`] for an operation on a WebSocket, and for one whose client
+  ///   asked for an event stream. So a resolver that has to set a cookie asks here first, and does
+  ///   nothing that it would have to undo.
+  /// - [`ResponseHeaderError::TooLate`] once nobody waits for the response any more, as when a
+  ///   mutation outlives its client.
+  #[cfg(feature = "std")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+  pub fn response_headers(&self) -> Result<ResponseHeaders, ResponseHeaderError> {
+    self.bound.headers().handle()
   }
 }
 

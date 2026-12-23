@@ -16,6 +16,7 @@ use crate::{
   binding::{BoundHandle, Pending, Prepared},
   connection::outlive::Spared,
   http::{decide::Asks, download::Download, status::ReplyHead, upload::FormSide},
+  response_headers::{Line, Slot},
 };
 
 /// How a request frames its content.
@@ -298,6 +299,16 @@ impl<A: App> Exchange<A> {
       | Stage::Running { bound, .. } => Some(bound),
       Stage::Upgrading { .. } | Stage::Asked { .. } | Stage::Answered => None,
     }
+  }
+
+  /// Takes no more headers for the response from its operation, and hands out those that were
+  /// added.
+  ///
+  /// Whatever leaves the stage of the exchange calls this. Its operation can run on without it, and
+  /// would add to a response that nobody writes.
+  pub(crate) fn close_headers(&self) -> Vec<Line> {
+    let headers = self.bound().map(BoundHandle::headers);
+    headers.map(Slot::close).unwrap_or_default()
   }
 
   /// Whether the application owes the exchange its next step.

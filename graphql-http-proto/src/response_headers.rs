@@ -1,11 +1,31 @@
-//! What an application may add to the head of a response.
+//! What an application may add to the head of a response, and where the code that runs an operation
+//! puts it.
 
-use ::fulmar::proto::http_semantics::grammar::{is_token, validate_field_value};
+#[cfg(feature = "std")]
+mod handle;
+
+use std::{boxed::Box, vec::Vec};
+
+use ::fulmar::proto::http_semantics::grammar::{is_token, list_elements, validate_field_value};
+
+use crate::Options;
+
+#[cfg(feature = "std")]
+pub(crate) use handle::Slot;
+#[cfg(feature = "std")]
+pub use handle::{ResponseHeaderError, ResponseHeaders};
+
+/// One header that an application states: its name and its value.
+pub(crate) type Line = (Box<str>, Box<[u8]>);
 
 /// Whose response a header is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Of {
   /// An operation's, whose octets the server writes.
+  #[cfg_attr(
+    not(feature = "std"),
+    allow(dead_code, reason = "with `alloc` alone no operation adds a header")
+  )]
   Operation,
   /// A file's, whose octets are the application's.
   File,
@@ -41,6 +61,9 @@ const RESERVED: &[&str] = &[
 
 /// The server does not encode what it writes. A file may have been encoded by the application.
 const CONTENT_ENCODING: &str = "Content-Encoding";
+
+const SET_COOKIE: &str = "Set-Cookie";
+const CACHE_CONTROL: &str = "Cache-Control";
 
 /// Who may read a response is decided by the CORS policy, and by nothing the application says of
 /// one response.
@@ -83,6 +106,65 @@ fn is_reserved(name: &str, of: Of) -> bool {
       .iter()
       .any(|reserved| reserved.eq_ignore_ascii_case(name))
     || (of == Of::Operation && CONTENT_ENCODING.eq_ignore_ascii_case(name))
+}
+
+/// Whether the header `name: value` says what a cache may do with the response. An empty
+/// `Cache-Control` says nothing.
+pub(crate) fn rules_caches(name: &str, value: &[u8]) -> bool {
+  name.eq_ignore_ascii_case(CACHE_CONTROL) && list_elements(value).next().is_some()
+}
+
+/// Takes the application's `Cache-Control` out of `lines`, where the answer they stand in is not
+/// one that a cache may keep: it `has_errors`, or it sets a cookie.
+///
+/// Whoever added it could not know, since only the whole answer shows either. An error can be about
+/// this client alone, as that of a quota which is used up. A cookie names a client, and keeps no
+/// cache from storing the answer (RFC 9111 §7.3).
+pub(crate) fn withhold_cache_control(lines: &mut Vec<Line>, has_errors: bool) {
+  let sets_a_cookie = lines
+    .iter()
+    .any(|(name, _)| name.eq_ignore_ascii_case(SET_COOKIE));
+  if has_errors || sets_a_cookie {
+    lines.retain(|(name, _)| !name.eq_ignore_ascii_case(CACHE_CONTROL));
+  }
+}
+
+/// How much an operation may add to its response.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(
+  not(feature = "std"),
+  allow(dead_code, reason = "with `alloc` alone no operation adds a header")
+)]
+pub(crate) struct Limits {
+  /// How many headers.
+  count: usize,
+  /// How many octets of the head they take.
+  octets: usize,
+}
+
+impl Limits {
+  pub(crate) fn of(options: &Options) -> Self {
+    Self {
+      count: usize::from(options.max_response_headers()),
+      octets: usize::try_from(options.response_header_bytes_max().get()).unwrap_or(usize::MAX),
+    }
+  }
+}
+
+/// Where an exchange keeps the headers that its operation adds. With `alloc` alone there is no lock
+/// for them, and it adds none.
+#[cfg(not(feature = "std"))]
+pub(crate) struct Slot;
+
+#[cfg(not(feature = "std"))]
+impl Slot {
+  pub(crate) const fn new(_: Option<Limits>) -> Self {
+    Self
+  }
+
+  pub(crate) const fn close(&self) -> Vec<Line> {
+    Vec::new()
+  }
 }
 
 #[cfg(all(test, feature = "std"))]
