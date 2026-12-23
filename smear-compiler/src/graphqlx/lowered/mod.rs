@@ -1,14 +1,229 @@
-//! The names that a lowerer to GraphQL, and a generator of code, give what has none of its own.
+//! What a GraphQLx schema is in GraphQL: which types it has there, and the names that a lowerer,
+//! and a generator of code, give what has none of its own.
 
-mod shows;
+use std::{collections::BTreeMap, string::String, vec, vec::Vec};
 
-use std::{string::String, vec, vec::Vec};
+use tokora::diagnostic::Location;
 
 use super::{
+  analysis::Analysis,
   builtin::{ALIASES, BuiltinAlias, BuiltinName, Target},
-  id::TypeExprId,
-  model::{Def, Model, Origin, TypeExpr, TypeExprKind},
+  diagnostic::Diagnostics,
+  id::{TyId, TypeExprId},
+  model::{Def, Member, Model, NamedTy, Origin, TyKind, TypeExpr, TypeExprKind},
 };
+
+pub use closed::{ClosedArg, ClosedType};
+
+mod closed;
+mod shows;
+mod walk;
+
+/// How many rows a [`Lowering`] makes at most, unless it is told.
+const MAX_ROWS: u32 = 1 << 20;
+
+/// Writes a GraphQLx schema as GraphQL: which types, under which names.
+///
+/// A type is part of the schema when a root reaches it: one of the root operation types, or a type
+/// that [`with_type`](Self::with_type) adds. It is reached through the types of fields, of their
+/// arguments and of input fields, through `implements` entries and the members of unions, and
+/// through what a list, a set, a map and a `NonZero` hold; and an object that has no type parameter
+/// is reached through an interface it declares, where a field, an argument or another type holds
+/// that interface. A definition that takes type arguments is a type for each set of them that is
+/// reached.
+///
+/// # Budgets
+///
+/// A small schema can have very many types, since a generic definition is copied for each of its
+/// instantiations. [`with_max_rows`](Self::with_max_rows) bounds what is made of it. A row is spent
+/// for each closed type put together, and for each of its arguments; for each type reached; and for
+/// each field, argument, input field, `implements` entry and member of a union that is looked at,
+/// in each type that has it. Past it the answer is a
+/// [`ResourceLimit`](super::DiagnosticKind::ResourceLimit).
+#[derive(Clone)]
+pub struct Lowering<F = fn(Member<'_>) -> bool> {
+  /// Which members are no part of the schema.
+  leaves_out: F,
+  /// The types to start from beside the schema's roots.
+  types: Vec<TyId>,
+  /// The most rows it makes.
+  max_rows: u32,
+}
+
+/// Leaves out no member.
+fn nothing(_: Member<'_>) -> bool {
+  false
+}
+
+impl Lowering {
+  /// Leaves nothing out, and starts from the schema's roots alone.
+  #[inline]
+  pub fn new() -> Self {
+    Self {
+      leaves_out: nothing,
+      types: Vec::new(),
+      max_rows: MAX_ROWS,
+    }
+  }
+}
+
+impl Default for Lowering {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl<F> core::fmt::Debug for Lowering<F> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Lowering")
+      .field("types", &self.types)
+      .field("max_rows", &self.max_rows)
+      .finish_non_exhaustive()
+  }
+}
+
+impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
+  /// Leaves out each field, argument and input field that `leaves_out` answers `true` for: it is
+  /// not written, and is no road to a type. It replaces the function given before. It is not asked
+  /// about an enum's values.
+  #[inline]
+  #[must_use]
+  pub fn without<G: Fn(Member<'_>) -> bool>(self, leaves_out: G) -> Lowering<G> {
+    Lowering {
+      leaves_out,
+      types: self.types,
+      max_rows: self.max_rows,
+    }
+  }
+
+  /// Adds `ty` as a root: a closed type that the program writes, as one of
+  /// [`Model::instantiations`] is, which no root reaches. An input object stands on the input side,
+  /// as does a union that only an input can hold, and any other type on the output side.
+  ///
+  /// [`lower`](Self::lower) panics when `ty` is not of the analysis, as [`Model::ty`] does, and
+  /// when it names a type parameter.
+  #[inline]
+  #[must_use]
+  pub fn with_type(mut self, ty: TyId) -> Self {
+    self.types.push(ty);
+    self
+  }
+
+  /// The most rows a lowering makes: see "Budgets". 2^20 by default.
+  #[inline]
+  #[must_use]
+  pub fn with_max_rows(mut self, max: u32) -> Self {
+    self.max_rows = max;
+    self
+  }
+
+  /// What `analysis` is in GraphQL; else what GraphQL cannot say of it, or which limit was passed.
+  /// `Err` with an empty list when the analysis is not ok: it has said why itself.
+  ///
+  /// The analysis judges each instantiation that the program writes, and those that these lead to
+  /// through definitions that do not grow. Any other that is reached is refused, as an
+  /// [`UnboundedInstantiation`](super::DiagnosticKind::UnboundedInstantiation).
+  ///
+  /// # Panics
+  ///
+  /// When a type that [`with_type`](Self::with_type) added is not one of the analysis, or names a
+  /// type parameter.
+  pub fn lower<'a>(&self, analysis: &'a Analysis) -> Result<Lowered<'a>, Diagnostics> {
+    if !analysis.is_ok() {
+      return Err(Diagnostics::from_iter([]));
+    }
+    let model = analysis.model();
+    let further = self.further(model);
+    let reached = walk::walk(analysis, &self.leaves_out, &further, self.max_rows)?;
+    Ok(Lowered {
+      model,
+      reached,
+      warnings: Diagnostics::from_iter([]),
+    })
+  }
+
+  /// The added types, each with where the program writes it first: where its definition is, for one
+  /// that only a value writes.
+  fn further(&self, model: &Model) -> Vec<walk::Further> {
+    if self.types.is_empty() {
+      return Vec::new();
+    }
+    let mut written: BTreeMap<TyId, Option<Location>> = BTreeMap::new();
+    for &ty in &self.types {
+      assert!(
+        model.ty(ty).is_closed(),
+        "a type to start from names no type parameter"
+      );
+      written.insert(ty, None);
+    }
+    for occurrence in model.type_exprs() {
+      let occurrence = model.type_expr(occurrence);
+      if let Some(at) = written.get_mut(&occurrence.ty()) {
+        at.get_or_insert(occurrence.location());
+      }
+    }
+    self
+      .types
+      .iter()
+      .map(|&ty: &TyId| walk::Further {
+        ty,
+        at: written
+          .get(&ty)
+          .copied()
+          .flatten()
+          .unwrap_or_else(|| defined(model, ty)),
+      })
+      .collect()
+  }
+}
+
+/// Where the definition of `ty` is, or of what it is a list of.
+fn defined(model: &Model, mut ty: TyId) -> Location {
+  loop {
+    match model.ty(ty).kind() {
+      TyKind::List(element) => ty = element,
+      TyKind::Named(NamedTy { def, .. }) => return model.def(def).location(),
+      TyKind::Param(_) | TyKind::Unresolved => return Location::entire(0),
+    }
+  }
+}
+
+/// A schema in GraphQL: its types, by name, and what each is in GraphQLx.
+pub struct Lowered<'a> {
+  /// The model it was made of.
+  model: &'a Model,
+  /// What its roots reach.
+  reached: walk::Reached,
+  /// What is no error.
+  warnings: Diagnostics,
+}
+
+impl Lowered<'_> {
+  /// What is no error.
+  #[inline]
+  pub const fn warnings(&self) -> &Diagnostics {
+    &self.warnings
+  }
+}
+
+impl core::fmt::Debug for Lowered<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Lowered")
+      .field("reached", &self.reached.nodes.len())
+      .field("warnings", &self.warnings)
+      .finish_non_exhaustive()
+  }
+}
+
+/// Which way a value goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Side {
+  /// Out of the server: what a field answers.
+  Output,
+  /// Into it: an argument, and what an input object holds.
+  Input,
+}
 
 /// The name of the field that stands for `member`, one of a union's
 /// [`union_members`](crate::graphqlx::Def::union_members), in the `@oneOf` input object that an

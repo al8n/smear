@@ -611,7 +611,8 @@ pub use id::{
 };
 pub use limits::Limits;
 pub use lowered::{
-  NamePart, graphql_scalar, instance_name, list_name, union_member_key, written_scalar,
+  ClosedArg, ClosedType, Lowered, Lowering, NamePart, Side, graphql_scalar, instance_name,
+  list_name, union_member_key, written_scalar,
 };
 pub use model::{
   AliasTypeExpr, Application, ApplicationArgument, BinaryExpr, BinaryOp, Builtins, CanonicalName,
