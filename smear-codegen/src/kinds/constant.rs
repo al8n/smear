@@ -1,5 +1,6 @@
 //! Constants: a function, and a `const` item where the value is one.
 
+use quote::quote;
 use smear_compiler::graphqlx::{Def, Diagnostic};
 use syn::{Attribute, parse_quote};
 use tokora::diagnostic::Diagnose;
@@ -8,6 +9,7 @@ use crate::{
   GenCx, Item, Items,
   docs::{attribute, of_definition},
   kinds::interior_mutable_allow_attr,
+  safe_ident::SafeIdent,
   values::Refused,
 };
 
@@ -33,7 +35,7 @@ pub(crate) fn default_constant(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
     }
   };
 
-  let (item, function) = (names.item.ident(), names.function.ident());
+  let function = names.function.ident();
   let (ty, value) = (ty.ty(), lowered.expr());
   let docs = |note: Option<&str>| -> Vec<Attribute> {
     let docs = of_definition(cx, def, note);
@@ -44,12 +46,15 @@ pub(crate) fn default_constant(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
     def.name()
   );
   let (own, called) = (docs(None), docs(Some(&note)));
-  if !tables.ctors().is_const_value(lowered) {
+  let constant = tables.ctors().is_const_value(lowered);
+  let item = names.item.as_ref().filter(|_| constant);
+  let Some(item) = item.map(SafeIdent::ident) else {
+    let constant = constant.then(|| quote!(const));
     return Items::new().with(Item::syn(
       at,
-      parse_quote!(#(#called)* pub fn #function() -> #ty { #value }),
+      parse_quote!(#(#called)* pub #constant fn #function() -> #ty { #value }),
     ));
-  }
+  };
   let Some(path) = tables
     .tree()
     .path_in(cx.model(), cx.module(), def.module(), item.clone())

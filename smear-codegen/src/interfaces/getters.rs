@@ -3,7 +3,7 @@
 use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
 
 use proc_macro2::Span;
-use smear_compiler::graphqlx::{DefId, Diagnostic, MemberId, TypeExprId};
+use smear_compiler::graphqlx::{DefId, Diagnostic, MemberId, ModuleId, TypeExprId};
 use syn::{
   Expr, ExprPath, Ident, Type, TypePath,
   ext::IdentExt,
@@ -443,10 +443,21 @@ pub(crate) fn settle(cx: &mut GenCx<'_, '_>) -> BTreeMap<DefId, Getters> {
     let own = declare(cx, id, &declared);
     declared.insert(id, own);
   }
+  // The value enum of an interface answers for each one that it lists, in its own module.
+  let mut enums: BTreeMap<DefId, BTreeMap<ModuleId, DefId>> = BTreeMap::new();
+  for id in interfaces.ids().filter(|&id| interfaces.has_value(id)) {
+    for entry in interfaces.listed(id) {
+      #[cfg(test)]
+      crate::steps::tick();
+      let by_module = enums.entry(entry.interface).or_default();
+      by_module.entry(cx.model().def(id).module()).or_insert(id);
+    }
+  }
   declared
     .into_iter()
     .map(|(id, Declared { mut getters, .. })| {
-      getters.retain(|getter| answered(cx, id, getter));
+      let enums = enums.remove(&id).unwrap_or_default();
+      getters.retain(|getter| answered(cx, id, getter, &enums));
       (id, Getters::from(getters))
     })
     .collect()
@@ -509,6 +520,13 @@ fn declare(cx: &mut GenCx<'_, '_>, id: DefId, declared: &BTreeMap<DefId, Declare
       report_method_dropped(cx, member.location(), &method, &winner);
       continue;
     }
+    // Two fields may give one name: `type` and `type_` do.
+    let of = format!(
+      "`{}`, for its field `{}`",
+      model.def(id).name(),
+      member.name()
+    );
+    taken.insert(method.clone(), of);
     own.getters.push(Getter {
       field,
       method: Ident::new(&method, Span::call_site()),
@@ -555,9 +573,15 @@ fn whole(render: &Render<'_>, recipe: &Lower) -> Option<Type> {
   })
 }
 
-/// Whether every object that implements `id` and that this tree writes answers `getter`; the first
-/// that does not is reported.
-fn answered(cx: &mut GenCx<'_, '_>, id: DefId, getter: &Getter) -> bool {
+/// Whether every object that implements `id` and that this tree writes answers `getter`, and so does a
+/// value enum in each module of `enums`, that of the interface there; the first that does not is
+/// reported.
+fn answered(
+  cx: &mut GenCx<'_, '_>,
+  id: DefId,
+  getter: &Getter,
+  enums: &BTreeMap<ModuleId, DefId>,
+) -> bool {
   let (model, tables) = (cx.model(), cx.tables());
   let own = cx.render();
   let render = |of: DefId| Render {
@@ -571,6 +595,14 @@ fn answered(cx: &mut GenCx<'_, '_>, id: DefId, getter: &Getter) -> bool {
   if let Err(reason) = answer(tables, &render(id), field, &[]) {
     report_left_out(cx, id, field, &reason, None);
     return false;
+  }
+  for &of in enums.values() {
+    if let Err(reason) = answer(tables, &render(of), field, &[]) {
+      let of = model.def(of).name();
+      let reason = format!("the value enum of `{of}` does not answer it: {reason}");
+      report_left_out(cx, id, field, &reason, None);
+      return false;
+    }
   }
   let interfaces = tables.interfaces();
   for &(object, entry) in interfaces.implementors(id) {
