@@ -86,6 +86,7 @@ span-table = false
 | `span-table` | on | `<file>.spans.json` beside the file |
 | `defined-at` | **off**, where the library has it on | each item's docs say where the schema defines it; in a file that is checked in, the line changes with every edit above the definition |
 | `default-impls`, `schema-defaults`, `display` | off | the library's switches of those names |
+| `default-directive-read` | on | whether `@default` states a field's default |
 | `[output.serde]`: `serialize`, `deserialize`, `path` | off | the table, empty or not, turns serde's two derives on; a key turns one off, or says where serde is |
 
 A Rust fact of a scalar has no key: the schema's `@rust` states it.

@@ -362,6 +362,9 @@ fn options(written: &RawOutput, mistakes: &mut Mistakes<'_>) -> CodegenOptions {
   if let Some(display) = written.display {
     options = options.with_display(display);
   }
+  if let Some(read) = written.default_directive_read {
+    options = options.with_default_directive_read(read);
+  }
   if let Some(serde) = &written.serde {
     options = options.with_serde(Some(self::serde(serde, mistakes)));
   }
@@ -572,6 +575,7 @@ struct RawOutput {
   default_impls: Option<bool>,
   schema_defaults: Option<bool>,
   display: Option<bool>,
+  default_directive_read: Option<bool>,
   serde: Option<RawSerde>,
 }
 
