@@ -1,12 +1,15 @@
-use smear_compiler::graphqlx::{Analysis, Def, DefId, Member, MemberId, Model, Namespace};
+use smear_compiler::graphqlx::{
+  Analysis, Def, DefId, Member, MemberId, Model, Namespace, TypeExpr,
+};
 use syn::parse_quote;
 use tokora::diagnostic::Diagnose;
 use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, VariantModel};
 
 use super::{MemberState, Written};
 use crate::{
-  Base, CodegenOptions, Derives, DiagnosticKind, GenCx, Generated, Generator, HeldType, Item,
-  ItemBody, Items, Place, Plan, Plugin, PluginCx, Position, Run, RustType, TypeInfo,
+  Base, CodegenOptions, Derives, DiagnosticKind, GenCx, Generated, Generator, HeldType,
+  InterfaceOptions, Item, ItemBody, Items, Place, Plan, Plugin, PluginCx, Position, Run, RustType,
+  TypeInfo, VariantOf,
   options::printed,
   test_support::{analyze_all, record_with, stating},
 };
@@ -259,9 +262,9 @@ fn an_interface_is_recorded_by_its_trait() {
     one("interface Mark @marker\ninterface Node { id: ID! }\ntype A implements Node { id: ID! }\n");
   let model = analysis.model();
   let record = written(&run(&analysis, &Owner::new(), "rows", |_| {}));
-  for name in ["Mark", "Node"] {
+  for (name, members) in [("Mark", 0), ("Node", 1)] {
     let item = record.def(def(model, name)).expect("a trait");
-    assert!(item.members().is_empty());
+    assert_eq!(item.members().len(), members);
     assert_eq!(
       path(&record, model, name),
       format!("crate::rows::app::{name}")
@@ -613,7 +616,7 @@ fn a_record_that_cannot_be_used_is_refused() {
   let whole = written(&run(&analysis, &owner, "rows", |_| {}));
   says(
     &find(&whole, def(model, "Node")),
-    "this release finds none in another run's tree",
+    "and `A`, which implements it, is not found there",
   );
 }
 
@@ -752,4 +755,372 @@ fn a_refused_run_has_no_record() {
   let base = Base::new(stating(&[]));
   let generated = record_with(&base, Run::new(&base), &analysis);
   assert!(generated.output().file().is_none() && generated.written().is_none());
+}
+
+/// Interfaces that a run finds, and what lists them.
+const PRICED: &str = "interface Priced { cents: Int! }\n\
+  interface Taxed implements Priced { cents: Int!  rate: Int! }\n\
+  type Money implements Priced { cents: Int! }\n\
+  type Fee implements Priced & Taxed { cents: Int!  rate: Int! }\n\
+  union Charge = Money | Fee\n\
+  type Order { id: ID!  charge: Charge!  priced: Priced }\n";
+
+const ALL: [&str; 5] = ["Priced", "Taxed", "Money", "Fee", "Charge"];
+
+/// The run of the tree `api` that finds each of `names` in `first`, and leaves out `Order.priced` when
+/// `short`.
+fn finding<'a>(
+  analysis: &'a Analysis,
+  first: &Written<'a>,
+  names: &[&str],
+  short: bool,
+) -> Generated<'a> {
+  let model = analysis.model();
+  run(analysis, &Owner::new(), "api", |plan| {
+    for name in names {
+      plan.find_in(def(model, name), first);
+    }
+    if short {
+      plan.leave_out(member(model, "Order.priced"));
+    }
+  })
+}
+
+/// Each report of `generated`: its code, the text of `schema` that it starts at, and its own.
+fn told<'s>(generated: &Generated<'_>, schema: &'s str) -> Vec<(&'static str, &'s str, String)> {
+  let prelude = "use ^::codegen::rust\n".len();
+  let reports = generated.output().diagnostics().iter();
+  reports
+    .map(|report| {
+      let start = report.primary().span().expect("a span").start();
+      let code = report
+        .code()
+        .as_str()
+        .trim_start_matches("smear::codegen::");
+      let word = schema[start - prelude..]
+        .split(|char: char| !(char.is_alphanumeric() || char == '_'))
+        .next();
+      (code, word.unwrap_or_default(), report.to_string())
+    })
+    .collect()
+}
+
+/// Asserts that a run that finds [`ALL`] in `first` writes `Order` over them, and no trait.
+fn finds_whole<'a>(analysis: &'a Analysis, first: &Written<'a>) {
+  let model = analysis.model();
+  let mut plan = Plan::new(analysis);
+  for name in ALL {
+    plan.find_in(def(model, name), first);
+  }
+  let owner = Owner::new();
+  let second = record_with(&owner, Run::new(&owner).with_plan(plan), analysis);
+  let text = file(&second);
+  assert!(text.contains("charge:crate::rows::app::Charge,"), "{text}");
+  assert!(
+    text.contains("priced:::core::option::Option<crate::rows::app::PricedValue>"),
+    "{text}"
+  );
+  assert!(!text.contains("pubtrait"), "{text}");
+}
+
+#[test]
+fn an_interface_is_found_whole() {
+  let analysis = one(PRICED);
+  let model = analysis.model();
+  let first = written(&run(&analysis, &Owner::new(), "rows", |_| {}));
+
+  finds_whole(&analysis, &first);
+
+  // An object that is found with no trait has no impl here, and the enum would lack it.
+  let some = ["Money", "Fee"];
+  let second = finding(&analysis, &first, &some, false);
+  assert!(second.output().file().is_none());
+  let found = told(&second, PRICED);
+  let mut kinds: Vec<_> = found.iter().map(|(code, at, _)| (*code, *at)).collect();
+  kinds.sort_unstable();
+  assert_eq!(
+    kinds,
+    [
+      ("left-out", "Priced"),
+      ("left-out", "Priced"),
+      ("left-out", "Taxed"),
+      ("value-enum-required", "Priced"),
+    ]
+  );
+  let (.., text) = found
+    .iter()
+    .find(|(code, ..)| *code == "value-enum-required")
+    .expect("the report");
+  assert!(text.contains("`crate::rows::app::Money`"), "{text}");
+
+  let second = finding(&analysis, &first, &some, true);
+  assert_eq!(second.output().warning_count(), 3);
+  let text: String = second
+    .output()
+    .file()
+    .expect("a file")
+    .split_whitespace()
+    .collect();
+  for part in [
+    "pubtraitPriced:",
+    "pubtraitTaxed:",
+    "Money(crate::rows::app::Money)",
+    "Fee(crate::rows::app::Fee)",
+  ] {
+    assert!(text.contains(part), "no `{part}`: {text}");
+  }
+
+  let errors = |second: &Generated<'_>| -> Vec<String> {
+    assert!(second.output().file().is_none());
+    let found = told(second, PRICED).into_iter();
+    found
+      .filter(|(code, ..)| *code == "model-error")
+      .map(|(.., text)| text)
+      .collect()
+  };
+  let found = errors(&finding(
+    &analysis,
+    &first,
+    &["Priced", "Money", "Fee", "Charge"],
+    false,
+  ));
+  let [text] = &found[..] else {
+    panic!("{found:#?}");
+  };
+  assert!(
+    text.contains("`Priced` is found at `crate::rows::app::Priced`, and `Taxed`"),
+    "{text}"
+  );
+
+  let found = errors(&finding(
+    &analysis,
+    &first,
+    &["Priced", "Taxed", "Money", "Charge"],
+    false,
+  ));
+  assert_eq!(found.len(), 3, "{found:#?}");
+  for name in ["Priced", "Taxed", "Charge"] {
+    assert!(
+      found
+        .iter()
+        .any(|text| text.contains(&format!("`{name}` is found at")) && text.contains("`Fee`")),
+      "{name}: {found:#?}"
+    );
+  }
+
+  let found = errors(&finding(&analysis, &first, &["Charge"], false));
+  assert!(
+    found.iter().any(|text| text.contains("`Money`")),
+    "{found:#?}"
+  );
+
+  // What the first run held, the second reads off its record.
+  let held = written(&run(&analysis, &Owner::new(), "rows", |plan| {
+    plan
+      .hold_as(
+        def(model, "Money"),
+        HeldType::new(parse_quote!(crate::Cents)),
+      )
+      .leave_out(member(model, "Order.priced"));
+  }));
+  let found = told(&finding(&analysis, &held, &ALL, false), PRICED);
+  assert_eq!(found.len(), 2, "{found:#?}");
+  assert!(found.iter().any(|(code, at, text)| {
+    (*code, *at) == ("model-error", "Charge") && text.contains("`Money`")
+  }));
+  assert!(found.iter().any(|(code, _, text)| {
+    *code == "value-enum-required"
+      && text.contains("`Money` implements it, and is held as `crate::Cents`")
+  }));
+
+  let off = Owner {
+    options: stating(&[]).with_interfaces(InterfaceOptions::new().with_value_enum(false)),
+    ..Owner::new()
+  };
+  let without = written(&run(&analysis, &off, "rows", |plan| {
+    plan.leave_out(member(model, "Order.priced"));
+  }));
+  let found = told(&finding(&analysis, &without, &ALL, false), PRICED);
+  let [("value-enum-required", _, text)] = &found[..] else {
+    panic!("{found:#?}");
+  };
+  assert!(
+    text.contains("`InterfaceOptions::with_value_enum` turns it off"),
+    "{text}"
+  );
+
+  // A getter that the first run left out leaves the field out of the trait there, and says nothing here.
+  let more = PRICED
+    .replacen("cents: Int! }", "cents: Int!  note: Int }", 1)
+    .replacen(
+      "cents: Int!  rate: Int! }",
+      "cents: Int!  rate: Int!  note: Int }",
+      1,
+    )
+    .replacen(
+      "Money implements Priced { cents: Int! }",
+      "Money implements Priced { cents: Int!  note: Int @repr(lang: \"rust\", type: \"u8\") }",
+      1,
+    )
+    .replacen(
+      "Taxed { cents: Int!  rate: Int! }",
+      "Taxed { cents: Int!  rate: Int!  note: Int }",
+      1,
+    );
+  let analysis = one(&more);
+  let first = run(&analysis, &Owner::new(), "rows", |_| {});
+  assert_eq!(first.output().warning_count(), 1);
+  let first = first.written().expect("a record");
+  assert_eq!(
+    state(first, analysis.model(), "Priced.note"),
+    (MemberState::LeftOut, None)
+  );
+  finds_whole(&analysis, first);
+}
+
+#[test]
+fn a_getter_leans_on_no_impl_that_is_missing() {
+  let text = "interface Titled { title: String! }\ninterface Shelf { top: Titled }\n\
+              type Post implements Titled { title: String! }\n\
+              type Rack implements Shelf { top: Post }\n";
+  let analysis = one(text);
+  let model = analysis.model();
+  let owner = Owner::new();
+  let first = written(&run(&analysis, &owner, "rows", |_| {}));
+  let second = run(&analysis, &owner, "api", |plan| {
+    plan.find_in(def(model, "Post"), &first);
+  });
+  let found = told(&second, text);
+  let mut kinds: Vec<_> = found.iter().map(|(code, at, _)| (*code, *at)).collect();
+  kinds.sort_unstable();
+  assert_eq!(kinds, [("getter-left-out", "top"), ("left-out", "Titled")]);
+  assert!(found.iter().any(|(.., text)| {
+    text.contains("its item is at `crate::rows::app::Post`, which has no impl of this trait")
+  }));
+  let written = second.output().file().expect("a file");
+  assert!(!written.contains("fn top(&self) -> ::core::option::Option<&dyn"));
+
+  let second = run(&analysis, &owner, "api", |plan| {
+    plan
+      .find_in(def(model, "Post"), &first)
+      .find_in(def(model, "Titled"), &first);
+  });
+  let written = file(&second);
+  assert!(
+    written.contains("fntop(&self)->::core::option::Option<&dyncrate::rows::app::Titled>"),
+    "{written}"
+  );
+}
+
+#[test]
+fn a_generic_interface_is_not_found() {
+  let analysis = one(
+    "interface Edge<T> { node: T! }\ntype User { a: Int }\n\
+     type UserEdge implements Edge<User> { node: User! }\n",
+  );
+  let model = analysis.model();
+  let owner = Owner::new();
+  let first = written(&run(&analysis, &owner, "rows", |_| {}));
+  let edge = first.def(def(model, "Edge")).expect("its trait");
+  assert!(edge.value_path().is_none() && edge.variants().is_empty());
+  let second = run(&analysis, &owner, "api", |plan| {
+    plan.find_in(def(model, "Edge"), &first);
+  });
+  refused(
+    &second,
+    &["`Edge`", "is written by each tree that needs it"],
+  );
+
+  let second = run(&analysis, &owner, "api", |plan| {
+    plan
+      .find_in(def(model, "UserEdge"), &first)
+      .find_in(def(model, "User"), &first);
+  });
+  assert!(second.output().file().is_some());
+  let [report] = second.output().diagnostics().iter().collect::<Vec<_>>()[..] else {
+    panic!("{:#?}", second.output().diagnostics());
+  };
+  assert_eq!(report.code(), DiagnosticKind::LeftOut.code());
+  let entry = model.def(def(model, "UserEdge")).implements()[0];
+  assert_eq!(report.primary(), model.type_expr(entry).location());
+}
+
+/// The base, whose hook gives the union `Charge` a variant more, or drops its last.
+struct Unions(CodegenOptions, bool);
+
+impl Generator for Unions {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn union(&self, cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    let mut items = cx.default_union(self, def);
+    for item in items.iter_mut() {
+      if let ItemBody::Model(ItemModel::Enum(model)) = item.body_mut()
+        && self.1
+      {
+        model.push_variant(VariantModel::new(parse_quote!(Free)));
+      }
+    }
+    items
+  }
+
+  fn union_member(
+    &self,
+    cx: &mut GenCx<'_, '_>,
+    union: Def<'_>,
+    member: TypeExpr<'_>,
+  ) -> Option<VariantModel> {
+    let variant = cx.default_union_member(self, union, member)?;
+    (self.1 || variant.ident() != "Fee").then_some(variant)
+  }
+}
+
+#[test]
+fn a_record_names_each_variant() {
+  let analysis = one(PRICED);
+  let model = analysis.model();
+  let listed = |record: &Written<'_>, name: &str| -> Vec<(String, Option<VariantOf>)> {
+    let item = record.def(def(model, name)).expect("an item");
+    let variants = item.variants().iter();
+    variants
+      .map(|variant| (variant.name().to_string(), variant.of()))
+      .collect()
+  };
+  let record = written(&run(&analysis, &Owner::new(), "rows", |_| {}));
+  let members = model.def(def(model, "Charge")).union_members();
+  let of_members = [
+    (String::from("Money"), Some(VariantOf::Member(members[0]))),
+    (String::from("Fee"), Some(VariantOf::Member(members[1]))),
+  ];
+  assert_eq!(listed(&record, "Charge"), of_members);
+  let objects = ["Money", "Fee"].map(|name| {
+    let of = VariantOf::Implementor(def(model, name));
+    (String::from(name), Some(of))
+  });
+  assert_eq!(listed(&record, "Priced"), objects);
+  assert!(listed(&record, "Order").is_empty());
+  let priced = record.def(def(model, "Priced")).expect("a trait");
+  assert_eq!(path(&record, model, "Priced"), "crate::rows::app::Priced");
+  let value = priced.value_path().expect("the enum");
+  assert_eq!(
+    printed(&value, "a path").replace(' ', ""),
+    "crate::rows::app::PricedValue"
+  );
+  assert_eq!(
+    state(&record, model, "Taxed.cents"),
+    (MemberState::Held, Some("cents".into()))
+  );
+
+  let more = Unions(stating(&[]), true);
+  let record = written(&run(&analysis, &more, "rows", |_| {}));
+  let mut with_free = of_members.to_vec();
+  with_free.push((String::from("Free"), None));
+  assert_eq!(listed(&record, "Charge"), with_free);
+
+  let fewer = Unions(stating(&[]), false);
+  let record = written(&run(&analysis, &fewer, "rows", |_| {}));
+  assert_eq!(listed(&record, "Charge"), of_members[..1]);
 }

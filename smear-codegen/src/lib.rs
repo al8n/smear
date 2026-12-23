@@ -307,7 +307,7 @@ pub use syn;
 pub use tokora::diagnostic;
 pub use types::layer::Layer;
 pub use vitrina_codegen;
-pub use written::{MemberState, Written, WrittenDef, WrittenMember};
+pub use written::{MemberState, Written, WrittenDef, WrittenMember, WrittenVariant};
 
 mod agree;
 mod base;

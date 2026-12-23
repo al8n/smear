@@ -583,6 +583,28 @@ impl<'w> Layouts<'w> {
     self.by_def.get(&def).map(|layout| layout.item)
   }
 
+  /// The value enum that the file holds for the interface `def`.
+  pub(crate) fn value(&self, def: DefId) -> Option<&'w ItemModel> {
+    self.values.get(&def).map(|layout| layout.item)
+  }
+
+  /// The variants of the enum that the file holds for the union or the interface `def`, each with what it
+  /// holds a value of.
+  pub(crate) fn variants(
+    &self,
+    def: DefId,
+  ) -> impl Iterator<Item = (&'w Ident, Option<VariantOf>)> {
+    let layout = self.by_def.get(&def).or_else(|| self.values.get(&def));
+    layout.into_iter().flat_map(|layout| {
+      let of = layout.held.iter();
+      let of = of.map(|held| held.as_ref().map(|held| held.of));
+      variants(layout.item)
+        .iter()
+        .map(VariantModel::ident)
+        .zip(of)
+    })
+  }
+
   /// The members that `def`'s item has, each with the name of its field or variant.
   pub(crate) fn names(&self, def: DefId) -> BTreeMap<MemberId, &'w Ident> {
     let Some(layout) = self.by_def.get(&def) else {
