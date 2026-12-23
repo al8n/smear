@@ -1196,6 +1196,13 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       for (at, of) in generic_traits(model, def) {
         // One that no trait is named for is refused where it stands, or is the plan's to pass over.
         if tables.interfaces.passes(&tables.outline, routed, id, of) {
+          // Of a definition with no item, held as another type, nothing has asked for the size.
+          let written = model.type_expr(at);
+          if let Some(excess) = tables.sizes().excess(model, written.ty()) {
+            let report = size::refusal(excess, written.location());
+            self.reports.report(cx, report);
+            continue;
+          }
           let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
           if let Some(args) = types::trait_args(&mut gen_cx, at) {
             trait_args.insert(at, args);

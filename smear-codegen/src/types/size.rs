@@ -94,7 +94,7 @@ pub(crate) struct Sizes {
 
 impl Sizes {
   /// What `ty` passes, as [`excess`] says.
-  fn excess(&self, model: &Model, ty: TyId) -> Option<Excess> {
+  pub(crate) fn excess(&self, model: &Model, ty: TyId) -> Option<Excess> {
     if let Some(&answer) = self.asked.borrow().get(&ty) {
       return answer;
     }
