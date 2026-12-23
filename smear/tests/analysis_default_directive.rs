@@ -160,7 +160,8 @@ const FORMS: &[(&str, &str, LiteralKind)] = &[
   ("String!", "\"a\"", LiteralKind::String),
   ("ID!", "7", LiteralKind::Int),
   ("char!", "'c'", LiteralKind::Char),
-  ("bytes!", "b\"a\"", LiteralKind::String),
+  ("bytes!", "\"a\"", LiteralKind::String),
+  ("bytes!", "const { b\"a\" }", LiteralKind::Block),
   ("Money!", "\"12.50\"", LiteralKind::String),
   ("Money!", "{ units: 12 }", LiteralKind::Object),
   ("[Int!]!", "[1, 2]", LiteralKind::List),
@@ -228,7 +229,7 @@ fn what_does_not_fit_is_said_once() {
     ("String!", "LIMIT"),
     ("Int!", "const { true }"),
     ("Int!", "MISSING"),
-    ("Circle!", "{}"),
+    ("Circle!", "{ name: 5 }"),
     ("Color!", "Nothing { a: 1 }"),
     // A width that no package supplies, which lowering refuses to read.
     ("Int", "1i500"),

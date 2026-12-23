@@ -8,7 +8,7 @@ use tokora::diagnostic::Diagnose;
 use crate::{
   GenCx, Item, Items,
   docs::{attribute, of_definition},
-  kinds::interior_mutable_allow_attr,
+  kinds::{has_packvec_key, interior_mutable_allow_attr, mutable_key_allow_attr},
   safe_ident::SafeIdent,
   values::Refused,
 };
@@ -36,6 +36,7 @@ pub(crate) fn default_constant(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
   };
 
   let function = names.function.ident();
+  let packvec_key = has_packvec_key(ty);
   let (ty, value) = (ty.ty(), lowered.expr());
   let docs = |note: Option<&str>| -> Vec<Attribute> {
     let docs = of_definition(cx, def, note);
@@ -45,7 +46,11 @@ pub(crate) fn default_constant(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
     "The value of `{}`, as a function, which stays when the value stops being `const`.",
     def.name()
   );
-  let (own, called) = (docs(None), docs(Some(&note)));
+  let (own, mut called) = (docs(None), docs(Some(&note)));
+  // clippy reads what a function answers.
+  if packvec_key {
+    called.push(mutable_key_allow_attr());
+  }
   let constant = tables.ctors().is_const_value(lowered);
   let item = names.item.as_ref().filter(|_| constant);
   let Some(item) = item.map(SafeIdent::ident) else {
