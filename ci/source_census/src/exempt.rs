@@ -95,6 +95,21 @@ const EXTENSION_KEY: &str = "A draft §7.1.7 `extensions` key, which is not sour
      not acquit it because `Extensions<V>` is parameterised by the driver's *value* type and has \
      no source type to hold.";
 
+/// A part of a name that an analysis has already read.
+const ANALYZED_NAME: &str = "One name, and no document: a definition's, as `Def::name` answers it \
+     out of the model's own name arena, or one that an earlier call put together. What comes out \
+     is a new name made of it. A caller that holds its document as `&[u8]` has the same `&str` \
+     here, since the analysis has read the document and owns every spelling it answers with. Test \
+     4 convicts it because neither a part of a name nor a free function over names has a source \
+     type to hold.";
+
+/// A key into a lowered schema.
+const LOWERED_KEY: &str = "A key to look up, and no document: the GraphQL name of a type or of a \
+     member, compared with the names of a schema that was analyzed and named before. The schema \
+     owns those as `&str`, whatever type its sources had, and a name that is no UTF-8 is none of \
+     them. Test 3 does not acquit it because `Lowered` borrows the model, which has no source type \
+     to hold.";
+
 /// `ArgumentSource::Variable`'s payload, whose three name parameters are one key space.
 const VARIABLE_NAME: &str = "A variable's name as `ArgumentSource::Variable` carries it: the key \
      the request's `variableValues` are looked up by, which the executor reads out of the \
@@ -597,6 +612,39 @@ pub const EXEMPTIONS: &[Exemption] = &[
              around it — `[Foo!]!`. It comes out of the schema's own name arena, so it is this \
              crate's `&str` and not the caller's buffer. Test 3 does not acquit it because \
              `PackedType` is a `u32` bitfield with no source type to hold.",
+  },
+  // ── GraphQLx's names for GraphQL, put together from the model's own ─────────────────────────
+  Exemption {
+    module: "smear::analysis::graphqlx::lowered",
+    entry: "NamePart::new",
+    param: "name",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: ANALYZED_NAME,
+  },
+  Exemption {
+    module: "smear::analysis::graphqlx::lowered",
+    entry: "instance_name",
+    param: "definition",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: ANALYZED_NAME,
+  },
+  Exemption {
+    module: "smear::analysis::graphqlx::lowered",
+    entry: "Lowered::named",
+    param: "name",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: LOWERED_KEY,
+  },
+  Exemption {
+    module: "smear::analysis::graphqlx::lowered",
+    entry: "LoweredType::member",
+    param: "name",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: LOWERED_KEY,
   },
   // ── The lexer's whole-slice re-cook doors, whose input is one token and not a document ───────
   Exemption {

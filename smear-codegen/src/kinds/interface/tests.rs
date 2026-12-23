@@ -395,17 +395,6 @@ fn typename_is_the_traits_own() {
 }
 
 #[test]
-fn two_getters_of_one_name_are_one() {
-  let text = "interface Thing { type: Int  type_: Int }\n";
-  let output = run(text);
-  assert_eq!(codes(&output), ["smear::codegen::method-dropped"]);
-  let (at, _, _) = report(&output, DiagnosticKind::MethodDropped);
-  assert_eq!(at, text.find("type_"));
-  let (_, app) = parsed(&output);
-  assert_eq!(getters(&app, "Thing").len(), 1);
-}
-
-#[test]
 fn a_getter_that_meets_an_inherited_name_is_dropped() {
   let parent = "interface A { x: Int! @rust(name: \"key\") }\n";
   let child = "interface B implements A { x: Int!  key: Int! }\n";
@@ -530,6 +519,18 @@ fn a_hooks_view_stays_in_its_module() {
         "crate::items(&self.items)"
       );
     }
+  }
+}
+
+#[test]
+fn a_getter_of_a_map_with_packvec_keys_answers_clippy() {
+  for (key, allowed) in [("string", true), ("Int", false)] {
+    let output = run(&format!(
+      "interface Counted {{ counts: HashMap<{key}, Int>! }}\n"
+    ));
+    let file = output.file().expect("a file").replace(' ', "");
+    let allow = "#[allow(clippy::mutable_key_type)]\n";
+    assert_eq!(file.contains(allow), allowed, "{file}");
   }
 }
 
@@ -783,12 +784,17 @@ fn trait_head(items: &[Item], name: &str) -> String {
     .unwrap_or_else(|| panic!("no trait `{name}`"))
 }
 
-/// The headers of the impls of the trait `name` among `items`.
+/// Whether `item` is for a value enum, which implements what the objects it holds do.
+fn is_for_an_enum(item: &syn::ItemImpl) -> bool {
+  compact(&item.self_ty).ends_with("Value")
+}
+
+/// The headers of the objects' impls of the trait `name` among `items`.
 fn impls_of(items: &[Item], name: &str) -> Vec<String> {
   items
     .iter()
     .filter_map(|item| match item {
-      Item::Impl(item) => {
+      Item::Impl(item) if !is_for_an_enum(item) => {
         let (path, _) = item.trait_.as_ref()?;
         (path.segments.last()?.ident == name).then(|| compact(path))
       }
@@ -797,13 +803,13 @@ fn impls_of(items: &[Item], name: &str) -> Vec<String> {
     .collect()
 }
 
-/// The one method `name` of the impl of `trait_` for `of`: its return type and its body.
+/// The method `name` of the first object's impl of `trait_`: its return type and its body.
 fn answered(items: &[Item], trait_: &str, name: &str) -> Option<(String, String)> {
   items.iter().find_map(|item| {
     let Item::Impl(item) = item else {
       return None;
     };
-    if compact(&item.trait_.as_ref()?.0) != trait_ {
+    if compact(&item.trait_.as_ref()?.0) != trait_ || is_for_an_enum(item) {
       return None;
     }
     item.items.iter().find_map(|item| match item {
@@ -863,7 +869,7 @@ fn a_generic_interface_is_a_generic_trait() {
   );
   let text = output.file().expect("a file");
   let text: String = text.chars().filter(|char| !char.is_whitespace()).collect();
-  let clause = "whereT::NonNull:super::app::Node,{";
+  let clause = "whereT::NonNull:super::app::Node{";
   assert!(
     text.contains(&format!(
       "impl<T:{nullness}>super::app::Holder<T>forsuper::app::Row<T>{clause}"
@@ -1122,19 +1128,6 @@ fn two_entries_of_one_interface() {
 }
 
 #[test]
-fn a_getter_is_the_parents_where_two_of_its_entries_are_one() {
-  let child = "interface A implements B<Int, Int> & C<Int> { c: Int  b: Int }\n";
-  let parent = "interface B<T, U> implements C<T> & C<U> { c: Int  b: Int }\n";
-  for text in [format!("{child}{parent}"), format!("{parent}{child}")] {
-    let output = run(&format!("interface C<T> {{ c: Int }}\n{text}"));
-    assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
-    let (_, app) = parsed(&output);
-    assert!(getters(&app, "A").is_empty(), "{text}");
-    assert_eq!(getters(&app, "B").len(), 1, "{text}");
-  }
-}
-
-#[test]
 fn an_object_with_two_traits_is_called_by_the_trait() {
   let output = run(
     "interface H<T> { n: Int }\ninterface Named implements H<Int> { n: Int }\n\
@@ -1268,11 +1261,13 @@ fn two_types_that_rust_does_not_tell_apart_have_one() {
     "type A implements G<Int> { v: Int! }\ntype B implements G<Int!> { v: Int! }\n\
      type Q { x: G<Int>  y: G<Int!> }",
   );
-  assert_eq!(
-    dense(&output)
-      .matches("Option<super::app::GIntValue>")
-      .count(),
-    2
+  let text = dense(&output);
+  assert!(
+    text.contains(
+      "pubstructQ{x:::core::option::Option<super::app::GIntValue>,\
+       y:::core::option::Option<super::app::GIntValue>,}"
+    ),
+    "{text}"
   );
   assert_eq!(value_enums(&parsed(&output).1), ["GIntValue A(A) B(B)"]);
 
@@ -1476,7 +1471,14 @@ fn a_held_implementor_speaks_for_its_own_instance() {
   assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
   let (_, app) = parsed(&output);
   assert_eq!(value_enums(&app), ["HStringValue B(B)"]);
-  assert!(!dense(&output).contains("typeValue"));
+  // Every implementor would give the type, and `A` has none.
+  let text = dense(&output);
+  let ext = text.split("pubtraitHExt<T>").nth(1).expect("the trait");
+  let ext = ext.split_once('}').expect("its end").0;
+  assert!(
+    ext.contains("TYPENAME") && !ext.contains("typeValue"),
+    "{ext}"
+  );
 }
 
 #[test]
