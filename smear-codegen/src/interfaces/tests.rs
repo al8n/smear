@@ -371,6 +371,42 @@ fn cents() -> HeldType {
 }
 
 #[test]
+fn a_marker_on_a_found_item_with_a_bound_is_refused() {
+  let text = "interface Kept @marker\ninterface Tagged @marker\n\
+              type Fee implements Kept { cents: Int! }\n\
+              type Wrap<T> implements Tagged where T: Kept { v: T! }\ntype Query { w: Wrap<Fee> }\n";
+  let analysis = analyze_all(&[("app", text)]);
+  let first = run(&analysis, "rows", |_, _| {});
+  let first = first.written().expect("a record");
+  let made = run(&analysis, "api", |plan, model| {
+    plan
+      .find_in(def(model, "Wrap"), first)
+      .find_in(def(model, "Kept"), first);
+  });
+  let (kind, at, _) = one_report(&made);
+  assert_eq!(kind, code(DiagnosticKind::Unsupported));
+  assert_eq!(Some(at), text.find("Tagged where"));
+}
+
+#[test]
+fn an_identity_impl_for_a_found_item_with_a_bound_is_of_its_argument() {
+  let text = "interface Kept @marker\ntype Fee implements Kept { cents: Int! }\n\
+              type Wrap<T> where T: Kept { v: T! }\ntype Page<T> { a: T!  b: T }\n\
+              type Query { p: Page<Wrap<Fee>> }\n";
+  let analysis = analyze_all(&[("app", text)]);
+  let first = run(&analysis, "rows", |_, _| {});
+  let first = first.written().expect("a record");
+  let made = run(&analysis, "api", |plan, model| {
+    plan
+      .find_in(def(model, "Wrap"), first)
+      .find_in(def(model, "Kept"), first);
+  });
+  let text = compact(file(&made));
+  let expected = "impl::vitrina::Nullness<self::Scope>forcrate::rows::app::Wrap<self::app::Fee>{";
+  assert!(text.contains(expected), "{text}");
+}
+
+#[test]
 fn a_marker_has_rows_of_its_own() {
   const HERE: &str = "super::app::Mark for ";
   const THERE: &str = "crate::rows::app::Mark for ";
