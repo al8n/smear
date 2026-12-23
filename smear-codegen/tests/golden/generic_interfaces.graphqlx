@@ -72,3 +72,10 @@ type Tally {
   other: Count<Int!>
   edges: [Edge<User>!]!
 }
+
+"What a type is told apart by."
+interface Tag<X> @marker
+
+enum Level implements Tag<Level!> & Tag<Int> {
+  LOW
+}

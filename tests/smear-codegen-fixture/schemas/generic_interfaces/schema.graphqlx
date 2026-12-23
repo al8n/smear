@@ -91,3 +91,18 @@ type Board {
   both: Both<id>
   edge: Edge<User>
 }
+
+interface Kept @marker
+
+"A marker that asks something of what it is given."
+interface Tag<X> @marker where X: Kept
+
+type Coin implements Kept {
+  n: Int
+}
+
+scalar Bag<T> implements Tag<T> @extern(lang: "rust", type: "crate::Inline") where T: Kept
+
+type Purse {
+  coins: Bag<Coin>
+}

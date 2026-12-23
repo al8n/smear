@@ -647,6 +647,7 @@ fn generic_interfaces() {
       ("Count", 1),
       ("Named", 0),
       ("Rack", 0),
+      ("Tag", 1),
     ];
     assert_eq!(
       traits,

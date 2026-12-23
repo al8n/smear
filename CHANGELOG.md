@@ -15,7 +15,8 @@ All notable changes to Smear are documented in this file.
   which skips a definition, leaves a field out or holds a definition as another type, and
   `CodegenOptions::with_extern_packages` names the items that another crate holds. An interface is a
   trait, an extension trait and a value enum, with an impl for each object that lists it. A marker
-  is an empty trait, with one for each type that lists it. A union is an enum with a newtype variant
+  is an empty trait, with one for each type that lists it, and one with type parameters is a generic
+  trait, with one for each type and list of arguments. A union is an enum with a newtype variant
   for each member. `Plugin`s add items beside the one generator that decides the layout.
   `build::write_runs` writes several trees of one analysis: a run gives back what it wrote, and a
   later one finds items there, a whole interface among them. Each item made for a definition ends its docs with where the schema

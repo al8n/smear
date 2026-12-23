@@ -2,9 +2,9 @@
 
 use packvec::Utf8Bytes;
 use smear_codegen_fixture::generic_interfaces::generic_interfaces::{
-  Board, BothIdValue, Chain, Count, CountI32NonNullValue, CountI32Value, Edge, EdgeExt,
-  EdgeUserValue, Holder, Label, LinkI32Value, NamedValue, Node, Rack, Row, Shelf, Stand, Twice,
-  User, UserEdge, Users,
+  Board, BothIdValue, Chain, Coin, Count, CountI32NonNullValue, CountI32Value, Edge, EdgeExt,
+  EdgeUserValue, Holder, Label, LinkI32Value, NamedValue, Node, Rack, Row, Shelf, Stand, Tag,
+  Twice, User, UserEdge, Users,
 };
 
 fn user(id: &'static str) -> User {
@@ -89,4 +89,10 @@ fn an_object_holds_the_enum_that_it_is_a_variant_of() {
   for v in ["Some(1)", "Some(2)", "Some(3)"] {
     assert!(printed.contains(v), "{printed}");
   }
+}
+
+#[test]
+fn a_generic_scalar_has_the_impl_that_its_marker_asks_for() {
+  fn tagged<T: Tag<Coin>>(_: &T) {}
+  tagged(&smear_codegen_fixture::Inline(Coin::new().with_n(1)));
 }
