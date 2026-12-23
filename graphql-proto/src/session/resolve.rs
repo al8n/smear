@@ -55,6 +55,7 @@ pub trait Resolve<'h, S: 'h, Sp: Space, C, H: Hold<'h, S>> {
 #[derive(IsVariant, Unwrap, TryUnwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
+#[non_exhaustive]
 pub enum Resolution<V> {
   /// The field resolved synchronously to `V`, or the subscription source opened immediately.
   Value(V),
@@ -250,6 +251,7 @@ impl<V> core::error::Error for FieldError<V> {}
 #[derive(IsVariant, Unwrap, TryUnwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
+#[non_exhaustive]
 pub enum SourceEnd<V> {
   /// The source event stream completed normally.
   #[unwrap(ignore)]
@@ -275,6 +277,7 @@ impl<V> fmt::Debug for SourceEnd<V> {
 /// stops further offers in the current `poll_output` call, because a [`Response`] borrows its
 /// executor and is yielded at most once per execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IsVariant)]
+#[non_exhaustive]
 pub enum Flow {
   /// Keep offering any further ready outputs in this call.
   Continue,

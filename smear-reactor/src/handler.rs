@@ -177,6 +177,10 @@ pub enum ServerEvent<'a> {
 }
 
 /// What a field is, now or later.
+///
+/// The application makes one. What takes one apart, to add something to it, hands on a case that it
+/// does not know.
+#[non_exhaustive]
 pub enum Answer<V> {
   /// The field has its value, or its error.
   Now(Result<V, FieldError<V>>),
@@ -187,7 +191,8 @@ pub enum Answer<V> {
 /// The events of a subscription's source. An error is its last.
 pub type SourceStream<V> = BoxStream<'static, Result<V, FieldError<V>>>;
 
-/// The source of a subscription, now or later.
+/// The source of a subscription, now or later. Another case may come, as with an [`Answer`].
+#[non_exhaustive]
 pub enum SourceAnswer<V> {
   /// The source is open, or cannot be opened.
   Now(Result<SourceStream<V>, FieldError<V>>),
