@@ -1150,3 +1150,36 @@ fn a_marker_with_parameters_is_refused() {
   at.sort_unstable();
   assert_eq!(at, [text.find("Tag<X>"), text.find("Tag<Int>")]);
 }
+
+#[test]
+fn a_getter_reads_what_the_arguments_make_of_it() {
+  let object = |storage: &str| {
+    format!(
+      "interface H<T> {{ v: Int! @repr(lang: \"rust\", type: \"crate::W<T>\") }}\n\
+       type O<T> implements H<[T!]!> {{ v: Int! @repr(lang: \"rust\", type: \"{storage}\") }}\n"
+    )
+  };
+  let output = run(&object("crate::W<::std::vec::Vec<T::NonNull>>"));
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  let held = "::std::vec::Vec<T::NonNull>";
+  assert_eq!(
+    answered(&app, &format!("super::app::H<{held}>"), "v"),
+    Some((format!("->&crate::W<{held}>"), String::from("&self.v")))
+  );
+
+  for (entry, w, trait_, expected) in [
+    ("P", "P", "super::app::H<P>", "->&P"),
+    ("P!", "P!", "super::app::H<P::NonNull>", "->&P::NonNull"),
+  ] {
+    let output = run(&format!(
+      "interface H<T> {{ v: T!  w: T }}\ntype O<P> implements H<{entry}> {{ v: P!  w: {w} }}\n"
+    ));
+    let (_, app) = parsed(&output);
+    assert_eq!(
+      answered(&app, trait_, "w"),
+      Some((String::from(expected), String::from("&self.w"))),
+      "{entry}"
+    );
+  }
+}

@@ -82,3 +82,8 @@ union Filter = Int | ByName | [Int!]
 input Search {
   filter: Filter! = ByName { name: "a" }
 }
+
+"Its bound reads `T!`, and its field `T`."
+type Slot<T> where T: Node {
+  value: T
+}

@@ -4,7 +4,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{from_str, to_string};
 use smear_codegen_fixture::wire::wire::{
   Both, Color, Filter, Holder, Listed, NodeValue, Opts, Page, Patch, Pick, Range, Repo, Scores,
-  Search, Shelf, Taken, User, Wrapped,
+  Search, Shelf, Slot, Tag, Taken, User, Wrapped,
 };
 
 /// What `json` reads as, written again.
@@ -130,4 +130,10 @@ fn an_input_union_reads_back() {
     read::<Search>("{}"),
     r#"{"filter":{"byName":{"name":"a"}}}"#
   );
+}
+
+#[test]
+fn a_bounded_item_reads_back() {
+  round::<Slot<Option<Tag>>>(r#"{"value":{"key":"1"}}"#);
+  round::<Slot<Option<Tag>>>(r#"{"value":null}"#);
 }
