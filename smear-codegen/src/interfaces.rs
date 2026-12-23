@@ -21,6 +21,8 @@ pub(crate) struct Entry {
 /// Why an interface has no value enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NoValue {
+  /// It has a type parameter: the enum would need a variant for each instantiation.
+  Parameters,
   /// `InterfaceOptions::with_value_enum(false)`.
   Off,
   /// This generic object implements it: the enum would need a variant for each instantiation.
@@ -38,7 +40,7 @@ struct Interface {
   value: Result<(), NoValue>,
 }
 
-/// The interfaces and markers with no type parameter that the tree writes, and what lists them.
+/// The interfaces, and the markers with no type parameter, that the tree writes, and what lists them.
 pub(crate) struct Interfaces {
   interfaces: BTreeMap<DefId, Interface>,
   /// What each object and interface that the tree writes lists.
@@ -62,14 +64,16 @@ impl Interfaces {
   ) -> Self {
     let written = |id: DefId| {
       outline.disposition(id) == Disposition::Emit(Kind::Interface)
-        && model.def(id).type_params().next().is_none()
+        && (!model.def(id).is_marker() || model.def(id).type_params().next().is_none())
     };
     let mut interfaces: BTreeMap<DefId, Interface> = model
       .defs()
       .into_iter()
       .filter(|&id| written(id) && !model.def(id).is_marker())
       .map(|id| {
-        let value = if options.value_enum() {
+        let value = if model.def(id).type_params().next().is_some() {
+          Err(NoValue::Parameters)
+        } else if options.value_enum() {
           Ok(())
         } else {
           Err(NoValue::Off)
@@ -160,6 +164,20 @@ impl Interfaces {
     }
   }
 
+  /// Takes out the entries `again`, each of which is one Rust trait with an earlier one of its
+  /// definition: one impl serves both, and one supertrait.
+  pub(crate) fn join(&mut self, again: &BTreeSet<TypeExprId>) {
+    if again.is_empty() {
+      return;
+    }
+    for entries in self.entries.values_mut() {
+      entries.retain(|entry| !again.contains(&entry.at));
+    }
+    for interface in self.interfaces.values_mut() {
+      interface.implementors.retain(|(_, at)| !again.contains(at));
+    }
+  }
+
   /// Whether the tree has an interface with fields, and so the trait `Typename`.
   pub(crate) fn any(&self) -> bool {
     !self.interfaces.is_empty()
@@ -220,7 +238,7 @@ impl Interfaces {
   }
 
   /// Each object that lists `interface`, with its entry, in id order: one that this tree does not
-  /// write, too.
+  /// write, too. An object has a pair for each instantiation it lists of one with type parameters.
   pub(crate) fn implementors(&self, interface: DefId) -> &[(DefId, TypeExprId)] {
     self
       .interfaces
@@ -228,7 +246,8 @@ impl Interfaces {
       .map_or(&[], |interface| interface.implementors.as_slice())
   }
 
-  /// Where `object` stands among the [`implementors`](Self::implementors) of `interface`.
+  /// Where `object` stands among the [`implementors`](Self::implementors) of `interface`, one with a
+  /// value enum, which it lists once.
   pub(crate) fn implementor(&self, interface: DefId, object: DefId) -> Option<usize> {
     #[cfg(test)]
     crate::steps::tick();
@@ -264,6 +283,7 @@ fn listed<'a>(model: &'a Model, def: Def<'a>) -> impl Iterator<Item = Entry> + '
 }
 
 pub(crate) mod getters;
+pub(crate) mod meet;
 pub(crate) mod places;
 
 #[cfg(test)]

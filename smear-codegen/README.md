@@ -26,8 +26,9 @@ A graph that holds `smear` without its `analysis` feature beside this crate does
 
 An interface is a trait whose getters lend what its fields hold, implemented by each object that lists
 it. Beside `Node` stand `NodeExt` and the enum `NodeValue`, which a field typed by the interface holds.
-A marker is an empty trait, with an impl for each type that
-lists it. Generic interfaces are not generated yet.
+A marker is an empty trait, with an impl for each type that lists it. An interface with type parameters
+is a generic trait, and a bound on a type parameter is a bound of the Rust item. A field of an object
+cannot hold such an interface yet.
 
 ## Generics
 

@@ -739,3 +739,414 @@ fn a_marker_is_for_the_type_the_schema_names() {
   let (at, ..) = report(&output, DiagnosticKind::Unsupported);
   assert_eq!(at, text.rfind("Mark"));
 }
+
+/// The schema of a generic interface of each form, and what implements them.
+const GENERIC: &str = "interface Node { id: ID! }\n\
+  interface Edge<T> { node: T! }\n\
+  interface Holder<T> { item: T!  maybe: T  items: [T!]! }\n\
+  type User implements Node { id: ID! }\n\
+  type UserEdge implements Edge<User> { node: User! }\n\
+  type Users implements Holder<User> { item: User!  maybe: User  items: [User!]! }\n\
+  type Row<T> implements Holder<T> where T: Node { item: T!  maybe: T  items: [T!]! }\n";
+
+/// The trait `name`, without its methods and docs.
+fn trait_head(items: &[Item], name: &str) -> String {
+  items
+    .iter()
+    .find_map(|item| match item {
+      Item::Trait(item) if item.ident == name => Some(compact(&syn::ItemTrait {
+        attrs: Vec::new(),
+        items: Vec::new(),
+        ..item.clone()
+      })),
+      _ => None,
+    })
+    .unwrap_or_else(|| panic!("no trait `{name}`"))
+}
+
+/// The headers of the impls of the trait `name` among `items`.
+fn impls_of(items: &[Item], name: &str) -> Vec<String> {
+  items
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(item) => {
+        let (path, _) = item.trait_.as_ref()?;
+        (path.segments.last()?.ident == name).then(|| compact(path))
+      }
+      _ => None,
+    })
+    .collect()
+}
+
+/// The one method `name` of the impl of `trait_` for `of`: its return type and its body.
+fn answered(items: &[Item], trait_: &str, name: &str) -> Option<(String, String)> {
+  items.iter().find_map(|item| {
+    let Item::Impl(item) = item else {
+      return None;
+    };
+    if compact(&item.trait_.as_ref()?.0) != trait_ {
+      return None;
+    }
+    item.items.iter().find_map(|item| match item {
+      ImplItem::Fn(item) if item.sig.ident == name => {
+        let ty = compact(&item.sig.output);
+        let body = item.block.stmts.iter().map(compact).collect();
+        Some((ty, body))
+      }
+      _ => None,
+    })
+  })
+}
+
+#[test]
+fn a_generic_interface_is_a_generic_trait() {
+  let output = run(GENERIC);
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  let nullness = "::vitrina::Nullness<super::Scope>";
+  assert_eq!(
+    trait_head(&app, "Edge"),
+    "pubtraitEdge<T>:super::Typename{}"
+  );
+  assert_eq!(getters(&app, "Edge"), ["fnnode(&self)->&T"]);
+  assert_eq!(
+    trait_head(&app, "Holder"),
+    format!("pubtraitHolder<T:{nullness}>:super::Typename{{}}")
+  );
+  assert_eq!(
+    getters(&app, "Holder"),
+    [
+      "fnitem(&self)->&T::NonNull",
+      "fnmaybe(&self)->&T",
+      "fnitems(&self)->&[T::NonNull]",
+    ]
+  );
+  assert_eq!(
+    trait_head(&app, "HolderExt"),
+    format!("pubtraitHolderExt<T:{nullness}>:super::app::Holder<T>{{}}")
+  );
+  let user = "&super::app::User";
+  assert_eq!(
+    answered(&app, "super::app::Edge<super::app::User>", "node"),
+    Some((format!("->{user}"), String::from("&self.node")))
+  );
+  let holder = "super::app::Holder<::core::option::Option<super::app::User>>";
+  assert_eq!(
+    answered(&app, holder, "item"),
+    Some((format!("->{user}"), String::from("&self.item")))
+  );
+  assert_eq!(
+    answered(&app, holder, "maybe"),
+    Some((
+      String::from("->&::core::option::Option<super::app::User>"),
+      String::from("&self.maybe")
+    ))
+  );
+  let text = output.file().expect("a file");
+  let text: String = text.chars().filter(|char| !char.is_whitespace()).collect();
+  let clause = "whereT::NonNull:super::app::Node,{";
+  assert!(
+    text.contains(&format!(
+      "impl<T:{nullness}>super::app::Holder<T>forsuper::app::Row<T>{clause}"
+    )),
+    "{text}"
+  );
+  assert!(
+    text.contains(&format!("pubstructRow<T:{nullness}>{clause}")),
+    "{text}"
+  );
+  assert!(!text.contains("HolderValue"), "{text}");
+}
+
+#[test]
+fn each_implementor_implements_its_own_instantiation() {
+  for (entry, expected) in [
+    (
+      "Same<U>",
+      "super::app::Same<::core::option::Option<super::app::U>>",
+    ),
+    ("Same<U!>", "super::app::Same<super::app::U>"),
+  ] {
+    let output = run(&format!(
+      "interface Same<T> {{ same: Boolean! }}\ntype U implements {entry} {{ same: Boolean! }}\n"
+    ));
+    assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+    let (_, app) = parsed(&output);
+    assert_eq!(impls_of(&app, "Same"), [expected]);
+  }
+}
+
+#[test]
+fn a_getter_under_arguments() {
+  let some = "::core::option::Option";
+  // The interface's field, the object with its entry, the trait it implements, and what the method
+  // answers and does; none for one left out.
+  let rows: &[(&str, &str, &str, Option<(&str, &str)>)] = &[
+    (
+      "v: T!",
+      "type O implements H<User> { v: User! }",
+      "H<super::app::User>",
+      Some(("&super::app::User", "&self.v")),
+    ),
+    (
+      "v: T!",
+      "type O implements H<User!> { v: User! }",
+      "H<super::app::User>",
+      Some(("&super::app::User", "&self.v")),
+    ),
+    (
+      "v: T!",
+      "type O implements H<User> { v: User! @heap }",
+      "H<super::app::User>",
+      Some(("&super::app::User", "&*self.v")),
+    ),
+    (
+      "v: T",
+      "type O implements H<User> { v: User }",
+      "H<OPTION<super::app::User>>",
+      Some(("&OPTION<super::app::User>", "&self.v")),
+    ),
+    (
+      "v: T",
+      "type O implements H<User> { v: User! }",
+      "H<OPTION<super::app::User>>",
+      None,
+    ),
+    (
+      "v: T",
+      "type O implements H<User!> { v: User! }",
+      "H<super::app::User>",
+      Some(("&super::app::User", "&self.v")),
+    ),
+    (
+      "v: T",
+      "type O implements H<Int> { v: Int }",
+      "H<OPTION<::core::primitive::i32>>",
+      Some(("&OPTION<::core::primitive::i32>", "&self.v")),
+    ),
+    (
+      "v: [T!]!",
+      "type O implements H<User> { v: [User!]! }",
+      "H<super::app::User>",
+      Some(("&[super::app::User]", "::std::vec::Vec::as_slice(&self.v)")),
+    ),
+    (
+      "v: [T]",
+      "type O implements H<User> { v: [User]! }",
+      "H<OPTION<super::app::User>>",
+      Some((
+        "OPTION<&[OPTION<super::app::User>]>",
+        "OPTION::Some(::std::vec::Vec::as_slice(&self.v))",
+      )),
+    ),
+    (
+      "v: T!",
+      "type O<P> implements H<P> { v: P! }",
+      "H<P>",
+      Some(("&P", "&self.v")),
+    ),
+    (
+      "v: T!  w: T",
+      "type O<P> implements H<P> { v: P!  w: P }",
+      "H<P>",
+      Some(("&P::NonNull", "&self.v")),
+    ),
+    (
+      "v: T!  w: T",
+      "type O<P> implements H<P!> { v: P!  w: P! }",
+      "H<P::NonNull>",
+      Some(("&P::NonNull", "&self.v")),
+    ),
+    (
+      "v: Int! @repr(lang: \"rust\", type: \"crate::W<T>\")",
+      "type O<T> implements H<[T!]!> { v: Int! @repr(lang: \"rust\", type: \"crate::W<T>\") }",
+      "H<::std::vec::Vec<T::NonNull>>",
+      None,
+    ),
+  ];
+  for &(field, object, trait_, expected) in rows {
+    let output = run(&format!(
+      "type User {{ a: Int }}\ninterface H<T> {{ {field} }}\n{object}\n"
+    ));
+    let (_, app) = parsed(&output);
+    let trait_ = format!("super::app::{}", trait_.replace("OPTION", some));
+    assert_eq!(impls_of(&app, "H"), [trait_.as_str()], "{field}, {object}");
+    let found = answered(&app, &trait_, "v");
+    let expected = expected.map(|(ty, body)| {
+      (
+        format!("->{}", ty.replace("OPTION", some)),
+        body.replace("OPTION", some),
+      )
+    });
+    assert_eq!(found, expected, "{field}, {object}");
+    let left_out: &[&str] = if expected.is_none() {
+      &["smear::codegen::getter-left-out"]
+    } else {
+      &[]
+    };
+    assert_eq!(codes(&output), left_out, "{field}, {object}");
+  }
+
+  // Each argument is put in the place of its own parameter, in one pass.
+  let output =
+    run("interface H<A, B> { a: A!  b: B! }\ntype O<A, B> implements H<B, A> { a: B!  b: A! }\n");
+  let (_, app) = parsed(&output);
+  for (name, ty) in [("a", "->&B"), ("b", "->&A")] {
+    let found = answered(&app, "super::app::H<B,A>", name).expect("the getter");
+    assert_eq!(found.0, ty, "{name}");
+  }
+}
+
+#[test]
+fn two_entries_of_one_interface() {
+  // How many impls the object has of the interface; none for a refusal.
+  let rows: &[(&str, Option<&[&str]>)] = &[
+    (
+      "type P implements H<Int> & H<Int!>",
+      Some(&["H<OPTION<INT>>", "H<INT>"]),
+    ),
+    ("type P implements G<Int> & G<Int!>", Some(&["G<INT>"])),
+    (
+      "type P implements H<string> & H<id>",
+      Some(&["H<OPTION<::packvec::Utf8Bytes>>"]),
+    ),
+    (
+      "type P implements H<Ints!> & H<[Int!]!>",
+      Some(&["H<::std::vec::Vec<INT>>"]),
+    ),
+    ("type P<A> implements G<A> & G<A!>", Some(&["G<A>"])),
+    ("type P<A> implements H<Ints!> & H<[A]!>", None),
+    ("type P<A, B> implements H<A> & H<B>", None),
+    ("type P<A> implements H<A> & H<Int>", None),
+    ("type P<A> implements H<A> & H<A!>", None),
+    ("type P<A> implements H<A!> & H<[A]>", None),
+    ("type P<A> implements H<A!> & H<Int>", None),
+    ("type P<A> implements H<[A]> & H<[Int]>", None),
+    ("type P<u8> implements H<u8> & H<Octet!>", None),
+    (
+      "type P<A> implements H<A> & H<[A]>",
+      Some(&["H<A>", "H<OPTION<::std::vec::Vec<A>>>"]),
+    ),
+    (
+      "type P<A> implements H<A> & H<[A!]>",
+      Some(&["H<A>", "H<OPTION<::std::vec::Vec<A::NonNull>>>"]),
+    ),
+  ];
+  for &(object, expected) in rows {
+    let field = if object.contains(" G<") {
+      let of = if object.contains("<A>") { "A" } else { "Int" };
+      format!("v: {of}!")
+    } else {
+      String::from("n: Int")
+    };
+    let text = format!(
+      "interface H<T> {{ n: Int }}\ninterface G<T> {{ v: T! }}\n\
+       scalar Ints @extern(lang: \"rust\", type: \"Vec<i32>\")\n\
+       scalar Octet @extern(lang: \"rust\", type: \"u8\")\n{object} {{ {field} }}\n"
+    );
+    let output = run(&text);
+    let Some(expected) = expected else {
+      assert_eq!(codes(&output), ["smear::codegen::unsupported"], "{object}");
+      let (at, labelled, _) = report(&output, DiagnosticKind::Unsupported);
+      let second = text.find(" & H<").map(|at| at + " & ".len());
+      assert_eq!((at, labelled), (second, true), "{object}");
+      continue;
+    };
+    assert!(
+      codes(&output).is_empty(),
+      "{object}: {:#?}",
+      output.diagnostics()
+    );
+    let (_, app) = parsed(&output);
+    let expected: Vec<String> = expected
+      .iter()
+      .map(|one| {
+        let one = one.replace("OPTION", "::core::option::Option");
+        format!(
+          "super::app::{}",
+          one.replace("INT", "::core::primitive::i32")
+        )
+      })
+      .collect();
+    let name = if object.contains(" G<") { "G" } else { "H" };
+    assert_eq!(impls_of(&app, name), expected, "{object}");
+  }
+
+  // On an interface they are supertraits, of which one Rust trait is written once.
+  for (child, expected) in [
+    (
+      "interface C<T> implements H<T> & H<Int> { n: Int }",
+      "super::Typename+super::app::H<T>+\
+       super::app::H<::core::option::Option<::core::primitive::i32>>{}",
+    ),
+    (
+      "interface C implements G<Int> & G<Int!> { v: Int! }",
+      "super::Typename+super::app::G<::core::primitive::i32>{}",
+    ),
+  ] {
+    let output = run(&format!(
+      "interface H<T> {{ n: Int }}\ninterface G<T> {{ v: T! }}\n{child}\n"
+    ));
+    let (_, app) = parsed(&output);
+    let head = trait_head(&app, "C");
+    assert!(head.ends_with(expected), "{child}: {head}");
+  }
+}
+
+#[test]
+fn an_object_with_two_traits_is_called_by_the_trait() {
+  let output = run(
+    "interface H<T> { n: Int }\ninterface Named implements H<Int> { n: Int }\n\
+     type P implements Named & H<Int> & H<Int!> { n: Int }\ntype Q { x: Named }\n",
+  );
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  let trait_ = "super::app::H<::core::option::Option<::core::primitive::i32>>";
+  let found = body(&app, &format!("impl{trait_}forsuper::app::NamedValue"), "n");
+  assert_eq!(
+    found.replace(",}", "}"),
+    format!(
+      "matchself{{super::app::NamedValue::P(__value)=><super::app::Pas{trait_}>::n(__value)}}"
+    )
+  );
+}
+
+#[test]
+fn a_position_that_names_a_generic_interface() {
+  let interface = "interface H<T> { n: Int }\n";
+  let text = format!("{interface}type Q {{ h: H<Int> }}\n");
+  let output = run(&text);
+  let (at, _, message) = report(&output, DiagnosticKind::Unsupported);
+  assert_eq!(at, text.rfind("H<Int>"));
+  assert!(message.contains("takes a type parameter"), "{message}");
+
+  let output = run(&format!(
+    "{interface}interface Rack {{ h: H<Int> }}\ntype A implements H<Int> {{ n: Int }}\n\
+     type R implements Rack {{ h: A }}\n"
+  ));
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  let int = "::core::option::Option<::core::primitive::i32>";
+  let lent = format!("::core::option::Option<&dynsuper::app::H<{int}>>");
+  assert_eq!(getters(&app, "Rack"), [format!("fnh(&self)->{lent}")]);
+  let (ty, body) = answered(&app, "super::app::Rack", "h").expect("the getter");
+  assert_eq!(ty, format!("->{lent}"));
+  assert!(body.starts_with("match&self.h{"), "{body}");
+}
+
+#[test]
+fn a_marker_with_parameters_is_refused() {
+  let text = "interface Tag<X> @marker\ntype A implements Tag<Int> { a: Int }\n";
+  let output = run(text);
+  assert!(output.file().is_none());
+  let mut at: Vec<_> = output
+    .diagnostics()
+    .iter()
+    .map(|report| {
+      assert_eq!(report.code(), DiagnosticKind::Unsupported.code());
+      report.primary().span().map(|span| span.start())
+    })
+    .collect();
+  at.sort_unstable();
+  assert_eq!(at, [text.find("Tag<X>"), text.find("Tag<Int>")]);
+}

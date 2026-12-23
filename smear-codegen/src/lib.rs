@@ -44,8 +44,8 @@
 //!
 //! A getter that some object cannot answer from its own field is left out with a warning. Its limits:
 //!
-//! - a marker or an interface with type parameters is `smear::codegen::unsupported`, and so is a marker
-//!   on a built-in type;
+//! - a marker with type parameters is `smear::codegen::unsupported`, and so is a marker on a built-in
+//!   type;
 //! - a generic object that implements an interface leaves it without a value enum, and `TYPENAME` of
 //!   one is its definition's name;
 //! - a method that two unrelated interfaces declare is ambiguous on a trait object that extends both,
@@ -54,6 +54,25 @@
 //! - a value enum's `is_user()` hides a getter of that name;
 //! - an object's own field `typename` has an inherent getter, which hides the trait's:
 //!   `<T as Typename>::typename(&t)` is the object's name.
+//!
+//! An interface with type parameters is a generic trait, `trait Edge<T> { fn node(&self) -> &T; }`, and
+//! each object implements it for what its entry passes: `impl Edge<User> for UserEdge`. A bound of the
+//! schema, `where T: Node`, is one of the item and of every impl of it, on the parameter's non-null form.
+//! The limits of the two:
+//!
+//! - such an interface has no value enum yet, so a position that names one is
+//!   `smear::codegen::unsupported`, but for an interface's own field, whose getter lends
+//!   `&dyn Edge<User>`;
+//! - two entries of an object that can become one trait for some arguments are refused, whatever the
+//!   bounds say: `type P<A> implements H<A> & H<Int>`. Two Rust names of one type, an alias or a
+//!   re-export, are two types to that check, and rustc then says E0119 in the output;
+//! - an object that implements one interface twice, `H<Int> & H<Int!>`, is called by the trait:
+//!   `<P as H<i32>>::n(&p)`;
+//! - a bound reads its parameter as `T!`, so one that is otherwise read only as it stands is read both
+//!   ways: `Slot<T> where T: Mark { value: T }` is `Slot<T: Nullness<Scope>> where T::NonNull: Mark`;
+//! - an object held as another Rust type, with `@repr(for:)` or by the plan, does not implement what the
+//!   schema's object does: the crate that includes the tree writes `impl Node for MyUser` where a bound
+//!   asks for it.
 //!
 //! # Unions
 //!

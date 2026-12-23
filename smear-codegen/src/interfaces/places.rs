@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use quote::ToTokens;
 use smear_compiler::graphqlx::{DefId, Model};
-use syn::{Item, Path, ext::IdentExt};
+use syn::{Item, Path, PathArguments, ext::IdentExt};
 use tokora::diagnostic::Location;
 
 use crate::{
@@ -22,8 +22,12 @@ pub(crate) struct ThroughInterfaces {
   variants: BTreeMap<(DefId, String), Location>,
 }
 
-/// `path` as a key.
+/// `path`, a trait's, as a key: what it passes for the trait's type parameters is no part of it.
 fn spelled(path: &Path) -> String {
+  let mut path = path.clone();
+  if let Some(last) = path.segments.last_mut() {
+    last.arguments = PathArguments::None;
+  }
   path.to_token_stream().to_string()
 }
 
