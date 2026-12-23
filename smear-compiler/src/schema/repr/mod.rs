@@ -42,7 +42,7 @@ pub use meta::{
 };
 pub use name::{MAX_SYMBOLS, NameIndex, Range32, Sym, is_name, is_name_tail, is_reserved};
 pub use table::{
-  DirectiveDef, FieldDef, InputValueDef, MAX_DIRECTIVE_ARGUMENTS, MAX_FIELD_ARGUMENTS,
+  DirectiveDef, FieldDef, FieldRow, InputValueDef, MAX_DIRECTIVE_ARGUMENTS, MAX_FIELD_ARGUMENTS,
   RootOperation, TypeDef, TypeFlags, TypeRef,
 };
 pub use ty::{DefaultKind, MAX_WRAPPERS, PackedType, TypeId, TypeKind};
@@ -293,6 +293,43 @@ impl Schema {
       .binary_search_by_key(&name.get(), |f| f.name().get())
       .ok()
       .map(|i| &group[i])
+  }
+
+  /// Returns how many rows of fields the schema has, over all of its types.
+  ///
+  /// The index of each [`FieldRow`] is below it. The meta-fields have rows too: `__typename` on
+  /// each composite type, and `__schema` and `__type` on the query root.
+  #[inline]
+  pub fn field_count(&self) -> u32 {
+    self.fields.len() as u32
+  }
+
+  /// Returns the field at `row`, or `None` for a row that no field of this schema has.
+  #[inline]
+  pub fn field_at(&self, row: FieldRow) -> Option<&FieldDef> {
+    self.fields.get(row.get() as usize)
+  }
+
+  /// Looks a field up as [`field`](Self::field) does, and returns its row with it.
+  #[inline]
+  pub fn field_row(&self, id: TypeId, name: Sym) -> Option<(FieldRow, &FieldDef)> {
+    let start = self.type_def(id).fields().start();
+    let group = self.fields_of(id);
+    group
+      .binary_search_by_key(&name.get(), |f| f.name().get())
+      .ok()
+      .map(|i| (row_in_group(start, i), &group[i]))
+  }
+
+  /// Iterates each field of a type with its row, in the order of [`fields_of`](Self::fields_of).
+  #[inline]
+  pub fn field_rows(&self, id: TypeId) -> impl ExactSizeIterator<Item = (FieldRow, &FieldDef)> {
+    let start = self.type_def(id).fields().start();
+    self
+      .fields_of(id)
+      .iter()
+      .enumerate()
+      .map(move |(at, field)| (row_in_group(start, at), field))
   }
 
   /// Looks an input-object field up — binary search over the sym-sorted group.
@@ -748,6 +785,15 @@ impl Schema {
       &self.directive_meta,
     )
   }
+}
+
+/// The row of the field at position `at` of the group that begins at `start`.
+///
+/// The builder refuses a schema of more than `u32::MAX` rows of fields, so for a position in a
+/// group neither the narrowing nor the sum can overflow, and no field's row is `u32::MAX`.
+#[inline]
+const fn row_in_group(start: u32, at: usize) -> FieldRow {
+  FieldRow::new(start + at as u32)
 }
 
 /// One group's rows beside their metadata, in the order an order table lists them.
