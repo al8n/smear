@@ -33,17 +33,18 @@
 //! 2. `null` is `null` where its type is nullable, and does not fit where it is not.
 //! 3. By the type, without its `!`: a list takes a list, each element coerced against its
 //!    element, and any other node is a lone value, which stands for the one-element list that
-//!    holds it, a list for each level of list the type has more than the node, each level one row
-//!    at the node; a set, a scalar its own package makes one, an extern one among them, a set
-//!    literal, each element coerced against the type's one argument, and a map a map literal, each
-//!    key coerced against the type's first argument and each value against its second, a key or
-//!    an element non-null there however it is written; `bool` a boolean; `char` a `char` literal
-//!    (or, under `Options::char_from_string`, a one-character string); an integer primitive an
-//!    integer in its width's range, read at any length (a suffixed integer matching that exact
-//!    width and signedness alone); `f32` and `f64` a float of no other suffix, or an unsuffixed
-//!    integer, whose value, the literal rounded once to that type, is finite, an `f32` kept
-//!    widened to an `f64`, which is exact; `string` a string, cooked; `id` a string, or an
-//!    unsuffixed integer in `i32`'s range, kept an integer; `bytes` a string, its UTF-8 encoding,
+//!    holds it, a list for each level of list the type has more than the node, or than the type
+//!    written before it, each level one row at the node; a set, a scalar its own package makes one,
+//!    an extern one among them, a set literal, each element coerced against the type's one
+//!    argument, and a map a map literal, each key coerced against the type's first argument and
+//!    each value against its second, a key or an element non-null there however it is written;
+//!    `bool` a boolean; `char` a `char` literal (or, under `Options::char_from_string`, a
+//!    one-character string); an integer primitive an integer in its width's range, read at any
+//!    length (a suffixed integer matching that exact width and signedness alone); `f32` and `f64` a
+//!    float of no other suffix, or an unsuffixed integer, whose value, the literal rounded once to
+//!    that type, is finite, an `f32` kept widened to an `f64`, which is exact; `string` a string,
+//!    cooked; `id` a string, or an unsuffixed integer in `i32`'s range, kept an integer; `bytes` a
+//!    string, its UTF-8 encoding,
 //!    or a list of unsuffixed or `u8`-suffixed integers from 0 to 255, one value of its bytes
 //!    either way; `NonZero` of an integer primitive an integer of that width (unsuffixed or
 //!    suffixed with that primitive) in that primitive's range that is not zero; an enum a path
@@ -2145,6 +2146,16 @@ struct ListLevels {
   element: TyId,
 }
 
+/// What a node that stands for the lists around it is read at, below its list's element.
+#[derive(Clone, Copy)]
+struct LoneLevels {
+  /// How many levels of list are between that element and the type it is read at.
+  depth: u32,
+  /// The type it is read at. `None` for a list type whose element was not interned before it, which
+  /// interning never makes.
+  under: Option<TyId>,
+}
+
 /// The type a member is written with, as instantiation typed it, and whether it is written
 /// non-null.
 #[derive(Clone, Copy)]
@@ -4187,16 +4198,14 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       Class::Map(types) => self.count_items(count, raw, types, Held::Map)?,
       Class::Lone(element) => {
-        let ListLevels {
+        let LoneLevels {
           depth: levels,
-          element: under,
-        } = self.list_levels(element);
+          under,
+        } = self
+          .lone_levels(node, read, element)
+          .map_err(unbuilt_count)?;
         self.add_rows(levels)?;
-        if self.is_list(under) {
-          // A list type whose element was not interned before it, which interning never makes:
-          // the value is one row more, and nothing is under it.
-          self.add_rows(1)?;
-        } else {
+        if let Some(under) = under {
           let inner = match (out, ty) {
             (Some(out), Some(ty)) => {
               Some(self.make_levels(out, here, ty, levels.saturating_add(1))?)
@@ -4210,6 +4219,9 @@ impl<'p> Coercion<'_, 'p, '_> {
             out: inner,
             ..NodeCount::of(node, Some(under))
           }));
+        } else {
+          // The value is one row more, and nothing is under it.
+          self.add_rows(1)?;
         }
       }
       Class::Object(ObjectClass { def, first }) => {
@@ -4951,6 +4963,42 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       (None, None) => None,
     }
+  }
+
+  /// What `node`, which `read` reads and which stands for a list of `element`, is read at: the type
+  /// under every level of list, or the list that the type written before it is.
+  fn lone_levels(&mut self, node: u32, read: TreeRead, element: TyId) -> Result<LoneLevels, Stop> {
+    if let Some(head) = self.head_of(node)
+      && let Some(written) = self.head_ty(head, read)?
+      && self.is_list(written)
+    {
+      let mut depth: u32 = 0;
+      let mut at = element;
+      loop {
+        self.types.tick();
+        if self.same_type(written, at) {
+          return Ok(LoneLevels {
+            depth,
+            under: Some(at),
+          });
+        }
+        match self.builder.ty_shape(at) {
+          Some(Shape::List(under)) if under < at => {
+            depth = depth.saturating_add(1);
+            at = under;
+          }
+          _ => break,
+        }
+      }
+    }
+    let ListLevels {
+      depth,
+      element: under,
+    } = self.list_levels(element);
+    Ok(LoneLevels {
+      depth,
+      under: (!self.is_list(under)).then_some(under),
+    })
   }
 
   /// How many levels of list `ty` is before its element is no list, and the type under them: 0
