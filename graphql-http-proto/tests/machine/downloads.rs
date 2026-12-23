@@ -44,19 +44,18 @@ pub fn octets(length: usize) -> Vec<u8> {
     .collect()
 }
 
+/// Octets with a strong tag, that can be read from any of them on.
+fn representation(body: Body) -> Representation {
+  Representation::new("application/octet-stream", body)
+    .with_etag(r#""x""#)
+    .with_seekable(true)
+}
+
 /// A file with this length, which it states.
 pub fn file_of(length: usize) -> DownloadScript {
   DownloadScript {
-    representation: Representation {
-      content_type: Box::from(&b"application/octet-stream"[..]),
-      etag: Some(Box::from(&b"\"x\""[..])),
-      last_modified_unix: Some(NOW - 86_400),
-      extra_headers: Vec::new(),
-      body: Body::Pull {
-        length: Some(u64::try_from(length).unwrap()),
-      },
-      seekable: true,
-    },
+    representation: representation(Body::pull(Some(u64::try_from(length).unwrap())))
+      .with_last_modified_unix(NOW - 86_400),
     octets: octets(length),
     reads: Reads::AtOnce,
   }
@@ -74,7 +73,7 @@ pub fn with(change: impl FnOnce(&mut Representation)) -> DownloadScript {
 }
 
 pub fn unknown_length() -> DownloadScript {
-  with(|file| file.body = Body::Pull { length: None })
+  with(|file| file.body = Body::pull(None))
 }
 
 fn extra(name: &str, value: &[u8]) -> (Box<str>, Box<[u8]>) {
@@ -125,12 +124,13 @@ pub fn reads(harness: &Harness) -> Vec<(u64, u32)> {
 pub fn spliced(script: &DownloadScript) -> Option<DownloadScript> {
   let Body::Pull {
     length: Some(length),
+    ..
   } = script.representation.body
   else {
     return None;
   };
   let mut script = script.clone();
-  script.representation.body = Body::Splice { length };
+  script.representation.body = Body::splice(length);
   Some(script)
 }
 
@@ -442,7 +442,7 @@ pub fn old(request: &str) -> String {
 #[test]
 fn an_unknown_length() {
   let mut long = file_of(100_000);
-  long.representation.body = Body::Pull { length: None };
+  long.representation.body = Body::pull(None);
   let fields = [ETAG, MODIFIED, TYPE, CHUNKED, VARY_DOWNLOAD];
   get(
     &[],

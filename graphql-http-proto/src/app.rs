@@ -167,10 +167,20 @@ pub enum Denial {
   Forbidden,
   /// The caller exceeded a rate or quota limit; answered `429 Too Many Requests` (with
   /// `Retry-After` when `retry_after` is `Some`) on HTTP, or closed `4403` on WebSocket.
+  /// [`quota`](Self::quota) makes one.
+  #[non_exhaustive]
   Quota {
     /// Optional delay in seconds for the `Retry-After` response header.
     retry_after: Option<u32>,
   },
+}
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+impl Denial {
+  /// A [`Quota`](Self::Quota) that is used up, for `retry_after` seconds where that is known.
+  pub const fn quota(retry_after: Option<u32>) -> Self {
+    Self::Quota { retry_after }
+  }
 }
 
 #[cfg(all(test, feature = "std"))]

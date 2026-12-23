@@ -235,10 +235,7 @@ fn the_principal_goes() {
 #[test]
 fn an_expiry_closes_a_socket() {
   let until = || {
-    let expiry = Expiry {
-      unix: 1_700_000_005,
-      challenge: Challenge::new(b"Bearer").unwrap(),
-    };
+    let expiry = Expiry::new(1_700_000_005, Challenge::new(b"Bearer").unwrap());
     let answer = who_until(Class::Operator, Some(expiry));
     let mut harness = Harness::acked_as(Options::new(), answer);
     harness.subscribe("1", TICKS);

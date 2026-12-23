@@ -171,7 +171,7 @@ fn a_file_that_got_shorter() {
 fn a_fast_splice_is_no_stall() {
   const PER_SECOND: u64 = 10_485_760;
   let mut script = long(0);
-  script.representation.body = Body::Splice { length: 1 << 40 };
+  script.representation.body = Body::splice(1 << 40);
   let mut harness = begun(&[], script);
   for _ in 0..60 {
     let mut left = PER_SECOND;

@@ -82,6 +82,7 @@ impl core::error::Error for UploadError {}
 
 /// Failure reported by the driver's upload spool via `handle_spool_failed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum SpoolError {
   /// The request, principal, or server-wide spool quota was exhausted.
   Full,
@@ -102,6 +103,7 @@ impl core::error::Error for SpoolError {}
 
 /// Failure reported by the application when opening or reading a download representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DownloadError {
   /// The requested download target does not exist; answered `404 Not Found`.
   NotFound,
@@ -133,18 +135,36 @@ pub enum DownloadMethod {
 }
 
 /// How a download representation delivers its payload bytes.
+///
+/// [`pull`](Self::pull) and [`splice`](Self::splice) make one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Body {
   /// Bytes are pulled incrementally by the machine through `Action::ReadDownload`.
+  #[non_exhaustive]
   Pull {
     /// Total octet length of the representation, if known ahead of time.
     length: Option<u64>,
   },
   /// Bytes are spliced directly from the driver's source; splice length is always known.
+  #[non_exhaustive]
   Splice {
     /// Exact total octet length of the representation.
     length: u64,
   },
+}
+
+impl Body {
+  /// Octets that the machine asks for piece by piece: `length` of them, or `None` where that is not
+  /// known.
+  pub const fn pull(length: Option<u64>) -> Self {
+    Self::Pull { length }
+  }
+
+  /// Exactly `length` octets, which the driver puts into the transport itself.
+  pub const fn splice(length: u64) -> Self {
+    Self::Splice { length }
+  }
 }
 
 /// The `graphql-transport-ws` `connection_init` message, owning its parsed JSON tape so the
@@ -266,13 +286,23 @@ pub enum UploadContentType {
 /// replaced under its name at any moment, and nobody can tell that the octets of one were sent
 /// under the tag of another.
 ///
-/// Fields are public and the struct is intentionally exhaustive because applications build it
-/// directly.
-///
 /// One that cannot be stated is answered `500 Internal Server Error` and released, and
 /// [`Event::DownloadRefused`](crate::Event::DownloadRefused) says what is wrong with it.
+///
+/// # Examples
+///
+/// ```
+/// use graphql_http_proto::{Body, Representation};
+///
+/// let report = Representation::new("text/csv; charset=utf-8", Body::splice(4_096))
+///   .with_etag(r#""v1""#)
+///   .with_header("Content-Disposition", "attachment")
+///   .with_seekable(true);
+/// assert_eq!(report.body, Body::splice(4_096));
+/// ```
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Representation {
   /// The `Content-Type`, which is a field value and not empty.
   pub content_type: Box<[u8]>,
@@ -297,6 +327,52 @@ pub struct Representation {
   /// Whether reads can start at an octet offset other than 0 (enabling `Range` / `206` and
   /// `Accept-Ranges: bytes` when length is known).
   pub seekable: bool,
+}
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+impl Representation {
+  /// `body`, of the media type `content_type`. It states nothing else, and is read from its first
+  /// octet on.
+  pub fn new(content_type: impl AsRef<[u8]>, body: Body) -> Self {
+    Self {
+      content_type: Box::from(content_type.as_ref()),
+      etag: None,
+      last_modified_unix: None,
+      extra_headers: Vec::new(),
+      body,
+      seekable: false,
+    }
+  }
+
+  /// The same, with the tag `etag`, written as [`etag`](Self::etag) has it.
+  #[must_use]
+  pub fn with_etag(mut self, etag: impl AsRef<[u8]>) -> Self {
+    self.etag = Some(Box::from(etag.as_ref()));
+    self
+  }
+
+  /// The same, last modified `unix` seconds after the Unix epoch.
+  #[must_use]
+  pub fn with_last_modified_unix(mut self, unix: i64) -> Self {
+    self.last_modified_unix = Some(unix);
+    self
+  }
+
+  /// The same, with the header `name: value` behind those that it has. Not every name can be one of
+  /// the [`extra_headers`](Self::extra_headers).
+  #[must_use]
+  pub fn with_header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
+    let header = (Box::from(name), Box::from(value.as_ref()));
+    self.extra_headers.push(header);
+    self
+  }
+
+  /// The same, and whether its reads can start at any octet, as [`seekable`](Self::seekable) says.
+  #[must_use]
+  pub fn with_seekable(mut self, seekable: bool) -> Self {
+    self.seekable = seekable;
+    self
+  }
 }
 
 /// One side effect the machine asks the driver to perform.

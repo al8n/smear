@@ -298,6 +298,7 @@ impl<'de> serde::Deserialize<'de> for HeaderName {
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[non_exhaustive]
 pub enum AllowedOrigins {
   /// An explicit allow-list of origins, optionally admitting the literal `null` origin.
   #[non_exhaustive]

@@ -31,14 +31,12 @@ fn denials() {
     ),
     (Denial::Forbidden, "403 Forbidden", &[NO_BODY, VARY]),
     (
-      Denial::Quota {
-        retry_after: Some(30),
-      },
+      Denial::quota(Some(30)),
       "429 Too Many Requests",
       &["Retry-After: 30", NO_BODY, VARY],
     ),
     (
-      Denial::Quota { retry_after: None },
+      Denial::quota(None),
       "429 Too Many Requests",
       &[NO_BODY, VARY],
     ),
@@ -76,10 +74,7 @@ fn an_answer_that_has_expired_is_a_denial() {
     Options::new,
     |harness| {
       harness.feed(post_hello().as_bytes());
-      let expiry = Expiry {
-        unix: 1_700_000_000,
-        challenge: challenge(),
-      };
+      let expiry = Expiry::new(1_700_000_000, challenge());
       harness.authenticate(who_until(Class::Operator, Some(expiry)));
       assert_eq!(harness.begun(), 0);
     },

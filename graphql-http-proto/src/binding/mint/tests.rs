@@ -258,10 +258,7 @@ fn challenge() -> Challenge {
 }
 
 fn expiry(unix: i64) -> Expiry {
-  Expiry {
-    unix,
-    challenge: challenge(),
-  }
+  Expiry::new(unix, challenge())
 }
 
 /// The exchange of a request that carries `X-Tag: tag`, and its head.

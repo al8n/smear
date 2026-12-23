@@ -367,16 +367,9 @@ impl AsyncHandler<Soak> for Application {
         .ok()
         .and_then(Result::ok)
         .ok_or(DownloadError::Failed)?;
-      let representation = Representation {
-        content_type: Box::from(&b"application/octet-stream"[..]),
-        etag: None,
-        last_modified_unix: None,
-        extra_headers: Vec::new(),
-        body: Body::Splice {
-          length: FILE as u64,
-        },
-        seekable: true,
-      };
+      let body = Body::splice(FILE as u64);
+      let representation =
+        Representation::new("application/octet-stream", body).with_seekable(true);
       Ok(Download::new(representation, DownloadSource::File(file)))
     })
   }

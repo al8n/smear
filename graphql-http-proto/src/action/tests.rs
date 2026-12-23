@@ -287,8 +287,8 @@ fn representation_and_body_cover_pull_and_splice() {
     body: Body::Pull { length: None },
     seekable: false,
   };
-  assert_eq!(pull_unknown.body, Body::Pull { length: None });
-  assert!(!pull_unknown.seekable);
+  let made = Representation::new(b"application/octet-stream", Body::pull(None));
+  assert_eq!(made, pull_unknown);
 
   let splice = Representation {
     content_type: Box::from(&b"text/csv; charset=utf-8"[..]),
@@ -298,11 +298,18 @@ fn representation_and_body_cover_pull_and_splice() {
     body: Body::Splice { length: 4096 },
     seekable: true,
   };
-  let cloned = splice.clone();
-  assert_eq!(cloned, splice);
-  assert_eq!(cloned.body, Body::Splice { length: 4096 });
-  assert!(cloned.seekable);
-  assert!(format!("{cloned:?}").contains("Splice"));
+  let made = Representation::new("text/csv; charset=utf-8", Body::splice(4096))
+    .with_etag(r#""v1""#)
+    .with_last_modified_unix(1_765_000_000)
+    .with_header("Cache-Control", "no-store")
+    .with_seekable(true);
+  assert_eq!(made, splice);
+  assert!(format!("{made:?}").contains("Splice"));
+
+  let more = made.with_header("Vary", "Accept").with_seekable(false);
+  let names = more.extra_headers.iter().map(|(name, _)| &**name);
+  assert!(names.eq(["Cache-Control", "Vary"]));
+  assert!(!more.seekable);
 }
 
 #[test]

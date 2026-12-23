@@ -62,6 +62,8 @@ fn denial_variants_carry_their_payloads() {
   let quota_some = Denial::Quota {
     retry_after: Some(30),
   };
+  assert_eq!(Denial::quota(None), quota_none);
+  assert_eq!(Denial::quota(Some(30)), quota_some);
   assert_ne!(quota_none, quota_some);
   assert!(format!("{quota_some:?}").contains("30"));
 }

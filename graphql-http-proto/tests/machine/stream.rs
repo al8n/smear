@@ -662,10 +662,7 @@ fn a_revocation_ends_a_stream() {
 fn an_expiry_ends_a_stream() {
   let until = |query: &str| {
     let challenge = Challenge::new(b"Bearer").unwrap();
-    let expiry = Expiry {
-      unix: 1_700_000_005,
-      challenge,
-    };
+    let expiry = Expiry::new(1_700_000_005, challenge);
     let mut harness = Harness::new(silent());
     harness.feed(post(query, &[EXACT]).as_bytes());
     harness.authenticate(who_until(Class::Operator, Some(expiry)));

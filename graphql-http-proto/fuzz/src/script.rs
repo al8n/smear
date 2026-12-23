@@ -656,10 +656,7 @@ impl Authentication {
     let until = |seconds: i64| {
       who_until(
         Class::Operator,
-        Some(Expiry {
-          unix: unix.saturating_add(seconds),
-          challenge: challenge(),
-        }),
+        Some(Expiry::new(unix.saturating_add(seconds), challenge())),
       )
     };
     match self {
@@ -671,9 +668,7 @@ impl Authentication {
       Self::Expired => until(-1),
       Self::Forbidden => Err(Denial::Forbidden),
       Self::Unauthenticated => Err(Denial::Unauthenticated(challenge())),
-      Self::Quota { retry } => Err(Denial::Quota {
-        retry_after: retry.then_some(1),
-      }),
+      Self::Quota { retry } => Err(Denial::quota(retry.then_some(1))),
     }
   }
 }
@@ -721,21 +716,13 @@ impl Download {
     };
     let length = usize::from(length);
     let stated = u64::try_from(length).unwrap();
+    let body = match body {
+      Framed::Known => Body::pull(Some(stated)),
+      Framed::Unknown => Body::pull(None),
+      Framed::Splice => Body::splice(stated),
+    };
     Ok(DownloadScript {
-      representation: Representation {
-        content_type: Box::from(&b"application/octet-stream"[..]),
-        etag: None,
-        last_modified_unix: None,
-        extra_headers: Vec::new(),
-        body: match body {
-          Framed::Known => Body::Pull {
-            length: Some(stated),
-          },
-          Framed::Unknown => Body::Pull { length: None },
-          Framed::Splice => Body::Splice { length: stated },
-        },
-        seekable: true,
-      },
+      representation: Representation::new("application/octet-stream", body).with_seekable(true),
       // Never an octet that could begin a response, which the reader of the output relies on.
       octets: (0..length).map(|i| u8::try_from(i % 64).unwrap()).collect(),
       reads,

@@ -154,6 +154,14 @@ for it, with its raw target and the principal of its own request, and answers wi
 `Representation` and a source: octets that the application gives piece by piece (`PullSource`), or a
 `File` that the server reads by itself.
 
+```rust,ignore
+let length = file.metadata().map_err(|_| DownloadError::Failed)?.len();
+let report = Representation::new("text/csv; charset=utf-8", Body::splice(length))
+  .with_header("Content-Disposition", "attachment")
+  .with_seekable(true);
+Ok(Download::new(report, DownloadSource::File(file)))
+```
+
 **The target is the client's word.** Decode it by segment, and refuse `..`, `%2F` and `%00`, before
 it goes near a file system.
 

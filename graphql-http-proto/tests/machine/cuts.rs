@@ -12,7 +12,7 @@ use crate::{
 /// A file with this length, which the application does not know.
 fn unknown(length: usize, reads: Reads) -> DownloadScript {
   let mut script = file_of(length);
-  script.representation.body = Body::Pull { length: None };
+  script.representation.body = Body::pull(None);
   script.reads = reads;
   script
 }
@@ -92,10 +92,7 @@ fn an_expiry_aborts() {
   let mut harness = Harness::new(options().with_expiry_ends_downloads(true));
   harness.download(Ok(unknown(1_000, Reads::Hold)));
   harness.feed(old(&request(GET, &[])).as_bytes());
-  let expiry = Expiry {
-    unix: 1_700_000_005,
-    challenge: Challenge::new(b"Bearer").unwrap(),
-  };
+  let expiry = Expiry::new(1_700_000_005, Challenge::new(b"Bearer").unwrap());
   harness.authenticate(who_until(Class::Operator, Some(expiry)));
   harness.read_download();
   harness.advance(4_999);

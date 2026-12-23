@@ -170,6 +170,7 @@ impl<'de> serde::Deserialize<'de> for RoutePath {
 /// Which JSON media type an HTTP request with an absent `Accept` field negotiates.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ResponseMedia {
   /// `application/json; charset=utf-8` (the default).
   #[default]

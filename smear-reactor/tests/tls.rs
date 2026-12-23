@@ -71,7 +71,7 @@ async fn a_client_can_tell_a_cut_from_an_end() {
   let options = Options::new().with_machine(options).resolve().unwrap();
   let office = Office::default();
   let opens = |source| Opens {
-    body: machine::Body::Pull { length: None },
+    body: machine::Body::pull(None),
     source,
     waits: false,
   };

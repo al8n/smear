@@ -519,10 +519,7 @@ const START: i64 = 1_700_000_000;
 
 #[test]
 fn expired_before_it_opens() {
-  let expiry = Expiry {
-    unix: START + 5,
-    challenge: Challenge::new(b"Bearer").unwrap(),
-  };
+  let expiry = Expiry::new(START + 5, Challenge::new(b"Bearer").unwrap());
   let mut harness = Harness::new(Options::new());
   harness.feed(post(&upload_of(&a_txt())).as_bytes());
   let ticket = harness.last_ticket();

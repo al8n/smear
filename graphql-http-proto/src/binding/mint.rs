@@ -271,6 +271,7 @@ impl<P> fmt::Debug for Authorized<P> {
 
 /// When a credential expires, and the challenge that asks its client for a fresh one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Expiry {
   /// The first second at which the credential no longer holds, in seconds since the Unix epoch, as
   /// a JWT's `exp` counts it (RFC 7519 §4.1.4).
@@ -279,6 +280,14 @@ pub struct Expiry {
   pub unix: i64,
   /// The `WWW-Authenticate` value of a `401 Unauthorized` sent because of this expiry.
   pub challenge: Challenge,
+}
+
+impl Expiry {
+  /// The expiry of a credential that no longer holds from the second [`unix`](Self::unix) on, after
+  /// which `challenge` asks for another.
+  pub const fn new(unix: i64, challenge: Challenge) -> Self {
+    Self { unix, challenge }
+  }
 }
 
 /// An answer's expiry, as each clock tells it.

@@ -149,7 +149,8 @@ impl Harness {
         return false;
       };
       self.downloads.open.iter().any(|(open, script)| {
-        open == exchange && matches!(script.representation.body, Body::Pull { length: None })
+        let body = script.representation.body;
+        open == exchange && matches!(body, Body::Pull { length: None, .. })
       })
     };
     let Some(index) = self.downloads.due.iter().position(unknown) else {

@@ -74,14 +74,7 @@ async fn a_splice_that_gives_nothing() {
     assert!(conn.poll(&mut cx).is_pending());
 
     let exchange = desk.lock().unwrap().download.expect("a file is asked for");
-    let file = Representation {
-      content_type: Box::from(&b"text/plain"[..]),
-      etag: None,
-      last_modified_unix: None,
-      extra_headers: Vec::new(),
-      body: Body::Splice { length: 5 },
-      seekable: false,
-    };
+    let file = Representation::new("text/plain", Body::splice(5));
     let now = conn.clock.now();
     conn.machine.handle_download_opened(now, exchange, Ok(file));
     assert!(matches!(conn.machine.transmit(), Transmit::Bytes(_)));

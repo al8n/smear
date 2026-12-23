@@ -502,10 +502,7 @@ fn a_revocation_behind_the_end() {
 
 #[test]
 fn an_expiry_behind_the_end() {
-  let expiry = Expiry {
-    unix: 1_700_000_005,
-    challenge: Challenge::new(b"Bearer").unwrap(),
-  };
+  let expiry = Expiry::new(1_700_000_005, Challenge::new(b"Bearer").unwrap());
   let mut harness = Harness::new(Options::new());
   harness.feed(post(&asks_for(READ)).as_bytes());
   harness.authenticate(who_until(Class::Operator, Some(expiry)));

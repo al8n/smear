@@ -36,9 +36,7 @@ fn length(octets: &[u8]) -> u64 {
 /// `octets`, pulled.
 fn pulled(octets: &[u8]) -> Opens {
   Opens {
-    body: Body::Pull {
-      length: Some(length(octets)),
-    },
+    body: Body::pull(Some(length(octets))),
     source: OpensAs::Pull(Arc::new(octets.to_vec())),
     waits: false,
   }
@@ -49,9 +47,7 @@ fn spliced(place: &Place, octets: &[u8]) -> Opens {
   let path = place.path().join("file");
   fs::write(&path, octets).unwrap();
   Opens {
-    body: Body::Splice {
-      length: length(octets),
-    },
+    body: Body::splice(length(octets)),
     source: OpensAs::File(path),
     waits: false,
   }
@@ -110,7 +106,7 @@ async fn a_file_that_got_shorter() {
   let place = Place::new();
   let some = octets(3, 4_000);
   let mut opens = spliced(&place, &some);
-  opens.body = Body::Splice { length: 10_000 };
+  opens.body = Body::splice(10_000);
   let site = site(opens);
   let client = site.enter();
   client.send(GET);
@@ -237,7 +233,7 @@ async fn a_cut_resets_where_the_end_is_the_connections() {
   let some = octets(8, 1 << 20);
   for is_cut in [false, true] {
     let opens = Opens {
-      body: Body::Pull { length: None },
+      body: Body::pull(None),
       ..pulled(&some)
     };
     let site = site(opens);

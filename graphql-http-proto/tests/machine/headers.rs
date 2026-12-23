@@ -168,10 +168,7 @@ fn a_500_states_them() {
 
 /// The operator, whose credential expires in 5 s.
 fn expiring(harness: &mut Harness) {
-  let expiry = Expiry {
-    unix: 1_700_000_005,
-    challenge: Challenge::new(b"Bearer").unwrap(),
-  };
+  let expiry = Expiry::new(1_700_000_005, Challenge::new(b"Bearer").unwrap());
   harness.authenticate(who_until(Class::Operator, Some(expiry)));
 }
 

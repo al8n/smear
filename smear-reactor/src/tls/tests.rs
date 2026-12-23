@@ -180,7 +180,7 @@ async fn over_tls() {
   assert_eq!(secure.site.office.got(0).octets, file);
 
   let length = Some(300_000);
-  let opens = download(&file, Body::Pull { length });
+  let opens = download(&file, Body::pull(length));
   secure.site.office.book().downloads.extend([opens]);
   client.received.clear();
   client.send(b"GET /files/a HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -281,7 +281,7 @@ async fn a_clean_end_has_its_alert() {
 async fn written_means_flushed_over_tls() {
   let secure = Secure::open(options());
   let length = Some(200_000);
-  let opens = download(&octets(2, 200_000), Body::Pull { length });
+  let opens = download(&octets(2, 200_000), Body::pull(length));
   secure.site.office.book().downloads.extend([opens]);
   let mut client = secure.enter().await;
   // It stops reading with 40,000 octets to come, which rustls would take from the loop at once.
@@ -300,7 +300,7 @@ async fn written_means_flushed_over_tls() {
 async fn a_cut_has_no_alert() {
   let secure = Secure::open(options());
   // More than the machine queues: a file that was given whole is not cut by a revocation.
-  let opens = download(&octets(3, 1 << 20), Body::Pull { length: None });
+  let opens = download(&octets(3, 1 << 20), Body::pull(None));
   secure.site.office.book().downloads.extend([opens]);
   let mut client = secure.enter().await;
   let room = client.socket.pipe().received.len() + 100_000;

@@ -51,10 +51,7 @@ fn mutating_until() -> Harness {
 }
 
 fn expiring() -> Who {
-  let expiry = Expiry {
-    unix: 1_700_000_005,
-    challenge: Challenge::new(b"Bearer").unwrap(),
-  };
+  let expiry = Expiry::new(1_700_000_005, Challenge::new(b"Bearer").unwrap());
   who_until(Class::Operator, Some(expiry))
 }
 

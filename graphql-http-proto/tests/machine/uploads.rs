@@ -579,10 +579,7 @@ fn a_stalled_body_after_the_opening() {
 
 #[test]
 fn an_expiry_in_the_middle() {
-  let expiry = Expiry {
-    unix: 1_700_000_005,
-    challenge: Challenge::new(b"Bearer").unwrap(),
-  };
+  let expiry = Expiry::new(1_700_000_005, Challenge::new(b"Bearer").unwrap());
   let whole = post(&one(PEEK, &plain(10_000)));
   let mut harness = Harness::new(Options::new());
   harness.feed(&whole.as_bytes()[..whole.len() - 5_000]);

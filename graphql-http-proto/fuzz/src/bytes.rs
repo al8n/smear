@@ -158,16 +158,12 @@ fn read_files(harness: &Harness) -> BTreeMap<UploadId, (Vec<u8>, Result<(), Uplo
 /// A file of this length for the application to open.
 fn file(length: usize) -> DownloadScript {
   DownloadScript {
-    representation: Representation {
-      content_type: Box::from(&b"application/octet-stream"[..]),
-      etag: Some(Box::from(&b"\"x\""[..])),
-      last_modified_unix: None,
-      extra_headers: Vec::new(),
-      body: Body::Pull {
-        length: Some(u64::try_from(length).unwrap()),
-      },
-      seekable: true,
-    },
+    representation: Representation::new(
+      "application/octet-stream",
+      Body::pull(Some(u64::try_from(length).unwrap())),
+    )
+    .with_etag(r#""x""#)
+    .with_seekable(true),
     octets: (0..length)
       .map(|i| u8::try_from((i * 7 + 3) % 251).unwrap())
       .collect(),

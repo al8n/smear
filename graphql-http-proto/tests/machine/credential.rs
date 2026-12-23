@@ -28,7 +28,7 @@ const MUTATION: &str = "mutation { write(v: 1) }";
 /// The operator, whose credential expires at `unix`.
 fn until(unix: i64) -> Who {
   let challenge = Challenge::new(b"Bearer error=\"invalid_token\"").unwrap();
-  who_until(Class::Operator, Some(Expiry { unix, challenge }))
+  who_until(Class::Operator, Some(Expiry::new(unix, challenge)))
 }
 
 /// The answer to a request whose principal was withdrawn.
@@ -455,10 +455,7 @@ fn download_until(options: Options, script: Option<DownloadScript>) -> Harness {
     harness.download(Ok(script));
   }
   harness.feed(request(downloads::GET, &[]).as_bytes());
-  let expiry = Expiry {
-    unix: 1_700_000_005,
-    challenge: Challenge::new(b"Bearer").unwrap(),
-  };
+  let expiry = Expiry::new(1_700_000_005, Challenge::new(b"Bearer").unwrap());
   harness.authenticate(who_until(Class::Operator, Some(expiry)));
   harness
 }

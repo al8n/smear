@@ -86,7 +86,7 @@ impl Downloads {
         max,
       } => {
         let script = self.script(*exchange).expect("only what is open is read");
-        let Body::Pull { length } = script.representation.body else {
+        let Body::Pull { length, .. } = script.representation.body else {
           panic!("a splice is not read");
         };
         assert!(length.is_none_or(|length| offset + u64::from(max.get()) <= length));

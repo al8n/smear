@@ -480,14 +480,7 @@ impl AsyncHandler<TestApp> for Office {
           },
         })),
       };
-      let representation = Representation {
-        content_type: Box::from(&b"text/plain"[..]),
-        etag: None,
-        last_modified_unix: None,
-        extra_headers: Vec::new(),
-        body: opens.body,
-        seekable: true,
-      };
+      let representation = Representation::new("text/plain", opens.body).with_seekable(true);
       Ok(Download::new(representation, source))
     })
   }
