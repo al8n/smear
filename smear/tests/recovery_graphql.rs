@@ -2110,26 +2110,184 @@ mod lossless {
   }
 
   /// The converse: a `{` that is there, the one past the ceiling, is still refused as a depth in
-  /// both layers, and as the same `resource-limit`. The bracket past the budget fails its lex, in
-  /// the lossless layer as in the syntactic one, before a parser frame is taken for it, so the
-  /// lossless layer's refusal is the lexer's trip and not the frame's `nesting-limit`, which a
-  /// nesting that no bracket pays for reaches.
+  /// both layers, as the same `resource-limit` and at the offending opener's span. The bracket
+  /// past the budget fails its lex, in the lossless layer as in the syntactic one, before a parser
+  /// frame is taken for it, so the lossless layer's refusal is the lexer's trip and not the
+  /// frame's `nesting-limit`, which a nesting that no bracket pays for reaches.
   #[test]
   fn a_brace_past_the_ceiling_is_still_refused_in_both_layers() {
-    use smear::lexer::limits::MAX_NESTING_DEPTH;
+    use smear::{
+      lexer::limits::{MAX_NESTING_DEPTH, SyntacticLimits},
+      parser::graphql::{Syntactic, error::GraphqlError},
+    };
 
+    const RESOURCE: &str = "smear::syntax::resource-limit";
     let depth = MAX_NESTING_DEPTH + 1;
     let text = format!("{}{}", "{ f ".repeat(depth), "}".repeat(depth));
+    let at = MAX_NESTING_DEPTH * 4;
+    assert_eq!(&text[at..at + 1], "{");
     let (ours, theirs) = executable_lent(&text, MAX_NESTING_DEPTH);
     assert_eq!(
-      theirs.first().map(|(code, _)| code.as_str()),
-      Some("smear::syntax::resource-limit"),
+      theirs.first(),
+      Some(&(String::from(RESOURCE), at..at + 1)),
       "the syntactic layer: {theirs:?}"
     );
     assert_eq!(
-      ours.first().map(|(code, _)| code.as_str()),
-      Some("smear::syntax::resource-limit"),
+      ours.first(),
+      Some(&(String::from(RESOURCE), at..at + 1)),
       "the lossless layer: {ours:?}"
     );
+
+    // `[` inside an executable value list (`{` + `(` + 23 `[` = MAX_NESTING_DEPTH + 1).
+    let list_prefix = "{ f(a: ";
+    let list_text = format!(
+      "{list_prefix}{}1{}) }}",
+      "[".repeat(MAX_NESTING_DEPTH - 1),
+      "]".repeat(MAX_NESTING_DEPTH - 1),
+    );
+    let list_at = list_prefix.len() + (MAX_NESTING_DEPTH - 2);
+    assert_eq!(&list_text[list_at..list_at + 1], "[");
+    let (ours, theirs) = executable_lent(&list_text, MAX_NESTING_DEPTH);
+    assert_eq!(
+      theirs.first(),
+      Some(&(String::from(RESOURCE), list_at..list_at + 1)),
+      "executable `[` syntactic: {theirs:?}"
+    );
+    assert_eq!(
+      ours.first(),
+      Some(&(String::from(RESOURCE), list_at..list_at + 1)),
+      "executable `[` lossless: {ours:?}"
+    );
+
+    // `(` inside an executable argument list (`MAX_NESTING_DEPTH` `{` + 1 `(` = MAX_NESTING_DEPTH + 1).
+    let paren_prefix = "{ f ".repeat(MAX_NESTING_DEPTH);
+    let paren_text = format!("{paren_prefix}a(b: 1){}", "}".repeat(MAX_NESTING_DEPTH));
+    let paren_at = paren_prefix.len() + 1;
+    assert_eq!(&paren_text[paren_at..paren_at + 1], "(");
+    let (ours, theirs) = executable_lent(&paren_text, MAX_NESTING_DEPTH);
+    assert_eq!(
+      theirs.first(),
+      Some(&(String::from(RESOURCE), paren_at..paren_at + 1)),
+      "executable `(` syntactic: {theirs:?}"
+    );
+    assert_eq!(
+      ours.first(),
+      Some(&(String::from(RESOURCE), paren_at..paren_at + 1)),
+      "executable `(` lossless: {ours:?}"
+    );
+
+    // `[` inside a type-system list type (`{` + MAX_NESTING_DEPTH `[` = MAX_NESTING_DEPTH + 1).
+    let type_prefix = "type T { f: ";
+    let type_text = format!(
+      "{type_prefix}{}Int{} }}",
+      "[".repeat(MAX_NESTING_DEPTH),
+      "]".repeat(MAX_NESTING_DEPTH),
+    );
+    let type_at = type_prefix.len() + (MAX_NESTING_DEPTH - 1);
+    assert_eq!(&type_text[type_at..type_at + 1], "[");
+    let ours = lent(
+      &Lossless::with_limits(LosslessLimits::with_max_nesting_depth(MAX_NESTING_DEPTH)),
+      &type_text,
+    );
+    let mut syntactic: Vec<GraphqlError<&str>> = Vec::new();
+    let _ = Syntactic::with_limits(SyntacticLimits::with_max_nesting_depth(MAX_NESTING_DEPTH))
+      .type_system_document(type_text.as_str(), &mut syntactic);
+    let theirs: Vec<(String, Range<usize>)> = syntactic
+      .iter()
+      .map(|error| {
+        let span = error.primary().span();
+        (
+          error.code().as_str().to_string(),
+          span.map_or(0, |s| s.start())..span.map_or(0, |s| s.end()),
+        )
+      })
+      .collect();
+    assert_eq!(
+      theirs.first(),
+      Some(&(String::from(RESOURCE), type_at..type_at + 1)),
+      "type-system `[` syntactic: {theirs:?}"
+    );
+    assert_eq!(
+      ours.first(),
+      Some(&(String::from(RESOURCE), type_at..type_at + 1)),
+      "type-system `[` lossless: {ours:?}"
+    );
+  }
+
+  /// Every token-limit trip (`LosslessLimits::max_tokens`) carries the offending token's span in
+  /// both the lent `Diagnose` error and `Parse::diagnostics()`, including a ceiling of zero at
+  /// offset 0 (whose span is the first token, not `0..0`).
+  #[test]
+  fn a_token_limit_trip_is_reported_at_the_offending_token() {
+    const RESOURCE: &str = "smear::syntax::resource-limit";
+
+    for (text, ceiling, want) in [
+      ("{ a }", 0, 0..1),
+      ("{ a b }", 3, 3..4),
+      ("{ a b }", 4, 4..5),
+      ("{a}", 2, 2..3),
+      ("{ ? }", 2, 2..3),
+    ] {
+      let limits = LosslessLimits::default().with_max_tokens(ceiling);
+      let mut errors: Vec<GraphqlLosslessErrorValue<&str>> = Vec::new();
+      let _ = Lossless::with_limits(limits)
+        .executable_document(text, &mut errors)
+        .expect("short enough for a tree");
+      let shown: Vec<(String, Range<usize>)> = errors
+        .iter()
+        .map(|error| {
+          let span = error.primary().span();
+          (
+            error.code().as_str().to_string(),
+            span.map_or(0, |s| s.start())..span.map_or(0, |s| s.end()),
+          )
+        })
+        .collect();
+      assert_eq!(
+        shown.first(),
+        Some(&(String::from(RESOURCE), want.clone())),
+        "executable_document {text:?} under max_tokens({ceiling}): {shown:?}"
+      );
+
+      let parse = parse_document_with_limits(text, limits);
+      assert_eq!(parse.syntax().text().to_string(), text);
+      let first = parse
+        .diagnostics()
+        .iter()
+        .find(|d| d.severity() == Severity::Error)
+        .map(|d| d.span());
+      assert_eq!(
+        first,
+        Some(want),
+        "parse_document_with_limits {text:?} under max_tokens({ceiling})"
+      );
+    }
+
+    for (text, ceiling, want) in [
+      ("type T { f: Int }", 0, 0..4),
+      ("type T { f: Int }", 4, 7..8),
+      ("type T { f: Int }", 6, 9..10),
+    ] {
+      let limits = LosslessLimits::default().with_max_tokens(ceiling);
+      let shown = lent(&Lossless::with_limits(limits), text);
+      assert_eq!(
+        shown.first(),
+        Some(&(String::from(RESOURCE), want.clone())),
+        "type_system_document {text:?} under max_tokens({ceiling}): {shown:?}"
+      );
+
+      let parse = parse_document_with_limits(text, limits);
+      assert_eq!(parse.syntax().text().to_string(), text);
+      let first = parse
+        .diagnostics()
+        .iter()
+        .find(|d| d.severity() == Severity::Error)
+        .map(|d| d.span());
+      assert_eq!(
+        first,
+        Some(want),
+        "parse_document_with_limits {text:?} under max_tokens({ceiling})"
+      );
+    }
   }
 }

@@ -40,6 +40,12 @@
 //! parse family's fixtures, one row for each of its two roots, kept out of that family so that a
 //! change to the dialect cannot move the control.
 //!
+//! The analyze family is a subject too: the GraphQLx analyzer, from the text of a package to its
+//! model and its diagnostics. It reads text, so its parse is inside the region, and
+//! `parse_graphqlx_type_system` is what it is read against: that row is the parser alone, over six
+//! of the eight schemas `analyze_graphql` reads and two like the others. A change to the parser
+//! moves both, and one to the analyzer moves the analyze rows alone.
+//!
 //! The execute family is not in [`WORKLOADS`]. Its rows run draft §6 execution through
 //! `smear::proto`, over a `&str` and over a `bytes::Bytes` source, which needs the `proto` and
 //! `bytes_1` features. Only `wall_clock` requires them and reads the rows: they are in
@@ -58,10 +64,10 @@
 //! # The measured region
 //!
 //! Every workload builds its inputs, then calls `region` with a closure holding the subject and
-//! nothing else. Parsing is outside — that is the methodology `MAX_INTERFACE_IMPLEMENTATION_MISMATCHES`'s
-//! own table was taken under ("with the document parsed before the instrument is armed"), and it
-//! is what makes a schema row a reading about the builder rather than about the parser in front of
-//! it. The closure must be re-runnable, because the wall clock and the count mode call it many
+//! nothing else. For a schema or a validate row, parsing is outside — that is the methodology
+//! `MAX_INTERFACE_IMPLEMENTATION_MISMATCHES`'s own table was taken under ("with the document parsed
+//! before the instrument is armed"), and it is what makes a schema row a reading about the builder
+//! rather than about the parser in front of it. The closure must be re-runnable, because the wall clock and the count mode call it many
 //! times.
 //!
 //! [`Schema::build`]: smear::validator::Schema::build
@@ -71,6 +77,7 @@
 use std::{fmt::Write as _, hint::black_box};
 
 use smear::{
+  analysis::graphqlx::{Analysis, Layout, Limits, Options, Package, SourceFile, Tier, analyze},
   lexer::{
     graphql::syntactic as graphql_lexer,
     graphqlx::syntactic as graphqlx_lexer,
@@ -120,6 +127,11 @@ pub enum Family {
   Lex,
   /// Inside the region: GraphQLx's syntactic parser, with its lexer under it. Not a control.
   Graphqlx,
+  /// Inside the region: one `analyze` for each input, which parses the package's text, and the
+  /// analyzer's own built-in library's, before it resolves either. Outside: building the inputs,
+  /// and one run of each that asserts it finds no error. `parse_graphqlx_type_system`, the parser
+  /// alone, is what tells a parser change from an analyzer change here.
+  Analyze,
   /// Inside the region: one operation, or one stream of source events, through an executor built
   /// once and started again on every iteration. Outside: the schema build, the parse and the
   /// validation. `wall_clock` alone reads these rows; see `execute.rs`.
@@ -134,6 +146,7 @@ impl Family {
       Self::Parse => "parse",
       Self::Lex => "lex",
       Self::Graphqlx => "graphqlx",
+      Self::Analyze => "analyze",
       Self::Execute => "execute",
     }
   }
@@ -242,6 +255,20 @@ pub const WORKLOADS: &[Workload] = &[
     hi: 128,
     run: parse_graphqlx_executable,
   },
+  Workload {
+    name: "analyze_graphql",
+    family: Family::Analyze,
+    lo: 4,
+    hi: 8,
+    run: analyze_graphql,
+  },
+  Workload {
+    name: "analyze_defaults",
+    family: Family::Analyze,
+    lo: 256,
+    hi: 512,
+    run: analyze_defaults,
+  },
 ];
 
 /// How deep each value in `parse_deep_values` nests.
@@ -304,6 +331,60 @@ const REAL_SCHEMAS: &[(&str, &str)] = &[
     include_str!("../../../tests/fixtures/schemas/beefy-finance_schema.graphql"),
   ),
 ];
+
+/// Eight schemas `analyze_graphql` analyzes, each beside [`SUBGRAPH_PRELUDE`], ordered as
+/// [`REAL_SCHEMAS`] is and for its reason.
+///
+/// Six are [`REAL_SCHEMAS`]' own, in their places there. `axelar` and `cbridge` cannot be accepted:
+/// each writes a value of its `enum Network` twice. A schema of the same origin and of about the
+/// same size stands in the place of each.
+const ANALYZE_SCHEMAS: &[(&str, &str)] = &[
+  (
+    "uniswap-v3-forks",
+    include_str!("../../../tests/fixtures/schemas/uniswap-v3-forks_schema.graphql"),
+  ),
+  (
+    "aura-finance",
+    include_str!("../../../tests/fixtures/schemas/aura-finance_schema.graphql"),
+  ),
+  (
+    "multichain",
+    include_str!("../../../tests/fixtures/schemas/multichain_schema.graphql"),
+  ),
+  (
+    "arrakis-finance",
+    include_str!("../../../tests/fixtures/schemas/arrakis-finance_schema.graphql"),
+  ),
+  (
+    "compound-forks",
+    include_str!("../../../tests/fixtures/schemas/compound-forks_schema.graphql"),
+  ),
+  (
+    "badgerdao",
+    include_str!("../../../tests/fixtures/schemas/badgerdao_schema.graphql"),
+  ),
+  (
+    "abracadabra",
+    include_str!("../../../tests/fixtures/schemas/abracadabra_schema.graphql"),
+  ),
+  (
+    "beefy-finance",
+    include_str!("../../../tests/fixtures/schemas/beefy-finance_schema.graphql"),
+  ),
+];
+
+/// What the schemas of [`ANALYZE_SCHEMAS`] use and do not declare.
+///
+/// They are subgraph schemas: the scalars and the two directives are their host's, which also
+/// writes the query root. Without these, every one of them is refused.
+const SUBGRAPH_PRELUDE: &str = "\
+scalar BigDecimal
+scalar BigInt
+scalar Bytes
+directive @entity(immutable: Boolean) on OBJECT
+directive @derivedFrom(field: String!) on FIELD_DEFINITION
+type Query { ok: Int }
+";
 
 /// One realistic executable document, repeated with distinct operation names to reach a size.
 const EXECUTABLE_UNIT: &str =
@@ -700,6 +781,80 @@ fn parse_graphqlx_executable(n: usize, region: &mut Region<'_>) {
   region(&mut || {
     let parsed = parse_graphqlx_executable_document(&source);
     black_box(&parsed);
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// the analyze family
+// ---------------------------------------------------------------------------------------------
+
+/// `package` through the analyzer, with no dependency and every limit and option at its default.
+fn analyze_package(package: &Package<&str>) -> Analysis {
+  analyze(package, &[], &Limits::new(), &Options::new())
+}
+
+/// Panics unless the analyzer accepts `package`, so that a row reads the accepting path and not
+/// the cost of rendering refusals.
+fn assert_analyzes(name: &str, package: &Package<&str>) {
+  let analysis = analyze_package(package);
+  assert!(
+    analysis.is_ok(),
+    "the perf corpus package `{name}` does not analyze: {:#?}",
+    analysis.diagnostics()
+  );
+}
+
+/// The first `n` of [`ANALYZE_SCHEMAS`], each a package of its own, analyzed and retained.
+///
+/// Every definition is plain GraphQL, so this is what the dialect's analyzer costs a schema that
+/// uses nothing of the dialect.
+fn analyze_graphql(n: usize, region: &mut Region<'_>) {
+  let packages: Vec<Package<&str>> = ANALYZE_SCHEMAS[..n]
+    .iter()
+    .map(|&(name, sdl): &(&str, &str)| {
+      let package = Package::new("app", Layout::Flat, Tier::Std).with_files([
+        SourceFile::new("prelude.graphqlx", SUBGRAPH_PRELUDE),
+        SourceFile::new("schema.graphqlx", sdl),
+      ]);
+      assert_analyzes(name, &package);
+      package
+    })
+    .collect();
+  region(&mut || {
+    let mut analyzed: Vec<Analysis> = Vec::with_capacity(n);
+    for package in &packages {
+      analyzed.push(analyze_package(package));
+    }
+    black_box(&analyzed);
+  });
+}
+
+/// `n` pairs of input objects whose defaults leave other defaults to fill, the second of each pair
+/// through its own instantiation of one generic input object.
+///
+/// `{}` against `Leaf` is three copied defaults, and against `Box<N>` a list and a `Leaf` more, so
+/// the row is coercion's: counting a default, copying it, and judging it at each of the `n`
+/// instantiations. Each pair costs the same whatever `n` is, so the ratio is the linear 2.
+fn analyze_defaults(n: usize, region: &mut Region<'_>) {
+  let mut source = String::with_capacity(n * 128 + 256);
+  source.push_str(
+    "type Query { ok: Int }\n\
+     input Leaf { a: Int = 1  b: [Int!]! = [1, 2, 3]  c: String = \"leaf\" }\n\
+     input Box<T> { v: [T] = []  leaf: Leaf! = {} }\n",
+  );
+  for i in 0..n {
+    let _ = writeln!(
+      source,
+      "input N{i} {{ l: Leaf! = {{}}  x: Int = {i}  xs: [Leaf!]! = [{{}}, {{ a: 2 }}] }}\n\
+       input U{i} {{ b: Box<N{i}>! = {{}} }}"
+    );
+  }
+  let package = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("schema.graphqlx", source.as_str())]);
+  assert_analyzes("defaults", &package);
+  region(&mut || {
+    let analysis = analyze_package(&package);
+    black_box(&analysis);
   });
 }
 

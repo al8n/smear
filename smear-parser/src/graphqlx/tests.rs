@@ -1749,7 +1749,7 @@ fn use_trees_cover_roots_paths_sources_globs_groups_and_aliases() {
       panic!("expected a string source");
     };
     assert!(
-      b"\"./media\""
+      b"\"./store\""
         .as_slice()
         .equivalent(prefix.source().source())
     );
@@ -1757,11 +1757,11 @@ fn use_trees_cover_roots_paths_sources_globs_groups_and_aliases() {
     let ast::UseTreeKind::Simple(Some(alias)) = definition.tree().kind() else {
       panic!("expected an alias");
     };
-    assert!("Img".equivalent(alias.source()));
+    assert!("Ent".equivalent(alias.source()));
   }
   accept_all!(
     ast::UseDefinition::graphqlx,
-    "use \"./media\"::vision::Image as Img",
+    "use \"./store\"::orders::Entry as Ent",
     check_source
   );
 
@@ -1801,7 +1801,7 @@ fn inline_modules_hold_type_system_items_and_their_own_description() {
     // The description is the module's own, and the span starts at it.
     assert!(module.description().is_some());
     assert_eq!(module.span(), &SimpleSpan::new(0, 76));
-    assert!("media".equivalent(module.name().source()));
+    assert!("store".equivalent(module.name().source()));
     let items = module.items();
     assert_eq!(items.len(), 4);
     assert!(items[0].is_use());
@@ -1817,7 +1817,7 @@ fn inline_modules_hold_type_system_items_and_their_own_description() {
   }
   accept_all!(
     ast::TypeSystemDocument::graphqlx,
-    "\"doc\" mod media { use a::b mod empty {} type T { f: Int } extend type T @d }",
+    "\"doc\" mod store { use a::b mod empty {} type T { f: Int } extend type T @d }",
     check_module
   );
 
@@ -3092,6 +3092,195 @@ fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
     assert_eq!(
       *past_syntactic, syntactic_constant,
       "{name}: the syntactic layer lexes a block's text more than once"
+    );
+  }
+}
+
+/// Under an accepting (`Verbose`) emitter, normalized empty-collection and empty-document errors
+/// flow through `inp.emit_error`: recovery continues past empty bodies, earlier lexer errors stay
+/// first in emission order, and unclosed openers / bare closers keep their primary diagnostic
+/// without fabricating a closer token.
+#[test]
+fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
+  use std::vec::Vec;
+
+  use smear_lexer::SyntaxErrorKind;
+  use tokora::{
+    ParserContext,
+    cache::DefaultCache,
+    emitter::{DiagnosticKind, Verbose},
+  };
+
+  type Lx<'inp> = GraphqlxLexer<'inp, str>;
+  type Vx<'inp> = ParserContext<
+    'inp,
+    Lx<'inp>,
+    Verbose<GraphqlxErrors<&'inp str>, SimpleSpan, GraphQLx>,
+    DefaultCache<'inp, Lx<'inp>>,
+    GraphQLx,
+  >;
+
+  fn drive_verbose<'inp, O>(
+    mut f: impl for<'c> FnMut(
+      &mut GraphqlxInput<'inp, 'c, str, Vx<'inp>>,
+    ) -> Result<O, GraphqlxErrors<&'inp str>>,
+    src: &'inp str,
+  ) -> (O, Vec<(SimpleSpan, SyntaxErrorKind)>) {
+    Parser::with_parser_and_context::<'inp, Lx<'inp>, _, Vx<'inp>, _, GraphQLx>(
+      |inp: &mut GraphqlxInput<'inp, '_, str, Vx<'inp>>| {
+        let out = f(inp)?;
+        let mut recorded = Vec::new();
+        for diag in inp.emitter_ref().diagnostics() {
+          if let DiagnosticKind::Error(errs) = diag.kind() {
+            for err in errs.iter() {
+              recorded.push((err.span(), err.kind()));
+            }
+          }
+        }
+        Ok((out, recorded))
+      },
+      ParserContext::of(Verbose::default()),
+    )
+    .parse_str(src)
+    .expect("Verbose emitter recovers without returning Err")
+  }
+
+  // Empty `{}` inside a multi-definition document records `UnexpectedToken` at `}` and continues
+  // to parse the following definition.
+  let (doc, diags) = drive_verbose(
+    syntactic::type_system_document,
+    "type A {} type B { f: Int }",
+  );
+  assert_eq!(doc.definitions().len(), 2);
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(8, 9), SyntaxErrorKind::UnexpectedToken)]
+  );
+
+  // Empty `()` variables definition recovers and continues to the following operation.
+  let (doc, diags) = drive_verbose(
+    syntactic::executable_document,
+    "query Q() { f } query R { g }",
+  );
+  assert_eq!(doc.definitions().len(), 2);
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(8, 9), SyntaxErrorKind::UnexpectedToken)]
+  );
+
+  // Empty `use` group, selection set, enum, input object, and schema bodies recover and continue.
+  let (doc, diags) = drive_verbose(
+    syntactic::type_system_document,
+    "use a::{} type B { f: Int }",
+  );
+  assert_eq!(doc.definitions().len(), 2);
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(8, 9), SyntaxErrorKind::UnexpectedToken)]
+  );
+
+  let (doc, diags) = drive_verbose(syntactic::executable_document, "query A {} query B { g }");
+  assert_eq!(doc.definitions().len(), 2);
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(9, 10), SyntaxErrorKind::UnexpectedToken)]
+  );
+
+  // `{?}` and `(?)` preserve the lexer error at `1..2` ahead of the empty-collection diagnostic
+  // at `2..3`.
+  let (_, diags) = drive_verbose(syntactic::definition::fields_definition, "{?}");
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(1, 2), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(2, 3), SyntaxErrorKind::UnexpectedToken),
+    ]
+  );
+
+  let (_, diags) = drive_verbose(syntactic::definition::arguments_definition, "(?)");
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(1, 2), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(2, 3), SyntaxErrorKind::UnexpectedToken),
+    ]
+  );
+
+  // `?` at all three document roots preserves the lexer error ahead of the empty-document
+  // diagnostic.
+  let (doc, diags) = drive_verbose(syntactic::document, "?");
+  assert!(doc.definitions().is_empty());
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(0, 0), SyntaxErrorKind::UnexpectedEndOfInput),
+    ]
+  );
+
+  let (doc, diags) = drive_verbose(syntactic::type_system_document, "?");
+  assert!(doc.definitions().is_empty());
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(0, 0), SyntaxErrorKind::UnexpectedEndOfInput),
+    ]
+  );
+
+  let (doc, diags) = drive_verbose(syntactic::executable_document, "?");
+  assert!(doc.definitions().is_empty());
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(0, 0), SyntaxErrorKind::UnexpectedEndOfInput),
+    ]
+  );
+
+  // Unclosed openers and bare closers keep tokora's primary diagnostic without fabricating a
+  // closer error.
+  for (source, expected) in [
+    (
+      "{",
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnclosedDelimiter),
+    ),
+    (
+      "   {",
+      (SimpleSpan::new(3, 4), SyntaxErrorKind::UnclosedDelimiter),
+    ),
+    (
+      "}",
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnexpectedToken),
+    ),
+    (
+      "   }",
+      (SimpleSpan::new(3, 4), SyntaxErrorKind::UnexpectedToken),
+    ),
+  ] {
+    let (_, diags) = drive_verbose(syntactic::definition::fields_definition, source);
+    assert_eq!(
+      diags,
+      [expected],
+      "{source:?}: Verbose must keep only its primary diagnostic"
+    );
+  }
+
+  for (source, expected) in [
+    (
+      "(",
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnclosedDelimiter),
+    ),
+    (
+      ")",
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnexpectedToken),
+    ),
+  ] {
+    let (_, diags) = drive_verbose(syntactic::definition::arguments_definition, source);
+    assert_eq!(
+      diags,
+      [expected],
+      "{source:?}: Verbose must keep only its primary diagnostic"
     );
   }
 }

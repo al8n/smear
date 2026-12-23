@@ -28,12 +28,13 @@ failures=0
 
 # `reading <file> [setting...]`: a count reading of five rows, three of them J1's, each at 100 000
 # Ir an iteration at `lo` and 200 000 at `hi`, with Dr and Dw beside them. Settings:
-#   n=<N> arch=<machine> data=0 kind=alloc drop=<row>
+#   n=<N> arch=<machine> data=0 kind=alloc totals=0 drop=<row>
 #   <row>=<factor>       both sizes' Ir, Dr and Dw times <factor>
 #   <row>.hi=<factor>    the large size's Ir alone
 #   <row>.dr=<factor>    both sizes' Dr alone
-#   <row>.spread=<pct>   the large size's Ir reading spread that far (every spread is 0 otherwise)
-#   <row>.drspread=<pct> the large size's Dr reading spread that far
+#   <row>.spread=<pct>   the large size's signed Ir spread (raw totals reflect the sign; every
+#                        spread is 0 otherwise)
+#   <row>.drspread=<pct> the large size's signed Dr spread
 #   <row>.n=<n>          the row read again at <n>, after a first reading at the stage's n
 #   <row>!=<reason>      the row NOT MEASURED, for <reason>
 reading() {
@@ -47,7 +48,7 @@ rows = {
     "lex_graphqlx_syntactic": "lex",
     "parse_graphqlx_executable": "graphqlx",
 }
-options = {"n": "10", "arch": "x86_64", "data": "1", "kind": "icount", "drop": ""}
+options = {"n": "10", "arch": "x86_64", "data": "1", "kind": "icount", "totals": "1", "drop": ""}
 scale, scale_hi, scale_dr, broken, spread, drspread, row_n = {}, {}, {}, {}, {}, {}, {}
 for setting in settings:
     key, value = setting.split("=", 1)
@@ -67,25 +68,75 @@ for setting in settings:
         drspread[key[:-9]] = float(value)
     else:
         scale[key] = float(value)
-n, data = int(options["n"]), options["data"] == "1"
+n, data, with_totals = int(options["n"]), options["data"] == "1", options["totals"] == "1"
+
+def make_totals(cost, count, pct):
+    half = count * cost
+    delta = int(round(half * (pct / 100.0)))
+    t0 = int(round(half))
+    early = int(round(half)) - delta // 2
+    late = early + delta
+    t1 = t0 + early
+    t2 = t1 + late
+    actual = abs(late - early) / ((t2 - t0) / 2.0) * 100.0
+    return [t0, t1, t2], actual
+
 workloads = {}
 for name, family in rows.items():
     if name == options["drop"]:
         continue
     k = scale.get(name, 1.0)
+    lo_ir = 100000.0 * k
+    hi_ir = 200000.0 * k * scale_hi.get(name, 1.0)
     row = {"family": family, "lo_size": 4, "hi_size": 8,
-           "lo": 100000.0 * k, "hi": 200000.0 * k * scale_hi.get(name, 1.0), "not_measured": None}
+           "lo": lo_ir, "hi": hi_ir, "not_measured": None}
     if options["kind"] == "icount":
-        row.update({"lo_spread": 0.0, "hi_spread": spread.get(name, 0.0), "n": row_n.get(name, n)})
+        rn = row_n.get(name, n)
+        hi_sp = spread.get(name, 0.0)
+        lo_t, lo_actual = make_totals(lo_ir, rn, 0.0)
+        hi_t, hi_actual = make_totals(hi_ir, rn, hi_sp)
+        row.update({
+            "lo_spread": lo_actual if with_totals else 0.0,
+            "hi_spread": hi_actual if with_totals else abs(hi_sp),
+            "n": rn,
+        })
         if name in row_n:
-            row["first"] = {"n": n, "spread": 0.4496}
-        for size, ir in (("lo", 100000.0), ("hi", 200000.0)):
-            row[f"{size}_dr"] = ir / 3 * k * scale_dr.get(name, 1.0) if data else None
-            row[f"{size}_dw"] = ir / 5 * k if data else None
-            row[f"{size}_dr_spread"] = drspread.get(name, 0.0) if size == "hi" else 0.0
+            first_sp = 0.4496 if hi_sp else 0.0
+            f_lo_t, f_lo_actual = make_totals(lo_ir, n, 0.0)
+            f_hi_t, f_hi_actual = make_totals(hi_ir, n, first_sp)
+            first = {
+                "n": n,
+                "spread": f_hi_actual if with_totals else first_sp,
+                "lo_spread": f_lo_actual if with_totals else 0.0,
+                "hi_spread": f_hi_actual if with_totals else first_sp,
+            }
+            if with_totals:
+                first["lo_totals"] = {"Ir": f_lo_t}
+                first["hi_totals"] = {"Ir": f_hi_t}
+            row["first"] = first
+        for size, ir, ir_t in (("lo", lo_ir, lo_t), ("hi", hi_ir, hi_t)):
+            dr = ir / 3 * scale_dr.get(name, 1.0) if data else None
+            dw = ir / 5 if data else None
+            dr_sp = drspread.get(name, 0.0) if size == "hi" else 0.0
+            row[f"{size}_dr"] = dr
+            row[f"{size}_dw"] = dw
             row[f"{size}_dw_spread"] = 0.0
+            if with_totals:
+                totals = {"Ir": ir_t}
+                if data:
+                    dr_t, dr_actual = make_totals(dr, rn, dr_sp)
+                    dw_t, _ = make_totals(dw, rn, 0.0)
+                    totals["Dr"] = dr_t
+                    totals["Dw"] = dw_t
+                    row[f"{size}_dr_spread"] = dr_actual
+                else:
+                    row[f"{size}_dr_spread"] = abs(dr_sp)
+                row[f"{size}_totals"] = totals
+            else:
+                row[f"{size}_dr_spread"] = abs(dr_sp)
         if name in broken:
             row.update({"lo": None, "lo_spread": None, "not_measured": broken[name]})
+            row.pop("lo_totals", None)
     workloads[name] = row
 if options["kind"] == "icount":
     document = {"instrument": "icount", "unit": "Ir/iter", "iterations": n,
@@ -194,6 +245,17 @@ reading "$tmp/spread_j1_real.json" parse_graphqlx_executable.spread=0.04974175
 reading "$tmp/spread_j1_wide.json" parse_graphqlx_executable.spread=0.2
 reading "$tmp/spread_same_wide.json" schema_real.spread=0.2
 reading "$tmp/drspread.json" parse_type_system.dr=1.05 parse_type_system.drspread=0.3
+# Paired-difference spread cases: both sides moving together past 0.25% (the x86-64 `schema_valid`
+# shape), both sides moving in opposite directions while each side stays under 0.25% (decoupled),
+# J1 coupled vs decoupled, coupled Dr spread, and readings without raw totals (per-side fallback).
+reading "$tmp/paired_base.json" schema_real.spread=0.4970 parse_graphqlx_executable.spread=0.2 \
+  parse_type_system.drspread=0.5
+reading "$tmp/paired_head.json" schema_real=1.001 schema_real.spread=0.4960 \
+  parse_graphqlx_executable.spread=0.2 parse_type_system.dr=1.05 parse_type_system.drspread=0.4762
+reading "$tmp/opposite_base.json" schema_real.spread=0.1625
+reading "$tmp/opposite_head.json" schema_real.spread=-0.1623
+reading "$tmp/nototals_base.json" totals=0
+reading "$tmp/nototals_wide.json" totals=0 schema_real.spread=0.44958345
 # A row read again at n = 40 after a first reading at 10 spread 0.450%: under its bound at 40 on
 # both sides, 0.112% being the quarter a bounded offset predicts for x86's miss; past it still; and
 # on one side only.
@@ -264,9 +326,10 @@ check "a J1 row over J1 is warned about" 0 "::warning::parse_graphqlx_executable
   $(count base j1_08)
 check "and its verdict says so" 0 "over J1 (+0.5%)" -- $(count base j1_08)
 check "and its line is read where its verdict is" 0 \
-  '| +0.800% | +0.800% | 2.000 | 2.000 | 10 | 0.000% | over J1 (+0.5%) |' -- $(count base j1_08)
-check_absent "and is not called ok" 0 '| +0.800% | +0.800% | 2.000 | 2.000 | 10 | 0.000% | ok |' -- \
+  '| +0.800% | +0.800% | 2.000 | 2.000 | 10 | 0.000% | 0.000% | over J1 (+0.5%) |' -- \
   $(count base j1_08)
+check_absent "and is not called ok" 0 \
+  '| +0.800% | +0.800% | 2.000 | 2.000 | 10 | 0.000% | 0.000% | ok |' -- $(count base j1_08)
 check "and the outcome says so" 0 "over J1's +0.5%, a warning: parse_graphqlx_executable" -- \
   $(count base j1_08)
 check_absent "a row J1 does not read gets no J1 warning" 0 "::warning::" -- $(count base up08)
@@ -278,15 +341,17 @@ check "a J1 row the readings do not hold is refused" 1 "--j1-rows names ['nope']
   --kind icount --base "$tmp/base.json" --head "$tmp/same.json" --threshold 1.0 \
   --ratio-tolerance 0.15 --j1-rows nope --j1-threshold 0.5
 
-# A reading's spread: a quarter of the finest line it is read against, on either side and size.
+# A reading's spread: a quarter of the finest line it is read against, judged on the
+# head-minus-base difference when raw totals are present (and per-side otherwise).
 check "a reading spread past a quarter of the line is NOT MEASURED" 1 \
   "::error::schema_real (icount): NOT MEASURED" -- $(count base spread_wide)
 check "and says how far, against which line" 1 \
-  "head side, hi: its halves read 0.450% apart at n=10, past the 0.25% a reading against the +1% line may spread" \
+  "hi: head-minus-base halves read 0.450% apart at n=10 (base 0.000%, head 0.450%), past the 0.25% a reading against the +1% line may spread" \
   -- $(count base spread_wide)
 check "a spread under the bound is a reading" 0 "no workload over its threshold" -- \
   $(count base spread_ok)
-check "and the table shows it" 0 '| 2.000 | 2.000 | 10 | 0.181% | ok |' -- $(count base spread_ok)
+check "and the table shows it" 0 '| 2.000 | 2.000 | 10 | 0.180% | 0.180% | ok |' -- \
+  $(count base spread_ok)
 check "the widest J1 spread read so far is a reading" 0 "no workload over its threshold" -- \
   $(count base spread_j1_real)
 check "a J1 row is held to a quarter of J1's line" 1 \
@@ -296,13 +361,41 @@ check "the same spread on a row J1 does not read is a reading" 0 "no workload ov
 check "a read or write reading spread past the bound is not shown" 0 \
   '| `parse_type_system` | +5.000% | - | +0.000% | +0.000% | +3.125% | - |' -- $(count base drspread)
 
+# Paired-difference readings: coupled sides pass even past 0.25% per side, while decoupled sides
+# (one side flat, or opposite signs each under 0.25%) are refused.
+check "coupled sides past 0.25% per side are a reading" 0 "no workload over its threshold" -- \
+  $(count paired_base paired_head)
+check "and both side spread and diff spread stay in the table" 0 \
+  '| +0.100% | +0.100% | 2.000 | 2.000 | 10 | 0.497% | 0.001% | ok |' -- \
+  $(count paired_base paired_head)
+check "coupled reads and writes past 0.25% per side are shown" 0 \
+  '| `parse_type_system` | +5.000% | +5.000% | +0.000% | +0.000% | +3.125% | +3.125% |' -- \
+  $(count paired_base paired_head)
+check "self-comparison keeps each side's spread in the table" 0 \
+  '| +0.000% | +0.000% | 2.000 | 2.000 | 10 | 0.497% | 0.000% | ok |' -- \
+  $(count paired_base paired_base)
+check "decoupled base-wide vs head-flat is NOT MEASURED" 1 \
+  "hi: head-minus-base halves read 0.497% apart at n=10 (base 0.497%, head 0.000%), past the 0.25%" \
+  -- $(count paired_base base)
+check "decoupled J1 row is NOT MEASURED past J1's bound" 1 \
+  "hi: head-minus-base halves read 0.200% apart at n=10 (base 0.200%, head 0.000%), past the 0.125%" \
+  -- $(count paired_base base)
+check "decoupled opposite-sign sides each under 0.25% are NOT MEASURED" 1 \
+  "hi: head-minus-base halves read 0.325% apart at n=10 (base 0.163%, head 0.162%), past the 0.25%" \
+  -- $(count opposite_base opposite_head)
+check "without raw totals, spread falls back to per-side refusal" 1 \
+  "head side, hi: its halves read 0.450% apart at n=10, past the 0.25% a reading against the +1% line may spread" \
+  -- $(count nototals_base nototals_wide)
+check "without raw totals, diff spread shows a dash in the table" 0 \
+  '| 2.000 | 2.000 | 10 | 0.000% | - | ok |' -- $(count nototals_base nototals_base)
+
 # A row read again at four times n: used when its spread is under the bound there, refused when not.
 check "a row read again under its bound is a reading" 0 "no workload over its threshold" -- \
   $(count again_base again_ok)
-check "and the table says it was read at n = 40" 0 '| 2.000 | 2.000 | 40 | 0.112% | ok |' -- \
-  $(count again_base again_ok)
+check "and the table says it was read at n = 40" 0 \
+  '| 2.000 | 2.000 | 40 | 0.112% | 0.112% | ok |' -- $(count again_base again_ok)
 check "a row read again and past its bound still is NOT MEASURED" 1 \
-  "head side, hi: its halves read 0.300% apart at n=40, after 0.450% at n=10, past the 0.25%" -- \
+  "hi: head-minus-base halves read 0.300% apart at n=40, after 0.450% at n=10 (base 0.000%, head 0.300%), past the 0.25%" -- \
   $(count again_base again_wide)
 check "two sides read at different n are not compared on that row" 1 \
   "the two sides read it at different n (10 and 40)" -- $(count base again_ok)
@@ -477,7 +570,8 @@ print(",".join(again) or "none")
   fi
 }
 
-# The first CI runs' spreads: x86's miss and its neighbours, and aarch64's.
+# The first CI runs' spreads without raw totals (per-side fallback): x86's miss and its neighbours,
+# and aarch64's.
 escalation_check "x86's miss is read again, and the rows under their bound are not" \
   "schema_iface_mismatch" schema_iface_mismatch:0.4496:0.1449 schema_valid:0.1805:0.0824 \
   schema_transitive:0.0054:0.2113 parse_graphqlx_type_system:0.0137:0.0497
@@ -486,6 +580,103 @@ escalation_check "aarch64's miss is read again" "schema_valid" \
 escalation_check "a J1 row is read again past J1's bound, under the threshold's" "j1_wide" \
   j1_wide:0.0:0.2 schema_real:0.0:0.2
 escalation_check "a row already NOT MEASURED is not read again" "none" refused_wide:0.9:0.9:refused
+
+# `paired_escalation_check <name> <rows read again> <row:base_lo:head_lo:base_hi:head_hi[:refused]>...`:
+# which rows `icount.py` reads again when raw totals are present (signed per-side spreads in pct).
+paired_escalation_check() {
+  local name="$1" want="$2" got
+  shift 2
+  set +e
+  got="$("$python" -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import icount
+from compare import spread_bound
+def totals(half, pct):
+    delta = half * (pct / 100.0)
+    t0 = int(round(half))
+    t1 = t0 + int(round(half - delta / 2.0))
+    t2 = t1 + int(round(half + delta / 2.0))
+    return {"Ir": [t0, t1, t2, t0]}
+head, base = {}, {}
+for spec in sys.argv[2:]:
+    name, blo, hlo, bhi, hhi, *refused = spec.split(":")
+    blo, hlo, bhi, hhi = float(blo), float(hlo), float(bhi), float(hhi)
+    base[name] = {
+        "lo_spread": abs(blo), "hi_spread": abs(bhi),
+        "lo_totals": totals(55_000_000, blo), "hi_totals": totals(110_000_000, bhi),
+        "not_measured": None,
+    }
+    head[name] = {
+        "lo_spread": abs(hlo), "hi_spread": abs(hhi),
+        "lo_totals": totals(55_000_000, hlo), "hi_totals": totals(110_000_000, hhi),
+        "not_measured": "refused" if refused else None,
+    }
+j1 = ["parse_graphqlx_type_system", "j1_wide"]
+again = icount.escalations(
+    {"head": head, "base": base}, lambda name: spread_bound(name, 1.0, j1, 0.5, 0.25)[0]
+)
+print(",".join(again) or "none")
+' "$here" "$@" 2>&1)"
+  set -e
+  if [ "$got" = "$want" ]; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name: read again $got, expected $want"
+    failures=$((failures + 1))
+  fi
+}
+
+paired_escalation_check "coupled wide rows are not read again" "none" \
+  schema_valid:0.4970:0.4960:0.1363:0.1354 parse_graphqlx_type_system:0.2000:0.1995:0.0500:0.0500
+paired_escalation_check "decoupled rows (wide-vs-flat and opposite-sign) are read again" \
+  "schema_valid,schema_real" \
+  schema_valid:0.4970:0.0:0.0:0.0 schema_real:0.1625:-0.1623:0.0:0.0
+paired_escalation_check "decoupled J1 row is read again past J1's bound" "j1_wide" \
+  j1_wide:0.2:0.0:0.0:0.0 schema_real:0.2:0.0:0.0:0.0
+paired_escalation_check "a decoupled row already NOT MEASURED is not read again" "none" \
+  schema_valid:0.5:0.0:0.0:0.0:refused
+
+# ── `icount.py`'s `--owned-ratio` report ──────────────────────────────────────────────────────
+owned_ratio_check() {
+  local name="$1" want_ok="$2" want_text="$3"
+  shift 3
+  local got
+  set +e
+  got="$("$python" -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import icount
+rows = {}
+for spec in sys.argv[2:]:
+    name, lo, hi = spec.split(":")
+    rows[name] = {"lo": float(lo), "hi": float(hi), "not_measured": None}
+lines, ok = icount.owned_ratio_lines(rows)
+print("OK" if ok else "FAIL")
+for line in lines:
+    print(line)
+' "$here" "$@" 2>&1)"
+  set -e
+  local first_line
+  first_line="$(printf '%s\n' "$got" | head -n 1)"
+  if [ "$first_line" = "$want_ok" ] && printf '%s\n' "$got" | grep -F "$want_text" > /dev/null; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name: got:"
+    printf '%s\n' "$got" | sed 's/^/    /'
+    failures=$((failures + 1))
+  fi
+}
+
+owned_ratio_check "owned twin inside 1.02 reports OK" OK \
+  "execute_leaves_str owned/borrowed = 1.0100 (bound 1.02)" \
+  execute_leaves_str:1000:2000 execute_leaves_str_owned:1010:2010
+owned_ratio_check "owned twin past 1.02 reports OVER BOUND" FAIL \
+  "execute_lends_str owned/borrowed = 1.0300 (bound 1.02) [lo=1.0100, hi=1.0300] [OVER BOUND]" \
+  execute_lends_str:1000:2000 execute_lends_str_owned:1010:2060
+owned_ratio_check "owned twin without borrowed twin fails" FAIL \
+  "execute_orphan owned/borrowed = MISSING BORROWED TWIN (bound 1.02)" \
+  execute_orphan_owned:1000:2000
 
 if [ "$failures" -ne 0 ]; then
   echo "::error::compare.py self-test: $failures case(s) failed"

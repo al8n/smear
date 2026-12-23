@@ -1608,9 +1608,12 @@ fn graphqlx_lossless_oracle() {
 /// it begins, and never past a letter a handler would bump over. A hook checks
 /// the ceiling before it charges and runs no handler when it refuses.
 ///
-/// Each lexer starts one token past its ceiling, so the first item's own hook
-/// refuses it. From a fresh lexer the hook never refuses: the lexeme that
-/// passes the ceiling is charged, and the post-scan check refuses at `0..0`.
+/// Each lexer installs a state already one token past its ceiling via
+/// `state_mut` on an unlatched lexer, so the first item's own hook refuses it
+/// (constructing directly via `with_state` from a pre-tripped state latches
+/// before scanning, and from a fresh lexer the hook never refuses: the lexeme
+/// that passes the ceiling is charged, and the post-scan check refuses at
+/// `0..0`).
 #[cfg(feature = "graphqlx")]
 #[test]
 fn gx_sign_extents() {
@@ -1624,7 +1627,8 @@ fn gx_sign_extents() {
   for &(source, end) in CASES {
     let mut limits = LosslessLimits::default().with_max_tokens(0);
     limits.increase_token();
-    let mut lexer = LosslessLexer::<&str>::with_state(source, LosslessState::new(limits));
+    let mut lexer = LosslessLexer::<&str>::new(source);
+    *lexer.state_mut() = LosslessState::new(limits);
     assert!(
       matches!(lexer.lex(), Some(Err(_))),
       "{source:?}: the first item is not refused"
