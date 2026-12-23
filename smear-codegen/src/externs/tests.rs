@@ -509,9 +509,7 @@ fn a_stated_package_is_named_and_not_written() {
     &tables,
     model,
     "name",
-    parse_quote!(
-      ::core::option::Option<super::ops::Equal<::core::option::Option<::packvec::Utf8Bytes>>>
-    ),
+    parse_quote!(::core::option::Option<super::ops::Equal<::packvec::Utf8Bytes>>),
   );
   assert!(silent(&generate(&analysis, &options)).contains("pub mod ops"));
 }
