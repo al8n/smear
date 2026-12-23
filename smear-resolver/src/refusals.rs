@@ -439,3 +439,33 @@ mod answers_by_hand {}
 /// }
 /// ```
 mod the_short_form_in_an_async_fn {}
+
+/// An argument is read into a type that says how.
+///
+/// ```compile_fail,E0277
+/// use smear_resolver::arguments;
+///
+/// struct Colour;
+/// struct Paint {
+///   colour: Colour,
+/// }
+///
+/// arguments!(Paint { colour: "colour" });
+/// ```
+///
+/// ```
+/// use smear_resolver::{arguments, enumeration};
+///
+/// enum Colour {
+///   Red,
+///   Green,
+/// }
+/// enumeration!(Colour = "Colour" { Red = "RED", Green = "GREEN" });
+///
+/// struct Paint {
+///   colour: Colour,
+/// }
+///
+/// arguments!(Paint { colour: "colour" });
+/// ```
+mod an_argument_that_nothing_reads {}

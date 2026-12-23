@@ -70,6 +70,15 @@ impl Failure {
     Self::new("internal error")
   }
 
+  /// The same, about what stands at `place` of an input: an argument, a field, or an item of a list.
+  /// A reader of a container of your own says by it which item is wrong.
+  #[must_use]
+  pub fn at(mut self, place: impl fmt::Display) -> Self {
+    let inner = Arc::make_mut(&mut self.0);
+    inner.message = std::format!("`{place}`: {}", inner.message.as_str()).into();
+    self
+  }
+
   /// The same with `code`, by which the program of a client tells it from others.
   #[must_use]
   pub fn with_code(mut self, code: impl Into<Utf8Bytes>) -> Self {

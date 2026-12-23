@@ -22,6 +22,7 @@
 mod failure;
 #[allow(unsafe_code)]
 mod held;
+mod input;
 mod kind;
 mod level;
 #[cfg(doctest)]
@@ -33,6 +34,7 @@ mod value;
 
 pub use failure::Failure;
 pub use held::{Held, Holds, Lent};
+pub use input::{Arguments, Fields, Input, Items, Member, Own, Shape, Written};
 pub use kind::{Boxed, Boxes, Kind, Local, Shared, pin};
 pub use level::{Each, Level};
 pub use packvec_0_1::Utf8Bytes;

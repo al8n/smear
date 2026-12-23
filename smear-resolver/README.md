@@ -4,8 +4,9 @@ What a resolver is given, and what it answers. No transport and no runtime is na
 resolvers of a program can serve GraphQL, or whatever else calls them. It is not published
 (`publish = false`) until the owner decides to publish it.
 
-This is the ground floor: the values, the parents of a call, its answers, its errors. The table that
-calls resolvers by type and field, the half for GraphQL and what a build writes come on top of it.
+This is the ground floor: the values, what a client wrote, the parents of a call, its answers, its
+errors. The table that calls resolvers by type and field, the half for GraphQL and what a build writes
+come on top of it.
 
 ## A resolver
 
@@ -76,7 +77,8 @@ It has one owner, and every value in it is a part of that: a price in a product 
 count and no copy, however deep. A list of a thousand products costs one allocation.
 
 - `Output` says how a Rust type is seen as a `Value`. It is there for the built-in scalars, for
-  `Option`, `Vec` and `Box`. `object!` and `union!` write it for the types of a schema.
+  `Option`, `Vec` and `Box`. `object!`, `union!` and `enumeration!` write it for the types of a
+  schema.
 - Text is best a `Utf8Bytes`, which is shared. A `String` in a row is copied each time that it is
   read.
 - `Held` is a value or a part of one, with its owner. All of the crate's `unsafe` is in its module.
