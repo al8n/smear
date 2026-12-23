@@ -137,7 +137,7 @@ impl<T: ?Sized + 'static, K: Kind> Held<T, K> {
     }
   }
 
-  /// A part that may not be there.
+  /// A part that may not be there. If it is not, this share of the whole is dropped.
   pub fn try_part<U: ?Sized + 'static>(
     self,
     of: impl for<'x> FnOnce(&'x T) -> Option<&'x U>,

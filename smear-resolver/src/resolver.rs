@@ -74,7 +74,7 @@ pub trait Resolver: 'static {
 }
 
 /// `error` and its sources, in one line. It ends after thirty-two of them, since an error may be its
-/// own source. A character that would end the line, or steer a terminal, is a space.
+/// own source. A control character, which could end the line or steer a terminal, is a space.
 fn line(field: &str, error: &(dyn Error + 'static)) -> String {
   let errors = iter::successors(Some(error), |&error| error.source()).take(32);
   let line = errors.fold(String::from(field), |mut line, error| {

@@ -236,8 +236,9 @@ pub trait Output<K: Kind = Shared>: Sized + 'static {
   /// The value of one that somebody else owns. A leaf reads it, and what is no leaf keeps a part.
   fn view(part: Lent<'_, Self, K>) -> Value<K>;
 
-  /// The value of one that a resolver made. What is no leaf gets an owner here, once:
-  /// `Self::view(Held::new(self).lend())`.
+  /// The value of one that a resolver made. What is no leaf gets an owner here, once: an object is
+  /// `Object::named(Held::new(self), name)`. For anything else
+  /// `Self::view(Held::new(self).lend())` will do, which counts once more.
   fn into_value(self) -> Value<K>;
 }
 
