@@ -182,7 +182,7 @@ pub(crate) fn check_items(cx: &mut Cx<'_>, outline: &Outline, routes: &Routes) {
       .chain(def.union_members().iter().copied());
     let defaults = def.type_params().filter_map(|param| param.default());
     let bounds = def.bounds();
-    let traits = bounds.into_iter().map(|bound| bound.interface());
+    let traits = bounds.iter().map(|bound| bound.interface());
     let traits = traits.chain(def.implements().iter().copied());
     let types = members.chain(defaults).map(|position| (position, false));
     for (position, is_trait) in types.chain(traits.map(|position| (position, true))) {
