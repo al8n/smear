@@ -48,17 +48,21 @@ pub trait WriteLeaf: Space {
 }
 
 /// Type-level bundle of an application's GraphQL value, space, principal, and peer types.
+///
+/// None of them has to be `Send`. The machine does all its work inside the calls to it, so they
+/// stay on the thread of its driver. A driver that moves a connection between threads asks for that
+/// itself: a value and a space that are `Send`, and a principal that is `Send` and `Sync`.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub trait App: 'static {
   /// The application's GraphQL value representation.
-  type Value: Clone + Send;
+  type Value: Clone;
   /// Per-operation value space returned by the handler for variable coercion, execution, and leaf
   /// serialisation.
-  type Space: Space<Value = Self::Value> + WriteLeaf + Send;
+  type Space: Space<Value = Self::Value> + WriteLeaf;
   /// The authenticated principal bound to each HTTP exchange or WebSocket connection.
-  type Principal: Principal + Clone + Send + Sync;
+  type Principal: Principal + Clone;
   /// Transport-level peer identity attached by the driver beside authentication inputs.
-  type Peer: Clone + Send;
+  type Peer: Clone;
 }
 
 /// What the application does for each operation: it says where the operation's values live, and it

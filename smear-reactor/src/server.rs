@@ -12,10 +12,10 @@ use futures_util::{
   StreamExt as _,
   future::{Either, select},
 };
-use graphql_http_proto::{App, Connection, SchemaSet};
+use graphql_http_proto::{Connection, SchemaSet};
 
 use crate::{
-  AsyncHandler, ConnectionId, Resolved, Revoker, ServerEvent, Shutdown,
+  AsyncHandler, ConnectionId, Resolved, Revoker, ServerApp, ServerEvent, Shutdown,
   adapter::{Adapter, ForFiles},
   admission::{Admission, Admitted, Permit},
   clock::Clock,
@@ -29,7 +29,7 @@ use crate::{
 const ACCEPT_WAIT: Duration = Duration::from_secs(1);
 
 /// A GraphQL server: over HTTP, as event streams and over WebSockets.
-pub struct Server<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> {
+pub struct Server<A: ServerApp, H: AsyncHandler<A>> {
   options: Resolved,
   schemas: Arc<SchemaSet>,
   handler: Arc<H>,
@@ -84,7 +84,7 @@ fn after(error: &io::Error) -> After {
   }
 }
 
-impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Server<A, H> {
+impl<A: ServerApp, H: AsyncHandler<A>> Server<A, H> {
   /// A server that serves the classes of `schemas` under `options`, and asks `handler`.
   pub fn new(options: Resolved, schemas: Arc<SchemaSet>, handler: H) -> Self {
     Self {
@@ -203,7 +203,7 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Server<A, H> {
 }
 
 /// What the accept loop goes by.
-struct Accepting<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> {
+struct Accepting<A: ServerApp, H: AsyncHandler<A>> {
   server: Server<A, H>,
   admission: Arc<Admission>,
   spool: Option<Arc<Spool>>,
@@ -213,7 +213,7 @@ struct Accepting<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> {
   shutdown: Shutdown,
 }
 
-impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Accepting<A, H> {
+impl<A: ServerApp, H: AsyncHandler<A>> Accepting<A, H> {
   fn tell(&self, event: ServerEvent<'_>) {
     tell::<A, H>(&self.server.handler, event);
   }
@@ -310,7 +310,7 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Accepting<A, H> {
 ///
 /// The fields are dropped in this order: who is told that the connection has ended finds its place
 /// free, unless it left files, and the server returns once all of them were told.
-struct Holds<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> {
+struct Holds<A: ServerApp, H: AsyncHandler<A>> {
   _row: Option<Row>,
   _permit: Arc<Permit>,
   _closed: Option<Closed<A, H>>,
@@ -318,13 +318,13 @@ struct Holds<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> {
 }
 
 /// Tells the application that a connection has ended.
-struct Closed<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> {
+struct Closed<A: ServerApp, H: AsyncHandler<A>> {
   handler: Arc<H>,
   connection: ConnectionId,
   _app: PhantomData<fn() -> A>,
 }
 
-impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Drop for Closed<A, H> {
+impl<A: ServerApp, H: AsyncHandler<A>> Drop for Closed<A, H> {
   fn drop(&mut self) {
     let connection = self.connection;
     tell::<A, H>(&self.handler, ServerEvent::Closed { connection });
@@ -335,7 +335,7 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Drop for Closed<A, H> {
 ///
 /// A client can cause most of it, so a panic of the application's may not end the server. Nor may
 /// it leave a drop, where it would end the process if the connection's task had panicked before.
-fn tell<A: App<Peer = SocketAddr>, H: AsyncHandler<A>>(handler: &H, event: ServerEvent<'_>) {
+fn tell<A: ServerApp, H: AsyncHandler<A>>(handler: &H, event: ServerEvent<'_>) {
   let _ = catch_unwind(AssertUnwindSafe(|| handler.event(event)));
 }
 

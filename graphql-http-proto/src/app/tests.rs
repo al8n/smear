@@ -1,4 +1,5 @@
-use core::fmt;
+use core::{fmt, marker::PhantomData};
+use std::rc::Rc;
 
 use graphql_proto::{
   Leaf,
@@ -73,11 +74,11 @@ pub(crate) enum MockValue {
   Null,
   Int(i32),
   Float(f64),
-  Str(String),
+  Str(Rc<str>),
   Bool(bool),
 }
 
-pub(crate) struct MockSpace;
+pub(crate) struct MockSpace(PhantomData<Rc<()>>);
 
 impl Build for MockSpace {
   type Value = MockValue;
@@ -92,13 +93,13 @@ impl Build for MockSpace {
     MockValue::Float(v)
   }
   fn string(&mut self, v: &str) -> Self::Value {
-    MockValue::Str(v.to_owned())
+    MockValue::Str(v.into())
   }
   fn boolean(&mut self, v: bool) -> Self::Value {
     MockValue::Bool(v)
   }
   fn enum_value(&mut self, name: &str) -> Self::Value {
-    MockValue::Str(name.to_owned())
+    MockValue::Str(name.into())
   }
   fn list(&mut self, _: Vec<Self::Value>) -> Self::Value {
     MockValue::Null
@@ -163,7 +164,7 @@ impl WriteLeaf for MockSpace {
 #[derive(Clone)]
 pub(crate) struct MockPrincipal {
   class: SchemaClass,
-  key: Box<[u8]>,
+  key: Rc<[u8]>,
 }
 
 impl Principal for MockPrincipal {
@@ -176,13 +177,14 @@ impl Principal for MockPrincipal {
   }
 }
 
+/// An application of one thread: none of its types can leave it.
 pub(crate) struct MockApp;
 
 impl App for MockApp {
   type Value = MockValue;
   type Space = MockSpace;
   type Principal = MockPrincipal;
-  type Peer = String;
+  type Peer = Rc<str>;
 }
 
 fn assert_app_bounds<A: App>() {}
@@ -195,11 +197,11 @@ fn app_and_write_leaf_contracts_work() {
   assert_send_sync::<InvalidChallenge>();
   assert_send_sync::<Denial>();
 
-  let space = MockSpace;
+  let space = MockSpace(PhantomData);
   let mut out = String::new();
   let mut json = Json::new(&mut out);
   space
-    .write_leaf(&MockValue::Str("hi".to_owned()), &mut json)
+    .write_leaf(&MockValue::Str("hi".into()), &mut json)
     .unwrap();
   assert_eq!(json.into_inner(), "\"hi\"");
 

@@ -21,7 +21,8 @@ use graphql_proto::{
 };
 
 use crate::{
-  Answer, AsyncHandler, AuthRequest, ConnectionId, ServerEvent, SourceAnswer, SourceStream,
+  Answer, AsyncHandler, AuthRequest, ConnectionId, ServerApp, ServerEvent, SourceAnswer,
+  SourceStream,
   admission::Permit,
   conn::host::{Done, Host, SpliceError},
   download::{DownloadRequest, Downloads, Told},
@@ -103,7 +104,7 @@ impl<R: RuntimeLite> Default for Tasks<R> {
 
 impl<A, H, R> Adapter<A, H, R>
 where
-  A: App<Peer = SocketAddr>,
+  A: ServerApp,
   H: AsyncHandler<A>,
   R: RuntimeLite,
 {
@@ -274,7 +275,7 @@ type Cx<'c, A> = FieldCx<'c, Bytes, <A as App>::Space, RequestContext<A>>;
 impl<A, H, R> Resolve<'static, Bytes, A::Space, RequestContext<A>, Owned<Bytes>>
   for Adapter<A, H, R>
 where
-  A: App<Peer = SocketAddr>,
+  A: ServerApp,
   H: AsyncHandler<A>,
   R: RuntimeLite,
 {
@@ -354,7 +355,7 @@ where
 
 impl<A, H, R> Handler<A> for Adapter<A, H, R>
 where
-  A: App<Peer = SocketAddr>,
+  A: ServerApp,
   H: AsyncHandler<A>,
   R: RuntimeLite,
 {
@@ -366,7 +367,7 @@ where
 
 impl<A, H, R> Host<A> for Adapter<A, H, R>
 where
-  A: App<Peer = SocketAddr>,
+  A: ServerApp,
   H: AsyncHandler<A>,
   R: RuntimeLite,
 {

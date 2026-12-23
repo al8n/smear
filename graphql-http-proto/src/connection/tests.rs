@@ -30,12 +30,6 @@ fn assert_cut(connection: &mut Connection<MockApp>) {
 }
 
 #[test]
-fn the_connection_is_send() {
-  fn send<T: Send>() {}
-  send::<Connection<MockApp>>();
-}
-
-#[test]
 #[cfg_attr(
   feature = "assert-contracts",
   should_panic(expected = "the driver reported what the connection never offered")

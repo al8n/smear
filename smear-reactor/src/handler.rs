@@ -38,6 +38,20 @@ impl ConnectionId {
   }
 }
 
+/// An [`App`] that a server here can run. Its peer is a [`SocketAddr`], and its own types can go
+/// where the tasks of a runtime go, from one thread to another.
+///
+/// Every such `App` is one, so there is nothing to implement.
+pub trait ServerApp:
+  App<Peer = SocketAddr, Value: Send, Space: Send, Principal: Send + Sync>
+{
+}
+
+impl<A> ServerApp for A where
+  A: App<Peer = SocketAddr, Value: Send, Space: Send, Principal: Send + Sync>
+{
+}
+
 /// Who is asking, on which connection, and what they show for it.
 ///
 /// The server alone makes one. More may come, such as what TLS knows of the client.
@@ -67,7 +81,7 @@ pub struct AuthRequest {
 /// its own work has no such answer: [`begin`](Self::begin), and the methods of the application's
 /// [`App`] types, such as its space. A panic there ends the connection, with every operation on it,
 /// and so does one in [`event`](Self::event) for a notice of a connection.
-pub trait AsyncHandler<A: App<Peer = SocketAddr>>: Send + Sync + 'static {
+pub trait AsyncHandler<A: ServerApp>: Send + Sync + 'static {
   /// An operation begins: returns the space its values live in, and the value its root fields are
   /// resolved from. See [`Handler::begin`](graphql_http_proto::Handler::begin).
   ///

@@ -55,7 +55,8 @@ pub use graphql_proto::{
   session::{FieldCx, FieldError},
 };
 pub use handler::{
-  Answer, AsyncHandler, AuthRequest, ConnectionId, ServerEvent, SourceAnswer, SourceStream,
+  Answer, AsyncHandler, AuthRequest, ConnectionId, ServerApp, ServerEvent, SourceAnswer,
+  SourceStream,
 };
 pub use options::{Options, OptionsError, Resolved};
 pub use revoke::Revoker;

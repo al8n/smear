@@ -3,7 +3,7 @@
 use core::num::NonZeroU32;
 
 use agnostic_lite::{RuntimeLite, tokio::TokioRuntime};
-use graphql_http_proto::{App, Connection, EndReason, Options};
+use graphql_http_proto::{Connection, EndReason, Options};
 use tokio::{
   io::{AsyncReadExt as _, AsyncWriteExt as _},
   net::{TcpListener, TcpStream},
@@ -19,6 +19,7 @@ use super::{
   schema::{TestApp, TestValue, schemas},
 };
 use crate::{
+  ServerApp,
   clock::Clock,
   conn::{Conn, host::Host},
   shutdown,
@@ -306,7 +307,7 @@ async fn a_mutation_is_answered_after_a_reset() {
 fn the_connection_is_send() {
   fn send<T: Send>(_: T) {}
   // For every application, and not for the one of the tests alone.
-  fn check<A: App, H: Host<A> + Send, W: Wire, R: RuntimeLite>(conn: Conn<A, H, W, R>) {
+  fn check<A: ServerApp, H: Host<A> + Send, W: Wire, R: RuntimeLite>(conn: Conn<A, H, W, R>) {
     send(conn.serve(()));
   }
   let _ = check::<TestApp, Script, super::pipe::Near<1>, TokioRuntime>;

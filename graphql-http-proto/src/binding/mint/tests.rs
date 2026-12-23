@@ -458,10 +458,11 @@ fn nothing_that_proves_can_be_made_twice() {
 }
 
 #[test]
-fn what_a_connection_holds_crosses_threads() {
+fn a_connection_crosses_threads_where_its_application_can() {
   fn send<T: Send>() {}
   fn shared<T: Send + Sync>() {}
 
+  send::<crate::Connection<TestApp>>();
   send::<Ops<TestApp>>();
   send::<Prepared<TestApp>>();
   shared::<BoundHandle<TestApp>>();
