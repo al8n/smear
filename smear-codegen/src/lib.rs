@@ -143,8 +143,24 @@
 //! })?;
 //! ```
 //!
-//! [`PerDefinition`] makes one layout owner of two, each with definitions of its own. An interface and
-//! a marker are written by each tree that needs them, and found in no other.
+//! [`PerDefinition`] makes one layout owner of two, each with definitions of its own.
+//!
+//! # Interfaces in several trees
+//!
+//! An impl of an interface's trait reads private fields, and its value enum holds every object that
+//! implements it. So an interface with fields stands in one tree with all that implements it: a run finds
+//! the whole of it in another, or writes its own. Where it does not, what cannot be written is reported.
+//! A marker reads nothing, so it and what lists it may stand apart. The docs of each method of [`Plan`]
+//! say what it means for the two. The limits:
+//!
+//! - an object found in another tree has no impl of an interface of this one, which is a warning, and the
+//!   interface has no value enum. A bound of this tree that asks for the impl is rustc's E0277;
+//! - an interface with fields that another crate holds is `smear::codegen::unsupported` where it is
+//!   named;
+//! - an interface with type parameters is found in no other tree: each that needs it writes it;
+//! - a Rust type that no run writes, a scalar's or the one a plan holds a definition as, has one impl of a
+//!   marker in a build, from the first run that needs it. [`build::write_runs`] sees to that, and a
+//!   caller who makes the runs by hand does.
 //!
 //! # Plugins
 //!

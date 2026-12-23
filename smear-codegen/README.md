@@ -70,6 +70,11 @@ then named at their path and not written.
 One build can write several trees of one schema, `build::write_runs`, and a later run finds in an
 earlier one the items that both would write alike.
 
+An interface with fields stands in one tree with every type that implements it, since its impls read
+private fields: a run finds the whole of it in another tree, or writes its own. An object that is found
+alone does not implement this tree's interface, which is a warning. An interface that another crate holds
+is not named in this release. A marker may stand apart from the types that list it.
+
 Plugins run beside the one generator that decides the layout: each reads the items the file holds,
 and adds items of its own.
 

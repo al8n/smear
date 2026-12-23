@@ -14,7 +14,7 @@ use crate::{
   test_support::{analyze_all, record_with, stating},
 };
 
-/// The schema that the two trees of the fixture are made of.
+/// A schema of which two trees hold some things alike.
 const SCHEMA: &str = "enum Color { RED GREEN }\n\
   type Range { min: Int!  max: Int! }\n\
   type Author { id: ID!  posts: [Post!]! }\n\
@@ -188,7 +188,7 @@ fn path(record: &Written<'_>, model: &Model, name: &str) -> String {
   printed(&item.path(), "a path").replace(' ', "")
 }
 
-/// The plan of the first run: what the tree `rows` of the fixture holds.
+/// The plan of the first run, as the tree `rows` of the fixture has one.
 fn rows(plan: &mut Plan<'_>, model: &Model) {
   plan
     .skip(def(model, "Paint"))
