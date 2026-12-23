@@ -660,8 +660,11 @@ fn name_constants(
     let item = Some(item).filter(|item| item.ident().unraw() != function.ident().unraw());
     let scope = scopes.entry(def.module()).or_default();
     let what = || format!("the constant `{}`", def.name());
-    let mut names = item.iter().chain([&function]);
-    if names.all(|name| scope.claim(cx, name, what(), at, HELP_CONSTANT)) {
+    let claimed = item
+      .iter()
+      .chain([&function])
+      .all(|name| scope.claim(cx, name, what(), at, HELP_CONSTANT));
+    if claimed {
       if let Some(item) = &item {
         items.insert((def.module(), item.ident().unraw().to_string()), id);
       }
