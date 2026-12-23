@@ -4,7 +4,7 @@ use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
 
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
-  Def, DefId, Diagnostic, Member, MemberId, Model, ModuleId, SourceMap,
+  Def, DefId, DefKind, Diagnostic, Member, MemberId, Model, ModuleId, SourceMap, TypeExprId,
 };
 use syn::{Ident, Path, Type, ext::IdentExt};
 use tokora::diagnostic::Location;
@@ -12,7 +12,11 @@ use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, VariantModel};
 
 use crate::{
   CodegenOptions, DiagnosticKind, ExternPackage, GenCx, Item, ItemBody, Items, Layer, Place,
-  RustType, TypeInfo, driver::Tables, outline::package_of, spans::SpanKind, types::compact,
+  RustType, TypeInfo,
+  driver::Tables,
+  outline::package_of,
+  spans::SpanKind,
+  types::{self, compact},
 };
 
 /// A generator of items beside the layout owner's: it adds items, and changes none.
@@ -213,15 +217,33 @@ impl<'w, 'a> PluginCx<'w, 'a> {
 
   /// The struct or the enum that the file holds for `def`: the first that the layout owner's hooks
   /// returned for it, as a model, under the name recorded for it. `None` when there is none, as for
-  /// an item elsewhere.
+  /// an item elsewhere, and for an interface: the item of its name is a trait, which has no field and
+  /// no variant. [`value_enum`](Self::value_enum) answers the enum beside it.
   pub fn item(&self, def: DefId) -> Option<DefItem<'w, 'a>> {
     let layouts = self.layouts;
-    Some(DefItem {
+    Some(self.laid_out(def, layouts.by_def.get(&def)?))
+  }
+
+  /// The value enum of `interface`, as the file holds it; `None` when this run writes none.
+  pub fn value_enum(&self, interface: DefId) -> Option<DefItem<'w, 'a>> {
+    let layouts = self.layouts;
+    Some(self.laid_out(interface, layouts.values.get(&interface)?))
+  }
+
+  /// The path from [`module`](Self::module) to the value enum of `interface`, wherever it is; `None`
+  /// when it has none. [`path_to`](Self::path_to) answers the trait's.
+  pub fn value_path(&self, interface: DefId) -> Option<Path> {
+    self.cx.value_path(interface)
+  }
+
+  /// The item `layout`, of `def`.
+  fn laid_out(&self, def: DefId, layout: &'w Layout<'w>) -> DefItem<'w, 'a> {
+    DefItem {
       schema: self.model(),
       tables: self.tables,
       def,
-      layout: layouts.by_def.get(&def)?,
-    })
+      layout,
+    }
   }
 
   /// Whether what this plugin adds to an item stands on `def`'s: this run writes the item, or its
@@ -351,10 +373,12 @@ impl<'w, 'a> DefItem<'w, 'a> {
     variants
       .iter()
       .zip(&layout.members)
-      .map(move |(model, &member)| DefVariant {
+      .enumerate()
+      .map(move |(index, (model, &member))| DefVariant {
         schema,
         tables,
         member,
+        held: layout.held.get(index).and_then(Option::as_ref),
         model,
       })
   }
@@ -388,20 +412,37 @@ impl<'w, 'a> DefField<'w, 'a> {
   }
 }
 
+/// What a variant of a union's enum, or of an interface's value enum, holds a value of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VariantOf {
+  /// A member of the union, as it is written.
+  Member(TypeExprId),
+  /// An object type that implements the interface.
+  Implementor(DefId),
+}
+
 /// A variant of the enum that the file holds for a definition.
 #[derive(Clone, Copy)]
 pub struct DefVariant<'w, 'a> {
   schema: &'a Model,
   tables: &'w Tables,
   member: Option<MemberId>,
+  held: Option<&'w Held>,
   model: &'w VariantModel,
 }
 
 impl<'w, 'a> DefVariant<'w, 'a> {
-  /// The schema's enum value or `@oneOf` field; `None` for a union's variant, whose member is a type,
-  /// and for one the owner added or renamed.
+  /// The schema's enum value or `@oneOf` field; `None` for a variant of a union or of a value enum,
+  /// for which [`of`](Self::of) answers, and for one the owner added or renamed.
   pub fn member(&self) -> Option<Member<'a>> {
     self.member.map(|member| self.schema.member(member))
+  }
+
+  /// What it holds a value of; `None` for an enum's value and a `@oneOf`'s field, for which
+  /// [`member`](Self::member) answers, and for a variant that a hook added or renamed.
+  pub fn of(&self) -> Option<VariantOf> {
+    self.held.map(|held| held.of)
   }
 
   /// The variant as the file holds it.
@@ -412,7 +453,14 @@ impl<'w, 'a> DefVariant<'w, 'a> {
   /// What the base knows of the type the variant holds; `None` for a unit variant, and when the
   /// owner changed the type after [`Generator::rust_type`](crate::Generator::rust_type) answered it.
   pub fn rust_type(&self) -> Option<&'w RustType> {
-    rust_type(self.tables, self.member, self.model.payload())
+    let Some(held) = self.held else {
+      return rust_type(self.tables, self.member, self.model.payload());
+    };
+    let recorded = match held.of {
+      VariantOf::Member(member) => self.tables.union_type(member),
+      VariantOf::Implementor(_) => held.object.as_ref(),
+    };
+    recorded.filter(|recorded| Some(recorded.ty()) == self.model.payload())
   }
 }
 
@@ -437,21 +485,40 @@ fn ident(item: &ItemModel) -> &Ident {
 /// The item the file holds for each definition that has one, read once off the layout owner's items.
 pub(crate) struct Layouts<'w> {
   by_def: BTreeMap<DefId, Layout<'w>>,
+  /// The value enum of each interface that has one here.
+  values: BTreeMap<DefId, Layout<'w>>,
 }
 
 /// One definition's item, and the member each of its fields or variants came from, in order.
 struct Layout<'w> {
   item: &'w ItemModel,
   members: Vec<Option<MemberId>>,
+  /// The same for the variants of a union's enum and of a value enum, whose members are no schema's
+  /// member.
+  held: Vec<Option<Held>>,
+}
+
+/// What a variant holds.
+struct Held {
+  of: VariantOf,
+  /// The type of an object's item, as the interface's module spells it.
+  object: Option<RustType>,
 }
 
 impl<'w> Layouts<'w> {
   /// Reads `filed`, the items of the layout owner's hooks for each definition, by its id.
-  pub(crate) fn build(tables: &Tables, filed: &'w [Vec<Item>]) -> Self {
-    let mut by_def = BTreeMap::new();
+  pub(crate) fn build(cx: &GenCx<'_, '_>, filed: &'w [Vec<Item>]) -> Self {
+    let (model, tables) = (cx.model(), cx.tables());
+    let (mut by_def, mut values) = (BTreeMap::new(), BTreeMap::new());
     for (index, items) in filed.iter().enumerate() {
       let def = DefId::new(index as u32);
-      let Some(name) = tables.rust_name(def) else {
+      let interface = model.def(def).kind() == DefKind::Interface;
+      let name = if interface {
+        tables.names().value(def)
+      } else {
+        tables.rust_name(def)
+      };
+      let Some(name) = name else {
         continue;
       };
       let Some(item) = items.iter().find_map(|item| match item.body() {
@@ -460,6 +527,15 @@ impl<'w> Layouts<'w> {
       }) else {
         continue;
       };
+      if interface {
+        let layout = Layout {
+          item,
+          members: vec![None; variants(item).len()],
+          held: value_variants(cx, def, item),
+        };
+        values.insert(def, layout);
+        continue;
+      }
       let member = |kind: SpanKind, name: &Ident| {
         #[cfg(test)]
         crate::steps::tick();
@@ -480,9 +556,26 @@ impl<'w> Layouts<'w> {
           .map(|variant| member(SpanKind::Variant, variant.ident()))
           .collect(),
       };
-      by_def.insert(def, Layout { item, members });
+      let held = variants(item)
+        .iter()
+        .map(|variant| {
+          let member = tables.union_member_named(def, &variant.ident().unraw().to_string())?;
+          Some(Held {
+            of: VariantOf::Member(member),
+            object: None,
+          })
+        })
+        .collect();
+      by_def.insert(
+        def,
+        Layout {
+          item,
+          members,
+          held,
+        },
+      );
     }
-    Self { by_def }
+    Self { by_def, values }
   }
 
   /// The struct or the enum that the file holds for `def`.
@@ -515,6 +608,36 @@ impl<'w> Layouts<'w> {
       .filter_map(|(&member, name)| Some((member?, name?)))
       .collect()
   }
+}
+
+/// The variants of `item`, none for a struct.
+fn variants(item: &ItemModel) -> &[VariantModel] {
+  match item {
+    ItemModel::Struct(_) => &[],
+    ItemModel::Enum(item) => item.variants(),
+  }
+}
+
+/// What each variant of `item`, the value enum of `interface`, holds.
+fn value_variants(cx: &GenCx<'_, '_>, interface: DefId, item: &ItemModel) -> Vec<Option<Held>> {
+  let tables = cx.tables();
+  let names = tables.names().value_variants(interface).iter();
+  let objects = tables.interfaces().implementors(interface).iter();
+  let by_name: BTreeMap<String, DefId> = names
+    .zip(objects)
+    .filter_map(|(name, &(object, _))| Some((name.as_ref()?.unraw().to_string(), object)))
+    .collect();
+  let from = cx.model().def(interface).module();
+  let held = |variant: &VariantModel| {
+    #[cfg(test)]
+    crate::steps::tick();
+    let &object = by_name.get(&variant.ident().unraw().to_string())?;
+    Some(Held {
+      of: VariantOf::Implementor(object),
+      object: types::item_type(cx, object, from),
+    })
+  };
+  variants(item).iter().map(held).collect()
 }
 
 /// Which generator gave an item.

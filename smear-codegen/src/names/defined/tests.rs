@@ -467,6 +467,25 @@ fn two_generators_give_one_associated_name() {
     0,
   );
 
+  let on_value = Adds::new("columns", |def| {
+    when(
+      def,
+      "Priced",
+      parse_quote!(
+        impl super::app::PricedValue {
+          pub const Money: u8 = 0;
+        }
+      ),
+    )
+  });
+  let text = "interface Priced { cents: Int! }\ntype Money implements Priced { cents: Int! }\n";
+  one_report(
+    &run(text, &[&on_value]).1,
+    COLLISION,
+    &["adds `Money` to `PricedValue`"],
+    0,
+  );
+
   // One plugin knows what it wrote for two arguments; two do not know of each other.
   let first: Hook = |def| {
     when(

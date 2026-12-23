@@ -510,6 +510,11 @@ impl Names {
     self.values.get(&def)
   }
 
+  /// Each value enum's name, with its interface.
+  pub(crate) fn values(&self) -> impl Iterator<Item = (DefId, &Ident)> {
+    self.values.iter().map(|(&def, name)| (def, name))
+  }
+
   /// The variants of the interface `def`'s value enum, in the implementors' order, each `None` after
   /// a report.
   pub(crate) fn value_variants(&self, def: DefId) -> &[Option<Ident>] {

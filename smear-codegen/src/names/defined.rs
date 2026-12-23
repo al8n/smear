@@ -175,7 +175,7 @@ pub(crate) fn check(
   let model = cx.model();
   let mut claims = Claims {
     tables,
-    index: tables.tree().index(model),
+    index: tables.tree().index(model, tables.names()),
     names: BTreeMap::new(),
     associated: BTreeMap::new(),
   };
@@ -258,7 +258,8 @@ impl<'e> Claims<'e, '_> {
       Item::Enum(item) if emitted.by == By::Owner => {
         // `Grade::A` is the variant, whatever else has the name.
         if let Some(def) = emitted.def
-          && self.tables.rust_name(def) == Some(&item.ident)
+          && [self.tables.rust_name(def), self.tables.names().value(def)]
+            .contains(&Some(&item.ident))
         {
           for variant in &item.variants {
             let key = (def, unraw(&variant.ident));
@@ -317,10 +318,12 @@ impl<'e> Claims<'e, '_> {
       return;
     }
     let (other, at) = other.described(model);
+    // A trait has no inherent `impl`, so an interface stands for its value enum here.
+    let item = self.tables.names().value(def).map(unraw);
     let message = format!(
       "the plugin `{plugin}` adds `{name}` to `{}`, which has a function, a constant or a variant \
        of that name already, from {other}",
-      model.def(def).name()
+      item.unwrap_or_else(|| String::from(model.def(def).name()))
     );
     report_collision(cx, emitted.at, message, &other, at);
   }

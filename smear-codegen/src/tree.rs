@@ -184,8 +184,8 @@ impl Tree {
     Some(path(segments))
   }
 
-  /// The tree's modules and items by name.
-  pub(crate) fn index(&self, model: &Model) -> Index {
+  /// The tree's modules and items by name, the value enums that `names` hold among them.
+  pub(crate) fn index(&self, model: &Model, names: &Names) -> Index {
     let modules = model.modules().into_iter().filter_map(|module| {
       let name = self.module_name(module)?.unraw().to_string();
       let parent = model.module(module).parent();
@@ -195,8 +195,12 @@ impl Tree {
       let module = Some(model.def(def).module());
       ((module, name.unraw().to_string()), Named::Item(def))
     });
+    let values = names.values().map(|(def, name)| {
+      let module = Some(model.def(def).module());
+      ((module, name.unraw().to_string()), Named::Item(def))
+    });
     Index {
-      entries: modules.chain(items).collect(),
+      entries: modules.chain(values).chain(items).collect(),
     }
   }
 
@@ -345,7 +349,7 @@ enum Named {
 impl Index {
   /// The definition whose item `path` names from the module `from`, `None` for the root: the inverse
   /// of [`Tree::path_to`] for this tree's items, for any path that climbs with `self` and `super` or
-  /// starts at a name. The last segment's arguments are not read. `None` for a path that starts with
+  /// starts at a name. A value enum's is its interface's. The last segment's arguments are not read. `None` for a path that starts with
   /// `crate` or `::`, that climbs past the root, or that names no definition's item.
   pub(crate) fn def_at(&self, model: &Model, from: Option<ModuleId>, path: &Path) -> Option<DefId> {
     if path.leading_colon.is_some() {

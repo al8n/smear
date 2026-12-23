@@ -4,8 +4,8 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
-  ApplicationId, Cx, Def, DefId, DefKind, Diagnostic, Member, Model, NamedTy, Namespace, Origin,
-  Primitive, Resolution, TyId, TyKind, TypeExprId, TypeExprKind, ValueKind,
+  ApplicationId, Cx, Def, DefId, DefKind, Diagnostic, Member, Model, ModuleId, NamedTy, Namespace,
+  Origin, Primitive, Resolution, TyId, TyKind, TypeExprId, TypeExprKind, ValueKind,
 };
 use syn::{Type, ext::IdentExt, parse_quote};
 use tokora::diagnostic::Location;
@@ -1148,12 +1148,28 @@ fn map_builtin_set(
 /// Builds a complete `RustType` with its type as the module being emitted spells it, its shape, four
 /// views, `Copy`/`Default` flags, recursion edges and recipe.
 fn complete_rust_type(cx: &GenCx<'_, '_>, lower: Lower) -> Option<RustType> {
+  complete_in(cx, &cx.render(), lower)
+}
+
+/// The type of the item of `def`, which has no type parameter, as the module `from` spells it.
+pub(crate) fn item_type(cx: &GenCx<'_, '_>, def: DefId, from: ModuleId) -> Option<RustType> {
+  let render = Render {
+    from: Some(from),
+    ..cx.render()
+  };
+  let args = Vec::new();
+  let mut ty = complete_in(cx, &render, Lower::Leaf(Leaf::Generated { def, args }))?;
+  ty.set_default(cx.tables().defaultable().has(def));
+  Some(ty)
+}
+
+/// [`complete_rust_type`], as the module `render` writes for spells it.
+fn complete_in(cx: &GenCx<'_, '_>, render: &Render<'_>, lower: Lower) -> Option<RustType> {
   let model = cx.model();
   let tables = cx.tables();
-  let render = cx.render();
   let ty = render.ty(&lower)?;
   let (shape, role_views, copy, default) =
-    views::classify(&render, tables.facts(), cx.options(), &ty, &lower)?;
+    views::classify(render, tables.facts(), cx.options(), &ty, &lower)?;
   let holds = wrap::holds_of(model, tables.generics(), tables.facts(), &lower);
   Some(RustType::from_base(
     ty, shape, role_views, copy, default, holds, lower,

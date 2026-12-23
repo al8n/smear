@@ -512,7 +512,7 @@ impl Tables {
       return self.claims.method_at(def, name);
     }
     if kind == SpanKind::Variant
-      && let Some(&member) = self.by_name.get(&def).and_then(|by| by.union.get(name))
+      && let Some(member) = self.union_member_named(def, name)
     {
       return Some(model.type_expr(member).location());
     }
@@ -527,6 +527,13 @@ impl Tables {
       SpanKind::Field => self.by_name.get(&def)?.fields.get(name).copied(),
       SpanKind::Variant => self.by_name.get(&def)?.variants.get(name).copied(),
     }
+  }
+
+  /// The member of the union `def` whose variant has the name `name`.
+  pub(crate) fn union_member_named(&self, def: DefId, name: &str) -> Option<TypeExprId> {
+    #[cfg(test)]
+    crate::steps::tick();
+    self.by_name.get(&def)?.union.get(name).copied()
   }
 
   /// Whether parameter `index` of the generic value enum `def` has a well-founded non-recursive use.
@@ -1353,7 +1360,10 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let sound = self.reports.sound();
     // Every plugin runs before an item is emitted, which takes it: they read the owner's models.
     let plugged = !self.plugins.is_empty();
-    let layouts = (sound && (plugged || self.recorded)).then(|| Layouts::build(tables, &filed));
+    let layouts = (sound && (plugged || self.recorded)).then(|| {
+      let cx = GenCx::new(cx, tables, options, None, &self.reports);
+      Layouts::build(&cx, &filed)
+    });
     let added = layouts
       .as_ref()
       .filter(|_| plugged)

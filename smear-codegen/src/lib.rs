@@ -296,7 +296,7 @@ pub use options::{
 pub use outline::Place;
 pub use owners::PerDefinition;
 pub use plan::Plan;
-pub use plugin::{DefField, DefItem, DefVariant, Plugin, PluginCx};
+pub use plugin::{DefField, DefItem, DefVariant, Plugin, PluginCx, VariantOf};
 pub use proc_macro2;
 pub use quote;
 pub use run::{Generated, Run, generate_run};

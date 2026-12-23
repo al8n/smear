@@ -1562,6 +1562,48 @@ fn several_trees_from_one_analysis() {
 }
 
 #[test]
+fn each_tree_has_its_table() {
+  let scratch = Scratch::new("tables");
+  let base = Base::new(CodegenOptions::new());
+  let paths = two(&scratch, TWO, |runs| {
+    let drops = Drops(CodegenOptions::new(), "note");
+    assert!(runs.run("rows.rs", Run::new(&drops)).is_some());
+    assert!(runs.run("api.rs", Run::new(&base)).is_some());
+  })
+  .unwrap();
+  let sizes: Vec<usize> = paths
+    .iter()
+    .map(|path| {
+      let bytes = fs::read(path).unwrap().len();
+      let table = fs::read_to_string(table_beside(path)).unwrap();
+      assert!(
+        table.contains(&format!("\"bytes\":{bytes},")),
+        "{path:?}: {bytes}"
+      );
+      bytes
+    })
+    .collect();
+  assert_ne!(sizes[0], sizes[1]);
+  assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 4);
+
+  let scratch = Scratch::new("no-tables");
+  let refused = two(&scratch, TWO, |runs| {
+    assert!(runs.run("rows.rs", Run::new(&base)).is_some());
+    let model = runs.analysis().model();
+    let row = model.lookup(Namespace::Type, "^::app::Row").expect("`Row`");
+    let mut plan = crate::Plan::new(runs.analysis());
+    plan.skip(row);
+    assert!(
+      runs
+        .run("api.rs", Run::new(&base).with_plan(plan))
+        .is_none()
+    );
+  });
+  assert!(refused.is_err());
+  assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+}
+
+#[test]
 fn a_run_that_names_the_base_otherwise_is_refused() {
   let scratch = Scratch::new("otherwise");
   let failed = two(&scratch, TWO, |runs| {

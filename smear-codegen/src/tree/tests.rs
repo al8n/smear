@@ -552,7 +552,7 @@ fn def_at_reads_back_each_path() {
   let model = analysis.model();
   let (tables, _) = begin(&analysis, &waive_query_root());
   let tree = tables.tree();
-  let index = tree.index(model);
+  let index = tree.index(model, tables.names());
 
   let modules: Vec<_> = model
     .modules()

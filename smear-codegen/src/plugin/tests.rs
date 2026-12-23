@@ -8,10 +8,10 @@ use syn::parse_quote;
 use tokora::diagnostic::{Code, Diagnose, Severity};
 use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, StructModel, StructShape};
 
-use super::{Plugin, PluginCx};
+use super::{Plugin, PluginCx, VariantOf};
 use crate::{
-  CodegenOptions, DiagnosticKind, ExternPackage, GenCx, Generator, Item, Items, Output, Plan,
-  Position, RustType, Shape,
+  CodegenOptions, DefItem, DiagnosticKind, ExternPackage, GenCx, Generator, InterfaceOptions, Item,
+  Items, Output, Plan, Position, RustType, Shape,
   test_support::{analyze_all, run_with, stating},
 };
 
@@ -402,6 +402,72 @@ fn a_variant_has_its_member_and_its_type() {
       "B b ::core::primitive::bool"
     ]
   );
+}
+
+#[test]
+fn a_variant_says_what_it_is_of() {
+  /// Each variant of `item`: its name, what it is of, and the type it holds.
+  fn listed(cx: &PluginCx<'_, '_>, item: DefItem<'_, '_>) -> Vec<String> {
+    let variants = item.variants().map(|variant| {
+      let of = match variant.of() {
+        Some(VariantOf::Member(member)) => match cx.model().type_expr(member).path() {
+          Some(_) => "member",
+          None => "list",
+        },
+        Some(VariantOf::Implementor(object)) => cx.model().def(object).name(),
+        None => "-",
+      };
+      let ty = variant.rust_type().map_or(String::from("-"), |ty| {
+        ty.ty().to_token_stream().to_string().replace(' ', "")
+      });
+      format!("{} {} {of} {ty}", item.ident(), variant.model().ident())
+    });
+    variants.collect()
+  }
+
+  let plugin = || Reader {
+    read: |cx, def| {
+      let id = def.id();
+      if def.kind() == DefKind::Interface {
+        assert!(cx.item(id).is_none());
+        let item = cx.value_enum(id);
+        assert_eq!(cx.value_path(id).is_some(), item.is_some());
+        return item.map_or_else(|| vec![String::from("none")], |item| listed(cx, item));
+      }
+      assert!(cx.value_enum(id).is_none());
+      cx.item(id).map_or(Vec::new(), |item| listed(cx, item))
+    },
+    ..Reader::new("columns")
+  };
+  let analysis = one(
+    "interface Priced { cents: Int! }\n\
+                      type Money implements Priced { cents: Int! }\n\
+                      type Fee implements Priced { cents: Int! }\n\
+                      union Charge = Money | Fee\nenum E { A }\n",
+  );
+  let reader = plugin();
+  let output = run(&Owner::new(), &[&reader], &analysis);
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+  assert_eq!(
+    reader.seen(),
+    [
+      "PricedValue Money Money super::app::Money",
+      "PricedValue Fee Fee super::app::Fee",
+      "Charge Money member super::app::Money",
+      "Charge Fee member super::app::Fee",
+      "E A - -",
+    ]
+  );
+
+  let off = InterfaceOptions::new().with_value_enum(false);
+  let owner = Owner {
+    options: stating(&[]).with_interfaces(off),
+    ..Owner::new()
+  };
+  let reader = plugin();
+  let output = run(&owner, &[&reader], &analysis);
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+  assert!(reader.seen().contains(&String::from("none")));
 }
 
 #[test]
