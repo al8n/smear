@@ -519,12 +519,27 @@ mod juniper_ast {
 
   use super::{Counts, black_box};
 
-  type Root = RootNode<EmptyMutation<()>, EmptyMutation<()>, EmptySubscription<()>>;
+  /// The parser types a literal by a scalar of the schema, so the schema has to hold them: an
+  /// integer or a float is refused where `Int` or `Float` is not registered.
+  struct Query;
+
+  #[juniper::graphql_object]
+  impl Query {
+    fn int() -> i32 {
+      0
+    }
+
+    fn float() -> f64 {
+      0.0
+    }
+  }
+
+  type Root = RootNode<Query, EmptyMutation<()>, EmptySubscription<()>>;
 
   thread_local! {
-    /// The empty schema the parser types literals against, with its document limits raised.
+    /// The schema the parser types literals against, with its document limits raised.
     static ROOT: Root = Root::new(
-      EmptyMutation::new(),
+      Query,
       EmptyMutation::new(),
       EmptySubscription::new(),
     )
