@@ -533,6 +533,7 @@ fn most_of_the_corpus_reaches_a_comparison() {
     corpus::Provenance::SpecFixture,
     corpus::Provenance::SpecExample,
     corpus::Provenance::WhitelistProbe,
+    corpus::Provenance::GapProbe,
     corpus::Provenance::Realistic,
   ] {
     let Some((cases, compared)) = report.by_provenance.get(&provenance).copied() else {

@@ -10,11 +10,11 @@
 //!
 //! # What makes a gap admissible
 //!
-//! Exactly one thing: the rule is **openly not implemented yet**, its absence is scoped to a named
-//! draft section, and the divergence is attributable to that section *by apollo's own typed error
-//! classification* rather than by a substring of rendered text. A gap is not a tolerance. It is a
-//! statement that this build of smear does not claim the rule, and it is only usable while that
-//! statement is true.
+//! Exactly one thing: the rule is **openly not implemented**, its absence is scoped to a named
+//! draft section or to a named proposal the draft has not taken, and the divergence is
+//! attributable to it *by apollo's own typed error classification* rather than by a substring of
+//! rendered text. A gap is not a tolerance. It is a statement that this build of smear does not
+//! claim the rule, and it is only usable while that statement is true.
 //!
 //! # How a gap closes itself
 //!
@@ -32,16 +32,11 @@
 //! Between them, phase 3 landing draft 5.3.2 needs one deletion from [`GAPS`] and no other change
 //! anywhere in the harness.
 //!
-//! # [`GAPS`] is currently empty, and that is the mechanism working
+//! # What [`GAPS`] holds
 //!
-//! Both declarations this module shipped with have since been deleted by the rules they described
-//! landing: draft 5.3.2 by liveness (a [`Rule`] now carries the section) and `3.13-usages` by
-//! exercise (`Schema::build` refuses all six probes, so nothing reached the gap any more). Neither
-//! deletion was noticed by a reviewer — the gate demanded each of them by name.
-//!
-//! An empty list is not an invitation to leave the machinery unread. The admission rules above are
-//! what the *next* declaration has to satisfy, and the two closure mechanisms are what will delete
-//! it again.
+//! The `@defer` rules of the Defer & Stream proposal (graphql-spec#1110), which is not in the
+//! edition that smear implements. `apollo-compiler` reports each of their names only from its
+//! `@defer` checks, so a gap here can excuse nothing in a document that does not use `@defer`.
 
 use smear::validator::Rule;
 
@@ -57,9 +52,10 @@ pub enum Stage {
 /// A check `apollo-compiler` performs and this build of smear does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gap {
-  /// The draft section, used as the gap's identity in reports and in [`Gap::is_live`].
+  /// The draft section, or a short name for a rule the draft has no section for. It is the gap's
+  /// identity in reports and in [`Gap::is_live`].
   pub section: &'static str,
-  /// The specification's title for the rule.
+  /// A title for the rule.
   pub title: &'static str,
   /// Where the divergence surfaces.
   pub stage: Stage,
@@ -84,7 +80,8 @@ impl Gap {
   ///
   /// An executable-stage gap closes the moment a [`Rule`] claims its section, which is what makes
   /// the declaration self-limiting. A schema-stage gap has no `Rule` to watch, so it is always
-  /// nominally live and relies on the exercise requirement instead.
+  /// nominally live and relies on the exercise requirement instead, as does a gap whose name is
+  /// no draft section.
   pub fn is_live(&self) -> bool {
     match self.stage {
       Stage::Executable => !Rule::ALL.iter().any(|rule| rule.section() == self.section),
@@ -105,17 +102,44 @@ impl Gap {
   }
 }
 
-/// Every rule apollo checks that this build of smear does not. **Currently none.**
+/// Every rule apollo checks that this build of smear does not.
 ///
-/// Kept short on purpose. An oracle whose exceptions outnumber its checks is worse than no oracle,
-/// and the arithmetic that keeps that honest is in the report: two whitelist classes and no gaps
-/// at all against thirty-one rules and several hundred compared cases.
+/// Kept short on purpose. An oracle whose exceptions outnumber its checks is worse than no oracle.
 ///
-/// The two entries this list shipped with were both deleted by the gate, not by review — see the
-/// module header. Deleting the second one is also what makes the schema comparison unconditional:
-/// with no schema-stage gap declared, [`attribute`] can no longer return `Some` for an SDL, so an
-/// SDL only apollo refuses is a `SchemaOutcome::ApolloRejected` failure with no door at all.
-pub const GAPS: &[Gap] = &[];
+/// One entry per error name, so that each has to be exercised on its own: an entry that no
+/// document needs fails the gate by itself. With no schema-stage gap declared, [`attribute`]
+/// cannot return `Some` for an SDL, so an SDL only apollo refuses is a
+/// `SchemaOutcome::ApolloRejected` failure with no door at all.
+pub const GAPS: &[Gap] = &[
+  Gap {
+    section: "defer-label-unique",
+    title: "`@defer` labels are unique",
+    stage: Stage::Executable,
+    apollo_error_names: &["DuplicateDeferLabel"],
+    tracking: "graphql-spec#1110",
+  },
+  Gap {
+    section: "defer-label-static",
+    title: "a `@defer` label is not a variable",
+    stage: Stage::Executable,
+    apollo_error_names: &["DeferLabelMustNotBeVariable"],
+    tracking: "graphql-spec#1110",
+  },
+  Gap {
+    section: "defer-root",
+    title: "no `@defer` on a mutation or subscription root",
+    stage: Stage::Executable,
+    apollo_error_names: &["DeferOnRootMutationOrSubscriptionField"],
+    tracking: "graphql-spec#1110",
+  },
+  Gap {
+    section: "defer-subscription",
+    title: "a `@defer` in a subscription is conditional",
+    stage: Stage::Executable,
+    apollo_error_names: &["DeferInSubscriptionMustBeConditional"],
+    tracking: "graphql-spec#1110",
+  },
+];
 
 /// The gap that explains a set of apollo error names at a given stage, if one does.
 ///
