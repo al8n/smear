@@ -1,0 +1,172 @@
+# Long quoted strings and block strings, written for this comparison. No single text in the
+# specification or in a public project is mostly string content, so this one is synthetic.
+mutation PublishArticles($footer: String = "The quick brown fox jumps over the lazy dog and then keeps running until the evening. A string value may hold any source character except a line terminator or an unescaped quote. Pack my box with five dozen liquor jugs, then label every one of them by hand. Sphinx of black quartz, judge my vow before the committee meets again on Thursday. The quick brown fox jumps over the lazy dog and then keeps running until the evening. A string value may hold any source character except a line terminator or an unescaped quote. ") {
+  article0: publishArticle(
+    title: "The quick brown fox jumps over the lazy dog and then keeps running until the evening. A string value may hold any source character except a line terminator or an unescaped quote. Pack my box with five dozen liquor jugs, then label every one of them by hand. "
+    summary: "She said \"The quick brown fox jumps over the lazy dog and then keeps running until the evening.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"The quick brown fox jumps over the lazy dog and then keeps running until the evening.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"The quick brown fox jumps over the lazy dog and then keeps running until the evening.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"The quick brown fox jumps over the lazy dog and then keeps running until the evening.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r "
+    body: """
+      The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+        A string value may hold any source character except a line terminator or an unescaped quote.
+      Pack my box with five dozen liquor jugs, then label every one of them by hand.
+      quoting a block: \""" and a lone " mark
+        The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+
+      Pack my box with five dozen liquor jugs, then label every one of them by hand.
+        Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+      The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+      A string value may hold any source character except a line terminator or an unescaped quote.
+        Pack my box with five dozen liquor jugs, then label every one of them by hand.
+      Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+
+        A string value may hold any source character except a line terminator or an unescaped quote.
+      quoting a block: \""" and a lone " mark
+      Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+        The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+      A string value may hold any source character except a line terminator or an unescaped quote.
+    """
+    footer: $footer
+  ) {
+    id
+    slug
+  }
+  article1: publishArticle(
+    title: "A string value may hold any source character except a line terminator or an unescaped quote. Pack my box with five dozen liquor jugs, then label every one of them by hand. Sphinx of black quartz, judge my vow before the committee meets again on Thursday. "
+    summary: "She said \"A string value may hold any source character except a line terminator or an unescaped quote.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"A string value may hold any source character except a line terminator or an unescaped quote.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"A string value may hold any source character except a line terminator or an unescaped quote.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"A string value may hold any source character except a line terminator or an unescaped quote.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r "
+    body: """
+      A string value may hold any source character except a line terminator or an unescaped quote.
+        Pack my box with five dozen liquor jugs, then label every one of them by hand.
+      Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+      quoting a block: \""" and a lone " mark
+        A string value may hold any source character except a line terminator or an unescaped quote.
+
+      Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+        The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+      A string value may hold any source character except a line terminator or an unescaped quote.
+      Pack my box with five dozen liquor jugs, then label every one of them by hand.
+        Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+      The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+
+        Pack my box with five dozen liquor jugs, then label every one of them by hand.
+      quoting a block: \""" and a lone " mark
+      The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+        A string value may hold any source character except a line terminator or an unescaped quote.
+      Pack my box with five dozen liquor jugs, then label every one of them by hand.
+    """
+    footer: $footer
+  ) {
+    id
+    slug
+  }
+  article2: publishArticle(
+    title: "Pack my box with five dozen liquor jugs, then label every one of them by hand. Sphinx of black quartz, judge my vow before the committee meets again on Thursday. The quick brown fox jumps over the lazy dog and then keeps running until the evening. "
+    summary: "She said \"Pack my box with five dozen liquor jugs, then label every one of them by hand.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"Pack my box with five dozen liquor jugs, then label every one of them by hand.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"Pack my box with five dozen liquor jugs, then label every one of them by hand.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"Pack my box with five dozen liquor jugs, then label every one of them by hand.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r "
+    body: """
+      Pack my box with five dozen liquor jugs, then label every one of them by hand.
+        Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+      The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+      quoting a block: \""" and a lone " mark
+        Pack my box with five dozen liquor jugs, then label every one of them by hand.
+
+      The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+        A string value may hold any source character except a line terminator or an unescaped quote.
+      Pack my box with five dozen liquor jugs, then label every one of them by hand.
+      Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+        The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+      A string value may hold any source character except a line terminator or an unescaped quote.
+
+        Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+      quoting a block: \""" and a lone " mark
+      A string value may hold any source character except a line terminator or an unescaped quote.
+        Pack my box with five dozen liquor jugs, then label every one of them by hand.
+      Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+    """
+    footer: $footer
+  ) {
+    id
+    slug
+  }
+  article3: publishArticle(
+    title: "Sphinx of black quartz, judge my vow before the committee meets again on Thursday. The quick brown fox jumps over the lazy dog and then keeps running until the evening. A string value may hold any source character except a line terminator or an unescaped quote. "
+    summary: "She said \"Sphinx of black quartz, judge my vow before the committee meets again on Thursday.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"Sphinx of black quartz, judge my vow before the committee meets again on Thursday.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"Sphinx of black quartz, judge my vow before the committee meets again on Thursday.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"Sphinx of black quartz, judge my vow before the committee meets again on Thursday.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r "
+    body: """
+      Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+        The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+      A string value may hold any source character except a line terminator or an unescaped quote.
+      quoting a block: \""" and a lone " mark
+        Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+
+      A string value may hold any source character except a line terminator or an unescaped quote.
+        Pack my box with five dozen liquor jugs, then label every one of them by hand.
+      Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+      The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+        A string value may hold any source character except a line terminator or an unescaped quote.
+      Pack my box with five dozen liquor jugs, then label every one of them by hand.
+
+        The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+      quoting a block: \""" and a lone " mark
+      Pack my box with five dozen liquor jugs, then label every one of them by hand.
+        Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+      The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+    """
+    footer: $footer
+  ) {
+    id
+    slug
+  }
+  article4: publishArticle(
+    title: "The quick brown fox jumps over the lazy dog and then keeps running until the evening. A string value may hold any source character except a line terminator or an unescaped quote. Pack my box with five dozen liquor jugs, then label every one of them by hand. "
+    summary: "She said \"The quick brown fox jumps over the lazy dog and then keeps running until the evening.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"The quick brown fox jumps over the lazy dog and then keeps running until the evening.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"The quick brown fox jumps over the lazy dog and then keeps running until the evening.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"The quick brown fox jumps over the lazy dog and then keeps running until the evening.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r "
+    body: """
+      The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+        A string value may hold any source character except a line terminator or an unescaped quote.
+      Pack my box with five dozen liquor jugs, then label every one of them by hand.
+      quoting a block: \""" and a lone " mark
+        The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+
+      Pack my box with five dozen liquor jugs, then label every one of them by hand.
+        Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+      The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+      A string value may hold any source character except a line terminator or an unescaped quote.
+        Pack my box with five dozen liquor jugs, then label every one of them by hand.
+      Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+
+        A string value may hold any source character except a line terminator or an unescaped quote.
+      quoting a block: \""" and a lone " mark
+      Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+        The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+      A string value may hold any source character except a line terminator or an unescaped quote.
+    """
+    footer: $footer
+  ) {
+    id
+    slug
+  }
+  article5: publishArticle(
+    title: "A string value may hold any source character except a line terminator or an unescaped quote. Pack my box with five dozen liquor jugs, then label every one of them by hand. Sphinx of black quartz, judge my vow before the committee meets again on Thursday. "
+    summary: "She said \"A string value may hold any source character except a line terminator or an unescaped quote.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"A string value may hold any source character except a line terminator or an unescaped quote.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"A string value may hold any source character except a line terminator or an unescaped quote.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r She said \"A string value may hold any source character except a line terminator or an unescaped quote.\"\n\tPath: C:\\data\\in \/ caf\u00e9 \b\f\r "
+    body: """
+      A string value may hold any source character except a line terminator or an unescaped quote.
+        Pack my box with five dozen liquor jugs, then label every one of them by hand.
+      Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+      quoting a block: \""" and a lone " mark
+        A string value may hold any source character except a line terminator or an unescaped quote.
+
+      Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+        The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+      A string value may hold any source character except a line terminator or an unescaped quote.
+      Pack my box with five dozen liquor jugs, then label every one of them by hand.
+        Sphinx of black quartz, judge my vow before the committee meets again on Thursday.
+      The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+
+        Pack my box with five dozen liquor jugs, then label every one of them by hand.
+      quoting a block: \""" and a lone " mark
+      The quick brown fox jumps over the lazy dog and then keeps running until the evening.
+        A string value may hold any source character except a line terminator or an unescaped quote.
+      Pack my box with five dozen liquor jugs, then label every one of them by hand.
+    """
+    footer: $footer
+  ) {
+    id
+    slug
+  }
+}

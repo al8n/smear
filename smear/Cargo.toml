@@ -326,18 +326,19 @@ packvec_0_1 = { workspace = true, optional = true }
 # and is a change to `miri.yml`, not only to this file.
 criterion = "0.8"
 
-# The four like-for-like comparison parsers the `comparative` benches measure against. Reached
-# from `benches/comparative/**` only.
+# The like-for-like comparison parsers the `comparative` benches measure against, the newest
+# release of each. Reached from `benches/comparative/**` only. The ones that are built for 64-bit
+# targets only are in the conditional table below, beside `apollo-compiler`.
 #
 # `apollo-parser` used to be the load-bearing one to keep out, because with this package's own
 # `rowan` feature off it was the ONLY edge putting `rowan` — the crate whose undefined behaviour
 # is #77 — into the graph at all. That has not been true since #58's projection gate named
 # `rowan` directly below: the rule was never "no rowan", it was "no rowan nobody asked for", and
 # both entries are now asked for with a reason beside them. What the edge still does is build a
-# SECOND rowan — `apollo-parser` 0.8.6 requires `^0.16.0` and has no 0.17-compatible release —
+# SECOND rowan — `apollo-parser` 0.8 requires `^0.16.0` and has no 0.17-compatible release —
 # and the harness is written so nothing type-checks across that seam; see
 # `benches/comparative/apollo/support/mod.rs` for what it costs the comparison.
-apollo-parser = "0.8.6"
+apollo-parser = "0.8.8"
 graphql-parser = "0.4.1"
 async-graphql-parser = "7.2.1"
 cynic-parser = "=0.11.2"
@@ -457,10 +458,18 @@ tokora = { workspace = true, features = ["conformance"] }
 # `benches/comparative/apollo/support/oracle/whitelist.rs` records four places where this exact
 # release is *less* strict than the specification, and an oracle whose gaps move underneath a
 # whitelist silently blesses whatever moved into them. A bump is a deliberate act that re-runs the
-# re-verification the whitelist's own tests perform. It resolves `apollo-parser` to 0.8.6 — the
-# same version named above — so the oracle adds no second copy of the parser and no third rowan.
+# re-verification the whitelist's own tests perform. It resolves `apollo-parser` to the version
+# named above, so the oracle adds no second copy of the parser and no third rowan.
 [target.'cfg(target_pointer_width = "64")'.dev-dependencies]
 apollo-compiler = "=1.32.0"
+# The comparison's other parsers, kept out of the 32-bit cells for the reason above rather than
+# proven against them. `bluejay-core` is `bluejay-parser`'s own, named for the traits its AST is
+# read through; `graphql-tools` carries a fork of `graphql-parser`; `juniper`'s parser types its
+# literals against a schema, so it needs the crate and not a part of it.
+bluejay-core = "0.5.1"
+bluejay-parser = "0.5.1"
+graphql-tools = { version = "0.5.15", default-features = false }
+juniper = { version = "0.18.0", default-features = false }
 
 [lib]
 bench = false
@@ -546,10 +555,25 @@ name = "type_system"
 path = "benches/comparative/type_system.rs"
 harness = false
 
+# The same parsers and texts as the two above, read without criterion: `comparative_count` for
+# instructions and for time, `comparative_memory` for peak bytes and allocations, the latter a
+# binary of its own because its counting allocator would be in every other reading. With
+# `rowan_0_17` both compare the lossless trees instead. `.github/workflows/comparative.yml` builds
+# them and `ci/perf/comparative.py` runs them.
+[[bench]]
+name = "comparative_count"
+path = "benches/comparative/count.rs"
+harness = false
+
+[[bench]]
+name = "comparative_memory"
+path = "benches/comparative/memory.rs"
+harness = false
+
 # ── THE TWO GATED TARGET FAMILIES, AND THE HOLE `required-features` OPENS ───────────────────
 #
-# The four benches above measure this crate's DEFAULT feature set — `std`, `graphql`, `graphqlx`,
-# `parser` — which is the configuration `cargo add smear` gives a consumer, and they
+# The four criterion benches above measure this crate's DEFAULT feature set — `std`, `graphql`,
+# `graphqlx`, `parser` — which is the configuration `cargo add smear` gives a consumer, and they
 # get it for free now that they are targets of the package they measure. Nothing below is
 # reachable in that configuration: the apollo family drives the lossless CST tower and the draft
 # §5 rule engine, so `rowan` and `validator` have to be on, and cargo's only per-target lever is

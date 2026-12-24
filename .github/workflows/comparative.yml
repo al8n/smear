@@ -1,0 +1,111 @@
+name: comparative
+
+# smear's GraphQL parsers against the other Rust parsers: instructions, time and memory on Linux
+# x86-64 and ARM64, as tables in each leg's summary. `ci/perf/comparative.py` takes the readings and
+# `smear/benches/comparative/parsers/mod.rs` says what each parser does and leaves out.
+#
+# IT INFORMS. No reading fails it, and no pull request needs it: a row smear is not first in is
+# marked in the table and nothing more. A red run is a harness that did not build or did not run.
+#
+# `perf.yml` asks whether smear got slower than smear was, on every change; this asks where smear
+# stands, which moves with the other crates' releases too. So it runs weekly, by hand, and on a pull
+# request that changes what it runs.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '41 3 * * 1'
+  pull_request:
+    paths:
+      - '.github/workflows/comparative.yml'
+      - 'ci/perf/comparative.py'
+      - 'smear/benches/comparative/*.rs'
+      - 'smear/benches/comparative/parsers/**'
+      - 'smear/benches/comparative/texts/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUSTFLAGS: -C debuginfo=0
+  # One build profile for every parser.
+  CARGO_PROFILE_BENCH_OPT_LEVEL: '3'
+  CARGO_PROFILE_BENCH_LTO: fat
+  CARGO_PROFILE_BENCH_CODEGEN_UNITS: '1'
+  CARGO_PROFILE_BENCH_DEBUG: 'false'
+
+jobs:
+  compare:
+    name: parsers (${{ matrix.image }})
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 120
+    env:
+      PERF_RUNNER_IMAGE: ${{ matrix.image }}
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust
+      run: rustup update stable --no-self-update && rustup default stable
+    - name: Install valgrind
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends valgrind
+        valgrind --version
+    - name: Cache cargo registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+        key: ${{ runner.os }}-${{ runner.arch }}-comparative-${{ hashFiles('**/Cargo.toml') }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-comparative-
+    # Two builds: the AST parsers at smear's default features, and the lossless pair with
+    # `rowan_0_17`, each into its own target directory so that neither overwrites the other.
+    - name: Build the two binaries, without and with rowan_0_17
+      run: |
+        set -euo pipefail
+        work="$RUNNER_TEMP/comparative"
+        mkdir -p "$work"
+        for build in ast lossless; do
+          features=()
+          if [ "$build" = lossless ]; then
+            features=(--features rowan_0_17)
+          fi
+          CARGO_TARGET_DIR="$work/target-$build" cargo build -p smear ${features[@]+"${features[@]}"} \
+            --bench comparative_count --bench comparative_memory --profile bench \
+            --message-format=json-render-diagnostics > "$work/$build.build.json"
+        done
+        cargo tree -p smear -e dev --depth 1
+    - name: Read them
+      run: |
+        set -euo pipefail
+        work="$RUNNER_TEMP/comparative"
+        binaries=()
+        for build in ast lossless; do
+          count="$(python3 ci/perf/exe_path.py "$work/$build.build.json" comparative_count)"
+          memory="$(python3 ci/perf/exe_path.py "$work/$build.build.json" comparative_memory)"
+          binaries+=(--count "$count" --memory "$memory")
+        done
+        python3 ci/perf/comparative.py "${binaries[@]}" \
+          --out "$work/out" --summary "$GITHUB_STEP_SUMMARY"
+    - name: Keep the readings
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: comparative-readings-${{ matrix.image }}
+        path: |
+          ${{ runner.temp }}/comparative/out/summary.md
+          ${{ runner.temp }}/comparative/out/readings.json
+        if-no-files-found: warn
