@@ -192,6 +192,7 @@ fn a_refusal_is_the_error_returned_even_under_a_rejecting_emitter() {
 
   impl<'inp, L: Lexer<'inp>> Emitter<'inp, L, GraphQL> for Rejecting {
     type Error = Which;
+    type Mark = ();
 
     fn emit_lexer_error(
       &mut self,
@@ -219,7 +220,9 @@ fn a_refusal_is_the_error_returned_even_under_a_rejecting_emitter() {
       Err(Which::Unexpected)
     }
 
-    fn rewind(&mut self, _cursor: &tokora::input::Cursor<'inp, '_, L>, _checkpoint: u64) {}
+    fn checkpoint(&mut self) {}
+
+    fn rewind(&mut self, _cursor: &tokora::input::Cursor<'inp, '_, L>, _mark: ()) {}
   }
 
   // A recursion budget of **0**: the first descent is over budget, so the whole of `src` is the
@@ -421,6 +424,7 @@ fn each_term_of_a_roots_stop_is_alone_on_a_population() {
 
   impl<'inp, L: Lexer<'inp>> Emitter<'inp, L, GraphQL> for Rejecting {
     type Error = E;
+    type Mark = ();
 
     fn emit_lexer_error(
       &mut self,
@@ -440,7 +444,9 @@ fn each_term_of_a_roots_stop_is_alone_on_a_population() {
       Ok(())
     }
 
-    fn rewind(&mut self, _cursor: &tokora::input::Cursor<'inp, '_, L>, _checkpoint: u64) {}
+    fn checkpoint(&mut self) {}
+
+    fn rewind(&mut self, _cursor: &tokora::input::Cursor<'inp, '_, L>, _mark: ()) {}
   }
 
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -656,6 +662,7 @@ fn a_caught_trip_does_not_silence_a_later_failures_drain() {
 
   impl<'inp, L: Lexer<'inp>> Emitter<'inp, L, GraphQL> for Counting {
     type Error = E;
+    type Mark = ();
 
     fn emit_lexer_error(
       &mut self,
@@ -676,7 +683,9 @@ fn a_caught_trip_does_not_silence_a_later_failures_drain() {
       Ok(())
     }
 
-    fn rewind(&mut self, _cursor: &tokora::input::Cursor<'inp, '_, L>, _checkpoint: u64) {}
+    fn checkpoint(&mut self) {}
+
+    fn rewind(&mut self, _cursor: &tokora::input::Cursor<'inp, '_, L>, _mark: ()) {}
   }
 
   /// One turn of the root loop below.
@@ -912,6 +921,7 @@ fn a_nested_drains_stop_is_not_reclassified_by_the_drain_above_it() {
 
   impl<'inp, L: Lexer<'inp>> Emitter<'inp, L, GraphQL> for Counting {
     type Error = E;
+    type Mark = ();
 
     fn emit_lexer_error(
       &mut self,
@@ -932,7 +942,9 @@ fn a_nested_drains_stop_is_not_reclassified_by_the_drain_above_it() {
       Ok(())
     }
 
-    fn rewind(&mut self, _cursor: &tokora::input::Cursor<'inp, '_, L>, _checkpoint: u64) {}
+    fn checkpoint(&mut self) {}
+
+    fn rewind(&mut self, _cursor: &tokora::input::Cursor<'inp, '_, L>, _mark: ()) {}
   }
 
   /// The inner root: one classified entry, and it is a genuine descent refusal. Its own drain is
@@ -1107,6 +1119,7 @@ fn a_terminal_failure_no_turn_classified_stops_the_drain_on_the_trait_alone() {
 
   impl<'inp, L: Lexer<'inp>> Emitter<'inp, L, GraphQL> for Counting {
     type Error = E;
+    type Mark = ();
 
     fn emit_lexer_error(
       &mut self,
@@ -1127,7 +1140,9 @@ fn a_terminal_failure_no_turn_classified_stops_the_drain_on_the_trait_alone() {
       Ok(())
     }
 
-    fn rewind(&mut self, _cursor: &tokora::input::Cursor<'inp, '_, L>, _checkpoint: u64) {}
+    fn checkpoint(&mut self) {}
+
+    fn rewind(&mut self, _cursor: &tokora::input::Cursor<'inp, '_, L>, _mark: ()) {}
   }
 
   /// Which frame the failure is handed to.
@@ -1710,6 +1725,7 @@ fn the_value_a_frame_hands_up_after_a_drain_refusal_is_terminal() {
 
   impl<'inp, L: Lexer<'inp>> Emitter<'inp, L, GraphQL> for Recording {
     type Error = E;
+    type Mark = ();
 
     fn emit_lexer_error(
       &mut self,
@@ -1733,7 +1749,9 @@ fn the_value_a_frame_hands_up_after_a_drain_refusal_is_terminal() {
       Ok(())
     }
 
-    fn rewind(&mut self, _cursor: &tokora::input::Cursor<'inp, '_, L>, _checkpoint: u64) {}
+    fn checkpoint(&mut self) {}
+
+    fn rewind(&mut self, _cursor: &tokora::input::Cursor<'inp, '_, L>, _mark: ()) {}
   }
 
   /// The `Parsed` arm: the root says it parsed and reads nothing.

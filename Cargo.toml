@@ -97,7 +97,7 @@ derive_more = { version = "2", default-features = false, features = ["unwrap", "
 # would drop the git source and verify each package against the registry release that key names,
 # not the code every build here uses. Without one, it refuses to package, which is right while the
 # branch dependency stands.
-tokora = { git = "https://github.com/al8n/tokora", branch = "main", default-features = false, features = ["logos", "unstable-raw", "combinators"] }
+tokora = { git = "https://github.com/al8n/tokora", rev = "e63366750e440987e4d51b4aa6c30c084acf4320", default-features = false, features = ["logos", "unstable-raw", "combinators"] }
 
 paste = "1"
 thiserror = { version = "2", default-features = false }
