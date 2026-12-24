@@ -71,7 +71,7 @@ pub struct Gap {
   /// trade: the alternative is matching substrings of an `ariadne`-rendered report, which is both
   /// less precise and *more* fragile — a rendering change moves it, and a message that merely
   /// contains the right words matches by accident. A typed variant name cannot match by accident.
-  /// The exposure is bounded by the `=1.32.0` pin in `Cargo.toml`: the names cannot move without a
+  /// The exposure is bounded by the `=1.34.0` pin in `Cargo.toml`: the names cannot move without a
   /// deliberate bump, and a bump that moves them fails here rather than silently widening what is
   /// excused.
   pub apollo_error_names: &'static [&'static str],
@@ -108,7 +108,7 @@ impl Gap {
 /// Every rule apollo checks that this build of smear does not. **Currently none.**
 ///
 /// Kept short on purpose. An oracle whose exceptions outnumber its checks is worse than no oracle,
-/// and the arithmetic that keeps that honest is in the report: four whitelist classes and no gaps
+/// and the arithmetic that keeps that honest is in the report: two whitelist classes and no gaps
 /// at all against thirty-one rules and several hundred compared cases.
 ///
 /// The two entries this list shipped with were both deleted by the gate, not by review — see the

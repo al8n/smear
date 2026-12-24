@@ -431,7 +431,7 @@ tokora = { workspace = true, features = ["conformance"] }
 # THE ONE DEPENDENCY IN THIS MANIFEST THAT CANNOT BE BUILT FOR EVERY TARGET, which is why it is
 # the one in a conditional table rather than in the block above.
 #
-# `apollo-compiler 1.32.0`'s lib carries `const _: () = { assert!(size_of::<Name>() == 24) }`.
+# `apollo-compiler 1.34.0`'s lib carries `const _: () = { assert!(size_of::<Name>() == 24) }`.
 # `Name` is a tagged pointer plus a `u32` and a `u64` file id, so its size follows
 # `align_of::<u64>()`: 8 on every 64-bit target and on wasm32, but 4 under the 32-bit x86 System V
 # ABI, where the struct is 20 bytes and the assertion fires during COMPILATION. Reproduced on this
@@ -455,7 +455,7 @@ tokora = { workspace = true, features = ["conformance"] }
 # broken build.
 #
 # Pinned with `=` rather than a caret range because the whitelist in
-# `benches/comparative/apollo/support/oracle/whitelist.rs` records four places where this exact
+# `benches/comparative/apollo/support/oracle/whitelist.rs` records two places where this exact
 # release is *less* strict than the specification, and an oracle whose gaps move underneath a
 # whitelist silently blesses whatever moved into them. A bump is a deliberate act that re-runs the
 # re-verification the whitelist's own tests perform. It resolves `apollo-parser` to the version

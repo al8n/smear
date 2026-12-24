@@ -10,7 +10,8 @@
 //!   because the liveness floor only needs one document per rule: unions and `__typename`,
 //!   introspection roots, literal coercion at every scalar, list-singleton coercion, directive
 //!   placement, subscriptions through spreads.
-//! * [`Provenance::WhitelistProbe`] — the documents that exercise the four apollo gaps. Written on
+//! * [`Provenance::WhitelistProbe`] — the documents that exercise the apollo gaps, and the shapes
+//!   that were gaps in an earlier release and that both sides must now refuse. Written on
 //!   purpose, because a whitelist class nothing hits is an unexamined excuse and the gate refuses
 //!   to pass with one.
 //! * [`Provenance::Mutant`] and [`Provenance::Realistic`] — the mechanical family. Realistic seeds
@@ -46,7 +47,7 @@ pub enum Provenance {
   SpecFixture,
   /// A draft §5 example or counter-example beyond the fixture table.
   SpecExample,
-  /// Written to exercise one of the four whitelist classes.
+  /// Written to exercise a whitelist class, or a gap that `apollo-compiler` has since closed.
   WhitelistProbe,
   /// An unmutated realistic document.
   Realistic,
@@ -94,11 +95,9 @@ pub struct Case {
   /// So the permission lives on the **seed**, where a human decided it, and every mutant of that
   /// seed inherits it. Five seeds carry a decision instead of four hundred mutants carrying none.
   ///
-  /// Deliberately *not* inferred from what smear fired. "smear fired 5.8.5 and apollo said nothing"
-  /// is the shape of W2 and also the shape of a false positive in smear's 5.8.5, and a harness that
-  /// cannot tell those apart has stopped being an oracle. The only class where the inference would
-  /// be sound is W1 — apollo has no 5.6.3 at all, so any firing of it is unmatched by construction
-  /// — and nothing in the corpus needs it, so it is not built.
+  /// Deliberately *not* inferred from what smear fired. "smear fired a rule and apollo said
+  /// nothing" is the shape of a whitelist class and also the shape of a false positive in smear,
+  /// and a harness that cannot tell those apart has stopped being an oracle.
   pub permits: Option<Class>,
   /// The rule the case was written for, when it was written for one. Message-only.
   pub exercises: Option<Rule>,
@@ -162,7 +161,7 @@ pub struct Suite {
 /// Byte-identical in intent to the schema `smear/tests/validator_rules.rs` uses, with one
 /// addition: `directive @oneOf on INPUT_OBJECT` is spelled out. smear injects it as a built-in and
 /// a document that spells a built-in out replaces it with the same definition, so smear's side is
-/// unchanged — but `apollo-compiler` 1.32 has never heard of `@oneOf` (the string does not occur
+/// unchanged — but `apollo-compiler` 1.34 has never heard of `@oneOf` (the string does not occur
 /// anywhere in its source), and without the declaration it rejects the whole SDL as using an
 /// undefined directive. Declaring it is what lets the W4 probes run at all: apollo then sees an
 /// ordinary user directive with no semantics attached, which is precisely the gap W4 records.
@@ -370,11 +369,16 @@ pub fn curated() -> Vec<Suite> {
       cases: query_only_cases(),
     },
   ];
-  suites.extend(SDL_DIRECTIVE_PROBES.iter().map(|(name, sdl)| Suite {
-    name: format!("sdl/{name}"),
-    sdl: (*sdl).to_owned(),
-    cases: Vec::new(),
-  }));
+  suites.extend(
+    SDL_DIRECTIVE_PROBES
+      .iter()
+      .chain(SDL_SHARED_PROBES)
+      .map(|(name, sdl)| Suite {
+        name: format!("sdl/{name}"),
+        sdl: (*sdl).to_owned(),
+        cases: Vec::new(),
+      }),
+  );
   suites
 }
 
@@ -460,7 +464,20 @@ pub const SDL_DIRECTIVE_CONTROLS: &[(&str, &str)] = &[
   ),
 ];
 
-/// The §3 checks `Schema::build` makes and `apollo-compiler` 1.32.0 does not.
+/// The §3 checks outside a constant position that **both** implementations make, in the shape of
+/// [`SDL_DIRECTIVE_PROBES`].
+pub const SDL_SHARED_PROBES: &[(&str, &str)] = &[(
+  "DuplicateRootOperationType",
+  "type Query { ok: Int }\nschema { query: Query mutation: Query }",
+)];
+
+/// The near miss for each row of [`SDL_SHARED_PROBES`], accepted by both implementations.
+pub const SDL_SHARED_CONTROLS: &[(&str, &str)] = &[(
+  "distinct-roots",
+  "type Query { ok: Int }\ntype M { go: Int }\nschema { query: Query mutation: M }",
+)];
+
+/// The §3 checks `Schema::build` makes and `apollo-compiler` 1.34.0 does not.
 ///
 /// # Why this table is the mirror image of [`SDL_DIRECTIVE_PROBES`], and why it is not a suite
 ///
@@ -474,28 +491,23 @@ pub const SDL_DIRECTIVE_CONTROLS: &[(&str, &str)] = &[
 ///
 /// # What the assertion buys, given the oracle cannot see any of them
 ///
-/// Seven §3 rules landed together (smear issue #96's completeness audit, §3 remainder) and the
-/// oracle is *silent* on all seven — apollo checks none of them, so a green differential said
-/// nothing about whether they were implemented, and would say nothing if they were deleted. That
-/// silence is the finding, and a table nobody runs would record it as prose. Asserted, it is a
+/// These rules came out of smear issue #96's completeness audit (§3 remainder), and the oracle is
+/// *silent* on them — apollo checks none of them, so a green differential says nothing about
+/// whether they are implemented, and would say nothing if they were deleted. That silence is the
+/// finding, and a table nobody runs would record it as prose. Asserted, it is a
 /// standing measurement in **both** directions:
 ///
 /// * smear must still refuse — a check quietly lost is a red here even though the oracle stays
 ///   green;
-/// * apollo must still produce exactly the declared typed error names — an empty list for the six
+/// * apollo must still produce exactly the declared typed error names — an empty list for those
 ///   it accepts outright, and `UndefinedDirective` for the `@oneOf` one, which apollo rejects only
-///   because 1.32.0 has no `@oneOf` built-in at all (the same absence
-///   [`Class::W4`] records). A bump under the `=1.32.0` pin that grows
+///   because 1.34.0 has no `@oneOf` built-in at all (the same absence
+///   [`Class::W4`] records). A bump under the `=1.34.0` pin that grows
 ///   any of these rules reds here, naming the row, rather than silently turning a hand-expected
 ///   rule into an oracle-visible one nobody re-measured.
 ///
 /// Each row is `(label, apollo's typed error names for this SDL, the SDL)`.
 pub const SDL_SMEAR_ONLY_PROBES: &[(&str, &[&str], &str)] = &[
-  (
-    "3.3-roots-must-differ",
-    &[],
-    "type Query { ok: Int }\nschema { query: Query mutation: Query }",
-  ),
   (
     "3.6.1-deprecated-required-argument",
     &[],
@@ -538,11 +550,6 @@ pub const SDL_SMEAR_ONLY_PROBES: &[(&str, &[&str], &str)] = &[
 /// Same three columns, and apollo's names are declared for the same reason: the `@oneOf` control is
 /// still refused by apollo, because apollo has no `@oneOf`.
 pub const SDL_SMEAR_ONLY_CONTROLS: &[(&str, &[&str], &str)] = &[
-  (
-    "3.3-distinct-roots",
-    &[],
-    "type Query { ok: Int }\ntype M { go: Int }\nschema { query: Query mutation: M }",
-  ),
   (
     "3.6.1-deprecated-optional-argument",
     &[],
@@ -847,9 +854,7 @@ const PAIRS: &[Pair] = &[
     rule: Rule::InputObjectFieldUniqueness,
     invalid: r#"{ findDog(searchBy: { name: "Fido", name: "Milou" }) { name } }"#,
     valid: r#"{ findDog(searchBy: { name: "Fido" }) { name } }"#,
-    // The rule apollo does not have. Without the class this fixture would look like smear being
-    // wrong, which is the exact inversion the directional whitelist exists to prevent.
-    class: Some(Class::W1),
+    class: None,
   },
   Pair {
     rule: Rule::InputObjectRequiredFields,
@@ -1283,35 +1288,31 @@ fn spec_examples() -> Vec<Case> {
 
 fn whitelist_probes() -> Vec<Case> {
   vec![
-    // W1 — draft 5.6.3, which apollo does not implement.
+    // Draft 5.6.3 at every depth, and 5.8.5 inside a list literal: both sides refuse these, so
+    // they carry no class.
     Case::new(
-      "w1/duplicate-key",
+      "5.6.3/duplicate-key",
       r#"{ findDog(searchBy: { owner: "a", owner: "b" }) { name } }"#,
       Provenance::WhitelistProbe,
     )
-    .class(Class::W1)
     .exercises(Rule::InputObjectFieldUniqueness),
     Case::new(
-      "w1/duplicate-key-nested",
+      "5.6.3/duplicate-key-nested",
       "{ recursive(input: { rec: { n: 1, n: 2 } }) }",
       Provenance::WhitelistProbe,
     )
-    .class(Class::W1)
     .exercises(Rule::InputObjectFieldUniqueness),
     Case::new(
-      "w1/duplicate-key-three",
+      "5.6.3/duplicate-key-three",
       "{ recursive(input: { n: 1, n: 2, n: 3 }) }",
       Provenance::WhitelistProbe,
     )
-    .class(Class::W1)
     .exercises(Rule::InputObjectFieldUniqueness),
-    // W2 — draft 5.8.5 below the top level, where apollo compares named types only.
     Case::new(
-      "w2/nullable-into-non-null-list-item",
+      "5.8.5/nullable-into-non-null-list-item",
       "query q($v: Boolean) { booleanList(booleanListArg: [$v]) }",
       Provenance::WhitelistProbe,
     )
-    .class(Class::W2)
     .exercises(Rule::AllVariableUsagesAreAllowed),
     // W3 — draft 5.5.2.3 on an interface nothing implements: both sides short-circuit.
     Case::new(
