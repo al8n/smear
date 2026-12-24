@@ -461,7 +461,7 @@ tokora = { workspace = true, features = ["conformance"] }
 # re-verification the whitelist's own tests perform. It resolves `apollo-parser` to the version
 # named above, so the oracle adds no second copy of the parser and no third rowan.
 [target.'cfg(target_pointer_width = "64")'.dev-dependencies]
-apollo-compiler = "=1.32.0"
+apollo-compiler = "=1.34.0"
 # The comparison's other parsers, kept out of the 32-bit cells for the reason above rather than
 # proven against them. `bluejay-core` is `bluejay-parser`'s own, named for the traits its AST is
 # read through; `graphql-tools` carries a fork of `graphql-parser`; `juniper`'s parser types its
