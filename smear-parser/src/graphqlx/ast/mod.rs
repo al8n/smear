@@ -332,9 +332,9 @@ impl<S, Span> Nestable for InputValue<S, Span> {
   type Node = Self;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
     match self {
-      // These arms hold no value of this enum, so they are released here. They do hold `S` and
+      // These arms hold no value of this enum, so nothing is handed over. They do hold `S` and
       // `Span`, and both are `Leaf`: each has declared that its release reaches no node, which is
       // the property this arm needs of everything it drops (al8n/smear#176). `Span` matters here
       // and nowhere else — this is the only pair that leaves it a parameter.
@@ -346,14 +346,14 @@ impl<S, Span> Nestable for InputValue<S, Span> {
       | Self::Enum(_)
       | Self::Null(_)
       | Self::Char(_) => {}
-      Self::List(list) => worklist.adopt(list.into_values().into_vec()),
-      Self::Set(set) => worklist.adopt(set.into_values().into_vec()),
+      Self::List(list) => worklist.adopt(list.values_mut().take()),
+      Self::Set(set) => worklist.adopt(set.values_mut().take()),
       // A map entry's KEY is an input value too, and it nests exactly as the value does — the one
       // place in either dialect where a single child slot yields two subtrees. The container of
       // entries is handed over as it stands and each entry forwards its own two halves when the
       // walk reaches it, in place of flattening all 2N of them into the worklist up front.
-      Self::Map(map) => worklist.adopt_entries(map.into_entries().into_vec()),
-      Self::Object(object) => worklist.adopt_fields(object.into_fields().into_vec()),
+      Self::Map(map) => worklist.adopt_entries(map.entries_mut().take()),
+      Self::Object(object) => worklist.adopt_fields(object.fields_mut().take()),
     }
   }
 }
@@ -491,7 +491,7 @@ impl<S, Span> NestNode for ConstInputValue<S, Span> {
 // A typed form names its type, and a constant value drops that type **in place**: a `TypePath`
 // holds `Type` nodes, a node of a lower-ranked tree with an iterative release of its own, so
 // dropping one here costs this release O(1) native frames however deep it is — the invariant on
-// `Nestable::into_children`. One concrete instantiation is enough: `RANK` does not depend on the
+// `Nestable::unlink`. One concrete instantiation is enough: `RANK` does not depend on the
 // payload parameters.
 const _: () = assert!(
   <Type<&'static str> as Nestable>::RANK < <ConstInputValue<&'static str> as Nestable>::RANK,
@@ -506,9 +506,9 @@ impl<S, Span> Nestable for ConstInputValue<S, Span> {
   type Node = Self;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
     match self {
-      // These arms hold no value of this enum, so they are released here. They do hold `S` and
+      // These arms hold no value of this enum, so nothing is handed over. They do hold `S` and
       // `Span`, and both are `Leaf`: each has declared that its release reaches no node, which is
       // the property this arm needs of everything it drops (al8n/smear#176). `Span` matters here,
       // and in the expression's arm below, which drops its operators' spans in place: this is the
@@ -522,29 +522,37 @@ impl<S, Span> Nestable for ConstInputValue<S, Span> {
       | Self::Char(_)
       | Self::Bytes(_)
       | Self::Id(_) => {}
-      Self::List(list) => worklist.adopt(list.into_values().into_vec()),
-      Self::Set(set) => worklist.adopt(set.into_values().into_vec()),
+      Self::List(list) => worklist.adopt(list.values_mut().take()),
+      Self::Set(set) => worklist.adopt(set.values_mut().take()),
       // A map entry's KEY is an input value too, and it nests exactly as the value does — the one
       // place in either dialect where a single child slot yields two subtrees.
-      Self::Map(map) => worklist.adopt_entries(map.into_entries().into_vec()),
+      Self::Map(map) => worklist.adopt_entries(map.entries_mut().take()),
       // The value comes out of its pointer and is handed over, so a chain of blocks or of
       // parentheses runs through the worklist's register rather than through a release inside
       // this one.
-      Self::Block(block) => worklist.push(block.into_value()),
-      Self::Paren(paren) => worklist.push(paren.into_value()),
+      Self::Block(block) => {
+        if let Some(value) = block.take_value() {
+          worklist.push(value);
+        }
+      }
+      Self::Paren(paren) => {
+        if let Some(value) = paren.take_value() {
+          worklist.push(value);
+        }
+      }
       // The operands are handed over as a list's elements are. The operators are leaves, each a
       // span and a kind, and are dropped in place.
-      Self::Expression(expression) => worklist.adopt(expression.into_operands().into_vec()),
-      Self::Object(object) => worklist.adopt_fields(object.into_fields().into_vec()),
+      Self::Expression(expression) => worklist.adopt(expression.operands_mut().take()),
+      Self::Object(object) => worklist.adopt_fields(object.fields_mut().take()),
       // The type path is dropped in place, by the rank edge asserted above; the fields are handed
       // over as an object's are.
-      Self::TypedObject(object) => worklist.adopt_fields((*object).into_fields().into_vec()),
+      Self::TypedObject(object) => worklist.adopt_fields(object.fields_mut().take()),
       // Nothing is handed over only when the pointer is shared and another owner remains, which a
-      // `Box` never is. The pointee hands its value over itself, so a chain of typed values runs
-      // through the worklist's register and allocates nothing at any depth.
+      // `Box` never is. A chain of typed values runs through the worklist's register and allocates
+      // nothing at any depth.
       Self::Typed(nest) => {
-        if let Some(typed) = nest.into_inner() {
-          typed.into_children(worklist);
+        if let Some(typed) = nest.take() {
+          worklist.push(typed.into_value());
         }
       }
     }
@@ -563,8 +571,8 @@ impl<S, Span> Nestable for TypedValue<S, Span> {
   type Node = ConstInputValue<S, Span>;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<ConstInputValue<S, Span>>) {
-    worklist.push(self.into_value());
+  fn unlink(&mut self, worklist: &mut Worklist<ConstInputValue<S, Span>>) {
+    self.value_mut().unlink(worklist);
   }
 }
 
@@ -652,21 +660,20 @@ impl<S, Span> Nestable for Type<S, Span> {
   type Node = Self;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
     match self {
       // A path holds no type EXCEPT through its generic arguments, which is the arm a reading of
       // the pointer variant alone would miss.
       Self::Path(path) => {
-        let DefinitionTypePathComponents { generics, .. } = path.into_components();
-        if let Some(generics) = generics {
-          worklist.adopt(generics.into_params().into_vec());
+        if let Some(generics) = path.type_generics_mut() {
+          worklist.adopt(generics.params_mut().take());
         }
       }
       // Nothing is handed over only when a pointer is shared and another owner remains, which is
       // the one case with nothing below it to unlink yet. A chain of these arms runs through the
       // worklist's register, so releasing one allocates nothing at any depth.
       Self::List(nest) => {
-        if let Some(list) = nest.into_inner() {
+        if let Some(list) = nest.take() {
           worklist.push(list.into_components().ty);
         }
       }
@@ -684,8 +691,8 @@ impl<S, Span> Nestable for crate::ty::ListType<Type<S, Span>, Span> {
   type Node = Type<S, Span>;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Type<S, Span>>) {
-    worklist.push(self.into_components().ty);
+  fn unlink(&mut self, worklist: &mut Worklist<Type<S, Span>>) {
+    self.ty_mut().unlink(worklist);
   }
 }
 

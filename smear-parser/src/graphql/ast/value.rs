@@ -125,9 +125,9 @@ impl<S> Nestable for InputValue<S> {
   type Node = Self;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
     match self {
-      // These arms hold no `InputValue`, so they are released here rather than reaching the walk.
+      // These arms hold no `InputValue`, so they are released with what holds them.
       // What they do hold is `S`, and `S` is a `Leaf`: the crate's own is a source slice and a
       // caller's is a type that has declared its release reaches no node, which is exactly the
       // property this arm needs and did not used to have (al8n/smear#176).
@@ -138,11 +138,10 @@ impl<S> Nestable for InputValue<S> {
       | Self::Int(_)
       | Self::Enum(_)
       | Self::Null(_) => {}
-      Self::List(list) => worklist.adopt(list.into_values().into_vec()),
+      Self::List(list) => worklist.adopt(list.values_mut().take()),
       // A field is `(span, name, value)` and only the value holds an `InputValue`. The container
-      // is handed over as it stands rather than projected onto its values: projecting is a copy of
-      // every element, which is what adoption exists to remove.
-      Self::Object(object) => worklist.adopt_fields(object.into_fields().into_vec()),
+      // is handed over as it stands: projecting it onto its values would copy every one.
+      Self::Object(object) => worklist.adopt_fields(object.fields_mut().take()),
     }
   }
 }
@@ -225,7 +224,7 @@ impl<S> Nestable for ConstInputValue<S> {
   type Node = Self;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
     match self {
       Self::Boolean(_)
       | Self::String(_)
@@ -233,8 +232,8 @@ impl<S> Nestable for ConstInputValue<S> {
       | Self::Int(_)
       | Self::Enum(_)
       | Self::Null(_) => {}
-      Self::List(list) => worklist.adopt(list.into_values().into_vec()),
-      Self::Object(object) => worklist.adopt_fields(object.into_fields().into_vec()),
+      Self::List(list) => worklist.adopt(list.values_mut().take()),
+      Self::Object(object) => worklist.adopt_fields(object.fields_mut().take()),
     }
   }
 }

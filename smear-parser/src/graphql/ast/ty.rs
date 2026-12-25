@@ -87,7 +87,7 @@ macro_rules! ty {
           type Node = Self;
 
           #[inline]
-          fn into_children(self, worklist: &mut Worklist<Self>) {
+          fn unlink(&mut self, worklist: &mut Worklist<Self>) {
             match self {
               // Holds no type of this crate's own. What it does hold is `Name` — at the crate's own
               // instantiation a source-slice name, and at a caller's whatever the caller chose,
@@ -98,7 +98,7 @@ macro_rules! ty {
               // runs through the worklist's register, so releasing one allocates nothing at any
               // depth.
               Self::List(nest) => {
-                if let Some(list) = nest.into_inner() {
+                if let Some(list) = nest.take() {
                   worklist.push(list.into_components().ty);
                 }
               }
@@ -117,8 +117,8 @@ macro_rules! ty {
           type Node = $name<Name>;
 
           #[inline]
-          fn into_children(self, worklist: &mut Worklist<$name<Name>>) {
-            worklist.push(self.into_components().ty);
+          fn unlink(&mut self, worklist: &mut Worklist<$name<Name>>) {
+            self.ty_mut().unlink(worklist);
           }
         }
 

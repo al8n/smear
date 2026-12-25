@@ -74,13 +74,12 @@ impl<Name, Value: crate::value::Nestable, Span> crate::value::Nestable
   type Node = Value::Node;
 
   #[inline]
-  fn into_children(self, worklist: &mut crate::value::Worklist<Self::Node>) {
+  fn unlink(&mut self, worklist: &mut crate::value::Worklist<Self::Node>) {
     // `Value` is the only `Nestable` slot, so it is the only one the walk can take, and a field
     // forwards to it rather than costing the worklist an entry of its own. `Name` and `Span` are
-    // released here rather than handed over, which is why `ObjectField::new` makes both a `Leaf`:
-    // whatever a caller chose for them has declared that its own release reaches no node, which is
-    // exactly what this arm needs of what it drops (al8n/smear#176).
-    self.value.into_children(worklist);
+    // released with the field, which is why `ObjectField::new` makes both a `Leaf`: whatever a caller
+    // chose for them has declared that its own release reaches no node (al8n/smear#176).
+    self.value.unlink(worklist);
   }
 }
 
@@ -149,6 +148,12 @@ impl<Name, Value, Span, Container> Object<Name, Value, Span, Container> {
   #[inline]
   pub fn into_fields(self) -> Container {
     self.fields
+  }
+
+  /// The fields, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn fields_mut(&mut self) -> &mut Container {
+    &mut self.fields
   }
 }
 

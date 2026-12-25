@@ -4,13 +4,9 @@ use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
-  utils::IntoComponents,
 };
 
-use super::{
-  Arguments, Directives, FieldComponents, FragmentTypePath, InlineFragmentComponents, Name, Nested,
-  Type, TypePath,
-};
+use super::{Arguments, Directives, FragmentTypePath, Name, Nested, Type, TypePath};
 use crate::value::{Absent, NestNode, Nestable, Sealed, Worklist};
 
 /// A GraphQLx field alias (`Name :`).
@@ -63,28 +59,28 @@ impl<S, Span> Sealed for Selection<S, Span> {}
 /// How the release reaches a selection's children.
 ///
 /// The recursive positions are the two selection sets — a field's optional one and an inline
-/// fragment's required one — and they are the only children pushed. Everything else an arm owns is
-/// released here, which the loop's invariant requires to be a leaf: a name, a type condition, an
-/// argument list and a directive list hold *values* and *types*, never a selection, and both of
-/// those already carry their own iterative release. What they can still own is a node a caller
-/// stored in `S` or in `Span`, which no implementation of this trait can push — see [`Nested`]'s
-/// documentation and `al8n/smear#176`.
+/// fragment's required one — and they are the only children handed over. Everything else an arm
+/// owns is released with the selection: a name, a type condition, an argument list and a directive
+/// list hold *values* and *types*, never a selection, and both of those already carry their own
+/// iterative release. What they can still own is a node a caller stored in `S` or in `Span`, which
+/// no implementation of this trait can hand over — see [`Nested`]'s documentation and
+/// `al8n/smear#176`.
 ///
 /// The match has no wildcard arm even though this enum is `#[non_exhaustive]`, which it can do
 /// because the impl is inside the defining crate: a fourth variant is a compile error here rather
 /// than a silent return to recursing.
 // ── THE RANK EDGES, ASSERTED ────────────────────────────────────────────────────────────────────
 //
-// A selection hands over only the nested selection sets. Everything else it destructures is
-// dropped **in place**: the alias and the name are leaves; the arguments and directives hold
-// `InputValue` nodes; and an inline fragment's type condition holds a `Type` node. This dialect
-// therefore has edges into both lower trees.
+// A selection hands over only the nested selection sets. Everything else is dropped with it, **in
+// place**: the alias and the name are leaves; the arguments and directives hold `InputValue` nodes;
+// and an inline fragment's type condition holds a `Type` node. This dialect therefore has edges into
+// both lower trees.
 //
-// The invariant on `Nestable::into_children` says why that is allowed: a node of a *lower-ranked*
+// The invariant on `Nestable::unlink` says why that is allowed: a node of a *lower-ranked*
 // tree releases iteratively on its own, so dropping one here costs *this* release O(1) native
 // frames however deep it is — its recursive positions sit behind its own containers, not behind
 // this call. (A caller's own payload destructor is a separate cost that `Leaf` does not bound;
-// see `Nestable::into_children`.)
+// see `Nestable::unlink`.)
 //
 // Both directions are checked rather than trusted. One concrete instantiation each is enough:
 // `RANK` does not depend on the payload parameters.
@@ -106,23 +102,17 @@ impl<S, Span> Nestable for Selection<S, Span> {
   type Node = Self;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
     match self {
       Self::Field(field) => {
-        // span, alias, name, arguments, directives — dropped in place. The first three are
-        // leaves; the last two are rank-1 value nodes that release themselves iteratively.
-        let FieldComponents { selection_set, .. } = field.into_components();
-        if let Some(selection_set) = selection_set {
-          worklist.adopt(selection_set.into_selections().into_vec());
+        if let Some(set) = field.selection_set_mut() {
+          worklist.adopt(set.selections_mut().take());
         }
       }
       // A spread names a fragment; the selections it stands for are the fragment definition's.
       Self::FragmentSpread(_) => {}
       Self::InlineFragment(fragment) => {
-        // span, type_condition, directives — dropped in place. The directives are rank-1 value
-        // nodes; the type condition is a rank-1 type node in GraphQLx and a bare name in GraphQL.
-        let InlineFragmentComponents { selection_set, .. } = fragment.into_components();
-        worklist.adopt(selection_set.into_selections().into_vec());
+        worklist.adopt(fragment.selection_set_mut().selections_mut().take());
       }
     }
   }

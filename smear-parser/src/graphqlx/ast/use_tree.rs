@@ -235,13 +235,13 @@ impl<S, Span> Nestable for UseTree<S, Span> {
   type Node = Self;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
     // The span and the prefix are dropped in place, and both are leaves: a prefix holds a root, a
     // path, or a string source and its names, none of which owns a tree. The match has no wildcard
     // arm although the enum is `#[non_exhaustive]`, so a new kind is a compile error here.
-    match self.kind {
+    match &mut self.kind {
       UseTreeKind::Simple(_) | UseTreeKind::Glob => {}
-      UseTreeKind::Group(trees) => worklist.adopt(trees.into_vec()),
+      UseTreeKind::Group(trees) => worklist.adopt(trees.take()),
     }
   }
 }

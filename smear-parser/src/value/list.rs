@@ -49,6 +49,12 @@ impl<Value, Span, Container> List<Value, Span, Container> {
   pub fn into_values(self) -> Container {
     self.values
   }
+
+  /// The elements, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn values_mut(&mut self) -> &mut Container {
+    &mut self.values
+  }
 }
 
 impl<Value, Span, Container> AsSpan<Span> for List<Value, Span, Container> {

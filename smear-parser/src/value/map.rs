@@ -76,15 +76,12 @@ where
   type Node = Key::Node;
 
   #[inline]
-  fn into_children(self, worklist: &mut crate::value::Worklist<Self::Node>) {
-    // Both halves are `Nestable`, so both forward to the same worklist. That an entry can forward
-    // *twice* is one of the two things a sink buys over a returned answer — two halves that each
-    // hand over a container have no single answer that does not pour one into the other — and
-    // `value/nesting.rs`'s header measures the other. `Span` is released here rather than handed
-    // over, which is why `MapEntry::new` makes it a `Leaf` — on the same terms as `ObjectField`'s
+  fn unlink(&mut self, worklist: &mut crate::value::Worklist<Self::Node>) {
+    // Both halves are `Nestable`, so both forward to the same worklist. `Span` is released with the
+    // entry, which is why `MapEntry::new` makes it a `Leaf` — on the same terms as `ObjectField`'s
     // name and span slots (al8n/smear#176).
-    self.key.into_children(worklist);
-    self.value.into_children(worklist);
+    self.key.unlink(worklist);
+    self.value.unlink(worklist);
   }
 }
 
@@ -153,6 +150,12 @@ impl<Key, Value, Span, Container> Map<Key, Value, Span, Container> {
   #[inline]
   pub fn into_entries(self) -> Container {
     self.entries
+  }
+
+  /// The entries, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn entries_mut(&mut self) -> &mut Container {
+    &mut self.entries
   }
 }
 

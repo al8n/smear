@@ -134,6 +134,12 @@ impl<S, Span, Container> TypedObjectValue<S, Span, Container> {
   pub fn into_fields(self) -> Container {
     self.fields
   }
+
+  /// The fields, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn fields_mut(&mut self) -> &mut Container {
+    &mut self.fields
+  }
 }
 
 impl<S, Span, Container> AsSpan<Span> for TypedObjectValue<S, Span, Container> {
@@ -222,6 +228,12 @@ impl<S, Span> TypedValue<S, Span> {
   pub fn into_value(self) -> ConstInputValue<S, Span> {
     self.value
   }
+
+  /// The value, for the release to visit where it lies.
+  #[inline]
+  pub(crate) const fn value_mut(&mut self) -> &mut ConstInputValue<S, Span> {
+    &mut self.value
+  }
 }
 
 impl<S, Span> AsSpan<Span> for TypedValue<S, Span> {
@@ -304,6 +316,12 @@ impl<S, Span> ConstBlock<S, Span> {
   pub fn into_value(self) -> ConstInputValue<S, Span> {
     self.value.into_sole()
   }
+
+  /// Takes the value out and leaves the pointer empty, for a release.
+  #[inline]
+  pub(crate) fn take_value(&mut self) -> Option<ConstInputValue<S, Span>> {
+    self.value.take()
+  }
 }
 
 impl<S, Span> AsSpan<Span> for ConstBlock<S, Span> {
@@ -379,6 +397,12 @@ impl<S, Span> ParenValue<S, Span> {
   #[inline]
   pub fn into_value(self) -> ConstInputValue<S, Span> {
     self.value.into_sole()
+  }
+
+  /// Takes the value out and leaves the pointer empty, for a release.
+  #[inline]
+  pub(crate) fn take_value(&mut self) -> Option<ConstInputValue<S, Span>> {
+    self.value.take()
   }
 }
 
@@ -941,6 +965,12 @@ impl<S, Span> Expression<S, Span> {
   #[inline]
   pub fn into_operands(self) -> Nested<ConstInputValue<S, Span>> {
     self.operands
+  }
+
+  /// The operands, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn operands_mut(&mut self) -> &mut Nested<ConstInputValue<S, Span>> {
+    &mut self.operands
   }
 }
 

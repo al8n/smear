@@ -106,11 +106,11 @@ impl<S, Span, Ty> NestNode for TypeSystemItem<S, Span, Ty> {
 
 // ── THE RANK EDGES, ASSERTED ────────────────────────────────────────────────────────────────────
 //
-// An item hands over only a module's items. Everything else it holds is dropped **in place**: a
-// definition's directives and default values hold `ConstInputValue` nodes, its fields' and
+// An item hands over only a module's items. Everything else it holds is dropped with it, **in
+// place**: a definition's directives and default values hold `ConstInputValue` nodes, its fields' and
 // arguments' types hold `Type` nodes, and a `use` item holds a `UseTree`. Each of those is a node of
 // a lower-ranked tree with an iterative release of its own, so dropping one here costs this release
-// O(1) native frames however deep it is — the invariant on `Nestable::into_children`.
+// O(1) native frames however deep it is — the invariant on `Nestable::unlink`.
 //
 // One concrete instantiation each is enough: `RANK` does not depend on the payload parameters.
 const _: () = assert!(
@@ -138,16 +138,16 @@ impl<S, Span, Ty> Nestable for TypeSystemItem<S, Span, Ty> {
   type Node = Self;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
     // The match has no wildcard arm although the enum is `#[non_exhaustive]`, which it can do
     // because the impl is inside the defining crate: a fifth variant is a compile error here
     // rather than a silent return to recursing.
     match self {
-      // These arms hold no item, so they are released here. What they hold is a leaf or a node of
-      // a lower-ranked tree, which is what the assertions above check.
+      // These arms hold no item. What they hold is a leaf or a node of a lower-ranked tree, which is
+      // what the assertions above check.
       Self::Use(_) | Self::Const(_) | Self::Definition(_) | Self::Extension(_) => {}
       // span, description, name — dropped in place, all three leaves.
-      Self::Mod(module) => worklist.adopt(module.into_items().into_vec()),
+      Self::Mod(module) => worklist.adopt(module.items_mut().take()),
     }
   }
 }
@@ -227,6 +227,12 @@ impl<S, Span, Ty> ModDefinition<S, Span, Ty> {
   #[inline]
   pub fn into_items(self) -> Nested<TypeSystemItem<S, Span, Ty>> {
     self.items
+  }
+
+  /// The items, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn items_mut(&mut self) -> &mut Nested<TypeSystemItem<S, Span, Ty>> {
+    &mut self.items
   }
 }
 

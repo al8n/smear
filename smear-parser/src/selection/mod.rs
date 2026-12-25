@@ -301,6 +301,12 @@ impl<TypeCondition, Directives, SelectionSet, Span>
   pub const fn selection_set(&self) -> &SelectionSet {
     &self.selection_set
   }
+
+  /// The selection set, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn selection_set_mut(&mut self) -> &mut SelectionSet {
+    &mut self.selection_set
+  }
 }
 
 impl<TypeCondition, Directives, SelectionSet, Span> AsSpan<Span>
@@ -391,6 +397,12 @@ impl<Selection, Span, Container> SelectionSet<Selection, Span, Container> {
   #[inline]
   pub fn into_selections(self) -> Container {
     self.selections
+  }
+
+  /// The selections, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn selections_mut(&mut self) -> &mut Container {
+    &mut self.selections
   }
 }
 
@@ -500,6 +512,12 @@ impl<Alias, Name, Arguments, Directives, SelectionSet, Span>
   #[inline]
   pub const fn selection_set(&self) -> Option<&SelectionSet> {
     self.selection_set.as_ref()
+  }
+
+  /// The selection set, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn selection_set_mut(&mut self) -> Option<&mut SelectionSet> {
+    self.selection_set.as_mut()
   }
 }
 
