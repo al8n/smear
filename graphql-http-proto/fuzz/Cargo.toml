@@ -1,0 +1,56 @@
+[package]
+name = "graphql-http-proto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+default = ["assert-contracts"]
+# The rows' driver, which is compiled into this crate, checks the connection after every call
+# under a feature of this name in the crate it is compiled into.
+assert-contracts = ["graphql-http-proto/assert-contracts"]
+
+[dependencies]
+arbitrary = { version = "1.5.0", features = ["derive"] }
+libfuzzer-sys = "0.4.13"
+# What the rows' driver and its application are written over.
+bytes_1 = { package = "bytes", version = "1" }
+graphql-http-proto = { path = "..", features = ["std"] }
+graphql-proto = { path = "../../graphql-proto", features = ["std"] }
+smear-compiler = { path = "../../smear-compiler", features = ["std", "graphql"] }
+smear-parser = { path = "../../smear-parser", features = ["std", "graphql"] }
+
+[[bin]]
+name = "http_bytes"
+path = "fuzz_targets/http_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multipart_bytes"
+path = "fuzz_targets/multipart_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_script"
+path = "fuzz_targets/http_script.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws_script"
+path = "fuzz_targets/ws_script.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: it is built by nightly with a sanitizer, and no feature of its may reach the
+# repository's.
+[workspace]
