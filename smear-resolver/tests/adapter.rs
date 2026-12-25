@@ -115,7 +115,7 @@ impl Resolver for Shop {
 
 fn table<K>() -> Answers<Shop, K>
 where
-  K: Kind + smear_resolver::Holds<Vec<As<Day>>>,
+  K: Kind + smear_resolver::Holds<Parcel> + smear_resolver::Holds<Vec<As<Day>>>,
 {
   [object(
     "Parcel",
