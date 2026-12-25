@@ -1,0 +1,32 @@
+use ^::codegen::rust
+
+enum Color {
+  RED
+  GREEN
+}
+
+"What a request changes of a record: a field it leaves out is left alone, and a null clears it."
+input Patch @rust(presence: true) {
+  id: ID!
+  "A line about the record."
+  bio: String
+  count: Int
+  data: bytes
+  tags: [String!]
+  color: Color
+  parent: Patch
+  boxed: Color @heap
+  text: String @repr(lang: "rust", type: "String")
+  limit: Int = 10
+  note: String @rust(presence: false)
+}
+
+input Comparison<T> @rust(presence: true) {
+  eq: T
+  any: [T!]
+}
+
+input Filter {
+  count: Comparison<Int>
+  patch: Patch! = { id: "1", bio: null, count: 3 }
+}
