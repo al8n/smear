@@ -7,6 +7,10 @@ use std::{
 };
 
 use bytes_1::Bytes;
+use graphql_http_proto::{
+  App, ClassConfig, Handler, Principal, RequestContext, ResponseHeaderError, ResponseHeaders,
+  SchemaClass, SchemaSet, Ticket, UploadId, WriteLeaf,
+};
 use graphql_proto::{
   ArgumentSourceRef, FieldRequest, Leaf, Owned, SourceField,
   coerce::{Build, Input, InputKind, Literal, Refusal},
@@ -288,6 +292,16 @@ pub enum SourceStep {
   Fail(&'static str),
 }
 
+/// A header that the application adds to the response of an operation.
+pub struct Addition {
+  /// `begin`, or the name of the field whose resolver adds it.
+  pub at: &'static str,
+  pub name: String,
+  pub value: Vec<u8>,
+  /// What the application was told, once for each time that it added it.
+  pub told: Vec<Result<(), ResponseHeaderError>>,
+}
+
 /// `hello`, `big` and `tag` answer at once, and so does `ticks` with its event. `slow` and `write`
 /// wait, and so does each field that takes uploads.
 #[derive(Default)]
@@ -324,6 +338,16 @@ impl TestHandler {
       self.ran.push(op);
     }
   }
+
+  /// Adds the headers that a row has it add at `at`.
+  fn add_headers(&mut self, at: &str, cx: &RequestContext<TestApp>) {
+    for addition in self.adds.iter_mut().filter(|addition| addition.at == at) {
+      let headers = cx.response_headers();
+      let told = headers.and_then(|headers| headers.append(&addition.name, &addition.value));
+      addition.told.push(told);
+    }
+  }
+}
 
 type Cx<'c> = FieldCx<'c, Bytes, TestSpace, RequestContext<TestApp>>;
 

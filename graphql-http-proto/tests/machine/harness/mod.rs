@@ -7,6 +7,7 @@ mod clock;
 mod downloads;
 mod ends;
 mod event;
+mod headers;
 mod probe;
 mod socket;
 mod source;

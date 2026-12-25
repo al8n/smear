@@ -53,6 +53,8 @@ mod ids;
 mod options;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod request;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod response_headers;
 mod time;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod upload_passes;
@@ -101,6 +103,9 @@ pub use ids::{ExchangeId, PartId, UploadId};
   doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
 )]
 pub use request::UploadTable;
+#[cfg(all(feature = "std", target_has_atomic = "ptr"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "std", target_has_atomic = "ptr"))))]
+pub use response_headers::{ResponseHeaderError, ResponseHeaders};
 pub use time::{Instant, Now};
 
 /// The features this crate was compiled with, as constants the facade asserts against.
