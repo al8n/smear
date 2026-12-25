@@ -40,12 +40,16 @@
 //! [`InterfaceOptions`] turns the two off, or names them otherwise.
 //!
 //! A marker is an empty trait, with an impl for each Rust type whose definition lists it: an item of the
-//! tree's own, an interface's value enum, and the type a scalar or a `@repr(for:)` names.
+//! tree's own, an interface's value enum, and the type a scalar or a `@repr(for:)` names. One with type
+//! parameters is a generic trait, `trait Tag<X> {}`, implemented once for each Rust type and each list of
+//! arguments: `impl Tag<Option<i32>> for crate::Cents {}` for `scalar Cents implements Tag<Int>`.
 //!
 //! A getter that some object cannot answer from its own field is left out with a warning. Its limits:
 //!
-//! - a marker or an interface with type parameters is `smear::codegen::unsupported`, and so is a marker
-//!   on a built-in type;
+//! - a marker on a built-in type is `smear::codegen::unsupported`;
+//! - two entries of a marker with type parameters that can be one Rust trait for one Rust type are refused,
+//!   as far as the generator can read: `scalar Bag<T> implements Tag<T>` beside a scalar of the same path
+//!   at one type;
 //! - a generic object that implements an interface leaves it without a value enum, and `TYPENAME` of
 //!   one is its definition's name;
 //! - a method that two unrelated interfaces declare is ambiguous on a trait object that extends both,

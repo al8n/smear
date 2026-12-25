@@ -592,28 +592,11 @@ fn a_btree_key_through_a_parameter_orders_the_enum() {
 }
 
 #[test]
-fn a_bound_waits_for_part_3_and_map_key_is_dropped() {
+fn a_bound_of_map_key_is_dropped() {
   // `where K: MapKey` is dropped cleanly.
   let file = generate_parsed("type MapBox<K, V> where K: MapKey { m: HashMap<K, V>! }\n");
   let map_box = find_struct(app_items(&file), "MapBox");
   assert!(map_box.generics.where_clause.is_none());
-
-  // Any other bound (`where T: Node`) is `unsupported` in this release.
-  let analysis = analyze(&[(
-    "schema.graphqlx",
-    "interface Node { id: ID }\n\
-     type Held<T> where T: Node { item: T }\n",
-  )]);
-  let output = generate(&analysis, &waive_query_root());
-  assert!(output.file().is_none());
-  assert!(
-    output
-      .diagnostics()
-      .iter()
-      .any(|d| d.code() == DiagnosticKind::Unsupported.code()),
-    "{:#?}",
-    output.diagnostics()
-  );
 }
 
 struct InspectBounded {

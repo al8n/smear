@@ -97,3 +97,12 @@ interface Kept @marker
 "A marker that says of what a type is a tag."
 interface Tag<X> @marker
 
+type Coin implements Kept {
+  n: Int
+}
+
+scalar Bag<T> implements Tag<T> @extern(lang: "rust", type: "crate::Inline") where T: Kept
+
+type Purse {
+  coins: Bag<Coin>
+}

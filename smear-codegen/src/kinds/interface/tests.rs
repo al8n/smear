@@ -1527,3 +1527,174 @@ fn an_instantiation_has_the_default_that_is_one_of_its_values() {
   assert!(text.contains(header), "{text}");
 }
 
+/// The impls of the marker `Tag` among `items`, each as it is written but for `super::app::`, sorted.
+fn tags(items: &[Item]) -> Vec<String> {
+  let impls = items.iter().filter_map(|item| match item {
+    Item::Impl(item) => {
+      let (path, _) = item.trait_.as_ref()?;
+      let head = syn::ItemImpl {
+        attrs: Vec::new(),
+        ..item.clone()
+      };
+      let is_tag = path.segments.last()?.ident == "Tag";
+      is_tag.then(|| compact(&head).replace("super::app::", ""))
+    }
+    _ => None,
+  });
+  let mut impls: Vec<String> = impls.collect();
+  impls.sort_unstable();
+  impls
+}
+
+/// A scalar of the Rust type `ty`, with what stands before its directive.
+fn scalar(head: &str, ty: &str) -> String {
+  format!("scalar {head} @extern(lang: \"rust\", type: \"{ty}\")\n")
+}
+
+#[test]
+fn a_marker_with_parameters_is_implemented_once() {
+  let small = "smallvec::SmallVec";
+  let some = |ty: &str| format!("::core::option::Option<{ty}>");
+  let int = "::core::primitive::i32";
+  let bytes = "::packvec::Utf8Bytes";
+  let string = "::std::string::String";
+  let array = "[::core::primitive::u8;32]";
+  let one = |arg: &str, of: &str| format!("implTag<{arg}>for{of}{{}}");
+  let nullness = "::vitrina::Nullness<super::Scope>";
+  let bag = scalar("Bag<T> implements Tag<T>", small);
+  let rows: Vec<(String, Vec<String>)> = vec![
+    (
+      scalar("C implements Tag<Int> & Tag<String>", "crate::C"),
+      vec![one(&some(int), "crate::C"), one(&some(bytes), "crate::C")],
+    ),
+    (
+      scalar("A implements Tag<Int>", "String") + &scalar("B implements Tag<Int>", "String"),
+      vec![one(&some(int), string)],
+    ),
+    (
+      scalar("A implements Tag<Int>", "String") + &scalar("B implements Tag<Int!>", "String"),
+      vec![one(&some(int), string), one(int, string)],
+    ),
+    (
+      format!("{bag}{}", scalar("Sack<X> implements Tag<X>", small)),
+      vec![String::from("impl<A0>Tag<A0>forsmallvec::SmallVec<A0>{}")],
+    ),
+    (
+      scalar("Bag<T> implements Tag<T!>", small),
+      vec![format!(
+        "impl<A0:{nullness}>Tag<A0::NonNull>forsmallvec::SmallVec<A0>{{}}"
+      )],
+    ),
+    (
+      scalar("A implements Tag<Int>", "[u8; 32]") + &scalar("B implements Tag<Int>", "[u8; 32]"),
+      vec![one(&some(int), array)],
+    ),
+    (
+      scalar("A implements Tag<Int>", "[u8; 32]") + &scalar("B implements Tag<Int!>", "[u8; 32]"),
+      vec![one(&some(int), array), one(int, array)],
+    ),
+    (
+      format!(
+        "{bag}{}",
+        scalar("Raw implements Tag<String>", "smallvec::SmallVec<u8>")
+      ),
+      vec![
+        String::from("impl<A0>Tag<A0>forsmallvec::SmallVec<A0>{}"),
+        one(&some(bytes), "smallvec::SmallVec<::core::primitive::u8>"),
+      ],
+    ),
+    (
+      String::from("enum E implements Tag<E!> { X }\n"),
+      vec![one("E", "E")],
+    ),
+  ];
+  for (types, mut expected) in rows {
+    let output = run(&format!("interface Tag<X> @marker\n{types}"));
+    assert!(
+      codes(&output).is_empty(),
+      "{types}: {:#?}",
+      output.diagnostics()
+    );
+    expected.sort_unstable();
+    assert_eq!(tags(&parsed(&output).1), expected, "{types}");
+  }
+
+  // An impl that reads the non-null form carries the bound that the scalar states on it.
+  let output = run(
+    "interface Mark @marker\ninterface Tag<X> @marker\n\
+     scalar Bag<T> implements Tag<T!> @extern(lang: \"rust\", type: \"smallvec::SmallVec\") \
+     where T: Mark\n",
+  );
+  let (_, app) = parsed(&output);
+  let found = tags(&app);
+  let [found] = found.as_slice() else {
+    panic!("not one: {found:?}");
+  };
+  assert_eq!(
+    found.replace(",{}", "{}"),
+    format!(
+      "impl<A0:{nullness}>Tag<A0::NonNull>forsmallvec::SmallVec<A0>whereA0::NonNull:Mark{{}}"
+    )
+  );
+}
+
+#[test]
+fn two_impls_of_a_marker_that_can_be_one_are_refused() {
+  let small = "smallvec::SmallVec";
+  let bag = scalar("Bag<T> implements Tag<T>", small);
+  for (types, at, names) in [
+    (
+      format!(
+        "{bag}{}",
+        scalar("Raw implements Tag<u8!>", "smallvec::SmallVec<u8>")
+      ),
+      "Tag<u8!>",
+      "`Raw` and `Bag<T>` are one Rust type for some arguments",
+    ),
+    // `Two<Vec<X>, X>` has both.
+    (
+      scalar("M<A, B> implements Tag<[B]!>", "::t::Two")
+        + &scalar("N<B, A> implements Tag<B>", "::t::Two"),
+      "Tag<B>",
+      "`N<B, A>` and `M<A, B>` are one Rust type for some arguments",
+    ),
+    (
+      String::from("type P<A> implements Tag<A> & Tag<Int> { a: A }\n"),
+      "Tag<Int>",
+      "`P<A>` and `P<A>` are one Rust type for some arguments",
+    ),
+  ] {
+    let text = format!("interface Tag<X> @marker\n{types}");
+    let output = run(&text);
+    assert_eq!(codes(&output), ["smear::codegen::unsupported"], "{types}");
+    let (found, labelled, message) = report(&output, DiagnosticKind::Unsupported);
+    assert_eq!((found, labelled), (text.find(at), true), "{types}");
+    assert!(message.contains(names), "{message}");
+  }
+}
+
+#[test]
+fn a_bound_names_a_marker_with_parameters() {
+  let output = run("interface Tag<X> @marker\ntype W<T> where T: Tag<Int> { v: T! }\n");
+  let text = dense(&output);
+  assert!(
+    text.contains(&format!("structW<T>whereT:super::app::Tag<{I32}>")),
+    "{text}"
+  );
+}
+
+#[test]
+fn a_value_enum_has_the_markers_of_its_own_arguments() {
+  let output = run(
+    "interface Tag<X> @marker\ninterface S<T> implements Tag<T> { v: T }\n\
+     type A implements S<Int> & Tag<Int> { v: Int }\ntype Q { x: S<Int> }\n",
+  );
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  assert_eq!(
+    tags(&parsed(&output).1),
+    [
+      format!("implTag<{I32}>forA{{}}"),
+      format!("implTag<{I32}>forSIntValue{{}}"),
+    ]
+  );
+}

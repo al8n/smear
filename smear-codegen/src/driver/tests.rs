@@ -233,13 +233,17 @@ fn generation_is_deterministic() {
 
 #[test]
 fn an_error_anywhere_writes_no_file() {
-  let analysis = analyze(&[("schema.graphqlx", "interface Node<T> { v: T }\n")]);
+  let text = "type A implements MapKey { a: Int }\n";
+  let analysis = analyze(&[("schema.graphqlx", text)]);
+  let model = analysis.model();
+  let a = model.lookup(Namespace::Type, "^::app::A").expect("`A`");
+  let entry = model.def(a).implements()[0];
   let output = generate(&analysis, &waive_query_root());
   assert!(
     reports(
       &output,
       DiagnosticKind::Unsupported.code(),
-      type_location(&analysis, "Node")
+      model.type_expr(entry).location()
     ),
     "{:#?}",
     output.diagnostics()
