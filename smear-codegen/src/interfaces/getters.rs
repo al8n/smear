@@ -221,11 +221,8 @@ fn own_answer(tables: &Tables, render: &Render<'_>, field: MemberId) -> Result<A
     Lower::Option(inner) => (inner.as_ref(), true),
     _ => (recipe, false),
   };
-  if let Lower::Leaf(Leaf::Interface { def, .. }) = inner {
-    let path = render
-      .tree
-      .path_to(render.model, render.from, *def)
-      .ok_or_else(untyped)?;
+  if let Lower::Leaf(Leaf::Interface { def, args, .. }) = inner {
+    let path = render.trait_(*def, args).ok_or_else(untyped)?;
     let ty = if nullable {
       parse_quote!(::core::option::Option<&dyn #path>)
     } else {

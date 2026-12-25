@@ -4,7 +4,7 @@ use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
 
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
-  Def, DefId, Diagnostic, Member, MemberId, Model, ModuleId, SourceMap,
+  Def, DefId, DefKind, Diagnostic, Member, MemberId, Model, ModuleId, SourceMap, TyId, TypeExprId,
 };
 use syn::{Ident, Path, Type, ext::IdentExt};
 use tokora::diagnostic::Location;
@@ -228,7 +228,10 @@ impl<'w, 'a> PluginCx<'w, 'a> {
       tables: self.tables,
       def,
       layout: layouts.by_def.get(&def)?,
+      args: &[],
     })
+  }
+
   /// The value enum of `interface`, as the file holds it; `None` when this run writes none, and for an
   /// interface with type parameters, each of whose instantiations has one:
   /// [`value_enums`](Self::value_enums) answers those.
@@ -238,6 +241,29 @@ impl<'w, 'a> PluginCx<'w, 'a> {
     params.next().is_none().then(|| enums.next())?
   }
 
+  /// Each value enum of `interface` that the file holds: one for an interface with no parameter.
+  pub fn value_enums(
+    &self,
+    interface: DefId,
+  ) -> impl Iterator<Item = DefItem<'w, 'a>> + use<'w, 'a> {
+    let (schema, tables) = (self.model(), self.tables);
+    let of = self
+      .layouts
+      .values
+      .range((interface, 0)..=(interface, u32::MAX));
+    of.map(move |(&(def, at), layout)| {
+      let instance = tables.interfaces().instances(def).get(at as usize);
+      DefItem {
+        schema,
+        tables,
+        def,
+        field: None,
+        layout,
+        args: instance.map_or(&[], |instance| instance.args.as_slice()),
+      }
+    })
+  }
+
   /// The path from [`module`](Self::module) to the value enum of `interface`, wherever it is; `None`
   /// when it has none, and for an interface with type parameters. [`path_to`](Self::path_to) answers the
   /// trait's.
@@ -245,6 +271,10 @@ impl<'w, 'a> PluginCx<'w, 'a> {
     self.cx.value_path(interface)
   }
 
+  /// The path of the value enum that a position of the interface type `ty` holds, its `!` aside, as
+  /// [`GenCx::value_path_at`](crate::GenCx::value_path_at) answers it.
+  pub fn value_path_at(&self, ty: TyId) -> Option<Path> {
+    self.cx.value_path_at(ty)
   }
 
   /// Whether what this plugin adds to an item stands on `def`'s: this run writes the item, or its
@@ -318,10 +348,16 @@ pub struct DefItem<'w, 'a> {
   tables: &'w Tables,
   def: DefId,
   layout: &'w Layout<'w>,
+  args: &'w [TyId],
 }
 
 impl<'w, 'a> DefItem<'w, 'a> {
-  /// The definition.
+  /// The arguments that a value enum is for, as the schema writes them; empty for every other item. A `!`
+  /// that Rust does not show is as the first such type writes it.
+  pub const fn args(&self) -> &'w [TyId] {
+    self.args
+  }
+
   pub fn def(&self) -> Def<'a> {
     self.schema.def(self.def)
   }
@@ -486,6 +522,10 @@ fn ident(item: &ItemModel) -> &Ident {
 /// The item the file holds for each definition that has one, read once off the layout owner's items.
 pub(crate) struct Layouts<'w> {
   by_def: BTreeMap<DefId, Layout<'w>>,
+  /// The value enum of each instance of an interface that has one here.
+  values: BTreeMap<(DefId, u32), Layout<'w>>,
+  /// The struct of each field's arguments.
+  arguments: BTreeMap<MemberId, Layout<'w>>,
 }
 
 /// One definition's item, and the member each of its fields or variants came from, in order.

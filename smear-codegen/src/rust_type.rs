@@ -340,8 +340,13 @@ pub(crate) enum Leaf {
   Set { kind: SetKind, member: Rc<Lower> },
   /// A generated item (struct or enum), with its type arguments when generic.
   Generated { def: DefId, args: Vec<Rc<Lower>> },
-  /// The value enum of an interface, with the interface's type arguments when it is generic.
-  Interface { def: DefId, args: Vec<Rc<Lower>> },
+  /// An interface, with its type arguments when it is generic, and which of its instances' value enums
+  /// the position holds: none for an interface's own field, whose getter lends a trait object.
+  Interface {
+    def: DefId,
+    args: Vec<Rc<Lower>>,
+    instance: Option<u32>,
+  },
   /// A type parameter of the enclosing generic definition (`T` or `T::NonNull`).
   Param {
     def: DefId,

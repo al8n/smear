@@ -159,7 +159,8 @@ struct Claims<'e, 't> {
   tables: &'t Tables,
   index: Index,
   names: BTreeMap<(Option<ModuleId>, Space, String), Holder<'e>>,
-  associated: BTreeMap<(DefId, String), Holder<'e>>,
+  /// A value enum's are by its interface and the instance.
+  associated: BTreeMap<((Whose, u32), String), Holder<'e>>,
 }
 
 /// Reports each name that two generators give in one scope, when one of the two is a plugin, and
@@ -258,7 +259,11 @@ impl<'e> Claims<'e, '_> {
       Item::Enum(item) if emitted.by == By::Owner => {
         // `Grade::A` is the variant, whatever else has the name.
         if let Some(def) = emitted.def
-          && self.tables.rust_name(def) == Some(&item.ident)
+          && let Some(at) = self
+            .tables
+            .names()
+            .instance(def, &item.ident)
+            .or_else(|| (self.tables.rust_name(def) == Some(&item.ident)).then_some(0))
         {
           for variant in &item.variants {
             let key = (def, unraw(&variant.ident));
@@ -300,7 +305,13 @@ impl<'e> Claims<'e, '_> {
   }
 
   /// Claims `name` for `emitted`, an inherent `impl` of `def`'s item.
-  fn claim_method(&mut self, cx: &mut Cx<'_>, def: DefId, name: &Ident, emitted: &'e Emitted) {
+  fn claim_method(
+    &mut self,
+    cx: &mut Cx<'_>,
+    (whose, at): (Whose, u32),
+    name: &Ident,
+    emitted: &'e Emitted,
+  ) {
     let model = cx.model();
     let other = match self.associated.entry((def, unraw(name))) {
       Entry::Vacant(slot) => {

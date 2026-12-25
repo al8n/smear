@@ -45,6 +45,8 @@ pub(crate) mod number;
 mod type_default;
 
 use type_default::Leaned;
+pub(crate) use type_default::{fixed_default, is_fixed, own_default, type_default, writes_default};
+
 /// How many defaults that may leave something out in their turn one expression writes for what its
 /// literals leave out: each may name the next twice, and the expression would double at each.
 const MAX_LEFT: usize = 1024;
@@ -994,12 +996,17 @@ fn dispatch_leaf(
     Leaf::Generated { def, args } => {
       dispatch_generated(cx, value_id, *def, args, work, results, calls)
     }
-    Leaf::Param { .. } | Leaf::Interface { .. } => Err(unlowered_value(model, value_id)),
+    Leaf::Interface { def, instance, .. } => {
+      dispatch_implementor(cx, value_id, *def, instance.unwrap_or_default(), work)
+    }
+    Leaf::Param { .. } => Err(unlowered_value(model, value_id)),
     Leaf::Routed(route) => {
       results.push(lower_routed(cx, value_id, route)?);
       Ok(())
     }
   }
+}
+
 /// An empty `Vec`, asked for at `at`.
 fn empty_vec(cx: &GenCx<'_, '_>, at: Location) -> Result<ValueResult, Refused> {
   let Some(vec_path) = cx.tables().tree().heap(Heap::Vec) else {

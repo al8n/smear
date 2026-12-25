@@ -194,7 +194,8 @@ impl Boxes {
     // By `DefId::get()`: `Some` iff the definition is a node.
     let mut nodes: Vec<Option<Node>> = (0..def_count).map(|_| None).collect();
     for id in model.defs() {
-      if interfaces.has_value(id) {
+      // One node for all the instances of an interface: it may box a field that no one of them asks for.
+      if interfaces.enums(id).next().is_some() {
         let implementors = interfaces.implementors(id);
         let held = implementors.iter().map(|&(object, _)| object).collect();
         nodes[id.get() as usize] = Some(Node::Open(held));

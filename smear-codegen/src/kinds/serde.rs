@@ -250,14 +250,24 @@ fn check_members(cx: &mut GenCx<'_, '_>, def: Def<'_>) {
   }
 }
 
-/// Reports each object after the first of its schema name among those the value enum of the
+/// Reports each object after the first of its schema name among those that one value enum of the
 /// interface `def` holds, at that object, or at the interface where the object is another tree's.
 pub(crate) fn check_implementors(cx: &mut GenCx<'_, '_>, def: Def<'_>) {
   let (model, tables) = (cx.model(), cx.tables());
   let mut tags = BTreeSet::new();
-  for &(object, _) in tables.interfaces().implementors(def.id()) {
+  let enums = tables.interfaces().enums(def.id());
+  let held = enums.flat_map(|(at, instance)| {
+    let objects = instance.implementors.iter();
+    objects.map(move |&(object, _)| (at, object))
+  });
+  let mut current = 0;
+  for (at, object) in held {
     #[cfg(test)]
     crate::steps::tick();
+    if at != current {
+      tags.clear();
+      current = at;
+    }
     let held = model.def(object);
     let at = match tables.disposition(object) {
       Disposition::Emit(_) => held.location(),

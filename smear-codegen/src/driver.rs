@@ -32,6 +32,7 @@ use crate::{
     Interfaces,
     apart::{Apart, Marks},
     getters::{self, Getters},
+    instances, meet,
     places::ThroughInterfaces,
   },
   kinds::{
@@ -458,6 +459,15 @@ impl Tables {
     self.trait_args.get(&at).map_or(&[], Vec::as_slice)
   }
 
+  /// What the instance `at` of `interface` passes for its type parameters: `None` when a type is missing,
+  /// which was reported.
+  pub(crate) fn instance_args(&self, interface: DefId, at: u32) -> Option<&[Rc<Lower>]> {
+    let instance = self.interfaces.instances(interface).get(at as usize)?;
+    let args = self.instance_args.get(&(interface, at));
+    let args = args.map_or(&[][..], Vec::as_slice);
+    (args.len() == instance.args.len()).then_some(args)
+  }
+
   /// The path to the trait that the bound or the entry written at `at` names, `of`'s, with its arguments
   /// as the module `render` writes for spells them; `None` when a name or a type is missing, which was
   /// reported.
@@ -654,9 +664,14 @@ fn mark_defaults(field_types: &mut BTreeMap<MemberId, RustType>, defaultable: &D
       Lower::Box(inner) => inner.as_ref(),
       other => other,
     };
-    if let Lower::Leaf(Leaf::Generated { def, .. }) = held
-      && defaultable.has(*def)
-    {
+    let has = match held {
+      Lower::Leaf(Leaf::Generated { def, .. }) => defaultable.has(*def),
+      Lower::Leaf(Leaf::Interface { def, instance, .. }) => {
+        instance.is_some_and(|at| defaultable.has_at(*def, at))
+      }
+      _ => false,
+    };
+    if has {
       rust_type.set_default(true);
     }
   }
@@ -749,8 +764,21 @@ pub(crate) fn is_own(item: &syn::Item, name: &Ident) -> bool {
   }
 }
 
-/// The first thing an emitted object, input object, union or enum needs that no stage recorded: where, and
-/// what. Each stage reports why it records nothing, so what this answers is only told when no error
+/// The type that `item` is an inherent `impl` of, when it is named by its name alone.
+pub(crate) fn self_name(item: &syn::ItemImpl) -> Option<&Ident> {
+  match item.self_ty.as_ref() {
+    Type::Path(path)
+      if item.trait_.is_none()
+        && path.qself.is_none()
+        && path.path.leading_colon.is_none()
+        && path.path.segments.len() == 1 =>
+    {
+      path.path.segments.first().map(|segment| &segment.ident)
+    }
+    _ => None,
+  }
+}
+
 /// The first thing an emitted definition needs that no stage recorded: where, and what. Each stage reports why it records nothing, so what this answers is only told when no error
 /// was reported.
 fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
@@ -1026,9 +1054,8 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       &rust_attrs,
       self.options,
     );
-    // What each interface has beside its trait, and the names of that, which the definitions' come
-    // before.
-    let interfaces = Interfaces::build(
+    // Which interfaces have a trait here, and what lists them.
+    let mut interfaces = Interfaces::build(
       model,
       &outline,
       routes.seen_by(Reader::Run),
@@ -1071,6 +1098,12 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       &sizes,
       derives_keys,
     );
+    // What each interface has beside its trait, one value enum for each instantiation, and the names of
+    // that, which the definitions' come before.
+    let routed = routes.seen_by(Reader::Run);
+    let named = instances::named(model, &outline, &interfaces, &generics, routed, &sizes);
+    interfaces.instantiate(model, &generics, named);
+    names.derive(cx, scopes, &outline, &interfaces, &rust_attrs, self.options);
     let by_name = members_by_name(model, &names, &outline);
     let members = Members::build(model, &outline, &rust_attrs);
     let mut tables = Box::new(Tables {
