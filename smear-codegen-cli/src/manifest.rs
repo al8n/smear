@@ -362,6 +362,9 @@ fn options(written: &RawOutput, mistakes: &mut Mistakes<'_>) -> CodegenOptions {
   if let Some(display) = written.display {
     options = options.with_display(display);
   }
+  if let Some(read) = written.default_directive_read {
+    options = options.with_default_directive_read(read);
+  }
   if let Some(serde) = &written.serde {
     options = options.with_serde(Some(self::serde(serde, mistakes)));
   }
@@ -463,13 +466,6 @@ fn interfaces(written: &RawInterfaces, mistakes: &mut Mistakes<'_>) -> Interface
   if let Some(on) = written.value_enum {
     interfaces = interfaces.with_value_enum(on);
   }
-  let suffix = |suffix: &str| {
-    !suffix.is_empty()
-      && suffix
-        .bytes()
-        .all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
-  };
-  let what = "one or more ASCII letters, digits or `_`";
   if let Some(ext) = &written.ext_suffix
     && let Some(ext) = mistakes.checked(ext, "ext-suffix", suffix, what)
   {
@@ -572,6 +568,7 @@ struct RawOutput {
   default_impls: Option<bool>,
   schema_defaults: Option<bool>,
   display: Option<bool>,
+  default_directive_read: Option<bool>,
   serde: Option<RawSerde>,
 }
 

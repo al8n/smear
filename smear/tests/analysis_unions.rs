@@ -2701,3 +2701,54 @@ fn a_unions_default_is_read_in_line_with_its_length() {
     )
   });
 }
+
+/// Each member's name in the OneOf input object that an input union is in GraphQL, by what the
+/// schema writes.
+#[test]
+fn a_member_names_a_field_of_a_one_of() {
+  let text = "use ~::geo::Point as Place\nuse ^::core::i32 as Count\ntype Whole = Int\n\
+              input ByName { name: String }\ninput by_city { a: Int }\ninput URLFilter { a: Int }\n\
+              input UserID { a: Int }\ninput V2Row { a: Int }\ninput _1 { a: Int }\n\
+              input Page<T> { of: T }\nmod geo { input Point { x: Int } }\n\
+              type Key = i32\nmod own { scalar Float }\n\
+              union Graphql = Int | Float | Boolean | String | ID\n\
+              union Rust = i32 | f64 | bool | string | id\n\
+              union Path = ^::core::i32\nunion Aliased = Key\nunion Imported = Count\n\
+              union Others = ~::own::Float | [f64] | Page<bool> | Page<Page<i32>> | u8 | f32 | bytes\n\
+              union U = Int | u64 | ID | ByName | by_city | URLFilter | UserID | V2Row | _1\n\
+                | [Int!] | [[Place]] | Page<ByName> | Page<[Int]> | Place | [Whole]\n\
+              union G<T> = ByName | Page<T>\n";
+  let analysis = analyze_free(text);
+  let model = analysis.model();
+  let keys = |name: &str| -> Vec<Option<String>> {
+    let def = model.lookup(Namespace::Type, name).expect("the union");
+    model
+      .def(def)
+      .union_members()
+      .iter()
+      .map(|&member| union_member_key(model, member))
+      .collect()
+  };
+  let expected = [
+    Some("int"),
+    Some("u64"),
+    Some("id"),
+    Some("byName"),
+    Some("byCity"),
+    Some("urlFilter"),
+    Some("userId"),
+    Some("v2Row"),
+    None,
+    Some("intList"),
+    Some("placeListList"),
+    Some("pageByName"),
+    Some("pageIntList"),
+    Some("place"),
+    Some("wholeList"),
+  ];
+  assert_eq!(
+    keys("^::app::U"),
+    expected.map(|key: Option<&str>| key.map(String::from))
+  );
+  assert_eq!(keys("^::app::G"), [Some(String::from("byName")), None]);
+

@@ -3,7 +3,9 @@
 
 use std::{collections::BTreeSet, fmt::Display};
 
-use smear_compiler::graphqlx::{Def, DefKind, Diagnostic, MemberId, TypeExpr, TypeExprKind};
+use smear_compiler::graphqlx::{
+  Def, DefKind, Diagnostic, MemberId, TyKind, TypeExpr, union_member_key,
+};
 use syn::{Attribute, ExprPath, Ident, ext::IdentExt, parse_quote};
 use tokora::diagnostic::Location;
 use vitrina_codegen::{FieldIdent, StructModel};
@@ -11,6 +13,8 @@ use vitrina_codegen::{FieldIdent, StructModel};
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, SerdeOptions,
   kinds::ctor::Start,
+  names::spelled,
+  outline::Whose,
   rust_type::{Leaf, Lower},
   values::holds_literal_at_param,
   walk::{Disposition, Kind},

@@ -287,7 +287,17 @@ pub(crate) struct RawArgument {
   /// Where its name is written.
   pub(crate) name: Location,
   /// Its value.
-  pub(crate) tree: u32,
+  pub(crate) given: Given,
+}
+
+/// What an application gives one argument.
+#[derive(Clone, Copy)]
+pub(crate) enum Given {
+  /// The value of this tree, read against the argument's type.
+  Read(u32),
+  /// This tree as it is written. It is read elsewhere, as the default of the field that the
+  /// application stands on.
+  Quoted(u32),
 }
 
 /// Every written value, as lowering reads it.

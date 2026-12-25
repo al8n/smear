@@ -30,6 +30,8 @@ pub(crate) struct PackageView<'a> {
   pub(crate) dependencies: Vec<&'a [u8]>,
   /// The integer provider, if one was selected.
   pub(crate) integers: Option<&'a IntegerProvider>,
+  /// The name of its directive that states a field's default, if it names one.
+  pub(crate) default_directive: Option<&'a [u8]>,
 }
 
 /// One file, as the analysis reads it.
@@ -70,6 +72,7 @@ impl<'a> PackageView<'a> {
       files,
       dependencies,
       integers: package.integers(),
+      default_directive: package.default_directive(),
     }
   }
 }
@@ -92,6 +95,7 @@ fn built_in(package: &BuiltIn) -> PackageView<'static> {
     files,
     dependencies: Vec::new(),
     integers: None,
+    default_directive: None,
   }
 }
 
@@ -178,6 +182,7 @@ fn compare_packages(a: &PackageView<'_>, b: &PackageView<'_>) -> Ordering {
     .then_with(|| layout_rank(a.layout).cmp(&layout_rank(b.layout)))
     .then_with(|| a.tier.cmp(&b.tier))
     .then_with(|| compare_integers(a.integers, b.integers))
+    .then_with(|| a.default_directive.cmp(&b.default_directive))
     .then_with(|| a.dependencies.cmp(&b.dependencies))
     .then_with(|| compare_file_lists(&a.files, &b.files))
 }

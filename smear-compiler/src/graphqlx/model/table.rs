@@ -200,6 +200,8 @@ pub(super) struct DefRow {
   /// A directive definition's locations, in the model's location pool.
   pub(super) locations: Run,
   pub(super) repeatable: bool,
+  /// Whether an application of the directive states the default of the field it stands on.
+  pub(super) states_default: bool,
   /// The tier it requires: `Core` until the tier phase computes it.
   pub(super) tier: Tier,
   /// Whether only compile-time metadata reaches it: `false` until the tier phase computes it.
