@@ -306,6 +306,17 @@ where
   M: DiagnosticSource,
   A: Alloc,
 {
+  /// A root of the kind `root`, and all of `text` as one token of the kind `gap`.
+  #[cold]
+  #[inline(never)]
+  fn undivided(text: &str, root: u16, gap: u16) -> rowan_0_17::GreenNode {
+    use rowan_0_17::{GreenNode, GreenToken, NodeOrToken, SyntaxKind};
+
+    let token =
+      (!text.is_empty()).then(|| NodeOrToken::Token(GreenToken::new(SyntaxKind(gap), text)));
+    GreenNode::new(SyntaxKind(root), token)
+  }
+
   let gap = cst.profile().gap_kind();
   let (green, emitter) = cst.finish_partial(root);
   let mut diagnostics = emitter.collect_diagnostics();
@@ -325,19 +336,6 @@ where
   }
   let parse = Parse::from_parts(green, diagnostics, emitter.refused_errors());
   (parse, emitter, refusal)
-}
-
-/// The tree of `text` without nodes: a root of the kind `root`, and all of the text as one token of the
-/// kind `gap`.
-#[cfg(any(feature = "graphql", feature = "graphqlx"))]
-#[cold]
-#[inline(never)]
-fn undivided(text: &str, root: u16, gap: u16) -> rowan_0_17::GreenNode {
-  use rowan_0_17::{GreenNode, GreenToken, NodeOrToken, SyntaxKind};
-
-  let token =
-    (!text.is_empty()).then(|| NodeOrToken::Token(GreenToken::new(SyntaxKind(gap), text)));
-  GreenNode::new(SyntaxKind(root), token)
 }
 
 /// An emitter that gives what it has kept.

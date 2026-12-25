@@ -3896,15 +3896,16 @@ fn site_answer(text: &str, root: Root) -> (bool, String) {
   )
 }
 
-/// The two call families [`SITES`] maps, as the census reads them out of the source.
+/// The two call families [`SITES`] maps, as the census reads them out of the source: the dialect's own,
+/// behind a space. The shared ones stand behind a path, `crate::lossless::recover::`.
 const FAMILIES: [(&str, &[&str]); 2] = [
-  ("report", &["recover::report_unexpected::<"]),
+  ("report", &[" recover::report_unexpected("]),
   (
     "unclosed",
     &[
-      "recover::unclosed_list::<",
-      "recover::unclosed_object::<",
-      "recover::unclosed_parens::<",
+      " recover::unclosed_list(",
+      " recover::unclosed_object(",
+      " recover::unclosed_parens(",
     ],
   ),
 ];
@@ -3929,8 +3930,8 @@ const UNWITNESSED: &[(&str, &str)] = &[
 
 #[test]
 fn every_report_and_build_site_has_a_measured_answer() {
-  // The census, per file and family: `grep -c 'recover::report_unexpected::<'` and the three
-  // `recover::unclosed_*::<` spellings over the code lines of `graphql/lossless/*.rs`.
+  // The census, per file and family: `grep -c ' recover::report_unexpected('` and the three
+  // ` recover::unclosed_*(` spellings over the code lines of `graphql/lossless/*.rs`.
   let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../smear-parser/src/graphql/lossless");
   let mut in_source: BTreeMap<(String, &str), usize> = BTreeMap::new();
   for entry in std::fs::read_dir(&dir).expect("the lossless sources are readable") {

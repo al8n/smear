@@ -448,6 +448,7 @@ mod lossless {
   /// second and for the root, and is not charged for again. So `B` is read from a budget of nine on.
   ///
   /// Below that the parse ends in front of the item that the budget refuses, and says so once, there.
+  /// What it never read stands behind the last token, in the node of that one.
   #[test]
   fn a_budget_that_runs_out_while_a_skip_is_scanned_again_ends_the_parse_there() {
     for (max, junk) in [
@@ -455,8 +456,8 @@ mod lossless {
       (3, &[][..]),
       // It has met it, and was taken back: the hole stands, and what was read behind it is junk of
       // its own.
-      (4, &["(((", "}"][..]),
-      (6, &["(((", "}", ")", ")"][..]),
+      (4, &["(((", "}))scalar B"][..]),
+      (6, &["(((", "}", ")", ")scalar B"][..]),
     ] {
       for (root, parse) in replayed(max) {
         let at = format!("at the {root} root under {max}");
