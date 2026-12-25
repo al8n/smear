@@ -1834,6 +1834,51 @@ fn constant_and_expression_values_walk_preorder_left_to_right() {
   assert_eq!(log.events, expected);
 }
 
+/// A union's own default is walked under its definition, whatever it holds: the value of the union
+/// among its members, the value of that, and the value itself, each at `Site::TypeDefault`.
+#[test]
+fn a_unions_default_is_walked_down_to_what_it_holds() {
+  use smear::analysis::graphqlx::{Namespace, Options, Package, SourceFile, analyze};
+
+  let root = Package::new("app", Layout::Flat, Tier::Std).with_files([SourceFile::new(
+    "schema.graphqlx",
+    "union Inner = i32 | string\nunion Outer = Inner | bool = Inner(42)\n\
+     type Query { ok: Outer }\n",
+  )]);
+  let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+
+  /// The values reached.
+  #[derive(Default)]
+  struct Values {
+    /// Each, with its site.
+    reached: Vec<(Option<Site>, ValueId)>,
+  }
+  impl Visitor for Values {
+    fn value(&mut self, cx: &mut Cx<'_>, value: ValueId) {
+      self.reached.push((cx.site(), value));
+    }
+  }
+  let mut values = Values::default();
+  assert!(visit(&analysis, Packages::Root, &mut values).is_empty());
+
+  let model = analysis.model();
+  let outer = model
+    .lookup(Namespace::Type, "^::app::Outer")
+    .expect("`Outer` is declared");
+  let mut expected: Vec<(Option<Site>, ValueId)> = Vec::new();
+  let mut next = model.def(outer).default();
+  while let Some(value) = next {
+    expected.push((Some(Site::TypeDefault), value));
+    next = match model.value(value).kind() {
+      ValueKind::Variant(variant) => variant.value(),
+      _ => None,
+    };
+  }
+  assert_eq!(expected.len(), 3);
+  assert_eq!(values.reached, expected);
+}
+
 // Every type this file's walk adds may cross threads.
 const _: () = {
   const fn assert_send_sync<T: Send + Sync>() {}

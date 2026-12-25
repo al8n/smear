@@ -823,6 +823,7 @@ pub(crate) fn coerce(
       }
     }
     coercion.refusing = false;
+    coercion.own_default(def);
   }
   coercion.owner = None;
   let count = coercion.builder.schema_applications().len();
@@ -2581,6 +2582,29 @@ impl<'p> Coercion<'_, 'p, '_> {
       if let Some(&application) = self.builder.member_applications(member).get(at) {
         self.application(application);
       }
+    }
+  }
+
+  /// The value of `def`'s own default, when it writes one, against `def`'s own type, non-null. One
+  /// a GraphQL built-in that the root package replaces writes is refused: its default is the
+  /// language's.
+  fn own_default(&mut self, def: DefId) {
+    let Some(&tree) = self.raw.def_defaults.get(&def) else {
+      return;
+    };
+    let reading = self.definition_reading(def, tree);
+    if self.builder.def_origin(def) == Some(Origin::BuiltIn) {
+      if let Some(value) = self.refused_default(def, reading) {
+        self.builder.set_def_default(def, value);
+      }
+      return;
+    }
+    let opens = self.is_of_empties(tree);
+    if let Some(value) = self.value(reading, Mode::Written(Site::Default), opens) {
+      self.builder.set_def_default(def, value);
+    }
+    if !self.refused_everywhere(tree, reading.ty()) {
+      self.record(reading, Site::Default);
     }
   }
 
@@ -6711,7 +6735,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     while let Some(next) = self.next(&mut merge) {
       let (field, default) = match next {
         Next::Set(set) => {
-          let task = self.entry_task(making, def, set, alone, env);
+          let task = self.entry_task(making, tree, def, set, alone, env);
           self.stack.push(task);
           continue;
         }
@@ -6719,9 +6743,6 @@ impl<'p> Coercion<'_, 'p, '_> {
           field,
           tree: default,
         }) => (field, default),
-      };
-      let Some(default_tree) = self.raw.trees.get(default as usize).copied() else {
-        continue;
       };
       // A default lowering refused is read under no type arguments, as a written argument lowering
       // refused is: one row of the type its field is written with, which fits, no type rebuilt for
@@ -6818,11 +6839,11 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// The task that makes the value of `set`, a field an object literal of the input object `def`,
-  /// made as `making` says, sets, and its entry, now open: the field's value against its type under
-  /// `env`; or, for `null`, one unresolved row when the field is required there, or when it is the
-  /// one field, `alone`, of a OneOf input object's literal. A type that cannot be built under `env`
-  /// makes the value one unresolved row, typed with the type the field is written with.
+  /// The task that makes the value of `set`, a field an object literal of `tree`, made against
+  /// `def` as `making` says, sets, and its entry, now open: the field's value against its type under
+  /// `env`, which may be no `null` when the field is required there, or when it is the one field,
+  /// `alone`, of a OneOf input object's literal. A type that cannot be built under `env` makes the
+  /// value one unresolved row, typed with the type the field is written with.
   fn entry_task(
     &mut self,
     making: Making,
@@ -8355,7 +8376,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       MismatchContext::Value => "typed literals do not widen or convert",
       MismatchContext::Collection(Collection::Set) => "a set is written `set!{ … }`",
       MismatchContext::Collection(Collection::Map) => "a map is written `map!{ key => value }`",
-      MismatchContext::Byte => "",
+      MismatchContext::Byte | MismatchContext::Tie(_) | MismatchContext::NameTie(_) => "",
     };
     if actual_name == expected {
       format!(
@@ -8371,6 +8392,14 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// more than one member of a union, if any.
   fn suffixed_mismatch_help(&mut self, key: Reading) -> Option<String> {
     let mismatch = *self.mismatches.get(&key)?;
+    match mismatch.context {
+      MismatchContext::Tie(tie) => {
+        let tree = self.tree_of(mismatch.node)?;
+        return Some(self.tied_help(mismatch.node, tree, tie));
+      }
+      MismatchContext::NameTie(tie) => return Some(self.name_tie_help(mismatch.node, tie)),
+      MismatchContext::Value | MismatchContext::Byte | MismatchContext::Collection(_) => {}
+    }
     let raw = self.raw.nodes.get(mismatch.node as usize).copied()?;
     let actual = self.literal_suffix(mismatch.node, mismatch.source)?;
     let literal = Excerpt(self.raw.text(mismatch.source, raw.span));

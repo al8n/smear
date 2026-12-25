@@ -197,6 +197,26 @@ impl Coercion<'_, '_, '_> {
     self.is_env_open(read) && self.open_head_under(node)
   }
 
+  /// Whether a head at `node`, or under it, or a path that may name a type, is not known where
+  /// `read` reads it.
+  pub(super) fn is_unknown_under(&self, node: u32, read: TreeRead) -> bool {
+    self.is_env_open(read) && self.names_parameter_under(node)
+  }
+
+  /// The type that `node` names where a type is wanted, when it is the bare name of a type
+  /// parameter of its tree's owner: the argument that what `read`'s tree is read under gives the
+  /// parameter, nullable, or the parameter itself where it is read as it is written. `None` for any
+  /// other node.
+  pub(super) fn path_argument(&mut self, node: u32, read: TreeRead) -> Option<TyId> {
+    self.raw.open_paths.binary_search(&node).ok()?;
+    let RawKind::Path(row) = self.kind(node) else {
+      return None;
+    };
+    let index = self.raw.paths.get(row as usize)?.param?;
+    let argument = *self.builder.ty_args(read.env.0?).get(index as usize)?;
+    Some(self.builder.intern_nullness(argument, false))
+  }
+
   /// Whether a head at `node`, or under it, names a type parameter still where `read` reads it. An
   /// environment that names one says all the same what others are: under `Pair<A, string>` a head
   /// that is `Pair`'s second type parameter is known.
@@ -353,6 +373,22 @@ impl Coercion<'_, '_, '_> {
         .trees
         .get(tree as usize)
         .is_some_and(|tree: &RawTree| self.open_head_under(tree.root))
+  }
+
+  /// Whether a head of the tree `tree`, or a path of it that may name a type, names a type
+  /// parameter: the tree reads differently at each instantiation of its owner.
+  pub(super) fn names_parameter_in(&self, tree: u32) -> bool {
+    !(self.raw.open_heads.is_empty() && self.raw.open_paths.is_empty())
+      && self
+        .raw
+        .trees
+        .get(tree as usize)
+        .is_some_and(|tree: &RawTree| self.names_parameter_under(tree.root))
+  }
+
+  /// Whether a head at `node`, or under it, or a path that may name a type, names a type parameter.
+  fn names_parameter_under(&self, node: u32) -> bool {
+    self.open_head_under(node) || self.one_under(&self.raw.open_paths, node)
   }
 
   /// The nodes of the tree `tree` whose heads name a type parameter, in order.

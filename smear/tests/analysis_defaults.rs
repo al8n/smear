@@ -4162,6 +4162,27 @@ fn four_doors() {
   }
 }
 
+/// A list a type is written for is read there, though a list of it is expected: what its object
+/// leaves out is asked for as if the type were not written.
+#[test]
+fn a_list_in_a_lone_value_leaves_out_what_its_object_does() {
+  for (field, given) in [("i32!", true), ("id!", false)] {
+    for value in ["{}", "Items({})", "Item {}"] {
+      let analysis = analyze_text(&format!(
+        "type Items = [Item]\ntype Item {{ x: {field} }}\n\
+         type Holder {{ items: [[Item]] = {value} }}\ntype Query {{ h: Holder! }}\n"
+      ));
+      let model = analysis.model();
+      assert_eq!(
+        model.ty(field_ty(model, "Query", "h")).has_default(),
+        given,
+        "{field}, {value}: {:?}",
+        analysis.diagnostics()
+      );
+    }
+  }
+}
+
 #[test]
 fn a_type_that_a_value_writes_is_reached_before_what_it_holds() {
   struct Sites {

@@ -1465,8 +1465,14 @@ impl Coercion<'_, '_, '_> {
     verdict
   }
 
-  /// Whether the row recorded at `unfit.row` is a value whose count against `unfit.ty` a report
-  /// owns already.
+  /// Judges `ty`, an instantiation of `def` that a bare path makes, as one that is derived is: a
+  /// path may name an input object, and a literal of it, read in the walk, reports its own copy that
+  /// does not fit, since what paths write is known only when the walk has ended.
+  fn path_verdict(&mut self, def: DefId, ty: TyId) {
+    let nullable = self.nullable(ty, def);
+    self.derived_verdict(def, nullable);
+  }
+
   /// Whether `unfit` is a value whose count, as it is read there, a report owns already.
   fn owned_row(&self, unfit: UnfitRow) -> bool {
     unfit

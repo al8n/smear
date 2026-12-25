@@ -466,6 +466,16 @@ impl<'p> RawValues<'p> {
     self.push_tree(root, source, module, owner, leans)
   }
 
+  /// Whether `kind` is a path of one segment and no root whose name is a generic parameter's in
+  /// scope.
+  pub(crate) fn names_parameter(&self, kind: RawKind) -> bool {
+    let RawKind::Path(row) = kind else {
+      return false;
+    };
+    self
+      .paths
+      .get(row as usize)
+      .is_some_and(|path: &RawPath| path.param.is_some() && self.path_segments(*path).len() == 1)
   }
 
   /// The text written at `span` in the source `source`: none for a span that does not fit its

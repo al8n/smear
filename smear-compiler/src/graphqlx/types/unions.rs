@@ -557,6 +557,12 @@ impl Types {
     flat.whole
   }
 
+  /// Whether one of the members of `flat` names a type parameter: which member a value is of may
+  /// turn on what is given for it.
+  pub(crate) const fn flat_open(&self, flat: Flat) -> bool {
+    flat.open
+  }
+
   /// The first enum among the members of `flat` that has a value named `name`, and that value: the
   /// values are entered the first time one is asked for, a step of `steps` for each, and kept. A
   /// budget that could not pay for them keeps nothing.

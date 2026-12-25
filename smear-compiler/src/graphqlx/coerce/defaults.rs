@@ -520,6 +520,26 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
+  /// Gives `sink` what `ty`, a non-null type of `def`, an interface or a union, needs: what the
+  /// default it declares does, read under the type's arguments, a step for a generic one.
+  fn declared_needs(&mut self, def: DefId, ty: TyId, sink: &mut Sink) -> Result<Known, Stop> {
+    let Some(&tree) = self.raw.def_defaults.get(&def) else {
+      return Ok(Known::Unmet);
+    };
+    if !sink.look() {
+      return Ok(Known::Unmet);
+    }
+    if self.builder.type_param_count(def) > 0 && !self.charge(1) {
+      return Err(Stop::Steps);
+    }
+    let reading = self.reading(tree, Some(ty), Some(ty));
+    sink.give(Needed {
+      need: Need::Written(reading),
+      link: Some(Link::Def(def)),
+    });
+    Ok(Known::Nothing)
+  }
+
   /// Gives `sink` what `field` of `def` needs, its type read under `of`'s arguments.
   fn give_field(
     &mut self,
