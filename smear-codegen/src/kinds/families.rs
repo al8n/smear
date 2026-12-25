@@ -20,7 +20,7 @@ use crate::{
 /// The planned families for a single struct field after Stage 10 claims.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FieldPlan {
-  /// Enabled families with their `const` flag, in claim order (`Family::WORDS`, then table order).
+  /// Enabled families with their `const` flag, in claim order (`Family::ALL_WORDS`, then table order).
   enabled: Vec<(Family, bool)>,
   /// Families that a claim drops, emitted in `Families::skips` with no spec entry.
   skipped: Vec<Family>,
@@ -140,7 +140,7 @@ pub(crate) fn plan(rust_type: &RustType, singular: Option<&Ident>) -> FieldPlan 
   let is_set = matches!(shape, Shape::Set { .. });
 
   let mut enabled = Vec::new();
-  for family in Family::WORDS {
+  for &family in Family::ALL_WORDS {
     let on = match family {
       Family::Get
       | Family::Mut
