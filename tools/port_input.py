@@ -271,6 +271,35 @@ def contexts(s, needs):
     return replace_spans(s, spans)
 
 
+COLLECTS = re.compile(r"\bVerbose<")
+
+
+def emitters(s, needs):
+    """A collecting emitter has the allocator where it had the language, and is the new layer's."""
+    code, spans = blanked(s), []
+    ours = tuple(f"{d.prefix}Errors<" for d in needs.dialects)
+    given = []
+    for found in CONTEXT.finditer(code):
+        types = split_list(s[found.end() : closing_angle(code, found.end() - 1) - 1])
+        if len(types) == 5 and types[2].startswith(ours):
+            given.append((found.start(), types[3]))
+    for found in COLLECTS.finditer(code):
+        end = closing_angle(code, found.end() - 1)
+        types = split_list(s[found.end() : end - 1])
+        named = re.search(r"\btype (\w+)<'inp>\s*=\s*$", code[: found.start()])
+        spelled = s[found.start() : end] if named is None else f"{named.group(1)}<'inp>"
+        # Another dialect's of the same name may stand further below: the nearest one is meant.
+        again = re.search(rf"\btype {named.group(1)}<", code[end:]) if named else None
+        until = end + again.start() if again else len(code)
+        if len(types) == 3 and any(
+            squeeze(emitter) == squeeze(spelled) and (named is None or found.start() < at < until)
+            for at, emitter in given
+        ):
+            spans.append((found.start(), end, f"Verbose<{', '.join(types[:2])}>"))
+    needs.collects = bool(spans)
+    return replace_spans(s, spans)
+
+
 # ── 2. headers ──────────────────────────────────────────────────────────────────────────────────
 
 
@@ -547,6 +576,12 @@ def module(code, at):
     return begins
 
 
+def three_types(name, code):
+    """Does the code name this type with three arguments, as the old input has it?"""
+    spans = [(m.end(), closing_angle(code, m.end() - 1)) for m in re.finditer(rf"\b{name}<", code)]
+    return any(len(split_list(code[start : end - 1])) == 3 for start, end in spans)
+
+
 class Declared:
     """A `use` declaration: where it stands and holds, and the paths that it had and has."""
 
@@ -590,6 +625,9 @@ def imports(old, new, needs, crate):
                 continue
             elif name in MOVED and "tokora::" in path and needs.any():
                 if f"{name}::" not in here:
+                    path = f"{layer(crate)}::{name}"
+            elif name == "Verbose" and "tokora::" in path and needs.collects:
+                if not three_types("Verbose", here):
                     path = f"{layer(crate)}::{name}"
             now.kept.append(path)
 
@@ -681,6 +719,7 @@ class Needs:
         self.modules = {}
         self.moved = False
         self.runs = False
+        self.collects = False
         self.notes = []
         both = all(f"{d.prefix}Lexer" in s for d in DIALECTS)
         self.name = (lambda d: f"{d.module}_syntactic") if both else (lambda _: "syntactic")
@@ -689,7 +728,7 @@ class Needs:
         return self.modules.setdefault(dialect, self.name(dialect))
 
     def any(self):
-        return self.moved or self.runs or bool(self.modules)
+        return self.moved or self.runs or self.collects or bool(self.modules)
 
 
 # ── 6. examples in documentation ────────────────────────────────────────────────────────────────
@@ -778,7 +817,8 @@ LEFT = re.compile(
 
 def port(s, dialects, crate):
     needs = Needs(dialects, s)
-    new = lifetimes(s, calls(headers(contexts(drivers(s, needs), needs), needs), needs))
+    new = emitters(contexts(drivers(s, needs), needs), needs)
+    new = lifetimes(s, calls(headers(new, needs), needs))
     return imports(s, new, needs, crate), needs.notes
 
 
