@@ -8,6 +8,10 @@ members = [
   "tests/smear-noatomic",
   "smear-parser",
   "smear-compiler",
+  "smear-codegen",
+  "smear-codegen-cli",
+  "tests/smear-codegen-fixture",
+  "tests/smear-codegen-ops",
   "tests/smear-smoke",
 ]
 
@@ -38,6 +42,17 @@ members = [
 # holding `smear` and `smear-compiler` turns a compiler on behind `smear`, and the feature fence in
 # `smear/src/lib.rs` refuses the graph by name: name `validator` or `analysis` beside the dialect,
 # or select one package.
+#
+# `smear-codegen` turns `smear-compiler/graphqlx` on directly, and declares no feature of its own. A
+# bare workspace command also selects `smear-smoke`, which turns `smear/analysis` on, so the fence in
+# `smear/src/lib.rs` (`smear_compiler::__features::GRAPHQLX == cfg!(feature = "analysis")`) holds
+# there. A selection that holds `smear` and `smear-codegen` without `smear/analysis`, such as
+# `-p smear -p smear-codegen`, does not compile, and the fence refuses it by name.
+# `smear-codegen-fixture`, and `smear-codegen-ops`, whose items one of its trees names, depend on
+# `smear-codegen` only as a build-dependency, which Cargo resolves apart, so they add no feature
+# edge to `smear` or `smear-compiler`.
+# `smear-codegen-cli` turns on `smear-codegen`, and so `smear-compiler/graphqlx`: what
+# `smear-codegen` does above, no more.
 #
 # TWO members this arithmetic does not reach, both deliberately and for different reasons.
 #
