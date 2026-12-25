@@ -108,6 +108,14 @@ pub(crate) struct Running {
   pub(crate) source: Bytes,
 }
 
+impl Running {
+  /// Whether this is a mutation, which is spared when its principal's credential ends and when its
+  /// client goes: it has begun, so ending it would leave half of its writes behind.
+  pub(crate) const fn begun_mutation(&self) -> bool {
+    matches!(self.kind, OperationKind::Mutation)
+  }
+}
+
 /// One request and its answer, from the head until both are through.
 pub(crate) struct Exchange<A: App> {
   pub(crate) id: ExchangeId,
@@ -215,6 +223,17 @@ impl<A: App> Exchange<A> {
   /// Leaves the stage for good, and hands over what it held.
   pub(crate) fn take_stage(&mut self) -> Stage<A> {
     core::mem::replace(&mut self.stage, Stage::Answered)
+  }
+
+  /// The principal the request runs under, while the exchange holds it.
+  pub(crate) const fn bound(&self) -> Option<&BoundHandle<A>> {
+    match &self.stage {
+      Stage::Reading { bound }
+      | Stage::Ready { bound, .. }
+      | Stage::Download { bound, .. }
+      | Stage::Running { bound, .. } => Some(bound),
+      Stage::Upgrading { .. } | Stage::Asked { .. } | Stage::Answered => None,
+    }
   }
 
   /// Whether the application owes the exchange its next step.

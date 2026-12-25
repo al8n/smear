@@ -99,6 +99,17 @@ pub(crate) struct Timers {
   marks: [u64; Timer::COUNT],
 }
 
+/// What a timer that is wanted runs by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Wait {
+  /// It runs for `length`, and starts again when `mark` changes.
+  Since { length: Duration, mark: u64 },
+  /// It runs for `length` whatever `mark` does, and keeps the `mark` it started at.
+  Window { length: Duration, mark: u64 },
+  /// It runs until a deadline that was fixed beforehand.
+  Until(Instant),
+}
+
 impl Timers {
   /// Creates an empty timer set with no deadline armed.
   pub(crate) const fn new() -> Self {
@@ -193,6 +204,11 @@ impl Timers {
     if let Some(kept) = self.marks.get_mut(timer as usize) {
       *kept = mark;
     }
+  }
+
+  /// The mark `timer` had when it last started.
+  pub(crate) fn mark(&self, timer: Timer) -> u64 {
+    self.marks.get(timer as usize).copied().unwrap_or_default()
   }
 
   /// Disarms `timer`.

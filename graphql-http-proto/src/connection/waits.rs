@@ -1,9 +1,34 @@
 //! The table of timers. No path arms or stops one: each is set by where the connection stands.
 
+use core::{num::NonZeroU32, time::Duration};
+
 use super::{
   Connection, TransportState,
   timers::{Timer, Wait},
 };
+/// How long something may still take, from an option or an argument that says so.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Bound {
+  /// Its time is up as it begins.
+  AtOnce,
+  /// Until this instant.
+  At(Instant),
+  /// For as long as the connection lasts, since the clock cannot reach the end.
+  Never,
+}
+
+impl Bound {
+  /// `length` from `now` on.
+  pub(crate) fn after(length: Duration, now: Instant) -> Self {
+    if length.is_zero() {
+      return Self::AtOnce;
+    }
+    now
+      .checked_add_duration(length)
+      .map_or(Self::Never, Self::At)
+  }
+}
+
 /// What the connection does when a timer runs out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum End {
@@ -40,6 +65,33 @@ pub(super) struct Row {
 }
 
 impl Row {
+  const fn since(length: Duration, mark: u64, end: End) -> Self {
+    Self {
+      wait: Wait::Since { length, mark },
+      end,
+    }
+  }
+
+  const fn window(length: Duration, mark: u64, end: End) -> Self {
+    Self {
+      wait: Wait::Window { length, mark },
+      end,
+    }
+  }
+
+  const fn until(at: Instant, end: End) -> Self {
+    Self {
+      wait: Wait::Until(at),
+      end,
+    }
+  }
+}
+
+/// Whether `octets` in `millis` milliseconds are at least `rate` octets for each second.
+fn keeps_up(octets: u64, rate: NonZeroU32, millis: u128) -> bool {
+  u128::from(octets).saturating_mul(1_000) >= u128::from(rate.get()).saturating_mul(millis)
+}
+
 impl<A: App> Connection<A> {
   /// The row of `timer`, or `None` while the connection does not wait for what it bounds.
   pub(super) fn row(&self, timer: Timer) -> Option<Row> {
@@ -142,3 +194,14 @@ impl<A: App> Connection<A> {
     }
   }
 
+  /// Whether the window of `timer` took too little: `counter` stands where it is now, and its mark
+  /// is where it stood when the window began. A window that took enough is followed by another,
+  /// since the timer no longer runs and its row still wants it.
+  fn lags(&self, timer: Timer, counter: u64, rate: NonZeroU32) -> bool {
+    let octets = counter.saturating_sub(self.timers.mark(timer));
+    !keeps_up(octets, rate, self.options.rate_window().as_millis())
+  }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests;

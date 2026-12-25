@@ -4,10 +4,12 @@
 mod ack;
 mod answers;
 mod clock;
+mod ends;
 mod event;
 mod probe;
 use std::{collections::VecDeque, sync::Arc};
 
+pub use answers::{Seen, Who, who, who_until};
 use clock::{TestClock, millis};
 pub use event::Event;
 use crate::app::{Classes, TestApp, TestHandler};
@@ -231,6 +233,23 @@ impl Harness {
     self.connection.handle_eof(self.clock.now());
     self.assert_invariants();
     self.run();
+  }
+
+  /// Writes what a paced client has read by now.
+  fn pace(&mut self) {
+    let Ack::Paced { bytes_per_sec } = self.ack else {
+      return;
+    };
+    let now = self.clock.mono();
+    self.allowance += u64::from(bytes_per_sec) * (now - self.paced_at);
+    self.paced_at = now;
+    let mut octets = usize::try_from(self.allowance / 1_000).unwrap();
+    self.allowance %= 1_000;
+    while octets > 0 && self.queued() > 0 {
+      let n = octets.min(self.queued());
+      self.write(n);
+      octets -= n;
+    }
   }
 
   /// Lets `ms` pass, and calls `handle_timeout` at each instant that `poll_timeout` names. Then it

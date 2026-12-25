@@ -5,6 +5,8 @@
 //! timers. What the connection reads and answers is [`crate::http`]'s.
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+use core::{num::NonZeroU32, time::Duration};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use std::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
@@ -369,6 +371,60 @@ impl<A: App> Connection<A> {
     });
   }
 
+  /// Withdraws the principal that answers, or answered, `ticket`.
+  ///
+  /// The request it was asked about is answered `403 Forbidden`, and a question that is still open
+  /// is spent: the application's answer to it is stale when it comes. A mutation that has begun is
+  /// not cut in half. It runs on, for `drain_timeout` at most.
+  ///
+  /// A download whose head was not sent is answered the same, and one that is under way is cut.
+  ///
+  /// A WebSocket is closed with 4403, and what runs on it ends without a word. Only the mutations
+  /// that have begun are finished first, and nothing new starts meanwhile.
+  ///
+  /// Raises [`Event::Revoked`] with `reason`, which is never written to the client, or
+  /// [`Event::Stale`] with [`StaleKind::Ticket`] where the ticket names nothing any more. That is
+  /// so too where only a mutation is left that outlives its client: it has its time, and a
+  /// revocation does not change it. A WebSocket that closes over the principal already raises
+  /// neither.
+  pub fn handle_revoke(&mut self, now: Now, ticket: Ticket, reason: &'static str) {
+    self.turn(now, |connection| connection.revoke(ticket, reason));
+  }
+
+  /// Finishes what runs, and closes. No other request is read. A WebSocket is closed with 1001 once
+  /// the mutations that have begun on it are finished, and everything else on it ends.
+  ///
+  /// `grace` after `now` the connection is closed whatever still runs, and with a zero `grace` at
+  /// once. A mutation that outlives its client ends then too. A second call may bring that nearer
+  /// and never puts it off.
+  pub fn shutdown(&mut self, now: Now, grace: Duration) {
+    self.turn(now, |connection| {
+      connection.raise(TransportState::Draining);
+      if let Some(http) = connection.phase.http_mut() {
+        http.close();
+      }
+      connection.drain(Code::GOING_AWAY, EndReason::Closed);
+      match Bound::after(grace, connection.clock.mono()) {
+        Bound::AtOnce => connection.end_everything(),
+        Bound::At(at) => {
+          let nearest = connection.closes_at.map_or(at, |earlier| earlier.min(at));
+          connection.closes_at = Some(nearest);
+        }
+        Bound::Never => {}
+      }
+    });
+  }
+
+  /// Reports that the transport failed. Nothing more is read or written, and what runs ends, but
+  /// for a mutation that has begun: it outlives its client, as [`is_finished`](Self::is_finished)
+  /// says.
+  ///
+  /// It is the last report of the transport. The application's answers and the time are reported
+  /// for as long as something runs.
+  pub fn handle_reset(&mut self, now: Now) {
+    self.turn(now, |connection| connection.cut_as(EndReason::Reset));
+  }
+
   /// Runs what is ready: opens an operation whose request was read, lends `handler` at most
   /// `budget` fields to resolve, and queues the results that are complete.
   ///
@@ -478,6 +534,31 @@ impl<A: App> Connection<A> {
   /// Whether the connection still reads requests and answers them.
   pub(crate) fn is_reading(&self) -> bool {
     matches!(self.level, TransportState::Open | TransportState::Draining)
+  }
+
+  /// Whether the connection is over: its transport is, and nothing runs any more. A driver keeps
+  /// the connection until then, and takes what [`poll_action`](Self::poll_action) and
+  /// [`poll_event`](Self::poll_event) still hold before it drops it.
+  ///
+  /// The transport can be over first. A mutation that has begun runs to its result although its
+  /// client is gone: its root fields run one after another, and one that is cut leaves half of its
+  /// writes behind. It can still read the files that had come whole. It has `drain_timeout` for
+  /// that, or what is left of a time it had been given or of a shutdown's grace.
+  ///
+  /// It has begun once [`poll_resolve`](Self::poll_resolve) has opened it. One that is read together
+  /// with its client's Close, or whose client goes before that call, never starts, and leaves no
+  /// write behind.
+  ///
+  /// No event says that a mutation outlives its client. A driver sees it here: the
+  /// [`transport`](Self::transport) is over, and this is still false. The mutation's
+  /// [`Action::OpEnded`] then says how it ended, in the words of one whose client is there.
+  ///
+  /// Dropped earlier, a connection ends what runs where it stands, and says nothing of it. A driver
+  /// that cannot wait calls [`shutdown`](Self::shutdown) with a zero `grace` first, and every
+  /// operation ends in that call.
+  #[must_use]
+  pub fn is_finished(&self) -> bool {
+    self.is_closed() && self.outliving.is_none()
   }
 
   /// Moves the level forward to `level`. One that is not further leaves it where it is.

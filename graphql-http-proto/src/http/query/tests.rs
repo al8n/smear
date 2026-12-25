@@ -44,6 +44,12 @@ fn an_empty_optional_parameter_is_absent() {
 }
 
 #[test]
+fn a_null_optional_parameter_is_absent() {
+  let decoded = read("/graphql?query=q&variables=null&extensions=null").unwrap();
+  assert!(matches!(decoded.variables(), Variables::Absent));
+}
+
+#[test]
 fn a_name_may_be_null() {
   let decoded = read("/graphql?query=q&operationName=null").unwrap();
   assert_eq!(decoded.operation_name.as_deref(), Some("null"));
