@@ -505,6 +505,47 @@ impl<A: App> Connection<A> {
     });
   }
 
+  /// Takes the demand of the reader of `upload` for `credit` more octets.
+  ///
+  /// Demands add up, to at most `upload_credit_max`. The octets come in [`Action::UploadData`] as
+  /// they arrive, and at most 73 more than were asked for: that many can look like the end of a
+  /// file until the octet behind them comes. A file that is spooled takes no account of demands,
+  /// and is replayed whole.
+  ///
+  /// A demand can come before the file does. After the end of the upload it changes nothing, and
+  /// once the request is over it raises [`Event::Stale`] with [`StaleKind::Upload`].
+  pub fn handle_upload_demand(&mut self, now: Now, upload: UploadId, credit: NonZeroU32) {
+    self.turn(now, |connection| connection.upload_demanded(upload, credit));
+  }
+
+  /// Reports that the reader of `upload` lets go of it: nothing more is said of it, its end
+  /// included. A file that nobody reads any more is dropped as it comes, and its spool is
+  /// discarded. So a reader that was given an [`Action::UploadReplay`] reports this when it is
+  /// done.
+  ///
+  /// After the end of the upload it changes nothing, and once the request is over it raises
+  /// [`Event::Stale`] with [`StaleKind::Upload`].
+  pub fn handle_upload_released(&mut self, now: Now, upload: UploadId) {
+    self.turn(now, |connection| connection.upload_released(upload));
+  }
+
+  /// Reports that `n` more octets of what [`Action::SpoolWrite`] gave for `part` are written.
+  ///
+  /// The file is replayed to its readers once all of it is, so nothing may be reported that could
+  /// still be lost to them. More octets than were given are a mistake of the driver's. A report for
+  /// a spool that was discarded changes nothing, and raises [`Event::Stale`] with
+  /// [`StaleKind::Spool`].
+  pub fn handle_spool_written(&mut self, now: Now, part: PartId, n: u64) {
+    self.turn(now, |connection| connection.spool_written(part, n));
+  }
+
+  /// Reports that `part` could not be spooled, and why.
+  ///
+  /// Its readers are told, and its spool is discarded. The operation runs on.
+  pub fn handle_spool_failed(&mut self, now: Now, part: PartId, error: SpoolError) {
+    self.turn(now, |connection| connection.spool_lost(part, error));
+  }
+
   /// Takes the answer to [`Action::OpenDownload`]: what the application opened for `exchange`, or
   /// why it did not.
   ///

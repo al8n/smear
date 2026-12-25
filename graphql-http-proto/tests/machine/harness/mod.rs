@@ -10,6 +10,9 @@ mod event;
 mod probe;
 mod socket;
 mod source;
+mod spools;
+mod uploads;
+
 use std::{collections::VecDeque, sync::Arc};
 
 use graphql_http_proto::{
@@ -17,12 +20,16 @@ use graphql_http_proto::{
 };
 use graphql_proto::session::OpId;
 
+pub use ack::{Ack, Rng};
 pub use answers::{Seen, Who, who, who_until};
 use clock::{TestClock, millis};
 pub use downloads::{DownloadScript, Reads};
 pub use event::Event;
 pub use socket::{Frame, closes, done, failed, next, subscribe, tick, ws_frame, ws_text};
 pub use source::ticks;
+pub use spools::SpoolMode;
+pub use uploads::Reader;
+
 use crate::app::{Classes, TestApp, TestHandler};
 
 /// How many fields one poll may lend.

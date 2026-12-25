@@ -56,6 +56,8 @@ mod request;
 mod time;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod upload_passes;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod ws;
 
 pub use crate::connection::{Splice, Transmit, TransportState};
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]

@@ -15,6 +15,8 @@ mod rest;
 mod route;
 pub(crate) mod status;
 mod stream;
+pub(crate) mod upload;
+
 use std::{
   boxed::Box,
   string::{String, ToString},
@@ -158,6 +160,8 @@ impl Pulled {
   }
 }
 
+/// Somebody took octets that are not there, which only a defect of this crate or of a parser does.
+const OVERRUN: h1::Error = h1::Error::InvalidState("more octets were consumed than were offered");
 /// Something stands behind a chunk in what its item covers. A form reads the chunk out of the input
 /// and finds it by that end, so it would read other octets.
 const MISPLACED: h1::Error = h1::Error::InvalidState("an item covers octets behind its chunk");
@@ -690,6 +694,22 @@ impl<A: App> Connection<A> {
     }
     self.end_http();
     self.raise(TransportState::CloseAfterFlush);
+  }
+
+  /// Reads no more of the request in flight, whose operation runs on. The files that did not come
+  /// whole end as `why`.
+  ///
+  /// It changes nothing when it is called again.
+  fn stop_reading(&mut self, why: UploadError) {
+    self.cut_form(why);
+    if let Some(exchange) = self.phase.exchange_mut() {
+      exchange.stopped = true;
+    }
+    // The pump would do so in the next settle. A timer of the client's content that is due in this
+    // very call would find it as it was, and stop the request a second time.
+    self.stop(Rest::Held(Hold::Body));
+    // This can be behind the question of this settle, and nothing need cause another one.
+    self.end_unwanted();
   }
 
   /// The content of the request in flight passed a limit. That happens only before its answer is

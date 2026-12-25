@@ -172,6 +172,28 @@ impl InputBuffer {
     self.start.saturating_add(self.filled)
   }
 
+  /// How there is spare space behind the unread bytes, or `None` to defer.
+  fn room(&self, starved: bool) -> Option<Room> {
+    if self.filled >= self.max {
+      return None;
+    }
+    if self.unread_end() < self.buf.len() {
+      return Some(Room::Spare);
+    }
+    // With `start >= filled` the bytes moved are covered by bytes already consumed.
+    if self.start > 0 && self.start >= self.filled {
+      return Some(Room::Compact);
+    }
+    if self.buf.len() < self.max {
+      return Some(Room::Grow);
+    }
+    // A starved unit is consumed whole once it is complete, so its own bytes cover this move.
+    if starved && self.start > 0 {
+      return Some(Room::Compact);
+    }
+    None
+  }
+
   /// Moves the unread bytes to the front of the allocation.
   fn compact(&mut self) {
     let end = self.unread_end().min(self.buf.len());

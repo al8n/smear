@@ -9,6 +9,13 @@ use std::vec::Vec;
 
 use graphql_proto::session::OpId;
 
+use crate::{
+  App, Connection, EndReason,
+  connection::waits::Bound,
+  http::{op::unopened, upload::deliver::Files},
+  ws::socket::Drain,
+};
+
 /// The time an operation still has once it is spared, and what it ends as when that is over.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Spared {
@@ -29,6 +36,15 @@ pub(crate) struct Outliving {
 impl Outliving {
   pub(crate) fn has(&self, op: OpId) -> bool {
     self.ops.contains(&op)
+  }
+
+  pub(crate) const fn files_mut(&mut self) -> Option<&mut Files> {
+    self.files.as_mut()
+  }
+
+  #[cfg(feature = "assert-contracts")]
+  pub(super) const fn files(&self) -> Option<&Files> {
+    self.files.as_ref()
   }
 
   #[cfg(feature = "assert-contracts")]

@@ -1,3 +1,5 @@
+//! The application the rows talk to: its classes of principals, and their fields.
+
 use core::fmt;
 use std::{
   collections::VecDeque,
@@ -121,6 +123,11 @@ impl Expires {
       .and_then(|left| mono.checked_add(left));
     Self { unix, mono }
   }
+
+  fn is_over(self, mono: u64, unix: i64) -> bool {
+    self.unix <= unix || self.mono.is_some_and(|end| end <= mono)
+  }
+}
 
 impl Principal for TestPrincipal {
   fn class(&self) -> SchemaClass {
@@ -246,6 +253,17 @@ pub struct Waiting {
   /// Its response key.
   pub key: String,
   pub token: ResolveToken,
+}
+
+/// A field that reads uploads, and waits for its value too.
+pub struct Attached {
+  /// Its response key.
+  pub key: String,
+  pub op: OpId,
+  /// It answers with one item for each upload.
+  pub is_list: bool,
+  /// Each upload, and the number it has in the variables.
+  pub uploads: Vec<(u32, UploadId)>,
 }
 
 /// What the source of a subscription does.
