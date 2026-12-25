@@ -104,7 +104,7 @@ input HeapHolder {
   h: HeapGeneric<Int> = {}
 }
 
-input DocFenceDefault<T> {
+input DocFenceDefault<T = String> {
   body: T = """
 ```rust
 compile_error!("must not execute as doctest");

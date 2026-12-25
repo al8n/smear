@@ -9,7 +9,7 @@ use smear_codegen::{
   InterfaceOptions, SerdeOptions,
   diagnostic::Code,
   fragment::{self, Fragment},
-  graphqlx::{DiagnosticKind, Layout, Limits, Options, Tier, schema},
+  graphqlx::{DiagnosticKind, IntegerArithmetic, Layout, Limits, Options, Tier, schema},
   syn::{Ident, Path},
 };
 use toml::Spanned;
@@ -189,6 +189,7 @@ fn limits(written: Option<&RawAnalysis>) -> Limits {
     max_substitutions => with_max_substitutions,
     max_bound_steps => with_max_bound_steps,
     max_value_steps => with_max_value_steps,
+    max_expression_steps => with_max_expression_steps,
     max_values => with_max_values,
     max_implementation_steps => with_max_implementation_steps,
     max_source_bytes => with_max_source_bytes,
@@ -212,6 +213,15 @@ fn analysis(written: Option<&RawAnalysis>) -> Options {
   }
   if let Some(allow) = written.char_from_string {
     options = options.with_char_from_string(allow);
+  }
+  if let Some(allow) = written.rounded_float_constants {
+    options = options.with_rounded_float_constants(allow);
+  }
+  if let Some(allow) = written.integer_operands_in_floats {
+    options = options.with_integer_operands_in_floats(allow);
+  }
+  if let Some(arithmetic) = written.integer_arithmetic {
+    options = options.with_integer_arithmetic(arithmetic.into());
   }
   options
 }
@@ -619,6 +629,9 @@ struct RawAnalysis {
   extern_collections_as_written: Option<bool>,
   judged_metadata: Option<bool>,
   char_from_string: Option<bool>,
+  rounded_float_constants: Option<bool>,
+  integer_operands_in_floats: Option<bool>,
+  integer_arithmetic: Option<RawArithmetic>,
   max_definitions: Option<u32>,
   max_modules: Option<u32>,
   max_module_depth: Option<u32>,
@@ -634,6 +647,7 @@ struct RawAnalysis {
   max_substitutions: Option<u32>,
   max_bound_steps: Option<u32>,
   max_value_steps: Option<u32>,
+  max_expression_steps: Option<u32>,
   max_values: Option<u32>,
   max_implementation_steps: Option<u32>,
   max_source_bytes: Option<u32>,
@@ -654,6 +668,25 @@ impl From<RawLayout> for Layout {
     match layout {
       RawLayout::Flat => Self::Flat,
       RawLayout::Directory => Self::Directory,
+    }
+  }
+}
+
+/// `integer-arithmetic`.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum RawArithmetic {
+  FinalValue,
+  EveryStep,
+  Rust,
+}
+
+impl From<RawArithmetic> for IntegerArithmetic {
+  fn from(arithmetic: RawArithmetic) -> Self {
+    match arithmetic {
+      RawArithmetic::FinalValue => Self::FinalValue,
+      RawArithmetic::EveryStep => Self::EveryStep,
+      RawArithmetic::Rust => Self::Rust,
     }
   }
 }

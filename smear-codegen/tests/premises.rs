@@ -282,7 +282,7 @@ fn a_map_literals_null_value_is_held_as_null() {
 
 #[test]
 fn a_generic_inputs_defaults_are_kept_as_written() {
-  let analysis = ok("input I<T> { x: T = 1\n  l: [T] = [1] }\n");
+  let analysis = ok("input I<T = Int> { x: T = 1\n  l: [T] = [1] }\n");
   let model = analysis.model();
   let kind_of = |field: &str| {
     let value = model.value(default(model, "I", field));

@@ -191,7 +191,7 @@ fn another_serializers_derive_does_not_hide_the_switch() {
 fn a_default_without_an_expression_is_not_lost() {
   let items = items(
     "input Range<T = Int> { max: T = 10  min: T }\n\
-     input I<T> { l: [T] = [1] @rust(default: \"::core::option::Option::None\") }\n",
+     input I<T = Int> { l: [T] = [1] @rust(default: \"::core::option::Option::None\") }\n",
     &plain(),
   );
   let with = ["#[serde(deserialize_with=\"::serde::Deserialize::deserialize\")]"];
