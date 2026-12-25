@@ -91,10 +91,9 @@
 //!
 //! # The bound set
 //!
-//! Every entry here asks for the dialect's
-//! [`GraphqlContext`](crate::graphql::syntactic::GraphqlContext) and nothing else, as the slice
-//! parser's do: a context's slice is one whose text can be read, which every source backing this
-//! crate ships gives.
+//! Every entry here asks for the dialect's [`GraphqlContext`] and nothing else, as the slice parser's
+//! do: a context's slice is one whose text can be read, which every source backing this crate ships
+//! gives.
 
 // The header's four function links give their full path and end in `()` on purpose. This
 // module's declaration in `value` carries outer docs, so rustdoc 1.99 resolves the merged docs
