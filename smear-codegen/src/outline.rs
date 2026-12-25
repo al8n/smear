@@ -63,6 +63,17 @@ impl Whose {
       .map_or_else(|| Self::Def(member.owner()), Self::Arguments)
   }
 
+  /// What a message calls it: `User`, and `User.orders` for the arguments of that field.
+  pub(crate) fn shown(self, model: &Model) -> String {
+    match self {
+      Self::Def(def) => String::from(model.def(def).name()),
+      Self::Arguments(field) => {
+        let field = model.member(field);
+        format!("{}.{}", model.def(field.owner()).name(), field.name())
+      }
+    }
+  }
+
   /// Whether it holds what a client writes, so that an absent value reads its default.
   pub(crate) fn is_input(self, model: &Model) -> bool {
     match self {

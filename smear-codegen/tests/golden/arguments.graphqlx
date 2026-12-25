@@ -1,3 +1,5 @@
+use ^::codegen::rust
+
 enum Order {
   NEWEST
   OLDEST

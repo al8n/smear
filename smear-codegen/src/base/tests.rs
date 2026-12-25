@@ -146,6 +146,7 @@ fn the_package_defines_what_section_9_lists() {
       DirectiveLocation::Enum,
       DirectiveLocation::InputObject,
       DirectiveLocation::FieldDefinition,
+      DirectiveLocation::ArgumentDefinition,
       DirectiveLocation::InputFieldDefinition,
       DirectiveLocation::EnumValue,
     ]

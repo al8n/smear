@@ -91,6 +91,38 @@ impl Plugin for Columns {
   }
 }
 
+/// Writes a trait for each field with arguments, whose one method takes them.
+struct Answers;
+
+impl Plugin for Answers {
+  fn name(&self) -> &str {
+    "answers"
+  }
+
+  fn needs_arguments(&self) -> bool {
+    true
+  }
+
+  fn items(&self, cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+    let mut items = Items::new();
+    for &field in cx.members(def.id()) {
+      let (Some(held), Some(path)) = (cx.arguments(field), cx.arguments_path(field)) else {
+        continue;
+      };
+      let name = format_ident!("Answers{}", held.ident());
+      items.push(Item::syn(
+        def.location(),
+        parse_quote! {
+          pub trait #name {
+            fn answer(&self, args: &#path) -> ::std::string::String;
+          }
+        },
+      ));
+    }
+    items
+  }
+}
+
 /// Says where the items of `ops` are, which a third crate holds, and adds nothing.
 struct Bridge([ExternPackage; 1]);
 

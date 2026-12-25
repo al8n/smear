@@ -295,6 +295,14 @@ impl<'w, 'a> GenCx<'w, 'a> {
     any.then(|| tree::scope_path(self.model(), self.module, name()))
   }
 
+  /// The path from the module being emitted to the struct of the arguments of `field`,
+  /// `super::app::UserOrdersArgs`; `None` when this run writes none for it.
+  pub fn arguments_path(&self, field: MemberId) -> Option<Path> {
+    let name = self.tables.names().arguments(field)?.clone();
+    let model = self.model();
+    let owner = model.def(model.member(field).owner());
+    let tree = self.tables.tree();
+    tree.path_in(model, self.module, owner.module(), name)
   }
 
   /// The members that `def`'s item has: those the run's plan does not leave out, in order. For an
@@ -321,8 +329,8 @@ impl<'w, 'a> GenCx<'w, 'a> {
     self.tables.rust_name(def)
   }
 
-  /// The Rust name recorded for `member`, a field, an input field or an enum value, or `None` when
-  /// none is.
+  /// The Rust name recorded for `member`, a field, an input field, an argument or an enum value, or
+  /// `None` when none is.
   #[inline]
   pub fn member_name(&self, member: MemberId) -> Option<&Ident> {
     self
@@ -438,6 +446,24 @@ impl<'w, 'a> GenCx<'w, 'a> {
     crate::kinds::object::default_field(self, g, owner, field)
   }
 
+  /// The base's struct for the arguments of `field`, which `owner` declares.
+  pub fn default_arguments<G: Generator + ?Sized>(
+    &mut self,
+    g: &G,
+    owner: Def<'_>,
+    field: Member<'_>,
+  ) -> Items {
+    crate::kinds::arguments::default_arguments(self, g, owner, field)
+  }
+
+  /// The base's field for `argument`, of a field that `owner` declares, in the struct of its arguments.
+  pub fn default_argument<G: Generator + ?Sized>(
+    &mut self,
+    g: &G,
+    owner: Def<'_>,
+    argument: Member<'_>,
+  ) -> Option<FieldModel> {
+    crate::kinds::object::default_field(self, g, owner, argument)
   }
 
   /// The base's variant for a value of the enum `owner`.

@@ -1,5 +1,12 @@
 use quote::ToTokens;
+use smear_compiler::graphqlx::{
+  Def, Layout, Limits, Member, MemberKind, Options, Package, Resolution, SourceFile, Tier,
+  ValueKind, schema,
+};
+use syn::{FnArg, ImplItem, ImplItemFn, Item, ItemStruct, LitInt, parse_quote};
 use tokora::diagnostic::Diagnose;
+use vitrina_codegen::FieldModel;
+
 use crate::{
   ArgumentOptions, Base, CodegenOptions, DiagnosticKind, GenCx, Generator, Output, Position,
   RustType, SerdeOptions, SpanKind,
@@ -327,9 +334,137 @@ fn it_says_whose_arguments_it_holds_and_where_the_field_is() {
   );
 }
 
+/// Marks each field of an object with `#[column]`, and each argument whose schema says `@tag(n: …)` with
+/// `#[tag(…)]`.
+struct Marks(CodegenOptions);
+
+impl Generator for Marks {
   type Options = CodegenOptions;
 
   fn options(&self) -> &CodegenOptions {
     &self.0
   }
 
+  fn field(&self, cx: &mut GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Option<FieldModel> {
+    let mut model = cx.default_field(self, owner, field)?;
+    model.push_attr(parse_quote!(#[column]));
+    Some(model)
+  }
+
+  fn argument(
+    &self,
+    cx: &mut GenCx<'_, '_>,
+    owner: Def<'_>,
+    argument: Member<'_>,
+  ) -> Option<FieldModel> {
+    let mut model = cx.default_argument(self, owner, argument)?;
+    let schema = cx.model();
+    for &application in argument.applications() {
+      let application = schema.application(application);
+      let Resolution::Resolved(directive) = application.directive() else {
+        continue;
+      };
+      if schema.def(directive).name() == "tag" {
+        let value = schema.value(application.arguments()[0].value());
+        let ValueKind::Int(n) = value.kind() else {
+          panic!("`n` is an integer");
+        };
+        let n: LitInt = syn::parse_str(n.text()).expect("a literal");
+        model.push_attr(parse_quote!(#[tag(#n)]));
+      }
+    }
+    Some(model)
+  }
+}
+
+/// The attributes of the fields of `item` that are no doc, each with its field and no space.
+fn marks_of(item: &ItemStruct) -> Vec<String> {
+  let fields = item.fields.iter();
+  fields
+    .flat_map(|field| {
+      let name = field.ident.to_token_stream();
+      let attrs = field
+        .attrs
+        .iter()
+        .filter(|attr| !attr.path().is_ident("doc"));
+      attrs.map(move |attr| {
+        let mark = attr.meta.to_token_stream().to_string().replace(' ', "");
+        format!("{name} {mark}")
+      })
+    })
+    .collect()
+}
+
+#[test]
+fn an_argument_has_a_hook_of_its_own() {
+  let text = "directive @tag(n: Int!) on ARGUMENT_DEFINITION\n\
+              type User { orders(first: Int @tag(n: 3), by: Int): Int }\n";
+  let analysis = analyze(&[("schema.graphqlx", text)]);
+  let output = generate_with(&Marks(on()), &analysis);
+  let items = app(silent(&output));
+  // What marks a field marks no argument, and the words on an argument are at its own field.
+  assert_eq!(marks_of(struct_named(&items, "User")), ["orders column"]);
+  assert_eq!(
+    marks_of(struct_named(&items, "UserOrdersArgs")),
+    ["first tag(3)"]
+  );
+}
+
+/// What the base writes for `text`, with its directive `@rust` in scope, under `options`.
+fn with_base(text: &str, options: &CodegenOptions) -> Output {
+  let text = format!("use ^::codegen::rust\n{text}");
+  generate(
+    &analyze_with_base(&[("schema.graphqlx", &text)], options),
+    options,
+  )
+}
+
+#[test]
+fn a_presence_among_the_arguments() {
+  let text = "type Q { f(a: Int @rust(presence: true)): Int }\n";
+  let output = with_base(text, &on());
+  let file = silent(&output);
+  let items = app(file);
+  assert_eq!(
+    type_of(struct_named(&items, "QFArgs"), "a"),
+    "::vitrina::Presence<::core::primitive::i32>"
+  );
+  assert!(new_of(&items, "QFArgs").sig.inputs.is_empty());
+  // The value stands in a function that `new` calls.
+  assert!(file.contains("::vitrina::Presence::Absent"), "{file}");
+  silent(&with_base(text, &waive_query_root()));
+}
+
+#[test]
+fn the_words_on_an_argument_are_those_of_an_input_field() {
+  let text = "type Q {\n\
+                f(a: Int @rust(name: \"kind\", default: \"Some(3)\"), b: [Int!]! @rust(item: \"one\")): Int\n\
+              }\n";
+  let items = app(silent(&with_base(text, &on())));
+  let item = struct_named(&items, "QFArgs");
+  let fields: Vec<String> = item
+    .fields
+    .iter()
+    .map(|field| field.ident.to_token_stream().to_string())
+    .collect();
+  assert_eq!(fields, ["kind", "b"]);
+  let new = new_of(&items, "QFArgs");
+  assert!(new.sig.constness.is_none());
+  assert_eq!(new.sig.inputs.len(), 1);
+  let methods = items.iter().filter_map(|item| match item {
+    Item::Impl(item) if item.self_ty.to_token_stream().to_string() == "QFArgs" => {
+      Some(item.to_token_stream().to_string())
+    }
+    _ => None,
+  });
+  let methods: String = methods.collect();
+  assert!(methods.contains("fn push_one"), "{methods}");
+}
+
+#[test]
+fn a_default_that_names_a_type_parameter_is_refused() {
+  let text = "type Page<T> { v: T  n(a: Int! @rust(default: \"size_of::<T>() as i32\")): Int }\n";
+  let at = text.find("a: Int!").expect("the argument") + "use ^::codegen::rust\n".len();
+  refused(&with_base(text, &on()), DiagnosticKind::Unsupported, &[at]);
+  silent(&with_base(text, &waive_query_root()));
+}

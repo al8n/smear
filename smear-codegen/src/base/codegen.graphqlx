@@ -2,9 +2,9 @@
 Rust facts the language has no route for: a Rust type's view, literal constructor and collection shape, Rust names, and the Rust default.
 """
 directive @rust(
-  "The Rust name of this definition, field, input field or enum value."
+  "The Rust name of this definition, field, argument, input field or enum value."
   name: ^::alloc::string
-  "The singular of this field's element, for vitrina's table methods: a list's element, a map's entry or a set's member."
+  "The singular of the element of this field or argument, for vitrina's table methods: a list's element, a map's entry or a set's member."
   item: ^::alloc::string
   "Beside an `@extern(lang: \"rust\")`: the type of that Rust type's view."
   view: ^::alloc::string
@@ -20,11 +20,11 @@ directive @rust(
   literalConst: ^::core::bool
   "Beside the `@extern(lang: \"rust\")` of a `@map` or `@set` scalar: the Rust type implements vitrina's `Mapping` or `Set`, so a non-null field of it is map- or set-shaped."
   collection: ^::core::bool
-  "A Rust expression for this field's default: the field's whole value, an `Option` on a nullable field."
+  "A Rust expression for the default of this field or argument: its whole value, an `Option` on a nullable one."
   default: ^::alloc::string
-  "Whether this input field tells absent from null: its Rust type is then vitrina's `Presence`. On an input object, it stands for each nullable field that has no default. A field written as a bare type parameter then needs a nullable argument."
+  "Whether this input field or argument tells absent from null: its Rust type is then vitrina's `Presence`. On an input object, it stands for each nullable field that has no default. A field written as a bare type parameter then needs a nullable argument."
   presence: ^::core::bool
-) on SCALAR | OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | FIELD_DEFINITION | INPUT_FIELD_DEFINITION | ENUM_VALUE
+) on SCALAR | OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | ENUM_VALUE
 
 "Any literal, kept as written: the type of `@default`'s value, which smear coerces against the field's own type."
 scalar DefaultLiteral
