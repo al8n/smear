@@ -218,6 +218,11 @@ pub enum DiagnosticKind {
   /// it without one. The help names what leads back, or the growing definition whose instantiation
   /// is not read. The literal keeps what it writes.
   MissingDefault,
+  /// A field that states its default twice: with `= …`, and with an application of a directive that
+  /// states one, as [`Package::with_default_directive`](crate::graphqlx::Package::with_default_directive)
+  /// says. Reported at the application, labelled at the value after the `=`, which is the field's
+  /// default.
+  DuplicateDefault,
   /// A value of a union that is a value of more than one of its members: it fits more than one
   /// exactly, or, where it fits none so, more than one by coercion; or it is a name that both a
   /// member and a value of a member enum have, where the member's own default may stand. Neither a
@@ -435,6 +440,7 @@ impl DiagnosticKind {
     Self::ShiftOutOfRange,
     Self::InvalidOperand,
     Self::MissingDefault,
+    Self::DuplicateDefault,
     Self::AmbiguousUnionValue,
     Self::ParameterTypedDefault,
     Self::SchemaOutsideRoot,
@@ -496,6 +502,7 @@ impl DiagnosticKind {
       Self::ShiftOutOfRange => Code::new("smear::graphqlx::shift-out-of-range"),
       Self::InvalidOperand => Code::new("smear::graphqlx::invalid-operand"),
       Self::MissingDefault => Code::new("smear::graphqlx::missing-default"),
+      Self::DuplicateDefault => Code::new("smear::graphqlx::duplicate-default"),
       Self::AmbiguousUnionValue => Code::new("smear::graphqlx::ambiguous-union-value"),
       Self::ParameterTypedDefault => Code::new("smear::graphqlx::parameter-typed-default"),
       Self::SchemaOutsideRoot => Code::new("smear::graphqlx::schema-outside-root"),
@@ -557,6 +564,7 @@ impl DiagnosticKind {
       Self::ShiftOutOfRange => "shift amount out of range",
       Self::InvalidOperand => "invalid operand",
       Self::MissingDefault => "missing default",
+      Self::DuplicateDefault => "second default",
       Self::AmbiguousUnionValue => "ambiguous union value",
       Self::ParameterTypedDefault => "default under a type parameter without a default type",
       Self::SchemaOutsideRoot => "schema outside the root package",
@@ -618,6 +626,7 @@ impl DiagnosticKind {
       | Self::ShiftOutOfRange
       | Self::InvalidOperand
       | Self::MissingDefault
+      | Self::DuplicateDefault
       | Self::AmbiguousUnionValue
       | Self::ParameterTypedDefault
       | Self::SchemaOutsideRoot

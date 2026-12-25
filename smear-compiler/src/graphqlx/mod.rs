@@ -50,6 +50,10 @@
 //! assert_eq!(file.and_then(|id| texts.text(id)), Some("type Query { ok: Int }"));
 //! ```
 //!
+//! [`Analysis::type_ref_holders`] answers the input objects and unions that can hold a `TypeRef`,
+//! which `typeref-misuse` keeps out of every value a field's argument takes: what a backend that
+//! has no value for a `TypeRef` leaves out.
+//!
 //! # The phases
 //!
 //! [`analyze`] runs these in order, which build the model between them, and then smear's rules,
@@ -62,7 +66,7 @@
 //! | Collection | Each package's module tree, from its directories and its inline `mod`s, and every item each module declares | `smear::graphqlx`: `invalid-directory-name`, `module-defined-twice`, `unknown-item`, `resource-limit` |
 //! | Declaration | Every module and every definition, numbered, the built-in library's and the primitives the program writes included; a GraphQL built-in the root package's root module defines again, replaced; each module's names | `smear::schema`: `duplicate-type-name`, `duplicate-directive-definition`, `reserved-type-name`, `reserved-directive-name`, `redefined-built-in-type`; `smear::graphqlx`: `module-type-collision` |
 //! | Name resolution | Every module's scope, its `use` items resolved to a fixpoint; and each path, resolved where it stands for the phases after it | `smear::schema`: `undefined-type`, `undefined-directive`, `undefined-extension-target`, `undefined-implements-interface`, `undefined-union-member`, `undefined-root-operation-type`; `smear::graphqlx`: `unknown-package`, `unresolved-path`, `ambiguous-glob`, `url-unsupported`, `file-path-use`, `use-resolution-changed`, `use-declaration-collision`, `use-name-collision`, `shadowed-primitive`, `unknown-item`, `resource-limit` |
-//! | Lowering | What each definition holds beyond its identity: its contributions, its type parameters and bounds, a directive's locations, and its members; every type occurrence and application, its path resolved where it is written; every value, as written (including suffixed integer widths); and the schema's contributions and roots | `smear::schema`: `extension-kind-mismatch`, `undefined-extension-target`, `undefined-directive-argument`, `undefined-type`, `duplicate-root-operation-type`; `smear::graphqlx`: `generic-arity`, `invalid-bound`, `unresolved-path`, `unknown-item`, `resource-limit` |
+//! | Lowering | What each definition holds beyond its identity: its contributions, its type parameters and bounds, a directive's locations, and its members; every type occurrence and application, its path resolved where it is written; every value, as written (including suffixed integer widths); and the schema's contributions and roots | `smear::schema`: `extension-kind-mismatch`, `undefined-extension-target`, `undefined-directive-argument`, `undefined-type`, `duplicate-root-operation-type`; `smear::graphqlx`: `generic-arity`, `invalid-bound`, `duplicate-default`, `unresolved-path`, `unknown-item`, `resource-limit` |
 //! | Instantiation | Each definition's built-in meaning, its defaults, and type alias cycles; every occurrence's type (expanding type aliases transparently), each type interned once; each application's complete type arguments; the bounds of every instantiation the program writes; and, last, which generic definitions grow, and what each union is | `smear::graphqlx`: `alias-cycle`, `generic-arity`, `generic-default`, `invalid-bound`, `unsatisfied-bound`, `resource-limit` |
 //! | Coercion | Every value, by the type expected where it stands, including output fields' defaults and definitions' own, a value written with its type before it, constants, constant expressions in `const { … }` blocks, prefixed `b"…"` and `i"…"` strings, the member of a union each value of it is of, and filling omitted arguments or fields from their defaults; and a generic definition's values, at each closed instantiation of it a supplied package writes, and at each one such an instantiation derives through the definitions that do not grow; and, once the implementation check has made the last of them, which types have a default | `smear::schema`: `invalid-default-value`, `invalid-directive-argument-value`, `missing-required-directive-argument`, `undefined-input-object-field`, `missing-required-input-object-field`, `input-object-default-value-cycle`; `smear::graphqlx`: `width-overflow`, `nonzero-zero`, `collection-literal`, `invalid-constant-value`, `constant-cycle`, `constant-enum-collision`, `arithmetic-overflow`, `division-by-zero`, `shift-out-of-range`, `invalid-operand`, `missing-default`, `ambiguous-union-value`, `parameter-typed-default`, `resource-limit` |
 //! | Binding | Each scalar's host types, from the `@extern`s its own package writes on it | none |
@@ -88,7 +92,8 @@
 //! its location, its extent and what it wrote; its type parameters with their defaults, and its
 //! bounds; its `implements` entries, union members, aliased type ([`Def::aliased`]), own default
 //! ([`Def::default`]), constant declaration ([`Def::constant`]) and applications; a directive
-//! definition's locations and whether it is repeatable; its members, by kind; what the language
+//! definition's locations, whether it is repeatable, and whether its applications state a field's
+//! default ([`Def::states_default`]); its members, by kind; what the language
 //! makes of it, an intrinsic primitive, or a marker or a collection when its own package says so; a
 //! scalar's host types, each `@extern` its own package writes on it whose values fit, an
 //! [`Extern`], a built-in having none; its [`tier`](Def::tier), the least of `core`, `alloc` and
@@ -525,8 +530,10 @@
 //! ## Default lowered member names
 //!
 //! - A `@oneOf` field name for an input union member is its member's name in `lowerCamelCase`
-//!   (`int`, `byName`), and an output wrapper object name is the union's name followed by the
+//!   (`int`, `byName`), which [`union_member_key`] answers, and an output wrapper object name is the union's name followed by the
 //!   member's name (`UInt`).
+//! - The five scalars that GraphQL names are read by their type ([`graphql_scalar`]): a member
+//!   written `i32` or `Int` is named `int`. A type alias or an `as` name is the user's, and stays.
 //! - A compound member is named from its parts: an instantiation by its definition's name followed
 //!   by its arguments' names (`pageUser`), a list by its element's name followed by `List`
 //!   (`pointList`), and a member written through a type alias by the alias's name.
@@ -570,6 +577,7 @@ mod implement;
 mod instantiate;
 mod limits;
 mod lower;
+mod lowered;
 mod model;
 mod options;
 mod package;
@@ -602,6 +610,9 @@ pub use id::{
   TypeExprId, ValueId,
 };
 pub use limits::Limits;
+pub use lowered::{
+  NamePart, graphql_scalar, instance_name, list_name, union_member_key, written_scalar,
+};
 pub use model::{
   AliasTypeExpr, Application, ApplicationArgument, BinaryExpr, BinaryOp, Builtins, CanonicalName,
   Collection, Constant, ConstantUse, Contribution, Contributions, Def, DefKind, Description,

@@ -16,6 +16,7 @@ DiagnosticKind::ConstantCycle = smear::graphqlx::constant-cycle
 DiagnosticKind::ConstantEnumCollision = smear::graphqlx::constant-enum-collision
 DiagnosticKind::ConstantTypeNotInputType = smear::graphqlx::constant-type-not-input-type
 DiagnosticKind::DivisionByZero = smear::graphqlx::division-by-zero
+DiagnosticKind::DuplicateDefault = smear::graphqlx::duplicate-default
 DiagnosticKind::DuplicateFilePath = smear::graphqlx::duplicate-file-path
 DiagnosticKind::DuplicatePackageName = smear::graphqlx::duplicate-package-name
 DiagnosticKind::DuplicateTypeParameter = smear::graphqlx::duplicate-type-parameter

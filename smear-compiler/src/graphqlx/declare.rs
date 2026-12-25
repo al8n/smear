@@ -43,8 +43,8 @@ use tokora::diagnostic::Location;
 
 use super::{
   builtin::{
-    ALIASES, BUILT_INS, BuiltinAlias, BuiltinDefinition, BuiltinName, CORE, META_TYPES, Replaced,
-    TYPE, Target, namespace, spelled,
+    ALIASES, BUILT_INS, BuiltinAlias, BuiltinDefinition, BuiltinName, CORE, DIRECTIVE, META_TYPES,
+    Replaced, TYPE, Target, namespace, spelled,
   },
   code::{DiagnosticKind, schema},
   collect::{Collected, Found, Items, Placed},
@@ -96,6 +96,25 @@ pub(crate) struct Declarations<'d, 'a> {
   pub(crate) reported: Vec<u32>,
   /// Whether any constant definition was declared in the program.
   pub(crate) has_constants: bool,
+}
+
+impl Declarations<'_, '_> {
+  /// The directive named `name` that the root module of the package at `package` declares itself:
+  /// a definition that replaces a GraphQL built-in is the built-in, and none of the package's own.
+  pub(crate) fn own_directive(&self, package: usize, name: Sym) -> Option<DefId> {
+    let key = (*self.roots.get(package)?, DIRECTIVE, name);
+    let at = self
+      .names
+      .binary_search_by(|binding: &Binding| {
+        (binding.module, binding.namespace, binding.name).cmp(&key)
+      })
+      .ok()?;
+    self
+      .names
+      .get(at)
+      .filter(|binding: &&Binding| !binding.replaces)
+      .map(|binding: &Binding| binding.def)
+  }
 }
 
 /// Where a definition is declared: what lowering appends the definition's own contribution from,

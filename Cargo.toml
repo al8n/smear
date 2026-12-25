@@ -8,6 +8,12 @@ members = [
   "tests/smear-noatomic",
   "smear-parser",
   "smear-compiler",
+  "smear-codegen",
+  "smear-codegen-cli",
+  "tests/smear-codegen-fixture",
+  "tests/smear-codegen-ops",
+  "smear-reactor",
+  "smear-resolver",
   "tests/smear-smoke",
 ]
 
@@ -38,6 +44,17 @@ members = [
 # holding `smear` and `smear-compiler` turns a compiler on behind `smear`, and the feature fence in
 # `smear/src/lib.rs` refuses the graph by name: name `validator` or `analysis` beside the dialect,
 # or select one package.
+#
+# `smear-codegen` turns `smear-compiler/graphqlx` on directly, and declares no feature of its own. A
+# bare workspace command also selects `smear-smoke`, which turns `smear/analysis` on, so the fence in
+# `smear/src/lib.rs` (`smear_compiler::__features::GRAPHQLX == cfg!(feature = "analysis")`) holds
+# there. A selection that holds `smear` and `smear-codegen` without `smear/analysis`, such as
+# `-p smear -p smear-codegen`, does not compile, and the fence refuses it by name.
+# `smear-codegen-fixture`, and `smear-codegen-ops`, whose items one of its trees names, depend on
+# `smear-codegen` only as a build-dependency, which Cargo resolves apart, so they add no feature
+# edge to `smear` or `smear-compiler`.
+# `smear-codegen-cli` turns on `smear-codegen`, and so `smear-compiler/graphqlx`: what
+# `smear-codegen` does above, no more.
 #
 # TWO members this arithmetic does not reach, both deliberately and for different reasons.
 #
@@ -72,8 +89,9 @@ members = [
 # and unify them into smear's own build — which is exactly the unification it exists to escape. It
 # carries its own `[workspace]` table; this says the same thing a second time, so a future `members`
 # glob cannot swallow it. `ci/noalloc/` is excluded for the same reason: no other member's features
-# may unify into its `smear`.
-exclude = ["ci/downstream", "ci/noalloc"]
+# may unify into its `smear`. `graphql-http-proto/fuzz` is built by nightly, with a sanitizer, and
+# carries its own `[workspace]` table too.
+exclude = ["ci/downstream", "ci/noalloc", "graphql-http-proto/fuzz"]
 
 resolver = "3"
 
@@ -152,6 +170,15 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(graphql_proto_plant_capture_before_arc)',
   'cfg(graphql_proto_plant_unchecked_load)',
   'cfg(graphql_proto_plant_projection_capture)',
+  # `smear-resolver/src/held/plants.rs`: each plants one defect in the resolvers' shared values, for
+  # a build whose test must fail.
+  'cfg(smear_resolver_plant_early_pointer)',
+  'cfg(smear_resolver_plant_loose_getter)',
+  'cfg(smear_resolver_plant_static_reference)',
+  'cfg(smear_resolver_plant_local_sent)',
+  'cfg(smear_resolver_plant_local_shared)',
+  'cfg(smear_resolver_plant_cell_sent)',
+  'cfg(smear_resolver_plant_cell_shared)',
   # `smear/benches/solo/perf/execute.rs`: enables the owned-executor benchmark twins.
   'cfg(smear_perf_owned_rows)',
 ] }

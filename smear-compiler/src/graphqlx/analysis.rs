@@ -15,7 +15,7 @@ use super::{
   code::DiagnosticKind,
   coerce, collect, declare,
   diagnostic::{Diagnostic, Diagnostics, Reporter},
-  id::{PackageId, SourceId},
+  id::{DefId, MemberId, PackageId, SourceId},
   implement, instantiate,
   limits::Limits,
   lower,
@@ -23,6 +23,8 @@ use super::{
   options::Options,
   package::Package,
   parse::{self, Documents},
+  positions::Positions,
+  reach::Reach,
   resolve,
   rules::{Meanings, Rules},
   set::{self, PackageView, ROOT},
@@ -138,6 +140,67 @@ impl Analysis {
   #[inline]
   pub fn is_ok(&self) -> bool {
     !self.diagnostics.has_errors()
+  }
+
+  /// The input objects and the unions a value of which can hold a `TypeRef`, every package's, in id
+  /// order, each with the input field of type `TypeRef` that a value of it reaches first: the answer smear's
+  /// `typeref-misuse` refuses a field's argument by, read off the same graph.
+  ///
+  /// A value of an input object holds what its input fields' complete types hold, every
+  /// contribution's: a list's element; each argument of a collection, a scalar `core`'s `@set` or
+  /// `@map` makes one; and each argument of an input object that a value of it holds, which its
+  /// own input fields say, found the same way. A scalar that is no collection holds nothing of its
+  /// arguments, and neither a directive applied to an input object nor that directive's arguments
+  /// give a value of it anything: they are metadata. So with `input Binding { t: TypeRef! }`,
+  /// `input Listed { b: [Binding] }` can hold a `TypeRef`, and with `scalar Token<T>`,
+  /// `input Hidden { t: Token<Binding> }` cannot. An input object one of whose fields is, under
+  /// lists alone, `TypeRef` holds one through that field.
+  ///
+  /// `TypeRef` names a definition, a value no operation can give, so a backend that leaves out
+  /// what can hold one reads it here, and does not follow the types again with rules of its own.
+  /// It is the analyzed program's answer, every package's input objects together, and it is given
+  /// whatever the verdict: in an analysis that is not ok, a type a phase could not complete holds
+  /// nothing. A union holds what its members do.
+  ///
+  /// Nothing is stored: a call does what the rule does once for a walk. It finds where every type
+  /// parameter of every definition stands, which says the arguments a value of each input object
+  /// holds, and walks the graph of what the input objects' fields reach, each once, linear in what
+  /// the definitions and their members hold, with a logarithm for each lookup.
+  ///
+  /// # Examples
+  ///
+  /// ```
+  /// use smear_compiler::graphqlx::{
+  ///   Layout, Limits, Namespace, Options, Package, SourceFile, Tier, analyze,
+  /// };
+  ///
+  /// let text = "type Query { ok: Int }\n\
+  ///             input Binding { t: TypeRef! }\n\
+  ///             input Listed { b: [Binding] }\n\
+  ///             scalar Token<T>\n\
+  ///             input Hidden { t: Token<Binding> }\n";
+  /// let root = Package::new("app", Layout::Flat, Tier::Std)
+  ///   .with_files([SourceFile::new("schema.graphqlx", text)]);
+  /// let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
+  /// assert!(analysis.is_ok());
+  /// let model = analysis.model();
+  /// let named = |name: &str| {
+  ///   model
+  ///     .lookup(Namespace::Type, format!("^::app::{name}"))
+  ///     .expect("defined")
+  /// };
+  /// let holders: Vec<_> = analysis
+  ///   .type_ref_holders()
+  ///   .into_iter()
+  ///   .map(|(def, _)| def)
+  ///   .collect();
+  /// assert!(holders.contains(&named("Binding")));
+  /// assert!(holders.contains(&named("Listed")));
+  /// assert!(!holders.contains(&named("Hidden")));
+  /// ```
+  pub fn type_ref_holders(&self) -> Vec<(DefId, MemberId)> {
+    let positions = Positions::of(&self.model, &self.sources);
+    Reach::of(&self.model, &positions).holders()
   }
 }
 

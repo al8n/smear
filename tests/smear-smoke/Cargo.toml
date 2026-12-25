@@ -37,6 +37,8 @@ smear = { path = "../../smear", default-features = false, features = [
   "validator",
   "introspection",
   "proto",
+  "http",
+  "assert-contracts",
   "analysis",
   "serde",
   "bytes",

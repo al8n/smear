@@ -1,0 +1,74 @@
+use ^::codegen::rust
+
+type User {
+  userID: ID!
+  name: String
+}
+
+interface Node { key: ID! }
+
+type Tag implements Node { key: ID! }
+
+type Repo {
+  stars: Int! @rust(default: "0i32")
+  note: Int @rust(default: "::core::option::Option::Some(1i32)")
+}
+
+type Scores {
+  scores: HashMap<Int, Int!>!
+}
+
+union Hit = User | Repo
+
+enum Color { IN_PROGRESS DONE }
+
+input Opts {
+  limit: Int! = 10
+  after: String
+}
+
+input Taken {
+  limit: Int = 10
+  default_limit: Int
+}
+
+input Patch {
+  bio: String @rust(presence: true)
+}
+
+input Pick @oneOf {
+  id: ID
+  byName: String
+}
+
+input Range<T = Int> {
+  max: T = 10
+  min: T
+}
+
+input Listed<T = Int> {
+  l: [T] = [1] @rust(default: "::core::option::Option::None")
+}
+
+input Both {
+  n: Int = 10 @rust(default: "::core::option::Option::Some(7i32)")
+}
+
+input Wrapped<T> {
+  v: T
+}
+
+type Page<T> {
+  first: T!
+  maybe: T
+}
+
+type Shelf<U> {
+  page: Page<U>!
+}
+
+type Holder {
+  node: Node
+  hit: Hit
+  color: Color!
+}

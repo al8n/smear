@@ -145,7 +145,7 @@ pub(crate) struct ProviderKey<'a> {
 }
 
 /// One package: its name, how its files map to modules, its tier, its files, the packages it
-/// depends on, and its integer provider.
+/// depends on, its integer provider, and the directive of its own that states a field's default.
 ///
 /// Built with [`Package::new`] and the `with_*` setters, and read through its getters. The fields
 /// are private so that a field added later breaks no caller. Nothing is checked while building;
@@ -161,6 +161,7 @@ pub struct Package<S> {
   files: Vec<SourceFile<S>>,
   dependencies: Vec<Box<[u8]>>,
   integers: Option<IntegerProvider>,
+  default_directive: Option<Box<[u8]>>,
 }
 
 impl<S> Package<S> {
@@ -176,6 +177,7 @@ impl<S> Package<S> {
       files: Vec::new(),
       dependencies: Vec::new(),
       integers: None,
+      default_directive: None,
     }
   }
 
@@ -218,6 +220,45 @@ impl<S> Package<S> {
     self
   }
 
+  /// The same package, whose directive `@name` states the default of the field it stands on: the
+  /// analysis reads `@name(value: …)` as it reads `= …`, on a field of an object type or of an
+  /// interface, whichever package applies it. A field that writes both is
+  /// [`DuplicateDefault`](crate::graphqlx::DiagnosticKind::DuplicateDefault).
+  ///
+  /// `name` is a directive this package defines in its root module, with an argument named `value`,
+  /// that is not `repeatable` and takes no type parameter. Any other name states nothing, and says
+  /// nothing: [`Def::states_default`](crate::graphqlx::Def::states_default) tells which directives
+  /// the analysis reads so.
+  ///
+  /// Declare `value` as a custom scalar of the package's own. The model keeps the argument as it is
+  /// written, typed by that scalar, and no other type expects a value that nothing judged.
+  ///
+  /// ```
+  /// use smear_compiler::graphqlx::{
+  ///   Layout, Limits, Namespace, Options, Package, SourceFile, Tier, analyze,
+  /// };
+  ///
+  /// let text = "scalar Any\n\
+  ///             directive @default(value: Any!) on FIELD_DEFINITION\n\
+  ///             type Query { limit: Int! @default(value: 10) }\n";
+  /// let root = Package::new("app", Layout::Flat, Tier::Core)
+  ///   .with_files([SourceFile::new("schema.graphqlx", text)])
+  ///   .with_default_directive("default");
+  /// let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
+  /// assert!(analysis.is_ok());
+  ///
+  /// let model = analysis.model();
+  /// let query = model.lookup(Namespace::Type, "^::app::Query").expect("`Query`");
+  /// let limit = model.def(query).fields().into_iter().next().expect("`limit`");
+  /// let default = model.member(limit).default().expect("a default");
+  /// assert!(model.value(default).kind().is_int());
+  /// ```
+  #[must_use]
+  pub fn with_default_directive(mut self, name: impl AsRef<[u8]>) -> Self {
+    self.default_directive = Some(name.as_ref().into());
+    self
+  }
+
   /// The name, as it was given.
   #[inline]
   pub fn name(&self) -> &[u8] {
@@ -252,5 +293,11 @@ impl<S> Package<S> {
   #[inline]
   pub const fn integers(&self) -> Option<&IntegerProvider> {
     self.integers.as_ref()
+  }
+
+  /// The name of the directive that states a field's default, when the package gives one.
+  #[inline]
+  pub fn default_directive(&self) -> Option<&[u8]> {
+    self.default_directive.as_deref()
   }
 }

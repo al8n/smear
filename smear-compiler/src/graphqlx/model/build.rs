@@ -417,6 +417,7 @@ impl ModelBuilder {
       members: IdRange::new(0, 0),
       locations: Run::default(),
       repeatable: false,
+      states_default: false,
       tier: Tier::Core,
       metadata: false,
       grows: false,
@@ -529,6 +530,12 @@ impl ModelBuilder {
   /// Makes the directive definition `def` repeatable.
   pub fn set_repeatable(&mut self, def: DefId) {
     self.model.defs[def.get() as usize].repeatable = true;
+  }
+
+  /// Makes an application of the directive definition `def` state the default of the field it stands
+  /// on.
+  pub fn set_states_default(&mut self, def: DefId) {
+    self.model.defs[def.get() as usize].states_default = true;
   }
 
   /// Makes `def` the intrinsic primitive `primitive`.

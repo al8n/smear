@@ -84,6 +84,86 @@ All notable changes to Smear are documented in this file.
   of its container, so to parse a query and drop its tree costs about a fifth less. The stack that it
   takes is constant, as before. `Nestable`, which no other crate implements, has `unlink` in place of
   `into_children`, `Children` stands in the place of `Worklist`, and `NestPtr::nest` is `NewNestPtr`'s.
+- `smear-codegen`: a code generator (`publish = false`, compiled by `smear-codegen-fixture`):
+  `Generator` trait and `Base` driver, `@rust`/`@default` base directives and `build.rs` helper,
+  Rust identifier/collision and rustdoc sanitization rules, named/wrapper type mapping with
+  iterative recursion boxing and view/shape classification, unit enums, structs and `@oneOf` value
+  enums with vitrina families (including `map` and `members` collection shapes) and method-name
+  claiming, `new` constructors with lowered schema defaults, and generic definitions with
+  `vitrina::Nullness<Scope>` identity impls. `@rust(presence: true)` gives a nullable input field
+  vitrina's `Presence`, which tells an absent field from a null one. `generate_run` takes a `Plan`,
+  which skips a definition, leaves a field out or holds a definition as another type, and
+  `CodegenOptions::with_extern_packages` names the items that another crate holds. An interface is a
+  trait, an extension trait and a value enum, with an impl for each object that lists it. A marker
+  is an empty trait, with one for each type that lists it, and one with type parameters is a generic
+  trait, with one for each type and list of arguments. A union is an enum with a newtype variant
+  for each member. `Plugin`s add items beside the one generator that decides the layout.
+  `build::write_runs` writes several trees of one analysis: a run gives back what it wrote, and a
+  later one finds items there, a whole interface among them. Each item made for a definition ends its docs with where the schema
+  defines it, and the build helper writes a span table, `<file_name>.spans.json`, beside the file:
+  the lines, bytes and schema position of each item, field, variant and method, and the plugin that
+  added it. `@rust`'s `view`,
+  `via`, `copy`, `literal` and `collection` record facts of a scalar's Rust type, which hold at
+  every position of that type, as do the `TypeFacts` of the options; two that differ are
+  `smear::codegen::fact-conflict`, and a custom scalar's literal lowers through its constructor.
+  `CodegenOptions` gains three switches, off unless set: `default_impls`, `schema_defaults` and
+  `display`. A constant is a function, and a `const` item where its value is one. A type's own
+  default is lowered where a literal leaves a field out, and under `default_impls` each struct, enum
+  and value enum that has one in the schema implements `Default` with it. A union's value is
+  its member's variant, and a member that is a list is named after its element, `IntList`. The five
+  scalars that GraphQL names are `Int`, `Float`, `Boolean`, `String` and `Id` in a variant and in a
+  value enum's name, however the schema writes them. A type
+  alias is a Rust alias, which no generated item names, and one that Rust cannot write is left out with a
+  warning; a route, a union's member and an `implements` entry follow one. `@default(value: …)` on a field
+  is the field's default, as `= …` is, unless `CodegenOptions::with_default_directive_read(false)`.
+  A type parameter that its definition reads only as `T!` is its argument's non-null type in every
+  tree, `Conn<User>`, and has no bound. A bound of the schema is a bound of the item and of its impls,
+  and an interface with type parameters is a generic trait, which an object implements for what each of
+  its entries passes, with a value enum for each instantiation that the schema names, `EdgeUserValue`.
+  A hook that writes a type of its own asks `GenCx::bounded`
+  before it writes `T::NonNull`: a parameter read only as `T!` has no bound now.
+- `smear-codegen`: a `Downstream` registers definitions, scalars bound to Rust types and routes from
+  Rust, as GraphQLx source that `build::Schema::with_downstreams` adds to a build.
+  `smear::schema::schema-extension-without-schema` can be waived.
+- `smear-codegen`: `CodegenOptions::with_serde` makes every generated item serde's `Serialize` and
+  `Deserialize`, under the schema's names, with a nullable value written as `null`, an input's
+  defaults read for missing fields, bounds on each generic item's parameters, unions and
+  interfaces of objects tagged by `__typename`, and a union with an input object written as the
+  OneOf input object it stands for, `{"byName": {…}}`.
+- `smear-codegen`: `CodegenOptions::with_arguments` writes a struct for the arguments of each field of an
+  object and an interface, `UserOrdersArgs` for `User.orders`, built as an input object is.
+  `ArgumentOptions` names it, and `[output.arguments]` in the manifest turns it on. The hooks `arguments`
+  and `argument` change it, a plugin reads it by `PluginCx::arguments` and turns it on by
+  `needs_arguments`, and `@rust` stands on an argument.
+- `smear-codegen`: `Layer` says how the schema reads a member's type, layer by layer, whatever Rust
+  type holds it: `GenCx::layers` and `PluginCx::layers`.
+- `smear-codegen-cli`: `smear-codegen explain` reads cargo's JSON messages and says which lines of
+  the schema an error in generated code comes from. `smear-codegen` reads a span table back:
+  `SpanTable::from_parts`, `at` and `sources`, with `SpanSource`, `SpanPart`, `SpanPlace` and
+  `SpanKind`.
+- `smear-codegen-cli`: the `smear-codegen` command (`publish = false`). `generate` writes what the
+  manifest `smear-codegen.toml` names, and `check` fails when a file is not what would be written.
+  `smear-codegen` gains `build::prepare`, which generates and writes nothing, and makes
+  `build::write_file` and `build::table_beside` public.
+- `smear-compiler`: a directive that states a field's default, for a schema in GraphQL's syntax.
+  - **`Package::with_default_directive("default")`** says that `@default(value: …)`, which the
+    package's root module defines, states the default of the output field it stands on:
+    `Member::default()` answers it as if the field had written `= …`, coerced by the same rules
+    against the field's type. No name means anything by itself, and `Def::states_default()` tells
+    which directives are read so.
+  - **The argument quotes the value:** in the model it is a `ValueKind::Literal`, the text as
+    written, so that `null`, a constant, a `const { … }` block and a typed value may stand there
+    whatever its type is.
+  - **Diagnostics:** `DiagnosticKind::DuplicateDefault` (`smear::graphqlx::duplicate-default`), for a
+    field that writes both.
+- `smear-compiler`: `union_member_key` names the field that stands for a union's member in the
+  `@oneOf` input object the union is in GraphQL: `byName`, `intList`, `pageUser`. The five scalars
+  that GraphQL names are read by their type, so `i32` and `Int` are both `int`.
+- `smear-compiler`: `graphql_scalar` and `written_scalar` answer GraphQL's name of such a scalar,
+  and `instance_name` and `list_name` put the name of an instantiation and of a list together.
+- `smear`: a feature `http` mounts the GraphQL server's machine, `graphql-http-proto`, as
+  `smear::http`. It implies `proto` and `bytes_1`, and no tier. `alloc`, `std`, `serde` and
+  `introspection` reach the machine too, and `assert-contracts` is its own.
 - `smear-compiler`: a GraphQLx union's own default, and with it every form of the language.
   - **`union Id = u64 | string = 0u64`** is a value of the union: `Def::default()` answers it, and
     the walk reaches it at `Site::TypeDefault`. `= A`, a member's name, is that member's own default,
@@ -1642,6 +1722,10 @@ All notable changes to Smear are documented in this file.
   directives and a `where_clause()` accessor, so `ScalarTypeDefinition::new`
   takes the clause last, and the lossless node may hold a `WhereClause` child,
   read by the typed wrapper's `where_clause`.
+- `smear-compiler`: `Analysis::type_ref_holders` answers the input objects a value of which can
+  hold a `TypeRef`, every package's, in id order, each with the input field of that type a value
+  reaches first: the graph `typeref-misuse` reads, so a backend that leaves such input objects out
+  does not follow the types again with rules of its own. A call computes it; nothing is stored.
 
 ## [0.0.1] - 2026-10-30
 

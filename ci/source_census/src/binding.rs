@@ -82,7 +82,7 @@ pub(crate) enum Tree {
 }
 
 /// Every tree the census reads.
-pub(crate) const TREES: [Tree; 1] = [Tree::Machine];
+pub(crate) const TREES: [Tree; 2] = [Tree::Machine, Tree::Driver];
 
 impl Tree {
   /// The directory it is in.

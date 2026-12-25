@@ -1,0 +1,60 @@
+use ^::codegen::rust
+
+"A user record in the root module."
+type User {
+  id: ID!
+  name: String!
+  nickname: String
+  active: Boolean!
+  tags: [String!]! @rust(item: "tag")
+  status: models::Status!
+  scores: HashMap<string, Int!>!
+  rank: BTreeMap<models::Priority, Int!>!
+}
+
+"A self-recursive node whose back-edge is boxed."
+type Node {
+  value: Int!
+  next: Node
+}
+
+"Mutual recursion cycle A <-> B."
+type CycleA {
+  b: CycleB!
+}
+
+type CycleB {
+  a: CycleA
+}
+
+input Pick @oneOf {
+  id: ID
+  name: String
+}
+
+input Filter @oneOf {
+  not: Filter
+  eq: String
+}
+
+input Params {
+  a: Int = 3
+  b: Int!
+  c: Int
+  custom: Int = 5 @rust(default: "::core::option::Option::Some(7i32)")
+}
+
+input Wrapper {
+  params: Params! = { b: 1, c: null }
+  defaults: HashMap<string, Int>! = map!{"alpha" => 10, "beta" => null}
+  pick: Pick! = { id: "7" }
+  filter: Filter! = { not: { eq: "x" } }
+  subContainer: models::SubContainer! = { child: {}, choice: { fallback: 2 } }
+}
+
+"What a page is read with."
+type PageSettings {
+  limit: Int! @^::codegen::default(value: 10)
+  order: [String!]! @^::codegen::default(value: ["name"])
+  title: String!
+}

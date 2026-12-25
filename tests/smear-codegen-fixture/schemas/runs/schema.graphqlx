@@ -1,0 +1,97 @@
+enum Color {
+  RED
+  GREEN
+}
+
+type Range {
+  min: Int!
+  max: Int!
+}
+
+interface Titled {
+  title: String!
+}
+
+type Author implements Titled {
+  id: ID!
+  title: String!
+  posts: [Post!]!
+}
+
+type Post implements Titled {
+  id: ID!
+  title: String!
+  author: Author!
+  color: Color!
+  range: Range!
+  charge: Charge
+  priced: Priced
+  related: [Post!]
+}
+
+union Subject = Post | Author
+
+interface Priced {
+  cents: Int!
+}
+
+interface Taxed implements Priced {
+  cents: Int!
+  rate: Int!
+}
+
+interface Billable @marker
+
+type Money implements Priced & Billable {
+  cents: Int!
+}
+
+type Fee implements Priced & Taxed {
+  cents: Int!
+  rate: Int!
+}
+
+union Charge = Money | Fee
+
+type Bill<T> where T: Billable {
+  item: T!
+}
+
+type Parcel implements Billable {
+  size: Int!
+}
+
+scalar Cents implements Billable @extern(lang: "rust", type: "crate::facts_types::Cents")
+
+type Coin implements Billable {
+  n: Int!
+}
+
+type Shipment {
+  parcel: Bill<Parcel>
+  money: Bill<Money>
+  coin: Bill<Coin>
+  cents: Bill<Cents>
+}
+
+type Links {
+  posts: [Post!]!
+}
+
+input Upto<T = Int> {
+  max: T!
+}
+
+input PostFilter {
+  color: Color = RED
+  ids: Upto<ID>
+}
+
+input Paint {
+  c: Color = GREEN
+  least: Upto<Int>
+}
+
+type Query {
+  post(id: ID!): Post
+}

@@ -35,6 +35,7 @@ smear = { path = "../../smear", default-features = false, features = [
   "materialized-numbers",
   "test-support",
   "serde",
+  "assert-contracts",
   "bstr",
   "bstr_1",
   "packvec",

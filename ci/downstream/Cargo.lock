@@ -18,10 +18,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d92bec98840b8f03a5ff5413de5293bfcd8bf96467cf5452609f939ec6f5de16"
 
 [[package]]
+name = "block-buffer"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+
+[[package]]
+name = "cfg-if"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "convert_case"
@@ -39,6 +54,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4fc0c72149e924a8bc983a767c1246ffec8a25d12b46f5e4ae2b2e842c4e12f3"
 dependencies = [
  "rustversion",
+]
+
+[[package]]
+name = "cpufeatures"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "crypto-common"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
+dependencies = [
+ "hybrid-array",
 ]
 
 [[package]]
@@ -71,20 +104,82 @@ dependencies = [
 ]
 
 [[package]]
+name = "digest"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+dependencies = [
+ "block-buffer",
+ "crypto-common",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
+name = "formdata-proto"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e13569d8c40ce635ff4237ab86aa78d3da92494dbad3d15039abbf3983475afc"
+dependencies = [
+ "http-semantics",
+ "thiserror",
+]
+
+[[package]]
+name = "fulmar"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c758a3a255dd8c65b67789b8838b20a2ff94c54dbff2df633757035d1114cb86"
+dependencies = [
+ "formdata-proto",
+ "h1-proto",
+ "http-semantics",
+ "websocket-proto",
+]
+
+[[package]]
+name = "graphql-http-proto"
+version = "0.0.1"
+dependencies = [
+ "fulmar",
+ "graphql-proto",
+ "smear-compiler",
+ "smear-parser",
+]
+
+[[package]]
 name = "graphql-proto"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "derive_more",
  "portable-atomic",
  "smear-compiler",
  "smear-parser",
  "tokora",
+]
+
+[[package]]
+name = "h1-proto"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96e6937461f63c48d8439fa8b5890ce9ed91c0e0bdaa7b3b711abae790e4a93d"
+dependencies = [
+ "derive_more",
+ "http-semantics",
+ "thiserror",
+]
+
+[[package]]
+name = "http-semantics"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f0f7201477591dfe0a67058591aa1e42733f1990c35ca9df9bcaf273a990939"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]
@@ -105,6 +200,12 @@ dependencies = [
  "hybrid-array",
  "rustversion",
 ]
+
+[[package]]
+name = "libc"
+version = "0.2.192"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "logos"
@@ -187,6 +288,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
 name = "regex-automata"
 version = "0.4.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -231,8 +338,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "smear"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "smear-compiler",
  "smear-lexer",
@@ -241,9 +359,10 @@ dependencies = [
 
 [[package]]
 name = "smear-compiler"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "derive_more",
+ "smear-parser",
  "tokora",
 ]
 
@@ -252,6 +371,7 @@ name = "smear-downstream"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "graphql-http-proto",
  "graphql-proto",
  "smear",
  "smear-compiler",
@@ -261,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "smear-lexer"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "derive_more",
  "memspan",
@@ -272,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "smear-parser"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "ascii",
  "derive_more",
@@ -363,3 +483,17 @@ name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
+
+[[package]]
+name = "websocket-proto"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37d3651545b03b2ea937a332b10776676496db554368232e4edf98758e1a9bad"
+dependencies = [
+ "derive_more",
+ "h1-proto",
+ "http-semantics",
+ "rand_core",
+ "sha1",
+ "thiserror",
+]

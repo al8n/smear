@@ -1,0 +1,107 @@
+"""
+Doc cases exercising every B2 rustdoc rule:
+
+Untagged fence:
+
+```
+let x = 1;
+```
+
+Indented code block:
+
+    let x = [a];
+    <b> https://example.com
+
+Rust and doctest-tagged fences (must become text, never run):
+
+```rust
+fn main() { compile_error!("must not execute"); }
+```
+
+```ignore
+let y = 2;
+```
+
+```edition2024,no_run
+let z = 3;
+```
+
+Non-rust fence:
+
+```json
+{"a": [1]}
+```
+
+Brackets and links: priority [high], inline [a](https://example.com), bare path [the user](User),
+reference [text][ref].
+
+[ref]: https://example.com
+
+HTML and URLs: a <b>bold</b> tag, a < b and c <= d, bare https://example.com/z and
+already <https://example.com>.
+
+Inline code spans: `[high] <b> https://example.com` and `` `Vec<T>` ``.
+
+Tilde and longer fences:
+
+~~~rust
+```
+still inside tilde fence
+~~~
+
+````
+```
+still inside longer fence [a] <b>
+````
+"""
+type Option {
+  value: Int!
+}
+
+type Vec {
+  items: [Int!]!
+}
+
+type Box {
+  boxed: Box
+}
+
+type Result {
+  ok: Boolean!
+}
+
+type Some {
+  inner: Option
+}
+
+type None {
+  empty: Int
+}
+
+type Scope {
+  name: String!
+}
+
+type i32 {
+  raw: Int!
+}
+
+type bool {
+  flag: Boolean!
+}
+
+type TrickyFields {
+  type: String!
+  self: Int!
+  crate: Int!
+  super: Int!
+  new: Int!
+  entry: str::Entry!
+  depVitrina: ^::vitrina::Marker!
+  depPackvec: ^::packvec::Blob!
+}
+
+enum TrickyEnum {
+  Self
+  OK
+}

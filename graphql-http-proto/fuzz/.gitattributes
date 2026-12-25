@@ -1,0 +1,2 @@
+# A seed is the octets a target is fed. Its CRLFs are part of it.
+seeds/** -text

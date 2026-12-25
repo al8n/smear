@@ -1,0 +1,54 @@
+"Someone."
+type User {
+  name: String!
+}
+
+type Repo {
+  url: String!
+  "What was found last, which can be a repository again."
+  last: SearchResult
+}
+
+type Comment {
+  text: String!
+  on: [SearchResult!]!
+}
+
+"What a search finds."
+union SearchResult = User | Repo
+
+extend union SearchResult = Comment
+
+union Either<A, B> = A | B
+
+type Page<T> {
+  first: T!
+  maybe: T
+}
+
+union Edge<A> = A | Page<A>
+
+type Shelf {
+  hit: SearchResult
+  pair: Either<User, Repo>!
+  edge: Edge<User>
+}
+
+input ByName {
+  name: String!
+}
+
+union Inner = String | ByName
+
+union Filter = Int | ByName | [Int!]
+
+input Search {
+  filter: Filter! = ByName { name: "a" }
+  limit: Filter = 5
+  sizes: Filter! = [1, 2]
+  inner: [Inner!]! = ["b"]
+}
+
+type Found {
+  hit: SearchResult! = User { name: "someone" }
+}

@@ -1,0 +1,10 @@
+use ^::codegen::rust
+
+"What a request changes of a record."
+input Patch @rust(presence: true) {
+  id: ID!
+  bio: String
+  limit: Int
+  tags: [String!]
+  parent: Patch
+}

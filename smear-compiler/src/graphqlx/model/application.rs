@@ -213,6 +213,12 @@ impl<'a> Application<'a> {
   /// that [`Limits::max_value_steps`](crate::graphqlx::Limits::max_value_steps) or
   /// [`Limits::max_values`](crate::graphqlx::Limits::max_values) could not pay for, or whose
   /// default's copy would hold a copy of itself.
+  ///
+  /// The argument of a directive that [states a field's default](crate::graphqlx::Def::states_default),
+  /// on an output field, quotes its value: it is a [`Literal`](crate::graphqlx::ValueKind::Literal), the
+  /// text as written, whatever the argument's type is, and the value itself is the field's
+  /// [`default`](crate::graphqlx::Member::default).
+  ///
   /// An application of a generic directive with its complete type arguments has each value, a
   /// copy included, coerced against its argument's type under them, and reads "required" there.
   #[inline]
