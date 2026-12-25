@@ -7,6 +7,7 @@ use std::{
   collections::{BTreeMap, BTreeSet},
   fmt::Write as _,
   ops::Range,
+  rc::Rc,
 };
 
 use smear_compiler::graphqlx::{Analysis, Bound, SourceId};
@@ -14,6 +15,7 @@ use tokora::diagnostic::Location;
 
 use crate::{
   locate,
+  plugin::By,
   print::{
     Emitted, lexer,
     parts::{Part, parts},
@@ -78,8 +80,9 @@ impl SpanTable {
   /// `first` and `last` are lines of the file, 1-based, and `from` and `to` its bytes. `source` is
   /// an index into `sources`, `start` and `end` are bytes of that file of the schema, and `line`
   /// and `column` where `start` stands in it, 1-based, the column counting characters. A part with
-  /// no place in the schema has `null` for the last five, and one whose schema text was not read
-  /// for `line` and `column`. A reader finds a column by its name in `columns`.
+  /// no place in the schema has `null` for these five, and one whose schema text was not read
+  /// for `line` and `column`. `by` is the name of the plugin that added the item, and `null` for the
+  /// layout owner's. A reader finds a column by its name in `columns`.
   pub fn to_json(&self) -> String {
     let mut out = String::new();
     let _ = write!(
@@ -99,7 +102,7 @@ impl SpanTable {
     }
     out.push_str(
       "],\n\"columns\":[\"first\",\"last\",\"from\",\"to\",\"kind\",\"name\",\"source\",\"start\",\
-       \"end\",\"line\",\"column\"],\n\"spans\":[",
+       \"end\",\"line\",\"column\",\"by\"],\n\"spans\":[",
     );
     for (index, entry) in self.entries.iter().enumerate() {
       out.push_str(if index == 0 { "\n" } else { ",\n" });
@@ -116,7 +119,7 @@ impl SpanTable {
       );
       string(&mut out, &entry.name);
       match entry.place {
-        None => out.push_str(",null,null,null,null,null]"),
+        None => out.push_str(",null,null,null,null,null"),
         Some(SpanPlace {
           source,
           start,
@@ -125,11 +128,17 @@ impl SpanTable {
         }) => {
           let _ = write!(out, ",{source},{start},{end},");
           let _ = match position {
-            Some((line, column)) => write!(out, "{line},{column}]"),
-            None => write!(out, "null,null]"),
+            Some((line, column)) => write!(out, "{line},{column}"),
+            None => write!(out, "null,null"),
           };
         }
       }
+      out.push(',');
+      match &entry.by {
+        Some(plugin) => string(&mut out, plugin),
+        None => out.push_str("null"),
+      }
+      out.push(']');
     }
     out.push_str("\n]}\n");
     out
@@ -204,7 +213,7 @@ impl SpanTable {
           kind: mark.kind,
           name: mark.name,
           place,
-          by: None,
+          by: mark.by.as_deref().map(String::from),
         }
       })
       .collect();
@@ -410,6 +419,8 @@ pub(crate) struct Mark {
   kind: SpanKind,
   name: String,
   at: Location,
+  /// The plugin that added its item.
+  by: Option<Rc<str>>,
 }
 
 /// A text being assembled, with the items whose parts are to be marked, and their marks once
@@ -452,6 +463,10 @@ impl Page {
       let Some(lexed) = lexer::lex(text) else {
         continue;
       };
+      let by = match &emitted.by {
+        By::Owner => None,
+        By::Plugin { name, .. } => Some(Rc::clone(name)),
+      };
       let end = |token: usize| lexed.get(token).map(|&(_, end)| end);
       for part in parts(&emitted.tokens) {
         let after = part.first.checked_sub(1).map_or(Some(0), end);
@@ -470,6 +485,7 @@ impl Page {
           kind: part.kind,
           name: part.name,
           at,
+          by: by.clone(),
         });
       }
     }

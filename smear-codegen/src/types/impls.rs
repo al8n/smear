@@ -17,6 +17,7 @@ use crate::{
 };
 
 /// One pending impl.
+#[derive(Clone)]
 enum Pending {
   /// A generated item's.
   Generated(DefId),
@@ -28,6 +29,7 @@ enum Pending {
 }
 
 /// The types that take an impl, in first-reached order.
+#[derive(Clone)]
 pub(crate) struct Impls {
   /// The generated items reached.
   generated: BTreeSet<DefId>,

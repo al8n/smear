@@ -175,7 +175,7 @@ pub(crate) fn check(
   let model = cx.model();
   let mut claims = Claims {
     tables,
-    index: tables.tree().index(model),
+    index: tables.tree().index(model, tables.names()),
     names: BTreeMap::new(),
     associated: BTreeMap::new(),
   };

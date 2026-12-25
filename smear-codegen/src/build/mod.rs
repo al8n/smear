@@ -86,7 +86,10 @@ use std::{
   io::{self, Write},
   iter, panic,
   path::{Path, PathBuf},
-  sync::atomic::{AtomicUsize, Ordering},
+  sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  },
   thread,
 };
 
@@ -97,7 +100,7 @@ use tokora::diagnostic::{Code, Diagnose, Severity};
 
 use crate::{
   BaseForm, CodegenOptions, Downstream, Generator, Output, Plugin, Run, SpanTable, Written,
-  agree::refusal, generate_run, tree, waivers,
+  agree::refusal, generate_run, tree, waivers, written::Record,
 };
 
 mod directory;
@@ -523,6 +526,8 @@ pub struct Runs<'a> {
   /// The codes that every run so far waives; `None` before the first.
   waived: Option<Vec<Code>>,
   runs: usize,
+  /// What the last run wrote.
+  last: Option<Arc<Record>>,
   /// Whether a run wrote no file.
   refused: bool,
 }
@@ -573,8 +578,11 @@ impl<'a> Runs<'a> {
       return None;
     }
 
-    let generated = generate_run(run, self.analysis, self.texts);
+    let generated = generate_run(run.after(self.last.clone()), self.analysis, self.texts);
     let written = generated.written().cloned();
+    if let Some(written) = &written {
+      self.last = Some(Arc::clone(written.record()));
+    }
     let output = generated.into_output();
     let warning_count = output.warning_count();
     let spans = output.spans().map(SpanTable::to_json);
@@ -649,6 +657,7 @@ pub(crate) fn build_runs<G: Generator + ?Sized>(
     omitted: Vec::new(),
     waived: None,
     runs: 0,
+    last: None,
     refused: false,
   };
   runs(&mut all);

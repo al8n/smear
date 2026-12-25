@@ -5,13 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use smear_compiler::graphqlx::{Def, DefId, DefKind, MemberId, Model, TyKind, TypeExprId};
 
 use crate::{
+  WrittenDef,
+  interfaces::instances::{Named, Shown},
   options::InterfaceOptions,
-  outline::Outline,
-  types::Seen,
+  outline::{Outline, Place},
+  types::{Seen, generics::Generics},
   walk::{Disposition, Kind},
 };
 
-/// An `implements` entry that names an interface or a marker the tree writes.
+/// An `implements` entry that names an interface or a marker whose trait the tree can name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
   pub(crate) interface: DefId,
@@ -28,8 +30,11 @@ pub(crate) enum NoValue {
   /// This object implements it and is held as another Rust type, of which the generator knows no
   /// getter.
   Held(DefId),
-  /// This object implements it, and this tree does not write the object.
+  /// This object implements it, and this tree does not write the object: the plan skips it, or its item
+  /// is elsewhere.
   NotHere(DefId),
+  /// The run that wrote the interface gives it none, for a reason that its record holds.
+  There,
 }
 
 /// An interface with fields, as the tree writes it.
@@ -43,12 +48,18 @@ pub(crate) struct Interfaces {
   interfaces: BTreeMap<DefId, Interface>,
   /// What each object and interface that the tree writes lists.
   entries: BTreeMap<DefId, Vec<Entry>>,
-  /// The same as pairs, the one that lists first.
+  /// Each object and interface with each that it lists, where one tree writes both: there is an impl, or
+  /// a supertrait, to lean on.
   pairs: BTreeSet<(DefId, DefId)>,
   /// The members of each object that lists an interface with fields, by their schema names.
   storages: BTreeMap<DefId, BTreeMap<String, MemberId>>,
   /// The markers, each with every definition that lists it, and its entry, in id order.
   markers: BTreeMap<DefId, Vec<(DefId, TypeExprId)>>,
+  /// The same for the markers that another tree, or another crate, holds.
+  markers_elsewhere: BTreeMap<DefId, Vec<(DefId, TypeExprId)>>,
+  /// The interfaces with fields that another run of this build wrote, each with whether it has a value
+  /// enum there. Everything that implements one is found with it.
+  found: BTreeMap<DefId, Result<(), NoValue>>,
 }
 
 impl Interfaces {
@@ -60,10 +71,18 @@ impl Interfaces {
     routes: Seen<'_>,
     options: &InterfaceOptions,
   ) -> Self {
-    let written = |id: DefId| {
-      outline.disposition(id) == Disposition::Emit(Kind::Interface)
-        && model.def(id).type_params().next().is_none()
+    // Where the trait of an interface is; `None` for one that this release does not name.
+    let trait_at = |id: DefId| {
+      let (Disposition::Emit(Kind::Interface) | Disposition::Extern(Kind::Interface)) =
+        outline.disposition(id)
+      else {
+        return None;
+      };
+      let place = outline.place(id);
+      let named = model.def(id).is_marker() || matches!(place, Place::Here | Place::OtherTree);
+      named.then_some(place)
     };
+    let written = |id: DefId| trait_at(id) == Some(Place::Here);
     let mut interfaces: BTreeMap<DefId, Interface> = model
       .defs()
       .into_iter()
@@ -89,31 +108,50 @@ impl Interfaces {
       .filter(|&id| written(id) && model.def(id).is_marker())
       .map(|id| (id, Vec::new()))
       .collect();
-    if !markers.is_empty() {
+    let mut markers_elsewhere: BTreeMap<DefId, Vec<(DefId, TypeExprId)>> = model
+      .defs()
+      .into_iter()
+      .filter(|&id| model.def(id).is_marker() && trait_at(id).is_some_and(Place::is_elsewhere))
+      .map(|id| (id, Vec::new()))
+      .collect();
+    if !(markers.is_empty() && markers_elsewhere.is_empty()) {
       for id in model.defs() {
         for entry in listed(model, model.def(id)) {
           #[cfg(test)]
           crate::steps::tick();
-          if let Some(listers) = markers.get_mut(&entry.interface) {
+          let listers = markers
+            .get_mut(&entry.interface)
+            .or_else(|| markers_elsewhere.get_mut(&entry.interface));
+          if let Some(listers) = listers {
             listers.push((id, entry.at));
           }
         }
       }
     }
+    let found = model
+      .defs()
+      .into_iter()
+      .filter(|&id| !model.def(id).is_marker() && trait_at(id) == Some(Place::OtherTree))
+      .map(|id| {
+        let value = outline.found(id).and_then(WrittenDef::value_path);
+        (id, value.map(|_| ()).ok_or(NoValue::There))
+      })
+      .collect();
     let mut entries = BTreeMap::new();
     let mut pairs = BTreeSet::new();
     let mut storages = BTreeMap::new();
     for id in model.defs() {
       let object = match outline.in_program(id) {
         Disposition::Emit(Kind::Object) | Disposition::Extern(Kind::Object) => true,
-        Disposition::Emit(Kind::Interface) => false,
+        Disposition::Emit(Kind::Interface) | Disposition::Extern(Kind::Interface) => false,
         _ => continue,
       };
       let def = model.def(id);
       let listed: Vec<Entry> = listed(model, def)
-        .filter(|entry| written(entry.interface))
+        .filter(|entry| trait_at(entry.interface).is_some())
         .collect();
-      let here = matches!(outline.disposition(id), Disposition::Emit(_));
+      let place = outline.place(id);
+      let here = place == Place::Here;
       if object {
         let none = if def.type_params().next().is_some() {
           Err(NoValue::Generic(id))
@@ -133,8 +171,14 @@ impl Interfaces {
           }
         }
       }
+      if matches!(place, Place::Here | Place::OtherTree) {
+        // The outline asked that a found interface and what lists it are of one run.
+        let both = listed
+          .iter()
+          .filter(|entry| trait_at(entry.interface) == Some(place));
+        pairs.extend(both.map(|entry| (id, entry.interface)));
+      }
       if here {
-        pairs.extend(listed.iter().map(|entry| (id, entry.interface)));
         if object
           && listed
             .iter()
@@ -157,6 +201,11 @@ impl Interfaces {
       pairs,
       storages,
       markers,
+      markers_elsewhere,
+      found,
+    }
+  }
+
   /// Takes out the entries `again`, each of which is one Rust trait with an earlier one of its
   /// definition: one impl serves both, and one supertrait.
   pub(crate) fn join(&mut self, again: &BTreeSet<TypeExprId>) {
@@ -186,9 +235,38 @@ impl Interfaces {
     self.interfaces.contains_key(&def)
   }
 
+  /// Whether `def` is an interface with fields whose trait object a getter here can lend: the tree
+  /// writes its trait, or finds it.
+  pub(crate) fn is_lent(&self, def: DefId) -> bool {
+    self.has_trait(def) || self.found.contains_key(&def)
+  }
+
   /// Whether the tree writes a trait for `def`: an interface with fields or a marker.
   pub(crate) fn is_written(&self, def: DefId) -> bool {
     self.has_trait(def) || self.markers.contains_key(&def)
+  }
+
+  /// Whether the tree can name the trait of `def` where it stands, here or elsewhere: one that a bound
+  /// and an entry may name.
+  pub(crate) fn is_named(&self, def: DefId) -> bool {
+    self.is_written(def) || self.is_marker_elsewhere(def) || self.found.contains_key(&def)
+  }
+
+  /// Whether `def` is a marker that another tree, or another crate, holds, and that this one names.
+  pub(crate) fn is_marker_elsewhere(&self, def: DefId) -> bool {
+    self.markers_elsewhere.contains_key(&def)
+  }
+
+  /// Each marker that the tree writes, with what [`listers`](Self::listers) answers of it.
+  pub(crate) fn markers(&self) -> impl Iterator<Item = (DefId, &[(DefId, TypeExprId)])> {
+    let markers = self.markers.iter();
+    markers.map(|(&id, listers)| (id, listers.as_slice()))
+  }
+
+  /// The same for each marker that another tree, or another crate, holds.
+  pub(crate) fn markers_elsewhere(&self) -> impl Iterator<Item = (DefId, &[(DefId, TypeExprId)])> {
+    let markers = self.markers_elsewhere.iter();
+    markers.map(|(&id, listers)| (id, listers.as_slice()))
   }
 
   /// Every definition that lists the marker `def`, with its entry, in id order, whatever the tree
@@ -197,8 +275,8 @@ impl Interfaces {
     self.markers.get(&def).map(Vec::as_slice)
   }
 
-  /// What `def`, an object or an interface, lists: interfaces with fields and markers, in the order
-  /// written.
+  /// What `def`, an object or an interface that the tree writes, lists: interfaces with fields and
+  /// markers, wherever their traits are, in the order written.
   pub(crate) fn entries(&self, def: DefId) -> &[Entry] {
     self.entries.get(&def).map_or(&[], Vec::as_slice)
   }
@@ -225,7 +303,7 @@ impl Interfaces {
       .filter(|entry| self.has_trait(entry.interface))
   }
 
-  /// Whether `def` is `interface` or lists it.
+  /// Whether `def` is `interface`, or lists it and one tree writes both.
   pub(crate) fn is(&self, def: DefId, interface: DefId) -> bool {
     def == interface || self.pairs.contains(&(def, interface))
   }
@@ -264,7 +342,7 @@ impl Interfaces {
 }
 
 /// Each interface that `def` lists by a name, whatever the tree makes of it.
-fn listed<'a>(model: &'a Model, def: Def<'a>) -> impl Iterator<Item = Entry> + 'a {
+pub(crate) fn listed<'a>(model: &'a Model, def: Def<'a>) -> impl Iterator<Item = Entry> + 'a {
   def.implements().iter().filter_map(move |&at| {
     let TyKind::Named(named) = model.ty(model.type_expr(at).ty()).kind() else {
       return None;
@@ -274,6 +352,7 @@ fn listed<'a>(model: &'a Model, def: Def<'a>) -> impl Iterator<Item = Entry> + '
   })
 }
 
+pub(crate) mod apart;
 pub(crate) mod getters;
 pub(crate) mod meet;
 pub(crate) mod places;

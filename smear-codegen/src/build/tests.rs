@@ -15,8 +15,8 @@ use tokora::{
 
 use super::*;
 use crate::{
-  Base, BaseForm, BaseNames, CodegenOptions, DiagnosticKind, Downstream, Item, Items, PluginCx,
-  Scalar,
+  Base, BaseForm, BaseNames, CodegenOptions, DiagnosticKind, Downstream, ExternPackage, GenCx,
+  Item, Items, PluginCx, Scalar,
   base::{Place, RustAttrs},
   test_support::begin,
 };
@@ -1559,6 +1559,133 @@ fn several_trees_from_one_analysis() {
   assert!(rows.contains("fn with_b(") && whole.contains("fn with_b("));
   assert!(!api.contains("pub struct Row") && api.contains("crate::rows::app::Row"));
   assert!(scratch.0.join("api.rs.spans.json").exists());
+}
+
+#[test]
+fn each_tree_has_its_table() {
+  let scratch = Scratch::new("tables");
+  let base = Base::new(CodegenOptions::new());
+  let paths = two(&scratch, TWO, |runs| {
+    let drops = Drops(CodegenOptions::new(), "note");
+    assert!(runs.run("rows.rs", Run::new(&drops)).is_some());
+    assert!(runs.run("api.rs", Run::new(&base)).is_some());
+  })
+  .unwrap();
+  let sizes: Vec<usize> = paths
+    .iter()
+    .map(|path| {
+      let bytes = fs::read(path).unwrap().len();
+      let table = fs::read_to_string(table_beside(path)).unwrap();
+      assert!(
+        table.contains(&format!("\"bytes\":{bytes},")),
+        "{path:?}: {bytes}"
+      );
+      bytes
+    })
+    .collect();
+  assert_ne!(sizes[0], sizes[1]);
+  assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 4);
+
+  let scratch = Scratch::new("no-tables");
+  let refused = two(&scratch, TWO, |runs| {
+    assert!(runs.run("rows.rs", Run::new(&base)).is_some());
+    let model = runs.analysis().model();
+    let row = model.lookup(Namespace::Type, "^::app::Row").expect("`Row`");
+    let mut plan = crate::Plan::new(runs.analysis());
+    plan.skip(row);
+    assert!(
+      runs
+        .run("api.rs", Run::new(&base).with_plan(plan))
+        .is_none()
+    );
+  });
+  assert!(refused.is_err());
+  assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+}
+
+/// The base, whose tree has beside `Fee` what a plan holds one as.
+struct Refs(CodegenOptions);
+
+impl Generator for Refs {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn extra_items(&self, _cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    if def.name() != "Fee" {
+      return Items::new();
+    }
+    let item = parse_quote!(
+      #[derive(Debug, Clone)]
+      pub struct FeeRef;
+    );
+    Items::new().with(Item::syn(def.location(), item))
+  }
+}
+
+#[test]
+fn a_marker_of_another_crate_has_one_impl_in_a_build() {
+  let scratch = Scratch::new("marker");
+  let ops = ExternPackage::new("ops", parse_quote!(::ops));
+  let owner = Refs(CodegenOptions::new().with_extern_packages([ops]));
+  let text = "scalar Cents implements ^::ops::Sortable & ^::ops::Tag<Int> & ^::ops::Tag<Int!> \
+              @extern(lang: \"rust\", type: \"crate::Cents\")\n\
+              type Fee implements ^::ops::Sortable { c: Cents }\ntype Query { fee: Fee }\n";
+  let root = package("app", &[("schema.graphqlx", text)], &["ops"]);
+  let ops = package(
+    "ops",
+    &[(
+      "schema.graphqlx",
+      "interface Sortable @marker\ninterface Tag<X> @marker\n",
+    )],
+    &[],
+  );
+  let dependencies = [ops];
+  let schema = Schema::new(&owner, &root, &dependencies);
+  let built = build_runs(
+    &schema,
+    &Limits::new(),
+    &Options::new(),
+    &scratch.0,
+    |runs| {
+      for name in ["first", "second", "third"] {
+        let model = runs.analysis().model();
+        let fee = model.lookup(Namespace::Type, "^::app::Fee").expect("`Fee`");
+        let root = quote::format_ident!("{name}");
+        let mut plan = crate::Plan::new(runs.analysis());
+        plan
+          .at(parse_quote!(crate::#root))
+          .hold_as(fee, crate::HeldType::beside(parse_quote!(FeeRef)));
+        let run = Run::new(&owner).with_plan(plan);
+        assert!(runs.run(&format!("{name}.rs"), run).is_some());
+      }
+    },
+  );
+  let texts: Vec<String> = publish(built, &mut Vec::new())
+    .unwrap()
+    .iter()
+    .map(|path| fs::read_to_string(path).unwrap())
+    .collect();
+  let counts = |line: &str| -> Vec<usize> {
+    let texts = texts.iter();
+    texts.map(|text| text.matches(line).count()).collect()
+  };
+  assert_eq!(
+    counts("impl ::ops::Sortable for crate::Cents {}"),
+    [1, 0, 0]
+  );
+  // Each of the two that a marker with a parameter has.
+  assert_eq!(counts("impl ::ops::Tag<"), [2, 0, 0]);
+  assert_eq!(
+    counts("impl ::ops::Sortable for self::app::FeeRef {}"),
+    [1, 1, 1]
+  );
+  assert_eq!(
+    counts("impl ::ops::Sortable for super::app::Fee {}"),
+    [1, 1, 1]
+  );
 }
 
 #[test]

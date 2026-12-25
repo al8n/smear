@@ -30,6 +30,7 @@ use crate::{
   facts::Facts,
   interfaces::{
     Interfaces,
+    apart::{Apart, Marks},
     getters::{self, Getters},
     places::ThroughInterfaces,
   },
@@ -135,7 +136,8 @@ pub fn generate<G: Generator + ?Sized>(
 }
 
 /// [`generate_run`](crate::generate_run): the run of `generator` by `plan` over `analysis`, with
-/// `plugins` beside it, and what it wrote when `recorded` asks for that and there is a file.
+/// `plugins` beside it, and what it wrote when `recorded` asks for that and there is a file. `earlier`
+/// is what the run before it in its build wrote.
 pub(crate) fn run<G: Generator + ?Sized>(
   generator: &G,
   plan: Option<&Plan<'_>>,
@@ -143,6 +145,7 @@ pub(crate) fn run<G: Generator + ?Sized>(
   analysis: &Analysis,
   texts: &Bound<'_>,
   recorded: bool,
+  earlier: Option<&Record>,
 ) -> (Output, Option<Record>) {
   let options = generator.options().as_ref();
   if let Some(refusal) = precondition(analysis, options) {
@@ -161,6 +164,7 @@ pub(crate) fn run<G: Generator + ?Sized>(
     Driver::new(generator, options, plan, plugins, analysis, injected, texts),
   );
   walk.1.recorded = recorded;
+  walk.1.earlier = earlier;
   let mut diagnostics = visit(analysis, Packages::Supplied, &mut walk);
   let (_, mut driver) = walk;
   // Any error explains what is missing, and stops the file already.
@@ -362,6 +366,8 @@ pub(crate) struct Tables {
   routes: Routes,
   /// The interfaces the tree writes, and what lists them.
   interfaces: Interfaces,
+  /// The impls of the markers that this run does not write, for the types that no run writes.
+  marks: Marks,
   /// Stage 3: what the run decided before the first name.
   outline: Outline,
   /// Stage 4: the Rust names.
@@ -468,6 +474,9 @@ impl Tables {
     &self.interfaces
   }
 
+  /// The impls of the markers that this run does not write, for the types that no run writes.
+  pub(crate) const fn marks(&self) -> &Marks {
+    &self.marks
   }
 
   /// The getters that the trait of the interface `def` declares, in the order of its fields.
@@ -530,6 +539,11 @@ impl Tables {
       SpanKind::Field => self.by_name.get(&def)?.fields.get(name).copied(),
       SpanKind::Variant => self.by_name.get(&def)?.variants.get(name).copied(),
     }
+  /// The member of the union `def` whose variant has the name `name`.
+  pub(crate) fn union_member_named(&self, def: DefId, name: &str) -> Option<TypeExprId> {
+    #[cfg(test)]
+    crate::steps::tick();
+    self.by_name.get(&Whose::Def(def))?.union.get(name).copied()
   }
 
   /// Whether parameter `index` of the generic value enum `def` has a well-founded non-recursive use.
@@ -857,6 +871,8 @@ pub(crate) struct Driver<'g, G: ?Sized> {
   page: Option<Page>,
   /// Whether what the run writes is asked for.
   recorded: bool,
+  /// What the run before it in its build wrote, which holds what those before that one did.
+  earlier: Option<&'g Record>,
   /// What the run wrote, once `end` has run, when it is asked for and no hook failed.
   record: Option<Record>,
   /// What the run keeps beside smear's list, which every hook's context shares.
@@ -891,6 +907,7 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
       filed: Vec::new(),
       page: None,
       recorded: false,
+      earlier: None,
       record: None,
       reports: Reports::default(),
     }
@@ -1017,7 +1034,25 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       routes.seen_by(Reader::Run),
       self.options.interfaces(),
     );
-    names.derive(cx, scopes, &outline, &interfaces, self.options);
+    let apart = Apart {
+      render: Render {
+        model,
+        tree: &tree,
+        names: &names,
+        options: self.options,
+        from: None,
+        qualified: None,
+      },
+      outline: &outline,
+      interfaces: &interfaces,
+      routes: &routes,
+      root: self.plan.and_then(Plan::root),
+    };
+    let left_out = apart.left_out();
+    let (marks, refused) = apart.marks(self.earlier);
+    for report in left_out.into_iter().chain(refused) {
+      self.reports.report(cx, report);
+    }
     // Before anything walks a type: a type past the ceiling was reported, and no table is built.
     let sizes = Sizes::default();
     if !size::positions_fit(cx, &outline, &sizes) {
@@ -1043,6 +1078,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       facts,
       routes,
       interfaces,
+      marks,
       outline,
       names,
       defined_at: self.defined_at.clone(),
@@ -1348,7 +1384,10 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let sound = self.reports.sound();
     // Every plugin runs before an item is emitted, which takes it: they read the owner's models.
     let plugged = !self.plugins.is_empty();
-    let layouts = (sound && (plugged || self.recorded)).then(|| Layouts::build(tables, &filed));
+    let layouts = (sound && (plugged || self.recorded)).then(|| {
+      let cx = GenCx::new(cx, tables, options, None, &self.reports);
+      Layouts::build(&cx, &filed)
+    });
     let added = layouts
       .as_ref()
       .filter(|_| plugged)
@@ -1374,6 +1413,12 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         Item::syn(root_at, item.clone()),
         &mut identity_emitted,
       );
+    }
+    let marked = GenCx::new(cx, tables, options, None, &self.reports).render();
+    let marked = tables.marks.items(&marked, tables);
+    for item in marked {
+      let item = Item::syn(root_at, item);
+      emit(cx, tables, None, By::Owner, item, &mut identity_emitted);
     }
     let mut modules: Vec<Vec<Emitted>> = (0..model.modules().len()).map(|_| Vec::new()).collect();
     let mut root = Vec::with_capacity(program.len());

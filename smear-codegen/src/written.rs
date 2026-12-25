@@ -7,17 +7,18 @@ use std::{
 
 use quote::ToTokens;
 use smear_compiler::graphqlx::{Def, DefId, DefKind, MemberId, Model, TyId, TyKind};
-use syn::{Ident, Path, ext::IdentExt};
+use syn::{Ident, ItemTrait, Path, TraitItem, ext::IdentExt};
 use vitrina_codegen::ItemModel;
 
 use crate::{
-  Item, ItemBody, Place, Plan, Plugin,
+  Item, ItemBody, Place, Plan, Plugin, VariantOf,
   driver::Tables,
   held::Spelling,
+  interfaces::apart::Markings,
   options::reparse,
   outline::package_of,
   plugin::Layouts,
-  types::{compact, position_repr},
+  types::{compact, position_repr, why_no_value},
 };
 
 /// What a finished run wrote, by the ids of the analysis it read.
@@ -77,6 +78,13 @@ pub struct WrittenDef {
   derives: Option<BTreeSet<String>>,
   /// The plugins, by name, whose additions the item has.
   plugins: Arc<[String]>,
+  /// The run that wrote it, as an address that no other live record has.
+  run: Arc<()>,
+  /// The path of an interface's value enum, printed.
+  value: Option<String>,
+  /// Why an interface has none.
+  no_value: Option<String>,
+  variants: Vec<WrittenVariant>,
 }
 
 /// In what form a generic item takes a parameter, and what it does with it.
@@ -109,11 +117,33 @@ impl WrittenDef {
     reparse(&self.path)
   }
 
+  /// An interface's value enum, when the run wrote one, as [`path`](Self::path) spells the trait's.
+  pub fn value_path(&self) -> Option<Path> {
+    self.value.as_deref().map(reparse)
+  }
+
   /// Every member the schema gives it, by id; empty for an item in another crate, since what that
-  /// crate made of them is not known here. Empty, too, for an interface, whose fields are methods, and
-  /// for a union, whose members are types.
+  /// crate made of them is not known here, and for a union, whose members are types. An interface's
+  /// field is held when the trait has its getter, or a trait that it extends does, and its name is the
+  /// method's.
   pub fn members(&self) -> &[WrittenMember] {
     &self.members
+  }
+
+  /// The variants of a union's enum, or of an interface's value enum, in order; empty for any other, and
+  /// for an item in another crate.
+  pub fn variants(&self) -> &[WrittenVariant] {
+    &self.variants
+  }
+
+  /// Why an interface has no value enum.
+  pub(crate) fn no_value(&self) -> Option<&str> {
+    self.no_value.as_deref()
+  }
+
+  /// Whether one run wrote this item and `other`.
+  pub(crate) fn is_of_the_run_of(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.run, &other.run)
   }
 
   /// The path, printed.
@@ -134,6 +164,25 @@ impl WrittenDef {
   /// Whether the item has what the plugin `name` adds.
   pub(crate) fn has_plugin(&self, name: &str) -> bool {
     self.plugins.iter().any(|plugin| plugin == name)
+  }
+}
+
+/// One variant of a union's enum or of an interface's value enum, as a run left it.
+#[derive(Clone, Debug)]
+pub struct WrittenVariant {
+  name: String,
+  of: Option<VariantOf>,
+}
+
+impl WrittenVariant {
+  /// Its name.
+  pub fn name(&self) -> Ident {
+    reparse(&self.name)
+  }
+
+  /// What it holds a value of; `None` for a variant that a hook added or renamed.
+  pub const fn of(&self) -> Option<VariantOf> {
+    self.of
   }
 }
 
@@ -182,6 +231,8 @@ pub(crate) struct Record {
   defs: BTreeMap<DefId, WrittenDef>,
   /// The type the run held each definition as, spelled from the crate's root.
   held: BTreeMap<DefId, String>,
+  /// The impls of markers for types that no run writes: this run's, and those before it in its build.
+  markings: Markings,
 }
 
 impl Record {
@@ -207,7 +258,9 @@ impl Record {
       .iter()
       .map(|plugin| String::from(plugin.name()))
       .collect();
+    let run = Arc::new(());
     let outline = tables.outline();
+    let getters = getters(model, tables, filed);
 
     let mut defs = BTreeMap::new();
     for (id, items) in model.defs().into_iter().zip(filed) {
@@ -231,19 +284,61 @@ impl Record {
         params: forms(def, place, tables),
         derives: None,
         plugins: Arc::clone(&ours),
+        run: Arc::clone(&run),
+        value: None,
+        no_value: None,
+        variants: Vec::new(),
       };
       if place == Place::Here {
         written.path = from_root(&path);
-        if let Some(item) = layouts.model(id) {
+        let members = outline.schema_members(id).iter();
+        if def.kind() == DefKind::Interface {
+          if trait_of(tables, id, items).is_none() {
+            continue;
+          }
+          let methods = getters.get(&id);
+          written.members = members
+            .map(|&member| {
+              let name = methods.and_then(|by| by.get(model.member(member).name()));
+              written_member(model, tables, plan, name.cloned(), member)
+            })
+            .collect();
+          let plain = def.type_params().next().is_none();
+          let value = layouts.value(id).filter(|_| plain);
+          written.derives = value.map(derives);
+          let name = tables.names().value(id, 0).filter(|_| value.is_some());
+          let path = name.and_then(|name| {
+            let tree = tables.tree();
+            tree.path_in(model, None, def.module(), name.clone())
+          });
+          written.value = path.map(|path| from_root(&path));
+          written.no_value = value.is_none().then(|| {
+            let reason = tables.interfaces().value_enum(id, Some(0)).err();
+            reason.map_or_else(
+              || String::from("a hook left it out"),
+              |reason| why_no_value(model, tables, id, reason),
+            )
+          });
+        } else if let Some(item) = layouts.model(id) {
           let names = layouts.names(id);
-          written.members = outline
-            .schema_members(id)
-            .iter()
-            .map(|&member| written_member(model, tables, plan, &names, member))
+          written.members = members
+            .map(|&member| {
+              let name = names.get(&member).map(|name| name.to_string());
+              written_member(model, tables, plan, name, member)
+            })
             .collect();
           written.derives = Some(derives(item));
-        } else if !is_trait_written(def, tables, items) {
+        } else {
           continue;
+        }
+        if def.kind() == DefKind::Union || written.value.is_some() {
+          let variants = layouts.variants(id);
+          written.variants = variants
+            .map(|(name, of)| WrittenVariant {
+              name: name.to_string(),
+              of,
+            })
+            .collect();
         }
       } else {
         written.path = compact(&path.to_token_stream().to_string());
@@ -271,7 +366,14 @@ impl Record {
       placed: root.is_some(),
       defs,
       held,
+      markings: tables.marks().all().clone(),
     }
+  }
+
+  /// The impls of markers that this run, and those before it in its build, wrote for types that no run
+  /// writes.
+  pub(crate) const fn markings(&self) -> &Markings {
+    &self.markings
   }
 
   /// What the run made of `def`; `None` when it has no item.
@@ -300,17 +402,16 @@ fn derives(item: &ItemModel) -> BTreeSet<String> {
   derives.iter().filter_map(derive_name).collect()
 }
 
-/// What became of `member`, where `names` are the names the item has.
+/// What became of `member`, where `name` is the name the item has for it.
 fn written_member(
   model: &Model,
   tables: &Tables,
   plan: Option<&Plan<'_>>,
-  names: &BTreeMap<MemberId, &Ident>,
+  name: Option<String>,
   member: MemberId,
 ) -> WrittenMember {
   #[cfg(test)]
   crate::steps::tick();
-  let name = names.get(&member).map(|name| name.to_string());
   let held_as = || {
     // A hook's own type names no definition.
     let ours = tables.field_type(member).is_some_and(|ty| !ty.is_opaque());
@@ -329,14 +430,60 @@ fn written_member(
   }
 }
 
-/// Whether `items`, those of `def`, hold a trait of its name: an interface's or a marker's.
-fn is_trait_written(def: Def<'_>, tables: &Tables, items: &[Item]) -> bool {
-  let name = tables.rust_name(def.id());
-  def.kind() == DefKind::Interface
-    && items.iter().any(|item| match item.body() {
-      ItemBody::Syn(syn::Item::Trait(item)) => Some(&item.ident) == name,
-      _ => false,
-    })
+/// The trait of the interface or the marker `def` among `items`, those of its hooks.
+fn trait_of<'i>(tables: &Tables, def: DefId, items: &'i [Item]) -> Option<&'i ItemTrait> {
+  let name = tables.rust_name(def)?;
+  items.iter().find_map(|item| match item.body() {
+    ItemBody::Syn(syn::Item::Trait(item)) if item.ident == *name => Some(item),
+    _ => None,
+  })
+}
+
+/// The getter that reads each field of each interface with fields that the run wrote, by the field's name:
+/// one that the interface's trait has among `filed`, or a trait that it extends.
+fn getters(
+  model: &Model,
+  tables: &Tables,
+  filed: &[Vec<Item>],
+) -> BTreeMap<DefId, BTreeMap<String, String>> {
+  let interfaces = tables.interfaces();
+  let mut own: BTreeMap<DefId, BTreeMap<String, String>> = BTreeMap::new();
+  for id in interfaces.ids() {
+    let items = filed.get(id.get() as usize).map_or(&[][..], Vec::as_slice);
+    let Some(trait_) = trait_of(tables, id, items) else {
+      continue;
+    };
+    let has: BTreeSet<&Ident> = trait_
+      .items
+      .iter()
+      .filter_map(|item| match item {
+        TraitItem::Fn(item) => Some(&item.sig.ident),
+        _ => None,
+      })
+      .collect();
+    let kept = tables.getters(id).iter();
+    let kept = kept.filter(|getter| has.contains(&getter.method));
+    let by_field = kept.map(|getter| {
+      #[cfg(test)]
+      crate::steps::tick();
+      let field = String::from(model.member(getter.field).name());
+      (field, getter.method.to_string())
+    });
+    own.insert(id, by_field.collect());
+  }
+  let whole = own.keys().map(|&id| {
+    let mut all = BTreeMap::new();
+    let listed = interfaces.listed(id).map(|entry| entry.interface);
+    for of in listed.chain([id]) {
+      for (field, method) in own.get(&of).into_iter().flatten() {
+        #[cfg(test)]
+        crate::steps::tick();
+        all.insert(field.clone(), method.clone());
+      }
+    }
+    (id, all)
+  });
+  whole.collect()
 }
 
 /// The form in which `def`'s item, at `place`, takes each of its type parameters. What bounds one is

@@ -145,8 +145,39 @@ impl Generator for Wide {
 }
 
 /// Makes a `Post` of the `api` tree from one of the `rows` tree, whose record this is, and from what
-/// the two do not hold alike.
+/// the two do not hold alike; and says whether a `Subject` of each is of one member.
 struct FromRows<'a>(Written<'a>);
+
+impl FromRows<'_> {
+  /// `same`, one arm for each member of the union `def`.
+  fn same(&self, cx: &PluginCx<'_, '_>, def: Def<'_>) -> Option<Items> {
+    let (item, whole, row) = (
+      cx.item(def.id())?,
+      cx.path_to(def.id())?,
+      self.0.def(def.id())?,
+    );
+    let from = row.path();
+    let arms = item.variants().filter_map(|variant| {
+      let of = variant.of()?;
+      let theirs = row
+        .variants()
+        .iter()
+        .find(|theirs| theirs.of() == Some(of))?
+        .name();
+      let ours = variant.model().ident();
+      Some(quote!((#from::#theirs(_), #whole::#ours(_)) => true,))
+    });
+    let same = parse_quote! {
+      pub fn same(row: &#from, whole: &#whole) -> bool {
+        match (row, whole) {
+          #(#arms)*
+          _ => false,
+        }
+      }
+    };
+    Some(Items::new().with(Item::syn(def.location(), same)))
+  }
+}
 
 impl Plugin for FromRows<'_> {
   fn name(&self) -> &str {
@@ -154,6 +185,9 @@ impl Plugin for FromRows<'_> {
   }
 
   fn items(&self, cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+    if def.name() == "Subject" {
+      return self.same(cx, def).unwrap_or_default();
+    }
     let (Some(item), Some(to), Some(row)) = (
       cx.item(def.id()).filter(|_| def.name() == "Post"),
       cx.path_to(def.id()),
@@ -243,6 +277,17 @@ fn two_trees(runs: &mut Runs<'_>, first: &Base) {
   for name in ["Color", "Range", "Upto", "PostFilter"] {
     plan.find_in(def(name), &rows);
   }
+  // An interface is found with everything that lists it, and a marker by itself.
+  for name in [
+    "Priced", "Taxed", "Money", "Fee", "Charge", "Billable", "Bill",
+  ] {
+    plan.find_in(def(name), &rows);
+  }
+  // The scalar `Cents` is of this type too, and the first tree wrote the marker's impl for it.
+  plan.hold_as(
+    def("Coin"),
+    HeldType::new(parse_quote!(crate::facts_types::Cents)),
+  );
   let second = Base::new(CodegenOptions::new());
   let from_rows = FromRows(rows);
   let run = Run::new(&second)
