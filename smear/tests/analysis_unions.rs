@@ -1168,6 +1168,11 @@ fn a_value_is_of_the_member_it_fits_exactly() {
   );
 }
 
+/// More than one member at a step is a tie, whatever a number's range or an object's fields would
+/// say, and no lone value stands for a list.
+#[test]
+fn more_than_one_member_is_a_tie() {
+  let src = r#"
     enum E1 { SHARED }
     enum E2 { SHARED }
     input InA { only_a: i32 = 1 }
@@ -1466,6 +1471,10 @@ fn a_long_expression_under_a_union_does_not_recurse() {
   }
 }
 
+/// The two parser layers make the same values, and say the same of them.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn both_layers_make_the_same_values() {
   use smear::{analysis::graphqlx::analyze_with, parser::graphqlx::Lossless};
 
   for text in [
@@ -1962,6 +1971,25 @@ fn a_choice_waits_for_a_constant() {
   }
 }
 
+/// An element that ties inside its own union fits the list that holds it: the tie is reported at
+/// the element.
+#[test]
+fn a_tie_inside_is_said_inside() {
+  let src = "union Nums = u8 | u16\nunion V = [Nums] | [string]\n\
+             input I { a: V = [1] }\ntype Query { ok: Int }\n";
+  let (report, schema) = only(src, AMBIGUOUS);
+  assert_eq!(report.primary(), after(schema, src, "a: V = [", "1"));
+}
+
+/// A name two enums have ties inside, before a custom scalar would keep it.
+#[test]
+fn a_name_that_ties_inside() {
+  let src = "enum A { RED }\nenum B { RED }\nunion Colors = A | B\nscalar Json\n\
+             union V = [Colors] | [Json]\ninput I { a: V = [RED] }\ntype Query { ok: Int }\n";
+  let (report, schema) = only(src, AMBIGUOUS);
+  assert_eq!(report.primary(), after(schema, src, "a: V = [", "RED"));
+}
+
 /// A part of a constant that ties in its own union does not rule the member out, and the tie is
 /// reported at the use; one that fits nothing does, though an earlier one ties.
 #[test]
@@ -2016,6 +2044,14 @@ fn a_name_that_collides_chooses_nothing() {
       assert!(shown.ends_with("([1, 1])"), "{shown}");
     }
   }
+}
+
+/// A name two globs give a constant for is reported once, and no member is chosen.
+#[test]
+fn an_ambiguous_name_under_a_union_is_said() {
+  let src = "mod a { const X: u8 = 1 }\nmod b { const X: u8 = 2 }\nuse a::*\nuse b::*\n\
+             union U = [u8] | [bool]\ninput I { v: U = [X] }\ntype Query { ok: Int }\n";
+  assert_eq!(codes(&analyze_text(src)), [AMBIGUOUS_GLOB]);
 }
 
 /// A constant with no value is known by its type, and a use of it says nothing more.

@@ -326,8 +326,13 @@ impl Analysis {
 ///   with `@extern`, keeps any literal that is no collection literal and not `null` as written; an
 ///   element or a key written twice is `collection-literal` too, told by its coerced value, at the
 ///   later occurrence. `TypeRef` takes a path,
-///   resolved as a type where it is written, that names a definition of any kind. Any other scalar
-///   takes any literal, kept as written, and so does a type that still names a type parameter or
+///   resolved as a type where it is written, that names a definition of any kind. A union takes a
+///   value of one of its flattened members: the member the type written before it says; else the
+///   one it fits exactly, a literal by its own type, a list, a set or a map element by element, an
+///   object literal each object, a constant by the type it declares; else the one it fits by
+///   coercion. More than one at a step is `ambiguous-union-value`, at the value, with how to write
+///   each, and none does not fit, the members in the help; and no lone value stands for a list
+///   there. Any other scalar takes any literal, kept as written, and so does a type that still names a type parameter or
 ///   can take no value, with nothing said. A prefix, or a type value's path, that names nothing is the
 ///   resolver's to report, and one path read both ways that fails at one place for one reason is
 ///   reported once. A value
