@@ -9,6 +9,7 @@ members = [
   "smear-parser",
   "smear-compiler",
   "smear-reactor",
+  "smear-resolver",
   "tests/smear-smoke",
 ]
 
