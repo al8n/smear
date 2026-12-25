@@ -142,13 +142,6 @@ pub fn parse_document(src: &str) -> Parse {
 /// its `const { … }` blocks cost a lossless parse heavier native frames a level, and the wall keeps
 /// the same 1.9x margin over the stack they need.
 ///
-/// **That margin holds only where tokora and this crate are compiled at one optimisation level.**
-/// tokora chooses the layout of the expression driver a block reads through by its own level, and
-/// this crate instantiates it at this crate's. A build that optimises tokora alone, and not this
-/// crate, keeps the large debug frames of the layout before tokora#399, and a chain through a
-/// block returned about 80 to 96 levels on 2 MiB there, short of the wall. See
-/// [`HARD_MAX_GRAPHQLX`](smear_lexer::limits::HARD_MAX_GRAPHQLX).
-///
 /// # One precondition, and the sibling is the way around it
 ///
 /// A source longer than [`Refused::MAX_SOURCE_LEN`](crate::lossless::Refused::MAX_SOURCE_LEN)
@@ -340,8 +333,8 @@ pub fn parse_executable_document_from_with_limits<Src: LosslessSource + ?Sized>(
 /// Nodes that no production opens, for `tests/lossless_x_runner.rs`.
 ///
 /// A production can name no kind outside of [`K::ALL`](crate::graphqlx::kinds::SyntaxKind::ALL), and
-/// opens no node over a text of which it takes nothing. So only a test shows what the tree makes of
-/// that. One of these two panics on purpose.
+/// opens no node over a text of which it takes nothing, nor a thousand around one another. So only a test
+/// shows what the tree makes of that. Two of these panic on purpose.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support {
@@ -377,6 +370,19 @@ pub mod test_support {
     run(src, |inp| open(inp, kind))
   }
 
+  /// Opens `levels` nodes around one another over `src`, and takes the text in the innermost.
+  pub fn nest(src: &str, levels: usize) -> Parse {
+    run(src, |inp| {
+      for _ in 0..levels {
+        let _ = inp.cst_start(K::Error.raw());
+      }
+      let _ = inp.skip_while(|_| true);
+      for _ in 0..levels {
+        inp.cst_finish(K::Error.raw());
+      }
+    })
+  }
+
   fn open(inp: &mut DoorInput<'_>, kind: u16) {
     let mark = inp.cst_mark();
     inp.cst_start_at(mark, kind);
@@ -387,6 +393,6 @@ pub mod test_support {
     let mut inp = DoorInput::new(src, Sink::new(LosslessEmitter::default(), profile()));
     f(&mut inp);
     let cst = Cst::new(inp.into_emitter());
-    finish_parsed_root(cst, K::ROOT.raw(), K::NAME, None).0
+    finish_parsed_root(src, cst, K::ROOT.raw(), K::NAME, None).0
   }
 }

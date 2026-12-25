@@ -2620,8 +2620,8 @@ fn prefix_run(prefixes: usize) -> String {
 }
 
 /// A chain of 100 000 binary operators in one block, and a run of 100 000 prefix operators before
-/// one operand, each return on the default test thread, in both layers: the expression's driver
-/// reads both in a loop, with no native frame and no level of the nesting budget for an operator.
+/// one operand, each return on the default test thread, in both layers: an expression is read in a
+/// loop, with no native frame and no level of the nesting budget for an operator.
 /// The syntactic parse runs in a child, as this file's other deep cells do, and the lossless one
 /// here. Neither text opens a bracket past the block's, so the default limits read them.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
@@ -2660,6 +2660,106 @@ fn a_long_chain_and_a_long_run_of_operators_return_on_the_default_thread() {
       "{what} of {LONG} operators must parse in the syntactic layer"
     );
   }
+}
+
+/// What repeats without a bracket stands in a row of the tree, however long the row is, and takes no
+/// level of it. Nodes around one another, one for each operator, would be more than a thousand levels
+/// at some length, and a tree that deep cannot be released, so none is made of such a text.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  any(feature = "graphql", feature = "graphqlx")
+))]
+macro_rules! a_row_takes_no_level {
+  ($parse:path, $rows:expr) => {
+    for (what, before, again, behind) in $rows {
+      let parse_of = |times: usize| {
+        let src = format!("{before}{}{behind}", again.repeat(times));
+        let parse = $parse(&src);
+        let tree = parse.syntax();
+        assert!(
+          tree.text() == src.as_str(),
+          "{times} {what}: the tree has the text"
+        );
+        let levels = tree
+          .descendants()
+          .map(|node| node.ancestors().count())
+          .max();
+        (levels, parse.has_errors())
+      };
+      let short = parse_of(2);
+      for times in [1_022, 1_023, 20_000] {
+        assert_eq!(parse_of(times), short, "{times} {what}");
+      }
+    }
+  };
+}
+
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphql"))]
+#[test]
+fn a_row_takes_no_level_of_a_graphql_tree() {
+  a_row_takes_no_level!(
+    smear::parser::graphql::lossless::parse_document,
+    [
+      ("members of a union", "union U = A", " | A", ""),
+      ("interfaces", "type T implements A", " & A", " { f: Int }"),
+      ("directives", "type T { f: Int", " @d", " }"),
+      ("elements", "input I { a: [Int] = [1", " 1", "] }"),
+      ("selections", "{ f", " f", " }"),
+      ("definitions", "scalar S", " scalar S", ""),
+      ("refused texts", "scalar S", " ?", ""),
+    ]
+  );
+}
+
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+#[test]
+fn a_row_takes_no_level_of_a_graphqlx_tree() {
+  a_row_takes_no_level!(
+    smear::parser::graphqlx::lossless::parse_document,
+    [
+      (
+        "binary operators",
+        "input I { a: Int = const { 1",
+        " + 1",
+        " } }"
+      ),
+      (
+        "prefix operators",
+        "input I { a: Int = const { ",
+        "- ",
+        "1 } }"
+      ),
+      (
+        "operators without an operand",
+        "input I { a: Int = const { 1",
+        " +",
+        " } }"
+      ),
+      (
+        "operators outside a block",
+        "input I { a: Int = 1",
+        " + 1",
+        " }"
+      ),
+      ("segments of a type's path", "type T { f: a", "::a", " }"),
+      (
+        "segments of a value's path",
+        "input I { a: T = a",
+        "::a",
+        " }"
+      ),
+      ("bounds", "type T<A> where A: N", " & N", " { f: A }"),
+      ("predicates", "type T<A> where A: N", " A: N", " { f: A }"),
+      ("members of a union", "union U = A", " | A", ""),
+      ("interfaces", "type T implements A", " & A", " { f: Int }"),
+      ("directives", "type T { f: Int", " @d", " }"),
+      ("elements", "input I { a: [Int] = [1", " 1", "] }"),
+      ("selections", "{ f", " f", " }"),
+      ("definitions", "scalar S", " scalar S", ""),
+      ("refused texts", "scalar S", " ?", ""),
+    ]
+  );
 }
 
 /// A chain of shifts in parentheses, `(1 >> (1 >> (… 1 …)))`, one `(` and one `>>` a level, is

@@ -468,20 +468,6 @@ const _: () = assert!(
 /// arguments, `set!{ … }`, input objects, list types and list values, keep the rows of
 /// [`HARD_MAX`]'s table, and the cell does not read them at this wall.
 ///
-/// # Where the wall holds
-///
-/// **Only where tokora and `smear-parser` are compiled at one optimisation level.** The rows above
-/// are read with both at `opt-level = 0`. tokora#399 chooses the flat driver's layout in its build
-/// script by tokora's own level, and a block's productions are instantiated in `smear-parser`, at
-/// `smear-parser`'s level, from the layout tokora was compiled with. A build that optimises tokora
-/// alone, by a `[profile.dev.package.tokora]` override, or by a workspace-wide
-/// `[profile.dev.package."*"]` one that leaves the workspace's own members at 0, holds the large
-/// debug layout of the tree before tokora#399 was pinned: 21 to 25 KiB a level of a chain through
-/// a block on x86-64, where this tree needs about 8. At that layout 2 MiB returned 83 to 96 levels
-/// of such a chain, and the wall of 96 does not hold. Nothing here was measured in such a build.
-/// tokora documents the limitation of its own, and a dependent that optimises every dependency
-/// optimises both and is not that build.
-///
 /// # Why 96
 ///
 /// It keeps the 1.9x margin on every leg CI measures, the least of them 2.24x, aarch64 Linux's, and

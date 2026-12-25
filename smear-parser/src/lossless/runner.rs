@@ -262,35 +262,28 @@ where
   M: DiagnosticSource,
   A: Alloc,
 {
-  finish(cst, root, space).map(|(parse, _)| parse)
-}
-
-fn finish<'inp, L, Lx, M, A>(
-  cst: Cst<'inp, Lx, M, A>,
-  root: u16,
-  space: &'static str,
-) -> Result<(Parse<L>, M), MintError>
-where
-  L: rowan_0_17::Language,
-  Lx: Lexer<'inp, Source: CstText, Offset: TryInto<u32>>,
-  M: DiagnosticSource,
-  A: Alloc,
-{
   let (green, emitter) = cst.finish_partial(root);
   let green = green.map_err(|refusal| MintError::new(space, refusal))?;
-  let parse = Parse::from_parts(
+  Ok(Parse::from_parts(
     green,
     emitter.collect_diagnostics(),
     emitter.refused_errors(),
-  );
-  Ok((parse, emitter))
+  ))
 }
 
-/// [`finish_root`] for a parse of this crate's own, and the emitter besides, which has the errors
+/// [`finish_root`] for a parse of `src` by this crate, and the emitter besides, which has the errors
 /// themselves.
 ///
 /// `refused_at` is where the budget of items was spent. That is told behind all else, and whatever the
 /// ceiling on diagnostics is: a parse that ends for it has to say so.
+///
+/// # A text whose tree would be too deep
+///
+/// None is known. A door holds the parse to [`MAX_DOOR_BRACKETS`](super::project::MAX_DOOR_BRACKETS)
+/// brackets, each of them makes four levels of the tree at most, and nothing else makes any. But that is
+/// counted from the productions. So if a text shows it wrong, or if there is no memory for the tree, the
+/// answer is a tree without nodes, whose one token is the text, with a diagnostic over all of it, and
+/// the refusal is given back for the door to tell.
 ///
 /// # Panics
 ///
@@ -298,30 +291,53 @@ where
 /// takes a `&str` has no other way to say that, and says so in its own words; a `_from` door asks for the
 /// length before.
 ///
-/// Nothing that a production writes down is refused. In particular no tree is too deep: a door holds the
-/// parse to [`MAX_DOOR_BRACKETS`](super::project::MAX_DOOR_BRACKETS) brackets, four levels of the tree
-/// for each at most, and [`MAX_GREEN_DEPTH`](super::project::MAX_GREEN_DEPTH) is above that.
+/// Nothing else that a production writes down is refused.
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
 pub(crate) fn finish_parsed_root<'inp, L, Lx, M, A>(
+  src: &str,
   cst: Cst<'inp, Lx, M, A>,
   root: u16,
   space: &'static str,
   refused_at: Option<SimpleSpan>,
-) -> (Parse<L>, M)
+) -> (Parse<L>, M, Option<FinishError>)
 where
   L: rowan_0_17::Language,
   Lx: Lexer<'inp, Source: CstText, Offset: TryInto<u32>>,
   M: DiagnosticSource,
   A: Alloc,
 {
-  let (mut parse, emitter) = finish(cst, root, space).unwrap_or_else(|refused: MintError| {
-    panic!("{refused}. No production in this crate emits a stream that is refused")
-  });
+  let gap = cst.profile().gap_kind();
+  let (green, emitter) = cst.finish_partial(root);
+  let mut diagnostics = emitter.collect_diagnostics();
+  let (green, refusal) = match green {
+    Ok(green) => (green, None),
+    Err(refusal @ (FinishError::TooDeep { .. } | FinishError::OutOfMemory)) => {
+      diagnostics.push(Diagnostic::new(0..src.len(), Severity::Error, None));
+      (undivided(src, root, gap), Some(refusal))
+    }
+    Err(refusal) => panic!(
+      "{}. No production in this crate emits a stream that is refused",
+      MintError::new(space, refusal)
+    ),
+  };
   if let Some(at) = refused_at {
-    let refusal = Diagnostic::new(at.start()..at.end(), Severity::Error, None);
-    parse.diagnostics.push(refusal);
+    diagnostics.push(Diagnostic::new(at.start()..at.end(), Severity::Error, None));
   }
-  (parse, emitter)
+  let parse = Parse::from_parts(green, diagnostics, emitter.refused_errors());
+  (parse, emitter, refusal)
+}
+
+/// The tree of `text` without nodes: a root of the kind `root`, and all of the text as one token of the
+/// kind `gap`.
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+#[cold]
+#[inline(never)]
+fn undivided(text: &str, root: u16, gap: u16) -> rowan_0_17::GreenNode {
+  use rowan_0_17::{GreenNode, GreenToken, NodeOrToken, SyntaxKind};
+
+  let token =
+    (!text.is_empty()).then(|| NodeOrToken::Token(GreenToken::new(SyntaxKind(gap), text)));
+  GreenNode::new(SyntaxKind(root), token)
 }
 
 /// An emitter that gives what it has kept.

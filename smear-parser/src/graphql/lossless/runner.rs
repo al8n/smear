@@ -373,6 +373,6 @@ pub mod test_support {
     let mut inp = DoorInput::new(src, Sink::new(LosslessEmitter::default(), profile()));
     f(&mut inp);
     let cst = Cst::new(inp.into_emitter());
-    finish_parsed_root(cst, K::ROOT.raw(), K::NAME, None).0
+    finish_parsed_root(src, cst, K::ROOT.raw(), K::NAME, None).0
   }
 }

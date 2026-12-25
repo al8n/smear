@@ -273,7 +273,8 @@ macro_rules! lossless_door {
         let _ = inp.emit(end, stop.into());
       }
 
-      let (parse, emitter) = $crate::lossless::runner::finish_parsed_root(
+      let (parse, emitter, refusal) = $crate::lossless::runner::finish_parsed_root(
+        src,
         cst::Cst::new(inp.into_emitter()),
         <K as $crate::lossless::KindSpace>::ROOT.raw(),
         <K as $crate::lossless::KindSpace>::NAME,
@@ -295,6 +296,13 @@ macro_rules! lossless_door {
             ::core::option::Option::None => lend(error),
           }
         }
+      }
+      if let ::core::option::Option::Some(refusal) = refusal {
+        let all = ::tokora::SimpleSpan::new(0, src.len());
+        lend(&match refusal {
+          cst::FinishError::TooDeep { .. } => $value::nesting_limit_exceeded(all),
+          _ => $value::terminal_end_of_input(all),
+        });
       }
       if let ::core::option::Option::Some(at) = refused_at {
         lend(&$value::token_budget_exhausted(at));

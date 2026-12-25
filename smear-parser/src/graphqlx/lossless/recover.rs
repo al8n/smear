@@ -511,7 +511,7 @@ pub(crate) const fn begins_block_operand(kind: Kind) -> bool {
 
 /// Whether `kind` is written only as a binary operator inside a `const { … }` block: `*`, `/`,
 /// `%`, `+`, `<<`, `>>`, `&` and `|`. At an operand's head it begins no term, so an operand is
-/// missing in front of it, and the expression's driver takes it as the operator after the hole.
+/// missing in front of it, and the expression takes it as the operator after the hole.
 /// The other two binary operators are more there: a `-` is a prefix operator at a term's head, and
 /// a `^` begins a path.
 #[inline]
