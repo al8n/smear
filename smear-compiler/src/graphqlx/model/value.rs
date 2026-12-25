@@ -41,6 +41,8 @@ pub enum LiteralKind {
   Map,
   /// An input object literal, `{…}`.
   Object,
+  /// A `const { … }` block kept whole.
+  Block,
 }
 
 /// One field of an input object value: the input field it sets, where the field's name is
@@ -116,8 +118,9 @@ pub enum ValueKind<'a> {
   Float(FloatValue<'a>),
   /// A string, cooked: escapes decoded, and a block string's indentation removed.
   String(&'a str),
-  /// A `bytes` value: its bytes, whichever literal spelled them, the UTF-8 encoding of a string or
-  /// a list of integers from 0 to 255, so that two spellings of one sequence are one value.
+  /// A `bytes` value: its bytes, whichever literal spelled them, `b"…"`, the UTF-8 encoding of a
+  /// string or a list of integers from 0 to 255, so that two spellings of one sequence are one
+  /// value.
   Bytes(&'a [u8]),
   /// A value of an enum.
   Enum(EnumValueRef),
@@ -221,7 +224,9 @@ impl<'a> IntValue<'a> {
     self.magnitude
   }
 
-  /// The literal as written, suffix included.
+  /// The value as it is spelled where it is written: a literal, or, for a computed value, the
+  /// expression that computes it, with the parentheses or the block that enclose exactly it. A
+  /// constant's copy answers the constant's.
   #[inline]
   pub const fn text(&self) -> &'a str {
     self.text
@@ -258,11 +263,15 @@ impl<'a> FloatValue<'a> {
     self.value
   }
 
-  /// The literal as written, suffix included.
+  /// The value as it is spelled where it is written: a literal, or, for a computed value, the
+  /// expression that computes it, with the parentheses or the block that enclose exactly it. A
+  /// constant's copy answers the constant's.
   #[inline]
   pub const fn text(&self) -> &'a str {
     self.text
   }
+}
+
 /// How a value was written, when it was more than a literal: a constant's name, or an operator.
 ///
 /// An operator's operands are values with expressions of their own, and a chain of operators is as
@@ -300,6 +309,124 @@ impl ConstantUse {
   }
 }
 
+/// A prefix operator application: [`Expr::Unary`]'s payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnaryExpr {
+  op: UnaryOp,
+  operator: Location,
+  operand: ValueId,
+}
+
+impl UnaryExpr {
+  /// Creates a prefix application of `op`, written at `operator`, to `operand`.
+  #[inline]
+  pub(crate) const fn new(op: UnaryOp, operator: Location, operand: ValueId) -> Self {
+    Self {
+      op,
+      operator,
+      operand,
+    }
+  }
+
+  /// The prefix operator.
+  #[inline]
+  pub const fn op(&self) -> UnaryOp {
+    self.op
+  }
+
+  /// Where the operator is written.
+  #[inline]
+  pub const fn operator(&self) -> Location {
+    self.operator
+  }
+
+  /// The operand value.
+  #[inline]
+  pub const fn operand(&self) -> ValueId {
+    self.operand
+  }
+}
+
+/// A binary operator application: [`Expr::Binary`]'s payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BinaryExpr {
+  op: BinaryOp,
+  operator: Location,
+  left: ValueId,
+  right: ValueId,
+}
+
+impl BinaryExpr {
+  /// Creates a binary application of `op`, written at `operator`, to `left` and `right`.
+  #[inline]
+  pub(crate) const fn new(op: BinaryOp, operator: Location, left: ValueId, right: ValueId) -> Self {
+    Self {
+      op,
+      operator,
+      left,
+      right,
+    }
+  }
+
+  /// The binary operator.
+  #[inline]
+  pub const fn op(&self) -> BinaryOp {
+    self.op
+  }
+
+  /// Where the operator is written.
+  #[inline]
+  pub const fn operator(&self) -> Location {
+    self.operator
+  }
+
+  /// The left operand value.
+  #[inline]
+  pub const fn left(&self) -> ValueId {
+    self.left
+  }
+
+  /// The right operand value.
+  #[inline]
+  pub const fn right(&self) -> ValueId {
+    self.right
+  }
+}
+
+/// A prefix operator in a `const { … }` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IsVariant)]
+#[non_exhaustive]
+pub enum UnaryOp {
+  /// Negation, `-`.
+  Neg,
+  /// Logical not or bitwise complement, `!`.
+  Not,
+}
+
+/// A binary operator in a `const { … }` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IsVariant)]
+#[non_exhaustive]
+pub enum BinaryOp {
+  /// Multiplication, `*`.
+  Mul,
+  /// Division, `/`.
+  Div,
+  /// Remainder, `%`.
+  Rem,
+  /// Addition, `+`.
+  Add,
+  /// Subtraction, `-`.
+  Sub,
+  /// Left shift, `<<`.
+  Shl,
+  /// Right shift, `>>`.
+  Shr,
+  /// Bitwise AND, `&`.
+  BitAnd,
+  /// Bitwise XOR, `^`.
+  BitXor,
+  /// Bitwise OR, `|`.
+  BitOr,
 }
 
 /// A value kept as written: its syntactic kind, its text and where it is written.
@@ -460,6 +587,13 @@ impl<'a> Value<'a> {
     self.model.exprs.get(index as usize).copied()
   }
 
+  /// Whether the value is a value of its type. `false` only for an operand of an operator whose
+  /// exact value lies outside the type it is computed at, which
+  /// [`IntegerArithmetic::FinalValue`](crate::graphqlx::IntegerArithmetic::FinalValue) alone lets
+  /// stand.
+  #[inline]
+  pub fn is_in_range(&self) -> bool {
+    !self.row().out_of_range
   }
 
   /// The model's record of this value.

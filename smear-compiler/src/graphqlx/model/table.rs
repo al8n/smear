@@ -27,7 +27,7 @@ use super::{
 };
 
 /// A run of consecutive entries in one pool: a child list, as `repr`'s `Range32` is one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub(crate) struct Run {
   /// The index of the run's first entry.
   pub(crate) start: u32,
@@ -364,6 +364,8 @@ pub(super) struct ValueRow {
   /// Its type: [`UNSET_TY`] until a phase sets it.
   pub(super) ty: TyId,
   pub(super) written: bool,
+  /// Whether this operand's exact value lies outside its type under `IntegerArithmetic::FinalValue`.
+  pub(super) out_of_range: bool,
   /// The path it is written as, for a value written as a path.
   pub(super) path: Option<PathRow>,
   /// Its expression in the model's expression table, or [`NO_EXPR`] for a literal.

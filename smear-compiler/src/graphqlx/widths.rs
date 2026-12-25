@@ -39,10 +39,10 @@ use std::{
 
 use smear_lexer::graphqlx::FloatSuffix;
 use smear_parser::graphqlx::ast::{
-  ConstDirectives, ConstInputValue, DefinitionName, FieldDefinition, ImplementInterfaces,
-  InputValueDefinition, Name, Path, Type, TypeDefinition, TypeExtension, TypePath,
-  TypeSystemDefinition, TypeSystemExtension, UseDefinition, UsePrefix, UseTree, UseTreeKind,
-  WhereClause,
+  BinaryOperatorKind, ConstDefinition, ConstDirectives, ConstInputValue, DefinitionName,
+  FieldDefinition, ImplementInterfaces, InputValueDefinition, Name, Path, Type, TypeDefinition,
+  TypeExtension, TypePath, TypeSystemDefinition, TypeSystemExtension, UseDefinition, UsePrefix,
+  UseTree, UseTreeKind, WhereClause,
 };
 use tokora::{SimpleSpan, diagnostic::Location, span::AsSpan};
 
@@ -75,8 +75,6 @@ pub(crate) struct Widths<'p> {
   fresh: Vec<(Primitive, Location)>,
   /// How many nodes of a kind it does not know the pass met.
   unknown: u32,
-  /// The form with no meaning yet that starts first among those of the item being read.
-  interim: Option<SimpleSpan>,
 }
 
 impl<'p> Widths<'p> {
@@ -88,7 +86,6 @@ impl<'p> Widths<'p> {
       written: BTreeMap::new(),
       fresh: Vec::new(),
       unknown: 0,
-      interim: None,
     }
   }
 
@@ -128,23 +125,6 @@ impl<'p> Widths<'p> {
   /// How many nodes of a kind it does not know the pass has met so far.
   pub(crate) fn unknown(&self) -> u32 {
     self.unknown
-  }
-
-  /// Where the form with no meaning yet that starts first in the item read last is written, if it
-  /// holds one; the next item is read from none.
-  pub(crate) fn interim(&mut self) -> Option<SimpleSpan> {
-    self.interim.take()
-  }
-
-  /// Notes a form with no meaning yet written at `span`, kept where it starts before every other
-  /// the item holds.
-  fn form(&mut self, span: SimpleSpan) {
-    if self
-      .interim
-      .is_none_or(|first: SimpleSpan| span.start() < first.start())
-    {
-      self.interim = Some(span);
-    }
   }
 
   /// Every primitive written, keyed by its place among `core`'s materialised definitions, and how
@@ -435,8 +415,19 @@ impl<'p> Widths<'p> {
   /// form and a block have no meaning yet: each is noted, and nothing a form or a block holds is
   /// read.
   fn value<S: AsRef<[u8]>>(&mut self, value: &ConstInputValue<S>) {
-    let mut stack: Vec<&ConstInputValue<S>> = vec![value];
-    while let Some(value) = stack.pop() {
+    enum Step<'v, S> {
+      Value(&'v ConstInputValue<S>),
+      Shift(SimpleSpan),
+    }
+    let mut stack: Vec<Step<'_, S>> = vec![Step::Value(value)];
+    while let Some(step) = stack.pop() {
+      let value = match step {
+        Step::Value(value) => value,
+        Step::Shift(span) => {
+          self.record(Primitive::Int(IntPrimitive::new(false, 32)), span);
+          continue;
+        }
+      };
       match value {
         ConstInputValue::Int(int) => {
           if let Some(suffix) = int.source().suffix() {
@@ -458,30 +449,50 @@ impl<'p> Widths<'p> {
             }
           }
         }
-        ConstInputValue::TypedObject(_)
-        | ConstInputValue::Typed(_)
-        | ConstInputValue::Block(_)
-        | ConstInputValue::Paren(_)
-        | ConstInputValue::Bytes(_)
-        | ConstInputValue::Id(_)
-        | ConstInputValue::Expression(_) => self.form(*value.as_span()),
+        ConstInputValue::Typed(typed) => {
+          self.type_path(typed.ty());
+          stack.push(Step::Value(typed.value()));
+        }
+        ConstInputValue::TypedObject(typed) => {
+          self.type_path(typed.ty());
+          for field in typed.fields().iter().rev() {
+            stack.push(Step::Value(field.value()));
+          }
+        }
+        ConstInputValue::Block(block) => stack.push(Step::Value(block.value())),
+        ConstInputValue::Paren(paren) => stack.push(Step::Value(paren.value())),
+        ConstInputValue::Expression(expr) => {
+          for (ops, operand) in expr.operators().iter().zip(expr.operands().iter()).rev() {
+            stack.push(Step::Value(operand));
+            if let Some(binary) = ops.binary()
+              && matches!(
+                binary.kind(),
+                BinaryOperatorKind::Shl | BinaryOperatorKind::Shr
+              )
+            {
+              stack.push(Step::Shift(*binary.span()));
+            }
+          }
+        }
         ConstInputValue::Enum(path) => self.path(path.source()),
-        ConstInputValue::List(list) => stack.extend(list.values().iter().rev()),
-        ConstInputValue::Set(set) => stack.extend(set.values().iter().rev()),
+        ConstInputValue::List(list) => stack.extend(list.values().iter().rev().map(Step::Value)),
+        ConstInputValue::Set(set) => stack.extend(set.values().iter().rev().map(Step::Value)),
         ConstInputValue::Map(map) => {
           for entry in map.entries().iter().rev() {
-            stack.push(entry.value());
-            stack.push(entry.key());
+            stack.push(Step::Value(entry.value()));
+            stack.push(Step::Value(entry.key()));
           }
         }
         ConstInputValue::Object(object) => {
           for field in object.fields().iter().rev() {
-            stack.push(field.value());
+            stack.push(Step::Value(field.value()));
           }
         }
         ConstInputValue::Boolean(_)
         | ConstInputValue::Char(_)
         | ConstInputValue::String(_)
+        | ConstInputValue::Bytes(_)
+        | ConstInputValue::Id(_)
         | ConstInputValue::Null(_) => {}
       }
     }
