@@ -1419,8 +1419,10 @@ fn literal_text(model: &Model, value_id: ValueId) -> Option<String> {
         model.ty(value.ty()).kind(),
         TyKind::Named(named) if named.def() == model.builtins().id()
       );
-      let digits = id.then(|| int.to_i128()).flatten();
-      Some(digits.map_or_else(|| int.text().to_owned(), |number| number.to_string()))
+      let written = (!id).then(|| one_number(int.text())).flatten();
+      written
+        .or_else(|| number::decimal(int))
+        .or_else(|| one_number(int.text()))
     }
     ValueKind::Float(float) => {
       one_number(float.text()).or_else(|| Some(format!("{:?}", float.to_f64())))

@@ -48,6 +48,8 @@ impl Identity {
     param_defaults: &BTreeMap<(DefId, u32), RustType>,
     field_types: &BTreeMap<MemberId, RustType>,
     union_types: &BTreeMap<TypeExprId, RustType>,
+    constant_types: &BTreeMap<DefId, RustType>,
+    aliases: &BTreeMap<DefId, Result<RustType, String>>,
     options: &CodegenOptions,
   ) -> Self {
     let mut collector = Collector {

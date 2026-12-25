@@ -12,7 +12,7 @@
 //! reach one spelling, a renamed `self` and a sibling `self_` among them, are a collision, which
 //! the tree refuses.
 
-use heck::{ToSnakeCase, ToUpperCamelCase};
+use heck::{ToShoutySnakeCase, ToSnakeCase, ToUpperCamelCase};
 use proc_macro2::{Ident, TokenStream};
 use quote::ToTokens;
 
@@ -49,6 +49,12 @@ impl SafeIdent {
   /// `_`, the name as it is written.
   pub(crate) fn upper_camel_case(name: &str) -> Option<Self> {
     Self::spell(name, &name.to_upper_camel_case()).or_else(|| Self::spell(name, name))
+  }
+
+  /// `name` in SCREAMING_SNAKE_CASE, but for the module's rules: what a constant's item is named.
+  /// Where that leaves no identifier, the name as it is written.
+  pub(crate) fn shouty_snake_case(name: &str) -> Option<Self> {
+    Self::spell(name, &name.to_shouty_snake_case()).or_else(|| Self::spell(name, name))
   }
 
   /// `original`, spelled explicitly as `ident` (from an `@rust(name:)` escape).
