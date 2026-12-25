@@ -15,6 +15,7 @@
 //! | parser | result | positions | comments | string and block-string values | numbers | limits by default | checks beyond the grammar | left for later |
 //! |---|---|---|---|---|---|---|---|---|
 //! | `smear-parser` | typed AST borrowing the source | byte spans | skipped | validated, kept as written: not unescaped, not dedented | kept as written | 24 levels of nesting | none | unescaping, dedenting, number conversion |
+//! | `smear-parser-in-arena` | the same AST, in memory that the caller has: `parsers/arena.rs` | as above | as above | as above | as above | as above | as above | as above |
 //! | `cynic-parser` | arena AST with its own string storage | byte spans | skipped | quoted strings unescaped; block strings kept as written | converted | none | none | block-string dedenting, on access |
 //! | `bluejay-parser` | AST borrowing the source | byte spans | skipped | unescaped and dedented | integers kept as written, floats converted | 2000 levels | none for documents; a schema document also gets the built-in scalars, directives, introspection types and `Query`'s meta fields | integer conversion; the schema model (`SchemaDefinition`) is a second step, not run |
 //! | `graphql-parser` | AST, names borrowing the source (`&str`) | line and column, on definitions and fields rather than every node | skipped | unescaped and dedented into `String` | converted | 50 levels | none | none |
@@ -33,6 +34,7 @@
 // Four targets compile this tree and each uses a part of it.
 #![allow(dead_code)]
 
+pub mod arena;
 pub mod ast;
 #[cfg(feature = "rowan_0_17")]
 pub mod lossless;

@@ -17,17 +17,22 @@ macro_rules! timed {
 }
 
 mod smear_ast {
-  use smear::parser::graphql::{
-    ast::{
-      ExecutableDefinition, ExecutableDocument, OperationDefinition, Selection, SelectionSet,
-      TypeDefinition, TypeExtension, TypeSystemDefinition, TypeSystemDefinitionOrExtension,
-      TypeSystemDocument, TypeSystemExtension,
+  use core::alloc::Allocator;
+
+  use smear::{
+    lexer::limits::SyntacticLimits,
+    parser::graphql::{
+      ast::{
+        ExecutableDefinition, ExecutableDocument, OperationDefinition, Selection, SelectionSet,
+        TypeDefinition, TypeExtension, TypeSystemDefinition, TypeSystemDefinitionOrExtension,
+        TypeSystemDocument, TypeSystemExtension,
+      },
+      error::GraphqlErrors,
+      syntactic,
     },
-    error::GraphqlErrors,
-    syntactic,
   };
 
-  use super::{Counts, black_box};
+  use super::{super::arena::Arena, Counts, black_box};
 
   fn executable_document(source: &str) -> Result<ExecutableDocument<&str>, GraphqlErrors<&str>> {
     syntactic::parse(ExecutableDocument::<&str>::graphql, source)
@@ -40,7 +45,29 @@ mod smear_ast {
   timed!(executable, executable_document, Result::is_ok);
   timed!(type_system, type_system_document, Result::is_ok);
 
-  fn selected<S>(set: &SelectionSet<S>) -> usize {
+  /// The same with the tree in an arena, which has all of it back when the tree is dropped.
+  pub fn executable_in_arena(source: &str) -> bool {
+    Arena::lend(|arena| {
+      let limits = SyntacticLimits::new();
+      let parsed = syntactic::parse_in(ExecutableDocument::graphql, source, limits, arena);
+      let accepted = parsed.is_ok();
+      drop(black_box(parsed));
+      accepted
+    })
+  }
+
+  /// The same with the tree in an arena, which has all of it back when the tree is dropped.
+  pub fn type_system_in_arena(source: &str) -> bool {
+    Arena::lend(|arena| {
+      let limits = SyntacticLimits::new();
+      let parsed = syntactic::parse_in(TypeSystemDocument::graphql, source, limits, arena);
+      let accepted = parsed.is_ok();
+      drop(black_box(parsed));
+      accepted
+    })
+  }
+
+  fn selected<S, A: Allocator>(set: &SelectionSet<S, A>) -> usize {
     set
       .selections()
       .iter()
@@ -54,6 +81,19 @@ mod smear_ast {
 
   pub fn check_executable(source: &str) -> Result<Counts, String> {
     let document = executable_document(source).map_err(|errors| format!("{errors:?}"))?;
+    Ok(executable_counts(&document))
+  }
+
+  pub fn check_executable_in_arena(source: &str) -> Result<Counts, String> {
+    Arena::lend(|arena| {
+      let limits = SyntacticLimits::new();
+      syntactic::parse_in(ExecutableDocument::graphql, source, limits, arena)
+        .map(|document| executable_counts(&document))
+        .map_err(|failure| format!("{failure:?}"))
+    })
+  }
+
+  fn executable_counts<A: Allocator>(document: &ExecutableDocument<&str, A>) -> Counts {
     let fields = document
       .definitions()
       .iter()
@@ -65,14 +105,27 @@ mod smear_ast {
         ExecutableDefinition::Fragment(fragment) => selected(fragment.selection_set()),
       })
       .sum();
-    Ok(Counts {
+    Counts {
       definitions: document.definitions().len(),
       fields: Some(fields),
-    })
+    }
   }
 
   pub fn check_type_system(source: &str) -> Result<Counts, String> {
     let document = type_system_document(source).map_err(|errors| format!("{errors:?}"))?;
+    Ok(type_system_counts(&document))
+  }
+
+  pub fn check_type_system_in_arena(source: &str) -> Result<Counts, String> {
+    Arena::lend(|arena| {
+      let limits = SyntacticLimits::new();
+      syntactic::parse_in(TypeSystemDocument::graphql, source, limits, arena)
+        .map(|document| type_system_counts(&document))
+        .map_err(|failure| format!("{failure:?}"))
+    })
+  }
+
+  fn type_system_counts<A: Allocator>(document: &TypeSystemDocument<&str, A>) -> Counts {
     let mut fields = 0;
     for definition in document.definitions() {
       fields += match definition {
@@ -102,10 +155,10 @@ mod smear_ast {
         },
       };
     }
-    Ok(Counts {
+    Counts {
       definitions: document.definitions().len(),
       fields: Some(fields),
-    })
+    }
   }
 }
 
@@ -621,6 +674,11 @@ pub const EXECUTABLE: &[Subject] = &[
     check: smear_ast::check_executable,
   },
   Subject {
+    name: "smear-parser-in-arena",
+    parse: smear_ast::executable_in_arena,
+    check: smear_ast::check_executable_in_arena,
+  },
+  Subject {
     name: "cynic-parser",
     parse: cynic::executable,
     check: cynic::check_executable,
@@ -668,6 +726,11 @@ pub const TYPE_SYSTEM: &[Subject] = &[
     name: "smear-parser",
     parse: smear_ast::type_system,
     check: smear_ast::check_type_system,
+  },
+  Subject {
+    name: "smear-parser-in-arena",
+    parse: smear_ast::type_system_in_arena,
+    check: smear_ast::check_type_system_in_arena,
   },
   Subject {
     name: "cynic-parser",
