@@ -892,12 +892,23 @@ if [ "$want_wall" -eq 1 ]; then
   echo
   echo "perf: === wall clock ==="
 
+  # THE HEAP STAYS WITH THE PROCESS, ON BOTH SIDES. A row releases its whole result in every
+  # iteration, and glibc then gives the end of its heap back to the kernel, unless a small block in
+  # the allocator's cache happens to lie there. The next iteration faults every page in again: for
+  # a result of 12 MB, 1,800 faults and a quarter of the time. Which side pays that depends on
+  # where one small block lies and not on what the library does, so neither side may. The first
+  # setting keeps the heap. The second takes large blocks from it too, instead of mapping each on
+  # its own. Another allocator reads neither.
+  keep_heap=(env MALLOC_TRIM_THRESHOLD_=4294967296 MALLOC_MMAP_THRESHOLD_=33554432)
+
   base_files=""
   head_files=""
   for round in $(seq 1 "$PERF_ROUNDS"); do
     # Interleaved, base then head, one round at a time. See the header.
-    "$wall_base" --rounds "$PERF_INNER_ROUNDS" --json "$PERF_WORK/base.wall.$round.json" > /dev/null
-    "$wall_head" --rounds "$PERF_INNER_ROUNDS" --json "$PERF_WORK/head.wall.$round.json" > /dev/null
+    "${keep_heap[@]}" "$wall_base" --rounds "$PERF_INNER_ROUNDS" \
+      --json "$PERF_WORK/base.wall.$round.json" > /dev/null
+    "${keep_heap[@]}" "$wall_head" --rounds "$PERF_INNER_ROUNDS" \
+      --json "$PERF_WORK/head.wall.$round.json" > /dev/null
     base_files="${base_files:+$base_files,}$PERF_WORK/base.wall.$round.json"
     head_files="${head_files:+$head_files,}$PERF_WORK/head.wall.$round.json"
   done
