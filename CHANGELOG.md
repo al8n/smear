@@ -23,9 +23,9 @@ All notable changes to Smear are documented in this file.
     own, `Unclosed` and a stop, `Halt`, among them.
 - `smear-lexer`: the lexers of both dialects implement tokora's new `Lexer`: a function of the source,
   a place in it and a state.
-- `smear-parser`: a tree is released where it lies. No node is moved out of its container, so the drop
-  of a query costs about a third of what it did, and the release holds nothing beside the tree but one
-  entry for each level that has a sibling left. The stack that it takes is constant, as before.
+- `smear-parser`: a tree is released where it lies. No node is moved out of its container, so to parse
+  a query and drop its tree costs about a fifth less, and the release holds nothing beside the tree but
+  one entry for each level that has a sibling left. The stack that it takes is constant, as before.
   `Nestable`, which no other crate implements, has `unlink` in place of `into_children`.
 - `smear-compiler`: GraphQLx typed number literals and `char` analysis.
   - **Suffixed number literals:** suffixed integers (`1u8`, `-128i8`, `0xFF_u8`, `1u7`, …) and
