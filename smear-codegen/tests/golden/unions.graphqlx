@@ -33,3 +33,22 @@ type Shelf {
   pair: Either<User, Repo>!
   edge: Edge<User>
 }
+
+input ByName {
+  name: String!
+}
+
+union Inner = String | ByName
+
+union Filter = Int | ByName | [Int!]
+
+input Search {
+  filter: Filter! = ByName { name: "a" }
+  limit: Filter = 5
+  sizes: Filter! = [1, 2]
+  inner: [Inner!]! = ["b"]
+}
+
+type Found {
+  hit: SearchResult! = User { name: "someone" }
+}

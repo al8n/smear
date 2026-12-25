@@ -118,3 +118,17 @@ fn a_union_and_an_interface_are_tagged_by_the_types_name() {
 fn a_map_keyed_by_an_integer_reads_back_on_its_own_object() {
   round::<Scores>(r#"{"scores":{"1":2}}"#);
 }
+
+#[test]
+fn an_input_union_reads_back() {
+  round::<Filter>(r#"{"byName":{"name":"a"}}"#);
+  round::<Filter>(r#"{"int":5}"#);
+  round::<Filter>(r#"{"intList":[1]}"#);
+  refused::<Filter>(r#"{"int":null}"#);
+  refused::<Filter>(r#"{"int":5,"intList":[1]}"#);
+  assert_eq!(
+    read::<Search>("{}"),
+    r#"{"filter":{"byName":{"name":"a"}}}"#
+  );
+}
+

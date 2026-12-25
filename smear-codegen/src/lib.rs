@@ -66,8 +66,12 @@
 //! - a union that passes on a parameter whose non-null form no variant holds, `C<A> = Conn<A>` where
 //!   `Conn` holds `[T!]`, is `smear::codegen::unsupported` but in a tree that others name;
 //! - so is a union that holds itself by value with no field of an object between, since no field can take
-//!   the box;
-//! - so is a member with a list among its type arguments: no variant is named after a list.
+//!   the box.
+//!
+//! A list is named after its element, `IntList` for `[Int!]`. A value of a union is the variant of the
+//! member smear says it is of: `limit: Filter = 5` is `Filter::Int(5i32)`. One of a union whose item
+//! another crate or tree holds is `smear::codegen::unlowered-value`, as a struct's is.
+//!
 //! # Constants
 //!
 //! A constant is a function that answers its value, and a `const` item too where the value's Rust
@@ -192,7 +196,7 @@
 //!
 //! | Switch | What it adds | What it does not |
 //! |---|---|---|
-//! | `default_impls` | `impl Default`, which calls `new`, for each struct whose `new` takes no parameter; fields of such a struct gain `clear_x`, `without_x` and `take_x` | no `Default` for an enum, and none where the derives hold it already |
+//! | `default_impls` | `impl Default`, by the schema's defaults: for a struct each of whose fields has one, its own or its type's, and for an enum, an interface's value enum and a union that write one; fields of such a type gain `clear_x`, `without_x` and `take_x` | no parameter fewer in `new`; no `Default` where a field's type has none in the schema or Rust cannot state it, nor where the derives hold it already; a scalar's Rust type keeps its own, which `clear_x` puts back |
 //! | `schema_defaults` | `default_<field>()` for each default, and `DEFAULT_<FIELD>` when the value is `const`; `new` calls them | no constant for `@rust(default:)`, and nothing for a field written as a bare `T` |
 //! | `display` | on each enum, `Display`, `FromStr`, `TryFrom<&str>` and `try_from_str` over the schema's value names, with `Parse<Enum>Error` | no trimming, no other case; nothing on a union's or a `@oneOf`'s enum |
 //!
