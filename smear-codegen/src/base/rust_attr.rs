@@ -247,9 +247,8 @@ impl RustAttrs {
           .severity(kind.severity())
           .message("`@default` is not read by this release")
           .help(
-            "the default is read once smear's analysis option for `@default` and Z4 part 1 land \
-             (design §8.1, §16), so that no written default is dropped in silence: write the \
-             field's default as `@rust(default: \"…\")`, or leave it out",
+            "write the field's default as `@rust(default: \"…\")`, or leave it out: a written \
+             default is never dropped in silence",
           )
           .build(),
       );

@@ -465,7 +465,7 @@ fn part_2_arguments_are_judged_and_not_read() {
 }
 
 #[test]
-fn default_applications_are_unsupported_until_part_2() {
+fn default_applications_are_unsupported_in_this_release() {
   let run = Run::new("type Query { a: Int @default(value: 1) b: Int }\n");
   assert_eq!(run.reported.len(), 1, "{:#?}", run.reported);
   let diagnostic = run.reported.iter().next().unwrap();
@@ -473,7 +473,7 @@ fn default_applications_are_unsupported_until_part_2() {
   let span = diagnostic.primary().span().expect("the application");
   assert_eq!(&run.text[span.start()..span.end()], "@default(value: 1)");
   let help = diagnostic.help().expect("a help");
-  assert!(help.contains("Z4"), "{help}");
+  assert!(help.contains("@rust(default:"), "{help}");
 }
 
 #[test]

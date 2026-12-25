@@ -685,7 +685,7 @@ fn report_item_misuse(cx: &mut GenCx<'_, '_>, at: Location) {
   cx.report(
     Diagnostic::builder(kind.code(), at)
       .severity(kind.severity())
-      .message("`@rust(item:)` applies only to a non-null list, map or set field (design §9)")
+      .message("`@rust(item:)` applies only to a non-null list, map or set field")
       .help("remove `item`, or make the field a non-null list, map or set")
       .build(),
   );
