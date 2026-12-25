@@ -71,7 +71,7 @@ pub struct First {
 arguments!(First { first: "first" });
 
 /// What the build of any kind of program says of what is read off a struct.
-fn read_off<R: Resolver, K: Holds<Money>>() -> [ObjectAnswers<R, K>; 2] {
+fn read_off<R: Resolver, K: Holds<Product> + Holds<Money>>() -> [ObjectAnswers<R, K>; 2] {
   [
     object(
       "Product",

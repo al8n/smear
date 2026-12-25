@@ -578,7 +578,7 @@ pub(crate) struct Field<R: Resolver, K: Kind> {
 }
 
 /// The answers of the object type `name`, each by the name of its field.
-pub fn object<R: Resolver, P: 'static, K: Kind>(
+pub fn object<R: Resolver, P: 'static, K: Holds<P>>(
   name: &'static str,
   fields: impl IntoIterator<Item = (&'static str, Answer<R, P, K>)>,
 ) -> ObjectAnswers<R, K> {
