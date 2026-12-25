@@ -1,0 +1,24 @@
+type User {
+  name: String!
+}
+
+type Repo {
+  url: String!
+  last: SearchResult
+}
+
+union SearchResult = User | Repo
+
+union Either<A, B> = A | B
+
+type Page<T> {
+  first: T!
+  maybe: T
+}
+
+union Edge<A> = A | Page<A>
+
+type Shelf {
+  pair: Either<User, Repo>!
+  edge: Edge<User>!
+}
