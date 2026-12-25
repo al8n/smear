@@ -498,15 +498,42 @@ impl<'a> Writer<'_, 'a> {
       at: model.value(value).location(),
     };
     self.mark(default.at);
-    let told = if model.ty(model.type_expr(written).ty()).is_closed() {
+    let closed = model.ty(model.type_expr(written).ty()).is_closed();
+    let told = if closed {
       self.closed_default(default, value)
     } else {
       self.open_default(default, value, within, used)
     };
+    self.settle_default(default, value, within, closed, start, marks, told)
+  }
+
+  /// Finishes writing `default`: leaves it as written on `Ok`, stops on `Full`, and truncates and
+  /// records it as refused on any other stop, reporting an `Untold` if one reaches here.
+  fn settle_default(
+    &mut self,
+    default: Stated<'a>,
+    value: ValueId,
+    within: RowId,
+    closed: bool,
+    start: usize,
+    marks: usize,
+    told: Told,
+  ) -> Written {
     match told {
       Ok(()) => Ok(()),
       Err(Stop::Full) => Err(Full),
-      Err(Stop::Refused | Stop::Untold(_)) => {
+      Err(Stop::Refused) => {
+        self.text.truncate(start);
+        self.marks.truncate(marks);
+        self.defaults.written.insert(value, None);
+        Ok(())
+      }
+      Err(Stop::Untold(why)) => {
+        if closed {
+          let _ = self.untold(default, value, why);
+        } else {
+          let _ = self.untold_in(default, within, why);
+        }
         self.text.truncate(start);
         self.marks.truncate(marks);
         self.defaults.written.insert(value, None);
@@ -1184,4 +1211,41 @@ fn nines(magnitude: &[u8]) -> Vec<u32> {
     }
   }
   groups
+}
+
+/// Exercises `Writer::settle_default` with an unreported `Stop::Untold` so tests can verify it
+/// fails closed for both closed and open defaults.
+#[cfg(test)]
+pub(super) fn settle_untold_for_test(
+  lowered: &super::Lowered<'_>,
+  member: MemberId,
+  within: RowId,
+  closed: bool,
+  ceiling: usize,
+) -> Result<String, crate::graphqlx::diagnostic::Diagnostics> {
+  let model = lowered.model;
+  let member = model.member(member);
+  let value = member.default().expect("member has a default");
+  let mut writer = Writer::new(lowered, super::MAX_TEXT_BYTES, ceiling);
+  let _ = writer.push("a: Int");
+  let (start, marks) = (writer.text.len(), writer.marks.len());
+  let _ = writer.push(" = ");
+  let default = Stated {
+    member,
+    at: model.value(value).location(),
+  };
+  writer.mark(default.at);
+  let _ = writer.settle_default(
+    default,
+    value,
+    within,
+    closed,
+    start,
+    marks,
+    Err(Stop::Untold(Why::Form)),
+  );
+  assert_eq!(writer.text, "a: Int");
+  assert_eq!(writer.marks.len(), marks);
+  writer.reports.finish()?;
+  Ok(writer.text)
 }

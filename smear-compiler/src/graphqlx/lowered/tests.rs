@@ -2,9 +2,18 @@
 
 use std::{format, string::String, vec::Vec};
 
-use super::{Lowering, text::Work};
+use tokora::diagnostic::Diagnose;
+
+use super::{
+  Lowering, MAX_TEXT_BYTES, Side,
+  names::Position,
+  text::{self, Work},
+  values,
+  walk::{Held, Use},
+};
 use crate::graphqlx::{
-  Analysis, Diagnostics, Layout, Limits, Options, Package, SourceFile, Tier, analyze,
+  Analysis, DiagnosticKind, Diagnostics, Layout, Limits, Options, Package, SourceFile, Tier,
+  analyze,
 };
 
 /// Analyzes `text` as the root package's one file, asserting that it is ok.
@@ -158,5 +167,70 @@ fn open_enum_value_lookup_is_not_quadratic() {
     "small={}, large={}",
     small.member_comparisons,
     large.member_comparisons
+  );
+}
+
+/// An unreported `Untold` default fails closed with `unsupported-in-graphql` and truncates the
+/// partial default text, for both closed and open defaults.
+#[test]
+fn untold_default_arm_fails_closed() {
+  for (source, closed) in [
+    ("type Query { f(a: Int = 1): Int }", true),
+    (
+      "input R<T = Int> { v: T = 1 } type Query { f(r: R<Int>): Int }",
+      false,
+    ),
+  ] {
+    let analysis = analyzed(source);
+    let lowered = Lowering::new().build_named(&analysis).expect("named");
+    let (&held, _) = lowered
+      .named
+      .uses
+      .iter()
+      .find(|&(held, _): &(&Held, &Use)| analysis.model().member(held.member).default().is_some())
+      .expect("one defaulted member");
+    let reports =
+      values::settle_untold_for_test(&lowered, held.member, held.ty, closed, analysis.ceiling())
+        .expect_err("unreported untold fails closed");
+    assert_eq!(reports.len(), 1, "{source}");
+    assert_eq!(
+      reports.iter().next().expect("one report").code(),
+      DiagnosticKind::UnsupportedInGraphql.code(),
+      "{source}"
+    );
+  }
+}
+
+/// A member whose lowered type entry is absent fails closed with `unsupported-in-graphql`.
+#[test]
+fn missing_member_type_arm_fails_closed() {
+  let analysis = analyzed("type Query { x: Int }");
+  let mut lowered = Lowering::new().build_named(&analysis).expect("named");
+  lowered.named.uses.clear();
+  let reports = text::write(&lowered, MAX_TEXT_BYTES, analysis.ceiling())
+    .expect_err("missing member type fails closed");
+  assert_eq!(reports.len(), 1);
+  assert_eq!(
+    reports.iter().next().expect("one report").code(),
+    DiagnosticKind::UnsupportedInGraphql.code()
+  );
+}
+
+/// A type with no lowered GraphQL name fails closed with `unsupported-in-graphql`.
+#[test]
+fn missing_type_name_arm_fails_closed() {
+  let analysis = analyzed("type Query { x: Int }");
+  let mut lowered = Lowering::new().build_named(&analysis).expect("named");
+  let used = *lowered.named.uses.values().next().expect("one field use");
+  lowered.named.called.remove(&Position {
+    ty: used.ty,
+    side: Side::Output,
+  });
+  let reports = text::write(&lowered, MAX_TEXT_BYTES, analysis.ceiling())
+    .expect_err("missing type name fails closed");
+  assert_eq!(reports.len(), 1);
+  assert_eq!(
+    reports.iter().next().expect("one report").code(),
+    DiagnosticKind::UnsupportedInGraphql.code()
   );
 }

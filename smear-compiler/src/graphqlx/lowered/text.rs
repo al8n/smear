@@ -17,6 +17,7 @@ use tokora::diagnostic::Location;
 
 use crate::{
   graphqlx::{
+    code::DiagnosticKind,
     diagnostic::Diagnostics,
     id::{ApplicationId, DefId, IdRange, MemberId},
     model::{
@@ -203,7 +204,7 @@ fn scalar_description(model: &Model, def: DefId) -> String {
 
 impl<'l, 'a> Writer<'l, 'a> {
   /// A writer for `lowered`, bounded by `max` octets and `ceiling` reports.
-  fn new(lowered: &'l Lowered<'a>, max: u32, ceiling: usize) -> Self {
+  pub(super) fn new(lowered: &'l Lowered<'a>, max: u32, ceiling: usize) -> Self {
     Self {
       lowered,
       text: String::new(),
@@ -384,6 +385,14 @@ impl<'l, 'a> Writer<'l, 'a> {
     self.push("\"")
   }
 
+  /// Reports an internal refusal at `at` so an incomplete lowering fails closed rather than
+  /// writing unreadable GraphQL text.
+  fn unsupported(&mut self, at: Location, message: &'static str) {
+    if let Some(report) = self.reports.start(DiagnosticKind::UnsupportedInGraphql, at) {
+      self.reports.keep(report.message(message));
+    }
+  }
+
   /// Whether the `schema` block would say nothing: the schema has no description, each root has
   /// the name that GraphQL presumes it by, and no other type has such a name, which GraphQL would
   /// take for that root.
@@ -392,7 +401,7 @@ impl<'l, 'a> Writer<'l, 'a> {
     self.lowered.model.schema().description().is_none()
       && ROOTS.iter().zip(&named.roots).all(
         |(&(_, name), root): (&(&str, &str), &Option<RootType>)| match root {
-          Some(root) => self.called(root.ty, Side::Output) == name,
+          Some(root) => self.called_name(root.ty, Side::Output) == Some(name),
           None => self.lowered.named(name).is_none(),
         },
       )
@@ -413,7 +422,7 @@ impl<'l, 'a> Writer<'l, 'a> {
         self.push("  ")?;
         self.push(keyword)?;
         self.push(": ")?;
-        let name = self.called(root.ty, Side::Output);
+        let name = self.called(root.ty, Side::Output, root.at);
         self.word(name, root.at)?;
         self.push("\n")?;
       }
@@ -421,19 +430,27 @@ impl<'l, 'a> Writer<'l, 'a> {
     self.push("}\n")
   }
 
-  /// What the type `ty` is called on `side`.
-  fn called(&self, ty: RowId, side: Side) -> &'l str {
+  /// What the type `ty` is called on `side`, if it has a GraphQL name.
+  fn called_name(&self, ty: RowId, side: Side) -> Option<&'l str> {
     let named = &self.lowered.named;
     match named.called.get(&Position { ty, side }) {
-      Some(&Called::Type(at)) => &named.types[at].name,
-      Some(&Called::Specified(name)) => name,
-      // A list and a set have no name, and are spelled by what they hold.
-      None => "",
+      Some(&Called::Type(at)) => Some(&named.types[at].name),
+      Some(&Called::Specified(name)) => Some(name),
+      None => None,
     }
   }
 
+  /// What the type `ty` is called on `side`, failing closed at `at` if it has no GraphQL name.
+  fn called(&mut self, ty: RowId, side: Side, at: Location) -> &'l str {
+    if let Some(name) = self.called_name(ty, side) {
+      return name;
+    }
+    self.unsupported(at, "the GraphQL name of this type could not be determined");
+    ""
+  }
+
   /// `ty` as GraphQL writes it on `side`, with a `!` of its own when `non_null`.
-  fn spell(&self, mut ty: RowId, mut non_null: bool, side: Side) -> String {
+  fn spell(&mut self, mut ty: RowId, mut non_null: bool, side: Side, at: Location) -> String {
     let model = self.lowered.model;
     let rows = &self.lowered.named.closed.rows;
     let mut spelled = String::new();
@@ -477,7 +494,7 @@ impl<'l, 'a> Writer<'l, 'a> {
       lists.push(non_null);
       (ty, non_null) = (element, element_non_null);
     }
-    spelled.push_str(self.called(ty, side));
+    spelled.push_str(self.called(ty, side, at));
     if non_null {
       spelled.push('!');
     }
@@ -491,15 +508,16 @@ impl<'l, 'a> Writer<'l, 'a> {
   }
 
   /// What the lowering says of a type that it made up, in one place.
-  fn made_description(&self, of: Of) -> Option<String> {
+  fn made_description(&mut self, of: Of, at: Location) -> Option<String> {
+    let lowered = self.lowered;
     match of {
       Of::Wrapper { union, value, .. } => {
-        let union = self.lowered.named.parts.get(union.index())?.as_deref()?;
-        let value = self.spell(value, false, Side::Output);
+        let union = lowered.named.parts.get(union.index())?.as_deref()?;
+        let value = self.spell(value, false, Side::Output, at);
         Some(format!("The member `{value}` of `{union}`."))
       }
       Of::Entry(_) => Some("An entry of a map.".to_string()),
-      Of::Scalar(def) => Some(scalar_description(self.lowered.model, def)),
+      Of::Scalar(def) => Some(scalar_description(lowered.model, def)),
       Of::Type(_) | Of::Input(_) => None,
     }
   }
@@ -526,7 +544,7 @@ impl<'l, 'a> Writer<'l, 'a> {
 
   /// Adds the type `of`, which is called `name` and comes from `at`.
   fn definition(&mut self, name: &str, at: Location, of: Of) -> Written {
-    let made = self.made_description(of);
+    let made = self.made_description(of, at);
     let made = made.as_deref();
     match of {
       Of::Type(row) => self.declared(name, at, row),
@@ -536,7 +554,7 @@ impl<'l, 'a> Writer<'l, 'a> {
         self.push(" {\n  ")?;
         self.word("value", at)?;
         self.push(": ")?;
-        let value = self.spell(value, true, Side::Output);
+        let value = self.spell(value, true, Side::Output, at);
         self.word(&value, at)?;
         self.push("\n}\n")
       }
@@ -549,12 +567,12 @@ impl<'l, 'a> Writer<'l, 'a> {
         self.push(" {\n  ")?;
         self.word("key", at)?;
         self.push(": ")?;
-        let key = self.spell(entry.key, true, entry.side);
+        let key = self.spell(entry.key, true, entry.side, at);
         self.word(&key, at)?;
         self.push("\n  ")?;
         self.word("value", at)?;
         self.push(": ")?;
-        let value = self.spell(entry.value.ty, entry.value.non_null, entry.side);
+        let value = self.spell(entry.value.ty, entry.value.non_null, entry.side, at);
         self.word(&value, at)?;
         self.push("\n}\n")
       }
@@ -624,8 +642,9 @@ impl<'l, 'a> Writer<'l, 'a> {
     };
     for (place, declared) in declared.iter().enumerate() {
       self.push(if place == 0 { " implements " } else { " & " })?;
-      let name = self.called(declared.interface, Side::Output);
-      self.word(name, model.type_expr(declared.at).location())?;
+      let at = model.type_expr(declared.at).location();
+      let name = self.called(declared.interface, Side::Output, at);
+      self.word(name, at)?;
     }
     Ok(())
   }
@@ -679,7 +698,7 @@ impl<'l, 'a> Writer<'l, 'a> {
       self.push("  ")?;
       self.word(key, at)?;
       self.push(": ")?;
-      let spelled = self.spell(member.ty, false, Side::Input);
+      let spelled = self.spell(member.ty, false, Side::Input, at);
       self.word(&spelled, at)?;
       self.push("\n")?;
     }
@@ -774,11 +793,16 @@ impl<'l, 'a> Writer<'l, 'a> {
     let model = self.lowered.model;
     let used = self.lowered.named.uses.get(&Held { ty: row, member });
     let (Some(&used), Some(written)) = (used, model.member(member).ty()) else {
+      self.unsupported(
+        model.member(member).location(),
+        "the lowered type of this member could not be determined",
+      );
       return Ok(());
     };
     self.push(": ")?;
-    let spelled = self.spell(used.ty, used.non_null, side);
-    self.word(&spelled, model.type_expr(written).location())?;
+    let at = model.type_expr(written).location();
+    let spelled = self.spell(used.ty, used.non_null, side, at);
+    self.word(&spelled, at)?;
     match side {
       Side::Input => self.default(member, row, used),
       Side::Output => Ok(()),
