@@ -1,0 +1,18 @@
+"""
+A user account.
+"""
+type User {
+  "Stable identifier."
+  id: ID!
+  firstName: String
+  oldName: String @deprecated(reason: "use firstName")
+  scores(limit: Int = 10): [Int!]!
+}
+
+extend type User {
+  age: Int
+}
+
+input UserFilter {
+  minAge: Int
+}
