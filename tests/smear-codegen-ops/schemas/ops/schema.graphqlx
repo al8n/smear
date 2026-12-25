@@ -1,0 +1,51 @@
+use ^::codegen::rust
+
+enum Order {
+  ASC
+  DESC
+}
+
+input Equal<T> {
+  eq: T!
+  any: [T!]
+}
+
+input Slot<T> {
+  value: T
+}
+
+input Each<F> {
+  all: F!
+}
+
+input Page<T> {
+  items: [T!]!
+}
+
+"Read both ways, so it keeps its bound."
+input Pair<T> {
+  a: T!
+  b: T
+}
+
+"Passes a parameter on to one that is read both ways."
+input Holds<P> {
+  p: Pair<P!>
+}
+
+"Names its parameter's projection in a Rust string."
+input Raw<T> {
+  a: T!
+  n: Int @repr(lang: "rust", type: "::std::vec::Vec<T::NonNull>")
+}
+
+input Test<T> @rust(presence: true) {
+  eq: T
+  any: [T!]
+}
+
+mod text {
+  input Like {
+    pattern: String!
+  }
+}
