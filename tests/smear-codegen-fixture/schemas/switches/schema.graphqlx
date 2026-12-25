@@ -1,0 +1,16 @@
+enum Color {
+  RED
+  GREEN
+}
+
+input Opts {
+  limit: Int! = 10
+  color: Color! = RED
+  tags: [String!]! = ["a"]
+  s: String! = "hi"
+}
+
+input Query {
+  opts: Opts! = {}
+  after: String
+}
