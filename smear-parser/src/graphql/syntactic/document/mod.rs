@@ -155,10 +155,7 @@ pub fn document<'inp, C: GraphqlContext<'inp>>(
     definitions.push(definition_or_extension(inp)?);
   }
   if definitions.is_empty() {
-    refuse_empty_document(
-      inp,
-      Expectation::Production("a definition or an extension"),
-    )?;
+    refuse_empty_document(inp, Expectation::Production("a definition or an extension"))?;
   }
   Ok(Document::new(inp.since(start), definitions))
 }

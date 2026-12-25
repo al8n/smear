@@ -10,8 +10,7 @@ use super::{
   ast::{ExecutableDocument, TypeSystemDocument},
   error::{self, ErrorData, GraphqlErrors},
   syntactic::{
-    GraphqlLexer, GraphqlSlice, GraphqlToken, executable_document, parse_with,
-    type_system_document,
+    GraphqlLexer, GraphqlSlice, GraphqlToken, executable_document, parse_with, type_system_document,
   },
 };
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]

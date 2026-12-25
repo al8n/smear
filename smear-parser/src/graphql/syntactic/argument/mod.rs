@@ -8,10 +8,7 @@
 
 use std::vec::Vec;
 
-use smear_lexer::{
-  graphql::syntactic::SyntacticTokenKind as Kind,
-  tk::PResult,
-};
+use smear_lexer::{graphql::syntactic::SyntacticTokenKind as Kind, tk::PResult};
 use tokora::{SimpleSpan, punct::Paren};
 
 use super::{

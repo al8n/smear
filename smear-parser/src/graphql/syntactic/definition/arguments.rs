@@ -8,7 +8,8 @@ use super::*;
 pub fn arguments_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, ArgumentsDefinition<C::Slice>, C> {
-  let (span, definitions) = nonempty::<C, Paren, _>(inp, Expectation::Name, input_value_definition)?;
+  let (span, definitions) =
+    nonempty::<C, Paren, _>(inp, Expectation::Name, input_value_definition)?;
   Ok(ArgumentsDefinition::new(span, definitions))
 }
 

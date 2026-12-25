@@ -8,7 +8,8 @@ use super::*;
 pub fn input_fields_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, InputFieldsDefinition<C::Slice>, C> {
-  let (span, definitions) = nonempty::<C, Brace, _>(inp, Expectation::Name, input_value_definition)?;
+  let (span, definitions) =
+    nonempty::<C, Brace, _>(inp, Expectation::Name, input_value_definition)?;
   Ok(InputFieldsDefinition::new(span, definitions))
 }
 

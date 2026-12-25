@@ -25,7 +25,8 @@
 //! two sides have been unified cannot fail, and nothing announces that on its own, so it is said
 //! here.
 
-use tokora::{FatalContext, Parse, Parser, span::AsSpan};
+use smear_lexer::tk::{FatalContext, PResult};
+use tokora::span::AsSpan;
 
 use super::{
   MaterializedInt, const_value, float_value, int_value, list_value, object_value, try_int_value,
@@ -35,7 +36,7 @@ use crate::graphql::{
   GraphQL,
   ast::materialized::{ConstInputValue, InputValue},
   error::{ErrorData, GraphqlErrors, IntOverflow, IntWidth},
-  syntactic::{GraphqlInput, GraphqlLexer},
+  syntactic::{self, GraphqlInput, GraphqlLexer},
 };
 use tokora::ParseAttempt;
 
@@ -44,23 +45,17 @@ type SliceCtx<'inp> =
   FatalContext<'inp, GraphqlLexer<'inp, [u8]>, GraphqlErrors<&'inp [u8]>, GraphQL>;
 
 fn drive_str<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, str, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp str>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, StrCtx<'inp>>) -> PResult<'inp, O, StrCtx<'inp>>,
   input: &'inp str,
 ) -> Result<O, GraphqlErrors<&'inp str>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, str>, O, GraphqlErrors<&'inp str>, _, GraphQL>(f)
-    .parse_str(input)
+  syntactic::parse::<str, O>(f, input)
 }
 
 fn drive_slice<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp [u8],
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(f)
-    .parse_slice(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 /// What a width-carrying test needs of `I` beyond parsing: to compare a payload against a literal
@@ -84,11 +79,11 @@ fn int_leaf_materializes_on_both_backings() {
   fn at<I: TestInt>() {
     let width = I::WIDTH;
 
-    let parsed = drive_str(int_value::<_, _, I>, "42").expect("str");
+    let parsed = drive_str(int_value::<_, I>, "42").expect("str");
     assert_eq!(Into::<i64>::into(*parsed.source()), 42, "at {width}");
     assert_eq!(parsed.as_span().start(), 0);
 
-    let parsed = drive_slice(int_value::<_, _, I>, b"-42").expect("slice");
+    let parsed = drive_slice(int_value::<_, I>, b"-42").expect("slice");
     assert_eq!(Into::<i64>::into(*parsed.source()), -42, "at {width}");
   }
 
@@ -102,14 +97,14 @@ fn int_leaf_materializes_on_both_backings() {
 /// `i64` in the literal's sign and *then* range-checked down.
 #[test]
 fn each_widths_extremes_parse() {
-  let parsed = drive_str(int_value::<_, _, i64>, "-9223372036854775808").expect("str");
+  let parsed = drive_str(int_value::<_, i64>, "-9223372036854775808").expect("str");
   assert_eq!(*parsed.source(), i64::MIN);
-  let parsed = drive_str(int_value::<_, _, i64>, "9223372036854775807").expect("str");
+  let parsed = drive_str(int_value::<_, i64>, "9223372036854775807").expect("str");
   assert_eq!(*parsed.source(), i64::MAX);
 
-  let parsed = drive_str(int_value::<_, _, i32>, "-2147483648").expect("str");
+  let parsed = drive_str(int_value::<_, i32>, "-2147483648").expect("str");
   assert_eq!(*parsed.source(), i32::MIN);
-  let parsed = drive_str(int_value::<_, _, i32>, "2147483647").expect("str");
+  let parsed = drive_str(int_value::<_, i32>, "2147483647").expect("str");
   assert_eq!(*parsed.source(), i32::MAX);
 }
 
@@ -129,14 +124,14 @@ fn float_leaf_materializes() {
 #[test]
 fn try_int_declines_without_consuming_and_converts_when_it_accepts() {
   fn at<I: TestInt>() {
-    match drive_str(try_int_value::<_, _, I>, "7").expect("accept") {
+    match drive_str(try_int_value::<_, I>, "7").expect("accept") {
       ParseAttempt::Accept(node) => {
         assert_eq!(Into::<i64>::into(*node.source()), 7, "at {}", I::WIDTH);
       }
       ParseAttempt::Decline => panic!("declined an integer head at {}", I::WIDTH),
     }
 
-    match drive_str(try_int_value::<_, _, I>, "\"s\"") {
+    match drive_str(try_int_value::<_, I>, "\"s\"") {
       Ok(ParseAttempt::Decline) => {}
       other => panic!("expected a decline at {}, got {other:?}", I::WIDTH),
     }
@@ -151,7 +146,7 @@ fn try_int_declines_without_consuming_and_converts_when_it_accepts() {
 #[test]
 fn strings_keep_their_slice() {
   fn at<I: TestInt>() {
-    let parsed = drive_str(value::<_, _, I>, r#""a\nb""#).expect("str");
+    let parsed = drive_str(value::<_, I>, r#""a\nb""#).expect("str");
     match parsed {
       InputValue::String(s) => assert_eq!(*s.source(), r#""a\nb""#),
       other => panic!("expected a string at {}, got {other:?}", I::WIDTH),
@@ -167,7 +162,7 @@ fn nested_containers_materialize_every_leaf() {
   fn at<I: TestInt>() {
     let width = I::WIDTH;
 
-    let parsed = drive_str(list_value::<_, _, I>, "[1, 2.5, [3]]").expect("str");
+    let parsed = drive_str(list_value::<_, I>, "[1, 2.5, [3]]").expect("str");
     let items = parsed.values();
     assert_eq!(items.len(), 3, "at {width}");
     assert!(matches!(&items[0], InputValue::Int(v) if Into::<i64>::into(*v.source()) == 1));
@@ -181,7 +176,7 @@ fn nested_containers_materialize_every_leaf() {
       other => panic!("expected a nested list at {width}, got {other:?}"),
     }
 
-    let parsed = drive_str(object_value::<_, _, I>, "{a: 1, b: {c: -2}}").expect("str");
+    let parsed = drive_str(object_value::<_, I>, "{a: 1, b: {c: -2}}").expect("str");
     let fields = parsed.fields();
     assert_eq!(fields.len(), 2, "at {width}");
     assert!(matches!(fields[0].value(), InputValue::Int(v) if Into::<i64>::into(*v.source()) == 1));
@@ -195,7 +190,7 @@ fn nested_containers_materialize_every_leaf() {
 fn const_values_materialize_too() {
   fn at<I: TestInt>() {
     let width = I::WIDTH;
-    let parsed = drive_str(const_value::<_, _, I>, "{n: 5, f: 0.5}").expect("str");
+    let parsed = drive_str(const_value::<_, I>, "{n: 5, f: 0.5}").expect("str");
     match parsed {
       ConstInputValue::Object(object) => {
         assert!(
@@ -234,23 +229,20 @@ fn the_two_widths_disagree_on_the_literal_between_them() {
   const PAST_I64: &str = "9223372036854775808";
 
   // i32::MAX + 1 — refused at the specified width, naming 32.
-  let errors =
-    drive_str(int_value::<_, _, i32>, PAST_I32).expect_err("i32::MAX + 1 must not fit i32");
+  let errors = drive_str(int_value::<_, i32>, PAST_I32).expect_err("i32::MAX + 1 must not fit i32");
   assert_eq!(overflow_width(&errors), Ok(IntWidth::I32));
   assert_eq!(errors[0].span().start(), 0);
   assert_eq!(errors[0].span().end(), PAST_I32.len());
 
   // …and a value at the permissive width.
-  let parsed = drive_str(int_value::<_, _, i64>, PAST_I32).expect("i32::MAX + 1 fits i64");
+  let parsed = drive_str(int_value::<_, i64>, PAST_I32).expect("i32::MAX + 1 fits i64");
   assert_eq!(*parsed.source(), 2_147_483_648_i64);
 
   // i64::MAX + 1 — refused at both, and each names its own width.
-  let errors =
-    drive_str(int_value::<_, _, i32>, PAST_I64).expect_err("i64::MAX + 1 must not fit i32");
+  let errors = drive_str(int_value::<_, i32>, PAST_I64).expect_err("i64::MAX + 1 must not fit i32");
   assert_eq!(overflow_width(&errors), Ok(IntWidth::I32));
 
-  let errors =
-    drive_str(int_value::<_, _, i64>, PAST_I64).expect_err("i64::MAX + 1 must not fit i64");
+  let errors = drive_str(int_value::<_, i64>, PAST_I64).expect_err("i64::MAX + 1 must not fit i64");
   assert_eq!(overflow_width(&errors), Ok(IntWidth::I64));
 }
 
@@ -268,8 +260,8 @@ fn the_two_widths_disagree_on_the_literal_between_them() {
 #[test]
 fn a_leading_zeroed_literal_is_refused_before_any_conversion_at_either_width() {
   for literal in ["007", "02147483648", "09223372036854775808"] {
-    let at_i32 = drive_str(int_value::<_, _, i32>, literal).map(|_| ());
-    let at_i64 = drive_str(int_value::<_, _, i64>, literal).map(|_| ());
+    let at_i32 = drive_str(int_value::<_, i32>, literal).map(|_| ());
+    let at_i64 = drive_str(int_value::<_, i64>, literal).map(|_| ());
 
     for (width, outcome) in [(IntWidth::I32, at_i32), (IntWidth::I64, at_i64)] {
       let errors = outcome.expect_err("the lexer refuses a leading zero");
@@ -317,11 +309,11 @@ fn the_checked_constructor_admits_exactly_what_the_productions_refuse() {
     for (width, refused) in [
       (
         IntWidth::I32,
-        drive_str(int_value::<_, _, i32>, literal).is_err(),
+        drive_str(int_value::<_, i32>, literal).is_err(),
       ),
       (
         IntWidth::I64,
-        drive_str(int_value::<_, _, i64>, literal).is_err(),
+        drive_str(int_value::<_, i64>, literal).is_err(),
       ),
     ] {
       assert_eq!(
@@ -348,7 +340,7 @@ fn the_checked_constructor_admits_exactly_what_the_productions_refuse() {
 #[test]
 fn out_of_range_integer_is_a_parse_error_naming_the_literal_and_the_width() {
   fn at<I: TestInt>(literal: &'static str, bits: u32) {
-    let errors = drive_str(int_value::<_, _, I>, literal).expect_err("must reject");
+    let errors = drive_str(int_value::<_, I>, literal).expect_err("must reject");
     let error = &errors[0];
     match error.data() {
       ErrorData::IntOverflow(overflow) => {
@@ -380,14 +372,14 @@ fn out_of_range_float_is_a_parse_error_naming_the_literal() {
 /// fused dispatch path that `value` takes for a head token.
 #[test]
 fn out_of_range_reports_from_inside_a_container() {
-  let errors = drive_str(value::<_, _, i32>, "[1, 2147483648]").expect_err("must reject");
+  let errors = drive_str(value::<_, i32>, "[1, 2147483648]").expect_err("must reject");
   assert_eq!(overflow_width(&errors), Ok(IntWidth::I32));
 
   let errors =
-    drive_str(value::<_, _, i64>, "[1, 99999999999999999999999999]").expect_err("must reject");
+    drive_str(value::<_, i64>, "[1, 99999999999999999999999999]").expect_err("must reject");
   assert_eq!(overflow_width(&errors), Ok(IntWidth::I64));
 
-  let errors = drive_str(const_value::<_, _, i32>, "{a: 1e400}").expect_err("must reject");
+  let errors = drive_str(const_value::<_, i32>, "{a: 1e400}").expect_err("must reject");
   assert!(
     matches!(errors[0].data(), ErrorData::FloatOverflow(_)),
     "expected FloatOverflow, got {:?}",
@@ -402,7 +394,7 @@ fn out_of_range_reports_from_inside_a_container() {
 fn non_numeric_failures_are_identical_to_the_slice_parser() {
   fn at<I: TestInt>() {
     for source in ["[1,", "{a:}", "{a 1}", "$", "["] {
-      let mine = drive_str(value::<_, _, I>, source)
+      let mine = drive_str(value::<_, I>, source)
         .map(|_| ())
         .map_err(|e| std::format!("{:?}", e[0].data()));
       let theirs = drive_str(super::super::value, source)

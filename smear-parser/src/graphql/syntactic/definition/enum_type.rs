@@ -35,7 +35,8 @@ pub fn enum_value_definition<'inp, C: GraphqlContext<'inp>>(
 pub fn enum_values_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, EnumValuesDefinition<C::Slice>, C> {
-  let (span, definitions) = nonempty::<C, Brace, _>(inp, Expectation::EnumValue, enum_value_definition)?;
+  let (span, definitions) =
+    nonempty::<C, Brace, _>(inp, Expectation::EnumValue, enum_value_definition)?;
   Ok(EnumValuesDefinition::new(span, definitions))
 }
 

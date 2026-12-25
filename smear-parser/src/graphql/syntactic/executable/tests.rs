@@ -7,7 +7,8 @@
 //! noting the `operation`-name `on` row, where parser-next is spec-correct and frozen
 //! is not (see the module deviation note).
 
-use tokora::{FatalContext, Parse, Parser, SimpleSpan, utils::Equivalent};
+use smear_lexer::tk::{Failure, FatalContext, PResult};
+use tokora::{SimpleSpan, utils::Equivalent};
 
 use super::{
   executable_definition, executable_document, fragment_definition, operation_definition,
@@ -21,7 +22,7 @@ use crate::graphql::{
     VariablesDefinition,
   },
   error::{ErrorData, Expectation, GraphqlErrors},
-  syntactic::{GraphqlInput, GraphqlLexer, GraphqlToken},
+  syntactic::{self, GraphqlInput, GraphqlLexer, GraphqlToken},
 };
 
 /// The fatal context a `str`-sourced parse runs under.
@@ -32,35 +33,26 @@ type SliceCtx<'inp> =
 
 /// Drives `f` over a `str` source under `Fatal<GraphqlErrors<&str>>`.
 fn drive_str<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, str, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp str>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, StrCtx<'inp>>) -> PResult<'inp, O, StrCtx<'inp>>,
   input: &'inp str,
 ) -> Result<O, GraphqlErrors<&'inp str>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, str>, O, GraphqlErrors<&'inp str>, _, GraphQL>(f)
-    .parse_str(input)
+  syntactic::parse::<str, O>(f, input)
 }
 
 /// Drives `f` over a `[u8]` source under `Fatal<GraphqlErrors<&[u8]>>`.
 fn drive_slice<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp [u8],
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(f)
-    .parse_slice(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 #[cfg(feature = "bytes_1")]
 fn drive_bytes<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp ::bytes_1::Bytes,
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(f)
-    .parse_bytes(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 /// Runs `parser` over `src` as `str`, `[u8]`, and (behind the feature) `Bytes`,
@@ -282,7 +274,7 @@ fn operation_type_dispatches_each_keyword() {
 fn operation_type_reports_and_retains_an_invalid_head() {
   let result = drive_str(
     |inp| {
-      let result = operation_type(inp).map(|_| ());
+      let result = operation_type(inp).map(|_| ()).map_err(Failure::into_error);
       let tail = inp
         .next()?
         .expect("invalid operation-type head remains available");
@@ -306,7 +298,7 @@ fn operation_type_reports_and_retains_an_invalid_head() {
 fn operation_type_rejects_and_retains_a_shorthand_head() {
   let result = drive_str(
     |inp| {
-      let result = operation_type(inp).map(|_| ());
+      let result = operation_type(inp).map(|_| ()).map_err(Failure::into_error);
       let tail = inp
         .next()?
         .expect("shorthand head remains available to the caller");
@@ -405,7 +397,9 @@ fn operation_definition_reports_operation_type_and_selection_set_phases() {
 fn operation_definition_rejects_and_retains_a_fragment_head() {
   let result = drive_str(
     |inp| {
-      let result = operation_definition(inp).map(|_| ());
+      let result = operation_definition(inp)
+        .map(|_| ())
+        .map_err(Failure::into_error);
       let tail = inp
         .next()?
         .expect("fragment head remains available to the caller");
@@ -615,7 +609,9 @@ fn a_description_may_not_precede_the_shorthand_operation() {
   // description should not have decorated rather than inside it.
   let result = drive_str(
     |inp| {
-      let result = executable_definition(inp).map(|_| ());
+      let result = executable_definition(inp)
+        .map(|_| ())
+        .map_err(Failure::into_error);
       let tail = inp
         .next()?
         .expect("the rejected `{` remains available for recovery");
@@ -659,7 +655,9 @@ fn described_executable_definition_span_includes_description() {
 fn executable_definition_rejects_an_invalid_head_locally() {
   let result = drive_str(
     |inp| {
-      let result = executable_definition(inp).map(|_| ());
+      let result = executable_definition(inp)
+        .map(|_| ())
+        .map_err(Failure::into_error);
       let tail = inp
         .next()?
         .expect("invalid executable-definition head remains available");
@@ -682,7 +680,9 @@ fn executable_definition_rejects_an_invalid_head_locally() {
 fn executable_definition_commits_after_description() {
   let result = drive_str(
     |inp| {
-      let result = executable_definition(inp).map(|_| ());
+      let result = executable_definition(inp)
+        .map(|_| ())
+        .map_err(Failure::into_error);
       let tail = inp
         .next()?
         .expect("invalid head after description remains available");

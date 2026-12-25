@@ -41,16 +41,16 @@ use std::{
   cell::Cell,
 };
 
+use smear_lexer::tk::{FatalContext, PResult};
 use smear_parser::{
   graphql::{
     GraphQL,
     ast::{InputValue, materialized::InputValue as MaterializedInputValue},
     error::{GraphqlErrors, IntOverflow, IntWidth},
-    syntactic::{GraphqlInput, GraphqlLexer, value::materialized},
+    syntactic::{self, GraphqlInput, value::materialized},
   },
   lexer::graphql::syntactic::SyntacticLexer,
 };
-use tokora::{FatalContext, Parse, Parser};
 
 thread_local! {
   static RECORDING: Cell<bool> = const { Cell::new(false) };
@@ -128,13 +128,10 @@ const DOCUMENT: &str = r#"{
 /// Drives one production over `input` under `Fatal<GraphqlErrors<&str>>`, the same way the
 /// crate's own value suites do.
 fn drive<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, str, Ctx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp str>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, Ctx<'inp>>) -> PResult<'inp, O, Ctx<'inp>>,
   input: &'inp str,
 ) -> Result<O, GraphqlErrors<&'inp str>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, str>, O, GraphqlErrors<&'inp str>, _, GraphQL>(f)
-    .parse_str(input)
+  syntactic::parse::<str, O>(f, input)
 }
 
 fn parse_slice_payload() -> InputValue<&'static str> {
@@ -142,12 +139,12 @@ fn parse_slice_payload() -> InputValue<&'static str> {
 }
 
 fn parse_materialized_i64_payload() -> MaterializedInputValue<&'static str, i64> {
-  drive(materialized::value::<_, _, i64>, DOCUMENT)
+  drive(materialized::value::<_, i64>, DOCUMENT)
     .expect("the materialising parser must accept the fixture")
 }
 
 fn parse_materialized_i32_payload() -> MaterializedInputValue<&'static str, i32> {
-  drive(materialized::value::<_, _, i32>, DOCUMENT)
+  drive(materialized::value::<_, i32>, DOCUMENT)
     .expect("the specified-width parser must accept the fixture")
 }
 

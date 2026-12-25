@@ -1,36 +1,26 @@
-use tokora::{FatalContext, Parse, ParseAttempt, Parser};
+use smear_lexer::tk::{FatalContext, PResult};
+use tokora::ParseAttempt;
 
 use super::*;
-use crate::graphql::{GraphQL, ast, error::GraphqlErrors};
+use crate::graphql::{GraphQL, ast, error::GraphqlErrors, syntactic};
 
 type StrCtx<'inp> = FatalContext<'inp, GraphqlLexer<'inp, str>, GraphqlErrors<&'inp str>, GraphQL>;
 type SliceCtx<'inp> =
   FatalContext<'inp, GraphqlLexer<'inp, [u8]>, GraphqlErrors<&'inp [u8]>, GraphQL>;
 
 fn drive_str<'inp, O>(
-  parser: impl for<'input> FnMut(
-    &mut GraphqlInput<'inp, 'input, str, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp str>>,
+  parser: impl FnOnce(&mut GraphqlInput<'inp, StrCtx<'inp>>) -> PResult<'inp, O, StrCtx<'inp>>,
   source: &'inp str,
 ) -> O {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, str>, O, GraphqlErrors<&'inp str>, _, GraphQL>(
-    parser,
-  )
-  .parse_str(source)
-  .expect("the str parser should accept the fixture")
+  syntactic::parse::<str, O>(parser, source).expect("the str parser should accept the fixture")
 }
 
 fn drive_slice<'inp, O>(
-  parser: impl for<'input> FnMut(
-    &mut GraphqlInput<'inp, 'input, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  parser: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   source: &'inp [u8],
 ) -> O {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(
-    parser,
-  )
-  .parse_slice(source)
-  .expect("the byte-slice parser should accept the fixture")
+  syntactic::parse::<[u8], O>(parser, source)
+    .expect("the byte-slice parser should accept the fixture")
 }
 
 #[test]

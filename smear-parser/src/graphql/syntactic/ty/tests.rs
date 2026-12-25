@@ -7,16 +7,17 @@
 //! verdicts the frozen `smear-parser` crate's `parse_type` produces for the same
 //! inputs.
 
-use smear_lexer::graphql::syntactic::SyntacticTokenKind;
-use tokora::{
-  FatalContext, Lexer, Parse, Parser, SimpleSpan, Source, punct::Bracket, utils::Equivalent,
+use smear_lexer::{
+  graphql::syntactic::SyntacticTokenKind,
+  tk::{FatalContext, PResult},
 };
+use tokora::{SimpleSpan, utils::Equivalent};
 
 use crate::graphql::{
   GraphQL,
   ast::{Name, Type, Type as AstType},
-  error::{ErrorData, Expectation, GraphqlError as DialectGraphqlError, GraphqlErrors, Unclosed},
-  syntactic::{GraphqlError, GraphqlInput, GraphqlLexer, GraphqlToken},
+  error::{ErrorData, Expectation, GraphqlErrors, Unclosed},
+  syntactic::{self, GraphqlContext, GraphqlInput, GraphqlLexer},
 };
 
 /// The fatal context a `str`-sourced parse runs under.
@@ -27,35 +28,26 @@ type SliceCtx<'inp> =
 
 /// Drives `f` over a `str` source under `Fatal<GraphqlErrors<&str>>`.
 fn drive_str<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, str, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp str>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, StrCtx<'inp>>) -> PResult<'inp, O, StrCtx<'inp>>,
   input: &'inp str,
 ) -> Result<O, GraphqlErrors<&'inp str>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, str>, O, GraphqlErrors<&'inp str>, _, GraphQL>(f)
-    .parse_str(input)
+  syntactic::parse::<str, O>(f, input)
 }
 
 /// Drives `f` over a `[u8]` source under `Fatal<GraphqlErrors<&[u8]>>`.
 fn drive_slice<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp [u8],
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(f)
-    .parse_slice(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 #[cfg(feature = "bytes_1")]
 fn drive_bytes<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp ::bytes_1::Bytes,
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(f)
-    .parse_bytes(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 /// Runs `parser` over `src` as `str`, `[u8]`, and (behind the feature) `Bytes`,
@@ -126,17 +118,12 @@ fn named_type_accepts_soft_keyword_spellings() {
 #[test]
 fn type_graphql_does_not_require_equivalent() {
   #[allow(dead_code)]
-  fn parse_type_slice<'inp, Src, TypeSlice, Ctx>(
-    inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  ) -> Result<AstType<Name<TypeSlice>>, GraphqlError<'inp, Src, Ctx>>
+  fn parse_type_slice<'inp, C, TypeSlice>(
+    inp: &mut GraphqlInput<'inp, C>,
+  ) -> PResult<'inp, AstType<Name<TypeSlice>>, C>
   where
-    Src: Source<usize, Slice<'inp> = TypeSlice> + ?Sized,
+    C: GraphqlContext<'inp, Slice = TypeSlice>,
     TypeSlice: tokora::Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-    GraphqlLexer<'inp, Src>:
-      Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-    Ctx: crate::combinator::ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-    GraphqlError<'inp, Src, Ctx>: From<tokora::error::Unclosed<Bracket, SimpleSpan, GraphQL>>
-      + From<DialectGraphqlError<TypeSlice>>,
   {
     Type::graphql(inp)
   }
@@ -245,6 +232,7 @@ fn ty_invalid_head_expects_type_and_remains_unconsumed() {
     |inp| {
       let error = Type::graphql(inp)
         .expect_err("an integer cannot begin a type")
+        .into_error()
         .into_iter()
         .next()
         .expect("invalid type head should emit an error");
@@ -255,7 +243,7 @@ fn ty_invalid_head_expects_type_and_remains_unconsumed() {
             && unexpected.found() == Some(&SyntacticTokenKind::Int)
       );
       let leftover_kind = inp.next()?.map(|token| token.data().kind());
-      Ok::<_, GraphqlErrors<&str>>((diagnostic_matches, leftover_kind))
+      Ok((diagnostic_matches, leftover_kind))
     },
     "42",
   )

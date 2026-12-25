@@ -70,6 +70,8 @@ fn peek_location<'inp, C: GraphqlContext<'inp>>(
 
 /// Parses one GraphQL directive location.
 ///
+/// It takes one token, whatever that is.
+///
 /// See the [GraphQL Directive Location specification](https://spec.graphql.org/draft/#DirectiveLocation).
 pub fn location<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
@@ -79,7 +81,10 @@ pub fn location<'inp, C: GraphqlContext<'inp>>(
       inp.take();
       Ok(location)
     }
-    None => Err(unexpected(inp, Expectation::DirectiveLocation)),
+    None => {
+      let refused = unexpected(inp, Expectation::DirectiveLocation);
+      Err(take_refused(inp, refused))
+    }
   }
 }
 

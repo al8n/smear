@@ -10,8 +10,11 @@
 //! The productions are fixed to the concrete GraphQL syntactic lexer and `GraphQL`
 //! marker, so the drivers use `Parser::with_parser` with that marker explicitly.
 
-use smear_lexer::graphql::syntactic::SyntacticTokenKind;
-use tokora::{FatalContext, Lexer, Parse, Parser, SimpleSpan, Source, utils::Equivalent};
+use smear_lexer::{
+  graphql::syntactic::SyntacticTokenKind,
+  tk::{FatalContext, PResult},
+};
+use tokora::{SimpleSpan, utils::Equivalent};
 
 use super::{const_object_field, default_value, object_field, try_default_value};
 use crate::graphql::{
@@ -24,7 +27,7 @@ use crate::graphql::{
     VariableValue as VariableValueParser,
   },
   error::{ErrorData, Expectation, GraphqlErrors, ObjectFieldValueHint, Unclosed},
-  syntactic::{GraphqlError, GraphqlInput, GraphqlLexer, GraphqlToken},
+  syntactic::{self, GraphqlContext, GraphqlInput, GraphqlLexer, GraphqlToken},
 };
 use tokora::ParseAttempt;
 
@@ -36,35 +39,26 @@ type SliceCtx<'inp> =
 
 /// Drives `f` over a `str` source under `Fatal<GraphqlErrors<&str>>`.
 fn drive_str<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, str, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp str>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, StrCtx<'inp>>) -> PResult<'inp, O, StrCtx<'inp>>,
   input: &'inp str,
 ) -> Result<O, GraphqlErrors<&'inp str>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, str>, O, GraphqlErrors<&'inp str>, _, GraphQL>(f)
-    .parse_str(input)
+  syntactic::parse::<str, O>(f, input)
 }
 
 /// Drives `f` over a `[u8]` source under `Fatal<GraphqlErrors<&[u8]>>`.
 fn drive_slice<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp [u8],
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(f)
-    .parse_slice(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 #[cfg(feature = "bytes_1")]
 fn drive_bytes<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp ::bytes_1::Bytes,
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(f)
-    .parse_bytes(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 /// Runs `parser` over `src` as `str`, `[u8]`, and (behind the feature) `Bytes`,
@@ -144,15 +138,12 @@ fn int_value_graphql_does_not_require_equivalent() {
   // witness type-checks only while the direct integer API stays independent of
   // identifier spelling classification.
   #[allow(dead_code)]
-  fn parse_numeric_slice<'inp, Src, NumericSlice, Ctx>(
-    inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  ) -> Result<IntValue<NumericSlice>, GraphqlError<'inp, Src, Ctx>>
+  fn parse_numeric_slice<'inp, C, NumericSlice>(
+    inp: &mut GraphqlInput<'inp, C>,
+  ) -> PResult<'inp, IntValue<NumericSlice>, C>
   where
-    Src: Source<usize, Slice<'inp> = NumericSlice> + ?Sized,
+    C: GraphqlContext<'inp, Slice = NumericSlice>,
     NumericSlice: tokora::Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-    GraphqlLexer<'inp, Src>:
-      Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-    Ctx: crate::combinator::ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
   {
     IntValueParser::graphql(inp)
   }
@@ -227,7 +218,7 @@ fn try_variable_value_accepts_and_declines() {
       let attempt = VariableValueParser::try_graphql(inp)?;
       // The declined identifier is untouched, so a plain value pulls it back.
       let leftover = InputValueParser::graphql(inp)?;
-      Ok::<_, GraphqlErrors<&str>>((attempt.is_decline(), leftover.is_enum()))
+      Ok((attempt.is_decline(), leftover.is_enum()))
     },
     "x",
   )
@@ -606,7 +597,7 @@ fn object_fields_missing_colon_leave_value_token() {
   let (expects_colon, value_remains) = drive_str(
     |inp| {
       let expects_colon = match object_field(inp) {
-        Err(errors) => errors.into_iter().next().is_some_and(|error| {
+        Err(errors) => errors.into_error().into_iter().next().is_some_and(|error| {
           matches!(
             error.into_data(),
             ErrorData::UnexpectedToken(unexpected)
@@ -623,7 +614,7 @@ fn object_fields_missing_colon_leave_value_token() {
           .into_data(),
         GraphqlToken::<'_, str>::LitInt(_)
       );
-      Ok::<_, GraphqlErrors<&str>>((expects_colon, value_remains))
+      Ok((expects_colon, value_remains))
     },
     "name 1",
   )
@@ -634,7 +625,7 @@ fn object_fields_missing_colon_leave_value_token() {
   let (expects_colon, value_remains) = drive_str(
     |inp| {
       let expects_colon = match const_object_field(inp) {
-        Err(errors) => errors.into_iter().next().is_some_and(|error| {
+        Err(errors) => errors.into_error().into_iter().next().is_some_and(|error| {
           matches!(
             error.into_data(),
             ErrorData::UnexpectedToken(unexpected)
@@ -651,7 +642,7 @@ fn object_fields_missing_colon_leave_value_token() {
           .into_data(),
         GraphqlToken::<'_, str>::LitInt(_)
       );
-      Ok::<_, GraphqlErrors<&str>>((expects_colon, value_remains))
+      Ok((expects_colon, value_remains))
     },
     "name 1",
   )
@@ -665,8 +656,8 @@ fn object_fields_eot_after_name_expect_colon() {
   for is_expected in [
     drive_str(
       |inp| {
-        Ok::<_, GraphqlErrors<&str>>(match object_field(inp) {
-          Err(errors) => errors.into_iter().next().is_some_and(|error| {
+        Ok(match object_field(inp) {
+          Err(errors) => errors.into_error().into_iter().next().is_some_and(|error| {
             matches!(
               error.into_data(),
               ErrorData::UnexpectedEndOfObjectFieldValue(end)
@@ -681,8 +672,8 @@ fn object_fields_eot_after_name_expect_colon() {
     .unwrap(),
     drive_str(
       |inp| {
-        Ok::<_, GraphqlErrors<&str>>(match const_object_field(inp) {
-          Err(errors) => errors.into_iter().next().is_some_and(|error| {
+        Ok(match const_object_field(inp) {
+          Err(errors) => errors.into_error().into_iter().next().is_some_and(|error| {
             matches!(
               error.into_data(),
               ErrorData::UnexpectedEndOfObjectFieldValue(end)
@@ -705,8 +696,8 @@ fn object_fields_eot_after_colon_expect_value() {
   for is_expected in [
     drive_str(
       |inp| {
-        Ok::<_, GraphqlErrors<&str>>(match object_field(inp) {
-          Err(errors) => errors.into_iter().next().is_some_and(|error| {
+        Ok(match object_field(inp) {
+          Err(errors) => errors.into_error().into_iter().next().is_some_and(|error| {
             matches!(
               error.into_data(),
               ErrorData::UnexpectedEndOfObjectFieldValue(end)
@@ -721,8 +712,8 @@ fn object_fields_eot_after_colon_expect_value() {
     .unwrap(),
     drive_str(
       |inp| {
-        Ok::<_, GraphqlErrors<&str>>(match const_object_field(inp) {
-          Err(errors) => errors.into_iter().next().is_some_and(|error| {
+        Ok(match const_object_field(inp) {
+          Err(errors) => errors.into_error().into_iter().next().is_some_and(|error| {
             matches!(
               error.into_data(),
               ErrorData::UnexpectedEndOfObjectFieldValue(end)
@@ -745,7 +736,7 @@ fn object_fields_wrong_value_leave_closing_brace() {
   let (expects_value, brace_remains) = drive_str(
     |inp| {
       let expects_value = match object_field(inp) {
-        Err(errors) => errors.into_iter().next().is_some_and(|error| {
+        Err(errors) => errors.into_error().into_iter().next().is_some_and(|error| {
           matches!(
             error.into_data(),
             ErrorData::UnexpectedToken(unexpected)
@@ -762,7 +753,7 @@ fn object_fields_wrong_value_leave_closing_brace() {
           .into_data(),
         GraphqlToken::<'_, str>::RBrace
       );
-      Ok::<_, GraphqlErrors<&str>>((expects_value, brace_remains))
+      Ok((expects_value, brace_remains))
     },
     "key:}",
   )
@@ -773,7 +764,7 @@ fn object_fields_wrong_value_leave_closing_brace() {
   let (expects_value, brace_remains) = drive_str(
     |inp| {
       let expects_value = match const_object_field(inp) {
-        Err(errors) => errors.into_iter().next().is_some_and(|error| {
+        Err(errors) => errors.into_error().into_iter().next().is_some_and(|error| {
           matches!(
             error.into_data(),
             ErrorData::UnexpectedToken(unexpected)
@@ -790,7 +781,7 @@ fn object_fields_wrong_value_leave_closing_brace() {
           .into_data(),
         GraphqlToken::<'_, str>::RBrace
       );
-      Ok::<_, GraphqlErrors<&str>>((expects_value, brace_remains))
+      Ok((expects_value, brace_remains))
     },
     "key:}",
   )
@@ -839,7 +830,7 @@ fn default_value_absent_without_equal() {
     |inp| {
       let default = default_value(inp)?;
       let leftover = InputValueParser::graphql(inp)?;
-      Ok::<_, GraphqlErrors<&str>>((default.is_none(), leftover.is_int()))
+      Ok((default.is_none(), leftover.is_int()))
     },
     "42",
   )
@@ -852,7 +843,7 @@ fn assert_try_default_tail_error(src: &'static str, kind: SyntacticTokenKind) {
   let (diagnostic_matches, leftover_kind) = drive_str(
     |inp| {
       let diagnostic_matches = match try_default_value(inp) {
-        Err(errors) => errors.into_iter().next().is_some_and(|error| {
+        Err(errors) => errors.into_error().into_iter().next().is_some_and(|error| {
           matches!(
             error.into_data(),
             ErrorData::UnexpectedToken(unexpected)
@@ -863,7 +854,7 @@ fn assert_try_default_tail_error(src: &'static str, kind: SyntacticTokenKind) {
         Ok(_) => false,
       };
       let leftover_kind = inp.next()?.map(|token| token.into_data().kind());
-      Ok::<_, GraphqlErrors<&str>>((diagnostic_matches, leftover_kind))
+      Ok((diagnostic_matches, leftover_kind))
     },
     src,
   )
@@ -906,7 +897,7 @@ macro_rules! try_declines_leaving {
       |inp| {
         let attempt = $try_fn(inp)?;
         let recovered = InputValueParser::graphql(inp).is_ok();
-        Ok::<_, GraphqlErrors<&str>>((attempt.is_decline(), recovered))
+        Ok((attempt.is_decline(), recovered))
       },
       $src,
     )
@@ -1015,13 +1006,14 @@ fn variable_dollar_commits_and_reports_missing_name() {
     |inp| {
       let is_eot = match VariableValueParser::try_graphql(inp) {
         Err(errs) => errs
+          .into_error()
           .into_iter()
           .next()
           .is_some_and(|error| error.data().is_end_of_input()),
         Ok(_) => false,
       };
       let at_eot = inp.next()?.is_none();
-      Ok::<_, GraphqlErrors<&str>>((is_eot, at_eot))
+      Ok((is_eot, at_eot))
     },
     "$",
   )
@@ -1042,7 +1034,7 @@ fn variable_wrong_name_token_is_left_for_its_parent() {
           .into_data(),
         GraphqlToken::<'_, str>::Colon
       );
-      Ok::<_, GraphqlErrors<&str>>((errored, colon_remains))
+      Ok((errored, colon_remains))
     },
     "$:name",
   )

@@ -2,7 +2,7 @@ use smear_lexer::graphqlx::syntactic::SyntacticLexer;
 use tokora::{FatalContext, Lexer};
 
 use super::*;
-use crate::{combinator::ParseCtx, graphqlx::GraphQLx};
+use crate::{combinator::old::ParseCtx, graphqlx::GraphQLx};
 
 fn assert_parse_ctx<'inp, L, Ctx>()
 where

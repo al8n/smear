@@ -1,28 +1,20 @@
-use smear_lexer::graphql::syntactic::{SyntacticLexer, SyntacticToken, SyntacticTokenKind};
-use tokora::{FatalContext, Lexer, SimpleSpan};
+use smear_lexer::graphql::syntactic::{SyntacticToken, SyntacticTokenKind};
+use tokora::SimpleSpan;
 
 use super::{ErrorData, Expectation, GraphqlErrors, SeparatedError, TokUnexpectedToken};
-use crate::{combinator::ParseCtx, graphql::GraphQL};
+use crate::graphql::{
+  GraphQL,
+  syntactic::{GraphqlContext, GraphqlFatalContext},
+};
 
-fn assert_parse_ctx<'inp, L, Ctx>()
-where
-  L: Lexer<'inp>,
-  Ctx: ParseCtx<'inp, L, GraphQL>,
-{
-}
+fn assert_context<'inp, C: GraphqlContext<'inp>>() {}
 
 #[test]
-fn graphql_error_is_parse_ctx_over_str_and_slice() {
-  // `Fatal<GraphqlErrors<slice>>` is a complete `ParseCtx` over both source
-  // representations — the whole point of the `From` glue above.
-  assert_parse_ctx::<
-    SyntacticLexer<'_, str>,
-    FatalContext<'_, SyntacticLexer<'_, str>, GraphqlErrors<&str>, GraphQL>,
-  >();
-  assert_parse_ctx::<
-    SyntacticLexer<'_, [u8]>,
-    FatalContext<'_, SyntacticLexer<'_, [u8]>, GraphqlErrors<&[u8]>, GraphQL>,
-  >();
+fn graphql_error_makes_a_context_over_str_and_slice() {
+  // `Fatal<GraphqlErrors<slice>>` is a complete context of this dialect over both source
+  // representations: the whole point of the `From` glue above.
+  assert_context::<GraphqlFatalContext<'_, str>>();
+  assert_context::<GraphqlFatalContext<'_, [u8]>>();
 }
 
 type TokoraTokenError = TokUnexpectedToken<

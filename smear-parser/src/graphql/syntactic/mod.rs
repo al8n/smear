@@ -62,12 +62,8 @@ pub type GraphqlInput<'inp, C: Context<'inp>> = Input<'inp, C>;
 /// The context of a parse over `Src` that ends at its first error: what [`parse`] runs a production
 /// in.
 #[allow(type_alias_bounds)]
-pub type GraphqlFatalContext<'inp, Src: Source<usize> + ?Sized> = FatalContext<
-  'inp,
-  GraphqlLexer<'inp, Src>,
-  GraphqlErrors<GraphqlSlice<'inp, Src>>,
-  GraphQL,
->;
+pub type GraphqlFatalContext<'inp, Src: Source<usize> + ?Sized> =
+  FatalContext<'inp, GraphqlLexer<'inp, Src>, GraphqlErrors<GraphqlSlice<'inp, Src>>, GraphQL>;
 
 /// What a GraphQL syntactic production asks of the context it runs in, and all of it.
 ///
@@ -242,6 +238,20 @@ fn unexpected_or_end<'inp, C: GraphqlContext<'inp>>(
   }
 }
 
+/// Takes the head, whose refusal is `refused`: a committed production of one token takes the token
+/// that it gets.
+#[cold]
+#[inline(never)]
+fn take_refused<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  refused: FailureOf<'inp, C>,
+) -> FailureOf<'inp, C> {
+  match inp.next() {
+    Ok(_) => refused,
+    Err(failure) => failure,
+  }
+}
+
 /// Takes the token of `kind`, which an error calls `expected`.
 #[inline(always)]
 fn take<'inp, C: GraphqlContext<'inp>>(
@@ -372,12 +382,17 @@ macro_rules! graphql_api {
 use graphql_api;
 
 /// Parses one committed GraphQL name.
+///
+/// It takes one token, whatever that is.
 fn name<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, ast::Name<C::Slice>, C> {
   match eat_name(inp)? {
     Some(name) => Ok(name),
-    None => Err(unexpected_or_end(inp, Expectation::Unspecified)),
+    None => {
+      let refused = unexpected_or_end(inp, Expectation::Unspecified);
+      Err(take_refused(inp, refused))
+    }
   }
 }
 

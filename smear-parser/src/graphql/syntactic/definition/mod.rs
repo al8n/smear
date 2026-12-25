@@ -19,9 +19,9 @@ use tokora::{
 };
 
 use super::{
-  GraphqlContext, GraphqlInput, directive::eat_const_directives,
-  executable::operation_type, graphql_api, peek_keyword, refuse_empty, refuse_empty_document, take,
-  take_keyword, take_name, ty::ty, unexpected, value::default_value,
+  GraphqlContext, GraphqlInput, directive::eat_const_directives, executable::operation_type,
+  graphql_api, peek_keyword, refuse_empty, refuse_empty_document, take, take_keyword, take_name,
+  take_refused, ty::ty, unexpected, value::default_value,
 };
 use crate::{
   combinator::{Enclosed, enclosed},

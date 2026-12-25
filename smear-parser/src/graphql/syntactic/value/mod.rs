@@ -28,8 +28,7 @@ use tokora::{
 };
 
 use super::{
-  GraphqlContext, GraphqlInput, eat_name, graphql_api, unexpected,
-  unexpected_or_end,
+  GraphqlContext, GraphqlInput, eat_name, graphql_api, take_refused, unexpected, unexpected_or_end,
 };
 use crate::{
   combinator::{Enclosed, enclosed},
@@ -57,11 +56,15 @@ use crate::value::{
 
 // ── the leaves ──────────────────────────────────────────────────────────────────────────────────
 
-/// Refuses a head that is not the leaf which was asked for.
+/// Takes and refuses a head that is not the leaf which was asked for.
 #[cold]
 #[inline(never)]
-fn no_leaf<'inp, C: GraphqlContext<'inp>>(inp: &mut GraphqlInput<'inp, C>) -> FailureOf<'inp, C> {
-  unexpected_or_end(inp, Expectation::Unspecified)
+fn no_leaf<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  expected: Expectation,
+) -> FailureOf<'inp, C> {
+  let refused = unexpected_or_end(inp, expected);
+  take_refused(inp, refused)
 }
 
 /// Takes the string literal at the head, if one is there.
@@ -184,7 +187,8 @@ fn variable_after_dollar<'inp, C: GraphqlContext<'inp>>(
   Ok(VariableValue::new(span, name))
 }
 
-/// Each leaf as a committed production, and as one that may decline.
+/// Each leaf as a committed production, which takes one token whatever that is, and as one that may
+/// decline.
 macro_rules! leaves {
   ($($committed:ident $attempt:ident $eat:ident $node:ident;)+) => {$(
     fn $committed<'inp, C: GraphqlContext<'inp>>(
@@ -192,7 +196,7 @@ macro_rules! leaves {
     ) -> PResult<'inp, $node<C::Slice>, C> {
       match $eat(inp)? {
         Some(value) => Ok(value),
-        None => Err(no_leaf(inp)),
+        None => Err(no_leaf(inp, Expectation::Unspecified)),
       }
     }
 
@@ -218,7 +222,7 @@ fn variable_value<'inp, C: GraphqlContext<'inp>>(
 ) -> PResult<'inp, VariableValue<C::Slice>, C> {
   match eat_variable(inp)? {
     Some(value) => Ok(value),
-    None => Err(unexpected_or_end(inp, Expectation::Dollar)),
+    None => Err(no_leaf(inp, Expectation::Dollar)),
   }
 }
 
@@ -238,9 +242,7 @@ fn try_variable_value<'inp, C: GraphqlContext<'inp>>(
 ///
 /// A caller says what it wanted there, which is not the same everywhere.
 #[inline(never)]
-fn eat_value_with<'inp, C, N>(
-  inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Option<N::Value>, C>
+fn eat_value_with<'inp, C, N>(inp: &mut GraphqlInput<'inp, C>) -> PResult<'inp, Option<N::Value>, C>
 where
   C: GraphqlContext<'inp>,
   N: Numbers<C::Slice>,

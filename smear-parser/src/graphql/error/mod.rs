@@ -1421,8 +1421,8 @@ impl<'a, S, At: Edge, Lang: ?Sized>
   }
 }
 
-impl<S, Kind: Clone, At: Position, Lang: ?Sized>
-  From<MissingSeparator<'_, Kind, usize, At, Lang>> for GraphqlErrors<S>
+impl<S, Kind: Clone, At: Position, Lang: ?Sized> From<MissingSeparator<'_, Kind, usize, At, Lang>>
+  for GraphqlErrors<S>
 {
   #[inline]
   fn from(err: MissingSeparator<'_, Kind, usize, At, Lang>) -> Self {

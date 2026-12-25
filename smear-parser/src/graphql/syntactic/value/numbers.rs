@@ -154,20 +154,13 @@ pub(crate) trait Numbers<S> {
     + Scalars<S, Self::Int, Self::Float>
     + From<VariableValue<S>>
     + From<List<Self::Value, SimpleSpan, Nested<Self::Value>>>
-    + From<
-      Object<Name<S>, Self::Value, SimpleSpan, Nested<ObjectField<Name<S>, Self::Value>>>,
-    >;
+    + From<Object<Name<S>, Self::Value, SimpleSpan, Nested<ObjectField<Name<S>, Self::Value>>>>;
   /// The constant input-value tree this marker assembles.
   type ConstValue: Nestable<Node = Self::ConstValue>
     + Scalars<S, Self::Int, Self::Float>
     + From<List<Self::ConstValue, SimpleSpan, Nested<Self::ConstValue>>>
     + From<
-      Object<
-        Name<S>,
-        Self::ConstValue,
-        SimpleSpan,
-        Nested<ObjectField<Name<S>, Self::ConstValue>>,
-      >,
+      Object<Name<S>, Self::ConstValue, SimpleSpan, Nested<ObjectField<Name<S>, Self::ConstValue>>>,
     >;
 
   /// Builds the `Int` payload.

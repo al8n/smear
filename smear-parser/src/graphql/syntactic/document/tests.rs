@@ -1,14 +1,17 @@
 //! Full GraphQL document-production tests.
 
-use smear_lexer::graphql::syntactic::SyntacticTokenKind;
-use tokora::{FatalContext, Parse, Parser, SimpleSpan};
+use smear_lexer::{
+  graphql::syntactic::SyntacticTokenKind,
+  tk::{FatalContext, PResult},
+};
+use tokora::SimpleSpan;
 
 use super::{definition, definition_or_extension, described_definition, document};
 use crate::graphql::{
   GraphQL,
   ast::{Definition, DefinitionOrExtension, DescribedDefinition, Document},
   error::{ErrorData, GraphqlErrors, Unclosed},
-  syntactic::{GraphqlInput, GraphqlLexer},
+  syntactic::{self, GraphqlInput, GraphqlLexer},
 };
 
 type StrCtx<'inp> = FatalContext<'inp, GraphqlLexer<'inp, str>, GraphqlErrors<&'inp str>, GraphQL>;
@@ -16,40 +19,25 @@ type SliceCtx<'inp> =
   FatalContext<'inp, GraphqlLexer<'inp, [u8]>, GraphqlErrors<&'inp [u8]>, GraphQL>;
 
 fn drive_str<'inp, O>(
-  parser: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, str, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp str>>,
+  parser: impl FnOnce(&mut GraphqlInput<'inp, StrCtx<'inp>>) -> PResult<'inp, O, StrCtx<'inp>>,
   source: &'inp str,
 ) -> Result<O, GraphqlErrors<&'inp str>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, str>, O, GraphqlErrors<&'inp str>, _, GraphQL>(
-    parser,
-  )
-  .parse_str(source)
+  syntactic::parse::<str, O>(parser, source)
 }
 
 fn drive_slice<'inp, O>(
-  parser: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  parser: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   source: &'inp [u8],
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(
-    parser,
-  )
-  .parse_slice(source)
+  syntactic::parse::<[u8], O>(parser, source)
 }
 
 #[cfg(feature = "bytes_1")]
 fn drive_bytes<'inp, O>(
-  parser: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  parser: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   source: &'inp ::bytes_1::Bytes,
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(
-    parser,
-  )
-  .parse_bytes(source)
+  syntactic::parse::<[u8], O>(parser, source)
 }
 
 macro_rules! accept_all {
@@ -263,7 +251,7 @@ fn root_boundaries_keep_native_selection_set_diagnostics() {
       let next = inp
         .next()?
         .expect("an invalid non-identifier root head remains available");
-      Ok::<_, GraphqlErrors<&str>>((result, next.data.kind()))
+      Ok((result, next.data.kind()))
     },
     ")",
   )
