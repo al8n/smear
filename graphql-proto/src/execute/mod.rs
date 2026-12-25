@@ -90,7 +90,7 @@ use super::{
   SourceEventError, SourceField, Values,
   collect::{
     Admission, Allowance, Compared, Fault, InternerMark, Unstored, Visits, collect_fields,
-    collect_merged, collect_set, metered_variable_key, scan_eq, variable_key,
+    collect_merged, collect_set, metered_variable_key, scan_eq,
   },
   error::{
     AbstractNotPossible, AbstractNotPossibleUnnamed, AbstractUnresolved, ArgumentRef,
@@ -3213,6 +3213,12 @@ where
     self.split_ref().1.interner.compares()
   }
 
+  /// Key bytes `scan_key` has examined under this operation's visit budget.
+  #[cfg(test)]
+  fn key_bytes_scanned(&self) -> u64 {
+    self.split_ref().1.visits.key_bytes_scanned()
+  }
+
   /// Definitions the draft §6.1 operation lookup has read, counted independently of what it
   /// charged. See the field.
   #[cfg(test)]
@@ -4081,17 +4087,17 @@ where
           limit,
         })
       }
-      (Raw::DirectiveCondition(ConditionFault::VariableMissing(_)), Some(bytes)) => {
+      (Raw::DirectiveCondition(ConditionFault::VariableMissing(_)), Some(name)) => {
         Raw::DirectiveCondition(ConditionFault::VariableMissing(
           // `.ok()` on purpose, and the only kind of site where discarding the refusal is right:
           // the spelling is decoration on a finding that does not depend on it, so both ceilings
           // shorten the same sentence and the reader is not told about a resource at all. The
           // sites that *name* a ceiling carry the refusal instead — see `Unstored`.
           //
-          // A spelling that is not a name shortens the same sentence, through `variable_key`'s
-          // `None`: interned raw it would render as `""`, leaving `$` with nothing after it.
-          // al8n/smear#139.
-          variable_key(bytes).and_then(|name| self.interner.intern(name, &mut self.visits).ok()),
+          // `name` was already admitted by `metered_variable_key` in `condition_is_true` (an
+          // unreadable spelling arrives as `None`), so nothing re-scans it before `intern` checks
+          // the budget.
+          self.interner.intern(name, &mut self.visits).ok(),
         ))
       }
       (raw, _) => raw,

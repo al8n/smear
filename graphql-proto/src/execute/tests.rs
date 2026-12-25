@@ -7625,3 +7625,269 @@ fn owned_aliased_field_name_is_read_once_and_refused_under_budget() {
   );
   assert_eq!(list_reads.get(), LIST_ELEMENTS);
 }
+
+/// A response key's draft §2.1.9 scan is metered as it runs, and an accepted key credits its scan
+/// to the interner's opening charge so a valid request pays the same visit total.
+#[test]
+fn a_refused_response_key_scan_stops_at_the_budget() {
+  use crate::collect::byte_units;
+
+  const ALIAS_LEN: usize = 1_024;
+  const ELEMENTS: usize = 64;
+  const EXTRA_UNITS: u32 = 10;
+
+  let alias = "a".repeat(ALIAS_LEN);
+  let query = std::format!("{{ nest {{ bulk {{ {alias}: text }} }} }}");
+  let (schema, document) = compile(&query);
+
+  // Measure the exact visits and key bytes scanned before the list elements are expanded.
+  let (base_visits, base_scanned) = {
+    let mut space = Space;
+    let mut executor = Executor::new(&schema, &document);
+    executor
+      .start(&mut space, None, Value::Obj)
+      .expect("the operation starts");
+    let nest = executor.poll_resolve(&mut space).expect("nest").id();
+    executor.handle_resolved(&mut space, nest, Value::Obj);
+    let bulk = executor.poll_resolve(&mut space).expect("bulk").id();
+    executor.handle_resolved(&mut space, bulk, Value::List(0));
+    assert!(executor.poll_resolve(&mut space).is_none());
+    let _ = executor.poll_response().expect("response ready");
+    (executor.charges().visits, executor.key_bytes_scanned())
+  };
+  assert_eq!(base_scanned, ("nest".len() + "bulk".len()) as u64);
+
+  // 1. Partial budget: element 0 pays its selection visit and `EXTRA_UNITS` scan units, then stops
+  //    mid-key; the remaining nullable elements stop before reading the alias at all.
+  let partial_limit = base_visits + 1 + EXTRA_UNITS;
+  {
+    let mut space = Space;
+    let mut executor = Executor::with_limits(
+      &schema,
+      &document,
+      Limits::default()
+        .with_max_selection_visits(NonZeroU32::new(partial_limit).expect("not zero")),
+    );
+    executor
+      .start(&mut space, None, Value::Obj)
+      .expect("the operation starts");
+    let nest = executor.poll_resolve(&mut space).expect("nest").id();
+    executor.handle_resolved(&mut space, nest, Value::Obj);
+    let bulk = executor.poll_resolve(&mut space).expect("bulk").id();
+    executor.handle_resolved(&mut space, bulk, Value::List(ELEMENTS));
+    assert!(executor.poll_resolve(&mut space).is_none());
+    let spent = executor.charges().visits;
+    let alias_scanned = executor.key_bytes_scanned() - base_scanned;
+    let response = executor.poll_response().expect("response ready");
+    let errors: std::vec::Vec<_> = response
+      .errors()
+      .map(|error| (error.kind(), error.resource()))
+      .collect();
+    assert_eq!(
+      errors,
+      std::vec![(Kind::ExecutorBudget, Some(crate::Resource::SelectionVisits)); ELEMENTS]
+    );
+    assert_eq!(spent, partial_limit);
+    assert_eq!(
+      alias_scanned,
+      u64::from(EXTRA_UNITS) * 8 - 1,
+      "scanning stopped past the bytes paid for by {EXTRA_UNITS} units"
+    );
+  }
+
+  // 2. Zero budget left for the key scan: element 0 spends its selection visit and refuses before
+  //    reading a single byte of the alias, and every later element stops at the selection visit.
+  let zero_scan_limit = base_visits + 1;
+  {
+    let mut space = Space;
+    let mut executor = Executor::with_limits(
+      &schema,
+      &document,
+      Limits::default()
+        .with_max_selection_visits(NonZeroU32::new(zero_scan_limit).expect("not zero")),
+    );
+    executor
+      .start(&mut space, None, Value::Obj)
+      .expect("the operation starts");
+    let nest = executor.poll_resolve(&mut space).expect("nest").id();
+    executor.handle_resolved(&mut space, nest, Value::Obj);
+    let bulk = executor.poll_resolve(&mut space).expect("bulk").id();
+    executor.handle_resolved(&mut space, bulk, Value::List(ELEMENTS));
+    assert!(executor.poll_resolve(&mut space).is_none());
+    let alias_scanned = executor.key_bytes_scanned() - base_scanned;
+    let response = executor.poll_response().expect("response ready");
+    let errors: std::vec::Vec<_> = response
+      .errors()
+      .map(|error| (error.kind(), error.resource()))
+      .collect();
+    assert_eq!(
+      errors,
+      std::vec![(Kind::ExecutorBudget, Some(crate::Resource::SelectionVisits)); ELEMENTS]
+    );
+    assert_eq!(alias_scanned, 0);
+  }
+
+  // 3. Accepted keys are not double-charged: on an empty interner, both a single aliased selection
+  //    (insert) and a repeated aliased selection (insert + hit) scale by 2 * byte_units(len) per
+  //    occurrence (scan/opening + copy on miss, scan/opening + metered_eq on hit), not 3x.
+  let delta = byte_units(ALIAS_LEN) - byte_units(1);
+
+  let single_short = collection_work(ONE_FIELD, "{ x: a }");
+  let single_long = collection_work(ONE_FIELD, &std::format!("{{ {alias}: a }}"));
+  assert_eq!(single_long - single_short, 2 * delta);
+
+  let repeated_short = collection_work(ONE_FIELD, "{ x: a x: a }");
+  let repeated_long = collection_work(ONE_FIELD, &std::format!("{{ {alias}: a {alias}: a }}"));
+  assert_eq!(repeated_long - repeated_short, 4 * delta);
+}
+
+/// An unreadable response key and an exhausted visit budget remain distinct errors, and the scan
+/// stops at the first offending byte or at the budget, whichever arrives first.
+#[test]
+fn an_unreadable_response_key_and_an_exhausted_budget_stay_distinct() {
+  use smear_parser::graphql::ast::Alias;
+
+  fn at_response_key(spelling: &[u8]) -> ExecutableDocument<&[u8]> {
+    assembled_document(Selection::Field(Field::new(
+      assembled_span(),
+      Some(Alias::new(assembled_span(), assembled_name(spelling))),
+      assembled_name(b"ok"),
+      None,
+      None,
+      None,
+    )))
+  }
+
+  fn run_key(
+    schema: &Schema,
+    spelling: &[u8],
+    limit: Option<u32>,
+  ) -> (u32, u64, std::vec::Vec<(Kind, Option<crate::Resource>)>) {
+    let document = at_response_key(spelling);
+    let mut space = Space;
+    let limits = match limit {
+      Some(limit) => {
+        Limits::default().with_max_selection_visits(NonZeroU32::new(limit).expect("not zero"))
+      }
+      None => Limits::default(),
+    };
+    let mut executor = Executor::with_limits(schema, &document, limits);
+    executor
+      .start(&mut space, None, Value::Obj)
+      .expect("the operation starts");
+    let visits = executor.charges().visits;
+    let scanned = executor.key_bytes_scanned();
+    let response = executor.poll_response().expect("response ready");
+    let errors = response
+      .errors()
+      .map(|error| (error.kind(), error.resource()))
+      .collect();
+    (visits, scanned, errors)
+  }
+
+  let (schema, _) = compile_against(VARIABLES_SDL, "{ ok }");
+
+  // 1. Rejected at byte 0: both 1-byte and 1024-byte unreadable spellings spend the same visits,
+  //    scan 1 byte, and report `ResponseKeyUnreadable`.
+  let mut bad_start = std::vec![b'a'; 1_024];
+  bad_start[0] = b'1';
+  let (short_visits, short_scanned, short_errors) = run_key(&schema, b"1", None);
+  assert_eq!(short_errors, std::vec![(Kind::ResponseKeyUnreadable, None)]);
+  assert_eq!(short_scanned, 1);
+
+  let (long_visits, long_scanned, long_errors) = run_key(&schema, &bad_start, Some(short_visits));
+  assert_eq!(long_errors, std::vec![(Kind::ResponseKeyUnreadable, None)]);
+  assert_eq!(long_visits, short_visits);
+  assert_eq!(long_scanned, 1);
+
+  // 2. Budget exhausted before byte 0 can be examined (`short_visits - 1` leaves 0 units for the
+  //    key scan): reports `ExecutorBudget(SelectionVisits)` with 0 bytes scanned.
+  let (_, zero_scanned, zero_errors) = run_key(&schema, &bad_start, Some(short_visits - 1));
+  assert_eq!(
+    zero_errors,
+    std::vec![(Kind::ExecutorBudget, Some(crate::Resource::SelectionVisits))]
+  );
+  assert_eq!(zero_scanned, 0);
+
+  // 3. Invalid byte past the first chunk boundary (at index 10): 1 scan unit stops at byte 7 with
+  //    `ExecutorBudget`; 2 scan units reach byte 10 and report `ResponseKeyUnreadable`.
+  let mut bad_mid = std::vec![b'a'; 1_024];
+  bad_mid[10] = b'!';
+
+  let (_, mid_refused_scanned, mid_refused_errors) = run_key(&schema, &bad_mid, Some(short_visits));
+  assert_eq!(
+    mid_refused_errors,
+    std::vec![(Kind::ExecutorBudget, Some(crate::Resource::SelectionVisits))]
+  );
+  assert_eq!(mid_refused_scanned, 7);
+
+  let (_, mid_bad_scanned, mid_bad_errors) = run_key(&schema, &bad_mid, Some(short_visits + 1));
+  assert_eq!(
+    mid_bad_errors,
+    std::vec![(Kind::ResponseKeyUnreadable, None)]
+  );
+  assert_eq!(mid_bad_scanned, 11);
+}
+
+/// A missing `@skip`/`@include` variable is scanned once during condition evaluation and not
+/// re-scanned when `fail_collection` interns it for the diagnostic.
+#[test]
+fn a_missing_condition_variable_is_scanned_once() {
+  use crate::collect::byte_units;
+
+  const NAME_LEN: usize = 1_024;
+
+  let (schema, _) = compile_against(VARIABLES_SDL, "{ ok }");
+  let long_name = std::vec![b'a'; NAME_LEN];
+  let document = at_a_condition(&long_name);
+
+  // Exact budget up through `metered_variable_key`: 1 op definition + 1 selection + 1 directive +
+  // 1 directive argument + `byte_units(NAME_LEN)`, leaving 0 units when `fail_collection` tries
+  // to intern the variable name for the error message.
+  let exact_scan_limit = 4 + byte_units(NAME_LEN);
+  let mut space = Space;
+  let mut executor = Executor::with_limits(
+    &schema,
+    &document,
+    Limits::default()
+      .with_max_selection_visits(NonZeroU32::new(exact_scan_limit).expect("not zero")),
+  );
+  executor
+    .start(&mut space, None, Value::Obj)
+    .expect("the operation starts");
+  assert_eq!(executor.charges().visits, exact_scan_limit);
+  assert_eq!(executor.key_bytes_scanned(), NAME_LEN as u64);
+  let response = executor.poll_response().expect("response ready");
+  let errors: std::vec::Vec<_> = response
+    .errors()
+    .map(|error| (error.kind(), error.resource(), error.to_string()))
+    .collect();
+  assert_eq!(errors.len(), 1);
+  assert_eq!(errors[0].0, Kind::DirectiveCondition);
+  assert_eq!(errors[0].1, None);
+  assert!(
+    errors[0]
+      .2
+      .contains("was provided a variable which was not provided a runtime value"),
+    "expected shortened missing-variable message, got: {}",
+    errors[0].2
+  );
+
+  // With ample budget the variable name is still scanned once, and the full name is quoted.
+  let mut ample = Executor::new(&schema, &document);
+  ample
+    .start(&mut space, None, Value::Obj)
+    .expect("the operation starts");
+  assert_eq!(ample.key_bytes_scanned(), NAME_LEN as u64);
+  let response = ample.poll_response().expect("response ready");
+  let message = response
+    .errors()
+    .next()
+    .expect("missing variable error")
+    .to_string();
+  let expected_quote = std::format!("\"${}\"", "a".repeat(NAME_LEN));
+  assert!(
+    message.contains(&expected_quote),
+    "expected full variable name in message, got: {message}"
+  );
+}

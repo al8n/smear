@@ -236,15 +236,15 @@ pub(super) struct Fault<'a> {
   pub(super) raw: Raw,
   /// The `if` argument's value, or the directive itself when there is no `if` argument to point at.
   pub(super) location: SimpleSpan,
-  /// A name the message wants, still as the document's own bytes.
+  /// A variable name the message wants, already admitted as a draft §2.1.9 `Name`.
   ///
   /// Deliberately not an interner id. A fault means this collection is about to be *undone* —
   /// every response key it interned goes back, because a key belonging to a field that never became
   /// a position must not spend a later sibling's budget. An id minted before that restore would
   /// point into bytes the restore removes, which is the truncation defect the checked interner
   /// exists to refuse. So the caller interns this *after* restoring, when the arena has room again
-  /// and the id it gets back is one that will still be there.
-  pub(super) name: Option<&'a [u8]>,
+  /// and the id it gets back is one that will still be there — without re-scanning the spelling.
+  pub(super) name: Option<&'a str>,
 }
 
 /// What is left of [`Limits::max_selection_visits`](super::Limits::max_selection_visits).
@@ -408,6 +408,12 @@ pub(super) struct Visits {
   /// new [`Visits`], so the pass is re-armed by the same statement that refills the budget, and
   /// there is no second line for a later phase to forget.
   fragments_charged: bool,
+  /// Bytes [`scan_key`] has examined under this budget.
+  ///
+  /// Counted independently of the visit total so tests can verify that a refused key scan stops at
+  /// the budget rather than scanning the full spelling before the budget refuses it.
+  #[cfg(test)]
+  key_bytes_scanned: u64,
 }
 
 impl Visits {
@@ -417,6 +423,8 @@ impl Visits {
       left: limit,
       limit,
       fragments_charged: false,
+      #[cfg(test)]
+      key_bytes_scanned: 0,
     }
   }
 
@@ -549,6 +557,13 @@ impl Visits {
   #[inline]
   pub(super) const fn spent(&self) -> u32 {
     self.limit - self.left
+  }
+
+  /// How many bytes [`scan_key`] has examined under this budget.
+  #[cfg(test)]
+  #[inline]
+  pub(super) const fn key_bytes_scanned(&self) -> u64 {
+    self.key_bytes_scanned
   }
 }
 
@@ -1099,6 +1114,17 @@ impl Interner {
     if !visits.take_bytes(bytes.len()) {
       return Err(Unstored::Budget(visits.limit()));
     }
+    self.intern_prepaid(PaidKey(name), visits)
+  }
+
+  /// [`intern`](Self::intern) for a key whose opening [`byte_units`] pass was already paid.
+  ///
+  /// Takes a module-private [`PaidKey`] so the opening charge is credited only when
+  /// [`metered_name_key`] (or [`intern`](Self::intern)'s own opening `take_bytes`) just deducted
+  /// `byte_units(name.len())` from `visits`.
+  fn intern_prepaid(&mut self, name: PaidKey<'_>, visits: &mut Visits) -> Result<u32, Unstored> {
+    let name = name.0;
+    let bytes = name.as_bytes();
     let hash = hash_bytes(bytes);
     if !self.heads.is_empty() {
       let mut id = self.heads[self.bucket(hash)];
@@ -1783,28 +1809,37 @@ where
         // key it asked for is the one outcome with nothing in `errors` to account for it. Draft
         // §2.1.9 puts this beyond a lexed document, so only an assembled one reaches it.
         //
-        // `name_key` and not `from_utf8`: the question is draft §2.1.9's and not "do these bytes
-        // print". This line checked only the conversion for one round, and `""`, `1abc`, `a b` and
-        // `🙂` were all interned and handed back as a `Segment::Field` — while `variable_key`, in
-        // this same module, refused every one of them. See `name_key`.
-        let Some(name) = name_key(spelling) else {
-          return Err(Fault {
-            raw: Raw::ResponseKeyUnreadable,
-            location: *field.span(),
-            name: None,
-          });
-        };
-        let key = match interner.intern(name, visits) {
-          Ok(key) => key,
-          Err(unstored) => {
+        // The draft §2.1.9 scan is metered as it runs so a long response key under a tight budget
+        // stops as soon as the budget runs out rather than scanning the full spelling before
+        // `intern` refuses. An accepted key hands its prepaid receipt to `intern_prepaid`, which
+        // credits the scan toward the interner's opening charge so valid keys pay once.
+        let key = match metered_name_key(spelling, visits) {
+          KeyAdmission::Paid(name) => match interner.intern_prepaid(name, visits) {
+            Ok(key) => key,
+            Err(unstored) => {
+              return Err(Fault {
+                raw: match unstored {
+                  Unstored::Arena(limit) => Raw::NameStorage(limit),
+                  Unstored::Budget(limit) => Raw::CollectionBudget(limit),
+                },
+                // The field's span for the reason the staging charge uses it: a collection-side
+                // refusal reports where a commit-side one would, and a commit-side location
+                // includes the alias.
+                location: *field.span(),
+                name: None,
+              });
+            }
+          },
+          KeyAdmission::Unreadable => {
             return Err(Fault {
-              raw: match unstored {
-                Unstored::Arena(limit) => Raw::NameStorage(limit),
-                Unstored::Budget(limit) => Raw::CollectionBudget(limit),
-              },
-              // The field's span for the reason the staging charge uses it: a collection-side
-              // refusal reports where a commit-side one would, and a commit-side location includes
-              // the alias.
+              raw: Raw::ResponseKeyUnreadable,
+              location: *field.span(),
+              name: None,
+            });
+          }
+          KeyAdmission::Refused => {
+            return Err(Fault {
+              raw: Raw::CollectionBudget(visits.limit()),
               location: *field.span(),
               name: None,
             });
@@ -2132,12 +2167,42 @@ pub fn variable_key(spelling: &[u8]) -> Option<&str> {
 /// - **Text that was never a name** — a resolver's message, a draft §7.1.7 extensions key, which
 ///   §7.1.7 puts under no lexical restriction at all.
 #[inline]
-pub(super) fn name_key(spelling: &[u8]) -> Option<&str> {
-  match scan_key(spelling, |_| true) {
+fn name_key(spelling: &[u8]) -> Option<&str> {
+  match scan_key(spelling, &mut Unmetered) {
     Admission::Key(key) => Some(key),
     // A meter that never refuses cannot produce `Admission::Refused`, and this door's answer for a
     // spelling that is not a `Name` has always been `None`.
     Admission::Unreadable | Admission::Refused => None,
+  }
+}
+
+/// A draft §2.1.9 `Name` whose [`byte_units`] scan charge has already been deducted from
+/// [`Visits`].
+///
+/// Private to this module so [`Interner::intern_prepaid`] can only accept a spelling whose
+/// opening pass was just paid by [`metered_name_key`] or [`Interner::intern`].
+struct PaidKey<'a>(&'a str);
+
+/// Result of [`metered_name_key`], keeping an unreadable spelling distinct from an exhausted
+/// budget while wrapping accepted keys in [`PaidKey`].
+enum KeyAdmission<'a> {
+  /// The spelling is a `Name`, and its [`byte_units`] scan charge has been paid.
+  Paid(PaidKey<'a>),
+  /// The spelling is not a `Name`. Nothing about the ledger is being reported.
+  Unreadable,
+  /// The ledger had no room for the next run of bytes, so the scan stopped with no answer.
+  Refused,
+}
+
+/// Reads a response key as a `Name`, charging `visits` incrementally as [`scan_key`] runs and
+/// returning a [`PaidKey`] receipt on acceptance so [`Interner::intern_prepaid`] does not bill the
+/// opening pass a second time.
+#[inline]
+fn metered_name_key<'a>(spelling: &'a [u8], visits: &mut Visits) -> KeyAdmission<'a> {
+  match scan_key(spelling, visits) {
+    Admission::Key(name) => KeyAdmission::Paid(PaidKey(name)),
+    Admission::Unreadable => KeyAdmission::Unreadable,
+    Admission::Refused => KeyAdmission::Refused,
   }
 }
 
@@ -2252,20 +2317,75 @@ pub(super) enum Admission<'a> {
 /// [`Interner::intern`]: Interner::intern
 #[inline]
 pub(super) fn metered_variable_key<'a>(spelling: &'a [u8], visits: &mut Visits) -> Admission<'a> {
-  scan_key(spelling, |units| visits.take(units))
+  scan_key(spelling, visits)
 }
 
-/// Reads `spelling` as a `Name`, asking `paid` for each unit before the bytes it covers are read.
+/// Meter driven by [`scan_key`] as it reads a spelling one [`BYTES_PER_UNIT`] chunk at a time.
+trait KeyMeter {
+  fn take_unit(&mut self) -> bool;
+  fn record(&mut self, bytes: usize);
+  fn record_tail_mismatch(&mut self, chunk: &[u8]);
+}
+
+impl KeyMeter for Visits {
+  #[inline]
+  fn take_unit(&mut self) -> bool {
+    self.take(1)
+  }
+
+  #[inline(always)]
+  fn record(&mut self, bytes: usize) {
+    #[cfg(test)]
+    {
+      self.key_bytes_scanned += bytes as u64;
+    }
+    #[cfg(not(test))]
+    let _ = bytes;
+  }
+
+  #[inline(always)]
+  fn record_tail_mismatch(&mut self, chunk: &[u8]) {
+    #[cfg(test)]
+    {
+      let examined = chunk
+        .iter()
+        .position(|b| !is_name_tail(core::slice::from_ref(b)))
+        .map_or(chunk.len(), |pos| pos + 1);
+      self.key_bytes_scanned += examined as u64;
+    }
+    #[cfg(not(test))]
+    let _ = chunk;
+  }
+}
+
+/// Meter that grants every unit and records nothing, for the public [`variable_key`] door.
+struct Unmetered;
+
+impl KeyMeter for Unmetered {
+  #[inline(always)]
+  fn take_unit(&mut self) -> bool {
+    true
+  }
+
+  #[inline(always)]
+  fn record(&mut self, _: usize) {}
+
+  #[inline(always)]
+  fn record_tail_mismatch(&mut self, _: &[u8]) {}
+}
+
+/// Reads `spelling` as a `Name`, asking `meter` for each unit before the bytes it covers are read.
 #[inline]
-fn scan_key<'a>(spelling: &'a [u8], mut paid: impl FnMut(u32) -> bool) -> Admission<'a> {
+fn scan_key<'a>(spelling: &'a [u8], meter: &mut impl KeyMeter) -> Admission<'a> {
   // `byte_units(0)`, and this door's fixed cost: the emptiness test and the first byte's admission
   // are what a refusal at the first byte pays for, and nothing else.
-  if !paid(1) {
+  if !meter.take_unit() {
     return Admission::Refused;
   }
   let Some(first) = spelling.first() else {
     return Admission::Unreadable;
   };
+  meter.record(1);
   // The start rule, asked of the one byte it is about to read: a one-byte slice is a `Name` exactly
   // when that byte may begin one.
   if !is_name(core::slice::from_ref(first)) {
@@ -2277,15 +2397,18 @@ fn scan_key<'a>(spelling: &'a [u8], mut paid: impl FnMut(u32) -> bool) -> Admiss
   let mut read = 1;
   while read < spelling.len() {
     if read == budgeted {
-      if !paid(1) {
+      if !meter.take_unit() {
         return Admission::Refused;
       }
       budgeted += BYTES_PER_UNIT;
     }
     let end = budgeted.min(spelling.len());
-    if !is_name_tail(&spelling[read..end]) {
+    let chunk = &spelling[read..end];
+    if !is_name_tail(chunk) {
+      meter.record_tail_mismatch(chunk);
       return Admission::Unreadable;
     }
+    meter.record(chunk.len());
     read = end;
   }
   match core::str::from_utf8(spelling) {
@@ -2479,13 +2602,12 @@ where
       // long enough to cross the ceiling was refused with `CollectionBudget` where the finding is
       // that no such variable was supplied, and the remedy printed with a budget refusal is a
       // larger ceiling. See `metered_variable_key`.
-      let key = metered_variable_key(spelling, visits);
-      let supplied = match key {
-        Admission::Key(name) => ctx.variable(name),
+      let (key, supplied) = match metered_variable_key(spelling, visits) {
+        Admission::Key(name) => (Some(name), ctx.variable(name)),
         // §6.3's answer for a spelling the driver's key space cannot express: no variable the
         // request could have supplied, so the driver is not asked and the arm below is the one
         // that was always right for it.
-        Admission::Unreadable => None,
+        Admission::Unreadable => (None, None),
         // The one exit here that is about this executor rather than about the request, and the
         // only one that may name a ceiling. Reached with bytes of the spelling still unexamined,
         // so there is no finding about the variable yet.
@@ -2500,12 +2622,12 @@ where
       match supplied {
         // The variable was not supplied, and that is the finding whether or not its spelling can
         // be quoted — so an arena with no room shortens the message and keeps the diagnosis. The
-        // spelling travels as bytes because the caller has an arena to restore before it can mint
-        // an id that survives.
+        // already-admitted name travels as `&str` because the caller has an arena to restore before
+        // it can mint an id that survives, and must not re-scan the spelling to intern it.
         None => Err(Fault {
           raw: Raw::DirectiveCondition(ConditionFault::VariableMissing(None)),
           location,
-          name: Some(spelling),
+          name: key,
         }),
         Some(value) if ctx.is_null(&value) => Err(unreadable(ConditionFault::Null)),
         Some(value) => ctx
