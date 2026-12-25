@@ -10,7 +10,7 @@ use super::*;
 /// See the [GraphQL Input Value Definition specification](https://spec.graphql.org/draft/#InputValueDefinition).
 pub fn input_value_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, InputValueDefinition<C::Slice>, C> {
+) -> PResult<'inp, InputValueDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let description = description(inp)?;
   let name = take_name(inp)?;
@@ -38,5 +38,5 @@ graphqlx_api! {
   /// corresponding GraphQL positions.
   ///
   /// See the [GraphQL Input Value Definition specification](https://spec.graphql.org/draft/#InputValueDefinition).
-  S, InputValueDefinition<S>, input_value_definition;
+  S in A, InputValueDefinition<S, SimpleSpan, A>, input_value_definition;
 }

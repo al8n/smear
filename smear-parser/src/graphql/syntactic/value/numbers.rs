@@ -54,7 +54,7 @@
 //! force [`SliceNumbers`] — whose `Int` *is* `S` — to clone on every successful number in the
 //! document.
 
-use core::convert::Infallible;
+use core::{alloc::Allocator, convert::Infallible};
 
 use tokora::SimpleSpan;
 
@@ -129,7 +129,7 @@ impl<S, Int, Float, V> Scalars<S, Int, Float> for V where
 /// "Which tree" is therefore a property of the marker, exactly as "which payload" already was, and
 /// belongs in the same place. The shared bodies name [`Numbers::Value`] and convert a leaf into it,
 /// so no tree is spelled in a body that serves several.
-pub(crate) trait Numbers<S> {
+pub(crate) trait Numbers<S, A: Allocator> {
   /// The payload of an `IntValue` node.
   ///
   /// `Leaf` for the same reason [`Value`](Self::Value) is `Nestable`, one position further in: a
@@ -150,17 +150,22 @@ pub(crate) trait Numbers<S> {
   /// `Nestable` because the tree's containers are [`Nested`], whose `Drop` is what keeps a value
   /// nested through the grammar's own carriers from aborting the process. The bound costs nothing
   /// outside this crate: `Numbers` is `pub(crate)` and its two implementors are here.
-  type Value: Nestable<Node = Self::Value>
+  type Value: Nestable<Node = Self::Value, Alloc = A>
     + Scalars<S, Self::Int, Self::Float>
     + From<VariableValue<S>>
-    + From<List<Self::Value, SimpleSpan, Nested<Self::Value>>>
-    + From<Object<Name<S>, Self::Value, SimpleSpan, Nested<ObjectField<Name<S>, Self::Value>>>>;
+    + From<List<Self::Value, SimpleSpan, Nested<Self::Value, A>>>
+    + From<Object<Name<S>, Self::Value, SimpleSpan, Nested<ObjectField<Name<S>, Self::Value>, A>>>;
   /// The constant input-value tree this marker assembles.
-  type ConstValue: Nestable<Node = Self::ConstValue>
+  type ConstValue: Nestable<Node = Self::ConstValue, Alloc = A>
     + Scalars<S, Self::Int, Self::Float>
-    + From<List<Self::ConstValue, SimpleSpan, Nested<Self::ConstValue>>>
+    + From<List<Self::ConstValue, SimpleSpan, Nested<Self::ConstValue, A>>>
     + From<
-      Object<Name<S>, Self::ConstValue, SimpleSpan, Nested<ObjectField<Name<S>, Self::ConstValue>>>,
+      Object<
+        Name<S>,
+        Self::ConstValue,
+        SimpleSpan,
+        Nested<ObjectField<Name<S>, Self::ConstValue>, A>,
+      >,
     >;
 
   /// Builds the `Int` payload.
@@ -174,42 +179,46 @@ pub(crate) trait Numbers<S> {
 }
 
 /// The list node a marker's value tree holds.
-pub(crate) type ValueList<S, N> =
-  crate::value::List<<N as Numbers<S>>::Value, SimpleSpan, Nested<<N as Numbers<S>>::Value>>;
+pub(crate) type ValueList<S, A, N> = crate::value::List<
+  <N as Numbers<S, A>>::Value,
+  SimpleSpan,
+  Nested<<N as Numbers<S, A>>::Value, A>,
+>;
 
 /// One object field of a marker's value tree.
-pub(crate) type ValueObjectField<S, N> =
-  crate::value::ObjectField<Name<S>, <N as Numbers<S>>::Value>;
+pub(crate) type ValueObjectField<S, A, N> =
+  crate::value::ObjectField<Name<S>, <N as Numbers<S, A>>::Value>;
 
 /// The object node a marker's value tree holds.
-pub(crate) type ValueObject<S, N> = crate::value::Object<
+pub(crate) type ValueObject<S, A, N> = crate::value::Object<
   Name<S>,
-  <N as Numbers<S>>::Value,
+  <N as Numbers<S, A>>::Value,
   SimpleSpan,
-  Nested<ValueObjectField<S, N>>,
+  Nested<ValueObjectField<S, A, N>, A>,
 >;
 
 /// The list node a marker's constant value tree holds.
-pub(crate) type ConstValueList<S, N> = crate::value::List<
-  <N as Numbers<S>>::ConstValue,
+pub(crate) type ConstValueList<S, A, N> = crate::value::List<
+  <N as Numbers<S, A>>::ConstValue,
   SimpleSpan,
-  Nested<<N as Numbers<S>>::ConstValue>,
+  Nested<<N as Numbers<S, A>>::ConstValue, A>,
 >;
 
 /// One object field of a marker's constant value tree.
-pub(crate) type ConstValueObjectField<S, N> =
-  crate::value::ObjectField<Name<S>, <N as Numbers<S>>::ConstValue>;
+pub(crate) type ConstValueObjectField<S, A, N> =
+  crate::value::ObjectField<Name<S>, <N as Numbers<S, A>>::ConstValue>;
 
 /// The object node a marker's constant value tree holds.
-pub(crate) type ConstValueObject<S, N> = crate::value::Object<
+pub(crate) type ConstValueObject<S, A, N> = crate::value::Object<
   Name<S>,
-  <N as Numbers<S>>::ConstValue,
+  <N as Numbers<S, A>>::ConstValue,
   SimpleSpan,
-  Nested<ConstValueObjectField<S, N>>,
+  Nested<ConstValueObjectField<S, A, N>, A>,
 >;
 
 /// The default-value node a marker's constant value tree holds.
-pub(crate) type ValueDefault<S, N> = crate::value::DefaultInputValue<<N as Numbers<S>>::ConstValue>;
+pub(crate) type ValueDefault<S, A, N> =
+  crate::value::DefaultInputValue<<N as Numbers<S, A>>::ConstValue>;
 
 /// The payload the parser has always produced: the literal's source slice, unconverted.
 ///
@@ -217,12 +226,12 @@ pub(crate) type ValueDefault<S, N> = crate::value::DefaultInputValue<<N as Numbe
 /// this marker compiles to what it compiled to before the parameter existed.
 pub(crate) enum SliceNumbers {}
 
-impl<S: crate::value::Leaf> Numbers<S> for SliceNumbers {
+impl<S: crate::value::Leaf, A: Allocator> Numbers<S, A> for SliceNumbers {
   type Int = S;
   type Float = S;
   type Error = Infallible;
-  type Value = InputValue<S>;
-  type ConstValue = ConstInputValue<S>;
+  type Value = InputValue<S, A>;
+  type ConstValue = ConstInputValue<S, A>;
 
   #[inline(always)]
   fn int(slice: S) -> Result<S, Infallible> {
@@ -480,16 +489,17 @@ pub(crate) struct Materialized<I> {
 }
 
 #[cfg(feature = "materialized-numbers")]
-impl<S, I> Numbers<S> for Materialized<I>
+impl<S, I, A> Numbers<S, A> for Materialized<I>
 where
   S: AsRef<[u8]>,
   I: MaterializedInt,
+  A: Allocator,
 {
   type Int = I;
   type Float = f64;
   type Error = OutOfRange<S>;
-  type Value = MaterializedInputValue<S, I>;
-  type ConstValue = MaterializedConstInputValue<S, I>;
+  type Value = MaterializedInputValue<S, I, A>;
+  type ConstValue = MaterializedConstInputValue<S, I, A>;
 
   #[inline]
   fn int(slice: S) -> Result<I, OutOfRange<S>> {

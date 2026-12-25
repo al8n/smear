@@ -24,7 +24,8 @@ use smear_lexer::{
     syntactic::{SyntacticLexer, SyntacticState, SyntacticToken, SyntacticTokenKind as Kind},
   },
   tk::{
-    Context, Failure, FailureOf, FatalContext, Input, Lexer, PResult, ParseAttempt,
+    Context, Failure, FailureOf, Fatal, FatalContext, Input, Lexer, PResult, ParseAttempt, Parts,
+    alloc::Alloc,
     problem::{TooFewOf, UnclosedOf, UnexpectedEndOf, UnexpectedTokenOf},
     punct::{Pair, Punct},
   },
@@ -33,7 +34,7 @@ use tokora::{SimpleSpan, Slice, Source};
 
 use super::GraphQLx;
 use crate::{
-  combinator::list_of,
+  combinator::{list_of, make_room},
   graphqlx::{
     ast,
     error::{Expectation, GraphqlxError as Error, GraphqlxErrors, expectation_from_token_kind},
@@ -68,6 +69,15 @@ pub type GraphqlxInput<'inp, C: Context<'inp>> = Input<'inp, C>;
 pub type GraphqlxFatalContext<'inp, Src: Source<usize> + ?Sized> =
   FatalContext<'inp, GraphqlxLexer<'inp, Src>, GraphqlxErrors<GraphqlxSlice<'inp, Src>>, GraphQLx>;
 
+/// The context of a parse over `Src` whose memory comes from `A`: what [`parse_in`] runs a production
+/// in.
+///
+/// It ends at its first error as well. That error is one and not a list of one, so a text that is
+/// refused asks for no memory either.
+#[allow(type_alias_bounds)]
+pub type GraphqlxContextIn<'inp, Src: Source<usize> + ?Sized, A> =
+  FatalContext<'inp, GraphqlxLexer<'inp, Src>, Error<GraphqlxSlice<'inp, Src>>, GraphQLx, A>;
+
 /// What a GraphQLx syntactic production asks of the context it runs in, and all of it.
 ///
 /// The lexer gives this dialect's tokens under its [`SyntacticState`], and the error takes each thing
@@ -80,7 +90,7 @@ pub type GraphqlxFatalContext<'inp, Src: Source<usize> + ?Sized> =
 /// ```rust,ignore
 /// fn pair<'inp, C: GraphqlxContext<'inp>>(
 ///   inp: &mut GraphqlxInput<'inp, C>,
-/// ) -> PResult<'inp, (Path<C::Slice>, Type<C::Slice>), C> {
+/// ) -> PResult<'inp, (Path<C::Slice, SimpleSpan, C::Alloc>, Type<C::Slice, SimpleSpan, C::Alloc>), C> {
 ///   Ok((Path::graphqlx(inp)?, Type::graphqlx(inp)?))
 /// }
 /// ```
@@ -210,6 +220,50 @@ where
 {
   let mut input = Input::with(source, state.into(), Default::default(), Default::default());
   production(&mut input).map_err(Failure::into_error)
+}
+
+/// As [`parse_with`], with all of the tree in the memory of `alloc`, and all that the parse needs
+/// beside it. `&Arena` is one, and so is every other [`Allocator`](core::alloc::Allocator) that can be
+/// cloned.
+///
+/// Where `alloc` refuses, the parse stops with [`Halt::Memory`](smear_lexer::tk::Halt::Memory), which
+/// is apart from an error of the text by its type. The heap of the program is asked for nothing, but
+/// for the lexer's own account of a text that is no token.
+///
+/// ```rust,ignore
+/// let arena = Arena::with_capacity(1 << 16);
+/// match syntactic::parse_in(syntactic::type_system_document, source, limits, &arena) {
+///   Ok(document) => serve(&document),
+///   Err(Failure::Error(error)) => refuse(error),
+///   Err(Failure::Halt(_)) => give_up(),
+/// }
+/// ```
+///
+/// To release the tree gives each block of it back. An arena that frees nothing is spared that by
+/// [`core::mem::forget`], where the slices of the source own nothing.
+pub fn parse_in<'inp, Src, T, A>(
+  production: impl FnOnce(
+    &mut GraphqlxInput<'inp, GraphqlxContextIn<'inp, Src, A>>,
+  ) -> PResult<'inp, T, GraphqlxContextIn<'inp, Src, A>>,
+  source: &'inp Src,
+  state: impl Into<SyntacticState>,
+  alloc: A,
+) -> PResult<'inp, T, GraphqlxContextIn<'inp, Src, A>>
+where
+  Src: Source<usize> + ?Sized + 'inp,
+  GraphqlxSlice<'inp, Src>: Clone,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      State = SyntacticState,
+      Offset = usize,
+      Span = SimpleSpan,
+    >,
+  A: Alloc + 'inp,
+{
+  let parts = Parts::starting_in(state.into(), Fatal, alloc);
+  production(&mut Input::from_parts(source, parts))
 }
 
 // ── what the productions share ──────────────────────────────────────────────────────────────────
@@ -439,46 +493,54 @@ fn refuse_empty_document<'inp, C: GraphqlxContext<'inp>>(
 macro_rules! graphqlx_api {
   ($(
     $(#[$meta:meta])*
-    $slice:ident, $node:ty, $parser:path $(as $method:ident)? $(, try $try_parser:path)?;
-  )+) => {$(
-    impl<$slice> $node {
-      graphqlx_api!(@door [$(#[$meta])*] [$($method)?] $slice, $parser);
-
-      $(
-        /// Attempts what [`graphqlx`](Self::graphqlx) parses, and declines without consuming where
-        /// it does not begin.
-        ///
-        /// The context's source gives the slice that the node holds.
-        #[inline]
-        pub fn try_graphqlx<'inp, C>(
-          inp: &mut GraphqlxInput<'inp, C>,
-        ) -> PResult<'inp, $crate::tk::ParseAttempt<Self>, C>
-        where
-          C: GraphqlxContext<'inp, Slice = $slice>,
-          $slice: ::tokora::Slice<'inp> + Clone,
-        {
-          $try_parser(inp)
-        }
-      )?
-    }
-  )+};
-  (@door $meta:tt [] $slice:ident, $parser:path) => {
-    graphqlx_api!(@door $meta [graphqlx] $slice, $parser);
+    $slice:ident $(in $alloc:ident)?, $node:ty, $parser:path
+      $(as $method:ident)? $(, try $try_parser:path)?;
+  )+) => {
+    $(graphqlx_api!(@door [$(#[$meta])*] [$($method)?] $slice $(in $alloc)?, $node, $parser);)+
+    graphqlx_api!(@try $($slice $(in $alloc)?, $node $(, $try_parser)?;)+);
   };
-  (@door [$(#[$meta:meta])*] [$method:ident] $slice:ident, $parser:path) => {
-    $(#[$meta])*
-    ///
-    /// The context's source gives the slice that the node holds.
-    #[inline]
-    pub fn $method<'inp, C>(
-      inp: &mut GraphqlxInput<'inp, C>,
-    ) -> PResult<'inp, Self, C>
-    where
-      C: GraphqlxContext<'inp, Slice = $slice>,
-      $slice: ::tokora::Slice<'inp> + Clone,
-    {
-      $parser(inp)
+  (@door $meta:tt [] $($node:tt)+) => {
+    graphqlx_api!(@door $meta [graphqlx] $($node)+);
+  };
+  (@door [$(#[$meta:meta])*] [$method:ident]
+    $slice:ident $(in $alloc:ident)?, $node:ty, $parser:path) => {
+    impl<$slice $(, $alloc: ::core::alloc::Allocator + Clone)?> $node {
+      $(#[$meta])*
+      ///
+      /// The context gives what the node holds: the slice is one of its source, and the memory its
+      /// allocator's.
+      #[inline]
+      pub fn $method<'inp, C>(
+        inp: &mut GraphqlxInput<'inp, C>,
+      ) -> PResult<'inp, Self, C>
+      where
+        C: GraphqlxContext<'inp, Slice = $slice $(, Alloc = $alloc)?>,
+        $slice: ::tokora::Slice<'inp> + Clone,
+      {
+        $parser(inp)
+      }
     }
+  };
+  (@try) => {};
+  (@try $slice:ident $(in $alloc:ident)?, $node:ty; $($rest:tt)*) => {
+    graphqlx_api!(@try $($rest)*);
+  };
+  (@try $slice:ident $(in $alloc:ident)?, $node:ty, $try_parser:path; $($rest:tt)*) => {
+    impl<$slice $(, $alloc: ::core::alloc::Allocator + Clone)?> $node {
+      /// Attempts what [`graphqlx`](Self::graphqlx) parses, and declines without consuming where it
+      /// does not begin.
+      #[inline]
+      pub fn try_graphqlx<'inp, C>(
+        inp: &mut GraphqlxInput<'inp, C>,
+      ) -> PResult<'inp, $crate::tk::ParseAttempt<Self>, C>
+      where
+        C: GraphqlxContext<'inp, Slice = $slice $(, Alloc = $alloc)?>,
+        $slice: ::tokora::Slice<'inp> + Clone,
+      {
+        $try_parser(inp)
+      }
+    }
+    graphqlx_api!(@try $($rest)*);
   };
 }
 use graphqlx_api;
@@ -518,7 +580,7 @@ pub fn try_name<'inp, C: GraphqlxContext<'inp>>(
 /// is still the stop.
 pub fn path<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ast::Path<C::Slice>, C> {
+) -> PResult<'inp, ast::Path<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let root = path_root(inp)?;
   match eat_name(inp)? {
@@ -532,7 +594,7 @@ pub fn path<'inp, C: GraphqlxContext<'inp>>(
 /// A path's heads are a name and the three root sigils `~`, `..` and `^`; a `::` is not one.
 pub fn try_path<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ParseAttempt<ast::Path<C::Slice>>, C> {
+) -> PResult<'inp, ParseAttempt<ast::Path<C::Slice, SimpleSpan, C::Alloc>>, C> {
   match inp.peek()? {
     Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret) => {
       path(inp).map(ParseAttempt::Accept)
@@ -617,9 +679,10 @@ fn path_after_first<'inp, C: GraphqlxContext<'inp>>(
   start: usize,
   root: ast::PathRoot,
   first: ast::Name<C::Slice>,
-) -> PResult<'inp, ast::Path<C::Slice>, C> {
-  let mut segments = list_of(inp, first);
+) -> PResult<'inp, ast::Path<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let mut segments = list_of(inp, first)?;
   while inp.eat(Kind::PathSeparator)?.is_some() {
+    make_room(inp, &mut segments)?;
     segments.push(take_name(inp)?);
   }
   Ok(ast::Path::new(inp.since(start), root, segments))
@@ -630,7 +693,7 @@ fn path_after_first<'inp, C: GraphqlxContext<'inp>>(
 fn relative_path<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   first: ast::Name<C::Slice>,
-) -> PResult<'inp, ast::Path<C::Slice>, C> {
+) -> PResult<'inp, ast::Path<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = first.span().start();
   path_after_first(inp, start, ast::PathRoot::Relative, first)
 }
@@ -647,5 +710,5 @@ graphqlx_api! {
   ///
   /// Rooted `::`-separated paths are a GraphQLx extension, so GraphQL has no
   /// corresponding grammar anchor. See [`path`].
-  S, ast::Path<S>, path, try try_path;
+  S in A, ast::Path<S, SimpleSpan, A>, path, try try_path;
 }

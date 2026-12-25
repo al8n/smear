@@ -87,9 +87,9 @@
 //!
 //! **The exception lists are per axis and not per enum**, which is the one structural decision in
 //! here worth arguing. A single entry per enum would let a justification written for one contract
-//! change wave through the other: `ast/value.rs::ConstInputValue` has a recorded *attribute*
-//! difference and no recorded payload one, so a payload change to it still fails — under a shared
-//! entry it would not. An enum that is genuinely new needs a line in both.
+//! change wave through the other: `ast/value.rs::ConstInputValue` was recorded for its *attributes*
+//! long before a payload of it changed, and that change failed here until it had an entry of its
+//! own — under a shared entry it would not have. An enum that is genuinely new needs a line in both.
 //!
 //! A table entry matching nothing this scan still finds fails too, the same way
 //! `ci/source_census`'s own exemption table does: a stale entry hides the next real one exactly
@@ -592,34 +592,48 @@ const RECORDED_DIFFERENCES: &[Recorded] = &[
   },
   Recorded {
     file: "src/graphql/ast/value.rs",
+    name: "InputValue",
+    expected: &[
+      "#[derive(From, IsVariant, Unwrap, TryUnwrap)]",
+      "#[unwrap(ref, ref_mut)]",
+      "#[try_unwrap(ref, ref_mut)]",
+    ],
+    reason: "`Debug`, `Clone`, `PartialEq` and `Eq` left the derive list and are there all the same: \
+       the enum names the allocator of its containers, a derive would ask that for each of the four, \
+       and `node_traits!` below the enum asks it for `Clone` alone, and only to clone.",
+  },
+  Recorded {
+    file: "src/graphql/ast/value.rs",
     name: "ConstInputValue",
     expected: &[
-      "#[derive(Debug, Clone, PartialEq, Eq, From, IsVariant, Unwrap, TryUnwrap)]",
+      "#[derive(From, IsVariant, Unwrap, TryUnwrap)]",
       "#[unwrap(ref, ref_mut)]",
       "#[try_unwrap(ref, ref_mut)]",
     ],
     reason: "gained `From` in its derive list (merge base had none). Additive: `InputValue` beside it \
        has derived `From` since it was written, this is the one change the materialisation axis \
        makes to this file, and the doc comment directly above the derive says why — a shared \
-       value-tree production converts the leaf it just read, so one body builds both trees.",
+       value-tree production converts the leaf it just read, so one body builds both trees. The \
+       four traits of the standard library left it, as `InputValue`'s did.",
   },
   Recorded {
     file: "src/graphql/ast/materialized/mod.rs",
     name: "InputValue",
     expected: &[
-      "#[derive(Debug, Clone, PartialEq, From, IsVariant, Unwrap, TryUnwrap)]",
+      "#[derive(From, IsVariant, Unwrap, TryUnwrap)]",
       "#[unwrap(ref, ref_mut)]",
       "#[try_unwrap(ref, ref_mut)]",
     ],
     reason: "new enum: the materialised-number value tree's twin of `ast::InputValue`, gated behind \
-       `materialized-numbers`. No merge-base entry exists because the file did not. `Eq` is \
-       absent where the slice tree has it, because a materialised `Float` leaf is an `f64`.",
+       `materialized-numbers`. No merge-base entry exists because the file did not. \
+       `node_traits!` writes what the slice tree has but for `Eq`, because a materialised `Float` \
+       leaf is an `f64`.",
   },
   Recorded {
     file: "src/graphql/ast/materialized/mod.rs",
     name: "ConstInputValue",
     expected: &[
-      "#[derive(Debug, Clone, PartialEq, From, IsVariant, Unwrap, TryUnwrap)]",
+      "#[derive(From, IsVariant, Unwrap, TryUnwrap)]",
       "#[unwrap(ref, ref_mut)]",
       "#[try_unwrap(ref, ref_mut)]",
     ],
@@ -648,8 +662,7 @@ const RECORDED_DIFFERENCES: &[Recorded] = &[
 /// `ast/value.rs::ConstInputValue` is recorded above for gaining `From` in its derive list, and
 /// under a shared entry a payload change to any of its eight variants would ride in on that
 /// justification. An enum that is new needs a line in both tables; an enum whose attributes
-/// changed needs a line here only if its payloads changed too — which `ConstInputValue`'s
-/// absence from this table asserts.
+/// changed needs a line here only if its payloads changed too.
 const RECORDED_VARIANT_DIFFERENCES: &[Recorded] = &[
   Recorded {
     file: "src/graphql/error/mod.rs",
@@ -777,6 +790,39 @@ const RECORDED_VARIANT_DIFFERENCES: &[Recorded] = &[
        merge-base entry exists because the enum did not.",
   },
   Recorded {
+    file: "src/graphql/ast/value.rs",
+    name: "InputValue",
+    expected: &[
+      "Variable(VariableValue<S>)",
+      "Boolean(BooleanValue<S>)",
+      "String(StringValue<S>)",
+      "Float(FloatValue<S>)",
+      "Int(IntValue<S>)",
+      "Enum(EnumValue<S>)",
+      "Null(NullValue<S>)",
+      "List(List<S, A>)",
+      "Object(Object<S, A>)",
+    ],
+    reason: "the two containers name the allocator that they have their memory from. It is the heap of \
+       the program by default, so a type that is spelled `InputValue<S>` is the one it was.",
+  },
+  Recorded {
+    file: "src/graphql/ast/value.rs",
+    name: "ConstInputValue",
+    expected: &[
+      "Boolean(BooleanValue<S>)",
+      "String(StringValue<S>)",
+      "Float(FloatValue<S>)",
+      "Int(IntValue<S>)",
+      "Enum(EnumValue<S>)",
+      "Null(NullValue<S>)",
+      "List(ConstList<S, A>)",
+      "Object(ConstObject<S, A>)",
+    ],
+    reason: "the two containers name the allocator that they have their memory from, as `InputValue`'s \
+       above do.",
+  },
+  Recorded {
     file: "src/graphql/ast/materialized/mod.rs",
     name: "InputValue",
     expected: &[
@@ -787,15 +833,15 @@ const RECORDED_VARIANT_DIFFERENCES: &[Recorded] = &[
       "Int(IntValue<I>)",
       "Enum(AstEnumValue<S>)",
       "Null(AstNullValue<S>)",
-      "List(List<S, I>)",
-      "Object(Object<S, I>)",
+      "List(List<S, I, A>)",
+      "Object(Object<S, I, A>)",
     ],
     reason: "new enum: the materialised-number value tree's twin of `ast::InputValue`, variant for \
        variant with the slice tree and differing in the two numeric leaves. No merge-base entry \
        exists because the file did not. THE PAYLOAD PARAMETER IS PART OF THIS LIST: `Int`, `List` \
        and `Object` name `I`, and `Float` does not, which is the census reading off the \
        declaration that the width reaches the integer leaf and the containers over it and nothing \
-       else. Draft §3.5.2 makes `Float` IEEE 754 double precision at every reading of `Int`, so an \
+       else. `A` is where a container has its memory from, so the two containers alone name it. Draft §3.5.2 makes `Float` IEEE 754 double precision at every reading of `Int`, so an \
        `I` appearing on that line would be a defect this row fails on.",
   },
   Recorded {
@@ -808,8 +854,8 @@ const RECORDED_VARIANT_DIFFERENCES: &[Recorded] = &[
       "Int(IntValue<I>)",
       "Enum(AstEnumValue<S>)",
       "Null(AstNullValue<S>)",
-      "List(ConstList<S, I>)",
-      "Object(ConstObject<S, I>)",
+      "List(ConstList<S, I, A>)",
+      "Object(ConstObject<S, I, A>)",
     ],
     reason: "new enum, same reason as `materialized::InputValue` above, payload parameter included.",
   },

@@ -9,7 +9,7 @@ pub(super) fn nonempty<'inp, C, D, T>(
   inp: &mut GraphqlInput<'inp, C>,
   expected: Expectation,
   mut element: impl FnMut(&mut GraphqlInput<'inp, C>) -> PResult<'inp, T, C>,
-) -> PResult<'inp, (SimpleSpan, Vec<T>), C>
+) -> PResult<'inp, (SimpleSpan, Vec<T, C::Alloc>), C>
 where
   C: GraphqlContext<'inp>,
   D: Pair<'inp, SyntacticToken<C::Slice>>,
@@ -33,10 +33,11 @@ where
 pub(super) fn names<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   mark: Kind,
-) -> PResult<'inp, Vec<Name<C::Slice>>, C> {
+) -> PResult<'inp, Vec<Name<C::Slice>, C::Alloc>, C> {
   inp.eat(mark)?;
   let mut names = list(inp);
   loop {
+    make_room(inp, &mut names)?;
     names.push(take_name(inp)?);
     if inp.eat(mark)?.is_none() {
       return Ok(names);

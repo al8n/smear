@@ -9,7 +9,7 @@ pub(super) fn nonempty<'inp, C, D, T>(
   inp: &mut GraphqlxInput<'inp, C>,
   expected: Expectation,
   mut element: impl FnMut(&mut GraphqlxInput<'inp, C>) -> PResult<'inp, T, C>,
-) -> PResult<'inp, (SimpleSpan, Vec<T>), C>
+) -> PResult<'inp, (SimpleSpan, Vec<T, C::Alloc>), C>
 where
   C: GraphqlxContext<'inp>,
   D: Pair<'inp, SyntacticToken<C::Slice>>,
@@ -49,7 +49,7 @@ pub(super) fn constrained_body<'inp, C, T>(
   inp: &mut GraphqlxInput<'inp, C>,
   place: Place,
   body: impl FnOnce(&mut GraphqlxInput<'inp, C>) -> PResult<'inp, T, C>,
-) -> PResult<'inp, Option<Constrained<T, WhereClause<C::Slice>>>, C>
+) -> PResult<'inp, Option<Constrained<T, WhereClause<C::Slice, SimpleSpan, C::Alloc>>>, C>
 where
   C: GraphqlxContext<'inp>,
   T: AsSpan<SimpleSpan>,
@@ -78,7 +78,7 @@ pub(super) fn default_after_equal<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   equal: SimpleSpan,
   place: Place,
-) -> PResult<'inp, DefaultInputValue<C::Slice>, C> {
+) -> PResult<'inp, DefaultInputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   let value = schema_item_value_at(inp, place)?;
   refuse_expression_after(inp)?;
   Ok(DefaultInputValue::new(inp.since(equal.start()), value))
@@ -90,16 +90,16 @@ pub(super) fn default_after_equal<'inp, C: GraphqlxContext<'inp>>(
 pub(super) fn eat_definition_default<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   place: Place,
-) -> PResult<'inp, Option<Box<DefaultInputValue<C::Slice>>>, C> {
+) -> PResult<'inp, Option<Box<DefaultInputValue<C::Slice, SimpleSpan, C::Alloc>, C::Alloc>>, C> {
   /// Out of line, so that a definition with no default holds none of this in its frame.
   #[inline(never)]
   fn boxed_default<'inp, C: GraphqlxContext<'inp>>(
     inp: &mut GraphqlxInput<'inp, C>,
     equal: SimpleSpan,
     place: Place,
-  ) -> PResult<'inp, Box<DefaultInputValue<C::Slice>>, C> {
+  ) -> PResult<'inp, Box<DefaultInputValue<C::Slice, SimpleSpan, C::Alloc>, C::Alloc>, C> {
     let default = default_after_equal(inp, equal, place)?;
-    Ok(boxed(inp, default))
+    inp.boxed(default)
   }
 
   match inp.eat(Kind::Equal)? {

@@ -93,7 +93,7 @@ pub fn try_type_condition<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Field specification](https://spec.graphql.org/draft/#Field).
 pub fn field<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Field<C::Slice>, C> {
+) -> PResult<'inp, Field<C::Slice, C::Alloc>, C> {
   let first = take_name(inp)?;
   field_after_name(inp, first, |field| field)
 }
@@ -107,7 +107,7 @@ pub fn field<'inp, C: GraphqlContext<'inp>>(
 fn field_after_name<'inp, C: GraphqlContext<'inp>, T>(
   inp: &mut GraphqlInput<'inp, C>,
   first: Name<C::Slice>,
-  put: impl FnOnce(Field<C::Slice>) -> T,
+  put: impl FnOnce(Field<C::Slice, C::Alloc>) -> T,
 ) -> PResult<'inp, T, C> {
   let start = first.span().start();
   let (alias, name) = match inp.eat(Kind::Colon)? {
@@ -149,7 +149,7 @@ fn field_after_name<'inp, C: GraphqlContext<'inp>, T>(
 fn selection_after_spread<'inp, C: GraphqlContext<'inp>, T>(
   inp: &mut GraphqlInput<'inp, C>,
   spread: SimpleSpan,
-  put: impl FnOnce(Selection<C::Slice>) -> T,
+  put: impl FnOnce(Selection<C::Slice, C::Alloc>) -> T,
 ) -> PResult<'inp, T, C> {
   let condition = match inp.peek()? {
     Some(Kind::Identifier) => {
@@ -174,7 +174,7 @@ fn fragment_spread_after_name<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   spread: SimpleSpan,
   name: FragmentName<C::Slice>,
-) -> PResult<'inp, FragmentSpread<C::Slice>, C> {
+) -> PResult<'inp, FragmentSpread<C::Slice, C::Alloc>, C> {
   let directives = eat_directives(inp)?;
   let span = SimpleSpan::new(spread.start(), inp.offset());
   Ok(FragmentSpread::new(span, name, directives))
@@ -192,7 +192,7 @@ fn inline_fragment_after<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   spread: SimpleSpan,
   condition: Option<TypeCondition<C::Slice>>,
-) -> PResult<'inp, InlineFragment<C::Slice>, C> {
+) -> PResult<'inp, InlineFragment<C::Slice, C::Alloc>, C> {
   let directives = eat_directives(inp)?;
   if !matches!(inp.peek()?, Some(Kind::LBrace) | None) {
     return Err(unexpected(inp, Expectation::LBrace));
@@ -207,7 +207,7 @@ fn inline_fragment_after<'inp, C: GraphqlContext<'inp>>(
 fn selection_at<'inp, C: GraphqlContext<'inp>, T>(
   inp: &mut GraphqlInput<'inp, C>,
   kind: Kind,
-  put: impl FnOnce(Selection<C::Slice>) -> T,
+  put: impl FnOnce(Selection<C::Slice, C::Alloc>) -> T,
 ) -> PResult<'inp, T, C> {
   match kind {
     Kind::Identifier => {
@@ -232,7 +232,7 @@ fn selection_at<'inp, C: GraphqlContext<'inp>, T>(
 #[inline]
 pub fn selection<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Selection<C::Slice>, C> {
+) -> PResult<'inp, Selection<C::Slice, C::Alloc>, C> {
   match inp.peek()? {
     Some(kind) => selection_at(inp, kind, |selection| selection),
     None => Err(unexpected(inp, Expectation::Selection)),
@@ -246,7 +246,7 @@ pub fn selection<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Fragment Spread specification](https://spec.graphql.org/draft/#FragmentSpread).
 pub fn fragment_spread<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, FragmentSpread<C::Slice>, C> {
+) -> PResult<'inp, FragmentSpread<C::Slice, C::Alloc>, C> {
   let spread = take(inp, Kind::Spread, Expectation::Spread)?;
   let name = fragment_name(inp)?;
   fragment_spread_after_name(inp, spread, name)
@@ -257,7 +257,7 @@ pub fn fragment_spread<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Inline Fragment specification](https://spec.graphql.org/draft/#InlineFragment).
 pub fn inline_fragment<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, InlineFragment<C::Slice>, C> {
+) -> PResult<'inp, InlineFragment<C::Slice, C::Alloc>, C> {
   let spread = take(inp, Kind::Spread, Expectation::Spread)?;
   let condition = match eat_on(inp)? {
     Some(on) => Some(type_condition_after_on(inp, on)?),
@@ -276,7 +276,7 @@ pub fn inline_fragment<'inp, C: GraphqlContext<'inp>>(
 #[inline(never)]
 pub fn selection_set<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, SelectionSet<C::Slice>, C> {
+) -> PResult<'inp, SelectionSet<C::Slice, C::Alloc>, C> {
   let Enclosed {
     span,
     elements,
@@ -295,7 +295,7 @@ graphql_api! {
   /// Parses a committed GraphQL field.
   ///
   /// See the [GraphQL Field specification](https://spec.graphql.org/draft/#Field).
-  S, Field<S>, field;
+  S in A, Field<S, A>, field;
 
   /// Parses a committed GraphQL type condition (`on NamedType`).
   ///
@@ -305,22 +305,22 @@ graphql_api! {
   /// Parses a committed named GraphQL fragment spread.
   ///
   /// See the [GraphQL Fragment Spread specification](https://spec.graphql.org/draft/#FragmentSpread).
-  S, FragmentSpread<S>, fragment_spread;
+  S in A, FragmentSpread<S, A>, fragment_spread;
 
   /// Parses a committed GraphQL inline fragment.
   ///
   /// See the [GraphQL Inline Fragment specification](https://spec.graphql.org/draft/#InlineFragment).
-  S, InlineFragment<S>, inline_fragment;
+  S in A, InlineFragment<S, A>, inline_fragment;
 
   /// Parses one committed GraphQL selection.
   ///
   /// See the [GraphQL Selection specification](https://spec.graphql.org/draft/#Selection).
-  S, Selection<S>, selection;
+  S in A, Selection<S, A>, selection;
 
   /// Parses a nonempty GraphQL selection set.
   ///
   /// See the [GraphQL Selection Sets specification](https://spec.graphql.org/draft/#SelectionSet).
-  S, SelectionSet<S>, selection_set;
+  S in A, SelectionSet<S, A>, selection_set;
 }
 
 #[cfg(test)]

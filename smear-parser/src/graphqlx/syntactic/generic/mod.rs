@@ -20,12 +20,12 @@ use super::{
   unexpected,
 };
 use crate::{
-  combinator::list_of,
+  combinator::{list_of, make_room},
   graphqlx::{
     ast::{
       DefinitionName, DefinitionTypeGenerics, DefinitionTypeParam, ExecutableDefinitionName,
       ExecutableDefinitionTypeGenerics, ExtensionName, ExtensionTypeGenerics, ExtensionTypeParam,
-      Name, Path, TypePath, WhereClause, WherePredicate,
+      Name, Path, Type, TypePath, WhereClause, WherePredicate,
     },
     error::Expectation,
     heads_an_item_with_angles,
@@ -55,7 +55,8 @@ impl Place {
 /// The parameter is a name with an optional `= Type` default.
 pub fn definition_type_param<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, DefinitionTypeParam<C::Slice>, C> {
+) -> PResult<'inp, DefinitionTypeParam<C::Slice, SimpleSpan, Type<C::Slice, SimpleSpan, C::Alloc>>, C>
+{
   let name = take_name(inp)?;
   let default = match inp.eat(Kind::Equal)? {
     Some(_) => Some(ty(inp)?),
@@ -70,7 +71,7 @@ pub fn definition_type_param<'inp, C: GraphqlxContext<'inp>>(
 /// `<>` is refused at its `>`, against a name.
 pub fn definition_type_generics<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, DefinitionTypeGenerics<C::Slice>, C> {
+) -> PResult<'inp, DefinitionTypeGenerics<C::Slice, SimpleSpan, C::Alloc>, C> {
   let (span, params) = angles(inp, Expectation::Name, |inp, _, params| {
     params.push(definition_type_param(inp)?);
     Ok(true)
@@ -91,7 +92,7 @@ pub fn extension_type_param<'inp, C: GraphqlxContext<'inp>>(
 /// `<>` is refused at its `>`, against a name.
 pub fn extension_type_generics<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ExtensionTypeGenerics<C::Slice>, C> {
+) -> PResult<'inp, ExtensionTypeGenerics<C::Slice, SimpleSpan, C::Alloc>, C> {
   let (span, params) = angles(inp, Expectation::Name, |inp, _, params| {
     params.push(extension_type_param(inp)?);
     Ok(true)
@@ -104,7 +105,7 @@ pub fn extension_type_generics<'inp, C: GraphqlxContext<'inp>>(
 /// `<>` is refused at its `>`, against a name.
 pub fn executable_definition_type_generics<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ExecutableDefinitionTypeGenerics<C::Slice>, C> {
+) -> PResult<'inp, ExecutableDefinitionTypeGenerics<C::Slice, SimpleSpan, C::Alloc>, C> {
   let (span, names) = angles(inp, Expectation::Name, |inp, _, names| {
     names.push(take_name(inp)?);
     Ok(true)
@@ -116,7 +117,7 @@ pub fn executable_definition_type_generics<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 pub(super) fn eat_executable_definition_type_generics<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Option<ExecutableDefinitionTypeGenerics<C::Slice>>, C> {
+) -> PResult<'inp, Option<ExecutableDefinitionTypeGenerics<C::Slice, SimpleSpan, C::Alloc>>, C> {
   if inp.at(Kind::LAngle)? {
     executable_definition_type_generics(inp).map(Some)
   } else {
@@ -129,7 +130,7 @@ pub(super) fn eat_executable_definition_type_generics<'inp, C: GraphqlxContext<'
 fn definition_name_after<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   name: Name<C::Slice>,
-) -> PResult<'inp, DefinitionName<C::Slice>, C> {
+) -> PResult<'inp, DefinitionName<C::Slice, SimpleSpan, C::Alloc>, C> {
   let generics = if inp.at(Kind::LAngle)? {
     Some(definition_type_generics(inp)?)
   } else {
@@ -143,7 +144,7 @@ fn definition_name_after<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 pub(super) fn eat_definition_name<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Option<DefinitionName<C::Slice>>, C> {
+) -> PResult<'inp, Option<DefinitionName<C::Slice, SimpleSpan, C::Alloc>>, C> {
   match eat_name(inp)? {
     Some(name) => definition_name_after(inp, name).map(Some),
     None => Ok(None),
@@ -154,7 +155,7 @@ pub(super) fn eat_definition_name<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 pub fn definition_name<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, DefinitionName<C::Slice>, C> {
+) -> PResult<'inp, DefinitionName<C::Slice, SimpleSpan, C::Alloc>, C> {
   let name = take_name(inp)?;
   definition_name_after(inp, name)
 }
@@ -162,7 +163,7 @@ pub fn definition_name<'inp, C: GraphqlxContext<'inp>>(
 /// Parses a GraphQLx extension path with optional generic arguments.
 pub fn extension_name<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ExtensionName<C::Slice>, C> {
+) -> PResult<'inp, ExtensionName<C::Slice, SimpleSpan, C::Alloc>, C> {
   let path = path(inp)?;
   let generics = if inp.at(Kind::LAngle)? {
     Some(extension_type_generics(inp)?)
@@ -186,7 +187,7 @@ pub fn extension_name<'inp, C: GraphqlxContext<'inp>>(
 /// recovery or dispatch.
 pub fn executable_definition_name<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ExecutableDefinitionName<C::Slice>, C> {
+) -> PResult<'inp, ExecutableDefinitionName<C::Slice, SimpleSpan, C::Alloc>, C> {
   if peek_keyword(inp)? == Some(ContextualKeyword::On) {
     return Err(unexpected(inp, Expectation::FragmentName));
   }
@@ -199,7 +200,7 @@ pub fn executable_definition_name<'inp, C: GraphqlxContext<'inp>>(
 /// Parses a GraphQLx path followed by optional recursive type arguments.
 pub fn type_path<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, TypePath<C::Slice>, C> {
+) -> PResult<'inp, TypePath<C::Slice, SimpleSpan, C::Alloc>, C> {
   let path = path(inp)?;
   type_path_after(inp, path)
 }
@@ -209,7 +210,7 @@ pub fn type_path<'inp, C: GraphqlxContext<'inp>>(
 pub(super) fn relative_type_path<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   first: Name<C::Slice>,
-) -> PResult<'inp, TypePath<C::Slice>, C> {
+) -> PResult<'inp, TypePath<C::Slice, SimpleSpan, C::Alloc>, C> {
   let path = relative_path(inp, first)?;
   type_path_after(inp, path)
 }
@@ -218,8 +219,8 @@ pub(super) fn relative_type_path<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 pub(super) fn type_path_after<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-  path: Path<C::Slice>,
-) -> PResult<'inp, TypePath<C::Slice>, C> {
+  path: Path<C::Slice, SimpleSpan, C::Alloc>,
+) -> PResult<'inp, TypePath<C::Slice, SimpleSpan, C::Alloc>, C> {
   let generics = eat_type_generics(inp)?;
   let span = SimpleSpan::new(path.span().start(), inp.offset());
   Ok(TypePath::new(span, path, generics))
@@ -230,12 +231,13 @@ pub(super) fn type_path_after<'inp, C: GraphqlxContext<'inp>>(
 /// A predicate is `TypePath ':' TypePath ('&' TypePath)*`.
 pub fn where_predicate<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, WherePredicate<C::Slice>, C> {
+) -> PResult<'inp, WherePredicate<C::Slice, SimpleSpan, C::Alloc>, C> {
   let bounded_type = type_path(inp)?;
   mark(inp, Kind::Colon)?;
   let first = type_path(inp)?;
-  let mut bounds = list_of(inp, first);
+  let mut bounds = list_of(inp, first)?;
   while inp.eat(Kind::Ampersand)?.is_some() {
+    make_room(inp, &mut bounds)?;
     bounds.push(type_path(inp)?);
   }
   let span = SimpleSpan::new(bounded_type.span().start(), inp.offset());
@@ -338,10 +340,11 @@ fn where_clause_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
   place: Place,
-) -> PResult<'inp, WhereClause<C::Slice>, C> {
+) -> PResult<'inp, WhereClause<C::Slice, SimpleSpan, C::Alloc>, C> {
   let first = where_predicate(inp)?;
-  let mut predicates = list_of(inp, first);
+  let mut predicates = list_of(inp, first)?;
   while goes_on_with_a_predicate(inp, place)? {
+    make_room(inp, &mut predicates)?;
     predicates.push(where_predicate(inp)?);
   }
   Ok(WhereClause::new(inp.since(start), predicates))
@@ -354,7 +357,7 @@ fn where_clause_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 pub(super) fn eat_where_clause<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   place: Place,
-) -> PResult<'inp, Option<WhereClause<C::Slice>>, C> {
+) -> PResult<'inp, Option<WhereClause<C::Slice, SimpleSpan, C::Alloc>>, C> {
   match eat_keyword(inp, ContextualKeyword::Where)? {
     Some(keyword) => where_clause_after_keyword(inp, keyword.start(), place).map(Some),
     None => Ok(None),
@@ -367,7 +370,7 @@ pub(super) fn eat_where_clause<'inp, C: GraphqlxContext<'inp>>(
 /// leaving the next ordinary definition untouched.
 pub fn where_clause<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, WhereClause<C::Slice>, C> {
+) -> PResult<'inp, WhereClause<C::Slice, SimpleSpan, C::Alloc>, C> {
   match eat_where_clause(inp, Place::Mixed)? {
     Some(clause) => Ok(clause),
     None => Err(unexpected(inp, Expectation::Keyword("where"))),
@@ -376,37 +379,37 @@ pub fn where_clause<'inp, C: GraphqlxContext<'inp>>(
 
 graphqlx_api! {
   /// Parses one committed GraphQLx definition generic parameter.
-  S, DefinitionTypeParam<S>, definition_type_param;
+  S in A, DefinitionTypeParam<S, SimpleSpan, Type<S, SimpleSpan, A>>, definition_type_param;
 
   /// Parses one nonempty angle-delimited GraphQLx definition generic list.
-  S, DefinitionTypeGenerics<S>, definition_type_generics;
+  S in A, DefinitionTypeGenerics<S, SimpleSpan, A>, definition_type_generics;
 
   /// Parses one committed GraphQLx extension generic argument.
   S, ExtensionTypeParam<S>, extension_type_param;
 
   /// Parses one nonempty angle-delimited GraphQLx extension generic list.
-  S, ExtensionTypeGenerics<S>, extension_type_generics;
+  S in A, ExtensionTypeGenerics<S, SimpleSpan, A>, extension_type_generics;
 
   /// Parses one nonempty angle-delimited GraphQLx executable generic list.
-  S, ExecutableDefinitionTypeGenerics<S>, executable_definition_type_generics;
+  S in A, ExecutableDefinitionTypeGenerics<S, SimpleSpan, A>, executable_definition_type_generics;
 
   /// Parses a GraphQLx definition name with optional declared generic parameters.
-  S, DefinitionName<S>, definition_name;
+  S in A, DefinitionName<S, SimpleSpan, A>, definition_name;
 
   /// Parses a GraphQLx extension path with optional generic arguments.
-  S, ExtensionName<S>, extension_name;
+  S in A, ExtensionName<S, SimpleSpan, A>, extension_name;
 
   /// Parses a GraphQLx executable definition name with optional generic names.
-  S, ExecutableDefinitionName<S>, executable_definition_name;
+  S in A, ExecutableDefinitionName<S, SimpleSpan, A>, executable_definition_name;
 
   /// Parses a GraphQLx path followed by optional recursive type arguments.
-  S, TypePath<S>, type_path;
+  S in A, TypePath<S, SimpleSpan, A>, type_path;
 
   /// Parses one committed GraphQLx `where` predicate.
-  S, WherePredicate<S>, where_predicate;
+  S in A, WherePredicate<S, SimpleSpan, A>, where_predicate;
 
   /// Parses one committed GraphQLx `where` clause.
-  S, WhereClause<S>, where_clause;
+  S in A, WhereClause<S, SimpleSpan, A>, where_clause;
 }
 
 #[cfg(test)]

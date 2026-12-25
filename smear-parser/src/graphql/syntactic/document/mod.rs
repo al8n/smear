@@ -21,7 +21,7 @@ use super::{
   value::eat_string,
 };
 use crate::{
-  combinator::list,
+  combinator::{list, make_room},
   graphql::{
     ast::{
       Definition, DefinitionOrExtension, Described, DescribedDefinition, Document,
@@ -40,7 +40,7 @@ fn definition_as<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   is_described: bool,
   expected: Expectation,
-) -> PResult<'inp, Definition<C::Slice>, C> {
+) -> PResult<'inp, Definition<C::Slice, C::Alloc>, C> {
   if inp.at(Kind::LBrace)? && !is_described {
     let shorthand = selection_set(inp).map(OperationDefinition::Shorthand)?;
     return Ok(Definition::Executable(ExecutableDefinition::Operation(
@@ -85,7 +85,7 @@ fn definition_as<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Definition specification](https://spec.graphql.org/draft/#Definition).
 pub fn definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Definition<C::Slice>, C> {
+) -> PResult<'inp, Definition<C::Slice, C::Alloc>, C> {
   definition_as(inp, false, Expectation::Production("a definition"))
 }
 
@@ -100,7 +100,7 @@ pub fn definition<'inp, C: GraphqlContext<'inp>>(
 /// and [Definition specification](https://spec.graphql.org/draft/#Definition).
 pub fn described_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, DescribedDefinition<C::Slice>, C> {
+) -> PResult<'inp, DescribedDefinition<C::Slice, C::Alloc>, C> {
   let start = inp.here()?;
   let description = eat_string(inp)?;
   let expected = Expectation::Production("a definition");
@@ -117,7 +117,7 @@ pub fn described_definition<'inp, C: GraphqlContext<'inp>>(
 /// and [Type System Extension specification](https://spec.graphql.org/draft/#TypeSystemExtension).
 pub fn definition_or_extension<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, DefinitionOrExtension<C::Slice>, C> {
+) -> PResult<'inp, DefinitionOrExtension<C::Slice, C::Alloc>, C> {
   let start = inp.here()?;
   let description = eat_string(inp)?;
   if description.is_none() && peek_keyword(inp)? == Some(ContextualKeyword::Extend) {
@@ -149,10 +149,11 @@ pub fn definition_or_extension<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Document specification](https://spec.graphql.org/draft/#Document).
 pub fn document<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Document<C::Slice>, C> {
+) -> PResult<'inp, Document<C::Slice, C::Alloc>, C> {
   let start = inp.here()?;
   let mut definitions = list(inp);
   while !inp.is_end()? {
+    make_room(inp, &mut definitions)?;
     definitions.push(definition_or_extension(inp)?);
   }
   if definitions.is_empty() {
@@ -165,22 +166,22 @@ graphql_api! {
   /// Parses one full GraphQL definition.
   ///
   /// See the [GraphQL Definition specification](https://spec.graphql.org/draft/#Definition).
-  S, Definition<S>, definition;
+  S in A, Definition<S, A>, definition;
 
   /// Parses one full GraphQL definition with an optional leading description.
   ///
   /// See the [GraphQL Description specification](https://spec.graphql.org/draft/#Description).
-  S, DescribedDefinition<S>, described_definition;
+  S in A, DescribedDefinition<S, A>, described_definition;
 
   /// Parses one full GraphQL definition or type-system extension.
   ///
   /// See the [GraphQL Document specification](https://spec.graphql.org/draft/#Document).
-  S, DefinitionOrExtension<S>, definition_or_extension;
+  S in A, DefinitionOrExtension<S, A>, definition_or_extension;
 
   /// Parses a nonempty full GraphQL document.
   ///
   /// See the [GraphQL Document specification](https://spec.graphql.org/draft/#Document).
-  S, Document<S>, document;
+  S in A, Document<S, A>, document;
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
-use std::{boxed::Box, rc::Rc, sync::Arc};
+use core::alloc::Allocator;
+use std::{alloc::Global, boxed::Box, rc::Rc, sync::Arc};
 
 use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
 use tokora::{
@@ -7,7 +8,7 @@ use tokora::{
   utils::IntoComponents,
 };
 
-use crate::value::{Absent, NestNode, Nestable, Sealed, Worklist};
+use crate::value::{Absent, NestNode, Nestable, Sealed, Worklist, node_traits};
 
 pub use crate::ty::{ListType, NamedType};
 
@@ -18,14 +19,15 @@ pub use crate::ty::{ListType, NamedType};
 /// consumer's `match` whether or not they name it. It derefs to the [`ListType`] the arm used to
 /// hold directly, which is why nothing that reads one had to change; what it adds is the iterative
 /// release. Both traits are sealed.
-pub use crate::value::{Nest, NestPtr, SoleNestPtr};
+pub use crate::value::{Nest, NestPtr, NewNestPtr, SoleNestPtr};
 
 macro_rules! ty {
+  // The last two are where the containers of the tree would have their memory from, and the type that
+  // says so: an allocator of the tree's own, which is a parameter, or the heap of the program.
   ($(
     $(#[$meta:meta])*
-    $ty:ident<$name:ident>), +$(,)?
-  ) => {
-    paste::paste! {
+    $name:ident<Name $(, $alloc:ident)?>: $ty:ty, $memory:ty
+  );+ $(;)?) => {
       $(
         $(#[$meta])*
         ///
@@ -59,69 +61,82 @@ macro_rules! ty {
         /// release**, where the forwarding impls inline away and `==` is not bounded by a stack at
         /// all, and in a debug build an unchanged `{:?}` ceiling against about 6% off `clone` and
         /// 17% off `==`.
-        #[derive(Debug, Clone, PartialEq, Eq, From, IsVariant, Unwrap, TryUnwrap)]
+        #[derive(From, IsVariant, Unwrap, TryUnwrap)]
         #[unwrap(ref, ref_mut)]
         #[try_unwrap(ref, ref_mut)]
-        pub enum $name<Name> {
+        pub enum $name<Name $(, $alloc: Allocator = Global)?> {
           /// A named type referencing a schema-defined type.
           Name(NamedType<Name>),
 
           /// A list type containing elements of another type.
-          List(Nest<$ty<ListType<Self>>>),
+          List(Nest<$ty>),
         }
 
-        impl<Name> Sealed for $name<Name> {}
+        impl<Name $(, $alloc: Allocator)?> Sealed for $name<Name $(, $alloc)?> {}
 
         /// A type's children are types, so neither carrier lane exists on this enum: an object
         /// field and a map entry are *value* carriers, and this dialect's type grammar has no map
         /// at all.
-        impl<Name> NestNode for $name<Name> {
+        impl<Name $(, $alloc: Allocator)?> NestNode for $name<Name $(, $alloc)?> {
           type Field = Absent<Self>;
           type Entry = Absent<Self>;
         }
 
-        impl<Name> Nestable for $name<Name> {
+        impl<Name $(, $alloc: Allocator)?> Nestable for $name<Name $(, $alloc)?> {
           /// The type tree: rank 1. It holds no value node and no selection.
           const RANK: u8 = 1;
 
           type Node = Self;
+          type Alloc = $memory;
 
+          /// No container is ever handed over: a type nests through its pointer alone.
           #[inline]
-          fn unlink(&mut self, worklist: &mut Worklist<Self>) {
-            match self {
-              // Holds no type of this crate's own. What it does hold is `Name` — at the crate's own
-              // instantiation a source-slice name, and at a caller's whatever the caller chose,
-              // including a node this loop cannot reach (al8n/smear#176).
-              Self::Name(_) => {}
-              // Nothing is handed over only when the pointer is shared and another owner remains,
-              // which is the one case with nothing below it to unlink yet. A chain of these arms
-              // runs through the worklist's register, so releasing one allocates nothing at any
-              // depth.
-              Self::List(nest) => {
-                if let Some(list) = nest.take() {
-                  worklist.push(list.into_components().ty);
-                }
-              }
+          fn unlink(&mut self, _worklist: &mut Worklist<Self>) {
+            loop {
+              let child = match self {
+                // Holds no type of this crate's own. What it does hold is `Name` — at the crate's own
+                // instantiation a source-slice name, and at a caller's whatever the caller chose,
+                // including a node this loop cannot reach (al8n/smear#176).
+                Self::Name(_) => return,
+                // There is none only when the pointer is shared and another owner remains, which is
+                // the one case with nothing below it to release yet.
+                Self::List(nest) => match nest.take() {
+                  Some(list) => list.into_components().ty,
+                  None => return,
+                },
+              };
+              *self = child;
             }
           }
+
+          #[inline]
+          fn keep(&mut self, _worklist: &mut Worklist<Self>) {}
         }
 
-        impl<Name> Sealed for ListType<$name<Name>> {}
+        impl<Name $(, $alloc: Allocator)?> Sealed for ListType<$name<Name $(, $alloc)?>> {}
 
         /// The pointee side of the same walk: a list carrier is a span, an element and `required`,
         /// and only the element, its `ty`, holds a type.
-        impl<Name> Nestable for ListType<$name<Name>> {
+        impl<Name $(, $alloc: Allocator)?> Nestable for ListType<$name<Name $(, $alloc)?>> {
           /// The type tree: rank 1. It holds no value node and no selection.
           const RANK: u8 = 1;
 
-          type Node = $name<Name>;
+          type Node = $name<Name $(, $alloc)?>;
+          type Alloc = $memory;
 
           #[inline]
-          fn unlink(&mut self, worklist: &mut Worklist<$name<Name>>) {
+          fn unlink(&mut self, worklist: &mut Worklist<$name<Name $(, $alloc)?>>) {
             self.ty_mut().unlink(worklist);
+          }
+
+          #[inline]
+          fn keep(&mut self, worklist: &mut Worklist<$name<Name $(, $alloc)?>>) {
+            self.ty_mut().keep(worklist);
           }
         }
 
+        /// The pointer comes from the heap of the program. One in another memory is made there, and stands
+        /// in the arm by [`Nest::from_pointer`].
         impl<Name> From<ListType<Self>> for $name<Name> {
           #[inline]
           fn from(ty: ListType<Self>) -> Self {
@@ -129,7 +144,7 @@ macro_rules! ty {
           }
         }
 
-        impl<Name> AsSpan<Span> for $name<Name> {
+        impl<Name $(, $alloc: Allocator)?> AsSpan<Span> for $name<Name $(, $alloc)?> {
           #[inline]
           fn as_span(&self) -> &Span {
             match self {
@@ -139,7 +154,7 @@ macro_rules! ty {
           }
         }
 
-        impl<Name> IntoSpan<Span> for $name<Name> {
+        impl<Name $(, $alloc: Allocator)?> IntoSpan<Span> for $name<Name $(, $alloc)?> {
           #[inline]
           fn into_span(self) -> Span {
             match self {
@@ -149,7 +164,7 @@ macro_rules! ty {
           }
         }
 
-        impl<Name> $name<Name> {
+        impl<Name $(, $alloc: Allocator)?> $name<Name $(, $alloc)?> {
           /// Returns whether this type reference is non-null.
           #[inline]
           pub fn required(&self) -> bool {
@@ -160,15 +175,23 @@ macro_rules! ty {
           }
         }
       )*
-    }
   };
 }
 
 ty!(
   /// GraphQL type using `Box` for recursive list types.
-  Box<Type>,
+  Type<Name, A>: Box<ListType<Self>, A>, A;
   /// GraphQL type using `Rc` for recursive list types with reference counting.
-  Rc<RcType>,
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  RcType<Name>: Rc<ListType<Self>>, Global;
   /// GraphQL type using `Arc` for recursive list types with atomic reference counting.
-  Arc<ArcType>,
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  ArcType<Name>: Arc<ListType<Self>>, Global;
+);
+
+node_traits!(
+  Type<Name, A>,
+  [Name] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { enum Name, List }
 );

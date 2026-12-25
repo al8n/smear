@@ -72,14 +72,29 @@ impl<Name, Value: crate::value::Nestable, Span> crate::value::Nestable
   const RANK: u8 = Value::RANK;
 
   type Node = Value::Node;
+  type Alloc = Value::Alloc;
 
   #[inline]
   fn unlink(&mut self, worklist: &mut crate::value::Worklist<Self::Node>) {
-    // `Value` is the only `Nestable` slot, so it is the only one the walk can take, and a field
-    // forwards to it rather than costing the worklist an entry of its own. `Name` and `Span` are
-    // released with the field, which is why `ObjectField::new` makes both a `Leaf`: whatever a caller
-    // chose for them has declared that its own release reaches no node (al8n/smear#176).
+    // `Value` is the only `Nestable` slot, so it is the only one that hands something over. `Name` and
+    // `Span` are released with the field, which is why `ObjectField::new` makes both a `Leaf`:
+    // whatever a caller chose for them has declared that its own release reaches no node
+    // (al8n/smear#176).
     self.value.unlink(worklist);
+  }
+
+  #[inline]
+  fn keep(&mut self, worklist: &mut crate::value::Worklist<Self::Node>) {
+    self.value.keep(worklist);
+  }
+
+  #[inline]
+  fn keeping(self, worklist: &mut crate::value::Worklist<Self::Node>) -> Self {
+    Self {
+      span: self.span,
+      name: self.name,
+      value: self.value.keeping(worklist),
+    }
   }
 }
 
@@ -122,6 +137,12 @@ impl<Name, Value, Span, Container> Object<Name, Value, Span, Container> {
   where
     Span: crate::value::Leaf,
   {
+    Self::from_parts(span, fields)
+  }
+
+  /// The same with a span that comes out of another node, so that its obligation was taken there.
+  #[inline]
+  pub(crate) const fn from_parts(span: Span, fields: Container) -> Self {
     Self {
       span,
       fields,

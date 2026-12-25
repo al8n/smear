@@ -26,7 +26,7 @@ use super::{
   value::{default_value, eat_string},
 };
 use crate::{
-  combinator::{Enclosed, enclosed, list},
+  combinator::{Enclosed, enclosed, list, make_room},
   graphqlx::{
     ast::{
       Constrained, DescribedExecutableDefinition, DescribedVariableDefinition,
@@ -84,7 +84,7 @@ fn refuse_described_shorthand<'inp, C: GraphqlxContext<'inp>>(
 /// Parses a variable definition behind its description.
 fn variable_definition_core<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, VariableDefinition<C::Slice>, C> {
+) -> PResult<'inp, VariableDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = take(inp, Kind::Dollar, Expectation::Dollar)?.start();
   let name = take_name(inp)?;
   let variable = VariableValue::new(inp.since(start), name);
@@ -109,7 +109,7 @@ fn variable_definition_core<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
 pub fn variable_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, DescribedVariableDefinition<C::Slice>, C> {
+) -> PResult<'inp, DescribedVariableDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let description = eat_string(inp)?;
   let definition = variable_definition_core(inp)?;
@@ -128,7 +128,7 @@ pub fn variable_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
 pub fn variables_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, VariablesDefinition<C::Slice>, C> {
+) -> PResult<'inp, VariablesDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   if !inp.at(Kind::LParen)? {
     return Ok(VariablesDefinition::new(inp.since(inp.offset()), list(inp)));
   }
@@ -150,7 +150,14 @@ pub fn variables_definition<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 fn constrained_selection_set<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Constrained<SelectionSet<C::Slice>, WhereClause<C::Slice>>, C> {
+) -> PResult<
+  'inp,
+  Constrained<
+    SelectionSet<C::Slice, SimpleSpan, C::Alloc>,
+    WhereClause<C::Slice, SimpleSpan, C::Alloc>,
+  >,
+  C,
+> {
   let where_clause = eat_where_clause(inp, Place::Mixed)?;
   let set = selection_set(inp)?;
   let start = match &where_clause {
@@ -165,7 +172,7 @@ fn constrained_selection_set<'inp, C: GraphqlxContext<'inp>>(
 fn named_operation_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   operation_type: OperationType,
-) -> PResult<'inp, OperationDefinition<C::Slice>, C> {
+) -> PResult<'inp, OperationDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = operation_type.span().start();
   let name = eat_definition_name(inp)?;
   let variables = if inp.at(Kind::LParen)? {
@@ -206,7 +213,7 @@ pub fn operation_type<'inp, C: GraphqlxContext<'inp>>(
 fn fragment_definition_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, FragmentDefinition<C::Slice>, C> {
+) -> PResult<'inp, FragmentDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let implementation_generics = eat_executable_definition_type_generics(inp)?;
   let name = executable_definition_name(inp)?;
   let header = ExecutableDefinitionHeader::new(inp.since(start), implementation_generics, name);
@@ -227,7 +234,7 @@ fn fragment_definition_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 pub(super) fn eat_executable_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Option<ExecutableDefinition<C::Slice>>, C> {
+) -> PResult<'inp, Option<ExecutableDefinition<C::Slice, SimpleSpan, C::Alloc>>, C> {
   Ok(Some(match inp.peek()? {
     Some(Kind::LBrace) => {
       ExecutableDefinition::Operation(OperationDefinition::Shorthand(selection_set(inp)?))
@@ -255,7 +262,7 @@ pub(super) fn eat_executable_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Operation Definition specification](https://spec.graphql.org/draft/#OperationDefinition).
 pub fn operation_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, OperationDefinition<C::Slice>, C> {
+) -> PResult<'inp, OperationDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   if inp.at(Kind::LBrace)? {
     return selection_set(inp).map(OperationDefinition::Shorthand);
   }
@@ -276,7 +283,7 @@ pub fn operation_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Fragment Definition specification](https://spec.graphql.org/draft/#FragmentDefinition).
 pub fn fragment_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, FragmentDefinition<C::Slice>, C> {
+) -> PResult<'inp, FragmentDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = take_keyword(inp, ContextualKeyword::Fragment)?.start();
   fragment_definition_after_keyword(inp, start)
 }
@@ -284,7 +291,7 @@ pub fn fragment_definition<'inp, C: GraphqlxContext<'inp>>(
 /// Parses one executable definition without a leading description.
 fn executable_definition_core<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ExecutableDefinition<C::Slice>, C> {
+) -> PResult<'inp, ExecutableDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   match eat_executable_definition(inp)? {
     Some(definition) => Ok(definition),
     None => Err(unexpected(
@@ -305,7 +312,7 @@ fn executable_definition_core<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition).
 pub fn executable_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, DescribedExecutableDefinition<C::Slice>, C> {
+) -> PResult<'inp, DescribedExecutableDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let description = eat_string(inp)?;
   if description.is_some() {
@@ -327,7 +334,7 @@ pub fn executable_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition).
 pub fn use_or_executable_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, UseOrExecutableDefinition<C::Slice>, C> {
+) -> PResult<'inp, UseOrExecutableDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let description = eat_string(inp)?;
   let definition = if description.is_some() {
@@ -364,10 +371,11 @@ pub fn use_or_executable_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition).
 pub fn executable_document<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ExecutableDocument<C::Slice>, C> {
+) -> PResult<'inp, ExecutableDocument<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let mut definitions = list(inp);
   while !inp.is_end()? {
+    make_room(inp, &mut definitions)?;
     definitions.push(use_or_executable_definition(inp)?);
   }
   if definitions.is_empty() {
@@ -383,7 +391,7 @@ graphqlx_api! {
   /// Parses a GraphQLx variable definition without its optional description.
   ///
   /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
-  S, VariableDefinition<S>, variable_definition_core;
+  S in A, VariableDefinition<S, SimpleSpan, A>, variable_definition_core;
 
   /// Parses a GraphQLx variable definition with its optional description.
   ///
@@ -391,21 +399,21 @@ graphqlx_api! {
   /// Directives[Const]?`.
   ///
   /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
-  S, DescribedVariableDefinition<S>, variable_definition;
+  S in A, DescribedVariableDefinition<S, SimpleSpan, A>, variable_definition;
 
   /// Parses optional GraphQLx variable definitions.
   ///
   /// An absent `(` yields an empty zero-width collection.
   ///
   /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
-  S, VariablesDefinition<S>, variables_definition;
+  S in A, VariablesDefinition<S, SimpleSpan, A>, variables_definition;
 
   /// Parses a GraphQLx operation definition.
   ///
   /// Named operations may use GraphQLx generics and `where` constraints.
   ///
   /// See the [GraphQL Operation Definition specification](https://spec.graphql.org/draft/#OperationDefinition).
-  S, OperationDefinition<S>, operation_definition;
+  S in A, OperationDefinition<S, SimpleSpan, A>, operation_definition;
 
   /// Parses a GraphQLx fragment definition.
   ///
@@ -413,12 +421,12 @@ graphqlx_api! {
   /// and qualified type-path syntax.
   ///
   /// See the [GraphQL Fragment Definition specification](https://spec.graphql.org/draft/#FragmentDefinition).
-  S, FragmentDefinition<S>, fragment_definition;
+  S in A, FragmentDefinition<S, SimpleSpan, A>, fragment_definition;
 
   /// Parses one GraphQLx executable definition without an optional description.
   ///
   /// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition).
-  S, ExecutableDefinition<S>, executable_definition_core;
+  S in A, ExecutableDefinition<S, SimpleSpan, A>, executable_definition_core;
 
   /// Parses one GraphQLx executable definition with an optional description.
   ///
@@ -426,14 +434,14 @@ graphqlx_api! {
   /// slot and is refused once one was read.
   ///
   /// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition).
-  S, DescribedExecutableDefinition<S>, executable_definition;
+  S in A, DescribedExecutableDefinition<S, SimpleSpan, A>, executable_definition;
 
   /// Parses one GraphQLx executable definition or `use` item.
   ///
   /// `use` is a GraphQLx extension.
   ///
   /// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition).
-  S, UseOrExecutableDefinition<S>, use_or_executable_definition;
+  S in A, UseOrExecutableDefinition<S, SimpleSpan, A>, use_or_executable_definition;
 
   /// Parses a nonempty GraphQLx executable document.
   ///
@@ -441,7 +449,7 @@ graphqlx_api! {
   /// ordinary GraphQL.
   ///
   /// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition).
-  S, ExecutableDocument<S>, executable_document;
+  S in A, ExecutableDocument<S, SimpleSpan, A>, executable_document;
 }
 
 impl OperationType {

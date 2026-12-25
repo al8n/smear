@@ -1,31 +1,33 @@
 //! GraphQLx selection and field AST aliases.
 
+use core::alloc::Allocator;
 use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
+use std::alloc::Global;
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
 };
 
 use super::{Arguments, Directives, FragmentTypePath, Name, Nested, Type, TypePath};
-use crate::value::{Absent, NestNode, Nestable, Sealed, Worklist};
+use crate::value::{Absent, NestNode, Nestable, Sealed, Worklist, node_traits};
 
 /// A GraphQLx field alias (`Name :`).
 pub type Alias<S, Span = SimpleSpan> = crate::selection::Alias<Name<S, Span>, Span>;
 
 /// A GraphQLx fragment type condition with a path and optional type arguments.
-pub type TypeCondition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  crate::selection::TypeCondition<TypePath<S, Span, Ty>, Span>;
+pub type TypeCondition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  crate::selection::TypeCondition<TypePath<S, Span, A, Ty>, Span>;
 
 /// A named GraphQLx fragment spread with a path and optional type arguments.
-pub type FragmentSpread<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  crate::selection::FragmentSpread<FragmentTypePath<S, Span, Ty>, Directives<S, Span>, Span>;
+pub type FragmentSpread<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  crate::selection::FragmentSpread<FragmentTypePath<S, Span, A, Ty>, Directives<S, Span, A>, Span>;
 
 /// An inline GraphQLx fragment.
-pub type InlineFragment<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type InlineFragment<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::selection::InlineFragment<
-    TypeCondition<S, Span, Ty>,
-    Directives<S, Span>,
-    SelectionSet<S, Span>,
+    TypeCondition<S, Span, A, Ty>,
+    Directives<S, Span, A>,
+    SelectionSet<S, Span, A>,
     Span,
   >;
 
@@ -37,24 +39,35 @@ pub type InlineFragment<S, Span = SimpleSpan, Ty = Type<S, Span>> =
 /// carriers need is public — built something whose `Drop` glue descended one native frame per level
 /// and aborted the process on the way out. [`Nested`]'s own documentation states the mechanism and
 /// what it does and does not cover.
-pub type SelectionSet<S, Span = SimpleSpan, Container = Nested<Selection<S, Span>>> =
-  crate::selection::SelectionSet<Selection<S, Span>, Span, Container>;
+pub type SelectionSet<
+  S,
+  Span = SimpleSpan,
+  A = Global,
+  Container = Nested<Selection<S, Span, A>, A>,
+> = crate::selection::SelectionSet<Selection<S, Span, A>, Span, Container>;
 
 /// A GraphQLx selection.
-#[derive(Debug, Clone, PartialEq, Eq, From, IsVariant, TryUnwrap, Unwrap)]
+#[derive(From, IsVariant, TryUnwrap, Unwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
 #[non_exhaustive]
-pub enum Selection<S, Span = SimpleSpan> {
+pub enum Selection<S, Span = SimpleSpan, A: Allocator = Global> {
   /// A field selection.
-  Field(Field<S, Span>),
+  Field(Field<S, Span, A>),
   /// A named fragment spread.
-  FragmentSpread(FragmentSpread<S, Span>),
+  FragmentSpread(FragmentSpread<S, Span, A>),
   /// An inline fragment.
-  InlineFragment(InlineFragment<S, Span>),
+  InlineFragment(InlineFragment<S, Span, A>),
 }
 
-impl<S, Span> Sealed for Selection<S, Span> {}
+node_traits!(
+  Selection<S, Span, A>,
+  [S, Span] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { enum Field, FragmentSpread, InlineFragment }
+);
+
+impl<S, Span, A: Allocator> Sealed for Selection<S, Span, A> {}
 
 /// How the release reaches a selection's children.
 ///
@@ -94,25 +107,41 @@ const _: () = assert!(
   "a selection drops a type condition in place, so the type tree must rank below the selection tree",
 );
 
-impl<S, Span> Nestable for Selection<S, Span> {
+impl<S, Span, A: Allocator> Nestable for Selection<S, Span, A> {
   /// The selection tree: rank 2. It drops value nodes (arguments, directives) and, in
   /// GraphQLx, a type node (a type condition) in place — see the assertions above.
   const RANK: u8 = 2;
 
   type Node = Self;
+  type Alloc = A;
 
   #[inline]
   fn unlink(&mut self, worklist: &mut Worklist<Self>) {
     match self {
       Self::Field(field) => {
         if let Some(set) = field.selection_set_mut() {
-          worklist.adopt(set.selections_mut().take());
+          worklist.adopt(set.selections_mut());
         }
       }
       // A spread names a fragment; the selections it stands for are the fragment definition's.
       Self::FragmentSpread(_) => {}
       Self::InlineFragment(fragment) => {
-        worklist.adopt(fragment.selection_set_mut().selections_mut().take());
+        worklist.adopt(fragment.selection_set_mut().selections_mut());
+      }
+    }
+  }
+
+  #[inline]
+  fn keep(&mut self, worklist: &mut Worklist<Self>) {
+    match self {
+      Self::Field(field) => {
+        if let Some(set) = field.selection_set_mut() {
+          worklist.leave(set.selections_mut());
+        }
+      }
+      Self::FragmentSpread(_) => {}
+      Self::InlineFragment(fragment) => {
+        worklist.leave(fragment.selection_set_mut().selections_mut());
       }
     }
   }
@@ -120,12 +149,12 @@ impl<S, Span> Nestable for Selection<S, Span> {
 
 /// A selection's children are selections, and a selection set holds them directly. Neither carrier
 /// lane exists here: an object field and a map entry are *value* carriers.
-impl<S, Span> NestNode for Selection<S, Span> {
+impl<S, Span, A: Allocator> NestNode for Selection<S, Span, A> {
   type Field = Absent<Self>;
   type Entry = Absent<Self>;
 }
 
-impl<S, Span> Selection<S, Span> {
+impl<S, Span, A: Allocator> Selection<S, Span, A> {
   /// Returns the complete selection span.
   #[inline]
   pub const fn span(&self) -> &Span {
@@ -137,14 +166,14 @@ impl<S, Span> Selection<S, Span> {
   }
 }
 
-impl<S, Span> AsSpan<Span> for Selection<S, Span> {
+impl<S, Span, A: Allocator> AsSpan<Span> for Selection<S, Span, A> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S, Span> IntoSpan<Span> for Selection<S, Span> {
+impl<S, Span, A: Allocator> IntoSpan<Span> for Selection<S, Span, A> {
   #[inline]
   fn into_span(self) -> Span {
     match self {
@@ -156,11 +185,11 @@ impl<S, Span> IntoSpan<Span> for Selection<S, Span> {
 }
 
 /// A GraphQLx field (`Alias? Name Arguments? Directives? SelectionSet?`).
-pub type Field<S, Span = SimpleSpan> = crate::selection::Field<
+pub type Field<S, Span = SimpleSpan, A = Global> = crate::selection::Field<
   Alias<S, Span>,
   Name<S, Span>,
-  Arguments<S, Span>,
-  Directives<S, Span>,
-  SelectionSet<S, Span>,
+  Arguments<S, Span, A>,
+  Directives<S, Span, A>,
+  SelectionSet<S, Span, A>,
   Span,
 >;

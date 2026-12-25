@@ -24,7 +24,7 @@ pub fn root_operation_type_definition<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Root Operation Types Definition specification](https://spec.graphql.org/draft/#RootOperationTypesDefinition).
 pub fn root_operation_types_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, RootOperationTypesDefinition<C::Slice>, C> {
+) -> PResult<'inp, RootOperationTypesDefinition<C::Slice, C::Alloc>, C> {
   let (span, definitions) = nonempty::<C, Brace, _>(
     inp,
     Expectation::OperationType,
@@ -41,7 +41,7 @@ pub fn root_operation_types_definition<'inp, C: GraphqlContext<'inp>>(
 pub(super) fn schema_after_keyword<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, SchemaDefinition<C::Slice>, C> {
+) -> PResult<'inp, SchemaDefinition<C::Slice, C::Alloc>, C> {
   let directives = eat_const_directives(inp)?;
   if !inp.at(Kind::LBrace)? {
     return Err(unexpected(inp, Expectation::LBrace));
@@ -56,7 +56,7 @@ pub(super) fn schema_after_keyword<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
 pub fn schema_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, SchemaDefinition<C::Slice>, C> {
+) -> PResult<'inp, SchemaDefinition<C::Slice, C::Alloc>, C> {
   let start = take_keyword(inp, ContextualKeyword::Schema)?.start();
   schema_after_keyword(inp, start)
 }
@@ -70,10 +70,10 @@ graphql_api! {
   /// Parses a nonempty SDL root-operation-types definition.
   ///
   /// See the [GraphQL Root Operation Types Definition specification](https://spec.graphql.org/draft/#RootOperationTypesDefinition).
-  S, RootOperationTypesDefinition<S>, root_operation_types_definition;
+  S in A, RootOperationTypesDefinition<S, A>, root_operation_types_definition;
 
   /// Parses a schema definition.
   ///
   /// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
-  S, SchemaDefinition<S>, schema_definition;
+  S in A, SchemaDefinition<S, A>, schema_definition;
 }

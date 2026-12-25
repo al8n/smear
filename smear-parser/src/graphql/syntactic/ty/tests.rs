@@ -120,7 +120,7 @@ fn type_graphql_does_not_require_equivalent() {
   #[allow(dead_code)]
   fn parse_type_slice<'inp, C, TypeSlice>(
     inp: &mut GraphqlInput<'inp, C>,
-  ) -> PResult<'inp, AstType<Name<TypeSlice>>, C>
+  ) -> PResult<'inp, AstType<Name<TypeSlice>, C::Alloc>, C>
   where
     C: GraphqlContext<'inp, Slice = TypeSlice>,
     TypeSlice: tokora::Slice<'inp> + Clone + 'inp + crate::value::Leaf,

@@ -894,7 +894,7 @@ fn expectation_from_tokora(expected: Option<Expected<'_, SyntacticTokenKind>>) -
 
 impl<'a, S, Lang: ?Sized>
   From<TokUnexpectedToken<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>>
-  for GraphqlxErrors<S>
+  for GraphqlxError<S>
 {
   #[inline]
   fn from(err: TokUnexpectedToken<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>) -> Self {
@@ -902,18 +902,14 @@ impl<'a, S, Lang: ?Sized>
     match found {
       Some(token) => {
         GraphqlxError::unexpected_token(token.kind(), expectation_from_tokora(expected), span)
-          .into()
       }
-      None => {
-        GraphqlxError::maybe_unexpected_token(None, expectation_from_tokora(expected), span).into()
-      }
+      None => GraphqlxError::maybe_unexpected_token(None, expectation_from_tokora(expected), span),
     }
   }
 }
 
 impl<'a, S, Lang: ?Sized>
-  From<SeparatedError<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>>
-  for GraphqlxErrors<S>
+  From<SeparatedError<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>> for GraphqlxError<S>
 {
   #[inline]
   fn from(err: SeparatedError<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>) -> Self {
@@ -923,7 +919,7 @@ impl<'a, S, Lang: ?Sized>
 
 impl<'a, S, At: Edge, Lang: ?Sized>
   From<UnexpectedSeparator<'a, SyntacticToken<S>, SyntacticTokenKind, Span, At, Lang>>
-  for GraphqlxErrors<S>
+  for GraphqlxError<S>
 {
   #[inline]
   fn from(
@@ -935,7 +931,7 @@ impl<'a, S, At: Edge, Lang: ?Sized>
 }
 
 impl<S, Kind: Clone, At: Position, Lang: ?Sized> From<MissingSeparator<'_, Kind, usize, At, Lang>>
-  for GraphqlxErrors<S>
+  for GraphqlxError<S>
 {
   #[inline]
   fn from(err: MissingSeparator<'_, Kind, usize, At, Lang>) -> Self {
@@ -944,7 +940,7 @@ impl<S, Kind: Clone, At: Position, Lang: ?Sized> From<MissingSeparator<'_, Kind,
   }
 }
 
-impl<S, Kind: Clone, Lang: ?Sized> From<MissingToken<'_, Kind, usize, Lang>> for GraphqlxErrors<S> {
+impl<S, Kind: Clone, Lang: ?Sized> From<MissingToken<'_, Kind, usize, Lang>> for GraphqlxError<S> {
   #[inline]
   fn from(err: MissingToken<'_, Kind, usize, Lang>) -> Self {
     let offset = err.offset();
@@ -952,11 +948,10 @@ impl<S, Kind: Clone, Lang: ?Sized> From<MissingToken<'_, Kind, usize, Lang>> for
       Span::new(offset, offset),
       ErrorData::Other(std::borrow::Cow::Borrowed("missing token")),
     )
-    .into()
   }
 }
 
-impl<S, Lang: ?Sized> From<MissingSyntax<usize, Lang>> for GraphqlxErrors<S> {
+impl<S, Lang: ?Sized> From<MissingSyntax<usize, Lang>> for GraphqlxError<S> {
   #[inline]
   fn from(err: MissingSyntax<usize, Lang>) -> Self {
     let offset = err.offset();
@@ -964,40 +959,36 @@ impl<S, Lang: ?Sized> From<MissingSyntax<usize, Lang>> for GraphqlxErrors<S> {
       Span::new(offset, offset),
       ErrorData::Other(std::borrow::Cow::Borrowed("missing syntax")),
     )
-    .into()
   }
 }
 
-impl<S, Lang: ?Sized> From<FullContainer<Span, Lang>> for GraphqlxErrors<S> {
+impl<S, Lang: ?Sized> From<FullContainer<Span, Lang>> for GraphqlxError<S> {
   #[inline]
   fn from(err: FullContainer<Span, Lang>) -> Self {
     GraphqlxError::new(
       *err.span(),
       ErrorData::Other(std::borrow::Cow::Borrowed("container full")),
     )
-    .into()
   }
 }
 
-impl<S, Lang: ?Sized> From<TooFew<Span, Lang>> for GraphqlxErrors<S> {
+impl<S, Lang: ?Sized> From<TooFew<Span, Lang>> for GraphqlxError<S> {
   #[inline]
   fn from(err: TooFew<Span, Lang>) -> Self {
     GraphqlxError::new(
       err.span(),
       ErrorData::Other(std::borrow::Cow::Borrowed("too few elements")),
     )
-    .into()
   }
 }
 
-impl<S, Lang: ?Sized> From<TooMany<Span, Lang>> for GraphqlxErrors<S> {
+impl<S, Lang: ?Sized> From<TooMany<Span, Lang>> for GraphqlxError<S> {
   #[inline]
   fn from(err: TooMany<Span, Lang>) -> Self {
     GraphqlxError::new(
       err.span(),
       ErrorData::Other(std::borrow::Cow::Borrowed("too many elements")),
     )
-    .into()
   }
 }
 
@@ -1007,16 +998,16 @@ impl<S, Lang: ?Sized> From<TooMany<Span, Lang>> for GraphqlxErrors<S> {
 // It routes on the flag. `is_terminal()` is the one bit that keeps a scanner stop distinguishable
 // from an end of input: the offset is the same either way.
 impl<S, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<usize, Lang, Set>>
-  for GraphqlxErrors<S>
+  for GraphqlxError<S>
 {
   #[inline]
   fn from(err: UnexpectedEot<usize, Lang, Set>) -> Self {
     let offset = err.offset();
     let span = Span::new(offset, offset);
     if err.is_terminal() {
-      GraphqlxError::terminal_end_of_input(span).into()
+      GraphqlxError::terminal_end_of_input(span)
     } else {
-      GraphqlxError::maybe_unexpected_token(None, Expectation::Unspecified, span).into()
+      GraphqlxError::maybe_unexpected_token(None, Expectation::Unspecified, span)
     }
   }
 }
@@ -1027,46 +1018,45 @@ impl<S, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<usize, Lang, Set>
 // finds a term missing; the table writes no non-associative operator and no zero-token one; and
 // the bare mode stacks nothing. A missing operand routes on its terminal mark as the end of input
 // above does, and a full stack is terminal for every value, as tokora classifies it.
-impl<S, Lang: ?Sized> From<UnexpectedEoLhs<usize, Lang>> for GraphqlxErrors<S> {
+impl<S, Lang: ?Sized> From<UnexpectedEoLhs<usize, Lang>> for GraphqlxError<S> {
   #[inline]
   fn from(err: UnexpectedEoLhs<usize, Lang>) -> Self {
     missing_operand(err.offset(), err.is_terminal())
   }
 }
 
-impl<S, Lang: ?Sized> From<UnexpectedEoRhs<usize, Lang>> for GraphqlxErrors<S> {
+impl<S, Lang: ?Sized> From<UnexpectedEoRhs<usize, Lang>> for GraphqlxError<S> {
   #[inline]
   fn from(err: UnexpectedEoRhs<usize, Lang>) -> Self {
     missing_operand(err.offset(), err.is_terminal())
   }
 }
 
-impl<S, Lang: ?Sized> From<NonAssociativeChain<usize, Lang>> for GraphqlxErrors<S> {
+impl<S, Lang: ?Sized> From<NonAssociativeChain<usize, Lang>> for GraphqlxError<S> {
   #[inline]
   fn from(err: NonAssociativeChain<usize, Lang>) -> Self {
     let offset = err.offset();
     GraphqlxError::maybe_unexpected_token(None, Expectation::Unspecified, Span::new(offset, offset))
-      .into()
   }
 }
 
-impl<S, Lang: ?Sized> From<PrattStackFull<usize, Lang>> for GraphqlxErrors<S> {
+impl<S, Lang: ?Sized> From<PrattStackFull<usize, Lang>> for GraphqlxError<S> {
   #[inline]
   fn from(err: PrattStackFull<usize, Lang>) -> Self {
     let offset = err.offset();
-    GraphqlxError::terminal_end_of_input(Span::new(offset, offset)).into()
+    GraphqlxError::terminal_end_of_input(Span::new(offset, offset))
   }
 }
 
 /// An operand the expression driver found missing at `offset`: the end of input that stands in
 /// for a scanner's stop where `terminal` holds, and otherwise a refusal against a constant value.
 #[inline]
-fn missing_operand<S>(offset: usize, terminal: bool) -> GraphqlxErrors<S> {
+fn missing_operand<S>(offset: usize, terminal: bool) -> GraphqlxError<S> {
   let span = Span::new(offset, offset);
   if terminal {
-    GraphqlxError::terminal_end_of_input(span).into()
+    GraphqlxError::terminal_end_of_input(span)
   } else {
-    GraphqlxError::maybe_unexpected_token(None, Expectation::ConstInputValue, span).into()
+    GraphqlxError::maybe_unexpected_token(None, Expectation::ConstInputValue, span)
   }
 }
 
@@ -1084,20 +1074,19 @@ where
 // the pair is discriminated at run time on `name_ref` rather than by a `From` impl per
 // pair; `Delimiter` is generic, so the catch-all arm is mandatory. GraphQLx opens all four
 // built-in pairs, so the catch-all only covers a user-defined pair the grammar never uses.
-impl<S, Delimiter, Lang: ?Sized> From<TokoraUnclosed<Delimiter, Span, Lang>> for GraphqlxErrors<S> {
+impl<S, Delimiter, Lang: ?Sized> From<TokoraUnclosed<Delimiter, Span, Lang>> for GraphqlxError<S> {
   #[inline]
   fn from(err: TokoraUnclosed<Delimiter, Span, Lang>) -> Self {
     let span = err.span();
     match err.name_ref() {
-      "[]" => GraphqlxError::unclosed_list(span).into(),
-      "()" => GraphqlxError::unclosed_parentheses(span).into(),
-      "{}" => GraphqlxError::unclosed_object(span).into(),
-      "<>" => GraphqlxError::unclosed_angle(span).into(),
+      "[]" => GraphqlxError::unclosed_list(span),
+      "()" => GraphqlxError::unclosed_parentheses(span),
+      "{}" => GraphqlxError::unclosed_object(span),
+      "<>" => GraphqlxError::unclosed_angle(span),
       _ => GraphqlxError::new(
         span,
         ErrorData::Other(std::borrow::Cow::Borrowed("unclosed delimiter")),
-      )
-      .into(),
+      ),
     }
   }
 }
@@ -1106,10 +1095,11 @@ impl<S, Delimiter, Lang: ?Sized> From<TokoraUnclosed<Delimiter, Span, Lang>> for
 // with is a `Failure`, which keeps a stop apart from an error of the text.
 //
 // `TerminalEndOfInput` is the word for whatever ended the reading and no further text clears: a
-// limit of the lexer's, whose own error went to the emitter, a budget of items, a parse that does
-// not advance or that the caller stopped. A budget of levels has a variant of its own. Only a source
-// that is not whole goes on with more text, so it ends here as any short document does.
-impl<S> From<Halt<usize>> for GraphqlxErrors<S> {
+// limit of the lexer's, whose own error went to the emitter, a budget of items, memory that was
+// refused, a parse that does not advance or that the caller stopped. A budget of levels has a variant
+// of its own. Only a source that is not whole goes on with more text, so it ends here as any short
+// document does.
+impl<S> From<Halt<usize>> for GraphqlxError<S> {
   #[inline]
   fn from(halt: Halt<usize>) -> Self {
     let at = *halt.at();
@@ -1119,7 +1109,6 @@ impl<S> From<Halt<usize>> for GraphqlxErrors<S> {
       Halt::Depth { .. } => GraphqlxError::nesting_limit_exceeded(span),
       _ => GraphqlxError::terminal_end_of_input(span),
     }
-    .into()
   }
 }
 
@@ -1160,25 +1149,56 @@ impl<S> From<Halt<usize>> for GraphqlxErrors<S> {
 // byte zero, which is a position the error is not at; a `State` error minted through
 // `From<StateError> for LexerErrors` genuinely carries `0..0`, and that is the value's own
 // statement rather than this conversion's.
-impl<S, Char, StateError> From<LexerErrors<Char, StateError>> for GraphqlxErrors<S> {
+impl<S, Char, StateError> From<LexerErrors<Char, StateError>> for GraphqlxError<S> {
   #[inline]
   fn from(err: LexerErrors<Char, StateError>) -> Self {
     let Some(first) = err.iter().next() else {
       return GraphqlxError::new(
         Span::new(0, 0),
         ErrorData::Other(std::borrow::Cow::Borrowed("lexer error")),
-      )
-      .into();
+      );
     };
     let span = first.span();
     if err
       .iter()
       .any(|e| matches!(e.data(), LexerErrorData::State(_)))
     {
-      return GraphqlxError::terminal_end_of_input(span).into();
+      return GraphqlxError::terminal_end_of_input(span);
     }
-    GraphqlxError::new(span, ErrorData::Lexical(first.kind())).into()
+    GraphqlxError::new(span, ErrorData::Lexical(first.kind()))
   }
+}
+
+/// Makes a list of one error from each problem that makes an error.
+macro_rules! list_from {
+  ($([$($generic:tt)*] $problem:ty;)+) => {$(
+    impl<$($generic)* S> From<$problem> for GraphqlxErrors<S> {
+      #[inline]
+      fn from(problem: $problem) -> Self {
+        Self::from(GraphqlxError::from(problem))
+      }
+    }
+  )+};
+}
+
+list_from! {
+  ['a, Lang: ?Sized,] TokUnexpectedToken<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>;
+  ['a, Lang: ?Sized,] SeparatedError<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>;
+  ['a, At: Edge, Lang: ?Sized,] UnexpectedSeparator<'a, SyntacticToken<S>, SyntacticTokenKind, Span, At, Lang>;
+  [Kind: Clone, At: Position, Lang: ?Sized,] MissingSeparator<'_, Kind, usize, At, Lang>;
+  [Kind: Clone, Lang: ?Sized,] MissingToken<'_, Kind, usize, Lang>;
+  [Lang: ?Sized,] MissingSyntax<usize, Lang>;
+  [Lang: ?Sized,] FullContainer<Span, Lang>;
+  [Lang: ?Sized,] TooFew<Span, Lang>;
+  [Lang: ?Sized,] TooMany<Span, Lang>;
+  [Lang: ?Sized, Set: Clone + 'static,] UnexpectedEot<usize, Lang, Set>;
+  [Lang: ?Sized,] UnexpectedEoLhs<usize, Lang>;
+  [Lang: ?Sized,] UnexpectedEoRhs<usize, Lang>;
+  [Lang: ?Sized,] NonAssociativeChain<usize, Lang>;
+  [Lang: ?Sized,] PrattStackFull<usize, Lang>;
+  [Delimiter, Lang: ?Sized,] TokoraUnclosed<Delimiter, Span, Lang>;
+  [] Halt<usize>;
+  [Char, StateError,] LexerErrors<Char, StateError>;
 }
 
 #[cfg(test)]

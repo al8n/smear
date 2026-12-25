@@ -23,7 +23,8 @@ use smear_lexer::{
     syntactic::{SyntacticLexer, SyntacticLimits, SyntacticToken, SyntacticTokenKind as Kind},
   },
   tk::{
-    Context, Failure, FailureOf, FatalContext, Input, Lexer, PResult, ParseAttempt,
+    Context, Failure, FailureOf, Fatal, FatalContext, Input, Lexer, PResult, ParseAttempt, Parts,
+    alloc::Alloc,
     problem::{UnclosedOf, UnexpectedEndOf, UnexpectedTokenOf},
     punct::{Pair, Punct},
   },
@@ -64,6 +65,15 @@ pub type GraphqlInput<'inp, C: Context<'inp>> = Input<'inp, C>;
 #[allow(type_alias_bounds)]
 pub type GraphqlFatalContext<'inp, Src: Source<usize> + ?Sized> =
   FatalContext<'inp, GraphqlLexer<'inp, Src>, GraphqlErrors<GraphqlSlice<'inp, Src>>, GraphQL>;
+
+/// The context of a parse over `Src` whose memory comes from `A`: what [`parse_in`] runs a production
+/// in.
+///
+/// It ends at its first error as well. That error is one and not a list of one, so a text that is
+/// refused asks for no memory either.
+#[allow(type_alias_bounds)]
+pub type GraphqlContextIn<'inp, Src: Source<usize> + ?Sized, A> =
+  FatalContext<'inp, GraphqlLexer<'inp, Src>, Error<GraphqlSlice<'inp, Src>>, GraphQL, A>;
 
 /// What a GraphQL syntactic production asks of the context it runs in, and all of it.
 ///
@@ -205,6 +215,50 @@ where
   production(&mut input).map_err(Failure::into_error)
 }
 
+/// As [`parse_with`], with all of the tree in the memory of `alloc`, and all that the parse needs
+/// beside it. `&Arena` is one, and so is every other [`Allocator`](core::alloc::Allocator) that can be
+/// cloned.
+///
+/// Where `alloc` refuses, the parse stops with [`Halt::Memory`](smear_lexer::tk::Halt::Memory), which
+/// is apart from an error of the text by its type. The heap of the program is asked for nothing, but
+/// for the lexer's own account of a text that is no token.
+///
+/// ```rust,ignore
+/// let arena = Arena::with_capacity(1 << 16);
+/// match syntactic::parse_in(syntactic::type_system_document, source, limits, &arena) {
+///   Ok(document) => serve(&document),
+///   Err(Failure::Error(error)) => refuse(error),
+///   Err(Failure::Halt(_)) => give_up(),
+/// }
+/// ```
+///
+/// To release the tree gives each block of it back. An arena that frees nothing is spared that by
+/// [`core::mem::forget`], where the slices of the source own nothing.
+pub fn parse_in<'inp, Src, T, A>(
+  production: impl FnOnce(
+    &mut GraphqlInput<'inp, GraphqlContextIn<'inp, Src, A>>,
+  ) -> PResult<'inp, T, GraphqlContextIn<'inp, Src, A>>,
+  source: &'inp Src,
+  limits: SyntacticLimits,
+  alloc: A,
+) -> PResult<'inp, T, GraphqlContextIn<'inp, Src, A>>
+where
+  Src: Source<usize> + ?Sized + 'inp,
+  GraphqlSlice<'inp, Src>: Clone,
+  GraphqlLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlToken<'inp, Src>,
+      State = SyntacticLimits,
+      Offset = usize,
+      Span = SimpleSpan,
+    >,
+  A: Alloc + 'inp,
+{
+  let parts = Parts::starting_in(limits, Fatal, alloc);
+  production(&mut Input::from_parts(source, parts))
+}
+
 // ── what the productions share ──────────────────────────────────────────────────────────────────
 
 /// Refuses the head, which is not `expected` and stays, or the end of the source in its place. A
@@ -344,40 +398,49 @@ fn refuse_empty_document<'inp, C: GraphqlContext<'inp>>(
 
 /// Gives an AST type its `graphql` door, and with `try` its `try_graphql` door too.
 macro_rules! graphql_api {
-  ($($(#[$meta:meta])* $slice:ident, $node:ty, $parser:path $(, try $try_parser:path)?;)+) => {$(
-    impl<$slice> $node {
+  ($(
+    $(#[$meta:meta])*
+    $slice:ident $(in $alloc:ident)?, $node:ty, $parser:path $(, try $try_parser:path)?;
+  )+) => {
+    $(impl<$slice $(, $alloc: ::core::alloc::Allocator + Clone)?> $node {
       $(#[$meta])*
       ///
-      /// The context's source gives the slice that the node holds.
+      /// The context gives what the node holds: the slice is one of its source, and the memory its
+      /// allocator's.
       #[inline]
       pub fn graphql<'inp, C>(
         inp: &mut GraphqlInput<'inp, C>,
       ) -> PResult<'inp, Self, C>
       where
-        C: GraphqlContext<'inp, Slice = $slice>,
+        C: GraphqlContext<'inp, Slice = $slice $(, Alloc = $alloc)?>,
         $slice: ::tokora::Slice<'inp> + Clone,
       {
         $parser(inp)
       }
-
-      $(
-        /// Attempts what [`graphql`](Self::graphql) parses, and declines without consuming where it
-        /// does not begin.
-        ///
-        /// The context's source gives the slice that the node holds.
-        #[inline]
-        pub fn try_graphql<'inp, C>(
-          inp: &mut GraphqlInput<'inp, C>,
-        ) -> PResult<'inp, $crate::tk::ParseAttempt<Self>, C>
-        where
-          C: GraphqlContext<'inp, Slice = $slice>,
-          $slice: ::tokora::Slice<'inp> + Clone,
-        {
-          $try_parser(inp)
-        }
-      )?
+    })+
+    graphql_api!(@try $($slice $(in $alloc)?, $node $(, $try_parser)?;)+);
+  };
+  (@try) => {};
+  (@try $slice:ident $(in $alloc:ident)?, $node:ty; $($rest:tt)*) => {
+    graphql_api!(@try $($rest)*);
+  };
+  (@try $slice:ident $(in $alloc:ident)?, $node:ty, $try_parser:path; $($rest:tt)*) => {
+    impl<$slice $(, $alloc: ::core::alloc::Allocator + Clone)?> $node {
+      /// Attempts what [`graphql`](Self::graphql) parses, and declines without consuming where it
+      /// does not begin.
+      #[inline]
+      pub fn try_graphql<'inp, C>(
+        inp: &mut GraphqlInput<'inp, C>,
+      ) -> PResult<'inp, $crate::tk::ParseAttempt<Self>, C>
+      where
+        C: GraphqlContext<'inp, Slice = $slice $(, Alloc = $alloc)?>,
+        $slice: ::tokora::Slice<'inp> + Clone,
+      {
+        $try_parser(inp)
+      }
     }
-  )+};
+    graphql_api!(@try $($rest)*);
+  };
 }
 use graphql_api;
 

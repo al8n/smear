@@ -7,7 +7,7 @@ pub(super) fn interface_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
   place: Place,
-) -> PResult<'inp, InterfaceTypeDefinition<C::Slice>, C> {
+) -> PResult<'inp, InterfaceTypeDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let name = definition_name(inp)?;
   let implements = eat_implements(inp)?;
   let directives = eat_schema_directives(inp)?;
@@ -30,7 +30,7 @@ pub(super) fn interface_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Interface Type Definition specification](https://spec.graphql.org/draft/#InterfaceTypeDefinition).
 pub fn interface_type_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, InterfaceTypeDefinition<C::Slice>, C> {
+) -> PResult<'inp, InterfaceTypeDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = take_keyword(inp, ContextualKeyword::Interface)?.start();
   interface_after_keyword(inp, start, Place::Mixed)
 }
@@ -41,5 +41,5 @@ graphqlx_api! {
   /// GraphQLx adds generic headers, qualified paths, `where` clauses and a default at the end.
   ///
   /// See the [GraphQL Interface Type Definition specification](https://spec.graphql.org/draft/#InterfaceTypeDefinition).
-  S, InterfaceTypeDefinition<S>, interface_type_definition;
+  S in A, InterfaceTypeDefinition<S, SimpleSpan, A>, interface_type_definition;
 }

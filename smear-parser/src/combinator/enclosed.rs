@@ -1,6 +1,7 @@
 //! What stands between two marks: the lists of both dialects.
 
-use std::vec::Vec;
+use core::alloc::Allocator;
+use std::{alloc::Global, vec::Vec};
 
 use smear_lexer::tk::{
   Context, Failure, Input, KindOf, Lexer, PResult,
@@ -13,18 +14,18 @@ use tokora::{
   utils::Expected,
 };
 
-use super::memory::list;
+use super::memory::{list, make_room};
 
 type Token<'inp, C> = <<C as Context<'inp>>::Lexer as Lexer<'inp>>::Token;
 type Kind<'inp, C> = KindOf<'inp, <C as Context<'inp>>::Lexer>;
 
 /// What a list between two marks gave.
 #[derive(Debug)]
-pub(crate) struct Enclosed<T> {
+pub(crate) struct Enclosed<T, A: Allocator = Global> {
   /// From the opening mark to the closing one, or to the last element where that is not there.
   pub(crate) span: SimpleSpan,
   /// The elements in their order.
-  pub(crate) elements: Vec<T>,
+  pub(crate) elements: Vec<T, A>,
   /// The closing mark, where both are there.
   pub(crate) closer: Option<SimpleSpan>,
 }
@@ -36,7 +37,7 @@ pub(crate) struct Enclosed<T> {
 /// that does takes a token at least, so the list comes to its end.
 ///
 /// An element puts itself into the list because a node is large: handed on, it would be copied once
-/// more.
+/// more. There is room for one when it is asked.
 ///
 /// What is wrong with the marks is told through the emitter, and where that goes on, so does the
 /// list:
@@ -48,13 +49,17 @@ pub(crate) struct Enclosed<T> {
 ///   element, and the token stays. A token that was told once, for the opening mark, is not told
 ///   again.
 ///
-/// It is the loop of tokora's `repeated_while(..).delimited_by::<D>().collect::<Vec<_>>()`, written
+/// It is the loop of tokora's `repeated_while(..).delimited_by::<D>().collect::<Vec<_, _>>()`, written
 /// out for the lists that a document is made of.
 #[inline(always)]
 pub(crate) fn enclosed<'inp, C, D, T>(
   inp: &mut Input<'inp, C>,
-  mut element: impl FnMut(&mut Input<'inp, C>, Kind<'inp, C>, &mut Vec<T>) -> PResult<'inp, bool, C>,
-) -> PResult<'inp, Enclosed<T>, C>
+  mut element: impl FnMut(
+    &mut Input<'inp, C>,
+    Kind<'inp, C>,
+    &mut Vec<T, C::Alloc>,
+  ) -> PResult<'inp, bool, C>,
+) -> PResult<'inp, Enclosed<T, C::Alloc>, C>
 where
   C: Context<'inp, Lexer: Lexer<'inp, Offset = usize, Span = SimpleSpan>>,
   C::Error:
@@ -78,6 +83,7 @@ where
         closer: (opener.end() > start).then_some(close),
       });
     }
+    make_room(inp, &mut elements)?;
     if !element(inp, kind, &mut elements)? {
       break;
     }

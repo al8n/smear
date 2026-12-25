@@ -47,12 +47,12 @@ mod token;
 ))]
 pub(crate) use enclosed::{Enclosed, enclosed, not_closed};
 #[cfg(all(any(feature = "std", feature = "alloc"), feature = "graphqlx"))]
-pub(crate) use memory::{boxed, list_of};
+pub(crate) use memory::list_of;
 #[cfg(all(
   any(feature = "std", feature = "alloc"),
   any(feature = "graphql", feature = "graphqlx")
 ))]
-pub(crate) use memory::{list, nest};
+pub(crate) use memory::{list, make_room, nest};
 pub use old::FromExpressionRefusals;
 pub use smear_lexer::tk::SliceOf;
 pub use token::*;

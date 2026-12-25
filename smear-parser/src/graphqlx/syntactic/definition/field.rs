@@ -10,7 +10,7 @@ use super::{arguments::eat_arguments_definition, *};
 /// See the [GraphQL Field Definition specification](https://spec.graphql.org/draft/#FieldDefinition).
 pub fn field_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, FieldDefinition<C::Slice>, C> {
+) -> PResult<'inp, FieldDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let description = description(inp)?;
   let name = take_name(inp)?;
@@ -40,12 +40,12 @@ pub fn field_definition<'inp, C: GraphqlxContext<'inp>>(
 #[inline(never)]
 fn field_default<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Box<DefaultInputValue<C::Slice>>, C> {
+) -> PResult<'inp, Box<DefaultInputValue<C::Slice, SimpleSpan, C::Alloc>, C::Alloc>, C> {
   let start = take(inp, Kind::Equal, Expectation::Equal)?.start();
   let value = schema_value(inp)?;
   refuse_expression_after(inp)?;
   let default = DefaultInputValue::new(inp.since(start), value);
-  Ok(boxed(inp, default))
+  inp.boxed(default)
 }
 
 /// Parses a nonempty GraphQLx SDL fields definition.
@@ -53,7 +53,7 @@ fn field_default<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Fields Definition specification](https://spec.graphql.org/draft/#FieldsDefinition).
 pub fn fields_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, FieldsDefinition<C::Slice>, C> {
+) -> PResult<'inp, FieldsDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let (span, definitions) = nonempty::<C, Brace, _>(inp, Expectation::Name, field_definition)?;
   Ok(FieldsDefinition::new(span, definitions))
 }
@@ -63,7 +63,7 @@ pub fn fields_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Fields Definition specification](https://spec.graphql.org/draft/#FieldsDefinition).
 pub fn try_fields_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ParseAttempt<FieldsDefinition<C::Slice>>, C> {
+) -> PResult<'inp, ParseAttempt<FieldsDefinition<C::Slice, SimpleSpan, C::Alloc>>, C> {
   optional(inp, Kind::LBrace, fields_definition).map(ParseAttempt::from)
 }
 
@@ -74,10 +74,10 @@ graphqlx_api! {
   /// default between its type and its directives, read as an input value's is.
   ///
   /// See the [GraphQL Field Definition specification](https://spec.graphql.org/draft/#FieldDefinition).
-  S, FieldDefinition<S>, field_definition;
+  S in A, FieldDefinition<S, SimpleSpan, A>, field_definition;
 
   /// Parses a nonempty GraphQLx SDL fields definition.
   ///
   /// See the [GraphQL Fields Definition specification](https://spec.graphql.org/draft/#FieldsDefinition).
-  S, FieldsDefinition<S>, fields_definition;
+  S in A, FieldsDefinition<S, SimpleSpan, A>, fields_definition;
 }

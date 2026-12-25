@@ -7,7 +7,7 @@ use super::{implements::eat_implements, *};
 /// See the [GraphQL Input Fields Definition specification](https://spec.graphql.org/draft/#InputFieldsDefinition).
 pub fn input_fields_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, InputFieldsDefinition<C::Slice>, C> {
+) -> PResult<'inp, InputFieldsDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let (span, definitions) =
     nonempty::<C, Brace, _>(inp, Expectation::Name, input_value_definition)?;
   Ok(InputFieldsDefinition::new(span, definitions))
@@ -18,7 +18,7 @@ pub fn input_fields_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Input Fields Definition specification](https://spec.graphql.org/draft/#InputFieldsDefinition).
 pub fn try_input_fields_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ParseAttempt<InputFieldsDefinition<C::Slice>>, C> {
+) -> PResult<'inp, ParseAttempt<InputFieldsDefinition<C::Slice, SimpleSpan, C::Alloc>>, C> {
   optional(inp, Kind::LBrace, input_fields_definition).map(ParseAttempt::from)
 }
 
@@ -27,7 +27,7 @@ pub(super) fn input_object_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
   place: Place,
-) -> PResult<'inp, InputObjectTypeDefinition<C::Slice>, C> {
+) -> PResult<'inp, InputObjectTypeDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let name = definition_name(inp)?;
   let implements = eat_implements(inp)?;
   let directives = eat_schema_directives(inp)?;
@@ -50,7 +50,7 @@ pub(super) fn input_object_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Input Object Type Definition specification](https://spec.graphql.org/draft/#InputObjectTypeDefinition).
 pub fn input_object_type_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, InputObjectTypeDefinition<C::Slice>, C> {
+) -> PResult<'inp, InputObjectTypeDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = take_keyword(inp, ContextualKeyword::Input)?.start();
   input_object_after_keyword(inp, start, Place::Mixed)
 }
@@ -59,7 +59,7 @@ graphqlx_api! {
   /// Parses a nonempty GraphQLx input-fields definition.
   ///
   /// See the [GraphQL Input Fields Definition specification](https://spec.graphql.org/draft/#InputFieldsDefinition).
-  S, InputFieldsDefinition<S>, input_fields_definition;
+  S in A, InputFieldsDefinition<S, SimpleSpan, A>, input_fields_definition;
 
   /// Parses a GraphQLx input object type definition.
   ///
@@ -67,5 +67,5 @@ graphqlx_api! {
   /// `where` clauses.
   ///
   /// See the [GraphQL Input Object Type Definition specification](https://spec.graphql.org/draft/#InputObjectTypeDefinition).
-  S, InputObjectTypeDefinition<S>, input_object_type_definition;
+  S in A, InputObjectTypeDefinition<S, SimpleSpan, A>, input_object_type_definition;
 }

@@ -18,7 +18,7 @@ pub(in crate::graphqlx::syntactic) fn const_after_keyword<'inp, C: GraphqlxConte
   start: usize,
   description: Option<StringValue<C::Slice>>,
   place: Place,
-) -> PResult<'inp, Box<ConstDefinition<C::Slice>>, C> {
+) -> PResult<'inp, Box<ConstDefinition<C::Slice, SimpleSpan, C::Alloc>, C::Alloc>, C> {
   let name = take_name(inp)?;
   if inp.at(Kind::LAngle)? {
     return Err(unexpected(inp, Expectation::ConstantColon));
@@ -28,7 +28,7 @@ pub(in crate::graphqlx::syntactic) fn const_after_keyword<'inp, C: GraphqlxConte
   let equal = take(inp, Kind::Equal, Expectation::Equal)?;
   let value = default_after_equal(inp, equal, place)?;
   let constant = ConstDefinition::new(inp.since(start), description, name, ty, value);
-  Ok(boxed(inp, constant))
+  inp.boxed(constant)
 }
 
 /// Parses a GraphQLx constant, `Description? const Name : Type = Value`.
@@ -37,7 +37,7 @@ pub(in crate::graphqlx::syntactic) fn const_after_keyword<'inp, C: GraphqlxConte
 /// begin after it: see [`schema_item_value`](super::super::value::schema_item_value).
 pub fn const_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstDefinition<C::Slice>, C> {
+) -> PResult<'inp, ConstDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let description = description(inp)?;
   take_keyword(inp, ContextualKeyword::Const)?;
@@ -46,5 +46,5 @@ pub fn const_definition<'inp, C: GraphqlxContext<'inp>>(
 
 graphqlx_api! {
   /// Parses a GraphQLx constant, `Description? const Name : Type = Value`.
-  S, ConstDefinition<S>, const_definition;
+  S in A, ConstDefinition<S, SimpleSpan, A>, const_definition;
 }

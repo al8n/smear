@@ -18,7 +18,7 @@ use crate::type_system::{
 fn scalar_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, ScalarTypeExtension<C::Slice>, C> {
+) -> PResult<'inp, ScalarTypeExtension<C::Slice, C::Alloc>, C> {
   let name = take_name(inp)?;
   match eat_const_directives(inp)? {
     Some(directives) => Ok(ScalarTypeExtension::new(inp.since(start), name, directives)),
@@ -29,7 +29,7 @@ fn scalar_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
 fn directive_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, DirectiveExtension<C::Slice>, C> {
+) -> PResult<'inp, DirectiveExtension<C::Slice, C::Alloc>, C> {
   take(inp, Kind::At, Expectation::At)?;
   let name = take_name(inp)?;
   match eat_const_directives(inp)? {
@@ -41,7 +41,7 @@ fn directive_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
 fn object_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, ObjectTypeExtension<C::Slice>, C> {
+) -> PResult<'inp, ObjectTypeExtension<C::Slice, C::Alloc>, C> {
   let name = take_name(inp)?;
   let implements = eat_implements(inp)?;
   let directives = eat_const_directives(inp)?;
@@ -67,7 +67,7 @@ fn object_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
 fn interface_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, InterfaceTypeExtension<C::Slice>, C> {
+) -> PResult<'inp, InterfaceTypeExtension<C::Slice, C::Alloc>, C> {
   let name = take_name(inp)?;
   let implements = eat_implements(inp)?;
   let directives = eat_const_directives(inp)?;
@@ -93,7 +93,7 @@ fn interface_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
 fn union_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, UnionTypeExtension<C::Slice>, C> {
+) -> PResult<'inp, UnionTypeExtension<C::Slice, C::Alloc>, C> {
   let name = take_name(inp)?;
   let directives = eat_const_directives(inp)?;
   let members = eat_union_members(inp)?;
@@ -115,7 +115,7 @@ fn union_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
 fn enum_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, EnumTypeExtension<C::Slice>, C> {
+) -> PResult<'inp, EnumTypeExtension<C::Slice, C::Alloc>, C> {
   let name = take_name(inp)?;
   let directives = eat_const_directives(inp)?;
   let values = eat_enum_values_definition(inp)?;
@@ -137,7 +137,7 @@ fn enum_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
 fn input_object_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, InputObjectTypeExtension<C::Slice>, C> {
+) -> PResult<'inp, InputObjectTypeExtension<C::Slice, C::Alloc>, C> {
   let name = take_name(inp)?;
   let directives = eat_const_directives(inp)?;
   let fields = eat_input_fields_definition(inp)?;
@@ -159,7 +159,7 @@ fn input_object_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
 fn schema_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, SchemaExtension<C::Slice>, C> {
+) -> PResult<'inp, SchemaExtension<C::Slice, C::Alloc>, C> {
   let directives = eat_const_directives(inp)?;
   let operations = optional(inp, Kind::LBrace, root_operation_types_definition)?;
   let data = match (directives, operations) {
@@ -183,7 +183,7 @@ fn eat_type_extension<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   keyword: ContextualKeyword,
   start: usize,
-) -> PResult<'inp, Option<TypeExtension<C::Slice>>, C> {
+) -> PResult<'inp, Option<TypeExtension<C::Slice, C::Alloc>>, C> {
   Ok(Some(match keyword {
     ContextualKeyword::Scalar => {
       inp.take();
@@ -217,7 +217,7 @@ fn eat_type_extension<'inp, C: GraphqlContext<'inp>>(
 pub(crate) fn type_system_extension_after_extend<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, TypeSystemExtension<C::Slice>, C> {
+) -> PResult<'inp, TypeSystemExtension<C::Slice, C::Alloc>, C> {
   match peek_keyword(inp)? {
     Some(ContextualKeyword::Schema) => {
       inp.take();
@@ -255,7 +255,7 @@ fn take_extend<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Scalar Type Extension specification](https://spec.graphql.org/draft/#ScalarTypeExtension).
 pub fn scalar_type_extension<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ScalarTypeExtension<C::Slice>, C> {
+) -> PResult<'inp, ScalarTypeExtension<C::Slice, C::Alloc>, C> {
   let start = take_extend(inp, ContextualKeyword::Scalar)?;
   scalar_extension_after_keyword(inp, start)
 }
@@ -265,7 +265,7 @@ pub fn scalar_type_extension<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Object Type Extension specification](https://spec.graphql.org/draft/#ObjectTypeExtension).
 pub fn object_type_extension<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ObjectTypeExtension<C::Slice>, C> {
+) -> PResult<'inp, ObjectTypeExtension<C::Slice, C::Alloc>, C> {
   let start = take_extend(inp, ContextualKeyword::Type)?;
   object_extension_after_keyword(inp, start)
 }
@@ -275,7 +275,7 @@ pub fn object_type_extension<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Interface Type Extension specification](https://spec.graphql.org/draft/#InterfaceTypeExtension).
 pub fn interface_type_extension<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, InterfaceTypeExtension<C::Slice>, C> {
+) -> PResult<'inp, InterfaceTypeExtension<C::Slice, C::Alloc>, C> {
   let start = take_extend(inp, ContextualKeyword::Interface)?;
   interface_extension_after_keyword(inp, start)
 }
@@ -285,7 +285,7 @@ pub fn interface_type_extension<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Union Type Extension specification](https://spec.graphql.org/draft/#UnionTypeExtension).
 pub fn union_type_extension<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, UnionTypeExtension<C::Slice>, C> {
+) -> PResult<'inp, UnionTypeExtension<C::Slice, C::Alloc>, C> {
   let start = take_extend(inp, ContextualKeyword::Union)?;
   union_extension_after_keyword(inp, start)
 }
@@ -295,7 +295,7 @@ pub fn union_type_extension<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Enum Type Extension specification](https://spec.graphql.org/draft/#EnumTypeExtension).
 pub fn enum_type_extension<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, EnumTypeExtension<C::Slice>, C> {
+) -> PResult<'inp, EnumTypeExtension<C::Slice, C::Alloc>, C> {
   let start = take_extend(inp, ContextualKeyword::Enum)?;
   enum_extension_after_keyword(inp, start)
 }
@@ -305,7 +305,7 @@ pub fn enum_type_extension<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Input Object Type Extension specification](https://spec.graphql.org/draft/#InputObjectTypeExtension).
 pub fn input_object_type_extension<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, InputObjectTypeExtension<C::Slice>, C> {
+) -> PResult<'inp, InputObjectTypeExtension<C::Slice, C::Alloc>, C> {
   let start = take_extend(inp, ContextualKeyword::Input)?;
   input_object_extension_after_keyword(inp, start)
 }
@@ -315,7 +315,7 @@ pub fn input_object_type_extension<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Schema Extension specification](https://spec.graphql.org/draft/#SchemaExtension).
 pub fn schema_extension<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, SchemaExtension<C::Slice>, C> {
+) -> PResult<'inp, SchemaExtension<C::Slice, C::Alloc>, C> {
   let start = take_extend(inp, ContextualKeyword::Schema)?;
   schema_extension_after_keyword(inp, start)
 }
@@ -326,7 +326,7 @@ pub fn schema_extension<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Directive Extension specification](https://spec.graphql.org/draft/#DirectiveExtension).
 pub fn directive_extension<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, DirectiveExtension<C::Slice>, C> {
+) -> PResult<'inp, DirectiveExtension<C::Slice, C::Alloc>, C> {
   let start = take_extend(inp, ContextualKeyword::Directive)?;
   directive_extension_after_keyword(inp, start)
 }
@@ -336,7 +336,7 @@ pub fn directive_extension<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Type Extension specification](https://spec.graphql.org/draft/#TypeExtension).
 pub fn type_extension<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, TypeExtension<C::Slice>, C> {
+) -> PResult<'inp, TypeExtension<C::Slice, C::Alloc>, C> {
   let start = take_keyword(inp, ContextualKeyword::Extend)?.start();
   if let Some(keyword) = peek_keyword(inp)?
     && let Some(extension) = eat_type_extension(inp, keyword, start)?
@@ -351,7 +351,7 @@ pub fn type_extension<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Type System Extension specification](https://spec.graphql.org/draft/#TypeSystemExtension).
 pub fn type_system_extension<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, TypeSystemExtension<C::Slice>, C> {
+) -> PResult<'inp, TypeSystemExtension<C::Slice, C::Alloc>, C> {
   let start = take_keyword(inp, ContextualKeyword::Extend)?.start();
   type_system_extension_after_extend(inp, start)
 }
@@ -360,50 +360,50 @@ graphql_api! {
   /// Parses a scalar type extension.
   ///
   /// See the [GraphQL Scalar Type Extension specification](https://spec.graphql.org/draft/#ScalarTypeExtension).
-  S, ScalarTypeExtension<S>, scalar_type_extension;
+  S in A, ScalarTypeExtension<S, A>, scalar_type_extension;
 
   /// Parses an object type extension.
   ///
   /// See the [GraphQL Object Type Extension specification](https://spec.graphql.org/draft/#ObjectTypeExtension).
-  S, ObjectTypeExtension<S>, object_type_extension;
+  S in A, ObjectTypeExtension<S, A>, object_type_extension;
 
   /// Parses an interface type extension.
   ///
   /// See the [GraphQL Interface Type Extension specification](https://spec.graphql.org/draft/#InterfaceTypeExtension).
-  S, InterfaceTypeExtension<S>, interface_type_extension;
+  S in A, InterfaceTypeExtension<S, A>, interface_type_extension;
 
   /// Parses a union type extension.
   ///
   /// See the [GraphQL Union Type Extension specification](https://spec.graphql.org/draft/#UnionTypeExtension).
-  S, UnionTypeExtension<S>, union_type_extension;
+  S in A, UnionTypeExtension<S, A>, union_type_extension;
 
   /// Parses an enum type extension.
   ///
   /// See the [GraphQL Enum Type Extension specification](https://spec.graphql.org/draft/#EnumTypeExtension).
-  S, EnumTypeExtension<S>, enum_type_extension;
+  S in A, EnumTypeExtension<S, A>, enum_type_extension;
 
   /// Parses an input object type extension.
   ///
   /// See the [GraphQL Input Object Type Extension specification](https://spec.graphql.org/draft/#InputObjectTypeExtension).
-  S, InputObjectTypeExtension<S>, input_object_type_extension;
+  S in A, InputObjectTypeExtension<S, A>, input_object_type_extension;
 
   /// Parses a schema extension.
   ///
   /// See the [GraphQL Schema Extension specification](https://spec.graphql.org/draft/#SchemaExtension).
-  S, SchemaExtension<S>, schema_extension;
+  S in A, SchemaExtension<S, A>, schema_extension;
 
   /// Parses a directive extension.
   ///
   /// See the [GraphQL Directive Extension specification](https://spec.graphql.org/draft/#DirectiveExtension).
-  S, DirectiveExtension<S>, directive_extension;
+  S in A, DirectiveExtension<S, A>, directive_extension;
 
   /// Parses a named type extension.
   ///
   /// See the [GraphQL Type Extension specification](https://spec.graphql.org/draft/#TypeExtension).
-  S, TypeExtension<S>, type_extension;
+  S in A, TypeExtension<S, A>, type_extension;
 
   /// Parses a schema, directive or named type extension.
   ///
   /// See the [GraphQL Type System Extension specification](https://spec.graphql.org/draft/#TypeSystemExtension).
-  S, TypeSystemExtension<S>, type_system_extension;
+  S in A, TypeSystemExtension<S, A>, type_system_extension;
 }

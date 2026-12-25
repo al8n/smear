@@ -9,6 +9,7 @@ use smear_lexer::{
   graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind},
   tk::PResult,
 };
+use tokora::SimpleSpan;
 
 use super::{
   GraphqlxContext, GraphqlxInput,
@@ -23,7 +24,7 @@ use super::{
   value::eat_string,
 };
 use crate::{
-  combinator::list,
+  combinator::{list, make_room},
   graphqlx::{
     ast::{Definition, Described, Document, DocumentItem},
     error::Expectation,
@@ -51,7 +52,7 @@ const ENTRY: Expectation =
 /// and [Type System Definition](https://spec.graphql.org/draft/#TypeSystemDefinition).
 pub fn document_item<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, DocumentItem<C::Slice>, C> {
+) -> PResult<'inp, DocumentItem<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let description = eat_string(inp)?;
   let is_described = description.is_some();
@@ -107,10 +108,11 @@ pub fn document_item<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Document specification](https://spec.graphql.org/draft/#Document).
 pub fn document<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Document<C::Slice>, C> {
+) -> PResult<'inp, Document<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let mut entries = list(inp);
   while !inp.is_end()? {
+    make_room(inp, &mut entries)?;
     entries.push(document_item(inp)?);
   }
   if entries.is_empty() {
@@ -128,7 +130,7 @@ graphqlx_api! {
   /// See [GraphQL Document](https://spec.graphql.org/draft/#Document),
   /// [Executable Definition](https://spec.graphql.org/draft/#ExecutableDefinition),
   /// and [Type System Definition](https://spec.graphql.org/draft/#TypeSystemDefinition).
-  S, DocumentItem<S>, document_item;
+  S in A, DocumentItem<S, SimpleSpan, A>, document_item;
 
   /// Parses a nonempty complete GraphQLx document.
   ///
@@ -137,5 +139,5 @@ graphqlx_api! {
   /// anchor exists for those extensions.
   ///
   /// See the [GraphQL Document specification](https://spec.graphql.org/draft/#Document).
-  S, Document<S>, document;
+  S in A, Document<S, SimpleSpan, A>, document;
 }

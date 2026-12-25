@@ -23,7 +23,7 @@ fn enum_value_name<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Enum Value Definition specification](https://spec.graphql.org/draft/#EnumValueDefinition).
 pub fn enum_value_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, EnumValueDefinition<C::Slice>, C> {
+) -> PResult<'inp, EnumValueDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let description = description(inp)?;
   let value = enum_value_name(inp)?;
@@ -41,7 +41,7 @@ pub fn enum_value_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Enum Values Definition specification](https://spec.graphql.org/draft/#EnumValuesDefinition).
 pub fn enum_values_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, EnumValuesDefinition<C::Slice>, C> {
+) -> PResult<'inp, EnumValuesDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let (span, definitions) =
     nonempty::<C, Brace, _>(inp, Expectation::EnumValue, enum_value_definition)?;
   Ok(EnumValuesDefinition::new(span, definitions))
@@ -51,7 +51,7 @@ pub fn enum_values_definition<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 pub(super) fn eat_enum_values_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Option<EnumValuesDefinition<C::Slice>>, C> {
+) -> PResult<'inp, Option<EnumValuesDefinition<C::Slice, SimpleSpan, C::Alloc>>, C> {
   optional(inp, Kind::LBrace, enum_values_definition)
 }
 
@@ -60,7 +60,7 @@ pub(super) fn eat_enum_values_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Enum Values Definition specification](https://spec.graphql.org/draft/#EnumValuesDefinition).
 pub fn try_enum_values_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ParseAttempt<EnumValuesDefinition<C::Slice>>, C> {
+) -> PResult<'inp, ParseAttempt<EnumValuesDefinition<C::Slice, SimpleSpan, C::Alloc>>, C> {
   eat_enum_values_definition(inp).map(ParseAttempt::from)
 }
 
@@ -69,7 +69,7 @@ pub(super) fn enum_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
   place: Place,
-) -> PResult<'inp, EnumTypeDefinition<C::Slice>, C> {
+) -> PResult<'inp, EnumTypeDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let name = definition_name(inp)?;
   let implements = eat_implements(inp)?;
   let directives = eat_schema_directives(inp)?;
@@ -93,7 +93,7 @@ pub(super) fn enum_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Enum Type Definition specification](https://spec.graphql.org/draft/#EnumTypeDefinition).
 pub fn enum_type_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, EnumTypeDefinition<C::Slice>, C> {
+) -> PResult<'inp, EnumTypeDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = take_keyword(inp, ContextualKeyword::Enum)?.start();
   enum_after_keyword(inp, start, Place::Mixed)
 }
@@ -102,12 +102,12 @@ graphqlx_api! {
   /// Parses one GraphQLx SDL enum-value definition.
   ///
   /// See the [GraphQL Enum Value Definition specification](https://spec.graphql.org/draft/#EnumValueDefinition).
-  S, EnumValueDefinition<S>, enum_value_definition;
+  S in A, EnumValueDefinition<S, SimpleSpan, A>, enum_value_definition;
 
   /// Parses a nonempty GraphQLx SDL enum-values definition.
   ///
   /// See the [GraphQL Enum Values Definition specification](https://spec.graphql.org/draft/#EnumValuesDefinition).
-  S, EnumValuesDefinition<S>, enum_values_definition;
+  S in A, EnumValuesDefinition<S, SimpleSpan, A>, enum_values_definition;
 
   /// Parses a GraphQLx enum type definition.
   ///
@@ -115,5 +115,5 @@ graphqlx_api! {
   /// end.
   ///
   /// See the [GraphQL Enum Type Definition specification](https://spec.graphql.org/draft/#EnumTypeDefinition).
-  S, EnumTypeDefinition<S>, enum_type_definition;
+  S in A, EnumTypeDefinition<S, SimpleSpan, A>, enum_type_definition;
 }

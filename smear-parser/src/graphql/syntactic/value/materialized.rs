@@ -199,10 +199,10 @@ where
   I: MaterializedInt,
 {
   let IntValueComponents { span, value: slice } = node.into_components();
-  match <Materialized<I> as Numbers<C::Slice>>::int(slice) {
+  match <Materialized<I> as Numbers<C::Slice, C::Alloc>>::int(slice) {
     Ok(payload) => Ok(IntValue::new(span, payload)),
     Err(error) => {
-      let error = <Materialized<I> as Numbers<C::Slice>>::report(error, span);
+      let error = <Materialized<I> as Numbers<C::Slice, C::Alloc>>::report(error, span);
       Err(Failure::new(error))
     }
   }
@@ -348,7 +348,7 @@ width_free_parser!(
 materialized_parser!(
   value,
   inp,
-  InputValue<C::Slice, I>,
+  InputValue<C::Slice, I, C::Alloc>,
   "Parses any GraphQL input value.\n\nSee the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).",
   { super::value_with::<C, Materialized<I>>(inp) }
 );
@@ -356,7 +356,7 @@ materialized_parser!(
 materialized_parser!(
   const_value,
   inp,
-  ConstInputValue<C::Slice, I>,
+  ConstInputValue<C::Slice, I, C::Alloc>,
   "Parses a GraphQL constant input value.\n\nSee the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).",
   { super::const_value_with::<C, Materialized<I>>(inp) }
 );
@@ -364,7 +364,7 @@ materialized_parser!(
 materialized_parser!(
   list_value,
   inp,
-  List<C::Slice, I>,
+  List<C::Slice, I, C::Alloc>,
   "Parses a list value.\n\nSee the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value).",
   { super::list_value_with::<C, Materialized<I>>(inp) }
 );
@@ -372,7 +372,7 @@ materialized_parser!(
 materialized_parser!(
   const_list_value,
   inp,
-  ConstList<C::Slice, I>,
+  ConstList<C::Slice, I, C::Alloc>,
   "Parses a constant list value.\n\nSee the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value).",
   { super::const_list_value_with::<C, Materialized<I>>(inp) }
 );
@@ -380,7 +380,7 @@ materialized_parser!(
 materialized_parser!(
   object_value,
   inp,
-  Object<C::Slice, I>,
+  Object<C::Slice, I, C::Alloc>,
   "Parses an object value.\n\nSee the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).",
   { super::object_value_with::<C, Materialized<I>>(inp) }
 );
@@ -388,7 +388,7 @@ materialized_parser!(
 materialized_parser!(
   const_object_value,
   inp,
-  ConstObject<C::Slice, I>,
+  ConstObject<C::Slice, I, C::Alloc>,
   "Parses a constant object value.\n\nSee the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).",
   { super::const_object_value_with::<C, Materialized<I>>(inp) }
 );
@@ -396,7 +396,7 @@ materialized_parser!(
 materialized_parser!(
   object_field,
   inp,
-  ObjectField<C::Slice, I>,
+  ObjectField<C::Slice, I, C::Alloc>,
   "Parses one object field.\n\nSee the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).",
   { super::object_field_with::<C, Materialized<I>>(inp) }
 );
@@ -404,7 +404,7 @@ materialized_parser!(
 materialized_parser!(
   const_object_field,
   inp,
-  ConstObjectField<C::Slice, I>,
+  ConstObjectField<C::Slice, I, C::Alloc>,
   "Parses one constant object field.\n\nSee the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).",
   { super::const_object_field_with::<C, Materialized<I>>(inp) }
 );
@@ -412,7 +412,7 @@ materialized_parser!(
 materialized_parser!(
   try_default_value,
   inp,
-  ParseAttempt<DefaultInputValue<C::Slice, I>>,
+  ParseAttempt<DefaultInputValue<C::Slice, I, C::Alloc>>,
   "Attempts a default value, declining without consuming when `=` is absent.\n\nSee the [GraphQL Input Value Definitions specification](https://spec.graphql.org/draft/#sec-Input-Value-Definitions).",
   { super::try_default_value_with::<C, Materialized<I>>(inp) }
 );
@@ -420,7 +420,7 @@ materialized_parser!(
 materialized_parser!(
   default_value,
   inp,
-  Option<DefaultInputValue<C::Slice, I>>,
+  Option<DefaultInputValue<C::Slice, I, C::Alloc>>,
   "Parses an optional default value.\n\nSee the [GraphQL Input Value Definitions specification](https://spec.graphql.org/draft/#sec-Input-Value-Definitions).",
   { super::default_value_with::<C, Materialized<I>>(inp) }
 );

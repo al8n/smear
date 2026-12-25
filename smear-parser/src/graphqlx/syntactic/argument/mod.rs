@@ -31,7 +31,7 @@ use crate::{
 /// See the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
 pub fn argument<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Argument<C::Slice>, C> {
+) -> PResult<'inp, Argument<C::Slice, SimpleSpan, C::Alloc>, C> {
   let name = take_name(inp)?;
   take(inp, Kind::Colon, Expectation::Colon)?;
   let value = value(inp)?;
@@ -47,7 +47,7 @@ pub fn argument<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
 pub fn const_argument<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstArgument<C::Slice>, C> {
+) -> PResult<'inp, ConstArgument<C::Slice, SimpleSpan, C::Alloc>, C> {
   const_argument_body::<C, false>(inp)
 }
 
@@ -58,7 +58,7 @@ pub fn const_argument<'inp, C: GraphqlxContext<'inp>>(
 /// object or a typed value is one too.
 pub fn schema_argument<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstArgument<C::Slice>, C> {
+) -> PResult<'inp, ConstArgument<C::Slice, SimpleSpan, C::Alloc>, C> {
   const_argument_body::<C, true>(inp)
 }
 
@@ -67,7 +67,7 @@ pub fn schema_argument<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 fn const_argument_body<'inp, C, const SCHEMA: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstArgument<C::Slice>, C>
+) -> PResult<'inp, ConstArgument<C::Slice, SimpleSpan, C::Alloc>, C>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -86,7 +86,7 @@ where
 #[inline]
 pub(super) fn committed_arguments<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Arguments<C::Slice>, C> {
+) -> PResult<'inp, Arguments<C::Slice, SimpleSpan, C::Alloc>, C> {
   let Enclosed { span, elements, .. } = enclosed::<C, Paren, _>(inp, |inp, _, arguments| {
     arguments.push(argument(inp)?);
     Ok(true)
@@ -99,7 +99,7 @@ pub(super) fn committed_arguments<'inp, C: GraphqlxContext<'inp>>(
 /// argument may begin is refused there, against the block it offers.
 pub(super) fn committed_const_arguments<'inp, C, const SCHEMA: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstArguments<C::Slice>, C>
+) -> PResult<'inp, ConstArguments<C::Slice, SimpleSpan, C::Alloc>, C>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -125,7 +125,7 @@ where
 /// See the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
 pub fn arguments<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Arguments<C::Slice>, C> {
+) -> PResult<'inp, Arguments<C::Slice, SimpleSpan, C::Alloc>, C> {
   if inp.at(Kind::LParen)? {
     return committed_arguments(inp);
   }
@@ -144,7 +144,7 @@ pub fn arguments<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
 pub fn const_arguments<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstArguments<C::Slice>, C> {
+) -> PResult<'inp, ConstArguments<C::Slice, SimpleSpan, C::Alloc>, C> {
   const_arguments_body::<C, false>(inp)
 }
 
@@ -155,14 +155,14 @@ pub fn const_arguments<'inp, C: GraphqlxContext<'inp>>(
 /// collection [`const_arguments`] reads is one here, and each argument is a [`schema_argument`].
 pub fn schema_arguments<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstArguments<C::Slice>, C> {
+) -> PResult<'inp, ConstArguments<C::Slice, SimpleSpan, C::Alloc>, C> {
   const_arguments_body::<C, true>(inp)
 }
 
 #[inline]
 fn const_arguments_body<'inp, C, const SCHEMA: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstArguments<C::Slice>, C>
+) -> PResult<'inp, ConstArguments<C::Slice, SimpleSpan, C::Alloc>, C>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -179,7 +179,7 @@ graphqlx_api! {
   /// values.
   ///
   /// See [`argument`] and the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
-  S, Argument<S>, argument;
+  S in A, Argument<S, SimpleSpan, A>, argument;
 
   /// Parses one committed constant GraphQLx argument.
   ///
@@ -187,7 +187,7 @@ graphqlx_api! {
   /// extended constant input values.
   ///
   /// See [`const_argument`] and the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
-  S, ConstArgument<S>, const_argument;
+  S in A, ConstArgument<S, SimpleSpan, A>, const_argument;
 
   /// Parses executable GraphQLx arguments, returning an empty zero-width list
   /// without consuming input when `(` is absent.
@@ -195,7 +195,7 @@ graphqlx_api! {
   /// Its members admit GraphQLx input-value extensions.
   ///
   /// See [`arguments`] and the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
-  S, Arguments<S>, arguments;
+  S in A, Arguments<S, SimpleSpan, A>, arguments;
 
   /// Parses constant GraphQLx arguments, returning an empty zero-width list
   /// without consuming input when `(` is absent.
@@ -203,18 +203,18 @@ graphqlx_api! {
   /// Its members admit GraphQLx constant input-value extensions.
   ///
   /// See [`const_arguments`] and the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
-  S, ConstArguments<S>, const_arguments;
+  S in A, ConstArguments<S, SimpleSpan, A>, const_arguments;
 
   /// Parses one committed GraphQLx argument in a schema position.
   ///
   /// See [`schema_argument`] and the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
-  S, ConstArgument<S>, schema_argument as graphqlx_schema;
+  S in A, ConstArgument<S, SimpleSpan, A>, schema_argument as graphqlx_schema;
 
   /// Parses GraphQLx arguments in a schema position, returning an empty zero-width list without
   /// consuming input when `(` is absent.
   ///
   /// See [`schema_arguments`] and the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
-  S, ConstArguments<S>, schema_arguments as graphqlx_schema;
+  S in A, ConstArguments<S, SimpleSpan, A>, schema_arguments as graphqlx_schema;
 }
 
 #[cfg(test)]

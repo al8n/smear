@@ -13,7 +13,7 @@ pub(super) fn eat_type_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   keyword: ContextualKeyword,
   place: Place,
-) -> PResult<'inp, Option<TypeDefinition<C::Slice>>, C> {
+) -> PResult<'inp, Option<TypeDefinition<C::Slice, SimpleSpan, C::Alloc>>, C> {
   Ok(Some(match keyword {
     ContextualKeyword::Type => {
       let start = inp.take().start();
@@ -51,7 +51,7 @@ pub(super) fn eat_type_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Type Definition specification](https://spec.graphql.org/draft/#TypeDefinition).
 pub fn type_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, TypeDefinition<C::Slice>, C> {
+) -> PResult<'inp, TypeDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   if let Some(keyword) = peek_keyword(inp)?
     && let Some(definition) = eat_type_definition(inp, keyword, Place::Mixed)?
   {
@@ -68,7 +68,7 @@ pub fn type_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Type Definition specification](https://spec.graphql.org/draft/#TypeDefinition).
 pub fn described_type_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Described<TypeDefinition<C::Slice>, C::Slice>, C> {
+) -> PResult<'inp, Described<TypeDefinition<C::Slice, SimpleSpan, C::Alloc>, C::Slice>, C> {
   let start = inp.here()?;
   let description = description(inp)?;
   let definition = type_definition(inp)?;
@@ -82,10 +82,10 @@ graphqlx_api! {
   /// the corresponding GraphQL type-definition forms.
   ///
   /// See the [GraphQL Type Definition specification](https://spec.graphql.org/draft/#TypeDefinition).
-  S, TypeDefinition<S>, type_definition;
+  S in A, TypeDefinition<S, SimpleSpan, A>, type_definition;
 
   /// Parses one GraphQLx named type definition with an optional description.
   ///
   /// See the [GraphQL Type Definition specification](https://spec.graphql.org/draft/#TypeDefinition).
-  S, Described<TypeDefinition<S>, S>, described_type_definition;
+  S in A, Described<TypeDefinition<S, SimpleSpan, A>, S>, described_type_definition;
 }

@@ -33,7 +33,7 @@ pub(in crate::graphqlx::syntactic) fn eat_type_system_definition<'inp, C: Graphq
   inp: &mut GraphqlxInput<'inp, C>,
   keyword: ContextualKeyword,
   place: Place,
-) -> PResult<'inp, Option<TypeSystemDefinition<C::Slice>>, C> {
+) -> PResult<'inp, Option<TypeSystemDefinition<C::Slice, SimpleSpan, C::Alloc>>, C> {
   Ok(Some(match keyword {
     ContextualKeyword::Schema => {
       let start = inp.take().start();
@@ -62,7 +62,7 @@ pub(in crate::graphqlx::syntactic) fn mod_definition_after_keyword<
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
   description: Option<StringValue<C::Slice>>,
-) -> PResult<'inp, ModDefinition<C::Slice>, C> {
+) -> PResult<'inp, ModDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let name = take_name(inp)?;
   // The `{` is confirmed here, before the body is entered: see the module docs.
   if !inp.at(Kind::LBrace)? {
@@ -87,7 +87,7 @@ pub(in crate::graphqlx::syntactic) fn mod_definition_after_keyword<
 /// production.
 pub fn mod_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ModDefinition<C::Slice>, C> {
+) -> PResult<'inp, ModDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let description = description(inp)?;
   take_keyword(inp, ContextualKeyword::Mod)?;
@@ -102,7 +102,7 @@ pub fn mod_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition).
 pub fn type_system_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, TypeSystemDefinition<C::Slice>, C> {
+) -> PResult<'inp, TypeSystemDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   if let Some(keyword) = peek_keyword(inp)?
     && let Some(definition) = eat_type_system_definition(inp, keyword, Place::Mixed)?
   {
@@ -119,7 +119,7 @@ pub fn type_system_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition).
 pub fn described_type_system_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, DescribedTypeSystemDefinition<C::Slice>, C> {
+) -> PResult<'inp, DescribedTypeSystemDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let description = description(inp)?;
   let definition = type_system_definition(inp)?;
@@ -132,7 +132,7 @@ pub fn described_type_system_definition<'inp, C: GraphqlxContext<'inp>>(
 /// and [Type System Extension specification](https://spec.graphql.org/draft/#TypeSystemExtension).
 pub fn type_system_definition_or_extension<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, TypeSystemDefinitionOrExtension<C::Slice>, C> {
+) -> PResult<'inp, TypeSystemDefinitionOrExtension<C::Slice, SimpleSpan, C::Alloc>, C> {
   if let Some(Kind::InlineString | Kind::BlockString) = inp.peek()? {
     return described_type_system_definition(inp).map(TypeSystemDefinitionOrExtension::Definition);
   }
@@ -168,7 +168,7 @@ pub fn type_system_definition_or_extension<'inp, C: GraphqlxContext<'inp>>(
 #[inline(never)]
 pub fn type_system_item<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, TypeSystemItem<C::Slice>, C> {
+) -> PResult<'inp, TypeSystemItem<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let description = description(inp)?;
   let is_described = description.is_some();
@@ -217,10 +217,11 @@ pub fn type_system_item<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Document specification](https://spec.graphql.org/draft/#Document).
 pub fn type_system_document<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, TypeSystemDocument<C::Slice>, C> {
+) -> PResult<'inp, TypeSystemDocument<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let mut items = list(inp);
   while !inp.is_end()? {
+    make_room(inp, &mut items)?;
     items.push(type_system_item(inp)?);
   }
   if items.is_empty() {
@@ -236,18 +237,18 @@ graphqlx_api! {
   /// qualified paths, and `where` clauses.
   ///
   /// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition).
-  S, TypeSystemDefinition<S>, type_system_definition;
+  S in A, TypeSystemDefinition<S, SimpleSpan, A>, type_system_definition;
 
   /// Parses a GraphQLx type-system definition with an optional description.
   ///
   /// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition).
-  S, DescribedTypeSystemDefinition<S>, described_type_system_definition;
+  S in A, DescribedTypeSystemDefinition<S, SimpleSpan, A>, described_type_system_definition;
 
   /// Parses a GraphQLx type-system definition or extension.
   ///
   /// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition)
   /// and [Type System Extension specification](https://spec.graphql.org/draft/#TypeSystemExtension).
-  S, TypeSystemDefinitionOrExtension<S>, type_system_definition_or_extension;
+  S in A, TypeSystemDefinitionOrExtension<S, SimpleSpan, A>, type_system_definition_or_extension;
 
   /// Parses a nonempty GraphQLx type-system document.
   ///
@@ -255,7 +256,7 @@ graphqlx_api! {
   /// clauses are GraphQLx extensions.
   ///
   /// See the [GraphQL Document specification](https://spec.graphql.org/draft/#Document).
-  S, TypeSystemDocument<S>, type_system_document;
+  S in A, TypeSystemDocument<S, SimpleSpan, A>, type_system_document;
 
   /// Parses one GraphQLx type-system document entry: a `use` item, an inline module, a type-system
   /// definition or an extension.
@@ -263,10 +264,10 @@ graphqlx_api! {
   /// `use` items and inline modules are GraphQLx extensions.
   ///
   /// See the [GraphQL Document specification](https://spec.graphql.org/draft/#Document).
-  S, TypeSystemItem<S>, type_system_item;
+  S in A, TypeSystemItem<S, SimpleSpan, A>, type_system_item;
 
   /// Parses a GraphQLx inline module, `Description? mod Name { ModItem* }`.
   ///
   /// Inline modules are a GraphQLx extension with no GraphQL counterpart.
-  S, ModDefinition<S>, mod_definition;
+  S in A, ModDefinition<S, SimpleSpan, A>, mod_definition;
 }

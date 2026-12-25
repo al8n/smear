@@ -51,8 +51,12 @@ const fn begins_type(kind: Kind) -> bool {
 pub(super) fn angles<'inp, C: GraphqlxContext<'inp>, T>(
   inp: &mut GraphqlxInput<'inp, C>,
   expected: Expectation,
-  element: impl FnMut(&mut GraphqlxInput<'inp, C>, Kind, &mut Vec<T>) -> PResult<'inp, bool, C>,
-) -> PResult<'inp, (SimpleSpan, Vec<T>), C> {
+  element: impl FnMut(
+    &mut GraphqlxInput<'inp, C>,
+    Kind,
+    &mut Vec<T, C::Alloc>,
+  ) -> PResult<'inp, bool, C>,
+) -> PResult<'inp, (SimpleSpan, Vec<T, C::Alloc>), C> {
   let Enclosed {
     span,
     elements,
@@ -88,7 +92,7 @@ fn refuse_empty_angles<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 pub(super) fn eat_type_generics<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Option<TypeGenerics<C::Slice>>, C> {
+) -> PResult<'inp, Option<TypeGenerics<C::Slice, SimpleSpan, C::Alloc>>, C> {
   if !inp.at(Kind::LAngle)? {
     return Ok(None);
   }
@@ -100,7 +104,14 @@ pub(super) fn eat_type_generics<'inp, C: GraphqlxContext<'inp>>(
 #[inline(never)]
 fn type_arguments<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, (SimpleSpan, Vec<Type<C::Slice>>), C> {
+) -> PResult<
+  'inp,
+  (
+    SimpleSpan,
+    Vec<Type<C::Slice, SimpleSpan, C::Alloc>, C::Alloc>,
+  ),
+  C,
+> {
   angles(inp, Expectation::Type, |inp, kind, params| {
     if !begins_type(kind) {
       return Ok(false);
@@ -118,7 +129,7 @@ fn type_arguments<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Type References specification](https://spec.graphql.org/draft/#sec-Type-References).
 pub fn ty<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Type<C::Slice>, C> {
+) -> PResult<'inp, Type<C::Slice, SimpleSpan, C::Alloc>, C> {
   let path = match inp.peek()? {
     Some(Kind::Identifier) => {
       let first = name_at_head(inp);
@@ -136,8 +147,8 @@ pub fn ty<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 fn path_type<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-  path: Path<C::Slice>,
-) -> PResult<'inp, Type<C::Slice>, C> {
+  path: Path<C::Slice, SimpleSpan, C::Alloc>,
+) -> PResult<'inp, Type<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = path.span().start();
   // A path's arguments are the second way a GraphQLx type nests, so the list that closes the
   // cycle is the one `Nested` releases. Every other carrier that holds an argument list holds
@@ -159,7 +170,7 @@ fn path_type<'inp, C: GraphqlxContext<'inp>>(
 #[inline(never)]
 fn list_type<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Type<C::Slice>, C> {
+) -> PResult<'inp, Type<C::Slice, SimpleSpan, C::Alloc>, C> {
   let open = inp.take();
   let element = ty(inp)?;
   if inp.eat(Kind::RBracket)?.is_none() {
@@ -168,7 +179,7 @@ fn list_type<'inp, C: GraphqlxContext<'inp>>(
   let required = inp.eat(Kind::Bang)?.is_some();
   let span = SimpleSpan::new(open.start(), inp.offset());
   let list = ListType::new(span, element, required);
-  Ok(Type::List(nest(inp, list)))
+  nest(inp, list).map(Type::List)
 }
 
 graphqlx_api! {
@@ -178,5 +189,5 @@ graphqlx_api! {
   /// GraphQLx paths and generic type arguments.
   ///
   /// See [`ty`] and the [GraphQL Type References specification](https://spec.graphql.org/draft/#sec-Type-References).
-  S, Type<S>, ty;
+  S in A, Type<S, SimpleSpan, A>, ty;
 }

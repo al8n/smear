@@ -5,6 +5,7 @@
 //! and an extension's keyword is read once before its committed tail. A head that begins nothing
 //! stays.
 
+use core::alloc::Allocator;
 use std::{boxed::Box, vec::Vec};
 
 use smear_lexer::{
@@ -34,7 +35,7 @@ use super::{
   },
 };
 use crate::{
-  combinator::{Enclosed, boxed, enclosed, list, list_of},
+  combinator::{Enclosed, enclosed, list, list_of, make_room},
   generic::FieldDefinition as FieldDefinitionCore,
   graphqlx::{
     ast::{

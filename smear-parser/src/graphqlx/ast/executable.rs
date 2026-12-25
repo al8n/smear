@@ -1,6 +1,8 @@
 //! GraphQLx executable-definition AST aliases and enums.
 
+use core::alloc::Allocator;
 use derive_more::{Display, From, IsVariant, TryUnwrap, Unwrap};
+use std::alloc::Global;
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
@@ -11,33 +13,38 @@ use super::{
   ExecutableDefinitionHeader, ExecutableDefinitionName, ExecutableDefinitionTypeGenerics,
   SelectionSet, StringValue, Type, TypeCondition, VariableValue, WhereClause,
 };
+use crate::value::node_traits;
 
 /// A GraphQLx node with an optional leading string description.
 pub type Described<T, S, Span = SimpleSpan> =
   crate::executable::Described<T, StringValue<S, Span>, Span>;
 
 /// A GraphQLx variable definition in an executable operation.
-pub type VariableDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type VariableDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::executable::VariableDefinition<
     VariableValue<S, Span>,
     Ty,
-    DefaultInputValue<S, Span>,
-    ConstDirectives<S, Span>,
+    DefaultInputValue<S, Span, A>,
+    ConstDirectives<S, Span, A>,
     Span,
   >;
 
 /// A described GraphQLx variable definition.
-pub type DescribedVariableDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  Described<VariableDefinition<S, Span, Ty>, S, Span>;
+pub type DescribedVariableDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  Described<VariableDefinition<S, Span, A, Ty>, S, Span>;
 
 /// A collection of GraphQLx variable definitions.
 pub type VariablesDefinition<
   S,
   Span = SimpleSpan,
-  Ty = Type<S, Span>,
-  Container = DefaultVec<DescribedVariableDefinition<S, Span, Ty>>,
-> =
-  crate::executable::VariablesDefinition<DescribedVariableDefinition<S, Span, Ty>, Span, Container>;
+  A = Global,
+  Ty = Type<S, Span, A>,
+  Container = DefaultVec<DescribedVariableDefinition<S, Span, A, Ty>, A>,
+> = crate::executable::VariablesDefinition<
+  DescribedVariableDefinition<S, Span, A, Ty>,
+  Span,
+  Container,
+>;
 
 /// The GraphQLx operation keyword (`query`, `mutation`, or `subscription`).
 ///
@@ -121,44 +128,51 @@ impl<Span> AsRef<str> for OperationType<Span> {
 
 /// A named GraphQLx operation with optional definition generics and `where`
 /// constraints on its selection set.
-pub type NamedOperationDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type NamedOperationDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::executable::NamedOperationDefinition<
-    DefinitionName<S, Span, Ty>,
+    DefinitionName<S, Span, A, Ty>,
     OperationType<Span>,
-    VariablesDefinition<S, Span, Ty>,
-    Directives<S, Span>,
-    Constrained<SelectionSet<S, Span>, WhereClause<S, Span, Ty>, Span>,
+    VariablesDefinition<S, Span, A, Ty>,
+    Directives<S, Span, A>,
+    Constrained<SelectionSet<S, Span, A>, WhereClause<S, Span, A, Ty>, Span>,
     Span,
   >;
 
 /// A GraphQLx fragment definition with implementation/name generics and an
 /// optional `where` clause on its selection set.
-pub type FragmentDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type FragmentDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::executable::FragmentDefinition<
     ExecutableDefinitionHeader<
-      ExecutableDefinitionTypeGenerics<S, Span>,
-      ExecutableDefinitionName<S, Span>,
+      ExecutableDefinitionTypeGenerics<S, Span, A>,
+      ExecutableDefinitionName<S, Span, A>,
       Span,
     >,
-    TypeCondition<S, Span, Ty>,
-    Directives<S, Span>,
-    Constrained<SelectionSet<S, Span>, WhereClause<S, Span, Ty>, Span>,
+    TypeCondition<S, Span, A, Ty>,
+    Directives<S, Span, A>,
+    Constrained<SelectionSet<S, Span, A>, WhereClause<S, Span, A, Ty>, Span>,
     Span,
   >;
 
 /// A GraphQLx operation definition, either named or query shorthand.
-#[derive(Debug, Clone, PartialEq, Eq, From, IsVariant, TryUnwrap, Unwrap)]
+#[derive(From, IsVariant, TryUnwrap, Unwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
 #[non_exhaustive]
-pub enum OperationDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> {
+pub enum OperationDefinition<S, Span = SimpleSpan, A: Allocator = Global, Ty = Type<S, Span, A>> {
   /// A named `query`, `mutation`, or `subscription` operation.
-  Named(NamedOperationDefinition<S, Span, Ty>),
+  Named(NamedOperationDefinition<S, Span, A, Ty>),
   /// A query-shorthand selection set.
-  Shorthand(SelectionSet<S, Span>),
+  Shorthand(SelectionSet<S, Span, A>),
 }
 
-impl<S, Span, Ty> OperationDefinition<S, Span, Ty> {
+node_traits!(
+  OperationDefinition<S, Span, A, Ty>,
+  [S, Span, Ty] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { enum Named, Shorthand }
+);
+
+impl<S, Span, A: Allocator, Ty> OperationDefinition<S, Span, A, Ty> {
   /// Returns the complete operation span.
   #[inline]
   pub const fn span(&self) -> &Span {
@@ -169,14 +183,14 @@ impl<S, Span, Ty> OperationDefinition<S, Span, Ty> {
   }
 }
 
-impl<S, Span, Ty> AsSpan<Span> for OperationDefinition<S, Span, Ty> {
+impl<S, Span, A: Allocator, Ty> AsSpan<Span> for OperationDefinition<S, Span, A, Ty> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S, Span, Ty> IntoSpan<Span> for OperationDefinition<S, Span, Ty> {
+impl<S, Span, A: Allocator, Ty> IntoSpan<Span> for OperationDefinition<S, Span, A, Ty> {
   #[inline]
   fn into_span(self) -> Span {
     match self {
@@ -187,18 +201,25 @@ impl<S, Span, Ty> IntoSpan<Span> for OperationDefinition<S, Span, Ty> {
 }
 
 /// A GraphQLx executable definition, either an operation or a fragment.
-#[derive(Debug, Clone, PartialEq, Eq, From, IsVariant, TryUnwrap, Unwrap)]
+#[derive(From, IsVariant, TryUnwrap, Unwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
 #[non_exhaustive]
-pub enum ExecutableDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> {
+pub enum ExecutableDefinition<S, Span = SimpleSpan, A: Allocator = Global, Ty = Type<S, Span, A>> {
   /// An operation definition.
-  Operation(OperationDefinition<S, Span, Ty>),
+  Operation(OperationDefinition<S, Span, A, Ty>),
   /// A fragment definition.
-  Fragment(FragmentDefinition<S, Span, Ty>),
+  Fragment(FragmentDefinition<S, Span, A, Ty>),
 }
 
-impl<S, Span, Ty> ExecutableDefinition<S, Span, Ty> {
+node_traits!(
+  ExecutableDefinition<S, Span, A, Ty>,
+  [S, Span, Ty] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { enum Operation, Fragment }
+);
+
+impl<S, Span, A: Allocator, Ty> ExecutableDefinition<S, Span, A, Ty> {
   /// Returns the complete executable-definition span.
   #[inline]
   pub const fn span(&self) -> &Span {
@@ -209,14 +230,14 @@ impl<S, Span, Ty> ExecutableDefinition<S, Span, Ty> {
   }
 }
 
-impl<S, Span, Ty> AsSpan<Span> for ExecutableDefinition<S, Span, Ty> {
+impl<S, Span, A: Allocator, Ty> AsSpan<Span> for ExecutableDefinition<S, Span, A, Ty> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S, Span, Ty> IntoSpan<Span> for ExecutableDefinition<S, Span, Ty> {
+impl<S, Span, A: Allocator, Ty> IntoSpan<Span> for ExecutableDefinition<S, Span, A, Ty> {
   #[inline]
   fn into_span(self) -> Span {
     match self {
@@ -227,5 +248,5 @@ impl<S, Span, Ty> IntoSpan<Span> for ExecutableDefinition<S, Span, Ty> {
 }
 
 /// A top-level GraphQLx executable definition with an optional description.
-pub type DescribedExecutableDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  Described<ExecutableDefinition<S, Span, Ty>, S, Span>;
+pub type DescribedExecutableDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  Described<ExecutableDefinition<S, Span, A, Ty>, S, Span>;

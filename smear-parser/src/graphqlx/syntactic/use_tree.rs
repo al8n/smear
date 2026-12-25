@@ -46,7 +46,7 @@ use crate::{
 /// else is refused against what may stand there.
 fn glob_or_group<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, UseTreeKind<C::Slice>, C> {
+) -> PResult<'inp, UseTreeKind<C::Slice, SimpleSpan, C::Alloc>, C> {
   match inp.peek()? {
     Some(Kind::Asterisk) => {
       inp.take();
@@ -61,11 +61,12 @@ fn glob_or_group<'inp, C: GraphqlxContext<'inp>>(
 /// answers the glob or the group the first other `::` leads to — `None` when no `::` follows.
 fn segments_then_scope<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-  segments: &mut Vec<Name<C::Slice>>,
-) -> PResult<'inp, Option<UseTreeKind<C::Slice>>, C> {
+  segments: &mut Vec<Name<C::Slice>, C::Alloc>,
+) -> PResult<'inp, Option<UseTreeKind<C::Slice, SimpleSpan, C::Alloc>>, C> {
   while inp.eat(Kind::PathSeparator)?.is_some() {
     if inp.at(Kind::Identifier)? {
-      segments.push(name_at_head(inp));
+      let name = name_at_head(inp);
+      inp.push_into(segments, name)?;
     } else {
       return glob_or_group(inp).map(Some);
     }
@@ -79,7 +80,7 @@ fn segments_then_scope<'inp, C: GraphqlxContext<'inp>>(
 /// group or straight after a `::`, where a name is what the grammar reads.
 fn binding<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, UseTreeKind<C::Slice>, C> {
+) -> PResult<'inp, UseTreeKind<C::Slice, SimpleSpan, C::Alloc>, C> {
   Ok(UseTreeKind::Simple(
     match eat_keyword(inp, ContextualKeyword::As)? {
       Some(_) => Some(take_name(inp)?),
@@ -94,8 +95,8 @@ fn tree_after_first_name<'inp, C: GraphqlxContext<'inp>>(
   start: usize,
   root: PathRoot,
   first: Name<C::Slice>,
-) -> PResult<'inp, UseTree<C::Slice>, C> {
-  let mut segments = list_of(inp, first);
+) -> PResult<'inp, UseTree<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let mut segments = list_of(inp, first)?;
   let scope = segments_then_scope(inp, &mut segments)?;
   let end = segments
     .last()
@@ -113,7 +114,7 @@ fn tree_after_first_name<'inp, C: GraphqlxContext<'inp>>(
 /// string source are refused in it.
 fn group<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Nested<UseTree<C::Slice>>, C> {
+) -> PResult<'inp, Nested<UseTree<C::Slice, SimpleSpan, C::Alloc>, C::Alloc>, C> {
   let Enclosed {
     elements, closer, ..
   } = enclosed::<C, Brace, _>(inp, |inp, _, trees| {
@@ -140,7 +141,7 @@ fn group<'inp, C: GraphqlxContext<'inp>>(
 /// production.
 pub fn use_tree<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, UseTree<C::Slice>, C> {
+) -> PResult<'inp, UseTree<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   match inp.peek()? {
     Some(Kind::Identifier) => {
@@ -177,7 +178,7 @@ pub fn use_tree<'inp, C: GraphqlxContext<'inp>>(
 pub(super) fn use_definition_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, UseDefinition<C::Slice>, C> {
+) -> PResult<'inp, UseDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let tree = use_tree(inp)?;
   let span = SimpleSpan::new(start, tree.span().end());
   Ok(UseDefinition::new(span, tree))
@@ -189,7 +190,7 @@ pub(super) fn use_definition_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 /// production.
 pub fn use_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, UseDefinition<C::Slice>, C> {
+) -> PResult<'inp, UseDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = commit_keyword(inp, ContextualKeyword::Use, Expectation::Use)?.start();
   use_definition_after_keyword(inp, start)
 }
@@ -199,11 +200,11 @@ graphqlx_api! {
   ///
   /// See [`use_tree`]. This is a GraphQLx dialect production with no
   /// corresponding GraphQL draft production.
-  S, UseTree<S>, use_tree;
+  S in A, UseTree<S, SimpleSpan, A>, use_tree;
 
   /// Parses a committed GraphQLx `use` item.
   ///
   /// See [`use_definition`]. This is a GraphQLx dialect production with no
   /// corresponding GraphQL draft production.
-  S, UseDefinition<S>, use_definition;
+  S in A, UseDefinition<S, SimpleSpan, A>, use_definition;
 }

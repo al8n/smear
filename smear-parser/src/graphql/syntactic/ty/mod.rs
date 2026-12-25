@@ -26,7 +26,7 @@ use crate::{
 /// See the [GraphQL Type References specification](https://spec.graphql.org/draft/#sec-Type-References).
 pub fn ty<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Type<Name<C::Slice>>, C> {
+) -> PResult<'inp, Type<Name<C::Slice>, C::Alloc>, C> {
   match inp.peek()? {
     Some(Kind::Identifier) => {
       let span = inp.take();
@@ -44,7 +44,7 @@ pub fn ty<'inp, C: GraphqlContext<'inp>>(
 #[inline(never)]
 fn list_type<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Type<Name<C::Slice>>, C> {
+) -> PResult<'inp, Type<Name<C::Slice>, C::Alloc>, C> {
   let open = inp.take();
   let inner = ty(inp)?;
   if inp.eat(Kind::RBracket)?.is_none() {
@@ -53,7 +53,7 @@ fn list_type<'inp, C: GraphqlContext<'inp>>(
   let required = inp.eat(Kind::Bang)?.is_some();
   let span = SimpleSpan::new(open.start(), inp.offset());
   let list = ListType::new(span, inner, required);
-  Ok(Type::List(nest(inp, list)))
+  nest(inp, list).map(Type::List)
 }
 
 graphql_api! {
@@ -63,7 +63,7 @@ graphql_api! {
   /// trailing `!` into the selected node's required flag.
   ///
   /// See the [GraphQL Type References specification](https://spec.graphql.org/draft/#sec-Type-References).
-  S, Type<Name<S>>, ty;
+  S in A, Type<Name<S>, A>, ty;
 }
 
 #[cfg(test)]

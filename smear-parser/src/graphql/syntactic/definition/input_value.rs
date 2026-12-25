@@ -7,7 +7,7 @@ use super::*;
 /// See the [GraphQL Input Value Definition specification](https://spec.graphql.org/draft/#InputValueDefinition).
 pub fn input_value_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, InputValueDefinition<C::Slice>, C> {
+) -> PResult<'inp, InputValueDefinition<C::Slice, C::Alloc>, C> {
   let start = inp.here()?;
   let description = description(inp)?;
   let name = take_name(inp)?;
@@ -27,5 +27,5 @@ graphql_api! {
   /// Parses an SDL input value definition.
   ///
   /// See the [GraphQL Input Value Definition specification](https://spec.graphql.org/draft/#InputValueDefinition).
-  S, InputValueDefinition<S>, input_value_definition;
+  S in A, InputValueDefinition<S, A>, input_value_definition;
 }

@@ -25,7 +25,7 @@ fn root_operation_type<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Root Operation Type Definition specification](https://spec.graphql.org/draft/#RootOperationTypeDefinition).
 pub fn root_operation_type_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, RootOperationTypeDefinition<C::Slice>, C> {
+) -> PResult<'inp, RootOperationTypeDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let operation_type = root_operation_type(inp)?;
   take(inp, Kind::Colon, Expectation::Colon)?;
   let name = type_path(inp)?;
@@ -38,7 +38,7 @@ pub fn root_operation_type_definition<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
 pub fn root_operation_types_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, RootOperationTypesDefinition<C::Slice>, C> {
+) -> PResult<'inp, RootOperationTypesDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let (span, definitions) =
     nonempty::<C, Brace, _>(inp, OPERATION_TYPE, root_operation_type_definition)?;
   Ok(RootOperationTypesDefinition::new(span, definitions))
@@ -52,7 +52,7 @@ pub fn root_operation_types_definition<'inp, C: GraphqlxContext<'inp>>(
 pub(super) fn schema_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, SchemaDefinition<C::Slice>, C> {
+) -> PResult<'inp, SchemaDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let directives = eat_schema_directives(inp)?;
   if !inp.at(Kind::LBrace)? {
     return Err(unexpected(inp, Expectation::LBrace));
@@ -67,7 +67,7 @@ pub(super) fn schema_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
 pub fn schema_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, SchemaDefinition<C::Slice>, C> {
+) -> PResult<'inp, SchemaDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = take_keyword(inp, ContextualKeyword::Schema)?.start();
   schema_after_keyword(inp, start)
 }
@@ -78,15 +78,15 @@ graphqlx_api! {
   /// GraphQLx permits a qualified type path after the colon.
   ///
   /// See the [GraphQL Root Operation Type Definition specification](https://spec.graphql.org/draft/#RootOperationTypeDefinition).
-  S, RootOperationTypeDefinition<S>, root_operation_type_definition;
+  S in A, RootOperationTypeDefinition<S, SimpleSpan, A>, root_operation_type_definition;
 
   /// Parses a nonempty GraphQLx root-operation-types definition.
   ///
   /// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
-  S, RootOperationTypesDefinition<S>, root_operation_types_definition;
+  S in A, RootOperationTypesDefinition<S, SimpleSpan, A>, root_operation_types_definition;
 
   /// Parses a GraphQLx schema definition.
   ///
   /// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
-  S, SchemaDefinition<S>, schema_definition;
+  S in A, SchemaDefinition<S, SimpleSpan, A>, schema_definition;
 }

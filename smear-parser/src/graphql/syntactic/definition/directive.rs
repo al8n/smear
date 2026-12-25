@@ -94,12 +94,12 @@ pub fn location<'inp, C: GraphqlContext<'inp>>(
 #[inline]
 fn wanted_location<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-  locations: &mut Vec<Location>,
+  locations: &mut Vec<Location, C::Alloc>,
 ) -> PResult<'inp, bool, C> {
   match peek_location(inp)? {
     Some(location) => {
       inp.take();
-      locations.push(location);
+      inp.push_into(locations, location)?;
       Ok(true)
     }
     None => tell(inp, Expectation::DirectiveLocation),
@@ -134,7 +134,7 @@ fn tell<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Directive Locations specification](https://spec.graphql.org/draft/#DirectiveLocations).
 pub fn directive_locations<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, DirectiveLocations<Location>, C> {
+) -> PResult<'inp, DirectiveLocations<Location, Vec<Location, C::Alloc>>, C> {
   let (behind, start) = (inp.offset(), inp.here()?);
   let mut locations = list(inp);
   inp.eat(Kind::Pipe)?;
@@ -145,7 +145,7 @@ pub fn directive_locations<'inp, C: GraphqlContext<'inp>>(
     } else if let Some(location) = peek_location(inp)? {
       tell(inp, Expectation::Pipe)?;
       inp.take();
-      locations.push(location);
+      inp.push_into(&mut locations, location)?;
     } else {
       break;
     }
@@ -160,7 +160,7 @@ pub fn directive_locations<'inp, C: GraphqlContext<'inp>>(
 pub(super) fn directive_after_keyword<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, DirectiveDefinition<C::Slice>, C> {
+) -> PResult<'inp, DirectiveDefinition<C::Slice, C::Alloc>, C> {
   take(inp, Kind::At, Expectation::At)?;
   let name = take_name(inp)?;
   let arguments_definition = eat_arguments_definition(inp)?;
@@ -186,7 +186,7 @@ pub(super) fn directive_after_keyword<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Directive Definition specification](https://spec.graphql.org/draft/#DirectiveDefinition).
 pub fn directive_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, DirectiveDefinition<C::Slice>, C> {
+) -> PResult<'inp, DirectiveDefinition<C::Slice, C::Alloc>, C> {
   let start = take_keyword(inp, ContextualKeyword::Directive)?.start();
   directive_after_keyword(inp, start)
 }
@@ -195,15 +195,15 @@ graphql_api! {
   /// Parses a directive definition.
   ///
   /// See the [GraphQL Directive Definition specification](https://spec.graphql.org/draft/#DirectiveDefinition).
-  S, DirectiveDefinition<S>, directive_definition;
+  S in A, DirectiveDefinition<S, A>, directive_definition;
 }
 
-impl DirectiveLocations<Location> {
+impl<A: Allocator + Clone> DirectiveLocations<Location, Vec<Location, A>> {
   /// Parses a nonempty SDL directive-locations list.
   ///
   /// See the [GraphQL Directive Locations specification](https://spec.graphql.org/draft/#DirectiveLocations).
   #[inline]
-  pub fn graphql<'inp, C: GraphqlContext<'inp>>(
+  pub fn graphql<'inp, C: GraphqlContext<'inp, Alloc = A>>(
     inp: &mut GraphqlInput<'inp, C>,
   ) -> PResult<'inp, Self, C> {
     directive_locations(inp)

@@ -1038,7 +1038,7 @@ pub mod value_variant_namespace {
 /// | 2 | variant namespace — `use Enum::{V}` and `use Enum::*` | [`value_variant_namespace`] |
 /// | 3 | arity | `arities` |
 /// | 4 | parameter positions | the twelve element-type pins |
-/// | 5 | inference at variant construction | the six `let`s, unannotated where a variant names the parameter |
+/// | 5 | inference at variant construction | the six `let`s, each with the type that names its parameters |
 /// | 6 | qualified patterns, exhaustive with no wildcard | `exhaustive` |
 /// | 7 | not `#[non_exhaustive]` — an out-of-crate exhaustive match compiles | `exhaustive` |
 /// | 8 | derive output — `Debug`, `Clone`, `PartialEq`, `IsVariant`, `Unwrap`, `TryUnwrap` | `derives` |
@@ -1066,12 +1066,19 @@ pub mod value_variant_namespace {
 /// row 3 is about arity, which changed; row 4 is about *positions*, and inserting `I` ahead of
 /// `Container` is precisely the reinterpretation an earlier draft of this axis committed on
 /// `ast::InputValue` and this probe caught. So the eight container pins below are written at both
-/// widths, and each names `Container` in the argument slot it has always been in — if `I` were
-/// ever given a default, `List<S, Own<…>>` would bind `Own<…>` to the payload and these lines
-/// would stop compiling, which is the check standing in for a defaulted parameter's silence.
+/// widths, and each names `Container` behind the allocator — if `I` were ever given a default,
+/// `List<S, Global, Own<…>>` would bind `Global` to the payload and these lines would stop
+/// compiling, which is the check standing in for a defaulted parameter's silence.
+///
+/// **The trees took the allocator of their containers after that,** in front of `Container`, whose
+/// default lies in it. It has a default itself, so a type that names neither is the one it was. Two
+/// things are not: `List<S, Own<…>>` is refused, because `Own<…>` is no allocator, and a variant that
+/// is built where nothing says its type has to be given one.
 /// Rows 1, 2 and 6–12 do not depend on `I` beyond needing it named, and are crossed with it where
 /// that is free.
 pub fn value_parameters_are_source_compatible(src: &str) -> (usize, usize) {
+  use std::alloc::Global;
+
   use smear::{
     lexer::tokora::SimpleSpan,
     parser::graphql::ast::{
@@ -1126,20 +1133,22 @@ pub fn value_parameters_are_source_compatible(src: &str) -> (usize, usize) {
   arities::<&str, i32>(None, None);
   arities::<&str, i64>(None, None);
 
-  // ── Inference: a variant built with no annotation, once per enum per alias set ────────────
+  // ── Inference: a variant built where nothing but the annotation names the allocator ───────
   let parsed_string = graphql_syntactic::parse(StringValue::<&str>::graphql, src)
     .expect("the probe's source is a string literal");
 
   let mut constructions = 0usize;
 
-  let value = InputValue::String(parsed_string.clone());
+  // `String` mentions no allocator, and a default is no answer to inference: so the type says it, in
+  // the word that it always took.
+  let value: InputValue<&str> = InputValue::String(parsed_string.clone());
   constructions += usize::from(value.is_string());
 
-  let const_value = ConstInputValue::String(parsed_string.clone());
+  let const_value: ConstInputValue<&str> = ConstInputValue::String(parsed_string.clone());
   constructions += usize::from(const_value.is_string());
 
-  // At the materialised tree, `String` mentions neither parameter, so both come from inference:
-  // `S` from the argument and `I` from the annotation these two carry. That is the honest shape —
+  // At the materialised tree, `String` mentions no width either: `S` comes from the argument, and
+  // `I` from the annotation these carry. That is the honest shape —
   // a variant that names no payload cannot infer a payload — and it is what a defaulted `I` would
   // have hidden.
   let materialized_value: materialized::InputValue<&str, i64> =
@@ -1158,45 +1167,48 @@ pub fn value_parameters_are_source_compatible(src: &str) -> (usize, usize) {
     materialized::ConstInputValue::String(parsed_string);
   constructions += usize::from(materialized_const_value_32.is_string());
 
-  // ── Position: `Container` is the second argument, on both sides ───────────────────────────
+  // ── Position: `Container` stands behind the allocator, on both sides ──────────────────────
   let span = SimpleSpan::new(0, 0);
   let mut positions = 0usize;
 
-  let list = List::<&str, Own<InputValue<&str>>>::new(span, Own(Vec::new()));
+  let list = List::<&str, Global, Own<InputValue<&str>>>::new(span, Own(Vec::new()));
   let _: &[InputValue<&str>] = list.values();
   positions += 1;
 
-  let object = Object::<&str, Own<ObjectField<&str>>>::new(span, Own(Vec::new()));
+  let object = Object::<&str, Global, Own<ObjectField<&str>>>::new(span, Own(Vec::new()));
   let _: &[ObjectField<&str>] = object.fields();
   positions += 1;
 
-  let const_list = ConstList::<&str, Own<ConstInputValue<&str>>>::new(span, Own(Vec::new()));
+  let const_list =
+    ConstList::<&str, Global, Own<ConstInputValue<&str>>>::new(span, Own(Vec::new()));
   let _: &[ConstInputValue<&str>] = const_list.values();
   positions += 1;
 
-  let const_object = ConstObject::<&str, Own<ConstObjectField<&str>>>::new(span, Own(Vec::new()));
+  let const_object =
+    ConstObject::<&str, Global, Own<ConstObjectField<&str>>>::new(span, Own(Vec::new()));
   let _: &[ConstObjectField<&str>] = const_object.fields();
   positions += 1;
 
-  // `Container` is the argument AFTER the width on the materialised aliases, and these four are
-  // written at both widths because that is where a positional mistake shows. `Own<…>` in the
-  // third slot is only `Own<…>` while `I` is named in the second; a defaulted `I` would bind it
-  // to the payload instead, which is the silent reinterpretation this probe exists to refuse.
+  // The width stands before both on the materialised aliases, and these four are written at both
+  // widths because that is where a positional mistake shows. `Global` in the third slot is only the
+  // allocator while `I` is named in the second; a defaulted `I` would bind it to the payload instead,
+  // which is the silent reinterpretation this probe exists to refuse.
   fn materialized_positions<I>(span: SimpleSpan) -> usize {
-    let list = materialized::List::<&str, I, Own<materialized::InputValue<&str, I>>>::new(
+    let list = materialized::List::<&str, I, Global, Own<materialized::InputValue<&str, I>>>::new(
       span,
       Own(Vec::new()),
     );
     let _: &[materialized::InputValue<&str, I>] = list.values();
 
-    let object = materialized::Object::<&str, I, Own<materialized::ObjectField<&str, I>>>::new(
-      span,
-      Own(Vec::new()),
-    );
+    let object =
+      materialized::Object::<&str, I, Global, Own<materialized::ObjectField<&str, I>>>::new(
+        span,
+        Own(Vec::new()),
+      );
     let _: &[materialized::ObjectField<&str, I>] = object.fields();
 
     let const_list =
-      materialized::ConstList::<&str, I, Own<materialized::ConstInputValue<&str, I>>>::new(
+      materialized::ConstList::<&str, I, Global, Own<materialized::ConstInputValue<&str, I>>>::new(
         span,
         Own(Vec::new()),
       );
@@ -1205,6 +1217,7 @@ pub fn value_parameters_are_source_compatible(src: &str) -> (usize, usize) {
     let const_object = materialized::ConstObject::<
       &str,
       I,
+      Global,
       Own<materialized::ConstObjectField<&str, I>>,
     >::new(span, Own(Vec::new()));
     let _: &[materialized::ConstObjectField<&str, I>] = const_object.fields();

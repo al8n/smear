@@ -29,7 +29,7 @@ use crate::{
 /// See the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
 pub fn argument<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Argument<C::Slice>, C> {
+) -> PResult<'inp, Argument<C::Slice, C::Alloc>, C> {
   let name = take_name(inp)?;
   take(inp, Kind::Colon, Expectation::Colon)?;
   let value = take_value(inp)?;
@@ -45,7 +45,7 @@ pub fn argument<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
 pub fn const_argument<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ConstArgument<C::Slice>, C> {
+) -> PResult<'inp, ConstArgument<C::Slice, C::Alloc>, C> {
   let name = take_name(inp)?;
   take(inp, Kind::Colon, Expectation::Colon)?;
   let value = take_const_value(inp)?;
@@ -57,7 +57,7 @@ pub fn const_argument<'inp, C: GraphqlContext<'inp>>(
 #[inline(always)]
 pub(super) fn committed_arguments<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Arguments<C::Slice>, C> {
+) -> PResult<'inp, Arguments<C::Slice, C::Alloc>, C> {
   let Enclosed { span, elements, .. } = enclosed::<C, Paren, _>(inp, |inp, _, arguments| {
     arguments.push(argument(inp)?);
     Ok(true)
@@ -68,7 +68,7 @@ pub(super) fn committed_arguments<'inp, C: GraphqlContext<'inp>>(
 /// The `(`-committed half of [`const_arguments`], for a caller that has seen the `(`.
 pub(super) fn committed_const_arguments<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ConstArguments<C::Slice>, C> {
+) -> PResult<'inp, ConstArguments<C::Slice, C::Alloc>, C> {
   let Enclosed { span, elements, .. } = enclosed::<C, Paren, _>(inp, |inp, _, arguments| {
     arguments.push(const_argument(inp)?);
     Ok(true)
@@ -85,7 +85,7 @@ pub(super) fn committed_const_arguments<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
 pub fn arguments<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Arguments<C::Slice>, C> {
+) -> PResult<'inp, Arguments<C::Slice, C::Alloc>, C> {
   if inp.at(Kind::LParen)? {
     return committed_arguments(inp);
   }
@@ -102,7 +102,7 @@ pub fn arguments<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
 pub fn const_arguments<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ConstArguments<C::Slice>, C> {
+) -> PResult<'inp, ConstArguments<C::Slice, C::Alloc>, C> {
   if inp.at(Kind::LParen)? {
     return committed_const_arguments(inp);
   }
@@ -113,24 +113,24 @@ graphql_api! {
   /// Parses one committed executable GraphQL argument.
   ///
   /// See [`argument`] and the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
-  S, Argument<S>, argument;
+  S in A, Argument<S, A>, argument;
 
   /// Parses one committed constant GraphQL argument.
   ///
   /// See [`const_argument`] and the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
-  S, ConstArgument<S>, const_argument;
+  S in A, ConstArgument<S, A>, const_argument;
 
   /// Parses executable GraphQL arguments, returning an empty zero-width collection
   /// without consuming when `(` is absent.
   ///
   /// See [`arguments`] and the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
-  S, Arguments<S>, arguments;
+  S in A, Arguments<S, A>, arguments;
 
   /// Parses constant GraphQL arguments, returning an empty zero-width collection
   /// without consuming when `(` is absent.
   ///
   /// See [`const_arguments`] and the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
-  S, ConstArguments<S>, const_arguments;
+  S in A, ConstArguments<S, A>, const_arguments;
 }
 
 #[cfg(test)]

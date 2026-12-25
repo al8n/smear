@@ -13,6 +13,7 @@
 //! name, colon, and value without consuming a wrong token. Default values commit on
 //! `=` and validate the const-value tail without consuming a wrong token.
 
+use core::alloc::Allocator;
 use smear_lexer::{
   graphql::{
     ContextualKeyword,
@@ -250,7 +251,7 @@ fn value_or<'inp, C, N>(
 ) -> PResult<'inp, N::Value, C>
 where
   C: GraphqlContext<'inp>,
-  N: Numbers<C::Slice>,
+  N: Numbers<C::Slice, C::Alloc>,
 {
   Ok(match inp.peek()? {
     Some(Kind::Dollar) => {
@@ -271,7 +272,7 @@ fn const_value_or<'inp, C, N>(
 ) -> PResult<'inp, N::ConstValue, C>
 where
   C: GraphqlContext<'inp>,
-  N: Numbers<C::Slice>,
+  N: Numbers<C::Slice, C::Alloc>,
 {
   Ok(match inp.peek()? {
     Some(Kind::LBracket) => const_list_value_with::<C, N>(inp)?.into(),
@@ -290,7 +291,7 @@ fn scalar_or<'inp, C, N, V>(
 ) -> PResult<'inp, V, C>
 where
   C: GraphqlContext<'inp>,
-  N: Numbers<C::Slice>,
+  N: Numbers<C::Slice, C::Alloc>,
   V: numbers::Scalars<C::Slice, N::Int, N::Float>,
 {
   Ok(match kind {
@@ -329,7 +330,7 @@ where
 fn value_with<'inp, C, N>(inp: &mut GraphqlInput<'inp, C>) -> PResult<'inp, N::Value, C>
 where
   C: GraphqlContext<'inp>,
-  N: Numbers<C::Slice>,
+  N: Numbers<C::Slice, C::Alloc>,
 {
   value_or::<C, N>(inp, |inp| unexpected_or_end(inp, Expectation::InputValue))
 }
@@ -337,7 +338,7 @@ where
 fn const_value_with<'inp, C, N>(inp: &mut GraphqlInput<'inp, C>) -> PResult<'inp, N::ConstValue, C>
 where
   C: GraphqlContext<'inp>,
-  N: Numbers<C::Slice>,
+  N: Numbers<C::Slice, C::Alloc>,
 {
   const_value_or::<C, N>(inp, |inp| {
     unexpected_or_end(inp, Expectation::ConstInputValue)
@@ -363,10 +364,10 @@ const fn begins_value(kind: Kind) -> bool {
 
 fn list_value_with<'inp, C, N>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ValueList<C::Slice, N>, C>
+) -> PResult<'inp, ValueList<C::Slice, C::Alloc, N>, C>
 where
   C: GraphqlContext<'inp>,
-  N: Numbers<C::Slice>,
+  N: Numbers<C::Slice, C::Alloc>,
 {
   let Enclosed { span, elements, .. } = enclosed::<C, Bracket, _>(inp, |inp, kind, values| {
     if !begins_value(kind) {
@@ -380,10 +381,10 @@ where
 
 fn const_list_value_with<'inp, C, N>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ConstValueList<C::Slice, N>, C>
+) -> PResult<'inp, ConstValueList<C::Slice, C::Alloc, N>, C>
 where
   C: GraphqlContext<'inp>,
-  N: Numbers<C::Slice>,
+  N: Numbers<C::Slice, C::Alloc>,
 {
   let Enclosed { span, elements, .. } = enclosed::<C, Bracket, _>(inp, |inp, kind, values| {
     if !begins_value(kind) {
@@ -439,10 +440,10 @@ fn field_name<'inp, C: GraphqlContext<'inp>>(
 
 fn object_field_with<'inp, C, N>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ValueObjectField<C::Slice, N>, C>
+) -> PResult<'inp, ValueObjectField<C::Slice, C::Alloc, N>, C>
 where
   C: GraphqlContext<'inp>,
-  N: Numbers<C::Slice>,
+  N: Numbers<C::Slice, C::Alloc>,
 {
   let name = field_name(inp)?;
   let value = value_or::<C, N>(inp, |inp| {
@@ -454,10 +455,10 @@ where
 
 fn const_object_field_with<'inp, C, N>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ConstValueObjectField<C::Slice, N>, C>
+) -> PResult<'inp, ConstValueObjectField<C::Slice, C::Alloc, N>, C>
 where
   C: GraphqlContext<'inp>,
-  N: Numbers<C::Slice>,
+  N: Numbers<C::Slice, C::Alloc>,
 {
   let name = field_name(inp)?;
   let value = const_value_or::<C, N>(inp, |inp| {
@@ -473,10 +474,10 @@ where
 
 fn object_value_with<'inp, C, N>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ValueObject<C::Slice, N>, C>
+) -> PResult<'inp, ValueObject<C::Slice, C::Alloc, N>, C>
 where
   C: GraphqlContext<'inp>,
-  N: Numbers<C::Slice>,
+  N: Numbers<C::Slice, C::Alloc>,
 {
   let Enclosed { span, elements, .. } = enclosed::<C, Brace, _>(inp, |inp, _, fields| {
     fields.push(object_field_with::<C, N>(inp)?);
@@ -487,10 +488,10 @@ where
 
 fn const_object_value_with<'inp, C, N>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ConstValueObject<C::Slice, N>, C>
+) -> PResult<'inp, ConstValueObject<C::Slice, C::Alloc, N>, C>
 where
   C: GraphqlContext<'inp>,
-  N: Numbers<C::Slice>,
+  N: Numbers<C::Slice, C::Alloc>,
 {
   let Enclosed { span, elements, .. } = enclosed::<C, Brace, _>(inp, |inp, _, fields| {
     fields.push(const_object_field_with::<C, N>(inp)?);
@@ -502,10 +503,10 @@ where
 /// The default value at the head, or `None` where no `=` is.
 fn default_value_with<'inp, C, N>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Option<ValueDefault<C::Slice, N>>, C>
+) -> PResult<'inp, Option<ValueDefault<C::Slice, C::Alloc, N>>, C>
 where
   C: GraphqlContext<'inp>,
-  N: Numbers<C::Slice>,
+  N: Numbers<C::Slice, C::Alloc>,
 {
   let Some(equal) = inp.eat(Kind::Equal)? else {
     return Ok(None);
@@ -517,10 +518,10 @@ where
 
 fn try_default_value_with<'inp, C, N>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ParseAttempt<ValueDefault<C::Slice, N>>, C>
+) -> PResult<'inp, ParseAttempt<ValueDefault<C::Slice, C::Alloc, N>>, C>
 where
   C: GraphqlContext<'inp>,
-  N: Numbers<C::Slice>,
+  N: Numbers<C::Slice, C::Alloc>,
 {
   default_value_with::<C, N>(inp).map(ParseAttempt::from)
 }
@@ -531,7 +532,7 @@ where
 #[inline(always)]
 pub(super) fn take_value<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, InputValue<C::Slice>, C> {
+) -> PResult<'inp, InputValue<C::Slice, C::Alloc>, C> {
   value_or::<C, SliceNumbers>(inp, |inp| unexpected(inp, Expectation::InputValue))
 }
 
@@ -539,7 +540,7 @@ pub(super) fn take_value<'inp, C: GraphqlContext<'inp>>(
 #[inline(always)]
 pub(super) fn take_const_value<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+) -> PResult<'inp, ConstInputValue<C::Slice, C::Alloc>, C> {
   const_value_or::<C, SliceNumbers>(inp, |inp| unexpected(inp, Expectation::ConstInputValue))
 }
 
@@ -555,24 +556,24 @@ macro_rules! over_slices {
 }
 
 over_slices! {
-  value => value_with: InputValue<C::Slice>;
-  const_value => const_value_with: ConstInputValue<C::Slice>;
+  value => value_with: InputValue<C::Slice, C::Alloc>;
+  const_value => const_value_with: ConstInputValue<C::Slice, C::Alloc>;
   /// Parses a committed GraphQL list value.
-  pub list_value => list_value_with: AstList<C::Slice>;
+  pub list_value => list_value_with: AstList<C::Slice, C::Alloc>;
   /// Parses a committed GraphQL list value of constants.
-  pub const_list_value => const_list_value_with: AstConstList<C::Slice>;
+  pub const_list_value => const_list_value_with: AstConstList<C::Slice, C::Alloc>;
   /// Parses one committed field of a GraphQL input object value.
-  pub object_field => object_field_with: ObjectField<C::Slice>;
+  pub object_field => object_field_with: ObjectField<C::Slice, C::Alloc>;
   /// Parses one committed field of a constant GraphQL input object value.
-  pub const_object_field => const_object_field_with: ConstObjectField<C::Slice>;
+  pub const_object_field => const_object_field_with: ConstObjectField<C::Slice, C::Alloc>;
   /// Parses a committed GraphQL input object value.
-  pub object_value => object_value_with: AstObject<C::Slice>;
+  pub object_value => object_value_with: AstObject<C::Slice, C::Alloc>;
   /// Parses a committed GraphQL input object value of constants.
-  pub const_object_value => const_object_value_with: AstConstObject<C::Slice>;
+  pub const_object_value => const_object_value_with: AstConstObject<C::Slice, C::Alloc>;
   /// Attempts a GraphQL default value, declining without consuming when `=` is absent.
-  pub try_default_value => try_default_value_with: ParseAttempt<DefaultInputValue<C::Slice>>;
+  pub try_default_value => try_default_value_with: ParseAttempt<DefaultInputValue<C::Slice, C::Alloc>>;
   /// Parses an optional GraphQL default value: `None`, and nothing consumed, when `=` is absent.
-  pub default_value => default_value_with: Option<DefaultInputValue<C::Slice>>;
+  pub default_value => default_value_with: Option<DefaultInputValue<C::Slice, C::Alloc>>;
 }
 
 graphql_api! {
@@ -614,54 +615,55 @@ graphql_api! {
   /// Parses a committed GraphQL list value.
   ///
   /// See the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value).
-  S, AstList<S>, list_value;
+  S in A, AstList<S, A>, list_value;
 
   /// Parses a committed GraphQL list value of constants.
   ///
   /// See the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value).
-  S, AstConstList<S>, const_list_value;
+  S in A, AstConstList<S, A>, const_list_value;
 
   /// Parses one committed field of a GraphQL input object value.
   ///
   /// See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
-  S, ObjectField<S>, object_field;
+  S in A, ObjectField<S, A>, object_field;
 
   /// Parses one committed field of a constant GraphQL input object value.
   ///
   /// See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
-  S, ConstObjectField<S>, const_object_field;
+  S in A, ConstObjectField<S, A>, const_object_field;
 
   /// Parses a committed GraphQL input object value.
   ///
   /// See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
-  S, AstObject<S>, object_value;
+  S in A, AstObject<S, A>, object_value;
 
   /// Parses a committed GraphQL input object value of constants.
   ///
   /// See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
-  S, AstConstObject<S>, const_object_value;
+  S in A, AstConstObject<S, A>, const_object_value;
 
   /// Parses any committed GraphQL input value.
   ///
   /// See the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).
-  S, InputValue<S>, value;
+  S in A, InputValue<S, A>, value;
 
   /// Parses any committed constant GraphQL input value.
   ///
   /// See the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).
-  S, ConstInputValue<S>, const_value;
+  S in A, ConstInputValue<S, A>, const_value;
 }
 
-impl<S> DefaultInputValue<S> {
+impl<S, A: Allocator + Clone> DefaultInputValue<S, A> {
   /// Parses an optional GraphQL default value.
   ///
-  /// The context's source gives the slice that the node holds.
+  /// The context gives what the node holds: the slice is one of its source, and the memory its
+  /// allocator's.
   ///
   /// See the [GraphQL Input Value Definitions specification](https://spec.graphql.org/draft/#sec-Input-Value-Definitions).
   #[inline]
   pub fn graphql<'inp, C>(inp: &mut GraphqlInput<'inp, C>) -> PResult<'inp, Option<Self>, C>
   where
-    C: GraphqlContext<'inp, Slice = S>,
+    C: GraphqlContext<'inp, Slice = S, Alloc = A>,
     S: tokora::Slice<'inp> + Clone,
   {
     default_value(inp)
@@ -669,7 +671,8 @@ impl<S> DefaultInputValue<S> {
 
   /// Attempts a GraphQL default value without consuming when `=` is absent.
   ///
-  /// The context's source gives the slice that the node holds.
+  /// The context gives what the node holds: the slice is one of its source, and the memory its
+  /// allocator's.
   ///
   /// See the [GraphQL Input Value Definitions specification](https://spec.graphql.org/draft/#sec-Input-Value-Definitions).
   #[inline]
@@ -677,7 +680,7 @@ impl<S> DefaultInputValue<S> {
     inp: &mut GraphqlInput<'inp, C>,
   ) -> PResult<'inp, ParseAttempt<Self>, C>
   where
-    C: GraphqlContext<'inp, Slice = S>,
+    C: GraphqlContext<'inp, Slice = S, Alloc = A>,
     S: tokora::Slice<'inp> + Clone,
   {
     try_default_value(inp)

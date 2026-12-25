@@ -42,6 +42,9 @@
 //! The same instrument answers the second question. A worklist that dropped a subtree on the
 //! floor would be worse than the abort it replaced, so every reading below also carries the
 //! outstanding-bytes balance across build **and** release, and asserts it returns to zero.
+//!
+//! And the third: a release asks for no memory, whatever the shape of the tree. It has nobody to tell
+//! that there is none, and a tree in a caller's arena is not to depend on the heap.
 
 #![cfg(all(feature = "graphql", feature = "materialized-numbers", feature = "std"))]
 
@@ -73,6 +76,8 @@ thread_local! {
   /// How many `dealloc` calls the release made, so a fixture that is not the shape it claims is
   /// caught rather than measured.
   static FREES: Cell<usize> = const { Cell::new(0) };
+  /// How often memory was asked for.
+  static ASKED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A pass-through allocator that records where on the native stack a release is running.
@@ -110,6 +115,9 @@ fn charge(delta: isize) {
   let _ = PROBING.try_with(|probing| {
     if probing.get() {
       let _ = LIVE.try_with(|live| live.set(live.get().wrapping_add(delta)));
+      if delta > 0 {
+        let _ = ASKED.try_with(|asked| asked.set(asked.get().wrapping_add(1)));
+      }
     }
   });
 }
@@ -127,11 +135,12 @@ fn mark_frame() {
   });
 }
 
-/// One reading: the native stack the release descended through, the frees it made, and whether
-/// the heap came back to where it started.
+/// One reading: the native stack the release descended through, the frees it made, how often it asked
+/// for memory, and whether the heap came back to where it started.
 struct Reading {
   stack: usize,
   frees: usize,
+  asked: usize,
   live: isize,
 }
 
@@ -149,12 +158,14 @@ fn release<T>(build: impl FnOnce() -> T) -> Reading {
   PROBING.with(|probing| probing.set(true));
 
   let value = build();
+  ASKED.with(|asked| asked.set(0));
   drop(value);
 
   PROBING.with(|probing| probing.set(false));
   Reading {
     stack: base.saturating_sub(DEEPEST.with(Cell::get)),
     frees: FREES.with(Cell::get),
+    asked: ASKED.with(Cell::get),
     live: LIVE.with(Cell::get),
   }
 }
@@ -194,6 +205,12 @@ fn assert_release_is_flat<T>(what: &str, build: impl Fn(usize) -> T) {
      this reading is about",
     shallow.frees,
     deep.frees
+  );
+
+  assert_eq!(
+    (shallow.asked, deep.asked),
+    (0, 0),
+    "{what}: a release has nobody to tell that there is no memory"
   );
 
   // Nothing was dropped on the floor. This is the half that a worklist gets wrong: an iterative
@@ -305,14 +322,138 @@ fn the_slice_executable_tree_releases_flat() {
 /// hide behind a sibling.
 #[cfg(feature = "graphqlx")]
 mod graphqlx {
-  use super::{assert_release_is_flat, span};
+  use super::{assert_release_is_flat, release, span};
   use smear_parser::graphqlx::ast::{
-    ConstInputValue, ConstList, ConstMap, ConstMapEntry, ConstObject, ConstObjectField, ConstSet,
-    InputValue, List, Map, MapEntry, Name, Object, ObjectField, Set,
+    ConstBlock, ConstInputValue, ConstList, ConstMap, ConstMapEntry, ConstObject, ConstObjectField,
+    ConstSet, Expression, InputValue, List, Map, MapEntry, Name, Nest, Nested, Object, ObjectField,
+    ParenValue, Path, PathRoot, Set, TermOperators, TypePath, TypedObjectValue, TypedValue,
   };
 
   fn name() -> Name<&'static str> {
     Name::new(span(), "at")
+  }
+
+  fn type_path() -> TypePath<&'static str> {
+    TypePath::new(
+      span(),
+      Path::new(span(), PathRoot::Relative, std::vec![name()]),
+      None,
+    )
+  }
+
+  /// The same numbers in each run: xorshift.
+  struct Chance(u64);
+
+  impl Chance {
+    fn below(&mut self, limit: usize) -> usize {
+      self.0 ^= self.0 << 13;
+      self.0 ^= self.0 >> 7;
+      self.0 ^= self.0 << 17;
+      (self.0 % limit as u64) as usize
+    }
+  }
+
+  /// A value of any kind that holds values, down to `depth` levels, and a list of none below.
+  fn grown(chance: &mut Chance, depth: usize) -> ConstInputValue<&'static str> {
+    type Value = ConstInputValue<&'static str>;
+    if depth == 0 || chance.below(4) == 0 {
+      return Value::List(ConstList::new(span(), Nested::empty()));
+    }
+    let one = |chance: &mut Chance| grown(chance, depth - 1);
+    let width = 1 + chance.below(3);
+    match chance.below(9) {
+      0 => Value::List(ConstList::new(
+        span(),
+        (0..width).map(|_| one(chance)).collect(),
+      )),
+      1 => Value::Set(ConstSet::new(
+        span(),
+        (0..width).map(|_| one(chance)).collect(),
+      )),
+      2 => Value::Map(ConstMap::new(
+        span(),
+        (0..width)
+          .map(|_| ConstMapEntry::new(span(), one(chance), one(chance)))
+          .collect(),
+      )),
+      3 => Value::Object(ConstObject::new(
+        span(),
+        (0..width)
+          .map(|_| ConstObjectField::new(span(), name(), one(chance)))
+          .collect(),
+      )),
+      4 => Value::TypedObject(Box::new(TypedObjectValue::new(
+        span(),
+        type_path(),
+        (0..width)
+          .map(|_| ConstObjectField::new(span(), name(), one(chance)))
+          .collect(),
+      ))),
+      5 => Value::Typed(Nest::new(TypedValue::new(span(), type_path(), one(chance)))),
+      6 => Value::Block(ConstBlock::new(span(), one(chance))),
+      7 => Value::Paren(ParenValue::new(span(), one(chance))),
+      _ => Value::Expression(Expression::new(
+        span(),
+        (0..=width).map(|_| (TermOperators::new(None, Vec::new()), one(chance))),
+      )),
+    }
+  }
+
+  /// Whatever stands beside what, each block of the tree is given back once, and none is asked for:
+  /// the walk's way back lies in the tree, in slots of three kinds.
+  #[test]
+  fn a_tree_of_any_shape_is_released_without_memory() {
+    let mut chance = Chance(0x9E37_79B9_7F4A_7C15);
+    let mut largest = 0;
+    for round in 0..if cfg!(miri) { 40 } else { 4_000 } {
+      let reading = release(|| grown(&mut chance, 2 + round % 9));
+      assert_eq!(reading.asked, 0, "tree {round} asked for memory");
+      assert_eq!(
+        reading.live, 0,
+        "tree {round}: {} bytes are left",
+        reading.live
+      );
+      largest = largest.max(reading.frees);
+    }
+    assert!(largest > 100, "the largest tree has {largest} blocks");
+  }
+
+  /// A level of the tree that is not at its end when the walk goes down keeps what is above it. Here
+  /// each does, through every kind of container, a thousand levels deep.
+  #[test]
+  fn a_level_with_something_left_costs_no_stack_and_no_memory() {
+    assert_release_is_flat("graphqlx::ConstInputValue, deepest first", |depth| {
+      let leaf = || ConstInputValue::List(ConstList::new(span(), Nested::empty()));
+      let mut value: ConstInputValue<&str> = leaf();
+      for level in 0..depth {
+        // The walk begins at the end of a container, so what is deep stands there.
+        value = match level % 5 {
+          0 => ConstInputValue::List(ConstList::new(span(), std::vec![leaf(), value].into())),
+          1 => ConstInputValue::Object(ConstObject::new(
+            span(),
+            std::vec![
+              ConstObjectField::new(span(), name(), leaf()),
+              ConstObjectField::new(span(), name(), value),
+            ]
+            .into(),
+          )),
+          2 => ConstInputValue::Map(ConstMap::new(
+            span(),
+            std::vec![ConstMapEntry::new(span(), leaf(), value)].into(),
+          )),
+          3 => ConstInputValue::Map(ConstMap::new(
+            span(),
+            std::vec![
+              ConstMapEntry::new(span(), leaf(), leaf()),
+              ConstMapEntry::new(span(), value, leaf()),
+            ]
+            .into(),
+          )),
+          _ => ConstInputValue::Set(ConstSet::new(span(), std::vec![leaf(), value].into())),
+        };
+      }
+      value
+    });
   }
 
   #[test]

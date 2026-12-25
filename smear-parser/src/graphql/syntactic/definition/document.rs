@@ -9,7 +9,7 @@ use super::{
 pub(crate) fn eat_type_system_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   keyword: ContextualKeyword,
-) -> PResult<'inp, Option<TypeSystemDefinition<C::Slice>>, C> {
+) -> PResult<'inp, Option<TypeSystemDefinition<C::Slice, C::Alloc>>, C> {
   Ok(Some(match keyword {
     ContextualKeyword::Schema => {
       let start = inp.take().start();
@@ -35,7 +35,7 @@ pub(crate) fn eat_type_system_definition<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition).
 pub fn type_system_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, TypeSystemDefinition<C::Slice>, C> {
+) -> PResult<'inp, TypeSystemDefinition<C::Slice, C::Alloc>, C> {
   if let Some(keyword) = peek_keyword(inp)?
     && let Some(definition) = eat_type_system_definition(inp, keyword)?
   {
@@ -53,7 +53,7 @@ pub fn type_system_definition<'inp, C: GraphqlContext<'inp>>(
 /// and [Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition).
 pub fn described_type_system_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, DescribedTypeSystemDefinition<C::Slice>, C> {
+) -> PResult<'inp, DescribedTypeSystemDefinition<C::Slice, C::Alloc>, C> {
   let start = inp.here()?;
   let description = description(inp)?;
   let definition = type_system_definition(inp)?;
@@ -69,7 +69,7 @@ pub fn described_type_system_definition<'inp, C: GraphqlContext<'inp>>(
 /// and [Type System Extension specification](https://spec.graphql.org/draft/#TypeSystemExtension).
 pub fn type_system_definition_or_extension<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, TypeSystemDefinitionOrExtension<C::Slice>, C> {
+) -> PResult<'inp, TypeSystemDefinitionOrExtension<C::Slice, C::Alloc>, C> {
   if let Some(Kind::InlineString | Kind::BlockString) = inp.peek()? {
     return described_type_system_definition(inp).map(TypeSystemDefinitionOrExtension::Definition);
   }
@@ -99,10 +99,11 @@ pub fn type_system_definition_or_extension<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Type System Document specification](https://spec.graphql.org/draft/#TypeSystemDocument).
 pub fn type_system_document<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, TypeSystemDocument<C::Slice>, C> {
+) -> PResult<'inp, TypeSystemDocument<C::Slice, C::Alloc>, C> {
   let start = inp.here()?;
   let mut definitions = list(inp);
   while !inp.is_end()? {
+    make_room(inp, &mut definitions)?;
     definitions.push(type_system_definition_or_extension(inp)?);
   }
   if definitions.is_empty() {
@@ -118,20 +119,20 @@ graphql_api! {
   /// Parses one GraphQL type-system definition.
   ///
   /// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition).
-  S, TypeSystemDefinition<S>, type_system_definition;
+  S in A, TypeSystemDefinition<S, A>, type_system_definition;
 
   /// Parses a type-system definition with one optional leading description.
   ///
   /// See the [GraphQL Description specification](https://spec.graphql.org/draft/#Description).
-  S, Described<TypeSystemDefinition<S>, S>, described_type_system_definition;
+  S in A, Described<TypeSystemDefinition<S, A>, S>, described_type_system_definition;
 
   /// Parses a type-system definition or extension.
   ///
   /// See the [GraphQL Type System Document specification](https://spec.graphql.org/draft/#TypeSystemDocument).
-  S, TypeSystemDefinitionOrExtension<S>, type_system_definition_or_extension;
+  S in A, TypeSystemDefinitionOrExtension<S, A>, type_system_definition_or_extension;
 
   /// Parses a nonempty GraphQL type-system document.
   ///
   /// See the [GraphQL Type System Document specification](https://spec.graphql.org/draft/#TypeSystemDocument).
-  S, TypeSystemDocument<S>, type_system_document;
+  S in A, TypeSystemDocument<S, A>, type_system_document;
 }

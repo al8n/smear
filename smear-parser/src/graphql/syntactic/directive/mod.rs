@@ -15,7 +15,7 @@ use super::{
   graphql_api, take, take_name,
 };
 use crate::{
-  combinator::list,
+  combinator::{list, make_room},
   graphql::{
     ast::{ConstDirective, ConstDirectives, Directive, Directives},
     error::Expectation,
@@ -26,7 +26,7 @@ use crate::{
 fn directive_after_at<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   at: SimpleSpan,
-) -> PResult<'inp, Directive<C::Slice>, C> {
+) -> PResult<'inp, Directive<C::Slice, C::Alloc>, C> {
   let name = take_name(inp)?;
   // The lenient `()` belongs to the directive's span and is stored as no arguments.
   let arguments = if inp.at(Kind::LParen)? {
@@ -42,7 +42,7 @@ fn directive_after_at<'inp, C: GraphqlContext<'inp>>(
 fn const_directive_after_at<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   at: SimpleSpan,
-) -> PResult<'inp, ConstDirective<C::Slice>, C> {
+) -> PResult<'inp, ConstDirective<C::Slice, C::Alloc>, C> {
   let name = take_name(inp)?;
   let arguments = if inp.at(Kind::LParen)? {
     Some(committed_const_arguments(inp)?).filter(|all| !all.arguments().is_empty())
@@ -57,7 +57,7 @@ fn const_directive_after_at<'inp, C: GraphqlContext<'inp>>(
 #[inline]
 pub(super) fn eat_directives<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Option<Directives<C::Slice>>, C> {
+) -> PResult<'inp, Option<Directives<C::Slice, C::Alloc>>, C> {
   match inp.eat(Kind::At)? {
     Some(at) => directives_after_at(inp, at).map(Some),
     None => Ok(None),
@@ -68,7 +68,7 @@ pub(super) fn eat_directives<'inp, C: GraphqlContext<'inp>>(
 #[inline]
 pub(super) fn eat_const_directives<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Option<ConstDirectives<C::Slice>>, C> {
+) -> PResult<'inp, Option<ConstDirectives<C::Slice, C::Alloc>>, C> {
   match inp.eat(Kind::At)? {
     Some(at) => const_directives_after_at(inp, at).map(Some),
     None => Ok(None),
@@ -80,10 +80,11 @@ pub(super) fn eat_const_directives<'inp, C: GraphqlContext<'inp>>(
 pub(super) fn directives_after_at<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   at: SimpleSpan,
-) -> PResult<'inp, Directives<C::Slice>, C> {
+) -> PResult<'inp, Directives<C::Slice, C::Alloc>, C> {
   let mut directives = list(inp);
   let mut next = Some(at);
   while let Some(at) = next {
+    make_room(inp, &mut directives)?;
     directives.push(directive_after_at(inp, at)?);
     next = inp.eat(Kind::At)?;
   }
@@ -96,10 +97,11 @@ pub(super) fn directives_after_at<'inp, C: GraphqlContext<'inp>>(
 fn const_directives_after_at<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   at: SimpleSpan,
-) -> PResult<'inp, ConstDirectives<C::Slice>, C> {
+) -> PResult<'inp, ConstDirectives<C::Slice, C::Alloc>, C> {
   let mut directives = list(inp);
   let mut next = Some(at);
   while let Some(at) = next {
+    make_room(inp, &mut directives)?;
     directives.push(const_directive_after_at(inp, at)?);
     next = inp.eat(Kind::At)?;
   }
@@ -116,7 +118,7 @@ fn const_directives_after_at<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Directives specification](https://spec.graphql.org/draft/#sec-Language.Directives).
 pub fn directive<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Directive<C::Slice>, C> {
+) -> PResult<'inp, Directive<C::Slice, C::Alloc>, C> {
   let at = take(inp, Kind::At, Expectation::At)?;
   directive_after_at(inp, at)
 }
@@ -130,7 +132,7 @@ pub fn directive<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Directives specification](https://spec.graphql.org/draft/#sec-Language.Directives).
 pub fn const_directive<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ConstDirective<C::Slice>, C> {
+) -> PResult<'inp, ConstDirective<C::Slice, C::Alloc>, C> {
   let at = take(inp, Kind::At, Expectation::At)?;
   const_directive_after_at(inp, at)
 }
@@ -144,7 +146,7 @@ pub fn const_directive<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Directives specification](https://spec.graphql.org/draft/#sec-Language.Directives).
 pub fn directives<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Directives<C::Slice>, C> {
+) -> PResult<'inp, Directives<C::Slice, C::Alloc>, C> {
   Ok(match eat_directives(inp)? {
     Some(directives) => directives,
     None => Directives::new(inp.since(inp.offset()), list(inp)),
@@ -160,7 +162,7 @@ pub fn directives<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Directives specification](https://spec.graphql.org/draft/#sec-Language.Directives).
 pub fn const_directives<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ConstDirectives<C::Slice>, C> {
+) -> PResult<'inp, ConstDirectives<C::Slice, C::Alloc>, C> {
   Ok(match eat_const_directives(inp)? {
     Some(directives) => directives,
     None => ConstDirectives::new(inp.since(inp.offset()), list(inp)),
@@ -171,24 +173,24 @@ graphql_api! {
   /// Parses one committed executable GraphQL directive.
   ///
   /// See [`directive`] and the [GraphQL Directives specification](https://spec.graphql.org/draft/#sec-Language.Directives).
-  S, Directive<S>, directive;
+  S in A, Directive<S, A>, directive;
 
   /// Parses one committed constant GraphQL directive.
   ///
   /// See [`const_directive`] and the [GraphQL Directives specification](https://spec.graphql.org/draft/#sec-Language.Directives).
-  S, ConstDirective<S>, const_directive;
+  S in A, ConstDirective<S, A>, const_directive;
 
   /// Parses executable GraphQL directives, returning an empty zero-width collection
   /// without consuming when `@` is absent.
   ///
   /// See [`directives`] and the [GraphQL Directives specification](https://spec.graphql.org/draft/#sec-Language.Directives).
-  S, Directives<S>, directives;
+  S in A, Directives<S, A>, directives;
 
   /// Parses constant GraphQL directives, returning an empty zero-width collection
   /// without consuming when `@` is absent.
   ///
   /// See [`const_directives`] and the [GraphQL Directives specification](https://spec.graphql.org/draft/#sec-Language.Directives).
-  S, ConstDirectives<S>, const_directives;
+  S in A, ConstDirectives<S, A>, const_directives;
 }
 
 #[cfg(test)]

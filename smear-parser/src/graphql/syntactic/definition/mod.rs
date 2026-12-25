@@ -4,6 +4,7 @@
 //! declining `try_` entry point, and type-definition dispatch reads its contextual-keyword head once
 //! before entering a committed branch. A head that begins nothing stays.
 
+use core::alloc::Allocator;
 use std::vec::Vec;
 
 use smear_lexer::{
@@ -24,7 +25,7 @@ use super::{
   take_refused, ty::ty, unexpected, value::default_value,
 };
 use crate::{
-  combinator::{Enclosed, enclosed, list},
+  combinator::{Enclosed, enclosed, list, make_room},
   graphql::{
     ast::{
       ArgumentsDefinition, Described, DescribedTypeSystemDefinition, DirectiveDefinition,

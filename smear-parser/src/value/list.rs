@@ -22,6 +22,12 @@ impl<Value, Span, Container> List<Value, Span, Container> {
   where
     Span: crate::value::Leaf,
   {
+    Self::from_parts(span, values)
+  }
+
+  /// The same with a span that comes out of another node, so that its obligation was taken there.
+  #[inline]
+  pub(crate) const fn from_parts(span: Span, values: Container) -> Self {
     Self {
       span,
       values,

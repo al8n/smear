@@ -20,7 +20,7 @@
 //! production is the one that switches the lexer into the block's mode, at the `{`, and back, at
 //! the `}`; inside, a block holds one expression, `PrefixOp* Operand (BinaryOp PrefixOp*
 //! Operand)*`, with no precedence applied. An operand may be a parenthesis, a prefixed string
-//! `b"…"` or `i"…"`, a block inside the block, which switches nothing, or a list, a set, a map, an
+//! `b"…"` or `i"…"`, a block inside the block, which switches nothing, or a list, make_room, a set, a map, an
 //! object or a typed form, whose members a `,` separates and each of which is an expression.
 //! Outside a block an expression is refused at its first token, against the block it offers: an
 //! operator's token or a `(` at a value's head, and an operator's token, a `>` or a `^` after a
@@ -28,6 +28,7 @@
 //!
 //! See the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).
 
+use core::alloc::Allocator;
 use smear_lexer::{
   graphqlx::{
     ContextualKeyword, StrPrefix,
@@ -48,7 +49,7 @@ use super::{
   relative_path, unexpected,
 };
 use crate::{
-  combinator::{Enclosed, boxed, enclosed, list, nest, not_closed},
+  combinator::{Enclosed, enclosed, list, make_room, nest, not_closed},
   graphqlx::{
     ast::{
       BinaryOperator, BooleanValue, BytesValue, CharValue, ConstBlock, ConstInputValue, ConstList,
@@ -193,7 +194,7 @@ fn null_value<'inp, C: GraphqlxContext<'inp>>(
 
 /// The enum value that a path is.
 #[inline(always)]
-fn enum_of<S: Leaf>(path: Path<S>) -> EnumValue<S> {
+fn enum_of<S: Leaf, A: Allocator>(path: Path<S, SimpleSpan, A>) -> EnumValue<S, SimpleSpan, A> {
   EnumValue::new(*path.span(), path)
 }
 
@@ -206,7 +207,7 @@ fn enum_of<S: Leaf>(path: Path<S>) -> EnumValue<S> {
 /// See the [GraphQL Enum Value specification](https://spec.graphql.org/draft/#sec-Enum-Value).
 pub fn enum_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, EnumValue<C::Slice>, C> {
+) -> PResult<'inp, EnumValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   if let Some(ContextualKeyword::True | ContextualKeyword::False | ContextualKeyword::Null) =
     peek_keyword(inp)?
   {
@@ -242,7 +243,7 @@ trait Literals<S>: Sized {
 
 macro_rules! literals {
   ($($value:ident)+) => {$(
-    impl<S> Literals<S> for $value<S> {
+    impl<S, A: Allocator> Literals<S> for $value<S, SimpleSpan, A> {
       #[inline(always)]
       fn int(value: IntValue<S>) -> Self {
         Self::Int(value)
@@ -382,7 +383,7 @@ pub(super) fn refuse_expression_after<'inp, C: GraphqlxContext<'inp>>(
 #[inline(never)]
 pub fn value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, InputValue<C::Slice>, C> {
+) -> PResult<'inp, InputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   Ok(match inp.peek()? {
     Some(Kind::Identifier) => {
       let span = inp.take();
@@ -419,7 +420,7 @@ pub fn value<'inp, C: GraphqlxContext<'inp>>(
 #[inline(never)]
 pub fn const_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   const_value_body::<C, false, false>(inp, Place::Mixed)
 }
 
@@ -435,7 +436,7 @@ pub fn const_value<'inp, C: GraphqlxContext<'inp>>(
 #[inline(never)]
 pub fn schema_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   const_value_body::<C, true, false>(inp, Place::Mixed)
 }
 
@@ -448,7 +449,7 @@ pub fn schema_value<'inp, C: GraphqlxContext<'inp>>(
 pub(super) fn schema_item_value_at<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   place: Place,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   const_value_body::<C, true, true>(inp, place)
 }
 
@@ -464,7 +465,7 @@ pub(super) fn schema_item_value_at<'inp, C: GraphqlxContext<'inp>>(
 /// holds is a member's, as in a schema value.
 pub fn schema_item_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   schema_item_value_at(inp, Place::Mixed)
 }
 
@@ -481,7 +482,7 @@ pub fn schema_item_value<'inp, C: GraphqlxContext<'inp>>(
 fn const_value_body<'inp, C, const SCHEMA: bool, const ITEM_END: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
   place: Place,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C>
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -540,7 +541,7 @@ where
 #[inline(always)]
 fn const_member<'inp, C, const SCHEMA: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C>
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -559,7 +560,7 @@ where
 /// See the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value).
 pub fn list_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, List<C::Slice>, C> {
+) -> PResult<'inp, List<C::Slice, SimpleSpan, C::Alloc>, C> {
   let Enclosed { span, elements, .. } = enclosed::<C, Bracket, _>(inp, |inp, kind, values| {
     if !begins_value(kind) {
       return Ok(false);
@@ -578,7 +579,7 @@ pub fn list_value<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value).
 pub fn const_list_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstList<C::Slice>, C> {
+) -> PResult<'inp, ConstList<C::Slice, SimpleSpan, C::Alloc>, C> {
   const_list_body::<C, false>(inp)
 }
 
@@ -588,7 +589,7 @@ pub fn const_list_value<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 fn const_list_body<'inp, C, const SCHEMA: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstList<C::Slice>, C>
+) -> PResult<'inp, ConstList<C::Slice, SimpleSpan, C::Alloc>, C>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -610,7 +611,7 @@ where
 /// See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
 pub fn object_field<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ObjectField<C::Slice>, C> {
+) -> PResult<'inp, ObjectField<C::Slice, SimpleSpan, C::Alloc>, C> {
   let name = name(inp)?;
   mark(inp, Kind::Colon)?;
   let value = value(inp)?;
@@ -626,7 +627,7 @@ pub fn object_field<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
 pub fn const_object_field<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstObjectField<C::Slice>, C> {
+) -> PResult<'inp, ConstObjectField<C::Slice, SimpleSpan, C::Alloc>, C> {
   const_object_field_body::<C, false>(inp)
 }
 
@@ -634,7 +635,7 @@ pub fn const_object_field<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 fn const_object_field_body<'inp, C, const SCHEMA: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstObjectField<C::Slice>, C>
+) -> PResult<'inp, ConstObjectField<C::Slice, SimpleSpan, C::Alloc>, C>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -653,7 +654,7 @@ where
 /// See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
 pub fn object_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Object<C::Slice>, C> {
+) -> PResult<'inp, Object<C::Slice, SimpleSpan, C::Alloc>, C> {
   let Enclosed { span, elements, .. } = enclosed::<C, Brace, _>(inp, |inp, _, fields| {
     fields.push(object_field(inp)?);
     Ok(true)
@@ -669,7 +670,7 @@ pub fn object_value<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
 pub fn const_object_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstObject<C::Slice>, C> {
+) -> PResult<'inp, ConstObject<C::Slice, SimpleSpan, C::Alloc>, C> {
   const_object_body::<C, false>(inp)
 }
 
@@ -677,7 +678,7 @@ pub fn const_object_value<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 fn const_object_body<'inp, C, const SCHEMA: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstObject<C::Slice>, C>
+) -> PResult<'inp, ConstObject<C::Slice, SimpleSpan, C::Alloc>, C>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -691,7 +692,14 @@ where
 #[inline(always)]
 fn const_fields<'inp, C, const SCHEMA: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, (SimpleSpan, Nested<ConstObjectField<C::Slice>>), C>
+) -> PResult<
+  'inp,
+  (
+    SimpleSpan,
+    Nested<ConstObjectField<C::Slice, SimpleSpan, C::Alloc>, C::Alloc>,
+  ),
+  C,
+>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -711,7 +719,7 @@ where
 /// GraphQL draft production.
 pub fn map_entry<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, MapEntry<C::Slice>, C> {
+) -> PResult<'inp, MapEntry<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let key = value(inp)?;
   mark(inp, Kind::FatArrow)?;
@@ -725,7 +733,7 @@ pub fn map_entry<'inp, C: GraphqlxContext<'inp>>(
 /// GraphQL draft production.
 pub fn const_map_entry<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstMapEntry<C::Slice>, C> {
+) -> PResult<'inp, ConstMapEntry<C::Slice, SimpleSpan, C::Alloc>, C> {
   const_map_entry_body::<C, false>(inp)
 }
 
@@ -735,7 +743,7 @@ pub fn const_map_entry<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 fn const_map_entry_body<'inp, C, const SCHEMA: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstMapEntry<C::Slice>, C>
+) -> PResult<'inp, ConstMapEntry<C::Slice, SimpleSpan, C::Alloc>, C>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -773,7 +781,7 @@ fn collection_bang<'inp, C: GraphqlxContext<'inp>>(
 fn set_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, Set<C::Slice>, C> {
+) -> PResult<'inp, Set<C::Slice, SimpleSpan, C::Alloc>, C> {
   collection_bang(inp)?;
   let Enclosed { span, elements, .. } = enclosed::<C, Brace, _>(inp, |inp, _, values| {
     values.push(value(inp)?);
@@ -787,7 +795,7 @@ fn set_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 fn const_set_after_keyword<'inp, C, const SCHEMA: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, ConstSet<C::Slice>, C>
+) -> PResult<'inp, ConstSet<C::Slice, SimpleSpan, C::Alloc>, C>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -804,7 +812,7 @@ where
 fn map_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, Map<C::Slice>, C> {
+) -> PResult<'inp, Map<C::Slice, SimpleSpan, C::Alloc>, C> {
   collection_bang(inp)?;
   let Enclosed { span, elements, .. } = enclosed::<C, Brace, _>(inp, |inp, _, entries| {
     entries.push(map_entry(inp)?);
@@ -818,7 +826,7 @@ fn map_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 fn const_map_after_keyword<'inp, C, const SCHEMA: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, ConstMap<C::Slice>, C>
+) -> PResult<'inp, ConstMap<C::Slice, SimpleSpan, C::Alloc>, C>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -850,7 +858,7 @@ fn collection_keyword<'inp, C: GraphqlxContext<'inp>>(
 /// draft production.
 pub fn set_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Set<C::Slice>, C> {
+) -> PResult<'inp, Set<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = collection_keyword(inp, ContextualKeyword::Set)?;
   set_after_keyword(inp, start)
 }
@@ -861,7 +869,7 @@ pub fn set_value<'inp, C: GraphqlxContext<'inp>>(
 /// draft production.
 pub fn const_set_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstSet<C::Slice>, C> {
+) -> PResult<'inp, ConstSet<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = collection_keyword(inp, ContextualKeyword::Set)?;
   const_set_after_keyword::<C, false>(inp, start)
 }
@@ -872,7 +880,7 @@ pub fn const_set_value<'inp, C: GraphqlxContext<'inp>>(
 /// draft production.
 pub fn map_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Map<C::Slice>, C> {
+) -> PResult<'inp, Map<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = collection_keyword(inp, ContextualKeyword::Map)?;
   map_after_keyword(inp, start)
 }
@@ -883,7 +891,7 @@ pub fn map_value<'inp, C: GraphqlxContext<'inp>>(
 /// draft production.
 pub fn const_map_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstMap<C::Slice>, C> {
+) -> PResult<'inp, ConstMap<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = collection_keyword(inp, ContextualKeyword::Map)?;
   const_map_after_keyword::<C, false>(inp, start)
 }
@@ -903,9 +911,9 @@ pub fn const_map_value<'inp, C: GraphqlxContext<'inp>>(
 #[inline(always)]
 fn schema_path_value<'inp, C, const IN_BLOCK: bool, const ITEM_END: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
-  path: Path<C::Slice>,
+  path: Path<C::Slice, SimpleSpan, C::Alloc>,
   place: Place,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C>
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -935,8 +943,8 @@ where
 #[inline(never)]
 fn typed_form<'inp, C, const IN_BLOCK: bool, const ITEM_END: bool>(
   inp: &mut GraphqlxInput<'inp, C>,
-  path: Path<C::Slice>,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C>
+  path: Path<C::Slice, SimpleSpan, C::Alloc>,
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C>
 where
   C: GraphqlxContext<'inp>,
 {
@@ -951,7 +959,7 @@ where
         const_fields::<C, true>(inp)?
       };
       let object = TypedObjectValue::new(inp.since(start), ty, fields);
-      Ok(ConstInputValue::TypedObject(boxed(inp, object)))
+      inp.boxed(object).map(ConstInputValue::TypedObject)
     }
     Some(Kind::LParen) => {
       let open = inp.take();
@@ -963,7 +971,7 @@ where
         parenthesized_schema_value(inp, open)?
       };
       let typed = TypedValue::new(inp.since(start), ty, value);
-      Ok(ConstInputValue::Typed(nest(inp, typed)))
+      nest(inp, typed).map(ConstInputValue::Typed)
     }
     kind => {
       let expected = Expectation::Production("`{` or `(` after the type arguments");
@@ -982,7 +990,7 @@ where
 fn parenthesized_schema_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   open: SimpleSpan,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   // A value missing at the end of input is refused where the input ends.
   if inp.is_end()? {
     return Err(at_the_end(inp, Expectation::ConstInputValue));
@@ -1012,13 +1020,14 @@ fn parenthesized_schema_value<'inp, C: GraphqlxContext<'inp>>(
 fn const_block_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, ConstBlock<C::Slice>, C> {
+) -> PResult<'inp, ConstBlock<C::Slice, SimpleSpan, C::Alloc>, C> {
   let open = mark(inp, Kind::LBrace)?;
   inp.state_mut().enter_const_block();
   match block_inside(inp, open) {
     Ok(value) => {
       inp.state_mut().leave_const_block();
-      Ok(ConstBlock::from_nest(inp.since(start), nest(inp, value)))
+      let value = nest(inp, value)?;
+      Ok(ConstBlock::from_nest(inp.since(start), value))
     }
     Err(failure) => {
       if failure.halt().is_none() && inp.lift_stop().is_none() {
@@ -1034,7 +1043,7 @@ fn const_block_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 fn block_inside<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   open: SimpleSpan,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   let value = block_expression(inp)?;
   close_in_block(inp, open, Kind::RBrace)?;
   Ok(value)
@@ -1047,10 +1056,11 @@ fn block_inside<'inp, C: GraphqlxContext<'inp>>(
 fn nested_block_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, ConstBlock<C::Slice>, C> {
+) -> PResult<'inp, ConstBlock<C::Slice, SimpleSpan, C::Alloc>, C> {
   let open = mark(inp, Kind::LBrace)?;
   let value = block_inside(inp, open)?;
-  Ok(ConstBlock::from_nest(inp.since(start), nest(inp, value)))
+  let value = nest(inp, value)?;
+  Ok(ConstBlock::from_nest(inp.since(start), value))
 }
 
 /// Parses a committed `const { … }` block in a schema position, switching the lexer into the
@@ -1060,7 +1070,7 @@ fn nested_block_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 /// block around it still ran; a block inside a block is [`block_operand`]'s.
 pub fn const_block<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstBlock<C::Slice>, C> {
+) -> PResult<'inp, ConstBlock<C::Slice, SimpleSpan, C::Alloc>, C> {
   let expected = Expectation::Keyword(ContextualKeyword::Const.as_str());
   let start = commit_keyword(inp, ContextualKeyword::Const, expected)?.start();
   if !inp.at(Kind::LBrace)? {
@@ -1089,7 +1099,7 @@ pub fn const_block<'inp, C: GraphqlxContext<'inp>>(
 /// **Called inside a block alone:** outside one the lexer hands it another token stream.
 pub fn block_expression<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   let value = match inp.peek()? {
     Some(kind) if syntactic_prefix(kind).is_some() => expression(inp, None)?,
     head => {
@@ -1114,15 +1124,16 @@ pub fn block_expression<'inp, C: GraphqlxContext<'inp>>(
 #[inline(never)]
 fn expression<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-  first: Option<ConstInputValue<C::Slice>>,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+  first: Option<ConstInputValue<C::Slice, SimpleSpan, C::Alloc>>,
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   let (mut operands, mut operators) = (list(inp), list(inp));
   let mut binary = None;
   let start = match first {
     Some(first) => {
       let start = first.as_span().start();
-      operators.push(TermOperators::new(None, list(inp)));
-      operands.push(first);
+      let none = list(inp);
+      inp.push_into(&mut operators, TermOperators::new(None, none))?;
+      inp.push_into(&mut operands, first)?;
       binary = eat_binary(inp)?;
       start
     }
@@ -1131,11 +1142,12 @@ fn expression<'inp, C: GraphqlxContext<'inp>>(
   loop {
     let mut prefixes = list(inp);
     while let Some(prefix) = eat_prefix(inp)? {
-      prefixes.push(prefix);
+      inp.push_into(&mut prefixes, prefix)?;
     }
     let head = inp.peek()?;
+    make_room(inp, &mut operands)?;
     operands.push(operand_at(inp, head)?);
-    operators.push(TermOperators::new(binary, prefixes));
+    inp.push_into(&mut operators, TermOperators::new(binary, prefixes))?;
     binary = eat_binary(inp)?;
     if binary.is_none() {
       break;
@@ -1179,7 +1191,7 @@ fn eat_binary<'inp, C: GraphqlxContext<'inp>>(
 /// **Called inside a block alone:** outside one the lexer hands it another token stream.
 pub fn block_operand<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   let head = inp.peek()?;
   operand_at(inp, head)
 }
@@ -1189,7 +1201,7 @@ pub fn block_operand<'inp, C: GraphqlxContext<'inp>>(
 fn operand_at<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   head: Option<Kind>,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   match head {
     Some(Kind::Identifier) => block_name(inp),
     Some(Kind::Tilde | Kind::DotDot | Kind::Caret) => {
@@ -1216,7 +1228,7 @@ fn operand_at<'inp, C: GraphqlxContext<'inp>>(
 /// `!`; and otherwise a path, which `<`, `{` or `(` after it makes the type of a typed form.
 fn block_name<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   let span = inp.take();
   let text = inp.text(&span);
   let path = match text.as_ref() {
@@ -1240,7 +1252,7 @@ fn block_name<'inp, C: GraphqlxContext<'inp>>(
 /// A prefixed string inside a block: `b"…"` is bytes and `i"…"` an id, by the literal's prefix.
 fn prefixed_string_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   match inp.next()? {
     Some(Spanned {
       span,
@@ -1264,12 +1276,13 @@ fn prefixed_string_value<'inp, C: GraphqlxContext<'inp>>(
 /// `(1,)` is refused at the comma, against the `)`.
 fn paren_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ParenValue<C::Slice>, C> {
+) -> PResult<'inp, ParenValue<C::Slice, SimpleSpan, C::Alloc>, C> {
   let open = mark(inp, Kind::LParen)?;
   let value = block_expression(inp)?;
   close_in_block(inp, open, Kind::RParen)?;
   let span = inp.since(open.start());
-  Ok(ParenValue::from_nest(span, nest(inp, value)))
+  let value = nest(inp, value)?;
+  Ok(ParenValue::from_nest(span, value))
 }
 
 /// Takes the closer of kind `closer` that what `open` opened inside a block ends with.
@@ -1336,10 +1349,11 @@ fn block_members<'inp, C: GraphqlxContext<'inp>>(
 /// A list inside a block: `[`, its elements, each an expression, and `]`.
 fn block_list_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstList<C::Slice>, C> {
+) -> PResult<'inp, ConstList<C::Slice, SimpleSpan, C::Alloc>, C> {
   let open = mark(inp, Kind::LBracket)?;
   let mut values = list(inp);
   block_members(inp, open, Kind::RBracket, |inp| {
+    make_room(inp, &mut values)?;
     values.push(block_expression(inp)?);
     Ok(())
   })?;
@@ -1350,10 +1364,18 @@ fn block_list_value<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 fn block_object_fields<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, (SimpleSpan, Nested<ConstObjectField<C::Slice>>), C> {
+) -> PResult<
+  'inp,
+  (
+    SimpleSpan,
+    Nested<ConstObjectField<C::Slice, SimpleSpan, C::Alloc>, C::Alloc>,
+  ),
+  C,
+> {
   let open = mark(inp, Kind::LBrace)?;
   let mut fields = list(inp);
   block_members(inp, open, Kind::RBrace, |inp| {
+    make_room(inp, &mut fields)?;
     fields.push(block_object_field(inp)?);
     Ok(())
   })?;
@@ -1377,7 +1399,7 @@ fn block_mark<'inp, C: GraphqlxContext<'inp>>(
 /// A field of an object or a typed object inside a block: a name, `:`, and an expression.
 fn block_object_field<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstObjectField<C::Slice>, C> {
+) -> PResult<'inp, ConstObjectField<C::Slice, SimpleSpan, C::Alloc>, C> {
   let name = name(inp)?;
   block_mark(inp, Kind::Colon)?;
   let value = block_expression(inp)?;
@@ -1389,11 +1411,12 @@ fn block_object_field<'inp, C: GraphqlxContext<'inp>>(
 fn block_set_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, ConstSet<C::Slice>, C> {
+) -> PResult<'inp, ConstSet<C::Slice, SimpleSpan, C::Alloc>, C> {
   collection_bang(inp)?;
   let open = mark(inp, Kind::LBrace)?;
   let mut values = list(inp);
   block_members(inp, open, Kind::RBrace, |inp| {
+    make_room(inp, &mut values)?;
     values.push(block_expression(inp)?);
     Ok(())
   })?;
@@ -1404,11 +1427,12 @@ fn block_set_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 fn block_map_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> PResult<'inp, ConstMap<C::Slice>, C> {
+) -> PResult<'inp, ConstMap<C::Slice, SimpleSpan, C::Alloc>, C> {
   collection_bang(inp)?;
   let open = mark(inp, Kind::LBrace)?;
   let mut entries = list(inp);
   block_members(inp, open, Kind::RBrace, |inp| {
+    make_room(inp, &mut entries)?;
     entries.push(block_map_entry(inp)?);
     Ok(())
   })?;
@@ -1418,7 +1442,7 @@ fn block_map_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 /// A map entry inside a block: a key, `=>`, and a value, each an expression.
 fn block_map_entry<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ConstMapEntry<C::Slice>, C> {
+) -> PResult<'inp, ConstMapEntry<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = inp.here()?;
   let key = block_expression(inp)?;
   block_mark(inp, Kind::FatArrow)?;
@@ -1432,8 +1456,10 @@ fn block_map_entry<'inp, C: GraphqlxContext<'inp>>(
 #[inline(always)]
 fn default_by<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-  value: impl FnOnce(&mut GraphqlxInput<'inp, C>) -> PResult<'inp, ConstInputValue<C::Slice>, C>,
-) -> PResult<'inp, Option<DefaultInputValue<C::Slice>>, C> {
+  value: impl FnOnce(
+    &mut GraphqlxInput<'inp, C>,
+  ) -> PResult<'inp, ConstInputValue<C::Slice, SimpleSpan, C::Alloc>, C>,
+) -> PResult<'inp, Option<DefaultInputValue<C::Slice, SimpleSpan, C::Alloc>>, C> {
   let Some(equal) = inp.eat(Kind::Equal)? else {
     return Ok(None);
   };
@@ -1454,7 +1480,7 @@ fn default_by<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Input Value Definitions specification](https://spec.graphql.org/draft/#sec-Input-Value-Definitions).
 pub fn try_default_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ParseAttempt<DefaultInputValue<C::Slice>>, C> {
+) -> PResult<'inp, ParseAttempt<DefaultInputValue<C::Slice, SimpleSpan, C::Alloc>>, C> {
   default_value(inp).map(ParseAttempt::from)
 }
 
@@ -1466,7 +1492,7 @@ pub fn try_default_value<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Input Value Definitions specification](https://spec.graphql.org/draft/#sec-Input-Value-Definitions).
 pub fn default_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Option<DefaultInputValue<C::Slice>>, C> {
+) -> PResult<'inp, Option<DefaultInputValue<C::Slice, SimpleSpan, C::Alloc>>, C> {
   default_by(inp, const_value)
 }
 
@@ -1477,7 +1503,7 @@ pub fn default_value<'inp, C: GraphqlxContext<'inp>>(
 /// See [`try_default_value`] and the [GraphQL Input Value Definitions specification](https://spec.graphql.org/draft/#sec-Input-Value-Definitions).
 pub fn try_schema_default_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ParseAttempt<DefaultInputValue<C::Slice>>, C> {
+) -> PResult<'inp, ParseAttempt<DefaultInputValue<C::Slice, SimpleSpan, C::Alloc>>, C> {
   schema_default_value(inp).map(ParseAttempt::from)
 }
 
@@ -1487,7 +1513,7 @@ pub fn try_schema_default_value<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 pub fn schema_default_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Option<DefaultInputValue<C::Slice>>, C> {
+) -> PResult<'inp, Option<DefaultInputValue<C::Slice, SimpleSpan, C::Alloc>>, C> {
   default_by(inp, schema_value)
 }
 
@@ -1497,7 +1523,7 @@ pub fn schema_default_value<'inp, C: GraphqlxContext<'inp>>(
 /// See [`try_schema_default_value`], whose value is a schema value.
 pub fn try_schema_item_default_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ParseAttempt<DefaultInputValue<C::Slice>>, C> {
+) -> PResult<'inp, ParseAttempt<DefaultInputValue<C::Slice, SimpleSpan, C::Alloc>>, C> {
   schema_item_default_value(inp).map(ParseAttempt::from)
 }
 
@@ -1506,7 +1532,7 @@ pub fn try_schema_item_default_value<'inp, C: GraphqlxContext<'inp>>(
 /// See [`try_schema_item_default_value`].
 pub fn schema_item_default_value<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Option<DefaultInputValue<C::Slice>>, C> {
+) -> PResult<'inp, Option<DefaultInputValue<C::Slice, SimpleSpan, C::Alloc>>, C> {
   default_by(inp, schema_item_value)
 }
 
@@ -1546,7 +1572,7 @@ graphqlx_api! {
   /// GraphQLx extends GraphQL enum values with qualified paths.
   ///
   /// See [`enum_value`] and the [GraphQL Enum Value specification](https://spec.graphql.org/draft/#sec-Enum-Value).
-  S, EnumValue<S>, enum_value;
+  S in A, EnumValue<S, SimpleSpan, A>, enum_value;
 
   /// Parses a committed GraphQLx variable value.
   ///
@@ -1556,68 +1582,68 @@ graphqlx_api! {
   /// Parses a committed executable GraphQLx list value.
   ///
   /// See [`list_value`] and the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value).
-  S, List<S>, list_value;
+  S in A, List<S, SimpleSpan, A>, list_value;
 
   /// Parses a committed constant GraphQLx list value.
   ///
   /// See [`const_list_value`] and the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value).
-  S, ConstList<S>, const_list_value;
+  S in A, ConstList<S, SimpleSpan, A>, const_list_value;
 
   /// Parses a committed executable GraphQLx set value.
   ///
   /// `set!{ ... }` is a GraphQLx dialect extension with no corresponding
   /// GraphQL draft production.
-  S, Set<S>, set_value;
+  S in A, Set<S, SimpleSpan, A>, set_value;
 
   /// Parses a committed constant GraphQLx set value.
   ///
   /// `set!{ ... }` is a GraphQLx dialect extension with no corresponding
   /// GraphQL draft production.
-  S, ConstSet<S>, const_set_value;
+  S in A, ConstSet<S, SimpleSpan, A>, const_set_value;
 
   /// Parses a committed executable GraphQLx map entry.
   ///
   /// `Value => Value` is a GraphQLx dialect extension with no corresponding
   /// GraphQL draft production.
-  S, MapEntry<S>, map_entry;
+  S in A, MapEntry<S, SimpleSpan, A>, map_entry;
 
   /// Parses a committed constant GraphQLx map entry.
   ///
   /// `ConstValue => ConstValue` is a GraphQLx dialect extension with no
   /// corresponding GraphQL draft production.
-  S, ConstMapEntry<S>, const_map_entry;
+  S in A, ConstMapEntry<S, SimpleSpan, A>, const_map_entry;
 
   /// Parses a committed executable GraphQLx map value.
   ///
   /// `map!{ ... }` is a GraphQLx dialect extension with no corresponding
   /// GraphQL draft production.
-  S, Map<S>, map_value;
+  S in A, Map<S, SimpleSpan, A>, map_value;
 
   /// Parses a committed constant GraphQLx map value.
   ///
   /// `map!{ ... }` is a GraphQLx dialect extension with no corresponding
   /// GraphQL draft production.
-  S, ConstMap<S>, const_map_value;
+  S in A, ConstMap<S, SimpleSpan, A>, const_map_value;
 
   /// Parses a committed executable GraphQLx input-object field.
   ///
   /// See [`object_field`] and the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
-  S, ObjectField<S>, object_field;
+  S in A, ObjectField<S, SimpleSpan, A>, object_field;
 
   /// Parses a committed constant GraphQLx input-object field.
   ///
   /// See [`const_object_field`] and the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
-  S, ConstObjectField<S>, const_object_field;
+  S in A, ConstObjectField<S, SimpleSpan, A>, const_object_field;
 
   /// Parses a committed executable GraphQLx input-object value.
   ///
   /// See [`object_value`] and the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
-  S, Object<S>, object_value;
+  S in A, Object<S, SimpleSpan, A>, object_value;
 
   /// Parses a committed constant GraphQLx input-object value.
   ///
   /// See [`const_object_value`] and the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
-  S, ConstObject<S>, const_object_value;
+  S in A, ConstObject<S, SimpleSpan, A>, const_object_value;
 
   /// Parses a committed executable GraphQLx input value.
   ///
@@ -1625,7 +1651,7 @@ graphqlx_api! {
   /// collection values.
   ///
   /// See [`value`] and the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).
-  S, InputValue<S>, value;
+  S in A, InputValue<S, SimpleSpan, A>, value;
 
   /// Parses a committed constant GraphQLx input value.
   ///
@@ -1633,24 +1659,25 @@ graphqlx_api! {
   /// `set`/`map` collection values.
   ///
   /// See [`const_value`] and the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).
-  S, ConstInputValue<S>, const_value;
+  S in A, ConstInputValue<S, SimpleSpan, A>, const_value;
 
   /// Parses a committed GraphQLx value in a schema position: a constant position of a type-system
   /// definition or extension.
   ///
   /// See [`schema_value`] and the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).
-  S, ConstInputValue<S>, schema_value as graphqlx_schema;
+  S in A, ConstInputValue<S, SimpleSpan, A>, schema_value as graphqlx_schema;
 
   /// Parses a committed `const { … }` block in a schema position, outside any block.
   ///
   /// See [`const_block`].
-  S, ConstBlock<S>, const_block;
+  S in A, ConstBlock<S, SimpleSpan, A>, const_block;
 }
 
-impl<S> DefaultInputValue<S> {
+impl<S, A: Allocator + Clone> DefaultInputValue<S, SimpleSpan, A> {
   /// Parses an optional GraphQLx default assignment.
   ///
-  /// The context's source gives the slice that the node holds.
+  /// The context gives what the node holds: the slice is one of its source, and the memory its
+  /// allocator's.
   ///
   /// GraphQLx admits extended constant input values after the `=` opener.
   ///
@@ -1658,7 +1685,7 @@ impl<S> DefaultInputValue<S> {
   #[inline]
   pub fn graphqlx<'inp, C>(inp: &mut GraphqlxInput<'inp, C>) -> PResult<'inp, Option<Self>, C>
   where
-    C: GraphqlxContext<'inp, Slice = S>,
+    C: GraphqlxContext<'inp, Slice = S, Alloc = A>,
     S: tokora::Slice<'inp> + Clone,
   {
     default_value(inp)
@@ -1674,7 +1701,7 @@ impl<S> DefaultInputValue<S> {
     inp: &mut GraphqlxInput<'inp, C>,
   ) -> PResult<'inp, ParseAttempt<Self>, C>
   where
-    C: GraphqlxContext<'inp, Slice = S>,
+    C: GraphqlxContext<'inp, Slice = S, Alloc = A>,
     S: tokora::Slice<'inp> + Clone,
   {
     try_default_value(inp)
@@ -1682,7 +1709,8 @@ impl<S> DefaultInputValue<S> {
 
   /// Parses an optional GraphQLx default assignment in a schema position, a member's default.
   ///
-  /// The context's source gives the slice that the node holds.
+  /// The context gives what the node holds: the slice is one of its source, and the memory its
+  /// allocator's.
   ///
   /// See [`schema_default_value`] and the [GraphQL Input Value Definitions specification](https://spec.graphql.org/draft/#sec-Input-Value-Definitions).
   #[inline]
@@ -1690,7 +1718,7 @@ impl<S> DefaultInputValue<S> {
     inp: &mut GraphqlxInput<'inp, C>,
   ) -> PResult<'inp, Option<Self>, C>
   where
-    C: GraphqlxContext<'inp, Slice = S>,
+    C: GraphqlxContext<'inp, Slice = S, Alloc = A>,
     S: tokora::Slice<'inp> + Clone,
   {
     schema_default_value(inp)
@@ -1705,7 +1733,7 @@ impl<S> DefaultInputValue<S> {
     inp: &mut GraphqlxInput<'inp, C>,
   ) -> PResult<'inp, ParseAttempt<Self>, C>
   where
-    C: GraphqlxContext<'inp, Slice = S>,
+    C: GraphqlxContext<'inp, Slice = S, Alloc = A>,
     S: tokora::Slice<'inp> + Clone,
   {
     try_schema_default_value(inp)

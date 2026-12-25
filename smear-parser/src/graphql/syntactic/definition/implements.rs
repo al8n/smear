@@ -6,7 +6,7 @@ use super::*;
 #[inline]
 pub(super) fn eat_implements<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Option<ImplementInterfaces<Name<C::Slice>>>, C> {
+) -> PResult<'inp, Option<ImplementInterfaces<Name<C::Slice>, Vec<Name<C::Slice>, C::Alloc>>>, C> {
   if peek_keyword(inp)? != Some(ContextualKeyword::Implements) {
     return Ok(None);
   }
@@ -20,7 +20,7 @@ pub(super) fn eat_implements<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Implements Interfaces specification](https://spec.graphql.org/draft/#ImplementsInterfaces).
 pub fn implements<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ImplementInterfaces<Name<C::Slice>>, C> {
+) -> PResult<'inp, ImplementInterfaces<Name<C::Slice>, Vec<Name<C::Slice>, C::Alloc>>, C> {
   match eat_implements(inp)? {
     Some(implements) => Ok(implements),
     None => Err(unexpected(inp, Expectation::Keyword("implements"))),
@@ -30,7 +30,11 @@ pub fn implements<'inp, C: GraphqlContext<'inp>>(
 /// Attempts an SDL `implements` clause, declining when `implements` is absent.
 pub fn try_implements<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ParseAttempt<ImplementInterfaces<Name<C::Slice>>>, C> {
+) -> PResult<
+  'inp,
+  ParseAttempt<ImplementInterfaces<Name<C::Slice>, Vec<Name<C::Slice>, C::Alloc>>>,
+  C,
+> {
   eat_implements(inp).map(ParseAttempt::from)
 }
 
@@ -38,5 +42,5 @@ graphql_api! {
   /// Parses an SDL `implements` clause.
   ///
   /// See the [GraphQL Implements Interfaces specification](https://spec.graphql.org/draft/#ImplementsInterfaces).
-  S, ImplementInterfaces<Name<S>>, implements, try try_implements;
+  S in A, ImplementInterfaces<Name<S>, Vec<Name<S>, A>>, implements, try try_implements;
 }

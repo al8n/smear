@@ -48,11 +48,15 @@ pub use set::*;
 pub use string::*;
 pub use variable::*;
 
-pub(crate) use nesting::Sealed;
-pub use nesting::{Absent, Leaf, Nest, NestNode, NestPtr, Nestable, Nested, SoleNestPtr, Worklist};
+pub(crate) use derive::node_traits;
+pub use nesting::{
+  Absent, Leaf, Nest, NestNode, NestPtr, Nestable, Nested, NewNestPtr, SoleNestPtr, Worklist,
+};
+pub(crate) use nesting::{Container, Sealed};
 
 mod boolean_value;
 mod default_input_value;
+mod derive;
 mod enum_value;
 mod float;
 mod int;

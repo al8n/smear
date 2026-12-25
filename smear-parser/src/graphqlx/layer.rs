@@ -1,6 +1,6 @@
 //! GraphQLx's two parser layers, and the trait both implement.
 
-use std::vec::Vec;
+use std::{alloc::Global, vec::Vec};
 
 use smear_lexer::{
   SyntaxErrorKind, graphqlx::syntactic::SyntacticState, limits::SyntacticLimits, tk::Lexer,
@@ -290,7 +290,8 @@ where
       Span = SimpleSpan,
       Offset = usize,
     >,
-  GraphqlxFatalContext<'src, Src>: GraphqlxContext<'src, Slice = GraphqlxSlice<'src, Src>>,
+  GraphqlxFatalContext<'src, Src>:
+    GraphqlxContext<'src, Slice = GraphqlxSlice<'src, Src>, Alloc = Global>,
   K: Report<error::GraphqlxError<GraphqlxSlice<'src, Src>>> + ?Sized,
 {
   let parsed: Result<_, GraphqlxErrors<GraphqlxSlice<'src, Src>>> =

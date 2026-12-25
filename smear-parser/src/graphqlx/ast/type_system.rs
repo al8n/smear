@@ -11,8 +11,9 @@
 //! may write a default, and so may an interface, so each binds a carrier of
 //! GraphQLx's own too.
 
+use core::alloc::Allocator;
 use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
-use std::boxed::Box;
+use std::{alloc::Global, boxed::Box};
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
@@ -23,6 +24,7 @@ use super::{
   ConstDirectives, Constrained, DefaultInputValue, DefaultVec, DefinitionName, Described,
   ExtensionName, Name, OperationType, Type, TypePath, WhereClause,
 };
+use crate::value::node_traits;
 
 pub use crate::{
   generic::{
@@ -44,9 +46,10 @@ pub type DirectiveLocations<Span = SimpleSpan, Container = DefaultVec<Location<S
 pub type ImplementInterfaces<
   S,
   Span = SimpleSpan,
-  Ty = Type<S, Span>,
-  Container = DefaultVec<TypePath<S, Span, Ty>>,
-> = crate::type_system::ImplementInterfaces<TypePath<S, Span, Ty>, Container, Span>;
+  A = Global,
+  Ty = Type<S, Span, A>,
+  Container = DefaultVec<TypePath<S, Span, A, Ty>, A>,
+> = crate::type_system::ImplementInterfaces<TypePath<S, Span, A, Ty>, Container, Span>;
 
 /// A GraphQLx union-member clause whose members are types: a generic-capable path, a list, and
 /// either written with `!`.
@@ -54,8 +57,12 @@ pub type ImplementInterfaces<
 /// It holds [`Type`], as `TypeGenerics` does, and takes no `Ty`: a member is a type and nothing
 /// else, so `S` would name nothing in a clause over another one. A union generic over its type
 /// holds [`UnionMemberTypesOf`], the clause over that type.
-pub type UnionMemberTypes<S, Span = SimpleSpan, Container = DefaultVec<Type<S, Span>>> =
-  UnionMemberTypesOf<Type<S, Span>, Span, Container>;
+pub type UnionMemberTypes<
+  S,
+  Span = SimpleSpan,
+  A = Global,
+  Container = DefaultVec<Type<S, Span, A>, A>,
+> = UnionMemberTypesOf<Type<S, Span, A>, Span, Container>;
 
 /// A union-member clause over any member type `Ty`, which [`UnionTypeDefinition`] and
 /// [`UnionTypeExtension`] hold where their `Ty` is not [`Type`]: a consumer that stands a type of
@@ -68,6 +75,7 @@ pub type UnionMemberTypes<S, Span = SimpleSpan, Container = DefaultVec<Type<S, S
 /// use smear_parser::graphqlx::ast::{
 ///   Constrained, DefinitionName, Name, UnionMemberTypesOf, UnionTypeDefinition,
 /// };
+/// use std::alloc::Global;
 /// use tokora::SimpleSpan;
 ///
 /// // A union over a member type of the caller's own, as a GraphQLx-only consumer builds one.
@@ -77,7 +85,7 @@ pub type UnionMemberTypes<S, Span = SimpleSpan, Container = DefaultVec<Type<S, S
 ///
 /// let at = SimpleSpan::new(6, 7);
 /// let name = DefinitionName::new(at, Name::new(at, "U"), None);
-/// let union: UnionTypeDefinition<&str, SimpleSpan, u32> = UnionTypeDefinition::new(
+/// let union: UnionTypeDefinition<&str, SimpleSpan, Global, u32> = UnionTypeDefinition::new(
 ///   SimpleSpan::new(0, 12),
 ///   name,
 ///   None,
@@ -95,17 +103,18 @@ pub type UnionMemberTypesOf<Ty, Span = SimpleSpan, Container = DefaultVec<Ty>> =
 pub type ArgumentsDefinition<
   S,
   Span = SimpleSpan,
-  Ty = Type<S, Span>,
-  Container = DefaultVec<InputValueDefinition<S, Span, Ty>>,
-> = crate::type_system::ArgumentsDefinition<InputValueDefinition<S, Span, Ty>, Container, Span>;
+  A = Global,
+  Ty = Type<S, Span, A>,
+  Container = DefaultVec<InputValueDefinition<S, Span, A, Ty>, A>,
+> = crate::type_system::ArgumentsDefinition<InputValueDefinition<S, Span, A, Ty>, Container, Span>;
 
 /// A described GraphQLx input value definition.
-pub type InputValueDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> = Described<
+pub type InputValueDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> = Described<
   crate::type_system::InputValueDefinition<
     Name<S, Span>,
     Ty,
-    DefaultInputValue<S, Span>,
-    ConstDirectives<S, Span>,
+    DefaultInputValue<S, Span, A>,
+    ConstDirectives<S, Span, A>,
     Span,
   >,
   S,
@@ -116,18 +125,20 @@ pub type InputValueDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> = Descri
 pub type InputFieldsDefinition<
   S,
   Span = SimpleSpan,
-  Ty = Type<S, Span>,
-  Container = DefaultVec<InputValueDefinition<S, Span, Ty>>,
-> = crate::type_system::InputFieldsDefinition<InputValueDefinition<S, Span, Ty>, Container, Span>;
+  A = Global,
+  Ty = Type<S, Span, A>,
+  Container = DefaultVec<InputValueDefinition<S, Span, A, Ty>, A>,
+> =
+  crate::type_system::InputFieldsDefinition<InputValueDefinition<S, Span, A, Ty>, Container, Span>;
 
 /// A described GraphQLx field definition, with a default between its type and its directives.
-pub type FieldDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> = Described<
+pub type FieldDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> = Described<
   crate::generic::FieldDefinition<
     Name<S, Span>,
-    ArgumentsDefinition<S, Span, Ty>,
+    ArgumentsDefinition<S, Span, A, Ty>,
     Ty,
-    DefaultInputValue<S, Span>,
-    ConstDirectives<S, Span>,
+    Box<DefaultInputValue<S, Span, A>, A>,
+    ConstDirectives<S, Span, A>,
     Span,
   >,
   S,
@@ -138,21 +149,22 @@ pub type FieldDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> = Described<
 pub type FieldsDefinition<
   S,
   Span = SimpleSpan,
-  Ty = Type<S, Span>,
-  Container = DefaultVec<FieldDefinition<S, Span, Ty>>,
-> = crate::type_system::FieldsDefinition<FieldDefinition<S, Span, Ty>, Container, Span>;
+  A = Global,
+  Ty = Type<S, Span, A>,
+  Container = DefaultVec<FieldDefinition<S, Span, A, Ty>, A>,
+> = crate::type_system::FieldsDefinition<FieldDefinition<S, Span, A, Ty>, Container, Span>;
 
 /// A GraphQLx field collection preceded by an optional `where` clause.
-pub type ConstrainedFieldsDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  Constrained<FieldsDefinition<S, Span, Ty>, WhereClause<S, Span, Ty>, Span>;
+pub type ConstrainedFieldsDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  Constrained<FieldsDefinition<S, Span, A, Ty>, WhereClause<S, Span, A, Ty>, Span>;
 
 /// A GraphQLx input-field collection preceded by an optional `where` clause.
-pub type ConstrainedInputFieldsDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  Constrained<InputFieldsDefinition<S, Span, Ty>, WhereClause<S, Span, Ty>, Span>;
+pub type ConstrainedInputFieldsDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  Constrained<InputFieldsDefinition<S, Span, A, Ty>, WhereClause<S, Span, A, Ty>, Span>;
 
 /// A described GraphQLx enum value definition.
-pub type EnumValueDefinition<S, Span = SimpleSpan> = Described<
-  crate::type_system::EnumValueDefinition<Name<S, Span>, ConstDirectives<S, Span>, Span>,
+pub type EnumValueDefinition<S, Span = SimpleSpan, A = Global> = Described<
+  crate::type_system::EnumValueDefinition<Name<S, Span>, ConstDirectives<S, Span, A>, Span>,
   S,
   Span,
 >;
@@ -161,246 +173,271 @@ pub type EnumValueDefinition<S, Span = SimpleSpan> = Described<
 pub type EnumValuesDefinition<
   S,
   Span = SimpleSpan,
-  Container = DefaultVec<EnumValueDefinition<S, Span>>,
-> = crate::type_system::EnumValuesDefinition<EnumValueDefinition<S, Span>, Container, Span>;
+  A = Global,
+  Container = DefaultVec<EnumValueDefinition<S, Span, A>, A>,
+> = crate::type_system::EnumValuesDefinition<EnumValueDefinition<S, Span, A>, Container, Span>;
 
 /// A GraphQLx scalar type definition with optional generic parameters, an
 /// optional `implements` clause, an optional `where` clause, and an optional
 /// default that ends it.
-pub type ScalarTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type ScalarTypeDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::generic::ScalarTypeDefinition<
-    DefinitionName<S, Span, Ty>,
-    ImplementInterfaces<S, Span, Ty>,
-    ConstDirectives<S, Span>,
-    WhereClause<S, Span, Ty>,
-    DefaultInputValue<S, Span>,
+    DefinitionName<S, Span, A, Ty>,
+    ImplementInterfaces<S, Span, A, Ty>,
+    ConstDirectives<S, Span, A>,
+    WhereClause<S, Span, A, Ty>,
+    Box<DefaultInputValue<S, Span, A>, A>,
     Span,
   >;
 
 /// A described GraphQLx scalar type definition.
-pub type DescribedScalarTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  Described<ScalarTypeDefinition<S, Span, Ty>, S, Span>;
+pub type DescribedScalarTypeDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  Described<ScalarTypeDefinition<S, Span, A, Ty>, S, Span>;
 
 /// A GraphQLx object type definition with generic declaration and optional
 /// `where` clause before its fields.
-pub type ObjectTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type ObjectTypeDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::type_system::ObjectTypeDefinition<
-    DefinitionName<S, Span, Ty>,
-    ImplementInterfaces<S, Span, Ty>,
-    ConstDirectives<S, Span>,
-    ConstrainedFieldsDefinition<S, Span, Ty>,
+    DefinitionName<S, Span, A, Ty>,
+    ImplementInterfaces<S, Span, A, Ty>,
+    ConstDirectives<S, Span, A>,
+    ConstrainedFieldsDefinition<S, Span, A, Ty>,
     Span,
   >;
 
 /// A described GraphQLx object type definition.
-pub type DescribedObjectTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  Described<ObjectTypeDefinition<S, Span, Ty>, S, Span>;
+pub type DescribedObjectTypeDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  Described<ObjectTypeDefinition<S, Span, A, Ty>, S, Span>;
 
 /// A GraphQLx interface type definition with generic declaration, optional
 /// `where` clause before its fields, and an optional default that ends it.
-pub type InterfaceTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type InterfaceTypeDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::generic::InterfaceTypeDefinition<
-    DefinitionName<S, Span, Ty>,
-    ImplementInterfaces<S, Span, Ty>,
-    ConstDirectives<S, Span>,
-    ConstrainedFieldsDefinition<S, Span, Ty>,
-    DefaultInputValue<S, Span>,
+    DefinitionName<S, Span, A, Ty>,
+    ImplementInterfaces<S, Span, A, Ty>,
+    ConstDirectives<S, Span, A>,
+    ConstrainedFieldsDefinition<S, Span, A, Ty>,
+    Box<DefaultInputValue<S, Span, A>, A>,
     Span,
   >;
 
 /// A described GraphQLx interface type definition.
-pub type DescribedInterfaceTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  Described<InterfaceTypeDefinition<S, Span, Ty>, S, Span>;
+pub type DescribedInterfaceTypeDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  Described<InterfaceTypeDefinition<S, Span, A, Ty>, S, Span>;
 
 /// A GraphQLx union type definition with generic declaration, an optional
 /// `implements` clause, an optional `where` clause after its member paths, and
 /// an optional default that ends it.
-pub type UnionTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type UnionTypeDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::generic::UnionTypeDefinition<
-    DefinitionName<S, Span, Ty>,
-    ImplementInterfaces<S, Span, Ty>,
-    ConstDirectives<S, Span>,
-    Constrained<UnionMemberTypesOf<Ty, Span>, WhereClause<S, Span, Ty>, Span>,
-    DefaultInputValue<S, Span>,
+    DefinitionName<S, Span, A, Ty>,
+    ImplementInterfaces<S, Span, A, Ty>,
+    ConstDirectives<S, Span, A>,
+    Constrained<UnionMemberTypesOf<Ty, Span, DefaultVec<Ty, A>>, WhereClause<S, Span, A, Ty>, Span>,
+    Box<DefaultInputValue<S, Span, A>, A>,
     Span,
   >;
 
 /// A described GraphQLx union type definition.
-pub type DescribedUnionTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  Described<UnionTypeDefinition<S, Span, Ty>, S, Span>;
+pub type DescribedUnionTypeDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  Described<UnionTypeDefinition<S, Span, A, Ty>, S, Span>;
 
 /// A GraphQLx enum type definition with optional generic parameters, an
 /// optional `implements` clause, and an optional default that ends it.
-pub type EnumTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type EnumTypeDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::generic::EnumTypeDefinition<
-    DefinitionName<S, Span, Ty>,
-    ImplementInterfaces<S, Span, Ty>,
-    ConstDirectives<S, Span>,
-    EnumValuesDefinition<S, Span>,
-    DefaultInputValue<S, Span>,
+    DefinitionName<S, Span, A, Ty>,
+    ImplementInterfaces<S, Span, A, Ty>,
+    ConstDirectives<S, Span, A>,
+    EnumValuesDefinition<S, Span, A>,
+    Box<DefaultInputValue<S, Span, A>, A>,
     Span,
   >;
 
 /// A described GraphQLx enum type definition.
-pub type DescribedEnumTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  Described<EnumTypeDefinition<S, Span, Ty>, S, Span>;
+pub type DescribedEnumTypeDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  Described<EnumTypeDefinition<S, Span, A, Ty>, S, Span>;
 
 /// A GraphQLx input object type definition with generic declaration, an
 /// optional `implements` clause, and an optional `where` clause before its input
 /// fields.
-pub type InputObjectTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type InputObjectTypeDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::generic::InputObjectTypeDefinition<
-    DefinitionName<S, Span, Ty>,
-    ImplementInterfaces<S, Span, Ty>,
-    ConstDirectives<S, Span>,
-    ConstrainedInputFieldsDefinition<S, Span, Ty>,
+    DefinitionName<S, Span, A, Ty>,
+    ImplementInterfaces<S, Span, A, Ty>,
+    ConstDirectives<S, Span, A>,
+    ConstrainedInputFieldsDefinition<S, Span, A, Ty>,
     Span,
   >;
 
 /// A described GraphQLx input object type definition.
-pub type DescribedInputObjectTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  Described<InputObjectTypeDefinition<S, Span, Ty>, S, Span>;
+pub type DescribedInputObjectTypeDefinition<
+  S,
+  Span = SimpleSpan,
+  A = Global,
+  Ty = Type<S, Span, A>,
+> = Described<InputObjectTypeDefinition<S, Span, A, Ty>, S, Span>;
 
 /// A GraphQLx root operation type definition with a generic-capable path.
-pub type RootOperationTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  crate::type_system::RootOperationTypeDefinition<TypePath<S, Span, Ty>, OperationType<Span>, Span>;
+pub type RootOperationTypeDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  crate::type_system::RootOperationTypeDefinition<
+    TypePath<S, Span, A, Ty>,
+    OperationType<Span>,
+    Span,
+  >;
 
 /// A braced collection of GraphQLx root operation type definitions.
 pub type RootOperationTypesDefinition<
   S,
   Span = SimpleSpan,
-  Ty = Type<S, Span>,
-  Container = DefaultVec<RootOperationTypeDefinition<S, Span, Ty>>,
+  A = Global,
+  Ty = Type<S, Span, A>,
+  Container = DefaultVec<RootOperationTypeDefinition<S, Span, A, Ty>, A>,
 > = crate::type_system::RootOperationTypesDefinition<
-  RootOperationTypeDefinition<S, Span, Ty>,
+  RootOperationTypeDefinition<S, Span, A, Ty>,
   Container,
   Span,
 >;
 
 /// A GraphQLx schema definition.
-pub type SchemaDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type SchemaDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::type_system::SchemaDefinition<
-    ConstDirectives<S, Span>,
-    RootOperationTypesDefinition<S, Span, Ty>,
+    ConstDirectives<S, Span, A>,
+    RootOperationTypesDefinition<S, Span, A, Ty>,
     Span,
   >;
 
 /// A described GraphQLx schema definition.
-pub type DescribedSchemaDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  Described<SchemaDefinition<S, Span, Ty>, S, Span>;
+pub type DescribedSchemaDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  Described<SchemaDefinition<S, Span, A, Ty>, S, Span>;
 
 /// A GraphQLx directive definition with generic declaration, optional directives
 /// of its own after its arguments, and an optional `where` clause after its
 /// directive locations.
-pub type DirectiveDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type DirectiveDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::type_system::DirectiveDefinition<
-    DefinitionName<S, Span, Ty>,
-    ArgumentsDefinition<S, Span, Ty>,
-    ConstDirectives<S, Span>,
-    Constrained<DirectiveLocations<Span>, WhereClause<S, Span, Ty>, Span>,
+    DefinitionName<S, Span, A, Ty>,
+    ArgumentsDefinition<S, Span, A, Ty>,
+    ConstDirectives<S, Span, A>,
+    Constrained<
+      DirectiveLocations<Span, DefaultVec<Location<Span>, A>>,
+      WhereClause<S, Span, A, Ty>,
+      Span,
+    >,
     Span,
   >;
 
 /// A GraphQLx directive extension with a generic-capable extension path.
-pub type DirectiveExtension<S, Span = SimpleSpan> =
-  crate::type_system::DirectiveExtension<ExtensionName<S, Span>, ConstDirectives<S, Span>, Span>;
+pub type DirectiveExtension<S, Span = SimpleSpan, A = Global> =
+  crate::type_system::DirectiveExtension<
+    ExtensionName<S, Span, A>,
+    ConstDirectives<S, Span, A>,
+    Span,
+  >;
 
 /// A GraphQLx scalar type extension with a generic-capable extension path, adding
 /// interfaces, directives, or both.
-pub type ScalarTypeExtension<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type ScalarTypeExtension<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::generic::ScalarTypeExtension<
-    ExtensionName<S, Span>,
-    ImplementInterfaces<S, Span, Ty>,
-    ConstDirectives<S, Span>,
+    ExtensionName<S, Span, A>,
+    ImplementInterfaces<S, Span, A, Ty>,
+    ConstDirectives<S, Span, A>,
     Span,
   >;
 
 /// A GraphQLx object type extension with generic arguments and an optional
 /// `where` clause before its fields.
-pub type ObjectTypeExtension<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type ObjectTypeExtension<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::type_system::ObjectTypeExtension<
-    ExtensionName<S, Span>,
-    ImplementInterfaces<S, Span, Ty>,
-    ConstDirectives<S, Span>,
-    ConstrainedFieldsDefinition<S, Span, Ty>,
+    ExtensionName<S, Span, A>,
+    ImplementInterfaces<S, Span, A, Ty>,
+    ConstDirectives<S, Span, A>,
+    ConstrainedFieldsDefinition<S, Span, A, Ty>,
     Span,
   >;
 
 /// A GraphQLx interface type extension with generic arguments and an optional
 /// `where` clause before its fields.
-pub type InterfaceTypeExtension<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type InterfaceTypeExtension<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::type_system::InterfaceTypeExtension<
-    ExtensionName<S, Span>,
-    ImplementInterfaces<S, Span, Ty>,
-    ConstDirectives<S, Span>,
-    ConstrainedFieldsDefinition<S, Span, Ty>,
+    ExtensionName<S, Span, A>,
+    ImplementInterfaces<S, Span, A, Ty>,
+    ConstDirectives<S, Span, A>,
+    ConstrainedFieldsDefinition<S, Span, A, Ty>,
     Span,
   >;
 
 /// A GraphQLx union type extension with generic arguments, optional added
 /// interfaces, and an optional `where` clause after its member paths.
-pub type UnionTypeExtension<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type UnionTypeExtension<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::generic::UnionTypeExtension<
-    ExtensionName<S, Span>,
-    ImplementInterfaces<S, Span, Ty>,
-    ConstDirectives<S, Span>,
-    Constrained<UnionMemberTypesOf<Ty, Span>, WhereClause<S, Span, Ty>, Span>,
+    ExtensionName<S, Span, A>,
+    ImplementInterfaces<S, Span, A, Ty>,
+    ConstDirectives<S, Span, A>,
+    Constrained<UnionMemberTypesOf<Ty, Span, DefaultVec<Ty, A>>, WhereClause<S, Span, A, Ty>, Span>,
     Span,
   >;
 
 /// A GraphQLx enum type extension with a generic-capable extension path and
 /// optional added interfaces.
-pub type EnumTypeExtension<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type EnumTypeExtension<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::generic::EnumTypeExtension<
-    ExtensionName<S, Span>,
-    ImplementInterfaces<S, Span, Ty>,
-    ConstDirectives<S, Span>,
-    EnumValuesDefinition<S, Span>,
+    ExtensionName<S, Span, A>,
+    ImplementInterfaces<S, Span, A, Ty>,
+    ConstDirectives<S, Span, A>,
+    EnumValuesDefinition<S, Span, A>,
     Span,
   >;
 
 /// A GraphQLx input object type extension with generic arguments, optional added
 /// interfaces, and an optional `where` clause before its input fields.
-pub type InputObjectTypeExtension<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type InputObjectTypeExtension<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::generic::InputObjectTypeExtension<
-    ExtensionName<S, Span>,
-    ImplementInterfaces<S, Span, Ty>,
-    ConstDirectives<S, Span>,
-    ConstrainedInputFieldsDefinition<S, Span, Ty>,
+    ExtensionName<S, Span, A>,
+    ImplementInterfaces<S, Span, A, Ty>,
+    ConstDirectives<S, Span, A>,
+    ConstrainedInputFieldsDefinition<S, Span, A, Ty>,
     Span,
   >;
 
 /// A GraphQLx schema extension.
-pub type SchemaExtension<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type SchemaExtension<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::type_system::SchemaExtension<
-    ConstDirectives<S, Span>,
-    RootOperationTypesDefinition<S, Span, Ty>,
+    ConstDirectives<S, Span, A>,
+    RootOperationTypesDefinition<S, Span, A, Ty>,
     Span,
   >;
 
 /// A GraphQLx named type definition.
-#[derive(Debug, Clone, PartialEq, Eq, From, IsVariant, TryUnwrap, Unwrap)]
+#[derive(From, IsVariant, TryUnwrap, Unwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
 #[non_exhaustive]
-pub enum TypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> {
+pub enum TypeDefinition<S, Span = SimpleSpan, A: Allocator = Global, Ty = Type<S, Span, A>> {
   /// A scalar type definition.
-  Scalar(ScalarTypeDefinition<S, Span, Ty>),
+  Scalar(ScalarTypeDefinition<S, Span, A, Ty>),
   /// An object type definition.
-  Object(ObjectTypeDefinition<S, Span, Ty>),
+  Object(ObjectTypeDefinition<S, Span, A, Ty>),
   /// An interface type definition.
-  Interface(InterfaceTypeDefinition<S, Span, Ty>),
+  Interface(InterfaceTypeDefinition<S, Span, A, Ty>),
   /// A union type definition.
-  Union(UnionTypeDefinition<S, Span, Ty>),
+  Union(UnionTypeDefinition<S, Span, A, Ty>),
   /// An enum type definition.
-  Enum(EnumTypeDefinition<S, Span, Ty>),
+  Enum(EnumTypeDefinition<S, Span, A, Ty>),
   /// An input object type definition.
-  InputObject(InputObjectTypeDefinition<S, Span, Ty>),
+  InputObject(InputObjectTypeDefinition<S, Span, A, Ty>),
   /// A type alias, `type Name = Type`.
-  Alias(Box<TypeAliasDefinition<S, Span, Ty>>),
+  Alias(Box<TypeAliasDefinition<S, Span, A, Ty>, A>),
 }
 
-impl<S, Span, Ty> TypeDefinition<S, Span, Ty> {
+node_traits!(
+  TypeDefinition<S, Span, A, Ty>,
+  [S, Span, Ty] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { enum Scalar, Object, Interface, Union, Enum, InputObject, Alias }
+);
+
+impl<S, Span, A: Allocator, Ty> TypeDefinition<S, Span, A, Ty> {
   /// Returns the complete type-definition span.
   #[inline]
   pub fn span(&self) -> &Span {
@@ -416,14 +453,14 @@ impl<S, Span, Ty> TypeDefinition<S, Span, Ty> {
   }
 }
 
-impl<S, Span, Ty> AsSpan<Span> for TypeDefinition<S, Span, Ty> {
+impl<S, Span, A: Allocator, Ty> AsSpan<Span> for TypeDefinition<S, Span, A, Ty> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S, Span, Ty> IntoSpan<Span> for TypeDefinition<S, Span, Ty> {
+impl<S, Span, A: Allocator, Ty> IntoSpan<Span> for TypeDefinition<S, Span, A, Ty> {
   #[inline]
   fn into_span(self) -> Span {
     match self {
@@ -441,23 +478,29 @@ impl<S, Span, Ty> IntoSpan<Span> for TypeDefinition<S, Span, Ty> {
 /// A type alias, `type Name TypeParams? = Type WhereClause?`: a name for a type, which its
 /// parameters and its `where` clause may constrain. Its description is the [`Described`] around
 /// the definition.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypeAliasDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> {
+pub struct TypeAliasDefinition<S, Span = SimpleSpan, A: Allocator = Global, Ty = Type<S, Span, A>> {
   span: Span,
-  name: DefinitionName<S, Span, Ty>,
+  name: DefinitionName<S, Span, A, Ty>,
   ty: Ty,
-  where_clause: Option<WhereClause<S, Span, Ty>>,
+  where_clause: Option<WhereClause<S, Span, A, Ty>>,
 }
 
-impl<S, Span, Ty> TypeAliasDefinition<S, Span, Ty> {
+node_traits!(
+  TypeAliasDefinition<S, Span, A, Ty>,
+  [S, Span, Ty] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { struct TypeAliasDefinition: span, name, ty, where_clause }
+);
+
+impl<S, Span, A: Allocator, Ty> TypeAliasDefinition<S, Span, A, Ty> {
   /// Creates a type alias from its complete span, its name with its parameters, its type and its
   /// `where` clause.
   #[inline]
   pub const fn new(
     span: Span,
-    name: DefinitionName<S, Span, Ty>,
+    name: DefinitionName<S, Span, A, Ty>,
     ty: Ty,
-    where_clause: Option<WhereClause<S, Span, Ty>>,
+    where_clause: Option<WhereClause<S, Span, A, Ty>>,
   ) -> Self {
     Self {
       span,
@@ -475,7 +518,7 @@ impl<S, Span, Ty> TypeAliasDefinition<S, Span, Ty> {
 
   /// Returns the alias's name, with its type parameters.
   #[inline]
-  pub const fn name(&self) -> &DefinitionName<S, Span, Ty> {
+  pub const fn name(&self) -> &DefinitionName<S, Span, A, Ty> {
     &self.name
   }
 
@@ -487,19 +530,19 @@ impl<S, Span, Ty> TypeAliasDefinition<S, Span, Ty> {
 
   /// Returns the alias's `where` clause, if one is written.
   #[inline]
-  pub const fn where_clause(&self) -> Option<&WhereClause<S, Span, Ty>> {
+  pub const fn where_clause(&self) -> Option<&WhereClause<S, Span, A, Ty>> {
     self.where_clause.as_ref()
   }
 }
 
-impl<S, Span, Ty> AsSpan<Span> for TypeAliasDefinition<S, Span, Ty> {
+impl<S, Span, A: Allocator, Ty> AsSpan<Span> for TypeAliasDefinition<S, Span, A, Ty> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S, Span, Ty> IntoSpan<Span> for TypeAliasDefinition<S, Span, Ty> {
+impl<S, Span, A: Allocator, Ty> IntoSpan<Span> for TypeAliasDefinition<S, Span, A, Ty> {
   #[inline]
   fn into_span(self) -> Span {
     self.span
@@ -507,20 +550,26 @@ impl<S, Span, Ty> IntoSpan<Span> for TypeAliasDefinition<S, Span, Ty> {
 }
 
 /// `TypeAliasDefinition` taken apart: every field, in the order it is written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypeAliasDefinitionComponents<S, Span, Ty> {
+pub struct TypeAliasDefinitionComponents<S, Span, A: Allocator, Ty> {
   /// The complete alias span, from its `type` to its type's or its clause's end.
   pub span: Span,
   /// The alias's name, with its type parameters.
-  pub name: DefinitionName<S, Span, Ty>,
+  pub name: DefinitionName<S, Span, A, Ty>,
   /// The type the alias names.
   pub ty: Ty,
   /// The alias's `where` clause, if one is written.
-  pub where_clause: Option<WhereClause<S, Span, Ty>>,
+  pub where_clause: Option<WhereClause<S, Span, A, Ty>>,
 }
 
-impl<S, Span, Ty> IntoComponents for TypeAliasDefinition<S, Span, Ty> {
-  type Components = TypeAliasDefinitionComponents<S, Span, Ty>;
+node_traits!(
+  TypeAliasDefinitionComponents<S, Span, A, Ty>,
+  [S, Span, Ty] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { struct TypeAliasDefinitionComponents: span, name, ty, where_clause }
+);
+
+impl<S, Span, A: Allocator, Ty> IntoComponents for TypeAliasDefinition<S, Span, A, Ty> {
+  type Components = TypeAliasDefinitionComponents<S, Span, A, Ty>;
 
   #[inline]
   fn into_components(self) -> Self::Components {
@@ -534,39 +583,39 @@ impl<S, Span, Ty> IntoComponents for TypeAliasDefinition<S, Span, Ty> {
 }
 
 /// A GraphQLx named type extension.
-pub type TypeExtension<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type TypeExtension<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::type_system::TypeExtension<
-    ScalarTypeExtension<S, Span, Ty>,
-    ObjectTypeExtension<S, Span, Ty>,
-    InterfaceTypeExtension<S, Span, Ty>,
-    UnionTypeExtension<S, Span, Ty>,
-    EnumTypeExtension<S, Span, Ty>,
-    InputObjectTypeExtension<S, Span, Ty>,
+    ScalarTypeExtension<S, Span, A, Ty>,
+    ObjectTypeExtension<S, Span, A, Ty>,
+    InterfaceTypeExtension<S, Span, A, Ty>,
+    UnionTypeExtension<S, Span, A, Ty>,
+    EnumTypeExtension<S, Span, A, Ty>,
+    InputObjectTypeExtension<S, Span, A, Ty>,
   >;
 
 /// A GraphQLx type-system definition: a named type, directive, or schema.
-pub type TypeSystemDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type TypeSystemDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::type_system::TypeSystemDefinition<
-    TypeDefinition<S, Span, Ty>,
-    DirectiveDefinition<S, Span, Ty>,
-    SchemaDefinition<S, Span, Ty>,
+    TypeDefinition<S, Span, A, Ty>,
+    DirectiveDefinition<S, Span, A, Ty>,
+    SchemaDefinition<S, Span, A, Ty>,
   >;
 
 /// A described GraphQLx type-system definition.
-pub type DescribedTypeSystemDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  Described<TypeSystemDefinition<S, Span, Ty>, S, Span>;
+pub type DescribedTypeSystemDefinition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
+  Described<TypeSystemDefinition<S, Span, A, Ty>, S, Span>;
 
 /// A GraphQLx type-system extension: a named type, directive, or schema extension.
-pub type TypeSystemExtension<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type TypeSystemExtension<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::type_system::TypeSystemExtension<
-    TypeExtension<S, Span, Ty>,
-    DirectiveExtension<S, Span>,
-    SchemaExtension<S, Span, Ty>,
+    TypeExtension<S, Span, A, Ty>,
+    DirectiveExtension<S, Span, A>,
+    SchemaExtension<S, Span, A, Ty>,
   >;
 
 /// A described GraphQLx type-system definition or a type-system extension.
-pub type TypeSystemDefinitionOrExtension<S, Span = SimpleSpan, Ty = Type<S, Span>> =
+pub type TypeSystemDefinitionOrExtension<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
   crate::type_system::TypeSystemDefinitionOrExtension<
-    DescribedTypeSystemDefinition<S, Span, Ty>,
-    TypeSystemExtension<S, Span, Ty>,
+    DescribedTypeSystemDefinition<S, Span, A, Ty>,
+    TypeSystemExtension<S, Span, A, Ty>,
   >;

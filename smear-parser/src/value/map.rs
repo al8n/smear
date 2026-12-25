@@ -74,14 +74,39 @@ where
   const RANK: u8 = Key::RANK;
 
   type Node = Key::Node;
+  type Alloc = Key::Alloc;
 
   #[inline]
   fn unlink(&mut self, worklist: &mut crate::value::Worklist<Self::Node>) {
-    // Both halves are `Nestable`, so both forward to the same worklist. `Span` is released with the
-    // entry, which is why `MapEntry::new` makes it a `Leaf` — on the same terms as `ObjectField`'s
-    // name and span slots (al8n/smear#176).
-    self.key.unlink(worklist);
+    // Both halves are `Nestable`, and one hands over at a time: when it is asked again, the value has
+    // nothing left. `Span` is released with the entry, which is why `MapEntry::new` makes it a `Leaf` —
+    // on the same terms as `ObjectField`'s name and span slots (al8n/smear#176).
     self.value.unlink(worklist);
+    if worklist.is_empty() {
+      self.key.unlink(worklist);
+    }
+  }
+
+  // The value has nothing left to hand over when the entry is asked to keep something, and the key
+  // may: so it is the value that keeps it.
+
+  #[inline]
+  fn keep(&mut self, worklist: &mut crate::value::Worklist<Self::Node>) {
+    self.value.keep(worklist);
+  }
+
+  #[inline]
+  fn kept(&mut self, worklist: &mut crate::value::Worklist<Self::Node>) {
+    self.value.kept(worklist);
+  }
+
+  #[inline]
+  fn keeping(self, worklist: &mut crate::value::Worklist<Self::Node>) -> Self {
+    Self {
+      span: self.span,
+      key: self.key,
+      value: self.value.keeping(worklist),
+    }
   }
 }
 
@@ -124,6 +149,12 @@ impl<Key, Value, Span, Container> Map<Key, Value, Span, Container> {
   where
     Span: crate::value::Leaf,
   {
+    Self::from_parts(span, entries)
+  }
+
+  /// The same with a span that comes out of another node, so that its obligation was taken there.
+  #[inline]
+  pub(crate) const fn from_parts(span: Span, entries: Container) -> Self {
     Self {
       span,
       entries,

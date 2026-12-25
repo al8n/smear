@@ -11,7 +11,7 @@ use super::{
 pub(super) fn eat_type_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   keyword: ContextualKeyword,
-) -> PResult<'inp, Option<TypeDefinition<C::Slice>>, C> {
+) -> PResult<'inp, Option<TypeDefinition<C::Slice, C::Alloc>>, C> {
   Ok(Some(match keyword {
     ContextualKeyword::Scalar => {
       let start = inp.take().start();
@@ -46,7 +46,7 @@ pub(super) fn eat_type_definition<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Type Definition specification](https://spec.graphql.org/draft/#TypeDefinition).
 pub fn type_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, TypeDefinition<C::Slice>, C> {
+) -> PResult<'inp, TypeDefinition<C::Slice, C::Alloc>, C> {
   if let Some(keyword) = peek_keyword(inp)?
     && let Some(definition) = eat_type_definition(inp, keyword)?
   {
@@ -65,7 +65,7 @@ pub fn type_definition<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Type Definition specification](https://spec.graphql.org/draft/#TypeDefinition).
 pub fn described_type_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Described<TypeDefinition<C::Slice>, C::Slice>, C> {
+) -> PResult<'inp, Described<TypeDefinition<C::Slice, C::Alloc>, C::Slice>, C> {
   let start = inp.here()?;
   let description = description(inp)?;
   let definition = type_definition(inp)?;
@@ -76,10 +76,10 @@ graphql_api! {
   /// Parses a named SDL type definition.
   ///
   /// See the [GraphQL Type Definition specification](https://spec.graphql.org/draft/#TypeDefinition).
-  S, TypeDefinition<S>, type_definition;
+  S in A, TypeDefinition<S, A>, type_definition;
 
   /// Parses a named SDL type definition with its optional description.
   ///
   /// See the [GraphQL Type Definition specification](https://spec.graphql.org/draft/#TypeDefinition).
-  S, Described<TypeDefinition<S>, S>, described_type_definition;
+  S in A, Described<TypeDefinition<S, A>, S>, described_type_definition;
 }

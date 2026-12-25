@@ -22,7 +22,7 @@ use super::{
   value::{default_value, eat_string},
 };
 use crate::{
-  combinator::{list, not_closed},
+  combinator::{list, make_room, not_closed},
   graphql::{
     ast::{
       DescribedExecutableDefinition, DescribedVariableDefinition, ExecutableDefinition,
@@ -49,7 +49,7 @@ const fn operation_type_of(keyword: ContextualKeyword, span: SimpleSpan) -> Oper
 #[inline]
 fn definition_body<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, SelectionSet<C::Slice>, C> {
+) -> PResult<'inp, SelectionSet<C::Slice, C::Alloc>, C> {
   if inp.at(Kind::LBrace)? {
     selection_set(inp)
   } else {
@@ -60,7 +60,7 @@ fn definition_body<'inp, C: GraphqlContext<'inp>>(
 /// Parses a variable definition behind its description.
 fn variable_definition_core<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, VariableDefinition<C::Slice>, C> {
+) -> PResult<'inp, VariableDefinition<C::Slice, C::Alloc>, C> {
   let start = take(inp, Kind::Dollar, Expectation::Dollar)?.start();
   let name = take_name(inp)?;
   let variable = VariableValue::new(inp.since(start), name);
@@ -87,7 +87,7 @@ fn variable_definition_core<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
 pub fn variable_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, DescribedVariableDefinition<C::Slice>, C> {
+) -> PResult<'inp, DescribedVariableDefinition<C::Slice, C::Alloc>, C> {
   let start = inp.here()?;
   let description = eat_string(inp)?;
   let definition = variable_definition_core(inp)?;
@@ -107,7 +107,7 @@ pub fn variable_definition<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
 pub fn variables_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, VariablesDefinition<C::Slice>, C> {
+) -> PResult<'inp, VariablesDefinition<C::Slice, C::Alloc>, C> {
   Ok(match eat_variables(inp)? {
     Some(variables) => variables,
     None => VariablesDefinition::new(inp.since(inp.offset()), list(inp)),
@@ -118,7 +118,7 @@ pub fn variables_definition<'inp, C: GraphqlContext<'inp>>(
 #[inline]
 fn eat_variables<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Option<VariablesDefinition<C::Slice>>, C> {
+) -> PResult<'inp, Option<VariablesDefinition<C::Slice, C::Alloc>>, C> {
   let Some(open) = inp.eat(Kind::LParen)? else {
     return Ok(None);
   };
@@ -130,6 +130,7 @@ fn eat_variables<'inp, C: GraphqlContext<'inp>>(
   }
   let mut definitions = list(inp);
   loop {
+    make_room(inp, &mut definitions)?;
     definitions.push(variable_definition(inp)?);
     if inp.eat(Kind::RParen)?.is_some() {
       break;
@@ -152,7 +153,7 @@ pub(super) fn named_operation_after_keyword<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   keyword: ContextualKeyword,
   span: SimpleSpan,
-) -> PResult<'inp, OperationDefinition<C::Slice>, C> {
+) -> PResult<'inp, OperationDefinition<C::Slice, C::Alloc>, C> {
   let name = eat_name(inp)?;
   let variables = eat_variables(inp)?;
   let directives = eat_directives(inp)?;
@@ -192,7 +193,7 @@ pub fn operation_type<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Operation Definition specification](https://spec.graphql.org/draft/#OperationDefinition).
 pub fn operation_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, OperationDefinition<C::Slice>, C> {
+) -> PResult<'inp, OperationDefinition<C::Slice, C::Alloc>, C> {
   if inp.at(Kind::LBrace)? {
     return selection_set(inp).map(OperationDefinition::Shorthand);
   }
@@ -214,7 +215,7 @@ pub fn operation_definition<'inp, C: GraphqlContext<'inp>>(
 pub(super) fn fragment_after_keyword<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   keyword: Fragment,
-) -> PResult<'inp, FragmentDefinition<C::Slice>, C> {
+) -> PResult<'inp, FragmentDefinition<C::Slice, C::Alloc>, C> {
   let name = fragment_name(inp)?;
   let type_condition = type_condition(inp)?;
   let directives = eat_directives(inp)?;
@@ -233,7 +234,7 @@ pub(super) fn fragment_after_keyword<'inp, C: GraphqlContext<'inp>>(
 /// See the [GraphQL Fragment Definition specification](https://spec.graphql.org/draft/#FragmentDefinition).
 pub fn fragment_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, FragmentDefinition<C::Slice>, C> {
+) -> PResult<'inp, FragmentDefinition<C::Slice, C::Alloc>, C> {
   let keyword = take_keyword(inp, ContextualKeyword::Fragment)?;
   fragment_after_keyword(inp, Fragment::new(keyword))
 }
@@ -252,7 +253,7 @@ pub fn fragment_definition<'inp, C: GraphqlContext<'inp>>(
 /// for the wrapped inner definition.
 pub fn executable_definition<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, DescribedExecutableDefinition<C::Slice>, C> {
+) -> PResult<'inp, DescribedExecutableDefinition<C::Slice, C::Alloc>, C> {
   let start = inp.here()?;
   let description = eat_string(inp)?;
   let definition = if inp.at(Kind::LBrace)? {
@@ -296,10 +297,11 @@ pub fn executable_definition<'inp, C: GraphqlContext<'inp>>(
 /// for each wrapped inner definition.
 pub fn executable_document<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, ExecutableDocument<C::Slice>, C> {
+) -> PResult<'inp, ExecutableDocument<C::Slice, C::Alloc>, C> {
   let start = inp.here()?;
   let mut definitions = list(inp);
   while !inp.is_end()? {
+    make_room(inp, &mut definitions)?;
     definitions.push(executable_definition(inp)?);
   }
   if definitions.is_empty() {
@@ -312,27 +314,27 @@ graphql_api! {
   /// Parses a variable definition without its optional leading description.
   ///
   /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
-  S, VariableDefinition<S>, variable_definition_core;
+  S in A, VariableDefinition<S, A>, variable_definition_core;
 
   /// Parses a variable definition with its optional leading description.
   ///
   /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
-  S, DescribedVariableDefinition<S>, variable_definition;
+  S in A, DescribedVariableDefinition<S, A>, variable_definition;
 
   /// Parses a variables collection, returning an empty zero-width collection when `(` is absent.
   ///
   /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
-  S, VariablesDefinition<S>, variables_definition;
+  S in A, VariablesDefinition<S, A>, variables_definition;
 
   /// Parses an operation definition.
   ///
   /// See the [GraphQL Operation Definition specification](https://spec.graphql.org/draft/#OperationDefinition).
-  S, OperationDefinition<S>, operation_definition;
+  S in A, OperationDefinition<S, A>, operation_definition;
 
   /// Parses a fragment definition.
   ///
   /// See the [GraphQL Fragment Definition specification](https://spec.graphql.org/draft/#FragmentDefinition).
-  S, FragmentDefinition<S>, fragment_definition;
+  S in A, FragmentDefinition<S, A>, fragment_definition;
 
   /// Parses an executable definition with its optional leading description.
   ///
@@ -341,14 +343,14 @@ graphql_api! {
   ///
   /// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition)
   /// for the wrapped inner definition.
-  S, DescribedExecutableDefinition<S>, executable_definition;
+  S in A, DescribedExecutableDefinition<S, A>, executable_definition;
 
   /// Parses a nonempty executable document whose definitions may each open with
   /// their own optional description.
   ///
   /// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition)
   /// for each wrapped inner definition.
-  S, ExecutableDocument<S>, executable_document;
+  S in A, ExecutableDocument<S, A>, executable_document;
 }
 
 impl OperationType {

@@ -6,11 +6,12 @@ use super::{implements::eat_implements, *};
 fn union_members_after_equal<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   equal: SimpleSpan,
-) -> PResult<'inp, UnionMemberTypes<C::Slice>, C> {
+) -> PResult<'inp, UnionMemberTypes<C::Slice, SimpleSpan, C::Alloc>, C> {
   inp.eat(Kind::Pipe)?;
   let first = ty(inp)?;
-  let mut members = list_of(inp, first);
+  let mut members = list_of(inp, first)?;
   while inp.eat(Kind::Pipe)?.is_some() {
+    make_room(inp, &mut members)?;
     members.push(ty(inp)?);
   }
   Ok(UnionMemberTypes::new(inp.since(equal.start()), members))
@@ -20,7 +21,7 @@ fn union_members_after_equal<'inp, C: GraphqlxContext<'inp>>(
 #[inline]
 fn eat_union_members<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, Option<UnionMemberTypes<C::Slice>>, C> {
+) -> PResult<'inp, Option<UnionMemberTypes<C::Slice, SimpleSpan, C::Alloc>>, C> {
   match inp.eat(Kind::Equal)? {
     Some(equal) => union_members_after_equal(inp, equal).map(Some),
     None => Ok(None),
@@ -29,13 +30,13 @@ fn eat_union_members<'inp, C: GraphqlxContext<'inp>>(
 
 /// Parses a committed GraphQLx union member clause.
 ///
-/// Each member is a type: a qualified, generic-capable path, a list, and either written with `!`,
+/// Each member is a type: a qualified, generic-capable path, a list, make_room, and either written with `!`,
 /// a GraphQLx extension.
 ///
 /// See the [GraphQL Union Member Types specification](https://spec.graphql.org/draft/#UnionMemberTypes).
 pub fn union_members<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, UnionMemberTypes<C::Slice>, C> {
+) -> PResult<'inp, UnionMemberTypes<C::Slice, SimpleSpan, C::Alloc>, C> {
   let equal = take(inp, Kind::Equal, Expectation::Equal)?;
   union_members_after_equal(inp, equal)
 }
@@ -45,7 +46,7 @@ pub fn union_members<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Union Member Types specification](https://spec.graphql.org/draft/#UnionMemberTypes).
 pub fn try_union_members<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, ParseAttempt<UnionMemberTypes<C::Slice>>, C> {
+) -> PResult<'inp, ParseAttempt<UnionMemberTypes<C::Slice, SimpleSpan, C::Alloc>>, C> {
   eat_union_members(inp).map(ParseAttempt::from)
 }
 
@@ -54,7 +55,16 @@ pub fn try_union_members<'inp, C: GraphqlxContext<'inp>>(
 pub(super) fn constrained_members<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   place: Place,
-) -> PResult<'inp, Option<Constrained<UnionMemberTypes<C::Slice>, WhereClause<C::Slice>>>, C> {
+) -> PResult<
+  'inp,
+  Option<
+    Constrained<
+      UnionMemberTypes<C::Slice, SimpleSpan, C::Alloc>,
+      WhereClause<C::Slice, SimpleSpan, C::Alloc>,
+    >,
+  >,
+  C,
+> {
   let Some(members) = eat_union_members(inp)? else {
     return if peek_keyword(inp)? == Some(ContextualKeyword::Where) {
       Err(unexpected(inp, Expectation::Equal))
@@ -73,7 +83,7 @@ pub(super) fn union_after_keyword<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
   place: Place,
-) -> PResult<'inp, UnionTypeDefinition<C::Slice>, C> {
+) -> PResult<'inp, UnionTypeDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let name = definition_name(inp)?;
   let implements = eat_implements(inp)?;
   let directives = eat_schema_directives(inp)?;
@@ -98,7 +108,7 @@ pub(super) fn union_after_keyword<'inp, C: GraphqlxContext<'inp>>(
 /// See the [GraphQL Union Type Definition specification](https://spec.graphql.org/draft/#UnionTypeDefinition).
 pub fn union_type_definition<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
-) -> PResult<'inp, UnionTypeDefinition<C::Slice>, C> {
+) -> PResult<'inp, UnionTypeDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let start = take_keyword(inp, ContextualKeyword::Union)?.start();
   union_after_keyword(inp, start, Place::Mixed)
 }
@@ -109,7 +119,7 @@ graphqlx_api! {
   /// Qualified member paths are a GraphQLx extension.
   ///
   /// See the [GraphQL Union Member Types specification](https://spec.graphql.org/draft/#UnionMemberTypes).
-  S, UnionMemberTypes<S>, union_members;
+  S in A, UnionMemberTypes<S, SimpleSpan, A>, union_members;
 
   /// Parses a GraphQLx union type definition.
   ///
@@ -117,5 +127,5 @@ graphqlx_api! {
   /// a default after the members.
   ///
   /// See the [GraphQL Union Type Definition specification](https://spec.graphql.org/draft/#UnionTypeDefinition).
-  S, UnionTypeDefinition<S>, union_type_definition;
+  S in A, UnionTypeDefinition<S, SimpleSpan, A>, union_type_definition;
 }
