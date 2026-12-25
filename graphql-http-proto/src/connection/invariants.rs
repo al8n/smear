@@ -1,6 +1,16 @@
 //! What must be true of a connection after every call, checked under `assert-contracts`.
 
 use super::{Connection, TransportState, outlive::Outliving};
+use crate::{
+  App,
+  http::{
+    Hold, Http, Rest,
+    exchange::{Exchange, Stage},
+    upload::FormSide,
+  },
+  ws::socket::Socket,
+};
+
 /// The length of `HTTP/1.1 100 \r\n\r\n`, which may stand between what was queued before a request
 /// and its answer.
 const INVITATION: u64 = 17;

@@ -501,6 +501,22 @@ fn a_revocation_behind_the_end() {
 }
 
 #[test]
+fn an_expiry_behind_the_end() {
+  let expiry = Expiry::new(1_700_000_005, Challenge::new(b"Bearer").unwrap());
+  let mut harness = Harness::new(Options::new());
+  harness.feed(post(&asks_for(READ)).as_bytes());
+  harness.authenticate(who_until(Class::Operator, Some(expiry)));
+  harness.eof();
+  harness.advance(4_999);
+  assert!(harness.output().is_empty());
+  harness.advance(1);
+  let fields = ["WWW-Authenticate: Bearer", NO_BODY, VARY, CLOSE];
+  let expired = reply("401 Unauthorized", &fields, "");
+  assert_eq!(harness.take_output(), expired);
+  assert_over(&harness, &[EndReason::Expired]);
+}
+
+#[test]
 fn nobody_hears_it() {
   let nineteen = NonZeroU32::new(19).unwrap();
   let mut harness = waiting(Options::new().with_response_bytes_max(nineteen), WRITE);

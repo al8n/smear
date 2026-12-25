@@ -9,6 +9,11 @@ use graphql_proto::{
   json::{Tape, Value},
 };
 
+use crate::{
+  RequestHead, UploadId,
+  http::upload::mapped::{Mapped, MappedInput},
+};
+
 /// Maps opaque upload placeholder indices produced during multipart variable coercion to their
 /// [`UploadId`]s.
 ///
@@ -104,6 +109,14 @@ impl VariablesAt {
     }
   }
 
+  /// The same variables, with uploads where `mapped` has them. It was resolved against these.
+  pub(crate) fn mapped(self, mapped: Mapped) -> Self {
+    Self {
+      mapped: Some(mapped),
+      ..self
+    }
+  }
+
   /// The variables where they stand. A member that is missing or `null`, on the way or at its end,
   /// is a request without variables.
   fn view(&self) -> Variables<'_> {
@@ -172,6 +185,24 @@ pub(crate) enum Variables<'a> {
   Mapped(MappedInput<'a>),
 }
 
+/// The children of a container, by whichever view it has.
+enum Children<J, M> {
+  Json(J),
+  Mapped(M),
+}
+
+impl<J: Iterator, M: Iterator<Item = J::Item>> Iterator for Children<J, M> {
+  type Item = J::Item;
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    match self {
+      Self::Json(children) => children.next(),
+      Self::Mapped(children) => children.next(),
+    }
+  }
+}
+
 impl Input for Variables<'_> {
   #[inline]
   fn kind(&self) -> InputKind {
@@ -221,5 +252,24 @@ impl Input for Variables<'_> {
 
   #[inline]
   fn members(&self) -> Option<impl Iterator<Item = (&str, Self)> + '_> {
+    #[inline(always)]
+    fn wrap<'a, 't: 'a>((k, v): (&'t str, Value<'t>)) -> (&'a str, Variables<'t>) {
+      (k, Variables::Json(v))
+    }
+    match self {
+      Self::Absent => Some(Children::Json(None.into_iter().flatten().map(wrap))),
+      Self::Json(Value::Object(members)) => Some(Children::Json(
+        Some(members.clone()).into_iter().flatten().map(wrap),
+      )),
+      Self::Json(_) => None,
+      Self::Mapped(value) => Some(Children::Mapped(
+        value
+          .members()?
+          .map(|(name, value)| (name, Self::Mapped(value))),
+      )),
+    }
+  }
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests;

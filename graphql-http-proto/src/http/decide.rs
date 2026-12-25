@@ -211,6 +211,68 @@ fn judge(
   })
 }
 
+/// Whether a script sent the request, and not a page that had a browser send it. A script needs a
+/// preflight to send one of the fields that prove it.
+fn is_proven(head: &RequestHead, options: &Options) -> bool {
+  options
+    .csrf_headers()
+    .iter()
+    .any(|name| head.header(name.as_str()).is_some())
+}
+
+/// How a request says what it wants.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Posted {
+  Json,
+  /// As a multipart form.
+  Form,
+}
+
+/// Reads what the content of a POST is, or refuses one that cannot be a request within its limit.
+fn judge_content(
+  head: &RequestHead,
+  content: Content,
+  options: &Options,
+) -> Result<Posted, Refused> {
+  let posted = if is_json(head) {
+    Posted::Json
+  } else if is_form(head) {
+    Posted::Form
+  } else {
+    return Err(Refused::of(Status::UNSUPPORTED_MEDIA_TYPE));
+  };
+  let coded = head
+    .headers("Content-Encoding")
+    .flat_map(list_elements)
+    .any(|coding| !coding.eq_ignore_ascii_case(b"identity"));
+  if coded {
+    return Err(Refused::with_field(
+      Status::UNSUPPORTED_MEDIA_TYPE,
+      "Accept-Encoding",
+      "identity",
+    ));
+  }
+  let limit = match posted {
+    Posted::Json => options.plain_body_max(),
+    Posted::Form => {
+      // Any page can have a browser send a form, with the user's cookies and without a preflight.
+      if !is_proven(head, options) {
+        return Err(Refused::of(Status::BAD_REQUEST));
+      }
+      options.upload_total_max()
+    }
+  };
+  match content {
+    Content::Counted(declared) if declared.get() > limit => Err(Refused {
+      event: Some(Event::LimitHit {
+        limit: LimitKind::RequestBody,
+      }),
+      ..Refused::last(Status::CONTENT_TOO_LARGE)
+    }),
+    Content::None | Content::Counted(_) | Content::Chunked => Ok(posted),
+  }
+}
+
 /// Whether the content is `application/json` in UTF-8, stated once.
 fn is_json(head: &RequestHead) -> bool {
   let mut values = head.headers("Content-Type");
@@ -225,6 +287,19 @@ fn is_json(head: &RequestHead) -> bool {
           !name.eq_ignore_ascii_case(b"charset") || value.eq_unescaped_ignore_ascii_case("utf-8")
         })
       })
+  })
+}
+
+/// Whether the content is `multipart/form-data`, stated once. Whether it has a boundary, the parser
+/// says.
+fn is_form(head: &RequestHead) -> bool {
+  let mut values = head.headers("Content-Type");
+  let (Some(value), None) = (values.next(), values.next()) else {
+    return false;
+  };
+  media_type(value).is_ok_and(|media| {
+    media.ty().eq_ignore_ascii_case("multipart")
+      && media.subtype().eq_ignore_ascii_case("form-data")
   })
 }
 

@@ -1,5 +1,10 @@
 //! What the application answers, and what it was asked.
 
+use bytes_1::Bytes;
+use graphql_http_proto::{
+  Action, AuthInput, Authorized, Connection, Denial, EndReason, ExchangeId, Expiry, Now, PartId,
+  Ticket, UploadContentType, UploadError, UploadId,
+};
 use graphql_proto::session::{FieldError, OpId, ResolveToken};
 
 use super::Harness;

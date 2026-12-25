@@ -502,6 +502,104 @@ fn the_client_leaves() {
   assert_eq!(reasons(&harness), [EndReason::Cancelled]);
 }
 
+/// The body that sends the file `a.txt` to `query`.
+fn form_of(query: &str) -> String {
+  let file = forms::part("name=\"0\"; filename=\"a.txt\"", &[], "hello");
+  let request = forms::operations(query, r#"{"f":null}"#);
+  forms::body(&request, forms::MAP, &file)
+}
+
+#[test]
+fn a_form_over_an_event_stream() {
+  let input = forms::post_with(&form_of(forms::QUERY), &[EXACT]);
+  let (first, rest) = input.split_at(input.find("llo\r\n").unwrap());
+  let mut harness = sent(Options::new(), first, |_| {});
+  assert_stream_begins(&harness);
+  harness.feed(rest.as_bytes());
+  let event = n(r#"{"data":{"upload":"a.txt:5"}}"#);
+  assert_stream(&harness.take_output(), false, &[K, &event, D, LAST]);
+  harness.feed(post_hello().as_bytes());
+  harness.authenticate(who(Class::Operator));
+  assert_eq!(harness.take_output(), hello(G));
+}
+
+#[test]
+fn a_stalled_form_over_a_stream() {
+  let half = |query: &str| {
+    let input = forms::post_with(&form_of(query), &[EXACT]);
+    let first = &input[..input.find("llo\r\n").unwrap()];
+    let mut harness = sent(silent(), first, |_| {});
+    harness.advance(29_999);
+    assert!(forms::ends(&harness).is_empty());
+    harness.advance(1);
+    assert_eq!(forms::ends(&harness), [Err(UploadError::Truncated)]);
+    assert_eq!(harness.transport(), TransportState::Lingering);
+    harness
+  };
+  let mut harness = half(forms::QUERY);
+  let event = n(&forms::failure(UploadError::Truncated));
+  assert_stream(&harness.take_output(), false, &[K, &event, D, LAST]);
+  assert_eq!(reasons(&harness), [EndReason::Complete]);
+
+  let mut harness = half("query ($f: Upload!) { peek(file: $f) }");
+  assert_stream(&harness.take_output(), false, &[K, LAST]);
+  assert_eq!(reasons(&harness), [EndReason::Cancelled]);
+}
+
+#[test]
+fn a_form_over_its_cap_over_a_stream() {
+  let body = form_of(forms::QUERY);
+  let first = &body[..body.find("llo\r\n").unwrap()];
+  let input = forms::chunked_with(&[first, "llollollollo"], &[EXACT]);
+  let most = u64::try_from(first.len()).unwrap() + 5;
+  let options = silent().with_upload_total_max(most);
+  let mut harness = sent(options, &input, |_| {});
+  assert_eq!(forms::ends(&harness), [Err(UploadError::TooLarge)]);
+  let hit = Event::LimitHit {
+    limit: LimitKind::RequestBody,
+  };
+  assert_eq!(harness.raised(hit), 1);
+  let event = n(&forms::failure(UploadError::TooLarge));
+  assert_stream(&harness.take_output(), true, &[K, &event, D, LAST]);
+  assert_eq!(harness.transport(), TransportState::Lingering);
+}
+
+#[test]
+fn a_broken_form_over_a_stream() {
+  let body = form_of("mutation ($f: Upload!) { write(v: 1) upload(file: $f) }");
+  let first = &body[..body.find("llo\r\n").unwrap()];
+  let input = forms::chunked_with(&[first], &[EXACT]);
+  let options = silent().with_upload_wait_spool(Duration::ZERO);
+  let mut harness = sent(options, &input, |_| {});
+  let begun = head(true) + "3\r\n:\n\n\r\n";
+  assert_eq!(harness.take_output(), begun);
+  harness.feed(b"zz\r\n");
+  assert_eq!(harness.take_output(), "");
+  assert_eq!(harness.transport(), TransportState::CloseAfterFlush);
+  assert!(!harness.finished());
+  harness.answer("write", TestValue::Int(1));
+  assert_eq!(reasons(&harness), [EndReason::Complete]);
+  assert_eq!(harness.take_output(), "");
+  assert!(harness.finished());
+}
+
+#[test]
+fn an_event_stream_is_no_download() {
+  let input = post(TICKS, &[EXACT]).replacen("HTTP/1.1", "HTTP/1.0", 1);
+  let mut harness = sent(silent(), &input, |harness| harness.set_ack(Ack::Hold));
+  harness.advance(30_000);
+  assert_eq!(harness.transport(), TransportState::Closed);
+}
+
+/// The head of a stream was written, and its comment, and no event.
+fn assert_stream_begins(harness: &Harness) {
+  assert_output(
+    harness,
+    &(head(false) + "3\r\n:\n\n\r\n"),
+    "the stream begins",
+  );
+}
+
 /// Feeds a subscription to a new connection, and lets `script` run before it is known who sent it.
 fn answered_after(script: impl FnOnce(&mut Harness)) -> Harness {
   let mut harness = Harness::new(Options::new());

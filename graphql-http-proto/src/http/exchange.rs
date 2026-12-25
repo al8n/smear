@@ -1,6 +1,8 @@
 //! One request and its answer.
 
 use core::num::NonZeroU64;
+use std::{boxed::Box, sync::Arc, vec::Vec};
+
 use ::fulmar::proto::{
   h1::{Version, validate::parse_content_length},
   http_semantics::grammar::{Expectations, list_elements},
@@ -202,6 +204,45 @@ impl<A: App> Exchange<A> {
       BodySide::Json(_) | BodySide::Dropped => true,
       BodySide::Form(form) => !form.waits(),
     }
+  }
+
+  /// The form its content is read as, if it is one.
+  pub(crate) fn form(&self) -> Option<&FormSide> {
+    match &self.body {
+      BodySide::Form(form) => Some(form),
+      BodySide::Held | BodySide::Json(_) | BodySide::Dropped => None,
+    }
+  }
+
+  pub(crate) fn form_mut(&mut self) -> Option<&mut FormSide> {
+    match &mut self.body {
+      BodySide::Form(form) => Some(form),
+      BodySide::Held | BodySide::Json(_) | BodySide::Dropped => None,
+    }
+  }
+
+  /// The same, with the principal that its operation runs under.
+  pub(crate) fn form_and_principal(&mut self) -> Option<(&mut FormSide, Option<&A::Principal>)> {
+    let BodySide::Form(form) = &mut self.body else {
+      return None;
+    };
+    let form: &mut FormSide = form;
+    let principal = match &self.stage {
+      Stage::Running { bound, .. } => Some(bound.principal()),
+      _ => None,
+    };
+    Some((form, principal))
+  }
+
+  /// Whether an operation runs that came in a form. It is not ended by what becomes of the rest of
+  /// its body: that ends the files that did not come whole.
+  pub(crate) fn runs_a_form(&self) -> bool {
+    self.run().is_some() && self.form().is_some()
+  }
+
+  /// How many octets of its content stand in the input although h1-proto has handed them over.
+  pub(crate) fn tail(&self) -> usize {
+    self.form().map_or(0, FormSide::tail)
   }
 
   /// Reads the content from here on.
