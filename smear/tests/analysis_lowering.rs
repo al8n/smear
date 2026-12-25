@@ -923,6 +923,13 @@ fn a_member_with_no_key_is_refused() {
     let text = format!("{union} type Query {{ {query} }}");
     assert_eq!(refused(&text, &[]), one(INVALID_NAME, "_1"), "{text}");
   }
+  assert_eq!(
+    refused(
+      "input _1 { x: Int } union U = _1 | i32 type Query { f(u: U): Int }",
+      &[]
+    ),
+    one(INVALID_NAME, "_1")
+  );
   // The name of a list is made for the field alone.
   let long = "L".repeat(250);
   let text =
