@@ -135,7 +135,7 @@ fn is_null_value(kind: ValueKind<'_>) -> bool {
 
 /// `recipe` with each type parameter of `owner` replaced by its argument, and shared when it names
 /// none.
-fn substitute_lower(recipe: &Rc<Lower>, owner: DefId, args: &[Rc<Lower>]) -> Rc<Lower> {
+pub(crate) fn substitute_lower(recipe: &Rc<Lower>, owner: DefId, args: &[Rc<Lower>]) -> Rc<Lower> {
   if args.is_empty() || !recipe.mentions_param() {
     return Rc::clone(recipe);
   }

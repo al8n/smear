@@ -642,6 +642,28 @@ fn main() {
     .map(drop)
   });
 
+  // The `generic_interfaces` tree.
+  let generic_interfaces_dir =
+    Directory::read("app", "schemas/generic_interfaces", Layout::Flat, Tier::Std)
+      .expect("schemas/generic_interfaces is readable");
+  generic_interfaces_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let generic_interfaces_gen =
+    Base::new(CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]));
+  let generic_interfaces_pkg = generic_interfaces_dir.package();
+  let generic_interfaces_schema =
+    Schema::new(&generic_interfaces_gen, &generic_interfaces_pkg, &[]);
+  tree(&mut failed, "generic_interfaces", || {
+    build::write(
+      &generic_interfaces_schema,
+      &Limits::new(),
+      &Options::new(),
+      "generic_interfaces.rs",
+    )
+    .map(drop)
+  });
+
   assert!(
     failed.is_empty(),
     "these trees failed: {}",

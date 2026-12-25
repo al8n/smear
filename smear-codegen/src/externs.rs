@@ -40,6 +40,9 @@ use crate::{
 ///    for the schema's `X`. Neither has a bound on the struct: a bound goes on an impl. A parameter
 ///    that is read both ways keeps the tree's own form, and takes no argument from elsewhere in
 ///    this release.
+///    A bound reads its parameter as `T!`. So a definition that others name, and that bounds a
+///    parameter, reads it as `T!` everywhere, or states no bound on it: `Slot<T> where T: Mark { value:
+///    T }` reads it both ways, and takes no argument from elsewhere.
 /// 4. An enum is `Copy`, with a unit variant for each value, by the name this generator gives it.
 ///    One that a consumer may key a B-tree map or set on derives `PartialOrd` and `Ord`: the
 ///    consumer's tree cannot add them. With this generator, key a B-tree on it in the package, or

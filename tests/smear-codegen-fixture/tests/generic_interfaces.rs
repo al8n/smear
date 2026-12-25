@@ -1,0 +1,55 @@
+//! The `generic_interfaces` tree: traits with type parameters, bounds, and what implements them.
+
+use packvec::Utf8Bytes;
+fn user(id: &'static str) -> User {
+  User::new(Utf8Bytes::from_static(id))
+}
+
+fn row(id: &'static str) -> Row<Option<User>> {
+  Row::new(user(id), None, vec![user("other")])
+}
+
+/// The bound on the trait's own projection is known through `dyn`.
+fn first(shelf: &dyn Shelf<Option<User>>) -> &str {
+  Node::id(shelf.item())
+}
+
+fn node(edge: &dyn Edge<User>) -> &User {
+  edge.node()
+}
+
+fn held<H: Holder<Option<User>>>(holder: &H) -> usize {
+  holder.items().len() + usize::from(holder.maybe().is_some())
+}
+
+#[test]
+fn a_generic_object_implements_a_generic_interface() {
+  let row = row("a");
+  assert_eq!(first(&row), "a");
+  assert_eq!(held(&row), 1);
+  let printed = format!("{:?}", row.clone());
+  assert!(
+    printed.contains("Row") && printed.contains("other"),
+    "{printed}"
+  );
+}
+
+#[test]
+fn an_object_implements_one_instantiation() {
+  assert_eq!(node(&UserEdge::new(user("b"))).id(), "b");
+  let users = Users::new(user("c"), vec![user("d")]).with_maybe(user("e"));
+  assert_eq!(held(&users), 2);
+}
+
+#[test]
+fn an_object_of_two_instantiations_is_called_by_the_trait() {
+  let twice = Twice::new().with_n(2);
+  assert_eq!(<Twice as Count<i32>>::n(&twice), Some(2));
+  let named = NamedValue::Twice(twice.clone());
+  assert_eq!(Count::<Option<i32>>::n(&named), Some(2));
+
+  let stand = Stand::new().with_count(twice);
+  let lent = Rack::count(&stand).expect("a count");
+  assert_eq!(lent.n(), Some(2));
+}
+

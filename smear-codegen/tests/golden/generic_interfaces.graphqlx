@@ -1,0 +1,69 @@
+"A thing with an identity."
+interface Node {
+  id: ID!
+}
+
+"What leads to one thing."
+interface Edge<T> {
+  node: T!
+}
+
+"What holds things of one kind."
+interface Holder<T> {
+  item: T!
+  maybe: T
+  items: [T!]!
+}
+
+interface Shelf<T> implements Holder<T> where T: Node {
+  item: T!
+  maybe: T
+  items: [T!]!
+}
+
+interface Count<T> {
+  n: Int
+}
+
+interface Named implements Count<Int> {
+  n: Int
+}
+
+"What lends another."
+interface Rack {
+  count: Count<Int>
+}
+
+type User implements Node {
+  id: ID!
+}
+
+type UserEdge implements Edge<User> {
+  node: User!
+}
+
+type Users implements Holder<User> {
+  item: User!
+  maybe: User
+  items: [User!]!
+}
+
+type Row<T> implements Holder<T> & Shelf<T> where T: Node {
+  item: T!
+  maybe: T
+  items: [T!]!
+}
+
+type Twice implements Named & Count<Int> & Count<Int!> {
+  n: Int
+}
+
+type Stand implements Rack {
+  count: Twice
+}
+
+type Page {
+  rows: Row<User>!
+  named: Named
+}
+

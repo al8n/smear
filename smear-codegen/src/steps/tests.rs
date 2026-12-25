@@ -250,6 +250,22 @@ const ROWS: &[Row] = &[
       each(n, |i| format!("union U{i} = A"))
     ))
   }),
+  ("bounds on one definition", MANY, |n| {
+    one(&format!(
+      "{} type W<T> where T: {} {{ v: T }}",
+      each(n, |i| format!("interface M{i} @marker")),
+      (0..n)
+        .map(|i| format!("M{i}"))
+        .collect::<Vec<_>>()
+        .join(" & ")
+    ))
+  }),
+  ("aliases, each of the one before", MANY, |n| {
+    one(&format!(
+      "type A0 = Int {} type Q {{ a: A{n} }}",
+      each(n, |i| format!("type A{} = A{i}", i + 1))
+    ))
+  }),
   ("generic definitions in reverse order", MANY, |n| {
     one(&format!(
       "{} type A{n}<T> {{ x: T!  y: T }} type Q {{ a: A0<Int> }}",
@@ -432,5 +448,25 @@ fn a_wide_chain_does_not_double() {
     assert!(output.file().is_some(), "{:#?}", output.diagnostics());
     steps
   });
+}
+
+#[test]
+fn the_entries_of_one_object_over_one_interface_take_the_square_of_their_number() {
+  // Each is compared with each before it, as rustc compares their impls.
+  let steps = |n: usize| {
+    let analysis = one(&format!(
+      "interface H<T> {{ n: Int }} {} type P implements {} {{ n: Int }}",
+      each(n, |i| format!("type A{i} {{ a: Int }}")),
+      (0..n)
+        .map(|i| format!("H<A{i}>"))
+        .collect::<Vec<_>>()
+        .join(" & ")
+    ));
+    let (output, steps) = generated(&analysis);
+    assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+    steps
+  };
+  let (small, large) = (steps(MANY), steps(2 * MANY));
+  assert!(large <= 5 * small, "{small} steps, and {large}");
 }
 
