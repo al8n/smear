@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{
-  Cx, Def, DefId, Diagnostic, Member, MemberId, Model, ModuleId, SourceMap, TypeExpr, TypeExprId,
+  Cx, Def, DefId, Diagnostic, Member, MemberId, Model, ModuleId, SourceMap, TyId, TyKind, TypeExpr,
+  TypeExprId,
 };
 use syn::{Ident, Path, Type};
 use tokora::diagnostic::{Diagnose, Location, Severity};
@@ -47,6 +48,8 @@ pub(crate) struct Reports {
   in_hook: Cell<bool>,
   /// Whether one reported an error.
   hook_failed: Cell<bool>,
+  /// Whether a stage or a hook reported one.
+  failed: Cell<bool>,
 }
 
 impl Reports {
@@ -60,6 +63,8 @@ impl Reports {
   /// The first thing recorded as missing: where, and what.
   pub(crate) fn lost(&self) -> Option<(Location, &'static str)> {
     self.lost.get()
+  }
+
   /// Reports `diagnostic` into the walk's list through `cx`, and counts what the list may drop.
   pub(crate) fn report(&self, cx: &mut Cx<'_>, diagnostic: Diagnostic) {
     if diagnostic.severity() == Severity::Warning {
@@ -73,6 +78,9 @@ impl Reports {
     cx.report(diagnostic);
   }
 
+  /// Whether an error was reported, so that no file is written.
+  pub(crate) fn failed(&self) -> bool {
+    self.failed.get()
   }
 
   /// Whether each definition this run writes has all it needs, and no hook of the layout owner
@@ -239,10 +247,38 @@ impl<'w, 'a> GenCx<'w, 'a> {
   }
 
   /// The path from the module being emitted to the value enum of `interface`, `super::app::NodeValue`,
-  /// which a field typed by the interface holds. `None` when it has none. The path to the interface's
-  /// trait is [`path_to`](Self::path_to)'s.
+  /// which a field typed by the interface holds. `None` when it has none, and for an interface with
+  /// type parameters, which has one for each instantiation: [`value_path_at`](Self::value_path_at) answers
+  /// those. The path to the interface's trait is [`path_to`](Self::path_to)'s.
   pub fn value_path(&self, interface: DefId) -> Option<Path> {
-    self.render().value(interface)
+    let mut params = self.model().def(interface).type_params();
+    params
+      .next()
+      .is_none()
+      .then(|| self.render().value(interface, 0))?
+  }
+
+  /// The path of the value enum that a position of the interface type `ty` holds, its `!` aside:
+  /// `super::app::EdgeUserValue` for `Edge<User>`. `None` when it has none, and for any other type.
+  pub fn value_path_at(&self, ty: TyId) -> Option<Path> {
+    let model = self.model();
+    let TyKind::Named(named) = model.ty(ty).kind() else {
+      return None;
+    };
+    let at = self.tables.interfaces().instance_of(model, ty)?;
+    self.render().value(named.def(), at)
+  }
+
+  /// The path of each value enum of `interface` that this run writes, or of the one that it finds.
+  pub(crate) fn value_paths(&self, interface: DefId) -> Vec<Path> {
+    let render = self.render();
+    if render.tree.value_elsewhere(interface).is_some() {
+      return render.value(interface, 0).into_iter().collect();
+    }
+    let enums = self.tables.interfaces().enums(interface);
+    enums
+      .filter_map(|(at, _)| render.value(interface, at))
+      .collect()
   }
 
   /// The path to the extension trait of `interface`, `super::app::NodeExt`, or `None` when it has
@@ -257,6 +293,8 @@ impl<'w, 'a> GenCx<'w, 'a> {
     let name = || Ident::new(TYPENAME, Span::call_site());
     let any = self.tables.interfaces().any();
     any.then(|| tree::scope_path(self.model(), self.module, name()))
+  }
+
   }
 
   /// The members that `def`'s item has: those the run's plan does not leave out, in order. For an

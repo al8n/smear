@@ -3,8 +3,8 @@
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{from_str, to_string};
 use smear_codegen_fixture::wire::wire::{
-  Both, Color, Holder, Listed, NodeValue, Opts, Page, Patch, Pick, Range, Repo, Scores, Shelf,
-  Taken, User, Wrapped,
+  Both, Color, EdgeUserValue, Filter, Holder, Listed, NodeValue, Opts, Page, Patch, Pick, Range,
+  Repo, Scores, Search, Shelf, Slot, Tag, Taken, User, Wrapped,
 };
 
 /// What `json` reads as, written again.
@@ -111,6 +111,7 @@ fn a_union_and_an_interface_are_tagged_by_the_types_name() {
     r#"{"node":{"__typename":"Tag","key":"1"},"hit":{"__typename":"User","userID":"7","name":null},"color":"DONE"}"#,
   );
   round::<NodeValue>(r#"{"__typename":"Tag","key":"1"}"#);
+  round::<EdgeUserValue>(r#"{"__typename":"UserEdge","node":{"userID":"7","name":null}}"#);
   round::<Holder>(r#"{"node":null,"hit":{"__typename":"Repo","stars":1,"note":2},"color":"DONE"}"#);
 }
 

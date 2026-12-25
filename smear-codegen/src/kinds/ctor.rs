@@ -293,6 +293,13 @@ impl Defaultable {
   /// Whether the item of `def` implements `Default`.
   pub(crate) fn has(&self, def: DefId) -> bool {
     self.defs.contains(&def)
+  /// The same of `def`'s item at `at`: of the value enum of that instance of an interface, and at 0 of any
+  /// other definition's item.
+  pub(crate) fn has_at(&self, def: DefId, at: u32) -> bool {
+    self.values.contains(&(def, at)) || (at == 0 && self.has(def))
+  }
+}
+
 /// What the parameter `member` of a `new` asks for its struct's `Default`. A position that holds
 /// another Rust type than the definition's own has no default: nobody wrote one for it.
 fn asks(cx: &GenCx<'_, '_>, member: MemberId) -> Asks {

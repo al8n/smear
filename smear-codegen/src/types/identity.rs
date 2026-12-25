@@ -132,6 +132,16 @@ impl Identity {
           collector.walk_lower(rt.lower());
         }
       }
+      for (at, of) in generic_traits(model, def) {
+        collector.walk_args(of, tables.trait_args(at));
+      }
+    }
+
+    // The impls of a value enum pass these, whether or not a position's own type still does.
+    for id in tables.interfaces().ids() {
+      for (at, _) in tables.interfaces().enums(id) {
+        collector.walk_args(id, tables.instance_args(id, at).unwrap_or_default());
+      }
     }
 
     let vitrina = options.vitrina();

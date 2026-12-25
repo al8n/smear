@@ -99,3 +99,4 @@ type Slot<T> where T: Node {
 
 interface Edge<T> { node: T! }
 
+type UserEdge implements Edge<User> { node: User! }
