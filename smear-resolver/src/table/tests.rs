@@ -71,7 +71,7 @@ pub struct First {
 arguments!(First { first: "first" });
 
 /// What the build of any kind of program says of what is read off a struct.
-fn read_off<R: Resolver, K: Holds<Money>>() -> [ObjectAnswers<R, K>; 2] {
+fn read_off<R: Resolver, K: Holds<Product> + Holds<Money>>() -> [ObjectAnswers<R, K>; 2] {
   [
     object(
       "Product",
@@ -781,6 +781,45 @@ fn a_field_is_read_lent_or_answered_at_once() {
   assert_eq!(shop.reported.lock().unwrap().len(), 1);
 }
 
+/// A field that takes nothing is given nothing, whoever calls.
+#[test]
+fn a_field_without_arguments_takes_no_name() {
+  let schema = served("type Product { id: ID!; tried: Int!; cents: Int!; stars: Int; lent: Int! }");
+  let answers = object(
+    "Product",
+    [
+      ("id", read(|product: &Product| product.id.clone())),
+      (
+        "tried",
+        try_read(|product: &Product| Ok::<_, Failure>(product.price.cents)),
+      ),
+      ("cents", lend(|product: &Product| &product.price.cents)),
+      (
+        "stars",
+        lend_option(|product: &Product| product.stars.as_ref()),
+      ),
+      (
+        "lent",
+        try_lend(|product: &Product| Ok::<_, Failure>(&product.price.cents)),
+      ),
+    ],
+  );
+  let table = [answers]
+    .into_iter()
+    .collect::<Answers<Shop>>()
+    .check(&schema)
+    .unwrap();
+  let shop = Shop::default();
+  let tea = of::<Shared>(product("tea"));
+  let written = wrote([("frist", Written::Int(1))]);
+  for field in ["id", "tried", "cents", "stars", "lent"] {
+    let at = number(&schema, "Product", field);
+    assert!(at_once(&table, at, &shop, &1, &tea, wrote([])).is_ok());
+    let failure = at_once(&table, at, &shop, &1, &tea, written.clone()).unwrap_err();
+    assert_eq!(failure.message(), "unknown name `frist`");
+  }
+}
+
 /// Some fields are of a root's type, as `relay: Query!`. Whatever stands there has no value for the
 /// fields of a root.
 #[test]
@@ -901,6 +940,66 @@ fn the_answers_of_another_level_are_refused() {
 
 fn of_product(id: &'static str) -> Object {
   of(product(id))
+}
+
+/// No call has a level of none: a resolver may divide by its length, and a root's is not asked.
+#[test]
+fn a_level_of_none_asks_nobody() {
+  let asked = Arc::new(Mutex::new(0_usize));
+  let count = Arc::clone(&asked);
+  let query = object(
+    "Query",
+    [(
+      "write",
+      root(move |_: &Shop, _: &(), _| {
+        *count.lock().unwrap() += 1;
+        pin(async { Ok::<_, Failure>(1) })
+      }),
+    )],
+  );
+  let product = object(
+    "Product",
+    [
+      (
+        "stock",
+        blocking(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+          assert!(!products.is_empty(), "a resolver was given a level of none");
+          Ok::<_, Failure>(products.map(|_| 1))
+        }),
+      ),
+      (
+        "reviews",
+        level(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+          assert!(!products.is_empty(), "a resolver was given a level of none");
+          pin(async move { Ok::<_, Failure>(products.map(|_| 1)) })
+        }),
+      ),
+    ],
+  );
+  let schema = served(
+    "root Query { write: Int! }
+     type Product { stock: Int!; reviews: Int! }",
+  );
+  let table = [query, product]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&schema)
+    .unwrap();
+  let shop = Held::<_, Shared>::new(Shop::default());
+  for (of, field) in [
+    ("Query", "write"),
+    ("Product", "stock"),
+    ("Product", "reviews"),
+  ] {
+    let at = number(&schema, of, field);
+    let done = block_on(
+      table
+        .call(at, call(&shop, 5, Vec::new(), wrote([])))
+        .unwrap(),
+    );
+    assert!(done.is_empty());
+  }
+  assert_eq!(*asked.lock().unwrap(), 0);
 }
 
 /// A getter may lend an `Option` of a reference, where the row holds an `Option`, and where it
@@ -1172,6 +1271,98 @@ fn an_object_is_read_off_one_type() {
       "`Review.days` is read off `smear_resolver::table::tests::an_object_is_read_off_one_type::\
         Cached`, \
        and `Review.stars` off `smear_resolver::table::tests::Review`",
+    ]
+  );
+}
+
+/// Two schema object types may share a Rust type behind an interface or a union, and not where a
+/// field's type is an object.
+#[test]
+fn two_objects_of_one_row_stand_behind_an_abstract_type() {
+  struct SharedRow {
+    id: Utf8Bytes,
+    label: Utf8Bytes,
+  }
+  fn shared_row(id: &'static str, label: &'static str) -> SharedRow {
+    SharedRow {
+      id: id.into(),
+      label: label.into(),
+    }
+  }
+  let objects = || {
+    [
+      object(
+        "Product",
+        [
+          ("id", read(|row: &SharedRow| row.id.clone())),
+          ("name", read(|row: &SharedRow| row.label.clone())),
+        ],
+      ),
+      object(
+        "Review",
+        [
+          ("id", read(|row: &SharedRow| row.id.clone())),
+          ("text", read(|row: &SharedRow| row.label.clone())),
+        ],
+      ),
+    ]
+  };
+  let item = root(|_: &Shop, _: &(), _| {
+    pin(async {
+      Ok::<_, Failure>(Object::<Shared>::named(
+        Held::new(shared_row("p1", "tea")),
+        "Product",
+      ))
+    })
+  });
+  let abstract_schema = served(
+    "root Query { item: Found! }
+     union Found = Product Review
+     type Product { id: ID!; name: String! }
+     type Review { id: ID!; text: String! }",
+  );
+  let ok = [object("Query", [("item", item)])]
+    .into_iter()
+    .chain(objects())
+    .collect::<Answers<Shop>>()
+    .check(&abstract_schema);
+  assert!(ok.is_ok());
+
+  let product_field = root(|_: &Shop, _: &(), _| {
+    pin(async {
+      Ok::<_, Failure>(Object::<Shared>::named(
+        Held::new(shared_row("p1", "tea")),
+        "Product",
+      ))
+    })
+  });
+  let review_field = root(|_: &Shop, _: &(), _| {
+    pin(async {
+      Ok::<_, Failure>(Object::<Shared>::named(
+        Held::new(shared_row("r1", "good")),
+        "Review",
+      ))
+    })
+  });
+  let concrete_schema = served(
+    "root Query { product: Product!; review: Review! }
+     type Product { id: ID!; name: String! }
+     type Review { id: ID!; text: String! }",
+  );
+  let wrong = [object(
+    "Query",
+    [("product", product_field), ("review", review_field)],
+  )]
+  .into_iter()
+  .chain(objects())
+  .collect::<Answers<Shop>>()
+  .check(&concrete_schema)
+  .unwrap_err();
+  assert_eq!(
+    wrong.iter().collect::<Vec<_>>(),
+    [
+      "`Query.product` is `Product!`, and its answer gives `<any object>!`",
+      "`Query.review` is `Review!`, and its answer gives `<any object>!`",
     ]
   );
 }

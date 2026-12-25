@@ -320,6 +320,8 @@ fn the_estimate_saturates() {
 #[cfg(feature = "serde")]
 #[test]
 fn cost_policy_serde_defaults_and_denies_unknown_fields() {
+  use core::num::NonZeroU64;
+
   use serde::{
     Deserialize as _,
     de::{
@@ -328,11 +330,98 @@ fn cost_policy_serde_defaults_and_denies_unknown_fields() {
     },
   };
 
+  enum OptVal {
+    Null,
+    Bool(bool),
+    U64(u64),
+  }
+
+  impl<'de> serde::Deserializer<'de> for OptVal {
+    type Error = ValueError;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+      V: serde::de::Visitor<'de>,
+    {
+      match self {
+        Self::Null => visitor.visit_unit(),
+        Self::Bool(b) => visitor.visit_bool(b),
+        Self::U64(n) => visitor.visit_u64(n),
+      }
+    }
+
+    fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+      V: serde::de::Visitor<'de>,
+    {
+      match self {
+        Self::Null => visitor.visit_none(),
+        other => visitor.visit_some(other),
+      }
+    }
+
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes
+      byte_buf unit unit_struct newtype_struct seq tuple tuple_struct map
+      struct enum identifier ignored_any
+    }
+  }
+
+  impl serde::de::IntoDeserializer<'_, ValueError> for OptVal {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+      self
+    }
+  }
+
   // Empty map fills every field from its default.
   let empty: Vec<(&str, u64)> = Vec::new();
   let policy = CostPolicy::deserialize(MapDeserializer::<_, ValueError>::new(empty.into_iter()))
     .expect("empty map deserializes to default CostPolicy");
   assert_eq!(policy, CostPolicy::new());
+  assert_eq!(policy.max_introspection_complexity(), None);
+
+  // Config omitting `max_introspection_complexity` deserializes as before (`None`).
+  let legacy = std::vec![
+    ("max_depth", OptVal::U64(16)),
+    ("max_complexity", OptVal::U64(5_000)),
+    ("assumed_list_size", OptVal::U64(4)),
+    ("introspection", OptVal::Bool(false)),
+  ];
+  let legacy_policy =
+    CostPolicy::deserialize(MapDeserializer::<_, ValueError>::new(legacy.into_iter()))
+      .expect("config omitting max_introspection_complexity must deserialize");
+  assert_eq!(legacy_policy.max_depth().get(), 16);
+  assert_eq!(legacy_policy.max_complexity().get(), 5_000);
+  assert_eq!(legacy_policy.max_introspection_complexity(), None);
+  assert_eq!(legacy_policy.assumed_list_size().get(), 4);
+  assert!(!legacy_policy.introspection());
+
+  // Explicit `null`, positive integer, and zero for `max_introspection_complexity`.
+  let explicit_null = std::vec![("max_introspection_complexity", OptVal::Null)];
+  let null_policy = CostPolicy::deserialize(MapDeserializer::<_, ValueError>::new(
+    explicit_null.into_iter(),
+  ))
+  .expect("null max_introspection_complexity must deserialize as None");
+  assert_eq!(null_policy, CostPolicy::new());
+  assert_eq!(null_policy.max_introspection_complexity(), None);
+
+  let explicit_cap = std::vec![("max_introspection_complexity", OptVal::U64(50_000))];
+  let cap_policy = CostPolicy::deserialize(MapDeserializer::<_, ValueError>::new(
+    explicit_cap.into_iter(),
+  ))
+  .expect("positive max_introspection_complexity must deserialize");
+  assert_eq!(
+    cap_policy.max_introspection_complexity(),
+    Some(NonZeroU64::new(50_000).unwrap())
+  );
+
+  let zero_cap = std::vec![("max_introspection_complexity", OptVal::U64(0))];
+  assert!(
+    CostPolicy::deserialize(MapDeserializer::<_, ValueError>::new(zero_cap.into_iter())).is_err(),
+    "zero max_introspection_complexity must be rejected"
+  );
 
   // Unknown field is rejected by `deny_unknown_fields`.
   let bad = std::vec![("unknown_knob", 1u64)];
@@ -1709,7 +1798,8 @@ fn fragment_chain_1024_and_diamond_dag_are_linear_and_saturate() {
     expected_dag
   );
 
-  // Exponentially-multiplying DAG saturates cleanly to u64::MAX.
+  // Exponentially-multiplying DAG saturates cleanly to u64::MAX and is refused even when
+  // `max_complexity` is `u64::MAX`.
   let mut sat_frags = String::new();
   for i in 0..65 {
     let next = i + 1;
@@ -1723,10 +1813,11 @@ fn fragment_chain_1024_and_diamond_dag_are_linear_and_saturate() {
      {sat_frags}"
   );
   assert_eq!(
-    measure_on(&dag_s, dag_policy(), &sat_doc, "{}")
-      .unwrap()
-      .complexity(),
-    u64::MAX
+    measure_on(&dag_s, dag_policy(), &sat_doc, "{}"),
+    Err(CostRefusal::Complexity {
+      estimated: u64::MAX,
+      max: u64::MAX,
+    })
   );
 }
 
@@ -3062,5 +3153,649 @@ fn prepared_cost_handles_chunked_implemented_and_unimplemented_interface_fields(
       .unwrap()
       .complexity(),
     1 + f_default * 2
+  );
+}
+
+/// `graphql-js` 17.1.0's `getIntrospectionQuery()` with all seven boolean options enabled and
+/// `typeDepth: 9`.
+const STANDARD_INTROSPECTION_QUERY: &str = r#"
+    query IntrospectionQuery {
+      __schema {
+        description
+        queryType { name kind }
+        mutationType { name kind }
+        subscriptionType { name kind }
+        types {
+          ...FullType
+        }
+        directives(includeDeprecated: true) {
+          name
+          description
+          isRepeatable
+          isDeprecated
+          deprecationReason
+          locations
+          args(includeDeprecated: true) {
+            ...InputValue
+          }
+        }
+      }
+    }
+
+    fragment FullType on __Type {
+      kind
+      name
+      description
+      specifiedByURL
+      isOneOf
+      fields(includeDeprecated: true) {
+        name
+        description
+        args(includeDeprecated: true) {
+          ...InputValue
+        }
+        type {
+          ...TypeRef
+        }
+        isDeprecated
+        deprecationReason
+      }
+      inputFields(includeDeprecated: true) {
+        ...InputValue
+      }
+      interfaces {
+        ...TypeRef
+      }
+      enumValues(includeDeprecated: true) {
+        name
+        description
+        isDeprecated
+        deprecationReason
+      }
+      possibleTypes {
+        ...TypeRef
+      }
+    }
+
+    fragment InputValue on __InputValue {
+      name
+      description
+      type { ...TypeRef }
+      defaultValue
+      isDeprecated
+      deprecationReason
+    }
+
+    fragment TypeRef on __Type {
+      kind
+      name
+      ofType {
+        name
+        kind
+        ofType {
+          name
+          kind
+          ofType {
+            name
+            kind
+            ofType {
+              name
+              kind
+              ofType {
+                name
+                kind
+                ofType {
+                  name
+                  kind
+                  ofType {
+                    name
+                    kind
+                    ofType {
+                      name
+                      kind
+                      ofType {
+                        name
+                        kind
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+"#;
+
+/// Seven-level `ofType` introspection query form (pre-v17 `graphql-js` default).
+const INTROSPECTION_QUERY_DEPTH_7: &str = r#"
+query IntrospectionQuery {
+  __schema {
+    queryType { name }
+    mutationType { name }
+    subscriptionType { name }
+    types { ...FullType }
+    directives { name description locations args { ...InputValue } }
+  }
+}
+fragment FullType on __Type {
+  kind name description
+  fields(includeDeprecated: true) {
+    name description
+    args { ...InputValue }
+    type { ...TypeRef }
+    isDeprecated deprecationReason
+  }
+  inputFields { ...InputValue }
+  interfaces { ...TypeRef }
+  enumValues(includeDeprecated: true) { name description isDeprecated deprecationReason }
+  possibleTypes { ...TypeRef }
+}
+fragment InputValue on __InputValue { name description type { ...TypeRef } defaultValue }
+fragment TypeRef on __Type {
+  kind name
+  ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } } }
+}
+"#;
+
+const EIGHT_TYPE_SDL: &str = r#"
+  interface Node { id: ID! }
+  type User implements Node { id: ID! name: String friends(first: Int, after: String): [User] }
+  type Item implements Node { id: ID! title: String }
+  union Search = User | Item
+  enum Color { RED GREEN BLUE }
+  input Filter { q: String color: Color limit: Int = 10 }
+  type Query { node(id: ID!): Node search(filter: Filter, first: Int, after: String): [Search] users(first: Int): [User] }
+  type Mutation { rename(id: ID!, name: String!): User }
+"#;
+
+fn repeated_introspection_query(copies: usize, extra_root: &str) -> String {
+  let (_, fragments) = STANDARD_INTROSPECTION_QUERY
+    .split_once("fragment FullType")
+    .expect("standard introspection query defines FullType");
+  let mut out = String::from("query RepeatedIntrospection {\n");
+  for i in 0..copies {
+    out.push_str(&format!(
+      "  s{i}: __schema {{\n\
+       \x20   description\n\
+       \x20   queryType {{ name kind }}\n\
+       \x20   mutationType {{ name kind }}\n\
+       \x20   subscriptionType {{ name kind }}\n\
+       \x20   types {{ ...FullType }}\n\
+       \x20   directives(includeDeprecated: true) {{\n\
+       \x20     name\n\
+       \x20     description\n\
+       \x20     isRepeatable\n\
+       \x20     isDeprecated\n\
+       \x20     deprecationReason\n\
+       \x20     locations\n\
+       \x20     args(includeDeprecated: true) {{ ...InputValue }}\n\
+       \x20   }}\n\
+       \x20 }}\n"
+    ));
+  }
+  if !extra_root.is_empty() {
+    out.push_str("  ");
+    out.push_str(extra_root);
+    out.push('\n');
+  }
+  out.push_str("}\nfragment FullType");
+  out.push_str(fragments);
+  out
+}
+
+#[test]
+fn standard_introspection_passes_default_policy_on_minimal_eight_type_and_perf_schemas() {
+  // 1. Single-field schema.
+  let minimal = schema_from("type Query { a: String }");
+  let prepared_min = PreparedCost::new(&minimal, CostPolicy::new());
+  assert_eq!(prepared_min.max_introspection_complexity().get(), 28_016);
+  let shape_min = measure_prepared(&minimal, &prepared_min, STANDARD_INTROSPECTION_QUERY, "{}")
+    .expect("standard introspection query must pass on single-field schema");
+  assert_eq!(shape_min.complexity(), 14_008);
+  assert_eq!(shape_min.introspection_complexity(), 14_008);
+  let shape_min_7 = measure_prepared(&minimal, &prepared_min, INTROSPECTION_QUERY_DEPTH_7, "{}")
+    .expect("7-level introspection query must pass on single-field schema");
+  assert_eq!(shape_min_7.complexity(), 11_485);
+  assert_eq!(shape_min_7.introspection_complexity(), 11_485);
+
+  // 2. Eight-type schema from issue #344.
+  let eight = schema_from(EIGHT_TYPE_SDL);
+  let prepared_eight = PreparedCost::new(&eight, CostPolicy::new());
+  assert_eq!(prepared_eight.max_introspection_complexity().get(), 80_046);
+  let shape_eight = measure_prepared(&eight, &prepared_eight, STANDARD_INTROSPECTION_QUERY, "{}")
+    .expect("standard introspection query must pass on eight-type schema");
+  assert_eq!(shape_eight.complexity(), 40_023);
+  assert_eq!(shape_eight.introspection_complexity(), 40_023);
+  let shape_eight_7 = measure_prepared(&eight, &prepared_eight, INTROSPECTION_QUERY_DEPTH_7, "{}")
+    .expect("7-level introspection query must pass on eight-type schema");
+  assert_eq!(shape_eight_7.complexity(), 32_030);
+  assert_eq!(shape_eight_7.introspection_complexity(), 32_030);
+
+  // 3. Large schemas matching the perf lane's `execute_introspection` and `schema_valid` shapes.
+  let n_intro = if cfg!(miri) { 16usize } else { 128 };
+  let mut intro_sdl = String::from(
+    "type Query { root: T0 }\nenum Mode { A B C }\ninput Filter { mode: Mode limit: Int = 10 }\n",
+  );
+  for i in 0..n_intro {
+    let next = (i + 1) % n_intro;
+    intro_sdl.push_str(&format!(
+      "type T{i} {{ a: Int b(filter: Filter, first: Int = 1): [T{next}!] c: Mode! }}\n"
+    ));
+  }
+  let large_intro = schema_from(&intro_sdl);
+  let prepared_large_intro = PreparedCost::new(&large_intro, CostPolicy::new());
+  let shape_large_intro = measure_prepared(
+    &large_intro,
+    &prepared_large_intro,
+    STANDARD_INTROSPECTION_QUERY,
+    "{}",
+  )
+  .expect("standard introspection query must pass on perf-lane introspection schema");
+  assert_eq!(
+    shape_large_intro.complexity(),
+    shape_large_intro.introspection_complexity()
+  );
+  assert_eq!(
+    shape_large_intro.introspection_complexity() * 2,
+    prepared_large_intro.max_introspection_complexity().get()
+  );
+  assert!(
+    shape_large_intro.introspection_complexity() > 10_000,
+    "schema must exceed the ordinary 10_000 ceiling"
+  );
+
+  let n_valid = if cfg!(miri) { 16usize } else { 512 };
+  let mut valid_sdl = String::from("type Query { root: T0 }\n");
+  for i in 0..n_valid {
+    let next = (i + 1) % n_valid;
+    valid_sdl.push_str(&format!(
+      "type T{i} {{ a: Int b: String c: Boolean d: [ID!]! e: T{next} f(arg: Int = {i}): Float }}\n"
+    ));
+  }
+  let large_valid = schema_from(&valid_sdl);
+  let prepared_large_valid = PreparedCost::new(&large_valid, CostPolicy::new());
+  let shape_large_valid = measure_prepared(
+    &large_valid,
+    &prepared_large_valid,
+    STANDARD_INTROSPECTION_QUERY,
+    "{}",
+  )
+  .expect("standard introspection query must pass on perf-lane valid schema");
+  assert_eq!(
+    shape_large_valid.complexity(),
+    shape_large_valid.introspection_complexity()
+  );
+  assert_eq!(
+    shape_large_valid.introspection_complexity() * 2,
+    prepared_large_valid.max_introspection_complexity().get()
+  );
+}
+
+#[test]
+fn repeated_introspection_aliases_add_up_under_single_introspection_ceiling() {
+  for (sdl, expected_single) in [
+    ("type Query { a: String }", 14_008u64),
+    (EIGHT_TYPE_SDL, 40_023u64),
+  ] {
+    let s = schema_from(sdl);
+    let prepared = PreparedCost::new(&s, CostPolicy::new());
+    let ceiling = expected_single * 2;
+    assert_eq!(prepared.max_introspection_complexity().get(), ceiling);
+
+    // 2x aliased standard query sits at the exact headroom boundary and passes.
+    let twice = repeated_introspection_query(2, "");
+    let shape_twice = measure_prepared(&s, &prepared, &twice, "{}")
+      .expect("2x standard introspection query sits on the headroom boundary");
+    assert_eq!(shape_twice.introspection_complexity(), ceiling);
+    assert_eq!(shape_twice.complexity(), ceiling);
+
+    // 2x plus one extra root `__type` field crosses the single introspection ceiling.
+    let twice_plus_type =
+      repeated_introspection_query(2, r#"extra: __type(name: "Query") { name }"#);
+    assert_eq!(
+      measure_prepared(&s, &prepared, &twice_plus_type, "{}"),
+      Err(CostRefusal::IntrospectionComplexity {
+        estimated: ceiling + 2,
+        max: ceiling,
+      })
+    );
+
+    // 3x aliased standard query is refused by the introspection ceiling.
+    let thrice = repeated_introspection_query(3, "");
+    let err = measure_prepared(&s, &prepared, &thrice, "{}")
+      .expect_err("3x standard introspection query must be refused");
+    assert!(err.is_introspection_complexity());
+    assert_eq!(
+      err,
+      CostRefusal::IntrospectionComplexity {
+        estimated: expected_single * 3,
+        max: ceiling,
+      }
+    );
+    assert_eq!(
+      err.to_string(),
+      format!(
+        "estimated introspection complexity {} exceeds {ceiling}",
+        expected_single * 3
+      )
+    );
+  }
+}
+
+#[test]
+fn ordinary_and_introspection_ceilings_are_enforced_independently() {
+  use core::num::NonZeroU64;
+
+  let s = schema();
+  let prepared = PreparedCost::new(&s, CostPolicy::new());
+  let standard = measure_prepared(&s, &prepared, STANDARD_INTROSPECTION_QUERY, "{}")
+    .expect("standard query passes on COST_SDL")
+    .introspection_complexity();
+  assert_eq!(standard, 26_627);
+  assert_eq!(prepared.max_introspection_complexity().get(), standard * 2);
+
+  // Ordinary at exact ceiling (10_000) beside full `__schema` passes.
+  let both_ok = repeated_introspection_query(1, "items(first: 5000) { id }");
+  let shape = measure_prepared(&s, &prepared, &both_ok, "{}")
+    .expect("ordinary 10_000 beside standard introspection must pass");
+  assert_eq!(shape.introspection_complexity(), standard);
+  assert_eq!(shape.complexity(), 10_000 + standard);
+
+  // Costly ordinary field beside `__schema` is refused by the ordinary ceiling.
+  let costly_ordinary = repeated_introspection_query(1, "items(first: 5001) { id }");
+  let err_ordinary = measure_prepared(&s, &prepared, &costly_ordinary, "{}")
+    .expect_err("costly ordinary field beside __schema must be refused");
+  assert!(err_ordinary.is_complexity());
+  assert_eq!(
+    err_ordinary,
+    CostRefusal::Complexity {
+      estimated: 10_002,
+      max: 10_000,
+    }
+  );
+  assert_eq!(
+    err_ordinary.to_string(),
+    "estimated complexity 10002 exceeds 10000"
+  );
+
+  // Cheap ordinary field beside 3x `__schema` is refused by the introspection ceiling.
+  let excessive_intro = repeated_introspection_query(3, "version");
+  let err_intro = measure_prepared(&s, &prepared, &excessive_intro, "{}")
+    .expect_err("excessive __schema beside cheap ordinary field must be refused");
+  assert!(err_intro.is_introspection_complexity());
+  assert_eq!(
+    err_intro,
+    CostRefusal::IntrospectionComplexity {
+      estimated: standard * 3,
+      max: standard * 2,
+    }
+  );
+  assert_eq!(
+    err_intro.to_string(),
+    format!(
+      "estimated introspection complexity {} exceeds {}",
+      standard * 3,
+      standard * 2
+    )
+  );
+
+  // Root `__typename` counts toward ordinary complexity, not introspection.
+  assert_eq!(
+    measure_prepared(
+      &s,
+      &prepared,
+      "{ items(first: 5000) { id } __typename }",
+      "{}"
+    ),
+    Err(CostRefusal::Complexity {
+      estimated: 10_001,
+      max: 10_000,
+    })
+  );
+
+  // Root inline fragment and root named fragment spread route `__schema`/`__type` to
+  // introspection and ordinary fields to ordinary complexity.
+  let root_frags = r#"
+    {
+      ... on Query {
+        __type(name: "Query") { name }
+        version
+      }
+      ...RootMix
+    }
+    fragment RootMix on Query {
+      __schema { queryType { name } }
+      items(first: 5) { id }
+    }
+  "#;
+  let mixed_shape = measure_prepared(&s, &prepared, root_frags, "{}").unwrap();
+  // Ordinary: version (1) + items(first: 5) { id } (10) = 11.
+  // Introspection: __type { name } (2) + __schema { queryType { name } } (3) = 5.
+  assert_eq!(mixed_shape.introspection_complexity(), 5);
+  assert_eq!(mixed_shape.complexity(), 16);
+
+  // Non-root `__schema` nested under an ordinary field on a recursive `Query` cannot bypass
+  // `max_complexity`, even when shared with a root spread via one fragment.
+  let rec_schema = schema_from("type Query { self(first: Int): [Query] version: String }");
+  let rec_prepared = PreparedCost::new(&rec_schema, CostPolicy::new());
+  let t = rec_prepared.introspection_sizes().types();
+  let schema_types_cost = 1 + 2 * t; // 29
+
+  assert_eq!(
+    measure_prepared(
+      &rec_schema,
+      &rec_prepared,
+      "{ self(first: 1000) { __schema { types { name } } } }",
+      "{}"
+    ),
+    Err(CostRefusal::Complexity {
+      estimated: 1_000 * (1 + schema_types_cost),
+      max: 10_000,
+    })
+  );
+
+  let shared_frag = "{ ...F self(first: 10) { ...F } } \
+                     fragment F on Query { __schema { types { name } } version }";
+  let shared_shape = measure_prepared(&rec_schema, &rec_prepared, shared_frag, "{}").unwrap();
+  // Root spread: regular = 1, introspection = 29.
+  // Nested spread under `self(first: 10)`: regular = 10 * (1 + 1 + 29) = 310, introspection = 0.
+  assert_eq!(shared_shape.introspection_complexity(), schema_types_cost);
+  assert_eq!(
+    shared_shape.complexity(),
+    1 + 10 * (2 + schema_types_cost) + schema_types_cost
+  );
+
+  // Tightening introspection ceiling refuses the root spread while leaving ordinary cost ok.
+  let tight_intro = PreparedCost::new(
+    &rec_schema,
+    CostPolicy::new()
+      .with_max_introspection_complexity(NonZeroU64::new(schema_types_cost - 1).unwrap()),
+  );
+  assert_eq!(
+    measure_prepared(&rec_schema, &tight_intro, shared_frag, "{}"),
+    Err(CostRefusal::IntrospectionComplexity {
+      estimated: schema_types_cost,
+      max: schema_types_cost - 1,
+    })
+  );
+
+  // `with_introspection(false)` still refuses nested `__schema` under an ordinary field.
+  assert_eq!(
+    measure_on(
+      &rec_schema,
+      no_introspection(),
+      "{ self(first: 1) { __schema { types { name } } } }",
+      "{}"
+    ),
+    Err(CostRefusal::IntrospectionDisabled)
+  );
+}
+
+#[test]
+fn introspection_ceiling_override_getter_and_disabled_interaction() {
+  use core::num::NonZeroU64;
+
+  let minimal = schema_from("type Query { a: String }");
+
+  let default_policy = CostPolicy::new();
+  assert_eq!(default_policy.max_introspection_complexity(), None);
+
+  // Lowering the override below the standard query refuses it.
+  let low_cap = NonZeroU64::new(500).unwrap();
+  let low_policy = CostPolicy::new().with_max_introspection_complexity(low_cap);
+  assert_eq!(low_policy.max_introspection_complexity(), Some(low_cap));
+  let low_prepared = PreparedCost::new(&minimal, low_policy);
+  assert_eq!(low_prepared.max_introspection_complexity(), low_cap);
+  assert_eq!(
+    measure_prepared(&minimal, &low_prepared, STANDARD_INTROSPECTION_QUERY, "{}"),
+    Err(CostRefusal::IntrospectionComplexity {
+      estimated: 14_008,
+      max: 500,
+    })
+  );
+  // Smaller introspection query still passes under the lowered override.
+  assert_eq!(
+    measure_prepared(
+      &minimal,
+      &low_prepared,
+      "{ __schema { types { name } } }",
+      "{}"
+    )
+    .unwrap()
+    .introspection_complexity(),
+    29
+  );
+
+  // Raising the override admits 3x the standard query.
+  let high_cap = NonZeroU64::new(14_008 * 3).unwrap();
+  let high_prepared = PreparedCost::new(
+    &minimal,
+    CostPolicy::new().with_max_introspection_complexity(high_cap),
+  );
+  assert_eq!(high_prepared.max_introspection_complexity(), high_cap);
+  let thrice = repeated_introspection_query(3, "");
+  assert_eq!(
+    measure_prepared(&minimal, &high_prepared, &thrice, "{}")
+      .unwrap()
+      .introspection_complexity(),
+    14_008 * 3
+  );
+
+  // `with_introspection(false)` refuses introspection even with a high override.
+  let disabled_with_override = CostPolicy::new()
+    .with_introspection(false)
+    .with_max_introspection_complexity(NonZeroU64::MAX);
+  assert_eq!(
+    measure_on(
+      &minimal,
+      disabled_with_override,
+      STANDARD_INTROSPECTION_QUERY,
+      "{}"
+    ),
+    Err(CostRefusal::IntrospectionDisabled)
+  );
+}
+
+#[test]
+fn saturated_prices_are_refused_under_both_ceilings() {
+  use core::num::NonZeroU64;
+
+  let minimal = schema_from("type Query { a: String }");
+
+  // 1. Ordinary complexity saturation is refused even when `max_complexity == u64::MAX`.
+  let mut ord_frags = String::new();
+  for i in 0..65 {
+    let next = i + 1;
+    ord_frags.push_str(&format!(
+      "fragment O{i} on Query {{ a ...O{next} ...O{next} }}\n"
+    ));
+  }
+  ord_frags.push_str("fragment O65 on Query { a }\n");
+  let ord_sat = format!("{{ ...O0 }}\n{ord_frags}");
+  let ord_err = measure_on(
+    &minimal,
+    CostPolicy::new().with_max_complexity(NonZeroU64::MAX),
+    &ord_sat,
+    "{}",
+  )
+  .expect_err("saturated ordinary complexity must be refused at u64::MAX ceiling");
+  assert_eq!(
+    ord_err,
+    CostRefusal::Complexity {
+      estimated: u64::MAX,
+      max: u64::MAX,
+    }
+  );
+  assert!(
+    ord_err
+      .to_string()
+      .contains("estimated complexity saturated"),
+    "unexpected display: {ord_err}"
+  );
+
+  // 2. Introspection complexity saturation is refused even when ceiling is `u64::MAX`.
+  let mut intro_frags = String::new();
+  for i in 0..65 {
+    let next = i + 1;
+    intro_frags.push_str(&format!(
+      "fragment S{i} on __Schema {{ queryType {{ name }} ...S{next} ...S{next} }}\n"
+    ));
+  }
+  intro_frags.push_str("fragment S65 on __Schema { queryType { name } }\n");
+  let intro_sat = format!("{{ __schema {{ ...S0 }} }}\n{intro_frags}");
+  let intro_err = measure_on(
+    &minimal,
+    CostPolicy::new().with_max_introspection_complexity(NonZeroU64::MAX),
+    &intro_sat,
+    "{}",
+  )
+  .expect_err("saturated introspection complexity must be refused at u64::MAX ceiling");
+  assert_eq!(
+    intro_err,
+    CostRefusal::IntrospectionComplexity {
+      estimated: u64::MAX,
+      max: u64::MAX,
+    }
+  );
+  assert!(
+    intro_err
+      .to_string()
+      .contains("estimated introspection complexity saturated"),
+    "unexpected display: {intro_err}"
+  );
+
+  // 3. Per-schema default computation saturates without wrapping or panicking on extreme counts,
+  //    and clamps zero counts to 1.
+  let huge = IntrospectionSizes {
+    types: u64::MAX,
+    directives: u64::MAX,
+    locations: u64::MAX,
+    fields: u64::MAX,
+    args: u64::MAX,
+    input_fields: u64::MAX,
+    enum_values: u64::MAX,
+    interfaces: u64::MAX,
+    possible_types: u64::MAX,
+  };
+  assert_eq!(super::standard_introspection_complexity(&huge), u64::MAX);
+  assert_eq!(super::default_introspection_ceiling(&huge), NonZeroU64::MAX);
+
+  let zeros = IntrospectionSizes {
+    types: 0,
+    directives: 0,
+    locations: 0,
+    fields: 0,
+    args: 0,
+    input_fields: 0,
+    enum_values: 0,
+    interfaces: 0,
+    possible_types: 0,
+  };
+  assert_eq!(super::standard_introspection_complexity(&zeros), 232);
+  assert_eq!(
+    super::default_introspection_ceiling(&zeros),
+    NonZeroU64::new(464).unwrap()
   );
 }
