@@ -1,0 +1,5 @@
+input Line {
+  price: ^::shop::Money! = "5"
+  unit: ^::shop::Unit! = PAIR
+  name: string! = "item"
+}
