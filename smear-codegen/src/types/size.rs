@@ -94,7 +94,7 @@ pub(crate) struct Sizes {
 
 impl Sizes {
   /// What `ty` passes, as [`excess`] says.
-  fn excess(&self, model: &Model, ty: TyId) -> Option<Excess> {
+  pub(crate) fn excess(&self, model: &Model, ty: TyId) -> Option<Excess> {
     if let Some(&answer) = self.asked.borrow().get(&ty) {
       return answer;
     }
@@ -126,17 +126,17 @@ pub(crate) fn positions_fit(cx: &mut Cx<'_>, outline: &Outline, sizes: &Sizes) -
     } else {
       (outline.disposition(id), outline.members(id))
     };
-    let (Disposition::Emit(kind) | Disposition::Extern(kind)) = disposition else {
-      continue;
+    let read = match disposition {
+      Disposition::Emit(kind) | Disposition::Extern(kind) => {
+        if kind == Kind::Other {
+          continue;
+        }
+        kind != Kind::Enum
+      }
+      // What an entry or a bound of a scalar passes is written on the impl for its Rust type.
+      Disposition::NoItem => false,
+      _ => continue,
     };
-    let read = match kind {
-      Kind::Object | Kind::InputObject { .. } | Kind::Union => true,
-      Kind::Interface => def.type_params().next().is_none(),
-      _ => false,
-    };
-    if !read {
-      continue;
-    }
     let defaults = def.type_params().filter_map(|param| param.default());
     let members = members
       .iter()

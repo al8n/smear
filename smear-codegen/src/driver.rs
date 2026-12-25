@@ -1146,7 +1146,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let mut trait_args = BTreeMap::new();
     let mut aliases = BTreeMap::new();
     for id in model.defs() {
-      if !(tables.interfaces.has_trait(id)
+      if !(tables.interfaces.is_written(id)
         || matches!(
           tables.disposition(id),
           Disposition::Emit(
@@ -1197,6 +1197,71 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         }
       }
     }
+    // Each argument that a struct holds, one of a field that the plan leaves out too.
+    for id in model.defs() {
+      let def = model.def(id);
+      for &field in tables.outline().arguments(id) {
+        let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
+        let refused = arguments::refused(&mut gen_cx, def, model.member(field));
+        for &argument in tables.outline().arguments_of(field) {
+          if refused.contains(&argument) {
+            continue;
+          }
+          let at = Position::Member(model.member(argument));
+          if let Some(rust_type) = gen_cx.in_hook(|cx| self.generator.rust_type(cx, at)) {
+            field_types.insert(argument, rust_type);
+          }
+        }
+      }
+    }
+    for id in model.defs() {
+      let def = model.def(id);
+      let routed = tables.routes.seen_by(Reader::Run);
+      for (at, of) in generic_traits(model, def) {
+        // One that no trait is named for is refused where it stands, or is the plan's to pass over.
+        if tables.interfaces.passes(&tables.outline, routed, id, of) {
+          // Of a definition with no item, held as another type, nothing has asked for the size.
+          let written = model.type_expr(at);
+          if let Some(excess) = tables.sizes().excess(model, written.ty()) {
+            let report = size::refusal(excess, written.location());
+            self.reports.report(cx, report);
+            continue;
+          }
+          let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
+          if let Some(args) = types::trait_args(&mut gen_cx, at) {
+            trait_args.insert(at, args);
+          }
+        }
+      }
+    }
+    tables.trait_args = trait_args;
+    let mut instance_args = BTreeMap::new();
+    for id in tables.interfaces.ids() {
+      for (at, instance) in tables.interfaces.enums(id) {
+        let args = match instance.implementors.first() {
+          Some(&(_, entry)) => Some(tables.trait_args(entry).to_vec()),
+          // An error was told where the type stands.
+          None if self.reports.failed() => None,
+          None => {
+            let module = Some(model.def(id).module());
+            let mut gen_cx = GenCx::new(cx, &tables, self.options, module, &self.reports);
+            types::args_of(&mut gen_cx, id, &instance.args, instance.at)
+          }
+        };
+        instance_args.extend(args.map(|args| ((id, at), args)));
+      }
+    }
+    tables.instance_args = instance_args;
+    let mut gen_cx = GenCx::new(cx, &tables, self.options, None, &self.reports);
+    let again = meet::joined(&mut gen_cx);
+    tables.interfaces.join(&again);
+    // The impls of the markers with type parameters that this run does not write.
+    let root = self.plan.and_then(Plan::root);
+    let (added, refused) = Apart::of(&tables, self.options, model, root).marks_with_args(&tables);
+    for report in refused {
+      self.reports.report(cx, report);
+    }
+    tables.marks.add(added);
     // Identity `vitrina::Nullness<Scope>` impls collected in Stage-7 first-reached order.
     let identity = Identity::build(
       model,

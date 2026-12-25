@@ -1156,27 +1156,39 @@ pub(crate) fn declare(
   Some(generics)
 }
 
-impl ImplParams {
-  /// `<T: …, U>`, or nothing for no parameter.
-  pub(crate) fn declared(&self) -> Option<TokenStream> {
-    let declared = &self.declared;
-    (!declared.is_empty()).then(|| quote!(<#(#declared),*>))
-  }
-
-  /// `path` applied to them.
-  pub(crate) fn applied(&self, path: &Path) -> TokenStream {
-    let names = &self.names;
-    if names.is_empty() {
-      quote!(#path)
+/// The generics of an impl for a Rust type that is no item of this run, a scalar's or the one a definition
+/// is held as: the type parameters of `def`, those of `asked` with their `Nullness` bound, and for those
+/// the `where` clause of the schema's bounds. `None` when a name is missing, which was reported.
+pub(crate) fn declare_impl(
+  tables: &Tables,
+  render: &Render<'_>,
+  def: Def<'_>,
+  asked: &BTreeSet<u32>,
+) -> Option<SynGenerics> {
+  let (model, options) = (render.model, render.options);
+  let vitrina = options.vitrina();
+  let scope = scope_path(model, render.from, options.scope());
+  let mut generics = SynGenerics::default();
+  for param in def.type_params() {
+    let ident = tables.names().type_param(def.id(), param.index())?;
+    generics.params.push(if asked.contains(&param.index()) {
+      parse_quote!(#ident: #vitrina::Nullness<#scope>)
     } else {
-      quote!(#path<#(#names),*>)
+      parse_quote!(#ident)
+    });
+  }
+  let bounds = traits_of_bounds(model, def);
+  for (index, at, of) in bounds.filter(|(index, ..)| asked.contains(index)) {
+    if tables.interfaces().is_named(of) {
+      let ident = tables.names().type_param(def.id(), index)?;
+      let trait_ = tables.trait_at(render, of, at)?;
+      let clause = generics.make_where_clause();
+      clause
+        .predicates
+        .push(parse_quote!(#ident::NonNull: #trait_));
     }
   }
-
-  /// `#[allow(non_camel_case_types)]`, when a name asks for it.
-  pub(crate) fn camel_allow(&self) -> Option<Attribute> {
-    self.camel_allow.then(camel_allow_attr)
-  }
+  Some(generics)
 }
 
 /// [`declare`] for the item of `def` in the module being emitted, with its defaults: none after a
