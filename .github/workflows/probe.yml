@@ -1,11 +1,11 @@
 name: probe
 
-# Questions of the move to tokora's new input that the other lanes leave open. It is here for the
+# One question of the move to tokora's new input that the other lanes leave open. It is here for the
 # time of that move alone, and goes with it.
 #
-# - `lexing`: `Tokens`, which only lexes, is slower than the lexer that `main` has as an object, and
-#   tokora does not mark its step as one to inline. Is that it?
-# - `where`: what the parser of an executable document spends its instructions on.
+# Over the global allocator a document of a hundred fields takes 1.7 times what it takes in an arena,
+# for a twentieth more instructions. Does the kernel take part, does the growing list move, and is it
+# better if the list grows in larger steps?
 on:
   pull_request:
     paths:
@@ -27,77 +27,78 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  lexing:
-    name: lexing
-    runs-on: ubuntu-latest
+  heap:
+    name: heap
+    # The image of the comparative lane, whose C library is a newer one than `ubuntu-latest` has.
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     continue-on-error: true
     steps:
     - uses: actions/checkout@v7
-      with:
-        fetch-depth: 0
     - name: Install Rust
       run: rustup update stable --no-self-update && rustup default stable
-    - name: Time both sides
-      env:
-        PERF_ONLY: wall
-        PERF_ROUNDS: 5
+    - name: Build both
+      run: |
+        build() {
+          cargo build -p smear --bench comparative_count --profile bench \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
+          cp "$(python3 ci/perf/exe_path.py "$RUNNER_TEMP/build.json" comparative_count)" \
+            "$RUNNER_TEMP/$1"
+        }
+        build now
+        file=smear-parser/src/combinator/memory.rs
+        sed -i 's/list\.try_reserve(1)/list.try_reserve(if list.len() > 16 { 1 } else { 1.max(3 * list.len()) })/' "$file"
+        git diff --stat
+        [ -n "$(git diff --name-only -- "$file")" ]
+        build steps
+        cat > "$RUNNER_TEMP/moves.c" <<'C'
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        static void *(*real)(void *, size_t);
+        static unsigned long moved, stayed;
+        void *realloc(void *old, size_t size) {
+          if (!real) real = dlsym(RTLD_NEXT, "realloc");
+          void *now = real(old, size);
+          if (old) { if (now == old) stayed++; else moved++; }
+          return now;
+        }
+        __attribute__((destructor)) static void tell(void) {
+          fprintf(stderr, "grown blocks: %lu moved, %lu stayed\n", moved, stayed);
+        }
+        C
+        cc -O2 -shared -fPIC -o "$RUNNER_TEMP/moves.so" "$RUNNER_TEMP/moves.c"
+    - name: Time
       run: |
         grep -m1 'model name' /proc/cpuinfo | tee -a "$GITHUB_STEP_SUMMARY"
-        rev="$(sed -n 's/^tokora = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)"
-        git clone --quiet https://github.com/al8n/tokora "$RUNNER_TEMP/tokora"
-        git -C "$RUNNER_TEMP/tokora" checkout --quiet "$rev"
-        file="$RUNNER_TEMP/tokora/tokora/src/next/lexer/mod.rs"
-        sed -i 's/^  fn next(&mut self) -> Option<Self::Item> {$/  #[inline]\n&/' "$file"
-        grep -c -A1 '^  #\[inline\]$' "$file"
-        git -C "$RUNNER_TEMP/tokora" diff --stat
-        printf '\n[patch."https://github.com/al8n/tokora"]\ntokora = { path = "%s" }\n' \
-          "$RUNNER_TEMP/tokora/tokora" >> Cargo.toml
-        git -c user.name=probe -c user.email=probe@localhost commit --quiet -am probe
-        ci/perf/run.sh "origin/${{ github.base_ref || 'main' }}" || true
-    - name: Keep the readings
-      if: always()
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      with:
-        name: lexing
-        path: ${{ runner.temp }}/smear-perf/*.wall.*.json
-        if-no-files-found: warn
-
-  where:
-    name: where
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    continue-on-error: true
-    steps:
-    - uses: actions/checkout@v7
-    - name: Install Rust and valgrind
-      run: |
-        rustup update stable --no-self-update && rustup default stable
-        sudo apt-get update > /dev/null
-        sudo apt-get install -y --no-install-recommends valgrind > /dev/null
-    - name: Count
-      env:
-        CARGO_PROFILE_BENCH_DEBUG: line-tables-only
-      run: |
-        grep -m1 'model name' /proc/cpuinfo | tee -a "$GITHUB_STEP_SUMMARY"
-        out="$RUNNER_TEMP/where"
-        mkdir -p "$out"
-        cargo build -p smear --bench comparative_count --profile bench \
-          --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
-        binary="$(python3 ci/perf/exe_path.py "$RUNNER_TEMP/build.json" comparative_count)"
-        gzip -c "$binary" > "$out/binary.gz"
-        "$binary" --time --rounds 21 | grep -E '^(smear|bluejay)' | tee "$out/time"
-        for row in $("$binary" --list | cut -d' ' -f1 \
-          | grep -E '^(smear-parser|smear-parser-in-arena|bluejay-parser)@bench_(03|04|07|08|09)'); do
-          valgrind --tool=callgrind --dump-instr=yes --compress-strings=no --compress-pos=no \
-            --callgrind-out-file="$out/$row.callgrind" \
-            "$binary" --only "$row" --size lo --iterations 400 > /dev/null 2>&1
-          gzip "$out/$row.callgrind"
+        ldd --version | head -1
+        cd "$RUNNER_TEMP"
+        TIMEFORMAT='%U user %S system'
+        rows=(smear-parser smear-parser-in-arena bluejay-parser)
+        alone() {
+          for row in "${rows[@]}"; do
+            printf '%s %s: ' "$1" "$row"
+            time "./$1" --only "$row@bench_08_many_fields" --size lo --iterations 1000000 > /dev/null
+          done
+        }
+        echo "== a million parses of one text in a process of their own"
+        for round in 1 2 3; do alone now; alone steps; done 2>&1
+        echo "== the same, and no block goes back to the kernel"
+        MALLOC_TRIM_THRESHOLD_=4294967296 MALLOC_TOP_PAD_=16777216 alone now 2>&1
+        echo "== the same, and blocks up to 64 KiB are cached"
+        GLIBC_TUNABLES=glibc.malloc.tcache_max=65536 alone now 2>&1
+        echo "== which blocks move, in ten thousand parses"
+        for binary in now steps; do
+          for row in smear-parser bluejay-parser; do
+            printf '%s %s: ' "$binary" "$row"
+            LD_PRELOAD="$RUNNER_TEMP/moves.so" "./$binary" --only "$row@bench_08_many_fields" \
+              --size lo --iterations 10000 2>&1 > /dev/null | grep grown
+          done
         done
-    - name: Keep them
-      if: always()
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      with:
-        name: where
-        path: ${{ runner.temp }}/where
-        if-no-files-found: warn
+        for round in 1 2 3; do
+          for binary in now steps; do
+            echo "== all rows by turns: $binary, $round"
+            "./$binary" --time --rounds 11 | grep -E '^(smear-parser|smear-parser-in-arena|bluejay-parser)@'
+          done
+        done

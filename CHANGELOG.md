@@ -31,7 +31,8 @@ All notable changes to Smear are documented in this file.
   - **What a text gives is as it was,** its tree, its diagnostics and their order. In GraphQL a list on
     a definition's header that has lost its `)` is not ended by a keyword any more where a text that the
     lexer refuses stands between that keyword and the token behind it, as in GraphQLx: that refusal is
-    told before what is wrong behind it.
+    told before what is wrong behind it. And where a limit ends the parse while it passes over a bracket
+    that has no place there, the bracket is in its `Error` node; it could stand bare under the root.
   - **`max_produce_events`** charges for an item when the lexer reads it. What a recovery goes back
     over is there for it, some four thousand items, and is not charged for again, so a budget reaches
     further than it did.
@@ -44,6 +45,8 @@ All notable changes to Smear are documented in this file.
     `combinator::FromExpressionRefusals` with it: an error type converts from `Halt<usize>`.
     `runner::DiagnosticSource` has neither a `Payload` nor `collect_diagnostics_retaining` any more.
     `finish_root` has a type parameter for the allocator, and a dialect's `profile()` has none.
+  - **No door panics on a tree that would be too deep to be released.** No text is known to make one.
+    The answer would be the text without nodes, and an error over all of it.
   - `graphqlx::lossless::LeadingSeparator` is what a path that begins with `::` is refused with.
 - `smear-lexer`!: the lexers of both dialects are functions of the source, a place in it and a state,
   as tokora's new `Lexer` is, and no objects any more.

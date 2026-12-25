@@ -12,8 +12,21 @@ import sys
 LINE = re.compile(r'(\S+ (\S+) \S+ "((?:[^"\\]|\\.)*)") => (.*?) \|(.*?) \| (\d+)$', re.S)
 
 
+def tokens(tree):
+    """The tokens of a tree in their order, without the nodes."""
+    return re.findall(r"[A-Za-z]+\d+", tree)
+
+
 def classify(limited, text, old, new):
     """The name of a difference that is meant, or None."""
+    (tree, told, refused), (new_tree, new_told, new_refused) = old, new
+    if (
+        limited
+        and (told, refused) == (new_told, new_refused)
+        and tokens(tree) == tokens(new_tree)
+        and new_tree.count("Error(") == tree.count("Error(") + 1
+    ):
+        return "a bracket that was passed over before a limit is in its `Error` node"
     return None
 
 
