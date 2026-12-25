@@ -55,7 +55,7 @@ use crate::graphqlx::{
 ///
 /// A rule keeps one for its walk and makes it in `begin`: what it holds is keyed by the model's
 /// ids. [`Analysis::type_ref_holders`](crate::graphqlx::Analysis::type_ref_holders) makes one for
-/// each call, and answers its input objects.
+/// each call, and answers its input objects and unions.
 #[derive(Default)]
 pub(crate) struct Reach {
   /// Each input object and union a value of which can hold a `TypeRef`, with the field of that type
@@ -213,8 +213,8 @@ impl Reach {
     }
   }
 
-  /// Each input object a value of which can hold a `TypeRef`, in id order, with the field of that
-  /// type the walk found first.
+  /// Each input object and each union a value of which can hold a `TypeRef`, in id order, with the
+  /// field of that type the walk found first.
   pub(crate) fn holders(&self) -> Vec<(DefId, MemberId)> {
     self
       .tainted

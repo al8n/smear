@@ -142,8 +142,8 @@ impl Analysis {
     !self.diagnostics.has_errors()
   }
 
-  /// The input objects a value of which can hold a `TypeRef`, every package's, in id order, each
-  /// with the input field of type `TypeRef` that a value of it reaches first: the answer smear's
+  /// The input objects and the unions a value of which can hold a `TypeRef`, every package's, in id
+  /// order, each with the input field of type `TypeRef` that a value of it reaches first: the answer smear's
   /// `typeref-misuse` refuses a field's argument by, read off the same graph.
   ///
   /// A value of an input object holds what its input fields' complete types hold, every
@@ -160,7 +160,7 @@ impl Analysis {
   /// what can hold one reads it here, and does not follow the types again with rules of its own.
   /// It is the analyzed program's answer, every package's input objects together, and it is given
   /// whatever the verdict: in an analysis that is not ok, a type a phase could not complete holds
-  /// nothing.
+  /// nothing. A union holds what its members do.
   ///
   /// Nothing is stored: a call does what the rule does once for a walk. It finds where every type
   /// parameter of every definition stands, which says the arguments a value of each input object

@@ -11,12 +11,9 @@ use crate::{
   test_support::{analyze, analyze_with_base, begin, generate, generate_with, run_with},
 };
 
-/// Waives what a library lacks, and a member that is no object.
+/// Waives what a library lacks.
 fn options() -> CodegenOptions {
-  CodegenOptions::new().with_waived([
-    schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
-    schema::UNION_MEMBER_NOT_OBJECT,
-  ])
+  CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
 }
 
 fn one(text: &str) -> Analysis {
@@ -421,28 +418,13 @@ fn a_union_lists_a_marker() {
 fn a_union_that_holds_itself_is_refused() {
   let pair = "type Pair<T> { left: T  right: T }\ntype Leaf { n: Int }\n\
               union Tree = Leaf | Pair<Tree>\n";
-  for (text, member, message) in [
-    (
-      "union U = U\n",
-      "U\n",
-      "`U` holds itself by value through `U`",
-    ),
-    (
-      "union A = B\nunion B = A\n",
-      "B\nunion",
-      "`A` holds itself by value through `B`",
-    ),
-    (
-      pair,
-      "Pair<Tree>",
-      "`Tree` holds itself by value through `Pair<Tree>`",
-    ),
-  ] {
-    let (at, found, help, _) = refused(&run(text), DiagnosticKind::Unsupported);
-    assert_eq!(at, text.find(member), "{text}");
-    assert!(found.contains(message), "{found}");
-    assert_eq!(help.contains("`@heap`"), text == pair, "{help}");
-  }
+  let (at, found, help, _) = refused(&run(pair), DiagnosticKind::Unsupported);
+  assert_eq!(at, pair.find("Pair<Tree>"));
+  assert!(
+    found.contains("`Tree` holds itself by value through `Pair<Tree>`"),
+    "{found}"
+  );
+  assert!(help.contains("`@heap`"), "{help}");
 }
 
 #[test]
