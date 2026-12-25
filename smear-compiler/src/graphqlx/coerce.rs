@@ -25,11 +25,11 @@
 //! 1. A node whose type can take no value is kept as written, a `Literal`, and nothing is said: a
 //!    type that still names a type parameter, inside a generic definition or under an application
 //!    with no complete type arguments, which only an instantiation can check, but for a `null`
-//!    none takes, as a section below says; the unresolved type, an object, an interface, a union
-//!    or a directive; `NonZero` of what is no nullable integer primitive at least one bit wide;
-//!    and a collection of another count of type arguments than its collection has, or one its own
-//!    package makes both a set and a map. The type is another rule's or phase's to refuse, and
-//!    that is asked before `null` is.
+//!    none takes, as a section below says; the unresolved type, an object type, an interface or a
+//!    union, but in an output field's default, as a section below says; a directive; `NonZero` of
+//!    what is no nullable integer primitive at least one bit wide; and a collection of another
+//!    count of type arguments than its collection has, or one its own package makes both a set and
+//!    a map. The type is another rule's or phase's to refuse, and that is asked before `null` is.
 //! 2. `null` is `null` where its type is nullable, and does not fit where it is not.
 //! 3. By the type, without its `!`: a list takes a list, each element coerced against its
 //!    element, and any other node is a lone value, which stands for the one-element list that
@@ -484,6 +484,7 @@ use super::{
 mod bigint;
 mod classify;
 mod constant;
+mod defaults;
 mod derived;
 mod expr;
 mod number;
@@ -509,7 +510,13 @@ const FORCED_HELP: &str = "a set's element and a map's key are non-null however 
 /// Makes the model's values of `raw`, the values lowering read, in `builder`, whose declarations
 /// are `declarations`, whose scopes are `scopes` and whose sources `sources` numbers, with the type
 /// services and limits of `types`, reporting into `reporter`: each member's default and each
-/// application's arguments, in the model's walk; then the check of the model's arenas.
+/// application's arguments, in the model's walk; then the checks at each instantiation; then
+/// `between`, once; and last whether each type has a default. `between` is what makes the last of
+/// the model's types: each is asked, whoever made it.
+#[allow(
+  clippy::too_many_arguments,
+  reason = "each is a phase's own answer or a store the phases share"
+)]
 pub(crate) fn coerce(
   raw: RawValues<'_>,
   declarations: &Declarations<'_, '_>,
@@ -518,6 +525,7 @@ pub(crate) fn coerce(
   types: &mut Types,
   builder: &mut ModelBuilder,
   reporter: &mut Reporter,
+  between: impl FnOnce(&mut Types, &mut ModelBuilder, &mut Reporter),
 ) {
   let builtins = Builtins {
     non_zero: binding(declarations, builder, CORE, TYPE, b"NonZero"),
@@ -715,6 +723,20 @@ pub(crate) fn coerce(
     coercion.paid, coercion.copied,
     "the copies make exactly the rows they were counted to"
   );
+  between(
+    &mut *coercion.types,
+    &mut *coercion.builder,
+    &mut *coercion.reporter,
+  );
+  coercion.mark_defaults();
+  #[cfg(feature = "test-support")]
+  {
+    coercion.types.spent = super::test_support::Spent {
+      value_steps: coercion.values.spent(),
+      expression_steps: coercion.expr_steps.spent(),
+      values: coercion.raw.budget.spent(),
+    };
+  }
 }
 
 /// The built-in definitions coercion keys on, each found by its name in its package's root module.
@@ -3594,6 +3616,14 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
+  /// Opens a frame for what `key` names, judged when `judged`, `read` being the read of it that
+  /// opens it, where a cycle may be labelled by it: it is being counted from now on, and its root
+  /// is the next entry counted, and for a choice the first of the members. While constants are
+  /// evaluated, and for a constant's value at any
+  /// time, its value is made too.
+  fn open(&mut self, key: FrameKey, judged: bool, read: Option<ReadAt>) {
+    let met = self.met;
+    let opened = self.open_order(key, read);
     let base = self.counting.len();
     let held = dense(self.held.len());
     let (out, reading) = match key {
@@ -5793,7 +5823,17 @@ impl<'p> Coercion<'_, 'p, '_> {
         });
         self.refuse(Refused { node, why }, tree, making.ty, mode);
       }
-      if !self.required_left_out(def, fields, at, library, env) {
+      if leans {
+        // Whether each field it leaves out has a default is asked when the walk has ended.
+        if let Some(ty) = making.ty {
+          self.lean(Leaning::Object(LeaningObject {
+            node,
+            def,
+            ty,
+            fields,
+          }));
+        }
+      } else if !self.required_left_out(def, fields, at, env) {
         merge.default = merge.default_end;
       }
     }

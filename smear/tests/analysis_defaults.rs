@@ -1106,6 +1106,17 @@ fn growing_generic_derived_instantiation_has_no_default_and_explains_why() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
+fn a_type_that_did_not_resolve_is_said_once() {
+  for own in ["", " = 1"] {
+    let analysis = analyze_text(&format!(
+      "type Q {{ x: Missng{own}  y: i32 }}\ntype R {{ q: Q! = {{}} }}\ntype S {{ r: R! }}\n\
+       type T {{ s: S! = {{}} }}\ntype Query {{ t: T }}\n"
+    ));
+    assert_eq!(codes(&analysis), ["smear::schema::undefined-type"], "{own}");
+  }
+}
+
+#[test]
 fn a_long_chain_back_is_named() {
   let text = "type Profile { user: User! }\n\
               type User { profile: Profile! }\n\
@@ -1405,6 +1416,81 @@ fn a_budget_that_stops_an_answer_says_so() {
     &Options::new(),
   );
   assert_eq!(codes(&analysis), [LIMIT]);
+}
+
+/// A type of `n` fields that each have a default, and an object type of `n` fields whose defaults
+/// leave each of them out.
+fn left_out(n: usize) -> String {
+  let mut text = String::from("type T {\n");
+  for i in 0..n {
+    let _ = writeln!(text, "  a{i}: i32! = 1");
+  }
+  text.push_str("}\ntype Holder {\n");
+  for i in 0..n {
+    let _ = writeln!(text, "  f{i}: T! = {{}}");
+  }
+  text.push_str("}\ntype Query { h: Holder! }\n");
+  text
+}
+
+#[test]
+fn a_field_left_out_is_paid_for() {
+  for n in [128, 256] {
+    let text = left_out(n);
+    let analysis = analyze_free(&text);
+    assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+    let steps = u64::from(test_support::spent(&analysis).value_steps);
+    let fields = (n * n) as u64;
+    // Once where each literal is written, and once where `Holder!`'s default needs it.
+    assert_eq!(steps, 2 * fields, "at {n}");
+    let work = test_support::work(&analysis);
+    let paid = steps + text.len() as u64;
+    assert!(
+      work <= 2 * paid,
+      "{work} turns at {n}, for {steps} steps and {} bytes",
+      text.len()
+    );
+  }
+}
+
+#[test]
+fn a_budget_stops_at_the_literal_it_cannot_pay_for() {
+  let text = "type T { a: i32! = 1  b: i32! = 1  c: i32! = 1 }\n\
+              type Query { f: T! = {}  g: T! = {}  last: T! = {} }\n";
+  let run = |steps: u32| {
+    analyze_with_opts(
+      text,
+      &Limits::new().with_max_value_steps(steps),
+      &Options::new(),
+    )
+  };
+  assert!(run(9).is_ok());
+  let stopped = run(8);
+  assert_eq!(
+    places(&stopped),
+    [(
+      LIMIT,
+      after(schema_file(&stopped), text, "last: T! = ", "{}")
+    )]
+  );
+}
+
+#[test]
+fn a_graphql_schema_pays_nothing_for_types_defaults() {
+  let analysis = analyze_text(
+    "interface Node { id: ID! }\n\
+     type User implements Node { id: ID!  name: String!  posts: [Post!]!  best: Post! }\n\
+     type Post implements Node { id: ID!  author: User!  stats: Stats! }\n\
+     type Stats { likes: Int!  shared: Boolean! }\n\
+     input Filter { text: String!  page: Page! }\n\
+     input Page { first: Int!  after: String }\n\
+     type Query { user(id: ID!): User!  posts(filter: Filter!): [Post!]!  stats: Stats! }\n",
+  );
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  assert_eq!(test_support::spent(&analysis).value_steps, 0);
+  let model = analysis.model();
+  assert!(model.ty(field_ty(model, "Query", "stats")).has_default());
+  assert!(!model.ty(field_ty(model, "Query", "user")).has_default());
 }
 
 // ---------------------------------------------------------------------------------------------

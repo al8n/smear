@@ -546,6 +546,11 @@ impl ModelBuilder {
   /// Gives `ty` the tier it requires.
   pub fn set_ty_tier(&mut self, ty: TyId, tier: Tier) {
     self.model.tys[ty.get() as usize].tier = tier;
+  /// Says whether `ty` has a default.
+  pub fn set_ty_has_default(&mut self, ty: TyId, has_default: bool) {
+    if let Some(row) = self.model.tys.get_mut(ty.get() as usize) {
+      row.has_default = has_default;
+    }
   }
 
   /// Adds to `def`, after the externs it has, the binding `application` writes: its `lang` and its
@@ -595,6 +600,8 @@ impl ModelBuilder {
   /// Makes `def` stand for `collection`.
   pub fn set_collection(&mut self, def: DefId, collection: Collection) {
     self.model.defs[def.get() as usize].collection = Some(collection);
+  }
+
   /// Records `ty` as the aliased type of the type alias `def`.
   pub fn set_aliased(&mut self, def: DefId, ty: TypeExprId) {
     let row = &mut self.model.defs[def.get() as usize];
@@ -897,6 +904,7 @@ impl ModelBuilder {
       closed,
       depth,
       tier: Tier::Core,
+      has_default: false,
     };
     self.intern_type(row, args)
   }
@@ -913,6 +921,7 @@ impl ModelBuilder {
       closed: false,
       depth: 0,
       tier: Tier::Core,
+      has_default: false,
     };
     self.intern_type(row, &[])
   }
@@ -931,6 +940,7 @@ impl ModelBuilder {
       closed,
       depth,
       tier: Tier::Core,
+      has_default: false,
     };
     self.intern_type(row, &[])
   }
@@ -1672,6 +1682,7 @@ fn unresolved_ty() -> TyRow {
     closed: true,
     depth: 0,
     tier: Tier::Core,
+    has_default: false,
   }
 }
 

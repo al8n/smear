@@ -210,6 +210,7 @@ pub enum DiagnosticKind {
   /// [`Options::integer_operands_in_floats`](crate::graphqlx::Options::integer_operands_in_floats)
   /// is on), or a `const { … }` block or literal inside one where a custom scalar is expected.
   InvalidOperand,
+  MissingDefault,
 
   // -- smear's rules -----------------------------------------------------------------------------
   /// A package other than the root package writes a `schema` definition or a schema extension. A
@@ -385,6 +386,7 @@ impl DiagnosticKind {
     Self::DivisionByZero,
     Self::ShiftOutOfRange,
     Self::InvalidOperand,
+    Self::MissingDefault,
     Self::SchemaOutsideRoot,
     Self::OrphanExtension,
     Self::GenericEnum,
@@ -440,6 +442,7 @@ impl DiagnosticKind {
       Self::DivisionByZero => Code::new("smear::graphqlx::division-by-zero"),
       Self::ShiftOutOfRange => Code::new("smear::graphqlx::shift-out-of-range"),
       Self::InvalidOperand => Code::new("smear::graphqlx::invalid-operand"),
+      Self::MissingDefault => Code::new("smear::graphqlx::missing-default"),
       Self::SchemaOutsideRoot => Code::new("smear::graphqlx::schema-outside-root"),
       Self::OrphanExtension => Code::new("smear::graphqlx::orphan-extension"),
       Self::GenericEnum => Code::new("smear::graphqlx::generic-enum"),
@@ -495,6 +498,7 @@ impl DiagnosticKind {
       Self::DivisionByZero => "division by zero",
       Self::ShiftOutOfRange => "shift amount out of range",
       Self::InvalidOperand => "invalid operand",
+      Self::MissingDefault => "missing default",
       Self::SchemaOutsideRoot => "schema outside the root package",
       Self::OrphanExtension => "orphan extension",
       Self::GenericEnum => "generic enum",
@@ -550,6 +554,7 @@ impl DiagnosticKind {
       | Self::DivisionByZero
       | Self::ShiftOutOfRange
       | Self::InvalidOperand
+      | Self::MissingDefault
       | Self::SchemaOutsideRoot
       | Self::OrphanExtension
       | Self::GenericEnum
