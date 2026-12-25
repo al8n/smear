@@ -1144,8 +1144,12 @@ fn one_diagnostic_per_occurrence_for_the_first_value_that_does_not_fit() {
 
 /// An instantiation's two nullnesses share one verdict, on `Limits::max_value_steps`: `In<Int>`
 /// costs a step for its pair, two to rebuild `[T]` and three for the nodes of `[1, 2]`, six;
-/// `In<Int>!` nothing; `In<Float>` six; twelve. At eleven `In<Float>` alone is `resource-limit`.
-/// Refuses a verdict per nullness, which needs eighteen, and an uncharged count.
+/// `In<Int>!` nothing; `In<Float>` six; twelve. Whether `In<Int>!` has a default is nothing either,
+/// since `a`'s own says so. At eleven `In<Float>` alone is `resource-limit`. Refuses a verdict per
+/// nullness, which needs eighteen, an uncharged count, and a step for a field with its own default.
+///
+/// `In`'s own check of its default, under its default type `Int`, makes five of the first six, and
+/// `In<Int>` pays its pair alone.
 #[test]
 fn both_nullnesses_share_one_verdict() {
   let text = "type Query {\n  f(x: In<Int>): Int\n  g(y: In<Int>!): Int\n  \
@@ -1436,7 +1440,8 @@ fn a_default_that_meets_itself_is_judged_where_it_is_left_out() {
 /// and `M` such fields, and `H.y`, a non-null `In!`, leaves every field out: `2M + 1`, as the
 /// first application, its fields read under `In!`'s nullable form; then `In!`'s check, a step for
 /// each of its `M` values, their counts kept: `3M + 1`, and at `3M` the check is
-/// `resource-limit` at `In!`. A test sees steps, not work: the work is linear by construction, a
+/// `resource-limit` at `In!`. Whether `In!` has a default costs nothing, since each field has its
+/// own. A test sees steps, not work: the work is linear by construction, a
 /// nullable environment used as it is, a non-null one's nullable form found once and remembered,
 /// and a remembered rebuild reading none of the environment's arguments. Refuses a charge for
 /// each lookup.

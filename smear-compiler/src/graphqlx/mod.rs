@@ -111,6 +111,11 @@
 //! location, and its type. [`Model::ty`] answers each type, a [`Ty`], interned once, so `==` on
 //! [`TyId`] is type equality: a [`TyKind`], the complete instantiation with defaults filled and
 //! substituted and every type alias (including `NonZeroU32` and user-defined aliases) expanded,
+//! with its nullness, its tier, whether it is closed, and whether it has a default,
+//! [`has_default`](Ty::has_default). [`Model::instantiations`] lists the closed instantiations
+//! of a generic definition that the program's occurrences resolve to (including through type
+//! aliases), and [`Model::satisfies`] and [`Model::satisfies_ty`] answer what a type satisfies,
+//! read off what it declares, and for `core`'s `MapKey` off what it is.
 //!
 //! [`Model::value`] answers each value, a [`Value`], coerced to the type expected where it stands,
 //! each nested value one of its own: a [`ValueKind`], with its location, its type, the path a
@@ -131,6 +136,11 @@
 //! (`ValueKind::Char`) or, under [`Options::char_from_string`], a one-character string; inside a
 //! `const { … }` block, `b"…"` and `b"""…"""` produce `bytes` (`ValueKind::Bytes`) and `i"…"` and
 //! `i"""…"""` produce `id` (`ValueKind::String`), and float constant expressions follow IEEE 754
+//! coerced against their collection's types, a `TypeRef` value is the definition its path names,
+//! [`LiteralKind::Block`]), or of a type that can take none is kept as written, a
+//! [`ValueKind::Literal`], and, under [`Options::extern_collections_as_written`], so is an extern
+//! collection's literal that is not its own, but a whole `null` at a type that still names a type
+//! parameter and that no instantiation takes, which is refused and [`ValueKind::Unresolved`].
 //!
 //! [`Model::application`] answers each directive application, an [`Application`]: its directive,
 //! its type arguments and its path as written, its location, and its arguments in its directive's

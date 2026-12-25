@@ -1318,10 +1318,15 @@ impl Coercion<'_, '_, '_> {
         let Some(node) = self.raw.nodes.get(root as usize).copied() else {
           return;
         };
+        let said = format!(
+          "{used} with type arguments that derive an instantiation of `{}`",
+          DefName::of(self.builder, def)
+        );
+        if self.report_counted_missing(at, &said, reading, derives) {
+          return;
+        }
         let message = format!(
-          "{used} with type arguments that derive an instantiation of `{}` under which `{}`, a \
-           value it holds, does not fit the type it takes",
-          DefName::of(self.builder, def),
+          "{said} under which `{}`, a value it holds, does not fit the type it takes",
           Excerpt(self.raw.text(source, node.span))
         );
         let (code, label) = site.refusal();
