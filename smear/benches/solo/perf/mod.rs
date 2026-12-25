@@ -81,25 +81,21 @@ use smear::{
   lexer::{
     graphql::syntactic as graphql_lexer,
     graphqlx::syntactic as graphqlx_lexer,
-    tokora::{Parse as _, Parser, lexer::Lexer as _},
+    tokora::{Parse as _, Parser, lexer::Lexer as _, utils::IntoComponents as _},
   },
   parser::{
     graphql::{
+      self, Parsed, Rejected,
       ast::{ExecutableDocument, TypeSystemDocument},
-      syntactic as graphql_syntactic,
-      syntactic::{executable_document, type_system_document},
     },
     graphqlx::{
-      GraphQLx,
+      self, GraphQLx,
       ast::{
         ExecutableDocument as GraphqlxExecutableDocument,
         TypeSystemDocument as GraphqlxTypeSystemDocument,
       },
       error::GraphqlxErrors,
-      syntactic::{
-        GraphqlxLexer, executable_document as graphqlx_executable_document,
-        type_system_document as graphqlx_type_system_document,
-      },
+      syntactic::{GraphqlxLexer, executable_document as graphqlx_executable_document},
     },
   },
   validator::{Budget, Collect, Diagnostic, Schema, Scratch, validate_executable},
@@ -393,30 +389,32 @@ const EXECUTABLE_UNIT: &str =
 // parsing, outside every measured region
 // ---------------------------------------------------------------------------------------------
 
+/// What a syntactic layer answers for a text that it takes: the corpus holds no other.
+///
+/// The lane lays this file over the merge base and builds it there too, so it reads a text by the
+/// layers' doors, which both sides have.
+fn document_of<D>(parsed: Result<Parsed<D, ()>, Rejected>) -> D {
+  parsed
+    .unwrap_or_else(|refused| panic!("a perf corpus text does not parse: {refused}"))
+    .into_components()
+    .document
+}
+
 pub fn parse_sdl(sdl: &str) -> TypeSystemDocument<&str> {
-  graphql_syntactic::parse(type_system_document, sdl)
-    .unwrap_or_else(|errors| panic!("a perf corpus SDL does not parse: {errors:?}"))
+  document_of(graphql::Syntactic::new().type_system_document(sdl, &mut ()))
 }
 
 pub fn parse_executable_document(source: &str) -> ExecutableDocument<&str> {
-  graphql_syntactic::parse(executable_document, source)
-    .unwrap_or_else(|errors| panic!("a perf corpus document does not parse: {errors:?}"))
+  document_of(graphql::Syntactic::new().executable_document(source, &mut ()))
 }
 
 /// `sdl` through GraphQLx's syntactic parser, at the root the analyzer's syntactic layer reads.
 pub fn parse_graphqlx_sdl(sdl: &str) -> GraphqlxTypeSystemDocument<&str> {
-  Parser::with_parser::<
-    GraphqlxLexer<'_, str>,
-    GraphqlxTypeSystemDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(graphqlx_type_system_document)
-  .parse_str(sdl)
-  .unwrap_or_else(|errors| panic!("a perf corpus SDL does not parse as GraphQLx: {errors:?}"))
+  document_of(graphqlx::Syntactic::new().type_system_document(sdl, &mut ()))
 }
 
-/// `source` through GraphQLx's syntactic parser, at its executable root.
+/// `source` through GraphQLx's syntactic parser, at its executable root, for which that dialect's
+/// layer has no door.
 pub fn parse_graphqlx_executable_document(source: &str) -> GraphqlxExecutableDocument<&str> {
   Parser::with_parser::<
     GraphqlxLexer<'_, str>,
