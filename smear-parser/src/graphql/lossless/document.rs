@@ -323,7 +323,7 @@ pub(crate) fn definition<'inp, C: GraphqlLosslessContext<'inp>>(
   inp: &mut GraphqlLosslessInput<'inp, C>,
 ) -> PResult<'inp, (), C> {
   // The head peek first, so the leading trivia it crosses is committed BEFORE the mark and
-  // lands outside whatever node the mark anchors — Task 6's ruling for `NonNullType`.
+  // lands outside whatever node the mark anchors, as for `NonNullType`.
   //
   // **Measured, not assumed: that ordering is currently redundant here.** Every caller is a
   // document loop whose own `peek_kind` condition has already crossed the leading trivia, so

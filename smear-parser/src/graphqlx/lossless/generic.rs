@@ -295,7 +295,7 @@ pub(crate) fn extension_name<'inp, C: GraphqlxLosslessContext<'inp>>(
 /// The report **consumes nothing**: the `expect` below is what makes the progress the document
 /// loop needs, so the name reaches the tree either way and `text()` still round-trips. That is
 /// the vanilla dialect's arrangement exactly, and it is what keeps gate 1 honest — a document
-/// the syntactic parser rejects now reports here too.
+/// the syntactic parser rejects reports here too.
 ///
 /// GraphQLx accepted `fragment on on T { f }` in both suites until al8n/smear#58; see the
 /// syntactic twin's header for why the rule arrived with the projection.

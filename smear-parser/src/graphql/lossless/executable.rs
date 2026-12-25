@@ -182,8 +182,8 @@ pub(crate) fn operation_definition<'inp, C: GraphqlLosslessContext<'inp>>(
     }
     directives(inp, Constness::NonConst)?;
     // Required, and an `Err` when it is absent — the same call `argument` makes for its
-    // missing `:`. There is no shape left to recover into, and Task 8's `document` is where
-    // a failed definition is caught and resynchronised past.
+    // missing `:`. There is no shape left to recover into, and `document` is where a failed
+    // definition is caught and resynchronised past.
     selection_set(inp)
   })
 }
@@ -203,7 +203,7 @@ pub(crate) fn operation_definition<'inp, C: GraphqlLosslessContext<'inp>>(
 /// the parser's, not a validation pass's: the spec spends a production on it and `syntactic/`
 /// spends one too (`fragment_name`). The name is **reported and still consumed**, so
 /// `fragment on on T { f }` keeps its `FragmentDefinition`, its name token and its type
-/// condition, and differs from the accepted spelling only in the verdict. Task 8's
+/// condition, and differs from the accepted spelling only in the verdict.
 /// `enum_value_definition` and `directive_location` are the same shape.
 pub(crate) fn fragment_definition<'inp, C: GraphqlLosslessContext<'inp>>(
   inp: &mut GraphqlLosslessInput<'inp, C>,

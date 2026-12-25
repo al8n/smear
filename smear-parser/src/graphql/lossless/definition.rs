@@ -485,9 +485,7 @@ pub(crate) fn enum_values_definition<'inp, C: GraphqlLosslessContext<'inp>>(
 /// **Precondition: the head is an `Identifier` spelled as one of the three.** Both callers
 /// decide that on the spelling.
 ///
-/// **This is the production Task 7 deferred.** `operation_definition` consumed its keyword as
-/// a bare `Name` because `OperationType` is this task's kind; both positions are unified here,
-/// so a formatter or a typed accessor finds the same node whether the keyword introduces an
+/// A formatter or a typed accessor finds the same node whether the keyword introduces an
 /// operation or names a root operation type. `apollo-parser` has always wrapped it.
 pub(crate) fn operation_type<'inp, C: GraphqlLosslessContext<'inp>>(
   inp: &mut GraphqlLosslessInput<'inp, C>,
