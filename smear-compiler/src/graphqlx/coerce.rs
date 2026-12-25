@@ -33,17 +33,18 @@
 //! 2. `null` is `null` where its type is nullable, and does not fit where it is not.
 //! 3. By the type, without its `!`: a list takes a list, each element coerced against its
 //!    element, and any other node is a lone value, which stands for the one-element list that
-//!    holds it, a list for each level of list the type has more than the node, each level one row
-//!    at the node; a set, a scalar its own package makes one, an extern one among them, a set
-//!    literal, each element coerced against the type's one argument, and a map a map literal, each
-//!    key coerced against the type's first argument and each value against its second, a key or
-//!    an element non-null there however it is written; `bool` a boolean; `char` a `char` literal
-//!    (or, under `Options::char_from_string`, a one-character string); an integer primitive an
-//!    integer in its width's range, read at any length (a suffixed integer matching that exact
-//!    width and signedness alone); `f32` and `f64` a float of no other suffix, or an unsuffixed
-//!    integer, whose value, the literal rounded once to that type, is finite, an `f32` kept
-//!    widened to an `f64`, which is exact; `string` a string, cooked; `id` a string, or an
-//!    unsuffixed integer in `i32`'s range, kept an integer; `bytes` a string, its UTF-8 encoding,
+//!    holds it, a list for each level of list the type has more than the node, or than the type
+//!    written before it, each level one row at the node; a set, a scalar its own package makes one,
+//!    an extern one among them, a set literal, each element coerced against the type's one
+//!    argument, and a map a map literal, each key coerced against the type's first argument and
+//!    each value against its second, a key or an element non-null there however it is written;
+//!    `bool` a boolean; `char` a `char` literal (or, under `Options::char_from_string`, a
+//!    one-character string); an integer primitive an integer in its width's range, read at any
+//!    length (a suffixed integer matching that exact width and signedness alone); `f32` and `f64` a
+//!    float of no other suffix, or an unsuffixed integer, whose value, the literal rounded once to
+//!    that type, is finite, an `f32` kept widened to an `f64`, which is exact; `string` a string,
+//!    cooked; `id` a string, or an unsuffixed integer in `i32`'s range, kept an integer; `bytes` a
+//!    string, its UTF-8 encoding,
 //!    or a list of unsuffixed or `u8`-suffixed integers from 0 to 255, one value of its bytes
 //!    either way; `NonZero` of an integer primitive an integer of that width (unsuffixed or
 //!    suffixed with that primitive) in that primitive's range that is not zero; an enum a path
@@ -164,6 +165,21 @@
 //! default to fill what a literal leaves out.
 //!
 //! [`Ty::has_default`]: crate::graphqlx::Ty::has_default
+//!
+//! # A union's value
+//!
+//! A value of a union is a value of one of its members: a `Variant`, of the member as the union
+//! writes it, over the value read against that member. A union among a union's members is a
+//! `Variant` in a `Variant`. The member is the type written before the value, or the one the
+//! `choice` module finds for the node, once for the node, the union and the instantiation: the
+//! count, the copy, the constants' values and what a default needs all read that one answer. More
+//! than one that fits is `ambiguous-union-value`, at the value, with how to write each, and none is
+//! refused with the site's code, the members in its help. No lone value stands for a list there.
+//!
+//! The rows of one written value past its first are paid as a lone value's lists are: a step and a
+//! value each. A union that is on a cycle, that has no member or that holds such a union takes no
+//! value, and neither does one in a place it may not stand in: a rule refuses each where it is
+//! written, and the value is kept as it is written there.
 //!
 //! # A type written before a value
 //!
@@ -521,10 +537,11 @@ use super::{
   rules::{Accepted, Meanings, accepted, accepts_application},
   set::ROOT,
   source::SourceMap,
-  types::{Counter, Limit, Spent, Stop, Types},
+  types::{Counter, Limit, Spent, Stop, Types, unions::FlatStep},
 };
 
 mod bigint;
+mod choice;
 mod classify;
 mod constant;
 mod defaults;
@@ -535,9 +552,14 @@ mod number;
 mod reading;
 mod spelling;
 
+use choice::{ChildrenCount, ChoiceKey, Choices, Collides, Disagree, NameTie, Tie, TryCount};
 use classify::{
   AmbiguousUse, Ascribed, At, Class, Forbid, GivenField, ObjectClass, Under, Variant, Way,
 };
+use constant::{
+  ConstField, ConstMismatch, ConstValKind, Constants, KeptRead, MembersCount, ReadAt,
+};
+use defaults::{Defaults, Leaning, LeaningObject, LeaningPath, Leaves, Missing};
 use expr::{ExprState, OperandHead};
 use forms::{KeptNode, Paths};
 use number::{Float, Scanned};
@@ -1054,13 +1076,18 @@ enum MismatchContext {
   Byte,
   /// A literal given where a strict set or map is expected.
   Collection(Collection),
+  /// A value of more than one member of a union: no suffix, but what a report's help says too.
+  Tie(Tie),
+  /// The name of a member of a union that is also a value of an enum among them.
+  NameTie(NameTie),
 }
 
-/// The first suffixed number mismatch a judged count met: kept beside [`Coercion::unfit`] so a
-/// generic instantiation or omitted-default report can name both types in its help.
+/// The first suffixed number mismatch, or the first tie among a union's members, that a judged
+/// count met: kept beside [`Coercion::unfit`] so a generic instantiation or omitted-default report
+/// can name both types, or the members, in its help.
 #[derive(Clone, Copy)]
 struct SuffixedMismatch {
-  /// The failing suffixed literal node.
+  /// The failing node.
   node: u32,
   /// The source `node` is written in.
   source: u32,
@@ -1102,6 +1129,21 @@ enum Counted {
   /// read against `of`, counted since have their identities from the slot `start` on: searched for
   /// one held twice.
   Held(HeldCount),
+  /// The values under a list, a set, a map or an object are made: it gets its kind and its rows.
+  Close(CloseCount),
+  /// The constants named under an expression or a `bytes` list, which the evaluator reads in one
+  /// go.
+  Names(NamesCount),
+  /// A part of a constant's value, read against another type.
+  Part(PartCount),
+  /// The members of a union that a constant's value is asked about, one by one.
+  Members(MembersCount),
+  /// The members of a union that a node is tried against: at the base of its choice's frame.
+  Try(TryCount),
+  /// What a literal holds, read against a member that is only tried.
+  Children(ChildrenCount),
+  /// A choice the node under it turns on: its frame is opened, when it is not made yet.
+  Open(ChoiceKey),
 }
 
 /// A node to count: [`Counted::Node`]'s payload.
@@ -1112,9 +1154,20 @@ struct NodeCount {
   /// The type it is made against.
   ty: Option<TyId>,
   /// The slot of the elements being searched that its identity goes in, in a judged count.
-  slot: Option<u32>,
+  slot: Option<Slot>,
   /// Whether its step was charged where it was scheduled.
   paid: bool,
+  /// What it may not be where it stands.
+  forbid: Forbid,
+  /// Whether its head was read already.
+  headed: bool,
+  /// The value to make of it, in [`Constants::vals`], where one is made.
+  out: Option<u32>,
+  /// What is known of the constants named under it, when it is read in one go or a union takes it:
+  /// what is counted under one whose names are final is marked so too.
+  names: Names,
+}
+
 impl NodeCount {
   /// `node` against `ty`, with nothing asked of it and no value made.
   const fn of(node: u32, ty: Option<TyId>) -> Self {
@@ -1185,10 +1238,29 @@ struct PartCount {
   at_root: bool,
 }
 
+/// A slot of the elements or the keys being searched, and the member of a union its value is of.
+#[derive(Clone, Copy)]
+struct Slot {
+  /// Its place in [`Coercion::held`].
+  at: u32,
+  /// The member, nullable, that the innermost union's value over the element's leaf is of so far.
+  member: Option<TyId>,
+}
+
+impl Slot {
   /// The slot at `at`, no union's value over it.
   const fn of(at: u32) -> Self {
     Self { at, member: None }
   }
+
+  /// The slot for what stands under a value of the member `member`: the innermost member stands.
+  const fn within(self, member: TyId) -> Self {
+    Self {
+      member: Some(member),
+      ..self
+    }
+  }
+}
 
 /// An element or a key being searched: what is known of it.
 #[derive(Clone, Copy, Default)]
@@ -1518,6 +1590,23 @@ enum Why {
   Silent,
   /// A type it takes under type arguments that cannot be built, as this says.
   Unbuilt(Stop),
+  /// It is a value of more than one member of the union expected.
+  Tie(Tie),
+  /// It is the name of a member of the union expected, and of a value of an enum among them.
+  NameTie(NameTie),
+  /// It is a value of no member of this union.
+  NoMember(TyId),
+  /// The operands of an expression say two types, and a union takes neither for the other.
+  Disagree(Disagree),
+  /// A name under it is both a constant's and a value of an enum that a member's reading expects.
+  Collides(Collides),
+  /// The type written before the value, this one, is not the one expected, and does not stand for
+  /// it.
+  Ascription(TyId),
+  /// The head of this row names a constant or a module, and no type.
+  Head(u32),
+  /// The head of this row names nothing.
+  Nameless(u32),
 }
 
 /// A name that is none of an enum's values: [`Why::NoValue`]'s payload.
@@ -1545,6 +1634,8 @@ struct OneOfCount {
   def: DefId,
   /// How many fields the literal writes.
   written: u32,
+}
+
 /// An input object's required fields being passed, for those that a literal or a value leaves out.
 #[derive(Clone, Copy)]
 struct LeftOut {
@@ -1709,6 +1800,22 @@ enum Ident {
   Member(MemberId),
 }
 
+/// What tells an element of a set, or a key of a map, from another: what the value holds, and the
+/// member of a union it is of. Two values of a union are one when their members are one and what
+/// they hold is one.
+///
+/// The member is the one the innermost of the union's values over the leaf is of. A flattened
+/// union's members are of distinct types, so that one says the whole way down to it; where two are
+/// of one type the union was refused, and which of the two a value is of turns no verdict.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MemberIdent {
+  /// The member, nullable; `None` where no union is.
+  member: Option<TyId>,
+  /// What the value holds.
+  ident: Ident,
+}
+
+impl MemberIdent {
   /// `ident`, of no union's member.
   const fn of(ident: Ident) -> Self {
     Self {
@@ -1716,6 +1823,15 @@ enum Ident {
       ident,
     }
   }
+
+  /// This identity under a value of the member `member`: one further in stands.
+  fn within(self, member: TyId) -> Self {
+    Self {
+      member: self.member.or(Some(member)),
+      ..self
+    }
+  }
+}
 
 /// Start and length of a slice inside a scratch byte buffer.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1803,6 +1919,15 @@ impl Ord for KeySlice<'_> {
       (Self::Signed(sa, a), Self::Bytes(b)) => Self::cmp_bytes_vs_signed(b, sa, a).reverse(),
     }
   }
+}
+
+/// The canonical bytes of a key, and the member of a union it is of, which is compared first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MemberKey<'a> {
+  /// The member.
+  member: Option<TyId>,
+  /// What the key holds.
+  key: KeySlice<'a>,
 }
 
 /// Where [`Coercion::decode_bytes_into_scratch`] placed the decoded byte payload.
@@ -1973,6 +2098,15 @@ struct CloseVariantTask {
   from: usize,
 }
 
+/// A row of a value of a union or of an interface: the member it is of.
+#[derive(Clone, Copy)]
+struct Step {
+  /// The member, nullable.
+  member: TyId,
+  /// Its place among the union's, as it writes them; `None` for an interface.
+  index: Option<u32>,
+}
+
 /// A value of a constant to write: [`Task::Value`]'s payload.
 #[derive(Clone, Copy)]
 struct WriteValue {
@@ -2078,7 +2212,7 @@ struct RebuildKey {
 #[derive(Clone, Copy)]
 struct Identity {
   /// The row's identity.
-  ident: Option<Ident>,
+  ident: Option<MemberIdent>,
   /// The node.
   node: u32,
 }
@@ -2086,10 +2220,10 @@ struct Identity {
 /// An element or a key of the set or the map being searched that has an identity.
 #[derive(Clone, Copy)]
 struct Keyed {
-  /// Its run of `key_bytes`.
-  key: PoolRange,
-  /// Its node.
-  node: u32,
+  /// The member of a union it is of.
+  member: Option<TyId>,
+  /// Zero-copy key reference.
+  key: KeyRef,
 }
 
 /// An element or a key held twice, and the first that holds it.
@@ -2140,6 +2274,14 @@ struct ListLevels {
   element: TyId,
 }
 
+/// What a node that stands for the lists around it is read at, below its list's element.
+#[derive(Clone, Copy)]
+struct LoneLevels {
+  /// How many levels of list are between that element and the type it is read at.
+  depth: u32,
+  /// The type it is read at. `None` for a list type whose element was not interned before it, which
+  /// interning never makes.
+  under: Option<TyId>,
 }
 
 /// The type a member is written with, as instantiation typed it, and whether it is written
@@ -3631,78 +3773,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         if self.kept_choice(key).is_none() {
           self.open(FrameKey::Choice(key), false, None);
         }
-        continue;
-      }
-      let Some(entry) = self.counting.pop() else {
-        return self.verdict(Count::Past);
-      };
-      let counted = match entry {
-        Counted::Node(NodeCount {
-          node,
-          ty,
-          slot,
-          paid,
-        }) => self.count_node(node, ty, slot, charged, paid),
-        // A poisoned frame makes no copy, and a default its type is written against holds nothing
-        // it judges: the read is passed over.
-        Counted::Fill(FillCount { judged: false, .. }) if self.poisoned() => Ok(()),
-        Counted::Fill(FillCount {
-          tree,
-          ty,
-          judged,
-          owned,
-        }) => {
-          match self.counts.get(&CountKey { tree, ty }).copied() {
-            Some(Count::Rows(rows)) => {
-              if !owned && self.unfit.contains(&CountKey { tree, ty }) {
-                self.misfit_by(CountKey { tree, ty });
-              }
-              self.add_rows(rows, charged)
-            }
-            // The read is cut: the copy would hold a copy of itself. The count's first meeting
-            // reports the cycle.
-            Some(Count::Counting) => {
-              if !self.met {
-                self.met = true;
-                self.cycle(tree, ty);
-              }
-              self.poison();
-              Ok(())
-            }
-            Some(Count::Poisoned) => {
-              if !owned && self.unfit.contains(&CountKey { tree, ty }) {
-                self.misfit_by(CountKey { tree, ty });
-              }
-              self.poison();
-              Ok(())
-            }
-            Some(verdict @ (Count::Past | Count::Unbuilt(_))) => Err(verdict),
-            None => {
-              self.open(tree, ty, judged, owned);
-              Ok(())
-            }
-          }
-        }
-        Counted::Held(HeldCount {
-          start,
-          held,
-          node,
-          of,
-        }) => match self.held_once(start, held, charged) {
-          Ok(once) => {
-            // What a search finds depends on its literal and the type its identities are read
-            // against alone, and is kept by the two.
-            self.searched.insert(SearchKey { node, ty: of }, once);
-            if !once {
-              self.misfit();
-            }
-            Ok(())
-          }
-          Err(verdict) => Err(verdict),
-        },
-      };
-      if let Err(verdict) = counted {
-        return self.verdict(verdict);
+        Ok(())
       }
     }
   }
@@ -3840,7 +3911,8 @@ impl<'p> Coercion<'_, 'p, '_> {
       key,
       base,
       rows: 0,
-      judged,
+      // What a member that is only tried does not take is no misfit of anything.
+      judged: judged && !matches!(key, FrameKey::Choice(_)),
       fits: true,
       mismatch: None,
       poisoned: false,
@@ -4155,11 +4227,135 @@ impl<'p> Coercion<'_, 'p, '_> {
     if !paid && (self.pays() || self.in_constant()) && !self.charge(1) {
       return Err(Count::Past);
     }
-    self.add_rows(1, charged)?;
-    match self.classify(raw.kind, ty) {
-      // A value lowering refused is one row of its copy, and fits whatever the type.
-      Class::NoValue | Class::Null | Class::Refused => {}
-      Class::NotNull => self.misfit(),
+    let here = Location::new(tree.source, raw.span);
+    let at = At {
+      node,
+      read,
+      ty,
+      forbid,
+      headed,
+      trial: false,
+      opens: false,
+    };
+    let evaluating = self.evaluating();
+    // Whether a path is `null` decides whether it may stand here, whatever its type.
+    if evaluating
+      && let Some(constant) = self.asked_for_null(at).map_err(unbuilt_count)?
+      && self.opened_first(count, constant, here)
+    {
+      return Ok(());
+    }
+    // A constant named under a value that a union takes is a need, whichever member the value turns
+    // out to be: each is final before one is chosen. Asked of the type, since what says its member
+    // itself names constants all the same.
+    if evaluating && ty.is_some_and(|ty: TyId| self.is_union(ty)) {
+      match names {
+        Names::Unread if raw.after > node.saturating_add(1) => {
+          return self.names_first(count, raw);
+        }
+        Names::Open => {
+          // The constant it stands in is on a cycle: nothing is chosen.
+          self.add_rows(1)?;
+          self.put(out, here, ty, None, ConstValKind::Unresolved);
+          self.hold(
+            slot,
+            HeldSlot {
+              ident: None,
+              given: false,
+              open: true,
+            },
+          );
+          return Ok(());
+        }
+        Names::Unread | Names::Final => {}
+      }
+    }
+    let class = self.classify(at);
+    if let Class::Waits(key) = class {
+      self.put_back(count);
+      self.open(FrameKey::Choice(key), false, None);
+      return Ok(());
+    }
+    // A constant's use is counted by its value; every other node is one row, and what it holds.
+    if let Class::Constant(constant) = class {
+      return self.count_constant_use(count, constant, here);
+    }
+    // The constants under a node the evaluator reads in one go are read before it, once.
+    if evaluating && names == Names::Unread && self.reads_names(node, class, read) {
+      return self.names_first(count, raw);
+    }
+    // Asked before the row is added, since what it turns on may put the node back.
+    let missing = if tree.leans {
+      match self.leaves_out(node, class, ty)? {
+        Leaves::Nothing => None,
+        Leaves::Missing(missing) => Some(missing),
+        Leaves::Wait => {
+          self.put_back(count);
+          for key in core::mem::take(&mut self.choices.awaited) {
+            self.counting.push(Counted::Open(key));
+          }
+          return Ok(());
+        }
+      }
+    } else {
+      None
+    };
+    // Said before the row is added: under a type that names a parameter the count alone says it.
+    if let Class::Ambiguous(AmbiguousUse { row, constant }) = class {
+      self.report_ambiguous_constant_once(row, constant);
+    }
+    self.add_rows(class.rows_here())?;
+    if !matches!(class, Class::Ascribed(_)) {
+      self.put(out, here, ty, None, ConstValKind::Unresolved);
+    }
+    match class {
+      // A value lowering refused is one row of its copy, and fits whatever the type. A constant's
+      // use is answered above.
+      Class::Refused | Class::Constant(_) | Class::Ambiguous(_) | Class::Waits(_) => {}
+      Class::NoValue => {
+        if out.is_some()
+          && let Some(row) = self.literal_row(node, tree)
+        {
+          self.put(
+            out,
+            here,
+            ty,
+            None,
+            ConstValKind::Scalar(Scalar::Literal(row)),
+          );
+        }
+      }
+      Class::Null => self.put(out, here, ty, None, ConstValKind::Null),
+      Class::Unfit(Why::Tie(tie)) => {
+        self.misfit();
+        self.record_tie(node, tree, tie);
+      }
+      Class::Unfit(Why::NameTie(tie)) => {
+        self.misfit();
+        self.record_mismatch(SuffixedMismatch {
+          node,
+          source: tree.source,
+          expected: Some(tie.union),
+          context: MismatchContext::NameTie(tie),
+        });
+      }
+      // The resolver says that the head names nothing, where it is written, and nothing else does.
+      Class::Unfit(Why::Nameless(_)) => {}
+      Class::Stopped(stop) => return Err(unbuilt_count(stop)),
+      Class::Ascribed(Ascribed { inner, forbid }) => {
+        // A node of its own, and its step.
+        self.counting.push(Counted::Node(NodeCount {
+          paid: !self.pays(),
+          forbid,
+          slot,
+          out,
+          names,
+          ..NodeCount::of(inner, ty)
+        }));
+      }
+      Class::Variant(variant) => self.count_variant(count, tree, here, variant, missing)?,
+      Class::NotNull | Class::Unfit(_) => self.misfit(),
+      Class::Expr(base) => self.count_expr(count, base, here)?,
       Class::Leaf(base) => {
         if self.judged() || out.is_some() {
           self.judge_leaf(count, base, here)?;
@@ -4181,7 +4377,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       Class::Map(types) => self.count_items(count, raw, types, Held::Map)?,
       Class::Lone(element) => {
-        let ListLevels {
+        let LoneLevels {
           depth: levels,
           under,
         } = self
@@ -4204,73 +4400,61 @@ impl<'p> Coercion<'_, 'p, '_> {
             ..NodeCount::of(node, Some(under))
           }));
         } else {
-          // Counted next, before anything else is scheduled: it pays its step as it is counted.
-          self.counting.push(Counted::Node(NodeCount {
-            node,
-            ty: Some(under),
-            slot: None,
-            paid: false,
-          }));
+          // The value is one row more, and nothing is under it.
+          self.add_rows(1)?;
         }
       }
       Class::Object(ObjectClass { def, first }) => {
-        // Each field the literal writes is a step the first time it is read against `def`.
-        let fields = self
-          .fields_of(node, def, first, charged)
-          .ok_or(Count::Past)?;
-        // Each field the literal sets is a node this count schedules below: in a judged count its
-        // step is paid here, all of them at once and before any is looked at, so that neither the
-        // search for the required fields nor a field whose type cannot be built leaves work done
-        // that no step paid for.
-        if pay && !self.charge(fields.len) {
-          return Err(Count::Past);
-        }
-        // Each field's type is read under the object's type arguments, as the copy reads it.
-        let env = ty.map(|ty: TyId| (ty, def));
-        if judged && !self.object_fits(def, fields, charged, env)? {
-          self.misfit();
-        }
-        let mut merge = self.merge(def, fields);
-        while let Some(next) = self.next(&mut merge) {
-          match next {
-            Next::Set(set) => {
-              let expected = self
-                .under(set.field, env, !charged)
-                .map_err(unbuilt_count)?;
-              self.counting.push(Counted::Node(NodeCount {
-                node: set.node,
-                ty: expected.ty,
-                slot: None,
-                paid: true,
-              }));
-            }
-            Next::Default(DefaultedField { field, tree }) => {
-              // Each default left out is a step, paid before anything is pushed or added for it:
-              // no charge covers work done before it, and a count's walk is bounded by its steps
-              // however many defaults it passes.
-              if charged && !self.charge(1) {
-                return Err(Count::Past);
-              }
-              if self.refused_tree(tree) {
-                // A default lowering refused is one row of the copy, which fits whatever the type:
-                // counted here, with no read and no type rebuilt for it, as the copy makes it
-                // under no type arguments.
-                self.add_rows(1, charged)?;
-              } else {
-                let expected = self.under(field, env, !charged).map_err(unbuilt_count)?;
-                self.counting.push(Counted::Fill(FillCount {
-                  tree,
-                  ty: expected.ty,
-                  judged: expected.rebuilt,
-                  owned: self.owned(field, tree),
-                }));
-              }
-            }
-          }
-        }
+        self.count_object(count, def, first, tree, missing)?;
       }
     }
     Ok(())
+  }
+
+  /// Puts the node of `count`, which is `raw`, back, to be counted again once each constant named
+  /// under it is final, and goes through those first: where each node is a step, one for each under
+  /// it.
+  fn names_first(&mut self, count: NodeCount, raw: RawNode) -> Result<(), Count> {
+    let NodeCount { node, .. } = count;
+    if self.pays() && !self.charge(raw.after.saturating_sub(node).saturating_sub(1)) {
+      return Err(Count::Past);
+    }
+    self.counting.push(Counted::Node(NodeCount {
+      paid: true,
+      names: Names::Final,
+      ..count
+    }));
+    self.counting.push(Counted::Names(NamesCount {
+      next: node.saturating_add(1),
+      after: raw.after,
+    }));
+    Ok(())
+  }
+
+  /// What `node`, of the class `class` against `ty` in a tree that leans on types' defaults, leaves
+  /// to one that there is none of: an object literal, the first such field; a path that names a
+  /// type for its own default, the type.
+  fn leaves_out(&mut self, node: u32, class: Class, ty: Option<TyId>) -> Result<Leaves, Count> {
+    let (object, ty) = match class {
+      Class::Object(object) => (object, ty),
+      Class::Variant(Variant { member, under, .. }) => {
+        let held = self.builder.intern_nullness(member, true);
+        match under {
+          Under::Own => return self.missing_own(held).map_err(unbuilt_count),
+          Under::Fields(object) => (object, Some(held)),
+          // Counted as a node of its own.
+          Under::Value(_) | Under::Same => return Ok(Leaves::Nothing),
+        }
+      }
+      _ => return Ok(Leaves::Nothing),
+    };
+    let ObjectClass { def, first } = object;
+    // A OneOf input object keeps its own rule.
+    let Some(ty) = ty.filter(|_: &TyId| self.one_of.binary_search(&def).is_err()) else {
+      return Ok(Leaves::Nothing);
+    };
+    let fields = self.fields_of(node, def, first).ok_or(Count::Past)?;
+    self.first_missing(def, ty, fields).map_err(unbuilt_count)
   }
 
   /// Counts what stands under the node of `count`, one of `tree`'s written at `here`, a value of a
@@ -4330,6 +4514,17 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
     }
     Ok(())
+  }
+
+  /// Records on the judged frame on top that `node`, one of `tree`'s, is a value of more than one
+  /// member of a union, as `tie` says: what a report of the count says in its help.
+  fn record_tie(&mut self, node: u32, tree: RawTree, tie: Tie) {
+    self.record_mismatch(SuffixedMismatch {
+      node,
+      source: tree.source,
+      expected: Some(tie.union),
+      context: MismatchContext::Tie(tie),
+    });
   }
 
   /// Counts what the node of `count`, an object literal of `tree` against `def`, an input object,
@@ -4759,7 +4954,8 @@ impl<'p> Coercion<'_, 'p, '_> {
       let Some(ident) = slot.ident else {
         continue;
       };
-      if charged && !self.charge(dense(self.rendered_len(ident).div_ceil(RENDERED))) {
+      if !own && !self.charge(self.rendering(ident.ident)) {
+        self.held.truncate(start as usize);
         return Err(Count::Past);
       }
       if own && slot.given {
@@ -5047,6 +5243,40 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
+  /// What `node`, which `read` reads and which stands for a list of `element`, is read at: the type
+  /// under every level of list, or the list that the type written before it is.
+  fn lone_levels(&mut self, node: u32, read: TreeRead, element: TyId) -> Result<LoneLevels, Stop> {
+    if let Some(head) = self.head_of(node)
+      && let Some(written) = self.head_ty(head, read)?
+      && self.is_list(written)
+    {
+      let mut depth: u32 = 0;
+      let mut at = element;
+      loop {
+        self.types.tick();
+        if self.same_type(written, at) {
+          return Ok(LoneLevels {
+            depth,
+            under: Some(at),
+          });
+        }
+        match self.builder.ty_shape(at) {
+          Some(Shape::List(under)) if under < at => {
+            depth = depth.saturating_add(1);
+            at = under;
+          }
+          _ => break,
+        }
+      }
+    }
+    let ListLevels {
+      depth,
+      element: under,
+    } = self.list_levels(element);
+    Ok(LoneLevels {
+      depth,
+      under: (!self.is_list(under)).then_some(under),
+    })
   }
 
   /// How many levels of list `ty` is before its element is no list, and the type under them: 0
@@ -5598,12 +5828,37 @@ impl<'p> Coercion<'_, 'p, '_> {
           from,
           entries,
         }) => self.close_object(object, from, entries),
+        Task::CloseVariant(close) => self.close_variant(close),
+        Task::Value(write) => self.write_value(write),
       }
     }
     let value = self.items.get(base).copied();
     self.items.truncate(base);
     self.idents.truncate(base);
     value
+  }
+
+  /// Gives a value of a union or of an interface, as `close` says, the row made since it opened, if
+  /// any: it is told apart, in a set or among a map's keys, by what it holds and its member.
+  fn close_variant(&mut self, close: CloseVariantTask) {
+    let CloseVariantTask {
+      value,
+      member,
+      index,
+      from,
+    } = close;
+    let held = self.items.get(from).copied();
+    let ident = self
+      .idents
+      .get(from)
+      .and_then(|held: &Identity| held.ident)
+      .map(|ident: MemberIdent| ident.within(member));
+    self.builder.set_variant(value, member, index, held);
+    self.items.truncate(from);
+    self.idents.truncate(from);
+    if let Some(own) = self.idents.last_mut() {
+      own.ident = ident;
+    }
   }
 
   /// Makes the row of `making`'s node, as it says, and pushes what it holds: the row's id goes to
@@ -5622,11 +5877,26 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return;
     };
-    let source = tree.source;
-    let at = Location::new(source, raw.span);
-    let id = self.push(at, mode, node);
-    if let Some(ty) = ty {
-      self.builder.set_value_ty(id, ty);
+    let Some(tree) = self.raw_tree(read) else {
+      return;
+    };
+    let at = At {
+      node,
+      read,
+      ty,
+      forbid,
+      headed,
+      trial: false,
+      opens,
+    };
+    let mut class = self.classify(at);
+    if let Class::Waits(key) = class {
+      debug_assert!(
+        mode.written(),
+        "a copy makes what its count read: the member was chosen there"
+      );
+      self.count(FrameKey::Choice(key), false);
+      class = self.classify(at);
     }
     // A constant's use makes the rows of its value, and a node that does not fit is reported with
     // its one row.
@@ -5754,7 +6024,7 @@ impl<'p> Coercion<'_, 'p, '_> {
               self.give(id, scalar);
             }
             if let Some(last) = self.idents.last_mut() {
-              last.ident = ident;
+              last.ident = ident.map(MemberIdent::of);
             }
           }
           Err(refused) => self.refuse(refused, tree, ty, mode),
@@ -6068,6 +6338,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       Held::Map => 2,
       Held::List | Held::Set => 1,
     };
+    let mut entries: Vec<(MemberIdent, u32)> = Vec::new();
     let mut at = from;
     while let Some(&Identity { ident, node }) = self.idents.get(at) {
       self.types.tick();
@@ -6843,81 +7114,21 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.entries.truncate(entries);
   }
 
-  /// What `kind` is made against `ty`, told by the two and, for a type that names type parameters,
-  /// by the walk's definition: no literal is read.
-  fn classify(&self, kind: RawKind, ty: Option<TyId>) -> Class {
-    // Asked before the type, so that no type that keeps a literal as written keeps the text of a
-    // value lowering refused whole. A refused node nested in a list a custom scalar keeps whole is
-    // never asked about: the list's text is kept with it, a suffixed integer of an unavailable
-    // width or an interim form among it, and lowering has reported that node. One nested in a list
-    // a `bytes` value reads is met by that reading, unasked, and `reported_by_lowering` keeps its
-    // refusal silent.
-    if matches!(kind, RawKind::Refused) {
-      return Class::Refused;
+  /// What the named type `ty`, of `def`, takes, in a tree that leans on types' defaults when
+  /// `leans`, where an object type takes an object literal: `None` when it can take no value. A
+  /// collection is asked first: a set of its one argument, or a map from its first to its second,
+  /// the type's first argument non-null there however it is written; one of another count of
+  /// arguments, or one its own package makes both, takes no value, the collection's arity being
+  /// another rule's. A union alone may be stopped, by the budget its members are flattened within.
+  fn base(&mut self, def: DefId, ty: TyId, leans: bool) -> Result<Option<Base>, Stop> {
+    if self.builder.def_kind(def) == Some(DefKind::Union) {
+      return self.union_base(ty, leans);
     }
-    let Some(ty) = ty else {
-      return Class::NoValue;
-    };
-    let builder: &ModelBuilder = &*self.builder;
-    if !builder.ty_closed(ty) {
-      // Only an instantiation can judge a value of a type that names type parameters, but a whole
-      // `null` fits none where every one of them makes the type non-null, as `never_null` says:
-      // written or copied, it is one unresolved row, refused where it is written.
-      //
-      // `never_null` reads the walk's definition, `self.owner`, through `forced`, so a class here
-      // is told by the kind, the type and that definition. The counts and verdicts kept by tree
-      // and type alone hold all the same under the current scoping: a type that names a
-      // definition's parameter is met only while the walk is in that definition; the check at
-      // each instantiation reads closed types alone; and no member is written with a
-      // collection's parameter, a scalar having no member.
-      let never = matches!(kind, RawKind::Null) && self.never_null(ty);
-      return if never {
-        Class::NotNull
-      } else {
-        Class::NoValue
-      };
-    }
-    let class = match builder.ty_shape(ty) {
-      Some(Shape::Named(def)) => match (self.base(def, ty), kind) {
-        (Some(Base::Object(def)), RawKind::Object(first)) => {
-          Class::Object(ObjectClass { def, first })
-        }
-        (Some(Base::Set(element)), RawKind::Set) => Class::Set(element),
-        (Some(Base::Map(types)), RawKind::Map) => Class::Map(types),
-        // An extern collection under the switch keeps any literal but a collection literal as
-        // written: `null` is told below, as for every class, and the other collection's literal
-        // falls to the next arm and stays refused. It follows the two arms that take a
-        // collection's own literal, so that those are never kept as written.
-        (Some(Base::Set(_) | Base::Map(_)), _)
-          if !matches!(kind, RawKind::Set | RawKind::Map)
-            && self.as_written.binary_search(&def).is_ok() =>
-        {
-          Class::Leaf(Base::Kept)
-        }
-        (Some(base), _) => Class::Leaf(base),
-        (None, _) => return Class::NoValue,
-      },
-      Some(Shape::List(element)) => match kind {
-        RawKind::List => Class::List(element),
-        _ => Class::Lone(element),
-      },
-      Some(Shape::Param(_) | Shape::Unresolved) | None => return Class::NoValue,
-    };
-    if matches!(kind, RawKind::Null) {
-      return if builder.ty_non_null(ty) {
-        Class::NotNull
-      } else {
-        Class::Null
-      };
-    }
-    class
+    Ok(self.plain_base(def, ty, leans))
   }
 
-  /// What the named type `ty`, of `def`, takes: `None` when it can take no value. A collection is
-  /// asked first: a set of its one argument, or a map from its first to its second, the type's
-  /// first argument non-null there however it is written; one of another count of arguments, or
-  /// one its own package makes both, takes no value, the collection's arity being another rule's.
-  fn base(&self, def: DefId, ty: TyId) -> Option<Base> {
+  /// What [`base`](Self::base) answers for a definition that is no union.
+  fn plain_base(&self, def: DefId, ty: TyId, leans: bool) -> Option<Base> {
     if let Some(collection) = self.builder.def_collection(def) {
       if self.both.binary_search(&def).is_ok() {
         return None;
@@ -8110,9 +8321,9 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// The wrong-type help for a judged count `key` whose failure met a suffixed number mismatch, if
-  /// any.
-  fn suffixed_mismatch_help(&self, key: CountKey) -> Option<String> {
+  /// The help for a judged count `key` whose failure met a suffixed number mismatch, or a value of
+  /// more than one member of a union, if any.
+  fn suffixed_mismatch_help(&mut self, key: Reading) -> Option<String> {
     let mismatch = *self.mismatches.get(&key)?;
     let raw = self.raw.nodes.get(mismatch.node as usize).copied()?;
     let actual = self.literal_suffix(mismatch.node, mismatch.source)?;
@@ -8326,6 +8537,35 @@ impl<'p> Coercion<'_, 'p, '_> {
       return;
     }
     let at = Location::new(source, raw.span);
+    if let Why::Collision(collision) = refused.why {
+      self.report_collision(at, collision);
+      return;
+    }
+    match refused.why {
+      Why::Tie(tie) => {
+        self.report_tie(at, refused.node, tree, tie);
+        return;
+      }
+      Why::NameTie(tie) => {
+        self.report_name_tie(at, refused.node, tie);
+        return;
+      }
+      Why::Disagree(disagree) => {
+        self.report_disagree(source, disagree);
+        return;
+      }
+      Why::Collides(Collides { node, collision }) => {
+        if let Some(name) = self.raw.nodes.get(node as usize).copied() {
+          self.report_collision(Location::new(source, name.span), collision);
+        }
+        return;
+      }
+      _ => {}
+    }
+    if let Why::Nameless(head) = refused.why {
+      self.report_nameless(head, tree, ty);
+      return;
+    }
     // A `resource-limit` is said once for each place and kind of limit.
     let spent = match refused.why {
       Why::Costly(_) => Some(Spent::ValueSteps),
@@ -8747,12 +8987,20 @@ fn unbuilt_count(stop: Stop) -> Count {
   }
 }
 
-/// The key at `position` of `keyed`, its run of `keys`: none past either.
-fn key_at<'k>(keys: &'k [u8], keyed: &[Keyed], position: usize) -> &'k [u8] {
-  keyed
-    .get(position)
-    .and_then(|keyed: &Keyed| keys.get(keyed.key.start as usize..keyed.key.end as usize))
-    .unwrap_or_default()
+/// Resolves `keyed[position]` into a zero-copy [`MemberKey`] without copying large payloads.
+fn member_key_at<'k>(
+  key_bytes: &'k [u8],
+  keyed: &[Keyed],
+  builder: &'k ModelBuilder,
+  magnitudes: &'k [u8],
+  position: usize,
+) -> MemberKey<'k> {
+  MemberKey {
+    member: keyed.get(position).and_then(|keyed: &Keyed| keyed.member),
+    key: key_slice_at(key_bytes, keyed, builder, magnitudes, position),
+  }
+}
+
 /// The canonical bytes of `keyed[position]`, borrowed.
 fn key_slice_at<'k>(
   key_bytes: &'k [u8],

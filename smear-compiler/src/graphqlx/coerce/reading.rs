@@ -242,6 +242,15 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
+  /// `read` with what [`env_at`](Self::env_at) keeps for `node`: what is kept of the node, and is
+  /// read again by whoever fills it, is kept by this.
+  pub(super) fn read_at(&self, node: u32, read: TreeRead) -> TreeRead {
+    TreeRead {
+      env: self.env_at(node, read),
+      ..read
+    }
+  }
+
   /// The tree that `read` reads.
   pub(super) fn raw_tree(&self, read: TreeRead) -> Option<RawTree> {
     self.raw.trees.get(read.tree as usize).copied()

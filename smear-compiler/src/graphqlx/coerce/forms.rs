@@ -68,6 +68,15 @@ pub(super) enum PathNames {
   Stopped(Stop),
 }
 
+/// What a path is asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wanting {
+  /// An object type, or an alias, which may be of one: what stands for an interface.
+  Object,
+  /// A type of any kind: a union's member.
+  Member,
+}
+
 /// A type a path names: [`PathNames::Type`]'s payload.
 #[derive(Clone, Copy)]
 pub(super) struct NamedType {
@@ -291,6 +300,22 @@ impl<'p> Coercion<'_, 'p, '_> {
       self.bare_type(def, at, Door::Silent)?
     };
     Ok(ty.map(|ty: TyId| NamedType { def, ty }))
+  }
+
+  /// Whether `def` is a type, or an alias of one.
+  fn is_type(&self, def: DefId) -> bool {
+    match self.builder.def_kind(def) {
+      Some(
+        DefKind::Scalar
+        | DefKind::Object
+        | DefKind::Interface
+        | DefKind::Union
+        | DefKind::Enum
+        | DefKind::InputObject
+        | DefKind::Alias,
+      ) => true,
+      Some(DefKind::Directive | DefKind::Constant) | None => false,
+    }
   }
 
   /// Lists what the path at `row` of `tree` makes, which names `named` and stands for a value of an
@@ -623,6 +648,32 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// What `path`, one of `tree`'s, names as a type, in silence.
   pub(super) fn type_in_silence(&self, path: RawPath, tree: RawTree) -> Resolved {
     self.resolved_in_silence(tree, path, spelled(&*self.builder, &self.raw, path, tree))
+  }
+
+  /// What the segments but the last of `path`, one of `tree`'s, name as a type, in silence: nothing
+  /// for a path of one.
+  pub(super) fn prefix_in_silence(&self, path: RawPath, tree: RawTree) -> Resolved {
+    let mut spelled = spelled(&*self.builder, &self.raw, path, tree);
+    spelled.segments.pop();
+    if spelled.segments.is_empty() {
+      return Resolved::Unresolved;
+    }
+    self.resolved_in_silence(tree, path, spelled)
+  }
+
+  /// What `spelled`, segments of `path`, one of `tree`'s, name as a type, in silence.
+  fn resolved_in_silence(&self, tree: RawTree, path: RawPath, spelled: Spelled<'_>) -> Resolved {
+    let Spelled { segments, param } = spelled;
+    let request = Request {
+      module: tree.module,
+      source: SourceId::new(tree.source),
+      wanted: Wanted::Type,
+      position: Position::Type,
+      params: param.as_slice(),
+    };
+    self
+      .scopes
+      .resolve_segments_silent(&*self.builder, &request, path.root, &segments)
   }
 
   /// The tree the node `node` is of: each tree's nodes follow those of the tree before it.
