@@ -27,9 +27,8 @@ use smear_lexer::{
   tokora::error::UnexpectedEnd,
 };
 use tokora::{
-  Lexer, SimpleSpan as Span,
+  SimpleSpan as Span,
   diagnostic::{Code, Diagnose, Label, Location, PathSegment, Severity},
-  emitter::FromUnclosed,
   error::{
     FullContainer, MaybeTerminal, MissingSyntax, MissingToken, SeparatedError, TooFew, TooMany,
     Unclosed as TokoraUnclosed, UnexpectedEot, UnexpectedToken as TokUnexpectedToken,
@@ -1397,16 +1396,6 @@ impl<S, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<usize, Lang, Set>
     } else {
       GraphqlError::unexpected_end_of_input(span)
     }
-  }
-}
-
-impl<'inp, S, L, Lang: ?Sized> FromUnclosed<'inp, L, Lang> for GraphqlErrors<S>
-where
-  L: Lexer<'inp, Span = Span>,
-{
-  #[inline]
-  fn from_unclosed<Delimiter>(err: TokoraUnclosed<Delimiter, Span, Lang>) -> Self {
-    err.into()
   }
 }
 

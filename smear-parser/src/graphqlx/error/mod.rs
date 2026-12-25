@@ -18,9 +18,8 @@ use smear_lexer::{
   },
 };
 use tokora::{
-  Lexer, SimpleSpan as Span,
+  SimpleSpan as Span,
   diagnostic::{Code, Diagnose, Label, Location, PathSegment, Severity},
-  emitter::FromUnclosed,
   error::{
     FullContainer, MaybeTerminal, MissingSyntax, MissingToken, NonAssociativeChain, PrattStackFull,
     SeparatedError, TooFew, TooMany, Unclosed as TokoraUnclosed, UnexpectedEoLhs, UnexpectedEoRhs,
@@ -1032,16 +1031,6 @@ fn missing_operand<S>(offset: usize, terminal: bool) -> GraphqlxError<S> {
     GraphqlxError::terminal_end_of_input(span)
   } else {
     GraphqlxError::maybe_unexpected_token(None, Expectation::ConstInputValue, span)
-  }
-}
-
-impl<'inp, S, L, Lang: ?Sized> FromUnclosed<'inp, L, Lang> for GraphqlxErrors<S>
-where
-  L: Lexer<'inp, Span = Span>,
-{
-  #[inline]
-  fn from_unclosed<Delimiter>(err: TokoraUnclosed<Delimiter, Span, Lang>) -> Self {
-    err.into()
   }
 }
 

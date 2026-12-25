@@ -385,6 +385,14 @@ use core::{
 
 use std::{alloc::Global, boxed::Box, rc::Rc, sync::Arc, vec::Vec};
 
+use smear_lexer::tk::{
+  Context,
+  alloc::NewIn,
+  combinator::repetition::{Allocated, Capacity, DelimiterHandler, SeparatorHandler},
+  input::{Sp, Tok},
+};
+use tokora::span::Spanned;
+
 mod sealed {
   /// Closes [`Nestable`](super::Nestable) to this crate.
   ///
@@ -1628,10 +1636,9 @@ impl<C> Held<C> for Owned<C> {
 /// A container whose release is a loop rather than a descent.
 ///
 /// **Every trait it implements answers as `Vec`'s does.** It derefs to a slice, collects from an
-/// iterator, compares, hashes, clones and prints the same, and tokora's `Container` and
-/// `DelimiterHandler` get the same answers `Vec` gives them, `max_capacity` included. The one
-/// thing it adds is the [`Drop`] that keeps a value nested through this crate's own carriers from
-/// taking the process with it, however deep it is.
+/// iterator, compares, hashes, clones and prints the same, and tokora's repetitions fill it as they
+/// fill a `Vec`. The one thing it adds is the [`Drop`] that keeps a value nested through this crate's
+/// own carriers from taking the process with it, however deep it is.
 ///
 /// It is not `Vec`'s whole *surface*, and that is the weaker claim to make. There is no
 /// `DerefMut`, no `AsMut`, no `Extend`, no `PartialOrd`, no cross-type `PartialEq`, and no
@@ -1886,31 +1893,16 @@ impl<T: Nestable<Alloc = A> + core::hash::Hash, A: Allocator> core::hash::Hash f
   }
 }
 
-/// A `Vec`'s own behaviour: a delimiter is the *combinator's* business, not the container's.
-impl<'inp, L, T: Nestable<Alloc = A>, A: Allocator> tokora::parse::DelimiterHandler<'inp, L>
-  for Nested<T, A>
-{
-  #[inline(always)]
-  fn on_open_delimiter(&mut self, _open: tokora::span::Spanned<L::Token, L::Span>)
-  where
-    L: tokora::Lexer<'inp>,
-  {
-  }
-
-  #[inline(always)]
-  fn on_close_delimiter(&mut self, _close: tokora::span::Spanned<L::Token, L::Span>)
-  where
-    L: tokora::Lexer<'inp>,
-  {
-  }
-}
-
-/// So the parser's `collect_with` can accumulate straight into this container.
+/// So that a repetition of tokora's collects straight into this container, with the memory that the
+/// parse's context names.
 impl<T: Nestable<Alloc = A>, A: Allocator> tokora::container::Container<T> for Nested<T, A> {
+  /// Hands `item` back when its allocator has no memory for it.
   #[inline]
   fn push(&mut self, item: T) -> Result<(), T> {
-    self.push(item);
-    Ok(())
+    match &mut self.elements {
+      Some(elements) => tokora::container::Container::push(elements, item),
+      None => unreachable!("a live `Nested` always holds its elements"),
+    }
   }
 
   #[inline]
@@ -1933,14 +1925,46 @@ impl<T: Nestable<Alloc = A>, A: Allocator> tokora::container::Container<T> for N
   ///
   /// Not `Vec::capacity`. That is what is currently *allocated*, and this container grows past it
   /// on the next push — so reporting it as a maximum says a fresh [`Nested::empty`] is full, and
-  /// says something different again after every reallocation. tokora reads this in exactly one
-  /// place, to name the bound in a `FullContainer` diagnostic **after** a push was refused, and a
-  /// push here is never refused; but the method is public on a public type, and a wrong answer
-  /// that no caller happens to read is still a wrong answer.
+  /// says something different again after every reallocation.
   #[inline]
   fn max_capacity(&self) -> usize {
     usize::MAX
   }
+}
+
+/// A push that is refused is the end of the memory, and stops the parse.
+impl<T: Nestable<Alloc = A>, A: Allocator> Capacity for Nested<T, A> {
+  type Room = Allocated;
+}
+
+impl<T: Nestable<Alloc = A>, A: Allocator> NewIn<A> for Nested<T, A> {
+  #[inline]
+  fn new_in(alloc: A) -> Self {
+    Self::empty_in(alloc)
+  }
+}
+
+/// As a `Vec`, it does not look at the separators between its elements.
+impl<'inp, C: Context<'inp>, T: Nestable<Alloc = A>, A: Allocator> SeparatorHandler<'inp, C>
+  for Nested<T, A>
+{
+  const OBSERVES_SEPARATORS: bool = false;
+
+  #[inline(always)]
+  fn on_separator(&mut self, _: Spanned<Tok<'inp, C>, Sp<'inp, C>>) {}
+}
+
+/// Nor at the marks around them.
+impl<'inp, C: Context<'inp>, T: Nestable<Alloc = A>, A: Allocator> DelimiterHandler<'inp, C>
+  for Nested<T, A>
+{
+  const OBSERVES_DELIMITERS: bool = false;
+
+  #[inline(always)]
+  fn on_open_delimiter(&mut self, _: Spanned<Tok<'inp, C>, Sp<'inp, C>>) {}
+
+  #[inline(always)]
+  fn on_close_delimiter(&mut self, _: Spanned<Tok<'inp, C>, Sp<'inp, C>>) {}
 }
 
 /// The owned pointer a [`Nest`] holds, and the two operations the release needs from it.

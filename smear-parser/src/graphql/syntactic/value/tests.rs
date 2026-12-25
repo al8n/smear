@@ -1131,3 +1131,26 @@ fn const_value_matches_frozen_verdicts() {
     );
   }
 }
+
+/// A grammar of one's own collects values into the list that the tree keeps them in.
+#[test]
+fn a_repetition_fills_the_trees_own_list() {
+  use smear_lexer::tk::{ParseInput as _, combinator::until};
+
+  use crate::value::Nested;
+
+  fn values<'inp>(
+    inp: &mut GraphqlInput<'inp, StrCtx<'inp>>,
+  ) -> PResult<'inp, Nested<InputValue<&'inp str>>, StrCtx<'inp>> {
+    let value = |inp: &mut GraphqlInput<'inp, StrCtx<'inp>>| InputValue::graphql(inp);
+    value
+      .repeated_while(until(SyntacticTokenKind::RBracket))
+      .delimited_by_brackets()
+      .collect()
+      .parse_input(inp)
+  }
+
+  let values = drive_str(values, "[1 [2 3] {a: 4}]").expect("a list of values");
+  assert_eq!(values.len(), 3);
+  assert!(matches!(values.last(), Some(InputValue::Object(_))));
+}
