@@ -19,22 +19,22 @@ use crate::graphqlx::raw::Radix;
 
 /// An integer literal as scanned, before it is converted.
 #[derive(Clone, Copy)]
-pub(super) struct Scanned {
+pub(crate) struct Scanned {
   /// Whether it is written with `-`.
-  pub(super) negative: bool,
+  pub(crate) negative: bool,
   /// How many digits it has after its leading zeros: `_` is no digit.
-  pub(super) significant: u64,
+  pub(crate) significant: u64,
 }
 
 /// What a literal reads as where a float is expected.
 #[derive(Clone, Copy)]
-pub(super) struct Float {
+pub(crate) struct Float {
   /// The nearest `f64`, when it is finite.
-  pub(super) value: Option<f64>,
+  pub(crate) value: Option<f64>,
   /// The nearest `f32`, rounded once from the exact value and never from the `f64`, when it is
   /// finite: when the exact value is below `0x1.ffffffp127` in magnitude, the least that `f32`
   /// rounds to infinity, which is to say in `f32`'s range.
-  pub(super) single: Option<f32>,
+  pub(crate) single: Option<f32>,
 }
 
 /// How many values a digit of `radix` takes.
@@ -113,7 +113,7 @@ fn body(text: &[u8], radix: Radix) -> Option<SignedDigits<'_>> {
 /// Scans `text`, an integer literal of `radix` as the lexer spells it: an optional `-`, its
 /// radix's prefix, then digits and `_`. `None` when the prefix is missing, when no digit is
 /// written, or when a byte is neither a digit of the radix nor `_`.
-pub(super) fn scan(text: &[u8], radix: Radix) -> Option<Scanned> {
+pub(crate) fn scan(text: &[u8], radix: Radix) -> Option<Scanned> {
   let SignedDigits { negative, digits } = body(text, radix)?;
   let mut any = false;
   let mut significant: u64 = 0;
@@ -390,7 +390,7 @@ pub(super) fn fits(negative: bool, bits: u64, power: bool, signed: bool, width: 
 /// `str::parse` as an `f64` and, apart, as an `f32`, each rounded once from the literal. The
 /// literal is not handed to `str::parse` as written, which misreads a written exponent past
 /// 655 359 that the literal's digits offset. `None` for a text that is no decimal float.
-pub(super) fn decimal_float(text: &[u8]) -> Option<Float> {
+pub(crate) fn decimal_float(text: &[u8]) -> Option<Float> {
   let mut buffer = [0; NORMALIZED_FLOAT_LEN];
   let spelled = match normalize_decimal_float(text, &mut buffer)? {
     DecimalFloat::Spelled(spelled) => spelled,

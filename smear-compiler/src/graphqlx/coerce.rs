@@ -562,7 +562,7 @@ mod derived;
 mod expr;
 mod forms;
 mod generic_defaults;
-mod number;
+pub(super) mod number;
 mod reading;
 mod spelling;
 
