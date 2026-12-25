@@ -7,23 +7,52 @@
   feature = "proto"
 ))]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use smear::{
   analysis::graphqlx::{
     Analysis, DefId, DefKind, Diagnostic, DiagnosticKind, Diagnostics, IntValue, IntegerProvider,
     Layout, Limits, Lowered, Lowering, Member, MemberId, Model, Options, Package, Primitive,
-    SourceFile, Stands, Tier, TyId, TyKind, ValueId, ValueKind, analyze, union_member_key,
+    SourceFile, Stands, Tier, TyId, TyKind, ValueId, ValueKind, analyze, analyze_with,
+    union_member_key,
   },
   diagnostic::{Diagnose, Label, Location},
+  lexer::{
+    limits::{MAX_NESTING_DEPTH, SyntacticLimits},
+    tokora::{Parse as _, Parser},
+  },
+  parser::{
+    graphql::{
+      GraphQL,
+      ast::TypeSystemDocument,
+      error::GraphqlErrors,
+      syntactic::{GraphqlLexer, type_system_document},
+    },
+    graphqlx::Syntactic,
+  },
   proto::coerce::{Build, Coerced, Input, Literal, LiteralKind, Refusal, coerce_literal},
   validator::{
     Schema,
-    schema::{DefaultValue, FieldDef, InputValueDef, PackedType, TypeId},
+    schema::{
+      DefaultValue, Deprecation, EnumValueMeta, FieldDef, FieldMeta, InputValueDef, InputValueMeta,
+      PackedType, RootOperation, SchemaErrors, Sym, TypeDef, TypeId, TypeKind,
+    },
   },
 };
 
 const UNSUPPORTED: &str = DiagnosticKind::UnsupportedInGraphql.code().as_str();
+const RESOURCE_LIMIT: &str = DiagnosticKind::ResourceLimit.code().as_str();
+const MARKET: &str = include_str!("goldenlowered/market.graphqlx");
+const INPUTS_EXAMPLE: &str = r#"
+const PAGE: i32 = 20
+type Key = u64
+input ByName { name: string!  exact: bool! = true }
+union Find = Key | ByName | [Key!]
+type Query {
+  find(by: Find!, first: i32! = PAGE): Int
+  top(like: Find = ByName { name: "tea" }, stock: HashMap<string, u16!> = map!{"tea" => 3}): Int
+}
+"#;
 
 const BY_NAME: &str = "input ByName { name: string! exact: bool! = true }";
 const FIND: &str = "type Key = u64 union Find = Key | ByName | [Key!] \
@@ -1285,16 +1314,7 @@ fn two_instantiations_have_a_default_each() {
 /// The example of a whole schema: what its inputs hold, their defaults and the places of these.
 #[test]
 fn a_schema_s_inputs_are_written_whole() {
-  let source = r#"
-const PAGE: i32 = 20
-type Key = u64
-input ByName { name: string!  exact: bool! = true }
-union Find = Key | ByName | [Key!]
-type Query {
-  find(by: Find!, first: i32! = PAGE): Int
-  top(like: Find = ByName { name: "tea" }, stock: HashMap<string, u16!> = map!{"tea" => 3}): Int
-}
-"#;
+  let source = INPUTS_EXAMPLE;
   let expected = r#"input ByName {
   name: String!
   exact: Boolean! = true
@@ -1366,13 +1386,28 @@ enum Held {
   Untold,
 }
 
-/// How many defaults were compared, and what they held.
+/// How many defaults were compared, how many absent defaults were verified, what they held, and
+/// how many items were passed over by reason.
 #[derive(Debug, Default)]
 struct Met {
-  /// How many were compared.
+  /// Non-open defaults whose coerced executor value matched the model's value.
   compared: usize,
-  /// How many have a type that names a type parameter, whose value the model does not hold.
-  open: usize,
+  /// Non-omitted arguments and input fields verified to have no default on either side.
+  checked_absent: usize,
+  /// Defaults whose written type names a type parameter (presence checked both ways; value
+  /// comparison skipped because the model holds only the source literal).
+  skipped_open: usize,
+  /// Custom scalar literals (`ValueKind::Literal`) passed over in value comparison.
+  skipped_custom_scalar: usize,
+  /// Union variants whose member occurrence names a type parameter (`union_member_key` is `None`),
+  /// passed over in value comparison.
+  skipped_open_union_member: usize,
+  /// Filled input-object fields skipped because `without` left the field out.
+  skipped_omitted_fields: usize,
+  /// Omitted input fields and arguments confirmed absent from the lowered schema.
+  skipped_omitted_input_members: usize,
+  /// Omitted output fields confirmed absent from the lowered schema.
+  skipped_omitted_output_fields: usize,
   /// How many values of each kind they held.
   kinds: BTreeMap<&'static str, usize>,
 }
@@ -1456,177 +1491,376 @@ fn definition(model: &Model, mut ty: TyId) -> DefId {
   }
 }
 
-/// The value `id`, without the fields that `is_left_out` answers for.
-fn held(model: &Model, id: ValueId, is_left_out: &dyn Fn(MemberId) -> bool, met: &mut Met) -> Held {
-  let value = model.value(id);
-  let list = |items: &[ValueId], met: &mut Met| -> Held {
-    Held::List(
-      items
-        .iter()
-        .map(|&item: &ValueId| held(model, item, is_left_out, met))
-        .collect(),
-    )
-  };
-  match value.kind() {
-    ValueKind::Null => {
-      met.note("null");
-      Held::Null
-    }
-    ValueKind::Bool(is) => {
-      met.note("bool");
-      Held::Boolean(is)
-    }
-    ValueKind::Char(ch) => {
-      met.note("char");
-      Held::Text(String::from(ch))
-    }
-    ValueKind::String(text) => {
-      met.note("string");
-      Held::Text(String::from(text))
-    }
-    ValueKind::Bytes(octets) => {
-      met.note("bytes");
-      Held::Octets(octets.to_vec())
-    }
-    ValueKind::Int(int) => {
-      met.note("int");
-      let def = definition(model, value.ty());
-      if def == model.builtins().id() {
-        return Held::Text(digits(int));
-      }
-      let Some(Primitive::Int(primitive)) = model.def(def).intrinsic() else {
-        panic!("an integer stands at an integer or an `id`");
-      };
-      let (graphql, double) = if primitive.is_signed() {
-        (32, 54)
-      } else {
-        (31, 53)
-      };
-      if primitive.width() <= graphql {
-        return Held::Int(digits(int).parse().expect("`Int` holds it"));
-      }
-      Held::Wide {
-        scalar: model.def(def).name().to_uppercase(),
-        digits: digits(int),
-        quoted: primitive.width() > double,
-      }
-    }
-    ValueKind::Float(float) => {
-      met.note("float");
-      match model.def(definition(model, value.ty())).intrinsic() {
-        Some(Primitive::F32) => Held::Single(float.to_f64() as f32),
-        _ => Held::Float(float.to_f64()),
-      }
-    }
-    ValueKind::Enum(of) => {
-      met.note("enum");
-      Held::Name(String::from(model.member(of.value()).name()))
-    }
-    ValueKind::List(items) => {
-      met.note("list");
-      list(items, met)
-    }
-    ValueKind::Set(items) => {
-      met.note("set");
-      list(items, met)
-    }
-    ValueKind::Map(entries) => {
-      met.note("map");
-      let mut found: Vec<Held> = Vec::new();
-      for &(key, value) in entries {
-        found.push(Held::Object(BTreeMap::from([
-          (String::from("key"), held(model, key, is_left_out, met)),
-          (String::from("value"), held(model, value, is_left_out, met)),
-        ])));
-      }
-      Held::List(found)
-    }
-    ValueKind::Object(entries) => {
-      met.note("object");
-      let mut found: BTreeMap<String, Held> = BTreeMap::new();
-      for entry in entries {
-        if !is_left_out(entry.field()) {
-          found.insert(
-            String::from(model.member(entry.field()).name()),
-            held(model, entry.value(), is_left_out, met),
-          );
-        }
-      }
-      Held::Object(found)
-    }
-    ValueKind::Variant(variant) => {
-      met.note("variant");
-      let inner = variant.value().expect("a value of a member");
-      let under = held(model, inner, is_left_out, met);
-      if matches!(model.value(inner).kind(), ValueKind::Variant(_)) {
-        return under;
-      }
-      let at = variant.index().expect("a union's") as usize;
-      let member = model
-        .def(definition(model, value.ty()))
-        .union_members()
-        .get(at)
-        .copied()
-        .expect("one of the members");
-      match union_member_key(model, member) {
-        Some(key) => Held::Object(BTreeMap::from([(key, under)])),
-        None => Held::Untold,
-      }
-    }
-    ValueKind::Literal(_) => {
-      met.note("literal");
-      Held::Untold
-    }
-    other => panic!("no input holds {other:?}"),
-  }
+/// An open container being assembled while reading a model value without recursion.
+enum BuildFrame {
+  /// A list or set waiting for `remaining` elements.
+  List { items: Vec<Held>, remaining: usize },
+  /// A map waiting for `remaining_pairs` key-value pairs.
+  Map {
+    entries: Vec<Held>,
+    pending_key: Option<Held>,
+    remaining_pairs: usize,
+  },
+  /// An input object whose remaining field names stand in reverse order so `pop` matches the value
+  /// stack.
+  Object {
+    fields: BTreeMap<String, Held>,
+    names: Vec<String>,
+  },
+  /// A union variant wrapping its inner value under `key`.
+  Variant { key: String },
 }
 
-/// Whether `tree` is what an executor should have of `held`.
-fn agrees(held: &Held, tree: &Tree) -> bool {
-  match (held, tree) {
-    (Held::Untold, _) | (Held::Null, Tree::Null) => true,
-    (Held::Int(int), Tree::Int(given)) => int == given,
-    (Held::Float(float), Tree::Float(given)) => float.to_bits() == given.to_bits(),
-    (Held::Single(float), Tree::Float(given)) => float.to_bits() == (*given as f32).to_bits(),
-    (Held::Text(text), Tree::String(given)) | (Held::Name(text), Tree::Name(given)) => {
-      text == given
+/// The value `root`, without the fields that `is_left_out` answers for, walked iteratively.
+fn held(
+  model: &Model,
+  root: ValueId,
+  is_left_out: &dyn Fn(MemberId) -> bool,
+  met: &mut Met,
+) -> Held {
+  let mut pending: Vec<ValueId> = vec![root];
+  let mut frames: Vec<BuildFrame> = Vec::new();
+  while let Some(id) = pending.pop() {
+    let value = model.value(id);
+    let mut current = match value.kind() {
+      ValueKind::Null => {
+        met.note("null");
+        Held::Null
+      }
+      ValueKind::Bool(is) => {
+        met.note("bool");
+        Held::Boolean(is)
+      }
+      ValueKind::Char(ch) => {
+        met.note("char");
+        Held::Text(String::from(ch))
+      }
+      ValueKind::String(text) => {
+        met.note("string");
+        Held::Text(String::from(text))
+      }
+      ValueKind::Bytes(octets) => {
+        met.note("bytes");
+        Held::Octets(octets.to_vec())
+      }
+      ValueKind::Int(int) => {
+        met.note("int");
+        let def = definition(model, value.ty());
+        if def == model.builtins().id() {
+          Held::Text(digits(int))
+        } else {
+          let Some(Primitive::Int(primitive)) = model.def(def).intrinsic() else {
+            panic!("an integer stands at an integer or an `id`");
+          };
+          let (graphql, double) = if primitive.is_signed() {
+            (32, 54)
+          } else {
+            (31, 53)
+          };
+          if primitive.width() <= graphql {
+            Held::Int(digits(int).parse().expect("`Int` holds it"))
+          } else {
+            Held::Wide {
+              scalar: model.def(def).name().to_uppercase(),
+              digits: digits(int),
+              quoted: primitive.width() > double,
+            }
+          }
+        }
+      }
+      ValueKind::Float(float) => {
+        met.note("float");
+        match model.def(definition(model, value.ty())).intrinsic() {
+          Some(Primitive::F32) => Held::Single(float.to_f64() as f32),
+          _ => Held::Float(float.to_f64()),
+        }
+      }
+      ValueKind::Enum(of) => {
+        met.note("enum");
+        Held::Name(String::from(model.member(of.value()).name()))
+      }
+      ValueKind::List(items) => {
+        met.note("list");
+        if items.is_empty() {
+          Held::List(Vec::new())
+        } else {
+          frames.push(BuildFrame::List {
+            items: Vec::with_capacity(items.len()),
+            remaining: items.len(),
+          });
+          for &item in items.iter().rev() {
+            pending.push(item);
+          }
+          continue;
+        }
+      }
+      ValueKind::Set(items) => {
+        met.note("set");
+        if items.is_empty() {
+          Held::List(Vec::new())
+        } else {
+          frames.push(BuildFrame::List {
+            items: Vec::with_capacity(items.len()),
+            remaining: items.len(),
+          });
+          for &item in items.iter().rev() {
+            pending.push(item);
+          }
+          continue;
+        }
+      }
+      ValueKind::Map(entries) => {
+        met.note("map");
+        if entries.is_empty() {
+          Held::List(Vec::new())
+        } else {
+          frames.push(BuildFrame::Map {
+            entries: Vec::with_capacity(entries.len()),
+            pending_key: None,
+            remaining_pairs: entries.len(),
+          });
+          for &(key, val) in entries.iter().rev() {
+            pending.push(val);
+            pending.push(key);
+          }
+          continue;
+        }
+      }
+      ValueKind::Object(entries) => {
+        met.note("object");
+        let mut names: Vec<String> = Vec::new();
+        let mut values: Vec<ValueId> = Vec::new();
+        for entry in entries {
+          if is_left_out(entry.field()) {
+            met.skipped_omitted_fields += 1;
+            continue;
+          }
+          names.push(String::from(model.member(entry.field()).name()));
+          values.push(entry.value());
+        }
+        if values.is_empty() {
+          Held::Object(BTreeMap::new())
+        } else {
+          names.reverse();
+          for &val in values.iter().rev() {
+            pending.push(val);
+          }
+          frames.push(BuildFrame::Object {
+            fields: BTreeMap::new(),
+            names,
+          });
+          continue;
+        }
+      }
+      ValueKind::Variant(variant) => {
+        met.note("variant");
+        let inner = variant.value().expect("a value of a member");
+        if matches!(model.value(inner).kind(), ValueKind::Variant(_)) {
+          pending.push(inner);
+          continue;
+        }
+        let at = variant.index().expect("a union's") as usize;
+        let member = model
+          .def(definition(model, value.ty()))
+          .union_members()
+          .get(at)
+          .copied()
+          .expect("one of the members");
+        match union_member_key(model, member) {
+          Some(key) => {
+            frames.push(BuildFrame::Variant { key });
+            pending.push(inner);
+            continue;
+          }
+          None => {
+            met.skipped_open_union_member += 1;
+            Held::Untold
+          }
+        }
+      }
+      ValueKind::Literal(_) => {
+        met.note("literal");
+        met.skipped_custom_scalar += 1;
+        Held::Untold
+      }
+      other => panic!("no input holds {other:?}"),
+    };
+    loop {
+      let Some(frame) = frames.pop() else {
+        return current;
+      };
+      match frame {
+        BuildFrame::List {
+          mut items,
+          remaining,
+        } => {
+          items.push(current);
+          let remaining = remaining - 1;
+          if remaining > 0 {
+            frames.push(BuildFrame::List { items, remaining });
+            break;
+          }
+          current = Held::List(items);
+        }
+        BuildFrame::Map {
+          mut entries,
+          pending_key,
+          remaining_pairs,
+        } => {
+          if let Some(key) = pending_key {
+            entries.push(Held::Object(BTreeMap::from([
+              (String::from("key"), key),
+              (String::from("value"), current),
+            ])));
+            let remaining_pairs = remaining_pairs - 1;
+            if remaining_pairs > 0 {
+              frames.push(BuildFrame::Map {
+                entries,
+                pending_key: None,
+                remaining_pairs,
+              });
+              break;
+            }
+            current = Held::List(entries);
+          } else {
+            frames.push(BuildFrame::Map {
+              entries,
+              pending_key: Some(current),
+              remaining_pairs,
+            });
+            break;
+          }
+        }
+        BuildFrame::Object {
+          mut fields,
+          mut names,
+        } => {
+          let name = names.pop().expect("a field name");
+          fields.insert(name, current);
+          if !names.is_empty() {
+            frames.push(BuildFrame::Object { fields, names });
+            break;
+          }
+          current = Held::Object(fields);
+        }
+        BuildFrame::Variant { key } => {
+          current = Held::Object(BTreeMap::from([(key, current)]));
+        }
+      }
     }
-    (Held::Boolean(is), Tree::Boolean(given)) => is == given,
-    (Held::Octets(expected), Tree::Scalar(name, literal)) => {
-      name == "Bytes"
-        && matches!(&**literal, Tree::String(text) if octets(text).as_ref() == Some(expected))
-    }
-    (
-      Held::Wide {
-        scalar,
-        digits,
-        quoted,
-      },
-      Tree::Scalar(name, literal),
-    ) => {
-      name == scalar
+  }
+  unreachable!("a root value always resolves to a Held")
+}
+
+/// One model value and one coerced executor tree compared iteratively.
+struct HeldPair<'a> {
+  expected: &'a Held,
+  given: &'a Tree,
+}
+
+/// Whether `given` is what an executor should have of `expected`, checked iteratively.
+fn agrees(expected: &Held, given: &Tree) -> bool {
+  let mut pending: Vec<HeldPair<'_>> = vec![HeldPair { expected, given }];
+  while let Some(HeldPair { expected, given }) = pending.pop() {
+    match (expected, given) {
+      (Held::Untold, _) | (Held::Null, Tree::Null) => {}
+      (Held::Int(int), Tree::Int(given)) if int == given => {}
+      (Held::Float(float), Tree::Float(given)) if float.to_bits() == given.to_bits() => {}
+      (Held::Single(float), Tree::Float(given)) if float.to_bits() == (*given as f32).to_bits() => {
+      }
+      (Held::Text(text), Tree::String(given)) | (Held::Name(text), Tree::Name(given))
+        if text == given => {}
+      (Held::Boolean(is), Tree::Boolean(given)) if is == given => {}
+      (Held::Octets(expected), Tree::Scalar(name, literal))
+        if name == "Bytes"
+          && matches!(&**literal, Tree::String(text) if octets(text).as_ref() == Some(expected)) => {
+      }
+      (
+        Held::Wide {
+          scalar,
+          digits,
+          quoted,
+        },
+        Tree::Scalar(name, literal),
+      ) if name == scalar
         && match &**literal {
           Tree::String(text) => *quoted && text == digits,
           Tree::Spelled(text) => !quoted && text == digits,
           _ => false,
+        } => {}
+      (Held::List(items), Tree::List(given)) if items.len() == given.len() => {
+        for (item, tree) in items.iter().zip(given.iter()) {
+          pending.push(HeldPair {
+            expected: item,
+            given: tree,
+          });
         }
+      }
+      (Held::Object(fields), Tree::Object(given)) if fields.len() == given.len() => {
+        for ((name, item), (given_name, tree)) in fields.iter().zip(given.iter()) {
+          if name != given_name {
+            return false;
+          }
+          pending.push(HeldPair {
+            expected: item,
+            given: tree,
+          });
+        }
+      }
+      _ => return false,
     }
-    (Held::List(items), Tree::List(given)) => {
-      items.len() == given.len()
-        && items
-          .iter()
-          .zip(given)
-          .all(|(item, given): (&Held, &Tree)| agrees(item, given))
-    }
-    (Held::Object(fields), Tree::Object(given)) => {
-      fields.len() == given.len()
-        && fields
-          .iter()
-          .zip(given)
-          .all(|((name, item), (given, tree))| name == given && agrees(item, tree))
-    }
-    _ => false,
   }
+  true
+}
+
+/// One pair of coerced executor trees compared iteratively.
+struct TreePair<'a> {
+  left: &'a Tree,
+  right: &'a Tree,
+}
+
+/// Whether two coerced executor trees represent the same value, comparing floats bit-for-bit.
+fn trees_equal(left: &Tree, right: &Tree) -> bool {
+  let mut pending: Vec<TreePair<'_>> = vec![TreePair { left, right }];
+  while let Some(TreePair { left, right }) = pending.pop() {
+    match (left, right) {
+      (Tree::Null, Tree::Null) => {}
+      (Tree::Int(a), Tree::Int(b)) if a == b => {}
+      (Tree::Float(a), Tree::Float(b)) if a.to_bits() == b.to_bits() => {}
+      (Tree::String(a), Tree::String(b))
+      | (Tree::Name(a), Tree::Name(b))
+      | (Tree::Spelled(a), Tree::Spelled(b))
+        if a == b => {}
+      (Tree::Boolean(a), Tree::Boolean(b)) if a == b => {}
+      (Tree::Scalar(na, la), Tree::Scalar(nb, lb)) if na == nb => {
+        pending.push(TreePair {
+          left: la,
+          right: lb,
+        });
+      }
+      (Tree::List(a), Tree::List(b)) if a.len() == b.len() => {
+        for (la, lb) in a.iter().zip(b.iter()) {
+          pending.push(TreePair {
+            left: la,
+            right: lb,
+          });
+        }
+      }
+      (Tree::Object(a), Tree::Object(b)) if a.len() == b.len() => {
+        for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
+          if ka != kb {
+            return false;
+          }
+          pending.push(TreePair {
+            left: va,
+            right: vb,
+          });
+        }
+      }
+      _ => return false,
+    }
+  }
+  true
 }
 
 /// Compares the default `given` that GraphQL has for `member` with the model's: it has one exactly
@@ -1646,11 +1880,12 @@ fn compare(
     "`{name}` has a default on one side alone"
   );
   let (Some(default), Some(given)) = (of.default(), given) else {
+    met.checked_absent += 1;
     return;
   };
   let written = of.ty().expect("an input has a type");
   if !model.ty(model.type_expr(written).ty()).is_closed() {
-    met.open += 1;
+    met.skipped_open += 1;
     return;
   }
   let expected = held(model, default, is_left_out, met);
@@ -1662,7 +1897,8 @@ fn compare(
 }
 
 /// Holds each argument and each input field of `schema`, built of `lowered`, against its member of
-/// the model of `analysis`.
+/// the model of `analysis`, checking both directions so neither an extra nor a dropped member or
+/// default can pass in silence.
 fn hold_defaults(
   analysis: &Analysis,
   lowered: &Lowered<'_>,
@@ -1676,10 +1912,11 @@ fn hold_defaults(
   };
   for ty in lowered.types() {
     let id = type_id(schema, ty.name());
-    let kind = match ty.stands_for() {
-      Stands::Type(of) => of.def().map(|def: DefId| model.def(def).kind()),
+    let def = match ty.stands_for() {
+      Stands::Type(of) => of.def(),
       _ => None,
     };
+    let kind = def.map(|def: DefId| model.def(def).kind());
     for (at, input) in schema.input_fields_of(id).iter().enumerate() {
       let default = schema
         .input_field_default(id, at)
@@ -1694,7 +1931,45 @@ fn hold_defaults(
         assert_eq!(default, None, "{}", ty.name());
       }
     }
+    if let (Some(def), Some(DefKind::InputObject)) = (def, kind) {
+      let mut expected_fields: usize = 0;
+      for member in model.def(def).input_fields() {
+        let name = model.member(member).name();
+        let present = schema
+          .sym(name.as_bytes())
+          .and_then(|sym: Sym| schema.input_field(id, sym))
+          .is_some();
+        if is_left_out(member) {
+          assert!(
+            !present,
+            "{}.{name} was left out yet appears in schema",
+            ty.name()
+          );
+          met.skipped_omitted_input_members += 1;
+        } else {
+          assert!(present, "{}.{name} is missing from schema", ty.name());
+          expected_fields += 1;
+        }
+      }
+      assert_eq!(
+        schema.input_fields_of(id).len(),
+        expected_fields,
+        "{}",
+        ty.name()
+      );
+    }
     if !matches!(kind, Some(DefKind::Object | DefKind::Interface)) {
+      for field in schema.fields_of(id) {
+        if schema.name(field.name()).starts_with("__") {
+          continue;
+        }
+        assert!(
+          schema.inputs(field.args()).is_empty(),
+          "{}.{}",
+          ty.name(),
+          schema.name(field.name())
+        );
+      }
       continue;
     }
     for field in schema.fields_of(id) {
@@ -1718,11 +1993,67 @@ fn hold_defaults(
         compare(model, argument, default, is_left_out, met);
       }
     }
+    let def = def.expect("object or interface has a definition");
+    let mut expected_fields: usize = 0;
+    for field_id in model.def(def).fields() {
+      let field_name = model.member(field_id).name();
+      let found_field = schema
+        .sym(field_name.as_bytes())
+        .and_then(|sym: Sym| schema.field(id, sym));
+      if is_left_out(field_id) {
+        assert!(
+          found_field.is_none(),
+          "{}.{field_name} was left out yet appears in schema",
+          ty.name()
+        );
+        met.skipped_omitted_output_fields += 1;
+        continue;
+      }
+      let schema_field =
+        found_field.unwrap_or_else(|| panic!("{}.{field_name} is missing from schema", ty.name()));
+      expected_fields += 1;
+      let mut expected_args: usize = 0;
+      for arg_id in model.member(field_id).arguments() {
+        let arg_name = model.member(arg_id).name();
+        let arg_present = schema
+          .sym(arg_name.as_bytes())
+          .and_then(|sym: Sym| schema.input(schema_field.args(), sym))
+          .is_some();
+        if is_left_out(arg_id) {
+          assert!(
+            !arg_present,
+            "{}.{field_name}({arg_name}) was left out yet appears in schema",
+            ty.name()
+          );
+          met.skipped_omitted_input_members += 1;
+        } else {
+          assert!(
+            arg_present,
+            "{}.{field_name}({arg_name}) is missing from schema",
+            ty.name()
+          );
+          expected_args += 1;
+        }
+      }
+      assert_eq!(
+        schema.inputs(schema_field.args()).len(),
+        expected_args,
+        "{}.{field_name}",
+        ty.name()
+      );
+    }
+    let actual_fields = schema
+      .fields_of(id)
+      .iter()
+      .filter(|field: &&FieldDef| !schema.name(field.name()).starts_with("__"))
+      .count();
+    assert_eq!(actual_fields, expected_fields, "{}", ty.name());
   }
 }
 
 /// The model fills what a literal leaves out, and so does an executor from the text: two programs
-/// that share nothing. Every written row is held to that, and every kind of value is met.
+/// that share nothing. Every written row is held to that, every kind of value is met, and every
+/// skipped item is counted against a tight ceiling.
 #[test]
 fn an_executor_has_the_value_of_the_model() {
   let mut met = Met::default();
@@ -1731,9 +2062,18 @@ fn an_executor_has_the_value_of_the_model() {
     .filter(|kind: &&Kind| kind.is.is_some())
     .map(schema_of)
     .collect();
+  sources.push(String::from(INPUTS_EXAMPLE));
+  // Adjacent defaulted and non-defaulted arguments and input fields exercise looking back for
+  // spurious defaults.
+  sources.push(String::from(
+    "input Pair { a: Int = 1 b: Int c: String = \"x\" d: String }\n\
+     type Query { f(a: Int = 1, b: Int, p: Pair): Int }",
+  ));
+  let mut expected_open: usize = 0;
   for open in opens() {
     for At { argument, text } in &open.at {
       if text.is_some() {
+        expected_open += 1;
         sources.push(format!(
           "{} {} type Query {{ f(r: R<{argument}>): Int }}",
           open.with,
@@ -1748,6 +2088,23 @@ fn an_executor_has_the_value_of_the_model() {
     let schema = built(&lowered);
     hold_defaults(&analysis, &lowered, &schema, &|_: MemberId| false, &mut met);
   }
+  // The golden schema, without `Product.cost`.
+  let market = analyzed(MARKET);
+  let market_lowered = lower(&market, &["Product.cost"]).expect("market");
+  let market_model = market.model();
+  let market_left_out = |id: MemberId| {
+    let member = market_model.member(id);
+    member.parent().is_none()
+      && member.name() == "cost"
+      && market_model.def(member.owner()).name() == "Product"
+  };
+  hold_defaults(
+    &market,
+    &market_lowered,
+    &built(&market_lowered),
+    &market_left_out,
+    &mut met,
+  );
   // A field left out is in neither.
   let source = format!("{BY_NAME} type Query {{ f(a: ByName = {{ name: \"t\" }}): Int }}");
   let analysis = analyzed(&source);
@@ -1763,7 +2120,13 @@ fn an_executor_has_the_value_of_the_model() {
   );
 
   println!("{met:?}");
-  assert!(met.compared > 0 && met.open > 0);
+  assert!(met.compared > 0 && met.checked_absent > 0);
+  assert_eq!(met.skipped_open, expected_open, "{met:?}");
+  assert_eq!(met.skipped_custom_scalar, 11, "{met:?}");
+  assert_eq!(met.skipped_open_union_member, 1, "{met:?}");
+  assert_eq!(met.skipped_omitted_fields, 1, "{met:?}");
+  assert_eq!(met.skipped_omitted_input_members, 1, "{met:?}");
+  assert_eq!(met.skipped_omitted_output_fields, 1, "{met:?}");
   for kind in [
     "null", "bool", "int", "float", "char", "string", "bytes", "enum", "list", "set", "map",
     "object", "variant", "literal",
@@ -1905,4 +2268,1118 @@ fn an_instantiation_has_the_default_of_its_twin() {
     refused.len()
   );
   assert!(compared > 100, "{compared}");
+}
+
+// ---- Budgets and nesting in defaults ------------------------------------------------------------
+
+/// The text limit cuts cleanly in the middle of a closed, open, or custom-scalar default, passing
+/// at the exact length and failing with a resource limit one octet below and inside the default.
+#[test]
+fn the_text_limit_cuts_a_default() {
+  for source in [
+    "type Query { f(a: [string] = [\"alpha\", \"beta\", \"gamma\"], b: i64 = 1234567890123456789): Int }",
+    "input R<T = i32> { v: [T] = [10, 20, 30] } type Query { f(r: R<u64>): Int }",
+    "scalar Day type Query { f(a: Day = { alpha: [1, 2, 3], beta: \"hello\" }): Int }",
+  ] {
+    let analysis = analyzed(source);
+    let full = Lowering::new()
+      .lower(&analysis)
+      .unwrap_or_else(|refused: Diagnostics| panic!("{source}: {refused:?}"));
+    let full_sdl = String::from(full.sdl());
+    let length = u32::try_from(full_sdl.len()).expect("test SDL fits u32");
+    let at_exact = Lowering::new()
+      .with_max_text_bytes(length)
+      .lower(&analysis)
+      .unwrap_or_else(|refused: Diagnostics| panic!("{source}: {refused:?}"));
+    assert_eq!(at_exact.sdl(), full_sdl, "{source}");
+    let eq = full_sdl.find(" = ").expect("schema has a default");
+    let eq_u32 = u32::try_from(eq).expect("offset fits u32");
+    for cut in [length - 1, eq_u32 + 1, eq_u32 + 4, eq_u32 + 8] {
+      let reports = Lowering::new()
+        .with_max_text_bytes(cut)
+        .lower(&analysis)
+        .expect_err("cut inside or before end of default must refuse");
+      assert_eq!(reports.len(), 1, "{source} at {cut}");
+      assert_eq!(
+        reports.iter().next().expect("one report").code().as_str(),
+        RESOURCE_LIMIT,
+        "{source} at {cut}"
+      );
+    }
+  }
+}
+
+/// A constant string of 10,000 octets repeated 1,000 times in a list fits under the default text
+/// limit and stops at a tighter text limit without exceeding it.
+#[test]
+fn a_repeated_constant_string_respects_the_text_limit() {
+  let piece = "a".repeat(10_000);
+  let count: usize = 1_000;
+  let items = vec!["BIG"; count].join(", ");
+  let source = format!(
+    "const BIG: string = \"{piece}\"\n\
+     type Query {{ f(a: [string] = [{items}]): Int }}\n"
+  );
+  let analysis = analyzed(&source);
+  let lowered = Lowering::new()
+    .lower(&analysis)
+    .unwrap_or_else(|refused: Diagnostics| panic!("default limit refused: {refused:?}"));
+  let prefix = "type Query {\n  f(a: [String] = [";
+  let suffix = "]): Int\n}\n";
+  let expected_len = prefix.len() + count * (piece.len() + 2) + (count - 1) * 2 + suffix.len();
+  assert_eq!(lowered.sdl().len(), expected_len);
+  assert!(lowered.sdl().starts_with(prefix));
+  assert!(lowered.sdl().ends_with(suffix));
+
+  let reports = Lowering::new()
+    .with_max_text_bytes(100_000)
+    .lower(&analysis)
+    .expect_err("tighter text limit must refuse");
+  assert_eq!(reports.len(), 1);
+  assert_eq!(
+    reports.iter().next().expect("one report").code().as_str(),
+    RESOURCE_LIMIT
+  );
+}
+
+/// A default nested as deep as the default parser admits lowers, builds as a GraphQL schema, and
+/// coerces without stack overflow; a deeper literal accepted under a raised nesting ceiling fails
+/// when GraphQL's own parser rejects it, pointing at the GraphQLx default.
+#[test]
+fn a_default_nested_as_deep_as_the_parser_takes() {
+  let field_depth = MAX_NESTING_DEPTH - 1;
+  // Nested input objects at the parser's default ceiling (`input I {` opens 1 brace).
+  let mut nested_object = String::new();
+  for _ in 0..(field_depth - 1) {
+    nested_object.push_str("{ next: ");
+  }
+  nested_object.push_str("{}");
+  for _ in 0..(field_depth - 1) {
+    nested_object.push_str(" }");
+  }
+  let obj_source = format!(
+    "input Node {{ next: Node }}\n\
+     input I {{ root: Node = {nested_object} }}\n\
+     type Query {{ f(i: I): Int }}\n"
+  );
+  let obj_analysis = analyzed(&obj_source);
+  let obj_lowered = lower(&obj_analysis, &[]).expect("deep input object lowers");
+  let obj_schema = built(&obj_lowered);
+  let coerced = given_field(&obj_schema, "I", "root").expect("root has a default");
+  let mut cursor = &coerced;
+  for _ in 0..(field_depth - 1) {
+    let Tree::Object(fields) = cursor else {
+      panic!("expected nested object, got {cursor:?}");
+    };
+    cursor = fields.get("next").expect("next field");
+  }
+  assert_eq!(cursor, &Tree::Object(BTreeMap::new()));
+
+  // Nested lists at the parser's default ceiling for a custom scalar input field, an open generic
+  // input field, and a field argument (where `(` adds one more open delimiter).
+  let deep_field = format!("{}1{}", "[".repeat(field_depth), "]".repeat(field_depth));
+  let deep_arg = format!(
+    "{}1{}",
+    "[".repeat(MAX_NESTING_DEPTH - 2),
+    "]".repeat(MAX_NESTING_DEPTH - 2)
+  );
+  for source in [
+    format!("scalar Day input I {{ a: Day = {deep_field} }} type Query {{ f(i: I): Int }}"),
+    format!(
+      "scalar Day input R<T = Day> {{ v: T = {deep_field} }} type Query {{ f(r: R<Day>): Int }}"
+    ),
+    format!("scalar Day type Query {{ f(a: Day = {deep_arg}): Int }}"),
+  ] {
+    let analysis = analyzed(&source);
+    let lowered = lower(&analysis, &[]).unwrap_or_else(|refused: Diagnostics| {
+      panic!("{source}: {refused:?}");
+    });
+    built(&lowered);
+  }
+
+  // One level past the default parser ceiling is refused at parse.
+  let too_deep_field = format!(
+    "{}1{}",
+    "[".repeat(field_depth + 1),
+    "]".repeat(field_depth + 1)
+  );
+  let refused_parse = analyzed_with(
+    &format!("scalar Day input I {{ a: Day = {too_deep_field} }} type Query {{ f(i: I): Int }}"),
+    &Options::new(),
+  );
+  assert!(!refused_parse.is_ok());
+
+  // Under a raised nesting ceiling, lowering succeeds and `Lowered::schema` reports GraphQL's
+  // default-ceiling parse failure at the GraphQLx default's source span.
+  let deep_26 = format!("{}1{}", "[".repeat(26), "]".repeat(26));
+  let raised_source = format!("scalar Day type Query {{ f(a: Day = {deep_26}): Int }}");
+  let parser = Syntactic::with_limits(SyntacticLimits::with_max_nesting_depth(32));
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("schema.graphqlx", raised_source.as_str())]);
+  let (raised_analysis, _) = analyze_with(&parser, &root, &[], &Limits::new(), &Options::new());
+  assert!(
+    raised_analysis.is_ok(),
+    "{:?}",
+    raised_analysis.diagnostics()
+  );
+  let raised_lowered = Lowering::new()
+    .with_max_nesting_depth(32)
+    .lower(&raised_analysis)
+    .expect("raised nesting ceiling lowers");
+  let schema_reports = raised_lowered
+    .schema()
+    .expect_err("GraphQL default parser ceiling refuses depth 26");
+  is_refused(
+    "deep schema error",
+    &raised_source,
+    &schema_reports,
+    &deep_26,
+    &[],
+  );
+}
+
+// ---- GraphQL stays GraphQL, and idempotence -----------------------------------------------------
+
+/// Whether `name` is one of GraphQL's five built-in scalars.
+fn is_graphql_scalar(name: &str) -> bool {
+  matches!(name, "Int" | "Float" | "String" | "Boolean" | "ID")
+}
+
+/// Renders `ty` as GraphQL type syntax using `schema` to name its base type.
+fn spell_packed(schema: &Schema, ty: PackedType) -> String {
+  /// Wrapper implementing `Display` via `PackedType::write`.
+  struct Spelled<'s> {
+    schema: &'s Schema,
+    ty: PackedType,
+  }
+  impl core::fmt::Display for Spelled<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      self.ty.write(f, self.schema.name(self.ty.base()))
+    }
+  }
+  format!("{}", Spelled { schema, ty })
+}
+
+/// Normalises a `Deprecation` to `None` when not deprecated and `Some(reason)` when deprecated.
+fn deprecation_of<'s>(schema: &'s Schema, deprecation: Deprecation) -> Option<Option<&'s str>> {
+  match deprecation {
+    Deprecation::NotDeprecated => None,
+    Deprecation::Deprecated(reason) => Some(schema.text(reason)),
+  }
+}
+
+/// One step of the iterative reachability walk over a built GraphQL `Schema`.
+struct ReachStep {
+  id: TypeId,
+  named: bool,
+}
+
+/// The set of non-built-in user types reachable from the roots of `schema`, matching GraphQLx
+/// lowering reachability: an interface brings its implementing objects only when reached as a
+/// named position type, not solely through `implements`.
+fn reachable_types(schema: &Schema) -> BTreeSet<TypeId> {
+  let mut visited: BTreeSet<TypeId> = BTreeSet::new();
+  let mut named_interfaces: BTreeSet<TypeId> = BTreeSet::new();
+  let mut stack: Vec<ReachStep> = Vec::new();
+  for op in RootOperation::ALL {
+    if let Some(root) = schema.root(op) {
+      stack.push(ReachStep {
+        id: root,
+        named: true,
+      });
+    }
+  }
+  while let Some(ReachStep { id, named }) = stack.pop() {
+    let def = schema.type_def(id);
+    let name = schema.name(def.name());
+    if name.starts_with("__") || is_graphql_scalar(name) {
+      continue;
+    }
+    if named && def.kind() == TypeKind::Interface && named_interfaces.insert(id) {
+      for object_id in schema.possible_object_ids(id) {
+        stack.push(ReachStep {
+          id: object_id,
+          named: false,
+        });
+      }
+    }
+    if !visited.insert(id) {
+      continue;
+    }
+    match def.kind() {
+      TypeKind::Object | TypeKind::Interface => {
+        for field in schema.fields_of(id) {
+          if schema.name(field.name()).starts_with("__") {
+            continue;
+          }
+          stack.push(ReachStep {
+            id: field.ty().base_id(),
+            named: true,
+          });
+          for arg in schema.inputs(field.args()) {
+            stack.push(ReachStep {
+              id: arg.ty().base_id(),
+              named: true,
+            });
+          }
+        }
+        for &iface_id in schema.interfaces_of(id) {
+          stack.push(ReachStep {
+            id: iface_id,
+            named: false,
+          });
+        }
+      }
+      TypeKind::Union => {
+        for &member_id in schema.members_of(id) {
+          stack.push(ReachStep {
+            id: member_id,
+            named: true,
+          });
+        }
+      }
+      TypeKind::InputObject => {
+        for field in schema.input_fields_of(id) {
+          stack.push(ReachStep {
+            id: field.ty().base_id(),
+            named: true,
+          });
+        }
+      }
+      TypeKind::Scalar | TypeKind::Enum => {}
+    }
+  }
+  visited
+}
+
+/// Counts gathered while comparing two built GraphQL schemas.
+#[derive(Debug, Default)]
+struct SchemaDiffStats {
+  /// Reachable user types compared across both schemas.
+  types_compared: usize,
+  /// Defaults coerced and compared across both schemas.
+  defaults_compared: usize,
+}
+
+/// One side of an input-value comparison between two built GraphQL schemas.
+struct InputSide<'a> {
+  schema: &'a Schema,
+  def: &'a InputValueDef,
+  meta: &'a InputValueMeta,
+  default: Option<DefaultValue<'a>>,
+}
+
+/// Compares one input value (argument or input field) across `original` and `lowered`.
+fn compare_input_value(
+  label: &str,
+  owner: &str,
+  original: InputSide<'_>,
+  lowered: InputSide<'_>,
+  stats: &mut SchemaDiffStats,
+) {
+  let orig_name = original.schema.name(original.def.name());
+  let low_name = lowered.schema.name(lowered.def.name());
+  assert_eq!(orig_name, low_name, "{label}: {owner} input name/order");
+  assert_eq!(
+    spell_packed(original.schema, original.def.ty()),
+    spell_packed(lowered.schema, lowered.def.ty()),
+    "{label}: {owner}.{orig_name} type"
+  );
+  assert_eq!(
+    original.schema.text(original.meta.description()),
+    lowered.schema.text(lowered.meta.description()),
+    "{label}: {owner}.{orig_name} description"
+  );
+  assert_eq!(
+    deprecation_of(original.schema, original.meta.deprecation()),
+    deprecation_of(lowered.schema, lowered.meta.deprecation()),
+    "{label}: {owner}.{orig_name} deprecation"
+  );
+  let orig_coerced = original
+    .default
+    .map(|dv: DefaultValue<'_>| given(original.schema, original.def.ty(), dv));
+  let low_coerced = lowered
+    .default
+    .map(|dv: DefaultValue<'_>| given(lowered.schema, lowered.def.ty(), dv));
+  match (&orig_coerced, &low_coerced) {
+    (None, None) => {}
+    (Some(left), Some(right)) => {
+      assert!(
+        trees_equal(left, right),
+        "{label}: {owner}.{orig_name} default mismatch: original {left} != lowered {right}"
+      );
+      stats.defaults_compared += 1;
+    }
+    _ => panic!(
+      "{label}: {owner}.{orig_name} default presence mismatch: original {orig_coerced:?} != \
+       lowered {low_coerced:?}"
+    ),
+  }
+}
+
+/// Compares `original` and `lowered` over every type reachable from a root: schema description,
+/// root operations, type names and order, kinds, `@oneOf`, descriptions, `@specifiedBy`,
+/// deprecations, member order, types, and coerced defaults.
+fn compare_schemas(label: &str, original: &Schema, lowered: &Schema, stats: &mut SchemaDiffStats) {
+  assert_eq!(
+    original.description(),
+    lowered.description(),
+    "{label}: schema description"
+  );
+  for op in RootOperation::ALL {
+    let orig_root = original
+      .root(op)
+      .map(|id: TypeId| original.name(original.type_def(id).name()));
+    let low_root = lowered
+      .root(op)
+      .map(|id: TypeId| lowered.name(lowered.type_def(id).name()));
+    assert_eq!(orig_root, low_root, "{label}: root {op}");
+  }
+
+  let reached = reachable_types(original);
+  let orig_names: Vec<&str> = original
+    .types()
+    .iter()
+    .enumerate()
+    .filter_map(|(index, def): (usize, &TypeDef)| {
+      let id = TypeId::new(u32::try_from(index).expect("type index fits u32"));
+      reached.contains(&id).then(|| original.name(def.name()))
+    })
+    .collect();
+  let low_names: Vec<&str> = lowered
+    .types()
+    .iter()
+    .filter_map(|def: &TypeDef| {
+      let name = lowered.name(def.name());
+      (!name.starts_with("__") && !is_graphql_scalar(name)).then_some(name)
+    })
+    .collect();
+  assert_eq!(orig_names, low_names, "{label}: reachable types and order");
+
+  for name in orig_names {
+    stats.types_compared += 1;
+    let (orig_id, orig_def) = original
+      .type_by_name(name.as_bytes())
+      .unwrap_or_else(|| panic!("{label}: original missing `{name}`"));
+    let (low_id, low_def) = lowered
+      .type_by_name(name.as_bytes())
+      .unwrap_or_else(|| panic!("{label}: lowered missing `{name}`"));
+    assert_eq!(orig_def.kind(), low_def.kind(), "{label}: {name} kind");
+    assert_eq!(
+      orig_def.is_one_of(),
+      low_def.is_one_of(),
+      "{label}: {name} @oneOf"
+    );
+    assert_eq!(
+      original.text(original.type_meta(orig_id).description()),
+      lowered.text(lowered.type_meta(low_id).description()),
+      "{label}: {name} description"
+    );
+    assert_eq!(
+      original.specified_by_url(orig_id),
+      lowered.specified_by_url(low_id),
+      "{label}: {name} @specifiedBy"
+    );
+
+    match orig_def.kind() {
+      TypeKind::Object | TypeKind::Interface => {
+        let orig_ifaces: Vec<&str> = original
+          .interfaces_in_order(orig_id)
+          .map(|iface: TypeId| original.name(original.type_def(iface).name()))
+          .collect();
+        let low_ifaces: Vec<&str> = lowered
+          .interfaces_in_order(low_id)
+          .map(|iface: TypeId| lowered.name(lowered.type_def(iface).name()))
+          .collect();
+        assert_eq!(orig_ifaces, low_ifaces, "{label}: {name} implements");
+
+        let orig_fields: Vec<(&FieldDef, &FieldMeta)> = original
+          .fields_in_order(orig_id)
+          .filter(|&(field, _): &(&FieldDef, &FieldMeta)| {
+            !original.name(field.name()).starts_with("__")
+          })
+          .collect();
+        let low_fields: Vec<(&FieldDef, &FieldMeta)> = lowered
+          .fields_in_order(low_id)
+          .filter(|&(field, _): &(&FieldDef, &FieldMeta)| {
+            !lowered.name(field.name()).starts_with("__")
+          })
+          .collect();
+        assert_eq!(
+          orig_fields.len(),
+          low_fields.len(),
+          "{label}: {name} field count"
+        );
+        for ((of, om), (lf, lm)) in orig_fields.into_iter().zip(low_fields.into_iter()) {
+          let fname = original.name(of.name());
+          assert_eq!(
+            fname,
+            lowered.name(lf.name()),
+            "{label}: {name} field order"
+          );
+          assert_eq!(
+            spell_packed(original, of.ty()),
+            spell_packed(lowered, lf.ty()),
+            "{label}: {name}.{fname} type"
+          );
+          assert_eq!(
+            original.text(om.description()),
+            lowered.text(lm.description()),
+            "{label}: {name}.{fname} description"
+          );
+          assert_eq!(
+            deprecation_of(original, om.deprecation()),
+            deprecation_of(lowered, lm.deprecation()),
+            "{label}: {name}.{fname} deprecation"
+          );
+          let orig_arg_order = original.input_order(of.args());
+          let low_arg_order = lowered.input_order(lf.args());
+          assert_eq!(
+            orig_arg_order.len(),
+            low_arg_order.len(),
+            "{label}: {name}.{fname} arg count"
+          );
+          let orig_args = original.inputs(of.args());
+          let orig_arg_meta = original.input_meta(of.args());
+          let low_args = lowered.inputs(lf.args());
+          let low_arg_meta = lowered.input_meta(lf.args());
+          let owner = format!("{name}.{fname}");
+          for (&orig_at, &low_at) in orig_arg_order.iter().zip(low_arg_order.iter()) {
+            let oa = orig_at as usize;
+            let la = low_at as usize;
+            compare_input_value(
+              label,
+              &owner,
+              InputSide {
+                schema: original,
+                def: &orig_args[oa],
+                meta: &orig_arg_meta[oa],
+                default: original.input_default(of.args(), oa),
+              },
+              InputSide {
+                schema: lowered,
+                def: &low_args[la],
+                meta: &low_arg_meta[la],
+                default: lowered.input_default(lf.args(), la),
+              },
+              stats,
+            );
+          }
+        }
+      }
+      TypeKind::InputObject => {
+        let orig_order = original.input_field_order_of(orig_id);
+        let low_order = lowered.input_field_order_of(low_id);
+        assert_eq!(
+          orig_order.len(),
+          low_order.len(),
+          "{label}: {name} input field count"
+        );
+        let orig_fields = original.input_fields_of(orig_id);
+        let orig_meta = original.input_field_meta_of(orig_id);
+        let low_fields = lowered.input_fields_of(low_id);
+        let low_meta = lowered.input_field_meta_of(low_id);
+        for (&orig_at, &low_at) in orig_order.iter().zip(low_order.iter()) {
+          let oa = orig_at as usize;
+          let la = low_at as usize;
+          compare_input_value(
+            label,
+            name,
+            InputSide {
+              schema: original,
+              def: &orig_fields[oa],
+              meta: &orig_meta[oa],
+              default: original.input_field_default(orig_id, oa),
+            },
+            InputSide {
+              schema: lowered,
+              def: &low_fields[la],
+              meta: &low_meta[la],
+              default: lowered.input_field_default(low_id, la),
+            },
+            stats,
+          );
+        }
+      }
+      TypeKind::Union => {
+        let orig_members: Vec<&str> = original
+          .members_of(orig_id)
+          .iter()
+          .map(|&member: &TypeId| original.name(original.type_def(member).name()))
+          .collect();
+        let low_members: Vec<&str> = lowered
+          .members_of(low_id)
+          .iter()
+          .map(|&member: &TypeId| lowered.name(lowered.type_def(member).name()))
+          .collect();
+        assert_eq!(orig_members, low_members, "{label}: {name} union members");
+      }
+      TypeKind::Enum => {
+        let orig_vals: Vec<(Sym, &EnumValueMeta)> =
+          original.enum_values_in_order(orig_id).collect();
+        let low_vals: Vec<(Sym, &EnumValueMeta)> = lowered.enum_values_in_order(low_id).collect();
+        assert_eq!(
+          orig_vals.len(),
+          low_vals.len(),
+          "{label}: {name} enum value count"
+        );
+        for ((osym, om), (lsym, lm)) in orig_vals.into_iter().zip(low_vals.into_iter()) {
+          let vname = original.name(osym);
+          assert_eq!(
+            vname,
+            lowered.name(lsym),
+            "{label}: {name} enum value order"
+          );
+          assert_eq!(
+            original.text(om.description()),
+            lowered.text(lm.description()),
+            "{label}: {name}.{vname} description"
+          );
+          assert_eq!(
+            deprecation_of(original, om.deprecation()),
+            deprecation_of(lowered, lm.deprecation()),
+            "{label}: {name}.{vname} deprecation"
+          );
+        }
+      }
+      TypeKind::Scalar => {}
+    }
+  }
+}
+
+/// Parses `sdl` as a GraphQL type-system document.
+fn parse_graphql(sdl: &str) -> Result<TypeSystemDocument<&str>, GraphqlErrors<&str>> {
+  Parser::with_parser::<
+    GraphqlLexer<'_, str>,
+    TypeSystemDocument<&str>,
+    GraphqlErrors<&str>,
+    _,
+    GraphQL,
+  >(type_system_document)
+  .parse_str(sdl)
+}
+
+/// Lowers `sdl` as GraphQLx once, verifies schema equivalence with GraphQL's own builder when
+/// `original` is given, and lowers the lowered text a second time asserting byte-for-byte
+/// idempotence.
+fn check_graphql_roundtrip(label: &str, sdl: &str, original: &Schema, stats: &mut SchemaDiffStats) {
+  let analysis = analyzed_with(sdl, &Options::new());
+  assert!(
+    analysis.is_ok(),
+    "{label}: GraphQLx refused a valid GraphQL schema: {:?}",
+    analysis.diagnostics()
+  );
+  let lowered = Lowering::new()
+    .lower(&analysis)
+    .unwrap_or_else(|refused: Diagnostics| panic!("{label}: lowering refused: {refused:?}"));
+  let lowered_schema = built(&lowered);
+  compare_schemas(label, original, &lowered_schema, stats);
+
+  let second_analysis = analyzed_with(lowered.sdl(), &Options::new());
+  assert!(
+    second_analysis.is_ok(),
+    "{label}: lowered SDL did not re-analyze as GraphQLx: {:?}\n{}",
+    second_analysis.diagnostics(),
+    lowered.sdl()
+  );
+  let second_lowered = Lowering::new()
+    .lower(&second_analysis)
+    .unwrap_or_else(|refused: Diagnostics| panic!("{label}: second lowering refused: {refused:?}"));
+  assert_eq!(
+    second_lowered.sdl(),
+    lowered.sdl(),
+    "{label}: lowering is not idempotent"
+  );
+}
+
+/// One synthetic GraphQL schema checked for lowering equivalence and idempotence.
+struct GraphqlCase {
+  label: &'static str,
+  sdl: &'static str,
+}
+
+/// Plain GraphQL schemas covering every schema construct stay equivalent after lowering and lower
+/// idempotently on a second pass.
+#[test]
+fn graphql_stays_graphql_on_synthetic_schemas() {
+  let schemas: &[GraphqlCase] = &[
+    GraphqlCase {
+      label: "full-constructs",
+      sdl: r#"
+"""
+Schema description with multiple lines.
+
+  Indented line kept intact.
+"""
+schema {
+  query: RootQuery
+  mutation: RootMutation
+  subscription: RootSubscription
+}
+
+"Custom scalar with specifiedBy."
+scalar Raw @specifiedBy(url: "https://example.com/raw")
+
+interface Node {
+  "Primary identifier."
+  id: ID!
+}
+
+interface OnlyDeclared {
+  tag: String!
+}
+
+type UnreachedImpl implements OnlyDeclared {
+  tag: String!
+}
+
+type UnreachedType {
+  x: Int
+}
+
+interface Named implements Node {
+  id: ID!
+  name: String!
+}
+
+""
+type Item implements Named & Node & OnlyDeclared {
+  id: ID!
+  name: String!
+  tag: String!
+  old: Int @deprecated
+  older: Int @deprecated(reason: "No longer supported")
+  emptyReason: Int @deprecated(reason: "")
+  custom: Int @deprecated(reason: "use `name`")
+}
+
+type Extra implements Node {
+  id: ID!
+  note: String
+}
+
+union Hit = Extra | Item
+
+enum Order {
+  "Ascending."
+  ASC
+  DESC @deprecated(reason: "use ASC")
+  LEGACY @deprecated
+}
+
+input Filter {
+  limit: Int = 10
+  scale: Float = 5
+  negZero: Float = -0.0
+  tags: [String!] = "one"
+  deep: [[Int]] = 7
+  idNum: ID = 42
+  idStr: ID = "42"
+  order: Order = ASC
+  raw: Raw = { a: [1, LATEST], b: 1.50, c: 1e05 }
+  deprecatedField: String = "x" @deprecated(reason: "removed")
+}
+
+input Choice @oneOf {
+  byId: ID
+  byName: String
+}
+
+input Wrapper {
+  filter: Filter = { limit: 20 }
+  choice: Choice = { byId: "9" }
+}
+
+type RootQuery {
+  node(id: ID!): Node
+  hits(
+    "Filter options."
+    wrapper: Wrapper = {}
+    choice: Choice = { byName: "tea" }
+    unusedArg: Int = null @deprecated(reason: "unused")
+  ): [Hit!]!
+  item: Item
+}
+
+type RootMutation {
+  ping(text: String = """
+    line one
+    line two
+  """): Boolean!
+}
+
+type RootSubscription {
+  updated: Item!
+}
+"#,
+    },
+    GraphqlCase {
+      label: "non-root-mutation-and-extensions",
+      sdl: r#"
+schema {
+  query: Query
+}
+
+type Mutation {
+  x: Int
+}
+
+interface Tagged {
+  tag: String!
+}
+
+extend interface Tagged {
+  weight: Int
+}
+
+type Base implements Tagged {
+  tag: String!
+  weight: Int
+  first: Int
+}
+
+extend type Base {
+  second(a: Int = 1, b: Float = 2): String
+}
+
+type Alt {
+  id: ID!
+}
+
+union Entry = Base
+
+extend union Entry = Alt
+
+enum Status {
+  OPEN
+}
+
+extend enum Status {
+  CLOSED @deprecated(reason: "done")
+}
+
+input Opts {
+  a: Int = 1
+}
+
+extend input Opts {
+  b: String = "two"
+}
+
+type Query {
+  m: Mutation
+  base: Base
+  entry: Entry
+  tagged: Tagged
+  status(opts: Opts = {}): Status
+}
+"#,
+    },
+  ];
+
+  let mut stats = SchemaDiffStats::default();
+  for case in schemas {
+    let doc = parse_graphql(case.sdl)
+      .unwrap_or_else(|errors: GraphqlErrors<&str>| panic!("{}: {errors:?}", case.label));
+    let original = Schema::build(&doc)
+      .unwrap_or_else(|errors: SchemaErrors| panic!("{}: {errors:?}", case.label));
+    check_graphql_roundtrip(case.label, case.sdl, &original, &mut stats);
+  }
+  println!("synthetic GraphQL roundtrip: {stats:?}");
+  assert!(stats.types_compared >= 15, "{stats:?}");
+  assert!(stats.defaults_compared >= 15, "{stats:?}");
+}
+
+/// Lowering a GraphQLx schema and lowering the resulting GraphQL text a second time produces
+/// byte-for-byte identical SDL.
+#[test]
+fn lowering_graphqlx_is_idempotent() {
+  let check = |label: &str, first_sdl: &str| {
+    let second_analysis = analyzed(first_sdl);
+    let second_lowered =
+      Lowering::new()
+        .lower(&second_analysis)
+        .unwrap_or_else(|refused: Diagnostics| {
+          panic!("{label}: second lowering refused: {refused:?}")
+        });
+    assert_eq!(
+      second_lowered.sdl(),
+      first_sdl,
+      "{label}: lowering is not idempotent"
+    );
+  };
+
+  let market = analyzed(MARKET);
+  let market_lowered = lower(&market, &["Product.cost"]).expect("market lowers");
+  check("market", market_lowered.sdl());
+
+  let example = analyzed(INPUTS_EXAMPLE);
+  let example_lowered = lower(&example, &[]).expect("inputs example lowers");
+  check("inputs-example", example_lowered.sdl());
+
+  for kind in KINDS {
+    if kind.is.is_none() {
+      continue;
+    }
+    let source = schema_of(kind);
+    let analysis = analyzed(&source);
+    let lowered = lower(&analysis, &[]).expect(&source);
+    check(
+      &format!("row {}, `{}`", kind.row, kind.default),
+      lowered.sdl(),
+    );
+  }
+  for open in &opens() {
+    for At { argument, text } in &open.at {
+      if text.is_none() {
+        continue;
+      }
+      let source = format!(
+        "{} {} type Query {{ f(r: R<{argument}>): Int }}",
+        open.with,
+        definition_of(open)
+      );
+      let analysis = analyzed(&source);
+      let lowered = lower(&analysis, &[]).expect(&source);
+      check(
+        &format!("open row {}, `{}` at `{argument}`", open.row, open.default),
+        lowered.sdl(),
+      );
+    }
+  }
+}
+
+/// Corpora sweeps for the executor-against-model oracle and the GraphQL roundtrip oracle.
+#[cfg(feature = "std")]
+mod corpora {
+  use std::path::{Path, PathBuf};
+
+  use smear::{
+    analysis::graphqlx::{Def, Origin, RootOperation as GraphqlxRootOperation},
+    validator::schema::{SchemaError, SchemaErrorKind},
+  };
+
+  use super::*;
+
+  /// Every file in `directories` under `tests/`, sorted by path.
+  fn files_in(directories: &[&[&str]]) -> Vec<PathBuf> {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for parts in directories {
+      let mut dir = tests.clone();
+      for part in *parts {
+        dir = dir.join(part);
+      }
+      for entry in std::fs::read_dir(&dir).expect("a corpus directory") {
+        let path = entry.expect("an entry of a corpus").path();
+        if path.is_file() {
+          paths.push(path);
+        }
+      }
+    }
+    paths.sort();
+    paths
+  }
+
+  /// An analysis of `text`, and of `roots` as a second file when there is one.
+  fn analyze_bytes(text: &[u8], roots: Option<&str>) -> Analysis {
+    let mut files = vec![SourceFile::new("schema.graphqlx", text)];
+    files.extend(roots.map(|roots: &str| SourceFile::new("zz_roots.graphqlx", roots.as_bytes())));
+    let root: Package<&[u8]> = Package::new("app", Layout::Flat, Tier::Std).with_files(files);
+    analyze(&root, &[], &Limits::new(), &Options::new())
+  }
+
+  /// A GraphQLx file that gives `model` a root referencing every non-generic user type.
+  fn graphqlx_roots(model: &Model) -> String {
+    let mut fields = String::from("ok: Int\n");
+    for id in model.defs() {
+      let def: Def<'_> = model.def(id);
+      if def.origin() != Origin::User
+        || def.type_params().next().is_some()
+        || def.is_marker()
+        || def.name().starts_with("__")
+      {
+        continue;
+      }
+      let path = model.canonical_name(id).to_string();
+      let path = path.replacen("^::app::", "~::", 1);
+      let at = id.get();
+      match def.kind() {
+        DefKind::Object | DefKind::Interface | DefKind::Union | DefKind::Enum | DefKind::Scalar => {
+          fields.push_str(&format!("f{at}: {path}\n"));
+        }
+        DefKind::InputObject => fields.push_str(&format!("f{at}(x: {path}): Int\n")),
+        _ => {}
+      }
+    }
+    format!("schema {{ query: ZzQuery }}\ntype ZzQuery {{\n{fields}}}\n")
+  }
+
+  /// A plain GraphQL root referencing every user type of `model`, or `None` when the document
+  /// already defines a schema description, another root operation, or `ZzQuery`.
+  fn graphql_roots(model: &Model) -> Option<String> {
+    let schema = model.schema();
+    if schema.description().is_some()
+      || schema.root(GraphqlxRootOperation::Mutation).is_some()
+      || schema.root(GraphqlxRootOperation::Subscription).is_some()
+    {
+      return None;
+    }
+    let mut fields = String::from("ok: Int\n");
+    for id in model.defs() {
+      let def: Def<'_> = model.def(id);
+      if def.origin() != Origin::User || def.name().starts_with("__") {
+        continue;
+      }
+      if def.name() == "ZzQuery" {
+        return None;
+      }
+      let name = def.name();
+      let at = id.get();
+      match def.kind() {
+        DefKind::Object | DefKind::Interface | DefKind::Union | DefKind::Enum | DefKind::Scalar => {
+          fields.push_str(&format!("f{at}: {name}\n"));
+        }
+        DefKind::InputObject => fields.push_str(&format!("f{at}(x: {name}): Int\n")),
+        _ => {}
+      }
+    }
+    Some(format!(
+      "schema {{\n  query: ZzQuery\n}}\ntype ZzQuery {{\n{fields}}}\n"
+    ))
+  }
+
+  /// Compares every lowered default against the model's filled value across every ok file of the
+  /// GraphQLx corpus and the GraphQL schema fixtures, printing the counts and holding skipped
+  /// counts to tight ceilings.
+  #[test]
+  fn an_executor_has_the_value_of_the_model_over_the_corpora() {
+    let mut met = Met::default();
+    let mut lowered_files: usize = 0;
+    let mut skipped_not_ok: usize = 0;
+    for path in files_in(&[&["corpusx"], &["fixtures", "schemas"]]) {
+      let text = std::fs::read(&path).expect("a corpus file");
+      let mut analysis = analyze_bytes(&text, None);
+      if !analysis.is_ok() {
+        let roots = graphqlx_roots(analysis.model());
+        analysis = analyze_bytes(&text, Some(&roots));
+      }
+      if !analysis.is_ok() {
+        skipped_not_ok += 1;
+        continue;
+      }
+      let lowered = Lowering::new()
+        .lower(&analysis)
+        .unwrap_or_else(|refused: Diagnostics| panic!("{}: {refused:?}", path.display()));
+      let schema = built(&lowered);
+      hold_defaults(&analysis, &lowered, &schema, &|_: MemberId| false, &mut met);
+      lowered_files += 1;
+    }
+    println!(
+      "corpora executor-vs-model: {lowered_files} files lowered, {skipped_not_ok} not-ok skipped, \
+       {met:?}"
+    );
+    assert!(lowered_files >= 20, "{lowered_files} files lowered");
+    assert!(met.compared >= 500, "{met:?}");
+    assert!(met.checked_absent >= 1000, "{met:?}");
+    assert_eq!(met.skipped_open, 0, "{met:?}");
+    assert!(met.skipped_custom_scalar <= 1, "{met:?}");
+    assert_eq!(met.skipped_open_union_member, 0, "{met:?}");
+    assert_eq!(met.skipped_omitted_fields, 0, "{met:?}");
+    assert_eq!(met.skipped_omitted_input_members, 0, "{met:?}");
+    assert_eq!(met.skipped_omitted_output_fields, 0, "{met:?}");
+    for kind in ["null", "bool", "int", "string", "enum", "list", "object"] {
+      assert!(met.kinds.contains_key(kind), "corpora met no {kind}");
+    }
+  }
+
+  /// Lowers every valid GraphQL schema fixture as GraphQLx, compares the built GraphQL schemas
+  /// over all reachable types, and asserts that lowering the lowered SDL again produces identical
+  /// text.
+  #[test]
+  fn graphql_stays_graphql_across_schema_fixtures() {
+    let mut stats = SchemaDiffStats::default();
+    let mut whole_files: Vec<String> = Vec::new();
+    let mut rooted_files: Vec<String> = Vec::new();
+    let mut skipped_not_schema: usize = 0;
+
+    for path in files_in(&[&["fixtures", "schemas"]]) {
+      let name = path
+        .file_name()
+        .map(|name: &std::ffi::OsStr| name.to_string_lossy().into_owned())
+        .expect("a fixture has a name");
+      let bytes = std::fs::read(&path).expect("a fixture file");
+      let Ok(sdl) = String::from_utf8(bytes) else {
+        skipped_not_schema += 1;
+        continue;
+      };
+      let Ok(document) = parse_graphql(&sdl) else {
+        skipped_not_schema += 1;
+        continue;
+      };
+      match Schema::build(&document) {
+        Ok(original) => {
+          check_graphql_roundtrip(&name, &sdl, &original, &mut stats);
+          whole_files.push(name);
+        }
+        Err(errors)
+          if !errors.errors().is_empty()
+            && errors.errors().iter().all(|error: &SchemaError| {
+              error.kind() == SchemaErrorKind::MissingQueryRootOperationType
+            }) =>
+        {
+          let probe = analyze_bytes(sdl.as_bytes(), None);
+          let Some(roots) = graphql_roots(probe.model()) else {
+            skipped_not_schema += 1;
+            continue;
+          };
+          let augmented = format!("{sdl}\n{roots}");
+          let Ok(aug_doc) = parse_graphql(&augmented) else {
+            skipped_not_schema += 1;
+            continue;
+          };
+          let Ok(original) = Schema::build(&aug_doc) else {
+            skipped_not_schema += 1;
+            continue;
+          };
+          check_graphql_roundtrip(&name, &augmented, &original, &mut stats);
+          rooted_files.push(name);
+        }
+        Err(_) => {
+          skipped_not_schema += 1;
+        }
+      }
+    }
+
+    println!(
+      "GraphQL stays GraphQL: {} whole schemas, {} rooted partial schemas, {skipped_not_schema} \
+       non-schema fixtures skipped, {stats:?}",
+      whole_files.len(),
+      rooted_files.len()
+    );
+    for expected in [
+      "apollo-studio.graphql",
+      "countries.graphql",
+      "github_schema.graphql",
+      "gitlab_schema.graphql",
+      "introspection_agreement.graphql",
+      "mStable-subgraphs-monorepo_thegraph.graphql",
+      "pokemon.graphql",
+      "rickandmorty.graphql",
+      "supergraph.graphql",
+    ] {
+      assert!(
+        whole_files.iter().any(|file: &String| file == expected),
+        "whole schema `{expected}` was not checked: {whole_files:?}"
+      );
+    }
+    for expected in ["enum.graphql", "input_type.graphql"] {
+      assert!(
+        rooted_files.iter().any(|file: &String| file == expected),
+        "rooted schema `{expected}` was not checked: {rooted_files:?}"
+      );
+    }
+    assert!(stats.types_compared >= 1000, "{stats:?}");
+    assert!(stats.defaults_compared >= 500, "{stats:?}");
+  }
 }
