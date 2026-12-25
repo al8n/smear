@@ -120,6 +120,9 @@ impl<'a> Member<'a> {
 
   /// Its default value, or `None` when it has none. A field, an argument or an input field may
   /// have one.
+  ///
+  /// A field's is what it writes after its `=`, or what an application of a directive that
+  /// [states a default](crate::graphqlx::Def::states_default) gives: the model does not say which.
   #[inline]
   pub fn default(&self) -> Option<ValueId> {
     self.row().default

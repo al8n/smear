@@ -419,7 +419,8 @@ fn a_base_argument_of_a_list_type_is_refused_at_the_argument() {
 fn the_base_is_found_by_the_file_that_defines_it() {
   // A Directory package whose base file stands in `sub`, beside a file of that module that writes
   // `@rust` on a scalar and `@default` on a field. The root module defines a `@rust` of its own,
-  // which is not the base's, and whose application is not judged.
+  // which is not the base's, and whose application is not judged. The directive that states a default
+  // is one that a package's root module defines, and this is none: its application is unsupported.
   let options = CodegenOptions::new()
     .with_base_form(BaseForm::File)
     .with_base_names(BaseNames::new().with_file("sub/codegen.graphqlx"))

@@ -1,6 +1,6 @@
 //! Unions as value enums of newtype variants.
 
-use smear_compiler::graphqlx::{Def, TypeExpr};
+use smear_compiler::graphqlx::{Def, TypeExpr, union_member_key};
 use vitrina_codegen::{ItemModel, VariantModel};
 
 use crate::{

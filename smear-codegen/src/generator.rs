@@ -118,6 +118,9 @@ pub trait Generator {
   }
 
   /// A value of an enum, as a unit variant: `None` drops it.
+  ///
+  /// A default is written with the name the base gives the variant, so one that names a value this
+  /// hook renames or drops does not compile: rename it with `@rust(name:)`.
   fn enum_value(
     &self,
     cx: &mut GenCx<'_, '_>,
@@ -138,6 +141,9 @@ pub trait Generator {
   }
 
   /// A member of a union, as a variant of its enum: `None` drops it.
+  ///
+  /// A default is written with the name the base gives the variant, so one that is of a member this
+  /// hook renames or drops does not compile.
   fn union_member(
     &self,
     cx: &mut GenCx<'_, '_>,

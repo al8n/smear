@@ -103,7 +103,7 @@ impl RustAttrs {
   }
 
   /// Stage 1: judges every `@rust` a supplied package writes, wherever it stands, reporting what
-  /// is refused, and reports every application of `@default`, which this release does not read.
+  /// is refused, and reports each application of `@default` that the analysis read no default from.
   ///
   /// It reads each definition's applications, then each of its members', a directive definition's
   /// arguments among them, with each field's arguments after the field's, and last the schema's:
@@ -241,17 +241,29 @@ impl RustAttrs {
       return;
     }
     if is_default {
-      let kind = DiagnosticKind::Unsupported;
-      cx.report(
-        Diagnostic::builder(kind.code(), application.location())
-          .severity(kind.severity())
-          .message("`@default` is not read by this release")
-          .help(
-            "write the field's default as `@rust(default: \"…\")`, or leave it out: a written \
-             default is never dropped in silence",
-          )
-          .build(),
+      // One on an output field is the field's default, which the analysis has read.
+      let field = matches!(
+        subject,
+        Subject::Member {
+          kind: MemberKind::Field,
+          ..
+        }
       );
+      if !(field && model.def(directive).states_default()) {
+        let kind = DiagnosticKind::Unsupported;
+        cx.report(
+          Diagnostic::builder(kind.code(), application.location())
+            .severity(kind.severity())
+            .message("this `@default` states no default")
+            .help(
+              "it states the default of an object's or an interface's field, when the build names \
+               the directive to the analysis: `build::Schema` does, unless \
+               `CodegenOptions::with_default_directive_read(false)` turns it off, and another \
+               build calls `Package::with_default_directive`",
+            )
+            .build(),
+        );
+      }
       return;
     }
 
