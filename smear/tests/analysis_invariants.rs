@@ -33,10 +33,10 @@ use std::{
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, ApplicationArgument, ApplicationId, Cx, DefId, Diagnostic, Diagnostics, IdRange,
-    Layout, Limits, MemberId, Model, Options, Origin, Package, Packages, Resolution, SourceFile,
-    Tier, TyId, TyKind, TypeExprId, TypeExprKind, UnboundedInstantiation, ValueId, ValueKind,
-    Visitor, analyze, visit,
+    Analysis, ApplicationArgument, ApplicationId, Cx, DefId, DefKind, Diagnostic, Diagnostics,
+    Expr, IdRange, IntegerArithmetic, Layout, Limits, MemberId, Model, Options, Origin, Package,
+    Packages, Resolution, SourceFile, Tier, TyId, TyKind, TypeExprId, TypeExprKind,
+    UnboundedInstantiation, ValueId, ValueKind, Visitor, analyze, visit,
   },
   diagnostic::Diagnose,
 };
