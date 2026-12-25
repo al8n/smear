@@ -1,0 +1,259 @@
+name: Fuzz
+
+# ── FUZZ TARGETS FOR THE SERVER'S PROTOCOL MACHINE, AND A SOAK OF THE SERVER ────────────────
+#
+# The targets are `graphql-http-proto/fuzz`, a workspace of its own: the root's `cargo fmt --all`
+# does not reach it, and nothing else builds it. Before they run, their seeds are run as tests, which
+# also shows that the seeds reach the states they are there for.
+#
+# How long each of the four targets runs, by what started the run:
+#
+#   | a pull request          |  60 s each, one job, one after another
+#   | a push to `main`        |  10 min each, one job
+#   | nightly                 |  30 min each, a job for each, then the corpus is minimized
+#   | by hand                 |  the number of minutes given, up to 300, a job for each
+#
+# The grown corpus is a cache, saved on `main` and at night and restored everywhere. It is never
+# committed. A crash fails its job, which uploads the input; its fix brings that input as a seed and
+# as a row of `graphql-http-proto/tests/machine`.
+#
+# The soak is `smear-reactor/soak/run.sh`: 2,000 connections for 30 minutes at night and by hand. A
+# pull request runs it for a minute, which is too short to judge what grows, and shows that the
+# server starts, answers and stops. A scheduled run runs on the default branch alone, and GitHub
+# stops scheduling after 60 days without activity in the repository.
+
+on:
+  push:
+    # The same list as `.github/workflows/ci.yml`: `ci/check_workflow_triggers.sh` requires every
+    # workflow with a push filter to carry the one list, and that file says why.
+    branches:
+      - main
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - 'docs/**.md'
+      - '**.txt'
+  pull_request:
+    paths:
+      - 'graphql-proto/**'
+      - 'graphql-http-proto/**'
+      - 'smear-reactor/**'
+      - '.github/workflows/fuzz.yml'
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes for each fuzz target, up to 300
+        type: number
+        default: 30
+
+concurrency:
+  # As in `.github/workflows/ci.yml`: one run per ref, except that every push to an integration
+  # branch keeps its own.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # What cargo-fuzz builds for. Unnamed it is what cargo-fuzz itself was built for, and the binary
+  # that is installed is a musl one: no `core` is installed for that, and no sanitizer goes with its
+  # static libc.
+  FUZZ_TRIPLE: x86_64-unknown-linux-gnu
+
+jobs:
+  # One job for the four targets: four jobs would be four builds of the same crates.
+  short:
+    name: fuzz
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      SECONDS_EACH: ${{ github.event_name == 'push' && '600' || '60' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            graphql-http-proto/fuzz/target
+          key: ${{ runner.os }}-fuzz-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-
+      - name: Install Rust
+        run: |
+          rustup toolchain install nightly --profile minimal
+          rustup toolchain install stable --profile minimal --component rustfmt
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Check formatting
+        run: cargo +stable fmt --manifest-path graphql-http-proto/fuzz/Cargo.toml -- --check
+      - name: Run the seeds as tests
+        run: cargo +nightly test --manifest-path graphql-http-proto/fuzz/Cargo.toml
+      - name: Restore the corpus of http_bytes
+        uses: actions/cache/restore@v6
+        with:
+          path: graphql-http-proto/fuzz/corpus/http_bytes
+          key: fuzz-corpus-http_bytes-${{ github.run_id }}
+          restore-keys: fuzz-corpus-http_bytes-
+      - name: Restore the corpus of multipart_bytes
+        uses: actions/cache/restore@v6
+        with:
+          path: graphql-http-proto/fuzz/corpus/multipart_bytes
+          key: fuzz-corpus-multipart_bytes-${{ github.run_id }}
+          restore-keys: fuzz-corpus-multipart_bytes-
+      - name: Restore the corpus of http_script
+        uses: actions/cache/restore@v6
+        with:
+          path: graphql-http-proto/fuzz/corpus/http_script
+          key: fuzz-corpus-http_script-${{ github.run_id }}
+          restore-keys: fuzz-corpus-http_script-
+      - name: Restore the corpus of ws_script
+        uses: actions/cache/restore@v6
+        with:
+          path: graphql-http-proto/fuzz/corpus/ws_script
+          key: fuzz-corpus-ws_script-${{ github.run_id }}
+          restore-keys: fuzz-corpus-ws_script-
+      - name: Fuzz each target
+        working-directory: graphql-http-proto
+        run: |
+          status=0
+          for target in http_bytes multipart_bytes http_script ws_script; do
+            mkdir -p "fuzz/corpus/$target"
+            cargo +nightly fuzz run --target "$FUZZ_TRIPLE" "$target" \
+              "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
+              -max_total_time="$SECONDS_EACH" -timeout=10 -rss_limit_mb=2048 \
+              -dict=fuzz/http.dict || status=1
+          done
+          exit "$status"
+      - name: Upload what crashed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: graphql-http-proto/fuzz/artifacts
+          if-no-files-found: ignore
+      - name: Save the corpus of http_bytes
+        if: always() && github.event_name == 'push'
+        uses: actions/cache/save@v6
+        with:
+          path: graphql-http-proto/fuzz/corpus/http_bytes
+          key: fuzz-corpus-http_bytes-${{ github.run_id }}
+      - name: Save the corpus of multipart_bytes
+        if: always() && github.event_name == 'push'
+        uses: actions/cache/save@v6
+        with:
+          path: graphql-http-proto/fuzz/corpus/multipart_bytes
+          key: fuzz-corpus-multipart_bytes-${{ github.run_id }}
+      - name: Save the corpus of http_script
+        if: always() && github.event_name == 'push'
+        uses: actions/cache/save@v6
+        with:
+          path: graphql-http-proto/fuzz/corpus/http_script
+          key: fuzz-corpus-http_script-${{ github.run_id }}
+      - name: Save the corpus of ws_script
+        if: always() && github.event_name == 'push'
+        uses: actions/cache/save@v6
+        with:
+          path: graphql-http-proto/fuzz/corpus/ws_script
+          key: fuzz-corpus-ws_script-${{ github.run_id }}
+
+  long:
+    name: fuzz ${{ matrix.target }}
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [http_bytes, multipart_bytes, http_script, ws_script]
+    env:
+      MINUTES: ${{ inputs.minutes || 30 }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            graphql-http-proto/fuzz/target
+          key: ${{ runner.os }}-fuzz-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-
+      - name: Install Rust
+        run: rustup toolchain install nightly --profile minimal
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Restore the corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: graphql-http-proto/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz
+        working-directory: graphql-http-proto
+        run: |
+          if ! [[ "$MINUTES" =~ ^[0-9]+$ ]] || ((MINUTES < 1 || MINUTES > 300)); then
+            echo "::error::the minutes are a number from 1 to 300"
+            exit 1
+          fi
+          mkdir -p "fuzz/corpus/$TARGET"
+          cargo +nightly fuzz run --target "$FUZZ_TRIPLE" "$TARGET" \
+            "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET" -- \
+            -max_total_time="$((MINUTES * 60))" -timeout=10 -rss_limit_mb=2048 -dict=fuzz/http.dict
+      - name: Minimize the corpus
+        if: github.event_name == 'schedule'
+        working-directory: graphql-http-proto
+        run: cargo +nightly fuzz cmin --target "$FUZZ_TRIPLE" "$TARGET" "fuzz/corpus/$TARGET"
+      - name: Upload what crashed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: graphql-http-proto/fuzz/artifacts
+          if-no-files-found: ignore
+      - name: Save the corpus
+        # A branch's run by hand restores the corpus and saves none.
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: graphql-http-proto/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+
+  soak:
+    name: soak
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CONNECTIONS: ${{ github.event_name == 'pull_request' && '200' || '2000' }}
+      SECONDS_RUN: ${{ github.event_name == 'pull_request' && '60' || '1800' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-soak-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-soak-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Soak the server
+        run: smear-reactor/soak/run.sh "$CONNECTIONS" "$SECONDS_RUN"
