@@ -357,3 +357,62 @@ fn partially_drained_run_without_tail_spare_starts_fresh_segment() {
   assert!(tx.is_empty());
 }
 
+#[test]
+fn the_counters_count_octets_queued_and_written() {
+  let mut tx = TxQueue::new(NonZeroU32::new(1).unwrap());
+  assert_eq!((tx.queued(), tx.written()), (0, 0));
+
+  tx.push_run(b"hello");
+  assert_eq!((tx.queued(), tx.written()), (5, 0));
+
+  // A reservation counts what it commits, and one that is dropped counts nothing.
+  drop(tx.reserve_run(64).unwrap());
+  assert_eq!((tx.queued(), tx.written()), (5, 0));
+  tx.reserve_run(64).unwrap().commit(3);
+  assert_eq!((tx.queued(), tx.written()), (8, 0));
+
+  tx.advance(Advance::Bytes(6)).unwrap();
+  assert_eq!((tx.queued(), tx.written()), (8, 6));
+  assert_eq!(
+    tx.advance(Advance::Bytes(3)),
+    Err(AdvanceError::OverAdvance)
+  );
+  assert_eq!((tx.queued(), tx.written()), (8, 6));
+  tx.advance(Advance::Bytes(2)).unwrap();
+
+  // Spliced octets are in neither.
+  tx.push_splice(Splice {
+    exchange: exchange_id(),
+    offset: 0,
+    n: 100,
+  })
+  .unwrap();
+  tx.advance(Advance::Splice(100)).unwrap();
+  assert_eq!((tx.queued(), tx.written()), (8, 8));
+
+  // What is dropped unwritten stays unwritten.
+  tx.push_run(b"gone");
+  tx.clear();
+  assert!(tx.is_empty());
+  assert_eq!(tx.bytes(), 0);
+  assert_eq!((tx.queued(), tx.written()), (12, 8));
+}
+
+#[test]
+fn what_is_left_to_write_prints_no_octets() {
+  let bytes = Transmit::Bytes(b"secret");
+  assert_eq!(format!("{bytes:?}"), "Bytes { len: 6 }");
+  assert!(!bytes.is_empty());
+
+  let splice = Transmit::Splice(Splice {
+    exchange: exchange_id(),
+    offset: 4,
+    n: 2,
+  });
+  assert!(format!("{splice:?}").starts_with("Splice(Splice { "));
+  assert!(!splice.is_empty());
+
+  assert_eq!(format!("{:?}", Transmit::Empty), "Empty");
+  assert!(Transmit::Empty.is_empty());
+}
+

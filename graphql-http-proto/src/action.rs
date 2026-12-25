@@ -155,6 +155,12 @@ pub enum Body {
 }
 
 impl Body {
+  /// Octets that the machine asks for piece by piece: `length` of them, or `None` where that is not
+  /// known.
+  pub const fn pull(length: Option<u64>) -> Self {
+    Self::Pull { length }
+  }
+
 /// The `graphql-transport-ws` `connection_init` message, owning its parsed JSON tape so the
 /// application can inspect the optional `"payload"` member without retaining the input buffer.
 ///
