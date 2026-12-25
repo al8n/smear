@@ -1451,11 +1451,7 @@ enum Exhausted {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Coercion {
   /// Draft §6.4.1 produced `coercedValues`, and `scratch_args` holds it.
-  ///
-  /// Carries the span of the first declared argument's matched written value, if one was written,
-  /// so single-argument introspection coercion errors point at the value coercion matched without
-  /// scanning the written argument list by name a second time.
-  Coerced(Option<SimpleSpan>),
+  Coerced,
   /// One of §6.4.1's own field errors was raised, and the field is already nulled.
   FieldError,
   /// The [`max_selection_visits`](Limits::max_selection_visits) ceiling, as it stood when it
@@ -1463,6 +1459,34 @@ enum Coercion {
   /// here rather than at the caller because a `reset` on the way out builds a new ledger and the
   /// number would be gone.
   Refused(u32),
+}
+
+/// Optional sink for the first declared argument's matched written value span during coercion.
+///
+/// Ordinary field resolution passes [`IgnoreSpan`] so no span slot is allocated or written on the
+/// hot path; introspection passes `&mut Option<SimpleSpan>` so single-argument coercion errors
+/// keep the matched value's span without re-scanning `field.arguments()` by name.
+trait FirstArgSpan {
+  const CAPTURE: bool;
+  fn record(&mut self, span: Option<SimpleSpan>);
+}
+
+struct IgnoreSpan;
+
+impl FirstArgSpan for IgnoreSpan {
+  const CAPTURE: bool = false;
+
+  #[inline(always)]
+  fn record(&mut self, _: Option<SimpleSpan>) {}
+}
+
+impl FirstArgSpan for Option<SimpleSpan> {
+  const CAPTURE: bool = true;
+
+  #[inline(always)]
+  fn record(&mut self, span: Option<SimpleSpan>) {
+    *self = span;
+  }
 }
 
 /// Why [`Executor::start`] refused.
@@ -2282,10 +2306,7 @@ where
         // parent was flagged with it — its state is already `Null`, holding no value and no count.
         continue;
       }
-      if matches!(
-        state.coerce_arguments(holder, ctx, slot),
-        Coercion::Coerced(_)
-      ) {
+      if state.coerce_arguments(holder, ctx, slot) == Coercion::Coerced {
         break Some(slot);
       }
       // Argument coercion raised a field error, which nulled the field and may have nulled an
@@ -3526,7 +3547,7 @@ where
     // so `Coercion::Refused` carries the ceiling on the return value: a valid subscription that ran
     // out of budget is not one with a bad argument.
     match self.coerce_arguments(holder, ctx, source) {
-      Coercion::Coerced(_) => {}
+      Coercion::Coerced => {}
       Coercion::FieldError => {
         self.reset();
         return Err(StartError::SourceFieldArguments);
@@ -4353,22 +4374,50 @@ where
     let schema = H::get(holder.schema(TOKEN), TOKEN);
     let Some(definition) = schema.field_at(self.meta[slot as usize].field_row) else {
       // The root, which has no field and so no arguments.
-      return Coercion::Coerced(None);
+      return Coercion::Coerced;
     };
     let args = definition.args();
     if schema.inputs(args).is_empty() {
-      return Coercion::Coerced(None);
+      return Coercion::Coerced;
     }
-    self.coerce_arguments_slow(holder, ctx, slot, args)
+    let mut ignored = IgnoreSpan;
+    self.coerce_arguments_slow(holder, ctx, slot, args, &mut ignored)
+  }
+
+  /// [`coerce_arguments`](Self::coerce_arguments) for single-argument introspection fields, also
+  /// returning the matched written value's span so coercion errors do not re-scan by name.
+  #[inline]
+  fn coerce_introspect_arguments<'r>(
+    &mut self,
+    holder: &'r H,
+    ctx: &mut V,
+    slot: u32,
+  ) -> (Coercion, Option<SimpleSpan>)
+  where
+    'h: 'r,
+  {
+    self.retire_arguments();
+    let schema = H::get(holder.schema(TOKEN), TOKEN);
+    let Some(definition) = schema.field_at(self.meta[slot as usize].field_row) else {
+      return (Coercion::Coerced, None);
+    };
+    let args = definition.args();
+    if schema.inputs(args).is_empty() {
+      return (Coercion::Coerced, None);
+    }
+    let mut first_span = None;
+    let coercion = self.coerce_arguments_slow(holder, ctx, slot, args, &mut first_span);
+    (coercion, first_span)
   }
 
   #[inline(never)]
-  fn coerce_arguments_slow<'r>(
+  fn coerce_arguments_slow<'r, Sp: FirstArgSpan>(
     &mut self,
     holder: &'r H,
     ctx: &mut V,
     slot: u32,
     args: Range32,
+    first_span: &mut Sp,
   ) -> Coercion
   where
     'h: 'r,
@@ -4377,7 +4426,7 @@ where
     let field_row = meta.field_row;
     let parent_type = meta.parent_type;
     let Some(node_stored) = meta.field else {
-      return Coercion::Coerced(None);
+      return Coercion::Coerced;
     };
     let schema_out = holder.schema(TOKEN);
     let schema = H::get(schema_out, TOKEN);
@@ -4481,7 +4530,6 @@ where
     // the same node is re-read at every element, so runtime position multiplicity implies nothing
     // whatever about document size. al8n/smear#198.
     let mut paid = 0usize;
-    let mut first_span = None;
 
     for (index, &argument) in inputs.iter().enumerate() {
       let arg_sym = argument.name();
@@ -4543,8 +4591,8 @@ where
       }
       let value_out =
         supplied.map(|entry| H::project(written_out, move |list| list[entry].value(), TOKEN));
-      if index == 0 {
-        first_span = value_out.map(|val| *val.as_span());
+      if Sp::CAPTURE && index == 0 {
+        first_span.record(value_out.map(|val| *val.as_span()));
       }
       let ty = argument.ty();
       let non_null = ty.is_non_null();
@@ -4747,7 +4795,7 @@ where
         .scratch_args
         .push(Argument::from_parts(index, arg_name, ty, source, TOKEN));
     }
-    Coercion::Coerced(first_span)
+    Coercion::Coerced
   }
 
   // ---------------------------------------------------------------------------------------

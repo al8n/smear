@@ -689,7 +689,7 @@ where
   where
     'h: 'r,
   {
-    let Coercion::Coerced(location) = self.coerce_arguments(holder, ctx, slot) else {
+    let (Coercion::Coerced, location) = self.coerce_introspect_arguments(holder, ctx, slot) else {
       return None;
     };
     let read = match self
@@ -724,7 +724,7 @@ where
   where
     'h: 'r,
   {
-    let Coercion::Coerced(location) = self.coerce_arguments(holder, ctx, slot) else {
+    let (Coercion::Coerced, location) = self.coerce_introspect_arguments(holder, ctx, slot) else {
       return None;
     };
     let schema = H::get(holder.schema(TOKEN), TOKEN);
