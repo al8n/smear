@@ -144,7 +144,7 @@ use crate::graphqlx::{
   raw::RawTree,
   rules::{Accepted, accepted, accepts_application},
   types::{
-    Limit, Spent, Stop,
+    Limit, Stop,
     closure::{Blame, Closure, DERIVES, Node, Place},
   },
 };
@@ -1265,7 +1265,7 @@ impl Coercion<'_, '_, '_> {
           Some(&Checked::Stopped(stop)) => Some(stop),
           _ => None,
         })
-        .is_some_and(|stop: Stop| self.types.limit_said(at, stop.spent(Spent::ValueSteps)));
+        .is_some_and(|stop: CoerceStop| self.types.limit_said(at, stop.spent()));
       if said {
         chosen = confirmed.get(root as usize).copied().flatten();
       }
@@ -1386,14 +1386,14 @@ impl Coercion<'_, '_, '_> {
 
   /// Reports, at `at`, a use of an instantiation of `user` whose expansion derives an instantiation
   /// of `def`, that `stop` kept what `def` holds from being checked under its arguments.
-  fn report_derived_unchecked(&mut self, at: Location, user: DefId, def: DefId, stop: Stop) {
+  fn report_derived_unchecked(&mut self, at: Location, user: DefId, def: DefId, stop: CoerceStop) {
     let what = format!(
       "an instantiation of `{}` that `{}` derives here",
       DefName::of(self.builder, def),
       DefName::of(self.builder, user)
     );
     let message = match stop {
-      Stop::Steps => Message {
+      CoerceStop::ValueSteps => Message {
         text: format!(
           "the values {what} holds could not be checked within `Limits::max_value_steps`, {}, the \
            steps the analysis may take to complete values",
@@ -1403,9 +1403,21 @@ impl Coercion<'_, '_, '_> {
           "raise the limit with `Limits::with_max_value_steps`, or instantiate fewer types",
         ),
       },
-      Stop::Built(_) => self.stopped(stop, &format!("a value {what} holds takes")),
+      CoerceStop::ExpressionSteps => Message {
+        text: format!(
+          "the constant expressions {what} holds could not be checked within \
+           `Limits::max_expression_steps`, {}, the steps evaluating constant expressions may take",
+          self.expr_steps.max()
+        ),
+        help: Cow::Borrowed(
+          "raise the limit with `Limits::with_max_expression_steps`, or instantiate fewer types",
+        ),
+      },
+      CoerceStop::Built(limit) => {
+        self.stopped(Stop::Built(limit), &format!("a value {what} holds takes"))
+      }
     };
-    self.limit(at, stop, message);
+    self.coerce_limit(at, stop, message);
   }
 
   /// Reports, at `at`, where the root `user` whose expansion was running is first written, that

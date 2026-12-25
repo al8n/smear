@@ -1,0 +1,2711 @@
+//! Constant expression evaluation and model emission.
+//!
+//! Expressions live inside `const { … }` blocks and are represented in [`RawValues`] as pre-order
+//! subtrees rooted at [`RawKind::Unary`] or [`RawKind::Binary`]. Every pass over an expression —
+//! evaluation, row emission, and diagnostic reporting — is iterative (explicit heap stacks only,
+//! zero recursion), so chains of `2^17` operators analyze cleanly on a 2 MiB thread.
+//!
+//! Plain GraphQL programs allocate nothing here: [`Coercion::exprs`] stays `None` until the first
+//! expression is evaluated.
+
+use std::{borrow::Cow, collections::BTreeMap, format, string::String, vec, vec::Vec};
+
+use tokora::{SimpleSpan, diagnostic::Location};
+
+use crate::graphqlx::{
+  builtin::spelled,
+  code::DiagnosticKind,
+  diagnostic::{Diagnostic, Excerpt, Message},
+  id::{DefId, PoolRange, TyId, ValueId, dense},
+  model::{
+    BinaryExpr, BinaryOp, ConstantUse, Expr, IntPrimitive, Primitive, Shape, UnaryExpr, UnaryOp,
+  },
+  options::IntegerArithmetic,
+  raw::{
+    FloatSpelling, FloatSuffixKind, HeadName, IntSpelling, RawBinary, RawHead, RawKind, RawNode,
+    RawTree, RawUnary,
+  },
+  resolve::{ConstantLookup, Root},
+  types::{Spent, Stop},
+};
+
+use super::{
+  Base, Coded, Coercion, Count, FloatBase, HeldSlot, Ident, Making, MemberIdent, MismatchContext,
+  Mode, Names, NodeCount, NodeRead, Range, Refused, Scalar, Why,
+  bigint::{self, BigInt},
+  constant::{ConstValKind, FloatRowSrc},
+  number::{self, ExactFloat},
+  range_help,
+  reading::TreeRead,
+  unbuilt_count,
+};
+
+/// Mandatory help for a left shift that overflows under `FinalValue` or `EveryStep`.
+const SHL_OVERFLOW_HELP: &str = "under `IntegerArithmetic::FinalValue` and \
+                                 `IntegerArithmetic::EveryStep`, a left shift's result must fit \
+                                 the type; write `!(-1 << 31)` or `0x7FFF_FFFF` for a signed \
+                                 maximum, `!0xF` for a high-bit mask, or set \
+                                 `Options::integer_arithmetic` to `IntegerArithmetic::Rust`";
+
+/// Target type at which a constant expression is computed.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ExprTarget {
+  Int {
+    signed: bool,
+    width: u32,
+    non_zero: bool,
+  },
+  Float {
+    single: bool,
+  },
+  Bool,
+}
+
+impl ExprTarget {
+  /// Target type for inner operands of an expression: strips `non_zero`.
+  const fn inner(self) -> Self {
+    match self {
+      Self::Int { signed, width, .. } => Self::Int {
+        signed,
+        width,
+        non_zero: false,
+      },
+      Self::Float { single } => Self::Float { single },
+      Self::Bool => Self::Bool,
+    }
+  }
+
+  /// Target type from a coercion [`Base`], when the base supports operators.
+  pub(super) const fn from_base(base: Base) -> Option<Self> {
+    match base {
+      Base::Int(Range {
+        signed,
+        width,
+        non_zero,
+      }) => Some(Self::Int {
+        signed,
+        width,
+        non_zero,
+      }),
+      Base::Float(FloatBase { single }) => Some(Self::Float { single }),
+      Base::Bool => Some(Self::Bool),
+      _ => None,
+    }
+  }
+}
+
+/// Lazily allocated expression evaluation state and caches on [`Coercion`].
+#[derive(Default)]
+pub(super) struct ExprState {
+  /// Cached nullable `u32` `TyId` for shift right operands.
+  u32_ty: Option<TyId>,
+  /// Cached nullable `u8` `TyId` for expressions inside `bytes` lists.
+  u8_ty: Option<TyId>,
+  /// What each expression came to at each target it was read at, by its root node, what the heads
+  /// under it were read under, and the target.
+  kept: BTreeMap<(NodeRead, ExprTarget), KeptExpr>,
+  /// Per-node results for successful cached expressions (`root..raw.after`).
+  nodes: Vec<CachedNode>,
+  /// Stored failure payloads referenced by `ExprOutcome::Failed` and `Why::ExprFailed`.
+  fails: Vec<ExprFail>,
+  /// Reusable little-endian magnitude buffer when materializing computed `IntRow`s.
+  le_buf: Vec<u8>,
+}
+
+/// What an expression came to at one target, kept the first time it is read.
+#[derive(Clone, Copy)]
+struct KeptExpr {
+  /// The steps of `Limits::max_expression_steps` its reading spent, up to where it failed.
+  steps: u32,
+  /// What it came to.
+  outcome: ExprOutcome,
+}
+
+/// What reading an expression comes to.
+#[derive(Clone, Copy)]
+enum ExprOutcome {
+  /// A value, with the records of its rows in the model.
+  Made(MadeExpr),
+  /// A value a check read once the walk had ended: its identity, and no record in the model.
+  Judged(Ident),
+  /// Refused, or stopped by a limit, as this entry of [`ExprState::fails`] says.
+  Failed(u32),
+}
+
+/// An expression's value and its rows: [`ExprOutcome::Made`]'s payload.
+#[derive(Clone, Copy)]
+struct MadeExpr {
+  /// Its run of [`ExprState::nodes`], one for each of its nodes.
+  nodes: PoolRange,
+  /// Its value.
+  root: Scalar,
+}
+
+/// Per-node cached evaluation output for emitting `ValueRow`s without re-evaluating.
+#[derive(Clone, Copy)]
+struct CachedNode {
+  /// Operand type (`None` for the root node, which receives the caller's expected `TyId`).
+  ty: Option<TyId>,
+  /// Materialized scalar value.
+  val: CachedVal,
+  /// Whether this intermediate operand lies outside its type's range (`FinalValue` only).
+  out_of_range: bool,
+  /// Constant referenced by this operand, when it was a constant path (`Expr::Constant`).
+  const_def: Option<DefId>,
+}
+
+#[derive(Clone, Copy)]
+enum CachedVal {
+  IntRow(u32),
+  FloatRow(u32),
+  Bool(bool),
+}
+
+impl Default for CachedNode {
+  fn default() -> Self {
+    Self {
+      ty: None,
+      val: CachedVal::Bool(false),
+      out_of_range: false,
+      const_def: None,
+    }
+  }
+}
+
+/// Target description carried by [`ExprFail::DisallowedOp`].
+#[derive(Clone, Copy)]
+enum DisallowedTarget {
+  Float { single: bool },
+  Bool,
+  Other(Option<TyId>),
+}
+
+/// Why an operand is refused with `invalid-operand`.
+#[derive(Clone, Copy)]
+enum InvalidOperandReason {
+  /// Wrong literal kind, wrong suffix, or non-constant path.
+  WrongKind { expected_ty: Option<TyId> },
+  /// Integer literal or integer constant used in a float expression while
+  /// `Options::integer_operands_in_floats` is off.
+  IntInFloat {
+    single: bool,
+    const_def: Option<DefId>,
+  },
+  /// Constant whose value kind does not match the expression's computed type.
+  ConstWrongKind {
+    const_def: DefId,
+    expected_ty: Option<TyId>,
+  },
+  /// The type written before the operand, `written`, is not the one the operator computes at.
+  Ascription {
+    written: TyId,
+    expected_ty: Option<TyId>,
+  },
+  /// The head of this row, written before the operand, names no type.
+  Head(u32),
+}
+
+/// Why a literal operand overflowed its type.
+#[derive(Clone, Copy)]
+enum LiteralOverflowWhy {
+  IntRange(Range),
+  FloatSingle,
+  FloatInfinite,
+}
+
+/// Why a constant operand failed conversion or range checking.
+#[derive(Clone, Copy)]
+enum ConstOperandMismatch {
+  IntRange(Range),
+  FloatSingle,
+  FloatInfinite,
+  InexactInt { int_row: u32, single: bool },
+  InexactFloat { value: f64 },
+}
+
+/// Why an operator overflowed.
+#[derive(Clone)]
+enum OpOverflowKind {
+  Int {
+    signed: bool,
+    width: u32,
+    value_text: String,
+  },
+  UnsignedNot {
+    width: u32,
+    value_text: String,
+  },
+  Shl {
+    signed: bool,
+    width: u32,
+  },
+  Float {
+    single: bool,
+  },
+}
+
+/// Failure produced while evaluating a constant expression.
+#[derive(Clone)]
+enum ExprFail {
+  /// Already reported (lowering refusal, cyclic/failed constant, ambiguous glob, resolver error).
+  Silent,
+  /// The type written before the operand `node` cannot be built, as `stop` says.
+  Head { node: u32, stop: Stop },
+  /// `Limits::max_expression_steps` exhausted at `operator`.
+  ExprLimit { operator: SimpleSpan },
+  /// `Limits::max_value_steps` exhausted converting a long decimal integer literal.
+  ValueLimit { node: u32, digits: u64 },
+  /// Operator used where no operator (or not this operator) may stand.
+  DisallowedOp {
+    operator: SimpleSpan,
+    target: DisallowedTarget,
+    op_str: &'static str,
+  },
+  /// Operand of wrong kind, wrong suffix, non-constant path, or int operand in float.
+  InvalidOperand {
+    operand: u32,
+    reason: InvalidOperandReason,
+  },
+  /// Literal operand out of range.
+  LiteralOverflow { node: u32, why: LiteralOverflowWhy },
+  /// Constant operand out of range or inexact float conversion.
+  ConstOperand {
+    node: u32,
+    const_def: DefId,
+    mismatch: ConstOperandMismatch,
+  },
+  /// Division or remainder by zero.
+  DivisionByZero {
+    operator: SimpleSpan,
+    left: SimpleSpan,
+    right: SimpleSpan,
+  },
+  /// Shift amount outside `0..width`.
+  ShiftOutOfRange {
+    operator: SimpleSpan,
+    left: SimpleSpan,
+    right: SimpleSpan,
+    amount: String,
+    width: u32,
+  },
+  /// Overflow at an operator (`-`, `!`, `+`, `-`, `*`, `/`, `<<`, or float arithmetic).
+  OpOverflow {
+    operator: SimpleSpan,
+    left: SimpleSpan,
+    right: Option<SimpleSpan>,
+    kind: OpOverflowKind,
+  },
+  /// Final value of an integer position out of range (`FinalValue`).
+  FinalOverflow {
+    root: SimpleSpan,
+    signed: bool,
+    width: u32,
+    value_text: String,
+  },
+  /// Final value of a `NonZero<P>` position is zero.
+  NonZeroZero { root: SimpleSpan },
+}
+
+/// Value held on the iterative evaluator's value stack.
+enum EvalVal {
+  Int(BigInt),
+  Float(f64),
+  Bool(bool),
+  /// An unsuffixed shift-amount literal whose digit count exceeds `u32`, kept unconverted so the
+  /// enclosing shift reports `shift-out-of-range` without spending decimal conversion work.
+  OutOfRangeShift(u32),
+}
+
+/// Role of an expression node relative to its enclosing position.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PositionRole {
+  /// Whole expression root: final value must fit `P` (and be non-zero for `NonZero<P>`).
+  Root,
+  /// Right operand of `<<` or `>>`: final value must satisfy `0 <= s < width`, otherwise the
+  /// enclosing shift reports `shift-out-of-range` with both operand labels.
+  ShiftAmount,
+  /// Ordinary inner operand.
+  Inner,
+}
+
+/// Frame of the iterative post-order expression evaluator.
+#[derive(Clone, Copy)]
+enum EvalFrame {
+  Enter {
+    node: u32,
+    target: ExprTarget,
+    operand_ty: Option<TyId>,
+    role: PositionRole,
+  },
+  ApplyUnary {
+    node: u32,
+    unary: RawUnary,
+    operand_node: u32,
+    target: ExprTarget,
+    operand_ty: Option<TyId>,
+    role: PositionRole,
+  },
+  ApplyBinary {
+    node: u32,
+    binary: RawBinary,
+    left_node: u32,
+    right_node: u32,
+    target: ExprTarget,
+    operand_ty: Option<TyId>,
+    role: PositionRole,
+  },
+}
+
+impl Coercion<'_, '_, '_> {
+  /// Returns a mutable reference to the lazily allocated [`ExprState`].
+  fn exprs_mut(&mut self) -> &mut ExprState {
+    self.exprs.get_or_insert_with(Default::default)
+  }
+
+  /// Stores `fail` in [`ExprState::fails`] and returns its index.
+  fn push_expr_fail(&mut self, fail: ExprFail) -> u32 {
+    let exprs = self.exprs_mut();
+    let idx = dense(exprs.fails.len());
+    exprs.fails.push(fail);
+    idx
+  }
+
+  /// Whether stored failure `fail_idx` is `ExprFail::ExprLimit`.
+  pub(super) fn is_expr_limit(&self, fail_idx: u32) -> bool {
+    self
+      .exprs
+      .as_ref()
+      .and_then(|e| e.fails.get(fail_idx as usize))
+      .is_some_and(|f| matches!(f, ExprFail::ExprLimit { .. }))
+  }
+
+  /// Whether stored failure `fail_idx` is `ExprFail::ValueLimit`.
+  pub(super) fn is_expr_value_limit(&self, fail_idx: u32) -> bool {
+    self
+      .exprs
+      .as_ref()
+      .and_then(|e| e.fails.get(fail_idx as usize))
+      .is_some_and(|f| matches!(f, ExprFail::ValueLimit { .. }))
+  }
+
+  /// Whether stored failure `fail_idx` is `ExprFail::Silent` (already reported elsewhere).
+  pub(super) fn is_expr_silent(&self, fail_idx: u32) -> bool {
+    self
+      .exprs
+      .as_ref()
+      .and_then(|e| e.fails.get(fail_idx as usize))
+      .is_some_and(|f| matches!(f, ExprFail::Silent))
+  }
+
+  /// Whether the stored failure `fail_idx` is a limit that stopped the reading, and no refusal of
+  /// what was read.
+  fn is_expr_stop(&self, fail_idx: u32) -> bool {
+    self.is_expr_limit(fail_idx)
+      || self.is_expr_value_limit(fail_idx)
+      || self.expr_stop(fail_idx).is_some()
+  }
+
+  /// Nullable `TyId` of `core`'s `u32` primitive, cached for shift right operands.
+  fn u32_ty(&mut self) -> Option<TyId> {
+    if let Some(ty) = self.exprs.as_ref().and_then(|e| e.u32_ty) {
+      return Some(ty);
+    }
+    let def = self.find_int_primitive_def(false, 32)?;
+    let ty = self.builder.intern_named(def, &[], false);
+    self.exprs_mut().u32_ty = Some(ty);
+    Some(ty)
+  }
+
+  /// Nullable `TyId` of `core`'s `u8` primitive, cached for `bytes` list expressions.
+  fn u8_ty(&mut self) -> Option<TyId> {
+    if let Some(ty) = self.exprs.as_ref().and_then(|e| e.u8_ty) {
+      return Some(ty);
+    }
+    let def = self.find_int_primitive_def(false, 8)?;
+    let ty = self.builder.intern_named(def, &[], false);
+    self.exprs_mut().u8_ty = Some(ty);
+    Some(ty)
+  }
+
+  /// Looks up the `DefId` of an integer primitive materialized in `core`.
+  fn find_int_primitive_def(&self, signed: bool, width: u32) -> Option<DefId> {
+    let wanted = Primitive::Int(IntPrimitive::new(signed, width));
+    self
+      .primitives
+      .iter()
+      .find(|&&(p, _): &&(Primitive, DefId)| p == wanted)
+      .map(|&(_, def)| def)
+  }
+
+  /// Nullable operand type for an expression expected at `ty` (`P` for `P!` / `NonZero<P>`,
+  /// `f32`/`f64`/`bool` without `!`).
+  fn operand_ty_of(&mut self, ty: Option<TyId>, base: Base) -> Option<TyId> {
+    let ty = ty?;
+    match (base, self.builder.ty_shape(ty)) {
+      (Base::Int(Range { non_zero: true, .. }), Some(Shape::Named(_))) => {
+        self.builder.ty_args(ty).first().copied()
+      }
+      (_, Some(Shape::Named(def))) => Some(self.nullable(ty, def)),
+      _ => Some(ty),
+    }
+  }
+
+  /// Charges `steps` against `Limits::max_expression_steps`, as the meter says.
+  fn charge_expr_steps(&mut self, steps: u64) -> bool {
+    if !self.metered {
+      return true;
+    }
+    match u32::try_from(steps) {
+      Ok(n) => self.expr_steps.charge(n),
+      Err(_) => false,
+    }
+  }
+
+  /// Evaluates an expression inside a `bytes` list element (`const { [1 + 2, 0xFF] }`) at `u8`.
+  /// Returns `Ok(byte)` or `Err(fail_idx)`. Does not emit child `ValueRow`s or unused `IntRow`s;
+  /// `Coercion::byte_strings` keeps the list's bytes, with the steps its elements spent.
+  pub(super) fn eval_byte_list_expr(&mut self, node: u32, read: TreeRead) -> Result<u8, u32> {
+    let target = ExprTarget::Int {
+      signed: false,
+      width: 8,
+      non_zero: false,
+    };
+    let operand_ty = self.u8_ty();
+    match self.eval_expr_loop(node, read, target, operand_ty, None) {
+      Ok(EvalVal::Int(val)) => Ok(val.to_u32().unwrap_or(0) as u8),
+      Ok(_) => Err(self.push_expr_fail(ExprFail::Silent)),
+      Err(fail) => Err(self.push_expr_fail(fail)),
+    }
+  }
+
+  /// Handles `RawKind::Unary(_) | RawKind::Binary(_)` inside `make()`: reads it, emits all operand
+  /// `ValueRow`s in pre-order on success, sets `Expr::Unary`/`Binary`, `Value::ty()`,
+  /// `Value::path()`, and `Value::is_in_range()`, or reports the single diagnostic on failure while
+  /// leaving `id` as one unresolved row.
+  pub(super) fn make_expr(&mut self, id: ValueId, making: Making, base: Base) {
+    let Making {
+      node,
+      ty,
+      read,
+      mode,
+      ..
+    } = making;
+    let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
+      return;
+    };
+    let Some(tree) = self.raw_tree(read) else {
+      return;
+    };
+    let Some(target) = ExprTarget::from_base(base) else {
+      if mode.written() {
+        let (operator, op_str) = self.operator_span_and_str(raw.kind, raw.span);
+        self.report_expr_fail_val(
+          &ExprFail::DisallowedOp {
+            operator,
+            target: DisallowedTarget::Other(ty),
+            op_str,
+          },
+          tree,
+          ty,
+          mode,
+        );
+      }
+      return;
+    };
+    let operand_ty = self.operand_ty_of(ty, base);
+    match self.read_expr(node, read, target, operand_ty) {
+      ExprOutcome::Made(MadeExpr { nodes, root }) => {
+        self.write_expr_rows(id, node, raw.after, tree, ty, mode, nodes);
+        if let Some(last) = self.idents.last_mut() {
+          last.ident = root_ident(root).map(MemberIdent::of);
+        }
+      }
+      // A row is made in the walk alone, and nothing is only judged there.
+      ExprOutcome::Judged(_) => {}
+      ExprOutcome::Failed(fail_idx) => {
+        if mode.written() {
+          self.report_expr_fail(fail_idx, tree, ty, mode);
+        }
+      }
+    }
+  }
+
+  /// Handles `RawKind::Unary(_) | RawKind::Binary(_)` inside `count_node()`.
+  ///
+  /// Remember `count_node` has ALREADY added `1` row for `node` before matching `Class::Expr`.
+  /// When the expression succeeds, this adds the remaining `(raw.after - node) - 1` operand rows.
+  /// When it fails, no extra rows are added (matching `make_expr`'s single unresolved row), and the
+  /// copy does not fit, but for a failure reported elsewhere, which fits.
+  ///
+  /// In a judged count, an expression not read yet at its target pays a step for each node under it
+  /// before it is read: where it is written its bytes paid for one reading, and not for one at each
+  /// type an instantiation gives it.
+  ///
+  /// Its value, `here` being where it is written, goes in the `out` of `count`. What was read under
+  /// a constant still open is not kept.
+  pub(super) fn count_expr(
+    &mut self,
+    count: NodeCount,
+    base: Base,
+    here: Location,
+  ) -> Result<(), Count> {
+    let NodeCount {
+      node,
+      ty,
+      slot,
+      out,
+      names,
+      ..
+    } = count;
+    let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
+      return Ok(());
+    };
+    let Some(read) = self.counted_read() else {
+      return Ok(());
+    };
+    let Some(target) = ExprTarget::from_base(base) else {
+      self.misfit();
+      return Ok(());
+    };
+    let operand_ty = self.operand_ty_of(ty, base);
+
+    let under = raw.after.saturating_sub(node).saturating_sub(1);
+    if names == Names::Unread
+      && self.pays()
+      && self.kept_expr(node, read, target).is_none()
+      && !self.charge(under)
+    {
+      return Err(Count::Past);
+    }
+    let outcome = self.read_expr(node, read, target, operand_ty);
+    let open = names == Names::Open;
+    if open {
+      let env = self.env_at(node, read);
+      self
+        .exprs_mut()
+        .kept
+        .remove(&(NodeRead { node, env }, target));
+    }
+    self.hold(
+      slot,
+      HeldSlot {
+        ident: None,
+        given: false,
+        open,
+      },
+    );
+    let ident = match outcome {
+      ExprOutcome::Made(MadeExpr { root, .. }) => {
+        let ident = root_ident(root);
+        self.put(out, here, ty, ident, ConstValKind::Scalar(root));
+        ident
+      }
+      ExprOutcome::Judged(ident) => Some(ident),
+      ExprOutcome::Failed(fail_idx) => {
+        if self.is_expr_limit(fail_idx) {
+          return Err(Count::PastExpr);
+        }
+        if self.is_expr_value_limit(fail_idx) {
+          return Err(Count::Past);
+        }
+        if let Some(stop) = self.expr_stop(fail_idx) {
+          return Err(unbuilt_count(stop));
+        }
+        if !self.is_expr_silent(fail_idx) {
+          self.misfit();
+        }
+        return Ok(());
+      }
+    };
+    self.hold(
+      slot,
+      HeldSlot {
+        ident: ident.map(MemberIdent::of),
+        given: false,
+        open,
+      },
+    );
+    // A typed operand is the row of what it holds.
+    let rows = under.saturating_sub(self.typed_within(node, raw.after));
+    if rows > 0 {
+      self.add_rows(rows)?;
+    }
+    Ok(())
+  }
+
+  /// Whether the expression `node` is still to be read where `base` is expected. Where no operator
+  /// is evaluated it is never read, so no constant it names is needed.
+  pub(super) fn expr_unread(&self, node: u32, base: Base, read: TreeRead) -> bool {
+    ExprTarget::from_base(base)
+      .is_some_and(|target: ExprTarget| self.kept_expr(node, read, target).is_none())
+  }
+
+  /// What the expression `node`, as `read` reads it, came to at `target`, when it was read there.
+  fn kept_expr(&self, node: u32, read: TreeRead, target: ExprTarget) -> Option<KeptExpr> {
+    let env = self.env_at(node, read);
+    self
+      .exprs
+      .as_ref()?
+      .kept
+      .get(&(NodeRead { node, env }, target))
+      .copied()
+  }
+
+  /// What the expression `node` comes to at `target`: read the first time it is asked, and kept, a
+  /// limit that stopped it included. While the walk is on, its rows' records are made with it, for
+  /// the copy that follows its count; a check, which comes after the walk, makes none. A check
+  /// pays again for a kept one, the steps it cost and none of the work; anyone else reads it for
+  /// nothing.
+  fn read_expr(
+    &mut self,
+    node: u32,
+    read: TreeRead,
+    target: ExprTarget,
+    operand_ty: Option<TyId>,
+  ) -> ExprOutcome {
+    if let Some(KeptExpr { steps, outcome }) = self.kept_expr(node, read, target) {
+      if !self.checking_instantiations {
+        debug_assert!(
+          !matches!(outcome, ExprOutcome::Judged(_)),
+          "the walk reads no expression a check read first"
+        );
+        return outcome;
+      }
+      if let ExprOutcome::Failed(fail_idx) = outcome
+        && self.is_expr_stop(fail_idx)
+      {
+        return outcome;
+      }
+      return match self.pay_again(node, steps) {
+        Ok(()) => outcome,
+        Err(fail_idx) => ExprOutcome::Failed(fail_idx),
+      };
+    }
+    let before = self.expr_steps.left();
+    let evaluated = if self.checking_instantiations {
+      self.eval_expr_judged(node, read, target, operand_ty)
+    } else {
+      self.eval_expr_materialize(node, read, target, operand_ty)
+    };
+    let outcome = match evaluated {
+      Ok(outcome) => outcome,
+      Err(fail) => ExprOutcome::Failed(self.push_expr_fail(fail)),
+    };
+    let steps = before.saturating_sub(self.expr_steps.left());
+    let env = self.env_at(node, read);
+    self.exprs_mut().kept.insert(
+      (NodeRead { node, env }, target),
+      KeptExpr { steps, outcome },
+    );
+    outcome
+  }
+
+  /// Charges a check the `steps` that reading `node`, an expression or a `bytes` list, once cost.
+  /// When the budget cannot pay them, the failure that says so, which is the check's and not
+  /// `node`'s: what is kept of `node` stays as it was.
+  pub(super) fn pay_again(&mut self, node: u32, steps: u32) -> Result<(), u32> {
+    if self.charge_expr_steps(u64::from(steps)) {
+      return Ok(());
+    }
+    let (kind, span) = self
+      .raw
+      .nodes
+      .get(node as usize)
+      .map_or((RawKind::Null, SimpleSpan::new(0, 0)), |raw: &RawNode| {
+        (raw.kind, raw.span)
+      });
+    let (operator, _) = self.operator_span_and_str(kind, span);
+    Err(self.push_expr_fail(ExprFail::ExprLimit { operator }))
+  }
+
+  /// Whether `refused` is a limit that stopped the reading of an expression.
+  pub(super) fn is_stopped(&self, refused: Refused) -> bool {
+    matches!(refused.why, Why::ExprFailed(fail_idx) if self.is_expr_stop(fail_idx))
+  }
+
+  /// Evaluates `root_node..after` iteratively, materializing `IntRow`/`FloatRow`s and per-node
+  /// [`CachedNode`] entries into `ExprState::nodes`.
+  fn eval_expr_materialize(
+    &mut self,
+    root_node: u32,
+    read: TreeRead,
+    target: ExprTarget,
+    operand_ty: Option<TyId>,
+  ) -> Result<ExprOutcome, ExprFail> {
+    let raw = self
+      .raw
+      .nodes
+      .get(root_node as usize)
+      .copied()
+      .ok_or(ExprFail::Silent)?;
+    let count = raw.after.saturating_sub(root_node) as usize;
+    let mut local_nodes: Vec<CachedNode> = vec![CachedNode::default(); count];
+    let root_val =
+      self.eval_expr_loop(root_node, read, target, operand_ty, Some(&mut local_nodes))?;
+
+    let root_cached = local_nodes[0];
+    let root = match (target, root_val, root_cached.val) {
+      (ExprTarget::Int { .. }, EvalVal::Int(val), CachedVal::IntRow(row)) => Scalar::Int {
+        row,
+        negative: val.is_negative(),
+        bits: val.bit_length(),
+        power: val.is_power_of_two(),
+      },
+      (ExprTarget::Float { single }, EvalVal::Float(value), CachedVal::FloatRow(row)) => {
+        Scalar::Float { row, value, single }
+      }
+      (ExprTarget::Bool, EvalVal::Bool(flag), CachedVal::Bool(_)) => Scalar::Bool(flag),
+      _ => return Err(ExprFail::Silent),
+    };
+
+    let exprs = self.exprs_mut();
+    let start = dense(exprs.nodes.len());
+    exprs.nodes.extend(local_nodes);
+    let end = dense(exprs.nodes.len());
+    Ok(ExprOutcome::Made(MadeExpr {
+      nodes: PoolRange { start, end },
+      root,
+    }))
+  }
+
+  /// Evaluates `root_node..after` iteratively without storing anything in the model: the value's
+  /// [`Ident`], an integer's in coercion's own pool.
+  fn eval_expr_judged(
+    &mut self,
+    root_node: u32,
+    read: TreeRead,
+    target: ExprTarget,
+    operand_ty: Option<TyId>,
+  ) -> Result<ExprOutcome, ExprFail> {
+    let root_val = self.eval_expr_loop(root_node, read, target, operand_ty, None)?;
+    let ident = match (target, &root_val) {
+      (ExprTarget::Int { .. }, EvalVal::Int(val)) => {
+        let start = dense(self.magnitudes.len());
+        let mut buf = Vec::new();
+        val.write_le_bytes(&mut buf);
+        let len = dense(buf.len());
+        self.magnitudes.extend_from_slice(&buf);
+        Ident::Int(super::Digits {
+          negative: val.is_negative() && len != 0,
+          start,
+          len,
+        })
+      }
+      (ExprTarget::Float { single }, EvalVal::Float(v)) => float_ident(*v, single),
+      (ExprTarget::Bool, EvalVal::Bool(flag)) => Ident::Bool(*flag),
+      _ => return Err(ExprFail::Silent),
+    };
+    Ok(ExprOutcome::Judged(ident))
+  }
+
+  /// Core iterative post-order expression evaluator (zero recursion).
+  ///
+  /// When `out_nodes` is `Some`, populates one [`CachedNode`] per raw node in `root_node..after`
+  /// and materializes `IntRow`/`FloatRow` records in `self.builder`. When `out_nodes` is `None`,
+  /// performs pure evaluation in judge mode without modifying `self.builder`.
+  fn eval_expr_loop(
+    &mut self,
+    root_node: u32,
+    read: TreeRead,
+    target: ExprTarget,
+    operand_ty: Option<TyId>,
+    mut out_nodes: Option<&mut [CachedNode]>,
+  ) -> Result<EvalVal, ExprFail> {
+    let tree = self.raw_tree(read).ok_or(ExprFail::Silent)?;
+    let arithmetic = self.types.options().integer_arithmetic();
+    let judge = out_nodes.is_none();
+
+    let mut frames: Vec<EvalFrame> = vec![EvalFrame::Enter {
+      node: root_node,
+      target,
+      operand_ty,
+      role: PositionRole::Root,
+    }];
+    let mut vals: Vec<EvalVal> = Vec::new();
+
+    while let Some(frame) = frames.pop() {
+      self.types.tick();
+      match frame {
+        EvalFrame::Enter {
+          node,
+          target,
+          operand_ty,
+          role,
+        } => {
+          let raw = self
+            .raw
+            .nodes
+            .get(node as usize)
+            .copied()
+            .ok_or(ExprFail::Silent)?;
+          match raw.kind {
+            RawKind::Unary(u_idx) => {
+              let unary = self
+                .raw
+                .unaries
+                .get(u_idx as usize)
+                .copied()
+                .ok_or(ExprFail::Silent)?;
+              self.check_unary_allowed(unary, target)?;
+              let operand_node = node.saturating_add(1);
+              frames.push(EvalFrame::ApplyUnary {
+                node,
+                unary,
+                operand_node,
+                target,
+                operand_ty,
+                role,
+              });
+              frames.push(EvalFrame::Enter {
+                node: operand_node,
+                target: target.inner(),
+                operand_ty,
+                role: PositionRole::Inner,
+              });
+            }
+            RawKind::Binary(b_idx) => {
+              let binary = self
+                .raw
+                .binaries
+                .get(b_idx as usize)
+                .copied()
+                .ok_or(ExprFail::Silent)?;
+              self.check_binary_allowed(binary, target)?;
+              let left_node = node.saturating_add(1);
+              let right_node = self
+                .raw
+                .nodes
+                .get(left_node as usize)
+                .map_or(raw.after, |n| n.after);
+              let (right_target, right_op_ty, right_role) =
+                if matches!(binary.op, BinaryOp::Shl | BinaryOp::Shr) {
+                  (
+                    ExprTarget::Int {
+                      signed: false,
+                      width: 32,
+                      non_zero: false,
+                    },
+                    self.u32_ty(),
+                    PositionRole::ShiftAmount,
+                  )
+                } else {
+                  (target.inner(), operand_ty, PositionRole::Inner)
+                };
+              frames.push(EvalFrame::ApplyBinary {
+                node,
+                binary,
+                left_node,
+                right_node,
+                target,
+                operand_ty,
+                role,
+              });
+              frames.push(EvalFrame::Enter {
+                node: right_node,
+                target: right_target,
+                operand_ty: right_op_ty,
+                role: right_role,
+              });
+              frames.push(EvalFrame::Enter {
+                node: left_node,
+                target: target.inner(),
+                operand_ty,
+                role: PositionRole::Inner,
+              });
+            }
+            RawKind::Typed(head) => {
+              let refused = |reason: InvalidOperandReason| ExprFail::InvalidOperand {
+                operand: node,
+                reason,
+              };
+              match self.operand_head(head, read) {
+                OperandHead::Type(written) => {
+                  if !operand_ty.is_some_and(|expected: TyId| self.same_type(written, expected)) {
+                    return Err(refused(InvalidOperandReason::Ascription {
+                      written,
+                      expected_ty: operand_ty,
+                    }));
+                  }
+                }
+                OperandHead::NoType => return Err(refused(InvalidOperandReason::Head(head))),
+                OperandHead::Said => return Err(ExprFail::Silent),
+                OperandHead::Stopped(stop) => return Err(ExprFail::Head { node, stop }),
+              }
+              // What it holds is held to the type on its own, whatever computes with it.
+              frames.push(EvalFrame::Enter {
+                node: node.saturating_add(1),
+                target: target.inner(),
+                operand_ty,
+                role: PositionRole::Root,
+              });
+            }
+            _ => {
+              let (val, cached) = self
+                .eval_leaf_operand(node, raw, tree, target, operand_ty, role, arithmetic, judge)?;
+              if let Some(slot) = out_nodes
+                .as_deref_mut()
+                .and_then(|slice| slice.get_mut((node - root_node) as usize))
+              {
+                *slot = cached;
+              }
+              vals.push(val);
+            }
+          }
+        }
+        EvalFrame::ApplyUnary {
+          node,
+          unary,
+          operand_node,
+          target,
+          operand_ty,
+          role,
+        } => {
+          let operand_val = vals.pop().ok_or(ExprFail::Silent)?;
+          let operand_span = self
+            .raw
+            .nodes
+            .get(operand_node as usize)
+            .map_or(SimpleSpan::new(0, 0), |n| n.span);
+          let node_span = self
+            .raw
+            .nodes
+            .get(node as usize)
+            .map_or(SimpleSpan::new(0, 0), |n| n.span);
+          let (res_val, out_of_range) = match (target, operand_val) {
+            (ExprTarget::Bool, EvalVal::Bool(flag)) => {
+              if !self.charge_expr_steps(1) {
+                return Err(ExprFail::ExprLimit {
+                  operator: unary.operator,
+                });
+              }
+              (EvalVal::Bool(!flag), false)
+            }
+            (ExprTarget::Float { single }, EvalVal::Float(v)) => {
+              if !self.charge_expr_steps(1) {
+                return Err(ExprFail::ExprLimit {
+                  operator: unary.operator,
+                });
+              }
+              let res = if single { f64::from(-(v as f32)) } else { -v };
+              (EvalVal::Float(res), false)
+            }
+            (
+              ExprTarget::Int {
+                signed,
+                width,
+                non_zero,
+              },
+              EvalVal::Int(a),
+            ) => {
+              let op_cost = 1u64.saturating_add(a.limb_count());
+              if !self.charge_expr_steps(op_cost) {
+                return Err(ExprFail::ExprLimit {
+                  operator: unary.operator,
+                });
+              }
+              let res = match unary.op {
+                UnaryOp::Neg => {
+                  let r = a.neg();
+                  if !self.charge_expr_steps(r.limb_count()) {
+                    return Err(ExprFail::ExprLimit {
+                      operator: unary.operator,
+                    });
+                  }
+                  if arithmetic != IntegerArithmetic::FinalValue && !r.fits(signed, width) {
+                    return Err(ExprFail::OpOverflow {
+                      operator: unary.operator,
+                      left: operand_span,
+                      right: None,
+                      kind: OpOverflowKind::Int {
+                        signed,
+                        width,
+                        value_text: r.format_bounded(),
+                      },
+                    });
+                  }
+                  r
+                }
+                UnaryOp::Not => {
+                  if signed {
+                    let r = a.not_signed();
+                    if !self.charge_expr_steps(r.limb_count()) {
+                      return Err(ExprFail::ExprLimit {
+                        operator: unary.operator,
+                      });
+                    }
+                    if arithmetic != IntegerArithmetic::FinalValue && !r.fits(signed, width) {
+                      return Err(ExprFail::OpOverflow {
+                        operator: unary.operator,
+                        left: operand_span,
+                        right: None,
+                        kind: OpOverflowKind::Int {
+                          signed,
+                          width,
+                          value_text: r.format_bounded(),
+                        },
+                      });
+                    }
+                    r
+                  } else {
+                    if !a.fits(false, width) {
+                      return Err(ExprFail::OpOverflow {
+                        operator: unary.operator,
+                        left: operand_span,
+                        right: None,
+                        kind: OpOverflowKind::UnsignedNot {
+                          width,
+                          value_text: a.format_bounded(),
+                        },
+                      });
+                    }
+                    let res_limbs = a.not_unsigned_result_limbs(width);
+                    if !self.charge_expr_steps(res_limbs) {
+                      return Err(ExprFail::ExprLimit {
+                        operator: unary.operator,
+                      });
+                    }
+                    a.not_unsigned_with_limbs(width, res_limbs as usize)
+                  }
+                }
+              };
+              let oor =
+                check_position_root(&res, node_span, signed, width, non_zero, role, arithmetic)?;
+              (EvalVal::Int(res), oor)
+            }
+            _ => return Err(ExprFail::Silent),
+          };
+          if let Some(nodes_slice) = out_nodes.as_deref_mut() {
+            let skip_materialize = role == PositionRole::ShiftAmount
+              && matches!(&res_val, EvalVal::Int(v) if !v.fits(false, 32));
+            if !skip_materialize {
+              let cached = self.materialize_computed(
+                node,
+                tree,
+                &res_val,
+                if node == root_node { None } else { operand_ty },
+                out_of_range,
+              );
+              if let Some(slot) = nodes_slice.get_mut((node - root_node) as usize) {
+                *slot = cached;
+              }
+            }
+          }
+          vals.push(res_val);
+        }
+        EvalFrame::ApplyBinary {
+          node,
+          binary,
+          left_node,
+          right_node,
+          target,
+          operand_ty,
+          role,
+        } => {
+          let right_val = vals.pop().ok_or(ExprFail::Silent)?;
+          let left_val = vals.pop().ok_or(ExprFail::Silent)?;
+          let left_span = self
+            .raw
+            .nodes
+            .get(left_node as usize)
+            .map_or(SimpleSpan::new(0, 0), |n| n.span);
+          let right_span = self
+            .raw
+            .nodes
+            .get(right_node as usize)
+            .map_or(SimpleSpan::new(0, 0), |n| n.span);
+          let node_span = self
+            .raw
+            .nodes
+            .get(node as usize)
+            .map_or(SimpleSpan::new(0, 0), |n| n.span);
+
+          let (res_val, out_of_range) = match (target, left_val, right_val) {
+            (ExprTarget::Float { single }, EvalVal::Float(a), EvalVal::Float(b)) => {
+              if !self.charge_expr_steps(1) {
+                return Err(ExprFail::ExprLimit {
+                  operator: binary.operator,
+                });
+              }
+              if matches!(binary.op, BinaryOp::Div | BinaryOp::Rem) && b == 0.0 {
+                return Err(ExprFail::DivisionByZero {
+                  operator: binary.operator,
+                  left: left_span,
+                  right: right_span,
+                });
+              }
+              let res = if single {
+                let (af, bf) = (a as f32, b as f32);
+                let rf = match binary.op {
+                  BinaryOp::Add => af + bf,
+                  BinaryOp::Sub => af - bf,
+                  BinaryOp::Mul => af * bf,
+                  BinaryOp::Div => af / bf,
+                  BinaryOp::Rem => af % bf,
+                  _ => return Err(ExprFail::Silent),
+                };
+                if !rf.is_finite() {
+                  return Err(ExprFail::OpOverflow {
+                    operator: binary.operator,
+                    left: left_span,
+                    right: Some(right_span),
+                    kind: OpOverflowKind::Float { single: true },
+                  });
+                }
+                f64::from(rf)
+              } else {
+                let r = match binary.op {
+                  BinaryOp::Add => a + b,
+                  BinaryOp::Sub => a - b,
+                  BinaryOp::Mul => a * b,
+                  BinaryOp::Div => a / b,
+                  BinaryOp::Rem => a % b,
+                  _ => return Err(ExprFail::Silent),
+                };
+                if !r.is_finite() {
+                  return Err(ExprFail::OpOverflow {
+                    operator: binary.operator,
+                    left: left_span,
+                    right: Some(right_span),
+                    kind: OpOverflowKind::Float { single: false },
+                  });
+                }
+                r
+              };
+              (EvalVal::Float(res), false)
+            }
+            (
+              ExprTarget::Int { width, .. },
+              EvalVal::Int(a),
+              EvalVal::OutOfRangeShift(shift_node),
+            ) if matches!(binary.op, BinaryOp::Shl | BinaryOp::Shr) => {
+              let op_cost = 1u64.saturating_add(a.limb_count());
+              if !self.charge_expr_steps(op_cost) {
+                return Err(ExprFail::ExprLimit {
+                  operator: binary.operator,
+                });
+              }
+              let amount = self
+                .raw
+                .nodes
+                .get(shift_node as usize)
+                .map_or_else(String::new, |n| {
+                  format!("{}", Excerpt(self.raw.text(tree.source, n.span)))
+                });
+              return Err(ExprFail::ShiftOutOfRange {
+                operator: binary.operator,
+                left: left_span,
+                right: right_span,
+                amount,
+                width,
+              });
+            }
+            (
+              ExprTarget::Int {
+                signed,
+                width,
+                non_zero,
+              },
+              EvalVal::Int(a),
+              EvalVal::Int(b),
+            ) => {
+              let op_cost = match binary.op {
+                BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                  1u64.saturating_add(a.limb_count().saturating_mul(b.limb_count()))
+                }
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::BitAnd
+                | BinaryOp::BitXor
+                | BinaryOp::BitOr
+                | BinaryOp::Shl
+                | BinaryOp::Shr => 1u64
+                  .saturating_add(a.limb_count())
+                  .saturating_add(b.limb_count()),
+              };
+              if !self.charge_expr_steps(op_cost) {
+                return Err(ExprFail::ExprLimit {
+                  operator: binary.operator,
+                });
+              }
+              let res = match binary.op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+                  let r = match binary.op {
+                    BinaryOp::Add => a.add(&b),
+                    BinaryOp::Sub => a.sub(&b),
+                    BinaryOp::Mul => a.mul(&b),
+                    _ => unreachable!(),
+                  };
+                  if !self.charge_expr_steps(r.limb_count()) {
+                    return Err(ExprFail::ExprLimit {
+                      operator: binary.operator,
+                    });
+                  }
+                  if arithmetic != IntegerArithmetic::FinalValue && !r.fits(signed, width) {
+                    return Err(ExprFail::OpOverflow {
+                      operator: binary.operator,
+                      left: left_span,
+                      right: Some(right_span),
+                      kind: OpOverflowKind::Int {
+                        signed,
+                        width,
+                        value_text: r.format_bounded(),
+                      },
+                    });
+                  }
+                  r
+                }
+                BinaryOp::Div | BinaryOp::Rem => {
+                  let Some((q, rem)) = a.div_rem(&b) else {
+                    return Err(ExprFail::DivisionByZero {
+                      operator: binary.operator,
+                      left: left_span,
+                      right: right_span,
+                    });
+                  };
+                  let r = if matches!(binary.op, BinaryOp::Div) {
+                    q
+                  } else {
+                    rem
+                  };
+                  if !self.charge_expr_steps(r.limb_count()) {
+                    return Err(ExprFail::ExprLimit {
+                      operator: binary.operator,
+                    });
+                  }
+                  if matches!(binary.op, BinaryOp::Div)
+                    && arithmetic != IntegerArithmetic::FinalValue
+                    && !r.fits(signed, width)
+                  {
+                    return Err(ExprFail::OpOverflow {
+                      operator: binary.operator,
+                      left: left_span,
+                      right: Some(right_span),
+                      kind: OpOverflowKind::Int {
+                        signed,
+                        width,
+                        value_text: r.format_bounded(),
+                      },
+                    });
+                  }
+                  r
+                }
+                BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                  let r = match binary.op {
+                    BinaryOp::BitAnd => a.bitand(&b),
+                    BinaryOp::BitOr => a.bitor(&b),
+                    BinaryOp::BitXor => a.bitxor(&b),
+                    _ => unreachable!(),
+                  };
+                  if !self.charge_expr_steps(r.limb_count()) {
+                    return Err(ExprFail::ExprLimit {
+                      operator: binary.operator,
+                    });
+                  }
+                  r
+                }
+                BinaryOp::Shl => {
+                  let Some(shift) = b.to_u32().filter(|&s| s < width) else {
+                    return Err(ExprFail::ShiftOutOfRange {
+                      operator: binary.operator,
+                      left: left_span,
+                      right: right_span,
+                      amount: b.format_bounded(),
+                      width,
+                    });
+                  };
+                  if arithmetic == IntegerArithmetic::Rust {
+                    let plan = a.plan_shl_rust(shift, signed, width);
+                    if !self.charge_expr_steps(plan.result_limbs()) {
+                      return Err(ExprFail::ExprLimit {
+                        operator: binary.operator,
+                      });
+                    }
+                    a.shl_rust_with_plan(shift, width, plan)
+                  } else {
+                    let fits = a.is_zero()
+                      || number::fits(
+                        a.is_negative(),
+                        a.bit_length().saturating_add(u64::from(shift)),
+                        a.is_power_of_two(),
+                        signed,
+                        width,
+                      );
+                    if !fits {
+                      return Err(ExprFail::OpOverflow {
+                        operator: binary.operator,
+                        left: left_span,
+                        right: Some(right_span),
+                        kind: OpOverflowKind::Shl { signed, width },
+                      });
+                    }
+                    let res_limbs = if a.is_zero() {
+                      0
+                    } else {
+                      a.bit_length().saturating_add(u64::from(shift)).div_ceil(64)
+                    };
+                    if !self.charge_expr_steps(res_limbs) {
+                      return Err(ExprFail::ExprLimit {
+                        operator: binary.operator,
+                      });
+                    }
+                    a.shl_exact(shift)
+                  }
+                }
+                BinaryOp::Shr => {
+                  let Some(shift) = b.to_u32().filter(|&s| s < width) else {
+                    return Err(ExprFail::ShiftOutOfRange {
+                      operator: binary.operator,
+                      left: left_span,
+                      right: right_span,
+                      amount: b.format_bounded(),
+                      width,
+                    });
+                  };
+                  let r = a.shr_floor(shift);
+                  if !self.charge_expr_steps(r.limb_count()) {
+                    return Err(ExprFail::ExprLimit {
+                      operator: binary.operator,
+                    });
+                  }
+                  r
+                }
+              };
+              let oor =
+                check_position_root(&res, node_span, signed, width, non_zero, role, arithmetic)?;
+              (EvalVal::Int(res), oor)
+            }
+            _ => return Err(ExprFail::Silent),
+          };
+          if let Some(nodes_slice) = out_nodes.as_deref_mut() {
+            let skip_materialize = role == PositionRole::ShiftAmount
+              && matches!(&res_val, EvalVal::Int(v) if !v.fits(false, 32));
+            if !skip_materialize {
+              let cached = self.materialize_computed(
+                node,
+                tree,
+                &res_val,
+                if node == root_node { None } else { operand_ty },
+                out_of_range,
+              );
+              if let Some(slot) = nodes_slice.get_mut((node - root_node) as usize) {
+                *slot = cached;
+              }
+            }
+          }
+          vals.push(res_val);
+        }
+      }
+    }
+
+    vals.pop().ok_or(ExprFail::Silent)
+  }
+
+  /// Validates that `unary` is permitted on `target`.
+  fn check_unary_allowed(&self, unary: RawUnary, target: ExprTarget) -> Result<(), ExprFail> {
+    match (target, unary.op) {
+      (ExprTarget::Int { .. }, UnaryOp::Neg | UnaryOp::Not)
+      | (ExprTarget::Float { .. }, UnaryOp::Neg)
+      | (ExprTarget::Bool, UnaryOp::Not) => Ok(()),
+      (ExprTarget::Float { single }, UnaryOp::Not) => Err(ExprFail::DisallowedOp {
+        operator: unary.operator,
+        target: DisallowedTarget::Float { single },
+        op_str: "!",
+      }),
+      (ExprTarget::Bool, UnaryOp::Neg) => Err(ExprFail::DisallowedOp {
+        operator: unary.operator,
+        target: DisallowedTarget::Bool,
+        op_str: "-",
+      }),
+    }
+  }
+
+  /// Validates that `binary` is permitted on `target`.
+  fn check_binary_allowed(&self, binary: RawBinary, target: ExprTarget) -> Result<(), ExprFail> {
+    match (target, binary.op) {
+      (ExprTarget::Int { .. }, _)
+      | (
+        ExprTarget::Float { .. },
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Add | BinaryOp::Sub,
+      ) => Ok(()),
+      (ExprTarget::Float { single }, op) => Err(ExprFail::DisallowedOp {
+        operator: binary.operator,
+        target: DisallowedTarget::Float { single },
+        op_str: binary_op_str(op),
+      }),
+      (ExprTarget::Bool, op) => Err(ExprFail::DisallowedOp {
+        operator: binary.operator,
+        target: DisallowedTarget::Bool,
+        op_str: binary_op_str(op),
+      }),
+    }
+  }
+
+  /// Evaluates a single leaf operand (`Int`, `Float`, `Boolean`, `Path`, etc.) inside an
+  /// expression.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "operand evaluation needs node, raw, tree, target, expected operand type, position flag, switch, and judge flag"
+  )]
+  fn eval_leaf_operand(
+    &mut self,
+    node: u32,
+    raw: RawNode,
+    tree: RawTree,
+    target: ExprTarget,
+    operand_ty: Option<TyId>,
+    role: PositionRole,
+    arithmetic: IntegerArithmetic,
+    judge: bool,
+  ) -> Result<(EvalVal, CachedNode), ExprFail> {
+    let source = tree.source;
+    if matches!(raw.kind, RawKind::Refused) {
+      return Err(ExprFail::Silent);
+    }
+    if let RawKind::Path(row) = raw.kind {
+      return self.eval_path_operand(node, row, tree, target, operand_ty, role, arithmetic, judge);
+    }
+    match (target, raw.kind) {
+      (
+        ExprTarget::Int {
+          signed,
+          width,
+          non_zero: _,
+        },
+        RawKind::Int(IntSpelling { radix, suffix_len }),
+      ) => {
+        if suffix_len > 0
+          && self.int_suffix(node, source, suffix_len) != Some(IntPrimitive::new(signed, width))
+        {
+          return Err(ExprFail::InvalidOperand {
+            operand: node,
+            reason: InvalidOperandReason::WrongKind {
+              expected_ty: operand_ty,
+            },
+          });
+        }
+        let scanned = self
+          .scanned(node, source, radix)
+          .ok_or(ExprFail::InvalidOperand {
+            operand: node,
+            reason: InvalidOperandReason::WrongKind {
+              expected_ty: operand_ty,
+            },
+          })?;
+        // Unsuffixed shift-amount literals defer range checking to the enclosing shift so negative
+        // or huge amounts report `shift-out-of-range` at the shift operator.
+        if role == PositionRole::ShiftAmount && suffix_len == 0 {
+          if scanned.significant > number::max_digits(radix, 32) {
+            return Ok((EvalVal::OutOfRangeShift(node), CachedNode::default()));
+          }
+          let Some(converted) = self.converted(node, source, radix, scanned) else {
+            return Err(ExprFail::ValueLimit {
+              node,
+              digits: scanned.significant,
+            });
+          };
+          let fits = number::fits(scanned.negative, converted.bits, converted.power, false, 32);
+          let val = BigInt::from_le_bytes(scanned.negative, self.magnitude(converted));
+          let cached_val = if judge || !fits {
+            CachedVal::IntRow(0)
+          } else {
+            CachedVal::IntRow(self.int_row(node, tree, scanned.negative, converted))
+          };
+          return Ok((
+            EvalVal::Int(val),
+            CachedNode {
+              ty: operand_ty,
+              val: cached_val,
+              out_of_range: false,
+              const_def: None,
+            },
+          ));
+        }
+        // A literal must fit `P` when `EveryStep`/`Rust` is active, when it stands as the outer
+        // position root, or when it carries an explicit type suffix.
+        let check_range = role == PositionRole::Root
+          || arithmetic != IntegerArithmetic::FinalValue
+          || suffix_len > 0;
+        let range = Range {
+          signed,
+          width,
+          non_zero: false,
+        };
+        if check_range && scanned.significant > number::max_digits(radix, width) {
+          return Err(ExprFail::LiteralOverflow {
+            node,
+            why: LiteralOverflowWhy::IntRange(range),
+          });
+        }
+        let Some(converted) = self.converted(node, source, radix, scanned) else {
+          return Err(ExprFail::ValueLimit {
+            node,
+            digits: scanned.significant,
+          });
+        };
+        let fits = number::fits(
+          scanned.negative,
+          converted.bits,
+          converted.power,
+          signed,
+          width,
+        );
+        if check_range && !fits {
+          return Err(ExprFail::LiteralOverflow {
+            node,
+            why: LiteralOverflowWhy::IntRange(range),
+          });
+        }
+        let val = BigInt::from_le_bytes(scanned.negative, self.magnitude(converted));
+        let cached_val = if judge {
+          CachedVal::IntRow(0)
+        } else {
+          CachedVal::IntRow(self.int_row(node, tree, scanned.negative, converted))
+        };
+        Ok((
+          EvalVal::Int(val),
+          CachedNode {
+            ty: operand_ty,
+            val: cached_val,
+            out_of_range: role == PositionRole::Inner && !fits,
+            const_def: None,
+          },
+        ))
+      }
+      (ExprTarget::Float { single }, RawKind::Float(FloatSpelling { suffix, .. })) => {
+        if let Some(suffix) = suffix {
+          let expected = if single {
+            FloatSuffixKind::F32
+          } else {
+            FloatSuffixKind::F64
+          };
+          if suffix != expected {
+            return Err(ExprFail::InvalidOperand {
+              operand: node,
+              reason: InvalidOperandReason::WrongKind {
+                expected_ty: operand_ty,
+              },
+            });
+          }
+        }
+        self.eval_float_literal_operand(node, tree, single, operand_ty, judge)
+      }
+      (ExprTarget::Float { single }, RawKind::Int(IntSpelling { suffix_len, .. })) => {
+        if !self.types.options().integer_operands_in_floats() {
+          return Err(ExprFail::InvalidOperand {
+            operand: node,
+            reason: InvalidOperandReason::IntInFloat {
+              single,
+              const_def: None,
+            },
+          });
+        }
+        if suffix_len > 0 {
+          return Err(ExprFail::InvalidOperand {
+            operand: node,
+            reason: InvalidOperandReason::WrongKind {
+              expected_ty: operand_ty,
+            },
+          });
+        }
+        self.eval_float_literal_operand(node, tree, single, operand_ty, judge)
+      }
+      (ExprTarget::Bool, RawKind::Boolean(flag)) => Ok((
+        EvalVal::Bool(flag),
+        CachedNode {
+          ty: operand_ty,
+          val: CachedVal::Bool(flag),
+          out_of_range: false,
+          const_def: None,
+        },
+      )),
+      _ => Err(ExprFail::InvalidOperand {
+        operand: node,
+        reason: InvalidOperandReason::WrongKind {
+          expected_ty: operand_ty,
+        },
+      }),
+    }
+  }
+
+  /// Evaluates a float (or allowed unsuffixed integer) literal operand inside a float expression.
+  fn eval_float_literal_operand(
+    &mut self,
+    node: u32,
+    tree: RawTree,
+    single: bool,
+    operand_ty: Option<TyId>,
+    judge: bool,
+  ) -> Result<(EvalVal, CachedNode), ExprFail> {
+    let read = self
+      .float_read(node, tree.source)
+      .ok_or(ExprFail::InvalidOperand {
+        operand: node,
+        reason: InvalidOperandReason::WrongKind {
+          expected_ty: operand_ty,
+        },
+      })?;
+    let value = if single {
+      let narrow = read.single.ok_or(ExprFail::LiteralOverflow {
+        node,
+        why: LiteralOverflowWhy::FloatSingle,
+      })?;
+      f64::from(narrow)
+    } else {
+      read.value.ok_or(ExprFail::LiteralOverflow {
+        node,
+        why: LiteralOverflowWhy::FloatInfinite,
+      })?
+    };
+    let cached_val = if judge {
+      CachedVal::FloatRow(0)
+    } else {
+      CachedVal::FloatRow(self.float_row(node, tree, value, single))
+    };
+    Ok((
+      EvalVal::Float(value),
+      CachedNode {
+        ty: operand_ty,
+        val: cached_val,
+        out_of_range: false,
+        const_def: None,
+      },
+    ))
+  }
+
+  /// Evaluates a path operand (constant reference or invalid path) inside an expression.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "path operand evaluation mirrors eval_leaf_operand plus the path row"
+  )]
+  fn eval_path_operand(
+    &mut self,
+    node: u32,
+    row: u32,
+    tree: RawTree,
+    target: ExprTarget,
+    operand_ty: Option<TyId>,
+    role: PositionRole,
+    arithmetic: IntegerArithmetic,
+    judge: bool,
+  ) -> Result<(EvalVal, CachedNode), ExprFail> {
+    if self.unknown_root(node) {
+      return Err(ExprFail::Silent);
+    }
+    match self.lookup_constant(row, tree) {
+      ConstantLookup::Found(const_def) => {
+        // One that has no value, on a cycle, stopped or still open, said why elsewhere.
+        let Some(kind) = self.known_value(const_def) else {
+          return Err(ExprFail::Silent);
+        };
+        match (target, kind) {
+          (
+            ExprTarget::Int { signed, width, .. },
+            ConstValKind::Scalar(Scalar::Int {
+              row: int_row,
+              negative,
+              bits,
+              power,
+            }),
+          ) => {
+            let fits = number::fits(negative, bits, power, signed, width);
+            let check_range = match role {
+              PositionRole::Root => true,
+              PositionRole::ShiftAmount => false,
+              PositionRole::Inner => arithmetic != IntegerArithmetic::FinalValue,
+            };
+            if check_range && !fits {
+              return Err(ExprFail::ConstOperand {
+                node,
+                const_def,
+                mismatch: ConstOperandMismatch::IntRange(Range {
+                  signed,
+                  width,
+                  non_zero: false,
+                }),
+              });
+            }
+            let val = match self.builder.int_row(int_row) {
+              Some((neg, mag, _)) => BigInt::from_le_bytes(neg, mag),
+              None => return Err(ExprFail::Silent),
+            };
+            Ok((
+              EvalVal::Int(val),
+              CachedNode {
+                ty: operand_ty,
+                val: CachedVal::IntRow(int_row),
+                out_of_range: role == PositionRole::Inner && !fits,
+                const_def: Some(const_def),
+              },
+            ))
+          }
+          (
+            ExprTarget::Float { single },
+            ConstValKind::Scalar(Scalar::Float {
+              row: float_row,
+              value,
+              single: c_single,
+            }),
+          ) => {
+            if !single || c_single {
+              return Ok((
+                EvalVal::Float(value),
+                CachedNode {
+                  ty: operand_ty,
+                  val: CachedVal::FloatRow(float_row),
+                  out_of_range: false,
+                  const_def: Some(const_def),
+                },
+              ));
+            }
+            let narrow = value as f32;
+            if !narrow.is_finite() {
+              return Err(ExprFail::ConstOperand {
+                node,
+                const_def,
+                mismatch: ConstOperandMismatch::FloatSingle,
+              });
+            }
+            if f64::from(narrow) == value {
+              return Ok((
+                EvalVal::Float(value),
+                CachedNode {
+                  ty: operand_ty,
+                  val: CachedVal::FloatRow(float_row),
+                  out_of_range: false,
+                  const_def: Some(const_def),
+                },
+              ));
+            }
+            if self.types.options().rounded_float_constants() {
+              let rounded = f64::from(narrow);
+              let out_row = if judge {
+                0
+              } else {
+                let text = self
+                  .builder
+                  .float_row(float_row)
+                  .map(|(_, text)| text)
+                  .ok_or(ExprFail::Silent)?;
+                self.cached_const_float_row(FloatRowSrc::FloatRow(float_row), true, rounded, text)
+              };
+              return Ok((
+                EvalVal::Float(rounded),
+                CachedNode {
+                  ty: operand_ty,
+                  val: CachedVal::FloatRow(out_row),
+                  out_of_range: false,
+                  const_def: Some(const_def),
+                },
+              ));
+            }
+            Err(ExprFail::ConstOperand {
+              node,
+              const_def,
+              mismatch: ConstOperandMismatch::InexactFloat { value },
+            })
+          }
+          (
+            ExprTarget::Float { single },
+            ConstValKind::Scalar(Scalar::Int {
+              row: int_row,
+              negative,
+              ..
+            }),
+          ) => {
+            if !self.types.options().integer_operands_in_floats() {
+              return Err(ExprFail::InvalidOperand {
+                operand: node,
+                reason: InvalidOperandReason::IntInFloat {
+                  single,
+                  const_def: Some(const_def),
+                },
+              });
+            }
+            // Integer constants at float types stay exact even under
+            // `Options::rounded_float_constants`.
+            let (exact, text) = {
+              let Some((_, mag, text)) = self.builder.int_row(int_row) else {
+                return Err(ExprFail::Silent);
+              };
+              (number::exact_int_float(negative, mag, single), text)
+            };
+            match exact {
+              ExactFloat::Exact(value) => {
+                let out_row = if judge {
+                  0
+                } else {
+                  self.cached_const_float_row(FloatRowSrc::IntRow(int_row), single, value, text)
+                };
+                Ok((
+                  EvalVal::Float(value),
+                  CachedNode {
+                    ty: operand_ty,
+                    val: CachedVal::FloatRow(out_row),
+                    out_of_range: false,
+                    const_def: Some(const_def),
+                  },
+                ))
+              }
+              ExactFloat::Inexact => Err(ExprFail::ConstOperand {
+                node,
+                const_def,
+                mismatch: ConstOperandMismatch::InexactInt { int_row, single },
+              }),
+              ExactFloat::OutOfRange => Err(ExprFail::ConstOperand {
+                node,
+                const_def,
+                mismatch: if single {
+                  ConstOperandMismatch::FloatSingle
+                } else {
+                  ConstOperandMismatch::FloatInfinite
+                },
+              }),
+            }
+          }
+          (ExprTarget::Bool, ConstValKind::Scalar(Scalar::Bool(flag))) => Ok((
+            EvalVal::Bool(flag),
+            CachedNode {
+              ty: operand_ty,
+              val: CachedVal::Bool(flag),
+              out_of_range: false,
+              const_def: Some(const_def),
+            },
+          )),
+          _ => Err(ExprFail::InvalidOperand {
+            operand: node,
+            reason: InvalidOperandReason::ConstWrongKind {
+              const_def,
+              expected_ty: operand_ty,
+            },
+          }),
+        }
+      }
+      ConstantLookup::Ambiguous(ambig) => {
+        self.report_ambiguous_constant_once(row, ambig);
+        Err(ExprFail::Silent)
+      }
+      ConstantLookup::NotConstant => {
+        if let Some(Ok(None)) = self.check_non_constant_qualified_path(row, tree) {
+          return Err(ExprFail::Silent);
+        }
+        Err(ExprFail::InvalidOperand {
+          operand: node,
+          reason: InvalidOperandReason::WrongKind {
+            expected_ty: operand_ty,
+          },
+        })
+      }
+    }
+  }
+
+  /// Materializes one computed operator node's value into `model.ints` / `model.floats`.
+  fn materialize_computed(
+    &mut self,
+    node: u32,
+    tree: RawTree,
+    val: &EvalVal,
+    ty: Option<TyId>,
+    out_of_range: bool,
+  ) -> CachedNode {
+    let cached_val = match val {
+      EvalVal::Int(int) => {
+        let text = self.text(node, tree);
+        let mut buf = self
+          .exprs
+          .as_mut()
+          .map(|e| core::mem::take(&mut e.le_buf))
+          .unwrap_or_default();
+        int.write_le_bytes(&mut buf);
+        let row = self.builder.push_int(int.is_negative(), &buf, text);
+        self.exprs_mut().le_buf = buf;
+        CachedVal::IntRow(row)
+      }
+      EvalVal::Float(v) => {
+        let text = self.text(node, tree);
+        let row = self.builder.push_float(*v, text);
+        CachedVal::FloatRow(row)
+      }
+      EvalVal::Bool(flag) => CachedVal::Bool(*flag),
+      EvalVal::OutOfRangeShift(_) => CachedVal::Bool(false),
+    };
+    CachedNode {
+      ty,
+      val: cached_val,
+      out_of_range,
+      const_def: None,
+    }
+  }
+
+  /// Emits all `ValueRow`s for a cached expression rooted at `root_node..after` into `self.builder`
+  /// in one flat pre-order pass (zero recursion).
+  ///
+  /// The root row `root_id` has already been pushed by `make()`. Every node `root_node + offset`
+  /// receives `ValueId::new(root_id.get() + offset)`, less the typed operands written before it,
+  /// because `lower.rs` emits every expression subtree in strict pre-order with no gaps. A typed
+  /// operand has no row: what it holds stands where the operand does, and has its type.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "row emission needs root id, raw range, tree, expected type, mode, and cached pool range"
+  )]
+  fn write_expr_rows(
+    &mut self,
+    root_id: ValueId,
+    root_node: u32,
+    after: u32,
+    tree: RawTree,
+    root_ty: Option<TyId>,
+    mode: Mode,
+    nodes_range: PoolRange,
+  ) {
+    let count = after.saturating_sub(root_node);
+    let source = tree.source;
+    let written = mode.written();
+    let base_id = root_id.get();
+    // How many typed operands stand before each node, when there is one: a typed operand's place is
+    // then that of the node inside it.
+    let mut before: Vec<u32> = Vec::new();
+    if self.typed_within(root_node, after) > 0 {
+      let mut typed: u32 = 0;
+      for node in root_node..after {
+        before.push(typed);
+        if matches!(self.kind(node), RawKind::Typed(_)) {
+          typed = typed.saturating_add(1);
+        }
+      }
+    }
+    let row_at = |offset: u32| {
+      let typed = before.get(offset as usize).copied().unwrap_or(0);
+      ValueId::new(base_id.saturating_add(offset.saturating_sub(typed)))
+    };
+    // The outermost typed operand around the next node.
+    let mut form: Option<(SimpleSpan, u32)> = None;
+
+    // Pass 1: push all operand `ValueRow`s in pre-order (root was pushed by `make()`).
+    for offset in 1..count {
+      let node = root_node.saturating_add(offset);
+      let span = self
+        .raw
+        .nodes
+        .get(node as usize)
+        .map_or(SimpleSpan::new(0, 0), |n| n.span);
+      if let RawKind::Typed(head) = self.kind(node) {
+        form = form.or(Some((span, head)));
+        continue;
+      }
+      let form = form.take();
+      let span = form.map_or(span, |(span, _): (SimpleSpan, u32)| span);
+      let pushed = self
+        .builder
+        .push_value(Location::new(source, span), written);
+      if written
+        && let Some((_, head)) = form
+        && let Some(&RawHead { occurrence, .. }) = self.raw.heads.get(head as usize)
+      {
+        self.builder.set_value_typed(pushed, occurrence);
+      }
+      debug_assert_eq!(
+        pushed,
+        row_at(offset),
+        "expression operand rows are appended contiguously after the root row"
+      );
+      if !written {
+        self.copied = self.copied.saturating_add(1);
+      }
+    }
+
+    // Pass 2: populate value, type, path, expression link, and `out_of_range` for every row.
+    for offset in 0..count {
+      let node = root_node.saturating_add(offset);
+      if matches!(self.kind(node), RawKind::Typed(_)) {
+        continue;
+      }
+      let val_id = row_at(offset);
+      let cached = self
+        .exprs
+        .as_ref()
+        .and_then(|e| {
+          e.nodes
+            .get((nodes_range.start.saturating_add(offset)) as usize)
+            .copied()
+        })
+        .unwrap_or_default();
+      let ty = if offset == 0 { root_ty } else { cached.ty };
+      if let Some(ty) = ty {
+        self.builder.set_value_ty(val_id, ty);
+      }
+      match cached.val {
+        CachedVal::IntRow(row) => self.builder.give_int(val_id, row),
+        CachedVal::FloatRow(row) => self.builder.give_float(val_id, row),
+        CachedVal::Bool(flag) => self.builder.set_bool(val_id, flag),
+      }
+      if cached.out_of_range {
+        self.builder.set_value_out_of_range(val_id);
+      }
+      let raw_kind = self.kind(node);
+      self.path(val_id, raw_kind);
+      if let Some(const_def) = cached.const_def {
+        self
+          .builder
+          .set_value_expr(val_id, Expr::Constant(ConstantUse::new(const_def)));
+      } else {
+        match raw_kind {
+          RawKind::Unary(u_idx) => {
+            if let Some(unary) = self.raw.unaries.get(u_idx as usize).copied() {
+              let operand = row_at(offset.saturating_add(1));
+              self.builder.set_value_expr(
+                val_id,
+                Expr::Unary(UnaryExpr::new(
+                  unary.op,
+                  Location::new(source, unary.operator),
+                  operand,
+                )),
+              );
+            }
+          }
+          RawKind::Binary(b_idx) => {
+            if let Some(binary) = self.raw.binaries.get(b_idx as usize).copied() {
+              let left_node = node.saturating_add(1);
+              let right_node = self
+                .raw
+                .nodes
+                .get(left_node as usize)
+                .map_or(after, |n| n.after);
+              let left = row_at(left_node.saturating_sub(root_node));
+              let right = row_at(right_node.saturating_sub(root_node));
+              self.builder.set_value_expr(
+                val_id,
+                Expr::Binary(BinaryExpr::new(
+                  binary.op,
+                  Location::new(source, binary.operator),
+                  left,
+                  right,
+                )),
+              );
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+  }
+
+  /// Reports the stored failure at `fail_idx` (when `mode` is `Mode::Written`).
+  pub(super) fn report_expr_fail(
+    &mut self,
+    fail_idx: u32,
+    tree: RawTree,
+    ty: Option<TyId>,
+    mode: Mode,
+  ) {
+    let Some(fail) = self
+      .exprs
+      .as_ref()
+      .and_then(|e| e.fails.get(fail_idx as usize))
+      .cloned()
+    else {
+      return;
+    };
+    self.report_expr_fail_val(&fail, tree, ty, mode);
+  }
+
+  /// Reports `fail` for an expression in `tree` expected at `ty` (when `mode` is `Mode::Written`).
+  fn report_expr_fail_val(&mut self, fail: &ExprFail, tree: RawTree, ty: Option<TyId>, mode: Mode) {
+    let Mode::Written(site) = mode else {
+      return;
+    };
+    let source = tree.source;
+    match fail {
+      ExprFail::Silent => {}
+      &ExprFail::Head { node, stop } => {
+        let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
+          return;
+        };
+        let message = self.stopped(stop, "this operand takes");
+        self.limit(Location::new(source, raw.span), stop, message);
+      }
+      ExprFail::ExprLimit { operator } => {
+        let at = Location::new(source, *operator);
+        let max = self.expr_steps.max();
+        let message = Message {
+          text: format!(
+            "evaluating this expression passes `Limits::max_expression_steps`, {max}, the steps \
+             evaluating constant expressions may take"
+          ),
+          help: Cow::Borrowed(
+            "raise the limit with `Limits::with_max_expression_steps`, or simplify the expression",
+          ),
+        };
+        self.report_limit(at, Spent::ExpressionSteps, message);
+      }
+      ExprFail::ValueLimit { node, digits } => {
+        let Some(raw) = self.raw.nodes.get(*node as usize).copied() else {
+          return;
+        };
+        let at = Location::new(source, raw.span);
+        let cost = number::decimal_cost(*digits);
+        let max = self.values.max();
+        let message = Message {
+          text: format!(
+            "converting this decimal integer of {digits} digits takes {cost} steps, more than is \
+             left of `Limits::max_value_steps`, {max}, the steps the analysis may take to complete \
+             values"
+          ),
+          help: Cow::Borrowed(
+            "raise the limit with `Limits::with_max_value_steps`, or write the integer in \
+             hexadecimal, which costs nothing to convert",
+          ),
+        };
+        self.report_limit(at, Spent::ValueSteps, message);
+      }
+      ExprFail::DisallowedOp {
+        operator,
+        target,
+        op_str,
+      } => {
+        let kind = DiagnosticKind::InvalidOperand;
+        let at = Location::new(source, *operator);
+        let (message, help): (String, Option<&'static str>) = match *target {
+          DisallowedTarget::Float { single } => {
+            let name = if single { "f32" } else { "f64" };
+            (
+              format!("the operator `{op_str}` cannot be applied where `{name}` is expected"),
+              Some("floating-point expressions support `+`, `-`, `*`, `/`, `%`, and prefix `-`"),
+            )
+          }
+          DisallowedTarget::Bool => (
+            format!("the operator `{op_str}` cannot be applied where `bool` is expected"),
+            Some("boolean expressions support prefix `!` alone"),
+          ),
+          DisallowedTarget::Other(other_ty) => {
+            let expected = self.expected_name(other_ty.or(ty));
+            (
+              format!("the operator `{op_str}` cannot be applied where `{expected}` is expected"),
+              Some(
+                "operators may stand only where an integer, `NonZero`, `f32`, `f64`, or `bool` is \
+                 expected",
+              ),
+            )
+          }
+        };
+        let mut report = Diagnostic::builder(kind.code(), at)
+          .severity(kind.severity())
+          .message(message)
+          .primary_label(kind.title());
+        if let Some(help) = help {
+          report = report.help(help);
+        }
+        self.reporter.report(report.build());
+      }
+      ExprFail::InvalidOperand { operand, reason } => {
+        let Some(raw) = self.raw.nodes.get(*operand as usize).copied() else {
+          return;
+        };
+        if self.reported_by_lowering(*operand) {
+          return;
+        }
+        let kind = DiagnosticKind::InvalidOperand;
+        let at = Location::new(source, raw.span);
+        let literal = Excerpt(self.raw.text(source, raw.span));
+        let mut label_const: Option<DefId> = None;
+        let (message, help): (String, Option<String>) = match *reason {
+          InvalidOperandReason::IntInFloat { single, const_def } => {
+            label_const = const_def;
+            let float_name = if single { "f32" } else { "f64" };
+            let help = if const_def.is_some() {
+              format!(
+                "use a `{float_name}` constant or float literal, or enable \
+                 `Options::integer_operands_in_floats`"
+              )
+            } else {
+              let example = if single {
+                "`2.0` or `2f32`"
+              } else {
+                "`2.0` or `2f64`"
+              };
+              format!(
+                "integers and floats are not mixed in expressions; write a float literal such as \
+                 {example}, or enable `Options::integer_operands_in_floats`"
+              )
+            };
+            (
+              format!(
+                "the integer operand `{literal}` cannot be used where `{float_name}` is computed"
+              ),
+              Some(help),
+            )
+          }
+          InvalidOperandReason::ConstWrongKind {
+            const_def,
+            expected_ty,
+          } => {
+            label_const = Some(const_def);
+            let expected = self.expected_name(expected_ty.or(ty));
+            (
+              format!("the constant `{literal}` is not a valid operand of type `{expected}`"),
+              None,
+            )
+          }
+          InvalidOperandReason::Ascription {
+            written,
+            expected_ty,
+          } => {
+            let written = self.expected_name(Some(written));
+            let expected = self.expected_name(expected_ty.or(ty));
+            (
+              format!(
+                "the operand `{literal}` is of the type `{written}`, and `{expected}` is computed"
+              ),
+              Some(String::from(
+                "a type written before a value says what the value is, and converts nothing",
+              )),
+            )
+          }
+          InvalidOperandReason::Head(head) => (
+            format!(
+              "`{}` names no type, and the operand `{literal}` writes it before a value",
+              Excerpt(self.head_text(head, tree))
+            ),
+            Some(self.head_help(head, tree, ty).into_owned()),
+          ),
+          InvalidOperandReason::WrongKind { expected_ty } => {
+            let expected_ty = expected_ty.or(ty);
+            let expected = self.expected_name(expected_ty);
+            if let Some(actual) = self.literal_suffix(*operand, source) {
+              (
+                format!("`{literal}` is not a valid operand of type `{expected}`"),
+                Some(self.suffix_mismatch_help(
+                  literal,
+                  actual,
+                  expected_ty,
+                  MismatchContext::Value,
+                )),
+              )
+            } else {
+              let help = if let RawKind::Path(row) = raw.kind
+                && self.constants.is_some()
+                && let Some(path) = self.raw.paths.get(row as usize).copied()
+                && matches!(path.root, Root::Relative)
+                && self.raw.path_segments(path).len() == 1
+              {
+                self
+                  .scopes
+                  .nearest_constant(&*self.builder, tree.module, self.raw.text(source, raw.span))
+                  .map(|spelled: &[u8]| {
+                    format!("did you mean the constant `{}`?", Excerpt(spelled))
+                  })
+              } else {
+                None
+              };
+              (
+                format!("`{literal}` is not a valid operand of type `{expected}`"),
+                help,
+              )
+            }
+          }
+        };
+        let mut report = Diagnostic::builder(kind.code(), at)
+          .severity(kind.severity())
+          .message(message)
+          .primary_label(kind.title());
+        if let Some(const_def) = label_const {
+          let const_loc = self.builder.def_location(const_def);
+          if !const_loc.is_entire() {
+            report = report.label(const_loc, "constant defined here");
+          }
+        }
+        if let Some(help) = help {
+          report = report.help(help);
+        }
+        self.reporter.report(report.build());
+      }
+      ExprFail::LiteralOverflow { node, why } => {
+        let Some(raw) = self.raw.nodes.get(*node as usize).copied() else {
+          return;
+        };
+        let at = Location::new(source, raw.span);
+        let literal = Excerpt(self.raw.text(source, raw.span));
+        let width_code = Coded::Kind(DiagnosticKind::WidthOverflow);
+        let (coded, message, help): (Coded, String, Option<String>) = match *why {
+          LiteralOverflowWhy::IntRange(range) => {
+            let name = spelled(Primitive::Int(IntPrimitive::new(range.signed, range.width)));
+            let coded = if !raw.kind.is_suffixed() && range.signed && range.width == 32 {
+              Coded::Site
+            } else {
+              width_code
+            };
+            (
+              coded,
+              format!("`{literal}` is out of the range of `{name}`"),
+              Some(range_help(range)),
+            )
+          }
+          LiteralOverflowWhy::FloatSingle => (
+            width_code,
+            format!("`{literal}` is out of the range of `f32`, a 32-bit float"),
+            Some(String::from(
+              "a 32-bit float holds the values below 2^128 - 2^103 in magnitude; one of that \
+               magnitude or more rounds to infinity",
+            )),
+          ),
+          LiteralOverflowWhy::FloatInfinite => {
+            if raw.kind.is_suffixed() {
+              (
+                width_code,
+                format!("`{literal}` is out of the range of `f64`, a 64-bit float"),
+                Some(String::from(
+                  "a 64-bit float holds the values below 2^1024 - 2^970 in magnitude; one of that \
+                   magnitude or more rounds to infinity",
+                )),
+              )
+            } else {
+              (
+                Coded::Site,
+                format!("`{literal}` is not finite as a 64-bit float"),
+                None,
+              )
+            }
+          }
+        };
+        let mut report = match coded {
+          Coded::Kind(kind) => Diagnostic::builder(kind.code(), at)
+            .severity(kind.severity())
+            .primary_label(kind.title()),
+          Coded::Site => {
+            let (code, label) = site.refusal();
+            Diagnostic::builder(code, at).primary_label(label)
+          }
+          Coded::Schema(s) => Diagnostic::builder(s.code, at).primary_label(s.label),
+        }
+        .message(message);
+        if let Some(help) = help {
+          report = report.help(help);
+        }
+        self.reporter.report(report.build());
+      }
+      ExprFail::ConstOperand {
+        node,
+        const_def,
+        mismatch,
+      } => {
+        let Some(raw) = self.raw.nodes.get(*node as usize).copied() else {
+          return;
+        };
+        let at = Location::new(source, raw.span);
+        let literal = Excerpt(self.raw.text(source, raw.span));
+        let width_code = Coded::Kind(DiagnosticKind::WidthOverflow);
+        let (coded, message, help): (Coded, String, Option<String>) = match *mismatch {
+          ConstOperandMismatch::IntRange(range) => {
+            let name = spelled(Primitive::Int(IntPrimitive::new(range.signed, range.width)));
+            let coded = if range.signed && range.width == 32 {
+              Coded::Site
+            } else {
+              width_code
+            };
+            (
+              coded,
+              format!("the value of `{literal}` is out of the range of `{name}`"),
+              Some(range_help(range)),
+            )
+          }
+          ConstOperandMismatch::FloatSingle => (
+            width_code,
+            format!("the value of `{literal}` is out of the range of `f32`, a 32-bit float"),
+            Some(String::from(
+              "a 32-bit float holds the values below 2^128 - 2^103 in magnitude; one of that \
+               magnitude or more rounds to infinity",
+            )),
+          ),
+          ConstOperandMismatch::FloatInfinite => (
+            Coded::Site,
+            format!("the value of `{literal}` is not finite as a 64-bit float"),
+            None,
+          ),
+          ConstOperandMismatch::InexactInt { int_row, single } => {
+            let exact = self
+              .builder
+              .int_row(int_row)
+              .map_or("", |(_, _, text)| self.builder.kept_text(text));
+            let float_kind = if single { "f32" } else { "f64" };
+            (
+              Coded::Site,
+              format!(
+                "the integer value of `{literal}` cannot be represented exactly as `{float_kind}`"
+              ),
+              Some(format!(
+                "the exact integer value `{}` loses precision in `{float_kind}`",
+                Excerpt(exact.as_bytes())
+              )),
+            )
+          }
+          ConstOperandMismatch::InexactFloat { value } => (
+            Coded::Site,
+            format!("the float value of `{literal}` cannot be represented exactly as `f32`"),
+            Some(format!(
+              "the exact value is `{value}`; enable `Options::rounded_float_constants` to round \
+               float constants to `f32`"
+            )),
+          ),
+        };
+        let mut report = match coded {
+          Coded::Kind(kind) => Diagnostic::builder(kind.code(), at)
+            .severity(kind.severity())
+            .primary_label(kind.title()),
+          Coded::Site => {
+            let (code, label) = site.refusal();
+            Diagnostic::builder(code, at).primary_label(label)
+          }
+          Coded::Schema(s) => Diagnostic::builder(s.code, at).primary_label(s.label),
+        }
+        .message(message);
+        let const_loc = self.builder.def_location(*const_def);
+        if !const_loc.is_entire() {
+          report = report.label(const_loc, "constant defined here");
+        }
+        if let Some(help) = help {
+          report = report.help(help);
+        }
+        self.reporter.report(report.build());
+      }
+      ExprFail::DivisionByZero {
+        operator,
+        left,
+        right,
+      } => {
+        let kind = DiagnosticKind::DivisionByZero;
+        self.reporter.report(
+          Diagnostic::builder(kind.code(), Location::new(source, *operator))
+            .severity(kind.severity())
+            .message("attempt to divide or take remainder by zero in a constant expression")
+            .primary_label(kind.title())
+            .label(Location::new(source, *left), "dividend")
+            .label(Location::new(source, *right), "zero divisor")
+            .build(),
+        );
+      }
+      ExprFail::ShiftOutOfRange {
+        operator,
+        left,
+        right,
+        amount,
+        width,
+      } => {
+        let kind = DiagnosticKind::ShiftOutOfRange;
+        let help = if *width == 0 {
+          String::from("a 0-bit integer type has no valid shift amount")
+        } else {
+          format!("the shift amount must be non-negative and less than the bit width ({width})")
+        };
+        self.reporter.report(
+          Diagnostic::builder(kind.code(), Location::new(source, *operator))
+            .severity(kind.severity())
+            .message(format!(
+              "shift amount `{amount}` is out of range for a {width}-bit integer"
+            ))
+            .primary_label(kind.title())
+            .label(Location::new(source, *left), "shifted value")
+            .label(Location::new(source, *right), "shift amount")
+            .help(help)
+            .build(),
+        );
+      }
+      ExprFail::OpOverflow {
+        operator,
+        left,
+        right,
+        kind: overflow_kind,
+      } => {
+        let kind = DiagnosticKind::ArithmeticOverflow;
+        let (message, help): (String, Option<String>) = match overflow_kind {
+          OpOverflowKind::Int {
+            signed,
+            width,
+            value_text,
+          } => {
+            let type_name = spelled(Primitive::Int(IntPrimitive::new(*signed, *width)));
+            let range = bigint::format_range(*signed, *width);
+            (
+              format!(
+                "arithmetic overflow: `{value_text}` is out of the range of `{type_name}` \
+                 (`{range}`)"
+              ),
+              None,
+            )
+          }
+          OpOverflowKind::UnsignedNot { width, value_text } => {
+            let type_name = spelled(Primitive::Int(IntPrimitive::new(false, *width)));
+            let range = bigint::format_range(false, *width);
+            (
+              format!(
+                "bitwise complement operand `{value_text}` is out of the range of `{type_name}` \
+                 (`{range}`)"
+              ),
+              None,
+            )
+          }
+          OpOverflowKind::Shl { signed, width } => {
+            let type_name = spelled(Primitive::Int(IntPrimitive::new(*signed, *width)));
+            let range = bigint::format_range(*signed, *width);
+            (
+              format!("left shift overflows `{type_name}` (range `{range}`)"),
+              Some(String::from(SHL_OVERFLOW_HELP)),
+            )
+          }
+          OpOverflowKind::Float { single } => {
+            let type_name = if *single { "f32" } else { "f64" };
+            (
+              format!("floating-point operation overflows `{type_name}` to infinity"),
+              None,
+            )
+          }
+        };
+        let mut report = Diagnostic::builder(kind.code(), Location::new(source, *operator))
+          .severity(kind.severity())
+          .message(message)
+          .primary_label(kind.title())
+          .label(
+            Location::new(source, *left),
+            if right.is_some() {
+              "left operand"
+            } else {
+              "operand"
+            },
+          );
+        if let Some(right) = right {
+          report = report.label(Location::new(source, *right), "right operand");
+        }
+        if let Some(help) = help {
+          report = report.help(help);
+        }
+        self.reporter.report(report.build());
+      }
+      ExprFail::FinalOverflow {
+        root,
+        signed,
+        width,
+        value_text,
+      } => {
+        let kind = DiagnosticKind::ArithmeticOverflow;
+        let type_name = spelled(Primitive::Int(IntPrimitive::new(*signed, *width)));
+        let range = bigint::format_range(*signed, *width);
+        self.reporter.report(
+          Diagnostic::builder(kind.code(), Location::new(source, *root))
+            .severity(kind.severity())
+            .message(format!(
+              "constant expression evaluates to `{value_text}`, which is out of the range of \
+               `{type_name}` (`{range}`)"
+            ))
+            .primary_label(kind.title())
+            .build(),
+        );
+      }
+      ExprFail::NonZeroZero { root } => {
+        let kind = DiagnosticKind::NonZeroZero;
+        let expected = self.expected_name(ty);
+        self.reporter.report(
+          Diagnostic::builder(kind.code(), Location::new(source, *root))
+            .severity(kind.severity())
+            .message(format!(
+              "constant expression evaluates to `0`, and `{expected}` is never zero"
+            ))
+            .primary_label(kind.title())
+            .build(),
+        );
+      }
+    }
+  }
+
+  /// Operator token span and display text for a `RawKind::Unary` or `RawKind::Binary` node.
+  fn operator_span_and_str(
+    &self,
+    kind: RawKind,
+    fallback: SimpleSpan,
+  ) -> (SimpleSpan, &'static str) {
+    match kind {
+      RawKind::Unary(u) => self
+        .raw
+        .unaries
+        .get(u as usize)
+        .map_or((fallback, ""), |u| (u.operator, unary_op_str(u.op))),
+      RawKind::Binary(b) => self
+        .raw
+        .binaries
+        .get(b as usize)
+        .map_or((fallback, ""), |b| (b.operator, binary_op_str(b.op))),
+      _ => (fallback, ""),
+    }
+  }
+}
+
+/// Checks position-root range and non-zero constraints on `res` and returns whether `res` is an
+/// out-of-range intermediate (`false` on position roots and under `EveryStep`/`Rust`).
+fn check_position_root(
+  res: &BigInt,
+  root_span: SimpleSpan,
+  signed: bool,
+  width: u32,
+  non_zero: bool,
+  role: PositionRole,
+  arithmetic: IntegerArithmetic,
+) -> Result<bool, ExprFail> {
+  match role {
+    PositionRole::Root => {
+      if !res.fits(signed, width) {
+        return Err(ExprFail::FinalOverflow {
+          root: root_span,
+          signed,
+          width,
+          value_text: res.format_bounded(),
+        });
+      }
+      if non_zero && res.is_zero() {
+        return Err(ExprFail::NonZeroZero { root: root_span });
+      }
+      Ok(false)
+    }
+    PositionRole::ShiftAmount => Ok(false),
+    PositionRole::Inner => {
+      Ok(arithmetic == IntegerArithmetic::FinalValue && !res.fits(signed, width))
+    }
+  }
+}
+
+/// Canonical set/map [`Ident`] of a float value (`-0.0` normalized to `0.0`).
+fn float_ident(value: f64, single: bool) -> Ident {
+  if single {
+    Ident::Float(u64::from(((value as f32) + 0.0).to_bits()))
+  } else {
+    Ident::Float((value + 0.0).to_bits())
+  }
+}
+
+/// Canonical set/map [`Ident`] of an expression's value, which is an integer, a float or a boolean.
+fn root_ident(root: Scalar) -> Option<Ident> {
+  match root {
+    Scalar::Int { row, .. } => Some(Ident::IntRow(row)),
+    Scalar::Float { value, single, .. } => Some(float_ident(value, single)),
+    Scalar::Bool(flag) => Some(Ident::Bool(flag)),
+    _ => None,
+  }
+}
+
+const fn unary_op_str(op: UnaryOp) -> &'static str {
+  match op {
+    UnaryOp::Neg => "-",
+    UnaryOp::Not => "!",
+  }
+}
+
+const fn binary_op_str(op: BinaryOp) -> &'static str {
+  match op {
+    BinaryOp::Mul => "*",
+    BinaryOp::Div => "/",
+    BinaryOp::Rem => "%",
+    BinaryOp::Add => "+",
+    BinaryOp::Sub => "-",
+    BinaryOp::Shl => "<<",
+    BinaryOp::Shr => ">>",
+    BinaryOp::BitAnd => "&",
+    BinaryOp::BitXor => "^",
+    BinaryOp::BitOr => "|",
+  }
+}

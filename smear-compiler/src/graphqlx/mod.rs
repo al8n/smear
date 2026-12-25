@@ -125,6 +125,12 @@
 //! [`Options::extern_collections_as_written`], so is an extern collection's literal that is not its
 //! own, but a whole `null` at a type that still names a type parameter and that no instantiation
 //! takes, which is refused and [`ValueKind::Unresolved`].
+//! [`IntegerArithmetic::FinalValue`]), and whether the author wrote it or a default filled it.
+//! Suffixed numbers match their exact type (or `NonZero` of it) without widening and keep their
+//! suffix in [`IntValue::text`] and [`FloatValue::text`]; `char` takes a `char` literal
+//! (`ValueKind::Char`) or, under [`Options::char_from_string`], a one-character string; inside a
+//! `const { … }` block, `b"…"` and `b"""…"""` produce `bytes` (`ValueKind::Bytes`) and `i"…"` and
+//! `i"""…"""` produce `id` (`ValueKind::String`), and float constant expressions follow IEEE 754
 //!
 //! [`Model::application`] answers each directive application, an [`Application`]: its directive,
 //! its type arguments and its path as written, its location, and its arguments in its directive's
@@ -326,6 +332,7 @@
 //! | [`max_bound_steps`](Limits::max_bound_steps) | 2^20 | The steps of judging bounds: one for each bound taken under an instantiation's arguments, each node a rebuild of a bound's interface type looks at, each `implements` entry or type parameter's bound looked at, and each pair of types or argument compared | No bound is taken: each written instantiation of a definition with a bound is reported, a `HashMap` among them, and so is each application of a directive with one whose type arguments are complete |
 //! | [`max_value_steps`](Limits::max_value_steps) | 2^20 | The steps of completing values beyond what is written: counting and copying a default for what an application or an object literal leaves out, making the lists a lone written value stands for, finding an argument or field left out that is or may be required, rebuilding an argument's or field's type under type arguments, checking a generic definition's values, and the arguments its applications leave out, at each closed instantiation of it, written or derived, reading what each written instantiation derives, and converting a decimal integer of more than 38 significant digits to an integer | Nothing a supplied package leaves out is filled from a default or found missing, a bare `@deprecated`'s reason among them; no list is made for a lone value it writes; no type is rebuilt, and no generic definition checked at an instantiation, for its values; nothing a written instantiation derives is read, for coercion or for the implementation check; and no decimal integer of more than 38 significant digits is converted to an integer, though one is still read where a float is expected |
 //! | [`max_values`](Limits::max_values) | 2^20 | The values read and made: each literal a value writes, the value's own included, each list a value stands for, and each value of a copy of a default. The model holds at most this many plus the built-in library's own, plus one unresolved value for each written default or argument refused past it | No value a supplied package writes is read, each one unresolved, and nothing a supplied package leaves out is filled from a default |
+//! | [`max_expression_steps`](Limits::max_expression_steps) | 2^20 | The steps of evaluating constant expressions, charged by operand and result limb count before computing and before keeping each result, so both work and stored computed magnitude memory stay bounded by it | No operator evaluates |
 //! | [`max_implementation_steps`](Limits::max_implementation_steps) | 2^20 | The steps of checking implementations, and of comparing entries and members under an instantiation's arguments: one for each `implements` entry, field, argument, bound or union member looked at, each node a rebuild under type arguments looks at, and each pair of types compared | Each check that would take a step stops and is reported, a definition's at the entry it was checking |
 //! | [`max_source_bytes`](Limits::max_source_bytes) | 2^26, 64 MiB | The bytes of the supplied files' texts, together; not their paths | No byte of a supplied text is parsed |
 //! | [`max_diagnostics`](Limits::max_diagnostics) | 16 384 | The diagnostics one analysis keeps, the least of them | None is kept, and every error is still counted |
@@ -336,17 +343,32 @@
 //!
 //! # Options
 //!
-//! [`Options`] holds the switches that relax or tighten what the language accepts, each off by
-//! default, so [`Options::new`] is the language as this documentation describes it. A switch
-//! changes which programs are accepted, and never what a program accepted both ways means: one
-//! that relaxes accepts more, to the same model, and one that tightens refuses more. The switches
-//! are the analysis's, not a package's: one setting holds for every package analyzed together, and
+//! [`Options`] holds the switches that relax, tighten, or choose what the language accepts, so
+//! [`Options::new`] is the language as this documentation describes it. A switch changes which
+//! programs are accepted, and never what a program accepted both ways means: one that relaxes
+//! accepts more, to the same model; one that tightens refuses more; and
+//! [`integer_arithmetic`](Options::integer_arithmetic) chooses between three overflow rules that
+//! always produce the same value wherever any two of them accept an expression. The switches are
+//! the analysis's, not a package's: one setting holds for every package analyzed together, and
 //! [`Analysis::options`] answers what an analysis ran under.
 //!
-//! | Switch | Kind | What it does when on |
+//! | Switch | Kind | What it does |
 //! |---|---|---|
-//! | [`extern_collections_as_written`](Options::extern_collections_as_written) | relaxes | An extern collection, a set or a map its own package binds with `@extern`, keeps a literal that is neither `set!{…}`, `map!{…}` nor `null` as written, as an extern scalar keeps its value |
-//! | [`judged_metadata`](Options::judged_metadata) | tightens | The tier rule judges compile-time metadata too: the types a directive definition writes, every application's type arguments, left-out ones included, and the definitions [`is_metadata`](Def::is_metadata) marks; `@heap` on a directive's argument is judged, and no value is |
+//! | [`char_from_string`](Options::char_from_string) | relaxes | When on, a one-character string literal coerces where `char` itself is expected |
+//! | [`extern_collections_as_written`](Options::extern_collections_as_written) | relaxes | When on, an extern collection, a set or a map its own package binds with `@extern`, keeps a literal that is neither `set!{…}`, `map!{…}` nor `null` as written, as an extern scalar keeps its value |
+//! | [`rounded_float_constants`](Options::rounded_float_constants) | relaxes | When on, a float constant whose value does not fit a narrower float type exactly rounds to that type instead of being refused; integer constants still require exact conversion |
+//! | [`integer_operands_in_floats`](Options::integer_operands_in_floats) | relaxes | When on, an unsuffixed integer literal or integer constant may stand as an operand in a float constant expression when its value converts to the float type exactly |
+//! | [`integer_arithmetic`](Options::integer_arithmetic) | chooses | Selects [`IntegerArithmetic::FinalValue`] (default: exact intermediates, final value and left shifts must fit), [`IntegerArithmetic::EveryStep`] (every step and left shift must fit), or [`IntegerArithmetic::Rust`] (every step must fit, left shift discards shifted-out bits like Rust's `checked_shl`) |
+//! | [`judged_metadata`](Options::judged_metadata) | tightens | When on, the tier rule judges compile-time metadata too: the types a directive definition writes, every application's type arguments, left-out ones included, and the definitions [`is_metadata`](Def::is_metadata) marks; `@heap` on a directive's argument is judged, and no value is |
+//!
+//! Under the default [`IntegerArithmetic::FinalValue`], a left shift's own result must fit the
+//! target type so that changing `integer_arithmetic` never changes the value of an accepted
+//! expression. Two common bit-mask idioms are therefore refused at `<<` and written as shown:
+//!
+//! | Refused under `FinalValue` | Written |
+//! |---|---|
+//! | `(1 << 31) - 1` at `i32`, `(1 << 63) - 1` at `i64`, `(1 << 7) - 1` at `i8` | `!(-1 << 31)`, or the literal `0x7FFF_FFFF` |
+//! | `!0 << 4` at `u32` | `!0xF` |
 //!
 //! # Rules
 //!
@@ -534,14 +556,14 @@ pub use id::{
 };
 pub use limits::Limits;
 pub use model::{
-  Application, ApplicationArgument, Builtins, CanonicalName, Collection, Contribution,
-  Contributions, Def, DefKind, Description, DirectiveLocation, EnumValueRef, Extern, Externs,
-  FloatValue, IntPrimitive, IntValue, Literal, LiteralKind, Member, MemberKind, Model, Module,
-  ModuleKind, NamedTy, NamedTypeExpr, Namespace, ObjectEntry, Origin, PackageInfo, PackageKind,
-  Path, PathRoot, Primitive, Resolution, Root, RootOperation, Schema, Ty, TyKind, TypeBound,
-  TypeExpr, TypeExprKind, TypeParam, TypeParamRef, TypeParams, Value, ValueKind,
+  AliasTypeExpr, Application, ApplicationArgument, BinaryExpr, BinaryOp, Builtins, CanonicalName,
+  Collection, Constant, ConstantUse, Contribution, Contributions, Def, DefKind, Description,
+  DirectiveLocation, EnumValueRef, Expr, Extern, Externs, FloatValue, IntPrimitive, IntValue,
+  Literal, LiteralKind, Member, MemberKind, Model, Module, ModuleKind, NamedTy, NamedTypeExpr,
+  Namespace, ObjectEntry, Origin, PackageInfo, PackageKind, Path, PathRoot, Primitive, Resolution,
+  Root, RootOperation, Schema, Ty, TyKind, TypeBound, TypeExpr, TypeExprKind, TypeParam,
 };
-pub use options::Options;
+pub use options::{IntegerArithmetic, Options};
 pub use package::{IntegerProvider, Layout, Package, SourceFile, Tier};
 pub use rules::UnboundedInstantiation;
 pub use source::{Bound, Source, SourceMap};

@@ -26,7 +26,10 @@
 //! names it has: it holds however the surface is renamed.
 #![cfg(all(feature = "std", feature = "analysis"))]
 
-use std::path::{Path, PathBuf};
+use std::{
+  collections::BTreeSet,
+  path::{Path, PathBuf},
+};
 
 use smear::{
   analysis::graphqlx::{
@@ -157,7 +160,7 @@ fn the_rules_own(name: &str, reported: &Diagnostics) {
 /// under `Packages::All`: every breach met, each naming `name`. The census is composed by
 /// reference, so that what it met is read once the walk has ended.
 fn census(name: &str, analysis: &Analysis) -> Vec<String> {
-  let mut invariants = Invariants::new(name);
+  let mut invariants = Invariants::new(name, analysis.options().integer_arithmetic());
   let reported = visit(
     analysis,
     Packages::All,
@@ -172,6 +175,11 @@ fn census(name: &str, analysis: &Analysis) -> Vec<String> {
 struct Invariants<'n> {
   /// The corpus file or the program walked, named on each breach.
   name: &'n str,
+  /// The integer arithmetic rule the analysis ran under.
+  arithmetic: IntegerArithmetic,
+  /// Values that are direct operands of an `Expr::Unary` or `Expr::Binary`. Only these may carry
+  /// `Value::is_in_range() == false`, and only under `IntegerArithmetic::FinalValue`.
+  operands: BTreeSet<ValueId>,
   /// Whether each type has been walked, by id, grown on demand.
   walked: Vec<bool>,
   /// The types still to walk.
@@ -182,9 +190,11 @@ struct Invariants<'n> {
 
 impl<'n> Invariants<'n> {
   /// The census of a walk of `name`, which has met nothing yet.
-  fn new(name: &'n str) -> Self {
+  fn new(name: &'n str, arithmetic: IntegerArithmetic) -> Self {
     Self {
       name,
+      arithmetic,
+      operands: BTreeSet::new(),
       walked: Vec::new(),
       pending: Vec::new(),
       failures: Vec::new(),
@@ -330,6 +340,53 @@ impl Visitor for Invariants<'_> {
     let reached = model.value(value);
     if matches!(reached.kind(), ValueKind::Unresolved) {
       self.fail(format!("value {} is unresolved", value.get()));
+    }
+    if let ValueKind::Variant(variant) = reached.kind() {
+      self.walk(model, variant.member(), ("variant", value.get()));
+      let members = match model.ty(reached.ty()).kind() {
+        TyKind::Named(named) if model.def(named.def()).kind() == DefKind::Union => {
+          Some(model.def(named.def()).union_members().len())
+        }
+        _ => None,
+      };
+      let sound = match (variant.index(), members) {
+        (Some(index), Some(members)) => (index as usize) < members,
+        (None, None) => true,
+        _ => false,
+      };
+      if !sound {
+        self.fail(format!(
+          "value {} is at {:?} among {members:?} members",
+          value.get(),
+          variant.index()
+        ));
+      }
+    }
+    if let Some(typed) = reached.typed() {
+      self.walk(model, model.type_expr(typed).ty(), ("typed", value.get()));
+    }
+    if let Some(expr) = reached.expr() {
+      match expr {
+        Expr::Unary(unary) => {
+          self.operands.insert(unary.operand());
+        }
+        Expr::Binary(binary) => {
+          self.operands.insert(binary.left());
+          self.operands.insert(binary.right());
+        }
+        _ => {}
+      }
+    }
+    if !reached.is_in_range() {
+      if self.arithmetic != IntegerArithmetic::FinalValue {
+        self.fail(format!(
+          "value {} is out of range under {:?}",
+          value.get(),
+          self.arithmetic
+        ));
+      } else if !self.operands.contains(&value) {
+        self.fail(format!("non-operand value {} is out of range", value.get()));
+      }
     }
     self.walk(model, reached.ty(), ("value", value.get()));
   }
@@ -654,4 +711,38 @@ fn w13_holds_on_programs_that_assert_ok() {
     failures.len(),
     failures.join("\n")
   );
+}
+
+#[test]
+fn in_range_invariant_holds_under_all_integer_arithmetic_modes() {
+  let root = package(
+    "app",
+    Tier::Std,
+    &[(
+      "schema.graphqlx",
+      "const MASK: u32 = const { !0xF }\n\
+       const MAX32: i32 = const { !(-1 << 31) }\n\
+       const MIN8: i8 = const { -128i8 }\n\
+       type Query { ok: Int }\n",
+    )],
+  );
+  for mode in [
+    IntegerArithmetic::FinalValue,
+    IntegerArithmetic::EveryStep,
+    IntegerArithmetic::Rust,
+  ] {
+    let options = Options::new().with_integer_arithmetic(mode);
+    let analysis = analyze(&root, &[], &Limits::new(), &options);
+    assert!(
+      analysis.is_ok() && !analysis.diagnostics().truncated(),
+      "{mode:?}: {:#?}",
+      analysis.diagnostics()
+    );
+    let failures = census("integer_arithmetic_modes", &analysis);
+    assert!(
+      failures.is_empty(),
+      "{mode:?} breaches:\n{}",
+      failures.join("\n")
+    );
+  }
 }

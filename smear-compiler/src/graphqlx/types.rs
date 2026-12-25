@@ -122,6 +122,12 @@ impl Counter {
   pub(crate) const fn max(&self) -> u32 {
     self.max
   }
+
+  /// How many steps the budget has spent.
+  #[cfg(feature = "test-support")]
+  pub(crate) const fn spent(&self) -> u32 {
+    self.spent
+  }
 }
 
 /// The limit a type passed, which its report names.
@@ -168,10 +174,14 @@ pub(crate) enum Spent {
   /// kind at an application's path, an object literal or a lone value it makes, and makes a value
   /// lowering refused one unresolved value and says nothing of it: the two never meet at one place.
   Values,
+  /// `Limits::max_expression_steps`, the steps coercion spends evaluating operators.
+  ExpressionSteps,
   /// `Limits::max_implementation_steps`, the implementation check's.
   Implementation,
   /// A limit on the types a phase builds or derives.
   Built(Limit),
+}
+
 /// Where a rebuild reads a definition's type arguments from.
 #[derive(Clone, Copy)]
 enum RebuildArgs<'a> {
@@ -213,6 +223,13 @@ pub(crate) struct Types {
   /// occurrence and kind, whichever phase meets it there first, and whichever path, a written type,
   /// its bounds, a value, a copy, the closure or a comparison.
   said: BTreeSet<(Spot, Spent)>,
+  /// How many turns the loops that read values under a type have made, as [`tick`](Self::tick)
+  /// counts them.
+  #[cfg(feature = "test-support")]
+  pub(crate) work: u64,
+  /// What coercion spent of its budgets.
+  #[cfg(feature = "test-support")]
+  pub(crate) spent: super::test_support::Spent,
 }
 
 /// Where a report is written: its source, and where its span starts and ends.
@@ -236,6 +253,10 @@ impl Types {
       bound_steps: Counter::new(limits.max_bound_steps()),
       closure: closure::Closure::default(),
       said: BTreeSet::new(),
+      #[cfg(feature = "test-support")]
+      work: 0,
+      #[cfg(feature = "test-support")]
+      spent: super::test_support::Spent::default(),
       derived: Derived {
         max_depth: limits.max_generic_depth(),
         max_instantiations: limits.max_instantiations(),
@@ -246,6 +267,17 @@ impl Types {
         rebuilt: BTreeMap::new(),
         frames: Vec::new(),
       },
+    }
+  }
+
+  /// Counts one turn of a loop that reads values under a type: what a test holds to a multiple of
+  /// what a program writes, since a budget says what was paid for and not what was done. Nothing in
+  /// a build that ships.
+  #[inline]
+  pub(crate) fn tick(&mut self) {
+    #[cfg(feature = "test-support")]
+    {
+      self.work = self.work.saturating_add(1);
     }
   }
 

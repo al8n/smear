@@ -481,9 +481,11 @@ use super::{
   types::{Counter, Limit, Spent, Stop, Types},
 };
 
+mod bigint;
 mod classify;
 mod constant;
 mod derived;
+mod expr;
 mod number;
 mod spelling;
 
@@ -586,6 +588,7 @@ pub(crate) fn coerce(
     }
   }
   let max_steps = types.limits().max_value_steps();
+  let max_expr_steps = types.limits().max_expression_steps();
   let mut coercion = Coercion {
     builder,
     reporter,
@@ -609,6 +612,7 @@ pub(crate) fn coerce(
     supplied: sources.package_sources(ROOT).start(),
     metered: true,
     values: Counter::new(max_steps),
+    expr_steps: Counter::new(max_expr_steps),
     rebuilds: BTreeMap::new(),
     nullables: BTreeMap::new(),
     kept: Vec::new(),
@@ -858,6 +862,18 @@ struct OmittedArgument {
   application: ApplicationId,
   /// The argument it leaves out.
   argument: MemberId,
+/// What stopped coercion's checking or filling of a value under type arguments.
+#[derive(Clone, Copy)]
+enum CoerceStop {
+  /// `Limits::max_value_steps`.
+  ValueSteps,
+  /// `Limits::max_expression_steps`.
+  ExpressionSteps,
+  /// A limit on building types.
+  Built(Limit),
+}
+
+impl CoerceStop {
   /// The verdict of a count it stops.
   const fn count(self) -> Count {
     match self {
@@ -867,6 +883,20 @@ struct OmittedArgument {
     }
   }
 
+  const fn from_stop(stop: Stop) -> Self {
+    match stop {
+      Stop::Steps => Self::ValueSteps,
+      Stop::Built(limit) => Self::Built(limit),
+    }
+  }
+
+  const fn spent(self) -> Spent {
+    match self {
+      Self::ValueSteps => Spent::ValueSteps,
+      Self::ExpressionSteps => Spent::ExpressionSteps,
+      Self::Built(limit) => Spent::Built(limit),
+    }
+  }
 }
 
 /// What a definition's recorded rows come to under one instantiation's arguments.
@@ -878,7 +908,7 @@ enum Checked {
   /// that does not fit `ty`, or an argument left out that the arguments make required.
   Unfit(UnfitRow),
   /// A limit stopped the check before it was known.
-  Stopped(Stop),
+  Stopped(CoerceStop),
 }
 
 /// A recorded row that does not hold under an instantiation's arguments: [`Checked::Unfit`]'s
@@ -925,6 +955,8 @@ enum Count {
   Rows(u32),
   /// Its rows pass `Limits::max_value_steps`, or a read it makes could not be paid for.
   Past,
+  /// Evaluating a constant expression in it passed `Limits::max_expression_steps`.
+  PastExpr,
   /// It reads its own count: its copy would hold a copy of itself. Judged, what it reaches besides
   /// is judged all the same.
   Poisoned,
@@ -1143,6 +1175,8 @@ enum Asked {
   Absent(AbsentRows),
   /// The budget cannot pay: the asker is past it.
   Starved,
+  /// `Limits::max_expression_steps` cannot pay while counting a constant expression in the default.
+  ExprStarved,
   /// `Limits::max_values` cannot pay for the copy's values: the asker is past it.
   Full,
   /// A type its count reads under type arguments passes this limit: the asker is past it.
@@ -1387,6 +1421,13 @@ enum Why {
   /// Another literal where the collection `expected` is expected; or, with none expected, a
   /// collection literal where no collection of its shape is.
   Collection(Option<Collection>),
+  /// A `const { … }` block or a non-constant literal inside one where a custom scalar is expected.
+  BlockForKept,
+  /// A constant expression inside a `bytes` list failed; payload indexes [`ExprState::fails`].
+  ExprFailed(u32),
+  /// Failure already reported elsewhere (e.g., ambiguous glob or cyclic constant inside a `bytes`
+  /// list); leave the row unresolved without emitting a duplicate diagnostic.
+  Silent,
   /// A type it takes under type arguments that cannot be built, as this says.
   Unbuilt(Stop),
 }
@@ -1554,7 +1595,7 @@ impl Keep {
 /// What tells a value that fits from another of its type, for a set's elements and a map's keys:
 /// two values of one type are one when their identities render alike. A value that is no leaf,
 /// a custom scalar's, and one that did not fit have none.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Ident {
   Bool(bool),
   Char(char),
@@ -1573,6 +1614,9 @@ enum Ident {
   /// A string's cooked text, or an `id`'s.
   Text(Text),
   Bytes(Bytes),
+  /// A byte string a check decoded once the walk had ended, a run of the phase's own pool of
+  /// magnitudes.
+  ScratchBytes(ByteSpan),
   /// An enum value.
   Member(MemberId),
 }
@@ -1585,8 +1629,15 @@ enum Ident {
     }
   }
 
+/// Start and length of a slice inside a scratch byte buffer.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ByteSpan {
+  start: u32,
+  len: u32,
+}
+
 /// An integer's identity: [`Ident::Int`]'s and [`Ident::Decimal`]'s payload.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Digits {
   /// Whether it is negative, kept for a magnitude that is not zero alone.
   negative: bool,
@@ -1594,6 +1645,101 @@ struct Digits {
   start: u32,
   /// How long the run is.
   len: u32,
+}
+
+/// Zero-copy reference to a canonical key payload for duplicate detection in sets and maps.
+#[derive(Clone, Copy)]
+enum KeyRef {
+  /// Small rendered scalar (at most 11 bytes) stored in `Coercion::key_bytes`.
+  Small(PoolRange),
+  /// Borrowed UTF-8 bytes of a `Text` kept in `ModelBuilder`.
+  Text(Text),
+  /// Borrowed bytes of a `Bytes` kept in `ModelBuilder`.
+  Bytes(Bytes),
+  /// Borrowed bytes stored in `Coercion::magnitudes`.
+  ScratchBytes(ByteSpan),
+  /// Borrowed signed magnitude stored in `Coercion::magnitudes`.
+  Int(Digits),
+  /// Borrowed signed magnitude stored in `ModelBuilder::int_row`.
+  IntRow(u32),
+}
+
+/// Borrowed canonical byte representation of a key, compared without copying large payloads.
+#[derive(Clone, Copy)]
+enum KeySlice<'a> {
+  Bytes(&'a [u8]),
+  Signed(u8, &'a [u8]),
+}
+
+impl KeySlice<'_> {
+  fn cmp_bytes_vs_signed(bytes: &[u8], sign: u8, mag: &[u8]) -> core::cmp::Ordering {
+    match bytes.split_first() {
+      None => core::cmp::Ordering::Less,
+      Some((&first, rest)) => first.cmp(&sign).then_with(|| rest.cmp(mag)),
+    }
+  }
+}
+
+impl PartialEq for KeySlice<'_> {
+  fn eq(&self, other: &Self) -> bool {
+    self.cmp(other).is_eq()
+  }
+}
+
+impl Eq for KeySlice<'_> {}
+
+impl PartialOrd for KeySlice<'_> {
+  fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for KeySlice<'_> {
+  fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+    match (*self, *other) {
+      (Self::Bytes(a), Self::Bytes(b)) => {
+        if core::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len() {
+          core::cmp::Ordering::Equal
+        } else {
+          a.cmp(b)
+        }
+      }
+      (Self::Signed(sa, a), Self::Signed(sb, b)) => {
+        if sa == sb && core::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len() {
+          core::cmp::Ordering::Equal
+        } else {
+          sa.cmp(&sb).then_with(|| a.cmp(b))
+        }
+      }
+      (Self::Bytes(a), Self::Signed(sb, b)) => Self::cmp_bytes_vs_signed(a, sb, b),
+      (Self::Signed(sa, a), Self::Bytes(b)) => Self::cmp_bytes_vs_signed(b, sa, a).reverse(),
+    }
+  }
+}
+
+/// Where [`Coercion::decode_bytes_into_scratch`] placed the decoded byte payload.
+#[derive(Clone, Copy)]
+enum DecodedBytes {
+  Scratch,
+  Octets,
+}
+
+/// What a `bytes` literal or list reads as, kept by its node: its type is always `bytes`.
+#[derive(Clone, Copy)]
+struct KeptBytes {
+  /// The steps of `Limits::max_expression_steps` its elements spent.
+  steps: u32,
+  /// Its bytes, or why it is none.
+  read: Result<ByteIdent, Refused>,
+}
+
+/// Where the bytes of a `bytes` value read are kept.
+#[derive(Clone, Copy)]
+enum ByteIdent {
+  /// In the model.
+  Model(Bytes),
+  /// In the phase's own pool of magnitudes: read by a check, which makes no row.
+  Scratch(ByteSpan),
 }
 
 /// An integer's magnitude once converted: its run of the phase's own magnitudes, its bit length,
@@ -1613,6 +1759,8 @@ struct SignedConversion {
   negative: bool,
   /// Its magnitude.
   converted: Converted,
+}
+
 impl SignedConversion {
   /// The digits it is told apart by: `-0` is `0`.
   fn digits(self) -> Digits {
@@ -1951,6 +2099,9 @@ struct Coercion<'c, 'p, 'x> {
   /// `Limits::max_value_steps`, and the steps spent: completing values, and reading types and
   /// counting under type arguments.
   values: Counter,
+  /// `Limits::max_expression_steps`, and the steps spent evaluating operators in `const { … }`
+  /// blocks.
+  expr_steps: Counter,
   /// Each member's type read under an instantiation's arguments so far, by the type it is written
   /// with and the instantiation's nullable form: the type rebuilt, `None` for a type that is not
   /// rebuilt, or what stopped the rebuild.
@@ -2520,7 +2671,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         break;
       };
       if !self.charge(1) {
-        return Checked::Stopped(Stop::Steps);
+        return Checked::Stopped(CoerceStop::ValueSteps);
       }
       let under = match self.rebuilt(recorded.ty, ty, def, false) {
         Ok(Some(under)) => under,
@@ -2552,8 +2703,9 @@ impl<'p> Coercion<'_, 'p, '_> {
             });
           }
         }
-        Count::Past => return Checked::Stopped(Stop::Steps),
-        Count::Unbuilt(limit) => return Checked::Stopped(Stop::Built(limit)),
+        Count::Past => return Checked::Stopped(CoerceStop::ValueSteps),
+        Count::PastExpr => return Checked::Stopped(CoerceStop::ExpressionSteps),
+        Count::Unbuilt(limit) => return Checked::Stopped(CoerceStop::Built(limit)),
       }
     }
     Checked::Fits
@@ -2663,7 +2815,7 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// Reports, at `at`, a use of an instantiation of `def`, that `stop` kept what `def` holds from
   /// being checked under its arguments.
-  fn report_unchecked(&mut self, at: Location, def: DefId, stop: Stop) {
+  fn report_unchecked(&mut self, at: Location, def: DefId, stop: CoerceStop) {
     let named = DefName::of(self.builder, def);
     let verb = if named.is_directive() {
       "applied"
@@ -2671,7 +2823,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       "instantiated"
     };
     let message = match stop {
-      Stop::Steps => Message {
+      CoerceStop::ValueSteps => Message {
         text: format!(
           "the values `{named}` holds could not be checked under the type arguments it is {verb} \
            with here within `Limits::max_value_steps`, {}, the steps the analysis may take to \
@@ -2682,9 +2834,23 @@ impl<'p> Coercion<'_, 'p, '_> {
           "raise the limit with `Limits::with_max_value_steps`, or instantiate fewer types",
         ),
       },
-      Stop::Built(_) => self.stopped(stop, &format!("a value `{named}` holds takes")),
+      CoerceStop::ExpressionSteps => Message {
+        text: format!(
+          "the constant expressions `{named}` holds could not be checked under the type arguments \
+           it is {verb} with here within `Limits::max_expression_steps`, {}, the steps evaluating \
+           constant expressions may take",
+          self.expr_steps.max()
+        ),
+        help: Cow::Borrowed(
+          "raise the limit with `Limits::with_max_expression_steps`, or instantiate fewer types",
+        ),
+      },
+      CoerceStop::Built(limit) => self.stopped(
+        Stop::Built(limit),
+        &format!("a value `{named}` holds takes"),
+      ),
     };
-    self.limit(at, stop, message);
+    self.coerce_limit(at, stop, message);
   }
 
   /// Whether `ty` is a named type of `def`.
@@ -2883,6 +3049,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       Asked::Absent(AbsentRows { fits }) => (None, fits),
       Asked::Starved => {
         self.starved(at, Stop::Steps);
+        return false;
+      }
+      Asked::ExprStarved => {
+        self.starved_expr(at, Asker::Application);
         return false;
       }
       Asked::Full => {
@@ -3099,6 +3269,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         })
       }
       Count::Past => Asked::Starved,
+      Count::PastExpr => Asked::ExprStarved,
       Count::Unbuilt(limit) => Asked::Unbuilt(limit),
       // A count asked for is never one being made: a count makes no copy and asks for none.
       Count::Poisoned | Count::Counting => {
@@ -4091,6 +4262,30 @@ impl<'p> Coercion<'_, 'p, '_> {
         why: Why::Costly(_),
         ..
       }) => return Err(Count::Past),
+      Err(Refused {
+        why: Why::Unbuilt(stop),
+        ..
+      }) => return Err(unbuilt_count(stop)),
+      Err(Refused {
+        why: Why::Silent, ..
+      }) => {}
+      Err(Refused {
+        why: Why::ExprFailed(fail_idx),
+        ..
+      }) => {
+        if self.is_expr_limit(fail_idx) {
+          return Err(Count::PastExpr);
+        }
+        if self.is_expr_value_limit(fail_idx) {
+          return Err(Count::Past);
+        }
+        if let Some(stop) = self.expr_stop(fail_idx) {
+          return Err(unbuilt_count(stop));
+        }
+        if !self.is_expr_silent(fail_idx) {
+          self.misfit();
+        }
+      }
       Err(refused) => {
         if !self.reported_by_lowering(refused.node) {
           self.misfit();
@@ -4350,7 +4545,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       });
     (0..keyed.len()).any(|position: usize| {
       duplicates
-        .first(position, key_at(keys, keyed, position))
+        .first(
+          position,
+          member_key_at(key_bytes, keyed, builder, magnitudes, position),
+        )
         .is_some()
     })
   }
@@ -4370,6 +4568,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       Ident::Float(_) => 8,
       Ident::Text(text) => self.builder.kept_text(text).len(),
       Ident::Bytes(bytes) => self.builder.kept_bytes(bytes).len(),
+      Ident::ScratchBytes(ByteSpan { len, .. }) => len as usize,
       Ident::Member(_) => 4,
     }
   }
@@ -4442,7 +4641,8 @@ impl<'p> Coercion<'_, 'p, '_> {
     let mut pushed: u32 = 0;
     let mut child = node.saturating_add(1);
     while child < raw.after {
-      if pay && !self.charge(1) {
+      self.types.tick();
+      if pays && !self.charge(1) {
         return Err(Count::Past);
       }
       let ty = if pushed % 2 == 1 {
@@ -4747,12 +4947,37 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.limit(at, stop, message);
   }
 
+  /// Reports that evaluating constant expressions inside omitted defaults at `at` passed
+  /// `Limits::max_expression_steps`.
+  fn starved_expr(&mut self, at: Location, asker: Asker) {
+    let (left, what) = match asker {
+      Asker::Application => ("arguments", "application"),
+      Asker::Literal => ("fields", "literal"),
+    };
+    let message = Message {
+      text: format!(
+        "the {left} this {what} leaves out pass `Limits::max_expression_steps`, {}, the steps \
+         evaluating constant expressions may take, and are not filled",
+        self.expr_steps.max()
+      ),
+      help: Cow::Owned(format!(
+        "raise the limit with `Limits::with_max_expression_steps`, or write the {left}"
+      )),
+    };
+    self.report_limit(at, Spent::ExpressionSteps, message);
+  }
+
   /// Reports `resource-limit` at `at`, where `stop` stopped what is reported, saying `message`,
   /// with its help: once for each place and kind of limit, whichever phase or path met it there
   /// first. Each phase's steps are a kind of their own, and a limit on types is one kind across
   /// the phases.
   fn limit(&mut self, at: Location, stop: Stop, message: Message) {
     self.report_limit(at, stop.spent(Spent::ValueSteps), message);
+  }
+
+  /// Reports `resource-limit` at `at` for a [`CoerceStop`].
+  fn coerce_limit(&mut self, at: Location, stop: CoerceStop, message: Message) {
+    self.report_limit(at, stop.spent(), message);
   }
 
   /// Reports `resource-limit` of the kind `spent` at `at`, saying `message`, with its help, unless
@@ -5274,34 +5499,98 @@ impl<'p> Coercion<'_, 'p, '_> {
     };
     let mut at = from;
     while let Some(&Identity { ident, node }) = self.idents.get(at) {
+      self.types.tick();
       at = at.saturating_add(step);
-      let Some(ident) = ident else {
-        continue;
-      };
-      let start = dense(self.key_bytes.len());
-      self.render(ident);
-      self.keyed.push(Keyed {
-        key: PoolRange {
-          start,
-          end: dense(self.key_bytes.len()),
-        },
-        node,
-      });
+      if let Some(ident) = ident {
+        entries.push((ident, node));
+      }
     }
-    {
-      // The keys borrow the buffer: the pairs are gathered first, and reported after.
-      let keys: &[u8] = &self.key_bytes;
+    let count = entries.len();
+    if count < 2 {
+      return;
+    }
+
+    // Group identical `Ident` handles first so repeated references to one large constant are
+    // compared by handle alone and each distinct byte payload enters `Duplicates` at most once.
+    let mut by_ident: Vec<(MemberIdent, usize)> = entries
+      .iter()
+      .enumerate()
+      .map(|(i, &(ident, _))| (ident, i))
+      .collect();
+    by_ident.sort_unstable();
+    let mut same_ident_first: Vec<usize> = vec![0; count];
+    let mut run_head = by_ident[0];
+    same_ident_first[run_head.1] = run_head.1;
+    for &entry in &by_ident[1..] {
+      if entry.0 != run_head.0 {
+        run_head = entry;
+      }
+      same_ident_first[entry.1] = run_head.1;
+    }
+
+    if self.constants.is_some() {
+      let mut given: Vec<bool> = vec![false; count];
+      for (i, &(ident, node)) in entries.iter().enumerate() {
+        self.types.tick();
+        let Some(given) = given.get_mut(same_ident_first[i]) else {
+          continue;
+        };
+        if *given || self.constant_at(node, searched.tree).is_none() {
+          continue;
+        }
+        *given = true;
+        if !self.charge(self.rendering(ident.ident)) {
+          self.search_limit(searched.at, held);
+          return;
+        }
+      }
+    }
+
+    let mut distinct_entry: Vec<usize> = Vec::new();
+    let mut entry_distinct: Vec<usize> = vec![0; count];
+    for (i, &(ident, _)) in entries.iter().enumerate() {
+      if same_ident_first[i] == i {
+        let d = distinct_entry.len();
+        distinct_entry.push(i);
+        entry_distinct[i] = d;
+        let MemberIdent { member, ident } = ident;
+        let key = self.render_key_ref(ident);
+        self.keyed.push(Keyed { member, key });
+      }
+    }
+
+    let mut distinct_first_entry: Vec<usize> = distinct_entry.clone();
+    if distinct_entry.len() >= 2 {
+      let key_bytes: &[u8] = &self.key_bytes;
       let keyed: &[Keyed] = &self.keyed;
-      let mut duplicates: Duplicates<&[u8]> =
-        Duplicates::over(keyed.len(), |position: usize| key_at(keys, keyed, position));
-      for (position, &Keyed { node, .. }) in keyed.iter().enumerate() {
-        if let Some(first) = duplicates.first(position, key_at(keys, keyed, position))
-          && let Some(&Keyed {
-            node: held_first, ..
-          }) = keyed.get(first)
+      let builder: &ModelBuilder = &*self.builder;
+      let magnitudes: &[u8] = &self.magnitudes;
+      let mut duplicates: Duplicates<MemberKey<'_>> =
+        Duplicates::over(keyed.len(), |position: usize| {
+          member_key_at(key_bytes, keyed, builder, magnitudes, position)
+        });
+      for (d, first) in distinct_first_entry
+        .iter_mut()
+        .enumerate()
+        .take(keyed.len())
+      {
+        self.types.tick();
+        if let Some(earlier_d) =
+          duplicates.first(d, member_key_at(key_bytes, keyed, builder, magnitudes, d))
         {
           *first = distinct_entry[earlier_d];
         }
+      }
+    }
+
+    for (i, &(_, node)) in entries.iter().enumerate() {
+      let d = entry_distinct[same_ident_first[i]];
+      let first_entry = distinct_first_entry[d];
+      if first_entry < i {
+        self.twice.push(Twice {
+          node,
+          first: entries[first_entry].1,
+        });
       }
     }
     for index in 0..self.twice.len() {
@@ -5311,33 +5600,43 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Appends `ident`'s canonical bytes to the buffer of keys: a boolean as one byte; a character
-  /// as its four-byte scalar value; an integer as its sign and its magnitude; an `id`'s integer as
-  /// its decimal digits, `-` first below zero; a float as its bits; a text or a byte string as its
-  /// bytes; an enum value as its member.
-  fn render(&mut self, ident: Ident) {
+  /// Produces a zero-copy [`KeyRef`] for `ident`, appending only small (<= 11 byte) scalars to
+  /// `self.key_bytes` and referencing `Text`, `Bytes`, `ScratchBytes`, `Int`, and `IntRow` payloads
+  /// directly without copying.
+  fn render_key_ref(&mut self, ident: Ident) -> KeyRef {
     match ident {
-      Ident::Bool(flag) => self.key_bytes.push(u8::from(flag)),
-      Ident::Char(ch) => self
-        .key_bytes
-        .extend_from_slice(&u32::from(ch).to_le_bytes()),
-      Ident::Int(Digits {
-        negative,
-        start,
-        len,
-      }) => {
-        self.key_bytes.push(u8::from(negative));
-        let magnitude = run_of(&self.magnitudes, start, len);
-        self.key_bytes.extend_from_slice(magnitude);
+      Ident::Text(text) => KeyRef::Text(text),
+      Ident::Bytes(bytes) => KeyRef::Bytes(bytes),
+      Ident::ScratchBytes(span) => KeyRef::ScratchBytes(span),
+      Ident::Int(digits) => KeyRef::Int(digits),
+      Ident::IntRow(row) => KeyRef::IntRow(row),
+      Ident::Bool(flag) => {
+        let start = dense(self.key_bytes.len());
+        self.key_bytes.push(u8::from(flag));
+        KeyRef::Small(PoolRange {
+          start,
+          end: dense(self.key_bytes.len()),
+        })
+      }
+      Ident::Char(ch) => {
+        let start = dense(self.key_bytes.len());
+        self
+          .key_bytes
+          .extend_from_slice(&u32::from(ch).to_le_bytes());
+        KeyRef::Small(PoolRange {
+          start,
+          end: dense(self.key_bytes.len()),
+        })
       }
       Ident::Decimal(Digits {
         negative,
-        start,
+        start: mag_start,
         len,
       }) => {
         // An `id`'s integer is in `i32`'s range: at most four bytes, eleven characters.
+        let start = dense(self.key_bytes.len());
         let mut value: u64 = 0;
-        for (place, byte) in run_of(&self.magnitudes, start, len)
+        for (place, byte) in run_of(&self.magnitudes, mag_start, len)
           .iter()
           .enumerate()
           .take(8)
@@ -5360,17 +5659,58 @@ impl<'p> Coercion<'_, 'p, '_> {
         if let Some(written) = self.key_bytes.get_mut(digits..) {
           written.reverse();
         }
+        KeyRef::Small(PoolRange {
+          start,
+          end: dense(self.key_bytes.len()),
+        })
       }
-      Ident::Float(bits) => self.key_bytes.extend_from_slice(&bits.to_le_bytes()),
-      Ident::Text(text) => self
-        .key_bytes
-        .extend_from_slice(self.builder.kept_text(text).as_bytes()),
-      Ident::Bytes(bytes) => self
-        .key_bytes
-        .extend_from_slice(self.builder.kept_bytes(bytes)),
-      Ident::Member(member) => self
-        .key_bytes
-        .extend_from_slice(&member.get().to_le_bytes()),
+      Ident::DecimalRow(row) => {
+        let start = dense(self.key_bytes.len());
+        if let Some((negative, magnitude, _)) = self.builder.int_row(row) {
+          let mut value: u64 = 0;
+          for (place, byte) in magnitude.iter().enumerate().take(8) {
+            value |= u64::from(*byte) << (8 * place);
+          }
+          if negative && !magnitude.is_empty() {
+            self.key_bytes.push(b'-');
+          }
+          let digits = self.key_bytes.len();
+          loop {
+            self
+              .key_bytes
+              .push(b'0'.saturating_add(u8::try_from(value % 10).unwrap_or_default()));
+            value /= 10;
+            if value == 0 {
+              break;
+            }
+          }
+          if let Some(written) = self.key_bytes.get_mut(digits..) {
+            written.reverse();
+          }
+        }
+        KeyRef::Small(PoolRange {
+          start,
+          end: dense(self.key_bytes.len()),
+        })
+      }
+      Ident::Float(bits) => {
+        let start = dense(self.key_bytes.len());
+        self.key_bytes.extend_from_slice(&bits.to_le_bytes());
+        KeyRef::Small(PoolRange {
+          start,
+          end: dense(self.key_bytes.len()),
+        })
+      }
+      Ident::Member(member) => {
+        let start = dense(self.key_bytes.len());
+        self
+          .key_bytes
+          .extend_from_slice(&member.get().to_le_bytes());
+        KeyRef::Small(PoolRange {
+          start,
+          end: dense(self.key_bytes.len()),
+        })
+      }
     }
   }
 
@@ -5508,6 +5848,11 @@ impl<'p> Coercion<'_, 'p, '_> {
             merge.default = merge.default_end;
             continue;
           }
+          Asked::ExprStarved => {
+            self.starved_expr(at, Asker::Literal);
+            merge.default = merge.default_end;
+            continue;
+          }
           Asked::Full => {
             self.full(at, Asker::Literal);
             merge.default = merge.default_end;
@@ -5634,7 +5979,8 @@ impl<'p> Coercion<'_, 'p, '_> {
     let mut child = node.saturating_add(1);
     let mut row = first;
     while child < after {
-      if charged && !self.charge(1) {
+      self.types.tick();
+      if !self.charge(1) {
         self.set_fields.truncate(start);
         return None;
       }
@@ -6069,10 +6415,25 @@ impl<'p> Coercion<'_, 'p, '_> {
     let refused = move |why: Why| Refused { node, why };
     match (base, kind) {
       (Base::Kept, _) => {
-        if let Some(id) = id {
-          self.literal(id, node, tree);
+        if self.raw.in_block(node) {
+          return Err(refused(Why::BlockForKept));
         }
-        Ok(None)
+        if let Some(after) = self.raw.nodes.get(node as usize).map(|r| r.after)
+          && let Some(nested) = self.raw.first_block_in(node, after)
+        {
+          return Err(Refused {
+            node: nested,
+            why: Why::BlockForKept,
+          });
+        }
+        let scalar = match keep {
+          Keep::Rows => self.kept_row(node, tree).map(Scalar::Literal),
+          Keep::Nothing => None,
+        };
+        Ok(Read {
+          scalar,
+          ident: None,
+        })
       }
       (Base::Enum(def), RawKind::Path(row)) => self.enum_value(node, row, def, tree, keep),
       (Base::TypeRef, RawKind::Path(row)) => self.type_value(node, row, tree, keep),
@@ -6091,7 +6452,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           ident: Some(Ident::Char(ch)),
         })
       }
-      (Base::String | Base::Id, RawKind::String) => {
+      (Base::String | Base::Id, RawKind::String) | (Base::Id, RawKind::Id) => {
         let text = self.cooked(node, source).ok_or(refused(Why::Kind))?;
         Ok(Read {
           scalar: keep.scalar(Scalar::String(text)),
@@ -6130,12 +6491,15 @@ impl<'p> Coercion<'_, 'p, '_> {
       (Base::Float(FloatBase { single }), RawKind::Int(IntSpelling { suffix_len: 0, .. })) => {
         self.float(node, tree, single, keep)
       }
-      (Base::Bytes, RawKind::String | RawKind::List) => {
-        let bytes = self.bytes(node, source)?;
-        if let Some(id) = id {
-          self.builder.give_bytes(id, bytes);
-        }
-        Ok(Some(Ident::Bytes(bytes)))
+      (Base::Bytes, RawKind::String | RawKind::Bytes | RawKind::List) => {
+        let (scalar, ident) = match self.read_bytes(node, read)? {
+          ByteIdent::Model(bytes) => (keep.scalar(Scalar::Bytes(bytes)), Ident::Bytes(bytes)),
+          ByteIdent::Scratch(span) => (None, Ident::ScratchBytes(span)),
+        };
+        Ok(Read {
+          scalar,
+          ident: Some(ident),
+        })
       }
       // Every literal a base does not take: a collection takes its own literal alone, and a
       // collection literal is a value of its collection alone.
@@ -6278,19 +6642,63 @@ impl<'p> Coercion<'_, 'p, '_> {
     })
   }
 
-  /// The bytes `node`, a string or a list, is as a `bytes` value, kept: a string's cooked text's
-  /// UTF-8 encoding, or a list's elements, each an integer from 0 to 255.
-  fn bytes(&mut self, node: u32, source: u32) -> Result<Bytes, Refused> {
-    if let Some(&bytes) = self.byte_strings.get(&node) {
-      return bytes;
+  /// The bytes `node`, a string, a `b"…"` literal, or a list, is as a `bytes` value: a string's
+  /// cooked text's UTF-8 encoding, a `b"…"` literal's decoded bytes, or a list's elements, each an
+  /// integer from 0 to 255. Read the first time it is asked, and kept: in the model while the walk
+  /// is on, for the copy that follows a count, and in the phase's own pool by a check, which comes
+  /// after it and makes no row. A check pays again for a kept one the steps its elements spent, as
+  /// [`read_expr`](Self::read_expr) says of an expression.
+  fn read_bytes(&mut self, node: u32, read: TreeRead) -> Result<ByteIdent, Refused> {
+    let key = NodeRead {
+      node,
+      env: self.env_at(node, read),
+    };
+    if let Some(&KeptBytes { steps, read }) = self.byte_strings.get(&key) {
+      let stopped = read.is_err_and(|refused: Refused| self.is_stopped(refused));
+      if self.checking_instantiations && !stopped {
+        self
+          .pay_again(node, steps)
+          .map_err(|fail_idx: u32| Refused {
+            node,
+            why: Why::ExprFailed(fail_idx),
+          })?;
+      }
+      return read;
     }
-    let bytes = self.read_bytes(node, source);
-    self.byte_strings.insert(node, bytes);
+    let before = self.expr_steps.left();
+    let bytes = match self.decode_bytes_into_scratch(node, read) {
+      Ok(decoded) => {
+        let bytes: &[u8] = match decoded {
+          DecodedBytes::Scratch => self.scratch.as_bytes(),
+          DecodedBytes::Octets => &self.octets,
+        };
+        Ok(if self.checking_instantiations {
+          let start = dense(self.magnitudes.len());
+          self.magnitudes.extend_from_slice(bytes);
+          ByteIdent::Scratch(ByteSpan {
+            start,
+            len: dense(bytes.len()),
+          })
+        } else {
+          ByteIdent::Model(self.builder.keep_bytes(bytes))
+        })
+      }
+      Err(refused) => Err(refused),
+    };
+    let steps = before.saturating_sub(self.expr_steps.left());
+    self
+      .byte_strings
+      .insert(key, KeptBytes { steps, read: bytes });
     bytes
   }
 
-  /// Reads the bytes of `node`, a string or a list, as [`bytes`](Self::bytes) keeps them.
-  fn read_bytes(&mut self, node: u32, source: u32) -> Result<Bytes, Refused> {
+  /// Decodes `node` (a string, a `b"…"` literal, or a list of bytes) into `self.scratch` or
+  /// `self.octets` without writing to `ModelBuilder`.
+  fn decode_bytes_into_scratch(
+    &mut self,
+    node: u32,
+    read: TreeRead,
+  ) -> Result<DecodedBytes, Refused> {
     let refused = move |why: Why| Refused { node, why };
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return Err(refused(Why::Kind));
@@ -6298,19 +6706,35 @@ impl<'p> Coercion<'_, 'p, '_> {
     match raw.kind {
       RawKind::String => {
         self.scratch.clear();
-        if decode_string_value_to_string(self.raw.text(source, raw.span), &mut self.scratch)
+        if decode_string_value_to_string(self.literal_written(node, source), &mut self.scratch)
           .is_err()
         {
           return Err(refused(Why::Kind));
         }
-        Ok(self.builder.keep_bytes(self.scratch.as_bytes()))
+        Ok(DecodedBytes::Scratch)
+      }
+      RawKind::Bytes => {
+        let raw_bytes = self.literal_written(node, source);
+        if raw_bytes.starts_with(b"b\"\"\"") {
+          // A block byte string has no `\x` escape: `b"""\x41"""` is four literal bytes.
+          self.scratch.clear();
+          if decode_string_value_to_string(&raw_bytes[1..], &mut self.scratch).is_err() {
+            return Err(refused(Why::Kind));
+          }
+          Ok(DecodedBytes::Scratch)
+        } else {
+          self.octets.clear();
+          if decode_byte_string(raw_bytes, &mut self.octets).is_err() {
+            return Err(refused(Why::Kind));
+          }
+          Ok(DecodedBytes::Octets)
+        }
       }
       RawKind::List => {
         self.octets.clear();
-        // The first element lowering refused, such as an unavailable width suffix or an interim
-        // form: it was reported there, so the reading goes on past it, and an element after it
-        // that is no byte is still refused aloud. With none, the refusal is at this one, which
-        // says nothing more, and the value is left unresolved.
+        // The first element already reported elsewhere (lowering refusal, cyclic/ambiguous
+        // constant): reading continues past it so any later invalid element is still refused
+        // aloud; with none, the list stays unresolved without a duplicate diagnostic.
         let mut reported: Option<u32> = None;
         let mut child = node.saturating_add(1);
         while child < raw.after {
@@ -6330,6 +6754,25 @@ impl<'p> Coercion<'_, 'p, '_> {
               let byte = self
                 .byte(child, source, radix)
                 .map_err(|why: Why| Refused { node: child, why })?;
+              self.octets.push(byte);
+            }
+            RawKind::Path(row) if self.constants.is_some() => {
+              match self.const_byte(child, row, tree)? {
+                Some(byte) => self.octets.push(byte),
+                None => {
+                  if reported.is_none() {
+                    reported = Some(child);
+                  }
+                }
+              }
+            }
+            RawKind::Unary(_) | RawKind::Binary(_) => {
+              let byte = self
+                .eval_byte_list_expr(child, read)
+                .map_err(|fail_idx| Refused {
+                  node: child,
+                  why: Why::ExprFailed(fail_idx),
+                })?;
               self.octets.push(byte);
             }
             RawKind::Refused => {
@@ -6352,13 +6795,15 @@ impl<'p> Coercion<'_, 'p, '_> {
         match reported {
           Some(child) => Err(Refused {
             node: child,
-            why: Why::Byte,
+            why: Why::Silent,
           }),
-          None => Ok(self.builder.keep_bytes(&self.octets)),
+          None => Ok(DecodedBytes::Octets),
         }
       }
       _ => Err(refused(Why::Kind)),
     }
+  }
+
   }
 
   /// The byte `node`, an integer of `radix`, is: `u8`'s range.
@@ -6586,11 +7031,13 @@ impl<'p> Coercion<'_, 'p, '_> {
       .map_or(RawKind::Null, |raw: &RawNode| raw.kind)
   }
 
-  /// The text `node` is written as, in the source `source`.
-  fn written(&self, node: u32, source: u32) -> &'p [u8] {
-    match self.raw.nodes.get(node as usize) {
-      Some(raw) => self.raw.text(source, raw.span),
-      None => &[],
+  /// The text of the underlying literal token of `node` in `source` (stripped of enclosing
+  /// parentheses, a `const { … }` block, or a folded prefix `-` inside a block).
+  fn literal_written(&self, node: u32, source: u32) -> &'p [u8] {
+    if (node as usize) < self.raw.nodes.len() {
+      self.raw.text(source, self.raw.literal_span(node))
+    } else {
+      &[]
     }
   }
 
@@ -6774,20 +7221,25 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.builder.give_path(id, root, segments);
   }
 
-  /// `node`'s cooked text, a string's, kept: `None` for a spelling the decoder refuses, which the
-  /// lexer never makes.
+  /// `node`'s cooked text, a string's or `i"…"` literal's, kept: `None` for a spelling the decoder
+  /// refuses, which the lexer never makes.
   fn cooked(&mut self, node: u32, source: u32) -> Option<Text> {
     let slot = self.slot(node);
     if let Some(cooked) = self.read(slot).cooked {
       return cooked;
     }
+    let raw = self.literal_written(node, source);
+    let spelling = if matches!(self.kind(node), RawKind::Id) {
+      raw.strip_prefix(b"i").unwrap_or(raw)
+    } else {
+      raw
+    };
     self.scratch.clear();
-    let cooked =
-      if decode_string_value_to_string(self.written(node, source), &mut self.scratch).is_ok() {
-        Some(self.builder.keep_text(&self.scratch))
-      } else {
-        None
-      };
+    let cooked = if decode_string_value_to_string(spelling, &mut self.scratch).is_ok() {
+      Some(self.builder.keep_text(&self.scratch))
+    } else {
+      None
+    };
     self.update(slot, |kept: &mut Kept| kept.cooked = Some(cooked));
     cooked
   }
@@ -6820,7 +7272,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       };
     }
     self.scratch.clear();
-    decode_string_value_to_string(self.written(node, source), &mut self.scratch).ok()?;
+    decode_string_value_to_string(self.literal_written(node, source), &mut self.scratch).ok()?;
     let mut chars = self.scratch.chars();
     match (chars.next(), chars.next()) {
       (Some(ch), None) => Some(ch),
@@ -6830,7 +7282,7 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// The bytes of `node`, a number literal in `source`, without any trailing type suffix.
   fn digits(&self, node: u32, source: u32) -> &'p [u8] {
-    let written = self.written(node, source);
+    let written = self.literal_written(node, source);
     let trim = match self.kind(node) {
       RawKind::Int(IntSpelling { suffix_len, .. })
       | RawKind::Float(FloatSpelling { suffix_len, .. }) => usize::from(suffix_len),
@@ -6846,7 +7298,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     if suffix_len == 0 {
       return None;
     }
-    LitInt::Decimal(self.written(node, source))
+    LitInt::Decimal(self.literal_written(node, source))
       .suffix()
       .map(|suffix: IntSuffix| IntPrimitive::new(suffix.is_signed(), suffix.width()))
   }
@@ -7004,13 +7456,19 @@ impl<'p> Coercion<'_, 'p, '_> {
     Some(self.suffix_mismatch_help(literal, actual, mismatch.expected, mismatch.context))
   }
 
-  /// `node`, an integer of `radix`, as scanned, kept.
+  /// `node`, an integer of `radix`, as scanned, kept. Applies a folded prefix `-` inside a
+  /// `const { … }` block.
   fn scanned(&mut self, node: u32, source: u32, radix: Radix) -> Option<Scanned> {
     let slot = self.slot(node);
     if let Some(scanned) = self.read(slot).scanned {
       return scanned;
     }
-    let scanned = number::scan(self.digits(node, source), radix);
+    let mut scanned = number::scan(self.digits(node, source), radix);
+    if let Some(ref mut scanned) = scanned
+      && self.raw.is_negated(node)
+    {
+      scanned.negative = true;
+    }
     self.update(slot, |kept: &mut Kept| kept.scanned = Some(scanned));
     scanned
   }
@@ -7093,14 +7551,27 @@ impl<'p> Coercion<'_, 'p, '_> {
     if let Some(read) = self.read(slot).float {
       return read;
     }
+    let negated = self.raw.is_negated(node);
     let read = match self.kind(node) {
       RawKind::Float(FloatSpelling { hex: false, .. })
       | RawKind::Int(IntSpelling {
         radix: Radix::Decimal,
         ..
-      }) => number::decimal_float(self.digits(node, source)),
+      }) => number::decimal_float(self.digits(node, source)).map(|mut float: Float| {
+        if negated {
+          float.value = float.value.map(|v| -v);
+          float.single = float.single.map(|v| -v);
+        }
+        float
+      }),
       RawKind::Float(FloatSpelling { hex: true, .. }) => {
-        number::hex_float(self.digits(node, source))
+        number::hex_float(self.digits(node, source)).map(|mut float: Float| {
+          if negated {
+            float.value = float.value.map(|v| -v);
+            float.single = float.single.map(|v| -v);
+          }
+          float
+        })
       }
       RawKind::Int(IntSpelling { radix, .. }) => match self.scanned(node, source, radix) {
         // A hexadecimal, octal or binary integer, which costs nothing to convert.
@@ -7180,6 +7651,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Mode::Written(site) = mode else {
       return;
     };
+    if let Why::ExprFailed(fail_idx) = refused.why {
+      self.report_expr_fail(fail_idx, tree, ty, mode);
+      return;
+    }
     let Some(raw) = self.raw.nodes.get(refused.node as usize).copied() else {
       return;
     };
@@ -7527,6 +8002,40 @@ fn key_at<'k>(keys: &'k [u8], keyed: &[Keyed], position: usize) -> &'k [u8] {
     .get(position)
     .and_then(|keyed: &Keyed| keys.get(keyed.key.start as usize..keyed.key.end as usize))
     .unwrap_or_default()
+/// The canonical bytes of `keyed[position]`, borrowed.
+fn key_slice_at<'k>(
+  key_bytes: &'k [u8],
+  keyed: &[Keyed],
+  builder: &'k ModelBuilder,
+  magnitudes: &'k [u8],
+  position: usize,
+) -> KeySlice<'k> {
+  let Some(&Keyed { key, .. }) = keyed.get(position) else {
+    return KeySlice::Bytes(&[]);
+  };
+  match key {
+    KeyRef::Small(range) => KeySlice::Bytes(
+      key_bytes
+        .get(range.start as usize..range.end as usize)
+        .unwrap_or_default(),
+    ),
+    KeyRef::Text(text) => KeySlice::Bytes(builder.kept_text(text).as_bytes()),
+    KeyRef::Bytes(bytes) => KeySlice::Bytes(builder.kept_bytes(bytes)),
+    KeyRef::ScratchBytes(ByteSpan { start, len }) => {
+      KeySlice::Bytes(run_of(magnitudes, start, len))
+    }
+    KeyRef::Int(Digits {
+      negative,
+      start,
+      len,
+    }) => KeySlice::Signed(u8::from(negative), run_of(magnitudes, start, len)),
+    KeyRef::IntRow(row) => match builder.int_row(row) {
+      Some((negative, magnitude, _)) => {
+        KeySlice::Signed(u8::from(negative && !magnitude.is_empty()), magnitude)
+      }
+      None => KeySlice::Bytes(&[]),
+    },
+  }
 }
 
 /// The run of `pool` from `start`, `len` bytes long: none past it.
@@ -7553,4 +8062,106 @@ fn range_help(range: Range) -> String {
   } else {
     format!("it holds the integers from 0 to 2^{width} - 1{except}")
   }
+}
+
+/// Decodes an inline byte string literal (`b"…"`) into `out`, handling GraphQL escapes (`\"`,
+/// `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX` including surrogate pairs, `\u{…}`), `\xHH`
+/// raw byte escapes, and UTF-8 body bytes.
+fn decode_byte_string(raw: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
+  let body = raw
+    .strip_prefix(b"b\"")
+    .and_then(|s| s.strip_suffix(b"\""))
+    .ok_or(())?;
+  let mut i = 0;
+  while i < body.len() {
+    if body[i] != b'\\' {
+      let start = i;
+      while i < body.len() && body[i] != b'\\' {
+        i += 1;
+      }
+      out.extend_from_slice(&body[start..i]);
+      continue;
+    }
+    i += 1;
+    let esc = *body.get(i).ok_or(())?;
+    i += 1;
+    match esc {
+      b'"' => out.push(b'"'),
+      b'\\' => out.push(b'\\'),
+      b'/' => out.push(b'/'),
+      b'b' => out.push(0x08),
+      b'f' => out.push(0x0C),
+      b'n' => out.push(b'\n'),
+      b'r' => out.push(b'\r'),
+      b't' => out.push(b'\t'),
+      b'x' => {
+        let hi = hex_nibble(*body.get(i).ok_or(())?).ok_or(())?;
+        let lo = hex_nibble(*body.get(i + 1).ok_or(())?).ok_or(())?;
+        out.push((hi << 4) | lo);
+        i += 2;
+      }
+      b'u' => {
+        let ch = if body.get(i) == Some(&b'{') {
+          i += 1;
+          let start = i;
+          let mut value: u32 = 0;
+          while let Some(&b) = body.get(i) {
+            if b == b'}' {
+              break;
+            }
+            let nibble = hex_nibble(b).ok_or(())?;
+            value = value.checked_mul(16).ok_or(())? | u32::from(nibble);
+            i += 1;
+          }
+          if i == start || body.get(i) != Some(&b'}') {
+            return Err(());
+          }
+          i += 1;
+          char::from_u32(value).ok_or(())?
+        } else {
+          let u1 = hex_u16(body.get(i..i + 4).ok_or(())?).ok_or(())?;
+          i += 4;
+          if (0xD800..=0xDBFF).contains(&u1) {
+            if body.get(i..i + 2) != Some(b"\\u") {
+              return Err(());
+            }
+            i += 2;
+            let u2 = hex_u16(body.get(i..i + 4).ok_or(())?).ok_or(())?;
+            i += 4;
+            if !(0xDC00..=0xDFFF).contains(&u2) {
+              return Err(());
+            }
+            let cp = 0x10000 + ((u32::from(u1) - 0xD800) << 10) + (u32::from(u2) - 0xDC00);
+            char::from_u32(cp).ok_or(())?
+          } else {
+            char::from_u32(u32::from(u1)).ok_or(())?
+          }
+        };
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+      }
+      _ => return Err(()),
+    }
+  }
+  Ok(())
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+  match byte {
+    b'0'..=b'9' => Some(byte - b'0'),
+    b'a'..=b'f' => Some(byte - b'a' + 10),
+    b'A'..=b'F' => Some(byte - b'A' + 10),
+    _ => None,
+  }
+}
+
+fn hex_u16(bytes: &[u8]) -> Option<u16> {
+  if bytes.len() != 4 {
+    return None;
+  }
+  let mut value: u16 = 0;
+  for &b in bytes {
+    value = (value << 4) | u16::from(hex_nibble(b)?);
+  }
+  Some(value)
 }

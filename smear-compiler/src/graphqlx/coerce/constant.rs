@@ -86,6 +86,22 @@ const UNORDERED: u32 = u32::MAX;
 /// Maximum number of cycle labels attached to a single `constant-cycle` diagnostic.
 const MAX_CYCLE_LABELS: usize = 16;
 
+/// Canonical source record key for [`Constants::float_rows`] so aliases and structural copies
+/// sharing an integer or float row reuse one materialized `FloatRow`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum FloatRowSrc {
+  IntRow(u32),
+  FloatRow(u32),
+}
+
+/// A type but for its outer `!`, as a key: two types that differ in it alone have one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NullableTy {
+  Named(TyId),
+  List(TyId),
+  Other(TyId),
+}
+
 /// The constants of the program, with their values, allocated only when it declares one.
 pub(super) struct Constants {
   /// Each constant, in `DefId` order.

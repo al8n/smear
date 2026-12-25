@@ -75,6 +75,29 @@ pub fn magnitudes_len(model: &Model) -> usize {
   model.magnitudes_len()
 }
 
+/// What an analysis spent of the budgets coercion charges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Spent {
+  /// Of `Limits::max_value_steps`.
+  pub value_steps: u32,
+  /// Of `Limits::max_expression_steps`.
+  pub expression_steps: u32,
+  /// Of `Limits::max_values`, what lowering read included.
+  pub values: u32,
+}
+
+/// How many turns the loops of coercion that count, evaluate, decode and search values made: what
+/// was done, whatever was paid for it. For the tests that hold it to a multiple of what a program
+/// writes. Zero for an analysis no phase ran for.
+pub fn work(analysis: &Analysis) -> u64 {
+  analysis.work
+}
+
+/// What `analysis` spent of the budgets coercion charges. Nothing for an analysis no phase ran for.
+pub fn spent(analysis: &Analysis) -> Spent {
+  analysis.spent
+}
+
 /// The definitions that grow by the graph [`UnboundedInstantiation`] builds in its `begin` over
 /// the finished `model`, whose files `sources` holds, in id order: empty when that graph cannot be
 /// numbered. For the test that holds the rule and `Def::grows`, which the analysis reads off the
