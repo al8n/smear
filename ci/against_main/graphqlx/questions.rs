@@ -3,7 +3,7 @@
 use std::{fmt::Write as _, hash::Hasher, io::Write as _};
 
 /// Splits a text into rough tokens: their borders.
-fn tokens(text: &str) -> Vec<(usize, usize)> {
+pub fn tokens(text: &str) -> Vec<(usize, usize)> {
   let bytes = text.as_bytes();
   let mut out = Vec::new();
   let mut i = 0;
@@ -67,7 +67,7 @@ fn tokens(text: &str) -> Vec<(usize, usize)> {
   out
 }
 
-const PIECES: &[&str] = &[
+pub const PIECES: &[&str] = &[
   "{",
   "}",
   "(",
@@ -139,7 +139,7 @@ const PIECES: &[&str] = &[
 ];
 
 /// A text and its neighbours: without a token, with one twice, with another in its place, and cut.
-fn neighbours(text: &str, most: usize, mut each: impl FnMut(&str)) {
+pub fn neighbours(text: &str, most: usize, mut each: impl FnMut(&str)) {
   each(text);
   let tokens = tokens(text);
   let step = tokens.len().div_ceil(most).max(1);
