@@ -1,5 +1,9 @@
 //! What must be true of a connection after every call, checked under `assert-contracts`.
 
+/// The length of `HTTP/1.1 100 \r\n\r\n`, which may stand between what was queued before a request
+/// and its answer.
+const INVITATION: u64 = 17;
+
 /// What the checks remember.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Records {

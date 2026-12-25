@@ -2,11 +2,19 @@
 //! after every call, before the next one could settle what the last forgot.
 
 mod ack;
+mod answers;
 mod clock;
 mod event;
 mod probe;
+use std::{collections::VecDeque, sync::Arc};
+
 use clock::{TestClock, millis};
 pub use event::Event;
+use crate::app::{Classes, TestApp, TestHandler};
+
+/// How many fields one poll may lend.
+const BUDGET: usize = 32;
+
 pub struct Harness {
   connection: Connection<TestApp>,
   clock: TestClock,
@@ -81,6 +89,46 @@ impl Harness {
     self.connection.assert_invariants();
   }
 
+  /// Polls once.
+  fn poll(&mut self) -> usize {
+    let now = self.clock.now();
+    self.handler.mono = self.clock.mono();
+    self.handler.unix = now.unix;
+    let lent = self.connection.poll_resolve(now, &mut self.handler, BUDGET);
+    self.assert_invariants();
+    while let Some(action) = self.connection.poll_action() {
+      let seen = Seen::from(&action);
+      match seen {
+        Seen::Authenticate { ticket } | Seen::Init { ticket } => self.open.push_back(ticket),
+        Seen::SourceDemand { op } => self.demanded.push_back(op),
+        _ => {}
+      }
+      self.seen.push(seen);
+      self.downloads.take(&action);
+      self.uploads.take(&action);
+      self.spools.take(&action);
+      if let Action::Authenticate {
+        input: input @ AuthInput::WsInit { .. },
+        ..
+      } = action
+      {
+        self.inits.push(input);
+      }
+    }
+    while let Some(event) = self.connection.poll_event() {
+      self.events.push(event.into());
+    }
+    lent
+  }
+
+  /// Checks that there is nothing left to do: one more poll does nothing.
+  fn assert_quiet(&mut self) {
+    let before = (self.seen.len(), self.events.len(), self.queued());
+    assert_eq!(self.poll(), 0, "a field was left to lend");
+    let after = (self.seen.len(), self.events.len(), self.queued());
+    assert_eq!(before, after, "a quiet connection had something to do");
+  }
+
   /// One turn of the loop: what the machine asks for, then the level, then what it wants written.
   fn turn(&mut self) {
     loop {
@@ -129,6 +177,22 @@ impl Harness {
       Transmit::Empty => panic!("there are no octets to write"),
     }
     self.assert_invariants();
+  }
+
+  /// Reads once from the socket, if something waits there and the connection has room.
+  fn read(&mut self) -> bool {
+    if self.unread.is_empty() {
+      return false;
+    }
+    let Some(buffer) = self.connection.read_buffer() else {
+      return false;
+    };
+    let n = buffer.len().min(self.unread.len());
+    buffer[..n].copy_from_slice(&self.unread[..n]);
+    self.unread.drain(..n);
+    self.connection.handle_read(self.clock.now(), n);
+    self.assert_invariants();
+    true
   }
 
   /// Turns the loop until nothing is left to do. What waits in the socket is read before anything
@@ -224,6 +288,11 @@ impl Harness {
   /// All that was written.
   pub fn output(&self) -> &[u8] {
     &self.output
+  }
+
+  /// All that was written since the last call, as text.
+  pub fn take_output(&mut self) -> String {
+    String::from_utf8(core::mem::take(&mut self.output)).unwrap()
   }
 
   pub fn events(&self) -> &[Event] {

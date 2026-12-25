@@ -1,5 +1,10 @@
 //! Which origins may read a response, and what the response tells their browsers.
 
+use std::{
+  boxed::Box,
+  string::{String, ToString},
+};
+
 use ::fulmar::proto::http_semantics::grammar::list_elements;
 
 use crate::{
@@ -80,6 +85,7 @@ enum CorsAnswer {
   },
 }
 
+impl Cors {
   /// For a response that is no preflight's.
   pub(crate) fn response(allowed: Allowed, route: Route, policy: &CorsPolicy) -> Self {
     let names = match route {
