@@ -10,7 +10,7 @@ description = "The shared Rust code generator for GraphQL and GraphQLx schemas"
 publish = false
 
 [dependencies]
-smear-compiler = { workspace = true, features = ["std", "graphqlx"] }
+smear-compiler = { workspace = true, features = ["std", "graphql", "graphqlx"] }
 # The decoder of a string literal that smear keeps as written.
 smear-lexer = { workspace = true, features = ["std"] }
 tokora = { workspace = true }
