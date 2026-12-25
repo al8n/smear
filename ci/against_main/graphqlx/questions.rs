@@ -174,14 +174,20 @@ fn neighbours(text: &str, most: usize, mut each: impl FnMut(&str)) {
 }
 
 pub fn hash(tree: &dyn std::fmt::Debug) -> String {
-  struct Sink(std::hash::DefaultHasher);
+  struct Sink(std::hash::DefaultHasher, bool);
   impl std::fmt::Write for Sink {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
-      self.0.write(s.as_bytes());
+      // A `PhantomData` writes the name of its type, which is no part of a tree.
+      match s {
+        "PhantomData<" => self.1 = true,
+        ">" if self.1 => self.1 = false,
+        _ if self.1 => {}
+        _ => self.0.write(s.as_bytes()),
+      }
       Ok(())
     }
   }
-  let mut sink = Sink(std::hash::DefaultHasher::new());
+  let mut sink = Sink(std::hash::DefaultHasher::new(), false);
   write!(sink, "{tree:?}").unwrap();
   format!("tree {:016x}", sink.0.finish())
 }
