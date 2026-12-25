@@ -131,7 +131,7 @@ impl Scan {
     //
     // Getting `[` wrong here is not cosmetic. It was originally absent, which cleared the flag on
     // every list type and meant the `add-bang` operator never once fired inside `[Int]` — the
-    // exact shape draft 5.8.5 and whitelist class W2 are about. The unit tests below pin the
+    // exact shape draft 5.8.5 is about inside a list. The unit tests below pin the
     // offsets rather than asserting the vector is non-empty, which is what let the omission
     // survive its first review.
     let mut after_type_open = false;

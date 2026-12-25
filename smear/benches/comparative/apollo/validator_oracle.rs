@@ -1,4 +1,4 @@
-//! **G2 — the differential oracle.** smear's draft §5 validator against `apollo-compiler` 1.32.0.
+//! **G2 — the differential oracle.** smear's draft §5 validator against `apollo-compiler` 1.34.0.
 //!
 //! Five gates ride one corpus:
 //!
@@ -205,7 +205,10 @@ fn no_schema_is_accepted_by_only_one_side() {
 #[test]
 fn every_sdl_constant_position_probe_is_refused_by_both() {
   let mut moved = Vec::new();
-  for (apollo_error, sdl) in corpus::SDL_DIRECTIVE_PROBES {
+  for (apollo_error, sdl) in corpus::SDL_DIRECTIVE_PROBES
+    .iter()
+    .chain(corpus::SDL_SHARED_PROBES)
+  {
     let outcome = build_schemas(sdl);
     match &outcome {
       Err(SchemaOutcome::BothRejected) => {}
@@ -224,16 +227,19 @@ fn every_sdl_constant_position_probe_is_refused_by_both() {
   }
   assert!(
     moved.is_empty(),
-    "an SDL constant-position probe changed verdict. Either a check in \
+    "an SDL probe that both sides must refuse changed verdict. Either a check in \
      `validator::schema::builder` was lost — the usual cause — or apollo moved under the \
-     `=1.32.0` pin.\n{}",
+     `=1.34.0` pin.\n{}",
     moved.join("\n")
   );
 
   // One control per probed shape. A control that does not share the probe's shape proves nothing
   // about it, so `@onObject(a: { x: 1 })` is here to show that the two input-object probes measure
   // the literal's contents rather than the presence of an input object in a directive argument.
-  for (name, sdl) in corpus::SDL_DIRECTIVE_CONTROLS {
+  for (name, sdl) in corpus::SDL_DIRECTIVE_CONTROLS
+    .iter()
+    .chain(corpus::SDL_SHARED_CONTROLS)
+  {
     assert!(
       build_schemas(sdl).is_ok(),
       "the control SDL `{name}` — a correct usage — is not accepted by both sides, so the probes \
@@ -245,10 +251,10 @@ fn every_sdl_constant_position_probe_is_refused_by_both() {
 /// The §3 rules smear has and the oracle does not, held to the same two conditions from the other
 /// side.
 ///
-/// Seven of them landed at once, and the fact worth gating is that **the oracle can see none of
-/// them**: `apollo-compiler` 1.32.0 accepts six outright and rejects the seventh only because it
-/// has no `@oneOf` built-in. A green differential therefore said nothing about whether those checks
-/// existed, and would say nothing if they were deleted — which is exactly the shape of defect the
+/// The fact worth gating is that **the oracle can see none of them**: `apollo-compiler` 1.34.0
+/// accepts all but the `@oneOf` one outright, and rejects that one only because it has no `@oneOf`
+/// built-in. A green differential therefore says nothing about whether those checks exist, and
+/// would say nothing if they were deleted — which is exactly the shape of defect the
 /// audit behind this table found three of.
 ///
 /// So the measurement is asserted rather than written down, in both directions:
@@ -256,7 +262,7 @@ fn every_sdl_constant_position_probe_is_refused_by_both() {
 /// * **smear still refuses.** A check lost is a red here, with the row named, while
 ///   [`the_oracle_agrees`] stays green.
 /// * **apollo still behaves as declared.** Each row carries apollo's typed error names for its SDL,
-///   so a bump under the `=1.32.0` pin that grows one of these rules reds here instead of quietly
+///   so a bump under the `=1.34.0` pin that grows one of these rules reds here instead of quietly
 ///   turning a hand-expected rule into an oracle-visible one nobody re-measured.
 ///
 /// The controls are what stop a row proving only that smear refuses *something*: each is the
@@ -321,15 +327,15 @@ fn every_smear_only_schema_check_is_still_smear_only() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// re-verification of the four classes
+// re-verification of the whitelist classes
 // ---------------------------------------------------------------------------------------------
 
 /// Re-measures each whitelist class against the `apollo-compiler` that actually resolved.
 ///
-/// The design spec measured all four on 1.32.0 and `Cargo.toml` pins that release with `=`. This
-/// test is what makes the pin a checkable claim: it asserts the *observed* behaviour, class by
-/// class, so a bump that moves a gap fails here with the class named rather than silently
-/// widening or narrowing what the whitelist excuses.
+/// `Cargo.toml` pins the release the classes were measured on with `=`. This test is what makes the
+/// pin a checkable claim: it asserts the *observed* behaviour, class by class, so a bump that moves
+/// a gap fails here with the class named rather than silently widening or narrowing what the
+/// whitelist excuses.
 ///
 /// It is separate from [`the_oracle_agrees`] on purpose. That gate would also fail — a class whose
 /// expectation stops holding is a `WhitelistViolated` divergence — but it would fail among
@@ -432,8 +438,8 @@ fn the_harness_reds_when_a_rule_goes_lax() {
   for rule in Rule::ALL {
     let report = Oracle::without(*rule).run(&suites);
     // `passed()` also requires every whitelist class to be hit, which is itself part of the
-    // property: switching off 5.6.3 must break W1's expectation, because W1 exists precisely to
-    // keep that rule honest while apollo cannot.
+    // property: switching off the rule a class's documents fire must break its expectation,
+    // because the class exists to keep that rule honest while apollo cannot.
     if report.passed() {
       undetected.push(*rule);
     }
@@ -527,6 +533,7 @@ fn most_of_the_corpus_reaches_a_comparison() {
     corpus::Provenance::SpecFixture,
     corpus::Provenance::SpecExample,
     corpus::Provenance::WhitelistProbe,
+    corpus::Provenance::GapProbe,
     corpus::Provenance::Realistic,
   ] {
     let Some((cases, compared)) = report.by_provenance.get(&provenance).copied() else {
