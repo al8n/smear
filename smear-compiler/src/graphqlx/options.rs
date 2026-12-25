@@ -160,4 +160,26 @@ impl Options {
     self.char_from_string = allow;
     self
   }
+
+  /// Whether a float constant is rounded where another float type is expected, as a literal of its
+  /// value is: to nearest, a tie to even, and refused only out of the type's range.
+  ///
+  /// Off, a float constant fits another float type only when that type represents its value
+  /// exactly: an `f64` constant at `f32` is refused unless some `f32` equals it. On, the float
+  /// constant is rounded to `f32` and refused only when out of `f32`'s finite range. An integer
+  /// constant where a float is expected stays exact, with this switch on or off.
+  #[inline]
+  pub const fn rounded_float_constants(&self) -> bool {
+    self.rounded_float_constants
+  }
+
+  /// The same options with [`rounded_float_constants`](Self::rounded_float_constants) set to
+  /// `allow`.
+  #[inline]
+  #[must_use]
+  pub const fn with_rounded_float_constants(mut self, allow: bool) -> Self {
+    self.rounded_float_constants = allow;
+    self
+  }
+
 }

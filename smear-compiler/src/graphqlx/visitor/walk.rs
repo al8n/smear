@@ -215,6 +215,21 @@ impl<'a> Walk<'a> {
         }
       }
     }
+    if let Some(aliased) = def.aliased()
+      && let Some(own) = def.contributions().next()
+      && self.writes(&own, home)
+    {
+      self.cx.contribution = Some(own);
+      self.walk_types(visitor, aliased, Site::AliasedType);
+    }
+    if let Some(constant) = def.constant()
+      && let Some(own) = def.contributions().next()
+      && self.writes(&own, home)
+    {
+      self.cx.contribution = Some(own);
+      self.walk_types(visitor, constant.ty(), Site::ConstantType);
+      self.walk_values(visitor, constant.value(), Site::ConstantValue);
+    }
     for part in def.contributions() {
       if self.writes(&part, home) {
         self.cx.contribution = Some(part);

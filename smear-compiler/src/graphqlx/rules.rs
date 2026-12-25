@@ -489,6 +489,7 @@ rule_set! {
       super::code::schema::ARGUMENT_TYPE_NOT_INPUT_TYPE,
       super::code::schema::INPUT_FIELD_TYPE_NOT_INPUT_TYPE,
       super::code::schema::DIRECTIVE_ARGUMENT_TYPE_NOT_INPUT_TYPE,
+      super::DiagnosticKind::ConstantTypeNotInputType.code(),
     ],
     implements_non_interface: ImplementsNonInterface
       => [super::code::schema::IMPLEMENTS_NON_INTERFACE],

@@ -482,6 +482,30 @@ fn walk(model: &Model) {
     for entry in def.union_members.of(&model.union_members) {
       cursor.type_expr(model, *entry);
     }
+    if let Some(aliased) = def.aliased {
+      assert_eq!(
+        def.kind,
+        DefKind::Alias,
+        "only a type alias has an aliased type"
+      );
+      cursor.type_expr(model, aliased);
+    }
+    if let Some(ty) = def.constant_ty {
+      assert_eq!(
+        def.kind,
+        DefKind::Constant,
+        "only a constant has a constant type"
+      );
+      cursor.type_expr(model, ty);
+    }
+    if let Some(value) = def.constant_value {
+      assert_eq!(
+        def.kind,
+        DefKind::Constant,
+        "only a constant has a constant value"
+      );
+      cursor.value(model, value);
+    }
     for application in def.applications.of(&model.listed_applications) {
       cursor.application(model, *application);
     }

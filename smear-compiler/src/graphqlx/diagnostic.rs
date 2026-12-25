@@ -570,6 +570,12 @@ impl Reporter {
     self.collector.count_unlisted(errors);
   }
 
+  /// How many errors were reported: what tells whether a phase said anything since it last asked.
+  #[cfg(debug_assertions)]
+  pub(crate) const fn errors(&self) -> usize {
+    self.collector.errors
+  }
+
   /// Where the errors reported since the marks were last taken point, in the order they were
   /// reported: none, when the reporter is not marking.
   pub(crate) fn take_marks(&mut self) -> Vec<Location> {

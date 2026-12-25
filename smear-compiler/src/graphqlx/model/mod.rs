@@ -30,8 +30,8 @@ pub(crate) use build::{
 };
 pub(crate) use def::Rank;
 pub use def::{
-  Collection, Contribution, Contributions, Def, DefKind, DirectiveLocation, Extern, Externs,
-  IntPrimitive, Origin, Primitive, TypeBound, TypeParam, TypeParams,
+  Collection, Constant, Contribution, Contributions, Def, DefKind, DirectiveLocation, Extern,
+  Externs, IntPrimitive, Origin, Primitive, TypeBound, TypeParam, TypeParams,
 };
 pub use member::{Member, MemberKind};
 pub use module::{Module, ModuleKind};
@@ -131,6 +131,8 @@ pub struct Model {
   ints: Vec<IntRow>,
   floats: Vec<FloatRow>,
   literals: Vec<LiteralRow>,
+  /// Expressions attached to values that were written as more than a literal.
+  exprs: Vec<Expr>,
   /// Every integer's magnitude, little-endian, and every byte string's bytes: the byte pool.
   magnitudes: Vec<u8>,
 
@@ -201,6 +203,7 @@ impl Model {
       ints: Vec::new(),
       floats: Vec::new(),
       literals: Vec::new(),
+      exprs: Vec::new(),
       magnitudes: Vec::new(),
       applications: Vec::new(),
       application_type_args: Vec::new(),
@@ -267,6 +270,18 @@ impl Model {
   #[cfg(feature = "test-support")]
   pub(crate) fn text_len(&self) -> usize {
     self.text.len()
+  }
+
+  /// How many integer records the model's integer table holds.
+  #[cfg(feature = "test-support")]
+  pub(crate) fn int_count(&self) -> usize {
+    self.ints.len()
+  }
+
+  /// How many bytes the model's integer magnitude pool holds.
+  #[cfg(feature = "test-support")]
+  pub(crate) fn magnitudes_len(&self) -> usize {
+    self.magnitudes.len()
   }
 }
 
@@ -387,6 +402,7 @@ const _: () = {
   let _ = assert_send_sync::<PackageInfo<'static>>;
   let _ = assert_send_sync::<Module<'static>>;
   let _ = assert_send_sync::<Def<'static>>;
+  let _ = assert_send_sync::<Constant<'static>>;
   let _ = assert_send_sync::<Contribution<'static>>;
   let _ = assert_send_sync::<Contributions<'static>>;
   let _ = assert_send_sync::<TypeParam<'static>>;

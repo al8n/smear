@@ -200,7 +200,14 @@ fn initial(builder: &ModelBuilder, def: DefId, heap: Option<DefId>) -> InitialTi
       tier: builder.def_extern_tier(def).unwrap_or(Tier::Core),
       reached: false,
     },
-    Some(DefKind::Object | DefKind::Interface | DefKind::InputObject | DefKind::Union) => {
+    Some(
+      DefKind::Object
+      | DefKind::Interface
+      | DefKind::InputObject
+      | DefKind::Union
+      | DefKind::Alias
+      | DefKind::Constant,
+    ) => {
       let mut on_heap = false;
       for member in builder.def_members(def) {
         on_heap |= applies(builder, member, heap);
