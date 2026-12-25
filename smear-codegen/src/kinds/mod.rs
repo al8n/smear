@@ -13,6 +13,7 @@ use crate::{
   walk::{Disposition, LeftOut},
 };
 
+pub(crate) mod constant;
 pub(crate) mod ctor;
 pub(crate) mod enumeration;
 pub(crate) mod families;

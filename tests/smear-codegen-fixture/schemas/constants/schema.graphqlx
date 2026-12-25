@@ -1,0 +1,34 @@
+use ^::codegen::rust
+
+const LIMIT: Int = 10
+
+const REGION: string = "us-east-1"
+
+const SIZES: [Int!] = [1, LIMIT]
+
+const EMPTY: [Int!] = []
+
+const COUNTS: HashMap<string, Int> = map!{ "a" => 1 }
+
+const NONE: Int = null
+
+"A type, which a constant below is of."
+enum Color {
+  RED
+  GREEN
+}
+
+const ACCENT: Color = GREEN
+
+input Page {
+  limit: Int! @rust(name: "limit")
+  color: Color = RED
+}
+
+const FIRST: Page = { limit: LIMIT }
+
+input Moving {
+  sizes: [Int!]! = [1]
+}
+
+const MOVING: Moving = {}
