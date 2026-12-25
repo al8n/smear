@@ -21,11 +21,45 @@ use core::marker::PhantomData;
 use smear_lexer::{
   SyntaxErrorKind,
   error::BadStateError,
-  graphqlx::{error::LexerErrors, syntactic::SyntacticTokenKind},
+  graphqlx::{
+    error::LexerErrors,
+    syntactic::{SyntacticState, SyntacticTokenKind},
+  },
+  limits::SyntacticLimits,
+  tk::{Failure, Limits, PResult, ParserContext, parse},
 };
-use tokora::{SimpleSpan as Span, error::MaybeTerminal};
+use tokora::{SimpleSpan as Span, emitter::Verbose, error::MaybeTerminal};
 
-use crate::graphqlx::error::{Error, ErrorData, Errors, Expectation};
+use crate::graphqlx::{
+  GraphQLx,
+  error::{Error, ErrorData, Errors, Expectation, GraphqlxErrors},
+  syntactic::{self, GraphqlxInput, GraphqlxLexer},
+};
+
+/// An accepting context, so that a budget's test is about the read rather than about the emitter.
+type Vx<'inp> = ParserContext<
+  'inp,
+  GraphqlxLexer<'inp, str>,
+  GraphqlxErrors<&'inp str>,
+  Verbose<GraphqlxErrors<&'inp str>, Span, GraphQLx>,
+  GraphQLx,
+>;
+
+/// Runs `f` over `src`, which may read `budget` tokens and lexer errors together.
+fn budgeted<'inp, O>(
+  f: impl FnMut(&mut GraphqlxInput<'inp, Vx<'inp>>) -> PResult<'inp, O, Vx<'inp>>,
+  src: &'inp str,
+  budget: usize,
+) -> Result<O, GraphqlxErrors<&'inp str>> {
+  let limits = Limits {
+    items: budget,
+    ..Limits::DEFAULT
+  };
+  let state = SyntacticState::default();
+  parse::parse_with::<Vx<'inp>, _>(f, src, state, Verbose::default(), limits)
+    .0
+    .map_err(Failure::into_error)
+}
 
 /// A stand-in for `smear_lexer::limits`'s `LimitExceeded`. The `Lexer` arm asks whether the
 /// *variant* is `State`, not what the payload is, so any inhabited type exercises it — and using
@@ -171,7 +205,7 @@ fn the_terminal_arms_answer_for_every_variant() {
 /// # The multi-element container is reachable, so the fold is a contract and not dead code
 ///
 /// [`Errors`] is public, with [`Extend`], `DerefMut<Target = Vec<_>>` and `From<Vec<_>>`, and
-/// tokora's `ParseContext` is caller-implemented. An accumulating context is exactly the consumer
+/// a context's emitter is the caller's. An accumulating context is exactly the consumer
 /// the fold's own note describes: the one whose real stop `all` would spend the moment one
 /// ordinary diagnostic was recorded beside it.
 ///
@@ -233,43 +267,32 @@ fn the_container_fold_keeps_a_stop_that_is_not_alone() {
   );
 }
 
-/// A **real parse** reaches the marked end of input, and the split is what keeps the mark.
+/// A **real parse** that the scanner stops ends in the marked variant.
 ///
 /// GraphQL's twin — `graphql/error/tests/terminal.rs`'s cell of this name — carries why a census
-/// over values cannot make this claim and why the emitter has to accept. It is a **pair on
-/// purpose** for the reason this file's header gives: the two conversions are two hand-written
-/// impls of one ruling, and this dialect's routes to a different variant on the unmarked arm than
+/// over values cannot make this claim. It is a **pair on
+/// purpose** for the reason this file's header gives: the conversions are hand-written
+/// impls of one ruling, and this dialect's routes a genuine end of input to a different variant than
 /// GraphQL's does, so a plant on the sibling proves the sibling.
 ///
-/// The unmarked arm is where the dialects differ and it is asserted below: GraphQLx has no
+/// That arm is where the dialects differ and it is asserted below: GraphQLx has no
 /// `EndOfInput` variant, so a genuine end of input arrives as an
-/// [`UnexpectedToken`](ErrorData::UnexpectedToken) with no found token. Both arms of one `From`
-/// impl, one offset, opposite verdicts.
+/// [`UnexpectedToken`](ErrorData::UnexpectedToken) with no found token.
 #[test]
 fn a_scanner_stop_reaches_this_dialect_marked_and_the_split_keeps_the_mark() {
-  use tokora::{
-    InputRef, ParserContext, cache::DefaultCache, emitter::Verbose, error::UnexpectedEot,
-    input::TokenBudget,
-  };
+  use tokora::error::UnexpectedEot;
 
-  use crate::graphqlx::{GraphQLx, error::GraphqlxErrors, syntactic::GraphqlxLexer};
-
-  type Lx<'inp> = GraphqlxLexer<'inp, str>;
-  type Em<'inp> = Verbose<GraphqlxErrors<&'inp str>, Span, GraphQLx>;
-  type Cx<'inp> = ParserContext<'inp, Lx<'inp>, Em<'inp>, DefaultCache<'inp, Lx<'inp>>, GraphQLx>;
-
-  /// Walks the document a token at a time, peeking before each one — the shape every trivia atom
-  /// in this dialect has, reduced to the two calls that matter.
-  fn walk<'inp>(src: &'inp str, budget: usize) -> Result<(), GraphqlxErrors<&'inp str>> {
-    tokora::parse_with::<Lx<'inp>, str, _, (), Cx<'inp>, GraphQLx>(
-      |inp: &mut InputRef<'inp, '_, Lx<'inp>, Cx<'inp>, GraphQLx>| {
-        while inp.peek_kind()?.is_some() {
+  /// Walks the document a token at a time, looking before each one.
+  fn walk(src: &str, budget: usize) -> Result<(), GraphqlxErrors<&str>> {
+    budgeted(
+      |inp| {
+        while inp.peek()?.is_some() {
           inp.next()?;
         }
         Ok(())
       },
       src,
-      ParserContext::of(Verbose::default()).with_token_budget(TokenBudget::with_limitation(budget)),
+      budget,
     )
   }
 
@@ -285,7 +308,7 @@ fn a_scanner_stop_reaches_this_dialect_marked_and_the_split_keeps_the_mark() {
     assert!(
       matches!(error.data(), ErrorData::TerminalEndOfInput),
       "budget={budget}: a scanner stop reached the conversion and came back as {:?} — the mark was \
-       discarded, which is the whole of smear issue #177",
+       discarded",
       error.data(),
     );
     assert!(
@@ -320,68 +343,14 @@ fn a_scanner_stop_reaches_this_dialect_marked_and_the_split_keeps_the_mark() {
   );
 }
 
-/// The two places **smear** has to make the mark, rather than keep one tokora made — smear issue
-/// #177, Codex round 1.
+/// Every committed read, and the lexer error that a rejecting emitter hands back, keep a stop what it
+/// is.
 ///
-/// GraphQL's twin — `graphql/error/tests/terminal.rs`'s cell of this name — carries the reasoning:
-/// a committed read written as `next()` or a raw `peek` folds a resource trip into the same
-/// `Ok(None)` a genuine end of input produces, and a lexer error a rejecting emitter hands back
-/// reaches the caller through `From<LexerErrors>` rather than through any `UnexpectedEnd`.
-///
-/// **It is a pair for the reason this file's header gives, and this dialect had one extra place to
-/// repair.** GraphQLx declares its own `syntactic::peek_kind` free function, which *shadows*
-/// tokora's terminal-aware method of that name and was written over a raw `peek`; five call sites
-/// read a scanner stop through it as "no head here". GraphQL has no such wrapper and calls
-/// tokora's directly, so a plant on the sibling would have proved nothing about this.
+/// GraphQL's twin — `graphql/error/tests/terminal.rs`'s cell of this name — carries the reasoning,
+/// and it is a pair for the reason this file's header gives.
 #[test]
 fn the_marks_smear_has_to_make_itself_reach_the_caller() {
-  use smear_lexer::{graphqlx::syntactic::SyntacticState, limits::SyntacticLimits};
-  use tokora::{
-    FatalContext, Parse as _, Parser, ParserContext, cache::DefaultCache, emitter::Verbose,
-    input::TokenBudget,
-  };
-
-  use crate::graphqlx::{
-    GraphQLx,
-    ast::{InputValue, IntValue, Name as AstName, Selection},
-    error::GraphqlxErrors,
-    syntactic::{GraphqlxInput, GraphqlxLexer},
-  };
-
-  type Lx<'inp> = GraphqlxLexer<'inp, str>;
-  type Fx<'inp> = FatalContext<'inp, Lx<'inp>, GraphqlxErrors<&'inp str>, GraphQLx>;
-  type Vx<'inp> = ParserContext<
-    'inp,
-    Lx<'inp>,
-    Verbose<GraphqlxErrors<&'inp str>, Span, GraphQLx>,
-    DefaultCache<'inp, Lx<'inp>>,
-    GraphQLx,
-  >;
-
-  fn fatal<'inp, O>(
-    f: impl for<'c> FnMut(
-      &mut GraphqlxInput<'inp, 'c, str, Fx<'inp>>,
-    ) -> Result<O, GraphqlxErrors<&'inp str>>,
-    src: &'inp str,
-    state: SyntacticLimits,
-  ) -> Result<O, GraphqlxErrors<&'inp str>> {
-    Parser::with_parser::<'inp, Lx<'inp>, O, GraphqlxErrors<&'inp str>, _, GraphQLx>(f)
-      .parse_str_with_state(src, SyntacticState::new(state))
-  }
-
-  fn budgeted<'inp, O>(
-    f: impl for<'c> FnMut(
-      &mut GraphqlxInput<'inp, 'c, str, Vx<'inp>>,
-    ) -> Result<O, GraphqlxErrors<&'inp str>>,
-    src: &'inp str,
-    budget: usize,
-  ) -> Result<O, GraphqlxErrors<&'inp str>> {
-    Parser::with_parser_and_context::<'inp, Lx<'inp>, O, Vx<'inp>, _, GraphQLx>(
-      f,
-      ParserContext::of(Verbose::default()).with_token_budget(TokenBudget::with_limitation(budget)),
-    )
-    .parse_str(src)
-  }
+  use crate::graphqlx::ast::{InputValue, IntValue, Name as AstName, Selection};
 
   let mut cells = 0usize;
   for (what, errors) in [
@@ -395,11 +364,8 @@ fn the_marks_smear_has_to_make_itself_reach_the_caller() {
       budgeted(|inp| AstName::<_>::graphqlx(inp).map(|_| ()), "Foo", 0)
         .expect_err("a budget of zero refuses the first item"),
     ),
-    // THE HEAD-PEEK CLASS ON ITS OWN, and finding a door for it was a measurement. Every door
-    // above reaches the budget through a `next`, and at a ceiling of zero the very first read
-    // answers — so reverting either head peek left all of them green. This one refuses *after* the
-    // spread has been consumed, which is where `syntactic::peek_kind` and `unexpected_here` are,
-    // and it is the shallowest public production that gets there.
+    // A look at a head behind a token that was taken: this one refuses *after* the spread, and it
+    // is the shallowest public production that gets there.
     (
       "Selection::graphqlx (after the spread)",
       budgeted(
@@ -430,7 +396,7 @@ fn the_marks_smear_has_to_make_itself_reach_the_caller() {
   );
 
   for src in ["{ a: 1 }", "[1]", "(1)"] {
-    let errors = fatal(
+    let errors = syntactic::parse_with::<str, _>(
       |inp| InputValue::<_>::graphqlx(inp).map(|_| ()),
       src,
       SyntacticLimits::with_max_nesting_depth(0),
@@ -458,7 +424,7 @@ fn the_marks_smear_has_to_make_itself_reach_the_caller() {
     ("\u{1}", 1usize, SyntaxErrorKind::UnknownCharacter),
     ("\"unterminated", 13, SyntaxErrorKind::UnterminatedString),
   ] {
-    let errors = fatal(
+    let errors = syntactic::parse_with::<str, _>(
       |inp| InputValue::<_>::graphqlx(inp).map(|_| ()),
       src,
       SyntacticLimits::default(),
@@ -486,17 +452,9 @@ fn the_marks_smear_has_to_make_itself_reach_the_caller() {
   assert_eq!(cells, 8, "the cell set collapsed");
 }
 
-/// Every optional probe in this dialect raises the stop instead of reporting the thing absent —
-/// smear issue #177, Codex round 2.
-///
-/// # What round 2 missed, and the shape of the miss
-///
-/// Round 2's census was derived over the two primitive **names** round 1 had mentioned, `next` and
-/// a raw `peek`. `try_expect_map` folds a stop into the same `Ok(None)` those do — tokora says so
-/// in the primitive's own doc (`input_ref/try_expect.rs:262`) — and this dialect reaches it from
-/// ten places, every one of them an optional or attempt probe. An alias probe over `Foo as Bar`
-/// therefore **succeeded, as a bare `Foo`**, when the budget landed on `as`: a truncated AST with
-/// no error at all, which is worse than the wrong error.
+/// Every optional probe in this dialect raises the stop instead of reporting the thing absent: an
+/// alias probe over `Foo as Bar` that took a stop at `as` for an absence would give a bare `Foo`, a
+/// truncated AST with no error at all.
 ///
 /// # The sweep is the assertion, and it is derived rather than picked
 ///
@@ -509,42 +467,10 @@ fn the_marks_smear_has_to_make_itself_reach_the_caller() {
 /// non-empty.
 #[test]
 fn every_optional_probe_raises_the_stop_instead_of_declining() {
-  use tokora::{
-    Parse as _, Parser, ParserContext, cache::DefaultCache, emitter::Verbose, input::TokenBudget,
+  use crate::graphqlx::ast::{
+    DescribedExecutableDefinition, DirectiveDefinition, InterfaceTypeDefinition, Selection,
+    UseDefinition, UseTree, UseTreeKind,
   };
-
-  use crate::graphqlx::{
-    GraphQLx,
-    ast::{
-      DescribedExecutableDefinition, DirectiveDefinition, InterfaceTypeDefinition, Selection,
-      UseDefinition, UseTree, UseTreeKind,
-    },
-    error::GraphqlxErrors,
-    syntactic::{GraphqlxInput, GraphqlxLexer},
-  };
-
-  type Lx<'inp> = GraphqlxLexer<'inp, str>;
-  type Vx<'inp> = ParserContext<
-    'inp,
-    Lx<'inp>,
-    Verbose<GraphqlxErrors<&'inp str>, Span, GraphQLx>,
-    DefaultCache<'inp, Lx<'inp>>,
-    GraphQLx,
-  >;
-
-  fn budgeted<'inp, O>(
-    f: impl for<'c> FnMut(
-      &mut GraphqlxInput<'inp, 'c, str, Vx<'inp>>,
-    ) -> Result<O, GraphqlxErrors<&'inp str>>,
-    src: &'inp str,
-    budget: usize,
-  ) -> Result<O, GraphqlxErrors<&'inp str>> {
-    Parser::with_parser_and_context::<'inp, Lx<'inp>, O, Vx<'inp>, _, GraphQLx>(
-      f,
-      ParserContext::of(Verbose::default()).with_token_budget(TokenBudget::with_limitation(budget)),
-    )
-    .parse_str(src)
-  }
 
   /// Drives one door over every ceiling up to the first that lets it through, and returns that
   /// ceiling. Panics naming the ceiling if any refusal below it came back non-terminal.
@@ -566,8 +492,7 @@ fn every_optional_probe_raises_the_stop_instead_of_declining() {
             assert!(
               matches!(data, ErrorData::TerminalEndOfInput),
               "{} at ceiling {budget}: the refusal reached the caller as {data:?}. The probe this \
-               row is about is `{}`, whose blind form folds the stop into `Ok(None)` and lets the \
-               production report the thing absent",
+               row is about is the one of {}",
               $label,
               $probe,
             );
@@ -587,45 +512,42 @@ fn every_optional_probe_raises_the_stop_instead_of_declining() {
     }};
   }
 
-  // `optional_alias`, the alias probe, through a use tree and through a whole `use` item.
-  sweep!(
-    "UseTree::graphqlx",
-    "Foo as Bar",
-    "optional_alias / peek_head_map",
-    |inp| UseTree::<_>::graphqlx(inp).map(|_| ())
-  );
+  // The alias, through a use tree and through a whole `use` item.
+  sweep!("UseTree::graphqlx", "Foo as Bar", "an alias", |inp| {
+    UseTree::<_>::graphqlx(inp).map(|_| ())
+  });
   sweep!(
     "UseDefinition::graphqlx",
     "use a::b as c",
-    "optional_alias / peek_head_map",
+    "an alias",
     |inp| UseDefinition::<_>::graphqlx(inp).map(|_| ())
   );
-  // `try_on` — the inline-fragment type condition.
+  // The inline fragment's type condition.
   sweep!(
     "Selection::graphqlx (inline fragment)",
     "... on T { a }",
-    "try_on / try_expect_map",
+    "a type condition",
     |inp| Selection::<_>::graphqlx(inp).map(|_| ())
   );
-  // `try_where_clause`, and the `description` probe in front of it.
+  // The `where` clause, and the description in front of it.
   sweep!(
     "InterfaceTypeDefinition::graphqlx",
     "interface I where T: U { a: Int }",
-    "try_where_clause / try_expect_map",
+    "a `where` clause",
     |inp| InterfaceTypeDefinition::<_>::graphqlx(inp).map(|_| ())
   );
-  // `try_contextual_keyword`, through the one optional keyword that reaches it.
+  // The one keyword that may be absent.
   sweep!(
     "DirectiveDefinition::graphqlx",
     "directive @d repeatable on FIELD",
-    "try_contextual_keyword / try_expect_map",
+    "`repeatable`",
     |inp| DirectiveDefinition::<_>::graphqlx(inp).map(|_| ())
   );
-  // `try_description`, the executable-side optional description.
+  // The executable side's optional description.
   sweep!(
     "DescribedExecutableDefinition::graphqlx",
     "\"d\" query Q { a }",
-    "try_description / try_expect_map",
+    "a description",
     |inp| DescribedExecutableDefinition::<_>::graphqlx(inp).map(|_| ())
   );
 

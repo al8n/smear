@@ -81,8 +81,9 @@ pub(crate) const fn heads_an_item_with_angles(
 /// Whether a number's token, `source`, begins with `-`, read from its first character.
 ///
 /// After a value where no second value may follow, a number written with a `-` goes on with an
-/// expression: `HOUR-1` is `HOUR` and the literal `-1`. Both layers ask it there, and only of a
-/// token whose kind is a number's.
+/// expression: `HOUR-1` is `HOUR` and the literal `-1`. The lossless layer asks it there, and only of
+/// a token whose kind is a number's.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[inline]
 pub(crate) fn begins_with_minus<'source, S>(source: &S) -> bool
 where

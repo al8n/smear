@@ -293,10 +293,13 @@ impl<S, Span> ConstBlock<S, Span> {
   where
     Span: Leaf,
   {
-    Self {
-      span,
-      value: Nest::new(value),
-    }
+    Self::from_nest(span, Nest::new(value))
+  }
+
+  /// A block from its span and the value it holds, behind its pointer already.
+  #[inline]
+  pub(crate) const fn from_nest(span: Span, value: Nest<Box<ConstInputValue<S, Span>>>) -> Self {
+    Self { span, value }
   }
 
   /// Returns the span covering the complete block, from `const` to its `}`.
@@ -375,10 +378,13 @@ impl<S, Span> ParenValue<S, Span> {
   where
     Span: Leaf,
   {
-    Self {
-      span,
-      value: Nest::new(value),
-    }
+    Self::from_nest(span, Nest::new(value))
+  }
+
+  /// A parenthesis from its span and the value it holds, behind its pointer already.
+  #[inline]
+  pub(crate) const fn from_nest(span: Span, value: Nest<Box<ConstInputValue<S, Span>>>) -> Self {
+    Self { span, value }
   }
 
   /// Returns the span covering the complete parenthesis, both brackets included.
@@ -819,7 +825,8 @@ impl<Span> TermOperators<Span> {
     Self { binary, prefixes }
   }
 
-  /// No operator: what a term gathers its operators into while they are read.
+  /// No operator: what the projection gathers a term's operators into while it reads them.
+  #[cfg(all(feature = "rowan_0_17", feature = "std"))]
   #[inline]
   pub(crate) const fn none() -> Self {
     Self {
@@ -829,12 +836,14 @@ impl<Span> TermOperators<Span> {
   }
 
   /// The binary operator before the term, read once its token is.
+  #[cfg(all(feature = "rowan_0_17", feature = "std"))]
   #[inline]
   pub(crate) fn set_binary(&mut self, binary: BinaryOperator<Span>) {
     self.binary = Some(binary);
   }
 
   /// One prefix operator more, after the ones already read.
+  #[cfg(all(feature = "rowan_0_17", feature = "std"))]
   #[inline]
   pub(crate) fn push_prefix(&mut self, prefix: PrefixOperator<Span>) {
     self.prefixes.push(prefix);

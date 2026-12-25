@@ -1,4 +1,5 @@
-//! GraphQLx parser errors and Tokora conversion glue.
+//! GraphQLx parser errors and the `From` glue that makes them the error of a
+//! [`GraphqlxContext`](crate::graphqlx::syntactic::GraphqlxContext).
 //!
 //! The GraphQLx parser owns its error family so it remains usable with the
 //! `graphqlx` feature alone; it deliberately does not depend on the separately
@@ -11,6 +12,10 @@ use smear_lexer::{
     error::{LexerErrorData, LexerErrors},
     syntactic::{SyntacticToken, SyntacticTokenKind},
   },
+  tk::{
+    Halt,
+    problem::{Edge, MissingSeparator, Position, UnexpectedSeparator},
+  },
 };
 use tokora::{
   Lexer, SimpleSpan as Span,
@@ -18,7 +23,7 @@ use tokora::{
   emitter::FromUnclosed,
   error::{
     FullContainer, MaybeTerminal, MissingSyntax, MissingToken, NonAssociativeChain, PrattStackFull,
-    SeparatedError, TooFew, Unclosed as TokoraUnclosed, UnexpectedEoLhs, UnexpectedEoRhs,
+    SeparatedError, TooFew, TooMany, Unclosed as TokoraUnclosed, UnexpectedEoLhs, UnexpectedEoRhs,
     UnexpectedEot, UnexpectedToken as TokUnexpectedToken,
   },
   utils::Expected,
@@ -399,11 +404,8 @@ pub enum ErrorData<S, T, Char = char, Exp = Expectation, StateError = ()> {
 ///
 /// GraphQLx has **no `EndOfInput` variant**, deliberately (see
 /// [`Error::unexpected_end_of_input`]): a genuine end of input arrives as `UnexpectedToken` with
-/// no found token, which is affirmatively a grammar rejection. The residual GraphQL used to record
-/// — an end of input that could be a stop, on a variant that could not say so — took a different
-/// shape here for that reason, and smear issue #177 closed both with the same split: the
-/// conversion routes on tokora's mark and the marked case is its own variant, which is the one
-/// added above.
+/// no found token, which is affirmatively a grammar rejection. The conversions route a stop, which
+/// tokora tells apart from it, to the variant of its own.
 impl<S, T, Char, Exp, StateError> MaybeTerminal for ErrorData<S, T, Char, Exp, StateError> {
   fn is_terminal(&self) -> bool {
     // Wildcard-free ON PURPOSE: a variant added without an arm is an `E0004` here.
@@ -834,11 +836,13 @@ impl<S, T, Char, Exp, StateError> Extend<Error<S, T, Char, Exp, StateError>>
 /// token kind.
 pub type GraphqlxError<S> = Error<S, SyntacticTokenKind, char, Expectation>;
 
-/// The GraphQLx dialect error container used by parser contexts.
+/// The GraphQLx dialect error container — the error type that a context of this crate's own gives a
+/// [`GraphqlxContext`](crate::graphqlx::syntactic::GraphqlxContext).
 pub type GraphqlxErrors<S> = Errors<S, SyntacticTokenKind, char, Expectation>;
 
+/// What an error calls the token of `kind` where that one is wanted.
 #[inline]
-fn expectation_from_token_kind(kind: SyntacticTokenKind) -> Expectation {
+pub(crate) fn expectation_from_token_kind(kind: SyntacticTokenKind) -> Expectation {
   match kind {
     SyntacticTokenKind::Identifier => Expectation::Name,
     SyntacticTokenKind::Int => Expectation::InputValue,
@@ -917,6 +921,29 @@ impl<'a, S, Lang: ?Sized>
   }
 }
 
+impl<'a, S, At: Edge, Lang: ?Sized>
+  From<UnexpectedSeparator<'a, SyntacticToken<S>, SyntacticTokenKind, Span, At, Lang>>
+  for GraphqlxErrors<S>
+{
+  #[inline]
+  fn from(
+    err: UnexpectedSeparator<'a, SyntacticToken<S>, SyntacticTokenKind, Span, At, Lang>,
+  ) -> Self {
+    let (_, token) = err.into_components();
+    token.into()
+  }
+}
+
+impl<S, Kind: Clone, At: Position, Lang: ?Sized> From<MissingSeparator<'_, Kind, usize, At, Lang>>
+  for GraphqlxErrors<S>
+{
+  #[inline]
+  fn from(err: MissingSeparator<'_, Kind, usize, At, Lang>) -> Self {
+    let (_, token) = err.into_components();
+    token.into()
+  }
+}
+
 impl<S, Kind: Clone, Lang: ?Sized> From<MissingToken<'_, Kind, usize, Lang>> for GraphqlxErrors<S> {
   #[inline]
   fn from(err: MissingToken<'_, Kind, usize, Lang>) -> Self {
@@ -963,15 +990,22 @@ impl<S, Lang: ?Sized> From<TooFew<Span, Lang>> for GraphqlxErrors<S> {
   }
 }
 
-// The end-of-input conversion is written `Set`-generic so the one impl covers both
-// members tokora's `FromTokenErrors` bundle names: the default `&'static str` set the
-// `_or_stop` family raises, and the `&'static [Kind]` classification table a committed
-// dispatch driver feeds straight into the diagnostic.
+impl<S, Lang: ?Sized> From<TooMany<Span, Lang>> for GraphqlxErrors<S> {
+  #[inline]
+  fn from(err: TooMany<Span, Lang>) -> Self {
+    GraphqlxError::new(
+      err.span(),
+      ErrorData::Other(std::borrow::Cow::Borrowed("too many elements")),
+    )
+    .into()
+  }
+}
+
+// The end-of-input conversion is written `Set`-generic, so that one impl covers whatever a parser
+// says that it expected: a name, a kind, or a table of kinds.
 //
-// IT ROUTES ON THE FLAG — smear issue #177, and GraphQL's twin carries the note. The offset is
-// identical on both arms, so this `if` is the whole of what keeps a scanner stop distinguishable
-// from an end of input; reading only `offset()` here landed both on a variant whose
-// `MaybeTerminal` arm answers `false`.
+// It routes on the flag. `is_terminal()` is the one bit that keeps a scanner stop distinguishable
+// from an end of input: the offset is the same either way.
 impl<S, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<usize, Lang, Set>>
   for GraphqlxErrors<S>
 {
@@ -1036,16 +1070,23 @@ fn missing_operand<S>(offset: usize, terminal: bool) -> GraphqlxErrors<S> {
   }
 }
 
-// One impl absorbs every delimiter pair. `Unclosed` carries the pair's name as data, so
-// the pair is discriminated at run time on `name_ref` rather than by a `From` impl per
-// pair; `Delimiter` is generic, so the catch-all arm is mandatory. GraphQLx opens all four
-// built-in pairs, so the catch-all only covers a user-defined pair the grammar never uses.
 impl<'inp, S, L, Lang: ?Sized> FromUnclosed<'inp, L, Lang> for GraphqlxErrors<S>
 where
   L: Lexer<'inp, Span = Span>,
 {
   #[inline]
   fn from_unclosed<Delimiter>(err: TokoraUnclosed<Delimiter, Span, Lang>) -> Self {
+    err.into()
+  }
+}
+
+// One impl absorbs every delimiter pair. `Unclosed` carries the pair's name as data, so
+// the pair is discriminated at run time on `name_ref` rather than by a `From` impl per
+// pair; `Delimiter` is generic, so the catch-all arm is mandatory. GraphQLx opens all four
+// built-in pairs, so the catch-all only covers a user-defined pair the grammar never uses.
+impl<S, Delimiter, Lang: ?Sized> From<TokoraUnclosed<Delimiter, Span, Lang>> for GraphqlxErrors<S> {
+  #[inline]
+  fn from(err: TokoraUnclosed<Delimiter, Span, Lang>) -> Self {
     let span = err.span();
     match err.name_ref() {
       "[]" => GraphqlxError::unclosed_list(span).into(),
@@ -1058,6 +1099,27 @@ where
       )
       .into(),
     }
+  }
+}
+
+// A stop of the input as an error, for a caller that wants one type for both: what a parser failed
+// with is a `Failure`, which keeps a stop apart from an error of the text.
+//
+// `TerminalEndOfInput` is the word for whatever ended the reading and no further text clears: a
+// limit of the lexer's, whose own error went to the emitter, a budget of items, a parse that does
+// not advance or that the caller stopped. A budget of levels has a variant of its own. Only a source
+// that is not whole goes on with more text, so it ends here as any short document does.
+impl<S> From<Halt<usize>> for GraphqlxErrors<S> {
+  #[inline]
+  fn from(halt: Halt<usize>) -> Self {
+    let at = *halt.at();
+    let span = Span::new(at, at);
+    match halt {
+      Halt::Incomplete { .. } => GraphqlxError::unexpected_end_of_input(span),
+      Halt::Depth { .. } => GraphqlxError::nesting_limit_exceeded(span),
+      _ => GraphqlxError::terminal_end_of_input(span),
+    }
+    .into()
   }
 }
 

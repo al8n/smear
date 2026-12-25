@@ -5,13 +5,14 @@
 //! (when enabled), so the AST aliases and parser entry points cannot
 //! accidentally become tied to one source representation.
 
-use smear_lexer::graphqlx::{
-  LitFloat, LitInt,
-  syntactic::{SyntacticState, SyntacticTokenKind},
+use smear_lexer::{
+  graphqlx::{
+    LitFloat, LitInt,
+    syntactic::{SyntacticState, SyntacticTokenKind},
+  },
+  tk::{FatalContext, PResult},
 };
-use tokora::{
-  FatalContext, Parse, ParseAttempt, Parser, SimpleSpan, span::AsSpan, utils::Equivalent,
-};
+use tokora::{ParseAttempt, SimpleSpan, span::AsSpan, utils::Equivalent};
 
 use super::{
   GraphQLx, ast,
@@ -36,86 +37,46 @@ type BytesCtx<'inp> = FatalContext<
 
 /// Drives `f` over a `str` source under `Fatal<GraphqlxErrors<&str>>`.
 fn drive_str<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlxInput<'inp, 'c, str, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlxErrors<&'inp str>>,
+  f: impl FnOnce(&mut GraphqlxInput<'inp, StrCtx<'inp>>) -> PResult<'inp, O, StrCtx<'inp>>,
   input: &'inp str,
 ) -> Result<O, GraphqlxErrors<&'inp str>> {
-  Parser::with_parser::<'inp, GraphqlxLexer<'inp, str>, O, GraphqlxErrors<&'inp str>, _, GraphQLx>(
-    f,
-  )
-  .parse_str(input)
+  syntactic::parse::<str, O>(f, input)
 }
 
 /// Drives `f` over a `str` source under `Fatal<GraphqlxErrors<&str>>`, its lexer started in
 /// `state`.
 fn drive_str_with_state<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlxInput<'inp, 'c, str, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlxErrors<&'inp str>>,
+  f: impl FnOnce(&mut GraphqlxInput<'inp, StrCtx<'inp>>) -> PResult<'inp, O, StrCtx<'inp>>,
   input: &'inp str,
   state: SyntacticState,
 ) -> Result<O, GraphqlxErrors<&'inp str>> {
-  Parser::with_parser::<'inp, GraphqlxLexer<'inp, str>, O, GraphqlxErrors<&'inp str>, _, GraphQLx>(
-    f,
-  )
-  .parse_str_with_state(input, state)
+  syntactic::parse_with::<str, O>(f, input, state)
 }
 
 /// Drives `f` over a `[u8]` source under `Fatal<GraphqlxErrors<&[u8]>>`.
 fn drive_slice<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlxInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlxErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlxInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp [u8],
 ) -> Result<O, GraphqlxErrors<&'inp [u8]>> {
-  Parser::with_parser::<
-    'inp,
-    GraphqlxLexer<'inp, [u8]>,
-    O,
-    GraphqlxErrors<&'inp [u8]>,
-    _,
-    GraphQLx,
-  >(f)
-  .parse_slice(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 #[cfg(feature = "bytes_1")]
 fn drive_bytes_as_slice<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlxInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlxErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlxInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp ::bytes_1::Bytes,
 ) -> Result<O, GraphqlxErrors<&'inp [u8]>> {
-  Parser::with_parser::<
-    'inp,
-    GraphqlxLexer<'inp, [u8]>,
-    O,
-    GraphqlxErrors<&'inp [u8]>,
-    _,
-    GraphQLx,
-  >(f)
-  .parse_bytes(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 /// Drives `f` over an owned [`bytes_1::Bytes`] source rather than Tokora's
 /// byte-slice convenience adapter.
 #[cfg(feature = "bytes_1")]
 fn drive_owned_bytes<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlxInput<'inp, 'c, ::bytes_1::Bytes, BytesCtx<'inp>>,
-  ) -> Result<O, GraphqlxErrors<::bytes_1::Bytes>>,
+  f: impl FnOnce(&mut GraphqlxInput<'inp, BytesCtx<'inp>>) -> PResult<'inp, O, BytesCtx<'inp>>,
   input: &'inp ::bytes_1::Bytes,
 ) -> Result<O, GraphqlxErrors<::bytes_1::Bytes>> {
-  Parser::with_parser::<
-    'inp,
-    GraphqlxLexer<'inp, ::bytes_1::Bytes>,
-    O,
-    GraphqlxErrors<::bytes_1::Bytes>,
-    _,
-    GraphQLx,
-  >(f)
-  .parse(input)
+  syntactic::parse::<::bytes_1::Bytes, O>(f, input)
 }
 
 /// Runs `parser` over `src` as `str`, `[u8]`, and (behind the feature) `Bytes`.
@@ -148,9 +109,7 @@ macro_rules! reject_all {
 }
 
 fn assert_unexpected<'inp>(
-  parser: impl for<'c> FnMut(
-    &mut GraphqlxInput<'inp, 'c, str, StrCtx<'inp>>,
-  ) -> Result<(), GraphqlxErrors<&'inp str>>,
+  parser: impl FnOnce(&mut GraphqlxInput<'inp, StrCtx<'inp>>) -> PResult<'inp, (), StrCtx<'inp>>,
   input: &'inp str,
   expected: Expectation,
   found: Option<SyntacticTokenKind>,
@@ -278,7 +237,7 @@ fn path_try_api_declines_without_consuming_a_non_path_head() {
     |inp| {
       let attempt = ast::Path::try_graphqlx(inp)?;
       let leftover = inp.next()?.map(|token| token.data().kind());
-      Ok::<_, GraphqlxErrors<&str>>((attempt == ParseAttempt::Decline, leftover))
+      Ok((attempt == ParseAttempt::Decline, leftover))
     },
     "$value",
   )
@@ -464,7 +423,7 @@ fn a_schema_position_reads_what_a_constant_one_reads() {
     |inp| {
       let attempt = ast::DefaultInputValue::try_graphqlx_schema(inp)?;
       let leftover = inp.next()?.map(|token| token.data().kind());
-      Ok::<_, GraphqlxErrors<&str>>((attempt == ParseAttempt::Decline, leftover))
+      Ok((attempt == ParseAttempt::Decline, leftover))
     },
     "@d",
   )
@@ -935,14 +894,14 @@ fn a_typed_object_stands_at_no_items_end() {
 fn a_rewind_across_a_block_restores_the_lexer_outside_the_block() {
   let (read, before, after) = drive_str(
     |inp| {
-      let before = inp.state();
+      let before = *inp.state();
       let mut read = None;
       let declined = inp.attempt(|inp| {
         read = ast::ConstInputValue::graphqlx_schema(inp).ok();
         None::<()>
       });
       assert!(declined.is_none());
-      let after = inp.state();
+      let after = *inp.state();
       for kind in [
         SyntacticTokenKind::Identifier,
         SyntacticTokenKind::LBrace,
@@ -953,7 +912,7 @@ fn a_rewind_across_a_block_restores_the_lexer_outside_the_block() {
         assert_eq!(inp.next()?.map(|token| token.data().kind()), Some(kind));
       }
       assert!(inp.next()?.is_none());
-      Ok::<_, GraphqlxErrors<&str>>((read, before, after))
+      Ok((read, before, after))
     },
     "const { b\"x\" }",
   )
@@ -975,14 +934,14 @@ fn a_rewind_across_a_typed_form_in_a_block_restores_the_lexer_outside_the_block(
 
   let (read, before, after) = drive_str(
     |inp| {
-      let before = inp.state();
+      let before = *inp.state();
       let mut read = None;
       let declined = inp.attempt(|inp| {
         read = ast::ConstInputValue::graphqlx_schema(inp).ok();
         None::<()>
       });
       assert!(declined.is_none());
-      let after = inp.state();
+      let after = *inp.state();
       for kind in [
         T::Identifier,
         T::LBrace,
@@ -1007,7 +966,7 @@ fn a_rewind_across_a_typed_form_in_a_block_restores_the_lexer_outside_the_block(
         assert_eq!(inp.next()?.map(|token| token.data().kind()), Some(kind));
       }
       assert!(inp.next()?.is_none());
-      Ok::<_, GraphqlxErrors<&str>>((read, before, after))
+      Ok((read, before, after))
     },
     "const { Pair<A, Box<u8>> { x: 1, y: 2 } }",
   )
@@ -1249,14 +1208,14 @@ fn a_rewind_across_an_expression_in_a_block_restores_the_lexer_outside_the_block
 
   let (read, before, after) = drive_str(
     |inp| {
-      let before = inp.state();
+      let before = *inp.state();
       let mut read = None;
       let declined = inp.attempt(|inp| {
         read = ast::ConstInputValue::graphqlx_schema(inp).ok();
         None::<()>
       });
       assert!(declined.is_none());
-      let after = inp.state();
+      let after = *inp.state();
       for kind in [
         T::Identifier,
         T::LBrace,
@@ -1272,7 +1231,7 @@ fn a_rewind_across_an_expression_in_a_block_restores_the_lexer_outside_the_block
         assert_eq!(inp.next()?.map(|token| token.data().kind()), Some(kind));
       }
       assert!(inp.next()?.is_none());
-      Ok::<_, GraphqlxErrors<&str>>((read, before, after))
+      Ok((read, before, after))
     },
     "const { 1 << 2 >> 3 -4 }",
   )
@@ -1294,7 +1253,7 @@ fn the_mode_is_off_after_a_block_of_operators() {
   let after = drive_str(
     |inp| {
       ast::ConstInputValue::graphqlx_schema(inp)?;
-      Ok::<_, GraphqlxErrors<&str>>(inp.state())
+      Ok(*inp.state())
     },
     "const { 1 + 2 }",
   )
@@ -1303,70 +1262,70 @@ fn the_mode_is_off_after_a_block_of_operators() {
 }
 
 /// A scanner's stop inside a block leaves the lexer in the block. The production writes no state
-/// over the stop, so the stop stays one: it is still latched where the production stopped, and a
-/// read there is refused.
+/// over the stop, so the stop stays one: a read where the production stopped is refused, and so is
+/// the one after it.
 #[test]
 fn a_scanner_stop_inside_a_block_leaves_the_lexer_in_the_block() {
   use smear_lexer::limits::SyntacticLimits;
 
   // The block's `{` opens the first bracket and each `(` one more, so a ceiling of three refuses
   // the third `(`, inside the block.
-  let (stopped, in_block, refused) = drive_str_with_state(
+  let (in_block, refused, stopped) = drive_str_with_state(
     |inp| {
       let read = ast::ConstInputValue::graphqlx_schema(inp);
       assert!(read.is_err(), "the third `(` is past the ceiling: {read:?}");
-      Ok::<_, GraphqlxErrors<&str>>((
-        inp.at_scanner_stop(),
+      Ok((
         inp.state().in_const_block(),
-        inp.next_or_stop().is_err(),
+        inp.next().is_err(),
+        inp.next().is_err_and(|failure| failure.halt().is_some()),
       ))
     },
     "const { ((((1)))) }",
     SyntacticState::new(SyntacticLimits::with_max_nesting_depth(3)),
   )
   .expect("the cell reads on past the error it caught");
-  assert!(stopped, "the stop is latched where the production stopped");
   assert!(in_block, "the production wrote no state over the stop");
-  assert!(refused, "a read at the latched stop is refused");
+  assert!(refused, "a read at the stop is refused");
+  assert!(stopped, "and the stop stays");
 }
 
-/// A stop that a read past the staged head meets inside a block stays one, under a fatal emitter
-/// and under one that records and goes on. Each text puts an opener right behind a typed form's
-/// `<`, which a two-token read looks at, at a ceiling the `<` passes and that opener does not: the
-/// block's `{` is the first bracket and the `<` the second.
+/// A stop that the lexer makes behind a typed form's `<` inside a block stays one, under a fatal
+/// emitter and under one that records and goes on. Each text puts an opener right behind the `<`, at
+/// a ceiling the `<` passes and that opener does not: the block's `{` is the first bracket and the `<`
+/// the second.
 ///
-/// After the production returns its error, the witness says a stop is latched, the lexer is still
-/// in the block, and once the `<` that was staged is consumed, the next read is refused. A block
-/// whose cleanup asked where a stop stands rather than whether one is latched left the block there
-/// and dropped the stop.
+/// After the production returns its error the lexer is still in the block, and the next read is
+/// refused, and so is the one after it.
 #[test]
-fn a_stop_a_read_past_the_head_meets_inside_a_block_stays_one_under_either_emitter() {
-  use smear_lexer::limits::SyntacticLimits;
-  use tokora::{ParserContext, cache::DefaultCache, emitter::Verbose};
+fn a_stop_behind_a_typed_form_s_angle_stays_one_under_either_emitter() {
+  use smear_lexer::{
+    limits::SyntacticLimits,
+    tk::{Failure, Limits, ParserContext, parse},
+  };
+  use tokora::emitter::Verbose;
 
-  type Lx<'inp> = GraphqlxLexer<'inp, str>;
   /// A context whose emitter records each error and goes on.
   type Vx<'inp> = ParserContext<
     'inp,
-    Lx<'inp>,
+    GraphqlxLexer<'inp, str>,
+    GraphqlxErrors<&'inp str>,
     Verbose<GraphqlxErrors<&'inp str>, SimpleSpan, GraphQLx>,
-    DefaultCache<'inp, Lx<'inp>>,
     GraphQLx,
   >;
 
-  /// `f` over `src` under the recording emitter, its lexer started in `state`.
-  fn recording<'inp, O>(
-    f: impl for<'c> FnMut(
-      &mut GraphqlxInput<'inp, 'c, str, Vx<'inp>>,
-    ) -> Result<O, GraphqlxErrors<&'inp str>>,
-    src: &'inp str,
-    state: SyntacticState,
-  ) -> Result<O, GraphqlxErrors<&'inp str>> {
-    Parser::with_parser_and_context::<'inp, Lx<'inp>, O, Vx<'inp>, _, GraphQLx>(
-      f,
-      ParserContext::of(Verbose::default()),
-    )
-    .parse_str_with_state(src, state)
+  /// What stands behind the production: whether the lexer is in the block, and whether the next two
+  /// reads are refused, the second as a stop.
+  fn behind<'inp, C>(inp: &mut GraphqlxInput<'inp, C>) -> PResult<'inp, [bool; 3], C>
+  where
+    C: syntactic::GraphqlxContext<'inp, Slice = &'inp str>,
+  {
+    let read = ast::ConstInputValue::graphqlx_schema(inp);
+    assert!(read.is_err(), "the opener is past the ceiling");
+    Ok([
+      inp.state().in_const_block(),
+      inp.next().is_err(),
+      inp.next().is_err_and(|failure| failure.halt().is_some()),
+    ])
   }
 
   let ceiling = || SyntacticState::new(SyntacticLimits::with_max_nesting_depth(2));
@@ -1376,54 +1335,24 @@ fn a_stop_a_read_past_the_head_meets_inside_a_block_stays_one_under_either_emitt
     "const { Box<( }",
     "const { Box<{ }",
   ] {
-    let fatal = drive_str_with_state(
-      |inp| {
-        let since = inp.scanner_trip_snapshot();
-        let read = ast::ConstInputValue::graphqlx_schema(inp);
-        assert!(read.is_err(), "{text}: the opener is past the ceiling");
-        let stopped = inp.scanner_stopped_during_attempt(since);
-        let in_block = inp.state().in_const_block();
-        let staged = inp.next_or_stop().is_ok();
-        let refused = inp.next_or_stop().is_err();
-        Ok::<_, GraphqlxErrors<&str>>((stopped, in_block, staged, refused))
-      },
-      text,
-      ceiling(),
-    )
-    .expect("the cell reads on past the error it caught");
-    let accepting = recording(
-      |inp| {
-        let since = inp.scanner_trip_snapshot();
-        let read = ast::ConstInputValue::graphqlx_schema(inp);
-        assert!(read.is_err(), "{text}: the opener is past the ceiling");
-        let stopped = inp.scanner_stopped_during_attempt(since);
-        let in_block = inp.state().in_const_block();
-        let staged = inp.next_or_stop().is_ok();
-        let refused = inp.next_or_stop().is_err();
-        Ok::<_, GraphqlxErrors<&str>>((stopped, in_block, staged, refused))
-      },
-      text,
-      ceiling(),
-    )
-    .expect("the cell reads on past the error it caught");
-    for (emitter, (stopped, in_block, staged, refused)) in
-      [("fatal", fatal), ("recording", accepting)]
-    {
-      assert!(
-        stopped,
-        "{text} under the {emitter} emitter: the stop is latched"
-      );
+    let fatal = drive_str_with_state(behind, text, ceiling()).expect("the cell goes on");
+    let recording =
+      parse::parse_with::<Vx<'_>, _>(behind, text, ceiling(), Verbose::default(), Limits::DEFAULT)
+        .0
+        .map_err(Failure::into_error)
+        .expect("the cell goes on");
+    for (emitter, [in_block, refused, stopped]) in [("fatal", fatal), ("recording", recording)] {
       assert!(
         in_block,
         "{text} under the {emitter} emitter: the production wrote no state over the stop"
       );
       assert!(
-        staged,
-        "{text} under the {emitter} emitter: the staged `<` is read"
+        refused,
+        "{text} under the {emitter} emitter: the next read is refused"
       );
       assert!(
-        refused,
-        "{text} under the {emitter} emitter: the read after it is refused"
+        stopped,
+        "{text} under the {emitter} emitter: the stop stays"
       );
     }
   }
@@ -2917,7 +2846,7 @@ fn spent_past_the_lexemes(name: &str, text: &str) -> (usize, usize, bool, bool) 
   let spent = drive_str(
     |inp| {
       syntactic::document(inp)?;
-      Ok::<_, GraphqlxErrors<&str>>(inp.token_budget().spent())
+      Ok(inp.spent())
     },
     text,
   )
@@ -3097,52 +3026,47 @@ fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
 }
 
 /// Under an accepting (`Verbose`) emitter, normalized empty-collection and empty-document errors
-/// flow through `inp.emit_error`: recovery continues past empty bodies, earlier lexer errors stay
+/// flow through `inp.emit`: recovery continues past empty bodies, earlier lexer errors stay
 /// first in emission order, and unclosed openers / bare closers keep their primary diagnostic
 /// without fabricating a closer token.
 #[test]
 fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
   use std::vec::Vec;
 
-  use smear_lexer::SyntaxErrorKind;
-  use tokora::{
-    ParserContext,
-    cache::DefaultCache,
-    emitter::{DiagnosticKind, Verbose},
+  use smear_lexer::{
+    SyntaxErrorKind,
+    tk::{Input, Limits, ParserContext},
   };
+  use tokora::emitter::{DiagnosticKind, Verbose};
 
-  type Lx<'inp> = GraphqlxLexer<'inp, str>;
   type Vx<'inp> = ParserContext<
     'inp,
-    Lx<'inp>,
+    GraphqlxLexer<'inp, str>,
+    GraphqlxErrors<&'inp str>,
     Verbose<GraphqlxErrors<&'inp str>, SimpleSpan, GraphQLx>,
-    DefaultCache<'inp, Lx<'inp>>,
     GraphQLx,
   >;
 
   fn drive_verbose<'inp, O>(
-    mut f: impl for<'c> FnMut(
-      &mut GraphqlxInput<'inp, 'c, str, Vx<'inp>>,
-    ) -> Result<O, GraphqlxErrors<&'inp str>>,
+    f: impl FnOnce(&mut GraphqlxInput<'inp, Vx<'inp>>) -> PResult<'inp, O, Vx<'inp>>,
     src: &'inp str,
   ) -> (O, Vec<(SimpleSpan, SyntaxErrorKind)>) {
-    Parser::with_parser_and_context::<'inp, Lx<'inp>, _, Vx<'inp>, _, GraphQLx>(
-      |inp: &mut GraphqlxInput<'inp, '_, str, Vx<'inp>>| {
-        let out = f(inp)?;
-        let mut recorded = Vec::new();
-        for diag in inp.emitter_ref().diagnostics() {
-          if let DiagnosticKind::Error(errs) = diag.kind() {
-            for err in errs.iter() {
-              recorded.push((err.span(), err.kind()));
-            }
-          }
+    let mut inp = Input::with(
+      src,
+      SyntacticState::default(),
+      Verbose::default(),
+      Limits::DEFAULT,
+    );
+    let out = f(&mut inp).expect("Verbose emitter recovers without returning Err");
+    let mut recorded = Vec::new();
+    for diag in inp.emitter().diagnostics() {
+      if let DiagnosticKind::Error(errs) = diag.kind() {
+        for err in errs.iter() {
+          recorded.push((err.span(), err.kind()));
         }
-        Ok((out, recorded))
-      },
-      ParserContext::of(Verbose::default()),
-    )
-    .parse_str(src)
-    .expect("Verbose emitter recovers without returning Err")
+      }
+    }
+    (out, recorded)
   }
 
   // Empty `{}` inside a multi-definition document records `UnexpectedToken` at `}` and continues

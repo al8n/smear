@@ -1,30 +1,18 @@
 //! The operator table a `const { … }` block's expression is read by, over both layers' tokens.
 //!
-//! `Expression ::= Term ( BinaryOp Term )*`, `Term ::= PrefixOp* Operand`. tokora's flat driver
-//! reads it with the operand parser of each layer, and asks a token of this table two questions:
-//! whether it is a prefix operator at a term's head, `-` and `!`, and whether it is a binary
-//! operator after an operand, the ten of Rust's order. Every binary operator associates to the
-//! left. The driver runs in its bare mode, which takes every operator the table names, so the
-//! powers decide no parse: they are written for whoever evaluates the expression.
+//! `Expression ::= Term ( BinaryOp Term )*`, `Term ::= PrefixOp* Operand`. Each layer reads the
+//! terms in a loop, with an operand parser of its own, and asks a token two questions: whether it
+//! is a prefix operator at a term's head, `-` and `!`, and whether it is a binary operator after an
+//! operand, the ten of Rust's order. Every operator is taken, so the powers decide no parse: they are
+//! written for whoever evaluates the expression.
 //!
-//! Each token type has one mapping from its kind to an operator's kind, and the table, the
-//! syntactic handler and the projection read the kinds through it, so the table and the AST
-//! cannot disagree.
+//! Each token type has one mapping from its kind to an operator's kind, and the productions, the
+//! lossless layer's operator table and the projection read the kinds through it, so none of them and
+//! the AST can disagree.
 
-use smear_lexer::graphqlx::syntactic::{SyntacticToken, SyntacticTokenKind};
-use tokora::{
-  Token,
-  pratt::{PrattInfix, PrattLHS, PrattRHS, PrattTable, Precedenced},
-  token::PrattToken,
-};
+use smear_lexer::graphqlx::syntactic::SyntacticTokenKind;
 
 use crate::graphqlx::ast::{BinaryOperatorKind, PrefixOperatorKind};
-
-/// The marker that names the operator table of a `const { … }` block's expression.
-pub(crate) struct ConstExpr;
-
-/// The operator table of a `const { … }` block's expression, at `u8` binding powers.
-pub(crate) const CONST_EXPR: PrattTable<ConstExpr, u8> = PrattTable::new();
 
 /// The binary operator a syntactic token of `kind` writes after an operand, and none for every
 /// other kind.
@@ -56,27 +44,8 @@ pub(crate) const fn syntactic_prefix(kind: SyntacticTokenKind) -> Option<PrefixO
   }
 }
 
-/// A syntactic token at a term's head is a prefix operator of the table, or no item of it: the
-/// operand there is the operand parser's.
-impl<'a, S> PrattToken<'a, ConstExpr, u8> for SyntacticToken<S>
-where
-  SyntacticToken<S>: Token<'a>,
-{
-  #[inline]
-  fn try_pratt_lhs(&self) -> Option<PrattLHS<(), (), u8>> {
-    syntactic_prefix(SyntacticTokenKind::from(self))
-      .map(|kind| PrattLHS::Prefix(Precedenced::new((), kind.binding_power())))
-  }
-
-  #[inline]
-  fn try_pratt_rhs(&self) -> Option<PrattRHS<(), (), (), (), u8>> {
-    syntactic_binary(SyntacticTokenKind::from(self))
-      .map(|kind| PrattRHS::Infix(Precedenced::new(PrattInfix::Left(()), kind.binding_power())))
-  }
-}
-
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
-pub(crate) use lossless::{tree_binary, tree_prefix};
+pub(crate) use lossless::{CONST_EXPR, ConstExpr, tree_binary, tree_prefix};
 
 /// The lossless layer's mappings, for its token and for the tree's token kinds.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
@@ -84,15 +53,22 @@ mod lossless {
   use smear_lexer::graphqlx::lossless::{LosslessToken, LosslessTokenKind};
   use tokora::{
     Token,
-    pratt::{PrattInfix, PrattLHS, PrattRHS, Precedenced},
+    pratt::{PrattInfix, PrattLHS, PrattRHS, PrattTable, Precedenced},
     token::PrattToken,
   };
 
-  use super::ConstExpr;
   use crate::graphqlx::{
     ast::{BinaryOperatorKind, PrefixOperatorKind},
     kinds::SyntaxKind,
   };
+
+  /// The marker that names the operator table of a `const { … }` block's expression.
+  pub(crate) struct ConstExpr;
+
+  /// The operator table that tokora's flat driver reads the expression by, at `u8` binding powers.
+  /// Every binary operator associates to the left. The driver runs in its bare mode, which takes every
+  /// operator the table names.
+  pub(crate) const CONST_EXPR: PrattTable<ConstExpr, u8> = PrattTable::new();
 
   /// The binary operator a lossless token of `kind` writes after an operand, and none for every
   /// other kind.
@@ -154,8 +130,8 @@ mod lossless {
     }
   }
 
-  /// A lossless token at a term's head is a prefix operator of the table, or no item of it, as the
-  /// syntactic token is.
+  /// A lossless token at a term's head is a prefix operator of the table, or no item of it: the
+  /// operand there is the operand parser's.
   impl<'a, S> PrattToken<'a, ConstExpr, u8> for LosslessToken<S>
   where
     LosslessToken<S>: Token<'a>,

@@ -3,13 +3,9 @@
 use std::vec::Vec;
 
 use smear_lexer::{
-  SyntaxErrorKind,
-  graphqlx::{ContextualKeyword, syntactic::SyntacticState},
-  limits::SyntacticLimits,
+  SyntaxErrorKind, graphqlx::syntactic::SyntacticState, limits::SyntacticLimits, tk::Lexer,
 };
-use tokora::{
-  Lexer, Parse as _, Parser, SimpleSpan, Source, diagnostic::Diagnose, utils::DowncastRef,
-};
+use tokora::{SimpleSpan, Source, diagnostic::Diagnose};
 
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 use super::lossless;
@@ -17,14 +13,14 @@ use super::{
   GraphQLx,
   ast::{TypeSystemDocument, TypeSystemItem},
   error::{self, ErrorData, GraphqlxErrors},
-  syntactic::{GraphqlxLexer, GraphqlxSlice, GraphqlxToken, type_system_document},
+  syntactic::{
+    GraphqlxContext, GraphqlxFatalContext, GraphqlxLexer, GraphqlxSlice, GraphqlxToken, parse_with,
+    type_system_document,
+  },
 };
+use crate::layer::{Parsed, Recovery, Rejected, Report, sealed};
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 use crate::lossless::Refused;
-use crate::{
-  layer::{Parsed, Recovery, Rejected, Report, sealed},
-  value::Leaf,
-};
 
 /// The syntactic layer of GraphQLx.
 ///
@@ -276,8 +272,8 @@ impl Lossless {
 /// What the syntactic layer answers for a type-system document over a source its lexer reads: the
 /// one body behind each of its [`Layer`] impls.
 ///
-/// The where-clause is the production's own, with the lexer's state fixed for the limits a parse
-/// starts from. A source the lexer does not read does not satisfy it.
+/// The where-clause says that such a source is read by this dialect's lexer, in the context of a
+/// parse that ends at its first error. A source the lexer does not read does not satisfy it.
 fn read_type_system_document<'src, Src, K>(
   limits: SyntacticLimits,
   source: &'src Src,
@@ -285,9 +281,7 @@ fn read_type_system_document<'src, Src, K>(
 ) -> Result<Parsed<TypeSystemDocument<GraphqlxSlice<'src, Src>>, ()>, Rejected>
 where
   Src: Source<usize> + ?Sized + 'src,
-  GraphqlxSlice<'src, Src>: Clone + Leaf,
-  <GraphqlxSlice<'src, Src> as tokora::Slice<'src>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'src, Src>: DowncastRef<ContextualKeyword>,
+  GraphqlxSlice<'src, Src>: Clone,
   GraphqlxLexer<'src, Src>: Lexer<
       'src,
       State = SyntacticState,
@@ -296,20 +290,11 @@ where
       Span = SimpleSpan,
       Offset = usize,
     >,
+  GraphqlxFatalContext<'src, Src>: GraphqlxContext<'src, Slice = GraphqlxSlice<'src, Src>>,
   K: Report<error::GraphqlxError<GraphqlxSlice<'src, Src>>> + ?Sized,
 {
-  let parsed: Result<
-    TypeSystemDocument<GraphqlxSlice<'src, Src>>,
-    GraphqlxErrors<GraphqlxSlice<'src, Src>>,
-  > = Parser::with_parser::<
-    'src,
-    GraphqlxLexer<'src, Src>,
-    TypeSystemDocument<GraphqlxSlice<'src, Src>>,
-    GraphqlxErrors<GraphqlxSlice<'src, Src>>,
-    _,
-    GraphQLx,
-  >(type_system_document)
-  .parse_with_state(source, SyntacticState::new(limits));
+  let parsed: Result<_, GraphqlxErrors<GraphqlxSlice<'src, Src>>> =
+    parse_with(type_system_document, source, limits);
   match parsed {
     Ok(document) => {
       let recovery = Recovery::new(items(&document), 0);

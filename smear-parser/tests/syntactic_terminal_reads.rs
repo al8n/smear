@@ -37,7 +37,7 @@
 //! source in this crate holds a blind read, test files are excluded by design, and tokora's
 //! sources are not in the checkout. The fixture proves every pattern matches the shape it watches,
 //! and `the_watched_trees_read_through_the_terminal_aware_primitives` reads the real watched
-//! trees and must find at least 70 terminal-aware reads, which is the proof that the scan reads
+//! trees and must find at least 35 terminal-aware reads, which is the proof that the scan reads
 //! real files.
 //!
 //! # The one blind read on the span path
@@ -56,11 +56,12 @@
 //! * **A committed read follows it in every caller**, which is terminal-aware, so a stop reaches
 //!   the caller from there, with a span anchored at the same offset either way.
 //!
-//! # GraphQL's tree has no blind shape to use
+//! # The syntactic trees have no blind shape to use
 //!
-//! `src/graphql/syntactic` stands on tokora's new input, where every read gives a stop as a failure
-//! of its own type. It stays on the list, so that a read of the old input that comes back there is
-//! seen.
+//! `src/graphql/syntactic` and `src/graphqlx/syntactic` stand on tokora's new input, where every read
+//! gives a stop as a failure of its own type. They stay on the list, so that a read of the old input
+//! that comes back there is seen; the reads that are counted are those of the lossless trees and of
+//! the atoms under them.
 //!
 //! # Under Miri
 //!
@@ -308,7 +309,7 @@ fn the_forbidden_patterns_match_rust_that_exists() {
 #[cfg_attr(
   miri,
   ignore = "A SOURCE CENSUS, AND NOT A MIRI SUBJECT. What is asserted below is that the watched \
-            syntactic trees hold at least 70 terminal-aware reads, a property of the source text, \
+            trees hold at least 35 terminal-aware reads, a property of the source text, \
             read from disk and scanned line by line once per pattern, and not of an execution: \
             nothing here runs the parser, so an interpreter has none of this crate's code to \
             check. Found by the five-minute detector's measurement: over five minutes under `cargo \
@@ -335,9 +336,8 @@ fn the_watched_trees_read_through_the_terminal_aware_primitives() {
     }
   }
   assert!(
-    total >= 70,
+    total >= 35,
     "only {total} terminal-aware reads across the watched trees; the census that produced this \
-     floor counted 34 `next_or_stop`, 21 `try_expect*_or_stop`, 20 `peek_head_map` and the head \
-     readers beside them"
+     floor counted 37 in the lossless trees and in the atoms under them"
   );
 }

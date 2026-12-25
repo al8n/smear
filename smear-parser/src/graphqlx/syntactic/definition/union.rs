@@ -1,138 +1,87 @@
 //! GraphQLx union type definitions and member paths.
 
-use super::*;
-use crate::combinator::old::{pipe, try_pipe};
+use super::{implements::eat_implements, *};
 
-fn union_members_after_equal<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-  start: usize,
-) -> Result<UnionMemberTypes<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let _leading = try_pipe(inp)?;
-  let first = take_type(inp)?;
-  let members: Vec<super::super::ast::Type<GraphqlxSlice<'inp, Src>>> = pipe
-    .ignore_then(take_type)
-    .repeated_while::<_, U1>(decide_pipe_tail::<Src, Ctx>)
-    .collect_with(Vec::from([first]))
-    .parse_input(inp)?;
-  let end = members
-    .last()
-    .expect("union member clauses contain their first type")
-    .span()
-    .end();
-  Ok(UnionMemberTypes::new(SimpleSpan::new(start, end), members))
+/// Parses the members of a union behind their `=`, which `equal` is.
+fn union_members_after_equal<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+  equal: SimpleSpan,
+) -> PResult<'inp, UnionMemberTypes<C::Slice>, C> {
+  inp.eat(Kind::Pipe)?;
+  let first = ty(inp)?;
+  let mut members = list_of(inp, first);
+  while inp.eat(Kind::Pipe)?.is_some() {
+    members.push(ty(inp)?);
+  }
+  Ok(UnionMemberTypes::new(inp.since(equal.start()), members))
 }
 
-definition_parser!(
-  /// Parses a committed GraphQLx union member clause.
-  ///
-  /// Each member is a type: a qualified, generic-capable path, a list, and either written with `!`,
-  /// a GraphQLx extension.
-  ///
-  /// See the [GraphQL Union Member Types specification](https://spec.graphql.org/draft/#UnionMemberTypes).
-  pub union_members,
-  inp,
-  UnionMemberTypes<GraphqlxSlice<'inp, Src>>,
-  [],
-  {
-    match try_equal(inp)? {
-      ParseAttempt::Accept(equal) => union_members_after_equal(inp, equal.span().start()),
-      ParseAttempt::Decline => expected_definition_phase(inp, Expectation::Equal),
-    }
+/// The union member clause at the head, or `None` where no `=` is.
+#[inline]
+fn eat_union_members<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, Option<UnionMemberTypes<C::Slice>>, C> {
+  match inp.eat(Kind::Equal)? {
+    Some(equal) => union_members_after_equal(inp, equal).map(Some),
+    None => Ok(None),
   }
-);
+}
 
-definition_parser!(
-  /// Attempts a GraphQLx union member clause without consuming when `=` is absent.
-  ///
-  /// See the [GraphQL Union Member Types specification](https://spec.graphql.org/draft/#UnionMemberTypes).
-  pub try_union_members,
-  inp,
-  ParseAttempt<UnionMemberTypes<GraphqlxSlice<'inp, Src>>>,
-  [],
-  {
-    match try_equal(inp)? {
-      ParseAttempt::Accept(equal) => {
-        union_members_after_equal(inp, equal.span().start()).map(ParseAttempt::Accept)
-      }
-      ParseAttempt::Decline => Ok(ParseAttempt::Decline),
-    }
-  }
-);
+/// Parses a committed GraphQLx union member clause.
+///
+/// Each member is a type: a qualified, generic-capable path, a list, and either written with `!`,
+/// a GraphQLx extension.
+///
+/// See the [GraphQL Union Member Types specification](https://spec.graphql.org/draft/#UnionMemberTypes).
+pub fn union_members<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, UnionMemberTypes<C::Slice>, C> {
+  let equal = take(inp, Kind::Equal, Expectation::Equal)?;
+  union_members_after_equal(inp, equal)
+}
 
-/// A union's tail after its `union`, its default read at an item's end, `QUERIES` saying whether a
-/// query may begin after it. A union with no members takes no default: an `=` after its directives
-/// opens its members.
-pub(super) fn union_after_keyword<'inp, Src, Ctx, const QUERIES: bool>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+/// Attempts a GraphQLx union member clause without consuming when `=` is absent.
+///
+/// See the [GraphQL Union Member Types specification](https://spec.graphql.org/draft/#UnionMemberTypes).
+pub fn try_union_members<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, ParseAttempt<UnionMemberTypes<C::Slice>>, C> {
+  eat_union_members(inp).map(ParseAttempt::from)
+}
+
+/// Parses the optional members of a union at `place`, or of its extension, with the optional `where`
+/// clause behind them. A clause no members precede is refused at its keyword, before it is read.
+pub(super) fn constrained_members<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+  place: Place,
+) -> PResult<'inp, Option<Constrained<UnionMemberTypes<C::Slice>, WhereClause<C::Slice>>>, C> {
+  let Some(members) = eat_union_members(inp)? else {
+    return if peek_keyword(inp)? == Some(ContextualKeyword::Where) {
+      Err(unexpected(inp, Expectation::Equal))
+    } else {
+      Ok(None)
+    };
+  };
+  let where_clause = eat_where_clause(inp, place)?;
+  let span = inp.since(members.span().start());
+  Ok(Some(Constrained::new(span, where_clause, members)))
+}
+
+/// A union's tail behind its `union`, which is at `start`. It stands at `place`. A union with no
+/// members takes no default: an `=` after its directives opens its members.
+pub(super) fn union_after_keyword<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> Result<UnionTypeDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
-{
+  place: Place,
+) -> PResult<'inp, UnionTypeDefinition<C::Slice>, C> {
   let name = definition_name(inp)?;
-  let implements: Option<ImplementInterfaces<GraphqlxSlice<'inp, Src>>> =
-    try_implements(inp)?.into();
-  let directives = optional_const_directives(inp)?;
-  let members = try_union_members(inp)?;
-  // A clause no members precede is refused at its keyword, before it is read.
-  if matches!(&members, ParseAttempt::Decline) && at_where(inp)? {
-    return expected_definition_phase(inp, Expectation::Equal);
-  }
-  let where_clause = match try_where_clause_before::<Src, Ctx, QUERIES>(inp)? {
-    ParseAttempt::Accept(where_clause) => Some(where_clause),
-    ParseAttempt::Decline => None,
-  };
-  let member_types = match (members, where_clause) {
-    (ParseAttempt::Accept(members), Some(where_clause)) => Some(Constrained::new(
-      SimpleSpan::new(members.span().start(), where_clause.span().end()),
-      Some(where_clause),
-      members,
-    )),
-    (ParseAttempt::Accept(members), None) => {
-      let span = *members.span();
-      Some(Constrained::new(span, None, members))
-    }
-    (ParseAttempt::Decline, None) => None,
-    (ParseAttempt::Decline, Some(_)) => unreachable!("a where clause requires union members"),
-  };
-  // The second `=` is the default, the first having opened the members.
-  let default_value = if member_types.is_some() {
-    optional_definition_default::<Src, Ctx, QUERIES>(inp)?
-  } else {
-    None
-  };
+  let implements = eat_implements(inp)?;
+  let directives = eat_schema_directives(inp)?;
+  let member_types = constrained_members(inp, place)?;
+  // The second `=` is the default, the first having opened the members. Without one no `=` is here.
+  let default_value = eat_definition_default(inp, place)?;
   Ok(UnionTypeDefinition::new(
-    SimpleSpan::new(start, inp.span().end()),
+    inp.since(start),
     name,
     implements,
     directives,
@@ -141,43 +90,32 @@ where
   ))
 }
 
-definition_parser!(
-  /// Parses a GraphQLx union type definition.
-  ///
-  /// GraphQLx adds generic headers, qualified paths, an `implements` clause, `where` clauses and
-  /// a default after the members.
-  ///
-  /// See the [GraphQL Union Type Definition specification](https://spec.graphql.org/draft/#UnionTypeDefinition).
-  pub union_type_definition,
-  inp,
-  UnionTypeDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual, expressions],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Union)?.start();
-    union_after_keyword::<Src, Ctx, true>(inp, start)
-  }
-);
+/// Parses a GraphQLx union type definition.
+///
+/// GraphQLx adds generic headers, qualified paths, an `implements` clause, `where` clauses and
+/// a default after the members.
+///
+/// See the [GraphQL Union Type Definition specification](https://spec.graphql.org/draft/#UnionTypeDefinition).
+pub fn union_type_definition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, UnionTypeDefinition<C::Slice>, C> {
+  let start = take_keyword(inp, ContextualKeyword::Union)?.start();
+  union_after_keyword(inp, start, Place::Mixed)
+}
 
-impl_definition_api!(
+graphqlx_api! {
   /// Parses a GraphQLx union member clause.
   ///
   /// Qualified member paths are a GraphQLx extension.
   ///
   /// See the [GraphQL Union Member Types specification](https://spec.graphql.org/draft/#UnionMemberTypes).
-  S,
-  UnionMemberTypes<S>,
-  union_members,
-  []
-);
-impl_definition_api!(
+  S, UnionMemberTypes<S>, union_members;
+
   /// Parses a GraphQLx union type definition.
   ///
   /// GraphQLx adds generic headers, qualified paths, an `implements` clause, `where` clauses and
   /// a default after the members.
   ///
   /// See the [GraphQL Union Type Definition specification](https://spec.graphql.org/draft/#UnionTypeDefinition).
-  S,
-  UnionTypeDefinition<S>,
-  union_type_definition,
-  [contextual, expressions]
-);
+  S, UnionTypeDefinition<S>, union_type_definition;
+}

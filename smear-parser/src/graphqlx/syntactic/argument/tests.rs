@@ -1,12 +1,16 @@
 //! Focused GraphQLx argument-production tests.
 
-use smear_lexer::graphqlx::syntactic::SyntacticTokenKind;
-use tokora::{FatalContext, Parse, Parser, SimpleSpan, utils::Equivalent};
+use smear_lexer::{
+  graphqlx::syntactic::SyntacticTokenKind,
+  tk::{FatalContext, PResult},
+};
+use tokora::{SimpleSpan, utils::Equivalent};
 
 use super::super::{GraphqlxInput, GraphqlxLexer};
 use crate::graphqlx::{
   GraphQLx, ast,
   error::{ErrorData, Expectation, GraphqlxErrors, Unclosed},
+  syntactic,
 };
 
 type StrCtx<'inp> =
@@ -23,68 +27,33 @@ type BytesCtx<'inp> = FatalContext<
 >;
 
 fn drive_str<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlxInput<'inp, 'c, str, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlxErrors<&'inp str>>,
+  f: impl FnOnce(&mut GraphqlxInput<'inp, StrCtx<'inp>>) -> PResult<'inp, O, StrCtx<'inp>>,
   input: &'inp str,
 ) -> Result<O, GraphqlxErrors<&'inp str>> {
-  Parser::with_parser::<'inp, GraphqlxLexer<'inp, str>, O, GraphqlxErrors<&'inp str>, _, GraphQLx>(
-    f,
-  )
-  .parse_str(input)
+  syntactic::parse::<str, O>(f, input)
 }
 
 fn drive_slice<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlxInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlxErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlxInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp [u8],
 ) -> Result<O, GraphqlxErrors<&'inp [u8]>> {
-  Parser::with_parser::<
-    'inp,
-    GraphqlxLexer<'inp, [u8]>,
-    O,
-    GraphqlxErrors<&'inp [u8]>,
-    _,
-    GraphQLx,
-  >(f)
-  .parse_slice(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 #[cfg(feature = "bytes_1")]
 fn drive_bytes_as_slice<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlxInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlxErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlxInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp ::bytes_1::Bytes,
 ) -> Result<O, GraphqlxErrors<&'inp [u8]>> {
-  Parser::with_parser::<
-    'inp,
-    GraphqlxLexer<'inp, [u8]>,
-    O,
-    GraphqlxErrors<&'inp [u8]>,
-    _,
-    GraphQLx,
-  >(f)
-  .parse_bytes(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 #[cfg(feature = "bytes_1")]
 fn drive_owned_bytes<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlxInput<'inp, 'c, ::bytes_1::Bytes, BytesCtx<'inp>>,
-  ) -> Result<O, GraphqlxErrors<::bytes_1::Bytes>>,
+  f: impl FnOnce(&mut GraphqlxInput<'inp, BytesCtx<'inp>>) -> PResult<'inp, O, BytesCtx<'inp>>,
   input: &'inp ::bytes_1::Bytes,
 ) -> Result<O, GraphqlxErrors<::bytes_1::Bytes>> {
-  Parser::with_parser::<
-    'inp,
-    GraphqlxLexer<'inp, ::bytes_1::Bytes>,
-    O,
-    GraphqlxErrors<::bytes_1::Bytes>,
-    _,
-    GraphQLx,
-  >(f)
-  .parse(input)
+  syntactic::parse::<::bytes_1::Bytes, O>(f, input)
 }
 
 macro_rules! accept_all {
@@ -100,9 +69,7 @@ macro_rules! accept_all {
 }
 
 fn assert_unexpected<'inp>(
-  parser: impl for<'c> FnMut(
-    &mut GraphqlxInput<'inp, 'c, str, StrCtx<'inp>>,
-  ) -> Result<(), GraphqlxErrors<&'inp str>>,
+  parser: impl FnOnce(&mut GraphqlxInput<'inp, StrCtx<'inp>>) -> PResult<'inp, (), StrCtx<'inp>>,
   input: &'inp str,
   expected: Expectation,
   found: Option<SyntacticTokenKind>,

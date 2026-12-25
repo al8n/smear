@@ -1,12 +1,17 @@
 //! Focused GraphQLx SDL and type-system document tests.
 
-use smear_lexer::graphqlx::syntactic::SyntacticTokenKind;
-use tokora::{FatalContext, Parse, Parser, SimpleSpan, utils::Equivalent};
+use std::vec::Vec;
 
-use super::*;
+use smear_lexer::{
+  graphqlx::syntactic::SyntacticTokenKind,
+  tk::{FatalContext, PResult},
+};
+use tokora::{SimpleSpan, utils::Equivalent};
+
 use crate::graphqlx::{
   GraphQLx, ast,
   error::{ErrorData, Expectation, GraphqlxErrors, Unclosed},
+  syntactic::{self, GraphqlxInput, GraphqlxLexer},
 };
 
 type StrCtx<'inp> =
@@ -23,55 +28,25 @@ type BytesCtx<'inp> = FatalContext<
 >;
 
 fn drive_str<'inp, Output>(
-  parser: impl for<'ctx> FnMut(
-    &mut GraphqlxInput<'inp, 'ctx, str, StrCtx<'inp>>,
-  ) -> Result<Output, GraphqlxErrors<&'inp str>>,
+  parser: impl FnOnce(&mut GraphqlxInput<'inp, StrCtx<'inp>>) -> PResult<'inp, Output, StrCtx<'inp>>,
   source: &'inp str,
 ) -> Result<Output, GraphqlxErrors<&'inp str>> {
-  Parser::with_parser::<
-    'inp,
-    GraphqlxLexer<'inp, str>,
-    Output,
-    GraphqlxErrors<&'inp str>,
-    _,
-    GraphQLx,
-  >(parser)
-  .parse_str(source)
+  syntactic::parse::<str, Output>(parser, source)
 }
 
 fn drive_slice<'inp, Output>(
-  parser: impl for<'ctx> FnMut(
-    &mut GraphqlxInput<'inp, 'ctx, [u8], SliceCtx<'inp>>,
-  ) -> Result<Output, GraphqlxErrors<&'inp [u8]>>,
+  parser: impl FnOnce(&mut GraphqlxInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, Output, SliceCtx<'inp>>,
   source: &'inp [u8],
 ) -> Result<Output, GraphqlxErrors<&'inp [u8]>> {
-  Parser::with_parser::<
-    'inp,
-    GraphqlxLexer<'inp, [u8]>,
-    Output,
-    GraphqlxErrors<&'inp [u8]>,
-    _,
-    GraphQLx,
-  >(parser)
-  .parse_slice(source)
+  syntactic::parse::<[u8], Output>(parser, source)
 }
 
 #[cfg(feature = "bytes_1")]
 fn drive_owned_bytes<'inp, Output>(
-  parser: impl for<'ctx> FnMut(
-    &mut GraphqlxInput<'inp, 'ctx, ::bytes_1::Bytes, BytesCtx<'inp>>,
-  ) -> Result<Output, GraphqlxErrors<::bytes_1::Bytes>>,
+  parser: impl FnOnce(&mut GraphqlxInput<'inp, BytesCtx<'inp>>) -> PResult<'inp, Output, BytesCtx<'inp>>,
   source: &'inp ::bytes_1::Bytes,
 ) -> Result<Output, GraphqlxErrors<::bytes_1::Bytes>> {
-  Parser::with_parser::<
-    'inp,
-    GraphqlxLexer<'inp, ::bytes_1::Bytes>,
-    Output,
-    GraphqlxErrors<::bytes_1::Bytes>,
-    _,
-    GraphQLx,
-  >(parser)
-  .parse(source)
+  syntactic::parse::<::bytes_1::Bytes, Output>(parser, source)
 }
 
 macro_rules! accept_document {

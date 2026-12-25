@@ -4,23 +4,27 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
-- `smear-parser`!: standard GraphQL's syntactic productions stand on tokora's new input.
+- `smear-parser`!: the syntactic productions of both dialects stand on tokora's new input.
   - **To run one,** `graphql::syntactic::parse(production, source)` takes a `str`, a `[u8]` or any
     other source and gives what the production gives, or its first error as `GraphqlErrors`;
     `parse_with(production, source, limits)` takes the ceiling on nested brackets too. They stand for
     `Parser::with_parser::<GraphqlLexer<'_, str>, _, GraphqlErrors<&str>, _, GraphQL>(production)`
     with its `parse_str`, `parse_slice`, `parse_bytes`, `parse` and the `_with_state` forms.
+    `graphqlx::syntactic` has the same two, and its `parse_with` takes the lexer's `SyntacticState` or
+    the `SyntacticLimits` that one is made of.
   - **To write one,** a production is generic in the context alone, and `GraphqlContext` lists what
     it asks of that: `fn f<'inp, C: GraphqlContext<'inp>>(inp: &mut GraphqlInput<'inp, C>) ->
     PResult<'inp, Name<C::Slice>, C>`. `GraphqlInput`, `GraphqlError`, and the atoms' `IdentOf` and
     `KeywordOf`, take the context where they took a source or a lexer beside it.
-    `combinator::{ParseCtx, ErrorOf, ComposableEmitter}` are gone with it.
+    `combinator::{ParseCtx, ErrorOf, ComposableEmitter}` are gone with it. GraphQLx has
+    `GraphqlxContext`, `GraphqlxInput` and `GraphqlxError` likewise.
   - **A failure** of a production is the grammar's error or a stop of the input, apart by type:
     `Failure::into_error` makes one of both. A budget of items and a budget of levels are
     `Limits`, handed to the input.
   - The functions of `value::materialized` have one type argument less: `value::<_, i64>`.
-  - `GraphqlErrors` converts from each problem that tokora's parsers find by a `From` impl of its
-    own, `Unclosed` and a stop, `Halt`, among them.
+  - `GraphqlErrors` and `GraphqlxErrors` convert from each problem that tokora's parsers find by a
+    `From` impl of its own, `Unclosed` and a stop, `Halt`, among them.
+  - To parse GraphQLx takes less than half of the cycles that it took.
 - `smear-lexer`: the lexers of both dialects implement tokora's new `Lexer`: a function of the source,
   a place in it and a state.
 - `smear-parser`: a tree is released where it lies. No node is moved out of its container, so to parse
