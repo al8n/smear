@@ -234,3 +234,52 @@ fn missing_type_name_arm_fails_closed() {
     DiagnosticKind::UnsupportedInGraphql.code()
   );
 }
+
+/// A rootless lowering with no root-named type and no schema description omits the `schema` block
+/// and writes a parseable type-system document.
+#[test]
+fn rootless_lowering_without_root_names_omits_schema_block() {
+  let analysis = analyzed("type User { id: ID! } type Root { u: User } schema { query: Root }");
+  let mut lowered = Lowering::new().build_named(&analysis).expect("named");
+  lowered.named.roots = [None; 3];
+  let written = text::write(&lowered, MAX_TEXT_BYTES, analysis.ceiling())
+    .expect("rootless lowering without root-named types writes valid SDL");
+  assert!(!written.sdl.contains("schema {"));
+  assert!(written.sdl.contains("type User {"));
+  assert!(written.sdl.contains("type Root {"));
+  #[cfg(feature = "graphql")]
+  {
+    lowered.sdl = written.sdl;
+    lowered.marks = written.marks;
+    let reports = lowered
+      .schema()
+      .expect_err("GraphQL rejects a schema with no query root");
+    assert_eq!(
+      reports.iter().next().expect("one report").code(),
+      crate::graphqlx::schema::MISSING_QUERY_ROOT_OPERATION_TYPE
+    );
+  }
+}
+
+/// A rootless lowering that reaches a type named `Query`, `Mutation` or `Subscription`, or carries
+/// a schema description, refuses instead of writing an invalid empty `schema { }` block or
+/// silently promoting a type to a root.
+#[test]
+fn rootless_lowering_refuses_empty_schema_block() {
+  for source in [
+    "mod m { type Query { x: Int } } type Root { q: ~::m::Query } schema { query: Root }",
+    "\"App schema\" schema { query: Root } type Root { x: Int }",
+  ] {
+    let analysis = analyzed(source);
+    let mut lowered = Lowering::new().build_named(&analysis).expect("named");
+    lowered.named.roots = [None; 3];
+    let reports = text::write(&lowered, MAX_TEXT_BYTES, analysis.ceiling())
+      .expect_err("rootless schema block must fail closed");
+    assert_eq!(reports.len(), 1, "{source}");
+    assert_eq!(
+      reports.iter().next().expect("one report").code(),
+      DiagnosticKind::UnsupportedInGraphql.code(),
+      "{source}"
+    );
+  }
+}

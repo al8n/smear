@@ -408,15 +408,57 @@ impl<'l, 'a> Writer<'l, 'a> {
   }
 
   /// Adds the `schema` block, unless it would say nothing.
+  ///
+  /// GraphQL's grammar forbids an empty `schema { }` block, so when a lowering has no root
+  /// operation at all, omitting the block is sound only when `says_nothing` holds; otherwise a
+  /// reached type named `Query`, `Mutation` or `Subscription` would be silently presumed a root,
+  /// or the schema's description would be dropped, so each conflicting item is refused instead.
   fn schema_block(&mut self) -> Written {
     if self.says_nothing() {
       return Ok(());
     }
-    if let Some(description) = self.lowered.model.schema().description() {
+    let lowered = self.lowered;
+    let roots = lowered.named.roots;
+    if roots.iter().all(Option::is_none) {
+      for &(_, name) in &ROOTS {
+        if let Some(ty) = lowered.named(name)
+          && let Some(report) = self
+            .reports
+            .start(DiagnosticKind::UnsupportedInGraphql, ty.location())
+        {
+          self.reports.keep(
+            report
+              .message(format!(
+                "`{name}` would be presumed a root operation type in GraphQL, which has no empty \
+                 `schema` block"
+              ))
+              .help(
+                "add a root operation type, or rename the type so GraphQL does not presume it is \
+                 a root",
+              ),
+          );
+        }
+      }
+      if let Some(description) = lowered.model.schema().description()
+        && let Some(report) = self
+          .reports
+          .start(DiagnosticKind::UnsupportedInGraphql, description.location())
+      {
+        self.reports.keep(
+          report
+            .message(
+              "a schema description requires a `schema` block, which GraphQL cannot write without \
+               a root operation type",
+            )
+            .help("add a root operation type, or remove the schema description"),
+        );
+      }
+      return Ok(());
+    }
+    if let Some(description) = lowered.model.schema().description() {
       self.description(description.text(), "")?;
     }
     self.push("schema {\n")?;
-    let roots = self.lowered.named.roots;
     for ((keyword, _), root) in ROOTS.into_iter().zip(roots) {
       if let Some(root) = root {
         self.push("  ")?;
