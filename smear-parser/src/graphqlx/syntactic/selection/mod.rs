@@ -87,6 +87,10 @@ pub fn field<'inp, C: GraphqlxContext<'inp>>(
 // one, would copy it once more for each.
 
 /// Parses a field behind its first name, and hands it to `put`.
+///
+/// Most fields are a name, with a selection set or without. For those the parts that are not there are
+/// constants where the node is made. As variables each would be moved there whole, the word that says
+/// so among others that were never written, and the processor waits for that word before it moves it.
 #[inline(always)]
 fn field_after_name<'inp, C: GraphqlxContext<'inp>, T>(
   inp: &mut GraphqlxInput<'inp, C>,
@@ -94,6 +98,18 @@ fn field_after_name<'inp, C: GraphqlxContext<'inp>, T>(
   put: impl FnOnce(Field<C::Slice, SimpleSpan, C::Alloc>) -> T,
 ) -> PResult<'inp, T, C> {
   let start = first.span().start();
+  match inp.peek()? {
+    Some(Kind::Colon | Kind::LParen | Kind::At) => {}
+    Some(Kind::LBrace) => {
+      let set = selection_set(inp)?;
+      let span = SimpleSpan::new(start, inp.offset());
+      return Ok(put(Field::new(span, None, first, None, None, Some(set))));
+    }
+    _ => {
+      let span = *first.span();
+      return Ok(put(Field::new(span, None, first, None, None, None)));
+    }
+  }
   let (alias, name) = match inp.eat(Kind::Colon)? {
     Some(colon) => {
       let alias = Alias::new(SimpleSpan::new(start, colon.end()), first);
