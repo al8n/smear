@@ -1,14 +1,15 @@
 use smear_compiler::graphqlx::{
-  Analysis, Def, Layout, Limits, Options, Package, SourceFile, Tier, analyze as analyze_packages,
-  schema,
+  Analysis, Def, Layout, Limits, Namespace, Options, Package, SourceFile, Tier,
+  analyze as analyze_packages, schema,
 };
+use syn::parse_quote;
 use tokora::diagnostic::Diagnose;
 
 use super::MAX_TYPES;
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Output,
   fragment::LIMIT,
-  test_support::{analyze, generate, generate_with},
+  test_support::{analyze, generate, generate_with, run_with},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -39,6 +40,26 @@ fn refused(output: &Output, at: usize, message: &str) {
     error.help().is_some_and(|help| help.contains("@repr(")),
     "{error:#?}"
   );
+}
+
+#[test]
+fn what_a_held_definition_passes_is_read_for_its_size() {
+  let text = format!(
+    "type F<T, A = T> {{ v: T }}\ninterface Tag<X> @marker\n\
+     type Big implements Tag<{}Int{}> {{ n: Int }}\ntype Q {{ big: Big }}\n",
+    "F<".repeat(14),
+    ">".repeat(14)
+  );
+  let analysis = analyze(&[("schema.graphqlx", &text)]);
+  let model = analysis.model();
+  let big = model.lookup(Namespace::Type, "^::app::Big").expect("`Big`");
+  let mut plan = Plan::new(&analysis);
+  plan
+    .skip(big)
+    .hold_as(big, HeldType::new(parse_quote!(crate::Big)));
+  let output = run_with(&Base::new(waive_query_root()), plan, &[], &analysis);
+  let at = text.find("Tag<F").expect("the entry");
+  refused(&output, at, "");
 }
 
 /// `definitions` input objects, each naming the next at a type twice as large, and a literal nested

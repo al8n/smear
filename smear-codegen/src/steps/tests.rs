@@ -509,3 +509,21 @@ fn the_entries_of_one_object_over_one_interface_take_the_square_of_their_number(
   assert!(large <= 5 * small, "{small} steps, and {large}");
 }
 
+#[test]
+fn the_scalars_of_one_rust_type_under_one_marker_take_the_square_of_their_number() {
+  // Each impl is compared with each before it for the same type, as rustc compares them.
+  let steps = |n: usize| {
+    let analysis = one(&format!(
+      "interface Tag<X> @marker {} {}",
+      each(n, |i| format!("type A{i} {{ a: Int }}")),
+      each(n, |i| format!(
+        "scalar S{i} implements Tag<A{i}> @extern(lang: \"rust\", type: \"crate::One\")"
+      ))
+    ));
+    let (output, steps) = generated(&analysis);
+    assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+    steps
+  };
+  let (small, large) = (steps(MANY), steps(2 * MANY));
+  assert!(large <= 5 * small, "{small} steps, then {large}");
+}

@@ -2810,3 +2810,57 @@ pub mod app {
         type OptionViewerMut = ::vitrina::OptionRefMutViewer<Self> ;
         const OPTION_VIEWER_MUT: ::vitrina::OptionRefMutViewer<Self> = ::vitrina::OptionRefMutViewer::new();
     }
+    /// What a type is told apart by.
+    pub trait Tag<X> {}
+    impl super::app::Tag<super::app::Level> for super::app::Level {}
+    impl super::app::Tag< ::core::option::Option< ::core::primitive::i32> >
+    for super::app::Level {}
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum Level {
+        Low,
+    }
+    impl Level {
+        /// Returns whether `self` is `Low`.
+        pub const fn is_low(&self,) -> ::core::primitive::bool {
+            true
+        }
+        /// Returns the string form of this variant.
+        pub const fn as_str(&self,) -> &'static ::core::primitive::str {
+            match *self {
+                Self::Low => "LOW",
+            }
+        }
+    }
+    impl ::vitrina::Viewable for Level where Self: ::core::marker::Copy {
+        type View<'a> = Self where Self: 'a;
+        type Ref<'a> = &'a Self where Self: 'a;
+        fn view(&self) -> <Self as ::vitrina::Viewable> ::View<'_> {
+            *self
+        }
+        fn view_ref(&self) -> <Self as ::vitrina::Viewable> ::Ref<'_> { self }
+    }
+    impl ::vitrina::ViewableMut for Level where Self: ::core::marker::Copy {
+        type ViewMut<'a> = &'a mut Self where Self: 'a;
+        type RefMut<'a> = &'a mut Self where Self: 'a;
+        fn view_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::ViewMut<'_> {
+            self
+        }
+        fn view_ref_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::RefMut<'_> { self }
+    }
+    impl ::vitrina::ConstViewable for Level where Self: ::core::marker::Copy {
+        type Viewer = ::vitrina::CopyViewer<Self> ;
+        const VIEWER: ::vitrina::CopyViewer<Self> = ::vitrina::CopyViewer::new();
+    }
+    impl ::vitrina::ConstViewableMut for Level where Self: ::core::marker::Copy {
+        type ViewerMut = ::vitrina::RefMutViewer<Self> ;
+        const VIEWER_MUT: ::vitrina::RefMutViewer<Self> = ::vitrina::RefMutViewer::new();
+    }
+    impl ::vitrina::ConstOptionViewable for Level where Self: ::core::marker::Copy {
+        type OptionViewer = ::vitrina::OptionCopyViewer<Self> ;
+        const OPTION_VIEWER: ::vitrina::OptionCopyViewer<Self> = ::vitrina::OptionCopyViewer::new();
+    }
+    impl ::vitrina::ConstOptionViewableMut for Level where Self: ::core::marker::Copy {
+        type OptionViewerMut = ::vitrina::OptionRefMutViewer<Self> ;
+        const OPTION_VIEWER_MUT: ::vitrina::OptionRefMutViewer<Self> = ::vitrina::OptionRefMutViewer::new();
+    }
+}

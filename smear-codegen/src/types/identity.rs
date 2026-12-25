@@ -1,7 +1,10 @@
 //! Identity `vitrina::Nullness<Scope>` impls emitted in the tree's root module after `Scope`
 //!.
 
-use std::collections::BTreeMap;
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  rc::Rc,
+};
 
 use quote::quote;
 use smear_compiler::graphqlx::{DefId, MemberId, Model, TypeExprId};
@@ -61,7 +64,14 @@ impl Identity {
       outline,
       generics,
       impls: Impls::new(),
+      asked: BTreeMap::new(),
     };
+    for id in model.defs() {
+      let asked = marked::asked(tables, model.def(id), model);
+      if !asked.is_empty() {
+        collector.asked.insert(id, asked);
+      }
+    }
 
     for def_id in model.defs() {
       let def = model.def(def_id);
@@ -169,6 +179,9 @@ struct Collector<'a> {
   outline: &'a Outline,
   generics: &'a Generics,
   impls: Impls,
+  /// The type parameters of a definition that a Rust type holds, whose bound an impl of a marker for that
+  /// type asks for.
+  asked: BTreeMap<DefId, BTreeSet<u32>>,
 }
 
 impl Collector<'_> {
@@ -189,21 +202,26 @@ impl Collector<'_> {
         Leaf::Set { member, .. } => {
           self.walk_lower(member);
         }
-        Leaf::Generated { def, args } => {
-          for (idx, arg_lower) in args.iter().enumerate() {
-            if self.generics.is_bounded(*def, idx as u32) {
-              self.record_reached(arg_lower);
-            }
-            self.walk_lower(arg_lower);
-          }
+        Leaf::Generated { def, args } | Leaf::Interface { def, args, .. } => {
+          self.walk_args(*def, args);
         }
-        Leaf::Interface { args, .. } | Leaf::ExternGeneric { args, .. } => {
-          for arg in args {
+        Leaf::ExternGeneric { def, args, .. } => {
+          for (index, arg) in (0..).zip(args) {
+            if self
+              .asked
+              .get(def)
+              .is_some_and(|asked| asked.contains(&index))
+            {
+              self.record_reached(arg);
+            }
             self.walk_lower(arg);
           }
         }
         _ => {}
       },
+    }
+  }
+
   /// Walks `args`, those of the item or the trait of `def`.
   fn walk_args(&mut self, def: DefId, args: &[Rc<Lower>]) {
     for (index, arg) in (0..).zip(args) {
