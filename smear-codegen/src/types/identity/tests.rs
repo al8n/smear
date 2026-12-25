@@ -116,7 +116,7 @@ fn what_reaches_a_bounded_parameter_gets_one_identity_impl() {
 #[test]
 fn p_and_p_bang_reach_no_key_and_a_list_of_p_reaches_vec() {
   let text = generate_text(
-    "type Page<T> { first: T! }\n\
+    "type Page<T> { first: T!  maybe: T }\n\
      type Forward<P> { a: Page<P>  b: Page<P!> }\n\
      type Listed<P> { c: Page<[P]!> }\n",
     &waive_query_root(),
@@ -130,7 +130,7 @@ fn keys_are_canonical() {
   let text = generate_text(
     "scalar Millis @extern(lang: \"rust\", type: \"u64\")\n\
      scalar Raw @extern(lang: \"rust\", type: \"Vec<u8>\")\n\
-     type Page<T> { first: T! }\n\
+     type Page<T> { first: T!  maybe: T }\n\
      type Query {\n\
        a: Page<Millis>!\n\
        b: Page<u64>!\n\
@@ -159,7 +159,7 @@ fn a_path_reached_at_two_counts_of_arguments_takes_one_impl() {
     "scalar Hashed<K, V, S> @extern(lang: \"rust\", type: \"::std::collections::HashMap\")\n\
      scalar Pair<A, B> @extern(lang: \"rust\", type: \"crate::Pair\")\n\
      scalar One @extern(lang: \"rust\", type: \"crate::Pair<u8>\")\n\
-     type Page<T> { first: T! }\n\
+     type Page<T> { first: T!  maybe: T }\n\
      type Query {\n\
        a: Page<HashMap<string, Int>>!\n\
        b: Page<One>!\n\
@@ -182,7 +182,7 @@ fn a_path_reached_at_two_counts_of_arguments_takes_one_impl() {
 fn an_extern_generic_key_is_its_path() {
   let text = generate_text(
     "scalar IndexMap<K, V> @map @extern(lang: \"rust\", type: \"indexmap::IndexMap\")\n\
-     type Page<T> { first: T! }\n\
+     type Page<T> { first: T!  maybe: T }\n\
      type Query { m: Page<IndexMap<string, Int>>! }\n",
     &CodegenOptions::new(),
   );
@@ -194,7 +194,7 @@ fn an_extern_generic_key_is_its_path() {
 fn a_nullable_argument_reaches_its_inner_type() {
   let text = generate_text(
     "type Item { id: ID! }\n\
-     type Page<T> { first: T! }\n\
+     type Page<T> { first: T!  maybe: T }\n\
      type Query { a: Page<Item>! }\n",
     &CodegenOptions::new(),
   );
@@ -207,7 +207,7 @@ fn a_nullable_argument_reaches_its_inner_type() {
 fn a_bounded_parameters_default_reaches_it() {
   let text = generate_text(
     "type Item { id: ID! }\n\
-     type Page<T = Item> { first: T! }\n",
+     type Page<T = Item> { first: T!  maybe: T }\n",
     &waive_query_root(),
   );
   let parsed = syn::parse_file(&text).unwrap();
@@ -372,7 +372,7 @@ fn scope_marker_is_qualified_against_shadowing_params() {
   // Parameter named `Scope` must not shadow the root tree marker in identity impls.
   let text = generate_text(
     "type Wrap<Scope> { value: Scope }\n\
-     type Page<T> { first: T! }\n\
+     type Page<T> { first: T!  maybe: T }\n\
      type Query { a: Page<Wrap<Int>>! }\n",
     &CodegenOptions::new(),
   );
@@ -385,7 +385,7 @@ fn scope_marker_is_qualified_against_shadowing_params() {
   // Scope marker configured as `A0` must not be shadowed by synthetic `A0` on `Vec<A0>`.
   let a0_options = CodegenOptions::new().with_scope(parse_quote!(A0));
   let a0_text = generate_text(
-    "type Page<T> { first: T! }\n\
+    "type Page<T> { first: T!  maybe: T }\n\
      type Query { a: Page<[Int]!>! }\n",
     &a0_options,
   );
@@ -422,7 +422,10 @@ fn opaque_nullable_default_records_its_inner_identity_impl() {
   }
 
   let options = waive_query_root();
-  let analysis = analyze(&[("schema.graphqlx", "type Page<T = Int> { first: T! }\n")]);
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Page<T = Int> { first: T!  maybe: T }\n",
+  )]);
   let output = crate::test_support::generate_with(&OpaqueOptionDefault(options), &analysis);
   let text = output
     .file()
@@ -495,7 +498,7 @@ fn unavailable_tier_standard_identity_impls_are_unsupported() {
   let core_vec = analyze(&[(
     "schema.graphqlx",
     "scalar Raw @extern(lang: \"rust\", type: \"::std::vec::Vec<u8>\")\n\
-     type Page<T> { first: T! }\n\
+     type Page<T> { first: T!  maybe: T }\n\
      type Query { a: Page<Raw>! }\n",
   )]);
   let core_opts = CodegenOptions::new().with_tier(Some(Tier::Core));
@@ -514,7 +517,7 @@ fn unavailable_tier_standard_identity_impls_are_unsupported() {
   let core_str = analyze(&[(
     "schema.graphqlx",
     "scalar StdStr @extern(lang: \"rust\", type: \"::std::string::String\")\n\
-     type Page<T> { first: T! }\n\
+     type Page<T> { first: T!  maybe: T }\n\
      type Query { a: Page<StdStr>! }\n",
   )]);
   let out_str = generate(&core_str, &core_opts);
@@ -532,7 +535,7 @@ fn unavailable_tier_standard_identity_impls_are_unsupported() {
   let alloc_map = analyze(&[(
     "schema.graphqlx",
     "scalar RawMap @extern(lang: \"rust\", type: \"::std::collections::HashMap<i32, i32>\")\n\
-     type Page<T> { first: T! }\n\
+     type Page<T> { first: T!  maybe: T }\n\
      type Query { a: Page<RawMap>! }\n",
   )]);
   let alloc_opts = CodegenOptions::new().with_tier(Some(Tier::Alloc));
@@ -552,7 +555,7 @@ fn unavailable_tier_standard_identity_impls_are_unsupported() {
 fn chained_emitted_defaults_emit_required_identity_impl() {
   let text = generate_text(
     "enum Color { RED }\n\
-     type Duo<T = Color, U = T> { value: U! }\n",
+     type Duo<T = Color, U = T> { value: U!  maybe: U }\n",
     &waive_query_root(),
   );
   let parsed = syn::parse_file(&text).expect("valid Rust");
@@ -560,7 +563,7 @@ fn chained_emitted_defaults_emit_required_identity_impl() {
 
   let trio = generate_text(
     "enum Shade { LIGHT }\n\
-     type Trio<A = Shade, B = A, C = B> { value: C! }\n",
+     type Trio<A = Shade, B = A, C = B> { value: C!  maybe: C }\n",
     &waive_query_root(),
   );
   let parsed_trio = syn::parse_file(&trio).expect("valid Rust");
@@ -590,7 +593,7 @@ fn long_chained_default_resolves_linearly_for_nullness() {
   }
   schema.push_str("> {\n");
   for i in 0..N {
-    schema.push_str(&format!("  f{i}: T{i}!\n"));
+    schema.push_str(&format!("  f{i}: T{i}!\n  g{i}: T{i}\n"));
   }
   schema.push_str("}\n");
 

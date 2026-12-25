@@ -207,6 +207,11 @@ type DuoDefault<T = DefaultOnlyColor, U = T> {
   value: U!
 }
 
+type DuoBoth<T = DefaultOnlyColor, U = T> {
+  value: U!
+  maybe: U
+}
+
 type RankedDefault<A = DefaultOnlyColor, K = A> where A: MapKey, K: MapKey {
   keys: BTreeSet<K>!
 }

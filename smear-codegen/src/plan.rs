@@ -62,10 +62,7 @@ impl<'a> Plan<'a> {
   }
 
   /// This tree's root module is at `root`, so other trees may name its items. The tree itself names
-  /// them by relative paths all the same.
-  ///
-  /// Each of its generic items then takes the form that [`ExternPackage`](crate::ExternPackage)
-  /// states for one that others name.
+  /// them by relative paths all the same, and no item of it changes.
   ///
   /// # Panics
   ///

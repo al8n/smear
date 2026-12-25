@@ -435,8 +435,8 @@ fn presence() {
     assert_eq!(
       types("Comparison")[..2],
       expected(&[
-        ("eq", "::vitrina::Presence<T::NonNull>"),
-        ("any", "::vitrina::Presence<::std::vec::Vec<T::NonNull>>"),
+        ("eq", "::vitrina::Presence<T>"),
+        ("any", "::vitrina::Presence<::std::vec::Vec<T>>"),
       ])
     );
   });

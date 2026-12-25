@@ -510,14 +510,14 @@ fn scope_item(options: &CodegenOptions) -> ItemEnum {
     String::from("The scope of this tree's `vitrina::Nullness` impls."),
     String::new(),
     String::from(
-      "A type that Rust code passes to a parameter this schema reads as `T!`, and that this tree \
-       does",
+      "A type that Rust code passes to a parameter bounded by `vitrina::Nullness`, and that this \
+       tree",
     ),
     format!(
-      "not implement, takes `impl vitrina::Nullness<{scope}> for MyType {{ type NonNull = Self; }}` \
-       in"
+      "does not implement, takes `impl vitrina::Nullness<{scope}> for MyType {{ type NonNull = \
+       Self; }}`"
     ),
-    String::from("this crate, or in the crate that defines `MyType`."),
+    String::from("in this crate, or in the crate that defines `MyType`."),
   ];
   ItemEnum {
     attrs: docs.iter().map(|line| attribute(line)).collect(),
