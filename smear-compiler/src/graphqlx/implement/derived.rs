@@ -148,8 +148,44 @@ impl Implementing<'_> {
       let Some(ty) = ty else {
         continue;
       };
-      if at.source() >= supplied {
-        self.report_derived(&closure, &blamed, &mut roots, at, def, ty);
+      if at.source() < supplied {
+        continue;
+      }
+      match written {
+        Written::Named(def) => {
+          self.report_derived(&closure, &checks, &mut roots, at, def, ty);
+        }
+        Written::Alias(alias) => {
+          let of = AliasUse {
+            alias,
+            ty,
+            written: args,
+          };
+          for blamed in &mut checks {
+            self.report_expansion(&closure, blamed, &mut roots, at, of);
+          }
+        }
+        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+      }
+    }
+    for index in 0..self.path_uses.len() {
+      let Some(&PathUse { at, ty, names }) = self.path_uses.get(index) else {
+        break;
+      };
+      match names {
+        PathName::Named(def) => {
+          self.report_derived(&closure, &checks, &mut roots, at, def, ty);
+        }
+        PathName::Alias(alias) => {
+          let of = AliasUse {
+            alias,
+            ty,
+            written: 0,
+          };
+          for blamed in &mut checks {
+            self.report_expansion(&closure, blamed, &mut roots, at, of);
+          }
+        }
       }
     }
     for index in 0..self.builder.application_count() {

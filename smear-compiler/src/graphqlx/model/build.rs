@@ -16,7 +16,10 @@
 //! - members, by lowering: owner by owner, the direct members by contribution and as written, then
 //!   each field's arguments, field by field;
 //! - type occurrences and applications, by lowering, and values, by coercion: in the order of the
-//!   walk over every package, an occurrence before what it nests (`order` spells the walk out);
+//!   walk over every package, an occurrence before what it nests (`order` spells the walk out).
+//!   After them all lowering appends the occurrences of the types that values write, and before the
+//!   tier phase `settle_heads` puts those the model's values were written with in the order of the
+//!   values;
 //! - types, by interning as instantiation reaches each type occurrence, and then as it judges the
 //!   bounds of each: a type's arguments before it;
 //! - names, by interning, in the order the analysis first interns them, phase by phase: the
@@ -106,7 +109,7 @@ use super::{
     VALUE_VARIANT, ValueRow,
   },
   ty::PathRoot,
-  value::{LiteralKind, ObjectEntry},
+  value::{Expr, LiteralKind, ObjectEntry, VariantValue},
 };
 
 impl Symbol for Sym {
@@ -119,6 +122,8 @@ impl Symbol for Sym {
   fn index(self) -> u32 {
     self.get()
   }
+}
+
 /// The occurrences [`ModelBuilder::take_occurrences`] took off the table, as the pools held them: a
 /// row's arguments are still told by their place in the pool they were cut from, and each id is the
 /// one it had.
@@ -876,6 +881,78 @@ impl ModelBuilder {
     self.non_zero.push((type_expr, primitive));
   }
 
+  /// Puts in the walk's order the occurrences of the types that values write, the block of the
+  /// table that starts at `from`, once no later phase reads or names one by its place there: the
+  /// block is taken off, and each value whose type lies in it, in id order, is given that type's
+  /// rows again at the table's end. A type no value of the model was written with is kept nowhere:
+  /// a default kept as it was written, and a value a copy gives, have none.
+  ///
+  /// Nothing is read when no value writes a type.
+  pub(crate) fn settle_heads(&mut self, from: TypeExprId) {
+    if self.model.type_exprs.len() <= from.get() as usize {
+      return;
+    }
+    let taken = self.take_occurrences(from);
+    for index in 0..self.model.values.len() {
+      let Some(typed) = self
+        .model
+        .values
+        .get(index)
+        .and_then(|row: &ValueRow| row.typed)
+      else {
+        continue;
+      };
+      let settled = self.settle(&taken, from, typed);
+      if let Some(row) = self.model.values.get_mut(index) {
+        row.typed = settled;
+      }
+    }
+  }
+
+  /// Appends the rows of `root`, one of `taken`, whose first was `from`, and of what it nests, each
+  /// before what it nests: `root`'s new id. The rows of one type are one run of the block, so each
+  /// keeps its distance from the first.
+  fn settle(
+    &mut self,
+    taken: &TakenOccurrences,
+    from: TypeExprId,
+    root: TypeExprId,
+  ) -> Option<TypeExprId> {
+    let to = dense(self.model.type_exprs.len());
+    let moved =
+      |id: TypeExprId| TypeExprId::new(to.saturating_add(id.get().saturating_sub(root.get())));
+    let mut next = root;
+    // One past the last row the type is known to hold.
+    let mut end = root.get().saturating_add(1);
+    while next.get() < end {
+      let mut row = *taken
+        .rows
+        .get(next.get().saturating_sub(from.get()) as usize)?;
+      let start = row.args.start.saturating_sub(taken.args_from) as usize;
+      let args: Vec<TypeExprId> = if row.args.len == 0 {
+        Vec::new()
+      } else {
+        taken
+          .args
+          .get(start..start.saturating_add(row.args.len as usize))
+          .unwrap_or_default()
+          .to_vec()
+      };
+      if let Some(&last) = args.last() {
+        end = end.max(last.get().saturating_add(1));
+      }
+      if row.shape == KIND_LIST {
+        end = end.max(row.element.get().saturating_add(1));
+        row.element = moved(row.element);
+      }
+      let args: Vec<TypeExprId> = args.into_iter().map(moved).collect();
+      row.args = append(&mut self.model.type_expr_args, &args);
+      self.model.type_exprs.push(row);
+      next = TypeExprId::new(next.get().saturating_add(1));
+    }
+    Some(TypeExprId::new(to))
+  }
+
   /// Takes off the table of type occurrences the block that starts at `from`, those of the types
   /// that values write.
   ///
@@ -1243,6 +1320,35 @@ impl ModelBuilder {
       start,
       len: dense(entries.len()),
     };
+  }
+
+  /// Makes `value` one of an interface or of a union: of the type `member`, at `index` among a
+  /// union's members, `None` for an interface's, holding `inner`, appended after it, or nothing
+  /// when it is `member`'s own default.
+  pub(crate) fn set_variant(
+    &mut self,
+    value: ValueId,
+    member: TyId,
+    index: Option<u32>,
+    inner: Option<ValueId>,
+  ) {
+    debug_assert!(
+      inner.is_none_or(|inner: ValueId| inner > value),
+      "what a value holds is appended after it"
+    );
+    let payload = dense(self.model.variants.len());
+    self
+      .model
+      .variants
+      .push(VariantValue::new(member, index, inner));
+    let row = self.value_row(value);
+    row.shape = VALUE_VARIANT;
+    row.payload = payload;
+  }
+
+  /// Gives `value` the type the author wrote before it.
+  pub(crate) fn set_value_typed(&mut self, value: ValueId, typed: TypeExprId) {
+    self.value_row(value).typed = Some(typed);
   }
 
   /// Gives `value` the expression it was written as: a constant's name, or an operator.

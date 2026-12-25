@@ -1,3 +1,38 @@
+//! Which types have a default, and what an object literal that leaves fields out needs of them.
+//!
+//! An output field's default leans on types' defaults: an object literal in it may leave out a
+//! field whose default is its own, or else its type's. This module says which types have one, in
+//! one place: `has_default` answers for a type, for a definition's closed fields and for a written
+//! default, and `needs` says what each of them needs. It is a least fixed point: a need is met when
+//! everything it needs is, and one that leads back to itself is not. Every need is a conjunction,
+//! so one that is not met settles each that waits for it.
+//!
+//! What a written default needs is read from what is written and not from whether it fits: a value
+//! that does not fit is reported once, where it is written, and nothing that leans on it is refused
+//! again. It is one fold over [`Class`], with no arm for the rest, so a form added to the language
+//! says here what it needs.
+//!
+//! What a node of a union needs turns on the member chosen for it, which a frame of the count finds.
+//! A question makes no choice itself, since the count asks it too: it goes on past each node that
+//! waits for one, answers that it waits, and names them all, and whoever asked has them made and
+//! asks again. An object literal's fields are met only once its member is known, so it is asked at
+//! most once more for each level of literals under a union.
+//!
+//! A question is asked once every type an occurrence writes is known, and so no answer turns on the
+//! order of a program: a written literal that leaves something out is queued by the walk and judged
+//! when it ends, a value read at an instantiation is counted later still, and each type's own
+//! answer is written last of all, after the check of what implements an interface has built its
+//! types.
+//!
+//! A definition that grows derives instantiations without end. One that no occurrence writes is not
+//! read: it has no default, and neither has a field of it whose type is read under its arguments.
+//!
+//! What a definition writes closed is answered once for the definition, whatever its
+//! instantiations, and costs no step. A step is paid for each field an object literal leaves out,
+//! each time the literal is read, whatever type it is read against: no byte of the source pays for
+//! what it does not write. So is one for each field read under type arguments, and for each node of
+//! a default read against another type than its own. A limit that stops an answer keeps none.
+
 use std::{
   borrow::Cow,
   collections::{BTreeMap, BTreeSet},
@@ -16,6 +51,12 @@ use crate::graphqlx::{
   model::{Collection, DefKind, ModelBuilder, Occurrence, Origin, Shape},
   raw::{RawNode, RawTree},
   types::{Stop, closure::DERIVES},
+};
+
+use super::{
+  Coercion, Fields, Frame, FrameKey, LoneLevels, MapTypes, ObjEnv, SetField,
+  classify::{Ascribed, At, Class, Forbid, ObjectClass, Under, Variant},
+  reading::Reading,
 };
 
 /// How many fields and nodes a search for the help of one report looks at.
@@ -51,6 +92,15 @@ enum Answer {
   Met,
   /// Something it needs has none.
   Unmet,
+}
+
+/// What a need is needed for: a link of a chain in the help of a report.
+#[derive(Clone, Copy)]
+enum Link {
+  /// This field.
+  Field(MemberId),
+  /// This definition: its own default, or the default of its type, which a bare path names.
+  Def(DefId),
 }
 
 /// A thing a need needs, with what it is needed for, when a chain names that.
@@ -109,6 +159,13 @@ pub(super) struct Missing {
   need: Option<Need>,
 }
 
+impl Missing {
+  /// The first link of a chain that leads on from it.
+  fn link(self) -> Link {
+    self.field.map_or(Link::Def(self.def), Link::Field)
+  }
+}
+
 /// A [`Missing`] that a count met.
 #[derive(Clone, Copy)]
 struct CountedMissing {
@@ -116,6 +173,37 @@ struct CountedMissing {
   node: u32,
   /// What it leans on.
   missing: Missing,
+}
+
+/// A written value that leans on a default, to be judged when the walk ends.
+#[derive(Clone, Copy)]
+pub(super) enum Leaning {
+  /// An object literal that leaves something out.
+  Object(LeaningObject),
+  /// A path that names a type for its own default.
+  Own(LeaningPath),
+}
+
+/// A path that names a type for its own default: [`Leaning::Own`]'s payload.
+#[derive(Clone, Copy)]
+pub(super) struct LeaningPath {
+  /// The path.
+  pub(super) node: u32,
+  /// The type, non-null.
+  pub(super) member: TyId,
+}
+
+/// An object literal that leaves something out: [`Leaning::Object`]'s payload.
+#[derive(Clone, Copy)]
+pub(super) struct LeaningObject {
+  /// The literal.
+  pub(super) node: u32,
+  /// The definition it is made against.
+  pub(super) def: DefId,
+  /// Its type.
+  pub(super) ty: TyId,
+  /// The fields it sets.
+  pub(super) fields: Fields,
 }
 
 /// The fields a literal leaves out, being passed.
@@ -161,6 +249,19 @@ struct Sink {
 }
 
 impl Sink {
+  /// Whether one field more, or one node, may be looked at: counted as it is looked at, whether or
+  /// not it needs anything.
+  fn look(&mut self) -> bool {
+    let Some(left) = &mut self.left else {
+      return true;
+    };
+    let Some(rest) = left.checked_sub(1) else {
+      return false;
+    };
+    *left = rest;
+    true
+  }
+
   /// Takes `needed`.
   fn give(&mut self, needed: Needed) {
     self.needs.push(needed);
@@ -673,6 +774,47 @@ impl Coercion<'_, '_, '_> {
     Ok(known)
   }
 
+  /// Gives `sink` what the object literal `node` of the default `key`, made against `object` and of
+  /// the type `ty`, needs: each field it leaves out; and pushes each it writes on `stack`.
+  fn object_needs(
+    &mut self,
+    node: u32,
+    object: ObjectClass,
+    ty: Option<TyId>,
+    key: Reading,
+    sink: &mut Sink,
+    stack: &mut Vec<Against>,
+  ) -> Result<Known, Stop> {
+    let ObjectClass { def, first } = object;
+    let fields = if self.owned_reading(key.tree()) == Some(key) {
+      self.fields_unpaid(node, def, first)
+    } else {
+      self.fields_of(node, def, first)
+    }
+    .ok_or(Stop::Steps)?;
+    // A OneOf input object's field left out is absent.
+    if self.one_of.binary_search(&def).is_err() {
+      let mut omitted = self.omitted(def, fields);
+      while let Some(field) = self.next_omitted(&mut omitted)? {
+        if !sink.look() {
+          return Ok(Known::Unmet);
+        }
+        if let Known::Unmet = self.give_field(def, ty, field, sink)? {
+          return Ok(Known::Unmet);
+        }
+      }
+    }
+    let env = ty.map(|ty: TyId| ObjEnv { ty, def });
+    for at in fields.start..fields.start.saturating_add(fields.len) {
+      self.types.tick();
+      let Some(set) = self.set_fields.get(at as usize).copied() else {
+        break;
+      };
+      stack.push(Against::of(set.node, self.under(set.field, env)?.ty));
+    }
+    Ok(Known::Nothing)
+  }
+
   /// Pushes each node the list, the set or the map `node` holds, those at even places against
   /// `types.key` and those at odd places against `types.value`: for a list or a set, both are the
   /// element's.
@@ -700,6 +842,18 @@ impl Coercion<'_, '_, '_> {
         break;
       }
       child = next;
+    }
+  }
+
+  /// The default of an output field, or of a definition, whose tree is `tree`, as it is read where
+  /// it is written.
+  fn owned_reading(&mut self, tree: u32) -> Option<Reading> {
+    match *self.defaults.owners.get(&tree)? {
+      Link::Field(field) => {
+        let ty = self.member_type(field);
+        Some(self.written_reading(tree, ty))
+      }
+      Link::Def(def) => Some(self.definition_reading(def, tree)),
     }
   }
 
@@ -774,6 +928,32 @@ impl Coercion<'_, '_, '_> {
     let left = self.find_missing(def, ty, fields);
     self.settle_waits(matches!(left, Ok(Leaves::Wait)));
     left
+  }
+
+  /// What `member`, a non-null type that a bare path names for its own default, needs, when it has
+  /// none.
+  pub(super) fn missing_own(&mut self, member: TyId) -> Result<Leaves, Stop> {
+    let need = match self.given(member) {
+      Given::Met => return Ok(Leaves::Nothing),
+      Given::Unmet => Need::Ty(member),
+      Given::Ask(need) => {
+        let told = self.has_default(need);
+        self.settle_waits(matches!(told, Ok(Told::Wait)));
+        match told? {
+          Told::Met => return Ok(Leaves::Nothing),
+          Told::Wait => return Ok(Leaves::Wait),
+          Told::Unmet => need,
+        }
+      }
+    };
+    let Some(Shape::Named(def)) = self.builder.ty_shape(member) else {
+      return Ok(Leaves::Nothing);
+    };
+    Ok(Leaves::Missing(Missing {
+      def,
+      field: None,
+      need: Some(need),
+    }))
   }
 
   /// Keeps beside the default counted on top that its node `node` leans on `missing`: the first
@@ -954,6 +1134,22 @@ impl Coercion<'_, '_, '_> {
     self.limit(at, stop, message);
   }
 
+  /// What a report says a value does that leans on `missing`.
+  fn missing_text(&self, missing: Missing) -> String {
+    let of = Excerpt(self.builder.def_name(missing.def));
+    let Some(field) = missing.field else {
+      return format!("is the default of `{of}`, which has none");
+    };
+    let name: &[u8] = match self.builder.member_name(field) {
+      Some(sym) => self.builder.spelling(sym),
+      None => b"",
+    };
+    format!(
+      "leaves out `{}` of `{of}`, which has no default",
+      Excerpt(name)
+    )
+  }
+
   /// Reports, at `at`, that the default `key` reads does not fit the type a use's type arguments
   /// give it when that is because a literal of it leaves out a field with no default: `said` begins
   /// the report, and `derives` is where what derives the instantiation is. Answers whether it was.
@@ -1123,6 +1319,14 @@ impl Coercion<'_, '_, '_> {
       chain.push_str(&format!(" -> … -> `{}`", self.link_text(last)));
     }
     chain
+  }
+
+  /// What a chain writes of `link`.
+  fn link_text(&self, link: Link) -> String {
+    match link {
+      Link::Field(field) => self.field_text(field),
+      Link::Def(def) => format!("{}", Excerpt(self.builder.def_name(def))),
+    }
   }
 
   /// `field` with its definition's name before it.

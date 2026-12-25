@@ -48,6 +48,17 @@ pub(super) enum Forbid {
   NonNull,
 }
 
+impl Forbid {
+  /// Whether it forbids nothing.
+  const fn is_nothing(self) -> bool {
+    match self {
+      Self::Nothing => true,
+      Self::Field(field) => !field.asks(),
+      Self::NonNull => false,
+    }
+  }
+}
+
 /// The field an object literal gives a value for: [`Forbid::Field`]'s payload.
 #[derive(Clone, Copy)]
 pub(super) struct GivenField {
@@ -119,6 +130,90 @@ pub(super) enum Class {
   Stopped(Stop),
 }
 
+impl Class {
+  /// How many rows the node itself is, whatever is under it.
+  pub(super) const fn rows_here(&self) -> u32 {
+    match self {
+      Self::Ascribed(_) | Self::Waits(_) => 0,
+      Self::Variant(Variant { way, under, .. }) => {
+        let held = match under {
+          Under::Fields(_) => 1,
+          Under::Own | Under::Value(_) | Under::Same => 0,
+        };
+        way.rows().saturating_add(held)
+      }
+      Self::NoValue
+      | Self::Null
+      | Self::NotNull
+      | Self::List(_)
+      | Self::Lone(_)
+      | Self::Object(_)
+      | Self::Set(_)
+      | Self::Map(_)
+      | Self::Leaf(_)
+      | Self::Expr(_)
+      | Self::Constant(_)
+      | Self::Ambiguous(_)
+      | Self::Unfit(_)
+      | Self::Refused
+      | Self::Stopped(_) => 1,
+    }
+  }
+}
+
+/// A typed form of the type expected: [`Class::Ascribed`]'s payload.
+#[derive(Clone, Copy)]
+pub(super) struct Ascribed {
+  /// The node inside.
+  pub(super) inner: u32,
+  /// What that may not be where it stands.
+  pub(super) forbid: Forbid,
+}
+
+/// A value of a union or of an interface: [`Class::Variant`]'s payload.
+#[derive(Clone, Copy)]
+pub(super) struct Variant {
+  /// The way down to the member.
+  pub(super) way: Way,
+  /// The member at its end, nullable: a union's, a union among them, or the object type that stands
+  /// for an interface.
+  pub(super) member: TyId,
+  /// What stands under it.
+  pub(super) under: Under,
+}
+
+/// What a value of a union or of an interface holds.
+#[derive(Clone, Copy)]
+pub(super) enum Under {
+  /// `Impl`: nothing, and the type's own default is meant.
+  Own,
+  /// `Impl(…)`: this node, against the type.
+  Value(u32),
+  /// `Impl { … }`, for an interface alone: the literal itself, against the type: a second row for
+  /// the one node.
+  Fields(ObjectClass),
+  /// The node itself, against the member's non-null type, its head read.
+  Same,
+}
+
+/// An object type that stands for an interface.
+#[derive(Clone, Copy)]
+struct ObjectType {
+  /// Its definition.
+  def: DefId,
+  /// The type, nullable.
+  member: TyId,
+}
+
+/// A typed form: its head, and its fields' rows when it writes them.
+#[derive(Clone, Copy)]
+struct Form {
+  /// The head's row.
+  head: u32,
+  /// The first of its fields' rows, for a typed object.
+  fields: Option<u32>,
+}
+
 /// What an object literal is made against: [`Class::Object`]'s payload.
 #[derive(Clone, Copy)]
 pub(super) struct ObjectClass {
@@ -142,6 +237,230 @@ impl Coercion<'_, '_, '_> {
   /// value acts on this answer, and reads no raw kind of its own to decide it.
   pub(super) fn classify(&mut self, at: At) -> Class {
     self.classified(at).unwrap_or_else(Class::Stopped)
+  }
+
+  /// What the typed form `form` of `tree` becomes against its type: a type written before a value
+  /// says what the value is, and converts nothing.
+  fn typed_form(&mut self, at: At, tree: RawTree, form: Form) -> Result<Class, Stop> {
+    let At {
+      node,
+      read,
+      ty,
+      forbid,
+      ..
+    } = at;
+    // Where no value is taken a rule says what is wrong with the type, and nothing is added.
+    let Some(ty) = ty else {
+      return Ok(Class::NoValue);
+    };
+    if !self.takes_value(Some(ty), tree.leans)? {
+      return Ok(Class::NoValue);
+    }
+    let Some(RawHead { names, .. }) = self.raw.heads.get(form.head as usize).copied() else {
+      return Ok(Class::Refused);
+    };
+    let written = match names {
+      HeadName::Type => self.head_ty(form.head, read)?,
+      HeadName::Constant | HeadName::Module | HeadName::Nothing => None,
+    };
+    if written.is_some_and(|written: TyId| !self.builder.ty_closed(written)) {
+      debug_assert!(
+        self.is_env_open(read),
+        "a type that names a type parameter is read where nothing says what that is"
+      );
+      return Ok(Class::NoValue);
+    }
+    let same = written.filter(|&written: &TyId| self.same_type(written, ty));
+    if let (Some(Shape::List(element)), None) = (self.builder.ty_shape(ty), same) {
+      return Ok(Class::Lone(element));
+    }
+    if let Some(same) = same {
+      return Ok(match form.fields {
+        None => Class::Ascribed(Ascribed {
+          inner: node.saturating_add(1),
+          forbid: if self.builder.ty_non_null(same) && forbid.is_nothing() {
+            Forbid::NonNull
+          } else {
+            forbid
+          },
+        }),
+        Some(first) => match self.named_base(ty, tree.leans)? {
+          Some(Base::Object(def)) => Class::Object(ObjectClass { def, first }),
+          Some(Base::Kept) => Class::Leaf(Base::Kept),
+          // No node is inside to hand on: the literal's own member is chosen.
+          Some(Base::Union) => self.chosen(node, ty, read),
+          _ => Class::Unfit(Why::Kind),
+        },
+      });
+    }
+    match names {
+      HeadName::Constant | HeadName::Module => return Ok(Class::Unfit(Why::Head(form.head))),
+      HeadName::Nothing => return Ok(Class::Unfit(Why::Nameless(form.head))),
+      HeadName::Type => {}
+    }
+    // What did not resolve, or could not be built, was said where it is written.
+    let Some(written) = written
+      .filter(|&written: &TyId| !matches!(self.builder.ty_shape(written), Some(Shape::Unresolved)))
+    else {
+      return Ok(Class::Refused);
+    };
+    if self.is_union(ty) {
+      return Ok(match self.stands_in(written, ty)? {
+        Stand::Nowhere => Class::Unfit(Why::Ascription(written)),
+        Stand::Tie(first) => Class::Unfit(Why::Tie(Tie {
+          union: ty,
+          first,
+          exact: true,
+        })),
+        Stand::At(StandAt { way, member }) => Class::Variant(Variant {
+          way,
+          member,
+          under: match form.fields {
+            None => Under::Value(node.saturating_add(1)),
+            Some(_) => Under::Same,
+          },
+        }),
+      });
+    }
+    if self.is_interface(ty)
+      && let Some(ObjectType { def, member }) = self.stands_for(written, ty)?
+    {
+      return Ok(Class::Variant(Variant {
+        way: Way {
+          last: None,
+          steps: 0,
+          implements: Some(member),
+        },
+        member,
+        under: match form.fields {
+          None => Under::Value(node.saturating_add(1)),
+          Some(first) => Under::Fields(ObjectClass { def, first }),
+        },
+      }));
+    }
+    Ok(Class::Unfit(Why::Ascription(written)))
+  }
+
+  /// What `kind`, a node of `tree` that is no typed form and names no constant, becomes against
+  /// `ty`, an interface in a tree that leans on types' defaults: `null` by the type's `!`, and a
+  /// path that names an object type that implements it that type's own default.
+  ///
+  /// In a `trial` the path is asked in silence. What names no type that stands for the interface is
+  /// then no value of it, whatever else is wrong with it: the next member is tried, and what is
+  /// wrong is said where the value is made.
+  ///
+  /// The bare name of a type parameter is the argument given for it: the parameter's own
+  /// instantiation makes that type, so nothing is listed.
+  fn at_interface(
+    &mut self,
+    at: At,
+    kind: RawKind,
+    ty: TyId,
+    tree: RawTree,
+  ) -> Result<Class, Stop> {
+    let At {
+      node, read, trial, ..
+    } = at;
+    let row = match kind {
+      RawKind::Null if self.builder.ty_non_null(ty) => return Ok(Class::NotNull),
+      RawKind::Null => return Ok(Class::Null),
+      RawKind::Path(row) => row,
+      _ => return Ok(Class::Unfit(Why::Kind)),
+    };
+    if let Some(argument) = self.path_argument(node, read) {
+      if !self.builder.ty_closed(argument) {
+        return Ok(Class::NoValue);
+      }
+      return Ok(match self.stands_for(argument, ty)? {
+        Some(ObjectType { member, .. }) => Class::Variant(Variant {
+          way: Way {
+            last: None,
+            steps: 0,
+            implements: Some(member),
+          },
+          member,
+          under: Under::Own,
+        }),
+        None => Class::Unfit(Why::Kind),
+      });
+    }
+    let named = if trial {
+      match self.silent_type(row, tree)? {
+        Some(named) => named,
+        None => return Ok(Class::Unfit(Why::Kind)),
+      }
+    } else {
+      // Under a bare type parameter the name may be right for another type argument, so one that is
+      // no object type that implements this one is refused as a value that does not fit is, and
+      // nothing is said at the name.
+      if self.paths.is_bare(row) {
+        let stands = match self.silent_type(row, tree)? {
+          Some(named) => self.stands_for(named.ty, ty)?.is_some(),
+          None => false,
+        };
+        if !stands {
+          return Ok(Class::Unfit(Why::Kind));
+        }
+      }
+      match self.path_type(row, tree, Wanting::Object) {
+        PathNames::Type(named) => named,
+        PathNames::Other => return Ok(Class::Unfit(Why::Kind)),
+        PathNames::Refused => return Ok(Class::Refused),
+        PathNames::Stopped(stop) => return Err(stop),
+      }
+    };
+    let Some(ObjectType { member, .. }) = self.stands_for(named.ty, ty)? else {
+      return Ok(Class::Unfit(Why::Kind));
+    };
+    if !trial {
+      self.list_path(row, tree, named);
+    }
+    Ok(Class::Variant(Variant {
+      way: Way {
+        last: None,
+        steps: 0,
+        implements: Some(member),
+      },
+      member,
+      under: Under::Own,
+    }))
+  }
+
+  /// `written`, when it is an object type that implements the interface `ty`.
+  fn stands_for(&mut self, written: TyId, ty: TyId) -> Result<Option<ObjectType>, Stop> {
+    let (Some(Shape::Named(def)), Some(Shape::Named(interface))) =
+      (self.builder.ty_shape(written), self.builder.ty_shape(ty))
+    else {
+      return Ok(None);
+    };
+    if self.builder.def_kind(def) != Some(DefKind::Object) {
+      return Ok(None);
+    }
+    let member = self.nullable(written, def);
+    let interface = self.nullable(ty, interface);
+    Ok(
+      self
+        .implements(member, interface)?
+        .then_some(ObjectType { def, member }),
+    )
+  }
+
+  /// Whether `ty` is a closed interface type.
+  fn is_interface(&self, ty: TyId) -> bool {
+    self.builder.ty_closed(ty)
+      && matches!(
+        self.builder.ty_shape(ty),
+        Some(Shape::Named(def)) if self.builder.def_kind(def) == Some(DefKind::Interface)
+      )
+  }
+
+  /// What the closed type `ty` takes when it is a named one, in a tree that leans on types'
+  /// defaults when `leans`.
+  pub(super) fn named_base(&mut self, ty: TyId, leans: bool) -> Result<Option<Base>, Stop> {
+    match self.builder.ty_shape(ty) {
+      Some(Shape::Named(def)) => self.base(def, ty, leans),
+      _ => Ok(None),
+    }
   }
 
   /// Why the node of `at` may not stand where it does, when what it is given for forbids `null`

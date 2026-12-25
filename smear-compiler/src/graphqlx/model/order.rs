@@ -24,7 +24,11 @@
 //!    subscription; then its applications.
 //!
 //! A type occurrence is followed by its arguments, or by its element. A list or a set is followed
-//! by its elements, a map by each key and then its value, and an object by each entry's value.
+//! by its elements, a map by each key and then its value, an object by each entry's value, and an
+//! interface's or a union's value by the value it holds.
+//!
+//! A type a value writes is reached with the value, before what the value holds, and numbered
+//! apart: those occurrences come after every other, in the order of the values.
 
 use core::cmp::Ordering;
 use std::{vec, vec::Vec};
@@ -46,6 +50,7 @@ use super::{
     ModuleRow, NO_EXPR, PackageRow, Run, UNSET_MODULE, UNSET_TY, VALUE_LIST, VALUE_MAP,
     VALUE_OBJECT, VALUE_SET, VALUE_VARIANT, ValueRow,
   },
+  value::VariantValue,
 };
 
 /// Checks the order of every table of `model`, and that the walk reaches every occurrence in id
@@ -466,7 +471,17 @@ fn lists(model: &Model) {
 /// The walk of this module's header, reaching every type occurrence, value, application and
 /// member application exactly once and in id order.
 fn walk(model: &Model) {
-  let mut cursor = Cursor::default();
+  let mut cursor = Cursor {
+    typed: model
+      .values
+      .iter()
+      .find_map(|row: &ValueRow| row.typed)
+      .map_or(dense(model.type_exprs.len()), |typed: TypeExprId| {
+        typed.get()
+      }),
+    ..Cursor::default()
+  };
+  let typed_from = cursor.typed;
   for def in &model.defs {
     for param in def.type_params.of(&model.type_params) {
       if let Some(default) = param.default {
@@ -527,9 +542,13 @@ fn walk(model: &Model) {
   }
 
   assert_eq!(
-    cursor.type_exprs as usize,
+    cursor.type_exprs, typed_from,
+    "the walk reaches every type occurrence no value writes"
+  );
+  assert_eq!(
+    cursor.typed as usize,
     model.type_exprs.len(),
-    "the walk reaches every type occurrence"
+    "the walk reaches every type occurrence a value writes"
   );
   assert_eq!(
     cursor.values as usize,
@@ -613,6 +632,8 @@ fn types(model: &Model) {
 #[derive(Default)]
 struct Cursor {
   type_exprs: u32,
+  /// The next type occurrence that a value writes.
+  typed: u32,
   values: u32,
   applications: u32,
   /// The next entry of the member-application pool.
@@ -622,20 +643,27 @@ struct Cursor {
 impl Cursor {
   /// Reaches the type occurrence `root`, then every occurrence it nests, in pre-order.
   fn type_expr(&mut self, model: &Model, root: TypeExprId) {
+    self.type_exprs = Self::occurrences(model, root, self.type_exprs);
+  }
+
+  /// Reaches the type occurrence `root`, whose id is `next`, then every occurrence it nests, in
+  /// pre-order: the id after them.
+  fn occurrences(model: &Model, root: TypeExprId, mut next: u32) -> u32 {
     let mut stack: Vec<TypeExprId> = vec![root];
     while let Some(id) = stack.pop() {
       assert_eq!(
         id.get(),
-        self.type_exprs,
+        next,
         "type occurrences are appended in the walk's order"
       );
-      self.type_exprs += 1;
+      next += 1;
       let row = &model.type_exprs[id.get() as usize];
       if row.shape == KIND_LIST {
         stack.push(row.element);
       }
       stack.extend(row.args.of(&model.type_expr_args).iter().rev().copied());
     }
+    next
   }
 
   /// Reaches the value `root`, then every value it holds, in pre-order.
@@ -649,6 +677,9 @@ impl Cursor {
       );
       self.values += 1;
       let row = &model.values[id.get() as usize];
+      if let Some(typed) = row.typed {
+        self.typed = Self::occurrences(model, typed, self.typed);
+      }
       match row.shape {
         VALUE_LIST | VALUE_SET => {
           stack.extend(row.run.of(&model.value_items).iter().rev().copied());
@@ -663,6 +694,14 @@ impl Cursor {
           for entry in row.run.of(&model.object_entries).iter().rev() {
             stack.push(entry.value);
           }
+        }
+        VALUE_VARIANT => {
+          stack.extend(
+            model
+              .variants
+              .get(row.payload as usize)
+              .and_then(VariantValue::value),
+          );
         }
         _ => {}
       }

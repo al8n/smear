@@ -104,6 +104,8 @@ pub(super) const VALUE_UNRESOLVED: u8 = 12;
 pub(super) const VALUE_BYTES: u8 = 13;
 /// `ValueKind::Char`: `payload` is the character's Unicode scalar value (`u32::from(ch)`).
 pub(super) const VALUE_CHAR: u8 = 14;
+/// `ValueKind::Variant`: `payload` indexes the model's variant table.
+pub(super) const VALUE_VARIANT: u8 = 15;
 
 // Every row type below derives `PartialEq` and none derives `Eq`: a `Model` is compared whole,
 // by its derive, and it holds floats.

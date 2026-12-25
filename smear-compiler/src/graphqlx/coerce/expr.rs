@@ -205,6 +205,19 @@ enum InvalidOperandReason {
   Head(u32),
 }
 
+/// What a head written before an operand, or before a `bytes` list's element, is.
+#[derive(Clone, Copy)]
+pub(super) enum OperandHead {
+  /// This type.
+  Type(TyId),
+  /// The name of a constant or of a module.
+  NoType,
+  /// Nothing, or a type that did not resolve: said elsewhere.
+  Said,
+  /// A type that cannot be built here.
+  Stopped(Stop),
+}
+
 /// Why a literal operand overflowed its type.
 #[derive(Clone, Copy)]
 enum LiteralOverflowWhy {
@@ -397,12 +410,50 @@ impl Coercion<'_, '_, '_> {
       .is_some_and(|f| matches!(f, ExprFail::Silent))
   }
 
+  /// What stopped the type written before an operand, when the stored failure `fail_idx` is that.
+  pub(super) fn expr_stop(&self, fail_idx: u32) -> Option<Stop> {
+    match self.exprs.as_ref()?.fails.get(fail_idx as usize)? {
+      &ExprFail::Head { stop, .. } => Some(stop),
+      _ => None,
+    }
+  }
+
   /// Whether the stored failure `fail_idx` is a limit that stopped the reading, and no refusal of
   /// what was read.
   fn is_expr_stop(&self, fail_idx: u32) -> bool {
     self.is_expr_limit(fail_idx)
       || self.is_expr_value_limit(fail_idx)
       || self.expr_stop(fail_idx).is_some()
+  }
+
+  /// What the head `head`, written before an operand that `read` reads, is.
+  pub(super) fn operand_head(&mut self, head: u32, read: TreeRead) -> OperandHead {
+    let names = self
+      .raw
+      .heads
+      .get(head as usize)
+      .map(|head: &RawHead| head.names);
+    match names {
+      Some(HeadName::Type) => {}
+      Some(HeadName::Constant | HeadName::Module) => return OperandHead::NoType,
+      Some(HeadName::Nothing) | None => return OperandHead::Said,
+    }
+    match self.head_ty(head, read) {
+      Err(stop) => OperandHead::Stopped(stop),
+      Ok(Some(ty)) if !matches!(self.builder.ty_shape(ty), Some(Shape::Unresolved)) => {
+        OperandHead::Type(ty)
+      }
+      Ok(_) => OperandHead::Said,
+    }
+  }
+
+  /// Whether `ty` is `core`'s `u8`, in either nullness.
+  pub(super) fn is_u8(&self, ty: TyId) -> bool {
+    matches!(
+      self.builder.ty_shape(ty),
+      Some(Shape::Named(def))
+        if self.primitive(def) == Some(Primitive::Int(IntPrimitive::new(false, 8)))
+    )
   }
 
   /// Nullable `TyId` of `core`'s `u32` primitive, cached for shift right operands.

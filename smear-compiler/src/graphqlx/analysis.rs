@@ -934,21 +934,9 @@ fn finish_with<'a>(
       implement::implement(&declarations, &sources, types, builder, reporter);
     },
   );
-  if builder.arenas_overflowed() {
-    report_arena_limit(
-      false,
-      &mut reporter,
-      Location::entire(sources.package_sources(ROOT).start()),
-    );
-  }
-  bind::bind(&declarations, &sources, &mut builder);
-  implement::implement(
-    &declarations,
-    &sources,
-    &mut types,
-    &mut builder,
-    &mut reporter,
-  );
+  // After the last phase that reads or names an occurrence of a type a value writes by its place,
+  // and before the model is read as a finished one.
+  builder.settle_heads(heads_from);
   tiers::tiers(&declarations, &mut builder);
 
   metered(
