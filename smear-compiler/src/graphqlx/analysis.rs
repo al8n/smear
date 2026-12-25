@@ -49,7 +49,7 @@ use super::{
 /// every id, which is the question to ask of two analyses of the same packages: [`analyze_with`]
 /// says when two parser layers answer equal ones. It is `PartialEq` and not `Eq` because a float
 /// value is compared as an `f64` is; no literal spells a NaN, so an analysis is equal to itself.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Analysis {
   model: Model,
   diagnostics: Diagnostics,
@@ -59,6 +59,16 @@ pub struct Analysis {
   limits: Limits,
   /// The options it was made under.
   options: Options,
+// Written out, and not derived: what coercion counted of its own work is no part of an analysis, and
+// two that answer alike are equal whatever each took to make.
+impl PartialEq for Analysis {
+  fn eq(&self, other: &Self) -> bool {
+    self.model == other.model
+      && self.diagnostics == other.diagnostics
+      && self.sources == other.sources
+      && self.limits == other.limits
+      && self.options == other.options
+  }
 }
 
 impl Analysis {

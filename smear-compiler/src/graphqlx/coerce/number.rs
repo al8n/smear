@@ -300,6 +300,74 @@ pub(super) fn is_power_of_two(magnitude: &[u8]) -> bool {
   }
 }
 
+/// How many trailing zero bits `magnitude`, little-endian with no trailing zero byte, has: `0` for
+/// zero.
+pub(super) fn trailing_zeros(magnitude: &[u8]) -> u64 {
+  for (index, &byte) in magnitude.iter().enumerate() {
+    if byte != 0 {
+      return (index as u64)
+        .saturating_mul(8)
+        .saturating_add(u64::from(byte.trailing_zeros()));
+    }
+  }
+  0
+}
+
+/// How an exact integer maps to `f32` or `f64` without rounding.
+#[derive(Clone, Copy)]
+pub(super) enum ExactFloat {
+  /// Representable exactly; for `f32`, the `f32` widened to `f64`.
+  Exact(f64),
+  /// Within the target float type's finite range, but cannot be represented without rounding.
+  Inexact,
+  /// Outside the target float type's finite range.
+  OutOfRange,
+}
+
+/// Tests whether an integer (below zero when `negative`, with little-endian `magnitude`) is
+/// exactly representable in `f32` (`single == true`) or `f64` (`single == false`).
+pub(super) fn exact_int_float(negative: bool, magnitude: &[u8], single: bool) -> ExactFloat {
+  if magnitude.is_empty() {
+    return ExactFloat::Exact(0.0);
+  }
+  let bits = bit_length(magnitude);
+  let tz = trailing_zeros(magnitude);
+  let sig_bits = bits.saturating_sub(tz);
+  let (max_bits, prec) = if single {
+    (128u64, 24u64)
+  } else {
+    (1024u64, 53u64)
+  };
+  if bits <= max_bits && sig_bits <= prec {
+    let read = magnitude_float(negative, magnitude);
+    return if single {
+      match read.single {
+        Some(value) => ExactFloat::Exact(f64::from(value)),
+        None => ExactFloat::OutOfRange,
+      }
+    } else {
+      match read.value {
+        Some(value) => ExactFloat::Exact(value),
+        None => ExactFloat::OutOfRange,
+      }
+    };
+  }
+  if bits > max_bits.saturating_add(1) {
+    return ExactFloat::OutOfRange;
+  }
+  let read = magnitude_float(negative, magnitude);
+  let in_range = if single {
+    read.single.is_some()
+  } else {
+    read.value.is_some()
+  };
+  if in_range {
+    ExactFloat::Inexact
+  } else {
+    ExactFloat::OutOfRange
+  }
+}
+
 /// Whether an integer, below zero when `negative`, whose magnitude is `bits` long and a power of two
 /// when `power`, is in the range of the integer `width` bits wide, signed when `signed`. Zero is in
 /// every range. Any other value fits `uN` when it is not negative and at most `N` bits long, and
