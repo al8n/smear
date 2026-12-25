@@ -17,7 +17,7 @@
 //! through the graph, which reads the views alone. Its crate-private names are smear's wording
 //! alone, the excerpt a message quotes a name through and the kind's title, and the graph's.
 
-use std::{format, string::String, vec::Vec};
+use std::{collections::BTreeMap, format, string::String, vec::Vec};
 
 use tokora::diagnostic::Location;
 
@@ -139,6 +139,13 @@ const HELD: &str = "this default holds a type argument that wraps a type paramet
 pub struct UnboundedInstantiation {
   /// What the last `begin` found of each type, by id.
   types: Vec<Found>,
+  /// The definitions the last `begin` found to grow, in id order: each is reported where the growth
+  /// is written. `None` when its graph was not built, and the rule says nothing.
+  defs: Option<Vec<DefId>>,
+  /// Memoized innermost non-list `TyId` under list wrappers for expanded alias types.
+  peeled: BTreeMap<TyId, TyId>,
+  /// Scratch trail for memoizing shared list suffixes in `peeled`.
+  list_trail: Vec<TyId>,
 }
 
 impl UnboundedInstantiation {
@@ -146,7 +153,39 @@ impl UnboundedInstantiation {
   /// many walks.
   #[inline]
   pub const fn new() -> Self {
-    Self { types: Vec::new() }
+    Self {
+      types: Vec::new(),
+      defs: None,
+      peeled: BTreeMap::new(),
+      list_trail: Vec::new(),
+    }
+  }
+
+  /// Strips all leading list wrappers from `root`, memoizing every visited list suffix so shared
+  /// list alias chains are walked once.
+  fn peel_lists(&mut self, model: &Model, root: TyId) -> TyId {
+    if let Some(&known) = self.peeled.get(&root) {
+      return known;
+    }
+    self.list_trail.clear();
+    let mut cur = root;
+    let inner = loop {
+      if let Some(&known) = self.peeled.get(&cur) {
+        break known;
+      }
+      match model.ty(cur).kind() {
+        TyKind::List(element) => {
+          self.list_trail.push(cur);
+          cur = element;
+        }
+        _ => break cur,
+      }
+    };
+    for &visited in &self.list_trail {
+      self.peeled.insert(visited, inner);
+    }
+    self.peeled.insert(root, inner);
+    inner
   }
 
   /// What the rule's `begin` finds over `model`, whose files `sources` holds: the graph, with its
@@ -177,6 +216,9 @@ impl core::fmt::Debug for UnboundedInstantiation {
 impl Visitor for UnboundedInstantiation {
   fn begin(&mut self, cx: &mut Cx<'_>) {
     self.types = Vec::new();
+    self.defs = None;
+    self.peeled = BTreeMap::new();
+    self.list_trail = Vec::new();
     // Only a model of tens of gigabytes has more nodes than a `u32` numbers: the rule then keeps
     // nothing, and says nothing in this walk.
     if let Ok(grown) = Self::graph(cx.model(), cx.sources()) {
@@ -193,7 +235,18 @@ impl Visitor for UnboundedInstantiation {
     }
     let model = cx.model();
     let occurrence = model.type_expr(ty);
-    let own = occurrence.ty();
+    let mut own = occurrence.ty();
+    let Some(&mut_found) = self.types.get(own.get() as usize) else {
+      return;
+    };
+    if !mut_found.holds {
+      return;
+    }
+    let from_alias = matches!(occurrence.kind(), TypeExprKind::Alias(_));
+    if from_alias {
+      // An alias may wrap a growing instantiation in lists (e.g. `type Wrap<T> = [Nest<[T]>]`).
+      own = self.peel_lists(model, own);
+    }
     let Some(&found) = self.types.get(own.get() as usize) else {
       return;
     };
@@ -204,18 +257,29 @@ impl Visitor for UnboundedInstantiation {
     let TyKind::Named(NamedTy { def, .. }) = model.ty(own).kind() else {
       return;
     };
-    // An occurrence whose own type is a named type is a named occurrence.
     let written: &[TypeExprId] = match occurrence.kind() {
-      TypeExprKind::Named(NamedTypeExpr { args, .. }) => args,
+      TypeExprKind::Named(NamedTypeExpr { args, .. })
+      | TypeExprKind::Alias(AliasTypeExpr { args, .. }) => args,
       TypeExprKind::Param(_) | TypeExprKind::List(_) | TypeExprKind::Unresolved => &[],
     };
+    if from_alias
+      && written
+        .iter()
+        .any(|argument: &TypeExprId| holds(&self.types, model.type_expr(*argument).ty()))
+    {
+      return;
+    }
     let name = Excerpt(model.def(def).name().as_bytes());
     if found.marked {
-      let label = match written.get(found.index as usize) {
-        Some(&argument) => Some((model.type_expr(argument).location(), WRITTEN)),
-        None => found
-          .default
-          .map(|default: TypeExprId| (model.type_expr(default).location(), FILLED)),
+      let label = if from_alias {
+        None
+      } else {
+        match written.get(found.index as usize) {
+          Some(&argument) => Some((model.type_expr(argument).location(), WRITTEN)),
+          None => found
+            .default
+            .map(|default: TypeExprId| (model.type_expr(default).location(), FILLED)),
+        }
       };
       let message = format!("an instantiation of `{name}` that grows without end");
       let help = format!(
@@ -233,18 +297,33 @@ impl Visitor for UnboundedInstantiation {
     {
       return;
     }
-    let label = found
-      .default
-      .map(|default: TypeExprId| (model.type_expr(default).location(), HELD));
-    let message = format!("an instantiation of `{name}` whose default grows without end");
-    // Not the marked case's help: the growth is an instantiation the default holds, which need not
-    // be of this occurrence's definition, and the argument that holds it is one the occurrence
-    // leaves out.
-    let help = format!(
-      "this occurrence leaves out a type argument of `{name}` whose default holds an instantiation \
-       that grows without end, so a backend that makes one copy per instantiation cannot finish; \
-       write the type argument the default fills, or change the default"
-    );
+    let (label, message, help) = if from_alias {
+      (
+        None,
+        format!("an instantiation of `{name}` that grows without end"),
+        format!(
+          "this type alias expands to an instantiation of `{name}` that grows without end, so a \
+           backend that makes one copy per instantiation cannot finish; pass the type parameter \
+           itself, or a type that names none"
+        ),
+      )
+    } else {
+      (
+        found
+          .default
+          .map(|default: TypeExprId| (model.type_expr(default).location(), HELD)),
+        format!("an instantiation of `{name}` whose default grows without end"),
+        // Not the marked case's help: the growth is an instantiation the default holds, which need
+        // not be of this occurrence's definition, and the argument that holds it is one the
+        // occurrence leaves out.
+        format!(
+          "this occurrence leaves out a type argument of `{name}` whose default holds an \
+           instantiation that grows without end, so a backend that makes one copy per \
+           instantiation cannot finish; write the type argument the default fills, or change the \
+           default"
+        ),
+      )
+    };
     report(cx, occurrence.location(), message, help, label);
   }
 

@@ -1336,6 +1336,16 @@ impl Fits {
           TypeExprKind::Named(NamedTypeExpr { args: given, .. }) => {
             given.get(index as usize).copied()
           }
+          // An alias writes arguments to the alias, not to the expanded definition: the way stops
+          // at the alias occurrence and is not filled from a default of the expanded definition.
+          TypeExprKind::Alias(_) => {
+            return Check::Answer(Some(Misfit {
+              leaf: way.leaf,
+              through: way.through,
+              at: Some(occurrence),
+              filled: None,
+            }));
+          }
           _ => None,
         };
         if let Some(child) = child {
@@ -1576,6 +1586,29 @@ impl<V: Copy> Derived<V> {
       }
     }
     self.judged.insert(key, found);
+  /// The first failure, by `judge`, among the types an occurrence of the type alias `alias`, of
+  /// `model`, that writes the arguments `written` and has the type `ty` makes: `ty`, then what it
+  /// holds, in order, down to the next type an occurrence has as its own. `None` when none fails;
+  /// when the occurrence makes nothing, an argument of its own or a closed type of the alias's
+  /// definition being its whole type; and when `judge` refuses the type it makes as the definition
+  /// writes it, a mistake reported there, which each use would repeat.
+  pub(crate) fn alias_verdict(
+    &mut self,
+    model: &Model,
+    alias: DefId,
+    ty: TyId,
+    written: &[TypeExprId],
+    mut judge: impl FnMut(TyId) -> Option<V>,
+  ) -> Option<(TyId, V)> {
+    let open = self.origins.made(model, alias, dense(written.len()))?;
+    // A refused default alone silences nothing: the expansion may discard it, and it may leave its
+    // mistake to this very use. What the definition writes here is part of what the use makes.
+    if self.under(model, open, Look::Default, &mut judge).is_some() {
+      return None;
+    }
+    self.whole(model, ty, Look::Fill, &mut judge)
+  }
+
     found
   }
 
@@ -1770,13 +1803,14 @@ pub(crate) struct DerivedFill {
 }
 
 /// Who takes the argument at `slot` of the type `ty`, of `model`, of an occurrence or an
-/// application that writes the type arguments `written` and is written at `whole`; or, when
-/// `derived` is the slot of `ty` a default fills and the type that fill derives, the argument at
-/// `slot` of that type. A directive is named with its `@`.
+/// application that writes the type arguments `written` (or `None` when `ty` comes from expanding
+/// a type alias) and is written at `whole`; or, when `derived` is the slot of `ty` a default fills
+/// and the type that fill derives, the argument at `slot` of that type. A directive is named with
+/// its `@`.
 pub(crate) fn taking(
   model: &Model,
   ty: TyId,
-  written: &[TypeExprId],
+  written: Option<&[TypeExprId]>,
   whole: Location,
   slot: u32,
   derived: Option<DerivedFill>,
@@ -1796,25 +1830,35 @@ pub(crate) fn taking(
   }) = derived
   else {
     let argument = *args.get(slot as usize)?;
-    return Some(match written.get(slot as usize) {
-      Some(given) => Taking {
-        def,
-        slot,
-        argument,
-        lead: format!("`{sign}{definition}` takes"),
-        at: model.type_expr(*given).location(),
-        filled: None,
-      },
+    return Some(match written {
       None => Taking {
         def,
         slot,
         argument,
-        lead: format!(
-          "`{sign}{definition}` takes, from the default of `{}`,",
-          Excerpt(parameter(model, def, slot).as_bytes())
-        ),
+        lead: format!("`{sign}{definition}` takes"),
         at: whole,
-        filled: default_of(model, def, slot),
+        filled: None,
+      },
+      Some(written) => match written.get(slot as usize) {
+        Some(given) => Taking {
+          def,
+          slot,
+          argument,
+          lead: format!("`{sign}{definition}` takes"),
+          at: model.type_expr(*given).location(),
+          filled: None,
+        },
+        None => Taking {
+          def,
+          slot,
+          argument,
+          lead: format!(
+            "`{sign}{definition}` takes, from the default of `{}`,",
+            Excerpt(parameter(model, def, slot).as_bytes())
+          ),
+          at: whole,
+          filled: default_of(model, def, slot),
+        },
       },
     });
   };

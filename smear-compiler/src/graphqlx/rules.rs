@@ -70,6 +70,7 @@
 //! graph of `types::growth`, which reads the public views alone: the graph the analysis builds once
 //! after instantiation, so that the rule and `Def::grows` read one fact.
 
+mod alias_misuse;
 mod circular_input_field;
 mod collection_arity;
 mod deprecated_required;
@@ -106,8 +107,8 @@ mod union_member_not_object;
 mod unsupported_directive_location;
 
 use self::{
-  circular_input_field::CircularInputField, collection_arity::CollectionArity,
-  deprecated_required::DeprecatedRequired,
+  alias_misuse::AliasMisuse, circular_input_field::CircularInputField,
+  collection_arity::CollectionArity, deprecated_required::DeprecatedRequired,
   duplicate_directive_argument_use::DuplicateDirectiveArgumentUse,
   duplicate_directive_use::DuplicateDirectiveUse, duplicate_member::DuplicateMember,
   duplicate_schema_definition::DuplicateSchemaDefinition,
@@ -529,6 +530,7 @@ rule_set! {
       super::code::schema::CIRCULAR_NON_NULL_INPUT_FIELD,
       super::code::schema::CIRCULAR_ONE_OF_INPUT_FIELD,
     ],
+    alias_misuse: AliasMisuse => [super::DiagnosticKind::AliasMisuse.code()],
   }
 }
 
