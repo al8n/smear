@@ -892,13 +892,9 @@ if [ "$want_wall" -eq 1 ]; then
   echo
   echo "perf: === wall clock ==="
 
-  # THE HEAP STAYS WITH THE PROCESS, ON BOTH SIDES. A row releases its whole result in every
-  # iteration, and glibc then gives the end of its heap back to the kernel, unless a small block in
-  # the allocator's cache happens to lie there. The next iteration faults every page in again: for
-  # a result of 12 MB, 1,800 faults and a quarter of the time. Which side pays that depends on
-  # where one small block lies and not on what the library does, so neither side may. The first
-  # setting keeps the heap. The second takes large blocks from it too, instead of mapping each on
-  # its own. Another allocator reads neither.
+  # THE HEAP STAYS WITH THE PROCESS. glibc gives the free end of its heap back to the kernel after an
+  # iteration, on one side and not on the other, as small blocks happen to lie, and the next iteration
+  # faults the pages in again: 1,800 for a result of 12 MB, a quarter of its time. So both keep it.
   keep_heap=(env MALLOC_TRIM_THRESHOLD_=4294967296 MALLOC_MMAP_THRESHOLD_=33554432)
 
   base_files=""
@@ -922,6 +918,26 @@ if [ "$want_wall" -eq 1 ]; then
     --accept-file "$PERF_WORK/accept.txt" \
     --summary "$PERF_WORK/summary.md" \
     --outcome "$PERF_WORK/wall.outcome" || status=1
+
+  # A user's program meets glibc's own rule, so the parse rows are read under it too, and shown.
+  "$wall_base" --rounds 2 --json "$PERF_WORK/base.own-heap.json" > /dev/null
+  "$wall_head" --rounds 2 --json "$PERF_WORK/head.own-heap.json" > /dev/null
+  python3 - "$PERF_WORK" "$base_files" "$head_files" <<'NOTE' | tee -a "$PERF_WORK/summary.md"
+import json, sys
+work, *kept = sys.argv[1:]
+read = lambda path: json.load(open(path))["workloads"]
+sides = [([read(p) for p in files.split(",")], read(f"{work}/{side}.own-heap.json"))
+         for side, files in zip(("base", "head"), kept)]
+print("\nThe parse rows at their larger size, ms an iteration. With the heap given back by the C")
+print("library's own rule a row may pay for its pages in every iteration; nothing is gated here.\n")
+print("| workload | base, heap kept | base, own rule | head, heap kept | head, own rule |")
+print("|---|--:|--:|--:|--:|")
+for name, row in sides[0][1].items():
+    if name.startswith("parse_"):
+        cells = [f"{ns / 1e6:.3f}" for rounds, own in sides
+                 for ns in (min(r[name]["hi"] for r in rounds), own[name]["hi"])]
+        print(f"| {name} | " + " | ".join(cells) + " |")
+NOTE
 fi
 
 if [ "$want_icount" -eq 1 ]; then
