@@ -15,9 +15,9 @@
 //! `smear::graphqlx::typeref-misuse`.
 //!
 //! And an argument of a field, which an operation sets, is refused when a value of its type can
-//! hold an input field of type `TypeRef`, under lists alone: through lists, collections' arguments
-//! and input objects, each input object's arguments that a value of it holds, which its input
-//! fields alone say, over every package's input objects together, so that the root package's
+//! hold an input field of type `TypeRef`, under lists alone: through lists, collections' arguments,
+//! unions and input objects, each of their arguments that a value of it holds, which an input
+//! object's fields and a union's members alone say, over every package's definitions together, so that the root package's
 //! argument of a dependency's input object that only the dependency's directives take is refused
 //! in the root package. It is reported at the argument's type, labelled at the field of type
 //! `TypeRef` a value can reach first, under the same code. A scalar that is no collection hides its
