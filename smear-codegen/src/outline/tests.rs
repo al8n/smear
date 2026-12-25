@@ -3,7 +3,8 @@ use syn::parse_quote;
 use tokora::diagnostic::{Diagnose, Location};
 
 use crate::{
-  Base, CodegenOptions, DiagnosticKind, GenCx, Generator, HeldType, Item, Items, Output, Plan,
+  ArgumentOptions, Base, CodegenOptions, DiagnosticKind, GenCx, Generator, HeldType, Item, Items,
+  Output, Plan,
   steps::counted,
   test_support::{analyze, analyze_with_base, begin_run, generate, run_with},
   tree,
@@ -305,4 +306,44 @@ fn a_left_out_member_past_the_ceiling_is_no_error() {
   let (output, steps) = counted(|| planned(&analysis, &[], &["Q.v"]));
   silent(&output);
   assert!(steps < 16 * MAX_TYPES as usize, "{steps} steps");
+}
+
+/// The run of the base over `analysis` with a struct for the arguments of each field, that skips `skipped`
+/// and leaves `left_out` out.
+fn with_arguments(analysis: &Analysis, skipped: &[&str], left_out: &[&str]) -> Output {
+  let model = analysis.model();
+  let mut plan = Plan::new(analysis);
+  for name in skipped {
+    plan.skip(def(model, name));
+  }
+  for path in left_out {
+    plan.leave_out(member(model, path));
+  }
+  let options = waive_query_root().with_arguments(Some(ArgumentOptions::new()));
+  run_with(&Base::new(options), plan, &[], analysis)
+}
+
+#[test]
+fn a_field_left_out_keeps_its_arguments() {
+  let analysis = one("type User { id: ID!  URLPath(first: Int! = 10): Int! }\n");
+  let whole = with_arguments(&analysis, &[], &[]);
+  let left = with_arguments(&analysis, &[], &["User.URLPath"]);
+  // The struct of the arguments is behind the type's items, and the last of the file.
+  let docs = "/// The arguments of `User.URLPath`.";
+  let (user, arguments) = silent(&left).split_once(docs).expect("the struct");
+  assert!(!user.contains("url_path"), "{user}");
+  let (whole_user, whole_arguments) = silent(&whole).split_once(docs).expect("the struct");
+  assert!(whole_user.contains("url_path"), "{whole_user}");
+  assert!(
+    arguments.contains("pub struct UserURLPathArgs"),
+    "{arguments}"
+  );
+  assert_eq!(arguments, whole_arguments);
+}
+
+#[test]
+fn a_skipped_type_has_no_arguments() {
+  let analysis = one("type User { id: ID!  URLPath(first: Int! = 10): Int! }\n");
+  let output = with_arguments(&analysis, &["User"], &[]);
+  assert!(!silent(&output).contains("UserURLPathArgs"));
 }

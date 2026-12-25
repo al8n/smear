@@ -7,7 +7,8 @@ use tokora::diagnostic::Diagnose;
 
 use super::MAX_TYPES;
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Output,
+  ArgumentOptions, Base, CodegenOptions, DiagnosticKind, GenCx, Generator, HeldType, Items, Output,
+  Plan,
   fragment::LIMIT,
   test_support::{analyze, generate, generate_with, run_with},
 };
@@ -186,4 +187,22 @@ fn a_type_as_deep_as_the_stack_is_sized_for_is_written_and_one_level_more_is_not
       "more than 256 levels deep",
     );
   });
+}
+
+#[test]
+fn an_argument_past_the_ceiling_is_refused_where_a_struct_holds_it() {
+  let text = format!(
+    "input F<T, A = T, B = T> {{ v: T }}\ntype Q {{ f(in: {}Int{}): Int }}\n",
+    "F<".repeat(8),
+    ">".repeat(8)
+  );
+  let analysis = analyze(&[("schema.graphqlx", &text)]);
+  let options = waive_query_root().with_arguments(Some(ArgumentOptions::new()));
+  refused(
+    &generate(&analysis, &options),
+    text.find("F<F<").expect("the argument's type"),
+    "more than 1024 Rust types",
+  );
+  let output = generate(&analysis, &waive_query_root());
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
 }

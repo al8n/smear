@@ -7,8 +7,8 @@ use tokora::diagnostic::Diagnose;
 
 use super::{as_written, is_camel_case, snake, upper_camel};
 use crate::{
-  CodegenOptions, DiagnosticKind,
-  test_support::{analyze, analyze_with_base, begin},
+  ArgumentOptions, Base, CodegenOptions, DiagnosticKind, Plan,
+  test_support::{analyze, analyze_with_base, begin, begin_run, generate, run_with},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -268,4 +268,154 @@ fn a_parse_error_meets_a_type() {
       .count();
     assert_eq!(collisions, expected, "{display}: {reported:#?}");
   }
+}
+
+/// The options that write a struct for the arguments of each field.
+fn with_arguments() -> CodegenOptions {
+  waive_query_root().with_arguments(Some(ArgumentOptions::new()))
+}
+
+#[test]
+fn an_arguments_struct_is_named_by_its_type_and_field() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type User {\n\
+       orders(a: Int): Int\n\
+       first_name(a: Int): Int\n\
+       URLPath(a: Int): Int\n\
+       type(a: Int): Int\n\
+       id: ID\n\
+     }\n\
+     type legacy_kind { items(a: Int): Int }\n",
+  )]);
+  let model = analysis.model();
+  let (tables, reported) = begin(&analysis, &with_arguments());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let name = |tables: &crate::driver::Tables, owner: &str, field: &str| {
+    let owner = def_id(model, &format!("^::app::{owner}"));
+    let name = tables.names().arguments(field_id(model, owner, field));
+    name.map(ToString::to_string)
+  };
+  for (owner, field, expected) in [
+    ("User", "orders", Some("UserOrdersArgs")),
+    ("User", "first_name", Some("UserFirstNameArgs")),
+    ("User", "URLPath", Some("UserURLPathArgs")),
+    ("User", "type", Some("UserTypeArgs")),
+    ("User", "id", None),
+    ("legacy_kind", "items", Some("legacy_kindItemsArgs")),
+  ] {
+    let found = name(&tables, owner, field);
+    assert_eq!(found.as_deref(), expected, "{owner}.{field}");
+  }
+
+  let output = generate(&analysis, &with_arguments());
+  let file = syn::parse_file(output.file().expect("a file")).expect("the file parses");
+  let app = file.items.iter().find_map(|item| match item {
+    syn::Item::Mod(item) => item.content.as_ref(),
+    _ => None,
+  });
+  let (_, items) = app.expect("`pub mod app`");
+  // rustc's rule asks for it on these two names alone.
+  let allowed: Vec<String> = items
+    .iter()
+    .filter_map(|item| match item {
+      syn::Item::Struct(item) => Some(item),
+      _ => None,
+    })
+    .filter(|item| {
+      item.attrs.iter().any(|attr| match &attr.meta {
+        syn::Meta::List(list) => list.tokens.to_string() == "non_camel_case_types",
+        _ => false,
+      })
+    })
+    .map(|item| item.ident.to_string())
+    .collect();
+  assert_eq!(allowed, ["legacy_kind", "legacy_kindItemsArgs"]);
+
+  let input = ArgumentOptions::new().with_suffix("Input");
+  let (tables, _) = begin(&analysis, &waive_query_root().with_arguments(Some(input)));
+  let found = name(&tables, "User", "orders");
+  assert_eq!(found.as_deref(), Some("UserOrdersInput"));
+  let (tables, _) = begin(&analysis, &waive_query_root());
+  assert_eq!(name(&tables, "User", "orders"), None);
+}
+
+/// Asserts that `text` reports one collision, at `at`, with a label at `other`, and that it reports
+/// nothing without the arguments' structs.
+fn collides(text: &str, at: &str, other: &str) {
+  let analysis = analyze(&[("schema.graphqlx", text)]);
+  let output = generate(&analysis, &with_arguments());
+  assert!(output.file().is_none());
+  let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+    panic!("not one report: {:#?}", output.diagnostics());
+  };
+  assert_eq!(report.code(), DiagnosticKind::NameCollision.code());
+  let start = |at: tokora::diagnostic::Location| at.span().map(|span| span.start());
+  assert_eq!(start(report.primary()), text.find(at), "{text}");
+  let labels: Vec<_> = (0..report.labels())
+    .filter_map(|index| report.label(index))
+    .map(|label| start(label.location()))
+    .collect();
+  assert_eq!(labels, [text.find(other)], "{text}");
+  assert!(
+    report
+      .help()
+      .is_some_and(|help| help.contains("ArgumentOptions::with_suffix")),
+    "{report:#?}"
+  );
+  let silent = generate(&analysis, &waive_query_root());
+  assert!(silent.file().is_some(), "{:#?}", silent.diagnostics());
+}
+
+#[test]
+fn a_type_of_that_name_keeps_it() {
+  collides(
+    "type User { orders(a: Int): Int }\ntype UserOrdersArgs { a: Int }\n",
+    "orders(",
+    "UserOrdersArgs",
+  );
+  collides(
+    "type UserOrdersArgs { a: Int }\ntype User { orders(a: Int): Int }\n",
+    "orders(",
+    "UserOrdersArgs",
+  );
+}
+
+#[test]
+fn two_fields_that_make_one_name() {
+  collides(
+    "type User { ordersItems(a: Int): Int }\ntype UserOrders { items(a: Int): Int }\n",
+    "items(",
+    "ordersItems(",
+  );
+}
+
+#[test]
+fn a_rust_name_is_read() {
+  let options = with_arguments();
+  let analysis = analyze_with_base(
+    &[(
+      "schema.graphqlx",
+      "use ^::codegen::rust\n\
+       type User @rust(name: \"Person\") {\n\
+         id: ID\n\
+         orders(a: Int): Int @rust(name: \"purchases\")\n\
+       }\n",
+    )],
+    &options,
+  );
+  let model = analysis.model();
+  let orders = field_id(model, def_id(model, "^::app::User"), "orders");
+  let whole = Plan::new(&analysis);
+  let mut without = Plan::new(&analysis);
+  without.leave_out(orders);
+  for plan in [&whole, &without] {
+    let (tables, reported) = begin_run(&analysis, &options, plan);
+    assert!(reported.is_empty(), "{reported:#?}");
+    let name = tables.names().arguments(orders).expect("a name");
+    assert_eq!(name, "PersonPurchasesArgs");
+  }
+  let output = run_with(&Base::new(options), without, &[], &analysis);
+  let file = output.file().expect("a file");
+  assert!(file.contains("pub struct PersonPurchasesArgs"), "{file}");
 }

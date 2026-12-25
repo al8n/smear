@@ -45,6 +45,7 @@ pub struct CodegenOptions {
   extern_packages: Vec<ExternPackage>,
   derives: Derives,
   interfaces: InterfaceOptions,
+  arguments: Option<ArgumentOptions>,
   span_table: bool,
   defined_at: bool,
   type_facts: Vec<TypeFacts>,
@@ -70,6 +71,7 @@ impl CodegenOptions {
       extern_packages: Vec::new(),
       derives: Derives::new(),
       interfaces: InterfaceOptions::new(),
+      arguments: None,
       span_table: true,
       defined_at: true,
       type_facts: Vec::new(),
@@ -237,6 +239,27 @@ impl CodegenOptions {
   #[must_use]
   pub fn with_interfaces(mut self, interfaces: InterfaceOptions) -> Self {
     self.interfaces = interfaces;
+    self
+  }
+
+  /// What the options say of the structs of fields' arguments. `None` when they say nothing: a plugin
+  /// may still turn these on, so ask [`GenCx::arguments_path`](crate::GenCx::arguments_path) whether
+  /// a field has one.
+  #[inline]
+  pub const fn arguments(&self) -> Option<&ArgumentOptions> {
+    self.arguments.as_ref()
+  }
+
+  /// The same options, writing a struct for the arguments of each field as `arguments` says, or not at
+  /// all.
+  ///
+  /// Each object and each interface that a run writes has one for each of its fields with arguments, one
+  /// that the run's plan leaves out too. It is built as an input object of those fields is. An argument
+  /// that names a type parameter of the type is `smear::codegen::unsupported` in this release. A plugin that
+  /// answers [`needs_arguments`](crate::Plugin::needs_arguments) turns these on by itself.
+  #[must_use]
+  pub fn with_arguments(mut self, arguments: Option<ArgumentOptions>) -> Self {
+    self.arguments = arguments;
     self
   }
 
@@ -1182,7 +1205,7 @@ impl InterfaceOptions {
   /// If `suffix` is not one or more ASCII letters, digits or `_`.
   #[must_use]
   pub fn with_ext_suffix(mut self, suffix: impl Into<String>) -> Self {
-    self.ext = one_suffix(suffix.into(), "with_ext_suffix");
+    self.ext = one_suffix(suffix.into(), "InterfaceOptions::with_ext_suffix");
     self
   }
 
@@ -1199,7 +1222,7 @@ impl InterfaceOptions {
   /// If `suffix` is not one or more ASCII letters, digits or `_`.
   #[must_use]
   pub fn with_value_suffix(mut self, suffix: impl Into<String>) -> Self {
-    self.value = one_suffix(suffix.into(), "with_value_suffix");
+    self.value = one_suffix(suffix.into(), "InterfaceOptions::with_value_suffix");
     self
   }
 }
@@ -1211,7 +1234,46 @@ impl Default for InterfaceOptions {
   }
 }
 
-/// `suffix`, which the setter `setter` was given, once it is checked to go on a name.
+/// How the base names the struct of a field's arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArgumentOptions {
+  suffix: String,
+}
+
+impl ArgumentOptions {
+  /// Named by the suffix `Args`: `UserOrdersArgs` for `User.orders`.
+  pub fn new() -> Self {
+    Self {
+      suffix: String::from("Args"),
+    }
+  }
+
+  /// What follows the type's name and the field's in the struct's.
+  #[inline]
+  pub fn suffix(&self) -> &str {
+    &self.suffix
+  }
+
+  /// The same options, with the structs named by `suffix`.
+  ///
+  /// # Panics
+  ///
+  /// If `suffix` is not one or more ASCII letters, digits or `_`.
+  #[must_use]
+  pub fn with_suffix(mut self, suffix: impl Into<String>) -> Self {
+    self.suffix = one_suffix(suffix.into(), "ArgumentOptions::with_suffix");
+    self
+  }
+}
+
+impl Default for ArgumentOptions {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// `suffix`, which `setter`, a setter with its type, was given, once it is checked to go on a name.
 ///
 /// # Panics
 ///
@@ -1222,7 +1284,7 @@ fn one_suffix(suffix: String, setter: &str) -> String {
       && suffix
         .bytes()
         .all(|byte| byte == b'_' || byte.is_ascii_alphanumeric()),
-    "`InterfaceOptions::{setter}({suffix:?})`: a suffix is one or more ASCII letters, digits or `_`, \
+    "`{setter}({suffix:?})`: a suffix is one or more ASCII letters, digits or `_`, \
      since it ends a Rust name"
   );
   suffix

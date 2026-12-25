@@ -31,6 +31,7 @@ use crate::{
   DiagnosticKind, GenCx, RustType, Shape, TypeInfo,
   kinds::ctor::Start,
   names::methods,
+  outline::Whose,
   rust_type::{Leaf, Lower, MapKind, SetKind},
   tree::Heap,
   types::{

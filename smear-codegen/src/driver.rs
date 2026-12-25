@@ -36,6 +36,7 @@ use crate::{
     places::ThroughInterfaces,
   },
   kinds::{
+    alias, arguments,
     ctor::{Ctors, Defaultable},
     derives_serde, enumeration,
     families::Claims,
@@ -45,8 +46,8 @@ use crate::{
   },
   names::{Names, defined},
   options::DeriveKind,
-  outline::{self, Outline, package_of},
-  plugin::{Added, By, Layouts},
+  outline::{self, Outline, Whose, package_of},
+  plugin::{self, Added, By, Layouts},
   print::{
     self, Emitted,
     parts::{Part, between},
@@ -373,10 +374,12 @@ pub(crate) struct Tables {
   outline: Outline,
   /// Stage 4: the Rust names.
   names: Names,
-  /// The line each definition's item says where it is defined with, when it says so.
-  defined_at: BTreeMap<DefId, String>,
-  /// Each definition's members by their Rust names, without `r#`.
-  by_name: BTreeMap<DefId, ByName>,
+  /// The line each item says where it is defined with, when it says so: a definition's, and the struct of
+  /// a field's arguments.
+  defined_at: BTreeMap<Whose, String>,
+  /// The members of each definition's item, and of the struct of each field's arguments, by their Rust
+  /// names, without `r#`.
+  by_name: BTreeMap<Whose, ByName>,
   /// Stage 5: the tree.
   tree: Tree,
   /// Which types are of a size that is written.
@@ -387,7 +390,8 @@ pub(crate) struct Tables {
   members: Members,
   /// Stage 7: each type parameter default's Rust type.
   param_defaults: BTreeMap<(DefId, u32), RustType>,
-  /// Stage 7: each field and input field's Rust type (with Stage 8 recursion boxes applied).
+  /// Stage 7: the Rust type of each field and input field (with Stage 8 recursion boxes applied), and of
+  /// each argument that a struct holds.
   field_types: BTreeMap<MemberId, RustType>,
   /// Stage 7: the type each member of a union holds.
   union_types: BTreeMap<TypeExprId, RustType>,
@@ -515,40 +519,52 @@ impl Tables {
     &self.names
   }
 
-  /// The line that says where `def` is defined, or `None` when its item says nothing of it.
-  pub(crate) fn defined_at(&self, def: DefId) -> Option<&str> {
-    self.defined_at.get(&def).map(String::as_str)
+  /// The line that says where the definition or the field that `whose` item is of is defined, or `None`
+  /// when the item says nothing of it.
+  pub(crate) fn defined_at(&self, whose: Whose) -> Option<&str> {
+    self.defined_at.get(&whose).map(String::as_str)
   }
 
-  /// Where in the schema the part `name`, of kind `kind`, of `def`'s own item stands: the field or
-  /// variant of that Rust name, or the member a method's name was claimed for. `None` for the item
-  /// itself and for a part that is no member's.
+  /// Whose item the one named `name` is, among those that the hooks of `def` returned; `None` for any other.
+  pub(crate) fn whose(&self, def: DefId, name: &Ident) -> Option<Whose> {
+    if self.rust_name(def) == Some(name) {
+      return Some(Whose::Def(def));
+    }
+    self.names.arguments_named(def, name).map(Whose::Arguments)
+  }
+
+  /// Where in the schema the part `name`, of kind `kind`, of `whose` item stands: the field or variant of
+  /// that Rust name, or the member a method's name was claimed for. `None` for the item itself and for a
+  /// part that is no member's.
   pub(crate) fn member_of(
     &self,
     model: &Model,
-    def: DefId,
+    whose: Whose,
     kind: SpanKind,
     name: &str,
   ) -> Option<Location> {
     if kind == SpanKind::Method {
-      return self.claims.method_at(def, name);
+      return self.claims.method_at(whose, 0, name);
     }
     if kind == SpanKind::Variant
-      && let Some(&member) = self.by_name.get(&def).and_then(|by| by.union.get(name))
+      && let Whose::Def(def) = whose
+      && let Some(member) = self.union_member_named(def, name)
     {
       return Some(model.type_expr(member).location());
     }
-    let member = self.member_named(def, kind, name)?;
+    let member = self.member_named(whose, kind, name)?;
     Some(model.member(member).location())
   }
 
-  /// The member that the field or the variant `name` of `def`'s own item is.
-  pub(crate) fn member_named(&self, def: DefId, kind: SpanKind, name: &str) -> Option<MemberId> {
+  /// The member that the field or the variant `name` of `whose` item is.
+  pub(crate) fn member_named(&self, whose: Whose, kind: SpanKind, name: &str) -> Option<MemberId> {
     match kind {
       SpanKind::Item | SpanKind::Method => None,
-      SpanKind::Field => self.by_name.get(&def)?.fields.get(name).copied(),
-      SpanKind::Variant => self.by_name.get(&def)?.variants.get(name).copied(),
+      SpanKind::Field => self.by_name.get(&whose)?.fields.get(name).copied(),
+      SpanKind::Variant => self.by_name.get(&whose)?.variants.get(name).copied(),
     }
+  }
+
   /// The member of the union `def` whose variant has the name `name`.
   pub(crate) fn union_member_named(&self, def: DefId, name: &str) -> Option<TypeExprId> {
     #[cfg(test)]
@@ -617,7 +633,8 @@ impl Tables {
     self.names.def(def)
   }
 
-  /// The Rust name recorded for `member`, a field or an input field, or `None` after a report.
+  /// The Rust name recorded for `member`, a field, an input field or an argument that a struct holds, or
+  /// `None` after a report.
   pub(crate) fn member_name(&self, member: MemberId) -> Option<&Ident> {
     self.names.member(member)
   }
@@ -677,7 +694,7 @@ fn mark_defaults(field_types: &mut BTreeMap<MemberId, RustType>, defaultable: &D
   }
 }
 
-/// One definition's members by their Rust names, without `r#`: as fields, and as variants.
+/// One item's members by their Rust names, without `r#`: as fields, and as variants.
 #[derive(Default)]
 struct ByName {
   fields: BTreeMap<String, MemberId>,
@@ -686,9 +703,10 @@ struct ByName {
   union: BTreeMap<String, TypeExprId>,
 }
 
-/// The members each definition's item has, by the Rust names `names` records for them, the first of a
-/// name kept. A member the plan leaves out is not among them: a field of its name is the owner's own.
-fn members_by_name(model: &Model, names: &Names, outline: &Outline) -> BTreeMap<DefId, ByName> {
+/// The members of each definition's item, and those of the struct of each field's arguments, by the Rust
+/// names `names` records for them, the first of a name kept. A member the plan leaves out is not among
+/// them: a field of its name is the owner's own.
+fn members_by_name(model: &Model, names: &Names, outline: &Outline) -> BTreeMap<Whose, ByName> {
   let mut out = BTreeMap::new();
   for id in model.defs() {
     let mut by_name = ByName::default();
@@ -714,13 +732,23 @@ fn members_by_name(model: &Model, names: &Names, outline: &Outline) -> BTreeMap<
           .or_insert(member);
       }
     }
-    out.insert(id, by_name);
+    out.insert(Whose::Def(id), by_name);
+    for &field in outline.arguments(id) {
+      let mut by_name = ByName::default();
+      for &argument in outline.arguments_of(field) {
+        if let Some(name) = names.member(argument) {
+          let name = name.unraw().to_string();
+          by_name.fields.entry(name).or_insert(argument);
+        }
+      }
+      out.insert(Whose::Arguments(field), by_name);
+    }
   }
   out
 }
 
 /// Where in the schema `part` of `emitted` came from: its member's position, when the item is its
-/// definition's own and the part is a member's, and otherwise the item's.
+/// definition's own, or a field's arguments', and the part is a member's, and otherwise the item's.
 fn place_of(
   model: &Model,
   tables: &Tables,
@@ -733,34 +761,21 @@ fn place_of(
   }
   emitted
     .def
-    .filter(|&def| {
-      tables
-        .rust_name(def)
-        .is_some_and(|name| is_own(&emitted.item, name))
-    })
-    .and_then(|def| tables.member_of(model, def, part.kind, &part.name))
+    .zip(own_name(&emitted.item))
+    .and_then(|(def, name)| tables.whose(def, name))
+    .and_then(|whose| tables.member_of(model, whose, part.kind, &part.name))
     .unwrap_or(emitted.at)
 }
 
-/// Whether `item` is the item of the definition whose Rust name is `name`: a struct or an enum of
-/// that name, or an inherent `impl` of that type. Another item a hook returned for the definition
-/// may share a name with a member by chance.
-pub(crate) fn is_own(item: &syn::Item, name: &Ident) -> bool {
+/// The name of the type whose parts `item` holds: a struct's or an enum's, or that of the type it is an
+/// inherent `impl` of. Another item a hook returned for a definition may share a name with a member by
+/// chance.
+fn own_name(item: &syn::Item) -> Option<&Ident> {
   match item {
-    syn::Item::Struct(item) => item.ident == *name,
-    syn::Item::Enum(item) => item.ident == *name,
-    syn::Item::Impl(item) => {
-      item.trait_.is_none()
-        && matches!(
-          item.self_ty.as_ref(),
-          Type::Path(path)
-            if path.qself.is_none()
-              && path.path.leading_colon.is_none()
-              && path.path.segments.len() == 1
-              && path.path.segments.first().is_some_and(|segment| segment.ident == *name)
-        )
-    }
-    _ => false,
+    syn::Item::Struct(item) => Some(&item.ident),
+    syn::Item::Enum(item) => Some(&item.ident),
+    syn::Item::Impl(item) => self_name(item),
+    _ => None,
   }
 }
 
@@ -872,6 +887,27 @@ fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
       }
     }
   }
+  for (whose, arguments) in tables.outline().structs() {
+    let Whose::Arguments(field) = whose else {
+      continue;
+    };
+    if tables.names().arguments(field).is_none() {
+      let at = model.member(field).location();
+      return Some((at, "the Rust name of the struct of this field's arguments"));
+    }
+    for &argument in arguments {
+      let at = model.member(argument).location();
+      if tables.member_name(argument).is_none() {
+        return Some((at, "the Rust name of this argument"));
+      }
+      if tables.field_type(argument).is_none() {
+        return Some((at, "the Rust type of this argument"));
+      }
+      if tables.claims().plan(argument).is_none() {
+        return Some((at, "the method plan of this argument"));
+      }
+    }
+  }
   None
 }
 
@@ -888,9 +924,10 @@ pub(crate) struct Driver<'g, G: ?Sized> {
   /// The input objects that can hold a `TypeRef` value, in id order: smear's answer, which stage 3
   /// reads.
   holders: Vec<(DefId, MemberId)>,
-  /// The line that says where each definition is defined, when the options ask for it, which
-  /// `begin` puts in the tables: the texts it is read from are the caller's.
-  defined_at: BTreeMap<DefId, String>,
+  /// The line that says where each definition is defined, and each field whose arguments may have a
+  /// struct, when the options ask for it, which `begin` puts in the tables: the texts it is read from are
+  /// the caller's.
+  defined_at: BTreeMap<Whose, String>,
   /// Built in `begin`.
   tables: Option<Box<Tables>>,
   /// The items the hooks returned for each definition, by its id, in the order they are printed.
@@ -1427,6 +1464,12 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         items = Items::new();
       }
     }
+    for &field in tables.outline().arguments(id) {
+      let field = cx.model().member(field);
+      for item in cx.in_hook(|cx| generator.arguments(cx, def, field)) {
+        items.push(item);
+      }
+    }
     for item in cx.in_hook(|cx| generator.extra_items(cx, def)) {
       items.push(item);
     }
@@ -1584,8 +1627,7 @@ fn emit_tokens(
   by: &By,
   item: Item,
 ) -> EmittedTokens {
-  let origin = item.origin();
-  let at = definition(model, owner, origin);
+  let at = definition(model, tables, owner, &item);
   match item.into_body() {
     ItemBody::Syn(item) => EmittedTokens::Tokens {
       at,
@@ -1606,7 +1648,7 @@ fn emit_tokens(
         Err(error) => EmittedTokens::Refused {
           // A field of a plugin's struct is no member's, whatever its name.
           at: match by {
-            By::Owner => site(model, tables, owner, origin, &error),
+            By::Owner => site(model, tables, owner, at, &model_item, &error),
             By::Plugin { .. } => at,
           },
           message: format!("vitrina refused the model of this item: {error}"),
@@ -1693,38 +1735,51 @@ fn parse_items(tokens: TokenStream) -> syn::Result<Vec<(syn::Item, TokenStream)>
   items.parse2(tokens)
 }
 
-/// Where a report about an item `owner`'s hooks returned stands: the definition, or, for an item
-/// `program` returned, its origin.
-fn definition(model: &Model, owner: Option<DefId>, origin: Location) -> Location {
-  owner.map_or(origin, |def| model.def(def).location())
+/// Where `item`, which `owner`'s hooks returned, and a report about it stand: the definition, or the field
+/// whose arguments the item is of; for an item `program` returned, its origin.
+fn definition(model: &Model, tables: &Tables, owner: Option<DefId>, item: &Item) -> Location {
+  let Some(def) = owner else {
+    return item.origin();
+  };
+  let name = match item.body() {
+    ItemBody::Syn(item) => own_name(item),
+    ItemBody::Model(item) => Some(plugin::ident(item)),
+  };
+  match name.and_then(|name| tables.whose(def, name)) {
+    Some(Whose::Arguments(field)) => model.member(field).location(),
+    _ => model.def(def).location(),
+  }
 }
 
-/// The schema position of `error`'s site: a field site's member, found by the field's
-/// Rust name among the definition's members; a variant site's, by the variant's; and otherwise the
-/// definition.
+/// The schema position of the site of `error` in `item`: a field site's member, found by the
+/// field's Rust name among the members of whose item it is; a variant site's, by the variant's; and
+/// otherwise `at`, where the item stands. An item of another name is read as the definition's own, which a
+/// hook may have renamed.
 fn site(
   model: &Model,
   tables: &Tables,
   owner: Option<DefId>,
-  origin: Location,
+  at: Location,
+  item: &ItemModel,
   error: &ModelError,
 ) -> Location {
-  let at_definition = definition(model, owner, origin);
   let Some(def) = owner else {
-    return at_definition;
+    return at;
   };
+  let whose = tables.whose(def, plugin::ident(item));
+  let whose = whose.unwrap_or(Whose::Def(def));
   let found = match error.site().target() {
     Target::Field(field) => field.name().and_then(|name| {
       let name = name.unraw().to_string();
-      tables.member_of(model, def, SpanKind::Field, &name)
+      tables.member_of(model, whose, SpanKind::Field, &name)
     }),
     Target::Variant(variant) => {
       let name = variant.name().unraw().to_string();
-      tables.member_of(model, def, SpanKind::Variant, &name)
+      tables.member_of(model, whose, SpanKind::Variant, &name)
     }
     _ => None,
   };
-  found.unwrap_or(at_definition)
+  found.unwrap_or(at)
 }
 
 #[cfg(test)]
