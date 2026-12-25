@@ -369,6 +369,13 @@ impl TxQueue {
     self.written
   }
 
+  /// Octets ever reported written, spliced ones included: how far the client has read. It has no
+  /// place in [`queued`](Self::queued) to be compared with.
+  #[inline]
+  pub(crate) const fn moved(&self) -> u64 {
+    self.moved
+  }
+
   /// Total queued in-memory bytes (excluding spliced payload).
   #[cfg_attr(
     not(feature = "assert-contracts"),

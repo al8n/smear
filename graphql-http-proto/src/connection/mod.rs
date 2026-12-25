@@ -10,6 +10,8 @@ use core::{num::NonZeroU32, time::Duration};
 use std::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+use bytes_1::Bytes;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use graphql_proto::session::{FieldError, OpId, ResolveToken, SessionLimits, SourceEnd};
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
@@ -493,6 +495,47 @@ impl<A: App> Connection<A> {
       connection.check_running(op);
       connection.withdraw_demand(op);
       connection.ops.handle_source_ended(op, end);
+    });
+  }
+
+  /// Takes the answer to [`Action::OpenDownload`]: what the application opened for `exchange`, or
+  /// why it did not.
+  ///
+  /// What it opened is released with one [`Action::CloseDownload`], whatever becomes of the
+  /// exchange. So an answer that comes after the exchange has ended is told to release it again,
+  /// beside [`Event::Stale`] with [`StaleKind::Download`].
+  pub fn handle_download_opened(
+    &mut self,
+    now: Now,
+    exchange: ExchangeId,
+    result: Result<Representation, DownloadError>,
+  ) {
+    self.turn(now, |connection| {
+      connection.download_opened(exchange, result)
+    });
+  }
+
+  /// Takes the answer to [`Action::ReadDownload`]: the octets from the offset it named on, at least
+  /// one and at most as many as it asked for.
+  ///
+  /// None, or too many, cut the connection: the client was promised something else.
+  pub fn handle_download_data(&mut self, now: Now, exchange: ExchangeId, data: Bytes) {
+    self.turn(now, |connection| connection.download_data(exchange, &data));
+  }
+
+  /// Takes the end of what the application opened for `exchange`.
+  ///
+  /// `Ok` answers a [`Action::ReadDownload`] of a file whose length was not known. The end of any
+  /// other is known without it. An error ends every file, at any time, one that is spliced
+  /// included, and cuts the connection.
+  pub fn handle_download_ended(
+    &mut self,
+    now: Now,
+    exchange: ExchangeId,
+    result: Result<(), DownloadError>,
+  ) {
+    self.turn(now, |connection| {
+      connection.download_ended(exchange, result)
     });
   }
 

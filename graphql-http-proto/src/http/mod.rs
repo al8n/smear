@@ -4,6 +4,7 @@ pub(crate) mod credential;
 pub(crate) mod date;
 pub(crate) mod decide;
 pub(crate) mod decode;
+pub(crate) mod download;
 pub(crate) mod encode;
 pub(crate) mod exchange;
 pub(crate) mod negotiate;
@@ -94,6 +95,12 @@ impl<A: App> Http<A> {
   /// How many heads were taken so far.
   pub(crate) const fn heads(&self) -> u64 {
     self.heads
+  }
+
+  /// Whether a cut would leave the client with a part of a file that it takes for all of it: the
+  /// file ends with the connection, and either has not ended or was `written` out in part alone.
+  pub(crate) const fn would_pass_for_whole(&self, written: bool) -> bool {
+    self.until_close && (self.exchange.is_some() || !written)
   }
 
   /// Begins no other exchange. One in flight goes on to its answer.

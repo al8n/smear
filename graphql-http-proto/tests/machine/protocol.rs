@@ -158,6 +158,9 @@ fn another_ticket_leaves_the_init_open() {
   assert_eq!(harness.ws_frames(), [ack()]);
 }
 
+/// What ends a socket from the client's side.
+type End = fn(&mut Harness);
+
 #[test]
 fn an_init_nobody_waits_for() {
   let ends: [(End, u16); 3] = [
