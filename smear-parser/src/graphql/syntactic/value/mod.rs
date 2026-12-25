@@ -2,43 +2,47 @@
 //!
 //! Public associated parsers live directly on the GraphQL AST types, such as
 //! [`crate::graphql::ast::IntValue`], [`crate::graphql::ast::VariableValue`], and
-//! [`crate::graphql::ast::Object`]. Their slice generic is fixed by the AST result
-//! while the [`GraphqlLexer`] source is inferred from the parser input. Public
-//! free production functions remain available for direct parser composition.
+//! [`crate::graphql::ast::Object`]. Public free production functions remain available for direct
+//! parser composition.
 //!
 //! Every committed parser reports an unexpected token or end of input after it has
 //! committed. Where a `try_` counterpart is available, it declines without
-//! consuming when its head does not match. Scalar input-value heads are fused so
-//! their token is lexed and classified once; list and object heads retain their
-//! delimiter for the existing delimited parsers. The variable parser commits on `$`
-//! and validates its name with a single-token lookahead. Object field lists stop only
-//! at `}` or end of input; each field validates its name, colon, and value without
-//! consuming a wrong token. Default values commit on `=` and validate the const-value
-//! tail without consuming a wrong token.
+//! consuming when its head does not match. A value's first token says which one it
+//! is. The variable parser commits on `$` and leaves a token that is no name.
+//! Object field lists stop only at `}` or end of input; each field validates its
+//! name, colon, and value without consuming a wrong token. Default values commit on
+//! `=` and validate the const-value tail without consuming a wrong token.
 
+use smear_lexer::{
+  graphql::{
+    ContextualKeyword,
+    keyword::contextual_keyword,
+    syntactic::{SyntacticToken, SyntacticTokenKind as Kind},
+  },
+  tk::{Failure, FailureOf, PResult, ParseAttempt},
+};
 use tokora::{
-  Accumulator, Action, EmitterView, Lexer, ParseAttempt, ParseInput, ParseTokenChoice, SimpleSpan,
-  Slice, Source, TryParseInput,
-  cache::{Peeked, PeekedTokenExt},
-  error::{UnexpectedEot, UnexpectedToken},
+  SimpleSpan,
+  punct::{Brace, Bracket},
   span::Spanned,
-  utils::{DowncastRef, typenum::U1},
 };
 
-use smear_lexer::graphql::{ContextualKeyword, syntactic::SyntacticTokenKind};
-
-use super::{GraphqlError, GraphqlInput, GraphqlLexer, GraphqlSlice, GraphqlToken, name};
+use super::{
+  GraphqlContext, GraphqlInput, eat_name, graphql_api, unexpected,
+  unexpected_or_end,
+};
 use crate::{
-  combinator::{ParseCtx, colon, dollar, equal},
+  combinator::{Enclosed, enclosed},
   graphql::{
-    GraphQL,
     ast::{
       BooleanValue, ConstInputValue, ConstList as AstConstList, ConstObject as AstConstObject,
       ConstObjectField, DefaultInputValue, EnumValue, FloatValue, InputValue, IntValue,
-      List as AstList, NullValue, Object as AstObject, ObjectField, StringValue, VariableValue,
+      List as AstList, Name, NullValue, Object as AstObject, ObjectField, StringValue,
+      VariableValue,
     },
-    error::{Expectation, GraphqlError as DialectGraphqlError, ObjectFieldValueHint},
+    error::{Expectation, GraphqlError as Error, ObjectFieldValueHint},
   },
+  value::Nested,
 };
 
 use numbers::{
@@ -51,1480 +55,617 @@ use crate::value::{
   ObjectField as ObjectFieldNode,
 };
 
-/// The composite value productions, once, generic over what their numeric leaves carry.
-///
-/// Identical to `value_parser!` but for the extra `N` parameter and its bound: the body writes
-/// `N::int` / `N::float` where a payload is built and `N::report` where one fails, and the
-/// instantiations — [`SliceNumbers`] here, and `Materialized<I>` in [`materialized`] at each
-/// width its `MaterializedInt` bound admits — are then the same
-/// parser at every payload rather than several parsers that agree today.
-///
-/// Only the `[contextual, delimited]` bound set exists, and that is not an omission: every
-/// production this macro generates already carried it, so making the family generic added no
-/// obligation to any public signature. The four *leaf* productions are hand-written on both
-/// sides instead, precisely because sharing them WOULD have widened
-/// [`int_value`]'s and [`float_value`]'s public where-clauses with a `From<GraphqlError<…>>`
-/// bound the slice parser can never need.
-macro_rules! numeric_value_parser {
-  (
-    $visibility:vis $name:ident,
-    $input:ident,
-    $output:ty,
-    [contextual, delimited],
-    $body:block
-  ) => {
-    #[doc = "Parses or attempts this production with the concrete GraphQL syntactic lexer, over the numeric payloads `N` selects."]
-    $visibility fn $name<'inp, Src, Ctx, N>(
-      $input: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-    ) -> Result<$output, GraphqlError<'inp, Src, Ctx>>
-    where
-      Src: Source<usize> + ?Sized,
-      GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-      GraphqlLexer<'inp, Src>: Lexer<
-        'inp,
-        Source = Src,
-        Token = GraphqlToken<'inp, Src>,
-        Span = SimpleSpan,
-        Offset = usize,
-      >,
-      GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-      GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-      N: Numbers<GraphqlSlice<'inp, Src>>,
-      // One conversion per leaf the shared bodies read, which is how a body that serves two
-      // trees names neither. `derive_more::From` on both enums is what satisfies these, so a
-      // variant renamed on one side and not the other stops compiling here.
-      N::Value: From<VariableValue<GraphqlSlice<'inp, Src>>>
-        + From<BooleanValue<GraphqlSlice<'inp, Src>>>
-        + From<StringValue<GraphqlSlice<'inp, Src>>>
-        + From<FloatValue<N::Float>>
-        + From<IntValue<N::Int>>
-        + From<EnumValue<GraphqlSlice<'inp, Src>>>
-        + From<NullValue<GraphqlSlice<'inp, Src>>>
-        + From<ValueList<GraphqlSlice<'inp, Src>, N>>
-        + From<ValueObject<GraphqlSlice<'inp, Src>, N>>,
-      N::ConstValue: From<BooleanValue<GraphqlSlice<'inp, Src>>>
-        + From<StringValue<GraphqlSlice<'inp, Src>>>
-        + From<FloatValue<N::Float>>
-        + From<IntValue<N::Int>>
-        + From<EnumValue<GraphqlSlice<'inp, Src>>>
-        + From<NullValue<GraphqlSlice<'inp, Src>>>
-        + From<ConstValueList<GraphqlSlice<'inp, Src>, N>>
-        + From<ConstValueObject<GraphqlSlice<'inp, Src>, N>>,
-      Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-    $body
-  };
+// ── the leaves ──────────────────────────────────────────────────────────────────────────────────
+
+/// Refuses a head that is not the leaf which was asked for.
+#[cold]
+#[inline(never)]
+fn no_leaf<'inp, C: GraphqlContext<'inp>>(inp: &mut GraphqlInput<'inp, C>) -> FailureOf<'inp, C> {
+  unexpected_or_end(inp, Expectation::Unspecified)
 }
 
-macro_rules! value_parser {
-  (
-    $visibility:vis $name:ident,
-    $input:ident,
-    $output:ty,
-    [],
-    $body:block
-  ) => {
-    value_parser!(@impl $visibility $name, $input, $output, [], $body);
-  };
-  (
-    $visibility:vis $name:ident,
-    $input:ident,
-    $output:ty,
-    [contextual],
-    $body:block
-  ) => {
-    value_parser!(
-      @impl $visibility $name,
-      $input,
-      $output,
-      [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-      $body
-    );
-  };
-  (
-    $visibility:vis $name:ident,
-    $input:ident,
-    $output:ty,
-    [contextual, delimited],
-    $body:block
-  ) => {
-    value_parser!(
-      @impl $visibility $name,
-      $input,
-      $output,
-      [
-        GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-        GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-      ],
-      $body
-    );
-  };
-  (
-    @impl $visibility:vis $name:ident,
-    $input:ident,
-    $output:ty,
-    [$($bounds:tt)*],
-    $body:block
-  ) => {
-    #[doc = "Parses or attempts this production with the concrete GraphQL syntactic lexer."]
-    $visibility fn $name<'inp, Src, Ctx>(
-      $input: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-    ) -> Result<$output, GraphqlError<'inp, Src, Ctx>>
-    where
-      Src: Source<usize> + ?Sized,
-      GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-      GraphqlLexer<'inp, Src>: Lexer<
-        'inp,
-        Source = Src,
-        Token = GraphqlToken<'inp, Src>,
-        Span = SimpleSpan,
-        Offset = usize,
-      >,
-      $($bounds)*
-      Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-    $body
-  };
-}
-
-macro_rules! value_try_parser {
-  (
-    $visibility:vis $name:ident,
-    $input:ident,
-    $output:ty,
-    [],
-    $body:block
-  ) => {
-    value_try_parser!(@impl $visibility $name, $input, $output, [], $body);
-  };
-  (
-    $visibility:vis $name:ident,
-    $input:ident,
-    $output:ty,
-    [contextual],
-    $body:block
-  ) => {
-    value_try_parser!(
-      @impl $visibility $name,
-      $input,
-      $output,
-      [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-      $body
-    );
-  };
-  (
-    @impl $visibility:vis $name:ident,
-    $input:ident,
-    $output:ty,
-    [$($bounds:tt)*],
-    $body:block
-  ) => {
-    #[doc = "Parses or attempts this production with the concrete GraphQL syntactic lexer."]
-    $visibility fn $name<'inp, Src, Ctx>(
-      $input: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-    ) -> Result<$output, GraphqlError<'inp, Src, Ctx>>
-    where
-      Src: Source<usize> + ?Sized,
-      GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + $crate::value::Leaf,
-      GraphqlLexer<'inp, Src>: Lexer<
-        'inp,
-        Source = Src,
-        Token = GraphqlToken<'inp, Src>,
-        Span = SimpleSpan,
-        Offset = usize,
-      >,
-      $($bounds)*
-      Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-    $body
-  };
-}
-
-macro_rules! value_eot_parser {
-  (
-    $visibility:vis $name:ident,
-    $input:ident,
-    $output:ty,
-    [],
-    $body:block
-  ) => {
-    value_eot_parser!(@impl $visibility $name, $input, $output, [], $body);
-  };
-  (
-    $visibility:vis $name:ident,
-    $input:ident,
-    $output:ty,
-    [contextual],
-    $body:block
-  ) => {
-    value_eot_parser!(
-      @impl $visibility $name,
-      $input,
-      $output,
-      [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-      $body
-    );
-  };
-  (
-    @impl $visibility:vis $name:ident,
-    $input:ident,
-    $output:ty,
-    [$($bounds:tt)*],
-    $body:block
-  ) => {
-    #[doc = "Parses or attempts this production with the concrete GraphQL syntactic lexer."]
-    $visibility fn $name<'inp, Src, Ctx>(
-      $input: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-    ) -> Result<$output, GraphqlError<'inp, Src, Ctx>>
-    where
-      Src: Source<usize> + ?Sized,
-      GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-      GraphqlLexer<'inp, Src>: Lexer<
-        'inp,
-        Source = Src,
-        Token = GraphqlToken<'inp, Src>,
-        Span = SimpleSpan,
-        Offset = usize,
-      >,
-      $($bounds)*
-      Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-    $body
-  };
-}
-
-value_parser!(int_value, inp, IntValue<GraphqlSlice<'inp, Src>>, [], {
-  match inp.next_or_stop()? {
-    Some(spanned) => {
-      let (span, token) = spanned.into_components();
-      match token {
-        GraphqlToken::<'inp, Src>::LitInt(value) => Ok(IntValue::new(span, value)),
-        other => Err(UnexpectedToken::of(span).with_found(other).into()),
-      }
-    }
-    None => Err(UnexpectedEot::eot_of(*inp.offset()).into()),
-  }
-});
-
-value_parser!(float_value, inp, FloatValue<GraphqlSlice<'inp, Src>>, [], {
-  match inp.next_or_stop()? {
-    Some(spanned) => {
-      let (span, token) = spanned.into_components();
-      match token {
-        GraphqlToken::<'inp, Src>::LitFloat(value) => Ok(FloatValue::new(span, value)),
-        other => Err(UnexpectedToken::of(span).with_found(other).into()),
-      }
-    }
-    None => Err(UnexpectedEot::eot_of(*inp.offset()).into()),
-  }
-});
-
-value_parser!(
-  string_value,
-  inp,
-  StringValue<GraphqlSlice<'inp, Src>>,
-  [],
-  {
-    match inp.next_or_stop()? {
-      Some(spanned) => {
-        let (span, token) = spanned.into_components();
-        match token {
-          GraphqlToken::<'inp, Src>::LitInlineStr(value) => {
-            Ok(StringValue::new(span, value.into()))
-          }
-          GraphqlToken::<'inp, Src>::LitBlockStr(value) => Ok(StringValue::new(span, value.into())),
-          other => Err(UnexpectedToken::of(span).with_found(other).into()),
-        }
-      }
-      None => Err(UnexpectedEot::eot_of(*inp.offset()).into()),
-    }
-  }
-);
-
-value_parser!(
-  boolean_value,
-  inp,
-  BooleanValue<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    match inp.next_or_stop()? {
-      Some(spanned) => {
-        let (span, token) = spanned.into_components();
-        match token.downcast_ref() {
-          Some(ContextualKeyword::True) => Ok(BooleanValue::new(span, true)),
-          Some(ContextualKeyword::False) => Ok(BooleanValue::new(span, false)),
-          _ => Err(UnexpectedToken::of(span).with_found(token).into()),
-        }
-      }
-      None => Err(UnexpectedEot::eot_of(*inp.offset()).into()),
-    }
-  }
-);
-
-value_parser!(
-  null_value,
-  inp,
-  NullValue<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    match inp.next_or_stop()? {
-      Some(spanned) => {
-        let (span, token) = spanned.into_components();
-        match token.downcast_ref() {
-          Some(ContextualKeyword::Null) => match token {
-            GraphqlToken::<'inp, Src>::Identifier(value) => Ok(NullValue::new(span, value)),
-            other => unreachable!("contextual null token was not an identifier: {:?}", other),
-          },
-          _ => Err(UnexpectedToken::of(span).with_found(token).into()),
-        }
-      }
-      None => Err(UnexpectedEot::eot_of(*inp.offset()).into()),
-    }
-  }
-);
-
-value_parser!(
-  enum_value,
-  inp,
-  EnumValue<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    match inp.next_or_stop()? {
-      Some(spanned) => {
-        let (span, token) = spanned.into_components();
-        match token.downcast_ref() {
-          Some(ContextualKeyword::True | ContextualKeyword::False | ContextualKeyword::Null) => {
-            Err(UnexpectedToken::of(span).with_found(token).into())
-          }
-          _ => match token {
-            GraphqlToken::<'inp, Src>::Identifier(value) => Ok(EnumValue::new(span, value)),
-            other => Err(UnexpectedToken::of(span).with_found(other).into()),
-          },
-        }
-      }
-      None => Err(UnexpectedEot::eot_of(*inp.offset()).into()),
-    }
-  }
-);
-
-value_parser!(
-  variable_value,
-  inp,
-  VariableValue<GraphqlSlice<'inp, Src>>,
-  [],
-  {
-    let start = dollar(inp)?.span().start();
-    variable_after_dollar(start, inp)
-  }
-);
-
-value_try_parser!(
-  try_int_value,
-  inp,
-  ParseAttempt<IntValue<GraphqlSlice<'inp, Src>>>,
-  [],
-  {
-    inp
-      .try_expect_or_stop(|t| t.data().is_lit_int())
-      .map(|opt| {
-        opt
-          .map(|spanned| {
-            let (span, token) = spanned.into_components();
-            match token {
-              GraphqlToken::<'inp, Src>::LitInt(value) => IntValue::new(span, value),
-              other => unreachable!("unexpected token in try_int_value: {:?}", other),
-            }
-          })
-          .into()
-      })
-  }
-);
-
-value_try_parser!(
-  try_float_value,
-  inp,
-  ParseAttempt<FloatValue<GraphqlSlice<'inp, Src>>>,
-  [],
-  {
-    inp
-      .try_expect_or_stop(|t| t.data().is_lit_float())
-      .map(|opt| {
-        opt
-          .map(|Spanned { span, data: token }| match token {
-            GraphqlToken::<'inp, Src>::LitFloat(value) => FloatValue::new(span, value),
-            other => unreachable!("unexpected token in try_float_value: {:?}", other),
-          })
-          .into()
-      })
-  }
-);
-
-value_try_parser!(
-  try_string_value,
-  inp,
-  ParseAttempt<StringValue<GraphqlSlice<'inp, Src>>>,
-  [],
-  {
-    inp
-      .try_expect_or_stop(|t| {
-        matches!(
-          t.data(),
-          GraphqlToken::<'inp, Src>::LitInlineStr(_) | GraphqlToken::<'inp, Src>::LitBlockStr(_)
-        )
-      })
-      .map(|opt| {
-        opt
-          .map(|Spanned { span, data: token }| match token {
-            GraphqlToken::<'inp, Src>::LitInlineStr(value) => StringValue::new(span, value.into()),
-            GraphqlToken::<'inp, Src>::LitBlockStr(value) => StringValue::new(span, value.into()),
-            other => unreachable!("unexpected token in try_string_value: {:?}", other),
-          })
-          .into()
-      })
-  }
-);
-
-value_eot_parser!(
-  try_boolean_value,
-  inp,
-  ParseAttempt<BooleanValue<GraphqlSlice<'inp, Src>>>,
-  [contextual],
-  {
-    inp
-      .try_expect_map_or_stop(|t| {
-        let token = t.into_data();
-        match token.downcast_ref() {
-          Some(ContextualKeyword::True) => Some(true),
-          Some(ContextualKeyword::False) => Some(false),
-          _ => None,
-        }
-      })
-      .map(|opt| {
-        opt
-          .map(|(val, Spanned { span, data: _ })| BooleanValue::new(span, val))
-          .into()
-      })
-  }
-);
-
-value_eot_parser!(
-  try_null_value,
-  inp,
-  ParseAttempt<NullValue<GraphqlSlice<'inp, Src>>>,
-  [contextual],
-  {
-    inp
-      .try_expect_or_stop(|t| t.into_data().downcast_ref() == Some(ContextualKeyword::Null))
-      .map(|opt| {
-        opt
-          .map(|Spanned { span, data: token }| match token {
-            GraphqlToken::<'inp, Src>::Identifier(s) => NullValue::new(span, s),
-            other => unreachable!("unexpected token in try_null_value: {:?}", other),
-          })
-          .into()
-      })
-  }
-);
-
-value_eot_parser!(
-  try_enum_value,
-  inp,
-  ParseAttempt<EnumValue<GraphqlSlice<'inp, Src>>>,
-  [contextual],
-  {
-    inp
-      .try_expect_or_stop(|t| {
-        let token = t.into_data();
-        !matches!(
-          token.downcast_ref(),
-          Some(ContextualKeyword::True | ContextualKeyword::False | ContextualKeyword::Null)
-        ) && token.is_identifier()
-      })
-      .map(|opt| {
-        opt
-          .map(|Spanned { span, data: token }| match token {
-            GraphqlToken::<'inp, Src>::Identifier(s) => EnumValue::new(span, s),
-            other => unreachable!("unexpected token in try_enum_value: {:?}", other),
-          })
-          .into()
-      })
-  }
-);
-
-value_parser!(
-  try_variable_value,
-  inp,
-  ParseAttempt<VariableValue<GraphqlSlice<'inp, Src>>>,
-  [],
-  {
-    (
-      |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-       inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| match token {
-        GraphqlToken::<'inp, Src>::Dollar => variable_after_dollar(span.start(), inp),
-        _ => unreachable!("fused variable arm received a non-dollar token"),
-      },
-    )
-      .fused_dispatch_on_kind(&[SyntacticTokenKind::Dollar])
-      .try_parse_input(inp)
-  }
-);
-
-/// Parses a variable name after its `$` head has already committed. A bad name
-/// remains available to its parent, matching the committed variable parser.
-fn variable_after_dollar<'inp, Src, Ctx>(
-  start: usize,
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-) -> Result<VariableValue<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-{
-  let name = name
-    .peek_then::<_, U1>(
-      |mut peeked: Peeked<'_, 'inp, GraphqlLexer<'inp, Src>, U1>, _| match peeked.pop_front() {
-        Some(token) if token.token().is_identifier() => Ok(()),
-        Some(token) => Err(
-          UnexpectedToken::expected_one_with_found(
-            *token.span(),
-            token.token().clone(),
-            SyntacticTokenKind::Identifier,
-          )
-          .into(),
-        ),
-        None => Ok(()),
-      },
-    )
-    .parse_input(inp)?;
-  Ok(VariableValue::new(
-    SimpleSpan::new(start, name.span().end()),
-    name,
-  ))
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum HeadKind {
-  Int,
-  Float,
-  InlineStr,
-  BlockStr,
-  True,
-  False,
-  Null,
-  Enum,
-  Dollar,
-  List,
-  Object,
-}
-
-/// Classifies a single token into the [`HeadKind`] it begins, or `None` when it
-/// begins no value. The sole source of truth for a value's FIRST set — reused by
-/// the sibling `Argument`/`ObjectField` list decisions (hence `pub(crate)`).
+/// Takes the string literal at the head, if one is there.
 #[inline]
-pub(crate) fn value_head_kind<'inp, Src>(t: &GraphqlToken<'inp, Src>) -> Option<HeadKind>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-{
-  Some(match t.downcast_ref() {
-    Some(ContextualKeyword::True) => HeadKind::True,
-    Some(ContextualKeyword::False) => HeadKind::False,
-    Some(ContextualKeyword::Null) => HeadKind::Null,
-    _ => match t {
-      GraphqlToken::<'inp, Src>::LitInt(_) => HeadKind::Int,
-      GraphqlToken::<'inp, Src>::LitFloat(_) => HeadKind::Float,
-      GraphqlToken::<'inp, Src>::LitInlineStr(_) => HeadKind::InlineStr,
-      GraphqlToken::<'inp, Src>::LitBlockStr(_) => HeadKind::BlockStr,
-      GraphqlToken::<'inp, Src>::Identifier(_) => HeadKind::Enum,
-      GraphqlToken::<'inp, Src>::Dollar => HeadKind::Dollar,
-      GraphqlToken::<'inp, Src>::LBracket => HeadKind::List,
-      GraphqlToken::<'inp, Src>::LBrace => HeadKind::Object,
-      _ => return None,
-    },
+pub(super) fn eat_string<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<StringValue<C::Slice>>, C> {
+  let Some(Kind::InlineString | Kind::BlockString) = inp.peek()? else {
+    return Ok(None);
+  };
+  Ok(match inp.next()? {
+    Some(Spanned {
+      span,
+      data: SyntacticToken::LitInlineStr(literal),
+    }) => Some(StringValue::new(span, literal.into())),
+    Some(Spanned {
+      span,
+      data: SyntacticToken::LitBlockStr(literal),
+    }) => Some(StringValue::new(span, literal.into())),
+    _ => None,
   })
+}
+
+/// Takes the token of `kind` at the head, if one is there: its span and its text.
+#[inline(always)]
+fn eat_text<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  kind: Kind,
+) -> PResult<'inp, Option<(SimpleSpan, C::Slice)>, C> {
+  Ok(match inp.eat(kind)? {
+    Some(span) => Some((span, inp.text(&span))),
+    None => None,
+  })
+}
+
+/// Takes the name at the head if `fits` says so of the keyword that it spells, if it spells one.
+#[inline]
+fn eat_word<'inp, C: GraphqlContext<'inp>, T>(
+  inp: &mut GraphqlInput<'inp, C>,
+  fits: impl FnOnce(Option<ContextualKeyword>) -> Option<T>,
+) -> PResult<'inp, Option<(T, SimpleSpan, C::Slice)>, C> {
+  let Some(head) = inp.head()? else {
+    return Ok(None);
+  };
+  if head.kind() != Kind::Identifier {
+    return Ok(None);
+  }
+  let text = head.text();
+  Ok(fits(contextual_keyword(text.as_ref())).map(|fit| (fit, inp.take(), text)))
 }
 
 #[inline]
-fn is_const_value_head<'inp, Src>(token: &GraphqlToken<'inp, Src>) -> bool
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-{
-  !matches!(value_head_kind::<Src>(token), Some(HeadKind::Dollar) | None)
+fn eat_int<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<IntValue<C::Slice>>, C> {
+  Ok(eat_text(inp, Kind::Int)?.map(|(span, text)| IntValue::new(span, text)))
 }
 
-pub(crate) fn decide_value_head<'inp, Src, Ctx>(
-  mut peeked: Peeked<'_, 'inp, GraphqlLexer<'inp, Src>, U1>,
-  _: EmitterView<'_, 'inp, GraphqlLexer<'inp, Src>, Ctx::Emitter, GraphQL>,
-) -> Result<Action, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-{
-  Ok(match peeked.pop_front() {
-    Some(token) if value_head_kind::<Src>(token.token()).is_some() => Action::Continue,
-    _ => Action::Stop,
-  })
+#[inline]
+fn eat_float<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<FloatValue<C::Slice>>, C> {
+  Ok(eat_text(inp, Kind::Float)?.map(|(span, text)| FloatValue::new(span, text)))
 }
 
-pub(crate) fn decide_object_field_head<'inp, Src, Ctx>(
-  mut peeked: Peeked<'_, 'inp, GraphqlLexer<'inp, Src>, U1>,
-  _: EmitterView<'_, 'inp, GraphqlLexer<'inp, Src>, Ctx::Emitter, GraphQL>,
-) -> Result<Action, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-{
-  Ok(match peeked.pop_front() {
-    Some(token) if matches!(token.token(), GraphqlToken::<'inp, Src>::RBrace) => Action::Stop,
-    Some(_) => Action::Continue,
-    None => Action::Stop,
-  })
+#[inline]
+fn eat_boolean<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<BooleanValue<C::Slice>>, C> {
+  let word = eat_word(inp, |keyword| match keyword {
+    Some(ContextualKeyword::True) => Some(true),
+    Some(ContextualKeyword::False) => Some(false),
+    _ => None,
+  })?;
+  Ok(word.map(|(value, span, _)| BooleanValue::new(span, value)))
 }
 
-fn guard_object_field_phase<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  expected: Expectation,
-  eot_hint: ObjectFieldValueHint,
-  mut accepts: impl FnMut(&GraphqlToken<'inp, Src>) -> bool,
-) -> Result<(), GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  let off = *inp.offset();
-  // `peek_head_map`, not a raw `peek` — smear issue #177. The `None` arm below keeps its rich
-  // `UnexpectedEnd` hint for a document that genuinely ended; a scanner stop no longer reaches it,
-  // because `peek_head_map` raises the marked end-of-input error before the absence is decided.
-  let rejected =
-    match inp.peek_head_map(|token| (accepts(token.data), *token.span, token.data.kind()))? {
-      Some((true, ..)) => return Ok(()),
-      Some((false, span, kind)) => Some((span, kind)),
-      None => None,
-    };
+#[inline]
+fn eat_null<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<NullValue<C::Slice>>, C> {
+  let word = eat_word(inp, |keyword| {
+    (keyword == Some(ContextualKeyword::Null)).then_some(())
+  })?;
+  Ok(word.map(|((), span, text)| NullValue::new(span, text)))
+}
 
-  match rejected {
-    Some((span, kind)) => Err(DialectGraphqlError::unexpected_token(kind, expected, span).into()),
-    None => Err(
-      DialectGraphqlError::unexpected_end_of_object_field_value(
-        eot_hint,
-        SimpleSpan::new(off, off),
-      )
-      .into(),
-    ),
+#[inline]
+fn eat_enum<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<EnumValue<C::Slice>>, C> {
+  let word = eat_word(inp, |keyword| match keyword {
+    Some(ContextualKeyword::True | ContextualKeyword::False | ContextualKeyword::Null) => None,
+    _ => Some(()),
+  })?;
+  Ok(word.map(|((), span, text)| EnumValue::new(span, text)))
+}
+
+#[inline]
+fn eat_variable<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<VariableValue<C::Slice>>, C> {
+  match inp.eat(Kind::Dollar)? {
+    Some(dollar) => variable_after_dollar(inp, dollar).map(Some),
+    None => Ok(None),
   }
 }
 
-numeric_value_parser!(
-  list_value_with,
-  inp,
-  ValueList<GraphqlSlice<'inp, Src>, N>,
-  [contextual, delimited],
-  {
-    value_with::<Src, Ctx, N>
-      .repeated_while::<_, U1>(decide_value_head::<_, Ctx>)
-      .delimited_by_brackets()
-      .collect_with(Default::default())
-      .spanned_trimmed()
-      .parse_input(inp)
-      .map(|Spanned { span, data: values }| ListNode::new(span, values))
-  }
-);
+/// Parses a variable's name behind its `$`, whose span is `dollar`. A token that is no name remains
+/// available to the parent.
+#[inline]
+fn variable_after_dollar<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  dollar: SimpleSpan,
+) -> PResult<'inp, VariableValue<C::Slice>, C> {
+  let Some(name) = eat_name(inp)? else {
+    return Err(unexpected_or_end(inp, Expectation::Name));
+  };
+  let span = SimpleSpan::new(dollar.start(), name.span().end());
+  Ok(VariableValue::new(span, name))
+}
 
-numeric_value_parser!(
-  const_list_value_with,
-  inp,
-  ConstValueList<GraphqlSlice<'inp, Src>, N>,
-  [contextual, delimited],
-  {
-    const_value_with::<Src, Ctx, N>
-      .repeated_while::<_, U1>(decide_value_head::<_, Ctx>)
-      .delimited_by_brackets()
-      .collect_with(Default::default())
-      .spanned_trimmed()
-      .parse_input(inp)
-      .map(|Spanned { span, data: values }| ListNode::new(span, values))
-  }
-);
-
-numeric_value_parser!(
-  object_field_with,
-  inp,
-  ValueObjectField<GraphqlSlice<'inp, Src>, N>,
-  [contextual, delimited],
-  {
-    (|inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-      guard_object_field_phase(
-        inp,
-        Expectation::Name,
-        ObjectFieldValueHint::Name,
-        |token| token.is_identifier(),
-      )?;
-      name(inp)
-    })
-    .then_ignore(|inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-      guard_object_field_phase(
-        inp,
-        Expectation::Colon,
-        ObjectFieldValueHint::Colon,
-        |token| token.is_colon(),
-      )?;
-      colon(inp)
-    })
-    .then(|inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-      guard_object_field_phase(
-        inp,
-        Expectation::InputValue,
-        ObjectFieldValueHint::Value,
-        |token| value_head_kind::<Src>(token).is_some(),
-      )?;
-      value_with::<Src, Ctx, N>(inp)
-    })
-    .spanned_trimmed()
-    .map(
-      |Spanned {
-         span,
-         data: (name, value),
-       }| ObjectFieldNode::new(span, name, value),
-    )
-    .parse_input(inp)
-  }
-);
-
-numeric_value_parser!(
-  const_object_field_with,
-  inp,
-  ConstValueObjectField<GraphqlSlice<'inp, Src>, N>,
-  [contextual, delimited],
-  {
-    (|inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-      guard_object_field_phase(
-        inp,
-        Expectation::Name,
-        ObjectFieldValueHint::Name,
-        |token| token.is_identifier(),
-      )?;
-      name(inp)
-    })
-    .then_ignore(|inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-      guard_object_field_phase(
-        inp,
-        Expectation::Colon,
-        ObjectFieldValueHint::Colon,
-        |token| token.is_colon(),
-      )?;
-      colon(inp)
-    })
-    .then(|inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-      guard_object_field_phase(
-        inp,
-        Expectation::ConstInputValue,
-        ObjectFieldValueHint::Value,
-        is_const_value_head::<Src>,
-      )?;
-      const_value_with::<Src, Ctx, N>(inp)
-    })
-    .spanned_trimmed()
-    .map(
-      |Spanned {
-         span,
-         data: (name, value),
-       }| ObjectFieldNode::new(span, name, value),
-    )
-    .parse_input(inp)
-  }
-);
-
-numeric_value_parser!(
-  object_value_with,
-  inp,
-  ValueObject<GraphqlSlice<'inp, Src>, N>,
-  [contextual, delimited],
-  {
-    object_field_with::<Src, Ctx, N>
-      .repeated_while::<_, U1>(decide_object_field_head::<_, Ctx>)
-      .delimited_by_braces()
-      .collect_with(Default::default())
-      .spanned_trimmed()
-      .parse_input(inp)
-      .map(|Spanned { span, data: fields }| ObjectNode::new(span, fields))
-  }
-);
-
-numeric_value_parser!(
-  const_object_value_with,
-  inp,
-  ConstValueObject<GraphqlSlice<'inp, Src>, N>,
-  [contextual, delimited],
-  {
-    const_object_field_with::<Src, Ctx, N>
-      .repeated_while::<_, U1>(decide_object_field_head::<_, Ctx>)
-      .delimited_by_braces()
-      .collect_with(Default::default())
-      .spanned_trimmed()
-      .parse_input(inp)
-      .map(|Spanned { span, data: fields }| ObjectNode::new(span, fields))
-  }
-);
-
-value_parser!(
-  pub list_value,
-  inp,
-  AstList<GraphqlSlice<'inp, Src>>,
-  [contextual, delimited],
-  { list_value_with::<Src, Ctx, SliceNumbers>(inp) }
-);
-
-value_parser!(
-  pub const_list_value,
-  inp,
-  AstConstList<GraphqlSlice<'inp, Src>>,
-  [contextual, delimited],
-  { const_list_value_with::<Src, Ctx, SliceNumbers>(inp) }
-);
-
-value_parser!(
-  pub object_field,
-  inp,
-  ObjectField<GraphqlSlice<'inp, Src>>,
-  [contextual, delimited],
-  { object_field_with::<Src, Ctx, SliceNumbers>(inp) }
-);
-
-value_parser!(
-  pub const_object_field,
-  inp,
-  ConstObjectField<GraphqlSlice<'inp, Src>>,
-  [contextual, delimited],
-  { const_object_field_with::<Src, Ctx, SliceNumbers>(inp) }
-);
-
-value_parser!(
-  pub object_value,
-  inp,
-  AstObject<GraphqlSlice<'inp, Src>>,
-  [contextual, delimited],
-  { object_value_with::<Src, Ctx, SliceNumbers>(inp) }
-);
-
-value_parser!(
-  pub const_object_value,
-  inp,
-  AstConstObject<GraphqlSlice<'inp, Src>>,
-  [contextual, delimited],
-  { const_object_value_with::<Src, Ctx, SliceNumbers>(inp) }
-);
-
-numeric_value_parser!(value_with, inp, N::Value, [contextual, delimited], {
-  let int_head_arm =
-    |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-     _: &mut GraphqlInput<'inp, '_, Src, Ctx>| match token {
-      GraphqlToken::<'inp, Src>::LitInt(value) => match N::int(value) {
-        Ok(payload) => Ok(IntValue::new(span, payload).into()),
-        Err(err) => Err(N::report(err, span).into()),
-      },
-      _ => unreachable!("fused input-value arm received a non-int token"),
-    };
-  let float_head_arm =
-    |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-     _: &mut GraphqlInput<'inp, '_, Src, Ctx>| match token {
-      GraphqlToken::<'inp, Src>::LitFloat(value) => match N::float(value) {
-        Ok(payload) => Ok(FloatValue::new(span, payload).into()),
-        Err(err) => Err(N::report(err, span).into()),
-      },
-      _ => unreachable!("fused input-value arm received a non-float token"),
-    };
-  let inline_string_head_arm =
-    |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-     _: &mut GraphqlInput<'inp, '_, Src, Ctx>| match token {
-      GraphqlToken::<'inp, Src>::LitInlineStr(value) => {
-        Ok(StringValue::new(span, value.into()).into())
+/// Each leaf as a committed production, and as one that may decline.
+macro_rules! leaves {
+  ($($committed:ident $attempt:ident $eat:ident $node:ident;)+) => {$(
+    fn $committed<'inp, C: GraphqlContext<'inp>>(
+      inp: &mut GraphqlInput<'inp, C>,
+    ) -> PResult<'inp, $node<C::Slice>, C> {
+      match $eat(inp)? {
+        Some(value) => Ok(value),
+        None => Err(no_leaf(inp)),
       }
-      _ => unreachable!("fused input-value arm received a non-inline-string token"),
-    };
-  let block_string_head_arm =
-    |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-     _: &mut GraphqlInput<'inp, '_, Src, Ctx>| match token {
-      GraphqlToken::<'inp, Src>::LitBlockStr(value) => {
-        Ok(StringValue::new(span, value.into()).into())
-      }
-      _ => unreachable!("fused input-value arm received a non-block-string token"),
-    };
-  let identifier_head_arm =
-    |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-     _: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-      let keyword = token.downcast_ref();
-      match token {
-        GraphqlToken::<'inp, Src>::Identifier(value) => Ok(match keyword {
-          Some(ContextualKeyword::True) => BooleanValue::new(span, true).into(),
-          Some(ContextualKeyword::False) => BooleanValue::new(span, false).into(),
-          Some(ContextualKeyword::Null) => NullValue::new(span, value).into(),
-          _ => EnumValue::new(span, value).into(),
-        }),
-        _ => unreachable!("fused input-value arm received a non-identifier token"),
-      }
-    };
-  let dollar_head_arm =
-    |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-     inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| match token {
-      GraphqlToken::<'inp, Src>::Dollar => variable_after_dollar(span.start(), inp).map(Into::into),
-      _ => unreachable!("fused input-value arm received a non-dollar token"),
-    };
+    }
 
-  match (
-    int_head_arm,
-    float_head_arm,
-    inline_string_head_arm,
-    block_string_head_arm,
-    identifier_head_arm,
-    dollar_head_arm,
+    fn $attempt<'inp, C: GraphqlContext<'inp>>(
+      inp: &mut GraphqlInput<'inp, C>,
+    ) -> PResult<'inp, ParseAttempt<$node<C::Slice>>, C> {
+      $eat(inp).map(ParseAttempt::from)
+    }
+  )+};
+}
+
+leaves! {
+  int_value try_int_value eat_int IntValue;
+  float_value try_float_value eat_float FloatValue;
+  string_value try_string_value eat_string StringValue;
+  boolean_value try_boolean_value eat_boolean BooleanValue;
+  null_value try_null_value eat_null NullValue;
+  enum_value try_enum_value eat_enum EnumValue;
+}
+
+fn variable_value<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, VariableValue<C::Slice>, C> {
+  match eat_variable(inp)? {
+    Some(value) => Ok(value),
+    None => Err(unexpected_or_end(inp, Expectation::Dollar)),
+  }
+}
+
+fn try_variable_value<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ParseAttempt<VariableValue<C::Slice>>, C> {
+  eat_variable(inp).map(ParseAttempt::from)
+}
+
+// ── the values, over what their numbers carry ───────────────────────────────────────────────────
+//
+// Each production that can hold a number is written once, generic in `N`: it says what a numeric
+// leaf carries, how one is made, how that fails, and which of the value trees the productions build.
+// The slice parser and the materialised ones are then the same parser at every payload.
+
+/// The value at the head, or `None` where none begins there.
+///
+/// A caller says what it wanted there, which is not the same everywhere.
+#[inline(never)]
+fn eat_value_with<'inp, C, N>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<N::Value>, C>
+where
+  C: GraphqlContext<'inp>,
+  N: Numbers<C::Slice>,
+{
+  Ok(Some(match inp.peek()? {
+    Some(Kind::Dollar) => {
+      let dollar = inp.take();
+      variable_after_dollar(inp, dollar)?.into()
+    }
+    Some(Kind::LBracket) => list_value_with::<C, N>(inp)?.into(),
+    Some(Kind::LBrace) => object_value_with::<C, N>(inp)?.into(),
+    _ => return eat_scalar::<C, N, N::Value>(inp),
+  }))
+}
+
+/// As [`eat_value_with`], for a constant one.
+#[inline(never)]
+fn eat_const_value_with<'inp, C, N>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<N::ConstValue>, C>
+where
+  C: GraphqlContext<'inp>,
+  N: Numbers<C::Slice>,
+{
+  Ok(Some(match inp.peek()? {
+    Some(Kind::LBracket) => const_list_value_with::<C, N>(inp)?.into(),
+    Some(Kind::LBrace) => const_object_value_with::<C, N>(inp)?.into(),
+    _ => return eat_scalar::<C, N, N::ConstValue>(inp),
+  }))
+}
+
+/// The value of one token at the head, or `None` where none is: what the two kinds of values have in
+/// common.
+#[inline(always)]
+fn eat_scalar<'inp, C, N, V>(inp: &mut GraphqlInput<'inp, C>) -> PResult<'inp, Option<V>, C>
+where
+  C: GraphqlContext<'inp>,
+  N: Numbers<C::Slice>,
+  V: numbers::Scalars<C::Slice, N::Int, N::Float>,
+{
+  Ok(Some(match inp.peek()? {
+    Some(Kind::Identifier) => {
+      let span = inp.take();
+      let text = inp.text(&span);
+      match text.as_ref() {
+        b"true" => BooleanValue::new(span, true).into(),
+        b"false" => BooleanValue::new(span, false).into(),
+        b"null" => NullValue::new(span, text).into(),
+        _ => EnumValue::new(span, text).into(),
+      }
+    }
+    Some(Kind::Int) => {
+      let span = inp.take();
+      match N::int(inp.text(&span)) {
+        Ok(payload) => IntValue::new(span, payload).into(),
+        Err(error) => return Err(Failure::new(N::report(error, span))),
+      }
+    }
+    Some(Kind::Float) => {
+      let span = inp.take();
+      match N::float(inp.text(&span)) {
+        Ok(payload) => FloatValue::new(span, payload).into(),
+        Err(error) => return Err(Failure::new(N::report(error, span))),
+      }
+    }
+    Some(Kind::InlineString | Kind::BlockString) => return Ok(eat_string(inp)?.map(V::from)),
+    _ => return Ok(None),
+  }))
+}
+
+fn value_with<'inp, C, N>(inp: &mut GraphqlInput<'inp, C>) -> PResult<'inp, N::Value, C>
+where
+  C: GraphqlContext<'inp>,
+  N: Numbers<C::Slice>,
+{
+  match eat_value_with::<C, N>(inp)? {
+    Some(value) => Ok(value),
+    None => Err(unexpected_or_end(inp, Expectation::InputValue)),
+  }
+}
+
+fn const_value_with<'inp, C, N>(inp: &mut GraphqlInput<'inp, C>) -> PResult<'inp, N::ConstValue, C>
+where
+  C: GraphqlContext<'inp>,
+  N: Numbers<C::Slice>,
+{
+  match eat_const_value_with::<C, N>(inp)? {
+    Some(value) => Ok(value),
+    None => Err(unexpected_or_end(inp, Expectation::ConstInputValue)),
+  }
+}
+
+/// Does a value begin at a token of `kind`? A list of constants goes on at a `$` too, which its
+/// element then refuses for what it is.
+#[inline(always)]
+const fn begins_value(kind: Kind) -> bool {
+  matches!(
+    kind,
+    Kind::Identifier
+      | Kind::Int
+      | Kind::Float
+      | Kind::InlineString
+      | Kind::BlockString
+      | Kind::Dollar
+      | Kind::LBracket
+      | Kind::LBrace
   )
-    .fused_dispatch_on_kind(&[
-      SyntacticTokenKind::Int,
-      SyntacticTokenKind::Float,
-      SyntacticTokenKind::InlineString,
-      SyntacticTokenKind::BlockString,
-      SyntacticTokenKind::Identifier,
-      SyntacticTokenKind::Dollar,
-    ])
-    .try_parse_input(inp)?
-  {
-    ParseAttempt::Accept(value) => Ok(value),
-    ParseAttempt::Decline => {
-      let off = *inp.offset();
-      // `peek_head_map`, not a raw `peek`: this arm synthesises a plain `UnexpectedEot` on
-      // absence, and a scanner stop reaching it that way is exactly the false negative tokora's
-      // terminal-aware primitives exist for — smear issue #177, Codex round 1.
-      let list = match inp.peek_head_map(|head| {
-        (
-          matches!(head.data, GraphqlToken::<'inp, Src>::LBracket),
-          matches!(head.data, GraphqlToken::<'inp, Src>::LBrace),
-          head.data.kind(),
-          *head.span,
-        )
-      })? {
-        Some((true, _, _, _)) => true,
-        Some((_, true, _, _)) => false,
-        Some((_, _, kind, span)) => {
-          return Err(
-            DialectGraphqlError::unexpected_token(kind, Expectation::InputValue, span).into(),
-          );
-        }
-        None => return Err(UnexpectedEot::eot_of(off).into()),
-      };
-
-      if list {
-        list_value_with::<Src, Ctx, N>(inp).map(Into::into)
-      } else {
-        object_value_with::<Src, Ctx, N>(inp).map(Into::into)
-      }
-    }
-  }
-});
-
-numeric_value_parser!(
-  const_value_with,
-  inp,
-  N::ConstValue,
-  [contextual, delimited],
-  {
-    let int_head_arm =
-      |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-       _: &mut GraphqlInput<'inp, '_, Src, Ctx>| match token {
-        GraphqlToken::<'inp, Src>::LitInt(value) => match N::int(value) {
-          Ok(payload) => Ok(IntValue::new(span, payload).into()),
-          Err(err) => Err(N::report(err, span).into()),
-        },
-        _ => unreachable!("fused const-input-value arm received a non-int token"),
-      };
-    let float_head_arm =
-      |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-       _: &mut GraphqlInput<'inp, '_, Src, Ctx>| match token {
-        GraphqlToken::<'inp, Src>::LitFloat(value) => match N::float(value) {
-          Ok(payload) => Ok(FloatValue::new(span, payload).into()),
-          Err(err) => Err(N::report(err, span).into()),
-        },
-        _ => unreachable!("fused const-input-value arm received a non-float token"),
-      };
-    let inline_string_head_arm =
-      |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-       _: &mut GraphqlInput<'inp, '_, Src, Ctx>| match token {
-        GraphqlToken::<'inp, Src>::LitInlineStr(value) => {
-          Ok(Into::into(StringValue::new(span, value.into())))
-        }
-        _ => unreachable!("fused const-input-value arm received a non-inline-string token"),
-      };
-    let block_string_head_arm =
-      |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-       _: &mut GraphqlInput<'inp, '_, Src, Ctx>| match token {
-        GraphqlToken::<'inp, Src>::LitBlockStr(value) => {
-          Ok(Into::into(StringValue::new(span, value.into())))
-        }
-        _ => unreachable!("fused const-input-value arm received a non-block-string token"),
-      };
-    let identifier_head_arm =
-      |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-       _: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-        let keyword = token.downcast_ref();
-        match token {
-          GraphqlToken::<'inp, Src>::Identifier(value) => Ok(match keyword {
-            Some(ContextualKeyword::True) => BooleanValue::new(span, true).into(),
-            Some(ContextualKeyword::False) => BooleanValue::new(span, false).into(),
-            Some(ContextualKeyword::Null) => NullValue::new(span, value).into(),
-            _ => EnumValue::new(span, value).into(),
-          }),
-          _ => unreachable!("fused const-input-value arm received a non-identifier token"),
-        }
-      };
-
-    match (
-      int_head_arm,
-      float_head_arm,
-      inline_string_head_arm,
-      block_string_head_arm,
-      identifier_head_arm,
-    )
-      .fused_dispatch_on_kind(&[
-        SyntacticTokenKind::Int,
-        SyntacticTokenKind::Float,
-        SyntacticTokenKind::InlineString,
-        SyntacticTokenKind::BlockString,
-        SyntacticTokenKind::Identifier,
-      ])
-      .try_parse_input(inp)?
-    {
-      ParseAttempt::Accept(value) => Ok(value),
-      ParseAttempt::Decline => {
-        let off = *inp.offset();
-        // `peek_head_map`, not a raw `peek`: this arm synthesises a plain `UnexpectedEot` on
-        // absence, and a scanner stop reaching it that way is exactly the false negative tokora's
-        // terminal-aware primitives exist for — smear issue #177, Codex round 1.
-        let list = match inp.peek_head_map(|head| {
-          (
-            matches!(head.data, GraphqlToken::<'inp, Src>::LBracket),
-            matches!(head.data, GraphqlToken::<'inp, Src>::LBrace),
-            head.data.kind(),
-            *head.span,
-          )
-        })? {
-          Some((true, _, _, _)) => true,
-          Some((_, true, _, _)) => false,
-          Some((_, _, kind, span)) => {
-            return Err(
-              DialectGraphqlError::unexpected_token(kind, Expectation::ConstInputValue, span)
-                .into(),
-            );
-          }
-          None => return Err(UnexpectedEot::eot_of(off).into()),
-        };
-
-        if list {
-          const_list_value_with::<Src, Ctx, N>(inp).map(Into::into)
-        } else {
-          const_object_value_with::<Src, Ctx, N>(inp).map(Into::into)
-        }
-      }
-    }
-  }
-);
-
-value_parser!(
-  pub(super) value,
-  inp,
-  InputValue<GraphqlSlice<'inp, Src>>,
-  [contextual, delimited],
-  { value_with::<Src, Ctx, SliceNumbers>(inp) }
-);
-
-value_parser!(
-  pub(super) const_value,
-  inp,
-  ConstInputValue<GraphqlSlice<'inp, Src>>,
-  [contextual, delimited],
-  { const_value_with::<Src, Ctx, SliceNumbers>(inp) }
-);
-
-numeric_value_parser!(
-  committed_default_value_with,
-  inp,
-  ValueDefault<GraphqlSlice<'inp, Src>, N>,
-  [contextual, delimited],
-  {
-    let validated_const_tail = |inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-      let off = *inp.offset();
-      const_value_with::<Src, Ctx, N>
-        .peek_then::<_, U1>(
-          move |mut peeked: Peeked<'_, 'inp, GraphqlLexer<'inp, Src>, U1>, _| match peeked
-            .pop_front()
-          {
-            Some(token) if is_const_value_head::<Src>(token.token()) => Ok(()),
-            Some(token) => Err(
-              DialectGraphqlError::unexpected_token(
-                token.token().kind(),
-                Expectation::ConstInputValue,
-                *token.span(),
-              )
-              .into(),
-            ),
-            None => Err(
-              DialectGraphqlError::maybe_unexpected_token(
-                None,
-                Expectation::ConstInputValue,
-                SimpleSpan::new(off, off),
-              )
-              .into(),
-            ),
-          },
-        )
-        .parse_input(inp)
-    };
-
-    equal
-      .ignore_then(validated_const_tail)
-      .spanned_trimmed()
-      .map(|Spanned { span, data: value }| DefaultInputValueNode::new(span, value))
-      .parse_input(inp)
-  }
-);
-
-numeric_value_parser!(
-  try_default_value_with,
-  inp,
-  ParseAttempt<ValueDefault<GraphqlSlice<'inp, Src>, N>>,
-  [contextual, delimited],
-  {
-    committed_default_value_with::<Src, Ctx, N>
-      .peek_then_try::<_, U1>(
-        |mut peeked: Peeked<'_, 'inp, GraphqlLexer<'inp, Src>, U1>,
-         _: EmitterView<'_, 'inp, GraphqlLexer<'inp, Src>, Ctx::Emitter, GraphQL>|
-         -> Result<Action, GraphqlError<'inp, Src, Ctx>> {
-          Ok(match peeked.pop_front() {
-            Some(equal) if equal.token().is_equal() => Action::Continue,
-            _ => Action::Stop,
-          })
-        },
-      )
-      .try_parse_input(inp)
-  }
-);
-
-numeric_value_parser!(
-  default_value_with,
-  inp,
-  Option<ValueDefault<GraphqlSlice<'inp, Src>, N>>,
-  [contextual, delimited],
-  { try_default_value_with::<Src, Ctx, N>(inp).map(Into::into) }
-);
-
-// No slice-payload wrapper for `committed_default_value_with`: it was private and reached only
-// from `try_default_value`, which now reaches the generic form directly. A wrapper kept for
-// symmetry would be dead code in every configuration.
-
-value_parser!(
-  pub try_default_value,
-  inp,
-  ParseAttempt<DefaultInputValue<GraphqlSlice<'inp, Src>>>,
-  [contextual, delimited],
-  { try_default_value_with::<Src, Ctx, SliceNumbers>(inp) }
-);
-
-value_parser!(
-  pub default_value,
-  inp,
-  Option<DefaultInputValue<GraphqlSlice<'inp, Src>>>,
-  [contextual, delimited],
-  { default_value_with::<Src, Ctx, SliceNumbers>(inp) }
-);
-
-macro_rules! graphql_slice_api {
-  ($slice:ident, $node:ty, $parse:ident, [], $spec:literal) => {
-    graphql_slice_api!(@graphql $slice, $node, $parse, [], $spec);
-  };
-  ($slice:ident, $node:ty, $parse:ident, $try_parse:ident, [], $spec:literal) => {
-    graphql_slice_api!(@graphql $slice, $node, $parse, [], $spec);
-    graphql_slice_api!(@try $slice, $node, $try_parse, [], $spec);
-  };
-  ($slice:ident, $node:ty, $parse:ident, $try_parse:ident, [eot], $spec:literal) => {
-    graphql_slice_api!(@graphql $slice, $node, $parse, [], $spec);
-    graphql_slice_api!(
-      @try $slice,
-      $node,
-      $try_parse,
-      [
-      ],
-      $spec
-    );
-  };
-  (
-    $slice:ident,
-    $node:ty,
-    $parse:ident,
-    $try_parse:ident,
-    [contextual],
-    $spec:literal
-  ) => {
-    graphql_slice_api!(
-      @graphql $slice,
-      $node,
-      $parse,
-      [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-      $spec
-    );
-    graphql_slice_api!(
-      @try $slice,
-      $node,
-      $try_parse,
-      [
-        GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-      ],
-      $spec
-    );
-  };
-  (
-    $slice:ident,
-    $node:ty,
-    $parse:ident,
-    [contextual, delimited],
-    $spec:literal
-  ) => {
-    graphql_slice_api!(
-      @graphql $slice,
-      $node,
-      $parse,
-      [
-        GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-        GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<$slice>>,
-      ],
-      $spec
-    );
-  };
-  (
-    @graphql $slice:ident,
-    $node:ty,
-    $parse:ident,
-    [$($bounds:tt)*],
-    $spec:literal
-  ) => {
-    impl<$slice> $node {
-      /// Parses this committed GraphQL production.
-      ///
-      /// The lexer source is inferred from `inp`.
-      #[doc = $spec]
-      pub fn graphql<'inp, Src, Ctx>(
-        inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-      ) -> Result<Self, GraphqlError<'inp, Src, Ctx>>
-      where
-        Src: Source<usize, Slice<'inp> = $slice> + ?Sized,
-        $slice: Slice<'inp> + Clone + 'inp + $crate::value::Leaf,
-        GraphqlLexer<'inp, Src>: Lexer<
-          'inp,
-          Source = Src,
-          Token = GraphqlToken<'inp, Src>,
-          Span = SimpleSpan,
-          Offset = usize,
-        >,
-        $($bounds)*
-        Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-      {
-        $parse(inp)
-      }
-    }
-  };
-  (
-    @try $slice:ident,
-    $node:ty,
-    $try_parse:ident,
-    [$($bounds:tt)*],
-    $spec:literal
-  ) => {
-    impl<$slice> $node {
-      /// Attempts this GraphQL production without consuming on a head mismatch.
-      ///
-      /// The lexer source is inferred from `inp`.
-      #[doc = $spec]
-      pub fn try_graphql<'inp, Src, Ctx>(
-        inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-      ) -> Result<ParseAttempt<Self>, GraphqlError<'inp, Src, Ctx>>
-      where
-        Src: Source<usize, Slice<'inp> = $slice> + ?Sized,
-        $slice: Slice<'inp> + Clone + 'inp + $crate::value::Leaf,
-        GraphqlLexer<'inp, Src>: Lexer<
-          'inp,
-          Source = Src,
-          Token = GraphqlToken<'inp, Src>,
-          Span = SimpleSpan,
-          Offset = usize,
-        >,
-        $($bounds)*
-        Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-      {
-        $try_parse(inp)
-      }
-    }
-  };
 }
 
-graphql_slice_api!(
-  S,
-  IntValue<S>,
-  int_value,
-  try_int_value,
-  [],
-  "See the [GraphQL Int Value specification](https://spec.graphql.org/draft/#sec-Int-Value)."
-);
-graphql_slice_api!(
-  S,
-  FloatValue<S>,
-  float_value,
-  try_float_value,
-  [],
-  "See the [GraphQL Float Value specification](https://spec.graphql.org/draft/#sec-Float-Value)."
-);
-graphql_slice_api!(
-  S,
-  StringValue<S>,
-  string_value,
-  try_string_value,
-  [],
-  "See the [GraphQL String Value specification](https://spec.graphql.org/draft/#sec-String-Value)."
-);
-graphql_slice_api!(
-  S,
-  BooleanValue<S>,
-  boolean_value,
-  try_boolean_value,
-  [contextual],
-  "See the [GraphQL Boolean Value specification](https://spec.graphql.org/draft/#sec-Boolean-Value)."
-);
-graphql_slice_api!(
-  S,
-  NullValue<S>,
-  null_value,
-  try_null_value,
-  [contextual],
-  "See the [GraphQL Null Value specification](https://spec.graphql.org/draft/#sec-Null-Value)."
-);
-graphql_slice_api!(
-  S,
-  EnumValue<S>,
-  enum_value,
-  try_enum_value,
-  [contextual],
-  "See the [GraphQL Enum Value specification](https://spec.graphql.org/draft/#sec-Enum-Value)."
-);
-graphql_slice_api!(
-  S,
-  VariableValue<S>,
-  variable_value,
-  try_variable_value,
-  [eot],
-  "See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables)."
-);
-graphql_slice_api!(
-  S,
-  AstList<S>,
-  list_value,
-  [contextual, delimited],
-  "See the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value)."
-);
-graphql_slice_api!(
-  S,
-  AstConstList<S>,
-  const_list_value,
-  [contextual, delimited],
-  "See the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value)."
-);
-graphql_slice_api!(
-  S,
-  ObjectField<S>,
-  object_field,
-  [contextual, delimited],
-  "See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values)."
-);
-graphql_slice_api!(
-  S,
-  ConstObjectField<S>,
-  const_object_field,
-  [contextual, delimited],
-  "See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values)."
-);
-graphql_slice_api!(
-  S,
-  AstObject<S>,
-  object_value,
-  [contextual, delimited],
-  "See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values)."
-);
-graphql_slice_api!(
-  S,
-  AstConstObject<S>,
-  const_object_value,
-  [contextual, delimited],
-  "See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values)."
-);
-graphql_slice_api!(
-  S,
-  InputValue<S>,
-  value,
-  [contextual, delimited],
-  "See the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values)."
-);
-graphql_slice_api!(
-  S,
-  ConstInputValue<S>,
-  const_value,
-  [contextual, delimited],
-  "See the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values)."
-);
+fn list_value_with<'inp, C, N>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ValueList<C::Slice, N>, C>
+where
+  C: GraphqlContext<'inp>,
+  N: Numbers<C::Slice>,
+{
+  let Enclosed { span, elements, .. } =
+    enclosed::<C, Bracket, _>(inp, begins_value, value_with::<C, N>)?;
+  Ok(ListNode::new(span, Nested::new(elements)))
+}
+
+fn const_list_value_with<'inp, C, N>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ConstValueList<C::Slice, N>, C>
+where
+  C: GraphqlContext<'inp>,
+  N: Numbers<C::Slice>,
+{
+  let Enclosed { span, elements, .. } =
+    enclosed::<C, Bracket, _>(inp, begins_value, const_value_with::<C, N>)?;
+  Ok(ListNode::new(span, Nested::new(elements)))
+}
+
+/// Refuses the head where a field of an object wants `expected`. Where the source ends there, `part`
+/// says which part of the field is missing.
+#[cold]
+#[inline(never)]
+fn unexpected_in_field<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  expected: Expectation,
+  part: ObjectFieldValueHint,
+) -> FailureOf<'inp, C> {
+  let end = inp.offset();
+  match inp.is_end() {
+    Ok(true) => Failure::new(Error::unexpected_end_of_object_field_value(
+      part,
+      SimpleSpan::new(end, end),
+    )),
+    Ok(false) => unexpected(inp, expected),
+    Err(failure) => failure,
+  }
+}
+
+/// Parses `Name ':'`, what a field of an object begins with.
+#[inline(always)]
+fn field_name<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Name<C::Slice>, C> {
+  let Some((span, text)) = eat_text(inp, Kind::Identifier)? else {
+    return Err(unexpected_in_field(
+      inp,
+      Expectation::Name,
+      ObjectFieldValueHint::Name,
+    ));
+  };
+  if inp.eat(Kind::Colon)?.is_none() {
+    return Err(unexpected_in_field(
+      inp,
+      Expectation::Colon,
+      ObjectFieldValueHint::Colon,
+    ));
+  }
+  Ok(Name::new(span, text))
+}
+
+fn object_field_with<'inp, C, N>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ValueObjectField<C::Slice, N>, C>
+where
+  C: GraphqlContext<'inp>,
+  N: Numbers<C::Slice>,
+{
+  let name = field_name(inp)?;
+  let Some(value) = eat_value_with::<C, N>(inp)? else {
+    return Err(unexpected_in_field(
+      inp,
+      Expectation::InputValue,
+      ObjectFieldValueHint::Value,
+    ));
+  };
+  let span = SimpleSpan::new(name.span().start(), inp.offset());
+  Ok(ObjectFieldNode::new(span, name, value))
+}
+
+fn const_object_field_with<'inp, C, N>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ConstValueObjectField<C::Slice, N>, C>
+where
+  C: GraphqlContext<'inp>,
+  N: Numbers<C::Slice>,
+{
+  let name = field_name(inp)?;
+  let Some(value) = eat_const_value_with::<C, N>(inp)? else {
+    return Err(unexpected_in_field(
+      inp,
+      Expectation::ConstInputValue,
+      ObjectFieldValueHint::Value,
+    ));
+  };
+  let span = SimpleSpan::new(name.span().start(), inp.offset());
+  Ok(ObjectFieldNode::new(span, name, value))
+}
+
+fn object_value_with<'inp, C, N>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ValueObject<C::Slice, N>, C>
+where
+  C: GraphqlContext<'inp>,
+  N: Numbers<C::Slice>,
+{
+  let Enclosed { span, elements, .. } =
+    enclosed::<C, Brace, _>(inp, |_| true, object_field_with::<C, N>)?;
+  Ok(ObjectNode::new(span, Nested::new(elements)))
+}
+
+fn const_object_value_with<'inp, C, N>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ConstValueObject<C::Slice, N>, C>
+where
+  C: GraphqlContext<'inp>,
+  N: Numbers<C::Slice>,
+{
+  let Enclosed { span, elements, .. } =
+    enclosed::<C, Brace, _>(inp, |_| true, const_object_field_with::<C, N>)?;
+  Ok(ObjectNode::new(span, Nested::new(elements)))
+}
+
+/// The default value at the head, or `None` where no `=` is.
+fn default_value_with<'inp, C, N>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<ValueDefault<C::Slice, N>>, C>
+where
+  C: GraphqlContext<'inp>,
+  N: Numbers<C::Slice>,
+{
+  let Some(equal) = inp.eat(Kind::Equal)? else {
+    return Ok(None);
+  };
+  let Some(value) = eat_const_value_with::<C, N>(inp)? else {
+    return Err(unexpected(inp, Expectation::ConstInputValue));
+  };
+  let span = SimpleSpan::new(equal.start(), inp.offset());
+  Ok(Some(DefaultInputValueNode::new(span, value)))
+}
+
+fn try_default_value_with<'inp, C, N>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ParseAttempt<ValueDefault<C::Slice, N>>, C>
+where
+  C: GraphqlContext<'inp>,
+  N: Numbers<C::Slice>,
+{
+  default_value_with::<C, N>(inp).map(ParseAttempt::from)
+}
+
+// ── the slice parser: the productions over the source's own text ────────────────────────────────
+
+/// Parses any executable value where an argument wants one.
+#[inline(always)]
+pub(super) fn take_value<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, InputValue<C::Slice>, C> {
+  match eat_value_with::<C, SliceNumbers>(inp)? {
+    Some(value) => Ok(value),
+    None => Err(unexpected(inp, Expectation::InputValue)),
+  }
+}
+
+/// Parses any constant value where an argument wants one.
+#[inline(always)]
+pub(super) fn take_const_value<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
+  match eat_const_value_with::<C, SliceNumbers>(inp)? {
+    Some(value) => Ok(value),
+    None => Err(unexpected(inp, Expectation::ConstInputValue)),
+  }
+}
+
+macro_rules! over_slices {
+  ($($(#[$meta:meta])* $visibility:vis $name:ident => $generic:ident: $output:ty;)+) => {$(
+    $(#[$meta])*
+    $visibility fn $name<'inp, C: GraphqlContext<'inp>>(
+      inp: &mut GraphqlInput<'inp, C>,
+    ) -> PResult<'inp, $output, C> {
+      $generic::<C, SliceNumbers>(inp)
+    }
+  )+};
+}
+
+over_slices! {
+  value => value_with: InputValue<C::Slice>;
+  const_value => const_value_with: ConstInputValue<C::Slice>;
+  /// Parses a committed GraphQL list value.
+  pub list_value => list_value_with: AstList<C::Slice>;
+  /// Parses a committed GraphQL list value of constants.
+  pub const_list_value => const_list_value_with: AstConstList<C::Slice>;
+  /// Parses one committed field of a GraphQL input object value.
+  pub object_field => object_field_with: ObjectField<C::Slice>;
+  /// Parses one committed field of a constant GraphQL input object value.
+  pub const_object_field => const_object_field_with: ConstObjectField<C::Slice>;
+  /// Parses a committed GraphQL input object value.
+  pub object_value => object_value_with: AstObject<C::Slice>;
+  /// Parses a committed GraphQL input object value of constants.
+  pub const_object_value => const_object_value_with: AstConstObject<C::Slice>;
+  /// Attempts a GraphQL default value, declining without consuming when `=` is absent.
+  pub try_default_value => try_default_value_with: ParseAttempt<DefaultInputValue<C::Slice>>;
+  /// Parses an optional GraphQL default value: `None`, and nothing consumed, when `=` is absent.
+  pub default_value => default_value_with: Option<DefaultInputValue<C::Slice>>;
+}
+
+graphql_api! {
+  /// Parses a committed GraphQL int value.
+  ///
+  /// See the [GraphQL Int Value specification](https://spec.graphql.org/draft/#sec-Int-Value).
+  S, IntValue<S>, int_value, try try_int_value;
+
+  /// Parses a committed GraphQL float value.
+  ///
+  /// See the [GraphQL Float Value specification](https://spec.graphql.org/draft/#sec-Float-Value).
+  S, FloatValue<S>, float_value, try try_float_value;
+
+  /// Parses a committed GraphQL string value.
+  ///
+  /// See the [GraphQL String Value specification](https://spec.graphql.org/draft/#sec-String-Value).
+  S, StringValue<S>, string_value, try try_string_value;
+
+  /// Parses a committed GraphQL boolean value.
+  ///
+  /// See the [GraphQL Boolean Value specification](https://spec.graphql.org/draft/#sec-Boolean-Value).
+  S, BooleanValue<S>, boolean_value, try try_boolean_value;
+
+  /// Parses a committed GraphQL null value.
+  ///
+  /// See the [GraphQL Null Value specification](https://spec.graphql.org/draft/#sec-Null-Value).
+  S, NullValue<S>, null_value, try try_null_value;
+
+  /// Parses a committed GraphQL enum value.
+  ///
+  /// See the [GraphQL Enum Value specification](https://spec.graphql.org/draft/#sec-Enum-Value).
+  S, EnumValue<S>, enum_value, try try_enum_value;
+
+  /// Parses a committed GraphQL variable.
+  ///
+  /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
+  S, VariableValue<S>, variable_value, try try_variable_value;
+
+  /// Parses a committed GraphQL list value.
+  ///
+  /// See the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value).
+  S, AstList<S>, list_value;
+
+  /// Parses a committed GraphQL list value of constants.
+  ///
+  /// See the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value).
+  S, AstConstList<S>, const_list_value;
+
+  /// Parses one committed field of a GraphQL input object value.
+  ///
+  /// See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
+  S, ObjectField<S>, object_field;
+
+  /// Parses one committed field of a constant GraphQL input object value.
+  ///
+  /// See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
+  S, ConstObjectField<S>, const_object_field;
+
+  /// Parses a committed GraphQL input object value.
+  ///
+  /// See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
+  S, AstObject<S>, object_value;
+
+  /// Parses a committed GraphQL input object value of constants.
+  ///
+  /// See the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
+  S, AstConstObject<S>, const_object_value;
+
+  /// Parses any committed GraphQL input value.
+  ///
+  /// See the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).
+  S, InputValue<S>, value;
+
+  /// Parses any committed constant GraphQL input value.
+  ///
+  /// See the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).
+  S, ConstInputValue<S>, const_value;
+}
 
 impl<S> DefaultInputValue<S> {
   /// Parses an optional GraphQL default value.
   ///
-  /// The lexer source is inferred from `inp`.
+  /// The context's source gives the slice that the node holds.
   ///
   /// See the [GraphQL Input Value Definitions specification](https://spec.graphql.org/draft/#sec-Input-Value-Definitions).
-  pub fn graphql<'inp, Src, Ctx>(
-    inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  ) -> Result<Option<Self>, GraphqlError<'inp, Src, Ctx>>
+  #[inline]
+  pub fn graphql<'inp, C>(inp: &mut GraphqlInput<'inp, C>) -> PResult<'inp, Option<Self>, C>
   where
-    Src: Source<usize, Slice<'inp> = S> + ?Sized,
-    S: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-    GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-    GraphqlLexer<'inp, Src>:
-      Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-    Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-    GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<S>>,
+    C: GraphqlContext<'inp, Slice = S>,
+    S: tokora::Slice<'inp> + Clone,
   {
     default_value(inp)
   }
 
   /// Attempts a GraphQL default value without consuming when `=` is absent.
   ///
-  /// The lexer source is inferred from `inp`.
+  /// The context's source gives the slice that the node holds.
   ///
   /// See the [GraphQL Input Value Definitions specification](https://spec.graphql.org/draft/#sec-Input-Value-Definitions).
-  pub fn try_graphql<'inp, Src, Ctx>(
-    inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  ) -> Result<ParseAttempt<Self>, GraphqlError<'inp, Src, Ctx>>
+  #[inline]
+  pub fn try_graphql<'inp, C>(
+    inp: &mut GraphqlInput<'inp, C>,
+  ) -> PResult<'inp, ParseAttempt<Self>, C>
   where
-    Src: Source<usize, Slice<'inp> = S> + ?Sized,
-    S: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-    GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-    GraphqlLexer<'inp, Src>:
-      Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-    Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-    GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<S>>,
+    C: GraphqlContext<'inp, Slice = S>,
+    S: tokora::Slice<'inp> + Clone,
   {
     try_default_value(inp)
   }

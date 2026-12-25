@@ -1,9 +1,7 @@
 //! GraphQL's two parser layers, and the trait both implement.
 
-use smear_lexer::{SyntaxErrorKind, graphql::ContextualKeyword, limits::SyntacticLimits};
-use tokora::{
-  Lexer, Parse as _, Parser, SimpleSpan, Source, diagnostic::Diagnose, utils::DowncastRef,
-};
+use smear_lexer::{SyntaxErrorKind, limits::SyntacticLimits, tk::Lexer};
+use tokora::{SimpleSpan, Source, diagnostic::Diagnose};
 
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 use super::lossless;
@@ -12,7 +10,8 @@ use super::{
   ast::{ExecutableDocument, TypeSystemDocument},
   error::{self, ErrorData, GraphqlErrors},
   syntactic::{
-    GraphqlLexer, GraphqlSlice, GraphqlToken, executable_document, type_system_document,
+    GraphqlLexer, GraphqlSlice, GraphqlToken, executable_document, parse_with,
+    type_system_document,
   },
 };
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
@@ -378,8 +377,7 @@ fn read_type_system_document<'src, Src, K>(
 ) -> Result<Parsed<TypeSystemDocument<GraphqlSlice<'src, Src>>, ()>, Rejected>
 where
   Src: Source<usize> + ?Sized + 'src,
-  GraphqlSlice<'src, Src>: Clone + Leaf,
-  GraphqlToken<'src, Src>: DowncastRef<ContextualKeyword>,
+  GraphqlSlice<'src, Src>: Clone + Leaf + AsRef<[u8]>,
   GraphqlLexer<'src, Src>: Lexer<
       'src,
       State = SyntacticLimits,
@@ -390,19 +388,7 @@ where
     >,
   K: Report<error::GraphqlError<GraphqlSlice<'src, Src>>> + ?Sized,
 {
-  let parsed: Result<
-    TypeSystemDocument<GraphqlSlice<'src, Src>>,
-    GraphqlErrors<GraphqlSlice<'src, Src>>,
-  > = Parser::with_parser::<
-    'src,
-    GraphqlLexer<'src, Src>,
-    TypeSystemDocument<GraphqlSlice<'src, Src>>,
-    GraphqlErrors<GraphqlSlice<'src, Src>>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_with_state(source, limits);
-  match parsed {
+  match parse_with(type_system_document, source, limits) {
     Ok(document) => {
       let recovery = Recovery::new(count(document.definitions().len()), 0);
       Ok(Parsed::new(document, recovery, 0, ()))
@@ -421,8 +407,7 @@ fn read_executable_document<'src, Src, K>(
 ) -> Result<Parsed<ExecutableDocument<GraphqlSlice<'src, Src>>, ()>, Rejected>
 where
   Src: Source<usize> + ?Sized + 'src,
-  GraphqlSlice<'src, Src>: Clone + Leaf,
-  GraphqlToken<'src, Src>: DowncastRef<ContextualKeyword>,
+  GraphqlSlice<'src, Src>: Clone + Leaf + AsRef<[u8]>,
   GraphqlLexer<'src, Src>: Lexer<
       'src,
       State = SyntacticLimits,
@@ -433,19 +418,7 @@ where
     >,
   K: Report<error::GraphqlError<GraphqlSlice<'src, Src>>> + ?Sized,
 {
-  let parsed: Result<
-    ExecutableDocument<GraphqlSlice<'src, Src>>,
-    GraphqlErrors<GraphqlSlice<'src, Src>>,
-  > = Parser::with_parser::<
-    'src,
-    GraphqlLexer<'src, Src>,
-    ExecutableDocument<GraphqlSlice<'src, Src>>,
-    GraphqlErrors<GraphqlSlice<'src, Src>>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_with_state(source, limits);
-  match parsed {
+  match parse_with(executable_document, source, limits) {
     Ok(document) => {
       let recovery = Recovery::new(count(document.definitions().len()), 0);
       Ok(Parsed::new(document, recovery, 0, ()))

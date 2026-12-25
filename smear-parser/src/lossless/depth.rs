@@ -295,7 +295,7 @@ use tokora::{
 };
 
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
-use crate::combinator::ErrorOf;
+use crate::combinator::old::ErrorOf;
 
 /// A dialect error container that can name a refused descent.
 ///

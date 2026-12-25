@@ -66,9 +66,10 @@ use smear_lexer::{
   DecimalFloat, NORMALIZED_FLOAT_LEN,
   graphql::syntactic::{SyntacticLexer, SyntacticToken},
   normalize_decimal_float,
+  tk::Tokens,
 };
 #[cfg(feature = "materialized-numbers")]
-use tokora::Lexer;
+use tokora::{lexer::Lexed, span::Spanned};
 
 #[cfg(feature = "materialized-numbers")]
 use crate::graphql::ast::materialized::{
@@ -78,11 +79,39 @@ use crate::graphql::ast::materialized::{
 use crate::graphql::error::{IntOverflow, IntWidth};
 use crate::{
   graphql::{
-    ast::{ConstInputValue, InputValue, Name},
+    ast::{
+      BooleanValue, ConstInputValue, EnumValue, FloatValue, InputValue, IntValue, Name, NullValue,
+      StringValue, VariableValue,
+    },
     error::GraphqlError as DialectGraphqlError,
   },
-  value::Nested,
+  value::{List, Nestable, Nested, Object, ObjectField},
 };
+
+/// A value tree that each value of one token goes into.
+///
+/// One conversion for each leaf that the shared productions read, which is how a body that serves
+/// several trees names none. `derive_more::From` on the trees is what satisfies these, so a variant
+/// renamed on one side and not the other stops compiling here.
+pub(crate) trait Scalars<S, Int, Float>:
+  From<BooleanValue<S>>
+  + From<StringValue<S>>
+  + From<FloatValue<Float>>
+  + From<IntValue<Int>>
+  + From<EnumValue<S>>
+  + From<NullValue<S>>
+{
+}
+
+impl<S, Int, Float, V> Scalars<S, Int, Float> for V where
+  V: From<BooleanValue<S>>
+    + From<StringValue<S>>
+    + From<FloatValue<Float>>
+    + From<IntValue<Int>>
+    + From<EnumValue<S>>
+    + From<NullValue<S>>
+{
+}
 
 /// What an `Int` and a `Float` leaf carry, how a literal's slice becomes one, and which value
 /// tree the composite productions assemble.
@@ -121,9 +150,25 @@ pub(crate) trait Numbers<S> {
   /// `Nestable` because the tree's containers are [`Nested`], whose `Drop` is what keeps a value
   /// nested through the grammar's own carriers from aborting the process. The bound costs nothing
   /// outside this crate: `Numbers` is `pub(crate)` and its two implementors are here.
-  type Value: crate::value::Nestable<Node = Self::Value>;
+  type Value: Nestable<Node = Self::Value>
+    + Scalars<S, Self::Int, Self::Float>
+    + From<VariableValue<S>>
+    + From<List<Self::Value, SimpleSpan, Nested<Self::Value>>>
+    + From<
+      Object<Name<S>, Self::Value, SimpleSpan, Nested<ObjectField<Name<S>, Self::Value>>>,
+    >;
   /// The constant input-value tree this marker assembles.
-  type ConstValue: crate::value::Nestable<Node = Self::ConstValue>;
+  type ConstValue: Nestable<Node = Self::ConstValue>
+    + Scalars<S, Self::Int, Self::Float>
+    + From<List<Self::ConstValue, SimpleSpan, Nested<Self::ConstValue>>>
+    + From<
+      Object<
+        Name<S>,
+        Self::ConstValue,
+        SimpleSpan,
+        Nested<ObjectField<Name<S>, Self::ConstValue>>,
+      >,
+    >;
 
   /// Builds the `Int` payload.
   fn int(slice: S) -> Result<Self::Int, Self::Error>;
@@ -336,29 +381,20 @@ pub(crate) fn report_out_of_range<S>(
 ///
 /// ```
 /// use smear_parser::graphql::{
-///   GraphQL,
-///   ast::IntValue,
-///   error::{ErrorData, GraphqlErrors, IntWidth},
-///   syntactic::{GraphqlLexer, value::materialized},
+///   error::{ErrorData, IntWidth},
+///   syntactic::{self, value::materialized},
 /// };
-/// use tokora::{Parse as _, Parser};
 ///
 /// // `2147483648` is the literal the two readings disagree about. Nothing here names the bound.
-/// let at_i64 = Parser::with_parser::<
-///   GraphqlLexer<'_, str>, IntValue<i64>, GraphqlErrors<&str>, _, GraphQL,
-/// >(materialized::int_value::<_, _, i64>)
-/// .parse_str("2147483648");
+/// let at_i64 = syntactic::parse(materialized::int_value::<_, i64>, "2147483648");
 /// assert_eq!(at_i64.map(|node| *node.source()).ok(), Some(2_147_483_648_i64));
 ///
 /// // The refusal names the width the call asked for, which is the whole of what `WIDTH` was
 /// // public for — and it arrives on the error rather than out of the trait. Asked at BOTH
 /// // widths, on a literal each one refuses: an assertion at one width only goes on holding while
 /// // the other impl's constant names its neighbour.
-/// let at_i32 = Parser::with_parser::<
-///   GraphqlLexer<'_, str>, IntValue<i32>, GraphqlErrors<&str>, _, GraphQL,
-/// >(materialized::int_value::<_, _, i32>)
-/// .parse_str("2147483648")
-/// .expect_err("past `i32`");
+/// let at_i32 = syntactic::parse(materialized::int_value::<_, i32>, "2147483648")
+///   .expect_err("past `i32`");
 /// assert_eq!(
 ///   at_i32.into_iter().find_map(|error| match error.data() {
 ///     ErrorData::IntOverflow(overflow) => Some(overflow.width()),
@@ -367,11 +403,8 @@ pub(crate) fn report_out_of_range<S>(
 ///   Some(IntWidth::I32),
 /// );
 ///
-/// let at_i64 = Parser::with_parser::<
-///   GraphqlLexer<'_, str>, IntValue<i64>, GraphqlErrors<&str>, _, GraphQL,
-/// >(materialized::int_value::<_, _, i64>)
-/// .parse_str("9223372036854775808")
-/// .expect_err("past `i64`");
+/// let at_i64 = syntactic::parse(materialized::int_value::<_, i64>, "9223372036854775808")
+///   .expect_err("past `i64`");
 /// assert_eq!(
 ///   at_i64.into_iter().find_map(|error| match error.data() {
 ///     ErrorData::IntOverflow(overflow) => Some(overflow.width()),
@@ -664,9 +697,11 @@ fn is_int_literal(bytes: &[u8]) -> bool {
     return false;
   }
 
-  let mut lexer = SyntacticLexer::<'_, [u8]>::new(bytes);
-  match lexer.lex() {
-    Some(Ok(SyntacticToken::LitInt(literal))) => literal.len() == bytes.len(),
+  match Tokens::<SyntacticLexer<'_, [u8]>>::new(bytes).next() {
+    Some(Spanned {
+      data: Lexed::Token(SyntacticToken::LitInt(literal)),
+      ..
+    }) => literal.len() == bytes.len(),
     _ => false,
   }
 }

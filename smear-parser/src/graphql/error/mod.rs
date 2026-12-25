@@ -24,6 +24,10 @@ use smear_lexer::{
     error::{LexerErrorData, LexerErrors},
     syntactic::{SyntacticToken, SyntacticTokenKind},
   },
+  tk::{
+    Halt,
+    problem::{Edge, MissingSeparator, Position, UnexpectedSeparator},
+  },
   tokora::error::UnexpectedEnd,
 };
 use tokora::{
@@ -31,7 +35,7 @@ use tokora::{
   diagnostic::{Code, Diagnose, Label, Location, PathSegment, Severity},
   emitter::FromUnclosed,
   error::{
-    FullContainer, MaybeTerminal, MissingSyntax, MissingToken, SeparatedError, TooFew,
+    FullContainer, MaybeTerminal, MissingSyntax, MissingToken, SeparatedError, TooFew, TooMany,
     Unclosed as TokoraUnclosed, UnexpectedEot, UnexpectedToken as TokUnexpectedToken,
   },
   utils::{CowStr, Expected},
@@ -1318,8 +1322,8 @@ impl<S, T, Char, Exp, StateError> Extend<Error<S, T, Char, Exp, StateError>>
 /// GraphQL syntactic token kind.
 pub type GraphqlError<S> = Error<S, SyntacticTokenKind, char, Expectation>;
 
-/// The GraphQL dialect error container — the error type a
-/// [`ParseCtx`](crate::combinator::ParseCtx) over a GraphQL lexer emits.
+/// The GraphQL dialect error container — the error type that a context of this crate's own gives a
+/// [`GraphqlContext`](crate::graphql::syntactic::GraphqlContext).
 pub type GraphqlErrors<S> = Errors<S, SyntacticTokenKind, char, Expectation>;
 
 // ---- `From` glue -----------------------------------------------------------
@@ -1404,6 +1408,29 @@ impl<'a, S, Lang: ?Sized>
   }
 }
 
+impl<'a, S, At: Edge, Lang: ?Sized>
+  From<UnexpectedSeparator<'a, SyntacticToken<S>, SyntacticTokenKind, Span, At, Lang>>
+  for GraphqlErrors<S>
+{
+  #[inline]
+  fn from(
+    err: UnexpectedSeparator<'a, SyntacticToken<S>, SyntacticTokenKind, Span, At, Lang>,
+  ) -> Self {
+    let (_, token) = err.into_components();
+    token.into()
+  }
+}
+
+impl<S, Kind: Clone, At: Position, Lang: ?Sized>
+  From<MissingSeparator<'_, Kind, usize, At, Lang>> for GraphqlErrors<S>
+{
+  #[inline]
+  fn from(err: MissingSeparator<'_, Kind, usize, At, Lang>) -> Self {
+    let (_, token) = err.into_components();
+    token.into()
+  }
+}
+
 impl<S, Kind: Clone, Lang: ?Sized> From<MissingToken<'_, Kind, usize, Lang>> for GraphqlErrors<S> {
   #[inline]
   fn from(err: MissingToken<'_, Kind, usize, Lang>) -> Self {
@@ -1450,6 +1477,17 @@ impl<S, Lang: ?Sized> From<TooFew<Span, Lang>> for GraphqlErrors<S> {
   }
 }
 
+impl<S, Lang: ?Sized> From<TooMany<Span, Lang>> for GraphqlErrors<S> {
+  #[inline]
+  fn from(err: TooMany<Span, Lang>) -> Self {
+    GraphqlError::new(
+      err.span(),
+      ErrorData::Other(std::borrow::Cow::Borrowed("too many elements")),
+    )
+    .into()
+  }
+}
+
 // The end-of-input conversion is written `Set`-generic so the one impl covers both
 // members tokora's `FromTokenErrors` bundle names: the default `&'static str` set the
 // `_or_stop` family raises, and the `&'static [Kind]` classification table a committed
@@ -1475,17 +1513,24 @@ impl<S, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<usize, Lang, Set>
   }
 }
 
-// One impl absorbs every delimiter pair. `Unclosed` carries the pair's name as data, so
-// the pair is discriminated at run time on `name_ref` rather than by a `From` impl per
-// pair; `Delimiter` is generic, so the catch-all arm is mandatory. GraphQL's grammar only
-// ever opens `()`, `[]` and `{}`, so the catch-all is unreachable in practice — it still
-// has to produce an error rather than panic.
 impl<'inp, S, L, Lang: ?Sized> FromUnclosed<'inp, L, Lang> for GraphqlErrors<S>
 where
   L: Lexer<'inp, Span = Span>,
 {
   #[inline]
   fn from_unclosed<Delimiter>(err: TokoraUnclosed<Delimiter, Span, Lang>) -> Self {
+    err.into()
+  }
+}
+
+// One impl absorbs every delimiter pair. `Unclosed` carries the pair's name as data, so
+// the pair is discriminated at run time on `name_ref` rather than by a `From` impl per
+// pair; `Delimiter` is generic, so the catch-all arm is mandatory. GraphQL's grammar only
+// ever opens `()`, `[]` and `{}`, so the catch-all is unreachable in practice — it still
+// has to produce an error rather than panic.
+impl<S, Delimiter, Lang: ?Sized> From<TokoraUnclosed<Delimiter, Span, Lang>> for GraphqlErrors<S> {
+  #[inline]
+  fn from(err: TokoraUnclosed<Delimiter, Span, Lang>) -> Self {
     let span = err.span();
     match err.name_ref() {
       "[]" => GraphqlError::unclosed_list(span).into(),
@@ -1497,6 +1542,27 @@ where
       )
       .into(),
     }
+  }
+}
+
+// A stop of the input as an error, for a caller that wants one type for both: what a parser failed
+// with is a `Failure`, which keeps a stop apart from an error of the text.
+//
+// `TerminalEndOfInput` is the word for whatever ended the reading and no further text clears: a
+// limit of the lexer's, whose own error went to the emitter, a budget of items, a parse that does
+// not advance or that the caller stopped. A budget of levels has a variant of its own. Only a source
+// that is not whole goes on with more text, so it ends here as any short document does.
+impl<S> From<Halt<usize>> for GraphqlErrors<S> {
+  #[inline]
+  fn from(halt: Halt<usize>) -> Self {
+    let at = *halt.at();
+    let span = Span::new(at, at);
+    match halt {
+      Halt::Incomplete { .. } => GraphqlError::unexpected_end_of_input(span),
+      Halt::Depth { .. } => GraphqlError::nesting_limit_exceeded(span),
+      _ => GraphqlError::terminal_end_of_input(span),
+    }
+    .into()
   }
 }
 

@@ -37,7 +37,7 @@ use super::{
   unexpected_here,
 };
 use crate::{
-  combinator::{ParseCtx, asterisk, try_double_colon},
+  combinator::old::{ParseCtx, asterisk, try_double_colon},
   graphqlx::{
     GraphQLx,
     ast::{

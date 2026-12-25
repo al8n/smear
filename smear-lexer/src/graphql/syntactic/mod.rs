@@ -453,7 +453,8 @@ into_token_kind!(
   CloseBracket::RBracket,
   Equal::Equal,
   Exclamation::Bang,
-  Dollar::Dollar
+  Dollar::Dollar,
+  Spread::Spread
 );
 
 /// The kind of a [`SyntacticToken`], without the associated source data.

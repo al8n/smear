@@ -386,7 +386,7 @@ use tokora::{
   utils::DowncastRef,
 };
 
-use crate::combinator::ErrorOf;
+use crate::combinator::old::ErrorOf;
 
 /// The span of the single-byte delimiter an `expect` has just committed, given the input's
 /// committed extent.

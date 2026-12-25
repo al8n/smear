@@ -27,7 +27,7 @@ use super::{
   value::{const_value, expression_refused, goes_on_with_an_expression, schema_value, value},
 };
 use crate::{
-  combinator::{FromExpressionRefusals, ParseCtx, try_colon},
+  combinator::old::{FromExpressionRefusals, ParseCtx, try_colon},
   graphqlx::{
     GraphQLx,
     ast::{Argument, Arguments, ConstArgument, ConstArguments, Name},

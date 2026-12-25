@@ -16,8 +16,8 @@
 //!   kinds, and the `Root`/`Error`/`Gap` bookkeeping kinds),
 //! - `keyword` — the typed keyword node atoms,
 //! - `ast` — the AST node types the productions return,
-//! - `error` — the dialect error and the `From` glue that makes it a
-//!   [`ParseCtx`](crate::combinator::ParseCtx) error over every lexer and source,
+//! - `error` — the dialect error and the `From` glue that makes it the error of a
+//!   [`GraphqlContext`](crate::graphql::syntactic::GraphqlContext) over every source,
 //! - `prelude` — the generic atom vocabulary, re-exported for productions.
 
 pub mod ast;

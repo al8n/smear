@@ -25,7 +25,7 @@ use super::{
   value::schema_default_value,
 };
 use crate::{
-  combinator::{FromExpressionRefusals, ParseCtx, try_at, try_colon, try_equal},
+  combinator::old::{FromExpressionRefusals, ParseCtx, try_at, try_colon, try_equal},
   generic::FieldDefinition as FieldDefinitionCore,
   graphqlx::{
     GraphQLx,

@@ -25,7 +25,7 @@ use super::{
   leading_path_separator, path, path_after_first, peek_kind, unexpected_here,
 };
 use crate::{
-  combinator::{ParseCtx, try_bang},
+  combinator::old::{ParseCtx, try_bang},
   graphqlx::{
     GraphQLx,
     ast::{DefinitionTypePath, Nest, Type, TypeGenerics, TypeGenericsComponents},

@@ -45,7 +45,7 @@ use tokora::{
 };
 
 use crate::{
-  combinator::ErrorOf,
+  combinator::old::ErrorOf,
   graphqlx::{
     GraphQLx,
     error::{Error as DialectError, ErrorData, Errors as DialectErrors, Expectation},

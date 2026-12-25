@@ -24,7 +24,7 @@ use super::{
   unexpected_here,
 };
 use crate::{
-  combinator::{ParseCtx, at, try_colon, try_spread},
+  combinator::old::{ParseCtx, at, try_colon, try_spread},
   graphqlx::{
     GraphQLx,
     ast::{

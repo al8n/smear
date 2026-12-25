@@ -26,7 +26,7 @@ use super::{
   unexpected_here,
 };
 use crate::{
-  combinator::{FromExpressionRefusals, ParseCtx, try_at},
+  combinator::old::{FromExpressionRefusals, ParseCtx, try_at},
   graphqlx::{
     GraphQLx,
     ast::{ConstDirective, ConstDirectives, Directive, Directives, TypePath},

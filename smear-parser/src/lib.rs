@@ -43,6 +43,11 @@ extern crate std;
 /// `smear_lexer::X`.
 pub use smear_lexer as lexer;
 
+/// tokora's input layer, for the macros that this crate exports. Not public API: name the layer
+/// through [`lexer::tokora`].
+#[doc(hidden)]
+pub use smear_lexer::tk;
+
 pub mod combinator;
 
 // No `///` here: `layer/mod.rs` carries its own `//!` header, which is then the module's one doc

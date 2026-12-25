@@ -26,7 +26,7 @@ use super::{
   ty::try_type_generics, unexpected_here,
 };
 use crate::{
-  combinator::{ParseCtx, ampersand, colon, try_equal},
+  combinator::old::{ParseCtx, ampersand, colon, try_equal},
   graphqlx::{
     GraphQLx,
     ast::{

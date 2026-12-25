@@ -72,7 +72,7 @@
 ///
 /// A dialect that reads an expression through tokora's flat driver writes `expressions;` after
 /// its `dialect =` header, and each production it declares carries one bound more,
-/// [`FromExpressionRefusals`](crate::combinator::FromExpressionRefusals) over the dialect's
+/// [`FromExpressionRefusals`](crate::combinator::old::FromExpressionRefusals) over the dialect's
 /// `Brand`: the driver's `parse_into` bounds the error by a conversion from each of its four
 /// refusals, and a production that can reach an expression carries them as it carries every other
 /// conversion of the bundle. A dialect that writes no such line expands exactly as it did before
@@ -189,7 +189,7 @@ macro_rules! lossless_production {
   ) => {
     $crate::lossless::lossless_production! {
       @each [$dm $dl] [
-        + $crate::combinator::FromExpressionRefusals<$crate::$dm::$dl::Brand>
+        + $crate::combinator::old::FromExpressionRefusals<$crate::$dm::$dl::Brand>
         + $crate::$dm::$dl::FromLeadingSeparator
       ]
       $($production)*

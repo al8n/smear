@@ -1,148 +1,74 @@
 //! SDL union type-definition parsing.
 
 use super::*;
-use crate::combinator::{pipe, try_pipe};
 
-fn take_equal<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-) -> Result<tokora::punct::Equal<SimpleSpan, (), GraphQL>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  guard_definition_phase(inp, Expectation::Equal, |token| token.is_equal())?;
-  equal(inp)
-}
-
-fn union_members_after_equal<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  start: usize,
-) -> Result<UnionMemberTypes<Name<GraphqlSlice<'inp, Src>>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  let _leading = try_pipe(inp)?;
-  let first = take_name(inp)?;
-  let tail: Vec<Name<GraphqlSlice<'inp, Src>>> = pipe
-    .then(take_name)
-    .map(|(_, name)| name)
-    .repeated_while::<_, U1>(decide_pipe_tail::<Src, Ctx>)
-    .collect_with(Vec::new())
-    .parse_input(inp)?;
-  let end = tail
-    .last()
-    .map_or_else(|| first.span().end(), |name| name.span().end());
-  let mut members = Vec::with_capacity(tail.len() + 1);
-  members.push(first);
-  members.extend(tail);
-  Ok(UnionMemberTypes::new(SimpleSpan::new(start, end), members))
-}
-
-definition_parser!(
-  /// Parses an SDL union-members clause.
-  ///
-  /// See the [GraphQL Union Member Types specification](https://spec.graphql.org/draft/#UnionMemberTypes).
-  pub union_members,
-  inp,
-  UnionMemberTypes<Name<GraphqlSlice<'inp, Src>>>,
-  [],
-  {
-    let equal = take_equal(inp)?;
-    union_members_after_equal(inp, equal.span().start())
-  }
-);
-
-definition_parser!(
-  /// Attempts an SDL union-members clause, declining when `=` is absent.
-  pub try_union_members,
-  inp,
-  ParseAttempt<UnionMemberTypes<Name<GraphqlSlice<'inp, Src>>>>,
-  [],
-  {
-    match try_equal(inp)? {
-      ParseAttempt::Accept(equal) => {
-        union_members_after_equal(inp, equal.span().start()).map(ParseAttempt::Accept)
-      }
-      ParseAttempt::Decline => Ok(ParseAttempt::Decline),
-    }
-  }
-);
-
-pub(super) fn union_after_keyword<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  start: usize,
-) -> Result<UnionTypeDefinition<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  let name = take_name(inp)?;
-  let directives = optional_const_directives(inp)?;
-  let member_types = match try_union_members(inp)? {
-    ParseAttempt::Accept(member_types) => Some(member_types),
-    ParseAttempt::Decline => None,
+/// The union-members clause at the head, or `None` where no `=` is.
+#[inline]
+pub(super) fn eat_union_members<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<UnionMemberTypes<Name<C::Slice>>>, C> {
+  let Some(equal) = inp.eat(Kind::Equal)? else {
+    return Ok(None);
   };
+  let members = names(inp, Kind::Pipe)?;
+  let span = inp.since(equal.start());
+  Ok(Some(UnionMemberTypes::new(span, members)))
+}
+
+/// Parses an SDL union-members clause.
+///
+/// See the [GraphQL Union Member Types specification](https://spec.graphql.org/draft/#UnionMemberTypes).
+pub fn union_members<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, UnionMemberTypes<Name<C::Slice>>, C> {
+  match eat_union_members(inp)? {
+    Some(members) => Ok(members),
+    None => Err(unexpected(inp, Expectation::Equal)),
+  }
+}
+
+/// Attempts an SDL union-members clause, declining when `=` is absent.
+pub fn try_union_members<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ParseAttempt<UnionMemberTypes<Name<C::Slice>>>, C> {
+  eat_union_members(inp).map(ParseAttempt::from)
+}
+
+/// Parses the committed tail of a union type definition behind its keyword, which begins at
+/// `start`.
+pub(super) fn union_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  start: usize,
+) -> PResult<'inp, UnionTypeDefinition<C::Slice>, C> {
+  let name = take_name(inp)?;
+  let directives = eat_const_directives(inp)?;
+  let member_types = eat_union_members(inp)?;
   Ok(UnionTypeDefinition::new(
-    SimpleSpan::new(start, inp.span().end()),
+    inp.since(start),
     name,
     directives,
     member_types,
   ))
 }
 
-definition_parser!(
-  /// Parses a union type definition.
-  ///
-  /// See the [GraphQL Union Type Definition specification](https://spec.graphql.org/draft/#UnionTypeDefinition).
-  pub union_type_definition,
-  inp,
-  UnionTypeDefinition<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Union)?.start();
-    union_after_keyword(inp, start)
-  }
-);
+/// Parses a union type definition.
+///
+/// See the [GraphQL Union Type Definition specification](https://spec.graphql.org/draft/#UnionTypeDefinition).
+pub fn union_type_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, UnionTypeDefinition<C::Slice>, C> {
+  let start = take_keyword(inp, ContextualKeyword::Union)?.start();
+  union_after_keyword(inp, start)
+}
 
-impl_definition_api!(
+graphql_api! {
   /// Parses an SDL union-members clause.
   ///
   /// See the [GraphQL Union Member Types specification](https://spec.graphql.org/draft/#UnionMemberTypes).
-  S,
-  UnionMemberTypes<Name<S>>,
-  union_members,
-  []
-);
-impl_definition_try_api!(
-  /// Attempts an SDL union-members clause without consuming when `=` is absent.
-  ///
-  /// See the [GraphQL Union Member Types specification](https://spec.graphql.org/draft/#UnionMemberTypes).
-  S,
-  UnionMemberTypes<Name<S>>,
-  try_union_members,
-  []
-);
+  S, UnionMemberTypes<Name<S>>, union_members, try try_union_members;
 
-impl_definition_api!(
   /// Parses a union type definition.
   ///
   /// See the [GraphQL Union Type Definition specification](https://spec.graphql.org/draft/#UnionTypeDefinition).
-  S,
-  UnionTypeDefinition<S>,
-  union_type_definition,
-  [contextual]
-);
+  S, UnionTypeDefinition<S>, union_type_definition;
+}

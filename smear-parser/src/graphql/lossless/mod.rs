@@ -19,7 +19,7 @@ use tokora::{
 };
 
 use crate::{
-  combinator::ErrorOf,
+  combinator::old::ErrorOf,
   graphql::{
     GraphQL,
     error::{Error as DialectError, ErrorData, Errors as DialectErrors, Expectation},

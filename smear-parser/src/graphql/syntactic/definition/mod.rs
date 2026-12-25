@@ -1,35 +1,36 @@
 //! GraphQL SDL definition productions over the concrete syntactic lexer.
 //!
-//! These parsers follow the same rules as the executable and value suites: each
-//! production is concrete over [`GraphqlLexer`], collection openers have a
-//! declining `try_` entry point, and type-definition dispatch classifies its
-//! contextual-keyword head once before entering a committed branch.
+//! These parsers follow the same rules as the executable and value suites: collection openers have a
+//! declining `try_` entry point, and type-definition dispatch reads its contextual-keyword head once
+//! before entering a committed branch. A head that begins nothing stays.
 
 use std::vec::Vec;
 
-use smear_lexer::graphql::{ContextualKeyword, syntactic::SyntacticTokenKind};
+use smear_lexer::{
+  graphql::{
+    ContextualKeyword,
+    syntactic::{SyntacticToken, SyntacticTokenKind as Kind},
+  },
+  tk::{PResult, ParseAttempt, punct::Pair},
+};
 use tokora::{
-  Accumulator, Action, EmitterView, Lexer, ParseAttempt, ParseInput, ParseTokenChoice, SimpleSpan,
-  Slice, Source, TryParseInput,
-  cache::{Peeked, PeekedTokenExt},
-  span::{AsSpan, Spanned},
-  utils::{DowncastRef, typenum::U1},
+  SimpleSpan,
+  punct::{Brace, Paren},
 };
 
 use super::{
-  GraphqlError, GraphqlInput, GraphqlLexer, GraphqlSlice, GraphqlToken,
-  directive::const_directives, executable::operation_type, name as parse_name,
-  refuse_empty_delimited, refuse_empty_document, ty::ty, value::default_value,
+  GraphqlContext, GraphqlInput, directive::eat_const_directives,
+  executable::operation_type, graphql_api, peek_keyword, refuse_empty, refuse_empty_document, take,
+  take_keyword, take_name, ty::ty, unexpected, value::default_value,
 };
 use crate::{
-  combinator::{ParseCtx, at, colon, equal, try_equal},
+  combinator::{Enclosed, enclosed},
   graphql::{
-    GraphQL,
     ast::{
-      ArgumentsDefinition, ConstDirectives, Described, DescribedTypeSystemDefinition,
-      DirectiveDefinition, DirectiveExtension, DirectiveLocations, EnumTypeDefinition,
-      EnumTypeExtension, EnumValueDefinition, EnumValuesDefinition, FieldDefinition,
-      FieldsDefinition, ImplementInterfaces, InputFieldsDefinition, InputObjectTypeDefinition,
+      ArgumentsDefinition, Described, DescribedTypeSystemDefinition, DirectiveDefinition,
+      DirectiveExtension, DirectiveLocations, EnumTypeDefinition, EnumTypeExtension,
+      EnumValueDefinition, EnumValuesDefinition, FieldDefinition, FieldsDefinition,
+      ImplementInterfaces, InputFieldsDefinition, InputObjectTypeDefinition,
       InputObjectTypeExtension, InputValueDefinition, InterfaceTypeDefinition,
       InterfaceTypeExtension, Location, Name, ObjectTypeDefinition, ObjectTypeExtension,
       RootOperationTypeDefinition, RootOperationTypesDefinition, ScalarTypeDefinition,
@@ -37,8 +38,7 @@ use crate::{
       TypeExtension, TypeSystemDefinition, TypeSystemDefinitionOrExtension, TypeSystemDocument,
       TypeSystemExtension, UnionMemberTypes, UnionTypeDefinition, UnionTypeExtension,
     },
-    error::{Expectation, GraphqlError as DialectGraphqlError},
-    keyword::{try_implements as try_implements_keyword, try_repeatable as try_repeatable_keyword},
+    error::{Expectation, GraphqlError as Error},
   },
   type_system::{
     EnumValueDefinition as EnumValueDefinitionCore, ExecutableDirectiveLocation,
@@ -46,127 +46,6 @@ use crate::{
     TypeSystemDirectiveLocation,
   },
 };
-
-macro_rules! definition_parser {
-  ($(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty, [], $body:block) => {
-    definition_parser!(@impl $(#[$meta])* $visibility $name, $input, $output, [], $body);
-  };
-  ($(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty, [contextual], $body:block) => {
-    definition_parser!(
-      @impl
-      $(#[$meta])*
-      $visibility $name,
-      $input,
-      $output,
-      [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-      $body
-    );
-  };
-  (@impl $(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty, [$($bounds:tt)*], $body:block) => {
-    $(#[$meta])*
-    $visibility fn $name<'inp, Src, Ctx>(
-      $input: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-    ) -> Result<$output, GraphqlError<'inp, Src, Ctx>>
-    where
-      Src: Source<usize> + ?Sized,
-      GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-      GraphqlLexer<'inp, Src>: Lexer<
-        'inp,
-        Source = Src,
-        Token = GraphqlToken<'inp, Src>,
-        Span = SimpleSpan,
-        Offset = usize,
-      >,
-      Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-      $($bounds)*
-      GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-    $body
-  };
-}
-
-macro_rules! impl_definition_api {
-  ($(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident, []) => {
-    impl_definition_api!(@impl $(#[$meta])* $slice, $node, $parser, []);
-  };
-  ($(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident, [contextual]) => {
-    impl_definition_api!(
-      @impl
-      $(#[$meta])*
-      $slice,
-      $node,
-      $parser,
-      [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-    );
-  };
-  (@impl $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident, [$($bounds:tt)*]) => {
-    impl<$slice> $node {
-      $(#[$meta])*
-      ///
-      /// The lexer source is inferred from `inp`.
-      pub fn graphql<'inp, Src, Ctx>(
-        inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-      ) -> Result<Self, GraphqlError<'inp, Src, Ctx>>
-      where
-        Src: Source<usize, Slice<'inp> = $slice> + ?Sized,
-        $slice: Slice<'inp> + Clone + 'inp + $crate::value::Leaf,
-        GraphqlLexer<'inp, Src>: Lexer<
-          'inp,
-          Source = Src,
-          Token = GraphqlToken<'inp, Src>,
-          Span = SimpleSpan,
-          Offset = usize,
-        >,
-        Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-        $($bounds)*
-        GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<$slice>>,
-      {
-        $parser(inp)
-      }
-    }
-  };
-}
-
-macro_rules! impl_definition_try_api {
-  ($(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident, []) => {
-    impl_definition_try_api!(@impl $(#[$meta])* $slice, $node, $parser, []);
-  };
-  ($(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident, [contextual]) => {
-    impl_definition_try_api!(
-      @impl
-      $(#[$meta])*
-      $slice,
-      $node,
-      $parser,
-      [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-    );
-  };
-  (@impl $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident, [$($bounds:tt)*]) => {
-    impl<$slice> $node {
-      $(#[$meta])*
-      ///
-      /// The lexer source is inferred from `inp`.
-      pub fn try_graphql<'inp, Src, Ctx>(
-        inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-      ) -> Result<ParseAttempt<Self>, GraphqlError<'inp, Src, Ctx>>
-      where
-        Src: Source<usize, Slice<'inp> = $slice> + ?Sized,
-        $slice: Slice<'inp> + Clone + 'inp + $crate::value::Leaf,
-        GraphqlLexer<'inp, Src>: Lexer<
-          'inp,
-          Source = Src,
-          Token = GraphqlToken<'inp, Src>,
-          Span = SimpleSpan,
-          Offset = usize,
-        >,
-        Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-        $($bounds)*
-        GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<$slice>>,
-      {
-        $parser(inp)
-      }
-    }
-  };
-}
 
 mod support;
 use support::*;
@@ -230,7 +109,7 @@ pub use extension::{
 };
 
 mod document;
-pub(crate) use document::type_system_definition_after_keyword;
+pub(crate) use document::eat_type_system_definition;
 pub use document::{
   described_type_system_definition, type_system_definition, type_system_definition_or_extension,
   type_system_document,

@@ -1,7 +1,7 @@
 //! GraphQLx SDL directive definitions and directive locations.
 
 use super::*;
-use crate::combinator::{pipe, try_pipe};
+use crate::combinator::old::{pipe, try_pipe};
 
 /// The location table, shared with the CST → AST projection.
 ///

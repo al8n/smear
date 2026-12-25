@@ -1,32 +1,19 @@
 //! SDL object type-definition parsing.
 
-use super::*;
+use super::{field::eat_fields_definition, implements::eat_implements, *};
 
-pub(super) fn object_after_keyword<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
+/// Parses the committed tail of an object type definition behind its keyword, which begins at
+/// `start`.
+pub(super) fn object_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> Result<ObjectTypeDefinition<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
+) -> PResult<'inp, ObjectTypeDefinition<C::Slice>, C> {
   let name = take_name(inp)?;
-  let implements = match try_implements(inp)? {
-    ParseAttempt::Accept(implements) => Some(implements),
-    ParseAttempt::Decline => None,
-  };
-  let directives = optional_const_directives(inp)?;
-  let fields_definition = match try_fields_definition(inp)? {
-    ParseAttempt::Accept(fields) => Some(fields),
-    ParseAttempt::Decline => None,
-  };
+  let implements = eat_implements(inp)?;
+  let directives = eat_const_directives(inp)?;
+  let fields_definition = eat_fields_definition(inp)?;
   Ok(ObjectTypeDefinition::new(
-    SimpleSpan::new(start, inp.span().end()),
+    inp.since(start),
     name,
     implements,
     directives,
@@ -34,26 +21,19 @@ where
   ))
 }
 
-definition_parser!(
-  /// Parses an object type definition.
-  ///
-  /// See the [GraphQL Object Type Definition specification](https://spec.graphql.org/draft/#ObjectTypeDefinition).
-  pub object_type_definition,
-  inp,
-  ObjectTypeDefinition<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Type)?.start();
-    object_after_keyword(inp, start)
-  }
-);
+/// Parses an object type definition.
+///
+/// See the [GraphQL Object Type Definition specification](https://spec.graphql.org/draft/#ObjectTypeDefinition).
+pub fn object_type_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ObjectTypeDefinition<C::Slice>, C> {
+  let start = take_keyword(inp, ContextualKeyword::Type)?.start();
+  object_after_keyword(inp, start)
+}
 
-impl_definition_api!(
+graphql_api! {
   /// Parses an object type definition.
   ///
   /// See the [GraphQL Object Type Definition specification](https://spec.graphql.org/draft/#ObjectTypeDefinition).
-  S,
-  ObjectTypeDefinition<S>,
-  object_type_definition,
-  [contextual]
-);
+  S, ObjectTypeDefinition<S>, object_type_definition;
+}

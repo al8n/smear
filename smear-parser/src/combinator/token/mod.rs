@@ -1,55 +1,69 @@
 //! Token atoms: committed and declining parsers for GraphQL punctuators, for
 //! identifiers, and for keywords.
 //!
-//! Each atom is a thin wrapper over the matching tokora parser. The committed form
-//! (e.g. [`at`], [`ident`], [`keyword_exact`]) consumes the token and errors on
+//! The committed form (e.g. [`at`], [`ident`], [`keyword_exact`]) takes the token and errors on
 //! anything else; the declining form (e.g. [`try_at`], [`try_ident`],
 //! [`try_keyword_exact`]) consumes it only when it is next and otherwise declines
 //! without touching the input.
 //!
-//! [`typed_keyword_atom`] turns a spelling into a committed/declining atom pair
-//! that maps the matched keyword onto a dialect's typed keyword node; the macro
+//! [`typed_keyword_atom`](crate::typed_keyword_atom) turns a spelling into a committed/declining
+//! atom pair that maps the matched keyword onto a dialect's typed keyword node; the macro
 //! definition stays generic, so a dialect assembly supplies the concrete node
 //! type at the invocation site.
 
+use smear_lexer::tk::{
+  Context, Failure, FailureOf, Input, Lexer, PResult, ParseAttempt, ParseInput, SliceOf,
+  TryParseInput,
+  combinator::{keyword_exact as exactly, punct},
+  problem::{UnexpectedEndOf, UnexpectedTokenOf},
+  punct::Punct,
+};
 use tokora::{
-  InputRef, Lexer, ParseAttempt, ParseInput, TryParseInput,
-  error::{UnexpectedEot, UnexpectedToken},
-  token::{IdentifierToken, KeywordToken, PunctuatorToken},
-  types::{Ident, Keyword},
+  error::{TokenHint, UnexpectedEot, UnexpectedToken},
+  token::{IdentifierToken, KeywordToken},
+  types::Ident,
 };
 
-use super::{Equivalent, ErrorOf, ParseCtx, SliceOf};
+use super::Equivalent;
+
+type Token<'inp, C> = <<C as Context<'inp>>::Lexer as Lexer<'inp>>::Token;
+type Span<'inp, C> = <<C as Context<'inp>>::Lexer as Lexer<'inp>>::Span;
+type Text<'inp, C> = SliceOf<'inp, <C as Context<'inp>>::Lexer>;
 
 macro_rules! punct_atoms {
   ($($fn_name:ident / $try_fn_name:ident => $Ty:ident),+ $(,)?) => {
     $(
       #[doc = concat!("Commits to the `", stringify!($Ty), "` punctuator; errors on anything else.")]
       #[inline]
-      pub fn $fn_name<'inp, L, Ctx, Lang>(
-        inp: &mut InputRef<'inp, '_, L, Ctx, Lang>,
-      ) -> Result<tokora::punct::$Ty<L::Span, (), Lang>, ErrorOf<'inp, L, Ctx, Lang>>
+      pub fn $fn_name<'inp, C>(
+        inp: &mut Input<'inp, C>,
+      ) -> PResult<'inp, tokora::punct::$Ty<Span<'inp, C>, (), C::Lang>, C>
       where
-        L: Lexer<'inp>,
-        L::Token: PunctuatorToken<'inp>,
-        Ctx: ParseCtx<'inp, L, Lang>,
-        Lang: ?Sized,
+        C: Context<'inp>,
+        C::Error: From<UnexpectedTokenOf<'inp, C>> + From<UnexpectedEndOf<'inp, C>>,
+        tokora::punct::$Ty: Punct<
+          'inp,
+          Token<'inp, C>,
+          At<Span<'inp, C>, C::Lang> = tokora::punct::$Ty<Span<'inp, C>, (), C::Lang>,
+        >,
       {
-        tokora::punct::$Ty::parse(inp)
+        punct::<tokora::punct::$Ty, _>().parse_input(inp)
       }
 
       #[doc = concat!("Declines (no tokens consumed) unless the next token is `", stringify!($Ty), "`.")]
       #[inline]
-      pub fn $try_fn_name<'inp, L, Ctx, Lang>(
-        inp: &mut InputRef<'inp, '_, L, Ctx, Lang>,
-      ) -> Result<ParseAttempt<tokora::punct::$Ty<L::Span, (), Lang>>, ErrorOf<'inp, L, Ctx, Lang>>
+      pub fn $try_fn_name<'inp, C>(
+        inp: &mut Input<'inp, C>,
+      ) -> PResult<'inp, ParseAttempt<tokora::punct::$Ty<Span<'inp, C>, (), C::Lang>>, C>
       where
-        L: Lexer<'inp>,
-        L::Token: PunctuatorToken<'inp>,
-        Ctx: ParseCtx<'inp, L, Lang>,
-        Lang: ?Sized,
+        C: Context<'inp>,
+        tokora::punct::$Ty: Punct<
+          'inp,
+          Token<'inp, C>,
+          At<Span<'inp, C>, C::Lang> = tokora::punct::$Ty<Span<'inp, C>, (), C::Lang>,
+        >,
       {
-        tokora::punct::$Ty::try_parse(inp)
+        punct::<tokora::punct::$Ty, _>().try_parse_input(inp)
       }
     )+
   };
@@ -82,36 +96,73 @@ punct_atoms!(
   comma / try_comma => Comma,
 );
 
-/// The identifier lexer `L` yields, over its source slice and span, tagged with
-/// language `Lang` — the value both identifier atoms produce.
-pub type IdentOf<'inp, L, Lang = ()> = Ident<SliceOf<'inp, L>, <L as Lexer<'inp>>::Span, Lang>;
+/// The identifier that context `C`'s lexer yields, over its source slice and span, tagged with the
+/// context's language — the value both identifier atoms produce.
+pub type IdentOf<'inp, C> = Ident<Text<'inp, C>, Span<'inp, C>, <C as Context<'inp>>::Lang>;
+
+/// Takes the next token if it is an identifier whose text `fits`.
+#[inline]
+fn eat_ident<'inp, C>(
+  inp: &mut Input<'inp, C>,
+  fits: impl FnOnce(&Text<'inp, C>) -> bool,
+) -> PResult<'inp, Option<IdentOf<'inp, C>>, C>
+where
+  C: Context<'inp>,
+  Token<'inp, C>: IdentifierToken<'inp>,
+{
+  let Some(head) = inp.head()? else {
+    return Ok(None);
+  };
+  let text = head.text();
+  let is_ident = inp.head_satisfies(IdentifierToken::is_identifier)? && fits(&text);
+  Ok(is_ident.then(|| Ident::new(inp.take(), text)))
+}
+
+/// Takes the token that is not what was asked for, and refuses it, or the end of the source.
+#[cold]
+fn refuse_next<'inp, C>(inp: &mut Input<'inp, C>) -> FailureOf<'inp, C>
+where
+  C: Context<'inp>,
+  C::Error: From<UnexpectedTokenOf<'inp, C>> + From<UnexpectedEndOf<'inp, C>>,
+{
+  match inp.next() {
+    Ok(Some(token)) => {
+      let refused: UnexpectedTokenOf<'inp, C> = UnexpectedToken::of(token.span);
+      Failure::new(refused.with_found(token.data))
+    }
+    Ok(None) => {
+      let end: UnexpectedEndOf<'inp, C> =
+        UnexpectedEot::maybe_expected_of(inp.offset(), None, TokenHint, None);
+      Failure::new(end)
+    }
+    Err(failure) => failure,
+  }
+}
 
 /// Commits to an identifier; errors on anything else.
 #[inline]
-pub fn ident<'inp, L, Ctx, Lang>(
-  inp: &mut InputRef<'inp, '_, L, Ctx, Lang>,
-) -> Result<IdentOf<'inp, L, Lang>, ErrorOf<'inp, L, Ctx, Lang>>
+pub fn ident<'inp, C>(inp: &mut Input<'inp, C>) -> PResult<'inp, IdentOf<'inp, C>, C>
 where
-  L: Lexer<'inp>,
-  L::Token: IdentifierToken<'inp>,
-  Ctx: ParseCtx<'inp, L, Lang>,
-  Lang: ?Sized,
+  C: Context<'inp>,
+  C::Error: From<UnexpectedTokenOf<'inp, C>> + From<UnexpectedEndOf<'inp, C>>,
+  Token<'inp, C>: IdentifierToken<'inp>,
 {
-  Ident::parse(inp)
+  match eat_ident(inp, |_| true)? {
+    Some(ident) => Ok(ident),
+    None => Err(refuse_next(inp)),
+  }
 }
 
 /// Declines (no tokens consumed) unless the next token is an identifier.
 #[inline]
-pub fn try_ident<'inp, L, Ctx, Lang>(
-  inp: &mut InputRef<'inp, '_, L, Ctx, Lang>,
-) -> Result<ParseAttempt<IdentOf<'inp, L, Lang>>, ErrorOf<'inp, L, Ctx, Lang>>
+pub fn try_ident<'inp, C>(
+  inp: &mut Input<'inp, C>,
+) -> PResult<'inp, ParseAttempt<IdentOf<'inp, C>>, C>
 where
-  L: Lexer<'inp>,
-  L::Token: IdentifierToken<'inp>,
-  Ctx: ParseCtx<'inp, L, Lang>,
-  Lang: ?Sized,
+  C: Context<'inp>,
+  Token<'inp, C>: IdentifierToken<'inp>,
 {
-  Ident::try_parse(inp)
+  eat_ident(inp, |_| true).map(ParseAttempt::from)
 }
 
 /// Returns `true` for the three spellings the spec excludes from `EnumValue`:
@@ -134,37 +185,16 @@ where
 /// `true`, `false`, or `null` — consuming whatever token is next either way,
 /// exactly like [`ident`]'s commit discipline.
 #[inline]
-pub fn enum_value<'inp, L, Ctx, Lang>(
-  inp: &mut InputRef<'inp, '_, L, Ctx, Lang>,
-) -> Result<IdentOf<'inp, L, Lang>, ErrorOf<'inp, L, Ctx, Lang>>
+pub fn enum_value<'inp, C>(inp: &mut Input<'inp, C>) -> PResult<'inp, IdentOf<'inp, C>, C>
 where
-  L: Lexer<'inp>,
-  L::Token: IdentifierToken<'inp>,
-  Ctx: ParseCtx<'inp, L, Lang>,
-  Lang: ?Sized,
-  SliceOf<'inp, L>: Equivalent<str>,
+  C: Context<'inp>,
+  C::Error: From<UnexpectedTokenOf<'inp, C>> + From<UnexpectedEndOf<'inp, C>>,
+  Token<'inp, C>: IdentifierToken<'inp>,
+  Text<'inp, C>: Equivalent<str>,
 {
-  // `next_or_stop`, not `next`: this is a committed leaf whose `None` arm below synthesises a
-  // plain `UnexpectedEot`, and `next`'s contract folds a terminal scanner stop into that same
-  // `None` — smear issue #177. The atom is shared by both dialects, so the one line covers the
-  // `EnumValue` and `EnumValueDefinition` positions in each.
-  match inp.next_or_stop()? {
-    Some(spanned) => {
-      if spanned.data().is_identifier() {
-        let text = inp.slice();
-        if is_excluded_from_enum_value(&text) {
-          let (span, tok) = spanned.into_components();
-          Err(UnexpectedToken::of(span).with_found(tok).into())
-        } else {
-          Ok(tokora::types::Ident::new(spanned.into_span(), text))
-        }
-      } else {
-        let (span, tok) = spanned.into_components();
-        Err(UnexpectedToken::of(span).with_found(tok).into())
-      }
-    }
-    // Fully qualified so the `Span` trait need not join this module's imports.
-    None => Err(UnexpectedEot::eot_of(tokora::Span::end(inp.span())).into()),
+  match eat_ident(inp, |text| !is_excluded_from_enum_value(text))? {
+    Some(ident) => Ok(ident),
+    None => Err(refuse_next(inp)),
   }
 }
 
@@ -176,72 +206,51 @@ where
 /// mirrors, including on the three excluded spellings, which decline exactly
 /// as a non-identifier token would (nothing consumed either way).
 #[inline]
-pub fn try_enum_value<'inp, L, Ctx, Lang>(
-  inp: &mut InputRef<'inp, '_, L, Ctx, Lang>,
-) -> Result<ParseAttempt<IdentOf<'inp, L, Lang>>, ErrorOf<'inp, L, Ctx, Lang>>
+pub fn try_enum_value<'inp, C>(
+  inp: &mut Input<'inp, C>,
+) -> PResult<'inp, ParseAttempt<IdentOf<'inp, C>>, C>
 where
-  L: Lexer<'inp>,
-  L::Token: IdentifierToken<'inp>,
-  Ctx: ParseCtx<'inp, L, Lang>,
-  Lang: ?Sized,
-  SliceOf<'inp, L>: Equivalent<str>,
+  C: Context<'inp>,
+  Token<'inp, C>: IdentifierToken<'inp>,
+  Text<'inp, C>: Equivalent<str>,
 {
-  let mut failed = None;
-  let accepted = inp.attempt(|inp| match try_ident(inp) {
-    Ok(ParseAttempt::Accept(id)) if !is_excluded_from_enum_value(id.source_ref()) => Some(id),
-    Ok(_) => None,
-    Err(err) => {
-      failed = Some(err);
-      None
-    }
-  });
-  match failed {
-    Some(err) => Err(err),
-    None => Ok(match accepted {
-      Some(id) => ParseAttempt::Accept(id),
-      None => ParseAttempt::Decline,
-    }),
-  }
+  eat_ident(inp, |text| !is_excluded_from_enum_value(text)).map(ParseAttempt::from)
 }
 
-/// The keyword payload both keyword atoms produce: the token `L` yields for the
-/// matched keyword, carried with its span and tagged with language `Lang`.
+/// The keyword payload both keyword atoms produce: the token that the context's lexer yields for
+/// the matched keyword, carried with its span and tagged with the context's language.
 ///
 /// Unlike [`IdentOf`], the payload's source is the whole matched token rather
-/// than a source slice, mirroring the non-sliced tokora keyword parser the atoms
-/// delegate to.
-pub type KeywordOf<'inp, L, Lang = ()> =
-  tokora::types::Keyword<<L as Lexer<'inp>>::Token, <L as Lexer<'inp>>::Span, Lang>;
+/// than a source slice, mirroring the tokora keyword parser the atoms delegate to.
+pub type KeywordOf<'inp, C> =
+  tokora::types::Keyword<Token<'inp, C>, Span<'inp, C>, <C as Context<'inp>>::Lang>;
 
 /// Commits to the keyword whose spelling equals `kw`; errors on any other token.
 #[inline]
-pub fn keyword_exact<'inp, L, Ctx, Lang>(
-  inp: &mut InputRef<'inp, '_, L, Ctx, Lang>,
+pub fn keyword_exact<'inp, C>(
+  inp: &mut Input<'inp, C>,
   kw: &'static str,
-) -> Result<KeywordOf<'inp, L, Lang>, ErrorOf<'inp, L, Ctx, Lang>>
+) -> PResult<'inp, KeywordOf<'inp, C>, C>
 where
-  L: Lexer<'inp>,
-  L::Token: KeywordToken<'inp>,
-  Ctx: ParseCtx<'inp, L, Lang>,
-  Lang: ?Sized,
+  C: Context<'inp>,
+  C::Error: From<UnexpectedTokenOf<'inp, C>> + From<UnexpectedEndOf<'inp, C>>,
+  Token<'inp, C>: KeywordToken<'inp>,
 {
-  Keyword::parse_exact(&kw).parse_input(inp)
+  exactly(kw).parse_input(inp)
 }
 
 /// Declines (no tokens consumed) unless the next token is the keyword whose
 /// spelling equals `kw`.
 #[inline]
-pub fn try_keyword_exact<'inp, L, Ctx, Lang>(
-  inp: &mut InputRef<'inp, '_, L, Ctx, Lang>,
+pub fn try_keyword_exact<'inp, C>(
+  inp: &mut Input<'inp, C>,
   kw: &'static str,
-) -> Result<ParseAttempt<KeywordOf<'inp, L, Lang>>, ErrorOf<'inp, L, Ctx, Lang>>
+) -> PResult<'inp, ParseAttempt<KeywordOf<'inp, C>>, C>
 where
-  L: Lexer<'inp>,
-  L::Token: KeywordToken<'inp>,
-  Ctx: ParseCtx<'inp, L, Lang>,
-  Lang: ?Sized,
+  C: Context<'inp>,
+  Token<'inp, C>: KeywordToken<'inp>,
 {
-  Keyword::try_parse_exact(&kw).try_parse_input(inp)
+  exactly(kw).try_parse_input(inp)
 }
 
 /// Generates a committed/declining atom pair for one keyword spelling, mapping
@@ -264,25 +273,20 @@ macro_rules! typed_keyword_atom {
         "Commits to the `", $kw, "` keyword and returns its typed node; errors on anything else."
       )]
       #[inline]
-      pub fn $fn_name<'inp, L, Ctx, Lang>(
-        inp: &mut ::tokora::InputRef<'inp, '_, L, Ctx, Lang>,
-      ) -> ::core::result::Result<$Ty, $crate::combinator::ErrorOf<'inp, L, Ctx, Lang>>
+      pub fn $fn_name<'inp, C>(
+        inp: &mut $crate::tk::Input<'inp, C>,
+      ) -> $crate::tk::PResult<'inp, $Ty, C>
       where
-        L: ::tokora::Lexer<'inp, Span = ::tokora::SimpleSpan>,
-        L::Token: ::tokora::token::KeywordToken<'inp>,
-        Ctx: $crate::combinator::ParseCtx<'inp, L, Lang>,
-        Lang: ?::core::marker::Sized,
-        $crate::combinator::ErrorOf<'inp, L, Ctx, Lang>:
-          ::core::convert::From<::tokora::error::UnexpectedEot<L::Offset, Lang>>
-            + ::core::convert::From<
-              ::tokora::error::UnexpectedToken<
-                'inp,
-                L::Token,
-                <L::Token as ::tokora::Token<'inp>>::Kind,
-                L::Span,
-                Lang,
-              >,
-            >,
+        C: $crate::tk::Context<
+          'inp,
+          Lexer: $crate::tk::Lexer<
+            'inp,
+            Token: ::tokora::token::KeywordToken<'inp>,
+            Span = ::tokora::SimpleSpan,
+          >,
+        >,
+        C::Error: ::core::convert::From<$crate::tk::problem::UnexpectedTokenOf<'inp, C>>
+          + ::core::convert::From<$crate::tk::problem::UnexpectedEndOf<'inp, C>>,
       {
         $crate::combinator::keyword_exact(inp, $kw).map(|kw| <$Ty>::new(kw.span()))
       }
@@ -292,19 +296,18 @@ macro_rules! typed_keyword_atom {
         "` keyword, whose typed node it then returns."
       )]
       #[inline]
-      pub fn $try_fn_name<'inp, L, Ctx, Lang>(
-        inp: &mut ::tokora::InputRef<'inp, '_, L, Ctx, Lang>,
-      ) -> ::core::result::Result<
-        ::tokora::ParseAttempt<$Ty>,
-        $crate::combinator::ErrorOf<'inp, L, Ctx, Lang>,
-      >
+      pub fn $try_fn_name<'inp, C>(
+        inp: &mut $crate::tk::Input<'inp, C>,
+      ) -> $crate::tk::PResult<'inp, $crate::tk::ParseAttempt<$Ty>, C>
       where
-        L: ::tokora::Lexer<'inp, Span = ::tokora::SimpleSpan>,
-        L::Token: ::tokora::token::KeywordToken<'inp>,
-        Ctx: $crate::combinator::ParseCtx<'inp, L, Lang>,
-        Lang: ?::core::marker::Sized,
-        $crate::combinator::ErrorOf<'inp, L, Ctx, Lang>:
-          ::core::convert::From<::tokora::error::UnexpectedEot<L::Offset, Lang>>,
+        C: $crate::tk::Context<
+          'inp,
+          Lexer: $crate::tk::Lexer<
+            'inp,
+            Token: ::tokora::token::KeywordToken<'inp>,
+            Span = ::tokora::SimpleSpan,
+          >,
+        >,
       {
         $crate::combinator::try_keyword_exact(inp, $kw)
           .map(|attempt| attempt.map(|kw| <$Ty>::new(kw.span())))
@@ -316,9 +319,7 @@ macro_rules! typed_keyword_atom {
 // Every item in `tests.rs` needs a dialect: the atoms are driven through a concrete
 // `SyntacticLexer`, and the two that exist are GraphQL's and GraphQLx's. With neither on, the
 // module compiles to its imports, one unconstructed error type and one uncalled helper, which
-// `-D warnings` reads as four errors. `cfg(test)` alone said the tests exist in any `parser`
-// build; they do not, and until #136 the self dev-dependency's missing `default-features = false`
-// meant no `parser`-without-a-dialect test build was ever produced to say so.
+// `-D warnings` reads as four errors.
 #[cfg(all(
   test,
   any(feature = "std", feature = "alloc"),

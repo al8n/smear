@@ -28,7 +28,7 @@ use smear_lexer::graphqlx::{
 
 use super::GraphQLx;
 use crate::{
-  combinator::{ParseCtx, caret, double_colon, ident, tilde, try_double_colon, try_ident},
+  combinator::old::{ParseCtx, caret, double_colon, ident, tilde, try_double_colon, try_ident},
   graphqlx::{
     ast,
     error::{Expectation, GraphqlxError as DialectGraphqlxError},

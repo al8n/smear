@@ -47,7 +47,7 @@ use super::{
   leading_path_separator, path, path_after_first, unexpected_here,
 };
 use crate::{
-  combinator::{
+  combinator::old::{
     FromExpressionRefusals, ParseCtx, bang, colon, dollar, fat_arrow, lbrace, lbracket, lparen,
     try_comma, try_equal, try_rbrace, try_rparen,
   },

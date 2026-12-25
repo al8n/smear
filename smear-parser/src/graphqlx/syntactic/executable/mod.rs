@@ -33,7 +33,7 @@ use super::{
   value::default_value,
 };
 use crate::{
-  combinator::{FromExpressionRefusals, ParseCtx, try_colon, try_dollar},
+  combinator::old::{FromExpressionRefusals, ParseCtx, try_colon, try_dollar},
   graphqlx::{
     GraphQLx,
     ast::{

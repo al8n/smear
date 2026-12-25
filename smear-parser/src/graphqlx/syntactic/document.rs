@@ -28,7 +28,7 @@ use super::{
   use_tree::use_definition_after_keyword,
 };
 use crate::{
-  combinator::{FromExpressionRefusals, ParseCtx},
+  combinator::old::{FromExpressionRefusals, ParseCtx},
   graphqlx::{
     GraphQLx,
     ast::{Definition, Described, Document, DocumentItem, StringValue},

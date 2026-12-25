@@ -2,120 +2,78 @@
 
 use super::*;
 
-definition_parser!(
-  /// Parses an SDL root operation type definition.
-  ///
-  /// See the [GraphQL Root Operation Type Definition specification](https://spec.graphql.org/draft/#RootOperationTypeDefinition).
-  pub root_operation_type_definition,
-  inp,
-  RootOperationTypeDefinition<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let node_start = inp.cursor_trimmed()?;
-    let operation_type = operation_type(inp)?;
-    take_colon(inp)?;
-    let name = take_name(inp)?;
-    Ok(RootOperationTypeDefinition::new(
-      inp.span_since_trimmed(&node_start),
-      operation_type,
-      name,
-    ))
-  }
-);
-
-definition_parser!(
-  /// Parses a nonempty SDL root-operation-types definition.
-  ///
-  /// See the [GraphQL Root Operation Types Definition specification](https://spec.graphql.org/draft/#RootOperationTypesDefinition).
-  pub root_operation_types_definition,
-  inp,
-  RootOperationTypesDefinition<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let Spanned { span, data } = root_operation_type_definition
-      .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
-      .delimited_by_braces()
-      .collect_with(Vec::new())
-      .spanned_trimmed()
-      .parse_input(inp)?;
-    if data.is_empty() {
-      refuse_empty_delimited(
-        inp,
-        span,
-        SyntacticTokenKind::RBrace,
-        Expectation::OperationType,
-      )?;
-    }
-    Ok(RootOperationTypesDefinition::new(span, data))
-  }
-);
-
-/// Enters a schema-definition tail after its `schema` keyword was consumed.
-pub(super) fn schema_after_keyword<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  start: usize,
-) -> Result<SchemaDefinition<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  let directives = optional_const_directives(inp)?;
-  // The `{` is confirmed before the root operations are entered, and its absence is refused as an
-  // expected `{` where it belongs: a delimiter entered without its opener can consume a closer that
-  // belongs to an enclosing production.
-  guard_definition_phase(inp, Expectation::LBrace, |token| token.is_l_brace())?;
-  let root_operation_types_definition = root_operation_types_definition(inp)?;
-  Ok(SchemaDefinition::new(
-    SimpleSpan::new(start, root_operation_types_definition.span().end()),
-    directives,
-    root_operation_types_definition,
+/// Parses an SDL root operation type definition.
+///
+/// See the [GraphQL Root Operation Type Definition specification](https://spec.graphql.org/draft/#RootOperationTypeDefinition).
+pub fn root_operation_type_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, RootOperationTypeDefinition<C::Slice>, C> {
+  let start = inp.here()?;
+  let operation_type = operation_type(inp)?;
+  take(inp, Kind::Colon, Expectation::Colon)?;
+  let name = take_name(inp)?;
+  Ok(RootOperationTypeDefinition::new(
+    inp.since(start),
+    operation_type,
+    name,
   ))
 }
 
-definition_parser!(
-  /// Parses a schema definition.
-  ///
-  /// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
-  pub schema_definition,
-  inp,
-  SchemaDefinition<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Schema)?.start();
-    schema_after_keyword(inp, start)
-  }
-);
+/// Parses a nonempty SDL root-operation-types definition.
+///
+/// See the [GraphQL Root Operation Types Definition specification](https://spec.graphql.org/draft/#RootOperationTypesDefinition).
+pub fn root_operation_types_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, RootOperationTypesDefinition<C::Slice>, C> {
+  let (span, definitions) = nonempty::<C, Brace, _>(
+    inp,
+    Expectation::OperationType,
+    root_operation_type_definition,
+  )?;
+  Ok(RootOperationTypesDefinition::new(span, definitions))
+}
 
-impl_definition_api!(
+/// Parses the committed tail of a schema definition behind its keyword, which begins at `start`.
+///
+/// The `{` is confirmed before the root operations are entered, and its absence is refused as an
+/// expected `{` where it belongs: a list entered without its opener can consume a closer that
+/// belongs to an enclosing production.
+pub(super) fn schema_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  start: usize,
+) -> PResult<'inp, SchemaDefinition<C::Slice>, C> {
+  let directives = eat_const_directives(inp)?;
+  if !inp.at(Kind::LBrace)? {
+    return Err(unexpected(inp, Expectation::LBrace));
+  }
+  let operations = root_operation_types_definition(inp)?;
+  let span = SimpleSpan::new(start, operations.span().end());
+  Ok(SchemaDefinition::new(span, directives, operations))
+}
+
+/// Parses a schema definition.
+///
+/// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
+pub fn schema_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, SchemaDefinition<C::Slice>, C> {
+  let start = take_keyword(inp, ContextualKeyword::Schema)?.start();
+  schema_after_keyword(inp, start)
+}
+
+graphql_api! {
   /// Parses an SDL root operation type definition.
   ///
   /// See the [GraphQL Root Operation Type Definition specification](https://spec.graphql.org/draft/#RootOperationTypeDefinition).
-  S,
-  RootOperationTypeDefinition<S>,
-  root_operation_type_definition,
-  [contextual]
-);
-impl_definition_api!(
+  S, RootOperationTypeDefinition<S>, root_operation_type_definition;
+
   /// Parses a nonempty SDL root-operation-types definition.
   ///
   /// See the [GraphQL Root Operation Types Definition specification](https://spec.graphql.org/draft/#RootOperationTypesDefinition).
-  S,
-  RootOperationTypesDefinition<S>,
-  root_operation_types_definition,
-  [contextual]
-);
+  S, RootOperationTypesDefinition<S>, root_operation_types_definition;
 
-impl_definition_api!(
   /// Parses a schema definition.
   ///
   /// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
-  S,
-  SchemaDefinition<S>,
-  schema_definition,
-  [contextual]
-);
+  S, SchemaDefinition<S>, schema_definition;
+}

@@ -1,405 +1,77 @@
 //! GraphQL executable-definition productions.
 //!
-//! These parsers are concrete over [`GraphqlLexer`] and
-//! construct slice-typed GraphQL AST nodes. Optional collections remain concrete
-//! empty collections at their own layer; their parents turn an empty collection
-//! into `None` where the AST grammar makes that distinction meaningful. Real
-//! executable alternatives use one-token lookahead and deterministic
-//! [`ParseChoice`] branches that consume their classified heads directly before
-//! entering committed tails.
+//! An absent collection is an empty one at its own layer, and `None` on a parent
+//! where the AST grammar makes that distinction meaningful. A definition's first
+//! token says which it is, and one that begins none stays.
 
 use std::vec::Vec;
 
 use smear_lexer::{
-  graphql::{ContextualKeyword, syntactic::SyntacticTokenKind},
+  graphql::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind},
   keywords::{Fragment, Mutation, Query, Subscription},
+  tk::PResult,
 };
-use tokora::{
-  Accumulator, Action, EmitterView, Lexer, ParseAttempt, ParseChoice, ParseInput, SimpleSpan,
-  Slice, Source,
-  cache::{Peeked, PeekedTokenExt},
-  combinator::parens,
-  error::{UnexpectedEot, UnexpectedToken},
-  parse::Branch,
-  span::Spanned,
-  utils::{DowncastRef, typenum::U1},
-};
+use tokora::{SimpleSpan, punct::Paren};
 
 use super::{
-  GraphqlError, GraphqlInput, GraphqlLexer, GraphqlSlice, GraphqlToken,
-  directive::{const_directives, directives},
-  fragment_name, peeks_where, refuse_empty_document,
+  GraphqlContext, GraphqlInput,
+  directive::{eat_const_directives, eat_directives},
+  eat_name, fragment_name, graphql_api, peek_keyword, refuse_empty_document,
   selection::{selection_set, type_condition},
+  take, take_keyword, take_name,
   ty::ty,
-  value::default_value,
+  unexpected,
+  value::{default_value, eat_string},
 };
 use crate::{
-  combinator::ParseCtx,
+  combinator::not_closed,
   graphql::{
-    GraphQL,
     ast::{
       DescribedExecutableDefinition, DescribedVariableDefinition, ExecutableDefinition,
-      ExecutableDocument, FragmentDefinition, Name, NamedOperationDefinition, OperationDefinition,
-      OperationType, StringValue, VariableDefinition, VariableValue, VariablesDefinition,
+      ExecutableDocument, FragmentDefinition, NamedOperationDefinition, OperationDefinition,
+      OperationType, SelectionSet, VariableDefinition, VariableValue, VariablesDefinition,
     },
-    error::{Expectation, GraphqlError as DialectGraphqlError},
+    error::Expectation,
   },
 };
 
-macro_rules! executable_parser {
-  ($(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty, [$($bounds:tt)*], $body:block) => {
-    $(#[$meta])*
-    $visibility fn $name<'inp, Src, Ctx>(
-      $input: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-    ) -> Result<$output, GraphqlError<'inp, Src, Ctx>>
-    where
-      Src: Source<usize> + ?Sized,
-      GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-      GraphqlLexer<'inp, Src>: Lexer<
-        'inp,
-        Source = Src,
-        Token = GraphqlToken<'inp, Src>,
-        Span = SimpleSpan,
-        Offset = usize,
-      >,
-      Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-      $($bounds)*
-      GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-    $body
-  };
-}
-
-/// Checks a committed executable-production phase without consuming a rejected
-/// token. Only its span and kind cross the lookahead boundary.
-fn guard_executable_phase<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  expected: Expectation,
-  mut accepts: impl FnMut(&GraphqlToken<'inp, Src>) -> bool,
-) -> Result<(), GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  let offset = *inp.offset();
-  // `peek_head_map`, not a raw `peek` — see the sibling phase helper. The predicate runs inside the
-  // closure so the head is still read exactly once.
-  let rejected =
-    match inp.peek_head_map(|token| (accepts(token.data), *token.span, token.data.kind()))? {
-      Some((true, ..)) => return Ok(()),
-      Some((false, span, kind)) => Some((span, kind)),
-      None => None,
-    };
-
-  match rejected {
-    Some((span, kind)) => Err(DialectGraphqlError::unexpected_token(kind, expected, span).into()),
-    None => Err(
-      DialectGraphqlError::maybe_unexpected_token(None, expected, SimpleSpan::new(offset, offset))
-        .into(),
-    ),
-  }
-}
-
-#[derive(Debug, Copy, Clone)]
-enum OperationHead {
-  Query,
-  Mutation,
-  Subscription,
-}
-
-#[derive(Debug, Copy, Clone)]
-enum ExecutableHead {
-  Shorthand,
-  Operation(OperationHead),
-  Fragment,
-}
-
-#[derive(Debug, Copy, Clone)]
-enum ClassifiedExecutableHead {
-  Accepted(AcceptedHead),
-  Rejected(Option<(SimpleSpan, SyntacticTokenKind)>),
-}
-
-/// A head the classifier accepted: [`ClassifiedExecutableHead::Accepted`]'s payload.
-#[derive(Debug, Copy, Clone)]
-struct AcceptedHead {
-  /// Which head it is.
-  head: ExecutableHead,
-  /// The head token's span.
-  span: SimpleSpan,
-  /// The head token's kind.
-  kind: SyntacticTokenKind,
-}
-
-impl ClassifiedExecutableHead {
-  #[inline]
-  const fn found(self) -> Option<(SimpleSpan, SyntacticTokenKind)> {
-    match self {
-      Self::Accepted(AcceptedHead { span, kind, .. }) => Some((span, kind)),
-      Self::Rejected(found) => found,
-    }
-  }
-}
-
-/// Classifies the first executable-definition token without consuming it.
+/// The operation type that `keyword` says, whose span is `span`. It is one of the three that say
+/// one.
 #[inline]
-fn classify_executable_head<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-) -> Result<ClassifiedExecutableHead, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-{
-  // `peek_head_map`, not a raw `peek`: `Rejected(None)` is this classifier's word for "the
-  // document ended here", and a truncated window is the same bytes as one — smear issue #177.
-  let classified = inp.peek_head_map(|peeked| {
-    let span = *peeked.span;
-    let token = peeked.data;
-    let kind = token.kind();
-    let head = match token.downcast_ref() {
-      Some(ContextualKeyword::Query) => Some(ExecutableHead::Operation(OperationHead::Query)),
-      Some(ContextualKeyword::Mutation) => Some(ExecutableHead::Operation(OperationHead::Mutation)),
-      Some(ContextualKeyword::Subscription) => {
-        Some(ExecutableHead::Operation(OperationHead::Subscription))
-      }
-      Some(ContextualKeyword::Fragment) => Some(ExecutableHead::Fragment),
-      _ if matches!(token, GraphqlToken::<'inp, Src>::LBrace) => Some(ExecutableHead::Shorthand),
-      _ => None,
-    };
-    match head {
-      Some(head) => ClassifiedExecutableHead::Accepted(AcceptedHead { head, span, kind }),
-      None => ClassifiedExecutableHead::Rejected(Some((span, kind))),
-    }
-  })?;
-  Ok(classified.unwrap_or(ClassifiedExecutableHead::Rejected(None)))
+const fn operation_type_of(keyword: ContextualKeyword, span: SimpleSpan) -> OperationType {
+  match keyword {
+    ContextualKeyword::Mutation => OperationType::Mutation(Mutation::new(span)),
+    ContextualKeyword::Subscription => OperationType::Subscription(Subscription::new(span)),
+    _ => OperationType::Query(Query::new(span)),
+  }
 }
 
-/// Builds an operation type from a head already classified by executable
-/// dispatch, without inspecting source text again.
+/// Parses the selection set that a definition needs, whose `{` is confirmed first, so that its
+/// absence is told for what it is.
 #[inline]
-fn operation_type_from_classified(head: OperationHead, span: SimpleSpan) -> OperationType {
-  match head {
-    OperationHead::Query => OperationType::Query(Query::new(span)),
-    OperationHead::Mutation => OperationType::Mutation(Mutation::new(span)),
-    OperationHead::Subscription => OperationType::Subscription(Subscription::new(span)),
-  }
-}
-
-/// Emits the caller's local expectation from one classified executable head.
-fn expected_classified_executable_head<'inp, Src, Ctx, T>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  expected: Expectation,
-  found: Option<(SimpleSpan, SyntacticTokenKind)>,
-) -> Result<T, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  match found {
-    Some((span, kind)) => Err(DialectGraphqlError::unexpected_token(kind, expected, span).into()),
-    None => {
-      let offset = *inp.offset();
-      Err(
-        DialectGraphqlError::maybe_unexpected_token(
-          None,
-          expected,
-          SimpleSpan::new(offset, offset),
-        )
-        .into(),
-      )
-    }
-  }
-}
-
-fn take_name<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-) -> Result<Name<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  guard_executable_phase(inp, Expectation::Name, |token| token.is_identifier())?;
-  match inp.next_or_stop()? {
-    Some(spanned) => {
-      let (span, token) = spanned.into_components();
-      match token {
-        GraphqlToken::<'inp, Src>::Identifier(value) => Ok(Name::new(span, value)),
-        other => Err(UnexpectedToken::of(span).with_found(other).into()),
-      }
-    }
-    None => Err(UnexpectedEot::eot_of(*inp.offset()).into()),
-  }
-}
-
-/// Consumes an identifier already classified by an executable dispatch.
-///
-/// This deliberately skips a declining atom: the classifier has already
-/// established the token's structural role. Any impossible cache/input mismatch
-/// remains a typed diagnostic instead of a panic.
-#[inline]
-fn take_classified_identifier<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  expected: Expectation,
-) -> Result<(SimpleSpan, GraphqlSlice<'inp, Src>), GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  match inp.next_or_stop()? {
-    Some(spanned) => {
-      let (span, token) = spanned.into_components();
-      match token {
-        GraphqlToken::<'inp, Src>::Identifier(source) => Ok((span, source)),
-        token => Err(DialectGraphqlError::unexpected_token(token.kind(), expected, span).into()),
-      }
-    }
-    None => {
-      let offset = *inp.offset();
-      Err(
-        DialectGraphqlError::maybe_unexpected_token(
-          None,
-          expected,
-          SimpleSpan::new(offset, offset),
-        )
-        .into(),
-      )
-    }
-  }
-}
-
-/// Optionally consumes an operation name after peeking its identifier once.
-#[inline]
-fn try_take_classified_name<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-) -> Result<Option<Name<GraphqlSlice<'inp, Src>>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  // `peek_head_map`, not a raw `peek`. The name here is genuinely optional, so `Ok(None)` is a
-  // legal answer for a document that ended — but not for one the scanner stopped reading, where
-  // "there is no name" is a grammar fact the input does not support. smear issue #177.
-  let has_name = inp
-    .peek_head_map(|token| matches!(token.data, GraphqlToken::<'inp, Src>::Identifier(_)))?
-    .unwrap_or(false);
-  if has_name {
-    let (span, source) = take_classified_identifier(inp, Expectation::Name)?;
-    Ok(Some(Name::new(span, source)))
+fn definition_body<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, SelectionSet<C::Slice>, C> {
+  if inp.at(Kind::LBrace)? {
+    selection_set(inp)
   } else {
-    Ok(None)
+    Err(unexpected(inp, Expectation::LBrace))
   }
 }
 
-fn take_dollar<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-) -> Result<SimpleSpan, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  guard_executable_phase(inp, Expectation::Dollar, |token| token.is_dollar())?;
-  match inp.next_or_stop()? {
-    Some(spanned) => Ok(spanned.into_span()),
-    None => Err(UnexpectedEot::eot_of(*inp.offset()).into()),
-  }
-}
-
-fn take_colon<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-) -> Result<(), GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  guard_executable_phase(inp, Expectation::Colon, |token| token.is_colon())?;
-  match inp.next_or_stop()? {
-    Some(_) => Ok(()),
-    None => Err(UnexpectedEot::eot_of(*inp.offset()).into()),
-  }
-}
-
-fn take_fragment<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-) -> Result<Fragment, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  guard_executable_phase(inp, Expectation::Keyword("fragment"), |token| {
-    token.downcast_ref() == Some(ContextualKeyword::Fragment)
-  })?;
-  match inp.next_or_stop()? {
-    Some(spanned) => Ok(Fragment::new(spanned.into_span())),
-    None => Err(UnexpectedEot::eot_of(*inp.offset()).into()),
-  }
-}
-
-fn variable_definition_core<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-) -> Result<VariableDefinition<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  let node_start = inp.cursor_trimmed()?;
-  take_dollar(inp)?;
+/// Parses a variable definition behind its description.
+fn variable_definition_core<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, VariableDefinition<C::Slice>, C> {
+  let start = take(inp, Kind::Dollar, Expectation::Dollar)?.start();
   let name = take_name(inp)?;
-  let variable = VariableValue::new(inp.span_since_trimmed(&node_start), name);
-  take_colon(inp)?;
-  guard_executable_phase(inp, Expectation::Type, |token| {
-    token.is_identifier() || token.is_l_bracket()
-  })?;
+  let variable = VariableValue::new(inp.since(start), name);
+  take(inp, Kind::Colon, Expectation::Colon)?;
   let ty = ty(inp)?;
   let default_value = default_value(inp)?;
-  let directives = const_directives(inp)?;
-  let directives = if directives.directives().is_empty() {
-    None
-  } else {
-    Some(directives)
-  };
+  let directives = eat_const_directives(inp)?;
   Ok(VariableDefinition::new(
-    inp.span_since_trimmed(&node_start),
+    inp.since(start),
     variable,
     ty,
     default_value,
@@ -407,141 +79,89 @@ where
   ))
 }
 
-executable_parser!(
-  /// Parses a described GraphQL variable definition.
-  ///
-  /// `VariableDefinition : Description? Variable : Type DefaultValue?
-  /// Directives[Const]?` — the leading string is the production's own optional
-  /// description. The variable, colon, type, default-value, and directive phases
-  /// remain committed and receive local diagnostics.
-  ///
-  /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
-  pub variable_definition,
-  inp,
-  DescribedVariableDefinition<GraphqlSlice<'inp, Src>>,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    let node_start = inp.cursor_trimmed()?;
-    let description = match StringValue::try_graphql(inp)? {
-      ParseAttempt::Accept(value) => Some(value),
-      ParseAttempt::Decline => None,
-    };
-    let definition = variable_definition_core(inp)?;
-    Ok(DescribedVariableDefinition::new(
-      inp.span_since_trimmed(&node_start),
-      description,
-      definition,
-    ))
-  }
-);
-
-fn is_variable_definition_head<'inp, Src>(token: &GraphqlToken<'inp, Src>) -> bool
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-{
-  matches!(
-    token,
-    GraphqlToken::<'inp, Src>::Dollar
-      | GraphqlToken::<'inp, Src>::LitInlineStr(_)
-      | GraphqlToken::<'inp, Src>::LitBlockStr(_)
-  )
+/// Parses a described GraphQL variable definition.
+///
+/// `VariableDefinition : Description? Variable : Type DefaultValue?
+/// Directives[Const]?` — the leading string is the production's own optional
+/// description. The variable, colon, type, default-value, and directive phases
+/// remain committed and receive local diagnostics.
+///
+/// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
+pub fn variable_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, DescribedVariableDefinition<C::Slice>, C> {
+  let start = inp.here()?;
+  let description = eat_string(inp)?;
+  let definition = variable_definition_core(inp)?;
+  Ok(DescribedVariableDefinition::new(
+    inp.since(start),
+    description,
+    definition,
+  ))
 }
 
-fn decide_variable_definition_head<'inp, Src, Ctx>(
-  mut peeked: Peeked<'_, 'inp, GraphqlLexer<'inp, Src>, U1>,
-  _: EmitterView<'_, 'inp, GraphqlLexer<'inp, Src>, Ctx::Emitter, GraphQL>,
-) -> Result<Action, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-{
-  Ok(match peeked.pop_front() {
-    Some(token) if matches!(token.token(), GraphqlToken::<'inp, Src>::RParen) => Action::Stop,
-    Some(_) => Action::Continue,
-    None => Action::Stop,
+/// Parses a GraphQL variables collection.
+///
+/// If `(` is absent, this consumes nothing and returns an empty zero-width
+/// collection. Once `(` is present, one or more variable definitions are
+/// required and a missing closer is reported as `Unclosed`.
+///
+/// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
+pub fn variables_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, VariablesDefinition<C::Slice>, C> {
+  Ok(match eat_variables(inp)? {
+    Some(variables) => variables,
+    None => VariablesDefinition::new(inp.since(inp.offset()), Vec::new()),
   })
 }
 
-executable_parser!(
-  /// Parses a GraphQL variables collection.
-  ///
-  /// If `(` is absent, this consumes nothing and returns an empty zero-width
-  /// collection. Once `(` is present, one or more variable definitions are
-  /// required and a missing closer emits the typed `Unclosed<Paren>` error.
-  ///
-  /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
-  pub variables_definition,
-  inp,
-  VariablesDefinition<GraphqlSlice<'inp, Src>>,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    // The **committed** end, not `inp.offset()`: `offset()` reports the end of the newest *lexed*
-    // token, so a caller that left a peek in the cache would anchor this absent collection past
-    // the token that follows it. See tokora's `InputRef::span_since_trimmed`.
-    let start = inp.span().end();
-    if !peeks_where(inp, |token| token.is_l_paren())? {
-      return Ok(VariablesDefinition::new(
-        SimpleSpan::new(start, start),
-        Vec::new(),
-      ));
-    }
-
-    // Not the `Delimited`'s own span: tokora builds that one from the lookahead cursor at both
-    // ends, so it opens before the `(`'s leading trivia and closes wherever the peek past `)`
-    // landed. See tokora's `InputRef::cursor_trimmed`.
-    let node_start = inp.cursor_trimmed()?;
-    let delimited = parens(|inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-      guard_executable_phase(
-        inp,
-        Expectation::VariableDefinition,
-        is_variable_definition_head::<Src>,
-      )?;
-      let first = variable_definition(inp)?;
-      let mut rest: Vec<DescribedVariableDefinition<GraphqlSlice<'inp, Src>>> = variable_definition
-        .repeated_while::<_, U1>(decide_variable_definition_head::<Src, Ctx>)
-        .collect_with(Vec::new())
-        .parse_input(inp)?;
-      rest.insert(0, first);
-      Ok(rest)
-    })(inp)?;
-    let (_, _open, _close, definitions) = delimited.into_components();
-    Ok(VariablesDefinition::new(
-      inp.span_since_trimmed(&node_start),
-      definitions,
-    ))
-  }
-);
-
-/// Parses the committed tail of a named operation after its keyword is consumed.
+/// The variables collection at the head, or `None` where no `(` is.
 #[inline]
-pub(super) fn named_operation_after_classified_head<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  start: usize,
-  operation_type: OperationType,
-) -> Result<OperationDefinition<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  let name = try_take_classified_name(inp)?;
-  let variables = variables_definition(inp)?;
-  let variables = (!variables.variable_definitions().is_empty()).then_some(variables);
-  let directives = directives(inp)?;
-  let directives = (!directives.directives().is_empty()).then_some(directives);
-  guard_executable_phase(inp, Expectation::LBrace, |token| token.is_l_brace())?;
-  let selection_set = selection_set(inp)?;
+fn eat_variables<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<VariablesDefinition<C::Slice>>, C> {
+  let Some(open) = inp.eat(Kind::LParen)? else {
+    return Ok(None);
+  };
+  if !matches!(
+    inp.peek()?,
+    Some(Kind::Dollar | Kind::InlineString | Kind::BlockString)
+  ) {
+    return Err(unexpected(inp, Expectation::VariableDefinition));
+  }
+  let mut definitions = Vec::new();
+  loop {
+    definitions.push(variable_definition(inp)?);
+    if inp.eat(Kind::RParen)?.is_some() {
+      break;
+    }
+    if inp.is_end()? {
+      not_closed::<C, Paren>(inp, open)?;
+      break;
+    }
+  }
+  Ok(Some(VariablesDefinition::new(
+    inp.since(open.start()),
+    definitions,
+  )))
+}
+
+/// Parses the committed tail of a named operation behind `keyword`, whose span is `span` and which
+/// is one of the three that begin one.
+#[inline]
+pub(super) fn named_operation_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  keyword: ContextualKeyword,
+  span: SimpleSpan,
+) -> PResult<'inp, OperationDefinition<C::Slice>, C> {
+  let name = eat_name(inp)?;
+  let variables = eat_variables(inp)?;
+  let directives = eat_directives(inp)?;
+  let selection_set = definition_body(inp)?;
   Ok(OperationDefinition::Named(NamedOperationDefinition::new(
-    SimpleSpan::new(start, selection_set.span().end()),
-    operation_type,
+    SimpleSpan::new(span.start(), selection_set.span().end()),
+    operation_type_of(keyword, span),
     name,
     variables,
     directives,
@@ -549,120 +169,58 @@ where
   )))
 }
 
-executable_parser!(
-  /// Parses a GraphQL operation type.
-  ///
-  /// One-token dispatch selects the matching operation keyword branch, which
-  /// consumes the classified identifier directly.
-  ///
-  /// See the [GraphQL Operation Type specification](https://spec.graphql.org/draft/#OperationType).
-  pub operation_type,
-  inp,
-  OperationType,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    let classified = classify_executable_head(inp)?;
-    let found = classified.found();
-    let branch: Branch<2> = match classified {
-      ClassifiedExecutableHead::Accepted(AcceptedHead { head: ExecutableHead::Operation(OperationHead::Query), .. }) => {
-        Branch::B0
-      }
-      ClassifiedExecutableHead::Accepted(AcceptedHead { head: ExecutableHead::Operation(OperationHead::Mutation), .. }) => {
-        Branch::B1
-      }
-      ClassifiedExecutableHead::Accepted(AcceptedHead { head: ExecutableHead::Operation(OperationHead::Subscription), .. }) => Branch::B2,
-      _ => {
-        return expected_classified_executable_head(inp, Expectation::OperationType, found);
-      }
-    };
-
-    let mut tails = (
-      |inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-        let (span, _) = take_classified_identifier(inp, Expectation::OperationType)?;
-        Ok(OperationType::Query(Query::new(span)))
-      },
-      |inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-        let (span, _) = take_classified_identifier(inp, Expectation::OperationType)?;
-        Ok(OperationType::Mutation(Mutation::new(span)))
-      },
-      |inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-        let (span, _) = take_classified_identifier(inp, Expectation::OperationType)?;
-        Ok(OperationType::Subscription(Subscription::new(span)))
-      },
-    );
-    tails.parse_choice(inp, &branch)
+/// Parses a GraphQL operation type.
+///
+/// See the [GraphQL Operation Type specification](https://spec.graphql.org/draft/#OperationType).
+pub fn operation_type<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, OperationType, C> {
+  match peek_keyword(inp)? {
+    Some(
+      keyword @ (ContextualKeyword::Query
+      | ContextualKeyword::Mutation
+      | ContextualKeyword::Subscription),
+    ) => Ok(operation_type_of(keyword, inp.take())),
+    _ => Err(unexpected(inp, Expectation::OperationType)),
   }
-);
+}
 
-executable_parser!(
-  /// Parses a GraphQL operation definition.
-  ///
-  /// One-token dispatch selects shorthand or a named operation keyword. Each
-  /// branch consumes its classified head directly before entering the committed
-  /// named-operation tail; absent variable and directive collections are stored
-  /// as `None` on that parent node.
-  ///
-  /// See the [GraphQL Operation Definition specification](https://spec.graphql.org/draft/#OperationDefinition).
-  pub operation_definition,
-  inp,
-  OperationDefinition<GraphqlSlice<'inp, Src>>,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    // A real node start, so the **first token's** start: `inp.offset()` would report the end of a
-    // token the caller had already peeked. See tokora's `InputRef::cursor_trimmed`.
-    let start = inp.cursor_trimmed()?.into_inner();
-    let classified = classify_executable_head(inp)?;
-    let found = classified.found();
-    let mut named_head = None;
-    let branch: Branch<1> = match classified {
-      ClassifiedExecutableHead::Accepted(AcceptedHead { head: ExecutableHead::Shorthand, .. }) => Branch::B0,
-      ClassifiedExecutableHead::Accepted(AcceptedHead { head: ExecutableHead::Operation(head), .. }) => {
-        named_head = Some(head);
-        Branch::B1
-      }
-      _ => {
-        return expected_classified_executable_head(inp, Expectation::OperationType, found);
-      }
-    };
-
-    let mut tails = (
-      |inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-        selection_set(inp).map(OperationDefinition::Shorthand)
-      },
-      |inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-        let (span, _) = take_classified_identifier(inp, Expectation::OperationType)?;
-        let head = named_head.expect("named operation branch has an operation head");
-        let operation_type = operation_type_from_classified(head, span);
-        named_operation_after_classified_head(inp, start, operation_type)
-      },
-    );
-    tails.parse_choice(inp, &branch)
+/// Parses a GraphQL operation definition.
+///
+/// The first token says whether it is a shorthand or a named operation. Absent
+/// variable and directive collections are stored as `None` on the named
+/// operation.
+///
+/// See the [GraphQL Operation Definition specification](https://spec.graphql.org/draft/#OperationDefinition).
+pub fn operation_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, OperationDefinition<C::Slice>, C> {
+  if inp.at(Kind::LBrace)? {
+    return selection_set(inp).map(OperationDefinition::Shorthand);
   }
-);
+  match peek_keyword(inp)? {
+    Some(
+      keyword @ (ContextualKeyword::Query
+      | ContextualKeyword::Mutation
+      | ContextualKeyword::Subscription),
+    ) => {
+      let span = inp.take();
+      named_operation_after_keyword(inp, keyword, span)
+    }
+    _ => Err(unexpected(inp, Expectation::OperationType)),
+  }
+}
 
-pub(super) fn fragment_definition_body<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
+/// Parses the committed tail of a fragment definition behind its keyword.
+#[inline]
+pub(super) fn fragment_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
   keyword: Fragment,
-) -> Result<FragmentDefinition<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
+) -> PResult<'inp, FragmentDefinition<C::Slice>, C> {
   let name = fragment_name(inp)?;
   let type_condition = type_condition(inp)?;
-  let directives = directives(inp)?;
-  let directives = if directives.directives().is_empty() {
-    None
-  } else {
-    Some(directives)
-  };
-  guard_executable_phase(inp, Expectation::LBrace, |token| token.is_l_brace())?;
-  let selection_set = selection_set(inp)?;
+  let directives = eat_directives(inp)?;
+  let selection_set = definition_body(inp)?;
   Ok(FragmentDefinition::new(
     SimpleSpan::new(keyword.span().start(), selection_set.span().end()),
     name,
@@ -672,232 +230,112 @@ where
   ))
 }
 
-executable_parser!(
-  /// Parses a named GraphQL fragment definition.
-  ///
-  /// See the [GraphQL Fragment Definition specification](https://spec.graphql.org/draft/#FragmentDefinition).
-  pub fragment_definition,
-  inp,
-  FragmentDefinition<GraphqlSlice<'inp, Src>>,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    let keyword = take_fragment(inp)?;
-    fragment_definition_body(inp, keyword)
-  }
-);
-
-executable_parser!(
-  /// Parses one GraphQL executable definition.
-  ///
-  /// Both keyworded alternatives open with an optional description —
-  /// `OperationDefinition : Description? OperationType …` and
-  /// `FragmentDefinition : Description? fragment …`. After an accepted
-  /// description, the following definition head is committed. One-token dispatch
-  /// then chooses shorthand, a named operation, or a fragment; the shorthand
-  /// `OperationDefinition : SelectionSet` has no `Description?` slot and is
-  /// refused once one was read. Each branch consumes its classified head directly
-  /// before entering the corresponding committed tail; rejected heads stay
-  /// unconsumed for recovery.
-  ///
-  /// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition)
-  /// for the wrapped inner definition.
-  pub executable_definition,
-  inp,
-  DescribedExecutableDefinition<GraphqlSlice<'inp, Src>>,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    let node_start = inp.cursor_trimmed()?;
-    let description = match StringValue::try_graphql(inp)? {
-      ParseAttempt::Accept(value) => Some(value),
-      ParseAttempt::Decline => None,
-    };
-    let classified = classify_executable_head(inp)?;
-    let found = classified.found();
-    let mut named_head = None;
-    let branch: Branch<2> = match classified {
-      // Only the keyworded alternatives carry a `Description?`; the shorthand
-      // `OperationDefinition : SelectionSet` does not. The `{` is reported where it
-      // stands and left unconsumed, so a caller resumes at the selection set rather
-      // than inside it.
-      ClassifiedExecutableHead::Accepted(AcceptedHead { head: ExecutableHead::Shorthand, .. })
-        if description.is_some() =>
-      {
-        return expected_classified_executable_head(
-          inp,
-          Expectation::OperationTypeOrFragment,
-          found,
-        );
-      }
-      ClassifiedExecutableHead::Accepted(AcceptedHead { head: ExecutableHead::Shorthand, .. }) => Branch::B0,
-      ClassifiedExecutableHead::Accepted(AcceptedHead { head: ExecutableHead::Operation(head), span, .. }) => {
-        named_head = Some((head, span.start()));
-        Branch::B1
-      }
-      ClassifiedExecutableHead::Accepted(AcceptedHead { head: ExecutableHead::Fragment, .. }) => Branch::B2,
-      ClassifiedExecutableHead::Rejected(_) => {
-        return expected_classified_executable_head(
-          inp,
-          Expectation::ExecutableDefinition,
-          found,
-        );
-      }
-    };
-
-    let mut tails = (
-      |inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-        selection_set(inp)
-          .map(OperationDefinition::Shorthand)
-          .map(ExecutableDefinition::Operation)
-      },
-      |inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-        let (span, _) = take_classified_identifier(inp, Expectation::OperationType)?;
-        let (head, start) = named_head.expect("named operation branch has an operation head");
-        let operation_type = operation_type_from_classified(head, span);
-        named_operation_after_classified_head(inp, start, operation_type)
-        .map(ExecutableDefinition::Operation)
-      },
-      |inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-        let (span, _) =
-          take_classified_identifier(inp, Expectation::Keyword("fragment"))?;
-        fragment_definition_body(inp, Fragment::new(span)).map(ExecutableDefinition::Fragment)
-      },
-    );
-    let definition = tails.parse_choice(inp, &branch)?;
-    Ok(DescribedExecutableDefinition::new(
-      inp.span_since_trimmed(&node_start),
-      description,
-      definition,
-    ))
-  }
-);
-
-fn decide_executable_definition_head<'inp, Src, Ctx>(
-  mut peeked: Peeked<'_, 'inp, GraphqlLexer<'inp, Src>, U1>,
-  _: EmitterView<'_, 'inp, GraphqlLexer<'inp, Src>, Ctx::Emitter, GraphQL>,
-) -> Result<Action, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-{
-  Ok(match peeked.pop_front() {
-    Some(_) => Action::Continue,
-    None => Action::Stop,
-  })
+/// Parses a named GraphQL fragment definition.
+///
+/// See the [GraphQL Fragment Definition specification](https://spec.graphql.org/draft/#FragmentDefinition).
+pub fn fragment_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, FragmentDefinition<C::Slice>, C> {
+  let keyword = take_keyword(inp, ContextualKeyword::Fragment)?;
+  fragment_after_keyword(inp, Fragment::new(keyword))
 }
 
-executable_parser!(
-  /// Parses a nonempty GraphQL executable document.
-  ///
-  /// A document has no enclosing delimiter. Each definition may open with its own
-  /// optional description, which the keyworded alternatives carry and the
-  /// shorthand does not.
-  ///
-  /// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition)
-  /// for each wrapped inner definition.
-  pub executable_document,
-  inp,
-  ExecutableDocument<GraphqlSlice<'inp, Src>>,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    let Spanned { span, data: definitions }: Spanned<
-      Vec<DescribedExecutableDefinition<GraphqlSlice<'inp, Src>>>,
-      SimpleSpan,
-    > = executable_definition
-      .repeated_while::<_, U1>(decide_executable_definition_head::<Src, Ctx>)
-      .collect_with(Vec::new())
-      .map(|definitions: Vec<DescribedExecutableDefinition<GraphqlSlice<'inp, Src>>>| definitions)
-      .spanned_trimmed()
-      .parse_input(inp)?;
-    if definitions.is_empty() {
-      refuse_empty_document(inp, Expectation::ExecutableDefinition)?;
+/// Parses one GraphQL executable definition.
+///
+/// Both keyworded alternatives open with an optional description —
+/// `OperationDefinition : Description? OperationType …` and
+/// `FragmentDefinition : Description? fragment …`. After an accepted
+/// description, the following definition head is committed. The next token
+/// then says whether it is a shorthand, a named operation, or a fragment; the shorthand
+/// `OperationDefinition : SelectionSet` has no `Description?` slot and is
+/// refused once one was read. Rejected heads stay unconsumed for recovery.
+///
+/// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition)
+/// for the wrapped inner definition.
+pub fn executable_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, DescribedExecutableDefinition<C::Slice>, C> {
+  let start = inp.here()?;
+  let description = eat_string(inp)?;
+  let definition = if inp.at(Kind::LBrace)? {
+    // Only the keyworded alternatives carry a `Description?`. The `{` is reported where it stands
+    // and left unconsumed, so a caller resumes at the selection set rather than inside it.
+    if description.is_some() {
+      return Err(unexpected(inp, Expectation::OperationTypeOrFragment));
     }
-    Ok(ExecutableDocument::new(span, definitions))
-  }
-);
-
-macro_rules! impl_executable_api {
-  ($(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident, [$($bounds:tt)*]) => {
-    impl<$slice> $node {
-      $(#[$meta])*
-      ///
-      /// The lexer source is inferred from `inp`.
-      pub fn graphql<'inp, Src, Ctx>(
-        inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-      ) -> Result<Self, GraphqlError<'inp, Src, Ctx>>
-      where
-        Src: Source<usize, Slice<'inp> = $slice> + ?Sized,
-        $slice: Slice<'inp> + Clone + 'inp + $crate::value::Leaf,
-        GraphqlLexer<'inp, Src>: Lexer<
-          'inp,
-          Source = Src,
-          Token = GraphqlToken<'inp, Src>,
-          Span = SimpleSpan,
-          Offset = usize,
-        >,
-        Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-        $($bounds)*
-        GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<$slice>>,
-      {
-        $parser(inp)
+    ExecutableDefinition::Operation(selection_set(inp).map(OperationDefinition::Shorthand)?)
+  } else {
+    match peek_keyword(inp)? {
+      Some(ContextualKeyword::Fragment) => {
+        let keyword = Fragment::new(inp.take());
+        ExecutableDefinition::Fragment(fragment_after_keyword(inp, keyword)?)
       }
+      Some(
+        keyword @ (ContextualKeyword::Query
+        | ContextualKeyword::Mutation
+        | ContextualKeyword::Subscription),
+      ) => {
+        let span = inp.take();
+        ExecutableDefinition::Operation(named_operation_after_keyword(inp, keyword, span)?)
+      }
+      _ => return Err(unexpected(inp, Expectation::ExecutableDefinition)),
     }
   };
+  Ok(DescribedExecutableDefinition::new(
+    inp.since(start),
+    description,
+    definition,
+  ))
 }
 
-impl_executable_api!(
+/// Parses a nonempty GraphQL executable document.
+///
+/// A document has no enclosing delimiter. Each definition may open with its own
+/// optional description, which the keyworded alternatives carry and the
+/// shorthand does not.
+///
+/// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition)
+/// for each wrapped inner definition.
+pub fn executable_document<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ExecutableDocument<C::Slice>, C> {
+  let start = inp.here()?;
+  let mut definitions = Vec::new();
+  while !inp.is_end()? {
+    definitions.push(executable_definition(inp)?);
+  }
+  if definitions.is_empty() {
+    refuse_empty_document(inp, Expectation::ExecutableDefinition)?;
+  }
+  Ok(ExecutableDocument::new(inp.since(start), definitions))
+}
+
+graphql_api! {
   /// Parses a variable definition without its optional leading description.
   ///
   /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
-  S,
-  VariableDefinition<S>,
-  variable_definition_core,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
+  S, VariableDefinition<S>, variable_definition_core;
 
-impl_executable_api!(
   /// Parses a variable definition with its optional leading description.
   ///
   /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
-  S,
-  DescribedVariableDefinition<S>,
-  variable_definition,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
+  S, DescribedVariableDefinition<S>, variable_definition;
 
-impl_executable_api!(
   /// Parses a variables collection, returning an empty zero-width collection when `(` is absent.
   ///
   /// See the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).
-  S,
-  VariablesDefinition<S>,
-  variables_definition,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
+  S, VariablesDefinition<S>, variables_definition;
 
-impl_executable_api!(
   /// Parses an operation definition.
   ///
   /// See the [GraphQL Operation Definition specification](https://spec.graphql.org/draft/#OperationDefinition).
-  S,
-  OperationDefinition<S>,
-  operation_definition,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
+  S, OperationDefinition<S>, operation_definition;
 
-impl_executable_api!(
   /// Parses a fragment definition.
   ///
   /// See the [GraphQL Fragment Definition specification](https://spec.graphql.org/draft/#FragmentDefinition).
-  S,
-  FragmentDefinition<S>,
-  fragment_definition,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
+  S, FragmentDefinition<S>, fragment_definition;
 
-impl_executable_api!(
   /// Parses an executable definition with its optional leading description.
   ///
   /// The shorthand `OperationDefinition : SelectionSet` has no `Description?`
@@ -905,42 +343,24 @@ impl_executable_api!(
   ///
   /// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition)
   /// for the wrapped inner definition.
-  S,
-  DescribedExecutableDefinition<S>,
-  executable_definition,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
+  S, DescribedExecutableDefinition<S>, executable_definition;
 
-impl_executable_api!(
   /// Parses a nonempty executable document whose definitions may each open with
   /// their own optional description.
   ///
   /// See the [GraphQL Executable Definitions specification](https://spec.graphql.org/draft/#ExecutableDefinition)
   /// for each wrapped inner definition.
-  S,
-  ExecutableDocument<S>,
-  executable_document,
-  [GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
+  S, ExecutableDocument<S>, executable_document;
+}
 
 impl OperationType {
   /// Parses a GraphQL operation type.
   ///
-  /// The lexer source is inferred from `inp`.
-  ///
   /// See the [GraphQL Operation Type specification](https://spec.graphql.org/draft/#OperationType).
-  pub fn graphql<'inp, Src, Ctx>(
-    inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  ) -> Result<Self, GraphqlError<'inp, Src, Ctx>>
-  where
-    Src: Source<usize> + ?Sized,
-    GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-    GraphqlLexer<'inp, Src>:
-      Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-    GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-    Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-    GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-  {
+  #[inline]
+  pub fn graphql<'inp, C: GraphqlContext<'inp>>(
+    inp: &mut GraphqlInput<'inp, C>,
+  ) -> PResult<'inp, Self, C> {
     operation_type(inp)
   }
 }

@@ -2,48 +2,34 @@
 
 use super::*;
 
-pub(super) fn scalar_after_keyword<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
+/// Parses the committed tail of a scalar type definition behind its keyword, which begins at
+/// `start`.
+pub(super) fn scalar_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> Result<ScalarTypeDefinition<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
+) -> PResult<'inp, ScalarTypeDefinition<C::Slice>, C> {
   let name = take_name(inp)?;
-  let directives = optional_const_directives(inp)?;
+  let directives = eat_const_directives(inp)?;
   Ok(ScalarTypeDefinition::new(
-    SimpleSpan::new(start, inp.span().end()),
+    inp.since(start),
     name,
     directives,
   ))
 }
 
-definition_parser!(
-  /// Parses a scalar type definition.
-  ///
-  /// See the [GraphQL Scalar Type Definition specification](https://spec.graphql.org/draft/#ScalarTypeDefinition).
-  pub scalar_type_definition,
-  inp,
-  ScalarTypeDefinition<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Scalar)?.start();
-    scalar_after_keyword(inp, start)
-  }
-);
+/// Parses a scalar type definition.
+///
+/// See the [GraphQL Scalar Type Definition specification](https://spec.graphql.org/draft/#ScalarTypeDefinition).
+pub fn scalar_type_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ScalarTypeDefinition<C::Slice>, C> {
+  let start = take_keyword(inp, ContextualKeyword::Scalar)?.start();
+  scalar_after_keyword(inp, start)
+}
 
-impl_definition_api!(
+graphql_api! {
   /// Parses a scalar type definition.
   ///
   /// See the [GraphQL Scalar Type Definition specification](https://spec.graphql.org/draft/#ScalarTypeDefinition).
-  S,
-  ScalarTypeDefinition<S>,
-  scalar_type_definition,
-  [contextual]
-);
+  S, ScalarTypeDefinition<S>, scalar_type_definition;
+}

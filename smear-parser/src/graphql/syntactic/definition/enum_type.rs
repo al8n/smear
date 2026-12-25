@@ -2,177 +2,98 @@
 
 use super::*;
 
-fn take_enum_value<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-) -> Result<Name<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  guard_definition_phase(inp, Expectation::EnumValue, |token| {
-    token.is_identifier()
-      && !matches!(
-        token.downcast_ref(),
-        Some(ContextualKeyword::True | ContextualKeyword::False | ContextualKeyword::Null)
-      )
-  })?;
-  match inp.next_or_stop()? {
-    Some(spanned) => {
-      let (span, token) = spanned.into_components();
-      match token {
-        GraphqlToken::<'inp, Src>::Identifier(value) => Ok(Name::new(span, value)),
-        token => Err(
-          DialectGraphqlError::unexpected_token(token.kind(), Expectation::EnumValue, span).into(),
-        ),
-      }
+/// Parses an SDL enum-value definition.
+///
+/// `true`, `false`, and `null` are rejected as required by `EnumValue`.
+/// See the [GraphQL Enum Value Definition specification](https://spec.graphql.org/draft/#EnumValueDefinition).
+pub fn enum_value_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, EnumValueDefinition<C::Slice>, C> {
+  let start = inp.here()?;
+  let description = description(inp)?;
+  let value = match inp.head()? {
+    Some(head)
+      if head.kind() == Kind::Identifier
+        && !matches!(head.text().as_ref(), b"true" | b"false" | b"null") =>
+    {
+      take_name(inp)?
     }
-    None => expected_definition_phase(inp, Expectation::EnumValue),
-  }
+    _ => return Err(unexpected(inp, Expectation::EnumValue)),
+  };
+  let directives = eat_const_directives(inp)?;
+  let span = inp.since(start);
+  Ok(Described::new(
+    span,
+    description,
+    EnumValueDefinitionCore::new(span, value, directives),
+  ))
 }
 
-definition_parser!(
-  /// Parses an SDL enum-value definition.
-  ///
-  /// `true`, `false`, and `null` are rejected as required by `EnumValue`.
-  /// See the [GraphQL Enum Value Definition specification](https://spec.graphql.org/draft/#EnumValueDefinition).
-  pub enum_value_definition,
-  inp,
-  EnumValueDefinition<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let node_start = inp.cursor_trimmed()?;
-    let description = description(inp)?;
-    let value = take_enum_value(inp)?;
-    let directives = optional_const_directives(inp)?;
-    let span = inp.span_since_trimmed(&node_start);
-    Ok(Described::new(
-      span,
-      description,
-      EnumValueDefinitionCore::new(span, value, directives),
-    ))
-  }
-);
+/// Parses a nonempty SDL enum-values definition.
+///
+/// See the [GraphQL Enum Values Definition specification](https://spec.graphql.org/draft/#EnumValuesDefinition).
+pub fn enum_values_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, EnumValuesDefinition<C::Slice>, C> {
+  let (span, definitions) = nonempty::<C, Brace, _>(inp, Expectation::EnumValue, enum_value_definition)?;
+  Ok(EnumValuesDefinition::new(span, definitions))
+}
 
-definition_parser!(
-  /// Parses a nonempty SDL enum-values definition.
-  ///
-  /// See the [GraphQL Enum Values Definition specification](https://spec.graphql.org/draft/#EnumValuesDefinition).
-  pub enum_values_definition,
-  inp,
-  EnumValuesDefinition<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let Spanned { span, data } = enum_value_definition
-      .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
-      .delimited_by_braces()
-      .collect_with(Vec::new())
-      .spanned_trimmed()
-      .parse_input(inp)?;
-    if data.is_empty() {
-      refuse_empty_delimited(
-        inp,
-        span,
-        SyntacticTokenKind::RBrace,
-        Expectation::EnumValue,
-      )?;
-    }
-    Ok(EnumValuesDefinition::new(span, data))
-  }
-);
+/// The enum-values definition at the head, or `None` where no `{` is.
+#[inline]
+pub(super) fn eat_enum_values_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<EnumValuesDefinition<C::Slice>>, C> {
+  optional(inp, Kind::LBrace, enum_values_definition)
+}
 
-definition_parser!(
-  /// Attempts an SDL enum-values definition, declining when `{` is absent.
-  pub try_enum_values_definition,
-  inp,
-  ParseAttempt<EnumValuesDefinition<GraphqlSlice<'inp, Src>>>,
-  [contextual],
-  {
-    enum_values_definition
-      .peek_then_try::<_, U1>(decide_lbrace_opener::<Src, Ctx>)
-      .try_parse_input(inp)
-  }
-);
+/// Attempts an SDL enum-values definition, declining when `{` is absent.
+pub fn try_enum_values_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ParseAttempt<EnumValuesDefinition<C::Slice>>, C> {
+  eat_enum_values_definition(inp).map(ParseAttempt::from)
+}
 
-pub(super) fn enum_after_keyword<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
+/// Parses the committed tail of an enum type definition behind its keyword, which begins at
+/// `start`.
+pub(super) fn enum_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> Result<EnumTypeDefinition<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
+) -> PResult<'inp, EnumTypeDefinition<C::Slice>, C> {
   let name = take_name(inp)?;
-  let directives = optional_const_directives(inp)?;
-  let enum_values_definition = match try_enum_values_definition(inp)? {
-    ParseAttempt::Accept(values) => Some(values),
-    ParseAttempt::Decline => None,
-  };
+  let directives = eat_const_directives(inp)?;
+  let enum_values_definition = eat_enum_values_definition(inp)?;
   Ok(EnumTypeDefinition::new(
-    SimpleSpan::new(start, inp.span().end()),
+    inp.since(start),
     name,
     directives,
     enum_values_definition,
   ))
 }
 
-definition_parser!(
-  /// Parses an enum type definition.
-  ///
-  /// See the [GraphQL Enum Type Definition specification](https://spec.graphql.org/draft/#EnumTypeDefinition).
-  pub enum_type_definition,
-  inp,
-  EnumTypeDefinition<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Enum)?.start();
-    enum_after_keyword(inp, start)
-  }
-);
+/// Parses an enum type definition.
+///
+/// See the [GraphQL Enum Type Definition specification](https://spec.graphql.org/draft/#EnumTypeDefinition).
+pub fn enum_type_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, EnumTypeDefinition<C::Slice>, C> {
+  let start = take_keyword(inp, ContextualKeyword::Enum)?.start();
+  enum_after_keyword(inp, start)
+}
 
-impl_definition_api!(
+graphql_api! {
   /// Parses an SDL enum value definition.
   ///
   /// See the [GraphQL Enum Value Definition specification](https://spec.graphql.org/draft/#EnumValueDefinition).
-  S,
-  EnumValueDefinition<S>,
-  enum_value_definition,
-  [contextual]
-);
-impl_definition_api!(
+  S, EnumValueDefinition<S>, enum_value_definition;
+
   /// Parses a nonempty SDL enum-values definition.
   ///
   /// See the [GraphQL Enum Values Definition specification](https://spec.graphql.org/draft/#EnumValuesDefinition).
-  S,
-  EnumValuesDefinition<S>,
-  enum_values_definition,
-  [contextual]
-);
-impl_definition_try_api!(
-  /// Attempts an SDL enum-values definition without consuming when `{` is absent.
-  ///
-  /// See the [GraphQL Enum Values Definition specification](https://spec.graphql.org/draft/#EnumValuesDefinition).
-  S,
-  EnumValuesDefinition<S>,
-  try_enum_values_definition,
-  [contextual]
-);
+  S, EnumValuesDefinition<S>, enum_values_definition, try try_enum_values_definition;
 
-impl_definition_api!(
   /// Parses an enum type definition.
   ///
   /// See the [GraphQL Enum Type Definition specification](https://spec.graphql.org/draft/#EnumTypeDefinition).
-  S,
-  EnumTypeDefinition<S>,
-  enum_type_definition,
-  [contextual]
-);
+  S, EnumTypeDefinition<S>, enum_type_definition;
+}
