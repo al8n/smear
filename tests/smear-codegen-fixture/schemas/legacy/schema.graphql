@@ -1,0 +1,9 @@
+type Query {
+  article(id: ID!): Article
+}
+
+type Article {
+  id: ID!
+  title: String!
+  tags: [String!]! @rust(item: "tag")
+}

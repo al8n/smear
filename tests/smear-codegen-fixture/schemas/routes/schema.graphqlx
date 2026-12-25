@@ -1,0 +1,60 @@
+use ^::codegen::rust
+
+extend schema @repr(for: Text, lang: "rust", type: "String")
+              @repr(for: Wrapper, lang: "rust", type: "crate::Inline")
+
+"Items with the names of a Rust primitive and of a prelude type, beside every route below."
+type Byte @rust(name: "u8") {
+  n: Int!
+}
+
+type Word @rust(name: "String") {
+  n: Int!
+}
+
+scalar Text
+scalar Octet @extern(lang: "rust", type: "u8")
+scalar Label @extern(lang: "rust", type: "String")
+scalar Bag<T> @extern(lang: "rust", type: "Vec")
+scalar Hashed<K, V, S> @extern(lang: "rust", type: "HashMap")
+scalar Hasher @extern(lang: "rust", type: "std::collections::hash_map::RandomState")
+
+"Each form of a route: a position's, the schema's, a scalar's and a generic scalar's."
+type Forms {
+  position: bytes! @repr(lang: "rust", type: "Vec<u8>")
+  nested: Int! @repr(lang: "rust", type: "BTreeMap<String, NonZero<u8>>")
+  schema: Text!
+  octet: Octet!
+  label: Label!
+  bag: Bag<Octet!>!
+}
+
+"A type parameter with the name of a primitive, named by the position's own string."
+type Buf<u8> {
+  payload: [u8]! @repr(lang: "rust", type: "::std::vec::Vec<u8>")
+}
+
+"Routed to a type that holds its argument inline, so the cycle through it needs a box."
+type Wrapper<T> {
+  v: T!
+}
+
+type Node {
+  id: Int!
+  next: Wrapper<Node!>
+}
+
+type Page<T> {
+  first: T!
+}
+
+input Opts {
+  name: string! = "x" @repr(lang: "rust", type: "String")
+}
+
+type Query {
+  byte: Byte!
+  word: Word!
+  two: Page<HashMap<string, Int>>!
+  three: Page<Hashed<string!, Int!, Hasher!>!>!
+}
