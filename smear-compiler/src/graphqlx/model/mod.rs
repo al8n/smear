@@ -257,6 +257,8 @@ impl Model {
     self.has_aliases
   }
 
+  /// How many members, type occurrences, values, applications and types it holds: the tables its
+  /// public views answer no whole range of.
   #[cfg(feature = "test-support")]
   pub(crate) fn counts(&self) -> Counts {
     Counts {
@@ -264,6 +266,8 @@ impl Model {
       type_exprs: dense(self.type_exprs.len()),
       values: dense(self.values.len()),
       applications: dense(self.applications.len()),
+      types: dense(self.tys.len()),
+      ty_args: dense(self.ty_args.len()),
     }
   }
 
@@ -286,8 +290,8 @@ impl Model {
   }
 }
 
-/// How many members, type occurrences, values and applications a model holds: the lengths of the
-/// four tables whose ids the public model answers no whole range of.
+/// How many members, type occurrences, values, applications and types a model holds: the lengths of
+/// the five tables whose ids the public model answers no whole range of.
 ///
 /// Public only in the test-support door, which `smear`'s integration tests read it through.
 #[cfg(feature = "test-support")]
@@ -301,6 +305,10 @@ pub struct Counts {
   pub values: u32,
   /// How many directive applications.
   pub applications: u32,
+  /// How many types.
+  pub types: u32,
+  /// How many type arguments its types hold, together: the length of their pool.
+  pub ty_args: u32,
 }
 
 /// One package of the model.

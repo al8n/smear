@@ -4,6 +4,17 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: GraphQLx output field defaults analysis.
+  - **An output field's default** (`f: Point! = { x: 1 }`), on a `type`, an `interface` and their
+    extensions, is coerced against the field's type: `Member::default()` answers it. In it, at any
+    depth, an object literal may be of an object type, and a field it leaves out is its own default
+    or its type's: the `ValueKind::Object` holds the fields written, and no copy of the others.
+    Everywhere else GraphQL's rules are as they were, and no interface asks for a field's default.
+  - **`Ty::has_default()`** says whether a type has a default: `null`, an empty list, set or map, a
+    primitive's, `string`'s and `bytes`', and an object's or an input object's when each of its
+    fields has one. A default that needs itself is none.
+  - **Diagnostics:** `DiagnosticKind::MissingDefault` (`smear::graphqlx::missing-default`), for a
+    literal that leaves out a field with no default.
 - `smear-compiler`: GraphQLx constants and constant expressions analysis.
   - **Constants:** `DefKind::Constant`, `Def::constant()` (`Constant`), `Site::ConstantType`,
     `Site::ConstantValue`, `Expr::Constant(ConstantUse)`, and `Value::expr()`. Constants share the

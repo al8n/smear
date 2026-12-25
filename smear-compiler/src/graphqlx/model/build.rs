@@ -1178,9 +1178,9 @@ impl ModelBuilder {
     row.run = run;
   }
 
-  /// Makes `value` the input object of `entries`: each the input field it sets, where the field's
-  /// name is written (`None` for a field a default filled), and the field's value, appended after
-  /// `value`.
+  /// Makes `value` the object, or the input object, of `entries`: each the field it sets, where the
+  /// field's name is written (`None` for a field a default filled), and the field's value, appended
+  /// after `value`.
   pub fn set_object(&mut self, value: ValueId, entries: &[ObjectEntry]) {
     let start = dense(self.model.object_entries.len());
     for &entry in entries {
@@ -1196,6 +1196,8 @@ impl ModelBuilder {
       start,
       len: dense(entries.len()),
     };
+  }
+
   /// Gives `value` the expression it was written as: a constant's name, or an operator.
   pub(crate) fn set_value_expr(&mut self, value: ValueId, expr: Expr) {
     match expr {

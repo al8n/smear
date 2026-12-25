@@ -544,8 +544,7 @@ impl<'p> Widths<'p> {
     }
   }
 
-  /// Reads fields: each one's arguments, type and directives. A field's default has no meaning
-  /// yet: it is noted, and nothing of it is read.
+  /// Reads fields: each one's arguments, type, default and directives.
   fn fields<S: AsRef<[u8]>>(&mut self, fields: &[FieldDefinition<S>]) {
     for field in fields {
       if let Some(arguments) = field.arguments_definition() {
@@ -553,7 +552,7 @@ impl<'p> Widths<'p> {
       }
       self.ty(field.ty());
       if let Some(default) = field.default_value() {
-        self.form(*default.span());
+        self.value(default.value());
       }
       self.directives(field.directives());
     }

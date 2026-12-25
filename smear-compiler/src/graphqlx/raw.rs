@@ -233,6 +233,8 @@ pub(crate) struct RawValues<'p> {
   pub(crate) fields: Vec<RawField>,
   /// Every written value.
   pub(crate) trees: Vec<RawTree>,
+  /// Whether any of them leans on types' defaults.
+  pub(crate) leans: bool,
   /// Each member's default, by the member: what the walk of the members looks a default up by.
   pub(crate) defaults: BTreeMap<MemberId, u32>,
   /// Every argument the applications write, in the order lowering appends them: application by
@@ -257,6 +259,7 @@ impl<'p> RawValues<'p> {
       segments: Vec::new(),
       fields: Vec::new(),
       trees: Vec::new(),
+      leans: false,
       defaults: BTreeMap::new(),
       arguments: Vec::new(),
       texts,
@@ -316,17 +319,28 @@ impl<'p> RawValues<'p> {
   /// `module`: its index.
   pub(crate) fn push_tree(&mut self, root: u32, source: u32, module: ModuleId) -> u32 {
     let tree = dense(self.trees.len());
+    self.leans |= leans;
     self.trees.push(RawTree {
       root,
       source,
       module,
+      leans,
+      owner,
     });
     tree
   }
 
   /// Appends a value lowering did not read, written at `span` in the source `source` and in the
-  /// module `module`: one node of [`RawKind::Refused`], closed, and its tree. Its tree's index.
-  pub(crate) fn push_refused(&mut self, span: SimpleSpan, source: u32, module: ModuleId) -> u32 {
+  /// module `module`, with `owner`'s type parameters in scope: one node of [`RawKind::Refused`],
+  /// closed, and its tree, which leans on types' defaults when `leans`. Its tree's index.
+  pub(crate) fn push_refused(
+    &mut self,
+    span: SimpleSpan,
+    source: u32,
+    module: ModuleId,
+    owner: Option<DefId>,
+    leans: bool,
+  ) -> u32 {
     let root = self.push_node(RawKind::Refused, span);
     self.push_tree(root, source, module)
   }
