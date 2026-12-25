@@ -449,7 +449,8 @@ where
         max,
       } => self.downloads.read(exchange, offset, max),
       Action::CloseDownload { exchange } => self.downloads.close(exchange),
-      // The end of what is spooled, whose last write says the same.
+      // The end of what is spooled, whose last write says the same, and the end of a round, since
+      // nothing is gathered here.
       _ => {}
     }
   }

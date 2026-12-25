@@ -141,6 +141,8 @@ where
   /// Undelivered [`SessionAction::Abandon`] entries currently queued in `Session::actions` for
   /// this operation.
   queued_abandoned: u32,
+  /// Whether it has left a field pending since its last [`SessionAction::RoundOver`].
+  owes_round: bool,
 }
 
 /// Per-slot state kept in lockstep with [`slots::Slots`], indexed by [`OpId::index`].
@@ -289,8 +291,8 @@ where
   /// Pops the next queued [`SessionAction`], if any.
   ///
   /// Any [`SessionAction::SourceDemand`] whose operation has since been cancelled, ended, or
-  /// already accepted a source event is skipped while preserving the FIFO order of
-  /// [`SessionAction::Abandon`] and [`SessionAction::Ended`].
+  /// already accepted a source event is skipped, and so is any [`SessionAction::RoundOver`] whose
+  /// operation is no longer live. All others keep their FIFO order.
   pub fn poll_action(&mut self) -> Option<SessionAction> {
     while let Some(action) = self.actions.pop_front() {
       match action {
@@ -327,6 +329,12 @@ where
           }
           return Some(SessionAction::Abandon(token));
         }
+        SessionAction::RoundOver(op) => {
+          if self.slots.get(op).is_none() {
+            continue;
+          }
+          return Some(SessionAction::RoundOver(op));
+        }
         SessionAction::Ended(op) => return Some(SessionAction::Ended(op)),
       }
     }
@@ -349,6 +357,10 @@ where
       SlotState::Open(active) => match active.state {
         OpState::AwaitingSourceOffer => true,
         OpState::Executing | OpState::Streaming { .. } => {
+          debug_assert!(
+            !active.owes_round || active.executor.has_ready_resolve(0),
+            "an operation owes a round and has nothing to lend: some call did not settle it"
+          );
           active.executor.has_ready_resolve(active.queued_abandoned)
         }
         OpState::AwaitingSourceOpen | OpState::Completing | OpState::PendingFailed { .. } => false,
@@ -535,6 +547,7 @@ where
       kind,
       state,
       queued_abandoned: 0,
+      owes_round: false,
     }));
     Ok(kind)
   }
@@ -874,9 +887,20 @@ where
   ///
   /// Every call that can expand, answer or discard a position ends with this. The queries take
   /// `&self`, so a discarded slot left at the head is one they could only step over each time.
+  ///
+  /// It also ends `op`'s round. An operation that has left a field pending owes a
+  /// [`SessionAction::RoundOver`], and pays at the end of the first call behind which it has no
+  /// field to lend under its ceiling. The caller has queued that call's abandonments by then, so
+  /// the round's end stands behind them.
   fn settle_ready(&mut self, op: OpId) {
     if let SlotState::Open(active) = &mut self.ops[op.index() as usize] {
       active.executor.settle_ready();
+      // The abandonments that the driver has still to take are no reason to end the round: they are
+      // taken with it.
+      if active.owes_round && !active.executor.has_ready_resolve(0) {
+        active.owes_round = false;
+        self.actions.push_back(SessionAction::RoundOver(op));
+      }
     }
   }
 
@@ -985,7 +1009,11 @@ where
               }
               self.drain_abandoned(op);
             }
-            Resolution::Pending => {}
+            Resolution::Pending => {
+              if let SlotState::Open(active) = &mut self.ops[idx] {
+                active.owes_round = true;
+              }
+            }
           }
         }
         OpState::AwaitingSourceOpen | OpState::Completing | OpState::PendingFailed { .. } => break,
