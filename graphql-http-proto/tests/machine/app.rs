@@ -1,4 +1,9 @@
 use core::fmt;
+use std::{
+  collections::VecDeque,
+  sync::{Arc, OnceLock},
+};
+
 use bytes_1::Bytes;
 use graphql_proto::{
   ArgumentSourceRef, FieldRequest, Leaf, Owned, SourceField,
@@ -241,6 +246,28 @@ pub struct Waiting {
   /// Its response key.
   pub key: String,
   pub token: ResolveToken,
+}
+
+/// What the source of a subscription does.
+pub struct Source {
+  /// The field it is the source of.
+  pub field: String,
+  /// The operation that opened it.
+  pub op: Option<OpId>,
+  /// Why it does not open, if it does not.
+  pub refusal: Option<&'static str>,
+  /// What it gives, one for each time it is asked.
+  pub steps: VecDeque<SourceStep>,
+}
+
+/// One thing a source gives.
+pub enum SourceStep {
+  /// An event.
+  Value(TestValue),
+  /// Its end.
+  End,
+  /// An error, which ends it.
+  Fail(&'static str),
 }
 
 /// `hello`, `big` and `tag` answer at once, and so does `ticks` with its event. `slow` and `write`

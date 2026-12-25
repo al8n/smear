@@ -561,6 +561,11 @@ impl<A: App> Connection<A> {
     self.is_closed() && self.outliving.is_none()
   }
 
+  /// Whether a shutdown has begun, and something still runs.
+  pub(crate) fn is_draining(&self) -> bool {
+    matches!(self.level, TransportState::Draining)
+  }
+
   /// Moves the level forward to `level`. One that is not further leaves it where it is.
   pub(crate) fn raise(&mut self, level: TransportState) {
     if level.rank() > self.level.rank() {

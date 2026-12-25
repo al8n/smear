@@ -3,11 +3,13 @@
 pub(crate) mod credential;
 pub(crate) mod date;
 pub(crate) mod encode;
+pub(crate) mod negotiate;
 pub(crate) mod op;
 mod origin;
 mod query;
 mod rest;
 mod route;
+mod stream;
 use std::{
   boxed::Box,
   string::{String, ToString},

@@ -1,9 +1,25 @@
+//! What a request accepts as its answer: a JSON media type, by the rules of graphql-http 1.23.3
+//! (`src/handler.ts`), or an event stream.
+
 use ::fulmar::proto::http_semantics::{
   grammar::{list_elements, trim_ows},
   media::{self, MediaRange, Weight},
 };
 
 use crate::{RequestHead, ResponseMedia};
+
+/// What a request is answered in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Media {
+  /// One result, as this JSON media type.
+  Json(ResponseMedia),
+  /// Server-sent events, one for each result.
+  EventStream {
+    /// `Accept` is `text/event-stream` and nothing else. Such a client reads errors from the stream
+    /// too, where the answer to any other can still be JSON.
+    exact: bool,
+  },
+}
 
 /// The media ranges of `Accept` that can pick an answer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,6 +85,13 @@ struct Preferences {
   event_stream: Option<Preference>,
 }
 
+/// The JSON media type that is preferred, and how much it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Picked {
+  media: ResponseMedia,
+  weight: Weight,
+}
+
 impl Preferences {
   fn note(&mut self, named: Named, preference: Preference) {
     let kept = match named {
@@ -95,6 +118,42 @@ impl Preferences {
     }
     json.map(|json| Media::Json(json.media))
   }
+
+  fn pick_json(&self) -> Option<Picked> {
+    let wildcard = self.any_application.or(self.any);
+    let json = self.json.or(wildcard);
+    let graphql = self.graphql_response_json.or(wildcard);
+    if let Some(graphql) = graphql
+      && graphql.weight > Weight::ZERO
+      && json.is_none_or(|json| {
+        graphql.weight > json.weight
+          || (graphql.weight == json.weight
+            && self.graphql_response_json.is_some()
+            && graphql.position < json.position)
+      })
+    {
+      return Some(Picked {
+        media: ResponseMedia::GraphqlResponseJson,
+        weight: graphql.weight,
+      });
+    }
+    json
+      .filter(|json| json.weight > Weight::ZERO)
+      .map(|json| Picked {
+        media: ResponseMedia::Json,
+        weight: json.weight,
+      })
+  }
+}
+
+/// Whether the whole `Accept` field is `text/event-stream`, without a parameter.
+fn is_exactly_a_stream(head: &RequestHead) -> bool {
+  let mut lines = head.headers("Accept");
+  let (Some(line), None) = (lines.next(), lines.next()) else {
+    return false;
+  };
+  trim_ows(line).eq_ignore_ascii_case(b"text/event-stream")
+}
 
 /// What to answer the request of `head` in, or `None` when it accepts nothing this server writes. A
 /// request that names no media type at all gets `absent`.

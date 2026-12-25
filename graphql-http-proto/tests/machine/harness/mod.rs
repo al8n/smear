@@ -7,11 +7,15 @@ mod clock;
 mod ends;
 mod event;
 mod probe;
+mod source;
 use std::{collections::VecDeque, sync::Arc};
+
+use graphql_proto::session::OpId;
 
 pub use answers::{Seen, Who, who, who_until};
 use clock::{TestClock, millis};
 pub use event::Event;
+pub use source::ticks;
 use crate::app::{Classes, TestApp, TestHandler};
 
 /// How many fields one poll may lend.

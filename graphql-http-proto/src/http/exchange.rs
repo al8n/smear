@@ -189,6 +189,11 @@ impl<A: App> Exchange<A> {
     !self.received && !matches!(self.content, Content::None)
   }
 
+  /// Whether nothing more is said to the client of this request.
+  pub(crate) const fn is_through(&self) -> bool {
+    self.answered && !self.streams
+  }
+
   /// Whether the body side takes the next item.
   pub(crate) fn pulls(&self) -> bool {
     match &self.body {
