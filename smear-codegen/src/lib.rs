@@ -109,7 +109,9 @@
 //!
 //! A union is an enum with a newtype variant for each member, in order. A variant is named as its member
 //! is written, the alias of an import included, with the names of its type arguments after it:
-//! `PageUser` for `Page<User>`. A hook, [`Generator::union_member`], names it otherwise. Its limits:
+//! `PageUser` for `Page<User>`. One of the five scalars that GraphQL names, written by either of its
+//! names, is `Int`, `Float`, `Boolean`, `String` or `Id`: `union U = i32 | id` has the variants `Int`
+//! and `Id`. A hook, [`Generator::union_member`], names it otherwise. Its limits:
 //!
 //! - a variant is never null, so `Either<A, B> = A | B` is `Either<A, B>` of the two non-null types;
 //! - a union that passes on a parameter to an item that reads it both ways, `C<A> = Page<A>` where

@@ -8,9 +8,10 @@ use std::fmt::Write as _;
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, DefId, Diagnostic, DiagnosticKind, Layout, Limits, MemberId, Model, Namespace,
-    Options, Package, PackageId, SourceFile, SourceId, Tier, TyId, TyKind, ValueId, ValueKind,
-    analyze, test_support,
+    Analysis, DefId, Diagnostic, DiagnosticKind, Layout, Limits, MemberId, Model, NamePart,
+    Namespace, Options, Package, PackageId, SourceFile, SourceId, Tier, TyId, TyKind, TypeExprKind,
+    ValueId, ValueKind, analyze, graphql_scalar, instance_name, list_name, test_support,
+    union_member_key,
   },
   diagnostic::{Diagnose, Location},
   lexer::tokora::SimpleSpan,
@@ -2752,3 +2753,89 @@ fn a_member_names_a_field_of_a_one_of() {
   );
   assert_eq!(keys("^::app::G"), [Some(String::from("byName")), None]);
 
+  // One scalar by either of its names, and a name that the user chose for it.
+  let rows: [(&str, &[&str]); 6] = [
+    ("Graphql", &["int", "float", "boolean", "string", "id"]),
+    ("Rust", &["int", "float", "boolean", "string", "id"]),
+    ("Path", &["int"]),
+    ("Aliased", &["key"]),
+    ("Imported", &["count"]),
+    (
+      "Others",
+      &[
+        "float",
+        "floatList",
+        "pageBoolean",
+        "pagePageInt",
+        "u8",
+        "f32",
+        "bytes",
+      ],
+    ),
+  ];
+  for (name, expected) in rows {
+    let found = keys(&format!("^::app::{name}"));
+    let expected: Vec<Option<String>> = expected
+      .iter()
+      .map(|&key: &&str| Some(String::from(key)))
+      .collect();
+    assert_eq!(found, expected, "{name}");
+  }
+  only(
+    "union U = i32 | Int\ntype Query { ok: Int }\n",
+    DUPLICATE_UNION_MEMBER,
+  );
+}
+
+/// GraphQL names five scalars, whichever name the schema writes, and no other definition.
+#[test]
+fn graphql_names_five_scalars() {
+  // What `graphql_scalar` answers for each member of the union `name`.
+  let named = |text: &str, name: &str| -> Vec<Option<&'static str>> {
+    let analysis = analyze_free(text);
+    let model = analysis.model();
+    model
+      .def(definition(model, name))
+      .union_members()
+      .iter()
+      .map(|&member| match model.type_expr(member).kind() {
+        TypeExprKind::Named(of) => graphql_scalar(model.def(of.def())),
+        other => panic!("{other:?}"),
+      })
+      .collect()
+  };
+  let text = "type Obj { a: Int }\n\
+              union U = i32 | f64 | bool | string | id | u8 | f32 | bytes | Obj\n";
+  let five = ["Int", "Float", "Boolean", "String", "ID"].map(Some);
+  assert_eq!(named(text, "U"), [&five[..], &[None; 4]].concat());
+
+  // The root's own scalar of such a name is the built-in; a submodule's is its own.
+  let text = "scalar Int\nmod sub { scalar Int }\nunion U = Int\nunion S = ~::sub::Int\n";
+  assert_eq!(named(text, "U"), [Some("Int")]);
+  assert_eq!(named(text, "S"), [None]);
+}
+
+/// The name of an instantiation and of a list, one level at a time.
+#[test]
+fn a_name_is_put_together_of_its_parts() {
+  let part = NamePart::new;
+  let (string, user) = (part("String"), part("User"));
+  let users = list_name(user.with_non_null(true));
+  for (name, expected) in [
+    (instance_name("Page", []), "Page"),
+    (instance_name("Page", [user]), "PageUser"),
+    (instance_name("Map", [string, user]), "MapStringUser"),
+    (
+      instance_name(
+        "Map",
+        [string.with_non_null(true), user.with_non_null(true)],
+      ),
+      "MapStringNonNullUserNonNull",
+    ),
+    (list_name(user), "UserList"),
+    (users.clone(), "UserNonNullList"),
+    (list_name(part(&users)), "UserNonNullListList"),
+  ] {
+    assert_eq!(name, expected);
+  }
+}
