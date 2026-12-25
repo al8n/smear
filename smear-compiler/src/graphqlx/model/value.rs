@@ -3,14 +3,14 @@
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::diagnostic::Location;
 
-use crate::graphqlx::id::{DefId, MemberId, TyId, ValueId};
+use crate::graphqlx::id::{DefId, MemberId, TyId, TypeExprId, ValueId};
 
 use super::{
   Model,
   table::{
-    VALUE_BOOL, VALUE_BYTES, VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST,
+    NO_EXPR, VALUE_BOOL, VALUE_BYTES, VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST,
     VALUE_LITERAL, VALUE_MAP, VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE,
-    VALUE_UNRESOLVED, ValueRow,
+    VALUE_UNRESOLVED, VALUE_VARIANT, ValueRow,
   },
   ty::Path,
 };
@@ -41,9 +41,11 @@ pub enum LiteralKind {
   Map,
   /// An input object literal, `{…}`.
   Object,
+  /// A `const { … }` block kept whole.
+  Block,
 }
 
-/// One field of an input object value: the input field it sets, where the field's name is
+/// One field of an object or input object value: the field it sets, where the field's name is
 /// written, and the field's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ObjectEntry {
@@ -53,8 +55,8 @@ pub struct ObjectEntry {
 }
 
 impl ObjectEntry {
-  /// Creates the entry: the input field `field` set, where its name is written (`None` for a field
-  /// a default filled), and its value.
+  /// Creates the entry: the field `field` set, where its name is written (`None` for a field a
+  /// default filled), and its value.
   ///
   /// Public because the model builder's `set_object`, which the test-support door exposes, takes
   /// entries, and a test that builds a model by hand makes them.
@@ -63,7 +65,7 @@ impl ObjectEntry {
     Self { field, name, value }
   }
 
-  /// The input field it sets.
+  /// The field it sets.
   #[inline]
   pub const fn field(&self) -> MemberId {
     self.field
@@ -116,8 +118,9 @@ pub enum ValueKind<'a> {
   Float(FloatValue<'a>),
   /// A string, cooked: escapes decoded, and a block string's indentation removed.
   String(&'a str),
-  /// A `bytes` value: its bytes, whichever literal spelled them, the UTF-8 encoding of a string or
-  /// a list of integers from 0 to 255, so that two spellings of one sequence are one value.
+  /// A `bytes` value: its bytes, whichever literal spelled them, `b"…"`, the UTF-8 encoding of a
+  /// string or a list of integers from 0 to 255, so that two spellings of one sequence are one
+  /// value.
   Bytes(&'a [u8]),
   /// A value of an enum.
   Enum(EnumValueRef),
@@ -134,20 +137,32 @@ pub enum ValueKind<'a> {
   /// expected, each key coerced against the map's key type and each value against its value type.
   /// A key written twice is held twice, and reported where it is written.
   Map(&'a [(ValueId, ValueId)]),
-  /// An input object, of its fields, in the input object's order: each one its literal writes and
-  /// the input object declares, one written twice twice, in written order, and each one it leaves
-  /// out that has a default, a copy of the default; no absent one. A field left out is absent when
-  /// its default's copy would hold a copy of itself, or when
+  /// An object's or an input object's value, of its fields, in the definition's order.
+  ///
+  /// In an output field's default, or a definition's own, at any depth: the fields its literal
+  /// writes, and no other. A field left out is its default, its own or else its type's, and is not
+  /// copied.
+  ///
+  /// Anywhere else, as in GraphQL: each field its literal writes and the input object declares, one
+  /// written twice twice, in written order, and each one it leaves out that has a default, a copy
+  /// of the default; no absent one. A field left out is absent when its default's copy would hold a
+  /// copy of itself, or when
   /// [`Limits::max_value_steps`](crate::graphqlx::Limits::max_value_steps) or
-  /// [`Limits::max_values`](crate::graphqlx::Limits::max_values) could not pay for it. A OneOf
-  /// input object's fields left out are never filled.
+  /// [`Limits::max_values`](crate::graphqlx::Limits::max_values) could not pay for it.
+  ///
+  /// A OneOf input object's fields left out are filled in no position.
   Object(&'a [ObjectEntry]),
+  /// A value of a union, of one of its members, and, in an output field's default or a definition's
+  /// own, a value of an interface: the type it is of, and a value of that, or nothing for the
+  /// type's own default, which only such a default writes. A value of a union among a union's
+  /// members is a `Variant` in a `Variant`.
+  Variant(VariantValue),
   /// A value kept as written: of a custom scalar that is no collection, but `null`, and, under the
   /// switch
   /// [`extern_collections_as_written`](crate::graphqlx::Options::extern_collections_as_written),
   /// of an extern collection when it is neither a collection literal nor `null`; of a type that
-  /// still names a type parameter, but a whole `null` no instantiation takes, which is
-  /// [`ValueKind::Unresolved`]; or of a type that can take no value.
+  /// still names a type parameter, but a default made of empty lists, sets and maps alone, which is
+  /// one of them, and a value no instantiation takes, which is [`ValueKind::Unresolved`]; or of a type that can take no value.
   Literal(Literal<'a>),
   /// A value that did not coerce or resolve, or that
   /// [`Limits::max_values`](crate::graphqlx::Limits::max_values) kept from being read. Only an
@@ -177,6 +192,47 @@ impl EnumValueRef {
   /// The value: one of the enum's members.
   #[inline]
   pub const fn value(&self) -> MemberId {
+    self.value
+  }
+}
+
+/// A value of an interface or of a union: [`ValueKind::Variant`]'s payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VariantValue {
+  member: TyId,
+  index: Option<u32>,
+  value: Option<ValueId>,
+}
+
+impl VariantValue {
+  /// A value of the type `member`, at `index` among a union's members, `None` for an interface's,
+  /// that holds `value`.
+  #[inline]
+  pub(crate) const fn new(member: TyId, index: Option<u32>, value: Option<ValueId>) -> Self {
+    Self {
+      member,
+      index,
+      value,
+    }
+  }
+
+  /// The type the value is of, nullable: the object type that stands for the interface, with every
+  /// type argument it has.
+  #[inline]
+  pub const fn member(&self) -> TyId {
+    self.member
+  }
+
+  /// The type's place among the union's
+  /// [`Def::union_members`](crate::graphqlx::Def::union_members): `None` for an interface's value.
+  #[inline]
+  pub const fn index(&self) -> Option<u32> {
+    self.index
+  }
+
+  /// The value of that type, or `None` when it is the type's own default, as `= Impl` writes it.
+  #[inline]
+  pub const fn value(&self) -> Option<ValueId> {
     self.value
   }
 }
@@ -221,7 +277,9 @@ impl<'a> IntValue<'a> {
     self.magnitude
   }
 
-  /// The literal as written, suffix included.
+  /// The value as it is spelled where it is written: a literal, or, for a computed value, the
+  /// expression that computes it, with the parentheses or the block that enclose exactly it. A
+  /// constant's copy answers the constant's.
   #[inline]
   pub const fn text(&self) -> &'a str {
     self.text
@@ -258,11 +316,170 @@ impl<'a> FloatValue<'a> {
     self.value
   }
 
-  /// The literal as written, suffix included.
+  /// The value as it is spelled where it is written: a literal, or, for a computed value, the
+  /// expression that computes it, with the parentheses or the block that enclose exactly it. A
+  /// constant's copy answers the constant's.
   #[inline]
   pub const fn text(&self) -> &'a str {
     self.text
   }
+}
+
+/// How a value was written, when it was more than a literal: a constant's name, or an operator.
+///
+/// An operator's operands are values with expressions of their own, and a chain of operators is as
+/// deep as it is long: follow it from a stack, not by recursion, or use the walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IsVariant, Unwrap, TryUnwrap)]
+#[unwrap(ref, ref_mut)]
+#[try_unwrap(ref, ref_mut)]
+#[non_exhaustive]
+pub enum Expr {
+  /// A constant's name: `KB`. The value is the constant's, copied for this use.
+  Constant(ConstantUse),
+  /// A prefix operator and its operand.
+  Unary(UnaryExpr),
+  /// A binary operator and its operands.
+  Binary(BinaryExpr),
+}
+
+/// A use of a constant: [`Expr::Constant`]'s payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConstantUse {
+  def: DefId,
+}
+
+impl ConstantUse {
+  /// Creates a use of the constant `def`.
+  #[inline]
+  pub(crate) const fn new(def: DefId) -> Self {
+    Self { def }
+  }
+
+  /// The constant.
+  #[inline]
+  pub const fn def(&self) -> DefId {
+    self.def
+  }
+}
+
+/// A prefix operator application: [`Expr::Unary`]'s payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnaryExpr {
+  op: UnaryOp,
+  operator: Location,
+  operand: ValueId,
+}
+
+impl UnaryExpr {
+  /// Creates a prefix application of `op`, written at `operator`, to `operand`.
+  #[inline]
+  pub(crate) const fn new(op: UnaryOp, operator: Location, operand: ValueId) -> Self {
+    Self {
+      op,
+      operator,
+      operand,
+    }
+  }
+
+  /// The prefix operator.
+  #[inline]
+  pub const fn op(&self) -> UnaryOp {
+    self.op
+  }
+
+  /// Where the operator is written.
+  #[inline]
+  pub const fn operator(&self) -> Location {
+    self.operator
+  }
+
+  /// The operand value.
+  #[inline]
+  pub const fn operand(&self) -> ValueId {
+    self.operand
+  }
+}
+
+/// A binary operator application: [`Expr::Binary`]'s payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BinaryExpr {
+  op: BinaryOp,
+  operator: Location,
+  left: ValueId,
+  right: ValueId,
+}
+
+impl BinaryExpr {
+  /// Creates a binary application of `op`, written at `operator`, to `left` and `right`.
+  #[inline]
+  pub(crate) const fn new(op: BinaryOp, operator: Location, left: ValueId, right: ValueId) -> Self {
+    Self {
+      op,
+      operator,
+      left,
+      right,
+    }
+  }
+
+  /// The binary operator.
+  #[inline]
+  pub const fn op(&self) -> BinaryOp {
+    self.op
+  }
+
+  /// Where the operator is written.
+  #[inline]
+  pub const fn operator(&self) -> Location {
+    self.operator
+  }
+
+  /// The left operand value.
+  #[inline]
+  pub const fn left(&self) -> ValueId {
+    self.left
+  }
+
+  /// The right operand value.
+  #[inline]
+  pub const fn right(&self) -> ValueId {
+    self.right
+  }
+}
+
+/// A prefix operator in a `const { … }` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IsVariant)]
+#[non_exhaustive]
+pub enum UnaryOp {
+  /// Negation, `-`.
+  Neg,
+  /// Logical not or bitwise complement, `!`.
+  Not,
+}
+
+/// A binary operator in a `const { … }` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IsVariant)]
+#[non_exhaustive]
+pub enum BinaryOp {
+  /// Multiplication, `*`.
+  Mul,
+  /// Division, `/`.
+  Div,
+  /// Remainder, `%`.
+  Rem,
+  /// Addition, `+`.
+  Add,
+  /// Subtraction, `-`.
+  Sub,
+  /// Left shift, `<<`.
+  Shl,
+  /// Right shift, `>>`.
+  Shr,
+  /// Bitwise AND, `&`.
+  BitAnd,
+  /// Bitwise XOR, `^`.
+  BitXor,
+  /// Bitwise OR, `|`.
+  BitOr,
 }
 
 /// A value kept as written: its syntactic kind, its text and where it is written.
@@ -371,6 +588,11 @@ impl<'a> Value<'a> {
           location: row.location,
         })
       }
+      VALUE_VARIANT => model
+        .variants
+        .get(row.payload as usize)
+        .copied()
+        .map_or(ValueKind::Unresolved, ValueKind::Variant),
       VALUE_UNRESOLVED => ValueKind::Unresolved,
       _ => ValueKind::Unresolved,
     }
@@ -402,12 +624,47 @@ impl<'a> Value<'a> {
   }
 
   /// The path a value written as a path writes, whatever it was coerced to: an enum value's, a type
-  /// value's, and a literal's that is one. `None` for every other value, among them the lists a
-  /// value written alone where a list is expected stands for.
+  /// value's, a constant use's, and a literal's that is one. `None` for every other value, among
+  /// them the lists a value written alone where a list is expected stands for.
   #[inline]
   pub fn path(&self) -> Option<Path<'a>> {
     let row = self.row().path?;
     Some(Path::of(self.model, row))
+  }
+
+  /// The type the author wrote before the value: the `Url` of `Url("…")`, and the `Circle<f32>` of
+  /// `Circle<f32> { r: 1 }`. It says what the value is, and computes nothing: the value is the one
+  /// inside, and no value stands for the two together. Where two are written, one in another, it is
+  /// the outer; but an interface's value takes the first, and what it holds the second.
+  ///
+  /// `None` for a copy, a default's where something leaves it out or a constant's where it is used:
+  /// the type was written elsewhere. So is it for a value kept as it was written because its type
+  /// was not known there, a default under a type parameter among them.
+  #[inline]
+  pub fn typed(&self) -> Option<TypeExprId> {
+    self.row().typed
+  }
+
+  /// How the value was written, when it was more than a literal: a constant's name, or an operator.
+  ///
+  /// An operator's operands are values with expressions of their own, and a chain of operators is
+  /// as deep as it is long: follow it from a stack, not by recursion, or use the walk.
+  #[inline]
+  pub fn expr(&self) -> Option<Expr> {
+    let index = self.row().expr;
+    if index == NO_EXPR {
+      return None;
+    }
+    self.model.exprs.get(index as usize).copied()
+  }
+
+  /// Whether the value is a value of its type. `false` only for an operand of an operator whose
+  /// exact value lies outside the type it is computed at, which
+  /// [`IntegerArithmetic::FinalValue`](crate::graphqlx::IntegerArithmetic::FinalValue) alone lets
+  /// stand.
+  #[inline]
+  pub fn is_in_range(&self) -> bool {
+    !self.row().out_of_range
   }
 
   /// The model's record of this value.

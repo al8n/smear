@@ -13,7 +13,9 @@ use crate::graphqlx::{
 use super::{
   Model,
   satisfy::{Steps, Wanted},
-  table::{KIND_LIST, KIND_NAMED, KIND_PARAM, KIND_UNRESOLVED, PathRow, TyRow, TypeExprRow},
+  table::{
+    KIND_ALIAS, KIND_LIST, KIND_NAMED, KIND_PARAM, KIND_UNRESOLVED, PathRow, TyRow, TypeExprRow,
+  },
 };
 
 /// Where a written path starts.
@@ -79,6 +81,9 @@ impl<'a> Path<'a> {
 pub enum TypeExprKind<'a> {
   /// A definition, and the arguments written for it.
   Named(NamedTypeExpr<'a>),
+  /// A type alias, and the arguments written for it. Its [`TypeExpr::ty`] is the alias's
+  /// expansion.
+  Alias(AliasTypeExpr<'a>),
   /// One of a definition's type parameters, by its [`index`](TypeParamRef::index), which may lie
   /// past every parameter the definition has: an extension names its target's parameters by
   /// position, so a name it gives past them has a position past them too; and a definition that
@@ -112,6 +117,28 @@ impl<'a> NamedTypeExpr<'a> {
   /// The arguments as written, in order: fewer than the definition's parameters when trailing
   /// defaults fill the rest, and none for an alias such as `NonZeroU32`. The complete
   /// instantiation is the occurrence's type.
+  #[inline]
+  pub const fn args(&self) -> &'a [TypeExprId] {
+    self.args
+  }
+}
+
+/// A type alias, and the arguments written for it: [`TypeExprKind::Alias`]'s payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AliasTypeExpr<'a> {
+  pub(crate) def: DefId,
+  pub(crate) args: &'a [TypeExprId],
+}
+
+impl<'a> AliasTypeExpr<'a> {
+  /// The alias.
+  #[inline]
+  pub const fn def(&self) -> DefId {
+    self.def
+  }
+
+  /// The arguments as written, in order: fewer than the alias's parameters when trailing defaults
+  /// fill the rest. The expansion is the occurrence's type.
   #[inline]
   pub const fn args(&self) -> &'a [TypeExprId] {
     self.args
@@ -236,7 +263,9 @@ impl Model {
   }
 
   /// The distinct closed types that the program's written occurrences of `def` resolve to, with
-  /// defaults filled, in id order.
+  /// defaults filled, in id order. A type that a value writes before it is one of those
+  /// occurrences, though the model keeps no row of it: a closed instantiation that only such a type
+  /// writes is listed.
   ///
   /// Substitution is not followed: a written `Page<User>` is listed, and a `Cursor<User>` that
   /// `Page`'s fields would need is listed only where the program writes one. A code generator that
@@ -380,6 +409,10 @@ impl<'a> TypeExpr<'a> {
         def: row.def,
         args: row.args.of(&model.type_expr_args),
       }),
+      KIND_ALIAS => TypeExprKind::Alias(AliasTypeExpr {
+        def: row.def,
+        args: row.args.of(&model.type_expr_args),
+      }),
       KIND_PARAM => TypeExprKind::Param(TypeParamRef {
         def: row.def,
         index: row.index,
@@ -428,9 +461,9 @@ impl<'a> TypeExpr<'a> {
 
   /// The arguments as written, in order, whatever the occurrence resolved to: one that did not
   /// resolve, or that names a type parameter, keeps those it was written with. They are the same
-  /// as [`kind`](Self::kind)'s [`args`](NamedTypeExpr::args) for a named occurrence, and the walk
-  /// reaches them for every shape. A list has none: its element is the one [`kind`](Self::kind)
-  /// answers.
+  /// as [`kind`](Self::kind)'s [`args`](NamedTypeExpr::args) for a named occurrence or
+  /// [`AliasTypeExpr::args`] for a type alias occurrence, and the walk reaches them for every
+  /// shape. A list has none: its element is the one [`kind`](Self::kind) answers.
   #[inline]
   pub fn written_args(&self) -> &'a [TypeExprId] {
     let model: &'a Model = self.model;
@@ -501,6 +534,23 @@ impl<'a> Ty<'a> {
   #[inline]
   pub fn tier(&self) -> Tier {
     self.row().tier
+  }
+
+  /// Whether it has a default: what an output field of it holds when nothing writes one.
+  ///
+  /// A nullable type's is `null`, and a list's, a set's and a map's is empty. `bool`, each integer
+  /// and each float, `string`, `bytes` and `char` have one; `id`, `NonZero` and `TypeRef` have none.
+  /// An object type and an input object have one when every field has: the field's own, or else its
+  /// type's. An enum and a custom scalar have one when they declare it, and an interface and a union
+  /// when they declare one that needs no default there is none of. A OneOf input object has none;
+  /// nor has a type that names a type parameter.
+  ///
+  /// A default that needs itself is none, and so is one that needs an instantiation no type writes
+  /// of a generic definition whose type arguments nest without end. Nothing reads a type's default
+  /// where a caller leaves a value out.
+  #[inline]
+  pub fn has_default(&self) -> bool {
+    self.row().has_default
   }
 
   /// Whether it names no type parameter, in itself or in any argument or element.

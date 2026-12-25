@@ -16,8 +16,8 @@ use crate::graphqlx::{
     TypeBound, TypeParamRef,
     satisfy::{Keys, Steps, Wanted},
     table::{
-      DefRow, ExternRow, KIND_LIST, KIND_NAMED, KIND_PARAM, MemberRow, PackageRow, TyRow, UNSET_TY,
-      VALUE_ENUM, VALUE_NULL, VALUE_STRING,
+      DefRow, ExternRow, KIND_ALIAS, KIND_LIST, KIND_NAMED, KIND_PARAM, MemberRow, PackageRow,
+      TyRow, UNSET_TY, VALUE_ENUM, VALUE_NULL, VALUE_STRING,
     },
   },
   package::Tier,
@@ -57,6 +57,8 @@ pub(crate) enum Written {
   /// A definition: `core`'s `NonZero` for an alias such as `NonZeroU32`, which `non_zero_of`
   /// tells apart.
   Named(DefId),
+  /// A type alias definition.
+  Alias(DefId),
   /// One of a definition's type parameters, whose position an extension's name past its target's
   /// parameters leaves past them.
   Param(TypeParamRef),
@@ -177,6 +179,15 @@ impl ModelBuilder {
       .members
       .get(member.get() as usize)
       .map(|row: &MemberRow| row.name)
+  }
+
+  /// The definition `member` belongs to.
+  pub(crate) fn member_owner(&self, member: MemberId) -> Option<DefId> {
+    self
+      .model
+      .members
+      .get(member.get() as usize)
+      .map(|row: &MemberRow| row.owner)
   }
 
   /// Where `member`'s name is written.
@@ -363,8 +374,8 @@ impl ModelBuilder {
   }
 
   /// The model as the phases have written it so far, for a routine that reads it through the
-  /// finished model's views: the growth graph, once instantiation has typed every occurrence and
-  /// completed every application. Such a routine reads only rows written by then: names, the marks
+  /// finished model's views: the growth graph and what each union is, once instantiation has typed
+  /// every occurrence and completed every application. Such a routine reads only rows written by then: names, the marks
   /// and each definition's instantiations are written when the model is finished.
   pub(crate) fn so_far(&self) -> &Model {
     &self.model
@@ -398,6 +409,43 @@ impl ModelBuilder {
     }
   }
 
+  /// An alias's aliased type, as written: `None` for any other kind, and for an id the builder did
+  /// not issue.
+  pub(crate) fn def_aliased(&self, def: DefId) -> Option<TypeExprId> {
+    self
+      .model
+      .defs
+      .get(def.get() as usize)
+      .and_then(|row: &DefRow| row.aliased)
+  }
+
+  /// A constant's type, as written: `None` for any other kind, and for an id the builder did not
+  /// issue.
+  pub(crate) fn def_constant_ty(&self, def: DefId) -> Option<TypeExprId> {
+    self
+      .model
+      .defs
+      .get(def.get() as usize)
+      .and_then(|row: &DefRow| row.constant_ty)
+  }
+
+  /// The integer row at `index`: whether it is negative, its little-endian magnitude bytes, and
+  /// its kept text run.
+  pub(crate) fn int_row(&self, index: u32) -> Option<(bool, &[u8], Text)> {
+    let row = self.model.ints.get(index as usize)?;
+    Some((
+      row.negative,
+      row.magnitude.of(&self.model.magnitudes),
+      Text(row.text),
+    ))
+  }
+
+  /// The float row at `index`: its `f64` value and its kept text run.
+  pub(crate) fn float_row(&self, index: u32) -> Option<(f64, Text)> {
+    let row = self.model.floats.get(index as usize)?;
+    Some((row.value, Text(row.text)))
+  }
+
   /// Where `def` comes from.
   pub(crate) fn def_origin(&self, def: DefId) -> Option<Origin> {
     self
@@ -417,6 +465,7 @@ impl ModelBuilder {
     let row = self.model.type_exprs.get(id.get() as usize)?;
     let written = match row.shape {
       KIND_NAMED => Written::Named(row.def),
+      KIND_ALIAS => Written::Alias(row.def),
       KIND_PARAM => Written::Param(TypeParamRef {
         def: row.def,
         index: row.index,

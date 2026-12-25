@@ -14,13 +14,20 @@
 //! them, charges the budget its caller passes, so each phase pays for its rebuilds from its own.
 //!
 //! Which generic definitions grow is one fact, found once, after instantiation, by [`grow`], which
-//! marks each on the model: the `growth` graph, the one `UnboundedInstantiation` builds. Every
-//! phase after instantiation reads the mark, and `Def::grows` answers it.
+//! marks each on the model: the `growth` graph, the one `UnboundedInstantiation` builds, but over
+//! the types that values write too, whose occurrences the finished model keeps for the values it
+//! holds alone. Every phase after instantiation reads the mark, and `Def::grows` answers it.
+//!
+//! What a union is, whether it contains itself and what its members refuse, is found once too,
+//! right after, by [`relate`], which keeps it on the model as [`UnionFacts`]. What one flattens to
+//! is found when a phase asks, by `Types::flat`, which that phase's budget pays for, and is kept
+//! here.
 //!
 //! What each written instantiation derives through the definitions that do not grow is the
 //! `closure`, which coercion builds once its walk has ended, paying for its rebuilds from
 //! `Limits::max_value_steps`, and keeps here for the implementation check, which judges the same
-//! derived instantiations and reports them at the same written occurrences.
+//! derived instantiations and reports them at the same written occurrences. What the occurrences of
+//! type aliases make, which coercion lists before its walk, is kept here for it too.
 //!
 //! Every phase that shares these services says a `resource-limit` once for each written occurrence
 //! and kind of limit, whichever phase or path meets it there first, as `say_limit` keeps them: each
@@ -42,30 +49,49 @@ use crate::graphqlx::{
   limits::Limits,
   model::{ModelBuilder, Shape, TypeParamRef},
   options::Options,
+  positions::{Expansions, PathType, PathUse},
+  raw::RawValues,
   rules::Meanings,
   source::SourceMap,
 };
 
+use unions::{Flats, UnionFacts};
+
 pub(crate) mod closure;
 pub(crate) mod growth;
+pub(crate) mod unions;
 
 /// Marks each definition of `builder` that grows, once instantiation has typed every occurrence
 /// and completed every application: one of its type parameters reaches itself, through the
 /// positions a copy of an instantiation needs, with a type argument that wraps what it was given.
-/// The graph is read off the model as instantiation left it, which holds everything it reads, and
-/// off `sources` and `meanings`, which tell the contributions and the applications the orphan rule
-/// refuses, which grow nothing: the model's built-ins answer nothing until it is finished.
+/// The graph is read off the model as instantiation left it, which holds everything it reads; off
+/// `values`, which tells the types that each definition's values write; and off `sources` and
+/// `meanings`, which tell the contributions and the applications the orphan rule refuses, which
+/// grow nothing: the model's built-ins answer nothing until it is finished.
 ///
 /// A graph too large to number in a `u32`, which only a model of tens of gigabytes holds, marks
 /// nothing: what a derived instantiation costs is then bounded by the limits alone, as it is
 /// everywhere.
-pub(crate) fn grow(builder: &mut ModelBuilder, sources: &SourceMap, meanings: Meanings) {
-  let Ok(grown) = growth::grown(builder.so_far(), sources, meanings, false) else {
+pub(crate) fn grow(
+  builder: &mut ModelBuilder,
+  sources: &SourceMap,
+  meanings: Meanings,
+  values: &RawValues<'_>,
+) {
+  let Ok(grown) = growth::grown(builder.so_far(), sources, meanings, Some(values), false) else {
     return;
   };
   for def in grown.defs {
     builder.set_grows(def);
   }
+}
+
+/// Finds what each union of `builder` is, whose files `sources` holds, once instantiation has typed
+/// every occurrence, and keeps it on the model: [`UnionFacts`], which every phase and rule after it
+/// reads.
+pub(crate) fn relate(builder: &mut ModelBuilder, sources: &SourceMap) {
+  let facts = UnionFacts::of(builder.so_far(), sources);
+  builder.set_unions(facts);
 }
 
 /// A type being walked, with the index of the next of its children to look at: a walk's stack
@@ -121,6 +147,12 @@ impl Counter {
   pub(crate) const fn max(&self) -> u32 {
     self.max
   }
+
+  /// How many steps the budget has spent.
+  #[cfg(feature = "test-support")]
+  pub(crate) const fn spent(&self) -> u32 {
+    self.spent
+  }
 }
 
 /// The limit a type passed, which its report names.
@@ -167,10 +199,21 @@ pub(crate) enum Spent {
   /// kind at an application's path, an object literal or a lone value it makes, and makes a value
   /// lowering refused one unresolved value and says nothing of it: the two never meet at one place.
   Values,
+  /// `Limits::max_expression_steps`, the steps coercion spends evaluating operators.
+  ExpressionSteps,
   /// `Limits::max_implementation_steps`, the implementation check's.
   Implementation,
   /// A limit on the types a phase builds or derives.
   Built(Limit),
+}
+
+/// Where a rebuild reads a definition's type arguments from.
+#[derive(Clone, Copy)]
+enum RebuildArgs<'a> {
+  /// The arguments of an instantiation interned in the model.
+  Ty(TyId),
+  /// A slice of complete type arguments (a type alias's).
+  Slice(&'a [TyId]),
 }
 
 /// The type services, and the budgets they spend: one for the whole analysis, borrowed by each
@@ -188,10 +231,30 @@ pub(crate) struct Types {
   pub(crate) derived: Derived,
   /// What each written instantiation derives: built by coercion, read by the implementation check.
   pub(crate) closure: closure::Closure,
+  /// The unions flattened, each once, whichever phase asked first.
+  flats: Flats,
+  /// What the occurrences of type aliases make: listed by coercion, taken by the implementation
+  /// check.
+  pub(crate) expansions: Expansions,
+  /// The instantiations that bare paths make where they stand for an interface's value or a union's:
+  /// written there, though no occurrence of the table is.
+  pub(crate) path_types: Vec<PathType>,
+  /// Those paths.
+  pub(crate) path_uses: Vec<PathUse>,
+  /// What instantiation built types with, for coercion to go on with: left by the one, and taken by
+  /// the other.
+  pub(crate) bare_aliases: Option<crate::graphqlx::instantiate::BareAliases>,
   /// Each `resource-limit` reported, by where it is and its kind: one is said for each written
   /// occurrence and kind, whichever phase meets it there first, and whichever path, a written type,
   /// its bounds, a value, a copy, the closure or a comparison.
   said: BTreeSet<(Spot, Spent)>,
+  /// How many turns the loops that read values under a type have made, as [`tick`](Self::tick)
+  /// counts them.
+  #[cfg(feature = "test-support")]
+  pub(crate) work: u64,
+  /// What coercion spent of its budgets.
+  #[cfg(feature = "test-support")]
+  pub(crate) spent: super::test_support::Spent,
 }
 
 /// Where a report is written: its source, and where its span starts and ends.
@@ -214,7 +277,16 @@ impl Types {
       substitutions: Counter::new(limits.max_substitutions()),
       bound_steps: Counter::new(limits.max_bound_steps()),
       closure: closure::Closure::default(),
+      flats: Flats::default(),
+      expansions: Expansions::default(),
+      path_types: Vec::new(),
+      path_uses: Vec::new(),
+      bare_aliases: None,
       said: BTreeSet::new(),
+      #[cfg(feature = "test-support")]
+      work: 0,
+      #[cfg(feature = "test-support")]
+      spent: super::test_support::Spent::default(),
       derived: Derived {
         max_depth: limits.max_generic_depth(),
         max_instantiations: limits.max_instantiations(),
@@ -225,6 +297,17 @@ impl Types {
         rebuilt: BTreeMap::new(),
         frames: Vec::new(),
       },
+    }
+  }
+
+  /// Counts one turn of a loop that reads values under a type: what a test holds to a multiple of
+  /// what a program writes, since a budget says what was paid for and not what was done. Nothing in
+  /// a build that ships.
+  #[inline]
+  pub(crate) fn tick(&mut self) {
+    #[cfg(feature = "test-support")]
+    {
+      self.work = self.work.saturating_add(1);
     }
   }
 
@@ -345,6 +428,32 @@ impl Derived {
     ty: TyId,
     def: DefId,
   ) -> Result<Option<TyId>, Stop> {
+    self.rebuild_under(builder, steps, library, open, RebuildArgs::Ty(ty), def)
+  }
+
+  /// Like [`rebuild`](Self::rebuild), with `args` in place of `def`'s type parameters directly:
+  /// used when judging a type alias's bounds, whose expansion is no named type of the alias.
+  pub(crate) fn rebuild_with_args(
+    &mut self,
+    builder: &mut ModelBuilder,
+    steps: &mut Counter,
+    library: bool,
+    open: TyId,
+    args: &[TyId],
+    def: DefId,
+  ) -> Result<Option<TyId>, Stop> {
+    self.rebuild_under(builder, steps, library, open, RebuildArgs::Slice(args), def)
+  }
+
+  fn rebuild_under(
+    &mut self,
+    builder: &mut ModelBuilder,
+    steps: &mut Counter,
+    library: bool,
+    open: TyId,
+    args: RebuildArgs<'_>,
+    def: DefId,
+  ) -> Result<Option<TyId>, Stop> {
     self.rebuilt.clear();
     self.frames.clear();
     if !steps.charge(1) {
@@ -371,7 +480,7 @@ impl Derived {
         continue;
       }
       self.frames.pop();
-      let Some(made) = self.rebuilt_node(builder, library, node, ty, def)? else {
+      let Some(made) = self.rebuilt_node(builder, library, node, args, def)? else {
         return Ok(None);
       };
       if self.frames.is_empty() {
@@ -383,14 +492,13 @@ impl Derived {
   }
 
   /// What `node`, an open node of a type that names `def`'s type parameters, whose arguments or
-  /// element `rebuilt` holds already, becomes with the arguments of `ty`, an instantiation of
-  /// `def`, in place of them.
+  /// element `rebuilt` holds already, becomes with `args` in place of them.
   fn rebuilt_node(
     &mut self,
     builder: &mut ModelBuilder,
     library: bool,
     node: TyId,
-    ty: TyId,
+    args: RebuildArgs<'_>,
     def: DefId,
   ) -> Result<Option<TyId>, Stop> {
     let non_null = builder.ty_non_null(node);
@@ -405,7 +513,11 @@ impl Derived {
         if owner != def {
           return Ok(None);
         }
-        let Some(argument) = builder.ty_args(ty).get(index as usize).copied() else {
+        let argument = match args {
+          RebuildArgs::Ty(ty) => builder.ty_args(ty).get(index as usize).copied(),
+          RebuildArgs::Slice(slice) => slice.get(index as usize).copied(),
+        };
+        let Some(argument) = argument else {
           return Ok(None);
         };
         Ok(Some(if non_null {
