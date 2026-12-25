@@ -49,9 +49,6 @@ const ARGUMENT_TYPE: &str = "smear::schema::argument-type-not-input-type";
 /// GraphQL's code of an input field typed by what is no input type.
 const INPUT_FIELD_TYPE: &str = "smear::schema::input-field-type-not-input-type";
 
-/// GraphQL's code of a union member that is no object type.
-const UNION_MEMBER: &str = "smear::schema::union-member-not-object";
-
 /// GraphQL's code of a directive applied where its definition does not list.
 const LOCATION: &str = "smear::schema::unsupported-directive-location";
 
@@ -213,8 +210,7 @@ fn a_marker_stands_in_implements_and_where_and_nowhere_else() {
     (MARKER, named(schema, SITES, before, "M", nth), None)
   };
   // A marker is an interface, so as a field's argument and as an input field it is also no input
-  // type, as a union member no object type, and as a root no object type either, which GraphQL's
-  // own rules say at the same token.
+  // type, and as a root no object type either, which GraphQL's own rules say at the same token.
   assert_eq!(
     found(&analysis),
     [
@@ -225,7 +221,6 @@ fn a_marker_stands_in_implements_and_where_and_nowhere_else() {
       at_marker("m: ", 1),
       (INPUT_FIELD_TYPE, named(schema, SITES, "m: ", "M", 1), None),
       at_marker("U = ", 0),
-      (UNION_MEMBER, named(schema, SITES, "U = ", "M", 0), None),
       at_marker("B<", 0),
       at_marker("I<", 0),
       at_marker("T = ", 0),
@@ -507,12 +502,6 @@ fn type_ref_is_a_directive_arguments_type() {
       refused("a: "),
       refused("@t<"),
       refused("U = "),
-      // `TypeRef` is a scalar, so as a union member it is also no object type.
-      (
-        UNION_MEMBER,
-        named(schema, TYPE_REFS, "U = ", "TypeRef", 0),
-        None
-      ),
       refused("T = "),
       (
         TYPEREF,

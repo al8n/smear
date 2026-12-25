@@ -34,12 +34,14 @@
 //! its reason. A row that excuses nothing over the whole corpus is a failure as well, so the list
 //! holds the divergences there are and no other.
 //!
-//! It holds 15 rows, its final ones, which `the_allow_list_holds_its_final_rows` holds it to:
+//! It holds 16 rows, its final ones, which `the_allow_list_holds_its_final_rows` holds it to:
 //!
 //! - three for every document, which stay for good: GraphQL's builder's capacity ceilings,
 //!   `type-reference-too-deep`, `too-many-field-arguments` and `too-many-directive-arguments`,
 //!   which GraphQLx has only as `Limits` a consumer tightens to them;
 //!   `the_parity_limits_refuse_what_the_ceilings_refuse` holds that (`[Z6]`);
+//! - one for the one document GraphQL refuses for a union member that is no object type, which
+//!   GraphQLx accepts, a union's members being types of any kind there;
 //! - one for one document both dialects refuse, where the schema builder drops a second
 //!   definition of a name unread and the analyzer reads both (`[Z40]`);
 //! - eleven for one document each, both dialects refusing it, where the mistake lies in a
@@ -66,8 +68,7 @@
 //!   is `input-object-default-value-cycle` alone, beside which the schema builder reports
 //!   `circular-non-null-input-field` too;
 //! - a name before an object, in a list of a schema position: `[RED {a: 1}]` is two elements in
-//!   GraphQL and one typed object in GraphQLx, which the analyzer reports as an item of a kind it
-//!   does not know yet;
+//!   GraphQL and one typed object in GraphQLx, whose head names no type;
 //! - `const` before an object, in a list of a schema position: `[const {a: 1}]` is two elements in
 //!   GraphQL and, in GraphQLx, a block that holds one value and then a `:`, which the parser
 //!   refuses.
@@ -153,6 +154,10 @@ const CEILING: &str =
 const UNREAD: &str = "[Z40]: the document defines `Type1` twice, and the schema builder drops the \
                       second definition unread where the analyzer reads both";
 
+/// Why the row for a union member that is no object type exists.
+const ANY_MEMBER: &str = "a member of a GraphQLx union is a type of any kind, and one of a GraphQL \
+                          union an object type";
+
 /// A bound of the limits passed.
 const RESOURCE_LIMIT: &str = "smear::graphqlx::resource-limit";
 
@@ -168,6 +173,11 @@ const ALLOWED: &[Allowed] = &[
   every(CEILINGS[0], CEILING),
   every(CEILINGS[1], CEILING),
   every(CEILINGS[2], CEILING),
+  Allowed {
+    code: "smear::schema::union-member-not-object",
+    document: Some("UnionMemberNotObject"),
+    reason: ANY_MEMBER,
+  },
   Allowed {
     code: "smear::schema::undefined-implements-interface",
     document: Some("implements.graphql"),
@@ -762,7 +772,7 @@ fn every_shared_code_a_rule_lists_is_one_of_the_schema_builders() {
 }
 
 /// The allow-list holds its final rows: those for every document are the three capacity ceilings,
-/// which stay for good; every other names one document, by one of the two classes the header
+/// which stay for good; every other names one document, by one of the three classes the header
 /// gives; and the header says how many rows there are.
 #[test]
 fn the_allow_list_holds_its_final_rows() {
@@ -778,7 +788,7 @@ fn the_allow_list_holds_its_final_rows() {
       Some(document) => {
         assert!(!document.is_empty(), "{}", row.code);
         assert!(
-          row.reason == UNREAD || row.reason == BESIDE_A_PHASE,
+          row.reason == UNREAD || row.reason == BESIDE_A_PHASE || row.reason == ANY_MEMBER,
           "{} in {document}: {}",
           row.code,
           row.reason

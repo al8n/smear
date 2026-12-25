@@ -413,3 +413,77 @@ fn sibling_interner_refusal_sites_stop_analysis_cleanly() {
     }
   }
 }
+
+/// Alias-free schemas clear `Model::has_aliases`, skip alias-body lowering for non-alias
+/// definitions, and still run direct self-referential directive detection; alias-bearing schemas
+/// set `Model::has_aliases` and dispatch both alias-mediated cycles and `alias-misuse`.
+#[test]
+fn model_has_aliases_flag_and_fast_path_dispatch() {
+  let run = |source: &str| {
+    let root = Package::new("app", Layout::Flat, Tier::Std)
+      .with_files([SourceFile::new("schema.graphqlx", source)]);
+    analyze(&root, &[], &Limits::new(), &Options::new())
+  };
+
+  let plain = run(
+    "directive @tag(a: Int) on OBJECT | SCALAR\n\
+     scalar S @tag(a: 1)\n\
+     interface I { x: S }\n\
+     type A implements I @tag(a: 2) { x: S }\n\
+     union U = A\n\
+     enum E { V }\n\
+     input In { e: E }\n\
+     type Query { a(arg: In): U }\n",
+  );
+  assert!(plain.is_ok(), "{:#?}", plain.diagnostics());
+  assert!(!plain.model().has_aliases());
+  for def in plain.model().defs() {
+    assert_eq!(plain.model().def(def).aliased(), None);
+  }
+
+  let direct_cycle = run(
+    "input In @d { x: Int }\n\
+     directive @d(a: In) on INPUT_OBJECT\n\
+     type Query { ok: Int }\n",
+  );
+  assert!(!direct_cycle.model().has_aliases());
+  let direct_codes: Vec<&str> = direct_cycle
+    .diagnostics()
+    .iter()
+    .map(|d| d.code().as_str())
+    .collect();
+  assert_eq!(direct_codes, ["smear::schema::self-referential-directive"]);
+
+  let alias_cycle = run(
+    "type InAlias = In\n\
+     input In @d { x: Int }\n\
+     directive @d(a: InAlias) on INPUT_OBJECT\n\
+     type Query { ok: Int }\n",
+  );
+  assert!(alias_cycle.model().has_aliases());
+  let alias_cycle_codes: Vec<&str> = alias_cycle
+    .diagnostics()
+    .iter()
+    .map(|d| d.code().as_str())
+    .collect();
+  assert_eq!(
+    alias_cycle_codes,
+    ["smear::schema::self-referential-directive"]
+  );
+
+  let alias_ext = run(
+    "type A = Int\n\
+     extend type A { x: Int }\n\
+     type Query { ok: Int }\n",
+  );
+  assert!(alias_ext.model().has_aliases());
+  let alias_ext_codes: Vec<&str> = alias_ext
+    .diagnostics()
+    .iter()
+    .map(|d| d.code().as_str())
+    .collect();
+  assert_eq!(
+    alias_ext_codes,
+    [DiagnosticKind::AliasMisuse.code().as_str()]
+  );
+}

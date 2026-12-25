@@ -32,6 +32,8 @@ const DEFAULT_BOUND_STEPS: u32 = 1 << 20;
 const DEFAULT_VALUE_STEPS: u32 = 1 << 20;
 /// See [`Limits::max_values`].
 const DEFAULT_VALUES: u32 = 1 << 20;
+/// See [`Limits::max_expression_steps`].
+const DEFAULT_EXPRESSION_STEPS: u32 = 1 << 20;
 /// See [`Limits::max_implementation_steps`].
 const DEFAULT_IMPLEMENTATION_STEPS: u32 = 1 << 20;
 /// See [`Limits::max_source_bytes`].
@@ -133,6 +135,7 @@ pub struct Limits {
   max_bound_steps: u32,
   max_value_steps: u32,
   max_values: u32,
+  max_expression_steps: u32,
   max_implementation_steps: u32,
   max_source_bytes: u32,
   max_diagnostics: u32,
@@ -169,6 +172,7 @@ impl Limits {
       max_bound_steps: DEFAULT_BOUND_STEPS,
       max_value_steps: DEFAULT_VALUE_STEPS,
       max_values: DEFAULT_VALUES,
+      max_expression_steps: DEFAULT_EXPRESSION_STEPS,
       max_implementation_steps: DEFAULT_IMPLEMENTATION_STEPS,
       max_source_bytes: DEFAULT_SOURCE_BYTES,
       max_diagnostics: DEFAULT_DIAGNOSTICS,
@@ -508,6 +512,28 @@ impl Limits {
   /// (d × 3322 / 32000 + 2)` steps for `d` digits, its chunks of nine digits times the 32-bit limbs
   /// of its value.
   ///
+  /// A constant is a step, whatever its value writes: its written values are not steps. So is each
+  /// default its value leaves out, each required field it is found to leave out, and each level of
+  /// list a lone value stands for, in its value and in a default it leaves out; and each part of
+  /// its value the first time it is read at another type than its own. What its value leaves out is
+  /// paid twice, once for its value and once for its own rows. A use of it pays for the rows it
+  /// makes beyond the one that is written, and a set or a map for the text of the constants it
+  /// names, a step for each 64 bytes of each distinct one. A constant this bound stops has no
+  /// value: it is `resource-limit` where its own rows meet the bound, or else at its name, and a
+  /// use of it is unresolved with nothing more said.
+  ///
+  /// In an output field's default, or a definition's own, each field an object literal leaves out
+  /// is a step each time the literal is read, against the type it is written with or another: once
+  /// where it is written, and once where a type's default needs it. So is each node of such a
+  /// default read against another type than the one it is written with, and each field of a generic
+  /// definition read at an instantiation to say whether the type has a default. So is each step of
+  /// telling whether an object type implements the interface a value of it stands for, told once
+  /// for the two; the object that an interface's value writes whole, one value more than is
+  /// written; and the default of a generic interface, read at an instantiation. A value there whose
+  /// default cannot be asked for within this bound is `resource-limit`, once; and so is the first
+  /// type whose answer cannot be known, where the type is written first or at its definition's
+  /// name, each type not answered from there on having none.
+  ///
   /// Nothing else takes a step, and [`max_source_bytes`](Self::max_source_bytes) bounds the rest of
   /// the work on what is written: a hexadecimal, octal or binary integer converts in one pass, and
   /// a decimal literal read as a float takes time linear in its length, the parser reading at most
@@ -605,6 +631,23 @@ impl Limits {
     self.max_values
   }
 
+  /// How many steps evaluating operators in `const { … }` blocks may take, over the whole
+  /// analysis: one step for each float or boolean operator application; for an integer `+`, `-`,
+  /// `&`, `|`, `^`, `<<`, `>>`, prefix `-` or `!`, `1` plus its operands' limbs plus its result's
+  /// limbs (where one limb is 64 bits and zero has none); and for `*`, `/` or `%`, `1` plus the
+  /// product of its two operands' limbs plus its result's limbs.
+  ///
+  /// The operands' side is charged before the operator computes, and the result's side before the
+  /// result is kept, bounding the bytes of computed magnitudes to at most eight bytes for each
+  /// charged step (8 MiB at the default). Past the bound at either point, the operator is reported
+  /// as `resource-limit`.
+  ///
+  /// The default is 2^20.
+  #[inline]
+  pub const fn max_expression_steps(&self) -> u32 {
+    self.max_expression_steps
+  }
+
   /// How many steps the analysis may take to check implementations, over the whole analysis:
   /// that each definition implements the interfaces its own package's `implements` entries name,
   /// markers alone where it is no object and no interface, under the type arguments each entry
@@ -620,14 +663,16 @@ impl Limits {
   /// sought among, a bound's interface's entries included; the arguments a field adds beside its
   /// interface's field's, each with no default and typed by a bare nullable type parameter, for
   /// each type an occurrence of the field's definition has; and a definition's distinct entries and
-  /// members, for each written instantiation of it, when one of them names its type parameters. A
+  /// members, for each written instantiation of it, when one of them names its type parameters; and
+  /// each member of each union a union is flattened into, once for each union type flattened. A
   /// node a type is rebuilt at is a step too, its root and each of its arguments and elements, with
   /// type arguments in place of a definition's type parameters, once for each type and arguments, a
   /// rebuild remembered costing nothing; and so is a pair of types compared, a pair compared
   /// already included. A definition's own entries and members, read once for it, cost nothing.
   ///
   /// Past it, a definition's check stops: `resource-limit` once, at the `implements` entry it was
-  /// checking, and nothing more is said of the definition. An instantiation whose entries or
+  /// checking, and nothing more is said of the definition. A union that could not be flattened is
+  /// `resource-limit` at its first member that is a union. An instantiation whose entries or
   /// members could not be compared, or whose fields' added arguments could not all be read, is
   /// `resource-limit` at each occurrence of it. At `0` each check that would take a step stops and
   /// is reported, a definition's once, at the entry it was checking. What a rebuild derives counts
@@ -825,6 +870,15 @@ impl Limits {
   #[must_use]
   pub const fn with_max_values(mut self, max: u32) -> Self {
     self.max_values = max;
+    self
+  }
+
+  /// The same limits with `max` as their [`max_expression_steps`](Self::max_expression_steps)
+  /// bound.
+  #[inline]
+  #[must_use]
+  pub const fn with_max_expression_steps(mut self, max: u32) -> Self {
+    self.max_expression_steps = max;
     self
   }
 

@@ -22,11 +22,11 @@
 //! Each is `smear::graphqlx::marker-misuse`. The rule reads the public model and nothing else:
 //! through `Nesting`, the public `TypeExpr::written_args`, to tell an outermost occurrence.
 
-use std::format;
+use std::{format, string::String};
 
 use crate::graphqlx::{
-  Contribution, Cx, DefId, DefKind, Diagnostic, DiagnosticKind, NamedTypeExpr, PackageKind, Site,
-  TypeExprId, TypeExprKind, Visitor, diagnostic::Excerpt,
+  Contribution, Cx, DefId, DefKind, Diagnostic, DiagnosticKind, NamedTy, NamedTypeExpr,
+  PackageKind, Site, TyKind, TypeExprId, TypeExprKind, Visitor, diagnostic::Excerpt,
 };
 
 use super::{Nesting, Silence, own_contribution};
@@ -110,34 +110,56 @@ impl Visitor for MarkerMisuse {
     let occurrence = model.type_expr(ty);
     let site = cx.site();
     let kind = DiagnosticKind::MarkerMisuse;
-    // The definition the occurrence names; none for a type parameter, which is no marker.
+    // The definition the occurrence names; none for a type parameter or list expansion, which is
+    // no marker.
     let interface = match occurrence.kind() {
       TypeExprKind::Named(NamedTypeExpr { def: named, .. }) => Some(model.def(named)),
+      TypeExprKind::Alias(_) => match model.ty(occurrence.ty()).kind() {
+        TyKind::Named(NamedTy { def: named, .. }) => Some(model.def(named)),
+        TyKind::Param(_) | TyKind::List(_) => None,
+        TyKind::Unresolved => return,
+      },
       TypeExprKind::Param(_) => None,
       _ => return,
     };
+    let non_null = model.ty(occurrence.ty()).non_null();
     if let Some(interface) = interface
       && interface.is_marker()
     {
-      if root && matches!(site, Some(Site::Implements | Site::Bound)) {
+      if root && matches!(site, Some(Site::Bound | Site::AliasedType)) {
         return;
       }
-      cx.report(
-        Diagnostic::builder(kind.code(), occurrence.location())
-          .severity(kind.severity())
-          .message(format!(
-            "the marker `{}` is named here, and a marker is named only in an `implements` list \
-             or as a bound's interface",
-            Excerpt(interface.name().as_bytes())
-          ))
-          .primary_label(kind.title())
-          .help(
-            "a marker says what a type is, and holds no value: name it in an `implements` list or \
-             in a `where` clause, and an interface or a type here",
+      if root && site == Some(Site::Implements) {
+        if !non_null {
+          return;
+        }
+        // Object/interface non-null implements entries are reported by `implements-non-interface`.
+        if cx.def().is_some_and(|owner| {
+          matches!(
+            model.def(owner).kind(),
+            DefKind::Object | DefKind::Interface
           )
-          .build(),
-      );
-      return;
+        }) {
+          return;
+        }
+      } else {
+        cx.report(
+          Diagnostic::builder(kind.code(), occurrence.location())
+            .severity(kind.severity())
+            .message(format!(
+              "the marker `{}` is named here, and a marker is named only in an `implements` list \
+               or as a bound's interface",
+              Excerpt(interface.name().as_bytes())
+            ))
+            .primary_label(kind.title())
+            .help(
+              "a marker says what a type is, and holds no value: name it in an `implements` list or \
+               in a `where` clause, and an interface or a type here",
+            )
+            .build(),
+        );
+        return;
+      }
     }
     // What a scalar, an enum, an input object or a union implements: markers, so neither another
     // interface nor a type parameter.
@@ -156,21 +178,29 @@ impl Visitor for MarkerMisuse {
       _ => return,
     };
     let entry = match interface {
+      Some(interface) if non_null => format!("`{}!`", Excerpt(interface.name().as_bytes())),
       Some(interface) => format!("`{}`", Excerpt(interface.name().as_bytes())),
-      // The type parameter as the entry writes it, with one look: an extension's own name for its
-      // target's parameter is its own.
-      None => {
-        let Some(path) = occurrence.path() else {
-          return;
-        };
-        let Some(&name) = path.segments().last() else {
-          return;
-        };
-        format!(
-          "its type parameter `{}`",
-          Excerpt(model.name(name).as_bytes())
-        )
-      }
+      // The type parameter as the entry writes it, or an alias expanding to a list or parameter.
+      None => match occurrence.kind() {
+        TypeExprKind::Param(_) => {
+          let Some(path) = occurrence.path() else {
+            return;
+          };
+          let Some(&name) = path.segments().last() else {
+            return;
+          };
+          format!(
+            "its type parameter `{}`",
+            Excerpt(model.name(name).as_bytes())
+          )
+        }
+        TypeExprKind::Alias(_) => match model.ty(occurrence.ty()).kind() {
+          TyKind::List(_) => String::from("a list type"),
+          TyKind::Param(_) => String::from("a type parameter"),
+          _ => return,
+        },
+        _ => return,
+      },
     };
     cx.report(
       Diagnostic::builder(kind.code(), occurrence.location())

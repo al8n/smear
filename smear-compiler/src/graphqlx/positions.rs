@@ -6,13 +6,15 @@
 //! A place is a kind of position a type parameter can stand in: a field's type, which takes an
 //! output type; a field argument's, an input field's and a directive argument's, which take an
 //! input type; what a value an operation's field argument takes can hold, which holds no
-//! `TypeRef`; and the whole type, written nullable, of a field of a OneOf input object, and of a
-//! deprecated argument or input field with no default, each of which takes a nullable type.
+//! `TypeRef`; and the whole type, written nullable, of a field of a OneOf input object, of a
+//! deprecated argument or input field with no default, and of a union member, each of which takes a
+//! nullable type.
 //! [`Positions`] finds, once for a walk, the places each type parameter of every
 //! package's definitions stands in, and for each, where in its own definition it stands there or
-//! is passed to a parameter that does, the witness a diagnostic labels, and the member whose type
-//! the place came from. A place that is a member's whole type does not pass from a list to its
-//! element, or from a collection to its arguments: the list or the collection stands there. Nor,
+//! is passed to a parameter that does, the witness a diagnostic labels, and the member whose type,
+//! or the union member, the place came from. A place that is a member's whole type does not pass
+//! from a list to its element, or from a collection or a union to its arguments: the list, the
+//! collection or the union stands there. Nor,
 //! since each mistake has one owner, does it pass from a type parameter's type written non-null,
 //! `T!`, to its slot: that `!`, written in the type argument or in the default that fills it, makes
 //! the member's type non-null whatever the slot is given, and the instantiation that gives it is
@@ -23,53 +25,55 @@
 //! makes, is the mistake of the collection's definition, and [`Positions::forced`] keeps it, with
 //! where the member applies `@deprecated` for a deprecated member's place.
 //!
-//! A parameter stands where its definition puts it: in the complete type of each of its members,
-//! a field's arguments among them, every contribution's, a slot a default fills included; through
-//! a list's element and a collection's arguments, which a value holds; and, given as an argument to
-//! another definition, which an object, an interface, a union, an input object, a directive and a
-//! scalar are, wherever that definition's parameter stands. So a collection's argument stands
-//! where the collection stands, and where the collection's own parameter does, which its
-//! applications can put in a directive's argument: with `scalar M<K, V> @map @d<V>`, the `T` of
-//! `type Box<T> { v: M<Int, T> }` stands as a field's type, and wherever `@d`'s parameter stands. A
-//! value of a scalar that is no collection holds nothing, so its argument stands only where the
-//! scalar's own parameter does: with `scalar Ref<T> @d<T>`, the `T` of `type Box<T> { v: Ref<T> }`
-//! stands wherever `@d`'s parameter stands, and not as a field's type. What its argument passes on
-//! is passed on all the same: `Ref<Page<T>>` puts its `T` where `Page`'s parameter stands. An enum
-//! hides its arguments: it takes no type parameter. A union member, an `implements` entry and an
-//! application's type, the directive's instantiation, pass a parameter on and put it nowhere
-//! themselves. An implementing type declares each field itself, but neither its interface's
-//! applications nor the `@deprecated` of its fields' arguments, which put the interface's
-//! parameters in places too: with `interface Tagged<X> @d<X>`, the `T` of
-//! `type Holds<T> implements Tagged<T>` stands wherever `@d`'s parameter stands. A bound and a
+//! A parameter stands where its definition puts it: in the complete type of each of its members, a
+//! field's arguments among them, every contribution's, a slot a default fills included; through a
+//! list's element, a collection's arguments and those a union's members hold, which a value holds;
+//! and, given as an argument to another definition, which an object, an interface, a union, an
+//! input object, a directive and a scalar are, wherever that definition's parameter stands. So a
+//! collection's argument stands where the collection stands, and where the collection's own
+//! parameter does, which its applications can put in a directive's argument: with `scalar M<K, V>
+//! @map @d<V>`, the `T` of `type Box<T> { v: M<Int, T> }` stands as a field's type, and wherever
+//! `@d`'s parameter stands. A value of a scalar that is no collection holds nothing, so its
+//! argument stands only where the scalar's own parameter does: with `scalar Ref<T> @d<T>`, the `T`
+//! of `type Box<T> { v: Ref<T> }` stands wherever `@d`'s parameter stands, and not as a field's
+//! type. What its argument passes on is passed on all the same: `Ref<Page<T>>` puts its `T` where
+//! `Page`'s parameter stands. An enum hides its arguments: it takes no type parameter. An
+//! `implements` entry and an application's type, the directive's instantiation, pass a parameter on
+//! and put it nowhere themselves; so does a union member, but for one that is the bare parameter,
+//! which takes a nullable type. An implementing type declares each field itself, but neither its
+//! interface's applications nor the `@deprecated` of its fields' arguments, which put the
+//! interface's parameters in places too: with `interface Tagged<X> @d<X>`, the `T` of `type
+//! Holds<T> implements Tagged<T>` stands wherever `@d`'s parameter stands. A bound and a
 //! parameter's default put it nowhere: a bound's argument is judged where it is written, and what a
 //! default gives is judged where an occurrence leaves its slot out.
 //!
 //! The table is a graph whose nodes are the slots, one for each type parameter of each definition,
 //! and the open types the roots reach, each interned type once: a type entered before is passed
-//! over, whatever reached it. A type parameter's type leads to its slot; a list to its element and a
-//! collection to each argument; and a slot of another definition, any scalar's among them, to each
-//! argument given to it, the edge carrying where that is written. Each root gives its type its
-//! place, and the places spread along the edges, each node gaining each place once, a slot keeping
-//! the witness it gained it with: across an edge out of a slot the witness becomes the edge's. A
-//! place that is a member's whole type does not cross a flagged edge: a list's to its element, a
-//! collection's to each argument, and a type parameter's type's, written non-null, to its slot.
+//! over, whatever reached it. A type parameter's type leads to its slot; a list to its element, a
+//! collection to each argument and a union to each a value of it holds; and a slot of another
+//! definition, any scalar's among them, to each argument given to it, the edge carrying where that
+//! is written. Each root gives its type its place, and the places spread along the edges, each node
+//! gaining each place once, a slot keeping the witness it gained it with: across an edge out of a
+//! slot the witness becomes the edge's. A place that is a member's whole type does not cross a
+//! flagged edge: a list's to its element, a collection's or a union's to an argument, and a type
+//! parameter's type's, written non-null, to its slot.
 //!
 //! What an operation's argument reaches is found last: each field argument's type is given it,
-//! and it spreads along the same edges, and from a named type of an input object to each argument
-//! a value of the input object holds. So with `type Q<A> { f(a: A): Int }` and
+//! and it spreads along the same edges, and from a named type of an input object or a union to each
+//! argument a value of it holds. So with `type Q<A> { f(a: A): Int }` and
 //! `input Wrapped<W> { v: W }`, the `T` of `type D<T> { q: Q<Wrapped<T>> }` is reached from an
 //! operation's argument: `Q`'s field argument takes a `Wrapped<T>`, whose value holds a `T`.
 //!
 //! # What a value holds
 //!
-//! Which arguments of an input object a value of it holds is no place: a value holds what its
-//! input fields' complete types hold, under lists, collections' arguments and the arguments of
-//! other input objects that their values hold, and nothing a directive applied to it, or that
-//! directive's arguments, name, which are metadata. A parameter can stand in an input field's
-//! place through a directive's argument, which the kind its arguments take must answer to, while
-//! no value holds it: `input Empty<T> @tag<T> { n: Int }` holds no `T`, whatever `@tag`'s
-//! arguments are. [`Positions::holds`] answers it, for what an operation's argument reaches and
-//! for the `reach` module.
+//! Which arguments of an input object or a union a value of it holds is no place: a value holds
+//! what its input fields' or its members' complete types hold, under lists, collections' arguments
+//! and the arguments of other input objects and unions that their values hold, and nothing a
+//! directive applied to it, or that directive's arguments, name, which are metadata. A parameter
+//! can stand in an input field's place through a directive's argument, which the kind its arguments
+//! take must answer to, while no value holds it: `input Empty<T> @tag<T> { n: Int }` holds no `T`,
+//! whatever `@tag`'s arguments are. [`Positions::holds`] answers it, for what an operation's
+//! argument reaches and for the `reach` module.
 //!
 //! # Classes
 //!
@@ -82,19 +86,58 @@
 //! - a type parameter and the unresolved type fit every class: what a parameter takes is judged
 //!   where an instantiation gives it a type, and what did not resolve was refused where it is
 //!   written;
-//! - any other type by its definition's kind: an input object is no output type, an object, an
-//!   interface and a union are no input types, and a scalar that is no collection, an enum and a
+//! - a union when each of its flattened members does, whatever its arguments, and each argument a
+//!   value of it holds: what `UnionFacts` answers of the union, and then its arguments, in order.
+//!   One that contains itself is never flattened, and does not fail for a member;
+//! - any other type by its definition's kind: an input object is no output type, an object and an
+//!   interface are no input types, and a scalar that is no collection, an enum and a
 //!   directive are of every class, whatever their arguments.
 //!
 //! # What a fill derives
 //!
-//! [`Derived`] judges what the slots an occurrence leaves to their defaults derive, by a rule's
-//! own verdict: every named type under those slots that no occurrence of the program writes, each
-//! once, a type the occurrence or the program writes, open or closed, being judged where it is
-//! written. A fill that leaves a slot to a default the rule refuses derives nothing to judge: the
-//! default's complete type, open in its definition's parameters, or a type it holds, is a named
-//! type the rule's verdict refuses, and that mistake is the default's, reported where it is
-//! written, or where the nested occurrence or default it comes from is, and no use repeats it.
+//! [`Derived`] judges what the slots an occurrence leaves to their defaults derive, by a rule's own
+//! verdict: every named type under those slots that no occurrence of the program has as its own
+//! type, each once. A type an occurrence has, open or closed, is judged there; a type's own `!`,
+//! which no verdict reads, tells no two types apart for this. A fill that leaves a slot to a
+//! default the rule refuses derives nothing to judge: the default's complete type, open in its
+//! definition's parameters, or a type it holds, is a named type the rule's verdict refuses, and
+//! that mistake is the default's, reported where it is written, or where the nested occurrence or
+//! default it comes from is, and no use repeats it.
+//!
+//! # What an occurrence of a type alias makes
+//!
+//! An occurrence of a type alias has its expansion as its type, and answers for the types it makes.
+//! Which those are is told by who writes the outermost type of the expansion: the aliased type, or,
+//! while that is a bare type parameter, what the parameter is given, an argument the occurrence
+//! writes or else the parameter's default.
+//!
+//! - An argument of the occurrence writes it: the occurrence makes nothing. The argument is an
+//!   occurrence of its own, judged where it is written, whether the expansion keeps it or not.
+//! - An occurrence in the alias's definition writes it, whose type names no parameter: the
+//!   occurrence makes nothing, and that type is judged where the definition writes it.
+//! - An occurrence in the alias's definition writes it, whose type names a parameter: the use makes
+//!   the type. It is judged at the use, whatever other occurrence has the same type, and so is each
+//!   type it holds, in order, down to the next type an occurrence has as its own.
+//!
+//! So each type is judged by whoever writes it, and no use of an alias clears a mistake: with
+//! `input Choice<X> @oneOf { v: X }` and `scalar Ref<A, B = Choice<A>>`, `type R = Ref<Int!>` is
+//! refused at its `Ref<Int!>`, used or not, and `Mk<Int!>` of `type Mk<T> = Choice<T>` at each use.
+//! A parameter is told by the type an occurrence has, and not by its spelling: with
+//! `type Id<X> = X`, `Id<T>` is a bare `T`.
+//!
+//! A use reports the first type that fails, and nothing when the rule refuses the type it makes as
+//! the alias's definition writes it, which is reported there: `Req<Int>` of
+//! `type Req<T> = Choice<T!>` adds nothing. A default the rule refuses silences no use by itself.
+//! The expansion may discard it, and it may derive the very type the use makes and leave it to that
+//! use; one the expansion keeps is reported where it is written and at each use that leaves it out.
+//!
+//! The phases that judge an instantiation with state of their own, coercion and the implementation
+//! check, ask by the same rule, through [`Expansions`]. They judge an instantiation, and not the
+//! definition that writes an open one, so nothing silences a use. And they judge what a default
+//! fills at a closed occurrence alone, and not where the definition grows, so a named occurrence
+//! can leave what its type holds to nobody. Its type is judged there, however many arguments it
+//! writes, and what that holds is looked under at the use all the same. A type another occurrence
+//! of an alias makes is left whole to that one, which looks under it by this rule.
 //!
 //! # What it costs
 //!
@@ -118,16 +161,23 @@
 //! under it what does not fit lies, made in one step from that child's answer, or from its own
 //! type's way where it stops writing the way. So a report reads one kept answer: a written tree is
 //! read once, however many reports nest in it, and a path a default fills is never walked for a
-//! report. [`Derived`] expands each type the fills derive once for the walk, however many
-//! fills derive it, reading each of its arguments at most twice, and reads, for each type and
-//! count of written arguments, one kept answer for each slot its fill typed, which
-//! `Limits::max_substitutions` paid for when the instantiation phase filled them; what the program
-//! writes is one pass over the type occurrences. Whether a definition's defaults are refused is
-//! found once for the walk, at the first of its fills judged, each type of the defaults' trees
-//! expanded once with nothing passed over, and kept as the greatest index of a refused default,
-//! which every later fill compares its count of written arguments with: linear in the distinct
-//! types of the defaults. Nothing recurses, and every table is keyed by the model's ids.
+//! report. [`Derived`] expands each type the fills derive and the occurrences of type aliases make
+//! once for the walk, however many share it, reading each of its arguments at most twice, and
+//! reads, for each type and count of written arguments, one kept answer for each slot its fill
+//! typed, which `Limits::max_substitutions` paid for when the instantiation phase filled them, and
+//! for each occurrence of an alias the one answer kept for its type. Who writes an alias's
+//! outermost type is found once for each alias, whatever the counts of arguments its uses write.
+//! The types occurrences have are one pass over the type occurrences, and one sort of each of two
+//! lists, which compares each distinct type by what it holds. Whether a definition's defaults are
+//! refused is found once for the walk, at the first of its fills judged, and kept as the greatest
+//! index of a refused default, which every later fill compares its count of written arguments with;
+//! whether the type an alias's definition writes is refused is kept by that type. Each type of
+//! their trees is expanded once with nothing passed over: linear in the distinct types they hold. A
+//! phase lists what the occurrences of aliases make once, and walks it again for each of its checks
+//! only once something they make has failed. Nothing recurses, and every table is keyed by the
+//! model's ids.
 
+use core::ops::Range;
 use std::{
   collections::{BTreeMap, BTreeSet},
   format,
@@ -139,9 +189,12 @@ use std::{
 use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
-  ApplicationId, DefId, DefKind, MemberId, MemberKind, Model, NamedTy, NamedTypeExpr, Resolution,
-  SourceMap, TyId, TyKind, TypeExprId, TypeExprKind, TypeParamRef, diagnostic::Excerpt, id::dense,
-  rules::one_of_in, types::TyCursor,
+  AliasTypeExpr, ApplicationId, DefId, DefKind, MemberId, MemberKind, Model, NamedTy,
+  NamedTypeExpr, Resolution, SourceMap, TyId, TyKind, TypeExprId, TypeExprKind, TypeParamRef,
+  diagnostic::Excerpt,
+  id::dense,
+  rules::one_of_in,
+  types::{TyCursor, unions::Sides},
 };
 
 /// A class of type a position takes.
@@ -177,10 +230,12 @@ pub(crate) enum Place {
   /// The whole type, written nullable, of a deprecated input field with no default, which takes a
   /// nullable type.
   DeprecatedInputField,
+  /// The whole type, written nullable, of a union member, which takes a nullable type.
+  UnionMember,
 }
 
 /// How many places there are: the witnesses a slot keeps.
-const PLACES: usize = 8;
+const PLACES: usize = 9;
 
 impl Place {
   /// Its index among the places.
@@ -194,6 +249,7 @@ impl Place {
       Self::OneOfField => 5,
       Self::DeprecatedArgument => 6,
       Self::DeprecatedInputField => 7,
+      Self::UnionMember => 8,
     }
   }
 
@@ -202,12 +258,12 @@ impl Place {
   const fn whole(self) -> bool {
     matches!(
       self,
-      Self::OneOfField | Self::DeprecatedArgument | Self::DeprecatedInputField
+      Self::OneOfField | Self::DeprecatedArgument | Self::DeprecatedInputField | Self::UnionMember
     )
   }
 
   /// Its bit in a set of places.
-  const fn bit(self) -> u8 {
+  const fn bit(self) -> u16 {
     1 << self.index()
   }
 }
@@ -227,8 +283,10 @@ pub(crate) struct Positions {
   /// For each slot, and each place in turn, the member whose type the place came from, when the
   /// root it came from is a member's type.
   origins: Vec<Option<MemberId>>,
-  /// For each slot, whether a value of its definition, an input object, holds a value of its
-  /// argument.
+  /// For each slot, the union member the place of one came from, when it stands there.
+  union_origins: Vec<Option<UnionMember>>,
+  /// For each slot, whether a value of its definition, an input object or a union, holds a value of
+  /// its argument.
   held: Vec<bool>,
   /// Each place that takes a nullable type that reached a collection's key or element, nullable,
   /// which stands in none of them.
@@ -238,6 +296,15 @@ pub(crate) struct Positions {
 /// Each place that takes a nullable type that reached a collection's key or element, nullable, by
 /// the slot and the place's index.
 type Forced = BTreeMap<ForcedKey, Mistake>;
+
+/// A member of a union, as it is written: what the place [`Place::UnionMember`] comes from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UnionMember {
+  /// The union.
+  pub(crate) union: DefId,
+  /// The member's occurrence.
+  pub(crate) occurrence: TypeExprId,
+}
 
 /// A place that takes a nullable type, at a slot: how [`Forced`] keys its mistakes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -257,6 +324,8 @@ pub(crate) struct Mistake {
   pub(crate) at: Location,
   /// The member whose type the place came from.
   pub(crate) member: Option<MemberId>,
+  /// The union member the place came from, for [`Place::UnionMember`].
+  pub(crate) union_member: Option<UnionMember>,
   /// Where that member applies `@deprecated`, its first, when it is a deprecated member with no
   /// default: kept when the member is looked at, so that no report reads its applications.
   pub(crate) deprecated: Option<Location>,
@@ -289,12 +358,14 @@ impl Positions {
     let Spreading {
       witnesses,
       members: origins,
+      union_origins,
       forced,
     } = graph.spread(&held);
     Self {
       base,
       witnesses,
       origins,
+      union_origins,
       held,
       forced,
     }
@@ -311,6 +382,13 @@ impl Positions {
     self.origins.get(at).copied().flatten()
   }
 
+  /// The union member whose whole type the type parameter `index` of `def` is, or is passed to a
+  /// parameter that is; `None` when it does not stand there.
+  pub(crate) fn union_origin(&self, def: DefId, index: u32) -> Option<UnionMember> {
+    let slot = slot(&self.base, def, index)?;
+    self.union_origins.get(slot as usize).copied().flatten()
+  }
+
   /// Where the type parameter `index` of `def` stands in `place`, in its own definition, or is
   /// passed to a parameter that does; `None` when it does not, or `def` has no such parameter.
   pub(crate) fn witness(&self, def: DefId, index: u32, place: Place) -> Option<Location> {
@@ -321,8 +399,9 @@ impl Positions {
     self.witnesses.get(at).copied().flatten()
   }
 
-  /// Whether a value of `def`, an input object, holds a value of its type parameter `index`'s
-  /// argument: what [`containment`] answers, which no place is. False for any other definition.
+  /// Whether a value of `def`, an input object or a union, holds a value of its type parameter
+  /// `index`'s argument: what [`containment`] answers, which no place is. False for any other
+  /// definition.
   pub(crate) fn holds(&self, def: DefId, index: u32) -> bool {
     slot(&self.base, def, index)
       .and_then(|slot: u32| self.held.get(slot as usize).copied())
@@ -369,36 +448,41 @@ fn key_slots(model: &Model, base: &[u32]) -> Vec<bool> {
 enum Step {
   /// To a type a value of it always holds: a list's element, a collection's argument.
   Always(u32),
-  /// To an argument of an input object, held when the input object's slot, the first, is.
+  /// To an argument of an input object or a union, held when the definition's slot, the first, is.
   If(HeldIf),
   /// To the slot of the type parameter it is.
   Param(u32),
 }
 
-/// A step to an argument of an input object: [`Step::If`]'s payload.
+/// A step to an argument of an input object or a union: [`Step::If`]'s payload.
 #[derive(Clone, Copy)]
 struct HeldIf {
   /// The argument's node.
   target: u32,
-  /// The input object's slot that holds it: the step is taken when the slot is held.
+  /// The definition's slot that holds it: the step is taken when the slot is held.
   slot: u32,
 }
 
-/// For each slot under `base`, whether a value of its definition, an input object of `model`,
-/// holds a value of its argument: whether the complete type of one of the definition's input
-/// fields, every contribution's, holds its type parameter, under lists, collections' arguments and
-/// the arguments of input objects at the slots that hold theirs, found the same way.
+/// For each slot under `base`, whether a value of its definition, an input object or a union of
+/// `model`, holds a value of its argument: whether the complete type of one of the input object's
+/// input fields, or of the union's members, every contribution's, holds its type parameter, under
+/// lists, collections' arguments and the arguments of input objects and unions at the slots that
+/// hold theirs, found the same way.
 ///
-/// A value holds what its input fields hold, and nothing else: a directive applied to the input
-/// object, and the arguments of that directive, are metadata, and give no value of the input object
-/// a value of anything. So it is no place, which says where a type parameter stands for the kind
-/// its arguments take: `input Empty<T> @tag<T> { n: Int }` holds no `T`, whatever `@tag`'s
-/// arguments do with its own.
+/// A value of an input object holds what its input fields hold, and one of a union what a member
+/// holds, and nothing else: a directive applied to either, and the arguments of that directive, are
+/// metadata, and give no value a value of anything. So it is no place, which says where a type
+/// parameter stands for the kind its arguments take: `input Empty<T> @tag<T> { n: Int }` holds no
+/// `T`, whatever `@tag`'s arguments do with its own.
 ///
-/// A worklist: the open types the input fields' complete types reach, each `TyId` once, each with
-/// the steps it leads by; a type is reached once, a slot held once, and a step to an argument of
-/// an input object is read once when its type is reached and once when its slot is held. Linear in
-/// the input fields and the open types they reach, with a logarithm for each lookup.
+/// What a union holds with no input object read is `UnionFacts::holds`'s: here a union's member
+/// can hold its parameter through an input object as well.
+///
+/// A worklist: the open types the input fields' and the members' complete types reach, each `TyId`
+/// once, each with the steps it leads by; a type is reached once, a slot held once, and a step to
+/// an argument of an input object or a union is read once when its type is reached and once when
+/// its slot is held. Linear in the input fields, the members and the open types they reach, with a
+/// logarithm for each lookup.
 fn containment(model: &Model, base: &[u32]) -> Vec<bool> {
   let slots = base.last().copied().unwrap_or(0) as usize;
   let mut held = vec![false; slots];
@@ -421,17 +505,29 @@ fn containment(model: &Model, base: &[u32]) -> Vec<bool> {
   };
   for def in model.defs() {
     let definition = model.def(def);
-    if definition.kind() != DefKind::InputObject {
-      continue;
-    }
-    for field in definition.input_fields() {
-      let Some(written) = model.member(field).ty() else {
-        continue;
-      };
-      if let Some(node) = node_of(&mut types, &mut stack, model.type_expr(written).ty()) {
-        roots.push(node);
+    match definition.kind() {
+      DefKind::InputObject => {
+        for field in definition.input_fields() {
+          let Some(written) = model.member(field).ty() else {
+            continue;
+          };
+          if let Some(node) = node_of(&mut types, &mut stack, model.type_expr(written).ty()) {
+            roots.push(node);
+          }
+        }
       }
+      DefKind::Union => {
+        for entry in definition.union_members() {
+          if let Some(node) = node_of(&mut types, &mut stack, model.type_expr(*entry).ty()) {
+            roots.push(node);
+          }
+        }
+      }
+      _ => {}
     }
+  }
+  if roots.is_empty() {
+    return held;
   }
   // Each open type's steps, once: the stack holds each type when it is first numbered.
   while let Some(ty) = stack.pop() {
@@ -451,13 +547,13 @@ fn containment(model: &Model, base: &[u32]) -> Vec<bool> {
       }
       TyKind::Named(NamedTy { def, args }) => {
         let definition = model.def(def);
-        let input = definition.kind() == DefKind::InputObject;
-        if definition.collection().is_some() || input {
+        let container = matches!(definition.kind(), DefKind::InputObject | DefKind::Union);
+        if definition.collection().is_some() || container {
           for (index, arg) in args.iter().enumerate() {
             let Some(to) = node_of(&mut types, &mut stack, *arg) else {
               continue;
             };
-            if !input {
+            if !container {
               steps.push((from, Step::Always(to)));
             } else if let Some(slot) = slot(base, def, dense(index)) {
               steps.push((from, Step::If(HeldIf { slot, target: to })));
@@ -469,7 +565,7 @@ fn containment(model: &Model, base: &[u32]) -> Vec<bool> {
     }
   }
   steps.sort_by_key(|step: &(u32, Step)| step.0);
-  // The steps to an argument of an input object, by the slot that holds it.
+  // The steps to an argument of an input object or a union, by the slot that holds it.
   let mut waits: Vec<(u32, u32, u32)> = steps
     .iter()
     .filter_map(|&(from, step): &(u32, Step)| match step {
@@ -525,9 +621,9 @@ fn containment(model: &Model, base: &[u32]) -> Vec<bool> {
 /// What [`containment`]'s worklist follows next.
 #[derive(Clone, Copy)]
 enum Event {
-  /// A type's node, reached from an input field.
+  /// A type's node, reached from an input field or a union member.
   Reached(u32),
-  /// A slot, which a value of its input object holds.
+  /// A slot, which a value of its definition holds.
   Held(u32),
 }
 
@@ -582,10 +678,12 @@ struct Seed {
   witness: Location,
   /// The member whose type the place came from, when one did.
   member: Option<MemberId>,
+  /// The union member the place came from, when one did.
+  union_member: Option<UnionMember>,
 }
 
-/// An open argument of a named type of an input object: from the type's node to the argument's,
-/// with the slot it is given to.
+/// An open argument of a named type of an input object or a union: from the type's node to the
+/// argument's, with the slot it is given to.
 #[derive(Clone, Copy)]
 struct Hold {
   /// The type's node.
@@ -613,6 +711,8 @@ struct Spreading {
   witnesses: Vec<Option<Location>>,
   /// The member each slot's places came from, a place at a time.
   members: Vec<Option<MemberId>>,
+  /// The union member each slot stands as, when it does.
+  union_origins: Vec<Option<UnionMember>>,
   /// The places that reached a collection's key or element, nullable.
   forced: Forced,
 }
@@ -631,7 +731,7 @@ struct Graph<'b> {
   /// leaves a slot, and whether it is flagged: one a place that is a member's whole type does not
   /// cross.
   edges: Vec<Edge>,
-  /// Each open argument of a named type of an input object: from the type's node to the
+  /// Each open argument of a named type of an input object or a union: from the type's node to the
   /// argument's, with the slot it is given to, which a value of the type holds a value of when
   /// [`containment`] says so.
   holds: Vec<Hold>,
@@ -662,7 +762,23 @@ impl Graph<'_> {
     }
     for entry in definition.union_members() {
       let occurrence = model.type_expr(*entry);
-      self.enter(model, occurrence.ty(), occurrence.location());
+      let at = occurrence.location();
+      let Some(node) = self.enter(model, occurrence.ty(), at) else {
+        continue;
+      };
+      let complete = model.ty(occurrence.ty());
+      if matches!(complete.kind(), TyKind::Param(_)) && !complete.non_null() {
+        self.seeds.push(Seed {
+          node,
+          place: Place::UnionMember,
+          witness: at,
+          member: None,
+          union_member: Some(UnionMember {
+            union: def,
+            occurrence: *entry,
+          }),
+        });
+      }
     }
     let one_of = one_of_in(model, sources, def);
     let members = definition
@@ -716,6 +832,7 @@ impl Graph<'_> {
       place,
       witness: at,
       member: Some(member),
+      union_member: None,
     });
     // A field's argument is what an operation sets.
     if place == Place::Argument {
@@ -734,6 +851,7 @@ impl Graph<'_> {
         place: Place::OneOfField,
         witness: at,
         member: Some(member),
+        union_member: None,
       });
     }
     // A deprecated member a caller may leave out, which a non-null argument would make required.
@@ -764,6 +882,7 @@ impl Graph<'_> {
       place: required,
       witness: at,
       member: Some(member),
+      union_member: None,
     });
   }
 
@@ -862,14 +981,16 @@ impl Graph<'_> {
           // An enum hides its arguments: it takes no type parameter, as the generic-enum rule
           // says.
           if definition.kind() != DefKind::Enum {
-            let input = definition.kind() == DefKind::InputObject;
+            let union = definition.kind() == DefKind::Union;
+            let container = union || definition.kind() == DefKind::InputObject;
             for (index, arg) in args.iter().enumerate() {
               let Some(to) = self.open(model, *arg, at) else {
                 continue;
               };
-              // A value of a collection holds its arguments, which stand where it stands; a value
-              // of any other scalar holds nothing.
-              if collection {
+              let holds = collection || (union && model.unions().holds(def, dense(index)));
+              // A value of a collection holds its arguments, and one of a union those its members
+              // hold, which stand where it stands; a value of any other scalar holds nothing.
+              if holds {
                 self.edges.push(Edge {
                   from,
                   to,
@@ -885,7 +1006,7 @@ impl Graph<'_> {
                   at,
                   flagged: false,
                 });
-                if input {
+                if container {
                   self.holds.push(Hold {
                     from,
                     to,
@@ -937,6 +1058,7 @@ impl Graph<'_> {
       gained: vec![0; nodes],
       witnesses: vec![None; size],
       origins: vec![None; size],
+      union_origins: vec![None; self.slots as usize],
       forced: BTreeMap::new(),
       queue: Vec::new(),
     };
@@ -952,12 +1074,14 @@ impl Graph<'_> {
         place: Place::Operation,
         witness: at,
         member: None,
+        union_member: None,
       });
       spread.drain();
     }
     Spreading {
       witnesses: spread.witnesses,
       members: spread.origins,
+      union_origins: spread.union_origins,
       forced: spread.forced,
     }
   }
@@ -971,20 +1095,23 @@ struct Spread<'e> {
   slots: u32,
   /// The edges, by their source.
   edges: &'e [Edge],
-  /// The arguments of named types of input objects, by the type's node, each with its slot.
+  /// The arguments of named types of input objects and unions, by the type's node, each with its
+  /// slot.
   holds: &'e [Hold],
-  /// For each slot, whether a value of its input object holds a value of its argument.
+  /// For each slot, whether a value of its input object or union holds a value of its argument.
   held: &'e [bool],
   /// For each slot, whether it is a collection's key or element.
   keys: &'e [bool],
   /// Where each member that gives a deprecated member's place applies `@deprecated`.
   deprecated: &'e BTreeMap<MemberId, Location>,
   /// For each node, the places it gained, a bit for each.
-  gained: Vec<u8>,
+  gained: Vec<u16>,
   /// For each slot, and each place in turn, the witness it gained the place with.
   witnesses: Vec<Option<Location>>,
   /// For each slot, and each place in turn, the member the place came from, when one did.
   origins: Vec<Option<MemberId>>,
+  /// For each slot, the union member the place of one came from, when it gained it.
+  union_origins: Vec<Option<UnionMember>>,
   /// Each place that takes a nullable type that reached a collection's key or element, nullable.
   forced: Forced,
   /// The nodes that gained a place and have not passed it on, with the witness they gained it
@@ -1005,6 +1132,7 @@ impl Spread<'_> {
       place,
       witness: at,
       member: origin,
+      union_member,
     }: Seed,
   ) {
     let Some(gained) = self.gained.get_mut(node as usize) else {
@@ -1024,6 +1152,7 @@ impl Spread<'_> {
         Mistake {
           at,
           member: origin,
+          union_member,
           deprecated,
         },
       );
@@ -1040,20 +1169,26 @@ impl Spread<'_> {
       if let Some(from) = self.origins.get_mut(index) {
         *from = origin;
       }
+      if place == Place::UnionMember
+        && let Some(from) = self.union_origins.get_mut(node as usize)
+      {
+        *from = union_member;
+      }
     }
     self.queue.push(Seed {
       node,
       place,
       witness: at,
       member: origin,
+      union_member,
     });
   }
 
   /// Passes every queued place along each edge out of its node, until none is left: but a place
   /// that stands only as a member's whole type not along a flagged edge, from a list to its
-  /// element, from a collection to an argument, or from a type parameter's type written non-null
-  /// to its slot; and what an operation's argument reaches, from a named type of an input object
-  /// to each of its arguments a value of it holds.
+  /// element, from a collection or union to an argument, or from a type parameter's type written
+  /// non-null to its slot; and what an operation's argument reaches, from a named type of an input
+  /// object or union to each of its arguments a value of it holds.
   fn drain(&mut self) {
     let edges = self.edges;
     let holds = self.holds;
@@ -1063,6 +1198,7 @@ impl Spread<'_> {
       place,
       witness: at,
       member: origin,
+      union_member,
     }) = self.queue.pop()
     {
       for &Edge {
@@ -1082,6 +1218,7 @@ impl Spread<'_> {
           place,
           witness,
           member: origin,
+          union_member,
         });
       }
       if place != Place::Operation {
@@ -1099,6 +1236,7 @@ impl Spread<'_> {
             place,
             witness: at,
             member: origin,
+            union_member,
           });
         }
       }
@@ -1107,10 +1245,22 @@ impl Spread<'_> {
 }
 
 /// The run of `sorted`, sorted by `source`, whose source is `node`.
-fn run<T>(sorted: &[T], node: u32, source: fn(&T) -> u32) -> &[T] {
+pub(crate) fn run<T>(sorted: &[T], node: u32, source: fn(&T) -> u32) -> &[T] {
   let from = sorted.partition_point(|item: &T| source(item) < node);
   let to = sorted.partition_point(|item: &T| source(item) <= node);
   sorted.get(from..to).unwrap_or(&[])
+}
+
+/// What the way down from a type that does not fit a class passes: the outermost of the containers
+/// between the type and what does not fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Through {
+  /// Nothing but lists: it is the type itself, or under them alone.
+  Direct,
+  /// An argument of a collection.
+  Collection,
+  /// An argument of a union.
+  Union,
 }
 
 /// The first step of the way down from a type that does not fit a class to the type under it that
@@ -1123,6 +1273,9 @@ enum Under {
   Element,
   /// A collection's argument at this index does not fit, the first of them that does not.
   Argument(u32),
+  /// A union's argument at this index, of those a value of it holds, does not fit, the first of
+  /// them that does not.
+  UnionArg(u32),
 }
 
 /// Where a type does not fit a class, as [`Fits`] keeps it: the first step of the way down to the
@@ -1135,23 +1288,23 @@ struct Way {
   /// The definition of the type at the way's end, which does not fit: an object, an interface, a
   /// union or an input object.
   leaf: DefId,
-  /// Whether the way passes an argument of a collection.
-  nested: bool,
+  /// What the way passes.
+  through: Through,
 }
 
 /// A type that does not fit a class, as [`Fits::misfit`] reads it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Misfit {
-  /// The definition of the type that does not fit, under the lists and the collections' arguments
-  /// that hold it: an object, an interface, a union or an input object.
+  /// The definition of the type that does not fit, under the lists, collections' arguments and
+  /// unions' arguments that hold it: an object, an interface, a union or an input object.
   pub(crate) leaf: DefId,
-  /// Whether it lies under an argument of a collection.
-  pub(crate) nested: bool,
+  /// What it lies under.
+  pub(crate) through: Through,
   /// The deepest of the written occurrences handed in and nested in it that writes the way to it,
   /// when one is handed in.
   pub(crate) at: Option<TypeExprId>,
-  /// The collection, and the index of its type parameter, whose slot the way leaves the written
-  /// occurrences by: a slot the occurrence does not write, which its default fills.
+  /// The collection or union, and the index of its type parameter, whose slot the way leaves the
+  /// written occurrences by: a slot the occurrence does not write, which its default fills.
   pub(crate) filled: Option<TypeParamRef>,
 }
 
@@ -1160,8 +1313,8 @@ enum Check {
   /// Its answer, `None` when it fits: made from its own type's way where the tree stops writing
   /// the way there.
   Answer(Option<Misfit>),
-  /// The child it writes on the way, and whether the step down to it passes an argument of a
-  /// collection: its answer is made from the child's.
+  /// The child it writes on the way, and what the step down to it passes: its answer is made from
+  /// the child's.
   Child(ChildStep),
 }
 
@@ -1169,8 +1322,8 @@ enum Check {
 struct ChildStep {
   /// The child.
   child: TypeExprId,
-  /// Whether the step down to it passes an argument of a collection.
-  through_collection: bool,
+  /// What the step down to it passes.
+  through: Through,
 }
 
 /// Whether types fit classes, each type and class judged once, and where, under each written
@@ -1199,8 +1352,8 @@ pub(crate) struct Fits {
   answered: BTreeMap<(TypeExprId, Class), Option<Misfit>>,
   /// The types still to judge, each with whether its children were pushed above it.
   stack: Vec<Visit>,
-  /// The occurrences whose answers wait for their child's, outermost first, each with whether the
-  /// step down from it passes an argument of a collection.
+  /// The occurrences whose answers wait for their child's, outermost first, each with what the step
+  /// down from it passes.
   waiting: Vec<Waiting>,
 }
 
@@ -1218,8 +1371,8 @@ struct Visit {
 struct Waiting {
   /// The occurrence.
   occurrence: TypeExprId,
-  /// Whether the step down from it passes an argument of a collection.
-  through_collection: bool,
+  /// What the step down from it passes.
+  through: Through,
 }
 
 impl Fits {
@@ -1247,7 +1400,7 @@ impl Fits {
       Some(occurrence) => self.answer(model, occurrence, class),
       None => Some(Misfit {
         leaf: way.leaf,
-        nested: way.nested,
+        through: way.through,
         at: None,
         filled: None,
       }),
@@ -1279,13 +1432,10 @@ impl Fits {
           self.answered.insert((at, class), answer);
           break answer;
         }
-        Check::Child(ChildStep {
-          child,
-          through_collection: argument,
-        }) => {
+        Check::Child(ChildStep { child, through }) => {
           self.waiting.push(Waiting {
             occurrence: at,
-            through_collection: argument,
+            through,
           });
           at = child;
         }
@@ -1294,11 +1444,15 @@ impl Fits {
     // Up again, the deepest first, each answer from its child's.
     while let Some(Waiting {
       occurrence: parent,
-      through_collection: argument,
+      through,
     }) = self.waiting.pop()
     {
       answer = answer.map(|below: Misfit| Misfit {
-        nested: below.nested || argument,
+        through: if through != Through::Direct {
+          through
+        } else {
+          below.through
+        },
         ..below
       });
       self.answered.insert((parent, class), answer);
@@ -1321,14 +1475,19 @@ impl Fits {
         TypeExprKind::List(element) => {
           return Check::Child(ChildStep {
             child: element,
-            through_collection: false,
+            through: Through::Direct,
           });
         }
         // The tree writes no list where the way goes down one.
         _ => None,
       },
-      (Under::Argument(index), TyKind::Named(NamedTy { def, args })) => {
-        // The way down a collection goes to one of its arguments.
+      (Under::Argument(index) | Under::UnionArg(index), TyKind::Named(NamedTy { def, args })) => {
+        // The way down a collection or a union goes to one of its arguments.
+        let through = if matches!(way.under, Under::UnionArg(_)) {
+          Through::Union
+        } else {
+          Through::Collection
+        };
         if args.get(index as usize).is_none() {
           return Check::Answer(None);
         }
@@ -1336,13 +1495,20 @@ impl Fits {
           TypeExprKind::Named(NamedTypeExpr { args: given, .. }) => {
             given.get(index as usize).copied()
           }
+          // An alias writes arguments to the alias, not to the expanded definition: the way stops
+          // at the alias occurrence and is not filled from a default of the expanded definition.
+          TypeExprKind::Alias(_) => {
+            return Check::Answer(Some(Misfit {
+              leaf: way.leaf,
+              through: way.through,
+              at: Some(occurrence),
+              filled: None,
+            }));
+          }
           _ => None,
         };
         if let Some(child) = child {
-          return Check::Child(ChildStep {
-            child,
-            through_collection: true,
-          });
+          return Check::Child(ChildStep { child, through });
         }
         // A slot the occurrence leaves to its default: the way leaves the tree here.
         Some(TypeParamRef { def, index })
@@ -1352,7 +1518,7 @@ impl Fits {
     };
     Check::Answer(Some(Misfit {
       leaf: way.leaf,
-      nested: way.nested,
+      through: way.through,
       at: Some(occurrence),
       filled,
     }))
@@ -1416,9 +1582,47 @@ impl Fits {
               self.kept(*arg, class).map(|below: Way| Way {
                 under: Under::Argument(dense(index)),
                 leaf: below.leaf,
-                nested: true,
+                through: Through::Collection,
               })
             })
+        }
+        TyKind::Named(NamedTy { def, args }) if model.def(def).kind() == DefKind::Union => {
+          let facts = model.unions();
+          if facts.cycle(def).is_some() {
+            // It is never flattened, and is refused where it closes its cycle.
+            None
+          } else if facts.refuses(def).refuses(class) {
+            Some(itself(def))
+          } else {
+            let held = |&(index, _): &(usize, &TyId)| facts.holds(def, dense(index));
+            if !pushed && !args.is_empty() {
+              self.stack.push(Visit {
+                ty: next,
+                expanded: true,
+              });
+              self
+                .stack
+                .extend(args.iter().enumerate().rev().filter(held).map(
+                  |(_, arg): (usize, &TyId)| Visit {
+                    ty: *arg,
+                    expanded: false,
+                  },
+                ));
+              continue;
+            }
+            // The first argument, in order, that a value of it holds and that does not fit.
+            args
+              .iter()
+              .enumerate()
+              .filter(held)
+              .find_map(|(index, arg): (usize, &TyId)| {
+                self.kept(*arg, class).map(|below: Way| Way {
+                  under: Under::UnionArg(dense(index)),
+                  leaf: below.leaf,
+                  through: Through::Union,
+                })
+              })
+          }
         }
         TyKind::Named(NamedTy { def, .. }) => leaf(def, model.def(def).kind(), class),
         TyKind::Param(_) | TyKind::Unresolved => None,
@@ -1435,18 +1639,19 @@ impl Fits {
   }
 }
 
-/// The way down from a type of `def`, a definition of `kind` that is no collection, to what does
-/// not fit `class`: the type itself, or `None` when it fits.
+/// The way down from a type of `def`, a definition of `kind` that is no collection and no union, to
+/// what does not fit `class`: the type itself, or `None` when it fits.
 fn leaf(def: DefId, kind: DefKind, class: Class) -> Option<Way> {
-  let refused = match class {
-    Class::Output => kind == DefKind::InputObject,
-    Class::Input => matches!(kind, DefKind::Object | DefKind::Interface | DefKind::Union),
-  };
-  refused.then_some(Way {
+  Sides::of(kind).refuses(class).then(|| itself(def))
+}
+
+/// The way down from a type of `def` that does not fit itself.
+const fn itself(def: DefId) -> Way {
+  Way {
     under: Under::Itself,
     leaf: def,
-    nested: false,
-  })
+    through: Through::Direct,
+  }
 }
 
 /// A type that a fill derives and a rule refuses: what [`Derived::verdict`] answers.
@@ -1467,15 +1672,88 @@ type Failure<V> = (TyId, V);
 /// How [`Derived`] looks under a type, which keeps each answer by the type and the look.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Look {
-  /// Under what a fill derives: a type the program writes is passed over with what it holds, being
-  /// judged where it is written.
+  /// Under what a fill derives, and, for a rule, what a type an occurrence makes holds: a type an
+  /// occurrence has as its own is passed over with what it holds, being judged there.
   Fill,
-  /// Under a default's complete type: nothing is passed over, the default being written itself.
+  /// Under a type as a definition writes it, a default's or the one its alias's uses make: nothing
+  /// is passed over, the type being written itself.
   Default,
+  /// At the type an occurrence of a type alias makes: judged, whatever other occurrence has it.
+  /// What it holds is then looked under as `Fill`, by a rule, or as `Held`, by a phase.
+  Expansion,
+  /// Under what a type an occurrence makes holds, for a phase. A type another occurrence of a type
+  /// alias makes is passed over with what it holds, being judged there. A type a named occurrence
+  /// has as its own is judged there too, and what it holds is looked under all the same: a phase
+  /// judges what a default fills at a closed occurrence alone, and not where the definition grows,
+  /// so a named occurrence can leave such a type, at any depth of its own, to nobody.
+  Held,
+}
+
+/// Who writes the outermost type of what the occurrences of a type alias expand to: its aliased
+/// type, or, while that is a bare type parameter of the alias, what the parameter is given.
+#[derive(Clone, Copy)]
+struct Origin {
+  /// The occurrence that writes it for a use that gives none of the parameters on the way; `None`
+  /// when the defaults on the way lead back to one another, and fill nothing.
+  writer: Option<TypeExprId>,
+  /// The least index of those parameters, `u32::MAX` when there is none: a use that writes more
+  /// arguments than this writes that type itself, in an argument.
+  least: u32,
+}
+
+/// The origin of each type alias asked about, each found once.
+#[derive(Default)]
+struct Origins {
+  /// Each, by its alias.
+  kept: BTreeMap<DefId, Origin>,
+}
+
+impl Origins {
+  /// The type, as `alias`'s definition writes it, of what an occurrence of `alias`, of `model`,
+  /// with `written` arguments makes; `None` when it makes nothing, another occurrence writing its
+  /// type whole: an argument of its own, or one of the definition's whose type names no parameter.
+  fn made(&mut self, model: &Model, alias: DefId, written: u32) -> Option<TyId> {
+    let Origin { writer, least } = self.of(model, alias);
+    // The way is one chain of parameters, and the first of them the use writes ends it at an
+    // argument: there is one exactly when the least of them is written.
+    if least < written {
+      return None;
+    }
+    let open = model.type_expr(writer?).ty();
+    (!model.ty(open).is_closed()).then_some(open)
+  }
+
+  /// The origin of `alias`, of `model`, kept. A bare parameter is told by its type, so that one an
+  /// identity alias wraps is one too.
+  fn of(&mut self, model: &Model, alias: DefId) -> Origin {
+    if let Some(kept) = self.kept.get(&alias) {
+      return *kept;
+    }
+    let mut found = Origin {
+      writer: model.def(alias).aliased(),
+      least: u32::MAX,
+    };
+    // Each turn passes one parameter, so a longer way is a cycle of defaults, which fills nothing.
+    let mut turns = model.def(alias).type_params().len();
+    while let Some(at) = found.writer
+      && let TyKind::Param(param) = model.ty(model.type_expr(at).ty()).kind()
+    {
+      found.least = found.least.min(param.index());
+      found.writer = if turns == 0 {
+        None
+      } else {
+        model.type_param_default(alias, param.index())
+      };
+      turns = turns.saturating_sub(1);
+    }
+    self.kept.insert(alias, found);
+    found
+  }
 }
 
 /// A rule's verdicts on what the slots an occurrence leaves to their defaults derive, each type and
-/// count of written arguments judged once.
+/// count of written arguments judged once, and on what the occurrences of type aliases make, each
+/// type judged once.
 ///
 /// A rule keeps one for its walk and resets it in `begin`: what it holds is keyed by the model's
 /// ids, and what it answers for a type and a count is the same whatever the walk met before.
@@ -1495,32 +1773,41 @@ enum Look {
 /// since the default is refused where it is written; and a dependency's refused default is the
 /// dependency's mistake, as every type a dependency writes is judged where it is written.
 ///
-/// Its work is linear in the distinct types the fills derive, the distinct types of the defaults
-/// and the occurrences that ask. The first failure under a type, the type itself and then what it
-/// holds, in order, is the same whichever fill derives the type and whichever occurrence asks: a
-/// type the program writes is passed over wherever it is met, the arguments an occurrence writes
-/// among them, so no answer depends on the occurrence. So each type's answer is kept by its id for
-/// the walk, and each type is expanded once, each of its arguments read at most twice, however
-/// many fills share it: a shared subtree is never walked again for another outer fill. An
-/// occurrence then reads one kept answer for each slot it leaves out, slots its fill typed and
-/// `Limits::max_substitutions` paid for, and its own answer is kept by its type and count of
-/// written arguments. What the program writes is one pass over the type occurrences, sorted, at the
-/// first fill judged. Whether a definition's defaults are refused is found at the first of its
-/// fills judged, and kept by the definition as the greatest index of a refused default, which
-/// every later fill compares its count of written arguments with. Whether the rule refuses a type
-/// or a type it holds is the type's alone, so each type of the defaults' trees is looked under
-/// once for the walk, nothing passed over, its answer kept by its id, whichever default holds it.
+/// An occurrence of a type alias is judged for the types it makes, as the header says: the
+/// outermost one, whatever other occurrence has it, then what that one holds, looked under as what
+/// a fill derives is. It says nothing when the rule refuses that outermost type as the alias's
+/// definition writes it.
+///
+/// Its work is linear in the distinct types the fills derive and the occurrences of type aliases
+/// make, the distinct types the defaults and the aliased types write, and the occurrences that ask.
+/// The first failure under a type, the type itself and then what it holds, in order, is the same
+/// whichever fill derives the type and whichever occurrence asks: a type an occurrence has as its
+/// own is passed over wherever it is met, whatever the `!` of either, the types of an occurrence's
+/// own arguments among them, so no answer depends on the occurrence. So each type's answer is kept
+/// by its id for the walk, and each type is expanded once, each of its arguments read at most
+/// twice, however many fills and expansions share it: a shared subtree is never walked again for
+/// another. An occurrence then reads one kept answer for each slot it leaves out, slots its fill
+/// typed and `Limits::max_substitutions` paid for, and its own answer is kept by its type and count
+/// of written arguments; an occurrence of an alias reads the answer kept for its type. The types
+/// occurrences have are one pass over the type occurrences, sorted, at the first asked about; who
+/// writes an alias's outermost type is found once for each alias. Whether a definition's defaults
+/// are refused is found at the first of its fills judged, and kept by the definition as the
+/// greatest index of a refused default, which every later fill compares its count of written
+/// arguments with. Whether the rule refuses a type or a type it holds is the type's alone, so each
+/// type of the defaults' and the aliased types' trees is looked under once for the walk, nothing
+/// passed over, its answer kept by its id, whichever holds it.
 pub(crate) struct Derived<V> {
   /// Each type and count of written arguments judged, with the first failure found.
   judged: BTreeMap<Filled, Option<Fill<V>>>,
+  /// Who writes the outermost type of each type alias's expansion.
+  origins: Origins,
   /// Each type looked under, and how, with the first failure under it.
   under: BTreeMap<(TyId, Look), Option<Failure<V>>>,
   /// Each definition a fill of which was judged, with the greatest index of its type parameters
   /// whose default the rule refuses, or `None` when it refuses none.
   refused: BTreeMap<DefId, Option<u32>>,
-  /// Every named type of a definition that has type parameters that the program writes, sorted
-  /// and each once, read at the first fill judged.
-  written: Option<Vec<TyId>>,
+  /// The types occurrences have as their own: read the first time one is asked about.
+  owned: Option<Owned>,
   /// The types being looked under, each with the index of the next of its arguments to read.
   stack: Vec<TyCursor>,
 }
@@ -1529,23 +1816,80 @@ impl<V> Default for Derived<V> {
   fn default() -> Self {
     Self {
       judged: BTreeMap::new(),
+      origins: Origins::default(),
       under: BTreeMap::new(),
       refused: BTreeMap::new(),
-      written: None,
+      owned: None,
       stack: Vec::new(),
     }
   }
+}
+
+impl<V> Derived<V> {
+  /// A walk over occurrences whose own types are `owned`: one of a phase's checks, over
+  /// [`Expansions`]'.
+  fn over(owned: Owned) -> Self {
+    Self {
+      owned: Some(owned),
+      ..Self::default()
+    }
+  }
+}
+
+/// An occurrence of a type alias, as a phase's walk asks about it.
+#[derive(Clone, Copy)]
+pub(crate) struct AliasUse {
+  /// The alias.
+  pub(crate) alias: DefId,
+  /// The occurrence's type.
+  pub(crate) ty: TyId,
+  /// How many arguments it writes.
+  pub(crate) written: u32,
+}
+
+/// An instantiation that a bare path makes where it stands for an interface's value or a union's:
+/// written there, though no occurrence of the table is.
+#[derive(Clone, Copy)]
+pub(crate) struct PathType {
+  /// Where the path that makes it first is written.
+  pub(crate) at: Location,
+  /// Its definition, a generic one.
+  pub(crate) def: DefId,
+  /// It, closed, in the nullness it has there.
+  pub(crate) ty: TyId,
+  /// How many of its type arguments are written: none for a definition's own name, where each is a
+  /// default's fill, and all for what an alias makes.
+  pub(crate) written: u32,
+}
+
+/// A bare path that stands for an interface's value or a union's, and makes an instantiation.
+#[derive(Clone, Copy)]
+pub(crate) struct PathUse {
+  /// Where it is written.
+  pub(crate) at: Location,
+  /// Its type.
+  pub(crate) ty: TyId,
+  /// What it names.
+  pub(crate) names: PathName,
+}
+
+/// What a [`PathUse`] names.
+#[derive(Clone, Copy)]
+pub(crate) enum PathName {
+  /// This generic definition: the path makes its type alone.
+  Named(DefId),
+  /// This type alias: the path is an occurrence of it with no type argument written.
+  Alias(DefId),
 }
 
 impl<V: Copy> Derived<V> {
   /// The first failure, by `judge`, the rule's own verdict on one type, among what the slots
   /// `written` and after of `ty`, of `model`, derive: an occurrence of `ty` that writes `written`
   /// arguments leaves those slots to their defaults. For each slot in order, the first failure
-  /// under its argument: a type an occurrence of the program writes, one the occurrence writes
-  /// among them, is passed over with what it holds, and each other named type of a definition that
-  /// has type parameters is judged, then what it holds. `None` when none fails, and when one of
-  /// those slots is filled from a default `judge` refuses, whose mistake is reported where it is
-  /// written.
+  /// under its argument: a type an occurrence of the program has as its own is passed over with
+  /// what it holds, and each other named type of a definition that has type parameters is judged,
+  /// then what it holds. `None` when none fails, and when one of those slots is filled from a
+  /// default `judge` refuses, whose mistake is reported where it is written.
   pub(crate) fn verdict(
     &mut self,
     model: &Model,
@@ -1576,6 +1920,69 @@ impl<V: Copy> Derived<V> {
       }
     }
     self.judged.insert(key, found);
+    found
+  }
+
+  /// The first failure, by `judge`, among the types an occurrence of the type alias `alias`, of
+  /// `model`, that writes the arguments `written` and has the type `ty` makes: `ty`, then what it
+  /// holds, in order, down to the next type an occurrence has as its own. `None` when none fails;
+  /// when the occurrence makes nothing, an argument of its own or a closed type of the alias's
+  /// definition being its whole type; and when `judge` refuses the type it makes as the definition
+  /// writes it, a mistake reported there, which each use would repeat.
+  pub(crate) fn alias_verdict(
+    &mut self,
+    model: &Model,
+    alias: DefId,
+    ty: TyId,
+    written: &[TypeExprId],
+    mut judge: impl FnMut(TyId) -> Option<V>,
+  ) -> Option<(TyId, V)> {
+    let open = self.origins.made(model, alias, dense(written.len()))?;
+    // A refused default alone silences nothing: the expansion may discard it, and it may leave its
+    // mistake to this very use. What the definition writes here is part of what the use makes.
+    if self.under(model, open, Look::Default, &mut judge).is_some() {
+      return None;
+    }
+    self.whole(model, ty, Look::Fill, &mut judge)
+  }
+
+  /// The first failure, by `judge`, among the types the occurrence `of` of a type alias, of
+  /// `model`, makes, for a phase: its type, then each type that holds, in order and at any depth,
+  /// that no named occurrence has as its own, down to the next type an occurrence of an alias
+  /// makes. `None` when none fails, and when the occurrence makes nothing, as
+  /// [`alias_verdict`](Self::alias_verdict) says. What the alias's definition writes silences
+  /// nothing here: a phase judges an instantiation, and a definition's is open.
+  pub(crate) fn expansion(
+    &mut self,
+    model: &Model,
+    of: AliasUse,
+    mut judge: impl FnMut(TyId) -> Option<V>,
+  ) -> Option<(TyId, V)> {
+    self.origins.made(model, of.alias, of.written)?;
+    self.whole(model, of.ty, Look::Held, &mut judge)
+  }
+
+  /// The first failure, by `judge`, of `ty`, of `model`, a type an occurrence makes: itself, then
+  /// under each type it holds, in order, looked under by `held`, which is one for the whole walk.
+  /// Kept for the walk by the type, whichever occurrence makes it.
+  fn whole(
+    &mut self,
+    model: &Model,
+    ty: TyId,
+    held: Look,
+    judge: &mut impl FnMut(TyId) -> Option<V>,
+  ) -> Option<Failure<V>> {
+    let key = (ty, Look::Expansion);
+    if let Some(kept) = self.under.get(&key) {
+      return *kept;
+    }
+    let found = match self.settle(model, ty, Look::Expansion, &mut *judge) {
+      Some(answer) => answer,
+      None => (0u32..)
+        .map_while(|index: u32| held_at(model, ty, index))
+        .find_map(|part: TyId| self.under(model, part, held, &mut *judge)),
+    };
+    self.under.insert(key, found);
     found
   }
 
@@ -1666,9 +2073,11 @@ impl<V: Copy> Derived<V> {
 
   /// What `ty`, of `model`, answers before what it holds is read, when it can, looked under by
   /// `look`: nothing for a type parameter, the unresolved type and a named type with no argument,
-  /// and, under a fill, for a type the program writes, which is judged where it is written; itself,
-  /// with `judge`'s verdict, for a named type of a definition that has type parameters that `judge`
-  /// refuses. `None` when what it holds is to read.
+  /// and for a type, a list among them, left whole to the occurrence that has it as its own,
+  /// whichever that is under a fill, and one of a type alias alone by a phase's look; itself, with
+  /// `judge`'s verdict, for a named type of a definition that has type parameters that `judge`
+  /// refuses, unless a phase's look finds that a named occurrence has it. `None` when what it holds
+  /// is to read.
   fn settle(
     &mut self,
     model: &Model,
@@ -1676,31 +2085,34 @@ impl<V: Copy> Derived<V> {
     look: Look,
     judge: &mut impl FnMut(TyId) -> Option<V>,
   ) -> Option<Option<Failure<V>>> {
+    // Whose a type is, is asked only where another type holds it.
+    let held = matches!(look, Look::Fill | Look::Held);
     match model.ty(ty).kind() {
       TyKind::Named(NamedTy { def, args }) => {
-        if look == Look::Fill && self.writes(model, ty) {
+        let made = held && self.owned(model).makes(model, ty);
+        let named = held && !made && self.owned(model).names(model, ty);
+        if made || (named && look == Look::Fill) {
           return Some(None);
         }
-        if model.def(def).type_params().next().is_some()
+        // Their count alone: a parameter reads its name, which a model still being written does not
+        // answer.
+        if !named
+          && model.def(def).type_params().len() != 0
           && let Some(verdict) = judge(ty)
         {
           return Some(Some((ty, verdict)));
         }
         if args.is_empty() { Some(None) } else { None }
       }
-      TyKind::List(_) => None,
+      TyKind::List(_) => (held && self.owned(model).makes(model, ty)).then_some(None),
       TyKind::Param(_) | TyKind::Unresolved => Some(None),
     }
   }
 
-  /// Whether the program `model` holds writes `ty`, as an occurrence's type or as an argument an
-  /// occurrence writes: what it writes is read the first time it is asked.
-  fn writes(&mut self, model: &Model, ty: TyId) -> bool {
-    self
-      .written
-      .get_or_insert_with(|| written_types(model))
-      .binary_search(&ty)
-      .is_ok()
+  /// The types the occurrences of `model` have as their own, read the first time they are asked
+  /// about.
+  fn owned(&mut self, model: &Model) -> &Owned {
+    self.owned.get_or_insert_with(|| Owned::of(model, 0))
   }
 }
 
@@ -1713,31 +2125,178 @@ fn held_at(model: &Model, ty: TyId, index: u32) -> Option<TyId> {
   }
 }
 
-/// Every named type of a definition that has type parameters that `model`'s program writes,
-/// sorted and each once: each type occurrence's type, every package's, open or closed, and each
-/// argument the occurrence writes, as its type has it, a collection's key being non-null there
-/// whatever is written. A closed one that is an instantiation `Model::instantiations` lists is
-/// among them.
-fn written_types(model: &Model) -> Vec<TyId> {
-  let mut written: Vec<TyId> = Vec::new();
-  for id in model.type_exprs() {
-    let occurrence = model.type_expr(id);
-    let TypeExprKind::Named(NamedTypeExpr { args: given, .. }) = occurrence.kind() else {
-      continue;
-    };
-    let ty = occurrence.ty();
-    let TyKind::Named(NamedTy { args, .. }) = model.ty(ty).kind() else {
-      continue;
-    };
-    if args.is_empty() {
-      continue;
+/// The types the occurrences of a program have as their own, whatever the `!` of each: two lists,
+/// each sorted by [`parts`], each type once.
+#[derive(Clone, Default)]
+struct Owned {
+  /// Each named occurrence's, when it has an argument, however many of them the occurrence writes.
+  named: Vec<TyId>,
+  /// Each type an occurrence of a type alias makes, a list among them. An occurrence that does not
+  /// make its type has that of another, an argument of its own or one the alias's definition
+  /// writes, and only that other can list it.
+  made: Vec<TyId>,
+}
+
+impl Owned {
+  /// Those of the occurrences of `model` written from source `from` on.
+  fn of(model: &Model, from: u32) -> Self {
+    let mut owned = Self::default();
+    let mut origins = Origins::default();
+    for id in model.type_exprs() {
+      let occurrence = model.type_expr(id);
+      if occurrence.location().source() < from {
+        continue;
+      }
+      let ty = occurrence.ty();
+      match occurrence.kind() {
+        TypeExprKind::Named(_) => {
+          if let TyKind::Named(NamedTy { args, .. }) = model.ty(ty).kind()
+            && !args.is_empty()
+          {
+            owned.named.push(ty);
+          }
+        }
+        TypeExprKind::Alias(AliasTypeExpr { def, args }) => {
+          if origins.made(model, def, dense(args.len())).is_some() {
+            owned.made.push(ty);
+          }
+        }
+        TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => {}
+      }
     }
-    written.push(ty);
-    written.extend(args.iter().take(given.len()).copied());
+    for types in [&mut owned.named, &mut owned.made] {
+      // By id first: a type many occurrences have is then compared by what it holds once.
+      types.sort_unstable();
+      types.dedup();
+      types.sort_unstable_by_key(|ty: &TyId| parts(model, *ty));
+      types.dedup_by_key(|ty: &mut TyId| parts(model, *ty));
+    }
+    owned
   }
-  written.sort_unstable();
-  written.dedup();
-  written
+
+  /// Whether a named occurrence has `ty`, of `model`, as its own type.
+  fn names(&self, model: &Model, ty: TyId) -> bool {
+    listed(model, &self.named, ty)
+  }
+
+  /// Whether an occurrence of a type alias makes `ty`, of `model`.
+  fn makes(&self, model: &Model, ty: TyId) -> bool {
+    listed(model, &self.made, ty)
+  }
+}
+
+/// Whether `types`, one of [`Owned`]'s lists, holds `ty`, of `model`, whatever the `!` of either.
+fn listed(model: &Model, types: &[TyId], ty: TyId) -> bool {
+  let wanted = parts(model, ty);
+  types
+    .binary_search_by_key(&wanted, |own: &TyId| parts(model, *own))
+    .is_ok()
+}
+
+/// What tells `ty`, of `model`, from another type, but for its own `!`: a named type's definition
+/// and arguments, or a list's element.
+fn parts(model: &Model, ty: TyId) -> (Option<DefId>, Option<TyId>, &[TyId]) {
+  match model.ty(ty).kind() {
+    TyKind::Named(NamedTy { def, args }) => (Some(def), None, args),
+    TyKind::List(element) => (None, Some(element), &[]),
+    TyKind::Param(_) | TyKind::Unresolved => (None, None, &[]),
+  }
+}
+
+/// An instantiation of a generic definition that an occurrence of a type alias makes.
+#[derive(Clone, Copy)]
+pub(crate) struct Expanded {
+  /// The first occurrence that makes it, in id order.
+  occurrence: TypeExprId,
+  /// Its definition.
+  pub(crate) def: DefId,
+  /// It, open or closed, in the nullness it has there.
+  pub(crate) ty: TyId,
+}
+
+/// What the occurrences of type aliases make, for the phases that judge an instantiation with state
+/// of their own: read once, each instantiation once.
+///
+/// A phase judges each where the first occurrence that makes it stands, as it judges an
+/// instantiation an occurrence writes, and reports it at each occurrence that makes it. To report,
+/// it asks a [`walk`](Self::walk), one for each of its checks, so that the first failure of one
+/// hides none of another's; and it asks only once something an occurrence makes has failed, so that
+/// a program the phase accepts pays for the listing and the verdicts alone.
+#[derive(Default)]
+pub(crate) struct Expansions {
+  /// The types occurrences have as their own, which a check's walk leaves to them.
+  owned: Owned,
+  /// Each instantiation, by its occurrence.
+  list: Vec<Expanded>,
+}
+
+impl Expansions {
+  /// Those of the occurrences `model` holds written from source `from` on. Nothing is read when
+  /// `model` holds no type alias.
+  ///
+  /// It reads no name, so a model still being written serves, once every occurrence has its type.
+  pub(crate) fn of(model: &Model, from: u32) -> Self {
+    if !model.has_aliases() {
+      return Self::default();
+    }
+    let mut made = Self {
+      owned: Owned::of(model, from),
+      list: Vec::new(),
+    };
+    let mut walk: Derived<()> = made.walk();
+    for id in model.type_exprs() {
+      let occurrence = model.type_expr(id);
+      let TypeExprKind::Alias(AliasTypeExpr { def: alias, args }) = occurrence.kind() else {
+        continue;
+      };
+      if occurrence.location().source() < from {
+        continue;
+      }
+      let of = AliasUse {
+        alias,
+        ty: occurrence.ty(),
+        written: dense(args.len()),
+      };
+      // The walk asks about each type once, whichever occurrences make it, and nothing fails.
+      walk.expansion(model, of, |ty: TyId| {
+        if let TyKind::Named(NamedTy { def, .. }) = model.ty(ty).kind() {
+          made.list.push(Expanded {
+            occurrence: id,
+            def,
+            ty,
+          });
+        }
+        None
+      });
+    }
+    made
+  }
+
+  /// Where the instantiations that `occurrence` is the first to make lie.
+  pub(crate) fn first_at(&self, occurrence: TypeExprId) -> Range<usize> {
+    let from = self
+      .list
+      .partition_point(|made: &Expanded| made.occurrence < occurrence);
+    let to = self
+      .list
+      .partition_point(|made: &Expanded| made.occurrence <= occurrence);
+    from..to
+  }
+
+  /// The instantiation at `at`.
+  pub(crate) fn get(&self, at: usize) -> Option<Expanded> {
+    self.list.get(at).copied()
+  }
+
+  /// How many there are.
+  pub(crate) fn len(&self) -> usize {
+    self.list.len()
+  }
+
+  /// A walk for one check.
+  pub(crate) fn walk<V>(&self) -> Derived<V> {
+    Derived::over(self.owned.clone())
+  }
 }
 
 /// Who takes what an occurrence or an application is refused for, and where to say so: what a rule
@@ -1770,13 +2329,14 @@ pub(crate) struct DerivedFill {
 }
 
 /// Who takes the argument at `slot` of the type `ty`, of `model`, of an occurrence or an
-/// application that writes the type arguments `written` and is written at `whole`; or, when
-/// `derived` is the slot of `ty` a default fills and the type that fill derives, the argument at
-/// `slot` of that type. A directive is named with its `@`.
+/// application that writes the type arguments `written` (or `None` when `ty` comes from expanding
+/// a type alias) and is written at `whole`; or, when `derived` is the slot of `ty` a default fills
+/// and the type that fill derives, the argument at `slot` of that type. A directive is named with
+/// its `@`.
 pub(crate) fn taking(
   model: &Model,
   ty: TyId,
-  written: &[TypeExprId],
+  written: Option<&[TypeExprId]>,
   whole: Location,
   slot: u32,
   derived: Option<DerivedFill>,
@@ -1796,25 +2356,35 @@ pub(crate) fn taking(
   }) = derived
   else {
     let argument = *args.get(slot as usize)?;
-    return Some(match written.get(slot as usize) {
-      Some(given) => Taking {
-        def,
-        slot,
-        argument,
-        lead: format!("`{sign}{definition}` takes"),
-        at: model.type_expr(*given).location(),
-        filled: None,
-      },
+    return Some(match written {
       None => Taking {
         def,
         slot,
         argument,
-        lead: format!(
-          "`{sign}{definition}` takes, from the default of `{}`,",
-          Excerpt(parameter(model, def, slot).as_bytes())
-        ),
+        lead: format!("`{sign}{definition}` takes"),
         at: whole,
-        filled: default_of(model, def, slot),
+        filled: None,
+      },
+      Some(written) => match written.get(slot as usize) {
+        Some(given) => Taking {
+          def,
+          slot,
+          argument,
+          lead: format!("`{sign}{definition}` takes"),
+          at: model.type_expr(*given).location(),
+          filled: None,
+        },
+        None => Taking {
+          def,
+          slot,
+          argument,
+          lead: format!(
+            "`{sign}{definition}` takes, from the default of `{}`,",
+            Excerpt(parameter(model, def, slot).as_bytes())
+          ),
+          at: whole,
+          filled: default_of(model, def, slot),
+        },
       },
     });
   };
@@ -1849,6 +2419,8 @@ pub(crate) fn named(kind: DefKind) -> &'static str {
     DefKind::Scalar => "the scalar",
     DefKind::Enum => "the enum",
     DefKind::Directive => "the directive",
+    DefKind::Constant => "the constant",
+    DefKind::Alias => "the type alias",
   }
 }
 
@@ -1872,3 +2444,6 @@ pub(crate) fn parameter(model: &Model, def: DefId, index: u32) -> &str {
     None => "",
   }
 }
+
+#[cfg(test)]
+mod tests;

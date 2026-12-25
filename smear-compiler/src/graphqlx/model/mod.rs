@@ -30,8 +30,8 @@ pub(crate) use build::{
 };
 pub(crate) use def::Rank;
 pub use def::{
-  Collection, Contribution, Contributions, Def, DefKind, DirectiveLocation, Extern, Externs,
-  IntPrimitive, Origin, Primitive, TypeBound, TypeParam, TypeParams,
+  Collection, Constant, Contribution, Contributions, Def, DefKind, DirectiveLocation, Extern,
+  Externs, IntPrimitive, Origin, Primitive, TypeBound, TypeParam, TypeParams,
 };
 pub use member::{Member, MemberKind};
 pub use module::{Module, ModuleKind};
@@ -40,10 +40,12 @@ pub(crate) use satisfy::{Keys, Steps};
 pub use schema::{Builtins, Root, RootOperation, Schema};
 pub(crate) use table::Run;
 pub use ty::{
-  NamedTy, NamedTypeExpr, Path, PathRoot, Ty, TyKind, TypeExpr, TypeExprKind, TypeParamRef,
+  AliasTypeExpr, NamedTy, NamedTypeExpr, Path, PathRoot, Ty, TyKind, TypeExpr, TypeExprKind,
+  TypeParamRef,
 };
 pub use value::{
-  EnumValueRef, FloatValue, IntValue, Literal, LiteralKind, ObjectEntry, Value, ValueKind,
+  BinaryExpr, BinaryOp, ConstantUse, EnumValueRef, Expr, FloatValue, IntValue, Literal,
+  LiteralKind, ObjectEntry, UnaryExpr, UnaryOp, Value, ValueKind, VariantValue,
 };
 
 use super::{
@@ -53,6 +55,7 @@ use super::{
   },
   package::{IntegerProvider, Layout, Tier},
   set::ROOT,
+  types::unions::UnionFacts,
 };
 use table::{
   AliasRow, ApplicationRow, BuiltinsRow, ContributionRow, DefRow, ExternRow, FloatRow, IntRow,
@@ -127,9 +130,13 @@ pub struct Model {
   value_items: Vec<ValueId>,
   map_entries: Vec<(ValueId, ValueId)>,
   object_entries: Vec<ObjectEntry>,
+  /// Every value of an interface or of a union, indexed by the `payload` of its row.
+  variants: Vec<VariantValue>,
   ints: Vec<IntRow>,
   floats: Vec<FloatRow>,
   literals: Vec<LiteralRow>,
+  /// Expressions attached to values that were written as more than a literal.
+  exprs: Vec<Expr>,
   /// Every integer's magnitude, little-endian, and every byte string's bytes: the byte pool.
   magnitudes: Vec<u8>,
 
@@ -151,6 +158,11 @@ pub struct Model {
   /// Every other spelling the model keeps: package names, descriptions, strings, literals and
   /// extern texts. The text arena.
   text: String,
+  /// Whether the model holds any type alias definition or alias occurrence.
+  has_aliases: bool,
+  /// What each union is, found once every occurrence had its type: nothing, for a model finished
+  /// before that and for one built by hand.
+  unions: UnionFacts,
 }
 
 /// Which kind of package a package is.
@@ -197,9 +209,11 @@ impl Model {
       value_items: Vec::new(),
       map_entries: Vec::new(),
       object_entries: Vec::new(),
+      variants: Vec::new(),
       ints: Vec::new(),
       floats: Vec::new(),
       literals: Vec::new(),
+      exprs: Vec::new(),
       magnitudes: Vec::new(),
       applications: Vec::new(),
       application_type_args: Vec::new(),
@@ -211,6 +225,8 @@ impl Model {
       spans: Vec::new(),
       paths: Vec::new(),
       text: String::new(),
+      has_aliases: false,
+      unions: UnionFacts::default(),
     }
   }
 
@@ -244,8 +260,20 @@ impl Model {
     PackageId::new(dense(ROOT))
   }
 
-  /// How many members, type occurrences, values and applications it holds: the tables its public
-  /// views answer no whole range of.
+  /// Whether the model holds any type alias definition or alias occurrence.
+  #[inline]
+  pub(crate) const fn has_aliases(&self) -> bool {
+    self.has_aliases
+  }
+
+  /// What each union of the model is, once the type services found it, after instantiation.
+  #[inline]
+  pub(crate) const fn unions(&self) -> &UnionFacts {
+    &self.unions
+  }
+
+  /// How many members, type occurrences, values, applications and types it holds: the tables its
+  /// public views answer no whole range of.
   #[cfg(feature = "test-support")]
   pub(crate) fn counts(&self) -> Counts {
     Counts {
@@ -253,6 +281,8 @@ impl Model {
       type_exprs: dense(self.type_exprs.len()),
       values: dense(self.values.len()),
       applications: dense(self.applications.len()),
+      types: dense(self.tys.len()),
+      ty_args: dense(self.ty_args.len()),
     }
   }
 
@@ -261,10 +291,22 @@ impl Model {
   pub(crate) fn text_len(&self) -> usize {
     self.text.len()
   }
+
+  /// How many integer records the model's integer table holds.
+  #[cfg(feature = "test-support")]
+  pub(crate) fn int_count(&self) -> usize {
+    self.ints.len()
+  }
+
+  /// How many bytes the model's integer magnitude pool holds.
+  #[cfg(feature = "test-support")]
+  pub(crate) fn magnitudes_len(&self) -> usize {
+    self.magnitudes.len()
+  }
 }
 
-/// How many members, type occurrences, values and applications a model holds: the lengths of the
-/// four tables whose ids the public model answers no whole range of.
+/// How many members, type occurrences, values, applications and types a model holds: the lengths of
+/// the five tables whose ids the public model answers no whole range of.
 ///
 /// Public only in the test-support door, which `smear`'s integration tests read it through.
 #[cfg(feature = "test-support")]
@@ -278,6 +320,10 @@ pub struct Counts {
   pub values: u32,
   /// How many directive applications.
   pub applications: u32,
+  /// How many types.
+  pub types: u32,
+  /// How many type arguments its types hold, together: the length of their pool.
+  pub ty_args: u32,
 }
 
 /// One package of the model.
@@ -380,6 +426,7 @@ const _: () = {
   let _ = assert_send_sync::<PackageInfo<'static>>;
   let _ = assert_send_sync::<Module<'static>>;
   let _ = assert_send_sync::<Def<'static>>;
+  let _ = assert_send_sync::<Constant<'static>>;
   let _ = assert_send_sync::<Contribution<'static>>;
   let _ = assert_send_sync::<Contributions<'static>>;
   let _ = assert_send_sync::<TypeParam<'static>>;
@@ -391,12 +438,19 @@ const _: () = {
   let _ = assert_send_sync::<TypeExpr<'static>>;
   let _ = assert_send_sync::<TypeExprKind<'static>>;
   let _ = assert_send_sync::<NamedTypeExpr<'static>>;
+  let _ = assert_send_sync::<AliasTypeExpr<'static>>;
   let _ = assert_send_sync::<Ty<'static>>;
   let _ = assert_send_sync::<TyKind<'static>>;
   let _ = assert_send_sync::<NamedTy<'static>>;
   let _ = assert_send_sync::<Path<'static>>;
   let _ = assert_send_sync::<Value<'static>>;
   let _ = assert_send_sync::<ValueKind<'static>>;
+  let _ = assert_send_sync::<Expr>;
+  let _ = assert_send_sync::<ConstantUse>;
+  let _ = assert_send_sync::<UnaryExpr>;
+  let _ = assert_send_sync::<BinaryExpr>;
+  let _ = assert_send_sync::<UnaryOp>;
+  let _ = assert_send_sync::<BinaryOp>;
   let _ = assert_send_sync::<IntValue<'static>>;
   let _ = assert_send_sync::<FloatValue<'static>>;
   let _ = assert_send_sync::<Literal<'static>>;
