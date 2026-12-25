@@ -163,6 +163,27 @@ fn input_after_our_close() {
 }
 
 #[test]
+fn a_pong_follows_our_close_and_not_the_clients() {
+  let mut harness = Harness::acked(Options::new());
+  harness.shutdown(10_000);
+  harness.feed(&ws_frame(true, 9, b"before"));
+  assert_eq!(
+    harness.ws_frames(),
+    [closes(1_001), Frame::Pong(b"before".to_vec())]
+  );
+  assert_eq!(harness.transport(), TransportState::Draining);
+
+  let mut rest = ws_frame(true, 8, &1_001_u16.to_be_bytes());
+  rest.extend(ws_frame(true, 9, b"after"));
+  harness.feed(&rest);
+  assert!(harness.ws_frames().is_empty());
+  assert_eq!(harness.transport(), TransportState::CloseAfterFlush);
+  assert!(!harness.read_buffer_open());
+  assert!(harness.finished());
+  assert_eq!(closed(&harness), [1_001]);
+}
+
+#[test]
 fn a_socket_that_reads_nothing() {
   let mut held = Harness::acked(Options::new());
   held.set_ack(Ack::Hold);
