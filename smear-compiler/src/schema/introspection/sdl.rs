@@ -58,16 +58,9 @@
 
 use std::{string::String, vec::Vec};
 
-use tokora::{Parse as _, Parser};
-
 use smear_parser::graphql::{
-  GraphQL,
-  ast::{
-    ConstInputValue, TypeDefinition, TypeSystemDefinition, TypeSystemDefinitionOrExtension,
-    TypeSystemDocument,
-  },
-  error::GraphqlErrors,
-  syntactic::{GraphqlLexer, type_system_document},
+  ast::{ConstInputValue, TypeDefinition, TypeSystemDefinition, TypeSystemDefinitionOrExtension},
+  syntactic::{self, type_system_document},
 };
 
 use super::{
@@ -804,15 +797,7 @@ fn read_default_value<R>(
   read: impl FnOnce(&ConstInputValue<&str>) -> R,
 ) -> Option<R> {
   let probe = std::format!("input P{{f:T={default}}}");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(&probe)
-  .ok()?;
+  let document = syntactic::parse::<str, _>(type_system_document, &probe).ok()?;
 
   let definitions: &[_] = document.definitions();
   let [TypeSystemDefinitionOrExtension::Definition(described)] = definitions else {

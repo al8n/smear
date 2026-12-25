@@ -219,15 +219,7 @@
 //!
 //! ```
 //! use graphql_proto::{Executor, Extensions, Leaf, Node, Values};
-//! # use smear_parser::{
-//! #   graphql::{
-//! #     GraphQL,
-//! #     ast::{ExecutableDocument, TypeSystemDocument},
-//! #     error::GraphqlErrors,
-//! #     syntactic::{GraphqlLexer, executable_document, type_system_document},
-//! #   },
-//! #   lexer::tokora::{Parse as _, Parser},
-//! # };
+//! # use smear_parser::graphql::syntactic::{self, executable_document, type_system_document};
 //! # use smear_compiler::schema::Schema;
 //!
 //! // Draft §6's `extensions`, held where every reader can reach it. §6 asks only that it be a map
@@ -268,17 +260,11 @@
 //! }
 //!
 //! # let schema = Schema::build(
-//! #   &Parser::with_parser::<GraphqlLexer<'_, str>, TypeSystemDocument<&str>, GraphqlErrors<&str>, _, GraphQL>(
-//! #     type_system_document,
-//! #   )
-//! #   .parse_str("type Query { greeting: String }")
+//! #   &syntactic::parse(type_system_document, "type Query { greeting: String }")
 //! #   .expect("the SDL parses"),
 //! # )
 //! # .expect("the SDL is a schema");
-//! # let document = Parser::with_parser::<GraphqlLexer<'_, str>, ExecutableDocument<&str>, GraphqlErrors<&str>, _, GraphQL>(
-//! #   executable_document,
-//! # )
-//! # .parse_str("{ greeting }")
+//! # let document = syntactic::parse(executable_document, "{ greeting }")
 //! # .expect("the query parses");
 //! let mut space = Space {
 //!   request_extensions: vec![("com.example.locale".to_owned(), "en-GB".to_owned())],
@@ -328,15 +314,7 @@
 //!
 //! ```
 //! use graphql_proto::{Executor, Extensions, Leaf, Node, Values};
-//! use smear_parser::{
-//!   graphql::{
-//!     GraphQL,
-//!     ast::{ExecutableDocument, TypeSystemDocument},
-//!     error::GraphqlErrors,
-//!     syntactic::{GraphqlLexer, executable_document, type_system_document},
-//!   },
-//!   lexer::tokora::{Parse as _, Parser},
-//! };
+//! use smear_parser::graphql::syntactic::{self, executable_document, type_system_document};
 //! use smear_compiler::schema::Schema;
 //!
 //! // The driver's value representation, and the space that interprets it.
@@ -382,18 +360,12 @@
 //! }
 //!
 //! let schema = Schema::build(
-//!   &Parser::with_parser::<GraphqlLexer<'_, str>, TypeSystemDocument<&str>, GraphqlErrors<&str>, _, GraphQL>(
-//!     type_system_document,
-//!   )
-//!   .parse_str("type Query { greeting: String }")
+//!   &syntactic::parse(type_system_document, "type Query { greeting: String }")
 //!   .expect("the SDL parses"),
 //! )
 //! .expect("the SDL is a schema");
 //!
-//! let document = Parser::with_parser::<GraphqlLexer<'_, str>, ExecutableDocument<&str>, GraphqlErrors<&str>, _, GraphQL>(
-//!   executable_document,
-//! )
-//! .parse_str("{ greeting }")
+//! let document = syntactic::parse(executable_document, "{ greeting }")
 //! .expect("the query parses");
 //!
 //! let mut space = Space;

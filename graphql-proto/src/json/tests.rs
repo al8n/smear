@@ -583,15 +583,10 @@ fn the_index_agrees_with_the_prefix_walk_it_replaced() {
 use core::fmt;
 
 use smear_compiler::schema::Schema;
-use smear_lexer::{
-  limits::SyntacticLimits,
-  tokora::{Parse as _, Parser},
-};
+use smear_lexer::limits::SyntacticLimits;
 use smear_parser::graphql::{
-  GraphQL,
-  ast::{ExecutableDocument, TypeSystemDocument},
-  error::GraphqlErrors,
-  syntactic::{GraphqlLexer, executable_document, type_system_document},
+  ast::ExecutableDocument,
+  syntactic::{self, executable_document, type_system_document},
 };
 
 use super::{response::visited, write_response_with};
@@ -657,14 +652,11 @@ impl Values for Space {
 /// objects is a chain of `{` in the document: it is the limit that decides how deep a response the
 /// rest of the stack will admit, so a gate about depth has to be the thing that sets it.
 fn parse_executable(query: &str, nesting: usize) -> Result<ExecutableDocument<&str>, ()> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str_with_state(query, SyntacticLimits::with_max_nesting_depth(nesting))
+  syntactic::parse_with(
+    executable_document,
+    query,
+    SyntacticLimits::with_max_nesting_depth(nesting),
+  )
   .map_err(|_| ())
 }
 
@@ -679,14 +671,11 @@ fn run<T>(
   mut resolve: impl FnMut(&str) -> Option<Cell>,
   take: impl FnOnce(&Response<'_, Cell>) -> T,
 ) -> T {
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str_with_state(sdl, SyntacticLimits::with_max_nesting_depth(nesting))
+  let schema_document = syntactic::parse_with(
+    type_system_document,
+    sdl,
+    SyntacticLimits::with_max_nesting_depth(nesting),
+  )
   .expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
   let document = parse_executable(query, nesting).expect("the query parses");

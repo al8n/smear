@@ -55,18 +55,13 @@
 //! that ran every member at once.
 
 use smear_compiler::schema::{MAX_FIELD_ARGUMENTS, Schema};
-use smear_parser::{
-  graphql::{
-    GraphQL,
-    ast::{
-      Argument, ArgumentList, Described, Directive, Directives, ExecutableDefinition,
-      ExecutableDocument, Field, InputValue, Name, OperationDefinition, Selection, SelectionSet,
-      TypeSystemDocument, VariableValue,
-    },
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
+use smear_parser::graphql::{
+  ast::{
+    Argument, ArgumentList, Described, Directive, Directives, ExecutableDefinition,
+    ExecutableDocument, Field, InputValue, Name, OperationDefinition, Selection, SelectionSet,
+    VariableValue,
   },
-  lexer::tokora::{Parse as _, Parser},
+  syntactic::{self, executable_document, type_system_document},
 };
 
 use crate::{
@@ -155,25 +150,9 @@ fn compile(query: &str) -> (Schema, ExecutableDocument<&str>) {
 }
 
 fn compile_against<'q>(sdl: &str, query: &'q str) -> (Schema, ExecutableDocument<&'q str>) {
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, sdl).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(query)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, query).expect("the query parses");
   (schema, document)
 }
 
@@ -5492,15 +5471,7 @@ fn the_declared_factor_is_bounded_at_the_schema_and_not_at_the_ledger() {
   }
 
   fn build(sdl: &str) -> Result<Schema, smear_compiler::schema::SchemaErrors> {
-    let document = Parser::with_parser::<
-      GraphqlLexer<'_, str>,
-      TypeSystemDocument<&str>,
-      GraphqlErrors<&str>,
-      _,
-      GraphQL,
-    >(type_system_document)
-    .parse_str(sdl)
-    .expect("the SDL parses");
+    let document = syntactic::parse(type_system_document, sdl).expect("the SDL parses");
     Schema::build(&document)
   }
 
@@ -5570,14 +5541,10 @@ mod owned_support {
 
   use bytes_1::Bytes;
   use smear_compiler::schema::{DefaultValue, Schema};
-  use smear_parser::{
-    graphql::{
-      GraphQL, Syntactic,
-      ast::{ExecutableDocument, InputValue, TypeSystemDocument},
-      error::GraphqlErrors,
-      syntactic::{GraphqlLexer, executable_document, type_system_document},
-    },
-    lexer::tokora::{Parse as _, Parser},
+  use smear_parser::graphql::{
+    Syntactic,
+    ast::{ExecutableDocument, InputValue},
+    syntactic::{self, executable_document, type_system_document},
   };
   use tokora::{span::AsSpan, utils::IntoComponents as _};
 
@@ -5604,28 +5571,12 @@ mod owned_support {
   }
 
   pub(super) fn build_schema(sdl: &str) -> Arc<Schema> {
-    let doc = Parser::with_parser::<
-      GraphqlLexer<'_, str>,
-      TypeSystemDocument<&str>,
-      GraphqlErrors<&str>,
-      _,
-      GraphQL,
-    >(type_system_document)
-    .parse_str(sdl)
-    .expect("the SDL parses");
+    let doc = syntactic::parse(type_system_document, sdl).expect("the SDL parses");
     Arc::new(Schema::build(&doc).expect("the SDL builds"))
   }
 
   pub(super) fn parse_str_doc(source: &'static str) -> ExecutableDocument<&'static str> {
-    Parser::with_parser::<
-      GraphqlLexer<'_, str>,
-      ExecutableDocument<&str>,
-      GraphqlErrors<&str>,
-      _,
-      GraphQL,
-    >(executable_document)
-    .parse_str(source)
-    .expect("the query parses")
+    syntactic::parse(executable_document, source).expect("the query parses")
   }
 
   pub(super) fn parse_bytes_doc(source: &Bytes) -> ExecutableDocument<Bytes> {

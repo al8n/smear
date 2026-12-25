@@ -36,12 +36,9 @@ use smear::{
     Analysis, Diagnostic, Layout, Limits, Options, Package, SourceFile, Tier, analyze,
   },
   diagnostic::Diagnose,
-  lexer::tokora::{Parse as _, Parser},
   parser::graphql::{
-    GraphQL,
     ast::TypeSystemDocument,
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, type_system_document},
+    syntactic::{self, type_system_document},
   },
   validator::schema::{Schema, SchemaError, SchemaErrorKind},
 };
@@ -137,15 +134,7 @@ fn analyzed(text: &[u8], limits: &Limits) -> Analysis {
 
 /// `sdl` read by GraphQL's type-system parser: `None` when it refuses it.
 fn parse(sdl: &str) -> Option<TypeSystemDocument<&str>> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .ok()
+  syntactic::parse(type_system_document, sdl).ok()
 }
 
 /// How many of `codes` are each of the nine.

@@ -24,14 +24,9 @@ use bytes_1::Bytes;
 use hipstr_0_8::HipStr;
 use packvec_0_1::Vec as PackBytes;
 use smear_compiler::schema::Schema;
-use smear_parser::{
-  graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
-  },
-  lexer::tokora::{Parse as _, Parser},
+use smear_parser::graphql::{
+  ast::ExecutableDocument,
+  syntactic::{self, executable_document, type_system_document},
 };
 use tokora::SimpleSpan;
 
@@ -49,15 +44,8 @@ const QUERY: &str = "{ a } query Q { a }";
 
 /// A schema built from SDL, in an `Arc` of its own.
 pub(super) fn schema() -> Arc<Schema> {
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str("type Query { a: Int }")
-  .expect("the SDL parses");
+  let document =
+    syntactic::parse(type_system_document, "type Query { a: Int }").expect("the SDL parses");
   Arc::new(Schema::build(&document).expect("the SDL is a schema"))
 }
 
@@ -72,15 +60,7 @@ pub(super) fn document<S>() -> Arc<ExecutableDocument<S>> {
 
 /// [`QUERY`], parsed.
 fn parsed() -> ExecutableDocument<&'static str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(QUERY)
-  .expect("the query parses")
+  syntactic::parse(executable_document, QUERY).expect("the query parses")
 }
 
 /// Moves `value` by value through a call: a typed move, which Stacked Borrows retags.

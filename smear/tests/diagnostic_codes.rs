@@ -41,15 +41,11 @@ use std::{path::PathBuf, string::String, vec::Vec};
 
 use smear::{
   diagnostic::{Diagnose, DiagnoseExt, Severity},
-  lexer::{
-    SyntaxErrorKind,
-    tokora::{Parse as _, Parser},
-  },
+  lexer::SyntaxErrorKind,
   parser::graphql::{
-    GraphQL,
     ast::{ExecutableDocument, TypeSystemDocument},
-    error::{GraphqlError, GraphqlErrors},
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
+    error::GraphqlError,
+    syntactic::{self, executable_document, type_system_document},
   },
   validator::{
     Budget, Collect, Diagnostic, Rule, RuleSet, Schema, SchemaError, SchemaErrorKind, Scratch,
@@ -72,27 +68,13 @@ use corpus::{FIXTURES, SCHEMA, SCHEMA_FIXTURES};
 // ---------------------------------------------------------------------------------------------
 
 fn parse_sdl(sdl: &str) -> TypeSystemDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}\n---\n{sdl}"))
+  syntactic::parse(type_system_document, sdl)
+    .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}\n---\n{sdl}"))
 }
 
 fn parse_query(source: &str) -> ExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .unwrap_or_else(|errors| panic!("fixture query does not parse: {errors:?}\n---\n{source}"))
+  syntactic::parse(executable_document, source)
+    .unwrap_or_else(|errors| panic!("fixture query does not parse: {errors:?}\n---\n{source}"))
 }
 
 fn refused(sdl: &str) -> Vec<SchemaError> {
@@ -104,18 +86,11 @@ fn refused(sdl: &str) -> Vec<SchemaError> {
 
 /// The first error a query that does not parse is refused with.
 fn syntax_error(source: &str) -> GraphqlError<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .expect_err("the fixture does not parse")
-  .into_iter()
-  .next()
-  .expect("a refused parse reports an error")
+  syntactic::parse(executable_document, source)
+    .expect_err("the fixture does not parse")
+    .into_iter()
+    .next()
+    .expect("a refused parse reports an error")
 }
 
 fn built(sdl: &str) -> Schema {

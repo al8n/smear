@@ -50,12 +50,9 @@
 use std::collections::BTreeSet;
 
 use smear::{
-  lexer::tokora::{Parse as _, Parser},
   parser::graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, InputValue, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
+    ast::{ExecutableDocument, InputValue},
+    syntactic::{self, executable_document, type_system_document},
   },
   proto::{Argument, ArgumentSource, Executor, Leaf, Node, Values},
   validator::{Budget, First, Schema, Scratch, validate_executable},
@@ -368,25 +365,9 @@ fn run(case: &Case) -> Outcome {
 }
 
 fn compile<'q>(sdl: &str, query: &'q str) -> (Schema, ExecutableDocument<&'q str>) {
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, sdl).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(query)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, query).expect("the query parses");
   (schema, document)
 }
 

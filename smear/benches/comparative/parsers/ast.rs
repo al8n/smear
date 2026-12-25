@@ -18,45 +18,27 @@ macro_rules! timed {
 
 mod smear_ast {
   use smear::parser::graphql::{
-    GraphQL,
     ast::{
       ExecutableDefinition, ExecutableDocument, OperationDefinition, Selection, SelectionSet,
       TypeDefinition, TypeExtension, TypeSystemDefinition, TypeSystemDefinitionOrExtension,
       TypeSystemDocument, TypeSystemExtension,
     },
     error::GraphqlErrors,
-    syntactic::GraphqlLexer,
+    syntactic,
   };
-  use tokora::{Parse, Parser};
 
   use super::{Counts, black_box};
 
   fn executable_document<'inp>(
     source: &'inp str,
   ) -> Result<ExecutableDocument<&'inp str>, GraphqlErrors<&'inp str>> {
-    Parser::with_parser::<
-      'inp,
-      GraphqlLexer<'inp, str>,
-      ExecutableDocument<&'inp str>,
-      GraphqlErrors<&'inp str>,
-      _,
-      GraphQL,
-    >(ExecutableDocument::<&str>::graphql)
-    .parse_str(source)
+    syntactic::parse(ExecutableDocument::<&str>::graphql, source)
   }
 
   fn type_system_document<'inp>(
     source: &'inp str,
   ) -> Result<TypeSystemDocument<&'inp str>, GraphqlErrors<&'inp str>> {
-    Parser::with_parser::<
-      'inp,
-      GraphqlLexer<'inp, str>,
-      TypeSystemDocument<&'inp str>,
-      GraphqlErrors<&'inp str>,
-      _,
-      GraphQL,
-    >(TypeSystemDocument::<&str>::graphql)
-    .parse_str(source)
+    syntactic::parse(TypeSystemDocument::<&str>::graphql, source)
   }
 
   timed!(executable, executable_document, Result::is_ok);

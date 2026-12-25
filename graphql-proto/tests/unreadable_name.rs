@@ -26,18 +26,13 @@
 
 use graphql_proto::{ArgumentSource, Executor, Kind, Leaf, Node, Segment, Values, variable_key};
 use smear_compiler::schema::Schema;
-use smear_parser::{
-  graphql::{
-    GraphQL,
-    ast::{
-      Alias, Argument, ArgumentList, Described, Directive, Directives, ExecutableDefinition,
-      ExecutableDocument, Field, InputValue, List, Name, Object, ObjectField, OperationDefinition,
-      Selection, SelectionSet, TypeSystemDocument, VariableValue,
-    },
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, type_system_document},
+use smear_parser::graphql::{
+  ast::{
+    Alias, Argument, ArgumentList, Described, Directive, Directives, ExecutableDefinition,
+    ExecutableDocument, Field, InputValue, List, Name, Object, ObjectField, OperationDefinition,
+    Selection, SelectionSet, VariableValue,
   },
-  lexer::tokora::{Parse as _, Parser},
+  syntactic::{self, type_system_document},
 };
 use tokora::SimpleSpan;
 
@@ -430,15 +425,7 @@ fn run(
 }
 
 fn schema() -> Schema {
-  let sdl = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let sdl = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   Schema::build(&sdl).expect("the SDL is a schema")
 }
 

@@ -46,13 +46,7 @@
 use std::{collections::BTreeSet, string::String, vec::Vec};
 
 use smear::{
-  lexer::tokora::{Parse as _, Parser},
-  parser::graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
-  },
+  parser::graphql::syntactic::{self, executable_document, type_system_document},
   validator::{Budget, Collect, Diagnostic, RuleSet, Schema, Scratch, validate_executable_with},
 };
 
@@ -193,29 +187,15 @@ fn blanked(source: &str, descriptions: &[&str]) -> String {
 }
 
 fn build(sdl: &str) -> Schema {
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}"));
+  let document = syntactic::parse(type_system_document, sdl)
+    .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}"));
   Schema::build(&document).unwrap_or_else(|errors| panic!("fixture SDL is not a schema:\n{errors}"))
 }
 
 /// The syntactic door: parse to an AST, validate the AST.
 fn syntactic<'a>(schema: &Schema, source: &'a str) -> Vec<Diagnostic<&'a str>> {
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .unwrap_or_else(|errors| panic!("the syntactic parser rejects it: {errors:?}\n---\n{source}"));
+  let document = syntactic::parse(executable_document, source)
+    .unwrap_or_else(|errors| panic!("the syntactic parser rejects it: {errors:?}\n---\n{source}"));
 
   let mut scratch = Scratch::new();
   let mut collected = Vec::new();

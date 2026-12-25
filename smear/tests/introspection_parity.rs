@@ -105,13 +105,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use smear::{
   json::write_response_with,
-  lexer::tokora::{Parse as _, Parser},
-  parser::graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
-  },
+  parser::graphql::syntactic::{self, executable_document, type_system_document},
   proto::{Executor, Leaf, Values},
   validator::Schema,
 };
@@ -419,25 +413,10 @@ impl Values for Nothing {
 
 /// `sdl` built, [`QUERY`] executed and written, and the `data` it wrote read back.
 fn smear_answer(sdl: &str) -> Value {
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, sdl).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(QUERY)
-  .expect("graphql-js's introspection query parses");
+  let document =
+    syntactic::parse(executable_document, QUERY).expect("graphql-js's introspection query parses");
 
   let mut nothing = Nothing;
   let mut executor = Executor::new(&schema, &document);

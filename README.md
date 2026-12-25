@@ -220,24 +220,9 @@ smear = { version = "0.0.1", features = ["validator"] }
 
 ```rust
 # #[cfg(all(any(feature = "std", feature = "alloc"), feature = "parser", feature = "graphql"))] {
-use smear::{
-  lexer::tokora::{Parse as _, Parser},
-  parser::graphql::{
-    GraphQL,
-    ast::ExecutableDocument,
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document},
-  },
-};
+use smear::parser::graphql::syntactic::{self, executable_document};
 
-let document = Parser::with_parser::<
-  GraphqlLexer<'_, str>,
-  ExecutableDocument<&str>,
-  GraphqlErrors<&str>,
-  _,
-  GraphQL,
->(executable_document)
-.parse_str("query Hero { hero { name } }")
+let document = syntactic::parse(executable_document, "query Hero { hero { name } }")
 .expect("the query parses");
 
 assert_eq!(document.definitions().len(), 1);
@@ -252,25 +237,15 @@ to the caller and are reused across requests — that is what makes the steady s
 ```rust
 # #[cfg(all(any(feature = "std", feature = "alloc"), feature = "validator"))] {
 use smear::{
-  lexer::tokora::{Parse as _, Parser},
-  parser::graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
-  },
+  parser::graphql::syntactic::{self, executable_document, type_system_document},
   validator::{Budget, First, Rule, Schema, Scratch, validate_executable},
 };
 
 let schema = Schema::build(
-  &Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str("type Query { hero: Character } interface Character { name: String! }")
+  &syntactic::parse(
+    type_system_document,
+    "type Query { hero: Character } interface Character { name: String! }",
+  )
   .expect("the SDL parses"),
 )
 .expect("the SDL is a schema");
@@ -278,14 +253,7 @@ let schema = Schema::build(
 let mut scratch = Scratch::new();
 let budget = Budget::default();
 
-let request = Parser::with_parser::<
-  GraphqlLexer<'_, str>,
-  ExecutableDocument<&str>,
-  GraphqlErrors<&str>,
-  _,
-  GraphQL,
->(executable_document)
-.parse_str("{ hero { title } }")
+let request = syntactic::parse(executable_document, "{ hero { title } }")
 .expect("the query parses");
 
 let mut sink = First::new();

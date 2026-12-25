@@ -128,13 +128,13 @@ mod graphql {
         syntactic::{SyntacticToken, SyntacticTokenKind},
       },
       limits::SyntacticLimits,
-      tokora::{Parse as _, Parser, SimpleSpan},
+      tokora::SimpleSpan,
     },
     parser::graphql::{
       GraphQL,
-      ast::Document,
       error::{ErrorData, Expectation, GraphqlError, GraphqlErrors},
-      syntactic::{GraphqlLexer, document},
+      syntactic as graphql_syntactic,
+      syntactic::document,
     },
   };
   use tokora::error::{MaybeTerminal, UnexpectedToken as TokUnexpectedToken};
@@ -143,11 +143,7 @@ mod graphql {
 
   /// Every refusal the syntactic document door reports for `src`.
   fn refusals(src: &str, limits: SyntacticLimits) -> GraphqlErrors<&str> {
-    Parser::with_parser::<GraphqlLexer<'_, str>, Document<&str>, GraphqlErrors<&str>, _, GraphQL>(
-      document,
-    )
-    .parse_str_with_state(src, limits)
-    .expect_err("the fixture does not parse")
+    graphql_syntactic::parse_with(document, src, limits).expect_err("the fixture does not parse")
   }
 
   /// The first refusal, at the default ceilings.
@@ -160,18 +156,11 @@ mod graphql {
 
   /// The first refusal over a byte source.
   fn refuse_bytes(src: &[u8]) -> GraphqlError<&[u8]> {
-    Parser::with_parser::<
-      GraphqlLexer<'_, [u8]>,
-      Document<&[u8]>,
-      GraphqlErrors<&[u8]>,
-      _,
-      GraphQL,
-    >(document)
-    .parse(src)
-    .expect_err("the fixture does not parse")
-    .into_iter()
-    .next()
-    .expect("a refused parse reports an error")
+    graphql_syntactic::parse::<[u8], _>(document, src)
+      .expect_err("the fixture does not parse")
+      .into_iter()
+      .next()
+      .expect("a refused parse reports an error")
   }
 
   /// Every kind a GraphQL document can be refused with, from a real input through the syntactic
@@ -576,14 +565,10 @@ mod graphql {
     };
 
     let refuse_value = |src: &'static str| {
-      Parser::with_parser::<
-        GraphqlLexer<'_, str>,
-        ConstInputValue<&'static str, i32>,
-        GraphqlErrors<&'static str>,
-        _,
-        GraphQL,
-      >(const_value::<_, _, i32>)
-      .parse_str(src)
+      graphql_syntactic::parse::<str, ConstInputValue<&'static str, i32>>(
+        const_value::<_, i32>,
+        src,
+      )
       .expect_err("the literal does not convert")
       .into_iter()
       .next()

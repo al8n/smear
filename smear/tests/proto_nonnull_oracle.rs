@@ -62,12 +62,9 @@
 use std::collections::BTreeSet;
 
 use smear::{
-  lexer::tokora::{Parse as _, Parser},
   parser::graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, InputValue, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
+    ast::InputValue,
+    syntactic::{self, executable_document, type_system_document},
   },
   proto::{ArgumentSource, Executor, Leaf, Node, Values},
   validator::Schema,
@@ -761,26 +758,12 @@ struct Outcome {
 }
 
 fn run(case: &Case) -> Outcome {
-  let sdl = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(case.sdl)
-  .expect("the ported SDL parses");
+  let sdl =
+    syntactic::parse::<str, _>(type_system_document, case.sdl).expect("the ported SDL parses");
   let schema = Schema::build(&sdl).expect("the ported SDL is a schema");
 
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(case.query)
-  .expect("the ported query parses");
+  let document =
+    syntactic::parse::<str, _>(executable_document, case.query).expect("the ported query parses");
 
   let mut space = Space {
     variables: case

@@ -85,10 +85,9 @@ use smear::{
   },
   parser::{
     graphql::{
-      GraphQL,
       ast::{ExecutableDocument, TypeSystemDocument},
-      error::GraphqlErrors,
-      syntactic::{GraphqlLexer, executable_document, type_system_document},
+      syntactic as graphql_syntactic,
+      syntactic::{executable_document, type_system_document},
     },
     graphqlx::{
       GraphQLx,
@@ -395,27 +394,13 @@ const EXECUTABLE_UNIT: &str =
 // ---------------------------------------------------------------------------------------------
 
 pub fn parse_sdl(sdl: &str) -> TypeSystemDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .unwrap_or_else(|errors| panic!("a perf corpus SDL does not parse: {errors:?}"))
+  graphql_syntactic::parse(type_system_document, sdl)
+    .unwrap_or_else(|errors| panic!("a perf corpus SDL does not parse: {errors:?}"))
 }
 
 pub fn parse_executable_document(source: &str) -> ExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .unwrap_or_else(|errors| panic!("a perf corpus document does not parse: {errors:?}"))
+  graphql_syntactic::parse(executable_document, source)
+    .unwrap_or_else(|errors| panic!("a perf corpus document does not parse: {errors:?}"))
 }
 
 /// `sdl` through GraphQLx's syntactic parser, at the root the analyzer's syntactic layer reads.

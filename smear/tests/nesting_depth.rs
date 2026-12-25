@@ -84,22 +84,10 @@ const DEEPEST_ACCEPTED: usize = MAX_NESTING_DEPTH - 1;
 #[cfg(feature = "graphql")]
 #[test]
 fn the_syntactic_door_reports_at_the_ceiling_instead_of_descending() {
-  use smear::{
-    lexer::tokora::{Parse as _, Parser},
-    parser::graphql::{
-      GraphQL,
-      ast::Document,
-      error::GraphqlErrors,
-      syntactic::{GraphqlLexer, document},
-    },
-  };
+  use smear::parser::graphql::{syntactic as graphql_syntactic, syntactic::document};
 
   fn parse(src: &str) -> bool {
-    Parser::with_parser::<GraphqlLexer<'_, str>, Document<&str>, GraphqlErrors<&str>, _, GraphQL>(
-      document,
-    )
-    .parse_str(src)
-    .is_ok()
+    graphql_syntactic::parse(document, src).is_ok()
   }
 
   assert!(
@@ -353,22 +341,10 @@ fn a_raised_ceiling_is_honoured_to_hard_max_and_clamped_above_it() {
 #[cfg(feature = "graphql")]
 #[test]
 fn deep_input_returns_rather_than_aborting() {
-  use smear::{
-    lexer::tokora::{Parse as _, Parser},
-    parser::graphql::{
-      GraphQL,
-      ast::Document,
-      error::GraphqlErrors,
-      syntactic::{GraphqlLexer, document},
-    },
-  };
+  use smear::parser::graphql::{syntactic as graphql_syntactic, syntactic::document};
 
   fn parse(src: &str) -> bool {
-    Parser::with_parser::<GraphqlLexer<'_, str>, Document<&str>, GraphqlErrors<&str>, _, GraphQL>(
-      document,
-    )
-    .parse_str(src)
-    .is_ok()
+    graphql_syntactic::parse(document, src).is_ok()
   }
 
   // THE GUARD, AND IT MUST STAY FIRST. If the ceiling has regressed upward, this fails and the
@@ -669,35 +645,35 @@ type GraphqlRefusal = (
 /// anyway; under `Fatal` that report is the return.
 #[cfg(feature = "graphql")]
 fn graphql_recovering_refusal(src: &str, what: &str) -> GraphqlRefusal {
-  use smear::parser::graphql::{
-    GraphQL,
-    ast::Document,
-    error::{ErrorData, GraphqlErrors},
-    syntactic::{GraphqlLexer, document},
+  use smear::{
+    lexer::tk::{Failure, Limits, ParserContext, parse::parse_with},
+    parser::graphql::{
+      GraphQL,
+      ast::Document,
+      error::{ErrorData, GraphqlErrors},
+      syntactic::{GraphqlLexer, document},
+    },
   };
-  use tokora::{
-    Parse as _, Parser, ParserContext, SimpleSpan, cache::DefaultCache, emitter::Verbose,
-  };
+  use tokora::{SimpleSpan, emitter::Verbose};
 
   type RecoveringEmitter<'inp> = Verbose<GraphqlErrors<&'inp str>, SimpleSpan, GraphQL>;
   type RecoveringCtx<'inp> = ParserContext<
     'inp,
     GraphqlLexer<'inp, str>,
+    GraphqlErrors<&'inp str>,
     RecoveringEmitter<'inp>,
-    DefaultCache<'inp, GraphqlLexer<'inp, str>>,
     GraphQL,
   >;
 
-  let parsed: Result<Document<&str>, GraphqlErrors<&str>> =
-    Parser::with_parser_and_context::<
-      '_,
-      GraphqlLexer<'_, str>,
-      Document<&str>,
-      RecoveringCtx<'_>,
-      _,
-      GraphQL,
-    >(document, ParserContext::of(RecoveringEmitter::default()))
-    .parse_str(src);
+  let parsed: Result<Document<&str>, GraphqlErrors<&str>> = parse_with::<RecoveringCtx<'_>, _>(
+    document,
+    src,
+    Default::default(),
+    RecoveringEmitter::default(),
+    Limits::DEFAULT,
+  )
+  .0
+  .map_err(Failure::into_error);
   let Err(errors) = parsed else {
     panic!(
       "{what}: the recovering parse returned a tree, so a fragment read members it never opened"
@@ -2945,21 +2921,9 @@ impl Dialect {
   feature = "graphqlx"
 ))]
 fn graphql_syntactic_accepts(src: &str, limits: smear::lexer::limits::SyntacticLimits) -> bool {
-  use smear::{
-    lexer::tokora::{Parse as _, Parser},
-    parser::graphql::{
-      GraphQL,
-      ast::Document,
-      error::GraphqlErrors,
-      syntactic::{GraphqlLexer, document},
-    },
-  };
+  use smear::parser::graphql::{syntactic as graphql_syntactic, syntactic::document};
 
-  Parser::with_parser::<GraphqlLexer<'_, str>, Document<&str>, GraphqlErrors<&str>, _, GraphQL>(
-    document,
-  )
-  .parse_str_with_state(src, limits)
-  .is_ok()
+  graphql_syntactic::parse_with(document, src, limits).is_ok()
 }
 
 /// `{ f { f … { f } … } }`: `depth + 1` selection sets, one `{` each.
@@ -4143,15 +4107,11 @@ fn coercion_depth_keeps_its_stack_margin() {
   use std::{fmt::Write as _, io::Write as _};
 
   use smear::{
-    lexer::{
-      limits::SyntacticLimits,
-      tokora::{Parse as _, Parser},
-    },
+    lexer::limits::SyntacticLimits,
     parser::graphql::{
-      GraphQL,
-      ast::{ExecutableDocument, Selection, TypeSystemDocument},
-      error::GraphqlErrors,
-      syntactic::{GraphqlLexer, executable_document, type_system_document},
+      ast::{ExecutableDocument, Selection},
+      syntactic as graphql_syntactic,
+      syntactic::{executable_document, type_system_document},
     },
     proto::{
       coerce::{
@@ -4214,27 +4174,17 @@ fn coercion_depth_keeps_its_stack_margin() {
   ];
 
   fn build_schema(sdl: &str) -> Schema {
-    let doc = Parser::with_parser::<
-      GraphqlLexer<'_, str>,
-      TypeSystemDocument<&str>,
-      GraphqlErrors<&str>,
-      _,
-      GraphQL,
-    >(type_system_document)
-    .parse_str(sdl)
-    .unwrap_or_else(|e| panic!("fixture SDL does not parse: {e:?}"));
+    let doc = graphql_syntactic::parse(type_system_document, sdl)
+      .unwrap_or_else(|e| panic!("fixture SDL does not parse: {e:?}"));
     Schema::build(&doc).unwrap_or_else(|e| panic!("fixture SDL does not build: {e:?}"))
   }
 
   fn parse_query(src: &str, max_depth: usize) -> ExecutableDocument<&str> {
-    Parser::with_parser::<
-      GraphqlLexer<'_, str>,
-      ExecutableDocument<&str>,
-      GraphqlErrors<&str>,
-      _,
-      GraphQL,
-    >(executable_document)
-    .parse_str_with_state(src, SyntacticLimits::with_max_nesting_depth(max_depth))
+    graphql_syntactic::parse_with(
+      executable_document,
+      src,
+      SyntacticLimits::with_max_nesting_depth(max_depth),
+    )
     .unwrap_or_else(|e| panic!("fixture query does not parse: {e:?}"))
   }
 

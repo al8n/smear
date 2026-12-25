@@ -39,16 +39,11 @@
 use smear::{
   diagnostic::Diagnose,
   json,
-  lexer::{
-    self,
-    tokora::{Parse as _, Parser, SimpleSpan},
-  },
+  lexer::{self, tokora::SimpleSpan},
   parser::graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument, materialized},
-    error::GraphqlErrors,
+    ast::materialized,
     syntactic::{
-      GraphqlLexer, executable_document, type_system_document, value::materialized::const_value,
+      self, executable_document, type_system_document, value::materialized::const_value,
     },
   },
   proto::{
@@ -76,15 +71,8 @@ type ConstInputValue<S> = materialized::ConstInputValue<S, i64>;
 /// Every value in this file arrives this way, so the tree under test is the one the parser builds
 /// and not one assembled by hand out of the same enum.
 fn value(literal: &'static str) -> ConstInputValue<&'static str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ConstInputValue<&'static str>,
-    GraphqlErrors<&'static str>,
-    _,
-    GraphQL,
-  >(const_value::<_, _, i64>)
-  .parse_str(literal)
-  .expect("the fixture is a constant GraphQL value")
+  syntactic::parse::<str, ConstInputValue<&'static str>>(const_value::<_, i64>, literal)
+    .expect("the fixture is a constant GraphQL value")
 }
 
 /// A driver whose representation is the materialised value tree.
@@ -167,25 +155,9 @@ fn execute<T>(
   extensions: &[(&str, &'static str)],
   take: impl FnOnce(&Response<'_, ConstInputValue<&'static str>>) -> T,
 ) -> T {
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, sdl).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(query)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, query).expect("the query parses");
 
   let mut space = Space;
   let mut executor = Executor::new(&schema, &document);
@@ -241,25 +213,9 @@ fn execute_failing<T>(
   entries: &[(&str, &'static str)],
   take: impl FnOnce(&Response<'_, ConstInputValue<&'static str>>) -> T,
 ) -> T {
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(query)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, query).expect("the query parses");
 
   let mut space = Space;
   let mut executor = Executor::new(&schema, &document);
@@ -413,25 +369,9 @@ fn a_present_empty_extensions_map_is_written() {
   // below about presence rather than about emptiness.
   assert!(!render(SDL, SMALL, root(), &[]).contains("extensions"));
 
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(SMALL)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, SMALL).expect("the query parses");
 
   let mut space = Space;
   let mut executor = Executor::new(&schema, &document);
@@ -464,25 +404,9 @@ fn a_present_empty_extensions_map_is_written() {
 fn a_request_error_result_has_no_data_entry() {
   const TWO: &str = "query A { hero { name } } query B { hero { name } }";
 
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(TWO)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, TWO).expect("the query parses");
 
   let mut space = Space;
   let mut executor = Executor::new(&schema, &document);
@@ -525,25 +449,9 @@ fn a_validation_failure_is_written_one_entry_per_diagnostic() {
   const CHARACTER: &str = "type Query { hero: Character } interface Character { name: String! }";
   const UNKNOWN: &str = "{ hero { nickname age } }";
 
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(CHARACTER)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, CHARACTER).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(UNKNOWN)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, UNKNOWN).expect("the query parses");
 
   let mut scratch = Scratch::new();
   let mut diagnostics = Vec::new();
@@ -643,15 +551,8 @@ fn a_driver_entrys_extensions_are_written_inside_it() {
 fn a_syntax_error_is_written_as_a_request_error() {
   const BROKEN: &str = "query {\n  hero(id: \"oops) }";
 
-  let errors = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(BROKEN)
-  .expect_err("an unterminated string does not parse");
+  let errors = syntactic::parse(executable_document, BROKEN)
+    .expect_err("an unterminated string does not parse");
   let error = errors.first().expect("the refusal");
   assert_eq!(error.code().as_str(), "smear::syntax::unterminated-string");
 
@@ -1053,14 +954,7 @@ fn the_i32_width_cannot_produce_an_out_of_range_int() {
   type ConstInputValue32<S> = materialized::ConstInputValue<S, i32>;
 
   let parse = |literal: &'static str| {
-    Parser::with_parser::<
-      GraphqlLexer<'_, str>,
-      ConstInputValue32<&'static str>,
-      GraphqlErrors<&'static str>,
-      _,
-      GraphQL,
-    >(const_value::<_, _, i32>)
-    .parse_str(literal)
+    syntactic::parse::<str, ConstInputValue32<&'static str>>(const_value::<_, i32>, literal)
   };
 
   let inside = parse("2147483647").expect("inside draft §3.5.1's Int");
@@ -1114,25 +1008,9 @@ fn a_composite_value_survives_the_round_trip_through_an_extension() {
     escaped: [ "cooked\nand\u0000escaped", [], {} ]
   }"#;
 
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(ONE)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, ONE).expect("the query parses");
 
   let mut space = Space;
   let mut executor = Executor::new(&schema, &document);
@@ -1221,25 +1099,9 @@ fn nested_json() -> String {
 fn a_deeply_nested_leaf_is_written() {
   const ONE: &str = "{ hero { note } }";
 
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(ONE)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, ONE).expect("the query parses");
 
   let mut space = Space;
   let mut executor = Executor::new(&schema, &document);
@@ -1278,25 +1140,9 @@ fn a_deeply_nested_leaf_is_written() {
 fn a_deeply_nested_extension_on_an_execution_result_is_written() {
   const ONE: &str = "{ hero { name } }";
 
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(ONE)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, ONE).expect("the query parses");
 
   let mut space = Space;
   let mut executor = Executor::new(&schema, &document);
@@ -1342,25 +1188,9 @@ fn a_deeply_nested_extension_on_an_execution_result_is_written() {
 fn a_deeply_nested_extension_on_a_request_error_result_is_written() {
   const TWO: &str = "query A { hero { name } } query B { hero { name } }";
 
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(TWO)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, TWO).expect("the query parses");
 
   let mut space = Space;
   let mut executor = Executor::new(&schema, &document);

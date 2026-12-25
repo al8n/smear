@@ -36,7 +36,6 @@ use std::{collections::BTreeMap, path::PathBuf};
 use rowan::{GreenNodeBuilder, Language, NodeOrToken};
 use smear::parser::{
   graphql::{
-    GraphQL,
     ast::{Document, ExecutableDocument, TypeSystemDocument},
     error::GraphqlErrors,
     kinds::{GraphQLLang, SyntaxKind as K},
@@ -48,11 +47,10 @@ use smear::parser::{
       },
       parse_document, parse_executable_document, parse_type_system_document,
     },
-    syntactic::{GraphqlLexer, document, executable_document, type_system_document},
+    syntactic::{self, document, executable_document, type_system_document},
   },
   lossless::ast::CastNode,
 };
-use tokora::{Parse as _, Parser};
 
 type SyntaxElement = rowan::NodeOrToken<SyntaxNode, rowan::SyntaxToken<GraphQLLang>>;
 
@@ -300,34 +298,15 @@ enum Answer<'src> {
 }
 
 fn oracle_mixed(src: &str) -> Result<Document<&str>, GraphqlErrors<&str>> {
-  Parser::with_parser::<'_, GraphqlLexer<'_, str>, Document<&str>, GraphqlErrors<&str>, _, GraphQL>(
-    document,
-  )
-  .parse_str(src)
+  syntactic::parse(document, src)
 }
 
 fn oracle_executable(src: &str) -> Result<ExecutableDocument<&str>, GraphqlErrors<&str>> {
-  Parser::with_parser::<
-    '_,
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(src)
+  syntactic::parse(executable_document, src)
 }
 
 fn oracle_type_system(src: &str) -> Result<TypeSystemDocument<&str>, GraphqlErrors<&str>> {
-  Parser::with_parser::<
-    '_,
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(src)
+  syntactic::parse(type_system_document, src)
 }
 
 fn corpus() -> Vec<(String, String)> {

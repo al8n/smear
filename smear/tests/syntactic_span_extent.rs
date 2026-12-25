@@ -116,17 +116,18 @@
 use std::{collections::BTreeSet, path::PathBuf};
 
 use smear::{
-  lexer::graphql::syntactic::SyntacticLexer,
+  lexer::{
+    graphql::syntactic::SyntacticLexer,
+    tk::{Failure, Limits, ParserContext, parse::parse_with},
+  },
   parser::graphql::{
     GraphQL,
     ast::Document,
     error::GraphqlErrors,
-    syntactic::{GraphqlLexer, document},
+    syntactic::{self, GraphqlLexer, document},
   },
 };
-use tokora::{
-  Lexer as _, Parse as _, Parser, ParserContext, SimpleSpan, cache::DefaultCache, emitter::Verbose,
-};
+use tokora::{Lexer as _, SimpleSpan, emitter::Verbose};
 
 #[path = "support/span_extent.rs"]
 mod extent;
@@ -163,10 +164,7 @@ const RECOVERED_OWNER_FLOOR: usize = 8;
 
 /// Parses one source through the syntactic GraphQL document root, fail-fast — the shipped wiring.
 fn parse(src: &str) -> Result<Document<&str>, GraphqlErrors<&str>> {
-  Parser::with_parser::<'_, GraphqlLexer<'_, str>, Document<&str>, GraphqlErrors<&str>, _, GraphQL>(
-    document,
-  )
-  .parse_str(src)
+  syntactic::parse(document, src)
 }
 
 /// The recording emitter the invalid-corpus sweep runs under: the same one the lossless tower
@@ -186,8 +184,8 @@ type RecoveringEmitter<'inp> = Verbose<GraphqlErrors<&'inp str>, SimpleSpan, Gra
 type RecoveringCtx<'inp> = ParserContext<
   'inp,
   GraphqlLexer<'inp, str>,
+  GraphqlErrors<&'inp str>,
   RecoveringEmitter<'inp>,
-  DefaultCache<'inp, GraphqlLexer<'inp, str>>,
   GraphQL,
 >;
 
@@ -196,15 +194,15 @@ type RecoveringCtx<'inp> = ParserContext<
 /// An `Ok` here over a source [`parse`] rejects is the definition of a recovered parse: the two
 /// wirings differ in nothing but whether an emitted diagnostic becomes an `Err`.
 fn parse_recovering(src: &str) -> Result<Document<&str>, GraphqlErrors<&str>> {
-  Parser::with_parser_and_context::<
-    '_,
-    GraphqlLexer<'_, str>,
-    Document<&str>,
-    RecoveringCtx<'_>,
-    _,
-    GraphQL,
-  >(document, ParserContext::of(RecoveringEmitter::default()))
-  .parse_str(src)
+  parse_with::<RecoveringCtx<'_>, _>(
+    document,
+    src,
+    Default::default(),
+    RecoveringEmitter::default(),
+    Limits::DEFAULT,
+  )
+  .0
+  .map_err(Failure::into_error)
 }
 
 /// Does the **lexer** accept `src` end to end?

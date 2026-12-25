@@ -25,12 +25,11 @@ use std::{
 
 use core::alloc::Layout;
 
-use tokora::{Parse as _, Parser, SimpleSpan, span::AsSpan};
+use tokora::{SimpleSpan, span::AsSpan};
 
 use crate::kernel::{self as semantics, duplicates::NARROW_LIST};
 use smear_parser::{
   graphql::{
-    GraphQL,
     ast::{
       ConstDirective, ConstDirectives, ConstInputValue, ConstObjectField, DirectiveDefinition,
       EnumTypeDefinition, EnumValuesDefinition, FieldsDefinition, ImplementInterfaces,
@@ -40,8 +39,7 @@ use smear_parser::{
       TypeSystemDefinition, TypeSystemDefinitionOrExtension, TypeSystemDocument,
       TypeSystemExtension, UnionMemberTypes, UnionTypeDefinition,
     },
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, type_system_document},
+    syntactic::{self, type_system_document},
   },
   lexer::{error::StringValueError, string_value_len, string_value_pieces},
 };
@@ -4766,15 +4764,8 @@ impl SchemaBuilder {
   /// If a constant in [`builtin`] stops parsing, which is a defect in this crate rather than in
   /// any input. `builtin_sdl_parses` in the build test suite is the standing guard.
   fn parse_builtin(sdl: &'static str) -> TypeSystemDocument<&'static str> {
-    Parser::with_parser::<
-      GraphqlLexer<'static, str>,
-      TypeSystemDocument<&'static str>,
-      GraphqlErrors<&'static str>,
-      _,
-      GraphQL,
-    >(type_system_document)
-    .parse_str(sdl)
-    .expect("smear's own built-in SDL must parse; this is a defect in smear, not in the input")
+    syntactic::parse(type_system_document, sdl)
+      .expect("smear's own built-in SDL must parse; this is a defect in smear, not in the input")
   }
 
   /// Reads the three built-in documents, parsing them at most once per process.

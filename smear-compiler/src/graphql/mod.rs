@@ -34,21 +34,13 @@
 //!
 //! ```
 //! use smear_compiler::graphql::{Budget, First, Rule, Schema, Scratch, validate_executable};
-//! use smear_parser::{
-//!   graphql::{
-//!     GraphQL,
-//!     ast::{ExecutableDocument, TypeSystemDocument},
-//!     error::GraphqlErrors,
-//!     syntactic::{GraphqlLexer, executable_document, type_system_document},
-//!   },
-//!   lexer::tokora::{Parse as _, Parser},
-//! };
+//! use smear_parser::graphql::syntactic::{self, executable_document, type_system_document};
 //!
 //! let schema = Schema::build(
-//!   &Parser::with_parser::<GraphqlLexer<'_, str>, TypeSystemDocument<&str>, GraphqlErrors<&str>, _, GraphQL>(
+//!   &syntactic::parse(
 //!     type_system_document,
+//!     "type Query { hero: Character } interface Character { name: String! }",
 //!   )
-//!   .parse_str("type Query { hero: Character } interface Character { name: String! }")
 //!   .expect("the SDL parses"),
 //! )
 //! .expect("the SDL is a schema");
@@ -57,10 +49,7 @@
 //! let mut scratch = Scratch::new();
 //! let budget = Budget::default();
 //!
-//! let request = Parser::with_parser::<GraphqlLexer<'_, str>, ExecutableDocument<&str>, GraphqlErrors<&str>, _, GraphQL>(
-//!   executable_document,
-//! )
-//! .parse_str("{ hero { title } }")
+//! let request = syntactic::parse(executable_document, "{ hero { title } }")
 //! .expect("the query parses");
 //!
 //! let mut sink = First::new();

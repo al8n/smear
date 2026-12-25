@@ -43,7 +43,10 @@
 //!
 //! [#81]: https://github.com/al8n/smear/issues/81
 
-use smear::lexer::tokora::{Lexer as _, Parse as _, Parser};
+use smear::{
+  lexer::tokora::{Lexer as _, Parse as _, Parser},
+  parser::graphql::syntactic as graphql_syntactic,
+};
 
 /// `std` — the OS tier. Off, the crate is `no_std` and `thiserror` builds without its `std`
 /// feature, so the crate's `#[derive(thiserror::Error)]` types lose their
@@ -88,18 +91,9 @@ pub fn graphql_parser(
   smear::parser::graphql::ast::ExecutableDocument<&str>,
   smear::parser::graphql::error::GraphqlErrors<&str>,
 > {
-  use smear::parser::graphql::{
-    GraphQL, ast::ExecutableDocument, error::GraphqlErrors, syntactic::GraphqlLexer,
-  };
+  use smear::parser::graphql::{ast::ExecutableDocument, syntactic as graphql_syntactic};
 
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(ExecutableDocument::<&str>::graphql)
-  .parse_str(src)
+  graphql_syntactic::parse(ExecutableDocument::<&str>::graphql, src)
 }
 
 /// `ErrorData`'s 12 variants, named from outside the crate, plus the wildcard arm
@@ -326,19 +320,9 @@ pub fn graphqlx_analysis(src: &str) -> (bool, usize, Option<String>) {
 pub fn graphql_schema(
   sdl: &str,
 ) -> Result<smear::validator::Schema, smear::validator::SchemaErrors> {
-  use smear::parser::graphql::{
-    GraphQL, ast::TypeSystemDocument, error::GraphqlErrors, syntactic::GraphqlLexer,
-  };
-
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(smear::parser::graphql::syntactic::type_system_document)
-  .parse_str(sdl)
-  .expect("the probe's SDL parses");
+  let document =
+    graphql_syntactic::parse(smear::parser::graphql::syntactic::type_system_document, sdl)
+      .expect("the probe's SDL parses");
 
   smear::validator::Schema::build(&document)
 }
@@ -421,25 +405,13 @@ pub fn graphql_introspection(
 /// this function owns no diagnostic storage and neither does `smear`.
 pub fn graphql_validate(sdl: &str, query: &str) -> u32 {
   use smear::{
-    parser::graphql::{
-      GraphQL,
-      ast::ExecutableDocument,
-      error::GraphqlErrors,
-      syntactic::{GraphqlLexer, executable_document},
-    },
+    parser::graphql::syntactic::executable_document,
     validator::{Budget, Count, Scratch, validate_executable},
   };
 
   let schema = graphql_schema(sdl).expect("the probe's SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(query)
-  .expect("the probe's query parses");
+  let document =
+    graphql_syntactic::parse(executable_document, query).expect("the probe's query parses");
 
   let mut scratch = Scratch::new();
   let mut sink = Count::new();
@@ -519,12 +491,7 @@ pub fn validator_executable_source_lattice() {
 /// Returns the resolved leaf and how many field errors the response carried.
 pub fn graphql_execute(sdl: &str, query: &str, value: Option<&str>) -> (Option<String>, usize) {
   use smear::{
-    parser::graphql::{
-      GraphQL,
-      ast::ExecutableDocument,
-      error::GraphqlErrors,
-      syntactic::{GraphqlLexer, executable_document},
-    },
+    parser::graphql::syntactic::executable_document,
     proto::{Executor, Leaf, Node, Values},
   };
 
@@ -564,15 +531,8 @@ pub fn graphql_execute(sdl: &str, query: &str, value: Option<&str>) -> (Option<S
   }
 
   let schema = graphql_schema(sdl).expect("the probe's SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(query)
-  .expect("the probe's query parses");
+  let document =
+    graphql_syntactic::parse(executable_document, query).expect("the probe's query parses");
 
   let mut driver = Driver;
   let mut executor = Executor::new(&schema, &document);
@@ -729,20 +689,13 @@ macro_rules! smoke_int {
 
       fn materialized_numbers(src: &str) -> Option<($payload, f64)> {
         use smear::parser::graphql::{
-          GraphQL,
-          ast::materialized::InputValue,
-          error::GraphqlErrors,
-          syntactic::{GraphqlLexer, value::materialized},
+          ast::materialized::InputValue, syntactic::value::materialized,
         };
 
-        let parsed: InputValue<&str, $payload> = Parser::with_parser::<
-          GraphqlLexer<'_, str>,
+        let parsed: InputValue<&str, $payload> = graphql_syntactic::parse::<
+          str,
           InputValue<&str, $payload>,
-          GraphqlErrors<&str>,
-          _,
-          GraphQL,
-        >(materialized::value::<_, _, $payload>)
-        .parse_str(src)
+        >(materialized::value::<_, $payload>, src)
         .ok()?;
 
         match parsed {
@@ -760,21 +713,14 @@ macro_rules! smoke_int {
         literal: &str,
       ) -> Result<bool, Option<smear::parser::graphql::error::IntWidth>> {
         use smear::parser::graphql::{
-          GraphQL,
-          ast::IntValue,
-          error::GraphqlErrors,
-          syntactic::{GraphqlLexer, value::materialized},
+          ast::IntValue, error::GraphqlErrors, syntactic::value::materialized,
         };
 
         let parsed: Result<IntValue<$payload>, GraphqlErrors<&str>> =
-          Parser::with_parser::<
-            GraphqlLexer<'_, str>,
-            IntValue<$payload>,
-            GraphqlErrors<&str>,
-            _,
-            GraphQL,
-          >(materialized::int_value::<_, _, $payload>)
-          .parse_str(literal);
+          graphql_syntactic::parse::<str, IntValue<$payload>>(
+            materialized::int_value::<_, $payload>,
+            literal,
+          );
 
         match parsed {
           Ok(_) => Ok(true),
@@ -787,23 +733,14 @@ macro_rules! smoke_int {
       ) -> Result<bool, Option<smear::parser::graphql::error::IntWidth>> {
         use smear::{
           lexer::tokora::ParseAttempt,
-          parser::graphql::{
-            GraphQL,
-            ast::IntValue,
-            error::GraphqlErrors,
-            syntactic::{GraphqlLexer, value::materialized},
-          },
+          parser::graphql::{ast::IntValue, error::GraphqlErrors, syntactic::value::materialized},
         };
 
         let parsed: Result<ParseAttempt<IntValue<$payload>>, GraphqlErrors<&str>> =
-          Parser::with_parser::<
-            GraphqlLexer<'_, str>,
-            ParseAttempt<IntValue<$payload>>,
-            GraphqlErrors<&str>,
-            _,
-            GraphQL,
-          >(materialized::try_int_value::<_, _, $payload>)
-          .parse_str(literal);
+          graphql_syntactic::parse::<str, ParseAttempt<IntValue<$payload>>>(
+            materialized::try_int_value::<_, $payload>,
+            literal,
+          );
 
         match parsed {
           Ok(ParseAttempt::Accept(_)) => Ok(true),
@@ -816,21 +753,14 @@ macro_rules! smoke_int {
         literal: &str,
       ) -> Result<bool, Option<smear::parser::graphql::error::IntWidth>> {
         use smear::parser::graphql::{
-          GraphQL,
-          ast::materialized::InputValue,
-          error::GraphqlErrors,
-          syntactic::{GraphqlLexer, value::materialized},
+          ast::materialized::InputValue, error::GraphqlErrors, syntactic::value::materialized,
         };
 
         let parsed: Result<InputValue<&str, $payload>, GraphqlErrors<&str>> =
-          Parser::with_parser::<
-            GraphqlLexer<'_, str>,
-            InputValue<&str, $payload>,
-            GraphqlErrors<&str>,
-            _,
-            GraphQL,
-          >(materialized::value::<_, _, $payload>)
-          .parse_str(literal);
+          graphql_syntactic::parse::<str, InputValue<&str, $payload>>(
+            materialized::value::<_, $payload>,
+            literal,
+          );
 
         match parsed {
           Ok(InputValue::Int(_)) => Ok(true),
@@ -1014,21 +944,13 @@ where
   I: SmokeInt,
 {
   use smear::parser::graphql::{
-    GraphQL,
     ast::IntValue,
     error::{GraphqlErrors, IntOverflow},
-    syntactic::GraphqlLexer,
   };
 
   let slice = {
-    let parsed: Result<IntValue<&str>, GraphqlErrors<&str>> = Parser::with_parser::<
-      GraphqlLexer<'_, str>,
-      IntValue<&str>,
-      GraphqlErrors<&str>,
-      _,
-      GraphQL,
-    >(IntValue::<&str>::graphql)
-    .parse_str(literal);
+    let parsed: Result<IntValue<&str>, GraphqlErrors<&str>> =
+      graphql_syntactic::parse(IntValue::<&str>::graphql, literal);
 
     match parsed {
       // It converted nothing, so all it has said is that these bytes are an `IntValue` — which
@@ -1160,14 +1082,9 @@ pub mod value_variant_namespace {
 pub fn value_parameters_are_source_compatible(src: &str) -> (usize, usize) {
   use smear::{
     lexer::tokora::SimpleSpan,
-    parser::graphql::{
-      GraphQL,
-      ast::{
-        ConstInputValue, ConstList, ConstObject, ConstObjectField, DefaultInputValue, InputValue,
-        List, Object, ObjectField, StringValue, materialized,
-      },
-      error::GraphqlErrors,
-      syntactic::GraphqlLexer,
+    parser::graphql::ast::{
+      ConstInputValue, ConstList, ConstObject, ConstObjectField, DefaultInputValue, InputValue,
+      List, Object, ObjectField, StringValue, materialized,
     },
   };
 
@@ -1218,15 +1135,8 @@ pub fn value_parameters_are_source_compatible(src: &str) -> (usize, usize) {
   arities::<&str, i64>(None, None);
 
   // ── Inference: a variant built with no annotation, once per enum per alias set ────────────
-  let parsed_string = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    StringValue<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(StringValue::<&str>::graphql)
-  .parse_str(src)
-  .expect("the probe's source is a string literal");
+  let parsed_string = graphql_syntactic::parse(StringValue::<&str>::graphql, src)
+    .expect("the probe's source is a string literal");
 
   let mut constructions = 0usize;
 

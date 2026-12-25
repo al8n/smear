@@ -106,16 +106,16 @@ mod lossless {
     lexer::{SyntaxErrorKind, limits::LosslessLimits},
     parser::{
       graphql::{
-        GraphQL, Lossless, Syntactic,
+        Lossless, Syntactic,
         ast::Document,
         error::{GraphqlError, GraphqlErrors},
         lossless::{GraphqlLosslessErrorValue, Parse, parse_document},
-        syntactic::{GraphqlLexer, document},
+        syntactic::{self, document},
       },
       layer::from_fn,
     },
   };
-  use tokora::{Parse as _, Parser, emitter::Severity};
+  use tokora::emitter::Severity;
 
   use super::corpus;
 
@@ -609,15 +609,7 @@ mod lossless {
   /// The syntactic layer's first error for `text` at the mixed document root: its code and its
   /// primary span.
   fn syntactic_first_mixed(text: &str) -> Option<(String, Range<usize>)> {
-    let parsed: Result<Document<&str>, GraphqlErrors<&str>> = Parser::with_parser::<
-      '_,
-      GraphqlLexer<'_, str>,
-      Document<&str>,
-      GraphqlErrors<&str>,
-      _,
-      GraphQL,
-    >(document)
-    .parse_str(text);
+    let parsed: Result<Document<&str>, GraphqlErrors<&str>> = syntactic::parse(document, text);
     let errors = parsed.err()?;
     let error = errors.iter().next()?;
     let span = error.primary().span();

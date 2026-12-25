@@ -51,15 +51,10 @@
 use std::{string::String, thread, vec::Vec};
 
 use smear::{
-  lexer::{
-    limits::SyntacticLimits,
-    tokora::{Parse as _, Parser},
-  },
+  lexer::limits::SyntacticLimits,
   parser::graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
+    ast::ExecutableDocument,
+    syntactic::{self, executable_document, type_system_document},
   },
   validator::{
     Budget, Collect, Context, Diagnostic, Rule, RuleSet, Schema, Scratch,
@@ -105,30 +100,12 @@ directive @onFragDef(if: Boolean) on FRAGMENT_DEFINITION
 "#;
 
 fn build(sdl: &str) -> Schema {
-  Schema::build(
-    &Parser::with_parser::<
-      GraphqlLexer<'_, str>,
-      TypeSystemDocument<&str>,
-      GraphqlErrors<&str>,
-      _,
-      GraphQL,
-    >(type_system_document)
-    .parse_str(sdl)
-    .expect("the SDL parses"),
-  )
-  .expect("the SDL is a schema")
+  Schema::build(&syntactic::parse(type_system_document, sdl).expect("the SDL parses"))
+    .expect("the SDL is a schema")
 }
 
 fn parse(source: &str) -> ExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .expect("the query parses")
+  syntactic::parse(executable_document, source).expect("the query parses")
 }
 
 /// Everything one run produces: whether a bound refused, and what was emitted.
@@ -192,14 +169,11 @@ fn run(schema: &Schema, source: &str, budget: &Budget, rules: RuleSet) -> Run {
 /// [`validate_executable`]. Nothing the validator does may assume otherwise, which is why the
 /// coordinate descent is charged rather than bounded by a number somebody else chose.
 fn parse_deep(source: &str) -> ExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str_with_state(source, SyntacticLimits::with_max_nesting_depth(1_024))
+  syntactic::parse_with(
+    executable_document,
+    source,
+    SyntacticLimits::with_max_nesting_depth(1_024),
+  )
   .expect("the deep query parses")
 }
 

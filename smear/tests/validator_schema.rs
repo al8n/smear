@@ -21,12 +21,8 @@
 
 use smear::{
   diagnostic::{Diagnose as _, Label, Location},
-  lexer::{
-    SyntaxErrorKind,
-    tokora::{Parse as _, Parser, SimpleSpan},
-  },
+  lexer::{SyntaxErrorKind, tokora::SimpleSpan},
   parser::graphql::{
-    GraphQL,
     ast::{
       ConstArgument, ConstArguments, ConstDirective, ConstDirectives, ConstInputValue, ConstList,
       ConstObject, ConstObjectField, DefaultInputValue, Described, InputFieldsDefinition,
@@ -34,8 +30,8 @@ use smear::{
       ScalarTypeDefinition, Type, TypeDefinition, TypeSystemDefinition,
       TypeSystemDefinitionOrExtension, TypeSystemDocument,
     },
-    error::{ErrorData, GraphqlErrors},
-    syntactic::{GraphqlLexer, type_system_document},
+    error::ErrorData,
+    syntactic::{self, type_system_document},
   },
   validator::schema::{
     DefaultKind, Deprecation, FieldDef, FieldMeta, InputValueDef, InputValueMeta,
@@ -49,15 +45,8 @@ use smear::{
 // ---------------------------------------------------------------------------------------------
 
 fn parse(sdl: &str) -> TypeSystemDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}\n---\n{sdl}"))
+  syntactic::parse(type_system_document, sdl)
+    .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}\n---\n{sdl}"))
 }
 
 fn build(sdl: &str) -> Result<Schema, SchemaErrors> {
@@ -1878,15 +1867,8 @@ fn unreadable_text_from_a_hand_built_ast() {
 /// The byte lexer refuses a string literal that is not UTF-8 (smear#246), so a document this
 /// returns holds text in every string, as one parsed from a `&str` does.
 fn parse_bytes(sdl: &[u8]) -> TypeSystemDocument<&[u8]> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, [u8]>,
-    TypeSystemDocument<&[u8]>,
-    GraphqlErrors<&[u8]>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse(sdl)
-  .unwrap_or_else(|errors| panic!("the byte SDL parses: {errors:?}"))
+  syntactic::parse::<[u8], _>(type_system_document, sdl)
+    .unwrap_or_else(|errors| panic!("the byte SDL parses: {errors:?}"))
 }
 
 /// One string that is not UTF-8 at each kind of string a schema keeps: a type's description, an
@@ -1910,14 +1892,7 @@ const READABLE: &[u8] =
 /// content through unread, and the builder refused it once per string it would have kept.
 #[test]
 fn ill_formed_text_is_refused_by_the_byte_lexer() {
-  let Err(errors) = Parser::with_parser::<
-    GraphqlLexer<'_, [u8]>,
-    TypeSystemDocument<&[u8]>,
-    GraphqlErrors<&[u8]>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse(UNREADABLE) else {
+  let Err(errors) = syntactic::parse::<[u8], _>(type_system_document, UNREADABLE) else {
     panic!("a string literal that is not UTF-8 does not parse");
   };
 
@@ -2331,15 +2306,8 @@ fn specified_by_on_a_custom_scalar_is_accepted() {
 fn one_builder_accepts_documents_of_different_source_types() {
   let text = parse("type Query { ok: Int }");
   let bytes_sdl: &[u8] = b"type Extra { more: Int }";
-  let bytes = Parser::with_parser::<
-    GraphqlLexer<'_, [u8]>,
-    TypeSystemDocument<&[u8]>,
-    GraphqlErrors<&[u8]>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse(bytes_sdl)
-  .expect("the byte SDL parses");
+  let bytes =
+    syntactic::parse::<[u8], _>(type_system_document, bytes_sdl).expect("the byte SDL parses");
 
   let mut builder = SchemaBuilder::new();
   builder.document(&text);

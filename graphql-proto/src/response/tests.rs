@@ -37,15 +37,7 @@
 //! This is that chain, met by the walk that reads the tree back.
 
 use smear_compiler::schema::Schema;
-use smear_parser::{
-  graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
-  },
-  lexer::tokora::{Parse as _, Parser},
-};
+use smear_parser::graphql::syntactic::{self, executable_document, type_system_document};
 
 use crate::{Executor, Leaf, Response, Values};
 
@@ -142,25 +134,10 @@ struct Run {
 /// Executes the `levels`-deep chain, fails its leaf, and measures the derivation of its path.
 fn measure(levels: usize) -> Run {
   let query = chain(levels);
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(&query)
-  .expect("a chain of two-deep fragment definitions parses");
+  let document = syntactic::parse::<str, _>(executable_document, &query)
+    .expect("a chain of two-deep fragment definitions parses");
 
   let mut space = Space;
   let mut executor = Executor::new(&schema, &document);
@@ -429,25 +406,9 @@ fn the_segments_come_back_outermost_first() {
   assert_eq!(run.rendered, "n.n.n.x");
 
   let query = chain(3);
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(&query)
-  .expect("the chain parses");
+  let document = syntactic::parse::<str, _>(executable_document, &query).expect("the chain parses");
 
   let mut space = Space;
   let mut executor = Executor::new(&schema, &document);
@@ -505,25 +466,9 @@ fn the_segments_come_back_outermost_first() {
 /// The root has no path, and asking costs one slot rather than a walk.
 #[test]
 fn the_root_is_the_empty_path() {
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str("{ n { x } }")
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, "{ n { x } }").expect("the query parses");
 
   let mut space = Space;
   let mut executor = Executor::new(&schema, &document);
@@ -600,25 +545,10 @@ impl core::fmt::Write for Silent {
 /// so it cannot be returned and is passed to a closure instead.
 fn with_response<R>(levels: usize, body: impl FnOnce(&Response<'_, Value>) -> R) -> R {
   let query = chain(levels);
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(&query)
-  .expect("a chain of two-deep fragment definitions parses");
+  let document = syntactic::parse::<str, _>(executable_document, &query)
+    .expect("a chain of two-deep fragment definitions parses");
 
   let mut space = Space;
   let mut executor = Executor::new(&schema, &document);
@@ -801,25 +731,9 @@ fn a_path_past_the_window_is_truncated_rather_than_answering_fmt_error() {
   use core::fmt::Write as _;
 
   let query = chain(OVERFLOWS_THE_WINDOW);
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(&query)
-  .expect("the chain parses");
+  let document = syntactic::parse::<str, _>(executable_document, &query).expect("the chain parses");
 
   let mut space = Space;
   let mut executor = Executor::new(&schema, &document);

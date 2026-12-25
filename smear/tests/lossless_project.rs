@@ -65,7 +65,6 @@ use std::{
 use rowan::{GreenNodeBuilder, Language};
 use smear::parser::{
   graphql::{
-    GraphQL,
     ast::{Document, ExecutableDocument, TypeSystemDocument},
     error::GraphqlErrors,
     kinds::{GraphQLLang, SyntaxKind as K},
@@ -80,14 +79,13 @@ use smear::parser::{
       project_executable_document_verified, project_type_system_document,
       project_type_system_document_recovered, project_type_system_document_verified, verify_parse,
     },
-    syntactic::{GraphqlLexer, document, executable_document, type_system_document},
+    syntactic::{self, document, executable_document, type_system_document},
   },
   lossless::{
     ast::CastNode,
     project::{MissingChild, UnexpectedChild},
   },
 };
-use tokora::{Parse as _, Parser};
 
 // The span-extent support module, shared with `syntactic_span_extent.rs`. This gate reads only
 // its alphabet, its injector and its `Debug` walk — the four-part checker and the discriminating
@@ -136,10 +134,7 @@ const OWNER_FLOOR: usize = 60;
 /// The syntactic oracle: the shipped, fail-fast document root, exactly as `lossless_parity.rs`
 /// and `syntactic_span_extent.rs` drive it.
 fn oracle(src: &str) -> Result<Document<&str>, GraphqlErrors<&str>> {
-  Parser::with_parser::<'_, GraphqlLexer<'_, str>, Document<&str>, GraphqlErrors<&str>, _, GraphQL>(
-    document,
-  )
-  .parse_str(src)
+  syntactic::parse(document, src)
 }
 
 fn corpus(prefix: &str) -> Vec<(String, String)> {
@@ -271,15 +266,7 @@ fn the_projection_equals_the_parse_over_the_shared_corpus() {
 
 /// The syntactic oracle for the executable-only root.
 fn executable_oracle(src: &str) -> Result<ExecutableDocument<&str>, GraphqlErrors<&str>> {
-  Parser::with_parser::<
-    '_,
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(src)
+  syntactic::parse(executable_document, src)
 }
 
 /// `project_executable_document` is the AST the executable parser builds — and the **recovering**
@@ -363,15 +350,7 @@ fn the_executable_projection_equals_the_parse_over_the_shared_corpus() {
 
 /// The syntactic oracle for the SDL-only root.
 fn type_system_oracle(src: &str) -> Result<TypeSystemDocument<&str>, GraphqlErrors<&str>> {
-  Parser::with_parser::<
-    '_,
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(src)
+  syntactic::parse(type_system_document, src)
 }
 
 /// `project_type_system_document` is the AST the SDL parser builds — and the **recovering** door is

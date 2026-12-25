@@ -25,24 +25,11 @@
 #![cfg_attr(
   all(any(feature = "std", feature = "alloc"), feature = "graphql"),
   doc = "```
-use smear_parser::{
-  graphql::{
-    GraphQL, ast::TypeSystemDocument, error::GraphqlErrors,
-    syntactic::{GraphqlLexer, type_system_document},
-  },
-  lexer::tokora::{Parse as _, Parser},
-};
+use smear_parser::graphql::syntactic::{self, type_system_document};
 use smear_compiler::schema::{RootOperation, Schema};
 
 let sdl = \"type Query { hero: Character } interface Character { name: String! }\";
-let document = Parser::with_parser::<
-  GraphqlLexer<'_, str>,
-  TypeSystemDocument<&str>,
-  GraphqlErrors<&str>,
-  _,
-  GraphQL,
->(type_system_document)
-.parse_str(sdl)
+let document = syntactic::parse(type_system_document, sdl)
 .expect(\"the SDL parses\");
 
 let schema = Schema::build(&document).expect(\"the SDL is a schema\");

@@ -115,15 +115,7 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
 
   #[cfg(feature = "parser")]
   mod parse {
-    use smear::{
-      lexer::tokora::{Parse as _, Parser},
-      parser::graphql::{
-        GraphQL,
-        ast::Document,
-        error::GraphqlErrors,
-        syntactic::{GraphqlLexer, document},
-      },
-    };
+    use smear::parser::graphql::{syntactic as graphql_syntactic, syntactic::document};
 
     use super::DOC;
 
@@ -132,15 +124,8 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
     macro_rules! outline {
       ($source:ty) => {{
         let owned = <$source as crate::Make>::make(DOC);
-        let parsed = Parser::with_parser::<
-          GraphqlLexer<'_, $source>,
-          Document<$source>,
-          GraphqlErrors<$source>,
-          _,
-          GraphQL,
-        >(document)
-        .parse(&owned)
-        .expect("the document parses");
+        let parsed =
+          graphql_syntactic::parse::<$source, _>(document, &owned).expect("the document parses");
         (
           parsed.span().start(),
           parsed.span().end(),
@@ -151,15 +136,7 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
 
     #[test]
     fn the_four_texts_parse_like_str() {
-      let parsed = Parser::with_parser::<
-        GraphqlLexer<'_, str>,
-        Document<&str>,
-        GraphqlErrors<&str>,
-        _,
-        GraphQL,
-      >(document)
-      .parse_str(DOC)
-      .expect("the document parses");
+      let parsed = graphql_syntactic::parse(document, DOC).expect("the document parses");
       let want = (
         parsed.span().start(),
         parsed.span().end(),

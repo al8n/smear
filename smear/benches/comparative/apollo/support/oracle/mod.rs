@@ -63,12 +63,9 @@ use apollo_compiler::{
   validation::{DiagnosticList, Valid as ApolloValid},
 };
 use smear::{
-  lexer::tokora::{Parse as _, Parser as SmearParser},
   parser::graphql::{
-    GraphQL,
-    ast::{ExecutableDocument as SmearExecutable, TypeSystemDocument as SmearTypeSystem},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
+    ast::ExecutableDocument as SmearExecutable,
+    syntactic::{self, executable_document, type_system_document},
   },
   validator::{
     Budget, Collect, Diagnostic, Rule, RuleSet, Schema as SmearSchema, Scratch,
@@ -245,15 +242,8 @@ pub fn apollo_schema_error_names(sdl: &str) -> Vec<&'static str> {
 /// Public so `benches/validator_comparison.rs` can time smear's schema build on its own —
 /// [`build_schemas`] builds both sides and would put apollo's cost inside smear's row.
 pub fn build_smear_schema(sdl: &str) -> Result<SmearSchema, String> {
-  let document = SmearParser::with_parser::<
-    GraphqlLexer<'_, str>,
-    SmearTypeSystem<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .map_err(|errors| format!("{errors:?}"))?;
+  let document =
+    syntactic::parse(type_system_document, sdl).map_err(|errors| format!("{errors:?}"))?;
 
   SmearSchema::build(&document).map_err(|errors| errors.to_string())
 }
@@ -263,15 +253,7 @@ pub fn build_smear_schema(sdl: &str) -> Result<SmearSchema, String> {
 /// The error is rendered rather than returned structurally: nothing downstream matches on it, and
 /// a `String` keeps the harness's types free of the parser's error generics.
 pub fn smear_parse(source: &str) -> Result<SmearExecutable<&str>, String> {
-  SmearParser::with_parser::<
-    GraphqlLexer<'_, str>,
-    SmearExecutable<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .map_err(|errors| format!("{errors:?}"))
+  syntactic::parse(executable_document, source).map_err(|errors| format!("{errors:?}"))
 }
 
 /// Whether `apollo-parser` accepts `source` as syntax, independent of any schema.

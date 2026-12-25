@@ -1,28 +1,16 @@
 use std::{format, string::String};
 
-use smear_parser::{
-  graphql::{
-    GraphQL,
-    ast::ExecutableDocument,
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document},
-  },
-  lexer::tokora::{Parse as _, Parser},
+use smear_parser::graphql::{
+  ast::ExecutableDocument,
+  syntactic::{self, executable_document},
 };
 
 use super::{find, get_operation};
 use crate::StartError;
 
 fn parse_doc(source: &str) -> ExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .unwrap_or_else(|errors| panic!("fixture document does not parse: {errors:?}\n---\n{source}"))
+  syntactic::parse(executable_document, source)
+    .unwrap_or_else(|errors| panic!("fixture document does not parse: {errors:?}\n---\n{source}"))
 }
 
 #[test]

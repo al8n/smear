@@ -209,15 +209,7 @@ use derive_more::{IsVariant, TryUnwrap, Unwrap};
 ///
 /// ```
 /// use graphql_proto::{Executor, Leaf, Node, ResponseStream, Values};
-/// use smear_parser::{
-///   graphql::{
-///     GraphQL,
-///     ast::{ExecutableDocument, TypeSystemDocument},
-///     error::GraphqlErrors,
-///     syntactic::{GraphqlLexer, executable_document, type_system_document},
-///   },
-///   lexer::tokora::{Parse as _, Parser},
-/// };
+/// use smear_parser::graphql::syntactic::{self, executable_document, type_system_document};
 /// use smear_compiler::schema::Schema;
 ///
 /// # #[derive(Clone, Debug)]
@@ -237,10 +229,8 @@ use derive_more::{IsVariant, TryUnwrap, Unwrap};
 /// #   fn variable(&mut self, _: &str) -> Option<Json> { None }
 /// # }
 /// let schema = Schema::build(
-///   &Parser::with_parser::<GraphqlLexer<'_, str>, TypeSystemDocument<&str>, GraphqlErrors<&str>, _, GraphQL>(
+///   &syntactic::parse(
 ///     type_system_document,
-///   )
-///   .parse_str(
 ///     "type Query { a: String } \
 ///      type Subscription { newMessage(roomId: ID!): Message } \
 ///      type Message { sender: String }",
@@ -249,10 +239,10 @@ use derive_more::{IsVariant, TryUnwrap, Unwrap};
 /// )
 /// .expect("the SDL is a schema");
 ///
-/// let document = Parser::with_parser::<GraphqlLexer<'_, str>, ExecutableDocument<&str>, GraphqlErrors<&str>, _, GraphQL>(
+/// let document = syntactic::parse(
 ///   executable_document,
+///   r#"subscription NewMessages { newMessage(roomId: 123) { sender } }"#,
 /// )
-/// .parse_str(r#"subscription NewMessages { newMessage(roomId: 123) { sender } }"#)
 /// .expect("the subscription parses");
 ///
 /// let mut space = Space;

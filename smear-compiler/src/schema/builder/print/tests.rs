@@ -19,16 +19,14 @@ use smear_parser::{
       TypeSystemDefinition, TypeSystemDefinitionOrExtension, TypeSystemDocument,
     },
     error::ErrorData,
+    syntactic,
   },
   lexer::SyntaxErrorKind,
 };
-use tokora::{Parse as _, Parser, SimpleSpan};
+use tokora::SimpleSpan;
 
 use super::{
-  super::{
-    DefaultTables, GraphQL, GraphqlErrors, GraphqlLexer, MAX_CONST_VALUE_DEPTH, TextArena,
-    type_system_document,
-  },
+  super::{DefaultTables, MAX_CONST_VALUE_DEPTH, TextArena, type_system_document},
   Measure, Unprinted, canonical, escape, keep,
 };
 use crate::schema::{ConstKind, repr::default::Node};
@@ -36,15 +34,8 @@ use crate::schema::{ConstKind, repr::default::Node};
 /// The default of `input I { f: T = <literal> }`, printed, after checking the measure agrees.
 fn printed(literal: &str) -> String {
   let sdl = format!("input I {{ f: T = {literal} }}");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(&sdl)
-  .unwrap_or_else(|errors| panic!("`{sdl}` parses: {errors:?}"));
+  let document = syntactic::parse::<str, _>(type_system_document, &sdl)
+    .unwrap_or_else(|errors| panic!("`{sdl}` parses: {errors:?}"));
   let default = default_of(document.definitions()).expect("the document declares a default");
 
   let mut measure = Measure::default();
@@ -222,14 +213,7 @@ fn a_literal_past_the_ceiling_has_no_canonical_text() {
 #[test]
 fn a_string_that_is_not_utf8_does_not_parse() {
   let sdl: &[u8] = b"input I { f: T = [\"ok\", \"\xff\"] }";
-  let Err(errors) = Parser::with_parser::<
-    GraphqlLexer<'_, [u8]>,
-    TypeSystemDocument<&[u8]>,
-    GraphqlErrors<&[u8]>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse(sdl) else {
+  let Err(errors) = syntactic::parse::<[u8], _>(type_system_document, sdl) else {
     panic!("the byte lexer refuses a string literal that is not UTF-8");
   };
 
@@ -251,15 +235,8 @@ fn a_string_that_is_not_utf8_does_not_parse() {
 
 /// `input I { f: T = <written> }`, parsed.
 fn parse_default(sdl: &str) -> TypeSystemDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .unwrap_or_else(|errors| panic!("`{sdl}` parses: {errors:?}"))
+  syntactic::parse(type_system_document, sdl)
+    .unwrap_or_else(|errors| panic!("`{sdl}` parses: {errors:?}"))
 }
 
 /// A default kept by one walk into fresh destinations: the arena, the tables, and the root's slot.
