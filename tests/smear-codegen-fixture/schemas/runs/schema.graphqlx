@@ -1,0 +1,44 @@
+enum Color {
+  RED
+  GREEN
+}
+
+type Range {
+  min: Int!
+  max: Int!
+}
+
+type Author {
+  id: ID!
+  posts: [Post!]!
+}
+
+type Post {
+  id: ID!
+  author: Author!
+  color: Color!
+  range: Range!
+  related: [Post!]
+}
+
+type Links {
+  posts: [Post!]!
+}
+
+input Upto<T = Int> {
+  max: T!
+}
+
+input PostFilter {
+  color: Color = RED
+  ids: Upto<ID>
+}
+
+input Paint {
+  c: Color = GREEN
+  least: Upto<Int>
+}
+
+type Query {
+  post(id: ID!): Post
+}
