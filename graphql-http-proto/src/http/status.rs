@@ -20,6 +20,7 @@ pub(crate) struct Status {
 }
 
 impl Status {
+  pub(crate) const SWITCHING_PROTOCOLS: Self = Self::new(101, "Switching Protocols");
   pub(crate) const OK: Self = Self::new(200, "OK");
   pub(crate) const NO_CONTENT: Self = Self::new(204, "No Content");
   pub(crate) const BAD_REQUEST: Self = Self::new(400, "Bad Request");
@@ -32,6 +33,7 @@ impl Status {
   pub(crate) const CONTENT_TOO_LARGE: Self = Self::new(413, "Content Too Large");
   pub(crate) const UNSUPPORTED_MEDIA_TYPE: Self = Self::new(415, "Unsupported Media Type");
   pub(crate) const EXPECTATION_FAILED: Self = Self::new(417, "Expectation Failed");
+  pub(crate) const UPGRADE_REQUIRED: Self = Self::new(426, "Upgrade Required");
   pub(crate) const TOO_MANY_REQUESTS: Self = Self::new(429, "Too Many Requests");
   pub(crate) const INTERNAL_SERVER_ERROR: Self = Self::new(500, "Internal Server Error");
   pub(crate) const SERVICE_UNAVAILABLE: Self = Self::new(503, "Service Unavailable");

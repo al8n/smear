@@ -7,6 +7,9 @@ const INVITATION: u64 = 17;
 /// The length of `0\r\n\r\n`, which ends a stream whatever the mark says.
 const LAST_CHUNK: u64 = 5;
 
+/// What websocket-proto may have queued by itself: 19 frames of at most 127 octets.
+const FRAMES: u64 = 2_413;
+
 /// What the checks remember.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Records {
@@ -122,6 +125,36 @@ impl<A: App> Connection<A> {
     assert!(
       self.demands.is_empty() || !self.tx.under_high_water(),
       "a source waits to be asked for an event, and there is room for it"
+    );
+  }
+
+  /// Checks that a socket has read what it could, and holds no more than it may of what it could
+  /// not.
+  fn assert_socket(&self, socket: &Socket<A>) {
+    let unread = socket.unread();
+    let has_room = self.is_reading() && self.tx.under_high_water();
+    let waits = unread.waits || !self.input.is_empty() || self.eof;
+    assert!(
+      !(has_room && socket.has_drained(self.tx.written())),
+      "a socket that owes nothing any more was not closed"
+    );
+    assert!(
+      !(has_room && waits),
+      "what the client sent waits, and there is room to answer it"
+    );
+    let most = [self.options.ws_feed_chunk(), self.options.ws_max_message()]
+      .map(|octets| u64::from(octets.get()))
+      .into_iter()
+      .fold(0, u64::saturating_add);
+    let held = u64::try_from(unread.octets).unwrap_or(u64::MAX);
+    assert!(
+      held <= most,
+      "{held} octets of messages wait, more than one slice and one message"
+    );
+    let now = self.clock.mono();
+    assert!(
+      self.socket_timeout().is_none_or(|at| at > now),
+      "a deadline of websocket-proto that has passed was not told"
     );
   }
 

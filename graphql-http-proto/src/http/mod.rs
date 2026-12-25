@@ -2,13 +2,17 @@
 
 pub(crate) mod credential;
 pub(crate) mod date;
+pub(crate) mod decide;
+pub(crate) mod decode;
 pub(crate) mod encode;
+pub(crate) mod exchange;
 pub(crate) mod negotiate;
 pub(crate) mod op;
 mod origin;
 mod query;
 mod rest;
 mod route;
+pub(crate) mod status;
 mod stream;
 use std::{
   boxed::Box,
@@ -592,6 +596,20 @@ impl<A: App> Connection<A> {
       self.raise(TransportState::Lingering);
     } else {
       self.raise(TransportState::CloseAfterFlush);
+    }
+  }
+
+  /// Makes room for the next exchange: this one was read, and answered.
+  fn forget_exchange(&mut self) {
+    if let Some(http) = self.phase.http_mut() {
+      http.exchange = None;
+    }
+  }
+
+  /// Reads no other request, and forgets the exchange.
+  pub(crate) fn end_http(&mut self) {
+    if let Some(http) = self.phase.http_mut() {
+      http.end();
     }
   }
 

@@ -230,6 +230,19 @@ impl<A: App> Exchange<A> {
     core::mem::replace(&mut self.stage, Stage::Answered)
   }
 
+  /// The operation that runs, if one does.
+  pub(crate) const fn run(&self) -> Option<&Running> {
+    match &self.stage {
+      Stage::Running { run, .. } => Some(run),
+      Stage::Upgrading { .. }
+      | Stage::Asked { .. }
+      | Stage::Reading { .. }
+      | Stage::Ready { .. }
+      | Stage::Download { .. }
+      | Stage::Answered => None,
+    }
+  }
+
   /// The principal the request runs under, while the exchange holds it.
   pub(crate) const fn bound(&self) -> Option<&BoundHandle<A>> {
     match &self.stage {

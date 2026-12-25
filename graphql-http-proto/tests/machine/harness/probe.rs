@@ -21,6 +21,11 @@ impl Harness {
     self.handler.big_max = Some(most);
   }
 
+  /// How many octets the client sent and the connection had no room for yet.
+  pub fn unread(&self) -> usize {
+    self.unread.len()
+  }
+
   /// Whether the transport is over, in the words of `Connection::transport`: closed, or closing
   /// with nothing left to write.
   pub fn is_transport_over(&self) -> bool {
