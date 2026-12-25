@@ -33,9 +33,16 @@
 //! fields, of their arguments, of its input fields and of a directive definition's arguments; its
 //! `implements` entries; its union members; and the directive applications written on it and on
 //! its members, each followed by its type arguments as written and by its complete type arguments,
-//! defaults filled. Not a bound, a type parameter's default as it is written, a root or a value: a
-//! default is followed where it fills, since an occurrence's type, and an application's, holds what
-//! it filled. Nor an interface's instantiation into the types that implement it.
+//! defaults filled. A type written in a value is followed as a position of the definition whose
+//! parameters it may name: `Nest<[T]>` in the default `Nest<[T]> {}` of a field of `Nest<T>` grows
+//! `Nest` as the field's own type would. Not a bound, a type parameter's default as it is written,
+//! or a root: a default is followed where it fills, since an occurrence's type, and an
+//! application's, holds what it filled. Nor an interface's instantiation into the types that
+//! implement it.
+//!
+//! What this graph follows of a definition, `coerce`'s closure of derived instantiations expands,
+//! and nothing else: a type it expanded that the graph did not follow could derive a larger one
+//! without end, and only a limit would stop it.
 //!
 //! A contribution the orphan rule refuses, which another package writes into a definition, grows
 //! nothing: each followed position is read from the contributions the rule accepts, as
@@ -53,6 +60,7 @@ use crate::{
   graphqlx::{
     ApplicationId, DefId, MemberId, Model, NamedTy, NamedTypeExpr, SourceMap, Ty, TyId, TyKind,
     TypeExprId, TypeExprKind, TypeParam, TypeParamRef,
+    raw::RawValues,
     rules::{Accepted, Meanings, accepted, accepts_application},
   },
   kernel::scc,
@@ -69,15 +77,17 @@ pub(crate) struct Grown {
 
 /// The graph over `model`, whose files `sources` holds, `meanings` being the directives the root
 /// package's extension of a built-in may not apply, and what it finds there: the definitions that
-/// grow, and, when `marks`, which types are marked and which hold a marked one. `Err` when the
-/// graph cannot be numbered in a `u32`.
+/// grow, and, when `marks`, which types are marked and which hold a marked one. `values` tells the
+/// types that values write, while `model` holds their occurrences: `None` for a finished one. `Err`
+/// when the graph cannot be numbered in a `u32`.
 pub(crate) fn grown(
   model: &Model,
   sources: &SourceMap,
   meanings: Meanings,
+  values: Option<&RawValues<'_>>,
   marks: bool,
 ) -> Result<Grown, Overflow> {
-  let mut build = Build::new(model, sources, meanings)?;
+  let mut build = Build::new(model, sources, meanings, values)?;
   build.roots()?;
   if build.growing.is_empty() {
     // No edge grows, so no definition does, and nothing is marked.
@@ -196,7 +206,7 @@ struct Edge {
 }
 
 /// The graph built over one model, and what it finds there.
-struct Build<'a> {
+struct Build<'a, 'p> {
   /// The model it is built over.
   model: &'a Model,
   /// The model's files: which package wrote each contribution, which the orphan rule judges.
@@ -204,6 +214,8 @@ struct Build<'a> {
   /// The directives the root package's extension of a built-in may not apply, read where the
   /// model's built-ins may not answer them yet.
   meanings: Meanings,
+  /// What tells the types that values write, while the model holds their occurrences.
+  values: Option<&'a RawValues<'p>>,
   /// The node of each definition's first type parameter, by definition, then one past the last.
   prefix: Vec<u32>,
   /// The node the next type to be named is given, which is also the count of nodes so far.
@@ -222,11 +234,16 @@ struct Build<'a> {
   pending: Vec<TyId>,
 }
 
-impl<'a> Build<'a> {
+impl<'a, 'p> Build<'a, 'p> {
   /// The build over `model`, its type parameters numbered: one pass over the definitions. The
   /// kernel numbers its discoveries from one in a `u32`, so the count of nodes stays below
   /// `u32::MAX`.
-  fn new(model: &'a Model, sources: &'a SourceMap, meanings: Meanings) -> Result<Self, Overflow> {
+  fn new(
+    model: &'a Model,
+    sources: &'a SourceMap,
+    meanings: Meanings,
+    values: Option<&'a RawValues<'p>>,
+  ) -> Result<Self, Overflow> {
     let defs = model.defs();
     let mut prefix: Vec<u32> = Vec::with_capacity((defs.len() as usize).saturating_add(1));
     let mut next: u32 = 0;
@@ -243,6 +260,7 @@ impl<'a> Build<'a> {
       model,
       sources,
       meanings,
+      values,
       prefix,
       next,
       entries: Vec::new(),
@@ -401,9 +419,10 @@ impl<'a> Build<'a> {
   /// The followed positions of every definition that has a type parameter: each field's type and
   /// its arguments' types, each input field's and each directive argument's type, each
   /// `implements` entry and union member, and the type arguments and the type of each application
-  /// written on the definition and on each of its members, an enum's values among them. Each is
-  /// read from the contributions the orphan rule accepts, as `rules::accepted` answers, alone: what
-  /// a contribution it refuses writes grows nothing.
+  /// written on the definition and on each of its members, an enum's values among them; and, while
+  /// the model holds their occurrences, the types that the definition's values write. Each is read
+  /// from the contributions the orphan rule accepts, as `rules::accepted` answers, alone: what a
+  /// contribution it refuses writes grows nothing.
   fn roots(&mut self) -> Result<(), Overflow> {
     let model: &'a Model = self.model;
     let sources: &'a SourceMap = self.sources;
@@ -411,7 +430,7 @@ impl<'a> Build<'a> {
       if self.param(id, 0).is_none() {
         continue;
       }
-      for part in model.def(id).contributions() {
+      for (index, part) in (0..).zip(model.def(id).contributions()) {
         let judged = accepted(model, sources, id, &part);
         if judged == Accepted::Refused {
           continue;
@@ -428,6 +447,11 @@ impl<'a> Build<'a> {
           self.member(member)?;
           for argument in model.member(member).arguments() {
             self.member(argument)?;
+          }
+        }
+        if let Some(values) = self.values {
+          for head in values.followed_heads(model, self.meanings, judged, id, index) {
+            self.walk(head)?;
           }
         }
       }

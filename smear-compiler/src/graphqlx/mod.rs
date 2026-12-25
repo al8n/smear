@@ -96,10 +96,8 @@
 //! directive no operation can apply and applications' type arguments reach,
 //! [`is_metadata`](Def::is_metadata); and whether it grows, one of its type parameters reaching
 //! itself with a type argument that wraps what it was given, [`grows`](Def::grows), read off the
-//! graph [`UnboundedInstantiation`] builds. A definition, a contribution and a member each answer
-//! `has_errors()`: whether a phase or a rule reported an error in it, a syntax error aside.
-//! GraphQL's introspection meta-types are definitions of [`Origin::Compat`], which a code
-//! generator skips.
+//! graph [`UnboundedInstantiation`] builds, over the types that values write as well. A definition,
+//! a contribution and a member each answer `has_errors()`: whether a phase or a rule reported an
 //!
 //! [`Model::member`] answers each field, argument, input field and enum value, a [`Member`]: its
 //! kind, name, owner, parent, location, extent and description, its type, its default, a field's
@@ -435,10 +433,10 @@
 //!
 //! [`UnboundedInstantiation`] refuses a generic definition that reaches itself with a type argument
 //! that grows, which a backend that makes one copy per instantiation could never finish.
-//! [`analyze`] never runs it, so [`Analysis::is_ok`] means what it meant. A backend composes it into
-//! its own [`visit`], and its verdict is the conjunction of the two. The analysis builds the rule's
-//! graph once itself, after instantiation, and [`Def::grows`] answers which definitions it finds
-//! to grow.
+//! [`analyze`] never runs it, so [`Analysis::is_ok`] means what it meant. A backend composes it
+//! into its own [`visit`], and its verdict is the conjunction of the two. The analysis builds the
+//! rule's graph once itself, after instantiation, over the types that values write as well, and
+//! [`Def::grows`] answers which definitions it finds to grow.
 //!
 //! # Sources and rendering
 //!
@@ -497,6 +495,7 @@
 //! or a package's files, changes no id and no diagnostic. Ids are stable within one analysis, and
 //! not across versions of smear; across analyses a definition is known by its canonical name, which
 //! no id enters.
+//!
 //!
 //! # What is not here
 //!

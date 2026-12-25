@@ -40,6 +40,15 @@ All notable changes to Smear are documented in this file.
     (`smear::graphqlx::division-by-zero`), `DiagnosticKind::ShiftOutOfRange`
     (`smear::graphqlx::shift-out-of-range`), and `DiagnosticKind::InvalidOperand`
     (`smear::graphqlx::invalid-operand`).
+- `smear-compiler`: the type that a GraphQLx value writes before it, `Url("…")` or
+  `Circle<f32> { r: 1 }`, is analyzed as every other written type is.
+  - Its type arguments, their count, their defaults, their bounds and the limits are judged where it
+    is written, with the codes a field's type gives. What it instantiates is judged with the definition's instantiations, and
+    `Model::instantiations` lists a closed instantiation that only such a type writes.
+  - The values such a value holds count toward `Limits::max_values`.
+  - **Growth follows values:** `Def::grows()` answers `true` for a definition that reaches itself
+    with a larger type argument through a type that a default or a directive's argument names, and
+    `UnboundedInstantiation` reports a definition that grows through one alone at its name.
 - `smear-compiler`: GraphQLx type aliases analysis.
   - **Model and visitor:** `DefKind::Alias`, `Def::aliased()`, `TypeExprKind::Alias(AliasTypeExpr)`
     (`def()` and `args()`), and `Site::AliasedType`. `TypeExpr::ty()` holds the fully expanded

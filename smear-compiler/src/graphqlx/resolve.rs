@@ -79,6 +79,7 @@ use super::{
   limits::Limits,
   model::{DefKind, IntPrimitive, ModelBuilder, ModuleKind, Primitive},
   package::{IntegerProvider, Layout},
+  raw::HeadName,
   set::{PackageView, ROOT},
   source::SourceMap,
 };
@@ -301,7 +302,8 @@ pub(crate) enum Resolved {
   /// `primitive`.
   NonZero(NonZeroAlias),
   /// A module.
-  // Lowering asks for no module, so only the test-support door reads which one this is.
+  // Lowering asks at most whether a head names one, so only the test-support door reads which one
+  // this is.
   Module(#[allow(dead_code)] ModuleId),
   /// The generic parameter in scope at this index.
   Param(u32),
@@ -316,6 +318,8 @@ pub(crate) struct NonZeroAlias {
   pub(crate) non_zero: DefId,
   /// The definition of the primitive it is of.
   pub(crate) primitive: DefId,
+}
+
 /// Result of silently checking whether a path in value position names a constant.
 #[derive(Clone, Copy)]
 pub(crate) enum ConstantLookup {
@@ -846,6 +850,59 @@ impl Scopes<'_> {
     let mut segments: Vec<Segment<'_>> = Vec::with_capacity(path.segments().len());
     let root = digest(path, request.source, &mut segments);
     self.resolve_segments(names, reporter, request, root, &segments)
+  }
+
+  /// Resolves the path `root` and `segments` spell as [`resolve`](Self::resolve) does, in silence:
+  /// nothing is reported, and no near miss is looked for. What `request` wants alone is answered: a
+  /// module where a type is wanted is `Resolved::Unresolved`.
+  pub(crate) fn resolve_segments_silent(
+    &self,
+    names: &ModelBuilder,
+    request: &Request<'_>,
+    root: Root,
+    segments: &[Segment<'_>],
+  ) -> Resolved {
+    self
+      .walk(names, request, root, segments)
+      .unwrap_or(Resolved::Unresolved)
+  }
+
+  /// What `path`, the name of a head written where `request` says, which wants a type, resolves to
+  /// as a type, and what it names at all, in silence: what to say of a name that is no type turns
+  /// on the type expected of the value, which is not known here.
+  ///
+  /// A module and a definition of one name in one module are refused where they are declared, and
+  /// the definition is answered, as it is everywhere no module is wanted: so a constant is asked
+  /// about before a module.
+  pub(crate) fn resolve_head<S: AsRef<[u8]>>(
+    &self,
+    names: &ModelBuilder,
+    request: &Request<'_>,
+    path: &Path<S>,
+  ) -> (Resolved, HeadName) {
+    let mut segments: Vec<Segment<'_>> = Vec::with_capacity(path.segments().len());
+    let root = digest(path, request.source, &mut segments);
+    let resolved = self.resolve_segments_silent(names, request, root, &segments);
+    if resolved != Resolved::Unresolved || matches!(root, Root::Unknown(_)) {
+      return (resolved, HeadName::Type);
+    }
+    let param = match (root, segments.first()) {
+      (Root::Relative, Some(first)) => param(request.params, first.name),
+      _ => None,
+    };
+    let constant = self.resolve_constant_silent(names, request.module, root, &segments, param);
+    if !matches!(constant, ConstantLookup::NotConstant) {
+      return (resolved, HeadName::Constant);
+    }
+    let module = Request {
+      wanted: Wanted::Module,
+      ..*request
+    };
+    let named = match self.resolve_segments_silent(names, &module, root, &segments) {
+      Resolved::Module(_) => HeadName::Module,
+      _ => HeadName::Nothing,
+    };
+    (resolved, named)
   }
 
   /// Resolves the path `root` and `segments` spell, as [`resolve`](Self::resolve) does.

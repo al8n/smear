@@ -53,20 +53,28 @@ pub(crate) mod growth;
 /// Marks each definition of `builder` that grows, once instantiation has typed every occurrence
 /// and completed every application: one of its type parameters reaches itself, through the
 /// positions a copy of an instantiation needs, with a type argument that wraps what it was given.
-/// The graph is read off the model as instantiation left it, which holds everything it reads, and
-/// off `sources` and `meanings`, which tell the contributions and the applications the orphan rule
-/// refuses, which grow nothing: the model's built-ins answer nothing until it is finished.
+/// The graph is read off the model as instantiation left it, which holds everything it reads; off
+/// `values`, which tells the types that each definition's values write; and off `sources` and
+/// `meanings`, which tell the contributions and the applications the orphan rule refuses, which
+/// grow nothing: the model's built-ins answer nothing until it is finished.
 ///
 /// A graph too large to number in a `u32`, which only a model of tens of gigabytes holds, marks
 /// nothing: what a derived instantiation costs is then bounded by the limits alone, as it is
 /// everywhere.
-pub(crate) fn grow(builder: &mut ModelBuilder, sources: &SourceMap, meanings: Meanings) {
-  let Ok(grown) = growth::grown(builder.so_far(), sources, meanings, false) else {
+pub(crate) fn grow(
+  builder: &mut ModelBuilder,
+  sources: &SourceMap,
+  meanings: Meanings,
+  values: &RawValues<'_>,
+) {
+  let Ok(grown) = growth::grown(builder.so_far(), sources, meanings, Some(values), false) else {
     return;
   };
   for def in grown.defs {
     builder.set_grows(def);
   }
+}
+
 }
 
 /// A type being walked, with the index of the next of its children to look at: a walk's stack

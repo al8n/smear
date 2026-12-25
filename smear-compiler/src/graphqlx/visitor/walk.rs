@@ -62,7 +62,7 @@ impl<'a> Walk<'a> {
     }
     Self {
       model,
-      cx: Cx::new(model, sources, reporter),
+      cx: Cx::new(model, sources, packages, reporter),
       covered,
       ends,
       types: Vec::new(),

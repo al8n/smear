@@ -185,12 +185,13 @@ use smear_lexer::{
   graphqlx::{FloatSuffix, LitFloat, LitInt},
 };
 use smear_parser::graphqlx::ast::{
-  self, ConstArgument, ConstDirective, ConstDirectives, ConstInputValue, DefaultInputValue,
-  DefinitionName, DescribedTypeSystemDefinition, EnumValueDefinition, ExecutableDirectiveLocation,
+  self, BinaryOperatorKind, ConstArgument, ConstDefinition, ConstDirective, ConstDirectives,
+  ConstInputValue, ConstObjectField, DefaultInputValue, DefinitionName,
+  DescribedTypeSystemDefinition, EnumValueDefinition, ExecutableDirectiveLocation, Expression,
   ExtensionName, FieldDefinition, ImplementInterfaces, InputValueDefinition, Name, Path,
-  RootOperationTypeDefinition, StringValue, Type, TypeDefinition, TypeExtension, TypePath,
-  TypeSystemDefinition, TypeSystemDirectiveLocation, TypeSystemExtension, TypeSystemItem,
-  WhereClause,
+  PrefixOperatorKind, RootOperationTypeDefinition, StringValue, TermOperators, Type,
+  TypeDefinition, TypeExtension, TypePath, TypeSystemDefinition, TypeSystemDirectiveLocation,
+  TypeSystemExtension, TypeSystemItem, WhereClause,
 };
 use tokora::{
   SimpleSpan,
@@ -215,7 +216,8 @@ use super::{
     Primitive, Root, RootOperation, Run, UnaryOp, Written,
   },
   raw::{
-    FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawField, RawKind, RawValues,
+    BlockNodeMeta, FloatSpelling, FloatSuffixKind, HeadName, HeadOwner, IntSpelling, Radix,
+    RawArgument, RawField, RawHead, RawKind, RawTree, RawValues,
   },
   resolve::{self, NonZeroAlias, ParamName, Position, Request, Resolved, Scopes, Wanted},
   set::{PackageView, ROOT},
@@ -266,6 +268,9 @@ pub(crate) fn lower<'p>(
     argument: 0,
     segments: Vec::new(),
     type_args: Vec::new(),
+    heads: Vec::new(),
+    head_types: Vec::new(),
+    head_segments: Vec::new(),
   };
   let attached = lowering.targets(declarations);
   // `attached` is sorted by target, so each definition's extensions are the next run of it. The
@@ -291,6 +296,9 @@ pub(crate) fn lower<'p>(
     next = end;
   }
   lowering.schema(declarations, sources.package_sources(ROOT));
+  if !lowering.builder.names_refused() {
+    lowering.lower_heads();
+  }
   lowering.values
 }
 
@@ -334,6 +342,75 @@ struct Lowering<'l, 'x, 'p> {
   /// The arguments of the written types being lowered, gathered until each one's are all
   /// appended: one buffer for every written type.
   type_args: Vec<TypeExprId>,
+  /// Every head read so far, whose rows [`lower_heads`](Self::lower_heads) appends.
+  heads: Vec<Head>,
+  /// Every type the heads write, each head's in pre-order, a head's after the one's before it: one
+  /// row of the block each, in its order.
+  head_types: Vec<HeadType>,
+  /// The segments of those types' paths, each path's one run.
+  head_segments: Vec<Sym>,
+}
+
+/// A head as it is read: [`RawHead`] before its occurrence is appended.
+#[derive(Clone, Copy)]
+struct Head {
+  /// Its row of the heads' types.
+  ty: u32,
+  /// The source it is written in.
+  source: u32,
+  names: HeadName,
+  owner: Option<HeadOwner>,
+  /// The row of its path, for a name that is no type.
+  path: Option<u32>,
+  /// Whether it names a type parameter, itself or in a type nested in it.
+  open: bool,
+}
+
+/// One type a head writes, itself or one nested in it.
+#[derive(Clone, Copy)]
+struct HeadType {
+  kind: HeadTypeKind,
+  non_null: bool,
+  /// Where the whole type is written.
+  span: SimpleSpan,
+  /// One past the last type nested in it: its arguments, or its element, are the type after it, the
+  /// type at that one's `after`, and so on up to its own.
+  after: u32,
+}
+
+#[derive(Clone, Copy)]
+enum HeadTypeKind {
+  Path(HeadPath),
+  List,
+}
+
+/// A path a head's type is, resolved.
+#[derive(Clone, Copy)]
+struct HeadPath {
+  root: PathRoot,
+  /// Its segments' run of the heads' segments.
+  segments: Run,
+  span: SimpleSpan,
+  resolved: Resolved,
+}
+
+/// What the walk of the types one head nests has still to do.
+enum PendingHead<'t, S> {
+  /// Read a type argument, the root of a chain of lists of its own.
+  Argument(&'t Type<S>),
+  /// Read a list's element.
+  Element(&'t Type<S>),
+  /// Close the type at this row: every type nested in it is read.
+  Leave(u32),
+}
+
+/// What an application is written on, as the heads in its arguments ask.
+#[derive(Clone, Copy)]
+enum AppliedOn {
+  /// The definition itself.
+  Definition,
+  /// A member, or the schema.
+  Other,
 }
 
 /// Where one definition's members start: its first direct member's id, and its first argument's,
@@ -474,6 +551,10 @@ struct Part<'p> {
 struct Site<'p> {
   /// The definition whose parameters a parameter in scope is.
   owner: Option<DefId>,
+  /// The contribution's index among the owner's: 0 where there is none.
+  contribution: u32,
+  /// The application on the owner itself whose argument is being read, if one is.
+  application: Option<ApplicationId>,
   /// The module it is written in.
   module: ModuleId,
   /// The source it is written in.
@@ -1325,6 +1406,8 @@ impl Lowering<'_, '_, '_> {
           replaces: replaces && contribution == 0,
           site: Site {
             owner: Some(def),
+            contribution,
+            application: None,
             module,
             source: item.source,
             params: table.as_slice(),
@@ -1474,7 +1557,8 @@ impl Lowering<'_, '_, '_> {
       Occurrences::Applications => {
         if let Some(directives) = shape.directives {
           for directive in directives.directives() {
-            let Some(application) = self.application(part.site, directive) else {
+            let Some(application) = self.application(part.site, directive, AppliedOn::Definition)
+            else {
               return;
             };
             self
@@ -1913,7 +1997,7 @@ impl Lowering<'_, '_, '_> {
       return;
     };
     for directive in directives.directives() {
-      let Some(application) = self.application(site, directive) else {
+      let Some(application) = self.application(site, directive, AppliedOn::Other) else {
         return;
       };
       self.builder.push_member_application(member, application);
@@ -1923,7 +2007,7 @@ impl Lowering<'_, '_, '_> {
     }
   }
 
-  /// Lowers the application `directive`, written where `site` says: itself, and, once its
+  /// Lowers the application `directive`, written on `on` where `site` says: itself, and, once its
   /// directive resolves, its type arguments, then its arguments. One whose directive names nothing
   /// keeps its path, and nothing written inside it is lowered. Answers its id, or `None` when the
   /// name arena refused the directive's own path before the application was pushed.
@@ -1931,6 +2015,7 @@ impl Lowering<'_, '_, '_> {
     &mut self,
     site: Site<'_>,
     directive: &ConstDirective<S>,
+    on: AppliedOn,
   ) -> Option<ApplicationId> {
     let source = site.source.get();
     let name = directive.name();
@@ -1986,6 +2071,13 @@ impl Lowering<'_, '_, '_> {
     if !self.builder.names_refused()
       && let Some(arguments) = directive.arguments()
     {
+      let site = Site {
+        application: match on {
+          AppliedOn::Definition => Some(application),
+          AppliedOn::Other => None,
+        },
+        ..site
+      };
       self.application_arguments(site, application, def, path, arguments.arguments());
     }
     Some(application)
@@ -2079,7 +2171,8 @@ impl Lowering<'_, '_, '_> {
   /// number with its radix, a boolean with its value, and a path with its root, as the model
   /// records it and as the resolver reads it, its segments, interned, each with where it is
   /// written, and the generic parameter in scope its first segment names when it has no root.
-  /// Walked with an explicit stack. Nothing in it is resolved. Answers the tree.
+  /// Walked with an explicit stack. Nothing in it is resolved but the types its heads write, each
+  /// kept for [`lower_heads`](Self::lower_heads). Answers the tree.
   ///
   /// A supplied package's value is charged its literals first, all of them, as [`literals`] counts
   /// them: one whose literals are more than `Limits::max_values` has left is refused whole, as
@@ -2344,21 +2437,7 @@ impl Lowering<'_, '_, '_> {
         ConstInputValue::List(_) => RawKind::List,
         ConstInputValue::Set(_) => RawKind::Set,
         ConstInputValue::Map(_) => RawKind::Map,
-        ConstInputValue::Object(object) => {
-          // The object's whole run of fields, appended before any object nested in it is entered.
-          // A field's name is interned as a member's is, so a name never interned is no member's.
-          let first = dense(self.values.fields.len());
-          for field in object.fields() {
-            let name = field.name();
-            let spelled = String::from_utf8_lossy(name.source().as_ref());
-            let found = self.builder.find(spelled.as_bytes());
-            self.values.fields.push(RawField {
-              name: found,
-              at: *name.as_span(),
-            });
-          }
-          RawKind::Object(first)
-        }
+        ConstInputValue::Object(object) => RawKind::Object(self.object_fields(object.fields())),
       };
       let at = self.values.push_node(kind, span);
       if open {
@@ -2417,7 +2496,17 @@ impl Lowering<'_, '_, '_> {
         ConstInputValue::Object(object) => {
           pending.push(Read::Leave(at));
           for field in object.fields().iter().rev() {
-            pending.push(Read::Enter(field.value()));
+            pending.push(Read::Enter(field.value(), child_ctx));
+          }
+        }
+        ConstInputValue::Typed(typed) => {
+          pending.push(Read::Leave(at));
+          pending.push(Read::Enter(typed.value(), child_ctx));
+        }
+        ConstInputValue::TypedObject(typed) => {
+          pending.push(Read::Leave(at));
+          for field in typed.fields().iter().rev() {
+            pending.push(Read::Enter(field.value(), child_ctx));
           }
         }
         ConstInputValue::Boolean(_)
@@ -2442,6 +2531,232 @@ impl Lowering<'_, '_, '_> {
       );
     }
     Some(self.values.push_tree(root, source, site.module))
+  /// Appends the rows of `fields`, the whole run an object writes, before any object nested in it
+  /// is entered: the first. A field's name is interned as a member's is, so a name never interned
+  /// is no member's.
+  fn object_fields<S: AsRef<[u8]>>(&mut self, fields: &[ConstObjectField<S>]) -> u32 {
+    let first = dense(self.values.fields.len());
+    for field in fields {
+      let name = field.name();
+      let spelled = String::from_utf8_lossy(name.source().as_ref());
+      let found = self.builder.find(spelled.as_bytes());
+      self.values.fields.push(RawField {
+        name: found,
+        at: *name.as_span(),
+      });
+    }
+    first
+  }
+
+  /// Reads the head `written`, written where `site` says, and every type nested in it: its row of
+  /// the heads, or `None` when the name arena refused a path of it. Its own name is resolved in
+  /// silence, and each type nested in it as a written type is. Walked with an explicit stack.
+  fn head<S: AsRef<[u8]>>(&mut self, site: Site<'_>, written: &TypePath<S>) -> Option<u32> {
+    let path = written.path();
+    let (root, segments) = self.head_path(path)?;
+    let request = Request {
+      module: site.module,
+      source: site.source,
+      wanted: Wanted::Type,
+      position: Position::Type,
+      params: site.params,
+    };
+    let (resolved, names) = self.scopes.resolve_head(&*self.builder, &request, path);
+    // What a name that is no type is refused for is coercion's to say, by its path.
+    let named = if matches!(names, HeadName::Type) {
+      None
+    } else {
+      let start = resolve::root(path, site.source);
+      let param = match (start, path.segments().first()) {
+        (resolve::Root::Relative, Some(first)) => {
+          resolve::param(site.params, first.source().as_ref())
+        }
+        _ => None,
+      };
+      let spans = path.segments().iter().map(|name: &Name<S>| *name.as_span());
+      let segments = self.segments.iter().copied().zip(spans);
+      Some(self.values.push_path(Some(root), start, param, segments))
+    };
+    // Nothing else says anything of a root of a kind lowering does not know.
+    if matches!(resolve::root(path, site.source), resolve::Root::Unknown(_)) {
+      self.unknown(site.source.get(), *path.span());
+    }
+    let mut open = matches!(resolved, Resolved::Param(_));
+    let ty = self.push_head_type(
+      HeadTypeKind::Path(HeadPath {
+        root,
+        segments,
+        span: *path.span(),
+        resolved,
+      }),
+      false,
+      *written.span(),
+    );
+    let mut pending: Vec<PendingHead<'_, S>> = vec![PendingHead::Leave(ty)];
+    if let Some(generics) = written.type_generics() {
+      pending.extend(generics.params().iter().rev().map(PendingHead::Argument));
+    }
+    while let Some(next) = pending.pop() {
+      let ty = match next {
+        PendingHead::Leave(at) => {
+          let after = dense(self.head_types.len());
+          if let Some(row) = self.head_types.get_mut(at as usize) {
+            row.after = after;
+          }
+          continue;
+        }
+        PendingHead::Argument(ty) => {
+          self.past_wrappers(site, ty);
+          ty
+        }
+        PendingHead::Element(ty) => ty,
+      };
+      match ty {
+        Type::List(list) => {
+          let at = self.push_head_type(HeadTypeKind::List, ty.required(), *ty.span());
+          pending.push(PendingHead::Leave(at));
+          pending.push(PendingHead::Element(list.ty()));
+        }
+        Type::Path(written) => {
+          let path = written.path();
+          let (root, segments) = self.head_path(path)?;
+          let resolved = self
+            .scopes
+            .resolve(&*self.builder, self.reporter, &request, path);
+          open |= matches!(resolved, Resolved::Param(_));
+          let at = self.push_head_type(
+            HeadTypeKind::Path(HeadPath {
+              root,
+              segments,
+              span: *path.span(),
+              resolved,
+            }),
+            ty.required(),
+            *ty.span(),
+          );
+          pending.push(PendingHead::Leave(at));
+          if let Some(generics) = written.type_generics() {
+            pending.extend(generics.params().iter().rev().map(PendingHead::Argument));
+          }
+        }
+      }
+    }
+    let head = dense(self.heads.len());
+    self.heads.push(Head {
+      ty,
+      source: site.source.get(),
+      names,
+      owner: site.owner.map(|def: DefId| HeadOwner {
+        def,
+        part: site.contribution,
+        application: site.application,
+      }),
+      path: named,
+      open,
+    });
+    Some(head)
+  }
+
+  /// Keeps the segments of `path`, one a head writes: its root as the model records it, and their
+  /// run. A root of a kind lowering does not know is recorded as none. `None` when the name arena
+  /// refused a segment.
+  fn head_path<S: AsRef<[u8]>>(&mut self, path: &Path<S>) -> Option<(PathRoot, Run)> {
+    let root = self.written_path(path);
+    if self.builder.names_refused() {
+      return None;
+    }
+    let start = dense(self.head_segments.len());
+    self.head_segments.extend_from_slice(&self.segments);
+    let segments = Run {
+      start,
+      len: dense(self.segments.len()),
+    };
+    Some((root.unwrap_or(PathRoot::Relative), segments))
+  }
+
+  /// Appends a type a head writes over `span`, with nothing nested in it yet: its row.
+  fn push_head_type(&mut self, kind: HeadTypeKind, non_null: bool, span: SimpleSpan) -> u32 {
+    let row = dense(self.head_types.len());
+    self.head_types.push(HeadType {
+      kind,
+      non_null,
+      span,
+      after: row.saturating_add(1),
+    });
+    row
+  }
+
+  /// Appends the occurrences of every head read, and hands the heads on with the values. It runs
+  /// last: the block is the end of the table, where one function takes it off again, and the rows
+  /// before it are in the order the model's walk reaches them.
+  fn lower_heads(&mut self) {
+    let from = self.builder.type_expr_count();
+    // The heads' types are one row of the block each, in their order.
+    let id = |row: u32| TypeExprId::new(from.saturating_add(row));
+    let types = core::mem::take(&mut self.head_types);
+    let segments = core::mem::take(&mut self.head_segments);
+    let mut heads: Vec<RawHead> = Vec::with_capacity(self.heads.len());
+    for head in core::mem::take(&mut self.heads) {
+      let end = types
+        .get(head.ty as usize)
+        .map_or(head.ty, |ty: &HeadType| ty.after);
+      let owner = head.owner.map(|owner: HeadOwner| owner.def);
+      for ty in types
+        .get(head.ty as usize..end as usize)
+        .unwrap_or_default()
+      {
+        let occurrence = self
+          .builder
+          .push_type_expr(Location::new(head.source, ty.span), ty.non_null);
+        if let HeadTypeKind::Path(path) = ty.kind {
+          self.builder.set_type_expr_path(
+            occurrence,
+            path.root,
+            path.segments.of(&segments),
+            Location::new(head.source, path.span),
+          );
+          self.name_occurrence(occurrence, owner, path.resolved);
+        }
+      }
+      heads.push(RawHead {
+        occurrence: id(head.ty),
+        names: head.names,
+        path: head.path,
+        said: false,
+        owner: head.owner,
+      });
+    }
+    debug_assert_eq!(
+      self.builder.type_expr_count(),
+      from.saturating_add(dense(types.len())),
+      "each type a head writes is one row of the block"
+    );
+    // An occurrence's arguments and its element are appended after it, so they are given to it once
+    // the rows stand.
+    let mut args: Vec<TypeExprId> = Vec::new();
+    for (row, ty) in (0_u32..).zip(&types) {
+      let mut child = row.saturating_add(1);
+      args.clear();
+      while child < ty.after {
+        args.push(id(child));
+        child = types
+          .get(child as usize)
+          .map_or(ty.after, |nested: &HeadType| nested.after);
+      }
+      match ty.kind {
+        HeadTypeKind::List => {
+          if let Some(&element) = args.first() {
+            self.builder.set_type_expr_list(id(row), element);
+          }
+        }
+        HeadTypeKind::Path(_) => {
+          if !args.is_empty() {
+            self.builder.set_type_expr_args(id(row), &args);
+          }
+        }
+      }
+    }
+    self.values.set_heads(heads, id(0));
   }
 
   /// The tree of `value`, written where `site` says, whose literals are more than the `left` that
@@ -2727,11 +3042,23 @@ impl Lowering<'_, '_, '_> {
       position,
       params: site.params,
     };
-    match self
+    let resolved = self
       .scopes
-      .resolve(&*self.builder, self.reporter, &request, path)
-    {
-      Resolved::Def(def) => self.builder.resolve_named(id, def),
+      .resolve(&*self.builder, self.reporter, &request, path);
+    self.name_occurrence(id, site.owner, resolved);
+  }
+
+  /// Gives the occurrence `id` what its path resolved to, `owner` being the definition whose type
+  /// parameters are in scope where it is written.
+  fn name_occurrence(&mut self, id: TypeExprId, owner: Option<DefId>, resolved: Resolved) {
+    match resolved {
+      Resolved::Def(def) => {
+        if self.builder.def_kind(def) == Some(DefKind::Alias) {
+          self.builder.resolve_alias(id, def);
+        } else {
+          self.builder.resolve_named(id, def);
+        }
+      }
       // `NonZeroU32` and its kin name `core`'s `NonZero`, of the primitive they spell. The row is
       // a renamed `NonZero`'s too, so the primitive is noted beside it for instantiation, which
       // expands the alias.
@@ -2743,12 +3070,12 @@ impl Lowering<'_, '_, '_> {
         self.builder.note_non_zero(id, primitive);
       }
       Resolved::Param(index) => {
-        if let Some(owner) = site.owner {
+        if let Some(owner) = owner {
           self.builder.resolve_param(id, owner, index);
         }
       }
-      // Name resolution has reported a path that names nothing; a type is wanted, which no module
-      // is.
+      // A path that names no type was reported by name resolution, or is a head's own name; a type
+      // is wanted, which no module is.
       Resolved::Module(_) | Resolved::Unresolved => {}
     }
   }
@@ -3098,6 +3425,8 @@ impl Lowering<'_, '_, '_> {
     let root = shape.roots.get(index)?;
     let site = Site {
       owner: None,
+      contribution: 0,
+      application: None,
       module: entry.module,
       source: entry.item.source,
       params: &[],
@@ -3139,12 +3468,14 @@ impl Lowering<'_, '_, '_> {
     };
     let site = Site {
       owner: None,
+      contribution: 0,
+      application: None,
       module: entry.module,
       source: entry.item.source,
       params: &[],
     };
     for directive in directives.directives() {
-      let Some(application) = self.application(site, directive) else {
+      let Some(application) = self.application(site, directive, AppliedOn::Other) else {
         return;
       };
       self
@@ -3647,8 +3978,9 @@ fn literals<S>(value: &ConstInputValue<S>, cap: u32) -> Option<u32> {
 }
 
 /// The value at `index` among those `value` holds, in the order `Lowering::value` reads them: a
-/// list's and a set's elements, a map's entries each its key and then its value, and an object's
-/// fields' values, each in written order. `None` past the last, and for a value that holds none.
+/// list's and a set's elements, a map's entries each its key and then its value, an object's
+/// fields' values, a typed object among them, each in written order, and a typed value's one value.
+/// `None` past the last, and for a value that holds none.
 fn held<S>(value: &ConstInputValue<S>, index: usize) -> Option<&ConstInputValue<S>> {
   match value {
     ConstInputValue::List(list) => list.values().get(index),
@@ -3665,6 +3997,11 @@ fn held<S>(value: &ConstInputValue<S>, index: usize) -> Option<&ConstInputValue<
       let field = object.fields().get(index)?;
       Some(field.value())
     }
+    ConstInputValue::Typed(typed) => (index == 0).then(|| typed.value()),
+    ConstInputValue::TypedObject(typed) => {
+      let field = typed.fields().get(index)?;
+      Some(field.value())
+    }
     ConstInputValue::Boolean(_)
     | ConstInputValue::String(_)
     | ConstInputValue::Float(_)
@@ -3672,8 +4009,6 @@ fn held<S>(value: &ConstInputValue<S>, index: usize) -> Option<&ConstInputValue<
     | ConstInputValue::Enum(_)
     | ConstInputValue::Null(_)
     | ConstInputValue::Char(_)
-    | ConstInputValue::TypedObject(_)
-    | ConstInputValue::Typed(_)
     | ConstInputValue::Block(_)
     | ConstInputValue::Paren(_)
     | ConstInputValue::Bytes(_)
