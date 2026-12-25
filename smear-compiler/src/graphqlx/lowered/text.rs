@@ -17,6 +17,7 @@ use tokora::diagnostic::Location;
 
 use crate::{
   graphqlx::{
+    code::DiagnosticKind,
     diagnostic::Diagnostics,
     id::{ApplicationId, DefId, IdRange, MemberId},
     model::{
@@ -79,6 +80,18 @@ pub(super) struct Full;
 /// Whether a piece was written.
 pub(super) type Written = Result<(), Full>;
 
+/// How many lookups the writer made of directive applications and of a literal's fields and enum
+/// values.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Work {
+  /// Directive applications inspected while searching for `@oneOf`, `@specifiedBy` or
+  /// `@deprecated`.
+  pub(super) applications: u64,
+  /// Name comparisons made while indexing and searching input object fields and enum values.
+  pub(super) member_comparisons: u64,
+}
+
 /// The text being written.
 pub(super) struct Writer<'l, 'a> {
   /// The schema.
@@ -95,29 +108,30 @@ pub(super) struct Writer<'l, 'a> {
   pub(super) reports: Reports,
   /// The most octets it has.
   max: usize,
+  /// The most simultaneously open brackets admitted when re-parsing a default literal.
+  pub(super) max_nesting_depth: usize,
   /// What `@deprecated` says of each member that was asked, read once however many types have it.
   deprecations: BTreeMap<MemberId, Option<Option<&'a str>>>,
+  /// Whether each input object definition that was asked applies `@oneOf`, read once however many
+  /// instantiations it has.
+  one_of: BTreeMap<DefId, bool>,
+  /// The `url` of `@specifiedBy` on each scalar definition that was asked, read once however many
+  /// instantiations it has.
+  specified_by: BTreeMap<DefId, Option<&'a str>>,
+  /// Lookups counted by tests.
+  #[cfg(test)]
+  work: Work,
 }
 
 /// Writes `lowered`, in `max` octets at most, keeping `ceiling` reports; `Err` with them, when a
 /// default was refused or the limit was passed.
-pub(super) fn write(lowered: &Lowered<'_>, max: u32, ceiling: usize) -> Result<Text, Diagnostics> {
-  let mut writer = Writer {
-    lowered,
-    text: String::new(),
-    marks: Vec::new(),
-    at: lowered
-      .named
-      .roots
-      .iter()
-      .flatten()
-      .next()
-      .map_or_else(|| Location::entire(0), |root: &RootType| root.at),
-    defaults: Defaults::default(),
-    reports: Reports::new(ceiling),
-    max: max as usize,
-    deprecations: BTreeMap::new(),
-  };
+pub(super) fn write(
+  lowered: &Lowered<'_>,
+  max: u32,
+  max_nesting_depth: usize,
+  ceiling: usize,
+) -> Result<Text, Diagnostics> {
+  let mut writer = Writer::new(lowered, max, max_nesting_depth, ceiling);
   if writer.schema().is_err() {
     writer.reports.full(writer.at, max);
   }
@@ -126,6 +140,32 @@ pub(super) fn write(lowered: &Lowered<'_>, max: u32, ceiling: usize) -> Result<T
     sdl: writer.text,
     marks: writer.marks,
   })
+}
+
+/// Writes `lowered`, returning the text and what the writer's searches cost.
+#[cfg(test)]
+pub(super) fn write_counted(
+  lowered: &Lowered<'_>,
+  max: u32,
+  max_nesting_depth: usize,
+  ceiling: usize,
+) -> Result<(Text, Work), Diagnostics> {
+  let mut writer = Writer::new(lowered, max, max_nesting_depth, ceiling);
+  if writer.schema().is_err() {
+    writer.reports.full(writer.at, max);
+  }
+  let work = Work {
+    applications: writer.work.applications,
+    member_comparisons: writer.defaults.comparisons,
+  };
+  writer.reports.finish()?;
+  Ok((
+    Text {
+      sdl: writer.text,
+      marks: writer.marks,
+    },
+    work,
+  ))
 }
 
 /// Whether `text` reads back as itself when it is written as a block string, which loses a common
@@ -140,41 +180,6 @@ fn is_block(text: &str) -> bool {
     && text
       .split('\n')
       .any(|line: &str| holds(line) && !line.starts_with([' ', '\t']))
-}
-
-/// The first application of `directive` among `applications`.
-fn application<'a>(
-  model: &'a Model,
-  applications: &[ApplicationId],
-  directive: DefId,
-) -> Option<Application<'a>> {
-  applications
-    .iter()
-    .map(|&id: &ApplicationId| model.application(id))
-    .find(|one: &Application<'a>| one.directive() == Resolution::Resolved(directive))
-}
-
-/// The value of the argument `argument` of the first application of `directive` among
-/// `applications`: `None` when the directive is not applied, and `Some(None)` when it gives the
-/// argument no string.
-fn applied<'a>(
-  model: &'a Model,
-  applications: &[ApplicationId],
-  directive: DefId,
-  argument: &str,
-) -> Option<Option<&'a str>> {
-  Some(
-    application(model, applications, directive)?
-      .arguments()
-      .iter()
-      .find(|given: &&ApplicationArgument| model.member(given.argument()).name() == argument)
-      .and_then(
-        |given: &ApplicationArgument| match model.value(given.value()).kind() {
-          ValueKind::String(text) => Some(text),
-          _ => None,
-        },
-      ),
-  )
 }
 
 /// Whether the wire has the integers of `int` as strings: those that a double does not hold are.
@@ -206,6 +211,110 @@ fn scalar_description(model: &Model, def: DefId) -> String {
 }
 
 impl<'l, 'a> Writer<'l, 'a> {
+  /// A writer for `lowered`, bounded by `max` octets, `max_nesting_depth` brackets in re-parsed
+  /// default literals, and `ceiling` reports.
+  pub(super) fn new(
+    lowered: &'l Lowered<'a>,
+    max: u32,
+    max_nesting_depth: usize,
+    ceiling: usize,
+  ) -> Self {
+    Self {
+      lowered,
+      text: String::new(),
+      marks: Vec::new(),
+      at: lowered
+        .named
+        .roots
+        .iter()
+        .flatten()
+        .next()
+        .map_or_else(|| Location::entire(0), |root: &RootType| root.at),
+      defaults: Defaults::default(),
+      reports: Reports::new(ceiling),
+      max: max as usize,
+      max_nesting_depth,
+      deprecations: BTreeMap::new(),
+      one_of: BTreeMap::new(),
+      specified_by: BTreeMap::new(),
+      #[cfg(test)]
+      work: Work::default(),
+    }
+  }
+
+  /// The first application of `directive` among `applications`.
+  fn application(
+    &mut self,
+    applications: &[ApplicationId],
+    directive: DefId,
+  ) -> Option<Application<'a>> {
+    let model = self.lowered.model;
+    for &id in applications {
+      #[cfg(test)]
+      {
+        self.work.applications = self.work.applications.saturating_add(1);
+      }
+      let one = model.application(id);
+      if one.directive() == Resolution::Resolved(directive) {
+        return Some(one);
+      }
+    }
+    None
+  }
+
+  /// The value of the argument `argument` of the first application of `directive` among
+  /// `applications`: `None` when the directive is not applied, and `Some(None)` when it gives the
+  /// argument no string.
+  fn applied(
+    &mut self,
+    applications: &[ApplicationId],
+    directive: DefId,
+    argument: &str,
+  ) -> Option<Option<&'a str>> {
+    let model = self.lowered.model;
+    let one = self.application(applications, directive)?;
+    Some(
+      one
+        .arguments()
+        .iter()
+        .find(|given: &&ApplicationArgument| model.member(given.argument()).name() == argument)
+        .and_then(
+          |given: &ApplicationArgument| match model.value(given.value()).kind() {
+            ValueKind::String(text) => Some(text),
+            _ => None,
+          },
+        ),
+    )
+  }
+
+  /// Whether `of`, the input object `def`, applies `@oneOf`, remembered for all its
+  /// instantiations.
+  fn is_one_of(&mut self, def: DefId, of: Def<'a>) -> bool {
+    if let Some(&is) = self.one_of.get(&def) {
+      return is;
+    }
+    let model = self.lowered.model;
+    let is = self
+      .application(of.applications(), model.builtins().one_of())
+      .is_some();
+    self.one_of.insert(def, is);
+    is
+  }
+
+  /// The `url` of `@specifiedBy` on `of`, the scalar `def`, remembered for all its
+  /// instantiations.
+  fn specified_by_url(&mut self, def: DefId, of: Def<'a>) -> Option<&'a str> {
+    if let Some(&url) = self.specified_by.get(&def) {
+      return url;
+    }
+    let model = self.lowered.model;
+    let url = self
+      .applied(of.applications(), model.builtins().specified_by(), "url")
+      .flatten();
+    self.specified_by.insert(def, url);
+    url
+  }
+
   /// Adds the whole schema.
   fn schema(&mut self) -> Written {
     let lowered = self.lowered;
@@ -291,6 +400,14 @@ impl<'l, 'a> Writer<'l, 'a> {
     self.push("\"")
   }
 
+  /// Reports an internal refusal at `at` so an incomplete lowering fails closed rather than
+  /// writing unreadable GraphQL text.
+  fn unsupported(&mut self, at: Location, message: &'static str) {
+    if let Some(report) = self.reports.start(DiagnosticKind::UnsupportedInGraphql, at) {
+      self.reports.keep(report.message(message));
+    }
+  }
+
   /// Whether the `schema` block would say nothing: the schema has no description, each root has
   /// the name that GraphQL presumes it by, and no other type has such a name, which GraphQL would
   /// take for that root.
@@ -299,28 +416,70 @@ impl<'l, 'a> Writer<'l, 'a> {
     self.lowered.model.schema().description().is_none()
       && ROOTS.iter().zip(&named.roots).all(
         |(&(_, name), root): (&(&str, &str), &Option<RootType>)| match root {
-          Some(root) => self.called(root.ty, Side::Output) == name,
+          Some(root) => self.called_name(root.ty, Side::Output) == Some(name),
           None => self.lowered.named(name).is_none(),
         },
       )
   }
 
   /// Adds the `schema` block, unless it would say nothing.
+  ///
+  /// GraphQL's grammar forbids an empty `schema { }` block, so when a lowering has no root
+  /// operation at all, omitting the block is sound only when `says_nothing` holds; otherwise a
+  /// reached type named `Query`, `Mutation` or `Subscription` would be silently presumed a root,
+  /// or the schema's description would be dropped, so each conflicting item is refused instead.
   fn schema_block(&mut self) -> Written {
     if self.says_nothing() {
       return Ok(());
     }
-    if let Some(description) = self.lowered.model.schema().description() {
+    let lowered = self.lowered;
+    let roots = lowered.named.roots;
+    if roots.iter().all(Option::is_none) {
+      for &(_, name) in &ROOTS {
+        if let Some(ty) = lowered.named(name)
+          && let Some(report) = self
+            .reports
+            .start(DiagnosticKind::UnsupportedInGraphql, ty.location())
+        {
+          self.reports.keep(
+            report
+              .message(format!(
+                "`{name}` would be presumed a root operation type in GraphQL, which has no empty \
+                 `schema` block"
+              ))
+              .help(
+                "add a root operation type, or rename the type so GraphQL does not presume it is \
+                 a root",
+              ),
+          );
+        }
+      }
+      if let Some(description) = lowered.model.schema().description()
+        && let Some(report) = self
+          .reports
+          .start(DiagnosticKind::UnsupportedInGraphql, description.location())
+      {
+        self.reports.keep(
+          report
+            .message(
+              "a schema description requires a `schema` block, which GraphQL cannot write without \
+               a root operation type",
+            )
+            .help("add a root operation type, or remove the schema description"),
+        );
+      }
+      return Ok(());
+    }
+    if let Some(description) = lowered.model.schema().description() {
       self.description(description.text(), "")?;
     }
     self.push("schema {\n")?;
-    let roots = self.lowered.named.roots;
     for ((keyword, _), root) in ROOTS.into_iter().zip(roots) {
       if let Some(root) = root {
         self.push("  ")?;
         self.push(keyword)?;
         self.push(": ")?;
-        let name = self.called(root.ty, Side::Output);
+        let name = self.called(root.ty, Side::Output, root.at);
         self.word(name, root.at)?;
         self.push("\n")?;
       }
@@ -328,19 +487,27 @@ impl<'l, 'a> Writer<'l, 'a> {
     self.push("}\n")
   }
 
-  /// What the type `ty` is called on `side`.
-  fn called(&self, ty: RowId, side: Side) -> &'l str {
+  /// What the type `ty` is called on `side`, if it has a GraphQL name.
+  fn called_name(&self, ty: RowId, side: Side) -> Option<&'l str> {
     let named = &self.lowered.named;
     match named.called.get(&Position { ty, side }) {
-      Some(&Called::Type(at)) => &named.types[at].name,
-      Some(&Called::Specified(name)) => name,
-      // A list and a set have no name, and are spelled by what they hold.
-      None => "",
+      Some(&Called::Type(at)) => Some(&named.types[at].name),
+      Some(&Called::Specified(name)) => Some(name),
+      None => None,
     }
   }
 
+  /// What the type `ty` is called on `side`, failing closed at `at` if it has no GraphQL name.
+  fn called(&mut self, ty: RowId, side: Side, at: Location) -> &'l str {
+    if let Some(name) = self.called_name(ty, side) {
+      return name;
+    }
+    self.unsupported(at, "the GraphQL name of this type could not be determined");
+    ""
+  }
+
   /// `ty` as GraphQL writes it on `side`, with a `!` of its own when `non_null`.
-  fn spell(&self, mut ty: RowId, mut non_null: bool, side: Side) -> String {
+  fn spell(&mut self, mut ty: RowId, mut non_null: bool, side: Side, at: Location) -> String {
     let model = self.lowered.model;
     let rows = &self.lowered.named.closed.rows;
     let mut spelled = String::new();
@@ -384,7 +551,7 @@ impl<'l, 'a> Writer<'l, 'a> {
       lists.push(non_null);
       (ty, non_null) = (element, element_non_null);
     }
-    spelled.push_str(self.called(ty, side));
+    spelled.push_str(self.called(ty, side, at));
     if non_null {
       spelled.push('!');
     }
@@ -398,15 +565,16 @@ impl<'l, 'a> Writer<'l, 'a> {
   }
 
   /// What the lowering says of a type that it made up, in one place.
-  fn made_description(&self, of: Of) -> Option<String> {
+  fn made_description(&mut self, of: Of, at: Location) -> Option<String> {
+    let lowered = self.lowered;
     match of {
       Of::Wrapper { union, value, .. } => {
-        let union = self.lowered.named.parts.get(union.index())?.as_deref()?;
-        let value = self.spell(value, false, Side::Output);
+        let union = lowered.named.parts.get(union.index())?.as_deref()?;
+        let value = self.spell(value, false, Side::Output, at);
         Some(format!("The member `{value}` of `{union}`."))
       }
       Of::Entry(_) => Some("An entry of a map.".to_string()),
-      Of::Scalar(def) => Some(scalar_description(self.lowered.model, def)),
+      Of::Scalar(def) => Some(scalar_description(lowered.model, def)),
       Of::Type(_) | Of::Input(_) => None,
     }
   }
@@ -433,7 +601,7 @@ impl<'l, 'a> Writer<'l, 'a> {
 
   /// Adds the type `of`, which is called `name` and comes from `at`.
   fn definition(&mut self, name: &str, at: Location, of: Of) -> Written {
-    let made = self.made_description(of);
+    let made = self.made_description(of, at);
     let made = made.as_deref();
     match of {
       Of::Type(row) => self.declared(name, at, row),
@@ -443,7 +611,7 @@ impl<'l, 'a> Writer<'l, 'a> {
         self.push(" {\n  ")?;
         self.word("value", at)?;
         self.push(": ")?;
-        let value = self.spell(value, true, Side::Output);
+        let value = self.spell(value, true, Side::Output, at);
         self.word(&value, at)?;
         self.push("\n}\n")
       }
@@ -456,12 +624,12 @@ impl<'l, 'a> Writer<'l, 'a> {
         self.push(" {\n  ")?;
         self.word("key", at)?;
         self.push(": ")?;
-        let key = self.spell(entry.key, true, entry.side);
+        let key = self.spell(entry.key, true, entry.side, at);
         self.word(&key, at)?;
         self.push("\n  ")?;
         self.word("value", at)?;
         self.push(": ")?;
-        let value = self.spell(entry.value.ty, entry.value.non_null, entry.side);
+        let value = self.spell(entry.value.ty, entry.value.non_null, entry.side, at);
         self.word(&value, at)?;
         self.push("\n}\n")
       }
@@ -496,7 +664,7 @@ impl<'l, 'a> Writer<'l, 'a> {
       DefKind::InputObject => {
         self.begin(description, "input", name, at)?;
         // Without it GraphQL would take a value with two of the fields, or with none.
-        if application(model, of.applications(), model.builtins().one_of()).is_some() {
+        if self.is_one_of(def, of) {
           self.push(" @oneOf")?;
         }
         self.members(row, of.input_fields(), Some(Side::Input))
@@ -512,13 +680,7 @@ impl<'l, 'a> Writer<'l, 'a> {
       }
       DefKind::Scalar => {
         self.begin(description, "scalar", name, at)?;
-        let url = applied(
-          model,
-          of.applications(),
-          model.builtins().specified_by(),
-          "url",
-        );
-        if let Some(Some(url)) = url {
+        if let Some(url) = self.specified_by_url(def, of) {
           self.push(" @specifiedBy(url: ")?;
           self.quoted(url)?;
           self.push(")")?;
@@ -537,8 +699,9 @@ impl<'l, 'a> Writer<'l, 'a> {
     };
     for (place, declared) in declared.iter().enumerate() {
       self.push(if place == 0 { " implements " } else { " & " })?;
-      let name = self.called(declared.interface, Side::Output);
-      self.word(name, model.type_expr(declared.at).location())?;
+      let at = model.type_expr(declared.at).location();
+      let name = self.called(declared.interface, Side::Output, at);
+      self.word(name, at)?;
     }
     Ok(())
   }
@@ -592,7 +755,7 @@ impl<'l, 'a> Writer<'l, 'a> {
       self.push("  ")?;
       self.word(key, at)?;
       self.push(": ")?;
-      let spelled = self.spell(member.ty, false, Side::Input);
+      let spelled = self.spell(member.ty, false, Side::Input, at);
       self.word(&spelled, at)?;
       self.push("\n")?;
     }
@@ -687,11 +850,16 @@ impl<'l, 'a> Writer<'l, 'a> {
     let model = self.lowered.model;
     let used = self.lowered.named.uses.get(&Held { ty: row, member });
     let (Some(&used), Some(written)) = (used, model.member(member).ty()) else {
+      self.unsupported(
+        model.member(member).location(),
+        "the lowered type of this member could not be determined",
+      );
       return Ok(());
     };
     self.push(": ")?;
-    let spelled = self.spell(used.ty, used.non_null, side);
-    self.word(&spelled, model.type_expr(written).location())?;
+    let at = model.type_expr(written).location();
+    let spelled = self.spell(used.ty, used.non_null, side, at);
+    self.word(&spelled, at)?;
     match side {
       Side::Input => self.default(member, row, used),
       Side::Output => Ok(()),
@@ -701,14 +869,17 @@ impl<'l, 'a> Writer<'l, 'a> {
   /// Adds `@deprecated`, when `member` is.
   fn deprecation(&mut self, member: MemberId) -> Written {
     let model = self.lowered.model;
-    let deprecation = *self.deprecations.entry(member).or_insert_with(|| {
-      applied(
-        model,
+    let deprecation = if let Some(&found) = self.deprecations.get(&member) {
+      found
+    } else {
+      let found = self.applied(
         model.member(member).applications(),
         model.builtins().deprecated(),
         "reason",
-      )
-    });
+      );
+      self.deprecations.insert(member, found);
+      found
+    };
     let Some(reason) = deprecation else {
       return Ok(());
     };
