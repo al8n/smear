@@ -1,8 +1,9 @@
 # smear-codegen-cli
 
-The `smear-codegen` command. It writes the Rust that [`smear-codegen`](../smear-codegen) generates
-from GraphQL and GraphQLx schemas, for a project that checks the file in and reads it in review, in
-place of generating it from a `build.rs`. `publish = false` for now.
+The `smear-codegen` command. It writes the Rust and lowered GraphQL SDL files that
+[`smear-codegen`](../smear-codegen) produces from GraphQL and GraphQLx schemas, for a project that
+checks the files in and reads them in review, in place of generating them from a `build.rs`.
+`publish = false` for now.
 
 ```sh
 smear-codegen generate          # writes every output the manifest names
@@ -62,6 +63,10 @@ file = "src/schema.rs"
 root = "app"                    # the package that is the program
 waive = ["smear::schema::missing-query-root-operation-type"]
 span-table = false
+
+[[graphql]]
+file = "schema.graphql"
+root = "app"
 ```
 
 ### `[[package]]`
@@ -91,6 +96,21 @@ span-table = false
 | `[output.serde]`: `serialize`, `deserialize`, `path` | off | the table, empty or not, turns serde's two derives on; a key turns one off, or says where serde is |
 
 A Rust fact of a scalar has no key: the schema's `@rust` states it.
+
+### `[[graphql]]`
+
+| Key | Default | Sets |
+|---|---|---|
+| `file`, `root` | required | the lowered GraphQL SDL file, and the package that is the program |
+| `base-form` | `"package"` | `"file"` for GraphQL |
+| `[graphql.base-names]`: `package`, `file`, `rust`, `default-directive`, `default-literal` | the library's | the names of the base's package, file and definitions |
+| `max-rows` | the library's | `Lowering::with_max_rows` |
+| `max-text-bytes` | the library's | `Lowering::with_max_text_bytes` |
+| `max-nesting-depth` | the library's | `Lowering::with_max_nesting_depth`, at most what the parser takes, 24 |
+
+Every `[[graphql]]` entry is validated through GraphQL's schema builder before anything is written;
+a schema without a query root or with any validation error fails without writing the file. Base
+directives (`@rust`, `@default`) are not written to the lowered SDL.
 
 ### `[analysis]`
 

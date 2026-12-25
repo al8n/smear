@@ -75,8 +75,13 @@ pub fn run(command: Command, manifest: &Path, out: &mut dyn Write, err: &mut dyn
   // not be a file that a package reads.
   let mut directories: Vec<Option<Directory>> = read.packages.iter().map(|_| None).collect();
   let mut unread = vec![false; read.packages.len()];
-  for output in &read.outputs {
-    for index in read.reached(output.root) {
+  let roots = read
+    .outputs
+    .iter()
+    .map(|output| output.root)
+    .chain(read.graphql.iter().map(|graphql| graphql.root));
+  for root in roots {
+    for index in read.reached(root) {
       if directories[index].is_some() || unread[index] {
         continue;
       }
@@ -150,6 +155,44 @@ pub fn run(command: Command, manifest: &Path, out: &mut dyn Write, err: &mut dyn
     for written in [Some(rust), table].into_iter().flatten() {
       status = status.max(written.settle(command, base, out, err));
     }
+  }
+
+  for graphql in &read.graphql {
+    let reached = read.reached(graphql.root);
+    let packages: Option<Vec<_>> = reached
+      .iter()
+      .map(|&index| directories[index].as_ref().map(Directory::package))
+      .collect();
+    // One that could not be read was reported.
+    let Some(packages) = packages else {
+      continue;
+    };
+    let [root, dependencies @ ..] = packages.as_slice() else {
+      continue;
+    };
+    let generator = Base::new(graphql.options.clone());
+    let schema = Schema::new(&generator, root, dependencies);
+    let prepared =
+      match build::prepare_graphql(&schema, &read.limits, &read.analysis, &graphql.lowering) {
+        Ok(prepared) => prepared,
+        Err(failed) => {
+          let _ = writeln!(err, "{failed}");
+          status = status.max(if failed.io_error().is_some() {
+            UNUSABLE
+          } else {
+            FAILED
+          });
+          continue;
+        }
+      };
+    let _ = write!(err, "{}", prepared.warnings());
+
+    let written = Written {
+      shown: graphql.file.clone(),
+      text: prepared.sdl(),
+      lines: true,
+    };
+    status = status.max(written.settle(command, base, out, err));
   }
   status
 }
@@ -262,9 +305,9 @@ fn table_as_written(file: &str) -> String {
   }
 }
 
-/// What stops `generate` from writing Rust over a schema, or over another output: two outputs of one
-/// file, an output's span table counted, and an output that is the manifest or a file a package
-/// reads.
+/// What stops `generate` from writing over a schema, or over another output: two outputs of one
+/// file (an output's span table and any `[[graphql]]` output counted), and an output that is the
+/// manifest or a file a package reads.
 fn clashes(
   read: &Manifest,
   manifest: &Path,
@@ -293,6 +336,15 @@ fn clashes(
           output.file
         ));
       }
+    }
+  }
+  for graphql in &read.graphql {
+    let path = &graphql.file;
+    let what = format!("the graphql output `{path}`");
+    if let Some(other) = taken.insert(identity(&base.join(path)), what) {
+      clashes.push(format!(
+        "the graphql output `{path}` would write {path}, which is {other}"
+      ));
     }
   }
   clashes
