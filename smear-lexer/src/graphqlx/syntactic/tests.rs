@@ -623,28 +623,43 @@ fn syntactic_token_kind_census() {
   }
 }
 
-/// Each GraphQLx token is the size of its largest payload, a block string literal: a slice, six
-/// `usize` and a `bool`, whose spare values hold the token's own discriminant. A payload that
-/// outgrew it would make every token larger, in a document that never writes one.
+/// Each GraphQLx token is a tag beside its largest payloads, which are a slice and one word: a
+/// literal and its shape, its character or its prefix. A payload that outgrew them would make every
+/// token larger, in a document that never writes one.
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn a_token_is_the_size_of_a_block_string_literal() {
-  use crate::{LitBlockStr, graphqlx::lossless::LosslessToken};
+fn a_token_is_a_tag_beside_a_slice_and_a_word() {
+  use crate::{
+    LitBlockStr, LitInlineStr,
+    graphqlx::{LitFloat, LitInt, lossless::LosslessToken},
+  };
 
   assert_eq!(
-    core::mem::size_of::<LitBlockStr<&str>>(),
-    72,
-    "a block string literal"
-  );
-  assert_eq!(
-    core::mem::size_of::<SyntacticToken<&str>>(),
-    72,
-    "the syntactic token"
-  );
-  assert_eq!(
-    core::mem::size_of::<LosslessToken<&str>>(),
-    72,
-    "the lossless token"
+    [
+      ("a block string", core::mem::size_of::<LitBlockStr<&str>>()),
+      (
+        "an inline string",
+        core::mem::size_of::<LitInlineStr<&str>>()
+      ),
+      ("an integer", core::mem::size_of::<LitInt<&str>>()),
+      ("a float", core::mem::size_of::<LitFloat<&str>>()),
+      (
+        "the syntactic token",
+        core::mem::size_of::<SyntacticToken<&str>>()
+      ),
+      (
+        "the lossless token",
+        core::mem::size_of::<LosslessToken<&str>>()
+      ),
+    ],
+    [
+      ("a block string", 24),
+      ("an inline string", 24),
+      ("an integer", 24),
+      ("a float", 24),
+      ("the syntactic token", 32),
+      ("the lossless token", 32),
+    ]
   );
 }
 

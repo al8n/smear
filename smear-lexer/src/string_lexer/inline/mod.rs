@@ -121,7 +121,7 @@ where
 /// ```
 ///
 /// The complex carriers keep theirs: `variant_type!` declares `source` first, so their derived
-/// `Ord` compares the source first and breaks ties on line facts computed from that same source —
+/// `Ord` compares the source first and breaks ties on what is computed from that same source —
 /// one relation, with no gap for a third value to fall into. A caller who wants source order over
 /// a whole literal writes it, and says so: `lit.as_str().cmp(other)`.
 ///

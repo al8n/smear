@@ -5,100 +5,7 @@ use tokora::{
 
 use crate::error::{LexemeErrors, StringError, StringErrors};
 
-use super::{
-  super::SealedWrapper, BlockLineExtras, LitBlockStr, LitComplexBlockStr, LitPlainBlockStr,
-};
-
-/// Where a block-string body closes, and how many `\"""` escapes came before: what
-/// [`find_block_close_simd`] answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BlockClose {
-  /// The byte offset, within the body, of the start of the closing `"""`, or `None` if the body
-  /// has none.
-  close: Option<usize>,
-  /// How many `\"""` escape sequences the scan passed.
-  escaped: usize,
-}
-
-/// SIMD-accelerated scan over a block-string body to locate the closing
-/// `"""` and count any `\"""` escape sequences along the way.
-///
-/// This replaces the inner per-byte `BlockStringToken` Logos DFA with a
-/// memchr-style hop: we use `memspan::skip::skip_until` to jump straight
-/// to the next `"`, then verify the surrounding bytes scalar-side. Most
-/// real description blocks contain only a handful of `"` candidates
-/// (often zero before the closing triple), so this is essentially a
-/// single SIMD scan over the whole body.
-///
-/// The grammar is GraphQL §2.9.5: `\"""` is the only escape; a lone `\`
-/// is just content. A `"""` is the end iff the immediately preceding
-/// byte is *not* `\`.
-///
-/// Returns a [`BlockClose`] whose `close` is the byte offset (within `body`)
-/// of the start of the closing `"""`, or `None` if `body` does not contain a
-/// closing triple-quote (caller will emit `StringError::unterminated_block_string`),
-/// and whose `escaped` is the count of `\"""` escapes passed.
-#[inline]
-fn find_block_close_simd(body: &[u8]) -> BlockClose {
-  let mut pos = 0usize;
-  let mut escaped = 0usize;
-
-  while pos < body.len() {
-    // Hop to the next `"` candidate. memchr inside lexsimd routes to
-    // the platform-optimal SIMD path; on aarch64 this is the NEON
-    // `vceqq + vorrq + shrn-extract` chain seen in `memspan::skip::*`.
-    let q_off = match memspan::skip::skip_until(&body[pos..], b'"') {
-      Some(n) => pos + n,
-      None => {
-        return BlockClose {
-          close: None,
-          escaped,
-        };
-      }
-    };
-
-    // Need three bytes to form `"""`. If we don't have them, the body
-    // ends inside an opening run of fewer than three quotes — that's
-    // unterminated.
-    if q_off + 3 > body.len() {
-      return BlockClose {
-        close: None,
-        escaped,
-      };
-    }
-
-    // Verify the next two bytes are also `"` (i.e. this `"` starts a
-    // triple). If not, this is a single `"` of content; resume past it.
-    if body[q_off + 1] != b'"' || body[q_off + 2] != b'"' {
-      pos = q_off + 1;
-      continue;
-    }
-
-    // We have `"""` at `q_off`. Is it `\"""` (escape)?
-    //
-    // GraphQL block-string escape rules: only `\"""` is recognized.
-    // A standalone `\` is just literal content. So we only need to
-    // look at the single byte immediately before — no need to count
-    // backslashes for "escape the escape" semantics. (`\\"""` is
-    // parsed as `\` + `\"""`, which our caller scans byte-by-byte
-    // when computing line metadata anyway.)
-    if q_off > 0 && body[q_off - 1] == b'\\' {
-      escaped += 1;
-      pos = q_off + 3;
-      continue;
-    }
-
-    return BlockClose {
-      close: Some(q_off),
-      escaped,
-    };
-  }
-
-  BlockClose {
-    close: None,
-    escaped,
-  }
-}
+use super::{super::SealedWrapper, BlockScan, LitBlockStr, find_block_close_simd};
 
 #[derive(Logos, Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[logos(crate = tokora::logos, error(StringError<char>))]
@@ -150,52 +57,17 @@ where
   let remainder_str = remainder.as_ref();
   let body_bytes = remainder_str.as_bytes();
 
-  let BlockClose {
-    close: close_off,
-    escaped: escaped_triple_count,
-  } = find_block_close_simd(body_bytes);
+  let BlockScan { close, escaped, .. } = find_block_close_simd(body_bytes);
 
-  match close_off {
+  match close {
     Some(start) => {
       // Consume up to (and including) the closing """
-      let end_off = start + 3;
-      lexer.bump(end_off);
-
-      // Inner content (between opening and closing)
-      let content = &remainder_str[..start];
-
-      // Sub-lex inner content to gather normalization facts + capacity.
-      // This pass is per-line (terminator-driven state machine) and
-      // stays scalar.
-      let mut lines = BlockLineTok::lexer_with_extras(content, BlockLineExtras::default());
-      while lines.next().is_some() {
-        // callbacks update lines.extras
-      }
-
-      // Build the normalization plan + exact capacity
-      let plan = super::compute_block_normalization_plan(
-        &lines.extras,
-        !content.is_empty(),
-        escaped_triple_count,
-      );
-
-      if plan.is_clean {
-        return Ok(LitPlainBlockStr::new(lexer.slice()).into());
-      }
-
-      Ok(
-        LitComplexBlockStr::new(
-          lexer.slice(),
-          escaped_triple_count,
-          lines.extras.has_cr_terminators,
-          plan.leading_blank_lines,
-          plan.effective_trailing,
-          plan.common_indent,
-          plan.total_lines,
-          plan.required_capacity,
-        )
-        .into(),
-      )
+      lexer.bump(start + 3);
+      Ok(LitBlockStr::lexed(
+        lexer.slice(),
+        &body_bytes[..start],
+        escaped,
+      ))
     }
     None => {
       // EOF without closing """ — bump to end of input and report.
@@ -203,87 +75,6 @@ where
       Err(LexemeErrors::new().into_unterminated(StringError::unterminated_block_string()))
     }
   }
-}
-
-#[derive(Logos, Debug)]
-#[logos(crate = tokora::logos, extras = BlockLineExtras)]
-enum BlockLineTok {
-  /// Body of a line (never includes a terminator).
-  #[regex(r#"[^\r\n]+"#, on_line_body, allow_greedy = true)]
-  LineBody,
-  /// One line terminator: \r\n | \r | \n
-  #[regex(r#"\r\n|\r|\n"#, on_terminator)]
-  Terminator,
-}
-
-#[inline]
-fn on_line_body(lex: &mut Lexer<'_, BlockLineTok>) {
-  let line = lex.slice();
-  let len = line.len(); // UTF-8 bytes
-  let blank = super::is_blank_line(line.as_bytes());
-  let line_idx = lex.extras.terminators; // 0 for first logical line
-
-  if !lex.extras.saw_nonblank_any {
-    if blank {
-      lex.extras.leading_blank_lines += 1;
-      lex.extras.pending_blank_body_bytes += len;
-    } else {
-      lex.extras.saw_nonblank_any = true;
-
-      if line_idx > 0 {
-        let ind = super::leading_ws_indent(line.as_bytes());
-        lex.extras.common_indent = Some(lex.extras.common_indent.map_or(ind, |m| m.min(ind)));
-        lex.extras.nonblank_after_first_count += 1;
-      }
-      lex.extras.nonblank_body_bytes += len;
-
-      // discard pending leading blanks
-      lex.extras.pending_blank_body_bytes = 0;
-      lex.extras.trailing_blank_lines = 0;
-    }
-  } else if blank {
-    // may end up middle or trailing
-    lex.extras.pending_blank_body_bytes += len;
-    lex.extras.trailing_blank_lines += 1;
-  } else {
-    // nonblank after some content
-    if line_idx > 0 {
-      let ind = super::leading_ws_indent(line.as_bytes());
-      lex.extras.common_indent = Some(lex.extras.common_indent.map_or(ind, |m| m.min(ind)));
-      lex.extras.nonblank_after_first_count += 1;
-    }
-    lex.extras.nonblank_body_bytes += len;
-
-    // pending blanks are now 'middle' (kept)
-    lex.extras.middle_blank_body_bytes += lex.extras.pending_blank_body_bytes;
-    lex.extras.pending_blank_body_bytes = 0;
-
-    lex.extras.trailing_blank_lines = 0;
-  }
-
-  lex.extras.saw_body_this_line = true;
-}
-
-#[inline]
-fn on_terminator(lex: &mut Lexer<'_, BlockLineTok>) {
-  let t = lex.slice().as_bytes();
-  if !t.is_empty() && t[0] == b'\r' {
-    lex.extras.has_cr_terminators = true;
-  }
-
-  // Empty physical line (no LineBody since last terminator) is a blank line
-  if !lex.extras.saw_body_this_line {
-    if !lex.extras.saw_nonblank_any {
-      lex.extras.leading_blank_lines += 1;
-      // (body bytes = 0)
-    } else {
-      lex.extras.trailing_blank_lines += 1;
-      // (body bytes = 0; pending already accounts for it if any)
-    }
-  }
-
-  lex.extras.terminators += 1;
-  lex.extras.saw_body_this_line = false;
 }
 
 #[cfg(test)]
@@ -308,6 +99,13 @@ mod tests {
   use std::format;
 
   use super::*;
+
+  /// Where a body closes, and how many `\"""` escapes came before.
+  #[derive(Debug, PartialEq, Eq)]
+  struct BlockClose {
+    close: Option<usize>,
+    escaped: usize,
+  }
 
   /// Reference impl: byte-for-byte equivalent to the `BlockStringToken`
   /// Logos DFA, as a pure function answering a [`BlockClose`] so we can
@@ -337,7 +135,8 @@ mod tests {
   /// Drive both implementations on every fixture and assert parity.
   fn parity(body: &str, label: &str) {
     let bytes = body.as_bytes();
-    let simd = find_block_close_simd(bytes);
+    let BlockScan { close, escaped, .. } = find_block_close_simd(bytes);
+    let simd = BlockClose { close, escaped };
     let logos = find_block_close_logos_reference(body);
     assert_eq!(
       simd, logos,

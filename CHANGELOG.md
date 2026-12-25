@@ -54,6 +54,12 @@ All notable changes to Smear are documented in this file.
   - **A limit ends the lexing.** The lexeme that goes past it is refused, `Tokens::halt` names its place,
     and nothing comes behind it. The syntactic lexers went on: they refused each token until enough
     brackets had closed, and gave tokens again then.
+- `smear-lexer`!: a token over a `&str` takes 32 bytes, from 72, and a string value in a tree 48, from
+  88, which its descriptions and default values are made of.
+  - **A block string is its text and nothing beside it.** `LitComplexBlockStr` reads what its lines are
+    when it is asked: `total_lines`, `common_indent`, `required_capacity` and the others need
+    `S: AsRef<[u8]>`, each walks the literal, and none is a `const fn` any more. Its `Debug` shows the
+    source alone.
 - Every crate!: the minimum Rust version is 1.100, where allocators are stable, and packvec is 0.2: the
   features `packvec_0_2` and `packvec`.
 - `smear-parser`!: the trees of both dialects lie in the memory of an allocator that the caller names.

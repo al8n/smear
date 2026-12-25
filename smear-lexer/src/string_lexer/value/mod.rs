@@ -13,8 +13,9 @@
 //!
 //! # One reading behind every door
 //!
-//! The walks here are the only ones. The `Cow` conversions run them over a lexed carrier's body,
-//! and `smear`'s JSON writer runs them through [`string_value_pieces_from_str`]. The inline walk
+//! The walks here are the only ones. The `Cow` conversions run them over a lexed carrier's body, a
+//! block carrier answers from them what its lines are, and `smear`'s JSON writer runs them through
+//! [`string_value_pieces_from_str`]. The inline walk
 //! reads every escape with the one escape reader, `escape`, and its caller says what a backslash
 //! that begins no escape is: a refusal here, and content in the `Cow` conversion, which answers on
 //! a literal the lexer already accepted and so must neither panic nor refuse.
@@ -288,60 +289,191 @@ where
 
 /// A block string's content, as draft §2.9.4's `BlockStringValue()` reads it.
 ///
-/// Two walks over the lines: the first finds the common indentation of every line after the first
-/// that is not blank, and the first and last lines that are not blank; the second hands out the
-/// lines between them, each but the raw first one dedented, with a line feed between each pair.
-/// Every byte the algorithm removes is a space, a tab or a line terminator, so a cut never lands
-/// inside a character.
+/// Two walks over the lines: [`BlockLines::of`] finds which of them are the value and how much
+/// indentation they share, and [`BlockLines::write`] hands them out.
 ///
 /// A piece `piece` refuses stops the walk, and nothing more is handed to it.
-pub(crate) fn block_value<F>(content: &str, piece: &mut F) -> fmt::Result
+fn block_value<F>(content: &str, piece: &mut F) -> fmt::Result
 where
   F: FnMut(&str) -> fmt::Result,
 {
-  let mut common: Option<usize> = None;
-  let mut kept: Option<(usize, usize)> = None;
-  for (index, line) in Lines::new(content).enumerate() {
-    let width = indent(line);
-    if width == line.len() {
-      continue;
+  BlockLines::of(content.as_bytes()).write(content, piece)
+}
+
+/// What draft §2.9.4's `BlockStringValue()` makes of the lines of a block string's content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockLines {
+  /// How many lines there are.
+  total: usize,
+  /// The first and the last line that is not blank, or `None` where every line is: steps 5 and 6
+  /// take the blank ones off both ends.
+  kept: Option<(usize, usize)>,
+  /// The indentation of every line but the first, blank ones aside: step 4 takes it off.
+  common: usize,
+  /// Bounds the value's length from above; see [`capacity`](Self::capacity).
+  capacity: usize,
+}
+
+impl BlockLines {
+  /// Reads the lines of `content`, what stands between the delimiters.
+  pub(crate) fn of(content: &[u8]) -> Self {
+    let mut total = 0;
+    let mut kept: Option<(usize, usize)> = None;
+    let mut common: Option<usize> = None;
+    // The bytes of the lines up to the last one that is not blank, and those of the blank ones
+    // behind it, which count once another line follows that is not blank.
+    let mut bytes = 0;
+    let mut behind = 0;
+    // How many lines set the common indentation, each of which loses it.
+    let mut indented = 0;
+    for (index, line) in Lines::new(content).enumerate() {
+      total += 1;
+      let line = &content[line];
+      let width = indent(line);
+      if width == line.len() {
+        if kept.is_some() {
+          behind += width;
+        }
+        continue;
+      }
+      kept = Some((kept.map_or(index, |(first, _)| first), index));
+      bytes += behind + line.len();
+      behind = 0;
+      if index > 0 {
+        indented += 1;
+        common = Some(common.map_or(width, |common| common.min(width)));
+      }
     }
-    kept = Some(match kept {
-      None => (index, index),
-      Some((first, _)) => (first, index),
-    });
-    if index > 0 && common.is_none_or(|common| width < common) {
-      common = Some(width);
+    let common = common.unwrap_or(0);
+    let feeds = kept.map_or(0, |(first, last)| last - first);
+    Self {
+      total,
+      kept,
+      common,
+      capacity: (bytes + feeds).saturating_sub(common.saturating_mul(indented)),
     }
   }
-  // Every line blank: steps 5 and 6 remove them all, and the value is empty.
-  let Some((first, last)) = kept else {
-    return Ok(());
-  };
-  let common = common.unwrap_or(0);
-  for (index, line) in Lines::new(content).enumerate().take(last + 1).skip(first) {
-    if index > first {
-      piece("\n")?;
+
+  /// How many lines there are. Content without a line terminator is one line, and a terminator at
+  /// the end opens one more.
+  pub(crate) const fn total(&self) -> usize {
+    self.total
+  }
+
+  /// How many blank lines come first, or all of them where no line is anything else.
+  pub(crate) const fn leading(&self) -> usize {
+    match self.kept {
+      Some((first, _)) => first,
+      None => self.total,
     }
-    // Step 4 exempts the first line of the raw split, and that line only: not a blank line, and not
-    // the first line steps 5 and 6 leave, which is a different line whenever the block opens with a
-    // terminator. A blank line shorter than the common indentation loses all of it.
-    let line = if index == 0 {
-      line
-    } else {
-      &line[indent(line).min(common)..]
+  }
+
+  /// How many blank lines come last, or all of them where no line is anything else.
+  pub(crate) const fn trailing(&self) -> usize {
+    match self.kept {
+      Some((_, last)) => self.total - 1 - last,
+      None => self.total,
+    }
+  }
+
+  /// The indentation, in spaces and tabs, that every line but the first loses.
+  pub(crate) const fn common(&self) -> usize {
+    self.common
+  }
+
+  /// How long the value is at most.
+  ///
+  /// Two things make it shorter, and are not taken off here: the backslash of each escaped `"""`,
+  /// and what a blank line that is kept loses to the common indentation.
+  pub(crate) const fn capacity(&self) -> usize {
+    self.capacity
+  }
+
+  /// Hands out the value of `content`, whose lines these are.
+  ///
+  /// Every byte the algorithm removes is a space, a tab or a line terminator, so a cut never lands
+  /// inside a character. A piece `piece` refuses stops the walk, and nothing more is handed to it.
+  pub(crate) fn write<F>(&self, content: &str, piece: &mut F) -> fmt::Result
+  where
+    F: FnMut(&str) -> fmt::Result,
+  {
+    // Every line blank: steps 5 and 6 remove them all, and the value is empty.
+    let Some((first, last)) = self.kept else {
+      return Ok(());
     };
-    unescape_triple_quotes(line, piece)?;
+    for (index, line) in Lines::new(content.as_bytes())
+      .enumerate()
+      .take(last + 1)
+      .skip(first)
+    {
+      if index > first {
+        piece("\n")?;
+      }
+      let line = &content[line];
+      // Step 4 exempts the first line of the raw split, and that line only: not a blank line, and
+      // not the first line steps 5 and 6 leave, which is a different line whenever the block opens
+      // with a terminator. A blank line shorter than the common indentation loses all of it.
+      let line = if index == 0 {
+        line
+      } else {
+        &line[indent(line.as_bytes()).min(self.common)..]
+      };
+      unescape_triple_quotes(line, piece)?;
+    }
+    Ok(())
   }
-  Ok(())
+}
+
+/// Is `content`, which holds no escape, its own value: does draft §2.9.4's `BlockStringValue()`
+/// leave it as it is?
+///
+/// It does where neither the first line nor the last is blank, every terminator is a line feed, and,
+/// where there is more than one line, one behind the first is neither blank nor indented. The lexers
+/// ask it of each block string. Most are answered by the first byte, since their text begins on a
+/// line of its own, and most others are one line.
+pub(crate) fn is_block_value(content: &[u8]) -> bool {
+  /// Is the line blank that `bytes` begin with, from either of its ends?
+  fn is_blank<'a>(bytes: impl Iterator<Item = &'a u8>) -> bool {
+    bytes
+      .copied()
+      .find(|byte| !matches!(byte, b' ' | b'\t'))
+      .is_none_or(|byte| matches!(byte, b'\n' | b'\r'))
+  }
+
+  if content.is_empty() {
+    return true;
+  }
+  if is_blank(content.iter()) || is_blank(content.iter().rev()) {
+    return false;
+  }
+  let mut rest = content;
+  let mut one_line = true;
+  let mut flush = false;
+  while let Some(end) = line_end(rest) {
+    if rest[end] == b'\r' {
+      return false;
+    }
+    one_line = false;
+    rest = &rest[end + 1..];
+    flush |= rest
+      .first()
+      .is_some_and(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
+  }
+  one_line || flush
 }
 
 /// The leading spaces and tabs of a line — draft §2.9.4's `WhiteSpace`, both one byte.
-fn indent(line: &str) -> usize {
+fn indent(line: &[u8]) -> usize {
   line
-    .bytes()
-    .take_while(|&byte| byte == b' ' || byte == b'\t')
+    .iter()
+    .take_while(|&&byte| byte == b' ' || byte == b'\t')
     .count()
+}
+
+/// Where the first line terminator of `text` begins.
+#[inline]
+fn line_end(text: &[u8]) -> Option<usize> {
+  memspan::skip::skip_until(text, *b"\n\r")
 }
 
 /// One block line, with §2.9.5's only escape read: `\"""` is `"""`.
@@ -363,38 +495,44 @@ where
   Ok(())
 }
 
-/// A block string's content, split on draft §2.9.4's `LineTerminator`s: `\r\n`, `\n` and `\r`.
+/// Where the lines of a block string's content are, split on draft §2.9.4's `LineTerminator`s:
+/// `\r\n`, `\n` and `\r`.
 ///
 /// An empty content is one empty line, and a trailing terminator opens one more — the split the
-/// algorithm's steps are written against.
+/// algorithm's steps are written against. A terminator is ASCII, so in a text each line begins and
+/// ends at a character's border.
 struct Lines<'a> {
-  rest: Option<&'a str>,
+  content: &'a [u8],
+  /// Where the next line begins, and `None` behind the last one.
+  next: Option<usize>,
 }
 
 impl<'a> Lines<'a> {
-  fn new(content: &'a str) -> Self {
+  fn new(content: &'a [u8]) -> Self {
     Self {
-      rest: Some(content),
+      content,
+      next: Some(0),
     }
   }
 }
 
-impl<'a> Iterator for Lines<'a> {
-  type Item = &'a str;
+impl Iterator for Lines<'_> {
+  type Item = Range<usize>;
 
-  fn next(&mut self) -> Option<&'a str> {
-    let rest = self.rest?;
-    let Some(end) = rest.bytes().position(|byte| byte == b'\n' || byte == b'\r') else {
-      self.rest = None;
-      return Some(rest);
+  fn next(&mut self) -> Option<Range<usize>> {
+    let start = self.next?;
+    let Some(len) = line_end(&self.content[start..]) else {
+      self.next = None;
+      return Some(start..self.content.len());
     };
-    let terminator = if rest.as_bytes()[end..].starts_with(b"\r\n") {
+    let end = start + len;
+    let terminator = if self.content[end..].starts_with(b"\r\n") {
       2
     } else {
       1
     };
-    self.rest = Some(&rest[end + terminator..]);
-    Some(&rest[..end])
+    self.next = Some(end + terminator);
+    Some(start..end)
   }
 }
 

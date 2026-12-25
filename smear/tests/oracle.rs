@@ -22,9 +22,62 @@ use std::{fs, path::PathBuf};
 use smear::lexer::Tokens;
 use tokora::lexer::Lexed;
 
+/// A token of one of the four lexers over a text, as a golden file has it.
+trait Rendered: core::fmt::Debug {
+  /// The block string that the token is, if its value is not its text.
+  fn complex_block(&self) -> Option<&LitComplexBlockStr<&str>>;
+
+  /// Its `Debug`, and for such a block string also what the literal answers of its lines.
+  fn rendered(&self) -> String {
+    let mut out = format!("{self:?}");
+    if let Some(lit) = self.complex_block() {
+      let end = " }))";
+      assert!(out.ends_with(end), "{out}");
+      out.truncate(out.len() - end.len());
+      out.push_str(&format!(
+        ", num_escaped_triple_quotes: {}, has_cr_terminators: {}, leading_blank_lines: {}, \
+         trailing_blank_lines: {}, common_indent: {}, total_lines: {}, required_capacity: {}{end}",
+        lit.num_escaped_triple_quotes(),
+        lit.has_cr_terminators(),
+        lit.leading_blank_lines(),
+        lit.trailing_blank_lines(),
+        lit.common_indent(),
+        lit.total_lines(),
+        lit.required_capacity(),
+      ));
+    }
+    out
+  }
+}
+
+macro_rules! rendered {
+  ($($token:ty),* $(,)?) => {$(
+    impl Rendered for $token {
+      fn complex_block(&self) -> Option<&LitComplexBlockStr<&str>> {
+        match self {
+          Self::LitBlockStr(LitBlockStr::Complex(lit)) => Some(lit),
+          _ => None,
+        }
+      }
+    }
+  )*};
+}
+
+#[cfg(feature = "graphql")]
+rendered!(
+  smear::lexer::graphql::syntactic::SyntacticToken<&str>,
+  smear::lexer::graphql::lossless::LosslessToken<&str>,
+);
+
+#[cfg(feature = "graphqlx")]
+rendered!(
+  smear::lexer::graphqlx::syntactic::SyntacticToken<&str>,
+  smear::lexer::graphqlx::lossless::LosslessToken<&str>,
+);
+
 /// Render a lexer's full stream to a stable, diffable string.
 ///
-/// a token   → `OK  <start>..<end>  <Debug of token>`
+/// a token   → `OK  <start>..<end>  <the token, as `Rendered` has it>`
 /// a refusal → `ERR <Debug of errors>`  (the error value carries its own span)
 macro_rules! render_stream {
   ($tokens:expr) => {{
@@ -32,10 +85,10 @@ macro_rules! render_stream {
     for item in $tokens {
       match item.data {
         Lexed::Token(tok) => out.push_str(&format!(
-          "OK  {}..{}  {:?}\n",
+          "OK  {}..{}  {}\n",
           item.span.start(),
           item.span.end(),
-          tok
+          tok.rendered()
         )),
         Lexed::Error(errs) => out.push_str(&format!("ERR {:?}\n", errs)),
       }
@@ -314,7 +367,7 @@ fn a_graphql_bracket_past_the_ceiling_is_the_last_item() {
 // ones further down, so this stays ungated (needed whenever either dialect
 // feature is on).
 use smear::lexer::{
-  LitBlockStr, LitInlineStr,
+  LitBlockStr, LitComplexBlockStr, LitInlineStr,
   error::{
     EscapedCharacter, FixedUnicodeEscapeError, InvalidUnicodeHexDigits, InvalidUnicodeSequence,
     StringError, StringErrors, UnicodeError,
@@ -564,13 +617,10 @@ fn same_inline_str<B: AsRef<[u8]>>(byte: &LitInlineStr<B>, str_: &LitInlineStr<&
 
 /// True if two block-string tokens describe the same lexical result: same
 /// raw source bytes, same `Plain`/`Complex` classification, and -- when
-/// `Complex` -- the same derived normalization metadata across every field
-/// (`required_capacity`, CR-terminator flag, leading/trailing blank-line
-/// counts, common indent, total line count, escaped-triple-quote count).
-/// Block strings are produced by two independently hand-written lexers
-/// (`string_lexer/block/str.rs` for `<str>`, `block/u8_slice.rs` for
-/// `<[u8]>` -- the latter has no unit tests of its own), so this is the one
-/// place that proves they agree on more than just the matched span text.
+/// `Complex` -- the same answers on its lines (`required_capacity`,
+/// CR-terminator flag, leading/trailing blank-line counts, common indent,
+/// total line count, escaped-triple-quote count), which each literal reads off
+/// its own source.
 fn same_block_str<B: AsRef<[u8]>>(byte: &LitBlockStr<B>, str_: &LitBlockStr<&str>) -> bool {
   if byte.source_ref().as_ref() != str_.source_ref().as_bytes() {
     return false;

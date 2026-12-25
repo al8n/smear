@@ -17,8 +17,8 @@ pub use value::{
   string_value_pieces_from_str,
 };
 
-/// Generates one literal carrier: a private `source`, the line facts the lexer measured on *that*
-/// source, a `pub(crate)` constructor, and read-only doors over the rest.
+/// Generates one literal carrier: a private `source`, what the lexer measured on *that* source and
+/// keeps beside it, a `pub(crate)` constructor, and read-only doors over the rest.
 ///
 /// # The optional `<Kind>` parameter, and why one of the three carriers has it
 ///
@@ -67,7 +67,7 @@ macro_rules! variant_type {
 
     impl<S $(, $kind)?> $name<Option<S> $(, $kind)?> {
       /// Moves the `Option` out of the source position, leaving every claim the carrier makes —
-      /// the lexer's variant, the line facts beside it, and the kind it was lexed under — attached
+      /// the lexer's variant, what it measured beside it, and the kind it was lexed under — attached
       /// to the same bytes it was attached to before.
       pub fn transpose(self) -> Option<$name<S $(, $kind)?>> {
         match self.source {
@@ -113,7 +113,7 @@ macro_rules! variant_type {
       /// The bound is what makes this the only representation change a literal has.
       /// [`ToEquivalent`](tokora::utils::ToEquivalent) is sealed, so `T` ranges over
       /// byte-equivalent spellings of the same source and over nothing else — and a literal's
-      /// carrier is not free-form data. The lexer's variant, the line facts beside it, the kind it
+      /// carrier is not free-form data. The lexer's variant, what it measured beside it, the kind it
       /// was lexed under and, for a plain one, the claim that its cooked value *is* its source are
       /// all statements about these exact bytes. A conversion that could hand the source to an
       /// arbitrary `FnOnce` would leave every one of them attached to a spelling that never
@@ -188,7 +188,7 @@ macro_rules! impl_common_traits {
     // that the borrowed value and the owned one are interchangeable as map keys, which requires
     // `Hash`, `Eq` and `Ord` to agree between them. Every carrier here derives all three over
     // more than the bytes `$fn` hands out — the enums mix in a discriminant, and the complex
-    // carriers mix in `required_capacity` — so `str`'s hash and this type's could not agree, and
+    // inline carrier mixes in `required_capacity` — so `str`'s hash and this type's could not agree, and
     // a `HashMap<LitInlineStr<&str>, V>` looked up through `&str` never hit. The impls were
     // there and the promise was false.
     //
@@ -235,9 +235,9 @@ macro_rules! impl_common_traits {
 /// something else — the two are then different relations, and no third value has to respect both.
 ///
 /// A **struct** carrier is safe: `variant_type!` declares `source` first, so derived `Ord`
-/// compares the source first and breaks ties on the line facts — and the line facts are computed
-/// from the source, so no two carriers the lexer mints can reach that tie-break with different
-/// answers. Source order and derived order are one relation.
+/// compares the source first and breaks ties on what stands beside it — and that is computed from
+/// the source, so no two carriers the lexer mints can reach that tie-break with different answers.
+/// Source order and derived order are one relation.
 ///
 /// The **enums** are not, and this is the same disagreement [`LitInlineStr`] and [`LitBlockStr`]
 /// refuse `Borrow` over, one trait along. Derived `Ord` on an enum ranks the discriminant ahead of

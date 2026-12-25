@@ -305,16 +305,7 @@ where
   let piece = src.piece(at, end);
   let literal = match measured {
     LitBlockStr::Plain(_) => LitBlockStr::Plain(LitPlainBlockStr::new(piece)),
-    LitBlockStr::Complex(it) => LitBlockStr::Complex(LitComplexBlockStr::new(
-      piece,
-      it.num_escaped_triple_quotes(),
-      it.has_cr_terminators(),
-      it.leading_blank_lines(),
-      it.trailing_blank_lines(),
-      it.common_indent(),
-      it.total_lines(),
-      it.required_capacity(),
-    )),
+    LitBlockStr::Complex(_) => LitBlockStr::Complex(LitComplexBlockStr::new(piece)),
   };
   Ok((literal, end))
 }

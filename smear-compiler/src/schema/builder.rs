@@ -1666,7 +1666,7 @@ impl Drop for RawValue {
 /// The fit is exact and it has two terms: `∂/∂N` is `B + 48` and `∂/∂B` is `N`. The 48 is the
 /// [`RawValue`] the reduction is entitled to — one per `ConstInputValue`, which is what makes the
 /// rest of it injective — and the `N × B` beside it was that copy. The caller's own tree over the
-/// same grid is `88N` and does not move with `B` at all.
+/// same grid is one `ConstInputValue` an entry and does not move with `B` at all.
 ///
 /// **[`MAX_CONST_VALUE_DEPTH`] does not see it**: the shape above is one list one level deep, so
 /// the ceiling is read once with no frame open. A width ceiling would not have been the answer
@@ -3846,7 +3846,8 @@ impl SchemaBuilder {
   /// tree says nothing about fitting the tree *and* its reduction. What stands here instead is a
   /// measurement of the band those two footprints leave between them — the allocator limits that
   /// admit the caller's document and abort the build. Peak live bytes, `aarch64-apple-darwin`,
-  /// unoptimised, one process per row, N = 8 000:
+  /// unoptimised, one process per row, N = 8 000, from when a `ConstInputValue` took 88 bytes. It
+  /// takes 48 now, so a document peaks lower and a band, which is the build's, stays what it was:
   ///
   /// | document | building it peaks at | `Schema::build` peaks at | band |
   /// |---|---|---|---|
@@ -3876,8 +3877,8 @@ impl SchemaBuilder {
   ///
   /// What separates this from the depth term is not the size of the band but the shape of the
   /// growth. The reduction is injective into the tree it reads — one [`RawValue`] per
-  /// `ConstInputValue` (48 against 88 bytes) and one [`RawObjectField`] per `ConstObjectField` (72
-  /// against 144) — so widening the literal cannot make the output outgrow the input that named
+  /// `ConstInputValue` (48 bytes each) and one [`RawObjectField`] per `ConstObjectField` (72
+  /// against 104) — so widening the literal cannot make the output outgrow the input that named
   /// it. Past the ceiling above, the frames were two to four times the tree they produced and
   /// nothing in the input bounded how many of them there were.
   ///

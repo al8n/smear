@@ -429,12 +429,12 @@ const _: () = assert!(
   "LitPrefixedStr must stay one word and its slice: packing its prefix and flag must not grow it."
 );
 
-// The token is the size of its largest payload, a block string literal, which neither literal above
-// outgrows: 72 bytes over a `&str` on a 64-bit target.
+// A token is moved often, and a rare one must not make the others large.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(
-  core::mem::size_of::<syntactic::SyntacticToken<&str>>() == 72,
-  "SyntacticToken<&str> must stay 72 bytes: the size of its largest payload."
+  core::mem::size_of::<syntactic::SyntacticToken<&str>>() <= 32
+    && core::mem::size_of::<lossless::LosslessToken<&str>>() <= 32,
+  "a token over a `&str` must stay within 32 bytes: a tag beside its slice and one word."
 );
 
 impl<S> LitPrefixedStr<S> {
@@ -505,16 +505,9 @@ impl<S: Clone + AsRef<[u8]>> LitPrefixedStr<S> {
     let bytes = self.source.as_ref();
     if self.is_block() {
       let block = match skip_block_str_from_bytes::<true>(bytes.get(3..).unwrap_or_default()) {
-        Ok(LitBlockStr::Complex(c)) => LitBlockStr::Complex(LitComplexBlockStr::new(
-          self.source.clone(),
-          c.num_escaped_triple_quotes(),
-          c.has_cr_terminators(),
-          c.leading_blank_lines(),
-          c.trailing_blank_lines(),
-          c.common_indent(),
-          c.total_lines(),
-          c.required_capacity(),
-        )),
+        Ok(LitBlockStr::Complex(_)) => {
+          LitBlockStr::Complex(LitComplexBlockStr::new(self.source.clone()))
+        }
         // A literal the lexer accepted is not refused here; a refusal answers the plain literal.
         Ok(LitBlockStr::Plain(_)) | Err(_) => {
           LitBlockStr::Plain(LitPlainBlockStr::new(self.source.clone()))

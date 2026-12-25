@@ -16,7 +16,7 @@
 //! and `smear`'s `tests/json_writer.rs` holds that writer to `apollo-parser` on block strings and on
 //! inline escapes — so a drift here has a gate to get past that is not this file.
 
-use std::{borrow::Cow, format, vec::Vec};
+use std::{borrow::Cow, format, string::String, vec::Vec};
 
 use tokora::{
   SimpleSpan,
@@ -25,7 +25,7 @@ use tokora::{
 };
 
 use super::{
-  LitBlockStr, LitComplexBlockStr, LitComplexInlineStr, LitInlineStr, LitStr, SealedWrapper,
+  LitBlockStr, LitComplexInlineStr, LitInlineStr, LitStr, SealedWrapper,
   inline::{BytesStringToken, StringToken, lex_inline_str_from_bytes, lex_inline_str_from_str},
 };
 use crate::{
@@ -171,7 +171,7 @@ fn a_blank_line_is_dedented_like_any_other() {
 /// The last line of the raw split exists even though nothing terminates it.
 ///
 /// `"""a\n"""` is two lines — `a` and `` — and the second is a trailing blank. Missing it made
-/// this literal `is_clean`, so it took the borrowing arm and cooked to its own spelling, newline
+/// this literal plain, so it took the borrowing arm and cooked to its own spelling, newline
 /// and all.
 #[test]
 fn a_trailing_terminator_opens_a_line_that_gets_trimmed() {
@@ -206,16 +206,10 @@ fn the_rest_of_2_9_4() {
   assert_eq!(cook(r#""""a\nb""""#), "a\\nb");
 }
 
-/// A block of nothing but blank lines cooks to an owned empty string, answered from the lexer's
-/// line counts before the walk reads a byte of it.
-///
-/// Steps 5 and 6 remove every line of such a block, and the lexer has already counted that: its
-/// leading and trailing blank lines cover every line it split. Answering from those counts keeps
-/// the empty value from costing a read of the body each time it is cooked. The last case shows the
-/// walk is skipped and not merely quick: a carrier built past the lexer, with a blank block's
-/// counts over a body the walk would keep, still cooks to the empty string.
+/// A block of nothing but blank lines cooks to an owned empty string: steps 5 and 6 remove every line
+/// of it, from either end, and nothing is reserved for a value that is not there.
 #[test]
-fn a_blank_block_is_empty_by_its_line_counts() {
+fn a_blank_block_is_empty() {
   const BLANK: &[&str] = &[
     "\"\"\"   \"\"\"",
     "\"\"\"\t \t\"\"\"",
@@ -225,43 +219,107 @@ fn a_blank_block_is_empty_by_its_line_counts() {
   ];
 
   for literal in BLANK {
-    let Ok(LitStr::Block(block @ LitBlockStr::Complex(_))) = LitStr::try_from(*literal) else {
+    let Ok(LitStr::Block(LitBlockStr::Complex(block))) = LitStr::try_from(*literal) else {
       panic!("{literal:?} was expected to lex as a `Complex` block");
     };
-    let cooked: Cow<'_, str> = block.into();
+    assert_eq!(
+      block.leading_blank_lines(),
+      block.total_lines(),
+      "{literal:?}"
+    );
+    assert_eq!(
+      block.trailing_blank_lines(),
+      block.total_lines(),
+      "{literal:?}"
+    );
+    let cooked: Cow<'_, str> = LitBlockStr::Complex(block).into();
     assert!(
-      matches!(cooked, Cow::Owned(ref value) if value.is_empty()),
+      matches!(cooked, Cow::Owned(ref value) if value.is_empty() && value.capacity() == 0),
       "{literal:?} cooked to {cooked:?}, not an owned empty string"
     );
   }
-
-  // A blank one-line block's counts, over a body the walk would cook to `abc`.
-  let Ok(LitStr::Block(LitBlockStr::Complex(blank))) = LitStr::try_from("\"\"\"   \"\"\"") else {
-    panic!("a blank block lexes as `Complex`");
-  };
-  let forged = LitComplexBlockStr::new(
-    "\"\"\"abc\"\"\"",
-    blank.num_escaped_triple_quotes(),
-    blank.has_cr_terminators(),
-    blank.leading_blank_lines(),
-    blank.trailing_blank_lines(),
-    blank.common_indent(),
-    blank.total_lines(),
-    blank.required_capacity(),
-  );
-  let cooked: Cow<'_, str> = LitBlockStr::Complex(forged).into();
-  assert_eq!(
-    cooked, "",
-    "the walk read the body of a block its counts call empty"
-  );
 }
 
-/// The allocation the `Complex` arm asks for covers what it writes.
+/// What a block string answers of its lines, and whether it is plain, held to draft §2.9.4's own
+/// words over every short content that a text, a space, a tab, the terminators and the escape make.
+#[test]
+fn a_block_string_answers_of_its_lines_what_they_are() {
+  const SYMBOLS: [&str; 6] = ["a", " ", "\t", "\n", "\r", "\\\"\"\""];
+  const LONGEST: usize = if cfg!(miri) { 2 } else { 6 };
+
+  fn check(content: &str) {
+    let literal = format!("\"\"\"{content}\"\"\"");
+    let Ok(LitStr::Block(block)) = LitStr::try_from(literal.as_str()) else {
+      panic!("{literal:?} is a block string");
+    };
+    let value = cook(&literal);
+    assert_eq!(
+      matches!(block, LitBlockStr::Plain(_)),
+      value == content,
+      "{literal:?}"
+    );
+    let LitBlockStr::Complex(block) = block else {
+      return;
+    };
+
+    let text = content.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = text.split('\n').collect();
+    let indent = |line: &&str| line.len() - line.trim_start_matches([' ', '\t']).len();
+    let blank = |line: &&&str| indent(line) == line.len();
+    let leading = lines.iter().take_while(blank).count();
+    let trailing = lines.iter().rev().take_while(blank).count();
+    let common = lines[1..]
+      .iter()
+      .filter(|line| !blank(line))
+      .map(indent)
+      .min()
+      .unwrap_or(0);
+    let escaped = content.matches("\\\"\"\"").count();
+    assert_eq!(block.total_lines(), lines.len(), "{literal:?}");
+    assert_eq!(block.leading_blank_lines(), leading, "{literal:?}");
+    assert_eq!(block.trailing_blank_lines(), trailing, "{literal:?}");
+    assert_eq!(block.common_indent(), common, "{literal:?}");
+    assert_eq!(
+      block.has_cr_terminators(),
+      content.contains('\r'),
+      "{literal:?}"
+    );
+    assert_eq!(block.num_escaped_triple_quotes(), escaped, "{literal:?}");
+
+    // What a blank line that is kept has beyond the common indentation stands in the value, and
+    // what it loses of it is the one thing that the capacity does not take off.
+    let lost: usize = lines
+      .iter()
+      .enumerate()
+      .skip(leading.max(1))
+      .take_while(|&(index, _)| index + trailing < lines.len())
+      .filter(|(_, line)| blank(line))
+      .map(|(_, line)| line.len().min(common))
+      .sum();
+    assert_eq!(block.required_capacity(), value.len() + lost, "{literal:?}");
+  }
+
+  fn grow(content: &mut String, left: usize) {
+    check(content);
+    if left == 0 {
+      return;
+    }
+    for symbol in SYMBOLS {
+      let len = content.len();
+      content.push_str(symbol);
+      grow(content, left - 1);
+      content.truncate(len);
+    }
+  }
+
+  grow(&mut String::new(), LONGEST);
+}
+
+/// The room a `Complex` literal asks for covers its value.
 ///
-/// `required_capacity` is what the conversion hands `String::with_capacity`, so a value longer
-/// than it would mean the one number this carrier exists to precompute cannot be trusted. It is an
-/// upper bound rather than an equality: a kept blank line deeper than the common indent loses that
-/// whitespace to the dedent, and the plan's arithmetic does not model it.
+/// `required_capacity` is what a caller reserves before it writes the value. It is an upper bound
+/// rather than an equality: a kept blank line deeper than the common indent loses that whitespace to
+/// the dedent, which the bound does not take off.
 #[test]
 fn required_capacity_covers_the_cooked_value() {
   const CORPUS: &[&str] = &[
@@ -445,7 +503,7 @@ where
 ///
 /// The two complex carriers keep `PartialOrd<str>` and `PartialOrd<[u8]>` because their own
 /// ordering *is* source order: [`variant_type!`](super::variant_type) declares `source` first, so
-/// derived `Ord` compares it first and breaks ties on line facts the lexer computes from that same
+/// derived `Ord` compares it first and breaks ties on what the lexer measured on that same
 /// source — no two carriers it mints reach that tie-break with different answers. This walks the
 /// triples rather than asserting the layout, because the layout is the reason and the transitivity
 /// is the promise. Probes are chosen to fall on both sides of, and exactly on, the sources below.

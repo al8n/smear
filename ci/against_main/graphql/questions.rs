@@ -134,22 +134,47 @@ pub fn neighbours(text: &str, most: usize, mut each: impl FnMut(&str)) {
 }
 
 pub fn hash(tree: &dyn std::fmt::Debug) -> String {
-  struct Sink(std::hash::DefaultHasher, bool);
+  /// It leaves out what is no part of a tree: the name of its type, which a `PhantomData` writes,
+  /// and what `main`'s block string says of its lines beside its text.
+  struct Sink {
+    hasher: std::hash::DefaultHasher,
+    left_out_to: Option<&'static str>,
+    comma: bool,
+  }
   impl std::fmt::Write for Sink {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
-      // A `PhantomData` writes the name of its type, which is no part of a tree.
+      if let Some(end) = self.left_out_to {
+        if s != end {
+          return Ok(());
+        }
+        self.left_out_to = None;
+        if end == ">" {
+          return Ok(());
+        }
+      }
+      let comma = std::mem::replace(&mut self.comma, s == ", ");
+      if s == "num_escaped_triple_quotes" {
+        self.left_out_to = Some(" }");
+        return Ok(());
+      }
+      if comma {
+        self.hasher.write(b", ");
+      }
       match s {
-        "PhantomData<" => self.1 = true,
-        ">" if self.1 => self.1 = false,
-        _ if self.1 => {}
-        _ => self.0.write(s.as_bytes()),
+        "PhantomData<" => self.left_out_to = Some(">"),
+        ", " => {}
+        _ => self.hasher.write(s.as_bytes()),
       }
       Ok(())
     }
   }
-  let mut sink = Sink(std::hash::DefaultHasher::new(), false);
+  let mut sink = Sink {
+    hasher: std::hash::DefaultHasher::new(),
+    left_out_to: None,
+    comma: false,
+  };
   write!(sink, "{tree:?}").unwrap();
-  format!("tree {:016x}", sink.0.finish())
+  format!("tree {:016x}", sink.hasher.finish())
 }
 
 /// Every question: which production over which text, how, and under which limits.

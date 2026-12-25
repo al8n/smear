@@ -48,6 +48,14 @@ use crate::Tokens;
 #[cfg(test)]
 mod tests;
 
+// A token is moved often, and a rare one must not make the others large.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+  core::mem::size_of::<syntactic::SyntacticToken<&str>>() <= 32
+    && core::mem::size_of::<lossless::LosslessToken<&str>>() <= 32,
+  "a token over a `&str` must stay within 32 bytes: a tag beside its slice and one word."
+);
+
 /// One whole token, re-scanned by the lexer that produced it.
 ///
 /// The private half of [`identifier`], [`int_literal`] and [`float_literal`], which carry the
