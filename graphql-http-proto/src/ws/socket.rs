@@ -13,7 +13,7 @@ use bytes_1::Bytes;
 use graphql_proto::session::OpId;
 
 use crate::{
-  App, Connection, EndReason, Instant, RequestHead, Ticket,
+  App, Connection, EndReason, Instant, RequestHead, Ticket, TransportState,
   binding::{BoundHandle, Pending, Prepared, Term},
   connection::{
     outlive::Spared,
@@ -405,6 +405,13 @@ impl<A: App> Connection<A> {
   /// Queues what websocket-proto has to say by itself, whatever the mark says. It is little, and
   /// the time a client has to answer a Close runs from when the Close is taken here.
   pub(crate) fn flush_frames(&mut self) {
+    // A connection that is torn down sends nothing more.
+    if matches!(
+      self.transport(),
+      TransportState::Closed | TransportState::Abort
+    ) {
+      return;
+    }
     let now = self.clock.mono();
     let mut frame = [0_u8; FRAME_MAX];
     while let Some(socket) = self.phase.socket_mut() {
