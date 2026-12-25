@@ -1,3 +1,5 @@
+//! The names that a lowerer to GraphQL, and a generator of code, give what has none of its own.
+
 use std::{string::String, vec, vec::Vec};
 
 use super::{
@@ -61,6 +63,99 @@ pub fn union_member_key(model: &Model, member: TypeExprId) -> Option<String> {
   key
     .starts_with(|first: char| first.is_ascii_alphabetic())
     .then_some(key)
+}
+
+/// GraphQL's own name of `def`, when it is one of the five scalars that GraphQL names: `Int` for
+/// `i32`, however the schema writes it. `None` for every other definition, a module's own
+/// `scalar Int` among them.
+pub fn graphql_scalar(def: Def<'_>) -> Option<&'static str> {
+  ALIASES.iter().find_map(|alias: &BuiltinAlias| {
+    let is = match alias.target {
+      Target::Primitive(primitive) => def.intrinsic() == Some(primitive),
+      // A built-in that the root package replaces is still the built-in.
+      Target::Named(BuiltinName { name, .. }) => {
+        def.origin() == Origin::BuiltIn && def.name() == name
+      }
+    };
+    is.then_some(alias.name)
+  })
+}
+
+/// [`graphql_scalar`] of the definition that `part` names, when `part` writes it by one of its own
+/// two names. `None` where a type alias or a name that an import gave stands instead: the user
+/// chose that name.
+pub fn written_scalar(model: &Model, part: TypeExpr<'_>) -> Option<&'static str> {
+  let TypeExprKind::Named(named) = part.kind() else {
+    return None;
+  };
+  let def = model.def(named.def());
+  let scalar = graphql_scalar(def)?;
+  let written = model.name(part.path()?.segments().last().copied()?);
+  (written == scalar || written == def.name()).then_some(scalar)
+}
+
+/// A type argument, or a list's element, as a part of a name that [`instance_name`] and
+/// [`list_name`] put together.
+#[derive(Clone, Copy, Debug)]
+pub struct NamePart<'a> {
+  name: &'a str,
+  non_null: bool,
+}
+
+impl<'a> NamePart<'a> {
+  /// A part called `name`, nullable.
+  pub const fn new(name: &'a str) -> Self {
+    Self {
+      name,
+      non_null: false,
+    }
+  }
+
+  /// Whether its `!` is told in the name.
+  pub const fn with_non_null(self, non_null: bool) -> Self {
+    Self { non_null, ..self }
+  }
+
+  /// Appends the part to `out`.
+  fn push_to(self, out: &mut String) {
+    out.push_str(self.name);
+    if self.non_null {
+      out.push_str("NonNull");
+    }
+  }
+}
+
+/// The name of an instantiation: the definition's, then each argument's in order, each with
+/// `NonNull` behind it where its `!` is told. `PageUser` for `Page<User>`.
+///
+/// It makes one level: a part that is an instantiation or a list itself has its name already.
+///
+/// # Examples
+///
+/// ```
+/// use smear_compiler::graphqlx::{NamePart, instance_name, list_name};
+///
+/// let users = list_name(NamePart::new("User").with_non_null(true));
+/// assert_eq!(users, "UserNonNullList");
+/// assert_eq!(instance_name("Page", [NamePart::new(&users)]), "PageUserNonNullList");
+/// ```
+pub fn instance_name<'a, I>(definition: &str, args: I) -> String
+where
+  I: IntoIterator<Item = NamePart<'a>>,
+{
+  let mut name = String::from(definition);
+  for arg in args {
+    arg.push_to(&mut name);
+  }
+  name
+}
+
+/// The name of a list of `element`: `UserList`, `UserNonNullList`.
+pub fn list_name(element: NamePart<'_>) -> String {
+  let mut name = String::new();
+  element.push_to(&mut name);
+  name.push_str("List");
+  name
 }
 
 /// Appends the words of `name` to `key`, as [`union_member_key`] reads and writes them.

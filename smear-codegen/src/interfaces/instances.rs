@@ -3,6 +3,10 @@
 
 use std::collections::BTreeSet;
 
+use smear_compiler::graphqlx::{
+  Def, DefId, DefKind, Model, NamePart, TyId, TyKind, TypeExprId, TypeExprKind, instance_name,
+  list_name,
+};
 use tokora::diagnostic::Location;
 
 use crate::{
