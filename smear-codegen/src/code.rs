@@ -44,7 +44,8 @@ pub enum DiagnosticKind {
   NameCollision,
   /// A generated method that lost its name. A warning.
   MethodDropped,
-  /// A definition left out, one that can hold a `TypeRef`. A warning.
+  /// A definition left out: one that can hold a `TypeRef`, or a type alias that Rust cannot
+  /// write. A warning.
   LeftOut,
   /// A value with no Rust expression, with the help its population gives.
   UnloweredValue,

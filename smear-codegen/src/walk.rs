@@ -80,7 +80,9 @@ impl Kind {
     match self {
       Self::InputObject { .. } => def.input_fields(),
       Self::Enum => def.enum_values(),
-      Self::Object | Self::Interface | Self::Union | Self::Other => def.fields(),
+      Self::Object | Self::Interface | Self::Union | Self::Constant | Self::Alias | Self::Other => {
+        def.fields()
+      }
     }
   }
 }

@@ -440,6 +440,12 @@ impl Tables {
     &self.routes
   }
 
+  /// What the type alias `def` stands for, or why Rust has no alias for it; `None` for one this run does
+  /// not write, and after a report.
+  pub(crate) fn alias(&self, def: DefId) -> Option<&Result<RustType, String>> {
+    self.aliases.get(&def)
+  }
+
   /// What the bound or the entry written at `at` passes to the interface it names: nothing to one with
   /// no type parameter, and after a report.
   pub(crate) fn trait_args(&self, at: TypeExprId) -> &[Rc<Lower>] {
@@ -731,6 +737,7 @@ pub(crate) fn is_own(item: &syn::Item, name: &Ident) -> bool {
 
 /// The first thing an emitted object, input object, union or enum needs that no stage recorded: where, and
 /// what. Each stage reports why it records nothing, so what this answers is only told when no error
+/// The first thing an emitted definition needs that no stage recorded: where, and what. Each stage reports why it records nothing, so what this answers is only told when no error
 /// was reported.
 fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
   for id in model.defs() {
@@ -740,6 +747,26 @@ fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
     let read = match kind {
       Kind::Object | Kind::InputObject { .. } | Kind::Enum | Kind::Union => true,
       Kind::Interface => tables.interfaces().is_written(id),
+      Kind::Alias => match tables.alias(id) {
+        None => {
+          return Some((
+            model.def(id).location(),
+            "the Rust type that this alias stands for",
+          ));
+        }
+        // One that is left out needs no name.
+        Some(alias) => alias.is_ok(),
+      },
+      Kind::Constant => {
+        let at = model.def(id).location();
+        if tables.names().constant(id).is_none() {
+          return Some((at, "the Rust names of this constant"));
+        }
+        if tables.constant_type(id).is_none() {
+          return Some((at, "the Rust type of this constant"));
+        }
+        false
+      }
       Kind::Other => false,
     };
     if !read {
@@ -1053,7 +1080,9 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       if !(tables.interfaces.has_trait(id)
         || matches!(
           tables.disposition(id),
-          Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union)
+          Disposition::Emit(
+            Kind::Object | Kind::InputObject { .. } | Kind::Union | Kind::Constant | Kind::Alias
+          )
         ))
       {
         continue;
