@@ -106,7 +106,7 @@ A Rust fact of a scalar has no key: the schema's `@rust` states it.
 | `[graphql.base-names]`: `package`, `file`, `rust`, `default-directive`, `default-literal` | the library's | the names of the base's package, file and definitions |
 | `max-rows` | the library's | `Lowering::with_max_rows` |
 | `max-text-bytes` | the library's | `Lowering::with_max_text_bytes` |
-| `max-nesting-depth` | the library's | `Lowering::with_max_nesting_depth` |
+| `max-nesting-depth` | the library's | `Lowering::with_max_nesting_depth`, at most what the parser takes, 24 |
 
 Every `[[graphql]]` entry is validated through GraphQL's schema builder before anything is written;
 a schema without a query root or with any validation error fails without writing the file. Base
