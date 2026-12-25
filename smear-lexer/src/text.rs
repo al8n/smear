@@ -263,12 +263,15 @@ where
   }
 }
 
+/// A literal of `S` and where it ends, or its refusal.
+type Literal<'inp, S, L> = Result<(L, usize), DelegatedRefusal<<S as Text<'inp>>::Unit>>;
+
 /// The inline string whose opening `"` is at `at`, and where it ends, or its refusal.
 #[inline]
 pub(crate) fn inline_string<'inp, S>(
   src: &'inp S,
   at: usize,
-) -> Result<(LitInlineStr<S::Piece>, usize), DelegatedRefusal<S::Unit>>
+) -> Literal<'inp, S, LitInlineStr<S::Piece>>
 where
   S: Text<'inp> + ?Sized,
 {
@@ -291,7 +294,7 @@ where
 pub(crate) fn block_string<'inp, S>(
   src: &'inp S,
   at: usize,
-) -> Result<(LitBlockStr<S::Piece>, usize), DelegatedRefusal<S::Unit>>
+) -> Literal<'inp, S, LitBlockStr<S::Piece>>
 where
   S: Text<'inp> + ?Sized,
 {
