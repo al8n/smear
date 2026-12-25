@@ -42,6 +42,12 @@ use crate::{
 };
 
 pub(crate) mod number;
+mod type_default;
+
+use type_default::Leaned;
+/// How many defaults that may leave something out in their turn one expression writes for what its
+/// literals leave out: each may name the next twice, and the expression would double at each.
+const MAX_LEFT: usize = 1024;
 
 /// Maximum inline expression nesting depth before sub-expressions are hoisted into ordered `let`
 /// bindings, keeping AST depth O(1) for `vitrina`, `syn`, `prettyplease`, and `Drop`.
@@ -116,7 +122,8 @@ pub(crate) fn lower(
   value_id: ValueId,
   at: &RustType,
 ) -> Result<Lowered, Refused> {
-  lower_iterative(cx, value_id, Rc::clone(at.lower()))
+  let recipe = Rc::clone(at.lower());
+  lower_task(cx, Task::Lower { value_id, recipe })
 }
 
 /// Whether `kind` is `null`, either coerced (`ValueKind::Null`) or kept as written inside a
@@ -361,10 +368,10 @@ enum BuilderStep {
   },
 }
 
-/// One pending builder step and its optional child value/recipe to lower.
+/// One pending builder step and what lowers the value it sets, if it sets one.
 struct BuilderOp {
   step: BuilderStep,
-  child: Option<(ValueId, Rc<Lower>)>,
+  child: Option<Task>,
 }
 
 /// Payload for `Task::CallNew` (boxed to keep `Task` compact on the work stack).
@@ -380,12 +387,13 @@ enum Task {
     value_id: ValueId,
     recipe: Rc<Lower>,
   },
-  /// Lowers an omitted bare-parameter field through its instantiated `Lower` recipe (preserving
-  /// outer `Box` wrappers from `@heap` around `Option::None`).
-  LowerOmittedNull {
+  /// A default that the schema writes for what a literal leaves out: a field's or a type's.
+  Left {
     value_id: ValueId,
     recipe: Rc<Lower>,
   },
+  /// A type's own default, where a value is left out.
+  Default(Leaned),
   WrapSome,
   /// `Presence::Value(<child>)`.
   WrapValue,
@@ -428,20 +436,14 @@ enum Task {
   ApplyBuilder(BuilderStep),
 }
 
-/// Lowers `value_id` against `root_recipe` iteratively using an explicit work stack.
-fn lower_iterative(
-  cx: &GenCx<'_, '_>,
-  value_id: ValueId,
-  root_recipe: Rc<Lower>,
-) -> Result<Lowered, Refused> {
-  let mut work: Vec<Task> = vec![Task::Lower {
-    value_id,
-    recipe: root_recipe,
-  }];
+/// Lowers what `root` asks iteratively using an explicit work stack.
+fn lower_task(cx: &GenCx<'_, '_>, root: Task) -> Result<Lowered, Refused> {
+  let mut work: Vec<Task> = vec![root];
   let mut results: Vec<ValueResult> = Vec::new();
   let mut flushed_len = 0usize;
   let mut hoist = HoistCtx::new();
   let mut calls: Vec<Call> = Vec::new();
+  let mut left = 0usize;
 
   while let Some(task) = work.pop() {
     #[cfg(test)]
@@ -450,30 +452,27 @@ fn lower_iterative(
       Task::Lower { value_id, recipe } => {
         dispatch_lower(cx, value_id, recipe, &mut work, &mut results, &mut calls)?;
       }
-      Task::LowerOmittedNull { value_id, recipe } => match recipe.as_ref() {
-        Lower::Option(_) => {
-          results.push(ValueResult::new(option_none_expr(), true, 0));
+      Task::Left { value_id, recipe } => {
+        let value = cx.model().value(value_id);
+        // One of these may leave something out in its turn.
+        if matches!(
+          value.kind(),
+          ValueKind::Object(_)
+            | ValueKind::Variant(_)
+            | ValueKind::List(_)
+            | ValueKind::Map(_)
+            | ValueKind::Set(_)
+        ) {
+          left += 1;
+          if left > MAX_LEFT {
+            return Err(too_many_left(value.location()));
+          }
         }
-        // Only a hook gives a parameter this type: a field the literal leaves out is absent.
-        Lower::Presence(_) => {
-          results.push(ValueResult::new(presence_expr(cx, "Absent"), true, 0));
-        }
-        Lower::Box(inner) => {
-          let at = cx.model().value(value_id).location();
-          let Some(box_path) = cx.tables().tree().heap(Heap::Box) else {
-            return Err(unsupported(at, "this tree's tier has no `Box` path"));
-          };
-          let inner = Rc::clone(inner);
-          work.push(Task::WrapBox { box_path });
-          work.push(Task::LowerOmittedNull {
-            value_id,
-            recipe: inner,
-          });
-        }
-        _ => {
-          return Err(unlowered_value(cx.model(), value_id));
-        }
-      },
+        dispatch_lower(cx, value_id, recipe, &mut work, &mut results, &mut calls)?;
+      }
+      Task::Default(leaned) => {
+        type_default::dispatch(cx, leaned, &mut work, &mut results)?;
+      }
       Task::WrapSome => {
         let raw = results.pop().expect("WrapSome child");
         flushed_len = flushed_len.min(results.len());
@@ -819,11 +818,7 @@ fn dispatch_lower(
         return Err(unlowered_value(model, value_id));
       };
       if items.is_empty() {
-        let Some(vec_path) = cx.tables().tree().heap(Heap::Vec) else {
-          return Err(unsupported(at, "this tree's tier has no `Vec` path"));
-        };
-        let path = path_append_ident(vec_path, Ident::new("new", Span::call_site()));
-        results.push(ValueResult::new(expr_call(path, Vec::new()), true, 1));
+        results.push(empty_vec(cx, at)?);
         return Ok(());
       }
       let Some(vec_macro) = cx.tables().tree().heap(Heap::VecMacro) else {
@@ -911,22 +906,14 @@ fn dispatch_leaf(
     },
     Leaf::String => match value.kind() {
       ValueKind::String(text) => {
-        results.push(ValueResult::new(
-          parse_quote!(<::packvec::Utf8Bytes>::from_static(#text)),
-          true,
-          1,
-        ));
+        results.push(utf8(text));
         Ok(())
       }
       _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::Id => match value.kind() {
       ValueKind::String(text) => {
-        results.push(ValueResult::new(
-          parse_quote!(<::packvec::Utf8Bytes>::from_static(#text)),
-          true,
-          1,
-        ));
+        results.push(utf8(text));
         Ok(())
       }
       ValueKind::Int(int) => {
@@ -939,13 +926,8 @@ fn dispatch_leaf(
       _ => Err(unlowered_value(model, value_id)),
     },
     Leaf::Bytes => match value.kind() {
-      ValueKind::Bytes(bytes) => {
-        let lit = LitByteStr::new(bytes, Span::call_site());
-        results.push(ValueResult::new(
-          parse_quote!(<::packvec::Bytes>::from_static(#lit)),
-          true,
-          1,
-        ));
+      ValueKind::Bytes(held) => {
+        results.push(bytes(held));
         Ok(())
       }
       _ => Err(unlowered_value(model, value_id)),
@@ -1003,9 +985,8 @@ fn dispatch_leaf(
         ),
         _ => {
           let info = record(&cx.render(), cx.tables().facts(), recipe);
-          results.push(
-            constructed(model, value_id, info).ok_or_else(|| unlowered_value(model, value_id))?,
-          );
+          let made = literal_text(model, value_id).and_then(|text| constructed(&text, info));
+          results.push(made.ok_or_else(|| unlowered_value(model, value_id))?);
           Ok(())
         }
       }
@@ -1019,6 +1000,51 @@ fn dispatch_leaf(
       Ok(())
     }
   }
+/// An empty `Vec`, asked for at `at`.
+fn empty_vec(cx: &GenCx<'_, '_>, at: Location) -> Result<ValueResult, Refused> {
+  let Some(vec_path) = cx.tables().tree().heap(Heap::Vec) else {
+    return Err(unsupported(at, "this tree's tier has no `Vec` path"));
+  };
+  let path = path_append_ident(vec_path, Ident::new("new", Span::call_site()));
+  Ok(ValueResult::new(expr_call(path, Vec::new()), true, 1))
+}
+
+/// An empty map or set, asked for at `at`: `new` of the B-tree collection `heap`, or of `routed` when a
+/// route names it, and Rust's own default for any other.
+fn empty_collection(
+  cx: &GenCx<'_, '_>,
+  heap: Option<Heap>,
+  routed: Option<Path>,
+  at: Location,
+) -> Result<ValueResult, Refused> {
+  let Some(heap) = heap else {
+    let expr = parse_quote!(::core::default::Default::default());
+    return Ok(ValueResult::new(expr, false, 1));
+  };
+  let Some(path) = routed.or_else(|| cx.tables().tree().heap(heap)) else {
+    return Err(unsupported(
+      at,
+      match heap {
+        Heap::BTreeSet => "this tree's tier has no `BTreeSet` path",
+        _ => "this tree's tier has no `BTreeMap` path",
+      },
+    ));
+  };
+  let path = path_append_ident(path, Ident::new("new", Span::call_site()));
+  Ok(ValueResult::new(expr_call(path, Vec::new()), true, 1))
+}
+
+/// `text` as the text type of the output.
+fn utf8(text: &str) -> ValueResult {
+  let expr = parse_quote!(<::packvec::Utf8Bytes>::from_static(#text));
+  ValueResult::new(expr, true, 1)
+}
+
+/// `bytes` as the byte string of the output.
+fn bytes(bytes: &[u8]) -> ValueResult {
+  let lit = LitByteStr::new(bytes, Span::call_site());
+  let expr = parse_quote!(<::packvec::Bytes>::from_static(#lit));
+  ValueResult::new(expr, true, 1)
 }
 
 /// Dispatches a map literal (`BTreeMap`, `HashMap`, or extern `@map`).
@@ -1043,19 +1069,8 @@ fn dispatch_map(
     return Err(unlowered_value(model, value_id));
   };
   if entries.is_empty() {
-    if kind == Some(MapKind::BTree) {
-      let Some(path) = routed_path.or_else(|| cx.tables().tree().heap(Heap::BTreeMap)) else {
-        return Err(unsupported(at, "this tree's tier has no `BTreeMap` path"));
-      };
-      let new_path = path_append_ident(path, Ident::new("new", Span::call_site()));
-      results.push(ValueResult::new(expr_call(new_path, Vec::new()), true, 1));
-      return Ok(());
-    }
-    results.push(ValueResult::new(
-      parse_quote!(::core::default::Default::default()),
-      false,
-      1,
-    ));
+    let heap = (kind == Some(MapKind::BTree)).then_some(Heap::BTreeMap);
+    results.push(empty_collection(cx, heap, routed_path, at)?);
     return Ok(());
   }
 
@@ -1090,19 +1105,8 @@ fn dispatch_set(
     return Err(unlowered_value(model, value_id));
   };
   if items.is_empty() {
-    if kind == Some(SetKind::BTree) {
-      let Some(path) = routed_path.or_else(|| cx.tables().tree().heap(Heap::BTreeSet)) else {
-        return Err(unsupported(at, "this tree's tier has no `BTreeSet` path"));
-      };
-      let new_path = path_append_ident(path, Ident::new("new", Span::call_site()));
-      results.push(ValueResult::new(expr_call(new_path, Vec::new()), true, 1));
-      return Ok(());
-    }
-    results.push(ValueResult::new(
-      parse_quote!(::core::default::Default::default()),
-      false,
-      1,
-    ));
+    let heap = (kind == Some(SetKind::BTree)).then_some(Heap::BTreeSet);
+    results.push(empty_collection(cx, heap, routed_path, at)?);
     return Ok(());
   }
 
@@ -1163,6 +1167,69 @@ fn dispatch_generated(
     }
     _ => Err(unlowered_value(model, value_id)),
   }
+/// Dispatches a value of the instance `at` of `interface` to the variant of its value enum that holds the
+/// object the value is of: with what is written of it, or, for a name alone, at its own default.
+fn dispatch_implementor(
+  cx: &GenCx<'_, '_>,
+  value_id: ValueId,
+  interface: DefId,
+  at: u32,
+  work: &mut Vec<Task>,
+) -> Result<(), Refused> {
+  let (model, tables) = (cx.model(), cx.tables());
+  let value = model.value(value_id);
+  if cx.place(interface).is_elsewhere() {
+    return Err(value_elsewhere(cx, interface, value.location()));
+  }
+  let (object, held) = match value.kind() {
+    ValueKind::Variant(chosen) => {
+      let TyKind::Named(named) = model.ty(chosen.member()).kind() else {
+        return Err(unlowered_value(model, value_id));
+      };
+      let held = Held {
+        ty: chosen.member(),
+        value: chosen.value(),
+      };
+      (named.def(), held)
+    }
+    // The default of an interface with type parameters is kept as it is written.
+    ValueKind::Literal(literal) => {
+      let object = type_default::named_object(cx, model.def(interface), at, literal);
+      let held = Held {
+        ty: value.ty(),
+        value: None,
+      };
+      (
+        object.ok_or_else(|| unlowered_value(model, value_id))?,
+        held,
+      )
+    }
+    _ => return Err(unlowered_value(model, value_id)),
+  };
+  // An object that lists the interface at other arguments is no value of this enum.
+  let index = tables
+    .interfaces()
+    .implementor(interface, at, object)
+    .ok_or_else(|| unlowered_value(model, value_id))?;
+  let variants = tables.names().value_variants(interface, at);
+  let variant = variants.get(index).cloned().flatten();
+  let variant = variant.ok_or(Refused::Missing)?;
+  work.push(Task::BuildOneOf {
+    enum_path: cx.render().value(interface, at).ok_or(Refused::Missing)?,
+    rendered_args: Vec::new(),
+    variant,
+    deprecated: false,
+  });
+  // An interface with a generic implementor has no value enum.
+  let recipe = Rc::new(Lower::Leaf(Leaf::Generated {
+    def: object,
+    args: Vec::new(),
+  }));
+  work.push(match held.value {
+    Some(value_id) => Task::Lower { value_id, recipe },
+    None => type_default::named(held.ty, recipe, value.location()),
+  });
+  Ok(())
 }
 
 /// Dispatches a `@oneOf` input object value to its single variant constructor, rebuilding any
@@ -1222,9 +1289,10 @@ fn dispatch_input_object(
   calls: &mut Vec<Call>,
 ) -> Result<(), Refused> {
   let model = cx.model();
+  let value = model.value(value_id);
   calls.push(Call {
     callee: def_id,
-    at: model.value(value_id).location(),
+    at: value.location(),
   });
   let struct_path = cx.path_to(def_id).ok_or(Refused::Missing)?;
   let render = cx.render();
@@ -1234,7 +1302,23 @@ fn dispatch_input_object(
     .collect::<Option<Vec<Type>>>()
     .ok_or(Refused::Missing)?;
 
-  let new_params = cx.tables().ctors().params(def_id);
+  let members = cx.tables().outline().members(def_id);
+  for entry in entries {
+    // One that the schema's default filled is written nowhere, and is left out with the field.
+    if entry.name().is_some() && members.binary_search(&entry.field()).is_err() {
+      let field = model.member(entry.field()).name();
+      return Err(left_out(
+        model.def(def_id),
+        field,
+        model.value(entry.value()).location(),
+      ));
+    }
+  }
+  // A field that has a default and no entry was left out where the model copies none: in an output
+  // field's default, or in a type's own. Elsewhere the model gives each such field an entry.
+  let own_default = |field: MemberId| model.member(field).default();
+
+  let new_params = cx.tables().ctors().params(Whose::Def(def_id));
   let mut new_tasks: Vec<Task> = Vec::with_capacity(new_params.len());
   if !new_params.is_empty() {
     let mut by_field: BTreeMap<MemberId, ObjectEntry> = BTreeMap::new();
@@ -1245,13 +1329,23 @@ fn dispatch_input_object(
       let field_rt = cx.tables().field_type(field_id).ok_or(Refused::Missing)?;
       let recipe = substitute_lower(field_rt.lower(), def_id, args);
       let Some(entry) = by_field.get(&field_id) else {
-        // A parameter written bare `T` with no entry lowers null through its instantiated
-        // recipe (yielding `Option::None`, or `Box::new(Option::None)` under `@heap`).
-        if cx.tables().members().is_bare_param(field_id) {
-          new_tasks.push(Task::LowerOmittedNull { value_id, recipe });
-          continue;
-        }
-        return Err(unlowered_value(model, value_id));
+        // A field left out is at its own default, or else at its type's.
+        new_tasks.push(match own_default(field_id) {
+          Some(value_id) => Task::Left { value_id, recipe },
+          None => {
+            let ty = field_type_at(model, field_id, value.ty())
+              .ok_or_else(|| unlowered_value(model, value_id))?;
+            // A field written `T!` holds no null, whatever its argument allows.
+            let written = model.member(field_id).ty();
+            let non_null = |id| model.ty(model.type_expr(id).ty()).non_null();
+            if written.is_some_and(non_null) {
+              type_default::named(ty, recipe, value.location())
+            } else {
+              type_default::leaned(cx, ty, recipe, value.location())?
+            }
+          }
+        });
+        continue;
       };
       new_tasks.push(Task::Lower {
         value_id: entry.value(),
@@ -1261,13 +1355,11 @@ fn dispatch_input_object(
   }
 
   let mut builder_ops: Vec<BuilderOp> = Vec::new();
-  for &entry in entries {
-    let field_id = entry.field();
+  for (field_id, set_id, written) in set {
     // `new`'s parameters stand in id order.
     if new_params.binary_search(&field_id).is_ok() {
       continue;
     }
-    let written = entry.name().is_some();
     let has_rust_default = cx.tables().ctors().start(field_id) == Some(Start::Rust);
     // A filled entry whose field `new` already starts at the schema's own default is never descended
     // into.
@@ -1283,7 +1375,7 @@ fn dispatch_input_object(
       .plan(field_id)
       .ok_or(Refused::Missing)?;
     let stem = methods::field_stem(field_ident);
-    let val = model.value(entry.value());
+    let val = model.value(set_id);
     let val_at = val.location();
     let deprecated = cx.tables().members().is_deprecated(field_id);
 
@@ -1321,7 +1413,17 @@ fn dispatch_input_object(
           is_const: plan.is_const(Family::With),
           deprecated,
         },
-        child: Some((entry.value(), unwrapped)),
+        child: Some(if written {
+          Task::Lower {
+            value_id: set_id,
+            recipe: unwrapped,
+          }
+        } else {
+          Task::Left {
+            value_id: set_id,
+            recipe: unwrapped,
+          }
+        }),
       });
     }
   }
@@ -1330,12 +1432,7 @@ fn dispatch_input_object(
   // then each builder argument followed immediately by its `.with_*`/`.maybe_with_*` call.
   for op in builder_ops.into_iter().rev() {
     work.push(Task::ApplyBuilder(op.step));
-    if let Some((child_val, child_recipe)) = op.child {
-      work.push(Task::Lower {
-        value_id: child_val,
-        recipe: child_recipe,
-      });
-    }
+    work.extend(op.child);
   }
   let param_count = new_tasks.len();
   work.push(Task::CallNew(Box::new(CallNewTask {
@@ -1347,6 +1444,48 @@ fn dispatch_input_object(
     work.push(task);
   }
   Ok(())
+}
+
+/// The type of `field` in a value of the type `of`: the argument, for a field written as a bare type
+/// parameter, and otherwise the field's own, whose arguments are not put in.
+fn field_type_at(model: &Model, field: MemberId, of: TyId) -> Option<TyId> {
+  let ty = model.type_expr(model.member(field).ty()?).ty();
+  let TyKind::Param(param) = model.ty(ty).kind() else {
+    return Some(ty);
+  };
+  let TyKind::Named(named) = model.ty(of).kind() else {
+    return None;
+  };
+  named.args().get(param.index() as usize).copied()
+}
+
+/// `smear::codegen::unlowered-value` at `at`, the default that is one more than [`MAX_LEFT`].
+fn too_many_left(at: Location) -> Refused {
+  let kind = DiagnosticKind::UnloweredValue;
+  Refused::report(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(format!(
+        "a value that leaves fields out would write more than {MAX_LEFT} defaults in their place"
+      ))
+      .help("write more of the fields out where the value is, or give fewer types such a default")
+      .build(),
+  )
+}
+
+/// `smear::codegen::unlowered-value` at `at`, an entry of a literal of `def` for `field`, which the
+/// run's plan leaves out of its item.
+fn left_out(def: Def<'_>, field: &str, at: Location) -> Refused {
+  let (kind, name) = (DiagnosticKind::UnloweredValue, def.name());
+  Refused::report(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(format!(
+        "this run's plan leaves `{name}.{field}` out, so a value of `{name}` has no place for it"
+      ))
+      .help("keep the field in this run's plan, or leave it out of the literal")
+      .build(),
+  )
 }
 
 /// Lowers a value at a routed type (`@repr` at position, `@repr(for:)`, non-generic `@extern`, or
@@ -1386,16 +1525,16 @@ fn lower_routed(
     };
   }
 
-  constructed(model, value_id, route.info(cx.tables().facts()))
+  literal_text(model, value_id)
+    .and_then(|text| constructed(&text, route.info(cx.tables().facts())))
     .ok_or_else(|| unlowered_value(model, value_id))
 }
 
-/// The call of the literal constructor that `info` records, with the one text of the value: `None`
-/// when no constructor is recorded, or the value has no one text.
-fn constructed(model: &Model, value_id: ValueId, info: Option<&TypeInfo>) -> Option<ValueResult> {
+/// The call of the literal constructor that `info` records, with `text`, the one text of a value:
+/// `None` when no constructor is recorded.
+fn constructed(text: &str, info: Option<&TypeInfo>) -> Option<ValueResult> {
   let info = info?;
   let constructor = info.literal()?;
-  let text = literal_text(model, value_id)?;
   let constant = info.is_literal_const();
   let expr = if constant {
     parse_quote!(const { #constructor(#text) })
