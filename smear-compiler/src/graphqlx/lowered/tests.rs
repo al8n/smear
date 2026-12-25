@@ -2,6 +2,8 @@
 
 use std::{format, string::String, vec::Vec};
 
+use smear_lexer::limits::{MAX_NESTING_DEPTH, SyntacticLimits};
+use smear_parser::graphqlx::Syntactic;
 use tokora::diagnostic::Diagnose;
 
 use super::{
@@ -13,7 +15,7 @@ use super::{
 };
 use crate::graphqlx::{
   Analysis, DiagnosticKind, Diagnostics, Layout, Limits, Options, Package, SourceFile, Tier,
-  analyze,
+  analyze, analyze_with,
 };
 
 /// Analyzes `text` as the root package's one file, asserting that it is ok.
@@ -207,8 +209,13 @@ fn missing_member_type_arm_fails_closed() {
   let analysis = analyzed("type Query { x: Int }");
   let mut lowered = Lowering::new().build_named(&analysis).expect("named");
   lowered.named.uses.clear();
-  let reports = text::write(&lowered, MAX_TEXT_BYTES, analysis.ceiling())
-    .expect_err("missing member type fails closed");
+  let reports = text::write(
+    &lowered,
+    MAX_TEXT_BYTES,
+    MAX_NESTING_DEPTH,
+    analysis.ceiling(),
+  )
+  .expect_err("missing member type fails closed");
   assert_eq!(reports.len(), 1);
   assert_eq!(
     reports.iter().next().expect("one report").code(),
@@ -226,8 +233,13 @@ fn missing_type_name_arm_fails_closed() {
     ty: used.ty,
     side: Side::Output,
   });
-  let reports = text::write(&lowered, MAX_TEXT_BYTES, analysis.ceiling())
-    .expect_err("missing type name fails closed");
+  let reports = text::write(
+    &lowered,
+    MAX_TEXT_BYTES,
+    MAX_NESTING_DEPTH,
+    analysis.ceiling(),
+  )
+  .expect_err("missing type name fails closed");
   assert_eq!(reports.len(), 1);
   assert_eq!(
     reports.iter().next().expect("one report").code(),
@@ -242,8 +254,13 @@ fn rootless_lowering_without_root_names_omits_schema_block() {
   let analysis = analyzed("type User { id: ID! } type Root { u: User } schema { query: Root }");
   let mut lowered = Lowering::new().build_named(&analysis).expect("named");
   lowered.named.roots = [None; 3];
-  let written = text::write(&lowered, MAX_TEXT_BYTES, analysis.ceiling())
-    .expect("rootless lowering without root-named types writes valid SDL");
+  let written = text::write(
+    &lowered,
+    MAX_TEXT_BYTES,
+    MAX_NESTING_DEPTH,
+    analysis.ceiling(),
+  )
+  .expect("rootless lowering without root-named types writes valid SDL");
   assert!(!written.sdl.contains("schema {"));
   assert!(written.sdl.contains("type User {"));
   assert!(written.sdl.contains("type Root {"));
@@ -273,8 +290,13 @@ fn rootless_lowering_refuses_empty_schema_block() {
     let analysis = analyzed(source);
     let mut lowered = Lowering::new().build_named(&analysis).expect("named");
     lowered.named.roots = [None; 3];
-    let reports = text::write(&lowered, MAX_TEXT_BYTES, analysis.ceiling())
-      .expect_err("rootless schema block must fail closed");
+    let reports = text::write(
+      &lowered,
+      MAX_TEXT_BYTES,
+      MAX_NESTING_DEPTH,
+      analysis.ceiling(),
+    )
+    .expect_err("rootless schema block must fail closed");
     assert_eq!(reports.len(), 1, "{source}");
     assert_eq!(
       reports.iter().next().expect("one report").code(),
@@ -282,4 +304,73 @@ fn rootless_lowering_refuses_empty_schema_block() {
       "{source}"
     );
   }
+}
+
+/// Re-parsing a default literal honors `Lowering::with_max_nesting_depth`, and a literal deeper
+/// than the configured ceiling is refused at its source with a resource-limit diagnostic naming
+/// `with_max_nesting_depth`.
+#[test]
+fn literal_default_honors_max_nesting_depth() {
+  let deep = format!("{}1{}", "[".repeat(26), "]".repeat(26));
+  let parser = Syntactic::with_limits(SyntacticLimits::with_max_nesting_depth(32));
+  for source in [
+    format!("scalar Day input R<T = Day> {{ v: T = {deep} }} type Query {{ f(r: R<Day>): Int }}"),
+    format!("scalar Day type Query {{ f(a: Day = {deep}): Int }}"),
+  ] {
+    let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+      .with_files([SourceFile::new("schema.graphqlx", source.as_str())]);
+    let (analysis, _) = analyze_with(&parser, &root, &[], &Limits::new(), &Options::new());
+    assert!(analysis.is_ok(), "{source}: {:?}", analysis.diagnostics());
+
+    let reports = Lowering::new()
+      .lower(&analysis)
+      .expect_err("default nesting ceiling refuses deeper literal");
+    assert_eq!(reports.len(), 1, "{source}");
+    let report = reports.iter().next().expect("one report");
+    assert_eq!(
+      report.code(),
+      DiagnosticKind::ResourceLimit.code(),
+      "{source}"
+    );
+    let span = report.primary().span().expect("default has a span");
+    assert_eq!(&source[span.start()..span.end()], deep.as_str(), "{source}");
+    let message = format!("{report}");
+    assert!(
+      message.contains("with_max_nesting_depth"),
+      "{source}: {message}"
+    );
+    assert!(
+      report
+        .help()
+        .is_some_and(|help: &str| help.contains("with_max_nesting_depth")),
+      "{source}: {:?}",
+      report.help()
+    );
+
+    let lowered = Lowering::new()
+      .with_max_nesting_depth(32)
+      .lower(&analysis)
+      .unwrap_or_else(|refused: Diagnostics| panic!("{source}: {refused:?}"));
+    assert!(lowered.sdl().contains(deep.as_str()), "{source}");
+  }
+
+  // Lowering the ceiling below the parser default also refuses shallower defaults at their source.
+  let source = "input R<T = Int> { v: [[T]] = [[1]] } type Query { f(r: R<Int>): Int }";
+  let analysis = analyzed(source);
+  let reports = Lowering::new()
+    .with_max_nesting_depth(2)
+    .lower(&analysis)
+    .expect_err("nesting ceiling of 2 refuses `[[1]]`");
+  assert_eq!(reports.len(), 1);
+  let report = reports.iter().next().expect("one report");
+  assert_eq!(report.code(), DiagnosticKind::ResourceLimit.code());
+  let span = report.primary().span().expect("default has a span");
+  assert_eq!(&source[span.start()..span.end()], "[[1]]");
+  assert!(format!("{report}").contains("with_max_nesting_depth"));
+
+  let lowered = Lowering::new()
+    .with_max_nesting_depth(3)
+    .lower(&analysis)
+    .expect("nesting ceiling of 3 admits `[[1]]`");
+  assert!(lowered.sdl().contains("v: [[Int]] = [[1]]"));
 }

@@ -108,6 +108,8 @@ pub(super) struct Writer<'l, 'a> {
   pub(super) reports: Reports,
   /// The most octets it has.
   max: usize,
+  /// The most simultaneously open brackets admitted when re-parsing a default literal.
+  pub(super) max_nesting_depth: usize,
   /// What `@deprecated` says of each member that was asked, read once however many types have it.
   deprecations: BTreeMap<MemberId, Option<Option<&'a str>>>,
   /// Whether each input object definition that was asked applies `@oneOf`, read once however many
@@ -123,8 +125,13 @@ pub(super) struct Writer<'l, 'a> {
 
 /// Writes `lowered`, in `max` octets at most, keeping `ceiling` reports; `Err` with them, when a
 /// default was refused or the limit was passed.
-pub(super) fn write(lowered: &Lowered<'_>, max: u32, ceiling: usize) -> Result<Text, Diagnostics> {
-  let mut writer = Writer::new(lowered, max, ceiling);
+pub(super) fn write(
+  lowered: &Lowered<'_>,
+  max: u32,
+  max_nesting_depth: usize,
+  ceiling: usize,
+) -> Result<Text, Diagnostics> {
+  let mut writer = Writer::new(lowered, max, max_nesting_depth, ceiling);
   if writer.schema().is_err() {
     writer.reports.full(writer.at, max);
   }
@@ -140,9 +147,10 @@ pub(super) fn write(lowered: &Lowered<'_>, max: u32, ceiling: usize) -> Result<T
 pub(super) fn write_counted(
   lowered: &Lowered<'_>,
   max: u32,
+  max_nesting_depth: usize,
   ceiling: usize,
 ) -> Result<(Text, Work), Diagnostics> {
-  let mut writer = Writer::new(lowered, max, ceiling);
+  let mut writer = Writer::new(lowered, max, max_nesting_depth, ceiling);
   if writer.schema().is_err() {
     writer.reports.full(writer.at, max);
   }
@@ -203,8 +211,14 @@ fn scalar_description(model: &Model, def: DefId) -> String {
 }
 
 impl<'l, 'a> Writer<'l, 'a> {
-  /// A writer for `lowered`, bounded by `max` octets and `ceiling` reports.
-  pub(super) fn new(lowered: &'l Lowered<'a>, max: u32, ceiling: usize) -> Self {
+  /// A writer for `lowered`, bounded by `max` octets, `max_nesting_depth` brackets in re-parsed
+  /// default literals, and `ceiling` reports.
+  pub(super) fn new(
+    lowered: &'l Lowered<'a>,
+    max: u32,
+    max_nesting_depth: usize,
+    ceiling: usize,
+  ) -> Self {
     Self {
       lowered,
       text: String::new(),
@@ -219,6 +233,7 @@ impl<'l, 'a> Writer<'l, 'a> {
       defaults: Defaults::default(),
       reports: Reports::new(ceiling),
       max: max as usize,
+      max_nesting_depth,
       deprecations: BTreeMap::new(),
       one_of: BTreeMap::new(),
       specified_by: BTreeMap::new(),

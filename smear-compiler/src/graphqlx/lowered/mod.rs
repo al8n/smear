@@ -3,6 +3,7 @@
 
 use std::{collections::BTreeMap, string::String, vec, vec::Vec};
 
+use smear_lexer::limits::MAX_NESTING_DEPTH;
 use tokora::diagnostic::Location;
 
 use super::{
@@ -78,6 +79,8 @@ const MAX_TEXT_BYTES: u32 = 1 << 26;
 /// [`ResourceLimit`](super::DiagnosticKind::ResourceLimit). Instantiations copy the descriptions
 /// of their definitions, so the text can be far larger than its source:
 /// [`with_max_text_bytes`](Self::with_max_text_bytes) bounds it, with the same answer.
+/// [`with_max_nesting_depth`](Self::with_max_nesting_depth) bounds how deeply brackets may nest
+/// when a default literal is parsed again, with the same answer.
 ///
 /// # What is refused
 ///
@@ -107,6 +110,8 @@ pub struct Lowering<F = fn(Member<'_>) -> bool> {
   max_rows: u32,
   /// The most octets of text it writes.
   max_text_bytes: u32,
+  /// The most simultaneously open brackets admitted when re-parsing a default literal.
+  max_nesting_depth: usize,
 }
 
 /// Leaves out no member.
@@ -123,6 +128,7 @@ impl Lowering {
       types: Vec::new(),
       max_rows: MAX_ROWS,
       max_text_bytes: MAX_TEXT_BYTES,
+      max_nesting_depth: MAX_NESTING_DEPTH,
     }
   }
 }
@@ -140,6 +146,7 @@ impl<F> core::fmt::Debug for Lowering<F> {
       .field("types", &self.types)
       .field("max_rows", &self.max_rows)
       .field("max_text_bytes", &self.max_text_bytes)
+      .field("max_nesting_depth", &self.max_nesting_depth)
       .finish_non_exhaustive()
   }
 }
@@ -156,6 +163,7 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
       types: self.types,
       max_rows: self.max_rows,
       max_text_bytes: self.max_text_bytes,
+      max_nesting_depth: self.max_nesting_depth,
     }
   }
 
@@ -191,6 +199,17 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
     self
   }
 
+  /// The most simultaneously open brackets admitted when re-parsing a default literal (a custom
+  /// scalar's, or one whose written type names a type parameter): the parser's own default (24)
+  /// unless set, on the same scale as `SyntacticLimits::with_max_nesting_depth`. Raise this to
+  /// match when the analysis itself was parsed under a wider nesting ceiling.
+  #[inline]
+  #[must_use]
+  pub fn with_max_nesting_depth(mut self, max: usize) -> Self {
+    self.max_nesting_depth = max;
+    self
+  }
+
   /// What `analysis` is in GraphQL; else what GraphQL cannot say of it, or which limit was passed.
   /// `Err` with an empty list when the analysis is not ok: it has said why itself.
   ///
@@ -206,7 +225,12 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
   /// type parameter.
   pub fn lower<'a>(&self, analysis: &'a Analysis) -> Result<Lowered<'a>, Diagnostics> {
     let mut lowered = self.build_named(analysis)?;
-    let Text { sdl, marks } = text::write(&lowered, self.max_text_bytes, analysis.ceiling())?;
+    let Text { sdl, marks } = text::write(
+      &lowered,
+      self.max_text_bytes,
+      self.max_nesting_depth,
+      analysis.ceiling(),
+    )?;
     lowered.sdl = sdl;
     lowered.marks = marks;
     Ok(lowered)
@@ -219,8 +243,12 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
     analysis: &'a Analysis,
   ) -> Result<(Lowered<'a>, text::Work), Diagnostics> {
     let mut lowered = self.build_named(analysis)?;
-    let (Text { sdl, marks }, work) =
-      text::write_counted(&lowered, self.max_text_bytes, analysis.ceiling())?;
+    let (Text { sdl, marks }, work) = text::write_counted(
+      &lowered,
+      self.max_text_bytes,
+      self.max_nesting_depth,
+      analysis.ceiling(),
+    )?;
     lowered.sdl = sdl;
     lowered.marks = marks;
     Ok((lowered, work))
