@@ -3,6 +3,24 @@
 //! When fulmar's constructors accept a scanning tier, this struct gains that one field and no
 //! other module changes.
 
+use ::fulmar::proto::{
+  formdata::{FormData, FormDataError, Limits as FormLimits},
+  h1,
+  websocket::{
+    connection::{self, ConnectionConfig, role::Server},
+    negotiation::Negotiated,
+  },
+};
+
+use crate::{
+  Instant,
+  fulmar::{respond::H1, ws_message::WsAssembler},
+  options::Options,
+};
+
+/// The server's side of one WebSocket.
+pub(crate) type Proto = connection::Connection<Instant, Server>;
+
 /// Every fulmar protocol machine the server uses is built here.
 pub(crate) struct Protos {
   h1: h1::Limits,
@@ -46,6 +64,17 @@ impl Protos {
   pub(crate) fn h1(&self) -> H1 {
     H1::with_limits(self.h1)
   }
+
+  /// Builds the WebSocket that a handshake `negotiated`, as of `now`.
+  pub(crate) fn ws(&self, negotiated: &Negotiated, now: Instant) -> Proto {
+    Proto::new(negotiated, self.ws, Server::new(), now)
+  }
+
+  /// Builds what puts the messages of one WebSocket together.
+  pub(crate) fn ws_assembler(&self) -> WsAssembler {
+    WsAssembler::new(self.ws_max_message)
+  }
+}
 
 #[cfg(all(test, feature = "std"))]
 mod tests;

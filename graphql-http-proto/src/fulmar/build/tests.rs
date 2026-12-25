@@ -1,4 +1,16 @@
+use core::{num::NonZeroU32, time::Duration};
+
+use ::fulmar::proto::{
+  formdata::{Event as FormEvent, FormDataError},
+  h1::{Error, Refusal},
+  websocket::{connection::Event, frame::CloseCode, negotiation::Negotiated},
+};
+
 use super::Protos;
+use crate::{Instant, options::Options};
+
+const START: Instant = Instant::from_duration(Duration::ZERO);
+
 #[test]
 fn protos_h1_applies_body_and_chunk_framing_limits() {
   let opts = Options::new()
@@ -41,5 +53,45 @@ fn protos_h1_applies_body_and_chunk_framing_limits() {
     saw_framing_refusal,
     "expected h1-proto to refuse chunk framing > 8 bytes"
   );
+}
+
+#[test]
+fn a_keepalive_of_zero_is_none() {
+  let deadline = |interval| {
+    let protos = Protos::new(&Options::new().with_ws_keepalive(interval));
+    protos.ws(&Negotiated::none(), START).poll_timeout()
+  };
+  let minute = Duration::from_secs(60);
+  assert_eq!(deadline(Some(minute)), Some(Instant::from_duration(minute)));
+  assert_eq!(deadline(Some(Duration::ZERO)), None);
+  assert_eq!(deadline(None), None);
+}
+
+#[test]
+fn a_websocket_has_the_limits_of_the_options() {
+  let two = NonZeroU32::new(2).unwrap();
+  let three = NonZeroU32::new(3).unwrap();
+  // Two frames of one message, of two octets each and with a mask of zeros.
+  let frames = [
+    0x01, 0x82, 0, 0, 0, 0, b'a', b'b', 0x80, 0x82, 0, 0, 0, 0, b'c', b'd',
+  ];
+  for (options, admitted) in [
+    (Options::new(), true),
+    (Options::new().with_ws_max_frame(NonZeroU32::MIN), false),
+    (Options::new().with_ws_max_frame(two), true),
+    (Options::new().with_ws_max_message(three), false),
+  ] {
+    let mut proto = Protos::new(&options).ws(&Negotiated::none(), START);
+    let mut octets = frames;
+    let mut events = proto.handle(START, &mut octets).unwrap();
+    let mut code = None;
+    while let Some(event) = events.next() {
+      if let Event::Closed(closed) = event {
+        code = Some(closed.code());
+      }
+    }
+    let expected = (!admitted).then_some(CloseCode::MessageTooBig);
+    assert_eq!(code, expected, "{options:?}");
+  }
 }
 

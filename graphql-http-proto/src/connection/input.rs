@@ -119,6 +119,12 @@ impl InputBuffer {
     self.buf.get(self.start..self.unread_end()).unwrap_or(&[])
   }
 
+  /// At most the first `n` unread bytes, to change in place.
+  pub(crate) fn front_mut(&mut self, n: usize) -> &mut [u8] {
+    let end = self.start.saturating_add(n.min(self.filled));
+    self.buf.get_mut(self.start..end).unwrap_or(&mut [])
+  }
+
   /// Drops `n` consumed bytes from the front by moving the cursor. An emptied buffer starts over
   /// at its front, which costs nothing.
   pub(crate) fn consume(&mut self, n: usize) -> Result<(), InputError> {

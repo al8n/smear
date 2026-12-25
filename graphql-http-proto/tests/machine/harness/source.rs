@@ -2,6 +2,9 @@
 
 use std::collections::VecDeque;
 
+use graphql_proto::session::{FieldError, OpId, SourceEnd};
+
+use super::{Harness, Seen};
 use crate::app::{Source, SourceStep, TestValue};
 
 impl Harness {
@@ -28,6 +31,25 @@ impl Harness {
       refusal,
       steps,
     });
+  }
+
+  /// The source of `op` gives `value`, whether it was asked or not.
+  pub fn give(&mut self, op: OpId, value: TestValue) {
+    self.call(|connection, now| connection.handle_source_event(now, op, value));
+    self.run();
+  }
+
+  /// The operations whose source was ever asked for an event, by the order of the first time.
+  pub fn asked_sources(&self) -> Vec<OpId> {
+    let mut ops = Vec::new();
+    for seen in &self.seen {
+      if let Seen::SourceDemand { op } = *seen
+        && !ops.contains(&op)
+      {
+        ops.push(op);
+      }
+    }
+    ops
   }
 
   /// Gives the oldest demand what its source has for it. Answers whether there was anything.

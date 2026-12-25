@@ -1,3 +1,6 @@
+//! The operation of a request: made ready, opened, answered with its one result, and ended. What a
+//! WebSocket does another way is in [`crate::ws::protocol`].
+
 use bytes_1::Bytes;
 use graphql_proto::{
   RequestErrorResult,
@@ -53,6 +56,20 @@ pub(crate) enum Offer {
   },
 }
 
+/// How an operation that has not opened is dropped where one that runs ends as `why`.
+pub(crate) const fn unopened(why: EndReason) -> DropReason {
+  match why {
+    EndReason::Revoked => DropReason::Revoked,
+    EndReason::Expired => DropReason::Expired,
+    EndReason::Complete
+    | EndReason::Cancelled
+    | EndReason::Closed
+    | EndReason::Reset
+    | EndReason::Failed => DropReason::Closed,
+  }
+}
+
+impl<A: App> Connection<A> {
   /// Makes the operation of `request` ready to open, or answers the request.
   ///
   /// The binding takes it as given that the operation, the principal, the request and the transport

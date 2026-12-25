@@ -41,6 +41,8 @@ pub(crate) mod input;
 mod invariants;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub(crate) mod outlive;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+pub(crate) mod timers;
 pub(crate) mod transmit;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod turn;
@@ -579,6 +581,30 @@ impl<A: App> Connection<A> {
   /// mutation that has begun.
   pub(crate) fn cut(&mut self) {
     self.cut_as(EndReason::Closed);
+  }
+
+  /// Cuts the connection. A mutation that has begun outlives it, and anything else that runs ends
+  /// as `why`.
+  ///
+  /// A client can tell from the framing that its response was cut, unless the response ends with
+  /// the connection. Then the transport itself has to say so, by a reset.
+  fn cut_as(&mut self, why: EndReason) {
+    let written = self.tx.is_empty();
+    let passes_for_whole = self
+      .phase
+      .http()
+      .is_some_and(|http| http.would_pass_for_whole(written));
+    self.leave_sparing(why);
+    self.cut_socket(why);
+    self.tx.clear();
+    // Nothing is read again, and a mutation can keep the connection for a while. So its octets go.
+    self.input = InputBuffer::new(self.options.input_buffer_max());
+    self.end_http();
+    self.raise(if passes_for_whole {
+      TransportState::Abort
+    } else {
+      TransportState::Closed
+    });
   }
 
   /// Takes a report of octets that crossed the transport. `report` applies it, and answers whether

@@ -160,6 +160,19 @@ impl<A: App> Connection<A> {
     }
   }
 
+  /// The term of the principal whose expiry was not acted on, if the connection has one.
+  pub(crate) fn expiring(&self) -> Option<&Term> {
+    match self.phase.socket() {
+      Some(socket) => socket.term(),
+      None => self
+        .phase
+        .exchange()
+        .filter(|exchange| !exchange.outlives_expiry)?
+        .bound()?
+        .term(),
+    }
+  }
+
   /// Acts on the expiry of that principal, if it has come by either clock. Answers whether it did.
   pub(crate) fn expire_credential(&mut self) -> bool {
     let now = self.clock.now();

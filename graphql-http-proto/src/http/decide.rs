@@ -1,5 +1,10 @@
 //! What a request's head decides alone.
 
+use ::fulmar::proto::{
+  h1::Version,
+  http_semantics::{auth, grammar::list_elements, media::media_type},
+};
+
 use crate::{
   DownloadMethod, Event, LimitKind, Options, RequestHead, ResponseMedia,
   http::{
@@ -19,6 +24,22 @@ pub(crate) struct Decision {
   pub(crate) reply: ReplyHead,
   /// What the request asks for, or the answer to one that is refused.
   pub(crate) verdict: Result<Asks, Refused>,
+}
+
+/// What a request that is not refused asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Asks {
+  /// The answer to a GraphQL request, in this.
+  Graphql(Media),
+  /// The same, sent as a multipart form.
+  Form(Media),
+  /// What a target under the download prefix names.
+  Download(DownloadMethod),
+  /// A WebSocket.
+  WebSocket {
+    /// Whether the client offers to speak graphql-transport-ws on it.
+    speaks: bool,
+  },
 }
 
 /// The answer to a request that its head alone refuses. It has no body and nothing of the
