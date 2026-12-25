@@ -161,6 +161,12 @@ impl Body {
     Self::Pull { length }
   }
 
+  /// Exactly `length` octets, which the driver puts into the transport itself.
+  pub const fn splice(length: u64) -> Self {
+    Self::Splice { length }
+  }
+}
+
 /// The `graphql-transport-ws` `connection_init` message, owning its parsed JSON tape so the
 /// application can inspect the optional `"payload"` member without retaining the input buffer.
 ///

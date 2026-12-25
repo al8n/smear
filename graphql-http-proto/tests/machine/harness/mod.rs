@@ -4,6 +4,7 @@
 mod ack;
 mod answers;
 mod clock;
+mod downloads;
 mod ends;
 mod event;
 mod probe;
@@ -18,6 +19,7 @@ use graphql_proto::session::OpId;
 
 pub use answers::{Seen, Who, who, who_until};
 use clock::{TestClock, millis};
+pub use downloads::{DownloadScript, Reads};
 pub use event::Event;
 pub use socket::{Frame, closes, done, failed, next, subscribe, tick, ws_frame, ws_text};
 pub use source::ticks;

@@ -416,3 +416,20 @@ fn what_is_left_to_write_prints_no_octets() {
   assert!(Transmit::Empty.is_empty());
 }
 
+#[test]
+fn every_octet_moves_and_a_spliced_one_was_never_queued() {
+  let mut tx = TxQueue::new(NonZeroU32::MIN);
+  tx.push_run(b"abc");
+  tx.push_splice(Splice {
+    exchange: exchange_id(),
+    offset: 0,
+    n: 10,
+  })
+  .unwrap();
+  assert_eq!(tx.advance(Advance::Bytes(2)), Ok(false));
+  assert_eq!(tx.advance(Advance::Bytes(1)), Ok(true));
+  assert_eq!(tx.advance(Advance::Splice(9)), Ok(false));
+  assert_eq!((tx.queued(), tx.written(), tx.moved()), (3, 3, 12));
+  assert_eq!(tx.advance(Advance::Splice(1)), Ok(true));
+  assert_eq!((tx.queued(), tx.written(), tx.moved()), (3, 3, 13));
+}

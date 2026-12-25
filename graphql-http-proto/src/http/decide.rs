@@ -42,6 +42,16 @@ pub(crate) enum Asks {
   },
 }
 
+impl Asks {
+  /// What an answer of the machine's own is written in. Only a GraphQL request says so itself.
+  pub(crate) const fn media(self) -> Media {
+    match self {
+      Self::Graphql(media) | Self::Form(media) => media,
+      Self::Download(_) | Self::WebSocket { .. } => Media::Json(ResponseMedia::Json),
+    }
+  }
+}
+
 /// The answer to a request that its head alone refuses. It has no body and nothing of the
 /// application's, so it keeps less than an [`Answer`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

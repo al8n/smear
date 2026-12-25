@@ -140,6 +140,11 @@ impl From<&Action<TestApp>> for Seen {
 }
 
 impl Harness {
+  /// How many questions of who sent a request are open.
+  pub fn questions(&self) -> usize {
+    self.open.len()
+  }
+
   /// Answers the oldest question that is open.
   pub fn authenticate(&mut self, answer: Who) {
     let ticket = self.open.pop_front().expect("a question is open");

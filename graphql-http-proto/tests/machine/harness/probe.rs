@@ -62,6 +62,11 @@ impl Harness {
     self.handler.sourced
   }
 
+  /// How many splice points were written.
+  pub fn spliced(&self) -> usize {
+    self.spliced
+  }
+
   /// Every upload that a field attached to, or that the connection spoke of.
   pub fn known_uploads(&self) -> Vec<UploadId> {
     self.uploads.known.keys().copied().collect()
