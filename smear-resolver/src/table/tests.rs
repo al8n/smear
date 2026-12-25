@@ -903,6 +903,66 @@ fn of_product(id: &'static str) -> Object {
   of(product(id))
 }
 
+/// No call has a level of none: a resolver may divide by its length, and a root's is not asked.
+#[test]
+fn a_level_of_none_asks_nobody() {
+  let asked = Arc::new(Mutex::new(0_usize));
+  let count = Arc::clone(&asked);
+  let query = object(
+    "Query",
+    [(
+      "write",
+      root(move |_: &Shop, _: &(), _| {
+        *count.lock().unwrap() += 1;
+        pin(async { Ok::<_, Failure>(1) })
+      }),
+    )],
+  );
+  let product = object(
+    "Product",
+    [
+      (
+        "stock",
+        blocking(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+          assert!(!products.is_empty(), "a resolver was given a level of none");
+          Ok::<_, Failure>(products.map(|_| 1))
+        }),
+      ),
+      (
+        "reviews",
+        level(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+          assert!(!products.is_empty(), "a resolver was given a level of none");
+          pin(async move { Ok::<_, Failure>(products.map(|_| 1)) })
+        }),
+      ),
+    ],
+  );
+  let schema = served(
+    "root Query { write: Int! }
+     type Product { stock: Int!; reviews: Int! }",
+  );
+  let table = [query, product]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&schema)
+    .unwrap();
+  let shop = Held::<_, Shared>::new(Shop::default());
+  for (of, field) in [
+    ("Query", "write"),
+    ("Product", "stock"),
+    ("Product", "reviews"),
+  ] {
+    let at = number(&schema, of, field);
+    let done = block_on(
+      table
+        .call(at, call(&shop, 5, Vec::new(), wrote([])))
+        .unwrap(),
+    );
+    assert!(done.is_empty());
+  }
+  assert_eq!(*asked.lock().unwrap(), 0);
+}
+
 /// A getter may lend an `Option` of a reference, where the row holds an `Option`, and where it
 /// holds none.
 #[test]

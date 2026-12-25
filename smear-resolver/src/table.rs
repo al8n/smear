@@ -432,6 +432,9 @@ where
   W: Asks<R, P, A, T, E, K>,
   K: Holds<Each<T>>,
 {
+  if call.parents.is_empty() {
+    return Vec::new();
+  }
   let read = A::read(&call.written).and_then(|args| Ok((args, call.lent::<P>()?)));
   let answer = match read {
     Ok((args, parents)) => {
