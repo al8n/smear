@@ -268,7 +268,7 @@ pub mod __features {
   /// `rowan_0_17`, as this crate resolved it.
   pub const ROWAN_0_17: bool = cfg!(feature = "rowan_0_17");
   /// `packvec_0_2`, as this crate resolved it.
-  pub const PACKVEC_0_1: bool = cfg!(feature = "packvec_0_2");
+  pub const PACKVEC_0_2: bool = cfg!(feature = "packvec_0_2");
   /// `std`, as this crate resolved it.
   pub const STD: bool = cfg!(feature = "std");
   /// `test-support`, as this crate resolved it.
