@@ -20,15 +20,17 @@
 //! # The two closures
 //!
 //! A definition's occurrences are the types its contributions write, every contribution's: each
-//! direct member's type, each field's arguments' after the field's; each union member; each
-//! `implements` entry; each type parameter's default; and each bound's interface. Its
-//! applications' type arguments are roots, and no value is an occurrence. Each is read by its
-//! complete type, so an alias is its expansion and the slots it leaves to defaults are filled. An
-//! occurrence with no type, or with the unresolved type, names nothing: it lies within a phase's
-//! error.
+//! direct member's type, each field's arguments' after the field's; each union member; a type
+//! alias's aliased type; each `implements` entry; each type parameter's default; and each bound's
+//! interface. Its applications' type arguments are roots, and no value is an occurrence. Each is
+//! read by its complete type, so an alias is its expansion and the slots it leaves to defaults are
+//! filled. An occurrence names each type alias it writes too, at any depth, and what each argument
+//! it writes to one names by its own complete type, whether the expansion keeps the argument or
+//! discards it. An occurrence with no type, or with the unresolved type, names nothing by its type:
+//! it lies within a phase's error.
 //!
-//! What metadata reaches, `reached`, is the least set that holds each scalar, enum and input
-//! object a supplied package defines that a root names, and what each such definition's
+//! What metadata reaches, `reached`, is the least set that holds each scalar, enum, input object
+//! and type alias a supplied package defines that a root names, and what each such definition's
 //! occurrences name in turn. A list names what its element names, and a named type its definition
 //! and what each of its arguments names, whatever its definition's kind. An object, an interface,
 //! a union or a directive is never held, and its occurrences are not read from here: an object can
@@ -37,19 +39,19 @@
 //! and `Sized<In>`, a bound's interface, both name `In`.
 //!
 //! What is used outside metadata, `runtime`, starts from every definition but a type-system
-//! directive and those `reached` holds, chosen by its kind: a scalar, an enum or an input object
-//! `reached` does not hold, every object, interface and union, and every executable directive.
-//! It starts from the schema's written roots too. Each such definition's occurrences are read,
-//! and a type names every definition in its tree, through every list and every type argument,
+//! directive and those `reached` holds, chosen by its kind: a scalar, an enum, an input object or a
+//! type alias `reached` does not hold, every object, interface and union, and every executable
+//! directive. It starts from the schema's written roots too. Each such definition's occurrences are
+//! read, and a type names every definition in its tree, through every list and every type argument,
 //! whatever the definition's kind: a definition of `reached` so named joins `runtime`, and its own
 //! occurrences are read in turn, first in, first out.
 //!
 //! An executable directive's own type parameter that one of its arguments' types holds, directly,
 //! in a list or as an argument of a named type, is filled by the operations that apply it, which a
 //! schema cannot know, and its bounds do not narrow what they choose: met there, it makes every
-//! definition `reached` holds runtime, each entered at that occurrence. A parameter only its
-//! defaults or its bounds name receives no value at run time, and a parameter of any other
-//! definition is filled by the schema's own types.
+//! definition `reached` holds runtime, each entered at that occurrence. A parameter named only by
+//! its defaults, by its bounds or by an argument a type alias's expansion discards receives no
+//! value at run time, and a parameter of any other definition is filled by the schema's own types.
 //!
 //! A definition is metadata when `reached` holds it and `runtime` does not, and the tier rule
 //! judges nothing within it. A definition both reach is judged. A value names nothing either way:
@@ -91,10 +93,11 @@
 //! meets: one look at each definition. Each closure reads each definition's occurrences at most
 //! once, but that `runtime` reads an executable directive's arguments' types twice: first as the
 //! directive's own, then with the rest of its occurrences, when each is a type walked already and
-//! costs one look. The work is linear in the definitions, their occurrences, the applications and
-//! the type arguments they write, the types and their arguments; nothing recurses, nothing is
-//! interned and nothing is reported. When `reached` holds nothing, `runtime` is not walked. Both
-//! are least sets, so the answer depends on no order.
+//! costs one look, and when what it writes to a type alias is followed. The work is linear in the
+//! definitions, their occurrences, the applications and the type arguments they write, the types
+//! and their arguments; nothing recurses, nothing is interned and nothing is reported. When
+//! `reached` holds nothing, `runtime` is not walked. Both are least sets, so the answer depends on
+//! no order.
 
 use std::{vec, vec::Vec};
 
@@ -104,7 +107,7 @@ use crate::graphqlx::{
   id::{ApplicationId, DefId, TyId, TypeExprId, dense},
   model::{
     DefKind, DirectiveLocation, ModelBuilder, Occurrence, Origin, Root, Shape, TypeBound,
-    TypeParamRef, WrittenParam,
+    TypeParamRef, Written, WrittenParam,
   },
 };
 
@@ -148,11 +151,13 @@ pub(super) fn metadata(builder: &ModelBuilder) -> Metadata {
 /// through lists and every type argument, and what each such definition's occurrences name in
 /// turn.
 fn reached(builder: &ModelBuilder) -> Vec<bool> {
+  let has_aliases = builder.has_aliases();
   let mut reached: Vec<bool> = vec![false; builder.def_count() as usize];
   let mut seen: Vec<bool> = vec![false; builder.ty_count() as usize];
   let mut types: Vec<TyId> = Vec::new();
   let mut defs: Vec<DefId> = Vec::new();
   let mut written: Vec<TypeExprId> = Vec::new();
+  let mut expr_stack: Vec<TypeExprId> = Vec::new();
 
   // Every type a type-system directive writes.
   for index in 0..builder.def_count() {
@@ -163,11 +168,38 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
         if let Some(ty) = typed(builder, occurrence) {
           push(&mut seen, &mut types, ty);
         }
+        if has_aliases {
+          reach_written_aliases(
+            builder,
+            occurrence,
+            &mut expr_stack,
+            &mut seen,
+            &mut types,
+            &mut reached,
+            &mut defs,
+          );
+        }
       }
     }
   }
   // Every type argument of every application.
   application_roots(builder, &mut seen, &mut types);
+  if has_aliases {
+    for index in 0..builder.application_count() {
+      let application = ApplicationId::new(index);
+      for &argument in builder.application_type_args(application) {
+        reach_written_aliases(
+          builder,
+          argument,
+          &mut expr_stack,
+          &mut seen,
+          &mut types,
+          &mut reached,
+          &mut defs,
+        );
+      }
+    }
+  }
 
   loop {
     while let Some(ty) = types.pop() {
@@ -197,9 +229,61 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
       if let Some(ty) = typed(builder, occurrence) {
         push(&mut seen, &mut types, ty);
       }
+      if has_aliases {
+        reach_written_aliases(
+          builder,
+          occurrence,
+          &mut expr_stack,
+          &mut seen,
+          &mut types,
+          &mut reached,
+          &mut defs,
+        );
+      }
     }
   }
   reached
+}
+
+/// Walks the written type expression tree rooted at `root`, marks every user-defined type alias it
+/// names as metadata-reached, and queues the complete types of written alias arguments (including
+/// arguments erased by alias substitution) so equivalent spellings reach the same metadata set.
+fn reach_written_aliases(
+  builder: &ModelBuilder,
+  root: TypeExprId,
+  stack: &mut Vec<TypeExprId>,
+  seen: &mut [bool],
+  types: &mut Vec<TyId>,
+  reached: &mut [bool],
+  defs: &mut Vec<DefId>,
+) {
+  stack.clear();
+  stack.push(root);
+  while let Some(id) = stack.pop() {
+    let Some(occurrence) = builder.occurrence(id) else {
+      continue;
+    };
+    match occurrence.written {
+      Written::Alias(def) => {
+        if builder.def_origin(def) == Some(Origin::User)
+          && let Some(slot) = reached.get_mut(def.get() as usize)
+          && !*slot
+        {
+          *slot = true;
+          defs.push(def);
+        }
+        for &arg in occurrence.args {
+          if let Some(arg_ty) = typed(builder, arg) {
+            push(seen, types, arg_ty);
+          }
+          stack.push(arg);
+        }
+      }
+      Written::Named(_) => stack.extend_from_slice(occurrence.args),
+      Written::List(element) => stack.push(element),
+      Written::Param(_) | Written::Unresolved => {}
+    }
+  }
 }
 
 /// Pushes onto `types` the roots every application gives, each unless `seen` says it was pushed
@@ -239,9 +323,11 @@ fn used(builder: &ModelBuilder, reached: &[bool]) -> Vec<Option<Location>> {
   let mut walk = Walk {
     builder,
     reached,
+    has_aliases: builder.has_aliases(),
     entered: vec![None; builder.def_count() as usize],
     looked: vec![false; builder.ty_count() as usize],
     stack: Vec::new(),
+    expr_stack: Vec::new(),
     queue: Vec::new(),
     flooded: false,
   };
@@ -288,12 +374,16 @@ struct Walk<'a> {
   builder: &'a ModelBuilder,
   /// What metadata reaches, by definition id.
   reached: &'a [bool],
+  /// Whether the model holds any type alias.
+  has_aliases: bool,
   /// For each definition of `reached` the walk made runtime, by id, where that reach entered.
   entered: Vec<Option<Location>>,
   /// Each type the walk pushed, by id.
   looked: Vec<bool>,
   /// The types still to look at.
   stack: Vec<TyId>,
+  /// Scratch stack for walking written occurrences for aliases.
+  expr_stack: Vec<TypeExprId>,
   /// Each definition the walk made runtime, with where that reach entered, in that order, each
   /// read in turn, first in, first out.
   queue: Vec<(DefId, Location)>,
@@ -306,17 +396,57 @@ impl Walk<'_> {
   /// Walks the type of the occurrence `written`, once a phase gave it one, with `at` as the entry
   /// of what it names, or, when `at` is `None`, where `written` is written. `own` is the
   /// executable directive whose argument's type it is, whose own type parameters the operations
-  /// fill.
+  /// fill. They are read off the type alone, a type alias's being its expansion: one only an
+  /// argument the expansion discards names receives no value. The type aliases `written` names, and
+  /// what it writes to them, are followed when there is no `own`, as `used` reads each such
+  /// occurrence again.
   fn occurrence(&mut self, written: TypeExprId, at: Option<Location>, own: Option<DefId>) {
     let builder = self.builder;
     let Some(occurrence) = builder.occurrence(written) else {
       return;
     };
-    let Some(ty) = occurrence.ty else {
-      return;
-    };
     let entry = at.unwrap_or(occurrence.location);
-    self.walk(ty, entry, own);
+    if let Some(ty) = occurrence.ty {
+      self.walk(ty, entry, own);
+    }
+    if self.has_aliases && own.is_none() {
+      self.walk_written_aliases(written, entry);
+    }
+  }
+
+  /// Marks every metadata-reached type alias named anywhere in the written occurrence tree rooted
+  /// at `root` as runtime, and follows the complete types of written alias arguments (including
+  /// arguments erased by alias substitution), with `at` as their entry.
+  fn walk_written_aliases(&mut self, root: TypeExprId, at: Location) {
+    let builder = self.builder;
+    self.expr_stack.clear();
+    self.expr_stack.push(root);
+    while let Some(id) = self.expr_stack.pop() {
+      let Some(occurrence) = builder.occurrence(id) else {
+        continue;
+      };
+      match occurrence.written {
+        Written::Alias(def) => {
+          let index = def.get() as usize;
+          if self.reached.get(index).copied().unwrap_or(false)
+            && let Some(slot) = self.entered.get_mut(index)
+            && slot.is_none()
+          {
+            *slot = Some(at);
+            self.queue.push((def, at));
+          }
+          for &arg in occurrence.args {
+            if let Some(arg_ty) = typed(builder, arg) {
+              self.walk(arg_ty, at, None);
+            }
+            self.expr_stack.push(arg);
+          }
+        }
+        Written::Named(_) => self.expr_stack.extend_from_slice(occurrence.args),
+        Written::List(element) => self.expr_stack.push(element),
+        Written::Param(_) | Written::Unresolved => {}
+      }
+    }
   }
 
   /// Walks `ty` and every type under it, each that the walk has not pushed before: a list leads to
@@ -409,6 +539,14 @@ fn occurrences(builder: &ModelBuilder, def: DefId, into: &mut Vec<TypeExprId>) {
     }
   }
   into.extend_from_slice(builder.def_union_members(def));
+  if builder.has_aliases()
+    && let Some(aliased) = builder.def_aliased(def)
+  {
+    into.push(aliased);
+  }
+  if let Some(constant_ty) = builder.def_constant_ty(def) {
+    into.push(constant_ty);
+  }
   into.extend_from_slice(builder.def_implements(def));
   for index in 0..builder.type_param_count(def) {
     if let Some(WrittenParam {
@@ -427,29 +565,34 @@ fn occurrences(builder: &ModelBuilder, def: DefId, into: &mut Vec<TypeExprId>) {
   );
 }
 
-/// Whether a definition of `kind` may be compile-time metadata: a scalar, an enum or an input
-/// object. A match with no wildcard arm, so that a kind added later stops the build here until it
-/// is said what it is.
+/// Whether a definition of `kind` may be compile-time metadata: a scalar, an enum, an input
+/// object or a type alias. A match with no wildcard arm, so that a kind added later stops the
+/// build here until it is said what it is.
 fn input_kind(kind: DefKind) -> bool {
   match kind {
-    DefKind::Scalar | DefKind::Enum | DefKind::InputObject => true,
-    DefKind::Object | DefKind::Interface | DefKind::Union | DefKind::Directive => false,
+    DefKind::Scalar | DefKind::Enum | DefKind::InputObject | DefKind::Alias => true,
+    DefKind::Object
+    | DefKind::Interface
+    | DefKind::Union
+    | DefKind::Directive
+    | DefKind::Constant => false,
   }
 }
 
 /// Whether `def` is a root of what is used outside metadata, before any reach, given what
-/// metadata reaches, `reached`: a scalar, an enum or an input object `reached` does not hold;
-/// every object, interface and union; and an executable directive. A match with no wildcard arm,
-/// so that a kind added later stops the build here until it is said what it is.
+/// metadata reaches, `reached`: a scalar, an enum, an input object or a type alias `reached` does
+/// not hold; every object, interface, union and constant; and an executable directive. A match
+/// with no wildcard arm, so that a kind added later stops the build here until it is said what it
+/// is.
 fn runtime_root(builder: &ModelBuilder, def: DefId, reached: &[bool]) -> bool {
   let Some(kind) = builder.def_kind(def) else {
     return false;
   };
   match kind {
-    DefKind::Scalar | DefKind::Enum | DefKind::InputObject => {
+    DefKind::Scalar | DefKind::Enum | DefKind::InputObject | DefKind::Alias => {
       !reached.get(def.get() as usize).copied().unwrap_or(false)
     }
-    DefKind::Object | DefKind::Interface | DefKind::Union => true,
+    DefKind::Object | DefKind::Interface | DefKind::Union | DefKind::Constant => true,
     DefKind::Directive => executable_directive(builder, def),
   }
 }

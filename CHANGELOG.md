@@ -4,6 +4,146 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: a GraphQLx union's own default, and with it every form of the language.
+  - **`union Id = u64 | string = 0u64`** is a value of the union: `Def::default()` answers it, and
+    the walk reaches it at `Site::TypeDefault`. `= A`, a member's name, is that member's own default,
+    a union's among them, and `missing-default` where it has none. `Ty::has_default()` reads it.
+  - **In a generic union** a member's name may be a type parameter's, `union Either<A, B> = A | B = A`:
+    it is the argument's own default, at each instantiation. Where a closed union's value or an
+    interface's is expected, such a name depends on the parameter, as `parameter-typed-default` says.
+  - No form of the language is `smear::graphqlx::unknown-item` any more: only what a parser newer
+    than the analyzer makes is.
+  - **`circular-non-null-input-field` sees unions.** `input A { u: U! }` with `union U = A` has no
+    finite value, and is refused at the field. A union with a member that ends, a scalar or a list
+    among them, breaks the cycle.
+- `smear-compiler`: a GraphQLx union takes a value of one of its members, wherever its members may
+  stand: an argument, an input field, a directive's argument, a constant's type and an output
+  field's default.
+  - **The member** is the one the type written before the value says, `u8(1)`; else the one the value
+    fits exactly, a suffixed number's own type, a list element by element, a constant's declared
+    type; else the one it fits by coercion. Neither a number's range nor an object's fields choose
+    one, and no lone value stands for a list there. In an output field's default a member's name
+    stands for its own default.
+  - **In the model** it is a `ValueKind::Variant(VariantValue)`: the member, its place among
+    `Def::union_members()` (`VariantValue::index`), and the value of it. A union among a union's
+    members is a `Variant` in a `Variant`.
+  - **Constants.** A constant's value of another union is read as what it holds, and a constant named
+    under a value that a union takes is a need of it, whichever member the value is of. Two elements
+    of a set, or two keys of a map, are one when their members are one and what they hold is one.
+  - **Diagnostics:** `DiagnosticKind::AmbiguousUnionValue`
+    (`smear::graphqlx::ambiguous-union-value`), for a value of more than one member, with how to
+    write each. A value of none is refused with the site's code, the members in its help.
+- `smear-compiler`: a GraphQLx default under a type parameter is checked where it is written.
+  - **Each type parameter that a default depends on has a default type,** as in
+    `input Range<T = i32> { max: T = 10 }`: otherwise it is
+    `DiagnosticKind::ParameterTypedDefault` (`smear::graphqlx::parameter-typed-default`), at the
+    default, labelled at each parameter that has none. A default no literal of which stands at a
+    type parameter needs none, `xs: [T] = []` and `xs: [[T]] = [null]` among them.
+  - **It is judged under those default types,** once, at the definition, and a mistake there is
+    reported there alone. Every other instantiation is judged as before.
+  - A default made of empty lists, sets and maps alone, outside a block, is that value, of a type
+    that names the parameter, and no longer a `Literal`.
+  - A `const { … }` block as the default of a generic custom scalar is refused where it is written.
+- `smear-compiler`: GraphQLx typed values, a definition's own default and an interface's value.
+  - **A type written before a value** (`Url("…")`, `Point { x: 1 }`) says what the value is, and
+    converts nothing: it must be the type expected, an alias read as what it expands to.
+    `Value::typed()` answers it, and the walk reaches it at `Site::ValueType`. A name that is no
+    type before `{` or `(` says in its help how two elements of a list are written.
+  - **A scalar's, an enum's and an interface's own default** (`enum Color { RED } = RED`) is coerced
+    against the definition's own type, `Def::default()` answers it, and the walk reaches it at
+    `Site::TypeDefault`. `Ty::has_default()` reads it. A definition that replaces a GraphQL built-in
+    scalar declares none.
+  - **An interface's value,** in an output field's default or an interface's own, is
+    `ValueKind::Variant(VariantValue)`: `Impl` for the type's own default, `Impl { … }` or
+    `Impl(…)`. `missing-default` is said of an `Impl` that has none.
+- `smear-compiler`: GraphQLx output field defaults analysis.
+  - **An output field's default** (`f: Point! = { x: 1 }`), on a `type`, an `interface` and their
+    extensions, is coerced against the field's type: `Member::default()` answers it. In it, at any
+    depth, an object literal may be of an object type, and a field it leaves out is its own default
+    or its type's: the `ValueKind::Object` holds the fields written, and no copy of the others.
+    Everywhere else GraphQL's rules are as they were, and no interface asks for a field's default.
+  - **`Ty::has_default()`** says whether a type has a default: `null`, an empty list, set or map, a
+    primitive's, `string`'s and `bytes`', and an object's or an input object's when each of its
+    fields has one. A default that needs itself is none.
+  - **Diagnostics:** `DiagnosticKind::MissingDefault` (`smear::graphqlx::missing-default`), for a
+    literal that leaves out a field with no default.
+- `smear-compiler`: GraphQLx constants and constant expressions analysis.
+  - **Constants:** `DefKind::Constant`, `Def::constant()` (`Constant`), `Site::ConstantType`,
+    `Site::ConstantValue`, `Expr::Constant(ConstantUse)`, and `Value::expr()`. Constants share the
+    type namespace (visible through `use`, aliases, globs, and cross-package paths), are refused in
+    type positions, match value positions by exact value (with `Options::rounded_float_constants`
+    opting into rounding float constants while keeping integers exact), copy structural aggregates
+    while sharing integer magnitude storage, and detect dependency cycles (including through omitted
+    input-object defaults) and names shared with an enum's value.
+  - **Constant expressions and prefixed strings:** `const { … }` blocks with precedence-resolved
+    unary (`-`, `!`) and binary (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`) operators
+    (`Expr::Unary(UnaryExpr)`, `Expr::Binary(BinaryExpr)`, `UnaryOp`, `BinaryOp`,
+    `LiteralKind::Block`, `Value::is_in_range()`), plus `b"…"` / `b"""…"""` byte strings and
+    `i"…"` / `i"""…"""` id strings inside blocks. Controlled by `Options::integer_arithmetic`
+    (`IntegerArithmetic::{FinalValue, EveryStep, Rust}`), `Options::integer_operands_in_floats`, and
+    the limb-charged `Limits::max_expression_steps` budget (`2^20` default). Every lowering,
+    graph, evaluation, emission, copy, and visitor pass is strictly iterative (zero recursion).
+  - **Diagnostics:** `DiagnosticKind::ConstantTypeNotInputType`
+    (`smear::graphqlx::constant-type-not-input-type`), `DiagnosticKind::InvalidConstantValue`
+    (`smear::graphqlx::invalid-constant-value`), `DiagnosticKind::ConstantCycle`
+    (`smear::graphqlx::constant-cycle`), `DiagnosticKind::ConstantEnumCollision`
+    (`smear::graphqlx::constant-enum-collision`), `DiagnosticKind::ArithmeticOverflow`
+    (`smear::graphqlx::arithmetic-overflow`), `DiagnosticKind::DivisionByZero`
+    (`smear::graphqlx::division-by-zero`), `DiagnosticKind::ShiftOutOfRange`
+    (`smear::graphqlx::shift-out-of-range`), and `DiagnosticKind::InvalidOperand`
+    (`smear::graphqlx::invalid-operand`).
+- `smear-compiler`: the type that a GraphQLx value writes before it, `Url("…")` or
+  `Circle<f32> { r: 1 }`, is analyzed as every other written type is.
+  - Its type arguments, their count, their defaults, their bounds and the limits are judged where it
+    is written, with the codes a field's type gives. What it instantiates is judged with the definition's instantiations, and
+    `Model::instantiations` lists a closed instantiation that only such a type writes.
+  - The values such a value holds count toward `Limits::max_values`.
+  - **Growth follows values:** `Def::grows()` answers `true` for a definition that reaches itself
+    with a larger type argument through a type that a default or a directive's argument names, and
+    `UnboundedInstantiation` reports a definition that grows through one alone at its name.
+- `smear-compiler`!: a GraphQLx union's members are types of any kind.
+  - **Members.** A scalar, an enum, an input object, an interface, a list, an instantiation, a type
+    parameter, a type alias or another union, whose own members are then the outer union's:
+    `union Json = string | f64 | [Json]`. A list member and one written with `!` are lowered, and are
+    no `smear::graphqlx::unknown-item` any more.
+  - **Three refusals,** by the `UnionMembers` rule: `DiagnosticKind::UnionMemberNonNull`
+    (`smear::graphqlx::union-member-non-null`), at a member that is non-null and at an instantiation
+    that makes one so; `DiagnosticKind::UnionCycle` (`smear::graphqlx::union-cycle`), once for each
+    group of unions that contain one another; and `DiagnosticKind::MixedUnion`
+    (`smear::graphqlx::mixed-union`), for a member no input position takes beside one no output
+    position takes. **`graphqlx::schema::UNION_MEMBER_NOT_OBJECT` is gone,** with the rule that
+    reported it. GraphQL's schema builder keeps its `SchemaErrorKind::UnionMemberNotObject`.
+  - **Duplicates.** `smear::schema::duplicate-union-member` compares flattened members, at the
+    definition and at each instantiation that makes two of them one type, and names a list.
+  - **Subtyping.** A type is a subtype of a union when it is one of a flattened member, through
+    interfaces, lists and type arguments; and a union is one when each of its members is.
+  - **Positions.** A union with an input object among its members is no output type, and what an
+    instantiation gives a union is judged where the union stands. One with an object or an interface
+    among them is no input type.
+- `smear-compiler`: GraphQLx type aliases analysis.
+  - **Model and visitor:** `DefKind::Alias`, `Def::aliased()`, `TypeExprKind::Alias(AliasTypeExpr)`
+    (`def()` and `args()`), and `Site::AliasedType`. `TypeExpr::ty()` holds the fully expanded
+    type (`TyKind` never names an alias), and `Model::instantiations` records closed generic
+    instantiations produced through alias expansions under the expanded definition.
+  - **Expansion and positions:** type aliases expand transparently everywhere a type may stand
+    (members, type arguments, union members, root operations, `implements`, `where` bounds,
+    qualified enum value prefixes, `TypeRef` values, `NonZero`, collections, and generics with
+    trailing defaults and `where` clauses), with `!` over an already non-null alias staying
+    non-null silently. Alias expansions share `max_substitutions`, `max_generic_depth`, and
+    `max_instantiations`. An alias's tier and compile-time metadata reach follow its expansion.
+  - **What a use answers for:** an occurrence of an alias is judged for the types its expansion
+    makes, once for each check. A type the alias's definition writes whole, or an argument of the
+    occurrence, is judged where it is written, whether or not the alias is used. An argument the
+    expansion discards makes no definition grow; and an executable directive's own type parameter
+    that only such an argument names receives no value at run time. With or without an alias, a type
+    a default derives is left to the occurrence that has it, whatever the `!` of either, so that its
+    mistake is reported once.
+  - **`Model::satisfies`** no longer counts an `implements` entry or a bound whose type did not
+    resolve, as `Model::satisfies_ty` counts none.
+  - **Diagnostics:** `DiagnosticKind::AliasCycle` (`smear::graphqlx::alias-cycle`, reported once
+    per cyclic group at its least member's name) and `DiagnosticKind::AliasMisuse`
+    (`smear::graphqlx::alias-misuse`, reported by the `AliasMisuse` rule when extending a type
+    alias, with help naming the expanded definition).
 - `smear-compiler`: GraphQLx typed number literals and `char` analysis.
   - **Suffixed number literals:** suffixed integers (`1u8`, `-128i8`, `0xFF_u8`, `1u7`, …) and
     suffixed floats (`1.5f32`, `1f64`, `0x1p3f32`, …) match their exact type (or `NonZero` of it)
@@ -132,9 +272,6 @@ All notable changes to Smear are documented in this file.
     the clause over any member type, which `UnionTypeDefinition` and `UnionTypeExtension` hold, so a
     GraphQLx-only consumer builds a non-empty clause for a `Ty` that is not `Type`.
     `UnionMemberTypes` is that clause over `Type`, as before.
-- `smear-compiler`: a GraphQLx union member that is a list, or that is written with `!`, is reported
-  as `smear::graphqlx::unknown-item`, once for a file, at the member, and lowered not at all until
-  the analyzer gives it its meaning. A path member written with no `!` is lowered as before.
 - `smear-parser`!: a GraphQLx scalar, enum, interface or union definition may write a default at its
   end, after its last part, in both layers: `scalar Url = "x"`, `enum E { A B } = A`, `interface
   I { a: Int } = Impl`, `union U = A | B = A`. A union with no members writes none, since its first

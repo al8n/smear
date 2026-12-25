@@ -16,7 +16,10 @@
 //! - members, by lowering: owner by owner, the direct members by contribution and as written, then
 //!   each field's arguments, field by field;
 //! - type occurrences and applications, by lowering, and values, by coercion: in the order of the
-//!   walk over every package, an occurrence before what it nests (`order` spells the walk out);
+//!   walk over every package, an occurrence before what it nests (`order` spells the walk out).
+//!   After them all lowering appends the occurrences of the types that values write, and before the
+//!   tier phase `settle_heads` puts those the model's values were written with in the order of the
+//!   values;
 //! - types, by interning as instantiation reaches each type occurrence, and then as it judges the
 //!   bounds of each: a type's arguments before it;
 //! - names, by interning, in the order the analysis first interns them, phase by phase: the
@@ -49,7 +52,7 @@ mod read;
 pub(crate) use read::{Applied, Occurrence, Shape, Stored, Written, WrittenParam};
 
 /// A run of the text arena: a text kept once, which any number of rows may share.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Text(Run);
 
 impl Text {
@@ -70,7 +73,7 @@ impl Text {
 pub(crate) struct Segments(Run);
 
 /// A run of the byte pool: a byte string kept once, which any number of values may share.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Bytes(Run);
 
 use std::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
@@ -86,6 +89,7 @@ use crate::graphqlx::{
     dense,
   },
   package::{IntegerProvider, Layout, Tier},
+  types::unions::UnionFacts,
 };
 
 use super::{
@@ -98,14 +102,15 @@ use super::{
   schema::{Root, RootOperation},
   table::{
     AliasRow, ApplicationRow, BUILTIN_DIRECTIVES, BUILTIN_TYPES, BuiltinsRow, ContributionRow,
-    DefRow, DescriptionRow, ExternRow, FloatRow, IntRow, KIND_LIST, KIND_NAMED, KIND_PARAM,
-    KIND_UNRESOLVED, LiteralRow, MemberRow, ModuleRow, NO_DEF, PackageRow, PathRow, Run, TyRow,
-    TypeExprRow, TypeParamRow, UNSET_MODULE, UNSET_TY, VALUE_BOOL, VALUE_BYTES, VALUE_CHAR,
-    VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST, VALUE_LITERAL, VALUE_MAP, VALUE_NULL,
-    VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE, VALUE_UNRESOLVED, ValueRow,
+    DefRow, DescriptionRow, ExternRow, FloatRow, IntRow, KIND_ALIAS, KIND_LIST, KIND_NAMED,
+    KIND_PARAM, KIND_UNRESOLVED, LiteralRow, MemberRow, ModuleRow, NO_DEF, NO_EXPR, PackageRow,
+    PathRow, Run, TyRow, TypeExprRow, TypeParamRow, UNSET_MODULE, UNSET_TY, VALUE_BOOL,
+    VALUE_BYTES, VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST, VALUE_LITERAL,
+    VALUE_MAP, VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE, VALUE_UNRESOLVED,
+    VALUE_VARIANT, ValueRow,
   },
   ty::PathRoot,
-  value::{LiteralKind, ObjectEntry},
+  value::{Expr, LiteralKind, ObjectEntry, VariantValue},
 };
 
 impl Symbol for Sym {
@@ -118,6 +123,18 @@ impl Symbol for Sym {
   fn index(self) -> u32 {
     self.get()
   }
+}
+
+/// The occurrences [`ModelBuilder::take_occurrences`] took off the table, as the pools held them: a
+/// row's arguments are still told by their place in the pool they were cut from, and each id is the
+/// one it had.
+struct TakenOccurrences {
+  /// The rows, in id order.
+  rows: Vec<TypeExprRow>,
+  /// Where their arguments' pool was cut.
+  args_from: u32,
+  /// Their arguments' pool.
+  args: Vec<TypeExprId>,
 }
 
 /// A model being written: the tables, and what only writing them needs.
@@ -377,6 +394,9 @@ impl ModelBuilder {
       "a definition's module is appended before it"
     );
     let id = DefId::new(dense(self.model.defs.len()));
+    if kind == DefKind::Alias {
+      self.model.has_aliases = true;
+    }
     self.model.defs.push(DefRow {
       kind,
       name,
@@ -389,6 +409,10 @@ impl ModelBuilder {
       bounds: Run::default(),
       implements: Run::default(),
       union_members: Run::default(),
+      aliased: None,
+      constant_ty: None,
+      constant_value: None,
+      default: None,
       applications: Run::default(),
       members: IdRange::new(0, 0),
       locations: Run::default(),
@@ -528,6 +552,11 @@ impl ModelBuilder {
     self.model.defs[def.get() as usize].grows = true;
   }
 
+  /// Records `unions`: what each union the model holds is, once every occurrence has its type.
+  pub(crate) fn set_unions(&mut self, unions: UnionFacts) {
+    self.model.unions = unions;
+  }
+
   /// Records `entries`: each definition compile-time metadata reaches that a type outside it
   /// reaches too, with where that reach entered from outside metadata, by definition id, each
   /// definition once.
@@ -538,6 +567,13 @@ impl ModelBuilder {
   /// Gives `ty` the tier it requires.
   pub fn set_ty_tier(&mut self, ty: TyId, tier: Tier) {
     self.model.tys[ty.get() as usize].tier = tier;
+  }
+
+  /// Says whether `ty` has a default.
+  pub fn set_ty_has_default(&mut self, ty: TyId, has_default: bool) {
+    if let Some(row) = self.model.tys.get_mut(ty.get() as usize) {
+      row.has_default = has_default;
+    }
   }
 
   /// Adds to `def`, after the externs it has, the binding `application` writes: its `lang` and its
@@ -587,6 +623,60 @@ impl ModelBuilder {
   /// Makes `def` stand for `collection`.
   pub fn set_collection(&mut self, def: DefId, collection: Collection) {
     self.model.defs[def.get() as usize].collection = Some(collection);
+  }
+
+  /// Records `ty` as the aliased type of the type alias `def`.
+  pub fn set_aliased(&mut self, def: DefId, ty: TypeExprId) {
+    let row = &mut self.model.defs[def.get() as usize];
+    debug_assert_eq!(
+      row.kind,
+      DefKind::Alias,
+      "only a type alias has an aliased type"
+    );
+    row.aliased = Some(ty);
+    self.model.has_aliases = true;
+  }
+
+  /// Records `ty` as the type of the constant `def`.
+  pub fn set_constant_ty(&mut self, def: DefId, ty: TypeExprId) {
+    let row = &mut self.model.defs[def.get() as usize];
+    debug_assert_eq!(
+      row.kind,
+      DefKind::Constant,
+      "only a constant has a constant type"
+    );
+    row.constant_ty = Some(ty);
+  }
+
+  /// Records `value` as the value of the constant `def`.
+  pub fn set_constant_value(&mut self, def: DefId, value: ValueId) {
+    let row = &mut self.model.defs[def.get() as usize];
+    debug_assert_eq!(
+      row.kind,
+      DefKind::Constant,
+      "only a constant has a constant value"
+    );
+    row.constant_value = Some(value);
+  }
+
+  /// Records `value` as `def`'s own default, a scalar's, an enum's, an interface's or a union's.
+  pub(crate) fn set_def_default(&mut self, def: DefId, value: ValueId) {
+    if let Some(row) = self.model.defs.get_mut(def.get() as usize) {
+      debug_assert!(
+        matches!(
+          row.kind,
+          DefKind::Scalar | DefKind::Enum | DefKind::Interface | DefKind::Union
+        ),
+        "only a scalar, an enum, an interface or a union has a default of its own"
+      );
+      row.default = Some(value);
+    }
+  }
+
+  /// Whether any type alias definition has been lowered into this builder.
+  #[inline]
+  pub(crate) const fn has_aliases(&self) -> bool {
+    self.model.has_aliases
   }
 
   /// Makes `name` in `module` a second name of `def`, as `Int` is of `i32`. Second names are added
@@ -780,6 +870,14 @@ impl ModelBuilder {
     row.def = def;
   }
 
+  /// Resolves `type_expr` to the type alias `def`.
+  pub fn resolve_alias(&mut self, type_expr: TypeExprId, def: DefId) {
+    let row = &mut self.model.type_exprs[type_expr.get() as usize];
+    row.shape = KIND_ALIAS;
+    row.def = def;
+    self.model.has_aliases = true;
+  }
+
   /// Resolves `type_expr` to `def`'s type parameter `index`.
   pub fn resolve_param(&mut self, type_expr: TypeExprId, def: DefId, index: u32) {
     let row = &mut self.model.type_exprs[type_expr.get() as usize];
@@ -803,6 +901,107 @@ impl ModelBuilder {
       "aliases are noted in id order"
     );
     self.non_zero.push((type_expr, primitive));
+  }
+
+  /// Puts in the walk's order the occurrences of the types that values write, the block of the
+  /// table that starts at `from`, once no later phase reads or names one by its place there: the
+  /// block is taken off, and each value whose type lies in it, in id order, is given that type's
+  /// rows again at the table's end. A type no value of the model was written with is kept nowhere:
+  /// a default kept as it was written, and a value a copy gives, have none.
+  ///
+  /// Nothing is read when no value writes a type.
+  pub(crate) fn settle_heads(&mut self, from: TypeExprId) {
+    if self.model.type_exprs.len() <= from.get() as usize {
+      return;
+    }
+    let taken = self.take_occurrences(from);
+    for index in 0..self.model.values.len() {
+      let Some(typed) = self
+        .model
+        .values
+        .get(index)
+        .and_then(|row: &ValueRow| row.typed)
+      else {
+        continue;
+      };
+      let settled = self.settle(&taken, from, typed);
+      if let Some(row) = self.model.values.get_mut(index) {
+        row.typed = settled;
+      }
+    }
+  }
+
+  /// Appends the rows of `root`, one of `taken`, whose first was `from`, and of what it nests, each
+  /// before what it nests: `root`'s new id. The rows of one type are one run of the block, so each
+  /// keeps its distance from the first.
+  fn settle(
+    &mut self,
+    taken: &TakenOccurrences,
+    from: TypeExprId,
+    root: TypeExprId,
+  ) -> Option<TypeExprId> {
+    let to = dense(self.model.type_exprs.len());
+    let moved =
+      |id: TypeExprId| TypeExprId::new(to.saturating_add(id.get().saturating_sub(root.get())));
+    let mut next = root;
+    // One past the last row the type is known to hold.
+    let mut end = root.get().saturating_add(1);
+    while next.get() < end {
+      let mut row = *taken
+        .rows
+        .get(next.get().saturating_sub(from.get()) as usize)?;
+      let start = row.args.start.saturating_sub(taken.args_from) as usize;
+      let args: Vec<TypeExprId> = if row.args.len == 0 {
+        Vec::new()
+      } else {
+        taken
+          .args
+          .get(start..start.saturating_add(row.args.len as usize))
+          .unwrap_or_default()
+          .to_vec()
+      };
+      if let Some(&last) = args.last() {
+        end = end.max(last.get().saturating_add(1));
+      }
+      if row.shape == KIND_LIST {
+        end = end.max(row.element.get().saturating_add(1));
+        row.element = moved(row.element);
+      }
+      let args: Vec<TypeExprId> = args.into_iter().map(moved).collect();
+      row.args = append(&mut self.model.type_expr_args, &args);
+      self.model.type_exprs.push(row);
+      next = TypeExprId::new(next.get().saturating_add(1));
+    }
+    Some(TypeExprId::new(to))
+  }
+
+  /// Takes off the table of type occurrences the block that starts at `from`, those of the types
+  /// that values write.
+  ///
+  /// Only lowering appends an occurrence, an occurrence's arguments or a note of `NonZero`, and the
+  /// block comes last, so its rows are the end of all three pools. Not of the paths': that pool
+  /// also holds the segments coercion keeps for the values, after the block's own. The block's
+  /// segments stay there, where the rows answered still point. No phase left reads a note of
+  /// `NonZero`, so the block's are dropped.
+  fn take_occurrences(&mut self, from: TypeExprId) -> TakenOccurrences {
+    let start = self.model.type_exprs.len().min(from.get() as usize);
+    let rows = self.model.type_exprs.split_off(start);
+    let args_from = rows
+      .iter()
+      .filter(|row: &&TypeExprRow| row.args.len > 0)
+      .map(|row: &TypeExprRow| row.args.start as usize)
+      .min()
+      .unwrap_or(self.model.type_expr_args.len());
+    let args = self.model.type_expr_args.split_off(args_from);
+    let notes = self
+      .non_zero
+      .partition_point(|&(noted, _): &(TypeExprId, DefId)| noted < from);
+    self.non_zero.truncate(notes);
+    TakenOccurrences {
+      rows,
+      args_from: dense(args_from),
+      args,
+    }
   }
 
   /// Gives `type_expr` its type.
@@ -841,6 +1040,7 @@ impl ModelBuilder {
       closed,
       depth,
       tier: Tier::Core,
+      has_default: false,
     };
     self.intern_type(row, args)
   }
@@ -857,6 +1057,7 @@ impl ModelBuilder {
       closed: false,
       depth: 0,
       tier: Tier::Core,
+      has_default: false,
     };
     self.intern_type(row, &[])
   }
@@ -875,6 +1076,7 @@ impl ModelBuilder {
       closed,
       depth,
       tier: Tier::Core,
+      has_default: false,
     };
     self.intern_type(row, &[])
   }
@@ -945,7 +1147,10 @@ impl ModelBuilder {
       location,
       ty: UNSET_TY,
       written,
+      out_of_range: false,
       path: None,
+      expr: NO_EXPR,
+      typed: None,
     });
     id
   }
@@ -1119,9 +1324,9 @@ impl ModelBuilder {
     row.run = run;
   }
 
-  /// Makes `value` the input object of `entries`: each the input field it sets, where the field's
-  /// name is written (`None` for a field a default filled), and the field's value, appended after
-  /// `value`.
+  /// Makes `value` the object, or the input object, of `entries`: each the field it sets, where the
+  /// field's name is written (`None` for a field a default filled), and the field's value, appended
+  /// after `value`.
   pub fn set_object(&mut self, value: ValueId, entries: &[ObjectEntry]) {
     let start = dense(self.model.object_entries.len());
     for &entry in entries {
@@ -1137,6 +1342,63 @@ impl ModelBuilder {
       start,
       len: dense(entries.len()),
     };
+  }
+
+  /// Makes `value` one of an interface or of a union: of the type `member`, at `index` among a
+  /// union's members, `None` for an interface's, holding `inner`, appended after it, or nothing
+  /// when it is `member`'s own default.
+  pub(crate) fn set_variant(
+    &mut self,
+    value: ValueId,
+    member: TyId,
+    index: Option<u32>,
+    inner: Option<ValueId>,
+  ) {
+    debug_assert!(
+      inner.is_none_or(|inner: ValueId| inner > value),
+      "what a value holds is appended after it"
+    );
+    let payload = dense(self.model.variants.len());
+    self
+      .model
+      .variants
+      .push(VariantValue::new(member, index, inner));
+    let row = self.value_row(value);
+    row.shape = VALUE_VARIANT;
+    row.payload = payload;
+  }
+
+  /// Gives `value` the type the author wrote before it.
+  pub(crate) fn set_value_typed(&mut self, value: ValueId, typed: TypeExprId) {
+    self.value_row(value).typed = Some(typed);
+  }
+
+  /// Gives `value` the expression it was written as: a constant's name, or an operator.
+  pub(crate) fn set_value_expr(&mut self, value: ValueId, expr: Expr) {
+    match expr {
+      Expr::Constant(_) => {}
+      Expr::Unary(unary) => {
+        debug_assert!(
+          unary.operand() > value,
+          "what a value holds is appended after it"
+        );
+      }
+      Expr::Binary(binary) => {
+        debug_assert!(
+          binary.left() > value && binary.right() > binary.left(),
+          "what a value holds is appended after it, left before right"
+        );
+      }
+    }
+    let index = dense(self.model.exprs.len());
+    self.model.exprs.push(expr);
+    self.value_row(value).expr = index;
+  }
+
+  /// Marks `value` as out of its type's range: an intermediate operand under
+  /// `IntegerArithmetic::FinalValue`.
+  pub(crate) fn set_value_out_of_range(&mut self, value: ValueId) {
+    self.value_row(value).out_of_range = true;
   }
 
   /// Gives `value` the type it was coerced against.
@@ -1585,6 +1847,7 @@ fn unresolved_ty() -> TyRow {
     closed: true,
     depth: 0,
     tier: Tier::Core,
+    has_default: false,
   }
 }
 

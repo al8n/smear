@@ -269,6 +269,13 @@ pub const WORKLOADS: &[Workload] = &[
     hi: 512,
     run: analyze_defaults,
   },
+  Workload {
+    name: "analyze_constants",
+    family: Family::Analyze,
+    lo: 256,
+    hi: 512,
+    run: analyze_constants,
+  },
 ];
 
 /// How deep each value in `parse_deep_values` nests.
@@ -852,6 +859,35 @@ fn analyze_defaults(n: usize, region: &mut Region<'_>) {
   let package = Package::new("app", Layout::Flat, Tier::Std)
     .with_files([SourceFile::new("schema.graphqlx", source.as_str())]);
   assert_analyzes("defaults", &package);
+  region(&mut || {
+    let analysis = analyze_package(&package);
+    black_box(&analysis);
+  });
+}
+
+/// `n` constants, each one more than the one before it, each used once at a wider type; and one
+/// list of `n` integers used at another type by four fields.
+///
+/// The first is a chain of frames, one opened from another; the second is one value read once at
+/// its new type and written four times. Each is linear, so the ratio is 2.
+fn analyze_constants(n: usize, region: &mut Region<'_>) {
+  let mut source = String::with_capacity(n * 96 + 256);
+  source.push_str("type Query { ok: Int }\nconst C0: i32 = 0\n");
+  for i in 1..n {
+    let _ = writeln!(source, "const C{i}: i32 = const {{ C{} + 1 }}", i - 1);
+  }
+  source.push_str("input U {\n");
+  for i in 0..n {
+    let _ = writeln!(source, "  f{i}: i64 = C{i}");
+  }
+  source.push_str("}\nconst L: [i32] = [");
+  for i in 0..n {
+    let _ = write!(source, "{i} ");
+  }
+  source.push_str("]\ninput V { a: [i64] = L  b: [i64] = L  c: [i64] = L  d: [i64] = L }\n");
+  let package = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("schema.graphqlx", source.as_str())]);
+  assert_analyzes("constants", &package);
   region(&mut || {
     let analysis = analyze_package(&package);
     black_box(&analysis);

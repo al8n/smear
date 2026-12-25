@@ -16,7 +16,7 @@
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, Layout, Limits, Options, Package, SourceFile, Tier, analyze, schema,
+    Analysis, DiagnosticKind, Layout, Limits, Options, Package, SourceFile, Tier, analyze, schema,
     test_support::RULES,
   },
   diagnostic::{Code, Diagnose},
@@ -180,10 +180,6 @@ const SHARED: &[(Code, SchemaErrorKind)] = &[
   (
     schema::SELF_IMPLEMENTING_INTERFACE,
     SchemaErrorKind::SelfImplementingInterface,
-  ),
-  (
-    schema::UNION_MEMBER_NOT_OBJECT,
-    SchemaErrorKind::UnionMemberNotObject,
   ),
   (
     schema::DEPRECATED_REQUIRED_ARGUMENT,
@@ -431,5 +427,20 @@ fn every_registered_code_is_reported_or_listed() {
       seen.contains(code),
       "`schema::ALL` holds `{code}`, which no fixture's analysis reports and no rule lists"
     );
+  }
+}
+
+/// The sentence of the README that says how many codes there are says how many the two lists hold.
+#[test]
+fn the_readme_counts_the_codes() {
+  let readme = include_str!("../README.md");
+  for sentence in [
+    format!(
+      "feature: {} codes of the analyzer's own family",
+      DiagnosticKind::ALL.len()
+    ),
+    format!("and {} of GraphQL's, `smear::schema`", schema::ALL.len()),
+  ] {
+    assert!(readme.contains(&sentence), "the README says: {sentence}");
   }
 }

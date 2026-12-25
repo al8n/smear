@@ -11,13 +11,13 @@
 //!   supplied package writes, once.
 //!
 //! A node's expansion reads what a copy of it needs under its arguments: its definition's members'
-//! types, `implements` entries and union members, and the complete types of the applications on
-//! the definition and on its members, each a rebuild; and, for a root, the arguments its type
-//! parameters' defaults fill. Its children are the instantiations those types hold that no supplied
-//! package writes, each once, with the place that derives it. A root is expanded; a derived node
-//! only when its definition does not grow. A written instantiation an expansion meets is a root of
-//! its own: it is judged where it is written, and what it derives is its own, so the expansion
-//! goes no further through it.
+//! types, `implements` entries and union members, the complete types of the applications on the
+//! definition and on its members, and the types its values write, each a rebuild; and, for a root,
+//! the arguments its type parameters' defaults fill. Its children are the instantiations those
+//! types hold that no supplied package writes, each once, with the place that derives it. A root is
+//! expanded; a derived node only when its definition does not grow. A written instantiation an
+//! expansion meets is a root of its own: it is judged where it is written, and what it derives is
+//! its own, so the expansion goes no further through it.
 //!
 //! Which nodes fail is each phase's to say. [`Closure::blame`] then gives each node the failing
 //! node of least index that its expansion reaches without passing through a root, with the place
@@ -36,8 +36,8 @@ pub(crate) const DERIVES: &str = "this derives that instantiation";
 /// under the holder's arguments.
 #[derive(Clone, Copy)]
 pub(crate) enum Place {
-  /// A type occurrence: a member's type, an `implements` entry or a union member; or the default
-  /// of a type parameter, which fills a root's argument.
+  /// A type occurrence: a member's type, an `implements` entry, a union member or a type a value
+  /// writes; or the default of a type parameter, which fills a root's argument.
   Type(TypeExprId),
   /// An application on the holder's definition or on one of its members, by its complete type.
   Application(ApplicationId),

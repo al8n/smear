@@ -27,7 +27,7 @@ use super::{
 };
 
 /// A run of consecutive entries in one pool: a child list, as `repr`'s `Range32` is one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub(crate) struct Run {
   /// The index of the run's first entry.
   pub(crate) start: u32,
@@ -71,6 +71,8 @@ pub(super) const KIND_PARAM: u8 = 1;
 pub(super) const KIND_LIST: u8 = 2;
 /// A path that did not resolve, and every row until a phase resolves it.
 pub(super) const KIND_UNRESOLVED: u8 = 3;
+/// A type alias, and the arguments written for it: `def` and `args` hold it.
+pub(super) const KIND_ALIAS: u8 = 4;
 
 /// `ValueKind::Null`.
 pub(super) const VALUE_NULL: u8 = 0;
@@ -102,6 +104,8 @@ pub(super) const VALUE_UNRESOLVED: u8 = 12;
 pub(super) const VALUE_BYTES: u8 = 13;
 /// `ValueKind::Char`: `payload` is the character's Unicode scalar value (`u32::from(ch)`).
 pub(super) const VALUE_CHAR: u8 = 14;
+/// `ValueKind::Variant`: `payload` indexes the model's variant table.
+pub(super) const VALUE_VARIANT: u8 = 15;
 
 // Every row type below derives `PartialEq` and none derives `Eq`: a `Model` is compared whole,
 // by its derive, and it holds floats.
@@ -181,6 +185,14 @@ pub(super) struct DefRow {
   pub(super) implements: Run,
   /// Its union members, every contribution's, in the model's union-member pool.
   pub(super) union_members: Run,
+  /// An alias's aliased type, as written: `None` for any other kind.
+  pub(super) aliased: Option<TypeExprId>,
+  /// A constant's type, as written: `None` for any other kind.
+  pub(super) constant_ty: Option<TypeExprId>,
+  /// A constant's value, coerced against its type: `None` for any other kind.
+  pub(super) constant_value: Option<ValueId>,
+  /// A scalar's, an enum's or an interface's own default.
+  pub(super) default: Option<ValueId>,
   /// Its applications, every contribution's, in the model's listed-application pool.
   pub(super) applications: Run,
   /// Its direct members: fields, input fields, enum values, or a directive's arguments.
@@ -290,7 +302,7 @@ pub(super) struct MemberRow {
 pub(super) struct TypeExprRow {
   /// One of the `KIND_*` constants.
   pub(super) shape: u8,
-  /// `KIND_NAMED` and `KIND_PARAM`: the definition.
+  /// `KIND_NAMED`, `KIND_ALIAS` and `KIND_PARAM`: the definition.
   pub(super) def: DefId,
   /// `KIND_PARAM`: the parameter's index.
   pub(super) index: u32,
@@ -332,6 +344,8 @@ pub(super) struct TyRow {
   pub(super) depth: u32,
   /// The tier it requires: `Core` until the tier phase computes it.
   pub(super) tier: Tier,
+  /// Whether it has a default: `false` until coercion says it, when every type is made.
+  pub(super) has_default: bool,
 }
 
 /// One value occurrence. Appended in the walk's order, a value before what it holds.
@@ -354,9 +368,18 @@ pub(super) struct ValueRow {
   /// Its type: [`UNSET_TY`] until a phase sets it.
   pub(super) ty: TyId,
   pub(super) written: bool,
+  /// Whether this operand's exact value lies outside its type under `IntegerArithmetic::FinalValue`.
+  pub(super) out_of_range: bool,
   /// The path it is written as, for a value written as a path.
   pub(super) path: Option<PathRow>,
+  /// Its expression in the model's expression table, or [`NO_EXPR`] for a literal.
+  pub(super) expr: u32,
+  /// The type written before it, `Url("…")`'s `Url`, for a value the author wrote with one.
+  pub(super) typed: Option<TypeExprId>,
 }
+
+/// Sentinel for a value row with no [`Expr`](super::Expr).
+pub(super) const NO_EXPR: u32 = u32::MAX;
 
 /// An integer literal's value.
 #[derive(Debug, Clone, Copy, PartialEq)]

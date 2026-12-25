@@ -26,14 +26,17 @@
 //! names it has: it holds however the surface is renamed.
 #![cfg(all(feature = "std", feature = "analysis"))]
 
-use std::path::{Path, PathBuf};
+use std::{
+  collections::BTreeSet,
+  path::{Path, PathBuf},
+};
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, ApplicationArgument, ApplicationId, Cx, DefId, Diagnostic, Diagnostics, IdRange,
-    Layout, Limits, MemberId, Model, Options, Origin, Package, Packages, Resolution, SourceFile,
-    Tier, TyId, TyKind, TypeExprId, TypeExprKind, UnboundedInstantiation, ValueId, ValueKind,
-    Visitor, analyze, visit,
+    Analysis, ApplicationArgument, ApplicationId, Cx, DefId, DefKind, Diagnostic, Diagnostics,
+    Expr, IdRange, IntegerArithmetic, Layout, Limits, MemberId, Model, Options, Origin, Package,
+    Packages, Resolution, SourceFile, Tier, TyId, TyKind, TypeExprId, TypeExprKind,
+    UnboundedInstantiation, ValueId, ValueKind, Visitor, analyze, visit,
   },
   diagnostic::Diagnose,
 };
@@ -157,7 +160,7 @@ fn the_rules_own(name: &str, reported: &Diagnostics) {
 /// under `Packages::All`: every breach met, each naming `name`. The census is composed by
 /// reference, so that what it met is read once the walk has ended.
 fn census(name: &str, analysis: &Analysis) -> Vec<String> {
-  let mut invariants = Invariants::new(name);
+  let mut invariants = Invariants::new(name, analysis.options().integer_arithmetic());
   let reported = visit(
     analysis,
     Packages::All,
@@ -172,6 +175,11 @@ fn census(name: &str, analysis: &Analysis) -> Vec<String> {
 struct Invariants<'n> {
   /// The corpus file or the program walked, named on each breach.
   name: &'n str,
+  /// The integer arithmetic rule the analysis ran under.
+  arithmetic: IntegerArithmetic,
+  /// Values that are direct operands of an `Expr::Unary` or `Expr::Binary`. Only these may carry
+  /// `Value::is_in_range() == false`, and only under `IntegerArithmetic::FinalValue`.
+  operands: BTreeSet<ValueId>,
   /// Whether each type has been walked, by id, grown on demand.
   walked: Vec<bool>,
   /// The types still to walk.
@@ -182,9 +190,11 @@ struct Invariants<'n> {
 
 impl<'n> Invariants<'n> {
   /// The census of a walk of `name`, which has met nothing yet.
-  fn new(name: &'n str) -> Self {
+  fn new(name: &'n str, arithmetic: IntegerArithmetic) -> Self {
     Self {
       name,
+      arithmetic,
+      operands: BTreeSet::new(),
       walked: Vec::new(),
       pending: Vec::new(),
       failures: Vec::new(),
@@ -308,6 +318,18 @@ impl Visitor for Invariants<'_> {
           ));
         }
       }
+      TypeExprKind::Alias(alias) => {
+        let (def, args) = (alias.def(), alias.args());
+        let params = model.def(def).type_params().len();
+        if args.len() > params {
+          self.fail(format!(
+            "occurrence {} writes {} arguments of alias `{}`, which takes {params}",
+            ty.get(),
+            args.len(),
+            model.def(def).name()
+          ));
+        }
+      }
       _ => {}
     }
     self.walk(model, occurrence.ty(), ("occurrence", ty.get()));
@@ -318,6 +340,53 @@ impl Visitor for Invariants<'_> {
     let reached = model.value(value);
     if matches!(reached.kind(), ValueKind::Unresolved) {
       self.fail(format!("value {} is unresolved", value.get()));
+    }
+    if let ValueKind::Variant(variant) = reached.kind() {
+      self.walk(model, variant.member(), ("variant", value.get()));
+      let members = match model.ty(reached.ty()).kind() {
+        TyKind::Named(named) if model.def(named.def()).kind() == DefKind::Union => {
+          Some(model.def(named.def()).union_members().len())
+        }
+        _ => None,
+      };
+      let sound = match (variant.index(), members) {
+        (Some(index), Some(members)) => (index as usize) < members,
+        (None, None) => true,
+        _ => false,
+      };
+      if !sound {
+        self.fail(format!(
+          "value {} is at {:?} among {members:?} members",
+          value.get(),
+          variant.index()
+        ));
+      }
+    }
+    if let Some(typed) = reached.typed() {
+      self.walk(model, model.type_expr(typed).ty(), ("typed", value.get()));
+    }
+    if let Some(expr) = reached.expr() {
+      match expr {
+        Expr::Unary(unary) => {
+          self.operands.insert(unary.operand());
+        }
+        Expr::Binary(binary) => {
+          self.operands.insert(binary.left());
+          self.operands.insert(binary.right());
+        }
+        _ => {}
+      }
+    }
+    if !reached.is_in_range() {
+      if self.arithmetic != IntegerArithmetic::FinalValue {
+        self.fail(format!(
+          "value {} is out of range under {:?}",
+          value.get(),
+          self.arithmetic
+        ));
+      } else if !self.operands.contains(&value) {
+        self.fail(format!("non-operand value {} is out of range", value.get()));
+      }
     }
     self.walk(model, reached.ty(), ("value", value.get()));
   }
@@ -380,7 +449,7 @@ impl Visitor for Invariants<'_> {
           }
         }
         None => {
-          if occurrence.non_null() && declared.default().is_none() {
+          if model.ty(occurrence.ty()).non_null() && declared.default().is_none() {
             self.fail(format!(
               "application {id} leaves out the required `{}`",
               declared.name()
@@ -426,7 +495,7 @@ fn one_file(origin: &'static str, tier: Tier, text: &'static str) -> Program {
 /// together they write generic definitions with defaults and their instantiations, a generic
 /// directive applied with written and filled type arguments and with defaulted arguments, object
 /// literals and their copies, enum values, collections and lone values in values, `@extern`, the
-/// implementation of interfaces, definitions only compile-time metadata reaches, and packages at
+/// implementation of interfaces, unions, definitions only compile-time metadata reaches, and packages at
 /// `core` and `alloc`, where the tier invariant says something that a corpus file, every one at
 /// `std`, does not.
 fn programs() -> Vec<Program> {
@@ -457,11 +526,11 @@ fn programs() -> Vec<Program> {
       Tier::Std,
       "type Query @d<Int>(a: 1) @d<String>(a: \"s\") {\n  x(i: In<Int> = { v: 2 }): Int\n  \
        g: G<Int>\n}\ndirective @d<T>(a: T, l: [T] = []) repeatable on OBJECT\n\
-       input In<T> {\n  v: T\n  w: [T] = [4]\n  b: Box<T> = {}\n}\n\
-       input Box<U> {\n  u: U = 5\n}\ninput Wrap<W> {\n  w: Box<W>\n}\n\
+       input In<T = Int> {\n  v: T\n  w: [T] = [4]\n  b: Box<T> = {}\n}\n\
+       input Box<U = Int> {\n  u: U = 5\n}\ninput Wrap<W> {\n  w: Box<W>\n}\n\
        input H {\n  h: Wrap<Int> = { w: {} }\n  m: Dict<Int> = map!{ 1 => {} }\n}\n\
        scalar Dict<K, V = Box<K>> @map\n\
-       type G<T> @d<T>(a: 6) {\n  f(y: T = 7): Int\n}\n",
+       type G<T = Int> @d<T>(a: 6) {\n  f(y: T = 7): Int\n}\n",
     ),
     // `analysis_type_arguments.rs`,
     // `an_applications_type_arguments_are_completed_from_its_directives_defaults`.
@@ -560,6 +629,112 @@ fn programs() -> Vec<Program> {
        scalar Dict<K, V> @map\ninput Tag {\n  name: string!\n}\n\
        directive @meta(o: Outer) on OBJECT\n",
     ),
+    // Type aliases: chained, parameterized with defaults and bounds, non-null alias, and
+    // metadata-only alias in a `core` package.
+    one_file(
+      "type_aliases_in_ok_analysis",
+      Tier::Std,
+      "type Id = id!\n\
+       type Ids = [Id]\n\
+       type Dict<K, V = string> = HashMap<K, V> where K: MapKey\n\
+       interface Node { id: Id }\n\
+       type NodeAlias = Node\n\
+       enum Shade { RED GREEN }\n\
+       type Color = Shade\n\
+       type User implements NodeAlias { id: Id }\n\
+       type Query {\n  ids: Ids\n  dict: Dict<string>\n  user(c: Color = Color::RED): User\n}\n",
+    ),
+    // `analysis_unions.rs`: unions of members of every kind, and a type that implements through them.
+    one_file(
+      "unions_of_members_of_any_type",
+      Tier::Std,
+      "interface Node { id: id! }\n\
+       type User implements Node { id: id!  name: string! }\n\
+       type Note { body: string! }\n\
+       input InA { x: i32! }\n\
+       input InB { y: string! }\n\
+       union Inner = i32 | string\n\
+       union Outer = Inner | bool = Inner(42)\n\
+       union Entity = Node | Note = const { Note { body: \"b\" } }\n\
+       union InU = InA | InB = const { InA {} }\n\
+       union Either<A, B> = A | B = A\n\
+       const OUTER: Outer = i32(7)\n\
+       union Json = string | f64 | bool | [Json] | HashMap<string, Json>\n\
+       interface HasEntity { e: Entity  es: [Entity] }\n\
+       type Query implements HasEntity {\n  e: User\n  es: [User]\n  o: Outer!\n  \
+         eb: Either<i32, string>!\n  j: Json = [\"ok\"]\n  \
+         u: Outer! = OUTER\n  f(a: InU = InA { x: 1 }): Int\n}\n",
+    ),
+    one_file(
+      "metadata_type_alias_in_core_package",
+      Tier::Core,
+      "type Tags = [string!]\n\
+       directive @tagged(tags: Tags) on OBJECT\n\
+       type Query @tagged(tags: [\"a\"]) {\n  ok: Int\n}\n",
+    ),
+    one_file(
+      "constants_copies_and_aggregates",
+      Tier::Std,
+      "const KB: u32 = 1024\n\
+       const PAIR: [u32] = [KB, 2048]\n\
+       enum Color { RED GREEN }\n\
+       const DEFAULT_COLOR: Color = Color::RED\n\
+       input Config { limit: u64 = KB  sizes: [u32] = PAIR  color: Color = DEFAULT_COLOR }\n\
+       directive @cap(limit: u64 = KB) on OBJECT\n\
+       type Query @cap {\n  ok(c: Config = {}): Int\n}\n",
+    ),
+    one_file(
+      "analysis_expressions::constant_expressions",
+      Tier::Std,
+      "const KB: u32 = 1024\n\
+       const EIGHTH_KB: u8 = const { KB / 8 }\n\
+       const MID: u8 = const { 200 + 100 - 100 }\n\
+       const MIN8: i8 = const { -128i8 }\n\
+       const MASK: u32 = const { !0xF }\n\
+       const RATIO: f64 = const { 1.0 + 2.0 }\n\
+       const FLAG: bool = const { !false }\n\
+       const HDR: bytes = const { b\"\\x89PNG\" }\n\
+       const IDENT: id = const { i\"7\" }\n\
+       input Box<T = u8> { v: T = const { 1 + 2 } }\n\
+       type Query {\n  ok(b: Box<u8> = {}): Int\n}\n",
+    ),
+    one_file(
+      "analysis_defaults::definition_defaults_and_typed_forms",
+      Tier::Std,
+      "enum Color { RED GREEN } = RED\n\
+       scalar Duration = 0\n\
+       scalar Json = { a: 1 }\n\
+       const META: Json = { ok: true }\n\
+       interface Node { x: i32! } = Leaf\n\
+       interface Named { label: string!  meta: Json } = const { Leaf { label: \"a\", meta: META } }\n\
+       type Leaf implements Node & Named { x: i32! = i32(1)  label: string!  meta: Json }\n\
+       type Point { x: i32!  y: i32! }\n\
+       type Query {\n  \
+         c: Color! = Color(GREEN)\n  \
+         n: Node! = Leaf { x: 2 }\n  \
+         p: Point! = Point { x: 1 }\n  \
+         id_val: id! = ID(\"abc\")\n  \
+         sum: u8! = const { u8(1) + u8(2) }\n\
+       }\n",
+    ),
+    one_file(
+      "analysis_defaults::defaults_under_type_parameters",
+      Tier::Std,
+      "scalar Tags<T> @set = set!{}\n\
+       scalar Dict<K, V> @map = map!{}\n\
+       scalar Meters<T> = 0\n\
+       interface BoxI<T = i32> { x: T! } = BoxImpl\n\
+       type BoxImpl implements BoxI<i32> { x: i32! = 0 }\n\
+       type Bag<T> {\n  \
+         xs: [T] = []\n  \
+         nested: [[T]] = [[]]\n  \
+         s: Tags<T> = set!{}\n  \
+         m: Dict<string, T> = map!{}\n  \
+         blk: [T] = const { [] }\n  \
+       }\n\
+       type Range<T = i32> {\n  max: T = 100\n}\n\
+       type Query {\n  b: Bag<string>\n  r: Range<i32>\n  m: Meters<string>\n  i: BoxI<i32>!\n}\n",
+    ),
   ]
 }
 
@@ -642,4 +817,38 @@ fn w13_holds_on_programs_that_assert_ok() {
     failures.len(),
     failures.join("\n")
   );
+}
+
+#[test]
+fn in_range_invariant_holds_under_all_integer_arithmetic_modes() {
+  let root = package(
+    "app",
+    Tier::Std,
+    &[(
+      "schema.graphqlx",
+      "const MASK: u32 = const { !0xF }\n\
+       const MAX32: i32 = const { !(-1 << 31) }\n\
+       const MIN8: i8 = const { -128i8 }\n\
+       type Query { ok: Int }\n",
+    )],
+  );
+  for mode in [
+    IntegerArithmetic::FinalValue,
+    IntegerArithmetic::EveryStep,
+    IntegerArithmetic::Rust,
+  ] {
+    let options = Options::new().with_integer_arithmetic(mode);
+    let analysis = analyze(&root, &[], &Limits::new(), &options);
+    assert!(
+      analysis.is_ok() && !analysis.diagnostics().truncated(),
+      "{mode:?}: {:#?}",
+      analysis.diagnostics()
+    );
+    let failures = census("integer_arithmetic_modes", &analysis);
+    assert!(
+      failures.is_empty(),
+      "{mode:?} breaches:\n{}",
+      failures.join("\n")
+    );
+  }
 }
