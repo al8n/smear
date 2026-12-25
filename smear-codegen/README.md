@@ -19,8 +19,9 @@ package that defines `@rust` and `@default`. Nothing here is released.
 
 The crate declares no Cargo feature: every generation switch is a runtime option.
 
-A graph that holds `smear` without its `analysis` feature beside this crate does not compile: turn
-`smear/analysis` on. A `build.rs` user is not affected, since a build-dependency is resolved apart.
+A graph that holds `smear` without its `validator` and `analysis` features beside this crate does
+not compile: turn `smear/validator` and `smear/analysis` on. A `build.rs` user is not affected,
+since a build-dependency is resolved apart.
 
 ## Interfaces
 
