@@ -36,9 +36,6 @@ mod enclosed;
   any(feature = "graphql", feature = "graphqlx")
 ))]
 mod memory;
-/// The same over the input layer that tokora replaces, for the productions that stand on it still.
-#[doc(hidden)]
-pub mod old;
 mod token;
 
 #[cfg(all(
@@ -53,7 +50,6 @@ pub(crate) use memory::list_of;
   any(feature = "graphql", feature = "graphqlx")
 ))]
 pub(crate) use memory::{list, make_room, nest};
-pub use old::FromExpressionRefusals;
 pub use smear_lexer::tk::SliceOf;
 pub use token::*;
 pub use tokora::utils::Equivalent;
