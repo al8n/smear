@@ -32,24 +32,25 @@
 //!
 //! A rule that judges what an instantiation gives a type parameter reads where each type parameter
 //! stands: the table of `positions::Positions`, found once for the walk, in `begin`, by each rule
-//! that reads it, over every package's definitions, so that a dependency's generic definition
-//! used by the root package is judged by what all its contributions write. A parameter stands
-//! where its definition's members, union members, `implements` entries and applications put it,
-//! through lists and collections, and where each definition it is passed to puts that definition's
-//! parameter, a scalar's and an interface's among them. Such a rule judges every written occurrence
-//! and every application, each type once, and what the slots an occurrence leaves to their
-//! defaults derive, at the occurrence, through `positions::Derived`, but for a default the rule
-//! refuses, which is reported where it is written and at no use.
-//! `MemberTypeKind` is one, for the kinds its places take, `TypeRefMisuse` another, for the
-//! parameters an operation's argument reaches, `OneOfFieldNotNullable` a third, for the
-//! parameters that are a OneOf's field's whole type, which `positions::Positions::of` tells from
-//! who wrote each `@oneOf`, as `one_of` does, and `DeprecatedRequired` a fourth, for the
-//! parameters that are a deprecated member's whole type; each reads the public `Application::ty`,
-//! an application's complete type, its directive's instantiation, and, through
-//! `positions::Derived`, one crate-private accessor, `Model::type_exprs`: every type occurrence of
-//! the model, whose types are what the program writes, which a fill passes over.
-//! `TypeRefMisuse` reads the graph of what a value can reach too, `reach::Reach`, found once for
-//! the walk over every package's input objects, so that an argument the root package writes is
+//! that reads it, over every package's definitions, so that a dependency's generic definition used
+//! by the root package is judged by what all its contributions write. A parameter stands where its
+//! definition's members, union members, `implements` entries and applications put it, through lists
+//! and collections, and where each definition it is passed to puts that definition's parameter, a
+//! scalar's and an interface's among them. Such a rule judges every written occurrence and every
+//! application, each type once, and what the slots an occurrence leaves to their defaults derive,
+//! at the occurrence, through `positions::Derived`, but for a default the rule refuses, which is
+//! reported where it is written and at no use. `MemberTypeKind` is one, for the kinds its places
+//! take, `TypeRefMisuse` another, for the parameters an operation's argument reaches,
+//! `OneOfFieldNotNullable` a third, for the parameters that are a OneOf's field's whole type, which
+//! `positions::Positions::of` tells from who wrote each `@oneOf`, as `one_of` does,
+//! `DeprecatedRequired` a fourth, for the parameters that are a deprecated member's whole type, and
+//! `UnionMembers` a fifth, for the parameters that are a union member's; each reads the public
+//! `Application::ty`, an application's complete type, its directive's instantiation, and, through
+//! `positions::Derived`, two crate-private accessors: `Model::type_exprs`, every type occurrence of
+//! the model, whose types are what the program writes, which a fill passes over, and
+//! `Model::type_param_default`, which says who writes what an occurrence of a type alias expands
+//! to. `TypeRefMisuse` reads the graph of what a value can reach too, `reach::Reach`, found once
+//! for the walk over every package's input objects, so that an argument the root package writes is
 //! judged by what a dependency's input object holds; what a value of an input object holds is its
 //! input fields' to say, and no directive's applied to it, as `Positions::holds` answers.
 //!
@@ -67,9 +68,11 @@
 //!
 //! One rule is in no set: `UnboundedInstantiation`, which is public, which `analyze` never runs,
 //! and which a backend composes into its own walk. It reads the public model alone, through the
-//! graph of `types::growth`, which reads the public views alone: the graph the analysis builds once
-//! after instantiation, so that the rule and `Def::grows` read one fact.
+//! graph of `types::growth`, which reads the public views alone there: the graph the analysis
+//! builds once after instantiation, over the types that values write as well, and `Def::grows`
+//! tells the rule what only that one found.
 
+mod alias_misuse;
 mod circular_input_field;
 mod collection_arity;
 mod deprecated_required;
@@ -102,12 +105,12 @@ mod specified_by_on_built_in_scalar;
 mod tier_violation;
 mod type_ref_misuse;
 mod unbounded_instantiation;
-mod union_member_not_object;
+mod union_members;
 mod unsupported_directive_location;
 
 use self::{
-  circular_input_field::CircularInputField, collection_arity::CollectionArity,
-  deprecated_required::DeprecatedRequired,
+  alias_misuse::AliasMisuse, circular_input_field::CircularInputField,
+  collection_arity::CollectionArity, deprecated_required::DeprecatedRequired,
   duplicate_directive_argument_use::DuplicateDirectiveArgumentUse,
   duplicate_directive_use::DuplicateDirectiveUse, duplicate_member::DuplicateMember,
   duplicate_schema_definition::DuplicateSchemaDefinition,
@@ -126,7 +129,7 @@ use self::{
   self_referential_directive::SelfReferentialDirective,
   shared_root_operation_type::SharedRootOperationType,
   specified_by_on_built_in_scalar::SpecifiedByOnBuiltInScalar, tier_violation::TierViolation,
-  type_ref_misuse::TypeRefMisuse, union_member_not_object::UnionMemberNotObject,
+  type_ref_misuse::TypeRefMisuse, union_members::UnionMembers,
   unsupported_directive_location::UnsupportedDirectiveLocation,
 };
 use super::{
@@ -431,13 +434,13 @@ rule_set! {
   /// a definition that holds members holds one at least, a marker holding none; a member's type is
   /// of the kind its position takes, and so are a collection's arguments there, and at each
   /// instantiation what it gives a type parameter where the parameter stands; an object or an
-  /// interface implements interfaces; no interface implements itself; a union's members that name
-  /// a definition are object types; a required argument or input field is not deprecated, nor one
-  /// an instantiation makes required; a OneOf input object's fields are
-  /// nullable, at each instantiation too, and have no default; an input object takes `@oneOf` in
-  /// its definition alone; and no
-  /// input object requires a value of itself, through its fields and the type arguments they give,
-  /// but for a cycle it may miss in a program with type parameters.
+  /// interface implements interfaces; no interface implements itself; a union's members are
+  /// nullable, at each instantiation too, are all of input types or all of output types, and none
+  /// is the union itself; a required argument or input field is not deprecated, nor one an
+  /// instantiation makes required; a OneOf input object's fields are nullable, at each
+  /// instantiation too, and have no default; an input object takes `@oneOf` in its definition
+  /// alone; and no input object requires a value of itself, through its fields and the type
+  /// arguments they give, but for a cycle it may miss in a program with type parameters.
   /// And of the directives and every application a
   /// supplied package writes, GraphQL's own rules: a directive stands where its definition lists; a
   /// directive that is not repeatable is applied once to a location, a definition and its
@@ -487,13 +490,17 @@ rule_set! {
       super::code::schema::ARGUMENT_TYPE_NOT_INPUT_TYPE,
       super::code::schema::INPUT_FIELD_TYPE_NOT_INPUT_TYPE,
       super::code::schema::DIRECTIVE_ARGUMENT_TYPE_NOT_INPUT_TYPE,
+      super::DiagnosticKind::ConstantTypeNotInputType.code(),
     ],
     implements_non_interface: ImplementsNonInterface
       => [super::code::schema::IMPLEMENTS_NON_INTERFACE],
     self_implementing_interface: SelfImplementingInterface
       => [super::code::schema::SELF_IMPLEMENTING_INTERFACE],
-    union_member_not_object: UnionMemberNotObject
-      => [super::code::schema::UNION_MEMBER_NOT_OBJECT],
+    union_members: UnionMembers => [
+      super::DiagnosticKind::UnionMemberNonNull.code(),
+      super::DiagnosticKind::UnionCycle.code(),
+      super::DiagnosticKind::MixedUnion.code(),
+    ],
     deprecated_required: DeprecatedRequired => [
       super::code::schema::DEPRECATED_REQUIRED_ARGUMENT,
       super::code::schema::DEPRECATED_REQUIRED_INPUT_FIELD,
@@ -529,6 +536,7 @@ rule_set! {
       super::code::schema::CIRCULAR_NON_NULL_INPUT_FIELD,
       super::code::schema::CIRCULAR_ONE_OF_INPUT_FIELD,
     ],
+    alias_misuse: AliasMisuse => [super::DiagnosticKind::AliasMisuse.code()],
   }
 }
 

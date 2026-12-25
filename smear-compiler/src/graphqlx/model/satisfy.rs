@@ -288,13 +288,19 @@ impl Model {
       let Some(occurrence) = self.type_exprs.get(bound.interface.get() as usize) else {
         continue;
       };
-      if occurrence.shape != KIND_NAMED || self.kind_of(occurrence.def) != Some(DefKind::Interface)
+      let bounding = occurrence.ty;
+      let Some(bounding_row) = self.tys.get(bounding.get() as usize) else {
+        continue;
+      };
+      if bounding_row.shape != KIND_NAMED
+        || bounding_row.non_null
+        || self.kind_of(bounding_row.def) != Some(DefKind::Interface)
       {
         continue;
       }
-      let bounding = occurrence.ty;
+      let bounding_def = bounding_row.def;
       let holds = match exact {
-        None => occurrence.def == interface,
+        None => bounding_def == interface,
         Some(goal) => bounding == goal,
       };
       if holds {
@@ -302,11 +308,8 @@ impl Model {
       }
       // What the bound's interface declares, under the bound's own arguments: one step from the
       // bound, and no further.
-      let env: &[TyId] = match self.tys.get(bounding.get() as usize) {
-        Some(bounding) if bounding.shape == KIND_NAMED => bounding.args.of(&self.ty_args),
-        _ => continue,
-      };
-      if self.declares(occurrence.def, env, interface, exact, steps)? {
+      let env: &[TyId] = bounding_row.args.of(&self.ty_args);
+      if self.declares(bounding_def, env, interface, exact, steps)? {
         return Some(true);
       }
     }
@@ -335,20 +338,17 @@ impl Model {
       let Some(occurrence) = self.type_exprs.get(entry.get() as usize) else {
         continue;
       };
-      if occurrence.shape != KIND_NAMED || occurrence.def != interface {
-        continue;
-      }
-      let Some(goal) = exact else {
-        return Some(true);
-      };
       // An entry a count left unresolved is no named type, and declares nothing.
       let declared = occurrence.ty;
       let Some(written) = self.tys.get(declared.get() as usize) else {
         continue;
       };
-      if written.shape != KIND_NAMED {
+      if written.shape != KIND_NAMED || written.non_null || written.def != interface {
         continue;
       }
+      let Some(goal) = exact else {
+        return Some(true);
+      };
       if written.closed {
         if declared == goal {
           return Some(true);

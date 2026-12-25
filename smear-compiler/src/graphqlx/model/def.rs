@@ -6,7 +6,7 @@ use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
-  id::{ApplicationId, DefId, IdRange, MemberId, ModuleId, Sym, TypeExprId, dense},
+  id::{ApplicationId, DefId, IdRange, MemberId, ModuleId, Sym, TypeExprId, ValueId, dense},
   package::Tier,
 };
 
@@ -35,6 +35,10 @@ pub enum DefKind {
   InputObject,
   /// A directive definition.
   Directive,
+  /// A constant.
+  Constant,
+  /// A type alias.
+  Alias,
 }
 
 impl DefKind {
@@ -46,7 +50,7 @@ impl DefKind {
       Self::InputObject => Some(MemberKind::InputField),
       Self::Enum => Some(MemberKind::EnumValue),
       Self::Directive => Some(MemberKind::Argument),
-      Self::Scalar | Self::Union => None,
+      Self::Scalar | Self::Union | Self::Constant | Self::Alias => None,
     }
   }
 }
@@ -303,6 +307,17 @@ impl Model {
     );
     Def { model: self, id }
   }
+
+  /// The default of `def`'s type parameter `index`, as written, when it has one. It reads no name,
+  /// so a model still being written answers it, which a [`TypeParam`] does not.
+  pub(crate) fn type_param_default(&self, def: DefId, index: u32) -> Option<TypeExprId> {
+    let run = self.defs.get(def.get() as usize)?.type_params;
+    if index >= run.len {
+      return None;
+    }
+    let at = run.start.checked_add(index)?;
+    self.type_params.get(at as usize)?.default
+  }
 }
 
 /// One type or directive definition of the model.
@@ -468,6 +483,37 @@ impl<'a> Def<'a> {
     self.row().union_members.of(&model.union_members)
   }
 
+  /// An alias's aliased type, as written. `None` for any other kind.
+  #[inline]
+  pub fn aliased(&self) -> Option<TypeExprId> {
+    self.row().aliased
+  }
+
+  /// A constant's view. `None` for any other kind.
+  #[inline]
+  pub fn constant(&self) -> Option<Constant<'a>> {
+    let row = self.row();
+    if row.kind != DefKind::Constant {
+      return None;
+    }
+    Some(Constant {
+      model: self.model,
+      def: self.id,
+      ty: row.constant_ty?,
+      value: row.constant_value?,
+    })
+  }
+
+  /// Its own default, which a scalar, an enum, an interface or a union writes at its end: `RED` of
+  /// `enum Color { RED } = RED`. `None` for one that writes none, and for a definition of any other
+  /// kind. It is what an output field of the type holds when nothing writes one, as
+  /// [`Ty::has_default`](crate::graphqlx::Ty::has_default) says; nothing fills what a caller leaves
+  /// out with it.
+  #[inline]
+  pub fn default(&self) -> Option<ValueId> {
+    self.row().default
+  }
+
   /// The locations a directive definition lists, as written; empty for every other kind.
   #[inline]
   pub fn locations(&self) -> &'a [DirectiveLocation] {
@@ -510,8 +556,9 @@ impl<'a> Def<'a> {
     self.row().tier
   }
 
-  /// Whether it is compile-time metadata: a scalar, an enum or an input object a supplied package
-  /// defines that compile-time metadata reaches and that nothing outside it reaches.
+  /// Whether it is compile-time metadata: a scalar, an enum, an input object or a type alias a
+  /// supplied package defines that compile-time metadata reaches and that nothing outside it
+  /// reaches.
   ///
   /// Compile-time metadata is every type a type-system directive writes, its arguments' types and
   /// its type parameters' defaults and bounds, a type-system directive being one that lists no
@@ -597,14 +644,16 @@ impl<'a> Def<'a> {
   ///
   /// The graph this is read off is the one
   /// [`UnboundedInstantiation`](crate::graphqlx::UnboundedInstantiation) builds, over every
-  /// package's definitions: a definition grows when one of its type parameters lies on a cycle of
-  /// that graph that holds an edge that grows. Every definition whose parameter lies on such a
-  /// cycle grows, where the rule reports the occurrence that writes the growing argument:
-  /// with `type A<T> { b: B<[T]> }` and `type B<U> { a: A<U> }` both grow, and the rule reports
-  /// `B<[T]>`. Passing a type parameter on as it is, `Swap<U, T>` inside `type Swap<T, U>`, is no
-  /// growth, and a definition with no type parameter never grows. A contribution the orphan rule
-  /// refuses grows nothing, so a growth only it writes is not counted here and the rule does not
-  /// report it; the orphan rule reports the extension.
+  /// package's definitions, and over the types that their values write as well, of which this model
+  /// keeps the ones its values were written with: `input Nest<T> { v: T, next: Json = Nest<[T]> {}
+  /// }` grows through its default, and the rule reports it at its name. A definition grows when one
+  /// of its type parameters lies on a cycle of that graph that holds an edge that grows. Every
+  /// definition whose parameter lies on such a cycle grows, where the rule reports the occurrence
+  /// that writes the growing argument: with `type A<T> { b: B<[T]> }` and `type B<U> { a: A<U> }`
+  /// both grow, and the rule reports `B<[T]>`. Passing a type parameter on as it is, `Swap<U, T>`
+  /// inside `type Swap<T, U>`, is no growth, and a definition with no type parameter never grows. A
+  /// contribution the orphan rule refuses grows nothing, so a growth only it writes is not counted
+  /// here and the rule does not report it; the orphan rule reports the extension.
   ///
   /// It is what a derived instantiation of the definition is not judged for. The analysis judges a
   /// generic definition's values, the arguments it makes required, and its entries and members, at
@@ -718,6 +767,48 @@ impl core::fmt::Debug for Def<'_> {
       .field("kind", &self.kind())
       .field("name", &self.name())
       .field("module", &self.module())
+      .finish()
+  }
+}
+
+/// A constant.
+///
+/// `Copy`: it holds the model and an id, and everything it answers is borrowed from the model.
+#[derive(Clone, Copy)]
+pub struct Constant<'a> {
+  model: &'a Model,
+  def: DefId,
+  ty: TypeExprId,
+  value: ValueId,
+}
+
+impl Constant<'_> {
+  /// The constant's definition id.
+  #[inline]
+  pub const fn def(&self) -> DefId {
+    self.def
+  }
+
+  /// Its type, as written.
+  #[inline]
+  pub fn ty(&self) -> TypeExprId {
+    self.ty
+  }
+
+  /// Its value, coerced against its type.
+  #[inline]
+  pub fn value(&self) -> ValueId {
+    self.value
+  }
+}
+
+impl core::fmt::Debug for Constant<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Constant")
+      .field("def", &self.def)
+      .field("name", &self.model.def(self.def).name())
+      .field("ty", &self.ty)
+      .field("value", &self.value)
       .finish()
   }
 }

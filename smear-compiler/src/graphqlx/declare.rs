@@ -94,6 +94,8 @@ pub(crate) struct Declarations<'d, 'a> {
   /// The sources the collect walk reported an item of a kind it does not know in, or of a kind
   /// whose meaning the analyzer does not give yet: lowering reports nothing more in them.
   pub(crate) reported: Vec<u32>,
+  /// Whether any constant definition was declared in the program.
+  pub(crate) has_constants: bool,
 }
 
 /// Where a definition is declared: what lowering appends the definition's own contribution from,
@@ -317,10 +319,12 @@ pub(crate) fn declarations<'d, 'a>(
 
   // Every definition found, in id order; a root package's replacing definition takes the id of
   // what it replaces, which comes before it.
+  let mut has_constants = false;
   for (at, found) in definitions.iter().enumerate() {
     if replacing[at] {
       continue;
     }
+    has_constants |= found.kind == DefKind::Constant;
     let module = modules[found.placed.module as usize];
     let package = tree.node(found.placed.module).package;
     let origin = if package >= ROOT {
@@ -486,6 +490,7 @@ pub(crate) fn declarations<'d, 'a>(
     extensions: placed_entries(&modules, extensions),
     schemas: placed_entries(&modules, schemas),
     reported,
+    has_constants,
   })
 }
 
