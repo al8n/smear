@@ -21,9 +21,10 @@
   )
 )]
 
-// The alloc-as-std alias: heap code spells its types `std::boxed::Box` and so on, which is the
-// real `std` in a `std` build and `alloc` in a build with `alloc` alone. Nothing here names a heap
-// type through it yet, so the lint is allowed on the alias rather than on its users.
+// The alloc-as-std alias: heap code spells its types `std::boxed::Box`, `std::string::String`,
+// `std::vec::Vec`, and so on, which is the real `std` in a `std` build and `alloc` in a build with
+// `alloc` alone. On targets without pointer-width atomics no heap module compiles, so the lint is
+// allowed on the alias itself.
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 #[allow(unused_extern_crates)]
 extern crate alloc as std;
@@ -32,17 +33,79 @@ extern crate alloc as std;
 #[allow(unused_extern_crates)]
 extern crate std;
 
+mod action;
+mod app;
+#[allow(
+  dead_code,
+  unused_imports,
+  reason = "the connection calls this module's crate-private half, and a later task adds it"
+)]
+mod binding;
+mod connection;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod cors;
+mod event;
 mod fulmar;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod http;
 mod ids;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod options;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod request;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod response_headers;
 mod time;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod upload_passes;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod ws;
 
+pub use crate::connection::{Splice, Transmit, TransportState};
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[cfg_attr(
   docsrs,
   doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
 )]
-pub use crate::fulmar::RequestHead;
+pub use crate::{
+  connection::Connection,
+  cors::{AllowedOrigins, CorsError, CorsPolicy, HeaderName, HeaderNameError, Origin, OriginError},
+  fulmar::RequestHead,
+  options::{Options, ResponseMedia, RoutePath, RoutePathError},
+  upload_passes::UploadPasses,
+};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use action::{Action, AuthInput, InitPayload, Representation, UploadContentType};
+pub use action::{Body, DownloadError, DownloadMethod, EndReason, SpoolError, UploadError};
+pub use app::Principal;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use app::{App, Challenge, Denial, Handler, InvalidChallenge, WriteLeaf};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use binding::{Authorized, ClassConfig, Expiry, RequestContext, SchemaSet};
+pub use binding::{SchemaClass, Ticket};
+pub use event::{DropReason, Event, LimitKind, StaleKind};
 pub use ids::{ExchangeId, PartId, UploadId};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use request::UploadTable;
+#[cfg(all(feature = "std", target_has_atomic = "ptr"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "std", target_has_atomic = "ptr"))))]
+pub use response_headers::{ResponseHeaderError, ResponseHeaders};
 pub use time::{Instant, Now};
 
 /// The features this crate was compiled with, as constants the facade asserts against.

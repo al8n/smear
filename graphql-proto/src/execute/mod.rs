@@ -73,7 +73,9 @@ use core::{fmt, num::NonZeroU32};
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::{SimpleSpan, span::AsSpan};
 
-use smear_compiler::schema::{PackedType, Range32, RootOperation, Schema, Sym, TypeId, TypeKind};
+use smear_compiler::schema::{
+  FieldRow, PackedType, Range32, RootOperation, Schema, TypeId, TypeKind,
+};
 use smear_parser::graphql::ast::{
   ExecutableDocument, Field, InputValue, OperationDefinition, OperationType, SelectionSet,
 };
@@ -1837,9 +1839,18 @@ struct Meta<'h, S: 'h, St: Store<'h>> {
   locations: FlatRun,
   /// The object type the field was selected on, for a `Type.field` message.
   parent_type: TypeId,
-  /// The field's name as a schema symbol.
-  field_sym: Sym,
+  /// The field's row in the schema, or [`NO_ROW`] for the root, which has no field.
+  field_row: FieldRow,
 }
+
+/// The row the root holds, which no field has: [`Schema::field_at`] answers `None` for it.
+const NO_ROW: FieldRow = FieldRow::new(NONE);
+
+// One for each position of a response, so its size is bounded for each way to keep a reference.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Meta<'static, &str, crate::hold::Ref<'static>>>() <= 32);
+#[cfg(all(target_pointer_width = "64", target_has_atomic = "ptr"))]
+const _: () = assert!(size_of::<Meta<'static, &str, crate::hold::Ptr>>() <= 40);
 
 /// Draft §6.2.3.2's two source-stream endings that an already-accepted event's execution result is
 /// queued in front of.
@@ -2334,7 +2345,7 @@ where
       state.interner.spans(),
       slot,
       &state.merged[start as usize..(start + len) as usize],
-      meta.field_sym,
+      meta.field_row,
       meta.parent_type,
       parent_value,
       state.slots[slot as usize].ty,
@@ -2735,79 +2746,7 @@ where
   pub fn poll_response(&mut self) -> Option<Response<'_, V::Value>> {
     let (holder, state) = self.split();
     state.on_entry();
-    if !state.started || state.delivered {
-      return None;
-    }
-    state.drain_ready();
-    // A mutation with fields still withheld is not finished, even though none of them is on the
-    // chain. Releasing here rather than testing the cursor keeps one decision point: the same code
-    // that consumes the cursor is the code that retires it, so a mutation whose root draft §6.4.4
-    // nulled ends instead of stalling on fields that can no longer be part of any response.
-    state.release_serial();
-    if state.live > 0 || state.ready_head != NONE {
-      return None;
-    }
-    // Invariant: at delivery no object value is still held — every one has expired on the success
-    // path or been overwritten by a discard. Stated as an assertion so a later phase that adds an
-    // enqueue or de-queue path and forgets the count gets a red test instead of a silent leak.
-    //
-    // `debug_assert` deliberately, and the reason is the scan: this is O(positions), and its whole
-    // purpose is to fail a test, which runs in debug. A release build gains nothing from paying for
-    // it on the success path. That is a different decision from the `unreachable!` on the offer
-    // path, which stays unconditional because *there* the alternative is handing a resolver the
-    // wrong object's value.
-    debug_assert!(
-      !state
-        .slots
-        .iter()
-        .any(|slot| matches!(slot.state, State::Object(_))),
-      "a response was delivered with an object value still held: some enqueue or departure path \
-       is not accounted"
-    );
-    // And no draft §4 position is still waiting for the walk: every call that collects one answers
-    // it before returning, so a placeholder here is a meta field the walk never reached — which
-    // `node` would render as a `null` nothing in `errors` accounts for. Debug-only, for the reason
-    // the assertion above is.
-    debug_assert!(
-      !state
-        .slots
-        .iter()
-        .any(|slot| matches!(slot.state, State::MetaField(_) | State::MetaObject(_))),
-      "a response was delivered with a draft §4 meta position unanswered"
-    );
-    // Draft §6.2.3.2's source stream may have ended while this event was running, in which case the
-    // ending is recorded on the phase and this result is the one it was queued behind. Taking the
-    // result is the transition, so it happens in the statement that marks it taken: `Owed` is
-    // entered only while `started && !delivered`, and this is the one line that ends that.
-    //
-    // The `Response` below borrows the slots, so nothing here may `reset` — and nothing needs to.
-    // An event's populations die at the next `start` or drop exactly as a query's do.
-    if let Phase::Subscription(Subscribing {
-      stage: Stage::Owed(ending),
-      set,
-      root,
-      ..
-    }) = state.phase
-    {
-      state.phase = Phase::Subscription(Subscribing {
-        stage: ending.ended(),
-        set,
-        root,
-        source: NONE,
-      });
-    }
-    state.delivered = true;
-    Some(Response {
-      schema: H::get(holder.schema(TOKEN), TOKEN),
-      slots: &state.slots,
-      depth: state.max_depth,
-      names: state.interner.names(),
-      name_spans: state.interner.spans(),
-      locations: &state.locations,
-      errors: &state.errors,
-      error_extensions: &state.error_extensions,
-      extensions: state.extensions.as_ref(),
-    })
+    state.finished_response(holder)
   }
 
   // ---------------------------------------------------------------------------------------
@@ -2870,6 +2809,9 @@ where
     else {
       return None;
     };
+    if source == NONE {
+      return None;
+    }
     let meta = &state.meta[source as usize];
     let FlatRun { start, len } = meta.merged;
     let field = meta
@@ -2886,7 +2828,7 @@ where
       H::get(holder.schema(TOKEN), TOKEN),
       field,
       &state.merged[start as usize..(start + len) as usize],
-      meta.field_sym,
+      meta.field_row,
       meta.parent_type,
       value,
       state.slots[source as usize].ty,
@@ -3066,10 +3008,10 @@ where
   /// `complete_stream(end)` is the obvious tidy. It is refused for a mechanical reason:
   /// `execute::tests::every_public_entry_point_declares_its_discharge_and_its_phases` derives each
   /// entry point's guards from **its own body**, so a phase test moved into a shared callee is a
-  /// guard the table can no longer see. Three near-identical bodies that a gate reads are worth
-  /// more than one body it does not — and they are not identical anyway: `unsubscribe` admits a
-  /// second stream state and discards rather than defers, cancellation being the one ending that
-  /// owes no result.
+  /// guard the table can no longer see unless the test names that callee too. Three near-identical
+  /// bodies that a gate reads are worth more than one body it does not — and they are not identical
+  /// anyway: `unsubscribe` admits a second stream state and discards rather than defers,
+  /// cancellation being the one ending that owes no result.
   pub fn handle_source_complete(&mut self) -> bool {
     let (_, state) = self.split();
     state.on_entry();
@@ -3343,6 +3285,172 @@ where
   }
 }
 
+#[cfg(target_has_atomic = "ptr")]
+impl<'h, S, V, H> Executor<'h, S, V, H>
+where
+  S: 'h,
+  V: Values,
+  H: Hold<'h, S>,
+{
+  /// Returns how many requests currently occupy `max_in_flight` slots inside this executor
+  /// (`live + abandoned`).
+  pub(crate) fn in_flight(&self) -> u32 {
+    let (_, state) = self.split_ref();
+    state.live.saturating_add(state.abandoned)
+  }
+
+  /// Returns whether `poll_resolve` can currently make progress without waiting on an in-flight
+  /// answer or hitting `max_in_flight`, counting `extra_in_flight` undelivered abandonments still
+  /// queued in `Session`.
+  ///
+  /// Reads a settled executor: see [`settle_ready`](Self::settle_ready).
+  pub(crate) fn has_ready_resolve(&self, extra_in_flight: u32) -> bool {
+    let (_, state) = self.split_ref();
+    if !state.started || state.delivered {
+      return false;
+    }
+    if state
+      .live
+      .saturating_add(state.abandoned)
+      .saturating_add(extra_in_flight)
+      >= state.limits.max_in_flight.get()
+    {
+      return false;
+    }
+    state.has_ready_slot()
+  }
+
+  /// Returns whether `poll_response` (or `poll_response_with_source`) would immediately yield a
+  /// finished response.
+  ///
+  /// Reads a settled executor: see [`settle_ready`](Self::settle_ready).
+  pub(crate) fn has_ready_response(&self) -> bool {
+    let (_, state) = self.split_ref();
+    state.started && !state.delivered && state.live == 0 && !state.has_ready_slot()
+  }
+
+  /// Entries still queued, on the ready chain or withheld behind it, whether discarded or not.
+  #[cfg(all(test, feature = "std"))]
+  pub(crate) fn queued_slots(&self) -> usize {
+    let (_, state) = self.split_ref();
+    let mut queued = 0;
+    for head in [state.ready_head, state.serial_next] {
+      let mut cursor = head;
+      while cursor != NONE {
+        queued += 1;
+        cursor = state.slots[cursor as usize].next_ready;
+      }
+    }
+    queued
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<'h, S, V, H> ExecState<'h, S, V, H>
+where
+  S: 'h,
+  V: Values,
+  H: Hold<'h, S>,
+{
+  /// Whether a field is ready to offer, read off the head of a settled ready chain.
+  ///
+  /// A discard flags every slot beneath its root, so the head's own flag answers for its
+  /// ancestors as well.
+  fn has_ready_slot(&self) -> bool {
+    debug_assert!(
+      self.ready_head == NONE || !self.slots[self.ready_head as usize].discarded,
+      "a readiness query read a chain whose head is discarded: some transition did not settle it"
+    );
+    debug_assert!(
+      self.serial_next == NONE || self.live != 0 || self.ready_head != NONE,
+      "a readiness query read a withheld field that is already due: some transition did not \
+       settle it"
+    );
+    self.ready_head != NONE
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<'h, S, V, H> Executor<'h, S, V, H>
+where
+  S: AsRef<[u8]> + 'h,
+  V: Values,
+  H: Hold<'h, S>,
+{
+  /// Pops the discarded slots at the head of the ready chain and releases the next withheld
+  /// mutation field if it is due.
+  ///
+  /// The steps `poll_resolve` and `poll_response` open with, for a caller that is about to ask
+  /// [`has_ready_resolve`](Self::has_ready_resolve) or
+  /// [`has_ready_response`](Self::has_ready_response). Those take `&self` and cannot pop, so
+  /// without this each of them would step over the same discarded slots on every call. Every slot
+  /// is popped once, so the steps here are the ones the next poll no longer takes.
+  pub(crate) fn settle_ready(&mut self) {
+    let (_, state) = self.split();
+    state.on_entry();
+    state.drain_ready();
+    state.release_serial();
+  }
+
+  /// Releases every driver value and extension retained by a delivered response while preserving
+  /// `phase` (so an idle streaming subscription continues accepting source events) and advancing
+  /// `epoch` (so late answers for the retired execution remain stale).
+  pub(crate) fn retire_delivered_response(&mut self) {
+    let (_, state) = self.split();
+    state.on_entry();
+    if !state.delivered {
+      return;
+    }
+    let phase = state.phase;
+    state.reset();
+    state.phase = phase;
+  }
+
+  /// Releases the `initialValue` root and coerced source-field arguments retained by draft
+  /// §6.2.3.1 `Stage::Creating` once `Session` has lent `SourceField` to `Resolve::source` and
+  /// received `Resolution::Pending`.
+  ///
+  /// Preserves `Stage::Creating` (with `source = NONE`, so `source_field` returns `None`) along
+  /// with `set` and `root`, keeping `handle_source_stream`, `unsubscribe`, and `response_stream`
+  /// unchanged without retaining application values across an asynchronous open.
+  pub(crate) fn retire_source_offer(&mut self) {
+    let (_, state) = self.split();
+    state.on_entry();
+    let Phase::Subscription(Subscribing {
+      stage: Stage::Creating,
+      set,
+      root,
+      ..
+    }) = state.phase
+    else {
+      return;
+    };
+    state.reset();
+    state.phase = Phase::Subscription(Subscribing {
+      stage: Stage::Creating,
+      set,
+      root,
+      source: NONE,
+    });
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S, V> Executor<'static, S, V, crate::Owned<S>>
+where
+  S: AsRef<[u8]> + 'static,
+  V: Values,
+{
+  /// [`poll_response`](Executor::poll_response), with the owned holder's source text beside the
+  /// response.
+  pub(crate) fn poll_response_with_source(&mut self) -> Option<(Response<'_, V::Value>, &str)> {
+    let (holder, state) = self.split();
+    state.on_entry();
+    let response = state.finished_response(holder)?;
+    Some((response, holder.source()))
+  }
+}
+
 impl<'h, S, V, H> ExecState<'h, S, V, H>
 where
   S: AsRef<[u8]> + 'h,
@@ -3491,7 +3599,7 @@ where
       merged: FlatRun { start: 0, len: 0 },
       locations: FlatRun { start: 0, len: 0 },
       parent_type: root_type,
-      field_sym: root_name,
+      field_row: NO_ROW,
     });
 
     let entries = self.expand_set(holder, schema, ctx, 0, set);
@@ -3782,7 +3890,7 @@ where
   }
 
   /// Draft §6.3 over one already-loaded selection set, without staging through `scratch_sets`.
-  pub(super) fn expand_set<'r>(
+  fn expand_set<'r>(
     &mut self,
     holder: &'r H,
     schema: &'r Schema,
@@ -4042,7 +4150,7 @@ where
         // document cannot reach this. Omitting the key is the only response that cannot invent one.
         continue;
       };
-      let Some(definition) = schema.field(object_type, sym) else {
+      let Some((field_row, definition)) = schema.field_row(object_type, sym) else {
         continue;
       };
       // Decided before a single entry is appended, and it has to be: a group that is refused
@@ -4138,7 +4246,7 @@ where
           len: group.len,
         },
         parent_type: object_type,
-        field_sym: sym,
+        field_row,
       };
       let Some(child) = self.push_child_with_meta(
         slot,
@@ -4222,12 +4330,9 @@ where
     // Also the release point for a candidate that raised at step 5 with earlier arguments already
     // pushed: `poll_resolve` loops on to the next ready slot, and that slot's coercion starts here.
     self.retire_arguments();
-    let meta = &self.meta[slot as usize];
-    if meta.field.is_none() {
-      return Coercion::Coerced;
-    }
     let schema = H::get(holder.schema(TOKEN), TOKEN);
-    let Some(definition) = schema.field(meta.parent_type, meta.field_sym) else {
+    let Some(definition) = schema.field_at(self.meta[slot as usize].field_row) else {
+      // The root, which has no field and so no arguments.
       return Coercion::Coerced;
     };
     let args = definition.args();
@@ -4249,7 +4354,7 @@ where
     'h: 'r,
   {
     let meta = &self.meta[slot as usize];
-    let field_sym = meta.field_sym;
+    let field_row = meta.field_row;
     let parent_type = meta.parent_type;
     let Some(node_stored) = meta.field else {
       return Coercion::Coerced;
@@ -4405,7 +4510,7 @@ where
           slot,
           Raw::ArgumentBudget(FieldBudget {
             parent: parent_type,
-            field: field_sym,
+            field: field_row,
             limit,
           }),
         );
@@ -4484,7 +4589,7 @@ where
                 slot,
                 Raw::ArgumentBudget(FieldBudget {
                   parent: parent_type,
-                  field: field_sym,
+                  field: field_row,
                   limit,
                 }),
               );
@@ -4520,6 +4625,7 @@ where
             TOKEN,
           );
           self.scratch_args.push(Argument::from_parts(
+            index,
             arg_name,
             ty,
             ArgumentSource::SchemaDefault(literal),
@@ -4554,7 +4660,7 @@ where
             self.fail_at(
               slot,
               Raw::ArgumentVariableMissing(ArgumentVariableMissing {
-                field: field_sym,
+                field: field_row,
                 argument: arg_sym,
                 ty,
                 variable,
@@ -4565,7 +4671,7 @@ where
           None => self.fail_at(
             slot,
             Raw::ArgumentMissing(ArgumentRef {
-              field: field_sym,
+              field: field_row,
               argument: arg_sym,
               ty,
             }),
@@ -4583,7 +4689,7 @@ where
         self.fail_at(
           slot,
           Raw::ArgumentNull(ArgumentRef {
-            field: field_sym,
+            field: field_row,
             argument: arg_sym,
             ty,
           }),
@@ -4615,7 +4721,7 @@ where
       );
       self
         .scratch_args
-        .push(Argument::from_parts(arg_name, ty, source, TOKEN));
+        .push(Argument::from_parts(index, arg_name, ty, source, TOKEN));
     }
     Coercion::Coerced
   }
@@ -5127,7 +5233,7 @@ where
       merged: parent_meta.merged,
       locations: parent_meta.locations,
       parent_type: parent_meta.parent_type,
-      field_sym: parent_meta.field_sym,
+      field_row: parent_meta.field_row,
     };
     self.push_child_with_meta(parent, key, ty, state, inherited)
   }
@@ -5503,6 +5609,91 @@ where
     Some(head)
   }
 
+  /// Settles what the ready chain still holds and, once nothing can change the response any more,
+  /// marks it delivered and lends it.
+  ///
+  /// The whole of [`poll_response`](Executor::poll_response) after its discharge, and of the
+  /// owned executor's twin that lends the source text beside it. `holder` is a separate borrow so
+  /// that the twin can read the text from it while the response is out.
+  fn finished_response<'r>(&'r mut self, holder: &'r H) -> Option<Response<'r, V::Value>>
+  where
+    'h: 'r,
+  {
+    if !self.started || self.delivered {
+      return None;
+    }
+    self.drain_ready();
+    // A mutation with fields still withheld is not finished, even though none of them is on the
+    // chain. Releasing here rather than testing the cursor keeps one decision point: the same code
+    // that consumes the cursor is the code that retires it, so a mutation whose root draft §6.4.4
+    // nulled ends instead of stalling on fields that can no longer be part of any response.
+    self.release_serial();
+    if self.live > 0 || self.ready_head != NONE {
+      return None;
+    }
+    // Invariant: at delivery no object value is still held — every one has expired on the success
+    // path or been overwritten by a discard. Stated as an assertion so a later phase that adds an
+    // enqueue or de-queue path and forgets the count gets a red test instead of a silent leak.
+    //
+    // `debug_assert` deliberately, and the reason is the scan: this is O(positions), and its whole
+    // purpose is to fail a test, which runs in debug. A release build gains nothing from paying for
+    // it on the success path. That is a different decision from the `unreachable!` on the offer
+    // path, which stays unconditional because *there* the alternative is handing a resolver the
+    // wrong object's value.
+    debug_assert!(
+      !self
+        .slots
+        .iter()
+        .any(|slot| matches!(slot.state, State::Object(_))),
+      "a response was delivered with an object value still held: some enqueue or departure path \
+       is not accounted"
+    );
+    // And no draft §4 position is still waiting for the walk: every call that collects one answers
+    // it before returning, so a placeholder here is a meta field the walk never reached — which
+    // `node` would render as a `null` nothing in `errors` accounts for. Debug-only, for the reason
+    // the assertion above is.
+    debug_assert!(
+      !self
+        .slots
+        .iter()
+        .any(|slot| matches!(slot.state, State::MetaField(_) | State::MetaObject(_))),
+      "a response was delivered with a draft §4 meta position unanswered"
+    );
+    // Draft §6.2.3.2's source stream may have ended while this event was running, in which case the
+    // ending is recorded on the phase and this result is the one it was queued behind. Taking the
+    // result is the transition, so it happens in the statement that marks it taken: `Owed` is
+    // entered only while `started && !delivered`, and this is the one line that ends that.
+    //
+    // The `Response` below borrows the slots, so nothing here may `reset` — and nothing needs to.
+    // An event's populations die at the next `start` or drop exactly as a query's do.
+    if let Phase::Subscription(Subscribing {
+      stage: Stage::Owed(ending),
+      set,
+      root,
+      ..
+    }) = self.phase
+    {
+      self.phase = Phase::Subscription(Subscribing {
+        stage: ending.ended(),
+        set,
+        root,
+        source: NONE,
+      });
+    }
+    self.delivered = true;
+    Some(Response {
+      schema: H::get(holder.schema(TOKEN), TOKEN),
+      slots: &self.slots,
+      depth: self.max_depth,
+      names: self.interner.names(),
+      name_spans: self.interner.spans(),
+      locations: &self.locations,
+      errors: &self.errors,
+      error_extensions: &self.error_extensions,
+      extensions: self.extensions.as_ref(),
+    })
+  }
+
   /// Pops discarded slots off the head of the ready chain, so an empty chain means "no live work".
   fn drain_ready(&mut self) {
     while self.ready_head != NONE && self.discarded(self.ready_head) {
@@ -5589,10 +5780,10 @@ where
     self.free = index;
   }
 
-  /// Returns the `Type.field` pair a message names this position by.
-  fn owner(&self, slot: u32) -> (TypeId, Sym) {
+  /// Returns the type and the field's row that a message's `Type.field` names this position by.
+  fn owner(&self, slot: u32) -> (TypeId, FieldRow) {
     let meta = &self.meta[slot as usize];
-    (meta.parent_type, meta.field_sym)
+    (meta.parent_type, meta.field_row)
   }
 
   fn leaf<'r>(schema: &'r Schema, base: TypeId, kind: TypeKind) -> Leaf<'r> {

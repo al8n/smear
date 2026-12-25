@@ -10,7 +10,13 @@
 //! ```
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+pub(crate) mod build;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod head;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+pub(crate) mod respond;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+pub(crate) mod ws_message;
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub use head::RequestHead;

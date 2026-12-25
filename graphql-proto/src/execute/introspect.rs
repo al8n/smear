@@ -93,6 +93,7 @@ use crate::{
   collect::{Visits, byte_units},
   error::{ArgumentRef, FieldBudget, FieldCoordinate, Raw},
   hold::{Hold, TOKEN},
+  request::field_name_bytes,
   response::{Entity, FlatRun, Key, MetaKind, MetaLeaf, NONE, State, TypeMember, TypeRef},
 };
 
@@ -102,6 +103,12 @@ use super::{Coercion, ExecState, Mark};
 // of its tests installs.
 #[cfg(all(test, feature = "std"))]
 mod tests;
+
+/// `__schema`, as the bytes a field's name is matched on.
+const SCHEMA_FIELD: &[u8] = builtin::SCHEMA_FIELD.as_bytes();
+
+/// `__type`, as the bytes a field's name is matched on.
+const TYPE_FIELD: &[u8] = builtin::TYPE_FIELD.as_bytes();
 
 /// What one meta field resolves to, short of a list.
 #[derive(Clone, Copy)]
@@ -263,36 +270,39 @@ where
   /// Dispatched on the meta-schema's own spelling of the field, which `expand` found in the meta
   /// type's field table — so a field no arm names is one the meta-schema declares and draft §4 does
   /// not, and `null` is the answer that invents nothing.
+  ///
+  /// The spelling is matched as bytes: the schema stores it so, and reading it as a `str` would
+  /// check its UTF-8 again for every meta field.
   fn answer<'r>(&mut self, holder: &'r H, ctx: &mut V, slot: u32, of: Entity, pending: &mut Pending)
   where
     'h: 'r,
   {
     let schema = H::get(holder.schema(TOKEN), TOKEN);
-    let field = schema.name(self.meta[slot as usize].field_sym);
+    let field = field_name_bytes(schema, self.meta[slot as usize].field_row);
     let answer = match of {
       // `__schema` and `__type` are fields of the query root type, answered as fields of the
       // schema itself; `__Schema` has neither, so the two arms cannot meet a field of its own.
       Entity::Schema => match field {
-        builtin::SCHEMA_FIELD => Answer::Object(Entity::Schema),
-        builtin::TYPE_FIELD => match self.named_type(holder, ctx, slot) {
+        SCHEMA_FIELD => Answer::Object(Entity::Schema),
+        TYPE_FIELD => match self.named_type(holder, ctx, slot) {
           Some(answer) => answer,
           None => return,
         },
-        "description" => match schema.description() {
+        b"description" => match schema.description() {
           Some(_) => Answer::Leaf(MetaLeaf::SchemaDescription),
           None => Answer::Null,
         },
-        "types" => {
+        b"types" => {
           return self.list(slot, pending, 0..schema.types().len() as u32, |index| {
             Some(Element::Object(Entity::Type(TypeRef::named(TypeId::new(
               index,
             )))))
           });
         }
-        "queryType" => root(schema, RootOperation::Query),
-        "mutationType" => root(schema, RootOperation::Mutation),
-        "subscriptionType" => root(schema, RootOperation::Subscription),
-        "directives" => {
+        b"queryType" => root(schema, RootOperation::Query),
+        b"mutationType" => root(schema, RootOperation::Mutation),
+        b"subscriptionType" => root(schema, RootOperation::Subscription),
+        b"directives" => {
           let Some(include) = self.include_deprecated(holder, ctx, slot) else {
             return;
           };
@@ -319,12 +329,12 @@ where
           return self.settle(slot, Answer::Null, pending);
         };
         match field {
-          "name" => Answer::Leaf(MetaLeaf::Name(def.name())),
-          "description" => text(meta.description()),
-          "args" => return self.arguments(holder, ctx, slot, def.args(), pending),
-          "type" => Answer::Object(Entity::Type(TypeRef::of(def.ty()))),
-          "isDeprecated" => Answer::Leaf(MetaLeaf::Bool(meta.deprecation().is_deprecated())),
-          "deprecationReason" => text(meta.deprecation().reason()),
+          b"name" => Answer::Leaf(MetaLeaf::Name(def.name())),
+          b"description" => text(meta.description()),
+          b"args" => return self.arguments(holder, ctx, slot, def.args(), pending),
+          b"type" => Answer::Object(Entity::Type(TypeRef::of(def.ty()))),
+          b"isDeprecated" => Answer::Leaf(MetaLeaf::Bool(meta.deprecation().is_deprecated())),
+          b"deprecationReason" => text(meta.deprecation().reason()),
           _ => Answer::Null,
         }
       }
@@ -336,12 +346,12 @@ where
           return self.settle(slot, Answer::Null, pending);
         };
         match field {
-          "name" => Answer::Leaf(MetaLeaf::Name(def.name())),
-          "description" => text(meta.description()),
-          "type" => Answer::Object(Entity::Type(TypeRef::of(def.ty()))),
-          "defaultValue" => text(meta.default_value()),
-          "isDeprecated" => Answer::Leaf(MetaLeaf::Bool(meta.deprecation().is_deprecated())),
-          "deprecationReason" => text(meta.deprecation().reason()),
+          b"name" => Answer::Leaf(MetaLeaf::Name(def.name())),
+          b"description" => text(meta.description()),
+          b"type" => Answer::Object(Entity::Type(TypeRef::of(def.ty()))),
+          b"defaultValue" => text(meta.default_value()),
+          b"isDeprecated" => Answer::Leaf(MetaLeaf::Bool(meta.deprecation().is_deprecated())),
+          b"deprecationReason" => text(meta.deprecation().reason()),
           _ => Answer::Null,
         }
       }
@@ -353,10 +363,10 @@ where
           return self.settle(slot, Answer::Null, pending);
         };
         match field {
-          "name" => Answer::Leaf(MetaLeaf::Name(value)),
-          "description" => text(meta.description()),
-          "isDeprecated" => Answer::Leaf(MetaLeaf::Bool(meta.deprecation().is_deprecated())),
-          "deprecationReason" => text(meta.deprecation().reason()),
+          b"name" => Answer::Leaf(MetaLeaf::Name(value)),
+          b"description" => text(meta.description()),
+          b"isDeprecated" => Answer::Leaf(MetaLeaf::Bool(meta.deprecation().is_deprecated())),
+          b"deprecationReason" => text(meta.deprecation().reason()),
           _ => Answer::Null,
         }
       }
@@ -368,18 +378,18 @@ where
           return self.settle(slot, Answer::Null, pending);
         };
         match field {
-          "name" => Answer::Leaf(MetaLeaf::Name(def.name())),
-          "description" => text(meta.description()),
-          "locations" => {
+          b"name" => Answer::Leaf(MetaLeaf::Name(def.name())),
+          b"description" => text(meta.description()),
+          b"locations" => {
             let locations = def.locations();
             return self.list(slot, pending, locations.iter(), |location| {
               Some(Element::Leaf(MetaLeaf::Location(location)))
             });
           }
-          "args" => return self.arguments(holder, ctx, slot, def.args(), pending),
-          "isRepeatable" => Answer::Leaf(MetaLeaf::Bool(def.is_repeatable())),
-          "isDeprecated" => Answer::Leaf(MetaLeaf::Bool(meta.deprecation().is_deprecated())),
-          "deprecationReason" => text(meta.deprecation().reason()),
+          b"args" => return self.arguments(holder, ctx, slot, def.args(), pending),
+          b"isRepeatable" => Answer::Leaf(MetaLeaf::Bool(def.is_repeatable())),
+          b"isDeprecated" => Answer::Leaf(MetaLeaf::Bool(meta.deprecation().is_deprecated())),
+          b"deprecationReason" => text(meta.deprecation().reason()),
           _ => Answer::Null,
         }
       }
@@ -407,7 +417,7 @@ where
     ctx: &mut V,
     slot: u32,
     ty: TypeRef,
-    field: &str,
+    field: &[u8],
     pending: &mut Pending,
   ) where
     'h: 'r,
@@ -415,7 +425,7 @@ where
     let schema = H::get(holder.schema(TOKEN), TOKEN);
     // Before the wrapper branch and before the kind is looked at, for the reason above. The other
     // fields declare no such argument, so `include` is not read for them.
-    let include = if matches!(field, "fields" | "enumValues" | "inputFields") {
+    let include = if matches!(field, b"fields" | b"enumValues" | b"inputFields") {
       let Some(include) = self.include_deprecated(holder, ctx, slot) else {
         return;
       };
@@ -428,9 +438,9 @@ where
     let packed = PackedType::from_parts(def.name(), id, ty.wrappers);
     if packed.depth() != 0 {
       let answer = match field {
-        "kind" if packed.is_non_null() => Answer::Leaf(MetaLeaf::Kind(MetaKind::NonNull)),
-        "kind" => Answer::Leaf(MetaLeaf::Kind(MetaKind::List)),
-        "ofType" => match packed.strip_outer() {
+        b"kind" if packed.is_non_null() => Answer::Leaf(MetaLeaf::Kind(MetaKind::NonNull)),
+        b"kind" => Answer::Leaf(MetaLeaf::Kind(MetaKind::List)),
+        b"ofType" => match packed.strip_outer() {
           Some(inner) => Answer::Object(Entity::Type(TypeRef::of(inner))),
           None => Answer::Null,
         },
@@ -441,11 +451,11 @@ where
 
     let kind = def.kind();
     let answer = match (field, kind) {
-      ("kind", _) => Answer::Leaf(MetaLeaf::Kind(MetaKind::Named(kind))),
-      ("name", _) => Answer::Leaf(MetaLeaf::Name(def.name())),
-      ("description", _) => text(schema.type_meta(id).description()),
-      ("specifiedByURL", TypeKind::Scalar) => text(schema.type_meta(id).specified_by()),
-      ("fields", TypeKind::Object | TypeKind::Interface) => {
+      (b"kind", _) => Answer::Leaf(MetaLeaf::Kind(MetaKind::Named(kind))),
+      (b"name", _) => Answer::Leaf(MetaLeaf::Name(def.name())),
+      (b"description", _) => text(schema.type_meta(id).description()),
+      (b"specifiedByURL", TypeKind::Scalar) => text(schema.type_meta(id).specified_by()),
+      (b"fields", TypeKind::Object | TypeKind::Interface) => {
         let fields = schema.fields_of(id);
         let meta = schema.field_meta_of(id);
         return self.list(
@@ -464,12 +474,12 @@ where
           },
         );
       }
-      ("interfaces", TypeKind::Object | TypeKind::Interface) => {
+      (b"interfaces", TypeKind::Object | TypeKind::Interface) => {
         return self.list(slot, pending, schema.interfaces_in_order(id), |interface| {
           Some(Element::Object(Entity::Type(TypeRef::named(interface))))
         });
       }
-      ("possibleTypes", TypeKind::Union) => {
+      (b"possibleTypes", TypeKind::Union) => {
         return self.list(
           slot,
           pending,
@@ -477,7 +487,7 @@ where
           |member| Some(Element::Object(Entity::Type(TypeRef::named(member)))),
         );
       }
-      ("possibleTypes", TypeKind::Interface) => {
+      (b"possibleTypes", TypeKind::Interface) => {
         // The bitset is scanned word by word whatever it holds, so its width is paid before the
         // scan; each object it yields is then paid as a member like any other list's.
         if !self.visits.take(schema.possible_words()) {
@@ -487,7 +497,7 @@ where
           Some(Element::Object(Entity::Type(TypeRef::named(object))))
         });
       }
-      ("enumValues", TypeKind::Enum) => {
+      (b"enumValues", TypeKind::Enum) => {
         let meta = schema.enum_value_meta_of(id);
         return self.list(
           slot,
@@ -501,7 +511,7 @@ where
           },
         );
       }
-      ("inputFields", TypeKind::InputObject) => {
+      (b"inputFields", TypeKind::InputObject) => {
         // An input object's field group is a range of the input-value table, so a position in the
         // group is a row of the table once the range's start is added back.
         let start = def.fields().start();
@@ -517,7 +527,7 @@ where
           },
         );
       }
-      ("isOneOf", TypeKind::InputObject) => Answer::Leaf(MetaLeaf::Bool(def.is_one_of())),
+      (b"isOneOf", TypeKind::InputObject) => Answer::Leaf(MetaLeaf::Bool(def.is_one_of())),
       _ => Answer::Null,
     };
     self.settle(slot, answer, pending);
@@ -775,7 +785,7 @@ where
     };
     let arg_name = argument.name();
     let raw = Raw::ArgumentCoercion(ArgumentRef {
-      field: self.meta[slot as usize].field_sym,
+      field: self.meta[slot as usize].field_row,
       argument: arg_name,
       ty: argument.ty(),
     });
@@ -806,8 +816,7 @@ where
     'h: 'r,
   {
     let schema = H::get(holder.schema(TOKEN), TOKEN);
-    let meta = &self.meta[slot as usize];
-    let definition = schema.field(meta.parent_type, meta.field_sym)?;
+    let definition = schema.field_at(self.meta[slot as usize].field_row)?;
     schema.inputs(definition.args()).first()
   }
 

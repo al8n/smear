@@ -11,7 +11,7 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use crate::{diagnose, roots, selftest};
+use crate::{binding, diagnose, roots, selftest};
 
 #[test]
 fn the_rule_discriminates() {
@@ -110,6 +110,28 @@ fn a_planted_caller_makes_the_verdict_red() {
     "the copy stayed red once the plants were removed, so the red above was not theirs:\n  {}",
     after.findings.join("\n  ")
   );
+}
+
+#[test]
+fn the_binding_census_refuses_every_plant() {
+  match binding::selftest() {
+    Ok(cases) => assert!(cases > 0, "the binding selftest ran no cases"),
+    Err(problems) => panic!("{}", problems.join("\n")),
+  }
+}
+
+/// The binding census against the real trees, for the reason the caller census above has one.
+#[test]
+fn the_binding_is_named_only_where_it_may_be() {
+  let repository = roots::repository_root().expect("the repository this crate is a member of");
+  for tree in binding::TREES {
+    let report = binding::detect(&repository, tree);
+    assert!(
+      report.findings.is_empty(),
+      "the binding census refuses the {tree:?}: {:#?}",
+      report.findings
+    );
+  }
 }
 
 /// A copy of the tree the census reads, under a temporary directory that goes away with it.

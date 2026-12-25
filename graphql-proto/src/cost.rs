@@ -495,6 +495,7 @@ impl Shape {
 #[non_exhaustive]
 pub enum CostRefusal {
   /// Estimated complexity exceeded [`CostPolicy::max_complexity`].
+  #[non_exhaustive]
   Complexity {
     /// The estimated complexity (saturated at `u64::MAX`).
     estimated: u64,
@@ -502,6 +503,7 @@ pub enum CostRefusal {
     max: u64,
   },
   /// Selection depth exceeded [`CostPolicy::max_depth`].
+  #[non_exhaustive]
   Depth {
     /// The measured selection depth.
     depth: u32,

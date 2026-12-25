@@ -3,11 +3,12 @@
 //!
 //! # What the rows reach
 //!
-//! Twelve workloads, each built to put one part of the executor on its hot path:
+//! Thirteen workloads, each built to put one part of the executor on its hot path:
 //!
 //! | row | workload | what it exercises |
 //! |---|---|---|
 //! | `execute_leaves` | ten thousand trivial leaf fields | the completion loop |
+//! | `execute_wide` | leaf fields of a type of sixty-four fields | finding a field's row |
 //! | `execute_deep` | chains of fields nesting twenty deep | position metadata, descent |
 //! | `execute_fragments` | eight fragments spread into every object | the fragment table |
 //! | `execute_lists` | thousand-element lists of objects | list completion |
@@ -77,7 +78,15 @@ use bytes_1::Bytes;
 #[cfg(smear_perf_owned_rows)]
 use smear::{
   lexer::tokora::utils::IntoComponents as _,
-  proto::{Limits, Owned},
+  proto::{
+    FieldRequest, Limits, Owned, SourceField,
+    coerce::{Build, Input, Literal, Refusal},
+    json::{DEFAULT_MAX_DEPTH, read as read_json},
+    session::{
+      FieldCx, Flow, OpRequest, OperationKinds, Output, Resolution, Resolve, Session,
+      SessionLimits, Space as SessionSpace,
+    },
+  },
 };
 use smear::{
   parser::{
@@ -113,6 +122,20 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 10_000,
     hi: 20_000,
     run: leaves_bytes,
+  },
+  Workload {
+    name: "execute_wide_str",
+    family: Family::Execute,
+    lo: 10_000,
+    hi: 20_000,
+    run: wide_str,
+  },
+  Workload {
+    name: "execute_wide_bytes",
+    family: Family::Execute,
+    lo: 10_000,
+    hi: 20_000,
+    run: wide_bytes,
   },
   Workload {
     name: "execute_deep_str",
@@ -283,6 +306,22 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 10_000,
     hi: 20_000,
     run: owned::leaves_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_wide_str_owned",
+    family: Family::Execute,
+    lo: 10_000,
+    hi: 20_000,
+    run: owned::wide_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "execute_wide_bytes_owned",
+    family: Family::Execute,
+    lo: 10_000,
+    hi: 20_000,
+    run: owned::wide_bytes,
   },
   #[cfg(smear_perf_owned_rows)]
   Workload {
@@ -460,6 +499,22 @@ pub const WORKLOADS: &[Workload] = &[
     hi: 512,
     run: owned::lends_bytes,
   },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "session_leaves_str",
+    family: Family::Execute,
+    lo: 10_000,
+    hi: 20_000,
+    run: owned::session_leaves_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "session_leaves_bytes",
+    family: Family::Execute,
+    lo: 10_000,
+    hi: 20_000,
+    run: owned::session_leaves_bytes,
+  },
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -546,8 +601,8 @@ struct Tally {
   widest: usize,
   /// Response streams opened and then completed.
   streams: usize,
-  /// What the resolver read through a lend: each argument, each merged field, each segment of the
-  /// path, and each selection set that was there.
+  /// What the resolver read through a lend: each field's name, each argument, each merged field,
+  /// each segment of the path, and each selection set that was there.
   reads: usize,
 }
 
@@ -588,7 +643,7 @@ fn parse_bytes(source: &Bytes) -> Parsed<ExecutableDocument<Bytes>, ()> {
 /// server's validation budget would admit it. The executor takes the document as given. So the one
 /// knob these documents exhaust is raised to what they need, and the others stay at their defaults.
 ///
-/// That knob is [`Budget::DEFAULT_MERGE_WORK`], 65,536 units, and two rows exceed it:
+/// That knob is [`Budget::DEFAULT_MERGE_WORK`], 65,536 units, and three rows exceed it:
 ///
 /// - **`execute_leaves`.** The merge engine charges each field of a flat selection set about
 ///   seventeen units:
@@ -600,6 +655,8 @@ fn parse_bytes(source: &Bytes) -> Parsed<ExecutableDocument<Bytes>, ()> {
 ///     compare in the common-parent pass.
 ///
 ///   That is about 164,000 units at 10,000 fields, and about 339,000 at 20,000.
+/// - **`execute_wide`.** The same set with sixty-four names in the place of one, which the interner
+///   finds in as few steps: about 160,000 units at 10,000 fields, and about 320,000 at 20,000.
 /// - **`execute_deep`.** A chain's sets sit 1 to 19 levels down, and the engine charges a set its
 ///   depth plus one to locate it: 209 units a chain for that alone. With each level's work in the
 ///   two passes, a chain costs about 545 units, so 128 chains spend about 70,000.
@@ -706,6 +763,87 @@ fn leaves_bytes(n: usize, region: &mut Region<'_>) {
   let source = Bytes::from(leaves_source(n));
   leaves(
     "execute_leaves_bytes",
+    parse_bytes(&source).document(),
+    n,
+    region,
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// leaf fields of a type of sixty-four: finding a field's row
+// ---------------------------------------------------------------------------------------------
+
+/// How many fields the wide type declares. A search for one takes about seven steps, where the
+/// types that the other rows declare have one to eight fields.
+const WIDTH: usize = 64;
+
+/// A query type of `WIDTH` leaf fields, `f00` to `f63`.
+fn wide_sdl() -> String {
+  let mut sdl = String::from("type Query {");
+  for k in 0..WIDTH {
+    let _ = write!(sdl, " f{k:02}: Int");
+  }
+  sdl.push_str(" }\n");
+  sdl
+}
+
+/// `n` aliases that take the wide type's fields in turns.
+fn wide_source(n: usize) -> String {
+  let mut source = String::with_capacity(n * 16 + 4);
+  source.push_str("{\n");
+  for i in 0..n {
+    let _ = writeln!(source, "  a{i}: f{:02}", i % WIDTH);
+  }
+  source.push_str("}\n");
+  source
+}
+
+/// `n` is the leaf fields, answered as `execute_leaves` answers its own, so the two rows differ in
+/// the width of the type.
+fn wide<S>(row: &str, document: &ExecutableDocument<S>, n: usize, region: &mut Region<'_>)
+where
+  S: AsRef<[u8]> + Clone,
+{
+  let schema = build_schema(&wide_sdl());
+  valid(row, &schema, document);
+  let mut space = Space;
+  let mut executor = Executor::new(&schema, document);
+  let mut operation = || {
+    let mut tally = Tally::default();
+    executor
+      .start(&mut space, None, Value::Root)
+      .expect("the operation starts");
+    resolve_each!(executor, space, tally, |request| Value::Plain);
+    tally.errors = executor
+      .poll_response()
+      .expect("every request was answered")
+      .error_count();
+    tally
+  };
+  let expected = Tally {
+    offered: n,
+    ..Tally::default()
+  };
+  checked(row, operation(), expected);
+  region(&mut || {
+    black_box(operation());
+  });
+}
+
+fn wide_str(n: usize, region: &mut Region<'_>) {
+  let source = wide_source(n);
+  wide(
+    "execute_wide_str",
+    &parse_executable_document(&source),
+    n,
+    region,
+  );
+}
+
+fn wide_bytes(n: usize, region: &mut Region<'_>) {
+  let source = Bytes::from(wide_source(n));
+  wide(
+    "execute_wide_bytes",
     parse_bytes(&source).document(),
     n,
     region,
@@ -1567,10 +1705,10 @@ fn lends_source(n: usize) -> String {
   source
 }
 
-/// What one entry's four requests read: the entry's argument, set, field and segment; the merged
-/// key's argument, set, two fields and two segments; and each leaf's argument, field and three
-/// segments.
-const LEND_READS: usize = 4 + 6 + 5 + 5;
+/// What one entry's four requests read: the entry's name, argument, set, field and segment; the
+/// merged key's name, argument, set, two fields and two segments; and each leaf's name, argument,
+/// field and three segments.
+const LEND_READS: usize = 5 + 7 + 6 + 6;
 
 /// `n` is the entries. Every request's resolver reads each lend it is handed in full.
 fn lends<S>(row: &str, document: &ExecutableDocument<S>, n: usize, region: &mut Region<'_>)
@@ -1592,6 +1730,7 @@ where
       for argument in arguments.iter() {
         black_box(argument);
       }
+      tally.reads += usize::from(!black_box(request.name()).is_empty());
       tally.reads += usize::from(black_box(request.selection_set()).is_some());
       let merged = request.merged();
       tally.reads += merged.len();
@@ -1713,6 +1852,56 @@ mod owned {
     let source = Bytes::from(leaves_source(n));
     let document = parse_bytes(&source).into_components().document;
     leaves("execute_leaves_bytes_owned", document, source, n, region);
+  }
+
+  fn wide<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let mut space = Space;
+    let mut executor = build_owned(row, &wide_sdl(), document, source);
+    let mut operation = || {
+      let mut tally = Tally::default();
+      executor
+        .start(&mut space, None, Value::Root)
+        .expect("the operation starts");
+      resolve_each!(executor, space, tally, |request| Value::Plain);
+      tally.errors = executor
+        .poll_response()
+        .expect("every request was answered")
+        .error_count();
+      tally
+    };
+    let expected = Tally {
+      offered: n,
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn wide_str(n: usize, region: &mut Region<'_>) {
+    let source: &'static str = Box::leak(wide_source(n).into_boxed_str());
+    wide(
+      "execute_wide_str_owned",
+      parse_executable_document(source),
+      source,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn wide_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from(wide_source(n));
+    let document = parse_bytes(&source).into_components().document;
+    wide("execute_wide_bytes_owned", document, source, n, region);
   }
 
   fn deep<S>(
@@ -2341,6 +2530,7 @@ mod owned {
         for argument in arguments.iter() {
           black_box(argument);
         }
+        tally.reads += usize::from(!black_box(request.name()).is_empty());
         tally.reads += usize::from(black_box(request.selection_set()).is_some());
         let merged = request.merged();
         tally.reads += merged.len();
@@ -2385,5 +2575,176 @@ mod owned {
     let source = Bytes::from(lends_source(n));
     let document = parse_bytes(&source).into_components().document;
     lends("execute_lends_bytes_owned", document, source, n, region);
+  }
+
+  impl Build for Space {
+    type Value = Value;
+
+    fn null(&mut self) -> Value {
+      Value::Plain
+    }
+
+    fn int(&mut self, _: i32) -> Value {
+      Value::Plain
+    }
+
+    fn float(&mut self, _: f64) -> Value {
+      Value::Plain
+    }
+
+    fn string(&mut self, _: &str) -> Value {
+      Value::Plain
+    }
+
+    fn boolean(&mut self, _: bool) -> Value {
+      Value::Plain
+    }
+
+    fn enum_value(&mut self, _: &str) -> Value {
+      Value::Plain
+    }
+
+    fn list(&mut self, _: Vec<Value>) -> Value {
+      Value::Plain
+    }
+
+    fn object(&mut self, _: Vec<(&str, Value)>) -> Value {
+      Value::Plain
+    }
+
+    fn custom_scalar(&mut self, _: &str, _: &impl Input) -> Result<Value, Refusal> {
+      Ok(Value::Plain)
+    }
+
+    fn custom_scalar_literal(&mut self, _: &str, _: &impl Literal) -> Result<Value, Refusal> {
+      Ok(Value::Plain)
+    }
+  }
+
+  impl SessionSpace for Space {
+    fn is_null(&self, value: &Value) -> bool {
+      <Self as Values>::is_null(self, value)
+    }
+
+    fn as_bool(&self, value: &Value) -> Option<bool> {
+      <Self as Values>::as_bool(self, value)
+    }
+
+    fn as_str<'a>(&'a self, value: &'a Value) -> Option<&'a str> {
+      <Self as Values>::as_str(self, value)
+    }
+
+    fn list_len(&self, value: &Value) -> Option<usize> {
+      <Self as Values>::list_len(self, value)
+    }
+
+    fn list_item(&mut self, value: &Value, index: usize) -> Value {
+      <Self as Values>::list_item(self, value, index)
+    }
+
+    fn type_name<'a>(&'a self, value: &'a Value) -> Option<&'a str> {
+      <Self as Values>::type_name(self, value)
+    }
+
+    fn coerce_leaf(&mut self, value: Value, leaf: Leaf<'_>) -> Option<Value> {
+      <Self as Values>::coerce_leaf(self, value, leaf)
+    }
+  }
+
+  struct LeafResolver {
+    offered: usize,
+  }
+
+  impl<S: AsRef<[u8]> + 'static> Resolve<'static, S, Space, (), Owned<S>> for LeafResolver {
+    fn field(
+      &mut self,
+      _: &mut FieldCx<'_, S, Space, ()>,
+      _: &FieldRequest<'_, 'static, S, Value, Owned<S>>,
+    ) -> Resolution<Value> {
+      self.offered += 1;
+      Resolution::Value(Value::Plain)
+    }
+
+    fn source(
+      &mut self,
+      _: &mut FieldCx<'_, S, Space, ()>,
+      _: &SourceField<'_, 'static, S, Value, Owned<S>>,
+    ) -> Resolution<()> {
+      Resolution::Value(())
+    }
+  }
+
+  fn session_leaves<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let schema = build_schema(LEAF_SDL);
+    valid(row, &schema, &document);
+    let schema = Arc::new(schema);
+    let document = Arc::new(document);
+    let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+    let vars_root = vars.root();
+    let mut session: Session<S, Space, ()> = Session::new(SessionLimits::new(1));
+    let mut operation = || {
+      let mut tally = Tally::default();
+      let holder = Owned::new(Arc::clone(&schema), Arc::clone(&document), source.clone())
+        .expect("benchmark source is UTF-8");
+      let op = session.reserve(None).expect("session has room");
+      let req = OpRequest::new(
+        holder,
+        None,
+        &vars_root,
+        Space,
+        Value::Root,
+        (),
+        OperationKinds::QUERY,
+        None,
+        Limits::default(),
+      );
+      let _ = session.open(op, req).expect("operation opens");
+      let mut resolver = LeafResolver { offered: 0 };
+      while session.poll_resolve(&mut resolver, 256) > 0 {}
+      tally.offered = resolver.offered;
+      let _ = session.poll_output(&mut |_, output| {
+        if let Output::Next(next) = output {
+          tally.errors = next.response().error_count();
+        }
+        Flow::Continue
+      });
+      while let Some(action) = session.poll_action() {
+        black_box(action);
+      }
+      tally
+    };
+    let expected = Tally {
+      offered: n,
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn session_leaves_str(n: usize, region: &mut Region<'_>) {
+    let source: &'static str = Box::leak(leaves_source(n).into_boxed_str());
+    session_leaves(
+      "session_leaves_str",
+      parse_executable_document(source),
+      source,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn session_leaves_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from(leaves_source(n));
+    let document = parse_bytes(&source).into_components().document;
+    session_leaves("session_leaves_bytes", document, source, n, region);
   }
 }

@@ -44,9 +44,13 @@
 //! # Keys
 //!
 //! An op may carry its client's id as a key, which is reserved before anything of the request is
-//! parsed. While the op is reserved or open, a second reservation of the same key is refused, and
-//! the op's release frees the key. A reserved op counts toward `max_ops` as an open one does. The
-//! keys are a `BTreeMap`, so nothing the session does depends on a hasher.
+//! parsed. A second reservation of the same key is refused until the op ends or gives its key up,
+//! which leaves everything else about the op as it was. A reserved op counts toward `max_ops` as an
+//! open one does. The keys are a `BTreeMap`, so nothing the session does depends on a hasher.
+//!
+//! A held key stands in two places, its op and the key map. Only `reserve`, `release_key` and
+//! `release` move one, each in both places. Were a key left in an op that gave it up, that op's
+//! release would free it again, from under the op that holds it by then.
 //!
 //! # Growth
 //!
@@ -181,7 +185,7 @@ pub(crate) struct Slots<T> {
   slab: Vec<Slot<T>>,
   /// The first free slot. Each free slot names the next, and the last names none.
   free: Option<u32>,
-  /// Each live op's key, if it has one.
+  /// Each key a live op holds, and that op's id.
   keys: BTreeMap<Box<[u8]>, OpId>,
   /// How many slots hold a live op.
   live: u32,
@@ -210,8 +214,9 @@ enum State<T> {
   Retired,
 }
 
-/// A live op: its key, if it has one, and its value once it is open.
+/// A live op: its key, if it holds one, and its value once it is open.
 struct Live<T> {
+  /// `None` for an op reserved without a key, and for one that gave its key up.
   key: Option<Box<[u8]>>,
   /// `None` while the op is reserved.
   value: Option<T>,
@@ -371,6 +376,21 @@ impl<T> Slots<T> {
   /// Returns the live op that holds `key`.
   pub(crate) fn by_key(&self, key: &[u8]) -> Option<OpId> {
     self.keys.get(key).copied()
+  }
+
+  /// Frees the key the live op `id` names holds, and leaves the op live. Returns whether it held
+  /// one.
+  ///
+  /// The key can be reserved again from here on, and [`by_key`](Self::by_key) no longer finds this
+  /// op. The op's own [`release`](Self::release) then has no key left to free, so it takes nothing
+  /// from an op that reserved the key since. `false` changes nothing: `id` is stale, or its op
+  /// holds no key.
+  pub(crate) fn release_key(&mut self, id: OpId) -> bool {
+    let Some(key) = self.held_mut(id).and_then(|live| live.key.take()) else {
+      return false;
+    };
+    self.keys.remove(&key);
+    true
   }
 
   /// Ends the op `id` names, reserved or open, and frees its key.

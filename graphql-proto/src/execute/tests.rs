@@ -2509,7 +2509,7 @@ fn a_withheld_top_level_field_is_in_the_tree_and_reads_as_null() {
 // the entry-point protocol, derived from this file rather than remembered
 // ------------------------------------------------------------------------------------------
 
-/// What discharges the entry-point obligation for one public `&mut self` method.
+/// What discharges the entry-point obligation for one public or crate-visible `&mut self` method.
 ///
 /// An enum rather than a boolean because the point of the table is that a method may not simply be
 /// *omitted*: the only way out of `on_entry` is to name the alternative that does the same work.
@@ -2610,7 +2610,7 @@ impl Guard {
   }
 }
 
-/// One public `&mut self` method, on all three axes.
+/// One public or crate-visible `&mut self` method, on all three axes.
 struct EntryPoint {
   name: &'static str,
   /// How it settles the previous call's lends.
@@ -2650,7 +2650,7 @@ struct EntryPoint {
 /// The shortest structural reason this gate will accept, matching `ci/source_census`.
 const MIN_REASON: usize = 40;
 
-/// Every `pub fn` in `execute.rs` that takes `&mut self`, on both axes.
+/// Every `pub` or `pub(…)` method in `execute/mod.rs` that takes `&mut self`, on both axes.
 ///
 /// Kept in step with the source by the test below, in both directions: a method missing from here
 /// fails, and an entry here matching no method fails too. The second direction is the live canary —
@@ -2759,6 +2759,52 @@ const ENTRY_PROTOCOL: &[EntryPoint] = &[
     guards: &[Guard::Started, Guard::Delivered, Guard::Stream],
     structural: "",
   },
+  // One body serves both, so this row repeats the one above.
+  EntryPoint {
+    name: "poll_response_with_source",
+    discharge: Discharge::OnEntry,
+    meaningful: &[Phase::Running],
+    stream: &[ResponseStream::Streaming],
+    guards: &[Guard::Started, Guard::Delivered, Guard::Stream],
+    structural: "",
+  },
+  // ── the crate-visible entry points a `Session` calls between polls ──────────────────────────
+  EntryPoint {
+    name: "settle_ready",
+    discharge: Discharge::OnEntry,
+    meaningful: &[Phase::Running],
+    stream: &[],
+    guards: &[],
+    structural: "Both excluded phases have nothing queued: `reset` empties the ready chain and the \
+                 withheld run, and a response is delivered only once both are empty, so outside \
+                 Running there is no slot to pop and none to release.",
+  },
+  // The phase is read to be written back, so that ending one event's execution does not end the
+  // stream it belongs to.
+  EntryPoint {
+    name: "retire_delivered_response",
+    discharge: Discharge::OnEntry,
+    meaningful: &[Phase::Delivered],
+    stream: &[
+      ResponseStream::Streaming,
+      ResponseStream::Completed,
+      ResponseStream::Failed,
+    ],
+    guards: &[Guard::Delivered, Guard::Stream],
+    structural: "The delivered flag is tested the other way round here: the body returns unless \
+                 it is set, and `reset` clears it with `started`, so the one test keeps out both \
+                 Idle and Running.",
+  },
+  EntryPoint {
+    name: "retire_source_offer",
+    discharge: Discharge::OnEntry,
+    meaningful: &[Phase::Idle],
+    stream: &[ResponseStream::Creating],
+    guards: &[Guard::Stream],
+    structural: "Running and Delivered are unreachable while the stream is Creating, as for \
+                 `handle_source_stream`: draft §6.2.3.1 begins no execution, so nothing has set \
+                 `started` yet.",
+  },
   // ── draft §6.2.3, the five that read the operation-kind slot ─────────────────────────────────
   //
   // Every one of them names a stream state, and none of them tests `started` except the intake —
@@ -2826,13 +2872,13 @@ const ENTRY_PROTOCOL: &[EntryPoint] = &[
 /// This module's own source, which is where the method set comes from.
 const SOURCE: &str = include_str!("./mod.rs");
 
-/// One public method taking `&mut self`: its name, and its body.
+/// One method taking `&mut self` that is visible outside the module: its name, and its body.
 struct Entry<'s> {
   name: &'s str,
   body: &'s str,
 }
 
-/// Returns every `pub fn` in `text` whose receiver is `&mut self`.
+/// Returns every `pub` or `pub(…)` method in `text` whose receiver is `&mut self`.
 ///
 /// Text rather than `syn`, and the trade is stated because it is the risky half of this gate. What
 /// keeps it honest is not the parser's cleverness, it is that the test plants a drift form for each
@@ -2840,30 +2886,36 @@ struct Entry<'s> {
 /// written for is the failure this repository has already met once.
 ///
 /// Three things make the scan safe rather than merely lucky. It anchors on a newline followed by
-/// exactly two spaces and `pub `, which is an inherent-impl method and cannot be reached from
+/// exactly two spaces and `pub`, which is an inherent-impl method and cannot be reached from
 /// inside a `///` line, whose prefix is `  /// `. The parameter list is found by paren depth. And
 /// the body ends at the first line that is exactly two spaces and a closing brace, which is where
 /// rustfmt puts the end of a method in an impl block and nowhere else — `cargo fmt --check` is a
 /// gate in this repository, so that is a guarantee rather than a hope, and it avoids brace
 /// balancing over string and char literals entirely.
 fn entry_points(text: &str) -> std::vec::Vec<Entry<'_>> {
-  /// A newline, the two-space indent of an inherent-impl method, and `pub `.
-  const ANCHOR: &str = "\n  pub ";
+  /// A newline, the two-space indent of an inherent-impl method, and `pub`.
+  const ANCHOR: &str = "\n  pub";
   /// The line rustfmt closes such a method with.
   const CLOSE: &str = "\n  }";
 
   let mut found = std::vec::Vec::new();
   let mut cursor = 0usize;
   while let Some(at) = text[cursor..].find(ANCHOR) {
-    // The index of the `p`, which is the anchor's end less the width of `pub `.
-    let start = cursor + at + ANCHOR.len() - "pub ".len();
-    cursor = start + 1;
-    let after = &text[start..];
+    // Just past `pub`, where a restricted visibility has its parenthesis.
+    cursor += at + ANCHOR.len();
+    let after = &text[cursor..];
+    let after = match after.strip_prefix('(') {
+      Some(restricted) => match restricted.split_once(')') {
+        Some((_, rest)) => rest,
+        None => continue,
+      },
+      None => after,
+    };
 
     // `pub fn`, `pub const fn`, `pub unsafe fn`, `pub async fn` — anything else at this indent is
     // not a method and is skipped. A form this list does not know about would be missed silently,
-    // so the selftest plants a `pub const fn` to prove the list is wide enough.
-    let Some(signature) = after.strip_prefix("pub ").and_then(|rest| {
+    // so `the_reader_finds_every_visibility_and_qualifier` plants one of each.
+    let Some(signature) = after.strip_prefix(' ').and_then(|rest| {
       ["fn ", "const fn ", "unsafe fn ", "async fn "]
         .iter()
         .find_map(|prefix| rest.strip_prefix(prefix))
@@ -2964,8 +3016,80 @@ fn guards_read(body: &str) -> std::vec::Vec<Guard> {
   found
 }
 
-/// Every public `&mut self` entry point declares how it settles the previous call and which phases
-/// it is legal in, and the source agrees with both.
+/// Methods whose body is the shared remainder of more than one entry point.
+///
+/// Read as part of every entry point that calls one, so a guard that moved into the shared body is
+/// still a guard each caller's row has to declare.
+const SHARED_BODIES: &[&str] = &["finished_response"];
+
+/// Returns the phase flags an entry point reads, in `body` or in a [`SHARED_BODIES`] method it
+/// calls.
+fn guards_performed(text: &str, body: &str) -> std::vec::Vec<Guard> {
+  let mut found = guards_read(body);
+  for name in SHARED_BODIES {
+    if !body.contains(&std::format!("state.{name}(")) {
+      continue;
+    }
+    let at = text
+      .find(&std::format!("\n  fn {name}"))
+      .unwrap_or_else(|| {
+        panic!("`SHARED_BODIES` names `{name}`, which the source does not define")
+      });
+    let shared = &text[at + 1..];
+    let end = shared
+      .find("\n  }\n")
+      .expect("rustfmt closes a method at its own indent");
+    // The shared body is a method of the state itself, so what an entry point spells `state.` it
+    // spells `self.`.
+    found.extend(guards_read(&shared[..end].replace("self.", "state.")));
+  }
+  found.sort_unstable();
+  found.dedup();
+  found
+}
+
+/// The reader finds a method under every visibility and qualifier it can carry, and only a
+/// `&mut self` one.
+#[test]
+fn the_reader_finds_every_visibility_and_qualifier() {
+  const PLANTED: &str = "impl Executor {
+  pub fn plain(&mut self) {
+    body();
+  }
+
+  pub const fn constant(&mut self) {
+    body();
+  }
+
+  pub(crate) fn crate_visible(&mut self) {
+    body();
+  }
+
+  pub(super) fn parent_visible(&mut self) {
+    body();
+  }
+
+  pub(crate) fn reads_only(&self) {
+    body();
+  }
+
+  fn private(&mut self) {
+    body();
+  }
+}
+";
+  let names: std::vec::Vec<&str> = entry_points(PLANTED)
+    .iter()
+    .map(|entry| entry.name)
+    .collect();
+  assert_eq!(
+    names,
+    ["plain", "constant", "crate_visible", "parent_visible"]
+  );
+}
+
+/// Every public or crate-visible `&mut self` entry point declares how it settles the previous call
+/// and which phases it is legal in, and the source agrees with both.
 ///
 /// **Two axes, because one round of review found a defect on each and they were the same mistake.**
 /// The release axis came first: `set_extensions` and `take_extensions` shipped without `on_entry`,
@@ -2994,7 +3118,7 @@ fn every_public_entry_point_declares_its_discharge_and_its_phases() {
   let entries = entry_points(SOURCE);
   assert!(
     entries.len() >= ENTRY_PROTOCOL.len(),
-    "the reader found {} public `&mut self` methods and the table names {} — a reader that has \
+    "the reader found {} visible `&mut self` methods and the table names {} — a reader that has \
      stopped finding the surface reports a clean file, so this fails instead",
     entries.len(),
     ENTRY_PROTOCOL.len()
@@ -3003,7 +3127,7 @@ fn every_public_entry_point_declares_its_discharge_and_its_phases() {
   for entry in &entries {
     let Some(declared) = ENTRY_PROTOCOL.iter().find(|row| row.name == entry.name) else {
       panic!(
-        "`{}` is a public `&mut self` entry point that `ENTRY_PROTOCOL` does not name. Every call \
+        "`{}` is a visible `&mut self` entry point that `ENTRY_PROTOCOL` does not name. Every call \
          in must settle the previous one's lends before doing anything else, and must say which \
          phases it is legal in — see `Executor`'s header. Add the row, do not omit it.",
         entry.name
@@ -3021,7 +3145,7 @@ fn every_public_entry_point_declares_its_discharge_and_its_phases() {
     );
 
     // Axis 2: the phase. The declared guards must be exactly the flags the body reads.
-    let read = guards_read(entry.body);
+    let read = guards_performed(SOURCE, entry.body);
     let mut named = declared.guards.to_vec();
     named.sort_unstable();
     assert_eq!(
@@ -3085,7 +3209,7 @@ fn every_public_entry_point_declares_its_discharge_and_its_phases() {
   for row in ENTRY_PROTOCOL {
     assert!(
       entries.iter().any(|entry| entry.name == row.name),
-      "`ENTRY_PROTOCOL` names `{}`, which is no longer a public `&mut self` method. Either it was \
+      "`ENTRY_PROTOCOL` names `{}`, which is no longer a visible `&mut self` method. Either it was \
        renamed and the table is stale, or the reader stopped finding the surface.",
       row.name
     );
@@ -3186,6 +3310,18 @@ fn with_both_lends_open(
   call: impl FnOnce(&mut Executor<'_, &str, Counting>, ReqId, &std::rc::Rc<core::cell::Cell<usize>>),
 ) -> (usize, usize) {
   let (schema, document) = compile_against(LEND_SDL, LEND_QUERY);
+  with_both_lends_open_in(Executor::new(&schema, &document), call)
+}
+
+/// [`with_both_lends_open`], over an executor of [`LEND_QUERY`] the caller built.
+fn with_both_lends_open_in<'h, S, H>(
+  mut executor: Executor<'h, S, Counting, H>,
+  call: impl FnOnce(&mut Executor<'h, S, Counting, H>, ReqId, &std::rc::Rc<core::cell::Cell<usize>>),
+) -> (usize, usize)
+where
+  S: AsRef<[u8]> + 'h,
+  H: crate::Hold<'h, S>,
+{
   let arguments = std::rc::Rc::new(core::cell::Cell::new(0usize));
   let tree = std::rc::Rc::new(core::cell::Cell::new(0usize));
   let mut space = Counting {
@@ -3195,7 +3331,6 @@ fn with_both_lends_open(
       .map(|()| ("text", Tracked::new(&arguments, Value::Text)))
       .collect(),
   };
-  let mut executor = Executor::new(&schema, &document);
   executor
     .start(&mut space, None, Tracked::new(&tree, Value::Obj))
     .expect("the operation resolves");
@@ -3219,7 +3354,8 @@ fn with_both_lends_open(
   (arguments.get(), tree.get())
 }
 
-/// Every public `&mut self` entry point closes the lends the previous call left open.
+/// Every public or crate-visible `&mut self` entry point closes the lends the previous call left
+/// open.
 ///
 /// The behavioural half of the protocol `Executor`'s header states, and the counterpart to
 /// `every_public_entry_point_declares_its_discharge`: that one proves the *table* names every
@@ -3243,6 +3379,10 @@ fn every_public_entry_point_settles_the_previous_call() {
     "set_extensions",
     "take_extensions",
     "poll_response",
+    "poll_response_with_source",
+    "settle_ready",
+    "retire_delivered_response",
+    "retire_source_offer",
     "handle_source_stream",
     "handle_source_event",
     "handle_source_complete",
@@ -3334,6 +3474,41 @@ fn every_public_entry_point_settles_the_previous_call() {
       let _ = executor.poll_response();
     }),
   );
+
+  // The crate-visible ones. The two `retire_*` methods find nothing to retire in this phase, and
+  // the release has to happen anyway.
+  #[cfg(target_has_atomic = "ptr")]
+  {
+    use std::sync::Arc;
+
+    let holder = crate::Owned::new(
+      owned_support::build_schema(LEND_SDL),
+      Arc::new(owned_support::parse_str_doc(LEND_QUERY)),
+      LEND_QUERY,
+    )
+    .expect("the source is UTF-8");
+    after(
+      "poll_response_with_source",
+      with_both_lends_open_in(
+        Executor::from_holder(holder, Limits::default()),
+        |executor, _, _| {
+          let _ = executor.poll_response_with_source();
+        },
+      ),
+    );
+    after(
+      "settle_ready",
+      with_both_lends_open(|executor, _, _| executor.settle_ready()),
+    );
+    after(
+      "retire_delivered_response",
+      with_both_lends_open(|executor, _, _| executor.retire_delivered_response()),
+    );
+    after(
+      "retire_source_offer",
+      with_both_lends_open(|executor, _, _| executor.retire_source_offer()),
+    );
+  }
 
   // Draft §6.2.3's five, driven on the same *query* fixture as the other nine and on purpose. Each
   // of them refuses here — the phase is `Query`, so there is no response stream — and the release
@@ -5540,7 +5715,7 @@ mod owned_support {
   use std::{string::String, sync::Arc, vec::Vec};
 
   use bytes_1::Bytes;
-  use smear_compiler::schema::{DefaultValue, Schema};
+  use smear_compiler::schema::{DefaultValue, FieldRow, Schema};
   use smear_parser::graphql::{
     Syntactic,
     ast::{ExecutableDocument, InputValue},
@@ -5590,6 +5765,7 @@ mod owned_support {
   #[derive(Clone, Copy, Debug, PartialEq, Eq)]
   pub(super) enum ParityValue {
     Root,
+    Null,
     Int(i32),
     Str(&'static str),
     Obj(&'static str),
@@ -5603,8 +5779,8 @@ mod owned_support {
   impl Values for ParitySpace {
     type Value = ParityValue;
 
-    fn is_null(&self, _: &ParityValue) -> bool {
-      false
+    fn is_null(&self, value: &ParityValue) -> bool {
+      *value == ParityValue::Null
     }
 
     fn as_bool(&self, _: &ParityValue) -> Option<bool> {
@@ -5656,7 +5832,9 @@ mod owned_support {
     write_response_with(&mut out, response, source, |value, json| match *value {
       ParityValue::Int(n) => json.int_leaf(i64::from(n)),
       ParityValue::Str(s) => json.string(s),
-      ParityValue::Root | ParityValue::Obj(_) | ParityValue::List(_) => json.null(),
+      ParityValue::Root | ParityValue::Null | ParityValue::Obj(_) | ParityValue::List(_) => {
+        json.null()
+      }
     })
     .expect("JSON writer succeeds");
     out.into_bytes()
@@ -5672,6 +5850,7 @@ mod owned_support {
   #[derive(Debug, PartialEq, Eq)]
   pub(super) struct CapturedArg {
     pub(super) name: String,
+    pub(super) index: usize,
     pub(super) ty: smear_compiler::schema::PackedType,
     pub(super) source: CapturedArgSource,
   }
@@ -5679,6 +5858,7 @@ mod owned_support {
   #[derive(Debug, PartialEq, Eq)]
   pub(super) struct CapturedLend {
     pub(super) name: String,
+    pub(super) row: FieldRow,
     pub(super) parent_type: String,
     pub(super) field_type: smear_compiler::schema::PackedType,
     pub(super) parent_value: ParityValue,
@@ -5733,6 +5913,7 @@ mod owned_support {
       };
       captured_args.push(CapturedArg {
         name: String::from(arg.name()),
+        index: arg.index(),
         ty: arg.ty(),
         source,
       });
@@ -5749,6 +5930,7 @@ mod owned_support {
 
     CapturedLend {
       name: String::from(request.name()),
+      row: request.row(),
       parent_type: String::from(request.parent_type()),
       field_type: request.field_type(),
       parent_value: *request.parent_value(),
@@ -5772,6 +5954,7 @@ mod owned_support {
       let by_index = args.get(index).expect("in-bounds index yields Some");
       assert_eq!(by_index.name(), arg.name());
       assert_eq!(by_index.ty(), arg.ty());
+      assert_eq!(by_index.index(), arg.index());
       let source = match arg.source() {
         ArgumentSourceRef::Literal(val) => {
           CapturedArgSource::Literal(*val.as_span(), input_value_bytes(&val))
@@ -5785,6 +5968,7 @@ mod owned_support {
       };
       captured_args.push(CapturedArg {
         name: String::from(arg.name()),
+        index: arg.index(),
         ty: arg.ty(),
         source,
       });
@@ -5805,6 +5989,7 @@ mod owned_support {
 
     CapturedLend {
       name: String::from(request.name()),
+      row: request.row(),
       parent_type: String::from(request.parent_type()),
       field_type: request.field_type(),
       parent_value: *request.parent_value(),
@@ -5837,6 +6022,7 @@ mod owned_support {
       };
       captured_args.push(CapturedArg {
         name: String::from(arg.name()),
+        index: arg.index(),
         ty: arg.ty(),
         source,
       });
@@ -5850,6 +6036,7 @@ mod owned_support {
 
     CapturedLend {
       name: String::from(source_field.name()),
+      row: source_field.row(),
       parent_type: String::from(source_field.parent_type()),
       field_type: source_field.field_type(),
       parent_value: *source_field.parent_value(),
@@ -5882,6 +6069,7 @@ mod owned_support {
       };
       captured_args.push(CapturedArg {
         name: String::from(arg.name()),
+        index: arg.index(),
         ty: arg.ty(),
         source,
       });
@@ -5899,6 +6087,7 @@ mod owned_support {
 
     CapturedLend {
       name: String::from(source_field.name()),
+      row: source_field.row(),
       parent_type: String::from(source_field.parent_type()),
       field_type: source_field.field_type(),
       parent_value: *source_field.parent_value(),
@@ -6746,6 +6935,190 @@ fn owned_lends_read_the_same_values() {
   assert_eq!(
     so_bytes, sb_str,
     "SourceField (Bytes vs &str) lends diverged"
+  );
+}
+
+/// Each request's row is a row of the object the field was selected on, and the definition there
+/// has the name the request says.
+///
+/// `id` is at another place in the interface's group than in either object's, so neither the
+/// interface's row nor a place in a group passes for the object's row.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn a_request_names_the_row_of_its_field() {
+  use owned_support::{ParitySpace, ParityValue, build_schema, parse_str_doc};
+
+  const SDL: &str = "\
+    type Query { aim: Int lives: Int nodes: [[Node]] first: Node } \
+    interface Node { id: ID! name: String } \
+    type Cat implements Node { aim: Int lives: Int id: ID! name: String } \
+    type Dog implements Node { aim: Int id: ID! name: String }";
+  const QUERY: &str = "\
+    { all: nodes { id ...Names ... on Node { label: name } } \
+      nodes { id } \
+      all: nodes { again: id } \
+      first { ... on Cat { lives } id } } \
+    fragment Names on Node { name }";
+  const NODES: &[ParityValue] = &[
+    ParityValue::List(&[ParityValue::Obj("Cat"), ParityValue::Obj("Dog")]),
+    ParityValue::List(&[ParityValue::Obj("Dog")]),
+  ];
+
+  let schema = build_schema(SDL);
+  let type_id = |name: &str| schema.type_by_name(name.as_bytes()).expect("declared").0;
+  let id = schema.sym(b"id").expect("declared");
+  let place = |name: &str| {
+    schema
+      .fields_of(type_id(name))
+      .iter()
+      .position(|field| field.name() == id)
+      .expect("declared")
+  };
+  let (node, cat, dog) = (place("Node"), place("Cat"), place("Dog"));
+  assert!(node != cat && node != dog && cat != dog);
+
+  let document = parse_str_doc(QUERY);
+  let mut space = ParitySpace { var_int: None };
+  let mut executor = Executor::new(&schema, &document);
+  executor
+    .start(&mut space, None, ParityValue::Root)
+    .expect("starts");
+  let mut offered = 0;
+  while let Some(request) = executor.poll_resolve(&mut space) {
+    offered += 1;
+    let row = request.row();
+    let definition = schema.field_at(row).expect("the row is a field's");
+    assert_eq!(schema.name(definition.name()), request.name());
+    assert!(
+      schema
+        .field_rows(type_id(request.parent_type()))
+        .any(|(of_parent, _)| of_parent == row),
+      "`{}.{}` is not at {row:?}",
+      request.parent_type(),
+      request.name()
+    );
+    let value = match (request.parent_type(), request.name()) {
+      ("Query", "nodes") => ParityValue::List(NODES),
+      ("Query", _) => ParityValue::Obj("Cat"),
+      _ => ParityValue::Int(1),
+    };
+    let id = request.id();
+    executor.handle_resolved(&mut space, id, value);
+  }
+  // Three at the root, four and one under each of the three nodes, and two under `first`.
+  assert_eq!(offered, 3 + 3 * (4 + 1) + 2);
+  assert_eq!(executor.poll_response().expect("answered").error_count(), 0);
+}
+
+/// A subscription's source field has the row of its field, and so has the request that each event
+/// makes for it.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn a_source_field_has_its_row_and_each_event_its_own() {
+  use owned_support::{ParitySpace, ParityValue, build_schema, parse_str_doc};
+
+  const SDL: &str = "\
+    type Query { ok: Int } \
+    type Subscription { other: Int changed(id: Int): Event } \
+    type Event { other: Int id: Int }";
+
+  let schema = build_schema(SDL);
+  let row_of = |parent: &str, name: &str| {
+    let (id, _) = schema.type_by_name(parent.as_bytes()).expect("declared");
+    let name = schema.sym(name.as_bytes()).expect("declared");
+    schema.field_row(id, name).expect("declared").0
+  };
+  let changed = row_of("Subscription", "changed");
+
+  let document = parse_str_doc("subscription { a: changed(id: 1) { id } }");
+  let mut space = ParitySpace { var_int: None };
+  let mut executor = Executor::new(&schema, &document);
+  executor
+    .start(&mut space, None, ParityValue::Root)
+    .expect("starts");
+  let source = executor
+    .source_field()
+    .expect("the stream is being created");
+  assert_eq!((source.name(), source.row()), ("changed", changed));
+  assert!(executor.handle_source_stream());
+
+  executor
+    .handle_source_event(&mut space, ParityValue::Root)
+    .expect("the stream is open");
+  let request = executor.poll_resolve(&mut space).expect("changed");
+  assert_eq!((request.name(), request.row()), ("changed", changed));
+  let id = request.id();
+  executor.handle_resolved(&mut space, id, ParityValue::Obj("Event"));
+  let request = executor.poll_resolve(&mut space).expect("id");
+  assert_eq!(
+    (request.name(), request.row()),
+    ("id", row_of("Event", "id"))
+  );
+}
+
+/// An argument's index is its place among those the field declares, whether or not the ones before
+/// it have a value.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn an_argument_names_its_place_among_those_declared() {
+  use owned_support::{ParitySpace, ParityValue, build_schema, parse_str_doc};
+
+  let schema = build_schema("type Query { f(a: Int, b: Int = 2, c: Int, d: Int!): Int }");
+  for (query, expected) in [
+    ("{ f(d: 1, c: 3) }", &["b", "c", "d"][..]),
+    ("query ($v: Int!) { f(d: $v) }", &["b", "d"][..]),
+  ] {
+    let document = parse_str_doc(query);
+    let mut space = ParitySpace { var_int: Some(4) };
+    let mut executor = Executor::new(&schema, &document);
+    executor
+      .start(&mut space, None, ParityValue::Root)
+      .expect("starts");
+    let request = executor.poll_resolve(&mut space).expect("f");
+    let field = schema
+      .field_at(request.row())
+      .expect("the row is a field's");
+    let declared = schema.inputs(field.args());
+    let mut lent = std::vec::Vec::new();
+    for argument in request.arguments() {
+      let definition = &declared[argument.index()];
+      assert_eq!(schema.name(definition.name()), argument.name(), "{query}");
+      lent.push(argument.name());
+    }
+    lent.sort_unstable();
+    assert_eq!(lent, expected, "{query}");
+  }
+}
+
+/// An element of a list has the row of the list's field, so an error at an element names it.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn an_error_in_a_list_names_the_field_of_the_list() {
+  use owned_support::{ParitySpace, ParityValue, build_schema, parse_str_doc};
+
+  const GRID: &[ParityValue] = &[ParityValue::List(&[ParityValue::Int(1), ParityValue::Null])];
+
+  let schema = build_schema("type Query { grid: [[Int!]!] }");
+  let document = parse_str_doc("{ g: grid }");
+  let mut space = ParitySpace { var_int: None };
+  let mut executor = Executor::new(&schema, &document);
+  executor
+    .start(&mut space, None, ParityValue::Root)
+    .expect("starts");
+  let id = executor.poll_resolve(&mut space).expect("grid").id();
+  executor.handle_resolved(&mut space, id, ParityValue::List(GRID));
+
+  let response = executor.poll_response().expect("answered");
+  let errors: std::vec::Vec<(String, String)> = response
+    .errors()
+    .map(|error| (error.to_string(), error.path().to_string()))
+    .collect();
+  assert_eq!(
+    errors,
+    [(
+      String::from("Cannot return null for non-nullable field Query.grid."),
+      String::from("g.0.1")
+    )]
   );
 }
 

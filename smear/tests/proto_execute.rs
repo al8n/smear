@@ -4024,8 +4024,8 @@ fn the_last_offered_child_still_reads_its_parents_value() {
 /// is empty by construction — `start` builds it as `(0, 0)`, because the root has no field to have
 /// a span — so the error reached the driver with `locations()` empty, against this crate's own
 /// "always at least one entry for any error a driver can observe". The same row rendered through
-/// the root's owner, and `start` fills the root's `field_sym` with the root *type's* name, so the
-/// message named `Query.Query` — a field no schema has.
+/// the root's owner, as `Type.field`, and the root has no field to name, so the message named one
+/// that no schema has.
 #[test]
 fn a_root_budget_error_has_a_location_and_names_no_impossible_field() {
   let limits = Limits::default().with_max_response_metadata(NonZeroU32::new(2).expect("not zero"));

@@ -17,10 +17,6 @@ pub struct RequestHead {
 
 impl RequestHead {
   /// Copies `view`'s head block.
-  #[allow(
-    dead_code,
-    reason = "called when an exchange keeps its head, which a later task adds"
-  )]
   pub(crate) fn keep(view: &HeadView<'_>) -> Self {
     Self {
       inner: OwnedHead::from(*view),
@@ -28,10 +24,6 @@ impl RequestHead {
   }
 
   /// The head as a view, for the upgrade and for preconditions.
-  #[allow(
-    dead_code,
-    reason = "read by the upgrade and by preconditions, which later tasks add"
-  )]
   pub(crate) fn view(&self) -> HeadView<'_> {
     self.inner.view()
   }

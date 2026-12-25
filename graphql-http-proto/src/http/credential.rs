@@ -1,0 +1,185 @@
+//! What the end of a credential does: a revocation by the application, or an expiry.
+
+use crate::{
+  App, Connection, Denial, EndReason, Event, StaleKind, Ticket,
+  binding::{BoundHandle, Term},
+  http::exchange::Stage,
+  ws::{close::Code, socket::Drain},
+};
+
+/// How a credential ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Cause {
+  /// The application withdrew the principal.
+  Revoked,
+  /// The time the application gave it is over.
+  Expired,
+}
+
+/// What a ticket names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Named {
+  /// The question that is open.
+  Question,
+  /// The principal of the request in flight, or of the socket.
+  Principal,
+  /// The principal of a socket that is closing over it already.
+  Gone,
+  /// Nothing that is still there.
+  Nothing,
+}
+
+impl<A: App> Connection<A> {
+  /// What `ticket` names now.
+  fn named(&self, ticket: Ticket) -> Named {
+    if let Some(socket) = self.phase.socket() {
+      return if socket
+        .pending()
+        .is_some_and(|pending| pending.asked_under(ticket))
+      {
+        Named::Question
+      } else if socket.bound().map(BoundHandle::ticket) == Some(ticket) {
+        Named::Principal
+      } else if socket.drain().map(Drain::ticket) == Some(ticket) {
+        if socket.drains_for_its_credential() {
+          Named::Gone
+        } else {
+          Named::Principal
+        }
+      } else {
+        Named::Nothing
+      };
+    }
+    let Some(exchange) = self.phase.exchange() else {
+      return Named::Nothing;
+    };
+    if let Stage::Asked { pending } = &exchange.stage
+      && pending.asked_under(ticket)
+    {
+      Named::Question
+    } else if exchange.bound().map(BoundHandle::ticket) == Some(ticket) {
+      Named::Principal
+    } else {
+      Named::Nothing
+    }
+  }
+
+  /// Withdraws the principal that answers, or answered, `ticket`.
+  pub(crate) fn revoke(&mut self, ticket: Ticket, reason: &'static str) {
+    match self.named(ticket) {
+      Named::Nothing => self.events.push_back(Event::Stale {
+        what: StaleKind::Ticket,
+      }),
+      Named::Gone => {}
+      // The withdrawal overtook the answer. Read as stale it would be lost, and the answer would
+      // then bind the principal that was withdrawn. So the question is spent, and the answer finds
+      // none when it comes.
+      Named::Question => {
+        self.events.push_back(Event::Revoked { reason });
+        self.deny(&Denial::Forbidden, EndReason::Revoked, false);
+      }
+      Named::Principal => {
+        self.events.push_back(Event::Revoked { reason });
+        self.credential_ended(Cause::Revoked);
+      }
+    }
+  }
+
+  /// Does what the end of its credential does to the principal of the request in flight, or of the
+  /// socket. No other place says that.
+  ///
+  /// | the request | a revocation | an expiry |
+  /// |---|---|---|
+  /// | is read, or its operation is ready | 403 and `close` | 401 with its challenge, and `close` |
+  /// | its operation runs | the same | the same |
+  /// | its mutation runs | it runs on, for `drain_timeout` at most | it runs on |
+  /// | a file is opened for it | 403 and `close` | 401 with its challenge, and `close` |
+  /// | the head of its file was queued | the connection is cut | the same |
+  /// | the connection is a WebSocket | 4403, once its begun mutations are through | the same |
+  ///
+  /// An expiry ends a download only where the options say so. Where they do not, the exchange
+  /// outlives it from the start, and nobody asks here.
+  ///
+  /// Where the answer is an event stream that has begun, no other status can be stated. The stream
+  /// ends in its place, without `complete`.
+  ///
+  /// A WebSocket waits for `drain_timeout` at most, at an expiry too: it would otherwise stay open,
+  /// where an HTTP exchange ends with its one result.
+  ///
+  /// The root fields of a mutation run one after another, so one that is cut leaves half of its
+  /// writes behind. A 401 would then have the client send it again, since that status alone says
+  /// that the request was not applied (RFC 9110 §15.5.2). No other says how far a mutation got.
+  ///
+  /// The result of a mutation that runs on after a revocation states no headers of the
+  /// application's. After an expiry it states them: the application withdrew nothing.
+  pub(crate) fn credential_ended(&mut self, cause: Cause) {
+    if self.phase.socket().is_some() {
+      let why = match cause {
+        Cause::Revoked => EndReason::Revoked,
+        Cause::Expired => EndReason::Expired,
+      };
+      self.drain(Code::FORBIDDEN, why);
+      return;
+    }
+    let Some(exchange) = self.phase.exchange_mut() else {
+      return;
+    };
+    let (bound, spared) = match &exchange.stage {
+      Stage::Reading { bound } | Stage::Ready { bound, .. } => (bound, false),
+      Stage::Running { bound, run } => (bound, run.begun_mutation()),
+      Stage::Download { bound, download } => {
+        // No other status can be stated any more, and what was sent must not pass for the file.
+        if download.has_head() {
+          self.cut();
+          return;
+        }
+        (bound, false)
+      }
+      Stage::Upgrading { .. } | Stage::Asked { .. } | Stage::Answered => return,
+    };
+    match (cause, spared) {
+      (Cause::Expired, true) => exchange.outlives_expiry = true,
+      (Cause::Expired, false) => {
+        // A principal without an expiry never gets here.
+        let Some(expiry) = bound.expiry() else {
+          return;
+        };
+        if exchange.streams {
+          self.end_stream(EndReason::Expired);
+          return;
+        }
+        let denial = Denial::Unauthenticated(expiry.challenge.clone());
+        self.deny(&denial, EndReason::Expired, true);
+      }
+      (Cause::Revoked, false) => self.end_request(EndReason::Revoked),
+      (Cause::Revoked, true) => {
+        // One of the headers can be a cookie for the very session that was withdrawn.
+        exchange.close_headers();
+        self.spare_exchange(EndReason::Revoked);
+      }
+    }
+  }
+
+  /// The term of the principal whose expiry was not acted on, if the connection has one.
+  pub(crate) fn expiring(&self) -> Option<&Term> {
+    match self.phase.socket() {
+      Some(socket) => socket.term(),
+      None => self
+        .phase
+        .exchange()
+        .filter(|exchange| !exchange.outlives_expiry)?
+        .bound()?
+        .term(),
+    }
+  }
+
+  /// Acts on the expiry of that principal, if it has come by either clock. Answers whether it did.
+  pub(crate) fn expire_credential(&mut self) -> bool {
+    let now = self.clock.now();
+    let has_expired = self.expiring().is_some_and(|term| term.over(now));
+    if has_expired {
+      self.credential_ended(Cause::Expired);
+    }
+    has_expired
+  }
+}

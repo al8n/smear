@@ -134,7 +134,7 @@ pub use error::{SchemaError, SchemaErrorKind, SchemaErrors};
 pub use repr::{
   ConstKind, DefaultChildren, DefaultKind, DefaultNode, DefaultValue, Deprecation, DirectiveDef,
   DirectiveLocation, DirectiveLocations, DirectiveMeta, EnumValueMeta, FieldDef, FieldMeta,
-  InputValueDef, InputValueMeta, MAX_DIRECTIVE_ARGUMENTS, MAX_FIELD_ARGUMENTS, MAX_SYMBOLS,
-  MAX_WRAPPERS, NameIndex, PackedType, Range32, RootOperation, Schema, Sym, Text, TypeDef,
-  TypeFlags, TypeId, TypeKind, TypeMeta, TypeRef, is_name, is_name_tail, is_reserved,
+  FieldRow, InputValueDef, InputValueMeta, MAX_DIRECTIVE_ARGUMENTS, MAX_FIELD_ARGUMENTS,
+  MAX_SYMBOLS, MAX_WRAPPERS, NameIndex, PackedType, Range32, RootOperation, Schema, Sym, Text,
+  TypeDef, TypeFlags, TypeId, TypeKind, TypeMeta, TypeRef, is_name, is_name_tail, is_reserved,
 };
