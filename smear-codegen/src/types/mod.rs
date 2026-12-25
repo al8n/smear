@@ -4,8 +4,8 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
-  ApplicationId, Cx, Def, DefId, DefKind, Diagnostic, Member, Model, NamedTy, Namespace, Origin,
-  Primitive, Resolution, TyId, TyKind, TypeExprId, TypeExprKind, ValueKind,
+  ApplicationId, Cx, Def, DefId, DefKind, Diagnostic, Member, MemberKind, Model, ModuleId, NamedTy,
+  Namespace, Origin, Primitive, Resolution, TyId, TyKind, TypeExprId, TypeExprKind, ValueKind,
 };
 use syn::{Path, Type, ext::IdentExt, parse_quote};
 use tokora::diagnostic::Location;
@@ -578,8 +578,9 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
         return None;
       }
 
-      // An interface stores nothing: its getter lends a trait object, and no `Box`.
-      let of_interface = owner.kind() == DefKind::Interface;
+      // An interface stores no field: its getter lends a trait object, and no `Box`. An argument of one is
+      // stored, in the struct of the field's arguments.
+      let of_interface = owner.kind() == DefKind::Interface && member.kind() == MemberKind::Field;
       let heap = !of_interface && wrap::has_heap(model, member);
 
       // Precedence step 1: the position's own `@repr(lang: "rust", type: …)`.

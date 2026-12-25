@@ -5,7 +5,9 @@ use quote::format_ident;
 use smear_compiler::graphqlx::{Tier, schema};
 use syn::{Ident, Path, parse_quote};
 
-use super::{BaseForm, BaseNames, CodegenOptions, Derives, InterfaceOptions, TypeFacts, fill};
+use super::{
+  ArgumentOptions, BaseForm, BaseNames, CodegenOptions, Derives, InterfaceOptions, TypeFacts, fill,
+};
 use crate::{
   Base, Generator,
   test_support::{analyze_with_base, generate},
@@ -27,6 +29,7 @@ fn defaults_are_the_designs() {
   let vitrina: Path = parse_quote!(::vitrina);
   assert_eq!(options.vitrina(), vitrina);
   assert_eq!(options.tier(), None);
+  assert_eq!(options.arguments(), None);
   assert!(options.waived().is_empty());
 
   let names = options.base_names();
@@ -275,7 +278,14 @@ fn a_suffix_ends_a_rust_name() {
       catch_unwind(|| InterfaceOptions::new().with_ext_suffix(suffix)).is_err(),
       "{suffix:?}"
     );
+    assert!(
+      catch_unwind(|| ArgumentOptions::new().with_suffix(suffix)).is_err(),
+      "{suffix:?}"
+    );
   }
+  assert_eq!(ArgumentOptions::new().suffix(), "Args");
+  let arguments = ArgumentOptions::new().with_suffix("Input");
+  assert_eq!(arguments.suffix(), "Input");
 }
 
 /// The file `schema` generates under `options`.

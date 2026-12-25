@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 
 use smear_codegen::{
-  Base, CodegenOptions, SerdeOptions,
+  ArgumentOptions, Base, CodegenOptions, SerdeOptions,
   build::Schema,
   graphqlx::{Layout, Limits, Options, Package, SourceFile, Tier, schema},
   quote::ToTokens,
@@ -652,6 +652,32 @@ fn generic_interfaces() {
     assert_eq!(
       traits,
       expected.map(|(name, params)| (String::from(name), params))
+    );
+  });
+}
+
+#[test]
+fn arguments() {
+  let options = CodegenOptions::new().with_arguments(Some(ArgumentOptions::new()));
+  case("arguments", options, |file| {
+    let structs: Vec<String> = app_module(file)
+      .iter()
+      .filter_map(|item| match item {
+        syn::Item::Struct(item) => Some(item.ident.to_string()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      structs,
+      [
+        "Range",
+        "NodeRelatedArgs",
+        "User",
+        "UserRelatedArgs",
+        "UserOrdersArgs",
+        "Query",
+        "QueryUserArgs"
+      ]
     );
   });
 }

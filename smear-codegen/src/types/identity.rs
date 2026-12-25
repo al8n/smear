@@ -137,6 +137,22 @@ impl Identity {
           collector.walk_lower(rt.lower());
         }
       }
+      for &field in outline.arguments(def_id) {
+        for argument in outline.arguments_of(field) {
+          #[cfg(test)]
+          crate::steps::tick();
+          if let Some(rt) = field_types.get(argument) {
+            collector.walk_lower(rt.lower());
+          }
+        }
+      }
+      if let Some(rt) = constant_types.get(&def_id) {
+        collector.walk_lower(rt.lower());
+      }
+      // It may be the one place that names a type.
+      if let Some(Ok(rt)) = aliases.get(&def_id) {
+        collector.walk_lower(rt.lower());
+      }
       for member in def.union_members() {
         if let Some(rt) = union_types.get(member) {
           collector.walk_lower(rt.lower());
