@@ -16,6 +16,7 @@
 //!       alias's aliased type;
 //!    3. its applications, every contribution's in order;
 //!    4. its direct members, in id order;
+//!    5. its own default;
 //! 2. each member: its type; its default; its applications; then, for a field, each argument the
 //!    same way;
 //! 3. each application: itself; its type arguments; then each argument's value, its arguments in
@@ -530,6 +531,9 @@ fn walk(model: &Model) {
       for argument in field.arguments {
         cursor.member(model, argument);
       }
+    }
+    if let Some(default) = def.default {
+      cursor.value(model, default);
     }
   }
   for root in model.schema.roots.iter().flatten() {

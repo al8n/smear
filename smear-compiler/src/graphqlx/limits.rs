@@ -512,6 +512,28 @@ impl Limits {
   /// (d × 3322 / 32000 + 2)` steps for `d` digits, its chunks of nine digits times the 32-bit limbs
   /// of its value.
   ///
+  /// A constant is a step, whatever its value writes: its written values are not steps. So is each
+  /// default its value leaves out, each required field it is found to leave out, and each level of
+  /// list a lone value stands for, in its value and in a default it leaves out; and each part of
+  /// its value the first time it is read at another type than its own. What its value leaves out is
+  /// paid twice, once for its value and once for its own rows. A use of it pays for the rows it
+  /// makes beyond the one that is written, and a set or a map for the text of the constants it
+  /// names, a step for each 64 bytes of each distinct one. A constant this bound stops has no
+  /// value: it is `resource-limit` where its own rows meet the bound, or else at its name, and a
+  /// use of it is unresolved with nothing more said.
+  ///
+  /// In an output field's default, or a definition's own, each field an object literal leaves out
+  /// is a step each time the literal is read, against the type it is written with or another: once
+  /// where it is written, and once where a type's default needs it. So is each node of such a
+  /// default read against another type than the one it is written with, and each field of a generic
+  /// definition read at an instantiation to say whether the type has a default. So is each step of
+  /// telling whether an object type implements the interface a value of it stands for, told once
+  /// for the two; the object that an interface's value writes whole, one value more than is
+  /// written; and the default of a generic interface, read at an instantiation. A value there whose
+  /// default cannot be asked for within this bound is `resource-limit`, once; and so is the first
+  /// type whose answer cannot be known, where the type is written first or at its definition's
+  /// name, each type not answered from there on having none.
+  ///
   /// Nothing else takes a step, and [`max_source_bytes`](Self::max_source_bytes) bounds the rest of
   /// the work on what is written: a hexadecimal, octal or binary integer converts in one pass, and
   /// a decimal literal read as a float takes time linear in its length, the parser reading at most

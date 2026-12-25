@@ -268,6 +268,14 @@ pub(crate) struct RawTree {
   pub(crate) root: u32,
   pub(crate) source: u32,
   pub(crate) module: ModuleId,
+  /// Whether it stands where a value leans on types' defaults: an output field's default, or a
+  /// definition's own. There, at any depth, an object literal may be of an object type, and a field
+  /// it leaves out is the field's own default or else its type's. Anywhere else GraphQL's rules
+  /// hold.
+  pub(crate) leans: bool,
+  /// The definition whose type parameters are in scope where it is written: `None` for one the
+  /// schema's applications write.
+  pub(crate) owner: Option<DefId>,
 }
 
 /// One argument an application writes that its directive declares.
@@ -326,6 +334,10 @@ pub(crate) struct RawValues<'p> {
   pub(crate) leans: bool,
   /// Each member's default, by the member: what the walk of the members looks a default up by.
   pub(crate) defaults: BTreeMap<MemberId, u32>,
+  /// Each definition's own default, by the definition: a scalar's, an enum's or an interface's.
+  pub(crate) def_defaults: BTreeMap<DefId, u32>,
+  /// Each constant's value tree, in `DefId` order.
+  pub(crate) constants: Vec<(DefId, u32)>,
   /// Every argument the applications write, in the order lowering appends them: application by
   /// application in id order, and each one's in the order of its directive's arguments, an
   /// argument written twice twice, in written order.
@@ -360,6 +372,8 @@ impl<'p> RawValues<'p> {
       trees: Vec::new(),
       leans: false,
       defaults: BTreeMap::new(),
+      def_defaults: BTreeMap::new(),
+      constants: Vec::new(),
       arguments: Vec::new(),
       texts,
       budget: Counter::new(max_values),
