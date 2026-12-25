@@ -3,8 +3,8 @@
 //!
 //! The committed form (e.g. [`at`], [`ident`], [`keyword_exact`]) takes the token and errors on
 //! anything else; the declining form (e.g. [`try_at`], [`try_ident`],
-//! [`try_keyword_exact`]) consumes it only when it is next and otherwise declines
-//! without touching the input.
+//! [`try_keyword_exact`]) takes it if it is next and declines otherwise. A token that is not the
+//! one asked for stays where it stands, with either form: whoever recovers finds it there.
 //!
 //! [`typed_keyword_atom`](crate::typed_keyword_atom) turns a spelling into a committed/declining
 //! atom pair that maps the matched keyword onto a dialect's typed keyword node; the macro
@@ -118,18 +118,19 @@ where
   Ok(is_ident.then(|| Ident::new(inp.take(), text)))
 }
 
-/// Takes the token that is not what was asked for, and refuses it, or the end of the source.
+/// The error for the next token, which is not what was asked for, or for the end of the source. The
+/// token stays.
 #[cold]
 fn refuse_next<'inp, C>(inp: &mut Input<'inp, C>) -> FailureOf<'inp, C>
 where
   C: Context<'inp>,
   C::Error: From<UnexpectedTokenOf<'inp, C>> + From<UnexpectedEndOf<'inp, C>>,
 {
-  match inp.next() {
-    Ok(Some(token)) => {
-      let refused: UnexpectedTokenOf<'inp, C> = UnexpectedToken::of(token.span);
-      Failure::new(refused.with_found(token.data))
-    }
+  let refused = inp.peek_head_map(|token| -> UnexpectedTokenOf<'inp, C> {
+    UnexpectedToken::of(token.span.clone()).with_found(token.data.clone())
+  });
+  match refused {
+    Ok(Some(refused)) => Failure::new(refused),
     Ok(None) => {
       let end: UnexpectedEndOf<'inp, C> =
         UnexpectedEot::maybe_expected_of(inp.offset(), None, TokenHint, None);
@@ -139,7 +140,7 @@ where
   }
 }
 
-/// Commits to an identifier; errors on anything else.
+/// Commits to an identifier; errors on anything else, which stays.
 #[inline]
 pub fn ident<'inp, C>(inp: &mut Input<'inp, C>) -> PResult<'inp, IdentOf<'inp, C>, C>
 where
@@ -182,8 +183,7 @@ where
 /// introduces, so this atom backs both positions.
 ///
 /// Errors on a non-identifier token, end of input, or an identifier spelled
-/// `true`, `false`, or `null` — consuming whatever token is next either way,
-/// exactly like [`ident`]'s commit discipline.
+/// `true`, `false`, or `null`. The token stays then, as it does with [`ident`].
 #[inline]
 pub fn enum_value<'inp, C>(inp: &mut Input<'inp, C>) -> PResult<'inp, IdentOf<'inp, C>, C>
 where
@@ -225,7 +225,7 @@ where
 pub type KeywordOf<'inp, C> =
   tokora::types::Keyword<Token<'inp, C>, Span<'inp, C>, <C as Context<'inp>>::Lang>;
 
-/// Commits to the keyword whose spelling equals `kw`; errors on any other token.
+/// Commits to the keyword whose spelling equals `kw`; errors on any other token, which stays.
 #[inline]
 pub fn keyword_exact<'inp, C>(
   inp: &mut Input<'inp, C>,

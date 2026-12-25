@@ -51,10 +51,7 @@ fn budgeted<'inp, O>(
   src: &'inp str,
   budget: usize,
 ) -> Result<O, GraphqlxErrors<&'inp str>> {
-  let limits = Limits {
-    items: budget,
-    ..Limits::DEFAULT
-  };
+  let limits = Limits::DEFAULT.with_items(budget);
   let state = SyntacticState::default();
   parse::parse_with::<Vx<'inp>, _>(f, src, state, Verbose::default(), limits)
     .0

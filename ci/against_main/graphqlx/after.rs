@@ -56,7 +56,7 @@ macro_rules! doors {
           Err(errors) => format!("{errors:?}"),
         };
       }
-      let items = Limits { items: $q.items, ..Limits::DEFAULT };
+      let items = Limits::DEFAULT.with_items($q.items);
       if $q.collects {
         let ((said, next), emitter) = {
           let mut next = String::new();

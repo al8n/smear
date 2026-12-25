@@ -1517,10 +1517,7 @@ fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
     src: &'inp str,
     items: usize,
   ) -> (O, Vec<(SimpleSpan, SyntaxErrorKind)>) {
-    let limits = Limits {
-      items,
-      ..Limits::DEFAULT
-    };
+    let limits = Limits::DEFAULT.with_items(items);
     let state = SyntacticLimits::new();
     let (out, emitter) = parse_with::<Vx<'inp>, _>(f, src, state, Verbose::default(), limits);
     let mut recorded = Vec::new();

@@ -18,6 +18,8 @@ All notable changes to Smear are documented in this file.
     `KeywordOf`, take the context where they took a source or a lexer beside it.
     `combinator::{ParseCtx, ErrorOf, ComposableEmitter}` are gone with it. GraphQLx has
     `GraphqlxContext`, `GraphqlxInput` and `GraphqlxError` likewise.
+  - **A committed atom leaves the token that it refuses:** `combinator::{ident, enum_value,
+    keyword_exact}` took it before.
   - **A failure** of a production is the grammar's error or a stop of the input, apart by type:
     `Failure::into_error` makes one of both. A budget of items and a budget of levels are
     `Limits`, handed to the input.

@@ -9,7 +9,7 @@ use smear_lexer::{
   graphqlx::{
     ContextualKeyword, keyword::contextual_keyword, syntactic::SyntacticTokenKind as Kind,
   },
-  tk::{Ahead, Failure, Halt, PResult},
+  tk::PResult,
 };
 use tokora::SimpleSpan;
 
@@ -253,9 +253,8 @@ pub fn where_predicate<'inp, C: GraphqlxContext<'inp>>(
 /// there [`angles_end_the_clause`] decides. Any other pair ends the clause, which has no terminator
 /// of its own.
 ///
-/// The second token is looked at only behind one that may head a predicate. A look tells nothing and
-/// takes nothing, so a token behind the clause's end is read by what reads there. For a stop of the
-/// lexer's at the second token the answer is yes: the predicate comes to it, and it is told there.
+/// The second token is looked at only behind one that may head a predicate. A look takes nothing, so a
+/// token behind the clause's end is read by what reads there.
 fn goes_on_with_a_predicate<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
   place: Place,
@@ -270,11 +269,7 @@ fn goes_on_with_a_predicate<'inp, C: GraphqlxContext<'inp>>(
   ) {
     return Ok(false);
   }
-  let second = match inp.kinds::<2>() {
-    Ok([_, second]) => second,
-    Err(Failure::Halt(Halt::Lexer { .. })) => return Ok(true),
-    Err(failure) => return Err(failure),
-  };
+  let [_, second] = inp.kinds::<2>()?;
   Ok(match (first, second) {
     (_, Some(Kind::PathSeparator)) | (Kind::Identifier, Some(Kind::Colon)) => true,
     (Kind::Identifier, Some(Kind::LAngle)) => {
@@ -294,44 +289,34 @@ fn goes_on_with_a_predicate<'inp, C: GraphqlxContext<'inp>>(
 /// source, stands in no type's arguments, and the item starts there. The lossless layer's
 /// `where_goes_on` reads the same tokens the same way, so both layers decide a predicate behind an
 /// item's keyword alike, and report the same first error.
-///
-/// A stop of the lexer's is no token and no end of the source: the answer is `false`, and the
-/// predicate read behind meets the stop where it stands and tells it. Every other stop is the look's
-/// answer as well.
 fn angles_end_the_clause<'inp, C: GraphqlxContext<'inp>>(
   inp: &mut GraphqlxInput<'inp, C>,
 ) -> PResult<'inp, bool, C> {
-  fn look<'inp, C: GraphqlxContext<'inp>>(mut ahead: Ahead<'_, 'inp, C>) -> PResult<'inp, bool, C> {
-    // The name at the head.
-    ahead.next()?;
-    let mut open = 0usize;
-    while let Some(kind) = ahead.next()? {
-      match kind {
-        Kind::LAngle => open += 1,
-        Kind::RAngle => {
-          open = open.saturating_sub(1);
-          if open == 0 {
-            return Ok(ahead.next()? != Some(Kind::Colon));
-          }
+  let mut ahead = inp.ahead();
+  // The name at the head.
+  ahead.next()?;
+  let mut open = 0usize;
+  while let Some(kind) = ahead.next()? {
+    match kind {
+      Kind::LAngle => open += 1,
+      Kind::RAngle => {
+        open = open.saturating_sub(1);
+        if open == 0 {
+          return Ok(ahead.next()? != Some(Kind::Colon));
         }
-        Kind::Identifier
-        | Kind::PathSeparator
-        | Kind::Tilde
-        | Kind::DotDot
-        | Kind::Caret
-        | Kind::LBracket
-        | Kind::RBracket
-        | Kind::Bang => {}
-        _ => break,
       }
+      Kind::Identifier
+      | Kind::PathSeparator
+      | Kind::Tilde
+      | Kind::DotDot
+      | Kind::Caret
+      | Kind::LBracket
+      | Kind::RBracket
+      | Kind::Bang => {}
+      _ => break,
     }
-    Ok(true)
   }
-
-  match look(inp.ahead()) {
-    Err(Failure::Halt(Halt::Lexer { .. })) => Ok(false),
-    answer => answer,
-  }
+  Ok(true)
 }
 
 /// Parses the predicates of a `where` clause whose keyword, taken already, is at `start`. `place`

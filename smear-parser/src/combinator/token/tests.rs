@@ -865,6 +865,49 @@ fn keyword_exact_errors_on_empty_input() {
   );
 }
 
+/// What an atom refuses stays where it stands, so whoever recovers finds it there: a mark, a reserved
+/// word, and another keyword.
+#[cfg(feature = "graphql")]
+#[test]
+fn a_committed_atom_leaves_the_token_that_it_refuses() {
+  drive_all!(
+    Fatal,
+    |inp| {
+      let refused = ident(inp).is_err();
+      Ok((refused, inp.next()?.map(|token| token.span)))
+    },
+    "{",
+    |out: Result<(bool, Option<SimpleSpan>), TestError>| assert!(matches!(
+      out,
+      Ok((true, Some(span))) if span == SimpleSpan::new(0, 1)
+    ))
+  );
+  drive_all!(
+    Fatal,
+    |inp| {
+      let refused = enum_value(inp).is_err();
+      Ok((refused, inp.next()?.map(|token| token.span)))
+    },
+    "true",
+    |out: Result<(bool, Option<SimpleSpan>), TestError>| assert!(matches!(
+      out,
+      Ok((true, Some(span))) if span == SimpleSpan::new(0, 4)
+    ))
+  );
+  drive_all!(
+    Fatal,
+    |inp| {
+      let refused = keyword_exact(inp, "on").is_err();
+      Ok((refused, inp.next()?.map(|token| token.span)))
+    },
+    "type",
+    |out: Result<(bool, Option<SimpleSpan>), TestError>| assert!(matches!(
+      out,
+      Ok((true, Some(span))) if span == SimpleSpan::new(0, 4)
+    ))
+  );
+}
+
 #[cfg(feature = "graphql")]
 #[test]
 fn try_keyword_exact_accepts_on() {
