@@ -2246,6 +2246,7 @@ where
   ///
   /// Draft §6.4.1 runs *here*, before the request is handed out, so an argument the specification
   /// rejects becomes a field error and its field is never offered at all.
+  #[inline]
   pub fn poll_resolve(&mut self, ctx: &mut V) -> Option<FieldRequest<'_, 'h, S, V::Value, H>> {
     let (holder, state) = self.split();
     state.on_entry();
@@ -2386,6 +2387,7 @@ where
   /// A serialised leaf is released the same way its resolved value is: draft §6.4.3 step 4 moves
   /// the resolver's value into [`Values::coerce_leaf`](super::Values::coerce_leaf), and the value
   /// that comes back is what the position then owns.
+  #[inline]
   pub fn handle_resolved(&mut self, ctx: &mut V, id: ReqId, value: V::Value) {
     let (holder, state) = self.split();
     state.on_entry();
@@ -2743,6 +2745,7 @@ where
   /// outstanding work that is in neither the ready chain nor the in-flight table — draft §6.2.2
   /// keeps them off both on purpose. A response delivered over them would be missing a field the
   /// document asked for, with no error to say so, so this releases the next one before it decides.
+  #[inline]
   pub fn poll_response(&mut self) -> Option<Response<'_, V::Value>> {
     let (holder, state) = self.split();
     state.on_entry();
@@ -2927,6 +2930,7 @@ where
   /// Two ways, both handing the event back — see [`SourceEventError`]. A source event is the
   /// driver's own value and may be a handle, so a refusal that dropped it would have done more than
   /// refuse.
+  #[inline]
   pub fn handle_source_event(
     &mut self,
     ctx: &mut V,
@@ -3385,6 +3389,7 @@ where
   /// [`has_ready_response`](Self::has_ready_response). Those take `&self` and cannot pop, so
   /// without this each of them would step over the same discarded slots on every call. Every slot
   /// is popped once, so the steps here are the ones the next poll no longer takes.
+  #[inline]
   pub(crate) fn settle_ready(&mut self) {
     let (_, state) = self.split();
     state.on_entry();
@@ -3395,6 +3400,7 @@ where
   /// Releases every driver value and extension retained by a delivered response while preserving
   /// `phase` (so an idle streaming subscription continues accepting source events) and advancing
   /// `epoch` (so late answers for the retired execution remain stale).
+  #[inline]
   pub(crate) fn retire_delivered_response(&mut self) {
     let (_, state) = self.split();
     state.on_entry();
@@ -3565,6 +3571,7 @@ where
   ///
   /// The caller has already `reset`, which is what makes each event pay the same ceilings as the
   /// first. See [`handle_source_event`](Executor::handle_source_event).
+  #[inline]
   fn root_selection_set<'r>(
     &mut self,
     holder: &'r H,
@@ -3621,6 +3628,7 @@ where
   /// recurse, they become ready slots and come back through `poll_resolve`. That is what keeps a
   /// deeply nested query from being a deeply nested call stack, which is the property a Sans-I/O
   /// machine is supposed to have.
+  #[inline]
   fn complete<'r>(&mut self, holder: &'r H, ctx: &mut V, slot: u32, ty: PackedType, value: V::Value)
   where
     'h: 'r,
@@ -3890,6 +3898,7 @@ where
   }
 
   /// Draft §6.3 over one already-loaded selection set, without staging through `scratch_sets`.
+  #[inline]
   fn expand_set<'r>(
     &mut self,
     holder: &'r H,
@@ -3933,6 +3942,7 @@ where
   }
 
   /// Draft §6.3 directly over the sub-selection sets of a merged field group.
+  #[inline]
   fn expand_merged<'r>(
     &mut self,
     holder: &'r H,
@@ -4991,6 +5001,7 @@ where
   }
 
   /// Returns whether the slot, or any ancestor, has been discarded.
+  #[inline]
   fn discarded(&self, slot: u32) -> bool {
     let mut cursor = slot;
     while cursor != NONE {
@@ -5045,6 +5056,7 @@ where
   /// the table it paid for. `a_second_operation_charges_what_the_first_did` is the general gate for
   /// the class, and it reads all four cumulative ceilings — see `collect::Visits` for what that
   /// covers and, precisely, what it does not.
+  #[inline]
   fn reset(&mut self) {
     self.slots.clear();
     // A fact about the population above, so it dies with it. A subscription event that inherited
@@ -5380,6 +5392,7 @@ where
   /// source field with **no arguments** and no way to tell that from a field that has none, and the
   /// driver would resolve the wrong event stream.
   /// `a_call_in_while_creating_keeps_the_source_field_arguments` is the gate.
+  #[inline]
   fn on_entry(&mut self) {
     self.settle_deferred();
     if !matches!(
@@ -5397,6 +5410,7 @@ where
   ///
   /// Total by construction: if the parked slot was discarded in between, its state is already
   /// `Null` and there is nothing left to release.
+  #[inline]
   fn settle_deferred(&mut self) {
     let slot = self.deferred;
     if slot != NONE {
@@ -5409,6 +5423,7 @@ where
   ///
   /// The transition **is** the release — `Expanded` holds no `V` — which is why there is no
   /// `release_object` to forget to call. Writing the state is the whole operation.
+  #[inline]
   fn expire(&mut self, slot: u32) {
     if matches!(self.slots[slot as usize].state, State::Object(_)) {
       self.slots[slot as usize].state = State::Expanded;
@@ -5420,6 +5435,7 @@ where
   /// `deferred` is false when the caller still holds a borrow of the value — the offer path — and
   /// true when it does not. Decrement-if-`Object` makes it total: a parent discarded by the very
   /// propagation that removed this child is already `Null` and has nothing to account.
+  #[inline]
   fn child_departed(&mut self, parent: u32, defer: bool) {
     let State::Object(PendingObject { pending, .. }) = &mut self.slots[parent as usize].state
     else {
@@ -5561,6 +5577,7 @@ where
   /// `mutation { a: m { nested } b: m { nested } }` upstream's resolver order is `a`, `nested(a)`,
   /// `b`, `nested(b)`. Releasing on the answer alone would run `b`'s side effect while `a`'s
   /// sub-selection was still resolving.
+  #[inline]
   fn release_serial(&mut self) {
     if self.serial_next == NONE {
       return;
@@ -5586,6 +5603,7 @@ where
     }
   }
 
+  #[inline]
   fn enqueue(&mut self, slot: u32) {
     self.slots[slot as usize].next_ready = NONE;
     if self.ready_tail == NONE {
@@ -5596,6 +5614,7 @@ where
     self.ready_tail = slot;
   }
 
+  #[inline]
   fn pop_ready(&mut self) -> Option<u32> {
     let head = self.ready_head;
     if head == NONE {
@@ -5615,6 +5634,7 @@ where
   /// The whole of [`poll_response`](Executor::poll_response) after its discharge, and of the
   /// owned executor's twin that lends the source text beside it. `holder` is a separate borrow so
   /// that the twin can read the text from it while the response is out.
+  #[inline]
   fn finished_response<'r>(&'r mut self, holder: &'r H) -> Option<Response<'r, V::Value>>
   where
     'h: 'r,
@@ -5695,12 +5715,14 @@ where
   }
 
   /// Pops discarded slots off the head of the ready chain, so an empty chain means "no live work".
+  #[inline]
   fn drain_ready(&mut self) {
     while self.ready_head != NONE && self.discarded(self.ready_head) {
       self.pop_ready();
     }
   }
 
+  #[inline]
   fn acquire(&mut self, slot: u32) -> ReqId {
     self.live += 1;
     if self.free != NONE {
@@ -5731,6 +5753,7 @@ where
   }
 
   /// Retires a live request, returning the slot it was for, or `None` when the id is stale.
+  #[inline]
   fn release(&mut self, id: ReqId) -> Option<u32> {
     // The epoch first, because it is the only one of the three tags that survives `reset`: after a
     // restart the slab is empty and an id from the operation before matches by index and
@@ -5773,6 +5796,7 @@ where
     }
   }
 
+  #[inline]
   fn release_entry(&mut self, index: u32) {
     let entry = &mut self.inflight[index as usize];
     entry.generation = entry.generation.wrapping_add(1);
@@ -5781,11 +5805,13 @@ where
   }
 
   /// Returns the type and the field's row that a message's `Type.field` names this position by.
+  #[inline]
   fn owner(&self, slot: u32) -> (TypeId, FieldRow) {
     let meta = &self.meta[slot as usize];
     (meta.parent_type, meta.field_row)
   }
 
+  #[inline]
   fn leaf<'r>(schema: &'r Schema, base: TypeId, kind: TypeKind) -> Leaf<'r> {
     let name = schema.name(schema.type_def(base).name());
     if kind == TypeKind::Enum {

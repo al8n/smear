@@ -1951,6 +1951,7 @@ where
 /// [`Schema::is_possible_object`] is one bitset test and already answers the object, interface and
 /// union cases the specification spells out separately — the same word the validator's draft
 /// 5.5.2.3 reads.
+#[inline]
 fn applies(schema: &Schema, condition: &[u8], object_type: TypeId) -> bool {
   let Some(sym) = schema.sym(condition) else {
     return false;
@@ -2001,6 +2002,7 @@ fn applies(schema: &Schema, condition: &[u8], object_type: TypeId) -> bool {
 /// It also retires the [`u32::MAX`] saturation this charge used to need. A length that does not
 /// fit the counter is a length the counter has stopped tracking, and one unit at a time never
 /// reaches for a number it cannot spell. al8n/smear#198.
+#[inline]
 fn included<'a, S, V>(
   directives: Option<&'a Directives<S>>,
   ctx: &mut V,
@@ -2416,6 +2418,7 @@ pub(super) fn metered_eq(left: &[u8], right: &[u8], visits: &mut Visits) -> Comp
 /// non-`Boolean` variable at the `Boolean!` location — or a driver whose §6.1 did not coerce, so
 /// no conforming request can tell the two apart; and of the two answers only this one is safe
 /// under both senses.
+#[inline]
 fn condition_is_true<'a, S, V>(
   directive: &'a Directive<S>,
   ctx: &mut V,
