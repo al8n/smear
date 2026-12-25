@@ -12,7 +12,8 @@
 //!
 //! 1. each definition, in id order:
 //!    1. each type parameter's default, then each bound's interface;
-//!    2. its `implements` entries, then its union members, every contribution's in order;
+//!    2. its `implements` entries, then its union members, every contribution's in order, then an
+//!       alias's aliased type;
 //!    3. its applications, every contribution's in order;
 //!    4. its direct members, in id order;
 //! 2. each member: its type; its default; its applications; then, for a field, each argument the

@@ -20,7 +20,8 @@
 //! What each written instantiation derives through the definitions that do not grow is the
 //! `closure`, which coercion builds once its walk has ended, paying for its rebuilds from
 //! `Limits::max_value_steps`, and keeps here for the implementation check, which judges the same
-//! derived instantiations and reports them at the same written occurrences.
+//! derived instantiations and reports them at the same written occurrences. What the occurrences of
+//! type aliases make, which coercion lists before its walk, is kept here for it too.
 //!
 //! Every phase that shares these services says a `resource-limit` once for each written occurrence
 //! and kind of limit, whichever phase or path meets it there first, as `say_limit` keeps them: each
@@ -195,6 +196,19 @@ pub(crate) struct Types {
   pub(crate) derived: Derived,
   /// What each written instantiation derives: built by coercion, read by the implementation check.
   pub(crate) closure: closure::Closure,
+  /// The unions flattened, each once, whichever phase asked first.
+  flats: Flats,
+  /// What the occurrences of type aliases make: listed by coercion, taken by the implementation
+  /// check.
+  pub(crate) expansions: Expansions,
+  /// The instantiations that bare paths make where they stand for an interface's value or a union's:
+  /// written there, though no occurrence of the table is.
+  pub(crate) path_types: Vec<PathType>,
+  /// Those paths.
+  pub(crate) path_uses: Vec<PathUse>,
+  /// What instantiation built types with, for coercion to go on with: left by the one, and taken by
+  /// the other.
+  pub(crate) bare_aliases: Option<crate::graphqlx::instantiate::BareAliases>,
   /// Each `resource-limit` reported, by where it is and its kind: one is said for each written
   /// occurrence and kind, whichever phase meets it there first, and whichever path, a written type,
   /// its bounds, a value, a copy, the closure or a comparison.

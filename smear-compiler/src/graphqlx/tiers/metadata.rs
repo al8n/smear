@@ -20,15 +20,17 @@
 //! # The two closures
 //!
 //! A definition's occurrences are the types its contributions write, every contribution's: each
-//! direct member's type, each field's arguments' after the field's; each union member; each
-//! `implements` entry; each type parameter's default; and each bound's interface. Its
-//! applications' type arguments are roots, and no value is an occurrence. Each is read by its
-//! complete type, so an alias is its expansion and the slots it leaves to defaults are filled. An
-//! occurrence with no type, or with the unresolved type, names nothing: it lies within a phase's
-//! error.
+//! direct member's type, each field's arguments' after the field's; each union member; a type
+//! alias's aliased type; each `implements` entry; each type parameter's default; and each bound's
+//! interface. Its applications' type arguments are roots, and no value is an occurrence. Each is
+//! read by its complete type, so an alias is its expansion and the slots it leaves to defaults are
+//! filled. An occurrence names each type alias it writes too, at any depth, and what each argument
+//! it writes to one names by its own complete type, whether the expansion keeps the argument or
+//! discards it. An occurrence with no type, or with the unresolved type, names nothing by its type:
+//! it lies within a phase's error.
 //!
-//! What metadata reaches, `reached`, is the least set that holds each scalar, enum and input
-//! object a supplied package defines that a root names, and what each such definition's
+//! What metadata reaches, `reached`, is the least set that holds each scalar, enum, input object
+//! and type alias a supplied package defines that a root names, and what each such definition's
 //! occurrences name in turn. A list names what its element names, and a named type its definition
 //! and what each of its arguments names, whatever its definition's kind. An object, an interface,
 //! a union or a directive is never held, and its occurrences are not read from here: an object can
@@ -37,19 +39,19 @@
 //! and `Sized<In>`, a bound's interface, both name `In`.
 //!
 //! What is used outside metadata, `runtime`, starts from every definition but a type-system
-//! directive and those `reached` holds, chosen by its kind: a scalar, an enum or an input object
-//! `reached` does not hold, every object, interface and union, and every executable directive.
-//! It starts from the schema's written roots too. Each such definition's occurrences are read,
-//! and a type names every definition in its tree, through every list and every type argument,
+//! directive and those `reached` holds, chosen by its kind: a scalar, an enum, an input object or a
+//! type alias `reached` does not hold, every object, interface and union, and every executable
+//! directive. It starts from the schema's written roots too. Each such definition's occurrences are
+//! read, and a type names every definition in its tree, through every list and every type argument,
 //! whatever the definition's kind: a definition of `reached` so named joins `runtime`, and its own
 //! occurrences are read in turn, first in, first out.
 //!
 //! An executable directive's own type parameter that one of its arguments' types holds, directly,
 //! in a list or as an argument of a named type, is filled by the operations that apply it, which a
 //! schema cannot know, and its bounds do not narrow what they choose: met there, it makes every
-//! definition `reached` holds runtime, each entered at that occurrence. A parameter only its
-//! defaults or its bounds name receives no value at run time, and a parameter of any other
-//! definition is filled by the schema's own types.
+//! definition `reached` holds runtime, each entered at that occurrence. A parameter named only by
+//! its defaults, by its bounds or by an argument a type alias's expansion discards receives no
+//! value at run time, and a parameter of any other definition is filled by the schema's own types.
 //!
 //! A definition is metadata when `reached` holds it and `runtime` does not, and the tier rule
 //! judges nothing within it. A definition both reach is judged. A value names nothing either way:
@@ -91,10 +93,11 @@
 //! meets: one look at each definition. Each closure reads each definition's occurrences at most
 //! once, but that `runtime` reads an executable directive's arguments' types twice: first as the
 //! directive's own, then with the rest of its occurrences, when each is a type walked already and
-//! costs one look. The work is linear in the definitions, their occurrences, the applications and
-//! the type arguments they write, the types and their arguments; nothing recurses, nothing is
-//! interned and nothing is reported. When `reached` holds nothing, `runtime` is not walked. Both
-//! are least sets, so the answer depends on no order.
+//! costs one look, and when what it writes to a type alias is followed. The work is linear in the
+//! definitions, their occurrences, the applications and the type arguments they write, the types
+//! and their arguments; nothing recurses, nothing is interned and nothing is reported. When
+//! `reached` holds nothing, `runtime` is not walked. Both are least sets, so the answer depends on
+//! no order.
 
 use std::{vec, vec::Vec};
 

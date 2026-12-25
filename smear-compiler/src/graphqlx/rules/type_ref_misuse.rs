@@ -48,8 +48,10 @@
 //! The rule reads the public model, the public `Application::ty` among it: an application's
 //! complete type, its directive's instantiation. Through `Nesting` it reads the public
 //! `TypeExpr::written_args`, to tell which occurrences of a tree are above another. Through
-//! `positions::Derived` it reads one crate-private accessor, `Model::type_exprs`: every type
-//! occurrence of the model, whose types are what the program writes.
+//! `positions::Derived` it reads two crate-private accessors: `Model::type_exprs`, every type
+//! occurrence of the model, whose types are what the program writes, and
+//! `Model::type_param_default`, the default of a type alias's parameter, which says who writes what
+//! the alias's occurrences expand to.
 
 use std::{collections::BTreeMap, format};
 

@@ -11,7 +11,8 @@
 //! type, other than a bare parameter, that a followed position writes, that an application written
 //! there has, or that such a type holds: each written occurrence's own type is entered, since a
 //! collection's key or element is non-null in its holder's type and so is not the type of the
-//! occurrence that writes it. Its edges:
+//! occurrence that writes it, but for one written as an argument of a type alias, whose expansion
+//! holds what it keeps of that argument. Its edges:
 //!
 //! - for a named type and each of its open arguments, an edge from the argument into the named
 //!   definition's parameter at that position, which grows unless the argument is a bare parameter;

@@ -137,7 +137,10 @@ use crate::graphqlx::{
   code::schema,
   diagnostic::{DefName, Diagnostic, Excerpt, Message},
   id::{ApplicationId, DefId, MemberId, PoolRange, Sym, TyId, TypeExprId, dense},
-  model::{Applied, DefKind, Occurrence, Resolution, Shape, Written, WrittenParam},
+  model::{
+    Applied, DefKind, NamedTy, Occurrence, Resolution, Shape, TyKind, Written, WrittenParam,
+  },
+  positions::{AliasUse, Derived, Expanded, PathName, PathType, PathUse},
   raw::RawTree,
   rules::{Accepted, accepted, accepts_application},
   types::{
@@ -237,7 +240,7 @@ struct Declared {
 
 impl Coercion<'_, '_, '_> {
   /// Builds the closure of derived instantiations, judges what it derives, and keeps it in the type
-  /// services for the implementation check.
+  /// services for the implementation check, with what the occurrences of type aliases make.
   pub(super) fn derived(&mut self) {
     let closure = self.derive_closure();
     self.judge_derived(&closure);
@@ -250,15 +253,32 @@ impl Coercion<'_, '_, '_> {
     let mut closure = Closure::default();
     let mut roots = Roots::default();
     for index in 0..self.builder.type_expr_count() {
-      let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
+      let id = TypeExprId::new(index);
+      let Some(occurrence) = self.builder.occurrence(id) else {
         continue;
       };
       let Some(ty) = occurrence.ty else {
         continue;
       };
       let at = occurrence.location;
-      let written = dense(occurrence.args.len());
-      self.root(&mut closure, &mut roots, at, def, ty, written);
+      match occurrence.written {
+        Written::Named(def) => {
+          let written = dense(occurrence.args.len());
+          self.root(&mut closure, &mut roots, at, def, ty, written);
+        }
+        // Each instantiation it is the first to make, with every argument written: what a default
+        // fills in one is a root of its own, made here or by the occurrence that has it.
+        Written::Alias(_) => {
+          for made in self.expansions.first_at(id) {
+            let Some(Expanded { def, ty, .. }) = self.expansions.get(made) else {
+              break;
+            };
+            let count = dense(self.builder.ty_args(ty).len());
+            self.root(&mut closure, &mut roots, at, def, ty, count);
+          }
+        }
+        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+      }
     }
     for index in 0..self.builder.application_count() {
       let application = ApplicationId::new(index);
@@ -1176,6 +1196,29 @@ impl Coercion<'_, '_, '_> {
     self.owned_counts.contains(&CountKey {
       tree,
       ty: Some(unfit.ty),
+  /// The first instantiation the occurrence `of` makes whose own verdict holds and that `blamed`
+  /// blames for one it derives, with its definition.
+  fn first_blamed(
+    &self,
+    walk: &mut Derived<DefId>,
+    closure: &Closure,
+    blamed: &[Option<Blame>],
+    of: AliasUse,
+  ) -> Option<(TyId, DefId)> {
+    let model = self.builder.so_far();
+    walk.expansion(model, of, |made: TyId| {
+      let TyKind::Named(NamedTy { def, .. }) = model.ty(made).kind() else {
+        return None;
+      };
+      // The closure holds closed instantiations alone, each of which has its nullable form kept.
+      let nullable = self.nullables.get(&made).unwrap_or(&made);
+      let root = closure.find(*nullable)?;
+      blamed.get(root as usize).copied().flatten()?;
+      self
+        .checked
+        .get(nullable)
+        .is_none_or(|verdict: &Checked| matches!(verdict, Checked::Fits))
+        .then_some(def)
     })
   }
 

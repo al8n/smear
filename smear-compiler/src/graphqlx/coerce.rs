@@ -208,11 +208,11 @@
 //!   type arguments, and one whose type a type parameter's default filled, such as the value of a
 //!   map whose value type no argument gives: no occurrence writes its type, and no check reads it.
 //!
-//! Which types occurrences write is read once, before the walk: the nullable form of each closed
-//! instantiation of a generic definition that a supplied package's type occurrence has, as the
-//! check at each instantiation reads them. A literal asks at its first copy that does not fit of
-//! a default that check records, once. Whether a rebuild made a type says only whether a copy
-//! against it is judged.
+//! Which types occurrences write, and which occurrences of type aliases make, is read once, before
+//! the walk: the nullable form of each closed instantiation of a generic definition that a supplied
+//! package's type occurrence has, or makes, as the check at each instantiation reads them. A
+//! literal asks at its first copy that does not fit of a default that check records, once. Whether
+//! a rebuild made a type says only whether a copy against it is judged.
 //!
 //! A copy reports nothing: whether it fits reaches whoever asked for its outermost count. A
 //! default whose copy would hold a copy of itself is not copied, and is judged all the same, by
@@ -246,15 +246,15 @@
 //! verdict, made once for its nullable form and kept: each recorded row in turn, a step paid
 //! before it is asked, its type read under the instantiation's arguments, until one does not
 //! hold: a value whose count, judged there, does not fit, or an argument left out whose type
-//! there is non-null. Each occurrence, or application, of an instantiation whose verdict fails is
-//! reported once: a value with its site code, `invalid-default-value` or
+//! there is non-null. An occurrence of a type alias asks it of each closed instantiation it makes,
+//! and reports the first that fails. Each occurrence, or application, of an instantiation whose
+//! verdict fails is reported once: a value with its site code, `invalid-default-value` or
 //! `invalid-directive-argument-value`, labelled at the value; an argument left out
-//! `missing-required-directive-argument`, labelled at the application that leaves it out and at
-//! the argument. Each one a limit stopped is `resource-limit`. A value stays its definition's
+//! `missing-required-directive-argument`, labelled at the application that leaves it out and at the
+//! argument. Each one a limit stopped is `resource-limit`. A value stays its definition's
 //! `Literal`, and the check makes no row. A count that meets itself is judged by what it reached,
-//! as an exact one is: the cycle is reported where the count meets itself, below, and a value
-//! that does not fit is
-//! reported all the same.
+//! as an exact one is: the cycle is reported where the count meets itself, below, and a value that
+//! does not fit is reported all the same.
 //!
 //! Then the instantiations those written ones derive, through the definitions that do not grow, are
 //! checked the same way, as the `derived` module says: what a copy of a written instantiation
@@ -631,6 +631,7 @@ pub(crate) fn coerce(
     recorded: Vec::new(),
     checked: BTreeMap::new(),
     written: BTreeSet::new(),
+    expansions: Expansions::default(),
     owned_counts: BTreeSet::new(),
     beneath: BTreeMap::new(),
     claimed: BTreeSet::new(),
@@ -1717,11 +1718,14 @@ struct Coercion<'c, 'p, 'x> {
   /// Lazily initialized bare-alias expander for generic aliases used as qualified enum prefixes.
   bare_aliases: Option<crate::graphqlx::instantiate::BareAliases>,
   /// The nullable form of each closed instantiation of a generic definition that a type occurrence
-  /// a supplied package writes has, read before the walk: the types `instantiations` reads at type
-  /// occurrences, checking the rows recorded under each one's definition, when it records any,
-  /// where it is written. A written object literal of one of them leaves a copy that does not fit
-  /// to that check; of any other type it reports the copy itself.
+  /// a supplied package writes has, or, an occurrence of a type alias, makes, read before the walk:
+  /// the types `instantiations` reads at type occurrences, checking the rows recorded under each
+  /// one's definition, when it records any, where it is written. A written object literal of one of
+  /// them leaves a copy that does not fit to that check; of any other type it reports the copy
+  /// itself.
   written: BTreeSet<TyId>,
+  /// What the occurrences of type aliases supplied packages write make, read with `written`.
+  expansions: Expansions,
   /// Each count that does not fit that a report already owns (W:979): the copy a written object
   /// literal reports and each count beneath it that does not fit, as [`claim`](Self::claim) finds
   /// them, and each count beneath the default an application reports. The check of a derived
@@ -1999,10 +2003,12 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// Lists [`Coercion::written`], before the walk: for each type occurrence in id order whose type
   /// is a closed named type of a generic definition, written by a supplied package, that type's
-  /// nullable form. The same types `instantiations` reads at type occurrences, by the same test.
-  /// One look at each occurrence, and one at the nullable form of each distinct non-null type, as
-  /// `instantiation` makes: linear in the occurrences, and paid as the walk over them is, by the
-  /// source that wrote them.
+  /// nullable form; and that of each closed instantiation an occurrence of a type alias makes, as
+  /// [`Coercion::expansions`], listed here, holds them. The same types `instantiations` reads at
+  /// type occurrences, by the same test. One look at each occurrence, and one at the nullable form
+  /// of each distinct non-null type, as `instantiation` makes: linear in the occurrences and in
+  /// what those of type aliases make, and paid as the walk over them is, by the source that wrote
+  /// them.
   fn list_written(&mut self) {
     for index in 0..self.builder.type_expr_count() {
       let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
@@ -2020,6 +2026,16 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       let nullable = self.nullable(ty, def);
       self.written.insert(nullable);
+    }
+    self.expansions = Expansions::of(self.builder.so_far(), self.supplied);
+    for at in 0..self.expansions.len() {
+      let Some(Expanded { def, ty, .. }) = self.expansions.get(at) else {
+        break;
+      };
+      if self.builder.ty_closed(ty) {
+        let nullable = self.nullable(ty, def);
+        self.written.insert(nullable);
+      }
     }
   }
 
@@ -2043,20 +2059,48 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// supplied package writes: every type occurrence of a type in id order, then every application
   /// of a directive in id order. One verdict for each instantiation, both nullnesses sharing it,
   /// is made the first time it is asked and kept, and each occurrence, or application, of one
-  /// whose verdict fails or that a limit stopped is reported once.
+  /// whose verdict fails or that a limit stopped is reported once. So is each closed instantiation
+  /// an occurrence of a type alias makes, which reports the first that fails, in its expansion's
+  /// order.
   fn instantiations(&mut self) {
     if self.recorded.is_empty() {
       return;
     }
+    let mut walk: Derived<(DefId, Checked)> = self.expansions.walk();
+    // Whether something an occurrence of a type alias read so far makes failed: until then, no
+    // such occurrence has anything to report.
+    let mut failed = false;
     for index in 0..self.builder.type_expr_count() {
-      let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
+      let id = TypeExprId::new(index);
+      let Some(occurrence) = self.builder.occurrence(id) else {
         continue;
       };
       let Some(ty) = occurrence.ty else {
         continue;
       };
       let at = occurrence.location;
-      self.instantiation(at, def, ty);
+      match occurrence.written {
+        Written::Named(def) => self.instantiation(at, def, ty),
+        Written::Alias(alias) => {
+          let of = AliasUse {
+            alias,
+            ty,
+            written: dense(occurrence.args.len()),
+          };
+          failed |= self.check_made(id);
+          if !failed || at.source() < self.supplied {
+            continue;
+          }
+          // Each instantiation it makes was judged here, or at the occurrence before it that makes
+          // it first.
+          match self.first_failed(&mut walk, of) {
+            Some((def, Checked::Unfit(unfit))) => self.report_unfit(at, def, unfit),
+            Some((def, Checked::Stopped(stop))) => self.report_unchecked(at, def, stop),
+            Some((_, Checked::Fits)) | None => {}
+          }
+        }
+        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+      }
     }
     for index in 0..self.builder.application_count() {
       let application = ApplicationId::new(index);
@@ -2076,6 +2120,21 @@ impl<'p> Coercion<'_, 'p, '_> {
       };
       self.instantiation(at, def, ty);
     }
+  }
+
+  /// Judges each closed instantiation that `id`, an occurrence of a type alias, is the first to
+  /// make, as one an occurrence writes, and answers whether one is refused, or stopped by a limit.
+  fn check_made(&mut self, id: TypeExprId) -> bool {
+    let mut failed = false;
+    for at in self.expansions.first_at(id) {
+      let Some(Expanded { def, ty, .. }) = self.expansions.get(at) else {
+        break;
+      };
+      if self.builder.ty_closed(ty) {
+        failed |= !matches!(self.check_instantiation_verdict(def, ty), Checked::Fits);
+      }
+    }
+    failed
   }
 
   /// Checks one closed instantiation `ty` of `def` against `self.recorded`, reusing `self.checked`
