@@ -365,6 +365,21 @@ fn a_quiet_stream_says_something() {
   harness.tick();
   assert_eq!(harness.take_output(), opened);
 
+  // A client that has closed its side may still read.
+  let mut harness = mutating(Options::new());
+  assert_eq!(harness.take_output(), opened);
+  harness.eof();
+  harness.advance(14_999);
+  assert_eq!(harness.take_output(), "");
+  harness.advance(1);
+  assert_eq!(harness.take_output(), "3\r\n:\n\n\r\n");
+
+  let mut harness = subscribed(silent());
+  harness.advance(1_000_000);
+  assert_eq!(harness.take_output(), opened);
+  assert_eq!(harness.transport(), TransportState::Open);
+}
+
 /// A connection with a mark of one octet that writes nothing by itself, and an open subscription.
 fn full() -> Harness {
   let options = silent().with_transmit_high_water(NonZeroU32::MIN);

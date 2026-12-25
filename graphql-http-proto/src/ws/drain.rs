@@ -5,6 +5,8 @@
 //! mutation that has begun runs to its result, and its result is written out before the Close is
 //! queued.
 
+use core::mem;
+
 use crate::{
   App, Connection, EndReason, TransportState,
   connection::{phase::Phase, waits::Bound},

@@ -1,6 +1,15 @@
 //! How a socket ends. [`Connection::close`] is the only way this side closes one.
 
+use std::vec::Vec;
+
 use ::fulmar::proto::websocket::{connection::Closed, frame::CloseCode};
+
+use crate::{
+  App, Connection, EndReason, Event, TransportState,
+  connection::phase::Phase,
+  http::op::unopened,
+  ws::socket::{Drain, SocketStage},
+};
 
 /// The longest reason a Close can carry: a control frame has 125 octets, and the code takes two.
 const REASON_MAX: usize = 123;

@@ -1,5 +1,6 @@
 //! What must be true of a connection after every call, checked under `assert-contracts`.
 
+use super::{Connection, TransportState, outlive::Outliving};
 /// The length of `HTTP/1.1 100 \r\n\r\n`, which may stand between what was queued before a request
 /// and its answer.
 const INVITATION: u64 = 17;
@@ -125,6 +126,47 @@ impl<A: App> Connection<A> {
     assert!(
       self.demands.is_empty() || !self.tx.under_high_water(),
       "a source waits to be asked for an event, and there is room for it"
+    );
+  }
+
+  /// Checks that each operation the session has stands in one record, and that a connection that is
+  /// finished has nothing left.
+  fn assert_operations(&self) {
+    let of_the_exchange = self.phase.exchange().is_some_and(|exchange| {
+      matches!(exchange.stage, Stage::Ready { .. } | Stage::Running { .. })
+    });
+    let of_the_socket = self.phase.socket().map_or(0, Socket::operations);
+    let outliving = self.outliving.as_ref().map_or(0, Outliving::count);
+    let records = usize::from(of_the_exchange)
+      .saturating_add(of_the_socket)
+      .saturating_add(outliving);
+    assert!(
+      u32::try_from(records) == Ok(self.ops.live()),
+      "the connection's records and the session's operations differ"
+    );
+    let in_flight = self.phase.exchange().and_then(Exchange::form);
+    if let Some(files) = in_flight.and_then(FormSide::files) {
+      files.assert_bounds();
+    }
+    if let Some(files) = self.outliving.as_ref().and_then(Outliving::files) {
+      files.assert_bounds();
+      assert!(outliving == 1, "files go along with one operation");
+      assert!(
+        files.are_whole(),
+        "a file that did not come whole outlives its client"
+      );
+    }
+    assert!(
+      outliving == 0 || outliving == records,
+      "something runs beside what outlives its client"
+    );
+    assert!(
+      !self.is_finished() || records == 0,
+      "a connection that is finished still has an operation"
+    );
+    assert!(
+      !self.is_finished() || self.poll_timeout().is_none(),
+      "a connection that is finished still waits for something"
     );
   }
 

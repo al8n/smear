@@ -44,6 +44,8 @@ mod invariants;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub(crate) mod outlive;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+pub(crate) mod phase;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub(crate) mod timers;
 pub(crate) mod transmit;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
@@ -451,6 +453,11 @@ impl<A: App> Connection<A> {
     self.ops.has_ready_work() || (self.takes_outputs() && answers)
   }
 
+  /// Whether an output can be taken: there is room for what it says, or nobody hears of it.
+  pub(crate) fn takes_outputs(&self) -> bool {
+    self.outliving.is_some() || (self.is_reading() && self.tx.under_high_water())
+  }
+
   /// Takes the value of a field that the handler deferred.
   pub fn handle_resolved(&mut self, now: Now, token: ResolveToken, value: A::Value) {
     self.turn(now, |connection| {
@@ -606,6 +613,15 @@ impl<A: App> Connection<A> {
     self.is_closed() && self.outliving.is_none()
   }
 
+  /// Whether nothing more is read or written.
+  fn is_closed(&self) -> bool {
+    match self.level {
+      TransportState::Closed | TransportState::Abort => true,
+      TransportState::CloseAfterFlush => self.tx.is_empty(),
+      TransportState::Open | TransportState::Draining | TransportState::Lingering => false,
+    }
+  }
+
   /// Whether a shutdown has begun, and something still runs.
   pub(crate) fn is_draining(&self) -> bool {
     matches!(self.level, TransportState::Draining)
@@ -624,6 +640,13 @@ impl<A: App> Connection<A> {
   /// mutation that has begun.
   pub(crate) fn cut(&mut self) {
     self.cut_as(EndReason::Closed);
+  }
+
+  /// Ends the transport, and with it everything that runs. A shutdown alone calls this, when its
+  /// grace is over: what is spared past that would end with the process.
+  fn end_everything(&mut self) {
+    self.cut();
+    self.end_outliving(EndReason::Closed);
   }
 
   /// Cuts the connection. A mutation that has begun outlives it, and anything else that runs ends

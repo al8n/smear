@@ -91,6 +91,15 @@ impl Drain {
     self.ticket
   }
 
+  /// The time its mutations have. `None` where the grace of a shutdown is what says that.
+  pub(crate) fn spared(&self) -> Option<Spared> {
+    self.bound.map(|until| Spared {
+      until,
+      why: self.why,
+    })
+  }
+}
+
 /// One operation of a socket.
 pub(crate) struct SocketOp<A: App> {
   /// The client's own id for it.
@@ -158,6 +167,18 @@ impl<A: App> Socket<A> {
     match &self.state {
       State::Acked { bound } => Some(bound),
       State::AwaitingInit | State::Authenticating { .. } | State::Draining(_) | State::Closing => {
+        None
+      }
+    }
+  }
+
+  /// When the credential ends that the socket runs or drains under. `None` once it drains for that
+  /// very end, or for a revocation.
+  pub(crate) fn term(&self) -> Option<&Term> {
+    match &self.state {
+      State::Acked { bound } => bound.term(),
+      State::Draining(drain) if drain.code != Code::FORBIDDEN => drain.term.as_ref(),
+      State::Draining(_) | State::AwaitingInit | State::Authenticating { .. } | State::Closing => {
         None
       }
     }

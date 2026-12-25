@@ -243,6 +243,12 @@ impl<A: App> Exchange<A> {
     }
   }
 
+  /// Its operation, if that is a mutation that has begun.
+  pub(crate) fn mutation(&self) -> Option<OpId> {
+    let run = self.run().filter(|run| run.begun_mutation())?;
+    Some(run.op)
+  }
+
   /// The principal the request runs under, while the exchange holds it.
   pub(crate) const fn bound(&self) -> Option<&BoundHandle<A>> {
     match &self.stage {

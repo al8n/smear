@@ -454,6 +454,62 @@ impl<A: App> Connection<A> {
     }
   }
 
+  /// Leaves the stage of an exchange whose client is gone: a mutation that has begun outlives it,
+  /// and anything else ends as `why`, as [`leave`](Self::leave) has it.
+  pub(crate) fn leave_sparing(&mut self, why: EndReason) {
+    let fresh = self.spare(why);
+    let mutation = self.phase.exchange_mut().and_then(|exchange| {
+      let op = exchange.mutation()?;
+      // It would add to a response that nobody writes.
+      exchange.close_headers();
+      // The exchange's share of the principal goes with its stage.
+      exchange.take_stage();
+      Some((op, exchange.spared))
+    });
+    let Some((op, given)) = mutation else {
+      self.leave(why);
+      return;
+    };
+    // What came whole can still be read by the mutation, and what did not never will be.
+    let files = self.take_files();
+    // The time it was given stands, though its client is gone before that is over.
+    self.outlive(std::vec![op], given.unwrap_or(fresh), files);
+  }
+
+  /// Gives the operation of the request in flight its time, if it has none yet. Only a revocation
+  /// changes what it ends as, and nothing changes when.
+  ///
+  /// Having a time spares nothing. Whether the end of its credential does is
+  /// [`credential_ended`](Self::credential_ended)'s to say.
+  pub(crate) fn spare_exchange(&mut self, why: EndReason) {
+    let fresh = self.spare(why);
+    let Some(exchange) = self.phase.exchange_mut() else {
+      return;
+    };
+    if let Some(spared) = &mut exchange.spared {
+      if why == EndReason::Revoked {
+        spared.why = why;
+      }
+      return;
+    }
+    exchange.spared = Some(fresh);
+    if fresh.until == Bound::AtOnce {
+      self.end_request(why);
+    }
+  }
+
+  /// Ends the request in flight, whose operation may not run on. A client whose principal was
+  /// withdrawn is told so. Any other is told that nobody knows how far the operation got.
+  pub(crate) fn end_request(&mut self, why: EndReason) {
+    if self.is_streaming() {
+      self.end_stream(why);
+    } else if why == EndReason::Revoked {
+      self.deny(&Denial::Forbidden, why, true);
+    } else {
+      self.deliver(Outcome::Unanswerable, &[], why);
+    }
+  }
+
   /// Ends `op`, whatever its state, and answers whether it had opened. It is reported as `unopened`
   /// if it had not, and as `why` if it had.
   ///

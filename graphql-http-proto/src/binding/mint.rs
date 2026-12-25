@@ -373,6 +373,16 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
+  /// Whether this question was asked under `ticket`, by which a revocation that overtakes its answer
+  /// names it.
+  ///
+  /// The ticket itself is not lent. [`authenticated`] is given the one the answer carries, and given
+  /// this question's own it would redeem any answer.
+  pub(crate) fn asked_under(&self, ticket: Ticket) -> bool {
+    self.ticket == ticket
+  }
+}
+
 /// A principal the application answered for one ticket, with the term of that answer.
 ///
 /// [`authenticated`] alone makes one.
@@ -499,6 +509,11 @@ impl<A: App> BoundHandle<A> {
   /// The expiry this principal was answered with, if it has one.
   pub(crate) fn expiry(&self) -> Option<&Expiry> {
     self.bound.term.as_ref().map(|term| &term.expiry)
+  }
+
+  /// The term of the answer this principal came with, if its credential expires.
+  pub(crate) fn term(&self) -> Option<&Term> {
+    self.bound.term.as_ref()
   }
 
   /// Whether the expiry has come, by either clock.
