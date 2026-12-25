@@ -4,6 +4,45 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-codegen`: a code generator (`publish = false`, compiled by `smear-codegen-fixture`):
+  `Generator` trait and `Base` driver, `@rust`/`@default` base directives and `build.rs` helper,
+  Rust identifier/collision and rustdoc sanitization rules, named/wrapper type mapping with
+  iterative recursion boxing and view/shape classification, unit enums, structs and `@oneOf` value
+  enums with vitrina families (including `map` and `members` collection shapes) and method-name
+  claiming, `new` constructors with lowered schema defaults, and generic definitions with
+  `vitrina::Nullness<Scope>` identity impls. `@rust(presence: true)` gives a nullable input field
+  vitrina's `Presence`, which tells an absent field from a null one. `generate_run` takes a `Plan`,
+  which skips a definition, leaves a field out or holds a definition as another type, and
+  `CodegenOptions::with_extern_packages` names the items that another crate holds. An interface is a
+  trait, an extension trait and a value enum, with an impl for each object that lists it. A marker
+  is an empty trait, with one for each type that lists it. A union is an enum with a newtype variant
+  for each member. `Plugin`s add items beside the one generator that decides the layout.
+  `build::write_runs` writes several trees of one analysis: a run gives back what it wrote, and a
+  later one finds items there. Each item made for a definition ends its docs with where the schema
+  defines it, and the build helper writes a span table, `<file_name>.spans.json`, beside the file:
+  the lines, bytes and schema position of each item, field, variant and method. `@rust`'s `view`,
+  `via`, `copy`, `literal` and `collection` record facts of a scalar's Rust type, which hold at
+  every position of that type, as do the `TypeFacts` of the options; two that differ are
+  `smear::codegen::fact-conflict`, and a custom scalar's literal lowers through its constructor.
+  `CodegenOptions` gains three switches, off unless set: `default_impls`, `schema_defaults` and
+  `display`.
+- `smear-codegen`: a `Downstream` registers definitions, scalars bound to Rust types and routes from
+  Rust, as GraphQLx source that `build::Schema::with_downstreams` adds to a build.
+  `smear::schema::schema-extension-without-schema` can be waived.
+- `smear-codegen`: `CodegenOptions::with_serde` makes every generated item serde's `Serialize` and
+  `Deserialize`, under the schema's names, with a nullable value written as `null`, an input's
+  defaults read for missing fields, bounds on each generic item's parameters, and unions and
+  interfaces tagged by `__typename`.
+- `smear-codegen`: `Layer` says how the schema reads a member's type, layer by layer, whatever Rust
+  type holds it: `GenCx::layers` and `PluginCx::layers`.
+- `smear-codegen-cli`: `smear-codegen explain` reads cargo's JSON messages and says which lines of
+  the schema an error in generated code comes from. `smear-codegen` reads a span table back:
+  `SpanTable::from_parts`, `at` and `sources`, with `SpanSource`, `SpanPart`, `SpanPlace` and
+  `SpanKind`.
+- `smear-codegen-cli`: the `smear-codegen` command (`publish = false`). `generate` writes what the
+  manifest `smear-codegen.toml` names, and `check` fails when a file is not what would be written.
+  `smear-codegen` gains `build::prepare`, which generates and writes nothing, and makes
+  `build::write_file` and `build::table_beside` public.
 - `smear-compiler`: GraphQLx typed number literals and `char` analysis.
   - **Suffixed number literals:** suffixed integers (`1u8`, `-128i8`, `0xFF_u8`, `1u7`, …) and
     suffixed floats (`1.5f32`, `1f64`, `0x1p3f32`, …) match their exact type (or `NonZero` of it)
@@ -1459,6 +1498,10 @@ All notable changes to Smear are documented in this file.
   directives and a `where_clause()` accessor, so `ScalarTypeDefinition::new`
   takes the clause last, and the lossless node may hold a `WhereClause` child,
   read by the typed wrapper's `where_clause`.
+- `smear-compiler`: `Analysis::type_ref_holders` answers the input objects a value of which can
+  hold a `TypeRef`, every package's, in id order, each with the input field of that type a value
+  reaches first: the graph `typeref-misuse` reads, so a backend that leaves such input objects out
+  does not follow the types again with rules of its own. A call computes it; nothing is stored.
 
 ## [0.0.1] - 2026-10-30
 
