@@ -54,7 +54,8 @@ impl Failure {
     }))
   }
 
-  /// A failure of which a client reads "internal error" and nothing else.
+  /// A failure of which a client reads "internal error", and where it stands if a reader answered it
+  /// (as `` `after`: internal error ``). Nothing of `cause` is read by a client:
   /// [`Resolver::report`](crate::Resolver::report) is given `cause`.
   ///
   /// An error that cannot leave its thread is given by its text:

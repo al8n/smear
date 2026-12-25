@@ -4,10 +4,11 @@
 use core::num::NonZeroU32;
 use std::{
   boxed::Box,
-  collections::BTreeMap,
+  collections::{BTreeMap, VecDeque},
+  mem,
   rc::Rc,
   string::{String, ToString as _},
-  sync::Arc,
+  sync::{Arc, Mutex},
   vec::Vec,
 };
 
@@ -23,9 +24,9 @@ use smear_parser::{
 };
 
 use super::{
-  FieldCx, FieldError, Flow, OpId, OpRequest, OpSpace, OpenRefusal, OperationKind, OperationKinds,
-  Output, ReserveRefusal, Resolution, Resolve, ResolveToken, Session, SessionAction, SessionLimits,
-  SourceEnd, Space,
+  FieldCx, FieldError, Flow, OpId, OpRequest, OpSpace, OpState, OpenRefusal, OperationKind,
+  OperationKinds, Output, ReserveRefusal, Resolution, Resolve, ResolveToken, Session,
+  SessionAction, SessionLimits, SlotState, SourceEnd, Space,
 };
 use crate::{
   ArgumentSourceRef, Extensions, FieldRequest, Leaf, Limits, Owned, SourceField, Values,
@@ -1367,7 +1368,8 @@ fn abandoned_fields_become_actions() {
   // Failing the non-null `fatal` field nulls `holder` and abandons both siblings.
   session.handle_field_error(fatal_tok, FieldError::new("boom"));
   let actions = drain_actions(&mut session);
-  assert_eq!(actions.len(), 2);
+  assert_eq!(actions.len(), 3);
+  assert_eq!(actions[0], SessionAction::RoundOver(op));
   assert!(actions.contains(&SessionAction::Abandon(sib_a_tok)));
   assert!(actions.contains(&SessionAction::Abandon(sib_b_tok)));
 
@@ -1916,6 +1918,7 @@ fn an_operation_runs_on_without_its_key() {
   let second = open(&mut session);
   assert_eq!(session.op_by_key(b"1"), Some(second));
   assert_eq!(session.live(), 2);
+  assert_eq!(session.poll_action(), Some(SessionAction::RoundOver(first)));
   assert_eq!(session.poll_action(), None, "nothing has ended");
 
   let (_, token) = resolver.pending.pop().expect("`write` is pending");
@@ -2311,10 +2314,11 @@ fn queued_source_demand_is_invalidated_by_cancel_end_and_event() {
     assert_eq!(reused.index(), sub_op.index());
     assert_ne!(reused, sub_op);
 
-    // Action stream must omit SourceDemand(sub_op) while preserving Abandon then Ended order.
+    // Action stream must omit SourceDemand(sub_op) and keep the others in order.
     assert_eq!(
       drain_actions(&mut session),
       [
+        SessionAction::RoundOver(q_op),
         SessionAction::Abandon(sib_tok),
         SessionAction::Ended(sub_op)
       ]
@@ -3334,9 +3338,10 @@ fn delivered_outputs_release_values_and_extensions_immediately() {
     assert!(body1.contains(r#""leaf":"ev1""#));
     assert!(body1.contains(r#""detail":"err""#));
 
-    // Drain event 1's Abandon and SourceDemand; late answers for event 1's token remain stale.
+    // Drain event 1's Abandon, RoundOver and SourceDemand; late answers for event 1's token remain stale.
     let tok1 = resolver.slow_tokens[0];
     assert_eq!(session.poll_action(), Some(SessionAction::Abandon(tok1)));
+    assert_eq!(session.poll_action(), Some(SessionAction::RoundOver(op)));
     assert_eq!(session.poll_action(), Some(SessionAction::SourceDemand(op)));
     assert_eq!(session.poll_action(), None);
     session.handle_resolved(tok1, LeaseVal::Str("late".to_owned(), None));
@@ -4168,5 +4173,765 @@ fn pending_source_open_and_terminal_states_release_leases_immediately() {
       1
     );
     assert_eq!(session.poll_action(), Some(SessionAction::Ended(op5)));
+  }
+}
+
+const ROUNDS_SDL: &str = "\
+  type Query { rows: [Row] slow: String big: [Item!] } \
+  type Row { now: Int later: Int fails: String! refused(x: Int!): String! } \
+  type Item { a: String! b: String } \
+  type Mutation { a: Strict b: Row } \
+  type Strict { later: Int! } \
+  type Subscription { ticks: Int }";
+
+/// A session whose operations carry the length of the lists that [`Gathers`] answers them.
+type RoundSession = Session<&'static str, TestSpace, usize>;
+
+fn open_for_rounds(
+  session: &mut RoundSession,
+  schema: &Arc<Schema>,
+  source: &'static str,
+  rows: usize,
+  max_in_flight: u32,
+) -> OpId {
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
+  let ceiling = NonZeroU32::new(max_in_flight).expect("non-zero");
+  let op = session.reserve(None).expect("room");
+  let request = OpRequest::new(
+    build_holder(schema, source),
+    None,
+    &vars_root,
+    TestSpace::default(),
+    Val::Obj(Vec::new()),
+    rows,
+    OperationKinds::ALL,
+    None,
+    Limits::default().with_max_in_flight(ceiling),
+  );
+  session.open(op, request).expect("opens");
+  op
+}
+
+/// Answers a list, `now` and `fails` at once, and keeps the token of every other field.
+#[derive(Default)]
+struct Gathers {
+  gathered: Vec<(String, ResolveToken)>,
+}
+
+impl Resolve<'static, &'static str, TestSpace, usize, Owned<&'static str>> for Gathers {
+  fn field(
+    &mut self,
+    cx: &mut FieldCx<'_, &'static str, TestSpace, usize>,
+    field: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+  ) -> Resolution<Val> {
+    match field.name() {
+      "rows" | "big" => Resolution::Value(Val::List(std::vec![
+        Val::Obj(Vec::new());
+        *cx.context()
+      ])),
+      "now" => Resolution::Value(Val::Int(1)),
+      "fails" => Resolution::Error(FieldError::new("boom")),
+      name => {
+        self.gathered.push((name.to_string(), cx.token()));
+        Resolution::Pending
+      }
+    }
+  }
+
+  fn source(
+    &mut self,
+    _: &mut FieldCx<'_, &'static str, TestSpace, usize>,
+    _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+  ) -> Resolution<()> {
+    Resolution::Value(())
+  }
+}
+
+/// A session under a driver that gathers, and that takes the actions behind each of its calls.
+struct Rounds {
+  schema: Arc<Schema>,
+  session: RoundSession,
+  resolver: Gathers,
+}
+
+impl Rounds {
+  fn new() -> Self {
+    let quantum = NonZeroU32::new(16).expect("non-zero");
+    Self {
+      schema: build_schema(ROUNDS_SDL),
+      session: Session::new(SessionLimits::new(4).with_quantum(quantum)),
+      resolver: Gathers::default(),
+    }
+  }
+
+  fn open(&mut self, source: &'static str, rows: usize, max_in_flight: u32) -> OpId {
+    open_for_rounds(&mut self.session, &self.schema, source, rows, max_in_flight)
+  }
+
+  /// Takes every action, and forgets what was abandoned.
+  fn take_actions(&mut self) -> Vec<SessionAction> {
+    let actions = drain_actions(&mut self.session);
+    self
+      .resolver
+      .gathered
+      .retain(|(_, token)| !actions.contains(&SessionAction::Abandon(*token)));
+    actions
+  }
+
+  /// Polls once, and takes the outputs between the actions of the poll and their own. Returns how
+  /// many fields were lent, and the actions.
+  fn pass(&mut self, budget: usize) -> (usize, Vec<SessionAction>) {
+    let lent = self.session.poll_resolve(&mut self.resolver, budget);
+    let mut actions = self.take_actions();
+    self.session.poll_output(&mut |_, _| Flow::Continue);
+    actions.extend(self.take_actions());
+    (lent, actions)
+  }
+
+  /// Makes passes while there is ready work, one at the least. Returns the actions of all.
+  fn run(&mut self, budget: usize) -> Vec<SessionAction> {
+    let mut actions = self.pass(budget).1;
+    while self.session.has_ready_work() {
+      actions.extend(self.pass(budget).1);
+    }
+    actions
+  }
+
+  /// The names of what is gathered, in the order lent.
+  fn names(&self) -> Vec<&str> {
+    let gathered = self.resolver.gathered.iter();
+    gathered.map(|(name, _)| name.as_str()).collect()
+  }
+
+  /// Answers everything that is gathered, and takes the actions behind each answer. Returns those.
+  fn answer(&mut self, value: &Val) -> Vec<SessionAction> {
+    let mut actions = Vec::new();
+    for (_, token) in mem::take(&mut self.resolver.gathered) {
+      self.session.handle_resolved(token, value.clone());
+      actions.extend(self.take_actions());
+    }
+    actions
+  }
+}
+
+/// 15 and 127 rows spend a quantum and a pass exactly, so no turn of theirs ends with budget left.
+#[test]
+fn a_round_ends_behind_the_last_parent() {
+  for (rows, lends) in [(3, 4), (15, 16), (16, 17), (32, 33), (127, 128)] {
+    let mut rounds = Rounds::new();
+    let op = rounds.open("{ rows { later } }", rows, 256);
+    let (lent, actions) = rounds.pass(128);
+    assert_eq!(lent, lends);
+    assert_eq!(actions, [SessionAction::RoundOver(op)], "{rows} rows");
+    assert_eq!(rounds.names().len(), rows);
+    assert!(!rounds.session.has_ready_work());
+  }
+}
+
+#[test]
+fn a_pass_that_ends_in_a_level_ends_no_round() {
+  let mut rounds = Rounds::new();
+  let op = rounds.open("{ rows { later } }", 128, 256);
+  assert_eq!(rounds.pass(128), (128, Vec::new()));
+  assert!(rounds.session.has_ready_work());
+  assert_eq!(
+    rounds.pass(128),
+    (1, std::vec![SessionAction::RoundOver(op)])
+  );
+  assert_eq!(rounds.names().len(), 128);
+}
+
+#[test]
+fn the_ceiling_ends_a_round() {
+  let mut rounds = Rounds::new();
+  let op = rounds.open("{ rows { later } }", 250, 100);
+  for level in [100, 100, 50] {
+    assert_eq!(rounds.run(1_000), [SessionAction::RoundOver(op)]);
+    assert_eq!(rounds.names().len(), level);
+    assert_eq!(rounds.answer(&Val::Int(1)), []);
+  }
+  assert!(rounds.session.has_ready_output());
+}
+
+#[test]
+fn a_ceiling_of_one() {
+  let mut rounds = Rounds::new();
+  let op = rounds.open("{ rows { later } }", 3, 1);
+  for _ in 0..3 {
+    assert_eq!(rounds.run(128), [SessionAction::RoundOver(op)]);
+    assert_eq!(rounds.names(), ["later"]);
+    assert_eq!(rounds.answer(&Val::Int(1)), []);
+  }
+  assert!(rounds.session.has_ready_output());
+}
+
+#[test]
+fn a_late_error_ends_the_round_that_it_empties() {
+  let mut rounds = Rounds::new();
+  let op = rounds.open("{ slow big { a b } }", 4, 256);
+  assert_eq!(rounds.pass(5), (5, Vec::new()));
+  assert_eq!(rounds.names(), ["slow", "a", "b", "a"]);
+  assert!(rounds.session.has_ready_work());
+
+  // The error nulls `big`, with what is pending and what is ready below it.
+  let tokens = rounds.resolver.gathered.iter().map(|(_, token)| *token);
+  let tokens: Vec<ResolveToken> = tokens.collect();
+  rounds
+    .session
+    .handle_field_error(tokens[1], FieldError::new("boom"));
+  let actions = drain_actions(&mut rounds.session);
+  assert_eq!(actions.len(), 3);
+  assert!(actions[..2].contains(&SessionAction::Abandon(tokens[2])));
+  assert!(actions[..2].contains(&SessionAction::Abandon(tokens[3])));
+  assert_eq!(actions[2], SessionAction::RoundOver(op));
+  assert!(!rounds.session.has_ready_work());
+}
+
+#[test]
+fn a_round_ends_behind_its_abandonments() {
+  let mut rounds = Rounds::new();
+  let op = rounds.open("{ rows { later fails } }", 3, 256);
+  assert_eq!(rounds.session.poll_resolve(&mut rounds.resolver, 128), 7);
+  let later = rounds.resolver.gathered.clone();
+  assert_eq!(
+    rounds.take_actions(),
+    [
+      SessionAction::Abandon(later[0].1),
+      SessionAction::Abandon(later[1].1),
+      SessionAction::Abandon(later[2].1),
+      SessionAction::RoundOver(op),
+    ]
+  );
+  assert!(rounds.names().is_empty());
+}
+
+#[test]
+fn a_refused_argument_ends_the_round_behind_its_abandonments() {
+  let mut rounds = Rounds::new();
+  let op = rounds.open("{ rows { later refused } }", 3, 256);
+  assert_eq!(rounds.session.poll_resolve(&mut rounds.resolver, 128), 4);
+  assert_eq!(rounds.names(), ["later", "later", "later"]);
+  let later = rounds.resolver.gathered.clone();
+  assert_eq!(
+    rounds.take_actions(),
+    [
+      SessionAction::Abandon(later[0].1),
+      SessionAction::Abandon(later[1].1),
+      SessionAction::Abandon(later[2].1),
+      SessionAction::RoundOver(op),
+    ]
+  );
+  assert!(rounds.names().is_empty());
+  assert!(!rounds.session.has_ready_work());
+  assert!(rounds.session.has_ready_output());
+
+  // The refusal alone in the next turn lends nothing, abandons its sibling, and ends the round.
+  let mut rounds = Rounds::new();
+  let op = rounds.open("{ rows { later refused } }", 1, 256);
+  assert_eq!(rounds.pass(2), (2, Vec::new()));
+  assert_eq!(rounds.names(), ["later"]);
+  assert!(rounds.session.has_ready_work());
+  let later = rounds.resolver.gathered[0].1;
+  assert_eq!(rounds.session.poll_resolve(&mut rounds.resolver, 128), 0);
+  assert_eq!(
+    rounds.take_actions(),
+    [SessionAction::Abandon(later), SessionAction::RoundOver(op)]
+  );
+  assert!(rounds.names().is_empty());
+  assert!(!rounds.session.has_ready_work());
+  assert!(rounds.session.has_ready_output());
+}
+
+#[test]
+fn each_operation_ends_its_own_round() {
+  let mut rounds = Rounds::new();
+  let gathers = rounds.open("{ rows { later } }", 40, 256);
+  let answers = rounds.open("{ rows { now } }", 300, 256);
+  assert_eq!(
+    rounds.pass(128),
+    (128, std::vec![SessionAction::RoundOver(gathers)])
+  );
+  assert_eq!(rounds.names().len(), 40);
+  assert!(rounds.session.has_ready_work());
+  assert_eq!(rounds.pass(128), (128, Vec::new()));
+  assert!(rounds.session.has_ready_work());
+  assert_eq!(
+    rounds.pass(128),
+    (86, std::vec![SessionAction::Ended(answers)])
+  );
+}
+
+#[test]
+fn what_is_answered_at_once_ends_no_round() {
+  let mut rounds = Rounds::new();
+  let op = rounds.open("{ rows { now } }", 40, 256);
+  assert_eq!(rounds.pass(128), (41, std::vec![SessionAction::Ended(op)]));
+}
+
+#[test]
+fn a_mutation_has_a_round_for_each_root_field() {
+  let mut rounds = Rounds::new();
+  let op = rounds.open("mutation { a { later } b { later } }", 0, 256);
+  for name in ["a", "later", "b", "later"] {
+    assert_eq!(rounds.run(128), [SessionAction::RoundOver(op)]);
+    assert_eq!(rounds.names(), [name]);
+    assert_eq!(rounds.answer(&Val::Obj(Vec::new())), []);
+  }
+  assert_eq!(rounds.run(128), [SessionAction::Ended(op)]);
+}
+
+#[test]
+fn a_level_given_up_gives_way_to_the_next_root_field() {
+  let mut rounds = Rounds::new();
+  let op = rounds.open("mutation { a { later } b { later } }", 0, 256);
+  assert_eq!(rounds.run(128), [SessionAction::RoundOver(op)]);
+  assert_eq!(rounds.answer(&Val::Obj(Vec::new())), []);
+  assert_eq!(rounds.run(128), [SessionAction::RoundOver(op)]);
+
+  let (name, later) = rounds.resolver.gathered.pop().expect("`later` is pending");
+  assert_eq!(name, "later");
+  rounds
+    .session
+    .handle_field_error(later, FieldError::new("boom"));
+  assert_eq!(rounds.take_actions(), []);
+  assert!(rounds.session.has_ready_work());
+  assert_eq!(
+    rounds.pass(128),
+    (1, std::vec![SessionAction::RoundOver(op)])
+  );
+  assert_eq!(rounds.names(), ["b"]);
+}
+
+#[test]
+fn each_event_has_its_rounds() {
+  let mut rounds = Rounds::new();
+  let op = rounds.open("subscription { ticks }", 0, 256);
+  assert_eq!(rounds.run(128), [SessionAction::SourceDemand(op)]);
+  for event in 0..2 {
+    rounds.session.handle_source_event(op, Val::Int(event));
+    assert_eq!(rounds.run(128), [SessionAction::RoundOver(op)]);
+    assert_eq!(rounds.names(), ["ticks"]);
+    assert_eq!(rounds.answer(&Val::Int(event)), []);
+    assert_eq!(rounds.run(128), [SessionAction::SourceDemand(op)]);
+  }
+}
+
+#[test]
+fn a_round_ends_for_no_operation_that_is_gone() {
+  let mut rounds = Rounds::new();
+  let op = rounds.open("{ rows { later } }", 3, 256);
+  assert_eq!(rounds.session.poll_resolve(&mut rounds.resolver, 128), 4);
+  assert_eq!(rounds.session.actions, [SessionAction::RoundOver(op)]);
+  rounds.session.cancel(op);
+  assert_eq!(rounds.take_actions(), [SessionAction::Ended(op)]);
+}
+
+const WALK_SDL: &str = "\
+  type Query { a: Node b: Node } \
+  type Mutation { a: Node b: Node } \
+  type Subscription { tick: Node } \
+  type Node { now: Int later: Int bad: Int! node: Node nodes: [Node] strict: [Node!]! }";
+
+/// An xorshift generator, so that a seed makes the same walk everywhere.
+struct Random(u64);
+
+impl Random {
+  fn new(seed: u64) -> Self {
+    Self((seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+  }
+
+  fn below(&mut self, bound: usize) -> usize {
+    self.0 ^= self.0 << 13;
+    self.0 ^= self.0 >> 7;
+    self.0 ^= self.0 << 17;
+    (self.0 >> 32) as usize % bound
+  }
+
+  fn one_in(&mut self, bound: usize) -> bool {
+    self.below(bound) == 0
+  }
+
+  /// Writes the selection of a `Node`, with at most `below` levels of `Node`s under it.
+  fn write_node(&mut self, out: &mut String, below: usize) {
+    let start = out.len();
+    for name in ["now", "later", "bad", "node", "nodes", "strict"] {
+      let holds_nodes = matches!(name, "node" | "nodes" | "strict");
+      if (holds_nodes && below == 0) || self.one_in(2) {
+        continue;
+      }
+      out.push(' ');
+      out.push_str(name);
+      if holds_nodes {
+        out.push_str(" {");
+        self.write_node(out, below - 1);
+        out.push_str(" }");
+      }
+    }
+    if out.len() == start {
+      out.push_str(" later");
+    }
+  }
+
+  fn write_operation(&mut self) -> String {
+    let (kind, roots): (_, &[_]) = match self.below(3) {
+      0 => ("query", &["a", "b"]),
+      1 => ("mutation", &["a", "b"]),
+      _ => ("subscription", &["tick"]),
+    };
+    let mut out = String::from(kind);
+    out.push_str(" {");
+    for root in &roots[..1 + self.below(roots.len())] {
+      out.push(' ');
+      out.push_str(root);
+      out.push_str(" {");
+      self.write_node(&mut out, 3);
+      out.push_str(" }");
+    }
+    out.push_str(" }");
+    out
+  }
+
+  /// An answer for the field `name`.
+  fn value(&mut self, name: &str) -> Val {
+    match name {
+      "now" | "later" | "bad" => Val::Int(1),
+      "nodes" | "strict" => Val::List(std::vec![Val::Obj(Vec::new()); 1 + self.below(3)]),
+      _ => Val::Obj(Vec::new()),
+    }
+  }
+}
+
+/// Makes `source` last as long as a document's text must, and reachable, so that it is no leak.
+fn keep_source(source: String) -> &'static str {
+  static KEPT: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+  let source: &'static str = source.leak();
+  KEPT.lock().expect("nothing panics with it").push(source);
+  source
+}
+
+/// The resolver of a [`Walk`]: it answers at once, or gathers, as its seed says.
+struct WalkResolver {
+  random: Random,
+  gathered: Vec<(OpId, String, ResolveToken)>,
+  /// The operations that left a field pending and have heard of no end of a round since.
+  owes: Vec<OpId>,
+  /// The operations whose round is over, and that had no answer and no event since.
+  rested: Vec<OpId>,
+}
+
+impl Resolve<'static, &'static str, TestSpace, usize, Owned<&'static str>> for WalkResolver {
+  fn field(
+    &mut self,
+    cx: &mut FieldCx<'_, &'static str, TestSpace, usize>,
+    field: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+  ) -> Resolution<Val> {
+    let op = cx.op();
+    assert!(
+      !self.rested.contains(&op),
+      "a field is lent behind the end of its round, and no answer has come"
+    );
+    let name = field.name();
+    let at_once = match name {
+      "now" => true,
+      "later" => false,
+      "bad" if self.random.one_in(3) => return Resolution::Error(FieldError::new("boom")),
+      _ => self.random.one_in(2),
+    };
+    if at_once {
+      return Resolution::Value(self.random.value(name));
+    }
+    if !self.owes.contains(&op) {
+      self.owes.push(op);
+    }
+    self.gathered.push((op, name.to_string(), cx.token()));
+    Resolution::Pending
+  }
+
+  fn source(
+    &mut self,
+    _: &mut FieldCx<'_, &'static str, TestSpace, usize>,
+    _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+  ) -> Resolution<()> {
+    Resolution::Value(())
+  }
+}
+
+/// One call of a [`Walk`]: a field of an operation, for all its gathered parents.
+struct WalkCall {
+  op: OpId,
+  name: String,
+  parents: VecDeque<ResolveToken>,
+}
+
+/// A connection under a driver that gathers, where the seed says what happens next.
+struct Walk {
+  session: RoundSession,
+  resolver: WalkResolver,
+  /// Whether the driver puts all answers of a call in before it takes the actions, and takes all of
+  /// those before it sends. The other driver takes them behind each answer, and sends as it reads.
+  batches: bool,
+  live: Vec<OpId>,
+  demands: Vec<OpId>,
+  calls: Vec<WalkCall>,
+  /// The parents that the call in hand has still to answer.
+  answering: VecDeque<ResolveToken>,
+  rounds: usize,
+  abandoned: usize,
+}
+
+impl Walk {
+  fn new(schema: &Arc<Schema>, seed: u64) -> Self {
+    let batches = seed % 2 == 1;
+    let max_in_flight = [1, 3, 256][(seed / 2 % 3) as usize];
+    let quantum = [1, 16][(seed / 6 % 2) as usize];
+    let quantum = NonZeroU32::new(quantum).expect("non-zero");
+    let mut random = Random::new(seed);
+    let mut session = Session::new(SessionLimits::new(2).with_quantum(quantum));
+    let live = (0..=seed / 12 % 2)
+      .map(|_| {
+        let source = keep_source(random.write_operation());
+        open_for_rounds(&mut session, schema, source, 0, max_in_flight)
+      })
+      .collect();
+    Self {
+      session,
+      resolver: WalkResolver {
+        random,
+        gathered: Vec::new(),
+        owes: Vec::new(),
+        rested: Vec::new(),
+      },
+      batches,
+      live,
+      demands: Vec::new(),
+      calls: Vec::new(),
+      answering: VecDeque::new(),
+      rounds: 0,
+      abandoned: 0,
+    }
+  }
+
+  fn run(&mut self) {
+    for _ in 0..1_000_000 {
+      if self.live.is_empty() {
+        assert!(self.calls.is_empty() && self.resolver.gathered.is_empty());
+        assert_eq!(self.session.live(), 0);
+        return;
+      }
+      let mut next: Vec<fn(&mut Self)> = Vec::new();
+      if self.session.has_ready_work() {
+        next.push(Self::pass);
+      }
+      if self.session.has_ready_output() {
+        next.push(Self::read);
+      }
+      if !self.calls.is_empty() {
+        next.push(Self::answer);
+      }
+      if !self.demands.is_empty() {
+        next.push(Self::event);
+      }
+      assert!(!next.is_empty(), "an operation waits for nobody");
+      if self.resolver.random.one_in(100) {
+        self.cancel();
+        self.take_actions();
+      } else {
+        next[self.resolver.random.below(next.len())](self);
+      }
+    }
+    panic!("the operations do not end");
+  }
+
+  /// A poll, with what can come between it and its actions.
+  fn pass(&mut self) {
+    let budget = [1, 2, 5, 16, 128][self.resolver.random.below(5)];
+    let lent = self.session.poll_resolve(&mut self.resolver, budget);
+    assert!(lent > 0, "there was ready work, and a pass lent nothing");
+    if self.resolver.random.one_in(50) {
+      self.cancel();
+    }
+    if self.resolver.random.one_in(2) {
+      self.take_outputs();
+    }
+    self.take_actions();
+  }
+
+  fn read(&mut self) {
+    self.take_outputs();
+    self.take_actions();
+  }
+
+  /// Answers one of the calls whole. No parent of it fails, or the first, or the last, or both.
+  fn answer(&mut self) {
+    let index = self.resolver.random.below(self.calls.len());
+    let WalkCall { op, name, parents } = self.calls.swap_remove(index);
+    let first = parents.front().copied();
+    let last = parents.back().copied();
+    let fails = [
+      first.filter(|_| self.resolver.random.one_in(2)),
+      last.filter(|_| self.resolver.random.one_in(2)),
+    ];
+    self.answering = parents;
+    while let Some(token) = self.answering.pop_front() {
+      self.resolver.rested.retain(|rested| *rested != op);
+      if fails.contains(&Some(token)) {
+        self
+          .session
+          .handle_field_error(token, FieldError::new("boom"));
+      } else {
+        let value = self.resolver.random.value(&name);
+        self.session.handle_resolved(token, value);
+      }
+      if !self.batches {
+        self.take_actions();
+      }
+    }
+    self.take_actions();
+  }
+
+  /// Answers one of the demands, with an event or with the end of the stream.
+  fn event(&mut self) {
+    let index = self.resolver.random.below(self.demands.len());
+    let op = self.demands.swap_remove(index);
+    if self.resolver.random.one_in(3) {
+      self.session.handle_source_ended(op, SourceEnd::Complete);
+    } else {
+      self.resolver.rested.retain(|rested| *rested != op);
+      self.session.handle_source_event(op, Val::Obj(Vec::new()));
+    }
+    self.take_actions();
+  }
+
+  fn cancel(&mut self) {
+    let index = self.resolver.random.below(self.live.len());
+    let op = self.live.swap_remove(index);
+    self.session.cancel(op);
+  }
+
+  fn take_outputs(&mut self) {
+    let pauses = self.resolver.random.one_in(2);
+    let live = &mut self.live;
+    self.session.poll_output(&mut |op, output| {
+      if !output.is_next() {
+        live.retain(|other| *other != op);
+      }
+      if pauses { Flow::Pause } else { Flow::Continue }
+    });
+  }
+
+  fn take_actions(&mut self) {
+    let mut over = Vec::new();
+    let mut sent = Vec::new();
+    while let Some(action) = self.session.poll_action() {
+      match action {
+        SessionAction::Abandon(token) => {
+          assert!(
+            !sent.contains(&token),
+            "a call went out with a field that was given up"
+          );
+          self.abandoned += 1;
+          self
+            .resolver
+            .gathered
+            .retain(|(_, _, gathered)| *gathered != token);
+          self.answering.retain(|parent| *parent != token);
+          for call in &mut self.calls {
+            call.parents.retain(|parent| *parent != token);
+          }
+          self.calls.retain(|call| !call.parents.is_empty());
+        }
+        SessionAction::RoundOver(op) => {
+          assert!(
+            self.live.contains(&op),
+            "a round ends for an operation that is gone"
+          );
+          let owes = self.resolver.owes.iter().position(|owes| *owes == op);
+          let owes = owes.expect("a round ends, and nothing was left pending since the last one");
+          self.resolver.owes.swap_remove(owes);
+          self.rounds += 1;
+          if self.batches {
+            over.push(op);
+          } else {
+            self.resolver.rested.push(op);
+            self.send(op, &mut sent);
+          }
+        }
+        SessionAction::SourceDemand(op) => self.demands.push(op),
+        SessionAction::Ended(op) => {
+          self.resolver.gathered.retain(|(of, _, _)| *of != op);
+          self.demands.retain(|of| *of != op);
+          self.calls.retain(|call| call.op != op);
+        }
+      }
+    }
+    for op in over {
+      self.send(op, &mut sent);
+    }
+    for &(op, _, _) in &self.resolver.gathered {
+      let has_work = self.session.slots.get(op).is_some()
+        && match &self.session.ops[op.index() as usize] {
+          SlotState::Open(active) => match active.state {
+            OpState::Executing | OpState::Streaming { .. } => {
+              active.executor.has_ready_resolve(active.queued_abandoned)
+            }
+            _ => false,
+          },
+          SlotState::Empty | SlotState::Reserved(_) => false,
+        };
+      assert!(
+        has_work,
+        "an operation has no ready work, and something of it is gathered that nobody will send"
+      );
+    }
+  }
+
+  /// Sends what is gathered of `op`, in one call for each field.
+  fn send(&mut self, op: OpId, sent: &mut Vec<ResolveToken>) {
+    let gathered = mem::take(&mut self.resolver.gathered);
+    let mut calls: BTreeMap<String, VecDeque<ResolveToken>> = BTreeMap::new();
+    for (of, name, token) in gathered {
+      if of == op {
+        sent.push(token);
+        calls.entry(name).or_default().push_back(token);
+      } else {
+        self.resolver.gathered.push((of, name, token));
+      }
+    }
+    let calls = calls.into_iter();
+    self
+      .calls
+      .extend(calls.map(|(name, parents)| WalkCall { op, name, parents }));
+  }
+}
+
+/// Says the seed of a walk that panics, in an assertion of the session as well.
+struct SaysSeed(u64);
+
+impl Drop for SaysSeed {
+  fn drop(&mut self) {
+    if std::thread::panicking() {
+      std::eprintln!("the walk of seed {} failed", self.0);
+    }
+  }
+}
+
+/// No round is left open when nothing more is lent, and none ends early, twice, for an operation
+/// that is gone, or in front of an abandonment.
+#[test]
+fn every_round_is_whole_and_ends() {
+  let schema = build_schema(WALK_SDL);
+  let seeds = if cfg!(miri) { 24 } else { 2_000 };
+  let mut met = [(0, 0); 2];
+  for seed in 0..seeds {
+    let _seed = SaysSeed(seed);
+    let mut walk = Walk::new(&schema, seed);
+    walk.run();
+    let (rounds, abandoned) = &mut met[usize::from(walk.batches)];
+    *rounds += walk.rounds;
+    *abandoned += walk.abandoned;
+  }
+  for (rounds, abandoned) in met {
+    assert!(rounds > 0 && abandoned > 0, "the walk met too little");
   }
 }

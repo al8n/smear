@@ -35,6 +35,9 @@ pub enum Seen {
   Init {
     ticket: Ticket,
   },
+  RoundOver {
+    op: OpId,
+  },
   SourceDemand {
     op: OpId,
   },
@@ -96,6 +99,7 @@ impl From<&Action<TestApp>> for Seen {
         input: AuthInput::WsInit { .. },
       } => Self::Init { ticket },
       Action::Authenticate { ticket, .. } => Self::Authenticate { ticket },
+      Action::RoundOver { op } => Self::RoundOver { op },
       Action::SourceDemand { op } => Self::SourceDemand { op },
       Action::OpEnded { op, reason } => Self::OpEnded { op, reason },
       Action::OpenDownload { exchange, .. } => Self::OpenDownload { exchange },

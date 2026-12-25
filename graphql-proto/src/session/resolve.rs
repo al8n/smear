@@ -443,6 +443,21 @@ pub enum SessionAction {
   Abandon(ResolveToken),
   /// A subscription source stream may pull its next event (one event per demand).
   SourceDemand(OpId),
+  /// The operation has lent all that it can: no field is ready, or as many are out as
+  /// [`max_in_flight`](crate::Limits::max_in_flight) allows. It lends again when one of them is
+  /// answered, or, in a subscription, with its next event.
+  ///
+  /// It is for a driver that gathers fields, to answer many of them by one call: what it has
+  /// gathered of this operation can go out now. That was so when this was queued. So such a driver
+  /// takes the actions before its next [`poll_resolve`](super::Session::poll_resolve). Where it has
+  /// put more than one answer in since it last took them, it takes all of them before it sends
+  /// anything: an [`Abandon`](Self::Abandon) of a later answer stands behind this.
+  ///
+  /// It stands behind each `Abandon` of its own call. It can come when nothing is left of what was
+  /// gathered, or for a subscription's earlier event if actions were not taken before the next
+  /// event arrived. It never comes for an operation whose fields were all answered at once, nor for
+  /// one that has [ended](Self::Ended).
+  RoundOver(OpId),
   /// An open operation ended (completed, failed, or cancelled); release any state tagged with it.
   Ended(OpId),
 }

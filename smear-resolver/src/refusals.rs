@@ -596,6 +596,43 @@ mod a_local_shop_in_a_shared_table {}
 /// ```
 mod a_local_row_from_a_shared_table {}
 
+/// Nor does a shared table read a row that no shared program can hold.
+///
+/// ```compile_fail,E0277
+/// use std::rc::Rc;
+///
+/// use smear_resolver::{Failure, ObjectAnswers, Resolver, Shared, object, read};
+///
+/// struct Shop;
+/// impl Resolver for Shop {
+///   type Context = ();
+///   type Error = Failure;
+/// }
+///
+/// struct Row(Rc<str>);
+///
+/// let product: ObjectAnswers<Shop, Shared> =
+///   object("Product", [("empty", read(|row: &Row| row.0.is_empty()))]);
+/// ```
+///
+/// ```
+/// use std::rc::Rc;
+///
+/// use smear_resolver::{Failure, Local, ObjectAnswers, Resolver, object, read};
+///
+/// struct Shop;
+/// impl Resolver for Shop {
+///   type Context = ();
+///   type Error = Failure;
+/// }
+///
+/// struct Row(Rc<str>);
+///
+/// let product: ObjectAnswers<Shop, Local> =
+///   object("Product", [("empty", read(|row: &Row| row.0.is_empty()))]);
+/// ```
+mod a_row_that_a_shared_table_cannot_hold {}
+
 /// The answers of one object read one Rust type.
 ///
 /// ```compile_fail,E0308

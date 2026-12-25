@@ -331,6 +331,7 @@ fn action_variants_and_supporting_enums_behave_as_specified() {
 
   let actions: Vec<Action<TestApp>> = vec![
     Action::Abandon { token },
+    Action::RoundOver { op },
     Action::SourceDemand { op },
     Action::OpEnded {
       op,

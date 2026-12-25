@@ -110,11 +110,13 @@ pub(crate) fn frames(output: &[u8]) {
   let mut in_message = false;
   let mut closed = false;
   while let [first, second, after @ ..] = rest {
-    assert!(!closed, "a frame follows a Close");
     assert_eq!(first & 0x70, 0, "a reserved bit is set");
     assert_eq!(second & 0x80, 0, "a server does not mask");
     let fin = first & 0x80 != 0;
     let opcode = first & 0x0f;
+    // RFC 6455 §5.5.1 forbids data frames behind a Close, while §5.5.2 still owes a Pong until the
+    // peer's Close is received.
+    assert!(!closed || opcode == 10, "opcode {opcode} follows a Close");
     let (length, after) = match second & 0x7f {
       126 => {
         let Some((octets, after)) = after.split_first_chunk::<2>() else {
