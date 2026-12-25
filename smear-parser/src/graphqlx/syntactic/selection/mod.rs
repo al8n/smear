@@ -106,7 +106,7 @@ fn field_after_name<'inp, C: GraphqlxContext<'inp>, T>(
       return Ok(put(Field::new(span, None, first, None, None, Some(set))));
     }
     _ => {
-      let span = *first.span();
+      let span = first.span();
       return Ok(put(Field::new(span, None, first, None, None, None)));
     }
   }
