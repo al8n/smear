@@ -6,7 +6,7 @@
 //! # Where a tree lies
 //!
 //! A node that holds a list, or a value behind a pointer, names the allocator `A` that they have their
-//! memory from: [`Global`](std::alloc::Global), the heap of the program, where it is not said. `A`
+//! memory from: [`Global`], the heap of the program, where it is not said. `A`
 //! stands behind the source slice and the span, in front of the parameters whose defaults lie in it. So
 //! `Document<&str>` is what it always was, and `Document<&str, SimpleSpan, &Arena>` lies in an arena,
 //! with all that is in it: [`syntactic::parse_in`](crate::graphqlx::syntactic::parse_in) gives that
@@ -753,8 +753,8 @@ node_traits!(
 impl<S, Span, A: Allocator> Sealed for Type<S, Span, A> {}
 
 /// A type's children are types, so neither carrier lane exists on this enum: an object field and
-/// a map entry are *value* carriers, and a list type's element is a type handed over through
-/// [`Worklist::push`].
+/// a map entry are *value* carriers. A path's type arguments are handed over by
+/// [`Worklist::adopt`], and a list type's element is followed in its place.
 impl<S, Span, A: Allocator> NestNode for Type<S, Span, A> {
   type Field = Absent<Self>;
   type Entry = Absent<Self>;

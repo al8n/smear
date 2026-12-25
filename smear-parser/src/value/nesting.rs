@@ -1747,7 +1747,8 @@ impl<T: Nestable<Alloc = Global>> FromIterator<T> for Nested<T> {
 
 impl<T: Nestable<Alloc = A>, A: Allocator> IntoIterator for Nested<T, A> {
   type Item = T;
-  type IntoIter = std::vec::IntoIter<T, A>;
+  // By its trait: with an allocator, `vec::IntoIter` has no stable name in Rust 1.100.
+  type IntoIter = <Vec<T, A> as IntoIterator>::IntoIter;
 
   #[inline]
   fn into_iter(self) -> Self::IntoIter {

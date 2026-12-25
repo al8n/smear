@@ -395,6 +395,51 @@ const SOURCES_WITH_NO_KIND: &[(&str, &str)] = &[
     "`syntactic::parse_with`, the same from a state of the lexer's",
   ),
   (
+    "ParseIn",
+    "`syntactic::parse_in`, the same with its tree in an allocator's memory",
+  ),
+  // ---- the nodes with their containers named ----
+  (
+    "DefinitionNameOf",
+    "`DefinitionName` over containers of the caller's own, the same node",
+  ),
+  (
+    "DefinitionTypeGenericsOf",
+    "`DefinitionTypeGenerics` over containers of the caller's own, the same node",
+  ),
+  (
+    "ExecutableDefinitionNameOf",
+    "`ExecutableDefinitionName` over containers of the caller's own, the same node",
+  ),
+  (
+    "ExecutableDefinitionTypeGenericsOf",
+    "`ExecutableDefinitionTypeGenerics` over containers of the caller's own, the same node",
+  ),
+  (
+    "ExtensionNameOf",
+    "`ExtensionName` over containers of the caller's own, the same node",
+  ),
+  (
+    "ExtensionTypeGenericsOf",
+    "`ExtensionTypeGenerics` over containers of the caller's own, the same node",
+  ),
+  (
+    "PathOf",
+    "`Path` over containers of the caller's own, the same node",
+  ),
+  (
+    "TypePathOf",
+    "`TypePath` over containers of the caller's own, the same node",
+  ),
+  (
+    "WhereClauseOf",
+    "`WhereClause` over containers of the caller's own, the same node",
+  ),
+  (
+    "WherePredicateOf",
+    "`WherePredicate` over containers of the caller's own, the same node",
+  ),
+  (
     "UseTreeComponents",
     "`UseTree`'s decomposition, the struct its `into_components` returns; not a production",
   ),

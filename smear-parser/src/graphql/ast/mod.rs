@@ -9,7 +9,7 @@
 //! # Where a tree lies
 //!
 //! A node that holds a list, or a value behind a pointer, names the allocator `A` that they have their
-//! memory from: [`Global`](std::alloc::Global), the heap of the program, where it is not said. `A` is
+//! memory from: [`Global`], the heap of the program, where it is not said. `A` is
 //! the last parameter but for those whose defaults lie in it. So `Document<&str>` is what it always
 //! was, and `Document<&str, &Arena>` lies in an arena, with all that is in it:
 //! [`syntactic::parse_in`](crate::graphql::syntactic::parse_in) gives that one.
