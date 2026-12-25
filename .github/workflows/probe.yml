@@ -6,9 +6,10 @@ name: probe
 # - `stands`: does each step of the move compile? The errors of one crate hide those of the crates on
 #   top of it, so the steps are checked one by one.
 # - `since`: some of the executor's rows take more time on the clock and no more instructions, in any
-#   order of the functions. Which step of the move is it?
+#   order of the functions. Which step of the move is it, and is it packvec?
 # - `one unit`: and is it there when each crate is compiled as one unit?
-# - `code`: the two binaries that are timed, and what they execute, by instruction.
+# - `code`: the two binaries that are timed, what they execute, by instruction, and their time when
+#   the heap begins elsewhere.
 # - `where`: what the parser of an executable document spends its instructions on.
 on:
   pull_request:
@@ -37,11 +38,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-        - step: lossless
-          at: be1c69d730ede5dc54ee695775a33d5f53139ac9
-        - step: lexers
+        - step: the parser
+          at: 43c4a0873b3a978ba196b05158b88c6d72ef818f
+        - step: the lexers
           at: 72ffb38fbb4f220fa048bf5ed6e69fd3eb696297
-        - step: head
+        - step: all of it
           at: ${{ github.event.pull_request.head.sha || github.sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -70,6 +71,10 @@ jobs:
         - step: the allocators
           at: 9630557ff43f165c37fbcc4da957bdcde3d2fafb
           from: 23d7af4500c3afc428f5be49461d5e54b4cdb791
+        # All of the move but for packvec: the schema keeps its text in packvec 0.1, as `main` does.
+        - step: all but packvec
+          at: 6b5eb404c8bbe2ab266a1ef380e2bd056e48459e
+          from: 3385c3e9d11eec2e5640b3f239202eb3b71248b7
     runs-on: ubuntu-latest
     timeout-minutes: 60
     continue-on-error: true
@@ -131,12 +136,34 @@ jobs:
         grep -m1 'model name' /proc/cpuinfo | tee -a "$GITHUB_STEP_SUMMARY"
         sed -i 's/^codegen_units=16$/codegen_units=${{ matrix.units }}/' ci/perf/run.sh
         ci/perf/run.sh "origin/${{ github.base_ref || 'main' }}" || true
+    # Every block that a run asks for lies elsewhere behind one that it did not ask for. If the
+    # difference of the two sides changes with the size of that block, it is where the heap lies.
+    - name: Time both sides over another heap
+      if: matrix.name == 'code'
+      run: |
+        work="$RUNNER_TEMP/smear-perf"
+        cat > "$RUNNER_TEMP/pad.c" <<'C'
+        #include <stdlib.h>
+        __attribute__((constructor)) static void pad(void) {
+          const char *size = getenv("PAD");
+          if (size) { volatile char *block = malloc(atoi(size)); block[0] = 1; }
+        }
+        C
+        cc -O1 -shared -fPIC -o "$RUNNER_TEMP/pad.so" "$RUNNER_TEMP/pad.c"
+        for pad in 8 40 72 104 520 1032 2056 3080; do
+          for side in base head; do
+            binary="$(python3 ci/perf/exe_path.py "$work/$side.build.json" wall_clock)"
+            env MALLOC_TRIM_THRESHOLD_=4294967296 MALLOC_MMAP_THRESHOLD_=33554432 \
+              PAD=$pad LD_PRELOAD="$RUNNER_TEMP/pad.so" \
+              "$binary" --rounds 5 --json "$work/$side.pad.$pad.json" > /dev/null
+          done
+        done
     - name: What they execute
       run: |
         work="$RUNNER_TEMP/smear-perf"
         out="$RUNNER_TEMP/code"
         mkdir -p "$out"
-        cp "$work"/*.wall.*.json "$out" || true
+        cp "$work"/*.wall.*.json "$work"/*.pad.*.json "$out" || true
         for side in base head; do
           binary="$(python3 ci/perf/exe_path.py "$work/$side.build.json" wall_clock)"
           gzip -c "$binary" > "$out/$side.binary.gz"
