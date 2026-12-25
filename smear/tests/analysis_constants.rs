@@ -683,7 +683,7 @@ fn constants_match_by_value_across_scalar_types() {
 }
 
 #[test]
-fn float_constants_exact_by_default_and_2m4_integers_stay_exact() {
+fn float_constants_exact_by_default_and_integers_stay_exact() {
   let pi_text = "const PI: f64 = 3.141592653589793\n\
                  const HALF: f64 = 0.5\n\
                  const HUGE: f64 = 1e40\n\
