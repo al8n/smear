@@ -412,8 +412,8 @@ pub(crate) enum DeriveKind {
 ///
 /// Every name is the schema's: a field, a variant and the `__typename` of a union are written as the
 /// schema writes them, whatever Rust calls them. An absent value is written as `null`. A field of an
-/// input that has a default in the schema reads a missing value as it; a field of an object does
-/// not, since there a missing value means null or not selected.
+/// input, or an argument, that has a default in the schema reads a missing value as it; a field of an
+/// object does not, since there a missing value means null or not selected.
 ///
 /// A union of objects and an interface's value enum are told by `__typename`, so each holds objects of
 /// different schema names. A union with an input object among its members is written as the OneOf

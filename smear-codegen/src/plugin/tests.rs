@@ -10,8 +10,8 @@ use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, StructModel, StructShap
 
 use super::{Plugin, PluginCx, VariantOf};
 use crate::{
-  CodegenOptions, DiagnosticKind, ExternPackage, GenCx, Generator, Item, Items, Output, Plan,
-  Position, RustType, Shape,
+  ArgumentOptions, CodegenOptions, DefItem, DiagnosticKind, ExternPackage, GenCx, Generator,
+  InterfaceOptions, Item, Items, Output, Plan, Position, RustType, Shape,
   test_support::{analyze_all, run_with, stating},
 };
 
@@ -401,6 +401,9 @@ fn a_variant_has_its_member_and_its_type() {
       "A a ::core::primitive::i32",
       "B b ::core::primitive::bool"
     ]
+  );
+}
+
 #[test]
 fn a_variant_says_what_it_is_of() {
   /// Each variant of `item`: its name, what it is of, and the type it holds.
@@ -977,4 +980,164 @@ fn a_plugins_package_yields_to_the_options() {
     ),
     "{report}"
   );
+}
+
+/// A plugin that reads the structs of fields' arguments, and asks for those of `requires`, each a type and
+/// a field.
+struct Arguments {
+  needs: bool,
+  requires: &'static [(&'static str, &'static str)],
+  seen: Mutex<Vec<String>>,
+}
+
+impl Arguments {
+  fn new(needs: bool) -> Self {
+    Self {
+      needs,
+      requires: &[],
+      seen: Mutex::new(Vec::new()),
+    }
+  }
+}
+
+impl Plugin for Arguments {
+  fn name(&self) -> &str {
+    "arguments"
+  }
+
+  fn needs_arguments(&self) -> bool {
+    self.needs
+  }
+
+  fn items(&self, cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+    let mut seen = self.seen.lock().expect("no hook panicked");
+    for field in def.fields() {
+      let name = format!("{}.{}", def.name(), cx.model().member(field).name());
+      let Some(item) = cx.arguments(field) else {
+        seen.push(format!("{name} -"));
+        continue;
+      };
+      assert_eq!(item.def().id(), def.id());
+      assert_eq!(item.field().map(|field| field.id()), Some(field));
+      let path = cx.arguments_path(field).expect("a path");
+      let path = path.to_token_stream().to_string().replace(' ', "");
+      assert_eq!(path, format!("super::app::{}", item.ident()));
+      let arguments: Vec<String> = item
+        .fields()
+        .map(|argument| {
+          assert!(argument.rust_type().is_some());
+          let member = argument.member().expect("an argument");
+          assert_eq!(member.parent(), Some(field));
+          String::from(member.name())
+        })
+        .collect();
+      seen.push(format!("{name} {} {}", item.ident(), arguments.join(" ")));
+    }
+    if let Some(item) = cx.item(def.id()) {
+      assert!(item.field().is_none());
+    }
+    if def.name() == "Query" {
+      for (owner, field) in self.requires {
+        let model = cx.model();
+        let owner = model.def(self::def(model, owner));
+        let mut fields = owner.fields().into_iter();
+        let field = fields.find(|&id| model.member(id).name() == *field);
+        let held = cx.require_arguments(field.expect("a field"), def.location());
+        seen.push(format!("{held}"));
+      }
+    }
+    Items::new()
+  }
+}
+
+const ARGUMENTS: &str = "type User { id: ID!  orders(first: Int! = 10, by: Int): Int }\n\
+  interface Node { n(a: Int): Int }\ntype Query { a: Int }\n";
+
+#[test]
+fn a_plugin_that_needs_arguments_turns_them_on() {
+  let analysis = one(ARGUMENTS);
+  let input = ArgumentOptions::new().with_suffix("Input");
+  let named = stating(&[]).with_arguments(Some(input));
+  for (options, needs, expected) in [
+    (stating(&[]), true, &["NodeNArgs", "UserOrdersArgs"][..]),
+    (named, true, &["NodeNInput", "UserOrdersInput"][..]),
+    (stating(&[]), false, &[][..]),
+  ] {
+    let owner = Owner {
+      options,
+      ..Owner::new()
+    };
+    let plugin = Arguments::new(needs);
+    let mut found = structs(&run(&owner, &[&plugin], &analysis), true);
+    found.retain(|name| !["User", "Query"].contains(&name.as_str()));
+    found.sort();
+    assert_eq!(found, expected);
+  }
+}
+
+#[test]
+fn a_plugin_reads_an_arguments_struct() {
+  let plugin = Arguments::new(true);
+  let output = run(&Owner::new(), &[&plugin], &one(ARGUMENTS));
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+  let mut seen = plugin.seen.lock().expect("no hook panicked").clone();
+  seen.sort();
+  assert_eq!(
+    seen,
+    [
+      "Node.n NodeNArgs a",
+      "Query.a -",
+      "User.id -",
+      "User.orders UserOrdersArgs first by"
+    ]
+  );
+}
+
+#[test]
+fn a_missing_struct_says_why() {
+  let analysis = one(
+    "type User { id: ID!  orders(first: Int): Int }\n\
+     type Skipped { n(a: Int): Int }\ntype Query { a: Int }\n",
+  );
+  let skipped = def(analysis.model(), "Skipped");
+  let ask = |needs: bool| {
+    let plugin = Arguments {
+      requires: &[("User", "id"), ("Skipped", "n"), ("User", "orders")],
+      ..Arguments::new(needs)
+    };
+    let mut plan = Plan::new(&analysis);
+    plan.skip(skipped);
+    let output = run_with(&Owner::new(), plan, &[&plugin], &analysis);
+    let seen = plugin.seen.lock().expect("no hook panicked");
+    let answers = seen
+      .iter()
+      .filter(|line| ["true", "false"].contains(&line.as_str()));
+    let answers: Vec<String> = answers.cloned().collect();
+    let reports = output.diagnostics().iter();
+    let reports: Vec<String> = reports
+      .map(|report| {
+        assert_eq!(report.code(), DiagnosticKind::Unsupported.code());
+        report.to_string()
+      })
+      .collect();
+    (answers, reports)
+  };
+  let told = |reports: &[String], wanted: &[&str]| {
+    assert_eq!(reports.len(), wanted.len(), "{reports:#?}");
+    for (report, wanted) in reports.iter().zip(wanted) {
+      assert!(report.contains(wanted), "{report}");
+    }
+  };
+  // In the list's order: by the text, for reports of one place and one code.
+  let why = [
+    "`Skipped` has no item in this run",
+    "`User.id` takes no argument",
+    "this run writes no struct for the arguments of `User.orders`",
+  ];
+  let (answers, reports) = ask(true);
+  assert_eq!(answers, ["false", "false", "true"]);
+  told(&reports, &why[..2]);
+  let (answers, reports) = ask(false);
+  assert_eq!(answers, ["false", "false", "false"]);
+  told(&reports, &why);
 }

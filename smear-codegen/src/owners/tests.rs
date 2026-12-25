@@ -6,13 +6,14 @@ use vitrina_codegen::{FieldModel, ItemModel, VariantModel};
 
 use super::PerDefinition;
 use crate::{
-  Base, CodegenOptions, GenCx, Generator, Item, ItemBody, Items, Position, RustType,
+  ArgumentOptions, Base, CodegenOptions, GenCx, Generator, Item, ItemBody, Items, Position,
+  RustType,
   test_support::{analyze_all, generate_with, stating},
   tree,
 };
 
 const SCHEMA: &str = "enum Mine { A }\nenum Theirs { B }\n\
-  type MineRow { a: Int!  list: [Int!]! }\ntype TheirsRow<T = Int> { b: Int!  t: T  list: [Int!]! }\n\
+  type MineRow { a: Int!  list: [Int!]!  n(x: Int): Int }\ntype TheirsRow<T = Int> { b: Int!  t: T  list: [Int!]!  n(x: Int): Int }\n\
   union MineAny = MineRow\nunion TheirsAny = MineRow\n\
   input MineOne @oneOf { a: Int }\ninput TheirsOne @oneOf { b: Int }\n\
   interface MineFace { a: Int }\ninterface TheirsFace { b: Int }\n";
@@ -27,7 +28,7 @@ struct Recorder {
 impl Recorder {
   fn new(name: &'static str) -> Self {
     Self {
-      options: stating(&[]),
+      options: stating(&[]).with_arguments(Some(ArgumentOptions::new())),
       name,
       called: RefCell::default(),
     }
@@ -74,6 +75,21 @@ impl Generator for Recorder {
   fn field(&self, cx: &mut GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Option<FieldModel> {
     self.record("field", owner);
     cx.default_field(self, owner, field)
+  }
+
+  fn arguments(&self, cx: &mut GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Items {
+    self.record("arguments", owner);
+    cx.default_arguments(self, owner, field)
+  }
+
+  fn argument(
+    &self,
+    cx: &mut GenCx<'_, '_>,
+    owner: Def<'_>,
+    argument: Member<'_>,
+  ) -> Option<FieldModel> {
+    self.record("argument", owner);
+    cx.default_argument(self, owner, argument)
   }
 
   fn enum_value(
@@ -169,6 +185,8 @@ fn each_definition_has_one_owner() {
     "interface",
     "union",
     "field",
+    "arguments",
+    "argument",
     "enum_value",
     "one_of_field",
     "union_member",

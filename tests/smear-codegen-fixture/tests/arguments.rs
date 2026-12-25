@@ -1,6 +1,12 @@
 //! The `arguments` tree: the struct of each field's arguments, compiled and run.
 
 use packvec::Utf8Bytes;
+use serde_json::{from_str, to_string};
+use smear_codegen_fixture::arguments::app::{
+  AnswersUserOrdersArgs, NodeRelatedArgs, Order, QueryUserArgs, Range, UserOrdersArgs,
+  UserRelatedArgs,
+};
+
 fn tags() -> Vec<Utf8Bytes> {
   vec![Utf8Bytes::from_static("new")]
 }
@@ -47,3 +53,32 @@ fn a_required_argument_is_a_parameter() {
   assert_eq!(args.id(), "u1");
 }
 
+#[test]
+fn a_missing_argument_reads_its_default() {
+  let args: UserOrdersArgs = from_str(r#"{"tags":["new"]}"#).expect("the arguments");
+  assert_eq!(args.first(), 10);
+  assert_eq!(args.by(), Order::Newest);
+  assert_eq!(args.within().from(), Some(1));
+  assert_eq!(
+    to_string(&args).expect("JSON"),
+    concat!(
+      r#"{"first":10,"after":null,"by":"NEWEST","tags":["new"],"#,
+      r#""within":{"from":1,"to":100},"near":null,"old":null}"#
+    )
+  );
+  assert!(from_str::<UserOrdersArgs>("{}").is_err());
+}
+
+/// Answers how many orders it was asked for.
+struct Orders;
+
+impl AnswersUserOrdersArgs for Orders {
+  fn answer(&self, args: &UserOrdersArgs) -> String {
+    args.first().to_string()
+  }
+}
+
+#[test]
+fn a_plugin_names_the_struct() {
+  assert_eq!(Orders.answer(&UserOrdersArgs::new(tags())), "10");
+}

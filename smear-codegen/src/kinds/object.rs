@@ -145,17 +145,19 @@ pub(crate) fn with_members(
   if need_mutable_key_allow {
     model.push_item_attr(mutable_key_allow_attr());
   }
-  for attr in serde::item_attrs(cx, def) {
+  for attr in serde::item_attrs(cx, whose) {
     model.push_item_attr(attr);
   }
-
-  if let Some(mut phantom) = crate::types::generics::build_phantom_field(cx, def) {
+  // The struct of a field's arguments has no type parameter.
+  if let Whose::Def(def) = whose
+    && let Some(mut phantom) = crate::types::generics::build_phantom_field(cx, cx.model().def(def))
+  {
     if serde::switched(cx.options()).is_some() {
       phantom.push_attr(serde::skip());
     }
     model.push_field(phantom);
   }
-  serde::fields(cx, def, &mut model, &member_ids);
+  serde::fields(cx, whose, &mut model, &member_ids);
 
   let has_init_value = model.fields().iter().any(|field| {
     field

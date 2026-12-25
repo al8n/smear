@@ -252,6 +252,20 @@ fn a_constant_meets_a_field() {
     page("LIMIT")
   )));
 
+  // An argument is a parameter too, of the `new` of its field's struct.
+  let text = format!("{limit}type Q {{ f(a: Int @rust(name: \"LIMIT\")): Int }}\n");
+  let on = options().with_arguments(Some(ArgumentOptions::new()));
+  let (at, message, help, labelled) =
+    refused(&generate(&one(&text), &on), DiagnosticKind::NameCollision);
+  assert_eq!(
+    (at, labelled),
+    (text.find("a: Int").map(|at| at + before), true)
+  );
+  assert!(message.contains("the argument `a` of `Q.f`"), "{message}");
+  assert_eq!(help, "give the argument another Rust name");
+  silent(&run(&text));
+}
+
 /// The base, but that it writes no constant.
 struct Quiet(CodegenOptions);
 

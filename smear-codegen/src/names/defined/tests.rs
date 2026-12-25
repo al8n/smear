@@ -5,8 +5,8 @@ use tokora::diagnostic::Diagnose;
 
 use super::{Space, defined};
 use crate::{
-  Base, CodegenOptions, DiagnosticKind, GenCx, Generator, HeldType, Item, Items, Output, Plan,
-  Plugin, PluginCx,
+  ArgumentOptions, Base, CodegenOptions, DiagnosticKind, GenCx, Generator, HeldType, Item, Items,
+  Output, Plan, Plugin, PluginCx,
   test_support::{analyze_all, run_with, stating},
 };
 
@@ -464,6 +464,54 @@ fn two_generators_give_one_associated_name() {
     &run("enum Grade { A B }\n", &[&constant]).1,
     COLLISION,
     &["adds `A` to `Grade`"],
+    0,
+  );
+
+  let on_arguments = Adds::new("columns", |def| {
+    when(
+      def,
+      "User",
+      parse_quote!(
+        impl UserOrdersArgs {
+          pub fn set_first(&self) {}
+        }
+      ),
+    )
+  });
+  let analysis = analyze_all(&[("app", "type User { orders(first: Int): Int }\n")]);
+  let on = stating(&[]).with_arguments(Some(ArgumentOptions::new()));
+  let output = run_with(
+    &Base::new(on),
+    Plan::new(&analysis),
+    &[&on_arguments],
+    &analysis,
+  );
+  one_report(
+    &output,
+    COLLISION,
+    &[
+      "the plugin `columns` adds `set_first` to `UserOrdersArgs`",
+      "from the generator's item for `User`",
+    ],
+    0,
+  );
+
+  let on_value = Adds::new("columns", |def| {
+    when(
+      def,
+      "Priced",
+      parse_quote!(
+        impl super::app::PricedValue {
+          pub const Money: u8 = 0;
+        }
+      ),
+    )
+  });
+  let text = "interface Priced { cents: Int! }\ntype Money implements Priced { cents: Int! }\n";
+  one_report(
+    &run(text, &[&on_value]).1,
+    COLLISION,
+    &["adds `Money` to `PricedValue`"],
     0,
   );
 

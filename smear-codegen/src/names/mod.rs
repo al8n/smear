@@ -608,6 +608,11 @@ impl Names {
     self.arguments.get(&field)
   }
 
+  /// Each such struct's name, with the field.
+  pub(crate) fn all_arguments(&self) -> impl Iterator<Item = (MemberId, &Ident)> {
+    self.arguments.iter().map(|(&field, name)| (field, name))
+  }
+
   /// The field of `def` whose arguments' struct has the name `name`.
   pub(crate) fn arguments_named(&self, def: DefId, name: &Ident) -> Option<MemberId> {
     let key = (def, name.unraw().to_string());
