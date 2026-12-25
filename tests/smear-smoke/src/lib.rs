@@ -613,6 +613,15 @@ pub fn serde_limits() -> &'static str {
   assert_serde::<smear::proto::Limits>()
 }
 
+/// `http` — the server's machine, reachable through the crate named `smear`, down to a path that a
+/// tier gates. `assert-contracts` changes what that machine does about a mistake of its driver's and
+/// adds no path, so the fence in `smear` is what holds it.
+pub fn http_options() -> bool {
+  let prefix = smear::http::RoutePath::new("/files");
+  let options = prefix.map(|prefix| smear::http::Options::new().with_download_prefix(prefix));
+  options.is_ok_and(|options| options.max_uploads() > 0)
+}
+
 /// `rowan_0_17` — the lossless CST tower, reachable through the crate named `smear` for the first time
 /// (#81). A `parse_document` -> [`Parse`] -> `SyntaxNode` round trip.
 ///

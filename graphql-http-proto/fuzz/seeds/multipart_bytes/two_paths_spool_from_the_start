@@ -1,0 +1,13 @@
+--b
+Content-Disposition: form-data; name="operations"
+
+{"query":"mutation ($a: Upload!, $b: Upload!) { two(a: $a, b: $b) }","variables":{"a":null,"b":null}}
+--b
+Content-Disposition: form-data; name="map"
+
+{"0":["variables.a","variables.b"]}
+--b
+Content-Disposition: form-data; name="0"; filename="a.txt"
+
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+--b--

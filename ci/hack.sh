@@ -125,7 +125,7 @@ $CARGO $TOOLCHAIN hack clippy -p smear-parser --each-feature --features alloc,ro
 # capability or a forward to a dependency — so pass 2 already builds each of them in the only
 # combination the old single-crate run gave it.
 #
-# `rowan_0_17`, `lossless-coverage`, `validator`, `introspection`, `proto` and `analysis` are
+# `rowan_0_17`, `lossless-coverage`, `validator`, `introspection`, `proto`, `http` and `analysis` are
 # excluded because they already imply `parser`, so their pass-2 cells ARE pairs; `default`,
 # `std` and `--all-features` are excluded because the `std` tier is pass 1's and pass 4's, and
 # `--no-default-features` because `parser,alloc` is already pass 2's `parser` row. The aliases are
@@ -143,7 +143,7 @@ echo "== pass 3: the parser x feature pairs, on the alloc tier =="
 # shellcheck disable=SC2086
 $CARGO $TOOLCHAIN hack clippy -p smear --each-feature --features parser,alloc --tests --keep-going \
   --exclude-features \
-  rowan,rowan_0_17,lossless-coverage,validator,introspection,proto,analysis,default,std,bytes,bstr,hipstr,packvec \
+  rowan,rowan_0_17,lossless-coverage,validator,introspection,proto,http,analysis,default,std,bytes,bstr,hipstr,packvec \
   --exclude-no-default-features --exclude-all-features || status=1
 
 # Pass 3b — the same lesson for `smear-compiler`, which is one crate where it was four.
@@ -194,7 +194,7 @@ echo "== pass 4: the std tier, without alloc =="
 # shellcheck disable=SC2086
 $CARGO $TOOLCHAIN hack clippy --each-feature --features std --ignore-unknown-features --tests \
   --keep-going --exclude-features \
-  default,bytes,bstr,hipstr,packvec,rowan,graphql,graphqlx,parser,validator,proto,introspection,analysis,materialized-numbers,test-support \
+  default,bytes,bstr,hipstr,packvec,rowan,graphql,graphqlx,parser,validator,proto,http,introspection,analysis,materialized-numbers,test-support \
   --exclude-no-default-features --exclude-all-features || status=1
 
 exit "$status"

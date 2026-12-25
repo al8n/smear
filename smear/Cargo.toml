@@ -58,14 +58,14 @@ default = ["std", "graphql", "graphqlx", "parser"]
 # workspace no longer has: `std`, both dialects, and the parser, which a `smear` dependency
 # compiled unconditionally. A default build compiled the same code before and after the merge.
 
-alloc = ["smear-lexer/alloc", "smear-parser?/alloc", "smear-compiler/alloc", "graphql-proto?/alloc", "tokora/alloc", "bstr_1?/alloc", "packvec_0_1?/alloc"]
+alloc = ["smear-lexer/alloc", "smear-parser?/alloc", "smear-compiler/alloc", "graphql-proto?/alloc", "graphql-http-proto?/alloc", "tokora/alloc", "bstr_1?/alloc", "packvec_0_1?/alloc"]
 
 # `thiserror/default` is gone from this list and is NOT a lost forward. The only
 # `#[derive(thiserror::Error)]` in the tree is `smear-lexer`'s `LengthError`, so the crate that
 # derives it is now the crate that owns the forward, and `smear-lexer/std` below is what turns it
 # on. `smear-smoke::std_tier` asserts that exact `impl std::error::Error` across a real dependency
 # edge, so a dropped forward is a compile error in a member rather than a silent tier change.
-std = ["smear-lexer/std", "smear-parser?/std", "smear-compiler/std", "graphql-proto?/std", "tokora/std", "bytes_1?/std", "bstr_1?/std", "hipstr_0_8?/std", "packvec_0_1?/std"]
+std = ["smear-lexer/std", "smear-parser?/std", "smear-compiler/std", "graphql-proto?/std", "graphql-http-proto?/std", "tokora/std", "bytes_1?/std", "bstr_1?/std", "hipstr_0_8?/std", "packvec_0_1?/std"]
 
 graphql = ["smear-lexer/graphql", "smear-parser?/graphql"]
 # Tracks a moving dialect spec: the GraphQLx surface is semver-exempt until the dialect
@@ -134,7 +134,7 @@ proto = ["validator", "dep:graphql-proto"]
 # every build, feature or no feature, because an introspection *query* is an executable document
 # that draft 5.3.1 asks about like any other. This feature is only about where a schema comes
 # *from*, and `smear-compiler/src/schema/builtin.rs` carries that distinction at the other end.
-introspection = ["validator", "smear-compiler/introspection"]
+introspection = ["validator", "smear-compiler/introspection", "graphql-http-proto?/introspection"]
 
 # GraphQLx schema analysis (`smear::analysis`): GraphQLx packages in, a resolved model and its
 # diagnostics out. It implies `parser` and `graphqlx`, because the analyzer reads the GraphQLx
@@ -149,7 +149,23 @@ analysis = ["parser", "graphqlx", "smear-compiler/graphqlx"]
 # and this asks `graphql-proto` for nothing, so it implies neither `proto` nor a tier. The feature
 # fence in `src/lib.rs` asserts the two agree, because the impls are not namespaced and no
 # re-export could hide them.
-serde = ["graphql-proto?/serde"]
+#
+# With `http` it is the machine's options too, `http::Options`, forwarded the same way.
+serde = ["graphql-proto?/serde", "graphql-http-proto?/serde"]
+
+# The GraphQL server's machine (`smear::http`): GraphQL over HTTP, as event streams and over
+# WebSockets, with files both ways, as one Sans-I/O state machine per connection. It implies `proto`,
+# whose executor it speaks for over the wire, and `bytes_1`, since it reads requests out of `Bytes`
+# and its tiers turn that on in the parser. It implies no tier; what needs an allocator there is
+# gated on one, as everywhere here.
+#
+# A driver that joins it to sockets chooses a runtime and a TLS stack, which is an application's
+# choice, so no feature here brings one.
+http = ["proto", "bytes_1", "dep:graphql-http-proto"]
+
+# The machine panics on a mistake of its driver's, where it would otherwise report it. For the tests
+# of a driver. Forwarded weakly: without `http` there is no machine, and this asks for nothing.
+assert-contracts = ["graphql-http-proto?/assert-contracts"]
 
 # The four source backings. Each forwards to `smear-lexer`, which is where the `Source`
 # implementations live; the `dep:` half survives only for the three this package's own test
@@ -274,6 +290,9 @@ smear-compiler.workspace = true
 # capability of its own accord; the unconditional edge above is what keeps `smear::diagnostic`
 # ungated, and the two requests unify the way cargo unifies any two.
 graphql-proto = { workspace = true, optional = true }
+
+# The server's machine, behind `http`.
+graphql-http-proto = { workspace = true, optional = true }
 
 # `hipstr_0_8`, `bytes_1`, `bstr_1` and `packvec_0_1` stay optional dependencies HERE, not only
 # forwards, because this package's own `tests/` name those types directly to build a source of each

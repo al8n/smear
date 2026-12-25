@@ -8,6 +8,7 @@ members = [
   "tests/smear-noatomic",
   "smear-parser",
   "smear-compiler",
+  "smear-reactor",
   "tests/smear-smoke",
 ]
 
@@ -72,8 +73,9 @@ members = [
 # and unify them into smear's own build — which is exactly the unification it exists to escape. It
 # carries its own `[workspace]` table; this says the same thing a second time, so a future `members`
 # glob cannot swallow it. `ci/noalloc/` is excluded for the same reason: no other member's features
-# may unify into its `smear`.
-exclude = ["ci/downstream", "ci/noalloc"]
+# may unify into its `smear`. `graphql-http-proto/fuzz` is built by nightly, with a sanitizer, and
+# carries its own `[workspace]` table too.
+exclude = ["ci/downstream", "ci/noalloc", "graphql-http-proto/fuzz"]
 
 resolver = "3"
 

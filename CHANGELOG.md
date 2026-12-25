@@ -4,6 +4,9 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear`: a feature `http` mounts the GraphQL server's machine, `graphql-http-proto`, as
+  `smear::http`. It implies `proto` and `bytes_1`, and no tier. `alloc`, `std`, `serde` and
+  `introspection` reach the machine too, and `assert-contracts` is its own.
 - `smear-compiler`: a GraphQLx union's own default, and with it every form of the language.
   - **`union Id = u64 | string = 0u64`** is a value of the union: `Def::default()` answers it, and
     the walk reaches it at `Site::TypeDefault`. `= A`, a member's name, is that member's own default,
