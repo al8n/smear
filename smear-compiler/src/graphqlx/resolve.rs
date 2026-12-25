@@ -1944,6 +1944,10 @@ impl Scopes<'_> {
       if !search.open() {
         return;
       }
+      if skip_constants && is_constant_target(names, bound.target) {
+        search.visit(&self.near);
+        continue;
+      }
       search.offer(&self.near, names.spelling(key.name));
     }
     let first = GlobKey {
@@ -1963,7 +1967,10 @@ impl Scopes<'_> {
       self.offer_declared(search, names, target, namespace, skip_constants);
     }
     for &root in self.roots.iter().take(ROOT) {
-      self.offer_bindings(search, names, root, namespace);
+      if !search.open() {
+        return;
+      }
+      self.offer_bindings(search, names, root, namespace, skip_constants);
     }
     if packages && namespace == TYPE {
       self.offer_packages(search, self.package_of(module));
@@ -2016,6 +2023,10 @@ impl Scopes<'_> {
     {
       if !search.open() {
         return;
+      }
+      if skip_constants && names.def_kind(binding.def) == Some(DefKind::Constant) {
+        search.visit(&self.near);
+        continue;
       }
       search.offer(&self.near, names.spelling(binding.name));
     }
