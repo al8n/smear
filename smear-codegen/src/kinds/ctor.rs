@@ -7,16 +7,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
-use smear_compiler::graphqlx::{DefId, Diagnostic, MemberId, Model, TyKind, ValueId, ValueKind};
+use smear_compiler::graphqlx::{
+  DefId, DefKind, Diagnostic, MemberId, Model, TyKind, ValueId, ValueKind,
+};
 use syn::{Ident, parse_quote};
 use vitrina_codegen::CtorModel;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, Shape,
+  DiagnosticKind, GenCx, Shape,
   driver::Tables,
   graph,
   names::Names,
-  values::{Call, Lowered, Refused},
+  outline::Whose,
+  rust_type::{Leaf, Lower},
+  types::position_repr,
+  values::{Call, Lowered, Refused, fixed_default, is_fixed, writes_default},
   walk::{Disposition, Kind},
 };
 
@@ -243,9 +248,17 @@ impl Ctors {
   }
 }
 
-/// Which generated items implement `Default`.
+/// Which generated items implement `Default`, each by the default that the schema gives its type.
 pub(crate) struct Defaultable {
   defs: BTreeSet<DefId>,
+/// What a parameter of `new` asks, for its struct to have a `Default`.
+enum Asks {
+  /// Nothing: its type's default has a place in Rust.
+  Nothing,
+  /// That this definition's struct has one.
+  Struct(DefId),
+  /// What Rust cannot give, or the schema does not.
+  Never,
 }
 
 impl Defaultable {
@@ -256,11 +269,17 @@ impl Defaultable {
     }
   }
 
-  /// With [`CodegenOptions::default_impls`] off, none. Otherwise each emitted struct whose `new` has
-  /// no parameter.
-  pub(crate) fn read(ctors: &Ctors, options: &CodegenOptions) -> Self {
-    if !options.default_impls() {
-      return Self::empty();
+  /// With [`CodegenOptions::default_impls`](crate::CodegenOptions::default_impls) off, none.
+  /// Otherwise a least fixed point over what this run writes: an enum, an interface's value enum and a union
+  /// whose definition writes a default, and a struct each of whose fields starts without the
+  /// caller, or has a type with a default that Rust can write. A generic struct is here when `new`
+  /// takes no parameter, since a type that names a type parameter has no default.
+  ///
+  /// smear says whether a type has one.
+  pub(crate) fn read(cx: &GenCx<'_, '_>) -> Self {
+    let mut out = Self::empty();
+    if !cx.options().default_impls() {
+      return out;
     }
     let defs = ctors
       .params
@@ -274,6 +293,59 @@ impl Defaultable {
   /// Whether the item of `def` implements `Default`.
   pub(crate) fn has(&self, def: DefId) -> bool {
     self.defs.contains(&def)
+/// What the parameter `member` of a `new` asks for its struct's `Default`. A position that holds
+/// another Rust type than the definition's own has no default: nobody wrote one for it.
+fn asks(cx: &GenCx<'_, '_>, member: MemberId) -> Asks {
+  let (model, tables) = (cx.model(), cx.tables());
+  let member = model.member(member);
+  let (Some(expr), Some(rust_type)) = (member.ty(), tables.field_type(member.id())) else {
+    return Asks::Never;
+  };
+  let ty = model.type_expr(expr).ty();
+  if !model.ty(ty).has_default() {
+    return Asks::Never;
+  }
+  if is_fixed(model, ty) {
+    return match fixed_default(cx, ty, rust_type) {
+      Some(_) => Asks::Nothing,
+      None => Asks::Never,
+    };
+  }
+  let TyKind::Named(named) = model.ty(ty).kind() else {
+    return Asks::Never;
+  };
+  let of = named.def();
+  let mut held = rust_type.lower().as_ref();
+  while let Lower::Box(inner) = held {
+    held = inner;
+  }
+  match (held, model.def(of).kind()) {
+    (Lower::Leaf(Leaf::Generated { def, .. }), DefKind::Object | DefKind::InputObject)
+      if *def == of =>
+    {
+      Asks::Struct(of)
+    }
+    // The default of a union that is elsewhere builds a value of that tree's item.
+    (Lower::Leaf(Leaf::Generated { def, .. }), DefKind::Union) if cx.place(*def).is_elsewhere() => {
+      Asks::Never
+    }
+    (Lower::Leaf(Leaf::Generated { def, .. }), DefKind::Enum | DefKind::Union) if *def == of => {
+      Asks::Nothing
+    }
+    (Lower::Leaf(Leaf::Interface { def, instance, .. }), DefKind::Interface) if *def == of => {
+      match instance {
+        Some(at) if writes_default(cx, model.def(of), *at) => Asks::Nothing,
+        _ => Asks::Never,
+      }
+    }
+    (Lower::Leaf(Leaf::Routed(_) | Leaf::ExternGeneric { .. }), DefKind::Scalar)
+      if !rust_type.is_opaque()
+        && position_repr(model, member).is_none()
+        && !tables.routes().is_sent_elsewhere(of) =>
+    {
+      Asks::Nothing
+    }
+    _ => Asks::Never,
   }
 }
 

@@ -619,6 +619,29 @@ fn main() {
     .map(drop)
   });
 
+  // The `type_defaults` tree.
+  let type_defaults_dir = Directory::read("app", "schemas/type_defaults", Layout::Flat, Tier::Std)
+    .expect("schemas/type_defaults is readable");
+  type_defaults_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let type_defaults_gen = Base::new(
+    CodegenOptions::new()
+      .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+      .with_default_impls(true),
+  );
+  let type_defaults_pkg = type_defaults_dir.package();
+  let type_defaults_schema = Schema::new(&type_defaults_gen, &type_defaults_pkg, &[]);
+  tree(&mut failed, "type_defaults", || {
+    build::write(
+      &type_defaults_schema,
+      &Limits::new(),
+      &Options::new(),
+      "type_defaults.rs",
+    )
+    .map(drop)
+  });
+
   assert!(
     failed.is_empty(),
     "these trees failed: {}",

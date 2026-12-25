@@ -1,3 +1,7 @@
+use smear_compiler::graphqlx::{
+  Analysis, Def, IntegerProvider, Layout, Limits, Options, Package, SourceFile, Tier,
+  analyze as analyze_packages, schema,
+};
 use tokora::diagnostic::Diagnose;
 
 use crate::{
@@ -349,3 +353,19 @@ fn a_computed_value_reaches_a_constructor_as_its_digits() {
   assert!(!file.contains("<<"), "{file}");
 }
 
+#[test]
+fn a_computed_value_past_every_primitive_is_its_digits() {
+  let text = "schema @repr(for: u256, lang: \"rust\", type: \"String\") { query: Query }\n\
+              type Query { ok: Int }\n\
+              const WIDE: u256 = const { 1 << 200 }\n";
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_integers(IntegerProvider::numo())
+    .with_files([SourceFile::new("schema.graphqlx", text)]);
+  let analysis = analyze_packages(&root, &[], &Limits::new(), &Options::new());
+  let file = silent(&generate(&analysis, &options()));
+  let digits = "1606938044258990275541962092341162602522202993782792835301376";
+  assert!(
+    file.contains(&format!("::std::string::String::from(\"{digits}\")")),
+    "{file}"
+  );
+}

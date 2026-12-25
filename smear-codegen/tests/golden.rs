@@ -596,6 +596,37 @@ fn switches() {
 }
 
 #[test]
+fn type_defaults() {
+  let options = CodegenOptions::new()
+    .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+    .with_default_impls(true);
+  case("type_defaults", options, |file| {
+    let implemented: Vec<String> = app_module(file)
+      .iter()
+      .filter_map(|item| match item {
+        syn::Item::Impl(imp) => {
+          let (path, ..) = imp.trait_.as_ref()?;
+          let of = imp.self_ty.to_token_stream().to_string();
+          let of = of.rsplit(' ').next()?.to_owned();
+          (path.segments.last()?.ident == "Default").then_some(of)
+        }
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      implemented,
+      [
+        "Color",
+        "ShapeValue",
+        "NamedValue",
+        "Circle",
+        "Page",
+        "Settings"
+      ]
+    );
+  });
+}
+
 fn serde() {
   let options = CodegenOptions::new()
     .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])

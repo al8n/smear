@@ -419,3 +419,18 @@ fn a_run_takes_steps_by_what_it_finds_in_another() {
     steps
   });
 }
+#[test]
+fn a_wide_chain_does_not_double() {
+  // Each object's default is a call, and never the fields of the next written out twice.
+  at_most_twice(|n| {
+    let analysis = one(&format!(
+      "{} type C{n} {{ v: Int! }} type R {{ c: C0! = {{}} }}",
+      each(n, |i| format!("type C{i} {{ a: C{0}!  b: C{0}! }}", i + 1))
+    ));
+    let options = stating(&[]).with_default_impls(true);
+    let (output, steps) = counted(|| generate(&analysis, &options));
+    assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+    steps
+  });
+}
+

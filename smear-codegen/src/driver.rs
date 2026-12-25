@@ -1125,7 +1125,9 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     // How `new` starts each field, which items implement `Default` by that, and so which fields
     // do: the claims read it.
     tables.ctors = Ctors::starts(model, &tables);
-    tables.defaultable = Defaultable::read(&tables.ctors, self.options);
+    let gen_cx = GenCx::new(cx, &tables, self.options, None, &self.reports);
+    let defaultable = Defaultable::read(&gen_cx);
+    tables.defaultable = defaultable;
     mark_defaults(&mut tables.field_types, &tables.defaultable);
     // What each trait asks of the objects that implement it, whose fields have their boxes by now.
     let mut gen_cx = GenCx::new(cx, &tables, self.options, None, &self.reports);
