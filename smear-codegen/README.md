@@ -1,0 +1,183 @@
+# smear-codegen
+
+The shared Rust code generator for GraphQL and GraphQLx schemas.
+
+It turns an `Analysis`, the answer of smear's analyzer, into one Rust source file of structs and
+enums with [vitrina](https://crates.io/crates/vitrina)'s accessors. The base generates what every
+downstream needs, and a downstream extends it through a trait whose default methods return editable
+vitrina models. The base prints the models, once, at the end.
+
+Its diagnostics are the `smear::codegen` family of codes, reported through smear's own diagnostics.
+
+## Status
+
+In progress, and `publish = false` for now. It has the base: the `Generator` trait, the walk,
+the Rust types, the items and the lowering of values, a `build.rs` helper, and the `codegen`
+package that defines `@rust` and `@default`. Nothing here is released.
+
+## Features
+
+The crate declares no Cargo feature: every generation switch is a runtime option.
+
+A graph that holds `smear` without its `analysis` feature beside this crate does not compile: turn
+`smear/analysis` on. A `build.rs` user is not affected, since a build-dependency is resolved apart.
+
+## Interfaces
+
+An interface is a trait whose getters lend what its fields hold, implemented by each object that lists
+it. Beside `Node` stand `NodeExt` and the enum `NodeValue`, which a field typed by the interface holds.
+A marker is an empty trait, with an impl for each type that
+lists it. Generic interfaces are not generated yet.
+
+## Unions
+
+A union is an enum with a newtype variant for each member, in order: `union SearchResult = User | Repo`
+is `enum SearchResult { User(User), Repo(Repo) }`. The variant of `Page<User>` is `PageUser`.
+
+## Several trees and crates
+
+A run takes a plan, which skips definitions, leaves fields out, and holds a definition as another
+Rust type. A package whose Rust items another crate holds is stated in the options, and its items are
+then named at their path and not written.
+
+One build can write several trees of one schema, `build::write_runs`, and a later run finds in an
+earlier one the items that both would write alike.
+
+Plugins run beside the one generator that decides the layout: each reads the items the file holds,
+and adds items of its own.
+
+## Registering from Rust
+
+A library that builds on the generator brings its scalars and routes without a line in any schema:
+
+```rust,ignore
+let options = CodegenOptions::new();
+let query = Downstream::new("query", &options)
+  .with_scalar(Scalar::new("Money", "rust_decimal::Decimal", Tier::Alloc).with_literal("query::money"))
+  .with_route("^::alloc::string", "String");
+let generator = Base::new(options);
+let downstreams = [&query];
+let schema = Schema::new(&generator, &root, &[]).with_downstreams(&downstreams);
+```
+
+A schema then writes `use ^::query::Money`, or `^::query::Money`, and every `string` of the program
+is a Rust `String`. What is registered is GraphQLx source, so a mistake in it has a file, a line and a
+column. In the File form, which is GraphQL's, the definitions join the root package.
+
+A library has no `Query` type, so it waives two codes: `missing-query-root-operation-type`, and, for
+a route, which is an `extend schema`, `schema-extension-without-schema`.
+
+## What a schema says about a Rust type
+
+`@rust` on a scalar says what the generator should know about the Rust type its `@extern` names:
+
+```graphqlx
+scalar Url @extern(lang: "rust", type: "url::Url")
+           @rust(view: "&str", via: "url::Url::as_str", literal: "crate::url")
+```
+
+- `view` and `via` are the type a field's getter answers and the function that makes it from the
+  field, a `const fn` with `viaConst: true`. A generic scalar takes none.
+- `copy: true` is a type that is `Copy`, and is read by value.
+- `literal` is the type's constructor, a `fn(&str) -> T`, a `const fn` with `literalConst: true`. A
+  default written as a literal of the scalar is a call of it. It returns the value or panics:
+  without `literalConst` it panics when `new` runs. It is given one text, so `"1"` and `1` reach it
+  alike: a string's own value, and anything else as it is written.
+- `collection: true` is a `@map` or `@set` scalar whose Rust type implements vitrina's `Mapping` or
+  `Set`.
+
+A fact belongs to the Rust type, not to the scalar: it holds at every position that has the type,
+and two scalars that say different things of one type are an error. Give each scalar a Rust type of
+its own, a newtype, where they differ.
+
+`CodegenOptions::with_type_facts` says the same from Rust, and two things no directive states: that
+a type is `Default`, and an attribute for each field of it.
+
+## Serde
+
+`CodegenOptions::with_serde(Some(SerdeOptions::new()))` makes every item serde's `Serialize` and
+`Deserialize`, in the JSON that GraphQL speaks: the schema's names, `null` for an absent value, and a
+union or an interface's value told by `__typename`. A field of an input with a default in the schema
+reads a missing value as it; a field of an object does not. A field with a default in the schema and
+one of `@rust` reads as Rust's.
+
+The including crate turns on serde's feature `derive`, packvec's `serde`, and vitrina's `serde_1`
+for a `Presence` field.
+
+What it does not do:
+
+- `bytes` is written as packvec writes it, an array of numbers in JSON;
+- a 128-bit integer inside a union or an interface does not read back;
+- a map keyed by an integer or a `bool`, inside a union or an interface, does not read back from
+  JSON;
+- a type of another crate that asks more of its argument than serde's traits, such as a map that
+  hashes its key, does not compile under the bound: a hook writes the item's own;
+- a union of a generic object's instantiations, or of anything that is not an object, has no tag and
+  is refused.
+
+## Absent, null and a value
+
+A nullable input field is an `Option`, which holds an absent field and a written null alike. With
+`@rust(presence: true)`, on the field or on its input object, it is vitrina's `Presence`, which holds
+the three apart:
+
+```graphqlx
+input UserPatch {
+  bio: String @rust(presence: true)
+}
+```
+
+On an input object the argument stands for each nullable field that has no default.
+
+A tree that holds a `Presence` needs vitrina 0.1.3 at run time, and vitrina's feature `serde_1` when
+its structs derive serde's traits. Each `Presence` field then carries serde's
+`#[serde(default, skip_serializing_if = "::vitrina::Presence::is_absent")]`; under another
+serializer's derive it carries none.
+
+Under serde's derive alone, a nullable field with a default reads a missing key as `None`, and writes
+`None` as `null`. A GraphQL executor fills the default in; the derive does not.
+
+## Where an item came from
+
+Each item made for a definition ends its docs with where the schema defines it, as in
+``Defined at `schema.graphqlx:12:3`.`` (`CodegenOptions::with_defined_at`).
+
+The build helper also writes `<file_name>.spans.json` beside the file
+(`CodegenOptions::with_span_table`): for each item, field, variant and method, its lines, its bytes
+and the schema position it came from. A `build.rs` cannot rewrite the messages rustc reports for the
+crate that includes the file, so an error there names a line of the generated file, and the table
+leads from it to the schema.
+
+The table names the file it is of by length and hash, over the bytes on the disk. A generated file
+that is checked in must keep its `\n` line ends: a checkout that turns them into `\r\n` makes
+another file, which the table is not of. `*.rs text eol=lf` in `.gitattributes` holds them.
+
+## Switches
+
+Each is a runtime option of `CodegenOptions`, off unless set.
+
+| Switch | What it adds | What it does not |
+|---|---|---|
+| `default_impls` | `impl Default`, which calls `new`, for each struct whose `new` takes no parameter; fields of such a struct gain `clear_x`, `without_x` and `take_x` | no `Default` for an enum, and none where the derives hold it already |
+| `schema_defaults` | `default_<field>()` for each default, and `DEFAULT_<FIELD>` when the value is `const`; `new` calls them | no constant for `@rust(default:)`, and nothing for a field written as a bare `T` |
+| `display` | on each enum, `Display`, `FromStr`, `TryFrom<&str>` and `try_from_str` over the schema's value names, with `Parse<Enum>Error` | no trimming, no other case; nothing on a union's or a `@oneOf`'s enum |
+
+## Including generated code
+
+Include the generated file inside a module of its own with the allows below:
+
+```rust,ignore
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+mod schema {
+  include!(concat!(env!("OUT_DIR"), "/schema.rs"));
+}
+```
