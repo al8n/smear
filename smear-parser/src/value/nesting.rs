@@ -57,7 +57,7 @@
 //! The *type* grammar does not have that property, which is why this module exports two shapes
 //! rather than one. `graphql::ast::Type` nests through a single owned `Box`, and `graphqlx`'s
 //! nests through one as well plus a generic-argument container; [`Nest`] covers the owned-pointer
-//! positions and [`Nested`] covers the container ones, over one worklist and one [`Nestable`].
+//! positions and [`Nested`] covers the container ones, over one walk and one [`Nestable`].
 //!
 //! A recursion through a *single* owned value has no such door, and [`Nest`] is the answer to it:
 //! `ty::Type`'s `List(Box<ListType<Self>>)` is the shape, there is no container in that cycle, and
@@ -223,7 +223,7 @@
 //! payload, so it seats nothing a bounded constructor did not.
 //!
 //! **The rule, and the argument it replaced.** *Every generic parameter that a [`Nestable`] type
-//! owns and drops in place — rather than hands to the worklist — takes the bound at every public
+//! owns and drops in place — rather than gives to the walk — takes the bound at every public
 //! door, with no exemption from a type alias.*
 //!
 //! The earlier version of this paragraph excused `Directives`, `Arguments`, `Alias`,
@@ -238,9 +238,9 @@
 //! [`Nestable`] is sealed, so the set of things this crate's release can be handed is exactly the
 //! sealed impl list. For each of those, a parameter it owns and drops in place is reachable:
 //!
-//! * `ObjectField<Name, Value, Span>` — `Value` is handed to the worklist; **`Name` and `Span` are
+//! * `ObjectField<Name, Value, Span>` — `Value` is what the walk goes on with; **`Name` and `Span` are
 //!   dropped in place and both take the bound**.
-//! * `MapEntry<Key, Value, Span>` — `Key` and `Value` are both [`Nestable`] and both handed over,
+//! * `MapEntry<Key, Value, Span>` — `Key` and `Value` are both [`Nestable`] and both gone into,
 //!   so neither is a payload; `Span` is dropped in place and takes the bound.
 //! * the six value enums, both `Type` families, both `Selection`s and `UseTree` — their
 //!   parameters are `S`, `Span` and `I`, bounded at the doors that seat them.
@@ -368,13 +368,19 @@
 //!
 //! In a tree of values a slot may be of another kind than what it is to keep: a list's is one for
 //! nodes, and an object's one for fields. Then the node is made anew, with the slot that it takes: see
-//! [`Nestable::keeping`].
+//! [`Nestable::remade`].
 //!
 //! A chain of single children, through pointers or through containers of one element, keeps nothing
 //! anywhere: a container is given back as soon as the last of its elements was visited.
 
 use core::{
-  alloc::Allocator, convert::Infallible, fmt, marker::PhantomData, mem, ops::Deref, slice,
+  alloc::Allocator,
+  convert::Infallible,
+  fmt,
+  marker::PhantomData,
+  mem::ManuallyDrop,
+  ops::{Deref, DerefMut},
+  slice,
 };
 
 use std::{alloc::Global, boxed::Box, rc::Rc, sync::Arc, vec::Vec};
@@ -1157,7 +1163,7 @@ pub trait Nestable: Sized + Sealed {
   /// # What it is for
   ///
   /// [`unlink`](Self::unlink)'s invariant lets an implementation leave a
-  /// *lower-ranked* node in place instead of handing it over. That is only sound while the
+  /// *lower-ranked* node in place instead of giving it away. That is only sound while the
   /// ranking is acyclic, and the acyclicity is a fact about the payload bounds rather than about
   /// this constant: a value or type payload is a [`Leaf`], and a `Leaf` holds no node of any
   /// tree, so the reverse edge — a value or a type owning a selection — cannot be written.
@@ -1171,22 +1177,27 @@ pub trait Nestable: Sized + Sealed {
   /// obligation any downstream can see or has to meet.
   const RANK: u8;
 
-  /// What the walk visits.
+  /// Has a payload of this tree a destructor, or the allocator that the tree lies in?
   ///
-  /// For a value enum this is the enum itself. For a carrier that merely *wraps* a value — an
-  /// object's field, a map's entry — it is the value, because that is what can nest and what the
-  /// loop must be able to come back to.
-  type Node: NestNode<Alloc = Self::Alloc>;
+  /// A release may run a caller's code then, and that may panic. The walk holds its containers so that
+  /// they are released all the same, and has to keep them in memory for it. Where there is no such
+  /// destructor nothing can panic, and it holds them bare.
+  const DROPS_PAYLOADS: bool;
 
   /// Where the containers of the tree have their memory from.
   type Alloc: Allocator;
 
-  /// Takes the children of this element out of it, and hands them to `worklist`.
+  /// The children of one node, out of the slot where they were.
+  ///
+  /// Where all slots of a tree hold its nodes themselves this is a `Vec` of them. A value may have
+  /// fields or entries in a slot instead: see [`NestNode`].
+  type Children: Children;
+
+  /// Takes the children of this element out of it, if it has any, and gives them.
   ///
   /// A node of any of these trees holds its children in **one** container, or it holds one child
-  /// behind a pointer: then it becomes that child, and hands over what that one holds. So one container
-  /// is handed over at most. A map entry has two nodes: it hands over what the value has, and what the
-  /// key has when it is asked again.
+  /// behind a pointer: then it becomes that child, and gives what that one holds. A map entry has two
+  /// nodes: it gives what the value has, and what the key has when it is asked again.
   ///
   /// The element stays where it is, and whoever holds it releases it afterwards. A container of
   /// children is taken by the words that it is, so no node in it moves.
@@ -1196,15 +1207,15 @@ pub trait Nestable: Sized + Sealed {
   /// **What is left in the element is released with it, so all of that must cost this crate's
   /// release O(1) native frames.** Two kinds of thing do:
   ///
-  /// * a **leaf** — it has no [`Nestable`] impl, so it hands nothing over and it releases nothing
+  /// * a **leaf** — it has no [`Nestable`] impl, so it has no children to give and it releases nothing
   ///   further *of this crate's*;
   /// * a node of a **lower-ranked tree** — it has an iterative release *of its own*. Dropping one
   ///   here runs its container's [`Drop`], which walks that tree in a loop of its own. Its recursive
   ///   positions sit behind its own containers, not behind this call, so its depth costs this stack
   ///   nothing.
   ///
-  /// What is *not* allowed is leaving a container of **this** tree in place instead of handing it
-  /// over: that would add a frame per level, which is the recursion back again wearing a loop.
+  /// What is *not* allowed is leaving a container of **this** tree in place instead of giving it:
+  /// that would add a frame per level, which is the recursion back again wearing a loop.
   ///
   /// ## What "O(1) frames" is a statement about, and what it is not
   ///
@@ -1258,7 +1269,7 @@ pub trait Nestable: Sized + Sealed {
   /// lower-ranked tree is not a leaf and does not have to be; it is admitted by the second bullet
   /// above, on the strength of its own iterative release. An arm an implementation treats as a leaf
   /// still releases whatever its payload parameters were instantiated with, and a caller who put a
-  /// value tree in one of those has a recursion here that no implementation can hand over. For the
+  /// value tree in one of those has a recursion here that no implementation can give away. For the
   /// value tree's payload parameters that is now a type error rather than an abort: [`Leaf`] is
   /// the bound `S`, `Span` and `I` carry at the constructors that seat them, and it says exactly
   /// what this paragraph needs — dropping the payload reaches no node. The *type* carriers'
@@ -1267,59 +1278,110 @@ pub trait Nestable: Sized + Sealed {
   ///
   /// The implementations match exhaustively and without a wildcard arm, so a variant added to one
   /// of these enums is a compile error here rather than a silent return to recursing.
-  fn unlink(&mut self, worklist: &mut Worklist<Self::Node>);
+  fn unlink(&mut self) -> Option<Self::Children>;
 
-  /// Leaves what is in `worklist` in the slot that [`unlink`](Self::unlink) emptied, if it is of that
-  /// slot's kind. Else it stays there.
-  fn keep(&mut self, worklist: &mut Worklist<Self::Node>);
+  /// Puts `children` into the slot that [`unlink`](Self::unlink) has emptied. They come back if this
+  /// element has no slot for children of their kind.
+  #[must_use]
+  fn relink(&mut self, children: Self::Children) -> Option<Self::Children>;
 
-  /// Hands over what the element was made to keep.
+  /// Takes out again what [`relink`](Self::relink) has put into this element, if it was given
+  /// anything.
   #[inline]
-  fn kept(&mut self, worklist: &mut Worklist<Self::Node>) {
-    self.unlink(worklist);
+  fn relinked(&mut self) -> Option<Self::Children> {
+    self.unlink()
   }
 
-  /// The element with a slot for what is in `worklist`, and with that in it.
+  /// The element with a slot for children of this kind, and with `children` in it.
   ///
-  /// It is asked where [`keep`](Self::keep) had none, and that is in a tree of values alone: every other
+  /// It is asked where `relink` gave them back, and that is in a tree of values alone: every other
   /// tree has slots of one kind.
   #[inline]
   #[must_use]
-  fn keeping(self, _worklist: &mut Worklist<Self::Node>) -> Self {
+  fn remade(self, _children: Self::Children) -> Self {
     self
   }
 }
 
-/// A node the release walks, and the two carriers a container of its children may hold instead of
-/// nodes.
+/// A container of the children of one node, as the walk has it in hand.
 ///
-/// A list's, a set's and a selection set's container holds the node itself, so [`Worklist::adopt`]
-/// takes one as it stands. An **object**'s container holds fields and a **map**'s holds entries,
-/// and those are the only two positions in either dialect where the children of one node are
-/// stored as something other than nodes. Naming both here is what lets
-/// [`adopt_fields`](Worklist::adopt_fields) and [`adopt_entries`](Worklist::adopt_entries) take
-/// those containers over whole as well.
+/// It is released from the last element on, so its length says how far that has come.
+pub trait Children: Sized + Sealed {
+  /// Releases elements from the last one on, up to one that has children, and gives those. That one
+  /// stays, as the last.
+  fn below(&mut self) -> Option<Self>;
+
+  /// Is the last element all that is left, and has it given all that it had?
+  fn is_spent(&self) -> bool;
+
+  /// Has the last element keep `above` in the slot where its children were.
+  fn keep(&mut self, above: Self);
+
+  /// Takes what the last element keeps.
+  fn kept(&mut self) -> Option<Self>;
+
+  /// Releases the last element, if it has given all that it had.
+  fn pass(&mut self);
+}
+
+impl<T, A: Allocator> Sealed for Vec<T, A> {}
+
+/// The children of a node whose tree has slots of one kind.
+impl<N, A> Children for Vec<N, A>
+where
+  N: Nestable<Children = Vec<N, A>, Alloc = A>,
+  A: Allocator,
+{
+  #[inline]
+  fn below(&mut self) -> Option<Self> {
+    below(self)
+  }
+
+  #[inline]
+  fn is_spent(&self) -> bool {
+    self.len() == 1
+  }
+
+  #[inline]
+  fn keep(&mut self, above: Self) {
+    if let Some(last) = self.last_mut() {
+      // Its children came out of a slot of this kind, so nothing comes back.
+      drop(last.relink(above));
+    }
+  }
+
+  #[inline]
+  fn kept(&mut self) -> Option<Self> {
+    kept(self)
+  }
+
+  #[inline]
+  fn pass(&mut self) {
+    pass(self);
+  }
+}
+
+/// A value whose children may stand in a carrier each, and the two carriers there are.
 ///
-/// Without them an object arm would have to project its container into a `Vec<Self>`: a copy of
-/// every element.
+/// A list's and a set's container holds values themselves. An **object**'s holds fields and a
+/// **map**'s holds entries, and those are the only two positions in either dialect where the children
+/// of one node are stored as something other than nodes. Naming both here is what lets the release
+/// take each of these containers as it stands. Else an object would have to project its fields into a
+/// `Vec` of values: a copy of every one.
 ///
-/// A node with neither names [`Absent`], which is uninhabited: the lane is then not merely unused
-/// but unreachable, and a reader does not have to check.
-pub trait NestNode: Nestable<Node = Self> {
+/// A dialect without one of them names [`Absent`] for it.
+pub trait NestNode: Nestable {
   /// The carrier an object's container holds: a span, a name, and one node.
-  type Field: Nestable<Node = Self, Alloc = Self::Alloc>;
+  type Field: Nestable<Children = Self::Children, Alloc = Self::Alloc>;
 
   /// The carrier a map's container holds: a span and two nodes.
-  type Entry: Nestable<Node = Self, Alloc = Self::Alloc>;
+  type Entry: Nestable<Children = Self::Children, Alloc = Self::Alloc>;
 }
 
 /// A carrier a node does not have.
 ///
-/// Uninhabited, so `Nested<Absent<N>>` can only ever be empty and
-/// [`Worklist::adopt_fields`] or [`adopt_entries`](Worklist::adopt_entries) over it can hand
-/// nothing over. GraphQL has no map literal, and neither dialect's *type* grammar or selection
-/// grammar has either carrier; each of those names this for the lanes it does not use, and the
-/// walk's arms for them are dead by construction rather than by inspection.
+/// Uninhabited, so a container of these is an empty one. GraphQL has no map literal, and its values
+/// name this for the entries of one.
 pub struct Absent<N> {
   never: Infallible,
   node: PhantomData<N>,
@@ -1328,100 +1390,29 @@ pub struct Absent<N> {
 impl<N> Sealed for Absent<N> {}
 
 impl<N: NestNode> Nestable for Absent<N> {
-  /// The placeholder stands in a lane of `N`'s own tree, so it carries `N`'s rank. It is
+  /// The placeholder stands where a carrier of `N`'s own tree would, so it carries `N`'s rank. It is
   /// uninhabited, so nothing ever reads it.
   const RANK: u8 = N::RANK;
 
-  type Node = N;
+  const DROPS_PAYLOADS: bool = N::DROPS_PAYLOADS;
+
   type Alloc = N::Alloc;
+  type Children = N::Children;
 
   #[inline]
-  fn unlink(&mut self, _: &mut Worklist<N>) {
+  fn unlink(&mut self) -> Option<N::Children> {
     match self.never {}
   }
 
   #[inline]
-  fn keep(&mut self, _: &mut Worklist<N>) {
+  fn relink(&mut self, _: N::Children) -> Option<N::Children> {
     match self.never {}
   }
 }
 
-/// Where an element hands its children over: the walk takes them from here at once, and hands an
-/// element what it is to keep.
-///
-/// It is a sink and not an answer, because every leaf would build and match a value of this size to
-/// say that it has nothing. And only the release has one, so nobody else can take an element apart.
-pub struct Worklist<N: NestNode> {
-  handed: Option<Container<N>>,
-}
-
-impl<N: NestNode> Worklist<N> {
-  #[inline]
-  const fn new() -> Self {
-    Self { handed: None }
-  }
-
-  /// Is nothing here?
-  #[inline]
-  pub const fn is_empty(&self) -> bool {
-    self.handed.is_none()
-  }
-
-  /// Takes the nodes out of their slot, if there are any.
-  #[inline]
-  pub fn adopt(&mut self, slot: &mut Nested<N, N::Alloc>) {
-    self.handed = slot.take_some().map(Container::Nodes);
-  }
-
-  /// Takes the object fields out of their slot, if there are any.
-  #[inline]
-  pub fn adopt_fields(&mut self, slot: &mut Nested<N::Field, N::Alloc>) {
-    self.handed = slot.take_some().map(Container::Fields);
-  }
-
-  /// Takes the map entries out of their slot, if there are any.
-  #[inline]
-  pub fn adopt_entries(&mut self, slot: &mut Nested<N::Entry, N::Alloc>) {
-    self.handed = slot.take_some().map(Container::Entries);
-  }
-
-  /// Leaves what is here in a slot for nodes, if it is a container of nodes.
-  #[inline]
-  pub fn leave(&mut self, slot: &mut Nested<N, N::Alloc>) {
-    match self.handed.take() {
-      Some(Container::Nodes(nodes)) => slot.elements = Some(nodes),
-      other => self.handed = other,
-    }
-  }
-
-  /// Leaves what is here in a slot for object fields, if it is a container of those.
-  #[inline]
-  pub fn leave_fields(&mut self, slot: &mut Nested<N::Field, N::Alloc>) {
-    match self.handed.take() {
-      Some(Container::Fields(fields)) => slot.elements = Some(fields),
-      other => self.handed = other,
-    }
-  }
-
-  /// Leaves what is here in a slot for map entries, if it is a container of those.
-  #[inline]
-  pub fn leave_entries(&mut self, slot: &mut Nested<N::Entry, N::Alloc>) {
-    match self.handed.take() {
-      Some(Container::Entries(entries)) => slot.elements = Some(entries),
-      other => self.handed = other,
-    }
-  }
-
-  /// Takes what is here.
-  #[inline]
-  pub(crate) fn take(&mut self) -> Option<Container<N>> {
-    self.handed.take()
-  }
-}
-
-/// A container of children that was taken out of its slot, by what its elements are.
+/// The children of a value, by what the container of them holds.
 pub enum Container<N: NestNode> {
-  /// The elements of a list, a set, an expression, a selection set, a group or a module.
+  /// The elements of a list, a set or an expression.
   Nodes(Vec<N, N::Alloc>),
   /// The fields of an object.
   Fields(Vec<N::Field, N::Alloc>),
@@ -1429,93 +1420,117 @@ pub enum Container<N: NestNode> {
   Entries(Vec<N::Entry, N::Alloc>),
 }
 
-impl<N: NestNode> Container<N> {
-  /// Releases elements from the last one on, up to one that hands children over. That one stays, as
-  /// the last.
+impl<N: NestNode> Sealed for Container<N> {}
+
+impl<N> Children for Container<N>
+where
+  N: NestNode<Children = Container<N>>,
+{
   #[inline]
-  fn release(&mut self, worklist: &mut Worklist<N>) {
+  fn below(&mut self) -> Option<Self> {
     match self {
-      Self::Nodes(nodes) => release_last(nodes, worklist),
-      Self::Fields(fields) => release_last(fields, worklist),
-      Self::Entries(entries) => release_last(entries, worklist),
+      Self::Nodes(nodes) => below(nodes),
+      Self::Fields(fields) => below(fields),
+      Self::Entries(entries) => below(entries),
     }
   }
 
-  /// Is the last element all that is left, and has nothing more to hand over?
   #[inline]
   fn is_spent(&self) -> bool {
     match self {
       Self::Nodes(nodes) => nodes.len() == 1,
       Self::Fields(fields) => fields.len() == 1,
-      // An entry has two halves, and the other one may hold children too.
+      // An entry has two halves, and the other one may have children too.
       Self::Entries(_) => false,
     }
   }
 
-  /// Has the last element keep what is in `worklist`.
   #[inline]
-  fn keep(&mut self, worklist: &mut Worklist<N>) {
+  fn keep(&mut self, above: Self) {
     match self {
-      Self::Nodes(nodes) => keep_in_last(nodes, worklist),
-      Self::Fields(fields) => keep_in_last(fields, worklist),
-      Self::Entries(entries) => keep_in_last(entries, worklist),
+      Self::Nodes(nodes) => keep(nodes, above),
+      Self::Fields(fields) => keep(fields, above),
+      Self::Entries(entries) => keep(entries, above),
     }
   }
 
-  /// Hands over what the last element keeps.
   #[inline]
-  fn kept(&mut self, worklist: &mut Worklist<N>) {
+  fn kept(&mut self) -> Option<Self> {
     match self {
-      Self::Nodes(nodes) => kept_in_last(nodes, worklist),
-      Self::Fields(fields) => kept_in_last(fields, worklist),
-      Self::Entries(entries) => kept_in_last(entries, worklist),
+      Self::Nodes(nodes) => kept(nodes),
+      Self::Fields(fields) => kept(fields),
+      Self::Entries(entries) => kept(entries),
+    }
+  }
+
+  #[inline]
+  fn pass(&mut self) {
+    match self {
+      Self::Nodes(nodes) => pass(nodes),
+      Self::Fields(fields) => pass(fields),
+      Self::Entries(_) => {}
     }
   }
 }
 
+/// See [`Children::below`].
 #[inline]
-fn release_last<T: Nestable>(elements: &mut Vec<T, T::Alloc>, worklist: &mut Worklist<T::Node>) {
+fn below<T: Nestable>(elements: &mut Vec<T, T::Alloc>) -> Option<T::Children> {
   while let Some(last) = elements.last_mut() {
-    last.unlink(worklist);
-    if !worklist.is_empty() {
-      return;
+    if let Some(children) = last.unlink() {
+      return Some(children);
     }
-    elements.truncate(elements.len() - 1);
+    pass(elements);
   }
+  None
 }
 
+/// See [`Children::keep`].
 #[inline]
-fn keep_in_last<T: Nestable>(elements: &mut Vec<T, T::Alloc>, worklist: &mut Worklist<T::Node>) {
-  if worklist.is_empty() {
+fn keep<T: Nestable>(elements: &mut Vec<T, T::Alloc>, above: T::Children) {
+  let Some(above) = elements.last_mut().and_then(|last| last.relink(above)) else {
     return;
-  }
-  if let Some(last) = elements.last_mut() {
-    last.keep(worklist);
-  }
-  if !worklist.is_empty()
-    && let Some(last) = elements.pop()
-  {
-    // It goes back to where it was, so this asks for no memory.
-    elements.push(last.keeping(worklist));
+  };
+  // The element is made anew, with a slot that takes them, and goes back to where it was. That asks
+  // for no memory, and the comparison lets the compiler see it.
+  if let Some(last) = elements.pop() {
+    let last = last.remade(above);
+    if elements.len() < elements.capacity() {
+      elements.push(last);
+    }
   }
 }
 
+/// See [`Children::kept`].
 #[inline]
-fn kept_in_last<T: Nestable>(elements: &mut Vec<T, T::Alloc>, worklist: &mut Worklist<T::Node>) {
-  if let Some(last) = elements.last_mut() {
-    last.kept(worklist);
+fn kept<T: Nestable>(elements: &mut Vec<T, T::Alloc>) -> Option<T::Children> {
+  elements.last_mut().and_then(T::relinked)
+}
+
+/// Releases the last element.
+#[inline]
+fn pass<T, A: Allocator>(elements: &mut Vec<T, A>) {
+  elements.truncate(elements.len().saturating_sub(1));
+}
+
+/// Releases all that nests in the elements of a container, and the elements. The children of one
+/// element are released before the next one is looked at.
+#[inline(never)]
+fn release<T: Nestable>(elements: &mut Vec<T, T::Alloc>) {
+  while let Some(last) = elements.last_mut() {
+    release_below(last);
+    pass(elements);
   }
 }
 
 /// Releases all that nests below an element, which is shallow then.
 #[inline]
 fn release_below<T: Nestable>(element: &mut T) {
-  let mut worklist = Worklist::new();
-  loop {
-    element.unlink(&mut worklist);
-    match worklist.take() {
-      Some(container) => walk(container),
-      None => return,
+  while let Some(children) = element.unlink() {
+    if T::DROPS_PAYLOADS {
+      walk::<T::Children, Owned<T::Children>>(children);
+    } else {
+      walk::<T::Children, ManuallyDrop<T::Children>>(children);
     }
   }
 }
@@ -1526,25 +1541,87 @@ fn release_below<T: Nestable>(element: &mut T) {
 /// what is left in it. `above` is the one that it comes back to, and that one's last element, the node
 /// it went down through, keeps the one above in turn: in the slot where its children were. So the way
 /// back lies in the tree, which is a tree at each step, upside down as far as the walk has come.
-fn walk<N: NestNode>(container: Container<N>) {
-  let (mut at, mut above) = (container, None);
-  let mut worklist = Worklist::new();
+///
+/// Each container is wrapped as soon as it is there, and before anything else is released: see
+/// [`Held`].
+#[inline(never)]
+fn walk<C: Children, H: Held<C>>(children: C) {
+  let (mut at, mut above) = (H::hold(children), None::<H>);
   loop {
-    at.release(&mut worklist);
-    if let Some(below) = worklist.take() {
+    (at, above) = if let Some(below) = at.below() {
+      let below = H::hold(below);
       if at.is_spent() {
-        at = below;
+        // There is nothing in it to come back for.
+        drop(at.give());
+        (below, above)
       } else {
-        worklist.handed = above.take();
-        at.keep(&mut worklist);
-        above = Some(mem::replace(&mut at, below));
+        if let Some(above) = above {
+          at.keep(above.give());
+        }
+        (below, Some(at))
       }
     } else {
-      let Some(back) = above.take() else { return };
-      at = back;
-      at.kept(&mut worklist);
-      above = worklist.take();
-    }
+      drop(at.give());
+      let Some(mut back) = above else { return };
+      let above = back.kept().map(H::hold);
+      back.pass();
+      (back, above)
+    };
+  }
+}
+
+/// How the walk holds a container that it has in hand.
+///
+/// The words of a container are moved at each step. Where the destructor of a payload may panic they
+/// have to stand in memory, for the release that follows then, and a word that was just written there
+/// is slow to move with its neighbours. That is [`Owned`]. Where no payload has a destructor nothing
+/// panics, and [`ManuallyDrop`] leaves the words in registers. The walk gives back every container that
+/// it holds, by [`give`](Self::give).
+trait Held<C>: DerefMut<Target = C> + Sized {
+  fn hold(container: C) -> Self;
+  fn give(self) -> C;
+}
+
+impl<C> Held<C> for ManuallyDrop<C> {
+  #[inline]
+  fn hold(container: C) -> Self {
+    Self::new(container)
+  }
+
+  #[inline]
+  fn give(self) -> C {
+    Self::into_inner(self)
+  }
+}
+
+/// A container that is released with what holds it.
+struct Owned<C>(C);
+
+impl<C> Deref for Owned<C> {
+  type Target = C;
+
+  #[inline]
+  fn deref(&self) -> &C {
+    &self.0
+  }
+}
+
+impl<C> DerefMut for Owned<C> {
+  #[inline]
+  fn deref_mut(&mut self) -> &mut C {
+    &mut self.0
+  }
+}
+
+impl<C> Held<C> for Owned<C> {
+  #[inline]
+  fn hold(container: C) -> Self {
+    Self(container)
+  }
+
+  #[inline]
+  fn give(self) -> C {
+    self.0
   }
 }
 
@@ -1680,23 +1757,32 @@ impl<T: Nestable<Alloc = A>, A: Allocator> Nested<T, A> {
     }
   }
 
-  /// Takes the elements out for a release, if there are any: nobody looks at this container again.
+  /// Takes the elements out for a release, if there are any: nobody looks at this container again but
+  /// the release.
   #[inline]
-  fn take_some(&mut self) -> Option<Vec<T, A>> {
-    self.elements.take().filter(|elements| !elements.is_empty())
+  pub(crate) fn take_some(&mut self) -> Option<Vec<T, A>> {
+    if self.as_slice().is_empty() {
+      return None;
+    }
+    self.elements.take()
+  }
+
+  /// Puts elements into a slot that has none, for a release.
+  #[inline]
+  pub(crate) fn refill(&mut self, elements: Vec<T, A>) {
+    // It may still hold a container, which has no element and can have a block all the same.
+    drop(self.elements.replace(elements));
   }
 }
 
 impl<T: Nestable<Alloc = A>, A: Allocator> Drop for Nested<T, A> {
-  /// The children of one element are released before the next element is looked at.
   #[inline]
   fn drop(&mut self) {
     // The slot in every node that the walk releases is empty, and comes here with the node's glue.
-    if let Some(mut elements) = self.take_some() {
-      while let Some(last) = elements.last_mut() {
-        release_below(last);
-        elements.truncate(elements.len() - 1);
-      }
+    if let Some(elements) = &mut self.elements
+      && !elements.is_empty()
+    {
+      release(elements);
     }
   }
 }

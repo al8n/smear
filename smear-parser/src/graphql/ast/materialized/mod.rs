@@ -94,7 +94,7 @@
 //! [`syntactic::materialized`](crate::graphql::syntactic::value::materialized) for the
 //! productions and the exact error.
 
-use core::alloc::Allocator;
+use core::{alloc::Allocator, mem::needs_drop};
 use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
 use std::alloc::Global;
 use tokora::{
@@ -106,7 +106,7 @@ use super::{
   BooleanValue as AstBooleanValue, EnumValue as AstEnumValue, Name, NullValue as AstNullValue,
   StringValue as AstStringValue, VariableValue as AstVariableValue,
 };
-use crate::value::{Absent, Container, NestNode, Nestable, Nested, Sealed, Worklist, node_traits};
+use crate::value::{Absent, Container, NestNode, Nestable, Nested, Sealed, node_traits};
 
 /// A GraphQL integer literal, materialised as `I`.
 pub type IntValue<I, Span = SimpleSpan> = super::IntValue<I, Span>;
@@ -181,11 +181,13 @@ impl<S, I, A: Allocator> Nestable for InputValue<S, I, A> {
   /// The value tree: rank 1. It holds no type node and no selection.
   const RANK: u8 = 1;
 
-  type Node = Self;
+  const DROPS_PAYLOADS: bool = needs_drop::<(S, I, A)>();
+
   type Alloc = A;
+  type Children = Container<Self>;
 
   #[inline]
-  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self) -> Option<Container<Self>> {
     match self {
       // These arms hold no `InputValue`, so they are released with what holds them.
       // What they do hold is `S` and `I`. `S` is a `Leaf` and has declared its release reaches no
@@ -197,34 +199,33 @@ impl<S, I, A: Allocator> Nestable for InputValue<S, I, A> {
       | Self::Float(_)
       | Self::Int(_)
       | Self::Enum(_)
-      | Self::Null(_) => {}
-      Self::List(list) => worklist.adopt(list.values_mut()),
+      | Self::Null(_) => None,
+      Self::List(list) => list.values_mut().take_some().map(Container::Nodes),
       // A field is `(span, name, value)` and only the value holds an `InputValue`. The container
-      // is handed over as it stands: projecting it onto its values would copy every one.
-      Self::Object(object) => worklist.adopt_fields(object.fields_mut()),
+      // is taken as it stands: projecting it onto its values would copy every one.
+      Self::Object(object) => object.fields_mut().take_some().map(Container::Fields),
     }
   }
 
   #[inline]
-  fn keep(&mut self, worklist: &mut Worklist<Self>) {
-    match self {
-      Self::List(list) => worklist.leave(list.values_mut()),
-      Self::Object(object) => worklist.leave_fields(object.fields_mut()),
-      _ => {}
+  fn relink(&mut self, children: Container<Self>) -> Option<Container<Self>> {
+    match (self, children) {
+      (Self::List(list), Container::Nodes(nodes)) => list.values_mut().refill(nodes),
+      (Self::Object(object), Container::Fields(fields)) => object.fields_mut().refill(fields),
+      (_, children) => return Some(children),
     }
+    None
   }
 
   #[inline]
-  fn keeping(self, worklist: &mut Worklist<Self>) -> Self {
-    match worklist.take() {
-      Some(Container::Nodes(nodes)) => {
-        Self::List(List::from_parts(self.into_span(), Nested::new(nodes)))
-      }
-      Some(Container::Fields(fields)) => {
+  fn remade(self, children: Container<Self>) -> Self {
+    match children {
+      Container::Nodes(nodes) => Self::List(List::from_parts(self.into_span(), Nested::new(nodes))),
+      Container::Fields(fields) => {
         Self::Object(Object::from_parts(self.into_span(), Nested::new(fields)))
       }
       // This dialect has no map.
-      Some(Container::Entries(_)) | None => self,
+      Container::Entries(_) => self,
     }
   }
 }
@@ -308,44 +309,47 @@ impl<S, I, A: Allocator> Nestable for ConstInputValue<S, I, A> {
   /// The value tree: rank 1. It holds no type node and no selection.
   const RANK: u8 = 1;
 
-  type Node = Self;
+  const DROPS_PAYLOADS: bool = needs_drop::<(S, I, A)>();
+
   type Alloc = A;
+  type Children = Container<Self>;
 
   #[inline]
-  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self) -> Option<Container<Self>> {
     match self {
       Self::Boolean(_)
       | Self::String(_)
       | Self::Float(_)
       | Self::Int(_)
       | Self::Enum(_)
-      | Self::Null(_) => {}
-      Self::List(list) => worklist.adopt(list.values_mut()),
-      Self::Object(object) => worklist.adopt_fields(object.fields_mut()),
+      | Self::Null(_) => None,
+      Self::List(list) => list.values_mut().take_some().map(Container::Nodes),
+      Self::Object(object) => object.fields_mut().take_some().map(Container::Fields),
     }
   }
 
   #[inline]
-  fn keep(&mut self, worklist: &mut Worklist<Self>) {
-    match self {
-      Self::List(list) => worklist.leave(list.values_mut()),
-      Self::Object(object) => worklist.leave_fields(object.fields_mut()),
-      _ => {}
+  fn relink(&mut self, children: Container<Self>) -> Option<Container<Self>> {
+    match (self, children) {
+      (Self::List(list), Container::Nodes(nodes)) => list.values_mut().refill(nodes),
+      (Self::Object(object), Container::Fields(fields)) => object.fields_mut().refill(fields),
+      (_, children) => return Some(children),
     }
+    None
   }
 
   #[inline]
-  fn keeping(self, worklist: &mut Worklist<Self>) -> Self {
-    match worklist.take() {
-      Some(Container::Nodes(nodes)) => {
+  fn remade(self, children: Container<Self>) -> Self {
+    match children {
+      Container::Nodes(nodes) => {
         Self::List(ConstList::from_parts(self.into_span(), Nested::new(nodes)))
       }
-      Some(Container::Fields(fields)) => Self::Object(ConstObject::from_parts(
+      Container::Fields(fields) => Self::Object(ConstObject::from_parts(
         self.into_span(),
         Nested::new(fields),
       )),
       // This dialect has no map.
-      Some(Container::Entries(_)) | None => self,
+      Container::Entries(_) => self,
     }
   }
 }

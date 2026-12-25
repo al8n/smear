@@ -150,13 +150,13 @@ pub(crate) trait Numbers<S, A: Allocator> {
   /// `Nestable` because the tree's containers are [`Nested`], whose `Drop` is what keeps a value
   /// nested through the grammar's own carriers from aborting the process. The bound costs nothing
   /// outside this crate: `Numbers` is `pub(crate)` and its two implementors are here.
-  type Value: Nestable<Node = Self::Value, Alloc = A>
+  type Value: Nestable<Alloc = A>
     + Scalars<S, Self::Int, Self::Float>
     + From<VariableValue<S>>
     + From<List<Self::Value, SimpleSpan, Nested<Self::Value, A>>>
     + From<Object<Name<S>, Self::Value, SimpleSpan, Nested<ObjectField<Name<S>, Self::Value>, A>>>;
   /// The constant input-value tree this marker assembles.
-  type ConstValue: Nestable<Node = Self::ConstValue, Alloc = A>
+  type ConstValue: Nestable<Alloc = A>
     + Scalars<S, Self::Int, Self::Float>
     + From<List<Self::ConstValue, SimpleSpan, Nested<Self::ConstValue, A>>>
     + From<

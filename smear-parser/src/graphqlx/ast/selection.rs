@@ -1,15 +1,15 @@
 //! GraphQLx selection and field AST aliases.
 
-use core::alloc::Allocator;
+use core::{alloc::Allocator, mem::needs_drop};
 use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
-use std::alloc::Global;
+use std::{alloc::Global, vec::Vec};
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
 };
 
 use super::{Arguments, Directives, FragmentTypePath, Name, Nested, Type, TypePath};
-use crate::value::{Absent, NestNode, Nestable, Sealed, Worklist, node_traits};
+use crate::value::{Nestable, Sealed, node_traits};
 
 /// A GraphQLx field alias (`Name :`).
 pub type Alias<S, Span = SimpleSpan> = crate::selection::Alias<Name<S, Span>, Span>;
@@ -112,46 +112,40 @@ impl<S, Span, A: Allocator> Nestable for Selection<S, Span, A> {
   /// GraphQLx, a type node (a type condition) in place — see the assertions above.
   const RANK: u8 = 2;
 
-  type Node = Self;
+  const DROPS_PAYLOADS: bool = needs_drop::<(S, Span, A)>();
+
   type Alloc = A;
+  type Children = Vec<Self, A>;
 
   #[inline]
-  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
-    match self {
-      Self::Field(field) => {
-        if let Some(set) = field.selection_set_mut() {
-          worklist.adopt(set.selections_mut());
-        }
-      }
-      // A spread names a fragment; the selections it stands for are the fragment definition's.
-      Self::FragmentSpread(_) => {}
-      Self::InlineFragment(fragment) => {
-        worklist.adopt(fragment.selection_set_mut().selections_mut());
-      }
-    }
+  fn unlink(&mut self) -> Option<Vec<Self, A>> {
+    self.children_mut()?.take_some()
   }
 
   #[inline]
-  fn keep(&mut self, worklist: &mut Worklist<Self>) {
-    match self {
-      Self::Field(field) => {
-        if let Some(set) = field.selection_set_mut() {
-          worklist.leave(set.selections_mut());
-        }
-      }
-      Self::FragmentSpread(_) => {}
-      Self::InlineFragment(fragment) => {
-        worklist.leave(fragment.selection_set_mut().selections_mut());
-      }
-    }
+  fn relink(&mut self, children: Vec<Self, A>) -> Option<Vec<Self, A>> {
+    let Some(slot) = self.children_mut() else {
+      return Some(children);
+    };
+    slot.refill(children);
+    None
   }
 }
 
-/// A selection's children are selections, and a selection set holds them directly. Neither carrier
-/// lane exists here: an object field and a map entry are *value* carriers.
-impl<S, Span, A: Allocator> NestNode for Selection<S, Span, A> {
-  type Field = Absent<Self>;
-  type Entry = Absent<Self>;
+impl<S, Span, A: Allocator> Selection<S, Span, A> {
+  /// The slot of the selections below this one.
+  #[inline]
+  const fn children_mut(&mut self) -> Option<&mut Nested<Self, A>> {
+    match self {
+      Self::Field(field) => match field.selection_set_mut() {
+        Some(set) => Some(set.selections_mut()),
+        None => None,
+      },
+      // A spread names a fragment; the selections it stands for are the fragment definition's.
+      Self::FragmentSpread(_) => None,
+      Self::InlineFragment(fragment) => Some(fragment.selection_set_mut().selections_mut()),
+    }
+  }
 }
 
 impl<S, Span, A: Allocator> Selection<S, Span, A> {

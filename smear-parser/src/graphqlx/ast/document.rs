@@ -3,7 +3,7 @@
 
 use core::alloc::Allocator;
 use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
-use std::{alloc::Global, boxed::Box};
+use std::{alloc::Global, boxed::Box, vec::Vec};
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
@@ -15,7 +15,7 @@ use super::{
   DescribedTypeSystemDefinition, ExecutableDefinition, Leaf, Name, Nested, StringValue, Type,
   TypeSystemDefinition, TypeSystemExtension, UseDefinition, UseTree,
 };
-use crate::value::{Absent, NestNode, Nestable, Sealed, Worklist, node_traits};
+use crate::value::{Nestable, Sealed, node_traits};
 
 /// A GraphQLx definition: either type-system or executable syntax.
 pub type Definition<S, Span = SimpleSpan, A = Global, Ty = Type<S, Span, A>> =
@@ -106,16 +106,9 @@ impl<S, Span, A: Allocator, Ty> IntoSpan<Span> for TypeSystemItem<S, Span, A, Ty
 
 impl<S, Span, A: Allocator, Ty> Sealed for TypeSystemItem<S, Span, A, Ty> {}
 
-/// An item's children are items, and a module holds them directly. Neither carrier lane exists
-/// here: an object field and a map entry are *value* carriers.
-impl<S, Span, A: Allocator, Ty> NestNode for TypeSystemItem<S, Span, A, Ty> {
-  type Field = Absent<Self>;
-  type Entry = Absent<Self>;
-}
-
 // ── THE RANK EDGES, ASSERTED ────────────────────────────────────────────────────────────────────
 //
-// An item hands over only a module's items. Everything else it holds is dropped with it, **in
+// An item gives away only a module's items. Everything else it holds is dropped with it, **in
 // place**: a definition's directives and default values hold `ConstInputValue` nodes, its fields' and
 // arguments' types hold `Type` nodes, and a `use` item holds a `UseTree`. Each of those is a node of
 // a lower-ranked tree with an iterative release of its own, so dropping one here costs this release
@@ -144,28 +137,34 @@ impl<S, Span, A: Allocator, Ty> Nestable for TypeSystemItem<S, Span, A, Ty> {
   /// form holds a type, so this tree ranks above it.
   const RANK: u8 = 3;
 
-  type Node = Self;
+  /// Taken to be so. `Ty` may be a caller's own, and all that can be asked of it is whether it has a
+  /// destructor itself, which each type with a list in it has.
+  const DROPS_PAYLOADS: bool = true;
+
   type Alloc = A;
+  type Children = Vec<Self, A>;
 
   #[inline]
-  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self) -> Option<Vec<Self, A>> {
     // The match has no wildcard arm although the enum is `#[non_exhaustive]`, which it can do
     // because the impl is inside the defining crate: a fifth variant is a compile error here
     // rather than a silent return to recursing.
     match self {
       // These arms hold no item. What they hold is a leaf or a node of a lower-ranked tree, which is
       // what the assertions above check.
-      Self::Use(_) | Self::Const(_) | Self::Definition(_) | Self::Extension(_) => {}
+      Self::Use(_) | Self::Const(_) | Self::Definition(_) | Self::Extension(_) => None,
       // span, description, name — dropped in place, all three leaves.
-      Self::Mod(module) => worklist.adopt(module.items_mut()),
+      Self::Mod(module) => module.items_mut().take_some(),
     }
   }
 
   #[inline]
-  fn keep(&mut self, worklist: &mut Worklist<Self>) {
-    if let Self::Mod(module) = self {
-      worklist.leave(module.items_mut());
-    }
+  fn relink(&mut self, children: Vec<Self, A>) -> Option<Vec<Self, A>> {
+    let Self::Mod(module) = self else {
+      return Some(children);
+    };
+    module.items_mut().refill(children);
+    None
   }
 }
 

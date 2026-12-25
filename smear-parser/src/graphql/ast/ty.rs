@@ -1,5 +1,5 @@
-use core::alloc::Allocator;
-use std::{alloc::Global, boxed::Box, rc::Rc, sync::Arc};
+use core::{alloc::Allocator, mem::needs_drop};
+use std::{alloc::Global, boxed::Box, rc::Rc, sync::Arc, vec::Vec};
 
 use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
 use tokora::{
@@ -8,7 +8,7 @@ use tokora::{
   utils::IntoComponents,
 };
 
-use crate::value::{Absent, NestNode, Nestable, Sealed, Worklist, node_traits};
+use crate::value::{Nestable, Sealed, node_traits};
 
 pub use crate::ty::{ListType, NamedType};
 
@@ -74,43 +74,36 @@ macro_rules! ty {
 
         impl<Name $(, $alloc: Allocator)?> Sealed for $name<Name $(, $alloc)?> {}
 
-        /// A type's children are types, so neither carrier lane exists on this enum: an object
-        /// field and a map entry are *value* carriers, and this dialect's type grammar has no map
-        /// at all.
-        impl<Name $(, $alloc: Allocator)?> NestNode for $name<Name $(, $alloc)?> {
-          type Field = Absent<Self>;
-          type Entry = Absent<Self>;
-        }
-
         impl<Name $(, $alloc: Allocator)?> Nestable for $name<Name $(, $alloc)?> {
           /// The type tree: rank 1. It holds no value node and no selection.
           const RANK: u8 = 1;
 
-          type Node = Self;
-          type Alloc = $memory;
+          const DROPS_PAYLOADS: bool = needs_drop::<(Name, $memory)>();
 
-          /// No container is ever handed over: a type nests through its pointer alone.
+          type Alloc = $memory;
+          type Children = Vec<Self, $memory>;
+
+          /// There is no container to give: a type nests through its pointer alone.
           #[inline]
-          fn unlink(&mut self, _worklist: &mut Worklist<Self>) {
+          fn unlink(&mut self) -> Option<Vec<Self, $memory>> {
             loop {
               let child = match self {
                 // Holds no type of this crate's own. What it does hold is `Name` — at the crate's own
                 // instantiation a source-slice name, and at a caller's whatever the caller chose,
                 // including a node this loop cannot reach (al8n/smear#176).
-                Self::Name(_) => return,
+                Self::Name(_) => return None,
                 // There is none only when the pointer is shared and another owner remains, which is
                 // the one case with nothing below it to release yet.
-                Self::List(nest) => match nest.take() {
-                  Some(list) => list.into_components().ty,
-                  None => return,
-                },
+                Self::List(nest) => nest.take()?.into_components().ty,
               };
               *self = child;
             }
           }
 
           #[inline]
-          fn keep(&mut self, _worklist: &mut Worklist<Self>) {}
+          fn relink(&mut self, children: Vec<Self, $memory>) -> Option<Vec<Self, $memory>> {
+            Some(children)
+          }
         }
 
         impl<Name $(, $alloc: Allocator)?> Sealed for ListType<$name<Name $(, $alloc)?>> {}
@@ -121,17 +114,19 @@ macro_rules! ty {
           /// The type tree: rank 1. It holds no value node and no selection.
           const RANK: u8 = 1;
 
-          type Node = $name<Name $(, $alloc)?>;
+          const DROPS_PAYLOADS: bool = <$name<Name $(, $alloc)?> as Nestable>::DROPS_PAYLOADS;
+
           type Alloc = $memory;
+          type Children = Vec<$name<Name $(, $alloc)?>, $memory>;
 
           #[inline]
-          fn unlink(&mut self, worklist: &mut Worklist<$name<Name $(, $alloc)?>>) {
-            self.ty_mut().unlink(worklist);
+          fn unlink(&mut self) -> Option<Self::Children> {
+            self.ty_mut().unlink()
           }
 
           #[inline]
-          fn keep(&mut self, worklist: &mut Worklist<$name<Name $(, $alloc)?>>) {
-            self.ty_mut().keep(worklist);
+          fn relink(&mut self, children: Self::Children) -> Option<Self::Children> {
+            self.ty_mut().relink(children)
           }
         }
 

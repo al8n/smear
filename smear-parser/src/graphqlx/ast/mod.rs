@@ -16,7 +16,7 @@
 //! well. What makes a pointer or a list itself, as `ConstBlock::new` does, is there for the heap of the
 //! program alone.
 
-use core::alloc::Allocator;
+use core::{alloc::Allocator, mem::needs_drop};
 use std::{alloc::Global, boxed::Box, vec::Vec};
 use tokora::{
   SimpleSpan,
@@ -132,12 +132,10 @@ pub use crate::{
 /// dialect in which a span can own a value tree.
 ///
 /// All ten are exported, and the list is not decorative: a consumer who builds this crate with
-/// `graphqlx` and without `graphql` has this module as their only door onto them. The last three
-/// are in [`Nestable`]'s own signature — it hands its children to a [`Worklist`], its `Node` is
-/// bounded by [`NestNode`], and a node whose grammar has no object or map carrier fills those two
-/// lanes with [`Absent`].
+/// `graphqlx` and without `graphql` has this module as their only door onto them. [`Children`] is in
+/// [`Nestable`]'s own signature, and [`NestNode`] and [`Absent`] in that of a value's children.
 pub use crate::value::{
-  Absent, Leaf, Nest, NestNode, NestPtr, Nestable, Nested, NewNestPtr, SoleNestPtr, Worklist,
+  Absent, Children, Leaf, Nest, NestNode, NestPtr, Nestable, Nested, NewNestPtr, SoleNestPtr,
 };
 
 /// A GraphQLx name.
@@ -365,13 +363,15 @@ impl<S, Span, A: Allocator> Nestable for InputValue<S, Span, A> {
   /// The value tree: rank 1. It holds no type node and no selection.
   const RANK: u8 = 1;
 
-  type Node = Self;
+  const DROPS_PAYLOADS: bool = needs_drop::<(S, Span, A)>();
+
   type Alloc = A;
+  type Children = Container<Self>;
 
   #[inline]
-  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self) -> Option<Container<Self>> {
     match self {
-      // These arms hold no value of this enum, so nothing is handed over. They do hold `S` and
+      // These arms hold no value of this enum, so they have nothing to give. They do hold `S` and
       // `Span`, and both are `Leaf`: each has declared that its release reaches no node, which is
       // the property this arm needs of everything it drops (al8n/smear#176). `Span` matters here
       // and nowhere else — this is the only pair that leaves it a parameter.
@@ -382,42 +382,37 @@ impl<S, Span, A: Allocator> Nestable for InputValue<S, Span, A> {
       | Self::Int(_)
       | Self::Enum(_)
       | Self::Null(_)
-      | Self::Char(_) => {}
-      Self::List(list) => worklist.adopt(list.values_mut()),
-      Self::Set(set) => worklist.adopt(set.values_mut()),
+      | Self::Char(_) => None,
+      Self::List(list) => list.values_mut().take_some().map(Container::Nodes),
+      Self::Set(set) => set.values_mut().take_some().map(Container::Nodes),
       // A map entry's KEY is an input value too, and it nests exactly as the value does — the one
       // place in either dialect where a single child slot yields two subtrees. The container of
-      // entries is handed over as it stands and each entry forwards its own two halves when the
-      // walk reaches it, in place of flattening all 2N of them into the worklist up front.
-      Self::Map(map) => worklist.adopt_entries(map.entries_mut()),
-      Self::Object(object) => worklist.adopt_fields(object.fields_mut()),
+      // entries is taken as it stands, and each entry gives the children of its two halves one after
+      // the other.
+      Self::Map(map) => map.entries_mut().take_some().map(Container::Entries),
+      Self::Object(object) => object.fields_mut().take_some().map(Container::Fields),
     }
   }
 
   #[inline]
-  fn keep(&mut self, worklist: &mut Worklist<Self>) {
-    match self {
-      Self::List(list) => worklist.leave(list.values_mut()),
-      Self::Set(set) => worklist.leave(set.values_mut()),
-      Self::Map(map) => worklist.leave_entries(map.entries_mut()),
-      Self::Object(object) => worklist.leave_fields(object.fields_mut()),
-      _ => {}
+  fn relink(&mut self, children: Container<Self>) -> Option<Container<Self>> {
+    match (self, children) {
+      (Self::List(list), Container::Nodes(nodes)) => list.values_mut().refill(nodes),
+      (Self::Set(set), Container::Nodes(nodes)) => set.values_mut().refill(nodes),
+      (Self::Map(map), Container::Entries(entries)) => map.entries_mut().refill(entries),
+      (Self::Object(object), Container::Fields(fields)) => object.fields_mut().refill(fields),
+      (_, children) => return Some(children),
     }
+    None
   }
 
   #[inline]
-  fn keeping(self, worklist: &mut Worklist<Self>) -> Self {
-    match worklist.take() {
-      Some(Container::Nodes(nodes)) => {
-        Self::List(List::from_parts(self.into_span(), Nested::new(nodes)))
-      }
-      Some(Container::Fields(fields)) => {
-        Self::Object(Object::from_parts(self.into_span(), Nested::new(fields)))
-      }
-      Some(Container::Entries(entries)) => {
-        Self::Map(Map::from_parts(self.into_span(), Nested::new(entries)))
-      }
-      None => self,
+  fn remade(self, children: Container<Self>) -> Self {
+    let span = self.into_span();
+    match children {
+      Container::Nodes(nodes) => Self::List(List::from_parts(span, Nested::new(nodes))),
+      Container::Fields(fields) => Self::Object(Object::from_parts(span, Nested::new(fields))),
+      Container::Entries(entries) => Self::Map(Map::from_parts(span, Nested::new(entries))),
     }
   }
 }
@@ -572,14 +567,16 @@ impl<S, Span, A: Allocator> Nestable for ConstInputValue<S, Span, A> {
   /// assertion above — and no value holds a selection.
   const RANK: u8 = 2;
 
-  type Node = Self;
+  const DROPS_PAYLOADS: bool = needs_drop::<(S, Span, A)>();
+
   type Alloc = A;
+  type Children = Container<Self>;
 
   #[inline]
-  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self) -> Option<Container<Self>> {
     loop {
       let child = match self {
-        // These arms hold no value of this enum, so nothing is handed over. They do hold `S` and
+        // These arms hold no value of this enum, so they have nothing to give. They do hold `S` and
         // `Span`, and both are `Leaf`: each has declared that its release reaches no node, which is
         // the property this arm needs of everything it drops (al8n/smear#176). `Span` matters here,
         // and in the expression's arm below, which drops its operators' spans in place: this is the
@@ -592,83 +589,80 @@ impl<S, Span, A: Allocator> Nestable for ConstInputValue<S, Span, A> {
         | Self::Null(_)
         | Self::Char(_)
         | Self::Bytes(_)
-        | Self::Id(_) => return,
-        Self::List(list) => return worklist.adopt(list.values_mut()),
-        Self::Set(set) => return worklist.adopt(set.values_mut()),
+        | Self::Id(_) => return None,
+        Self::List(list) => return list.values_mut().take_some().map(Container::Nodes),
+        Self::Set(set) => return set.values_mut().take_some().map(Container::Nodes),
         // A map entry's KEY is an input value too, and it nests exactly as the value does — the one
         // place in either dialect where a single child slot yields two subtrees.
-        Self::Map(map) => return worklist.adopt_entries(map.entries_mut()),
-        // The operands are handed over as a list's elements are. The operators are leaves, each a
-        // span and a kind, and are dropped in place.
-        Self::Expression(expression) => return worklist.adopt(expression.operands_mut()),
-        Self::Object(object) => return worklist.adopt_fields(object.fields_mut()),
-        // The type path is dropped in place, by the rank edge asserted above; the fields are handed
-        // over as an object's are.
-        Self::TypedObject(object) => return worklist.adopt_fields(object.fields_mut()),
+        Self::Map(map) => return map.entries_mut().take_some().map(Container::Entries),
+        // The operands are given as a list's elements are. The operators are leaves, each a span and
+        // a kind, and are dropped in place.
+        Self::Expression(expression) => {
+          return expression.operands_mut().take_some().map(Container::Nodes);
+        }
+        Self::Object(object) => return object.fields_mut().take_some().map(Container::Fields),
+        // The type path is dropped in place, by the rank edge asserted above; the fields are given as
+        // an object's are.
+        Self::TypedObject(object) => return object.fields_mut().take_some().map(Container::Fields),
         Self::Block(block) => block.take_value(),
         Self::Paren(paren) => paren.take_value(),
         Self::Typed(nest) => nest.take().map(TypedValue::into_value),
       };
       // A chain of blocks, of parentheses and of typed values is followed in the place where it
       // begins. A `Box` has no other owner, so there is a value behind each.
-      match child {
-        Some(child) => *self = child,
-        None => return,
-      }
+      *self = child?;
     }
   }
 
   #[inline]
-  fn keep(&mut self, worklist: &mut Worklist<Self>) {
-    match self {
-      Self::List(list) => worklist.leave(list.values_mut()),
-      Self::Set(set) => worklist.leave(set.values_mut()),
-      Self::Map(map) => worklist.leave_entries(map.entries_mut()),
-      Self::Expression(expression) => worklist.leave(expression.operands_mut()),
-      Self::Object(object) => worklist.leave_fields(object.fields_mut()),
-      Self::TypedObject(object) => worklist.leave_fields(object.fields_mut()),
-      _ => {}
+  fn relink(&mut self, children: Container<Self>) -> Option<Container<Self>> {
+    match (self, children) {
+      (Self::List(list), Container::Nodes(nodes)) => list.values_mut().refill(nodes),
+      (Self::Set(set), Container::Nodes(nodes)) => set.values_mut().refill(nodes),
+      (Self::Expression(expression), Container::Nodes(nodes)) => {
+        expression.operands_mut().refill(nodes);
+      }
+      (Self::Map(map), Container::Entries(entries)) => map.entries_mut().refill(entries),
+      (Self::Object(object), Container::Fields(fields)) => object.fields_mut().refill(fields),
+      (Self::TypedObject(object), Container::Fields(fields)) => object.fields_mut().refill(fields),
+      (_, children) => return Some(children),
     }
+    None
   }
 
   #[inline]
-  fn keeping(self, worklist: &mut Worklist<Self>) -> Self {
-    match worklist.take() {
-      Some(Container::Nodes(nodes)) => {
-        Self::List(ConstList::from_parts(self.into_span(), Nested::new(nodes)))
-      }
-      Some(Container::Fields(fields)) => Self::Object(ConstObject::from_parts(
-        self.into_span(),
-        Nested::new(fields),
-      )),
-      Some(Container::Entries(entries)) => {
-        Self::Map(ConstMap::from_parts(self.into_span(), Nested::new(entries)))
-      }
-      None => self,
+  fn remade(self, children: Container<Self>) -> Self {
+    let span = self.into_span();
+    match children {
+      Container::Nodes(nodes) => Self::List(ConstList::from_parts(span, Nested::new(nodes))),
+      Container::Fields(fields) => Self::Object(ConstObject::from_parts(span, Nested::new(fields))),
+      Container::Entries(entries) => Self::Map(ConstMap::from_parts(span, Nested::new(entries))),
     }
   }
 }
 
 impl<S, Span, A: Allocator> Sealed for TypedValue<S, Span, A> {}
 
-/// The pointee side of the walk: a typed value is `(span, type, value)`, and the value is the one
-/// child it hands over. Its type path is dropped in place, by the rank edge asserted beside
-/// [`ConstInputValue`]'s own impl.
+/// The pointee side of the walk: a typed value is `(span, type, value)`, and the value is its one
+/// child. Its type path is dropped in place, by the rank edge asserted beside [`ConstInputValue`]'s
+/// own impl.
 impl<S, Span, A: Allocator> Nestable for TypedValue<S, Span, A> {
   /// A carrier of the constant value tree: it takes the rank of the value it wraps.
   const RANK: u8 = <ConstInputValue<S, Span, A> as Nestable>::RANK;
 
-  type Node = ConstInputValue<S, Span, A>;
+  const DROPS_PAYLOADS: bool = <ConstInputValue<S, Span, A> as Nestable>::DROPS_PAYLOADS;
+
   type Alloc = A;
+  type Children = Container<ConstInputValue<S, Span, A>>;
 
   #[inline]
-  fn unlink(&mut self, worklist: &mut Worklist<ConstInputValue<S, Span, A>>) {
-    self.value_mut().unlink(worklist);
+  fn unlink(&mut self) -> Option<Self::Children> {
+    self.value_mut().unlink()
   }
 
   #[inline]
-  fn keep(&mut self, worklist: &mut Worklist<ConstInputValue<S, Span, A>>) {
-    self.value_mut().keep(worklist);
+  fn relink(&mut self, children: Self::Children) -> Option<Self::Children> {
+    self.value_mut().relink(children)
   }
 }
 
@@ -752,54 +746,39 @@ node_traits!(
 
 impl<S, Span, A: Allocator> Sealed for Type<S, Span, A> {}
 
-/// A type's children are types, so neither carrier lane exists on this enum: an object field and
-/// a map entry are *value* carriers. A path's type arguments are handed over by
-/// [`Worklist::adopt`], and a list type's element is followed in its place.
-impl<S, Span, A: Allocator> NestNode for Type<S, Span, A> {
-  type Field = Absent<Self>;
-  type Entry = Absent<Self>;
-}
-
 impl<S, Span, A: Allocator> Nestable for Type<S, Span, A> {
   /// The type tree: rank 1. It holds no value node and no selection.
   const RANK: u8 = 1;
 
-  type Node = Self;
+  const DROPS_PAYLOADS: bool = needs_drop::<(S, Span, A)>();
+
   type Alloc = A;
+  type Children = Vec<Self, A>;
 
   #[inline]
-  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self) -> Option<Vec<Self, A>> {
     loop {
       let child = match self {
         // A path holds no type EXCEPT through its generic arguments, which is the arm a reading of
         // the pointer variant alone would miss.
-        Self::Path(path) => {
-          if let Some(generics) = path.type_generics_mut() {
-            worklist.adopt(generics.params_mut());
-          }
-          return;
-        }
+        Self::Path(path) => return path.type_generics_mut()?.params_mut().take_some(),
         // A chain of these arms is followed in the place where it begins. There is nothing only when a
         // pointer is shared and another owner remains, which a `Box` never is.
-        Self::List(nest) => match nest.take() {
-          Some(list) => list.into_components().ty,
-          None => return,
-        },
+        Self::List(nest) => nest.take()?.into_components().ty,
       };
       *self = child;
     }
   }
 
   #[inline]
-  fn keep(&mut self, worklist: &mut Worklist<Self>) {
-    match self {
-      Self::Path(path) => {
-        if let Some(generics) = path.type_generics_mut() {
-          worklist.leave(generics.params_mut());
-        }
-      }
-      Self::List(_) => {}
+  fn relink(&mut self, children: Vec<Self, A>) -> Option<Vec<Self, A>> {
+    if let Self::Path(path) = self
+      && let Some(generics) = path.type_generics_mut()
+    {
+      generics.params_mut().refill(children);
+      return None;
     }
+    Some(children)
   }
 }
 
@@ -810,17 +789,19 @@ impl<S, Span, A: Allocator> Nestable for crate::ty::ListType<Type<S, Span, A>, S
   /// The type tree: rank 1. It holds no value node and no selection.
   const RANK: u8 = 1;
 
-  type Node = Type<S, Span, A>;
+  const DROPS_PAYLOADS: bool = <Type<S, Span, A> as Nestable>::DROPS_PAYLOADS;
+
   type Alloc = A;
+  type Children = Vec<Type<S, Span, A>, A>;
 
   #[inline]
-  fn unlink(&mut self, worklist: &mut Worklist<Type<S, Span, A>>) {
-    self.ty_mut().unlink(worklist);
+  fn unlink(&mut self) -> Option<Self::Children> {
+    self.ty_mut().unlink()
   }
 
   #[inline]
-  fn keep(&mut self, worklist: &mut Worklist<Type<S, Span, A>>) {
-    self.ty_mut().keep(worklist);
+  fn relink(&mut self, children: Self::Children) -> Option<Self::Children> {
+    self.ty_mut().relink(children)
   }
 }
 

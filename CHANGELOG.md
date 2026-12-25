@@ -50,7 +50,7 @@ All notable changes to Smear are documented in this file.
 - `smear-parser`!: a tree is released where it lies, and asks for no memory for it. No node is moved out
   of its container, so to parse a query and drop its tree costs about a fifth less. The stack that it
   takes is constant, as before. `Nestable`, which no other crate implements, has `unlink` in place of
-  `into_children`, and `NestPtr::nest` is `NewNestPtr`'s.
+  `into_children`, `Children` stands in the place of `Worklist`, and `NestPtr::nest` is `NewNestPtr`'s.
 - `smear-compiler`: a GraphQLx union's own default, and with it every form of the language.
   - **`union Id = u64 | string = 0u64`** is a value of the union: `Def::default()` answers it, and
     the walk reaches it at `Site::TypeDefault`. `= A`, a member's name, is that member's own default,

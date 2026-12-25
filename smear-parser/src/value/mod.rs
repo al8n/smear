@@ -50,7 +50,7 @@ pub use variable::*;
 
 pub(crate) use derive::node_traits;
 pub use nesting::{
-  Absent, Leaf, Nest, NestNode, NestPtr, Nestable, Nested, NewNestPtr, SoleNestPtr, Worklist,
+  Absent, Children, Leaf, Nest, NestNode, NestPtr, Nestable, Nested, NewNestPtr, SoleNestPtr,
 };
 pub(crate) use nesting::{Container, Sealed};
 

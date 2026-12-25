@@ -17,9 +17,9 @@
 //! [`UseTreeKind`]: one binding, a glob, or a group of nested trees. Inside a group every tree's
 //! prefix is a [`Relative`](PathRoot::Relative) path.
 
-use core::alloc::Allocator;
+use core::{alloc::Allocator, mem::needs_drop};
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
-use std::alloc::Global;
+use std::{alloc::Global, vec::Vec};
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
@@ -27,7 +27,7 @@ use tokora::{
 };
 
 use super::{DefaultVec, InlineStringValue, Leaf, Name, Nested, Path, PathRoot};
-use crate::value::{Absent, NestNode, Nestable, Sealed, Worklist, node_traits};
+use crate::value::{Nestable, Sealed, node_traits};
 
 /// What a [`UseTree`]'s names resolve against.
 ///
@@ -254,37 +254,34 @@ impl<S, Span, A: Allocator> IntoComponents for UseTree<S, Span, A> {
 
 impl<S, Span, A: Allocator> Sealed for UseTree<S, Span, A> {}
 
-/// A tree's children are trees, which a group's container holds directly; neither carrier lane
-/// exists here.
-impl<S, Span, A: Allocator> NestNode for UseTree<S, Span, A> {
-  type Field = Absent<Self>;
-  type Entry = Absent<Self>;
-}
-
 impl<S, Span, A: Allocator> Nestable for UseTree<S, Span, A> {
   /// The use tree: rank 1. It holds names, paths and a string source, which are leaves, and no
   /// value, type or selection node.
   const RANK: u8 = 1;
 
-  type Node = Self;
+  const DROPS_PAYLOADS: bool = needs_drop::<(S, Span, A)>();
+
   type Alloc = A;
+  type Children = Vec<Self, A>;
 
   #[inline]
-  fn unlink(&mut self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self) -> Option<Vec<Self, A>> {
     // The span and the prefix are dropped in place, and both are leaves: a prefix holds a root, a
     // path, or a string source and its names, none of which owns a tree. The match has no wildcard
     // arm although the enum is `#[non_exhaustive]`, so a new kind is a compile error here.
     match &mut self.kind {
-      UseTreeKind::Simple(_) | UseTreeKind::Glob => {}
-      UseTreeKind::Group(trees) => worklist.adopt(trees),
+      UseTreeKind::Simple(_) | UseTreeKind::Glob => None,
+      UseTreeKind::Group(trees) => trees.take_some(),
     }
   }
 
   #[inline]
-  fn keep(&mut self, worklist: &mut Worklist<Self>) {
-    if let UseTreeKind::Group(trees) = &mut self.kind {
-      worklist.leave(trees);
-    }
+  fn relink(&mut self, children: Vec<Self, A>) -> Option<Vec<Self, A>> {
+    let UseTreeKind::Group(trees) = &mut self.kind else {
+      return Some(children);
+    };
+    trees.refill(children);
+    None
   }
 }
 

@@ -1,4 +1,4 @@
-use core::marker::PhantomData;
+use core::{marker::PhantomData, mem::needs_drop};
 use std::vec::Vec;
 
 use tokora::{
@@ -59,7 +59,7 @@ impl<Name, Value, Span> IntoSpan<Span> for ObjectField<Name, Value, Span> {
   }
 }
 
-/// A field is not itself a value, so the worklist it feeds is the *value*'s.
+/// A field is not itself a value, so the children that it gives are the *value*'s.
 impl<Name, Value: crate::value::Nestable, Span> crate::value::Sealed
   for ObjectField<Name, Value, Span>
 {
@@ -71,29 +71,31 @@ impl<Name, Value: crate::value::Nestable, Span> crate::value::Nestable
   /// A field is a carrier, not a node: it takes the rank of the value it wraps.
   const RANK: u8 = Value::RANK;
 
-  type Node = Value::Node;
+  const DROPS_PAYLOADS: bool = Value::DROPS_PAYLOADS || needs_drop::<(Name, Span)>();
+
   type Alloc = Value::Alloc;
+  type Children = Value::Children;
 
   #[inline]
-  fn unlink(&mut self, worklist: &mut crate::value::Worklist<Self::Node>) {
-    // `Value` is the only `Nestable` slot, so it is the only one that hands something over. `Name` and
+  fn unlink(&mut self) -> Option<Value::Children> {
+    // `Value` is the only `Nestable` slot, so it is the only one that has children to give. `Name` and
     // `Span` are released with the field, which is why `ObjectField::new` makes both a `Leaf`:
     // whatever a caller chose for them has declared that its own release reaches no node
     // (al8n/smear#176).
-    self.value.unlink(worklist);
+    self.value.unlink()
   }
 
   #[inline]
-  fn keep(&mut self, worklist: &mut crate::value::Worklist<Self::Node>) {
-    self.value.keep(worklist);
+  fn relink(&mut self, children: Value::Children) -> Option<Value::Children> {
+    self.value.relink(children)
   }
 
   #[inline]
-  fn keeping(self, worklist: &mut crate::value::Worklist<Self::Node>) -> Self {
+  fn remade(self, children: Value::Children) -> Self {
     Self {
       span: self.span,
       name: self.name,
-      value: self.value.keeping(worklist),
+      value: self.value.remade(children),
     }
   }
 }
