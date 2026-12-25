@@ -1090,6 +1090,18 @@ fn growing_generic_derived_instantiation_has_no_default_and_explains_why() {
 // A union's value
 // ---------------------------------------------------------------------------------------------
 
+#[test]
+fn a_unions_field_default_is_one_of_a_member() {
+  for text in [
+    "type A { x: i32! }\nunion U = A\ntype Query { u: U = A }\n",
+    "type A { x: i32! }\nunion U = A\ntype Query { u: U = null }\n",
+    "type A { x: i32! }\nunion U = A\ntype Query { us: [U] = [A] }\n",
+    "type A { x: i32! }\nunion U = A\ntype Box<T = A> { v: T = {} }\ntype Query { b: Box<U> }\n",
+  ] {
+    let analysis = analyze_text(text);
+    assert!(analysis.is_ok(), "{text}\n{:?}", analysis.diagnostics());
+  }
+
   // An empty list of unions and a null list of unions are accepted.
   let ok_list = r#"
     type A { x: i32! }
@@ -1102,6 +1114,8 @@ fn growing_generic_derived_instantiation_has_no_default_and_explains_why() {
   let analysis = analyze_text(ok_list);
   assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
 
+  // A union with an object among its members is no argument's type, and its value says nothing.
+  let bad_arg = r#"
     type A { x: i32! }
     union U = A
     type Query { f(u: U = 1): i32 }
