@@ -1,0 +1,12 @@
+"""
+Order lifecycle status.
+"""
+enum Status {
+  IN_PROGRESS
+  DONE
+  OLD @deprecated(reason: "use DONE")
+}
+
+enum legacy_kind {
+  TYPE
+}
