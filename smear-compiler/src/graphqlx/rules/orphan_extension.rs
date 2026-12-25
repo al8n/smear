@@ -100,6 +100,9 @@ pub(crate) fn accepted(
   if !part.is_extension() {
     return Accepted::Whole;
   }
+  if model.def(def).kind() == DefKind::Alias {
+    return Accepted::Refused;
+  }
   let home = model.module(model.def(def).module()).package();
   let Some(writer) = sources.written_by(part.location()) else {
     return Accepted::Refused;
@@ -202,6 +205,9 @@ impl Visitor for OrphanExtension {
     let model = cx.model();
     let sources = cx.sources();
     let definition = model.def(def);
+    if definition.kind() == DefKind::Alias {
+      return;
+    }
     let home = model.module(definition.module()).package();
     let root = model.root_package();
     let kind = DiagnosticKind::OrphanExtension;

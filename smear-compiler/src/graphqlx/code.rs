@@ -145,6 +145,10 @@ pub enum DiagnosticKind {
   /// A bound of `MapKey` that a `NonZero` fails is passed over: that `NonZero` holds what is no
   /// integer primitive, and is [`NonZeroArgument`](Self::NonZeroArgument) where it is written.
   UnsatisfiedBound,
+  /// A group of type aliases whose aliased types name one another, directly or through other
+  /// aliases, at any depth. A cyclic alias has no expansion; reported once for each cyclic group,
+  /// at the name of its least member.
+  AliasCycle,
 
   // -- Values ------------------------------------------------------------------------------------
   /// A number out of the range of the type expected where it is written. An integer out of the
@@ -175,6 +179,60 @@ pub enum DiagnosticKind {
   /// later occurrence, with a label at the first, where the literal is written; the literal keeps
   /// everything it holds.
   CollectionLiteral,
+  /// A constant's value does not fit the type the constant declares. Reported at the value, whose
+  /// value row is unresolved.
+  InvalidConstantValue,
+  /// A group of constants whose values need one another, directly or through defaults filled for
+  /// omitted fields of input object literals. Reported once per cyclic group, at the name of its
+  /// least constant, labelled where each next member is named or filled. Every constant in the
+  /// group has no value, and uses of it are unresolved without further diagnostics.
+  ConstantCycle,
+  /// A constant used where the expected type is an enum that declares a value of the constant's
+  /// name, however the use is written: `RED`, `~::RED` or `m::RED`. Reported at the use, labelled
+  /// at the constant and at the enum's value; write `Enum::VALUE` for the enum value, or rename the
+  /// constant with `use … as`.
+  ConstantEnumCollision,
+  /// A constant expression's computed value overflows its expected type: at an operator under
+  /// [`IntegerArithmetic::EveryStep`](crate::graphqlx::IntegerArithmetic::EveryStep) or
+  /// [`IntegerArithmetic::Rust`](crate::graphqlx::IntegerArithmetic::Rust), at a left shift or an
+  /// unsigned `!`'s operand under
+  /// [`IntegerArithmetic::FinalValue`](crate::graphqlx::IntegerArithmetic::FinalValue), at a
+  /// position's final check, or when a float operation produces infinity or NaN.
+  ArithmeticOverflow,
+  /// Division or remainder by zero in a constant expression, integer or float. Reported at the
+  /// operator.
+  DivisionByZero,
+  /// A shift's amount in a constant expression is outside `0..width` for the type being shifted.
+  /// Reported at the shift operator.
+  ShiftOutOfRange,
+  /// An operator where no operator may stand, an operand of another kind than the one computed
+  /// (including mixing integers and floats unless
+  /// [`Options::integer_operands_in_floats`](crate::graphqlx::Options::integer_operands_in_floats)
+  /// is on), or a `const { … }` block or literal inside one where a custom scalar is expected.
+  InvalidOperand,
+  /// An object literal in an output field's default, or in a definition's own, leaves out a field
+  /// that has no default: neither its own nor its type's, a default that leads back to itself being
+  /// none. Or a path there names a type for its own default, `= Impl`, and the type has none.
+  /// Reported once at the value, a literal's labelled at the first such field, or, for a default
+  /// whose type names type parameters, at each use of an instantiation whose type arguments leave
+  /// it without one. The help names what leads back, or the growing definition whose instantiation
+  /// is not read. The literal keeps what it writes.
+  MissingDefault,
+  /// A value of a union that is a value of more than one of its members: it fits more than one
+  /// exactly, or, where it fits none so, more than one by coercion; or it is a name that both a
+  /// member and a value of a member enum have, where the member's own default may stand. Neither a
+  /// number's range nor an object's fields choose a member. Reported at the value, with how to
+  /// write each in the help; what an instantiation's type arguments make one is reported at the
+  /// instantiation, with the code of the site the value is written at.
+  AmbiguousUnionValue,
+  /// A default in a generic definition depends on a type parameter that has no default type: its
+  /// type names the parameter, or the type written before a value of it does, and a literal of it
+  /// stands there. What it is worth would be known at no definition, and only where someone
+  /// instantiates it. Reported once at the default, labelled at each such parameter. A default no
+  /// literal of which stands at a type parameter needs none, as `xs: [T] = []` and
+  /// `xs: [[T]] = [null]` do not; and one whose parameters all have default types is checked under
+  /// them, where it is written.
+  ParameterTypedDefault,
 
   // -- smear's rules -----------------------------------------------------------------------------
   /// A package other than the root package writes a `schema` definition or a schema extension. A
@@ -275,6 +333,37 @@ pub enum DiagnosticKind {
   /// definition compile-time metadata reaches, which a type outside it reaches too, is labelled at
   /// where that reach entered, which for what such a parameter can receive is that argument's type.
   Tier,
+  /// A type alias used where an alias may not stand: as the target of an `extend` item. Reported
+  /// at the target, with a help naming the definition the alias expands to.
+  AliasMisuse,
+  /// A constant's declared type is not an input type: under its lists, it names an object or an
+  /// interface, or a collection or a union holding one. Reported at the type occurrence that names
+  /// the non-input type.
+  ConstantTypeNotInputType,
+  /// A union with a member that is non-null. A union's member is a type of any kind, and nullable:
+  /// a value of the union is a value of one member, and whether there is one at all is written
+  /// where the union is used. Reported at a member written with `!`, or that names a type alias
+  /// whose expansion is non-null; and at each instantiation that gives a non-null type to a type
+  /// parameter that is a member, or is passed on to one, at the argument, or at the occurrence for
+  /// an argument a default fills, with a label where the parameter stands. A set's element and a
+  /// map's key are non-null in every instantiation: a collection's own definition that gives one to
+  /// such a parameter is reported once, where it gives it.
+  UnionMemberNonNull,
+  /// A union that contains itself: that is one of its own flattened members, directly, through
+  /// other unions, or through a type parameter another union has for a member, as in
+  /// `union Loop = Relay<Loop>` with `union Relay<T> = T`. A union that holds itself in a list or a
+  /// collection, or in a member's field, is a union like another. Reported once for each cyclic
+  /// group, at the member that comes back to its least union, with a label at the member the cycle
+  /// leaves that union by when it is another.
+  UnionCycle,
+  /// A union with a member that no input position takes, an object or an interface, beside one that
+  /// no output position takes, an input object, each through lists, collections and the unions it
+  /// is flattened from: no position would take a value of either. Members that name a type
+  /// parameter take no side in it; what an instantiation gives them is judged where the
+  /// instantiation stands. Reported once for a union, at the first member of the second side, with
+  /// a label at one of the first; or at a member that is of both sides alone, labelled within it
+  /// where it writes the two.
+  MixedUnion,
 
   // -- The rule a backend composes ---------------------------------------------------------------
   /// A generic definition that reaches itself with a type argument that grows, so that a backend
@@ -334,9 +423,20 @@ impl DiagnosticKind {
     Self::GenericArity,
     Self::GenericDefault,
     Self::UnsatisfiedBound,
+    Self::AliasCycle,
     Self::WidthOverflow,
     Self::NonZeroZero,
     Self::CollectionLiteral,
+    Self::InvalidConstantValue,
+    Self::ConstantCycle,
+    Self::ConstantEnumCollision,
+    Self::ArithmeticOverflow,
+    Self::DivisionByZero,
+    Self::ShiftOutOfRange,
+    Self::InvalidOperand,
+    Self::MissingDefault,
+    Self::AmbiguousUnionValue,
+    Self::ParameterTypedDefault,
     Self::SchemaOutsideRoot,
     Self::OrphanExtension,
     Self::GenericEnum,
@@ -348,6 +448,11 @@ impl DiagnosticKind {
     Self::ExternMisuse,
     Self::ReprMisuse,
     Self::Tier,
+    Self::AliasMisuse,
+    Self::ConstantTypeNotInputType,
+    Self::UnionMemberNonNull,
+    Self::UnionCycle,
+    Self::MixedUnion,
     Self::UnboundedInstantiation,
     Self::ResourceLimit,
   ];
@@ -379,9 +484,20 @@ impl DiagnosticKind {
       Self::GenericArity => Code::new("smear::graphqlx::generic-arity"),
       Self::GenericDefault => Code::new("smear::graphqlx::generic-default"),
       Self::UnsatisfiedBound => Code::new("smear::graphqlx::unsatisfied-bound"),
+      Self::AliasCycle => Code::new("smear::graphqlx::alias-cycle"),
       Self::WidthOverflow => Code::new("smear::graphqlx::width-overflow"),
       Self::NonZeroZero => Code::new("smear::graphqlx::nonzero-zero"),
       Self::CollectionLiteral => Code::new("smear::graphqlx::collection-literal"),
+      Self::InvalidConstantValue => Code::new("smear::graphqlx::invalid-constant-value"),
+      Self::ConstantCycle => Code::new("smear::graphqlx::constant-cycle"),
+      Self::ConstantEnumCollision => Code::new("smear::graphqlx::constant-enum-collision"),
+      Self::ArithmeticOverflow => Code::new("smear::graphqlx::arithmetic-overflow"),
+      Self::DivisionByZero => Code::new("smear::graphqlx::division-by-zero"),
+      Self::ShiftOutOfRange => Code::new("smear::graphqlx::shift-out-of-range"),
+      Self::InvalidOperand => Code::new("smear::graphqlx::invalid-operand"),
+      Self::MissingDefault => Code::new("smear::graphqlx::missing-default"),
+      Self::AmbiguousUnionValue => Code::new("smear::graphqlx::ambiguous-union-value"),
+      Self::ParameterTypedDefault => Code::new("smear::graphqlx::parameter-typed-default"),
       Self::SchemaOutsideRoot => Code::new("smear::graphqlx::schema-outside-root"),
       Self::OrphanExtension => Code::new("smear::graphqlx::orphan-extension"),
       Self::GenericEnum => Code::new("smear::graphqlx::generic-enum"),
@@ -393,6 +509,11 @@ impl DiagnosticKind {
       Self::ExternMisuse => Code::new("smear::graphqlx::extern-misuse"),
       Self::ReprMisuse => Code::new("smear::graphqlx::repr-misuse"),
       Self::Tier => Code::new("smear::graphqlx::tier"),
+      Self::AliasMisuse => Code::new("smear::graphqlx::alias-misuse"),
+      Self::ConstantTypeNotInputType => Code::new("smear::graphqlx::constant-type-not-input-type"),
+      Self::UnionMemberNonNull => Code::new("smear::graphqlx::union-member-non-null"),
+      Self::UnionCycle => Code::new("smear::graphqlx::union-cycle"),
+      Self::MixedUnion => Code::new("smear::graphqlx::mixed-union"),
       Self::UnboundedInstantiation => Code::new("smear::graphqlx::unbounded-instantiation"),
       Self::ResourceLimit => Code::new("smear::graphqlx::resource-limit"),
     }
@@ -424,9 +545,20 @@ impl DiagnosticKind {
       Self::GenericArity => "wrong number of type arguments",
       Self::GenericDefault => "type parameter default that can never fill",
       Self::UnsatisfiedBound => "unsatisfied bound",
+      Self::AliasCycle => "cyclic type alias",
       Self::WidthOverflow => "out of the type's range",
       Self::NonZeroZero => "zero where `NonZero` is expected",
       Self::CollectionLiteral => "collection literal out of place",
+      Self::InvalidConstantValue => "invalid constant value",
+      Self::ConstantCycle => "constant cycle",
+      Self::ConstantEnumCollision => "constant collides with enum value",
+      Self::ArithmeticOverflow => "arithmetic overflow",
+      Self::DivisionByZero => "division by zero",
+      Self::ShiftOutOfRange => "shift amount out of range",
+      Self::InvalidOperand => "invalid operand",
+      Self::MissingDefault => "missing default",
+      Self::AmbiguousUnionValue => "ambiguous union value",
+      Self::ParameterTypedDefault => "default under a type parameter without a default type",
       Self::SchemaOutsideRoot => "schema outside the root package",
       Self::OrphanExtension => "orphan extension",
       Self::GenericEnum => "generic enum",
@@ -438,6 +570,11 @@ impl DiagnosticKind {
       Self::ExternMisuse => "`@extern` misused",
       Self::ReprMisuse => "`@repr` misused",
       Self::Tier => "above the package's tier",
+      Self::AliasMisuse => "type alias misused",
+      Self::ConstantTypeNotInputType => "constant type is not an input type",
+      Self::UnionMemberNonNull => "union member is non-null",
+      Self::UnionCycle => "union contains itself",
+      Self::MixedUnion => "union mixes input and output types",
       Self::UnboundedInstantiation => "unbounded instantiation",
       Self::ResourceLimit => "resource limit exceeded",
     }
@@ -469,9 +606,20 @@ impl DiagnosticKind {
       | Self::GenericArity
       | Self::GenericDefault
       | Self::UnsatisfiedBound
+      | Self::AliasCycle
       | Self::WidthOverflow
       | Self::NonZeroZero
       | Self::CollectionLiteral
+      | Self::InvalidConstantValue
+      | Self::ConstantCycle
+      | Self::ConstantEnumCollision
+      | Self::ArithmeticOverflow
+      | Self::DivisionByZero
+      | Self::ShiftOutOfRange
+      | Self::InvalidOperand
+      | Self::MissingDefault
+      | Self::AmbiguousUnionValue
+      | Self::ParameterTypedDefault
       | Self::SchemaOutsideRoot
       | Self::OrphanExtension
       | Self::GenericEnum
@@ -483,6 +631,11 @@ impl DiagnosticKind {
       | Self::ExternMisuse
       | Self::ReprMisuse
       | Self::Tier
+      | Self::AliasMisuse
+      | Self::ConstantTypeNotInputType
+      | Self::UnionMemberNonNull
+      | Self::UnionCycle
+      | Self::MixedUnion
       | Self::UnboundedInstantiation
       | Self::ResourceLimit => Severity::Error,
       Self::ShadowedPrimitive => Severity::Warning,
@@ -541,7 +694,6 @@ pub mod schema {
     DIRECTIVE_ARGUMENT_TYPE_NOT_INPUT_TYPE,
     IMPLEMENTS_NON_INTERFACE,
     SELF_IMPLEMENTING_INTERFACE,
-    UNION_MEMBER_NOT_OBJECT,
     DEPRECATED_REQUIRED_ARGUMENT,
     DEPRECATED_REQUIRED_INPUT_FIELD,
     ONE_OF_FIELD_NOT_NULLABLE,
@@ -701,18 +853,18 @@ pub mod schema {
   pub const FIELD_TYPE_NOT_OUTPUT_TYPE: Code =
     Code::new("smear::schema::field-type-not-output-type");
 
-  /// A field's argument's type, under its lists, is an object, an interface or a union:
-  /// the schema builder's `ArgumentTypeNotInputType`.
+  /// A field's argument's type, under its lists, is an object, an interface or a union that holds
+  /// one: the schema builder's `ArgumentTypeNotInputType`.
   pub const ARGUMENT_TYPE_NOT_INPUT_TYPE: Code =
     Code::new("smear::schema::argument-type-not-input-type");
 
-  /// An input field's type, under its lists, is an object, an interface or a union:
+  /// An input field's type, under its lists, is an object, an interface or a union that holds one:
   /// the schema builder's `InputFieldTypeNotInputType`.
   pub const INPUT_FIELD_TYPE_NOT_INPUT_TYPE: Code =
     Code::new("smear::schema::input-field-type-not-input-type");
 
   /// A directive definition's argument's type, under its lists, is an object, an interface or a
-  /// union: the schema builder's `DirectiveArgumentTypeNotInputType`.
+  /// union that holds one: the schema builder's `DirectiveArgumentTypeNotInputType`.
   pub const DIRECTIVE_ARGUMENT_TYPE_NOT_INPUT_TYPE: Code =
     Code::new("smear::schema::directive-argument-type-not-input-type");
 
@@ -724,9 +876,6 @@ pub mod schema {
   /// `SelfImplementingInterface`.
   pub const SELF_IMPLEMENTING_INTERFACE: Code =
     Code::new("smear::schema::self-implementing-interface");
-
-  /// A union's member names what is no object type: the schema builder's `UnionMemberNotObject`.
-  pub const UNION_MEMBER_NOT_OBJECT: Code = Code::new("smear::schema::union-member-not-object");
 
   /// A required argument, a field's or a directive's, applies `@deprecated`: the schema builder's
   /// `DeprecatedRequiredArgument`.
@@ -879,3 +1028,6 @@ pub mod schema {
   pub const INPUT_OBJECT_DEFAULT_VALUE_CYCLE: Code =
     Code::new("smear::schema::input-object-default-value-cycle");
 }
+
+#[cfg(test)]
+mod tests;

@@ -37,8 +37,9 @@ use super::{Comparison, Implementing, Latent, List, Made, Twin, Verdict, labelle
 use crate::graphqlx::{
   code::schema,
   diagnostic::{DefName, Diagnostic, Excerpt},
-  id::{ApplicationId, DefId, TyId, TypeExprId},
-  model::{Applied, Occurrence, Resolution, Shape, Written},
+  id::{ApplicationId, DefId, TyId, TypeExprId, dense},
+  model::{Applied, NamedTy, Occurrence, Resolution, Shape, TyKind, Written},
+  positions::{AliasUse, Derived, PathName, PathUse},
   set::ROOT,
   types::{
     Spent, Stop,
@@ -46,18 +47,29 @@ use crate::graphqlx::{
   },
 };
 
-/// What each node of the closure reaches that fails, for each of the phase's two checks.
+/// One of the phase's two checks of an instantiation.
+#[derive(Clone, Copy)]
+enum Check {
+  /// Whether two of its entries, or two of its members, are one type.
+  Met,
+  /// Whether it makes an argument required.
+  Made,
+}
+
+/// What each node of the closure reaches that fails one of the phase's checks, and what finds, of
+/// the instantiations an occurrence of a type alias makes, the first that is blamed for it.
 struct Blamed {
-  /// Two entries or two members of one type, or a stop.
-  met: Vec<Option<Blame>>,
-  /// An argument made required, or a stop.
-  made: Vec<Option<Blame>>,
-  /// The same of the confirmed failures alone, two entries or two members of one type, when a
-  /// limit stopped a comparison.
-  met_confirmed: Option<Vec<Option<Blame>>>,
-  /// The same of the confirmed failures alone, an argument made required, when a limit stopped
-  /// one's check.
-  made_confirmed: Option<Vec<Option<Blame>>>,
+  /// The check.
+  check: Check,
+  /// Of its failures, a check a limit stopped among them.
+  failing: Vec<Option<Blame>>,
+  /// Of its confirmed failures alone, when a limit stopped a check.
+  confirmed: Option<Vec<Option<Blame>>>,
+  /// The walk of what the occurrences of type aliases make for `failing`: each answer is an
+  /// instantiation's definition, and its root.
+  walk: Derived<(DefId, u32)>,
+  /// The same for `confirmed`.
+  confirming: Derived<(DefId, u32)>,
 }
 
 impl Implementing<'_> {
@@ -105,28 +117,75 @@ impl Implementing<'_> {
     if meeting.is_empty() && making.is_empty() {
       return;
     }
-    let blamed = Blamed {
-      met: closure.blame(&meeting),
-      made: closure.blame(&making),
-      met_confirmed: (met.len() < meeting.len()).then(|| closure.blame(&met)),
-      made_confirmed: (made.len() < making.len()).then(|| closure.blame(&made)),
-    };
+    let mut checks = [(Check::Met, &meeting, &met), (Check::Made, &making, &made)].map(
+      |(check, failing, confirmed): (Check, &Vec<u32>, &Vec<u32>)| Blamed {
+        check,
+        failing: closure.blame(failing),
+        confirmed: (confirmed.len() < failing.len()).then(|| closure.blame(confirmed)),
+        walk: self.expansions.walk(),
+        confirming: self.expansions.walk(),
+      },
+    );
     let supplied = self.sources.package_sources(ROOT).start();
     // The root of each type an occurrence or an application has, by that type, either nullness.
     let mut roots: BTreeMap<TyId, Option<u32>> = BTreeMap::new();
     for index in 0..self.builder.type_expr_count() {
-      let Some((written, ty, at)) = self
-        .builder
-        .occurrence(TypeExprId::new(index))
-        .map(|occurrence: Occurrence<'_>| (occurrence.written, occurrence.ty, occurrence.location))
+      let Some((written, ty, at, args)) =
+        self
+          .builder
+          .occurrence(TypeExprId::new(index))
+          .map(|occurrence: Occurrence<'_>| {
+            (
+              occurrence.written,
+              occurrence.ty,
+              occurrence.location,
+              dense(occurrence.args.len()),
+            )
+          })
       else {
         continue;
       };
-      let (Written::Named(def), Some(ty)) = (written, ty) else {
+      let Some(ty) = ty else {
         continue;
       };
-      if at.source() >= supplied {
-        self.report_derived(&closure, &blamed, &mut roots, at, def, ty);
+      if at.source() < supplied {
+        continue;
+      }
+      match written {
+        Written::Named(def) => {
+          self.report_derived(&closure, &checks, &mut roots, at, def, ty);
+        }
+        Written::Alias(alias) => {
+          let of = AliasUse {
+            alias,
+            ty,
+            written: args,
+          };
+          for blamed in &mut checks {
+            self.report_expansion(&closure, blamed, &mut roots, at, of);
+          }
+        }
+        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+      }
+    }
+    for index in 0..self.path_uses.len() {
+      let Some(&PathUse { at, ty, names }) = self.path_uses.get(index) else {
+        break;
+      };
+      match names {
+        PathName::Named(def) => {
+          self.report_derived(&closure, &checks, &mut roots, at, def, ty);
+        }
+        PathName::Alias(alias) => {
+          let of = AliasUse {
+            alias,
+            ty,
+            written: 0,
+          };
+          for blamed in &mut checks {
+            self.report_expansion(&closure, blamed, &mut roots, at, of);
+          }
+        }
       }
     }
     for index in 0..self.builder.application_count() {
@@ -146,7 +205,7 @@ impl Implementing<'_> {
         continue;
       };
       if at.source() >= supplied {
-        self.report_derived(&closure, &blamed, &mut roots, at, def, ty);
+        self.report_derived(&closure, &checks, &mut roots, at, def, ty);
       }
     }
   }
@@ -154,7 +213,7 @@ impl Implementing<'_> {
   /// What `ty`, an instantiation of `def`, makes required of the arguments `def`'s fields add
   /// beside their interfaces' fields: kept by the type, made the first time it is asked, as an
   /// occurrence's is.
-  fn made_by(&mut self, ty: TyId, def: DefId) -> Made {
+  pub(super) fn made_by(&mut self, ty: TyId, def: DefId) -> Made {
     let from = self
       .latent
       .partition_point(|latent: &Latent| latent.def < def);
@@ -173,13 +232,13 @@ impl Implementing<'_> {
   }
 
   /// Reports at `at`, an occurrence or an application of `ty`, an instantiation of `user`, what its
-  /// expansion reaches first that fails, for each check whose own verdict at `ty` holds, when `ty`
-  /// is a closed named type of `user` and a root of `closure`: found through `roots`, which keeps
-  /// each type's root the first time it is asked.
+  /// expansion reaches first that fails, for each of `checks` whose own verdict at `ty` holds, when
+  /// `ty` is a closed named type of `user` and a root of `closure`: found through `roots`, which
+  /// keeps each type's root the first time it is asked.
   fn report_derived(
     &mut self,
     closure: &Closure,
-    blamed: &Blamed,
+    checks: &[Blamed],
     roots: &mut BTreeMap<TyId, Option<u32>>,
     at: Location,
     user: DefId,
@@ -191,97 +250,170 @@ impl Implementing<'_> {
     {
       return;
     }
-    let found = if let Some(&known) = roots.get(&ty) {
-      known
-    } else {
-      let nullable = if self.builder.ty_non_null(ty) {
-        self
-          .builder
-          .find_named(user, self.builder.ty_args(ty), false)
-          .unwrap_or(ty)
-      } else {
-        ty
-      };
-      let found = closure.find(nullable);
-      roots.insert(ty, found);
-      found
-    };
-    let Some(root) = found else {
+    let Some(root) = self.root_of(closure, roots, ty, user) else {
       return;
     };
-    // Its own verdicts, made where it is written: one that fails was reported there.
-    let compared = self.verdicts.get(&ty).is_none_or(|verdict: &Verdict| {
-      matches!(
-        verdict,
-        Verdict::Compared(Comparison {
-          entries: None,
-          members: None
-        })
-      )
-    });
-    if compared {
-      let blame = self.chosen(
-        closure,
-        &blamed.met,
-        blamed.met_confirmed.as_deref(),
-        root,
-        at,
-        |this: &Self, ty: TyId| match this.verdicts.get(&ty) {
-          Some(&Verdict::Stopped(stop)) => Some(stop),
-          _ => None,
-        },
-      );
-      if let Some(blame) = blame {
-        self.report_derived_meeting(closure, at, user, blame);
-      }
-    }
-    let required = self
-      .made
-      .get(&ty)
-      .is_some_and(|made: &Made| !matches!(made, Made::Nothing));
-    if !required {
-      let blame = self.chosen(
-        closure,
-        &blamed.made,
-        blamed.made_confirmed.as_deref(),
-        root,
-        at,
-        |this: &Self, ty: TyId| match this.made.get(&ty) {
-          Some(&Made::Stopped(stop)) => Some(stop),
-          _ => None,
-        },
-      );
-      if let Some(blame) = blame {
-        self.report_derived_made(closure, at, user, blame);
+    for blamed in checks {
+      if self.holds(blamed.check, ty) {
+        self.report_root(closure, blamed, at, user, root);
       }
     }
   }
 
-  /// The failure `blamed` keeps for `root`, reported at `at`; or, when that is a check a limit
-  /// stopped, as `stopped` reads off the failing type, whose kind of `resource-limit` was said at
-  /// `at` already, the first confirmed failure `confirmed` keeps: so a stop said once at a place
-  /// never hides a failure that is confirmed there.
-  fn chosen(
+  /// Reports at `at`, the occurrence `of` of a type alias, for `blamed`'s check alone, what the
+  /// first instantiation it makes that the check holds at and that `blamed` blames reaches; or,
+  /// when that is a stop of a kind said at `at` already, what the first that has a confirmed
+  /// failure does.
+  fn report_expansion(
+    &mut self,
+    closure: &Closure,
+    blamed: &mut Blamed,
+    roots: &mut BTreeMap<TyId, Option<u32>>,
+    at: Location,
+    of: AliasUse,
+  ) {
+    let Blamed {
+      check,
+      failing,
+      confirmed,
+      walk,
+      confirming,
+    } = blamed;
+    let mut first = self.first_blamed(closure, *check, failing, walk, roots, of);
+    if let Some((_, root)) = first
+      && let Some(confirmed) = confirmed
+      && self.said(closure, *check, failing, root, at)
+    {
+      first = self.first_blamed(closure, *check, confirmed, confirming, roots, of);
+    }
+    if let Some((user, root)) = first {
+      self.report_root(closure, blamed, at, user, root);
+    }
+  }
+
+  /// The first instantiation the occurrence `of` makes, closed, whose own verdict for `check` holds
+  /// and whose root `blamed` blames for one it derives: its definition, and its root.
+  fn first_blamed(
     &self,
     closure: &Closure,
+    check: Check,
     blamed: &[Option<Blame>],
-    confirmed: Option<&[Option<Blame>]>,
+    walk: &mut Derived<(DefId, u32)>,
+    roots: &mut BTreeMap<TyId, Option<u32>>,
+    of: AliasUse,
+  ) -> Option<(DefId, u32)> {
+    let model = self.builder.so_far();
+    let first = walk.expansion(model, of, |made: TyId| {
+      let TyKind::Named(NamedTy { def, .. }) = model.ty(made).kind() else {
+        return None;
+      };
+      let root = self.root_of(closure, roots, made, def)?;
+      blamed.get(root as usize).copied().flatten()?;
+      self.holds(check, made).then_some((def, root))
+    });
+    first.map(|(_, found): (TyId, (DefId, u32))| found)
+  }
+
+  /// The root of `closure` that `ty`, a named type of `def`, is, in either nullness: found the
+  /// first time it is asked, and kept in `roots`. `None` for an open type, which is none.
+  fn root_of(
+    &self,
+    closure: &Closure,
+    roots: &mut BTreeMap<TyId, Option<u32>>,
+    ty: TyId,
+    def: DefId,
+  ) -> Option<u32> {
+    if let Some(&known) = roots.get(&ty) {
+      return known;
+    }
+    let nullable = if self.builder.ty_non_null(ty) {
+      self
+        .builder
+        .find_named(def, self.builder.ty_args(ty), false)
+        .unwrap_or(ty)
+    } else {
+      ty
+    };
+    let found = closure.find(nullable);
+    roots.insert(ty, found);
+    found
+  }
+
+  /// Whether `ty`'s own verdict for `check`, made where it is written, or first made, holds: one
+  /// that fails was reported there.
+  fn holds(&self, check: Check, ty: TyId) -> bool {
+    match check {
+      Check::Met => self.verdicts.get(&ty).is_none_or(|verdict: &Verdict| {
+        matches!(
+          verdict,
+          Verdict::Compared(Comparison {
+            entries: None,
+            members: None
+          })
+        )
+      }),
+      Check::Made => self
+        .made
+        .get(&ty)
+        .is_none_or(|made: &Made| matches!(made, Made::Nothing)),
+    }
+  }
+
+  /// The limit that stopped `check` at `ty`, when one did.
+  fn stopped(&self, check: Check, ty: TyId) -> Option<Stop> {
+    match check {
+      Check::Met => match self.verdicts.get(&ty) {
+        Some(&Verdict::Stopped(stop)) => Some(stop),
+        _ => None,
+      },
+      Check::Made => match self.made.get(&ty) {
+        Some(&Made::Stopped(stop)) => Some(stop),
+        _ => None,
+      },
+    }
+  }
+
+  /// Whether what `failing` blames `root` for is a check a limit stopped whose kind of
+  /// `resource-limit` was said at `at` already.
+  fn said(
+    &self,
+    closure: &Closure,
+    check: Check,
+    failing: &[Option<Blame>],
     root: u32,
     at: Location,
-    stopped: impl Fn(&Self, TyId) -> Option<Stop>,
-  ) -> Option<Blame> {
-    let chosen = blamed.get(root as usize).copied().flatten();
-    let Some(confirmed) = confirmed else {
-      return chosen;
-    };
-    let said = chosen
+  ) -> bool {
+    failing
+      .get(root as usize)
+      .copied()
+      .flatten()
       .and_then(|blame: Blame| closure.node(blame.node))
-      .and_then(|failed: Node| stopped(self, failed.ty))
-      .is_some_and(|stop: Stop| self.types.limit_said(at, stop.spent(Spent::Implementation)));
-    if said {
-      confirmed.get(root as usize).copied().flatten()
-    } else {
-      chosen
+      .and_then(|failed: Node| self.stopped(check, failed.ty))
+      .is_some_and(|stop: Stop| self.types.limit_said(at, stop.spent(Spent::Implementation)))
+  }
+
+  /// Reports at `at`, a use of an instantiation of `user` whose root is `root`, the failure
+  /// `blamed` keeps for it; or, when that is a stop of a kind said at `at` already, the first
+  /// confirmed failure it keeps: so a stop said once at a place never hides a failure that is
+  /// confirmed there.
+  fn report_root(
+    &mut self,
+    closure: &Closure,
+    blamed: &Blamed,
+    at: Location,
+    user: DefId,
+    root: u32,
+  ) {
+    let blames = match &blamed.confirmed {
+      Some(confirmed) if self.said(closure, blamed.check, &blamed.failing, root, at) => confirmed,
+      _ => &blamed.failing,
+    };
+    let Some(blame) = blames.get(root as usize).copied().flatten() else {
+      return;
+    };
+    match blamed.check {
+      Check::Met => self.report_derived_meeting(closure, at, user, blame),
+      Check::Made => self.report_derived_made(closure, at, user, blame),
     }
   }
 

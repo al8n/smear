@@ -10,6 +10,7 @@ mod walk;
 pub(crate) use walk::drive;
 
 use derive_more::IsVariant;
+use tokora::diagnostic::Location;
 
 use super::{
   analysis::Analysis,
@@ -67,12 +68,18 @@ impl Packages {
 pub enum Site {
   /// A member's type: a field's, an argument's or an input field's.
   MemberType,
-  /// A member's default value: an argument's or an input field's.
+  /// A member's default value: a field's, an argument's or an input field's.
   Default,
   /// An entry of a definition's `implements`.
   Implements,
   /// A member of a union.
   UnionMember,
+  /// An alias's aliased type, as written.
+  AliasedType,
+  /// A constant's type, as written.
+  ConstantType,
+  /// A constant's value.
+  ConstantValue,
   /// The interface or marker a bound on a type parameter names.
   Bound,
   /// A type parameter's default.
@@ -83,6 +90,10 @@ pub enum Site {
   ApplicationTypeArgument,
   /// A root operation's type, written in a schema definition or extension.
   RootOperation,
+  /// A definition's own default: a scalar's, an enum's or an interface's.
+  TypeDefault,
+  /// The type written before a value, `Url` of `Url("…")`, whatever the value stands in.
+  ValueType,
 }
 
 /// A rule, or any other reader of a model: what the walk calls as it reaches each entity.
@@ -211,6 +222,7 @@ pub trait Visitor {
 pub struct Cx<'a> {
   model: &'a Model,
   sources: &'a SourceMap,
+  packages: Packages,
   reporter: Reporter,
   package: Option<PackageId>,
   module: Option<ModuleId>,
@@ -222,12 +234,13 @@ pub struct Cx<'a> {
 }
 
 impl<'a> Cx<'a> {
-  /// The context of a walk over `model`, whose sources `sources` numbers, reporting into
-  /// `reporter`: at no entity yet.
-  fn new(model: &'a Model, sources: &'a SourceMap, reporter: Reporter) -> Self {
+  /// The context of a walk over `model`, whose sources `sources` numbers, that covers what
+  /// `packages` wrote, reporting into `reporter`: at no entity yet.
+  fn new(model: &'a Model, sources: &'a SourceMap, packages: Packages, reporter: Reporter) -> Self {
     Self {
       model,
       sources,
+      packages,
       reporter,
       package: None,
       module: None,
@@ -250,6 +263,17 @@ impl<'a> Cx<'a> {
   #[inline]
   pub fn sources(&self) -> &'a SourceMap {
     self.sources
+  }
+
+  /// Whether the walk covers what is written at `at`.
+  //
+  // Crate-private: a definition is entered for any covered contribution, and only a rule that
+  // reports at the definition itself asks which it is entered for.
+  pub(crate) fn covers(&self, at: Location) -> bool {
+    self
+      .sources
+      .written_by(at)
+      .is_some_and(|package: PackageId| self.packages.holds(self.model.package(package).kind()))
   }
 
   /// The package the walk is in: between [`enter_package`](Visitor::enter_package) and
@@ -362,7 +386,7 @@ impl core::fmt::Debug for Cx<'_> {
 ///    enters that the module holds itself, [`exit_module`](Visitor::exit_module);
 /// 4. each definition it enters: [`enter_def`](Visitor::enter_def); its type parameters' defaults,
 ///    then its bounds' interfaces; its `implements` entries; its union members; its applications;
-///    its direct members; [`exit_def`](Visitor::exit_def);
+///    its direct members; its own default; [`exit_def`](Visitor::exit_def);
 /// 5. each member: [`enter_member`](Visitor::enter_member); its type; its default; its
 ///    applications; a field's arguments, each a member nested in the field;
 ///    [`exit_member`](Visitor::exit_member);
@@ -374,8 +398,9 @@ impl core::fmt::Debug for Cx<'_> {
 ///
 /// [`type_expr`](Visitor::type_expr) is called for every written type occurrence, the outermost
 /// first and then its arguments or its element, and [`value`](Visitor::value) for every value, the
-/// outermost first and then what it holds. The walk does that nesting itself, with explicit stacks:
-/// a visitor cannot miss an inner occurrence, and no input deepens the call stack.
+/// outermost first, then the type written before it, and then what it holds. The walk does that
+/// nesting itself, with explicit stacks: a visitor cannot miss an inner occurrence, and no input
+/// deepens the call stack.
 ///
 /// # What it covers
 ///

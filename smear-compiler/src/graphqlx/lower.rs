@@ -57,12 +57,9 @@
 //! written, and no argument of the built-in library is counted.
 //!
 //! A kind of definition this lowering does not know, which only a parser newer than the analyzer
-//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. So is a
-//! field's default, and the default a scalar, an enum, an interface or a union writes at its end,
-//! which the analyzer gives no meaning yet: the report stands at the default, from its `=`, and is
-//! the file's one `unknown-item` with every other. The collect walk has reported every such form
-//! already, where it met the first of a file's, so lowering's report is made only where the walk
-//! made none.
+//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. The collect
+//! walk has reported every such item already, where it met the first of a file's, so lowering's
+//! report is made only where the walk made none.
 //!
 //! # The occurrences
 //!
@@ -123,6 +120,15 @@
 //! interned, with where it is written. No path in it is resolved: coercion, which runs after
 //! instantiation and knows the type expected, makes the model's values of the trees.
 //!
+//! A value may write a type before it, `Url("…")` or `Circle<f32> { r: 1 }`: its head. A head is a
+//! type occurrence, and so is each type nested in one, but no walk of the model reaches them: their
+//! rows are appended after every other, the schema's included, in one block, head by head in the
+//! order the values are read, each head's in pre-order. Each path is resolved where it is read, as
+//! a written type's is, and a type argument that names nothing is reported as one is anywhere. A
+//! head's own name is resolved in silence: one that names no type leaves its occurrence unresolved,
+//! and what it does name is kept beside it with its path, since what to say of it turns on the type
+//! expected. A head in a value past `Limits::max_values` is not read, as nothing of that value is.
+//!
 //! A value a supplied package writes is charged its literals to `Limits::max_values`, all of them,
 //! before any of it is read: they are counted with a stack as deep as the value nests, and no
 //! further than one past what is left, and the budget is the analysis's one, which coercion goes on
@@ -171,7 +177,7 @@
 //! spelling the model keeps, so the model it builds borrows nothing; the trees it answers borrow
 //! the sources' texts and no document, and everything after it is compiled once.
 
-use core::num::NonZeroU32;
+use core::{convert::Infallible, num::NonZeroU32};
 use std::{
   collections::{BTreeMap, BTreeSet},
   format,
@@ -185,14 +191,23 @@ use smear_lexer::{
   graphqlx::{FloatSuffix, LitFloat, LitInt},
 };
 use smear_parser::graphqlx::ast::{
-  self, ConstArgument, ConstDirective, ConstDirectives, ConstInputValue, DefaultInputValue,
-  DefinitionName, DescribedTypeSystemDefinition, EnumValueDefinition, ExecutableDirectiveLocation,
+  self, BinaryOperatorKind, ConstArgument, ConstDefinition, ConstDirective, ConstDirectives,
+  ConstInputValue, ConstObjectField, DefaultInputValue, DefinitionName,
+  DescribedTypeSystemDefinition, EnumValueDefinition, ExecutableDirectiveLocation, Expression,
   ExtensionName, FieldDefinition, ImplementInterfaces, InputValueDefinition, Name, Path,
-  RootOperationTypeDefinition, StringValue, Type, TypeDefinition, TypeExtension, TypePath,
-  TypeSystemDefinition, TypeSystemDirectiveLocation, TypeSystemExtension, TypeSystemItem,
-  WhereClause,
+  PrefixOperatorKind, RootOperationTypeDefinition, StringValue, TermOperators, Type,
+  TypeDefinition, TypeExtension, TypePath, TypeSystemDefinition, TypeSystemDirectiveLocation,
+  TypeSystemExtension, TypeSystemItem, WhereClause,
 };
-use tokora::{SimpleSpan, diagnostic::Location, span::AsSpan};
+use tokora::{
+  SimpleSpan,
+  diagnostic::Location,
+  pratt::{
+    PrattFrame, PrattInfix, PrattOffer, PrattPoll, PrattRHS, PrattReduction, PrattResolver,
+    Precedenced,
+  },
+  span::AsSpan,
+};
 
 use super::{
   builtin::{TYPE, spelled},
@@ -203,11 +218,12 @@ use super::{
   id::{ApplicationId, DefId, IdRange, MemberId, ModuleId, SourceId, Sym, TypeExprId, dense},
   limits::Limits,
   model::{
-    DefKind, DirectiveLocation, IntPrimitive, MemberKind, ModelBuilder, PathRoot, Primitive, Root,
-    RootOperation, Written,
+    BinaryOp, DefKind, DirectiveLocation, IntPrimitive, MemberKind, ModelBuilder, PathRoot,
+    Primitive, Root, RootOperation, Run, UnaryOp, Written,
   },
   raw::{
-    FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawField, RawKind, RawValues,
+    BlockNodeMeta, FloatSpelling, FloatSuffixKind, HeadName, HeadOwner, IntSpelling, Radix,
+    RawArgument, RawField, RawHead, RawKind, RawTree, RawValues,
   },
   resolve::{self, NonZeroAlias, ParamName, Position, Request, Resolved, Scopes, Wanted},
   set::{PackageView, ROOT},
@@ -258,6 +274,9 @@ pub(crate) fn lower<'p>(
     argument: 0,
     segments: Vec::new(),
     type_args: Vec::new(),
+    heads: Vec::new(),
+    head_types: Vec::new(),
+    head_segments: Vec::new(),
   };
   let attached = lowering.targets(declarations);
   // `attached` is sorted by target, so each definition's extensions are the next run of it. The
@@ -283,6 +302,9 @@ pub(crate) fn lower<'p>(
     next = end;
   }
   lowering.schema(declarations, sources.package_sources(ROOT));
+  if !lowering.builder.names_refused() {
+    lowering.lower_heads();
+  }
   lowering.values
 }
 
@@ -326,6 +348,75 @@ struct Lowering<'l, 'x, 'p> {
   /// The arguments of the written types being lowered, gathered until each one's are all
   /// appended: one buffer for every written type.
   type_args: Vec<TypeExprId>,
+  /// Every head read so far, whose rows [`lower_heads`](Self::lower_heads) appends.
+  heads: Vec<Head>,
+  /// Every type the heads write, each head's in pre-order, a head's after the one's before it: one
+  /// row of the block each, in its order.
+  head_types: Vec<HeadType>,
+  /// The segments of those types' paths, each path's one run.
+  head_segments: Vec<Sym>,
+}
+
+/// A head as it is read: [`RawHead`] before its occurrence is appended.
+#[derive(Clone, Copy)]
+struct Head {
+  /// Its row of the heads' types.
+  ty: u32,
+  /// The source it is written in.
+  source: u32,
+  names: HeadName,
+  owner: Option<HeadOwner>,
+  /// The row of its path, for a name that is no type.
+  path: Option<u32>,
+  /// Whether it names a type parameter, itself or in a type nested in it.
+  open: bool,
+}
+
+/// One type a head writes, itself or one nested in it.
+#[derive(Clone, Copy)]
+struct HeadType {
+  kind: HeadTypeKind,
+  non_null: bool,
+  /// Where the whole type is written.
+  span: SimpleSpan,
+  /// One past the last type nested in it: its arguments, or its element, are the type after it, the
+  /// type at that one's `after`, and so on up to its own.
+  after: u32,
+}
+
+#[derive(Clone, Copy)]
+enum HeadTypeKind {
+  Path(HeadPath),
+  List,
+}
+
+/// A path a head's type is, resolved.
+#[derive(Clone, Copy)]
+struct HeadPath {
+  root: PathRoot,
+  /// Its segments' run of the heads' segments.
+  segments: Run,
+  span: SimpleSpan,
+  resolved: Resolved,
+}
+
+/// What the walk of the types one head nests has still to do.
+enum PendingHead<'t, S> {
+  /// Read a type argument, the root of a chain of lists of its own.
+  Argument(&'t Type<S>),
+  /// Read a list's element.
+  Element(&'t Type<S>),
+  /// Close the type at this row: every type nested in it is read.
+  Leave(u32),
+}
+
+/// What an application is written on, as the heads in its arguments ask.
+#[derive(Clone, Copy)]
+enum AppliedOn {
+  /// The definition itself.
+  Definition,
+  /// A member, or the schema.
+  Other,
 }
 
 /// Where one definition's members start: its first direct member's id, and its first argument's,
@@ -436,10 +527,16 @@ enum Occurrences {
   Implements,
   /// A union's members.
   UnionMembers,
+  /// An alias's aliased type.
+  AliasedType,
+  /// A constant's type and value.
+  Constant,
   /// The applications.
   Applications,
   /// What each member holds, each direct member's and then its arguments'.
   Members,
+  /// The definition's own default, a scalar's, an enum's or an interface's.
+  Default,
 }
 
 /// One contribution as the second walk takes it.
@@ -462,6 +559,10 @@ struct Part<'p> {
 struct Site<'p> {
   /// The definition whose parameters a parameter in scope is.
   owner: Option<DefId>,
+  /// The contribution's index among the owner's: 0 where there is none.
+  contribution: u32,
+  /// The application on the owner itself whose argument is being read, if one is.
+  application: Option<ApplicationId>,
   /// The module it is written in.
   module: ModuleId,
   /// The source it is written in.
@@ -482,6 +583,10 @@ struct Shape<'d, S> {
   implements: Option<&'d ImplementInterfaces<S>>,
   /// A union's members.
   union_members: &'d [Type<S>],
+  /// An alias's aliased type.
+  aliased: Option<&'d Type<S>>,
+  /// A constant definition.
+  constant: Option<&'d ConstDefinition<S>>,
   /// Its applications.
   directives: Option<&'d ConstDirectives<S>>,
   /// An object's or an interface's fields.
@@ -490,12 +595,63 @@ struct Shape<'d, S> {
   input_values: &'d [InputValueDefinition<S>],
   /// An enum's values.
   enum_values: &'d [EnumValueDefinition<S>],
+  /// A scalar's, an enum's or an interface's own default.
+  default: Option<&'d DefaultInputValue<S>>,
+}
+
+/// Context carried while lowering a value tree inside or outside a `const { … }` block.
+#[derive(Clone, Copy, Default)]
+struct LowerCtx {
+  /// Whether this node was written inside a `const { … }` block.
+  in_block: bool,
+  /// Whether this node is directly the top-level value of a `const { … }` block.
+  is_block: bool,
+  /// Outer span override from enclosing `Block`, `Paren`, or a folded `-`.
+  outer_span: Option<SimpleSpan>,
+  /// Whether a prefix `-` inside a block was folded into this number literal.
+  negated: bool,
+}
+
+/// One node in the precedence-resolved tree of a flat `Expression`, stored in a flat arena so
+/// lowering walks it iteratively without recursion.
+enum ExprNode<'v, S> {
+  /// An operand of the flat expression.
+  Operand {
+    value: &'v ConstInputValue<S>,
+    span: SimpleSpan,
+    negated: bool,
+  },
+  /// A prefix operator application.
+  Unary {
+    op: UnaryOp,
+    operator: SimpleSpan,
+    operand: u32,
+    span: SimpleSpan,
+  },
+  /// A binary operator application.
+  Binary {
+    op: BinaryOp,
+    operator: SimpleSpan,
+    left: u32,
+    right: u32,
+    span: SimpleSpan,
+  },
+}
+
+impl<S> ExprNode<'_, S> {
+  fn span(&self) -> SimpleSpan {
+    match self {
+      Self::Operand { span, .. } | Self::Unary { span, .. } | Self::Binary { span, .. } => *span,
+    }
+  }
 }
 
 /// What the walk of one written value has still to do.
 enum Read<'v, S> {
   /// Read this value into the next node.
-  Enter(&'v ConstInputValue<S>),
+  Enter(&'v ConstInputValue<S>, LowerCtx),
+  /// Emit this resolved expression node from the local arena.
+  Expr(u32, LowerCtx),
   /// Close the node at this index: everything under it is read.
   Leave(u32),
 }
@@ -637,6 +793,16 @@ impl Lowering<'_, '_, '_> {
       Resolved::Module(_) | Resolved::Param(_) | Resolved::Unresolved => return None,
     };
     let found = declarations.defs.get(target.get() as usize)?.kind;
+    if found == DefKind::Alias {
+      // An extension of a type alias is kept as an empty contribution on the alias so the
+      // `AliasMisuse` rule can refuse it once instantiation has expanded the alias.
+      return Some(Attached {
+        target,
+        entry,
+        location,
+        extent: Location::new(source.get(), *item.span()),
+      });
+    }
     if found != keyword {
       let definition = self.builder.def_location(target);
       self.mismatch(keyword, found, path, location, definition);
@@ -758,6 +924,9 @@ impl Lowering<'_, '_, '_> {
       let contribution = self
         .builder
         .push_extension(def, extension.location, extension.extent);
+      if declaration.kind == DefKind::Alias {
+        continue;
+      }
       let at = Writer {
         def,
         contribution,
@@ -783,16 +952,18 @@ impl Lowering<'_, '_, '_> {
       }
     }
     // Each extension is the contribution after the one before it.
-    for (contribution, extension) in (own.saturating_add(1)..).zip(attached) {
-      let at = Writer {
-        def,
-        contribution,
-        source: extension.entry.item.source.get(),
-        replaces: false,
-      };
-      self.walk(declarations, extension.entry.item, at, Step::Arguments);
-      if self.builder.names_refused() {
-        return;
+    if declaration.kind != DefKind::Alias {
+      for (contribution, extension) in (own.saturating_add(1)..).zip(attached) {
+        let at = Writer {
+          def,
+          contribution,
+          source: extension.entry.item.source.get(),
+          replaces: false,
+        };
+        self.walk(declarations, extension.entry.item, at, Step::Arguments);
+        if self.builder.names_refused() {
+          return;
+        }
       }
     }
     self.firsts.push(Firsts { direct, argument });
@@ -843,7 +1014,6 @@ impl Lowering<'_, '_, '_> {
       TypeSystemDefinition::Type(definition) => match definition {
         TypeDefinition::Scalar(scalar) => {
           self.type_params(at, scalar.name());
-          self.definition_default(at, scalar.default_value());
         }
         TypeDefinition::Object(object) => {
           self.type_params(at, object.name());
@@ -862,11 +1032,9 @@ impl Lowering<'_, '_, '_> {
           if let Some(fields) = interface.fields_definition() {
             self.fields(at, fields.target().field_definitions());
           }
-          self.definition_default(at, interface.default_value());
         }
         TypeDefinition::Union(union) => {
           self.type_params(at, union.name());
-          self.definition_default(at, union.default_value());
         }
         TypeDefinition::Enum(enumeration) => {
           self.type_params(at, enumeration.name());
@@ -876,7 +1044,6 @@ impl Lowering<'_, '_, '_> {
           if let Some(values) = enumeration.enum_values_definition() {
             self.enum_values(at, values.enum_value_definitions());
           }
-          self.definition_default(at, enumeration.default_value());
         }
         TypeDefinition::InputObject(input) => {
           self.type_params(at, input.name());
@@ -890,6 +1057,9 @@ impl Lowering<'_, '_, '_> {
               fields.target().input_value_definitions(),
             );
           }
+        }
+        TypeDefinition::Alias(alias) => {
+          self.type_params(at, alias.name());
         }
         // `TypeDefinition` is `#[non_exhaustive]`: a kind of definition lowering does not know is
         // reported, and nothing of it is lowered.
@@ -994,7 +1164,8 @@ impl Lowering<'_, '_, '_> {
         TypeDefinition::Scalar(_)
         | TypeDefinition::Union(_)
         | TypeDefinition::Enum(_)
-        | TypeDefinition::InputObject(_) => None,
+        | TypeDefinition::InputObject(_)
+        | TypeDefinition::Alias(_) => None,
         // `TypeDefinition` is `#[non_exhaustive]`: reported as its members were, once per file.
         _ => {
           self.unknown(at.source, *described.span());
@@ -1063,18 +1234,7 @@ impl Lowering<'_, '_, '_> {
     }
   }
 
-  /// The default at the end of the scalar, enum, interface or union definition `at` writes, if it
-  /// has one: it has no meaning yet, so it is reported where it is written, from its `=`, and
-  /// nothing of it is lowered.
-  fn definition_default<S>(&mut self, at: Writer, default: Option<&DefaultInputValue<S>>) {
-    if let Some(default) = default {
-      self.unknown(at.source, *default.span());
-    }
-  }
-
   /// The fields `fields`, which `at` writes, as direct members, each id noted for its arguments.
-  /// A field's default has no meaning yet: it is reported where it is written, from its `=`, and
-  /// nothing of it is lowered.
   fn fields<S: AsRef<[u8]>>(&mut self, at: Writer, fields: &[FieldDefinition<S>]) {
     for field in fields {
       let Some(id) = self.member(
@@ -1087,9 +1247,6 @@ impl Lowering<'_, '_, '_> {
         return;
       };
       self.field_ids.push(id);
-      if let Some(default) = field.default_value() {
-        self.unknown(at.source, *default.span());
-      }
     }
   }
 
@@ -1216,8 +1373,10 @@ impl Lowering<'_, '_, '_> {
     if let Some(item) = declaration.item {
       written.push((item, declaration.module, 0));
     }
-    for (contribution, extension) in (1..).zip(attached) {
-      written.push((extension.entry.item, extension.entry.module, contribution));
+    if declaration.kind != DefKind::Alias {
+      for (contribution, extension) in (1..).zip(attached) {
+        written.push((extension.entry.item, extension.entry.module, contribution));
+      }
     }
     // The parameters in scope in each contribution: every one's names gathered first, and then
     // one table built for each, which every path the contribution writes is resolved with.
@@ -1233,13 +1392,23 @@ impl Lowering<'_, '_, '_> {
       tables.push(resolve::params(names.get(from..to).unwrap_or_default()));
     }
     let replaces = replaces_built_in(&*self.builder, def, declaration);
-    for step in [
-      Occurrences::Generics,
-      Occurrences::Implements,
-      Occurrences::UnionMembers,
-      Occurrences::Applications,
-      Occurrences::Members,
-    ] {
+    let steps: &[Occurrences] = if declaration.kind == DefKind::Alias {
+      &[Occurrences::Generics, Occurrences::AliasedType]
+    } else {
+      &[
+        Occurrences::Generics,
+        Occurrences::Implements,
+        Occurrences::UnionMembers,
+        Occurrences::Constant,
+        Occurrences::Applications,
+        Occurrences::Members,
+        Occurrences::Default,
+      ]
+    };
+    for &step in steps {
+      if matches!(step, Occurrences::Constant) && declaration.kind != DefKind::Constant {
+        continue;
+      }
       for (&(item, module, contribution), table) in written.iter().zip(&tables) {
         let part = Part {
           def,
@@ -1249,6 +1418,8 @@ impl Lowering<'_, '_, '_> {
           replaces: replaces && contribution == 0,
           site: Site {
             owner: Some(def),
+            contribution,
+            application: None,
             module,
             source: item.source,
             params: table.as_slice(),
@@ -1348,34 +1519,55 @@ impl Lowering<'_, '_, '_> {
       }
       Occurrences::UnionMembers => {
         for member in shape.union_members {
-          match member {
-            Type::Path(path) if !path.required() => {
-              let Some(entry) = self.path_with_arguments(
-                part.site,
-                *path.span(),
-                path.path(),
-                path.type_generics().map(|generics| generics.params()),
-                Position::UnionMember,
-              ) else {
-                return;
-              };
-              self
-                .builder
-                .push_union_member(part.def, part.contribution, entry);
-              if self.builder.names_refused() {
-                return;
-              }
-            }
-            // A list member, or a member written with `!`, has no meaning yet: it is reported where
-            // it is written, and nothing of it is lowered.
-            _ => self.unknown(part.site.source.get(), *member.span()),
+          let entry = match member {
+            Type::Path(path) if !path.required() => self.path_with_arguments(
+              part.site,
+              *path.span(),
+              path.path(),
+              path.type_generics().map(|generics| generics.params()),
+              Position::UnionMember,
+            ),
+            _ => self.ty(part.site, member, Position::UnionMember),
+          };
+          let Some(entry) = entry else {
+            return;
+          };
+          self
+            .builder
+            .push_union_member(part.def, part.contribution, entry);
+          if self.builder.names_refused() {
+            return;
           }
+        }
+      }
+      Occurrences::AliasedType => {
+        if let Some(aliased) = shape.aliased {
+          let Some(ty) = self.ty(part.site, aliased, Position::Type) else {
+            return;
+          };
+          self.builder.set_aliased(part.def, ty);
+        }
+      }
+      Occurrences::Constant => {
+        if let Some(constant) = shape.constant {
+          let Some(ty) = self.ty(part.site, constant.ty(), Position::Type) else {
+            return;
+          };
+          self.builder.set_constant_ty(part.def, ty);
+          if self.builder.names_refused() {
+            return;
+          }
+          let Some(tree) = self.value(part.site, constant.value().value(), false) else {
+            return;
+          };
+          self.values.constants.push((part.def, tree));
         }
       }
       Occurrences::Applications => {
         if let Some(directives) = shape.directives {
           for directive in directives.directives() {
-            let Some(application) = self.application(part.site, directive) else {
+            let Some(application) = self.application(part.site, directive, AppliedOn::Definition)
+            else {
               return;
             };
             self
@@ -1388,6 +1580,13 @@ impl Lowering<'_, '_, '_> {
         }
       }
       Occurrences::Members => self.member_occurrences(part.site, &shape),
+      Occurrences::Default => {
+        if let Some(default) = shape.default
+          && let Some(tree) = self.value(part.site, default.value(), true)
+        {
+          self.values.def_defaults.insert(part.def, tree);
+        }
+      }
     }
   }
 
@@ -1410,6 +1609,7 @@ impl Lowering<'_, '_, '_> {
               scalar.directives(),
             );
             shape.clause = scalar.where_clause();
+            shape.default = scalar.default_value();
             Some(shape)
           }
           TypeDefinition::Object(object) => {
@@ -1432,6 +1632,7 @@ impl Lowering<'_, '_, '_> {
               interface.implements(),
               interface.directives(),
             );
+            shape.default = interface.default_value();
             if let Some(fields) = interface.fields_definition() {
               shape.clause = fields.where_clause();
               shape.fields = fields.target().field_definitions();
@@ -1449,6 +1650,7 @@ impl Lowering<'_, '_, '_> {
               shape.clause = members.where_clause();
               shape.union_members = members.target().members();
             }
+            shape.default = union.default_value();
             Some(shape)
           }
           TypeDefinition::Enum(enumeration) => {
@@ -1458,6 +1660,7 @@ impl Lowering<'_, '_, '_> {
               enumeration.implements(),
               enumeration.directives(),
             );
+            shape.default = enumeration.default_value();
             if let Some(values) = enumeration.enum_values_definition() {
               shape.enum_values = values.enum_value_definitions();
             }
@@ -1474,6 +1677,12 @@ impl Lowering<'_, '_, '_> {
               shape.clause = fields.where_clause();
               shape.input_values = fields.target().input_value_definitions();
             }
+            Some(shape)
+          }
+          TypeDefinition::Alias(alias) => {
+            let mut shape = shape_of(Some(alias.name()), None, None, None);
+            shape.clause = alias.where_clause();
+            shape.aliased = Some(alias.ty());
             Some(shape)
           }
           // `TypeDefinition` is `#[non_exhaustive]`: a kind of definition lowering does not know is
@@ -1577,7 +1786,12 @@ impl Lowering<'_, '_, '_> {
         // A schema extension is the schema's.
         TypeSystemExtension::Schema(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
+      TypeSystemItem::Const(constant) => {
+        let mut shape = shape_of(None, None, None, None);
+        shape.constant = Some(constant);
+        Some(shape)
+      }
+      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -1718,6 +1932,12 @@ impl Lowering<'_, '_, '_> {
       if self.builder.names_refused() {
         return;
       }
+      if let Some(default) = field.default_value() {
+        let Some(tree) = self.value(site, default.value(), true) else {
+          return;
+        };
+        self.field_default(member, tree);
+      }
       self.member_applications(site, member, field.directives());
       if self.builder.names_refused() {
         return;
@@ -1748,6 +1968,20 @@ impl Lowering<'_, '_, '_> {
     }
   }
 
+  /// Gives `member`, an output field, the default whose tree is `tree`: one that leans on types'
+  /// defaults, as [`RawTree::leans`] says of it.
+  fn field_default(&mut self, member: MemberId, tree: u32) {
+    debug_assert!(
+      self
+        .values
+        .trees
+        .get(tree as usize)
+        .is_some_and(|tree: &RawTree| tree.leans),
+      "an output field's default leans on types' defaults"
+    );
+    self.values.defaults.insert(member, tree);
+  }
+
   /// What `member`, the input value `value` writes where `site` says, holds: its type, its default
   /// and its applications.
   fn input_value<S: AsRef<[u8]>>(
@@ -1764,7 +1998,7 @@ impl Lowering<'_, '_, '_> {
       return;
     }
     if let Some(default) = value.default_value() {
-      let Some(tree) = self.value(site, default.value()) else {
+      let Some(tree) = self.value(site, default.value(), false) else {
         return;
       };
       self.values.defaults.insert(member, tree);
@@ -1783,7 +2017,7 @@ impl Lowering<'_, '_, '_> {
       return;
     };
     for directive in directives.directives() {
-      let Some(application) = self.application(site, directive) else {
+      let Some(application) = self.application(site, directive, AppliedOn::Other) else {
         return;
       };
       self.builder.push_member_application(member, application);
@@ -1793,7 +2027,7 @@ impl Lowering<'_, '_, '_> {
     }
   }
 
-  /// Lowers the application `directive`, written where `site` says: itself, and, once its
+  /// Lowers the application `directive`, written on `on` where `site` says: itself, and, once its
   /// directive resolves, its type arguments, then its arguments. One whose directive names nothing
   /// keeps its path, and nothing written inside it is lowered. Answers its id, or `None` when the
   /// name arena refused the directive's own path before the application was pushed.
@@ -1801,6 +2035,7 @@ impl Lowering<'_, '_, '_> {
     &mut self,
     site: Site<'_>,
     directive: &ConstDirective<S>,
+    on: AppliedOn,
   ) -> Option<ApplicationId> {
     let source = site.source.get();
     let name = directive.name();
@@ -1856,6 +2091,13 @@ impl Lowering<'_, '_, '_> {
     if !self.builder.names_refused()
       && let Some(arguments) = directive.arguments()
     {
+      let site = Site {
+        application: match on {
+          AppliedOn::Definition => Some(application),
+          AppliedOn::Other => None,
+        },
+        ..site
+      };
       self.application_arguments(site, application, def, path, arguments.arguments());
     }
     Some(application)
@@ -1894,7 +2136,7 @@ impl Lowering<'_, '_, '_> {
     // A stable sort: two of one name keep their written order.
     kept.sort_by_key(|&(member, _, _): &(MemberId, Location, &ConstInputValue<S>)| member);
     for (member, at, value) in kept {
-      let Some(tree) = self.value(site, value) else {
+      let Some(tree) = self.value(site, value, false) else {
         return;
       };
       self.values.arguments.push(RawArgument {
@@ -1949,12 +2191,21 @@ impl Lowering<'_, '_, '_> {
   /// number with its radix, a boolean with its value, and a path with its root, as the model
   /// records it and as the resolver reads it, its segments, interned, each with where it is
   /// written, and the generic parameter in scope its first segment names when it has no root.
-  /// Walked with an explicit stack. Nothing in it is resolved. Answers the tree.
+  /// Walked with an explicit stack. Nothing in it is resolved but the types its heads write, each
+  /// kept for [`lower_heads`](Self::lower_heads). Answers the tree.
   ///
   /// A supplied package's value is charged its literals first, all of them, as [`literals`] counts
   /// them: one whose literals are more than `Limits::max_values` has left is refused whole, as
   /// [`refused_value`](Self::refused_value) says, and none of it is read.
-  fn value<S: AsRef<[u8]>>(&mut self, site: Site<'_>, value: &ConstInputValue<S>) -> Option<u32> {
+  ///
+  /// `leans` when it stands where an object literal may leave a field to its type's default: what
+  /// the tree keeps, since coercion sees no position but the tree's.
+  fn value<S: AsRef<[u8]>>(
+    &mut self,
+    site: Site<'_>,
+    value: &ConstInputValue<S>,
+    leans: bool,
+  ) -> Option<u32> {
     if self.builder.names_refused() {
       return None;
     }
@@ -1962,7 +2213,7 @@ impl Lowering<'_, '_, '_> {
     let charged = if source >= self.supplied {
       let left = self.values.budget.left();
       let Some(count) = literals(value, left) else {
-        return Some(self.refused_value(site, value, left));
+        return Some(self.refused_value(site, value, left, leans));
       };
       self.values.budget.take(count);
       Some(count)
@@ -1970,19 +2221,149 @@ impl Lowering<'_, '_, '_> {
       None
     };
     let root = dense(self.values.nodes.len());
-    let mut pending: Vec<Read<'_, S>> = vec![Read::Enter(value)];
+    let mut expr_arena: Vec<ExprNode<'_, S>> = Vec::new();
+    let mut pending: Vec<Read<'_, S>> = vec![Read::Enter(value, LowerCtx::default())];
     while let Some(next) = pending.pop() {
-      let value = match next {
-        Read::Enter(value) => value,
+      let (value, ctx) = match next {
+        Read::Enter(mut value, mut ctx) => {
+          // Unwrap enclosing `Block` and `Paren` wrappers iteratively: neither emits a `RawNode`
+          // of its own, and the outermost wrapper supplies the value's extent.
+          loop {
+            match value {
+              ConstInputValue::Block(block) => {
+                ctx.in_block = true;
+                ctx.is_block = true;
+                if ctx.outer_span.is_none() {
+                  ctx.outer_span = Some(*block.span());
+                }
+                value = block.value();
+              }
+              ConstInputValue::Paren(paren) => {
+                if ctx.outer_span.is_none() {
+                  ctx.outer_span = Some(*paren.span());
+                }
+                value = paren.value();
+              }
+              _ => break,
+            }
+          }
+          if let ConstInputValue::Expression(expr) = value {
+            if !known_expression(expr) {
+              let span = ctx.outer_span.unwrap_or_else(|| *expr.span());
+              self.unknown(source, span);
+              let at = self.values.push_node(RawKind::Refused, span);
+              if ctx.in_block {
+                self.values.push_block_meta(
+                  at,
+                  BlockNodeMeta {
+                    is_block: ctx.is_block,
+                    negated: false,
+                    literal_span: None,
+                  },
+                );
+              }
+              continue;
+            }
+            let resolved_root = resolve_expression(expr, &mut expr_arena);
+            pending.push(Read::Expr(resolved_root, ctx));
+            continue;
+          }
+          (value, ctx)
+        }
+        Read::Expr(idx, ctx) => match expr_arena[idx as usize] {
+          ExprNode::Operand {
+            value,
+            span,
+            negated,
+          } => {
+            let next_ctx = LowerCtx {
+              in_block: ctx.in_block,
+              is_block: ctx.is_block,
+              outer_span: if negated {
+                ctx.outer_span.or(Some(span))
+              } else {
+                ctx.outer_span
+              },
+              negated: ctx.negated || negated,
+            };
+            pending.push(Read::Enter(value, next_ctx));
+            continue;
+          }
+          ExprNode::Unary {
+            op,
+            operator,
+            operand,
+            span,
+          } => {
+            let node_span = ctx.outer_span.unwrap_or(span);
+            let unary = self.values.push_unary(op, operator);
+            let at = self.values.push_node(RawKind::Unary(unary), node_span);
+            if ctx.in_block {
+              self.values.push_block_meta(
+                at,
+                BlockNodeMeta {
+                  is_block: ctx.is_block,
+                  negated: false,
+                  literal_span: None,
+                },
+              );
+            }
+            pending.push(Read::Leave(at));
+            pending.push(Read::Expr(
+              operand,
+              LowerCtx {
+                in_block: ctx.in_block,
+                is_block: false,
+                outer_span: None,
+                negated: false,
+              },
+            ));
+            continue;
+          }
+          ExprNode::Binary {
+            op,
+            operator,
+            left,
+            right,
+            span,
+          } => {
+            let node_span = ctx.outer_span.unwrap_or(span);
+            let binary = self.values.push_binary(op, operator);
+            let at = self.values.push_node(RawKind::Binary(binary), node_span);
+            if ctx.in_block {
+              self.values.push_block_meta(
+                at,
+                BlockNodeMeta {
+                  is_block: ctx.is_block,
+                  negated: false,
+                  literal_span: None,
+                },
+              );
+            }
+            let child_ctx = LowerCtx {
+              in_block: ctx.in_block,
+              is_block: false,
+              outer_span: None,
+              negated: false,
+            };
+            pending.push(Read::Leave(at));
+            pending.push(Read::Expr(right, child_ctx));
+            pending.push(Read::Expr(left, child_ctx));
+            continue;
+          }
+        },
         Read::Leave(at) => {
           self.values.close_node(at);
           continue;
         }
       };
-      let span = *value.as_span();
+      let raw_span = *value.as_span();
+      let span = ctx.outer_span.unwrap_or(raw_span);
       let kind = match value {
         ConstInputValue::Boolean(boolean) => RawKind::Boolean(boolean.value()),
         ConstInputValue::String(_) => RawKind::String,
+        ConstInputValue::Bytes(_) => RawKind::Bytes,
+        ConstInputValue::Id(_) => RawKind::Id,
         ConstInputValue::Float(float) => {
           let hex = matches!(float.source(), LitFloat::Hex(_));
           match float.source().suffix() {
@@ -2019,7 +2400,7 @@ impl Lowering<'_, '_, '_> {
               let primitive = Primitive::Int(IntPrimitive::new(suffix.is_signed(), suffix.width()));
               if self
                 .scopes
-                .check_width(site.module, source, span, primitive, self.reporter)
+                .check_width(site.module, source, raw_span, primitive, self.reporter)
               {
                 // A suffix is at most `_` + `i`/`u` + 10 digits of `u32::MAX` (12 bytes).
                 let suffix_len = u8::try_from(int.source().suffix_len()).unwrap_or(0);
@@ -2062,81 +2443,106 @@ impl Lowering<'_, '_, '_> {
         }
         ConstInputValue::Null(_) => RawKind::Null,
         ConstInputValue::Char(ch) => RawKind::Char(ch.value().value()),
-        // A typed form is a value lowering does not read yet either: reported once for the source,
-        // at the form, and lowered as one refused node whatever it holds. What it holds is not in
-        // the model, so `held` answers none for it and nothing of it is entered.
-        ConstInputValue::TypedObject(_) | ConstInputValue::Typed(_) => {
-          self.unknown(source, span);
-          RawKind::Refused
+        ConstInputValue::Typed(typed) => RawKind::Typed(self.head(site, typed.ty())?),
+        ConstInputValue::TypedObject(typed) => {
+          let head = self.head(site, typed.ty())?;
+          let first = self.object_fields(typed.fields());
+          let rest = SimpleSpan::new(typed.ty().span().end(), raw_span.end());
+          RawKind::TypedObject(self.values.push_typed_object(head, first, source, rest))
         }
-        // A block is the same: one refused node, and nothing of it entered. Lowering never enters
-        // a block, so the four forms only a block holds reach this match through no parse; their
-        // arms are the match's.
-        ConstInputValue::Block(_)
-        | ConstInputValue::Paren(_)
-        | ConstInputValue::Bytes(_)
-        | ConstInputValue::Id(_)
-        | ConstInputValue::Expression(_) => {
-          self.unknown(source, span);
-          RawKind::Refused
+        // `Block`, `Paren`, and `Expression` were handled above.
+        ConstInputValue::Block(_) | ConstInputValue::Paren(_) | ConstInputValue::Expression(_) => {
+          unreachable!("blocks, parens, and expressions are unwrapped before node emission")
         }
         ConstInputValue::List(_) => RawKind::List,
         ConstInputValue::Set(_) => RawKind::Set,
         ConstInputValue::Map(_) => RawKind::Map,
-        ConstInputValue::Object(object) => {
-          // The object's whole run of fields, appended before any object nested in it is entered.
-          // A field's name is interned as a member's is, so a name never interned is no member's.
-          let first = dense(self.values.fields.len());
-          for field in object.fields() {
-            let name = field.name();
-            let spelled = String::from_utf8_lossy(name.source().as_ref());
-            let found = self.builder.find(spelled.as_bytes());
-            self.values.fields.push(RawField {
-              name: found,
-              at: *name.as_span(),
-            });
-          }
-          RawKind::Object(first)
-        }
+        ConstInputValue::Object(object) => RawKind::Object(self.object_fields(object.fields())),
       };
+      // The head just read is this node's.
+      let open = matches!(kind, RawKind::Typed(_) | RawKind::TypedObject(_))
+        && self.heads.last().is_some_and(|head: &Head| head.open);
       let at = self.values.push_node(kind, span);
+      if open {
+        self.values.open_heads.push(at);
+      }
+      // One that may name a type, for that type's own default.
+      if leans && self.values.names_parameter(kind) {
+        self.values.open_paths.push(at);
+      }
+      if ctx.in_block {
+        self.values.push_block_meta(
+          at,
+          BlockNodeMeta {
+            is_block: ctx.is_block,
+            negated: ctx.negated,
+            literal_span: (span != raw_span).then_some(raw_span),
+          },
+        );
+      }
       // What a value holds is entered after it, in written order, so it is pushed in reverse over
       // the entry that closes it.
+      let child_ctx = LowerCtx {
+        in_block: ctx.in_block,
+        is_block: false,
+        outer_span: None,
+        negated: false,
+      };
       match value {
         ConstInputValue::List(list) => {
           pending.push(Read::Leave(at));
-          pending.extend(list.values().iter().rev().map(Read::Enter));
+          pending.extend(
+            list
+              .values()
+              .iter()
+              .rev()
+              .map(|child| Read::Enter(child, child_ctx)),
+          );
         }
         ConstInputValue::Set(set) => {
           pending.push(Read::Leave(at));
-          pending.extend(set.values().iter().rev().map(Read::Enter));
+          pending.extend(
+            set
+              .values()
+              .iter()
+              .rev()
+              .map(|child| Read::Enter(child, child_ctx)),
+          );
         }
         ConstInputValue::Map(map) => {
           pending.push(Read::Leave(at));
           for entry in map.entries().iter().rev() {
-            pending.push(Read::Enter(entry.value()));
-            pending.push(Read::Enter(entry.key()));
+            pending.push(Read::Enter(entry.value(), child_ctx));
+            pending.push(Read::Enter(entry.key(), child_ctx));
           }
         }
         ConstInputValue::Object(object) => {
           pending.push(Read::Leave(at));
           for field in object.fields().iter().rev() {
-            pending.push(Read::Enter(field.value()));
+            pending.push(Read::Enter(field.value(), child_ctx));
+          }
+        }
+        ConstInputValue::Typed(typed) => {
+          pending.push(Read::Leave(at));
+          pending.push(Read::Enter(typed.value(), child_ctx));
+        }
+        ConstInputValue::TypedObject(typed) => {
+          pending.push(Read::Leave(at));
+          for field in typed.fields().iter().rev() {
+            pending.push(Read::Enter(field.value(), child_ctx));
           }
         }
         ConstInputValue::Boolean(_)
         | ConstInputValue::String(_)
+        | ConstInputValue::Bytes(_)
+        | ConstInputValue::Id(_)
         | ConstInputValue::Float(_)
         | ConstInputValue::Int(_)
         | ConstInputValue::Enum(_)
         | ConstInputValue::Null(_)
         | ConstInputValue::Char(_)
-        | ConstInputValue::TypedObject(_)
-        | ConstInputValue::Typed(_)
         | ConstInputValue::Block(_)
         | ConstInputValue::Paren(_)
-        | ConstInputValue::Bytes(_)
-        | ConstInputValue::Id(_)
         | ConstInputValue::Expression(_) => {}
       }
     }
@@ -2147,14 +2553,252 @@ impl Lowering<'_, '_, '_> {
         "a value reads exactly the literals it was charged for"
       );
     }
-    Some(self.values.push_tree(root, source, site.module))
+    Some(
+      self
+        .values
+        .push_tree(root, source, site.module, site.owner, leans),
+    )
+  }
+
+  /// Appends the rows of `fields`, the whole run an object writes, before any object nested in it
+  /// is entered: the first. A field's name is interned as a member's is, so a name never interned
+  /// is no member's.
+  fn object_fields<S: AsRef<[u8]>>(&mut self, fields: &[ConstObjectField<S>]) -> u32 {
+    let first = dense(self.values.fields.len());
+    for field in fields {
+      let name = field.name();
+      let spelled = String::from_utf8_lossy(name.source().as_ref());
+      let found = self.builder.find(spelled.as_bytes());
+      self.values.fields.push(RawField {
+        name: found,
+        at: *name.as_span(),
+      });
+    }
+    first
+  }
+
+  /// Reads the head `written`, written where `site` says, and every type nested in it: its row of
+  /// the heads, or `None` when the name arena refused a path of it. Its own name is resolved in
+  /// silence, and each type nested in it as a written type is. Walked with an explicit stack.
+  fn head<S: AsRef<[u8]>>(&mut self, site: Site<'_>, written: &TypePath<S>) -> Option<u32> {
+    let path = written.path();
+    let (root, segments) = self.head_path(path)?;
+    let request = Request {
+      module: site.module,
+      source: site.source,
+      wanted: Wanted::Type,
+      position: Position::Type,
+      params: site.params,
+    };
+    let (resolved, names) = self.scopes.resolve_head(&*self.builder, &request, path);
+    // What a name that is no type is refused for is coercion's to say, by its path.
+    let named = if matches!(names, HeadName::Type) {
+      None
+    } else {
+      let start = resolve::root(path, site.source);
+      let param = match (start, path.segments().first()) {
+        (resolve::Root::Relative, Some(first)) => {
+          resolve::param(site.params, first.source().as_ref())
+        }
+        _ => None,
+      };
+      let spans = path.segments().iter().map(|name: &Name<S>| *name.as_span());
+      let segments = self.segments.iter().copied().zip(spans);
+      Some(self.values.push_path(Some(root), start, param, segments))
+    };
+    // Nothing else says anything of a root of a kind lowering does not know.
+    if matches!(resolve::root(path, site.source), resolve::Root::Unknown(_)) {
+      self.unknown(site.source.get(), *path.span());
+    }
+    let mut open = matches!(resolved, Resolved::Param(_));
+    let ty = self.push_head_type(
+      HeadTypeKind::Path(HeadPath {
+        root,
+        segments,
+        span: *path.span(),
+        resolved,
+      }),
+      false,
+      *written.span(),
+    );
+    let mut pending: Vec<PendingHead<'_, S>> = vec![PendingHead::Leave(ty)];
+    if let Some(generics) = written.type_generics() {
+      pending.extend(generics.params().iter().rev().map(PendingHead::Argument));
+    }
+    while let Some(next) = pending.pop() {
+      let ty = match next {
+        PendingHead::Leave(at) => {
+          let after = dense(self.head_types.len());
+          if let Some(row) = self.head_types.get_mut(at as usize) {
+            row.after = after;
+          }
+          continue;
+        }
+        PendingHead::Argument(ty) => {
+          self.past_wrappers(site, ty);
+          ty
+        }
+        PendingHead::Element(ty) => ty,
+      };
+      match ty {
+        Type::List(list) => {
+          let at = self.push_head_type(HeadTypeKind::List, ty.required(), *ty.span());
+          pending.push(PendingHead::Leave(at));
+          pending.push(PendingHead::Element(list.ty()));
+        }
+        Type::Path(written) => {
+          let path = written.path();
+          let (root, segments) = self.head_path(path)?;
+          let resolved = self
+            .scopes
+            .resolve(&*self.builder, self.reporter, &request, path);
+          open |= matches!(resolved, Resolved::Param(_));
+          let at = self.push_head_type(
+            HeadTypeKind::Path(HeadPath {
+              root,
+              segments,
+              span: *path.span(),
+              resolved,
+            }),
+            ty.required(),
+            *ty.span(),
+          );
+          pending.push(PendingHead::Leave(at));
+          if let Some(generics) = written.type_generics() {
+            pending.extend(generics.params().iter().rev().map(PendingHead::Argument));
+          }
+        }
+      }
+    }
+    let head = dense(self.heads.len());
+    self.heads.push(Head {
+      ty,
+      source: site.source.get(),
+      names,
+      owner: site.owner.map(|def: DefId| HeadOwner {
+        def,
+        part: site.contribution,
+        application: site.application,
+      }),
+      path: named,
+      open,
+    });
+    Some(head)
+  }
+
+  /// Keeps the segments of `path`, one a head writes: its root as the model records it, and their
+  /// run. A root of a kind lowering does not know is recorded as none. `None` when the name arena
+  /// refused a segment.
+  fn head_path<S: AsRef<[u8]>>(&mut self, path: &Path<S>) -> Option<(PathRoot, Run)> {
+    let root = self.written_path(path);
+    if self.builder.names_refused() {
+      return None;
+    }
+    let start = dense(self.head_segments.len());
+    self.head_segments.extend_from_slice(&self.segments);
+    let segments = Run {
+      start,
+      len: dense(self.segments.len()),
+    };
+    Some((root.unwrap_or(PathRoot::Relative), segments))
+  }
+
+  /// Appends a type a head writes over `span`, with nothing nested in it yet: its row.
+  fn push_head_type(&mut self, kind: HeadTypeKind, non_null: bool, span: SimpleSpan) -> u32 {
+    let row = dense(self.head_types.len());
+    self.head_types.push(HeadType {
+      kind,
+      non_null,
+      span,
+      after: row.saturating_add(1),
+    });
+    row
+  }
+
+  /// Appends the occurrences of every head read, and hands the heads on with the values. It runs
+  /// last: the block is the end of the table, where one function takes it off again, and the rows
+  /// before it are in the order the model's walk reaches them.
+  fn lower_heads(&mut self) {
+    let from = self.builder.type_expr_count();
+    // The heads' types are one row of the block each, in their order.
+    let id = |row: u32| TypeExprId::new(from.saturating_add(row));
+    let types = core::mem::take(&mut self.head_types);
+    let segments = core::mem::take(&mut self.head_segments);
+    let mut heads: Vec<RawHead> = Vec::with_capacity(self.heads.len());
+    for head in core::mem::take(&mut self.heads) {
+      let end = types
+        .get(head.ty as usize)
+        .map_or(head.ty, |ty: &HeadType| ty.after);
+      let owner = head.owner.map(|owner: HeadOwner| owner.def);
+      for ty in types
+        .get(head.ty as usize..end as usize)
+        .unwrap_or_default()
+      {
+        let occurrence = self
+          .builder
+          .push_type_expr(Location::new(head.source, ty.span), ty.non_null);
+        if let HeadTypeKind::Path(path) = ty.kind {
+          self.builder.set_type_expr_path(
+            occurrence,
+            path.root,
+            path.segments.of(&segments),
+            Location::new(head.source, path.span),
+          );
+          self.name_occurrence(occurrence, owner, path.resolved);
+        }
+      }
+      heads.push(RawHead {
+        occurrence: id(head.ty),
+        names: head.names,
+        path: head.path,
+        said: false,
+        owner: head.owner,
+      });
+    }
+    debug_assert_eq!(
+      self.builder.type_expr_count(),
+      from.saturating_add(dense(types.len())),
+      "each type a head writes is one row of the block"
+    );
+    // An occurrence's arguments and its element are appended after it, so they are given to it once
+    // the rows stand.
+    let mut args: Vec<TypeExprId> = Vec::new();
+    for (row, ty) in (0_u32..).zip(&types) {
+      let mut child = row.saturating_add(1);
+      args.clear();
+      while child < ty.after {
+        args.push(id(child));
+        child = types
+          .get(child as usize)
+          .map_or(ty.after, |nested: &HeadType| nested.after);
+      }
+      match ty.kind {
+        HeadTypeKind::List => {
+          if let Some(&element) = args.first() {
+            self.builder.set_type_expr_list(id(row), element);
+          }
+        }
+        HeadTypeKind::Path(_) => {
+          if !args.is_empty() {
+            self.builder.set_type_expr_args(id(row), &args);
+          }
+        }
+      }
+    }
+    self.values.set_heads(heads, id(0));
   }
 
   /// The tree of `value`, written where `site` says, whose literals are more than the `left` that
   /// `Limits::max_values` has left: `resource-limit` once, at the whole of it, and one node of
   /// `RawKind::Refused` there, which coercion makes one unresolved row. Nothing is charged, and
   /// nothing of it is read: no path in it is interned, and no field's name looked up.
-  fn refused_value<S>(&mut self, site: Site<'_>, value: &ConstInputValue<S>, left: u32) -> u32 {
+  fn refused_value<S>(
+    &mut self,
+    site: Site<'_>,
+    value: &ConstInputValue<S>,
+    left: u32,
+    leans: bool,
+  ) -> u32 {
     let source = site.source.get();
     let span = *value.as_span();
     let max = self.values.budget.max();
@@ -2170,7 +2814,9 @@ impl Lowering<'_, '_, '_> {
         .help("raise the limit with `Limits::with_max_values`, or write smaller values")
         .build(),
     );
-    self.values.push_refused(span, source, site.module)
+    self
+      .values
+      .push_refused(span, source, site.module, site.owner, leans)
   }
 
   /// The id of the next direct member of the definition the second walk is in.
@@ -2427,11 +3073,23 @@ impl Lowering<'_, '_, '_> {
       position,
       params: site.params,
     };
-    match self
+    let resolved = self
       .scopes
-      .resolve(&*self.builder, self.reporter, &request, path)
-    {
-      Resolved::Def(def) => self.builder.resolve_named(id, def),
+      .resolve(&*self.builder, self.reporter, &request, path);
+    self.name_occurrence(id, site.owner, resolved);
+  }
+
+  /// Gives the occurrence `id` what its path resolved to, `owner` being the definition whose type
+  /// parameters are in scope where it is written.
+  fn name_occurrence(&mut self, id: TypeExprId, owner: Option<DefId>, resolved: Resolved) {
+    match resolved {
+      Resolved::Def(def) => {
+        if self.builder.def_kind(def) == Some(DefKind::Alias) {
+          self.builder.resolve_alias(id, def);
+        } else {
+          self.builder.resolve_named(id, def);
+        }
+      }
       // `NonZeroU32` and its kin name `core`'s `NonZero`, of the primitive they spell. The row is
       // a renamed `NonZero`'s too, so the primitive is noted beside it for instantiation, which
       // expands the alias.
@@ -2443,12 +3101,12 @@ impl Lowering<'_, '_, '_> {
         self.builder.note_non_zero(id, primitive);
       }
       Resolved::Param(index) => {
-        if let Some(owner) = site.owner {
+        if let Some(owner) = owner {
           self.builder.resolve_param(id, owner, index);
         }
       }
-      // Name resolution has reported a path that names nothing; a type is wanted, which no module
-      // is.
+      // A path that names no type was reported by name resolution, or is a head's own name; a type
+      // is wanted, which no module is.
       Resolved::Module(_) | Resolved::Unresolved => {}
     }
   }
@@ -2490,7 +3148,8 @@ impl Lowering<'_, '_, '_> {
     let refused = match occurrence.written {
       Written::Named(def) => self.builder.def_kind(def) != Some(DefKind::Interface),
       Written::Param(_) | Written::List(_) => true,
-      Written::Unresolved => false,
+      // A type alias is judged once instantiation expands it.
+      Written::Alias(_) | Written::Unresolved => false,
     };
     if refused {
       self.invalid_bound(
@@ -2797,6 +3456,8 @@ impl Lowering<'_, '_, '_> {
     let root = shape.roots.get(index)?;
     let site = Site {
       owner: None,
+      contribution: 0,
+      application: None,
       module: entry.module,
       source: entry.item.source,
       params: &[],
@@ -2838,12 +3499,14 @@ impl Lowering<'_, '_, '_> {
     };
     let site = Site {
       owner: None,
+      contribution: 0,
+      application: None,
       module: entry.module,
       source: entry.item.source,
       params: &[],
     };
     for directive in directives.directives() {
-      let Some(application) = self.application(site, directive) else {
+      let Some(application) = self.application(site, directive, AppliedOn::Other) else {
         return;
       };
       self
@@ -2882,7 +3545,7 @@ impl Lowering<'_, '_, '_> {
         }),
         TypeSystemExtension::Type(_) | TypeSystemExtension::Directive(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
+      TypeSystemItem::Const(_) | TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -2944,7 +3607,7 @@ impl Lowering<'_, '_, '_> {
         }),
         TypeSystemExtension::Type(_) | TypeSystemExtension::Directive(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
+      TypeSystemItem::Const(_) | TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -3001,10 +3664,13 @@ fn shape_of<'d, S>(
     clause: None,
     implements,
     union_members: &[],
+    aliased: None,
+    constant: None,
     directives,
     fields: &[],
     input_values: &[],
     enum_values: &[],
+    default: None,
   }
 }
 
@@ -3026,19 +3692,295 @@ fn wrappers<S>(ty: &Type<S>) -> u32 {
   }
 }
 
-/// How many literals `value` writes, itself and each value nested in it, as `Lowering::value`
-/// reads them, a map's entry being its key and its value: `None` when they are more than `cap`.
-/// It walks no further than past `cap` literals, counting in `u64` so that `cap = u32::MAX` cannot
-/// overflow, with an explicit stack of the values it is inside, each with its place among what it
-/// holds, so it holds no more than the nesting the parser admitted.
+/// Unwraps transparent `Block` and `Paren` wrappers iteratively.
+fn unwrap_transparent<S>(mut value: &ConstInputValue<S>) -> &ConstInputValue<S> {
+  loop {
+    match value {
+      ConstInputValue::Block(block) => value = block.value(),
+      ConstInputValue::Paren(paren) => value = paren.value(),
+      _ => return value,
+    }
+  }
+}
+
+/// Unwraps `Paren` wrappers alone to test whether `value` is a number literal (`Int` or `Float`),
+/// for sign folding. Does not unwrap `Block` or `Expression`.
+fn unwrap_paren_number<S>(mut value: &ConstInputValue<S>) -> Option<&ConstInputValue<S>> {
+  loop {
+    match value {
+      ConstInputValue::Paren(paren) => value = paren.value(),
+      ConstInputValue::Int(_) | ConstInputValue::Float(_) => return Some(value),
+      _ => return None,
+    }
+  }
+}
+
+/// Whether `ops` and `operand` fold the last prefix `-` into the number literal.
+fn folds_sign<S>(ops: &TermOperators, operand: &ConstInputValue<S>) -> bool {
+  ops
+    .prefixes()
+    .last()
+    .is_some_and(|prefix| prefix.kind() == PrefixOperatorKind::Neg)
+    && unwrap_paren_number(operand).is_some()
+}
+
+/// Converts a parser prefix operator kind to the model's [`UnaryOp`].
+fn unary_op(kind: PrefixOperatorKind) -> Option<UnaryOp> {
+  match kind {
+    PrefixOperatorKind::Neg => Some(UnaryOp::Neg),
+    PrefixOperatorKind::Not => Some(UnaryOp::Not),
+    _ => None,
+  }
+}
+
+/// Converts a parser binary operator kind to the model's [`BinaryOp`].
+fn binary_op(kind: BinaryOperatorKind) -> Option<BinaryOp> {
+  match kind {
+    BinaryOperatorKind::Mul => Some(BinaryOp::Mul),
+    BinaryOperatorKind::Div => Some(BinaryOp::Div),
+    BinaryOperatorKind::Rem => Some(BinaryOp::Rem),
+    BinaryOperatorKind::Add => Some(BinaryOp::Add),
+    BinaryOperatorKind::Sub => Some(BinaryOp::Sub),
+    BinaryOperatorKind::Shl => Some(BinaryOp::Shl),
+    BinaryOperatorKind::Shr => Some(BinaryOp::Shr),
+    BinaryOperatorKind::BitAnd => Some(BinaryOp::BitAnd),
+    BinaryOperatorKind::BitXor => Some(BinaryOp::BitXor),
+    BinaryOperatorKind::BitOr => Some(BinaryOp::BitOr),
+    _ => None,
+  }
+}
+
+/// Whether `expr` satisfies the `Expression` terms contract and uses only operators known to this
+/// lowering.
+fn known_expression<S>(expr: &Expression<S>) -> bool {
+  let ops = expr.operators();
+  if ops.is_empty() || ops.len() != expr.operands().len() {
+    return false;
+  }
+  if ops[0].binary().is_some() {
+    return false;
+  }
+  for (idx, term) in ops.iter().enumerate() {
+    if idx > 0 {
+      let Some(bin) = term.binary() else {
+        return false;
+      };
+      if binary_op(bin.kind()).is_none() {
+        return false;
+      }
+    }
+    for prefix in term.prefixes() {
+      if unary_op(prefix.kind()).is_none() {
+        return false;
+      }
+    }
+  }
+  true
+}
+
+/// Precedence-resolves the flat `expr` into `arena` using `tokora::pratt::PrattResolver` with an
+/// explicit heap stack, folding a single prefix `-` directly before a number literal (with or
+/// without parentheses) into the operand. Returns the root index in `arena`.
+fn resolve_expression<'v, S>(expr: &'v Expression<S>, arena: &mut Vec<ExprNode<'v, S>>) -> u32 {
+  type Reduction = PrattReduction<
+    u32,
+    (UnaryOp, SimpleSpan),
+    (BinaryOp, SimpleSpan),
+    Infallible,
+    Infallible,
+    (),
+    u8,
+  >;
+
+  type Resolver = PrattResolver<
+    u32,
+    (UnaryOp, SimpleSpan),
+    (BinaryOp, SimpleSpan),
+    Infallible,
+    Infallible,
+    (),
+    u8,
+    Vec<PrattFrame<u32, (UnaryOp, SimpleSpan), (BinaryOp, SimpleSpan), Infallible, Infallible, u8>>,
+  >;
+
+  fn reduce<S>(reduction: Reduction, arena: &mut Vec<ExprNode<'_, S>>) -> u32 {
+    match reduction {
+      PrattReduction::Prefix(prefix) => {
+        let (operand, op) = prefix.into_components();
+        let (op, operator) = op.into_data();
+        let span = SimpleSpan::new(operator.start(), arena[operand as usize].span().end());
+        let idx = dense(arena.len());
+        arena.push(ExprNode::Unary {
+          op,
+          operator,
+          operand,
+          span,
+        });
+        idx
+      }
+      PrattReduction::Infix(infix) => {
+        let (left, right, op) = infix.into_components();
+        let (op, operator) = match op.into_data() {
+          PrattInfix::Left(pair) => pair,
+          PrattInfix::Right(never) | PrattInfix::Neither(never) => match never {},
+        };
+        let span = SimpleSpan::new(
+          arena[left as usize].span().start(),
+          arena[right as usize].span().end(),
+        );
+        let idx = dense(arena.len());
+        arena.push(ExprNode::Binary {
+          op,
+          operator,
+          left,
+          right,
+          span,
+        });
+        idx
+      }
+      PrattReduction::Postfix(_) => unreachable!("no postfix operators are offered"),
+    }
+  }
+
+  let mut resolver: Resolver = PrattResolver::with_stack(Vec::new());
+  for (ops, operand) in expr.terms() {
+    if let Some(bin) = ops.binary() {
+      let op = binary_op(bin.kind()).expect("checked by known_expression");
+      let power = bin.kind().binding_power();
+      let rhs = PrattRHS::Infix(Precedenced::new(PrattInfix::Left(()), power));
+      loop {
+        match resolver.offer(&rhs) {
+          PrattOffer::Take => break,
+          PrattOffer::Reduce => {
+            resolver
+              .close()
+              .expect("closing a pending operator in Operator phase");
+            match resolver.poll() {
+              PrattPoll::Reduce(reduction) => {
+                let reduced = reduce(reduction, arena);
+                resolver
+                  .handle_reduced(reduced)
+                  .expect("returning reduced value in Reducing phase");
+              }
+              _ => unreachable!("close with a pending operator owes a reduction"),
+            }
+          }
+          PrattOffer::Decline | PrattOffer::Chain => {
+            unreachable!("binary powers are >= 1 and left-associative")
+          }
+        }
+      }
+      resolver
+        .handle_infix(Precedenced::new(PrattInfix::Left((op, *bin.span())), power))
+        .expect("offer returned Take");
+    }
+    let prefixes = ops.prefixes();
+    let folded_neg = if folds_sign(ops, operand) {
+      prefixes.last()
+    } else {
+      None
+    };
+    let emit_prefixes = if folded_neg.is_some() {
+      &prefixes[..prefixes.len() - 1]
+    } else {
+      prefixes
+    };
+    for prefix in emit_prefixes {
+      let op = unary_op(prefix.kind()).expect("checked by known_expression");
+      let power = prefix.kind().binding_power();
+      resolver
+        .handle_prefix(Precedenced::new((op, *prefix.span()), power))
+        .expect("prefix accepted in Term phase");
+    }
+    let span = match folded_neg {
+      Some(neg) => SimpleSpan::new(neg.span().start(), operand.as_span().end()),
+      None => *operand.as_span(),
+    };
+    let idx = dense(arena.len());
+    arena.push(ExprNode::Operand {
+      value: operand,
+      span,
+      negated: folded_neg.is_some(),
+    });
+    resolver
+      .handle_operand(idx)
+      .expect("operand accepted in Term phase");
+  }
+  resolver
+    .finish()
+    .expect("expression ends in Operator phase");
+  loop {
+    match resolver.poll() {
+      PrattPoll::Reduce(reduction) => {
+        let reduced = reduce(reduction, arena);
+        resolver
+          .handle_reduced(reduced)
+          .expect("returning reduced value in Reducing phase");
+      }
+      PrattPoll::Done(root) => return root,
+      _ => unreachable!("finish produces only Reduce then Done"),
+    }
+  }
+}
+
+/// How many literals and operator applications `value` writes, itself and each value nested in it,
+/// as `Lowering::value` reads them, a map's entry being its key and its value: `None` when they
+/// are more than `cap`. It walks no further than past `cap` nodes, counting in `u64` so that
+/// `cap = u32::MAX` cannot overflow, with an explicit stack of the values it is inside, each with
+/// its place among what it holds, so it holds no more than the nesting the parser admitted.
 fn literals<S>(value: &ConstInputValue<S>, cap: u32) -> Option<u32> {
   if cap == 0 {
     return None;
   }
   let cap = u64::from(cap);
-  let mut count: u64 = 1;
-  let mut inside: Vec<(&ConstInputValue<S>, usize)> = vec![(value, 0)];
+  let mut count: u64 = 0;
+  let mut inside: Vec<(&ConstInputValue<S>, usize)> = Vec::new();
+  let first = unwrap_transparent(value);
+  if let ConstInputValue::Expression(expr) = first {
+    if !known_expression(expr) {
+      return Some(1);
+    }
+    inside.push((first, 0));
+  } else {
+    count = 1;
+    inside.push((first, 0));
+  }
   while let Some(&(holder, next)) = inside.last() {
+    if let ConstInputValue::Expression(expr) = holder {
+      let Some(ops) = expr.operators().get(next) else {
+        inside.pop();
+        continue;
+      };
+      let operand = &expr.operands()[next];
+      if let Some(frame) = inside.last_mut() {
+        frame.1 = next.saturating_add(1);
+      }
+      let folded = usize::from(folds_sign(ops, operand));
+      let op_nodes = u64::from(ops.binary().is_some())
+        .saturating_add((ops.prefixes().len().saturating_sub(folded)) as u64);
+      count = count.saturating_add(op_nodes);
+      if count > cap {
+        return None;
+      }
+      let inner = unwrap_transparent(operand);
+      if let ConstInputValue::Expression(inner_expr) = inner {
+        if !known_expression(inner_expr) {
+          count = count.saturating_add(1);
+          if count > cap {
+            return None;
+          }
+        } else {
+          inside.push((inner, 0));
+        }
+      } else {
+        count = count.saturating_add(1);
+        if count > cap {
+          return None;
+        }
+        inside.push((inner, 0));
+      }
+      continue;
+    }
     let Some(child) = held(holder, next) else {
       inside.pop();
       continue;
@@ -3046,18 +3988,31 @@ fn literals<S>(value: &ConstInputValue<S>, cap: u32) -> Option<u32> {
     if let Some(frame) = inside.last_mut() {
       frame.1 = next.saturating_add(1);
     }
-    count = count.saturating_add(1);
-    if count > cap {
-      return None;
+    let inner = unwrap_transparent(child);
+    if let ConstInputValue::Expression(inner_expr) = inner {
+      if !known_expression(inner_expr) {
+        count = count.saturating_add(1);
+        if count > cap {
+          return None;
+        }
+      } else {
+        inside.push((inner, 0));
+      }
+    } else {
+      count = count.saturating_add(1);
+      if count > cap {
+        return None;
+      }
+      inside.push((inner, 0));
     }
-    inside.push((child, 0));
   }
   u32::try_from(count).ok()
 }
 
 /// The value at `index` among those `value` holds, in the order `Lowering::value` reads them: a
-/// list's and a set's elements, a map's entries each its key and then its value, and an object's
-/// fields' values, each in written order. `None` past the last, and for a value that holds none.
+/// list's and a set's elements, a map's entries each its key and then its value, an object's
+/// fields' values, a typed object among them, each in written order, and a typed value's one value.
+/// `None` past the last, and for a value that holds none.
 fn held<S>(value: &ConstInputValue<S>, index: usize) -> Option<&ConstInputValue<S>> {
   match value {
     ConstInputValue::List(list) => list.values().get(index),
@@ -3074,6 +4029,11 @@ fn held<S>(value: &ConstInputValue<S>, index: usize) -> Option<&ConstInputValue<
       let field = object.fields().get(index)?;
       Some(field.value())
     }
+    ConstInputValue::Typed(typed) => (index == 0).then(|| typed.value()),
+    ConstInputValue::TypedObject(typed) => {
+      let field = typed.fields().get(index)?;
+      Some(field.value())
+    }
     ConstInputValue::Boolean(_)
     | ConstInputValue::String(_)
     | ConstInputValue::Float(_)
@@ -3081,8 +4041,6 @@ fn held<S>(value: &ConstInputValue<S>, index: usize) -> Option<&ConstInputValue<
     | ConstInputValue::Enum(_)
     | ConstInputValue::Null(_)
     | ConstInputValue::Char(_)
-    | ConstInputValue::TypedObject(_)
-    | ConstInputValue::Typed(_)
     | ConstInputValue::Block(_)
     | ConstInputValue::Paren(_)
     | ConstInputValue::Bytes(_)
@@ -3127,6 +4085,8 @@ fn keyword_of(kind: DefKind) -> &'static str {
     DefKind::Enum => "enum",
     DefKind::InputObject => "input",
     DefKind::Directive => "directive",
+    DefKind::Constant => "const",
+    DefKind::Alias => "type",
   }
 }
 
@@ -3140,6 +4100,8 @@ fn noun_of(kind: DefKind) -> &'static str {
     DefKind::Enum => "an enum",
     DefKind::InputObject => "an input object",
     DefKind::Directive => "a directive",
+    DefKind::Constant => "a constant",
+    DefKind::Alias => "a type alias",
   }
 }
 
