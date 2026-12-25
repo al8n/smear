@@ -99,6 +99,10 @@
 //! for each such argument it looks at, and one a limit stopped is `resource-limit` at each
 //! occurrence of it.
 //!
+//! What an occurrence of a type alias makes is judged at it, as a written instantiation is, once
+//! for each check: for the first instantiation it makes with an argument made required, for the
+//! first with two entries of one type, and for the first with two members.
+//!
 //! # Derived instantiations
 //!
 //! Last, each instantiation the closure coercion built derives from a written one, through the
@@ -159,8 +163,8 @@ use super::{
   id::{ApplicationId, DefId, MemberId, PackageId, PoolRange, Sym, TyId, TypeExprId, dense},
   instantiate::{binding, own_package},
   model::{
-    Applied, DefKind, ModelBuilder, Occurrence, Resolution, Shape, TypeParamRef, Written,
-    WrittenParam,
+    Applied, DefKind, ModelBuilder, NamedTy, Occurrence, Resolution, Shape, TyKind, TypeParamRef,
+    Written, WrittenParam,
   },
   source::SourceMap,
   types::{Counter, Limit, Spent, Stop, Types},
@@ -176,8 +180,8 @@ mod subtype;
 /// `reporter`: that no two of its `implements` entries, nor of a union's members, are one type, as
 /// written or under the type arguments of an instantiation the program writes or derives; that it
 /// implements what the interfaces it implements implement; and that an object or an interface
-/// declares their fields, with their arguments. The closure of derived instantiations is read from
-/// `types`, where coercion left it, and dropped.
+/// declares their fields, with their arguments. The closure of derived instantiations, and what the
+/// occurrences of type aliases make, are read from `types`, where coercion left them, and dropped.
 pub(crate) fn implement(
   declarations: &Declarations<'_, '_>,
   sources: &SourceMap,
@@ -339,6 +343,25 @@ struct Duplicate {
   first: TypeExprId,
   /// The type they share.
   ty: TyId,
+}
+
+/// The two items of a list of an instantiation an occurrence of a type alias makes that are one
+/// type there, or the stop that left their comparison unknown.
+type Met = Result<Twin, Stop>;
+
+/// The walks of what the occurrences of type aliases make, one for each check, so that the first
+/// failure of one hides none of another: each finds the first instantiation that fails its check,
+/// by its definition.
+struct Walks {
+  /// Of the arguments an instantiation makes required.
+  required: Derived<(DefId, Made)>,
+  /// Of two entries of one type.
+  entries: Derived<(DefId, Met)>,
+  /// Of two members of one type.
+  members: Derived<(DefId, Met)>,
+  /// Whether something an occurrence read so far makes failed, or was stopped: until then, no
+  /// occurrence has anything to report.
+  failed: bool,
 }
 
 /// What the phase keeps from one definition to the next, beside the type services, whose rebuild
@@ -907,6 +930,12 @@ impl Implementing<'_> {
   /// definition under its arguments, every type occurrence in id order: one verdict for each type,
   /// both nullnesses sharing it, made the first time it is asked and kept.
   fn occurrences(&mut self) {
+    let mut walks = Walks {
+      required: self.expansions.walk(),
+      entries: self.expansions.walk(),
+      members: self.expansions.walk(),
+      failed: false,
+    };
     for index in 0..self.builder.type_expr_count() {
       self.occurrence(TypeExprId::new(index));
     }
@@ -915,12 +944,21 @@ impl Implementing<'_> {
   /// Compares, when `id` is an occurrence of a listed definition whose type is that definition's,
   /// its entries and its members under that type's arguments, and reports at it: two entries, or
   /// two members, of one type, at most one report of each; or a stop, unless the occurrence is an
-  /// entry a definition's check stopped at, which reported it.
-  fn occurrence(&mut self, id: TypeExprId) {
-    let Some((written, ty, at)) = self
-      .builder
-      .occurrence(id)
-      .map(|occurrence: Occurrence<'_>| (occurrence.written, occurrence.ty, occurrence.location))
+  /// entry a definition's check stopped at, which reported it. An occurrence of a type alias is
+  /// judged so for what it makes.
+  fn occurrence(&mut self, id: TypeExprId, walks: &mut Walks) {
+    let Some((written, ty, at, args)) =
+      self
+        .builder
+        .occurrence(id)
+        .map(|occurrence: Occurrence<'_>| {
+          (
+            occurrence.written,
+            occurrence.ty,
+            occurrence.location,
+            dense(occurrence.args.len()),
+          )
+        })
     else {
       return;
     };
@@ -946,8 +984,75 @@ impl Implementing<'_> {
     }
   }
 
+  /// Judges each instantiation that `id`, the occurrence `of` of a type alias, is the first to
+  /// make, open or closed, as one an occurrence writes, and reports at it, `at` being where it is
+  /// written, the first of those it makes that fails, for each check on its own: an argument made
+  /// required, two entries of one type, and two members.
+  fn check_expansion(&mut self, id: TypeExprId, of: AliasUse, at: Location, walks: &mut Walks) {
+    for made in self.expansions.first_at(id) {
+      let Some(Expanded { def, ty, .. }) = self.expansions.get(made) else {
+        break;
+      };
+      self.judge_made(ty, def, walks);
+    }
+    self.report_failed(of, at, walks);
+  }
+
       return;
     }
+    // Each instantiation it makes was judged here, or at the occurrence before it that makes it
+    // first.
+    let model = self.builder.so_far();
+    let required = walks.required.expansion(model, of, |made: TyId| {
+      let TyKind::Named(NamedTy { def, .. }) = model.ty(made).kind() else {
+        return None;
+      };
+      let verdict = *self.made.get(&made)?;
+      (!matches!(verdict, Made::Nothing)).then_some((def, verdict))
+    });
+    let entries = self.first_met(&mut walks.entries, of, List::Implements);
+    let members = self.first_met(&mut walks.members, of, List::Members);
+    if let Some((_, (def, made))) = required {
+      self.report_made(at, def, made);
+    }
+    for (list, met) in [(List::Implements, entries), (List::Members, members)] {
+      match met {
+        Some((def, Ok(Twin { earlier, later }))) => {
+          self.report_meeting(at, def, list, earlier, later);
+        }
+        // Said once for each kind at the occurrence, whichever list's walk meets it first.
+        Some((def, Err(stop))) => self.report_uncompared(at, def, stop),
+        None => {}
+      }
+    }
+  }
+
+  /// The definition of the first instantiation the occurrence `of` makes two of whose items of the
+  /// list `list` are one type under its arguments, or whose comparison a limit stopped, with what
+  /// the comparison came to: read off the verdicts made where each is first made.
+  fn first_met(
+    &self,
+    walk: &mut Derived<(DefId, Met)>,
+    of: AliasUse,
+    list: List,
+  ) -> Option<(DefId, Met)> {
+    let model = self.builder.so_far();
+    let first = walk.expansion(model, of, |made: TyId| {
+      let TyKind::Named(NamedTy { def, .. }) = model.ty(made).kind() else {
+        return None;
+      };
+      let met: Met = match *self.verdicts.get(&made)? {
+        Verdict::Compared(Comparison { entries, members }) => Ok(match list {
+          List::Implements => entries?,
+          List::Members => members?,
+        }),
+        Verdict::Stopped(stop) => Err(stop),
+      };
+      Some((def, met))
+    });
+    first.map(|(_, found): (TyId, (DefId, Met))| found)
+  }
+
   /// Checks `ty`, an instantiation of `def` reached at `at`, for latent required arguments and
   /// duplicate `implements` entries or union members.
   fn check_occurrence_ty(&mut self, at: Location, ty: TyId, def: DefId) {
@@ -999,6 +1104,12 @@ impl Implementing<'_> {
         found
       }
     };
+    self.report_made(at, def, made);
+  }
+
+  /// Reports, at `at`, an occurrence of an instantiation of `def`, or of a type alias that makes
+  /// one, what `made` says the instantiation makes required, or the stop that left it unknown.
+  fn report_made(&mut self, at: Location, def: DefId, made: Made) {
     match made {
       Made::Nothing => {}
       Made::Required(index) => self.report_made_required(at, index),

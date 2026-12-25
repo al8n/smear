@@ -303,6 +303,17 @@ impl Model {
     );
     Def { model: self, id }
   }
+
+  /// The default of `def`'s type parameter `index`, as written, when it has one. It reads no name,
+  /// so a model still being written answers it, which a [`TypeParam`] does not.
+  pub(crate) fn type_param_default(&self, def: DefId, index: u32) -> Option<TypeExprId> {
+    let run = self.defs.get(def.get() as usize)?.type_params;
+    if index >= run.len {
+      return None;
+    }
+    let at = run.start.checked_add(index)?;
+    self.type_params.get(at as usize)?.default
+  }
 }
 
 /// One type or directive definition of the model.

@@ -27,14 +27,14 @@
 //! and bounds; every type argument of an application of any directive, the written ones and those
 //! its directive's defaults fill, each with every type nested in it; and everything within a
 //! definition only compile-time metadata reaches, which `Def::is_metadata` answers: its type
-//! occurrences, its `@heap`s and its externs. Such a definition is a scalar, an enum or an input
-//! object of a supplied package that a type a type-system directive writes, one that lists no
-//! executable location, or an application's type argument names, through lists and every type
-//! argument, or that such a definition's own types name in turn, and that no type written anywhere
-//! else names, every package's together, while no directive an operation can apply holds one of
-//! its own type parameters in an argument's type. So a `core` package may declare a directive with
-//! a `string` argument, apply another package's directive with a `string` type argument, and take
-//! in a directive's argument an input object that holds a `string`.
+//! occurrences, its `@heap`s and its externs. Such a definition is a scalar, an enum, an input
+//! object or a type alias of a supplied package that a type a type-system directive writes, one
+//! that lists no executable location, or an application's type argument names, through lists and
+//! every type argument, or that such a definition's own types name in turn, and that no type
+//! written anywhere else names, every package's together, while no directive an operation can apply
+//! holds one of its own type parameters in an argument's type. So a `core` package may declare a
+//! directive with a `string` argument, apply another package's directive with a `string` type
+//! argument, and take in a directive's argument an input object that holds a `string`.
 //!
 //! A definition that a type outside metadata names too, through any type argument and in whatever
 //! package, is judged where it is written, like any other. So is what the argument types of an

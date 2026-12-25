@@ -32,24 +32,25 @@
 //!
 //! A rule that judges what an instantiation gives a type parameter reads where each type parameter
 //! stands: the table of `positions::Positions`, found once for the walk, in `begin`, by each rule
-//! that reads it, over every package's definitions, so that a dependency's generic definition
-//! used by the root package is judged by what all its contributions write. A parameter stands
-//! where its definition's members, union members, `implements` entries and applications put it,
-//! through lists and collections, and where each definition it is passed to puts that definition's
-//! parameter, a scalar's and an interface's among them. Such a rule judges every written occurrence
-//! and every application, each type once, and what the slots an occurrence leaves to their
-//! defaults derive, at the occurrence, through `positions::Derived`, but for a default the rule
-//! refuses, which is reported where it is written and at no use.
-//! `MemberTypeKind` is one, for the kinds its places take, `TypeRefMisuse` another, for the
-//! parameters an operation's argument reaches, `OneOfFieldNotNullable` a third, for the
-//! parameters that are a OneOf's field's whole type, which `positions::Positions::of` tells from
-//! who wrote each `@oneOf`, as `one_of` does, and `DeprecatedRequired` a fourth, for the
-//! parameters that are a deprecated member's whole type; each reads the public `Application::ty`,
-//! an application's complete type, its directive's instantiation, and, through
-//! `positions::Derived`, one crate-private accessor, `Model::type_exprs`: every type occurrence of
-//! the model, whose types are what the program writes, which a fill passes over.
-//! `TypeRefMisuse` reads the graph of what a value can reach too, `reach::Reach`, found once for
-//! the walk over every package's input objects, so that an argument the root package writes is
+//! that reads it, over every package's definitions, so that a dependency's generic definition used
+//! by the root package is judged by what all its contributions write. A parameter stands where its
+//! definition's members, union members, `implements` entries and applications put it, through lists
+//! and collections, and where each definition it is passed to puts that definition's parameter, a
+//! scalar's and an interface's among them. Such a rule judges every written occurrence and every
+//! application, each type once, and what the slots an occurrence leaves to their defaults derive,
+//! at the occurrence, through `positions::Derived`, but for a default the rule refuses, which is
+//! reported where it is written and at no use. `MemberTypeKind` is one, for the kinds its places
+//! take, `TypeRefMisuse` another, for the parameters an operation's argument reaches,
+//! `OneOfFieldNotNullable` a third, for the parameters that are a OneOf's field's whole type, which
+//! `positions::Positions::of` tells from who wrote each `@oneOf`, as `one_of` does,
+//! `DeprecatedRequired` a fourth, for the parameters that are a deprecated member's whole type, and
+//! `UnionMembers` a fifth, for the parameters that are a union member's; each reads the public
+//! `Application::ty`, an application's complete type, its directive's instantiation, and, through
+//! `positions::Derived`, two crate-private accessors: `Model::type_exprs`, every type occurrence of
+//! the model, whose types are what the program writes, which a fill passes over, and
+//! `Model::type_param_default`, which says who writes what an occurrence of a type alias expands
+//! to. `TypeRefMisuse` reads the graph of what a value can reach too, `reach::Reach`, found once
+//! for the walk over every package's input objects, so that an argument the root package writes is
 //! judged by what a dependency's input object holds; what a value of an input object holds is its
 //! input fields' to say, and no directive's applied to it, as `Positions::holds` answers.
 //!
