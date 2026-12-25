@@ -394,6 +394,23 @@ pub enum Action<A: App> {
     /// The session token identifying the abandoned field request.
     token: ResolveToken,
   },
+  /// The operation has lent all that it can: no field is ready, or as many are out as
+  /// [`max_in_flight`](graphql_proto::Limits::max_in_flight) allows. It lends again when one of
+  /// them is answered, or, in a subscription, with its next event.
+  ///
+  /// It is for a driver that gathers fields, to answer many of them by one call: what it has
+  /// gathered of this operation can go out now. That was so when this was queued. So such a driver
+  /// takes the actions before its next [`poll_resolve`](crate::Connection::poll_resolve). Where it
+  /// has put more than one answer in since it last took them, it takes all of them before it sends
+  /// anything: an [`Abandon`](Self::Abandon) of a later answer stands behind this.
+  ///
+  /// It stands behind each `Abandon` of its own call. It can come when nothing is left of what was
+  /// gathered. It never comes for an operation whose fields were all answered at once, nor for one
+  /// that has [ended](Self::OpEnded).
+  RoundOver {
+    /// The operation that has lent all that it can.
+    op: OpId,
+  },
   /// Pull one more event from an open subscription's source event stream.
   SourceDemand {
     /// The subscription operation requesting its next event.
@@ -516,6 +533,7 @@ impl<A: App> fmt::Debug for Action<A> {
         .field("input", input)
         .finish(),
       Self::Abandon { token } => f.debug_struct("Abandon").field("token", token).finish(),
+      Self::RoundOver { op } => f.debug_struct("RoundOver").field("op", op).finish(),
       Self::SourceDemand { op } => f.debug_struct("SourceDemand").field("op", op).finish(),
       Self::OpEnded { op, reason } => f
         .debug_struct("OpEnded")

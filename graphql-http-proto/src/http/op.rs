@@ -541,7 +541,12 @@ impl<A: App> Connection<A> {
       match action {
         SessionAction::Abandon(token) => self.actions.push_back(Action::Abandon { token }),
         SessionAction::SourceDemand(op) => self.demands.push_back(op),
+        SessionAction::RoundOver(op) => self.actions.push_back(Action::RoundOver { op }),
         SessionAction::Ended(op) => {
+          // The end of its round was taken from the session while it ran. It is for nobody now.
+          self
+            .actions
+            .retain(|action| !matches!(action, Action::RoundOver { op: over } if *over == op));
           let reason = self.take_note(op);
           self.expects(reason.is_some());
           self.actions.push_back(Action::OpEnded {
@@ -549,7 +554,7 @@ impl<A: App> Connection<A> {
             reason: reason.unwrap_or(EndReason::Failed),
           });
         }
-        // The session asks for nothing beside these three.
+        // The session asks for nothing beside these four.
         _ => self.expects(false),
       }
     }
