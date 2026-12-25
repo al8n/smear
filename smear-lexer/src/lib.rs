@@ -61,6 +61,12 @@ pub use error::SyntaxErrorKind;
 
 pub use tokora;
 
+/// tokora's input layer, by the one name under which this workspace calls it.
+///
+/// **Not public API.** Name the layer through [`tokora`].
+#[doc(hidden)]
+pub use tokora::next as tk;
+
 /// Implementation detail of the macros this crate exports. Not public API.
 ///
 /// `keyword!` is `#[macro_export]`ed, so its expansion is compiled in whatever crate invokes it
@@ -243,6 +249,19 @@ mod handlers;
   any(feature = "graphql", feature = "graphqlx")
 ))]
 mod lossless_lexer;
+
+#[cfg(all(
+  any(feature = "std", feature = "alloc"),
+  any(feature = "graphql", feature = "graphqlx")
+))]
+pub(crate) mod text;
+
+#[cfg(all(
+  test,
+  any(feature = "std", feature = "alloc"),
+  any(feature = "graphql", feature = "graphqlx")
+))]
+mod scan_tests;
 
 /// Dialect-agnostic SIMD-lexer primitives shared by the GraphQL and GraphQLx
 /// SIMD lexers.

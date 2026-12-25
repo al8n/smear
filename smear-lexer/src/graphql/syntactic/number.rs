@@ -20,7 +20,12 @@
 //! only adapts the classification to tokora's trait types, avoiding any
 //! source-wrapper conversion.
 
-use crate::graphql::syntactic::SyntacticTokenKind;
+use tokora::{SimpleSpan, state::RecursionLimitExceeded};
+
+use crate::{
+  graphql::{error::LexerErrors, syntactic::SyntacticTokenKind},
+  text::Unit,
+};
 
 use super::SyntacticToken;
 
@@ -38,7 +43,7 @@ pub(crate) enum NumberToken {
 impl NumberToken {
   /// Returns the kind of the token.
   #[inline]
-  const fn kind(&self) -> SyntacticTokenKind {
+  pub(crate) const fn kind(&self) -> SyntacticTokenKind {
     match self {
       Self::Int => SyntacticTokenKind::Int,
       Self::Float => SyntacticTokenKind::Float,
@@ -77,22 +82,38 @@ impl<Char> NumberLexerToken<Char> {
   }
 }
 
+/// A unit of text that the number grammar is written for: `char` over a text, `u8` over its bytes.
+pub(crate) trait NumberUnit: Unit {
+  /// Reads the number at `at` of `text`: what it is and where it ends, or its refusal and the span
+  /// of that.
+  ///
+  /// It is for what the quick scan did not take, so a refusal is what it gives nearly always.
+  fn read_number(
+    text: &Self::Text,
+    at: usize,
+  ) -> Result<(NumberToken, usize), (LexerErrors<Self, RecursionLimitExceeded>, SimpleSpan)>;
+}
+
 /// Internal implementation macro for one primitive Logos number grammar.
 macro_rules! number_token_impl {
   // One primitive `str` or `[u8]` Logos grammar.
   ($mod:ident ($char:ty, $handlers:ident, $utf8:tt)) => {
     mod $mod {
       use tokora::{
+        SimpleSpan,
         logos::Logos,
         state::RecursionLimitExceeded,
       };
-      use crate::graphql::{
-        error::{DecimalError, FloatError, LexerErrors},
-        handlers,
-        syntactic::{
-          SyntacticTokenKind,
-          number::{NumberLexerToken, NumberToken},
+      use crate::{
+        graphql::{
+          error::{DecimalError, FloatError, LexerErrors},
+          handlers,
+          syntactic::{
+            SyntacticTokenKind,
+            number::{NumberLexerToken, NumberToken, NumberUnit},
+          },
         },
+        text::Unit,
       };
 
       type TokenErrors = LexerErrors<$char, RecursionLimitExceeded>;
@@ -139,6 +160,24 @@ macro_rules! number_token_impl {
           match value {
             Token::Float => Self::new(NumberToken::Float),
             Token::Int => Self::new(NumberToken::Int),
+          }
+        }
+      }
+
+      impl NumberUnit for $char {
+        #[cold]
+        #[inline(never)]
+        fn read_number(
+          text: &<$char as Unit>::Text,
+          at: usize,
+        ) -> Result<(NumberToken, usize), (TokenErrors, SimpleSpan)> {
+          let mut lexer = Token::lexer(text);
+          lexer.bump(at);
+          let read = lexer.next().expect("a source does not end where a number begins");
+          let span = lexer.span();
+          match read {
+            Ok(token) => Ok((NumberLexerToken::from(token).into_number_token(), span.end)),
+            Err(errors) => Err((errors, span.into())),
           }
         }
       }

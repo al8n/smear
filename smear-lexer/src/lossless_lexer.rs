@@ -5,6 +5,8 @@ use tokora::{
   lexer::{FromLogos, LogosLexer},
 };
 
+use crate::tk::{self, Aside, Scan, lexer::logos::LogosLexer as LogosScan};
+
 /// The lexer behind both dialects' `LosslessLexer` — a newtype over
 /// [`LogosLexer`] that publishes [`Lexer`] and nothing else.
 ///
@@ -349,6 +351,41 @@ where
   #[inline(always)]
   fn bump(&mut self, n: &Self::Offset) {
     self.0.bump(n);
+  }
+}
+
+/// The lexer as a function, which [`LogosScan`] makes of the grammar.
+///
+/// The one door again: a scan checks the state behind each item, and one that is past a limit gives
+/// no item but stops the parse.
+impl<'inp, T> tk::Lexer<'inp> for LosslessLexer<'inp, T>
+where
+  T: FromLogos<'inp>,
+  LogosScan<'inp, T>: tk::Lexer<'inp, Token = T>,
+{
+  type Offset = tk::OffsetOf<'inp, LogosScan<'inp, T>>;
+  type Source = <LogosScan<'inp, T> as tk::Lexer<'inp>>::Source;
+  type Token = T;
+  type State = <LogosScan<'inp, T> as tk::Lexer<'inp>>::State;
+  type Scratch = <LogosScan<'inp, T> as tk::Lexer<'inp>>::Scratch;
+  type Span = <LogosScan<'inp, T> as tk::Lexer<'inp>>::Span;
+
+  const SURFACES_TRIVIA: bool = <LogosScan<'inp, T> as tk::Lexer<'inp>>::SURFACES_TRIVIA;
+
+  #[inline]
+  fn scan(
+    src: &'inp Self::Source,
+    at: Self::Offset,
+    state: &mut Self::State,
+    out: &mut Aside<T, tk::LexErrorOf<'inp, Self>>,
+    scratch: &mut Self::Scratch,
+  ) -> Scan<tk::KindOf<'inp, Self>, Self::Offset> {
+    LogosScan::<'inp, T>::scan(src, at, state, out, scratch)
+  }
+
+  #[inline]
+  fn token(kind: tk::KindOf<'inp, Self>, text: tk::SliceOf<'inp, Self>) -> T {
+    LogosScan::<'inp, T>::token(kind, text)
   }
 }
 

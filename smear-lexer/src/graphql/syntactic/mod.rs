@@ -41,6 +41,8 @@ pub use crate::limits::{MAX_NESTING_DEPTH, SyntacticLimits};
 /// numbers to; see [`number::NumberToken`].
 pub(crate) mod number;
 
+mod scan;
+
 #[cfg(test)]
 mod tests;
 

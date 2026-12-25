@@ -114,6 +114,8 @@ use super::{
 /// sign-ambiguous numbers to; see [`number::NumberToken`].
 pub(crate) mod number;
 
+mod scan;
+
 #[cfg(test)]
 mod tests;
 

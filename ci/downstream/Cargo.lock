@@ -326,7 +326,7 @@ dependencies = [
 [[package]]
 name = "tokora"
 version = "0.13.2"
-source = "git+https://github.com/al8n/tokora?branch=main#238bf7edef51ad27dea4011625793beadc8eef80"
+source = "git+https://github.com/al8n/tokora?branch=feat%2Finput-cst#df7c0f6429048705aaf482948f2f0892b7713290"
 dependencies = [
  "ascii",
  "cower",

@@ -38,14 +38,19 @@
 //! So the lossless grammar's longest match at a `-`, its charge and its errors
 //! are the ones these rules make.
 
-use tokora::state::{RecursionLimitExceeded, State};
+use tokora::{
+  SimpleSpan,
+  state::{RecursionLimitExceeded, State},
+};
 
 use crate::{
   graphqlx::{
     LitFloat, LitInt,
+    error::LexerErrors,
     syntactic::{SyntacticToken, SyntacticTokenKind},
   },
   limits::SyntacticLimits,
+  text::Unit,
 };
 
 /// The number sub-lexer's state: the limits the syntactic lexer lends it, and whether the number
@@ -118,7 +123,7 @@ pub(crate) enum NumberToken {
 impl NumberToken {
   /// Returns the kind of the token.
   #[inline]
-  const fn kind(&self) -> SyntacticTokenKind {
+  pub(crate) const fn kind(&self) -> SyntacticTokenKind {
     match self {
       Self::Decimal | Self::Hex | Self::Binary | Self::Octal => SyntacticTokenKind::Int,
       Self::Float | Self::HexFloat => SyntacticTokenKind::Float,
@@ -164,6 +169,18 @@ impl<Char> NumberLexerToken<Char> {
   pub(crate) const fn into_number_token(self) -> NumberToken {
     self.number
   }
+}
+
+/// A unit of text that the number grammar is written for: `char` over a text, `u8` over its bytes.
+pub(crate) trait NumberUnit: Unit {
+  /// Reads the number, or the bare `-`, at `at` of `text`: what it is and where it ends, or its
+  /// refusal and the span of that. `in_block` says that it is inside a `const { … }` block, where a
+  /// refusal ends before a brace or an angle bracket.
+  fn read_number(
+    text: &Self::Text,
+    at: usize,
+    in_block: bool,
+  ) -> Result<(NumberToken, usize), (LexerErrors<Self, RecursionLimitExceeded>, SimpleSpan)>;
 }
 
 /// The number grammars' one macro: the subpatterns and every rule a number or a `-` can
@@ -283,18 +300,23 @@ macro_rules! number_token_impl {
   ) => {
     mod $mod {
       use tokora::{
+        SimpleSpan,
         logos::Logos,
         state::RecursionLimitExceeded,
       };
-      use crate::graphqlx::{
-        error::{
-          BinaryError, DecimalError, FloatError, HexError, HexFloatError, LexerErrors, OctalError,
+      use crate::{
+        graphqlx::{
+          error::{
+            BinaryError, DecimalError, FloatError, HexError, HexFloatError, LexerErrors, OctalError,
+          },
+          handlers,
+          syntactic::{
+            SyntacticTokenKind,
+            number::{NumberLexerToken, NumberState, NumberToken, NumberUnit},
+          },
         },
-        handlers,
-        syntactic::{
-          SyntacticTokenKind,
-          number::{NumberLexerToken, NumberToken},
-        },
+        limits::SyntacticLimits,
+        text::Unit,
       };
 
       type TokenErrors = LexerErrors<$char, RecursionLimitExceeded>;
@@ -328,6 +350,25 @@ macro_rules! number_token_impl {
             Token::Octal => Self::new(NumberToken::Octal),
             Token::Hex => Self::new(NumberToken::Hex),
             Token::Minus => Self::new(NumberToken::Minus),
+          }
+        }
+      }
+
+      impl NumberUnit for $char {
+        #[inline(never)]
+        fn read_number(
+          text: &<$char as Unit>::Text,
+          at: usize,
+          in_block: bool,
+        ) -> Result<(NumberToken, usize), (TokenErrors, SimpleSpan)> {
+          let state = NumberState::new(SyntacticLimits::new(), in_block);
+          let mut lexer = Token::lexer_with_extras(text, state);
+          lexer.bump(at);
+          let read = lexer.next().expect("a source does not end where a number begins");
+          let span = lexer.span();
+          match read {
+            Ok(token) => Ok((NumberLexerToken::from(token).into_number_token(), span.end)),
+            Err(errors) => Err((errors, span.into())),
           }
         }
       }
