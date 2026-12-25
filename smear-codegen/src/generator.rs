@@ -117,6 +117,26 @@ pub trait Generator {
     cx.default_field(self, owner, field)
   }
 
+  /// The items for the arguments of `field`, which `owner` declares: one struct. It is called for each
+  /// field with arguments when the run writes these structs ([`CodegenOptions::with_arguments`]), one that
+  /// its plan leaves out too, behind the hook of the kind of `owner`.
+  fn arguments(&self, cx: &mut GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Items {
+    cx.default_arguments(self, owner, field)
+  }
+
+  /// An argument, as a field of that struct: `None` drops it. It is apart from [`field`](Self::field), so
+  /// that what marks each field of an object as a column does not mark an argument.
+  ///
+  /// `owner` is the type that declares the field, and [`Member::parent`] of `argument` is the field.
+  fn argument(
+    &self,
+    cx: &mut GenCx<'_, '_>,
+    owner: Def<'_>,
+    argument: Member<'_>,
+  ) -> Option<FieldModel> {
+    cx.default_argument(self, owner, argument)
+  }
+
   /// A value of an enum, as a unit variant: `None` drops it.
   ///
   /// A default is written with the name the base gives the variant, so one that names a value this

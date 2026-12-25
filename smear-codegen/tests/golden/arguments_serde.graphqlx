@@ -1,0 +1,4 @@
+type Query {
+  "What is found."
+  search(text: String!, first: Int! = 10, inOrder: Boolean): [String!]!
+}

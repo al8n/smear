@@ -17,7 +17,7 @@ use crate::{
     merge_derives, object::derives_default, serde,
   },
   options::DeriveKind,
-  outline::Outline,
+  outline::{Outline, Whose},
   types::{
     Seen,
     generics::{Generics, emitted_default_flags},
@@ -222,7 +222,7 @@ pub(crate) fn default_enum<G: Generator + ?Sized>(
   if cx.tables().names().camel_allow(def.id()) {
     model.push_item_attr(camel_allow_attr());
   }
-  for attr in serde::item_attrs(cx, def) {
+  for attr in serde::item_attrs(cx, Whose::Def(def.id())) {
     model.push_item_attr(attr);
   }
   if cx.options().display() {

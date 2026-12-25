@@ -16,7 +16,7 @@ use crate::{
   docs::of_definition,
   kinds::{camel_allow_attr, families::VariantPlan, serde},
   options::DeriveKind,
-  outline::Outline,
+  outline::{Outline, Whose},
   rust_type::{Leaf, Lower},
   types::generics::build_generics,
   walk::{Disposition, Kind},
@@ -38,7 +38,7 @@ pub(crate) fn enum_model(cx: &GenCx<'_, '_>, def: Def<'_>, ident: Ident) -> Enum
   if cx.tables().names().camel_allow(def.id()) {
     model.push_item_attr(camel_allow_attr());
   }
-  for attr in serde::item_attrs(cx, def) {
+  for attr in serde::item_attrs(cx, Whose::Def(def.id())) {
     model.push_item_attr(attr);
   }
   model

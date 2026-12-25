@@ -683,6 +683,25 @@ fn arguments() {
 }
 
 #[test]
+fn arguments_serde() {
+  let options = CodegenOptions::new()
+    .with_arguments(Some(ArgumentOptions::new()))
+    .with_serde(Some(SerdeOptions::new()));
+  case("arguments_serde", options, |file| {
+    let item = app_module(file).iter().find_map(|item| match item {
+      syn::Item::Struct(item) if item.ident == "QuerySearchArgs" => Some(item),
+      _ => None,
+    });
+    let attrs = item.expect("`QuerySearchArgs`").fields.iter();
+    let attrs: Vec<bool> = attrs
+      .map(|field| field.attrs.iter().any(|attr| attr.path().is_ident("serde")))
+      .collect();
+    // A required one, one with a default, and one whose name Rust writes otherwise.
+    assert_eq!(attrs, [false, true, true]);
+  });
+}
+
+#[test]
 fn aliases() {
   case("aliases", CodegenOptions::new(), |file| {
     let aliases: Vec<String> = app_module(file)
