@@ -40,7 +40,8 @@ pub(crate) use satisfy::{Keys, Steps};
 pub use schema::{Builtins, Root, RootOperation, Schema};
 pub(crate) use table::Run;
 pub use ty::{
-  NamedTy, NamedTypeExpr, Path, PathRoot, Ty, TyKind, TypeExpr, TypeExprKind, TypeParamRef,
+  AliasTypeExpr, NamedTy, NamedTypeExpr, Path, PathRoot, Ty, TyKind, TypeExpr, TypeExprKind,
+  TypeParamRef,
 };
 pub use value::{
   EnumValueRef, FloatValue, IntValue, Literal, LiteralKind, ObjectEntry, Value, ValueKind,
@@ -211,6 +212,8 @@ impl Model {
       spans: Vec::new(),
       paths: Vec::new(),
       text: String::new(),
+      has_aliases: false,
+      unions: UnionFacts::default(),
     }
   }
 
@@ -244,8 +247,12 @@ impl Model {
     PackageId::new(dense(ROOT))
   }
 
-  /// How many members, type occurrences, values and applications it holds: the tables its public
-  /// views answer no whole range of.
+  /// Whether the model holds any type alias definition or alias occurrence.
+  #[inline]
+  pub(crate) const fn has_aliases(&self) -> bool {
+    self.has_aliases
+  }
+
   #[cfg(feature = "test-support")]
   pub(crate) fn counts(&self) -> Counts {
     Counts {
@@ -391,6 +398,7 @@ const _: () = {
   let _ = assert_send_sync::<TypeExpr<'static>>;
   let _ = assert_send_sync::<TypeExprKind<'static>>;
   let _ = assert_send_sync::<NamedTypeExpr<'static>>;
+  let _ = assert_send_sync::<AliasTypeExpr<'static>>;
   let _ = assert_send_sync::<Ty<'static>>;
   let _ = assert_send_sync::<TyKind<'static>>;
   let _ = assert_send_sync::<NamedTy<'static>>;

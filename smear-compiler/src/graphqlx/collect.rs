@@ -550,12 +550,7 @@ impl<'d> Walk<'d, '_> {
         TypeDefinition::Union(union) => (DefKind::Union, union.name().name()),
         TypeDefinition::Enum(enumeration) => (DefKind::Enum, enumeration.name().name()),
         TypeDefinition::InputObject(input) => (DefKind::InputObject, input.name().name()),
-        // A type alias has no meaning yet: it is reported where the item stands, and declares
-        // nothing.
-        TypeDefinition::Alias(_) => {
-          self.interim = self.interim.saturating_add(1);
-          return;
-        }
+        TypeDefinition::Alias(alias) => (DefKind::Alias, alias.name().name()),
         // `TypeDefinition` is `#[non_exhaustive]`: a kind of definition this walk does not know is
         // counted, as an unknown item is, and a debug build refuses the count.
         _ => {

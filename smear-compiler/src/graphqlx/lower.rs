@@ -436,6 +436,10 @@ enum Occurrences {
   Implements,
   /// A union's members.
   UnionMembers,
+  /// An alias's aliased type.
+  AliasedType,
+  /// A constant's type and value.
+  Constant,
   /// The applications.
   Applications,
   /// What each member holds, each direct member's and then its arguments'.
@@ -482,6 +486,10 @@ struct Shape<'d, S> {
   implements: Option<&'d ImplementInterfaces<S>>,
   /// A union's members.
   union_members: &'d [Type<S>],
+  /// An alias's aliased type.
+  aliased: Option<&'d Type<S>>,
+  /// A constant definition.
+  constant: Option<&'d ConstDefinition<S>>,
   /// Its applications.
   directives: Option<&'d ConstDirectives<S>>,
   /// An object's or an interface's fields.
@@ -637,6 +645,16 @@ impl Lowering<'_, '_, '_> {
       Resolved::Module(_) | Resolved::Param(_) | Resolved::Unresolved => return None,
     };
     let found = declarations.defs.get(target.get() as usize)?.kind;
+    if found == DefKind::Alias {
+      // An extension of a type alias is kept as an empty contribution on the alias so the
+      // `AliasMisuse` rule can refuse it once instantiation has expanded the alias.
+      return Some(Attached {
+        target,
+        entry,
+        location,
+        extent: Location::new(source.get(), *item.span()),
+      });
+    }
     if found != keyword {
       let definition = self.builder.def_location(target);
       self.mismatch(keyword, found, path, location, definition);
@@ -758,6 +776,9 @@ impl Lowering<'_, '_, '_> {
       let contribution = self
         .builder
         .push_extension(def, extension.location, extension.extent);
+      if declaration.kind == DefKind::Alias {
+        continue;
+      }
       let at = Writer {
         def,
         contribution,
@@ -783,16 +804,18 @@ impl Lowering<'_, '_, '_> {
       }
     }
     // Each extension is the contribution after the one before it.
-    for (contribution, extension) in (own.saturating_add(1)..).zip(attached) {
-      let at = Writer {
-        def,
-        contribution,
-        source: extension.entry.item.source.get(),
-        replaces: false,
-      };
-      self.walk(declarations, extension.entry.item, at, Step::Arguments);
-      if self.builder.names_refused() {
-        return;
+    if declaration.kind != DefKind::Alias {
+      for (contribution, extension) in (own.saturating_add(1)..).zip(attached) {
+        let at = Writer {
+          def,
+          contribution,
+          source: extension.entry.item.source.get(),
+          replaces: false,
+        };
+        self.walk(declarations, extension.entry.item, at, Step::Arguments);
+        if self.builder.names_refused() {
+          return;
+        }
       }
     }
     self.firsts.push(Firsts { direct, argument });
@@ -843,7 +866,6 @@ impl Lowering<'_, '_, '_> {
       TypeSystemDefinition::Type(definition) => match definition {
         TypeDefinition::Scalar(scalar) => {
           self.type_params(at, scalar.name());
-          self.definition_default(at, scalar.default_value());
         }
         TypeDefinition::Object(object) => {
           self.type_params(at, object.name());
@@ -862,11 +884,9 @@ impl Lowering<'_, '_, '_> {
           if let Some(fields) = interface.fields_definition() {
             self.fields(at, fields.target().field_definitions());
           }
-          self.definition_default(at, interface.default_value());
         }
         TypeDefinition::Union(union) => {
           self.type_params(at, union.name());
-          self.definition_default(at, union.default_value());
         }
         TypeDefinition::Enum(enumeration) => {
           self.type_params(at, enumeration.name());
@@ -876,7 +896,6 @@ impl Lowering<'_, '_, '_> {
           if let Some(values) = enumeration.enum_values_definition() {
             self.enum_values(at, values.enum_value_definitions());
           }
-          self.definition_default(at, enumeration.default_value());
         }
         TypeDefinition::InputObject(input) => {
           self.type_params(at, input.name());
@@ -890,6 +909,9 @@ impl Lowering<'_, '_, '_> {
               fields.target().input_value_definitions(),
             );
           }
+        }
+        TypeDefinition::Alias(alias) => {
+          self.type_params(at, alias.name());
         }
         // `TypeDefinition` is `#[non_exhaustive]`: a kind of definition lowering does not know is
         // reported, and nothing of it is lowered.
@@ -994,7 +1016,8 @@ impl Lowering<'_, '_, '_> {
         TypeDefinition::Scalar(_)
         | TypeDefinition::Union(_)
         | TypeDefinition::Enum(_)
-        | TypeDefinition::InputObject(_) => None,
+        | TypeDefinition::InputObject(_)
+        | TypeDefinition::Alias(_) => None,
         // `TypeDefinition` is `#[non_exhaustive]`: reported as its members were, once per file.
         _ => {
           self.unknown(at.source, *described.span());
@@ -1063,18 +1086,7 @@ impl Lowering<'_, '_, '_> {
     }
   }
 
-  /// The default at the end of the scalar, enum, interface or union definition `at` writes, if it
-  /// has one: it has no meaning yet, so it is reported where it is written, from its `=`, and
-  /// nothing of it is lowered.
-  fn definition_default<S>(&mut self, at: Writer, default: Option<&DefaultInputValue<S>>) {
-    if let Some(default) = default {
-      self.unknown(at.source, *default.span());
-    }
-  }
-
   /// The fields `fields`, which `at` writes, as direct members, each id noted for its arguments.
-  /// A field's default has no meaning yet: it is reported where it is written, from its `=`, and
-  /// nothing of it is lowered.
   fn fields<S: AsRef<[u8]>>(&mut self, at: Writer, fields: &[FieldDefinition<S>]) {
     for field in fields {
       let Some(id) = self.member(
@@ -1087,9 +1099,6 @@ impl Lowering<'_, '_, '_> {
         return;
       };
       self.field_ids.push(id);
-      if let Some(default) = field.default_value() {
-        self.unknown(at.source, *default.span());
-      }
     }
   }
 
@@ -1216,8 +1225,10 @@ impl Lowering<'_, '_, '_> {
     if let Some(item) = declaration.item {
       written.push((item, declaration.module, 0));
     }
-    for (contribution, extension) in (1..).zip(attached) {
-      written.push((extension.entry.item, extension.entry.module, contribution));
+    if declaration.kind != DefKind::Alias {
+      for (contribution, extension) in (1..).zip(attached) {
+        written.push((extension.entry.item, extension.entry.module, contribution));
+      }
     }
     // The parameters in scope in each contribution: every one's names gathered first, and then
     // one table built for each, which every path the contribution writes is resolved with.
@@ -1233,13 +1244,23 @@ impl Lowering<'_, '_, '_> {
       tables.push(resolve::params(names.get(from..to).unwrap_or_default()));
     }
     let replaces = replaces_built_in(&*self.builder, def, declaration);
-    for step in [
-      Occurrences::Generics,
-      Occurrences::Implements,
-      Occurrences::UnionMembers,
-      Occurrences::Applications,
-      Occurrences::Members,
-    ] {
+    let steps: &[Occurrences] = if declaration.kind == DefKind::Alias {
+      &[Occurrences::Generics, Occurrences::AliasedType]
+    } else {
+      &[
+        Occurrences::Generics,
+        Occurrences::Implements,
+        Occurrences::UnionMembers,
+        Occurrences::Constant,
+        Occurrences::Applications,
+        Occurrences::Members,
+        Occurrences::Default,
+      ]
+    };
+    for &step in steps {
+      if matches!(step, Occurrences::Constant) && declaration.kind != DefKind::Constant {
+        continue;
+      }
       for (&(item, module, contribution), table) in written.iter().zip(&tables) {
         let part = Part {
           def,
@@ -1474,6 +1495,12 @@ impl Lowering<'_, '_, '_> {
               shape.clause = fields.where_clause();
               shape.input_values = fields.target().input_value_definitions();
             }
+            Some(shape)
+          }
+          TypeDefinition::Alias(alias) => {
+            let mut shape = shape_of(Some(alias.name()), None, None, None);
+            shape.clause = alias.where_clause();
+            shape.aliased = Some(alias.ty());
             Some(shape)
           }
           // `TypeDefinition` is `#[non_exhaustive]`: a kind of definition lowering does not know is
@@ -2490,7 +2517,8 @@ impl Lowering<'_, '_, '_> {
     let refused = match occurrence.written {
       Written::Named(def) => self.builder.def_kind(def) != Some(DefKind::Interface),
       Written::Param(_) | Written::List(_) => true,
-      Written::Unresolved => false,
+      // A type alias is judged once instantiation expands it.
+      Written::Alias(_) | Written::Unresolved => false,
     };
     if refused {
       self.invalid_bound(
@@ -3001,6 +3029,8 @@ fn shape_of<'d, S>(
     clause: None,
     implements,
     union_members: &[],
+    aliased: None,
+    constant: None,
     directives,
     fields: &[],
     input_values: &[],

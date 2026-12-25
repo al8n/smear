@@ -13,7 +13,9 @@ use crate::graphqlx::{
 use super::{
   Model,
   satisfy::{Steps, Wanted},
-  table::{KIND_LIST, KIND_NAMED, KIND_PARAM, KIND_UNRESOLVED, PathRow, TyRow, TypeExprRow},
+  table::{
+    KIND_ALIAS, KIND_LIST, KIND_NAMED, KIND_PARAM, KIND_UNRESOLVED, PathRow, TyRow, TypeExprRow,
+  },
 };
 
 /// Where a written path starts.
@@ -79,6 +81,9 @@ impl<'a> Path<'a> {
 pub enum TypeExprKind<'a> {
   /// A definition, and the arguments written for it.
   Named(NamedTypeExpr<'a>),
+  /// A type alias, and the arguments written for it. Its [`TypeExpr::ty`] is the alias's
+  /// expansion.
+  Alias(AliasTypeExpr<'a>),
   /// One of a definition's type parameters, by its [`index`](TypeParamRef::index), which may lie
   /// past every parameter the definition has: an extension names its target's parameters by
   /// position, so a name it gives past them has a position past them too; and a definition that
@@ -112,6 +117,28 @@ impl<'a> NamedTypeExpr<'a> {
   /// The arguments as written, in order: fewer than the definition's parameters when trailing
   /// defaults fill the rest, and none for an alias such as `NonZeroU32`. The complete
   /// instantiation is the occurrence's type.
+  #[inline]
+  pub const fn args(&self) -> &'a [TypeExprId] {
+    self.args
+  }
+}
+
+/// A type alias, and the arguments written for it: [`TypeExprKind::Alias`]'s payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AliasTypeExpr<'a> {
+  pub(crate) def: DefId,
+  pub(crate) args: &'a [TypeExprId],
+}
+
+impl<'a> AliasTypeExpr<'a> {
+  /// The alias.
+  #[inline]
+  pub const fn def(&self) -> DefId {
+    self.def
+  }
+
+  /// The arguments as written, in order: fewer than the alias's parameters when trailing defaults
+  /// fill the rest. The expansion is the occurrence's type.
   #[inline]
   pub const fn args(&self) -> &'a [TypeExprId] {
     self.args
@@ -380,6 +407,10 @@ impl<'a> TypeExpr<'a> {
         def: row.def,
         args: row.args.of(&model.type_expr_args),
       }),
+      KIND_ALIAS => TypeExprKind::Alias(AliasTypeExpr {
+        def: row.def,
+        args: row.args.of(&model.type_expr_args),
+      }),
       KIND_PARAM => TypeExprKind::Param(TypeParamRef {
         def: row.def,
         index: row.index,
@@ -428,9 +459,9 @@ impl<'a> TypeExpr<'a> {
 
   /// The arguments as written, in order, whatever the occurrence resolved to: one that did not
   /// resolve, or that names a type parameter, keeps those it was written with. They are the same
-  /// as [`kind`](Self::kind)'s [`args`](NamedTypeExpr::args) for a named occurrence, and the walk
-  /// reaches them for every shape. A list has none: its element is the one [`kind`](Self::kind)
-  /// answers.
+  /// as [`kind`](Self::kind)'s [`args`](NamedTypeExpr::args) for a named occurrence or
+  /// [`AliasTypeExpr::args`] for a type alias occurrence, and the walk reaches them for every
+  /// shape. A list has none: its element is the one [`kind`](Self::kind) answers.
   #[inline]
   pub fn written_args(&self) -> &'a [TypeExprId] {
     let model: &'a Model = self.model;

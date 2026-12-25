@@ -122,7 +122,7 @@ impl Implementing<'_> {
       else {
         continue;
       };
-      let (Written::Named(def), Some(ty)) = (written, ty) else {
+      let Some(ty) = ty else {
         continue;
       };
       if at.source() >= supplied {
