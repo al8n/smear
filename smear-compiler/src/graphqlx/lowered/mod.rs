@@ -91,6 +91,12 @@ const MAX_TEXT_BYTES: u32 = 1 << 26;
 /// no enum's value, or a value of a union or a map. Two members of a union that an input holds may
 /// not have one name there, which [`union_member_key`] gives. The default of an output field or of
 /// a definition is no error: GraphQL has none, and nothing is written.
+///
+/// # What is not written
+///
+/// Directive definitions (executable ones included), directive applications other than
+/// `@deprecated`, `@specifiedBy` and `@oneOf`, and the schema's own directive applications are not
+/// written to the lowered text. `@repr` and `@extern` for `"graphql"` are not read yet.
 #[derive(Clone)]
 pub struct Lowering<F = fn(Member<'_>) -> bool> {
   /// Which members are no part of the schema.
@@ -376,6 +382,11 @@ impl Lowered<'_> {
 
   /// The schema in GraphQL's own language, in the form that `printSchema` of graphql-js gives
   /// one.
+  ///
+  /// An `Ok` from [`Lowering::lower`] does not guarantee that GraphQL accepts the resulting text:
+  /// for example, a type whose fields were all left out has no fields block, and GraphQL's own
+  /// rules on interface covariance and schema capacity are checked when `Lowered::schema` (behind
+  /// the `graphql` feature) builds a schema from it.
   #[inline]
   pub fn sdl(&self) -> &str {
     &self.sdl
