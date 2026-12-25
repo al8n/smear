@@ -349,6 +349,8 @@ pub trait Runs<L, R: Resolver>: Kind {
 pub struct Call<R: Resolver, K: Kind> {
   pub(crate) resolver: Held<R, K>,
   pub(crate) context: Held<R::Context, K>,
+  /// The parents of the level. A call with no parents asks nobody, for a root field too: a root's
+  /// field is called with exactly one parent, which has no value.
   pub(crate) parents: Vec<Object<K>>,
   pub(crate) written: Fields<K>,
   pub(crate) want: Arc<dyn Wanted + Send + Sync>,
@@ -548,7 +550,8 @@ where
   later(Plain(answer, PhantomData), Way::Blocks)
 }
 
-/// Answers a root field, which has no parent, by a future.
+/// Answers a root field by a future. A root's field is called with exactly one parent, which has no
+/// value; a call with no parents asks nobody.
 pub fn root<R, A, T, E, K, F>(answer: F) -> Answer<R, Root, K>
 where
   R: Resolver,
