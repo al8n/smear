@@ -72,7 +72,7 @@ pub(crate) fn field_method_name(
 }
 
 /// Every `(Family, method_name)` a field with `stem`, `shape` and `singular` admits when every
-/// family for that shape is on, in claim order (`Family::WORDS`, then the shape's table).
+/// family for that shape is on, in claim order (`Family::ALL_WORDS`, then the shape's table).
 #[cfg_attr(
   not(test),
   expect(
@@ -84,7 +84,7 @@ pub(crate) fn names(stem: &str, shape: &Shape, singular: Option<&Ident>) -> Vec<
   let singular_str = singular.map(|ident| ident.unraw().to_string());
   let mut out = Vec::new();
 
-  for family in Family::WORDS {
+  for &family in Family::ALL_WORDS {
     let admitted = match family {
       Family::MaybeSet | Family::MaybeWith => {
         matches!(shape, Shape::Option { .. } | Shape::Presence { .. })
