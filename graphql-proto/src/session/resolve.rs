@@ -454,8 +454,9 @@ pub enum SessionAction {
   /// anything: an [`Abandon`](Self::Abandon) of a later answer stands behind this.
   ///
   /// It stands behind each `Abandon` of its own call. It can come when nothing is left of what was
-  /// gathered. It never comes for an operation whose fields were all answered at once, nor for one
-  /// that has [ended](Self::Ended).
+  /// gathered, or for a subscription's earlier event if actions were not taken before the next
+  /// event arrived. It never comes for an operation whose fields were all answered at once, nor for
+  /// one that has [ended](Self::Ended).
   RoundOver(OpId),
   /// An open operation ended (completed, failed, or cancelled); release any state tagged with it.
   Ended(OpId),

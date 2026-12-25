@@ -24,9 +24,9 @@ use smear_parser::{
 };
 
 use super::{
-  FieldCx, FieldError, Flow, OpId, OpRequest, OpSpace, OpenRefusal, OperationKind, OperationKinds,
-  Output, ReserveRefusal, Resolution, Resolve, ResolveToken, Session, SessionAction, SessionLimits,
-  SourceEnd, Space,
+  FieldCx, FieldError, Flow, OpId, OpRequest, OpSpace, OpState, OpenRefusal, OperationKind,
+  OperationKinds, Output, ReserveRefusal, Resolution, Resolve, ResolveToken, Session,
+  SessionAction, SessionLimits, SlotState, SourceEnd, Space,
 };
 use crate::{
   ArgumentSourceRef, Extensions, FieldRequest, Leaf, Limits, Owned, SourceField, Values,
@@ -4178,7 +4178,7 @@ fn pending_source_open_and_terminal_states_release_leases_immediately() {
 
 const ROUNDS_SDL: &str = "\
   type Query { rows: [Row] slow: String big: [Item!] } \
-  type Row { now: Int later: Int fails: String! } \
+  type Row { now: Int later: Int fails: String! refused(x: Int!): String! } \
   type Item { a: String! b: String } \
   type Mutation { a: Strict b: Row } \
   type Strict { later: Int! } \
@@ -4404,6 +4404,43 @@ fn a_round_ends_behind_its_abandonments() {
     ]
   );
   assert!(rounds.names().is_empty());
+}
+
+#[test]
+fn a_refused_argument_ends_the_round_behind_its_abandonments() {
+  let mut rounds = Rounds::new();
+  let op = rounds.open("{ rows { later refused } }", 3, 256);
+  assert_eq!(rounds.session.poll_resolve(&mut rounds.resolver, 128), 4);
+  assert_eq!(rounds.names(), ["later", "later", "later"]);
+  let later = rounds.resolver.gathered.clone();
+  assert_eq!(
+    rounds.take_actions(),
+    [
+      SessionAction::Abandon(later[0].1),
+      SessionAction::Abandon(later[1].1),
+      SessionAction::Abandon(later[2].1),
+      SessionAction::RoundOver(op),
+    ]
+  );
+  assert!(rounds.names().is_empty());
+  assert!(!rounds.session.has_ready_work());
+  assert!(rounds.session.has_ready_output());
+
+  // The refusal alone in the next turn lends nothing, abandons its sibling, and ends the round.
+  let mut rounds = Rounds::new();
+  let op = rounds.open("{ rows { later refused } }", 1, 256);
+  assert_eq!(rounds.pass(2), (2, Vec::new()));
+  assert_eq!(rounds.names(), ["later"]);
+  assert!(rounds.session.has_ready_work());
+  let later = rounds.resolver.gathered[0].1;
+  assert_eq!(rounds.session.poll_resolve(&mut rounds.resolver, 128), 0);
+  assert_eq!(
+    rounds.take_actions(),
+    [SessionAction::Abandon(later), SessionAction::RoundOver(op)]
+  );
+  assert!(rounds.names().is_empty());
+  assert!(!rounds.session.has_ready_work());
+  assert!(rounds.session.has_ready_output());
 }
 
 #[test]
@@ -4831,10 +4868,22 @@ impl Walk {
     for op in over {
       self.send(op, &mut sent);
     }
-    assert!(
-      self.resolver.gathered.is_empty() || self.session.has_ready_work(),
-      "there is no ready work, and something is gathered that nobody will send"
-    );
+    for &(op, _, _) in &self.resolver.gathered {
+      let has_work = self.session.slots.get(op).is_some()
+        && match &self.session.ops[op.index() as usize] {
+          SlotState::Open(active) => match active.state {
+            OpState::Executing | OpState::Streaming { .. } => {
+              active.executor.has_ready_resolve(active.queued_abandoned)
+            }
+            _ => false,
+          },
+          SlotState::Empty | SlotState::Reserved(_) => false,
+        };
+      assert!(
+        has_work,
+        "an operation has no ready work, and something of it is gathered that nobody will send"
+      );
+    }
   }
 
   /// Sends what is gathered of `op`, in one call for each field.
