@@ -23,6 +23,12 @@
 //! are told apart by their types, so `Cmp<Int>` and `Cmp<String>` are two, and an unresolved one is
 //! compared with nothing.
 //!
+//! A member that is a union gives its own members, under its arguments, and so on down. So a union
+//! with such a member is compared flattened: a member that gives a type an earlier one gives is a
+//! duplicate, reported once and named by the first such type, a union that two of them give being
+//! the type itself. A union that contains itself is never flattened: as a member it is a type like
+//! another, and its own members are compared with nothing when one of them is a union.
+//!
 //! Then its roots, each entry, in order, whose type is a named type of an interface that is not
 //! the definition itself, and of a marker when the definition is no object and no interface, the
 //! first of its type: `implements I & I` checks `I` once. What an entry names besides is another
@@ -83,10 +89,12 @@
 //! `smear::schema::duplicate-union-member`, at the occurrence, labelled at the two, at most one of
 //! each for an occurrence. `Either<User, User>` of `union Either<A, B> = A | B` is one. An open
 //! occurrence is judged too: `Pair<X, X>` inside a definition of `X` has two entries of one type
-//! whatever `X` stands for. A written duplicate was reported where it is written, and is not
-//! again. Each type is judged once, its two nullnesses sharing one verdict, and a verdict a limit
-//! stopped is `resource-limit` at each occurrence of it, but where the same kind of limit was said
-//! already, at an entry a definition's check stopped at for that limit among them.
+//! whatever `X` stands for. Members one of which is a union there are compared flattened, whether
+//! the definition writes the union or an argument gives it. A written duplicate was reported where
+//! it is written, and is not again. Each type is judged once, its two nullnesses sharing one
+//! verdict, and a verdict a limit stopped is `resource-limit` at each occurrence of it, but where
+//! the same kind of limit was said already, at an entry a definition's check stopped at for that
+//! limit among them.
 //!
 //! # What an instantiation makes required
 //!
@@ -98,6 +106,10 @@
 //! `Page` of `type Page<T = Int!>`, whose default makes it so. Each type is judged once, a step
 //! for each such argument it looks at, and one a limit stopped is `resource-limit` at each
 //! occurrence of it.
+//!
+//! What an occurrence of a type alias makes is judged at it, as a written instantiation is, once
+//! for each check: for the first instantiation it makes with an argument made required, for the
+//! first with two entries of one type, and for the first with two members.
 //!
 //! # Derived instantiations
 //!
@@ -124,7 +136,8 @@
 //! interface looked at, and each argument of it or of the field that implements it; each pair of
 //! types the relation looks at, one answered before included,
 //! and each entry, bound and member it looks at to answer one; each distinct written entry and
-//! member a verdict reads; each argument a field adds that a written or a derived instantiation's
+//! member a verdict reads; each member looked at to flatten a union, once for each union type
+//! asked about; each argument a field adds that a written or a derived instantiation's
 //! type is read for, once for each type; and each node of a type rebuilt under an entry's
 //! arguments, a rebuild remembered by the type and the arguments' named type costing nothing
 //! more. A listed
@@ -159,11 +172,15 @@ use super::{
   id::{ApplicationId, DefId, MemberId, PackageId, PoolRange, Sym, TyId, TypeExprId, dense},
   instantiate::{binding, own_package},
   model::{
-    Applied, DefKind, ModelBuilder, Occurrence, Resolution, Shape, TypeParamRef, Written,
-    WrittenParam,
+    Applied, DefKind, ModelBuilder, NamedTy, Occurrence, Resolution, Shape, TyKind, TypeParamRef,
+    Written, WrittenParam,
   },
+  positions::{AliasUse, Derived, Expanded, Expansions, PathName, PathType, PathUse},
   source::SourceMap,
-  types::{Counter, Limit, Spent, Stop, Types},
+  types::{
+    Counter, Limit, Spent, Stop, Types,
+    unions::{Flattened, Repeat},
+  },
 };
 
 use subtype::{Alternative, Answer, Frame, TyPair};
@@ -176,8 +193,8 @@ mod subtype;
 /// `reporter`: that no two of its `implements` entries, nor of a union's members, are one type, as
 /// written or under the type arguments of an instantiation the program writes or derives; that it
 /// implements what the interfaces it implements implement; and that an object or an interface
-/// declares their fields, with their arguments. The closure of derived instantiations is read from
-/// `types`, where coercion left it, and dropped.
+/// declares their fields, with their arguments. The closure of derived instantiations, and what the
+/// occurrences of type aliases make, are read from `types`, where coercion left them, and dropped.
 pub(crate) fn implement(
   declarations: &Declarations<'_, '_>,
   sources: &SourceMap,
@@ -193,6 +210,9 @@ pub(crate) fn implement(
   // `core`'s `@deprecated`, by its definition: a root package's own replaces it and keeps its id.
   let deprecated = binding(declarations, builder, CORE, DIRECTIVE, b"deprecated");
   let steps = Counter::new(types.limits().max_implementation_steps());
+  let expansions = core::mem::take(&mut types.expansions);
+  let path_types = core::mem::take(&mut types.path_types);
+  let path_uses = core::mem::take(&mut types.path_uses);
   let mut implementing = Implementing {
     builder,
     reporter,
@@ -208,6 +228,7 @@ pub(crate) fn implement(
     pairs: BTreeMap::new(),
     frames: Vec::new(),
     alternatives: Vec::new(),
+    all_pairs: Vec::new(),
     entries: Vec::new(),
     members: Vec::new(),
     twice: Vec::new(),
@@ -225,6 +246,9 @@ pub(crate) fn implement(
     verdicts: BTreeMap::new(),
     latent: Vec::new(),
     made: BTreeMap::new(),
+    expansions,
+    path_types,
+    path_uses,
   };
   implementing.definitions();
   implementing.occurrences();
@@ -341,6 +365,25 @@ struct Duplicate {
   ty: TyId,
 }
 
+/// The two items of a list of an instantiation an occurrence of a type alias makes that are one
+/// type there, or the stop that left their comparison unknown.
+type Met = Result<Twin, Stop>;
+
+/// The walks of what the occurrences of type aliases make, one for each check, so that the first
+/// failure of one hides none of another: each finds the first instantiation that fails its check,
+/// by its definition.
+struct Walks {
+  /// Of the arguments an instantiation makes required.
+  required: Derived<(DefId, Made)>,
+  /// Of two entries of one type.
+  entries: Derived<(DefId, Met)>,
+  /// Of two members of one type.
+  members: Derived<(DefId, Met)>,
+  /// Whether something an occurrence read so far makes failed, or was stopped: until then, no
+  /// occurrence has anything to report.
+  failed: bool,
+}
+
 /// What the phase keeps from one definition to the next, beside the type services, whose rebuild
 /// it pays for from its own budget.
 struct Implementing<'p> {
@@ -371,6 +414,8 @@ struct Implementing<'p> {
   frames: Vec<Frame>,
   /// The alternatives of the frames on the stack, each frame's a run.
   alternatives: Vec<Alternative>,
+  /// The pairs of the alternatives that ask about a union whole, each one's a run.
+  all_pairs: Vec<TyPair>,
   /// The definition being checked's own entries whose types resolved, in order, each with its
   /// type.
   entries: Vec<(TypeExprId, TyId)>,
@@ -413,6 +458,12 @@ struct Implementing<'p> {
   /// Each type an occurrence of a definition with latent arguments has, with what it makes
   /// required.
   made: BTreeMap<TyId, Made>,
+  /// What the occurrences of type aliases supplied packages write make.
+  expansions: Expansions,
+  /// The instantiations bare paths make, as coercion read them.
+  path_types: Vec<PathType>,
+  /// Those paths.
+  path_uses: Vec<PathUse>,
 }
 
 impl Implementing<'_> {
@@ -457,8 +508,23 @@ impl Implementing<'_> {
   }
 
   /// Reports each item of `def`'s list `list`, as gathered, whose type an earlier item has: at
-  /// it, with a label at the first of that type.
+  /// it, with a label at the first of that type. A union one of whose members is a union is read
+  /// flattened.
   fn written_duplicates(&mut self, def: DefId, list: List) {
+    if matches!(list, List::Members)
+      && let Some(nested) = self.nested(&self.members)
+    {
+      if let Err(stop) = self.flattened_duplicates(def)
+        && let Some(at) = self.located(nested)
+      {
+        let subject = format!(
+          "the members of the union `{}`",
+          Excerpt(self.builder.def_name(def))
+        );
+        self.report_limit(at, &subject, stop);
+      }
+      return;
+    }
     self.twice.clear();
     let items: &[(TypeExprId, TyId)] = match list {
       List::Implements => &self.entries,
@@ -482,6 +548,45 @@ impl Implementing<'_> {
       };
       self.report_written(def, list, later, first, ty);
     }
+  }
+
+  /// The first of `items`, members of a union, each with its type, whose type is a union's.
+  fn nested(&self, items: &[(TypeExprId, TyId)]) -> Option<TypeExprId> {
+    items
+      .iter()
+      .find(|&&(_, ty): &&(TypeExprId, TyId)| {
+        matches!(
+          self.builder.ty_shape(ty),
+          Some(Shape::Named(named)) if self.builder.def_kind(named) == Some(DefKind::Union)
+        )
+      })
+      .map(|&(item, _): &(TypeExprId, TyId)| item)
+  }
+
+  /// Reports each member of the union `def` that gives a type an earlier one gives, once, for the
+  /// first such type: `Err` when a limit stopped its flattening.
+  fn flattened_duplicates(&mut self, def: DefId) -> Result<(), Stop> {
+    let flat = self
+      .types
+      .flat(self.builder, &mut self.steps, Flattened::Def(def))?;
+    let mut last: Option<u32> = None;
+    for at in 0..self.types.flat_repeats(flat).len() {
+      let Some(&Repeat { ty, first, later }) = self.types.flat_repeats(flat).get(at) else {
+        break;
+      };
+      // One member's repeats are together.
+      if last.replace(later) == Some(later) {
+        continue;
+      }
+      let member = |place: u32| {
+        let members = self.builder.def_union_members(def);
+        members.get(place as usize).copied()
+      };
+      if let (Some(first), Some(later)) = (member(first), member(later)) {
+        self.report_written(def, List::Members, later, first, ty);
+      }
+    }
+    Ok(())
   }
 
   /// Checks `def`, of the kind `kind`, whose own entries are gathered, against each of its roots in
@@ -538,6 +643,7 @@ impl Implementing<'_> {
         continue;
       };
       if interface == def
+        || self.builder.ty_non_null(ty)
         || self.builder.def_kind(interface) != Some(DefKind::Interface)
         || (!wide && !self.builder.def_marker(interface))
       {
@@ -600,6 +706,7 @@ impl Implementing<'_> {
           continue;
         };
         if interface == root.def
+          || self.builder.ty_non_null(needed)
           || self.builder.def_kind(interface) != Some(DefKind::Interface)
           || (!wide && !self.builder.def_marker(interface))
           || self.reached.contains(&needed)
@@ -737,10 +844,11 @@ impl Implementing<'_> {
     }
     let written = self.builder.member_ty(argument)?;
     let occurrence = self.builder.occurrence(written)?;
-    if occurrence.non_null {
+    let ty = occurrence.ty?;
+    if occurrence.non_null || self.builder.ty_non_null(ty) {
       return None;
     }
-    match self.builder.ty_shape(occurrence.ty?)? {
+    match self.builder.ty_shape(ty)? {
       Shape::Param(TypeParamRef { def: owner, index }) if owner == def => Some(index),
       _ => None,
     }
@@ -788,7 +896,12 @@ impl Implementing<'_> {
       .builder
       .member_ty(argument)
       .and_then(|written: TypeExprId| self.builder.occurrence(written))
-      .is_some_and(|occurrence: Occurrence<'_>| occurrence.non_null);
+      .is_some_and(|occurrence: Occurrence<'_>| {
+        occurrence.non_null
+          || occurrence
+            .ty
+            .is_some_and(|ty: TyId| self.builder.ty_non_null(ty))
+      });
     non_null && self.builder.member_default(argument).is_none()
   }
 
@@ -897,31 +1010,175 @@ impl Implementing<'_> {
 
   /// Compares the entries and members of every instantiation the program writes of a listed
   /// definition under its arguments, every type occurrence in id order: one verdict for each type,
-  /// both nullnesses sharing it, made the first time it is asked and kept.
+  /// both nullnesses sharing it, made the first time it is asked and kept. The types that bare
+  /// paths write follow, each at its path.
   fn occurrences(&mut self) {
+    let mut walks = Walks {
+      required: self.expansions.walk(),
+      entries: self.expansions.walk(),
+      members: self.expansions.walk(),
+      failed: false,
+    };
     for index in 0..self.builder.type_expr_count() {
-      self.occurrence(TypeExprId::new(index));
+      self.occurrence(TypeExprId::new(index), &mut walks);
+    }
+    for index in 0..self.path_types.len() {
+      if let Some(&PathType { def, ty, .. }) = self.path_types.get(index) {
+        self.judge_made(ty, def, &mut walks);
+      }
+    }
+    for index in 0..self.path_uses.len() {
+      let Some(&PathUse { at, ty, names }) = self.path_uses.get(index) else {
+        break;
+      };
+      match names {
+        PathName::Named(def) => self.check_occurrence_ty(at, ty, def),
+        PathName::Alias(alias) => {
+          let of = AliasUse {
+            alias,
+            ty,
+            written: 0,
+          };
+          self.report_failed(of, at, &mut walks);
+        }
+      }
     }
   }
 
   /// Compares, when `id` is an occurrence of a listed definition whose type is that definition's,
   /// its entries and its members under that type's arguments, and reports at it: two entries, or
   /// two members, of one type, at most one report of each; or a stop, unless the occurrence is an
-  /// entry a definition's check stopped at, which reported it.
-  fn occurrence(&mut self, id: TypeExprId) {
-    let Some((written, ty, at)) = self
-      .builder
-      .occurrence(id)
-      .map(|occurrence: Occurrence<'_>| (occurrence.written, occurrence.ty, occurrence.location))
+  /// entry a definition's check stopped at, which reported it. An occurrence of a type alias is
+  /// judged so for what it makes.
+  fn occurrence(&mut self, id: TypeExprId, walks: &mut Walks) {
+    let Some((written, ty, at, args)) =
+      self
+        .builder
+        .occurrence(id)
+        .map(|occurrence: Occurrence<'_>| {
+          (
+            occurrence.written,
+            occurrence.ty,
+            occurrence.location,
+            dense(occurrence.args.len()),
+          )
+        })
     else {
       return;
     };
-    let (Written::Named(def), Some(ty)) = (written, ty) else {
+    let Some(ty) = ty else {
       return;
     };
-    if !matches!(self.builder.ty_shape(ty), Some(Shape::Named(named)) if named == def) {
+    match written {
+      Written::Named(def) => {
+        if !matches!(self.builder.ty_shape(ty), Some(Shape::Named(named)) if named == def) {
+          return;
+        }
+        self.check_occurrence_ty(at, ty, def);
+      }
+      Written::Alias(alias) => {
+        let of = AliasUse {
+          alias,
+          ty,
+          written: args,
+        };
+        self.check_expansion(id, of, at, walks);
+      }
+      Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+    }
+  }
+
+  /// Judges each instantiation that `id`, the occurrence `of` of a type alias, is the first to
+  /// make, open or closed, as one an occurrence writes, and reports at it, `at` being where it is
+  /// written, the first of those it makes that fails, for each check on its own: an argument made
+  /// required, two entries of one type, and two members.
+  fn check_expansion(&mut self, id: TypeExprId, of: AliasUse, at: Location, walks: &mut Walks) {
+    for made in self.expansions.first_at(id) {
+      let Some(Expanded { def, ty, .. }) = self.expansions.get(made) else {
+        break;
+      };
+      self.judge_made(ty, def, walks);
+    }
+    self.report_failed(of, at, walks);
+  }
+
+  /// Judges `ty`, an instantiation of `def` that an occurrence of a type alias or a bare path
+  /// makes, and notes in `walks` when a check of it fails.
+  fn judge_made(&mut self, ty: TyId, def: DefId, walks: &mut Walks) {
+    walks.failed |= !matches!(self.made_by(ty, def), Made::Nothing);
+    if let Some(listed) = self.listed(def) {
+      walks.failed |= !matches!(
+        self.verdict(ty, def, listed),
+        Verdict::Compared(Comparison {
+          entries: None,
+          members: None
+        })
+      );
+    }
+  }
+
+  /// Reports at `at`, where the occurrence `of` of a type alias is written, the first of the
+  /// instantiations it makes that fails, for each check on its own.
+  fn report_failed(&mut self, of: AliasUse, at: Location, walks: &mut Walks) {
+    if !walks.failed {
       return;
     }
+    // Each instantiation it makes was judged here, or at the occurrence before it that makes it
+    // first.
+    let model = self.builder.so_far();
+    let required = walks.required.expansion(model, of, |made: TyId| {
+      let TyKind::Named(NamedTy { def, .. }) = model.ty(made).kind() else {
+        return None;
+      };
+      let verdict = *self.made.get(&made)?;
+      (!matches!(verdict, Made::Nothing)).then_some((def, verdict))
+    });
+    let entries = self.first_met(&mut walks.entries, of, List::Implements);
+    let members = self.first_met(&mut walks.members, of, List::Members);
+    if let Some((_, (def, made))) = required {
+      self.report_made(at, def, made);
+    }
+    for (list, met) in [(List::Implements, entries), (List::Members, members)] {
+      match met {
+        Some((def, Ok(Twin { earlier, later }))) => {
+          self.report_meeting(at, def, list, earlier, later);
+        }
+        // Said once for each kind at the occurrence, whichever list's walk meets it first.
+        Some((def, Err(stop))) => self.report_uncompared(at, def, stop),
+        None => {}
+      }
+    }
+  }
+
+  /// The definition of the first instantiation the occurrence `of` makes two of whose items of the
+  /// list `list` are one type under its arguments, or whose comparison a limit stopped, with what
+  /// the comparison came to: read off the verdicts made where each is first made.
+  fn first_met(
+    &self,
+    walk: &mut Derived<(DefId, Met)>,
+    of: AliasUse,
+    list: List,
+  ) -> Option<(DefId, Met)> {
+    let model = self.builder.so_far();
+    let first = walk.expansion(model, of, |made: TyId| {
+      let TyKind::Named(NamedTy { def, .. }) = model.ty(made).kind() else {
+        return None;
+      };
+      let met: Met = match *self.verdicts.get(&made)? {
+        Verdict::Compared(Comparison { entries, members }) => Ok(match list {
+          List::Implements => entries?,
+          List::Members => members?,
+        }),
+        Verdict::Stopped(stop) => Err(stop),
+      };
+      Some((def, met))
+    });
+    first.map(|(_, found): (TyId, (DefId, Met))| found)
+  }
+
+  /// Checks `ty`, an instantiation of `def` reached at `at`, for latent required arguments and
+  /// duplicate `implements` entries or union members.
+  fn check_occurrence_ty(&mut self, at: Location, ty: TyId, def: DefId) {
     self.required_by(at, ty, def);
     let Some(listed) = self.listed(def) else {
       return;
@@ -970,6 +1227,12 @@ impl Implementing<'_> {
         found
       }
     };
+    self.report_made(at, def, made);
+  }
+
+  /// Reports, at `at`, an occurrence of an instantiation of `def`, or of a type alias that makes
+  /// one, what `made` says the instantiation makes required, or the stop that left it unknown.
+  fn report_made(&mut self, at: Location, def: DefId, made: Made) {
     match made {
       Made::Nothing => {}
       Made::Required(index) => self.report_made_required(at, index),
@@ -1135,9 +1398,9 @@ impl Implementing<'_> {
     let verdict = match self.verdicts.get(&nullable).copied() {
       Some(known) => known,
       None => {
-        let made = match self.meeting(nullable, def, listed.entries) {
+        let made = match self.meeting(nullable, def, List::Implements, listed.entries) {
           Err(stop) => Verdict::Stopped(stop),
-          Ok(entries) => match self.meeting(nullable, def, listed.members) {
+          Ok(entries) => match self.meeting(nullable, def, List::Members, listed.members) {
             Err(stop) => Verdict::Stopped(stop),
             Ok(members) => Verdict::Compared(Comparison { entries, members }),
           },
@@ -1150,10 +1413,17 @@ impl Implementing<'_> {
     verdict
   }
 
-  /// The first two of the run `run` of `distinct`, each under the arguments of `ty`, a named type
-  /// of `def`, that are one type, the earlier first: each item a step, and its rebuild the
-  /// phase's. One that cannot be rebuilt there is compared with nothing.
-  fn meeting(&mut self, ty: TyId, def: DefId, run: PoolRange) -> Result<Option<Twin>, Stop> {
+  /// The first two of the run `run` of `distinct`, items of `def`'s list `list`, each under the
+  /// arguments of `ty`, a named type of `def`, that are one type, the earlier first: each item a
+  /// step, and its rebuild the phase's. One that cannot be rebuilt there is compared with nothing.
+  /// Members one of which is a union there are compared flattened.
+  fn meeting(
+    &mut self,
+    ty: TyId,
+    def: DefId,
+    list: List,
+    run: PoolRange,
+  ) -> Result<Option<Twin>, Stop> {
     self.under.clear();
     for at in run.start..run.end {
       if !self.steps.charge(1) {
@@ -1165,6 +1435,9 @@ impl Implementing<'_> {
       if let Some(made) = self.rebuilt(written, ty, def)? {
         self.under.push((item, made));
       }
+    }
+    if matches!(list, List::Members) && self.nested(&self.under).is_some() {
+      return self.flattened_meeting(ty, def);
     }
     let items: &[(TypeExprId, TyId)] = &self.under;
     let mut seen: Duplicates<TyId> = Duplicates::over(items.len(), |at: usize| {
@@ -1185,8 +1458,38 @@ impl Implementing<'_> {
     Ok(None)
   }
 
-  /// Reports `later`, an item of `def`'s list `list` of the type `ty`, which `first`, an earlier
-  /// one, has.
+  /// The first member of the union `def` that gives a type an earlier one gives under the arguments
+  /// of `ty`, a type of it, with that earlier one: but none that repeats a type as `def` writes it,
+  /// which is the definition's own mistake, reported there.
+  fn flattened_meeting(&mut self, ty: TyId, def: DefId) -> Result<Option<Twin>, Stop> {
+    let written = self
+      .types
+      .flat(self.builder, &mut self.steps, Flattened::Def(def))?;
+    let here = self
+      .types
+      .flat(self.builder, &mut self.steps, Flattened::Ty(ty))?;
+    let written = self.types.flat_repeats(written);
+    let found = self
+      .types
+      .flat_repeats(here)
+      .iter()
+      .find(|repeat: &&Repeat| {
+        // Repeats are in the order of their later members.
+        written
+          .binary_search_by_key(&repeat.later, |own: &Repeat| own.later)
+          .is_err()
+      });
+    let members = self.builder.def_union_members(def);
+    Ok(found.and_then(|repeat: &Repeat| {
+      Some(Twin {
+        earlier: *members.get(repeat.first as usize)?,
+        later: *members.get(repeat.later as usize)?,
+      })
+    }))
+  }
+
+  /// Reports `later`, an item of `def`'s list `list` that is of the type `ty`, or a union that gives
+  /// it, as `first`, an earlier one, is or does.
   fn report_written(
     &mut self,
     def: DefId,
@@ -1199,7 +1502,7 @@ impl Implementing<'_> {
       return;
     };
     let owner = Excerpt(self.builder.def_name(def));
-    let named = Excerpt(type_name(self.builder, ty));
+    let named = spelled(self.builder, ty);
     let (code, message, title, label) = match list {
       List::Implements => (
         schema::DUPLICATE_IMPLEMENTS_INTERFACE,
@@ -1581,6 +1884,36 @@ fn own_items(
     }
     into.push((item, ty));
   }
+}
+
+/// The most lists [`spelled`] writes.
+const MAX_LISTS: usize = 8;
+
+/// `ty`, an entry's or a member's type, as a message names it: an excerpt of its name, inside the
+/// lists that hold it, each with the `!` of what it holds, as `[[User!]]`. Past `MAX_LISTS` lists,
+/// what they hold is left out.
+fn spelled(builder: &ModelBuilder, ty: TyId) -> String {
+  let mut open = String::new();
+  let mut close: Vec<&'static str> = Vec::new();
+  let mut at = ty;
+  while let Some(Shape::List(element)) = builder.ty_shape(at) {
+    if close.len() == MAX_LISTS {
+      return format!("{open}…{}", close.concat());
+    }
+    open.push('[');
+    let end = if builder.ty_non_null(element) {
+      "!]"
+    } else {
+      "]"
+    };
+    close.insert(0, end);
+    at = element;
+  }
+  format!(
+    "{open}{}{}",
+    Excerpt(type_name(builder, at)),
+    close.concat()
+  )
 }
 
 /// The name an entry or a member of the type `ty` is written with: its definition's, or its type

@@ -9,14 +9,15 @@
 
 use smear::{
   analysis::graphqlx::{
-    Application, ApplicationArgument, ApplicationId, Builtins, CanonicalName, Collection,
-    Contribution, Contributions, Def, DefId, DefKind, Description, DirectiveLocation, EnumValueRef,
-    Extern, Externs, FloatValue, IntPrimitive, IntValue, IntegerProvider, Layout, Limits, Literal,
-    LiteralKind, Member, MemberId, MemberKind, Model, Module, ModuleId, ModuleKind, NamedTy,
-    NamedTypeExpr, Namespace, ObjectEntry, Options, Origin, Package, PackageId, PackageInfo,
-    PackageKind, Path, PathRoot, Primitive, Resolution, Root, RootOperation, Schema, SourceId, Sym,
-    Tier, Ty, TyId, TyKind, TypeBound, TypeExpr, TypeExprId, TypeExprKind, TypeParam, TypeParamRef,
-    TypeParams, Value, ValueId, ValueKind, analyze, test_support::ModelBuilder,
+    AliasTypeExpr, Application, ApplicationArgument, ApplicationId, Builtins, CanonicalName,
+    Collection, Contribution, Contributions, Def, DefId, DefKind, Description, DirectiveLocation,
+    EnumValueRef, Extern, Externs, FloatValue, IntPrimitive, IntValue, IntegerProvider, Layout,
+    Limits, Literal, LiteralKind, Member, MemberId, MemberKind, Model, Module, ModuleId,
+    ModuleKind, NamedTy, NamedTypeExpr, Namespace, ObjectEntry, Options, Origin, Package,
+    PackageId, PackageInfo, PackageKind, Path, PathRoot, Primitive, Resolution, Root,
+    RootOperation, Schema, SourceId, Sym, Tier, Ty, TyId, TyKind, TypeBound, TypeExpr, TypeExprId,
+    TypeExprKind, TypeParam, TypeParamRef, TypeParams, Value, ValueId, ValueKind, analyze,
+    test_support::ModelBuilder,
   },
   diagnostic::Location,
   lexer::tokora::SimpleSpan,
@@ -2383,6 +2384,7 @@ const _: () = {
   let _ = assert_send_sync::<FloatValue<'static>>;
   let _ = assert_send_sync::<Literal<'static>>;
   let _ = assert_send_sync::<NamedTypeExpr<'static>>;
+  let _ = assert_send_sync::<AliasTypeExpr<'static>>;
   let _ = assert_send_sync::<NamedTy<'static>>;
   let _ = assert_send_sync::<TypeParamRef>;
   let _ = assert_send_sync::<EnumValueRef>;

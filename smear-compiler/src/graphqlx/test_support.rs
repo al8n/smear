@@ -51,8 +51,8 @@ pub fn conclude<V: Visitor + ?Sized>(model: Model, limits: &Limits, rules: &mut 
 /// test reads.
 pub const RULES: &[(&str, &[Code])] = Rules::TABLE;
 
-/// How many members, type occurrences, values and applications `model` holds: the lengths of the
-/// four tables whose ids the public model answers no whole range of, for the tests that check a
+/// How many members, type occurrences, values, applications and types `model` holds: the lengths of
+/// the five tables whose ids the public model answers no whole range of, for the tests that check a
 /// walk reaches every row of each.
 pub fn counts(model: &Model) -> Counts {
   model.counts()
@@ -65,10 +65,44 @@ pub fn text_len(model: &Model) -> usize {
   model.text_len()
 }
 
+/// How many integer records `model`'s integer table holds.
+pub fn int_count(model: &Model) -> usize {
+  model.int_count()
+}
+
+/// How many bytes `model`'s integer magnitude pool holds.
+pub fn magnitudes_len(model: &Model) -> usize {
+  model.magnitudes_len()
+}
+
+/// What an analysis spent of the budgets coercion charges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Spent {
+  /// Of `Limits::max_value_steps`.
+  pub value_steps: u32,
+  /// Of `Limits::max_expression_steps`.
+  pub expression_steps: u32,
+  /// Of `Limits::max_values`, what lowering read included.
+  pub values: u32,
+}
+
+/// How many turns the loops of coercion that count, evaluate, decode and search values made: what
+/// was done, whatever was paid for it. For the tests that hold it to a multiple of what a program
+/// writes. Zero for an analysis no phase ran for.
+pub fn work(analysis: &Analysis) -> u64 {
+  analysis.work
+}
+
+/// What `analysis` spent of the budgets coercion charges. Nothing for an analysis no phase ran for.
+pub fn spent(analysis: &Analysis) -> Spent {
+  analysis.spent
+}
+
 /// The definitions that grow by the graph [`UnboundedInstantiation`] builds in its `begin` over
 /// the finished `model`, whose files `sources` holds, in id order: empty when that graph cannot be
 /// numbered. For the test that holds the rule and `Def::grows`, which the analysis reads off the
-/// same graph once instantiation has typed every occurrence, to one answer.
+/// same graph once instantiation has typed every occurrence, to one answer: a definition that grows
+/// only through a type a value writes is not among these.
 pub fn grown_by_the_rule(model: &Model, sources: &SourceMap) -> Vec<DefId> {
   match UnboundedInstantiation::graph(model, sources) {
     Ok(grown) => grown.defs,

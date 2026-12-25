@@ -450,7 +450,7 @@ fn what_takes_no_value_keeps_its_literal_and_says_nothing() {
   // and a generic input's fields. An application whose type arguments are closed is coerced under
   // them, which `analysis_type_arguments.rs` tells.
   let text = "directive @d<T>(v: T) on OBJECT\ntype Q<T> @d<T>(v: \"x\") {\n  f: Int\n}\n\
-              input I<T> {\n  x: T = 1\n  l: [T] = [1]\n}\n";
+              input I<T = Int> {\n  x: T = 1\n  l: [T] = [1]\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   assert!(clean(&analysis), "{:#?}", analysis.diagnostics());
   let model = analysis.model();
@@ -1373,7 +1373,8 @@ fn a_defaults_prefix_is_reported_once_whoever_asks_first() {
 #[test]
 fn a_path_read_both_ways_reports_a_failure_both_meet_once() {
   const UNRESOLVED: &str = "smear::graphqlx::unresolved-path";
-  let generic = "input In<T> {\n  v: T = Missing::RED\n}\nenum Color {\n  RED\n}\n";
+  let generic =
+    "scalar Any\ninput In<T = Any> {\n  v: T = Missing::RED\n}\nenum Color {\n  RED\n}\n";
   for query in [
     "type Query {\n  a(i: In<Color>): Int\n  b(i: In<TypeRef>): Int\n}\n",
     "type Query {\n  b(i: In<TypeRef>): Int\n  a(i: In<Color>): Int\n}\n",
@@ -1389,7 +1390,7 @@ fn a_path_read_both_ways_reports_a_failure_both_meet_once() {
   }
 
   let text = "type Query {\n  a(i: In<Color>): Int\n  b(i: In<TypeRef>): Int\n}\n\
-              input In<T> {\n  v: T = m::RED\n}\nenum Color {\n  RED\n}\n\
+              scalar Any\ninput In<T = Any> {\n  v: T = m::RED\n}\nenum Color {\n  RED\n}\n\
               mod m {\n  enum Hue {\n    BLUE\n  }\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
@@ -1407,7 +1408,7 @@ fn a_path_read_both_ways_reports_a_failure_both_meet_once() {
 
   // Past two segments the prefix `a::b::c` is too long, and so is the whole path: one report,
   // over `a::b::c` when the prefix reads first, and over the whole path when the whole path does.
-  let long = "input In<T> {\n  v: T = a::b::c::RED\n}\nenum Color {\n  RED\n}\n";
+  let long = "scalar Any\ninput In<T = Any> {\n  v: T = a::b::c::RED\n}\nenum Color {\n  RED\n}\n";
   for (query, spanned) in [
     (
       "type Query {\n  a(i: In<Color>): Int\n  b(i: In<TypeRef>): Int\n}\n",
@@ -1734,7 +1735,7 @@ fn the_built_in_library_is_completed_whatever_the_limit() {
 fn an_ok_analysis_has_no_unresolved_value() {
   let text = "type Query {\n  x: Int\n}\nscalar Date\nenum Color {\n  RED\n}\n\
               directive @all(b: Boolean, l: [[Int]], s: [String!], d: Date) repeatable on OBJECT\n\
-              input I<T> {\n  a: Int = 1\n  b: [Int] = 2\n  c: f32 = 0x1p3\n  d: bytes = [1, 2]\n  \
+              input I<T = Int> {\n  a: Int = 1\n  b: [Int] = 2\n  c: f32 = 0x1p3\n  d: bytes = [1, 2]\n  \
               e: ID = 3\n  f: NonZeroI8 = -1\n  g: T = 1\n  h: Date = { x: [RED] }\n  \
               i: Color = RED\n  j: Float = 7\n  k: String = null\n  l: i16 = 0b11\n}\n\
               type Q @all(b: false, l: 1, s: \"x\", d: 1.5) @all(l: [[1], 2]) {\n  \

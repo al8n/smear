@@ -51,7 +51,7 @@ use super::{
 /// every id, which is the question to ask of two analyses of the same packages: [`analyze_with`]
 /// says when two parser layers answer equal ones. It is `PartialEq` and not `Eq` because a float
 /// value is compared as an `f64` is; no literal spells a NaN, so an analysis is equal to itself.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Analysis {
   model: Model,
   diagnostics: Diagnostics,
@@ -61,6 +61,24 @@ pub struct Analysis {
   limits: Limits,
   /// The options it was made under.
   options: Options,
+  /// The turns coercion's loops made: see `test_support::work`.
+  #[cfg(feature = "test-support")]
+  pub(crate) work: u64,
+  /// What coercion spent of its budgets: see `test_support::spent`.
+  #[cfg(feature = "test-support")]
+  pub(crate) spent: super::test_support::Spent,
+}
+
+// Written out, and not derived: what coercion counted of its own work is no part of an analysis, and
+// two that answer alike are equal whatever each took to make.
+impl PartialEq for Analysis {
+  fn eq(&self, other: &Self) -> bool {
+    self.model == other.model
+      && self.diagnostics == other.diagnostics
+      && self.sources == other.sources
+      && self.limits == other.limits
+      && self.options == other.options
+  }
 }
 
 impl Analysis {
@@ -337,7 +355,10 @@ impl Analysis {
 ///   parameter reaches itself, through what a copy of an instantiation needs, with a type argument
 ///   that wraps what it was given, on the graph
 ///   [`UnboundedInstantiation`](super::UnboundedInstantiation) builds,
-///   [`Def::grows`](super::Def::grows). It reports nothing.
+///   [`Def::grows`](super::Def::grows). It reports nothing. Then finds, once, what each union is:
+///   whether it contains itself, through its flattened members, which of its type parameters stand
+///   as members of it, and which positions its members refuse. It reports nothing either: the
+///   checks and the rules after it read it.
 /// - Makes every value, in the model's walk, each by the type expected where it stands, a
 ///   member's type for its default and an argument's for its value, with its `!`: `null` where it
 ///   is nullable; a list's elements each against its element, and any other value where a list is
@@ -368,8 +389,13 @@ impl Analysis {
 ///   with `@extern`, keeps any literal that is no collection literal and not `null` as written; an
 ///   element or a key written twice is `collection-literal` too, told by its coerced value, at the
 ///   later occurrence. `TypeRef` takes a path,
-///   resolved as a type where it is written, that names a definition of any kind. Any other scalar
-///   takes any literal, kept as written, and so does a type that still names a type parameter or
+///   resolved as a type where it is written, that names a definition of any kind. A union takes a
+///   value of one of its flattened members: the member the type written before it says; else the
+///   one it fits exactly, a literal by its own type, a list, a set or a map element by element, an
+///   object literal each object, a constant by the type it declares; else the one it fits by
+///   coercion. More than one at a step is `ambiguous-union-value`, at the value, with how to write
+///   each, and none does not fit, the members in the help; and no lone value stands for a list
+///   there. Any other scalar takes any literal, kept as written, and so does a type that still names a type parameter or
 ///   can take no value, with nothing said. A prefix, or a type value's path, that names nothing is the
 ///   resolver's to report, and one path read both ways that fails at one place for one reason is
 ///   reported once. A value
@@ -470,11 +496,13 @@ impl Analysis {
 ///   `smear::schema::duplicate-implements-interface`, and a union's member of the type an earlier
 ///   member has `smear::schema::duplicate-union-member`, each at the later, with a label at the
 ///   first, every later one reported. Two instantiations of one interface are two types, and an
-///   entry or a member that did not resolve is compared with nothing. Then each entry that names
-///   an interface other than the definition, a marker when the definition is no object and no
-///   interface, the first of its type, is checked: every interface that interface implements, its
-///   own entries read with the entry's type arguments in place of its type parameters, is one of
-///   the definition's entries too, compared as a type, or it is
+///   entry or a member that did not resolve is compared with nothing. A union one of whose members
+///   is a union is compared flattened: a member gives a type when it is of the type, or is a union
+///   one of whose flattened members is; and one that gives a type an earlier one gives is reported
+///   once. Then each entry that names an interface other than the definition, a marker when the
+///   definition is no object and no interface, the first of its type, is checked: every interface
+///   that interface implements, its own entries read with the entry's type arguments in place of
+///   its type parameters, is one of the definition's entries too, compared as a type, or it is
 ///   `smear::schema::missing-transitive-interface`, at the definition's entry, with a label at the
 ///   entry that implements it, once for each interface type missing; and what a missing interface
 ///   implements is owed too, each definition read once for the definition checked. What an entry
@@ -483,16 +511,17 @@ impl Analysis {
 ///   definition's own fields of its name, or else `smear::schema::missing-interface-field` at the
 ///   entry; of a type that is a subtype of the interface's field's under the entry's type
 ///   arguments, or else `smear::schema::invalid-interface-field-type` at its name, a subtype read
-///   as GraphQL's, a list of subtypes, a non-null form, a type that implements the interface or is
-///   a member of the union, and covariant in every type argument, a type parameter a subtype of
-///   itself and of its bounds alone; deprecated, by `core`'s `@deprecated` or the root package's
-///   own, only where the interface's is, or else `smear::schema::interface-field-not-deprecated`
-///   at its name; taking each argument of the interface's field, the first of its name, or else
+///   as GraphQL's, a list of subtypes, a non-null form, a type that implements the interface, a
+///   subtype of one of a union's members, or a union each of whose members is, and covariant in
+///   every type argument, a type parameter a subtype of itself and of its bounds alone; deprecated,
+///   by `core`'s `@deprecated` or the root package's own, only where the interface's is, or else
+///   `smear::schema::interface-field-not-deprecated` at its name; taking each argument of the
+///   interface's field, the first of its name, or else
 ///   `smear::schema::missing-interface-field-argument` at the field's name, of exactly its type
 ///   under the entry's type arguments, or else
 ///   `smear::schema::invalid-interface-field-argument-type` at the argument's name; and requiring
-///   no argument the interface's field does not declare, written non-null with no default, or
-///   else `smear::schema::unexpected-required-argument` at its name. Each entry and field of an
+///   no argument the interface's field does not declare, written non-null with no default, or else
+///   `smear::schema::unexpected-required-argument` at its name. Each entry and field of an
 ///   interface looked at, whoever wrote it, each argument of a field compared, each pair of types
 ///   compared and each entry, bound and member looked at to compare them, and each node of a type
 ///   read under type arguments, once for each type and arguments, is a step of
@@ -502,9 +531,10 @@ impl Analysis {
 ///   nothing more is said of the definition. Last, every type occurrence, in id order, of a
 ///   definition whose own entries or members name its type parameters, an occurrence inside a
 ///   generic definition included: its distinct written entries, and its distinct members, each
-///   read under the occurrence's type's arguments, a step each, two that are one type there are
-///   `duplicate-implements-interface` or `duplicate-union-member` at the occurrence, labelled at
-///   the two. Each type is judged once, both nullnesses sharing the verdict, and one a limit stops
+///   read under the occurrence's type's arguments, a step each, and flattened when one is a union
+///   there, two that are one type there are `duplicate-implements-interface` or
+///   `duplicate-union-member` at the occurrence, labelled at the two. Each type is judged once,
+///   both nullnesses sharing the verdict, and one a limit stops
 ///   is `resource-limit` at each occurrence of it, but at an entry whose definition's check
 ///   stopped there. With them, every type
 ///   occurrence of a definition one of whose fields adds an argument its interface's field does
@@ -609,27 +639,36 @@ impl Analysis {
 ///   and an input object with no field, its extensions' members counted, is
 ///   `empty-fields-definition`, `empty-union-members`, `empty-enum-values` or
 ///   `empty-input-fields`, at its name. A field whose type's base, under its lists, is an input
-///   object is `field-type-not-output-type`, and an argument, an input field or a directive's
-///   argument whose base is an object, an interface or a union is `argument-type-not-input-type`,
-///   `input-field-type-not-input-type` or `directive-argument-type-not-input-type`, at the base.
-///   A base that is a collection is judged by its complete type's arguments, through the
-///   collections and lists they hold, and the same code is at the deepest occurrence that writes
-///   the way to the one of the wrong kind, with a label at the default that fills a slot the
-///   occurrence leaves out. The same codes judge each instantiation the walk reaches, every written
-///   type occurrence and every directive application by its complete type arguments: a type
-///   parameter stands where its definition's members, union members, `implements` entries and
-///   applications put it, through lists and collections and wherever a definition it is passed to
-///   puts that definition's parameter, and the first argument that is not of the class each place
-///   it stands in takes is refused at the argument, or at the occurrence for one a default fills,
-///   with a label where the parameter stands; else what the slots the occurrence leaves to their
-///   defaults derive, and no occurrence writes, is judged so at the occurrence, and nothing when a
-///   slot it leaves out is filled from a default the rule refuses, which is reported where it is
-///   written.
+///   object, or a union with one among its flattened members, under lists and collections, is
+///   `field-type-not-output-type`, and an argument, an input field or a directive's argument whose
+///   base is an object, an interface or a union with one of them among its flattened members, under
+///   lists and collections, is `argument-type-not-input-type`, `input-field-type-not-input-type` or
+///   `directive-argument-type-not-input-type`, at the base. A base that is a collection is
+///   judged by its complete type's arguments, through the collections and lists they hold, and one
+///   that is a union by those a value of it holds, and the same code is at the deepest occurrence
+///   that writes the way to the one of the wrong kind, with a label at the default that fills a
+///   slot the occurrence leaves out. The same codes judge each instantiation the walk reaches,
+///   every written type occurrence and every directive application by its complete type arguments:
+///   a type parameter stands where its definition's members, union members, `implements` entries
+///   and applications put it, through lists, collections and unions and wherever a definition it is
+///   passed to puts that definition's parameter, and the first argument that is not of the class
+///   each place it stands in takes is refused at the argument, or at the occurrence for one a
+///   default fills, with a label where the parameter stands; else what the slots the occurrence
+///   leaves to their defaults derive, and no occurrence writes, is judged so at the occurrence, and
+///   nothing when a slot it leaves out is filled from a default the rule refuses, which is reported
+///   where it is written.
 ///   An `implements` entry of an object or an interface that names what is no interface, a type
 ///   parameter among them, is `implements-non-interface`, at the entry. An interface on a cycle
 ///   of `implements` entries, of any length, is `self-implementing-interface`, at its name. A
-///   union member that names a definition that is no object type is `union-member-not-object`, at
-///   the member; one that is a type parameter is not judged, nor is what an instantiation gives it.
+///   union's member is a type of any kind. One that is non-null, written with `!` or through an
+///   alias, is `union-member-non-null`, at the member; and so is an instantiation that gives a
+///   non-null type to a type parameter that is a member, or is passed on to one, at the argument,
+///   labelled where the parameter stands, and a collection's own definition that gives such a
+///   parameter its key or element, once, where it gives it. A union that is one of its own
+///   flattened members is `union-cycle`, once for each group of unions that contain one another, at
+///   the member that comes back to the group's least union. A union with a member no input position
+///   takes and one no output position takes, those that name a type parameter aside, is
+///   `mixed-union`, at the first member of the second side, labelled at one of the first.
 ///   An argument or an input field written non-null, with no default, that applies `core`'s
 ///   `@deprecated` is `deprecated-required-argument` or `deprecated-required-input-field`, at its
 ///   name, with a label at the `@deprecated`; and so is an instantiation that gives a non-null type
@@ -655,8 +694,8 @@ impl Analysis {
 ///   an extension of an input object is `one-of-on-input-object-extension`, at its path. Over every
 ///   input object of
 ///   the model, the draft's unbreakable-cycle algorithm: an ordinary input object is finite when
-///   what each field that is non-null and no list requires is, and a OneOf when one of its fields
-///   can be given a finite value; the input objects that are not are walked in id order, each field
+///   what each field that is non-null and no list requires is, and a OneOf, or a union, when one of
+///   its fields, or of its members, can be given a finite value; the input objects that are not are walked in id order, each field
 ///   in member order, and the field that closes a cycle is `circular-non-null-input-field`, or
 ///   `circular-one-of-input-field` when a nullable field of a OneOf is on it, at its name, once for
 ///   its input object. A generic input object requires what its type arguments must hold: a type
@@ -954,7 +993,9 @@ fn finish_with<'a>(
   );
   // The model's built-ins answer nothing until it is finished: `core`'s declarations do.
   let meanings = Meanings::declared(&declarations, &builder);
-  types::grow(&mut builder, &sources, meanings);
+  types::grow(&mut builder, &sources, meanings, &raw);
+  types::relate(&mut builder, &sources);
+  let heads_from = raw.heads_from;
   coerce::coerce(
     raw,
     &declarations,
@@ -963,32 +1004,52 @@ fn finish_with<'a>(
     &mut types,
     &mut builder,
     &mut reporter,
+    // The implementation check builds types of its own, and each type of the model is asked whether
+    // it has a default.
+    |types: &mut Types, builder: &mut ModelBuilder, reporter: &mut Reporter| {
+      if builder.arenas_overflowed() {
+        report_arena_limit(
+          false,
+          reporter,
+          Location::entire(sources.package_sources(ROOT).start()),
+        );
+      }
+      bind::bind(&declarations, &sources, builder);
+      implement::implement(&declarations, &sources, types, builder, reporter);
+    },
   );
-  if builder.arenas_overflowed() {
-    report_arena_limit(
-      false,
-      &mut reporter,
-      Location::entire(sources.package_sources(ROOT).start()),
-    );
-  }
-  bind::bind(&declarations, &sources, &mut builder);
-  implement::implement(
-    &declarations,
-    &sources,
-    &mut types,
-    &mut builder,
-    &mut reporter,
-  );
+  // After the last phase that reads or names an occurrence of a type a value writes by its place,
+  // and before the model is read as a finished one.
+  builder.settle_heads(heads_from);
   tiers::tiers(&declarations, &mut builder);
 
-  conclude(
-    builder.finish(),
-    sources,
-    reporter,
-    limits,
-    options,
-    &mut Rules::of(options),
+  metered(
+    conclude(
+      builder.finish(),
+      sources,
+      reporter,
+      limits,
+      options,
+      &mut Rules::of(options),
+    ),
+    &types,
   )
+}
+
+/// `analysis` with what `types` counted of the work and the budgets coercion spent.
+#[cfg(feature = "test-support")]
+fn metered(analysis: Analysis, types: &Types) -> Analysis {
+  Analysis {
+    work: types.work,
+    spent: types.spent,
+    ..analysis
+  }
+}
+
+/// `analysis`: nothing is counted in a build that ships.
+#[cfg(not(feature = "test-support"))]
+fn metered(analysis: Analysis, _types: &Types) -> Analysis {
+  analysis
 }
 
 /// Ends an analysis after a terminal name-arena refusal: reports the resource diagnostic, finishes
@@ -1014,6 +1075,10 @@ fn refuse_name_arena(
     sources,
     limits: *limits,
     options: *options,
+    #[cfg(feature = "test-support")]
+    work: 0,
+    #[cfg(feature = "test-support")]
+    spent: super::test_support::Spent::default(),
   }
 }
 
@@ -1255,6 +1320,10 @@ fn conclude<V: Visitor + ?Sized>(
     sources,
     limits: *limits,
     options: *options,
+    #[cfg(feature = "test-support")]
+    work: 0,
+    #[cfg(feature = "test-support")]
+    spent: super::test_support::Spent::default(),
   }
 }
 

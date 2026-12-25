@@ -1,26 +1,28 @@
 //! What a value can reach: which input objects a value of a type can hold, through which
-//! arguments and fields, over every package together, and so whether it can hold a `TypeRef`.
+//! arguments, fields and union members, over every package together, and so whether it can hold a `TypeRef`.
 //!
 //! `core`'s `TypeRef` names a definition, and only a directive's arguments may hold one: an input
 //! object one of whose fields is, under lists alone, a `TypeRef` may be reached from directives'
 //! arguments and from nothing an operation writes. [`Reach`] answers, for a type, the field of type
-//! `TypeRef` a value of it can hold, through lists, collections' arguments and input objects, each
-//! input object's arguments that a value of it holds ([`Positions::holds`]), which its input
-//! fields alone say: a directive applied to it, and that directive's arguments, are metadata,
+//! `TypeRef` a value of it can hold, through lists, collections' arguments, unions and input
+//! objects, each of their arguments that a value of it holds ([`Positions::holds`]), which an input
+//! object's fields and a union's members alone say: a directive applied to one, and that directive's arguments, are metadata,
 //! which no value holds. A scalar that is no collection hides its arguments, which no value of it
 //! holds. A `TypeRef` itself, or a list of it, answers nothing: where it stands is judged where it
 //! is written.
 //!
 //! # The graph
 //!
-//! Its nodes are every input object of the model, every package's, and each interned type the
-//! input objects' fields reach, each `TyId` once. An input object leads to the complete type of
-//! each of its fields, every contribution's, in member order; a list to its element; a collection
-//! to each argument; a named type of an input object to that input object, and to each argument a
-//! value of it holds. Nothing leads out of any other type. The input objects one of whose fields
+//! Its nodes are every input object and every union of the model, every package's, and each
+//! interned type they reach, each `TyId` once. An input object leads to the complete type of each
+//! of its fields, every contribution's, in member order; a union to each of its members' types; a
+//! list to its element; a collection to each argument; a named type of an input object or a union
+//! to that definition, and to each argument a value of it holds. Nothing leads out of any other
+//! type. A union that has `TypeRef` for a member is refused where the member is written, and is no
+//! seed. The input objects one of whose fields
 //! is, under lists alone, `TypeRef` are the seeds, each with the first such field in member order;
 //! a breadth-first walk back along the edges from them taints every node that reaches one, with
-//! the field of the node it was reached from. What is kept is each input object tainted, with its
+//! the field of the node it was reached from. What is kept is each definition tainted, with its
 //! field; the graph is dropped.
 //!
 //! # Why the whole program
@@ -29,12 +31,12 @@
 //! may hold `input Binding { type: TypeRef! }` and take it in a directive's argument alone, which
 //! is metadata, and the root package write `f(b: ^::geo::Binding)`, which an operation sets. A
 //! pass over one package at a time would judge the dependency alone and find nothing; this graph
-//! holds every input object of every package. The tier phase's graph is another: this one follows
+//! holds every input object and union of every package. The tier phase's graph is another: this one follows
 //! what a value can hold, and a tier counts a type argument a value cannot hold.
 //!
 //! # What it costs
 //!
-//! [`Reach::of`] looks once at each input object's fields; enters each type in the closure of
+//! [`Reach::of`] looks once at each input object's fields and each union's members; enters each type in the closure of
 //! their complete types once, reading its arguments once; and walks the reversed edges once. A
 //! query is answered once for each type asked, with an explicit stack, each type under it once,
 //! and kept, with the definition the type names under its lists, a list's made in one step from its
@@ -48,16 +50,16 @@ use crate::graphqlx::{
   DefId, DefKind, MemberId, Model, NamedTy, TyId, TyKind, id::dense, positions::Positions,
 };
 
-/// Which input objects can hold a `TypeRef`, each with the field it can reach first, and the
-/// answer for each type asked.
+/// Which input objects and unions can hold a `TypeRef`, each with the field it can reach first, and
+/// the answer for each type asked.
 ///
 /// A rule keeps one for its walk and makes it in `begin`: what it holds is keyed by the model's
 /// ids. [`Analysis::type_ref_holders`](crate::graphqlx::Analysis::type_ref_holders) makes one for
 /// each call, and answers its input objects.
 #[derive(Default)]
 pub(crate) struct Reach {
-  /// Each input object a value of which can hold a `TypeRef`, with the field of that type the walk
-  /// found first.
+  /// Each input object and union a value of which can hold a `TypeRef`, with the field of that type
+  /// the walk found first.
   tainted: BTreeMap<DefId, MemberId>,
   /// Each type asked about, with its answer.
   asked: BTreeMap<TyId, Answer>,
@@ -84,24 +86,26 @@ struct Answer {
 }
 
 impl Reach {
-  /// What can reach a `TypeRef` in `model`, every package's input objects together, `positions`
-  /// saying which arguments of an input object a value of it holds.
+  /// What can reach a `TypeRef` in `model`, every package's input objects and unions together,
+  /// `positions` saying which arguments of one a value of it holds.
   pub(crate) fn of(model: &Model, positions: &Positions) -> Self {
     let type_ref = model.builtins().type_ref();
-    let inputs: Vec<DefId> = model
+    let containers: Vec<DefId> = model
       .defs()
       .into_iter()
-      .filter(|def: &DefId| model.def(*def).kind() == DefKind::InputObject)
+      .filter(|def: &DefId| is_container(model.def(*def).kind()))
       .collect();
-    if inputs.is_empty() {
+    if containers.is_empty() {
       return Self::default();
     }
-    // The nodes: the input objects first, then each type their fields reach.
+    // The nodes: the input objects and the unions first, then each type they reach.
     let mut types: BTreeMap<TyId, u32> = BTreeMap::new();
     let mut edges: Vec<(u32, u32)> = Vec::new();
     let mut seeds: Vec<(u32, MemberId)> = Vec::new();
     let mut stack: Vec<TyId> = Vec::new();
-    let first = dense(inputs.len());
+    let mut type_ref_lists: BTreeMap<TyId, bool> = BTreeMap::new();
+    let mut peel_trail: Vec<TyId> = Vec::new();
+    let first = dense(containers.len());
     let node_of = |types: &mut BTreeMap<TyId, u32>, stack: &mut Vec<TyId>, ty: TyId| -> u32 {
       if let Some(node) = types.get(&ty) {
         return *node;
@@ -111,15 +115,20 @@ impl Reach {
       stack.push(ty);
       node
     };
-    for (index, &input) in inputs.iter().enumerate() {
+    for (index, &container) in containers.iter().enumerate() {
       let node = dense(index);
+      let definition = model.def(container);
+      for &member in definition.union_members() {
+        let to = node_of(&mut types, &mut stack, model.type_expr(member).ty());
+        edges.push((node, to));
+      }
       let mut seeded = false;
-      for field in model.def(input).input_fields() {
+      for field in definition.input_fields() {
         let Some(occurrence) = model.member(field).ty() else {
           continue;
         };
         let ty = model.type_expr(occurrence).ty();
-        if !seeded && holds_type_ref(model, ty, type_ref) {
+        if !seeded && holds_type_ref(model, ty, type_ref, &mut type_ref_lists, &mut peel_trail) {
           seeds.push((node, field));
           seeded = true;
         }
@@ -143,8 +152,8 @@ impl Reach {
               let to = node_of(&mut types, &mut stack, *arg);
               edges.push((from, to));
             }
-          } else if definition.kind() == DefKind::InputObject {
-            if let Ok(index) = inputs.binary_search(&def) {
+          } else if is_container(definition.kind()) {
+            if let Ok(index) = containers.binary_search(&def) {
               edges.push((from, dense(index)));
             }
             for (index, arg) in args.iter().enumerate() {
@@ -192,9 +201,9 @@ impl Reach {
       }
     }
     let mut tainted: BTreeMap<DefId, MemberId> = BTreeMap::new();
-    for (index, &input) in inputs.iter().enumerate() {
+    for (index, &container) in containers.iter().enumerate() {
       if let Some(field) = witness.get(index).copied().flatten() {
-        tainted.insert(input, field);
+        tainted.insert(container, field);
       }
     }
     Self {
@@ -215,7 +224,7 @@ impl Reach {
   }
 
   /// The input field of type `TypeRef` a value of `ty`, of `model`, can hold, through lists,
-  /// collections' arguments and input objects, each input object's arguments that a value of it
+  /// collections' arguments, unions and input objects, each of their arguments that a value of it
   /// holds by `positions`, the first one the walk found; `None` when it can hold none. A `TypeRef`
   /// itself, and a list of it, answer `None`.
   pub(crate) fn type_ref(
@@ -234,8 +243,8 @@ impl Reach {
     self.answer(model, positions, ty).named
   }
 
-  /// What `ty`, of `model`, answers, `positions` saying which arguments of an input object a value
-  /// of it holds: made once for the walk, with an explicit stack, each type under it that is not
+  /// What `ty`, of `model`, answers, `positions` saying which arguments of an input object or a
+  /// union a value of it holds: made once for the walk, with an explicit stack, each type under it that is not
   /// answered yet before it, and kept.
   fn answer(&mut self, model: &Model, positions: &Positions, ty: TyId) -> Answer {
     if let Some(answer) = self.asked.get(&ty) {
@@ -272,13 +281,13 @@ impl Reach {
         }
         TyKind::Named(NamedTy { def, args }) => {
           let definition = model.def(def);
-          let input = definition.kind() == DefKind::InputObject;
-          let field = if input && let Some(field) = self.tainted.get(&def) {
+          let container = is_container(definition.kind());
+          let field = if container && let Some(field) = self.tainted.get(&def) {
             Some(*field)
-          } else if definition.collection().is_some() || input {
+          } else if definition.collection().is_some() || container {
             // What a value of it holds: each argument of a collection, and each argument of an
-            // input object that a value of it holds.
-            let held = |index: usize| -> bool { !input || positions.holds(def, dense(index)) };
+            // input object or a union that a value of it holds.
+            let held = |index: usize| -> bool { !container || positions.holds(def, dense(index)) };
             if !pushed {
               self.stack.push(Visit {
                 ty: next,
@@ -317,14 +326,38 @@ impl Reach {
   }
 }
 
-/// Whether `ty`, of `model`, is, under lists alone, `type_ref`.
-fn holds_type_ref(model: &Model, ty: TyId, type_ref: DefId) -> bool {
-  let mut ty = ty;
-  loop {
-    match model.ty(ty).kind() {
-      TyKind::List(element) => ty = element,
-      TyKind::Named(NamedTy { def, .. }) => return def == type_ref,
-      TyKind::Param(_) | TyKind::Unresolved => return false,
+/// Whether a value of a definition of `kind` holds what the definition's own types say: an input
+/// object's fields, or a union's members.
+const fn is_container(kind: DefKind) -> bool {
+  matches!(kind, DefKind::InputObject | DefKind::Union)
+}
+
+/// Whether `ty`, of `model`, is, under lists alone, `type_ref`, memoizing every visited list
+/// suffix in `cache` so shared list chains are walked once.
+fn holds_type_ref(
+  model: &Model,
+  ty: TyId,
+  type_ref: DefId,
+  cache: &mut BTreeMap<TyId, bool>,
+  trail: &mut Vec<TyId>,
+) -> bool {
+  trail.clear();
+  let mut cur = ty;
+  let answer = loop {
+    if let Some(&known) = cache.get(&cur) {
+      break known;
     }
+    match model.ty(cur).kind() {
+      TyKind::List(element) => {
+        trail.push(cur);
+        cur = element;
+      }
+      TyKind::Named(NamedTy { def, .. }) => break def == type_ref,
+      TyKind::Param(_) | TyKind::Unresolved => break false,
+    }
+  };
+  for &visited in trail.iter() {
+    cache.insert(visited, answer);
   }
+  answer
 }

@@ -5,13 +5,23 @@
 //! satisfies it, the least fixed point the draft's unbreakable-cycle algorithm answers: an ordinary
 //! input object is finite when what each of its links requires is, and a OneOf input object, which
 //! is given exactly one field, when one of its fields can be given a finite value. A *link* is a
-//! field that is no list, whose base is an input object or a type parameter of its own input
-//! object, and that is non-null, or any field of a OneOf. The input objects that are not finite are
+//! field that is no list, whose base is an input object, a union or a type parameter of its own
+//! input object, and that is non-null, or any field of a OneOf. The input objects that are not finite are
 //! walked in id order, each link field in member order, and the field that closes a cycle is
 //! reported, once for the input object that owns it, under the code the same rule has in GraphQL:
 //! the schema builder's `circular-non-null-input-field` when every link on the cycle is non-null,
 //! and `circular-one-of-input-field` when one is a nullable field of a OneOf, with its label and
-//! its help. On a GraphQL document, which has no type parameter, this is the schema builder's walk,
+//! its help.
+//!
+//! A value of a union is a value of one of its members, any one, so a union is a choice as a OneOf
+//! input object is, whose fields its members are: it is finite when one of them is, a scalar, an
+//! enum, a list or a union that is finite among them, and what is said below of a OneOf and its
+//! fields is said of a union and its members. `union U = A | B` with `input A { u: U! }` and
+//! `input B { a: A! }` has no finite value, and `union U = A | B | string` has. No field of a union
+//! closes a cycle: the input object's field that leads into it does, and the help says that no
+//! member ends. One that contains itself is refused as it is, and requires nothing here.
+//!
+//! On a GraphQL document, which has no type parameter, this is the schema builder's walk,
 //! in the same order, a one-file package numbering its definitions as written.
 //!
 //! Generics add what an instantiation's arguments must hold. A type parameter of an input object
@@ -47,13 +57,13 @@
 //! instantiation's included, and its kind is the OneOf one when it passes a nullable field of a
 //! OneOf or an alternative.
 //!
-//! The rule reads every input object of the model, every package's, so a dependency's generic
+//! The rule reads every input object and union of the model, every package's, so a dependency's generic
 //! input object closes a cycle the root package writes, and every contribution's fields. A field
 //! is reported where the walk reaches it, whichever contribution wrote it, an orphan extension
 //! included, beside which the orphan rule speaks; it says nothing where that contribution holds a
 //! phase's error, whatever errors another input object of the cycle holds.
 //!
-//! The rule reads the public model and nothing else.
+//! The rule reads the public model, and which unions contain themselves.
 //!
 //! # What it never invents, and what it may miss
 //!
@@ -61,12 +71,17 @@
 //! exactly what an instantiation requires, it requires less. So it can miss a cycle, and only in
 //! a program with type parameters, in two places, each a recorded gap:
 //!
-//! - An alternative that is an open input object type, a field of the OneOf such as `a: Wrap<T>`
-//!   or an argument such as the `Wrap<U>` of `Choice<Wrap<U>>`, is finite under a use's arguments
+//! - An alternative that is an open input object type, a field of the OneOf such as `a: Wrap<T>`,
+//!   an open union's among them, or an argument such as the `Wrap<U>` of `Choice<Wrap<U>>`, is
+//!   finite under a use's arguments
 //!   as a substitution of them would say. It is judged with the type parameters it names taken as
 //!   finite instead, which requires no more than any substitution of them would. With
 //!   `input Hard<T> { h: T! }` and `input Choice<T> @oneOf { a: Hard<T> }`,
-//!   `input A { c: Choice<A>! }` is a cycle that is not reported.
+//!   `input A { c: Choice<A>! }` is a cycle that is not reported. A member of a generic union is
+//!   judged so too where an input object stands over the type parameter:
+//!   `input Wrap<T> { v: T! }  union U<T> = Wrap<T>  input A { u: U<A>! }`, and between two unions,
+//!   `union V<T> = T  input R<T> { v: V<T>! }  union U<T> = R<T>  input A { u: U<A>! }`, are not
+//!   reported. A union among a union's members is no gap: `union U<T> = V<T>` is of what `V<T>` is.
 //! - An input object keeps at most twice as many groups as it has type parameters, and two more,
 //!   naming at most as many slots together, so that an instantiation costs a bounded number of
 //!   steps for each argument: the monotone condition its arguments must meet can need
@@ -84,7 +99,7 @@ use std::{
 };
 
 use crate::graphqlx::{
-  Contribution, Cx, DefId, DefKind, Diagnostic, MemberId, Model, NamedTy, TyId, TyKind,
+  Contribution, Cx, DefId, DefKind, Diagnostic, MemberId, Model, NamedTy, TyId, TyKind, TypeExprId,
   TypeParamRef, Visitor,
   code::schema,
   diagnostic::Excerpt,
@@ -102,11 +117,12 @@ use super::one_of;
 /// contribution has its `has_errors()` set: a phase already refused something in it.
 ///
 /// It costs, once per walk: one look at each input object's applications, to tell a OneOf; one
-/// pass over each input object's fields; each open input object type their complete types hold
+/// pass over each input object's fields, and a fixed number over each union's members, with the
+/// arguments of the open unions among them; each open input object type their complete types hold
 /// read once, its arguments once, whichever fields hold it, and a closed one passed over at once;
 /// a group made at most once for each open type held, passed on once through each open type held
 /// of its input object, an input object keeping groups naming at most twice its type parameters
-/// and two more; one node for each input object and for each instantiation a link requires, each
+/// and two more; one node for each input object and union and for each instantiation a link requires, each
 /// type once, with one for each of its groups, their edges a bounded number for each argument, and
 /// one for the other alternatives of each group and for the input object fields of each OneOf,
 /// once; and the fixed points and the coloured walk, each node and edge a bounded number of times,
@@ -115,18 +131,53 @@ use super::one_of;
 /// names as excerpts, so each is bounded whatever the names' lengths.
 #[derive(Default)]
 pub(super) struct CircularInputField {
-  /// The fields that close a cycle, sorted by id, each with whether the cycle passes a nullable
-  /// field of a OneOf.
+  /// The fields that close a cycle, sorted by id, each with what the cycle passes.
   closing: Vec<ClosingField>,
 }
 
-/// A field that closes a cycle, and whether the cycle passes a nullable field of a OneOf.
+/// A field that closes a cycle, and what the cycle passes.
 #[derive(Clone, Copy)]
 struct ClosingField {
   /// The field.
   field: MemberId,
-  /// Whether the cycle passes a nullable field of a OneOf.
-  through_nullable_oneof: bool,
+  /// The choices the cycle passes.
+  passes: Passes,
+}
+
+/// Which choices a requirement passes: what says the kind of a cycle, and its help.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Passes {
+  /// A nullable field of a OneOf.
+  one_of: bool,
+  /// A member of a union.
+  union: bool,
+}
+
+/// How many of each a path passes.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Passed {
+  /// The nullable fields of OneOfs.
+  one_of: u32,
+  /// The members of unions.
+  union: u32,
+}
+
+impl Passed {
+  /// These, and what `passes` says of one step more.
+  fn and(self, passes: Passes) -> Self {
+    Self {
+      one_of: self.one_of.saturating_add(u32::from(passes.one_of)),
+      union: self.union.saturating_add(u32::from(passes.union)),
+    }
+  }
+
+  /// What is passed from where the path had passed `before` to here.
+  const fn since(self, before: Self) -> Passes {
+    Passes {
+      one_of: self.one_of != before.one_of,
+      union: self.union != before.union,
+    }
+  }
 }
 
 impl Visitor for CircularInputField {
@@ -141,11 +192,7 @@ impl Visitor for CircularInputField {
     else {
       return;
     };
-    let Some(&ClosingField {
-      through_nullable_oneof: through_one_of,
-      ..
-    }) = self.closing.get(index)
-    else {
+    let Some(&ClosingField { passes, .. }) = self.closing.get(index) else {
       return;
     };
     if cx
@@ -158,16 +205,34 @@ impl Visitor for CircularInputField {
     let field = model.member(member);
     let owner = Excerpt(model.def(field.owner()).name().as_bytes());
     let name = Excerpt(field.name().as_bytes());
-    let diagnostic = if through_one_of {
+    let diagnostic = if passes.one_of {
       Diagnostic::builder(schema::CIRCULAR_ONE_OF_INPUT_FIELD, field.location())
         .message(format!(
           "the input object `{owner}` requires a value of itself through its field `{name}`, by \
            way of a `@oneOf` input object none of whose fields can be given a finite value"
         ))
         .primary_label("input object cycle through a @oneOf input object has no finite value")
-        .help(
+        .help(if passes.union {
+          "a `@oneOf` input object is given exactly one field, and a value of a union is one of its \
+           members, and none of either on the way ends: give one of them a field, or a member, \
+           that can be given a finite value, such as a scalar or a list."
+        } else {
           "a `@oneOf` input object is given exactly one field, so it breaks a cycle only through \
-           a field that can be given a finite value; give it one, such as a scalar or a list.",
+           a field that can be given a finite value; give it one, such as a scalar or a list."
+        })
+        .build()
+    } else if passes.union {
+      Diagnostic::builder(schema::CIRCULAR_NON_NULL_INPUT_FIELD, field.location())
+        .message(format!(
+          "the input object `{owner}` requires a value of itself through its field `{name}`: \
+           every field on the way is non-null and no list, and each member of a union on the way \
+           leads back"
+        ))
+        .primary_label("input object cycle has no nullable or list link")
+        .help(
+          "no member of the union ends: give it one that does, such as a scalar or a list, or \
+           break the cycle with a nullable link or a list; as written, no finite value satisfies \
+           it.",
         )
         .build()
     } else {
@@ -187,28 +252,29 @@ impl Visitor for CircularInputField {
   }
 }
 
-/// The fields of the input objects of `cx`'s model that close a cycle, sorted by id, each with
-/// whether the cycle passes a nullable field of a OneOf.
+/// The fields of the input objects of `cx`'s model that close a cycle, sorted by id, each with what
+/// the cycle passes.
 fn closing(cx: &Cx<'_>) -> Vec<ClosingField> {
   let model = cx.model();
   let inputs: Vec<DefId> = model
     .defs()
     .into_iter()
-    .filter(|def: &DefId| is_input(model, *def))
+    .filter(|def: &DefId| is_holder(model, *def))
     .collect();
-  if inputs.is_empty() {
+  // A cycle is closed by a field, and a union has none.
+  if !inputs.iter().any(|&def: &DefId| !is_union(model, def)) {
     return Vec::new();
   }
-  let one_ofs: BTreeSet<DefId> = inputs
+  let choices: BTreeSet<DefId> = inputs
     .iter()
     .copied()
-    .filter(|def: &DefId| one_of(cx, *def))
+    .filter(|def: &DefId| is_union(model, *def) || one_of(cx, *def))
     .collect();
-  let carried = Carried::of(model, &inputs, &one_ofs);
+  let carried = Carried::of(model, &inputs, &choices);
   let mut graph = Requirements {
     model,
     inputs: &inputs,
-    one_ofs: &one_ofs,
+    choices: &choices,
     carried: &carried,
     nodes: BTreeMap::new(),
     parts: BTreeMap::new(),
@@ -223,43 +289,157 @@ fn closing(cx: &Cx<'_>) -> Vec<ClosingField> {
   graph.walk(&finite)
 }
 
-/// Whether `def`, of `model`, is an input object.
-fn is_input(model: &Model, def: DefId) -> bool {
-  model.def(def).kind() == DefKind::InputObject
+/// Whether `def`, of `model`, is an input object or a union: a value of which may hold one of
+/// itself.
+fn is_holder(model: &Model, def: DefId) -> bool {
+  matches!(model.def(def).kind(), DefKind::InputObject | DefKind::Union)
 }
 
-/// The alternatives of a OneOf input object: its fields, any one of which, given a finite value,
-/// gives the OneOf one.
+/// Whether `def`, of `model`, is a union.
+fn is_union(model: &Model, def: DefId) -> bool {
+  model.def(def).kind() == DefKind::Union
+}
+
+/// What a requirement passes that goes through an alternative of the choice `def`, of `model`.
+fn passes_of(model: &Model, def: DefId) -> Passes {
+  let union = is_union(model, def);
+  Passes {
+    one_of: !union,
+    union,
+  }
+}
+
+/// The types of the alternatives of the choice `def`, of `model`: a OneOf's fields', or a union's
+/// members, every contribution's, in order. None of a union that contains itself, which is refused
+/// as it is.
+fn alternative_types(model: &Model, def: DefId) -> Vec<TyId> {
+  let definition = model.def(def);
+  if is_union(model, def) {
+    if model.unions().cycle(def).is_some() {
+      return Vec::new();
+    }
+    return definition
+      .union_members()
+      .iter()
+      .map(|&member: &TypeExprId| model.type_expr(member).ty())
+      .collect();
+  }
+  definition
+    .input_fields()
+    .into_iter()
+    .filter_map(|field: MemberId| model.member(field).ty())
+    .map(|occurrence: TypeExprId| model.type_expr(occurrence).ty())
+    .collect()
+}
+
+/// The alternatives of a choice, a OneOf input object or a union: the fields of the one, or the
+/// members of the other, any one of which, given a finite value, gives the choice one.
 #[derive(Default)]
 struct Alternatives {
   /// Whether one of its fields is no link, which a finite value always satisfies: a list, a type
   /// of another kind than an input object, or one that did not resolve.
   leaf: bool,
   /// The indices of its type parameters its fields are typed by, bare, in order and each once:
-  /// each an alternative whose finiteness is its argument's.
+  /// each an alternative whose finiteness is its argument's. A union's are those that stand among
+  /// its members through the unions among them too.
   params: Vec<u32>,
   /// Whether one of its fields is an input object type: a closed one an alternative as it is, an
   /// open one, whose finiteness under a use's arguments only a substitution would say, with the
-  /// OneOf's type parameters taken as finite.
+  /// OneOf's type parameters taken as finite; but an open union among a union's members, whose own
+  /// members are the union's.
   fields: bool,
 }
 
-/// The alternatives of the OneOf `input`, of `model`.
+/// The alternatives of the choice `input`, of `model`.
 fn alternatives_of(model: &Model, input: DefId) -> Alternatives {
-  let mut alternatives = Alternatives::default();
-  for field in model.def(input).input_fields() {
-    let Some(occurrence) = model.member(field).ty() else {
-      continue;
-    };
-    match model.ty(model.type_expr(occurrence).ty()).kind() {
+  let types = alternative_types(model, input);
+  let mut alternatives = Alternatives {
+    // A union that has none to say, one that is empty or that contains itself, is another rule's.
+    leaf: types.is_empty() && is_union(model, input),
+    ..Alternatives::default()
+  };
+  for ty in types {
+    match model.ty(ty).kind() {
       TyKind::Param(TypeParamRef { def, index }) if def == input => alternatives.params.push(index),
-      TyKind::Named(NamedTy { def, .. }) if is_input(model, def) => alternatives.fields = true,
+      TyKind::Named(NamedTy { def, .. }) if is_holder(model, def) => {
+        alternatives.fields = true;
+        if let Some(through) = Through::of(model, input, ty) {
+          alternatives.leaf |= through.leaf;
+          alternatives.params.extend(through.params);
+        }
+      }
       _ => alternatives.leaf = true,
     }
   }
   alternatives.params.sort_unstable();
   alternatives.params.dedup();
   alternatives
+}
+
+/// What a union among the members of a union gives it: an open type, `V<T>` in
+/// `union U<T> = V<T>`, whose arguments at the type parameters that stand among its own members are
+/// members of the union that holds it, as if they were written there, and one of those that is an
+/// open union's type is taken apart too. What else each such union is of is the same under all
+/// arguments, and is its own to say: [`Part::OneOf`] of it.
+#[derive(Default)]
+struct Through {
+  /// The unions.
+  unions: Vec<DefId>,
+  /// Whether one of those arguments is a type a finite value always satisfies, or one of which
+  /// nothing is known.
+  leaf: bool,
+  /// The indices of those that are bare type parameters of the union that holds it.
+  params: Vec<u32>,
+  /// Those that are input objects' or closed unions' types, an open one with the type parameters it
+  /// names taken as finite.
+  types: Vec<TyId>,
+}
+
+impl Through {
+  /// What `ty`, an alternative of the choice `holder` of `model`, gives it as a union: `None` for a
+  /// closed type, one that is no union's, and a field of a OneOf.
+  fn of(model: &Model, holder: DefId, ty: TyId) -> Option<Self> {
+    if !is_union(model, holder) || !is_open_union(model, ty) {
+      return None;
+    }
+    let facts = model.unions();
+    let mut through = Self::default();
+    let mut read: BTreeSet<TyId> = BTreeSet::new();
+    let mut stack: Vec<TyId> = vec![ty];
+    while let Some(ty) = stack.pop() {
+      let TyKind::Named(NamedTy { def: union, args }) = model.ty(ty).kind() else {
+        continue;
+      };
+      if !read.insert(ty) {
+        continue;
+      }
+      through.unions.push(union);
+      for (index, &argument) in args.iter().enumerate() {
+        if !facts.stands(union, dense(index)) {
+          continue;
+        }
+        match model.ty(argument).kind() {
+          TyKind::Param(TypeParamRef { def, index }) if def == holder => through.params.push(index),
+          TyKind::Named(NamedTy { def, .. }) if is_holder(model, def) => {
+            if is_open_union(model, argument) {
+              stack.push(argument);
+            } else {
+              through.types.push(argument);
+            }
+          }
+          _ => through.leaf = true,
+        }
+      }
+    }
+    Some(through)
+  }
+}
+
+/// Whether `ty`, of `model`, is a union's that names a type parameter.
+fn is_open_union(model: &Model, ty: TyId) -> bool {
+  let view = model.ty(ty);
+  !view.is_closed()
+    && matches!(view.kind(), TyKind::Named(NamedTy { def, .. }) if is_union(model, def))
 }
 
 /// An alternative of a group other than the arguments at its slots, judged without them.
@@ -285,6 +465,8 @@ struct Choice {
   slots: Vec<u32>,
   /// The other alternatives.
   others: Vec<Other>,
+  /// What a requirement that goes through one of them passes.
+  passes: Passes,
 }
 
 /// A requirement of an input object's instantiations that a OneOf on the way makes a choice: a
@@ -297,6 +479,8 @@ struct Group {
   slots: Vec<u32>,
   /// The other alternatives.
   others: Vec<Other>,
+  /// What a requirement that goes through one of them passes.
+  passes: Passes,
 }
 
 /// A group, and the input object whose instantiations it constrains.
@@ -327,12 +511,12 @@ struct Carried {
 }
 
 impl Carried {
-  /// What the type parameters of `inputs`, of `model`, carry, `one_ofs` being the OneOfs among
-  /// them.
-  fn of(model: &Model, inputs: &[DefId], one_ofs: &BTreeSet<DefId>) -> Self {
+  /// What the type parameters of `inputs`, of `model`, carry, `choices` being the OneOfs and
+  /// the unions among them.
+  fn of(model: &Model, inputs: &[DefId], choices: &BTreeSet<DefId>) -> Self {
     let base = bases(model);
     let count = base.last().copied().unwrap_or(0) as usize;
-    let alternatives: BTreeMap<DefId, Alternatives> = one_ofs
+    let alternatives: BTreeMap<DefId, Alternatives> = choices
       .iter()
       .map(|&input: &DefId| (input, alternatives_of(model, input)))
       .collect();
@@ -362,7 +546,7 @@ impl Carried {
     for &input in inputs {
       // A OneOf carries none of its type parameters: any one of its fields may be given, so no
       // argument is one a value must hold. What its alternatives give is its instantiations'.
-      if one_ofs.contains(&input) {
+      if choices.contains(&input) {
         continue;
       }
       for field in model.def(input).input_fields() {
@@ -379,7 +563,7 @@ impl Carried {
               seeds.push(SlotLevel { slot, level });
             }
           }
-          TyKind::Named(NamedTy { def, .. }) if is_input(model, def) && non_null => {
+          TyKind::Named(NamedTy { def, .. }) if is_holder(model, def) && non_null => {
             if let Some(to) = work.node(&mut stack, ty) {
               work.entries.push(Entry {
                 from: Origin::Root,
@@ -419,7 +603,7 @@ impl Carried {
               });
             }
           }
-          TyKind::Named(NamedTy { def, .. }) if is_input(model, def) => {
+          TyKind::Named(NamedTy { def, .. }) if is_holder(model, def) => {
             if let Some(to) = work.node(&mut stack, argument) {
               let threshold = if given.non_null() { 1 } else { 2 };
               work.entries.push(Entry {
@@ -748,9 +932,10 @@ impl Work<'_> {
         owner,
         slots,
         others,
+        passes,
       }) = self.choice(def, args)
       {
-        self.add(owner, slots, others);
+        self.add(owner, slots, others, passes);
       }
       return;
     }
@@ -807,7 +992,7 @@ impl Work<'_> {
             slots.push(slot);
           }
         }
-        TyKind::Named(NamedTy { def: inner, .. }) if is_input(self.model, inner) => {
+        TyKind::Named(NamedTy { def: inner, .. }) if is_holder(self.model, inner) => {
           others.push(Other::Ty(argument));
         }
         // A scalar, an enum, a list: an alternative a finite value always satisfies.
@@ -822,6 +1007,7 @@ impl Work<'_> {
       owner,
       slots,
       others,
+      passes: passes_of(self.model, def),
     })
   }
 
@@ -860,14 +1046,15 @@ impl Work<'_> {
             slots.push(slot);
           }
         }
-        TyKind::Named(NamedTy { def, .. }) if is_input(model, def) => {
+        TyKind::Named(NamedTy { def, .. }) if is_holder(model, def) => {
           others.push(Other::Ty(argument))
         }
         _ => return,
       }
     }
+    let passes = group.passes;
     if let Some(owner) = owner {
-      self.add(owner, slots, others);
+      self.add(owner, slots, others, passes);
     }
   }
 
@@ -877,7 +1064,7 @@ impl Work<'_> {
   /// arguments. Then the input object is past its cap: it makes no more groups, and is judged as if
   /// it had none, which requires less of its instantiations than any group would, so that a cap
   /// never becomes a cycle.
-  fn add(&mut self, owner: DefId, mut slots: Vec<u32>, mut others: Vec<Other>) {
+  fn add(&mut self, owner: DefId, mut slots: Vec<u32>, mut others: Vec<Other>, passes: Passes) {
     slots.sort_unstable();
     slots.dedup();
     others.sort_unstable();
@@ -889,6 +1076,7 @@ impl Work<'_> {
       owner,
       slots: slots.clone(),
       others: others.clone(),
+      passes,
     }) {
       return;
     }
@@ -915,6 +1103,7 @@ impl Work<'_> {
       owner,
       slots,
       others,
+      passes,
     });
     let entry = self.owned.entry(owner).or_default();
     entry.groups.push(id);
@@ -961,30 +1150,30 @@ impl Work<'_> {
   }
 }
 
-/// An edge of the requirements: from, to, whether it passes a nullable field of a OneOf, and the
-/// link field it is when it leaves an input object's node.
+/// An edge of the requirements: from, to, what it passes, and the link field it is when it leaves
+/// an input object's node.
 #[derive(Clone, Copy)]
 struct Edge {
   /// The node it leaves.
   from: u32,
   /// The node it enters.
   to: u32,
-  /// Whether it passes a nullable field of a OneOf.
-  through_nullable_oneof: bool,
+  /// What it passes.
+  passes: Passes,
   /// The link field it is, when it leaves an input object's node.
   link: Option<MemberId>,
 }
 
-/// A frame of the coloured walk: a node, its next edge, the nullable links on the path down to it,
-/// and the link field of the input object it was reached through.
+/// A frame of the coloured walk: a node, its next edge, what the path down to it passes, and the
+/// link field of the input object it was reached through.
 #[derive(Clone, Copy)]
 struct Frame {
   /// The node.
   node: u32,
   /// Its next edge.
   next_edge: u32,
-  /// The nullable links on the path down to it.
-  nullable_links: u32,
+  /// What the path down to it passes.
+  passed: Passed,
   /// The link field of the input object it was reached through.
   link: Option<MemberId>,
 }
@@ -997,7 +1186,8 @@ enum Part {
   Group(u32),
   /// The OneOf's fields of an input object type: a closed one as it is, and an open one, with the
   /// OneOf's type parameters taken as finite, which requires less than any substitution of them
-  /// would.
+  /// would. A union's members but its own type parameters, whose arguments are asked beside it: an
+  /// open union among them as [`Through`] says, and one a finite value always satisfies.
   OneOf(DefId),
 }
 
@@ -1023,10 +1213,10 @@ struct PendingInstantiation {
 /// each instantiation a link requires, each type once.
 struct Requirements<'g> {
   model: &'g Model,
-  /// The input objects, in id order: the first nodes.
+  /// The input objects and the unions, in id order: the first nodes.
   inputs: &'g [DefId],
-  /// The OneOfs among them.
-  one_ofs: &'g BTreeSet<DefId>,
+  /// The choices among them: the OneOfs and the unions.
+  choices: &'g BTreeSet<DefId>,
   /// What their type parameters carry.
   carried: &'g Carried,
   /// The node of each instantiation a link requires.
@@ -1040,8 +1230,8 @@ struct Requirements<'g> {
   any: Vec<bool>,
   /// For each node, whether it is finite whatever its edges' targets are.
   ready: Vec<bool>,
-  /// Each edge: from, to, whether it passes a nullable field of a OneOf, and the link field it is
-  /// when it leaves an input object's node.
+  /// Each edge: from, to, what it passes, and the link field it is when it leaves an input
+  /// object's node.
   edges: Vec<Edge>,
   /// The instantiations whose edges are still to make.
   pending: Vec<PendingInstantiation>,
@@ -1054,12 +1244,16 @@ impl Requirements<'_> {
     self.any = self
       .inputs
       .iter()
-      .map(|input: &DefId| self.one_ofs.contains(input))
+      .map(|input: &DefId| self.choices.contains(input))
       .collect();
     self.ready = vec![false; self.inputs.len()];
     for (node, &input) in self.inputs.iter().enumerate() {
       let node = dense(node);
-      let is_one_of = self.one_ofs.contains(&input);
+      if is_union(self.model, input) {
+        self.union_edges(node, input);
+        continue;
+      }
+      let is_one_of = self.choices.contains(&input);
       for field in self.model.def(input).input_fields() {
         let Some(occurrence) = self.model.member(field).ty() else {
           continue;
@@ -1070,12 +1264,15 @@ impl Requirements<'_> {
           continue;
         }
         match self.model.ty(ty).kind() {
-          TyKind::Named(NamedTy { def, .. }) if is_input(self.model, def) => {
+          TyKind::Named(NamedTy { def, .. }) if is_holder(self.model, def) => {
             if let Some(target) = self.requirement(ty) {
               self.edges.push(Edge {
                 from: node,
                 to: target,
-                through_nullable_oneof: !non_null,
+                passes: Passes {
+                  one_of: !non_null,
+                  union: false,
+                },
                 link: Some(field),
               });
             }
@@ -1098,6 +1295,32 @@ impl Requirements<'_> {
       } else {
         break;
       }
+    }
+  }
+
+  /// Makes the edges of `node`, the node of the union `def`: to what each of its members requires,
+  /// unless one is a type a finite value always satisfies, or there is none to say.
+  fn union_edges(&mut self, node: u32, def: DefId) {
+    let model = self.model;
+    let types = alternative_types(model, def);
+    let mut ends = types.is_empty();
+    for ty in types {
+      match model.ty(ty).kind() {
+        TyKind::Named(NamedTy { def: inner, .. }) if is_holder(model, inner) => {
+          if let Some(to) = self.requirement(ty) {
+            self.edges.push(Edge {
+              from: node,
+              to,
+              passes: passes_of(model, def),
+              link: None,
+            });
+          }
+        }
+        _ => ends = true,
+      }
+    }
+    if ends {
+      self.set_ready(node);
     }
   }
 
@@ -1141,29 +1364,54 @@ impl Requirements<'_> {
             self.edges.push(Edge {
               from: node,
               to: target,
-              through_nullable_oneof: true,
+              passes: group.passes,
               link: None,
             });
           }
         }
       }
       Part::OneOf(def) => {
-        for field in model.def(def).input_fields() {
-          let Some(occurrence) = model.member(field).ty() else {
-            continue;
-          };
-          let ty = model.type_expr(occurrence).ty();
-          if let TyKind::Named(NamedTy { def: inner, .. }) = model.ty(ty).kind()
-            && is_input(model, inner)
-            && let Some(target) = self.requirement(ty)
-          {
-            self.edges.push(Edge {
-              from: node,
-              to: target,
-              through_nullable_oneof: true,
-              link: None,
-            });
+        let union = is_union(model, def);
+        let passes = passes_of(model, def);
+        let types = alternative_types(model, def);
+        let mut ends = union && types.is_empty();
+        let mut targets: Vec<u32> = Vec::new();
+        for ty in types {
+          match model.ty(ty).kind() {
+            TyKind::Named(NamedTy { def: inner, .. }) if is_holder(model, inner) => {
+              if let Some(through) = Through::of(model, def, ty) {
+                // A type parameter that does not stand is asked by nobody.
+                ends |= through.leaf
+                  || through
+                    .params
+                    .iter()
+                    .any(|&index: &u32| !model.unions().stands(def, index));
+                for inner in through.unions {
+                  targets.push(self.part(Part::OneOf(inner)));
+                }
+                for argument in through.types {
+                  targets.extend(self.requirement(argument));
+                }
+              } else {
+                targets.extend(self.requirement(ty));
+              }
+            }
+            // One that stands is asked by its argument, wherever the union is.
+            TyKind::Param(TypeParamRef { def: of, index })
+              if of == def && model.unions().stands(def, index) => {}
+            _ => ends |= union,
           }
+        }
+        for to in targets {
+          self.edges.push(Edge {
+            from: node,
+            to,
+            passes,
+            link: None,
+          });
+        }
+        if ends {
+          self.set_ready(node);
         }
       }
     }
@@ -1215,7 +1463,7 @@ impl Requirements<'_> {
       self.edges.push(Edge {
         from: node,
         to: target,
-        through_nullable_oneof: false,
+        passes: Passes::default(),
         link: None,
       });
     }
@@ -1228,13 +1476,13 @@ impl Requirements<'_> {
       }
       // A slot an ordinary input object carries passes no field of a OneOf: a OneOf carries none.
       if let TyKind::Named(NamedTy { def: inner, .. }) = self.model.ty(argument).kind()
-        && is_input(self.model, inner)
+        && is_holder(self.model, inner)
         && let Some(target) = self.requirement(argument)
       {
         self.edges.push(Edge {
           from: node,
           to: target,
-          through_nullable_oneof: false,
+          passes: Passes::default(),
           link: None,
         });
       }
@@ -1266,12 +1514,12 @@ impl Requirements<'_> {
         continue;
       };
       match model.ty(argument).kind() {
-        TyKind::Named(NamedTy { def: inner, .. }) if is_input(model, inner) => {
+        TyKind::Named(NamedTy { def: inner, .. }) if is_holder(model, inner) => {
           if let Some(target) = self.requirement(argument) {
             self.edges.push(Edge {
               from: node,
               to: target,
-              through_nullable_oneof: true,
+              passes: passes_of(model, def),
               link: None,
             });
           }
@@ -1289,7 +1537,7 @@ impl Requirements<'_> {
       self.edges.push(Edge {
         from: node,
         to: target,
-        through_nullable_oneof: true,
+        passes: passes_of(model, def),
         link: None,
       });
     }
@@ -1309,7 +1557,7 @@ impl Requirements<'_> {
     self.edges.push(Edge {
       from: node,
       to: any,
-      through_nullable_oneof: true,
+      passes: group.passes,
       link: None,
     });
     for &at in &group.slots {
@@ -1320,12 +1568,12 @@ impl Requirements<'_> {
         continue;
       };
       match model.ty(argument).kind() {
-        TyKind::Named(NamedTy { def: inner, .. }) if is_input(model, inner) => {
+        TyKind::Named(NamedTy { def: inner, .. }) if is_holder(model, inner) => {
           if let Some(target) = self.requirement(argument) {
             self.edges.push(Edge {
               from: any,
               to: target,
-              through_nullable_oneof: true,
+              passes: group.passes,
               link: None,
             });
           }
@@ -1341,7 +1589,7 @@ impl Requirements<'_> {
       self.edges.push(Edge {
         from: any,
         to: target,
-        through_nullable_oneof: true,
+        passes: group.passes,
         link: None,
       });
     }
@@ -1405,8 +1653,7 @@ impl Requirements<'_> {
 
   /// The coloured walk over the nodes that are not finite, from each input object in id order,
   /// each node's edges in the order they were made: the link field that closes each cycle, once
-  /// for the input object that owns it, with whether the cycle passes a nullable field of a OneOf;
-  /// sorted by the field's id.
+  /// for the input object that owns it, with what the cycle passes; sorted by the field's id.
   fn walk(mut self, finite: &[bool]) -> Vec<ClosingField> {
     // The edges by their source, a stable sort keeping each node's in the order they were made.
     self.edges.sort_by_key(|edge: &Edge| edge.from);
@@ -1417,8 +1664,8 @@ impl Requirements<'_> {
     let mut depth = vec![0u32; count];
     let mut owners: BTreeSet<DefId> = BTreeSet::new();
     let mut found: Vec<ClosingField> = Vec::new();
-    // Each frame: a node, its next edge, the nullable links on the path down to it, and the link
-    // field of the input object it was reached through.
+    // Each frame: a node, its next edge, what the path down to it passes, and the link field of the
+    // input object it was reached through.
     let mut stack: Vec<Frame> = Vec::new();
     let is_finite = |node: u32| finite.get(node as usize).copied().unwrap_or(true);
     for start in 0..self.inputs.len() {
@@ -1435,13 +1682,13 @@ impl Requirements<'_> {
       stack.push(Frame {
         node: start,
         next_edge: 0,
-        nullable_links: 0,
+        passed: Passed::default(),
         link: None,
       });
       while let Some(Frame {
         node,
         next_edge: cursor,
-        nullable_links: through,
+        passed: through,
         link,
       }) = stack.pop()
       {
@@ -1451,7 +1698,7 @@ impl Requirements<'_> {
         let edge = if at < end { self.edges.get(at) } else { None };
         let Some(&Edge {
           to: target,
-          through_nullable_oneof: nullable,
+          passes,
           link: field,
           ..
         }) = edge
@@ -1464,13 +1711,13 @@ impl Requirements<'_> {
         stack.push(Frame {
           node,
           next_edge: cursor.saturating_add(1),
-          nullable_links: through,
+          passed: through,
           link,
         });
         if is_finite(target) {
           continue;
         }
-        let here = through.saturating_add(u32::from(nullable));
+        let here = through.and(passes);
         let field = field.or(link);
         match colour.get(target as usize).copied() {
           Some(0) => {
@@ -1483,7 +1730,7 @@ impl Requirements<'_> {
             stack.push(Frame {
               node: target,
               next_edge: 0,
-              nullable_links: here,
+              passed: here,
               link: field,
             });
           }
@@ -1494,15 +1741,15 @@ impl Requirements<'_> {
             if !owners.insert(self.model.member(field).owner()) {
               continue;
             }
-            // The cycle is the path from `target` down to here, then this link: its nullable
-            // links are the ones counted since `target`, and this one.
+            // The cycle is the path from `target` down to here, then this link: what it passes was
+            // counted since `target`, and with this one.
             let entered = depth
               .get(target as usize)
               .and_then(|at: &u32| stack.get(*at as usize))
-              .map(|frame: &Frame| frame.nullable_links);
+              .map_or(Passed::default(), |frame: &Frame| frame.passed);
             found.push(ClosingField {
               field,
-              through_nullable_oneof: entered != Some(here),
+              passes: here.since(entered),
             });
           }
           _ => {}
