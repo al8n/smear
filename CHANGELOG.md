@@ -84,6 +84,25 @@ All notable changes to Smear are documented in this file.
 - `smear`: a feature `http` mounts the GraphQL server's machine, `graphql-http-proto`, as
   `smear::http`. It implies `proto` and `bytes_1`, and no tier. `alloc`, `std`, `serde` and
   `introspection` reach the machine too, and `assert-contracts` is its own.
+- `smear-compiler`: a lowering writes the schema as GraphQL. `Lowered::sdl` is its text, in the
+  form that `printSchema` of graphql-js gives one; `Lowered::location` leads each word of it back to
+  the GraphQLx source; and, with the `graphql` feature, `Lowered::schema` builds a `Schema` of it
+  and says what GraphQL refuses at the source. `Lowering::with_max_text_bytes` bounds the text, at
+  2^26 octets by default. What GraphQL cannot say is
+  `smear::graphqlx::unsupported-in-graphql`, as are, for now, the default of an argument or an input
+  field, and a union or a map that an input holds, which `lower` therefore refuses.
+- `smear-compiler`: `Lowering` says which GraphQL types a GraphQLx schema has, and what each is
+  called: `Lowering::new().lower(&analysis)` answers a `Lowered`.
+  - **What a root reaches** is in it, a type for each instantiation that is reached: `PageUser` for
+    `Page<User>`. An interface that a field names brings the objects that declare it.
+    `Lowering::without` leaves members out, and `Lowering::with_type` adds a root.
+  - **What GraphQL has not** gets a type of its own: `FoundInt` around a member of a union that is
+    no object, `IdInput` for a union that an input holds, `StringIntEntry` for the entries of a map,
+    `U64` and `Bytes`.
+  - **Two codes:** `lowered-name-collision`, for two types of one name, and `invalid-graphql-name`,
+    for a made-up name of more than 255 octets. An instantiation of a definition that grows is
+    `unbounded-instantiation` unless the program writes it, and `Lowering::with_max_rows` bounds the
+    whole.
 - `smear-compiler`: a GraphQLx union's own default, and with it every form of the language.
   - **`union Id = u64 | string = 0u64`** is a value of the union: `Def::default()` answers it, and
     the walk reaches it at `Site::TypeDefault`. `= A`, a member's name, is that member's own default,
