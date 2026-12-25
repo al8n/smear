@@ -15,7 +15,7 @@ use crate::{
   DiagnosticKind,
   fragment::LIMIT,
   outline::{Outline, package_of},
-  types::position_repr,
+  types::{generics::generic_traits, position_repr},
   walk::{Disposition, Kind},
 };
 

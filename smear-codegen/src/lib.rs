@@ -55,6 +55,40 @@
 //! - an object's own field `typename` has an inherent getter, which hides the trait's:
 //!   `<T as Typename>::typename(&t)` is the object's name.
 //!
+//! An interface with type parameters is a generic trait, `trait Edge<T> { fn node(&self) -> &T; }`, and
+//! each object implements it for what its entry passes: `impl Edge<User> for UserEdge`. A bound of the
+//! schema, `where T: Node`, is one of the item and of every impl of it, on the parameter's non-null form.
+//!
+//! Each closed instantiation that the schema names has a value enum of its own, which a field typed by it
+//! holds: `EdgeUserValue` for `Edge<User>`. Its name is the interface's, each argument's, and the suffix. A
+//! list is its element's name and `List`, and a `!` that Rust shows is `NonNull`: `SIntNonNullValue` for
+//! `S<Int!>` where `S` reads `T` as it stands. The five scalars that GraphQL names are `Int`, `Float`,
+//! `Boolean`, `String` and `Id`, however the schema writes them, so `S<i32>` is `S<Int>`. Every other
+//! definition is by its own name.
+//! [`GenCx::value_path_at`] answers the enum of a type.
+//! The limits of the two:
+//!
+//! - a value enum is of one closed instantiation: one that names a type parameter, `S<T>` in
+//!   `type Box<T>`, has none, but for an interface's own field, whose getter lends `&dyn S<T>`;
+//! - an interface with parameters that a generic object implements has no value enum at all;
+//! - an enum holds the objects that list its very type. smear lets a named type vary with its arguments,
+//!   so where `User` implements `Node`, an object of `Slot<User>` is a value of `Slot<Node>` too: it is no
+//!   variant of `SlotNodeValue`, since it implements another Rust trait. So for a `!` that Rust shows;
+//! - where an interface reads its parameter only as `T!`, `G<Int>` and `G<Int!>` are one Rust trait and one
+//!   enum, so a position of `G<Int!>` can hold an object that lists `G<Int>` alone;
+//! - two scalars of one Rust type give two enums over one trait, and `into_value` of an object in both
+//!   answers the first;
+//! - two entries of an object that can become one trait for some arguments are refused, whatever the
+//!   bounds say: `type P<A> implements H<A> & H<Int>`. Two Rust names of one type, an alias or a
+//!   re-export, are two types to that check, and rustc then says E0119 in the output;
+//! - an object that implements one interface twice, `H<Int> & H<Int!>`, is called by the trait:
+//!   `<P as H<i32>>::n(&p)`;
+//! - a bound reads its parameter as `T!`, so one that is otherwise read only as it stands is read both
+//!   ways: `Slot<T> where T: Mark { value: T }` is `Slot<T: Nullness<Scope>> where T::NonNull: Mark`;
+//! - an object held as another Rust type, with `@repr(for:)` or by the plan, does not implement what the
+//!   schema's object does: the crate that includes the tree writes `impl Node for MyUser` where a bound
+//!   asks for it.
+//!
 //! # Unions
 //!
 //! A union is an enum with a newtype variant for each member, in order. A variant is named as its member

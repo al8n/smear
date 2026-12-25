@@ -8,11 +8,12 @@ use smear_compiler::graphqlx::{DefId, MemberId, Model, TypeExprId};
 use syn::{Item, Path, Type, parse_quote};
 
 use crate::{
-  CodegenOptions, RustType, facts,
-  names::Names,
+  CodegenOptions, RustType,
+  driver::Tables,
+  facts,
+  interfaces::marked,
   outline::Outline,
   rust_type::{Leaf, Lower},
-  tree::Tree,
   types::{
     generics::Generics,
     impls::{Impls, applied_path},
@@ -40,11 +41,7 @@ impl Identity {
   )]
   pub(crate) fn build(
     model: &Model,
-    outline: &Outline,
-    sizes: &Sizes,
-    names: &Names,
-    tree: &Tree,
-    generics: &Generics,
+    tables: &Tables,
     param_defaults: &BTreeMap<(DefId, u32), RustType>,
     field_types: &BTreeMap<MemberId, RustType>,
     union_types: &BTreeMap<TypeExprId, RustType>,
@@ -52,11 +49,12 @@ impl Identity {
     aliases: &BTreeMap<DefId, Result<RustType, String>>,
     options: &CodegenOptions,
   ) -> Self {
+    let (outline, generics) = (tables.outline(), tables.generics());
     let mut collector = Collector {
       render: Render {
         model,
-        tree,
-        names,
+        tree: tables.tree(),
+        names: tables.names(),
         options,
         from: None,
         qualified: None,
@@ -74,7 +72,7 @@ impl Identity {
         Disposition::Emit(Kind::Interface) if def.type_params().next().is_none() => {}
         _ => continue,
       }
-      let emit_flags = crate::types::generics::emitted_default_flags(model, def, sizes);
+      let emit_flags = crate::types::generics::emitted_default_flags(model, def, tables.sizes());
       // An emitted parameter default only references strictly earlier parameters, so
       // one forward pass resolves every chained default target in O(n).
       let mut resolved_defaults: Vec<Option<&RustType>> = vec![None; emit_flags.len()];
@@ -134,7 +132,7 @@ impl Identity {
     let body = quote!(
       type NonNull = Self;
     );
-    let items = impls.emit(&render, generics, &nullness, &nullness, &body);
+    let items = impls.emit(&render, tables, &nullness, &body);
     Self { items }
   }
 
@@ -185,6 +183,13 @@ impl Collector<'_> {
         }
         _ => {}
       },
+  /// Walks `args`, those of the item or the trait of `def`.
+  fn walk_args(&mut self, def: DefId, args: &[Rc<Lower>]) {
+    for (index, arg) in (0..).zip(args) {
+      if self.generics.is_bounded(def, index) {
+        self.record_reached(arg);
+      }
+      self.walk_lower(arg);
     }
   }
 

@@ -157,6 +157,17 @@ impl Interfaces {
       pairs,
       storages,
       markers,
+  /// Takes out the entries `again`, each of which is one Rust trait with an earlier one of its
+  /// definition: one impl serves both, and one supertrait.
+  pub(crate) fn join(&mut self, again: &BTreeSet<TypeExprId>) {
+    if again.is_empty() {
+      return;
+    }
+    for entries in self.entries.values_mut() {
+      entries.retain(|entry| !again.contains(&entry.at));
+    }
+    for interface in self.interfaces.values_mut() {
+      interface.implementors.retain(|(_, at)| !again.contains(at));
     }
   }
 
@@ -220,7 +231,7 @@ impl Interfaces {
   }
 
   /// Each object that lists `interface`, with its entry, in id order: one that this tree does not
-  /// write, too.
+  /// write, too. An object has a pair for each instantiation it lists of one with type parameters.
   pub(crate) fn implementors(&self, interface: DefId) -> &[(DefId, TypeExprId)] {
     self
       .interfaces
@@ -264,6 +275,7 @@ fn listed<'a>(model: &'a Model, def: Def<'a>) -> impl Iterator<Item = Entry> + '
 }
 
 pub(crate) mod getters;
+pub(crate) mod meet;
 pub(crate) mod places;
 
 #[cfg(test)]
