@@ -343,6 +343,101 @@ impl<A: App> Connection<A> {
     self.turn(now, |_| {});
   }
 
+  /// Takes the application's answer to [`Action::Authenticate`]: who sent the request, or why it is
+  /// refused.
+  ///
+  /// `ticket` is the one the action carried. An answer to a question that is not open, whether it
+  /// was answered or its exchange has ended, changes nothing and raises [`Event::Stale`] with
+  /// [`StaleKind::Ticket`].
+  pub fn handle_authenticated(
+    &mut self,
+    now: Now,
+    ticket: Ticket,
+    answer: Result<Authorized<A::Principal>, Denial>,
+  ) {
+    self.turn(now, |connection| {
+      let now = connection.clock.now();
+      let Some(pending) = connection.take_question() else {
+        connection.stale_answer(None);
+        return;
+      };
+      match authenticated(pending, ticket, answer, now) {
+        Ok(who) => connection.authorize(who),
+        Err(AuthRefused::Denied(denial)) => connection.deny(&denial, EndReason::Closed, false),
+        Err(AuthRefused::Stale(pending)) => connection.stale_answer(Some(pending)),
+      }
+    });
+  }
+
+  /// Runs what is ready: opens an operation whose request was read, lends `handler` at most
+  /// `budget` fields to resolve, and queues the results that are complete.
+  ///
+  /// Returns how many fields it lent. When that is `budget` there may be more.
+  pub fn poll_resolve<H: Handler<A>>(&mut self, now: Now, handler: &mut H, budget: usize) -> usize {
+    self.turn(now, |_| {});
+    if self.is_reading() {
+      self.open_ready(handler);
+    }
+    let lent = self.ops.poll_resolve(handler, budget);
+    self.take_outputs();
+    self.settle();
+    lent
+  }
+
+  /// Whether [`poll_resolve`](Self::poll_resolve) has something to do. While it has not, only a
+  /// `handle_*` call can change that.
+  pub fn wants_poll(&self) -> bool {
+    let answers = self.has_ready_operation() || self.ops.has_ready_output();
+    self.ops.has_ready_work() || (self.takes_outputs() && answers)
+  }
+
+  /// Takes the value of a field that the handler deferred.
+  pub fn handle_resolved(&mut self, now: Now, token: ResolveToken, value: A::Value) {
+    self.turn(now, |connection| {
+      connection.check_running(token.op());
+      connection.ops.handle_resolved(token, value);
+    });
+  }
+
+  /// Takes the error of a field that the handler deferred.
+  pub fn handle_field_error(&mut self, now: Now, token: ResolveToken, error: FieldError<A::Value>) {
+    self.turn(now, |connection| {
+      connection.check_running(token.op());
+      connection.ops.handle_field_error(token, error);
+    });
+  }
+
+  /// Takes the outcome of opening a subscription's source that the handler deferred.
+  pub fn handle_source_opened(
+    &mut self,
+    now: Now,
+    op: OpId,
+    result: Result<(), FieldError<A::Value>>,
+  ) {
+    self.turn(now, |connection| {
+      connection.check_running(op);
+      connection.ops.handle_source_opened(op, result);
+    });
+  }
+
+  /// Takes one event of a subscription's source.
+  pub fn handle_source_event(&mut self, now: Now, op: OpId, value: A::Value) {
+    self.turn(now, |connection| {
+      connection.check_running(op);
+      connection.withdraw_demand(op);
+      connection.ops.handle_source_event(op, value);
+    });
+  }
+
+  /// Takes the end of a subscription's source.
+  pub fn handle_source_ended(&mut self, now: Now, op: OpId, end: SourceEnd<A::Value>) {
+    self.turn(now, |connection| {
+      connection.check_running(op);
+      connection.withdraw_demand(op);
+      connection.ops.handle_source_ended(op, end);
+    });
+  }
+
   /// What to write next.
   pub fn transmit(&self) -> Transmit<'_> {
     self.tx.head()
@@ -378,6 +473,11 @@ impl<A: App> Connection<A> {
   /// [`is_finished`](Self::is_finished).
   pub fn transport(&self) -> TransportState {
     self.level
+  }
+
+  /// Whether the connection still reads requests and answers them.
+  pub(crate) fn is_reading(&self) -> bool {
+    matches!(self.level, TransportState::Open | TransportState::Draining)
   }
 
   /// Moves the level forward to `level`. One that is not further leaves it where it is.

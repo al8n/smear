@@ -21,6 +21,19 @@ pub(crate) struct Decision {
   pub(crate) verdict: Result<Asks, Refused>,
 }
 
+/// The answer to a request that its head alone refuses. It has no body and nothing of the
+/// application's, so it keeps less than an [`Answer`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Refused {
+  status: Status,
+  field: Option<Field<'static>>,
+  /// No request can follow it.
+  close: bool,
+  /// What to tell the driver beside the answer.
+  pub(crate) event: Option<Event>,
+}
+
+impl Refused {
   pub(crate) const fn of(status: Status) -> Self {
     Self {
       status,

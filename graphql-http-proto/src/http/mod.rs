@@ -1,10 +1,36 @@
 //! The HTTP phase: reads requests one item at a time, and answers each before the next.
 
 pub(crate) mod date;
+pub(crate) mod encode;
+pub(crate) mod op;
 mod origin;
+mod query;
 mod rest;
 mod route;
+use std::{
+  boxed::Box,
+  string::{String, ToString},
+  sync::Arc,
+};
+
 use ::fulmar::proto::h1;
+
+use crate::{
+  App, AuthInput, Connection, Denial, EndReason, Event, ExchangeId, LimitKind, RequestHead,
+  ResponseMedia, StaleKind, TransportState, UploadError,
+  binding::{Authenticated, Pending, bind},
+  fulmar::respond::{self, Fields, H1},
+  http::{
+    decide::{Asks, decide},
+    exchange::{BodySide, Content, Exchange, Stage},
+    negotiate::Media,
+    rest::{Standing, keeps},
+    status::{Answer, Field, Outcome, Status},
+    upload::Step,
+  },
+  response_headers::{Limits, Slot},
+  ws::{close::Code, socket::State},
+};
 
 /// Why the inbound side is at rest. One value answers whether a buffer is offered, which of the
 /// client's timers run, and what must be true of the wait.
@@ -42,6 +68,7 @@ pub(crate) struct Http<A: App> {
   pub(crate) until_close: bool,
 }
 
+impl<A: App> Http<A> {
   pub(crate) const fn new(h1: H1) -> Self {
     Self {
       h1,
@@ -272,6 +299,182 @@ impl<A: App> Connection<A> {
     }
   }
 
+  /// Asks the application who sent the request in flight. Until it answers, none of the content is
+  /// taken from the input buffer.
+  fn ask(&mut self) {
+    let Some(exchange) = self.phase.exchange_mut() else {
+      return;
+    };
+    let head = Arc::clone(&exchange.head);
+    let credential = head.header("Authorization").map(Box::from);
+    // The connection's own ceiling is the largest of any route. A chunked body states no length,
+    // so this is what bounds it. A GET's content is not read.
+    let limit = match exchange.asks {
+      Asks::Form(_) => Some(self.options.upload_total_max()),
+      _ => (head.method() == "POST").then(|| self.options.plain_body_max()),
+    };
+    let input = AuthInput::Http { credential, head };
+    let pending = self.ops.authenticate(input, &mut self.actions);
+    exchange.stage = Stage::Asked { pending };
+    if let (Some(limit), Some(http)) = (limit, self.phase.http_mut()) {
+      let mut items = http.h1.handle(self.input.buffered());
+      let narrowed = items.limit_body(limit).is_ok();
+      self.sound(narrowed);
+    }
+  }
+
+  /// The question that is open, taken out of its exchange or its socket.
+  pub(crate) fn take_question(&mut self) -> Option<Pending> {
+    if let Some(socket) = self.phase.socket_mut() {
+      return socket.take_question();
+    }
+    let exchange = self.phase.exchange_mut()?;
+    match exchange.take_stage() {
+      Stage::Asked { pending } => Some(pending),
+      other => {
+        exchange.stage = other;
+        None
+      }
+    }
+  }
+
+  /// Takes an answer that is not for the open question, if there is one, which stays open.
+  pub(crate) fn stale_answer(&mut self, open: Option<Pending>) {
+    if let Some(pending) = open {
+      if let Some(socket) = self.phase.socket_mut() {
+        socket.state = State::Authenticating { pending };
+      } else if let Some(exchange) = self.phase.exchange_mut() {
+        exchange.stage = Stage::Asked { pending };
+      }
+    }
+    self.events.push_back(Event::Stale {
+      what: StaleKind::Ticket,
+    });
+  }
+
+  /// Answers a request that the application did not authenticate. `close` when its credential ended
+  /// after it was first accepted. A socket is closed, whatever the denial is.
+  pub(crate) fn deny(&mut self, denial: &Denial, why: EndReason, close: bool) {
+    if self.phase.socket().is_some() {
+      self.close(Code::FORBIDDEN, why);
+      return;
+    }
+    let seconds = match denial {
+      Denial::Quota {
+        retry_after: Some(seconds),
+      } => seconds.to_string(),
+      _ => String::new(),
+    };
+    let (status, field) = match denial {
+      Denial::Unauthenticated(challenge) => (
+        Status::UNAUTHORIZED,
+        Some(Field {
+          name: "WWW-Authenticate",
+          value: challenge.as_bytes(),
+        }),
+      ),
+      Denial::Forbidden => (Status::FORBIDDEN, None),
+      Denial::Quota {
+        retry_after: Some(_),
+      } => (
+        Status::TOO_MANY_REQUESTS,
+        Some(Field {
+          name: "Retry-After",
+          value: seconds.as_bytes(),
+        }),
+      ),
+      Denial::Quota { retry_after: None } => (Status::TOO_MANY_REQUESTS, None),
+    };
+    let answer = Answer {
+      status,
+      field,
+      added: &[],
+      no_store: false,
+      body: None,
+      close,
+    };
+    self.answer(&answer, why);
+  }
+
+  /// Reads the request in flight, or runs the socket, under the principal the application answered.
+  pub(crate) fn authorize(&mut self, who: Authenticated<A::Principal>) {
+    // A socket has no exchange, and an event stream has its head before a field is resolved.
+    let exchange = self.phase.exchange();
+    let limits = exchange
+      .filter(|exchange| matches!(exchange.asks.media(), Media::Json(_)))
+      .map(|_| Limits::of(&self.options));
+    // A connection without classes refuses every request at its head, and asks nothing.
+    let bound = self
+      .schemas
+      .as_ref()
+      .and_then(|schemas| bind::<A>(schemas, who, Slot::new(limits)).ok());
+    if self.phase.socket().is_some() {
+      match bound {
+        Some(bound) => self.accept_socket(bound),
+        None => self.close(Code::INTERNAL, EndReason::Failed),
+      }
+      return;
+    }
+    let Some(bound) = bound else {
+      self.deliver(Outcome::Unanswerable, &[], EndReason::Failed);
+      return;
+    };
+    let Some(exchange) = self.phase.exchange_mut() else {
+      return;
+    };
+    if let Asks::Download(method) = exchange.asks {
+      self.open_download(bound, method);
+      return;
+    }
+    exchange.stage = Stage::Reading { bound };
+    if matches!(exchange.asks, Asks::Form(_)) {
+      self.read_form();
+      return;
+    }
+    if exchange.head.method() == "POST" {
+      exchange.read_content();
+      return;
+    }
+    // A GET's content has no meaning (RFC 9110 §9.3.1). It is read and dropped, unless the client
+    // still waits to be asked for it, which it never is.
+    if !matches!(exchange.content, Content::None) && !exchange.awaits_continue {
+      exchange.body = BodySide::Dropped;
+    }
+    let head = Arc::clone(&exchange.head);
+    let target = head.path_and_query().unwrap_or_default();
+    let request = query::decode(target, self.json_depth(), Arc::clone(&head));
+    self.prepare(request);
+  }
+
+  /// How deep the JSON of a request may nest.
+  pub(crate) fn json_depth(&self) -> usize {
+    usize::try_from(self.options.json_max_depth().get()).unwrap_or(usize::MAX)
+  }
+
+  /// Invites the content of a request that is read, and of no other: the next octets of a request
+  /// that was answered from its head may not be content.
+  fn invite(&mut self) {
+    if !matches!(
+      self.phase.exchange(),
+      Some(Exchange {
+        stage: Stage::Reading { .. },
+        ..
+      })
+    ) {
+      return;
+    }
+    let invited = self.queue(|connection| {
+      let Some(http) = connection.phase.http_mut() else {
+        return Ok(());
+      };
+      respond::interim(&mut http.h1, 100, &Fields(&[]), &mut connection.tx)
+    });
+    if let (true, Some(exchange)) = (invited, self.phase.exchange_mut()) {
+      exchange.awaits_continue = false;
+      exchange.invited_at = self.tx.queued();
+    }
+  }
+
   /// Gives the exchange in flight its one final response. An operation it still has ends as `why`.
   pub(crate) fn answer(&mut self, answer: &Answer<'_>, why: EndReason) {
     self.leave(why);
@@ -314,6 +517,49 @@ impl<A: App> Connection<A> {
       status: answer.status.code(),
     });
     self.follow(stays);
+  }
+
+  /// Whether the connection carries another request after the one in flight, whose answer
+  /// `asks_to_close` or does not.
+  pub(crate) fn stays(&self, asks_to_close: bool) -> bool {
+    let Some(Http {
+      h1,
+      exchange: Some(exchange),
+      ..
+    }) = self.phase.http()
+    else {
+      return false;
+    };
+    let progress = h1.body_progress();
+    // What a form has not read is still to come, although h1-proto has counted it. Otherwise how
+    // the octets arrived would decide this.
+    let tail = exchange.tail();
+    let unread = u64::try_from(tail).unwrap_or(u64::MAX);
+    keeps(&Standing {
+      open: matches!(self.transport(), TransportState::Open)
+        && matches!(h1.transport(), h1::Transport::Live),
+      persists: matches!(exchange.version, h1::Version::Http11)
+        && !asks_to_close
+        && !exchange.stopped,
+      ended: self.eof && self.input.len() <= tail,
+      content: exchange.content,
+      received: exchange.received,
+      awaits_continue: exchange.awaits_continue,
+      delivered: progress.map_or(0, |progress| progress.received.saturating_sub(unread)),
+      limit: progress.map_or(0, |progress| progress.limit),
+      discard_max: self.options.discard_max(),
+    })
+  }
+
+  /// Ends a wait for the client's content that lasted too long.
+  pub(crate) fn time_out(&mut self) {
+    match self.phase.exchange() {
+      Some(exchange) if exchange.runs_a_form() => self.stop_reading(UploadError::Truncated),
+      Some(exchange) if !exchange.answered => {
+        self.answer(&Answer::last(Status::REQUEST_TIMEOUT), EndReason::Closed);
+      }
+      _ => self.cut(),
+    }
   }
 
   /// What comes after the last octet of a final response, when the connection carries another
@@ -380,6 +626,62 @@ impl<A: App> Connection<A> {
       }
     }
   }
+
+  /// The client broke the protocol. It is told so with `status` unless its request was answered, or
+  /// was cut short by the end of input.
+  ///
+  /// A mutation that has begun outlives the request, whose status says nothing of it.
+  fn violated(&mut self, status: Status) {
+    self.leave_sparing(EndReason::Closed);
+    let is_owed = self
+      .phase
+      .http()
+      .is_some_and(|http| http.h1.is_awaiting_send());
+    if is_owed {
+      let written = self.queue(|connection| {
+        let unix = connection.clock.unix();
+        let Some(http) = connection.phase.http_mut() else {
+          return Ok(());
+        };
+        status::write_violation(&mut http.h1, status, unix, &mut connection.tx)
+      });
+      if !written {
+        return;
+      }
+      if let Some(exchange) = self.phase.exchange() {
+        self.events.push_back(Event::ExchangeDone {
+          exchange: exchange.id,
+          status: status.code(),
+        });
+      }
+    }
+    self.end_http();
+    self.raise(TransportState::CloseAfterFlush);
+  }
+
+  /// The content of the request in flight passed a limit. That happens only before its answer is
+  /// through: what is kept to be dropped afterwards is within every limit.
+  fn outgrown(&mut self, refusal: &h1::Refusal) {
+    let (status, limit) = match refusal {
+      h1::Refusal::BodyTooLarge { .. } => (Status::CONTENT_TOO_LARGE, LimitKind::RequestBody),
+      h1::Refusal::ChunkFramingTooLarge { .. } => (Status::BAD_REQUEST, LimitKind::ChunkFraming),
+      _ => {
+        self.sound(false);
+        return;
+      }
+    };
+    self.events.push_back(Event::LimitHit { limit });
+    if self.phase.exchange().is_some_and(Exchange::runs_a_form) {
+      self.stop_reading(UploadError::TooLarge);
+      return;
+    }
+    if self.is_streaming() {
+      self.end_stream(EndReason::Closed);
+      return;
+    }
+    self.answer(&Answer::last(status), EndReason::Closed);
+  }
+}
 
 #[cfg(all(test, feature = "std"))]
 mod tests;

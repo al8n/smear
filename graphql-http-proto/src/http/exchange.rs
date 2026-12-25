@@ -6,6 +6,17 @@ use ::fulmar::proto::{
   http_semantics::grammar::{Expectations, list_elements},
 };
 
+use bytes_1::Bytes;
+use graphql_proto::session::{OpId, OperationKind};
+
+use crate::{
+  App, ExchangeId, RequestHead,
+  binding::{BoundHandle, Pending, Prepared},
+  connection::outlive::Spared,
+  http::{decide::Asks, download::Download, status::ReplyHead, upload::FormSide},
+  response_headers::{Line, Slot},
+};
+
 /// How a request frames its content.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Content {
@@ -42,6 +53,61 @@ pub(crate) fn expectations(head: &RequestHead) -> Expectations {
   expectations
 }
 
+/// What becomes of a request's content.
+pub(crate) enum BodySide {
+  /// It waits in the input buffer: the application has not said who sent the request, or all of it
+  /// was read.
+  Held,
+  /// It is read into the request's one JSON text. It grows with what arrives and never with what
+  /// was declared, which costs a client nothing to state.
+  Json(Vec<u8>),
+  /// It is read as a multipart form.
+  Form(Box<FormSide>),
+  /// It is read and dropped.
+  Dropped,
+}
+
+/// What the machine does for the client of an exchange.
+///
+/// Each stage holds what the next is made of, so nothing of one request outlives its exchange.
+#[allow(
+  clippy::large_enum_variant,
+  reason = "a connection has one exchange, which is not moved while an operation waits"
+)]
+pub(crate) enum Stage<A: App> {
+  /// It asks for a WebSocket, and the rest of it is read. Whether the client `speaks` what this
+  /// server speaks on one was read from its head.
+  Upgrading { speaks: bool },
+  /// The application was asked who sent the request.
+  Asked { pending: Pending },
+  /// The request is read under its principal.
+  Reading { bound: BoundHandle<A> },
+  /// Its operation waits to be opened.
+  Ready {
+    bound: BoundHandle<A>,
+    prepared: Prepared<A>,
+    /// The query, for the places its errors point at.
+    source: Bytes,
+  },
+  /// The application serves a file for it.
+  Download {
+    bound: BoundHandle<A>,
+    download: Download,
+  },
+  /// Its operation runs.
+  Running { bound: BoundHandle<A>, run: Running },
+  /// Nothing more is done for it.
+  Answered,
+}
+
+/// An operation that opened.
+pub(crate) struct Running {
+  pub(crate) op: OpId,
+  pub(crate) kind: OperationKind,
+  /// The query, for the places in the errors of a source that fails.
+  pub(crate) source: Bytes,
+}
+
 /// One request and its answer, from the head until both are through.
 pub(crate) struct Exchange<A: App> {
   pub(crate) id: ExchangeId,
@@ -76,6 +142,7 @@ pub(crate) struct Exchange<A: App> {
   pub(crate) asks: Asks,
 }
 
+impl<A: App> Exchange<A> {
   pub(crate) fn new(
     id: ExchangeId,
     head: Arc<RequestHead>,
@@ -123,6 +190,43 @@ pub(crate) struct Exchange<A: App> {
       BodySide::Form(form) => !form.waits(),
     }
   }
+
+  /// Reads the content from here on.
+  pub(crate) fn read_content(&mut self) {
+    self.body = BodySide::Json(Vec::new());
+  }
+
+  /// Takes the next octets of the content. Answers how many of them it leaves in the input, where a
+  /// form reads them by itself.
+  pub(crate) fn take_content(&mut self, octets: &[u8]) -> usize {
+    match &mut self.body {
+      BodySide::Json(body) => {
+        body.extend_from_slice(octets);
+        0
+      }
+      BodySide::Form(form) => {
+        form.hand_over(octets.len());
+        octets.len()
+      }
+      BodySide::Held | BodySide::Dropped => 0,
+    }
+  }
+
+  /// Leaves the stage for good, and hands over what it held.
+  pub(crate) fn take_stage(&mut self) -> Stage<A> {
+    core::mem::replace(&mut self.stage, Stage::Answered)
+  }
+
+  /// Whether the application owes the exchange its next step.
+  #[cfg(feature = "assert-contracts")]
+  pub(crate) const fn waits_for_the_application(&self) -> bool {
+    match &self.stage {
+      Stage::Download { download, .. } => download.waits(),
+      Stage::Asked { .. } | Stage::Ready { .. } | Stage::Running { .. } => true,
+      Stage::Upgrading { .. } | Stage::Reading { .. } | Stage::Answered => false,
+    }
+  }
+}
 
 #[cfg(all(test, feature = "std"))]
 mod tests;

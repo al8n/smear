@@ -1,3 +1,7 @@
+//! What a final response states, and the one place that writes one.
+
+use std::{string::ToString, vec::Vec};
+
 use ::fulmar::proto::h1::SuggestedStatus;
 
 use crate::{
@@ -16,15 +20,20 @@ pub(crate) struct Status {
 }
 
 impl Status {
+  pub(crate) const OK: Self = Self::new(200, "OK");
   pub(crate) const NO_CONTENT: Self = Self::new(204, "No Content");
   pub(crate) const BAD_REQUEST: Self = Self::new(400, "Bad Request");
+  pub(crate) const UNAUTHORIZED: Self = Self::new(401, "Unauthorized");
   pub(crate) const FORBIDDEN: Self = Self::new(403, "Forbidden");
   pub(crate) const NOT_FOUND: Self = Self::new(404, "Not Found");
   pub(crate) const METHOD_NOT_ALLOWED: Self = Self::new(405, "Method Not Allowed");
   pub(crate) const NOT_ACCEPTABLE: Self = Self::new(406, "Not Acceptable");
+  pub(crate) const REQUEST_TIMEOUT: Self = Self::new(408, "Request Timeout");
   pub(crate) const CONTENT_TOO_LARGE: Self = Self::new(413, "Content Too Large");
   pub(crate) const UNSUPPORTED_MEDIA_TYPE: Self = Self::new(415, "Unsupported Media Type");
   pub(crate) const EXPECTATION_FAILED: Self = Self::new(417, "Expectation Failed");
+  pub(crate) const TOO_MANY_REQUESTS: Self = Self::new(429, "Too Many Requests");
+  pub(crate) const INTERNAL_SERVER_ERROR: Self = Self::new(500, "Internal Server Error");
   pub(crate) const SERVICE_UNAVAILABLE: Self = Self::new(503, "Service Unavailable");
 
   const fn new(code: u16, reason: &'static str) -> Self {
@@ -60,6 +69,153 @@ pub(crate) type FieldList<'f> = Vec<(&'f str, &'f [u8])>;
 /// The most fields a response states beside its own: `Date`, `Upgrade`, `Cache-Control`, the type
 /// and the framing of its body, `Vary`, five of CORS and `Connection`.
 const FIELDS_MAX: usize = 12;
+
+/// What every final response to a request states, whatever it answers. Decided once, from the
+/// request's head.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct ReplyHead {
+  /// See [`vary`]. `None` for a request that named no route.
+  pub(crate) vary: Option<&'static str>,
+  /// What the response tells the browser of an allowed origin.
+  pub(crate) cors: Option<Cors>,
+}
+
+/// The body of a response that is written whole.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Body<'a> {
+  pub(crate) media: ResponseMedia,
+  pub(crate) octets: &'a [u8],
+  /// It answers a GET.
+  pub(crate) of_get: bool,
+}
+
+/// One final response, beside what its [`ReplyHead`] states.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Answer<'a> {
+  pub(crate) status: Status,
+  /// The field this answer states for itself, as a 405 states `Allow`.
+  pub(crate) field: Option<Field<'a>>,
+  /// What the application added to it.
+  pub(crate) added: &'a [Line],
+  /// No cache may keep it, though the application said that one may.
+  pub(crate) no_store: bool,
+  pub(crate) body: Option<Body<'a>>,
+  /// No request can follow this answer.
+  pub(crate) close: bool,
+}
+
+impl Answer<'_> {
+  /// A response with a status and nothing else.
+  pub(crate) const fn bare(status: Status) -> Self {
+    Self {
+      status,
+      field: None,
+      added: &[],
+      no_store: false,
+      body: None,
+      close: false,
+    }
+  }
+
+  /// The same, and no request can follow it.
+  pub(crate) const fn last(status: Status) -> Self {
+    Self {
+      status,
+      field: None,
+      added: &[],
+      no_store: false,
+      body: None,
+      close: true,
+    }
+  }
+}
+
+/// What became of a request that was read whole.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Outcome {
+  /// The request is no GraphQL request.
+  NotWellFormed,
+  /// Its document has a syntax error, or is over its limit.
+  Unparsed,
+  /// Its document is not valid, or its operation costs too much.
+  Invalid,
+  /// It names no operation that runs over this transport.
+  NoOperation,
+  /// Its variables are not of the types the operation declares.
+  BadVariables,
+  /// The operation ran.
+  Result {
+    /// Fields of it failed.
+    has_errors: bool,
+  },
+  /// The request is a mutation, and a GET is safe (RFC 9110 §9.2.1).
+  MutationOverGet,
+  /// The server cannot answer: its result is too long or cannot be written, its operation had its
+  /// time, or it is misconfigured.
+  Unanswerable,
+}
+
+/// The status of an outcome, and what its body is written as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Cell {
+  pub(crate) status: Status,
+  pub(crate) field: Option<Field<'static>>,
+  /// `None` for a response without a body.
+  pub(crate) media: Option<Media>,
+}
+
+/// The status and the media type of `outcome` for a client that is answered in `media`.
+///
+/// For JSON it is the mapping of graphql-http 1.23.3 (`src/handler.ts`, and `src/audits/server.ts`
+/// for variables that do not coerce). For an event stream it is graphql-sse's (`src/handler.ts`),
+/// which streams what it finds wrong once the operation is chosen, and what validation finds only
+/// to a client that reads nothing but a stream.
+pub(crate) const fn of_outcome(outcome: Outcome, media: Media) -> Cell {
+  let json = Some(Media::Json(ResponseMedia::Json));
+  let (status, field, media) = match outcome {
+    Outcome::NotWellFormed => (Status::BAD_REQUEST, None, json),
+    Outcome::Unparsed | Outcome::Invalid | Outcome::NoOperation | Outcome::BadVariables => {
+      match media {
+        Media::Json(ResponseMedia::GraphqlResponseJson) => (Status::BAD_REQUEST, None, Some(media)),
+        Media::Json(ResponseMedia::Json) => (Status::OK, None, Some(media)),
+        Media::EventStream { exact } => {
+          let streams = match outcome {
+            Outcome::BadVariables => true,
+            Outcome::Invalid => exact,
+            _ => false,
+          };
+          if streams {
+            (Status::OK, None, Some(media))
+          } else {
+            (Status::BAD_REQUEST, None, json)
+          }
+        }
+      }
+    }
+    Outcome::Result { .. } => (Status::OK, None, Some(media)),
+    Outcome::MutationOverGet => (
+      Status::METHOD_NOT_ALLOWED,
+      Some(Field {
+        name: "Allow",
+        value: b"POST",
+      }),
+      json,
+    ),
+    Outcome::Unanswerable => (Status::INTERNAL_SERVER_ERROR, None, None),
+  };
+  Cell {
+    status,
+    field,
+    media,
+  }
+}
+
+const fn content_type(media: ResponseMedia) -> &'static [u8] {
+  match media {
+    ResponseMedia::Json => b"application/json; charset=utf-8",
+    ResponseMedia::GraphqlResponseJson => b"application/graphql-response+json; charset=utf-8",
+  }
+}
 
 /// What the response of a route depends on (RFC 9110 §12.5.5). A cache that holds a response for
 /// one origin must not give it to another, and that is as true of an error as of a result.
@@ -142,3 +298,5 @@ pub(crate) fn write_violation(
   )
 }
 
+#[cfg(all(test, feature = "std"))]
+mod tests;

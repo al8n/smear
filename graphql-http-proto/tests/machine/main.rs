@@ -2,10 +2,17 @@
 //! the whole output it expects.
 
 mod app;
+mod auth;
 mod clock;
 mod cors;
+mod get;
 mod harness;
 mod heads;
+mod invite;
+mod limits;
+mod order;
+mod post;
+mod refused;
 mod reply;
 mod rest;
 mod timers;
