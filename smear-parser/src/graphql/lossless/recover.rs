@@ -26,9 +26,9 @@ use crate::{
   lossless::{
     meter::Meters as _,
     recover::{allowances, look},
-    tk::{PResult, input::Tok},
   },
 };
+use tokora::{PResult, input::Tok};
 
 crate::lossless::directive_location_predicate!(smear_lexer::graphql::ContextualKeyword);
 

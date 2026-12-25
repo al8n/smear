@@ -1,7 +1,7 @@
 use tokora::SimpleSpan;
 
 use super::{LitFloat, LitInt};
-use crate::{steps::Steps, tk};
+use crate::steps::Steps;
 
 /// Every form the number grammar accepts round-trips through the door, and its own text comes back.
 ///
@@ -257,9 +257,9 @@ fn the_char_door_reads_one_whole_literal() {
 }
 
 /// The refusal that `lexer`'s first item is, or `None` when that item is a token or there is none.
-fn first_refusal<'a, L>(mut lexer: Steps<'a, L>) -> Option<tk::LexErrorOf<'a, L>>
+fn first_refusal<'a, L>(mut lexer: Steps<'a, L>) -> Option<tokora::LexErrorOf<'a, L>>
 where
-  L: tk::Lexer<'a, Offset = usize, Span = SimpleSpan>,
+  L: tokora::Lexer<'a, Offset = usize, Span = SimpleSpan>,
 {
   lexer.lex()?.err()
 }

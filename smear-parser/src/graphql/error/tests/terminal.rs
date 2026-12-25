@@ -7,9 +7,10 @@ use smear_lexer::{
     error::LexerErrors,
     syntactic::{SyntacticLimits, SyntacticTokenKind},
   },
-  tk::{Failure, Limits, PResult, ParserContext, Verbose, parse},
 };
-use tokora::{SimpleSpan as Span, error::MaybeTerminal};
+use tokora::{
+  Failure, Limits, PResult, ParserContext, SimpleSpan as Span, Verbose, error::MaybeTerminal, parse,
+};
 
 use crate::graphql::{
   GraphQL,

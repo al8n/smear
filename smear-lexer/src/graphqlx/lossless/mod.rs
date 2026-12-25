@@ -502,7 +502,7 @@ impl core::fmt::Display for LosslessTokenKind {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{LitPlainBlockStr, LitPlainInlineStr, limits::LosslessLimits, steps::Steps, tk};
+  use crate::{LitPlainBlockStr, LitPlainInlineStr, limits::LosslessLimits, steps::Steps};
   use tokora::SimpleSpan;
 
   /// Census: every declared [`LosslessTokenKind`] variant must be producible by some
@@ -596,7 +596,7 @@ mod tests {
   /// Holds the brace count after each item `lexer` produces to `expected`, as it goes.
   fn assert_brace_counts<'a, L>(mut lexer: Steps<'a, L>, expected: &[usize], what: &str)
   where
-    L: tk::Lexer<'a, Offset = usize, Span = SimpleSpan, State = LosslessState>,
+    L: tokora::Lexer<'a, Offset = usize, Span = SimpleSpan, State = LosslessState>,
   {
     let mut items = 0usize;
     while lexer.lex().is_some() {
@@ -632,7 +632,7 @@ mod tests {
   /// The state `lexer` is left in after its last item.
   fn final_state<'a, L>(mut lexer: Steps<'a, L>) -> LosslessState
   where
-    L: tk::Lexer<'a, Offset = usize, Span = SimpleSpan, State = LosslessState>,
+    L: tokora::Lexer<'a, Offset = usize, Span = SimpleSpan, State = LosslessState>,
   {
     while lexer.lex().is_some() {}
     *lexer.state()
@@ -643,7 +643,7 @@ mod tests {
     mut lexer: Steps<'a, L>,
   ) -> std::vec::Vec<(Option<LosslessTokenKind>, usize, usize)>
   where
-    L: tk::Lexer<'a, Token = LosslessToken<S>, Offset = usize, Span = SimpleSpan>,
+    L: tokora::Lexer<'a, Token = LosslessToken<S>, Offset = usize, Span = SimpleSpan>,
     LosslessToken<S>: tokora::Token<'a>,
   {
     let mut items: std::vec::Vec<(Option<LosslessTokenKind>, usize, usize)> = std::vec::Vec::new();

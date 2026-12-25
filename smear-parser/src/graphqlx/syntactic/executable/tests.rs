@@ -1,10 +1,7 @@
 //! Focused GraphQLx executable-production tests.
 
-use smear_lexer::{
-  graphqlx::syntactic::SyntacticTokenKind,
-  tk::{FatalContext, PResult},
-};
-use tokora::{SimpleSpan, utils::Equivalent};
+use smear_lexer::graphqlx::syntactic::SyntacticTokenKind;
+use tokora::{FatalContext, PResult, SimpleSpan, utils::Equivalent};
 
 use super::{
   executable_document, fragment_definition, operation_definition, operation_type,

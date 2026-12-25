@@ -59,19 +59,13 @@ pub use float_value::{DecimalFloat, NORMALIZED_FLOAT_LEN, Sign, normalize_decima
 ///
 /// It is tokora's, under this crate's own name.
 #[doc(inline)]
-pub use tk::Tokens;
+pub use tokora::Tokens;
 
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use error::SyntaxErrorKind;
 
 pub use tokora;
-
-/// tokora's input layer, by the one name under which this workspace calls it.
-///
-/// **Not public API.** Name the layer through [`tokora`].
-#[doc(hidden)]
-pub use tokora::next as tk;
 
 /// Implementation detail of the macros this crate exports. Not public API.
 ///

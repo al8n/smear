@@ -1,10 +1,7 @@
 //! Focused GraphQLx selection-production tests.
 
-use smear_lexer::{
-  graphqlx::syntactic::SyntacticTokenKind,
-  tk::{FatalContext, PResult},
-};
-use tokora::{ParseAttempt, SimpleSpan, utils::Equivalent};
+use smear_lexer::graphqlx::syntactic::SyntacticTokenKind;
+use tokora::{FatalContext, PResult, ParseAttempt, SimpleSpan, utils::Equivalent};
 
 use super::{field, fragment_spread, inline_fragment, selection, selection_set, type_condition};
 use crate::graphqlx::{

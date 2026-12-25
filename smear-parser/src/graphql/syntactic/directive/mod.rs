@@ -6,8 +6,8 @@
 //! Associated entry points are exposed directly on the GraphQL AST directive
 //! types.
 
-use smear_lexer::{graphql::syntactic::SyntacticTokenKind as Kind, tk::PResult};
-use tokora::SimpleSpan;
+use smear_lexer::graphql::syntactic::SyntacticTokenKind as Kind;
+use tokora::{PResult, SimpleSpan};
 
 use super::{
   GraphqlContext, GraphqlInput,

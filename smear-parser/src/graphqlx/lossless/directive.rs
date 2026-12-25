@@ -52,10 +52,8 @@ use super::{
   value::{Constness, Member, RunAt, expression_run, required_value},
 };
 
-use crate::lossless::{
-  lossless_drivers,
-  tk::{PResult, cst::EventMark},
-};
+use crate::lossless::lossless_drivers;
+use tokora::{PResult, cst::EventMark};
 
 /// `Name : Value` — `Name : Value[Const]` when `konst` says so.
 ///

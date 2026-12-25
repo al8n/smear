@@ -64,7 +64,8 @@ use super::{
   value::{Constness, required_value},
 };
 
-use crate::lossless::{lossless_drivers, tk::PResult};
+use crate::lossless::lossless_drivers;
+use tokora::PResult;
 
 /// `Name : Value` — `Name : Value[Const]` when `konst` says so.
 ///

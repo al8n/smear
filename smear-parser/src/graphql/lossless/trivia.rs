@@ -31,7 +31,7 @@
 use smear_lexer::graphql::ContextualKeyword;
 
 use super::{GraphqlLosslessContext, GraphqlLosslessInput};
-use crate::lossless::tk::PResult;
+use tokora::PResult;
 
 pub(crate) use crate::lossless::trivia::{eat_if, expect, kind_of, peek_kind};
 

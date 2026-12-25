@@ -4,7 +4,7 @@ use tokora::state::{RecursionLimitExceeded, RecursionLimiter, State};
 
 use crate::limits::SyntacticLimits;
 
-/// The state GraphQLx's syntactic lexer runs under: its [`Lexer::State`](crate::tk::Lexer::State).
+/// The state GraphQLx's syntactic lexer runs under: its [`Lexer::State`](tokora::Lexer::State).
 ///
 /// It holds the lexer's nesting ceiling and the count of open brackets checked against it, which
 /// [`limits`](Self::limits) answers as a [`SyntacticLimits`], and whether the lexer is inside a

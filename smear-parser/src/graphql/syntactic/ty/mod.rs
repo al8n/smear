@@ -5,8 +5,8 @@
 //!
 //! See the [GraphQL Type References specification](https://spec.graphql.org/draft/#sec-Type-References).
 
-use smear_lexer::{graphql::syntactic::SyntacticTokenKind as Kind, tk::PResult};
-use tokora::{SimpleSpan, punct::Bracket};
+use smear_lexer::graphql::syntactic::SyntacticTokenKind as Kind;
+use tokora::{PResult, SimpleSpan, punct::Bracket};
 
 use super::{GraphqlContext, GraphqlInput, graphql_api, unexpected};
 use crate::{

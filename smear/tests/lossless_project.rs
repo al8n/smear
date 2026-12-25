@@ -4314,11 +4314,11 @@ fn a_raw_kind_outside_the_space_refuses_rather_than_panicking() {
 fn foreign_root_parse<'a>(src: &'a str, root: u16) -> smear::parser::graphql::lossless::Parse {
   use smear::parser::{
     graphql::lossless::{Brand, GraphqlLosslessErrors, Lexer, LexerState},
-    lexer::tk::{
-      Input, Limits, Verbose,
-      cst::{CstProfile, KindValidator, LosslessContext, parse_lossless},
-    },
     lossless::runner::finish_root,
+  };
+  use tokora::{
+    Input, Limits, Verbose,
+    cst::{CstProfile, KindValidator, LosslessContext, parse_lossless},
   };
 
   type Errs<'a> = GraphqlLosslessErrors<&'a str>;
@@ -4488,11 +4488,11 @@ enum Replay {
 fn twin_container_parse(one: &str, kind: K) -> (String, smear::parser::graphql::lossless::Parse) {
   use smear::parser::{
     graphql::lossless::{Brand, GraphqlLosslessErrors, Lexer, LexerState, profile},
-    lexer::tk::{
-      Input, Limits, Verbose,
-      cst::{LosslessContext, parse_lossless},
-    },
     lossless::runner::finish_root,
+  };
+  use tokora::{
+    Input, Limits, Verbose,
+    cst::{LosslessContext, parse_lossless},
   };
 
   type Errs<'a> = GraphqlLosslessErrors<&'a str>;

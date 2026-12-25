@@ -4,7 +4,7 @@ use core::{fmt, marker::PhantomData};
 
 use tokora::lexer::FromLogos;
 
-use crate::tk::{self, Aside, Scan, lexer::logos::LogosLexer};
+use tokora::{Aside, Scan, lexer::LogosLexer};
 
 /// The lexer behind both dialects' `LosslessLexer`: what tokora makes of a Logos grammar, under a
 /// name of this crate's.
@@ -142,31 +142,31 @@ impl<T> fmt::Debug for LosslessLexer<'_, T> {
   }
 }
 
-impl<'inp, T> tk::Lexer<'inp> for LosslessLexer<'inp, T>
+impl<'inp, T> tokora::Lexer<'inp> for LosslessLexer<'inp, T>
 where
   T: FromLogos<'inp>,
-  LogosLexer<'inp, T>: tk::Lexer<'inp, Token = T>,
+  LogosLexer<'inp, T>: tokora::Lexer<'inp, Token = T>,
 {
-  type Offset = tk::OffsetOf<'inp, LogosLexer<'inp, T>>;
-  type Source = <LogosLexer<'inp, T> as tk::Lexer<'inp>>::Source;
+  type Offset = tokora::OffsetOf<'inp, LogosLexer<'inp, T>>;
+  type Source = <LogosLexer<'inp, T> as tokora::Lexer<'inp>>::Source;
   type Token = T;
-  type State = <LogosLexer<'inp, T> as tk::Lexer<'inp>>::State;
-  type Scratch = <LogosLexer<'inp, T> as tk::Lexer<'inp>>::Scratch;
-  type Span = <LogosLexer<'inp, T> as tk::Lexer<'inp>>::Span;
+  type State = <LogosLexer<'inp, T> as tokora::Lexer<'inp>>::State;
+  type Scratch = <LogosLexer<'inp, T> as tokora::Lexer<'inp>>::Scratch;
+  type Span = <LogosLexer<'inp, T> as tokora::Lexer<'inp>>::Span;
 
   #[inline]
   fn scan(
     src: &'inp Self::Source,
     at: Self::Offset,
     state: &mut Self::State,
-    out: &mut Aside<T, tk::LexErrorOf<'inp, Self>>,
+    out: &mut Aside<T, tokora::LexErrorOf<'inp, Self>>,
     scratch: &mut Self::Scratch,
-  ) -> Scan<tk::KindOf<'inp, Self>, Self::Offset> {
+  ) -> Scan<tokora::KindOf<'inp, Self>, Self::Offset> {
     LogosLexer::<'inp, T>::scan(src, at, state, out, scratch)
   }
 
   #[inline]
-  fn token(kind: tk::KindOf<'inp, Self>, text: tk::SliceOf<'inp, Self>) -> T {
+  fn token(kind: tokora::KindOf<'inp, Self>, text: tokora::SliceOf<'inp, Self>) -> T {
     LogosLexer::<'inp, T>::token(kind, text)
   }
 }

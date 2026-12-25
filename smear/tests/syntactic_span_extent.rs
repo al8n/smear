@@ -114,11 +114,7 @@
 use std::{collections::BTreeSet, path::PathBuf};
 
 use smear::{
-  lexer::{
-    Tokens,
-    graphql::syntactic::SyntacticLexer,
-    tk::{Failure, Limits, ParserContext, Verbose, parse::parse_with},
-  },
+  lexer::{Tokens, graphql::syntactic::SyntacticLexer},
   parser::graphql::{
     GraphQL,
     ast::Document,
@@ -126,7 +122,9 @@ use smear::{
     syntactic::{self, GraphqlLexer, document},
   },
 };
-use tokora::{SimpleSpan, lexer::Lexed};
+use tokora::{
+  Failure, Limits, ParserContext, SimpleSpan, Verbose, lexer::Lexed, parse::parse_with,
+};
 
 #[path = "support/span_extent.rs"]
 mod extent;

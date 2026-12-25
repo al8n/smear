@@ -1,10 +1,7 @@
 //! Full GraphQL document-production tests.
 
-use smear_lexer::{
-  graphql::syntactic::SyntacticTokenKind,
-  tk::{FatalContext, PResult},
-};
-use tokora::SimpleSpan;
+use smear_lexer::graphql::syntactic::SyntacticTokenKind;
+use tokora::{FatalContext, PResult, SimpleSpan};
 
 use super::{definition, definition_or_extension, described_definition, document};
 use crate::graphql::{

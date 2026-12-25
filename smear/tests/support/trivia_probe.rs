@@ -19,8 +19,8 @@
 //! Nothing here names a dialect. Both gates instantiate it at their own `LosslessLexer` and pass
 //! their own alphabet, so the module compiles under either dialect's feature and under both.
 
-use smear::lexer::{Tokens, tk::Lexer};
-use tokora::{Span, Token, lexer::Lexed};
+use smear::lexer::Tokens;
+use tokora::{Lexer, Span, Token, lexer::Lexed};
 
 /// One source carrying every ignorable form, for the behavioural half of the `SURFACES_TRIVIA`
 /// guards.

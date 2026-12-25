@@ -15,16 +15,14 @@
 //! - a materialization failure names *this* dialect.
 #![cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
 
-use smear::{
-  lexer::tk::cst::MAX_TREE_DEPTH,
-  parser::graphqlx::{
-    kinds::{GraphQLxLang, SyntaxKind as X},
-    lossless::{
-      parse_document,
-      runner::test_support::{nest, open_raw_kind},
-    },
+use smear::parser::graphqlx::{
+  kinds::{GraphQLxLang, SyntaxKind as X},
+  lossless::{
+    parse_document,
+    runner::test_support::{nest, open_raw_kind},
   },
 };
+use tokora::cst::MAX_TREE_DEPTH;
 
 /// The node-kind pre-order of a parse's *tokens*, in document order.
 fn token_kinds(node: &rowan::SyntaxNode<GraphQLxLang>) -> Vec<X> {

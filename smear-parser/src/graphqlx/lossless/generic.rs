@@ -71,7 +71,8 @@ use super::{
   ty::{TypeAt, path, type_path, type_ref},
 };
 
-use crate::lossless::{lossless_drivers, recover::look, tk::PResult};
+use crate::lossless::{lossless_drivers, recover::look};
+use tokora::PResult;
 
 /// What a `where` clause reads at a head behind a predicate, as `where_goes_on` decides it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

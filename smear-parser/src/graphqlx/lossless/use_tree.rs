@@ -62,7 +62,8 @@ use super::{
   value::string_value,
 };
 
-use crate::lossless::{lossless_drivers, tk::PResult};
+use crate::lossless::lossless_drivers;
+use tokora::PResult;
 
 /// `(:: Name)*` after a use path's first name, for as long as a name follows each `::`.
 ///

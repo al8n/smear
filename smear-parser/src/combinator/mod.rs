@@ -50,9 +50,8 @@ pub(crate) use memory::list_of;
   any(feature = "graphql", feature = "graphqlx")
 ))]
 pub(crate) use memory::{list, make_room, nest};
-pub use smear_lexer::tk::SliceOf;
 pub use token::*;
-pub use tokora::utils::Equivalent;
+pub use tokora::{SliceOf, utils::Equivalent};
 
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 mod tests;

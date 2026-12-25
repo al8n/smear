@@ -20,10 +20,8 @@
 //!
 //! There are no generic statics, so the counts lie in one map by [`KindSpace::NAME`].
 
-use super::{
-  KindSpace,
-  tk::{Context, CstEmitter, Input, PResult, cst::EventMark},
-};
+use super::KindSpace;
+use tokora::{Context, CstEmitter, Input, PResult, cst::EventMark};
 
 /// What `body` takes is a node of this kind. If it fails there is no node, and what it had taken lies in
 /// the one around it.

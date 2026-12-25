@@ -104,8 +104,8 @@ fn the_lossless_lexer_surfaces_every_trivia_form() {
 #[test]
 fn tokoras_cst_layer_is_in_scope() {
   // Proves the `rowan` feature actually reaches tokora, not just this crate.
-  fn _assert_sink_type_exists<'inp, L: smear::lexer::tk::Lexer<'inp>, E>(
-    _: Option<smear::lexer::tk::cst::Sink<'inp, L, E>>,
+  fn _assert_sink_type_exists<'inp, L: tokora::Lexer<'inp>, E>(
+    _: Option<tokora::cst::Sink<'inp, L, E>>,
   ) {
   }
 }

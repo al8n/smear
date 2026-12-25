@@ -37,9 +37,9 @@ use crate::{
   lossless::{
     meter::Meters as _,
     recover::{allowances, keyword_of, look, may_look},
-    tk::{Context, PResult, cst::EventMark, input::Tok},
   },
 };
+use tokora::{Context, PResult, cst::EventMark, input::Tok};
 
 /// The token kinds a `Value` may begin with — what an "expected a value" diagnostic names.
 ///

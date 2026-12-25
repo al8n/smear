@@ -4,15 +4,13 @@
 // drive GraphQL and GraphQL-like alike. Every atom runs over the full source matrix (`str`,
 // `[u8]`, and `Bytes`).
 
-use smear_lexer::{
-  tk::{
-    Emitter, Failure, Fatal, Halt, Input, Lexer, Limits, PResult, ParserContext, Verbose,
-    parse::parse_with,
-  },
-  tokora::{
-    SimpleSpan,
-    error::{UnexpectedEot, UnexpectedToken},
-  },
+use smear_lexer::tokora::{
+  SimpleSpan,
+  error::{UnexpectedEot, UnexpectedToken},
+};
+use tokora::{
+  Emitter, Failure, Fatal, Halt, Input, Lexer, Limits, PResult, ParserContext, Verbose,
+  parse::parse_with,
 };
 
 use super::{enum_value, ident, try_enum_value, try_ident};

@@ -72,7 +72,8 @@ use super::{
   value::Constness,
 };
 
-use crate::lossless::{lossless_drivers, tk::PResult};
+use crate::lossless::lossless_drivers;
+use tokora::PResult;
 
 /// `on NamedType` — the type condition of an inline fragment or a fragment definition.
 ///

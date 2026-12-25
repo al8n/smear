@@ -8,8 +8,8 @@
 //!
 //! See the [GraphQL Arguments specification](https://spec.graphql.org/draft/#sec-Language.Arguments).
 
-use smear_lexer::{graphqlx::syntactic::SyntacticTokenKind as Kind, tk::PResult};
-use tokora::{SimpleSpan, punct::Paren};
+use smear_lexer::graphqlx::syntactic::SyntacticTokenKind as Kind;
+use tokora::{PResult, SimpleSpan, punct::Paren};
 
 use super::{
   GraphqlxContext, GraphqlxInput, graphqlx_api, take, take_name,

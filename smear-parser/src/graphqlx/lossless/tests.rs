@@ -15,10 +15,8 @@ use super::{
   runner::{DoorInput, LosslessEmitter, parse_lossless_document, profile},
   value::{Constness, value},
 };
-use crate::{
-  graphqlx::error::ErrorData,
-  lossless::tk::{Failure, Halt, Limits, Tokens, cst::Sink},
-};
+use crate::graphqlx::error::ErrorData;
+use tokora::{Failure, Halt, Limits, Tokens, cst::Sink};
 
 /// Runs `cell` as the one root of a door's parse of `src`, its lexer started in `state`, and hands
 /// back what `cell` answered.

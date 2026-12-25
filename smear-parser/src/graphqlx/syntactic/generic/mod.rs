@@ -5,13 +5,10 @@
 //! What ends a `where` clause is told by the next two tokens, which nothing takes, so a following
 //! definition remains available to its caller.
 
-use smear_lexer::{
-  graphqlx::{
-    ContextualKeyword, keyword::contextual_keyword, syntactic::SyntacticTokenKind as Kind,
-  },
-  tk::PResult,
+use smear_lexer::graphqlx::{
+  ContextualKeyword, keyword::contextual_keyword, syntactic::SyntacticTokenKind as Kind,
 };
-use tokora::SimpleSpan;
+use tokora::{PResult, SimpleSpan};
 
 use super::{
   GraphqlxContext, GraphqlxInput, eat_keyword, eat_name, graphqlx_api, mark, path, peek_keyword,

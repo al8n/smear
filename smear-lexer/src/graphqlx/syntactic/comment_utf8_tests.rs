@@ -21,7 +21,6 @@ use crate::{
   limits::LosslessLimits,
   steps::Steps,
   string_lexer::utf8_cases::{self, Case, Unknown},
-  tk,
 };
 
 /// A comment every byte source must refuse, then the line after it.
@@ -604,7 +603,7 @@ fn assert_ceiling_refusal<'a, L, T, Char>(
   comment: Range<usize>,
   label: &str,
 ) where
-  L: tk::Lexer<'a, Token = T, Offset = usize, Span = SimpleSpan>,
+  L: tokora::Lexer<'a, Token = T, Offset = usize, Span = SimpleSpan>,
   T: tokora::Token<'a, Error = LexerErrors<Char, LimitExceeded>>,
   Char: core::fmt::Debug,
 {

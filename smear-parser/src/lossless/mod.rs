@@ -51,14 +51,10 @@ pub(crate) use macros::{
   lossless_error_impls, lossless_roots,
 };
 
-/// tokora's input layer, by the crate's one name for it.
-pub(crate) use crate::tk;
-
-use tk::{
-  Context, CstEmitter, Lexer,
+use tokora::{
+  Context, CstEmitter, Lexer, SimpleSpan,
   problem::{UnexpectedEndOf, UnexpectedTokenOf},
 };
-use tokora::SimpleSpan;
 
 /// What the parts of this module ask of the context that a lossless parse runs in.
 ///

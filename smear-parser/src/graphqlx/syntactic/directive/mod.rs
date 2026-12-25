@@ -9,8 +9,8 @@
 //!
 //! See the [GraphQL Directives specification](https://spec.graphql.org/draft/#sec-Language.Directives).
 
-use smear_lexer::{graphqlx::syntactic::SyntacticTokenKind as Kind, tk::PResult};
-use tokora::SimpleSpan;
+use smear_lexer::graphqlx::syntactic::SyntacticTokenKind as Kind;
+use tokora::{PResult, SimpleSpan};
 
 use super::{
   GraphqlxContext, GraphqlxInput,

@@ -77,7 +77,7 @@ use super::{
 crate::lossless::description_head_predicate!(smear_lexer::graphql::lossless::LosslessTokenKind);
 crate::lossless::directive_location_predicate!(smear_lexer::graphql::ContextualKeyword);
 
-use crate::lossless::tk::{PResult, cst::EventMark};
+use tokora::{PResult, cst::EventMark};
 
 /// `StringValue` — a definition's leading documentation string.
 ///

@@ -44,7 +44,8 @@ use super::{
   trivia::{eat_if, expect, peek_kind},
 };
 
-use crate::lossless::{lossless_drivers, tk::PResult};
+use crate::lossless::lossless_drivers;
+use tokora::PResult;
 
 /// `Name`
 ///

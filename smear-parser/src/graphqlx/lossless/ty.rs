@@ -42,7 +42,8 @@ use super::{
   value::block_junk,
 };
 
-use crate::lossless::{lossless_drivers, tk::PResult};
+use crate::lossless::lossless_drivers;
+use tokora::PResult;
 
 /// Where a type is read. The three readings part in one place only: inside a block, where what the
 /// productions around a typed form read next is left to them.

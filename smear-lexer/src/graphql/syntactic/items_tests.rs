@@ -6,7 +6,8 @@
 
 use std::{format, string::String};
 
-use crate::{graphql::syntactic::SyntacticLexer, limits::SyntacticLimits, steps::Steps, tk::Halt};
+use crate::{graphql::syntactic::SyntacticLexer, limits::SyntacticLimits, steps::Steps};
+use tokora::Halt;
 
 /// Every item, its span and its text, and what stands there when no item comes any more.
 macro_rules! render_full {

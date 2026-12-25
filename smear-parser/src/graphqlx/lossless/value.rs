@@ -101,11 +101,8 @@ use super::{
   ty::{TypeAt, path, path_root, path_tail, type_generics},
 };
 
-use crate::lossless::{
-  lossless_drivers,
-  recover::look,
-  tk::{Failure, PResult, cst::EventMark},
-};
+use crate::lossless::{lossless_drivers, recover::look};
+use tokora::{Failure, PResult, cst::EventMark};
 
 /// The spec's `[Const]` grammar parameter, as an argument, and the schema position beside it.
 ///

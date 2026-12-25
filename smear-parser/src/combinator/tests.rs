@@ -1,9 +1,7 @@
 #![cfg(any(feature = "graphql", feature = "graphqlx"))]
 
-use smear_lexer::{
-  tk::{Context, FatalContext, Halt, Input, Lexer, PResult, parse::parse},
-  tokora::error::{Unclosed, UnexpectedEot, UnexpectedToken},
-};
+use smear_lexer::tokora::error::{Unclosed, UnexpectedEot, UnexpectedToken};
+use tokora::{Context, FatalContext, Halt, Input, Lexer, PResult, parse::parse};
 
 #[cfg(feature = "graphql")]
 use smear_lexer::graphql::syntactic::SyntacticLexer;
@@ -123,9 +121,9 @@ mod enclosed {
   use smear_lexer::{
     SyntaxErrorKind::{self, UnclosedDelimiter, UnexpectedToken},
     graphql::syntactic::{SyntacticLexer, SyntacticTokenKind as Kind},
-    tk::{Input, Limits, ParserContext, Verbose, parse::parse_with},
     tokora::{SimpleSpan, punct::Bracket},
   };
+  use tokora::{Input, Limits, ParserContext, Verbose, parse::parse_with};
 
   use super::super::{Enclosed, enclosed};
   use crate::graphql::{GraphQL, error::GraphqlErrors};

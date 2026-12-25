@@ -1,5 +1,4 @@
-use smear_lexer::tk::{FatalContext, PResult};
-use tokora::ParseAttempt;
+use tokora::{FatalContext, PResult, ParseAttempt};
 
 use super::*;
 use crate::graphql::{GraphQL, ast, error::GraphqlErrors, syntactic};
@@ -69,8 +68,7 @@ fn direct_ast_parsers_infer_sources_and_return_source_slices() {
 /// A bracket past the ceiling is told at the bracket itself, whatever the emitter does with it.
 #[test]
 fn an_emitter_is_told_the_bracket_that_the_lexer_stops_at() {
-  use smear_lexer::tk::{Limits, ParserContext, Verbose, parse::parse_with};
-  use tokora::emitter::DiagnosticKind;
+  use tokora::{Limits, ParserContext, Verbose, emitter::DiagnosticKind, parse::parse_with};
 
   type Collects<'inp> = ParserContext<
     'inp,

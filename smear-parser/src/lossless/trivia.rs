@@ -30,14 +30,11 @@
 
 use tokora::{SimpleSpan, Token as _, error::UnexpectedToken, span::Spanned, utils::DowncastRef};
 
-use super::{
-  LosslessContext,
-  recover::report_unexpected,
-  tk::{
-    Context, Input, PResult,
-    input::{Kind, Tok},
-    problem::UnexpectedTokenOf,
-  },
+use super::{LosslessContext, recover::report_unexpected};
+use tokora::{
+  Context, Input, PResult,
+  input::{Kind, Tok},
+  problem::UnexpectedTokenOf,
 };
 
 /// The kind of a token.

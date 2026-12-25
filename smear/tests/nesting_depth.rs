@@ -625,16 +625,13 @@ type GraphqlRefusal = (
 /// anyway; under `Fatal` that report is the return.
 #[cfg(feature = "graphql")]
 fn graphql_recovering_refusal(src: &str, what: &str) -> GraphqlRefusal {
-  use smear::{
-    lexer::tk::{Failure, Limits, ParserContext, Verbose, parse::parse_with},
-    parser::graphql::{
-      GraphQL,
-      ast::Document,
-      error::{ErrorData, GraphqlErrors},
-      syntactic::{GraphqlLexer, document},
-    },
+  use smear::parser::graphql::{
+    GraphQL,
+    ast::Document,
+    error::{ErrorData, GraphqlErrors},
+    syntactic::{GraphqlLexer, document},
   };
-  use tokora::SimpleSpan;
+  use tokora::{Failure, Limits, ParserContext, SimpleSpan, Verbose, parse::parse_with};
 
   type RecoveringEmitter<'inp> = Verbose<GraphqlErrors<&'inp str>, SimpleSpan>;
   type RecoveringCtx<'inp> = ParserContext<
@@ -757,16 +754,13 @@ type GraphqlxRefusal = (
 /// emitter — [`graphql_recovering_refusal`]'s twin, which carries the reasoning.
 #[cfg(feature = "graphqlx")]
 fn graphqlx_recovering_refusal(src: &str, what: &str) -> GraphqlxRefusal {
-  use smear::{
-    lexer::tk::{Failure, Limits, ParserContext, Verbose, parse::parse_with},
-    parser::graphqlx::{
-      GraphQLx,
-      ast::Document,
-      error::{ErrorData, GraphqlxErrors},
-      syntactic::{GraphqlxLexer, document},
-    },
+  use smear::parser::graphqlx::{
+    GraphQLx,
+    ast::Document,
+    error::{ErrorData, GraphqlxErrors},
+    syntactic::{GraphqlxLexer, document},
   };
-  use tokora::SimpleSpan;
+  use tokora::{Failure, Limits, ParserContext, SimpleSpan, Verbose, parse::parse_with};
 
   type RecoveringEmitter<'inp> = Verbose<GraphqlxErrors<&'inp str>, SimpleSpan>;
   type RecoveringCtx<'inp> = ParserContext<
@@ -1131,11 +1125,7 @@ fn bang_chain(before: &str, keyword: &str, prefixes: usize, after: &str) -> Stri
 #[test]
 fn the_recovering_syntactic_door_refuses_a_bang_chain_at_its_first_brace() {
   use smear::{
-    lexer::{
-      graphqlx::syntactic::SyntacticTokenKind,
-      tk::{Failure, Limits, ParserContext, Verbose, parse::parse_with},
-      tokora::SimpleSpan,
-    },
+    lexer::{graphqlx::syntactic::SyntacticTokenKind, tokora::SimpleSpan},
     parser::graphqlx::{
       GraphQLx,
       ast::Document,
@@ -1143,6 +1133,7 @@ fn the_recovering_syntactic_door_refuses_a_bang_chain_at_its_first_brace() {
       syntactic::{GraphqlxLexer, document},
     },
   };
+  use tokora::{Failure, Limits, ParserContext, Verbose, parse::parse_with};
 
   /// The recording emitter, with the grammar brand spelled out: `Emitter<'inp, L, Lang>` is
   /// implemented only where the brand matches.
@@ -1390,11 +1381,7 @@ fn a_use_group_chain_is_refused_at_the_ceiling_and_returns() {
 #[test]
 fn a_use_group_chain_under_a_recovering_emitter_nests_no_deeper_than_the_ceiling() {
   use smear::{
-    lexer::{
-      graphqlx::syntactic::SyntacticTokenKind,
-      tk::{Failure, Limits, ParserContext, Verbose, parse::parse_with},
-      tokora::SimpleSpan,
-    },
+    lexer::{graphqlx::syntactic::SyntacticTokenKind, tokora::SimpleSpan},
     parser::graphqlx::{
       GraphQLx,
       ast::Document,
@@ -1402,6 +1389,7 @@ fn a_use_group_chain_under_a_recovering_emitter_nests_no_deeper_than_the_ceiling
       syntactic::{GraphqlxLexer, document},
     },
   };
+  use tokora::{Failure, Limits, ParserContext, Verbose, parse::parse_with};
 
   type RecoveringEmitter<'inp> = Verbose<GraphqlxErrors<&'inp str>, SimpleSpan>;
   type RecoveringCtx<'inp> = ParserContext<
@@ -1852,11 +1840,7 @@ fn a_mod_chain_is_refused_at_the_ceiling_and_returns() {
 #[test]
 fn a_mod_chain_under_a_recovering_emitter_nests_no_deeper_than_the_ceiling() {
   use smear::{
-    lexer::{
-      graphqlx::syntactic::SyntacticTokenKind,
-      tk::{Failure, Limits, ParserContext, Verbose, parse::parse_with},
-      tokora::SimpleSpan,
-    },
+    lexer::{graphqlx::syntactic::SyntacticTokenKind, tokora::SimpleSpan},
     parser::graphqlx::{
       GraphQLx,
       ast::Document,
@@ -1864,6 +1848,7 @@ fn a_mod_chain_under_a_recovering_emitter_nests_no_deeper_than_the_ceiling() {
       syntactic::{GraphqlxLexer, document},
     },
   };
+  use tokora::{Failure, Limits, ParserContext, Verbose, parse::parse_with};
 
   type RecoveringEmitter<'inp> = Verbose<GraphqlxErrors<&'inp str>, SimpleSpan>;
   type RecoveringCtx<'inp> = ParserContext<
@@ -1983,17 +1968,14 @@ fn braceless_schema_mods(count: usize) -> String {
 #[test]
 fn a_schema_missing_its_brace_in_a_module_chain_is_refused_in_the_first_module() {
   use smear::{
-    lexer::{
-      graphqlx::syntactic::SyntacticTokenKind,
-      tk::{Failure, Limits, ParserContext, Verbose, parse::parse_with},
-      tokora::SimpleSpan,
-    },
+    lexer::{graphqlx::syntactic::SyntacticTokenKind, tokora::SimpleSpan},
     parser::graphqlx::{
       GraphQLx,
       error::{ErrorData, Expectation, GraphqlxErrors},
       syntactic::{GraphqlxLexer, document},
     },
   };
+  use tokora::{Failure, Limits, ParserContext, Verbose, parse::parse_with};
 
   type RecoveringEmitter<'inp> = Verbose<GraphqlxErrors<&'inp str>, SimpleSpan>;
   type RecoveringCtx<'inp> = ParserContext<
@@ -3968,9 +3950,8 @@ fn a_refusal_ends_every_document_root() {
 fn tokoras_own_descent_trip_lands_terminal_in_both_dialects() {
   use smear::parser::{
     graphql::lossless::GraphqlLosslessErrors, graphqlx::lossless::GraphqlxLosslessErrors,
-    lexer::tk::Halt,
   };
-  use tokora::error::MaybeTerminal;
+  use tokora::{Halt, error::MaybeTerminal};
 
   let mut cells = 0usize;
 

@@ -7,11 +7,8 @@
 
 use std::vec::Vec;
 
-use smear_lexer::{
-  graphql::syntactic::SyntacticTokenKind,
-  tk::{FatalContext, PResult},
-};
-use tokora::{ParseAttempt, SimpleSpan, utils::Equivalent};
+use smear_lexer::graphql::syntactic::SyntacticTokenKind;
+use tokora::{FatalContext, PResult, ParseAttempt, SimpleSpan, utils::Equivalent};
 
 use super::description;
 use crate::graphql::{
@@ -1495,12 +1492,8 @@ fn a_rejected_definition_head_names_the_production_it_expected() {
 /// without fabricating a closer token.
 #[test]
 fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
-  use smear_lexer::{
-    SyntaxErrorKind,
-    limits::SyntacticLimits,
-    tk::{Limits, ParserContext, Verbose, parse::parse_with},
-  };
-  use tokora::emitter::DiagnosticKind;
+  use smear_lexer::{SyntaxErrorKind, limits::SyntacticLimits};
+  use tokora::{Limits, ParserContext, Verbose, emitter::DiagnosticKind, parse::parse_with};
 
   type Vx<'inp> = ParserContext<
     'inp,

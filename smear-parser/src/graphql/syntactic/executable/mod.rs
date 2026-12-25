@@ -7,9 +7,8 @@
 use smear_lexer::{
   graphql::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind},
   keywords::{Fragment, Mutation, Query, Subscription},
-  tk::PResult,
 };
-use tokora::{SimpleSpan, punct::Paren};
+use tokora::{PResult, SimpleSpan, punct::Paren};
 
 use super::{
   GraphqlContext, GraphqlInput,

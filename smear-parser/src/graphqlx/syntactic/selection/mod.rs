@@ -4,11 +4,8 @@
 //! a spread whether that is a named spread, a typed inline fragment, or an untyped one. What may
 //! follow a field is told by the token that does.
 
-use smear_lexer::{
-  graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind},
-  tk::{PResult, ParseAttempt},
-};
-use tokora::{SimpleSpan, punct::Brace};
+use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind};
+use tokora::{PResult, ParseAttempt, SimpleSpan, punct::Brace};
 
 use super::{
   GraphqlxContext, GraphqlxInput,

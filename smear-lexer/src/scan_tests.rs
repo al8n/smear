@@ -11,7 +11,7 @@ use std::{format, string::String, vec::Vec};
 
 use tokora::{ReadFrontier, SimpleSpan, Source, Token};
 
-use crate::tk::{self, Aside, Scan};
+use tokora::{Aside, Scan};
 
 /// Texts of up to this many symbols are tried in full. One of four passes too, and takes half a
 /// minute.
@@ -178,7 +178,7 @@ fn lexed<'inp, L, T, S>(
 where
   S: Source<usize> + ?Sized + 'inp,
   T: Token<'inp>,
-  L: tk::Lexer<'inp, Source = S, Token = T, Span = SimpleSpan, Offset = usize>,
+  L: tokora::Lexer<'inp, Source = S, Token = T, Span = SimpleSpan, Offset = usize>,
   L::State: Copy,
 {
   let mut at = 0;
@@ -233,7 +233,7 @@ fn token_of<'inp, L, T, S>(
 where
   S: Source<usize> + ?Sized + 'inp,
   T: Token<'inp>,
-  L: tk::Lexer<'inp, Source = S, Token = T, Offset = usize>,
+  L: tokora::Lexer<'inp, Source = S, Token = T, Offset = usize>,
 {
   let token = match aside {
     Aside::Token(token) => token,
@@ -264,7 +264,7 @@ where
   S: Source<usize> + ?Sized + 'inp,
   T: Token<'inp>,
   T::Error: Debug,
-  L: tk::Lexer<'inp, Source = S, Token = T, Span = SimpleSpan, Offset = usize>,
+  L: tokora::Lexer<'inp, Source = S, Token = T, Span = SimpleSpan, Offset = usize>,
   L::State: Copy,
 {
   let (mut items, stopped) = lexed::<L, T, S>(src, state);
@@ -309,7 +309,7 @@ where
   S: Source<usize> + ?Sized + 'inp,
   T: Token<'inp> + PartialEq + Debug,
   T::Error: PartialEq + Debug,
-  L: tk::Lexer<'inp, Source = S, Token = T, Span = SimpleSpan, Offset = usize>,
+  L: tokora::Lexer<'inp, Source = S, Token = T, Span = SimpleSpan, Offset = usize>,
   L::State: Copy + PartialEq + Debug,
 {
   let (items, _) = lexed::<L, T, S>(whole, state);

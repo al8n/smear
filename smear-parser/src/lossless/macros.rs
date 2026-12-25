@@ -161,10 +161,10 @@ macro_rules! lossless_error_impls {
     ///
     /// `TerminalEndOfInput` is whatever ended the reading and no more text mends. The levels and the
     /// items that a parse may have say so themselves. A source that is not whole ends as a short one.
-    impl<S> ::core::convert::From<$crate::lossless::tk::Halt<usize>> for $errors<S> {
+    impl<S> ::core::convert::From<::tokora::Halt<usize>> for $errors<S> {
       #[inline]
-      fn from(halt: $crate::lossless::tk::Halt<usize>) -> Self {
-        use $crate::lossless::tk::Halt;
+      fn from(halt: ::tokora::Halt<usize>) -> Self {
+        use ::tokora::Halt;
 
         let at = *halt.at();
         let span = ::tokora::SimpleSpan::new(at, at);
@@ -195,23 +195,19 @@ macro_rules! lossless_door {
   ) => {
     /// Where the errors of a parse go: it keeps them, and counts what the parse takes.
     pub(crate) type LosslessEmitter<'inp> =
-      $crate::lossless::meter::Metered<$crate::lossless::tk::Verbose<$errors<&'inp str>>>;
+      $crate::lossless::meter::Metered<::tokora::Verbose<$errors<&'inp str>>>;
 
     /// The context that a door runs a production in.
-    pub(crate) type DoorContext<'inp> = $crate::lossless::tk::ParserContext<
+    pub(crate) type DoorContext<'inp> = ::tokora::ParserContext<
       'inp,
       $crate::$dm::$dl::Lexer<'inp, str>,
       $errors<&'inp str>,
-      $crate::lossless::tk::cst::Sink<
-        'inp,
-        $crate::$dm::$dl::Lexer<'inp, str>,
-        LosslessEmitter<'inp>,
-      >,
+      ::tokora::cst::Sink<'inp, $crate::$dm::$dl::Lexer<'inp, str>, LosslessEmitter<'inp>>,
       $crate::$dm::$dl::Brand,
     >;
 
     /// The input that a door hands to a production.
-    pub(crate) type DoorInput<'inp> = $crate::lossless::tk::Input<'inp, DoorContext<'inp>>;
+    pub(crate) type DoorInput<'inp> = ::tokora::Input<'inp, DoorContext<'inp>>;
 
     /// Runs `root` over `src` within `limits`, and makes the tree of what it took.
     ///
@@ -237,10 +233,10 @@ macro_rules! lossless_door {
       limits: $crate::$dm::$dl::LexerState,
       root: impl ::core::ops::FnOnce(
         &mut DoorInput<'inp>,
-      ) -> $crate::lossless::tk::PResult<'inp, (), DoorContext<'inp>>,
+      ) -> ::tokora::PResult<'inp, (), DoorContext<'inp>>,
       mut lend: impl ::core::ops::FnMut(&$value<&'inp str>),
     ) -> Parse {
-      use $crate::lossless::tk::{Failure, Halt, Limits, Verbose, cst, emitter::DiagnosticKind};
+      use ::tokora::{Failure, Halt, Limits, Verbose, cst, emitter::DiagnosticKind};
 
       let emitter = LosslessEmitter::new(Verbose::with_max_diagnostics(limits.max_diagnostics()));
       let bounds = Limits::DEFAULT

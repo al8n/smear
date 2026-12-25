@@ -8,12 +8,10 @@
 
 use std::vec::Vec;
 
-use smear_lexer::{
-  graphqlx::syntactic::SyntacticTokenKind as Kind,
-  tk::{Failure, PResult, problem::TooFewOf},
-};
+use smear_lexer::graphqlx::syntactic::SyntacticTokenKind as Kind;
 use tokora::{
-  SimpleSpan,
+  Failure, PResult, SimpleSpan,
+  problem::TooFewOf,
   punct::{Angle, Bracket},
 };
 

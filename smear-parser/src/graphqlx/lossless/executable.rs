@@ -99,10 +99,8 @@ pub(crate) fn starts_executable_keyword(keyword: Option<Keyword>) -> bool {
   )
 }
 
-use crate::lossless::{
-  lossless_drivers,
-  tk::{Failure, PResult, cst::EventMark},
-};
+use crate::lossless::lossless_drivers;
+use tokora::{Failure, PResult, cst::EventMark};
 
 /// The description a described position may open with — a **bare string token**, no node.
 ///

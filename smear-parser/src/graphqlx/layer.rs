@@ -2,10 +2,8 @@
 
 use std::{alloc::Global, vec::Vec};
 
-use smear_lexer::{
-  SyntaxErrorKind, graphqlx::syntactic::SyntacticState, limits::SyntacticLimits, tk::Lexer,
-};
-use tokora::{SimpleSpan, Source, diagnostic::Diagnose};
+use smear_lexer::{SyntaxErrorKind, graphqlx::syntactic::SyntacticState, limits::SyntacticLimits};
+use tokora::{Lexer, SimpleSpan, Source, diagnostic::Diagnose};
 
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 use super::lossless;

@@ -14,16 +14,13 @@
 //! `=` and validate the const-value tail without consuming a wrong token.
 
 use core::alloc::Allocator;
-use smear_lexer::{
-  graphql::{
-    ContextualKeyword,
-    keyword::contextual_keyword,
-    syntactic::{SyntacticToken, SyntacticTokenKind as Kind},
-  },
-  tk::{Failure, FailureOf, PResult, ParseAttempt},
+use smear_lexer::graphql::{
+  ContextualKeyword,
+  keyword::contextual_keyword,
+  syntactic::{SyntacticToken, SyntacticTokenKind as Kind},
 };
 use tokora::{
-  SimpleSpan,
+  Failure, FailureOf, PResult, ParseAttempt, SimpleSpan,
   punct::{Brace, Bracket},
   span::Spanned,
 };

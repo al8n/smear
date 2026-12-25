@@ -25,8 +25,7 @@
 //! two sides have been unified cannot fail, and nothing announces that on its own, so it is said
 //! here.
 
-use smear_lexer::tk::{FatalContext, PResult};
-use tokora::span::AsSpan;
+use tokora::{FatalContext, PResult, span::AsSpan};
 
 use super::{
   MaterializedInt, const_value, float_value, int_value, list_value, object_value, try_int_value,

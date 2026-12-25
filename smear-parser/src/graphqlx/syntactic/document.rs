@@ -5,11 +5,8 @@
 //! type-system definitions with GraphQLx `use` items, inline modules, generic
 //! headers, rooted paths, `where` clauses, and type-system extensions.
 
-use smear_lexer::{
-  graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind},
-  tk::PResult,
-};
-use tokora::SimpleSpan;
+use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind};
+use tokora::{PResult, SimpleSpan};
 
 use super::{
   GraphqlxContext, GraphqlxInput,

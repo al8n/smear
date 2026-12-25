@@ -18,8 +18,8 @@ use crate::{
     self, BLANK, BYTE_ORDER_MARK, CLOSES, DIGIT, MARK, NAME, NAME_START, OPENS, Text, class_of,
     number_frontier, plain_integer, run_end,
   },
-  tk::{self, Aside, Scan},
 };
+use tokora::{Aside, Scan};
 
 use super::{SyntacticLexer, SyntacticToken, SyntacticTokenKind as Kind, number::NumberUnit};
 
@@ -68,7 +68,7 @@ type Out<'inp, S> =
 /// A string literal is left aside, since its token says more than its kind and its text. A bracket
 /// that opens more levels than the state allows stops the parse in front of it, and so does the
 /// next token where a caller handed in a state that is already past its ceiling.
-impl<'inp, S> tk::Lexer<'inp> for SyntacticLexer<'inp, S>
+impl<'inp, S> tokora::Lexer<'inp> for SyntacticLexer<'inp, S>
 where
   S: Text<'inp, Unit: NumberUnit> + ?Sized,
 {
@@ -84,7 +84,7 @@ where
     src: &'inp S,
     mut at: usize,
     state: &mut SyntacticLimits,
-    out: &mut Aside<Self::Token, tk::LexErrorOf<'inp, Self>>,
+    out: &mut Aside<Self::Token, tokora::LexErrorOf<'inp, Self>>,
     (): &mut (),
   ) -> Scan<Kind> {
     let bytes = src.octets();

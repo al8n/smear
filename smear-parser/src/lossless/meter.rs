@@ -8,7 +8,7 @@
 
 use core::cell::Cell;
 
-use super::tk::{Answer, Emitter, KindOf, LexErrorOf, Lexer, Problem, alloc::Alloc, cst::Sink};
+use tokora::{Answer, Emitter, KindOf, LexErrorOf, Lexer, Problem, alloc::Alloc, cst::Sink};
 
 /// How many items a parse has taken, and how many of them it has given back.
 ///

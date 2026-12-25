@@ -1,12 +1,12 @@
 //! What the nodes of both dialects are kept in: a list, and a value behind a pointer.
 //!
 //! All of it lies in the memory that the context names, and a refusal of that is the parse's
-//! [stop](smear_lexer::tk::Halt::Memory). A production spells neither itself, so this is said here
+//! [stop](tokora::Halt::Memory). A production spells neither itself, so this is said here
 //! alone.
 
 use std::{boxed::Box, vec::Vec};
 
-use smear_lexer::tk::{Context, Input, PResult};
+use tokora::{Context, Input, PResult};
 
 use crate::value::{Nest, Nestable};
 

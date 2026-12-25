@@ -4,11 +4,8 @@
 //! Operation and fragment tails add GraphQLx generic headers, paths, and
 //! optional `where` clauses.
 
-use smear_lexer::{
-  graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind},
-  tk::PResult,
-};
-use tokora::{SimpleSpan, punct::Paren};
+use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind};
+use tokora::{PResult, SimpleSpan, punct::Paren};
 
 use super::{
   GraphqlxContext, GraphqlxInput,

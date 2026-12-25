@@ -26,9 +26,10 @@ use smear_lexer::{
     syntactic::{SyntacticState, SyntacticTokenKind},
   },
   limits::SyntacticLimits,
-  tk::{Failure, Limits, PResult, ParserContext, Verbose, parse},
 };
-use tokora::{SimpleSpan as Span, error::MaybeTerminal};
+use tokora::{
+  Failure, Limits, PResult, ParserContext, SimpleSpan as Span, Verbose, error::MaybeTerminal, parse,
+};
 
 use crate::graphqlx::{
   GraphQLx,

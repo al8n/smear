@@ -8,14 +8,12 @@ use std::vec::Vec;
 
 use tokora::SimpleSpan;
 
-use super::{
-  meter::Metered,
-  tk::{
-    Lexer, Verbose,
-    alloc::Alloc,
-    cst::{Cst, CstText, FinishError},
-    emitter::{DiagnosticKind, Severity},
-  },
+use super::meter::Metered;
+use tokora::{
+  Lexer, Verbose,
+  alloc::Alloc,
+  cst::{Cst, CstText, FinishError},
+  emitter::{DiagnosticKind, Severity},
 };
 
 /// One thing that a lossless parse has told, without the source and without the error's own value.
@@ -241,7 +239,7 @@ impl core::error::Error for MintError {}
 ///
 /// - its bytes do not bound its nodes: a node may be empty;
 /// - its depth is bounded by tokora's
-///   [`MAX_TREE_DEPTH`](crate::lossless::tk::cst::MAX_TREE_DEPTH) alone, and not by a limit of the lexer;
+///   [`MAX_TREE_DEPTH`](tokora::cst::MAX_TREE_DEPTH) alone, and not by a limit of the lexer;
 /// - its diagnostics are those that the parse has told;
 /// - its nodes may stand anywhere. A projection refuses a node that it does not expect, and reads none
 ///   as something else.

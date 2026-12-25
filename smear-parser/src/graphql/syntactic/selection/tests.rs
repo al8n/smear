@@ -8,11 +8,8 @@
 //! `parse_selection_set` verdicts — excluding the empty-`{}` row, which parser-next
 //! rejects per the spec-cardinality rule (plan Amendment 2).
 
-use smear_lexer::{
-  graphql::syntactic::SyntacticTokenKind,
-  tk::{Failure, FatalContext, PResult},
-};
-use tokora::{ParseAttempt, SimpleSpan, utils::Equivalent};
+use smear_lexer::graphql::syntactic::SyntacticTokenKind;
+use tokora::{Failure, FatalContext, PResult, ParseAttempt, SimpleSpan, utils::Equivalent};
 
 use super::{
   field, fragment_spread, inline_fragment, selection, selection_set, try_type_condition,

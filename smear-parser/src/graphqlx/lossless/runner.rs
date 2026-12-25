@@ -12,11 +12,9 @@ use smear_lexer::{
 use super::{GraphqlxLosslessErrorValue, GraphqlxLosslessErrors};
 use crate::{
   graphqlx::{error::ErrorData, kinds::SyntaxKind as K},
-  lossless::{
-    LosslessSource, Refused,
-    tk::cst::{CstProfile, KindValidator},
-  },
+  lossless::{LosslessSource, Refused},
 };
+use tokora::cst::{CstProfile, KindValidator};
 
 /// What this dialect says of its tree: the kind of each token in it ([`kind_map`](super::kind_map)),
 /// which kinds there are, and the two for a text that was passed over and for one that no token covers.
@@ -341,12 +339,9 @@ pub mod test_support {
   use super::{DoorInput, LosslessEmitter, Parse, profile};
   use crate::{
     graphqlx::kinds::SyntaxKind as K,
-    lossless::{
-      KindSpace,
-      runner::finish_parsed_root,
-      tk::cst::{Cst, Sink},
-    },
+    lossless::{KindSpace, runner::finish_parsed_root},
   };
+  use tokora::cst::{Cst, Sink};
 
   /// Opens a node of a raw `kind` over `src`, takes the text behind it, and makes the tree.
   ///

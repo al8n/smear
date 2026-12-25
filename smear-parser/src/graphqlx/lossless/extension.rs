@@ -52,10 +52,8 @@ use super::{
   value::Constness,
 };
 
-use crate::lossless::{
-  lossless_drivers,
-  tk::{PResult, cst::EventMark},
-};
+use crate::lossless::lossless_drivers;
+use tokora::{PResult, cst::EventMark};
 
 /// `extend scalar ExtensionName ImplementInterfaces? Directives[Const]?`, at least one of them
 /// present.

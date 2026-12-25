@@ -53,7 +53,6 @@ use smear::{
   lexer::{
     Tokens,
     graphqlx::syntactic::{SyntacticLexer, SyntacticToken},
-    tk::{Failure, Limits, ParserContext, Verbose, parse::parse_with},
   },
   parser::graphqlx::{
     GraphQLx,
@@ -62,7 +61,9 @@ use smear::{
     syntactic::{self, GraphqlxLexer, document},
   },
 };
-use tokora::{SimpleSpan, lexer::Lexed};
+use tokora::{
+  Failure, Limits, ParserContext, SimpleSpan, Verbose, lexer::Lexed, parse::parse_with,
+};
 
 #[path = "support/span_extent.rs"]
 mod extent;

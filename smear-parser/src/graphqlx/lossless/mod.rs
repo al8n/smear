@@ -43,11 +43,9 @@ use crate::{
     GraphQLx,
     error::{Error as DialectError, ErrorData, Errors as DialectErrors, Expectation},
   },
-  lossless::{
-    LosslessContext,
-    tk::{self, Context},
-  },
+  lossless::LosslessContext,
 };
+use tokora::Context;
 
 pub use crate::graphqlx::kinds::GraphQLxLang;
 
@@ -82,7 +80,7 @@ pub type GraphqlxLosslessError<'inp, C: Context<'inp>> = C::Error;
 
 /// A GraphQLx lossless parser input in context `C`.
 #[allow(type_alias_bounds)]
-pub type GraphqlxLosslessInput<'inp, C: Context<'inp>> = tk::Input<'inp, C>;
+pub type GraphqlxLosslessInput<'inp, C: Context<'inp>> = tokora::Input<'inp, C>;
 
 /// What a GraphQLx lossless production asks of the context it runs in, and all of it.
 ///
@@ -96,7 +94,7 @@ pub trait GraphqlxLosslessContext<'inp>:
   + Context<
     'inp,
     Lang = GraphQLx,
-    Lexer: tk::Lexer<'inp, Token = LosslessToken<&'inp str>, State = LexerState>,
+    Lexer: tokora::Lexer<'inp, Token = LosslessToken<&'inp str>, State = LexerState>,
     Error: From<UnclosedBracket<SimpleSpan, GraphQLx>>
              + From<UnclosedBrace<SimpleSpan, GraphQLx>>
              + From<UnclosedParen<SimpleSpan, GraphQLx>>
@@ -111,7 +109,7 @@ impl<'inp, C> GraphqlxLosslessContext<'inp> for C where
     + Context<
       'inp,
       Lang = GraphQLx,
-      Lexer: tk::Lexer<'inp, Token = LosslessToken<&'inp str>, State = LexerState>,
+      Lexer: tokora::Lexer<'inp, Token = LosslessToken<&'inp str>, State = LexerState>,
       Error: From<UnclosedBracket<SimpleSpan, GraphQLx>>
                + From<UnclosedBrace<SimpleSpan, GraphQLx>>
                + From<UnclosedParen<SimpleSpan, GraphQLx>>

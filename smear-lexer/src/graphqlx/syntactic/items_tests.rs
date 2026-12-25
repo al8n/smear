@@ -10,8 +10,8 @@ use crate::{
   graphqlx::syntactic::{SyntacticLexer, SyntacticState},
   limits::SyntacticLimits,
   steps::Steps,
-  tk::Halt,
 };
+use tokora::Halt;
 
 /// Every item, its span and its text, and what stands there when no item comes any more.
 macro_rules! render_full {

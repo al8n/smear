@@ -5,14 +5,11 @@
 //! (when enabled), so the AST aliases and parser entry points cannot
 //! accidentally become tied to one source representation.
 
-use smear_lexer::{
-  graphqlx::{
-    LitFloat, LitInt,
-    syntactic::{SyntacticState, SyntacticTokenKind},
-  },
-  tk::{FatalContext, PResult},
+use smear_lexer::graphqlx::{
+  LitFloat, LitInt,
+  syntactic::{SyntacticState, SyntacticTokenKind},
 };
-use tokora::{ParseAttempt, SimpleSpan, span::AsSpan, utils::Equivalent};
+use tokora::{FatalContext, PResult, ParseAttempt, SimpleSpan, span::AsSpan, utils::Equivalent};
 
 use super::{
   GraphQLx, ast,
@@ -1298,10 +1295,8 @@ fn a_scanner_stop_inside_a_block_leaves_the_lexer_in_the_block() {
 /// refused, and so is the one after it.
 #[test]
 fn a_stop_behind_a_typed_form_s_angle_stays_one_under_either_emitter() {
-  use smear_lexer::{
-    limits::SyntacticLimits,
-    tk::{Failure, Limits, ParserContext, Verbose, parse},
-  };
+  use smear_lexer::limits::SyntacticLimits;
+  use tokora::{Failure, Limits, ParserContext, Verbose, parse};
 
   /// A context whose emitter records each error and goes on.
   type Vx<'inp> = ParserContext<
@@ -2347,10 +2342,8 @@ fn work_of(
     document::document,
     runner::{DoorInput, LosslessEmitter, profile},
   };
-  use crate::lossless::{
-    meter::Meters as _,
-    tk::{Limits, cst::Sink},
-  };
+  use crate::lossless::meter::Meters as _;
+  use tokora::{Limits, cst::Sink};
 
   let state = LexerState::new(limits);
   let bounds = Limits::DEFAULT.with_levels(state.parse_ceiling());
@@ -2707,11 +2700,8 @@ fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
 fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
   use std::vec::Vec;
 
-  use smear_lexer::{
-    SyntaxErrorKind,
-    tk::{Input, Limits, ParserContext, Verbose},
-  };
-  use tokora::emitter::DiagnosticKind;
+  use smear_lexer::SyntaxErrorKind;
+  use tokora::{Input, Limits, ParserContext, Verbose, emitter::DiagnosticKind};
 
   type Vx<'inp> = ParserContext<
     'inp,

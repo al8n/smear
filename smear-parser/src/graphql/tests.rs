@@ -9,7 +9,7 @@
 //! `Fatal<GraphqlErrors>` context over both `str` and `[u8]`, proving the
 //! substrate — atoms, the dialect error, and its `From` glue — hangs together.
 
-use smear_lexer::tk::PResult;
+use tokora::PResult;
 
 use super::{
   error::GraphqlErrors,

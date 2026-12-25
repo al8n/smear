@@ -102,8 +102,7 @@
 // function under `redundant_explicit_links`. The `()` spelling passes on both. Once stable
 // resolves them from here too, the bare labels are enough and the paths can go.
 
-use smear_lexer::tk::{Failure, PResult, ParseAttempt};
-use tokora::utils::IntoComponents;
+use tokora::{Failure, PResult, ParseAttempt, utils::IntoComponents};
 
 use super::{GraphqlContext, GraphqlInput, numbers};
 use crate::graphql::ast::{

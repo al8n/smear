@@ -3,14 +3,11 @@
 use core::alloc::Allocator;
 use std::{alloc::Global, vec::Vec};
 
-use smear_lexer::tk::{
-  Context, Failure, Input, KindOf, Lexer, PResult,
+use tokora::{
+  Context, Failure, Input, KindOf, Lexer, PResult, SimpleSpan,
+  error::{TokenHint, Unclosed, UnexpectedEot, UnexpectedToken},
   problem::{UnclosedOf, UnexpectedEndOf, UnexpectedTokenOf},
   punct::{Pair, Punct},
-};
-use tokora::{
-  SimpleSpan,
-  error::{TokenHint, Unclosed, UnexpectedEot, UnexpectedToken},
   utils::Expected,
 };
 

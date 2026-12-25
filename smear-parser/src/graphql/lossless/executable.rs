@@ -66,10 +66,8 @@ use super::{
   value::{Constness, default_value, variable},
 };
 
-use crate::lossless::{
-  lossless_drivers,
-  tk::{PResult, cst::EventMark},
-};
+use crate::lossless::lossless_drivers;
+use tokora::{PResult, cst::EventMark};
 
 /// `Description? Variable : Type DefaultValue? Directives[Const]?`
 ///

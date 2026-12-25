@@ -11,15 +11,13 @@
 //! definition stays generic, so a dialect assembly supplies the concrete node
 //! type at the invocation site.
 
-use smear_lexer::tk::{
+use tokora::{
   Context, Failure, FailureOf, Input, Lexer, PResult, ParseAttempt, ParseInput, SliceOf,
   TryParseInput,
   combinator::{keyword_exact as exactly, punct},
+  error::{TokenHint, UnexpectedEot, UnexpectedToken},
   problem::{UnexpectedEndOf, UnexpectedTokenOf},
   punct::Punct,
-};
-use tokora::{
-  error::{TokenHint, UnexpectedEot, UnexpectedToken},
   token::{IdentifierToken, KeywordToken},
   types::Ident,
 };
@@ -274,19 +272,19 @@ macro_rules! typed_keyword_atom {
       )]
       #[inline]
       pub fn $fn_name<'inp, C>(
-        inp: &mut $crate::tk::Input<'inp, C>,
-      ) -> $crate::tk::PResult<'inp, $Ty, C>
+        inp: &mut $crate::lexer::tokora::Input<'inp, C>,
+      ) -> $crate::lexer::tokora::PResult<'inp, $Ty, C>
       where
-        C: $crate::tk::Context<
+        C: $crate::lexer::tokora::Context<
           'inp,
-          Lexer: $crate::tk::Lexer<
+          Lexer: $crate::lexer::tokora::Lexer<
             'inp,
             Token: ::tokora::token::KeywordToken<'inp>,
             Span = ::tokora::SimpleSpan,
           >,
         >,
-        C::Error: ::core::convert::From<$crate::tk::problem::UnexpectedTokenOf<'inp, C>>
-          + ::core::convert::From<$crate::tk::problem::UnexpectedEndOf<'inp, C>>,
+        C::Error: ::core::convert::From<$crate::lexer::tokora::problem::UnexpectedTokenOf<'inp, C>>
+          + ::core::convert::From<$crate::lexer::tokora::problem::UnexpectedEndOf<'inp, C>>,
       {
         $crate::combinator::keyword_exact(inp, $kw).map(|kw| <$Ty>::new(kw.span()))
       }
@@ -297,12 +295,12 @@ macro_rules! typed_keyword_atom {
       )]
       #[inline]
       pub fn $try_fn_name<'inp, C>(
-        inp: &mut $crate::tk::Input<'inp, C>,
-      ) -> $crate::tk::PResult<'inp, $crate::tk::ParseAttempt<$Ty>, C>
+        inp: &mut $crate::lexer::tokora::Input<'inp, C>,
+      ) -> $crate::lexer::tokora::PResult<'inp, $crate::lexer::tokora::ParseAttempt<$Ty>, C>
       where
-        C: $crate::tk::Context<
+        C: $crate::lexer::tokora::Context<
           'inp,
-          Lexer: $crate::tk::Lexer<
+          Lexer: $crate::lexer::tokora::Lexer<
             'inp,
             Token: ::tokora::token::KeywordToken<'inp>,
             Span = ::tokora::SimpleSpan,

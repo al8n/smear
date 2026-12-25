@@ -124,10 +124,8 @@ impl ConstPart {
   }
 }
 
-use crate::lossless::{
-  lossless_drivers,
-  tk::{PResult, cst::EventMark},
-};
+use crate::lossless::lossless_drivers;
+use tokora::{PResult, cst::EventMark};
 
 /// `Description? Name : Type DefaultValue? Directives[Const]?`
 ///

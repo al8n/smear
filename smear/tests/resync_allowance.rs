@@ -1492,7 +1492,7 @@ fn a_token_ceiling_stops_the_lex_one_lexeme_past_itself() {
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
 fn lex_items<'a, L>(src: &'a L::Source, max_tokens: Option<usize>) -> usize
 where
-  L: smear::lexer::tk::Lexer<'a, State: From<smear::lexer::limits::LosslessLimits>>,
+  L: tokora::Lexer<'a, State: From<smear::lexer::limits::LosslessLimits>>,
 {
   let limits = smear::lexer::limits::LosslessLimits::default();
   let limits = match max_tokens {

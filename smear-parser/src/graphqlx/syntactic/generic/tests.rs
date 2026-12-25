@@ -5,9 +5,8 @@ use std::{format, string::String};
 use smear_lexer::{
   graphqlx::syntactic::{SyntacticState, SyntacticTokenKind},
   limits::SyntacticLimits,
-  tk::{FatalContext, PResult},
 };
-use tokora::{SimpleSpan, utils::Equivalent};
+use tokora::{FatalContext, PResult, SimpleSpan, utils::Equivalent};
 
 use super::super::{GraphqlxInput, GraphqlxLexer};
 use crate::graphqlx::{

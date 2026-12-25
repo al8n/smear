@@ -17,20 +17,18 @@
 
 use core::num::NonZeroUsize;
 
-use smear_lexer::{
-  graphqlx::{
-    ContextualKeyword,
-    keyword::contextual_keyword,
-    syntactic::{SyntacticLexer, SyntacticState, SyntacticToken, SyntacticTokenKind as Kind},
-  },
-  tk::{
-    Context, Failure, FailureOf, Fatal, FatalContext, Input, Lexer, PResult, ParseAttempt, Parts,
-    alloc::Alloc,
-    problem::{TooFewOf, UnclosedOf, UnexpectedEndOf, UnexpectedTokenOf},
-    punct::{Pair, Punct},
-  },
+use smear_lexer::graphqlx::{
+  ContextualKeyword,
+  keyword::contextual_keyword,
+  syntactic::{SyntacticLexer, SyntacticState, SyntacticToken, SyntacticTokenKind as Kind},
 };
-use tokora::{SimpleSpan, Slice, Source};
+use tokora::{
+  Context, Failure, FailureOf, Fatal, FatalContext, Input, Lexer, PResult, ParseAttempt, Parts,
+  SimpleSpan, Slice, Source,
+  alloc::Alloc,
+  problem::{TooFewOf, UnclosedOf, UnexpectedEndOf, UnexpectedTokenOf},
+  punct::{Pair, Punct},
+};
 
 use super::GraphQLx;
 use crate::{
@@ -226,7 +224,7 @@ where
 /// beside it. `&Arena` is one, and so is every other [`Allocator`](core::alloc::Allocator) that can be
 /// cloned.
 ///
-/// Where `alloc` refuses, the parse stops with [`Halt::Memory`](smear_lexer::tk::Halt::Memory), which
+/// Where `alloc` refuses, the parse stops with [`Halt::Memory`](tokora::Halt::Memory), which
 /// is apart from an error of the text by its type. The heap of the program is asked for nothing, but
 /// for the lexer's own account of a text that is no token.
 ///
@@ -532,7 +530,7 @@ macro_rules! graphqlx_api {
       #[inline]
       pub fn try_graphqlx<'inp, C>(
         inp: &mut GraphqlxInput<'inp, C>,
-      ) -> PResult<'inp, $crate::tk::ParseAttempt<Self>, C>
+      ) -> PResult<'inp, ::tokora::ParseAttempt<Self>, C>
       where
         C: GraphqlxContext<'inp, Slice = $slice $(, Alloc = $alloc)?>,
         $slice: ::tokora::Slice<'inp> + Clone,

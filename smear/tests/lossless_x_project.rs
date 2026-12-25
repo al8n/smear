@@ -5941,11 +5941,11 @@ fn a_raw_kind_outside_the_space_refuses_rather_than_panicking() {
 fn foreign_root_parse<'a>(src: &'a str, root: u16) -> smear::parser::graphqlx::lossless::Parse {
   use smear::parser::{
     graphqlx::lossless::{Brand, GraphqlxLosslessErrors, Lexer, LexerState},
-    lexer::tk::{
-      Input, Limits, Verbose,
-      cst::{CstProfile, KindValidator, LosslessContext, parse_lossless},
-    },
     lossless::runner::finish_root,
+  };
+  use tokora::{
+    Input, Limits, Verbose,
+    cst::{CstProfile, KindValidator, LosslessContext, parse_lossless},
   };
 
   type Errs<'a> = GraphqlxLosslessErrors<&'a str>;
@@ -5977,11 +5977,11 @@ fn foreign_root_parse<'a>(src: &'a str, root: u16) -> smear::parser::graphqlx::l
 fn finish_root_carries_the_errors_its_emitter_refused() {
   use smear::parser::{
     graphqlx::lossless::{Brand, GraphqlxLosslessErrors, Lexer, LexerState},
-    lexer::tk::{
-      Input, Limits, Verbose,
-      cst::{CstProfile, KindValidator, LosslessContext, parse_lossless},
-    },
     lossless::runner::finish_root,
+  };
+  use tokora::{
+    Input, Limits, Verbose,
+    cst::{CstProfile, KindValidator, LosslessContext, parse_lossless},
   };
 
   type Errs<'a> = GraphqlxLosslessErrors<&'a str>;
@@ -6190,11 +6190,11 @@ enum Replay {
 fn twin_container_parse(one: &str, kind: K) -> (String, smear::parser::graphqlx::lossless::Parse) {
   use smear::parser::{
     graphqlx::lossless::{Brand, GraphqlxLosslessErrors, Lexer, LexerState, profile},
-    lexer::tk::{
-      Input, Limits, Verbose,
-      cst::{LosslessContext, parse_lossless},
-    },
     lossless::runner::finish_root,
+  };
+  use tokora::{
+    Input, Limits, Verbose,
+    cst::{LosslessContext, parse_lossless},
   };
 
   type Errs<'a> = GraphqlxLosslessErrors<&'a str>;
@@ -6349,11 +6349,11 @@ fn a_root_with_two_containers_is_recovered_whole_and_refused_fail_fast() {
 fn rekinded_parse(src: &str, rekind: K, raw: u16) -> smear::parser::graphqlx::lossless::Parse {
   use smear::parser::{
     graphqlx::lossless::{Brand, GraphqlxLosslessErrors, Lexer, LexerState, profile},
-    lexer::tk::{
-      Input, Limits, Verbose,
-      cst::{CstProfile, KindValidator, LosslessContext, parse_lossless},
-    },
     lossless::runner::finish_root,
+  };
+  use tokora::{
+    Input, Limits, Verbose,
+    cst::{CstProfile, KindValidator, LosslessContext, parse_lossless},
   };
 
   type Errs<'a> = GraphqlxLosslessErrors<&'a str>;

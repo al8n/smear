@@ -33,7 +33,8 @@
 //! the count is a fact about the dialect's vocabulary, and pinning it here would make this file
 //! fail for the reason a vocabulary changed instead of for the reason a ceiling stopped holding.
 
-use smear::lexer::{Tokens, limits::LosslessLimits, tk::Lexer};
+use smear::lexer::{Tokens, limits::LosslessLimits};
+use tokora::Lexer;
 
 /// A malformed run: `-` is a rule that can only fail in both dialects, and it is the shape the
 /// escape was measured on. Each `-` is one lexeme.

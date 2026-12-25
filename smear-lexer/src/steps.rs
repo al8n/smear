@@ -3,10 +3,8 @@
 
 use tokora::SimpleSpan;
 
-use crate::{
-  Tokens,
-  tk::{Halt, LexErrorOf, Lexer, SliceOf},
-};
+use crate::Tokens;
+use tokora::{Halt, LexErrorOf, Lexer, SliceOf};
 
 pub(crate) struct Steps<'inp, L: Lexer<'inp>> {
   tokens: Tokens<'inp, L>,

@@ -18,7 +18,7 @@ use core::{
 };
 use std::alloc::{GlobalAlloc, System};
 
-use smear_lexer::tk::{Failure, Halt};
+use tokora::{Failure, Halt};
 
 // ── the heap of the program, counted ──
 

@@ -19,7 +19,8 @@
 use smear_lexer::graphqlx::lossless::{LosslessToken, LosslessTokenKind as Kind};
 
 use super::{GraphqlxLosslessContext, GraphqlxLosslessInput, Keyword};
-use crate::lossless::{recover::look, tk::PResult};
+use crate::lossless::recover::look;
+use tokora::PResult;
 
 pub(crate) use crate::lossless::trivia::{eat_if, expect, kind_of, peek_kind};
 

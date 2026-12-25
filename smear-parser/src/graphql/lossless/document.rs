@@ -88,7 +88,7 @@ use super::{
   value::Constness,
 };
 
-use crate::lossless::tk::{Failure, PResult, cst::EventMark};
+use tokora::{Failure, PResult, cst::EventMark};
 
 /// `extend scalar Name Directives`
 ///

@@ -16,20 +16,18 @@
 //! productions themselves are purely syntactic, and lossless structure is the `lossless` module's
 //! concern.
 
-use smear_lexer::{
-  graphql::{
-    ContextualKeyword,
-    keyword::contextual_keyword,
-    syntactic::{SyntacticLexer, SyntacticLimits, SyntacticToken, SyntacticTokenKind as Kind},
-  },
-  tk::{
-    Context, Failure, FailureOf, Fatal, FatalContext, Input, Lexer, PResult, ParseAttempt, Parts,
-    alloc::Alloc,
-    problem::{UnclosedOf, UnexpectedEndOf, UnexpectedTokenOf},
-    punct::{Pair, Punct},
-  },
+use smear_lexer::graphql::{
+  ContextualKeyword,
+  keyword::contextual_keyword,
+  syntactic::{SyntacticLexer, SyntacticLimits, SyntacticToken, SyntacticTokenKind as Kind},
 };
-use tokora::{SimpleSpan, Slice, Source};
+use tokora::{
+  Context, Failure, FailureOf, Fatal, FatalContext, Input, Lexer, PResult, ParseAttempt, Parts,
+  SimpleSpan, Slice, Source,
+  alloc::Alloc,
+  problem::{UnclosedOf, UnexpectedEndOf, UnexpectedTokenOf},
+  punct::{Pair, Punct},
+};
 
 use super::GraphQL;
 use crate::{
@@ -219,7 +217,7 @@ where
 /// beside it. `&Arena` is one, and so is every other [`Allocator`](core::alloc::Allocator) that can be
 /// cloned.
 ///
-/// Where `alloc` refuses, the parse stops with [`Halt::Memory`](smear_lexer::tk::Halt::Memory), which
+/// Where `alloc` refuses, the parse stops with [`Halt::Memory`](tokora::Halt::Memory), which
 /// is apart from an error of the text by its type. The heap of the program is asked for nothing, but
 /// for the lexer's own account of a text that is no token.
 ///
@@ -431,7 +429,7 @@ macro_rules! graphql_api {
       #[inline]
       pub fn try_graphql<'inp, C>(
         inp: &mut GraphqlInput<'inp, C>,
-      ) -> PResult<'inp, $crate::tk::ParseAttempt<Self>, C>
+      ) -> PResult<'inp, ::tokora::ParseAttempt<Self>, C>
       where
         C: GraphqlContext<'inp, Slice = $slice $(, Alloc = $alloc)?>,
         $slice: ::tokora::Slice<'inp> + Clone,

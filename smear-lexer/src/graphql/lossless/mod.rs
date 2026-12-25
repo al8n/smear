@@ -360,7 +360,7 @@ impl core::fmt::Display for LosslessTokenKind {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{LitPlainBlockStr, LitPlainInlineStr, limits::LosslessLimits, steps::Steps, tk};
+  use crate::{LitPlainBlockStr, LitPlainInlineStr, limits::LosslessLimits, steps::Steps};
   use tokora::{SimpleSpan, token::IdentifierToken};
 
   #[test]
@@ -444,7 +444,7 @@ mod tests {
   /// Holds the brace count after each item `lexer` produces to `expected`, as it goes.
   fn assert_brace_counts<'a, L>(mut lexer: Steps<'a, L>, expected: &[usize], what: &str)
   where
-    L: tk::Lexer<'a, Offset = usize, Span = SimpleSpan, State = LosslessLimits>,
+    L: tokora::Lexer<'a, Offset = usize, Span = SimpleSpan, State = LosslessLimits>,
   {
     let mut items = 0usize;
     while lexer.lex().is_some() {
@@ -480,7 +480,7 @@ mod tests {
   /// The state `lexer` is left in after its last item.
   fn final_state<'a, L>(mut lexer: Steps<'a, L>) -> LosslessLimits
   where
-    L: tk::Lexer<'a, Offset = usize, Span = SimpleSpan, State = LosslessLimits>,
+    L: tokora::Lexer<'a, Offset = usize, Span = SimpleSpan, State = LosslessLimits>,
   {
     while lexer.lex().is_some() {}
     *lexer.state()

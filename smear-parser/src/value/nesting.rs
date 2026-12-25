@@ -385,13 +385,13 @@ use core::{
 
 use std::{alloc::Global, boxed::Box, rc::Rc, sync::Arc, vec::Vec};
 
-use smear_lexer::tk::{
+use tokora::{
   Context,
   alloc::NewIn,
-  combinator::repetition::{Allocated, Capacity, DelimiterHandler, SeparatorHandler},
   input::{Sp, Tok},
+  repetition::{Allocated, Capacity, DelimiterHandler, SeparatorHandler},
+  span::Spanned,
 };
-use tokora::span::Spanned;
 
 mod sealed {
   /// Closes [`Nestable`](super::Nestable) to this crate.

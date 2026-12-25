@@ -8,7 +8,7 @@
 
 #![cfg(all(feature = "std", any(feature = "graphql", feature = "graphqlx")))]
 
-use smear::lexer::tk::conformance::Harness;
+use tokora::conformance::Harness;
 
 /// Valid documents spanning query and schema shapes, plus small hand-written
 /// edge cases (block strings, escapes, comments, commas, unicode).

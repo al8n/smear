@@ -1,10 +1,7 @@
 //! Focused GraphQLx directive-production tests.
 
-use smear_lexer::{
-  graphqlx::syntactic::SyntacticTokenKind,
-  tk::{FatalContext, PResult},
-};
-use tokora::{SimpleSpan, utils::Equivalent};
+use smear_lexer::graphqlx::syntactic::SyntacticTokenKind;
+use tokora::{FatalContext, PResult, SimpleSpan, utils::Equivalent};
 
 use super::super::{GraphqlxInput, GraphqlxLexer};
 use crate::graphqlx::{

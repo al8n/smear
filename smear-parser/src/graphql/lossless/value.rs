@@ -131,7 +131,8 @@ impl Constness {
   }
 }
 
-use crate::lossless::{lossless_drivers, tk::PResult};
+use crate::lossless::lossless_drivers;
+use tokora::PResult;
 
 /// `$ Name`
 pub(crate) fn variable<'inp, C: GraphqlLosslessContext<'inp>>(

@@ -6,11 +6,8 @@
 //! table-driven oracle pins the frozen `smear-parser`
 //! `parse_directive`/`parse_directives` verdicts for the same inputs.
 
-use smear_lexer::{
-  graphql::syntactic::SyntacticTokenKind,
-  tk::{FatalContext, PResult},
-};
-use tokora::{SimpleSpan, utils::Equivalent};
+use smear_lexer::graphql::syntactic::SyntacticTokenKind;
+use tokora::{FatalContext, PResult, SimpleSpan, utils::Equivalent};
 
 use crate::graphql::{
   GraphQL,

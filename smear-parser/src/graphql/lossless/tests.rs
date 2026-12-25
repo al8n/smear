@@ -11,10 +11,8 @@ use super::{
   executable::executable_document,
   runner::{DoorInput, LosslessEmitter, parse_lossless_document, profile},
 };
-use crate::{
-  graphql::{error::ErrorData, kinds::SyntaxKind as K},
-  lossless::tk::{Failure, Halt, Limits, Tokens, cst::Sink},
-};
+use crate::graphql::{error::ErrorData, kinds::SyntaxKind as K};
+use tokora::{Failure, Halt, Limits, Tokens, cst::Sink};
 
 /// What an error that ends a parse says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -41,7 +41,6 @@ use std::{
   cell::Cell,
 };
 
-use smear_lexer::tk::{FatalContext, PResult};
 use smear_parser::{
   graphql::{
     GraphQL,
@@ -51,6 +50,7 @@ use smear_parser::{
   },
   lexer::graphql::syntactic::SyntacticLexer,
 };
+use tokora::{FatalContext, PResult};
 
 thread_local! {
   static RECORDING: Cell<bool> = const { Cell::new(false) };

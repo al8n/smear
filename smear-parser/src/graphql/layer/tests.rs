@@ -17,16 +17,14 @@ use std::vec::Vec;
 use smear_lexer::{SyntaxErrorKind, limits::LosslessLimits};
 use tokora::SimpleSpan;
 
-use crate::{
-  graphql::{
-    error::{Error as DialectError, ErrorData},
-    lossless::{
-      GraphqlLosslessErrorValue, GraphqlLosslessErrors, Parse,
-      runner::{DoorContext, DoorInput, parse_lossless_document},
-    },
+use crate::graphql::{
+  error::{Error as DialectError, ErrorData},
+  lossless::{
+    GraphqlLosslessErrorValue, GraphqlLosslessErrors, Parse,
+    runner::{DoorContext, DoorInput, parse_lossless_document},
   },
-  lossless::tk::PResult,
 };
+use tokora::PResult;
 
 type Errs<'inp> = GraphqlLosslessErrors<&'inp str>;
 

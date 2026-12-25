@@ -53,10 +53,8 @@ use super::{
   value::Constness,
 };
 
-use crate::lossless::{
-  lossless_drivers,
-  tk::{PResult, cst::EventMark},
-};
+use crate::lossless::lossless_drivers;
+use tokora::{PResult, cst::EventMark};
 
 /// `on TypePath` — the type condition of an inline fragment or a fragment definition.
 ///

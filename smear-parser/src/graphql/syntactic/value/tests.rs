@@ -7,11 +7,8 @@
 //! the accept/reject verdicts the frozen `smear-parser` crate produces for the same
 //! inputs (the true/false/null-before-enum ordering included).
 
-use smear_lexer::{
-  graphql::syntactic::SyntacticTokenKind,
-  tk::{FatalContext, PResult},
-};
-use tokora::{SimpleSpan, utils::Equivalent};
+use smear_lexer::graphql::syntactic::SyntacticTokenKind;
+use tokora::{FatalContext, PResult, SimpleSpan, utils::Equivalent};
 
 use super::{const_object_field, default_value, object_field, try_default_value};
 use crate::graphql::{
@@ -1135,7 +1132,7 @@ fn const_value_matches_frozen_verdicts() {
 /// A grammar of one's own collects values into the list that the tree keeps them in.
 #[test]
 fn a_repetition_fills_the_trees_own_list() {
-  use smear_lexer::tk::{ParseInput as _, combinator::until};
+  use tokora::{ParseInput as _, combinator::until};
 
   use crate::value::Nested;
 

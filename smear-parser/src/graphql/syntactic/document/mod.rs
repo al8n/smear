@@ -8,8 +8,8 @@
 use smear_lexer::{
   graphql::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind},
   keywords::Fragment,
-  tk::PResult,
 };
+use tokora::PResult;
 
 use super::{
   GraphqlContext, GraphqlInput,

@@ -5,7 +5,7 @@
 //!
 //! # A stop is not recovered from
 //!
-//! [`Failure`](super::tk::Failure) keeps a stop apart from an error of the text, and every function here
+//! [`Failure`](tokora::Failure) keeps a stop apart from an error of the text, and every function here
 //! gives a stop back at once. So a production that recovers matches on `Failure::Error`, and what stopped
 //! the parse comes to the door that has begun it.
 //!
@@ -50,15 +50,11 @@ use core::cell::Cell;
 
 use tokora::{SimpleSpan, Token as _, error::Unclosed, input::Balance, utils::DowncastRef};
 
-use super::{
-  LosslessContext,
-  meter::Meters as _,
-  tk::{
-    Input, PResult,
-    input::{Kind, Tok, Wanted},
-    problem::{UnexpectedEndOf, UnexpectedTokenOf},
-  },
-  trivia::peek_kind,
+use super::{LosslessContext, meter::Meters as _, trivia::peek_kind};
+use tokora::{
+  Input, PResult,
+  input::{Kind, Tok, Wanted},
+  problem::{UnexpectedEndOf, UnexpectedTokenOf},
 };
 
 /// Which kinds open and close a pair, and which pair that is. The pair of `{` and `}` is `b'{'`.

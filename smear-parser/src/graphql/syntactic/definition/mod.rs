@@ -7,16 +7,13 @@
 use core::alloc::Allocator;
 use std::vec::Vec;
 
-use smear_lexer::{
-  graphql::{
-    ContextualKeyword,
-    syntactic::{SyntacticToken, SyntacticTokenKind as Kind},
-  },
-  tk::{PResult, ParseAttempt, punct::Pair},
+use smear_lexer::graphql::{
+  ContextualKeyword,
+  syntactic::{SyntacticToken, SyntacticTokenKind as Kind},
 };
 use tokora::{
-  SimpleSpan,
-  punct::{Brace, Paren},
+  PResult, ParseAttempt, SimpleSpan,
+  punct::{Brace, Pair, Paren},
 };
 
 use super::{

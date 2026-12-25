@@ -4,12 +4,8 @@
 //! A selection's first token says what it is, and what may follow a field is told by the token that
 //! does. A rejected head stays for the caller. An empty set is refused at its `}`.
 
-use smear_lexer::{
-  graphql::syntactic::SyntacticTokenKind as Kind,
-  keywords::On,
-  tk::{PResult, ParseAttempt},
-};
-use tokora::{SimpleSpan, punct::Brace};
+use smear_lexer::{graphql::syntactic::SyntacticTokenKind as Kind, keywords::On};
+use tokora::{PResult, ParseAttempt, SimpleSpan, punct::Brace};
 
 use super::{
   GraphqlContext, GraphqlInput,

@@ -12,19 +12,16 @@ use smear_lexer::{
     error::{LexerErrorData, LexerErrors},
     syntactic::{SyntacticToken, SyntacticTokenKind},
   },
-  tk::{
-    Halt,
-    problem::{Edge, MissingSeparator, Position, UnexpectedSeparator},
-  },
 };
 use tokora::{
-  SimpleSpan as Span,
+  Halt, SimpleSpan as Span,
   diagnostic::{Code, Diagnose, Label, Location, PathSegment, Severity},
   error::{
     FullContainer, MaybeTerminal, MissingSyntax, MissingToken, NonAssociativeChain, PrattStackFull,
     SeparatedError, TooFew, TooMany, Unclosed as TokoraUnclosed, UnexpectedEoLhs, UnexpectedEoRhs,
     UnexpectedEot, UnexpectedToken as TokUnexpectedToken,
   },
+  problem::{Edge, MissingSeparator, Position, UnexpectedSeparator},
   utils::Expected,
 };
 

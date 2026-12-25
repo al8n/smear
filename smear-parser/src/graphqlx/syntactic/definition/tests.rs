@@ -2,11 +2,8 @@
 
 use std::vec::Vec;
 
-use smear_lexer::{
-  graphqlx::syntactic::SyntacticTokenKind,
-  tk::{FatalContext, PResult},
-};
-use tokora::{SimpleSpan, utils::Equivalent};
+use smear_lexer::graphqlx::syntactic::SyntacticTokenKind;
+use tokora::{FatalContext, PResult, SimpleSpan, utils::Equivalent};
 
 use crate::graphqlx::{
   GraphQLx, ast,

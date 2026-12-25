@@ -8,16 +8,13 @@
 use core::alloc::Allocator;
 use std::{boxed::Box, vec::Vec};
 
-use smear_lexer::{
-  graphqlx::{
-    ContextualKeyword,
-    syntactic::{SyntacticToken, SyntacticTokenKind as Kind},
-  },
-  tk::{PResult, ParseAttempt, punct::Pair},
+use smear_lexer::graphqlx::{
+  ContextualKeyword,
+  syntactic::{SyntacticToken, SyntacticTokenKind as Kind},
 };
 use tokora::{
-  SimpleSpan,
-  punct::{Brace, Paren},
+  PResult, ParseAttempt, SimpleSpan,
+  punct::{Brace, Pair, Paren},
   span::AsSpan,
 };
 

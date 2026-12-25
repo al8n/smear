@@ -25,8 +25,8 @@ use crate::{
     self, BLANK, BYTE_ORDER_MARK, CLOSES, MARK, NAME, NAME_START, OPENS, Text, class_of,
     number_frontier, plain_integer, run_end,
   },
-  tk::{self, Aside, Scan},
 };
+use tokora::{Aside, Scan};
 
 use super::{
   SyntacticLexer, SyntacticState, SyntacticToken, SyntacticTokenKind as Kind,
@@ -87,7 +87,7 @@ type Out<'inp, S> =
 ///
 /// The lexer enters and leaves no `const { … }` block by what it reads: its parser does, through
 /// the state.
-impl<'inp, S> tk::Lexer<'inp> for SyntacticLexer<'inp, S>
+impl<'inp, S> tokora::Lexer<'inp> for SyntacticLexer<'inp, S>
 where
   S: Text<'inp, Unit: NumberUnit + CharBody + ByteStrBody> + ?Sized,
 {
@@ -103,7 +103,7 @@ where
     src: &'inp S,
     at: usize,
     state: &mut SyntacticState,
-    out: &mut Aside<Self::Token, tk::LexErrorOf<'inp, Self>>,
+    out: &mut Aside<Self::Token, tokora::LexErrorOf<'inp, Self>>,
     (): &mut (),
   ) -> Scan<Kind> {
     if unlikely(!state.plain()) {

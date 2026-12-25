@@ -16,11 +16,9 @@ use crate::{
     GraphQL,
     error::{Error as DialectError, ErrorData, Errors as DialectErrors, Expectation},
   },
-  lossless::{
-    LosslessContext,
-    tk::{self, Context},
-  },
+  lossless::LosslessContext,
 };
+use tokora::Context;
 
 pub use crate::graphql::kinds::GraphQLLang;
 
@@ -55,7 +53,7 @@ pub type GraphqlLosslessError<'inp, C: Context<'inp>> = C::Error;
 
 /// A GraphQL lossless parser input in context `C`.
 #[allow(type_alias_bounds)]
-pub type GraphqlLosslessInput<'inp, C: Context<'inp>> = tk::Input<'inp, C>;
+pub type GraphqlLosslessInput<'inp, C: Context<'inp>> = tokora::Input<'inp, C>;
 
 /// What a GraphQL lossless production asks of the context it runs in, and all of it.
 ///
@@ -68,7 +66,7 @@ pub trait GraphqlLosslessContext<'inp>:
   + Context<
     'inp,
     Lang = GraphQL,
-    Lexer: tk::Lexer<
+    Lexer: tokora::Lexer<
       'inp,
       Token: tokora::Token<'inp, Kind = LosslessTokenKind> + DowncastRef<Keyword>,
       State = LexerState,
@@ -85,7 +83,7 @@ impl<'inp, C> GraphqlLosslessContext<'inp> for C where
     + Context<
       'inp,
       Lang = GraphQL,
-      Lexer: tk::Lexer<
+      Lexer: tokora::Lexer<
         'inp,
         Token: tokora::Token<'inp, Kind = LosslessTokenKind> + DowncastRef<Keyword>,
         State = LexerState,

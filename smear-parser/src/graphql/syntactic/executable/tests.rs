@@ -7,8 +7,7 @@
 //! noting the `operation`-name `on` row, where parser-next is spec-correct and frozen
 //! is not (see the module deviation note).
 
-use smear_lexer::tk::{Failure, FatalContext, PResult};
-use tokora::{SimpleSpan, utils::Equivalent};
+use tokora::{Failure, FatalContext, PResult, SimpleSpan, utils::Equivalent};
 
 use super::{
   executable_definition, executable_document, fragment_definition, operation_definition,

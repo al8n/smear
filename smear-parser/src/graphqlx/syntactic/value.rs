@@ -29,15 +29,12 @@
 //! See the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).
 
 use core::alloc::Allocator;
-use smear_lexer::{
-  graphqlx::{
-    ContextualKeyword, StrPrefix,
-    syntactic::{SyntacticToken, SyntacticTokenKind as Kind},
-  },
-  tk::{Failure, FailureOf, PResult, ParseAttempt},
+use smear_lexer::graphqlx::{
+  ContextualKeyword, StrPrefix,
+  syntactic::{SyntacticToken, SyntacticTokenKind as Kind},
 };
 use tokora::{
-  SimpleSpan,
+  Failure, FailureOf, PResult, ParseAttempt, SimpleSpan,
   punct::{Brace, Bracket, Paren},
   span::{AsSpan, Spanned},
 };

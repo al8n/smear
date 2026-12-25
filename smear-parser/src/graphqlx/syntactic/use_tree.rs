@@ -22,11 +22,8 @@
 
 use std::vec::Vec;
 
-use smear_lexer::{
-  graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind},
-  tk::PResult,
-};
-use tokora::{SimpleSpan, punct::Brace};
+use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind};
+use tokora::{PResult, SimpleSpan, punct::Brace};
 
 use super::{
   GraphqlxContext, GraphqlxInput, commit_keyword, eat_keyword, graphqlx_api,

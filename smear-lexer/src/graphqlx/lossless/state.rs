@@ -6,7 +6,7 @@ use crate::{
 };
 
 /// The state GraphQLx's lossless lexer runs under: the Logos `Extras` of its grammar, and its
-/// [`Lexer::State`](crate::tk::Lexer::State).
+/// [`Lexer::State`](tokora::Lexer::State).
 ///
 /// It holds the lexer's [`LosslessLimits`] and answers their eight reads, each with the limits'
 /// own signature and all but [`parse_ceiling`](Self::parse_ceiling) with the limits' own answer,
