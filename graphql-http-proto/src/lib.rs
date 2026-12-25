@@ -33,11 +33,18 @@ extern crate alloc as std;
 #[allow(unused_extern_crates)]
 extern crate std;
 
+mod action;
+mod binding;
 mod connection;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod cors;
+mod event;
 mod fulmar;
 mod ids;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod options;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod request;
 mod time;
 
 pub use crate::connection::{Splice, Transmit, TransportState};
@@ -46,8 +53,35 @@ pub use crate::connection::{Splice, Transmit, TransportState};
   docsrs,
   doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
 )]
-pub use crate::fulmar::RequestHead;
+pub use crate::{
+  connection::Connection,
+  cors::{AllowedOrigins, CorsError, CorsPolicy, HeaderName, HeaderNameError, Origin, OriginError},
+  fulmar::RequestHead,
+  options::{Options, ResponseMedia, RoutePath, RoutePathError},
+  upload_passes::UploadPasses,
+};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use action::{Action, AuthInput, InitPayload, Representation, UploadContentType};
+pub use action::{Body, DownloadError, DownloadMethod, EndReason, SpoolError, UploadError};
+pub use app::Principal;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use binding::{SchemaClass, Ticket};
+pub use event::{DropReason, Event, LimitKind, StaleKind};
 pub use ids::{ExchangeId, PartId, UploadId};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use request::UploadTable;
 pub use time::{Instant, Now};
 
 /// The features this crate was compiled with, as constants the facade asserts against.

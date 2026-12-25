@@ -1,0 +1,171 @@
+//! Decoded GraphQL requests, variable input views, and multipart upload tables.
+
+use core::fmt;
+use std::{boxed::Box, sync::Arc, vec::Vec};
+
+use bytes_1::Bytes;
+use graphql_proto::{
+  coerce::{Input, InputKind},
+  json::{Tape, Value},
+};
+
+/// Maps opaque upload placeholder indices produced during multipart variable coercion to their
+/// [`UploadId`]s.
+///
+/// Cloning is `O(1)`: an empty table holds no heap allocation, and a populated table shares its
+/// immutable backing slice via [`Arc`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct UploadTable {
+  entries: Option<Arc<[UploadId]>>,
+}
+
+impl UploadTable {
+  /// Returns an empty upload table, allocating nothing.
+  #[inline]
+  pub(crate) const fn empty() -> Self {
+    Self { entries: None }
+  }
+
+  /// Builds an upload table from `entries` in opaque-index order.
+  pub(crate) fn from_uploads(entries: Vec<UploadId>) -> Self {
+    if entries.is_empty() {
+      Self::empty()
+    } else {
+      Self {
+        entries: Some(Arc::from(entries)),
+      }
+    }
+  }
+
+  /// Returns the [`UploadId`] mapped to `opaque`, or `None` if out of range.
+  #[inline]
+  pub fn get(&self, opaque: u32) -> Option<UploadId> {
+    let index = usize::try_from(opaque).ok()?;
+    self.entries.as_deref()?.get(index).copied()
+  }
+
+  /// Returns how many upload entries this table maps.
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.entries.as_deref().map_or(0, <[UploadId]>::len)
+  }
+
+  /// Returns `true` when this table contains no upload mappings.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.entries.is_none()
+  }
+
+  #[inline]
+  fn as_slice(&self) -> &[UploadId] {
+    self.entries.as_deref().unwrap_or(&[])
+  }
+}
+
+impl fmt::Debug for UploadTable {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("UploadTable")
+      .field("entries", &self.as_slice())
+      .finish()
+  }
+}
+
+/// A decoded GraphQL request ready to be parsed, validated, and opened under a bound principal.
+pub(crate) struct Decoded {
+  pub(crate) query: Bytes,
+  pub(crate) operation_name: Option<Box<str>>,
+  pub(crate) variables: VariablesAt,
+  pub(crate) head: Arc<RequestHead>,
+  pub(crate) uploads: UploadTable,
+}
+
+impl Decoded {
+  /// Returns an [`Input`] view over this request's variables (`Variables::Absent` when omitted or
+  /// `null`).
+  #[inline]
+  pub(crate) fn variables(&self) -> Variables<'_> {
+    self.variables.view()
+  }
+}
+
+/// Prints the query's length and whether variables were supplied, and the text of neither: a literal
+/// or a variable may carry a password or a token.
+impl fmt::Debug for Decoded {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Decoded")
+      .field("query_len", &self.query.len())
+      .field("operation_name", &self.operation_name)
+      .field(
+        "has_variables",
+        &!matches!(self.variables(), Variables::Absent),
+      )
+      .field("head", &self.head)
+      .field("uploads", &self.uploads)
+      .finish_non_exhaustive()
+  }
+}
+
+/// Request variables passed to `graphql_proto::coerce::coerce_variable_values`.
+///
+/// [`Variables::Absent`] reads as an empty JSON object (`{}`).
+#[derive(Debug, Clone)]
+pub(crate) enum Variables<'a> {
+  /// No variables object was supplied; reads as `{}`.
+  Absent,
+  /// A decoded JSON value borrowing its owning [`Tape`].
+  Json(Value<'a>),
+  /// The same, with uploads in it.
+  Mapped(MappedInput<'a>),
+}
+
+impl Input for Variables<'_> {
+  #[inline]
+  fn kind(&self) -> InputKind {
+    match self {
+      Self::Absent => InputKind::Object,
+      Self::Json(value) => value.kind(),
+      Self::Mapped(value) => value.kind(),
+    }
+  }
+
+  #[inline]
+  fn as_bool(&self) -> Option<bool> {
+    match self {
+      Self::Absent => None,
+      Self::Json(value) => value.as_bool(),
+      Self::Mapped(value) => value.as_bool(),
+    }
+  }
+
+  #[inline]
+  fn as_number(&self) -> Option<&str> {
+    match self {
+      Self::Absent => None,
+      Self::Json(value) => value.as_number(),
+      Self::Mapped(value) => value.as_number(),
+    }
+  }
+
+  #[inline]
+  fn as_str(&self) -> Option<&str> {
+    match self {
+      Self::Absent => None,
+      Self::Json(value) => value.as_str(),
+      Self::Mapped(value) => value.as_str(),
+    }
+  }
+
+  #[inline]
+  fn elements(&self) -> Option<impl Iterator<Item = Self> + '_> {
+    match self {
+      Self::Absent => None,
+      Self::Json(Value::Array(elements)) => Some(Children::Json(elements.clone().map(Self::Json))),
+      Self::Json(_) => None,
+      Self::Mapped(value) => Some(Children::Mapped(value.elements()?.map(Self::Mapped))),
+    }
+  }
+
+  #[inline]
+  fn members(&self) -> Option<impl Iterator<Item = (&str, Self)> + '_> {
+#[cfg(all(test, feature = "std"))]
+mod tests;
