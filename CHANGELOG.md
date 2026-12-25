@@ -21,6 +21,17 @@ All notable changes to Smear are documented in this file.
   - **Diagnostics:** `DiagnosticKind::AmbiguousUnionValue`
     (`smear::graphqlx::ambiguous-union-value`), for a value of more than one member, with how to
     write each. A value of none is refused with the site's code, the members in its help.
+- `smear-compiler`: a GraphQLx default under a type parameter is checked where it is written.
+  - **Each type parameter that a default depends on has a default type,** as in
+    `input Range<T = i32> { max: T = 10 }`: otherwise it is
+    `DiagnosticKind::ParameterTypedDefault` (`smear::graphqlx::parameter-typed-default`), at the
+    default, labelled at each parameter that has none. A default no literal of which stands at a
+    type parameter needs none, `xs: [T] = []` and `xs: [[T]] = [null]` among them.
+  - **It is judged under those default types,** once, at the definition, and a mistake there is
+    reported there alone. Every other instantiation is judged as before.
+  - A default made of empty lists, sets and maps alone, outside a block, is that value, of a type
+    that names the parameter, and no longer a `Literal`.
+  - A `const { … }` block as the default of a generic custom scalar is refused where it is written.
 - `smear-compiler`: GraphQLx typed values, a definition's own default and an interface's value.
   - **A type written before a value** (`Url("…")`, `Point { x: 1 }`) says what the value is, and
     converts nothing: it must be the type expected, an alias read as what it expands to.

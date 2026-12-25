@@ -420,6 +420,13 @@ impl<'p> Coercion<'_, 'p, '_> {
     )
   }
 
+  /// Takes what instantiation built types with from the type services, once, to go on with it.
+  pub(super) fn go_on_instantiating(&mut self) {
+    if self.bare_aliases.is_none() {
+      self.bare_aliases = self.types.bare_aliases.take();
+    }
+  }
+
   /// Whether `member`, an object type, implements `interface`, both nullable: kept by the two, what
   /// stopped it included, and its steps charged as the meter says.
   pub(super) fn implements(&mut self, member: TyId, interface: TyId) -> Result<bool, Stop> {

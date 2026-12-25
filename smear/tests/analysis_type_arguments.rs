@@ -637,7 +637,7 @@ fn an_application_with_no_complete_type_arguments_passes_over_what_may_be_requir
 #[test]
 fn a_default_is_copied_under_the_applications_type_arguments() {
   let text = "type Query @d<Int> {\n  x: Int\n}\n\
-              directive @d<T>(a: [T] = [1]) on OBJECT\n";
+              directive @d<T = Int>(a: [T] = [1]) on OBJECT\n";
   let analysis = analyze_text(text, &Limits::new());
   quiet(&analysis);
   let schema = schema_file(&analysis);
@@ -661,7 +661,7 @@ fn a_default_is_copied_under_the_applications_type_arguments() {
 #[test]
 fn a_default_that_does_not_fit_is_reported_at_the_application() {
   let text = "type Query @d<String> @d<Int> @d<String>(a: \"x\") {\n  x: Int\n}\n\
-              directive @d<T>(a: T = 1) repeatable on OBJECT\n";
+              directive @d<T = Int>(a: T = 1) repeatable on OBJECT\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let first = named(schema, text, "@", "d", 0);
@@ -687,7 +687,7 @@ fn a_default_that_does_not_fit_is_reported_at_the_application() {
 #[test]
 fn one_diagnostic_per_application_for_its_first_failing_default() {
   let text = "type Query @d<String> @d<String> {\n  x: Int\n}\n\
-              directive @d<T>(a: T = 1, b: T = 2) repeatable on OBJECT\n";
+              directive @d<T = Int>(a: T = 1, b: T = 2) repeatable on OBJECT\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let (first, second) = (
@@ -711,12 +711,12 @@ fn one_diagnostic_per_application_for_its_first_failing_default() {
 #[test]
 fn a_copy_is_judged_whole_under_the_applications_type_arguments() {
   let text = "type Query @u<In> @n<Need> @o<O> @s<Int> {\n  x: Int\n}\n\
-              input In {\n  x: Int\n}\ninput Need {\n  y: Int!\n}\n\
+              scalar Any\ninput In {\n  x: Int\n}\ninput Need {\n  y: Int!\n}\n\
               input O @oneOf {\n  a: Int\n  b: Int\n}\nscalar Bag<T> @set\n\
-              directive @u<T>(a: T = { z: 1 }) on OBJECT\n\
-              directive @n<T>(a: T = {}) on OBJECT\n\
-              directive @o<T>(a: T = {}) on OBJECT\n\
-              directive @s<T>(a: Bag<T> = set!{1, 0x1}) on OBJECT\n";
+              directive @u<T = Any>(a: T = { z: 1 }) on OBJECT\n\
+              directive @n<T = Any>(a: T = {}) on OBJECT\n\
+              directive @o<T = Any>(a: T = {}) on OBJECT\n\
+              directive @s<T = Any>(a: Bag<T> = set!{1, 0x1}) on OBJECT\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   assert_eq!(
@@ -744,10 +744,13 @@ fn a_copy_is_judged_whole_under_the_applications_type_arguments() {
 /// copies four: twenty-five. At twenty-four the third alone is `resource-limit`, with no `a`.
 /// Refuses a judged count nobody pays for, which passes at twenty-four, and a count made again for
 /// a type already counted, which fails at twenty-five.
+///
+/// `@d`'s own check of it, under its default type `Float`, reads the first application's count and
+/// costs nothing.
 #[test]
 fn the_count_under_type_arguments_is_charged_as_it_is_counted() {
   let text = "type Query @d<Float> @d<Float> @d<Int> {\n  x: Int\n}\n\
-              directive @d<T>(a: [T] = [1, 2, 3]) repeatable on OBJECT\n";
+              directive @d<T = Float>(a: [T] = [1, 2, 3]) repeatable on OBJECT\n";
   let paid = analyze_text(text, &Limits::new().with_max_value_steps(25));
   quiet(&paid);
   assert_eq!(
@@ -769,7 +772,7 @@ fn the_count_under_type_arguments_is_charged_as_it_is_counted() {
 fn an_arguments_type_that_cannot_be_built_is_a_limit() {
   let text = "type Query @w<[Int]>(a: 1) @v<[Int]> {\n  x: Int\n}\n\
               directive @w<T>(a: [[T]]) on OBJECT\n\
-              directive @v<T>(a: [[T]] = [[1]]) on OBJECT\n";
+              directive @v<T = Int>(a: [[T]] = [[1]]) on OBJECT\n";
   let analysis = analyze_text(text, &Limits::new().with_max_generic_depth(2));
   let schema = schema_file(&analysis);
   let written = after(schema, text, "@w<[Int]>(a: ", "1");
@@ -834,7 +837,7 @@ fn an_unbuilt_value_keeps_the_path_it_is_written_as() {
 /// Refuses a value under an open type coerced.
 #[test]
 fn an_application_inside_a_generic_definition_keeps_its_literals() {
-  let text = "type Query {\n  x: Int\n}\ndirective @d<X>(a: X, b: X = 2) on OBJECT\n\
+  let text = "type Query {\n  x: Int\n}\ndirective @d<X = Int>(a: X, b: X = 2) on OBJECT\n\
               type G<T> @d<T>(a: \"x\") {\n  f: Int\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   quiet(&analysis);
@@ -878,7 +881,7 @@ fn argument_default(model: &Model, owner: &str, field: &str, argument: &str) -> 
 /// arguments: `[1]` against `[Int]` under `In<Int>`. Refuses a copy against the written type.
 #[test]
 fn a_generic_fields_default_is_copied_under_the_objects_arguments() {
-  let text = "type Query {\n  x: Int\n}\ninput In<T> {\n  v: [T] = [1]\n}\n\
+  let text = "type Query {\n  x: Int\n}\ninput In<T = Int> {\n  v: [T] = [1]\n}\n\
               input H {\n  x: In<Int> = {}\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   quiet(&analysis);
@@ -931,7 +934,7 @@ fn a_field_that_may_be_required_costs_a_step_when_left_out() {
 /// mistake has one owner (W:979). Refuses a second report of it, at the path.
 #[test]
 fn a_copy_inside_a_written_argument_is_judged_at_its_literal() {
-  let text = "type Query @w<String>(a: {}) {\n  x: Int\n}\ninput Box<U> {\n  v: U = 1\n}\n\
+  let text = "type Query @w<String>(a: {}) {\n  x: Int\n}\ninput Box<U = Int> {\n  v: U = 1\n}\n\
               directive @w<T>(a: Box<T>) on OBJECT\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
@@ -961,7 +964,7 @@ fn a_copy_inside_a_written_argument_is_judged_at_its_literal() {
 /// owner (W:979). Refuses a second report of it, at `Wrap<String>`.
 #[test]
 fn a_literal_under_derived_arguments_reports_its_copy() {
-  let text = "type Query {\n  x: Int\n}\ninput Box<U> {\n  v: U = 1\n}\n\
+  let text = "type Query {\n  x: Int\n}\ninput Box<U = Int> {\n  v: U = 1\n}\n\
               input Wrap<W> {\n  w: Box<W>\n}\ninput H {\n  h: Wrap<String> = { w: {} }\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
@@ -988,7 +991,7 @@ fn a_literal_under_derived_arguments_reports_its_copy() {
 /// owner (W:979). Refuses a second report of it, at `Dict<String>`.
 #[test]
 fn a_literal_under_a_filled_type_reports_its_copy() {
-  let text = "type Query {\n  x: Int\n}\ninput In<T> {\n  a: T = 1\n}\n\
+  let text = "type Query {\n  x: Int\n}\ninput In<T = Int> {\n  a: T = 1\n}\n\
               scalar Dict<K, V = In<K>> @map\n\
               input H {\n  h: Dict<String> = map!{ \"k\" => {} }\n}\n";
   let analysis = analyze_text(text, &Limits::new());
@@ -1015,11 +1018,11 @@ fn a_literal_under_a_filled_type_reports_its_copy() {
 /// literal.
 #[test]
 fn a_literal_whose_type_is_written_leaves_its_copy_to_that_occurrence() {
-  let filled = "type Query {\n  x: Int\n}\ninput In<T> {\n  a: T = 1\n}\n\
+  let filled = "type Query {\n  x: Int\n}\ninput In<T = Int> {\n  a: T = 1\n}\n\
                 scalar Dict<K, V = In<K>> @map\n\
                 input H {\n  h: Dict<String> = map!{ \"k\" => {} }\n}\n\
                 input W {\n  w: In<String!>\n}\n";
-  let rebuilt = "type Query @w<String>(a: {}) {\n  x: Int\n}\ninput Box<U> {\n  v: U = 1\n}\n\
+  let rebuilt = "type Query @w<String>(a: {}) {\n  x: Int\n}\ninput Box<U = Int> {\n  v: U = 1\n}\n\
                  directive @w<T>(a: Box<T>) on OBJECT\ninput Y {\n  y: Box<String>\n}\n";
   for (text, written, before) in [
     (filled, "In<String!>", "T = "),
@@ -1043,10 +1046,10 @@ fn a_literal_whose_type_is_written_leaves_its_copy_to_that_occurrence() {
 /// `P.f` under `R` and leaves `f` absent.
 #[test]
 fn a_field_read_again_under_other_arguments_is_no_cycle() {
-  let forward = "type Query {\n  x(y: P<Q> = {}): Int\n}\ninput P<T> {\n  f: T = {}\n}\n\
+  let forward = "type Query {\n  x(y: P<Q> = {}): Int\n}\ninput P<T = R> {\n  f: T = {}\n}\n\
                  input Q {\n  p: P<R> = {}\n}\ninput R {\n  z: Int = 1\n}\n";
   let backward = "input R {\n  z: Int = 1\n}\ninput Q {\n  p: P<R> = {}\n}\n\
-                  input P<T> {\n  f: T = {}\n}\ntype Query {\n  x(y: P<Q> = {}): Int\n}\n";
+                  input P<T = R> {\n  f: T = {}\n}\ntype Query {\n  x(y: P<Q> = {}): Int\n}\n";
   for text in [forward, backward] {
     let analysis = analyze_text(text, &Limits::new());
     quiet(&analysis);
@@ -1063,14 +1066,16 @@ fn a_field_read_again_under_other_arguments_is_no_cycle() {
 /// Refuses a count that never ends.
 #[test]
 fn growing_arguments_end_at_the_depth_limit() {
-  let text = "type Query {\n  f(x: G<Int> = {}): Int\n}\ninput G<T> {\n  g: G<[T]> = {}\n}\n";
+  let text = "type Query {\n  f(x: G<Int> = {}): Int\n}\ninput G<T = Int> {\n  g: G<[T]> = {}\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let literal = at(schema, text, "{}", 0);
-  // `G<Int>`'s check, whose own diagnostic is the next test's.
+  let def_literal = at(schema, text, "{}", 1);
+  // `G`'s own check of its default, under its default type `Int`, is the count the literal read: it
+  // is said at the default, and so not at `G<Int>`.
   assert_eq!(
     found_of(&analysis, &[DEFAULT, LIMIT]),
-    [(LIMIT, at(schema, text, "G<Int>", 0)), (LIMIT, literal)]
+    [(LIMIT, literal), (LIMIT, def_literal)]
   );
   assert_eq!(
     the(&analysis, LIMIT, literal).to_string(),
@@ -1091,7 +1096,7 @@ fn growing_arguments_end_at_the_depth_limit() {
 #[test]
 fn a_default_under_type_parameters_is_checked_at_each_written_instantiation() {
   let text = "type Query {\n  x(f: In<Int>): Int\n  y(f: In<String>): Int\n}\n\
-              input In<T> {\n  a: T = 1\n}\n";
+              input In<T = Int> {\n  a: T = 1\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let occurrence = at(schema, text, "In<String>", 0);
@@ -1123,7 +1128,7 @@ fn a_default_under_type_parameters_is_checked_at_each_written_instantiation() {
 #[test]
 fn one_diagnostic_per_occurrence_for_the_first_value_that_does_not_fit() {
   let text = "type Query {\n  x(f: In<String>): Int\n  y(f: In<String>): Int\n  \
-              z(f: In<String>): Int\n}\ninput In<T> {\n  a1: T = 1\n  a2: T = 2\n  a3: T = 3\n}\n";
+              z(f: In<String>): Int\n}\ninput In<T = Int> {\n  a1: T = 1\n  a2: T = 2\n  a3: T = 3\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let occurrences: Vec<Location> = (0..3)
@@ -1153,7 +1158,7 @@ fn one_diagnostic_per_occurrence_for_the_first_value_that_does_not_fit() {
 #[test]
 fn both_nullnesses_share_one_verdict() {
   let text = "type Query {\n  f(x: In<Int>): Int\n  g(y: In<Int>!): Int\n  \
-              h(z: In<Float>): Int\n}\ninput In<T> {\n  a: [T] = [1, 2]\n}\n";
+              h(z: In<Float>): Int\n}\ninput In<T = Int> {\n  a: [T] = [1, 2]\n}\n";
   quiet(&analyze_text(text, &Limits::new().with_max_value_steps(12)));
   let short = analyze_text(text, &Limits::new().with_max_value_steps(11));
   let schema = schema_file(&short);
@@ -1173,13 +1178,16 @@ fn both_nullnesses_share_one_verdict() {
 /// fifty pairs and one rebuild, its counts kept, 51: 101 + 49 × 51 = 2,600. At 2,599 the last,
 /// `In<Int, X50>`, alone is `resource-limit`. Refuses verdicts read off shared counts for nothing,
 /// which cost 100.
+///
+/// `In`'s own check of its defaults, under its default types, is under `In<Int, X1>`, the first: it
+/// pays that rebuild and those counts, and each instantiation its pairs alone.
 #[test]
 fn every_pair_of_an_instantiation_and_a_value_is_a_step() {
   let mut text = String::from("type Query {\n");
   for j in 1..=50 {
     text.push_str(&format!("  f{j}(x: In<Int, X{j}>): Int\n"));
   }
-  text.push_str("}\ninput In<T, U> {\n");
+  text.push_str("}\ninput In<T = Int, U = X1> {\n");
   for k in 1..=50 {
     text.push_str(&format!("  a{k}: T = 1\n"));
   }
@@ -1203,7 +1211,7 @@ fn every_pair_of_an_instantiation_and_a_value_is_a_step() {
 #[test]
 fn a_field_arguments_default_is_checked_too() {
   let text = "type Query {\n  p: Page<String>\n  q: Page<Int>\n}\n\
-              type Page<T> {\n  items(first: T = 10): [T]\n}\n";
+              type Page<T = Int> {\n  items(first: T = 10): [T]\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let occurrence = at(schema, text, "Page<String>", 0);
@@ -1236,8 +1244,8 @@ fn an_application_on_a_generic_definition_is_checked_at_its_instantiations() {
 /// stops at the first level.
 #[test]
 fn a_nested_default_under_derived_arguments_is_checked() {
-  let text = "type Query {\n  f(x: In<String>): Int\n}\ninput Box<U> {\n  v: U = 1\n}\n\
-              input In<T> {\n  a: Box<T> = {}\n}\n";
+  let text = "type Query {\n  f(x: In<String>): Int\n}\ninput Box<U = Int> {\n  v: U = 1\n}\n\
+              input In<T = Int> {\n  a: Box<T> = {}\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let occurrence = at(schema, text, "In<String>", 0);
@@ -1253,8 +1261,8 @@ fn a_nested_default_under_derived_arguments_is_checked() {
 #[test]
 fn a_default_judged_where_it_is_written_is_not_reported_again() {
   let text = "type Query {\n  f(x: In<Int>): Int\n}\n\
-              input Pair<T> {\n  t: T = 1\n  n: Int = \"s\"\n}\n\
-              input In<T> {\n  a: Pair<T> = {}\n}\n";
+              input Pair<T = Int> {\n  t: T = 1\n  n: Int = \"s\"\n}\n\
+              input In<T = Int> {\n  a: Pair<T> = {}\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   assert_eq!(found(&analysis), [(DEFAULT, at(schema, text, "\"s\"", 0))]);
@@ -1264,7 +1272,8 @@ fn a_default_judged_where_it_is_written_is_not_reported_again() {
 /// `{}` reads types that grow past `Limits::max_generic_depth`.
 #[test]
 fn a_check_a_limit_stops_is_reported_at_the_occurrence() {
-  let text = "type Query {\n  f(x: G<Int> = {}): Int\n}\ninput G<T> {\n  g: G<[T]> = {}\n}\n";
+  let text =
+    "type Query {\n  f(x: G<Int> = {}): Int\n}\ninput G<T = String> {\n  g: G<[T]> = {}\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   assert_eq!(
@@ -1286,7 +1295,7 @@ fn a_check_a_limit_stops_is_reported_at_the_occurrence() {
 #[test]
 fn a_count_that_meets_itself_still_judges_the_values_it_reached() {
   let text = "type Query {\n  f(arg: Rec<Int>): Int\n}\n\
-              input Rec<T> {\n  value: T\n  next: Rec<T> = { value: \"bad\" }\n}\n";
+              input Rec<T = String> {\n  value: T\n  next: Rec<T> = { value: \"bad\" }\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let occurrence = at(schema, text, "Rec<Int>", 0);
@@ -1317,7 +1326,7 @@ fn a_count_that_meets_itself_still_judges_the_values_it_reached() {
 #[test]
 fn a_count_that_meets_itself_with_values_that_fit_says_nothing() {
   let text = "type Query {\n  f(arg: Rec<Int>): Int\n}\n\
-              input Rec<T> {\n  value: T\n  next: Rec<T> = { value: 1 }\n}\n";
+              input Rec<T = Int> {\n  value: T\n  next: Rec<T> = { value: 1 }\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   assert!(
     found_of(&analysis, &PHASE).is_empty(),
@@ -1339,7 +1348,7 @@ fn a_count_that_meets_itself_with_values_that_fit_says_nothing() {
 #[test]
 fn what_a_count_reaches_after_it_meets_itself_is_judged() {
   let nested = "type Query {\n  f(arg: Rec<Int>): Int\n}\n\
-                input Rec<T> {\n  value: [T]\n  next: Rec<T> = { value: [\"bad\"] }\n}\n";
+                input Rec<T = String> {\n  value: [T]\n  next: Rec<T> = { value: [\"bad\"] }\n}\n";
   let analysis = analyze_text(nested, &Limits::new());
   let schema = schema_file(&analysis);
   let occurrence = at(schema, nested, "Rec<Int>", 0);
@@ -1352,8 +1361,8 @@ fn what_a_count_reaches_after_it_meets_itself_is_judged() {
     )]
   );
 
-  let read = "type Query {\n  f(arg: Ring<Int>): Int\n}\ninput Box<U> {\n  v: U = \"bad\"\n}\n\
-              input Ring<T> {\n  box: Box<T>\n  next: Ring<T> = { box: {} }\n}\n";
+  let read = "type Query {\n  f(arg: Ring<Int>): Int\n}\ninput Box<U = String> {\n  v: U = \"bad\"\n}\n\
+              input Ring<T = String> {\n  box: Box<T>\n  next: Ring<T> = { box: {} }\n}\n";
   let analysis = analyze_text(read, &Limits::new());
   let schema = schema_file(&analysis);
   let occurrence = at(schema, read, "Ring<Int>", 0);
@@ -1379,9 +1388,9 @@ fn what_a_count_reaches_after_it_meets_itself_is_judged() {
 /// one owner (W:979). Refuses a second report of it, at `Wrap<Int>`.
 #[test]
 fn a_default_that_meets_itself_is_judged_where_it_is_left_out() {
-  let applied = "type Query @d<Int> {\n  x: Int\n}\n\
-                 directive @d<T>(a: Rec<T> = { value: \"bad\" }) on OBJECT\n\
-                 input Rec<T> {\n  value: T\n  next: Rec<T> = { value: 1 }\n}\n";
+  let applied = "type Query @d<Int> {\n  x: Int\n}\nscalar Any\n\
+                 directive @d<T = Any>(a: Rec<T> = { value: \"bad\" }) on OBJECT\n\
+                 input Rec<T = Any> {\n  value: T\n  next: Rec<T> = { value: 1 }\n}\n";
   let analysis = analyze_text(applied, &Limits::new());
   let schema = schema_file(&analysis);
   let path = named(schema, applied, "@", "d", 0);
@@ -1402,7 +1411,7 @@ fn a_default_that_meets_itself_is_judged_where_it_is_left_out() {
   assert_eq!(argument_shown(analysis.model(), "Query", 0, "a"), "absent");
 
   let literal = "type Query {\n  x: Int\n}\n\
-                 input Rec<T> {\n  value: T\n  next: Rec<T> = { value: \"bad\" }\n}\n\
+                 input Rec<T = String> {\n  value: T\n  next: Rec<T> = { value: \"bad\" }\n}\n\
                  input Wrap<W> {\n  r: Rec<W>\n}\ninput H {\n  h: Wrap<Int> = { r: {} }\n}\n";
   let analysis = analyze_text(literal, &Limits::new());
   let schema = schema_file(&analysis);
@@ -1476,12 +1485,23 @@ fn many_defaulted_parameters_and_values_cost_their_sum() {
   ));
   let unfilled = analyze_text(&directive, &Limits::new().with_max_substitutions(2 * N - 1));
   let schema = schema_file(&unfilled);
+  // The directive's own check of its defaults needs the same fill, and each is said there too.
+  let said = found(&unfilled);
   assert_eq!(
-    found(&unfilled),
-    [
-      (LIMIT, named(schema, &directive, "@", "d", 0)),
-      (LIMIT, named(schema, &directive, "@", "d", 1)),
-    ]
+    said.get(..2),
+    Some(
+      [
+        (LIMIT, named(schema, &directive, "@", "d", 0)),
+        (LIMIT, named(schema, &directive, "@", "d", 1)),
+      ]
+      .as_slice()
+    )
+  );
+  assert_eq!(said.len(), 2 + M as usize);
+  assert!(
+    said
+      .iter()
+      .all(|&(code, _): &(&'static str, Location)| code == LIMIT)
   );
 
   let fields: String = (0..M).map(|k: u32| format!("  a{k}: T0 = 1\n")).collect();
@@ -1516,9 +1536,9 @@ impl Visitor for Values {
 /// `k+5`, then `In`'s own default at `k+6`; the walk reaches every value in id order.
 #[test]
 fn values_under_type_arguments_are_numbered_in_the_walks_order() {
-  let text = "directive @d<T>(a: [T] = [1], b: T) on OBJECT\n\
+  let text = "directive @d<T = Int>(a: [T] = [1], b: T) on OBJECT\n\
               type Query @d<Int>(b: 2) {\n  x(i: In<Int> = {}): Int\n}\n\
-              input In<T> {\n  v: [T] = [3]\n}\n";
+              input In<T = Int> {\n  v: [T] = [3]\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   quiet(&analysis);
   let model = analysis.model();
@@ -1563,11 +1583,11 @@ fn names_param(model: &Model, id: TyId) -> bool {
 fn an_ok_analysis_under_type_arguments_has_no_unresolved_value() {
   let text = "type Query @d<Int>(a: 1) @d<String>(a: \"s\") {\n  x(i: In<Int> = { v: 2 }): Int\n  \
               g: G<Int>\n}\ndirective @d<T>(a: T, l: [T] = []) repeatable on OBJECT\n\
-              input In<T> {\n  v: T\n  w: [T] = [4]\n  b: Box<T> = {}\n}\n\
-              input Box<U> {\n  u: U = 5\n}\ninput Wrap<W> {\n  w: Box<W>\n}\n\
+              input In<T = Int> {\n  v: T\n  w: [T] = [4]\n  b: Box<T> = {}\n}\n\
+              input Box<U = Int> {\n  u: U = 5\n}\ninput Wrap<W> {\n  w: Box<W>\n}\n\
               input H {\n  h: Wrap<Int> = { w: {} }\n  m: Dict<Int> = map!{ 1 => {} }\n}\n\
               scalar Dict<K, V = Box<K>> @map\n\
-              type G<T> @d<T>(a: 6) {\n  f(y: T = 7): Int\n}\n";
+              type G<T = Int> @d<T>(a: 6) {\n  f(y: T = 7): Int\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
   let model = analysis.model();
@@ -1627,7 +1647,7 @@ fn reversing_files_and_dependencies_changes_nothing_under_type_arguments() {
   let files = [
     SourceFile::new(
       "a.graphqlx",
-      "type Query @^::dep::g<String> {\n  x(i: In<Int>): Int\n}\ninput In<T> {\n  a: T = 1\n}\n",
+      "type Query @^::dep::g<String> {\n  x(i: In<Int>): Int\n}\ninput In<T = Int> {\n  a: T = 1\n}\n",
     ),
     SourceFile::new(
       "b.graphqlx",
@@ -1636,7 +1656,7 @@ fn reversing_files_and_dependencies_changes_nothing_under_type_arguments() {
   ];
   let dep = Package::new("dep", Layout::Flat, Tier::Std).with_files([SourceFile::new(
     "d.graphqlx",
-    "directive @g<T>(a: T = 1) on OBJECT\n",
+    "directive @g<T = Int>(a: T = 1) on OBJECT\n",
   )]);
   let other = Package::new("other", Layout::Flat, Tier::Std)
     .with_files([SourceFile::new("o.graphqlx", "type Far {\n  f: Int\n}\n")]);
@@ -1672,7 +1692,7 @@ fn long_spellings_are_quoted_as_excerpts() {
   let long = "a".repeat(4096);
   let text = format!(
     "type Query @d<String> {{\n  x(f: I{long}<String>): Int\n}}\n\
-     directive @d<T>({long}: T = 1) on OBJECT\ninput I{long}<T> {{\n  v: T = 2\n}}\n"
+     directive @d<T = Int>({long}: T = 1) on OBJECT\ninput I{long}<T = Int> {{\n  v: T = 2\n}}\n"
   );
   let analysis = analyze_text(&text, &Limits::new());
   let messages: Vec<String> = analysis
@@ -1701,6 +1721,9 @@ fn long_spellings_are_quoted_as_excerpts() {
 /// before it is looked at. Refuses the fields read for nothing, which passes at 2,145, since the
 /// rest costs 3 × 32 + 2 = 98; and a reading made again for a literal and an input object read
 /// already, which fails at 2,146.
+///
+/// Under `I0`, `@d`'s default type, the copy is `@d`'s own check's to report, once, at the default:
+/// it reads the count that is kept, and costs nothing.
 #[test]
 fn a_count_pays_for_each_field_it_reads_against_a_new_input_object() {
   const N: usize = 64;
@@ -1712,7 +1735,7 @@ fn a_count_pays_for_each_field_it_reads_against_a_new_input_object() {
     .collect();
   let text = format!(
     "type Query {} @d<I0> {{\n  x: Int\n}}\n\
-     directive @d<T>(v: T = {{ {} }}) repeatable on OBJECT\n{inputs}",
+     directive @d<T = I0>(v: T = {{ {} }}) repeatable on OBJECT\n{inputs}",
     applied.join(" "),
     fields.join(", ")
   );
@@ -1723,7 +1746,8 @@ fn a_count_pays_for_each_field_it_reads_against_a_new_input_object() {
     "{:#?}",
     paid.diagnostics()
   );
-  assert_eq!(found_of(&paid, &[DEFAULT]).len(), M + 1);
+  // The two applications under `I0` read the default as `@d` itself does, which says it once.
+  assert_eq!(found_of(&paid, &[DEFAULT]).len(), M);
   let short = analyze_text(&text, &Limits::new().with_max_value_steps(total - 1));
   let schema = schema_file(&short);
   assert_eq!(
@@ -1742,7 +1766,8 @@ fn a_count_pays_for_each_field_it_reads_against_a_new_input_object() {
 /// 6,400 bytes, 100; and copies two rows, two: 105. Each later one renders nothing, the literal
 /// searched already against its element type: 1 + 2 + 2 = 5. In all 105 + 19 × 5 = 200; at 199 the
 /// last application's copy cannot be paid for. Refuses a search made again under each collection
-/// type, which needs 19 × 100 more.
+/// type, which needs 19 × 100 more. `@d`'s own check, under its default type, the first of them,
+/// reads its count and costs nothing.
 ///
 /// Under sets of `String`, `ID` and `bytes`, three element types, each search is made and pays
 /// for its rendering: 105 each, 315 in all; at 314 the third application is `resource-limit`.
@@ -1757,7 +1782,7 @@ fn a_count_pays_for_each_identity_it_renders_once_per_element_type() {
     .collect();
   let text = format!(
     "type Query {} {{\n  x: Int\n}}\n{sets}\
-     directive @d<T>(v: T = set!{{\"{long}\"}}) repeatable on OBJECT\n",
+     directive @d<T = S0<String>>(v: T = set!{{\"{long}\"}}) repeatable on OBJECT\n",
     applied.join(" ")
   );
   let total = u32::try_from(105 + (M - 1) * 5).expect("a small budget");
@@ -1774,7 +1799,7 @@ fn a_count_pays_for_each_identity_it_renders_once_per_element_type() {
 
   let text = format!(
     "type Query @d<S<String>> @d<S<ID>> @d<S<bytes>> {{\n  x: Int\n}}\nscalar S<E> @set\n\
-     directive @d<T>(v: T = set!{{\"{long}\"}}) repeatable on OBJECT\n"
+     directive @d<T = S<String>>(v: T = set!{{\"{long}\"}}) repeatable on OBJECT\n"
   );
   quiet(&analyze_text(
     &text,
@@ -1813,7 +1838,7 @@ fn a_count_pays_for_what_it_schedules_before_a_type_stops_it() {
   let scalars: String = (0..K).map(|i: usize| format!("scalar S{i}\n")).collect();
   let text = format!(
     "type Query {} {{\n  x: Int\n}}\ninput I<T> {{\n{declared}  tail: [[[T]]]\n}}\n\
-     directive @d<T>(v: I<T> = {{ {}, tail: null }}) repeatable on OBJECT\n{scalars}",
+     directive @d<T = [[[S0]]]>(v: I<T> = {{ {}, tail: null }}) repeatable on OBJECT\n{scalars}",
     applied.join(" "),
     set.join(", ")
   );
@@ -1826,18 +1851,30 @@ fn a_count_pays_for_what_it_schedules_before_a_type_stops_it() {
   let applications: Vec<(&str, Location)> = (0..K)
     .map(|nth: usize| (LIMIT, named(schema, &text, "@", "d", nth)))
     .collect();
-  assert_eq!(found(&paid), applications);
+  // `@d`'s own check of its default, under its default type, the first application's, reads the
+  // count that application made: it stops at the depth too, and says so at the default, the last.
+  let said = found(&paid);
+  assert_eq!(said.get(..K), Some(applications.as_slice()));
+  assert_eq!(said.len(), K + 1);
+  assert_eq!(
+    said
+      .last()
+      .map(|&(code, _): &(&'static str, Location)| code),
+    Some(LIMIT)
+  );
   for diagnostic in paid.diagnostics() {
     assert!(diagnostic.to_string().contains(depth), "{diagnostic}");
   }
 
   let short = analyze_text(&text, &limits.with_max_value_steps(total - 1));
-  assert_eq!(found(&short), applications);
+  assert_eq!(found(&short), said);
   let messages: Vec<String> = short
     .diagnostics()
     .iter()
     .map(|diagnostic: &Diagnostic| diagnostic.to_string())
     .collect();
+  let (own, messages) = messages.split_last().expect("a diagnostic");
+  assert!(own.contains(depth), "{own}");
   let (last, before) = messages.split_last().expect("a diagnostic");
   for message in before {
     assert!(message.contains(depth), "{message}");
@@ -1875,7 +1912,8 @@ fn null_for_an_argument_required_under_open_arguments_is_refused_once() {
 /// definition never asks and each use repeats.
 #[test]
 fn null_for_a_defaulted_argument_non_null_under_open_arguments_is_refused_once() {
-  let generic = "directive @d<X>(a: X! = 1) on OBJECT\ntype G<T> @d<T>(a: null) {\n  f: Int\n}\n";
+  let generic =
+    "directive @d<X = Int>(a: X! = 1) on OBJECT\ntype G<T> @d<T>(a: null) {\n  f: Int\n}\n";
   for query in [
     "type Query {\n  x: Int\n}\n",
     "type Query {\n  g: G<Int>\n  h: G<String>\n}\n",
@@ -1925,7 +1963,7 @@ fn an_argument_left_out_is_required_where_an_instantiation_makes_it_non_null() {
   );
 
   let defaulted = "type Query {\n  a: Box<Int>\n  b: Box<Int!>\n}\n\
-                   directive @need<T>(v: T = 1) on OBJECT\n\
+                   directive @need<T = Int>(v: T = 1) on OBJECT\n\
                    type Box<T> @need<T> {\n  value: Int\n}\n";
   quiet(&analyze_text(defaulted, &Limits::new()));
 }
@@ -2165,7 +2203,7 @@ fn null_for_an_argument_a_collections_key_or_element_makes_required_is_refused_o
 /// only at each instantiation, which an unused collection never asks and each use repeats.
 #[test]
 fn null_for_a_collections_key_or_element_with_a_default_is_refused_once() {
-  let need = "directive @need<T>(v: T = 1) on SCALAR\nscalar Bag<K> @set @need<K>(v: null)\n";
+  let need = "directive @need<T = Int>(v: T = 1) on SCALAR\nscalar Bag<K> @set @need<K>(v: null)\n";
   for query in [
     "type Query {\n  x: Int\n}\n",
     "type Query {\n  a: Bag<Int>\n  b: Bag<String>\n}\n",
@@ -2185,12 +2223,12 @@ fn null_for_a_collections_key_or_element_with_a_default_is_refused_once() {
 
   quiet(&analyze_text(
     "type Query {\n  a: Bag<Int>\n  b: Bag<Float>\n}\n\
-     directive @need<T>(v: T = 1) on SCALAR\nscalar Bag<K> @set @need<K>\n",
+     directive @need<T = Int>(v: T = 1) on SCALAR\nscalar Bag<K> @set @need<K>\n",
     &Limits::new(),
   ));
 
   let text = "type Query {\n  a: Vals<Int, Int>\n  b: Vals<Int, Int!>\n}\n\
-              directive @need<T>(v: T = 1) on SCALAR\nscalar Vals<K, V> @map @need<V>(v: null)\n";
+              directive @need<T = Int>(v: T = 1) on SCALAR\nscalar Vals<K, V> @map @need<V>(v: null)\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let occurrence = at(schema, text, "Vals<Int, Int!>", 0);
@@ -2211,7 +2249,7 @@ fn null_for_a_collections_key_or_element_with_a_default_is_refused_once() {
 /// repeats it at each use.
 #[test]
 fn a_copied_null_default_for_a_collections_key_or_element_is_refused_once() {
-  let tags = "directive @d<X>(v: X = null) on SCALAR\nscalar Tags<T> @set @d<T>\n\
+  let tags = "directive @d<X = Int>(v: X = null) on SCALAR\nscalar Tags<T> @set @d<T>\n\
               type Box<T> {\n  tags: Tags<T>\n}\n";
   for query in [
     "type Query {\n  box: Box<Int>\n}\n",
@@ -2246,7 +2284,7 @@ fn a_copied_null_default_for_a_collections_key_or_element_is_refused_once() {
 #[test]
 fn a_nested_null_keeps_its_check_at_each_instantiation() {
   let copied = "type Query {\n  a: Tags<Int>\n}\n\
-                directive @d<X>(v: [X] = [null]) on SCALAR\nscalar Tags<T> @set @d<T>\n";
+                directive @d<X = Int>(v: [X] = [null]) on SCALAR\nscalar Tags<T> @set @d<T>\n";
   let analysis = analyze_text(copied, &Limits::new());
   let schema = schema_file(&analysis);
   let occurrence = at(schema, copied, "Tags<Int>", 0);
@@ -2310,12 +2348,13 @@ fn an_object_literals_nested_null_keeps_its_check_at_each_instantiation() {
 /// recorded and judged only at each instantiation.
 #[test]
 fn a_generic_input_fields_whole_null_default_is_refused_where_declared() {
-  let input = "input In<T> {\n  a: T! = null\n  b: [T!] = [null]\n  c: T = null\n}\n";
+  let input = "input In<T = String> {\n  a: T! = null\n  b: [T!] = [null]\n  c: T = null\n}\n";
   let unused = format!("type Query {{\n  x: Int\n}}\n{input}");
   let analysis = analyze_text(&unused, &Limits::new());
   let schema = schema_file(&analysis);
   let a = after(schema, &unused, "a: T! = ", "null");
-  assert_eq!(found(&analysis), [(DEFAULT, a)]);
+  let b = after(schema, &unused, "b: [T!] = ", "[null]");
+  assert_eq!(found(&analysis), [(DEFAULT, a), (DEFAULT, b)]);
   assert_eq!(
     the(&analysis, DEFAULT, a).to_string(),
     "`null` is given where a non-null value is expected"
@@ -2330,6 +2369,7 @@ fn a_generic_input_fields_whole_null_default_is_refused_where_declared() {
     [
       (DEFAULT, occurrence),
       (DEFAULT, after(schema, &used, "a: T! = ", "null")),
+      (DEFAULT, after(schema, &used, "b: [T!] = ", "[null]")),
     ]
   );
   assert_eq!(
@@ -2354,7 +2394,7 @@ fn copies_of_a_default_holding_a_null_are_charged_for_each_node() {
   let scalars: String = (0..M).map(|i: usize| format!("scalar S{i}\n")).collect();
   let text = format!(
     "type Query {} {{\n  x: Int\n}}\n\
-     directive @d<T>(v: [T!] = [null, {elements}]) repeatable on OBJECT\n{scalars}",
+     directive @d<T = Any>(v: [T!] = [null, {elements}]) repeatable on OBJECT\n{scalars}scalar Any\n",
     applied.join(" ")
   );
   let budget = 4 * (N + M);
@@ -2395,11 +2435,22 @@ fn copies_of_a_default_holding_a_null_are_charged_for_each_node() {
 #[test]
 fn a_copied_whole_null_is_recorded_for_no_instantiation_whatever_the_budget() {
   let text = "type Query {\n  f(a: Box<Int>): Int\n  g(b: Box<Int>): Int\n}\n\
-              directive @d<T>(v: T = null) on INPUT_OBJECT\ninput Box<X> @d<X!> {\n  x: X\n}\n";
+              directive @d<T = Int>(v: T = null) on INPUT_OBJECT\ninput Box<X> @d<X!> {\n  x: X\n}\n";
+  // `@d`'s own check of its default, after the walk, has a budget of its own to say it needs: what
+  // it says at the default is not asked about here.
+  let default = after(SourceId::new(0), text, "v: T = ", "null").span();
+  let elsewhere = |analysis: &Analysis| -> Vec<(&'static str, Location)> {
+    found(analysis)
+      .into_iter()
+      .filter(|(_, at): &(&'static str, Location)| at.span() != default)
+      .collect()
+  };
   let enough = (0..64)
     .find(|&steps: &u32| {
       let analysis = analyze_text(text, &Limits::new().with_max_value_steps(steps));
-      found_of(&analysis, &[LIMIT]).is_empty()
+      elsewhere(&analysis)
+        .iter()
+        .all(|&(code, _): &(&'static str, Location)| code != LIMIT)
     })
     .expect("a budget that judges and copies the default");
   assert!(enough >= 2, "{enough} steps judge and copy it");
@@ -2407,11 +2458,14 @@ fn a_copied_whole_null_is_recorded_for_no_instantiation_whatever_the_budget() {
   let analysis = analyze_text(text, &Limits::new().with_max_value_steps(enough));
   let schema = schema_file(&analysis);
   let path = named(schema, text, "@", "d", 1);
-  assert_eq!(found(&analysis), [(DEFAULT, path)]);
+  assert_eq!(elsewhere(&analysis), [(DEFAULT, path)]);
 
   let short = analyze_text(text, &Limits::new().with_max_value_steps(enough - 1));
   let schema = schema_file(&short);
-  assert_eq!(found(&short), [(LIMIT, named(schema, text, "@", "d", 1))]);
+  assert_eq!(
+    elsewhere(&short),
+    [(LIMIT, named(schema, text, "@", "d", 1))]
+  );
   let model = short.model();
   assert!(!model.def(type_def(model, "Query")).has_errors());
 }
@@ -2425,7 +2479,7 @@ fn a_copied_whole_null_is_recorded_for_no_instantiation_whatever_the_budget() {
 #[test]
 fn a_copied_null_no_instantiation_takes_is_one_unresolved_row() {
   let text = "type Query {\n  x: Int\n}\n\
-              directive @d<X>(v: X = null) on SCALAR\ndirective @e<X>(v: X = 1) on SCALAR\n\
+              directive @d<X = Int>(v: X = null) on SCALAR\ndirective @e<X = Int>(v: X = 1) on SCALAR\n\
               scalar Tags<K> @set @d<K> @e<K>(v: null)\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
@@ -2507,7 +2561,7 @@ fn a_generic_directives_null_default_no_instantiation_takes_is_refused_where_dec
 /// boundary leaves to the instantiation, and a check that drops the value.
 #[test]
 fn a_field_an_object_literal_leaves_out_keeps_its_check_at_each_instantiation() {
-  let input = "type Query {\n  a: Tags<Int>\n}\ninput I<U> {\n  tail: U = null\n}\n";
+  let input = "type Query {\n  a: Tags<Int>\n}\ninput I<U = Int> {\n  tail: U = null\n}\n";
   let written =
     format!("{input}directive @d<X>(v: I<X>) on SCALAR\nscalar Tags<T> @set @d<T>(v: {{}})\n");
   let analysis = analyze_text(&written, &Limits::new());
@@ -2520,7 +2574,7 @@ fn a_field_an_object_literal_leaves_out_keeps_its_check_at_each_instantiation() 
   );
 
   let copied =
-    format!("{input}directive @e<X>(v: I<X> = {{}}) on SCALAR\nscalar Tags<T> @set @e<T>\n");
+    format!("{input}directive @e<X = Int>(v: I<X> = {{}}) on SCALAR\nscalar Tags<T> @set @e<T>\n");
   let analysis = analyze_text(&copied, &Limits::new());
   let schema = schema_file(&analysis);
   let occurrence = at(schema, &copied, "Tags<Int>", 0);
@@ -2541,7 +2595,7 @@ fn a_field_an_object_literal_leaves_out_keeps_its_check_at_each_instantiation() 
 #[test]
 fn a_field_left_out_is_required_where_an_instantiation_makes_it_non_null() {
   let text = "type Query {\n  a(x: Box<Int>): Int\n  b(y: Box<Int!>): Int\n}\n\
-              input In<U> {\n  v: U\n}\ninput Box<T> {\n  f: In<T> = {}\n}\n";
+              input In<U> {\n  v: U\n}\ninput Box<T = Int> {\n  f: In<T> = {}\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let occurrence = at(schema, text, "Box<Int!>", 0);
@@ -2552,7 +2606,7 @@ fn a_field_left_out_is_required_where_an_instantiation_makes_it_non_null() {
   );
 
   let defaulted = "type Query {\n  a(x: Box<Int>): Int\n  b(y: Box<Int!>): Int\n}\n\
-                   input In<U> {\n  v: U = 1\n}\ninput Box<T> {\n  f: In<T> = {}\n}\n";
+                   input In<U = Int> {\n  v: U = 1\n}\ninput Box<T = Int> {\n  f: In<T> = {}\n}\n";
   quiet(&analyze_text(defaulted, &Limits::new()));
 }
 
@@ -2586,7 +2640,7 @@ fn every_pair_of_an_instantiation_and_an_argument_left_out_is_a_step() {
 /// entry. Refuses an entry the check passes over, which only the implementation phase reads.
 #[test]
 fn what_an_implements_entry_instantiates_is_checked_there() {
-  let text = "type Query {\n  a: A\n  b: B\n}\ninterface I<X> {\n  f(a: X = 1): Int\n}\n\
+  let text = "type Query {\n  a: A\n  b: B\n}\ninterface I<X = Int> {\n  f(a: X = 1): Int\n}\n\
               type A implements I<String> {\n  f(a: String): Int\n}\n\
               directive @need<T>(v: T) on INTERFACE\ninterface J<X> @need<X> {\n  g: Int\n}\n\
               type B implements J<Int!> {\n  g: Int\n}\n";
@@ -2703,7 +2757,7 @@ fn an_argument_an_annotation_leaves_out_is_required_where_an_application_needs_i
 #[test]
 fn a_default_an_annotation_leaves_out_is_checked_as_its_value() {
   let typed = "type Query {\n  a: Box<Int>\n  b: Box<String>\n}\n\
-               directive @inner<T>(v: T = \"bad\") on OBJECT\n\
+               directive @inner<T = String>(v: T = \"bad\") on OBJECT\n\
                type Box<T> @inner<T> {\n  value: Int\n}\n";
   let analysis = analyze_text(typed, &Limits::new());
   let schema = schema_file(&analysis);
@@ -2714,7 +2768,7 @@ fn a_default_an_annotation_leaves_out_is_checked_as_its_value() {
     [(after(schema, typed, "T = ", "\"bad\""), "this value")]
   );
 
-  let applied = "directive @inner<T>(v: T = \"bad\") on DIRECTIVE_DEFINITION\n\
+  let applied = "directive @inner<T = String>(v: T = \"bad\") on DIRECTIVE_DEFINITION\n\
                  directive @outer<T> @inner<T> repeatable on OBJECT\n\
                  type Query @outer<Int> @outer<String> {\n  value: Int\n}\n";
   let analysis = analyze_text(applied, &Limits::new());
@@ -2771,7 +2825,7 @@ fn a_trees_spelling_is_kept_once_whatever_reads_its_nodes() {
       .collect();
     format!(
       "type Query {} {{\n  x: Int\n}}\nscalar S\n\
-       directive @d<T>(v: T = {}\"{long}\"{}) repeatable on OBJECT\n",
+       directive @d<T = S>(v: T = {}\"{long}\"{}) repeatable on OBJECT\n",
       applied.join(" "),
       "[".repeat(LEVELS),
       "]".repeat(LEVELS)
