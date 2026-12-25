@@ -71,6 +71,26 @@ pub(crate) enum State<A: App> {
   Closing,
 }
 
+/// How a socket drains.
+#[derive(Clone)]
+pub(crate) struct Drain {
+  /// The ticket its principal was answered for, which a revocation still names it by.
+  pub(super) ticket: Ticket,
+  /// When that principal's credential ends. The socket still closes over it.
+  term: Option<Term>,
+  /// What it closes with: that the principal is gone, or that the server is.
+  pub(super) code: Code,
+  /// What a mutation ends as that does not finish in time.
+  pub(super) why: EndReason,
+  /// How long it may take, where the grace of a shutdown is not what says that.
+  pub(super) bound: Option<Bound>,
+}
+
+impl Drain {
+  pub(crate) const fn ticket(&self) -> Ticket {
+    self.ticket
+  }
+
 /// One operation of a socket.
 pub(crate) struct SocketOp<A: App> {
   /// The client's own id for it.
@@ -80,6 +100,7 @@ pub(crate) struct SocketOp<A: App> {
   pub(super) stage: SocketStage<A>,
 }
 
+impl<A: App> SocketOp<A> {
   pub(super) const fn new(id: Box<str>, stage: SocketStage<A>) -> Self {
     Self {
       id,
@@ -87,6 +108,15 @@ pub(crate) struct SocketOp<A: App> {
       stage,
     }
   }
+
+  /// Whether it is a mutation that has begun.
+  pub(super) const fn is_begun_mutation(&self) -> bool {
+    match &self.stage {
+      SocketStage::Running(run) => run.begun_mutation(),
+      SocketStage::Ready { .. } => false,
+    }
+  }
+}
 
 #[allow(
   clippy::large_enum_variant,
@@ -131,6 +161,65 @@ impl<A: App> Socket<A> {
         None
       }
     }
+  }
+
+  /// How it drains, if it does.
+  pub(crate) const fn drain(&self) -> Option<&Drain> {
+    match &self.state {
+      State::Draining(drain) => Some(drain),
+      State::AwaitingInit | State::Authenticating { .. } | State::Acked { .. } | State::Closing => {
+        None
+      }
+    }
+  }
+
+  /// Gives up the principal and drains, if operations ran under one. Answers whether it does.
+  pub(super) fn start_draining(
+    &mut self,
+    code: Code,
+    why: EndReason,
+    bound: Option<Bound>,
+  ) -> bool {
+    match mem::replace(&mut self.state, State::Closing) {
+      State::Acked { bound: principal } => {
+        let term = principal.term().cloned();
+        self.state = State::Draining(Drain {
+          ticket: principal.into_ticket(),
+          term,
+          code,
+          why,
+          bound,
+        });
+        true
+      }
+      state => {
+        self.state = state;
+        false
+      }
+    }
+  }
+
+  /// The mutations that have begun.
+  pub(super) fn mutations(&self) -> impl Iterator<Item = &SocketOp<A>> {
+    self
+      .ops
+      .values()
+      .filter(|record| record.is_begun_mutation())
+  }
+
+  /// Forgets every operation but the mutations that have begun, and hands them out to be ended,
+  /// each with whether it had opened.
+  pub(super) fn take_unspared(&mut self) -> Vec<(OpId, bool)> {
+    self.ready.clear();
+    let mut ended = Vec::new();
+    self.ops.retain(|op, record| {
+      let spared = record.is_begun_mutation();
+      if !spared {
+        ended.push((*op, matches!(record.stage, SocketStage::Running(_))));
+      }
+      spared
+    });
+    ended
   }
 
   /// The question of who sent its `connection_init`, while it is open.

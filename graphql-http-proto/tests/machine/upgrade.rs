@@ -213,6 +213,24 @@ fn an_upgrade_waits_for_room() {
 }
 
 #[test]
+fn an_upgrade_behind_a_shutdown_is_not_read() {
+  let mut harness = Harness::new(Options::new());
+  harness.feed((request(SLOW, &[]) + &upgrade()).as_bytes());
+  harness.authenticate(who(Class::Operator));
+  harness.shutdown(10_000);
+  harness.answer("slow", TestValue::Null);
+  let body = r#"{"data":{"slow":null}}"#;
+  let length = format!("Content-Length: {}", body.len());
+  let last = reply("200 OK", &[GET_J, &length, VARY, CLOSE], body);
+  assert_output(&harness, &last, "the answer to the request before it");
+  assert_eq!(harness.transport(), TransportState::CloseAfterFlush);
+
+  let mut harness = Harness::new(Options::new());
+  harness.shutdown(10_000);
+  assert!(!harness.read_buffer_open());
+}
+
+#[test]
 fn what_came_with_the_request_is_read() {
   let mut input = upgrade().into_bytes();
   input.extend(ws_text(r#"{"type":"connection_init"}"#));
