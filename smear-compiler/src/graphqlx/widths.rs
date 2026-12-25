@@ -178,7 +178,7 @@ impl<'p> Widths<'p> {
           if let Some(members) = union.member_types() {
             self.clause(members.where_clause());
             for member in members.target().members() {
-              self.union_member(member);
+              self.ty(member);
             }
           }
           if let Some(default) = union.default_value() {
@@ -270,7 +270,7 @@ impl<'p> Widths<'p> {
           if let Some(members) = union.member_types() {
             self.clause(members.where_clause());
             for member in members.target().members() {
-              self.union_member(member);
+              self.ty(member);
             }
           }
         }
@@ -306,6 +306,8 @@ impl<'p> Widths<'p> {
         }
       }
     }
+  }
+
   /// Reads a constant definition: its type and its value.
   pub(crate) fn constant<S: AsRef<[u8]>>(&mut self, constant: &ConstDefinition<S>) {
     self.ty(constant.ty());

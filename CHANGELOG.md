@@ -61,6 +61,25 @@ All notable changes to Smear are documented in this file.
   - **Growth follows values:** `Def::grows()` answers `true` for a definition that reaches itself
     with a larger type argument through a type that a default or a directive's argument names, and
     `UnboundedInstantiation` reports a definition that grows through one alone at its name.
+- `smear-compiler`!: a GraphQLx union's members are types of any kind.
+  - **Members.** A scalar, an enum, an input object, an interface, a list, an instantiation, a type
+    parameter, a type alias or another union, whose own members are then the outer union's:
+    `union Json = string | f64 | [Json]`. A list member and one written with `!` are lowered, and are
+    no `smear::graphqlx::unknown-item` any more.
+  - **Three refusals,** by the `UnionMembers` rule: `DiagnosticKind::UnionMemberNonNull`
+    (`smear::graphqlx::union-member-non-null`), at a member that is non-null and at an instantiation
+    that makes one so; `DiagnosticKind::UnionCycle` (`smear::graphqlx::union-cycle`), once for each
+    group of unions that contain one another; and `DiagnosticKind::MixedUnion`
+    (`smear::graphqlx::mixed-union`), for a member no input position takes beside one no output
+    position takes. **`graphqlx::schema::UNION_MEMBER_NOT_OBJECT` is gone,** with the rule that
+    reported it. GraphQL's schema builder keeps its `SchemaErrorKind::UnionMemberNotObject`.
+  - **Duplicates.** `smear::schema::duplicate-union-member` compares flattened members, at the
+    definition and at each instantiation that makes two of them one type, and names a list.
+  - **Subtyping.** A type is a subtype of a union when it is one of a flattened member, through
+    interfaces, lists and type arguments; and a union is one when each of its members is.
+  - **Positions.** A union with an input object among its members is no output type, and what an
+    instantiation gives a union is judged where the union stands. One with an object or an interface
+    among them is no input type.
 - `smear-compiler`: GraphQLx type aliases analysis.
   - **Model and visitor:** `DefKind::Alias`, `Def::aliased()`, `TypeExprKind::Alias(AliasTypeExpr)`
     (`def()` and `args()`), and `Site::AliasedType`. `TypeExpr::ty()` holds the fully expanded

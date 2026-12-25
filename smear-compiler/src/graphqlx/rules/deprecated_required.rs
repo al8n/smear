@@ -432,6 +432,7 @@ impl DeprecatedRequired {
             at: witness,
             member: Some(member),
             deprecated,
+            union_member: _,
           }) if witness == at => Some((place, member, deprecated)),
           _ => None,
         })?;
