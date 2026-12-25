@@ -37,14 +37,14 @@ use crate::graphqlx::{
 };
 
 use super::{
-  Model, PackageKind, Resolution,
+  DefKind, Expr, Model, PackageKind, Resolution,
   member::MemberKind,
   module::ModuleKind,
   schema::Root,
   table::{
     ApplicationRow, ContributionRow, DefRow, KIND_LIST, KIND_NAMED, KIND_UNRESOLVED, MemberRow,
-    ModuleRow, PackageRow, Run, UNSET_MODULE, UNSET_TY, VALUE_LIST, VALUE_MAP, VALUE_OBJECT,
-    VALUE_SET,
+    ModuleRow, NO_EXPR, PackageRow, Run, UNSET_MODULE, UNSET_TY, VALUE_LIST, VALUE_MAP,
+    VALUE_OBJECT, VALUE_SET, VALUE_VARIANT, ValueRow,
   },
 };
 
@@ -665,6 +665,16 @@ impl Cursor {
           }
         }
         _ => {}
+      }
+      if row.expr != NO_EXPR {
+        match model.exprs[row.expr as usize] {
+          Expr::Constant(_) => {}
+          Expr::Unary(unary) => stack.push(unary.operand()),
+          Expr::Binary(binary) => {
+            stack.push(binary.right());
+            stack.push(binary.left());
+          }
+        }
       }
     }
   }

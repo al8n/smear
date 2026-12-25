@@ -9,7 +9,7 @@ use crate::graphqlx::{
   diagnostic::Reporter,
   id::{ApplicationId, DefId, MemberId, ModuleId, PackageId, TypeExprId, ValueId, dense},
   model::{
-    Application, Contribution, Def, Member, Model, Root, RootOperation, Schema, TypeExpr,
+    Application, Contribution, Def, Expr, Member, Model, Root, RootOperation, Schema, TypeExpr,
     TypeExprKind, ValueKind,
   },
   source::SourceMap,
@@ -343,6 +343,16 @@ impl<'a> Walk<'a> {
           }
         }
         _ => {}
+      }
+      if let Some(expr) = value.expr() {
+        match expr {
+          Expr::Constant(_) => {}
+          Expr::Unary(unary) => self.values.push(unary.operand()),
+          Expr::Binary(binary) => {
+            self.values.push(binary.right());
+            self.values.push(binary.left());
+          }
+        }
       }
     }
     self.cx.site = None;
