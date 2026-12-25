@@ -1,6 +1,7 @@
 [package]
 name = "graphql-http-proto"
-# Not published yet. The facade does not mount it yet.
+# Not published yet. `smear` mounts it as `smear::http`, so `smear` cannot be published either until
+# this crate is.
 publish = false
 version.workspace = true
 edition.workspace = true

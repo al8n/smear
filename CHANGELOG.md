@@ -4,6 +4,9 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear`: a feature `http` mounts the GraphQL server's machine, `graphql-http-proto`, as
+  `smear::http`. It implies `proto` and `bytes_1`, and no tier. `alloc`, `std`, `serde` and
+  `introspection` reach the machine too, and `assert-contracts` is its own.
 - `smear-compiler`: GraphQLx typed number literals and `char` analysis.
   - **Suffixed number literals:** suffixed integers (`1u8`, `-128i8`, `0xFF_u8`, `1u7`, …) and
     suffixed floats (`1.5f32`, `1f64`, `0x1p3f32`, …) match their exact type (or `NonZero` of it)
