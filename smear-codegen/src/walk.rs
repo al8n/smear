@@ -61,6 +61,10 @@ pub(crate) enum Kind {
   Interface,
   /// `Generator::union`.
   Union,
+  /// `Generator::constant`.
+  Constant,
+  /// `Generator::alias`.
+  Alias,
   /// `Generator::other`: a kind this release does not know.
   Other,
 }
@@ -124,6 +128,8 @@ fn disposition(
     DefKind::Enum => Kind::Enum,
     DefKind::Interface => Kind::Interface,
     DefKind::Union => Kind::Union,
+    DefKind::Constant => Kind::Constant,
+    DefKind::Alias => Kind::Alias,
     _ => return Disposition::Emit(Kind::Other),
   };
   if holders

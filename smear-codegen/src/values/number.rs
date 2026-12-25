@@ -41,6 +41,35 @@ pub(crate) fn lower_int(int: IntValue<'_>, signed: bool, width: u32) -> Option<E
     let text = format!("{value}u{width}");
     syn::parse_str::<Expr>(&text).ok()
   }
+/// `int` in decimal digits, whichever width it has; `None` past 512 bits.
+pub(crate) fn decimal(int: IntValue<'_>) -> Option<String> {
+  /// The most bytes read: each digit costs a pass over them.
+  const MOST: usize = 64;
+  let mut rest = int.magnitude().to_vec();
+  if rest.len() > MOST {
+    return None;
+  }
+  let mut digits = Vec::new();
+  while !rest.is_empty() {
+    // The bytes, greatest first, divided by ten.
+    let mut left = 0u16;
+    for byte in rest.iter_mut().rev() {
+      let wide = left << 8 | u16::from(*byte);
+      *byte = u8::try_from(wide / 10).ok()?;
+      left = wide % 10;
+    }
+    digits.push(char::from_digit(u32::from(left), 10)?);
+    while rest.last() == Some(&0) {
+      rest.pop();
+    }
+  }
+  if digits.is_empty() {
+    digits.push('0');
+  }
+  if int.is_negative() {
+    digits.push('-');
+  }
+  Some(digits.into_iter().rev().collect())
 }
 
 /// Lowers `int` to a `const` `match` on `::core::num::NonZero::<prim>::new(lit)` whose `None` arm
