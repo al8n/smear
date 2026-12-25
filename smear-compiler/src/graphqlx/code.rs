@@ -3,8 +3,11 @@
 use tokora::diagnostic::{Code, Severity};
 
 /// Every kind of diagnostic of the GraphQLx analysis's own family, `smear::graphqlx`: the analysis
-/// reports each of them but one, [`UnboundedInstantiation`](Self::UnboundedInstantiation), which
-/// the rule a backend composes reports.
+/// reports each of them but four: [`UnboundedInstantiation`](Self::UnboundedInstantiation), which
+/// the rule a backend composes reports, and a [`Lowering`](crate::graphqlx::Lowering) too; and
+/// [`LoweredNameCollision`](Self::LoweredNameCollision),
+/// [`InvalidGraphqlName`](Self::InvalidGraphqlName) and
+/// [`UnsupportedInGraphql`](Self::UnsupportedInGraphql), which a lowering alone does.
 ///
 /// A diagnostic's [`code`](Self::code) is what a consumer keys off: a rule is waived by filtering
 /// its code out, and the code never changes when the message is reworded. A file that does not
@@ -394,11 +397,37 @@ pub enum DiagnosticKind {
   ///
   /// [`analyze`](crate::graphqlx::analyze) never reports it: only
   /// [`UnboundedInstantiation`](crate::graphqlx::UnboundedInstantiation), the rule a backend
-  /// composes into its own walk, does.
+  /// composes into its own walk, does, and a [`Lowering`](crate::graphqlx::Lowering), at the
+  /// occurrence that reaches an instantiation of a definition that grows which the program writes
+  /// nowhere.
   UnboundedInstantiation,
 
+  // -- Lowering to GraphQL -----------------------------------------------------------------------
+  /// Two types of a lowered schema have one name in GraphQL: two definitions of one name in two
+  /// modules, a definition named as an instantiation is, or a type named as one of GraphQL's own
+  /// scalars. Reported at the later of the two, with a label at the earlier. So is a member of a
+  /// union that an input holds and that is one type in GraphQL with an earlier member, or
+  /// whose field has the name of an earlier one's, at the later member.
+  /// [`Lowering::lower`](crate::graphqlx::Lowering::lower) alone reports it.
+  LoweredNameCollision,
+  /// The name that a lowering makes for a type, or for the field of a union's member in an input, is
+  /// longer than 255 octets, or there is none, for that field or the object around a union's member
+  /// whose own name gives none. Reported at the definition of a type with no type argument, at the
+  /// member for such a field or object, and else at the occurrence that reaches the type first.
+  /// [`Lowering::lower`](crate::graphqlx::Lowering::lower) alone reports it.
+  InvalidGraphqlName,
+  /// What GraphQL has no words for: a type of more than 15 lists and `!`s, at the occurrence; an
+  /// argument or input field left out that is non-null and has no default, at the member; a field
+  /// left out of a type though an interface that the type declares shows it, at the field, with a
+  /// label at the interface's; a `TypeRef`, at the occurrence; and the default of an argument or an
+  /// input field that would be another value in GraphQL, or that GraphQL cannot spell, at the value,
+  /// or at the name of a field that it sets and that is left out.
+  /// [`Lowering::lower`](crate::graphqlx::Lowering::lower) reports these, and `Lowered::schema` a
+  /// text that it cannot read back.
+  UnsupportedInGraphql,
+
   // -- Resources ---------------------------------------------------------------------------------
-  /// A bound of the analysis's limits was passed.
+  /// A bound of the analysis's limits was passed, or a lowering's.
   ResourceLimit,
 }
 
@@ -460,6 +489,9 @@ impl DiagnosticKind {
     Self::UnionCycle,
     Self::MixedUnion,
     Self::UnboundedInstantiation,
+    Self::LoweredNameCollision,
+    Self::InvalidGraphqlName,
+    Self::UnsupportedInGraphql,
     Self::ResourceLimit,
   ];
 
@@ -522,6 +554,9 @@ impl DiagnosticKind {
       Self::UnionCycle => Code::new("smear::graphqlx::union-cycle"),
       Self::MixedUnion => Code::new("smear::graphqlx::mixed-union"),
       Self::UnboundedInstantiation => Code::new("smear::graphqlx::unbounded-instantiation"),
+      Self::LoweredNameCollision => Code::new("smear::graphqlx::lowered-name-collision"),
+      Self::InvalidGraphqlName => Code::new("smear::graphqlx::invalid-graphql-name"),
+      Self::UnsupportedInGraphql => Code::new("smear::graphqlx::unsupported-in-graphql"),
       Self::ResourceLimit => Code::new("smear::graphqlx::resource-limit"),
     }
   }
@@ -584,6 +619,9 @@ impl DiagnosticKind {
       Self::UnionCycle => "union contains itself",
       Self::MixedUnion => "union mixes input and output types",
       Self::UnboundedInstantiation => "unbounded instantiation",
+      Self::LoweredNameCollision => "one name for two types in GraphQL",
+      Self::InvalidGraphqlName => "no name for GraphQL",
+      Self::UnsupportedInGraphql => "unsupported in GraphQL",
       Self::ResourceLimit => "resource limit exceeded",
     }
   }
@@ -646,6 +684,9 @@ impl DiagnosticKind {
       | Self::UnionCycle
       | Self::MixedUnion
       | Self::UnboundedInstantiation
+      | Self::LoweredNameCollision
+      | Self::InvalidGraphqlName
+      | Self::UnsupportedInGraphql
       | Self::ResourceLimit => Severity::Error,
       Self::ShadowedPrimitive => Severity::Warning,
     }
