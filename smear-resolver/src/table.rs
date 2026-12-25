@@ -143,7 +143,8 @@ fn foreign<P: 'static, K: Kind>(object: &Object<K>) -> Failure {
 pub fn read<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
   read: impl Fn(&P) -> T + Send + Sync + 'static,
 ) -> Answer<R, P, K> {
-  at_once::<R, P, T, K>(Vec::new(), move |_, object, _, _| {
+  at_once::<R, P, T, K>(Vec::new(), move |_, object, written, _| {
+    written.only(&[])?;
     Ok(read(parent(object)?).into_value())
   })
 }
@@ -152,7 +153,8 @@ pub fn read<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
 pub fn try_read<R: Resolver, P: 'static, T: Output<K>, E: Into<Failure>, K: Kind>(
   read: impl Fn(&P) -> Result<T, E> + Send + Sync + 'static,
 ) -> Answer<R, P, K> {
-  at_once::<R, P, T, K>(Vec::new(), move |_, object, _, _| {
+  at_once::<R, P, T, K>(Vec::new(), move |_, object, written, _| {
+    written.only(&[])?;
     read(parent(object)?).map(T::into_value).map_err(Into::into)
   })
 }
@@ -162,7 +164,8 @@ pub fn try_read<R: Resolver, P: 'static, T: Output<K>, E: Into<Failure>, K: Kind
 pub fn lend<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
   part: impl for<'x> Fn(&'x P) -> &'x T + Send + Sync + 'static,
 ) -> Answer<R, P, K> {
-  at_once::<R, P, T, K>(Vec::new(), move |_, object, _, _| {
+  at_once::<R, P, T, K>(Vec::new(), move |_, object, written, _| {
+    written.only(&[])?;
     let lent = object.lend().try_part(|any| {
       K::plain(any)
         .downcast_ref::<P>()
@@ -178,7 +181,8 @@ pub fn lend<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
 pub fn lend_option<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
   part: impl for<'x> Fn(&'x P) -> Option<&'x T> + Send + Sync + 'static,
 ) -> Answer<R, P, K> {
-  at_once::<R, P, Option<T>, K>(Vec::new(), move |_, object, _, _| {
+  at_once::<R, P, Option<T>, K>(Vec::new(), move |_, object, written, _| {
+    written.only(&[])?;
     let lent = object
       .lend()
       .try_part(|any| part(K::plain(any).downcast_ref().or_else(no_value)?));
@@ -193,7 +197,8 @@ pub fn lend_option<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
 pub fn try_lend<R: Resolver, P: 'static, T: Output<K>, E: Into<Failure>, K: Kind>(
   part: impl for<'x> Fn(&'x P) -> Result<&'x T, E> + Send + Sync + 'static,
 ) -> Answer<R, P, K> {
-  at_once::<R, P, T, K>(Vec::new(), move |_, object, _, _| {
+  at_once::<R, P, T, K>(Vec::new(), move |_, object, written, _| {
+    written.only(&[])?;
     let mut failure = None;
     let lent = object.lend().try_part(|any| {
       let part = part(K::plain(any).downcast_ref::<P>().or_else(no_value)?);

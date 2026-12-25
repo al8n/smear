@@ -781,6 +781,45 @@ fn a_field_is_read_lent_or_answered_at_once() {
   assert_eq!(shop.reported.lock().unwrap().len(), 1);
 }
 
+/// A field that takes nothing is given nothing, whoever calls.
+#[test]
+fn a_field_without_arguments_takes_no_name() {
+  let schema = served("type Product { id: ID!; tried: Int!; cents: Int!; stars: Int; lent: Int! }");
+  let answers = object(
+    "Product",
+    [
+      ("id", read(|product: &Product| product.id.clone())),
+      (
+        "tried",
+        try_read(|product: &Product| Ok::<_, Failure>(product.price.cents)),
+      ),
+      ("cents", lend(|product: &Product| &product.price.cents)),
+      (
+        "stars",
+        lend_option(|product: &Product| product.stars.as_ref()),
+      ),
+      (
+        "lent",
+        try_lend(|product: &Product| Ok::<_, Failure>(&product.price.cents)),
+      ),
+    ],
+  );
+  let table = [answers]
+    .into_iter()
+    .collect::<Answers<Shop>>()
+    .check(&schema)
+    .unwrap();
+  let shop = Shop::default();
+  let tea = of::<Shared>(product("tea"));
+  let written = wrote([("frist", Written::Int(1))]);
+  for field in ["id", "tried", "cents", "stars", "lent"] {
+    let at = number(&schema, "Product", field);
+    assert!(at_once(&table, at, &shop, &1, &tea, wrote([])).is_ok());
+    let failure = at_once(&table, at, &shop, &1, &tea, written.clone()).unwrap_err();
+    assert_eq!(failure.message(), "unknown name `frist`");
+  }
+}
+
 /// Some fields are of a root's type, as `relay: Query!`. Whatever stands there has no value for the
 /// fields of a root.
 #[test]
