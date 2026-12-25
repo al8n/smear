@@ -119,6 +119,16 @@ impl Symbol for Sym {
   fn index(self) -> u32 {
     self.get()
   }
+/// The occurrences [`ModelBuilder::take_occurrences`] took off the table, as the pools held them: a
+/// row's arguments are still told by their place in the pool they were cut from, and each id is the
+/// one it had.
+struct TakenOccurrences {
+  /// The rows, in id order.
+  rows: Vec<TypeExprRow>,
+  /// Where their arguments' pool was cut.
+  args_from: u32,
+  /// Their arguments' pool.
+  args: Vec<TypeExprId>,
 }
 
 /// A model being written: the tables, and what only writing them needs.
@@ -866,6 +876,33 @@ impl ModelBuilder {
     self.non_zero.push((type_expr, primitive));
   }
 
+  /// Takes off the table of type occurrences the block that starts at `from`, those of the types
+  /// that values write.
+  ///
+  /// Only lowering appends an occurrence, an occurrence's arguments or a note of `NonZero`, and the
+  /// block comes last, so its rows are the end of all three pools. Not of the paths': that pool
+  /// also holds the segments coercion keeps for the values, after the block's own. The block's
+  /// segments stay there, where the rows answered still point. No phase left reads a note of
+  /// `NonZero`, so the block's are dropped.
+  fn take_occurrences(&mut self, from: TypeExprId) -> TakenOccurrences {
+    let start = self.model.type_exprs.len().min(from.get() as usize);
+    let rows = self.model.type_exprs.split_off(start);
+    let args_from = rows
+      .iter()
+      .filter(|row: &&TypeExprRow| row.args.len > 0)
+      .map(|row: &TypeExprRow| row.args.start as usize)
+      .min()
+      .unwrap_or(self.model.type_expr_args.len());
+    let args = self.model.type_expr_args.split_off(args_from);
+    let notes = self
+      .non_zero
+      .partition_point(|&(noted, _): &(TypeExprId, DefId)| noted < from);
+    self.non_zero.truncate(notes);
+    TakenOccurrences {
+      rows,
+      args_from: dense(args_from),
+      args,
+    }
   }
 
   /// Gives `type_expr` its type.

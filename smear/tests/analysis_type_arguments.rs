@@ -13,8 +13,8 @@
 use smear::{
   analysis::graphqlx::{
     Analysis, ApplicationId, Cx, DefId, Diagnostic, Layout, Limits, MemberId, Model, Namespace,
-    ObjectEntry, Options, Package, PackageId, Packages, SourceFile, SourceId, Tier, TyId, TyKind,
-    ValueId, ValueKind, Visitor, analyze, test_support, visit,
+    ObjectEntry, Options, Package, PackageId, Packages, SourceFile, SourceId, Sym, Tier, TyId,
+    TyKind, ValueId, ValueKind, Visitor, analyze, test_support, visit,
   },
   diagnostic::{Diagnose, Location},
   lexer::tokora::SimpleSpan,
@@ -2805,4 +2805,76 @@ fn a_trees_spelling_is_kept_once_whatever_reads_its_nodes() {
       "the node at depth {k}"
     );
   }
+}
+
+/// The type a value writes before it is judged where it is written as a field's type is, wherever
+/// the value stands and whatever type it is read against, one that names type parameters among
+/// them. Refuses a place whose values' types nothing judges, and one that judges them twice.
+#[test]
+fn a_head_is_judged_like_any_type() {
+  for program in [
+    "input G<T = [i32]> { v: T = Key<[i32]>([]) }\ntype Query { f(g: G<[i32]>): Int }\n",
+    "const K: [i32] = Key<[i32]>([1])\ntype Query { ok: Int }\n",
+    "type Query { f(a: [i32] = Key<[i32]>([1])): Int }\n",
+    "directive @d(x: [i32]) on OBJECT\ntype Query @d(x: Key<[i32]>([1])) { ok: Int }\n",
+    "type Query { ok: Int }\nschema @d(x: Key<[i32]>([1])) { query: Query }\n\
+     directive @d(x: [i32]) on SCHEMA\n",
+    "input I { a: [[i32]] = [Key<[i32]>([1])] }\ntype Query { ok: Int }\n",
+    "input I { a: [i32] = const { Key<[i32]>([1]) } }\ntype Query { ok: Int }\n",
+    "scalar Json\ninput I { a: Json = { b: Key<[i32]>([1]) } }\ntype Query { ok: Int }\n",
+  ] {
+    let text = format!("type Key<X> = X where X: MapKey\n{program}");
+    let analysis = analyze_text(&text, &Limits::new());
+    let schema = schema_file(&analysis);
+    assert_eq!(
+      found(&analysis),
+      [(BOUND, at(schema, &text, "Key<[i32]>", 0))],
+      "{text}"
+    );
+  }
+}
+
+/// The type arguments a value's type writes are counted, and each is resolved, as anywhere: a
+/// count its definition does not take is `generic-arity` at the type, and an argument that names
+/// nothing is `undefined-type` where it is written. Refuses arguments resolved in silence.
+#[test]
+fn a_heads_arity_and_arguments_are_checked() {
+  let text = "scalar S<A, B>\nconst K: S<i32, i32> = S<i32>(1)\n\
+              const L: S<i32, i32> = S<i32, Missing>(1)\ntype Query { ok: Int }\n";
+  let analysis = analyze_text(text, &Limits::new());
+  let schema = schema_file(&analysis);
+  assert_eq!(
+    sorted(found(&analysis)),
+    [
+      (ARITY, at(schema, text, "S<i32>", 0)),
+      (UNDEFINED_TYPE, at(schema, text, "Missing", 0)),
+    ]
+  );
+}
+
+/// The path a value keeps outlives the occurrences of the types that values write, whose own paths
+/// lie before it in the pool of paths: `I.e`'s default still reads `A`. Refuses a cut of that pool
+/// at the first of theirs.
+#[test]
+fn a_values_path_outlives_the_block() {
+  let text = "enum E { A }\nscalar Json\ninput I { e: E = A  j: Json = Json(1) }\n\
+              type Query { ok: Int }\n";
+  let analysis = analyze_text(text, &Limits::new());
+  let reported = found(&analysis);
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  let field = model
+    .def(type_def(model, "I"))
+    .input_fields()
+    .into_iter()
+    .next()
+    .expect("the field `e`");
+  let default = model.member(field).default().expect("its default");
+  let path = model.value(default).path().expect("the path it writes");
+  let segments: Vec<&str> = path
+    .segments()
+    .iter()
+    .map(|segment: &Sym| model.name(*segment))
+    .collect();
+  assert_eq!(segments, ["A"]);
 }
