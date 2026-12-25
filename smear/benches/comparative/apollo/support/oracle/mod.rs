@@ -1,4 +1,4 @@
-//! The differential oracle: smear's draft §5 validator against `apollo-compiler` 1.32.0.
+//! The differential oracle: smear's draft §5 validator against `apollo-compiler` 1.34.0.
 //!
 //! Issue #85's G2. Phase B's gate 1 used the syntactic parser as an oracle for the lossless one;
 //! this is the same move one layer up, and it is what turns "our rules agree with themselves"
@@ -21,7 +21,7 @@
 //!
 //! # Two exception lists, pointing opposite ways, and they are not interchangeable
 //!
-//! * [`whitelist`] holds four **classes**, each a place `apollo-compiler` 1.32.0 is laxer than the
+//! * [`whitelist`] holds two **classes**, each a place `apollo-compiler` 1.34.0 is laxer than the
 //!   draft. A class excuses smear *rejecting what apollo accepts*, and nothing else. It is declared
 //!   per case, by hand, on a document somebody verified.
 //! * [`gaps`] holds the rules apollo has and this build of smear does not. A gap excuses smear
@@ -29,9 +29,9 @@
 //!   a case at all: it is matched from apollo's own typed error names, and it self-destructs when
 //!   the rule lands or when nothing exercises it any more.
 //!
-//! The asymmetry is the whole design. Used naively, an oracle that is missing draft 5.6.3 would not
-//! merely fail to catch a bug in smear's 5.6.3 — it would *demand* one, calling smear's correct
-//! duplicate-key diagnostic a divergence. Directional exceptions invert that, and keeping the two
+//! The asymmetry is the whole design. Used naively, an oracle that is missing OneOf Input Objects
+//! would not merely fail to catch a bug in smear's OneOf rules — it would *demand* one, calling
+//! smear's correct diagnostic a divergence. Directional exceptions invert that, and keeping the two
 //! directions in separate types with separate admission rules is what stops one becoming the other.
 //!
 //! # What the harness refuses to do
@@ -612,7 +612,7 @@ impl fmt::Display for Report {
 }
 
 /// The pinned oracle version, reproduced in the report so a printed run identifies its oracle.
-pub const APOLLO_VERSION: &str = "1.32.0";
+pub const APOLLO_VERSION: &str = "1.34.0";
 
 // ------------------------------------------------------------------------------------------
 // the runner
