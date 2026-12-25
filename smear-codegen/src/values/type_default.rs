@@ -123,6 +123,31 @@ pub(super) fn named(ty: TyId, recipe: Rc<Lower>, asked: Location) -> Task {
   Task::Default(Leaned { ty, recipe, asked })
 }
 
+/// The member of the union `def` that `literal`, its own default kept as it is written, names alone: by
+/// a type parameter, or by the one name that the member is written with. What names nothing but an enum's
+/// value is none.
+pub(super) fn named_member(
+  model: &Model,
+  def: Def<'_>,
+  literal: Literal<'_>,
+) -> Option<TypeExprId> {
+  if literal.kind() != LiteralKind::Enum {
+    return None;
+  }
+  let mut members = def.union_members().iter().copied();
+  members.find(|&member| {
+    #[cfg(test)]
+    crate::steps::tick();
+    let written = model.type_expr(member);
+    let path = written.path();
+    let name = path.as_ref().and_then(|path| match path.segments() {
+      &[name] => Some(model.name(name)),
+      _ => None,
+    });
+    written.written_args().is_empty() && name == Some(literal.text().trim())
+  })
+}
+
 /// The definition that `ty` names.
 fn head(model: &Model, ty: TyId) -> Option<DefId> {
   match model.ty(ty).kind() {

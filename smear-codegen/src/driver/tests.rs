@@ -1038,3 +1038,22 @@ fn runs_whose_options_were_made_apart_read_one_base() {
     assert!(file.contains("about: "), "{file}");
   }
 }
+
+#[test]
+fn a_types_own_default_asks_for_nothing() {
+  // It is read where something leans on it, and nothing does.
+  for text in [
+    "enum Color { RED } = RED\n",
+    "scalar Money @extern(lang: \"rust\", type: \"u64\") = 7\n",
+    "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
+    "type A { a: Int }\nunion U = A = A\n",
+  ] {
+    let analysis = analyze(&[("schema.graphqlx", text)]);
+    let output = generate(&analysis, &waive_query_root());
+    assert!(
+      output.file().is_some(),
+      "{text}: {:#?}",
+      output.diagnostics()
+    );
+  }
+}
