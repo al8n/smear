@@ -393,9 +393,9 @@ impl<'p> Widths<'p> {
   }
 
   /// Reads a constant value and every value it holds: an enum value's path may name a type, as a
-  /// `TypeRef` argument's does, and a suffixed number's suffix writes its primitive width. A typed
-  /// form and a block have no meaning yet: each is noted, and nothing a form or a block holds is
-  /// read.
+  /// `TypeRef` argument's does, a suffixed number's suffix writes its primitive width, and a shift
+  /// operator writes `u32` for its right operand's position. The type a typed form writes is
+  /// read with what it holds.
   fn value<S: AsRef<[u8]>>(&mut self, value: &ConstInputValue<S>) {
     enum Step<'v, S> {
       Value(&'v ConstInputValue<S>),

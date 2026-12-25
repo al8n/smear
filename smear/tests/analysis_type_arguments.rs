@@ -2834,6 +2834,23 @@ fn a_head_is_judged_like_any_type() {
   }
 }
 
+/// The type an operand writes is judged where it is written, and beside it the operator refuses one
+/// that is not the type it computes at.
+#[test]
+fn a_head_of_an_operand_is_judged_like_any_type() {
+  let text = "type Key<X> = X where X: MapKey\n\
+              input I { a: i32 = const { 1 + Key<[i32]>([1]) } }\ntype Query { ok: Int }\n";
+  let analysis = analyze_text(text, &Limits::new());
+  let mut codes: Vec<&str> = found(&analysis)
+    .into_iter()
+    .map(|(code, _): (&'static str, Location)| code)
+    .collect();
+  codes.sort_unstable();
+  let mut expected = [BOUND, "smear::graphqlx::invalid-operand"];
+  expected.sort_unstable();
+  assert_eq!(codes, expected);
+}
+
 /// The type arguments a value's type writes are counted, and each is resolved, as anywhere: a
 /// count its definition does not take is `generic-arity` at the type, and an argument that names
 /// nothing is `undefined-type` where it is written. Refuses arguments resolved in silence.
@@ -2849,6 +2866,42 @@ fn a_heads_arity_and_arguments_are_checked() {
       (ARITY, at(schema, text, "S<i32>", 0)),
       (UNDEFINED_TYPE, at(schema, text, "Missing", 0)),
     ]
+  );
+}
+
+/// The name of a value's type that names nothing is `undefined-type` at the name, once. Refuses a
+/// value refused beside it.
+#[test]
+fn a_head_that_names_nothing_is_said_at_its_name() {
+  let text = "const K: i32 = Missing(1)\ntype Query { ok: Int }\n";
+  let analysis = analyze_text(text, &Limits::new());
+  assert_eq!(
+    found(&analysis),
+    [(
+      UNDEFINED_TYPE,
+      at(schema_file(&analysis), text, "Missing", 0)
+    )]
+  );
+}
+
+/// The finished model holds the occurrences of the types its values were written with, and of no
+/// other: a default kept as it was written keeps none, and one that is coerced keeps its own.
+/// Refuses rows left past those the model's walk reaches.
+#[test]
+fn the_model_holds_the_heads_of_its_values() {
+  let occurrences = |params: &str, ty: &str, default: &str| -> u32 {
+    let text =
+      format!("scalar S<A>\ninput I{params} {{ j: {ty} = {default} }}\ntype Query {{ ok: Int }}\n");
+    let analysis = analyze_text(&text, &Limits::new());
+    test_support::counts(analysis.model()).type_exprs
+  };
+  assert_eq!(
+    occurrences("<T>", "T", "S<[i32]>(1)"),
+    occurrences("<T>", "T", "1")
+  );
+  assert_eq!(
+    occurrences("", "S<[i32]>", "S<[i32]>(1)"),
+    occurrences("", "S<[i32]>", "1") + 3
   );
 }
 

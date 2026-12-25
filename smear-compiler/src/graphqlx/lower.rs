@@ -2423,12 +2423,12 @@ impl Lowering<'_, '_, '_> {
         }
         ConstInputValue::Null(_) => RawKind::Null,
         ConstInputValue::Char(ch) => RawKind::Char(ch.value().value()),
-        // A typed form is a value lowering does not read yet either: reported once for the source,
-        // at the form, and lowered as one refused node whatever it holds. What it holds is not in
-        // the model, so `held` answers none for it and nothing of it is entered.
-        ConstInputValue::TypedObject(_) | ConstInputValue::Typed(_) => {
-          self.unknown(source, span);
-          RawKind::Refused
+        ConstInputValue::Typed(typed) => RawKind::Typed(self.head(site, typed.ty())?),
+        ConstInputValue::TypedObject(typed) => {
+          let head = self.head(site, typed.ty())?;
+          let first = self.object_fields(typed.fields());
+          let rest = SimpleSpan::new(typed.ty().span().end(), raw_span.end());
+          RawKind::TypedObject(self.values.push_typed_object(head, first, source, rest))
         }
         // `Block`, `Paren`, and `Expression` were handled above.
         ConstInputValue::Block(_) | ConstInputValue::Paren(_) | ConstInputValue::Expression(_) => {
@@ -2439,6 +2439,9 @@ impl Lowering<'_, '_, '_> {
         ConstInputValue::Map(_) => RawKind::Map,
         ConstInputValue::Object(object) => RawKind::Object(self.object_fields(object.fields())),
       };
+      // The head just read is this node's.
+      let open = matches!(kind, RawKind::Typed(_) | RawKind::TypedObject(_))
+        && self.heads.last().is_some_and(|head: &Head| head.open);
       let at = self.values.push_node(kind, span);
       if open {
         self.values.open_heads.push(at);
@@ -2530,7 +2533,13 @@ impl Lowering<'_, '_, '_> {
         "a value reads exactly the literals it was charged for"
       );
     }
-    Some(self.values.push_tree(root, source, site.module))
+    Some(
+      self
+        .values
+        .push_tree(root, source, site.module, site.owner, leans),
+    )
+  }
+
   /// Appends the rows of `fields`, the whole run an object writes, before any object nested in it
   /// is entered: the first. A field's name is interned as a member's is, so a name never interned
   /// is no member's.
@@ -2785,7 +2794,9 @@ impl Lowering<'_, '_, '_> {
         .help("raise the limit with `Limits::with_max_values`, or write smaller values")
         .build(),
     );
-    self.values.push_refused(span, source, site.module)
+    self
+      .values
+      .push_refused(span, source, site.module, site.owner, leans)
   }
 
   /// The id of the next direct member of the definition the second walk is in.

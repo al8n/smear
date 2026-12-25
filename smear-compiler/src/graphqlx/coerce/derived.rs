@@ -12,6 +12,20 @@
 //! closure, no supplied package writes and whose definition does not grow, so each instantiation
 //! is expanded once.
 //!
+//! What an occurrence of a type alias makes is judged at it, as a written instantiation is, once
+//! for each check: each closed instantiation it makes is a root, with every argument written.
+//!
+//! So is what a bare path makes that stands for an interface's value, as the `forms` module lists
+//! it, and it is judged at its path, after every occurrence. A path kept as it was written is read
+//! first by the check of an instantiation, which may be one the closure derives. So the closure
+//! settles that list before anything is blamed: after its roots it makes the verdict of each type
+//! listed, as an occurrence's is made, and expands each that was listed since it began, while one
+//! lists another. When one was, the closure is built again from the whole list. Every verdict is
+//! kept by then, so the second reads no path and makes no verdict, and it is the closure of a
+//! program in which each path was read before it began: which check reads a path first shows
+//! nowhere. With nothing recorded, or nothing to expand, no check reads a path, and there is
+//! nothing to settle.
+//!
 //! An instantiation's expansion reads what a copy of it needs under its arguments: each of its
 //! definition's members' types, its `implements` entries and union members, the complete type of
 //! each application on the definition or on one of its members, and each type a value written in it
@@ -133,7 +147,10 @@ use std::{
 
 use tokora::diagnostic::Location;
 
-use super::{Checked, Coercion, CountKey, OmittedArgument, Owed, OwedValue, Recorded, UnfitRow};
+use super::{
+  Checked, CoerceStop, Coercion, OmittedArgument, Owed, OwedValue, Recorded, UnfitRow,
+  reading::Reading,
+};
 use crate::graphqlx::{
   code::schema,
   diagnostic::{DefName, Diagnostic, Excerpt, Message},
@@ -239,18 +256,70 @@ struct Declared {
   interfaces: Vec<DefId>,
 }
 
+/// A closure built.
+struct Built {
+  /// It.
+  closure: Closure,
+  /// Whether a limit ended it, which was reported.
+  stopped: bool,
+}
+
+/// The walks of what the occurrences of type aliases make, one for each blame, whose answers each
+/// keeps.
+struct BlameWalks {
+  /// For every failure.
+  blaming: Derived<DefId>,
+  /// For the confirmed ones alone.
+  confirming: Derived<DefId>,
+}
+
+/// What each node of the closure is blamed for, by the node: empty when nothing derived failed.
+#[derive(Default)]
+struct Blames {
+  /// The failure its expansion reaches first.
+  blamed: Vec<Option<Blame>>,
+  /// The confirmed failure it reaches first, when a limit stopped another check.
+  confirmed: Option<Vec<Option<Blame>>>,
+}
+
 impl Coercion<'_, '_, '_> {
   /// Builds the closure of derived instantiations, judges what it derives, and keeps it in the type
   /// services for the implementation check, with what the occurrences of type aliases make.
   pub(super) fn derived(&mut self) {
-    let closure = self.derive_closure();
-    self.judge_derived(&closure);
-    self.types.closure = closure;
+    let listed = self.paths.types.len();
+    let mut built = self.derive_closure();
+    if !built.stopped && self.paths.types.len() > listed {
+      let settled = [
+        self.paths.types.len(),
+        self.checked.len(),
+        self.counts.len(),
+        self.choices.made(),
+      ];
+      built = self.derive_closure();
+      debug_assert_eq!(
+        [
+          self.paths.types.len(),
+          self.checked.len(),
+          self.counts.len(),
+          self.choices.made(),
+        ],
+        settled,
+        "the second build lists nothing, counts nothing and chooses no member"
+      );
+    }
+    self.judge_derived(&built.closure);
+    self.paths.settled = true;
+    self.types.closure = built.closure;
+    self.types.expansions = core::mem::take(&mut self.expansions);
+    self.types.path_types = core::mem::take(&mut self.paths.types);
+    self.types.path_uses = core::mem::take(&mut self.paths.uses);
   }
 
   /// The closure: every root, and what each derives through the definitions that do not grow, as
-  /// the module says. A limit that stops an expansion is reported, and ends it.
-  fn derive_closure(&mut self) -> Closure {
+  /// the module says, what bare paths make settled with it. A limit that stops an expansion is
+  /// reported, and ends it.
+  fn derive_closure(&mut self) -> Built {
+    let listed = self.paths.types.len();
     let mut closure = Closure::default();
     let mut roots = Roots::default();
     for index in 0..self.builder.type_expr_count() {
@@ -299,8 +368,22 @@ impl Coercion<'_, '_, '_> {
       };
       self.root(&mut closure, &mut roots, at, def, ty, written);
     }
+    for index in 0..listed {
+      if let Some(&PathType {
+        at,
+        def,
+        ty,
+        written,
+      }) = self.paths.types.get(index)
+      {
+        self.root(&mut closure, &mut roots, at, def, ty, written);
+      }
+    }
     if roots.list.is_empty() {
-      return closure;
+      return Built {
+        closure,
+        stopped: false,
+      };
     }
     let mut building = Building {
       closure,
@@ -322,17 +405,105 @@ impl Coercion<'_, '_, '_> {
       for &(root, at, def) in &roots.list {
         building.queue.clear();
         building.queue.push(root);
-        let mut next: usize = 0;
-        while let Some(&expanding) = building.queue.get(next) {
-          next += 1;
-          if let Err(stop) = self.expand(&mut building, expanding) {
-            self.report_unexpanded(at, def, stop);
-            return building.closure;
-          }
+        if let Err(stop) = self.expand_queued(&mut building) {
+          self.report_unexpanded(at, def, stop);
+          return Built {
+            closure: building.closure,
+            stopped: true,
+          };
         }
       }
+      let mut index: usize = 0;
+      while let Some(&made) = self.paths.types.get(index) {
+        self.path_verdict(made.def, made.ty);
+        if index >= listed
+          && let Err(stop) = self.expand_late(&mut building, made)
+        {
+          self.report_unexpanded(made.at, made.def, stop);
+          return Built {
+            closure: building.closure,
+            stopped: true,
+          };
+        }
+        index = index.saturating_add(1);
+      }
     }
-    building.closure
+    Built {
+      closure: building.closure,
+      stopped: false,
+    }
+  }
+
+  /// Expands each node queued, and each its expansions queue.
+  fn expand_queued(&mut self, building: &mut Building) -> Result<(), Stop> {
+    let mut next: usize = 0;
+    while let Some(&expanding) = building.queue.get(next) {
+      next += 1;
+      self.expand(building, expanding)?;
+    }
+    Ok(())
+  }
+
+  /// Expands `made`, a type a path was found to make since the closure began, as a root: one that
+  /// is no node yet is joined as one, and one an expansion derived is expanded when its definition
+  /// grows, since it was not. Nothing told which of its arguments can derive something judged, so
+  /// each one a default fills is walked.
+  fn expand_late(&mut self, building: &mut Building, made: PathType) -> Result<(), Stop> {
+    let PathType {
+      at,
+      def,
+      ty,
+      written,
+    } = made;
+    if at.source() < self.supplied {
+      return Ok(());
+    }
+    let nullable = self.nullable(ty, def);
+    let grows = self.builder.def_grows(def);
+    let (node, new) = building.closure.join(nullable, def, true, grows);
+    let derived = building
+      .closure
+      .node(node)
+      .is_some_and(|node: Node| !node.written);
+    if !new && !(derived && grows) {
+      return Ok(());
+    }
+    building.queue.clear();
+    let from = building.closure.next_edge();
+    building.seen.clear();
+    building.derived.clear();
+    let mut read = self.derive_from(building, node);
+    if read.is_ok() {
+      read = self.derive_filled(building, def, ty, written);
+    }
+    building.closure.expanded(node, from);
+    read?;
+    self.expand_queued(building)
+  }
+
+  /// Walks each argument of `ty`, an instantiation of `def` with `written` of them written, that a
+  /// default fills, at that default.
+  fn derive_filled(
+    &mut self,
+    building: &mut Building,
+    def: DefId,
+    ty: TyId,
+    written: u32,
+  ) -> Result<(), Stop> {
+    let count = dense(self.builder.ty_args(ty).len());
+    for slot in written..count {
+      let Some(&argument) = self.builder.ty_args(ty).get(slot as usize) else {
+        break;
+      };
+      if let Some(default) = self
+        .builder
+        .type_param(def, slot)
+        .and_then(|param: WrittenParam| param.default)
+      {
+        self.collect(building, argument, Place::Type(default))?;
+      }
+    }
+    Ok(())
   }
 
   /// Joins `ty`, written at `at` with `written` type arguments, to `closure` as a root, and to
@@ -1083,11 +1254,109 @@ impl Coercion<'_, '_, '_> {
 
   /// Reports, at each occurrence and each application of a root whose own verdict holds, the
   /// failing instantiation its expansion reaches first, of those `closure` derives whose definition
-  /// does not grow, each judged when it was derived, a check a limit stopped among them.
+  /// does not grow, each judged when it was derived, a check a limit stopped among them; and then
+  /// judges what each bare path that stands makes, as an occurrence's is, at the path, last. One
+  /// report for a path: what the first that fails says ends it.
   fn judge_derived(&mut self, closure: &Closure) {
     if self.recorded.is_empty() {
       return;
     }
+    // Made already, unless a limit ended the closure.
+    let mut index: usize = 0;
+    while let Some(&PathType { def, ty, .. }) = self.paths.types.get(index) {
+      index = index.saturating_add(1);
+      self.path_verdict(def, ty);
+    }
+    self.paths.settled = true;
+    let Blames { blamed, confirmed } = self.judge_occurrences(closure);
+    if self.paths.uses.is_empty() {
+      return;
+    }
+    let confirmed = confirmed.as_deref();
+    let mut walk: Derived<(DefId, Checked)> = self.expansions.walk();
+    let mut walks = self.blame_walks();
+    for index in 0..self.paths.uses.len() {
+      let Some(&PathUse { at, ty, names }) = self.paths.uses.get(index) else {
+        break;
+      };
+      match names {
+        PathName::Named(def) => {
+          self.instantiation(at, def, ty);
+          // It says nothing of a type whose own verdict fails.
+          self.report_derived(closure, &blamed, confirmed, at, def, ty);
+        }
+        PathName::Alias(alias) => {
+          let of = AliasUse {
+            alias,
+            ty,
+            written: 0,
+          };
+          match self.first_failed(&mut walk, of) {
+            Some((def, Checked::Unfit(unfit))) => {
+              self.report_unfit(at, def, unfit);
+              continue;
+            }
+            // One said there already hides nothing that is confirmed.
+            Some((def, Checked::Stopped(stop))) if !self.types.limit_said(at, stop.spent()) => {
+              self.report_unchecked(at, def, stop);
+              continue;
+            }
+            Some((_, Checked::Stopped(_) | Checked::Fits)) | None => {}
+          }
+          self.blame_expansion(closure, &blamed, confirmed, &mut walks, at, of);
+        }
+      }
+    }
+  }
+
+  /// The walks a pass that reports what is blamed asks.
+  fn blame_walks(&self) -> BlameWalks {
+    BlameWalks {
+      blaming: self.expansions.walk(),
+      confirming: self.expansions.walk(),
+    }
+  }
+
+  /// Reports at `at`, where the occurrence `of` of a type alias is written, what the first
+  /// instantiation it makes that `blamed` blames derives, or, when that is a check a limit stopped
+  /// of a kind said there already, what the first that `confirmed` blames does.
+  fn blame_expansion(
+    &mut self,
+    closure: &Closure,
+    blamed: &[Option<Blame>],
+    confirmed: Option<&[Option<Blame>]>,
+    walks: &mut BlameWalks,
+    at: Location,
+    of: AliasUse,
+  ) {
+    let Some((target, def)) = self.first_blamed(&mut walks.blaming, closure, blamed, of) else {
+      return;
+    };
+    let mut chosen = Some((target, def));
+    if let Some(confirmed) = confirmed {
+      let nullable = self.nullable(target, def);
+      let said = closure
+        .find(nullable)
+        .and_then(|root| blamed.get(root as usize).copied().flatten())
+        .and_then(|blame: Blame| closure.node(blame.node))
+        .and_then(|failed: Node| match self.checked.get(&failed.ty) {
+          Some(&Checked::Stopped(stop)) => Some(stop),
+          _ => None,
+        })
+        .is_some_and(|stop: CoerceStop| self.types.limit_said(at, stop.spent()));
+      if said {
+        chosen = self.first_blamed(&mut walks.confirming, closure, confirmed, of);
+      }
+    }
+    if let Some((target, def)) = chosen {
+      self.report_derived(closure, blamed, confirmed, at, def, target);
+    }
+  }
+
+  /// Judges what `closure` derives and reports it at each occurrence and each application, as
+  /// [`judge_derived`](Self::judge_derived) says: what each node is blamed for, and, when a limit
+  /// stopped a check, for a confirmed failure alone.
+  fn judge_occurrences(&mut self, closure: &Closure) -> Blames {
     let mut failing: Vec<u32> = Vec::new();
     let mut confirmed: Vec<u32> = Vec::new();
     for at in 0..closure.len() {
@@ -1107,13 +1376,14 @@ impl Coercion<'_, '_, '_> {
       }
     }
     if failing.is_empty() {
-      return;
+      return Blames::default();
     }
     let blamed = closure.blame(&failing);
     // An occurrence whose first failure is a check a limit stopped, of a kind said where it is
     // already, reports its first confirmed failure instead.
-    let confirmed = (confirmed.len() < failing.len()).then(|| closure.blame(&confirmed));
-    let confirmed = confirmed.as_deref();
+    let kept = (confirmed.len() < failing.len()).then(|| closure.blame(&confirmed));
+    let confirmed = kept.as_deref();
+    let mut walks = self.blame_walks();
     for index in 0..self.builder.type_expr_count() {
       let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
         continue;
@@ -1156,6 +1426,10 @@ impl Coercion<'_, '_, '_> {
       };
       self.report_derived(closure, &blamed, confirmed, at, def, ty);
     }
+    Blames {
+      blamed,
+      confirmed: kept,
+    }
   }
 
   /// The verdict of `ty`, the nullable form of an instantiation of `def` the closure derives: made
@@ -1193,17 +1467,13 @@ impl Coercion<'_, '_, '_> {
 
   /// Whether the row recorded at `unfit.row` is a value whose count against `unfit.ty` a report
   /// owns already.
+  /// Whether `unfit` is a value whose count, as it is read there, a report owns already.
   fn owned_row(&self, unfit: UnfitRow) -> bool {
-    let Some(Recorded {
-      owed: Owed::Value(OwedValue { tree, .. }),
-      ..
-    }) = self.recorded.get(unfit.row as usize).copied()
-    else {
-      return false;
-    };
-    self.owned_counts.contains(&CountKey {
-      tree,
-      ty: Some(unfit.ty),
+    unfit
+      .reading
+      .is_some_and(|reading: Reading| self.owned_counts.contains(&reading))
+  }
+
   /// The first instantiation the occurrence `of` makes whose own verdict holds and that `blamed`
   /// blames for one it derives, with its definition.
   fn first_blamed(
@@ -1319,8 +1589,11 @@ impl Coercion<'_, '_, '_> {
     let used = self.used(user);
     let derives = self.place_location(place);
     match recorded.owed {
-      Owed::Value(OwedValue { tree, site }) => {
-        let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
+      Owed::Value(OwedValue { site, .. }) => {
+        let Some(reading) = unfit.reading else {
+          return;
+        };
+        let Some(RawTree { root, source, .. }) = self.raw_tree(reading.read()) else {
           return;
         };
         let Some(node) = self.raw.nodes.get(root as usize).copied() else {
@@ -1345,10 +1618,7 @@ impl Coercion<'_, '_, '_> {
           report = report.label(derives, DERIVES);
         }
         report = report.label(Location::new(source, node.span), "this value");
-        if let Some(help) = self.suffixed_mismatch_help(CountKey {
-          tree,
-          ty: Some(unfit.ty),
-        }) {
+        if let Some(help) = self.suffixed_mismatch_help(reading) {
           report = report.help(help);
         }
         self.reporter.report(report.build());
@@ -1356,6 +1626,7 @@ impl Coercion<'_, '_, '_> {
       Owed::Omitted(OmittedArgument {
         application,
         argument,
+        ..
       }) => {
         let Some(Applied {
           directive: resolution,

@@ -415,8 +415,16 @@ impl<'p> RawValues<'p> {
   }
 
   /// Appends the tree whose first node is `root`, written in the source `source` and in the module
-  /// `module`: its index.
-  pub(crate) fn push_tree(&mut self, root: u32, source: u32, module: ModuleId) -> u32 {
+  /// `module`, with `owner`'s type parameters in scope, which leans on types' defaults when
+  /// `leans`: its index.
+  pub(crate) fn push_tree(
+    &mut self,
+    root: u32,
+    source: u32,
+    module: ModuleId,
+    owner: Option<DefId>,
+    leans: bool,
+  ) -> u32 {
     let tree = dense(self.trees.len());
     self.leans |= leans;
     self.trees.push(RawTree {
@@ -441,7 +449,9 @@ impl<'p> RawValues<'p> {
     leans: bool,
   ) -> u32 {
     let root = self.push_node(RawKind::Refused, span);
-    self.push_tree(root, source, module)
+    self.push_tree(root, source, module, owner, leans)
+  }
+
   }
 
   /// The text written at `span` in the source `source`: none for a span that does not fit its

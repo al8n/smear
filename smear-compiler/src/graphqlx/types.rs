@@ -43,6 +43,8 @@ use crate::graphqlx::{
   limits::Limits,
   model::{ModelBuilder, Shape, TypeParamRef},
   options::Options,
+  positions::{Expansions, PathType, PathUse},
+  raw::RawValues,
   rules::Meanings,
   source::SourceMap,
 };
@@ -260,6 +262,11 @@ impl Types {
       substitutions: Counter::new(limits.max_substitutions()),
       bound_steps: Counter::new(limits.max_bound_steps()),
       closure: closure::Closure::default(),
+      flats: Flats::default(),
+      expansions: Expansions::default(),
+      path_types: Vec::new(),
+      path_uses: Vec::new(),
+      bare_aliases: None,
       said: BTreeSet::new(),
       #[cfg(feature = "test-support")]
       work: 0,

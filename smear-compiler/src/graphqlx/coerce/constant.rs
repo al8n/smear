@@ -489,6 +489,8 @@ impl Coercion<'_, '_, '_> {
     matches!(self.known_value(constant), Some(ConstValKind::Null))
   }
 
+  // ---- Names ------------------------------------------------------------------------------------
+
   /// Silently checks whether the path at `row` of `tree` names a constant in scope.
   pub(super) fn lookup_constant(&self, row: u32, tree: RawTree) -> ConstantLookup {
     if self.constants.is_none() {
@@ -1615,6 +1617,15 @@ impl Coercion<'_, '_, '_> {
       val,
       ty: self.nullable_ty(ty),
     }
+  }
+
+  /// The reading of a value on top of the count, to change what is kept of it.
+  fn top_read(&mut self) -> Option<&mut KeptRead> {
+    let FrameKey::Value(read) = self.frames.last()?.key else {
+      return None;
+    };
+    let key = self.read_key(read);
+    self.constants.as_mut()?.reads.get_mut(&key)
   }
 
   /// Notes that a part of the value read on top does not fit `ty`, as `mismatch` says: the first is

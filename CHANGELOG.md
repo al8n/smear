@@ -4,6 +4,18 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: GraphQLx typed values, a definition's own default and an interface's value.
+  - **A type written before a value** (`Url("…")`, `Point { x: 1 }`) says what the value is, and
+    converts nothing: it must be the type expected, an alias read as what it expands to.
+    `Value::typed()` answers it, and the walk reaches it at `Site::ValueType`. A name that is no
+    type before `{` or `(` says in its help how two elements of a list are written.
+  - **A scalar's, an enum's and an interface's own default** (`enum Color { RED } = RED`) is coerced
+    against the definition's own type, `Def::default()` answers it, and the walk reaches it at
+    `Site::TypeDefault`. `Ty::has_default()` reads it. A definition that replaces a GraphQL built-in
+    scalar declares none.
+  - **An interface's value,** in an output field's default or an interface's own, is
+    `ValueKind::Variant(VariantValue)`: `Impl` for the type's own default, `Impl { … }` or
+    `Impl(…)`. `missing-default` is said of an `Impl` that has none.
 - `smear-compiler`: GraphQLx output field defaults analysis.
   - **An output field's default** (`f: Point! = { x: 1 }`), on a `type`, an `interface` and their
     extensions, is coerced against the field's type: `Member::default()` answers it. In it, at any

@@ -3,14 +3,14 @@
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::diagnostic::Location;
 
-use crate::graphqlx::id::{DefId, MemberId, TyId, ValueId};
+use crate::graphqlx::id::{DefId, MemberId, TyId, TypeExprId, ValueId};
 
 use super::{
   Model,
   table::{
     NO_EXPR, VALUE_BOOL, VALUE_BYTES, VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST,
     VALUE_LITERAL, VALUE_MAP, VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE,
-    VALUE_UNRESOLVED, ValueRow,
+    VALUE_UNRESOLVED, VALUE_VARIANT, ValueRow,
   },
   ty::Path,
 };
@@ -187,6 +187,43 @@ impl EnumValueRef {
   /// The value: one of the enum's members.
   #[inline]
   pub const fn value(&self) -> MemberId {
+/// A value of an interface or of a union: [`ValueKind::Variant`]'s payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VariantValue {
+  member: TyId,
+  index: Option<u32>,
+  value: Option<ValueId>,
+}
+
+impl VariantValue {
+  /// A value of the type `member`, at `index` among a union's members, `None` for an interface's,
+  /// that holds `value`.
+  #[inline]
+  pub(crate) const fn new(member: TyId, index: Option<u32>, value: Option<ValueId>) -> Self {
+    Self {
+      member,
+      index,
+      value,
+    }
+  }
+
+  /// The type the value is of, nullable: the object type that stands for the interface, with every
+  /// type argument it has.
+  #[inline]
+  pub const fn member(&self) -> TyId {
+    self.member
+  }
+
+  /// The type's place among the union's
+  /// [`Def::union_members`](crate::graphqlx::Def::union_members): `None` for an interface's value.
+  #[inline]
+  pub const fn index(&self) -> Option<u32> {
+    self.index
+  }
+
+  /// The value of that type, or `None` when it is the type's own default, as `= Impl` writes it.
+  #[inline]
+  pub const fn value(&self) -> Option<ValueId> {
     self.value
   }
 }
@@ -542,6 +579,11 @@ impl<'a> Value<'a> {
           location: row.location,
         })
       }
+      VALUE_VARIANT => model
+        .variants
+        .get(row.payload as usize)
+        .copied()
+        .map_or(ValueKind::Unresolved, ValueKind::Variant),
       VALUE_UNRESOLVED => ValueKind::Unresolved,
       _ => ValueKind::Unresolved,
     }
@@ -579,6 +621,19 @@ impl<'a> Value<'a> {
   pub fn path(&self) -> Option<Path<'a>> {
     let row = self.row().path?;
     Some(Path::of(self.model, row))
+  }
+
+  /// The type the author wrote before the value: the `Url` of `Url("…")`, and the `Circle<f32>` of
+  /// `Circle<f32> { r: 1 }`. It says what the value is, and computes nothing: the value is the one
+  /// inside, and no value stands for the two together. Where two are written, one in another, it is
+  /// the outer; but an interface's value takes the first, and what it holds the second.
+  ///
+  /// `None` for a copy, a default's where something leaves it out or a constant's where it is used:
+  /// the type was written elsewhere. So is it for a value kept as it was written because its type
+  /// was not known there, a default under a type parameter among them.
+  #[inline]
+  pub fn typed(&self) -> Option<TypeExprId> {
+    self.row().typed
   }
 
   /// How the value was written, when it was more than a literal: a constant's name, or an operator.
