@@ -1237,6 +1237,21 @@ impl Coercion<'_, '_, '_> {
     self.ambiguous(at, message, help);
   }
 
+  /// How to say which `node`, the bare name `tie` says, is meant for: the member, or the enum's
+  /// value.
+  pub(super) fn name_tie_help(&self, node: u32, tie: NameTie) -> String {
+    let NameTie {
+      member, of, name, ..
+    } = tie;
+    let member = self.expected_name(Some(member));
+    format!(
+      "write `{}::{}` for the enum's value, or {} for a value of `{member}`",
+      Excerpt(self.builder.def_name(of)),
+      Excerpt(self.builder.spelling(name)),
+      self.typed_text(node, &format!("{member} {{ … }}"))
+    )
+  }
+
   /// Reports `ambiguous-union-value` at `at`, saying `message` and `help`.
   fn ambiguous(&mut self, at: Location, message: String, help: String) {
     let kind = DiagnosticKind::AmbiguousUnionValue;
