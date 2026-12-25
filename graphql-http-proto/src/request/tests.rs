@@ -17,6 +17,7 @@ use smear_parser::{
   lexer::tokora::{Parse as _, Parser},
 };
 
+use super::{Decoded, UploadTable, Variables, VariablesAt};
 use crate::{ExchangeId, PartId, RequestHead, UploadId};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -181,6 +182,45 @@ fn json_variables_delegate_every_input_kind() {
     coerce_variable_values(&schema, first_operation(&op), &vars, &mut TestBuilder).unwrap();
   assert_eq!(coerced.int("n"), Some(42));
   assert_eq!(coerced.get("s"), Some(&TestVal::Str("ok".to_owned())));
+}
+
+/// Catches variables that are read at the root of a text that holds the whole request.
+#[test]
+fn variables_are_read_where_they_stand() {
+  const GET: &[&str] = &[];
+  const POST: &[&str] = &["variables"];
+  const SUBSCRIBE: &[&str] = &["payload", "variables"];
+  let at = |text, path| VariablesAt::new(read(text, DEFAULT_MAX_DEPTH).unwrap(), path);
+
+  for (text, path) in [
+    (r#"{"n":42}"#, GET),
+    (r#"{"query":"{ a }","variables":{"n":42}}"#, POST),
+    (
+      r#"{"type":"subscribe","payload":{"variables":{"n":42}}}"#,
+      SUBSCRIBE,
+    ),
+  ] {
+    let variables = at(text, path);
+    let view = variables.view();
+    let members: Vec<(&str, Variables<'_>)> = view.members().unwrap().collect();
+    let [(name, value)] = &members[..] else {
+      panic!("`{text}` has one variable");
+    };
+    assert_eq!((*name, value.as_number()), ("n", Some("42")), "{text}");
+  }
+
+  for (text, path) in [
+    ("null", GET),
+    (r#"{"query":"{ a }"}"#, POST),
+    (r#"{"variables":null}"#, POST),
+    (r#"[{"variables":{"n":42}}]"#, POST),
+    (r#"{"type":"subscribe"}"#, SUBSCRIBE),
+    (r#"{"payload":null}"#, SUBSCRIBE),
+  ] {
+    let variables = at(text, path);
+    assert!(matches!(variables.view(), Variables::Absent), "{text}");
+  }
+  assert!(matches!(VariablesAt::none().view(), Variables::Absent));
 }
 
 #[test]

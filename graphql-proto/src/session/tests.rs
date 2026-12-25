@@ -627,6 +627,57 @@ fn open_on_stale_op_is_not_a_request_refusal() {
 }
 
 #[test]
+fn is_reserved_until_the_op_opens_or_ends() {
+  let schema = build_schema("type Query { a: String } type Mutation { m: String }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
+  let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+  let request = |query| {
+    OpRequest::new(
+      build_holder(&schema, query),
+      None,
+      &vars_root,
+      TestSpace::default(),
+      Val::Obj(Vec::new()),
+      (),
+      OperationKinds::QUERY,
+      None,
+      Limits::default(),
+    )
+  };
+
+  let opened = session.reserve(None).expect("room");
+  assert!(session.is_reserved(opened));
+  session
+    .open(opened, request("{ a }"))
+    .expect("a query opens");
+  assert!(!session.is_reserved(opened));
+
+  let refused = session.reserve(None).expect("room");
+  assert!(session.open(refused, request("mutation { m }")).is_err());
+  assert!(!session.is_reserved(refused));
+
+  // The slot is reserved again, and the id that held it before is still not.
+  let fresh = session.reserve(None).expect("reuses the slot");
+  assert_eq!(fresh.index(), refused.index());
+  assert!(session.is_reserved(fresh));
+  assert!(!session.is_reserved(refused));
+  session.cancel(fresh);
+  assert!(!session.is_reserved(fresh));
+}
+
+/// Another session has reserved the same slot at the same generation.
+#[test]
+#[should_panic(expected = "an op id minted by one session was used on another")]
+fn is_reserved_refuses_another_sessions_id() {
+  let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(1));
+  let mut other: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(1));
+  let _own = session.reserve(None).expect("room");
+  let foreign = other.reserve(None).expect("room");
+  let _ = session.is_reserved(foreign);
+}
+
+#[test]
 fn session_limits_and_operation_kinds() {
   let limits = SessionLimits::new(32);
   assert_eq!(limits.max_ops(), 32);
