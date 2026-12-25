@@ -56,6 +56,12 @@
 //! * **A committed read follows it in every caller**, which is terminal-aware, so a stop reaches
 //!   the caller from there, with a span anchored at the same offset either way.
 //!
+//! # GraphQL's tree has no blind shape to use
+//!
+//! `src/graphql/syntactic` stands on tokora's new input, where every read gives a stop as a failure
+//! of its own type. It stays on the list, so that a read of the old input that comes back there is
+//! seen.
+//!
 //! # Under Miri
 //!
 //! `no_syntactic_read_folds_a_terminal_stop_into_an_absent_outcome` and

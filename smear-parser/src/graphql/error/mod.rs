@@ -1,5 +1,5 @@
-//! The GraphQL dialect error and the `From` glue that makes it a
-//! [`ParseCtx`](crate::combinator::ParseCtx) error.
+//! The GraphQL dialect error and the `From` glue that makes it the error of a
+//! [`GraphqlContext`](crate::graphql::syntactic::GraphqlContext).
 //!
 //! The error family — [`Expectation`], [`Unclosed`], [`ErrorData`], [`Error`], and
 //! the [`Errors`] container — is copied from the frozen `smear-parser` crate
@@ -8,14 +8,10 @@
 //! syntactic token kind, the one dialect-specific instantiation the entry runners
 //! and tests name.
 //!
-//! The atoms speak tokora's generic error families ([`UnexpectedToken`],
-//! [`SeparatedError`], the container/`TooFew` families, [`UnexpectedEot`], and the
-//! lexer errors). tokora's `ComposableEmitter` bundle and `From*` blankets
-//! shrink the old twelve-impl set to the handful of `From` conversions the atoms'
-//! bounds actually demand; each lands here so [`Fatal`](tokora::emitter::Fatal)
-//! over [`GraphqlErrors`] is a complete [`ParseCtx`](crate::combinator::ParseCtx)
-//! over both `str` and `[u8]` syntactic lexers — proven by the module's compile
-//! test.
+//! tokora's parsers tell what they find wrong with a text as one type for each thing, such as
+//! [`UnexpectedToken`](tokora::error::UnexpectedToken), and the lexer as a batch of its own errors.
+//! Each lands here by a `From` impl, so [`GraphqlErrors`] is the error of a complete context over
+//! both `str` and `[u8]` syntactic lexers — proven by the module's compile test.
 
 use derive_more::{AsMut, AsRef, Deref, DerefMut, From, Into, IsVariant, TryUnwrap, Unwrap};
 use smear_lexer::{
@@ -814,28 +810,15 @@ pub enum ErrorData<S, T, Char = char, Exp = Expectation, StateError = ()> {
 ///   **runtime** refused. [`EndOfInput`](Self::EndOfInput) is now one of them affirmatively: it is
 ///   the end of input tokora did *not* mark.
 ///
-/// # The arm that was knowingly wrong, and what closed it — smear issue #177
+/// # The two ends of input
 ///
-/// [`EndOfInput`](Self::EndOfInput) used to answer `false` while being able to hold a terminal
-/// stop. `From<UnexpectedEot>` landed *every* end of input on it — the genuine kind and the
-/// scanner-stop kind alike — discarding
-/// [`UnexpectedEnd::is_terminal`](tokora::error::UnexpectedEnd::is_terminal) before this trait
-/// could read it, so the variant could not tell them apart and neither could the arm. What was
-/// recorded here was that flipping the arm is the wrong repair — it would re-raise every ordinary
-/// end of input and take recovery with it — and that the right one is to stop discarding the flag.
-///
-/// That is [`TerminalEndOfInput`](Self::TerminalEndOfInput). Both conversions route on the flag,
-/// the two ends of input are two variants, and this impl reads the variant as it does everywhere
-/// else.
-///
-/// **Keeping a mark is not the same as making one, and Codex's round 1 on that branch found the
-/// two places smear owed the second.** A flag can only be kept where tokora set it, and tokora
-/// sets it at the leaves it owns. Where *smear* decides — the `From<LexerErrors>` conversion a
-/// rejecting emitter reaches, and every committed read written as `next()` or a raw `peek`, whose
-/// tokora contract folds a trip into `None` — the mark had to be made rather than kept. Both are
-/// repaired: the conversion inspects `LexerErrorData::State` and routes here, and the committed
-/// reads are `next_or_stop` and `peek_head_map`, which raise the marked value the routing above
-/// then keeps. No residual is recorded against this impl now.
+/// An end of input and a stop of the scanner stand at one offset, and tokora tells them apart:
+/// [`UnexpectedEnd::is_terminal`](tokora::error::UnexpectedEnd::is_terminal) on the value that a
+/// read raises, or a `Halt` beside the grammar's error. The conversions route a stop to
+/// [`TerminalEndOfInput`](Self::TerminalEndOfInput) and a genuine end to
+/// [`EndOfInput`](Self::EndOfInput), so this impl reads the variant as it does everywhere else.
+/// `From<LexerErrors>` does the same with what a rejecting emitter hands back: a `State` refusal in
+/// that batch is a stop.
 impl<S, T, Char, Exp, StateError> MaybeTerminal for ErrorData<S, T, Char, Exp, StateError> {
   fn is_terminal(&self) -> bool {
     // Wildcard-free ON PURPOSE. A variant added without an arm is an `E0004` here, which is the
@@ -1328,7 +1311,7 @@ pub type GraphqlErrors<S> = Errors<S, SyntacticTokenKind, char, Expectation>;
 
 // ---- `From` glue -----------------------------------------------------------
 //
-// The atoms bound `ErrorOf: From<…>` over tokora's generic error families; each
+// The atoms ask a context's error for `From` each of tokora's generic error families; each
 // conversion below lands the dialect side. The `Lang` marker stays generic so the
 // bound is satisfied for `Lang = GraphQL` (and any other marker a production
 // pins); Tokora token errors use the concrete `SyntacticTokenKind`, and found
@@ -1488,16 +1471,11 @@ impl<S, Lang: ?Sized> From<TooMany<Span, Lang>> for GraphqlErrors<S> {
   }
 }
 
-// The end-of-input conversion is written `Set`-generic so the one impl covers both
-// members tokora's `FromTokenErrors` bundle names: the default `&'static str` set the
-// `_or_stop` family raises, and the `&'static [Kind]` classification table a committed
-// dispatch driver feeds straight into the diagnostic.
+// The end-of-input conversion is written `Set`-generic, so that one impl covers whatever a parser
+// says that it expected: a name, a kind, or a table of kinds.
 //
-// IT ROUTES ON THE FLAG — smear issue #177. `is_terminal()` is the one bit tokora attaches at the
-// attempt/decline leaves and the delimited close, and the offset is identical either way, so this
-// `if` is the whole of what keeps a scanner stop distinguishable from an end of input. Reading
-// only `offset()` here is what made `MaybeTerminal`'s `EndOfInput` arm a `false` on a stop that
-// can be real; the arm is now a decision about which variant this line chose.
+// It routes on the flag. `is_terminal()` is the one bit that keeps a scanner stop distinguishable
+// from an end of input: the offset is the same either way.
 impl<S, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<usize, Lang, Set>>
   for GraphqlErrors<S>
 {

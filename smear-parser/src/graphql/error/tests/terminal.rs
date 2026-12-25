@@ -199,7 +199,7 @@ fn the_terminal_arms_answer_for_every_variant() {
 /// # The multi-element container is reachable, so the fold is a contract and not dead code
 ///
 /// [`Errors`] is public, with [`Extend`], `DerefMut<Target = Vec<_>>` and `From<Vec<_>>`, and
-/// tokora's `ParseContext` is caller-implemented. An accumulating context is exactly the consumer
+/// a context's emitter is the caller's. An accumulating context is exactly the consumer
 /// the fold's own note describes: the one whose real stop `all` would spend the moment one
 /// ordinary diagnostic was recorded beside it.
 ///

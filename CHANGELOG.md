@@ -4,6 +4,25 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-parser`!: standard GraphQL's syntactic productions stand on tokora's new input.
+  - **To run one,** `graphql::syntactic::parse(production, source)` takes a `str`, a `[u8]` or any
+    other source and gives what the production gives, or its first error as `GraphqlErrors`;
+    `parse_with(production, source, limits)` takes the ceiling on nested brackets too. They stand for
+    `Parser::with_parser::<GraphqlLexer<'_, str>, _, GraphqlErrors<&str>, _, GraphQL>(production)`
+    with its `parse_str`, `parse_slice`, `parse_bytes`, `parse` and the `_with_state` forms.
+  - **To write one,** a production is generic in the context alone, and `GraphqlContext` lists what
+    it asks of that: `fn f<'inp, C: GraphqlContext<'inp>>(inp: &mut GraphqlInput<'inp, C>) ->
+    PResult<'inp, Name<C::Slice>, C>`. `GraphqlInput`, `GraphqlError`, and the atoms' `IdentOf` and
+    `KeywordOf`, take the context where they took a source or a lexer beside it.
+    `combinator::{ParseCtx, ErrorOf, ComposableEmitter}` are gone with it.
+  - **A failure** of a production is the grammar's error or a stop of the input, apart by type:
+    `Failure::into_error` makes one of both. A budget of items and a budget of levels are
+    `Limits`, handed to the input.
+  - The functions of `value::materialized` have one type argument less: `value::<_, i64>`.
+  - `GraphqlErrors` converts from each problem that tokora's parsers find by a `From` impl of its
+    own, `Unclosed` and a stop, `Halt`, among them.
+- `smear-lexer`: the lexers of both dialects implement tokora's new `Lexer`: a function of the source,
+  a place in it and a state.
 - `smear-compiler`: GraphQLx typed number literals and `char` analysis.
   - **Suffixed number literals:** suffixed integers (`1u8`, `-128i8`, `0xFF_u8`, `1u7`, …) and
     suffixed floats (`1.5f32`, `1f64`, `0x1p3f32`, …) match their exact type (or `NonZero` of it)

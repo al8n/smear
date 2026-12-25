@@ -6,9 +6,6 @@
 //! slice type; reject cases assert the error family; and a table-driven oracle pins
 //! the accept/reject verdicts the frozen `smear-parser` crate produces for the same
 //! inputs (the true/false/null-before-enum ordering included).
-//!
-//! The productions are fixed to the concrete GraphQL syntactic lexer and `GraphQL`
-//! marker, so the drivers use `Parser::with_parser` with that marker explicitly.
 
 use smear_lexer::{
   graphql::syntactic::SyntacticTokenKind,

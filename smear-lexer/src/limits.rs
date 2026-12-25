@@ -21,19 +21,17 @@
 //!
 //! The number has to arrive at the doors that already exist, and one of those doors is not
 //! smear's to change. The lossless entry points are all smear's own six functions, so a limiter
-//! passed there would reach every one of them. The **syntactic** layer ships productions and no
-//! runner: a consumer drives it with `Parser::with_parser(…).parse_str(src)`, which is what this
-//! workspace's own README, the validator's docs and the schema builder all write —
-//! and `parse_str` seeds the lexer with `L::State::default()`. The only place smear can name a
-//! number that reaches *that* call is the `Default` of `L::State` itself, and `L::State` was
-//! tokora's type.
+//! passed there would reach every one of them. The **syntactic** productions are public and
+//! generic: a consumer may run one over an input of its own, and tokora seeds that with
+//! `L::State::default()`. The only place smear can name a number that reaches *that* parse is the
+//! `Default` of `L::State` itself, and `L::State` was tokora's type.
 //!
 //! So these two newtypes are the decision: they are what [`Lexer::State`](tokora::Lexer::State)
 //! resolves to for GraphQL's two lexers, each GraphQLx lexer's state is built from one, and their
-//! `Default` is [`MAX_NESTING_DEPTH`]. Every existing call site — `parse_str`, `Lexer::new`, each
-//! `parse_lossless` — picks the ceiling up without being edited. A caller who wants a different
-//! one hands a different value to `with_state` / `parse_*_with_state`, inside the state
-//! (`SyntacticState`, `LosslessState`) where the lexer is GraphQLx's, or to a lossless
+//! `Default` is [`MAX_NESTING_DEPTH`]. Every existing call site — an input that is handed no state,
+//! `Lexer::new`, each `parse_lossless` — picks the ceiling up without being edited. A caller who
+//! wants a different one hands a different state to the input or the lexer, which holds the value
+//! (`SyntacticState`, `LosslessState`) where the lexer is GraphQLx's, or the value to a
 //! `*_with_limits` entry point.
 //!
 //! # What this counter is **not**, and the correction that says so
@@ -226,10 +224,8 @@ use tokora::state::{
 /// smear's, and upstream moved it twice inside one unreleased window — 64, then 16, then 32
 /// — with nothing in this workspace failing to compile over any of it.
 ///
-/// The *syntactic* door has no such cap and needs none, because the context there is the
-/// consumer's: `Parser::with_parser_and_context` takes a `ParserContext::with_recursion_limiter`,
-/// so a caller who raises the ceiling there has said something about their own stack by
-/// construction.
+/// The *syntactic* door has no such cap and needs none, because the state there is the consumer's:
+/// a caller who raises the ceiling in it has said something about their own stack by construction.
 pub const MAX_NESTING_DEPTH: usize = 24;
 
 /// The worst depth in the table above that still returns: GraphQLx's syntactic door on a 2 MiB
@@ -281,16 +277,14 @@ const _: () = assert!(
 ///
 /// # Why a lossless-only constant, and why a wall at all
 ///
-/// The two doors do not have the same shape of escape hatch. The **syntactic** door's context is
-/// the consumer's — `Parser::with_parser_and_context` takes a
-/// [`ParserContext::with_recursion_limiter`](tokora::ParserContext) — so a caller who raises the
-/// ceiling there has, by construction, said something about the stack their own code runs on. The
-/// **lossless** doors are smear's own six functions: they build the context, so a `usize` handed
-/// to one of them is a request smear is obliged to either honour or refuse, and honouring an
-/// arbitrary one is honouring a `SIGABRT`. Before `parse_lossless_with_context` existed the
-/// accident of tokora's own parse-side default supplied the wall; it is a number smear does not
-/// choose and upstream moved it twice inside one unreleased window (64, then 16, then 32), so it
-/// was never a wall this workspace could point at.
+/// The two doors do not have the same shape of escape hatch. The **syntactic** door's input and its
+/// state are the consumer's, so a caller who raises the ceiling there has, by construction, said
+/// something about the stack their own code runs on. The **lossless** doors are smear's own six
+/// functions: they build the context, so a `usize` handed to one of them is a request smear is
+/// obliged to either honour or refuse, and honouring an arbitrary one is honouring a `SIGABRT`.
+/// Before `parse_lossless_with_context` existed the accident of tokora's own parse-side default
+/// supplied the wall; it is a number smear does not choose and upstream moved it twice inside one
+/// unreleased window (64, then 16, then 32), so it was never a wall this workspace could point at.
 ///
 /// # The measurement this is derived from
 ///
@@ -572,9 +566,9 @@ const DEFAULT_MAX_DIAGNOSTICS: usize = 1 << 15;
 ///
 /// This is [`Lexer::State`](tokora::Lexer::State) for
 /// [`graphql::syntactic::SyntacticLexer`](crate::graphql::syntactic::SyntacticLexer), and its
-/// GraphQLx twin's state, `SyntacticState`, is built from one. So [`Default`] is what
-/// `Parser::with_parser(…).parse_str(src)` seeds a parse with — which is the whole reason the
-/// type exists rather than a bare [`RecursionLimiter`]. See the module header.
+/// GraphQLx twin's state, `SyntacticState`, is built from one. So [`Default`] is what a parse that
+/// is handed no state begins in, which is the whole reason the type exists rather than a bare
+/// [`RecursionLimiter`]. See the module header.
 ///
 /// ```
 /// use smear_lexer::limits::{MAX_NESTING_DEPTH, SyntacticLimits};
