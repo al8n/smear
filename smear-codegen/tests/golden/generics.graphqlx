@@ -1,0 +1,53 @@
+enum Color {
+  RED
+  BLUE
+}
+
+type Page<T> {
+  first: T!
+  maybe: T
+  items: [T]!
+}
+
+type Wrap<T> {
+  value: T
+}
+
+type Outer<U> {
+  p: Page<U>
+  w: Wrap<U!>
+}
+
+type Tree<T> {
+  v: T!
+  children: [Tree<T!>!]!
+}
+
+input Choice<T> @oneOf {
+  x: T
+}
+
+type Index<K, V> where K: MapKey {
+  m: HashMap<K, V>!
+  s: BTreeSet<K>!
+}
+
+type Suffix<A = Int, B = [C], C = Int> {
+  a: A
+  b: B
+  c: C
+}
+
+type Lowercase<t> {
+  item: t
+}
+
+type Ranked<K> where K: MapKey {
+  m: BTreeMap<K, Int>!
+}
+
+type Query {
+  a: Page<Color>!
+  b: Page<Color!>!
+  r: Ranked<Color>!
+}

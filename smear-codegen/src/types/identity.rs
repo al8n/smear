@@ -1,0 +1,250 @@
+//! Identity `vitrina::Nullness<Scope>` impls emitted in the tree's root module after `Scope`
+//!.
+
+use std::collections::BTreeMap;
+
+use quote::quote;
+use smear_compiler::graphqlx::{DefId, MemberId, Model, TypeExprId};
+use syn::{Item, Path, Type, parse_quote};
+
+use crate::{
+  CodegenOptions, RustType, facts,
+  names::Names,
+  outline::Outline,
+  rust_type::{Leaf, Lower},
+  tree::Tree,
+  types::{
+    generics::Generics,
+    impls::{Impls, applied_path},
+    render::Render,
+    size::Sizes,
+  },
+  walk::{Disposition, Kind},
+};
+
+/// The root-module identity `vitrina::Nullness<Scope>` impls built from Stage 7's mapped types.
+pub(crate) struct Identity {
+  items: Vec<Item>,
+}
+
+impl Identity {
+  /// An empty table, before Stage 7 runs.
+  pub(crate) const fn empty() -> Self {
+    Self { items: Vec::new() }
+  }
+
+  /// Builds the identity impls in the order Stage 7 first reaches each key.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "Stage 7.5 reads the immutable tables assembled before hooks run"
+  )]
+  pub(crate) fn build(
+    model: &Model,
+    outline: &Outline,
+    sizes: &Sizes,
+    names: &Names,
+    tree: &Tree,
+    generics: &Generics,
+    param_defaults: &BTreeMap<(DefId, u32), RustType>,
+    field_types: &BTreeMap<MemberId, RustType>,
+    union_types: &BTreeMap<TypeExprId, RustType>,
+    options: &CodegenOptions,
+  ) -> Self {
+    let mut collector = Collector {
+      render: Render {
+        model,
+        tree,
+        names,
+        options,
+        from: None,
+        qualified: None,
+      },
+      outline,
+      generics,
+      impls: Impls::new(),
+    };
+
+    for def_id in model.defs() {
+      let def = model.def(def_id);
+      match outline.disposition(def_id) {
+        Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union) => {}
+        // Its getters name the types of its fields.
+        Disposition::Emit(Kind::Interface) if def.type_params().next().is_none() => {}
+        _ => continue,
+      }
+      let emit_flags = crate::types::generics::emitted_default_flags(model, def, sizes);
+      // An emitted parameter default only references strictly earlier parameters, so
+      // one forward pass resolves every chained default target in O(n).
+      let mut resolved_defaults: Vec<Option<&RustType>> = vec![None; emit_flags.len()];
+
+      for (idx, (param, &emitted)) in def.type_params().zip(emit_flags.iter()).enumerate() {
+        #[cfg(test)]
+        crate::steps::tick();
+        if !emitted {
+          continue;
+        }
+        if let Some(rt) = param_defaults.get(&(def_id, param.index())) {
+          let inner = match rt.lower().as_ref() {
+            Lower::Option(inner) | Lower::Presence(inner) => inner.as_ref(),
+            other => other,
+          };
+          let terminal = match inner {
+            Lower::Leaf(Leaf::Param { def, index, .. }) if *def == def_id => {
+              let target = *index as usize;
+              if target < idx {
+                resolved_defaults[target]
+              } else {
+                None
+              }
+            }
+            _ => Some(rt),
+          };
+          resolved_defaults[idx] = terminal;
+          if generics.is_bounded(def_id, param.index())
+            && let Some(target_rt) = terminal
+          {
+            collector.record_reached(target_rt.lower());
+          }
+          collector.walk_lower(rt.lower());
+        }
+      }
+
+      for &member_id in outline.members(def_id) {
+        #[cfg(test)]
+        crate::steps::tick();
+        if let Some(rt) = field_types.get(&member_id) {
+          collector.walk_lower(rt.lower());
+        }
+      }
+      for member in def.union_members() {
+        if let Some(rt) = union_types.get(member) {
+          collector.walk_lower(rt.lower());
+        }
+      }
+    }
+
+    let vitrina = options.vitrina();
+    // Qualify with `self::` so a generic item parameter named `Scope` (or a scope marker configured
+    // as `A0`) can never shadow the root module's scope marker inside an identity `impl`.
+    let scope = crate::tree::scope_path(model, None, options.scope());
+    let nullness: Path = parse_quote!(#vitrina::Nullness<#scope>);
+    let Collector { render, impls, .. } = collector;
+    let body = quote!(
+      type NonNull = Self;
+    );
+    let items = impls.emit(&render, generics, &nullness, &nullness, &body);
+    Self { items }
+  }
+
+  /// The emitted `impl` items, in first-reached order.
+  pub(crate) fn items(&self) -> &[Item] {
+    &self.items
+  }
+}
+
+struct Collector<'a> {
+  /// The speller at the tree's root, where the impls stand.
+  render: Render<'a>,
+  outline: &'a Outline,
+  generics: &'a Generics,
+  impls: Impls,
+}
+
+impl Collector<'_> {
+  /// Walks a type's recipe looking for occurrences of generic definitions whose bounded parameters
+  /// receive type arguments.
+  fn walk_lower(&mut self, lower: &Lower) {
+    #[cfg(test)]
+    crate::steps::tick();
+    match lower {
+      Lower::Option(inner) | Lower::Presence(inner) | Lower::Box(inner) | Lower::Vec(inner) => {
+        self.walk_lower(inner);
+      }
+      Lower::Leaf(leaf) => match leaf {
+        Leaf::Map { key, value, .. } => {
+          self.walk_lower(key);
+          self.walk_lower(value);
+        }
+        Leaf::Set { member, .. } => {
+          self.walk_lower(member);
+        }
+        Leaf::Generated { def, args } => {
+          for (idx, arg_lower) in args.iter().enumerate() {
+            if self.generics.is_bounded(*def, idx as u32) {
+              self.record_reached(arg_lower);
+            }
+            self.walk_lower(arg_lower);
+          }
+        }
+        Leaf::Interface { args, .. } | Leaf::ExternGeneric { args, .. } => {
+          for arg in args {
+            self.walk_lower(arg);
+          }
+        }
+        _ => {}
+      },
+    }
+  }
+
+  /// Records the concrete type inside `ty`'s outer `Option`s, which a hook's own type may hold:
+  /// `Option` itself takes no identity impl.
+  fn record_opaque(&mut self, mut ty: &Type) {
+    while let Some(inner) = facts::unwrap_option_type(ty) {
+      ty = inner;
+    }
+    if !facts::is_option_type(ty) {
+      self.record_concrete(ty);
+    }
+  }
+
+  /// Records a type reaching a bounded parameter (unwrapping outer `Option` and skipping `P`/`P!`).
+  fn record_reached(&mut self, lower: &Lower) {
+    // Unwrap outer `Option<T>`: vitrina's blanket `Option<T>` impl delegates to `T`.
+    let inner = match lower {
+      Lower::Option(inner) | Lower::Presence(inner) => inner.as_ref(),
+      other => other,
+    };
+
+    match inner {
+      // `P` and `P!` reach no key: `P` is bounded instead.
+      Lower::Leaf(Leaf::Param { .. }) => {}
+      // Its type parameters have no name in this tree, and it bounds none.
+      Lower::Leaf(Leaf::Generated { def, args })
+        if !args.is_empty() && self.outline.place(*def).is_elsewhere() =>
+      {
+        if let Some((path, args)) = self.render.applied(inner) {
+          self.impls.record_path(path, args.len());
+        }
+      }
+      Lower::Leaf(Leaf::Generated { def, .. }) => {
+        self.impls.record_generated(*def);
+      }
+      Lower::Vec(..)
+      | Lower::Leaf(Leaf::Map { .. } | Leaf::Set { .. } | Leaf::ExternGeneric { .. }) => {
+        if let Some((path, args)) = self.render.applied(inner) {
+          self.impls.record_path(path, args.len());
+        }
+      }
+      _ => {
+        if let Some(ty) = self.render.ty(inner) {
+          self.record_opaque(&ty);
+        }
+      }
+    }
+  }
+
+  /// Records the concrete type `ty`. One whose path is a standard container's reaches the path: no
+  /// container bounds its parameters.
+  fn record_concrete(&mut self, ty: &Type) {
+    if let Some((path, args)) = applied_path(ty)
+      && facts::is_std_container(&path)
+    {
+      self.impls.record_path(path, args);
+      return;
+    }
+    self.impls.record_concrete(ty);
+  }
+}
+
+#[cfg(test)]
+mod tests;
