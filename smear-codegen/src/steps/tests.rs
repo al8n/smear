@@ -8,7 +8,8 @@ use smear_compiler::graphqlx::{
 use tokora::diagnostic::Diagnose;
 
 use crate::{
-  Base, CodegenOptions, DiagnosticKind, Items, Output, Plan, Plugin, PluginCx, Run,
+  ArgumentOptions, Base, CodegenOptions, DiagnosticKind, Items, Output, Plan, Plugin, PluginCx,
+  Run,
   steps::counted,
   test_support::{analyze, analyze_with_base, generate, record_with, run_with, stating},
   types::size::MAX_TYPES,
@@ -391,6 +392,40 @@ fn a_plan_takes_steps_by_what_it_leaves_out() {
     assert!(output.file().is_some(), "{:#?}", output.diagnostics());
     steps
   });
+}
+
+#[test]
+fn the_arguments_of_fields_take_steps_by_their_number() {
+  let options = stating(&[]).with_arguments(Some(ArgumentOptions::new()));
+  let schemas: [fn(usize) -> String; 3] = [
+    |n| {
+      format!(
+        "type Q {{ {} }}",
+        each(n, |i| format!("f{i}(a: Int = 1): Int"))
+      )
+    },
+    |n| {
+      format!(
+        "type Q {{ f({}): Int }}",
+        each(n, |i| format!("a{i}: Int = 1"))
+      )
+    },
+    // Each field asks which parameters its argument names.
+    |n| {
+      format!(
+        "type Q<T> {{ {} }}",
+        each(n, |i| format!("f{i}(a: [Int!]): T"))
+      )
+    },
+  ];
+  for schema in schemas {
+    at_most_twice(|n| {
+      let analysis = one(&schema(n));
+      let (output, steps) = counted(|| generate(&analysis, &options));
+      assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+      steps
+    });
+  }
 }
 
 #[test]
