@@ -1069,7 +1069,7 @@ fn exact_operators_shift_amounts_nonzero_and_literal_codes() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn dc12_sign_folding_in_blocks() {
+fn sign_folding_in_blocks() {
   let ok_src = "\
     const A: i8 = const { -128 }\n\
     const B: i8 = const { -128i8 }\n\
@@ -1426,7 +1426,7 @@ fn prefixed_strings_and_bytes_list_expressions() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn custom_scalars_s5_dc36_and_blocks_at_other_types() {
+fn custom_scalars_and_blocks_at_other_types() {
   // Directly at a custom scalar: any block is `invalid-operand` at the block.
   for src in [
     "scalar Json\ninput I { x: Json = const { 1 } }\ntype Query { ok: Int }\n",
@@ -1466,7 +1466,7 @@ fn custom_scalars_s5_dc36_and_blocks_at_other_types() {
     at(schema_file(&r), bad_field, "{ a: 1 }", 0)
   );
 
-  let ok_dc36 = "\
+  let accepted_text = "\
     scalar Json\n\
     const META: Json = { a: 1 }\n\
     input W { n: u8  meta: Json }\n\
@@ -1478,7 +1478,7 @@ fn custom_scalars_s5_dc36_and_blocks_at_other_types() {
       in_block_null: W = const { { n: 1, meta: null } }\n\
     }\n\
     type Query { ok: Int }\n";
-  let r = analyze_text(ok_dc36);
+  let r = analyze_text(accepted_text);
   assert!(clean(&r), "{:#?}", r.diagnostics());
   let m = r.model();
   let meta_def = lookup_def(m, "^::app::META");
@@ -1553,7 +1553,7 @@ fn block_and_paren_transparent_in_constants_graph() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn s4_extents_texts_and_precedence() {
+fn extents_texts_and_precedence() {
   let src = "\
     const A: u32 = const { (1 + 2) * 3 }\n\
     const B: u32 = const { 1 + 2 * 3 }\n\
@@ -1836,7 +1836,7 @@ fn zero_recursion_2_pow_17_chain_on_2mib_thread() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn generic_instantiations_written_derived_and_dc24() {
+fn generic_instantiations_written_derived_and_uninstantiated() {
   let ok = "\
     input Box<T = u8> { x: T = const { 1 + 2 } }\n\
     type Query { f(b: Box<u8>): Int }\n";
@@ -1846,10 +1846,10 @@ fn generic_instantiations_written_derived_and_dc24() {
   let def_val = m.value(default_of(m, "Box", "x"));
   assert!(
     def_val.expr().is_none(),
-    "DC24: uninstantiated block has expr() == None"
+    "an uninstantiated block has no expression"
   );
   let ValueKind::Literal(lit) = def_val.kind() else {
-    panic!("DC24: expected Literal(Block)");
+    panic!("an uninstantiated block is kept as a block literal");
   };
   assert_eq!(lit.kind(), LiteralKind::Block);
   assert_eq!(lit.text(), "const { 1 + 2 }");
