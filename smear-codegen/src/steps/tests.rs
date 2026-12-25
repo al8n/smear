@@ -435,6 +435,36 @@ fn a_run_takes_steps_by_what_it_finds_in_another() {
     steps
   });
 }
+
+#[test]
+fn a_run_takes_steps_by_the_implementors_it_finds() {
+  at_most_twice(|n| {
+    let analysis = one(&format!(
+      "interface Node {{ id: ID! }} {} type Q {{ node: Node }}",
+      each(n, |i| format!("type T{i} implements Node {{ id: ID! }}"))
+    ));
+    let base = Base::new(stating(&[]));
+    let mut plan = Plan::new(&analysis);
+    plan.at(syn::parse_quote!(crate::rows));
+    let first = record_with(&base, Run::new(&base).with_plan(plan), &analysis);
+    let record = first.written().expect("a record");
+    let mut plan = Plan::new(&analysis);
+    for item in record.defs() {
+      if analysis.model().def(item.id()).name() != "Q" {
+        plan.find_in(item.id(), record);
+      }
+    }
+    let run = Run::new(&base).with_plan(plan);
+    let (second, steps) = counted(|| record_with(&base, run, &analysis));
+    assert!(
+      second.output().file().is_some(),
+      "{:#?}",
+      second.output().diagnostics()
+    );
+    steps
+  });
+}
+
 #[test]
 fn a_wide_chain_does_not_double() {
   // Each object's default is a call, and never the fields of the next written out twice.

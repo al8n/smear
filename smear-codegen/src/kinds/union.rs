@@ -6,14 +6,18 @@ use vitrina_codegen::{ItemModel, VariantModel};
 use crate::{
   GenCx, Generator, Item, Items,
   kinds::{
-    check_implements, has_packvec_key, mutable_key_allow_attr, serde,
+    check_implements, default_impl, has_packvec_key,
+    interface::marks_elsewhere,
+    mutable_key_allow_attr,
+    object::derives_default,
+    serde,
     value_enum::{add_families, check_params, enum_model},
   },
   types::generics::check_bounds,
 };
 
 /// The base's `Generator::union`: an enum with a variant for each member the schema writes, in order.
-/// Each marker it lists writes its own impl, beside the marker.
+/// Each marker of this tree that it lists writes its own impl, beside the marker.
 pub(crate) fn default_union<G: Generator + ?Sized>(
   cx: &mut GenCx<'_, '_>,
   g: &G,
