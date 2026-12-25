@@ -1300,16 +1300,15 @@ fn a_scanner_stop_inside_a_block_leaves_the_lexer_in_the_block() {
 fn a_stop_behind_a_typed_form_s_angle_stays_one_under_either_emitter() {
   use smear_lexer::{
     limits::SyntacticLimits,
-    tk::{Failure, Limits, ParserContext, parse},
+    tk::{Failure, Limits, ParserContext, Verbose, parse},
   };
-  use tokora::emitter::Verbose;
 
   /// A context whose emitter records each error and goes on.
   type Vx<'inp> = ParserContext<
     'inp,
     GraphqlxLexer<'inp, str>,
     GraphqlxErrors<&'inp str>,
-    Verbose<GraphqlxErrors<&'inp str>, SimpleSpan, GraphQLx>,
+    Verbose<GraphqlxErrors<&'inp str>, SimpleSpan>,
     GraphQLx,
   >;
 
@@ -3035,15 +3034,15 @@ fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
 
   use smear_lexer::{
     SyntaxErrorKind,
-    tk::{Input, Limits, ParserContext},
+    tk::{Input, Limits, ParserContext, Verbose},
   };
-  use tokora::emitter::{DiagnosticKind, Verbose};
+  use tokora::emitter::DiagnosticKind;
 
   type Vx<'inp> = ParserContext<
     'inp,
     GraphqlxLexer<'inp, str>,
     GraphqlxErrors<&'inp str>,
-    Verbose<GraphqlxErrors<&'inp str>, SimpleSpan, GraphQLx>,
+    Verbose<GraphqlxErrors<&'inp str>, SimpleSpan>,
     GraphQLx,
   >;
 

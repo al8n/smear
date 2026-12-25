@@ -278,7 +278,7 @@ fn goes_on_with_a_predicate<'inp, C: GraphqlxContext<'inp>>(
     (Kind::Identifier, Some(Kind::LAngle)) => {
       !(place.admits_executable()
         && heads_an_item_with_angles(contextual_keyword(text.as_ref()))
-        && angles_end_the_clause(inp))
+        && angles_end_the_clause(inp)?)
     }
     _ => false,
   })
@@ -293,9 +293,12 @@ fn goes_on_with_a_predicate<'inp, C: GraphqlxContext<'inp>>(
 /// `where_goes_on` reads the same tokens the same way, so both layers decide a predicate behind an
 /// item's keyword alike, and report the same first error.
 ///
-/// A stop that the look meets is no token and no end of the source: the answer is `false`, and the
-/// predicate read behind meets the stop where it stands and tells it.
-fn angles_end_the_clause<'inp, C: GraphqlxContext<'inp>>(inp: &mut GraphqlxInput<'inp, C>) -> bool {
+/// A stop of the lexer's is no token and no end of the source: the answer is `false`, and the
+/// predicate read behind meets the stop where it stands and tells it. Every other stop is the look's
+/// answer as well.
+fn angles_end_the_clause<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, bool, C> {
   fn look<'inp, C: GraphqlxContext<'inp>>(mut ahead: Ahead<'_, 'inp, C>) -> PResult<'inp, bool, C> {
     // The name at the head.
     ahead.next()?;
@@ -323,7 +326,10 @@ fn angles_end_the_clause<'inp, C: GraphqlxContext<'inp>>(inp: &mut GraphqlxInput
     Ok(true)
   }
 
-  look(inp.ahead()).unwrap_or(false)
+  match look(inp.ahead()) {
+    Err(Failure::Halt(Halt::Lexer { .. })) => Ok(false),
+    answer => answer,
+  }
 }
 
 /// Parses the predicates of a `where` clause whose keyword, taken already, is at `start`. `place`

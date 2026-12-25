@@ -87,8 +87,7 @@ fn a_context_holds_for_both_dialects_and_sources() {
 fn begins<'inp, L>(source: &'inp L::Source) -> PResult<'inp, bool, Cx<'inp, L>>
 where
   L: Lexer<'inp, State: Default>,
-  Cx<'inp, L>: Context<'inp, Lexer = L, Error = TestError>,
-  <Cx<'inp, L> as Context<'inp>>::Emitter: Default,
+  Cx<'inp, L>: Context<'inp, Lexer = L, Error = TestError, Emitter: Default, Alloc: Default>,
 {
   parse::<Cx<'inp, L>, _>(
     |inp: &mut Input<'inp, Cx<'inp, L>>| inp.next().map(|token| token.is_some()),
@@ -124,21 +123,16 @@ mod enclosed {
   use smear_lexer::{
     SyntaxErrorKind::{self, UnclosedDelimiter, UnexpectedToken},
     graphql::syntactic::{SyntacticLexer, SyntacticTokenKind as Kind},
-    tk::{Input, Limits, ParserContext, parse::parse_with},
-    tokora::{SimpleSpan, emitter::Verbose, punct::Bracket},
+    tk::{Input, Limits, ParserContext, Verbose, parse::parse_with},
+    tokora::{SimpleSpan, punct::Bracket},
   };
 
   use super::super::{Enclosed, enclosed};
   use crate::graphql::{GraphQL, error::GraphqlErrors};
 
   type Errors<'inp> = GraphqlErrors<&'inp str>;
-  type Cx<'inp> = ParserContext<
-    'inp,
-    SyntacticLexer<'inp, str>,
-    Errors<'inp>,
-    Verbose<Errors<'inp>, SimpleSpan, GraphQL>,
-    GraphQL,
-  >;
+  type Cx<'inp> =
+    ParserContext<'inp, SyntacticLexer<'inp, str>, Errors<'inp>, Verbose<Errors<'inp>>, GraphQL>;
   type Told = Vec<(usize, usize, SyntaxErrorKind)>;
 
   /// The names between `[` and `]` in `source`, under an emitter that goes on: the list or the
@@ -164,11 +158,7 @@ mod enclosed {
       Verbose::new(),
       Limits::default(),
     );
-    let told = emitter
-      .errors()
-      .values()
-      .flatten()
-      .flat_map(|errors| errors.iter());
+    let told = emitter.errors().flat_map(|(_, errors)| errors.iter());
     let told = told.map(|error| (error.span().start(), error.span().end(), error.kind()));
     let list = list.map_err(|failure| failure.into_error()[0].kind());
     (list, told.collect(), next)

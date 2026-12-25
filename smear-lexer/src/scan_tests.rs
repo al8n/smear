@@ -190,8 +190,7 @@ where
 /// An item of the function's, with the state behind it and how far the lexer looked.
 type Scanned<'inp, T, St> = (Item<'inp, T>, St, ReadFrontier<usize>);
 
-/// The items of the function, and whether a limit ended them. An item that ends them stands at the
-/// place where the lexer stopped.
+/// The items of the function, and whether a limit ended them.
 fn by_function<'inp, L, T, S>(
   src: &'inp S,
   mut state: L::State,
@@ -217,8 +216,8 @@ where
         assert!(at <= src.len());
         return (items, false);
       }
-      Scan::Halt { at, .. } => {
-        items.push(((refusal(aside), at, at), state, ReadFrontier::Unbounded));
+      Scan::Halt { start, end, .. } => {
+        items.push(((refusal(aside), start, end), state, ReadFrontier::Unbounded));
         return (items, true);
       }
       Scan::Error {
@@ -297,9 +296,10 @@ where
   assert_eq!(expected.len(), found.len(), "{src:?}: {found:?}");
   for (i, ((item, state), (it, st, _))) in expected.into_iter().zip(found).enumerate() {
     if stopped && i == last {
-      // The refusal is the same. The function stands in front of the item, in the state from
-      // before.
-      assert_eq!((item.0, item.1), (it.0, it.1), "{src:?}");
+      // The refusal is the same, and the function stays in the state from before. A bracket past the
+      // ceiling is refused with both of its borders; a state that was past it already refuses no text.
+      let refused = if it.1 == it.2 { it.1 } else { item.2 };
+      assert_eq!((item.0, item.1, refused), it, "{src:?}");
     } else {
       assert_eq!(item, it, "{src:?}");
       assert_eq!(state, st, "{src:?} behind {item:?}");
@@ -425,9 +425,9 @@ macro_rules! hold_backings {
         agree::<$lexer<'_, HipStr<'_>>, _, _>(&HipStr::from_static(text), state);
         agree::<$lexer<'_, HipByt<'_>>, _, _>(&HipByt::from_static(text.as_bytes()), state);
       }
-      #[cfg(feature = "packvec_0_1")]
+      #[cfg(feature = "packvec_0_2")]
       {
-        use packvec_0_1::{Utf8Bytes, Vec as PackVec};
+        use packvec_0_2::{Utf8Bytes, Vec as PackVec};
         agree::<$lexer<'_, Utf8Bytes>, _, _>(&Utf8Bytes::from(*text), state);
         agree::<$lexer<'_, PackVec<u8>>, _, _>(&PackVec::<u8>::from(text.as_bytes()), state);
       }

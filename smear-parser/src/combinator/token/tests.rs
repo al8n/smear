@@ -6,11 +6,11 @@
 
 use smear_lexer::{
   tk::{
-    Emitter, Failure, Fatal, Halt, Input, Lexer, Limits, PResult, ParserContext, parse::parse_with,
+    Emitter, Failure, Fatal, Halt, Input, Lexer, Limits, PResult, ParserContext, Verbose,
+    parse::parse_with,
   },
   tokora::{
     SimpleSpan,
-    emitter::Verbose,
     error::{UnexpectedEot, UnexpectedToken},
   },
 };

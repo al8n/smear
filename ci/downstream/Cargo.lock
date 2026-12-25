@@ -78,7 +78,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "graphql-proto"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "derive_more",
  "portable-atomic",
@@ -232,7 +232,7 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "smear"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "smear-compiler",
  "smear-lexer",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "smear-compiler"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "derive_more",
  "tokora",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "smear-lexer"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "derive_more",
  "memspan",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "smear-parser"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "ascii",
  "derive_more",
@@ -326,7 +326,7 @@ dependencies = [
 [[package]]
 name = "tokora"
 version = "0.13.2"
-source = "git+https://github.com/al8n/tokora?branch=feat%2Finput-cst#7415202fe62ee1f9e4cd73a7d4a88d02531d8509"
+source = "git+https://github.com/al8n/tokora?rev=60a46b5739990e7d8057bb8ca5a972f91feb4c50#60a46b5739990e7d8057bb8ca5a972f91feb4c50"
 dependencies = [
  "ascii",
  "cower",

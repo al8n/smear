@@ -108,8 +108,8 @@ pub mod __features {
   pub const HIPSTR_0_8: bool = cfg!(feature = "hipstr_0_8");
   /// `introspection`, as this crate resolved it.
   pub const INTROSPECTION: bool = cfg!(feature = "introspection");
-  /// `packvec_0_1`, as this crate resolved it.
-  pub const PACKVEC_0_1: bool = cfg!(feature = "packvec_0_1");
+  /// `packvec_0_2`, as this crate resolved it.
+  pub const PACKVEC_0_1: bool = cfg!(feature = "packvec_0_2");
   /// `std`, as this crate resolved it.
   pub const STD: bool = cfg!(feature = "std");
   /// `test-support`, as this crate resolved it.

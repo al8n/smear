@@ -32,11 +32,11 @@
 //!   not have that feature*.
 //!
 //! One caveat on the second direction, found while proving it. Four of the seventeen features —
-//! `bytes_1`, `bstr_1`, `hipstr_0_8` and `packvec_0_1` — share a name with an OPTIONAL
+//! `bytes_1`, `bstr_1`, `hipstr_0_8` and `packvec_0_2` — share a name with an OPTIONAL
 //! DEPENDENCY, so deleting the explicit `[features]` line does not remove the
 //! name: cargo falls back to the implicit feature an optional dependency creates, resolution
 //! succeeds, and only the `tokora/<backing>` half is silently lost. Those four still red here — the
-//! probe below needs the surface that half enables, so deleting `packvec_0_1 = [...]` broke
+//! probe below needs the surface that half enables, so deleting `packvec_0_2 = [...]` broke
 //! compilation of [`packvec_source`] — but they red as a compile error rather than as a
 //! resolution error, and they red BECAUSE a probe names the surface. That is the case for writing
 //! probes rather than trusting the dependency edge alone.
@@ -363,10 +363,10 @@ pub fn validator_source_lattice() {
 
   // Refcounted tier: slices own, so a diagnostic may escape the call that produced it.
   assert_lattice_member::<bytes_1::Bytes>();
-  assert_lattice_member::<packvec_0_1::Vec<u8>>();
-  assert_lattice_member::<packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>>();
-  assert_lattice_member::<packvec_0_1::Utf8Bytes>();
-  assert_lattice_member::<packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>>();
+  assert_lattice_member::<packvec_0_2::Vec<u8>>();
+  assert_lattice_member::<packvec_0_2::Vec<u8, packvec_0_2::typenum::U0>>();
+  assert_lattice_member::<packvec_0_2::Utf8Bytes>();
+  assert_lattice_member::<packvec_0_2::Utf8Vec<packvec_0_2::typenum::U0>>();
 
   // Three-way tier: inline, borrowed, or shared, decided at runtime but pinned by `'h`.
   assert_lattice_member::<hipstr_0_8::HipStr<'static>>();
@@ -462,10 +462,10 @@ pub fn validator_executable_source_lattice() {
 
   // Refcounted tier: a diagnostic may escape, and cloning its subject is a refcount bump.
   assert_lattice_member::<bytes_1::Bytes>();
-  assert_lattice_member::<packvec_0_1::Vec<u8>>();
-  assert_lattice_member::<packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>>();
-  assert_lattice_member::<packvec_0_1::Utf8Bytes>();
-  assert_lattice_member::<packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>>();
+  assert_lattice_member::<packvec_0_2::Vec<u8>>();
+  assert_lattice_member::<packvec_0_2::Vec<u8, packvec_0_2::typenum::U0>>();
+  assert_lattice_member::<packvec_0_2::Utf8Bytes>();
+  assert_lattice_member::<packvec_0_2::Utf8Vec<packvec_0_2::typenum::U0>>();
 
   // Three-way tier: inline, borrowed, or shared, decided at runtime but pinned by `'h`.
   assert_lattice_member::<hipstr_0_8::HipStr<'static>>();
@@ -1337,9 +1337,9 @@ pub fn hipstr_source() -> Option<smear::lexer::graphql::ContextualKeyword> {
   keyword_of(hipstr_0_8::HipStr::from("subscription"))
 }
 
-/// `packvec_0_1` — a `packvec::Vec<u8>`-backed source.
+/// `packvec_0_2` — a `packvec::Vec<u8>`-backed source.
 pub fn packvec_source() -> Option<smear::lexer::graphql::ContextualKeyword> {
-  keyword_of(packvec_0_1::Vec::<u8, packvec_0_1::DefaultSize>::copy_from_slice(b"fragment"))
+  keyword_of(packvec_0_2::Vec::<u8, packvec_0_2::DefaultSize>::copy_from_slice(b"fragment"))
 }
 
 /// Classify an identifier held in whatever source type `S` is.

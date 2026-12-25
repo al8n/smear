@@ -20,7 +20,7 @@ alloc = ["smear/alloc"]
 # Every `smear` feature, `default` aside, whose closure holds neither `alloc` nor `std` nor a
 # feature whose dependency links a tier whatever smear asks for (`LINKS_A_TIER` in `ci/noalloc.sh`):
 # no feature but a tier switches a tier on, but `bytes_1`, `hipstr_0_8` and `rowan_0_17` bring a
-# dependency that links one. `packvec_0_1` does not: packvec takes its `alloc` and `std` features
+# dependency that links one. `packvec_0_2` does not: packvec takes its `alloc` and `std` features
 # only from a tier, and holds inline bytes alone without them. `ci/noalloc.sh` fails unless this
 # list is exactly that set.
 [dependencies]
@@ -38,5 +38,5 @@ smear = { path = "../../smear", default-features = false, features = [
   "bstr",
   "bstr_1",
   "packvec",
-  "packvec_0_1",
+  "packvec_0_2",
 ] }

@@ -8,9 +8,9 @@ super::token!(str_token<'a>(&'a str, char, str, true, "#[^\n\r]*?"));
 #[cfg(feature = "hipstr_0_8")]
 super::token!(hipstr_token<'a>(hipstr_0_8::HipStr<'a>, char, str, true, "#[^\n\r]*?", &'a str));
 
-#[cfg(feature = "packvec_0_1")]
-super::token!(packvec_utf8_token[S: packvec_0_1::SharedSize](
-  packvec_0_1::Utf8Vec<S>,
+#[cfg(feature = "packvec_0_2")]
+super::token!(packvec_utf8_token[S: packvec_0_2::SharedSize](
+  packvec_0_2::Utf8Vec<S>,
   char,
   str,
   true,

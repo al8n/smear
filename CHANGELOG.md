@@ -27,6 +27,8 @@ All notable changes to Smear are documented in this file.
   - To parse GraphQLx takes less than half of the cycles that it took.
 - `smear-lexer`: the lexers of both dialects implement tokora's new `Lexer`: a function of the source,
   a place in it and a state.
+- Every crate!: the minimum Rust version is 1.100, where allocators are stable, and packvec is 0.2: the
+  features `packvec_0_2` and `packvec`.
 - `smear-parser`: a tree is released where it lies. No node is moved out of its container, so to parse
   a query and drop its tree costs about a fifth less, and the release holds nothing beside the tree but
   one entry for each level that has a sibling left. The stack that it takes is constant, as before.
@@ -436,8 +438,8 @@ All notable changes to Smear are documented in this file.
   `smol_bytes::shared::Bytes`, `smol_bytes::compact::Bytes`, `smol_bytes::Utf8Bytes` and
   `smol_bytes::compact::Utf8Bytes` go in every member, with the `SMOL_BYTES_0_2` witness of each
   `__features`. A source held in one of them moves to packvec; see the next entry.
-- `smear-lexer`, `smear-parser`, `smear-compiler` and `smear`: packvec 0.1 is a source, under the
-  features `packvec_0_1` and its alias `packvec`, which forward to `tokora/packvec_0_1` as the
+- `smear-lexer`, `smear-parser`, `smear-compiler` and `smear`: packvec 0.2 is a source, under the
+  features `packvec_0_2` and its alias `packvec`, which forward to `tokora/packvec_0_2` as the
   smol-bytes features did. Its byte vector `packvec::Vec<u8, S>` is a byte source and its UTF-8
   handle `packvec::Utf8Vec<S>` a text source, each at every inline budget `S`, so the default
   `packvec::Vec<u8>` and `packvec::Utf8Bytes` are two of the many sources it reads. The syntactic
@@ -451,7 +453,7 @@ All notable changes to Smear are documented in this file.
   compile-time assertion, and a clone past that still shares one buffer. The `Box<str>` arm for
   targets without the atomics is unchanged.
 - Until tokora 0.14 ships, the workspace depends on `tokora` by git, on its `main` branch, which
-  holds the `packvec_0_1` feature these features forward to.
+  holds the `packvec_0_2` feature these features forward to.
 - `graphql-proto` and `smear`: the draft §7.2.1 JSON writer moves from `smear` into
   `graphql-proto` as `graphql_proto::json`, and `smear::json` re-exports it whole, so every
   `smear::json` path is unchanged. `WriteJson`, `write_response` and `write_request_error_result`
@@ -532,7 +534,7 @@ All notable changes to Smear are documented in this file.
   refused, so a misspelt one cannot leave a default in place. `smear/serde` forwards it, and
   implies neither `proto` nor a tier.
 - `graphql-proto` and `smear-compiler`: a tier brings dependencies. `graphql-proto` depends on
-  `indexmap` with either tier and on foldhash with `alloc`, and `smear-compiler` on packvec 0.1
+  `indexmap` with either tier and on foldhash with `alloc`, and `smear-compiler` on packvec 0.2
   with either tier where the target has pointer-width atomics. A build with no tier compiles none
   of them.
 - `smear-lexer`!: `BracedUnicodeEscapeError::TooManyDigits` carries a `TooManyDigits`, exported with

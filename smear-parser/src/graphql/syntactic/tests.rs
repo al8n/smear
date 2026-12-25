@@ -68,17 +68,15 @@ fn direct_ast_parsers_infer_sources_and_return_source_slices() {
 
 /// A bracket past the ceiling is told at the bracket itself, whatever the emitter does with it.
 #[test]
-#[ignore = "tokora tells a lexer's stop at its first border alone, and its `Scan::Halt` is to carry \
-            both"]
 fn an_emitter_is_told_the_bracket_that_the_lexer_stops_at() {
-  use smear_lexer::tk::{Limits, ParserContext, parse::parse_with};
-  use tokora::emitter::{DiagnosticKind, Verbose};
+  use smear_lexer::tk::{Limits, ParserContext, Verbose, parse::parse_with};
+  use tokora::emitter::DiagnosticKind;
 
   type Collects<'inp> = ParserContext<
     'inp,
     GraphqlLexer<'inp, str>,
     GraphqlErrors<&'inp str>,
-    Verbose<GraphqlErrors<&'inp str>, SimpleSpan, GraphQL>,
+    Verbose<GraphqlErrors<&'inp str>, SimpleSpan>,
     GraphQL,
   >;
 

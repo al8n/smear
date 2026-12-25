@@ -1498,15 +1498,15 @@ fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
   use smear_lexer::{
     SyntaxErrorKind,
     limits::SyntacticLimits,
-    tk::{Limits, ParserContext, parse::parse_with},
+    tk::{Limits, ParserContext, Verbose, parse::parse_with},
   };
-  use tokora::emitter::{DiagnosticKind, Verbose};
+  use tokora::emitter::DiagnosticKind;
 
   type Vx<'inp> = ParserContext<
     'inp,
     GraphqlLexer<'inp, str>,
     GraphqlErrors<&'inp str>,
-    Verbose<GraphqlErrors<&'inp str>, SimpleSpan, GraphQL>,
+    Verbose<GraphqlErrors<&'inp str>, SimpleSpan>,
     GraphQL,
   >;
 

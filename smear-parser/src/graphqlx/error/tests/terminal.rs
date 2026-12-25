@@ -26,9 +26,9 @@ use smear_lexer::{
     syntactic::{SyntacticState, SyntacticTokenKind},
   },
   limits::SyntacticLimits,
-  tk::{Failure, Limits, PResult, ParserContext, parse},
+  tk::{Failure, Limits, PResult, ParserContext, Verbose, parse},
 };
-use tokora::{SimpleSpan as Span, emitter::Verbose, error::MaybeTerminal};
+use tokora::{SimpleSpan as Span, error::MaybeTerminal};
 
 use crate::graphqlx::{
   GraphQLx,
@@ -41,7 +41,7 @@ type Vx<'inp> = ParserContext<
   'inp,
   GraphqlxLexer<'inp, str>,
   GraphqlxErrors<&'inp str>,
-  Verbose<GraphqlxErrors<&'inp str>, Span, GraphQLx>,
+  Verbose<GraphqlxErrors<&'inp str>, Span>,
   GraphQLx,
 >;
 

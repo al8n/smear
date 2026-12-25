@@ -27,7 +27,7 @@ readme = "README.md"
 # dialects. `smear` names every member feature explicitly with `default-features = false`, so this
 # list governs a DIRECT dependent and nothing else.
 default = ["std", "graphql", "graphqlx"]
-alloc = ["tokora/alloc", "memspan/alloc", "bstr_1?/alloc", "packvec_0_1?/alloc"]
+alloc = ["tokora/alloc", "memspan/alloc", "bstr_1?/alloc", "packvec_0_2?/alloc"]
 std = [
   "tokora/std",
   "memspan/std",
@@ -35,7 +35,7 @@ std = [
   "bytes_1?/std",
   "bstr_1?/std",
   "hipstr_0_8?/std",
-  "packvec_0_1?/std",
+  "packvec_0_2?/std",
 ]
 
 # The two dialects. Each is a module only in a build that enables it, which is why every doc link
@@ -54,7 +54,7 @@ graphqlx = []
 #
 # None implies a tier, and `std` and `alloc` above reach the dependencies weakly, with `?/`, so a
 # tier never turns one on either. `bytes_1`, `hipstr_0_8` and `rowan_0_17` link `alloc` whatever the
-# tier. `packvec_0_1` does not: its heap storage comes with its own `alloc` or `std` feature, which the
+# tier. `packvec_0_2` does not: its heap storage comes with its own `alloc` or `std` feature, which the
 # two tiers above forward weakly, and without one it holds inline text only.
 bytes = ["bytes_1"]
 bytes_1 = ["dep:bytes_1", "tokora/bytes_1"]
@@ -62,8 +62,8 @@ bstr = ["bstr_1"]
 bstr_1 = ["dep:bstr_1", "tokora/bstr_1"]
 hipstr = ["hipstr_0_8"]
 hipstr_0_8 = ["dep:hipstr_0_8", "tokora/hipstr_0_8"]
-packvec = ["packvec_0_1"]
-packvec_0_1 = ["dep:packvec_0_1", "tokora/packvec_0_1"]
+packvec = ["packvec_0_2"]
+packvec_0_2 = ["dep:packvec_0_2", "tokora/packvec_0_2"]
 
 [dependencies]
 derive_more.workspace = true
@@ -76,7 +76,7 @@ memspan = { version = "0.1.3", default-features = false }
 
 hipstr_0_8 = { package = "hipstr", version = "0.8", default-features = false, optional = true }
 bytes_1 = { workspace = true, optional = true }
-packvec_0_1 = { workspace = true, optional = true }
+packvec_0_2 = { workspace = true, optional = true }
 bstr_1 = { workspace = true, optional = true }
 
 [lints]

@@ -118,7 +118,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 use smear::{
   lexer::{
     graphql::syntactic::SyntacticLexer,
-    tk::{Failure, Limits, ParserContext, parse::parse_with},
+    tk::{Failure, Limits, ParserContext, Verbose, parse::parse_with},
   },
   parser::graphql::{
     GraphQL,
@@ -127,7 +127,7 @@ use smear::{
     syntactic::{self, GraphqlLexer, document},
   },
 };
-use tokora::{Lexer as _, SimpleSpan, emitter::Verbose};
+use tokora::{Lexer as _, SimpleSpan};
 
 #[path = "support/span_extent.rs"]
 mod extent;
@@ -173,7 +173,7 @@ fn parse(src: &str) -> Result<Document<&str>, GraphqlErrors<&str>> {
 /// `Verbose`'s third parameter is the grammar brand, and `Emitter<'inp, L, Lang>` is implemented
 /// only where it matches — a bare `Verbose::default()` leaves it at `()` and the context then
 /// fails to be a `ParseContext<…, GraphQL>`.
-type RecoveringEmitter<'inp> = Verbose<GraphqlErrors<&'inp str>, SimpleSpan, GraphQL>;
+type RecoveringEmitter<'inp> = Verbose<GraphqlErrors<&'inp str>, SimpleSpan>;
 
 /// The context [`parse_recovering`] drives: this dialect's syntactic productions with the
 /// close-miss diagnostics *recorded* rather than raised.

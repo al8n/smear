@@ -301,8 +301,8 @@ pub mod __features {
   pub const GRAPHQLX: bool = cfg!(feature = "graphqlx");
   /// `hipstr_0_8`, as this crate resolved it.
   pub const HIPSTR_0_8: bool = cfg!(feature = "hipstr_0_8");
-  /// `packvec_0_1`, as this crate resolved it.
-  pub const PACKVEC_0_1: bool = cfg!(feature = "packvec_0_1");
+  /// `packvec_0_2`, as this crate resolved it.
+  pub const PACKVEC_0_1: bool = cfg!(feature = "packvec_0_2");
   /// `std`, as this crate resolved it.
   pub const STD: bool = cfg!(feature = "std");
 }

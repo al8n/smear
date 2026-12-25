@@ -5,7 +5,7 @@
 //! longer one takes shared storage. A budget without the marker is refused at compile time, which
 //! the fences on [`LosslessLexer`](super::LosslessLexer) pin.
 
-use packvec_0_1::{
+use packvec_0_2::{
   Utf8Bytes, Utf8Vec, Vec as PackVec,
   typenum::{U0, U64},
 };

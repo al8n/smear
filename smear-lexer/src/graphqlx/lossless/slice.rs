@@ -19,9 +19,9 @@ super::token!(bytes_token(
 #[cfg(feature = "hipstr_0_8")]
 super::token!(hipstr_token<'a>(hipstr_0_8::HipByt<'a>, u8, slice, false, br"#[^\n\r]*?", &'a [u8]));
 
-#[cfg(feature = "packvec_0_1")]
-super::token!(packvec_token[S: packvec_0_1::SharedSize](
-  packvec_0_1::Vec<u8, S>,
+#[cfg(feature = "packvec_0_2")]
+super::token!(packvec_token[S: packvec_0_2::SharedSize](
+  packvec_0_2::Vec<u8, S>,
   u8,
   slice,
   false,

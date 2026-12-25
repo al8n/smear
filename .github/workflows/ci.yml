@@ -660,7 +660,7 @@ jobs:
           # parser. Every feature that does not imply `parser` is on, so this also fails if
           # `smear/graphqlx` is ever wired to the compiler's capability of the same name.
           NO_PARSER="$(tree -p smear --no-default-features \
-            --features alloc,std,graphql,graphqlx,serde,bytes_1,bstr_1,hipstr_0_8,packvec_0_1,test-support)"
+            --features alloc,std,graphql,graphqlx,serde,bytes_1,bstr_1,hipstr_0_8,packvec_0_2,test-support)"
           if grep -E '^smear-parser ' <<<"$NO_PARSER"; then
             echo "::error::a smear without \`parser\` pulls smear-parser"
             exit 1
@@ -735,7 +735,7 @@ jobs:
       - name: no package in the alloc-tier graph has `std` on
         run: |
           set -euo pipefail
-          F=alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,packvec_0_1,bytes_1,hipstr_0_8
+          F=alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,packvec_0_2,bytes_1,hipstr_0_8
           graph() {
             cargo tree -p smear --no-default-features --features "$1" --target thumbv7em-none-eabihf \
               -e normal,no-proc-macro --prefix none --format '{p} [{f}]'
@@ -751,7 +751,7 @@ jobs:
       - name: the alloc tier builds on thumbv7em-none-eabihf
         run: >-
           cargo build -p smear --no-default-features
-          --features alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,packvec_0_1,bytes_1,hipstr_0_8
+          --features alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,packvec_0_2,bytes_1,hipstr_0_8
           --target thumbv7em-none-eabihf
       # The server machine's alloc tier, which is the same claim for a crate that is not under
       # `smear`: it embeds fulmar's protocol cores, and `fulmar/alloc` is what gives them a heap.

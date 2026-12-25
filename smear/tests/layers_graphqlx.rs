@@ -126,28 +126,28 @@ mod every_source_gives_the_outline_str_gives {
     assert_eq!(outline!(&bytes), over_str());
   }
 
-  #[cfg(feature = "packvec_0_1")]
+  #[cfg(feature = "packvec_0_2")]
   #[test]
   fn default_budget_bytes() {
     let source = crate::PackBytes::copy_from_slice(DOC.as_bytes());
     assert_eq!(outline!(&source), over_str());
   }
 
-  #[cfg(feature = "packvec_0_1")]
+  #[cfg(feature = "packvec_0_2")]
   #[test]
   fn zero_budget_bytes() {
     let source = crate::PackHeapBytes::copy_from_slice(DOC.as_bytes());
     assert_eq!(outline!(&source), over_str());
   }
 
-  #[cfg(feature = "packvec_0_1")]
+  #[cfg(feature = "packvec_0_2")]
   #[test]
   fn default_budget_utf8() {
     let source = crate::PackText::copy_from_str(DOC);
     assert_eq!(outline!(&source), over_str());
   }
 
-  #[cfg(feature = "packvec_0_1")]
+  #[cfg(feature = "packvec_0_2")]
   #[test]
   fn zero_budget_utf8() {
     let source = crate::PackHeapText::copy_from_str(DOC);
@@ -760,27 +760,27 @@ mod both_dialects {
 // The four packvec sources every cell below takes: the byte vector and the UTF-8 handle, each at
 // the default budget, which keeps short texts inline, and at a zero budget, which keeps nothing
 // inline and so reads everything from shared storage.
-#[cfg(feature = "packvec_0_1")]
+#[cfg(feature = "packvec_0_2")]
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackBytes = packvec_0_1::Vec<u8>;
-#[cfg(feature = "packvec_0_1")]
+type PackBytes = packvec_0_2::Vec<u8>;
+#[cfg(feature = "packvec_0_2")]
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
-#[cfg(feature = "packvec_0_1")]
+type PackHeapBytes = packvec_0_2::Vec<u8, packvec_0_2::typenum::U0>;
+#[cfg(feature = "packvec_0_2")]
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackText = packvec_0_1::Utf8Bytes;
-#[cfg(feature = "packvec_0_1")]
+type PackText = packvec_0_2::Utf8Bytes;
+#[cfg(feature = "packvec_0_2")]
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;
+type PackHeapText = packvec_0_2::Utf8Vec<packvec_0_2::typenum::U0>;

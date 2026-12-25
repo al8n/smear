@@ -52,7 +52,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 use smear::{
   lexer::{
     graphqlx::syntactic::{SyntacticLexer, SyntacticToken},
-    tk::{Failure, Limits, ParserContext, parse::parse_with},
+    tk::{Failure, Limits, ParserContext, Verbose, parse::parse_with},
   },
   parser::graphqlx::{
     GraphQLx,
@@ -61,7 +61,7 @@ use smear::{
     syntactic::{self, GraphqlxLexer, document},
   },
 };
-use tokora::{Lexer as _, SimpleSpan, emitter::Verbose};
+use tokora::{Lexer as _, SimpleSpan};
 
 #[path = "support/span_extent.rs"]
 mod extent;
@@ -98,7 +98,7 @@ fn parse(src: &str) -> Result<Document<&str>, GraphqlxErrors<&str>> {
 
 /// The recording emitter the invalid-corpus sweep runs under — the GraphQL twin explains the three
 /// type parameters and why the grammar brand has to be spelled.
-type RecoveringEmitter<'inp> = Verbose<GraphqlxErrors<&'inp str>, SimpleSpan, GraphQLx>;
+type RecoveringEmitter<'inp> = Verbose<GraphqlxErrors<&'inp str>, SimpleSpan>;
 
 /// The context [`parse_recovering`] drives: this dialect's syntactic productions with the
 /// close-miss diagnostics *recorded* rather than raised.

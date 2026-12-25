@@ -7,9 +7,9 @@ use smear_lexer::{
     error::LexerErrors,
     syntactic::{SyntacticLimits, SyntacticTokenKind},
   },
-  tk::{Failure, Limits, PResult, ParserContext, parse},
+  tk::{Failure, Limits, PResult, ParserContext, Verbose, parse},
 };
-use tokora::{SimpleSpan as Span, emitter::Verbose, error::MaybeTerminal};
+use tokora::{SimpleSpan as Span, error::MaybeTerminal};
 
 use crate::graphql::{
   GraphQL,
@@ -25,7 +25,7 @@ type Vx<'inp> = ParserContext<
   'inp,
   GraphqlLexer<'inp, str>,
   GraphqlErrors<&'inp str>,
-  Verbose<GraphqlErrors<&'inp str>, Span, GraphQL>,
+  Verbose<GraphqlErrors<&'inp str>, Span>,
   GraphQL,
 >;
 

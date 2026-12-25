@@ -1108,13 +1108,13 @@ impl Leaf for hipstr_0_8::HipByt<'_> {}
 /// Both can adopt a caller's owner through `from_owner` and `try_from_owner`, and move it into
 /// shared storage that drops it through its own glue; that door is the holder's, as it is for
 /// `bytes` itself.
-#[cfg(feature = "packvec_0_1")]
-#[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_1")))]
-impl<S: packvec_0_1::InlineSize> Leaf for packvec_0_1::Vec<u8, S> {}
+#[cfg(feature = "packvec_0_2")]
+#[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_2")))]
+impl<S: packvec_0_2::InlineSize> Leaf for packvec_0_2::Vec<u8, S> {}
 
-#[cfg(feature = "packvec_0_1")]
-#[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_1")))]
-impl<S: packvec_0_1::InlineSize> Leaf for packvec_0_1::Utf8Vec<S> {}
+#[cfg(feature = "packvec_0_2")]
+#[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_2")))]
+impl<S: packvec_0_2::InlineSize> Leaf for packvec_0_2::Utf8Vec<S> {}
 
 // The scalars, which are the part of a `Copy` blanket that collides with nothing. A source
 // representation is often an interned handle rather than text, and a handle is an integer; these

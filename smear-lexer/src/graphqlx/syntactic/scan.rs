@@ -211,7 +211,7 @@ where
       && !matches!(byte, b'#' | 0xEF)
       && let Err(limit) = state.check()
     {
-      return out.halt(limit.into(), at);
+      return out.halt(limit.into(), at, at);
     }
     if class & NAME_START != 0 {
       let end = run_end(&CLASSES, bytes, at, NAME);
@@ -233,7 +233,7 @@ where
         if class & OPENS != 0 {
           state.increase_depth();
           if let Err(limit) = state.check() {
-            return out.halt(refused_level::<S>(at, limit), at);
+            return out.halt(refused_level::<S>(at, limit), at, at + 1);
           }
         } else {
           state.decrease_depth();
@@ -255,7 +255,7 @@ where
         }
         state.increase_depth();
         if let Err(limit) = state.check() {
-          return out.halt(refused_level::<S>(at, limit), at);
+          return out.halt(refused_level::<S>(at, limit), at, at + 1);
         }
         return mark(Kind::LAngle, at, 1);
       }

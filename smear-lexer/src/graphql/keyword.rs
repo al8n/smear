@@ -499,10 +499,10 @@ mod tests {
     );
   }
 
-  #[cfg(feature = "packvec_0_1")]
+  #[cfg(feature = "packvec_0_2")]
   #[test]
   fn classifies_packvec_sources() {
-    use packvec_0_1::{DefaultSize, Utf8Vec, Vec as PackVec, typenum::U0};
+    use packvec_0_2::{DefaultSize, Utf8Vec, Vec as PackVec, typenum::U0};
 
     // The default budget keeps these inline, and a zero budget keeps nothing inline.
     assert_contextual_keyword(

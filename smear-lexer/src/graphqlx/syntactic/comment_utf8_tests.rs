@@ -354,18 +354,18 @@ fn a_lossless_hipbyt_lexer_keeps_well_formed_comments() {
   }
 }
 
-#[cfg(feature = "packvec_0_1")]
-type PackBytes = packvec_0_1::Vec<u8>;
-#[cfg(feature = "packvec_0_1")]
-type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
-#[cfg(feature = "packvec_0_1")]
-type PackText = packvec_0_1::Utf8Bytes;
-#[cfg(feature = "packvec_0_1")]
-type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;
+#[cfg(feature = "packvec_0_2")]
+type PackBytes = packvec_0_2::Vec<u8>;
+#[cfg(feature = "packvec_0_2")]
+type PackHeapBytes = packvec_0_2::Vec<u8, packvec_0_2::typenum::U0>;
+#[cfg(feature = "packvec_0_2")]
+type PackText = packvec_0_2::Utf8Bytes;
+#[cfg(feature = "packvec_0_2")]
+type PackHeapText = packvec_0_2::Utf8Vec<packvec_0_2::typenum::U0>;
 
 /// Both budgets of packvec's `Vec<u8>` in the lossless lexer keep every well-formed comment as
 /// before.
-#[cfg(feature = "packvec_0_1")]
+#[cfg(feature = "packvec_0_2")]
 #[test]
 fn a_lossless_packvec_bytes_lexer_keeps_well_formed_comments() {
   macro_rules! keeps_comments {
@@ -446,7 +446,7 @@ fn a_hipstr_source_keeps_its_comments() {
 
 /// Both budgets of packvec's `Utf8Vec` keep their comments, through the lossless instantiation
 /// and the syntactic lexer.
-#[cfg(feature = "packvec_0_1")]
+#[cfg(feature = "packvec_0_2")]
 #[test]
 fn a_packvec_utf8_source_keeps_its_comments() {
   macro_rules! keeps_comments {
@@ -539,7 +539,7 @@ fn a_hipbyt_source_refuses_an_ill_formed_comment() {
 }
 
 /// Both budgets of packvec's `Vec<u8>` refuse through both lexers.
-#[cfg(feature = "packvec_0_1")]
+#[cfg(feature = "packvec_0_2")]
 #[test]
 fn a_packvec_bytes_source_refuses_an_ill_formed_comment() {
   let owned = PackBytes::copy_from_slice(ILL_FORMED);
@@ -720,7 +720,7 @@ fn a_spent_token_ceiling_refuses_a_whole_comment() {
     );
   }
 
-  #[cfg(feature = "packvec_0_1")]
+  #[cfg(feature = "packvec_0_2")]
   {
     let ill_formed_end = line_end(LONG_ILL_FORMED_COMMENT);
     assert_ceiling_refusal(

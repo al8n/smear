@@ -1,5 +1,5 @@
 #![cfg(all(
-  feature = "packvec_0_1",
+  feature = "packvec_0_2",
   any(feature = "std", feature = "alloc"),
   any(feature = "graphql", feature = "graphqlx")
 ))]
@@ -262,22 +262,22 @@ extend type User<String> { displayName: String }
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackBytes = packvec_0_1::Vec<u8>;
+type PackBytes = packvec_0_2::Vec<u8>;
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
+type PackHeapBytes = packvec_0_2::Vec<u8, packvec_0_2::typenum::U0>;
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackText = packvec_0_1::Utf8Bytes;
+type PackText = packvec_0_2::Utf8Bytes;
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;
+type PackHeapText = packvec_0_2::Utf8Vec<packvec_0_2::typenum::U0>;
 
 /// A source built from text, which the four of them take by a constructor of their own: the
 /// handle's budget decides which `From` impls it has.

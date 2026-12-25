@@ -364,16 +364,16 @@ fn a_hipbyt_source_refuses_ill_formed_text() {
   }
 }
 
-#[cfg(feature = "packvec_0_1")]
-type PackBytes = packvec_0_1::Vec<u8>;
-#[cfg(feature = "packvec_0_1")]
-type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
-#[cfg(feature = "packvec_0_1")]
-type PackText = packvec_0_1::Utf8Bytes;
-#[cfg(feature = "packvec_0_1")]
-type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;
+#[cfg(feature = "packvec_0_2")]
+type PackBytes = packvec_0_2::Vec<u8>;
+#[cfg(feature = "packvec_0_2")]
+type PackHeapBytes = packvec_0_2::Vec<u8, packvec_0_2::typenum::U0>;
+#[cfg(feature = "packvec_0_2")]
+type PackText = packvec_0_2::Utf8Bytes;
+#[cfg(feature = "packvec_0_2")]
+type PackHeapText = packvec_0_2::Utf8Vec<packvec_0_2::typenum::U0>;
 
-#[cfg(feature = "packvec_0_1")]
+#[cfg(feature = "packvec_0_2")]
 #[test]
 fn a_packvec_bytes_source_refuses_ill_formed_text() {
   for (doc, at) in ILL_FORMED {
@@ -442,7 +442,7 @@ fn a_hipstr_source_accepts_valid_text() {
   }
 }
 
-#[cfg(feature = "packvec_0_1")]
+#[cfg(feature = "packvec_0_2")]
 #[test]
 fn a_packvec_utf8_source_accepts_valid_text() {
   macro_rules! accepts_valid_text {

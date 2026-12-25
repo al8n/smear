@@ -22,7 +22,7 @@ use std::{
 
 use bytes_1::Bytes;
 use hipstr_0_8::HipStr;
-use packvec_0_1::Vec as PackBytes;
+use packvec_0_2::Vec as PackBytes;
 use smear_compiler::schema::Schema;
 use smear_parser::graphql::{
   ast::ExecutableDocument,

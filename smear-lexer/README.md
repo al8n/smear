@@ -12,7 +12,7 @@ Blazing fast, zero-copy lexer for GraphQL and GraphQL-like DSLs.
 
 - **True Zero-Copy**: All tokens hold slices into the original source—no string allocations
 - **Dual Token Streams**: Choose `SyntacticToken` (fast, skips trivia) for servers or `LosslessToken` (complete, preserves formatting) for tooling
-- **Generic Over Source Types**: Works with `&str`, `&[u8]`, `bytes::Bytes`, `hipstr::{HipStr, HipByt}`, packvec 0.1's `Vec<u8, S>` and `Utf8Vec<S>`, and custom types
+- **Generic Over Source Types**: Works with `&str`, `&[u8]`, `bytes::Bytes`, `hipstr::{HipStr, HipByt}`, packvec 0.2's `Vec<u8, S>` and `Utf8Vec<S>`, and custom types
 - **Draft Spec Compliant**: Fully implements GraphQL draft specification lexical grammar
 - **GraphQLx Support**: Extended tokens for generics, `use` items, namespacing, and more
 - **`no_std` Compatible**: Two independent tiers, `std` and `alloc`. With neither the crate still compiles and keeps `hints`, `keywords`, `limits` and `punctuator`; the lexers need `std` or `alloc`
@@ -147,11 +147,11 @@ let tokens = Lexer::<HipStr>::new(source);
 
 ### `packvec` Types
 
-Enable the `packvec_0_1` feature for packvec 0.1's inline-optimized handles, `Vec<u8, S>` and `Utf8Vec<S>`, where `S` is the inline budget in bytes (`packvec::Vec<u8>` and `packvec::Utf8Bytes` are the default budget). `Utf8Vec<S>` is a text source at every budget; `Vec<u8, S>` is a byte source at every budget and follows the UTF-8 rule above. The lossless lexer copies each token into the handle, so it takes the budgets that are `packvec::SharedSize`, which hold a token of any length; a one-word budget such as `Utf8BytesN<8>` is refused at compile time.
+Enable the `packvec_0_2` feature for packvec 0.2's inline-optimized handles, `Vec<u8, S>` and `Utf8Vec<S>`, where `S` is the inline budget in bytes (`packvec::Vec<u8>` and `packvec::Utf8Bytes` are the default budget). `Utf8Vec<S>` is a text source at every budget; `Vec<u8, S>` is a byte source at every budget and follows the UTF-8 rule above. The lossless lexer copies each token into the handle, so it takes the budgets that are `packvec::SharedSize`, which hold a token of any length; a one-word budget such as `Utf8BytesN<8>` is refused at compile time.
 
 ```toml
 [dependencies]
-smear-lexer = { version = "0.0.1", default-features = false, features = ["std", "graphql", "packvec_0_1"] }
+smear-lexer = { version = "0.0.1", default-features = false, features = ["std", "graphql", "packvec_0_2"] }
 ```
 
 ```rust,ignore
@@ -249,7 +249,7 @@ belong to the layers above (`parser`, `validator`, `proto`, `rowan_0_17`, …).
 | `bytes_1` | Support `bytes::Bytes` source type, from `bytes` 1. Implies no tier | |
 | `bstr_1` | Support `bstr::BStr` source type, from `bstr` 1. Implies no tier | |
 | `hipstr_0_8` | Support `hipstr::{HipStr, HipByt}` source type, from `hipstr` 0.8. Implies no tier | |
-| `packvec_0_1` | Support packvec 0.1 `packvec::{Vec<u8, S>, Utf8Vec<S>}` source types, at any inline budget. Implies no tier | |
+| `packvec_0_2` | Support packvec 0.2 `packvec::{Vec<u8, S>, Utf8Vec<S>}` source types, at any inline budget. Implies no tier | |
 
 No feature but `default` switches a tier on, neither a capability (`graphql`, `graphqlx`) nor a
 dependency feature, so a `default-features = false` consumer names `std` or `alloc` itself.

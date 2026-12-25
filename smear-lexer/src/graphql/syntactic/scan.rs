@@ -104,7 +104,7 @@ where
       if let Err(limit) = state.check()
         && !matches!(byte, b'#' | 0xEF)
       {
-        return out.halt(past_ceiling::<S>(limit), at);
+        return out.halt(past_ceiling::<S>(limit), at, at);
       }
       if class & NAME_START != 0 {
         return Scan::Token {
@@ -118,7 +118,7 @@ where
           if class & OPENS != 0 {
             state.increase();
             if let Err(limit) = state.check() {
-              return out.halt(refused_level::<S>(at, limit), at);
+              return out.halt(refused_level::<S>(at, limit), at, at + 1);
             }
           } else {
             state.decrease();

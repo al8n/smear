@@ -48,7 +48,7 @@ its `rowan_0_17` and `std` features; this crate declares no feature for it.
 | `bytes_1` | The analyzer reads `bytes::Bytes` sources, from `bytes` 1. Implies no tier and no compiler | |
 | `bstr_1` | The analyzer reads `bstr::BStr` sources, from `bstr` 1. Implies no tier and no compiler | |
 | `hipstr_0_8` | The analyzer reads the `hipstr::{HipStr, HipByt}` sources, from `hipstr` 0.8. Implies no tier and no compiler | |
-| `packvec_0_1` | The analyzer reads the packvec 0.1 sources. Implies no tier and no compiler | |
+| `packvec_0_2` | The analyzer reads the packvec 0.2 sources. Implies no tier and no compiler | |
 | `test-support` | `graphqlx::test_support`: a hidden door to the crate-private model builder, and to analyses of the models it builds, for `smear`'s own tests. Not API; `smear`'s `test-support` forwards it | |
 
 No feature but `default` switches a tier on, so a `default-features = false` consumer names `std`

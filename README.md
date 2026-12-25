@@ -136,7 +136,7 @@ than "nothing was looking".
 ### A source type you choose — on both halves of the parser
 
 The syntactic doors are generic over the source type: `&str`, `&[u8]`, `bytes::Bytes`,
-`bstr::BStr`, `hipstr::{HipStr, HipByt}`, packvec 0.1's `Vec<u8>` and `Utf8Vec` at any inline
+`bstr::BStr`, `hipstr::{HipStr, HipByt}`, packvec 0.2's `Vec<u8>` and `Utf8Vec` at any inline
 budget, or your own. Pick a `Send + Sync + 'static` one and the AST becomes
 `Send + Sync + 'static` with it, which is what makes parallel schema compilation and batched query
 processing straightforward.
@@ -352,7 +352,7 @@ parser cannot exist without it, and a gate that can only ever be on is not a gat
 | `bytes_1` | Support the `bytes::Bytes` source type, from `bytes` 1. Implies no tier | |
 | `bstr_1` | Support the `bstr::BStr` source type, from `bstr` 1. Implies no tier | |
 | `hipstr_0_8` | Support the `hipstr::{HipStr, HipByt}` source types, from `hipstr` 0.8. Implies no tier | |
-| `packvec_0_1` | Support the packvec 0.1 `packvec::{Vec<u8, S>, Utf8Vec<S>}` source types, at any inline budget `S`. Implies no tier | |
+| `packvec_0_2` | Support the packvec 0.2 `packvec::{Vec<u8, S>, Utf8Vec<S>}` source types, at any inline budget `S`. Implies no tier | |
 | `lossless-coverage` | Per-node-kind hit counters for the lossless gates. Implies `rowan_0_17` | |
 | `test-support` | The lossless suites' `test_support` scaffolding, and with `analysis` the analyzer's `test_support`, a hidden door to its model builder, and to analyses of the models it builds, for `smear`'s own tests. Not API | |
 
@@ -364,7 +364,7 @@ No feature but `default` switches a tier on: not a capability (`graphql`, `graph
 
 A tier brings two crates of its own, and "adds no third-party dependency" above is measured against
 them: on a target with pointer-width atomics, `smear-compiler`'s schema layer holds the text it
-shares with `proto` in packvec 0.1, which brings `typenum` 1. With no tier, neither is compiled.
+shares with `proto` in packvec 0.2, which brings `typenum` 1. With no tier, neither is compiled.
 
 The five dependency features carry the major of the crate they enable, and the dependency is named
 the same way, so a second major of one of them can be added beside it. The unversioned names —
