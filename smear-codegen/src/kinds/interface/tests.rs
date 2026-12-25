@@ -1,0 +1,761 @@
+use quote::ToTokens;
+use smear_compiler::graphqlx::{
+  Analysis, Def, Layout, Limits, Member, Options, Package, SourceFile, Tier, analyze as packages,
+  schema,
+};
+use syn::{ImplItem, Item, TraitItem, parse_quote};
+use tokora::diagnostic::Diagnose;
+use vitrina_codegen::{FieldIdent, FieldModel, PinnedView, ViewSpec};
+
+use crate::{
+  CodegenOptions, DiagnosticKind, GenCx, Generator, InterfaceOptions, Output, Position, Role,
+  RoleView, RustType,
+  test_support::{analyze, analyze_with_base, generate, generate_with},
+};
+
+const SECTION: &str = "interface Node { id: ID!  name: String }\n\
+                       type User implements Node { id: ID!  name: String! }\n\
+                       type Repo implements Node { id: ID!  name: String  owner: Node }\n";
+
+fn waive_query_root() -> CodegenOptions {
+  CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+}
+
+fn one(text: &str) -> Analysis {
+  if text.contains("@rust") {
+    let text = format!("use ^::codegen::rust\n{text}");
+    return analyze_with_base(&[("schema.graphqlx", &text)], &waive_query_root());
+  }
+  analyze(&[("schema.graphqlx", text)])
+}
+
+fn run(text: &str) -> Output {
+  generate(&one(text), &waive_query_root())
+}
+
+/// `tokens` with no space, and no doc attribute.
+fn compact(tokens: &impl ToTokens) -> String {
+  tokens.to_token_stream().to_string().replace(' ', "")
+}
+
+/// `output`'s file, parsed: the items of the root and those of `app`.
+fn parsed(output: &Output) -> (Vec<Item>, Vec<Item>) {
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+  let mut root = syn::parse_file(file).expect("the file parses").items;
+  let at = root
+    .iter()
+    .position(|item| matches!(item, Item::Mod(module) if module.ident == "app"))
+    .expect("`pub mod app`");
+  let Item::Mod(module) = root.remove(at) else {
+    unreachable!("it is the module");
+  };
+  (root, module.content.expect("a body").1)
+}
+
+/// The codes of `output`'s reports, in order.
+fn codes(output: &Output) -> Vec<&'static str> {
+  output
+    .diagnostics()
+    .iter()
+    .map(|report| report.code().as_str())
+    .collect()
+}
+
+/// The start of the first report of `kind`, and whether it has a label.
+fn report(output: &Output, kind: DiagnosticKind) -> (Option<usize>, bool, String) {
+  let found = output
+    .diagnostics()
+    .iter()
+    .find(|report| report.code() == kind.code())
+    .unwrap_or_else(|| panic!("no {kind:?}: {:#?}", output.diagnostics()));
+  (
+    found.primary().span().map(|span| span.start()),
+    found.labels() > 0,
+    found.to_string(),
+  )
+}
+
+/// The getters of the trait `name`, each as `fn name(&self) -> ty`.
+fn getters(items: &[Item], name: &str) -> Vec<String> {
+  items
+    .iter()
+    .find_map(|item| match item {
+      Item::Trait(item) if item.ident == name => Some(&item.items),
+      _ => None,
+    })
+    .unwrap_or_else(|| panic!("no trait `{name}`"))
+    .iter()
+    .filter_map(|item| match item {
+      TraitItem::Fn(item) => Some(compact(&item.sig)),
+      _ => None,
+    })
+    .collect()
+}
+
+/// The impl `header`, spaces aside, among `items`.
+fn implementation<'i>(items: &'i [Item], header: &str) -> &'i syn::ItemImpl {
+  items
+    .iter()
+    .find_map(|item| match item {
+      Item::Impl(item) => {
+        let head = syn::ItemImpl {
+          attrs: Vec::new(),
+          items: Vec::new(),
+          ..item.clone()
+        };
+        (compact(&head) == format!("{header}{{}}")).then_some(item)
+      }
+      _ => None,
+    })
+    .unwrap_or_else(|| panic!("no `{header}`"))
+}
+
+/// The body of the method `name` of the impl `header`.
+fn body(items: &[Item], header: &str, name: &str) -> String {
+  implementation(items, header)
+    .items
+    .iter()
+    .find_map(|item| match item {
+      ImplItem::Fn(item) if item.sig.ident == name => {
+        let [statement] = item.block.stmts.as_slice() else {
+          panic!("not one statement in `{name}`");
+        };
+        Some(compact(statement))
+      }
+      _ => None,
+    })
+    .unwrap_or_else(|| panic!("no `{name}` in `{header}`"))
+}
+
+#[test]
+fn an_interface_is_a_trait_an_extension_and_a_value_enum() {
+  let output = run(SECTION);
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (root, app) = parsed(&output);
+  assert!(matches!(&root[0], Item::Enum(scope) if scope.ident == "Scope"));
+  assert!(matches!(&root[1], Item::Trait(item) if item.ident == "Typename"));
+
+  let names: Vec<String> = app
+    .iter()
+    .filter_map(|item| match item {
+      Item::Trait(item) => Some(format!("trait {}", item.ident)),
+      Item::Enum(item) => Some(format!("enum {}", item.ident)),
+      Item::Struct(item) => Some(format!("struct {}", item.ident)),
+      Item::Impl(item) => {
+        let (path, _) = item.trait_.as_ref()?;
+        let own = compact(path);
+        own
+          .starts_with("super::")
+          .then(|| format!("{own} for {}", compact(&item.self_ty)))
+      }
+      _ => None,
+    })
+    .collect();
+  assert_eq!(
+    names,
+    [
+      "trait Node",
+      "trait NodeExt",
+      "enum NodeValue",
+      "super::Typename for super::app::NodeValue",
+      "super::app::Node for super::app::NodeValue",
+      "struct User",
+      "super::Typename for super::app::User",
+      "super::app::Node for super::app::User",
+      "super::app::NodeExt for super::app::User",
+      "struct Repo",
+      "super::Typename for super::app::Repo",
+      "super::app::Node for super::app::Repo",
+      "super::app::NodeExt for super::app::Repo",
+    ]
+  );
+  assert_eq!(
+    getters(&app, "Node"),
+    [
+      "fnid(&self)->&::core::primitive::str",
+      "fnname(&self)->::core::option::Option<&::core::primitive::str>",
+    ]
+  );
+  assert_eq!(
+    body(&app, "implsuper::app::Nodeforsuper::app::NodeValue", "id"),
+    "matchself{super::app::NodeValue::User(__value)=>super::app::Node::id(__value),\
+     super::app::NodeValue::Repo(__value)=>super::app::Node::id(__value),}"
+  );
+  assert_eq!(
+    body(
+      &app,
+      "implsuper::app::NodeExtforsuper::app::User",
+      "into_value"
+    ),
+    "super::app::NodeValue::User(self)"
+  );
+  let file = output.file().expect("a file").replace(' ', "");
+  assert!(
+    file.contains("owner:::core::option::Option<::std::boxed::Box<super::app::NodeValue>>"),
+    "{file}"
+  );
+}
+
+#[test]
+fn a_getter_answers_from_each_storage() {
+  let some = "::core::option::Option::Some";
+  let none = "::core::option::Option::None=>::core::option::Option::None,}";
+  let matched = |lent: &str| format!("match&self.x{{{some}(__value)=>{some}({lent}),{none}");
+  let as_str = "<::packvec::Utf8Bytes>::as_str";
+  let slice = "::std::vec::Vec::as_slice(&self.x)";
+  let node = "&dynsuper::app::Node";
+  let option = |ty: &str| format!("::core::option::Option<{ty}>");
+  let int = "::core::primitive::i32";
+  let str_ref = "&::core::primitive::str";
+  let routed = "[String!]! @repr(lang: \"rust\", type: \"Vec<::packvec::Utf8Bytes>\")";
+  // The interface's field, the object's, the answer, and the body; no answer for one left out.
+  let rows: [(&str, &str, String, String); 19] = [
+    ("Int!", "Int!", int.into(), "self.x".into()),
+    ("Int", "Int", option(int), "self.x".into()),
+    ("Int", "Int!", option(int), format!("{some}(self.x)")),
+    ("Int!", "Int! @heap", int.into(), "*self.x".into()),
+    ("Int! @heap", "Int!", int.into(), "self.x".into()),
+    ("Int", "Int @heap", option(int), matched("**__value")),
+    (
+      "String",
+      "String!",
+      option(str_ref),
+      format!("{some}({as_str}(&self.x))"),
+    ),
+    (
+      "String",
+      "String",
+      option(str_ref),
+      matched(&format!("{as_str}(__value)")),
+    ),
+    ("[Int!]!", "[Int!]!", format!("&[{int}]"), slice.into()),
+    (
+      "[String!]!",
+      routed,
+      "&[::packvec::Utf8Bytes]".into(),
+      slice.into(),
+    ),
+    (
+      "Obj",
+      "Obj",
+      option("&super::app::Obj"),
+      "::core::option::Option::as_ref(&self.x)".into(),
+    ),
+    ("Node!", "U!", node.into(), "&self.x".into()),
+    ("Node", "U", option(node), matched("__value")),
+    ("Node", "Res", option(node), matched("__value")),
+    ("Node!", "Page<Int>!", node.into(), "&self.x".into()),
+    (
+      "T",
+      "T",
+      option("&super::app::T"),
+      "::core::option::Option::as_deref(&self.x)".into(),
+    ),
+    ("I", "I", option("&dynsuper::app::I"), matched("&**__value")),
+    ("[Node!]!", "[U!]!", String::new(), String::new()),
+    (
+      "Int!",
+      "Int! @repr(lang: \"rust\", type: \"i64\")",
+      String::new(),
+      String::new(),
+    ),
+  ];
+  for (asked, held, answer, expected) in rows {
+    let output = run(
+      &format!(
+        "interface Node {{ id: ID! }}\n\
+       interface Res implements Node {{ id: ID! }}\n\
+       type U implements Node {{ id: ID! }}\n\
+       type R implements Node & Res {{ id: ID! }}\n\
+       type Obj {{ a: Int }}\n\
+       interface I {{ x: {asked} }}\n\
+       type T implements I {{ x: {held} }}\n\
+       type Page<X> {{ v: X }}\n"
+      )
+      .replace(
+        "type Page<X> { v: X }",
+        if held.contains("Page") {
+          "type Page<X> implements Node { id: ID!  v: X }"
+        } else {
+          "type Page<X> { v: X }"
+        },
+      ),
+    );
+    let (_, app) = parsed(&output);
+    if answer.is_empty() {
+      assert_eq!(
+        codes(&output),
+        ["smear::codegen::getter-left-out"],
+        "{asked}, {held}"
+      );
+      assert!(getters(&app, "I").is_empty(), "{asked}, {held}");
+      continue;
+    }
+    assert!(
+      codes(&output).is_empty(),
+      "{asked}, {held}: {:#?}",
+      output.diagnostics()
+    );
+    assert_eq!(
+      getters(&app, "I"),
+      [format!("fnx(&self)->{answer}")],
+      "{asked}, {held}"
+    );
+    assert_eq!(
+      body(&app, "implsuper::app::Iforsuper::app::T", "x"),
+      expected,
+      "{asked}, {held}"
+    );
+  }
+}
+
+#[test]
+fn a_field_held_as_another_type_lends_no_trait_object() {
+  let text = "schema @repr(for: U, lang: \"rust\", type: \"crate::U\") { query: Query }\n\
+              type Query { ok: Int }\n\
+              interface Node { id: ID! }\n\
+              type U implements Node { id: ID! }\n\
+              interface I { x: Node! }\n\
+              type T implements I { x: U! }\n";
+  let output = run(text);
+  assert_eq!(codes(&output), ["smear::codegen::getter-left-out"]);
+  let (at, labelled, _) = report(&output, DiagnosticKind::GetterLeftOut);
+  assert_eq!((at, labelled), (text.find("x: Node!"), true));
+}
+
+#[test]
+fn an_interface_nothing_implements_has_an_empty_enum() {
+  let output = run("interface Lonely { n: Int! }\ntype Q { l: Lonely }\n");
+  let (_, app) = parsed(&output);
+  assert!(
+    app.iter().any(|item| matches!(
+      item,
+      Item::Enum(item) if item.ident == "LonelyValue" && item.variants.is_empty()
+    )),
+    "{:?}",
+    output.file()
+  );
+  assert_eq!(
+    body(
+      &app,
+      "implsuper::app::Lonelyforsuper::app::LonelyValue",
+      "n"
+    ),
+    "match*self{}"
+  );
+}
+
+#[test]
+fn a_child_trait_declares_only_what_is_new() {
+  let output = run(
+    "interface Node { id: ID! }\n\
+     interface Res implements Node { id: ID!  url: String! }\n\
+     type R implements Node & Res { id: ID!  url: String! }\n",
+  );
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  let supers = app.iter().find_map(|item| match item {
+    Item::Trait(item) if item.ident == "Res" => Some(compact(&item.supertraits)),
+    _ => None,
+  });
+  assert_eq!(supers.as_deref(), Some("super::Typename+super::app::Node"));
+  assert_eq!(
+    getters(&app, "Res"),
+    ["fnurl(&self)->&::core::primitive::str"]
+  );
+  let own = implementation(&app, "implsuper::app::Resforsuper::app::R");
+  assert_eq!(own.items.len(), 1);
+}
+
+#[test]
+fn a_narrower_field_of_a_child_is_left_out() {
+  let text = "interface Actor { n: Int }\n\
+              interface Node { owner: Actor }\n\
+              interface Res implements Node { owner: U! }\n\
+              type U implements Actor { n: Int }\n";
+  let output = run(text);
+  assert_eq!(codes(&output), ["smear::codegen::getter-left-out"]);
+  let (at, _, _) = report(&output, DiagnosticKind::GetterLeftOut);
+  assert_eq!(at, text.find("owner: U!"));
+  assert!(output.file().is_some());
+}
+
+#[test]
+fn typename_is_the_traits_own() {
+  let text = "interface Node { typename: String!  id: ID! }\n\
+              type T implements Node { typename: String!  id: ID! }\n";
+  let output = run(text);
+  assert_eq!(codes(&output), ["smear::codegen::method-dropped"]);
+  let (at, _, _) = report(&output, DiagnosticKind::MethodDropped);
+  assert_eq!(at, text.find("typename"));
+  let (_, app) = parsed(&output);
+  assert_eq!(getters(&app, "Node").len(), 1);
+}
+
+#[test]
+fn a_getter_that_meets_an_inherited_name_is_dropped() {
+  let parent = "interface A { x: Int! @rust(name: \"key\") }\n";
+  let child = "interface B implements A { x: Int!  key: Int! }\n";
+  for text in [format!("{parent}{child}"), format!("{child}{parent}")] {
+    let output = run(&text);
+    assert_eq!(codes(&output), ["smear::codegen::method-dropped"], "{text}");
+    let (_, _, message) = report(&output, DiagnosticKind::MethodDropped);
+    assert!(message.contains("the trait `A`"), "{message}");
+  }
+}
+
+#[test]
+fn a_keywords_getter_ends_in_an_underscore() {
+  let output = run("interface N { type: String }\ntype T implements N { type: String }\n");
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  assert!(getters(&app, "N")[0].starts_with("fntype_(&self)"));
+  let read = body(&app, "implsuper::app::Nforsuper::app::T", "type_");
+  assert!(read.contains("self.r#type"), "{read}");
+}
+
+type FieldHook = fn(Member<'_>, FieldModel) -> Option<FieldModel>;
+
+/// The base, but for what a function makes of each field.
+struct Fields(CodegenOptions, FieldHook);
+
+impl Generator for Fields {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn field(&self, cx: &mut GenCx<'_, '_>, owner: Def<'_>, field: Member<'_>) -> Option<FieldModel> {
+    let model = cx.default_field(self, owner, field)?;
+    (self.1)(field, model)
+  }
+}
+
+#[test]
+fn a_hook_renames_drops_or_retypes_a_field_a_trait_reads() {
+  let text = "interface Node { id: ID! }\ntype User implements Node { id: ID! }\n";
+  let analysis = one(text);
+  let renamed = Fields(waive_query_root(), |_, field| {
+    Some(field.with_ident(FieldIdent::Named(parse_quote!(ident))))
+  });
+  let output = generate_with(&renamed, &analysis);
+  let (_, app) = parsed(&output);
+  assert_eq!(
+    body(&app, "implsuper::app::Nodeforsuper::app::User", "id"),
+    "<::packvec::Utf8Bytes>::as_str(&self.ident)"
+  );
+
+  let hooks: [FieldHook; 2] = [
+    |_, _| None,
+    |_, field| Some(field.with_ty(parse_quote!(::std::string::String))),
+  ];
+  for hook in hooks {
+    let output = generate_with(&Fields(waive_query_root(), hook), &analysis);
+    assert!(output.file().is_none());
+    assert_eq!(codes(&output), ["smear::codegen::model-error"]);
+    let (at, _, message) = report(&output, DiagnosticKind::ModelError);
+    assert_eq!(at, text.rfind("id: ID!"));
+    assert!(message.contains("`Node`"), "{message}");
+  }
+}
+
+/// The base, but for the view of each field `items`, which is a hook's.
+struct Viewed(CodegenOptions);
+
+impl Generator for Viewed {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn rust_type(&self, cx: &mut GenCx<'_, '_>, at: Position<'_>) -> Option<RustType> {
+    let items = matches!(&at, Position::Member(member) if member.name() == "items");
+    let mut ty = cx.default_rust_type(self, at)?;
+    if items {
+      let view = PinnedView::new(
+        parse_quote!(&[super::app::User]),
+        parse_quote!(crate::items),
+      );
+      ty.set_view(Role::Get, RoleView::new(ViewSpec::Pinned(view), false));
+    }
+    Some(ty)
+  }
+}
+
+#[test]
+fn a_hooks_view_stays_in_its_module() {
+  let root = "interface Node { items: [User!]! }\n\
+              type User { a: Int }\n\
+              type Here implements Node { items: [User!]! }\n";
+  let object = "type There implements ~::Node { items: [~::User!]! }\n";
+  // Its value enum answers for `Node` in this module, and no object does.
+  let interface = "interface There implements ~::Node { items: [~::User!]! }\n";
+  for elsewhere in [None, Some((object, true)), Some((interface, false))] {
+    let mut files = vec![SourceFile::new("schema.graphqlx", root)];
+    if let Some((models, _)) = elsewhere {
+      files.push(SourceFile::new("models/there.graphqlx", models));
+    }
+    let package: Package<&str> =
+      Package::new("app", Layout::Directory, Tier::Std).with_files(files);
+    let analysis = packages(&package, &[], &Limits::new(), &Options::new());
+    let output = generate_with(&Viewed(waive_query_root()), &analysis);
+    let (_, app) = parsed(&output);
+    if let Some((models, of_object)) = elsewhere {
+      assert_eq!(
+        codes(&output),
+        ["smear::codegen::getter-left-out"],
+        "{models}"
+      );
+      let (at, labelled, _) = report(&output, DiagnosticKind::GetterLeftOut);
+      assert_eq!((at, labelled), (root.find("items"), of_object), "{models}");
+    } else {
+      assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+      assert_eq!(
+        body(&app, "implsuper::app::Nodeforsuper::app::Here", "items"),
+        "crate::items(&self.items)"
+      );
+    }
+  }
+}
+
+#[test]
+fn a_getter_of_a_map_with_packvec_keys_answers_clippy() {
+  for (key, allowed) in [("string", true), ("Int", false)] {
+    let output = run(&format!(
+      "interface Counted {{ counts: HashMap<{key}, Int>! }}\n"
+    ));
+    let file = output.file().expect("a file").replace(' ', "");
+    let allow = "#[allow(clippy::mutable_key_type)]\n";
+    assert_eq!(file.contains(allow), allowed, "{file}");
+  }
+}
+
+#[test]
+fn a_deprecated_getter_is_carried() {
+  let output = run(
+    "interface Node { old: Int @deprecated(reason: \"gone\") }\n\
+     type T implements Node { old: Int @deprecated }\n",
+  );
+  let (_, app) = parsed(&output);
+  let file = output.file().expect("a file");
+  assert!(file.contains("#[deprecated(note = \"gone\")]"), "{file}");
+  for of in ["NodeValue", "T"] {
+    let item = implementation(&app, &format!("implsuper::app::Nodeforsuper::app::{of}"));
+    assert!(
+      item
+        .attrs
+        .iter()
+        .any(|attr| compact(attr) == "#[allow(deprecated)]"),
+      "{of}"
+    );
+  }
+}
+
+#[test]
+fn an_implementor_may_leave_an_interface_with_no_value_enum() {
+  let generic =
+    "interface Node { id: ID! }\ntype Page<T> implements Node { id: ID!  v: T!  w: T }\n";
+  let held = "schema @repr(for: User, lang: \"rust\", type: \"crate::MyUser\") { query: Query }\n\
+              type Query { ok: Int }\n\
+              interface Node { id: ID! }\n\
+              type User implements Node { id: ID! }\n";
+  for (text, header, reason) in [
+    (
+      generic,
+      "impl<T:::vitrina::Nullness<super::Scope>>super::app::Nodeforsuper::app::Page<T>",
+      "`Page`",
+    ),
+    (
+      held,
+      "implsuper::app::Nodeforsuper::app::User",
+      "`User` implements it, and is held as `crate::MyUser`",
+    ),
+  ] {
+    let output = run(text);
+    assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+    let (_, app) = parsed(&output);
+    implementation(&app, header);
+    let ext = header.replace("Nodefor", "NodeExtfor");
+    assert_eq!(
+      implementation(&app, &ext).items.len(),
+      1,
+      "`TYPENAME` alone"
+    );
+    assert!(!output.file().is_some_and(|file| file.contains("NodeValue")));
+
+    let text = format!("{text}type Q {{ n: Node }}\n");
+    let output = run(&text);
+    assert_eq!(codes(&output), ["smear::codegen::value-enum-required"]);
+    let (at, _, message) = report(&output, DiagnosticKind::ValueEnumRequired);
+    assert_eq!(at, text.rfind("Node }"));
+    assert!(message.contains(reason), "{message}");
+  }
+}
+
+#[test]
+fn a_getter_lends_an_interface_that_has_no_enum() {
+  let text = "interface Node { id: ID! }\n\
+              type Page<T> implements Node { id: ID!  v: T }\n\
+              interface Edge { node: Node }\n\
+              type U implements Node { id: ID! }\n\
+              type E implements Edge { node: U }\n";
+  let output = run(text);
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  assert_eq!(
+    getters(&app, "Edge"),
+    ["fnnode(&self)->::core::option::Option<&dynsuper::app::Node>"]
+  );
+
+  let output = run(&format!("{text}interface Shelf {{ all: [Node!] }}\n"));
+  assert_eq!(codes(&output), ["smear::codegen::value-enum-required"]);
+}
+
+#[test]
+fn the_value_enum_can_be_turned_off() {
+  let options = waive_query_root().with_interfaces(InterfaceOptions::new().with_value_enum(false));
+  let without = SECTION.replace("  owner: Node }", " }");
+  let output = generate(&one(&without), &options);
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  assert!(!output.file().is_some_and(|file| file.contains("NodeValue")));
+  assert_eq!(
+    codes(&generate(&one(SECTION), &options)),
+    ["smear::codegen::value-enum-required"]
+  );
+}
+
+#[test]
+fn derived_names_follow_and_collide() {
+  let output = run("interface Node @rust(name: \"N\") { id: ID! }\n");
+  let file = output.file().expect("a file");
+  assert!(file.contains("pub trait NExt") && file.contains("pub enum NValue"));
+
+  let text = "interface Node { id: ID! }\ntype NodeValue { a: Int }\n";
+  let output = run(text);
+  assert_eq!(codes(&output), ["smear::codegen::name-collision"]);
+  let (at, labelled, message) = report(&output, DiagnosticKind::NameCollision);
+  assert_eq!((at, labelled), (text.find("Node"), true));
+  assert!(message.contains("`NodeValue`"), "{message}");
+
+  let text = "interface Node { id: ID! }\n\
+              type User implements Node { id: ID! }\n\
+              mod m { type User implements ~::Node { id: ID! } }\n";
+  let output = run(text);
+  assert_eq!(codes(&output), ["smear::codegen::name-collision"]);
+  let (at, labelled, _) = report(&output, DiagnosticKind::NameCollision);
+  assert_eq!((at, labelled), (text.find("~::Node"), true));
+}
+
+#[test]
+fn each_part_of_an_interface_has_its_place() {
+  let analysis = analyze(&[("schema.graphqlx", SECTION)]);
+  let package: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("schema.graphqlx", SECTION)]);
+  let texts = analysis.sources().bind(&package, &[]);
+  let base = crate::Base::new(waive_query_root());
+  let output = crate::generate(&base, &analysis, &texts);
+  let file = output.file().expect("a file");
+  let table = output.spans().expect("a table");
+  let start = |after: &str, part: &str| {
+    let from = file.find(after).unwrap_or_else(|| panic!("no `{after}`"));
+    let entry = table
+      .entries()
+      .iter()
+      .find(|entry| entry.from >= from && entry.name == part)
+      .unwrap_or_else(|| panic!("no `{part}` after `{after}`"));
+    entry.place.as_ref().map(|place| place.start)
+  };
+  assert_eq!(start("pub trait Node:", "id"), SECTION.find("id: ID!"));
+  let user = SECTION.find("type User").expect("`User`");
+  let at = |text: &str| SECTION[user..].find(text).map(|at| at + user);
+  assert_eq!(
+    start("impl super::app::Node for super::app::User", "id"),
+    at("id: ID!")
+  );
+  assert_eq!(start("pub enum NodeValue", "User"), at("Node"));
+}
+
+/// The self type of each impl of the trait `trait_`, among `items`, in order.
+fn implementors(items: &[Item], trait_: &str) -> Vec<String> {
+  items
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(item) if compact(&item.trait_.as_ref()?.0) == trait_ => {
+        assert!(item.items.is_empty());
+        Some(compact(&item.self_ty))
+      }
+      _ => None,
+    })
+    .collect()
+}
+
+#[test]
+fn an_interface_has_its_markers_as_supertraits() {
+  let output = run(
+    "interface Mark @marker\n\
+     interface Node implements Mark { id: ID! }\n\
+     type T implements Mark & Node { id: ID! }\n",
+  );
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  let supers = app.iter().find_map(|item| match item {
+    Item::Trait(item) if item.ident == "Node" => Some(compact(&item.supertraits)),
+    _ => None,
+  });
+  assert_eq!(supers.as_deref(), Some("super::Typename+super::app::Mark"));
+  assert_eq!(
+    implementors(&app, "super::app::Mark"),
+    ["super::app::NodeValue", "super::app::T"]
+  );
+}
+
+#[test]
+fn a_marker_is_implemented_once_for_each_rust_type() {
+  let output = run(
+    "interface Mark @marker\n\
+     scalar A implements Mark @extern(lang: \"rust\", type: \"String\")\n\
+     scalar B implements Mark @extern(lang: \"rust\", type: \"std::string::String\")\n\
+     enum E implements Mark { X }\n\
+     type O implements Mark { a: Int }\n\
+     scalar Lost implements Mark\n",
+  );
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  assert_eq!(
+    implementors(&app, "super::app::Mark"),
+    ["::std::string::String", "super::app::E", "super::app::O"]
+  );
+}
+
+#[test]
+fn a_marker_is_for_the_type_the_schema_names() {
+  let output = run(
+    "schema @repr(for: User, lang: \"rust\", type: \"crate::MyUser\") { query: Query }\n\
+     type Query { ok: Int }\n\
+     interface Mark @marker\n\
+     scalar Ints implements Mark @extern(lang: \"rust\", type: \"Vec<i32>\")\n\
+     type User implements Mark { a: Int }\n",
+  );
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  let (_, app) = parsed(&output);
+  assert_eq!(
+    implementors(&app, "super::app::Mark"),
+    [
+      "::std::vec::Vec<::core::primitive::i32>",
+      "super::app::User",
+      "crate::MyUser",
+    ]
+  );
+
+  // The package's own `String` stands in the built-in's place, and is the built-in still. An extension
+  // of the built-in that lists a marker is the analysis's to refuse.
+  let text = "interface Mark @marker\nscalar String implements Mark\n";
+  let output = run(text);
+  assert_eq!(codes(&output), ["smear::codegen::unsupported"]);
+  let (at, ..) = report(&output, DiagnosticKind::Unsupported);
+  assert_eq!(at, text.rfind("Mark"));
+}
