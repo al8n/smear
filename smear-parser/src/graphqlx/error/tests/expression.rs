@@ -66,7 +66,7 @@ fn a_repeated_non_associative_operator_is_a_token_refusal() {
 
 #[test]
 fn a_full_operator_stack_ends_the_parse() {
-  let errors: Errs = Halt::operators(9, 32).into();
+  let errors: Errs = Halt::operators(9_usize, 32).into();
   assert_eq!(errors.len(), 1);
   assert_eq!(errors[0].span(), Span::new(9, 9));
   assert!(errors.is_terminal());
@@ -105,7 +105,7 @@ fn the_lossless_container_holds_each_refusal_alike() {
       false,
       Some(Expectation::Unspecified),
     ),
-    (Halt::operators(9, 32).into(), 9, true, None),
+    (Halt::operators(9_usize, 32).into(), 9, true, None),
   ];
   for (errors, at, terminal, expectation) in cells {
     assert_eq!(errors.len(), 1);
