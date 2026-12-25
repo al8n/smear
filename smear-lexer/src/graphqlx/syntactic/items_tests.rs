@@ -215,7 +215,7 @@ const INPUTS: &[(&str, &str, &str)] = &[
 fn the_items_of_a_text() {
   for (src, expected, _) in INPUTS {
     assert_eq!(
-      &render_full!(Steps::<SyntacticLexer>::new(src)),
+      &render_full!(Steps::<SyntacticLexer<'_>>::new(src)),
       expected,
       "mismatch for {src:?}"
     );
@@ -245,11 +245,11 @@ fn a_bracket_past_the_ceiling_ends_the_items() {
 "#;
   let state = SyntacticState::new(SyntacticLimits::with_max_nesting_depth(3));
   assert_eq!(
-    render_full!(Steps::<SyntacticLexer>::with_state(src, state)),
+    render_full!(Steps::<SyntacticLexer<'_>>::with_state(src, state)),
     expected
   );
 
-  let mut lexer = Steps::<SyntacticLexer>::with_state(src, state);
+  let mut lexer = Steps::<SyntacticLexer<'_>>::with_state(src, state);
   while lexer.lex().is_some() {}
   assert_eq!(lexer.halt(), Some(&Halt::lexer(3)));
 }

@@ -191,7 +191,7 @@ fn every_lexical_refusal_renders_its_own_sentence_under_its_own_code() {
   ];
 
   for (src, kind, message) in CASES {
-    let error = first_error!(Steps::<SyntacticLexer>::new(src), src);
+    let error = first_error!(Steps::<SyntacticLexer<'_>>::new(src), src);
     assert_refusal!(error, src, *kind, *message);
   }
 }
@@ -214,7 +214,7 @@ fn a_byte_source_refuses_an_ill_formed_string_as_invalid_utf8() {
 fn a_tripped_ceiling_reports_a_resource_limit() {
   let src = "<a::b>";
   let error = first_error!(
-    Steps::<SyntacticLexer>::with_state(
+    Steps::<SyntacticLexer<'_>>::with_state(
       src,
       SyntacticState::new(SyntacticLimits::with_max_nesting_depth(0))
     ),

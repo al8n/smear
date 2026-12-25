@@ -386,7 +386,7 @@ const LEXES_THEN_FAILS: &str = "invalid_unterminated_string.graphql";
 /// padded there.
 fn token_boundaries(src: &str) -> Option<Vec<usize>> {
   let mut boundaries = vec![0usize];
-  for item in Tokens::<LosslessLexer>::new(src) {
+  for item in Tokens::<LosslessLexer<'_>>::new(src) {
     if let Lexed::Error(_) = item.data {
       return None;
     }

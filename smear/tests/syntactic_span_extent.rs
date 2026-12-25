@@ -206,7 +206,7 @@ fn parse_recovering(src: &str) -> Result<Document<&str>, GraphqlErrors<&str>> {
 /// against — the yardstick itself is missing. The sweep classifies them out rather than guessing;
 /// `lossless_parity.rs` is where that class is held.
 fn lexes(src: &str) -> bool {
-  Tokens::<SyntacticLexer>::new(src).all(|item| matches!(item.data, Lexed::Token(_)))
+  Tokens::<SyntacticLexer<'_>>::new(src).all(|item| matches!(item.data, Lexed::Token(_)))
 }
 
 /// Every token's start and end, from the **lexer**.
@@ -216,7 +216,7 @@ fn lexes(src: &str) -> bool {
 /// being checked there.
 fn extents(src: &str) -> Extents {
   let mut out = Extents::default();
-  for item in Tokens::<SyntacticLexer>::new(src) {
+  for item in Tokens::<SyntacticLexer<'_>>::new(src) {
     if let Lexed::Error(e) = item.data {
       panic!("{src:?} must lex: {e:?}");
     }
@@ -229,7 +229,7 @@ fn extents(src: &str) -> Extents {
 /// Every token boundary in `src`: offset 0, then the end of each token.
 fn boundaries(src: &str) -> Vec<usize> {
   let mut out = vec![0usize];
-  for item in Tokens::<SyntacticLexer>::new(src) {
+  for item in Tokens::<SyntacticLexer<'_>>::new(src) {
     if let Lexed::Error(e) = item.data {
       panic!("a corpus entry the sweep pads must lex: {e:?}");
     }

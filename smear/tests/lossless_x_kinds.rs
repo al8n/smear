@@ -961,7 +961,7 @@ fn lexed_samples() -> BTreeMap<LosslessTokenKind, LosslessToken<&'static str>> {
         .map(|snippet: &&str| (*snippet, block)),
     );
   for (snippet, state) in snippets {
-    for item in Tokens::<LosslessLexer>::resume(snippet, 0, state) {
+    for item in Tokens::<LosslessLexer<'_>>::resume(snippet, 0, state) {
       match item.data {
         Lexed::Token(token) => samples.entry(token.kind()).or_insert(token),
         Lexed::Error(e) => panic!("the sample snippet {snippet:?} does not lex: {e:?}"),

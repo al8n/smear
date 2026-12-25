@@ -400,14 +400,14 @@ fn a_str_source_keeps_its_comments() {
   for (doc, end, next) in VALID {
     let label = doc.escape_debug();
 
-    let mut lexer = Steps::<LosslessLexer>::new(doc);
+    let mut lexer = Steps::<LosslessLexer<'_>>::new(doc);
     match lexer.lex() {
       Some(Ok(LosslessToken::Comment(text))) => assert_eq!(text, &doc[..end], "{label}"),
       other => panic!("{label}: expected a comment, got {other:?}"),
     }
     assert_eq!(lexer.span(), SimpleSpan::new(0, end), "{label}");
 
-    let mut lexer = Steps::<SyntacticLexer>::new(doc);
+    let mut lexer = Steps::<SyntacticLexer<'_>>::new(doc);
     match (next, lexer.lex()) {
       (None, None) => {}
       (Some(start), Some(Ok(SyntacticToken::Identifier(_)))) => {
@@ -654,13 +654,13 @@ fn a_spent_token_ceiling_refuses_a_whole_comment() {
   let prefixed = [&b"x "[..], LONG_COMMENT].concat();
   let prefixed_text = core::str::from_utf8(&prefixed).expect("ASCII");
   assert_ceiling_refusal(
-    Steps::<LosslessLexer>::with_state(prefixed_text, after_two),
+    Steps::<LosslessLexer<'_>>::with_state(prefixed_text, after_two),
     2,
     2..2 + end,
     "&str after two items",
   );
   assert_ceiling_refusal(
-    Steps::<LosslessLexer>::with_state(text, spent),
+    Steps::<LosslessLexer<'_>>::with_state(text, spent),
     0,
     0..end,
     "&str spent",

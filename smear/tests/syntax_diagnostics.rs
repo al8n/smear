@@ -496,7 +496,7 @@ mod graphql {
     use tokora::lexer::Lexed;
 
     let src = "{ a ? b }";
-    let batch = Tokens::<LosslessLexer>::new(src)
+    let batch = Tokens::<LosslessLexer<'_>>::new(src)
       .find_map(|item| match item.data {
         Lexed::Error(errors) => Some(errors),
         Lexed::Token(_) => None,
@@ -888,7 +888,7 @@ mod graphqlx {
     use tokora::lexer::Lexed;
 
     let src = "type T { f(x: Int = 0xZZ): Int }";
-    let batch = Tokens::<LosslessLexer>::new(src)
+    let batch = Tokens::<LosslessLexer<'_>>::new(src)
       .find_map(|item| match item.data {
         Lexed::Error(errors) => Some(errors),
         Lexed::Token(_) => None,

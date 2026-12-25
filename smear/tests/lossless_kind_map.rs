@@ -20,7 +20,7 @@ use tokora::lexer::Lexed;
 /// is the constructor. Each call site asserts the variant it got back, which is what keeps this
 /// from silently testing a token other than the one it names.
 fn lex_one(src: &'static str) -> T<&'static str> {
-  let mut tokens = Tokens::<LosslessLexer>::new(src);
+  let mut tokens = Tokens::<LosslessLexer<'_>>::new(src);
   let Some(Lexed::Token(token)) = tokens.next().map(|item| item.data) else {
     panic!("`{src}` must lex as a single token");
   };

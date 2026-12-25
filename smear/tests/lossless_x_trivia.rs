@@ -495,7 +495,7 @@ fn the_hit_counter_distinguishes_a_reached_production_from_an_unreached_one() {
 fn every_alphabet_entry_is_trivia_at_every_position() {
   fn significant(src: &str) -> Vec<LK> {
     let mut kinds = Vec::new();
-    for item in Tokens::<LosslessLexer>::new(src) {
+    for item in Tokens::<LosslessLexer<'_>>::new(src) {
       match item.data {
         Lexed::Token(token) if token.is_trivia() => {}
         Lexed::Token(token) => kinds.push(token.kind()),
@@ -562,7 +562,7 @@ const PROBE_SIGNIFICANT_TOKENS: usize = 26;
 fn every_alphabet_entry_is_invisible_to_the_syntactic_lexer_too() {
   fn syntactic_kinds(src: &str) -> Vec<SK> {
     let mut kinds = Vec::new();
-    for item in Tokens::<SyntacticLexer>::new(src) {
+    for item in Tokens::<SyntacticLexer<'_>>::new(src) {
       match item.data {
         Lexed::Token(token) => kinds.push(token.kind()),
         Lexed::Error(e) => panic!("{src:?} must lex syntactically: {e:?}"),
@@ -607,7 +607,7 @@ fn every_alphabet_entry_is_invisible_to_the_syntactic_lexer_too() {
 fn the_graphqlx_syntactic_lexer_skips_a_bom_at_any_offset() {
   fn syntactic_kinds(src: &str) -> Vec<SK> {
     let mut kinds = Vec::new();
-    for item in Tokens::<SyntacticLexer>::new(src) {
+    for item in Tokens::<SyntacticLexer<'_>>::new(src) {
       match item.data {
         Lexed::Token(token) => kinds.push(token.kind()),
         Lexed::Error(e) => panic!("{src:?} must lex: {e:?}"),
@@ -659,7 +659,7 @@ fn the_alphabet_reaches_every_trivia_image_in_the_kind_space() {
   let mut reached_images: BTreeSet<u16> = BTreeSet::new();
   for (form, pad) in ALPHABET {
     let mut tokens = 0usize;
-    for item in Tokens::<LosslessLexer>::new(pad) {
+    for item in Tokens::<LosslessLexer<'_>>::new(pad) {
       let token = match item.data {
         Lexed::Token(token) => token,
         Lexed::Error(e) => panic!("{form}: {pad:?} must lex: {e:?}"),

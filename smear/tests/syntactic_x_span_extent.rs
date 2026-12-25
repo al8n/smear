@@ -162,7 +162,7 @@ fn block_extents(src: &str) -> Vec<(usize, usize)> {
 /// everything else from the default state. The first lexer error is the answer.
 fn lexed(src: &str) -> Result<Vec<SimpleSpan>, String> {
   let blocks = block_extents(src);
-  let mut tokens = Tokens::<SyntacticLexer>::new(src);
+  let mut tokens = Tokens::<SyntacticLexer<'_>>::new(src);
   let mut out = Vec::new();
   // The end of the block whose mode the lexer is in.
   let mut inside: Option<usize> = None;

@@ -289,7 +289,7 @@ fn graphql_syntactic_simd_oracle() {
   use smear::lexer::graphql::syntactic::SyntacticLexer;
   let mut mismatches = Vec::new();
   for (name, src) in CORPUS.iter().chain(MALFORMED).chain(EDGES) {
-    let rendered = render_stream!(Tokens::<SyntacticLexer>::new(src));
+    let rendered = render_stream!(Tokens::<SyntacticLexer<'_>>::new(src));
     check("graphql-syntactic", name, &rendered, &mut mismatches);
   }
   assert_no_mismatches(&mismatches);
@@ -326,7 +326,7 @@ fn a_graphql_bracket_past_the_ceiling_is_the_last_item() {
 
   for (src, expected) in CASES {
     let limits = SyntacticLimits::with_max_nesting_depth(0);
-    let rendered = render_stream!(Tokens::<SyntacticLexer>::resume(src, 0, limits));
+    let rendered = render_stream!(Tokens::<SyntacticLexer<'_>>::resume(src, 0, limits));
     assert_eq!(&rendered, expected, "{src:?}");
   }
 }
@@ -681,7 +681,7 @@ fn same_token<B: AsRef<[u8]>>(byte: &SyntacticToken<B>, str_: &SyntacticToken<&s
 macro_rules! assert_matches_str_stream {
   ($label:expr, $fixture:expr, $byte_tokens:expr, $str_src:expr, $err_eq:expr) => {{
     let mut byte_tokens = $byte_tokens;
-    let mut str_tokens = Tokens::<SyntacticLexer>::new($str_src);
+    let mut str_tokens = Tokens::<SyntacticLexer<'_>>::new($str_src);
     let mut idx = 0usize;
     loop {
       let (byte, text) = match (byte_tokens.next(), str_tokens.next()) {
@@ -860,7 +860,7 @@ fn graphql_lossless_oracle() {
   use smear::lexer::graphql::lossless::LosslessLexer;
   let mut mismatches = Vec::new();
   for (name, src) in CORPUS.iter().chain(MALFORMED).chain(EDGES) {
-    let rendered = render_stream!(Tokens::<LosslessLexer>::new(src));
+    let rendered = render_stream!(Tokens::<LosslessLexer<'_>>::new(src));
     check("graphql-lossless", name, &rendered, &mut mismatches);
   }
   assert_no_mismatches(&mismatches);
@@ -1036,7 +1036,7 @@ fn graphqlx_syntactic_simd_oracle() {
     .chain(GRAPHQLX_KEPT)
     .chain(GRAPHQLX_TOKENS)
   {
-    let rendered = render_stream!(Tokens::<SyntacticLexer>::new(src));
+    let rendered = render_stream!(Tokens::<SyntacticLexer<'_>>::new(src));
     check("graphqlx-syntactic", name, &rendered, &mut mismatches);
   }
   assert_no_mismatches(&mismatches);
@@ -1076,7 +1076,7 @@ fn a_graphqlx_bracket_past_the_ceiling_is_the_last_item() {
 
   for (src, expected) in CASES {
     let state = SyntacticState::new(SyntacticLimits::with_max_nesting_depth(0));
-    let rendered = render_stream!(Tokens::<SyntacticLexer>::resume(src, 0, state));
+    let rendered = render_stream!(Tokens::<SyntacticLexer<'_>>::resume(src, 0, state));
     assert_eq!(&rendered, expected, "{src:?}");
   }
 }
@@ -1296,7 +1296,7 @@ macro_rules! assert_gx_matches_str_stream {
       @lexers $label,
       $fixture,
       $byte_tokens,
-      Tokens::<GxSimd>::new($str_src),
+      Tokens::<GxSimd<'_>>::new($str_src),
       $err_eq
     )
   };
@@ -1458,7 +1458,7 @@ fn graphqlx_lossless_oracle() {
     .chain(GRAPHQLX_KEPT)
     .chain(GRAPHQLX_TOKENS)
   {
-    let rendered = render_stream!(Tokens::<LosslessLexer>::new(src));
+    let rendered = render_stream!(Tokens::<LosslessLexer<'_>>::new(src));
     check("graphqlx-lossless", name, &rendered, &mut mismatches);
   }
 
@@ -1469,7 +1469,7 @@ fn graphqlx_lossless_oracle() {
   let mut rendered = String::new();
   for max_tokens in 0..=10usize {
     rendered.push_str(&format!("max_tokens {max_tokens}\n"));
-    rendered.push_str(&render_stream!(Tokens::<LosslessLexer>::resume(
+    rendered.push_str(&render_stream!(Tokens::<LosslessLexer<'_>>::resume(
       GX_SIGN_CEILINGS,
       0,
       LosslessState::new(LosslessLimits::default().with_max_tokens(max_tokens)),
@@ -1506,7 +1506,7 @@ fn gx_sign_extents() {
   for &(source, end) in CASES {
     let mut limits = LosslessLimits::default().with_max_tokens(0);
     limits.increase_token();
-    let first = Tokens::<LosslessLexer>::resume(source, 0, LosslessState::new(limits))
+    let first = Tokens::<LosslessLexer<'_>>::resume(source, 0, LosslessState::new(limits))
       .next()
       .expect("a refusal is an item");
     assert!(
@@ -1544,8 +1544,12 @@ fn the_two_graphqlx_lexers_agree_trivia_apart() {
   for ((name, src), block) in rows {
     let (syntactic, lossless) = if block {
       (
-        render_stream!(Tokens::<SyntacticLexer>::resume(src, 0, gx_block_state())),
-        render_stream!(Tokens::<LosslessLexer>::resume(
+        render_stream!(Tokens::<SyntacticLexer<'_>>::resume(
+          src,
+          0,
+          gx_block_state()
+        )),
+        render_stream!(Tokens::<LosslessLexer<'_>>::resume(
           src,
           0,
           gx_block_lossless_state()
@@ -1553,8 +1557,8 @@ fn the_two_graphqlx_lexers_agree_trivia_apart() {
       )
     } else {
       (
-        render_stream!(Tokens::<SyntacticLexer>::new(src)),
-        render_stream!(Tokens::<LosslessLexer>::new(src)),
+        render_stream!(Tokens::<SyntacticLexer<'_>>::new(src)),
+        render_stream!(Tokens::<LosslessLexer<'_>>::new(src)),
       )
     };
     let kept: Vec<&str> = lossless
@@ -1584,9 +1588,9 @@ fn graphqlx_block_oracle() {
 
   let mut mismatches = Vec::new();
   for (name, src) in GRAPHQLX_BLOCK {
-    let rendered = render_stream!(Tokens::<GxSimd>::resume(src, 0, gx_block_state()));
+    let rendered = render_stream!(Tokens::<GxSimd<'_>>::resume(src, 0, gx_block_state()));
     check("graphqlx-syntactic", name, &rendered, &mut mismatches);
-    let rendered = render_stream!(Tokens::<LosslessLexer>::resume(
+    let rendered = render_stream!(Tokens::<LosslessLexer<'_>>::resume(
       src,
       0,
       gx_block_lossless_state()
@@ -1635,7 +1639,7 @@ fn graphqlx_block_source_matrix() {
       @lexers "[u8]",
       name,
       Tokens::<GxSimd<'_, [u8]>>::resume(src.as_bytes(), 0, gx_block_state()),
-      Tokens::<GxSimd>::resume(src, 0, gx_block_state()),
+      Tokens::<GxSimd<'_>>::resume(src, 0, gx_block_state()),
       same_gx_lexer_errors
     );
     #[cfg(feature = "bytes_1")]
@@ -1645,7 +1649,7 @@ fn graphqlx_block_source_matrix() {
         @lexers "Bytes",
         name,
         Tokens::<GxSimd<'_, bytes_1::Bytes>>::resume(&owned, 0, gx_block_state()),
-        Tokens::<GxSimd>::resume(src, 0, gx_block_state()),
+        Tokens::<GxSimd<'_>>::resume(src, 0, gx_block_state()),
         same_gx_lexer_errors
       );
     }

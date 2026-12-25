@@ -315,7 +315,7 @@ fn a_bare_radix_prefix_reaches_the_lossless_layer_as_an_incomplete_number() {
   use smear::lexer::{SyntaxErrorKind, Tokens};
   use tokora::lexer::Lexed;
 
-  let first = Tokens::<LosslessLexer>::new("0x)").next();
+  let first = Tokens::<LosslessLexer<'_>>::new("0x)").next();
   let errors = match first.map(|item| item.into_data()) {
     Some(Lexed::Error(errors)) => errors,
     other => panic!("a radix prefix with no digit lexed as {other:?}"),

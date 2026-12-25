@@ -8,7 +8,7 @@ use crate::{graphqlx::syntactic::SyntacticLexer, steps::Steps};
 
 /// Every item: is it a refusal, its span, its text, and behind a refusal whether the state is within
 /// its limits. Panics if nothing is refused.
-fn render_error_path(mut lex: Steps<'_, SyntacticLexer<'_, str>>, src: &str) -> String {
+fn render_error_path<'a>(mut lex: Steps<'a, SyntacticLexer<'a, str>>, src: &str) -> String {
   use std::fmt::Write as _;
   let mut out = String::new();
   let mut saw_error = false;
@@ -65,7 +65,7 @@ fn a_refusal_covers_what_it_refuses() {
   ];
 
   for (src, expected) in CASES {
-    let lexer = Steps::<SyntacticLexer>::new(src);
+    let lexer = Steps::<SyntacticLexer<'_>>::new(src);
     assert_eq!(
       &render_error_path(lexer, src),
       expected,

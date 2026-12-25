@@ -77,7 +77,7 @@ fn analyze(input: &str) -> ByteCounts {
     ..Default::default()
   };
 
-  for item in Tokens::<LosslessLexer>::new(input) {
+  for item in Tokens::<LosslessLexer<'_>>::new(input) {
     let len = item.span.len();
     match item.data {
       Lexed::Token(tok) => match classify(tok.kind()) {

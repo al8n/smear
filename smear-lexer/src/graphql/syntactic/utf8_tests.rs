@@ -213,7 +213,7 @@ fn a_truncated_sequence_before_an_escape_is_one_error() {
 /// any sequence is an error of its own, and a truncated prefix is swallowed into the backslash's.
 #[test]
 fn a_dangling_backslash_reads_alike_through_delegation() {
-  let text = match Steps::<SyntacticLexer>::new("\"abc\\").lex() {
+  let text = match Steps::<SyntacticLexer<'_>>::new("\"abc\\").lex() {
     Some(Err(errors)) => match errors.first().map(|error| error.data()) {
       Some(LexerErrorData::String(errs)) => errs.clone(),
       other => panic!("expected a string error, got {other:?}"),
@@ -414,7 +414,7 @@ fn valid_text() -> Vec<String> {
 #[test]
 fn a_str_source_accepts_valid_text() {
   for doc in valid_text() {
-    let mut lexer = Steps::<SyntacticLexer>::new(&doc);
+    let mut lexer = Steps::<SyntacticLexer<'_>>::new(&doc);
     match lexer.lex() {
       Some(Ok(SyntacticToken::LitInlineStr(_) | SyntacticToken::LitBlockStr(_))) => {}
       other => panic!("{}: expected a literal, got {other:?}", doc.escape_debug()),

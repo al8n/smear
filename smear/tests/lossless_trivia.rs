@@ -186,7 +186,7 @@ fn valid_corpus() -> Vec<(String, String)> {
 /// under test, so a parser that lost a token would quietly stop being padded there.
 fn token_boundaries(src: &str) -> Vec<usize> {
   let mut boundaries = vec![0usize];
-  for item in Tokens::<LosslessLexer>::new(src) {
+  for item in Tokens::<LosslessLexer<'_>>::new(src) {
     if let Lexed::Error(e) = item.data {
       panic!("a valid corpus entry must lex: {e:?}");
     }
@@ -408,7 +408,7 @@ fn every_alphabet_entry_is_trivia_at_every_position() {
 
   fn significant(src: &str) -> Vec<LK> {
     let mut kinds = Vec::new();
-    for item in Tokens::<LosslessLexer>::new(src) {
+    for item in Tokens::<LosslessLexer<'_>>::new(src) {
       match item.data {
         Lexed::Token(token) if token.is_trivia() => {}
         Lexed::Token(token) => kinds.push(token.kind()),
@@ -506,7 +506,7 @@ fn the_compact_corpus_cannot_discriminate_the_retro_wrap_probes() {
   /// Does `src` ever put trivia immediately before a `:` or a `!`?
   fn pads_a_probe_junction(src: &str) -> bool {
     let mut previous_was_trivia = false;
-    for item in Tokens::<LosslessLexer>::new(src) {
+    for item in Tokens::<LosslessLexer<'_>>::new(src) {
       let token = item.data.expect_token("a corpus entry must lex");
       let trivia = token.is_trivia();
       if previous_was_trivia && matches!(token.kind(), LK::Colon | LK::Bang) {

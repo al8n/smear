@@ -64,7 +64,7 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
 
   #[test]
   fn the_four_texts_lex_like_str() {
-    let want = lex_all!(Tokens::<SyntacticLexer>::new(DOC));
+    let want = lex_all!(Tokens::<SyntacticLexer<'_>>::new(DOC));
     assert!(
       want.iter().all(|(kind, _, _)| kind.is_some()),
       "the document must lex without an error item: {want:?}"
@@ -170,7 +170,7 @@ extend type User<String> { displayName: String }
 
   #[test]
   fn the_four_texts_lex_like_str() {
-    let want = lex_all!(Tokens::<SyntacticLexer>::new(DOC));
+    let want = lex_all!(Tokens::<SyntacticLexer<'_>>::new(DOC));
     assert!(
       want.iter().all(|(kind, _, _)| kind.is_some()),
       "the document must lex without an error item: {want:?}"

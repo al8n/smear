@@ -84,7 +84,7 @@ const INPUTS: &[(&str, &str)] = &[
 #[inline(always)]
 fn lossless_count(input: &str) -> usize {
   let mut count = 0usize;
-  for item in Tokens::<LosslessLexer>::new(input) {
+  for item in Tokens::<LosslessLexer<'_>>::new(input) {
     let _ = black_box(item.data);
     count = count.wrapping_add(1);
   }
@@ -115,7 +115,7 @@ fn simd_collect(input: &str) -> Vec<Lexed<'_, SyntacticToken<&[u8]>>> {
 #[inline(always)]
 fn lossless_collect(input: &str) -> Vec<Lexed<'_, LosslessToken<&str>>> {
   let mut tokens = Vec::new();
-  for item in Tokens::<LosslessLexer>::new(input) {
+  for item in Tokens::<LosslessLexer<'_>>::new(input) {
     tokens.push(item.data);
   }
   tokens
@@ -126,7 +126,7 @@ fn lossless_collect(input: &str) -> Vec<Lexed<'_, LosslessToken<&str>>> {
 fn gx_lossless_count(input: &str) -> usize {
   use smear::lexer::graphqlx::lossless::LosslessLexer;
   let mut count = 0usize;
-  for item in Tokens::<LosslessLexer>::new(input) {
+  for item in Tokens::<LosslessLexer<'_>>::new(input) {
     let _ = black_box(item.data);
     count = count.wrapping_add(1);
   }

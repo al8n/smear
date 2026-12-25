@@ -59,12 +59,12 @@ pub fn std_tier() -> &'static str {
 
 /// `graphql` — the GraphQL dialect in the lexer: a syntactic lex driven to exhaustion.
 pub fn graphql_lexer(src: &str) -> usize {
-  Tokens::<smear::lexer::graphql::syntactic::SyntacticLexer>::new(src).count()
+  Tokens::<smear::lexer::graphql::syntactic::SyntacticLexer<'_>>::new(src).count()
 }
 
 /// `graphqlx` — the GraphQLx dialect in the lexer: the extended token set, over the same driver.
 pub fn graphqlx_lexer(src: &str) -> usize {
-  Tokens::<smear::lexer::graphqlx::syntactic::SyntacticLexer>::new(src).count()
+  Tokens::<smear::lexer::graphqlx::syntactic::SyntacticLexer<'_>>::new(src).count()
 }
 
 /// `parser` — the parser tower: a GraphQL executable document, parsed to an AST.
@@ -1379,8 +1379,8 @@ where
 /// The `same_type` binding is the assertion: it only compiles if the alias resolves to the very
 /// type `smear::lexer` names, rather than to some parallel re-export.
 pub fn nested_lexer_alias(src: &str) -> usize {
-  let via_alias = Tokens::<smear::parser::lexer::graphql::syntactic::SyntacticLexer>::new(src);
-  let same_type: Tokens<'_, smear::lexer::graphql::syntactic::SyntacticLexer> = via_alias;
+  let via_alias = Tokens::<smear::parser::lexer::graphql::syntactic::SyntacticLexer<'_>>::new(src);
+  let same_type: Tokens<'_, smear::lexer::graphql::syntactic::SyntacticLexer<'_>> = via_alias;
   same_type.count()
 }
 

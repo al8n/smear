@@ -130,7 +130,7 @@ pub fn block_extents(src: &str) -> Vec<(usize, usize)> {
 /// `None` when the source does not lex — see [`UNPADDABLE`].
 pub fn lexed(src: &str) -> Option<Vec<(LosslessToken<&str>, SimpleSpan)>> {
   let blocks = block_extents(src);
-  let mut tokens = Tokens::<LosslessLexer>::new(src);
+  let mut tokens = Tokens::<LosslessLexer<'_>>::new(src);
   let mut out = Vec::new();
   // The end of the block whose mode the lexer is in.
   let mut inside: Option<usize> = None;

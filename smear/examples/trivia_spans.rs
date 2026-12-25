@@ -19,7 +19,7 @@ fn collect_trivia_runs(input: &str) -> Vec<usize> {
   let mut runs: Vec<usize> = Vec::new();
   let mut current: Option<usize> = None;
 
-  for item in Tokens::<LosslessLexer>::new(input) {
+  for item in Tokens::<LosslessLexer<'_>>::new(input) {
     let is_trivia = match item.data {
       Lexed::Token(tok) => tok.is_trivia(),
       Lexed::Error(_) => false,

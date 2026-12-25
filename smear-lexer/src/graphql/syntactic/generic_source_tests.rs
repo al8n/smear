@@ -30,7 +30,7 @@ use crate::{
 
 /// Drive a `str`-sourced lexer to completion, collecting every result.
 fn lex_all(src: &str) -> Vec<Result<SyntacticToken<&str>, SyntacticLexerErrors>> {
-  let mut lexer = Steps::<SyntacticLexer>::new(src);
+  let mut lexer = Steps::<SyntacticLexer<'_>>::new(src);
   let mut out = Vec::new();
   while let Some(tok) = lexer.lex() {
     out.push(tok);

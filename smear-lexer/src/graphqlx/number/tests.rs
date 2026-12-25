@@ -288,10 +288,10 @@ fn a_char_body_is_refused_as_a_string_body_is() {
     r"\q",
   ] {
     let (string, character) = (format!("\"{body}\""), format!("'{body}'"));
-    let refused = first_refusal(Steps::<SyntacticLexer>::new(&string));
+    let refused = first_refusal(Steps::<SyntacticLexer<'_>>::new(&string));
     assert!(refused.is_some(), "{string:?} is refused");
     assert_eq!(
-      first_refusal(Steps::<SyntacticLexer>::new(&character)),
+      first_refusal(Steps::<SyntacticLexer<'_>>::new(&character)),
       refused,
       "{character:?}"
     );
@@ -301,8 +301,8 @@ fn a_char_body_is_refused_as_a_string_body_is() {
       "{character:?} as bytes"
     );
     assert_eq!(
-      first_refusal(Steps::<LosslessLexer>::new(&character)),
-      first_refusal(Steps::<LosslessLexer>::new(&string)),
+      first_refusal(Steps::<LosslessLexer<'_>>::new(&character)),
+      first_refusal(Steps::<LosslessLexer<'_>>::new(&string)),
       "{character:?}, lossless"
     );
     assert_eq!(
@@ -323,13 +323,13 @@ fn a_raw_control_character_gets_a_strings_verdict() {
 
   for ch in ('\0'..='\u{1f}').chain('\u{7f}'..='\u{9f}') {
     let string = format!("\"{ch}\"");
-    let accepted = Steps::<SyntacticLexer>::new(&string)
+    let accepted = Steps::<SyntacticLexer<'_>>::new(&string)
       .lex()
       .is_some_and(|item| item.is_ok());
     assert_eq!(accepted, !matches!(ch, '\n' | '\r'), "{ch:?} in a string");
 
     let character = format!("'{ch}'");
-    let text = Steps::<SyntacticLexer>::new(&character).lex();
+    let text = Steps::<SyntacticLexer<'_>>::new(&character).lex();
     let bytes = Steps::<SyntacticLexer<'_, [u8]>>::new(character.as_bytes()).lex();
     match (text, bytes) {
       (Some(Ok(SyntacticToken::LitChar(text))), Some(Ok(SyntacticToken::LitChar(bytes)))) => {
@@ -353,7 +353,7 @@ fn a_char_refused_for_its_body_and_itself_reports_both() {
     ("'\\q", 1, LexerErrorData::UnterminatedChar),
     ("'\\q\\z'", 2, LexerErrorData::LongChar),
   ] {
-    let errors = first_refusal(Steps::<SyntacticLexer>::new(text))
+    let errors = first_refusal(Steps::<SyntacticLexer<'_>>::new(text))
       .unwrap_or_else(|| panic!("{text:?} is refused"));
     let [body, own] = errors.as_slice() else {
       panic!("{text:?}: {errors:?}");

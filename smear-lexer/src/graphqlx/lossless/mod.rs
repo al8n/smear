@@ -615,7 +615,7 @@ mod tests {
   /// The token enum is written by two arms of one macro, one for borrowed slices and one for owned
   /// ones, and each arm spells the brace rules itself: a rule changed in one arm only fails here.
   fn assert_brace_counts_over_each_arm(text: &'static str, expected: &[usize]) {
-    assert_brace_counts(Steps::<LosslessLexer>::new(text), expected, "&str");
+    assert_brace_counts(Steps::<LosslessLexer<'_>>::new(text), expected, "&str");
     assert_brace_counts(
       Steps::<LosslessLexer<'_, &[u8]>>::new(text.as_bytes()),
       expected,
@@ -670,7 +670,7 @@ mod tests {
       "1 << 2 >> 3\nPage<Edge<User>>\nBox< <",
     ];
     for row in ROWS {
-      let text = kinds_and_spans(Steps::<LosslessLexer>::new(row));
+      let text = kinds_and_spans(Steps::<LosslessLexer<'_>>::new(row));
       assert!(!text.is_empty(), "{row:?}: the `&str` stream is empty");
       assert_eq!(
         kinds_and_spans(Steps::<LosslessLexer<'_, &[u8]>>::new(row.as_bytes())),
@@ -704,7 +704,7 @@ mod tests {
     let mut entered = LosslessState::default();
     entered.enter_const_block();
     for row in ROWS {
-      let text = kinds_and_spans(Steps::<LosslessLexer>::with_state(row, entered));
+      let text = kinds_and_spans(Steps::<LosslessLexer<'_>>::with_state(row, entered));
       assert!(!text.is_empty(), "{row:?}: the `&str` stream is empty");
       assert_eq!(
         kinds_and_spans(Steps::<LosslessLexer<'_, &[u8]>>::with_state(
@@ -732,7 +732,7 @@ mod tests {
   #[test]
   fn each_arm_lexes_a_sign_alike() {
     const SIGNS: &str = "HOUR-1\nHOUR -1\n- 1\n1e-5\n-.5\n-0x\n-5\n-2.5\n-0xFF\n--5\n-x\n-";
-    let text = kinds_and_spans(Steps::<LosslessLexer>::new(SIGNS));
+    let text = kinds_and_spans(Steps::<LosslessLexer<'_>>::new(SIGNS));
     assert_eq!(text.len(), 30, "the items of the `&str` stream");
     assert_eq!(
       kinds_and_spans(Steps::<LosslessLexer<'_, &[u8]>>::new(SIGNS.as_bytes())),
@@ -763,19 +763,22 @@ mod tests {
     // brace is open. The two `<` are apart, since `<<` is one token, and the space between them is
     // an item of its own.
     assert_brace_counts_over_each_arm("(([[< <", &[0; 7]);
-    let opened = final_state(Steps::<LosslessLexer>::new("(([[< <"));
+    let opened = final_state(Steps::<LosslessLexer<'_>>::new("(([[< <"));
     assert_eq!((opened.brace_depth(), opened.depth()), (0, 6));
 
     // `<<` is one item, a shift, and opens nothing.
     assert_brace_counts_over_each_arm("<<", &[0]);
-    assert_eq!(final_state(Steps::<LosslessLexer>::new("<<")).depth(), 0);
+    assert_eq!(
+      final_state(Steps::<LosslessLexer<'_>>::new("<<")).depth(),
+      0
+    );
 
     // Their closers with nothing open.
     assert_brace_counts_over_each_arm("))]]>>", &[0; 6]);
 
     // And a closer of another pair behind an open brace: the tally is pair-blind and comes back
     // to zero, while the brace is still open.
-    let crossed = final_state(Steps::<LosslessLexer>::new("{)"));
+    let crossed = final_state(Steps::<LosslessLexer<'_>>::new("{)"));
     assert_eq!((crossed.brace_depth(), crossed.depth()), (1, 0));
   }
 
@@ -790,7 +793,7 @@ mod tests {
     // One real `{`, then a `}` in a string, a `{` in a block string and both in a comment: seven
     // items, and the count is the one real brace's after every one of them.
     assert_brace_counts(
-      Steps::<LosslessLexer>::new("{ \"}\" \"\"\"{\"\"\" # } {"),
+      Steps::<LosslessLexer<'_>>::new("{ \"}\" \"\"\"{\"\"\" # } {"),
       &[1; 7],
       "&str",
     );
@@ -805,7 +808,7 @@ mod tests {
   /// so the same place is refused again.
   #[test]
   fn a_refused_opener_is_not_counted() {
-    let mut lexer = Steps::<LosslessLexer>::with_state(
+    let mut lexer = Steps::<LosslessLexer<'_>>::with_state(
       "{{",
       LosslessState::new(LosslessLimits::with_max_nesting_depth(1)),
     );
@@ -821,7 +824,7 @@ mod tests {
   fn restoring_a_saved_state_restores_the_brace_count() {
     const TEXT: &str = "{a{b}c{{d}";
 
-    let mut whole = Steps::<LosslessLexer>::new(TEXT);
+    let mut whole = Steps::<LosslessLexer<'_>>::new(TEXT);
     for _ in 0..4 {
       assert!(matches!(whole.lex(), Some(Ok(_))));
     }
@@ -830,7 +833,7 @@ mod tests {
     let through = final_state(whole);
 
     // What a rewind does: a second lexer over the rest of the text, seeded with the saved state.
-    let resumed = final_state(Steps::<LosslessLexer>::with_state(&TEXT[at..], saved));
+    let resumed = final_state(Steps::<LosslessLexer<'_>>::with_state(&TEXT[at..], saved));
     assert_eq!(resumed.brace_depth(), through.brace_depth());
     assert_eq!(through.brace_depth(), 2, "four openers and two closers");
   }

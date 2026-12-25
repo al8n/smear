@@ -46,12 +46,18 @@ macro_rules! items {
 /// and the lossless one, each over the text and over its bytes.
 fn every_lexer(src: &str) -> [(&'static str, Vec<Item>); 4] {
   [
-    ("syntactic text", items!(Steps::<SyntacticLexer>::new(src))),
+    (
+      "syntactic text",
+      items!(Steps::<SyntacticLexer<'_>>::new(src)),
+    ),
     (
       "syntactic bytes",
       items!(Steps::<SyntacticLexer<'_, [u8]>>::new(src.as_bytes())),
     ),
-    ("lossless text", items!(Steps::<LosslessLexer>::new(src))),
+    (
+      "lossless text",
+      items!(Steps::<LosslessLexer<'_>>::new(src)),
+    ),
     (
       "lossless bytes",
       items!(Steps::<LosslessLexer<'_, &[u8]>>::new(src.as_bytes())),
@@ -238,7 +244,7 @@ fn every_first_record(src: &str) -> [(&'static str, Record); 4] {
   [
     (
       "syntactic text",
-      first_record!(Steps::<SyntacticLexer>::new(src)),
+      first_record!(Steps::<SyntacticLexer<'_>>::new(src)),
     ),
     (
       "syntactic bytes",
@@ -246,7 +252,7 @@ fn every_first_record(src: &str) -> [(&'static str, Record); 4] {
     ),
     (
       "lossless text",
-      first_record!(Steps::<LosslessLexer>::new(src)),
+      first_record!(Steps::<LosslessLexer<'_>>::new(src)),
     ),
     (
       "lossless bytes",

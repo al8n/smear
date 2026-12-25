@@ -128,7 +128,7 @@ fn lex_one(src: &str) -> LosslessToken<&str> {
 
 /// [`lex_one`] from `state`.
 fn lex_one_from(src: &str, state: LosslessState) -> LosslessToken<&str> {
-  let mut tokens = Tokens::<LosslessLexer>::resume(src, 0, state);
+  let mut tokens = Tokens::<LosslessLexer<'_>>::resume(src, 0, state);
   let Some(Lexed::Token(token)) = tokens.next().map(|item| item.data) else {
     panic!("`{src}` must lex as a token");
   };

@@ -26,7 +26,7 @@ pub type GraphqlItem<'a> = Lexed<'a, graphql_lexer::SyntacticToken<&'a str>>;
 /// The items of GraphQL's syntactic lexer over `source`.
 #[inline]
 pub fn graphql_items(source: &str) -> impl Iterator<Item = GraphqlItem<'_>> {
-  Tokens::<graphql_lexer::SyntacticLexer>::new(source).map(|item| item.data)
+  Tokens::<graphql_lexer::SyntacticLexer<'_>>::new(source).map(|item| item.data)
 }
 
 /// An item of GraphQLx's syntactic lexer over a `str`: a token, or the errors of one lexeme.
@@ -35,5 +35,5 @@ pub type GraphqlxItem<'a> = Lexed<'a, graphqlx_lexer::SyntacticToken<&'a str>>;
 /// The items of GraphQLx's syntactic lexer over `source`.
 #[inline]
 pub fn graphqlx_items(source: &str) -> impl Iterator<Item = GraphqlxItem<'_>> {
-  Tokens::<graphqlx_lexer::SyntacticLexer>::new(source).map(|item| item.data)
+  Tokens::<graphqlx_lexer::SyntacticLexer<'_>>::new(source).map(|item| item.data)
 }
