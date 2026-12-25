@@ -135,10 +135,13 @@ fn error_data_variant_census() {
     // to the lossless keying while this census is written over the syntactic one.
     TerminalEndOfInput => GraphqlError::<&str>::terminal_end_of_input(span).into_data(),
 
-    // The two limits that a parse may meet. A lossless door and `From<Halt>` make them so.
+    // The two limits that a parse may meet, and memory that is refused to it. A lossless door and
+    // `From<Halt>` make them so.
     NestingLimitExceeded => GraphqlError::<&str>::nesting_limit_exceeded(span).into_data(),
 
     TokenBudgetExhausted => GraphqlError::<&str>::token_budget_exhausted(span).into_data(),
+
+    OutOfMemory => GraphqlError::<&str>::out_of_memory(span).into_data(),
 
     // Not a constructor: the producer is the lexer-batch conversion, which keeps a non-empty
     // batch's first kind. It is the only door that reaches this variant.

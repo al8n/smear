@@ -486,7 +486,7 @@ ADDED = {
     "Limits": r"\bLimits::DEFAULT\b",
     "parse::parse_with": r"(?<!::)\bparse_with::<",
 }
-LAYER = {"smear_lexer": "crate::tk", "smear": "smear::lexer::tk"}
+LEXER = {"smear_lexer": "crate", "smear": "smear::lexer"}
 
 
 def leaves(tree, prefix=""):
@@ -625,20 +625,20 @@ def imports(old, new, needs, crate):
                 continue
             elif name in MOVED and "tokora::" in path and needs.any():
                 if f"{name}::" not in here:
-                    path = f"{layer(crate)}::{name}"
+                    path = f"tokora::{name}"
             elif name == "Verbose" and "tokora::" in path and needs.collects:
                 if not three_types("Verbose", here):
-                    path = f"{layer(crate)}::{name}"
+                    path = f"tokora::{name}"
             now.kept.append(path)
 
     text, before = without_uses(code), without_uses(blanked(old))
     for name, spelled in ADDED.items():
         if len(re.findall(spelled, text)) > len(re.findall(spelled, before)):
             for found in re.finditer(spelled, text):
-                bring(f"{layer(crate)}::{name}", found.start(), declared, needs, crate)
+                bring(f"tokora::{name}", found.start(), declared, needs, crate)
     for dialect in needs.dialects:
         module = f"{parser(crate)}::{dialect.module}::syntactic"
-        lexer = f"{layer(crate).removesuffix('::tk')}::{dialect.module}::syntactic"
+        lexer = f"{LEXER.get(crate, 'smear_lexer')}::{dialect.module}::syntactic"
         for name, path in [(dialect.context, module), ("SyntacticToken", lexer)]:
             if dialect.context in words(text) and name not in words(before):
                 for found in re.finditer(rf"\b{name}\b", text):
@@ -701,10 +701,6 @@ def bring(path, at, declared, needs, crate):
         holding[0].kept.append(path)
     else:
         needs.notes.append(f"import `{path}`")
-
-
-def layer(crate):
-    return LAYER.get(crate, "smear_lexer::tk")
 
 
 def parser(crate):

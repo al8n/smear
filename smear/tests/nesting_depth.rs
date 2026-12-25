@@ -3951,7 +3951,7 @@ fn tokoras_own_descent_trip_lands_terminal_in_both_dialects() {
   use smear::parser::{
     graphql::lossless::GraphqlLosslessErrors, graphqlx::lossless::GraphqlxLosslessErrors,
   };
-  use tokora::{Halt, error::MaybeTerminal};
+  use tokora::Halt;
 
   let mut cells = 0usize;
 

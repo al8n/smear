@@ -1,4 +1,4 @@
-//! The `MaybeTerminal` arm census: which errors end the parse.
+//! The `is_terminal` arm census: which errors end the parse.
 
 use smear_lexer::{
   SyntaxErrorKind,
@@ -8,9 +8,7 @@ use smear_lexer::{
     syntactic::{SyntacticLimits, SyntacticTokenKind},
   },
 };
-use tokora::{
-  Failure, Limits, PResult, ParserContext, SimpleSpan as Span, Verbose, error::MaybeTerminal, parse,
-};
+use tokora::{Failure, Limits, PResult, ParserContext, SimpleSpan as Span, Verbose, parse};
 
 use crate::graphql::{
   GraphQL,
@@ -55,7 +53,7 @@ type Errs = Errors<&'static str, SyntacticTokenKind, char, Expectation, StateErr
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StateErr;
 
-/// Every arm of [`ErrorData`]'s [`MaybeTerminal`] impl, asserted at the value rather than through
+/// Every arm of [`ErrorData::is_terminal`], asserted at the value rather than through
 /// a parse.
 ///
 /// # Why this is not an end-to-end cell
@@ -78,6 +76,10 @@ fn the_terminal_arms_answer_for_every_variant() {
     "the constructor that a door reaches the variant through must agree with the arm"
   );
 
+  assert!(
+    Data::OutOfMemory.is_terminal(),
+    "memory that is refused is not given for more input"
+  );
   assert!(
     Data::TokenBudgetExhausted.is_terminal(),
     "a budget of items that is spent is never cleared by more input: going back gives nothing back"
@@ -161,7 +163,7 @@ fn the_terminal_arms_answer_for_every_variant() {
 ///
 /// # Why the census above cannot ask this, and why nothing that parses can either
 ///
-/// [`ErrorData`]'s arms are what the census covers. Two more [`MaybeTerminal`] impls sit above
+/// [`ErrorData`]'s arms are what the census covers. Two more `is_terminal`s sit above
 /// them — [`Error`]'s delegation and [`Errors`]'s fold — and each is hand-written per dialect,
 /// with its own way of being wrong. The fold's is `all` where it says `any`, and **no end-to-end
 /// cell can see that one.** Every conversion `lossless_error_impls!` generates ends in

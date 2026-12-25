@@ -260,21 +260,22 @@ def imports(text, dialect):
         layer.append("cst::EventMark")
     if re.search(r"\bTok<'inp", code):
         layer.append("input::Tok")
-    layer = f"tk::{{{', '.join(layer)}}}"
+    layer = f"use tokora::{{{', '.join(layer)}}};\n" if layer else ""
 
     def shared(found):
         names = [part.strip() for part in split(found[1] or found[2])]
         names = [
             part
             for part in names
-            if part != "lossless_production" and not part.startswith(("depth::", "tk::"))
+            if part != "lossless_production" and not part.startswith("depth::")
         ]
-        return f"use crate::lossless::{{{', '.join(names + [layer])}}};\n"
+        kept = f"use crate::lossless::{{{', '.join(names)}}};\n" if names else ""
+        return kept + layer
 
     pattern = re.compile(r"^use crate::lossless::(?:\{([^;]*)\}|(lossless_\w+));\n", re.M)
     text, found = pattern.subn(shared, text, count=1)
     if not found and "PResult" in code:
-        text = text.replace("use super::{", f"use crate::lossless::{layer};\n\nuse super::{{", 1)
+        text = text.replace("use super::{", f"{layer}\nuse super::{{", 1)
     return text
 
 

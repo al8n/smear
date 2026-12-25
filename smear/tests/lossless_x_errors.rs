@@ -28,9 +28,7 @@ use smear::parser::{
 };
 use tokora::{
   SimpleSpan,
-  error::{
-    MaybeTerminal, UnclosedAngle, UnclosedBrace, UnclosedBracket, UnclosedParen, UnexpectedEot,
-  },
+  error::{UnclosedAngle, UnclosedBrace, UnclosedBracket, UnclosedParen, UnexpectedEot},
 };
 
 type Errs = GraphqlxLosslessErrors<&'static str>;
@@ -145,7 +143,7 @@ fn an_undeclared_pair_reaches_the_catch_all_and_still_produces_an_error() {
 /// scanner stop**, told apart by [`UnexpectedEnd::is_terminal`](tokora::error::UnexpectedEnd) and
 /// by nothing else — the offset is the same on both. Each layer routes on the flag in its own
 /// hand-written impl, so "the two layers agree" is now two claims and the second one is the one a
-/// dialect can lose silently: a `MaybeTerminal` answer that differs between layers is a document
+/// dialect can lose silently: an `is_terminal` answer that differs between layers is a document
 /// root that resynchronises in one of them and stops in the other, on the same input.
 #[test]
 fn the_two_layers_agree_on_what_end_of_input_reports() {
@@ -166,7 +164,7 @@ fn the_two_layers_agree_on_what_end_of_input_reports() {
         error.data()
       );
       assert!(
-        MaybeTerminal::is_terminal(error),
+        error.is_terminal(),
         "the {} layer built the variant and then answered `false` for it",
         $layer
       );
@@ -228,8 +226,8 @@ fn the_two_layers_agree_on_what_end_of_input_reports() {
 
   // The control the marked half needs: an unmarked value must stay recoverable in BOTH layers, or
   // the routing above was a blanket rewrite rather than a split.
-  assert!(!MaybeTerminal::is_terminal(&lossless));
-  assert!(!MaybeTerminal::is_terminal(&syntactic));
+  assert!(!lossless.is_terminal());
+  assert!(!syntactic.is_terminal());
 }
 
 /// A declined `expect` reports the kind it found and the expectation the dialect spells for it.

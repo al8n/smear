@@ -17,9 +17,9 @@ use tokora::{
   Halt, SimpleSpan as Span,
   diagnostic::{Code, Diagnose, Label, Location, PathSegment, Severity},
   error::{
-    FullContainer, MaybeTerminal, MissingSyntax, MissingToken, NonAssociativeChain, PrattStackFull,
-    SeparatedError, TooFew, TooMany, Unclosed as TokoraUnclosed, UnexpectedEoLhs, UnexpectedEoRhs,
-    UnexpectedEot, UnexpectedToken as TokUnexpectedToken,
+    FullContainer, MissingSyntax, MissingToken, NonAssociativeChain, SeparatedError, TooFew,
+    TooMany, Unclosed as TokoraUnclosed, UnexpectedEoLhs, UnexpectedEoRhs, UnexpectedEot,
+    UnexpectedToken as TokUnexpectedToken,
   },
   problem::{Edge, MissingSeparator, Position, UnexpectedSeparator},
   utils::Expected,
@@ -351,6 +351,14 @@ pub enum ErrorData<S, T, Char = char, Exp = Expectation, StateError = ()> {
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
   TokenBudgetExhausted,
+  /// The allocator that the parse takes its memory from had none left, so it stopped reading.
+  ///
+  /// Nothing is wrong with the text up to there. Over the heap of the program this is rare: most
+  /// allocators end the program first.
+  #[from(skip)]
+  #[unwrap(ignore)]
+  #[try_unwrap(ignore)]
+  OutOfMemory,
   /// A path that starts with `::`, where only a root or a name may: `::` joins two segments and
   /// roots none.
   ///
@@ -369,24 +377,24 @@ pub enum ErrorData<S, T, Char = char, Exp = Expectation, StateError = ()> {
   Source(core::marker::PhantomData<S>),
 }
 
-/// Which of these errors **end the parse** rather than being something to recover from.
-///
-/// GraphQL's twin carries the reasoning and the rule each arm came from. This dialect's variant
-/// set is narrower and every arm is the same ruling:
-/// [`NestingLimitExceeded`](Self::NestingLimitExceeded),
-/// [`TokenBudgetExhausted`](Self::TokenBudgetExhausted) and
-/// [`TerminalEndOfInput`](Self::TerminalEndOfInput) are always terminal, and
-/// [`Lexer`](Self::Lexer) is terminal when it holds a `State` refusal. That arm answers only for the
-/// keying that can hold the batch; the syntactic container pins `StateError = ()`, so its
-/// `From<LexerErrors>` reads the same `State` variant and routes to
-/// [`TerminalEndOfInput`](Self::TerminalEndOfInput) instead.
-///
-/// GraphQLx has **no `EndOfInput` variant**, deliberately (see
-/// [`Error::unexpected_end_of_input`]): a genuine end of input arrives as `UnexpectedToken` with
-/// no found token, which is affirmatively a grammar rejection. The conversions route a stop, which
-/// tokora tells apart from it, to the variant of its own.
-impl<S, T, Char, Exp, StateError> MaybeTerminal for ErrorData<S, T, Char, Exp, StateError> {
-  fn is_terminal(&self) -> bool {
+impl<S, T, Char, Exp, StateError> ErrorData<S, T, Char, Exp, StateError> {
+  /// Which of these errors **end the parse** rather than being something to recover from.
+  ///
+  /// GraphQL's twin carries the reasoning and the rule each arm came from. This dialect's variant
+  /// set is narrower and every arm is the same ruling:
+  /// [`NestingLimitExceeded`](Self::NestingLimitExceeded),
+  /// [`TokenBudgetExhausted`](Self::TokenBudgetExhausted), [`OutOfMemory`](Self::OutOfMemory) and
+  /// [`TerminalEndOfInput`](Self::TerminalEndOfInput) are always terminal, and
+  /// [`Lexer`](Self::Lexer) is terminal when it holds a `State` refusal. That arm answers only for the
+  /// keying that can hold the batch; the syntactic container pins `StateError = ()`, so its
+  /// `From<LexerErrors>` reads the same `State` variant and routes to
+  /// [`TerminalEndOfInput`](Self::TerminalEndOfInput) instead.
+  ///
+  /// GraphQLx has **no `EndOfInput` variant**, deliberately (see
+  /// [`Error::unexpected_end_of_input`]): a genuine end of input arrives as `UnexpectedToken` with
+  /// no found token, which is affirmatively a grammar rejection. The conversions route a stop, which
+  /// tokora tells apart from it, to the variant of its own.
+  pub fn is_terminal(&self) -> bool {
     // Wildcard-free ON PURPOSE: a variant added without an arm is an `E0004` here.
     match self {
       Self::Lexer(errors) => errors
@@ -396,6 +404,7 @@ impl<S, T, Char, Exp, StateError> MaybeTerminal for ErrorData<S, T, Char, Exp, S
       // A budget the input has already refused against is never cleared by more input: the tally
       // is monotone, no `Checkpoint` carries it and no public mutator lowers it.
       Self::TokenBudgetExhausted => true,
+      Self::OutOfMemory => true,
       // Neither is a scanner stop, and this arm is what stops the conversion's routing from being
       // discarded one layer later.
       Self::TerminalEndOfInput => true,
@@ -409,17 +418,18 @@ impl<S, T, Char, Exp, StateError> MaybeTerminal for ErrorData<S, T, Char, Exp, S
   }
 }
 
-/// Delegated to the payload: the span says where, not whether.
-impl<S, T, Char, Exp, StateError> MaybeTerminal for Error<S, T, Char, Exp, StateError> {
-  fn is_terminal(&self) -> bool {
+impl<S, T, Char, Exp, StateError> Error<S, T, Char, Exp, StateError> {
+  /// Whether the parse ended with this error, as [`ErrorData::is_terminal`] says.
+  #[inline]
+  pub fn is_terminal(&self) -> bool {
     self.data.is_terminal()
   }
 }
 
-/// `any`, because a container ends the parse if anything in it does.
-impl<S, T, Char, Exp, StateError> MaybeTerminal for Errors<S, T, Char, Exp, StateError> {
-  fn is_terminal(&self) -> bool {
-    self.0.iter().any(MaybeTerminal::is_terminal)
+impl<S, T, Char, Exp, StateError> Errors<S, T, Char, Exp, StateError> {
+  /// Whether the parse ended with one of these errors.
+  pub fn is_terminal(&self) -> bool {
+    self.0.iter().any(Error::is_terminal)
   }
 }
 
@@ -468,6 +478,14 @@ impl<S, T, Char, Exp, StateError> Error<S, T, Char, Exp, StateError> {
   #[inline]
   pub const fn token_budget_exhausted(span: Span) -> Self {
     Self::new(span, ErrorData::TokenBudgetExhausted)
+  }
+
+  /// Creates the error of a parse whose allocator had no memory left.
+  ///
+  /// `span` is empty and sits where the parse stopped.
+  #[inline]
+  pub const fn out_of_memory(span: Span) -> Self {
+    Self::new(span, ErrorData::OutOfMemory)
   }
 
   /// Creates the end-of-input error that stands in for a **terminal scanner stop** — smear issue
@@ -571,6 +589,7 @@ impl<S, T, Char, Exp, StateError> ErrorData<S, T, Char, Exp, StateError> {
       Self::TerminalEndOfInput => SyntaxErrorKind::ResourceLimit,
       Self::NestingLimitExceeded => SyntaxErrorKind::NestingLimit,
       Self::TokenBudgetExhausted => SyntaxErrorKind::TokenBudget,
+      Self::OutOfMemory => SyntaxErrorKind::OutOfMemory,
       Self::Other(_) | Self::Source(_) => SyntaxErrorKind::InvalidSyntax,
     }
   }
@@ -639,6 +658,7 @@ where
       ErrorData::TerminalEndOfInput => f.write_str(SyntaxErrorKind::ResourceLimit.message()),
       ErrorData::NestingLimitExceeded => f.write_str(SyntaxErrorKind::NestingLimit.message()),
       ErrorData::TokenBudgetExhausted => f.write_str(SyntaxErrorKind::TokenBudget.message()),
+      ErrorData::OutOfMemory => f.write_str(SyntaxErrorKind::OutOfMemory.message()),
       ErrorData::Other(text) => f.write_str(text),
       ErrorData::Source(_) => f.write_str(SyntaxErrorKind::InvalidSyntax.message()),
     }
@@ -1011,14 +1031,6 @@ impl<S, Lang: ?Sized> From<NonAssociativeChain<usize, Lang>> for GraphqlxError<S
   }
 }
 
-impl<S, Lang: ?Sized> From<PrattStackFull<usize, Lang>> for GraphqlxError<S> {
-  #[inline]
-  fn from(err: PrattStackFull<usize, Lang>) -> Self {
-    let offset = err.offset();
-    GraphqlxError::terminal_end_of_input(Span::new(offset, offset))
-  }
-}
-
 /// An operand the expression driver found missing at `offset`: the end of input that stands in
 /// for a scanner's stop where `terminal` holds, and otherwise a refusal against a constant value.
 #[inline]
@@ -1056,9 +1068,9 @@ impl<S, Delimiter, Lang: ?Sized> From<TokoraUnclosed<Delimiter, Span, Lang>> for
 // with is a `Failure`, which keeps a stop apart from an error of the text.
 //
 // `TerminalEndOfInput` is the word for whatever ended the reading and no further text clears: a
-// limit of the lexer's, whose own error went to the emitter, a budget of items, memory that was
-// refused, a parse that does not advance or that the caller stopped. A budget of levels has a variant
-// of its own. Only a source that is not whole goes on with more text, so it ends here as any short
+// limit of the lexer's, whose own error went to the emitter, a budget of items, a parse that does not
+// advance or that the caller stopped. A budget of levels and memory that was refused have a variant of
+// their own. Only a source that is not whole goes on with more text, so it ends here as any short
 // document does.
 impl<S> From<Halt<usize>> for GraphqlxError<S> {
   #[inline]
@@ -1068,6 +1080,7 @@ impl<S> From<Halt<usize>> for GraphqlxError<S> {
     match halt {
       Halt::Incomplete { .. } => GraphqlxError::unexpected_end_of_input(span),
       Halt::Depth { .. } => GraphqlxError::nesting_limit_exceeded(span),
+      Halt::Memory { .. } => GraphqlxError::out_of_memory(span),
       _ => GraphqlxError::terminal_end_of_input(span),
     }
   }
@@ -1078,7 +1091,7 @@ impl<S> From<Halt<usize>> for GraphqlxError<S> {
 // This is the conversion tokora reaches when an emitter **rejects** a lexer diagnostic: the scan
 // propagates the emitter's own error, built from the lexer error, and no `UnexpectedEnd` is
 // constructed anywhere on that path — so nothing is marked and there is nothing for the
-// end-of-input routing above to keep. Landing the whole batch on `Other`, whose `MaybeTerminal`
+// end-of-input routing above to keep. Landing the whole batch on `Other`, whose `is_terminal`
 // arm is unconditionally `false`, therefore made a rejecting host's `Errors::is_terminal()` answer
 // `false` on a tripped `smear_lexer::limits` budget.
 //
@@ -1156,7 +1169,6 @@ list_from! {
   [Lang: ?Sized,] UnexpectedEoLhs<usize, Lang>;
   [Lang: ?Sized,] UnexpectedEoRhs<usize, Lang>;
   [Lang: ?Sized,] NonAssociativeChain<usize, Lang>;
-  [Lang: ?Sized,] PrattStackFull<usize, Lang>;
   [Delimiter, Lang: ?Sized,] TokoraUnclosed<Delimiter, Span, Lang>;
   [] Halt<usize>;
   [Char, StateError,] LexerErrors<Char, StateError>;

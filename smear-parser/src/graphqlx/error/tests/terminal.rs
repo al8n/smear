@@ -1,7 +1,7 @@
-//! The `MaybeTerminal` arm census: which errors end the parse.
+//! The `is_terminal` arm census: which errors end the parse.
 //!
 //! GraphQL's sibling is `graphql/error/tests/terminal.rs`, and the two exist as a **pair on
-//! purpose**. The `MaybeTerminal` impls are hand-written per dialect over disjoint variant sets,
+//! purpose**. The `is_terminal`s are hand-written per dialect over disjoint variant sets,
 //! so they are two implementations of one ruling rather than one implementation reached twice —
 //! the shape where a repair lands in one file and dies there. This branch was caught by planting
 //! three times on that axis; the third catch was this census existing only for GraphQL, with the
@@ -27,9 +27,7 @@ use smear_lexer::{
   },
   limits::SyntacticLimits,
 };
-use tokora::{
-  Failure, Limits, PResult, ParserContext, SimpleSpan as Span, Verbose, error::MaybeTerminal, parse,
-};
+use tokora::{Failure, Limits, PResult, ParserContext, SimpleSpan as Span, Verbose, parse};
 
 use crate::graphqlx::{
   GraphQLx,
@@ -72,7 +70,7 @@ type Data = ErrorData<&'static str, SyntacticTokenKind, char, Expectation, State
 type Err = Error<&'static str, SyntacticTokenKind, char, Expectation, StateErr>;
 type Errs = Errors<&'static str, SyntacticTokenKind, char, Expectation, StateErr>;
 
-/// Every variant of [`ErrorData`] answers [`MaybeTerminal::is_terminal`], and answers what this
+/// Every variant of [`ErrorData`] answers [`is_terminal`](ErrorData::is_terminal), and answers what this
 /// list says.
 ///
 /// # Two properties, one list, and the second is why this is a census rather than a few asserts
@@ -153,6 +151,9 @@ fn the_terminal_arms_answer_for_every_variant() {
     // rollback, no public mutator lowers it, and it is the only thing a refused document reports.
     TokenBudgetExhausted => [(Err::token_budget_exhausted(span).into_data(), true)],
 
+    // Always: memory that is refused is not given for more input.
+    OutOfMemory => [(Err::out_of_memory(span).into_data(), true)],
+
     // Always: an end of input that stands in for a scanner stop is a stop, and no input clears a
     // tripped limit — smear issue #177. Through the constructor both `From<UnexpectedEot>` impls
     // route to when tokora's mark is set, so the conversion and the arm cannot disagree.
@@ -179,7 +180,7 @@ fn the_terminal_arms_answer_for_every_variant() {
 ///
 /// # Why the census above cannot ask this, and why nothing that parses can either
 ///
-/// [`ErrorData`]'s arms are what the census covers. Two more [`MaybeTerminal`] impls sit above
+/// [`ErrorData`]'s arms are what the census covers. Two more `is_terminal`s sit above
 /// them — [`Error`]'s delegation and [`Errors`]'s fold — and each is hand-written per dialect,
 /// with its own way of being wrong. The fold's is `all` where it says `any`, and **no end-to-end
 /// cell can see that one.** Every conversion `lossless_error_impls!` generates ends in

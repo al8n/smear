@@ -137,7 +137,7 @@ mod graphql {
       syntactic::document,
     },
   };
-  use tokora::error::{MaybeTerminal, UnexpectedToken as TokUnexpectedToken};
+  use tokora::{Halt, error::UnexpectedToken as TokUnexpectedToken};
 
   use super::{Message, check, names_a_position};
 
@@ -402,6 +402,12 @@ mod graphql {
       SyntaxErrorKind::TokenBudget,
       Message::Exact("token budget exhausted"),
     );
+    check(
+      &GraphqlError::<&str>::from(Halt::memory(span.start())),
+      "memory that is refused",
+      SyntaxErrorKind::OutOfMemory,
+      Message::Exact("out of memory"),
+    );
 
     let empty = GraphqlErrors::<&str>::from(LexerErrors::<char, ()>::default());
     check(
@@ -598,7 +604,8 @@ mod graphqlx {
       syntactic::{self, document},
     },
   };
-  use tokora::error::MaybeTerminal;
+
+  use tokora::Halt;
 
   use super::{Message, check};
 
@@ -797,6 +804,12 @@ mod graphqlx {
       "a durable token-budget refusal",
       SyntaxErrorKind::TokenBudget,
       Message::Exact("token budget exhausted"),
+    );
+    check(
+      &GraphqlxError::<&str>::from(Halt::memory(span.start())),
+      "memory that is refused",
+      SyntaxErrorKind::OutOfMemory,
+      Message::Exact("out of memory"),
     );
 
     let empty = GraphqlxErrors::<&str>::from(LexerErrors::<char, ()>::default());

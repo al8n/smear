@@ -25,7 +25,10 @@ All notable changes to Smear are documented in this file.
     `Limits`, handed to the input.
   - The functions of `value::materialized` have one type argument less: `value::<_, i64>`.
   - `GraphqlErrors` and `GraphqlxErrors` convert from each problem that tokora's parsers find by a
-    `From` impl of its own, `Unclosed` and a stop, `Halt`, among them.
+    `From` impl of its own, `Unclosed` and a stop, `Halt`, among them. `PrattStackFull` is one of
+    those stops now.
+  - **`is_terminal`** is a method of the errors themselves, of both dialects' `ErrorData`, `Error` and
+    `Errors`. tokora's trait `MaybeTerminal`, which had it, is gone.
   - To parse GraphQLx takes less than half of the cycles that it took.
 - `smear-parser`!: the lossless layers of both dialects stand on tokora's new input as well.
   - **What a text gives is as it was,** its tree, its diagnostics and their order. In GraphQL a list on
@@ -72,7 +75,7 @@ All notable changes to Smear are documented in this file.
   - **`syntactic::parse_in(production, source, limits, alloc)`** gives such a tree, in both dialects.
     What the parse needs beside it comes from `alloc` too, and where that refuses, the parse stops with
     `Halt::Memory`, apart from an error of the text by its type. `parse` and `parse_with` stay over
-    `Global`.
+    `Global`. As an error such a stop is `ErrorData::OutOfMemory`, `smear::syntax::out-of-memory`.
   - **`A` stands in front of the parameters whose defaults lie in it:** a type of the caller's own is
     the third argument of `graphql::ast::Document`, and the fourth of GraphQLx's. An own container is
     `List<S, Global, Own>`. In GraphQLx the aliases of paths, generics, `where` clauses and

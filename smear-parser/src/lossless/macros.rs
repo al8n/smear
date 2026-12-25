@@ -160,7 +160,7 @@ macro_rules! lossless_error_impls {
     /// A stop as an error, for a caller that wants one type for both.
     ///
     /// `TerminalEndOfInput` is whatever ended the reading and no more text mends. The levels and the
-    /// items that a parse may have say so themselves. A source that is not whole ends as a short one.
+    /// items that a parse may have, and its memory, say so themselves. A source that is not whole ends as a short one.
     impl<S> ::core::convert::From<::tokora::Halt<usize>> for $errors<S> {
       #[inline]
       fn from(halt: ::tokora::Halt<usize>) -> Self {
@@ -172,6 +172,7 @@ macro_rules! lossless_error_impls {
           Halt::Incomplete { .. } => $value::unexpected_end_of_input(span),
           Halt::Depth { .. } => $value::nesting_limit_exceeded(span),
           Halt::Budget { .. } => $value::token_budget_exhausted(span),
+          Halt::Memory { .. } => $value::out_of_memory(span),
           _ => $value::terminal_end_of_input(span),
         }
         .into()
@@ -260,6 +261,7 @@ macro_rules! lossless_door {
             ::core::option::Option::None
           }
           Halt::Depth { .. } => ::core::option::Option::Some($value::nesting_limit_exceeded(end)),
+          Halt::Memory { .. } => ::core::option::Option::Some($value::out_of_memory(end)),
           _ => ::core::option::Option::Some($value::terminal_end_of_input(end)),
         },
         _ => ::core::option::Option::None,
@@ -297,7 +299,7 @@ macro_rules! lossless_door {
         let all = ::tokora::SimpleSpan::new(0, src.len());
         lend(&match refusal {
           cst::FinishError::TooDeep { .. } => $value::nesting_limit_exceeded(all),
-          _ => $value::terminal_end_of_input(all),
+          _ => $value::out_of_memory(all),
         });
       }
       if let ::core::option::Option::Some(at) = refused_at {

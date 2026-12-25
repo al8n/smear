@@ -103,7 +103,7 @@ pub fn graphql_parser(
 ///
 /// # What is left, and the two halves it is in
 ///
-/// - **Complete.** All 12 of the enum's variants are named below, so a dependent can reach each
+/// - **Complete.** All 13 of the enum's variants are named below, so a dependent can reach each
 ///   of them by name and a path that stops resolving still fails here. The arm the attribute
 ///   forces returns `None` instead of a tag, so a variant nobody listed is a *reported* failure
 ///   rather than a quiet fall-through into some neighbour's answer. `NestingLimitExceeded` and
@@ -151,6 +151,7 @@ pub fn error_data_variant_tag(
     ErrorData::TerminalEndOfInput => "TerminalEndOfInput",
     ErrorData::NestingLimitExceeded => "NestingLimitExceeded",
     ErrorData::TokenBudgetExhausted => "TokenBudgetExhausted",
+    ErrorData::OutOfMemory => "OutOfMemory",
     ErrorData::Other(_) => "Other",
     // The arm `#[non_exhaustive]` requires, and it must stay a `return None`. A tag here would
     // answer for a variant nobody read, on this arm's authority, and leave the run green while
@@ -233,6 +234,7 @@ pub fn error_data_variant_samples() -> [(
       "TokenBudgetExhausted",
       GraphqlError::token_budget_exhausted(span),
     ),
+    ("OutOfMemory", GraphqlError::out_of_memory(span)),
     // Not a constructor: the lexer-batch conversion is `Lexical`'s one producer, and it keeps a
     // non-empty batch's first kind.
     (

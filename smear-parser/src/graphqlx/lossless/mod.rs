@@ -31,8 +31,8 @@ use smear_lexer::graphqlx::{
 use tokora::{
   SimpleSpan, Source,
   error::{
-    NonAssociativeChain, PrattStackFull, UnclosedAngle, UnclosedBrace, UnclosedBracket,
-    UnclosedParen, UnexpectedEoLhs, UnexpectedEoRhs,
+    NonAssociativeChain, UnclosedAngle, UnclosedBrace, UnclosedBracket, UnclosedParen,
+    UnexpectedEoLhs, UnexpectedEoRhs,
   },
   state::LimitExceeded,
   utils::Expected,
@@ -231,14 +231,6 @@ impl<S, Lang: ?Sized> From<NonAssociativeChain<usize, Lang>> for GraphqlxLossles
       SimpleSpan::new(offset, offset),
     )
     .into()
-  }
-}
-
-impl<S, Lang: ?Sized> From<PrattStackFull<usize, Lang>> for GraphqlxLosslessErrors<S> {
-  #[inline]
-  fn from(err: PrattStackFull<usize, Lang>) -> Self {
-    let offset = err.offset();
-    GraphqlxLosslessErrorValue::terminal_end_of_input(SimpleSpan::new(offset, offset)).into()
   }
 }
 

@@ -154,7 +154,8 @@ where
   type Scratch = <LogosLexer<'inp, T> as tokora::Lexer<'inp>>::Scratch;
   type Span = <LogosLexer<'inp, T> as tokora::Lexer<'inp>>::Span;
 
-  #[inline]
+  // It hands its scan on, so without this a loop over the tokens of a text calls it for each.
+  #[inline(always)]
   fn scan(
     src: &'inp Self::Source,
     at: Self::Offset,
