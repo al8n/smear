@@ -2985,3 +2985,44 @@ fn a_values_path_outlives_the_block() {
     .collect();
   assert_eq!(segments, ["A"]);
 }
+
+/// A directive on `schema` takes type arguments from text, and both layers read them alike.
+#[test]
+fn a_directive_on_the_schema_takes_type_arguments() {
+  let text = "directive @named<T>(name: String!) on SCHEMA\n\
+              schema @named<Page<Product>>(name: \"ProductPage\") { query: Query }\n\
+              type Product { id: ID! }\n\
+              type Page<T> { items: [T!]! }\n\
+              type Query { page: Page<Product> }\n";
+  let analysis = analyze_text(text, &Limits::new());
+  quiet(&analysis);
+  #[cfg(all(feature = "rowan_0_17", feature = "std"))]
+  {
+    use smear::{analysis::graphqlx::analyze_with, parser::graphqlx::Lossless};
+
+    let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+      .with_files([SourceFile::new("schema.graphqlx", text)]);
+    let (lossless, _trees) = analyze_with(
+      &Lossless::new(),
+      &root,
+      &[],
+      &Limits::new(),
+      &Options::new(),
+    );
+    assert_eq!(lossless, analysis);
+  }
+  let model = analysis.model();
+  let [application] = model.schema().applications() else {
+    panic!("not one application of the schema");
+  };
+  let page = model
+    .def(type_def(model, "Query"))
+    .fields()
+    .into_iter()
+    .next();
+  let page = model.member(page.expect("`page`")).ty().expect("a type");
+  assert_eq!(
+    model.application(*application).ty_args(),
+    [model.type_expr(page).ty()]
+  );
+}

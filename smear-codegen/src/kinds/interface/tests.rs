@@ -1301,6 +1301,19 @@ fn each_name_says_what_rust_shows() {
     assert_eq!(value_enums(&parsed(&output).1), [name], "{position}");
   }
 
+  // One scalar by two names is one type, and has one enum.
+  let output = instantiated("type Q { x: G<i32>  y: G<Int> }");
+  assert_eq!(value_enums(&parsed(&output).1), ["GIntValue"]);
+
+  // An alias of the schema's names no enum.
+  let output = instantiated(
+    "type User { a: Int }\ninterface Edge<T> { of: T }\n\
+     type UserEdge = Edge<User>\ntype Q { x: UserEdge }",
+  );
+  assert!(codes(&output).is_empty(), "{:#?}", output.diagnostics());
+  assert_eq!(value_enums(&parsed(&output).1), ["EdgeUserValue"]);
+}
+
 #[test]
 fn two_scalars_of_one_rust_type_have_two() {
   let output = instantiated(
@@ -1504,6 +1517,17 @@ fn two_enums_of_one_name_collide() {
   for part in ["the value enum of `Holder<Int>`", "`HolderIntValue`"] {
     assert!(message.contains(part), "{message}");
   }
+}
+
+#[test]
+fn two_scalars_that_share_a_name_collide() {
+  let output = run(
+    "mod geo { scalar Float @extern(lang: \"rust\", type: \"crate::Float\") }\n\
+     interface Edge<T> { v: T }\ntype Q { x: Edge<f64>  y: Edge<~::geo::Float> }\n",
+  );
+  assert_eq!(codes(&output), ["smear::codegen::name-collision"]);
+  let (.., message) = report(&output, DiagnosticKind::NameCollision);
+  assert!(message.contains("`EdgeFloatValue`"), "{message}");
 }
 
 #[test]
