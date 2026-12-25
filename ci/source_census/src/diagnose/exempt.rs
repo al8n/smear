@@ -459,11 +459,12 @@ pub const EXEMPTIONS: &[Exemption] = &[
     kind: Kind::Tracked,
     element: None,
     issue: Some(126),
-    reason: "Why `cost::measure` refused an operation before execution: estimated complexity \
-             over ceiling, selection depth over ceiling, or introspection disabled. Like \
-             `proto::StartError`, it is a whole-operation request refusal with no single source \
-             span (so `primary()` would need `Location::entire`, which `diagnostic_codes.rs` pins \
-             at one user) and belongs to phase D of al8n/smear#126. Recorded, not accepted.",
+    reason: "Why `cost::measure` refused an operation before execution: estimated ordinary or \
+             introspection complexity over ceiling, selection depth over ceiling, or introspection \
+             disabled. Like `proto::StartError`, it is a whole-operation request refusal with no \
+             single source span (so `primary()` would need `Location::entire`, which \
+             `diagnostic_codes.rs` pins at one user) and belongs to phase D of al8n/smear#126. \
+             Recorded, not accepted.",
   },
   Exemption {
     path: "smear::proto::cost::TooManySlicingArguments",
