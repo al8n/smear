@@ -109,7 +109,7 @@ impl Sizes {
   }
 }
 
-/// Reports each position of an emitted object, input object or union whose type is not written, and
+/// Reports each position of an emitted object, input object, union, constant or alias whose type is not written, and
 /// answers whether there is none: each member with no `@repr(lang: "rust")` of its own, a
 /// union's members, and each type parameter's default. Each answer stays in `sizes`.
 ///
@@ -143,8 +143,12 @@ pub(crate) fn positions_fit(cx: &mut Cx<'_>, outline: &Outline, sizes: &Sizes) -
       .map(|&member| model.member(member))
       .filter(|&member| position_repr(model, member).is_none())
       .filter_map(|member| member.ty())
-      .chain(def.union_members().iter().copied());
-    for position in defaults.chain(members) {
+      .chain(def.union_members().iter().copied())
+      .chain(def.constant().map(|constant| constant.ty()))
+      .chain(def.aliased());
+    let traits = generic_traits(model, def).map(|(at, _)| at);
+    let positions = defaults.chain(members).filter(|_| read);
+    for position in positions.chain(traits) {
       let position = model.type_expr(position);
       if let Some(excess) = sizes.excess(model, position.ty()) {
         cx.report(refusal(excess, position.location()));

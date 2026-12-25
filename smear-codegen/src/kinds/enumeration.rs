@@ -93,7 +93,7 @@ pub(crate) fn ordered_enums(
   // and emitted type parameter defaults (including chained defaults such as `Duo<A = Color, K = A>`
   // where `K` is B-tree-keyed) are not in `Model::instantiations`, so walk them directly.
   for def_id in model.defs() {
-    let Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union) =
+    let Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union | Kind::Alias) =
       outline.in_program(def_id)
     else {
       continue;
@@ -113,6 +113,7 @@ pub(crate) fn ordered_enums(
     }
     let union = def.union_members().iter();
     stack.extend(union.map(|&member| model.type_expr(member).ty()));
+    stack.extend(def.aliased().map(|of| model.type_expr(of).ty()));
     let params: Vec<_> = def.type_params().collect();
     let emit_flags = emitted_default_flags(model, def, sizes);
     // An emitted parameter default only references strictly earlier parameters, so one

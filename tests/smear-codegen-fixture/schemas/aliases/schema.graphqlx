@@ -1,0 +1,43 @@
+use ^::codegen::rust
+
+"The ids of what was found, in order."
+type Ids = [id!]
+
+type Dict<K, V> = HashMap<K, V> where K: MapKey
+
+"One that reads its parameter both ways."
+type Both<T> = HashMap<T, T> where T: MapKey
+
+type Same<T> = T
+
+type Named<V = Int> = Dict<string, V>
+
+type color_map = [Color!]
+
+enum Color {
+  RED
+  GREEN
+}
+
+type User {
+  id: ID!
+}
+
+type Page<T> {
+  first: T!
+  maybe: T
+}
+
+"No field names it."
+type Users = Page<User>
+
+type Q<T> = Page<T>
+
+union Found = Users | Q<Color>
+
+type Query {
+  ids: Ids
+  one: Ids!
+  counts: Dict<string, Int!>!
+  found: Found
+}

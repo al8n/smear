@@ -25,7 +25,7 @@ pub(crate) mod collide;
 pub(crate) mod defined;
 pub(crate) mod methods;
 
-use collide::{HELP_ESCAPE, HELP_MODULE, HELP_PARAM, Scope};
+use collide::{HELP_ALIAS, HELP_ESCAPE, HELP_MODULE, HELP_PARAM, Scope};
 
 /// The trait in the tree's root that answers an object's name, whichever interface is asked. No schema
 /// takes the name: the root holds modules, in snake_case, and the scope marker.
@@ -219,13 +219,18 @@ impl Names {
         continue;
       }
       let def = model.def(id);
+      let help = if kind == Kind::Alias {
+        HELP_ALIAS
+      } else {
+        HELP_ESCAPE
+      };
       let def_name = match rust_attrs.name(Place::Def(id)) {
         Some(override_ident) => Some(SafeIdent::from_override(def.name(), override_ident.clone())),
         None => SafeIdent::as_written(def.name()),
       };
       if elsewhere {
         match def_name {
-          None => collide::no_identifier(cx, def.name(), "definition", def.location(), HELP_ESCAPE),
+          None => collide::no_identifier(cx, def.name(), "definition", def.location(), help),
           Some(safe) => {
             defs.insert(id, safe);
           }
@@ -250,7 +255,7 @@ impl Names {
         continue;
       }
       match def_name {
-        None => collide::no_identifier(cx, def.name(), "definition", def.location(), HELP_ESCAPE),
+        None => collide::no_identifier(cx, def.name(), "definition", def.location(), help),
         Some(safe) => {
           let scope = module_scopes.entry(def.module()).or_default();
           if scope.claim(
@@ -258,7 +263,7 @@ impl Names {
             &safe,
             format!("the definition `{}`", safe.original()),
             def.location(),
-            HELP_ESCAPE,
+            help,
           ) {
             if !is_camel_case(&safe.ident().unraw().to_string()) {
               camel_allows.insert(id);
@@ -686,29 +691,15 @@ fn name_union_members(
       continue;
     }
     for &member in model.def(id).union_members() {
-      let written = model.type_expr(member);
-      match member_name(model, defs, member) {
-        Ok(name) => match SafeIdent::as_written(&name) {
-          Some(safe) => {
-            out.insert(member, safe);
-          }
-          None => collide::no_identifier(cx, &name, "member", written.location(), HELP_ESCAPE),
-        },
-        Err(part) if matches!(model.type_expr(part).kind(), TypeExprKind::List(_)) => {
-          let kind = DiagnosticKind::Unsupported;
-          cx.report(
-            Diagnostic::builder(kind.code(), written.location())
-              .severity(kind.severity())
-              .message(format!(
-                "this release names no variant after a list, here `{}`",
-                spelled(model, part)
-              ))
-              .help("hold the list in a field of an object, and make the object the member")
-              .build(),
-          );
-        }
-        // One that does not resolve, which the mapping reports.
-        Err(_) => {}
+      // One that does not resolve has none, which the mapping reports.
+      let Ok(name) = member_name(model, defs, member) else {
+        continue;
+      };
+      if let Some(safe) = SafeIdent::as_written(&name) {
+        out.insert(member, safe);
+      } else {
+        let at = model.type_expr(member).location();
+        collide::no_identifier(cx, &name, "member", at, HELP_ESCAPE);
       }
     }
   }
@@ -744,7 +735,7 @@ fn member_name(
       TypeExprKind::Named(named) if model.def(named.def()).name() == written => {
         defs.get(&named.def())
       }
-      TypeExprKind::Named(_) | TypeExprKind::Param(_) => None,
+      TypeExprKind::Named(_) | TypeExprKind::Alias(_) | TypeExprKind::Param(_) => None,
       _ => return Err(id),
     };
     let own = own.map(|own| own.ident().unraw().to_string());

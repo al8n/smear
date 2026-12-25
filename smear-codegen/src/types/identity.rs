@@ -67,10 +67,22 @@ impl Identity {
     for def_id in model.defs() {
       let def = model.def(def_id);
       match outline.disposition(def_id) {
-        Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union) => {}
-        // Its getters name the types of its fields.
-        Disposition::Emit(Kind::Interface) if def.type_params().next().is_none() => {}
-        _ => continue,
+        Disposition::Emit(
+          // An interface's getters name the types of its fields.
+          Kind::Object
+          | Kind::InputObject { .. }
+          | Kind::Union
+          | Kind::Constant
+          | Kind::Alias
+          | Kind::Interface,
+        ) => {}
+        // An impl of a marker for its item, or for its Rust type, passes what an entry does.
+        _ => {
+          for (at, of) in generic_traits(model, def) {
+            collector.walk_args(of, tables.trait_args(at));
+          }
+          continue;
+        }
       }
       let emit_flags = crate::types::generics::emitted_default_flags(model, def, tables.sizes());
       // An emitted parameter default only references strictly earlier parameters, so

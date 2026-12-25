@@ -73,6 +73,12 @@ struct Node<'n> {
   members: &'n [MemberId],
   /// A union's members, which are types.
   union: &'n [TypeExprId],
+  /// What it is of a type alias: the type it stands for.
+  aliased: Option<TypeExprId>,
+  /// Whether its item stores something: a trait and a type alias store nothing.
+  stores: bool,
+  /// Whether it passes over a bound and an entry that the run's plan has no trait for.
+  planned: bool,
   /// Which parameters' defaults its item emits.
   emitted: &'n [bool],
   /// What its positions hold in place of an item, as whoever wrote it saw it.
@@ -92,12 +98,15 @@ impl Node<'_> {
       }
       Some((Some(id), model.type_expr(member.ty()?).ty()))
     });
-    let union = self.union.iter().map(move |&member| {
+    let types = self.union.iter().chain(&self.aliased);
+    let types = types.map(move |&member| {
       #[cfg(test)]
       crate::steps::tick();
       (None, model.type_expr(member).ty())
     });
-    members.chain(union)
+    members.chain(types)
+  }
+
   /// Each parameter that a bound of its item is of, which is of the parameter's non-null form.
   fn bounded_params(&self, model: &Model, outline: &Outline) -> impl Iterator<Item = u32> {
     let planned = self.planned;
@@ -255,6 +264,8 @@ impl Generics {
       Disposition::Emit(Kind::InputObject { one_of })
       | Disposition::Extern(Kind::InputObject { one_of }) => Some(one_of),
       Disposition::Emit(Kind::Union) | Disposition::Extern(Kind::Union) => Some(true),
+      Disposition::Emit(Kind::Interface | Kind::Alias)
+      | Disposition::Extern(Kind::Interface | Kind::Alias) => Some(false),
       _ => None,
     };
     // The defaults each generic definition's item emits.
@@ -284,6 +295,9 @@ impl Generics {
         value_enum: value_enum(disposition)?,
         members,
         union: model.def(def).union_members(),
+        aliased: model.def(def).aliased(),
+        stores: !matches!(model.def(def).kind(), DefKind::Interface | DefKind::Alias),
+        planned: by == Reader::Run,
         emitted: &emitted[&def],
         routes: routes.seen_by(if elsewhere { Reader::Shipped } else { by }),
       })
@@ -297,9 +311,13 @@ impl Generics {
       .filter(|node| matches!(outline.disposition(node.def), Disposition::Emit(_)))
       .copied()
       .collect();
+    // What stores nothing is in no table of what an item holds.
+    named.retain(|node| node.stores);
     let program: Vec<Node<'_>> = emitted
       .keys()
       .filter_map(|&def| node(def, Reader::Program))
+      // A type alias's default may key a B-tree.
+      .filter(|node| node.stores || node.aliased.is_some())
       .collect();
     // What others read of a stated package's items, they read from its schema alone, so its own run
     // reads the same. Any other item's form is read from what this run writes.
@@ -337,7 +355,8 @@ impl Generics {
     }
   }
 
-  /// The sorted indices of `def`'s type parameters that carry `vitrina::Nullness<Scope>`.
+  /// The sorted indices of `def`'s type parameters that carry `vitrina::Nullness<Scope>`. A type alias
+  /// carries no bound: its own are those it passes to an item that does, or reads the non-null form of.
   #[inline]
   pub(crate) fn bounded(&self, def: DefId) -> &[u32] {
     self.bounded.get(&def).map_or(&[], Vec::as_slice)
@@ -530,7 +549,7 @@ fn forms(
 
 /// The type parameters of `def` that `tokens` name: each whose name is an identifier of theirs, raw
 /// or not.
-fn named_params(def: Def<'_>, tokens: TokenStream) -> impl Iterator<Item = u32> {
+pub(crate) fn named_params(def: Def<'_>, tokens: TokenStream) -> impl Iterator<Item = u32> {
   let mut names: BTreeSet<String> = BTreeSet::new();
   let mut stack = vec![tokens];
   while let Some(tokens) = stack.pop() {
