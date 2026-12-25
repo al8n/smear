@@ -29,15 +29,11 @@ mod smear_ast {
 
   use super::{Counts, black_box};
 
-  fn executable_document<'inp>(
-    source: &'inp str,
-  ) -> Result<ExecutableDocument<&'inp str>, GraphqlErrors<&'inp str>> {
+  fn executable_document(source: &str) -> Result<ExecutableDocument<&str>, GraphqlErrors<&str>> {
     syntactic::parse(ExecutableDocument::<&str>::graphql, source)
   }
 
-  fn type_system_document<'inp>(
-    source: &'inp str,
-  ) -> Result<TypeSystemDocument<&'inp str>, GraphqlErrors<&'inp str>> {
+  fn type_system_document(source: &str) -> Result<TypeSystemDocument<&str>, GraphqlErrors<&str>> {
     syntactic::parse(TypeSystemDocument::<&str>::graphql, source)
   }
 

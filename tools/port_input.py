@@ -17,7 +17,9 @@ What it does, in this order:
    one parameter with one bound: the dialect's context, which lists all that the clause said. A
    function that takes a production, or runs one in a context of its own, has its types moved.
 3. CALLS. The methods of the input that have another name now, where a header was moved.
-4. IMPORTS. A name that the new text does not use any more leaves its `use` declaration, one that has
+4. LIFETIMES. One that a function's header declared for its body alone goes, where elision gives the
+   same signature without it.
+5. IMPORTS. A name that the new text does not use any more leaves its `use` declaration, one that has
    moved is imported from where it is now, and what the new text needs joins them.
 
 It knows text and not types, so it goes by the names that this workspace gives things: an input is
@@ -402,7 +404,43 @@ def calls(s, needs):
     return s
 
 
-# ── 4. imports ──────────────────────────────────────────────────────────────────────────────────
+# ── 4. lifetimes ────────────────────────────────────────────────────────────────────────────────
+
+LIFETIME = re.compile(r"\bfn\s+(\w+)\s*(<)\s*('\w+)")
+
+
+def functions(code):
+    """Each function whose first generic is a lifetime: its name, the lifetime, and the places of its
+    generics, its parameters, the rest of its header and its body."""
+    for found in LIFETIME.finditer(code):
+        generics = found.start(2), closing_angle(code, found.start(2))
+        given = generics[1], closing(code, generics[1])
+        body = re.compile(r"[{;]").search(code, given[1])
+        if body and body[0] == "{":
+            spans = generics, given, (given[1], body.start()), (body.start(), closing(code, body.start()))
+            yield found[1], found[3], spans
+
+
+def lifetimes(old, new):
+    """The new text without the lifetimes that only the old one's bodies named."""
+    names = lambda text, lifetime: len(re.findall(re.escape(lifetime) + r"\b(?!')", text))
+    code, spans = blanked(old), []
+    named = {(name, a) for name, a, (*_, (i, j)) in functions(code) if names(code[i:j], a)}
+    code = blanked(new)
+    for name, a, places in functions(code):
+        generics, given, rest, body = (code[i:j] for i, j in places)
+        elided = given.count("&") == 1 and re.search(rf"&{a}\b", given) and "self" not in given
+        alone = generics.count("'") == given.count("'") == 1 and "where" not in rest
+        if (name, a) not in named or names(body, a) or not (elided and alone):
+            continue
+        for i, j in places[:3]:
+            piece = re.sub(rf"&{a}\s+", "&", new[i:j])
+            piece = re.sub(rf"^<\s*{a}\s*,?\s*", "<", piece) if i == places[0][0] else piece
+            spans.append((i, j, "" if piece == "<>" else re.sub(rf"{a}\b", "'_", piece)))
+    return replace_spans(new, spans)
+
+
+# ── 5. imports ──────────────────────────────────────────────────────────────────────────────────
 
 USE = re.compile(r"(?m)^((?:/\*#\*/)?[ \t]*)((?:pub(?:\([^)]*\))? )?use )([^;]*);")
 
@@ -646,7 +684,7 @@ class Needs:
         return self.moved or self.runs or bool(self.modules)
 
 
-# ── 5. examples in documentation ────────────────────────────────────────────────────────────────
+# ── 6. examples in documentation ────────────────────────────────────────────────────────────────
 
 FENCE = re.compile(r"\s*```+\s*([\w,-]*)\s*$")
 NOT_RUST = {"text", "graphql", "json", "toml", "sh", "bash", "console", "diff", "yaml", "mermaid"}
@@ -732,7 +770,7 @@ LEFT = re.compile(
 
 def port(s, dialects, crate):
     needs = Needs(dialects, s)
-    new = calls(headers(contexts(drivers(s, needs), needs), needs), needs)
+    new = lifetimes(s, calls(headers(contexts(drivers(s, needs), needs), needs), needs))
     return imports(s, new, needs, crate), needs.notes
 
 

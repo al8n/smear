@@ -27,7 +27,7 @@ use smear_parser::graphql::{
 use super::*;
 
 /// `type Query { ok: Int }` and friends, through the same door `Schema::build` uses.
-fn parse<'a>(sdl: &'a str) -> TypeSystemDocument<&'a str> {
+fn parse(sdl: &str) -> TypeSystemDocument<&str> {
   syntactic::parse(type_system_document, sdl).expect("the fixture SDL parses")
 }
 
