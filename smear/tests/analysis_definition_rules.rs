@@ -2193,7 +2193,7 @@ fn a_required_argument_or_input_field_is_not_deprecated() {
 /// nullable: an input field, a field's argument and a directive's argument; one with a default;
 /// and instantiations that give each a non-null type, or a nullable one.
 const DEPRECATED_INSTANTIATIONS: &str = "type Query {\n  ok: Int\n}\n\
-                                         input I<T> {\n  a: T @deprecated\n  b: T = 1 @deprecated\n}\n\
+                                         input I<T = Int> {\n  a: T @deprecated\n  b: T = 1 @deprecated\n}\n\
                                          type O<T> {\n  f(a: T @deprecated): Int\n}\n\
                                          directive @d<T>(a: T @deprecated) on OBJECT\n\
                                          type Uses @d<Int!>(a: 1) {\n  g(i: I<Int!>): Int\n  \

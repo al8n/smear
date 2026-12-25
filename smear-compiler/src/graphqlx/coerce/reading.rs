@@ -172,6 +172,16 @@ impl Coercion<'_, '_, '_> {
     Ok(Some(self.rebuilt(ty, env, owner)?.unwrap_or(ty)))
   }
 
+  /// The type of the head `head` as it is written: its occurrence's. `None` for one with no type.
+  pub(super) fn written_head(&self, head: u32) -> Option<TyId> {
+    let occurrence: TypeExprId = self
+      .raw
+      .heads
+      .get(head as usize)
+      .map(|head: &RawHead| head.occurrence)?;
+    self.builder.occurrence(occurrence)?.ty
+  }
+
   /// Whether what `read`'s heads are read under leaves a type parameter as it is: it names one
   /// itself, or there is none, as where a directive's type arguments are not complete.
   pub(super) fn is_env_open(&self, read: TreeRead) -> bool {
@@ -185,6 +195,37 @@ impl Coercion<'_, '_, '_> {
   /// parameter, and what it is read under does not say what that is.
   pub(super) fn is_open_under(&self, node: u32, read: TreeRead) -> bool {
     self.is_env_open(read) && self.open_head_under(node)
+  }
+
+  /// Whether a head at `node`, or under it, names a type parameter still where `read` reads it. An
+  /// environment that names one says all the same what others are: under `Pair<A, string>` a head
+  /// that is `Pair`'s second type parameter is known.
+  pub(super) fn is_left_open(&mut self, node: u32, read: TreeRead) -> bool {
+    if !self.is_open_under(node, read) {
+      return false;
+    }
+    self.leave_open(read);
+    self
+      .generic_defaults
+      .left_open
+      .get(&read)
+      .is_none_or(|open: &LeftOpen| self.one_under(&open.heads, node))
+  }
+
+  /// Whether a head at `node`, or under it, or a path that may name a type, names a type parameter
+  /// still where `read` reads it, as [`is_left_open`](Self::is_left_open) says of a head.
+  pub(super) fn is_left_unknown(&mut self, node: u32, read: TreeRead) -> bool {
+    if !self.is_unknown_under(node, read) {
+      return false;
+    }
+    self.leave_open(read);
+    self
+      .generic_defaults
+      .left_open
+      .get(&read)
+      .is_none_or(|open: &LeftOpen| {
+        self.one_under(&open.heads, node) || self.one_under(&open.paths, node)
+      })
   }
 
   /// Keeps what names a type parameter still where `read` reads its tree, gone through once: nothing
@@ -314,8 +355,49 @@ impl Coercion<'_, '_, '_> {
         .is_some_and(|tree: &RawTree| self.open_head_under(tree.root))
   }
 
+  /// The nodes of the tree `tree` whose heads name a type parameter, in order.
+  pub(super) fn open_heads_of(&self, tree: u32) -> Vec<u32> {
+    self.nodes_in(&self.raw.open_heads, tree)
+  }
+
+  /// Those of `nodes`, ascending, that are nodes of the tree `tree`, in order.
+  fn nodes_in(&self, nodes: &[u32], tree: u32) -> Vec<u32> {
+    let Some(root) = self
+      .raw
+      .trees
+      .get(tree as usize)
+      .map(|tree: &RawTree| tree.root)
+    else {
+      return Vec::new();
+    };
+    let after = self
+      .raw
+      .nodes
+      .get(root as usize)
+      .map_or(root, |raw: &RawNode| raw.after);
+    let first = nodes.partition_point(|&held: &u32| held < root);
+    nodes
+      .get(first..)
+      .unwrap_or_default()
+      .iter()
+      .copied()
+      .take_while(|&held: &u32| held < after)
+      .collect()
+  }
+
   /// Whether a head at `node`, or under it, names a type parameter.
   fn open_head_under(&self, node: u32) -> bool {
     self.one_under(&self.raw.open_heads, node)
   }
 
+  /// Whether one of `nodes`, ascending, is `node` or lies under it.
+  fn one_under(&self, nodes: &[u32], node: u32) -> bool {
+    let after = self
+      .raw
+      .nodes
+      .get(node as usize)
+      .map_or(node, |raw: &RawNode| raw.after);
+    let first = nodes.partition_point(|&held: &u32| held < node);
+    nodes.get(first).is_some_and(|&held: &u32| held < after)
+  }
+}

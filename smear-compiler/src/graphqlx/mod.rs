@@ -175,7 +175,8 @@
 //!   holds at every instantiation the program writes;
 //! - every application's arguments are its directive's, in its order, each at most once, every
 //!   required one present, each value coerced to its argument's type under the application's type
-//!   arguments, or kept as written while that type still names a type parameter;
+//!   arguments, or kept as written while that type still names a type parameter, unless it is made
+//!   of empty lists, sets and maps alone;
 //! - every definition's [`tier`](Def::tier) is at most its package's, GraphQL's meta-types and,
 //!   but under [`Options::judged_metadata`], the definitions only compile-time metadata reaches,
 //!   [`is_metadata`](Def::is_metadata), aside;

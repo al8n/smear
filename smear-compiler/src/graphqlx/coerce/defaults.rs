@@ -1288,6 +1288,18 @@ impl Coercion<'_, '_, '_> {
     true
   }
 
+  /// Reports, at `at`, the default that `key` reads as its own definition does, that it does not
+  /// fit there when that is because it leans on a default there is none of: `said` begins the
+  /// report. Answers whether it was.
+  pub(super) fn report_own_missing(&mut self, at: Location, said: &str, key: Reading) -> bool {
+    let Some(&CountedMissing { missing, .. }) = self.defaults.missing.get(&key) else {
+      return false;
+    };
+    let message = format!("{said} {}", self.missing_text(missing));
+    self.report_missing(at, message, key, missing, None);
+    true
+  }
+
   /// Reports `missing-default` at `at`, saying `message`, labelled at the field `missing` that a
   /// literal of the default `key` reads leaves out, and, at a use whose type arguments give the
   /// default its type, at what derives the instantiation, when something does, and at the default.

@@ -39,6 +39,7 @@ DiagnosticKind::ModuleTypeCollision = smear::graphqlx::module-type-collision
 DiagnosticKind::NonZeroArgument = smear::graphqlx::nonzero-argument
 DiagnosticKind::NonZeroZero = smear::graphqlx::nonzero-zero
 DiagnosticKind::OrphanExtension = smear::graphqlx::orphan-extension
+DiagnosticKind::ParameterTypedDefault = smear::graphqlx::parameter-typed-default
 DiagnosticKind::ReprMisuse = smear::graphqlx::repr-misuse
 DiagnosticKind::ReservedPackageName = smear::graphqlx::reserved-package-name
 DiagnosticKind::ResourceLimit = smear::graphqlx::resource-limit
