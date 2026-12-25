@@ -90,7 +90,7 @@ use super::{
   SourceEventError, SourceField, Values,
   collect::{
     Admission, Allowance, Compared, Fault, InternerMark, Unstored, Visits, collect_fields,
-    collect_merged, collect_set, metered_variable_key, scan_eq, variable_key,
+    collect_merged, collect_set, metered_variable_key, scan_eq,
   },
   error::{
     AbstractNotPossible, AbstractNotPossibleUnnamed, AbstractUnresolved, ArgumentRef,
@@ -1459,6 +1459,34 @@ enum Coercion {
   /// here rather than at the caller because a `reset` on the way out builds a new ledger and the
   /// number would be gone.
   Refused(u32),
+}
+
+/// Optional sink for the first declared argument's matched written value span during coercion.
+///
+/// Ordinary field resolution passes [`IgnoreSpan`] so no span slot is allocated or written on the
+/// hot path; introspection passes `&mut Option<SimpleSpan>` so single-argument coercion errors
+/// keep the matched value's span without re-scanning `field.arguments()` by name.
+trait FirstArgSpan {
+  const CAPTURE: bool;
+  fn record(&mut self, span: Option<SimpleSpan>);
+}
+
+struct IgnoreSpan;
+
+impl FirstArgSpan for IgnoreSpan {
+  const CAPTURE: bool = false;
+
+  #[inline(always)]
+  fn record(&mut self, _: Option<SimpleSpan>) {}
+}
+
+impl FirstArgSpan for Option<SimpleSpan> {
+  const CAPTURE: bool = true;
+
+  #[inline(always)]
+  fn record(&mut self, span: Option<SimpleSpan>) {
+    *self = span;
+  }
 }
 
 /// Why [`Executor::start`] refused.
@@ -3220,6 +3248,12 @@ where
     self.split_ref().1.interner.compares()
   }
 
+  /// Key bytes `scan_key` has examined under this operation's visit budget.
+  #[cfg(test)]
+  fn key_bytes_scanned(&self) -> u64 {
+    self.split_ref().1.visits.key_bytes_scanned()
+  }
+
   /// Definitions the draft §6.1 operation lookup has read, counted independently of what it
   /// charged. See the field.
   #[cfg(test)]
@@ -4088,17 +4122,17 @@ where
           limit,
         })
       }
-      (Raw::DirectiveCondition(ConditionFault::VariableMissing(_)), Some(bytes)) => {
+      (Raw::DirectiveCondition(ConditionFault::VariableMissing(_)), Some(name)) => {
         Raw::DirectiveCondition(ConditionFault::VariableMissing(
           // `.ok()` on purpose, and the only kind of site where discarding the refusal is right:
           // the spelling is decoration on a finding that does not depend on it, so both ceilings
           // shorten the same sentence and the reader is not told about a resource at all. The
           // sites that *name* a ceiling carry the refusal instead — see `Unstored`.
           //
-          // A spelling that is not a name shortens the same sentence, through `variable_key`'s
-          // `None`: interned raw it would render as `""`, leaving `$` with nothing after it.
-          // al8n/smear#139.
-          variable_key(bytes).and_then(|name| self.interner.intern(name, &mut self.visits).ok()),
+          // `name` was already admitted by `metered_variable_key` in `condition_is_true` (an
+          // unreadable spelling arrives as `None`), so nothing re-scans it before `intern` checks
+          // the budget.
+          self.interner.intern(name, &mut self.visits).ok(),
         ))
       }
       (raw, _) => raw,
@@ -4346,16 +4380,44 @@ where
     if schema.inputs(args).is_empty() {
       return Coercion::Coerced;
     }
-    self.coerce_arguments_slow(holder, ctx, slot, args)
+    let mut ignored = IgnoreSpan;
+    self.coerce_arguments_slow(holder, ctx, slot, args, &mut ignored)
+  }
+
+  /// [`coerce_arguments`](Self::coerce_arguments) for single-argument introspection fields, also
+  /// returning the matched written value's span so coercion errors do not re-scan by name.
+  #[inline]
+  fn coerce_introspect_arguments<'r>(
+    &mut self,
+    holder: &'r H,
+    ctx: &mut V,
+    slot: u32,
+  ) -> (Coercion, Option<SimpleSpan>)
+  where
+    'h: 'r,
+  {
+    self.retire_arguments();
+    let schema = H::get(holder.schema(TOKEN), TOKEN);
+    let Some(definition) = schema.field_at(self.meta[slot as usize].field_row) else {
+      return (Coercion::Coerced, None);
+    };
+    let args = definition.args();
+    if schema.inputs(args).is_empty() {
+      return (Coercion::Coerced, None);
+    }
+    let mut first_span = None;
+    let coercion = self.coerce_arguments_slow(holder, ctx, slot, args, &mut first_span);
+    (coercion, first_span)
   }
 
   #[inline(never)]
-  fn coerce_arguments_slow<'r>(
+  fn coerce_arguments_slow<'r, Sp: FirstArgSpan>(
     &mut self,
     holder: &'r H,
     ctx: &mut V,
     slot: u32,
     args: Range32,
+    first_span: &mut Sp,
   ) -> Coercion
   where
     'h: 'r,
@@ -4529,6 +4591,9 @@ where
       }
       let value_out =
         supplied.map(|entry| H::project(written_out, move |list| list[entry].value(), TOKEN));
+      if Sp::CAPTURE && index == 0 {
+        first_span.record(value_out.map(|val| *val.as_span()));
+      }
       let ty = argument.ty();
       let non_null = ty.is_non_null();
       let default = argument.default_kind().is_present();

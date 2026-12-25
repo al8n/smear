@@ -13,10 +13,13 @@ use super::{Compared, Fault, FragmentLookup, NONE, Visits, byte_units, metered_e
 ///
 /// Neither [`Copy`] nor [`Clone`], and [`Table::fill`] takes it by value, so one charge admits
 /// one population and a second needs a second charge.
-pub(super) struct Paid<'h, S: 'h, St: Store<'h>> {
+pub(super) struct Paid<'r, 'h, S: 'h, St: Store<'h>> {
   /// The fragments the charged walk selected, which is also what the population indexes — not a
   /// count of them, and not the slice they were selected out of. See the module.
   fragments: Vec<St::Stored<FragmentDefinition<S>>>,
+  /// Each selected fragment's name spelling as read during [`Table::charge`], so [`Table::fill`]
+  /// hashes the exact bytes that were priced rather than reading `AsRef::as_ref` a second time.
+  names: Vec<&'r [u8]>,
   /// What hashing every one of those names costs, in [`byte_units`], saturating.
   ///
   /// Carried on the receipt rather than recomputed by [`Table::fill`] so that the number the
@@ -138,7 +141,7 @@ impl<'h, S: 'h, St: Store<'h>> Table<'h, S, St> {
     holder: &'r H,
     visits: &mut Visits,
     location: SimpleSpan,
-  ) -> Result<Paid<'h, S, St>, Fault<'static>>
+  ) -> Result<Paid<'r, 'h, S, St>, Fault<'static>>
   where
     S: AsRef<[u8]>,
     H: Hold<'h, S, Store = St>,
@@ -150,6 +153,7 @@ impl<'h, S: 'h, St: Store<'h>> Table<'h, S, St> {
       TOKEN,
     );
     let mut fragments = Vec::new();
+    let mut names = Vec::new();
     let mut name_units = 0u32;
     for described in H::each(definitions, TOKEN) {
       #[cfg(test)]
@@ -164,16 +168,17 @@ impl<'h, S: 'h, St: Store<'h>> Table<'h, S, St> {
         },
         TOKEN,
       ) {
-        name_units = name_units.saturating_add(byte_units(
-          H::get(fragment, TOKEN).name().source().as_ref().len(),
-        ));
+        let name = H::get(fragment, TOKEN).name().source().as_ref();
+        name_units = name_units.saturating_add(byte_units(name.len()));
         fragments.push(H::store(fragment, TOKEN));
+        names.push(name);
       }
     }
     visits.spend(u32::try_from(fragments.len()).unwrap_or(u32::MAX), location)?;
     visits.spend(name_units, location)?;
     Ok(Paid {
       fragments,
+      names,
       name_units,
     })
   }
@@ -241,11 +246,7 @@ where
   /// It costs what the fragment charge bought and nothing else. The receipt is the selection, so
   /// there is no definitions slice here to sieve a second time and no second allocation to fill:
   /// the vector is moved in, and every term left is one per fragment.
-  pub(super) fn fill<'r, H>(&mut self, holder: &'r H, paid: Paid<'h, S, St>)
-  where
-    H: Hold<'h, S, Store = St>,
-    'h: 'r,
-  {
+  pub(super) fn fill(&mut self, paid: Paid<'_, 'h, S, St>) {
     debug_assert!(
       !self.indexed,
       "the table is being populated a second time; the second selection would replace `defs` \
@@ -253,6 +254,7 @@ where
     );
     let Paid {
       fragments,
+      names,
       name_units,
     } = paid;
     self.indexed = true;
@@ -261,6 +263,7 @@ where
     // happens to be built, which is the same thing `Names::reset` had to fix one crate over.
     self.name_units = name_units;
     let count = fragments.len();
+    debug_assert_eq!(names.len(), count);
     if count == 0 {
       return;
     }
@@ -276,18 +279,9 @@ where
     self.heads.resize(buckets, NONE);
     self.chain.resize(count, NONE);
     self.hashes.reserve(count);
-    for ordinal in 0..count {
-      // One pass over each fragment's name, once per document, and the hash is kept so that no
-      // later lookup or growth has to make it again. It used to be charged in *definitions*
-      // rather than in bytes, on the argument that reading every name exactly once for the
-      // executor's whole life is a single pass over text the parser has already read, with no
-      // factor a client can apply to it. "No factor" is true and is not the question: one pass
-      // over a name draft §2.1.9 puts no ceiling on is still a pass whose length the client
-      // chose, and the counts in front of it can be exhausted exactly by a valid document that
-      // then gets the whole spelling hashed for free. `Table::charge` prices it now, in
-      // `byte_units`, before this may run. al8n/smear#196.
-      let fragment = holder.load(self.defs[ordinal], TOKEN);
-      let name = H::get(fragment, TOKEN).name().source().as_ref();
+    for (ordinal, name) in names.into_iter().enumerate() {
+      // One pass over each fragment's name, once per document, hashing the exact slice
+      // `Table::charge` priced so the charge and the hash read the same bytes.
       #[cfg(test)]
       {
         self.hashed += name.len() as u64;

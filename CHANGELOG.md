@@ -4,6 +4,10 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `graphql-proto`: response-key validation is now metered incrementally against
+  `Limits::max_selection_visits` as it runs, crediting an accepted key toward the interner's
+  opening charge; a key scan refused by the budget now spends what it examined and leaves an empty
+  budget behind where the prior whole-key charge left the remainder unspent.
 - `smear-codegen`: a code generator (`publish = false`, compiled by `smear-codegen-fixture`):
   `Generator` trait and `Base` driver, `@rust`/`@default` base directives and `build.rs` helper,
   Rust identifier/collision and rustdoc sanitization rules, named/wrapper type mapping with

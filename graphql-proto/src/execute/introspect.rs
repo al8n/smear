@@ -86,7 +86,7 @@ use smear_compiler::schema::{
   is_reserved,
 };
 use smear_parser::{graphql::ast::InputValue, lexer::string_value_pieces};
-use tokora::{SimpleSpan, span::AsSpan};
+use tokora::SimpleSpan;
 
 use crate::{
   ArgumentSource, Values,
@@ -689,9 +689,9 @@ where
   where
     'h: 'r,
   {
-    if self.coerce_arguments(holder, ctx, slot) != Coercion::Coerced {
+    let (Coercion::Coerced, location) = self.coerce_introspect_arguments(holder, ctx, slot) else {
       return None;
-    }
+    };
     let read = match self
       .scratch_args
       .first()
@@ -707,7 +707,7 @@ where
     // The values are this walk's to drop: it is their only reader, and it has read them.
     self.retire_arguments();
     if read.is_none() {
-      self.refuse_argument(holder, slot);
+      self.refuse_argument(holder, slot, location);
     }
     read
   }
@@ -724,9 +724,9 @@ where
   where
     'h: 'r,
   {
-    if self.coerce_arguments(holder, ctx, slot) != Coercion::Coerced {
+    let (Coercion::Coerced, location) = self.coerce_introspect_arguments(holder, ctx, slot) else {
       return None;
-    }
+    };
     let schema = H::get(holder.schema(TOKEN), TOKEN);
     let read = match self
       .scratch_args
@@ -755,7 +755,7 @@ where
       Read::Named(Some(id)) => Some(Answer::Object(Entity::Type(TypeRef::named(id)))),
       Read::Named(None) => Some(Answer::Null),
       Read::Invalid => {
-        self.refuse_argument(holder, slot);
+        self.refuse_argument(holder, slot, location);
         None
       }
       Read::Refused => {
@@ -766,8 +766,8 @@ where
   }
 
   /// Raises draft §6.4.1 step 5.j's field error for the one argument of the meta field at `slot`,
-  /// located at the value the document wrote for it.
-  fn refuse_argument<'r>(&mut self, holder: &'r H, slot: u32)
+  /// located at `location` — the matched value span captured during coercion.
+  fn refuse_argument<'r>(&mut self, holder: &'r H, slot: u32, location: Option<SimpleSpan>)
   where
     'h: 'r,
   {
@@ -789,7 +789,7 @@ where
       argument: arg_name,
       ty: argument.ty(),
     });
-    match self.written_value(holder, slot, arg_name) {
+    match location {
       Some(location) => self.fail_at(slot, raw, location),
       None => self.fail(slot, raw),
     }
@@ -818,25 +818,6 @@ where
     let schema = H::get(holder.schema(TOKEN), TOKEN);
     let definition = schema.field_at(self.meta[slot as usize].field_row)?;
     schema.inputs(definition.args()).first()
-  }
-
-  /// Where the document wrote `argument`'s value at `slot`, for an error that points at it.
-  ///
-  /// The scan stops at the first entry spelled like the argument, which is the entry draft §6.4.1's
-  /// scan stopped at — so it reads only entries that scan already paid for, once more, on a path
-  /// taken at most once per position.
-  fn written_value<'r>(&self, holder: &'r H, slot: u32, argument: Sym) -> Option<SimpleSpan>
-  where
-    'h: 'r,
-  {
-    let name = H::get(holder.schema(TOKEN), TOKEN).name_bytes(argument);
-    let field = holder.load(self.meta[slot as usize].field?, TOKEN);
-    field
-      .arguments()?
-      .arguments()
-      .iter()
-      .find(|written| written.name().source().as_ref() == name)
-      .map(|written| *written.value().as_span())
   }
 
   /// Puts a meta object at the back of the queue.

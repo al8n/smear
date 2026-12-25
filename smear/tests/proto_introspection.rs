@@ -1627,13 +1627,20 @@ fn the_standard_introspection_query_passes_the_default_cost_policy_on_large_sche
       prepared.max_introspection_complexity().get(),
       "{name}: precomputed per-schema default must equal 2x the standard query complexity"
     );
+    let Err(CostRefusal::IntrospectionComplexity { estimated, max, .. }) =
+      measure_cost(&schema, &prepared, &triple_doc, triple_op, &empty)
+    else {
+      panic!("{name}: 3x aliased introspection query must be refused by the introspection ceiling");
+    };
     assert_eq!(
-      measure_cost(&schema, &prepared, &triple_doc, triple_op, &empty),
-      Err(CostRefusal::IntrospectionComplexity {
-        estimated: shape.introspection_complexity() * 3,
-        max: prepared.max_introspection_complexity().get(),
-      }),
-      "{name}: 3x aliased introspection query must be refused by the introspection ceiling"
+      estimated,
+      shape.introspection_complexity() * 3,
+      "{name}: 3x aliased introspection complexity mismatch"
+    );
+    assert_eq!(
+      max,
+      prepared.max_introspection_complexity().get(),
+      "{name}: 3x aliased introspection ceiling mismatch"
     );
   }
 }
