@@ -1851,10 +1851,8 @@ pub(crate) fn item_default_value<'inp, C: GraphqlxLosslessContext<'inp>>(
     expect(inp, Kind::Equal)?;
     item_value(inp, konst, items)
   })?;
-  if konst.is_schema() {
-    if item_end_follows(inp, ItemEnd::Expression)? {
-      expression_run(inp, RunAt::AfterMember(Member::Item(konst.policy())))?;
-    }
+  if konst.is_schema() && item_end_follows(inp, ItemEnd::Expression)? {
+    expression_run(inp, RunAt::AfterMember(Member::Item(konst.policy())))?;
   }
   Ok(())
 }

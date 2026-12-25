@@ -165,7 +165,7 @@ fn a_limit_of_the_lexer_is_met_at_its_own_place() {
   for src in BROKEN {
     let items = items(src);
     for root in [Root::Mixed, Root::Schema] {
-      for limit in 0..items.len() {
+      for (limit, refused) in items.iter().enumerate() {
         let (parse, told) = run(root, src, LosslessLimits::new().with_max_tokens(limit));
         let at = format!("{root:?} over {src:?}, {limit} tokens: {told:?}");
         let (last, before) = told.split_last().expect("a stop is told");
@@ -173,7 +173,7 @@ fn a_limit_of_the_lexer_is_met_at_its_own_place() {
         assert!(before.iter().all(Option::is_none), "{at}");
         let errors = errors_of(&parse);
         let last = errors.last().expect("a stop is told");
-        assert_eq!(last.start, items[limit].start(), "{at}");
+        assert_eq!(last.start, refused.start(), "{at}");
         assert_eq!(parse.syntax().text(), *src, "{at}");
       }
     }
