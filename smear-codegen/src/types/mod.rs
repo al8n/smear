@@ -164,6 +164,10 @@ impl Routes {
       hash_map: model.lookup(Namespace::Type, "^::std::HashMap"),
       hash_set: model.lookup(Namespace::Type, "^::std::HashSet"),
     }
+  /// Whether the plan or the schema's `@repr(for:)` gives a position that names `def` another type than
+  /// the definition's own.
+  pub(crate) fn is_sent_elsewhere(&self, def: DefId) -> bool {
+    self.held.contains_key(&def) || self.schema.contains_key(&def)
   }
 
   /// The route of the type the plan holds `def` as, when it was read.

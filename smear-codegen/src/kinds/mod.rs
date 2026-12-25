@@ -10,6 +10,7 @@ use crate::{
   facts::{is_std_map_or_set_stem, type_has_packvec_key, type_mentions_packvec},
   rust_type::{Leaf, Lower},
   types::route::Target,
+  values::own_default,
   walk::{Disposition, LeftOut},
 };
 
@@ -111,6 +112,37 @@ pub(crate) fn deprecated_attr(model: &Model, member: Member<'_>) -> Option<Attri
     });
   }
   None
+/// `impl Default` for the item at `path`, which `def` writes a default for, an enum, an interface or a union:
+/// its value. An interface's item is the value enum of its instance `at`, which is 0 for any other. `None`
+/// when the item has none, and after a report.
+pub(crate) fn default_impl(
+  cx: &mut GenCx<'_, '_>,
+  def: Def<'_>,
+  at: u32,
+  path: &Path,
+) -> Option<Item> {
+  if !cx.tables().defaultable().has_at(def.id(), at) {
+    return None;
+  }
+  let value = def.default()?;
+  match own_default(cx, def, at, value) {
+    Ok(lowered) => {
+      let value = lowered.expr();
+      Some(Item::syn(
+        def.location(),
+        parse_quote! {
+          impl ::core::default::Default for #path {
+            fn default() -> Self { #value }
+          }
+        },
+      ))
+    }
+    Err(refused) => {
+      let at = cx.model().value(value).location();
+      cx.refuse(&refused, at);
+      None
+    }
+  }
 }
 
 /// Whether `member` carries GraphQL's `@deprecated` directive.

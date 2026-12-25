@@ -1,0 +1,44 @@
+use ^::codegen::rust
+
+enum Color {
+  RED
+  GREEN
+} = GREEN
+
+"How long to wait, in seconds."
+scalar Wait @extern(lang: "rust", type: "crate::facts_types::Cents")
+  @rust(copy: true, literal: "crate::facts_types::cents") = 30
+
+interface Shape {
+  name: String!
+} = Circle
+
+interface Named {
+  name: String!
+} = const { Circle { name: "named" } }
+
+type Circle implements Shape & Named {
+  name: String!
+  radius: Float! = 1.0
+  fill: Color!
+}
+
+type Page {
+  count: Int! = 5 @rust(default: "7i32")
+  sizes: [Int!]!
+  next: Page
+}
+
+type Settings {
+  wait: Wait!
+  shape: Shape!
+  named: Named!
+  last: Circle! = Circle { name: "unit" }
+  page: Page! = {}
+  first: Page!
+}
+
+type NoDefault {
+  id: ID!
+  color: Color!
+}

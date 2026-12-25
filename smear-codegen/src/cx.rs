@@ -23,6 +23,14 @@ use crate::{
 /// Set of already-reported unresolved `(source_id, span)` keys shared across stages and hooks.
 pub(crate) type UnresolvedSet = BTreeSet<(u32, Option<(usize, usize)>)>;
 
+/// A refusal that was reported: its place and its text.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Told {
+  source: u32,
+  span: Option<(usize, usize)>,
+  text: String,
+}
+
 /// What a run keeps beside smear's list, shared by the driver and every hook's context.
 #[derive(Default)]
 pub(crate) struct Reports {
@@ -31,6 +39,8 @@ pub(crate) struct Reports {
   /// Unresolved locations already reported, so that a single unresolved node is never reported
   /// twice.
   pub(crate) unresolved: RefCell<UnresolvedSet>,
+  /// What was refused already, by its place and its text: one value may be asked for more than once.
+  refused: RefCell<BTreeSet<Told>>,
   /// The first thing an emitted definition needs that is missing: where, and what.
   lost: Cell<Option<(Location, &'static str)>>,
   /// Whether a hook of the layout owner is running.
@@ -154,7 +164,18 @@ impl<'w, 'a> GenCx<'w, 'a> {
   pub(crate) fn refuse(&mut self, refused: &Refused, at: Location) {
     match refused {
       Refused::Unresolved(value) => self.report_unresolved(*value, "this value did not resolve"),
-      Refused::Report(diagnostic) => self.report((**diagnostic).clone()),
+      Refused::Report(diagnostic) => {
+        let at = diagnostic.primary();
+        let span = at.span().map(|span| (span.start(), span.end()));
+        let key = Told {
+          source: at.source(),
+          span,
+          text: diagnostic.to_string(),
+        };
+        if self.reports.refused.borrow_mut().insert(key) {
+          self.report((**diagnostic).clone());
+        }
+      }
       Refused::Missing => {}
     }
     self.lose(at, "the Rust expression of this default");

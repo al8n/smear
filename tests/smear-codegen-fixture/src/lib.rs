@@ -52,7 +52,7 @@ pub mod facts_types {
   use std::collections::BTreeMap;
 
   /// A `Copy` type with a `const` constructor.
-  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
   pub struct Cents(pub i32);
 
   /// The constructor of [`Cents`].
@@ -401,5 +401,19 @@ pub mod switches {
 )]
 pub mod constants {
   include!(concat!(env!("OUT_DIR"), "/constants.rs"));
+}
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod type_defaults {
+  include!(concat!(env!("OUT_DIR"), "/type_defaults.rs"));
 }
 
