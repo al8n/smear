@@ -1,0 +1,21 @@
+use ^::codegen::rust
+
+"Foreign to this crate, and to the one that holds `ops`."
+scalar Stamp @extern(lang: "rust", type: "::core::time::Duration")
+
+input Filter {
+  at: ^::ops::Equal<Stamp>
+  slot: ^::ops::Slot<Int>!
+  order: ^::ops::Order = DESC
+  all: ^::ops::Each<Filter>
+  like: ^::ops::text::Like
+  test: ^::ops::Test<Stamp> @rust(presence: true)
+}
+
+input Wrap<P> {
+  eq: ^::ops::Equal<P>!
+}
+
+input Uses {
+  w: Wrap<Stamp>
+}
