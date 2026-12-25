@@ -26,15 +26,33 @@
 //! A composite node takes the span from its first token's start to its last committed token's end:
 //! `inp.here()` before the first, and `inp.since(start)` behind the last.
 
-#[cfg(all(any(feature = "std", feature = "alloc"), feature = "graphql"))]
+#[cfg(all(
+  any(feature = "std", feature = "alloc"),
+  any(feature = "graphql", feature = "graphqlx")
+))]
 mod enclosed;
+#[cfg(all(
+  any(feature = "std", feature = "alloc"),
+  any(feature = "graphql", feature = "graphqlx")
+))]
+mod memory;
 /// The same over the input layer that tokora replaces, for the productions that stand on it still.
 #[doc(hidden)]
 pub mod old;
 mod token;
 
-#[cfg(all(any(feature = "std", feature = "alloc"), feature = "graphql"))]
+#[cfg(all(
+  any(feature = "std", feature = "alloc"),
+  any(feature = "graphql", feature = "graphqlx")
+))]
 pub(crate) use enclosed::{Enclosed, enclosed, not_closed};
+#[cfg(all(any(feature = "std", feature = "alloc"), feature = "graphqlx"))]
+pub(crate) use memory::{boxed, list_of};
+#[cfg(all(
+  any(feature = "std", feature = "alloc"),
+  any(feature = "graphql", feature = "graphqlx")
+))]
+pub(crate) use memory::{list, nest};
 pub use old::FromExpressionRefusals;
 pub use smear_lexer::tk::SliceOf;
 pub use token::*;

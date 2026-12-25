@@ -65,3 +65,35 @@ fn direct_ast_parsers_infer_sources_and_return_source_slices() {
   let _: ParseAttempt<ast::DefaultInputValue<&[u8]>> =
     drive_slice(ast::DefaultInputValue::<&[u8]>::try_graphql, b"= 1");
 }
+
+/// A bracket past the ceiling is told at the bracket itself, whatever the emitter does with it.
+#[test]
+#[ignore = "tokora tells a lexer's stop at its first border alone, and its `Scan::Halt` is to carry \
+            both"]
+fn an_emitter_is_told_the_bracket_that_the_lexer_stops_at() {
+  use smear_lexer::tk::{Limits, ParserContext, parse::parse_with};
+  use tokora::emitter::{DiagnosticKind, Verbose};
+
+  type Collects<'inp> = ParserContext<
+    'inp,
+    GraphqlLexer<'inp, str>,
+    GraphqlErrors<&'inp str>,
+    Verbose<GraphqlErrors<&'inp str>, SimpleSpan, GraphQL>,
+    GraphQL,
+  >;
+
+  let (read, emitter) = parse_with::<Collects<'_>, _>(
+    ast::ExecutableDocument::graphql,
+    "query { a }",
+    SyntacticLimits::with_max_nesting_depth(0),
+    Verbose::default(),
+    Limits::DEFAULT,
+  );
+  assert!(read.is_err());
+  let told: std::vec::Vec<_> = emitter
+    .diagnostics()
+    .filter(|told| matches!(told.kind(), DiagnosticKind::Error(_)))
+    .map(|told| *told.span())
+    .collect();
+  assert_eq!(told, [SimpleSpan::new(6, 7)]);
+}

@@ -136,7 +136,7 @@ pub fn directive_locations<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, DirectiveLocations<Location>, C> {
   let (behind, start) = (inp.offset(), inp.here()?);
-  let mut locations = Vec::new();
+  let mut locations = list(inp);
   inp.eat(Kind::Pipe)?;
   let mut goes_on = wanted_location(inp, &mut locations)?;
   while goes_on {

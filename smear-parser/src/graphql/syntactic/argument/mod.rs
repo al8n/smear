@@ -6,8 +6,6 @@
 //! Associated entry points are exposed directly on the GraphQL AST argument
 //! types.
 
-use std::vec::Vec;
-
 use smear_lexer::{graphql::syntactic::SyntacticTokenKind as Kind, tk::PResult};
 use tokora::{SimpleSpan, punct::Paren};
 
@@ -16,7 +14,7 @@ use super::{
   value::{take_const_value, take_value},
 };
 use crate::{
-  combinator::{Enclosed, enclosed},
+  combinator::{Enclosed, enclosed, list},
   graphql::{
     ast::{Argument, ArgumentList, Arguments, ConstArgument, ConstArguments},
     error::Expectation,
@@ -91,7 +89,7 @@ pub fn arguments<'inp, C: GraphqlContext<'inp>>(
   if inp.at(Kind::LParen)? {
     return committed_arguments(inp);
   }
-  Ok(ArgumentList::new(inp.since(inp.offset()), Vec::new()))
+  Ok(ArgumentList::new(inp.since(inp.offset()), list(inp)))
 }
 
 /// Parses a constant GraphQL `Arguments` collection.
@@ -108,7 +106,7 @@ pub fn const_arguments<'inp, C: GraphqlContext<'inp>>(
   if inp.at(Kind::LParen)? {
     return committed_const_arguments(inp);
   }
-  Ok(ArgumentList::new(inp.since(inp.offset()), Vec::new()))
+  Ok(ArgumentList::new(inp.since(inp.offset()), list(inp)))
 }
 
 graphql_api! {

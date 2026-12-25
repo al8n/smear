@@ -101,7 +101,7 @@ pub fn type_system_document<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, TypeSystemDocument<C::Slice>, C> {
   let start = inp.here()?;
-  let mut definitions = Vec::new();
+  let mut definitions = list(inp);
   while !inp.is_end()? {
     definitions.push(type_system_definition_or_extension(inp)?);
   }

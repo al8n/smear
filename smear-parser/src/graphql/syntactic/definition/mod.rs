@@ -24,7 +24,7 @@ use super::{
   take_refused, ty::ty, unexpected, value::default_value,
 };
 use crate::{
-  combinator::{Enclosed, enclosed},
+  combinator::{Enclosed, enclosed, list},
   graphql::{
     ast::{
       ArgumentsDefinition, Described, DescribedTypeSystemDefinition, DirectiveDefinition,

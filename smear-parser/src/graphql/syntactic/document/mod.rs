@@ -5,8 +5,6 @@
 //! query shorthand leaves its `{` to the selection set, which owns what is wrong
 //! with one.
 
-use std::vec::Vec;
-
 use smear_lexer::{
   graphql::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind},
   keywords::Fragment,
@@ -22,12 +20,15 @@ use super::{
   unexpected,
   value::eat_string,
 };
-use crate::graphql::{
-  ast::{
-    Definition, DefinitionOrExtension, Described, DescribedDefinition, Document,
-    ExecutableDefinition, OperationDefinition,
+use crate::{
+  combinator::list,
+  graphql::{
+    ast::{
+      Definition, DefinitionOrExtension, Described, DescribedDefinition, Document,
+      ExecutableDefinition, OperationDefinition,
+    },
+    error::Expectation,
   },
-  error::Expectation,
 };
 
 /// Parses a definition, whose place an error calls `expected`.
@@ -150,7 +151,7 @@ pub fn document<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, Document<C::Slice>, C> {
   let start = inp.here()?;
-  let mut definitions = Vec::new();
+  let mut definitions = list(inp);
   while !inp.is_end()? {
     definitions.push(definition_or_extension(inp)?);
   }

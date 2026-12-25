@@ -4,8 +4,6 @@
 //! where the AST grammar makes that distinction meaningful. A definition's first
 //! token says which it is, and one that begins none stays.
 
-use std::vec::Vec;
-
 use smear_lexer::{
   graphql::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind},
   keywords::{Fragment, Mutation, Query, Subscription},
@@ -24,7 +22,7 @@ use super::{
   value::{default_value, eat_string},
 };
 use crate::{
-  combinator::not_closed,
+  combinator::{list, not_closed},
   graphql::{
     ast::{
       DescribedExecutableDefinition, DescribedVariableDefinition, ExecutableDefinition,
@@ -112,7 +110,7 @@ pub fn variables_definition<'inp, C: GraphqlContext<'inp>>(
 ) -> PResult<'inp, VariablesDefinition<C::Slice>, C> {
   Ok(match eat_variables(inp)? {
     Some(variables) => variables,
-    None => VariablesDefinition::new(inp.since(inp.offset()), Vec::new()),
+    None => VariablesDefinition::new(inp.since(inp.offset()), list(inp)),
   })
 }
 
@@ -130,7 +128,7 @@ fn eat_variables<'inp, C: GraphqlContext<'inp>>(
   ) {
     return Err(unexpected(inp, Expectation::VariableDefinition));
   }
-  let mut definitions = Vec::new();
+  let mut definitions = list(inp);
   loop {
     definitions.push(variable_definition(inp)?);
     if inp.eat(Kind::RParen)?.is_some() {
@@ -300,7 +298,7 @@ pub fn executable_document<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, ExecutableDocument<C::Slice>, C> {
   let start = inp.here()?;
-  let mut definitions = Vec::new();
+  let mut definitions = list(inp);
   while !inp.is_end()? {
     definitions.push(executable_definition(inp)?);
   }

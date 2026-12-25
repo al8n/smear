@@ -10,7 +10,7 @@ use tokora::{SimpleSpan, punct::Bracket};
 
 use super::{GraphqlContext, GraphqlInput, graphql_api, unexpected};
 use crate::{
-  combinator::not_closed,
+  combinator::{nest, not_closed},
   graphql::{
     ast::{ListType, Name, NamedType, Type},
     error::Expectation,
@@ -52,7 +52,8 @@ fn list_type<'inp, C: GraphqlContext<'inp>>(
   }
   let required = inp.eat(Kind::Bang)?.is_some();
   let span = SimpleSpan::new(open.start(), inp.offset());
-  Ok(ListType::new(span, inner, required).into())
+  let list = ListType::new(span, inner, required);
+  Ok(Type::List(nest(inp, list)))
 }
 
 graphql_api! {

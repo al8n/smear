@@ -6,8 +6,6 @@
 //! Associated entry points are exposed directly on the GraphQL AST directive
 //! types.
 
-use std::vec::Vec;
-
 use smear_lexer::{graphql::syntactic::SyntacticTokenKind as Kind, tk::PResult};
 use tokora::SimpleSpan;
 
@@ -16,9 +14,12 @@ use super::{
   argument::{committed_arguments, committed_const_arguments},
   graphql_api, take, take_name,
 };
-use crate::graphql::{
-  ast::{ConstDirective, ConstDirectives, Directive, Directives},
-  error::Expectation,
+use crate::{
+  combinator::list,
+  graphql::{
+    ast::{ConstDirective, ConstDirectives, Directive, Directives},
+    error::Expectation,
+  },
 };
 
 /// Parses a directive after its `@`, which `at` is.
@@ -80,7 +81,7 @@ pub(super) fn directives_after_at<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   at: SimpleSpan,
 ) -> PResult<'inp, Directives<C::Slice>, C> {
-  let mut directives = Vec::new();
+  let mut directives = list(inp);
   let mut next = Some(at);
   while let Some(at) = next {
     directives.push(directive_after_at(inp, at)?);
@@ -96,7 +97,7 @@ fn const_directives_after_at<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   at: SimpleSpan,
 ) -> PResult<'inp, ConstDirectives<C::Slice>, C> {
-  let mut directives = Vec::new();
+  let mut directives = list(inp);
   let mut next = Some(at);
   while let Some(at) = next {
     directives.push(const_directive_after_at(inp, at)?);
@@ -146,7 +147,7 @@ pub fn directives<'inp, C: GraphqlContext<'inp>>(
 ) -> PResult<'inp, Directives<C::Slice>, C> {
   Ok(match eat_directives(inp)? {
     Some(directives) => directives,
-    None => Directives::new(inp.since(inp.offset()), Vec::new()),
+    None => Directives::new(inp.since(inp.offset()), list(inp)),
   })
 }
 
@@ -162,7 +163,7 @@ pub fn const_directives<'inp, C: GraphqlContext<'inp>>(
 ) -> PResult<'inp, ConstDirectives<C::Slice>, C> {
   Ok(match eat_const_directives(inp)? {
     Some(directives) => directives,
-    None => ConstDirectives::new(inp.since(inp.offset()), Vec::new()),
+    None => ConstDirectives::new(inp.since(inp.offset()), list(inp)),
   })
 }
 

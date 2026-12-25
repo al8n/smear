@@ -13,6 +13,8 @@ use tokora::{
   utils::Expected,
 };
 
+use super::memory::list;
+
 type Token<'inp, C> = <<C as Context<'inp>>::Lexer as Lexer<'inp>>::Token;
 type Kind<'inp, C> = KindOf<'inp, <C as Context<'inp>>::Lexer>;
 
@@ -65,7 +67,7 @@ where
     None => not_opened::<C, D>(inp)?,
   };
   let start = opener.start();
-  let mut elements = Vec::new();
+  let mut elements = list(inp);
   loop {
     let Some(kind) = inp.peek()? else { break };
     if kind == D::Close::kind() {

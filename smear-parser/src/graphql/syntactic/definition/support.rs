@@ -35,7 +35,7 @@ pub(super) fn names<'inp, C: GraphqlContext<'inp>>(
   mark: Kind,
 ) -> PResult<'inp, Vec<Name<C::Slice>>, C> {
   inp.eat(mark)?;
-  let mut names = Vec::new();
+  let mut names = list(inp);
   loop {
     names.push(take_name(inp)?);
     if inp.eat(mark)?.is_none() {
