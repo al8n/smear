@@ -147,7 +147,7 @@ impl<'p> Widths<'p> {
           self.directives(scalar.directives());
           self.clause(scalar.where_clause());
           if let Some(default) = scalar.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::Object(object) => {
@@ -168,7 +168,7 @@ impl<'p> Widths<'p> {
             self.fields(fields.target().field_definitions());
           }
           if let Some(default) = interface.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::Union(union) => {
@@ -195,7 +195,7 @@ impl<'p> Widths<'p> {
             }
           }
           if let Some(default) = enumeration.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::InputObject(input) => {

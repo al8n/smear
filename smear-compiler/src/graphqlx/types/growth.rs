@@ -1,6 +1,8 @@
 //! Which generic definitions grow: the one graph that says it, which the analysis builds once after
 //! instantiation to answer `Def::grows`, and which `UnboundedInstantiation` builds in its `begin`
-//! to place its reports.
+//! to place its reports. The analysis's graph alone follows the types that values write: the
+//! finished model keeps them for the values it holds alone, so the rule's is that graph without
+//! them.
 //!
 //! The graph is built over the model's public views, as a rule reads them, so the same routine
 //! serves the finished model and the model as instantiation left it: what it reads, every

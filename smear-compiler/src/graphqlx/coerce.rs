@@ -140,6 +140,47 @@
 //! many nodes of a tree are kept as written, under whatever types, applications and
 //! instantiations, the texts the model keeps are bounded by the source written.
 //!
+//! # An output field's default, and a definition's own
+//!
+//! An output field's default is coerced as any other value is, but it leans on types' defaults, and
+//! so does the default a scalar, an enum or an interface writes of its own, against the
+//! definition's own type, non-null: in one, at any depth, an object literal may be of an object
+//! type as of an input object, and a field it leaves out is the field's own default, or else its
+//! type's. So the literal's row holds the fields it writes, and no copy of another; no field of it
+//! is required; and a `null` its field does not take is refused with the site's code. A OneOf input
+//! object keeps its own rule there. Each field left out must have a default: otherwise the literal
+//! is `missing-default`, once, labelled at the first such field, in the definition's order. Whether
+//! a type has a default is the `defaults` module's to say, once the walk has ended, and so is what
+//! [`Ty::has_default`] answers, after every type of the model is made. A default whose type names
+//! type parameters is judged at each instantiation, as any other is.
+//!
+//! There, and nowhere else, an interface takes a value: an object type that implements it. `Impl`
+//! names the type for its own default, which it must have, its type parameters filled by theirs;
+//! `Impl { … }` writes its fields; and `Impl(…)` its value. Each is a `Variant`, and what is
+//! written in it its one value. A type a path names so is written at the path, as the `forms`
+//! module says. A member's name stands so for its own default where a union is expected.
+//!
+//! Anywhere else, in an argument, an input field's default or a constant, nothing reads a type's
+//! default to fill what a literal leaves out.
+//!
+//! [`Ty::has_default`]: crate::graphqlx::Ty::has_default
+//!
+//! # A type written before a value
+//!
+//! `T(…)` and `T { … }` say which type the value is of, and compute nothing: the type written must
+//! be the one expected, an alias read as what it expands to, but for an interface's value above and
+//! a union's, whose member it says.
+//! Any other does not fit, with the site's code. A typed form is no row of its own: the value
+//! inside is, where the whole form stands, and where the author wrote it there it keeps the type. A
+//! head that names a constant or a module does not fit; one that names nothing is the resolver's to
+//! report, once, where it is first made or when the walk ends, with how two elements of a list are
+//! written. Where no value is taken nothing is said: a rule refuses the type.
+//!
+//! A head may name the type parameters in scope where it is written, so its tree reads differently
+//! at each instantiation of the definition it stands in, whatever its own type: the `reading`
+//! module keeps the two together. Such a value is kept as it is written there, recorded, and judged
+//! at each instantiation.
+//!
 //! # An application's arguments
 //!
 //! Before the walk, each directive's arguments that an application leaving them out does something
@@ -467,8 +508,9 @@ use super::{
   },
   instantiate::{Door, applies, binding, own_package},
   model::{
-    Applied, Bytes, Collection, DefKind, IntPrimitive, LiteralKind, ModelBuilder, ObjectEntry,
-    Primitive, Resolution, Shape, Text, TypeParamRef, Written,
+    Applied, Bytes, Collection, ConstantUse, DefKind, Expr, IntPrimitive, Keys, LiteralKind,
+    ModelBuilder, NamedTy, ObjectEntry, Origin, Primitive, Resolution, Shape, Text, TyKind,
+    TypeParamRef, Written,
   },
   positions::{AliasUse, Derived, Expanded, Expansions},
   raw::{
@@ -2371,6 +2413,37 @@ impl<'p> Coercion<'_, 'p, '_> {
         self.application(application);
       }
     }
+  /// The default `tree` that `def` writes of its own, as it is read where it is written: against
+  /// `def`'s type with its own type parameters, non-null.
+  fn definition_reading(&mut self, def: DefId, tree: u32) -> Reading {
+    let own = self.own_type(def);
+    let ty = self.builder.intern_nullness(own, true);
+    self.reading(tree, Some(ty), Some(own))
+  }
+
+  /// The one unresolved row of `reading`, a default that `def`, a GraphQL built-in the root package
+  /// replaces, writes of its own, reported where it is written.
+  fn refused_default(&mut self, def: DefId, reading: Reading) -> Option<ValueId> {
+    let RawTree { root, source, .. } = self.raw_tree(reading.read())?;
+    let node = self.raw.nodes.get(root as usize).copied()?;
+    let at = Location::new(source, node.span);
+    let id = self.builder.push_value(at, true);
+    if let Some(ty) = reading.ty() {
+      self.builder.set_value_ty(id, ty);
+    }
+    self.path(id, node.kind);
+    let (code, label) = Site::Default.refusal();
+    self.reporter.report(
+      Diagnostic::builder(code, at)
+        .message(format!(
+          "`{}` replaces a GraphQL built-in scalar, which declares no default of its own",
+          Excerpt(self.builder.def_name(def))
+        ))
+        .primary_label(label)
+        .help("a built-in scalar's default is the language's: remove this one")
+        .build(),
+    );
+    Some(id)
   }
 
   /// The type `member` is written with, as instantiation typed it, and whether it is written

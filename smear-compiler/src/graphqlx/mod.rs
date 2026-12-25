@@ -86,18 +86,21 @@
 //! and the primitives the program writes included: its kind, name, module, location, origin and
 //! description; its contributions, its own and then its extensions', each a [`Contribution`] with
 //! its location, its extent and what it wrote; its type parameters with their defaults, and its
-//! bounds; its `implements` entries, union members and applications; a directive definition's
-//! locations and whether it is repeatable; its members, by kind; what the language makes of it, an
-//! intrinsic primitive, or a marker or a collection when its own package says so; a scalar's host
-//! types, each `@extern` its own package writes on it whose values fit, an [`Extern`], a built-in
-//! having none; its [`tier`](Def::tier), the least of `core`, `alloc` and `std` that holds what
-//! its members, its union members and its host types need, a built-in's being its package's and a
-//! directive's `core`; whether it is compile-time metadata, which only the types of a
-//! directive no operation can apply and applications' type arguments reach,
+//! bounds; its `implements` entries, union members, aliased type ([`Def::aliased`]), own default
+//! ([`Def::default`]), constant declaration ([`Def::constant`]) and applications; a directive
+//! definition's locations and whether it is repeatable; its members, by kind; what the language
+//! makes of it, an intrinsic primitive, or a marker or a collection when its own package says so; a
+//! scalar's host types, each `@extern` its own package writes on it whose values fit, an
+//! [`Extern`], a built-in having none; its [`tier`](Def::tier), the least of `core`, `alloc` and
+//! `std` that holds what its members, its union members and its host types need, a built-in's being
+//! its package's and a directive's `core`; whether it is compile-time metadata, which only the
+//! types of a directive no operation can apply and applications' type arguments reach,
 //! [`is_metadata`](Def::is_metadata); and whether it grows, one of its type parameters reaching
 //! itself with a type argument that wraps what it was given, [`grows`](Def::grows), read off the
 //! graph [`UnboundedInstantiation`] builds, over the types that values write as well. A definition,
 //! a contribution and a member each answer `has_errors()`: whether a phase or a rule reported an
+//! error in it, a syntax error aside. GraphQL's introspection meta-types are definitions of
+//! [`Origin::Compat`], which a code generator skips.
 //!
 //! [`Model::member`] answers each field, argument, input field and enum value, a [`Member`]: its
 //! kind, name, owner, parent, location, extent and description, its type, its default, a field's
@@ -116,25 +119,23 @@
 //! read off what it declares, and for `core`'s `MapKey` off what it is.
 //!
 //! [`Model::value`] answers each value, a [`Value`], coerced to the type expected where it stands,
-//! each nested value one of its own: a [`ValueKind`], with its location, its type, the path a
-//! value written as a path writes, and whether the author wrote it or a default filled it. Suffixed
-//! numbers match their exact type (or `NonZero` of it) without widening and keep their suffix in
-//! [`IntValue::text`] and [`FloatValue::text`]; `char` takes a `char` literal (`ValueKind::Char`)
-//! or, under [`Options::char_from_string`], a one-character string. An input object's fields are
-//! found by name, a set's elements and a map's entries are each coerced against their collection's
-//! types, a `TypeRef` value is the definition its path names, and a value of a custom scalar that
-//! is no collection but `null`, of a type that still names a type parameter, or of a type that can
-//! take none is kept as written, a [`ValueKind::Literal`], and, under
-//! [`Options::extern_collections_as_written`], so is an extern collection's literal that is not its
-//! own, but a whole `null` at a type that still names a type parameter and that no instantiation
-//! takes, which is refused and [`ValueKind::Unresolved`].
+//! each nested value one of its own: a [`ValueKind`], with its location, its type, the path a value
+//! written as a path writes, its provenance or operator tree ([`Value::expr`]: [`Expr::Constant`],
+//! [`Expr::Unary`] or [`Expr::Binary`]), whether its value lies in its type's range
+//! ([`Value::is_in_range`], which may be `false` only on an intermediate operand under
 //! [`IntegerArithmetic::FinalValue`]), and whether the author wrote it or a default filled it.
 //! Suffixed numbers match their exact type (or `NonZero` of it) without widening and keep their
 //! suffix in [`IntValue::text`] and [`FloatValue::text`]; `char` takes a `char` literal
 //! (`ValueKind::Char`) or, under [`Options::char_from_string`], a one-character string; inside a
 //! `const { … }` block, `b"…"` and `b"""…"""` produce `bytes` (`ValueKind::Bytes`) and `i"…"` and
 //! `i"""…"""` produce `id` (`ValueKind::String`), and float constant expressions follow IEEE 754
+//! arithmetic for `f32` and `f64`. An input object's fields are found by name, an output field's
+//! default may be a literal of an object type, which holds the fields it writes and no copy of the
+//! others, an interface's there is a [`VariantValue`], a value written with its type before it,
+//! `Url("…")`, answers that type, [`Value::typed`], a set's elements and a map's entries are each
 //! coerced against their collection's types, a `TypeRef` value is the definition its path names,
+//! and a value of a custom scalar that is no collection but `null` (outside a `const { … }` block),
+//! of a type that still names a type parameter (including a `const { … }` block kept as
 //! [`LiteralKind::Block`]), or of a type that can take none is kept as written, a
 //! [`ValueKind::Literal`], and, under [`Options::extern_collections_as_written`], so is an extern
 //! collection's literal that is not its own, but a whole `null` at a type that still names a type

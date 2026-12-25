@@ -123,6 +123,15 @@
 //! interned, with where it is written. No path in it is resolved: coercion, which runs after
 //! instantiation and knows the type expected, makes the model's values of the trees.
 //!
+//! A value may write a type before it, `Url("…")` or `Circle<f32> { r: 1 }`: its head. A head is a
+//! type occurrence, and so is each type nested in one, but no walk of the model reaches them: their
+//! rows are appended after every other, the schema's included, in one block, head by head in the
+//! order the values are read, each head's in pre-order. Each path is resolved where it is read, as
+//! a written type's is, and a type argument that names nothing is reported as one is anywhere. A
+//! head's own name is resolved in silence: one that names no type leaves its occurrence unresolved,
+//! and what it does name is kept beside it with its path, since what to say of it turns on the type
+//! expected. A head in a value past `Limits::max_values` is not read, as nothing of that value is.
+//!
 //! A value a supplied package writes is charged its literals to `Limits::max_values`, all of them,
 //! before any of it is read: they are counted with a stack as deep as the value nests, and no
 //! further than one past what is left, and the budget is the analysis's one, which coercion goes on
@@ -529,6 +538,8 @@ enum Occurrences {
   Applications,
   /// What each member holds, each direct member's and then its arguments'.
   Members,
+  /// The definition's own default, a scalar's, an enum's or an interface's.
+  Default,
 }
 
 /// One contribution as the second walk takes it.
@@ -587,6 +598,10 @@ struct Shape<'d, S> {
   input_values: &'d [InputValueDefinition<S>],
   /// An enum's values.
   enum_values: &'d [EnumValueDefinition<S>],
+  /// A scalar's, an enum's or an interface's own default.
+  default: Option<&'d DefaultInputValue<S>>,
+}
+
 /// Context carried while lowering a value tree inside or outside a `const { … }` block.
 #[derive(Clone, Copy, Default)]
 struct LowerCtx {
@@ -1571,6 +1586,13 @@ impl Lowering<'_, '_, '_> {
         }
       }
       Occurrences::Members => self.member_occurrences(part.site, &shape),
+      Occurrences::Default => {
+        if let Some(default) = shape.default
+          && let Some(tree) = self.value(part.site, default.value(), true)
+        {
+          self.values.def_defaults.insert(part.def, tree);
+        }
+      }
     }
   }
 
@@ -1593,6 +1615,7 @@ impl Lowering<'_, '_, '_> {
               scalar.directives(),
             );
             shape.clause = scalar.where_clause();
+            shape.default = scalar.default_value();
             Some(shape)
           }
           TypeDefinition::Object(object) => {
@@ -1615,6 +1638,7 @@ impl Lowering<'_, '_, '_> {
               interface.implements(),
               interface.directives(),
             );
+            shape.default = interface.default_value();
             if let Some(fields) = interface.fields_definition() {
               shape.clause = fields.where_clause();
               shape.fields = fields.target().field_definitions();
@@ -1641,6 +1665,7 @@ impl Lowering<'_, '_, '_> {
               enumeration.implements(),
               enumeration.directives(),
             );
+            shape.default = enumeration.default_value();
             if let Some(values) = enumeration.enum_values_definition() {
               shape.enum_values = values.enum_value_definitions();
             }
@@ -3650,6 +3675,7 @@ fn shape_of<'d, S>(
     fields: &[],
     input_values: &[],
     enum_values: &[],
+    default: None,
   }
 }
 

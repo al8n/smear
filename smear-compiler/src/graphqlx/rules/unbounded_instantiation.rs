@@ -1,12 +1,14 @@
 //! A generic definition that reaches itself with a type argument that grows is refused at the
 //! occurrence that grows it: the rule a backend composes, which `analyze` never runs.
 //!
-//! `begin` builds the growth graph over the whole model, the one `types::growth` builds: the graph
-//! the analysis builds once more after instantiation to answer `Def::grows`, so that which
-//! definitions grow is one fact, and a test holds the two to one answer over the corpus. A growing
-//! edge whose two ends share a strongly connected component is the refusal: it marks the type that
-//! holds it, which keeps the least index of such an argument, and each type that holds a marked one
-//! keeps the default that fills the argument it is reported for.
+//! `begin` builds the growth graph over the whole model, the one `types::growth` builds. The
+//! analysis builds it too, after instantiation, to answer `Def::grows`, and there it also follows
+//! the types that values write, whose occurrences the finished model keeps for the values it holds
+//! alone. So `Def::grows` holds for every definition the rule's graph finds to grow, and the two
+//! are equal for a program in which no such type grows one: a test holds them to that over the
+//! corpus. A growing edge whose two ends share a strongly connected component is the refusal: it
+//! marks the type that holds it, which keeps the least index of such an argument, and each type
+//! that holds a marked one keeps the default that fills the argument it is reported for.
 //!
 //! The hooks report at a written occurrence in a followed position whose own type is marked, or
 //! holds a marked type that none of its written children's own types holds, and at the path of an
