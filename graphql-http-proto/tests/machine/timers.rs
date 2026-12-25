@@ -21,6 +21,11 @@ fn counted() -> String {
   )
 }
 
+/// Options that measure no rate, so that a row tests the one timer it names.
+fn no_rates() -> Options {
+  Options::new().with_rate_window(Duration::ZERO)
+}
+
 /// The connection is still at `level` after `ms` less one, and is closed after `ms`.
 fn closes_after(harness: &mut Harness, ms: u64, level: TransportState) {
   harness.advance(ms - 1);

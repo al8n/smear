@@ -372,6 +372,7 @@ pub(crate) struct Pending {
   ticket: Ticket,
 }
 
+impl Pending {
 /// A principal the application answered for one ticket, with the term of that answer.
 ///
 /// [`authenticated`] alone makes one.
