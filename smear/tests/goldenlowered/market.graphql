@@ -1,0 +1,120 @@
+"""
+A small shop.
+
+It sells tea.
+"""
+schema {
+  query: Query
+  mutation: Change
+}
+
+"""What has a key."""
+interface KeyedString {
+  key: String!
+}
+
+"""What has a key."""
+interface KeyedU64 {
+  key: U64!
+}
+
+"""A part of a longer list."""
+type PageProduct {
+  items: [Product!]!
+
+  """Where the next part begins, when there is one."""
+  next: String
+}
+
+"""A part of a longer list."""
+type PageShelf {
+  items: [Shelf!]!
+
+  """Where the next part begins, when there is one."""
+  next: String
+}
+
+"""Something to buy."""
+type Product implements KeyedU64 {
+  key: U64!
+  name: String!
+  price: Money!
+  stock: [StringU16NonNullEntry!]!
+  tags: [String!]!
+  image: Bytes
+  old: Float @deprecated(reason: "Use `price`.")
+  older: Float @deprecated
+}
+
+type Shelf implements KeyedString {
+  key: String!
+  products(first: Int!, after: String): PageProduct!
+  search(
+    """What to look for."""
+    text: String!
+    exact: Boolean
+  ): PageProduct
+}
+
+type Money {
+  cents: I64!
+  currency: Currency!
+}
+
+enum Currency {
+  """In all of the euro area."""
+  EUR
+  NZD
+  FRF @deprecated(reason: "Use \"EUR\".")
+}
+
+scalar Url @specifiedBy(url: "https://url.spec.whatwg.org/")
+
+union Found = Product | PageShelf | FoundInt | FoundMoneyList
+
+"""The member `Int` of `Found`."""
+type FoundInt {
+  value: Int!
+}
+
+"""The member `[Money!]` of `Found`."""
+type FoundMoneyList {
+  value: [Money!]!
+}
+
+input NewProduct {
+  name: String!
+
+  """In cents."""
+  price: I64!
+  link: Url
+}
+
+type Query {
+  top: [Found!]!
+  keyed(key: U64!): KeyedU64
+  shelf: Shelf
+}
+
+type Change {
+  add(product: NewProduct!): Product
+  count: U32!
+}
+
+"""An entry of a map."""
+type StringU16NonNullEntry {
+  key: String!
+  value: Int!
+}
+
+"""A sequence of bytes, written in Base64 (RFC 4648)."""
+scalar Bytes
+
+"""A signed integer of 64 bits, written as a string."""
+scalar I64
+
+"""An unsigned integer of 32 bits."""
+scalar U32
+
+"""An unsigned integer of 64 bits, written as a string."""
+scalar U64

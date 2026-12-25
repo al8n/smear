@@ -1,0 +1,82 @@
+"""
+A small shop.
+
+It sells tea.
+"""
+schema {
+  query: Query
+  mutation: Change
+}
+
+"What has a key."
+interface Keyed<K> {
+  key: K!
+}
+
+"A part of a longer list."
+type Page<T> {
+  items: [T!]!
+  "Where the next part begins, when there is one."
+  next: string
+}
+
+"Something to buy."
+type Product implements Keyed<u64> {
+  key: u64!
+  name: string!
+  cost: i64!
+  price: Money!
+  stock: HashMap<string, u16!>!
+  tags: HashSet<string>!
+  image: bytes
+  old: f64 @deprecated(reason: "Use `price`.")
+  older: f64 @deprecated
+}
+
+type Shelf implements Keyed<string> {
+  key: string!
+  products(first: i32!, after: string): Page<Product>!
+  search(
+    "What to look for."
+    text: string!
+    exact: bool
+  ): Page<Product!>
+}
+
+type Money {
+  cents: i64!
+  currency: Currency!
+}
+
+enum Currency {
+  "In all of the euro area."
+  EUR
+  NZD
+  FRF @deprecated(reason: "Use \"EUR\".")
+}
+
+scalar Url @specifiedBy(url: "https://url.spec.whatwg.org/")
+
+union Found = Product | Page<Shelf> | i32 | [Money!]
+
+input NewProduct {
+  name: string!
+  "In cents."
+  price: i64!
+  link: Url
+}
+
+type Query {
+  top: [Found!]!
+  keyed(key: u64!): Keyed<u64>
+  shelf: Shelf
+}
+
+type Change {
+  add(product: NewProduct!): Product
+  count: NonZero<u32>!
+}
+
+type Unused {
+  x: Int
+}
