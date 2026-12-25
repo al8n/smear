@@ -538,8 +538,9 @@ pub(crate) fn coerce(
   };
   // The model's built-ins answer nothing until it is finished: `core`'s declarations do.
   let meanings = Meanings::declared(declarations, builder);
-  // Every enum's values and every input object's fields, the first of each name: what an enum
-  // value's name, and an object literal's field, is looked up by.
+  // Every enum's values and every input object's fields, the first of each name, and an object
+  // type's where an object literal may be of one: what an enum value's name, and an object
+  // literal's field, is looked up by.
   let mut members: BTreeMap<(DefId, Sym), MemberId> = BTreeMap::new();
   // The input objects their own package applies `@oneOf` to, in id order.
   let mut one_of: Vec<DefId> = Vec::new();
@@ -571,7 +572,13 @@ pub(crate) fn coerce(
     {
       as_written.push(def);
     }
-    if !matches!(kind, Some(DefKind::Enum | DefKind::InputObject)) {
+    let looked_up = match kind {
+      Some(DefKind::Enum | DefKind::InputObject) => true,
+      // An object literal is of an object type in a tree that leans on types' defaults alone.
+      Some(DefKind::Object) => raw.leans,
+      _ => false,
+    };
+    if !looked_up {
       continue;
     }
     for member in builder.def_members(def) {
@@ -1317,7 +1324,7 @@ enum Base {
   Bytes,
   /// This enum.
   Enum(DefId),
-  /// This input object.
+  /// This input object; or this object type, in a tree that leans on types' defaults.
   Object(DefId),
   /// A set of this element.
   Set(TyId),
@@ -5768,7 +5775,13 @@ impl<'p> Coercion<'_, 'p, '_> {
       return;
     };
     let one_of = self.one_of.binary_search(&def).is_ok();
+    // A field left out there is its default, its own or its type's, and is no copy; a OneOf input
+    // object keeps its own rule.
+    let leans = tree.leans && !one_of;
     let mut merge = self.merge(def, fields);
+    if leans {
+      merge.default = merge.default_end;
+    }
     // Each field's type is read under the object's type arguments.
     let env = making.ty.map(|ty: TyId| (ty, def));
     if mode.written() {
@@ -6051,9 +6064,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Reports the field whose name is written at `at`, in the source `source`, that the input
-  /// object `def` does not declare: with the nearest of `def`'s fields in the help, when one is
-  /// within reach and the analysis's budget for near misses lasts.
+  /// Reports the field whose name is written at `at`, in the source `source`, that `def`, an input
+  /// object or an object type, does not declare: with the nearest of `def`'s fields in the help,
+  /// when one is within reach and the analysis's budget for near misses lasts. GraphQL's code is an
+  /// input object's; an object type's literal stands in a field's default alone, whose code it is.
   fn unknown_field(&mut self, def: DefId, at: SimpleSpan, source: u32) {
     let builder: &ModelBuilder = &*self.builder;
     let written: &[u8] = self.raw.text(source, at);
@@ -6067,17 +6081,25 @@ impl<'p> Coercion<'_, 'p, '_> {
       .scopes
       .nearest(written, &mut candidates)
       .map(|spelled: &[u8]| format!("did you mean `{}`?", Excerpt(spelled)));
+    let (what, (code, label)) = if builder.def_kind(def) == Some(DefKind::Object) {
+      ("object", Site::Default.refusal())
+    } else {
+      (
+        "input object",
+        (
+          schema::UNDEFINED_INPUT_OBJECT_FIELD,
+          "undefined input object field",
+        ),
+      )
+    };
     let message = format!(
-      "the input object `{}` declares no field named `{}`",
+      "the {what} `{}` declares no field named `{}`",
       Excerpt(builder.def_name(def)),
       Excerpt(written)
     );
-    let mut report = Diagnostic::builder(
-      schema::UNDEFINED_INPUT_OBJECT_FIELD,
-      Location::new(source, at),
-    )
-    .message(message)
-    .primary_label("undefined input object field");
+    let mut report = Diagnostic::builder(code, Location::new(source, at))
+      .message(message)
+      .primary_label(label);
     if let Some(near) = near {
       report = report.help(near);
     }

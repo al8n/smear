@@ -1828,6 +1828,12 @@ impl Lowering<'_, '_, '_> {
       if self.builder.names_refused() {
         return;
       }
+      if let Some(default) = field.default_value() {
+        let Some(tree) = self.value(site, default.value(), true) else {
+          return;
+        };
+        self.field_default(member, tree);
+      }
       self.member_applications(site, member, field.directives());
       if self.builder.names_refused() {
         return;
@@ -1858,6 +1864,20 @@ impl Lowering<'_, '_, '_> {
     }
   }
 
+  /// Gives `member`, an output field, the default whose tree is `tree`: one that leans on types'
+  /// defaults, as [`RawTree::leans`] says of it.
+  fn field_default(&mut self, member: MemberId, tree: u32) {
+    debug_assert!(
+      self
+        .values
+        .trees
+        .get(tree as usize)
+        .is_some_and(|tree: &RawTree| tree.leans),
+      "an output field's default leans on types' defaults"
+    );
+    self.values.defaults.insert(member, tree);
+  }
+
   /// What `member`, the input value `value` writes where `site` says, holds: its type, its default
   /// and its applications.
   fn input_value<S: AsRef<[u8]>>(
@@ -1874,7 +1894,7 @@ impl Lowering<'_, '_, '_> {
       return;
     }
     if let Some(default) = value.default_value() {
-      let Some(tree) = self.value(site, default.value()) else {
+      let Some(tree) = self.value(site, default.value(), false) else {
         return;
       };
       self.values.defaults.insert(member, tree);
@@ -2004,7 +2024,7 @@ impl Lowering<'_, '_, '_> {
     // A stable sort: two of one name keep their written order.
     kept.sort_by_key(|&(member, _, _): &(MemberId, Location, &ConstInputValue<S>)| member);
     for (member, at, value) in kept {
-      let Some(tree) = self.value(site, value) else {
+      let Some(tree) = self.value(site, value, false) else {
         return;
       };
       self.values.arguments.push(RawArgument {
@@ -2064,7 +2084,15 @@ impl Lowering<'_, '_, '_> {
   /// A supplied package's value is charged its literals first, all of them, as [`literals`] counts
   /// them: one whose literals are more than `Limits::max_values` has left is refused whole, as
   /// [`refused_value`](Self::refused_value) says, and none of it is read.
-  fn value<S: AsRef<[u8]>>(&mut self, site: Site<'_>, value: &ConstInputValue<S>) -> Option<u32> {
+  ///
+  /// `leans` when it stands where an object literal may leave a field to its type's default: what
+  /// the tree keeps, since coercion sees no position but the tree's.
+  fn value<S: AsRef<[u8]>>(
+    &mut self,
+    site: Site<'_>,
+    value: &ConstInputValue<S>,
+    leans: bool,
+  ) -> Option<u32> {
     if self.builder.names_refused() {
       return None;
     }
@@ -2072,7 +2100,7 @@ impl Lowering<'_, '_, '_> {
     let charged = if source >= self.supplied {
       let left = self.values.budget.left();
       let Some(count) = literals(value, left) else {
-        return Some(self.refused_value(site, value, left));
+        return Some(self.refused_value(site, value, left, leans));
       };
       self.values.budget.take(count);
       Some(count)
@@ -2420,7 +2448,13 @@ impl Lowering<'_, '_, '_> {
   /// `Limits::max_values` has left: `resource-limit` once, at the whole of it, and one node of
   /// `RawKind::Refused` there, which coercion makes one unresolved row. Nothing is charged, and
   /// nothing of it is read: no path in it is interned, and no field's name looked up.
-  fn refused_value<S>(&mut self, site: Site<'_>, value: &ConstInputValue<S>, left: u32) -> u32 {
+  fn refused_value<S>(
+    &mut self,
+    site: Site<'_>,
+    value: &ConstInputValue<S>,
+    left: u32,
+    leans: bool,
+  ) -> u32 {
     let source = site.source.get();
     let span = *value.as_span();
     let max = self.values.budget.max();
