@@ -12,7 +12,7 @@
 //!
 //! The `unclosed` list is a **macro argument**, so each dialect states its own pairs. GraphQLx
 //! states a fourth — `<>` — because its lexer depth-counts `<` and `>` alongside the other three
-//! (`smear-lexer/src/graphqlx/syntactic/mod.rs:807-814`). That fourth entry is the single line in
+//! (`smear-lexer/src/graphqlx/syntactic/scan.rs`). That fourth entry is the single line in
 //! this task that a reviewer cannot check by symmetry with GraphQL, and it is the line that
 //! decides whether an unterminated generic list reports `Unclosed::Angle` or the catch-all's
 //! `Other("unclosed delimiter")`.
@@ -28,19 +28,17 @@ use smear::parser::{
 };
 use tokora::{
   SimpleSpan,
-  emitter::FromUnclosed,
   error::{
     MaybeTerminal, UnclosedAngle, UnclosedBrace, UnclosedBracket, UnclosedParen, UnexpectedEot,
   },
 };
 
 type Errs = GraphqlxLosslessErrors<&'static str>;
-type Lx<'a> = LosslessLexer<'a, &'a str>;
 
 /// The container holds exactly one error; hand it back.
 macro_rules! only_error {
   ($err:expr) => {{
-    let errs: Errs = <Errs as FromUnclosed<'_, Lx<'_>, GraphQLx>>::from_unclosed($err);
+    let errs = Errs::from($err);
     let mut it = errs.into_iter();
     let first = it.next().expect("the conversion produced no error at all");
     assert!(it.next().is_none(), "the conversion produced more than one");
@@ -314,12 +312,12 @@ fn a_lexer_error_lands_as_error_data_lexer_not_as_a_note() {
 /// holds one error at the prefix's span, the incomplete number the prefix is at the end of input.
 #[test]
 fn a_bare_radix_prefix_reaches_the_lossless_layer_as_an_incomplete_number() {
-  use smear::lexer::SyntaxErrorKind;
-  use tokora::Lexer as _;
+  use smear::lexer::{SyntaxErrorKind, Tokens};
+  use tokora::lexer::Lexed;
 
-  let mut lexer = Lx::new("0x)");
-  let errors = match lexer.lex() {
-    Some(Err(errors)) => errors,
+  let first = Tokens::<LosslessLexer>::new("0x)").next();
+  let errors = match first.map(|item| item.into_data()) {
+    Some(Lexed::Error(errors)) => errors,
     other => panic!("a radix prefix with no digit lexed as {other:?}"),
   };
   assert_eq!(errors.len(), 1, "{errors:?}");

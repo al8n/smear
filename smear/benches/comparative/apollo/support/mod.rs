@@ -77,11 +77,14 @@
 use core::hint::black_box;
 
 use apollo_parser::cst::{self, CstNode as _};
-use smear::parser::graphql::lossless::{
-  self as smear_lossless, GraphqlLosslessLexer, Parse as SmearParse,
-  ast::{self as smear_ast, cast as smear_cast},
+use smear::{
+  lexer::Tokens,
+  parser::graphql::lossless::{
+    self as smear_lossless, GraphqlLosslessLexer, Parse as SmearParse,
+    ast::{self as smear_ast, cast as smear_cast},
+  },
 };
-use tokora::{Lexer as _, emitter::Severity};
+use tokora::emitter::Severity;
 
 pub mod dump;
 pub mod oracle;
@@ -167,10 +170,13 @@ pub const CORPUS: &[Entry] = &[
 /// it checked.
 #[inline]
 pub fn smear_lex(src: &str) -> usize {
-  let mut lexer = GraphqlLosslessLexer::<'_, str>::new(src);
   let mut count = 0usize;
-  while let Some(res) = lexer.lex() {
-    black_box(res.expect("smear lexer error on a gate-passing entry"));
+  for item in Tokens::<GraphqlLosslessLexer<'_, str>>::new(src) {
+    black_box(
+      item
+        .data
+        .expect_token("smear lexer error on a gate-passing entry"),
+    );
     count += 1;
   }
   count

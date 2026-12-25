@@ -489,20 +489,19 @@ mod graphql {
   #[test]
   fn a_kept_lexer_batch_answers_through_its_first_error() {
     use smear::{
-      diagnostic::Location, lexer::graphql::lossless::LosslessLexer,
+      diagnostic::Location,
+      lexer::{Tokens, graphql::lossless::LosslessLexer},
       parser::graphql::lossless::GraphqlLosslessErrors,
     };
-    use tokora::Lexer as _;
+    use tokora::lexer::Lexed;
 
     let src = "{ a ? b }";
-    let mut lexer = LosslessLexer::<&str>::new(src);
-    let batch = loop {
-      match lexer.lex() {
-        Some(Err(errors)) => break errors,
-        Some(Ok(_)) => {}
-        None => panic!("{src:?} lexed without an error"),
-      }
-    };
+    let batch = Tokens::<LosslessLexer>::new(src)
+      .find_map(|item| match item.data {
+        Lexed::Error(errors) => Some(errors),
+        Lexed::Token(_) => None,
+      })
+      .expect("the text holds an error");
 
     let kept: GraphqlLosslessErrors<&str> = batch.into();
     assert!(
@@ -883,20 +882,18 @@ mod graphqlx {
   fn a_kept_lexer_batch_answers_through_its_first_error() {
     use smear::{
       diagnostic::{Diagnose, Location},
-      lexer::{graphqlx::lossless::LosslessLexer, tokora::SimpleSpan},
+      lexer::{Tokens, graphqlx::lossless::LosslessLexer, tokora::SimpleSpan},
       parser::graphqlx::lossless::GraphqlxLosslessErrors,
     };
-    use tokora::Lexer as _;
+    use tokora::lexer::Lexed;
 
     let src = "type T { f(x: Int = 0xZZ): Int }";
-    let mut lexer = LosslessLexer::<&str>::new(src);
-    let batch = loop {
-      match lexer.lex() {
-        Some(Err(errors)) => break errors,
-        Some(Ok(_)) => {}
-        None => panic!("{src:?} lexed without an error"),
-      }
-    };
+    let batch = Tokens::<LosslessLexer>::new(src)
+      .find_map(|item| match item.data {
+        Lexed::Error(errors) => Some(errors),
+        Lexed::Token(_) => None,
+      })
+      .expect("the text holds an error");
 
     let kept: GraphqlxLosslessErrors<&str> = batch.into();
     assert!(

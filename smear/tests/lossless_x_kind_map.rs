@@ -33,11 +33,12 @@ use std::{collections::BTreeSet, fs, path::PathBuf};
 
 use smear::parser::{
   graphqlx::{kinds::SyntaxKind as X, lossless::kind_map::token_kind},
-  lexer::graphqlx::lossless::{
-    LosslessLexer, LosslessState, LosslessToken, LosslessTokenKind as LK,
+  lexer::{
+    Tokens,
+    graphqlx::lossless::{LosslessLexer, LosslessState, LosslessToken, LosslessTokenKind as LK},
   },
 };
-use tokora::Lexer as _;
+use tokora::lexer::Lexed;
 
 /// One snippet, the lexer kind it must produce, and the tree image it must map to.
 ///
@@ -127,12 +128,12 @@ fn lex_one(src: &str) -> LosslessToken<&str> {
 
 /// [`lex_one`] from `state`.
 fn lex_one_from(src: &str, state: LosslessState) -> LosslessToken<&str> {
-  let mut lexer = LosslessLexer::<&str>::with_state(src, state);
-  let Some(Ok(token)) = lexer.lex() else {
+  let mut tokens = Tokens::<LosslessLexer>::resume(src, 0, state);
+  let Some(Lexed::Token(token)) = tokens.next().map(|item| item.data) else {
     panic!("`{src}` must lex as a token");
   };
   assert!(
-    lexer.lex().is_none(),
+    tokens.next().is_none(),
     "`{src}` must lex as exactly ONE token, or the case says nothing about the one it names"
   );
   token

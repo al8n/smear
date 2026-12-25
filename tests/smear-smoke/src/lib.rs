@@ -43,7 +43,7 @@
 //!
 //! [#81]: https://github.com/al8n/smear/issues/81
 
-use smear::{lexer::tokora::Lexer as _, parser::graphql::syntactic as graphql_syntactic};
+use smear::{lexer::Tokens, parser::graphql::syntactic as graphql_syntactic};
 
 /// `std` — the OS tier. Off, the crate is `no_std` and `thiserror` builds without its `std`
 /// feature, so the crate's `#[derive(thiserror::Error)]` types lose their
@@ -59,22 +59,12 @@ pub fn std_tier() -> &'static str {
 
 /// `graphql` — the GraphQL dialect in the lexer: a syntactic lex driven to exhaustion.
 pub fn graphql_lexer(src: &str) -> usize {
-  let mut lexer = smear::lexer::graphql::syntactic::SyntacticLexer::<str>::new(src);
-  let mut tokens = 0usize;
-  while lexer.lex().is_some() {
-    tokens += 1;
-  }
-  tokens
+  Tokens::<smear::lexer::graphql::syntactic::SyntacticLexer>::new(src).count()
 }
 
 /// `graphqlx` — the GraphQLx dialect in the lexer: the extended token set, over the same driver.
 pub fn graphqlx_lexer(src: &str) -> usize {
-  let mut lexer = smear::lexer::graphqlx::syntactic::SyntacticLexer::<str>::new(src);
-  let mut tokens = 0usize;
-  while lexer.lex().is_some() {
-    tokens += 1;
-  }
-  tokens
+  Tokens::<smear::lexer::graphqlx::syntactic::SyntacticLexer>::new(src).count()
 }
 
 /// `parser` — the parser tower: a GraphQL executable document, parsed to an AST.
@@ -1380,9 +1370,9 @@ where
 /// The `same_type` binding is the assertion: it only compiles if the alias resolves to the very
 /// type `smear::lexer` names, rather than to some parallel re-export.
 pub fn nested_lexer_alias(src: &str) -> usize {
-  let via_alias = smear::parser::lexer::graphql::syntactic::SyntacticLexer::<str>::new(src);
-  let same_type: smear::lexer::graphql::syntactic::SyntacticLexer<'_, str> = via_alias;
-  same_type.span().len()
+  let via_alias = Tokens::<smear::parser::lexer::graphql::syntactic::SyntacticLexer>::new(src);
+  let same_type: Tokens<'_, smear::lexer::graphql::syntactic::SyntacticLexer> = via_alias;
+  same_type.count()
 }
 
 /// `smear::lexer::tokora` — the nested `tokora` re-export, an existing public path.

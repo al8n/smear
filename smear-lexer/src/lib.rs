@@ -55,6 +55,12 @@ pub use string_lexer::*;
 
 pub use float_value::{DecimalFloat, NORMALIZED_FLOAT_LEN, Sign, normalize_decimal_float};
 
+/// The items of a source by one of this crate's lexers, for those who only lex.
+///
+/// It is tokora's, under this crate's own name.
+#[doc(inline)]
+pub use tk::Tokens;
+
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use error::SyntaxErrorKind;
@@ -143,14 +149,11 @@ pub mod punctuator;
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use smear_lexer::graphql::syntactic::Lexer;
+/// ```
+/// use smear_lexer::{Tokens, graphql::syntactic::SyntacticLexer};
 ///
-/// let source = "query { user { id } }";
-/// let tokens = Lexer::new(source);
-/// for token in tokens {
-///   // Only syntactically significant tokens (whitespace automatically skipped)
-/// }
+/// // Only syntactically significant tokens: the blanks are skipped.
+/// assert_eq!(Tokens::<SyntacticLexer>::new("query { user { id } }").count(), 7);
 /// ```
 #[cfg(all(any(feature = "std", feature = "alloc"), feature = "graphql"))]
 #[cfg_attr(
@@ -210,12 +213,11 @@ pub mod graphql;
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use smear_lexer::graphqlx::syntactic::Lexer;
+/// ```
+/// use smear_lexer::{Tokens, graphqlx::syntactic::SyntacticLexer};
 ///
-/// let source = "use \"./types\"::User";
-/// let tokens = Lexer::new(source);
-/// // Fast tokenization with trivia automatically skipped
+/// // `use`, `~`, `::`, `geo`, `::` and `Point`: the blank is skipped.
+/// assert_eq!(Tokens::<SyntacticLexer>::new("use ~::geo::Point").count(), 6);
 /// ```
 ///
 /// # Note
@@ -263,8 +265,13 @@ pub(crate) mod text;
 ))]
 mod scan_tests;
 
-/// Dialect-agnostic SIMD-lexer primitives shared by the GraphQL and GraphQLx
-/// SIMD lexers.
+#[cfg(all(
+  test,
+  any(feature = "std", feature = "alloc"),
+  any(feature = "graphql", feature = "graphqlx")
+))]
+mod steps;
+
 #[cfg(all(
   any(feature = "std", feature = "alloc"),
   any(feature = "graphql", feature = "graphqlx")

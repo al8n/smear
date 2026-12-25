@@ -1,14 +1,15 @@
 use std::vec::Vec;
 
-use tokora::lexer::Lexer;
+use tokora::SimpleSpan;
 
 use crate::{
   LitInlineStr,
   graphql::syntactic::{SyntacticLexer, SyntacticToken},
+  steps::Steps,
 };
 
 fn lex_all(src: &[u8]) -> Vec<SyntacticToken<&[u8]>> {
-  let mut lexer = SyntacticLexer::<[u8]>::new(src);
+  let mut lexer = Steps::<SyntacticLexer<'_, [u8]>>::new(src);
   let mut out = Vec::new();
   while let Some(tok) = lexer.lex() {
     out.push(tok.unwrap());
@@ -62,35 +63,24 @@ fn inline_string_in_query() {
 
 #[test]
 fn lone_quote_at_eof_is_error() {
-  let mut lexer = SyntacticLexer::<[u8]>::new(b"\"");
+  let mut lexer = Steps::<SyntacticLexer<'_, [u8]>>::new(b"\"");
   let tok = lexer.lex().unwrap();
   assert!(tok.is_err());
-  assert_eq!(lexer.error_span(), Some(tokora::SimpleSpan::new(0, 1)));
+  assert_eq!(lexer.span(), SimpleSpan::new(0, 1));
 }
 
 #[test]
-fn span_and_slice_track_error_token() {
-  // After an error, span()/slice() report the CURRENT (error) token, exactly
-  // like `LogosLexer` — not the previous valid token. error_span() reports the
-  // same span too.
+fn a_refused_literal_is_an_item_of_its_own() {
   let src = b"hello \"unterminated";
-  let mut lexer = SyntacticLexer::<[u8]>::new(src);
+  let mut lexer = Steps::<SyntacticLexer<'_, [u8]>>::new(src);
 
-  // First token: identifier "hello" at 0..5.
   let first = lexer.lex().unwrap();
   assert!(first.is_ok());
-  assert_eq!(lexer.span(), tokora::SimpleSpan::new(0, 5));
-  assert!(lexer.error_span().is_none());
+  assert_eq!(lexer.span(), SimpleSpan::new(0, 5));
 
-  // Second token: unterminated inline string → error. The opening `"` is at
-  // byte 6 and the error token runs to end of input.
+  // The opening `"` is at byte 6, and the refusal goes on to the end of the input.
   let second = lexer.lex().unwrap();
   assert!(second.is_err());
-
-  let err_span = tokora::SimpleSpan::new(6, src.len());
-  // span()/slice() now reflect the error token (Logos parity).
-  assert_eq!(lexer.span(), err_span);
+  assert_eq!(lexer.span(), SimpleSpan::new(6, src.len()));
   assert_eq!(lexer.slice(), &src[6..]);
-  // error_span() still returns the error span too.
-  assert_eq!(lexer.error_span(), Some(err_span));
 }

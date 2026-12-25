@@ -51,6 +51,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use smear::{
   lexer::{
+    Tokens,
     graphqlx::syntactic::{SyntacticLexer, SyntacticToken},
     tk::{Failure, Limits, ParserContext, Verbose, parse::parse_with},
   },
@@ -61,7 +62,7 @@ use smear::{
     syntactic::{self, GraphqlxLexer, document},
   },
 };
-use tokora::{Lexer as _, SimpleSpan};
+use tokora::{SimpleSpan, lexer::Lexed};
 
 #[path = "support/span_extent.rs"]
 mod extent;
@@ -161,13 +162,17 @@ fn block_extents(src: &str) -> Vec<(usize, usize)> {
 /// everything else from the default state. The first lexer error is the answer.
 fn lexed(src: &str) -> Result<Vec<SimpleSpan>, String> {
   let blocks = block_extents(src);
-  let mut lexer = SyntacticLexer::<str>::new(src);
+  let mut tokens = Tokens::<SyntacticLexer>::new(src);
   let mut out = Vec::new();
   // The end of the block whose mode the lexer is in.
   let mut inside: Option<usize> = None;
-  while let Some(result) = lexer.lex() {
-    let token = result.map_err(|e| format!("{e:?}"))?;
-    let span = lexer.span();
+  while let Some(item) = tokens.next() {
+    let span = item.span;
+    let token = match item.data {
+      Lexed::Token(token) => token,
+      Lexed::Error(e) => return Err(format!("{e:?}")),
+    };
+    let mut state = *tokens.state();
     match inside {
       None => {
         if matches!(token, SyntacticToken::LBrace)
@@ -175,13 +180,15 @@ fn lexed(src: &str) -> Result<Vec<SimpleSpan>, String> {
             .iter()
             .find(|(start, end)| *start <= span.start() && span.end() < *end)
         {
-          lexer.state_mut().enter_const_block();
+          state.enter_const_block();
+          tokens = Tokens::resume(src, span.end(), state);
           inside = Some(end);
         }
       }
       Some(end) => {
         if span.end() == end {
-          lexer.state_mut().leave_const_block();
+          state.leave_const_block();
+          tokens = Tokens::resume(src, span.end(), state);
           inside = None;
         }
       }

@@ -1482,10 +1482,9 @@ fn a_token_ceiling_stops_the_lex_one_lexeme_past_itself() {
 
 /// Drives one lossless lexer to exhaustion and counts the items it produced.
 ///
-/// tokora's logos adapter **latches**: the one post-scan `check()` that trips returns its error
-/// as an item and every later `lex()` answers `None`. So this count is exactly the number of
-/// lexemes the ceiling permitted, plus the refusal itself — `max_tokens + 1` when the ceiling is
-/// reached, and the document's own lexeme count when it is not.
+/// The refusal of a ceiling is the last item: nothing comes behind it. So this count is exactly the
+/// number of lexemes the ceiling permitted, plus the refusal itself — `max_tokens + 1` when the
+/// ceiling is reached, and the document's own lexeme count when it is not.
 ///
 /// The ceiling is an `Option` for the reason [`Budgeted`]'s is: the property is a comparison
 /// between the capped and the uncapped reading of the same document, so one of the two lexes must
@@ -1493,19 +1492,14 @@ fn a_token_ceiling_stops_the_lex_one_lexeme_past_itself() {
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
 fn lex_items<'a, L>(src: &'a L::Source, max_tokens: Option<usize>) -> usize
 where
-  L: tokora::Lexer<'a, State: From<smear::lexer::limits::LosslessLimits>>,
+  L: smear::lexer::tk::Lexer<'a, State: From<smear::lexer::limits::LosslessLimits>>,
 {
   let limits = smear::lexer::limits::LosslessLimits::default();
   let limits = match max_tokens {
     Some(max) => limits.with_max_tokens(max),
     None => limits,
   };
-  let mut lexer = L::with_state(src, limits.into());
-  let mut items = 0usize;
-  while lexer.lex().is_some() {
-    items += 1;
-  }
-  items
+  smear::lexer::Tokens::<L>::resume(src, L::Offset::default(), limits.into()).count()
 }
 
 #[cfg(feature = "graphql")]
@@ -1554,7 +1548,7 @@ fn gqlx_slice_lexemes(src: &str, max_tokens: Option<usize>) -> usize {
 /// `smear-parser` ships `parse_document{,_with_limits}` over `&str` and nothing else, in either
 /// dialect, so two of the four copies are unreachable from the parser API. They are not
 /// unreachable: `LosslessToken<&[u8]>` is public, `LosslessLexer<'_, &[u8]>` is the alias for
-/// lexing it, and `max_tokens` is configured through `Lexer::with_state` exactly as the parser
+/// lexing it, and `max_tokens` is configured through the state it begins in exactly as the parser
 /// doors configure it. Driving all four cells through the lexer keeps them like-for-like rather
 /// than pinning two doors at one layer and two at another.
 ///
@@ -1565,7 +1559,7 @@ fn gqlx_slice_lexemes(src: &str, max_tokens: Option<usize>) -> usize {
 /// `CEILING + 1` is the unit
 /// `a_token_ceiling_stops_the_lex_one_lexeme_past_itself` establishes and this file's header
 /// derives: the charge lands before the check, so lexeme 101 takes the tally past 100 and
-/// tokora's post-scan `check()` latches on it.
+/// tokora's check behind the scan refuses it.
 ///
 /// # The four independent plants
 ///

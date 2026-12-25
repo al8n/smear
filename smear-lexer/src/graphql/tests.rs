@@ -1,6 +1,6 @@
 use core::marker::PhantomData;
 
-use tokora::{Lexer, SimpleSpan, state::RecursionLimitExceeded};
+use tokora::{SimpleSpan, state::RecursionLimitExceeded};
 
 use crate::{
   LitComplexInlineStr, LitInlineStr, LitPlainInlineStr,
@@ -9,6 +9,7 @@ use crate::{
     syntactic::{SyntacticLexer, SyntacticToken},
   },
   hints::{ExponentHint, FloatHint, LitStrDelimiterHint, UnpairedSurrogateHint},
+  steps::Steps,
 };
 
 /// The frozen syntactic error type these tests assert against. The SIMD
@@ -61,7 +62,7 @@ pub(super) trait TestToken<'a>:
 /// into the `TestToken` under test. `SyntacticToken` carries no trivia, so
 /// `is_ignored` is always `false` and this simply forwards each token.
 pub(super) struct TestLexer<'a, T> {
-  inner: SyntacticLexer<'a, str>,
+  inner: Steps<'a, SyntacticLexer<'a, str>>,
   _marker: PhantomData<T>,
 }
 
@@ -89,18 +90,18 @@ impl<'a, T: TestToken<'a>> Iterator for TestLexer<'a, T> {
 impl<'a, T: TestToken<'a>> TestLexer<'a, T> {
   pub fn new(source: &'a str) -> Self {
     Self {
-      inner: SyntacticLexer::new(source),
+      inner: Steps::new(source),
       _marker: PhantomData,
     }
   }
 
   pub fn span(&self) -> core::ops::Range<usize> {
-    let span = Lexer::span(&self.inner);
+    let span = self.inner.span();
     span.start()..span.end()
   }
 
   pub fn slice(&self) -> &'a str {
-    Lexer::slice(&self.inner)
+    self.inner.slice()
   }
 }
 

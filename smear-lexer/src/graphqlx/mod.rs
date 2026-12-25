@@ -1,9 +1,9 @@
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
-use tokora::{SimpleSpan, state::RecursionLimitExceeded, utils::DisplayHuman};
+use tokora::{SimpleSpan, lexer::Lexed, state::RecursionLimitExceeded, utils::DisplayHuman};
 
 use crate::{
   LitBlockStr, LitComplexBlockStr, LitComplexInlineStr, LitInlineStr, LitPlainBlockStr,
-  LitPlainInlineStr, LitStr, skip_block_str_from_bytes, skip_inline_str_simd,
+  LitPlainInlineStr, LitStr, Tokens, skip_block_str_from_bytes, skip_inline_str_simd,
   string_lexer::byte_str::ByteStrBody,
 };
 
@@ -592,10 +592,8 @@ fn scan_one_token_from<'a>(
   what: &'static str,
   state: syntactic::SyntacticState,
 ) -> Result<syntactic::SyntacticToken<&'a str>, error::LexerErrors<char, RecursionLimitExceeded>> {
-  use tokora::Lexer as _;
-
-  let mut lexer = syntactic::SyntacticLexer::<'a, str>::with_state(value, state);
-  let Some(first) = lexer.lex() else {
+  let mut tokens = Tokens::<syntactic::SyntacticLexer<'a, str>>::resume(value, 0, state);
+  let Some(first) = tokens.next() else {
     return Err(
       error::LexerError::const_new(
         SimpleSpan::new(0, value.len()),
@@ -604,9 +602,11 @@ fn scan_one_token_from<'a>(
       .into(),
     );
   };
-  let token = first?;
-  let span = lexer.span();
-  if span.start() != 0 || span.end() != value.len() || lexer.lex().is_some() {
+  let token = match first.data {
+    Lexed::Token(token) => token,
+    Lexed::Error(errors) => return Err(errors),
+  };
+  if first.span != SimpleSpan::new(0, value.len()) || tokens.next().is_some() {
     return Err(not_one_token(value.len(), what));
   }
   Ok(token)

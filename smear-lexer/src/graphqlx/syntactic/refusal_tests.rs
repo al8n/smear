@@ -1,25 +1,14 @@
-//! After-error `Lexer`-trait parity for the GraphQLx SIMD lexer, mirroring
-//! `graphql/syntactic/error_parity_tests.rs`.
+//! Where a refusal lies, frozen: its span and its text, and that no limit was met by it.
 //!
-//! Each case freezes the exact `span()`/`slice()`/`check()` render a
-//! `logos::Lexer` over the full `SyntacticToken` grammar yields for an
-//! error-producing input, as a hardcoded per-input constant. These tests drive
-//! the SIMD lexer over the same inputs and assert those three methods at every
-//! token (error or not) against the frozen render, giving per-token, post-error
-//! coverage.
+//! The renders are those of a Logos lexer over the whole `SyntacticToken` grammar.
 
 use std::string::String;
 
-use tokora::Lexer;
+use crate::{graphqlx::syntactic::SyntacticLexer, steps::Steps};
 
-use crate::{graphqlx::syntactic::SyntacticState, limits::SyntacticLimits};
-
-use crate::graphqlx::syntactic::SyntacticLexer;
-
-/// Render every token of a drive: `is_err`, `span()`, `slice()` at each step,
-/// plus `check()` whenever that step is an error. Panics if the drive never
-/// produces an error.
-fn render_error_path(mut lex: SyntacticLexer<'_, str>, src: &str) -> String {
+/// Every item: is it a refusal, its span, its text, and behind a refusal whether the state is within
+/// its limits. Panics if nothing is refused.
+fn render_error_path(mut lex: Steps<'_, SyntacticLexer<'_, str>>, src: &str) -> String {
   use std::fmt::Write as _;
   let mut out = String::new();
   let mut saw_error = false;
@@ -34,7 +23,7 @@ fn render_error_path(mut lex: SyntacticLexer<'_, str>, src: &str) -> String {
       lex.slice()
     );
     if is_err {
-      let _ = writeln!(out, "#{idx} check={:?}", lex.check());
+      let _ = writeln!(out, "#{idx} check={:?}", lex.state().check());
     }
     idx += 1;
   }
@@ -43,20 +32,10 @@ fn render_error_path(mut lex: SyntacticLexer<'_, str>, src: &str) -> String {
 }
 
 #[test]
-fn error_path_span_slice_check_match_logos() {
-  // GraphQLx delegates numbers, strings, and `.` whole to Logos, so every
-  // error below flows through `delegate_to_logos` except the recursion arm
-  // (covered separately):
-  //   - unterminated inline string
-  //   - bad escape
-  //   - unterminated block string
-  //   - bad radix (hex) number
-  //   - unknown byte
-  //   - `..` (unterminated spread, delegated)
-  //
-  // Every one of these non-recursion cases' `check()` comes back `Ok(())`:
-  // none of these errors perturb the recursion limiter — see
-  // `recursion_limit_region_matches_logos` below for the one path that does.
+fn a_refusal_covers_what_it_refuses() {
+  // One input for each way of a refusal: a string literal that is not closed or holds a bad escape,
+  // a block string that is not closed, a number the quick scan does not take, a character that
+  // begins no token, and a `.` that begins no number.
   const CASES: &[(&str, &str)] = &[
     (
       r#""unterminated"#,
@@ -86,69 +65,11 @@ fn error_path_span_slice_check_match_logos() {
   ];
 
   for (src, expected) in CASES {
-    let simd = SyntacticLexer::<str>::new(src);
+    let lexer = Steps::<SyntacticLexer>::new(src);
     assert_eq!(
-      &render_error_path(simd, src),
+      &render_error_path(lexer, src),
       expected,
       "mismatch for {src:?}"
     );
   }
-}
-
-#[test]
-fn recursion_limit_region_matches_logos() {
-  // At a low limit, every bracket past the limit yields the recursion error in
-  // the token's place, and the region also drives the `finish!` (ident) and
-  // decrease-bracket paths while over the limit. `check()` carries the
-  // *current* depth at each step (it reads live `RecursionLimiter` state, not a
-  // snapshot from when the error token was produced), so it changes
-  // token-to-token as brackets close. This GraphQLx region is `(`/`)`-only
-  // (like GraphQL's) and produces the same sequence — GraphQLx-specific
-  // recursion coverage over `<`/`>` lives in `tests/oracle.rs`'s low-recursion
-  // parity test.
-  let depth = 10;
-  let src = "(".repeat(depth) + "x" + &")".repeat(depth);
-  let limit = 3;
-  let expected = "\
-#0 is_err=false span=SimpleSpan { start: 0, end: 1 } slice=\"(\"
-#1 is_err=false span=SimpleSpan { start: 1, end: 2 } slice=\"(\"
-#2 is_err=false span=SimpleSpan { start: 2, end: 3 } slice=\"(\"
-#3 is_err=true span=SimpleSpan { start: 3, end: 4 } slice=\"(\"
-#3 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 4 })) }]))
-#4 is_err=true span=SimpleSpan { start: 4, end: 5 } slice=\"(\"
-#4 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 5 })) }]))
-#5 is_err=true span=SimpleSpan { start: 5, end: 6 } slice=\"(\"
-#5 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 6 })) }]))
-#6 is_err=true span=SimpleSpan { start: 6, end: 7 } slice=\"(\"
-#6 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 7 })) }]))
-#7 is_err=true span=SimpleSpan { start: 7, end: 8 } slice=\"(\"
-#7 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 8 })) }]))
-#8 is_err=true span=SimpleSpan { start: 8, end: 9 } slice=\"(\"
-#8 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 9 })) }]))
-#9 is_err=true span=SimpleSpan { start: 9, end: 10 } slice=\"(\"
-#9 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 10 })) }]))
-#10 is_err=true span=SimpleSpan { start: 10, end: 11 } slice=\"x\"
-#10 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 10 })) }]))
-#11 is_err=true span=SimpleSpan { start: 11, end: 12 } slice=\")\"
-#11 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 9 })) }]))
-#12 is_err=true span=SimpleSpan { start: 12, end: 13 } slice=\")\"
-#12 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 8 })) }]))
-#13 is_err=true span=SimpleSpan { start: 13, end: 14 } slice=\")\"
-#13 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 7 })) }]))
-#14 is_err=true span=SimpleSpan { start: 14, end: 15 } slice=\")\"
-#14 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 6 })) }]))
-#15 is_err=true span=SimpleSpan { start: 15, end: 16 } slice=\")\"
-#15 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 5 })) }]))
-#16 is_err=true span=SimpleSpan { start: 16, end: 17 } slice=\")\"
-#16 check=Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 4 })) }]))
-#17 is_err=false span=SimpleSpan { start: 17, end: 18 } slice=\")\"
-#18 is_err=false span=SimpleSpan { start: 18, end: 19 } slice=\")\"
-#19 is_err=false span=SimpleSpan { start: 19, end: 20 } slice=\")\"
-#20 is_err=false span=SimpleSpan { start: 20, end: 21 } slice=\")\"
-";
-  let simd = SyntacticLexer::<str>::with_state(
-    src.as_str(),
-    SyntacticState::new(SyntacticLimits::with_max_nesting_depth(limit)),
-  );
-  assert_eq!(render_error_path(simd, &src), expected);
 }

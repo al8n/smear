@@ -1,5 +1,5 @@
 //! Validity-only fast scan for **decimal** numeric literals (`Int` / `Float`),
-//! shared by both dialects' SIMD lexers.
+//! shared by both dialects' syntactic lexers.
 //!
 //! [`scan_number`] answers exactly one question: "starting at `src[0]`, is
 //! this a clean, valid decimal number, and how many bytes does it span?" It
@@ -24,11 +24,10 @@
 //! Float          = int (frac exp | frac | exp)
 //! ```
 //!
-//! [`scan_number`] is wired into the dispatch `match` in each dialect's
-//! `syntactic/mod.rs`: `Some(ScannedNumber { kind, len })` becomes an inline decimal
-//! `LitInt`/`LitFloat` (no Logos involved), and `None` delegates the whole
-//! token to that dialect's focused `NumberToken` Logos grammar via
-//! `SyntacticLexer::delegate_number_to_logos`.
+//! Each dialect's `syntactic/scan.rs` asks [`scan_number`] at a digit or a sign:
+//! `Some(ScannedNumber { kind, len })` is a decimal token (no Logos involved), and
+//! `None` hands the whole token to that dialect's number grammar, by its
+//! `NumberUnit::read_number`.
 
 /// The two GraphQL numeric literal shapes [`scan_number`] can recognize.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,8 +49,7 @@ pub(crate) struct ScannedNumber {
 }
 
 /// Below this many remaining bytes, a tight scalar loop beats dispatching
-/// into `memspan`'s SIMD digit scanner — mirrors the short/long split in
-/// `scan_identifier` (`crate::simd`). GraphQL numbers are almost always
+/// into `memspan`'s SIMD digit scanner. GraphQL numbers are almost always
 /// a handful of digits, so this is the overwhelmingly common branch; the
 /// SIMD path exists for pathological long digit runs (huge synthetic IDs,
 /// timestamps, etc. encoded as decimal).

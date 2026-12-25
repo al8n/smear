@@ -899,7 +899,8 @@ fn image_of(kind: LosslessTokenKind) -> X {
 /// forty-four of them. One snippet per image, so a snippet that lexes into something unexpected
 /// shows up as a missing kind rather than being absorbed by a neighbour.
 fn lexed_samples() -> BTreeMap<LosslessTokenKind, LosslessToken<&'static str>> {
-  use tokora::lexer::Lexer as _;
+  use smear::lexer::Tokens;
+  use tokora::lexer::Lexed;
 
   const SNIPPETS: &[&str] = &[
     "*",
@@ -960,11 +961,11 @@ fn lexed_samples() -> BTreeMap<LosslessTokenKind, LosslessToken<&'static str>> {
         .map(|snippet: &&str| (*snippet, block)),
     );
   for (snippet, state) in snippets {
-    let mut lexer = LosslessLexer::<&str>::with_state(snippet, state);
-    while let Some(item) = lexer.lex() {
-      let token =
-        item.unwrap_or_else(|e| panic!("the sample snippet {snippet:?} does not lex: {e:?}"));
-      samples.entry(token.kind()).or_insert(token);
+    for item in Tokens::<LosslessLexer>::resume(snippet, 0, state) {
+      match item.data {
+        Lexed::Token(token) => samples.entry(token.kind()).or_insert(token),
+        Lexed::Error(e) => panic!("the sample snippet {snippet:?} does not lex: {e:?}"),
+      };
     }
   }
   samples

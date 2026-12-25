@@ -1,6 +1,6 @@
 use std::{string::ToString, vec, vec::Vec};
 
-use tokora::{Lexer as _, SimpleSpan, state::RecursionLimitExceeded, utils::Lexeme};
+use tokora::{SimpleSpan, state::RecursionLimitExceeded, utils::Lexeme};
 
 use crate::{
   SyntaxErrorKind,
@@ -10,11 +10,12 @@ use crate::{
     error::{LexerErrorData, LexerErrors},
     syntactic::{SyntacticLexer, SyntacticToken},
   },
+  steps::Steps,
 };
 
 /// Drive a `<str>`-sourced lexer to completion, unwrapping every result.
 fn lex_all(src: &str) -> Vec<SyntacticToken<&str>> {
-  let mut lexer = SyntacticLexer::<str>::new(src);
+  let mut lexer = Steps::<SyntacticLexer>::new(src);
   let mut out = Vec::new();
   while let Some(tok) = lexer.lex() {
     out.push(tok.unwrap());
@@ -32,7 +33,7 @@ macro_rules! refusal {
       Some(Err(errors)) => errors,
       other => panic!("{src:?}: expected a refusal, got {other:?}"),
     };
-    let span = lexer.error_span();
+    let span = lexer.span();
     let next = lexer
       .lex()
       .map(|token| token.expect("the input after the refusal lexes").kind());
@@ -194,7 +195,7 @@ fn a_bare_radix_prefix_before_a_delimiter_is_an_incomplete_number() {
       );
       assert_eq!(errors[0].to_string(), $message, "{src:?}");
       assert_eq!(errors[0].span(), SimpleSpan::new(0, 2), "{src:?}");
-      assert_eq!(span, Some(SimpleSpan::new(0, 2)), "{src:?}");
+      assert_eq!(span, SimpleSpan::new(0, 2), "{src:?}");
       assert_eq!(next, $after, "{src:?}");
     }};
   }
@@ -212,9 +213,9 @@ fn a_bare_radix_prefix_before_a_delimiter_is_an_incomplete_number() {
     ),
     ("0b,", "incomplete number, expected a binary digit", None),
   ] {
-    assert_no_digit!(SyntacticLexer::<str>::new(src), src, message, after);
+    assert_no_digit!(Steps::<SyntacticLexer>::new(src), src, message, after);
     assert_no_digit!(
-      SyntacticLexer::<[u8]>::new(src.as_bytes()),
+      Steps::<SyntacticLexer<'_, [u8]>>::new(src.as_bytes()),
       src,
       message,
       after
@@ -246,27 +247,27 @@ fn dot_forms_take_the_longest_token() {
     lex_all("....."),
     vec![SyntacticToken::Spread, SyntacticToken::DotDot]
   );
-  let mut lexer = SyntacticLexer::<str>::new("....");
+  let mut lexer = Steps::<SyntacticLexer>::new("....");
   assert_eq!(lexer.lex().unwrap(), Ok(SyntacticToken::Spread));
   assert!(lexer.lex().unwrap().is_err());
-  assert_eq!(lexer.error_span(), Some(tokora::SimpleSpan::new(3, 4)));
+  assert_eq!(lexer.span(), SimpleSpan::new(3, 4));
 
   // A lone `.` is still an unterminated-spread error and `.5` a missing-integer-part float. Both
   // are delegated, so the fast path never mis-reports one as another.
-  let mut lexer = SyntacticLexer::<str>::new(".x");
+  let mut lexer = Steps::<SyntacticLexer>::new(".x");
   assert!(lexer.lex().unwrap().is_err());
-  assert_eq!(lexer.error_span(), Some(tokora::SimpleSpan::new(0, 1)));
+  assert_eq!(lexer.span(), SimpleSpan::new(0, 1));
   assert_eq!(lexer.lex().unwrap(), Ok(SyntacticToken::Identifier("x")));
 
-  let mut lexer = SyntacticLexer::<str>::new(".5");
+  let mut lexer = Steps::<SyntacticLexer>::new(".5");
   assert!(lexer.lex().unwrap().is_err());
-  assert_eq!(lexer.error_span(), Some(tokora::SimpleSpan::new(0, 2)));
+  assert_eq!(lexer.span(), SimpleSpan::new(0, 2));
 
   // A number is lexed first: `1..` is the invalid float `1.`, whose error takes the `.` after it
   // as an invalid suffix, so no `..` is left over.
-  let mut lexer = SyntacticLexer::<str>::new("1..");
+  let mut lexer = Steps::<SyntacticLexer>::new("1..");
   assert!(lexer.lex().unwrap().is_err());
-  assert_eq!(lexer.error_span(), Some(tokora::SimpleSpan::new(0, 3)));
+  assert_eq!(lexer.span(), SimpleSpan::new(0, 3));
   assert!(lexer.lex().is_none());
 }
 
@@ -350,14 +351,14 @@ fn a_braced_escape_ends_at_its_brace_or_at_the_first_delimiter() {
     ),
   ];
   for (src, want) in text {
-    let (errors, span, next) = refusal!(SyntacticLexer::<str>::new(src), src);
+    let (errors, span, next) = refusal!(Steps::<SyntacticLexer>::new(src), src);
     assert_eq!(
       string_errors(&errors).as_slice(),
       want.as_slice(),
       "{src:?}"
     );
     let end = src.find('\n').unwrap_or(src.len());
-    assert_eq!(span, Some(SimpleSpan::new(0, end)), "{src:?}");
+    assert_eq!(span, SimpleSpan::new(0, end), "{src:?}");
     let after = (end < src.len()).then_some(SyntacticTokenKind::RBrace);
     assert_eq!(next, after, "{src:?}");
   }
@@ -368,13 +369,13 @@ fn a_braced_escape_ends_at_its_brace_or_at_the_first_delimiter() {
   ];
   for (doc, want) in bytes {
     let label = doc.escape_ascii().to_string();
-    let (errors, span, next) = refusal!(SyntacticLexer::<[u8]>::new(doc), &label);
+    let (errors, span, next) = refusal!(Steps::<SyntacticLexer<'_, [u8]>>::new(doc), &label);
     assert_eq!(
       string_errors(&errors).as_slice(),
       want.as_slice(),
       "{label}"
     );
-    assert_eq!(span, Some(SimpleSpan::new(0, doc.len())), "{label}");
+    assert_eq!(span, SimpleSpan::new(0, doc.len()), "{label}");
     assert_eq!(next, None, "{label}");
   }
 
@@ -382,7 +383,7 @@ fn a_braced_escape_ends_at_its_brace_or_at_the_first_delimiter() {
   // past the closing quote is a token of its own.
   let doc: &[u8] = b"\"\\u{\xff\" }";
   let (errors, span, next) = refusal!(
-    SyntacticLexer::<[u8]>::new(doc),
+    Steps::<SyntacticLexer<'_, [u8]>>::new(doc),
     doc.escape_ascii().to_string()
   );
   let want: [StringError<u8>; 2] = [
@@ -390,7 +391,7 @@ fn a_braced_escape_ends_at_its_brace_or_at_the_first_delimiter() {
     StringError::UnsupportedCharacter(Lexeme::Range(SimpleSpan::new(4, 5))),
   ];
   assert_eq!(string_errors(&errors).as_slice(), want.as_slice());
-  assert_eq!(span, Some(SimpleSpan::new(0, 6)));
+  assert_eq!(span, SimpleSpan::new(0, 6));
   assert_eq!(next, Some(SyntacticTokenKind::RBrace));
 }
 
@@ -405,7 +406,7 @@ fn block_string_delegates() {
 fn byte_source_matches_str_shapes() {
   // The `<[u8]>` source drives the same dispatch; spot-check a generic path
   // token and a path separator survive the byte flavor.
-  let mut lexer = SyntacticLexer::<[u8]>::new(b"a::B<C>");
+  let mut lexer = Steps::<SyntacticLexer<'_, [u8]>>::new(b"a::B<C>");
   let mut kinds = Vec::new();
   while let Some(tok) = lexer.lex() {
     kinds.push(tok.unwrap().kind());

@@ -6,7 +6,7 @@
 //! be measured against the same fixtures.
 //!
 //! Each input is exercised in two ways:
-//!   * `count` — drive `lex()` to completion and count tokens. Forces every
+//!   * `count` — drive the lexer to completion and count tokens. Forces every
 //!     byte to be classified; closest to "what does the lexer actually do".
 //!   * `collect` — push every token into a `Vec`, simulating the typical
 //!     downstream pattern where the parser pulls tokens one by one. Adds
@@ -18,11 +18,12 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use smear::lexer::{
+  Tokens,
   graphql::{
-    lossless::{LosslessLexer, LosslessLexerErrors, LosslessToken},
-    syntactic::{SyntacticLexer, SyntacticLexerErrors, SyntacticToken},
+    lossless::{LosslessLexer, LosslessToken},
+    syntactic::{SyntacticLexer, SyntacticToken},
   },
-  tokora::lexer::Lexer as _,
+  tokora::lexer::Lexed,
 };
 use std::hint::black_box;
 
@@ -82,10 +83,9 @@ const INPUTS: &[(&str, &str)] = &[
 
 #[inline(always)]
 fn lossless_count(input: &str) -> usize {
-  let mut lexer = LosslessLexer::<&str>::new(input);
   let mut count = 0usize;
-  while let Some(result) = lexer.lex() {
-    let _ = black_box(result);
+  for item in Tokens::<LosslessLexer>::new(input) {
+    let _ = black_box(item.data);
     count = count.wrapping_add(1);
   }
   count
@@ -95,33 +95,28 @@ fn lossless_count(input: &str) -> usize {
 /// + inline punct + Logos delegation for everything else.
 #[inline(always)]
 fn simd_count(input: &str) -> usize {
-  let mut lexer = SyntacticLexer::<[u8]>::new(input.as_bytes());
   let mut count = 0usize;
-  while let Some(result) = lexer.lex() {
-    let _ = black_box(result);
+  for item in Tokens::<SyntacticLexer<'_, [u8]>>::new(input.as_bytes()) {
+    let _ = black_box(item.data);
     count = count.wrapping_add(1);
   }
   count
 }
 
 #[inline(always)]
-fn simd_collect(input: &str) -> Vec<Result<SyntacticToken<&[u8]>, SyntacticLexerErrors<u8>>> {
-  let mut lexer = SyntacticLexer::<[u8]>::new(input.as_bytes());
-  let mut tokens: Vec<Result<SyntacticToken<&[u8]>, SyntacticLexerErrors<u8>>> = Vec::new();
-  while let Some(result) = lexer.lex() {
-    tokens.push(result);
+fn simd_collect(input: &str) -> Vec<Lexed<'_, SyntacticToken<&[u8]>>> {
+  let mut tokens = Vec::new();
+  for item in Tokens::<SyntacticLexer<'_, [u8]>>::new(input.as_bytes()) {
+    tokens.push(item.data);
   }
   tokens
 }
 
-type LosslessItem<'a> = Result<LosslessToken<&'a str>, LosslessLexerErrors>;
-
 #[inline(always)]
-fn lossless_collect(input: &str) -> Vec<LosslessItem<'_>> {
-  let mut lexer = LosslessLexer::<&str>::new(input);
-  let mut tokens: Vec<LosslessItem<'_>> = Vec::new();
-  while let Some(result) = lexer.lex() {
-    tokens.push(result);
+fn lossless_collect(input: &str) -> Vec<Lexed<'_, LosslessToken<&str>>> {
+  let mut tokens = Vec::new();
+  for item in Tokens::<LosslessLexer>::new(input) {
+    tokens.push(item.data);
   }
   tokens
 }
@@ -130,10 +125,9 @@ fn lossless_collect(input: &str) -> Vec<LosslessItem<'_>> {
 #[inline(always)]
 fn gx_lossless_count(input: &str) -> usize {
   use smear::lexer::graphqlx::lossless::LosslessLexer;
-  let mut lexer = LosslessLexer::<&str>::new(input);
   let mut count = 0usize;
-  while let Some(result) = lexer.lex() {
-    let _ = black_box(result);
+  for item in Tokens::<LosslessLexer>::new(input) {
+    let _ = black_box(item.data);
     count = count.wrapping_add(1);
   }
   count
@@ -143,10 +137,9 @@ fn gx_lossless_count(input: &str) -> usize {
 #[inline(always)]
 fn gx_simd_count(input: &str) -> usize {
   use smear::lexer::graphqlx::syntactic::SyntacticLexer;
-  let mut lexer = SyntacticLexer::<[u8]>::new(input.as_bytes());
   let mut count = 0usize;
-  while let Some(result) = lexer.lex() {
-    let _ = black_box(result);
+  for item in Tokens::<SyntacticLexer<'_, [u8]>>::new(input.as_bytes()) {
+    let _ = black_box(item.data);
     count = count.wrapping_add(1);
   }
   count

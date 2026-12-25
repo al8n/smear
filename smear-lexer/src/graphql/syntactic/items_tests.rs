@@ -1,50 +1,14 @@
-//! End-to-end `Lexer`-trait parity for the SIMD lexer, driven over a diverse
-//! input set.
+//! The items of a few texts, frozen: each token or refusal with its span and its text, and the span
+//! at the end, which is empty and behind whatever ends the source.
 //!
-//! Each input freezes the full-drive render a `logos::Lexer` over the full
-//! `SyntacticToken<S>` grammar yields — *every* observable at *every* step: the
-//! `lex()` result, `span()`, and `slice()` at each token, then — the step the
-//! narrower `error_parity_tests`/`bump_parity_tests` skip — `span()`/`slice()`
-//! after EOF, and whether a post-EOF `bump` panics. The tests drive the SIMD
-//! lexer over the same inputs and assert every observable against the frozen
-//! render.
-//!
-//! Logos resets its span to `cursor..cursor` (EOF..EOF) once `next()` returns
-//! `None`, including after trailing trivia/comments, so the frozen renders
-//! capture that reset explicitly — it is the reason the SIMD layer must do
-//! the same, and a stale span there would make its own post-EOF `bump` grow
-//! from the wrong base (see the panic check in each test below).
+//! The renders are those of a Logos lexer over the whole `SyntacticToken<S>` grammar, over a text and
+//! over its bytes.
 
-#[cfg(feature = "std")]
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::{format, string::String};
 
-use tokora::Lexer;
+use crate::{graphql::syntactic::SyntacticLexer, limits::SyntacticLimits, steps::Steps, tk::Halt};
 
-use crate::limits::SyntacticLimits;
-
-use crate::graphql::syntactic::SyntacticLexer;
-
-/// Run `f`, returning `true` if it panicked, with the panic message suppressed
-/// so an expected panic doesn't clutter test output.
-///
-/// `std`-only. Observing a panic needs `catch_unwind` and the panic hook, and
-/// both live in `std` because both need an unwinding runtime — `core`/`alloc`
-/// have no equivalent. Only the post-EOF-`bump` probe in each test below is
-/// gated on `std`; the full-drive render assertion — the bulk of what these
-/// tests check — runs in both configurations.
-#[cfg(feature = "std")]
-fn panics<F: FnOnce()>(f: F) -> bool {
-  let prev = std::panic::take_hook();
-  std::panic::set_hook(Box::new(|_| {}));
-  let caught = catch_unwind(AssertUnwindSafe(f));
-  std::panic::set_hook(prev);
-  caught.is_err()
-}
-
-/// Render a full drive: `lex()` (Debug), `span()`, and `slice()` at every
-/// step — including the terminal step where `lex()` returns `None`, which is
-/// where the EOF span/slice reset is observed.
+/// Every item, its span and its text, and what stands there when no item comes any more.
 macro_rules! render_full {
   ($lexer:expr) => {{
     let mut lex = $lexer;
@@ -230,101 +194,44 @@ const INPUTS: &[(&str, &str, &str)] = &[
 ];
 
 #[test]
-fn full_trait_parity_str() {
+fn the_items_of_a_text() {
   for (src, expected, _) in INPUTS {
     assert_eq!(
-      &render_full!(SyntacticLexer::<str>::new(src)),
+      &render_full!(Steps::<SyntacticLexer>::new(src)),
       expected,
       "mismatch for {src:?}"
     );
-
-    // Frozen reference: a drained lexer sits at span EOF..EOF (see the render
-    // above), so its end equals the source length and a post-EOF `bump(1)`
-    // always lands past the last byte — logos always panicked on this
-    // boundary check, for every input, when this ran against a live
-    // comparator. `std`-only — see `panics`.
-    #[cfg(feature = "std")]
-    {
-      let simd_panicked = panics(|| {
-        let mut simd = SyntacticLexer::<str>::new(src);
-        while simd.lex().is_some() {}
-        simd.bump(&1usize);
-      });
-      assert!(simd_panicked, "post-EOF bump(1) must panic for {src:?}");
-    }
   }
 }
 
 #[test]
-fn full_trait_parity_bytes() {
-  // The same drive over `<[u8]>` (SIMD) vs `<&[u8]>` (Logos): they share the
-  // `SyntacticToken<&[u8]>` token, so every observable is directly comparable,
-  // and the frozen renders below are the byte-side ones.
+fn the_items_of_its_bytes() {
   for (src, _, expected) in INPUTS {
     assert_eq!(
-      &render_full!(SyntacticLexer::<[u8]>::new(src.as_bytes())),
+      &render_full!(Steps::<SyntacticLexer<'_, [u8]>>::new(src.as_bytes())),
       expected,
       "mismatch for {src:?}"
     );
-
-    // `std`-only — see `panics`.
-    #[cfg(feature = "std")]
-    {
-      let simd_panicked = panics(|| {
-        let mut simd = SyntacticLexer::<[u8]>::new(src.as_bytes());
-        while simd.lex().is_some() {}
-        simd.bump(&1usize);
-      });
-      assert!(simd_panicked, "post-EOF bump(1) must panic for {src:?}");
-    }
   }
 }
 
+/// The bracket past the ceiling is refused where it stands, and nothing comes behind it.
 #[test]
-fn full_trait_parity_low_recursion_limit() {
-  // Deep nesting past a low limit drives the over-limit region (recursion
-  // errors in the token's place, plus the finish!/decrease paths) all the way
-  // to EOF. Frozen reference captured the same way as `INPUTS` above.
-  let depth = 8;
-  let big = "(".repeat(depth) + "x" + &")".repeat(depth);
-  let src: &str = &big;
-  let limit = 3;
+fn a_bracket_past_the_ceiling_ends_the_items() {
+  let src = "((((x))))";
   let expected = r#"#0 lex=Some(Ok(LParen)) span=SimpleSpan { start: 0, end: 1 } slice="("
 #1 lex=Some(Ok(LParen)) span=SimpleSpan { start: 1, end: 2 } slice="("
 #2 lex=Some(Ok(LParen)) span=SimpleSpan { start: 2, end: 3 } slice="("
 #3 lex=Some(Err(LexerErrors([LexerError { span: SimpleSpan { start: 3, end: 4 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 4 })) }]))) span=SimpleSpan { start: 3, end: 4 } slice="("
-#4 lex=Some(Err(LexerErrors([LexerError { span: SimpleSpan { start: 4, end: 5 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 5 })) }]))) span=SimpleSpan { start: 4, end: 5 } slice="("
-#5 lex=Some(Err(LexerErrors([LexerError { span: SimpleSpan { start: 5, end: 6 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 6 })) }]))) span=SimpleSpan { start: 5, end: 6 } slice="("
-#6 lex=Some(Err(LexerErrors([LexerError { span: SimpleSpan { start: 6, end: 7 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 7 })) }]))) span=SimpleSpan { start: 6, end: 7 } slice="("
-#7 lex=Some(Err(LexerErrors([LexerError { span: SimpleSpan { start: 7, end: 8 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 8 })) }]))) span=SimpleSpan { start: 7, end: 8 } slice="("
-#8 lex=Some(Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 8 })) }]))) span=SimpleSpan { start: 8, end: 9 } slice="x"
-#9 lex=Some(Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 7 })) }]))) span=SimpleSpan { start: 9, end: 10 } slice=")"
-#10 lex=Some(Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 6 })) }]))) span=SimpleSpan { start: 10, end: 11 } slice=")"
-#11 lex=Some(Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 5 })) }]))) span=SimpleSpan { start: 11, end: 12 } slice=")"
-#12 lex=Some(Err(LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 3, current: 4 })) }]))) span=SimpleSpan { start: 12, end: 13 } slice=")"
-#13 lex=Some(Ok(RParen)) span=SimpleSpan { start: 13, end: 14 } slice=")"
-#14 lex=Some(Ok(RParen)) span=SimpleSpan { start: 14, end: 15 } slice=")"
-#15 lex=Some(Ok(RParen)) span=SimpleSpan { start: 15, end: 16 } slice=")"
-#16 lex=Some(Ok(RParen)) span=SimpleSpan { start: 16, end: 17 } slice=")"
-#17 lex=None span=SimpleSpan { start: 17, end: 17 } slice=""
+#4 lex=None span=SimpleSpan { start: 3, end: 4 } slice="("
 "#;
+  let state = SyntacticLimits::with_max_nesting_depth(3);
   assert_eq!(
-    render_full!(SyntacticLexer::<str>::with_state(
-      src,
-      SyntacticLimits::with_max_nesting_depth(limit)
-    )),
+    render_full!(Steps::<SyntacticLexer>::with_state(src, state)),
     expected
   );
 
-  // `std`-only — see `panics`.
-  #[cfg(feature = "std")]
-  {
-    let simd_panicked = panics(|| {
-      let mut simd =
-        SyntacticLexer::<str>::with_state(src, SyntacticLimits::with_max_nesting_depth(limit));
-      while simd.lex().is_some() {}
-      simd.bump(&1usize);
-    });
-    assert!(simd_panicked, "post-EOF bump(1) must panic for {src:?}");
-  }
+  let mut lexer = Steps::<SyntacticLexer>::with_state(src, state);
+  while lexer.lex().is_some() {}
+  assert_eq!(lexer.halt(), Some(&Halt::lexer(3)));
 }

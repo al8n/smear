@@ -1,22 +1,14 @@
-//! Drives smear's lexers through tokora's lexer conformance kit.
+//! Holds smear's four lexers to the contract that a parser's input rests on.
 //!
-//! `tokora::conformance::Harness` replays a set of deterministic
-//! save/peek/drain/restore schedules against a `Lexer` impl and asserts the
-//! trait-level contract after every operation. Two distinct things get covered
-//! here:
-//!
-//! * the `SyntacticLexer`s are smear's own hand-written scanners, so the kit
-//!   checks that smear honours the contract tokora's input machinery relies on;
-//! * the `LosslessLexer`s are smear newtypes that delegate every `Lexer` item
-//!   to `tokora::lexer::LogosLexer`, so those runs exercise tokora's own Logos
-//!   adapter *and* the delegation over it, including gap-free tiling via
-//!   `.lossless()`. They were bare aliases for `LogosLexer` until the newtype
-//!   took away the three accessors that handed out the raw `logos::Lexer`; the
-//!   kit is what says the delegation still answers as the adapter does.
+//! tokora's kit scans each place of a text again, and gives the same text to a parse that goes
+//! straight through, to one that looks far ahead and to one that goes back. Then it cuts the text at
+//! every place, as a stream would, and goes on from there in another buffer: nothing may have been
+//! given that more text changes. A lexer that surfaces trivia may leave no byte out, which the kit
+//! asks of the two lossless ones by itself.
 
 #![cfg(all(feature = "std", any(feature = "graphql", feature = "graphqlx")))]
 
-use tokora::conformance::Harness;
+use smear::lexer::tk::conformance::Harness;
 
 /// Valid documents spanning query and schema shapes, plus small hand-written
 /// edge cases (block strings, escapes, comments, commas, unicode).
@@ -60,65 +52,65 @@ const INVALID: &[&str] = &[
   "\u{0000}\u{0001}",
 ];
 
-/// Sources whose *complete* parse is one long item but whose truncations are shorter accepted
-/// ones — the only shape that can falsify a `Token::SCAN_LOOKAHEAD` / `Lexer::read_frontier`
-/// claim, and the shape neither list above has.
-///
-/// `run_partial` audits a corpus, not a vocabulary: with `Unbounded` on every lexer here nothing
-/// is committed while a stream is open, so these cells pass and are meant to. What they are for
-/// is the *next* edit — narrowing either answer to `WithinSpan`/`SpanEnd` reds `-.5` at split
-/// `k = 2` in all four lexers, because `-` is an accepting rule of its own, `-.` is accepted by
-/// nothing, and `-.5` is one float, so the prefix commits an item at `0..1` the complete parse
-/// does not have. Without these cells that narrowing is green: the 33 sources above contain no
-/// gap between an accepting prefix and the longer rule that swallows it.
+/// Texts that are one long item whole and shorter items when they are cut. They show whether a lexer
+/// says how far it looked: `-` is a token of its own, `-.` is none, and `-.5` is one float, so a
+/// lexer that gave the `-` of `-.` for sure would be wrong about `-.5`.
 const FRONTIER: &[&str] = &[
   "-.5", "-.", "-.5e3", ".5", "0.", "-0.5", "1.0", "1e10", "1.5e-3", "0x1F", "0x1.8p3", "0b10",
 ];
 
-fn corpus() -> Vec<&'static str> {
-  VALID
-    .iter()
-    .chain(INVALID.iter())
-    .chain(FRONTIER.iter())
-    .copied()
-    .collect()
+/// Holds `$lexer`, which begins in `$state`, to its contract over the shared texts and `$more`.
+macro_rules! holds {
+  ($lexer:ty, $state:expr, $more:expr) => {
+    for text in VALID.iter().chain(INVALID).chain(FRONTIER).chain($more) {
+      let text: &str = text;
+      let copy = String::from(text);
+      let kit = Harness::<$lexer>::starting_in($state);
+      kit.run(text);
+      kit.run_moved(text, &copy);
+    }
+  };
 }
 
 #[cfg(feature = "graphql")]
 mod graphql {
   use super::*;
-  use smear::lexer::graphql::{lossless::LosslessLexer, syntactic::SyntacticLexer};
+  use smear::lexer::{
+    graphql::{lossless::LosslessLexer, syntactic::SyntacticLexer},
+    limits::{LosslessLimits, SyntacticLimits},
+  };
+
+  /// Texts that a low nesting ceiling refuses, each at another place.
+  const DEEP: &[&str] = &["{a{b{c}}}", "((a", "[[[1]]]"];
 
   #[test]
-  fn syntactic_conformance() {
-    Harness::<SyntacticLexer<'_, str>>::over(corpus()).run();
+  fn the_syntactic_lexer_keeps_its_contract() {
+    holds!(SyntacticLexer<'_, str>, SyntacticLimits::new(), DEEP);
+    holds!(
+      SyntacticLexer<'_, str>,
+      SyntacticLimits::with_max_nesting_depth(1),
+      DEEP
+    );
   }
 
   #[test]
-  fn syntactic_conformance_partial() {
-    Harness::<SyntacticLexer<'_, str>>::over(corpus()).run_partial();
-  }
-
-  /// The lossless stream tiles the source with no gaps, so the strict knob applies.
-  #[test]
-  fn lossless_conformance() {
-    Harness::<LosslessLexer<'_>>::over(corpus())
-      .lossless()
-      .run();
-  }
-
-  #[test]
-  fn lossless_conformance_partial() {
-    Harness::<LosslessLexer<'_>>::over(corpus())
-      .lossless()
-      .run_partial();
+  fn the_lossless_lexer_keeps_its_contract() {
+    holds!(LosslessLexer<'_, &str>, LosslessLimits::new(), DEEP);
+    holds!(
+      LosslessLexer<'_, &str>,
+      LosslessLimits::with_max_nesting_depth(1),
+      DEEP
+    );
   }
 }
 
 #[cfg(feature = "graphqlx")]
 mod graphqlx {
   use super::*;
-  use smear::lexer::graphqlx::{lossless::LosslessLexer, syntactic::SyntacticLexer};
+  use smear::lexer::graphqlx::{
+    lossless::{LosslessLexer, LosslessState},
+    syntactic::{SyntacticLexer, SyntacticState},
+  };
 
   /// The dialect's own sources, each its cases joined by `\n`: typed numbers, a hexadecimal float's
   /// decimal exponent, `char` literals, `/`, `%` and `<<`, a name before a quote, every `>`, and
@@ -134,35 +126,21 @@ mod graphqlx {
     "HOUR-1\nHOUR -1\n- 1\n1e-5\n-.5\n-0x\n-5\n-2.5\n-0xFF\n--5\n-x\n-",
   ];
 
-  /// The shared corpus, and the dialect's own sources after it.
-  fn dialect_corpus() -> Vec<&'static str> {
-    corpus()
-      .into_iter()
-      .chain(DIALECT.iter().copied())
-      .collect()
+  #[test]
+  fn the_syntactic_lexer_keeps_its_contract() {
+    let outside = SyntacticState::default();
+    let mut block = outside;
+    block.enter_const_block();
+    holds!(SyntacticLexer<'_, str>, outside, DIALECT);
+    holds!(SyntacticLexer<'_, str>, block, DIALECT);
   }
 
   #[test]
-  fn syntactic_conformance() {
-    Harness::<SyntacticLexer<'_, str>>::over(dialect_corpus()).run();
-  }
-
-  #[test]
-  fn syntactic_conformance_partial() {
-    Harness::<SyntacticLexer<'_, str>>::over(dialect_corpus()).run_partial();
-  }
-
-  #[test]
-  fn lossless_conformance() {
-    Harness::<LosslessLexer<'_>>::over(dialect_corpus())
-      .lossless()
-      .run();
-  }
-
-  #[test]
-  fn lossless_conformance_partial() {
-    Harness::<LosslessLexer<'_>>::over(dialect_corpus())
-      .lossless()
-      .run_partial();
+  fn the_lossless_lexer_keeps_its_contract() {
+    let outside = LosslessState::default();
+    let mut block = outside;
+    block.enter_const_block();
+    holds!(LosslessLexer<'_, &str>, outside, DIALECT);
+    holds!(LosslessLexer<'_, &str>, block, DIALECT);
   }
 }

@@ -1,34 +1,13 @@
-//! Focused GraphQLx number grammars: the syntactic lexer's number sub-lexer, and the sign's
-//! grammar the lossless lexer reads a `-` with.
+//! The grammar of GraphQLx's numbers, which reads what the quick scan does not take, and the sign's
+//! grammar, with which the lossless lexer reads a `-`.
 //!
-//! [`NumberToken`] is the classification returned by the number sub-lexer. Its
-//! two primitive Logos grammars recognize ONLY decimal / hexadecimal / binary /
-//! octal integers, decimal and hexadecimal floats, and the bare `-` (`Minus`)
-//! operator — the exact slow paths the SIMD lexer refuses to hand-roll. They
-//! call the **same frozen number handlers** (`graphqlx/handlers/{str,slice}.rs`),
-//! so every number error is byte-identical to the pre-SIMD lexer's without
-//! re-deriving any diagnostic.
-//!
-//! Unlike GraphQL, GraphQLx has NO valid-number SIMD fast path: every number
-//! delegates here. The bare `-` operator delegates too — a `-` directly
-//! followed by a digit or `.` is the sign of a negative literal (`-5` ->
-//! `Decimal("-5")`, `-.5` -> a missing-integer-part float), while a `-` before
-//! any other byte is the valid `Minus` operator. Logos resolves that ambiguity
-//! by longest match, so the `#[token("-")] Minus` arm and the `-?`-prefixed
-//! number regexes coexist here.
-//!
-//! The SIMD lexer routes a malformed/ambiguous number opener here via
-//! `SyntacticLexer::delegate_number_to_logos` (instantiating
-//! `simd::delegate_to_logos::<NumberLexerToken<Char>>`) and maps the returned
-//! classification with a slice from the original outer source. The adapter's
-//! `Error` is the SAME `LexerErrors<Char, RecursionLimitExceeded>`
-//! `SyntacticToken` uses, so the `Delegated::Error` arm needs zero conversion.
-//!
-//! The inner `Token` enums are unit-variant Logos grammars. Their `utf8`
-//! setting selects a primitive `str` or `[u8]` source. Their callbacks retain
-//! the frozen handlers but discard matched slices; `NumberLexerToken<Char>`
-//! only adapts the classification to tokora's trait types, avoiding any
-//! source-wrapper conversion.
+//! The first knows an integer in each of its four bases, a decimal and a hexadecimal float, and a
+//! `-` alone, which is an operator. A `-` that touches a digit or a fraction is the sign of a
+//! number: the longest match tells the two apart. Its two instances, over a `str` and over a `[u8]`,
+//! run the lossless lexer's own number handlers (`graphqlx/handlers/{str,slice}.rs`), so both lexers
+//! refuse a number with the same error. A variant has no text:
+//! [`read_number`](NumberUnit::read_number) says what a number is and where it ends, and the lexer
+//! cuts its text out of the source.
 //!
 //! `number_token_impl!` writes these rules once and renders them a second way:
 //! the `sign` grammars, over the same two alphabets, where each rule answers its
@@ -38,10 +17,7 @@
 //! So the lossless grammar's longest match at a `-`, its charge and its errors
 //! are the ones these rules make.
 
-use tokora::{
-  SimpleSpan,
-  state::{RecursionLimitExceeded, State},
-};
+use tokora::{SimpleSpan, state::RecursionLimitExceeded};
 
 use crate::{
   graphqlx::{
@@ -49,39 +25,20 @@ use crate::{
     error::LexerErrors,
     syntactic::{SyntacticToken, SyntacticTokenKind},
   },
-  limits::SyntacticLimits,
   text::Unit,
 };
 
-/// The number sub-lexer's state: the limits the syntactic lexer lends it, and whether the number
-/// is inside a `const { … }` block.
+/// The state of the number grammar: is the number inside a `const { … }` block? There an incomplete
+/// number's refusal ends before a brace or an angle bracket, as the lossless grammar's does.
 ///
-/// The block is a flag, never the lexer's word: the lexer folds back only the limits' depth, so
-/// nothing the sub-lexer answers can write the count of open `<`. Inside a block an incomplete
-/// number's refusal ends before a brace or an angle bracket, as the lossless grammar's does there.
-///
-/// `pub` because the grammar's logos token, which is `pub`, names it as its `Extras`. This module
+/// `pub` because the grammar's Logos token, which is `pub`, names it as its `Extras`. This module
 /// is crate-private and nothing re-exports the type, so no caller can name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NumberState {
-  limits: SyntacticLimits,
   in_block: bool,
 }
 
 impl NumberState {
-  /// The state a delegated number starts from: the lexer's `limits`, inside a block when
-  /// `in_block`.
-  #[inline(always)]
-  pub(crate) const fn new(limits: SyntacticLimits, in_block: bool) -> Self {
-    Self { limits, in_block }
-  }
-
-  /// The limits, as the sub-lexer left them.
-  #[inline(always)]
-  pub(crate) const fn limits(&self) -> SyntacticLimits {
-    self.limits
-  }
-
   /// Whether the number is inside a `const { … }` block.
   #[inline(always)]
   pub(crate) const fn in_block(&self) -> bool {
@@ -89,19 +46,7 @@ impl NumberState {
   }
 }
 
-impl State for NumberState {
-  type Error = RecursionLimitExceeded;
-
-  /// The limits' own check.
-  #[inline(always)]
-  fn check(&self) -> Result<(), Self::Error> {
-    self.limits.check()
-  }
-}
-
-/// A classification-only focused numeric token. It only identifies a valid
-/// radix literal / float or bare `Minus` operator; every numeric anomaly is
-/// reported as an error by the reused handlers, never as a variant here.
+/// What a number is, or a `-` alone. One that is refused is an error, and none of these.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum NumberToken {
   /// Decimal float literal token.
@@ -131,7 +76,7 @@ impl NumberToken {
     }
   }
 
-  /// Combines this delegated classification with its zero-copy outer-source slice.
+  /// The token of the text that was read.
   #[inline(always)]
   pub(crate) fn into_syntactic_token<Slice>(self, slice: Slice) -> SyntacticToken<Slice> {
     match self {
@@ -146,28 +91,6 @@ impl NumberToken {
         SyntacticToken::Minus
       }
     }
-  }
-}
-
-/// Tokora adapter for the primitive Logos number grammars.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(crate) struct NumberLexerToken<Char> {
-  number: NumberToken,
-  _char: core::marker::PhantomData<fn() -> Char>,
-}
-
-impl<Char> NumberLexerToken<Char> {
-  #[inline(always)]
-  const fn new(number: NumberToken) -> Self {
-    Self {
-      number,
-      _char: core::marker::PhantomData,
-    }
-  }
-
-  #[inline(always)]
-  pub(crate) const fn into_number_token(self) -> NumberToken {
-    self.number
   }
 }
 
@@ -187,7 +110,7 @@ pub(crate) trait NumberUnit: Unit {
 /// be, written once, and three ways to render them.
 ///
 /// - `number_token_impl!(name(Char, handlers, utf8))` is one syntactic instance: a primitive `str`
-///   or `[u8]` grammar whose rules run the frozen handlers, for `SyntacticLexer`'s delegation.
+///   or `[u8]` grammar whose rules run the number handlers, for the syntactic lexer.
 /// - `number_token_impl!(sign name(utf8))` is one instance of the sign's grammar: the same rules
 ///   over the same alphabets, each answering its tag and running nothing, for the lossless
 ///   grammar's `-` rule.
@@ -203,7 +126,7 @@ macro_rules! number_token_impl {
     number_token_impl! { @rules [rules] }
   };
   // Each rule: the variant of the syntactic grammar it belongs to, its kind and pattern, its tag
-  // and, for every rule but the bare `-`, the frozen handler a syntactic instance runs, with the
+  // and, for every rule but the bare `-`, the number handler a syntactic instance runs, with the
   // arguments that follow the lexer.
   (@rules [$($instance:tt)*]) => {
     number_token_impl! {
@@ -310,12 +233,8 @@ macro_rules! number_token_impl {
             BinaryError, DecimalError, FloatError, HexError, HexFloatError, LexerErrors, OctalError,
           },
           handlers,
-          syntactic::{
-            SyntacticTokenKind,
-            number::{NumberLexerToken, NumberState, NumberToken, NumberUnit},
-          },
+          syntactic::number::{NumberState, NumberToken, NumberUnit},
         },
-        limits::SyntacticLimits,
         text::Unit,
       };
 
@@ -339,17 +258,17 @@ macro_rules! number_token_impl {
         )*
       }
 
-      impl From<Token> for NumberLexerToken<$char> {
+      impl From<Token> for NumberToken {
         #[inline(always)]
         fn from(value: Token) -> Self {
           match value {
-            Token::Float => Self::new(NumberToken::Float),
-            Token::HexFloat => Self::new(NumberToken::HexFloat),
-            Token::Decimal => Self::new(NumberToken::Decimal),
-            Token::Binary => Self::new(NumberToken::Binary),
-            Token::Octal => Self::new(NumberToken::Octal),
-            Token::Hex => Self::new(NumberToken::Hex),
-            Token::Minus => Self::new(NumberToken::Minus),
+            Token::Float => Self::Float,
+            Token::HexFloat => Self::HexFloat,
+            Token::Decimal => Self::Decimal,
+            Token::Binary => Self::Binary,
+            Token::Octal => Self::Octal,
+            Token::Hex => Self::Hex,
+            Token::Minus => Self::Minus,
           }
         }
       }
@@ -361,57 +280,14 @@ macro_rules! number_token_impl {
           at: usize,
           in_block: bool,
         ) -> Result<(NumberToken, usize), (TokenErrors, SimpleSpan)> {
-          let state = NumberState::new(SyntacticLimits::new(), in_block);
-          let mut lexer = Token::lexer_with_extras(text, state);
+          let mut lexer = Token::lexer_with_extras(text, NumberState { in_block });
           lexer.bump(at);
           let read = lexer.next().expect("a source does not end where a number begins");
           let span = lexer.span();
           match read {
-            Ok(token) => Ok((NumberLexerToken::from(token).into_number_token(), span.end)),
+            Ok(token) => Ok((token.into(), span.end)),
             Err(errors) => Err((errors, span.into())),
           }
-        }
-      }
-
-      impl tokora::Token<'_> for NumberLexerToken<$char> {
-        type Kind = SyntacticTokenKind;
-        type Error = TokenErrors;
-
-        /// `Unbounded`, because `WithinSpan` is FALSIFIED for this vocabulary.
-        ///
-        /// The claim would be about the generated DFA, not about the callbacks, and `logos`
-        /// backtracks to the last accepting prefix after probing past it. This grammar has a gap
-        /// that backtrack falls into: over `-.5` truncated at `k = 2`, `-` is an accepting rule of
-        /// its own, `-.` is accepted by nothing, and `-.5` is one float — so the prefix `-.`
-        /// commits an item at `0..1` the complete parse does not have.
-        /// `tokora::conformance::Harness::run_partial` reports it as `split k=2: a non-final
-        /// prefix drain yielded 1 items but the complete parse has only 0 ending strictly before
-        /// the cut`, in both dialects and at both doors.
-        ///
-        /// The exact frontier is not reachable either: a `logos` callback runs only at the leaf
-        /// the DFA accepted, and that leaf is `-`, whose rule carries none — so `State::take_probe`
-        /// has nothing to record. The price of `Unbounded` is paid by a `Partial` consumer alone,
-        /// which buffers until the stream is sealed; every door this workspace ships is
-        /// `Complete`, where there is no holdback at all.
-        const SCAN_LOOKAHEAD: tokora::ScanLookahead = tokora::ScanLookahead::Unbounded;
-
-        #[inline(always)]
-        fn kind(&self) -> Self::Kind {
-          self.number.kind()
-        }
-
-        #[inline(always)]
-        fn is_trivia(&self) -> bool {
-          false
-        }
-      }
-
-      impl tokora::lexer::FromLogos<'_> for NumberLexerToken<$char> {
-        type Logos = Token;
-
-        #[inline(always)]
-        fn from_logos(logos_token: Self::Logos) -> Self {
-          Self::from(logos_token)
         }
       }
     }

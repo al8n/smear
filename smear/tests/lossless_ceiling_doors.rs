@@ -2,28 +2,9 @@
 
 //! `LosslessLimits::max_tokens` holds through **every** public lossless lexer entry point.
 //!
-//! # The defect this is the gate for
-//!
-//! The ceiling is enforced in `tokora`'s Logos adapter: one post-scan `check()` after each scan,
-//! whose failure reports the refusal and then latches, so every later `lex()` answers `None`. Both
-//! dialects used to publish their lexer as
-//!
-//! ```text
-//! pub type LosslessLexer<'a, S = &'a str> = tokora::lexer::LogosLexer<'a, LosslessToken<S>>;
-//! ```
-//!
-//! and a type alias is transparent, so that spelling also published `LogosLexer::into_inner`,
-//! `::inner` and `::inner_mut` — three ways to reach the raw `logos::Lexer`, which is an `Iterator`
-//! and runs neither the check nor the latch. Measured at `be0c3b0` on 4 000 `-` under
-//! `with_max_tokens(0)`, in both dialects at both source types: the checked door produced **1**
-//! item, the raw door produced **4 000**. `max_tokens` says the lex stops one lexeme past the
-//! ceiling; through that door it did not stop at all.
-//!
-//! The repair removes the door — the aliases now name `smear_lexer::LosslessLexer`, a newtype that
-//! publishes `tokora::Lexer` and nothing else. That the three accessors are gone is pinned where
-//! it can be, at compile time, by the coded `compile_fail` fences on that type. **This file pins
-//! the property instead of the door**: whatever surface exists, the item count obeys the ceiling.
-//! A fence says one spelling stopped compiling; this says the guarantee holds.
+//! The ceiling is enforced where a scan ends: the state behind an item is checked, and one that is
+//! past a ceiling makes a refusal of it, behind which nothing comes. A caller who could reach the
+//! `logos::Lexer` below, which knows of no ceiling, would lex on, so no surface may hand it out.
 //!
 //! # What is enumerated, and why it is more than the two aliases
 //!
@@ -36,9 +17,9 @@
 //! and the `Lexer` alias beside each are further aliases *of these*, so they are the same types
 //! rather than more of them.
 //!
-//! The **syntactic** lexers are deliberately not here. They are smear's own structs, they carry
-//! `SyntacticLimits`, and that type has no token ceiling at all — only a nesting depth. There is no
-//! `max_tokens` on that side for a door to escape.
+//! The **syntactic** lexers are deliberately not here. Their state is made of `SyntacticLimits`, and
+//! that type has no token ceiling at all — only a nesting depth. There is no `max_tokens` on that
+//! side for a door to escape.
 //!
 //! # The boundaries
 //!
@@ -52,7 +33,7 @@
 //! the count is a fact about the dialect's vocabulary, and pinning it here would make this file
 //! fail for the reason a vocabulary changed instead of for the reason a ceiling stopped holding.
 
-use smear::lexer::{limits::LosslessLimits, tokora::Lexer};
+use smear::lexer::{Tokens, limits::LosslessLimits, tk::Lexer};
 
 /// A malformed run: `-` is a rule that can only fail in both dialects, and it is the shape the
 /// escape was measured on. Each `-` is one lexeme.
@@ -67,12 +48,7 @@ where
     Some(max) => LosslessLimits::default().with_max_tokens(max),
     None => LosslessLimits::default(),
   };
-  let mut lexer = L::with_state(src, limits.into());
-  let mut n = 0usize;
-  while lexer.lex().is_some() {
-    n += 1;
-  }
-  n
+  Tokens::<L>::resume(src, L::Offset::default(), limits.into()).count()
 }
 
 /// Checks one cell across the whole cliff.

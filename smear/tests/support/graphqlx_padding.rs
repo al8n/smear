@@ -21,10 +21,13 @@
 use std::path::{Path, PathBuf};
 
 use smear::{
-  lexer::graphqlx::lossless::{LosslessLexer, LosslessToken},
+  lexer::{
+    Tokens,
+    graphqlx::lossless::{LosslessLexer, LosslessToken},
+  },
   parser::graphqlx::{kinds::SyntaxKind, lossless::parse_document},
 };
-use tokora::{Lexer as _, SimpleSpan};
+use tokora::{SimpleSpan, lexer::Lexed};
 
 /// The eight ignorable forms, one variant of each corpus entry per form.
 ///
@@ -127,13 +130,15 @@ pub fn block_extents(src: &str) -> Vec<(usize, usize)> {
 /// `None` when the source does not lex — see [`UNPADDABLE`].
 pub fn lexed(src: &str) -> Option<Vec<(LosslessToken<&str>, SimpleSpan)>> {
   let blocks = block_extents(src);
-  let mut lexer = LosslessLexer::<'_, &str>::new(src);
+  let mut tokens = Tokens::<LosslessLexer>::new(src);
   let mut out = Vec::new();
   // The end of the block whose mode the lexer is in.
   let mut inside: Option<usize> = None;
-  while let Some(result) = lexer.lex() {
-    let token = result.ok()?;
-    let span = lexer.span();
+  while let Some(item) = tokens.next() {
+    let (span, Lexed::Token(token)) = item.into_components() else {
+      return None;
+    };
+    let mut state = *tokens.state();
     match inside {
       None => {
         if matches!(token, LosslessToken::LBrace)
@@ -141,13 +146,15 @@ pub fn lexed(src: &str) -> Option<Vec<(LosslessToken<&str>, SimpleSpan)>> {
             .iter()
             .find(|(start, end)| *start <= span.start() && span.end() < *end)
         {
-          lexer.state_mut().enter_const_block();
+          state.enter_const_block();
+          tokens = Tokens::resume(src, span.end(), state);
           inside = Some(end);
         }
       }
       Some(end) => {
         if span.end() == end {
-          lexer.state_mut().leave_const_block();
+          state.leave_const_block();
+          tokens = Tokens::resume(src, span.end(), state);
           inside = None;
         }
       }

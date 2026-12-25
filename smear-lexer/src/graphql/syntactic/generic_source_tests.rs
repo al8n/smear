@@ -19,19 +19,18 @@
 
 use std::vec::Vec;
 
-use tokora::Lexer as _;
-
 use crate::{
   error::StringError,
   graphql::{
     error::LexerErrorData,
     syntactic::{SyntacticLexer, SyntacticLexerErrors, SyntacticToken},
   },
+  steps::Steps,
 };
 
 /// Drive a `str`-sourced lexer to completion, collecting every result.
 fn lex_all(src: &str) -> Vec<Result<SyntacticToken<&str>, SyntacticLexerErrors>> {
-  let mut lexer = SyntacticLexer::<str>::new(src);
+  let mut lexer = Steps::<SyntacticLexer>::new(src);
   let mut out = Vec::new();
   while let Some(tok) = lexer.lex() {
     out.push(tok);

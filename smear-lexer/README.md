@@ -32,15 +32,14 @@ smear-lexer = { version = "0.0.1", default-features = false, features = ["std", 
 ### Basic Usage
 
 ```rust,ignore
-use smear_lexer::{graphql::syntactic::Lexer, logosky::Lexed};
+use smear_lexer::{Tokens, graphql::syntactic::SyntacticLexer, tokora::lexer::Lexed};
 
 let source = "query { user { id name } }";
-let tokens = Lexer::<&str>::new(source);
 
-for token in tokens {
-    match token {
-        Lexed::Token(tok) => println!("{:?}", tok),
-        Lexed::Error(e) => eprintln!("Lexer error: {:?}", e),
+for item in Tokens::<SyntacticLexer>::new(source) {
+    match item.data {
+        Lexed::Token(token) => println!("{:?} at {:?}", token, item.span),
+        Lexed::Error(errors) => eprintln!("Lexer errors: {:?}", errors),
     }
 }
 ```
@@ -59,10 +58,10 @@ for token in tokens {
 - Zero-copy—all tokens reference original source
 
 ```rust,ignore
-use smear_lexer::graphql::syntactic::Lexer;
+use smear_lexer::{Tokens, graphql::syntactic::SyntacticLexer};
 
 let source = "query GetUser { user(id: 123) { name } }";
-let tokens = Lexer::<&str>::new(source);
+let tokens = Tokens::<SyntacticLexer>::new(source);
 // Only syntactically significant tokens (whitespace automatically skipped)
 ```
 
@@ -76,10 +75,10 @@ let tokens = Lexer::<&str>::new(source);
 - Enables accurate source reconstruction
 
 ```rust,ignore
-use smear_lexer::graphql::lossless::Lexer;
+use smear_lexer::{Tokens, graphql::lossless::LosslessLexer};
 
 let source = "query GetUser { user(id: 123) { name } }";
-let tokens = Lexer::<&str>::new(source);
+let tokens = Tokens::<LosslessLexer>::new(source);
 // ALL tokens including spaces, comments, exact formatting
 ```
 
@@ -92,11 +91,10 @@ The lexer is generic over source type `S`, enabling flexibility:
 Most common, for text that is already UTF-8. The type guarantees it, so the lexer checks nothing again:
 
 ```rust,ignore
-use smear_lexer::graphql::syntactic::Lexer;
-use logosky::TokenStream;
+use smear_lexer::{Tokens, graphql::syntactic::SyntacticLexer};
 
 let source = "{ field }";
-let tokens = Lexer::<&str>::new(source);
+let tokens = Tokens::<SyntacticLexer>::new(source);
 ```
 
 ### Byte Slices (`&[u8]`)
@@ -104,10 +102,10 @@ let tokens = Lexer::<&str>::new(source);
 For binary protocols, or input not yet known to be UTF-8. A byte source is not validated as UTF-8 wholesale, but its string literals and comments must be well-formed UTF-8: an inline or block string literal that is not is refused with `StringError::UnsupportedCharacter`, a comment with `LexerErrorData::UnknownLexeme`, one error per ill-formed sequence, at that sequence's span, up to sixteen. Past sixteen, one `StringError::Omitted` in a literal's record and one `LexerErrorData::Omitted` in a comment's count the rest. `bytes::Bytes`, `bstr::BStr`, `hipstr::HipByt` and packvec's `Vec<u8, S>` are byte sources too and follow the same rule.
 
 ```rust,ignore
-use smear_lexer::graphql::syntactic::Lexer;
+use smear_lexer::{Tokens, graphql::syntactic::SyntacticLexer};
 
 let source = b"{ field }";
-let tokens = Lexer::<&[u8]>::new(&source[..]);
+let tokens = Tokens::<SyntacticLexer<'_, [u8]>>::new(source);
 ```
 
 ### Shared Ownership (`bytes::Bytes`)
@@ -120,11 +118,11 @@ smear-lexer = { version = "0.0.1", default-features = false, features = ["std", 
 ```
 
 ```rust,ignore
-use smear_lexer::graphql::syntactic::Lexer;
 use bytes::Bytes;
+use smear_lexer::{Tokens, graphql::syntactic::SyntacticLexer};
 
 let source = Bytes::from("{ field }");
-let tokens = Lexer::<Bytes>::new(source);
+let tokens = Tokens::<SyntacticLexer<'_, Bytes>>::new(&source);
 // Tokens can be cloned cheaply (Arc-backed)
 ```
 
@@ -138,11 +136,11 @@ smear-lexer = { version = "0.0.1", default-features = false, features = ["std", 
 ```
 
 ```rust,ignore
-use smear_lexer::graphql::syntactic::Lexer;
 use hipstr::HipStr;
+use smear_lexer::{Tokens, graphql::syntactic::SyntacticLexer};
 
 let source = HipStr::from("{ field }");
-let tokens = Lexer::<HipStr>::new(source);
+let tokens = Tokens::<SyntacticLexer<'_, HipStr>>::new(&source);
 ```
 
 ### `packvec` Types
@@ -155,11 +153,11 @@ smear-lexer = { version = "0.0.1", default-features = false, features = ["std", 
 ```
 
 ```rust,ignore
-use smear_lexer::graphql::syntactic::Lexer;
 use packvec::Utf8Bytes;
+use smear_lexer::{Tokens, graphql::syntactic::SyntacticLexer};
 
 let source = Utf8Bytes::copy_from_str("{ field }");
-let tokens = Lexer::<Utf8Bytes>::new(source);
+let tokens = Tokens::<SyntacticLexer<'_, Utf8Bytes>>::new(&source);
 ```
 
 ## GraphQL Token Types
@@ -200,10 +198,10 @@ GraphQLx is a **superset of GraphQL**, meaning it includes all standard GraphQL 
 - **Punctuators**: `<` `>` `::` `=>` `*` `+` `-` `~` `^` `..`, where `..` is taken by longest match after `...`, so `....` is `...` then a stray `.`
 
     ```rust,ignore
-    use smear_lexer::graphqlx::syntactic::Lexer;
+    use smear_lexer::{Tokens, graphqlx::syntactic::SyntacticLexer};
 
-    let source = r#"use "./types"::User"#;
-    let tokens = Lexer::<&str>::new(source);
+    let source = "use ~::geo::Point";
+    let tokens = Tokens::<SyntacticLexer>::new(source);
     ```
 
 ## Error Handling
@@ -211,18 +209,16 @@ GraphQLx is a **superset of GraphQL**, meaning it includes all standard GraphQL 
 The lexer provides comprehensive error reporting:
 
 ```rust,ignore
-use smear_lexer::{graphql::syntactic::Lexer, logosky::Lexed};
+use smear_lexer::{Tokens, graphql::syntactic::SyntacticLexer, tokora::lexer::Lexed};
 
 let source = "query { 0123 }"; // Leading zeros not allowed
-let mut tokens = Lexer::<&str>::new(source);
 
-match tokens.into_iter().next() {
-    Some(Lexed::Error(errors)) => {
+for item in Tokens::<SyntacticLexer>::new(source) {
+    if let Lexed::Error(errors) = item.data {
         for error in errors.iter() {
             println!("Error at {:?}: {:?}", error.span(), error.data());
         }
     }
-    _ => {}
 }
 ```
 

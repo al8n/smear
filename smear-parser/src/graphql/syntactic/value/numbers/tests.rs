@@ -1,10 +1,13 @@
 use std::alloc::Global;
 
-use smear_lexer::graphql::{
-  error::{DecimalError, LexerErrorData},
-  syntactic::{SyntacticLexer, SyntacticToken},
+use smear_lexer::{
+  Tokens,
+  graphql::{
+    error::{DecimalError, LexerErrorData},
+    syntactic::{SyntacticLexer, SyntacticToken},
+  },
 };
-use tokora::Lexer;
+use tokora::lexer::Lexed;
 
 use super::{
   Materialized, MaterializedInt, Numbers, OutOfRange, OutOfRangeInt, is_int_literal, overflows,
@@ -142,8 +145,8 @@ const TABLE: &[Row] = &[
 /// The shape conjunct answers only yes-or-no, so this is how a test says which grammar rule did
 /// the refusing — the difference between "the lexer said no" and "the lexer said `LeadingZeros`".
 fn lexer_refuses_for_leading_zeros(literal: &str) -> bool {
-  let mut lexer = SyntacticLexer::<'_, [u8]>::new(literal.as_bytes());
-  let Some(Err(errors)) = lexer.lex() else {
+  let mut tokens = Tokens::<SyntacticLexer<'_, [u8]>>::new(literal.as_bytes());
+  let Some(Lexed::Error(errors)) = tokens.next().map(|item| item.data) else {
     return false;
   };
   matches!(
@@ -543,9 +546,9 @@ fn an_in_range_leading_zeroed_literal_is_refused_for_shape_and_not_for_range() {
 /// **equal**, which is what a necessary condition promises — it refuses early only what the
 /// lexer refuses anyway.
 fn lexer_alone_calls_it_an_int_literal(bytes: &[u8]) -> bool {
-  let mut lexer = SyntacticLexer::<'_, [u8]>::new(bytes);
-  match lexer.lex() {
-    Some(Ok(SyntacticToken::LitInt(literal))) => literal.len() == bytes.len(),
+  let mut tokens = Tokens::<SyntacticLexer<'_, [u8]>>::new(bytes);
+  match tokens.next().map(|item| item.data) {
+    Some(Lexed::Token(SyntacticToken::LitInt(literal))) => literal.len() == bytes.len(),
     _ => false,
   }
 }

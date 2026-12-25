@@ -6,15 +6,13 @@
 
 use std::string::{String, ToString};
 
-use tokora::{
-  Lexer as _,
-  diagnostic::{Diagnose, Location},
-};
+use tokora::diagnostic::{Diagnose, Location};
 
 use crate::{
   SyntaxErrorKind,
   graphqlx::syntactic::{SyntacticLexer, SyntacticState},
   limits::SyntacticLimits,
+  steps::Steps,
 };
 
 /// Whether `text` names a source position: a `[0-9]+..[0-9]+` range, or a word one is spelled
@@ -193,7 +191,7 @@ fn every_lexical_refusal_renders_its_own_sentence_under_its_own_code() {
   ];
 
   for (src, kind, message) in CASES {
-    let error = first_error!(SyntacticLexer::<str>::new(src), src);
+    let error = first_error!(Steps::<SyntacticLexer>::new(src), src);
     assert_refusal!(error, src, *kind, *message);
   }
 }
@@ -201,7 +199,7 @@ fn every_lexical_refusal_renders_its_own_sentence_under_its_own_code() {
 #[test]
 fn a_byte_source_refuses_an_ill_formed_string_as_invalid_utf8() {
   let src: &[u8] = b"\"a\xffb\"";
-  let error = first_error!(SyntacticLexer::<[u8]>::new(src), src);
+  let error = first_error!(Steps::<SyntacticLexer<'_, [u8]>>::new(src), src);
   assert_refusal!(
     error,
     src,
@@ -216,7 +214,7 @@ fn a_byte_source_refuses_an_ill_formed_string_as_invalid_utf8() {
 fn a_tripped_ceiling_reports_a_resource_limit() {
   let src = "<a::b>";
   let error = first_error!(
-    SyntacticLexer::<str>::with_state(
+    Steps::<SyntacticLexer>::with_state(
       src,
       SyntacticState::new(SyntacticLimits::with_max_nesting_depth(0))
     ),

@@ -8,7 +8,7 @@
 //! # The four places this dialect is genuinely different, not merely renamed
 //!
 //! - **A fourth balanced pair.** GraphQLx's `<>` is depth-counted by the lexer alongside `()`,
-//!   `[]` and `{}` (`smear-lexer/src/graphqlx/syntactic/mod.rs:807-814`), so the `unclosed` list
+//!   `[]` and `{}` (`smear-lexer/src/graphqlx/syntactic/scan.rs`), so the `unclosed` list
 //!   below has four entries and [`crate::graphqlx::error::Unclosed`] a fourth variant.
 //! - **A wider image space.** Seventeen images GraphQL has no counterpart for — `<`, `>`, `::`,
 //!   `~`, `..`, `^`, `=>`, `*`, `+`, `-`, `/`, `%`, `<<`, `>>`, a separating `,`, a character

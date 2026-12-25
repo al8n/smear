@@ -19,7 +19,8 @@
 //! Nothing here names a dialect. Both gates instantiate it at their own `LosslessLexer` and pass
 //! their own alphabet, so the module compiles under either dialect's feature and under both.
 
-use tokora::{Lexer, Span, Token};
+use smear::lexer::{Tokens, tk::Lexer};
+use tokora::{Span, Token, lexer::Lexed};
 
 /// One source carrying every ignorable form, for the behavioural half of the `SURFACES_TRIVIA`
 /// guards.
@@ -41,19 +42,19 @@ const TRIVIA_PROBE: &str = "\u{FEFF}# lead\r\n{\tf ,\rg\n}";
 /// and the surface tokora's `Sink` reads.
 fn scan<'inp, L>(src: &'inp str) -> Vec<(<L::Token as Token<'inp>>::Kind, bool, usize, usize)>
 where
-  L: Lexer<'inp, Source = str, Offset = usize>,
+  L: Lexer<'inp, Source = str, Offset = usize, State: Default>,
 {
-  let mut lexer = L::new(src);
   let mut tokens = Vec::new();
-  while let Some(result) = lexer.lex() {
-    let token = result.unwrap_or_else(|e| panic!("{src:?} must lex: {e:?}"));
-    let span = lexer.span();
-    tokens.push((
-      Token::kind(&token),
-      Token::is_trivia(&token),
-      span.start(),
-      span.end(),
-    ));
+  for item in Tokens::<L>::new(src) {
+    match item.data {
+      Lexed::Token(token) => tokens.push((
+        Token::kind(&token),
+        Token::is_trivia(&token),
+        item.span.start(),
+        item.span.end(),
+      )),
+      Lexed::Error(e) => panic!("{src:?} must lex: {e:?}"),
+    }
   }
   tokens
 }
@@ -75,7 +76,7 @@ pub fn assert_trivia_survives_lexing<'inp, L>(
   dialect: &str,
   alphabet: &[(&str, <L::Token as Token<'inp>>::Kind)],
 ) where
-  L: Lexer<'inp, Source = str, Offset = usize>,
+  L: Lexer<'inp, Source = str, Offset = usize, State: Default>,
 {
   let tokens = scan::<L>(TRIVIA_PROBE);
   assert!(

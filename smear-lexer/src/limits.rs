@@ -26,10 +26,10 @@
 //! `L::State::default()`. The only place smear can name a number that reaches *that* parse is the
 //! `Default` of `L::State` itself, and `L::State` was tokora's type.
 //!
-//! So these two newtypes are the decision: they are what [`Lexer::State`](tokora::Lexer::State)
+//! So these two newtypes are the decision: they are what [`Lexer::State`](crate::tk::Lexer::State)
 //! resolves to for GraphQL's two lexers, each GraphQLx lexer's state is built from one, and their
 //! `Default` is [`MAX_NESTING_DEPTH`]. Every existing call site — an input that is handed no state,
-//! `Lexer::new`, each `parse_lossless` — picks the ceiling up without being edited. A caller who
+//! `Tokens::new`, each `parse_lossless` — picks the ceiling up without being edited. A caller who
 //! wants a different one hands a different state to the input or the lexer, which holds the value
 //! (`SyntacticState`, `LosslessState`) where the lexer is GraphQLx's, or the value to a
 //! `*_with_limits` entry point.
@@ -551,7 +551,7 @@ const DEFAULT_MAX_DIAGNOSTICS: usize = 1 << 15;
 
 /// The budget a **syntactic** lex runs under: nesting depth, and nothing else.
 ///
-/// This is [`Lexer::State`](tokora::Lexer::State) for
+/// This is [`Lexer::State`](crate::tk::Lexer::State) for
 /// [`graphql::syntactic::SyntacticLexer`](crate::graphql::syntactic::SyntacticLexer), and its
 /// GraphQLx twin's state, `SyntacticState`, is built from one. So [`Default`] is what a parse that
 /// is handed no state begins in, which is the whole reason the type exists rather than a bare
@@ -675,7 +675,7 @@ impl State for SyntacticLimits {
 /// The budget a **lossless** parse runs under: nesting depth, token count, the durable
 /// produce-event ceiling, and the ceiling on the diagnostics a parse keeps.
 ///
-/// This is [`Lexer::State`](tokora::Lexer::State) for
+/// This is [`Lexer::State`](crate::tk::Lexer::State) for
 /// [`graphql::lossless::LosslessLexer`](crate::graphql::lossless::LosslessLexer), the Logos
 /// `Extras` its token grammar declares, and its GraphQLx twin's state, `LosslessState`, holds
 /// one. So [`Default`] is what every `parse_lossless` call seeds a parse with. See the module
@@ -718,7 +718,7 @@ impl State for SyntacticLimits {
 /// the lexer, so where both would refuse the same item it is the one that does.
 ///
 /// It reaches a parse only through a **lossless door**, which hands it to the input. A bare lexer
-/// driven through [`Lexer::with_state`](tokora::Lexer::with_state) has no input, so the number is inert
+/// driven through [`Tokens`](crate::Tokens) has no input, so the number is inert
 /// there; `max_tokens` is the ceiling that surface honours, and `smear/tests/lossless_ceiling_doors.rs`
 /// is the gate on it.
 ///
@@ -892,7 +892,7 @@ impl LosslessLimits {
   ///
   /// [`max_tokens`](Self::max_tokens) cannot carry that guarantee and the reason is its
   /// *location*: its tally is a field of this type, this type is
-  /// [`Lexer::State`](tokora::Lexer::State), and a recovery that searches and finds nothing restores
+  /// [`Lexer::State`](crate::tk::Lexer::State), and a recovery that searches and finds nothing restores
   /// the lexer's state.
   ///
   /// # What it counts, which is not the document
@@ -919,7 +919,7 @@ impl LosslessLimits {
   ///
   /// # It is inert on a bare lexer, deliberately
   ///
-  /// It is the input that counts, and [`Lexer::with_state`](tokora::Lexer::with_state) builds none. A
+  /// It is the input that counts, and [`Tokens`](crate::Tokens) has none. A
   /// caller driving the lexer directly is bounded by [`max_tokens`](Self::max_tokens) and by nothing
   /// here.
   #[inline(always)]
@@ -1001,7 +1001,7 @@ impl LosslessLimits {
   /// through `open_brace` and `close_brace`, which count the brace and charge nothing of their
   /// own. Input **no** rule matches reaches the charge through `cst_default_error`, the logos
   /// `error(…)` callback, which is a charge route and not a rule. But the tally is a field of this
-  /// type, this type is [`Lexer::State`](tokora::Lexer::State), and a recovery scan that finds nothing
+  /// type, this type is [`Lexer::State`](crate::tk::Lexer::State), and a recovery scan that finds nothing
   /// **restores the lexer state** along with the position. Every charge that scan made comes back with
   /// it, so a lexeme crossed by eight failed scans is charged once.
   ///

@@ -5,12 +5,13 @@
 
 use std::{format, string::String, vec, vec::Vec};
 
-use tokora::{Lexer as _, SimpleSpan};
+use tokora::SimpleSpan;
 
 use crate::{
   SyntaxErrorKind,
   error::StringError,
   graphqlx::{error::LexerErrorData, lossless::LosslessLexer, syntactic::SyntacticLexer},
+  steps::Steps,
   string_lexer::utf8_cases::LONG_TAIL,
 };
 
@@ -45,15 +46,15 @@ macro_rules! items {
 /// and the lossless one, each over the text and over its bytes.
 fn every_lexer(src: &str) -> [(&'static str, Vec<Item>); 4] {
   [
-    ("syntactic text", items!(SyntacticLexer::<str>::new(src))),
+    ("syntactic text", items!(Steps::<SyntacticLexer>::new(src))),
     (
       "syntactic bytes",
-      items!(SyntacticLexer::<[u8]>::new(src.as_bytes())),
+      items!(Steps::<SyntacticLexer<'_, [u8]>>::new(src.as_bytes())),
     ),
-    ("lossless text", items!(LosslessLexer::<&str>::new(src))),
+    ("lossless text", items!(Steps::<LosslessLexer>::new(src))),
     (
       "lossless bytes",
-      items!(LosslessLexer::<&[u8]>::new(src.as_bytes())),
+      items!(Steps::<LosslessLexer<'_, &[u8]>>::new(src.as_bytes())),
     ),
   ]
 }
@@ -237,19 +238,19 @@ fn every_first_record(src: &str) -> [(&'static str, Record); 4] {
   [
     (
       "syntactic text",
-      first_record!(SyntacticLexer::<str>::new(src)),
+      first_record!(Steps::<SyntacticLexer>::new(src)),
     ),
     (
       "syntactic bytes",
-      first_record!(SyntacticLexer::<[u8]>::new(src.as_bytes())),
+      first_record!(Steps::<SyntacticLexer<'_, [u8]>>::new(src.as_bytes())),
     ),
     (
       "lossless text",
-      first_record!(LosslessLexer::<&str>::new(src)),
+      first_record!(Steps::<LosslessLexer>::new(src)),
     ),
     (
       "lossless bytes",
-      first_record!(LosslessLexer::<&[u8]>::new(src.as_bytes())),
+      first_record!(Steps::<LosslessLexer<'_, &[u8]>>::new(src.as_bytes())),
     ),
   ]
 }
@@ -298,11 +299,11 @@ fn a_block_literal_keeps_sixteen_errors_and_counts_the_rest() {
   for (lexer, (kinds, count)) in [
     (
       "syntactic bytes",
-      first_record!(SyntacticLexer::<[u8]>::new(src.as_slice())),
+      first_record!(Steps::<SyntacticLexer<'_, [u8]>>::new(src.as_slice())),
     ),
     (
       "lossless bytes",
-      first_record!(LosslessLexer::<&[u8]>::new(src.as_slice())),
+      first_record!(Steps::<LosslessLexer<'_, &[u8]>>::new(src.as_slice())),
     ),
   ] {
     assert_eq!(kinds.len(), 17, "{lexer}");

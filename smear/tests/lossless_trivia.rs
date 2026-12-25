@@ -68,13 +68,13 @@
 use std::{collections::BTreeSet, path::PathBuf};
 
 use smear::{
-  lexer::graphql::lossless::LosslessLexer,
+  lexer::{Tokens, graphql::lossless::LosslessLexer},
   parser::graphql::{
     kinds::SyntaxKind as K,
     lossless::{Parse, parse_document, parse_executable_document, parse_type_system_document},
   },
 };
-use tokora::Lexer as _;
+use tokora::lexer::Lexed;
 
 /// The eight ignorable forms, one variant of each corpus entry per form.
 ///
@@ -185,11 +185,12 @@ fn valid_corpus() -> Vec<(String, String)> {
 /// boundaries off `parse_document`'s own tokens would make the padding a function of the artifact
 /// under test, so a parser that lost a token would quietly stop being padded there.
 fn token_boundaries(src: &str) -> Vec<usize> {
-  let mut lexer = LosslessLexer::<'_, &str>::new(src);
   let mut boundaries = vec![0usize];
-  while let Some(result) = lexer.lex() {
-    result.unwrap_or_else(|e| panic!("a valid corpus entry must lex: {e:?}"));
-    boundaries.push(lexer.span().end());
+  for item in Tokens::<LosslessLexer>::new(src) {
+    if let Lexed::Error(e) = item.data {
+      panic!("a valid corpus entry must lex: {e:?}");
+    }
+    boundaries.push(item.span.end());
   }
   boundaries.dedup();
   boundaries
@@ -406,12 +407,12 @@ fn every_alphabet_entry_is_trivia_at_every_position() {
   const PROBE: &str = "type T{a:[Int!]!@d(x:$v)}";
 
   fn significant(src: &str) -> Vec<LK> {
-    let mut lexer = LosslessLexer::<'_, &str>::new(src);
     let mut kinds = Vec::new();
-    while let Some(result) = lexer.lex() {
-      let token = result.unwrap_or_else(|e| panic!("{src:?} must lex: {e:?}"));
-      if !token.is_trivia() {
-        kinds.push(token.kind());
+    for item in Tokens::<LosslessLexer>::new(src) {
+      match item.data {
+        Lexed::Token(token) if token.is_trivia() => {}
+        Lexed::Token(token) => kinds.push(token.kind()),
+        Lexed::Error(e) => panic!("{src:?} must lex: {e:?}"),
       }
     }
     kinds
@@ -504,10 +505,9 @@ fn the_compact_corpus_cannot_discriminate_the_retro_wrap_probes() {
 
   /// Does `src` ever put trivia immediately before a `:` or a `!`?
   fn pads_a_probe_junction(src: &str) -> bool {
-    let mut lexer = LosslessLexer::<'_, &str>::new(src);
     let mut previous_was_trivia = false;
-    while let Some(result) = lexer.lex() {
-      let token = result.expect("a corpus entry must lex");
+    for item in Tokens::<LosslessLexer>::new(src) {
+      let token = item.data.expect_token("a corpus entry must lex");
       let trivia = token.is_trivia();
       if previous_was_trivia && matches!(token.kind(), LK::Colon | LK::Bang) {
         return true;

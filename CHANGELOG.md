@@ -45,8 +45,15 @@ All notable changes to Smear are documented in this file.
     `runner::DiagnosticSource` has neither a `Payload` nor `collect_diagnostics_retaining` any more.
     `finish_root` has a type parameter for the allocator, and a dialect's `profile()` has none.
   - `graphqlx::lossless::LeadingSeparator` is what a path that begins with `::` is refused with.
-- `smear-lexer`: the lexers of both dialects implement tokora's new `Lexer`: a function of the source,
-  a place in it and a state.
+- `smear-lexer`!: the lexers of both dialects are functions of the source, a place in it and a state,
+  as tokora's new `Lexer` is, and no objects any more.
+  - **`Tokens`** is the iterator over what one of them gives: `Tokens::<SyntacticLexer>::new(source)`,
+    or `resume(source, at, state)` from another place or in another state. An item has its span, and is
+    a `Lexed::Token` or a `Lexed::Error`. That stands for `SyntacticLexer::new` and `with_state` with
+    `lex`, `span`, `slice`, `state`, `bump` and `error_span`, and for the lossless lexers' alike.
+  - **A limit ends the lexing.** The lexeme that goes past it is refused, `Tokens::halt` names its place,
+    and nothing comes behind it. The syntactic lexers went on: they refused each token until enough
+    brackets had closed, and gave tokens again then.
 - Every crate!: the minimum Rust version is 1.100, where allocators are stable, and packvec is 0.2: the
   features `packvec_0_2` and `packvec`.
 - `smear-parser`!: the trees of both dialects lie in the memory of an allocator that the caller names.

@@ -83,22 +83,17 @@ macro_rules! token_impl {
         /// indistinguishable from a dropped committed token.
         const SURFACES_TRIVIA: bool = true;
 
-        /// `Unbounded`, because `WithinSpan` is FALSIFIED for this vocabulary.
+        /// `Unbounded`, because `WithinSpan` would be wrong for this vocabulary.
         ///
-        /// The claim would be about the generated DFA, not about the callbacks, and `logos`
-        /// backtracks to the last accepting prefix after probing past it. This grammar has a gap
-        /// that backtrack falls into: over `-.5` truncated at `k = 2`, `-` is an accepting rule of
-        /// its own, `-.` is accepted by nothing, and `-.5` is one float — so the prefix `-.`
-        /// commits an item at `0..1` the complete parse does not have.
-        /// `tokora::conformance::Harness::run_partial` reports it as `split k=2: a non-final
-        /// prefix drain yielded 1 items but the complete parse has only 0 ending strictly before
-        /// the cut`, in both dialects and at both doors.
+        /// Logos reads on and then goes back to the last prefix that a rule accepts, and this grammar
+        /// has a gap that it falls into. `-` is accepted by a rule of its own, `-.` by none, and `-.5`
+        /// is one float: so a `-.5` that is cut before its `5` gives an item at `0..1` that the whole
+        /// text does not have.
         ///
-        /// The exact frontier is not reachable either: a `logos` callback runs only at the leaf
-        /// the DFA accepted, and that leaf is `-`, whose rule carries none — so `State::take_probe`
-        /// has nothing to record. The price of `Unbounded` is paid by a `Partial` consumer alone,
-        /// which buffers until the stream is sealed; every door this workspace ships is
-        /// `Complete`, where there is no holdback at all.
+        /// How far it has read cannot be said either. A callback runs for the rule that was accepted
+        /// alone, and that of the `-` records nothing for `State::take_probe`. It is a parse over a
+        /// text that may go on which pays for it: each item is held back until the text is whole. Every
+        /// door of this workspace reads a whole text.
         const SCAN_LOOKAHEAD: tokora::ScanLookahead = tokora::ScanLookahead::Unbounded;
 
         #[inline(always)]
@@ -333,22 +328,17 @@ macro_rules! token_impl {
         /// indistinguishable from a dropped committed token.
         const SURFACES_TRIVIA: bool = true;
 
-        /// `Unbounded`, because `WithinSpan` is FALSIFIED for this vocabulary.
+        /// `Unbounded`, because `WithinSpan` would be wrong for this vocabulary.
         ///
-        /// The claim would be about the generated DFA, not about the callbacks, and `logos`
-        /// backtracks to the last accepting prefix after probing past it. This grammar has a gap
-        /// that backtrack falls into: over `-.5` truncated at `k = 2`, `-` is an accepting rule of
-        /// its own, `-.` is accepted by nothing, and `-.5` is one float — so the prefix `-.`
-        /// commits an item at `0..1` the complete parse does not have.
-        /// `tokora::conformance::Harness::run_partial` reports it as `split k=2: a non-final
-        /// prefix drain yielded 1 items but the complete parse has only 0 ending strictly before
-        /// the cut`, in both dialects and at both doors.
+        /// Logos reads on and then goes back to the last prefix that a rule accepts, and this grammar
+        /// has a gap that it falls into. `-` is accepted by a rule of its own, `-.` by none, and `-.5`
+        /// is one float: so a `-.5` that is cut before its `5` gives an item at `0..1` that the whole
+        /// text does not have.
         ///
-        /// The exact frontier is not reachable either: a `logos` callback runs only at the leaf
-        /// the DFA accepted, and that leaf is `-`, whose rule carries none — so `State::take_probe`
-        /// has nothing to record. The price of `Unbounded` is paid by a `Partial` consumer alone,
-        /// which buffers until the stream is sealed; every door this workspace ships is
-        /// `Complete`, where there is no holdback at all.
+        /// How far it has read cannot be said either. A callback runs for the rule that was accepted
+        /// alone, and that of the `-` records nothing for `State::take_probe`. It is a parse over a
+        /// text that may go on which pays for it: each item is held back until the text is whole. Every
+        /// door of this workspace reads a whole text.
         const SCAN_LOOKAHEAD: tokora::ScanLookahead = tokora::ScanLookahead::Unbounded;
 
         #[inline(always)]

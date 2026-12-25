@@ -63,10 +63,9 @@ use core::marker::PhantomData;
 
 #[cfg(feature = "materialized-numbers")]
 use smear_lexer::{
-  DecimalFloat, NORMALIZED_FLOAT_LEN,
+  DecimalFloat, NORMALIZED_FLOAT_LEN, Tokens,
   graphql::syntactic::{SyntacticLexer, SyntacticToken},
   normalize_decimal_float,
-  tk::Tokens,
 };
 #[cfg(feature = "materialized-numbers")]
 use tokora::{lexer::Lexed, span::Spanned};

@@ -97,9 +97,12 @@
 use std::path::PathBuf;
 
 use smear::{
-  lexer::graphql::{
-    error::{LexerError, LexerErrors},
-    lossless::LosslessLexer,
+  lexer::{
+    Tokens,
+    graphql::{
+      error::{LexerError, LexerErrors},
+      lossless::LosslessLexer,
+    },
   },
   parser::graphql::{
     error::{ErrorData, GraphqlErrors},
@@ -108,7 +111,7 @@ use smear::{
     syntactic::{self, document, executable_document, type_system_document},
   },
 };
-use tokora::{Lexer as _, SimpleSpan};
+use tokora::{SimpleSpan, lexer::Lexed};
 
 /// The lossless verdict: did the parse report a grammar **error**?
 ///
@@ -382,11 +385,12 @@ const LEXES_THEN_FAILS: &str = "invalid_unterminated_string.graphql";
 /// the artifact being asserted about, so a parser that lost a token would quietly stop being
 /// padded there.
 fn token_boundaries(src: &str) -> Option<Vec<usize>> {
-  let mut lexer = LosslessLexer::<'_, &str>::new(src);
   let mut boundaries = vec![0usize];
-  while let Some(result) = lexer.lex() {
-    result.ok()?;
-    boundaries.push(lexer.span().end());
+  for item in Tokens::<LosslessLexer>::new(src) {
+    if let Lexed::Error(_) = item.data {
+      return None;
+    }
+    boundaries.push(item.span.end());
   }
   boundaries.dedup();
   Some(boundaries)

@@ -587,13 +587,10 @@ pub(crate) struct DelegatedRefusal<Char> {
 /// `#[token("\"\"\"")]` arms, but *without* paying to build the whole grammar.
 ///
 /// Implemented for the two Logos scan primitives (`str`, `[u8]`). Both dialects'
-/// SIMD lexers call this on the string-error arms of their dispatch loop; it is
-/// the string twin of `simd::delegate_to_logos`.
+/// syntactic lexers call it where their quick scan refuses a string literal.
 ///
-/// The seek combines the position-0 `TryFrom` idiom above (construct a carrier,
-/// `bump` past the opener) with `delegate_to_logos`'s mid-stream positioning
-/// (start from the whole source and advance to `token_start`): the carrier is
-/// built over the entire source, then bumped to `token_start + opener_len` so
+/// The carrier is built over the entire source, as the position-0 `TryFrom` idiom
+/// above builds it, and then bumped to `token_start + opener_len`, so
 /// the sub-lexer's base offset lands exactly where the full grammar's did. The
 /// returned end offset is `carrier.span().end` after lexing — equal to the end
 /// of the error-token span the full grammar reports — so the caller can build a
@@ -615,9 +612,9 @@ pub(crate) trait DelegateStringError {
   /// `true` for `str`, `HipStr` and packvec's `Utf8Vec`, whose types guarantee
   /// it. `false` for `[u8]`, `Bytes`, `BStr`, `HipByt` and packvec's `Vec<u8, _>`,
   /// whose string literals (smear#246) and comments (smear#251) the fast path
-  /// checks for UTF-8 on the way past. Both dialects'
-  /// SIMD lexers read it to pick `CHECK_UTF8` for `skip_inline_str_simd`,
-  /// `skip_block_str_from_bytes` and their own `skip_comment`, always as a
+  /// checks for UTF-8 on the way past. The syntactic lexers' readers of literals
+  /// and comments, in `text.rs`, read it to pick `CHECK_UTF8` for
+  /// `skip_inline_str_simd` and `skip_block_str_from_bytes`, always as a
   /// literal `true` or `false` in one of two `if` arms, so each monomorphization
   /// keeps one scanner and drops the other.
   /// (`skip_inline_str_simd::<{ !S::UTF8 }>` would need `generic_const_exprs`.)

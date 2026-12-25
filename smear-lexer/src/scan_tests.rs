@@ -1,15 +1,15 @@
-//! The four lexers as functions, against the same lexers as objects and against what a lexing
-//! function promises.
+//! The four lexers, against what a lexing function promises and against each other.
 //!
-//! Each text is lexed by both. They have to give the same items at the same places in the same
-//! states, up to the first limit: there the object goes on and the function stops. Then each prefix
-//! of the text is lexed as if more might come, and no item that is given for sure may be another
-//! one in the whole text.
+//! - Each prefix of a text is lexed as if more might come, and no item that is given for sure may be
+//!   another one in the whole text.
+//! - The syntactic lexer gives the significant items of the lossless one, whose grammar is a Logos
+//!   enum of its own.
+//! - Every backing gives the items of the text, or of the bytes, that it holds.
 
 use core::fmt::Debug;
 use std::{format, string::String, vec::Vec};
 
-use tokora::{Lexer as Object, ReadFrontier, SimpleSpan, Source, Token};
+use tokora::{ReadFrontier, SimpleSpan, Source, Token};
 
 use crate::tk::{self, Aside, Scan};
 
@@ -167,31 +167,11 @@ const PIECES: &[&str] = &[
 /// One item: a token or an error, and where it is.
 type Item<'inp, T> = (Result<T, <T as Token<'inp>>::Error>, usize, usize);
 
-/// The items of the object, each with the state behind it, up to the first limit.
-fn by_object<'inp, L, T, S>(src: &'inp S, state: L::State) -> Vec<(Item<'inp, T>, L::State)>
-where
-  S: Source<usize> + ?Sized + 'inp,
-  T: Token<'inp>,
-  L: Object<'inp, Source = S, Token = T, Span = SimpleSpan, Offset = usize>,
-  L::State: Copy,
-{
-  let mut lexer = L::with_state(src, state);
-  let mut items = Vec::new();
-  while let Some(item) = lexer.lex() {
-    let span = lexer.span();
-    items.push(((item, span.start(), span.end()), *lexer.state()));
-    if lexer.check().is_err() {
-      break;
-    }
-  }
-  items
-}
-
-/// An item of the function's, with the state behind it and how far the lexer looked.
+/// An item with the state behind it and how far the lexer looked.
 type Scanned<'inp, T, St> = (Item<'inp, T>, St, ReadFrontier<usize>);
 
-/// The items of the function, and whether a limit ended them.
-fn by_function<'inp, L, T, S>(
+/// The items of a text, and whether a limit ended them.
+fn lexed<'inp, L, T, S>(
   src: &'inp S,
   mut state: L::State,
 ) -> (Vec<Scanned<'inp, T, L::State>>, bool)
@@ -273,38 +253,54 @@ fn may_change(read: &ReadFrontier<usize>, end: usize, len: usize) -> bool {
   }
 }
 
-/// The object and the function give the same.
-fn agree<'inp, L, T, S>(src: &'inp S, state: <L as Object<'inp>>::State)
+/// An item by the names that the two lexers of a dialect share: a token's kind or the errors of a
+/// refusal, and where it is.
+type Named = (Result<String, String>, usize, usize);
+
+/// The items that are no trivia, up to the refusal of a limit, which each lexer words by its own
+/// limits, and whether there was one.
+fn significant<'inp, L, T, S>(src: &'inp S, state: L::State) -> (Vec<Named>, bool)
 where
   S: Source<usize> + ?Sized + 'inp,
-  T: Token<'inp> + PartialEq + Debug,
-  T::Error: PartialEq + Debug,
-  L: Object<'inp, Source = S, Token = T, Span = SimpleSpan, Offset = usize>
-    + tk::Lexer<
-      'inp,
-      Source = S,
-      Token = T,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = <L as Object<'inp>>::State,
-    >,
-  <L as Object<'inp>>::State: Copy + PartialEq + Debug,
+  T: Token<'inp>,
+  T::Error: Debug,
+  L: tk::Lexer<'inp, Source = S, Token = T, Span = SimpleSpan, Offset = usize>,
+  L::State: Copy,
 {
-  let expected = by_object::<L, T, S>(src, state);
-  let (found, stopped) = by_function::<L, T, S>(src, state);
-  let last = found.len().saturating_sub(1);
-  assert_eq!(expected.len(), found.len(), "{src:?}: {found:?}");
-  for (i, ((item, state), (it, st, _))) in expected.into_iter().zip(found).enumerate() {
-    if stopped && i == last {
-      // The refusal is the same, and the function stays in the state from before. A bracket past the
-      // ceiling is refused with both of its borders; a state that was past it already refuses no text.
-      let refused = if it.1 == it.2 { it.1 } else { item.2 };
-      assert_eq!((item.0, item.1, refused), it, "{src:?}");
-    } else {
-      assert_eq!(item, it, "{src:?}");
-      assert_eq!(state, st, "{src:?} behind {item:?}");
-    }
+  let (mut items, stopped) = lexed::<L, T, S>(src, state);
+  if stopped {
+    items.pop();
   }
+  let mut named = Vec::new();
+  for ((item, start, end), _, _) in items {
+    let item = match item {
+      Ok(token) if token.is_trivia() => continue,
+      Ok(token) => Ok(format!("{:?}", token.kind())),
+      Err(errors) => Err(format!("{errors:?}")),
+    };
+    named.push((item, start, end));
+  }
+  (named, stopped)
+}
+
+/// What the items of a text are and where they lie, with nothing of the text in them: a kind, or
+/// none for a refusal, the borders, the state behind it and how far the lexer looked.
+type Outline<K, St> = (
+  Vec<(Option<K>, usize, usize, St, ReadFrontier<usize>)>,
+  bool,
+);
+
+fn outline<'inp, T: Token<'inp>, St>(
+  (items, stopped): (Vec<Scanned<'inp, T, St>>, bool),
+) -> Outline<T::Kind, St> {
+  let items = items
+    .into_iter()
+    .map(|((item, start, end), state, read)| {
+      let kind = item.ok().map(|token| token.kind());
+      (kind, start, end, state, read)
+    })
+    .collect();
+  (items, stopped)
 }
 
 /// What is given for sure over the first bytes of a text is what the whole text gives.
@@ -316,9 +312,9 @@ where
   L: tk::Lexer<'inp, Source = S, Token = T, Span = SimpleSpan, Offset = usize>,
   L::State: Copy + PartialEq + Debug,
 {
-  let (items, _) = by_function::<L, T, S>(whole, state);
+  let (items, _) = lexed::<L, T, S>(whole, state);
   for cut in cuts {
-    let (first, _) = by_function::<L, T, S>(cut, state);
+    let (first, _) = lexed::<L, T, S>(cut, state);
     let sure = first
       .into_iter()
       .take_while(|((_, _, end), _, read)| !may_change(read, *end, cut.len()));
@@ -388,17 +384,14 @@ fn byte_cuts(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
   (0..bytes.len()).map(|at| &bytes[..at])
 }
 
-/// Holds one lexer to both promises in each of `$states`: over a text, over its bytes, and over
-/// bytes that are no text.
+/// Holds one lexer to its word in each of `$states`: over a text, over its bytes, and over bytes that
+/// are no text.
 macro_rules! hold {
   ($text:ty, $bytes:ty, $states:expr) => {{
     let mut chance = Chance(0x2545_F491_4F6C_DD1D);
     for text in texts() {
       let broken = broken(&text, &mut chance);
       for state in $states {
-        agree::<$text, _, str>(&text, state);
-        agree::<$bytes, _, [u8]>(text.as_bytes(), state);
-        agree::<$bytes, _, [u8]>(&broken, state);
         settled::<$text, _, str>(&text, cuts(&text), state);
         settled::<$bytes, _, [u8]>(text.as_bytes(), byte_cuts(text.as_bytes()), state);
         settled::<$bytes, _, [u8]>(&broken, byte_cuts(&broken), state);
@@ -407,31 +400,92 @@ macro_rules! hold {
   }};
 }
 
-/// Holds one syntactic lexer to what it gives as an object, over every other backing.
+/// Holds a syntactic lexer to the lossless one of its dialect, each in the state that stands behind
+/// it: over a text and over its bytes.
+macro_rules! agree {
+  ($syntactic:ident, $here:expr; $lossless:ident, $there:expr) => {{
+    for text in texts() {
+      let (text, bytes) = (text.as_str(), text.as_bytes());
+      assert_eq!(
+        significant::<$syntactic<'_, str>, _, str>(text, $here),
+        significant::<$lossless<'_, &str>, _, str>(text, $there),
+        "{text:?}"
+      );
+      assert_eq!(
+        significant::<$syntactic<'_, [u8]>, _, [u8]>(bytes, $here),
+        significant::<$lossless<'_, &[u8]>, _, [u8]>(bytes, $there),
+        "{text:?}, its bytes"
+      );
+    }
+  }};
+}
+
+/// Holds one syntactic lexer to the same items over every backing of a text and of its bytes.
 macro_rules! hold_backings {
   ($lexer:ident, $state:expr) => {{
     for text in PIECES {
-      let state = $state;
+      let (state, bytes) = ($state, text.as_bytes());
+      let of_text = outline(lexed::<$lexer<'_, str>, _, str>(text, state));
+      let of_bytes = outline(lexed::<$lexer<'_, [u8]>, _, [u8]>(bytes, state));
       #[cfg(feature = "bytes_1")]
-      agree::<$lexer<'_, bytes_1::Bytes>, _, _>(
-        &bytes_1::Bytes::from_static(text.as_bytes()),
-        state,
+      assert_eq!(
+        outline(lexed::<$lexer<'_, bytes_1::Bytes>, _, _>(
+          &bytes_1::Bytes::from_static(bytes),
+          state
+        )),
+        of_bytes,
+        "{text:?}"
       );
       #[cfg(feature = "bstr_1")]
-      agree::<$lexer<'_, bstr_1::BStr>, _, _>(bstr_1::BStr::new(text), state);
+      assert_eq!(
+        outline(lexed::<$lexer<'_, bstr_1::BStr>, _, _>(
+          bstr_1::BStr::new(bytes),
+          state
+        )),
+        of_bytes,
+        "{text:?}"
+      );
       #[cfg(feature = "hipstr_0_8")]
       {
         use hipstr_0_8::{HipByt, HipStr};
-        agree::<$lexer<'_, HipStr<'_>>, _, _>(&HipStr::from_static(text), state);
-        agree::<$lexer<'_, HipByt<'_>>, _, _>(&HipByt::from_static(text.as_bytes()), state);
+        assert_eq!(
+          outline(lexed::<$lexer<'_, HipStr<'_>>, _, _>(
+            &HipStr::from_static(text),
+            state
+          )),
+          of_text,
+          "{text:?}"
+        );
+        assert_eq!(
+          outline(lexed::<$lexer<'_, HipByt<'_>>, _, _>(
+            &HipByt::from_static(bytes),
+            state
+          )),
+          of_bytes,
+          "{text:?}"
+        );
       }
       #[cfg(feature = "packvec_0_2")]
       {
         use packvec_0_2::{Utf8Bytes, Vec as PackVec};
-        agree::<$lexer<'_, Utf8Bytes>, _, _>(&Utf8Bytes::from(*text), state);
-        agree::<$lexer<'_, PackVec<u8>>, _, _>(&PackVec::<u8>::from(text.as_bytes()), state);
+        assert_eq!(
+          outline(lexed::<$lexer<'_, Utf8Bytes>, _, _>(
+            &Utf8Bytes::from(*text),
+            state
+          )),
+          of_text,
+          "{text:?}"
+        );
+        assert_eq!(
+          outline(lexed::<$lexer<'_, PackVec<u8>>, _, _>(
+            &PackVec::<u8>::from(bytes),
+            state
+          )),
+          of_bytes,
+          "{text:?}"
+        );
       }
-      let _ = (text, state);
+      let _ = (of_text, of_bytes);
     }
   }};
 }
@@ -467,6 +521,11 @@ mod graphql {
         LosslessLimits::with_max_nesting_depth(1).with_max_tokens(3),
       ]
     );
+  }
+
+  #[test]
+  fn both_lexers_give_the_same_significant_items() {
+    agree!(SyntacticLexer, SyntacticLimits::new(); LosslessLexer, LosslessLimits::new());
   }
 }
 
@@ -512,6 +571,16 @@ mod graphqlx {
       ]
     );
   }
+
+  #[test]
+  fn both_lexers_give_the_same_significant_items() {
+    agree!(SyntacticLexer, SyntacticState::default(); LosslessLexer, LosslessState::default());
+
+    let (mut here, mut there) = (SyntacticState::default(), LosslessState::default());
+    here.enter_const_block();
+    there.enter_const_block();
+    agree!(SyntacticLexer, here; LosslessLexer, there);
+  }
 }
 
 /// An item that a blank follows is given at once: nothing behind the blank is part of it.
@@ -531,7 +600,7 @@ fn what_a_blank_ends_is_not_held_back() {
     #[cfg(feature = "graphql")]
     {
       type Lexer<'a> = crate::graphql::syntactic::SyntacticLexer<'a, str>;
-      let (items, _) = by_function::<Lexer<'_>, _, _>(&*text, Default::default());
+      let (items, _) = lexed::<Lexer<'_>, _, _>(&*text, Default::default());
       for ((item, _, end), _, read) in items {
         assert!(!may_change(&read, end, text.len()), "{text:?}: {item:?}");
         cells += 1;
@@ -540,7 +609,7 @@ fn what_a_blank_ends_is_not_held_back() {
     #[cfg(feature = "graphqlx")]
     {
       type Lexer<'a> = crate::graphqlx::syntactic::SyntacticLexer<'a, str>;
-      let (items, _) = by_function::<Lexer<'_>, _, _>(&*text, Default::default());
+      let (items, _) = lexed::<Lexer<'_>, _, _>(&*text, Default::default());
       for ((item, _, end), _, read) in items {
         assert!(!may_change(&read, end, text.len()), "{text:?}: {item:?}");
         cells += 1;

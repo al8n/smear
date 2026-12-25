@@ -115,6 +115,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use smear::{
   lexer::{
+    Tokens,
     graphql::syntactic::SyntacticLexer,
     tk::{Failure, Limits, ParserContext, Verbose, parse::parse_with},
   },
@@ -125,7 +126,7 @@ use smear::{
     syntactic::{self, GraphqlLexer, document},
   },
 };
-use tokora::{Lexer as _, SimpleSpan};
+use tokora::{SimpleSpan, lexer::Lexed};
 
 #[path = "support/span_extent.rs"]
 mod extent;
@@ -205,13 +206,7 @@ fn parse_recovering(src: &str) -> Result<Document<&str>, GraphqlErrors<&str>> {
 /// against — the yardstick itself is missing. The sweep classifies them out rather than guessing;
 /// `lossless_parity.rs` is where that class is held.
 fn lexes(src: &str) -> bool {
-  let mut lexer = SyntacticLexer::<str>::new(src);
-  while let Some(result) = lexer.lex() {
-    if result.is_err() {
-      return false;
-    }
-  }
-  true
+  Tokens::<SyntacticLexer>::new(src).all(|item| matches!(item.data, Lexed::Token(_)))
 }
 
 /// Every token's start and end, from the **lexer**.
@@ -220,23 +215,25 @@ fn lexes(src: &str) -> bool {
 /// function of the artifact being measured, and a production that lost a token would quietly stop
 /// being checked there.
 fn extents(src: &str) -> Extents {
-  let mut lexer = SyntacticLexer::<str>::new(src);
   let mut out = Extents::default();
-  while let Some(result) = lexer.lex() {
-    result.unwrap_or_else(|e| panic!("{src:?} must lex: {e:?}"));
-    out.starts.insert(lexer.span().start());
-    out.ends.insert(lexer.span().end());
+  for item in Tokens::<SyntacticLexer>::new(src) {
+    if let Lexed::Error(e) = item.data {
+      panic!("{src:?} must lex: {e:?}");
+    }
+    out.starts.insert(item.span.start());
+    out.ends.insert(item.span.end());
   }
   out
 }
 
 /// Every token boundary in `src`: offset 0, then the end of each token.
 fn boundaries(src: &str) -> Vec<usize> {
-  let mut lexer = SyntacticLexer::<str>::new(src);
   let mut out = vec![0usize];
-  while let Some(result) = lexer.lex() {
-    result.unwrap_or_else(|e| panic!("a corpus entry the sweep pads must lex: {e:?}"));
-    out.push(lexer.span().end());
+  for item in Tokens::<SyntacticLexer>::new(src) {
+    if let Lexed::Error(e) = item.data {
+      panic!("a corpus entry the sweep pads must lex: {e:?}");
+    }
+    out.push(item.span.end());
   }
   out.dedup();
   out
