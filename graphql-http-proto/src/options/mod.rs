@@ -34,6 +34,8 @@ const DEFAULT_UPLOAD_WAIT_SPOOL: Duration = Duration::from_secs(1);
 const DEFAULT_JSON_MAX_DEPTH: NonZeroU32 = nz(64);
 const DEFAULT_DOCUMENT_BYTES_MAX: NonZeroU32 = nz(131_072);
 const DEFAULT_RESPONSE_BYTES_MAX: NonZeroU32 = nz(16_777_216);
+const DEFAULT_MAX_RESPONSE_HEADERS: u16 = 32;
+const DEFAULT_RESPONSE_HEADER_BYTES_MAX: NonZeroU32 = nz(8_192);
 const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -389,6 +391,16 @@ const fn default_response_bytes_max() -> NonZeroU32 {
 }
 
 #[cfg(feature = "serde")]
+const fn default_max_response_headers() -> u16 {
+  DEFAULT_MAX_RESPONSE_HEADERS
+}
+
+#[cfg(feature = "serde")]
+const fn default_response_header_bytes_max() -> NonZeroU32 {
+  DEFAULT_RESPONSE_HEADER_BYTES_MAX
+}
+
+#[cfg(feature = "serde")]
 const fn default_init_timeout() -> Duration {
   DEFAULT_INIT_TIMEOUT
 }
@@ -716,6 +728,30 @@ impl Options {
     self
   }
 
+  /// Sets how many headers the application may add to one response (default 32). Zero lets it add
+  /// none.
+  ///
+  /// A client can ask for a list whose every item adds one, so there is a limit. Clients have
+  /// theirs, and count the server's own beside these, twelve at most.
+  #[must_use]
+  pub const fn with_max_response_headers(mut self, count: u16) -> Self {
+    self.max_response_headers = count;
+    self
+  }
+
+  /// Sets how many bytes the headers that the application adds to one response may take (default
+  /// 8 KiB). Each counts with its name, its value and four more, for the colon, the space and the
+  /// end of its line.
+  ///
+  /// Whatever reads the response has a limit too, which takes the server's own headers in. Node's
+  /// client reads 16 KiB. nginx as a proxy reads one page, 4 or 8 KiB, and takes a larger head for
+  /// an invalid response, so raise its `proxy_buffer_size` where an application adds as much.
+  #[must_use]
+  pub const fn with_response_header_bytes_max(mut self, bytes: NonZeroU32) -> Self {
+    self.response_header_bytes_max = bytes;
+    self
+  }
+
   /// Sets how long a WebSocket may take to send its `connection_init` (default 3 s). Zero is no
   /// limit.
   #[must_use]
@@ -1010,6 +1046,14 @@ impl Options {
 
   pub(crate) const fn response_bytes_max(&self) -> NonZeroU32 {
     self.response_bytes_max
+  }
+
+  pub(crate) const fn max_response_headers(&self) -> u16 {
+    self.max_response_headers
+  }
+
+  pub(crate) const fn response_header_bytes_max(&self) -> NonZeroU32 {
+    self.response_header_bytes_max
   }
 
   pub(crate) const fn init_timeout(&self) -> Duration {

@@ -38,6 +38,9 @@ use crate::{
   Action, App, AuthInput, Challenge, Denial, DropReason, Event, Handler, Instant, Now, Principal,
   RequestHead, UploadId, UploadTable, request::Decoded, response_headers::Slot,
 };
+#[cfg(feature = "std")]
+use crate::{ResponseHeaderError, ResponseHeaders};
+
 /// How many operations one WebSocket runs at once where its class does not say: 32.
 const SUBSCRIPTIONS_PER_SOCKET: NonZeroU32 = NonZeroU32::MIN.saturating_add(31);
 
@@ -506,6 +509,11 @@ impl<A: App> BoundHandle<A> {
     &self.bound.principal
   }
 
+  /// The headers that are added to the response.
+  pub(crate) fn headers(&self) -> &Slot {
+    &self.bound.headers
+  }
+
   /// The expiry this principal was answered with, if it has one.
   pub(crate) fn expiry(&self) -> Option<&Expiry> {
     self.bound.term.as_ref().map(|term| &term.expiry)
@@ -749,6 +757,26 @@ impl<A: App> RequestContext<A> {
   pub fn uploads(&self) -> &UploadTable {
     &self.uploads
   }
+
+  /// Adds headers of the application's own to the response, such as a cookie or a trace id.
+  ///
+  /// A resolver that answers later takes the handle along. What it adds is there before its value
+  /// is, so it is too late for its own field only if its client goes or its principal is withdrawn
+  /// meanwhile.
+  ///
+  /// # Errors
+  ///
+  /// - [`ResponseHeaderError::Streamed`] for an operation on a WebSocket, and for one whose client
+  ///   asked for an event stream. So a resolver that has to set a cookie asks here first, and does
+  ///   nothing that it would have to undo.
+  /// - [`ResponseHeaderError::TooLate`] once nobody waits for the response any more, as when a
+  ///   mutation outlives its client.
+  #[cfg(feature = "std")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+  pub fn response_headers(&self) -> Result<ResponseHeaders, ResponseHeaderError> {
+    self.bound.headers().handle()
+  }
+}
 
 /// Prints no principal, which is the application's to print.
 impl<A: App> fmt::Debug for RequestContext<A> {

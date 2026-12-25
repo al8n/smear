@@ -74,6 +74,13 @@ impl Refused {
     }
   }
 
+  /// The same, and no request can follow it.
+  const fn last(status: Status) -> Self {
+    let mut refused = Self::of(status);
+    refused.close = true;
+    refused
+  }
+
   pub(crate) const fn with_field(status: Status, name: &'static str, value: &'static str) -> Self {
     let mut refused = Self::of(status);
     refused.field = Some(Field {
@@ -82,6 +89,14 @@ impl Refused {
     });
     refused
   }
+
+  pub(crate) const fn answer(&self) -> Answer<'static> {
+    let mut answer = Answer::bare(self.status);
+    answer.field = self.field;
+    answer.close = self.close;
+    answer
+  }
+}
 
 /// Decides the request of `head`, whose content is framed as `content`. The first step that answers
 /// wins. A `refusing` connection serves nothing.

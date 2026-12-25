@@ -71,6 +71,7 @@ impl Field<'_> {
   }
 }
 
+impl<'a> From<&'a Line> for Field<'a> {
   fn from((name, value): &'a Line) -> Self {
     Self { name, value }
   }
@@ -182,6 +183,13 @@ pub(crate) enum Outcome {
   /// The server cannot answer: its result is too long or cannot be written, its operation had its
   /// time, or it is misconfigured.
   Unanswerable,
+}
+
+impl Outcome {
+  /// Whether its answer says that anything went wrong.
+  pub(crate) const fn has_errors(self) -> bool {
+    !matches!(self, Self::Result { has_errors: false })
+  }
 }
 
 /// The status of an outcome, and what its body is written as.

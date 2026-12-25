@@ -301,6 +301,16 @@ impl<A: App> Exchange<A> {
     }
   }
 
+  /// Takes no more headers for the response from its operation, and hands out those that were
+  /// added.
+  ///
+  /// Whatever leaves the stage of the exchange calls this. Its operation can run on without it, and
+  /// would add to a response that nobody writes.
+  pub(crate) fn close_headers(&self) -> Vec<Line> {
+    let headers = self.bound().map(BoundHandle::headers);
+    headers.map(Slot::close).unwrap_or_default()
+  }
+
   /// Whether the application owes the exchange its next step.
   #[cfg(feature = "assert-contracts")]
   pub(crate) const fn waits_for_the_application(&self) -> bool {
