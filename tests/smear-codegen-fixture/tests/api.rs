@@ -183,3 +183,10 @@ fn a_map_field_is_reached_through_its_storage() {
     Some(&99)
   );
 }
+
+#[test]
+fn a_directive_states_a_fields_default() {
+  let settings = smear_codegen_fixture::app::app::PageSettings::new(Utf8Bytes::from_static("a"));
+  assert_eq!(settings.limit(), 10);
+  assert_eq!(settings.order().len(), 1);
+}
