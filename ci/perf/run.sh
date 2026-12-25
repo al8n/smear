@@ -579,15 +579,20 @@ materialise() {
 
   echo "perf: the base side is the merge-base's own tree, and laid over it from the head:"
   while IFS= read -r file; do
-    if [ ! -e "$PERF_WORK/base/$file" ]; then
-      note="added    "
-    elif cmp -s "$PERF_WORK/head/$file" "$PERF_WORK/base/$file"; then
-      note="identical"
-    else
+    from="$PERF_WORK/head/$file"
+    if [ -e "$PERF_WORK/base/$file" ]; then
       note="replaced "
+      if cmp -s "$from" "$PERF_WORK/base/$file"; then note="identical"; fi
+    elif [ -e "$PERF_WORK/head/ci/perf/base/$file" ]; then
+      # The merge-base is from before the interface that this file goes through, and gets one that
+      # asks it the same by the old one. It stands in `ci/perf/base/` as long as there are such bases.
+      from="$PERF_WORK/head/ci/perf/base/$file"
+      note="its own  "
+    else
+      note="added    "
     fi
     mkdir -p "$PERF_WORK/base/$(dirname "$file")"
-    cp "$PERF_WORK/head/$file" "$PERF_WORK/base/$file"
+    cp "$from" "$PERF_WORK/base/$file"
     echo "perf:   $note  $file"
   done < "$PERF_WORK/instrument.txt"
 

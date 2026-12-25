@@ -78,30 +78,21 @@ use std::{fmt::Write as _, hint::black_box};
 
 use smear::{
   analysis::graphqlx::{Analysis, Layout, Limits, Options, Package, SourceFile, Tier, analyze},
-  lexer::{
-    graphql::syntactic as graphql_lexer,
-    graphqlx::syntactic as graphqlx_lexer,
-    tokora::{
-      FatalContext, InputRef, Parse as _, Parser, lexer::Lexer as _, utils::IntoComponents as _,
-    },
-  },
+  lexer::tokora::utils::IntoComponents as _,
   parser::{
     graphql::{
       self, Parsed, Rejected,
       ast::{ExecutableDocument, TypeSystemDocument},
     },
-    graphqlx::{
-      self, GraphQLx,
-      ast::{
-        ExecutableDocument as GraphqlxExecutableDocument,
-        TypeSystemDocument as GraphqlxTypeSystemDocument,
-      },
-      error::GraphqlxErrors,
-      syntactic::{GraphqlxLexer, executable_document as graphqlx_executable_document},
-    },
+    graphqlx::{self, ast::TypeSystemDocument as GraphqlxTypeSystemDocument},
   },
   validator::{Budget, Collect, Diagnostic, Schema, Scratch, validate_executable},
 };
+
+mod side;
+
+pub use side::parse_graphqlx_executable_document;
+use side::{GraphqlItem, GraphqlxItem, graphql_items, graphqlx_items};
 
 /// A closure the instrument wraps: it is handed the subject and decides what to read around it.
 ///
@@ -422,40 +413,6 @@ pub fn parse_graphqlx_sdl(sdl: &str) -> GraphqlxTypeSystemDocument<&str> {
   document_of(graphqlx::Syntactic::new().type_system_document(sdl, &mut ()))
 }
 
-/// `source` through GraphQLx's syntactic parser, at its executable root, for which that dialect's
-/// layer has no door.
-///
-/// A comparison builds its base with this file too. So `parse` is the dialect's own, which the glob
-/// brings into the innermost scope, or, in a tree from before that one, the function below.
-pub fn parse_graphqlx_executable_document(source: &str) -> GraphqlxExecutableDocument<&str> {
-  #[allow(unused_imports)]
-  use graphqlx::syntactic::*;
-
-  parse(graphqlx_executable_document, source).unwrap_or_else(|errors| {
-    panic!("a perf corpus document does not parse as GraphQLx: {errors:?}")
-  })
-}
-
-/// Runs `production` over `source` through the input that tokora's `next` replaces.
-#[allow(dead_code)]
-fn parse<'inp, T>(
-  production: impl for<'c> FnMut(
-    &mut InputRef<
-      'inp,
-      'c,
-      GraphqlxLexer<'inp, str>,
-      FatalContext<'inp, GraphqlxLexer<'inp, str>, GraphqlxErrors<&'inp str>, GraphQLx>,
-      GraphQLx,
-    >,
-  ) -> Result<T, GraphqlxErrors<&'inp str>>,
-  source: &'inp str,
-) -> Result<T, GraphqlxErrors<&'inp str>> {
-  Parser::with_parser::<'inp, GraphqlxLexer<'inp, str>, T, GraphqlxErrors<&'inp str>, _, GraphQLx>(
-    production,
-  )
-  .parse_str(source)
-}
-
 // ---------------------------------------------------------------------------------------------
 // the schema family
 // ---------------------------------------------------------------------------------------------
@@ -692,14 +649,6 @@ fn strip_leading_operation(unit: &str) -> &str {
 // the lex family, and the GraphQLx parse
 // ---------------------------------------------------------------------------------------------
 
-/// One item GraphQL's syntactic lexer answers over `str`: a token, or the errors of one lexeme.
-type GraphqlItem<'a> =
-  Result<graphql_lexer::SyntacticToken<&'a str>, graphql_lexer::SyntacticLexerErrors>;
-
-/// One item GraphQLx's syntactic lexer answers over `str`: a token, or the errors of one lexeme.
-type GraphqlxItem<'a> =
-  Result<graphqlx_lexer::SyntacticToken<&'a str>, graphqlx_lexer::SyntacticLexerErrors>;
-
 /// GraphQL's syntactic lexer alone, over the first `n` of [`REAL_SCHEMAS`], every item it answers
 /// kept.
 ///
@@ -718,16 +667,12 @@ fn lex_graphql_syntactic(n: usize, region: &mut Region<'_>) {
     .collect();
   let mut count = 0usize;
   for &source in &sources {
-    let mut lexer = graphql_lexer::SyntacticLexer::<str>::new(source);
-    while lexer.lex().is_some() {
-      count += 1;
-    }
+    count += graphql_items(source).count();
   }
   region(&mut || {
     let mut items: Vec<std::mem::ManuallyDrop<GraphqlItem<'_>>> = Vec::with_capacity(count);
     for &source in &sources {
-      let mut lexer = graphql_lexer::SyntacticLexer::<str>::new(source);
-      while let Some(item) = lexer.lex() {
+      for item in graphql_items(source) {
         items.push(std::mem::ManuallyDrop::new(item));
       }
     }
@@ -745,16 +690,12 @@ fn lex_graphqlx_syntactic(n: usize, region: &mut Region<'_>) {
     .collect();
   let mut count = 0usize;
   for &source in &sources {
-    let mut lexer = graphqlx_lexer::SyntacticLexer::<str>::new(source);
-    while lexer.lex().is_some() {
-      count += 1;
-    }
+    count += graphqlx_items(source).count();
   }
   region(&mut || {
     let mut items: Vec<std::mem::ManuallyDrop<GraphqlxItem<'_>>> = Vec::with_capacity(count);
     for &source in &sources {
-      let mut lexer = graphqlx_lexer::SyntacticLexer::<str>::new(source);
-      while let Some(item) = lexer.lex() {
+      for item in graphqlx_items(source) {
         items.push(std::mem::ManuallyDrop::new(item));
       }
     }
