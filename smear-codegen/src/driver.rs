@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use proc_macro2::TokenStream;
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
-  Analysis, ApplicationId, Bound, Cx, DefId, Diagnostic, Diagnostics, MemberId, Model, ModuleId,
-  Packages, Resolution, SourceId, TyKind, TypeExpr, TypeExprId, TypeExprKind,
+  Analysis, ApplicationId, Bound, Cx, DefId, DefKind, Diagnostic, Diagnostics, MemberId, Model,
+  ModuleId, Packages, Resolution, SourceId, TyKind, TypeExpr, TypeExprId, TypeExprKind,
   UnboundedInstantiation, ValueId, ValueKind, Visitor, visit,
 };
 use syn::{
@@ -1132,14 +1132,18 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       // It has no item, and what its owner puts beside it.
       Disposition::LeftOut(LeftOut::Planned) => Items::new(),
       Disposition::LeftOut(LeftOut::TypeRef) => {
+        let what = if def.kind() == DefKind::Union {
+          "union"
+        } else {
+          "input object"
+        };
         let kind = DiagnosticKind::LeftOut;
         cx.report(
           Diagnostic::builder(kind.code(), def.location())
             .severity(kind.severity())
-            .message(
-              "this input object is left out: it can hold a `TypeRef` value, which has no Rust \
-               value",
-            )
+            .message(format!(
+              "this {what} is left out: it can hold a `TypeRef` value, which has no Rust value"
+            ))
             .help(
               "smear's `typeref-misuse` keeps it out of every value a field's argument can hold, so \
                only a directive's argument, or another input object left out, reaches it, and \
@@ -1150,7 +1154,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         return;
       }
       Disposition::NoItem => {
-        if def.kind() == smear_compiler::graphqlx::DefKind::Scalar {
+        if def.kind() == DefKind::Scalar {
           crate::kinds::check_implements(&mut cx, def, true);
         }
         Items::new()

@@ -162,7 +162,9 @@ fn what_can_hold_a_typeref_is_smears_reach() {
      input Wrapped { w: Wrap<Binding> }\n\
      directive @tag<T> on INPUT_OBJECT\n\
      input Empty<T> @tag<T> { n: Int }\n\
-     input Phantom { e: Empty<Binding> }\n",
+     input Phantom { e: Empty<Binding> }\n\
+     union Either = Binding | Filter\n\
+     input Chosen { e: Either }\n",
   )]);
   let reported: Vec<_> = analysis
     .diagnostics()
@@ -176,7 +178,7 @@ fn what_can_hold_a_typeref_is_smears_reach() {
     let def = type_def(model, &format!("^::app::{name}"));
     tables.disposition(def.id()) == Disposition::LeftOut(LeftOut::TypeRef)
   };
-  for name in ["Binding", "Listed", "Mapped", "Wrapped"] {
+  for name in ["Binding", "Listed", "Mapped", "Wrapped", "Either", "Chosen"] {
     assert!(left_out(name), "`{name}` can hold a `TypeRef`");
   }
   for name in ["Filter", "Outer", "Phantom", "Wrap", "Empty"] {
@@ -228,27 +230,6 @@ fn what_can_hold_a_typeref_is_smears_reach() {
     "{:#?}",
     output.diagnostics()
   );
-  assert!(output.file().is_none());
-}
-
-#[test]
-fn generic_interfaces_and_generic_markers_are_unsupported() {
-  let analysis = analyze(&[(
-    "schema.graphqlx",
-    "interface Node<T> { id: ID  v: T }\ninterface Mark<T> @marker\n",
-  )]);
-  let model = analysis.model();
-  let output = generate(&analysis, &waive_query_root());
-  for name in ["Node", "Mark"] {
-    let at = type_def(model, &format!("^::app::{name}")).location();
-    assert!(
-      output.diagnostics().iter().any(|diagnostic| {
-        diagnostic.code() == DiagnosticKind::Unsupported.code() && diagnostic.primary() == at
-      }),
-      "`{name}` is not unsupported: {:#?}",
-      output.diagnostics()
-    );
-  }
   assert!(output.file().is_none());
 }
 

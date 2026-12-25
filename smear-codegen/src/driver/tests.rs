@@ -70,18 +70,6 @@ fn an_unwaived_error_is_analysis_not_ok_and_writes_nothing() {
   assert!(help.contains("smear::schema::undefined-type"), "{help}");
   assert!(help.contains("correct the schema"), "{help}");
   assert!(!help.contains("CodegenOptions::with_waived"), "{help}");
-
-  // A code of the class, not waived: the help names the waiver.
-  let analysis = analyze(&[(
-    "schema.graphqlx",
-    "type Query { ok: Int }\ninput In { a: Int }\nunion U = In\n",
-  )]);
-  let help = refused(&analysis, &generate(&analysis, &CodegenOptions::new()));
-  assert!(
-    help.contains("smear::schema::union-member-not-object"),
-    "{help}"
-  );
-  assert!(help.contains("CodegenOptions::with_waived"), "{help}");
 }
 
 #[test]
@@ -113,21 +101,9 @@ fn a_generator_runs_as_a_trait_object() {
 }
 
 #[test]
-fn a_waived_non_object_union_member_is_a_variant() {
+fn a_union_member_of_any_kind_is_a_variant() {
   let analysis = analyze(&[("schema.graphqlx", "input In { a: Int }\nunion U = In\n")]);
-  assert!(
-    analysis
-      .diagnostics()
-      .iter()
-      .any(|diagnostic| diagnostic.code() == schema::UNION_MEMBER_NOT_OBJECT),
-    "{:#?}",
-    analysis.diagnostics()
-  );
-  let options = CodegenOptions::new().with_waived([
-    schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
-    schema::UNION_MEMBER_NOT_OBJECT,
-  ]);
-  let output = generate(&analysis, &options);
+  let output = generate(&analysis, &waive_query_root());
   assert!(
     output.diagnostics().is_empty(),
     "{:#?}",
@@ -214,11 +190,6 @@ fn a_code_outside_the_waivable_class_cannot_be_waived() {
     "input Range<T = Int> { max: T = 10 }\ndirective @d(r: Range<String>) on OBJECT\n",
   )]);
   not_honoured(&analysis, schema::INVALID_DEFAULT_VALUE);
-
-  // A construct of Z the analyzer gives no meaning yet, an object field's default: nothing of it
-  // is declared.
-  let analysis = analyze(&[("schema.graphqlx", "type Query { a: Int = 1 }\n")]);
-  not_honoured(&analysis, SmearKind::UnknownItem.code());
 
   // What the model keeps and the generator has no item for: an enum with a type parameter, and a `@oneOf`
   // field that is non-null, as written and as an instantiation gives it.

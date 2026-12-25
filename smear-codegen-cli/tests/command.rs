@@ -390,6 +390,24 @@ fn a_limit_can_be_raised() {
   );
   let (code, _, err) = scratch.run(Command::Generate);
   assert_eq!(code, 0, "{err}");
+
+  // The operators of a `const` block have a limit of their own.
+  scratch.write(
+    "app/schema.graphqlx",
+    "input P { a: Int = const { 1 + 2 } }\ntype Query { f(p: P = {}): Int }\n",
+  );
+  let by = |steps: u32| {
+    scratch.write(
+      MANIFEST,
+      &format!("[analysis]\nmax-expression-steps = {steps}\n\n{PACKAGE}{OUTPUT}"),
+    );
+    scratch.run(Command::Generate)
+  };
+  let (code, _, err) = by(1);
+  assert_eq!(code, 1, "{err}");
+  assert!(err.contains("smear::graphqlx::resource-limit"), "{err}");
+  let (code, _, err) = by(1000);
+  assert_eq!(code, 0, "{err}");
 }
 
 #[test]
