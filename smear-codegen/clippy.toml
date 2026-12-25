@@ -1,0 +1,5 @@
+disallowed-methods = [
+  { path = "smear_compiler::graphqlx::Def::fields", reason = "a run may leave a member out: ask `Outline::members`, or `Outline::schema_members` for what the schema gives" },
+  { path = "smear_compiler::graphqlx::Def::input_fields", reason = "ask `Outline::members`, or `Outline::schema_members` for what the schema gives" },
+  { path = "smear_compiler::graphqlx::Def::enum_values", reason = "ask `Outline::members`, or `Outline::schema_members` for what the schema gives" },
+]
