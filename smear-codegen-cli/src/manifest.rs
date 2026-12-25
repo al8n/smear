@@ -9,7 +9,7 @@ use smear_codegen::{
   ExternPackage, InterfaceOptions, SerdeOptions,
   diagnostic::Code,
   fragment::{self, Fragment},
-  graphqlx::{DiagnosticKind, IntegerArithmetic, Layout, Limits, Options, Tier, schema},
+  graphqlx::{DiagnosticKind, IntegerArithmetic, Layout, Limits, Lowering, Options, Tier, schema},
   syn::{Ident, Path},
 };
 use toml::Spanned;
@@ -30,6 +30,8 @@ pub(crate) struct Manifest {
   pub(crate) packages: Vec<PackageSpec>,
   /// The outputs, in the manifest's order.
   pub(crate) outputs: Vec<OutputSpec>,
+  /// The lowered GraphQL outputs, in the manifest's order.
+  pub(crate) graphql: Vec<GraphqlSpec>,
 }
 
 impl Manifest {
@@ -72,6 +74,18 @@ pub(crate) struct OutputSpec {
   pub(crate) options: CodegenOptions,
 }
 
+/// A `[[graphql]]`.
+pub(crate) struct GraphqlSpec {
+  /// As written, relative to the manifest's directory.
+  pub(crate) file: String,
+  /// The index of the package that is the program.
+  pub(crate) root: usize,
+  /// Holds the base form and names for building the [`Schema`](smear_codegen::build::Schema).
+  pub(crate) options: CodegenOptions,
+  /// The lowering budgets.
+  pub(crate) lowering: Lowering,
+}
+
 /// Reads the manifest `text`.
 ///
 /// # Errors
@@ -93,6 +107,11 @@ pub(crate) fn read(text: &str) -> Result<Manifest, Vec<String>> {
     .iter()
     .filter_map(|output| output_spec(output, &packages, &mut mistakes))
     .collect();
+  let graphql = raw
+    .graphql
+    .iter()
+    .filter_map(|entry| graphql_spec(entry, &packages, &mut mistakes))
+    .collect();
 
   if mistakes.found.is_empty() {
     Ok(Manifest {
@@ -100,6 +119,7 @@ pub(crate) fn read(text: &str) -> Result<Manifest, Vec<String>> {
       analysis,
       packages,
       outputs,
+      graphql,
     })
   } else {
     Err(mistakes.found)
@@ -294,6 +314,48 @@ fn output_spec(
     file: written.file.get_ref().clone(),
     root: found?,
     options,
+  })
+}
+
+/// The GraphQL output `written`, or nothing after a mistake.
+fn graphql_spec(
+  written: &RawGraphql,
+  packages: &[PackageSpec],
+  mistakes: &mut Mistakes<'_>,
+) -> Option<GraphqlSpec> {
+  let root = written.root.get_ref();
+  let found = packages.iter().position(|package| &package.name == root);
+  if found.is_none() {
+    mistakes.at(
+      written.root.span(),
+      format!(
+        "the graphql output `{}` has the root `{root}`, which is no package of the manifest",
+        written.file.get_ref()
+      ),
+    );
+  }
+  let mut options = CodegenOptions::new();
+  if let Some(form) = written.base_form {
+    options = options.with_base_form(form.into());
+  }
+  if let Some(names) = &written.base_names {
+    options = options.with_base_names(base_names(names, mistakes));
+  }
+  let mut lowering = Lowering::new();
+  if let Some(max) = written.max_rows {
+    lowering = lowering.with_max_rows(max);
+  }
+  if let Some(max) = written.max_text_bytes {
+    lowering = lowering.with_max_text_bytes(max);
+  }
+  if let Some(max) = written.max_nesting_depth {
+    lowering = lowering.with_max_nesting_depth(max);
+  }
+  Some(GraphqlSpec {
+    file: written.file.get_ref().clone(),
+    root: found?,
+    options,
+    lowering,
   })
 }
 
@@ -557,6 +619,8 @@ struct Raw {
   package: Vec<RawPackage>,
   #[serde(default)]
   output: Vec<RawOutput>,
+  #[serde(default)]
+  graphql: Vec<RawGraphql>,
   analysis: Option<RawAnalysis>,
 }
 
@@ -597,6 +661,19 @@ struct RawOutput {
   display: Option<bool>,
   default_directive_read: Option<bool>,
   serde: Option<RawSerde>,
+}
+
+/// A `[[graphql]]` as it is written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawGraphql {
+  file: Spanned<String>,
+  root: Spanned<String>,
+  base_form: Option<RawForm>,
+  base_names: Option<RawBaseNames>,
+  max_rows: Option<u32>,
+  max_text_bytes: Option<u32>,
+  max_nesting_depth: Option<usize>,
 }
 
 /// `[output.base-names]`.

@@ -8,9 +8,9 @@ use std::{
 };
 
 use smear_codegen::{
-  Base, BaseForm, CodegenOptions,
+  Base, BaseForm, BaseNames, CodegenOptions,
   build::{self, Directory, Schema},
-  graphqlx::{Layout, Limits, Options, Tier, schema},
+  graphqlx::{Layout, Limits, Lowering, Options, Tier, schema},
 };
 use smear_codegen_cli::{Command, MANIFEST, run};
 
@@ -459,6 +459,365 @@ fn nothing_says_cargo() {
   assert_eq!(output.status.code(), Some(0), "{err}");
   assert!(
     err.contains("warning[smear::codegen::method-dropped]"),
+    "{err}"
+  );
+  for line in out.lines().chain(err.lines()) {
+    assert!(!line.starts_with("cargo:"), "{line}");
+  }
+}
+
+const GRAPHQL: &str = "
+[[graphql]]
+file = \"out/app.graphql\"
+root = \"app\"
+";
+
+/// One package, `app`, of [`SCHEMA`], lowered to `out/app.graphql`.
+fn one_graphql(name: &str) -> Scratch {
+  let scratch = Scratch::new(name);
+  scratch.write(MANIFEST, &format!("{PACKAGE}{GRAPHQL}"));
+  scratch.write("app/schema.graphqlx", SCHEMA);
+  scratch.write("out/.keep", "");
+  scratch
+}
+
+#[test]
+fn graphql_generate_writes_what_prepare_graphql_writes_and_strips_base_directives() {
+  let scratch = Scratch::new("graphql-same-bytes");
+  let manifest = "\
+[[package]]
+name = \"app\"
+dir = \"app\"
+layout = \"flat\"
+tier = \"std\"
+dependencies = [\"geo\"]
+
+[[package]]
+name = \"geo\"
+dir = \"geo\"
+layout = \"flat\"
+tier = \"std\"
+
+[[package]]
+name = \"legacy\"
+dir = \"legacy\"
+layout = \"flat\"
+tier = \"std\"
+
+[[output]]
+file = \"out/app.rs\"
+root = \"app\"
+
+[[graphql]]
+file = \"out/app.graphql\"
+root = \"app\"
+
+[[graphql]]
+file = \"out/legacy.graphql\"
+root = \"legacy\"
+base-form = \"file\"
+
+[graphql.base-names]
+rust = \"rs\"
+default-directive = \"def\"
+default-literal = \"DefLit\"
+";
+  scratch.write(MANIFEST, manifest);
+  scratch.write(
+    "geo/geo.graphqlx",
+    "use ^::codegen::rust\n\
+     type Point @rust(name: \"GeoPoint\") { x: Int!  y: Int! }\n",
+  );
+  scratch.write(
+    "app/schema.graphqlx",
+    "use ^::codegen::rust\n\
+     use ^::codegen::default\n\
+     use ^::geo::Point\n\
+     type Page<T> { items: [T!]! }\n\
+     type Query @rust(name: \"Root\") {\n\
+       points: Page<Point>\n\
+       limit: Int! @default(value: 10)\n\
+     }\n",
+  );
+  scratch.write(
+    "legacy/schema.graphql",
+    "type Query @rs(name: \"LegacyRoot\") {\n\
+       ok: Boolean! @def(value: true)\n\
+     }\n",
+  );
+  scratch.write("out/.keep", "");
+
+  let (code, out, err) = scratch.run(Command::Generate);
+  assert_eq!(code, 0, "{err}");
+  assert!(out.contains("wrote out/app.graphql\n"), "{out}");
+  assert!(out.contains("wrote out/legacy.graphql\n"), "{out}");
+  assert!(!scratch.path("out/app.graphql.spans.json").exists());
+  assert!(!scratch.path("out/legacy.graphql.spans.json").exists());
+
+  // Compare against `build::prepare_graphql` directly.
+  let app_dir = Directory::read("app", scratch.path("app"), Layout::Flat, Tier::Std)
+    .unwrap()
+    .with_dependencies(["geo"]);
+  let geo_dir = Directory::read("geo", scratch.path("geo"), Layout::Flat, Tier::Std).unwrap();
+  let app_gen = Base::new(CodegenOptions::new());
+  let app_pkg = app_dir.package();
+  let geo_pkg = geo_dir.package();
+  let app_schema = Schema::new(&app_gen, &app_pkg, core::slice::from_ref(&geo_pkg));
+  let expected_app = build::prepare_graphql(
+    &app_schema,
+    &Limits::new(),
+    &Options::new(),
+    &Lowering::new(),
+  )
+  .unwrap();
+  let written_app = scratch.read("out/app.graphql");
+  assert_eq!(written_app, expected_app.sdl());
+  assert!(written_app.contains("type PagePoint {"), "{written_app}");
+  for forbidden in ["@rust", "@default", "DefaultLiteral", "directive "] {
+    assert!(!written_app.contains(forbidden), "{written_app}");
+  }
+
+  let legacy_dir =
+    Directory::read("legacy", scratch.path("legacy"), Layout::Flat, Tier::Std).unwrap();
+  let legacy_names = BaseNames::new()
+    .with_rust("rs")
+    .with_default_directive("def")
+    .with_default_literal("DefLit");
+  let legacy_gen = Base::new(
+    CodegenOptions::new()
+      .with_base_form(BaseForm::File)
+      .with_base_names(legacy_names),
+  );
+  let legacy_pkg = legacy_dir.package();
+  let legacy_schema = Schema::new(&legacy_gen, &legacy_pkg, &[]);
+  let expected_legacy = build::prepare_graphql(
+    &legacy_schema,
+    &Limits::new(),
+    &Options::new(),
+    &Lowering::new(),
+  )
+  .unwrap();
+  let written_legacy = scratch.read("out/legacy.graphql");
+  assert_eq!(written_legacy, expected_legacy.sdl());
+  for forbidden in ["@rs", "@def", "DefLit", "directive "] {
+    assert!(!written_legacy.contains(forbidden), "{written_legacy}");
+  }
+
+  // Second run writes nothing on LF or CRLF.
+  for crlf in [false, true] {
+    if crlf {
+      scratch.write(
+        "out/app.graphql",
+        &scratch.read("out/app.graphql").replace('\n', "\r\n"),
+      );
+    }
+    let before = scratch.modified("out/app.graphql");
+    let (code, out, err) = scratch.run(Command::Generate);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("out/app.graphql is up to date\n"), "{out}");
+    assert_eq!(scratch.modified("out/app.graphql"), before);
+  }
+}
+
+#[test]
+fn graphql_check_finds_stale_missing_and_edited_files() {
+  let scratch = one_graphql("graphql-check");
+  let (code, _, err) = scratch.run(Command::Generate);
+  assert_eq!(code, 0, "{err}");
+  let written = scratch.read("out/app.graphql");
+
+  // Matching LF and CRLF both pass.
+  assert_eq!(scratch.run(Command::Check).0, 0);
+  scratch.write("out/app.graphql", &written.replace('\n', "\r\n"));
+  let (code, _, err) = scratch.run(Command::Check);
+  assert_eq!(code, 0, "{err}");
+  assert_eq!(err, "");
+  scratch.write("out/app.graphql", &written);
+
+  // Schema edit makes committed GraphQL stale without modifying it.
+  scratch.write(
+    "app/schema.graphqlx",
+    &SCHEMA.replace("title: String!", "title: String!\n  body: String"),
+  );
+  let (code, _, err) = scratch.run(Command::Check);
+  assert_eq!(code, 1, "{err}");
+  assert!(
+    err.contains(
+      "out/app.graphql is stale: run smear-codegen generate\n  first difference at line "
+    ),
+    "{err}"
+  );
+  assert_eq!(scratch.read("out/app.graphql"), written);
+  scratch.write("app/schema.graphqlx", SCHEMA);
+
+  // Hand edit makes it stale at line 1.
+  let edited = format!("# edited\n{written}");
+  scratch.write("out/app.graphql", &edited);
+  let (code, _, err) = scratch.run(Command::Check);
+  assert_eq!(code, 1, "{err}");
+  assert!(err.contains("first difference at line 1,"), "{err}");
+  assert_eq!(scratch.read("out/app.graphql"), edited);
+
+  // Missing file fails check without creating it.
+  fs::remove_file(scratch.path("out/app.graphql")).expect("removed");
+  let (code, _, err) = scratch.run(Command::Check);
+  assert_eq!(code, 1, "{err}");
+  assert_eq!(
+    err,
+    "out/app.graphql is stale: run smear-codegen generate\n"
+  );
+  assert!(!scratch.path("out/app.graphql").exists());
+}
+
+#[test]
+fn graphql_budgets_in_manifest_are_honored() {
+  let scratch = one_graphql("graphql-budgets");
+  scratch.write(
+    "app/schema.graphqlx",
+    "input R<T = Int> { v: [[T]] = [[1]] }\n\
+     type Query { f(r: R<Int>): Int }\n",
+  );
+
+  // `max-rows`
+  scratch.write(MANIFEST, &format!("{PACKAGE}{GRAPHQL}max-rows = 1\n"));
+  let (code, _, err) = scratch.run(Command::Generate);
+  assert_eq!(code, 1, "{err}");
+  assert!(err.contains("smear::graphqlx::resource-limit"), "{err}");
+  assert!(err.contains("with_max_rows"), "{err}");
+  assert!(!scratch.path("out/app.graphql").exists());
+
+  // `max-text-bytes`
+  scratch.write(MANIFEST, &format!("{PACKAGE}{GRAPHQL}max-text-bytes = 8\n"));
+  let (code, _, err) = scratch.run(Command::Generate);
+  assert_eq!(code, 1, "{err}");
+  assert!(err.contains("smear::graphqlx::resource-limit"), "{err}");
+  assert!(err.contains("with_max_text_bytes"), "{err}");
+  assert!(!scratch.path("out/app.graphql").exists());
+
+  // `max-nesting-depth`
+  scratch.write(
+    MANIFEST,
+    &format!("{PACKAGE}{GRAPHQL}max-nesting-depth = 2\n"),
+  );
+  let (code, _, err) = scratch.run(Command::Generate);
+  assert_eq!(code, 1, "{err}");
+  assert!(err.contains("smear::graphqlx::resource-limit"), "{err}");
+  assert!(err.contains("with_max_nesting_depth"), "{err}");
+  assert!(!scratch.path("out/app.graphql").exists());
+
+  // Raising all three succeeds.
+  scratch.write(
+    MANIFEST,
+    &format!(
+      "{PACKAGE}{GRAPHQL}\
+       max-rows = 1000\n\
+       max-text-bytes = 65536\n\
+       max-nesting-depth = 3\n"
+    ),
+  );
+  let (code, _, err) = scratch.run(Command::Generate);
+  assert_eq!(code, 0, "{err}");
+  assert!(
+    scratch
+      .read("out/app.graphql")
+      .contains("v: [[Int]] = [[1]]")
+  );
+}
+
+#[test]
+fn graphql_validation_refusal_writes_nothing_and_does_not_stop_siblings() {
+  let scratch = one_graphql("graphql-invalid");
+  let lib = "[[package]]\nname = \"lib\"\ndir = \"lib\"\nlayout = \"flat\"\ntier = \"std\"\n";
+  scratch.write("lib/lib.graphqlx", "type Point { x: Int! }\n");
+  scratch.write(
+    MANIFEST,
+    &format!(
+      "{lib}{PACKAGE}\
+       [[graphql]]\nfile = \"out/lib.graphql\"\nroot = \"lib\"\n\
+       {GRAPHQL}"
+    ),
+  );
+  let (code, _, err) = scratch.run(Command::Generate);
+  assert_eq!(code, 1, "{err}");
+  assert!(
+    err.contains("smear::schema::missing-query-root-operation-type"),
+    "{err}"
+  );
+  assert!(!scratch.path("out/lib.graphql").exists());
+  assert!(scratch.path("out/app.graphql").is_file());
+}
+
+#[test]
+fn graphql_manifest_mistakes_and_clashes_are_refused() {
+  let both = format!("{PACKAGE}{GRAPHQL}");
+  let cases: [(&str, String, &[&str]); 7] = [
+    (
+      "unknown validate key",
+      format!("{both}validate = false\n"),
+      &["unknown field `validate`"],
+    ),
+    (
+      "unknown root package",
+      both.replace("root = \"app\"", "root = \"missing\""),
+      &["has the root `missing`, which is no package"],
+    ),
+    (
+      "bad base-names directive",
+      format!("{both}[graphql.base-names]\nrust = \"deprecated\"\n"),
+      &["`rust` is a GraphQL name that is none of GraphQL's own directives"],
+    ),
+    (
+      "duplicate graphql output",
+      format!("{both}{GRAPHQL}"),
+      &["would write out/app.graphql, which is the graphql output `out/app.graphql`"],
+    ),
+    (
+      "clash with rust output",
+      format!("{PACKAGE}{OUTPUT}[[graphql]]\nfile = \"out/app.rs\"\nroot = \"app\"\n"),
+      &["would write out/app.rs, which is the output `out/app.rs`"],
+    ),
+    (
+      "over a schema file",
+      both.replace("out/app.graphql", "app/schema.graphqlx"),
+      &["which is a file that the package `app` reads"],
+    ),
+    (
+      "over the manifest",
+      both.replace("out/app.graphql", MANIFEST),
+      &["which is the manifest"],
+    ),
+  ];
+  let scratch = one_graphql("graphql-mistakes");
+  for (name, manifest, expected) in cases {
+    scratch.write(MANIFEST, &manifest);
+    let (code, out, err) = scratch.run(Command::Generate);
+    assert_eq!(code, 2, "{name}: {err}");
+    assert_eq!(out, "", "{name}");
+    for text in expected {
+      assert!(err.contains(text), "{name}: no `{text}` in {err}");
+    }
+    assert!(!scratch.path("out/app.graphql").exists(), "{name}");
+    assert_eq!(scratch.read("app/schema.graphqlx"), SCHEMA, "{name}");
+  }
+}
+
+#[test]
+fn graphql_warnings_never_say_cargo() {
+  let scratch = one_graphql("graphql-cargo");
+  scratch.write(
+    "app/schema.graphqlx",
+    "scalar string\ntype Query { s: string }\n",
+  );
+  let output = process::Command::new(env!("CARGO_BIN_EXE_smear-codegen"))
+    .current_dir(&scratch.0)
+    .arg("generate")
+    .output()
+    .expect("the command runs");
+  let text = |bytes| String::from_utf8(bytes).expect("UTF-8");
+  let (out, err) = (text(output.stdout), text(output.stderr));
+  assert_eq!(output.status.code(), Some(0), "{err}");
+  assert!(
+    err.contains("warning[smear::graphqlx::shadowed-primitive]"),
     "{err}"
   );
   for line in out.lines().chain(err.lines()) {
