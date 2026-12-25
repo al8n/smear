@@ -1,0 +1,20 @@
+interface Node {
+  id: ID!
+  name: String
+}
+
+interface Resource implements Node {
+  id: ID!
+  name: String
+  url: String!
+  size: Int
+}
+
+"What counts by name: clippy reads its getter's signature."
+interface Counted {
+  counts: HashMap<string, Int>!
+}
+
+type Tally implements Counted {
+  counts: HashMap<string, Int>!
+}

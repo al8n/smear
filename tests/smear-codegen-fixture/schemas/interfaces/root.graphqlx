@@ -1,0 +1,9 @@
+use ~::people::User
+
+interface Kept @marker
+
+interface Listing {
+  users: [User!]!
+}
+
+scalar Stamp implements Kept @extern(lang: "rust", type: "u64")
