@@ -79,6 +79,18 @@ pub(super) struct Full;
 /// Whether a piece was written.
 pub(super) type Written = Result<(), Full>;
 
+/// How many lookups the writer made of directive applications and of a literal's fields and enum
+/// values.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Work {
+  /// Directive applications inspected while searching for `@oneOf`, `@specifiedBy` or
+  /// `@deprecated`.
+  pub(super) applications: u64,
+  /// Name comparisons made while indexing and searching input object fields and enum values.
+  pub(super) member_comparisons: u64,
+}
+
 /// The text being written.
 pub(super) struct Writer<'l, 'a> {
   /// The schema.
@@ -97,27 +109,21 @@ pub(super) struct Writer<'l, 'a> {
   max: usize,
   /// What `@deprecated` says of each member that was asked, read once however many types have it.
   deprecations: BTreeMap<MemberId, Option<Option<&'a str>>>,
+  /// Whether each input object definition that was asked applies `@oneOf`, read once however many
+  /// instantiations it has.
+  one_of: BTreeMap<DefId, bool>,
+  /// The `url` of `@specifiedBy` on each scalar definition that was asked, read once however many
+  /// instantiations it has.
+  specified_by: BTreeMap<DefId, Option<&'a str>>,
+  /// Lookups counted by tests.
+  #[cfg(test)]
+  work: Work,
 }
 
 /// Writes `lowered`, in `max` octets at most, keeping `ceiling` reports; `Err` with them, when a
 /// default was refused or the limit was passed.
 pub(super) fn write(lowered: &Lowered<'_>, max: u32, ceiling: usize) -> Result<Text, Diagnostics> {
-  let mut writer = Writer {
-    lowered,
-    text: String::new(),
-    marks: Vec::new(),
-    at: lowered
-      .named
-      .roots
-      .iter()
-      .flatten()
-      .next()
-      .map_or_else(|| Location::entire(0), |root: &RootType| root.at),
-    defaults: Defaults::default(),
-    reports: Reports::new(ceiling),
-    max: max as usize,
-    deprecations: BTreeMap::new(),
-  };
+  let mut writer = Writer::new(lowered, max, ceiling);
   if writer.schema().is_err() {
     writer.reports.full(writer.at, max);
   }
@@ -126,6 +132,31 @@ pub(super) fn write(lowered: &Lowered<'_>, max: u32, ceiling: usize) -> Result<T
     sdl: writer.text,
     marks: writer.marks,
   })
+}
+
+/// Writes `lowered`, returning the text and what the writer's searches cost.
+#[cfg(test)]
+pub(super) fn write_counted(
+  lowered: &Lowered<'_>,
+  max: u32,
+  ceiling: usize,
+) -> Result<(Text, Work), Diagnostics> {
+  let mut writer = Writer::new(lowered, max, ceiling);
+  if writer.schema().is_err() {
+    writer.reports.full(writer.at, max);
+  }
+  let work = Work {
+    applications: writer.work.applications,
+    member_comparisons: writer.defaults.comparisons,
+  };
+  writer.reports.finish()?;
+  Ok((
+    Text {
+      sdl: writer.text,
+      marks: writer.marks,
+    },
+    work,
+  ))
 }
 
 /// Whether `text` reads back as itself when it is written as a block string, which loses a common
@@ -140,41 +171,6 @@ fn is_block(text: &str) -> bool {
     && text
       .split('\n')
       .any(|line: &str| holds(line) && !line.starts_with([' ', '\t']))
-}
-
-/// The first application of `directive` among `applications`.
-fn application<'a>(
-  model: &'a Model,
-  applications: &[ApplicationId],
-  directive: DefId,
-) -> Option<Application<'a>> {
-  applications
-    .iter()
-    .map(|&id: &ApplicationId| model.application(id))
-    .find(|one: &Application<'a>| one.directive() == Resolution::Resolved(directive))
-}
-
-/// The value of the argument `argument` of the first application of `directive` among
-/// `applications`: `None` when the directive is not applied, and `Some(None)` when it gives the
-/// argument no string.
-fn applied<'a>(
-  model: &'a Model,
-  applications: &[ApplicationId],
-  directive: DefId,
-  argument: &str,
-) -> Option<Option<&'a str>> {
-  Some(
-    application(model, applications, directive)?
-      .arguments()
-      .iter()
-      .find(|given: &&ApplicationArgument| model.member(given.argument()).name() == argument)
-      .and_then(
-        |given: &ApplicationArgument| match model.value(given.value()).kind() {
-          ValueKind::String(text) => Some(text),
-          _ => None,
-        },
-      ),
-  )
 }
 
 /// Whether the wire has the integers of `int` as strings: those that a double does not hold are.
@@ -206,6 +202,103 @@ fn scalar_description(model: &Model, def: DefId) -> String {
 }
 
 impl<'l, 'a> Writer<'l, 'a> {
+  /// A writer for `lowered`, bounded by `max` octets and `ceiling` reports.
+  fn new(lowered: &'l Lowered<'a>, max: u32, ceiling: usize) -> Self {
+    Self {
+      lowered,
+      text: String::new(),
+      marks: Vec::new(),
+      at: lowered
+        .named
+        .roots
+        .iter()
+        .flatten()
+        .next()
+        .map_or_else(|| Location::entire(0), |root: &RootType| root.at),
+      defaults: Defaults::default(),
+      reports: Reports::new(ceiling),
+      max: max as usize,
+      deprecations: BTreeMap::new(),
+      one_of: BTreeMap::new(),
+      specified_by: BTreeMap::new(),
+      #[cfg(test)]
+      work: Work::default(),
+    }
+  }
+
+  /// The first application of `directive` among `applications`.
+  fn application(
+    &mut self,
+    applications: &[ApplicationId],
+    directive: DefId,
+  ) -> Option<Application<'a>> {
+    let model = self.lowered.model;
+    for &id in applications {
+      #[cfg(test)]
+      {
+        self.work.applications = self.work.applications.saturating_add(1);
+      }
+      let one = model.application(id);
+      if one.directive() == Resolution::Resolved(directive) {
+        return Some(one);
+      }
+    }
+    None
+  }
+
+  /// The value of the argument `argument` of the first application of `directive` among
+  /// `applications`: `None` when the directive is not applied, and `Some(None)` when it gives the
+  /// argument no string.
+  fn applied(
+    &mut self,
+    applications: &[ApplicationId],
+    directive: DefId,
+    argument: &str,
+  ) -> Option<Option<&'a str>> {
+    let model = self.lowered.model;
+    let one = self.application(applications, directive)?;
+    Some(
+      one
+        .arguments()
+        .iter()
+        .find(|given: &&ApplicationArgument| model.member(given.argument()).name() == argument)
+        .and_then(
+          |given: &ApplicationArgument| match model.value(given.value()).kind() {
+            ValueKind::String(text) => Some(text),
+            _ => None,
+          },
+        ),
+    )
+  }
+
+  /// Whether `of`, the input object `def`, applies `@oneOf`, remembered for all its
+  /// instantiations.
+  fn is_one_of(&mut self, def: DefId, of: Def<'a>) -> bool {
+    if let Some(&is) = self.one_of.get(&def) {
+      return is;
+    }
+    let model = self.lowered.model;
+    let is = self
+      .application(of.applications(), model.builtins().one_of())
+      .is_some();
+    self.one_of.insert(def, is);
+    is
+  }
+
+  /// The `url` of `@specifiedBy` on `of`, the scalar `def`, remembered for all its
+  /// instantiations.
+  fn specified_by_url(&mut self, def: DefId, of: Def<'a>) -> Option<&'a str> {
+    if let Some(&url) = self.specified_by.get(&def) {
+      return url;
+    }
+    let model = self.lowered.model;
+    let url = self
+      .applied(of.applications(), model.builtins().specified_by(), "url")
+      .flatten();
+    self.specified_by.insert(def, url);
+    url
+  }
+
   /// Adds the whole schema.
   fn schema(&mut self) -> Written {
     let lowered = self.lowered;
@@ -496,7 +589,7 @@ impl<'l, 'a> Writer<'l, 'a> {
       DefKind::InputObject => {
         self.begin(description, "input", name, at)?;
         // Without it GraphQL would take a value with two of the fields, or with none.
-        if application(model, of.applications(), model.builtins().one_of()).is_some() {
+        if self.is_one_of(def, of) {
           self.push(" @oneOf")?;
         }
         self.members(row, of.input_fields(), Some(Side::Input))
@@ -512,13 +605,7 @@ impl<'l, 'a> Writer<'l, 'a> {
       }
       DefKind::Scalar => {
         self.begin(description, "scalar", name, at)?;
-        let url = applied(
-          model,
-          of.applications(),
-          model.builtins().specified_by(),
-          "url",
-        );
-        if let Some(Some(url)) = url {
+        if let Some(url) = self.specified_by_url(def, of) {
           self.push(" @specifiedBy(url: ")?;
           self.quoted(url)?;
           self.push(")")?;
@@ -701,14 +788,17 @@ impl<'l, 'a> Writer<'l, 'a> {
   /// Adds `@deprecated`, when `member` is.
   fn deprecation(&mut self, member: MemberId) -> Written {
     let model = self.lowered.model;
-    let deprecation = *self.deprecations.entry(member).or_insert_with(|| {
-      applied(
-        model,
+    let deprecation = if let Some(&found) = self.deprecations.get(&member) {
+      found
+    } else {
+      let found = self.applied(
         model.member(member).applications(),
         model.builtins().deprecated(),
         "reason",
-      )
-    });
+      );
+      self.deprecations.insert(member, found);
+      found
+    };
     let Some(reason) = deprecation else {
       return Ok(());
     };

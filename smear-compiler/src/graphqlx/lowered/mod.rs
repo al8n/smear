@@ -199,6 +199,29 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
   /// When a type that [`with_type`](Self::with_type) added is not one of the analysis, or names a
   /// type parameter.
   pub fn lower<'a>(&self, analysis: &'a Analysis) -> Result<Lowered<'a>, Diagnostics> {
+    let mut lowered = self.build_named(analysis)?;
+    let Text { sdl, marks } = text::write(&lowered, self.max_text_bytes, analysis.ceiling())?;
+    lowered.sdl = sdl;
+    lowered.marks = marks;
+    Ok(lowered)
+  }
+
+  /// Lowers `analysis` and returns what the text writer's searches cost.
+  #[cfg(test)]
+  fn lower_counted<'a>(
+    &self,
+    analysis: &'a Analysis,
+  ) -> Result<(Lowered<'a>, text::Work), Diagnostics> {
+    let mut lowered = self.build_named(analysis)?;
+    let (Text { sdl, marks }, work) =
+      text::write_counted(&lowered, self.max_text_bytes, analysis.ceiling())?;
+    lowered.sdl = sdl;
+    lowered.marks = marks;
+    Ok((lowered, work))
+  }
+
+  /// Walks, checks and names `analysis` before its text is written.
+  fn build_named<'a>(&self, analysis: &'a Analysis) -> Result<Lowered<'a>, Diagnostics> {
     if !analysis.is_ok() {
       return Err(Diagnostics::from_iter([]));
     }
@@ -207,7 +230,7 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
     let (reached, mut reports) = walk::walk(analysis, &self.leaves_out, &further, self.max_rows)?;
     refuse::check(model, &reached, &mut reports);
     reports.finish()?;
-    let mut lowered = Lowered {
+    Ok(Lowered {
       model,
       named: names::name(model, reached, analysis.ceiling())?,
       warnings: Diagnostics::from_iter([]),
@@ -215,11 +238,7 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
       marks: Vec::new(),
       #[cfg(feature = "graphql")]
       ceiling: analysis.ceiling(),
-    };
-    let Text { sdl, marks } = text::write(&lowered, self.max_text_bytes, analysis.ceiling())?;
-    lowered.sdl = sdl;
-    lowered.marks = marks;
-    Ok(lowered)
+    })
   }
 
   /// The added types, each with where the program writes it first: where its definition is, for one
@@ -893,3 +912,6 @@ fn push_words(key: &mut String, name: &str) {
     starts = false;
   }
 }
+
+#[cfg(test)]
+mod tests;

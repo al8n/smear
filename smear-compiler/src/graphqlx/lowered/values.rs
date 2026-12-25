@@ -79,6 +79,34 @@ const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 /// What precedes a literal's text in the document that it is read in.
 const BEFORE: &str = "input P { v: P = ";
 
+/// Counts name comparisons while indexing and searching members in tests; empty outside them.
+#[derive(Default)]
+struct NameCounter {
+  /// Number of comparisons performed so far.
+  #[cfg(test)]
+  comparisons: u64,
+}
+
+impl NameCounter {
+  /// Compares `left` and `right`, recording the comparison in tests.
+  fn cmp(&mut self, left: &str, right: &str) -> core::cmp::Ordering {
+    #[cfg(test)]
+    {
+      self.comparisons = self.comparisons.saturating_add(1);
+    }
+    left.cmp(right)
+  }
+}
+
+/// An input field or an enum value with its name, kept sorted by name inside each definition.
+#[derive(Clone, Copy)]
+struct NamedMember<'a> {
+  /// The member's name.
+  name: &'a str,
+  /// The member.
+  id: MemberId,
+}
+
 /// What a writer remembers of the defaults it met.
 #[derive(Default)]
 pub(super) struct Defaults<'a> {
@@ -89,6 +117,12 @@ pub(super) struct Defaults<'a> {
   /// What each other default was read as. Its text is each instantiation's own, and is not
   /// remembered.
   read: BTreeMap<ValueId, Vec<Node<'a>>>,
+  /// The input fields of each input object, and the values of each enum, sorted by name the first
+  /// time a literal asks of that definition.
+  members: BTreeMap<DefId, Vec<NamedMember<'a>>>,
+  /// Name comparisons made while indexing and searching `members`.
+  #[cfg(test)]
+  pub(super) comparisons: u64,
 }
 
 /// Why a default was not written.
@@ -816,15 +850,9 @@ impl<'a> Writer<'_, 'a> {
       (NodeKind::String(text), Takes::Text | Takes::Id | Takes::Literal) => self.quoted(text)?,
       (NodeKind::String(text), Takes::Bytes) => self.base64(text.as_bytes())?,
       (NodeKind::Path { last, .. }, Takes::Enum(def)) => {
-        let model = self.lowered.model;
         // A constant that shares its name with a value of the enum is refused by the analysis, so
         // a name that is a value's is that value.
-        if !model
-          .def(def)
-          .enum_values()
-          .into_iter()
-          .any(|value: MemberId| model.member(value).name() == *last)
-        {
+        if self.member_of(def, last).is_none() {
           return Err(Stop::Untold(Why::Name));
         }
         self.push(last)?;
@@ -842,6 +870,49 @@ impl<'a> Writer<'_, 'a> {
     iter::repeat_n("]", count).try_for_each(|end: &str| self.push(end))
   }
 
+  /// The input field or enum value named `name` on `def`, indexed the first time a literal asks
+  /// of `def`.
+  fn member_of(&mut self, def: DefId, name: &str) -> Option<MemberId> {
+    let model = self.lowered.model;
+    let mut counter = NameCounter::default();
+    let list = self.defaults.members.entry(def).or_insert_with(|| {
+      let of = model.def(def);
+      let range = match of.kind() {
+        DefKind::InputObject => of.input_fields(),
+        DefKind::Enum => of.enum_values(),
+        _ => return Vec::new(),
+      };
+      let mut list: Vec<NamedMember<'a>> = range
+        .into_iter()
+        .map(|id: MemberId| NamedMember {
+          name: model.member(id).name(),
+          id,
+        })
+        .collect();
+      list.sort_by(|left: &NamedMember<'a>, right: &NamedMember<'a>| {
+        counter.cmp(left.name, right.name)
+      });
+      list.dedup_by(
+        |later: &mut NamedMember<'a>, earlier: &mut NamedMember<'a>| {
+          counter.cmp(later.name, earlier.name).is_eq()
+        },
+      );
+      list
+    });
+    let found = list
+      .binary_search_by(|entry: &NamedMember<'a>| counter.cmp(entry.name, name))
+      .ok()
+      .map(|index: usize| list[index].id);
+    #[cfg(test)]
+    {
+      self.defaults.comparisons = self
+        .defaults
+        .comparisons
+        .saturating_add(counter.comparisons);
+    }
+    found
+  }
+
   /// The type of the field `field`, which a literal of `default` sets, in the input object
   /// `object`.
   fn field_type(
@@ -850,20 +921,15 @@ impl<'a> Writer<'_, 'a> {
     object: RowId,
     field: Field<'a>,
   ) -> Result<RowId, Stop> {
-    let lowered = self.lowered;
-    let model = lowered.model;
-    let member = lowered
+    let def = self
+      .lowered
       .named
       .closed
       .rows
       .def(object)
-      .and_then(|def: DefId| {
-        model
-          .def(def)
-          .input_fields()
-          .into_iter()
-          .find(|member: &MemberId| model.member(*member).name() == field.name)
-      })
+      .ok_or(Stop::Untold(Why::Form))?;
+    let member = self
+      .member_of(def, field.name)
       .ok_or(Stop::Untold(Why::Form))?;
     if self.is_left_out(member) {
       let at = default.at.span().map_or(default.at, |whole: SimpleSpan| {
@@ -876,7 +942,7 @@ impl<'a> Writer<'_, 'a> {
       return Err(self.sets_left_out(default, member, at));
     }
     let held = Held { ty: object, member };
-    match lowered.named.uses.get(&held) {
+    match self.lowered.named.uses.get(&held) {
       Some(used) => Ok(used.ty),
       None => Err(Stop::Untold(Why::Form)),
     }
