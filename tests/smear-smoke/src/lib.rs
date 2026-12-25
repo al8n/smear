@@ -177,7 +177,7 @@ pub fn error_data_variant_tag(
 pub fn error_data_variant_samples() -> [(
   &'static str,
   smear::parser::graphql::error::GraphqlError<&'static str>,
-); 12] {
+); 13] {
   use smear::{
     lexer::{
       graphql::{

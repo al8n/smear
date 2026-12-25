@@ -108,19 +108,15 @@ fn the_terminal_arms_answer_for_every_variant() {
      alone"
   );
 
-  // ── delegated: the value decides, not the variant ──
+  // ── `false`: an end inside a production ──
   let hint = UnexpectedEnd::with_name(
     0usize,
     tokora::utils::CowStr::from_static("object field value"),
     ObjectFieldValueHint::Value,
   );
   assert!(
-    !Data::UnexpectedEndOfObjectFieldValue(hint.clone()).is_terminal(),
+    !Data::UnexpectedEndOfObjectFieldValue(hint).is_terminal(),
     "a production that ran out of input is a grammar rejection"
-  );
-  assert!(
-    Data::UnexpectedEndOfObjectFieldValue(hint.into_terminal()).is_terminal(),
-    "the same variant is terminal when the scanner raised the flag on it"
   );
 
   // ── the two ends of input, and the pair is the whole of smear issue #177 ──
@@ -137,8 +133,7 @@ fn the_terminal_arms_answer_for_every_variant() {
     GraphqlError::<&str>::terminal_end_of_input(span)
       .into_data()
       .is_terminal(),
-    "the constructor both `From<UnexpectedEot>` impls route to on a marked value must agree with \
-     the arm"
+    "the constructor that `From<Halt>` routes a stop to must agree with the arm"
   );
   assert!(
     !Data::EndOfInput.is_terminal(),

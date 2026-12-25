@@ -155,8 +155,8 @@ fn the_terminal_arms_answer_for_every_variant() {
     OutOfMemory => [(Err::out_of_memory(span).into_data(), true)],
 
     // Always: an end of input that stands in for a scanner stop is a stop, and no input clears a
-    // tripped limit — smear issue #177. Through the constructor both `From<UnexpectedEot>` impls
-    // route to when tokora's mark is set, so the conversion and the arm cannot disagree.
+    // tripped limit — smear issue #177. Through the constructor that `From<Halt>` routes a stop
+    // to, so the conversion and the arm cannot disagree.
     TerminalEndOfInput => [(Err::terminal_end_of_input(span).into_data(), true)],
 
     // Affirmatively recoverable: built from a construct the grammar rejected, not from a limit the

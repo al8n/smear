@@ -210,14 +210,14 @@ impl<S> From<LeadingSeparator> for GraphqlxLosslessErrors<S> {
 impl<S, Lang: ?Sized> From<UnexpectedEoLhs<usize, Lang>> for GraphqlxLosslessErrors<S> {
   #[inline]
   fn from(err: UnexpectedEoLhs<usize, Lang>) -> Self {
-    missing_operand(err.offset(), err.is_terminal())
+    missing_operand(err.offset())
   }
 }
 
 impl<S, Lang: ?Sized> From<UnexpectedEoRhs<usize, Lang>> for GraphqlxLosslessErrors<S> {
   #[inline]
   fn from(err: UnexpectedEoRhs<usize, Lang>) -> Self {
-    missing_operand(err.offset(), err.is_terminal())
+    missing_operand(err.offset())
   }
 }
 
@@ -234,17 +234,12 @@ impl<S, Lang: ?Sized> From<NonAssociativeChain<usize, Lang>> for GraphqlxLossles
   }
 }
 
-/// An operand the expression driver found missing at `offset`: the end of input that stands in
-/// for a scanner's stop where `terminal` holds, and otherwise a refusal against a constant value.
+/// An operand the expression driver found missing at `offset`, against a constant value.
 #[inline]
-fn missing_operand<S>(offset: usize, terminal: bool) -> GraphqlxLosslessErrors<S> {
+fn missing_operand<S>(offset: usize) -> GraphqlxLosslessErrors<S> {
   let span = SimpleSpan::new(offset, offset);
-  if terminal {
-    GraphqlxLosslessErrorValue::terminal_end_of_input(span).into()
-  } else {
-    GraphqlxLosslessErrorValue::maybe_unexpected_token(None, Expectation::ConstInputValue, span)
-      .into()
-  }
+  GraphqlxLosslessErrorValue::maybe_unexpected_token(None, Expectation::ConstInputValue, span)
+    .into()
 }
 
 /// The lossless twin of `error.rs`'s `expectation_from_token_kind`.

@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "graphql-http-proto"
-version = "0.0.1"
+version = "0.0.0"
 dependencies = [
  "fulmar",
  "graphql-proto",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "graphql-proto"
-version = "0.0.1"
+version = "0.0.0"
 dependencies = [
  "derive_more",
  "portable-atomic",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "smear"
-version = "0.0.1"
+version = "0.0.0"
 dependencies = [
  "smear-compiler",
  "smear-lexer",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "smear-compiler"
-version = "0.0.1"
+version = "0.0.0"
 dependencies = [
  "derive_more",
  "smear-parser",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "smear-lexer"
-version = "0.0.1"
+version = "0.0.0"
 dependencies = [
  "derive_more",
  "memspan",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "smear-parser"
-version = "0.0.1"
+version = "0.0.0"
 dependencies = [
  "ascii",
  "derive_more",
@@ -446,7 +446,7 @@ dependencies = [
 [[package]]
 name = "tokora"
 version = "0.13.2"
-source = "git+https://github.com/al8n/tokora?rev=7259428b18a0eaad03b256991778ba7444fe3969#7259428b18a0eaad03b256991778ba7444fe3969"
+source = "git+https://github.com/al8n/tokora?rev=22485aa2d761bee35c174804ec2761153a0ce421#22485aa2d761bee35c174804ec2761153a0ce421"
 dependencies = [
  "ascii",
  "cower",

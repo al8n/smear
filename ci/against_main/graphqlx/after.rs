@@ -5,7 +5,7 @@ mod questions;
 use questions::{Question, hash, run};
 use smear_parser::lexer::tokora::emitter::DiagnosticKind;
 use smear_parser::{graphqlx::{GraphQLx, ast::*, error::GraphqlxErrors, syntactic::{self, GraphqlxFatalContext, GraphqlxInput, GraphqlxLexer}}, lexer::{graphqlx::syntactic::SyntacticState, limits::SyntacticLimits}};
-use tokora::{Failure, Fatal, Limits, ParserContext, Verbose, parse::parse_with};
+use smear_parser::lexer::tokora::{Failure, Fatal, Limits, ParserContext, Verbose, parse::parse_with};
 
 type Vx<'inp> = ParserContext<
   'inp,

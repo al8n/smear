@@ -27,7 +27,7 @@ use smear::parser::{
   lexer::graphqlx::lossless::LosslessLexer,
 };
 use tokora::{
-  SimpleSpan,
+  Halt, SimpleSpan,
   error::{UnclosedAngle, UnclosedBrace, UnclosedBracket, UnclosedParen, UnexpectedEot},
 };
 
@@ -139,15 +139,14 @@ fn an_undeclared_pair_reaches_the_catch_all_and_still_produces_an_error() {
 ///
 /// # Both events, since smear issue #177
 ///
-/// `UnexpectedEot` carries two: a genuine end of input, and one standing in for a **terminal
-/// scanner stop**, told apart by [`UnexpectedEnd::is_terminal`](tokora::error::UnexpectedEnd) and
-/// by nothing else — the offset is the same on both. Each layer routes on the flag in its own
-/// hand-written impl, so "the two layers agree" is now two claims and the second one is the one a
+/// A genuine end of input is an `UnexpectedEot`, and a **terminal scanner stop** a `Halt`: the offset
+/// may be the same. Each layer converts both in its own
+/// hand-written impl, so "the two layers agree" is two claims and the second one is the one a
 /// dialect can lose silently: an `is_terminal` answer that differs between layers is a document
 /// root that resynchronises in one of them and stops in the other, on the same input.
 #[test]
 fn the_two_layers_agree_on_what_end_of_input_reports() {
-  // ── the marked event, first, because it is the one the flag decides ──
+  // ── the stop first ──
   //
   // A macro rather than a loop: the two layers are two *keyings* of one error family — different
   // token kind, different `StateError` — so no array can hold both.
@@ -159,7 +158,7 @@ fn the_two_layers_agree_on_what_end_of_input_reports() {
         .unwrap_or_else(|| panic!("the {} conversion produced no error", $layer));
       assert!(
         matches!(error.data(), ErrorData::TerminalEndOfInput),
-        "the {} layer discarded the terminal mark: {:?}",
+        "the {} layer lost the stop: {:?}",
         $layer,
         error.data()
       );
@@ -173,7 +172,7 @@ fn the_two_layers_agree_on_what_end_of_input_reports() {
     }};
   }
 
-  let stop = UnexpectedEot::<usize, GraphQLx>::eot_of(11).into_terminal();
+  let stop = Halt::lexer(11_usize);
   let lossless_stop: GraphqlxLosslessErrors<&str> = stop.clone().into();
   let syntactic_stop: GraphqlxErrors<&str> = stop.into();
   is_the_stop!("lossless", lossless_stop);
@@ -224,8 +223,7 @@ fn the_two_layers_agree_on_what_end_of_input_reports() {
   assert_eq!(lossless.span().end(), 11);
   assert_eq!(syntactic.span().start(), 11);
 
-  // The control the marked half needs: an unmarked value must stay recoverable in BOTH layers, or
-  // the routing above was a blanket rewrite rather than a split.
+  // The other half's control: an end of input stays recoverable in BOTH layers.
   assert!(!lossless.is_terminal());
   assert!(!syntactic.is_terminal());
 }

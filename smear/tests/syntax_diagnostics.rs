@@ -426,7 +426,7 @@ mod graphql {
   #[test]
   fn the_remaining_variants_render_their_sentences() {
     use smear::{diagnostic::Location, parser::graphql::error::ObjectFieldValueHint};
-    use tokora::error::{UnexpectedEnd, UnexpectedEot};
+    use tokora::error::UnexpectedEot;
 
     let span = SimpleSpan::new(3, 4);
     check(
@@ -451,16 +451,10 @@ mod graphql {
       Message::Exact("unexpected end of input, expected a colon"),
     );
 
-    // The same carrier marked as a scanner stop: the document did not end, a limit did.
-    let stopped = GraphqlError::<&str>::new(
-      span,
-      ErrorData::UnexpectedEndOfObjectFieldValue(
-        UnexpectedEnd::new(0, ObjectFieldValueHint::Value).into_terminal(),
-      ),
-    );
+    // A scanner's stop at the same place: the document did not end, a limit did.
     check(
-      &stopped,
-      "an object field a scanner stop ends",
+      &GraphqlError::<&str>::from(Halt::lexer(span.start())),
+      "a stop of the scanner",
       SyntaxErrorKind::ResourceLimit,
       Message::Exact("a resource limit stopped the parse"),
     );

@@ -720,10 +720,6 @@ impl<S, T, Char, Exp, StateError> ErrorData<S, T, Char, Exp, StateError> {
   ///
   /// # The arms, and the rule each one came from
   ///
-  /// * **Delegated** — [`UnexpectedEndOfObjectFieldValue`](Self::UnexpectedEndOfObjectFieldValue),
-  ///   the one [`UnexpectedEnd`] variant. `UnexpectedEnd` answers for itself: its flag is raised when
-  ///   a stop built it and clear for a genuine end of a production, so the value decides rather than
-  ///   the variant.
   /// * **`true`, always** — [`NestingLimitExceeded`](Self::NestingLimitExceeded). A frame budget is
   ///   never cleared by more input.
   /// * **`true`, always** — [`TokenBudgetExhausted`](Self::TokenBudgetExhausted). Neither is a budget
@@ -738,16 +734,13 @@ impl<S, T, Char, Exp, StateError> ErrorData<S, T, Char, Exp, StateError> {
   ///   answer.
   /// * **`false`** — everything else, and each is affirmatively recoverable rather than merely
   ///   unclassified: they are built from a construct the **grammar** rejected, not from a limit the
-  ///   **runtime** refused. [`EndOfInput`](Self::EndOfInput) is now one of them affirmatively: it is
-  ///   the end of input tokora did *not* mark.
+  ///   **runtime** refused. [`EndOfInput`](Self::EndOfInput) is one of them.
   ///
   /// # The two ends of input
   ///
-  /// An end of input and a stop of the scanner stand at one offset, and tokora tells them apart:
-  /// [`UnexpectedEnd::is_terminal`](tokora::error::UnexpectedEnd::is_terminal) on the value that a
-  /// read raises, or a `Halt` beside the grammar's error. The conversions route a stop to
-  /// [`TerminalEndOfInput`](Self::TerminalEndOfInput) and a genuine end to
-  /// [`EndOfInput`](Self::EndOfInput), so this reads the variant as it does everywhere else.
+  /// An end of input and a stop of the scanner may stand at one offset, and tokora tells them apart by
+  /// their types: a stop is a `Halt`. That converts to [`TerminalEndOfInput`](Self::TerminalEndOfInput),
+  /// and a genuine end to [`EndOfInput`](Self::EndOfInput).
   /// `From<LexerErrors>` does the same with what a rejecting emitter hands back: a `State` refusal in
   /// that batch is a stop.
   pub fn is_terminal(&self) -> bool {
@@ -762,8 +755,8 @@ impl<S, T, Char, Exp, StateError> ErrorData<S, T, Char, Exp, StateError> {
       Self::TokenBudgetExhausted => true,
       Self::OutOfMemory => true,
       Self::TerminalEndOfInput => true,
-      Self::UnexpectedEndOfObjectFieldValue(e) => e.is_terminal(),
-      Self::IntOverflow(_)
+      Self::UnexpectedEndOfObjectFieldValue(_)
+      | Self::IntOverflow(_)
       | Self::FloatOverflow(_)
       | Self::Unclosed(_)
       | Self::UnexpectedToken(_)
@@ -871,13 +864,11 @@ impl<S, T, Char, Exp, StateError> Error<S, T, Char, Exp, StateError> {
   /// #177.
   ///
   /// [`unexpected_end_of_input`](Self::unexpected_end_of_input)'s twin at the same position and
-  /// with the opposite [`is_terminal`](ErrorData::is_terminal) answer. The producer
-  /// [`ErrorData::TerminalEndOfInput`] is reached through, for the two `From<UnexpectedEot>`
-  /// conversions and for the variant census, which may not name a variant directly.
+  /// with the opposite [`is_terminal`](ErrorData::is_terminal) answer. It is what a stop, a `Halt`,
+  /// converts to where it has no variant of its own.
   ///
-  /// `span` is the one the ordinary end of input would have carried: tokora builds the marked
-  /// value at the same offset as the plain one, because the stop *is* the leaf's end of input as
-  /// far as position goes — what differs is whether more input could ever change the answer.
+  /// `span` is empty and sits where the parse stopped: what tells it from an end of input is whether
+  /// more input could ever change the answer.
   #[inline]
   pub const fn terminal_end_of_input(span: Span) -> Self {
     Self::new(span, ErrorData::TerminalEndOfInput)
@@ -995,14 +986,9 @@ impl<S, T, Char, Exp, StateError> ErrorData<S, T, Char, Exp, StateError> {
           SyntaxErrorKind::UnexpectedEndOfInput
         }
       }
-      Self::UnexpectedEndOfObjectFieldValue(end) => {
-        if end.is_terminal() {
-          SyntaxErrorKind::ResourceLimit
-        } else {
-          SyntaxErrorKind::UnexpectedEndOfInput
-        }
+      Self::UnexpectedEndOfObjectFieldValue(_) | Self::EndOfInput => {
+        SyntaxErrorKind::UnexpectedEndOfInput
       }
-      Self::EndOfInput => SyntaxErrorKind::UnexpectedEndOfInput,
       Self::TerminalEndOfInput => SyntaxErrorKind::ResourceLimit,
       Self::NestingLimitExceeded => SyntaxErrorKind::NestingLimit,
       Self::TokenBudgetExhausted => SyntaxErrorKind::TokenBudget,
@@ -1080,11 +1066,7 @@ where
         expected_clause(f, token.expected())
       }
       ErrorData::UnexpectedEndOfObjectFieldValue(end) => {
-        if end.is_terminal() {
-          f.write_str(SyntaxErrorKind::ResourceLimit.message())
-        } else {
-          write!(f, "unexpected end of input, expected a {}", end.hint())
-        }
+        write!(f, "unexpected end of input, expected a {}", end.hint())
       }
       ErrorData::EndOfInput => f.write_str(SyntaxErrorKind::UnexpectedEndOfInput.message()),
       ErrorData::TerminalEndOfInput => f.write_str(SyntaxErrorKind::ResourceLimit.message()),
@@ -1397,21 +1379,13 @@ impl<S, Lang: ?Sized> From<TooMany<Span, Lang>> for GraphqlError<S> {
 
 // The end-of-input conversion is written `Set`-generic, so that one impl covers whatever a parser
 // says that it expected: a name, a kind, or a table of kinds.
-//
-// It routes on the flag. `is_terminal()` is the one bit that keeps a scanner stop distinguishable
-// from an end of input: the offset is the same either way.
 impl<S, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<usize, Lang, Set>>
   for GraphqlError<S>
 {
   #[inline]
   fn from(err: UnexpectedEot<usize, Lang, Set>) -> Self {
     let off = err.offset();
-    let span = Span::new(off, off);
-    if err.is_terminal() {
-      GraphqlError::terminal_end_of_input(span)
-    } else {
-      GraphqlError::unexpected_end_of_input(span)
-    }
+    GraphqlError::unexpected_end_of_input(Span::new(off, off))
   }
 }
 

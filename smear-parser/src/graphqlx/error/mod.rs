@@ -491,17 +491,12 @@ impl<S, T, Char, Exp, StateError> Error<S, T, Char, Exp, StateError> {
   /// Creates the end-of-input error that stands in for a **terminal scanner stop** — smear issue
   /// #177.
   ///
-  /// The producer [`ErrorData::TerminalEndOfInput`] is reached through: the two
-  /// `From<UnexpectedEot>` conversions — this dialect's syntactic one and the one
-  /// `lossless_error_impls!` generates — and the variant census, which may not name a variant
-  /// directly. Generic over every parameter of this family, unlike
-  /// [`unexpected_end_of_input`](Self::unexpected_end_of_input), which names an [`Expectation`]
-  /// and therefore cannot be.
+  /// It is what a stop, a `Halt`, converts to where it has no variant of its own. Generic over every
+  /// parameter of this family, unlike [`unexpected_end_of_input`](Self::unexpected_end_of_input),
+  /// which names an [`Expectation`] and therefore cannot be.
   ///
-  /// `span` is empty and sits where the ordinary end of input would have been reported: tokora
-  /// builds the marked value at the same offset as the plain one, because the stop *is* the leaf's
-  /// end of input as far as position goes — what differs is whether more input could ever change
-  /// the answer.
+  /// `span` is empty and sits where the parse stopped: what tells it from an end of input is whether
+  /// more input could ever change the answer.
   #[inline]
   pub const fn terminal_end_of_input(span: Span) -> Self {
     Self::new(span, ErrorData::TerminalEndOfInput)
@@ -985,41 +980,29 @@ impl<S, Lang: ?Sized> From<TooMany<Span, Lang>> for GraphqlxError<S> {
 
 // The end-of-input conversion is written `Set`-generic, so that one impl covers whatever a parser
 // says that it expected: a name, a kind, or a table of kinds.
-//
-// It routes on the flag. `is_terminal()` is the one bit that keeps a scanner stop distinguishable
-// from an end of input: the offset is the same either way.
 impl<S, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<usize, Lang, Set>>
   for GraphqlxError<S>
 {
   #[inline]
   fn from(err: UnexpectedEot<usize, Lang, Set>) -> Self {
     let offset = err.offset();
-    let span = Span::new(offset, offset);
-    if err.is_terminal() {
-      GraphqlxError::terminal_end_of_input(span)
-    } else {
-      GraphqlxError::maybe_unexpected_token(None, Expectation::Unspecified, span)
-    }
+    GraphqlxError::maybe_unexpected_token(None, Expectation::Unspecified, Span::new(offset, offset))
   }
 }
 
-// THE FOUR REFUSALS OF TOKORA'S FLAT EXPRESSION DRIVER, which a `const { … }` block's expression is
-// read through, and whose signature bounds the error by a conversion from each. No parse of this
-// dialect raises one: the operand there declines only at a prefix operator, so the driver never
-// finds a term missing; the table writes no non-associative operator and no zero-token one; and
-// the bare mode stacks nothing. A missing operand routes on its terminal mark as the end of input
-// above does, and a full stack is terminal for every value, as tokora classifies it.
+// What tokora's driver for expressions can refuse. No production here runs it: a block's expression is
+// read in a loop of its own. A grammar over this dialect's errors may.
 impl<S, Lang: ?Sized> From<UnexpectedEoLhs<usize, Lang>> for GraphqlxError<S> {
   #[inline]
   fn from(err: UnexpectedEoLhs<usize, Lang>) -> Self {
-    missing_operand(err.offset(), err.is_terminal())
+    missing_operand(err.offset())
   }
 }
 
 impl<S, Lang: ?Sized> From<UnexpectedEoRhs<usize, Lang>> for GraphqlxError<S> {
   #[inline]
   fn from(err: UnexpectedEoRhs<usize, Lang>) -> Self {
-    missing_operand(err.offset(), err.is_terminal())
+    missing_operand(err.offset())
   }
 }
 
@@ -1031,16 +1014,11 @@ impl<S, Lang: ?Sized> From<NonAssociativeChain<usize, Lang>> for GraphqlxError<S
   }
 }
 
-/// An operand the expression driver found missing at `offset`: the end of input that stands in
-/// for a scanner's stop where `terminal` holds, and otherwise a refusal against a constant value.
+/// An operand the expression driver found missing at `offset`, against a constant value.
 #[inline]
-fn missing_operand<S>(offset: usize, terminal: bool) -> GraphqlxError<S> {
+fn missing_operand<S>(offset: usize) -> GraphqlxError<S> {
   let span = Span::new(offset, offset);
-  if terminal {
-    GraphqlxError::terminal_end_of_input(span)
-  } else {
-    GraphqlxError::maybe_unexpected_token(None, Expectation::ConstInputValue, span)
-  }
+  GraphqlxError::maybe_unexpected_token(None, Expectation::ConstInputValue, span)
 }
 
 // One impl absorbs every delimiter pair. `Unclosed` carries the pair's name as data, so

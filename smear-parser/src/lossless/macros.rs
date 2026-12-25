@@ -105,12 +105,7 @@ macro_rules! lossless_error_impls {
       #[inline]
       fn from(err: ::tokora::error::UnexpectedEot<usize, Lang, Set>) -> Self {
         let off = err.offset();
-        let span = ::tokora::SimpleSpan::new(off, off);
-        if err.is_terminal() {
-          $value::terminal_end_of_input(span).into()
-        } else {
-          $value::unexpected_end_of_input(span).into()
-        }
+        $value::unexpected_end_of_input(::tokora::SimpleSpan::new(off, off)).into()
       }
     }
 

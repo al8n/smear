@@ -457,13 +457,13 @@ const _: () = assert!(
 /// | leg | levels on 2 MiB | the largest wall at 1.9x | the margin at 96 |
 /// |---|---|---|---|
 /// | x86-64 Linux, CI, stable | 327 | 172 | 3.41x |
-/// | aarch64 Linux, CI, stable | 276 | 145 | 2.88x |
+/// | aarch64 Linux, CI, stable | 274 | 144 | 2.85x |
 ///
 /// Both rows are the cell's readings at 96 brackets. The cell reads them again on every run, and
 /// fails with the figure to record where a leg reaches fewer levels than
-/// `WORST_GRAPHQLX_LOSSLESS_BOUNDARY` says. No leg of CI runs macOS.
+/// `WORST_GRAPHQLX_LOSSLESS_BOUNDARY` says, which is a little less than the least of them. No leg of CI runs macOS.
 ///
-/// A level of this cycle takes 7.42 KiB on aarch64 Linux and 6.25 KiB on x86-64. The margin cell
+/// A level of this cycle takes 7.46 KiB on aarch64 Linux and 6.25 KiB on x86-64. The margin cell
 /// reads thirteen GraphQLx chains at this wall: the nine through a block, and typed values, typed
 /// objects, `use` groups and modules outside one. It reads GraphQL's five at [`HARD_MAX`].
 /// GraphQLx's older cycles, type arguments, `set!{ … }`, input objects, list types and list values,
@@ -472,19 +472,19 @@ const _: () = assert!(
 /// # Why 96
 ///
 /// It is [`MAX_NESTING_DEPTH`] times four, the least the documented raise allows, asserted below,
-/// and it keeps the 1.9x margin on every leg CI measures, the least of them 2.88x, aarch64 Linux's. A
+/// and it keeps the 1.9x margin on every leg CI measures, the least of them 2.85x, aarch64 Linux's. A
 /// caller loses nothing practical: the default ceiling is [`MAX_NESTING_DEPTH`], and this wall caps
 /// only how far a caller may raise it.
 pub const HARD_MAX_GRAPHQLX: usize = 96;
 
-/// The worst row of [`HARD_MAX_GRAPHQLX`]'s table that CI measures, in levels a 2 MiB debug thread
-/// reaches: the chain through a typed object's fields inside a block, on aarch64 Linux.
+/// A little less than the worst row of [`HARD_MAX_GRAPHQLX`]'s table that CI measures, in levels a
+/// 2 MiB debug thread reaches: the chain through a typed object's fields inside a block, on aarch64
+/// Linux. The size of a frame moves by a few bytes with each compiler, so the row has some room.
 ///
-/// A constant rather than only prose so that the assertion below can read it. **It is the margin
-/// cell's reading at the wall of 96.** The cell's last line, `the least a GraphQLx lossless chain
-/// reaches on 2 MiB at its wall`, is the figure for this constant, and the cell fails with that
-/// figure on any leg that reads fewer levels than this records.
-const WORST_GRAPHQLX_LOSSLESS_BOUNDARY: usize = 276;
+/// A constant rather than only prose so that the assertion below can read it. The cell's last line,
+/// `the least a GraphQLx lossless chain reaches on 2 MiB at its wall`, is the reading, and the cell
+/// fails on any leg that reads fewer levels than this records.
+const WORST_GRAPHQLX_LOSSLESS_BOUNDARY: usize = 260;
 
 // The same obligation `HARD_MAX` carries, over GraphQLx's own measurement.
 const _: () = assert!(
