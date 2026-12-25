@@ -246,6 +246,26 @@ impl FieldDef {
   }
 }
 
+/// A row of the schema's fields: one field of one object or interface type.
+///
+/// Like a [`TypeId`], it belongs to the schema that issued it and to no other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FieldRow(u32);
+
+impl FieldRow {
+  /// Creates a field row from its raw index.
+  #[inline]
+  pub const fn new(index: u32) -> Self {
+    Self(index)
+  }
+
+  /// Returns the raw index.
+  #[inline]
+  pub const fn get(&self) -> u32 {
+    self.0
+  }
+}
+
 /// An input value definition: a field argument, a directive argument, or an input-object field.
 #[derive(Debug, Clone, Copy)]
 pub struct InputValueDef {

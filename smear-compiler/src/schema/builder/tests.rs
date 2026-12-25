@@ -15,7 +15,10 @@
 //! lifetime, so the test frees everything it allocates before Miri's leak check at exit. The other
 //! twelve took 35.9 s together.
 
-use crate::{kernel::interner::MAX_ARENA_SYMBOLS, schema::DefaultValue};
+use crate::{
+  kernel::interner::MAX_ARENA_SYMBOLS,
+  schema::{DefaultValue, FieldRow},
+};
 use smear_parser::graphql::ast::{
   ConstArgument, ConstArguments, ConstDirective, ConstDirectives, ConstList, Described, EnumValue,
   FloatValue, IntValue, Nested,
@@ -2598,4 +2601,80 @@ fn input_object_tables_accept_at_limit_and_refuse_one_row_past() {
     })
     .expect_err("extend input past input_field_ranks must refuse");
   assert_eq!(ext_err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+}
+
+/// Objects that give the interface's fields other places in their groups, and one type of each kind
+/// that has no fields to give a row.
+const ROWS_SDL: &str = "
+  type Query { zed: Int node: Node pet: Pet mood: Mood at(filter: Filter): Date }
+  interface Node { id: ID! name: String }
+  type Cat implements Node { lives: Int name: String id: ID! }
+  type Dog implements Node { id: ID! good: Boolean aim: Int name: String }
+  union Pet = Cat | Dog
+  input Filter { name: String id: ID }
+  enum Mood { CALM }
+  scalar Date";
+
+/// Every field of every type has one row, the rows run from zero with no gap, and each names the
+/// definition that `fields_of` holds. An input object's fields are rows of another table, so it has
+/// none of these.
+#[test]
+fn every_field_has_one_row() {
+  let schema = Schema::build(&parse(ROWS_SDL)).expect("an ordinary schema");
+
+  let mut rows = std::vec::Vec::new();
+  for index in 0..schema.types().len() {
+    let id = TypeId::new(index as u32);
+    let group = schema.fields_of(id);
+    let paired = schema.field_rows(id);
+    assert_eq!(paired.len(), group.len());
+    for ((row, field), expected) in paired.zip(group) {
+      assert!(core::ptr::eq(field, expected));
+      let found = schema.field_at(row).expect("the row is a field's");
+      assert!(core::ptr::eq(found, expected));
+      rows.push(row.get());
+    }
+  }
+  rows.sort_unstable();
+  let all: std::vec::Vec<u32> = (0..schema.field_count()).collect();
+  assert_eq!(rows, all, "each row is one field's");
+
+  for name in ["Filter", "Mood", "Date"] {
+    let (id, _) = schema.type_by_name(name.as_bytes()).expect("declared");
+    assert!(schema.fields_of(id).is_empty());
+    assert_eq!(schema.field_rows(id).len(), 0, "`{name}` has no fields");
+  }
+}
+
+/// `field_row` finds, for each type and each name of the schema, what a scan of the type's own rows
+/// finds, and nothing where [`Schema::field`] finds nothing.
+#[test]
+fn a_row_is_found_by_type_and_name() {
+  let schema = Schema::build(&parse(ROWS_SDL)).expect("an ordinary schema");
+
+  let mut found = 0;
+  for index in 0..schema.types().len() {
+    let id = TypeId::new(index as u32);
+    for name in (0..schema.symbol_count()).map(Sym::new) {
+      let scanned = schema
+        .field_rows(id)
+        .find(|(_, field)| field.name() == name)
+        .map(|(row, _)| row);
+      let looked_up = schema.field_row(id, name);
+      assert_eq!(looked_up.map(|(row, _)| row), scanned);
+      match (looked_up, schema.field(id, name)) {
+        (Some((_, field)), Some(expected)) => {
+          assert!(core::ptr::eq(field, expected));
+          found += 1;
+        }
+        (None, None) => (),
+        (row, field) => panic!("the two lookups disagree: {row:?} and {field:?}"),
+      }
+    }
+  }
+  assert_eq!(found, schema.field_count(), "each row was found once");
+
+  for past in [schema.field_count(), u32::MAX] {
+    assert!(schema.field_at(FieldRow::new(past)).is_none());
+  }
 }

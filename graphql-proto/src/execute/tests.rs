@@ -5569,7 +5569,7 @@ mod owned_support {
   use std::{string::String, sync::Arc, vec::Vec};
 
   use bytes_1::Bytes;
-  use smear_compiler::schema::{DefaultValue, Schema};
+  use smear_compiler::schema::{DefaultValue, FieldRow, Schema};
   use smear_parser::{
     graphql::{
       GraphQL, Syntactic,
@@ -5639,6 +5639,7 @@ mod owned_support {
   #[derive(Clone, Copy, Debug, PartialEq, Eq)]
   pub(super) enum ParityValue {
     Root,
+    Null,
     Int(i32),
     Str(&'static str),
     Obj(&'static str),
@@ -5652,8 +5653,8 @@ mod owned_support {
   impl Values for ParitySpace {
     type Value = ParityValue;
 
-    fn is_null(&self, _: &ParityValue) -> bool {
-      false
+    fn is_null(&self, value: &ParityValue) -> bool {
+      *value == ParityValue::Null
     }
 
     fn as_bool(&self, _: &ParityValue) -> Option<bool> {
@@ -5705,7 +5706,9 @@ mod owned_support {
     write_response_with(&mut out, response, source, |value, json| match *value {
       ParityValue::Int(n) => json.int_leaf(i64::from(n)),
       ParityValue::Str(s) => json.string(s),
-      ParityValue::Root | ParityValue::Obj(_) | ParityValue::List(_) => json.null(),
+      ParityValue::Root | ParityValue::Null | ParityValue::Obj(_) | ParityValue::List(_) => {
+        json.null()
+      }
     })
     .expect("JSON writer succeeds");
     out.into_bytes()
@@ -5721,6 +5724,7 @@ mod owned_support {
   #[derive(Debug, PartialEq, Eq)]
   pub(super) struct CapturedArg {
     pub(super) name: String,
+    pub(super) index: usize,
     pub(super) ty: smear_compiler::schema::PackedType,
     pub(super) source: CapturedArgSource,
   }
@@ -5728,6 +5732,7 @@ mod owned_support {
   #[derive(Debug, PartialEq, Eq)]
   pub(super) struct CapturedLend {
     pub(super) name: String,
+    pub(super) row: FieldRow,
     pub(super) parent_type: String,
     pub(super) field_type: smear_compiler::schema::PackedType,
     pub(super) parent_value: ParityValue,
@@ -5782,6 +5787,7 @@ mod owned_support {
       };
       captured_args.push(CapturedArg {
         name: String::from(arg.name()),
+        index: arg.index(),
         ty: arg.ty(),
         source,
       });
@@ -5798,6 +5804,7 @@ mod owned_support {
 
     CapturedLend {
       name: String::from(request.name()),
+      row: request.row(),
       parent_type: String::from(request.parent_type()),
       field_type: request.field_type(),
       parent_value: *request.parent_value(),
@@ -5821,6 +5828,7 @@ mod owned_support {
       let by_index = args.get(index).expect("in-bounds index yields Some");
       assert_eq!(by_index.name(), arg.name());
       assert_eq!(by_index.ty(), arg.ty());
+      assert_eq!(by_index.index(), arg.index());
       let source = match arg.source() {
         ArgumentSourceRef::Literal(val) => {
           CapturedArgSource::Literal(*val.as_span(), input_value_bytes(&val))
@@ -5834,6 +5842,7 @@ mod owned_support {
       };
       captured_args.push(CapturedArg {
         name: String::from(arg.name()),
+        index: arg.index(),
         ty: arg.ty(),
         source,
       });
@@ -5854,6 +5863,7 @@ mod owned_support {
 
     CapturedLend {
       name: String::from(request.name()),
+      row: request.row(),
       parent_type: String::from(request.parent_type()),
       field_type: request.field_type(),
       parent_value: *request.parent_value(),
@@ -5886,6 +5896,7 @@ mod owned_support {
       };
       captured_args.push(CapturedArg {
         name: String::from(arg.name()),
+        index: arg.index(),
         ty: arg.ty(),
         source,
       });
@@ -5899,6 +5910,7 @@ mod owned_support {
 
     CapturedLend {
       name: String::from(source_field.name()),
+      row: source_field.row(),
       parent_type: String::from(source_field.parent_type()),
       field_type: source_field.field_type(),
       parent_value: *source_field.parent_value(),
@@ -5931,6 +5943,7 @@ mod owned_support {
       };
       captured_args.push(CapturedArg {
         name: String::from(arg.name()),
+        index: arg.index(),
         ty: arg.ty(),
         source,
       });
@@ -5948,6 +5961,7 @@ mod owned_support {
 
     CapturedLend {
       name: String::from(source_field.name()),
+      row: source_field.row(),
       parent_type: String::from(source_field.parent_type()),
       field_type: source_field.field_type(),
       parent_value: *source_field.parent_value(),
@@ -6795,6 +6809,190 @@ fn owned_lends_read_the_same_values() {
   assert_eq!(
     so_bytes, sb_str,
     "SourceField (Bytes vs &str) lends diverged"
+  );
+}
+
+/// Each request's row is a row of the object the field was selected on, and the definition there
+/// has the name the request says.
+///
+/// `id` is at another place in the interface's group than in either object's, so neither the
+/// interface's row nor a place in a group passes for the object's row.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn a_request_names_the_row_of_its_field() {
+  use owned_support::{ParitySpace, ParityValue, build_schema, parse_str_doc};
+
+  const SDL: &str = "\
+    type Query { aim: Int lives: Int nodes: [[Node]] first: Node } \
+    interface Node { id: ID! name: String } \
+    type Cat implements Node { aim: Int lives: Int id: ID! name: String } \
+    type Dog implements Node { aim: Int id: ID! name: String }";
+  const QUERY: &str = "\
+    { all: nodes { id ...Names ... on Node { label: name } } \
+      nodes { id } \
+      all: nodes { again: id } \
+      first { ... on Cat { lives } id } } \
+    fragment Names on Node { name }";
+  const NODES: &[ParityValue] = &[
+    ParityValue::List(&[ParityValue::Obj("Cat"), ParityValue::Obj("Dog")]),
+    ParityValue::List(&[ParityValue::Obj("Dog")]),
+  ];
+
+  let schema = build_schema(SDL);
+  let type_id = |name: &str| schema.type_by_name(name.as_bytes()).expect("declared").0;
+  let id = schema.sym(b"id").expect("declared");
+  let place = |name: &str| {
+    schema
+      .fields_of(type_id(name))
+      .iter()
+      .position(|field| field.name() == id)
+      .expect("declared")
+  };
+  let (node, cat, dog) = (place("Node"), place("Cat"), place("Dog"));
+  assert!(node != cat && node != dog && cat != dog);
+
+  let document = parse_str_doc(QUERY);
+  let mut space = ParitySpace { var_int: None };
+  let mut executor = Executor::new(&schema, &document);
+  executor
+    .start(&mut space, None, ParityValue::Root)
+    .expect("starts");
+  let mut offered = 0;
+  while let Some(request) = executor.poll_resolve(&mut space) {
+    offered += 1;
+    let row = request.row();
+    let definition = schema.field_at(row).expect("the row is a field's");
+    assert_eq!(schema.name(definition.name()), request.name());
+    assert!(
+      schema
+        .field_rows(type_id(request.parent_type()))
+        .any(|(of_parent, _)| of_parent == row),
+      "`{}.{}` is not at {row:?}",
+      request.parent_type(),
+      request.name()
+    );
+    let value = match (request.parent_type(), request.name()) {
+      ("Query", "nodes") => ParityValue::List(NODES),
+      ("Query", _) => ParityValue::Obj("Cat"),
+      _ => ParityValue::Int(1),
+    };
+    let id = request.id();
+    executor.handle_resolved(&mut space, id, value);
+  }
+  // Three at the root, four and one under each of the three nodes, and two under `first`.
+  assert_eq!(offered, 3 + 3 * (4 + 1) + 2);
+  assert_eq!(executor.poll_response().expect("answered").error_count(), 0);
+}
+
+/// A subscription's source field has the row of its field, and so has the request that each event
+/// makes for it.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn a_source_field_has_its_row_and_each_event_its_own() {
+  use owned_support::{ParitySpace, ParityValue, build_schema, parse_str_doc};
+
+  const SDL: &str = "\
+    type Query { ok: Int } \
+    type Subscription { other: Int changed(id: Int): Event } \
+    type Event { other: Int id: Int }";
+
+  let schema = build_schema(SDL);
+  let row_of = |parent: &str, name: &str| {
+    let (id, _) = schema.type_by_name(parent.as_bytes()).expect("declared");
+    let name = schema.sym(name.as_bytes()).expect("declared");
+    schema.field_row(id, name).expect("declared").0
+  };
+  let changed = row_of("Subscription", "changed");
+
+  let document = parse_str_doc("subscription { a: changed(id: 1) { id } }");
+  let mut space = ParitySpace { var_int: None };
+  let mut executor = Executor::new(&schema, &document);
+  executor
+    .start(&mut space, None, ParityValue::Root)
+    .expect("starts");
+  let source = executor
+    .source_field()
+    .expect("the stream is being created");
+  assert_eq!((source.name(), source.row()), ("changed", changed));
+  assert!(executor.handle_source_stream());
+
+  executor
+    .handle_source_event(&mut space, ParityValue::Root)
+    .expect("the stream is open");
+  let request = executor.poll_resolve(&mut space).expect("changed");
+  assert_eq!((request.name(), request.row()), ("changed", changed));
+  let id = request.id();
+  executor.handle_resolved(&mut space, id, ParityValue::Obj("Event"));
+  let request = executor.poll_resolve(&mut space).expect("id");
+  assert_eq!(
+    (request.name(), request.row()),
+    ("id", row_of("Event", "id"))
+  );
+}
+
+/// An argument's index is its place among those the field declares, whether or not the ones before
+/// it have a value.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn an_argument_names_its_place_among_those_declared() {
+  use owned_support::{ParitySpace, ParityValue, build_schema, parse_str_doc};
+
+  let schema = build_schema("type Query { f(a: Int, b: Int = 2, c: Int, d: Int!): Int }");
+  for (query, expected) in [
+    ("{ f(d: 1, c: 3) }", &["b", "c", "d"][..]),
+    ("query ($v: Int!) { f(d: $v) }", &["b", "d"][..]),
+  ] {
+    let document = parse_str_doc(query);
+    let mut space = ParitySpace { var_int: Some(4) };
+    let mut executor = Executor::new(&schema, &document);
+    executor
+      .start(&mut space, None, ParityValue::Root)
+      .expect("starts");
+    let request = executor.poll_resolve(&mut space).expect("f");
+    let field = schema
+      .field_at(request.row())
+      .expect("the row is a field's");
+    let declared = schema.inputs(field.args());
+    let mut lent = std::vec::Vec::new();
+    for argument in request.arguments() {
+      let definition = &declared[argument.index()];
+      assert_eq!(schema.name(definition.name()), argument.name(), "{query}");
+      lent.push(argument.name());
+    }
+    lent.sort_unstable();
+    assert_eq!(lent, expected, "{query}");
+  }
+}
+
+/// An element of a list has the row of the list's field, so an error at an element names it.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn an_error_in_a_list_names_the_field_of_the_list() {
+  use owned_support::{ParitySpace, ParityValue, build_schema, parse_str_doc};
+
+  const GRID: &[ParityValue] = &[ParityValue::List(&[ParityValue::Int(1), ParityValue::Null])];
+
+  let schema = build_schema("type Query { grid: [[Int!]!] }");
+  let document = parse_str_doc("{ g: grid }");
+  let mut space = ParitySpace { var_int: None };
+  let mut executor = Executor::new(&schema, &document);
+  executor
+    .start(&mut space, None, ParityValue::Root)
+    .expect("starts");
+  let id = executor.poll_resolve(&mut space).expect("grid").id();
+  executor.handle_resolved(&mut space, id, ParityValue::List(GRID));
+
+  let response = executor.poll_response().expect("answered");
+  let errors: std::vec::Vec<(String, String)> = response
+    .errors()
+    .map(|error| (error.to_string(), error.path().to_string()))
+    .collect();
+  assert_eq!(
+    errors,
+    [(
+      String::from("Cannot return null for non-nullable field Query.grid."),
+      String::from("g.0.1")
+    )]
   );
 }
 

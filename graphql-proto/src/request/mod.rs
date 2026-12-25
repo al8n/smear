@@ -55,7 +55,7 @@ use tokora::SimpleSpan;
 
 #[cfg(target_has_atomic = "ptr")]
 use smear_compiler::schema::DefaultValue;
-use smear_compiler::schema::{PackedType, Schema, Sym, TypeId};
+use smear_compiler::schema::{FieldRow, PackedType, Schema, TypeId};
 use smear_parser::graphql::ast::{Field, InputValue, SelectionSet};
 
 #[cfg(target_has_atomic = "ptr")]
@@ -332,6 +332,7 @@ where
 pub struct Argument<'h, S, V, St: Store<'h> = Ref<'h>> {
   name: St::Stored<str>,
   ty: PackedType,
+  index: u32,
   source: ArgumentSource<'h, S, V, St>,
 }
 
@@ -353,14 +354,23 @@ where
 
 impl<'h, S: 'h, V, St: Store<'h>> Argument<'h, S, V, St> {
   /// Builds an argument entry from holder-kept parts.
+  ///
+  /// `index` is a place among the arguments that one field declares, of which the schema admits no
+  /// more than [`MAX_FIELD_ARGUMENTS`](smear_compiler::schema::MAX_FIELD_ARGUMENTS), so it narrows.
   #[inline]
   pub(crate) const fn from_parts(
+    index: usize,
     name: St::Stored<str>,
     ty: PackedType,
     source: ArgumentSource<'h, S, V, St>,
     _: Token,
   ) -> Self {
-    Self { name, ty, source }
+    Self {
+      name,
+      ty,
+      index: index as u32,
+      source,
+    }
   }
 
   /// Returns the stored argument source generically across storage markers.
@@ -375,6 +385,15 @@ impl<'a, S: 'a, V> Argument<'a, S, V> {
   #[inline]
   pub const fn name(&self) -> &'a str {
     self.name
+  }
+
+  /// Returns the argument's place among those that the field declares:
+  /// `schema.inputs(field.args())[index]`, with [`Schema::inputs`].
+  ///
+  /// It is no place among the arguments that are lent, since one that has no value is not lent.
+  #[inline]
+  pub const fn index(&self) -> usize {
+    self.index as usize
   }
 
   /// Returns the argument's declared type.
@@ -518,6 +537,15 @@ impl<'r, S: 'static, V> ArgumentRef<'r, S, V> {
     Owned::<S>::get(self.holder.load(self.argument.name, TOKEN), TOKEN)
   }
 
+  /// Returns the argument's place among those that the field declares:
+  /// `schema.inputs(field.args())[index]`, with [`Schema::inputs`].
+  ///
+  /// It is no place among the arguments that are lent, since one that has no value is not lent.
+  #[inline]
+  pub const fn index(&self) -> usize {
+    self.argument.index as usize
+  }
+
   /// Returns the argument's declared type.
   #[inline]
   pub const fn ty(&self) -> PackedType {
@@ -604,7 +632,7 @@ impl<'r, S: 'static, V> Arguments<'r, S, V> {
       .map(|argument| ArgumentRef::new(self.holder, argument, TOKEN))
   }
 
-  /// Iterates the surviving arguments in schema declaration order.
+  /// Iterates the surviving arguments in the order of [`Schema::inputs`].
   #[inline]
   pub fn iter(
     &self,
@@ -717,7 +745,7 @@ where
   name_spans: &'r [FlatRun],
   slot: u32,
   merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
-  field_sym: Sym,
+  row: FieldRow,
   parent_type: TypeId,
   parent_value: &'r V,
   field_type: PackedType,
@@ -741,7 +769,7 @@ where
     name_spans: &'r [FlatRun],
     slot: u32,
     merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
-    field_sym: Sym,
+    row: FieldRow,
     parent_type: TypeId,
     parent_value: &'r V,
     field_type: PackedType,
@@ -757,7 +785,7 @@ where
       name_spans,
       slot,
       merged,
-      field_sym,
+      row,
       parent_type,
       parent_value,
       field_type,
@@ -778,7 +806,16 @@ where
   /// driver resolves and the key the answer lands under.
   #[inline]
   pub fn name(&self) -> &'r str {
-    self.schema.name(self.field_sym)
+    field_name(self.schema, self.row)
+  }
+
+  /// Returns the field's row in the schema, which is a number below [`Schema::field_count`].
+  ///
+  /// A driver that keeps what answers each field in an array by it reads no name.
+  /// [`Schema::field_at`] reads the row's definition.
+  #[inline]
+  pub const fn row(&self) -> FieldRow {
+    self.row
   }
 
   /// Returns the object type the field was selected on.
@@ -974,7 +1011,7 @@ where
   schema: &'r Schema,
   field: <H::Store as Store<'h>>::Stored<Field<S>>,
   merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
-  field_sym: Sym,
+  row: FieldRow,
   parent_type: TypeId,
   parent_value: &'r V,
   field_type: PackedType,
@@ -994,7 +1031,7 @@ where
     schema: &'r Schema,
     field: <H::Store as Store<'h>>::Stored<Field<S>>,
     merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
-    field_sym: Sym,
+    row: FieldRow,
     parent_type: TypeId,
     parent_value: &'r V,
     field_type: PackedType,
@@ -1006,7 +1043,7 @@ where
       schema,
       field,
       merged,
-      field_sym,
+      row,
       parent_type,
       parent_value,
       field_type,
@@ -1018,7 +1055,16 @@ where
   /// by an alias.
   #[inline]
   pub fn name(&self) -> &'r str {
-    self.schema.name(self.field_sym)
+    field_name(self.schema, self.row)
+  }
+
+  /// Returns the field's row in the schema, which is a number below [`Schema::field_count`].
+  ///
+  /// A driver that keeps what answers each field in an array by it reads no name.
+  /// [`Schema::field_at`] reads the row's definition.
+  #[inline]
+  pub const fn row(&self) -> FieldRow {
+    self.row
   }
 
   /// Returns the root Subscription type the field was selected on.
@@ -1126,6 +1172,24 @@ where
       .field("parent_type", &self.parent_type())
       .field("arguments", &self.arguments.len())
       .finish()
+  }
+}
+
+/// Returns the name of the field at `row`, or an empty one for a row that no field of `schema` has.
+#[inline]
+pub(super) fn field_name(schema: &Schema, row: FieldRow) -> &str {
+  match schema.field_at(row) {
+    Some(field) => schema.name(field.name()),
+    None => "",
+  }
+}
+
+/// Returns what [`field_name`] does, as the bytes the schema keeps.
+#[inline]
+pub(super) fn field_name_bytes(schema: &Schema, row: FieldRow) -> &[u8] {
+  match schema.field_at(row) {
+    Some(field) => schema.name_bytes(field.name()),
+    None => &[],
   }
 }
 
