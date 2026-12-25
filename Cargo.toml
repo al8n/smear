@@ -8,6 +8,7 @@ members = [
   "tests/smear-noatomic",
   "smear-parser",
   "smear-compiler",
+  "smear-reactor",
   "tests/smear-smoke",
 ]
 
