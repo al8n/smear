@@ -154,6 +154,15 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(graphql_proto_plant_capture_before_arc)',
   'cfg(graphql_proto_plant_unchecked_load)',
   'cfg(graphql_proto_plant_projection_capture)',
+  # `smear-resolver/src/held/plants.rs`: each plants one defect in the resolvers' shared values, for
+  # a build whose test must fail.
+  'cfg(smear_resolver_plant_early_pointer)',
+  'cfg(smear_resolver_plant_loose_getter)',
+  'cfg(smear_resolver_plant_static_reference)',
+  'cfg(smear_resolver_plant_local_sent)',
+  'cfg(smear_resolver_plant_local_shared)',
+  'cfg(smear_resolver_plant_cell_sent)',
+  'cfg(smear_resolver_plant_cell_shared)',
   # `smear/benches/solo/perf/execute.rs`: enables the owned-executor benchmark twins.
   'cfg(smear_perf_owned_rows)',
 ] }
