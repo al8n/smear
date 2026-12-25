@@ -308,6 +308,18 @@ impl Visitor for Invariants<'_> {
           ));
         }
       }
+      TypeExprKind::Alias(alias) => {
+        let (def, args) = (alias.def(), alias.args());
+        let params = model.def(def).type_params().len();
+        if args.len() > params {
+          self.fail(format!(
+            "occurrence {} writes {} arguments of alias `{}`, which takes {params}",
+            ty.get(),
+            args.len(),
+            model.def(def).name()
+          ));
+        }
+      }
       _ => {}
     }
     self.walk(model, occurrence.ty(), ("occurrence", ty.get()));
@@ -380,7 +392,7 @@ impl Visitor for Invariants<'_> {
           }
         }
         None => {
-          if occurrence.non_null() && declared.default().is_none() {
+          if model.ty(occurrence.ty()).non_null() && declared.default().is_none() {
             self.fail(format!(
               "application {id} leaves out the required `{}`",
               declared.name()

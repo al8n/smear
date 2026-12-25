@@ -565,6 +565,16 @@ fn types(model: &Model) {
       );
     }
     if row.shape == KIND_NAMED {
+      assert_ne!(
+        model.defs[row.def.get() as usize].kind,
+        DefKind::Alias,
+        "type {index} names a type alias; every alias occurrence expands"
+      );
+      assert_ne!(
+        model.defs[row.def.get() as usize].kind,
+        DefKind::Constant,
+        "type {index} names a constant; constants are never types"
+      );
       assert_eq!(
         args.len(),
         model.defs[row.def.get() as usize].type_params.len as usize,

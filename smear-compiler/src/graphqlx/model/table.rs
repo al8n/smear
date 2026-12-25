@@ -71,6 +71,8 @@ pub(super) const KIND_PARAM: u8 = 1;
 pub(super) const KIND_LIST: u8 = 2;
 /// A path that did not resolve, and every row until a phase resolves it.
 pub(super) const KIND_UNRESOLVED: u8 = 3;
+/// A type alias, and the arguments written for it: `def` and `args` hold it.
+pub(super) const KIND_ALIAS: u8 = 4;
 
 /// `ValueKind::Null`.
 pub(super) const VALUE_NULL: u8 = 0;
@@ -290,7 +292,7 @@ pub(super) struct MemberRow {
 pub(super) struct TypeExprRow {
   /// One of the `KIND_*` constants.
   pub(super) shape: u8,
-  /// `KIND_NAMED` and `KIND_PARAM`: the definition.
+  /// `KIND_NAMED`, `KIND_ALIAS` and `KIND_PARAM`: the definition.
   pub(super) def: DefId,
   /// `KIND_PARAM`: the parameter's index.
   pub(super) index: u32,

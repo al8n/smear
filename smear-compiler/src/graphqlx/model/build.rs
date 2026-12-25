@@ -377,6 +377,9 @@ impl ModelBuilder {
       "a definition's module is appended before it"
     );
     let id = DefId::new(dense(self.model.defs.len()));
+    if kind == DefKind::Alias {
+      self.model.has_aliases = true;
+    }
     self.model.defs.push(DefRow {
       kind,
       name,
@@ -587,6 +590,22 @@ impl ModelBuilder {
   /// Makes `def` stand for `collection`.
   pub fn set_collection(&mut self, def: DefId, collection: Collection) {
     self.model.defs[def.get() as usize].collection = Some(collection);
+  /// Records `ty` as the aliased type of the type alias `def`.
+  pub fn set_aliased(&mut self, def: DefId, ty: TypeExprId) {
+    let row = &mut self.model.defs[def.get() as usize];
+    debug_assert_eq!(
+      row.kind,
+      DefKind::Alias,
+      "only a type alias has an aliased type"
+    );
+    row.aliased = Some(ty);
+    self.model.has_aliases = true;
+  }
+
+  /// Whether any type alias definition has been lowered into this builder.
+  #[inline]
+  pub(crate) const fn has_aliases(&self) -> bool {
+    self.model.has_aliases
   }
 
   /// Makes `name` in `module` a second name of `def`, as `Int` is of `i32`. Second names are added
@@ -780,6 +799,14 @@ impl ModelBuilder {
     row.def = def;
   }
 
+  /// Resolves `type_expr` to the type alias `def`.
+  pub fn resolve_alias(&mut self, type_expr: TypeExprId, def: DefId) {
+    let row = &mut self.model.type_exprs[type_expr.get() as usize];
+    row.shape = KIND_ALIAS;
+    row.def = def;
+    self.model.has_aliases = true;
+  }
+
   /// Resolves `type_expr` to `def`'s type parameter `index`.
   pub fn resolve_param(&mut self, type_expr: TypeExprId, def: DefId, index: u32) {
     let row = &mut self.model.type_exprs[type_expr.get() as usize];
@@ -803,6 +830,8 @@ impl ModelBuilder {
       "aliases are noted in id order"
     );
     self.non_zero.push((type_expr, primitive));
+  }
+
   }
 
   /// Gives `type_expr` its type.

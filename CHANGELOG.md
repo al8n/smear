@@ -4,6 +4,30 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: GraphQLx type aliases analysis.
+  - **Model and visitor:** `DefKind::Alias`, `Def::aliased()`, `TypeExprKind::Alias(AliasTypeExpr)`
+    (`def()` and `args()`), and `Site::AliasedType`. `TypeExpr::ty()` holds the fully expanded
+    type (`TyKind` never names an alias), and `Model::instantiations` records closed generic
+    instantiations produced through alias expansions under the expanded definition.
+  - **Expansion and positions:** type aliases expand transparently everywhere a type may stand
+    (members, type arguments, union members, root operations, `implements`, `where` bounds,
+    qualified enum value prefixes, `TypeRef` values, `NonZero`, collections, and generics with
+    trailing defaults and `where` clauses), with `!` over an already non-null alias staying
+    non-null silently. Alias expansions share `max_substitutions`, `max_generic_depth`, and
+    `max_instantiations`. An alias's tier and compile-time metadata reach follow its expansion.
+  - **What a use answers for:** an occurrence of an alias is judged for the types its expansion
+    makes, once for each check. A type the alias's definition writes whole, or an argument of the
+    occurrence, is judged where it is written, whether or not the alias is used. An argument the
+    expansion discards makes no definition grow; and an executable directive's own type parameter
+    that only such an argument names receives no value at run time. With or without an alias, a type
+    a default derives is left to the occurrence that has it, whatever the `!` of either, so that its
+    mistake is reported once.
+  - **`Model::satisfies`** no longer counts an `implements` entry or a bound whose type did not
+    resolve, as `Model::satisfies_ty` counts none.
+  - **Diagnostics:** `DiagnosticKind::AliasCycle` (`smear::graphqlx::alias-cycle`, reported once
+    per cyclic group at its least member's name) and `DiagnosticKind::AliasMisuse`
+    (`smear::graphqlx::alias-misuse`, reported by the `AliasMisuse` rule when extending a type
+    alias, with help naming the expanded definition).
 - `smear-compiler`: GraphQLx typed number literals and `char` analysis.
   - **Suffixed number literals:** suffixed integers (`1u8`, `-128i8`, `0xFF_u8`, `1u7`, …) and
     suffixed floats (`1.5f32`, `1f64`, `0x1p3f32`, …) match their exact type (or `NonZero` of it)
@@ -132,9 +156,6 @@ All notable changes to Smear are documented in this file.
     the clause over any member type, which `UnionTypeDefinition` and `UnionTypeExtension` hold, so a
     GraphQLx-only consumer builds a non-empty clause for a `Ty` that is not `Type`.
     `UnionMemberTypes` is that clause over `Type`, as before.
-- `smear-compiler`: a GraphQLx union member that is a list, or that is written with `!`, is reported
-  as `smear::graphqlx::unknown-item`, once for a file, at the member, and lowered not at all until
-  the analyzer gives it its meaning. A path member written with no `!` is lowered as before.
 - `smear-parser`!: a GraphQLx scalar, enum, interface or union definition may write a default at its
   end, after its last part, in both layers: `scalar Url = "x"`, `enum E { A B } = A`, `interface
   I { a: Int } = Impl`, `union U = A | B = A`. A union with no members writes none, since its first

@@ -253,7 +253,7 @@ impl Coercion<'_, '_, '_> {
       let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
         continue;
       };
-      let (Written::Named(def), Some(ty)) = (occurrence.written, occurrence.ty) else {
+      let Some(ty) = occurrence.ty else {
         continue;
       };
       let at = occurrence.location;
@@ -1090,11 +1090,25 @@ impl Coercion<'_, '_, '_> {
       let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
         continue;
       };
-      let (Written::Named(def), Some(ty)) = (occurrence.written, occurrence.ty) else {
+      let Some(ty) = occurrence.ty else {
         continue;
       };
       let at = occurrence.location;
-      self.report_derived(closure, &blamed, confirmed, at, def, ty);
+      match occurrence.written {
+        Written::Named(def) => self.report_derived(closure, &blamed, confirmed, at, def, ty),
+        Written::Alias(alias) => {
+          if at.source() < self.supplied {
+            continue;
+          }
+          let of = AliasUse {
+            alias,
+            ty,
+            written: dense(occurrence.args.len()),
+          };
+          self.blame_expansion(closure, &blamed, confirmed, &mut walks, at, of);
+        }
+        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+      }
     }
     for index in 0..self.builder.application_count() {
       let application = ApplicationId::new(index);

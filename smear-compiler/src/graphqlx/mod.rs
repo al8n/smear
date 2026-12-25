@@ -106,14 +106,11 @@
 //! arguments, and its applications.
 //!
 //! [`Model::type_expr`] answers each written type occurrence, a [`TypeExpr`]: what it resolved to,
-//! a [`TypeExprKind`], its path and its arguments as written, whether it is written non-null, its
+//! a [`TypeExprKind`] (including [`TypeExprKind::Alias`] for a type alias occurrence, carrying an
+//! [`AliasTypeExpr`]), its path and its arguments as written, whether it is written non-null, its
 //! location, and its type. [`Model::ty`] answers each type, a [`Ty`], interned once, so `==` on
 //! [`TyId`] is type equality: a [`TyKind`], the complete instantiation with defaults filled and
-//! substituted and an alias such as `NonZeroU32` expanded, with its nullness, its tier and whether
-//! it is closed. [`Model::instantiations`] lists the closed instantiations of a generic definition
-//! that the program's occurrences resolve to, and [`Model::satisfies`] and [`Model::satisfies_ty`]
-//! answer what a type satisfies, read off what it declares, and for `core`'s `MapKey` off what it
-//! is.
+//! substituted and every type alias (including `NonZeroU32` and user-defined aliases) expanded,
 //!
 //! [`Model::value`] answers each value, a [`Value`], coerced to the type expected where it stands,
 //! each nested value one of its own: a [`ValueKind`], with its location, its type, the path a
@@ -400,6 +397,7 @@
 //! | `smear::graphqlx`: `repr-misuse` | An `@repr` on the schema with no `for`, one elsewhere that writes `for`, and one that chooses twice for a language at a position, or for a type and a language on the schema |
 //! | `smear::graphqlx`: `tier` | Below `std`, a use above the tier its package declares: a list in a `core` package, another package's definition that needs more, `@heap` in a `core` package, an extern's `tier` above its package's. What a directive definition writes, an application's type arguments, and what a definition holds that only those of a directive no operation can apply and application type arguments reach, [`is_metadata`](Def::is_metadata), are compile-time metadata and count nowhere, but under [`Options::judged_metadata`]; a definition a type outside metadata names too is judged where it is written, and while a directive an operation can apply holds one of its own type parameters in an argument's type, every such definition is judged, since an operation can fill that parameter with any of them |
 //! | `smear::schema`: `circular-non-null-input-field`, `circular-one-of-input-field` | An input object that requires a value of itself, through fields each non-null and no list, or by way of a OneOf none of whose fields can be given a finite value, a generic input object requiring what its type arguments must hold; never one a finite value satisfies, and in a program with type parameters it may miss one |
+//! | `smear::graphqlx`: `alias-misuse` | An extension whose target is a type alias |
 //!
 //! # A rule a backend composes
 //!
