@@ -51,6 +51,7 @@ use crate::graphqlx::{
 
 pub(crate) mod closure;
 pub(crate) mod growth;
+pub(crate) mod unions;
 
 /// Marks each definition of `builder` that grows, once instantiation has typed every occurrence
 /// and completed every application: one of its type parameters reaches itself, through the
@@ -77,6 +78,12 @@ pub(crate) fn grow(
   }
 }
 
+/// Finds what each union of `builder` is, whose files `sources` holds, once instantiation has typed
+/// every occurrence, and keeps it on the model: [`UnionFacts`], which every phase and rule after it
+/// reads.
+pub(crate) fn relate(builder: &mut ModelBuilder, sources: &SourceMap) {
+  let facts = UnionFacts::of(builder.so_far(), sources);
+  builder.set_unions(facts);
 }
 
 /// A type being walked, with the index of the next of its children to look at: a walk's stack
