@@ -845,6 +845,15 @@ fn default_of(model: &Model, owner: &str, field: &str) -> ValueId {
     .unwrap_or_else(|| panic!("`{field}` has no default"))
 }
 
+/// The value of the constant `name`.
+fn constant_of(model: &Model, name: &str) -> ValueId {
+  model
+    .def(definition(model, name))
+    .constant()
+    .unwrap_or_else(|| panic!("`{name}` is no constant"))
+    .value()
+}
+
 /// `ty` as a program writes it, without its outer `!`.
 fn spelled(model: &Model, ty: TyId) -> String {
   match model.ty(ty).kind() {
@@ -1355,6 +1364,10 @@ fn a_value_is_of_the_member_it_fits_by_coercion() {
   assert!(help(&analysis, 3).contains("i\"…\""));
 }
 
+/// A constant whose name a member enum's value has is refused at the name, in each position.
+#[test]
+fn a_constant_that_shares_its_name_with_a_member_enums_value_is_refused() {
+  let src = r#"
     const RED: i32 = 1
     enum Color { RED GREEN }
     union U = Color | i32
@@ -1390,6 +1403,15 @@ fn a_wide_union_is_paid_for() {
   let analysis = analyze_with_opts(&src, &limits, &Options::new());
   assert_eq!(codes(&analysis), [RESOURCE_LIMIT]);
 }
+
+/// A constant's value and a directive's argument, written and left out.
+#[test]
+fn a_union_takes_a_constants_value_and_an_argument() {
+  let src = r#"
+    input InA { x: i32 = 1 }
+    input InB { y: string = "b" }
+    union Val = i32 | string | InA | InB
+    directive @meta(v: Val = InA { x: 2 }) on FIELD_DEFINITION
 
     const C_OBJ: Val = const { InA { x: 10 } }
     const C_BAD: Val = true
@@ -1469,6 +1491,44 @@ fn a_long_expression_under_a_union_does_not_recurse() {
   }
 }
 
+/// `depth` constants, each a list of the one before it, the last `C{depth}`.
+fn nested_constants(depth: usize) -> String {
+  let mut text = String::from("type T0 = i32\nconst C0: T0 = 1\n");
+  for i in 1..=depth {
+    let _ = writeln!(
+      text,
+      "type T{i} = [T{before}]\nconst C{i}: T{i} = [C{before}]",
+      before = i - 1
+    );
+  }
+  text
+}
+
+/// A constant nested thirty-six deep is read once at each level of a union that holds itself, on a
+/// small stack, and a budget that cannot pay says so.
+#[cfg(feature = "std")]
+#[test]
+fn a_deep_constant_is_read_once_at_each_level() {
+  let src = format!(
+    "union Json = i32 | [Json]\n{}const COPY: Json = C36\ntype Query {{ j: Json = COPY }}\n",
+    nested_constants(36)
+  );
+  let text = src.clone();
+  std::thread::Builder::new()
+    .stack_size(2 * 1024 * 1024)
+    .spawn(move || {
+      let analysis = analyze_free(&text);
+      assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+    })
+    .expect("a thread of 2 MiB")
+    .join()
+    .expect("the stack holds");
+
+  let limits = Limits::new().with_max_value_steps(20);
+  let analysis = analyze_with_opts(&src, &limits, &Options::new());
+  assert!(codes(&analysis).contains(&RESOURCE_LIMIT));
+}
+
 /// An operand no operator takes gives an expression no member.
 #[test]
 fn an_operand_no_operator_takes_fits_no_member() {
@@ -1479,6 +1539,22 @@ fn an_operand_no_operator_takes_fits_no_member() {
      directive @d(x: U = const { !string(\"a\") }) on OBJECT\ntype Query @d { ok: i32 }\n",
   ] {
     assert_eq!(codes(&analyze_text(src)), [DEFAULT], "{src}");
+  }
+}
+
+/// A constant that a value of a union leads back to, through a field its member leaves out, is on a
+/// cycle.
+#[test]
+fn a_constant_led_back_to_through_a_member_is_on_a_cycle() {
+  for src in [
+    "input Node { next: Roots = ROOTS }\nunion Roots = [Node]\nconst ROOTS: Roots = [{}]\n\
+     type Query { ok: i32 }\n",
+    "input Node { next: Roots = ROOTS }\nunion Roots = [Node] | [string]\n\
+     const ROOTS: Roots = [{}]\ntype Query { ok: i32 }\n",
+    "input Node { next: Outer = R }\nunion Inner = Node | i32\nunion Outer = Inner | bool\n\
+     const R: Outer = const { Inner {} }\ntype Query { ok: i32 }\n",
+  ] {
+    assert_eq!(codes(&analyze_text(src)), [CONSTANT_CYCLE], "{src}");
   }
 }
 
@@ -1613,12 +1689,92 @@ fn a_custom_scalar_is_a_member_of_a_union_written_before_it() {
 
 // ---- What a constant under a value is ------------------------------------------------------------
 
+/// A constant named under a value that a union takes is needed, whichever member the value turns
+/// out to be: one that keeps the text reads none, and is a cycle all the same.
+#[test]
+fn a_constant_named_under_a_union_is_a_need() {
+  for value in ["[K]", "{ a: K }", "Json([K])"] {
+    let src = format!(
+      "scalar Json\nunion U = Json | [u8]\nconst K: U = {value}\ntype Query {{ ok: Int }}\n"
+    );
+    let (report, schema) = only(&src, CONSTANT_CYCLE);
+    assert_eq!(report.primary(), after(schema, &src, "const ", "K"));
+  }
+}
+
 /// A `null` constant is no value of a member, and its rows are the union's own.
 #[test]
 fn a_null_of_a_members_type() {
   let src = "const K: u8 = null\nunion U = u8 | bool\ninput O @oneOf { x: U }\n\
              directive @d(o: O = { x: K }) on OBJECT\ntype Query @d { ok: Int }\n";
   let _ = only(src, DEFAULT);
+}
+
+/// A constant that is a part of another's value is of the member that is its own type.
+#[test]
+fn a_nested_constant_names_its_member() {
+  defaults(
+    "union U = u8 | u16\nconst K: u8 = 1\nconst XS: [u8] = [K]\n\
+     input I { a: [U] = XS }\ntype Query { ok: Int }\n",
+    &[("I.a", "[u8@0(1)]")],
+  );
+}
+
+/// A constant's value of another union is read as what it holds, exactly by that value's own type;
+/// of a union among the members it is a value as it is.
+#[test]
+fn a_constant_of_another_union_is_what_it_holds() {
+  let types = "union A = u8 | string\nunion C = u8 | u16\nconst K: A = 1u8\n";
+  for (union, value, expected) in [
+    ("u8 | u16", "K", "u8@0(1)"),
+    ("[C] | [f64]", "[K]", "[C]@0([u8@0(1)])"),
+    ("[u8] | [u16]", "[K]", "[u8]@0([1])"),
+    ("A | bool", "K", "A@0(u8@0(1))"),
+  ] {
+    defaults(
+      &format!(
+        "{types}union V = {union}\ninput I {{ c: V = {value} }}\ntype Query {{ ok: Int }}\n"
+      ),
+      &[("I.c", expected)],
+    );
+  }
+  // Where no union is expected it is what it holds too, and a list of unions holds it whole.
+  defaults(
+    &format!(
+      "{types}input I {{ a: u8 = K  b: [A] = K  c: u16 = const {{ K + 1 }} }}\ntype Query {{ ok: Int }}\n"
+    ),
+    &[("I.a", "1"), ("I.b", "[u8@0(1)]"), ("I.c", "2")],
+  );
+}
+
+/// A constant is read at each member once, however many there are.
+#[test]
+fn a_constant_reads_each_member_once() {
+  let make = |n: usize| {
+    format!(
+      "{}\nunion U = {} | u8\nconst K: i64 = 1\ninput I {{ x: U = K }}\ntype Query {{ ok: Int }}\n",
+      items(n, "\n", |i: usize| format!("scalar S{i}")),
+      items(n, " | ", |i: usize| format!("S{i}")),
+    )
+  };
+  defaults(&make(8), &[("I.x", "u8@8(1)")]);
+  linear(make);
+}
+
+/// Inside a union a constant stands for no list, as a written value does not.
+#[test]
+fn a_constant_stands_for_no_list() {
+  for (union, value) in [
+    ("[u8] | string", "K"),
+    ("[u8] | string", "1"),
+    ("[[u8]] | string", "[K]"),
+    ("[[u8]] | string", "[1]"),
+  ] {
+    let src = format!(
+      "union U = {union}\nconst K: u8 = 1\ninput I {{ a: U = {value} }}\ntype Query {{ ok: Int }}\n"
+    );
+    let _ = only(&src, DEFAULT);
+  }
 }
 
 /// A part of a constant refused where it is written leaves its member unknown, and nothing more is
@@ -1629,6 +1785,17 @@ fn a_refused_part_is_said_once() {
              type Query { ok: Int }\n";
   let (report, schema) = only(src, CONSTANT_VALUE);
   assert_eq!(report.primary(), after(schema, src, "= [", "oops"));
+}
+
+/// A constant that ties under the type arguments of an instantiation is refused there.
+#[test]
+fn a_constants_tie_is_heard_at_an_instantiation() {
+  let src = "union Of<T> = T | u16\nconst K: i64 = 1\ninput G<T = bool> { a: Of<T> = K }\n\
+             type Query { f(g: G<u8>, h: G<bool>): Int }\n";
+  let (report, schema) = only(src, DEFAULT);
+  assert_eq!(report.primary(), after(schema, src, "g: ", "G<u8>"));
+  let help = report.help().unwrap_or_default().to_string();
+  assert!(help.contains("`u8`, `u16`"), "{help}");
 }
 
 /// Two elements of a set, or two keys of a map, are one when their members are one and what they
@@ -1775,6 +1942,46 @@ fn a_head_goes_to_one_row() {
   }
 }
 
+/// No member is chosen while a constant under the value has none, wherever it is declared.
+#[test]
+fn a_choice_waits_for_a_constant() {
+  let parts = [
+    "union U = [u8] | [bool]",
+    "const K: u8 = 1",
+    "const XS: U = const { [K + K] }",
+    "type Query { ok: Int }",
+  ];
+  let mut reversed = parts;
+  reversed.reverse();
+  for parts in [parts, reversed] {
+    let src = parts.join("\n");
+    let analysis = analyze_text(&src);
+    assert!(analysis.is_ok(), "{src}\n{:#?}", analysis.diagnostics());
+    let model = analysis.model();
+    assert_eq!(shown(model, constant_of(model, "XS")), "[u8]@0([2])");
+  }
+}
+
+/// A part of a constant that ties in its own union does not rule the member out, and the tie is
+/// reported at the use; one that fits nothing does, though an earlier one ties.
+#[test]
+fn a_tie_inside_a_constant_fits() {
+  let types = "union Nums = u8 | u16\nconst K: i64 = 1\nconst XS: [i64] = [1]\n\
+               const YS: [i64] = [1, 300000]\ntype Query { ok: Int }\n";
+  for value in ["XS", "[K]"] {
+    let src = format!("{types}union V = [Nums] | [f64]\ninput I {{ a: V = {value} }}\n");
+    let (report, schema) = only(&src, AMBIGUOUS);
+    assert_eq!(report.primary(), after(schema, &src, "a: V = ", value));
+  }
+  let src = format!("{types}union V = [Nums] | [string]\ninput I {{ a: V = XS }}\n");
+  let (report, schema) = only(&src, AMBIGUOUS);
+  assert_eq!(report.primary(), after(schema, &src, "a: V = ", "XS"));
+  defaults(
+    &format!("{types}union V = [Nums] | [f64]\ninput I {{ a: V = YS }}\n"),
+    &[("I.a", "[f64]@1([1.0, 300000.0])")],
+  );
+}
+
 /// A union in a place it may not stand in is refused there, and its value says nothing more.
 #[test]
 fn an_output_union_is_the_rules_to_refuse() {
@@ -1809,6 +2016,14 @@ fn a_name_that_collides_chooses_nothing() {
       assert!(shown.ends_with("([1, 1])"), "{shown}");
     }
   }
+}
+
+/// A constant with no value is known by its type, and a use of it says nothing more.
+#[test]
+fn a_constant_on_a_cycle_names_its_member() {
+  let src = "const K: u8 = K\nunion U = [u8] | [bool]\ninput I { a: U = [K] }\n\
+             type Query { ok: Int }\n";
+  let _ = only(src, CONSTANT_CYCLE);
 }
 
 /// Operands of two types under an element fit no member, and are reported where they differ.

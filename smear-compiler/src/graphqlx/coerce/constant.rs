@@ -49,6 +49,23 @@
 //! use at that type is the kept reading's, whoever asks. The rows of a use are then written from
 //! the value, and the writer decides nothing.
 //!
+//! # A union
+//!
+//! A value of a union holds the value of one of its members, and the member. What is read against a
+//! union, wherever it stands in the value, is a reading of its own, kept by the value and the
+//! union: a value nested thirty-six deep is read once at each level. The root of that frame asks,
+//! in order, whether the value is of the union itself; whether it is of a member, or of a union
+//! among them; whether it is of another union, whose value is then taken off and what it holds
+//! asked from the first; and else the kept reading of the value at each member, one by one, each a
+//! step. One that fits is the choice, more are a tie, and none does not fit. This is the only place
+//! that tells a constant's value from its members: a literal that holds a constant's name asks the
+//! same kept reading.
+//!
+//! Inside a union no lone value stands for a list, so a reading that made one of its value is of no
+//! member. A part that ties in its own union still fits the member that holds it, and the tie is
+//! reported at the use. A part refused where it was written leaves the member unknown: the use is
+//! one unresolved row, and nothing more is said.
+
 use std::{
   borrow::Cow,
   boxed::Box,
@@ -77,6 +94,19 @@ use crate::graphqlx::{
     Stop,
     unions::{FlatMember, FlatPlace, FlatStep},
   },
+};
+
+use super::{
+  AtUse, Base, Budget, Class, CloseCount, CloseObjectTask, CloseTask, CloseVariantTask, Coded,
+  CoerceStop, Coercion, Collision, Count, Counted, EnumAlias, FillCount, FloatBase, Frame,
+  FrameKey, GivenRun, Held, HeldCount, HeldSlot, ID_RANGE, Ident, ListLevels, Making, MemberIdent,
+  Mode, Names, NamesCount, NodeCount, NodeRead, ObjEnv, PartCount, Range, Refused, Scalar,
+  SchemaCode, Site, Slot, Task, ValueRead, Why, WriteValue,
+  choice::{Fitting, Tie},
+  number::{self, ExactFloat},
+  range_help,
+  reading::{Reading, TreeRead},
+  unbuilt_count,
 };
 
 /// The order of a frame that has none: one of a constant's value, which reads what is final, and
@@ -213,6 +243,17 @@ pub(super) enum ConstValKind {
   },
 }
 
+/// What is known of a constant that a path names, before it is read anywhere.
+#[derive(Clone, Copy)]
+pub(super) struct NamedConstant {
+  /// The type it declares.
+  pub(super) ty: Option<TyId>,
+  /// Its value, when it has one.
+  pub(super) val: Option<u32>,
+  /// Whether that is a value of a union.
+  pub(super) variant: bool,
+}
+
 /// One field of an object value.
 #[derive(Clone, Copy)]
 pub(super) struct ConstField {
@@ -253,6 +294,17 @@ pub(super) struct KeptRead {
   /// Whether the value, any value of a union that had to come off taken off, is of the type itself,
   /// of a member of it, or of a union among them.
   pub(super) exact: bool,
+}
+
+/// The members of a union that a constant's value is asked about: [`Counted::Members`]'s payload.
+#[derive(Clone, Copy)]
+pub(super) struct MembersCount {
+  /// The value, read against the union: the root of its frame.
+  part: PartCount,
+  /// The place of the member asked next.
+  next: u32,
+  /// The members that fit so far.
+  fitting: Fitting,
 }
 
 /// A default or a constant whose component is not closed.
@@ -482,6 +534,31 @@ impl Coercion<'_, '_, '_> {
       ConstValKind::Unresolved => None,
       kind => Some(kind),
     }
+  }
+
+  /// What is known of `constant`, a constant a path names.
+  pub(super) fn named_constant(&self, constant: DefId) -> Option<NamedConstant> {
+    let ConstEntry {
+      reading,
+      val,
+      state,
+      open,
+      ..
+    } = self.constant_of(constant)?;
+    debug_assert!(
+      open.is_none() && !matches!(state, ConstState::Pending),
+      "each constant under a node is final before a member is chosen for it"
+    );
+    let value = match state {
+      ConstState::Ready => self.const_value(val),
+      ConstState::Pending | ConstState::Open | ConstState::Cyclic | ConstState::Stopped(_) => None,
+    };
+    Some(NamedConstant {
+      ty: reading.ty(),
+      val: value.map(|_: ConstVal| val),
+      variant: value
+        .is_some_and(|value: ConstVal| matches!(value.kind, ConstValKind::Variant { .. })),
+    })
   }
 
   /// Whether the value of `constant` is known, and is `null`.
@@ -1486,6 +1563,47 @@ impl Coercion<'_, '_, '_> {
     Ok(out)
   }
 
+  /// Makes the values of a union, the first in `out`, down the way whose last step is `last`,
+  /// against `ty`, at `at`, each a step and a value holding the next: the value under them,
+  /// reserved. `out` itself where there is no step.
+  pub(super) fn make_way(
+    &mut self,
+    out: u32,
+    at: Location,
+    ty: TyId,
+    last: Option<u32>,
+  ) -> Result<u32, Count> {
+    let Some(last) = last else {
+      return Ok(out);
+    };
+    if !self.charge(self.types.flat_steps(last)) {
+      return Err(Count::Past);
+    }
+    let mut out = out;
+    let mut ty = ty;
+    for FlatStep {
+      ty: member, index, ..
+    } in self.types.flat_way(last)
+    {
+      self.types.tick();
+      let under = self.reserve();
+      self.put(Some(out), at, Some(ty), None, ConstValKind::Unresolved);
+      let close = self.open_value(Some(out), false);
+      self.give_children(
+        close,
+        ConstValKind::Variant {
+          member,
+          index,
+          val: under,
+        },
+      );
+      ty = self.builder.intern_nullness(member, true);
+      out = under;
+    }
+    self.put(Some(out), at, Some(ty), None, ConstValKind::Unresolved);
+    Ok(out)
+  }
+
   /// The element of the list type `ty`.
   fn element(&self, ty: TyId) -> Option<TyId> {
     match self.builder.ty_shape(ty) {
@@ -1636,6 +1754,22 @@ impl Coercion<'_, '_, '_> {
     {
       kept.unfit = Some((mismatch, ty));
     }
+  }
+
+  /// Notes that a part of the value read on top is not known.
+  fn silent_read(&mut self) {
+    if let Some(kept) = self.top_read() {
+      kept.silent = true;
+    }
+  }
+
+  /// Whether `part` is the root of the frame on top, or what it holds once the unions over it were
+  /// taken off.
+  fn is_root(&self, part: PartCount) -> bool {
+    self
+      .frames
+      .last()
+      .is_some_and(|frame: &Frame| frame.out == Some(part.out))
   }
 
   /// Reads `part`, a part of a constant's value, against a type: makes its value there, and
@@ -1795,6 +1929,259 @@ impl Coercion<'_, '_, '_> {
         Ok(())
       }
     }
+  }
+
+  /// Whether `value`, a value of a union read against `ty`, a list type, stands for a list there as
+  /// it is: it is of what the lists hold, or of a member of that. Else what it holds is read, which
+  /// may be a list.
+  fn stands_alone(&mut self, value: ConstVal, ty: TyId) -> Result<bool, Count> {
+    let under = self.under_lists(ty);
+    let Some(own) = value.ty.filter(|_: &TyId| under != ty) else {
+      return Ok(false);
+    };
+    if self.same_type(own, under) {
+      return Ok(true);
+    }
+    if !self.is_union(under) {
+      return Ok(false);
+    }
+    let own = self.builder.intern_nullness(own, false);
+    let union = self.builder.intern_nullness(under, false);
+    let flat = self.flat(union).map_err(unbuilt_count)?;
+    Ok(self.types.flat_place(flat, own).is_some())
+  }
+
+  /// Reads `part`, whose value is `value`, not of the type it is read against, a union: at the root
+  /// of a frame its member is found, and anywhere else what the value's own reading there came to
+  /// is taken, its frame opened first when it was not read yet.
+  fn count_member(&mut self, part: PartCount, value: ConstVal) -> Result<(), Count> {
+    let PartCount {
+      val, ty, out, slot, ..
+    } = part;
+    if !self.is_root(part) {
+      let read = ValueRead { val, ty };
+      let Some(kept) = self.kept_read(read) else {
+        self
+          .counting
+          .push(Counted::Part(PartCount { paid: true, ..part }));
+        self.open(FrameKey::Value(read), true, None);
+        return Ok(());
+      };
+      return self.take_read(part, kept);
+    }
+    let union = self.builder.intern_nullness(ty, false);
+    if self
+      .union_base(union, part.leans)
+      .map_err(unbuilt_count)?
+      .is_none()
+    {
+      self.silent_read();
+      return Ok(());
+    }
+    let flat = self.flat(union).map_err(unbuilt_count)?;
+    let own = value
+      .ty
+      .map(|own: TyId| self.builder.intern_nullness(own, false));
+    let place = own.and_then(|own: TyId| self.types.flat_place(flat, own));
+    let member = match place {
+      Some(FlatPlace::Member(at)) => self.types.flat_members(flat).get(at as usize).copied(),
+      Some(FlatPlace::Union(at)) => self.types.flat_unions(flat).get(at as usize).copied(),
+      None => None,
+    };
+    if let Some(FlatMember { ty: member, way }) = member {
+      if let Some(kept) = self.top_read() {
+        kept.exact = true;
+      }
+      return self.of_member(part, value.at, member, way, Some(value));
+    }
+    if let ConstValKind::Variant { val, .. } = value.kind {
+      // One of another union is what it holds, asked from the first.
+      self.counting.push(Counted::Part(PartCount {
+        val,
+        paid: false,
+        ..part
+      }));
+      return Ok(());
+    }
+    debug_assert!(
+      slot.is_none() && self.const_value(out).is_some(),
+      "the root of a reading is no element, and its value is reserved"
+    );
+    self.counting.push(Counted::Members(MembersCount {
+      part,
+      next: 0,
+      fitting: Fitting::None,
+    }));
+    Ok(())
+  }
+
+  /// Makes `part`, a part of the value on top that is no root, what `kept`, its own reading against
+  /// a union, came to: its value, its rows, its identity, and what does not fit, ties or is not
+  /// known in it.
+  fn take_read(&mut self, part: PartCount, kept: KeptRead) -> Result<(), Count> {
+    let KeptRead {
+      count,
+      val,
+      levels,
+      unfit,
+      tie,
+      silent,
+      ..
+    } = kept;
+    if let Count::Past | Count::PastExpr | Count::Unbuilt(_) = count {
+      return Err(count);
+    }
+    let at = self
+      .const_value(part.val)
+      .map_or(Location::entire(0), |value: ConstVal| value.at);
+    let value = val.and_then(|val: u32| self.const_value(val));
+    self.share(Some(part.out), at, part.ty, value);
+    self.hold(
+      part.slot,
+      HeldSlot {
+        ident: value.and_then(|value: ConstVal| value.ident),
+        given: true,
+        open: false,
+      },
+    );
+    if let Some((mismatch, ty)) = unfit {
+      self.unfit_read(mismatch, ty);
+    }
+    if let Some(top) = self.top_read() {
+      top.tie = top.tie.or(tie);
+      top.silent |= silent;
+      if part.at_root {
+        top.levels = top.levels.saturating_add(levels);
+      }
+    }
+    Ok(())
+  }
+
+  /// Makes `part`, the root of the frame on top, a value of the member `member`, nullable, of its
+  /// union, whose last step is `way`: a value for each step down to it, at `at`, and `value` under
+  /// them.
+  fn of_member(
+    &mut self,
+    part: PartCount,
+    at: Location,
+    member: TyId,
+    way: u32,
+    value: Option<ConstVal>,
+  ) -> Result<(), Count> {
+    let steps = self.types.flat_steps(way);
+    if let Some(kept) = self.top_read() {
+      kept.levels = kept.levels.saturating_add(steps);
+    }
+    let inner = self.make_way(part.out, at, part.ty, Some(way))?;
+    let held = self.builder.intern_nullness(member, true);
+    self.share(Some(inner), at, held, value);
+    Ok(())
+  }
+
+  /// Asks what the value of `members` came to at the next member of its union, whose frame it opens
+  /// when it was not read there yet, and goes on; or, when each was asked, makes it a value of the
+  /// one it fits.
+  pub(super) fn count_members(&mut self, members: MembersCount) -> Result<(), Count> {
+    let MembersCount {
+      part,
+      next,
+      fitting,
+    } = members;
+    let PartCount { val, ty, .. } = part;
+    let Some(value) = self.const_value(val) else {
+      return Ok(());
+    };
+    let Some(FlatMember { ty: member, .. }) = self.member_at(ty, next).map_err(unbuilt_count)?
+    else {
+      return self.end_members(part, value, fitting);
+    };
+    if !self.charge(1) {
+      return Err(Count::Past);
+    }
+    let read = ValueRead {
+      val,
+      ty: self.builder.intern_nullness(member, true),
+    };
+    let Some(KeptRead {
+      count,
+      unfit,
+      lone,
+      silent,
+      ..
+    }) = self.kept_read(read)
+    else {
+      self.counting.push(Counted::Members(members));
+      self.open(FrameKey::Value(read), true, None);
+      return Ok(());
+    };
+    if let Count::Past | Count::PastExpr | Count::Unbuilt(_) = count {
+      return Err(count);
+    }
+    if silent {
+      // Each member would take what is not known.
+      self.silent_read();
+      return Ok(());
+    }
+    let fitting = if unfit.is_none() && !lone {
+      self.choices.also(fitting, next)
+    } else {
+      fitting
+    };
+    self.counting.push(Counted::Members(MembersCount {
+      part,
+      next: next.saturating_add(1),
+      fitting,
+    }));
+    Ok(())
+  }
+
+  /// Makes `part`, whose value is `value`, a value of the one member that `fitting` holds, as it
+  /// was read there; more than one is a tie, and none does not fit.
+  fn end_members(
+    &mut self,
+    part: PartCount,
+    value: ConstVal,
+    fitting: Fitting,
+  ) -> Result<(), Count> {
+    let PartCount { val, ty, .. } = part;
+    let first = match fitting {
+      Fitting::None => {
+        self.unfit_read(ConstMismatch::NoMember, ty);
+        return Ok(());
+      }
+      Fitting::More { first, .. } => {
+        if let Some(kept) = self.top_read() {
+          kept.tie = kept.tie.or(Some(Tie {
+            union: ty,
+            first,
+            exact: false,
+          }));
+        }
+        return Ok(());
+      }
+      Fitting::One(first) => first,
+    };
+    let Some(place) = self.choices.tied_at(first) else {
+      return Ok(());
+    };
+    let Some(FlatMember { ty: member, way }) = self.member_at(ty, place).map_err(unbuilt_count)?
+    else {
+      return Ok(());
+    };
+    let read = ValueRead {
+      val,
+      ty: self.builder.intern_nullness(member, true),
+    };
+    let kept = self.kept_read(read);
+    if let Some(KeptRead { tie: Some(tie), .. }) = kept
+      && let Some(top) = self.top_read()
+    {
+      top.tie = top.tie.or(Some(tie));
+    }
+    let made = kept
+      .and_then(|kept: KeptRead| kept.val)
+      .and_then(|val: u32| self.const_value(val));
+    self.of_member(part, value.at, member, way, made)
   }
 
   /// Schedules the parts `items` of `part`, a list's, a set's or a map's as `held` says, those at
