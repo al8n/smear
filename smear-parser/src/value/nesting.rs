@@ -1503,7 +1503,7 @@ fn keep<T: Nestable>(elements: &mut Vec<T, T::Alloc>, above: T::Children) {
 
 /// See [`Children::kept`].
 #[inline]
-fn kept<T: Nestable>(elements: &mut Vec<T, T::Alloc>) -> Option<T::Children> {
+fn kept<T: Nestable>(elements: &mut [T]) -> Option<T::Children> {
   elements.last_mut().and_then(T::relinked)
 }
 
