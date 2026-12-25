@@ -50,17 +50,18 @@
 use std::{collections::BTreeSet, path::PathBuf};
 
 use smear::{
-  lexer::graphqlx::syntactic::{SyntacticLexer, SyntacticToken},
+  lexer::{
+    graphqlx::syntactic::{SyntacticLexer, SyntacticToken},
+    tk::{Failure, Limits, ParserContext, parse::parse_with},
+  },
   parser::graphqlx::{
     GraphQLx,
     ast::Document,
     error::GraphqlxErrors,
-    syntactic::{GraphqlxLexer, document},
+    syntactic::{self, GraphqlxLexer, document},
   },
 };
-use tokora::{
-  Lexer as _, Parse as _, Parser, ParserContext, SimpleSpan, cache::DefaultCache, emitter::Verbose,
-};
+use tokora::{Lexer as _, SimpleSpan, emitter::Verbose};
 
 #[path = "support/span_extent.rs"]
 mod extent;
@@ -92,15 +93,7 @@ const RECOVERED_OWNER_FLOOR: usize = 12;
 
 /// Parses one source through the syntactic GraphQLx document root, fail-fast — the shipped wiring.
 fn parse(src: &str) -> Result<Document<&str>, GraphqlxErrors<&str>> {
-  Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    Document<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(document)
-  .parse_str(src)
+  syntactic::parse(document, src)
 }
 
 /// The recording emitter the invalid-corpus sweep runs under — the GraphQL twin explains the three
@@ -115,8 +108,8 @@ type RecoveringEmitter<'inp> = Verbose<GraphqlxErrors<&'inp str>, SimpleSpan, Gr
 type RecoveringCtx<'inp> = ParserContext<
   'inp,
   GraphqlxLexer<'inp, str>,
+  GraphqlxErrors<&'inp str>,
   RecoveringEmitter<'inp>,
-  DefaultCache<'inp, GraphqlxLexer<'inp, str>>,
   GraphQLx,
 >;
 
@@ -125,15 +118,15 @@ type RecoveringCtx<'inp> = ParserContext<
 /// An `Ok` here over a source [`parse`] rejects is the definition of a recovered parse: the two
 /// wirings differ in nothing but whether an emitted diagnostic becomes an `Err`.
 fn parse_recovering(src: &str) -> Result<Document<&str>, GraphqlxErrors<&str>> {
-  Parser::with_parser_and_context::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    Document<&str>,
-    RecoveringCtx<'_>,
-    _,
-    GraphQLx,
-  >(document, ParserContext::of(RecoveringEmitter::default()))
-  .parse_str(src)
+  parse_with::<RecoveringCtx<'_>, _>(
+    document,
+    src,
+    Default::default(),
+    RecoveringEmitter::default(),
+    Limits::DEFAULT,
+  )
+  .0
+  .map_err(Failure::into_error)
 }
 
 /// The outermost `const { … }` blocks of `src`, each its start and its end, read off the AST's

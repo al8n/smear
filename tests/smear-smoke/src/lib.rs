@@ -43,10 +43,7 @@
 //!
 //! [#81]: https://github.com/al8n/smear/issues/81
 
-use smear::{
-  lexer::tokora::{Lexer as _, Parse as _, Parser},
-  parser::graphql::syntactic as graphql_syntactic,
-};
+use smear::{lexer::tokora::Lexer as _, parser::graphql::syntactic as graphql_syntactic};
 
 /// `std` — the OS tier. Off, the crate is `no_std` and `thiserror` builds without its `std`
 /// feature, so the crate's `#[derive(thiserror::Error)]` types lose their
@@ -279,14 +276,9 @@ pub fn graphqlx_parser(
   smear::parser::graphqlx::ast::Document<&str>,
   smear::parser::graphqlx::error::GraphqlxErrors<&str>,
 > {
-  use smear::parser::graphqlx::{
-    GraphQLx, ast::Document, error::GraphqlxErrors, syntactic::GraphqlxLexer,
-  };
+  use smear::parser::graphqlx::{ast::Document, syntactic};
 
-  Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
-    Document::<&str>::graphqlx,
-  )
-  .parse_str(src)
+  syntactic::parse(Document::<&str>::graphqlx, src)
 }
 
 /// `analysis` — the GraphQLx analyzer: a one-file package analyzed, and its file's text read back

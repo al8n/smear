@@ -4164,27 +4164,18 @@ mod lossless {
     use smear::{
       lexer::{graphqlx::syntactic::SyntacticState, limits::SyntacticLimits},
       parser::graphqlx::{
-        GraphQLx,
         ast::Document,
         error::GraphqlxErrors,
-        syntactic::{GraphqlxLexer, document},
+        syntactic::{self, document},
       },
     };
-    use tokora::{Parse as _, Parser};
 
     for text in [
       "type A = T where T: B fragment<X<Y>>: Z",
       "type A = T where T: B fragment<X<Y>>: Z\nscalar S",
     ] {
-      let parsed: Result<Document<&str>, GraphqlxErrors<&str>> = Parser::with_parser::<
-        '_,
-        GraphqlxLexer<'_, str>,
-        Document<&str>,
-        GraphqlxErrors<&str>,
-        _,
-        GraphQLx,
-      >(document)
-      .parse_str_with_state(
+      let parsed: Result<Document<&str>, GraphqlxErrors<&str>> = syntactic::parse_with(
+        document,
         text,
         SyntacticState::new(SyntacticLimits::with_max_nesting_depth(1)),
       );
@@ -5929,22 +5920,12 @@ mod lossless {
   /// door is: its code, its primary span, and its message and help.
   fn syntactic_first_mixed(text: &str) -> Option<(String, Range<usize>, String)> {
     use smear::parser::graphqlx::{
-      GraphQLx,
       ast::Document,
       error::GraphqlxErrors,
-      syntactic::{GraphqlxLexer, document},
+      syntactic::{self, document},
     };
-    use tokora::{Parse as _, Parser};
 
-    let parsed: Result<Document<&str>, GraphqlxErrors<&str>> = Parser::with_parser::<
-      '_,
-      GraphqlxLexer<'_, str>,
-      Document<&str>,
-      GraphqlxErrors<&str>,
-      _,
-      GraphQLx,
-    >(document)
-    .parse_str(text);
+    let parsed: Result<Document<&str>, GraphqlxErrors<&str>> = syntactic::parse(document, text);
     let errors = parsed.err()?;
     let error = errors.iter().next()?;
     let span = error.primary().span();
@@ -5959,22 +5940,13 @@ mod lossless {
   /// [`syntactic_first_mixed`] reads the mixed one: its code and its primary span.
   fn syntactic_first_executable(text: &str) -> Option<(String, Range<usize>)> {
     use smear::parser::graphqlx::{
-      GraphQLx,
       ast::ExecutableDocument,
       error::GraphqlxErrors,
-      syntactic::{GraphqlxLexer, executable_document},
+      syntactic::{self, executable_document},
     };
-    use tokora::{Parse as _, Parser};
 
-    let parsed: Result<ExecutableDocument<&str>, GraphqlxErrors<&str>> = Parser::with_parser::<
-      '_,
-      GraphqlxLexer<'_, str>,
-      ExecutableDocument<&str>,
-      GraphqlxErrors<&str>,
-      _,
-      GraphQLx,
-    >(executable_document)
-    .parse_str(text);
+    let parsed: Result<ExecutableDocument<&str>, GraphqlxErrors<&str>> =
+      syntactic::parse(executable_document, text);
     let errors = parsed.err()?;
     let error = errors.iter().next()?;
     let span = error.primary().span();
@@ -7140,27 +7112,18 @@ mod lossless {
     use smear::{
       lexer::{graphqlx::syntactic::SyntacticState, limits::SyntacticLimits},
       parser::graphqlx::{
-        GraphQLx,
         ast::Document,
         error::GraphqlxErrors,
-        syntactic::{GraphqlxLexer, document},
+        syntactic::{self, document},
       },
     };
-    use tokora::{Parse as _, Parser};
 
     std::thread::scope(|scope| {
       std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn_scoped(scope, || {
-          let parsed: Result<Document<&str>, GraphqlxErrors<&str>> = Parser::with_parser::<
-            '_,
-            GraphqlxLexer<'_, str>,
-            Document<&str>,
-            GraphqlxErrors<&str>,
-            _,
-            GraphQLx,
-          >(document)
-          .parse_str_with_state(
+          let parsed: Result<Document<&str>, GraphqlxErrors<&str>> = syntactic::parse_with(
+            document,
             text,
             SyntacticState::new(SyntacticLimits::with_max_nesting_depth(ceiling)),
           );
@@ -7819,12 +7782,9 @@ mod lossless {
   #[test]
   fn a_constant_in_an_executable_document_is_refused_at_its_keyword() {
     use smear::parser::graphqlx::{
-      GraphQLx,
-      ast::ExecutableDocument,
       error::GraphqlxErrors,
-      syntactic::{GraphqlxLexer, executable_document},
+      syntactic::{self, executable_document},
     };
-    use tokora::{Parse as _, Parser};
 
     let text = "const X: i32 = 1";
     let errors: Vec<Range<usize>> = parse_executable_document(text)
@@ -7834,16 +7794,8 @@ mod lossless {
       .map(|diagnostic| diagnostic.span())
       .collect();
     assert_eq!(errors.first(), Some(&(0..5)), "{errors:?}");
-    let refused: GraphqlxErrors<&str> = Parser::with_parser::<
-      '_,
-      GraphqlxLexer<'_, str>,
-      ExecutableDocument<&str>,
-      GraphqlxErrors<&str>,
-      _,
-      GraphQLx,
-    >(executable_document)
-    .parse_str(text)
-    .expect_err("an executable document holds no constant");
+    let refused: GraphqlxErrors<&str> = syntactic::parse(executable_document, text)
+      .expect_err("an executable document holds no constant");
     let first = refused.iter().next().expect("one error");
     let span = first.primary().span().expect("a span");
     assert_eq!(span.start()..span.end(), 0..5);

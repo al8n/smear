@@ -96,22 +96,17 @@ use smear::{
   },
   parser::{
     graphqlx::{
-      GraphQLx,
-      ast::{ExecutableDocument, TypeSystemDocument},
-      error::GraphqlxErrors,
       kinds::SyntaxKind as K,
       lossless::{
         Parse, kind_map::token_kind, parse_document, parse_executable_document,
         parse_type_system_document,
       },
-      syntactic::{
-        GraphqlxLexer, definition::type_system_document, executable::executable_document,
-      },
+      syntactic::{self, definition::type_system_document, executable::executable_document},
     },
     lossless::KindSpace,
   },
 };
-use tokora::{Lexer as _, Parse as _, Parser};
+use tokora::Lexer as _;
 
 #[path = "support/graphqlx_padding.rs"]
 mod padding;
@@ -189,31 +184,13 @@ fn valid_corpus() -> Vec<(String, String)> {
 /// for end-of-input, and these are nonetheless whole-input productions because their repetition
 /// re-enters the entry dispatcher on trailing junk and fails there.
 fn syntactic_type_system_has_errors(src: &str) -> bool {
-  Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(type_system_document)
-  .parse_str(src)
-  .is_err()
+  syntactic::parse(type_system_document, src).is_err()
 }
 
 /// Does the **syntactic** executable-only root reject `src`? The twin of
 /// [`syntactic_type_system_has_errors`].
 fn syntactic_executable_has_errors(src: &str) -> bool {
-  Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(executable_document)
-  .parse_str(src)
-  .is_err()
+  syntactic::parse(executable_document, src).is_err()
 }
 
 /// The node pre-order of a parse as `(depth, kind)` — the tree's *shape*, with its bytes projected

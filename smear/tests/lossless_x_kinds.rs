@@ -387,6 +387,14 @@ const SOURCES_WITH_NO_KIND: &[(&str, &str)] = &[
   // ---- not a grammar production at all ----
   ("DefaultVec", "the AST's default container type parameter"),
   (
+    "Parse",
+    "`syntactic::parse`, which runs a production over a source and is none itself",
+  ),
+  (
+    "ParseWith",
+    "`syntactic::parse_with`, the same from a state of the lexer's",
+  ),
+  (
     "UseTreeComponents",
     "`UseTree`'s decomposition, the struct its `into_components` returns; not a production",
   ),

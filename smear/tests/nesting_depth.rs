@@ -109,22 +109,10 @@ fn the_syntactic_door_reports_at_the_ceiling_instead_of_descending() {
 #[cfg(feature = "graphqlx")]
 #[test]
 fn the_graphqlx_syntactic_door_reports_at_the_same_ceiling() {
-  use smear::{
-    lexer::tokora::{Parse as _, Parser},
-    parser::graphqlx::{
-      GraphQLx,
-      ast::Document,
-      error::GraphqlxErrors,
-      syntactic::{GraphqlxLexer, document},
-    },
-  };
+  use smear::parser::graphqlx::{syntactic as graphqlx_syntactic, syntactic::document};
 
   fn parse(src: &str) -> bool {
-    Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
-      document,
-    )
-    .parse_str(src)
-    .is_ok()
+    graphqlx_syntactic::parse(document, src).is_ok()
   }
 
   assert!(parse(&inline_fragments(DEEPEST_ACCEPTED)));
@@ -777,35 +765,35 @@ type GraphqlxRefusal = (
 /// emitter — [`graphql_recovering_refusal`]'s twin, which carries the reasoning.
 #[cfg(feature = "graphqlx")]
 fn graphqlx_recovering_refusal(src: &str, what: &str) -> GraphqlxRefusal {
-  use smear::parser::graphqlx::{
-    GraphQLx,
-    ast::Document,
-    error::{ErrorData, GraphqlxErrors},
-    syntactic::{GraphqlxLexer, document},
+  use smear::{
+    lexer::tk::{Failure, Limits, ParserContext, parse::parse_with},
+    parser::graphqlx::{
+      GraphQLx,
+      ast::Document,
+      error::{ErrorData, GraphqlxErrors},
+      syntactic::{GraphqlxLexer, document},
+    },
   };
-  use tokora::{
-    Parse as _, Parser, ParserContext, SimpleSpan, cache::DefaultCache, emitter::Verbose,
-  };
+  use tokora::{SimpleSpan, emitter::Verbose};
 
   type RecoveringEmitter<'inp> = Verbose<GraphqlxErrors<&'inp str>, SimpleSpan, GraphQLx>;
   type RecoveringCtx<'inp> = ParserContext<
     'inp,
     GraphqlxLexer<'inp, str>,
+    GraphqlxErrors<&'inp str>,
     RecoveringEmitter<'inp>,
-    DefaultCache<'inp, GraphqlxLexer<'inp, str>>,
     GraphQLx,
   >;
 
-  let parsed: Result<Document<&str>, GraphqlxErrors<&str>> =
-    Parser::with_parser_and_context::<
-      '_,
-      GraphqlxLexer<'_, str>,
-      Document<&str>,
-      RecoveringCtx<'_>,
-      _,
-      GraphQLx,
-    >(document, ParserContext::of(RecoveringEmitter::default()))
-    .parse_str(src);
+  let parsed: Result<Document<&str>, GraphqlxErrors<&str>> = parse_with::<RecoveringCtx<'_>, _>(
+    document,
+    src,
+    Default::default(),
+    RecoveringEmitter::default(),
+    Limits::DEFAULT,
+  )
+  .0
+  .map_err(Failure::into_error);
   let Err(errors) = parsed else {
     panic!(
       "{what}: the recovering parse returned a tree, so a fragment read members it never opened"
@@ -1153,9 +1141,8 @@ fn the_recovering_syntactic_door_refuses_a_bang_chain_at_its_first_brace() {
   use smear::{
     lexer::{
       graphqlx::syntactic::SyntacticTokenKind,
-      tokora::{
-        Parse as _, Parser, ParserContext, SimpleSpan, cache::DefaultCache, emitter::Verbose,
-      },
+      tk::{Failure, Limits, ParserContext, parse::parse_with},
+      tokora::{SimpleSpan, emitter::Verbose},
     },
     parser::graphqlx::{
       GraphQLx,
@@ -1171,24 +1158,23 @@ fn the_recovering_syntactic_door_refuses_a_bang_chain_at_its_first_brace() {
   type RecoveringCtx<'inp> = ParserContext<
     'inp,
     GraphqlxLexer<'inp, str>,
+    GraphqlxErrors<&'inp str>,
     RecoveringEmitter<'inp>,
-    DefaultCache<'inp, GraphqlxLexer<'inp, str>>,
     GraphQLx,
   >;
 
   /// Parses `src` through the document root with a recovering emitter at the default nesting
   /// ceiling, and asserts that what came back is the missing `{`, refused on `found` at `span`.
   fn assert_brace_refused(src: &str, span: SimpleSpan, found: SyntacticTokenKind, what: &str) {
-    let parsed: Result<Document<&str>, GraphqlxErrors<&str>> =
-      Parser::with_parser_and_context::<
-        '_,
-        GraphqlxLexer<'_, str>,
-        Document<&str>,
-        RecoveringCtx<'_>,
-        _,
-        GraphQLx,
-      >(document, ParserContext::of(RecoveringEmitter::default()))
-      .parse_str(src);
+    let parsed: Result<Document<&str>, GraphqlxErrors<&str>> = parse_with::<RecoveringCtx<'_>, _>(
+      document,
+      src,
+      Default::default(),
+      RecoveringEmitter::default(),
+      Limits::DEFAULT,
+    )
+    .0
+    .map_err(Failure::into_error);
     let errors = match parsed {
       Ok(_) => panic!("{what}: parsed to a document, so nothing refused the missing `{{`"),
       Err(errors) => errors,
@@ -1368,22 +1354,10 @@ fn syntactic_group_depth(document: &smear::parser::graphqlx::ast::Document<&str>
 #[cfg(feature = "graphqlx")]
 #[test]
 fn a_use_group_chain_is_refused_at_the_ceiling_and_returns() {
-  use smear::{
-    lexer::tokora::{Parse as _, Parser},
-    parser::graphqlx::{
-      GraphQLx,
-      ast::Document,
-      error::GraphqlxErrors,
-      syntactic::{GraphqlxLexer, document},
-    },
-  };
+  use smear::parser::graphqlx::{syntactic as graphqlx_syntactic, syntactic::document};
 
   fn parse(src: &str) -> bool {
-    Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
-      document,
-    )
-    .parse_str(src)
-    .is_ok()
+    graphqlx_syntactic::parse(document, src).is_ok()
   }
 
   // THE GUARD, AND IT MUST STAY FIRST.
@@ -1426,9 +1400,8 @@ fn a_use_group_chain_under_a_recovering_emitter_nests_no_deeper_than_the_ceiling
   use smear::{
     lexer::{
       graphqlx::syntactic::SyntacticTokenKind,
-      tokora::{
-        Parse as _, Parser, ParserContext, SimpleSpan, cache::DefaultCache, emitter::Verbose,
-      },
+      tk::{Failure, Limits, ParserContext, parse::parse_with},
+      tokora::{SimpleSpan, emitter::Verbose},
     },
     parser::graphqlx::{
       GraphQLx,
@@ -1442,21 +1415,21 @@ fn a_use_group_chain_under_a_recovering_emitter_nests_no_deeper_than_the_ceiling
   type RecoveringCtx<'inp> = ParserContext<
     'inp,
     GraphqlxLexer<'inp, str>,
+    GraphqlxErrors<&'inp str>,
     RecoveringEmitter<'inp>,
-    DefaultCache<'inp, GraphqlxLexer<'inp, str>>,
     GraphQLx,
   >;
 
   fn recovering(src: &str) -> Result<Document<&str>, GraphqlxErrors<&str>> {
-    Parser::with_parser_and_context::<
-      '_,
-      GraphqlxLexer<'_, str>,
-      Document<&str>,
-      RecoveringCtx<'_>,
-      _,
-      GraphQLx,
-    >(document, ParserContext::of(RecoveringEmitter::default()))
-    .parse_str(src)
+    parse_with::<RecoveringCtx<'_>, _>(
+      document,
+      src,
+      Default::default(),
+      RecoveringEmitter::default(),
+      Limits::DEFAULT,
+    )
+    .0
+    .map_err(Failure::into_error)
   }
 
   /// A refusal, or a tree whose groups stop at the ceiling.
@@ -1582,15 +1555,7 @@ fn the_lossless_door_refuses_a_use_group_chain_at_the_ceiling_and_returns() {
 #[cfg(feature = "graphqlx")]
 #[test]
 fn a_flat_use_chain_costs_no_depth() {
-  use smear::{
-    lexer::tokora::{Parse as _, Parser},
-    parser::graphqlx::{
-      GraphQLx,
-      ast::Document,
-      error::GraphqlxErrors,
-      syntactic::{GraphqlxLexer, document},
-    },
-  };
+  use smear::parser::graphqlx::{syntactic as graphqlx_syntactic, syntactic::document};
 
   const WIDTH: usize = 100_000;
   let wide = format!(
@@ -1607,15 +1572,7 @@ fn a_flat_use_chain_costs_no_depth() {
 
   for src in [&wide, &long] {
     assert!(
-      Parser::with_parser::<
-        GraphqlxLexer<'_, str>,
-        Document<&str>,
-        GraphqlxErrors<&str>,
-        _,
-        GraphQLx,
-      >(document,)
-      .parse_str(src)
-      .is_ok(),
+      graphqlx_syntactic::parse::<str, _>(document, src).is_ok(),
       "the syntactic door must accept {} bytes of width",
       src.len()
     );
@@ -1732,14 +1689,11 @@ fn a_use_group_chain_at_twice_the_ceiling_returns_on_the_default_thread() {
     lexer::{
       graphqlx::syntactic::SyntacticState,
       limits::{LosslessLimits, SyntacticLimits},
-      tokora::{Parse as _, Parser},
     },
     parser::graphqlx::{
-      GraphQLx,
-      ast::Document,
-      error::GraphqlxErrors,
       lossless::{parse_document, parse_document_with_limits},
-      syntactic::{GraphqlxLexer, document},
+      syntactic as graphqlx_syntactic,
+      syntactic::document,
     },
   };
 
@@ -1747,11 +1701,7 @@ fn a_use_group_chain_at_twice_the_ceiling_returns_on_the_default_thread() {
   const CELL: &str = "a_use_group_chain_at_twice_the_ceiling_returns_on_the_default_thread";
 
   fn syntactic(src: &str, limits: SyntacticLimits) -> bool {
-    Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
-      document,
-    )
-    .parse_str_with_state(src, SyntacticState::new(limits))
-    .is_ok()
+    graphqlx_syntactic::parse_with(document, src, SyntacticState::new(limits)).is_ok()
   }
 
   // THE CHILD: this cell re-executed by `run_child`, after the parent's guard has passed. It runs
@@ -1859,22 +1809,10 @@ fn syntactic_mod_depth(document: &smear::parser::graphqlx::ast::Document<&str>) 
 #[cfg(feature = "graphqlx")]
 #[test]
 fn a_mod_chain_is_refused_at_the_ceiling_and_returns() {
-  use smear::{
-    lexer::tokora::{Parse as _, Parser},
-    parser::graphqlx::{
-      GraphQLx,
-      ast::Document,
-      error::GraphqlxErrors,
-      syntactic::{GraphqlxLexer, document},
-    },
-  };
+  use smear::parser::graphqlx::{syntactic as graphqlx_syntactic, syntactic::document};
 
   fn parse(src: &str) -> bool {
-    Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
-      document,
-    )
-    .parse_str(src)
-    .is_ok()
+    graphqlx_syntactic::parse(document, src).is_ok()
   }
 
   // THE GUARD, AND IT MUST STAY FIRST.
@@ -1924,9 +1862,8 @@ fn a_mod_chain_under_a_recovering_emitter_nests_no_deeper_than_the_ceiling() {
   use smear::{
     lexer::{
       graphqlx::syntactic::SyntacticTokenKind,
-      tokora::{
-        Parse as _, Parser, ParserContext, SimpleSpan, cache::DefaultCache, emitter::Verbose,
-      },
+      tk::{Failure, Limits, ParserContext, parse::parse_with},
+      tokora::{SimpleSpan, emitter::Verbose},
     },
     parser::graphqlx::{
       GraphQLx,
@@ -1940,21 +1877,21 @@ fn a_mod_chain_under_a_recovering_emitter_nests_no_deeper_than_the_ceiling() {
   type RecoveringCtx<'inp> = ParserContext<
     'inp,
     GraphqlxLexer<'inp, str>,
+    GraphqlxErrors<&'inp str>,
     RecoveringEmitter<'inp>,
-    DefaultCache<'inp, GraphqlxLexer<'inp, str>>,
     GraphQLx,
   >;
 
   fn recovering(src: &str) -> Result<Document<&str>, GraphqlxErrors<&str>> {
-    Parser::with_parser_and_context::<
-      '_,
-      GraphqlxLexer<'_, str>,
-      Document<&str>,
-      RecoveringCtx<'_>,
-      _,
-      GraphQLx,
-    >(document, ParserContext::of(RecoveringEmitter::default()))
-    .parse_str(src)
+    parse_with::<RecoveringCtx<'_>, _>(
+      document,
+      src,
+      Default::default(),
+      RecoveringEmitter::default(),
+      Limits::DEFAULT,
+    )
+    .0
+    .map_err(Failure::into_error)
   }
 
   /// A refusal, or a tree whose modules stop at the ceiling.
@@ -2056,13 +1993,11 @@ fn a_schema_missing_its_brace_in_a_module_chain_is_refused_in_the_first_module()
   use smear::{
     lexer::{
       graphqlx::syntactic::SyntacticTokenKind,
-      tokora::{
-        Parse as _, Parser, ParserContext, SimpleSpan, cache::DefaultCache, emitter::Verbose,
-      },
+      tk::{Failure, Limits, ParserContext, parse::parse_with},
+      tokora::{SimpleSpan, emitter::Verbose},
     },
     parser::graphqlx::{
       GraphQLx,
-      ast::Document,
       error::{ErrorData, Expectation, GraphqlxErrors},
       syntactic::{GraphqlxLexer, document},
     },
@@ -2072,8 +2007,8 @@ fn a_schema_missing_its_brace_in_a_module_chain_is_refused_in_the_first_module()
   type RecoveringCtx<'inp> = ParserContext<
     'inp,
     GraphqlxLexer<'inp, str>,
+    GraphqlxErrors<&'inp str>,
     RecoveringEmitter<'inp>,
-    DefaultCache<'inp, GraphqlxLexer<'inp, str>>,
     GraphQLx,
   >;
 
@@ -2081,15 +2016,15 @@ fn a_schema_missing_its_brace_in_a_module_chain_is_refused_in_the_first_module()
   for count in [MAX_NESTING_DEPTH, MAX_NESTING_DEPTH + 1, BRACELESS_CHAIN] {
     let src = braceless_schema_mods(count);
     let query = src.find("query").expect("the chain holds a schema");
-    let parsed = Parser::with_parser_and_context::<
-      '_,
-      GraphqlxLexer<'_, str>,
-      Document<&str>,
-      RecoveringCtx<'_>,
-      _,
-      GraphQLx,
-    >(document, ParserContext::of(RecoveringEmitter::default()))
-    .parse_str(&src);
+    let parsed = parse_with::<RecoveringCtx<'_>, _>(
+      document,
+      &src,
+      Default::default(),
+      RecoveringEmitter::default(),
+      Limits::DEFAULT,
+    )
+    .0
+    .map_err(Failure::into_error);
     let errors = match parsed {
       Err(errors) => errors,
       Ok(parsed) => panic!(
@@ -2229,15 +2164,7 @@ fn the_lossless_door_refuses_a_mod_chain_at_the_ceiling_and_returns() {
 #[cfg(feature = "graphqlx")]
 #[test]
 fn a_flat_mod_body_costs_no_depth() {
-  use smear::{
-    lexer::tokora::{Parse as _, Parser},
-    parser::graphqlx::{
-      GraphQLx,
-      ast::Document,
-      error::GraphqlxErrors,
-      syntactic::{GraphqlxLexer, document},
-    },
-  };
+  use smear::parser::graphqlx::{syntactic as graphqlx_syntactic, syntactic::document};
 
   const WIDTH: usize = 100_000;
   let wide = format!(
@@ -2249,11 +2176,7 @@ fn a_flat_mod_body_costs_no_depth() {
   );
 
   assert!(
-    Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
-      document,
-    )
-    .parse_str(&wide)
-    .is_ok(),
+    graphqlx_syntactic::parse::<str, _>(document, &wide).is_ok(),
     "the syntactic door must accept {} bytes of width",
     wide.len()
   );
@@ -2287,14 +2210,11 @@ fn a_mod_chain_at_twice_the_ceiling_returns_on_the_default_thread() {
     lexer::{
       graphqlx::syntactic::SyntacticState,
       limits::{LosslessLimits, SyntacticLimits},
-      tokora::{Parse as _, Parser},
     },
     parser::graphqlx::{
-      GraphQLx,
-      ast::Document,
-      error::GraphqlxErrors,
       lossless::{parse_document, parse_document_with_limits},
-      syntactic::{GraphqlxLexer, document},
+      syntactic as graphqlx_syntactic,
+      syntactic::document,
     },
   };
 
@@ -2302,11 +2222,7 @@ fn a_mod_chain_at_twice_the_ceiling_returns_on_the_default_thread() {
   const CELL: &str = "a_mod_chain_at_twice_the_ceiling_returns_on_the_default_thread";
 
   fn syntactic(src: &str, limits: SyntacticLimits) -> bool {
-    Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
-      document,
-    )
-    .parse_str_with_state(src, SyntacticState::new(limits))
-    .is_ok()
+    graphqlx_syntactic::parse_with(document, src, SyntacticState::new(limits)).is_ok()
   }
 
   // THE CHILD: this cell re-executed by `run_child`, after the parent's guard has passed. It runs
@@ -2399,25 +2315,18 @@ fn a_typed_chain_at_twice_the_ceiling_returns(cell: &str, chain: fn(usize) -> St
     lexer::{
       graphqlx::syntactic::SyntacticState,
       limits::{LosslessLimits, SyntacticLimits},
-      tokora::{Parse as _, Parser},
     },
     parser::graphqlx::{
-      GraphQLx,
-      ast::Document,
-      error::GraphqlxErrors,
       lossless::{parse_document, parse_document_with_limits},
-      syntactic::{GraphqlxLexer, document},
+      syntactic as graphqlx_syntactic,
+      syntactic::document,
     },
   };
 
   const TWICE: usize = MAX_NESTING_DEPTH * 2;
 
   fn syntactic(src: &str, limits: SyntacticLimits) -> bool {
-    Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
-      document,
-    )
-    .parse_str_with_state(src, SyntacticState::new(limits))
-    .is_ok()
+    graphqlx_syntactic::parse_with(document, src, SyntacticState::new(limits)).is_ok()
   }
 
   // THE CHILD: the cell re-executed by `run_child`, after the parent's guard has passed.
@@ -2629,23 +2538,11 @@ fn the_childs_block_cycle() -> Option<BlockCycle> {
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
 fn graphqlx_syntactic_accepts(src: &str, limits: smear::lexer::limits::SyntacticLimits) -> bool {
   use smear::{
-    lexer::{
-      graphqlx::syntactic::SyntacticState,
-      tokora::{Parse as _, Parser},
-    },
-    parser::graphqlx::{
-      GraphQLx,
-      ast::Document,
-      error::GraphqlxErrors,
-      syntactic::{GraphqlxLexer, document},
-    },
+    lexer::graphqlx::syntactic::SyntacticState,
+    parser::graphqlx::{syntactic as graphqlx_syntactic, syntactic::document},
   };
 
-  Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
-    document,
-  )
-  .parse_str_with_state(src, SyntacticState::new(limits))
-  .is_ok()
+  graphqlx_syntactic::parse_with(document, src, SyntacticState::new(limits)).is_ok()
 }
 
 /// A chain through each cycle inside a `const { … }` block at **twice** the default ceiling returns
@@ -3348,23 +3245,12 @@ fn recorded_worst_graphqlx_boundary() -> usize {
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
 #[test]
 fn a_default_nests_under_the_budget_its_item_leaves() {
-  use smear::{
-    lexer::tokora::{Parse as _, Parser},
-    parser::graphqlx::{
-      GraphQLx,
-      ast::Document,
-      error::GraphqlxErrors,
-      lossless::parse_document,
-      syntactic::{GraphqlxLexer, document},
-    },
+  use smear::parser::graphqlx::{
+    lossless::parse_document, syntactic as graphqlx_syntactic, syntactic::document,
   };
 
   fn syntactic(src: &str) -> bool {
-    Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
-      document,
-    )
-    .parse_str(src)
-    .is_ok()
+    graphqlx_syntactic::parse(document, src).is_ok()
   }
 
   // Each position: what stands in front of the chain, the token innermost, what stands after it,

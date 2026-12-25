@@ -9,13 +9,8 @@ use smear::{
     SourceId, SourceText, Tier, analyze,
   },
   diagnostic::{Code, Diagnose, Location},
-  lexer::tokora::{Parse as _, Parser, SimpleSpan},
-  parser::graphqlx::{
-    GraphQLx,
-    ast::TypeSystemDocument,
-    error::GraphqlxErrors,
-    syntactic::{GraphqlxLexer, type_system_document},
-  },
+  lexer::tokora::SimpleSpan,
+  parser::graphqlx::syntactic::{self, type_system_document},
 };
 
 /// A file that parses.
@@ -333,16 +328,8 @@ fn reported(diagnostic: &dyn Diagnose) -> Reported {
 
 /// Every syntax error the GraphQLx parser itself reports for `text`, sorted.
 fn parser_errors(text: &str) -> Vec<Reported> {
-  let errors = Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(type_system_document)
-  .parse_str(text)
-  .expect_err("the fixture does not parse");
+  let errors =
+    syntactic::parse(type_system_document, text).expect_err("the fixture does not parse");
   let mut errors: Vec<Reported> = errors
     .iter()
     .map(|error| reported(error))

@@ -593,17 +593,10 @@ mod graphql {
 #[cfg(feature = "graphqlx")]
 mod graphqlx {
   use smear::{
-    lexer::{
-      SyntaxErrorKind,
-      graphqlx::syntactic::SyntacticState,
-      limits::SyntacticLimits,
-      tokora::{Parse as _, Parser},
-    },
+    lexer::{SyntaxErrorKind, graphqlx::syntactic::SyntacticState, limits::SyntacticLimits},
     parser::graphqlx::{
-      GraphQLx,
-      ast::Document,
       error::{ErrorData, GraphqlxError, GraphqlxErrors},
-      syntactic::{GraphqlxLexer, document},
+      syntactic::{self, document},
     },
   };
   use tokora::error::MaybeTerminal;
@@ -612,15 +605,8 @@ mod graphqlx {
 
   /// Every refusal the syntactic document door reports for `src`.
   fn refusals(src: &str, limits: SyntacticLimits) -> GraphqlxErrors<&str> {
-    Parser::with_parser::<
-      GraphqlxLexer<'_, str>,
-      Document<&str>,
-      GraphqlxErrors<&str>,
-      _,
-      GraphQLx,
-    >(document)
-    .parse_str_with_state(src, SyntacticState::new(limits))
-    .expect_err("the fixture does not parse")
+    syntactic::parse_with(document, src, SyntacticState::new(limits))
+      .expect_err("the fixture does not parse")
   }
 
   /// The first refusal, at the default ceilings.
@@ -633,18 +619,11 @@ mod graphqlx {
 
   /// The first refusal over a byte source.
   fn refuse_bytes(src: &[u8]) -> GraphqlxError<&[u8]> {
-    Parser::with_parser::<
-      GraphqlxLexer<'_, [u8]>,
-      Document<&[u8]>,
-      GraphqlxErrors<&[u8]>,
-      _,
-      GraphQLx,
-    >(document)
-    .parse(src)
-    .expect_err("the fixture does not parse")
-    .into_iter()
-    .next()
-    .expect("a refused parse reports an error")
+    syntactic::parse::<[u8], _>(document, src)
+      .expect_err("the fixture does not parse")
+      .into_iter()
+      .next()
+      .expect("a refused parse reports an error")
   }
 
   /// Every kind a GraphQLx document can be refused with, from a real input through the syntactic

@@ -219,15 +219,7 @@ extend type User<String> { displayName: String }
 
   #[cfg(feature = "parser")]
   mod parse {
-    use smear::{
-      lexer::tokora::{Parse as _, Parser},
-      parser::graphqlx::{
-        GraphQLx,
-        ast::Document,
-        error::GraphqlxErrors,
-        syntactic::{GraphqlxLexer, document},
-      },
-    };
+    use smear::parser::graphqlx::syntactic::{self, document};
 
     use super::DOC;
 
@@ -236,15 +228,7 @@ extend type User<String> { displayName: String }
     macro_rules! outline {
       ($source:ty) => {{
         let owned = <$source as crate::Make>::make(DOC);
-        let parsed = Parser::with_parser::<
-          GraphqlxLexer<'_, $source>,
-          Document<$source>,
-          GraphqlxErrors<$source>,
-          _,
-          GraphQLx,
-        >(document)
-        .parse(&owned)
-        .expect("the document parses");
+        let parsed = syntactic::parse::<$source, _>(document, &owned).expect("the document parses");
         (
           parsed.span().start(),
           parsed.span().end(),
@@ -255,15 +239,7 @@ extend type User<String> { displayName: String }
 
     #[test]
     fn the_four_texts_parse_like_str() {
-      let parsed = Parser::with_parser::<
-        GraphqlxLexer<'_, str>,
-        Document<&str>,
-        GraphqlxErrors<&str>,
-        _,
-        GraphQLx,
-      >(document)
-      .parse_str(DOC)
-      .expect("the document parses");
+      let parsed = syntactic::parse(document, DOC).expect("the document parses");
       let want = (
         parsed.span().start(),
         parsed.span().end(),

@@ -81,7 +81,9 @@ use smear::{
   lexer::{
     graphql::syntactic as graphql_lexer,
     graphqlx::syntactic as graphqlx_lexer,
-    tokora::{Parse as _, Parser, lexer::Lexer as _, utils::IntoComponents as _},
+    tokora::{
+      FatalContext, InputRef, Parse as _, Parser, lexer::Lexer as _, utils::IntoComponents as _,
+    },
   },
   parser::{
     graphql::{
@@ -415,16 +417,36 @@ pub fn parse_graphqlx_sdl(sdl: &str) -> GraphqlxTypeSystemDocument<&str> {
 
 /// `source` through GraphQLx's syntactic parser, at its executable root, for which that dialect's
 /// layer has no door.
+///
+/// A comparison builds its base with this file too. So `parse` is the dialect's own, which the glob
+/// brings into the innermost scope, or, in a tree from before that one, the function below.
 pub fn parse_graphqlx_executable_document(source: &str) -> GraphqlxExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlxLexer<'_, str>,
-    GraphqlxExecutableDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(graphqlx_executable_document)
+  #[allow(unused_imports)]
+  use graphqlx::syntactic::*;
+
+  parse(graphqlx_executable_document, source).unwrap_or_else(|errors| {
+    panic!("a perf corpus document does not parse as GraphQLx: {errors:?}")
+  })
+}
+
+/// Runs `production` over `source` through the input that tokora's `next` replaces.
+#[allow(dead_code)]
+fn parse<'inp, T>(
+  production: impl for<'c> FnMut(
+    &mut InputRef<
+      'inp,
+      'c,
+      GraphqlxLexer<'inp, str>,
+      FatalContext<'inp, GraphqlxLexer<'inp, str>, GraphqlxErrors<&'inp str>, GraphQLx>,
+      GraphQLx,
+    >,
+  ) -> Result<T, GraphqlxErrors<&'inp str>>,
+  source: &'inp str,
+) -> Result<T, GraphqlxErrors<&'inp str>> {
+  Parser::with_parser::<'inp, GraphqlxLexer<'inp, str>, T, GraphqlxErrors<&'inp str>, _, GraphQLx>(
+    production,
+  )
   .parse_str(source)
-  .unwrap_or_else(|errors| panic!("a perf corpus document does not parse as GraphQLx: {errors:?}"))
 }
 
 // ---------------------------------------------------------------------------------------------

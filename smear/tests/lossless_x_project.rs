@@ -66,7 +66,6 @@ use std::{
 use rowan::{GreenNodeBuilder, Language};
 use smear::parser::{
   graphqlx::{
-    GraphQLx,
     ast::{Document, ExecutableDocument, TypeSystemDocument, TypeSystemItem},
     error::GraphqlxErrors,
     kinds::{GraphQLxLang, SyntaxKind as K},
@@ -80,14 +79,13 @@ use smear::parser::{
       project_executable_document, project_executable_document_recovered,
       project_type_system_document, project_type_system_document_recovered, verify_parse,
     },
-    syntactic::{GraphqlxLexer, document, executable_document, type_system_document},
+    syntactic::{self, document, executable_document, type_system_document},
   },
   lossless::{
     ast::CastNode,
     project::{MissingChild, UnexpectedChild},
   },
 };
-use tokora::{Parse as _, Parser};
 
 // The span-extent support module, shared with `syntactic_x_span_extent.rs`. This gate reads only
 // its alphabet, its injector and its `Debug` walk — the four-part checker and the discriminating
@@ -152,41 +150,17 @@ const OWNER_FLOOR: usize = 91;
 /// The syntactic oracle: the shipped, fail-fast document root, exactly as `lossless_x_parity.rs`
 /// and `syntactic_x_span_extent.rs` drive it.
 fn oracle(src: &str) -> Result<Document<&str>, GraphqlxErrors<&str>> {
-  Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    Document<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(document)
-  .parse_str(src)
+  syntactic::parse(document, src)
 }
 
 /// The syntactic oracle for the executable-only root.
 fn executable_oracle(src: &str) -> Result<ExecutableDocument<&str>, GraphqlxErrors<&str>> {
-  Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(executable_document)
-  .parse_str(src)
+  syntactic::parse(executable_document, src)
 }
 
 /// The syntactic oracle for the SDL-only root.
 fn type_system_oracle(src: &str) -> Result<TypeSystemDocument<&str>, GraphqlxErrors<&str>> {
-  Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(type_system_document)
-  .parse_str(src)
+  syntactic::parse(type_system_document, src)
 }
 
 fn corpus(prefix: &str) -> Vec<(String, String)> {
