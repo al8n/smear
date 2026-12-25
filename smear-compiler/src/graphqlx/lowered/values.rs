@@ -21,7 +21,7 @@
 use core::{
   fmt::{self, Write as _},
   iter,
-  ops::Range,
+  ops::{ControlFlow, Range},
   slice,
 };
 use std::{
@@ -33,15 +33,17 @@ use std::{
 };
 
 use smear_lexer::{
-  decode_string_value_to_string,
+  SyntaxErrorKind, decode_string_value_to_string,
   graphqlx::{LitFloat, LitInt},
+  limits::SyntacticLimits,
 };
 use smear_parser::graphqlx::{
-  Syntactic,
+  Rejected, Report, Syntactic,
   ast::{
     ConstInputValue, PathRoot, TypeDefinition, TypeSystemDefinition, TypeSystemDocument,
     TypeSystemItem,
   },
+  error::GraphqlxError,
 };
 use tokora::{SimpleSpan, diagnostic::Location, span::AsSpan as _, utils::IntoComponents as _};
 
@@ -79,6 +81,34 @@ const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 /// What precedes a literal's text in the document that it is read in.
 const BEFORE: &str = "input P { v: P = ";
 
+/// Counts name comparisons while indexing and searching members in tests; empty outside them.
+#[derive(Default)]
+struct NameCounter {
+  /// Number of comparisons performed so far.
+  #[cfg(test)]
+  comparisons: u64,
+}
+
+impl NameCounter {
+  /// Compares `left` and `right`, recording the comparison in tests.
+  fn cmp(&mut self, left: &str, right: &str) -> core::cmp::Ordering {
+    #[cfg(test)]
+    {
+      self.comparisons = self.comparisons.saturating_add(1);
+    }
+    left.cmp(right)
+  }
+}
+
+/// An input field or an enum value with its name, kept sorted by name inside each definition.
+#[derive(Clone, Copy)]
+struct NamedMember<'a> {
+  /// The member's name.
+  name: &'a str,
+  /// The member.
+  id: MemberId,
+}
+
 /// What a writer remembers of the defaults it met.
 #[derive(Default)]
 pub(super) struct Defaults<'a> {
@@ -89,6 +119,12 @@ pub(super) struct Defaults<'a> {
   /// What each other default was read as. Its text is each instantiation's own, and is not
   /// remembered.
   read: BTreeMap<ValueId, Vec<Node<'a>>>,
+  /// The input fields of each input object, and the values of each enum, sorted by name the first
+  /// time a literal asks of that definition.
+  members: BTreeMap<DefId, Vec<NamedMember<'a>>>,
+  /// Name comparisons made while indexing and searching `members`.
+  #[cfg(test)]
+  pub(super) comparisons: u64,
 }
 
 /// Why a default was not written.
@@ -97,6 +133,8 @@ enum Stop {
   Full,
   /// It was refused, and said.
   Refused,
+  /// It nests deeper than `Lowering::with_max_nesting_depth` admits, which is to be said.
+  TooDeep,
   /// GraphQL has not the same value in the same words, for this reason, which is to be said.
   Untold(Why),
 }
@@ -248,19 +286,61 @@ fn spelled<'a>(text: &'a str, span: &SimpleSpan) -> Option<&'a str> {
   text.get(start..span.end().checked_sub(BEFORE.len())?)
 }
 
-/// The parts of the literal `text`: `None` when GraphQL has no such literal, a number with a suffix
-/// or a set among others, and when an object in it has one field twice, which GraphQL refuses.
+/// Why reading a literal's text again yielded no tree.
+enum UnreadLiteral {
+  /// GraphQL has no such literal, or an object repeats a field.
+  Spelling,
+  /// The literal nests deeper than `Lowering::with_max_nesting_depth` admits.
+  TooDeep,
+}
+
+/// Notes whether a syntactic parse stopped at the nesting-depth ceiling.
+#[derive(Default)]
+struct DepthSink {
+  /// Whether any error lent by the parser was a nesting or resource limit stop.
+  too_deep: bool,
+}
+
+impl<S> Report<GraphqlxError<S>> for DepthSink {
+  fn error(&mut self, error: &GraphqlxError<S>) -> ControlFlow<()> {
+    if matches!(
+      error.kind(),
+      SyntaxErrorKind::NestingLimit | SyntaxErrorKind::ResourceLimit
+    ) {
+      self.too_deep = true;
+    }
+    ControlFlow::Continue(())
+  }
+}
+
+/// The parts of the literal `text`: `Err(UnreadLiteral::TooDeep)` when it nests deeper than
+/// `max_nesting_depth` admits, and `Err(UnreadLiteral::Spelling)` when GraphQL has no such
+/// literal, a number with a suffix or a set among others, or when an object in it has one field
+/// twice, which GraphQL refuses.
 ///
-/// The text is read inside a document of its own, under the parser's default limits, by the parser
-/// that read it first. One definition of one field with a default and no directive is what proves
-/// that the text is one value and nothing else.
-fn read(text: &str) -> Option<Vec<Node<'_>>> {
+/// The text is read inside a document of its own, under `max_nesting_depth`, by the parser that
+/// read it first. One definition of one field with a default and no directive is what proves that
+/// the text is one value and nothing else.
+fn read(text: &str, max_nesting_depth: usize) -> Result<Vec<Node<'_>>, UnreadLiteral> {
   let probe = format!("{BEFORE}{text} }}");
-  let document: TypeSystemDocument<&str> = Syntactic::new()
-    .type_system_document(probe.as_str(), &mut ())
-    .ok()?
-    .into_components()
-    .document;
+  let mut sink = DepthSink::default();
+  let document: TypeSystemDocument<&str> =
+    Syntactic::with_limits(SyntacticLimits::with_max_nesting_depth(max_nesting_depth))
+      .type_system_document(probe.as_str(), &mut sink)
+      .map_err(|_: Rejected| {
+        if sink.too_deep {
+          UnreadLiteral::TooDeep
+        } else {
+          UnreadLiteral::Spelling
+        }
+      })?
+      .into_components()
+      .document;
+  nodes_of(text, &document).ok_or(UnreadLiteral::Spelling)
+}
+
+/// Walks the single default value in `document`, slicing spellings back out of `text`.
+fn nodes_of<'a>(text: &'a str, document: &TypeSystemDocument<&str>) -> Option<Vec<Node<'a>>> {
   let [TypeSystemItem::Definition(described)] = document.definitions() else {
     return None;
   };
@@ -444,6 +524,15 @@ enum Holds {
   Kept,
 }
 
+/// Text and mark lengths saved before writing a default, so a refusal truncates both cleanly.
+#[derive(Clone, Copy)]
+struct Checkpoint {
+  /// Text length before ` = `.
+  text: usize,
+  /// Mark count before ` = `.
+  marks: usize,
+}
+
 impl<'a> Writer<'_, 'a> {
   /// Adds ` = ` and the default of the member `id`, when it has one. The type of the row `within`
   /// has the member, with the type `used` there. A default that is refused is reported, and
@@ -457,24 +546,66 @@ impl<'a> Writer<'_, 'a> {
     if let Some(None) = self.defaults.written.get(&value) {
       return Ok(());
     }
-    let (start, marks) = (self.text.len(), self.marks.len());
+    let saved = Checkpoint {
+      text: self.text.len(),
+      marks: self.marks.len(),
+    };
     self.push(" = ")?;
     let default = Stated {
       member,
       at: model.value(value).location(),
     };
     self.mark(default.at);
-    let told = if model.ty(model.type_expr(written).ty()).is_closed() {
-      self.closed_default(default, value)
+    let closed = model.ty(model.type_expr(written).ty()).is_closed();
+    let (open_within, told) = if closed {
+      (None, self.closed_default(default, value))
     } else {
-      self.open_default(default, value, within, used)
+      (
+        Some(within),
+        self.open_default(default, value, within, used),
+      )
     };
+    self.settle_default(default, value, open_within, saved, told)
+  }
+
+  /// Finishes writing `default`: leaves it as written on `Ok`, stops on `Full`, and truncates and
+  /// records it as refused on any other stop, reporting a `TooDeep` or `Untold` if one reaches
+  /// here (`within` is `None` for closed defaults and `Some(row)` for open defaults).
+  fn settle_default(
+    &mut self,
+    default: Stated<'a>,
+    value: ValueId,
+    within: Option<RowId>,
+    saved: Checkpoint,
+    told: Told,
+  ) -> Written {
     match told {
       Ok(()) => Ok(()),
       Err(Stop::Full) => Err(Full),
-      Err(Stop::Refused | Stop::Untold(_)) => {
-        self.text.truncate(start);
-        self.marks.truncate(marks);
+      Err(Stop::Refused) => {
+        self.text.truncate(saved.text);
+        self.marks.truncate(saved.marks);
+        self.defaults.written.insert(value, None);
+        Ok(())
+      }
+      Err(Stop::TooDeep) => {
+        let _ = self.too_deep(default, value);
+        self.text.truncate(saved.text);
+        self.marks.truncate(saved.marks);
+        self.defaults.written.insert(value, None);
+        Ok(())
+      }
+      Err(Stop::Untold(why)) => {
+        match within {
+          None => {
+            let _ = self.untold(default, value, why);
+          }
+          Some(within) => {
+            let _ = self.untold_in(default, within, why);
+          }
+        }
+        self.text.truncate(saved.text);
+        self.marks.truncate(saved.marks);
         self.defaults.written.insert(value, None);
         Ok(())
       }
@@ -547,6 +678,7 @@ impl<'a> Writer<'_, 'a> {
         Step::Value(id) => {
           match self.one(id, &mut steps) {
             Err(Stop::Untold(why)) => return Err(self.untold(default, id, why)),
+            Err(Stop::TooDeep) => return Err(self.too_deep(default, id)),
             told => told?,
           };
         }
@@ -607,7 +739,11 @@ impl<'a> Writer<'_, 'a> {
         if !matches!(self.taken_by(value.ty()), Takes::Literal) {
           return Err(Stop::Untold(Why::Form));
         }
-        let nodes = read(literal.text()).ok_or(Stop::Untold(Why::Spelling))?;
+        let nodes = match read(literal.text(), self.max_nesting_depth) {
+          Ok(nodes) => nodes,
+          Err(UnreadLiteral::TooDeep) => return Err(Stop::TooDeep),
+          Err(UnreadLiteral::Spelling) => return Err(Stop::Untold(Why::Spelling)),
+        };
         self.literal(&nodes, None)?;
       }
       // No input of an analysis that is ok holds either.
@@ -659,9 +795,10 @@ impl<'a> Writer<'_, 'a> {
     };
     let nodes = match self.defaults.read.remove(&id) {
       Some(nodes) => nodes,
-      None => match read(literal.text()) {
-        Some(nodes) => nodes,
-        None => {
+      None => match read(literal.text(), self.max_nesting_depth) {
+        Ok(nodes) => nodes,
+        Err(UnreadLiteral::TooDeep) => return Err(self.too_deep(default, id)),
+        Err(UnreadLiteral::Spelling) => {
           let why = match self.taken_under(used.ty) {
             Takes::Other => Why::Form,
             _ => Why::Spelling,
@@ -816,15 +953,9 @@ impl<'a> Writer<'_, 'a> {
       (NodeKind::String(text), Takes::Text | Takes::Id | Takes::Literal) => self.quoted(text)?,
       (NodeKind::String(text), Takes::Bytes) => self.base64(text.as_bytes())?,
       (NodeKind::Path { last, .. }, Takes::Enum(def)) => {
-        let model = self.lowered.model;
         // A constant that shares its name with a value of the enum is refused by the analysis, so
         // a name that is a value's is that value.
-        if !model
-          .def(def)
-          .enum_values()
-          .into_iter()
-          .any(|value: MemberId| model.member(value).name() == *last)
-        {
+        if self.member_of(def, last).is_none() {
           return Err(Stop::Untold(Why::Name));
         }
         self.push(last)?;
@@ -842,6 +973,49 @@ impl<'a> Writer<'_, 'a> {
     iter::repeat_n("]", count).try_for_each(|end: &str| self.push(end))
   }
 
+  /// The input field or enum value named `name` on `def`, indexed the first time a literal asks
+  /// of `def`.
+  fn member_of(&mut self, def: DefId, name: &str) -> Option<MemberId> {
+    let model = self.lowered.model;
+    let mut counter = NameCounter::default();
+    let list = self.defaults.members.entry(def).or_insert_with(|| {
+      let of = model.def(def);
+      let range = match of.kind() {
+        DefKind::InputObject => of.input_fields(),
+        DefKind::Enum => of.enum_values(),
+        _ => return Vec::new(),
+      };
+      let mut list: Vec<NamedMember<'a>> = range
+        .into_iter()
+        .map(|id: MemberId| NamedMember {
+          name: model.member(id).name(),
+          id,
+        })
+        .collect();
+      list.sort_by(|left: &NamedMember<'a>, right: &NamedMember<'a>| {
+        counter.cmp(left.name, right.name)
+      });
+      list.dedup_by(
+        |later: &mut NamedMember<'a>, earlier: &mut NamedMember<'a>| {
+          counter.cmp(later.name, earlier.name).is_eq()
+        },
+      );
+      list
+    });
+    let found = list
+      .binary_search_by(|entry: &NamedMember<'a>| counter.cmp(entry.name, name))
+      .ok()
+      .map(|index: usize| list[index].id);
+    #[cfg(test)]
+    {
+      self.defaults.comparisons = self
+        .defaults
+        .comparisons
+        .saturating_add(counter.comparisons);
+    }
+    found
+  }
+
   /// The type of the field `field`, which a literal of `default` sets, in the input object
   /// `object`.
   fn field_type(
@@ -850,20 +1024,15 @@ impl<'a> Writer<'_, 'a> {
     object: RowId,
     field: Field<'a>,
   ) -> Result<RowId, Stop> {
-    let lowered = self.lowered;
-    let model = lowered.model;
-    let member = lowered
+    let def = self
+      .lowered
       .named
       .closed
       .rows
       .def(object)
-      .and_then(|def: DefId| {
-        model
-          .def(def)
-          .input_fields()
-          .into_iter()
-          .find(|member: &MemberId| model.member(*member).name() == field.name)
-      })
+      .ok_or(Stop::Untold(Why::Form))?;
+    let member = self
+      .member_of(def, field.name)
       .ok_or(Stop::Untold(Why::Form))?;
     if self.is_left_out(member) {
       let at = default.at.span().map_or(default.at, |whole: SimpleSpan| {
@@ -876,7 +1045,7 @@ impl<'a> Writer<'_, 'a> {
       return Err(self.sets_left_out(default, member, at));
     }
     let held = Held { ty: object, member };
-    match lowered.named.uses.get(&held) {
+    match self.lowered.named.uses.get(&held) {
       Some(used) => Ok(used.ty),
       None => Err(Stop::Untold(Why::Form)),
     }
@@ -1008,6 +1177,27 @@ impl<'a> Writer<'_, 'a> {
     }
   }
 
+  /// Reports that `default` holds the value `id`, which nests deeper than
+  /// [`Lowering::with_max_nesting_depth`](super::Lowering::with_max_nesting_depth) admits.
+  fn too_deep(&mut self, default: Stated<'a>, id: ValueId) -> Stop {
+    let at = self.lowered.model.value(id).location();
+    if let Some(mut report) = self.reports.start(DiagnosticKind::ResourceLimit, at) {
+      let member = self.member_path(default.member);
+      report = report
+        .message(format!(
+          "the default of `{member}` nests deeper than `Lowering::with_max_nesting_depth`, {}, \
+           admits",
+          self.max_nesting_depth
+        ))
+        .help("raise the bound with `Lowering::with_max_nesting_depth`, or flatten the default");
+      if !holds(default.at, at) {
+        report = report.label(default.at, "this default uses it");
+      }
+      self.reports.keep(report);
+    }
+    Stop::Refused
+  }
+
   /// Reports that `default` holds the value `id`, which GraphQL cannot say.
   fn untold(&mut self, default: Stated<'a>, id: ValueId, why: Why) -> Stop {
     let at = self.lowered.model.value(id).location();
@@ -1118,4 +1308,47 @@ fn nines(magnitude: &[u8]) -> Vec<u32> {
     }
   }
   groups
+}
+
+/// Exercises `Writer::settle_default` with an unreported `Stop::Untold` so tests can verify it
+/// fails closed for both closed and open defaults.
+#[cfg(test)]
+pub(super) fn settle_untold_for_test(
+  lowered: &super::Lowered<'_>,
+  member: MemberId,
+  within: RowId,
+  closed: bool,
+  ceiling: usize,
+) -> Result<String, crate::graphqlx::diagnostic::Diagnostics> {
+  let model = lowered.model;
+  let member = model.member(member);
+  let value = member.default().expect("member has a default");
+  let mut writer = Writer::new(
+    lowered,
+    super::MAX_TEXT_BYTES,
+    smear_lexer::limits::MAX_NESTING_DEPTH,
+    ceiling,
+  );
+  let _ = writer.push("a: Int");
+  let saved = Checkpoint {
+    text: writer.text.len(),
+    marks: writer.marks.len(),
+  };
+  let _ = writer.push(" = ");
+  let default = Stated {
+    member,
+    at: model.value(value).location(),
+  };
+  writer.mark(default.at);
+  let _ = writer.settle_default(
+    default,
+    value,
+    (!closed).then_some(within),
+    saved,
+    Err(Stop::Untold(Why::Form)),
+  );
+  assert_eq!(writer.text, "a: Int");
+  assert_eq!(writer.marks.len(), saved.marks);
+  writer.reports.finish()?;
+  Ok(writer.text)
 }

@@ -3,6 +3,7 @@
 
 use std::{collections::BTreeMap, string::String, vec, vec::Vec};
 
+use smear_lexer::limits::MAX_NESTING_DEPTH;
 use tokora::diagnostic::Location;
 
 use super::{
@@ -78,6 +79,8 @@ const MAX_TEXT_BYTES: u32 = 1 << 26;
 /// [`ResourceLimit`](super::DiagnosticKind::ResourceLimit). Instantiations copy the descriptions
 /// of their definitions, so the text can be far larger than its source:
 /// [`with_max_text_bytes`](Self::with_max_text_bytes) bounds it, with the same answer.
+/// [`with_max_nesting_depth`](Self::with_max_nesting_depth) bounds how deeply brackets may nest
+/// when a default literal is parsed again, with the same answer.
 ///
 /// # What is refused
 ///
@@ -91,6 +94,12 @@ const MAX_TEXT_BYTES: u32 = 1 << 26;
 /// no enum's value, or a value of a union or a map. Two members of a union that an input holds may
 /// not have one name there, which [`union_member_key`] gives. The default of an output field or of
 /// a definition is no error: GraphQL has none, and nothing is written.
+///
+/// # What is not written
+///
+/// Directive definitions (executable ones included), directive applications other than
+/// `@deprecated`, `@specifiedBy` and `@oneOf`, and the schema's own directive applications are not
+/// written to the lowered text. `@repr` and `@extern` for `"graphql"` are not read yet.
 #[derive(Clone)]
 pub struct Lowering<F = fn(Member<'_>) -> bool> {
   /// Which members are no part of the schema.
@@ -101,6 +110,8 @@ pub struct Lowering<F = fn(Member<'_>) -> bool> {
   max_rows: u32,
   /// The most octets of text it writes.
   max_text_bytes: u32,
+  /// The most simultaneously open brackets admitted when re-parsing a default literal.
+  max_nesting_depth: usize,
 }
 
 /// Leaves out no member.
@@ -117,6 +128,7 @@ impl Lowering {
       types: Vec::new(),
       max_rows: MAX_ROWS,
       max_text_bytes: MAX_TEXT_BYTES,
+      max_nesting_depth: MAX_NESTING_DEPTH,
     }
   }
 }
@@ -134,6 +146,7 @@ impl<F> core::fmt::Debug for Lowering<F> {
       .field("types", &self.types)
       .field("max_rows", &self.max_rows)
       .field("max_text_bytes", &self.max_text_bytes)
+      .field("max_nesting_depth", &self.max_nesting_depth)
       .finish_non_exhaustive()
   }
 }
@@ -150,6 +163,7 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
       types: self.types,
       max_rows: self.max_rows,
       max_text_bytes: self.max_text_bytes,
+      max_nesting_depth: self.max_nesting_depth,
     }
   }
 
@@ -185,6 +199,17 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
     self
   }
 
+  /// The most simultaneously open brackets admitted when re-parsing a default literal (a custom
+  /// scalar's, or one whose written type names a type parameter): the parser's own default (24)
+  /// unless set, on the same scale as `SyntacticLimits::with_max_nesting_depth`. Raise this to
+  /// match when the analysis itself was parsed under a wider nesting ceiling.
+  #[inline]
+  #[must_use]
+  pub fn with_max_nesting_depth(mut self, max: usize) -> Self {
+    self.max_nesting_depth = max;
+    self
+  }
+
   /// What `analysis` is in GraphQL; else what GraphQL cannot say of it, or which limit was passed.
   /// `Err` with an empty list when the analysis is not ok: it has said why itself.
   ///
@@ -199,6 +224,38 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
   /// When a type that [`with_type`](Self::with_type) added is not one of the analysis, or names a
   /// type parameter.
   pub fn lower<'a>(&self, analysis: &'a Analysis) -> Result<Lowered<'a>, Diagnostics> {
+    let mut lowered = self.build_named(analysis)?;
+    let Text { sdl, marks } = text::write(
+      &lowered,
+      self.max_text_bytes,
+      self.max_nesting_depth,
+      analysis.ceiling(),
+    )?;
+    lowered.sdl = sdl;
+    lowered.marks = marks;
+    Ok(lowered)
+  }
+
+  /// Lowers `analysis` and returns what the text writer's searches cost.
+  #[cfg(test)]
+  fn lower_counted<'a>(
+    &self,
+    analysis: &'a Analysis,
+  ) -> Result<(Lowered<'a>, text::Work), Diagnostics> {
+    let mut lowered = self.build_named(analysis)?;
+    let (Text { sdl, marks }, work) = text::write_counted(
+      &lowered,
+      self.max_text_bytes,
+      self.max_nesting_depth,
+      analysis.ceiling(),
+    )?;
+    lowered.sdl = sdl;
+    lowered.marks = marks;
+    Ok((lowered, work))
+  }
+
+  /// Walks, checks and names `analysis` before its text is written.
+  fn build_named<'a>(&self, analysis: &'a Analysis) -> Result<Lowered<'a>, Diagnostics> {
     if !analysis.is_ok() {
       return Err(Diagnostics::from_iter([]));
     }
@@ -207,7 +264,7 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
     let (reached, mut reports) = walk::walk(analysis, &self.leaves_out, &further, self.max_rows)?;
     refuse::check(model, &reached, &mut reports);
     reports.finish()?;
-    let mut lowered = Lowered {
+    Ok(Lowered {
       model,
       named: names::name(model, reached, analysis.ceiling())?,
       warnings: Diagnostics::from_iter([]),
@@ -215,11 +272,7 @@ impl<F: Fn(Member<'_>) -> bool> Lowering<F> {
       marks: Vec::new(),
       #[cfg(feature = "graphql")]
       ceiling: analysis.ceiling(),
-    };
-    let Text { sdl, marks } = text::write(&lowered, self.max_text_bytes, analysis.ceiling())?;
-    lowered.sdl = sdl;
-    lowered.marks = marks;
-    Ok(lowered)
+    })
   }
 
   /// The added types, each with where the program writes it first: where its definition is, for one
@@ -357,6 +410,11 @@ impl Lowered<'_> {
 
   /// The schema in GraphQL's own language, in the form that `printSchema` of graphql-js gives
   /// one.
+  ///
+  /// An `Ok` from [`Lowering::lower`] does not guarantee that GraphQL accepts the resulting text:
+  /// for example, a type whose fields were all left out has no fields block, and GraphQL's own
+  /// rules on interface covariance and schema capacity are checked when `Lowered::schema` (behind
+  /// the `graphql` feature) builds a schema from it.
   #[inline]
   pub fn sdl(&self) -> &str {
     &self.sdl
@@ -893,3 +951,6 @@ fn push_words(key: &mut String, name: &str) {
     starts = false;
   }
 }
+
+#[cfg(test)]
+mod tests;

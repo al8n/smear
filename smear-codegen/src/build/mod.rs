@@ -38,7 +38,9 @@
 //! `cargo:warning=` lines.
 //!
 //! [`write_runs`] writes several trees from one analysis: a run's plan can then find an item in the
-//! tree of an earlier one.
+//! tree of an earlier one. [`write_graphql`], [`write_graphql_into`], [`check_graphql`] and
+//! [`prepare_graphql`] lower the same [`Schema`] to standard GraphQL SDL and validate the result
+//! through GraphQL's own schema builder.
 //!
 //! # Including the output
 //!
@@ -104,9 +106,13 @@ use crate::{
 };
 
 mod directory;
+mod graphql;
 mod render;
 
 pub use directory::Directory;
+pub use graphql::{
+  PreparedGraphql, check_graphql, prepare_graphql, write_graphql, write_graphql_into,
+};
 pub use render::render;
 
 /// The packages of one build, with the base added in the generator's own form and names.
@@ -303,11 +309,17 @@ pub fn write<G: Generator + Sync + ?Sized>(
 
 /// The directory cargo gives the build script for its files.
 fn out_dir() -> Result<PathBuf, Failed> {
+  out_dir_for("write")
+}
+
+/// The directory cargo gives the build script for its files, naming `caller` when `OUT_DIR` is not
+/// set.
+fn out_dir_for(caller: &str) -> Result<PathBuf, Failed> {
   std::env::var_os("OUT_DIR")
     .map(PathBuf::from)
     .ok_or_else(|| {
-      Failed::new(String::from(
-        "error: `OUT_DIR` is not set: `smear_codegen::build::write` runs in a build script",
+      Failed::new(format!(
+        "error: `OUT_DIR` is not set: `smear_codegen::build::{caller}` runs in a build script"
       ))
     })
 }

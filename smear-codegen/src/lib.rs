@@ -27,9 +27,11 @@
 //! `extern crate alloc;` in the including crate for a tree whose tier is `Alloc`.
 //!
 //! The [`build`] module is the `build.rs` helper: it reads a directory of schema files, adds the
-//! base's directives, runs smear's analyzer and this generator, and writes the file. The
-//! [`fragment`] module is the door a schema's Rust strings are parsed through, under a stated
-//! limit, which smear-codegen uses for its own and a hook uses for the schema strings it reads.
+//! base's directives, runs smear's analyzer and this generator, and writes the Rust file — and
+//! also lowers a [`build::Schema`] to validated standard GraphQL SDL via [`build::write_graphql`]
+//! and [`build::check_graphql`]. The [`fragment`] module is the door a schema's Rust strings are
+//! parsed through, under a stated limit, which smear-codegen uses for its own and a hook uses for
+//! the schema strings it reads.
 //!
 //! # Interfaces
 //!
@@ -297,14 +299,15 @@
 //! JSON that GraphQL speaks. Under serde's derive alone, with no `with_serde`, a field with a default
 //! reads a missing key as `None`; the switch writes the default.
 //!
-//! # Features and the `analysis` fence
+//! # Features and the `analysis` / `validator` fence
 //!
 //! The crate declares no Cargo feature: every generation switch is a runtime option. It turns
-//! `smear-compiler/graphqlx` on directly, and does not go through `smear`'s `analysis`.
+//! `smear-compiler/graphql` and `smear-compiler/graphqlx` on directly, and does not go through
+//! `smear`'s `validator` or `analysis`.
 //!
-//! A graph that holds `smear` without its `analysis` feature beside this crate does not compile:
-//! turn `smear/analysis` on. A `build.rs` user is not affected, since a build-dependency is
-//! resolved apart.
+//! A graph that holds `smear` without its `validator` and `analysis` features beside this crate
+//! does not compile: turn `smear/validator` and `smear/analysis` on. A `build.rs` user is not
+//! affected, since a build-dependency is resolved apart.
 //!
 //! # Re-exports
 //!
