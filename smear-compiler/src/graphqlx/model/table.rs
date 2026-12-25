@@ -183,6 +183,14 @@ pub(super) struct DefRow {
   pub(super) implements: Run,
   /// Its union members, every contribution's, in the model's union-member pool.
   pub(super) union_members: Run,
+  /// An alias's aliased type, as written: `None` for any other kind.
+  pub(super) aliased: Option<TypeExprId>,
+  /// A constant's type, as written: `None` for any other kind.
+  pub(super) constant_ty: Option<TypeExprId>,
+  /// A constant's value, coerced against its type: `None` for any other kind.
+  pub(super) constant_value: Option<ValueId>,
+  /// A scalar's, an enum's or an interface's own default.
+  pub(super) default: Option<ValueId>,
   /// Its applications, every contribution's, in the model's listed-application pool.
   pub(super) applications: Run,
   /// Its direct members: fields, input fields, enum values, or a directive's arguments.
@@ -358,7 +366,14 @@ pub(super) struct ValueRow {
   pub(super) written: bool,
   /// The path it is written as, for a value written as a path.
   pub(super) path: Option<PathRow>,
+  /// Its expression in the model's expression table, or [`NO_EXPR`] for a literal.
+  pub(super) expr: u32,
+  /// The type written before it, `Url("…")`'s `Url`, for a value the author wrote with one.
+  pub(super) typed: Option<TypeExprId>,
 }
+
+/// Sentinel for a value row with no [`Expr`](super::Expr).
+pub(super) const NO_EXPR: u32 = u32::MAX;
 
 /// An integer literal's value.
 #[derive(Debug, Clone, Copy, PartialEq)]

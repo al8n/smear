@@ -326,6 +326,10 @@ impl<'p> Widths<'p> {
         }
       }
     }
+  /// Reads a constant definition: its type and its value.
+  pub(crate) fn constant<S: AsRef<[u8]>>(&mut self, constant: &ConstDefinition<S>) {
+    self.ty(constant.ty());
+    self.value(constant.value().value());
   }
 
   /// Reads a `use` item: the last name of every path it binds an item by.

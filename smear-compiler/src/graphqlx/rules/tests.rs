@@ -157,6 +157,7 @@ fn the_set_smear_ships_lists_each_rule_with_its_codes() {
       Code::new("smear::schema::argument-type-not-input-type"),
       Code::new("smear::schema::input-field-type-not-input-type"),
       Code::new("smear::schema::directive-argument-type-not-input-type"),
+      Code::new("smear::graphqlx::constant-type-not-input-type"),
     ]
   );
   assert_eq!(table[13].0, "ImplementsNonInterface");

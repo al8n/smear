@@ -73,6 +73,8 @@ impl Visitor for ImplementsNonInterface {
               DefKind::Enum => "an enum",
               DefKind::InputObject => "an input object",
               DefKind::Directive => "a directive",
+              DefKind::Constant => "a constant",
+              DefKind::Alias => "a type alias",
             };
             format!(
               "`{}`, which is {kind} and no interface",

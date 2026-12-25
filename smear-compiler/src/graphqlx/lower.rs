@@ -1393,6 +1393,29 @@ impl Lowering<'_, '_, '_> {
           }
         }
       }
+      Occurrences::AliasedType => {
+        if let Some(aliased) = shape.aliased {
+          let Some(ty) = self.ty(part.site, aliased, Position::Type) else {
+            return;
+          };
+          self.builder.set_aliased(part.def, ty);
+        }
+      }
+      Occurrences::Constant => {
+        if let Some(constant) = shape.constant {
+          let Some(ty) = self.ty(part.site, constant.ty(), Position::Type) else {
+            return;
+          };
+          self.builder.set_constant_ty(part.def, ty);
+          if self.builder.names_refused() {
+            return;
+          }
+          let Some(tree) = self.value(part.site, constant.value().value(), false) else {
+            return;
+          };
+          self.values.constants.push((part.def, tree));
+        }
+      }
       Occurrences::Applications => {
         if let Some(directives) = shape.directives {
           for directive in directives.directives() {
@@ -1604,7 +1627,12 @@ impl Lowering<'_, '_, '_> {
         // A schema extension is the schema's.
         TypeSystemExtension::Schema(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
+      TypeSystemItem::Const(constant) => {
+        let mut shape = shape_of(None, None, None, None);
+        shape.constant = Some(constant);
+        Some(shape)
+      }
+      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -2910,7 +2938,7 @@ impl Lowering<'_, '_, '_> {
         }),
         TypeSystemExtension::Type(_) | TypeSystemExtension::Directive(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
+      TypeSystemItem::Const(_) | TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -2972,7 +3000,7 @@ impl Lowering<'_, '_, '_> {
         }),
         TypeSystemExtension::Type(_) | TypeSystemExtension::Directive(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
+      TypeSystemItem::Const(_) | TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -3157,6 +3185,8 @@ fn keyword_of(kind: DefKind) -> &'static str {
     DefKind::Enum => "enum",
     DefKind::InputObject => "input",
     DefKind::Directive => "directive",
+    DefKind::Constant => "const",
+    DefKind::Alias => "type",
   }
 }
 
@@ -3170,6 +3200,8 @@ fn noun_of(kind: DefKind) -> &'static str {
     DefKind::Enum => "an enum",
     DefKind::InputObject => "an input object",
     DefKind::Directive => "a directive",
+    DefKind::Constant => "a constant",
+    DefKind::Alias => "a type alias",
   }
 }
 

@@ -184,7 +184,8 @@ fn place(cx: &Cx<'_>) -> Option<Place> {
       what: "a directive definition",
       written: "DIRECTIVE_DEFINITION",
     },
-  }
+    DefKind::Constant | DefKind::Alias => return None,
+  })
 }
 
 /// The bit of `location` in a word of locations: one of twenty, each its own.

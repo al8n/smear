@@ -77,7 +77,7 @@ use super::{
   diagnostic::{Diagnostic, Excerpt, Message, Reporter},
   id::{DefId, ModuleId, PackageId, SourceId, Sym, dense},
   limits::Limits,
-  model::{IntPrimitive, ModelBuilder, ModuleKind, Primitive},
+  model::{DefKind, IntPrimitive, ModelBuilder, ModuleKind, Primitive},
   package::{IntegerProvider, Layout},
   set::{PackageView, ROOT},
   source::SourceMap,
@@ -122,6 +122,9 @@ pub(crate) struct Scopes<'x> {
   /// The near-miss comparisons the analysis may still spend, of
   /// `Limits::max_near_miss_comparisons`: spent by every search, the `use` items' and lowering's.
   near: Cell<u32>,
+  /// Whether any constant definition exists in the program: guards constant checks on plain
+  /// GraphQL paths.
+  has_constants: bool,
 }
 
 /// What orders the explicit `use` bindings: module, namespace, name, `use` item, and the order the
@@ -196,8 +199,11 @@ struct FileName<'x> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wanted {
   /// A type: a field's, an argument's or an input field's type, a type argument, a union member,
-  /// an `implements` entry, a root operation, an extension's target. A type parameter answers it.
+  /// an `implements` entry, a root operation, an extension's target. A type parameter answers it;
+  /// a constant does not.
   Type,
+  /// A constant or a type, in a value position: both definitions in the type namespace answer it.
+  TypeOrConstant,
   /// A directive: an application's name, or a directive extension's target.
   Directive,
   /// A module: every segment but the last.
@@ -209,7 +215,7 @@ impl Wanted {
   fn namespace(self) -> u8 {
     match self {
       Self::Directive => DIRECTIVE,
-      Self::Type | Self::Module => TYPE,
+      Self::Type | Self::TypeOrConstant | Self::Module => TYPE,
     }
   }
 
@@ -217,6 +223,7 @@ impl Wanted {
   fn noun(self) -> &'static str {
     match self {
       Self::Type => "type",
+      Self::TypeOrConstant => "constant or type",
       Self::Directive => "directive",
       Self::Module => "module",
     }
@@ -309,6 +316,35 @@ pub(crate) struct NonZeroAlias {
   pub(crate) non_zero: DefId,
   /// The definition of the primitive it is of.
   pub(crate) primitive: DefId,
+/// Result of silently checking whether a path in value position names a constant.
+#[derive(Clone, Copy)]
+pub(crate) enum ConstantLookup {
+  /// The path names this constant.
+  Found(DefId),
+  /// Two globs gave an ambiguous item involving a constant.
+  Ambiguous(AmbiguousConstant),
+  /// The path does not name a constant.
+  NotConstant,
+}
+
+/// The two glob locations for an ambiguous constant lookup.
+#[derive(Clone, Copy)]
+pub(crate) struct AmbiguousConstant {
+  /// Where the first glob is written.
+  first: Location,
+  /// Where the second glob is written.
+  second: Location,
+  /// Where the ambiguous segment is written.
+  at: Location,
+  /// The index of the ambiguous segment in the path.
+  segment: usize,
+}
+
+impl AmbiguousConstant {
+  /// The index of the ambiguous segment in the path.
+  pub(crate) const fn segment(self) -> usize {
+    self.segment
+  }
 }
 
 /// What a name names in the type namespace, which types and modules share, or in the directive
@@ -684,6 +720,7 @@ pub(crate) fn scopes<'x>(
     max_segments: limits.max_path_segments(),
     max_use_depth: limits.max_use_depth(),
     near: Cell::new(limits.max_near_miss_comparisons()),
+    has_constants: declarations.has_constants,
   };
   let non_zero: Option<DefId> = builder
     .find(b"NonZero")
@@ -911,7 +948,7 @@ impl Scopes<'_> {
         {
           return if !rest.is_empty() {
             Err(failure(first, Why::ParamNotModule, false))
-          } else if wanted == Wanted::Type {
+          } else if matches!(wanted, Wanted::Type | Wanted::TypeOrConstant) {
             Ok(Resolved::Param(index))
           } else {
             Err(failure(first, Why::ParamAsModule, false))
@@ -921,7 +958,7 @@ impl Scopes<'_> {
         match self.lookup(query) {
           Lookup::Found(FoundTarget { target, .. }) if rest.is_empty() => {
             return self
-              .finish(target, wanted, package)
+              .finish(names, target, wanted, package)
               .map_err(|why: Why<'static>| failure(first, why, true));
           }
           Lookup::Found(FoundTarget {
@@ -955,7 +992,7 @@ impl Scopes<'_> {
         };
         if rest.is_empty() {
           return self
-            .finish(Target::Module(module), request.wanted, package)
+            .finish(names, Target::Module(module), request.wanted, package)
             .map_err(|why: Why<'static>| failure(first, why, false));
         }
         (module, rest, Within::After(first.name))
@@ -1004,7 +1041,7 @@ impl Scopes<'_> {
         });
         return match found {
           Some(target) => self
-            .finish(target, wanted, package)
+            .finish(names, target, wanted, package)
             .map_err(|why: Why<'static>| failure(segment, why, false)),
           None => {
             let why = Why::NotIn(NotInModule {
@@ -1046,16 +1083,27 @@ impl Scopes<'_> {
   /// another kind, or a primitive whose width the package may not have.
   fn finish(
     &self,
+    names: &ModelBuilder,
     target: Target,
     wanted: Wanted,
     package: usize,
   ) -> Result<Resolved, Why<'static>> {
     match (target, wanted) {
-      (Target::Def(def), Wanted::Type | Wanted::Directive) => {
+      (Target::Def(def), Wanted::Type) => {
+        if self.has_constants && names.def_kind(def) == Some(DefKind::Constant) {
+          return Err(Why::WrongKind(KindMismatch {
+            found: target,
+            wanted,
+          }));
+        }
         self.usable(def, package)?;
         Ok(Resolved::Def(def))
       }
-      (Target::NonZero(primitive), Wanted::Type) => {
+      (Target::Def(def), Wanted::TypeOrConstant | Wanted::Directive) => {
+        self.usable(def, package)?;
+        Ok(Resolved::Def(def))
+      }
+      (Target::NonZero(primitive), Wanted::Type | Wanted::TypeOrConstant) => {
         self.usable(primitive, package)?;
         match self.non_zero {
           Some(non_zero) => Ok(Resolved::NonZero(NonZeroAlias {
@@ -1454,7 +1502,7 @@ impl Scopes<'_> {
         text: format!(
           "`{}` names {}, where a {} is wanted",
           Excerpt(name),
-          kind_of(found),
+          kind_of(names, found),
           wanted.noun()
         ),
         help: Cow::Borrowed(
@@ -1640,7 +1688,7 @@ impl Scopes<'_> {
       return unavailable(primitive);
     }
     let other = match wanted {
-      Wanted::Type => Some(Wanted::Directive),
+      Wanted::Type | Wanted::TypeOrConstant => Some(Wanted::Directive),
       Wanted::Directive => Some(Wanted::Type),
       Wanted::Module => None,
     };
@@ -1823,21 +1871,36 @@ impl Scopes<'_> {
           }
         }
         let packages = wanted == Wanted::Module;
-        self.offer_scope(&mut search, names, module, wanted.namespace(), packages);
+        let skip_constants = wanted == Wanted::Type && self.has_constants;
+        self.offer_scope(
+          &mut search,
+          names,
+          module,
+          wanted.namespace(),
+          packages,
+          skip_constants,
+        );
         wanted
       }
       Why::NothingInScope(module) => {
-        self.offer_scope(&mut search, names, module, TYPE, true);
-        self.offer_scope(&mut search, names, module, DIRECTIVE, false);
+        self.offer_scope(&mut search, names, module, TYPE, true, false);
+        self.offer_scope(&mut search, names, module, DIRECTIVE, false, false);
         Wanted::Module
       }
       Why::NotIn(NotInModule { module, wanted, .. }) => {
-        self.offer_declared(&mut search, names, module, wanted.namespace());
+        let skip_constants = wanted == Wanted::Type && self.has_constants;
+        self.offer_declared(
+          &mut search,
+          names,
+          module,
+          wanted.namespace(),
+          skip_constants,
+        );
         wanted
       }
       Why::NotDeclared(ModuleWithin { module, .. }) => {
-        self.offer_declared(&mut search, names, module, TYPE);
-        self.offer_declared(&mut search, names, module, DIRECTIVE);
+        self.offer_declared(&mut search, names, module, TYPE, false);
+        self.offer_declared(&mut search, names, module, DIRECTIVE, false);
         Wanted::Module
       }
       Why::UnknownPackage => {
@@ -1860,8 +1923,9 @@ impl Scopes<'_> {
     module: ModuleId,
     namespace: u8,
     packages: bool,
+    skip_constants: bool,
   ) {
-    self.offer_declared(search, names, module, namespace);
+    self.offer_declared(search, names, module, namespace, skip_constants);
     let from = ExplicitKey {
       module,
       namespace,
@@ -1876,7 +1940,7 @@ impl Scopes<'_> {
       item: u32::MAX,
       order: u32::MAX,
     };
-    for (key, _) in self.explicit.range(from..=to) {
+    for (key, bound) in self.explicit.range(from..=to) {
       if !search.open() {
         return;
       }
@@ -1896,7 +1960,7 @@ impl Scopes<'_> {
       if !search.open() {
         return;
       }
-      self.offer_declared(search, names, target, namespace);
+      self.offer_declared(search, names, target, namespace, skip_constants);
     }
     for &root in self.roots.iter().take(ROOT) {
       self.offer_bindings(search, names, root, namespace);
@@ -1914,8 +1978,9 @@ impl Scopes<'_> {
     names: &'c ModelBuilder,
     module: ModuleId,
     namespace: u8,
+    skip_constants: bool,
   ) {
-    self.offer_bindings(search, names, module, namespace);
+    self.offer_bindings(search, names, module, namespace, skip_constants);
     if namespace != TYPE {
       return;
     }
@@ -1940,6 +2005,7 @@ impl Scopes<'_> {
     names: &'c ModelBuilder,
     module: ModuleId,
     namespace: u8,
+    skip_constants: bool,
   ) {
     let from = self.bindings.partition_point(|binding: &Binding| {
       (binding.module, binding.namespace) < (module, namespace)
@@ -1971,6 +2037,343 @@ impl Scopes<'_> {
     }
   }
 
+  /// Silently checks whether a path in a value position names a constant.
+  ///
+  /// Reports nothing and spends no near-miss budget.
+  pub(crate) fn resolve_constant_silent(
+    &self,
+    names: &ModelBuilder,
+    module: ModuleId,
+    root: Root,
+    segments: &[Segment<'_>],
+    param: Option<u32>,
+  ) -> ConstantLookup {
+    if !self.has_constants {
+      return ConstantLookup::NotConstant;
+    }
+    let Some(&first) = segments.first() else {
+      return ConstantLookup::NotConstant;
+    };
+    if segments.len() > self.max_segments as usize {
+      return ConstantLookup::NotConstant;
+    }
+    let rest = &segments[1..];
+    let package = self.package_of(module);
+    let (start, after): (ModuleId, &[Segment<'_>]) = match root {
+      Root::Relative => {
+        if param.is_some() {
+          return ConstantLookup::NotConstant;
+        }
+        if rest.is_empty() {
+          let query = Query::wanting(
+            module,
+            first.name,
+            names.find(first.name),
+            Wanted::TypeOrConstant,
+          );
+          return match self.lookup(query) {
+            Lookup::Found(FoundTarget {
+              target: Target::Def(def),
+              ..
+            }) if names.def_kind(def) == Some(DefKind::Constant) => ConstantLookup::Found(def),
+            Lookup::Ambiguous(pair)
+              if is_constant_target(names, pair.first.0)
+                || is_constant_target(names, pair.second.0)
+                || self.glob_has_constant(names, module, names.find(first.name)) =>
+            {
+              ConstantLookup::Ambiguous(AmbiguousConstant {
+                first: pair.first.1,
+                second: pair.second.1,
+                at: first.at,
+                segment: 0,
+              })
+            }
+            _ => ConstantLookup::NotConstant,
+          };
+        }
+        let query = Query::wanting(module, first.name, names.find(first.name), Wanted::Module);
+        match self.lookup(query) {
+          Lookup::Found(FoundTarget {
+            target: Target::Module(found),
+            ..
+          }) => (found, rest),
+          Lookup::Ambiguous(pair) => {
+            let hits = |target: Target| -> bool {
+              matches!(target, Target::Module(m) if self.later_constant(names, m, rest).is_some())
+            };
+            if hits(pair.first.0) || hits(pair.second.0) {
+              return ConstantLookup::Ambiguous(AmbiguousConstant {
+                first: pair.first.1,
+                second: pair.second.1,
+                at: first.at,
+                segment: 0,
+              });
+            }
+            return ConstantLookup::NotConstant;
+          }
+          _ => return ConstantLookup::NotConstant,
+        }
+      }
+      Root::Package => (self.roots[package], segments),
+      Root::Dependency => {
+        if rest.is_empty() {
+          return ConstantLookup::NotConstant;
+        }
+        let Some(found) = self.package_root(package, first.name) else {
+          return ConstantLookup::NotConstant;
+        };
+        (found, rest)
+      }
+      Root::Parent(ParentLevels { count, .. }) => {
+        let Some(found) = self.up(module, count) else {
+          return ConstantLookup::NotConstant;
+        };
+        (found, segments)
+      }
+      Root::Unknown(_) => return ConstantLookup::NotConstant,
+    };
+    match self.later_constant(names, start, after) {
+      Some(def) => ConstantLookup::Found(def),
+      None => ConstantLookup::NotConstant,
+    }
+  }
+
+  /// Walks `after` below `module`, returning `Some(def)` if the last segment names a constant.
+  fn later_constant(
+    &self,
+    names: &ModelBuilder,
+    mut module: ModuleId,
+    after: &[Segment<'_>],
+  ) -> Option<DefId> {
+    let (&last, head) = after.split_last()?;
+    for segment in head {
+      let sym = names.find(segment.name)?;
+      match self.declared(module, TYPE, sym, true) {
+        Some(Target::Module(child)) => module = child,
+        _ => return None,
+      }
+    }
+    let sym = names.find(last.name)?;
+    match self.declared(module, TYPE, sym, false) {
+      Some(Target::Def(def)) if names.def_kind(def) == Some(DefKind::Constant) => Some(def),
+      _ => None,
+    }
+  }
+
+  /// Whether any glob of `module` declares a constant named `sym`.
+  fn glob_has_constant(&self, names: &ModelBuilder, module: ModuleId, sym: Option<Sym>) -> bool {
+    let Some(sym) = sym else {
+      return false;
+    };
+    let from = GlobKey {
+      module,
+      target: ModuleId::new(0),
+    };
+    let to = GlobKey {
+      module,
+      target: ModuleId::new(u32::MAX),
+    };
+    self
+      .globs
+      .range(from..=to)
+      .any(|(&GlobKey { target, .. }, _)| {
+        self
+          .declared(target, TYPE, sym, false)
+          .is_some_and(|found: Target| is_constant_target(names, found))
+      })
+  }
+
+  /// Silently checks whether the given `prefix` segments resolve to a non-constant definition
+  /// (such as an enum or an alias to one).
+  pub(crate) fn resolve_prefix_silent(
+    &self,
+    names: &ModelBuilder,
+    module: ModuleId,
+    root: Root,
+    prefix: &[Segment<'_>],
+    param: Option<u32>,
+  ) -> Option<DefId> {
+    if prefix.is_empty() || prefix.len() > self.max_segments as usize {
+      return None;
+    }
+    let first = prefix[0];
+    let rest = &prefix[1..];
+    let package = self.package_of(module);
+    let (start, after): (ModuleId, &[Segment<'_>]) = match root {
+      Root::Relative => {
+        if param.is_some() {
+          return None;
+        }
+        if rest.is_empty() {
+          let query = Query::wanting(module, first.name, names.find(first.name), Wanted::Type);
+          return match self.lookup(query) {
+            Lookup::Found(FoundTarget {
+              target: Target::Def(def),
+              ..
+            }) if !self.has_constants || names.def_kind(def) != Some(DefKind::Constant) => {
+              Some(def)
+            }
+            _ => None,
+          };
+        }
+        let query = Query::wanting(module, first.name, names.find(first.name), Wanted::Module);
+        match self.lookup(query) {
+          Lookup::Found(FoundTarget {
+            target: Target::Module(found),
+            ..
+          }) => (found, rest),
+          _ => return None,
+        }
+      }
+      Root::Package => (self.roots[package], prefix),
+      Root::Dependency => {
+        if rest.is_empty() {
+          return None;
+        }
+        let found = self.package_root(package, first.name)?;
+        (found, rest)
+      }
+      Root::Parent(ParentLevels { count, .. }) => {
+        let found = self.up(module, count)?;
+        (found, prefix)
+      }
+      Root::Unknown(_) => return None,
+    };
+    let (&last, head) = after.split_last()?;
+    let mut cur = start;
+    for segment in head {
+      let sym = names.find(segment.name)?;
+      match self.declared(cur, TYPE, sym, true) {
+        Some(Target::Module(child)) => cur = child,
+        _ => return None,
+      }
+    }
+    let sym = names.find(last.name)?;
+    match self.declared(cur, TYPE, sym, false) {
+      Some(Target::Def(def))
+        if !self.has_constants || names.def_kind(def) != Some(DefKind::Constant) =>
+      {
+        Some(def)
+      }
+      _ => None,
+    }
+  }
+
+  /// Reports an ambiguous constant brought into scope by two globs.
+  pub(crate) fn report_ambiguous_constant(
+    &self,
+    reporter: &mut Reporter,
+    name: &[u8],
+    pair: AmbiguousConstant,
+  ) {
+    let kind = DiagnosticKind::AmbiguousGlob;
+    reporter.report(
+      Diagnostic::builder(kind.code(), pair.at)
+        .severity(kind.severity())
+        .message(format!(
+          "`{}` is brought into scope by two globs, as two different items",
+          Excerpt(name)
+        ))
+        .primary_label(kind.title())
+        .label(pair.first, "one glob gives it here")
+        .label(pair.second, "another gives it here")
+        .help(
+          "name the item with a path, or bind it with an explicit `use`, which goes before every \
+           glob",
+        )
+        .build(),
+    );
+  }
+
+  /// The nearest constant visible in `module`'s scope to `wanted`, within the analysis's near-miss
+  /// budget.
+  pub(crate) fn nearest_constant<'c>(
+    &'c self,
+    names: &'c ModelBuilder,
+    module: ModuleId,
+    wanted: &'c [u8],
+  ) -> Option<&'c [u8]> {
+    if !self.has_constants || self.near.get() == 0 {
+      return None;
+    }
+    let mut search = near::Search::new(wanted);
+    if !search.open() {
+      return None;
+    }
+    self.offer_constants(&mut search, names, module);
+    let from = ExplicitKey {
+      module,
+      namespace: TYPE,
+      name: Sym::new(0),
+      item: 0,
+      order: 0,
+    };
+    let to = ExplicitKey {
+      module,
+      namespace: TYPE,
+      name: Sym::new(u32::MAX),
+      item: u32::MAX,
+      order: u32::MAX,
+    };
+    for (key, bound) in self.explicit.range(from..=to) {
+      if !search.open() {
+        break;
+      }
+      if !is_constant_target(names, bound.target) {
+        search.visit(&self.near);
+        continue;
+      }
+      search.offer(&self.near, names.spelling(key.name));
+    }
+    let first = GlobKey {
+      module,
+      target: ModuleId::new(0),
+    };
+    let end = GlobKey {
+      module,
+      target: ModuleId::new(u32::MAX),
+    };
+    for (&GlobKey { target, .. }, _) in self.globs.range(first..=end) {
+      search.visit(&self.near);
+      if !search.open() {
+        break;
+      }
+      self.offer_constants(&mut search, names, target);
+    }
+    for &root in self.roots.iter().take(ROOT) {
+      if !search.open() {
+        break;
+      }
+      self.offer_constants(&mut search, names, root);
+    }
+    search.found()
+  }
+
+  /// Offers `search` the constants `module` declares.
+  fn offer_constants<'c>(
+    &'c self,
+    search: &mut near::Search<'c>,
+    names: &'c ModelBuilder,
+    module: ModuleId,
+  ) {
+    let from = self
+      .bindings
+      .partition_point(|binding: &Binding| (binding.module, binding.namespace) < (module, TYPE));
+    for binding in self.bindings[from..]
+      .iter()
+      .take_while(|binding: &&Binding| binding.module == module && binding.namespace == TYPE)
+    {
+      if !search.open() {
+        return;
+      }
+      if names.def_kind(binding.def) != Some(DefKind::Constant) {
+        search.visit(&self.near);
+        continue;
+      }
+      search.offer(&self.near, names.spelling(binding.name));
+    }
+  }
+
   /// Warns of every type a supplied package's module declares with the name of a primitive of the
   /// prelude, which it shadows in that module; a root package's definition that replaces a GraphQL
   /// built-in shadows nothing.
@@ -1981,14 +2384,19 @@ impl Scopes<'_> {
         continue;
       }
       let name = names.spelling(binding.name);
-      let Some(help) = shadowing(name) else {
+      let noun = if self.has_constants && names.def_kind(binding.def) == Some(DefKind::Constant) {
+        "constant"
+      } else {
+        "type"
+      };
+      let Some(help) = shadowing(name, noun) else {
         continue;
       };
       reporter.report(
         Diagnostic::builder(kind.code(), names.def_location(binding.def))
           .severity(kind.severity())
           .message(format!(
-            "the type `{}` takes the name of a primitive of the prelude, which it shadows in its \
+            "the {noun} `{}` takes the name of a primitive of the prelude, which it shadows in its \
              module",
             Excerpt(name)
           ))
@@ -2164,8 +2572,13 @@ fn graphql(position: Position) -> Option<(Code, &'static str)> {
 fn quoted(wanted: Wanted, name: &[u8]) -> String {
   match wanted {
     Wanted::Directive => format!("`@{}`", Excerpt(name)),
-    Wanted::Type | Wanted::Module => format!("`{}`", Excerpt(name)),
+    Wanted::Type | Wanted::TypeOrConstant | Wanted::Module => format!("`{}`", Excerpt(name)),
   }
+}
+
+/// Whether `target` is a constant definition.
+fn is_constant_target(names: &ModelBuilder, target: Target) -> bool {
+  matches!(target, Target::Def(def) if names.def_kind(def) == Some(DefKind::Constant))
 }
 
 /// What a later segment is looked up in, as a message names it.
@@ -2178,8 +2591,9 @@ fn place(within: Within<'_>) -> String {
 }
 
 /// What `target` is, as a message names it.
-fn kind_of(target: Target) -> &'static str {
+fn kind_of(names: &ModelBuilder, target: Target) -> &'static str {
   match target {
+    Target::Def(def) if names.def_kind(def) == Some(DefKind::Constant) => "a constant",
     Target::Def(_) | Target::NonZero(_) => "a type",
     Target::Module(_) => "a module",
   }
@@ -2197,11 +2611,11 @@ fn unavailable(primitive: Primitive) -> String {
   )
 }
 
-/// The help of a type named `name` that shadows a primitive of the prelude, which says how the
-/// primitive is still reached; `None` when `name` names no primitive: neither `bool`, `char`,
-/// `f32`, `f64`, `iN` or `uN` of `core`, nor `string` or `bytes` of `alloc`, nor `NonZeroIN` or
-/// `NonZeroUN`.
-fn shadowing(name: &[u8]) -> Option<String> {
+/// The help of a type or constant named `name` that shadows a primitive of the prelude, which says
+/// how the primitive is still reached; `None` when `name` names no primitive: neither `bool`,
+/// `char`, `f32`, `f64`, `iN` or `uN` of `core`, nor `string` or `bytes` of `alloc`, nor
+/// `NonZeroIN` or `NonZeroUN`.
+fn shadowing(name: &[u8], noun: &str) -> Option<String> {
   let shown = Excerpt(name);
   let package = if intrinsic(name).is_some() {
     "core"
@@ -2214,14 +2628,14 @@ fn shadowing(name: &[u8]) -> Option<String> {
     // Only the `NonZero` pattern writes a primitive with a name that begins so.
     let primitive = written(name)?;
     return Some(format!(
-      "within its module `{shown}` names this type, and `^::core::NonZero<{}>` still names the \
-       primitive's; rename the type to leave the name to the primitive",
+      "within its module `{shown}` names this {noun}, and `^::core::NonZero<{}>` still names the \
+       primitive's; rename the {noun} to leave the name to the primitive",
       spelled(primitive)
     ));
   };
   Some(format!(
-    "within its module `{shown}` names this type, and `^::{package}::{shown}` still names the \
-     primitive; rename the type to leave the name to the primitive"
+    "within its module `{shown}` names this {noun}, and `^::{package}::{shown}` still names the \
+     primitive; rename the {noun} to leave the name to the primitive"
   ))
 }
 
