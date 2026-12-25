@@ -26,13 +26,61 @@ A graph that holds `smear` without its `analysis` feature beside this crate does
 
 An interface is a trait whose getters lend what its fields hold, implemented by each object that lists
 it. Beside `Node` stand `NodeExt` and the enum `NodeValue`, which a field typed by the interface holds.
-A marker is an empty trait, with an impl for each type that
-lists it. Generic interfaces are not generated yet.
+A marker is an empty trait, with an impl for each type that lists it, and for each list of arguments
+when it has type parameters. An interface with type parameters
+is a generic trait, and a bound on a type parameter is a bound of the Rust item. Each closed
+instantiation has a value enum of its own: a field typed by `Edge<User>` holds an `EdgeUserValue`. One
+that names a type parameter has none, nor has an interface that a generic object implements.
+
+## Arguments
+
+`CodegenOptions::with_arguments` writes a struct for the arguments of each field that has some, for a
+server's resolvers and a client alike: `User.orders(first: Int! = 10)` has `UserOrdersArgs`, behind the
+items of `User`. It is built as an input object of those fields is, with the schema's defaults in `new`.
+The name is the type's, the field's, by `@rust(name:)` where it has one, and `Args`, or the suffix of
+`ArgumentOptions::with_suffix`.
+
+Each object and each interface has its own for a field that both declare: an object may add arguments and
+state other defaults. A field that the run's plan leaves out has one too, since a resolver answers it. A
+type that the run does not write has none.
+
+`@rust` stands on an argument as on an input field, with `name`, `item`, `default` and `presence`. The
+hooks of a generator are `arguments` and `argument`, apart from `object` and `field`. A plugin reads the
+structs with `PluginCx::arguments`, and `Plugin::needs_arguments` turns them on by itself.
+
+An argument that names a type parameter of the type is `smear::codegen::unsupported` in this release.
+
+## Generics
+
+A type parameter that its definition reads only as `T!` is the non-null type itself: the schema's
+`Conn<User>` is `Conn<User>` in Rust. One it reads as it stands takes `Option<User>`, and one it reads
+both ways takes `Option<User>` too, under the bound `vitrina::Nullness<Scope>`.
 
 ## Unions
 
 A union is an enum with a newtype variant for each member, in order: `union SearchResult = User | Repo`
-is `enum SearchResult { User(User), Repo(Repo) }`. The variant of `Page<User>` is `PageUser`.
+is `enum SearchResult { User(User), Repo(Repo) }`. The variant of `Page<User>` is `PageUser`, and that of
+`[Int!]` is `IntList`. A default of a union is the variant of the member it is of.
+
+## Type aliases
+
+A type alias is a Rust alias of the same name, `type Ids = Vec<Utf8Bytes>` for `type Ids = [id!]`. The
+generated items write the type out. One that Rust cannot write is left out with a warning.
+
+## Constants
+
+A constant is a function, and a `const` item too where its value can be one: `const LIMIT: Int = 10` is
+`LIMIT` and `limit()`. Clippy's `borrow_interior_mutable_const` may speak where you borrow a constant of
+a packvec handle; copying it first, `let region = REGION;`, is the way.
+
+## Defaults of a field in GraphQL's syntax
+
+GraphQL has no `limit: Int! = 10` on a field of an object. A schema written in it says the same with the
+base's directive, `limit: Int! @default(value: 10)`, which the analysis reads as it reads `= 10`: any
+value that may stand there may stand in the directive. `BaseNames::with_default_directive` renames it,
+and `CodegenOptions::with_default_directive_read(false)` turns it off, which makes each `@default`
+an error. A build that does not go through `build::Schema` names the directive to the analysis itself,
+with `Package::with_default_directive`.
 
 ## Several trees and crates
 
@@ -42,6 +90,11 @@ then named at their path and not written.
 
 One build can write several trees of one schema, `build::write_runs`, and a later run finds in an
 earlier one the items that both would write alike.
+
+An interface with fields stands in one tree with every type that implements it, since its impls read
+private fields: a run finds the whole of it in another tree, or writes its own. An object that is found
+alone does not implement this tree's interface, which is a warning. An interface that another crate holds
+is not named in this release. A marker may stand apart from the types that list it.
 
 Plugins run beside the one generator that decides the layout: each reads the items the file holds,
 and adds items of its own.
@@ -97,7 +150,8 @@ a type is `Default`, and an attribute for each field of it.
 
 `CodegenOptions::with_serde(Some(SerdeOptions::new()))` makes every item serde's `Serialize` and
 `Deserialize`, in the JSON that GraphQL speaks: the schema's names, `null` for an absent value, and a
-union or an interface's value told by `__typename`. A field of an input with a default in the schema
+union of objects or an interface's value told by `__typename`. A union with an input object among its
+members is the OneOf input object it stands for, one key and its value: `{"byName": {…}}`. A field of an input, or an argument, with a default in the schema
 reads a missing value as it; a field of an object does not. A field with a default in the schema and
 one of `@rust` reads as Rust's.
 
@@ -112,8 +166,8 @@ What it does not do:
   JSON;
 - a type of another crate that asks more of its argument than serde's traits, such as a map that
   hashes its key, does not compile under the bound: a hook writes the item's own;
-- a union of a generic object's instantiations, or of anything that is not an object, has no tag and
-  is refused.
+- a union of a generic object's instantiations, of an object beside a scalar, an enum or a list, of
+  scalars, enums and lists alone, or with a union among its members, is refused.
 
 ## Absent, null and a value
 
@@ -158,7 +212,7 @@ Each is a runtime option of `CodegenOptions`, off unless set.
 
 | Switch | What it adds | What it does not |
 |---|---|---|
-| `default_impls` | `impl Default`, which calls `new`, for each struct whose `new` takes no parameter; fields of such a struct gain `clear_x`, `without_x` and `take_x` | no `Default` for an enum, and none where the derives hold it already |
+| `default_impls` | `impl Default`, by the schema's defaults: for a struct each of whose fields has one, its own or its type's, and for an enum, an interface's value enum and a union that write one; fields of such a type gain `clear_x`, `without_x` and `take_x` | no parameter fewer in `new`; no `Default` where a field's type has none in the schema or Rust cannot state it, nor where the derives hold it already; a scalar's Rust type keeps its own, which `clear_x` puts back |
 | `schema_defaults` | `default_<field>()` for each default, and `DEFAULT_<FIELD>` when the value is `const`; `new` calls them | no constant for `@rust(default:)`, and nothing for a field written as a bare `T` |
 | `display` | on each enum, `Display`, `FromStr`, `TryFrom<&str>` and `try_from_str` over the schema's value names, with `Parse<Enum>Error` | no trimming, no other case; nothing on a union's or a `@oneOf`'s enum |
 
