@@ -463,6 +463,10 @@ fn aliases_in_unions_roots_enums_typeref_and_nonzero() {
     ValueKind::Type(user_alias)
   );
 
+  // An alias of a scalar and one of a list are members like any other.
+  let alias_union = analyze_one(
+    "\
+    scalar S\n\
     type SAlias = S\n\
     type UList = [Query]\n\
     union U = SAlias | UList\n\

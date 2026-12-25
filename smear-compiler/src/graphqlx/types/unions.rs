@@ -35,6 +35,19 @@
 //! the unions' members and the types they reach, with a logarithm for each lookup. Nothing
 //! recurses, and nothing reads a name, which a model still being written does not answer.
 //!
+//! # Flattening
+//!
+//! What one union flattens to, [`Types::flat`] finds when it is asked, and keeps: the members, each
+//! type once, the way to each, and each type two of the union's own members both give. A type's
+//! members are read under its arguments, which derives types, so it costs steps, which the phase
+//! that asks pays from its own budget.
+//!
+//! A value of a union is a value of one of those members, and may name one of a hundred thousand in
+//! a few bytes. So what tells which is made with the flattening, and paid by its steps: where each
+//! type stands ([`Types::flat_place`]), and which members are interfaces
+//! ([`Types::flat_interfaces`]). Where an enum's value stands ([`Types::flat_enum`]) is made when
+//! it is first asked. No reader goes through the members to find one.
+
 use std::{
   collections::{BTreeMap, BTreeSet, btree_map::Entry},
   vec,
@@ -51,6 +64,8 @@ use crate::{
   },
   kernel::scc,
 };
+
+use super::{Counter, Limit, Stop, Types};
 
 /// What each union of a model is, found once: after instantiation, when every occurrence has its
 /// type.
@@ -251,6 +266,373 @@ impl UnionFacts {
   fn slot(&self, def: DefId, index: u32) -> Option<Slot> {
     self.slots.get(self.slot_index(def, index)?).copied()
   }
+}
+
+/// What a flattening was asked for.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Flattened {
+  /// A union's definition, by its members as written.
+  Def(DefId),
+  /// A union type, open or closed, without its `!`.
+  Ty(TyId),
+}
+
+/// The flattened members of a union, as runs of what [`Types`] keeps.
+#[derive(Clone, Copy)]
+pub(crate) struct Flat {
+  /// Its members, of [`Flats::members`].
+  members: PoolRange,
+  /// The unions passed on the way to them, of [`Flats::unions`].
+  unions: PoolRange,
+  /// What two of its own members both give, of [`Flats::repeats`].
+  repeats: PoolRange,
+  /// Where each type of the two stands, by the type, of [`Flats::places`].
+  places: PoolRange,
+  /// The members that are interfaces, of [`Flats::interfaces`].
+  interfaces: PoolRange,
+  /// Whether it has a member, and none of them is a union.
+  whole: bool,
+  /// Whether one of its members names a type parameter.
+  open: bool,
+}
+
+/// One of them, or a union passed on the way.
+#[derive(Clone, Copy)]
+pub(crate) struct FlatMember {
+  /// Its type, without its `!`. A union only when it cannot be flattened: on a cycle, or empty.
+  pub(crate) ty: TyId,
+  /// The last step of the way to it.
+  pub(crate) way: u32,
+}
+
+/// One step of a way: the member taken at one level.
+#[derive(Clone, Copy)]
+pub(crate) struct FlatStep {
+  /// The step before it; `None` in the union asked about.
+  pub(crate) before: Option<u32>,
+  /// The member's type there, without its `!`.
+  pub(crate) ty: TyId,
+  /// Its place among that union's `Def::union_members()`.
+  pub(crate) index: u32,
+  /// How many steps the way to it is, itself the last.
+  pub(crate) number: u32,
+}
+
+/// A type that two members of the union asked about both give.
+#[derive(Clone, Copy)]
+pub(crate) struct Repeat {
+  /// The type.
+  pub(crate) ty: TyId,
+  /// The place, among the union's `Def::union_members()`, of the member that gives it first.
+  pub(crate) first: u32,
+  /// The place of the later one.
+  pub(crate) later: u32,
+}
+
+/// The unions [`Types`] flattened, each once.
+#[derive(Default)]
+pub(crate) struct Flats {
+  /// Each asked for, with what it flattened to, or the limit on building types that stopped it.
+  kept: BTreeMap<Flattened, Result<Flat, Limit>>,
+  /// The members of each, a run for each.
+  members: Vec<FlatMember>,
+  /// The unions each passed, a run for each.
+  unions: Vec<FlatMember>,
+  /// The repeats of each, a run for each.
+  repeats: Vec<Repeat>,
+  /// The steps of every way, each after the step before it.
+  steps: Vec<FlatStep>,
+  /// Where each type of each stands, a run for each in the types' order.
+  places: Vec<Placed>,
+  /// The members of each that are interfaces, a run for each.
+  interfaces: Vec<FlatMember>,
+  /// The values of the enums among the members of each asked for one, a run for each in the names'
+  /// order, each name once.
+  values: Vec<Named>,
+  /// Each such run, by where the members it was made of start.
+  named: BTreeMap<u32, PoolRange>,
+}
+
+/// How long each of [`Flats`]' pools is.
+#[derive(Clone, Copy)]
+struct Ends {
+  members: usize,
+  unions: usize,
+  repeats: usize,
+  steps: usize,
+}
+
+impl Flats {
+  /// How long each pool is.
+  const fn ends(&self) -> Ends {
+    Ends {
+      members: self.members.len(),
+      unions: self.unions.len(),
+      repeats: self.repeats.len(),
+      steps: self.steps.len(),
+    }
+  }
+
+  /// What was pushed since the pools were as long as `start`, with where each type of it stands:
+  /// `builder` says which are interfaces, and which unions.
+  fn since(&mut self, builder: &ModelBuilder, start: Ends) -> Flat {
+    let run = |start: usize, end: usize| PoolRange {
+      start: dense(start),
+      end: dense(end),
+    };
+    let end = self.ends();
+    let members = run(start.members, end.members);
+    let unions = run(start.unions, end.unions);
+    let kind = |member: &FlatMember| match builder.ty_shape(member.ty) {
+      Some(Shape::Named(def)) => builder.def_kind(def),
+      Some(_) | None => None,
+    };
+    let own = pooled(&self.members, members);
+    let whole = !own.is_empty()
+      && !own
+        .iter()
+        .any(|member: &FlatMember| kind(member) == Some(DefKind::Union));
+    let open = own
+      .iter()
+      .any(|member: &FlatMember| !builder.ty_closed(member.ty));
+    let interfaces = self.interfaces.len();
+    self.interfaces.extend(
+      own
+        .iter()
+        .filter(|&member: &&FlatMember| kind(member) == Some(DefKind::Interface)),
+    );
+    let places = self.places.len();
+    self.places.extend(
+      own
+        .iter()
+        .zip(0..)
+        .map(|(member, at): (&FlatMember, u32)| Placed {
+          ty: member.ty,
+          place: FlatPlace::Member(at),
+        }),
+    );
+    self
+      .places
+      .extend(pooled(&self.unions, unions).iter().zip(0..).map(
+        |(union, at): (&FlatMember, u32)| Placed {
+          ty: union.ty,
+          place: FlatPlace::Union(at),
+        },
+      ));
+    // Each type is met once, so no two are of one.
+    if let Some(made) = self.places.get_mut(places..) {
+      made.sort_unstable_by_key(|placed: &Placed| placed.ty);
+    }
+    Flat {
+      members,
+      unions,
+      repeats: run(start.repeats, end.repeats),
+      places: run(places, self.places.len()),
+      interfaces: run(interfaces, self.interfaces.len()),
+      whole,
+      open,
+    }
+  }
+
+  /// Takes back what was pushed since then.
+  fn truncate(&mut self, start: Ends) {
+    self.members.truncate(start.members);
+    self.unions.truncate(start.unions);
+    self.repeats.truncate(start.repeats);
+    self.steps.truncate(start.steps);
+  }
+}
+
+/// A union being flattened: which of its own members to look at next.
+#[derive(Clone, Copy)]
+struct Level {
+  /// The union.
+  def: DefId,
+  /// Its type, whose arguments its members are read under; `None` for a definition, whose members
+  /// are read as they are written.
+  ty: Option<TyId>,
+  /// The next of its own members.
+  next: usize,
+  /// The step that led to it; `None` for the union asked about.
+  before: Option<u32>,
+  /// The place of the member of the union asked about it lies under; its own members' are each
+  /// theirs.
+  under: Option<u32>,
+}
+
+impl Types {
+  /// The flattened members of `of`: made once, a step of `steps` for each member looked at, and
+  /// kept. A limit on building types that stopped it is kept too. A budget that could not pay is
+  /// the asker's own, and is not kept: the next asker pays from its own.
+  ///
+  /// A union on a cycle, and one with no member, flatten to nothing, and repeat nothing.
+  pub(crate) fn flat(
+    &mut self,
+    builder: &mut ModelBuilder,
+    steps: &mut Counter,
+    of: Flattened,
+  ) -> Result<Flat, Stop> {
+    if let Some(kept) = self.flats.kept.get(&of).copied() {
+      return kept.map_err(Stop::Built);
+    }
+    let start = self.flats.ends();
+    match self.flatten(builder, steps, of) {
+      Ok(()) => {
+        let flat = self.flats.since(builder, start);
+        self.flats.kept.insert(of, Ok(flat));
+        Ok(flat)
+      }
+      Err(stop) => {
+        self.flats.truncate(start);
+        if let Stop::Built(limit) = stop {
+          self.flats.kept.insert(of, Err(limit));
+        }
+        Err(stop)
+      }
+    }
+  }
+
+  /// The members of `flat`, each type once, in the order the unions write them.
+  pub(crate) fn flat_members(&self, flat: Flat) -> &[FlatMember] {
+    pooled(&self.flats.members, flat.members)
+  }
+
+  /// The unions passed on the way to them, each type once, in the order they are met.
+  pub(crate) fn flat_unions(&self, flat: Flat) -> &[FlatMember] {
+    pooled(&self.flats.unions, flat.unions)
+  }
+
+  /// Each type two members of the union asked about give, at each later member that gives it, those
+  /// of one later member together, in order.
+  pub(crate) fn flat_repeats(&self, flat: Flat) -> &[Repeat] {
+    pooled(&self.flats.repeats, flat.repeats)
+  }
+
+  /// The steps to `way`, the outermost first.
+  pub(crate) fn flat_way(&self, way: u32) -> Vec<FlatStep> {
+    let mut steps: Vec<FlatStep> = Vec::new();
+    let mut at = Some(way);
+    while let Some(step) = at.and_then(|at: u32| self.flats.steps.get(at as usize)) {
+      steps.push(*step);
+      at = step.before;
+    }
+    steps.reverse();
+    steps
+  }
+
+  /// Pushes what `of` flattens to: its own members in order, one that is a union replaced by its
+  /// own, under its arguments, each union type once.
+  ///
+  /// Two members are one when their types are, the `!` of each included; one that differs from an
+  /// earlier by its `!` alone is no second member, and repeats nothing: a non-null member is
+  /// refused as it is. A type met again under one member of the union asked about is that member's
+  /// own to repeat. What ends it is that no union it enters contains itself: each member it steps
+  /// into is a union nearer the end of the way, or one an argument, a smaller type, writes.
+  fn flatten(
+    &mut self,
+    builder: &mut ModelBuilder,
+    steps: &mut Counter,
+    of: Flattened,
+  ) -> Result<(), Stop> {
+    let (def, ty) = match of {
+      Flattened::Def(def) => (def, None),
+      Flattened::Ty(ty) => match builder.ty_shape(ty) {
+        Some(Shape::Named(def)) => (def, Some(ty)),
+        Some(_) | None => return Ok(()),
+      },
+    };
+    if builder.so_far().unions().cycle(def).is_some() {
+      return Ok(());
+    }
+    // The member each type was met under first, by the type as the member has it; and the types
+    // met, without their `!`.
+    let mut first: BTreeMap<TyId, u32> = BTreeMap::new();
+    let mut met: BTreeSet<TyId> = BTreeSet::new();
+    let mut levels: Vec<Level> = vec![Level {
+      def,
+      ty,
+      next: 0,
+      before: None,
+      under: None,
+    }];
+    while let Some(level) = levels.last_mut() {
+      let model = builder.so_far();
+      let Some(&member) = model.unions().members(level.def).get(level.next) else {
+        levels.pop();
+        continue;
+      };
+      level.next = level.next.saturating_add(1);
+      let level = *level;
+      if !steps.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let written = model.type_expr(member.occurrence).ty();
+      let made = match level.ty {
+        Some(named) if !builder.ty_closed(written) => {
+          // The built-in library declares no union, so nothing made here is its own.
+          let rebuilt = self
+            .derived
+            .rebuild(builder, steps, false, written, named, level.def)?;
+          let Some(rebuilt) = rebuilt else {
+            continue;
+          };
+          rebuilt
+        }
+        Some(_) | None => written,
+      };
+      let under = level.under.unwrap_or(member.index);
+      match first.entry(made) {
+        Entry::Occupied(earlier) => {
+          if *earlier.get() != under {
+            self.flats.repeats.push(Repeat {
+              ty: made,
+              first: *earlier.get(),
+              later: under,
+            });
+          }
+          continue;
+        }
+        Entry::Vacant(slot) => {
+          slot.insert(under);
+        }
+      }
+      let ty = builder.intern_nullness(made, false);
+      if !met.insert(ty) {
+        continue;
+      }
+      let way = dense(self.flats.steps.len());
+      let before = level.before.map_or(0, |step: u32| self.flat_steps(step));
+      self.flats.steps.push(FlatStep {
+        before: level.before,
+        ty,
+        index: member.index,
+        number: before.saturating_add(1),
+      });
+      let flat = FlatMember { ty, way };
+      let facts = builder.so_far().unions();
+      match builder.ty_shape(ty) {
+        Some(Shape::Named(def)) if facts.cycle(def).is_none() && !facts.members(def).is_empty() => {
+          self.flats.unions.push(flat);
+          levels.push(Level {
+            def,
+            ty: Some(ty),
+            next: 0,
+            before: Some(way),
+            under: Some(under),
+          });
+        }
+        Some(_) | None => self.flats.members.push(flat),
+      }
+    }
+    Ok(())
+  }
+}
+
+/// The run `run` of `pool`.
+fn pooled<T>(pool: &[T], run: PoolRange) -> &[T] {
+  pool
+    .get(run.start as usize..run.end as usize)
+    .unwrap_or_default()
 }
 
 /// How much work [`UnionFacts::of`] did, which its tests hold linear: counted in those alone.

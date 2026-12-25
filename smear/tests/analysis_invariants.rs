@@ -495,7 +495,7 @@ fn one_file(origin: &'static str, tier: Tier, text: &'static str) -> Program {
 /// together they write generic definitions with defaults and their instantiations, a generic
 /// directive applied with written and filled type arguments and with defaulted arguments, object
 /// literals and their copies, enum values, collections and lone values in values, `@extern`, the
-/// implementation of interfaces, definitions only compile-time metadata reaches, and packages at
+/// implementation of interfaces, unions, definitions only compile-time metadata reaches, and packages at
 /// `core` and `alloc`, where the tier invariant says something that a corpus file, every one at
 /// `std`, does not.
 fn programs() -> Vec<Program> {

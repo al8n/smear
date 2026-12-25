@@ -663,14 +663,16 @@ impl Limits {
   /// sought among, a bound's interface's entries included; the arguments a field adds beside its
   /// interface's field's, each with no default and typed by a bare nullable type parameter, for
   /// each type an occurrence of the field's definition has; and a definition's distinct entries and
-  /// members, for each written instantiation of it, when one of them names its type parameters. A
+  /// members, for each written instantiation of it, when one of them names its type parameters; and
+  /// each member of each union a union is flattened into, once for each union type flattened. A
   /// node a type is rebuilt at is a step too, its root and each of its arguments and elements, with
   /// type arguments in place of a definition's type parameters, once for each type and arguments, a
   /// rebuild remembered costing nothing; and so is a pair of types compared, a pair compared
   /// already included. A definition's own entries and members, read once for it, cost nothing.
   ///
   /// Past it, a definition's check stops: `resource-limit` once, at the `implements` entry it was
-  /// checking, and nothing more is said of the definition. An instantiation whose entries or
+  /// checking, and nothing more is said of the definition. A union that could not be flattened is
+  /// `resource-limit` at its first member that is a union. An instantiation whose entries or
   /// members could not be compared, or whose fields' added arguments could not all be read, is
   /// `resource-limit` at each occurrence of it. At `0` each check that would take a step stops and
   /// is reported, a definition's once, at the entry it was checking. What a rebuild derives counts

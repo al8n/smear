@@ -14,8 +14,14 @@
 //! them, charges the budget its caller passes, so each phase pays for its rebuilds from its own.
 //!
 //! Which generic definitions grow is one fact, found once, after instantiation, by [`grow`], which
-//! marks each on the model: the `growth` graph, the one `UnboundedInstantiation` builds. Every
-//! phase after instantiation reads the mark, and `Def::grows` answers it.
+//! marks each on the model: the `growth` graph, the one `UnboundedInstantiation` builds, but over
+//! the types that values write too, whose occurrences the finished model keeps for the values it
+//! holds alone. Every phase after instantiation reads the mark, and `Def::grows` answers it.
+//!
+//! What a union is, whether it contains itself and what its members refuse, is found once too,
+//! right after, by [`relate`], which keeps it on the model as [`UnionFacts`]. What one flattens to
+//! is found when a phase asks, by `Types::flat`, which that phase's budget pays for, and is kept
+//! here.
 //!
 //! What each written instantiation derives through the definitions that do not grow is the
 //! `closure`, which coercion builds once its walk has ended, paying for its rebuilds from
@@ -48,6 +54,8 @@ use crate::graphqlx::{
   rules::Meanings,
   source::SourceMap,
 };
+
+use unions::{Flats, UnionFacts};
 
 pub(crate) mod closure;
 pub(crate) mod growth;
