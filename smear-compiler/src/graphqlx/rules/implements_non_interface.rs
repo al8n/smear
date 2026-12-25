@@ -18,8 +18,8 @@
 use std::{format, string::String};
 
 use crate::graphqlx::{
-  Cx, DefId, DefKind, Diagnostic, NamedTypeExpr, Path, TypeExprKind, Visitor, code::schema,
-  diagnostic::Excerpt,
+  Cx, DefId, DefKind, Diagnostic, NamedTy, NamedTypeExpr, Path, TyKind, TypeExprKind, Visitor,
+  code::schema, diagnostic::Excerpt,
 };
 
 use super::supplied;
@@ -48,7 +48,9 @@ impl Visitor for ImplementsNonInterface {
       | DefKind::Union
       | DefKind::Enum
       | DefKind::InputObject
-      | DefKind::Directive => return,
+      | DefKind::Directive
+      | DefKind::Constant
+      | DefKind::Alias => return,
     };
     if definition.implements().is_empty() || !supplied(cx, def) {
       return;
@@ -76,6 +78,39 @@ impl Visitor for ImplementsNonInterface {
               "`{}`, which is {kind} and no interface",
               Excerpt(named.name().as_bytes())
             )
+          }
+          TypeExprKind::Alias(_) => {
+            let expanded = model.ty(occurrence.ty());
+            match expanded.kind() {
+              TyKind::Named(NamedTy { def: named, .. }) => {
+                let named = model.def(named);
+                if expanded.non_null() {
+                  format!(
+                    "`{}!`, which is a non-null type and no interface",
+                    Excerpt(named.name().as_bytes())
+                  )
+                } else {
+                  let kind = match named.kind() {
+                    DefKind::Interface => continue,
+                    DefKind::Object => "an object type",
+                    DefKind::Scalar => "a scalar",
+                    DefKind::Union => "a union",
+                    DefKind::Enum => "an enum",
+                    DefKind::InputObject => "an input object",
+                    DefKind::Directive => "a directive",
+                    DefKind::Constant => "a constant",
+                    DefKind::Alias => "a type alias",
+                  };
+                  format!(
+                    "`{}`, which is {kind} and no interface",
+                    Excerpt(named.name().as_bytes())
+                  )
+                }
+              }
+              TyKind::List(_) => String::from("a list type, which is no interface"),
+              TyKind::Param(_) => String::from("a type parameter, which is no interface"),
+              TyKind::Unresolved => continue,
+            }
           }
           // The type parameter as the entry writes it: an extension's own name for its target's
           // parameter is its own.

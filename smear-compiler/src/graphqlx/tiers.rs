@@ -306,6 +306,26 @@ fn edges(builder: &ModelBuilder, defs: usize, pairs: &mut Vec<Edge>) {
           }
         }
       }
+      Some(DefKind::Alias) => {
+        if let Some(aliased) = builder.def_aliased(def)
+          && let Some(ty) = typed(aliased)
+        {
+          pairs.push(Edge {
+            from: node(ty),
+            to: index,
+          });
+        }
+      }
+      Some(DefKind::Constant) => {
+        if let Some(constant_ty) = builder.def_constant_ty(def)
+          && let Some(ty) = typed(constant_ty)
+        {
+          pairs.push(Edge {
+            from: node(ty),
+            to: index,
+          });
+        }
+      }
       _ => {}
     }
   }

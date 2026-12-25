@@ -77,7 +77,7 @@ rule_set! {
 #[test]
 fn the_set_smear_ships_lists_each_rule_with_its_codes() {
   let table: &[(&str, &[Code])] = Rules::TABLE;
-  assert_eq!(table.len(), 33);
+  assert_eq!(table.len(), 34);
   assert_eq!(table[0].0, "DuplicateSchemaDefinition");
   assert_eq!(
     table[0].1,
@@ -258,6 +258,8 @@ fn the_set_smear_ships_lists_each_rule_with_its_codes() {
       Code::new("smear::schema::circular-one-of-input-field"),
     ]
   );
+  assert_eq!(table[33].0, "AliasMisuse");
+  assert_eq!(table[33].1, &[Code::new("smear::graphqlx::alias-misuse")]);
 }
 
 /// A set's table lists each rule by its type's name, in field order, with the codes it lists.

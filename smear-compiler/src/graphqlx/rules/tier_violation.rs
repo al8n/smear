@@ -95,9 +95,9 @@ use std::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
-  ApplicationArgument, ApplicationId, Cx, DefId, DefKind, Diagnostic, DiagnosticKind, MemberId,
-  MemberKind, Model, NamedTypeExpr, Origin, Resolution, Site, Tier, TypeExprId, TypeExprKind,
-  TypeParam, Visitor, diagnostic::Excerpt,
+  AliasTypeExpr, ApplicationArgument, ApplicationId, Cx, DefId, DefKind, Diagnostic,
+  DiagnosticKind, MemberId, MemberKind, Model, NamedTypeExpr, Origin, Resolution, Site, Tier,
+  TypeExprId, TypeExprKind, TypeParam, Visitor, diagnostic::Excerpt,
 };
 
 use super::Silence;
@@ -225,7 +225,8 @@ impl Visitor for TierViolation {
         }
         cx.report(report.build());
       }
-      TypeExprKind::Named(NamedTypeExpr { def, args }) => {
+      TypeExprKind::Named(NamedTypeExpr { def, args })
+      | TypeExprKind::Alias(AliasTypeExpr { def, args }) => {
         let home = model.module(model.def(def).module()).package();
         if home == writer {
           return;
