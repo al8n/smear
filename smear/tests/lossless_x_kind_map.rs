@@ -248,7 +248,7 @@ fn the_only_fold_is_the_line_terminator() {
 
 /// The mapper's forced wildcard arm panics; it does not classify.
 ///
-/// A property of the source, so a source scan — there is no value of type `LosslessToken` that
+/// A property of the source, so a source scan — there is no value of type `LosslessTokenKind` that
 /// reaches the arm, which is the whole reason the arm is dangerous. The danger is not that the
 /// wildcard exists (rustc requires it) but that it could quietly answer: `_ => K::Error` or
 /// `_ => K::Name` would give an unmapped token a real, valid image, and nothing downstream could
@@ -269,7 +269,7 @@ fn the_mapper_wildcard_arm_panics_rather_than_classifying() {
   let mut wildcards: Vec<usize> = Vec::new();
   for (index, line) in lines.iter().enumerate() {
     let trimmed = line.trim_start();
-    if trimmed.starts_with("LosslessToken::") && trimmed.contains("=>") {
+    if trimmed.starts_with("Kind::") && trimmed.contains("=>") {
       named += 1;
     }
     // The two spellings rustc accepts for a catch-all: a binding or a hole.
@@ -280,7 +280,7 @@ fn the_mapper_wildcard_arm_panics_rather_than_classifying() {
 
   assert_eq!(
     named, 44,
-    "the mapper names {named} `LosslessToken::` arms; it must name all 44, or its wildcard is \
+    "the mapper names {named} `Kind::` arms; it must name all 44, or its wildcard is \
      carrying variants the compiler cannot tell it about"
   );
   assert_eq!(

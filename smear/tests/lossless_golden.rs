@@ -336,11 +336,9 @@ const SHAPE_CASES: &[(&str, &str)] = &[
   // agree line for line up to the truncation, and a regression separates them again.
   ("top_level_recovery_at_eof", "type A { f: Int } ???"),
   // Trivia in front of a *retro-wrap* probe, in both of the positions that have one: the `!` that
-  // turns a type into a `NonNullType`, and the `:` that turns a name into an `Alias`. Added
-  // because a mutation found the gap rather than because the shape looked interesting — deleting
-  // `try_eat`'s leading-trivia skip left this whole gate green, and the reason was that no corpus
-  // entry writes `Int !` or `alias : f`. Its two `try_eat` call sites (`ty.rs`, `selection.rs`)
-  // are the only ones in the suite, and without this fixture neither is reachable from here.
+  // turns a type into a `NonNullType`, and the `:` that turns a name into an `Alias`. No corpus
+  // entry writes `Int !` or `alias : f`, so without this fixture a probe that skipped no trivia would
+  // leave this whole gate green.
   (
     "retro_wrap_across_trivia",
     "{ alias : f }\ntype T { g: Int ! }\n",

@@ -9,55 +9,40 @@
 //! `LosslessLimits::max_produce_events` — the **durable** ceiling on the items a lossless parse
 //! produces, and the one no rollback refunds. smear issue #193.
 //!
-//! # The defect this is the gate for
+//! # What it bounds that `max_tokens` does not
 //!
-//! Before this file existed the only token ceiling a caller could set was `max_tokens`, which is
-//! enforced from the lexer's own tally — a field of `LosslessLimits`, which is `Lexer::State`,
-//! which lossless recovery's `sync_balanced` **restores** on its no-match exit. A failed recovery
-//! scan therefore refunded every charge it had made, so the ceiling was reached only by lexemes
-//! that *survived* and a lexeme crossed by eight failed scans was charged once. What actually
-//! bounded the parse was smear issue #168's scan allowance, at `8 * committed + 4096` on a
-//! document that makes no look-ahead; a broken definition header's look-aheads have a meter of the
-//! same figure beside it.
+//! `max_tokens` is the lexer's own tally, a field of `LosslessLimits`, which is `Lexer::State`. A
+//! recovery that searches and goes back **restores** that state. So a failed search takes back every
+//! charge it has made, and a lexeme that eight searches have crossed is counted once.
 //!
-//! Measured at `fcd7f5e`, which is the number the issue is about: `[ type ] ` repeated 2 000 times
-//! is 12 000 lexical items, `with_max_tokens(12_000)` **completed** on it, and the parse produced
-//! **99 963** items. A documented ceiling of 12 000, reached at 8.33 times its own number.
+//! `max_produce_events` is the input's: an item is charged for when the lexer hands it back, and going
+//! back takes nothing back. What the input still holds is there for whoever reads it again, and is not
+//! charged for a second time. It holds a few thousand items, so a document whose searches run to its
+//! end again and again pays for the rest each time.
 //!
-//! The repair installs tokora's input-layer `TokenBudget` at every lossless door. That cell is
-//! charged before the lexer runs, lives outside every `Checkpoint`, and has no public mutator — so
-//! a rollback cannot refund it. **The property comes from the location, not from the direction of
-//! the increment.**
+//! `[ type ] ` repeated 2 000 times is 12 000 lexical items. The parse goes over some 100 000, and
+//! `with_max_tokens(12_000)` **completes** on it.
 //!
-//! # Why a second knob and not a re-pointed one
+//! # Why there are two
 //!
-//! The issue put both on the table and named the hazard in the second: two knobs that both sound
-//! like ceilings. They are two anyway, because they count two things. `max_tokens` counts lexemes
-//! a rewind kept — *how much document do I want looked at* — and `max_produce_events` counts every
-//! item the lexer handed back, a re-lex included — *how much work may this document buy*. On the
-//! document above they disagree by three orders of magnitude, which
-//! [`a_ceiling_refuses_the_parse_whose_work_exceeds_it`] measures on both arms.
+//! They count two things. `max_tokens` counts lexemes a rewind kept — *how much document do I want
+//! looked at* — and `max_produce_events` counts every item the lexer handed back — *how much work may
+//! this document buy*. On the document above they decide opposite ways, which
+//! [`a_ceiling_refuses_the_parse_whose_work_exceeds_it`] measures.
 //!
-//! Re-pointing would also have made one public name mean two different things at the two surfaces
-//! that honour it: a bare `Lexer::with_state` has no `Input` and therefore no durable tally at
-//! all, and `lossless_ceiling_doors.rs` is the shipped gate on `max_tokens` at exactly that
-//! surface. `resync_allowance.rs`'s `max_tokens_does_not_bound_the_work_the_scan_allowance_does`
-//! is the other half of the pair and stands unedited: its subject — the ceiling that is *not* a
-//! work bound, and the guard that bounds an unbudgeted parse — did not move.
+//! A bare `Lexer::with_state` has no input, and therefore only the first: `lossless_ceiling_doors.rs`
+//! is the gate on it there. `resync_allowance.rs`'s
+//! `max_tokens_does_not_bound_the_work_the_scan_allowance_does` is the other half of the pair: the
+//! ceiling that is *not* a bound on work, and the guard that bounds a parse with no budget.
 //!
 //! # The three things this file pins
 //!
 //! - **the door population.** Six shipped `parse_*_with_limits` entry points, and a budget is only
-//!   a budget if every one of them installs it. `lossless_context` is the single funnel and adding
-//!   its fourth argument broke all six loudly — but a door added later can call it and pass
-//!   `usize::MAX`, which compiles. No type closes that: both numbers are `usize`s because the type
-//!   that would tell them apart lives in `smear-lexer`, which the dialect-generic substrate may
-//!   not name. This file is the population gate instead;
-//! - **the terminal diagnostic.** tokora refuses the item **silently** — its own docs say the
-//!   refusal *cannot report itself* — so without a smear-minted report a refused document comes
-//!   back as a `Parse` with a truncated tree, a gap-tiled tail and `has_errors()` answering
-//!   `false`, which is what a document that parsed looks like. One diagnostic, and no tail scan
-//!   behind it;
+//!   a budget if every one of them hands it to the input;
+//! - **the terminal diagnostic.** A stop is no error of the text, so nothing but the door tells it. If it
+//!   did not, a refused document would come back as a `Parse` with a truncated tree, a gap-tiled tail
+//!   and `has_errors()` answering `false`, which is what a document that parsed looks like. One
+//!   diagnostic, and nothing read behind it;
 //! - **that it refuses the work and not the document.** Both arms, on one document and one
 //!   ceiling.
 
@@ -75,19 +60,18 @@ struct Run {
   /// arrives as a gap run rather than as committed tokens, so this stays equal to `src.len()` and
   /// is asserted rather than read for information.
   covered: usize,
-  /// `TokenBudgetTally::spent` at the last recovery call — the durable produce-event count.
+  /// The items that the parse has gone over at the last recovery call, those it went back over
+  /// included.
   spent: usize,
-  /// The **lexer's** own tally at the same call — the rewindable one, and the whole finding is
-  /// that these two are different numbers.
+  /// The items that it has kept at the same call.
   committed: usize,
-  /// How many diagnostics carry `report_token_budget`'s own shape: a **zero-width error**.
+  /// How many diagnostics carry the refusal's own shape: a **zero-width error**.
   ///
   /// The public `Parse` drops the typed payload — `Diagnostic` is `span`, `severity` and
-  /// `skipped_tokens` and nothing else (`smear-parser/src/lossless/runner.rs:22`) — so a cell at
-  /// a shipped door cannot ask a diagnostic which variant it is. What it can ask is the shape,
-  /// and the refusal has one no grammar error in this file's corpus shares: `report_token_budget`
-  /// mints at `SimpleSpan::new(end, end)` where `end` is the committed end, because tokora
-  /// publishes no span for the item it dropped.
+  /// `skipped_tokens` and nothing else — so a cell at a shipped door cannot ask a diagnostic which
+  /// variant it is. What it can ask is the shape, and the refusal has one no grammar error in this
+  /// file's corpus shares: it stands behind the last token the parse took, because the item that was
+  /// refused was not read and has no place.
   ///
   /// **The attribution is a measurement, not an assumption.** Every cell that reads this field
   /// first reads it on the *unbudgeted* parse of the same document at the same door and requires
@@ -173,9 +157,7 @@ type Door = (&'static str, fn(&str, Option<usize>, Option<usize>) -> Run);
 /// How many doors there are, stated here so a door that stops being listed reddens rather than
 /// silently leaving the population.
 ///
-/// Three roots — mixed, SDL-only, executable-only — in each of the two dialects. It is derived
-/// from the tree the same way `ci/source_census/src/roots.rs` derives its caller set: by naming
-/// each one. The count is checked against the enabled dialect set below so a single-dialect build
+/// Three roots — mixed, SDL-only, executable-only — in each of the two dialects. The count is checked against the enabled dialect set below so a single-dialect build
 /// is not silently a three-cell run against a six-cell claim.
 #[allow(clippy::vec_init_then_push)]
 fn doors() -> Vec<Door> {
@@ -230,10 +212,7 @@ const ITEMS: usize = REPS * 6;
 ///
 /// # The plant
 ///
-/// Change one door's `lossless_context` call to pass `usize::MAX` instead of
-/// `limits.max_produce_events()` — the one shape that compiles and is wrong — and that door alone
-/// reddens, naming itself. Removing the argument entirely does not reach this cell, because it
-/// does not compile.
+/// Let `lossless_door!` leave `with_items` out: every cell reddens.
 #[test]
 fn every_lossless_door_installs_the_durable_budget() {
   let src = SHAPE.repeat(REPS);
@@ -259,7 +238,7 @@ fn every_lossless_door_installs_the_durable_budget() {
       "{label}: max_produce_events({ceiling}) let {} tokens into the tree, past the {} a refused \
        parse can hold — the lexemes the ceiling paid for, plus the one gap-run token covering the \
        tail nothing lexed. A token cannot be in the tree without having been lexed, so this door \
-       produced past the ceiling: it is not installing the caller's number at `lossless_context`",
+       produced past the ceiling: it does not hand the caller's number to the input",
       got.items,
       ceiling + 1
     );
@@ -271,9 +250,8 @@ fn every_lossless_door_installs_the_durable_budget() {
     );
     assert!(
       got.errors,
-      "{label}: a refused document reported no error. tokora refuses the item silently, so the \
-       diagnostic `drain_unless_stopped` mints through `FromTokenBudget` is the only thing that \
-       distinguishes this parse from one that succeeded"
+      "{label}: a refused document reported no error, and the door's own report is the only thing \
+       that distinguishes this parse from one that succeeded"
     );
     assert_eq!(
       got.covered,
@@ -292,12 +270,8 @@ fn every_lossless_door_installs_the_durable_budget() {
 ///
 /// # Why one, and why that is the whole cell
 ///
-/// tokora emits a diagnostic for every lexer error a scan crosses, so any drain over an unread
-/// tail turns one refusal into `1 + n` — the amplification smear issue #169 closed at the descent
-/// budget and `drain_unless_terminal` measures at 1, 2, 5, 17 and 65 for tails of 0, 1, 4, 16 and
-/// 64 invalid lexemes. The refusal is one diagnostic only if nothing reads the tail, and what
-/// stops the read is `ErrorData::TokenBudgetExhausted`'s `MaybeTerminal` arm together with
-/// `drain_unless_stopped` returning before the drain.
+/// A lexical error is told as the parse comes to it, so reading a tail that nothing wants turns one
+/// refusal into `1 + n`. The refusal is one diagnostic only if nothing reads the tail.
 ///
 /// The document is chosen so that **nothing else can report**: a prefix of valid definitions the
 /// dialect's mixed root takes without a murmur, then a tail of `n` lexemes that do not lex. Under
@@ -306,8 +280,7 @@ fn every_lossless_door_installs_the_durable_budget() {
 ///
 /// # The plant
 ///
-/// Deleting the early return in `drain_unless_stopped` — leaving the emission — turns the tail
-/// axis from a flat `1` into `1 + n`.
+/// A door that lifts the stop and reads on turns the tail axis from a flat `1` into `1 + n`.
 #[test]
 fn a_refused_document_reports_one_terminal_diagnostic_and_reads_no_tail() {
   // 12 lexemes each, and every one of them lexes and parses cleanly under both dialects' mixed
@@ -366,25 +339,22 @@ fn a_refused_document_reports_one_terminal_diagnostic_and_reads_no_tail() {
 ///
 /// # The two readings, and why both are needed
 ///
-/// `spent` is `TokenBudgetTally::spent` — every item the lexer produced, a re-lex included, in a
-/// cell no rollback refunds. `committed` is the **lexer's** own tally at the same recovery call —
-/// the rewindable one, which `sync_balanced` restores. Both are sampled by
-/// `scan_allowance::record`, at recovery decision points only, so each is a lower bound on this
-/// parse's total rather than the total itself; what they are exact about is the **gap between
-/// them**, because they are read one after the other at the same call.
+/// `spent` is every item that the parse has gone over, those it went back over included, and
+/// `committed` is what it has kept. Both are sampled by `scan_allowance::record`, at recovery decision
+/// points only, so each is a lower bound on this parse's total rather than the total itself; what they
+/// are exact about is the **gap between them**, because they are read at the same call.
 ///
 /// Measured on `[ type ] ` x2000 — 12 000 lexical items — with no ceiling:
 ///
 /// | door | spent | committed | ratio |
 /// |---|---|---|---|
-/// | mixed, both dialects | 99 963 | 11 998 | **8.332** |
-/// | SDL-only, both dialects | 99 963 | 11 998 | **8.332** |
-/// | executable-only, both dialects | 11 999 | 11 998 | **1.000** |
+/// | mixed, both dialects | some 100 000 | 11 998 | **8.3** |
+/// | SDL-only, both dialects | some 100 000 | 11 998 | **8.3** |
+/// | executable-only, both dialects | 11 999 | 11 998 | **1.0** |
 ///
-/// That is the whole of smear issue #193 in one table. The first two rows recover through
-/// `resync_to`, whose `sync_balanced` scan rewinds and refunds the lexer's tally while the input
-/// layer keeps every produce-event; the third reports each definition at its head and resyncs
-/// without scanning, so the two counters stay together.
+/// The first two rows recover through `resync_to`, whose search runs to the end and goes back each
+/// time, further than the input remembers; the third reports each definition at its head and resyncs
+/// without a search, so the two counters stay together.
 ///
 /// # Which is why this cell has both arms, and would be worth much less with one
 ///
@@ -415,9 +385,8 @@ fn a_ceiling_refuses_the_parse_whose_work_exceeds_it() {
     );
     assert!(
       unbudgeted.spent >= unbudgeted.committed,
-      "{label}: `spent` ({}) fell below `committed` ({}). They are read one after the other at \
-       the same recovery call and the durable count includes every item the rewindable one \
-       kept, so this ordering cannot fail without one of the two being read from the wrong cell",
+      "{label}: `spent` ({}) fell below `committed` ({}), and it counts every item that the other \
+       counts",
       unbudgeted.spent,
       unbudgeted.committed
     );
@@ -425,9 +394,8 @@ fn a_ceiling_refuses_the_parse_whose_work_exceeds_it() {
     let got = door(&src, Some(ITEMS), None);
     assert!(
       got.items <= ITEMS + 1,
-      "{label}: the tree carries {} tokens under a ceiling of {ITEMS}. The gate is `spent >= max` \
-       in front of the lexer, so nothing can be produced past it — the one token above the \
-       ceiling is the gap run over the tail",
+      "{label}: the tree carries {} tokens under a ceiling of {ITEMS}. Nothing can be produced past \
+       it — the one token above the ceiling is the gap run over the tail",
       got.items
     );
 
@@ -446,9 +414,8 @@ fn a_ceiling_refuses_the_parse_whose_work_exceeds_it() {
       );
       assert!(
         got.errors,
-        "{label}: a refused document reported no error. tokora refuses the item silently, so the \
-         diagnostic `drain_unless_stopped` mints through `FromTokenBudget` is the only thing that \
-         distinguishes this parse from one that succeeded"
+        "{label}: a refused document reported no error, and the door's own report is the only thing \
+         that distinguishes this parse from one that succeeded"
       );
     } else {
       completed += 1;
@@ -479,15 +446,8 @@ fn a_ceiling_refuses_the_parse_whose_work_exceeds_it() {
 
 /// A ceiling of **zero** refuses the first item there is, and refuses nothing where there is none.
 ///
-/// Codex round 1 named this axis because the boundary is where the two questions tokora's driver
-/// has to tell apart come together: *would an item be refused* and *is there an item*. At
-/// `max_produce_events(0)` the tally is exhausted before the first lex, so every entry takes the
-/// cold path — and the answer must still be "there is no item" over an empty source, positionally,
-/// without a lexer call and without a diagnostic.
-///
-/// Getting that wrong in the other direction is the failure tokora's own docs single out: a
-/// fully-drained input reported as a terminal stop. Here it would be an empty document coming back
-/// with an error on it.
+/// The end of the source is no item. So a budget of nothing stops a parse in front of the first item, and
+/// says nothing about a source that has none.
 #[test]
 fn a_ceiling_of_zero_refuses_the_first_item_and_an_empty_source_has_none() {
   println!("\n== the boundary at zero ==");
@@ -501,8 +461,7 @@ fn a_ceiling_of_zero_refuses_the_first_item_and_an_empty_source_has_none() {
     assert_eq!(
       got.diagnostics, 1,
       "{label}: a zero ceiling over a non-empty source reported {} diagnostics rather than the \
-       one refusal. tokora runs its one-shot probe here — the ceiling is met before the first \
-       lex, so the cold path is the only path this parse takes",
+       one refusal",
       got.diagnostics
     );
     assert!(
@@ -537,10 +496,8 @@ fn a_ceiling_of_zero_refuses_the_first_item_and_an_empty_source_has_none() {
         empty_unbudgeted.errors,
         empty_unbudgeted.items
       ),
-      "{label}: a zero ceiling changed the parse of an EMPTY source. There is no item to refuse — \
-       the lex position is already at the end — so tokora's positional step answers before its \
-       one-shot probe and nothing is charged. A difference here is a fully-parsed document coming \
-       back as a terminal stop, which is the defect that probe exists to avoid"
+      "{label}: a zero ceiling changed the parse of an EMPTY source. There is no item to refuse, so \
+       a document that was read whole comes back as a refused one"
     );
     println!(
       "  {label:<16} {:>8} {:>8} {:>6} {:>9}",
@@ -553,11 +510,8 @@ fn a_ceiling_of_zero_refuses_the_first_item_and_an_empty_source_has_none() {
 ///
 /// # Why this axis exists
 ///
-/// `max_tokens` and `max_produce_events` are enforced by different mechanisms in different cells:
-/// the first by the logos adapter's post-scan `check()` against the lexer's rewindable tally, the
-/// second by tokora's driver in front of the lexer against a tally on the input. Setting both is
-/// the configuration a caller who read both doc entries would write, and nothing until now said
-/// what it does.
+/// The lexer holds `max_tokens` against its own tally, and the input `max_produce_events` against the
+/// items it reads. Setting both is the configuration a caller who read both doc entries would write.
 ///
 /// # What has to hold
 ///
@@ -621,41 +575,19 @@ fn the_two_ceilings_compose_and_the_tighter_one_governs() {
   );
 }
 
-/// Codex round 2's document, and the shape its finding is about: a root that fails **ordinarily**,
-/// returns, and leaves a tail for the drain behind it to lex.
+/// A root that fails **ordinarily**, returns, and leaves a tail for the door to read.
 ///
 /// Nine lexemes — `query`, `Q`, `type`, `T`, `{`, `f`, `:`, `Int`, `}`. An executable root takes
-/// `query Q`, wants a selection set, is handed `type`, and reports the missing set at `8..12`.
-/// That is an ordinary syntax error, so the root's frame returns it and
-/// `drain_unless_stopped`'s `Recoverable` arm hands it to `drain_unless_terminal`, whose
-/// `skip_while(|_| true)` lexes everything after `type` against the same durable tally.
+/// `query Q`, wants a selection set, is handed `type`, and reports the missing set at `8..12`. That is
+/// an ordinary syntax error, so the root returns it, and the door reads everything after `type` against
+/// the same budget.
 const DRAIN_DOC: &str = "query Q type T { f: Int }";
 
-/// A refusal whose **first occurrence is inside the tail drain** is reported — smear issue #193,
-/// Codex round 2.
+/// A refusal that the door is the first to meet, behind a root that has returned, is reported.
 ///
-/// # The defect this is the cell for
-///
-/// `drain_unless_stopped` took its budget reading once, between the root's return and the arm
-/// below it. Two of those arms call `drain_unless_terminal`, and that drain's `skip_while` reads
-/// the same input against the same durable tally — so a refusal the drain was the first to take
-/// was seen by nothing: tokora answers `Ok` on the terminal `Scan::Tripped`, the frame returned
-/// the root's own outcome, and `Cst::finish_partial` tiled the unread tail as a gap run. A
-/// truncated parse carrying only an unrelated syntax diagnostic, which is the silent truncation
-/// the whole commit exists to close, relocated from the root to the drain.
-///
-/// # Measured before the repair, on [`DRAIN_DOC`] at `gql/executable`
-///
-/// | `max_produce_events` | tree tokens | diagnostics | budget refusals named |
-/// |---|---|---|---|
-/// | 0 – 4 | 1 – 5 | 1 | **1** — the root itself met the ceiling, so the old poll saw it |
-/// | **5 – 14** | 6 – 15 | 1 | **0** — the root reported `8..12` and the drain met the ceiling |
-/// | 15 – 20 | 16 | 1 | 0, and none is owed: nothing was refused |
-///
-/// `5` is Codex's own number, and it is the work through the cached `type` token: `query`, the
-/// space, `Q`, the space, `type`. Below it the root has not yet reached the token it reports on;
-/// at it and above, the root's `8..12` is in the sink and the tree is still short of the
-/// document's sixteen.
+/// On [`DRAIN_DOC`] at `gql/executable`, the root meets a ceiling of 0 to 4 itself. From 5 on, which is
+/// the work through `type`, its `8..12` is told, and the door meets the ceiling behind it. From 16 on
+/// nothing is refused. Each parse that is cut names exactly one refusal.
 ///
 /// # What the derived column says, and what it does not
 ///
@@ -668,14 +600,10 @@ const DRAIN_DOC: &str = "query Q type T { f: Int }";
 /// the ceilings the finding is about; it is not read as a claim about which reader spent the last
 /// produce event.
 ///
-/// Two cells carry that claim where it can be made sharply.
-/// [`every_door_names_a_refusal_whichever_reader_first_took_it`] runs the same predicate over
-/// documents with a sixty-lexeme tail, where a resynchronising root's own diagnostic set grows
-/// with the ceiling and the predicate separates cleanly — 44 rows at `gql/executable` and **0** at
-/// the other twenty-three (door, document) pairs. And
-/// `a_refusal_first_taken_inside_the_drain_is_reported_on_both_draining_arms`, in
-/// `smear-parser/src/graphql/lossless/tests.rs`, drives the frame with a root that provably reads
-/// nothing, so the drain is the only reader there is.
+/// [`every_door_names_a_refusal_whichever_reader_first_took_it`] carries that claim where it can be made
+/// sharply: it runs the same predicate over documents with a sixty-lexeme tail, where a
+/// resynchronising root's own diagnostic set grows with the ceiling and the predicate separates
+/// cleanly — 44 rows at `gql/executable` and **0** at the other twenty-three (door, document) pairs.
 #[test]
 fn a_refusal_first_taken_inside_the_tail_drain_is_reported() {
   let mut drained = 0usize;
@@ -711,9 +639,8 @@ fn a_refusal_first_taken_inside_the_tail_drain_is_reported() {
         assert_eq!(
           got.budget_reports, 1,
           "{label}: ceiling={ceiling} truncated the parse to {} tokens of {} and named no \
-           refusal. tokora refuses the item silently and answers `Ok` on the tripped scan, so a \
-           refusal the tail drain was the first to take reaches a consumer as a short tree with \
-           an unrelated syntax diagnostic on it — smear issue #193, Codex round 2",
+           refusal, so it reaches a consumer as a short tree with an unrelated syntax diagnostic \
+           on it",
           got.items, unbudgeted.items
         );
         assert_eq!(
@@ -756,15 +683,13 @@ fn a_refusal_first_taken_inside_the_tail_drain_is_reported() {
 ///
 /// # What this is the population gate for, and why it is not the same claim as the cell above
 ///
-/// The cell above is about one arm at one door. This one asks the question the repair actually
-/// has to answer — *is there any (door, document, ceiling) at which a parse comes back short and
-/// says nothing* — over a grid, with the arm left underived. A refusal is a refusal whether the
-/// root's own return carried it, the drain behind the root took it, or the ceiling was met before
-/// the first lex; all three are in the grid and all three must read `1`.
+/// The cell above is about one arm at one door. This one asks *is there any (door, document, ceiling) at
+/// which a parse comes back short and says nothing* — over a grid, with the arm left underived. A
+/// refusal is a refusal whether the root's own return carried it, the door behind the root met it, or
+/// the ceiling was met before the first item; all three are in the grid and all three must read `1`.
 ///
-/// **`<= 1` is asserted everywhere, not only on the truncated rows.** Two reports for one refusal
-/// is the round-2 defect at the other end, and the second poll this round adds is exactly the kind
-/// of edit that could reopen it — so the grid pins both directions at once.
+/// **`<= 1` is asserted everywhere, not only on the truncated rows**, so the grid pins that no refusal is
+/// told twice, too.
 ///
 /// # The documents
 ///
@@ -780,16 +705,9 @@ fn a_refusal_first_taken_inside_the_tail_drain_is_reported() {
 /// leaves the whole tail to the drain, so it does match. Measured: 44 rows at
 /// `gql/executable`/`exec-fails` and **0** at the other twenty-three pairs.
 ///
-/// That number is a fact about the shipped roots and is deliberately not the assertion. **Five of
-/// the six resynchronise** —
-/// `grep -rcE '^ +RootTurn::Recoverable . [.][.] . => recover::resync_to_definition'` over
-/// `smear-parser/src` lists exactly five code sites (the sixth hit of the looser pattern is
-/// `depth::root_turn`'s own doc block, which is why the anchor is there) — and the sixth root,
-/// GraphQL's executable one, propagates both failure arms
-/// instead: its own divergence, smear issue #168, and the one shipped root that can hand the
-/// drain a tail. A cell that required the drain arm at every door would be requiring five roots
-/// to change their recovery; what is required of all six is the line above it, that a truncated
-/// parse names its refusal.
+/// That number is a fact about the shipped roots and is deliberately not the assertion. Five of the six
+/// resynchronise. GraphQL's executable one returns at the first failure instead, and is the one that
+/// leaves the door a tail. What is required of all six is that a truncated parse names its refusal.
 #[test]
 fn every_door_names_a_refusal_whichever_reader_first_took_it() {
   let tail: String = (0..60).map(|n| format!("z{n} ")).collect();
@@ -823,7 +741,7 @@ fn every_door_names_a_refusal_whichever_reader_first_took_it() {
         assert!(
           got.budget_reports <= 1,
           "{label}/{name}: ceiling={ceiling} named the refusal {} times. One refusal is one \
-           diagnostic — the round-2 property, which the second poll must not reopen",
+           diagnostic",
           got.budget_reports
         );
         if got.items < unbudgeted.items {

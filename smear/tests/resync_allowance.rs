@@ -10,15 +10,15 @@
 //! `recover::unexpected`, `recover::resync_to` and `recover::resync_to_closing` each scan through
 //! `sync_balanced`, whose no-match exit rewinds the whole scan; the caller then advances one token
 //! and asks again, so a tail with no restart point is walked once per token in it.
-//! `lossless/recover.rs`'s `scan_allowance_exhausted`, which every recovery call reads through
-//! `allowances`, bounds the waste. This file is that guard's gate.
+//! `lossless/recover.rs`'s `allowances`, which every recovery call reads, bounds the waste. This file
+//! is that guard's gate.
 //!
 //! # Why the linearity assertions are on `spent` and not on the clock
 //!
 //! The defect was first measured on a machine at load average 54, where the same parse varied
 //! 1.6× between runs — a wall-clock ratio gate would fail for the reason the box was busy rather
-//! than for the reason the parser regressed. `scan_allowance::peak_spent` is
-//! `TokenBudgetTally::spent` at the last recovery call: the produce-event count the guard is
+//! than for the reason the parser regressed. `scan_allowance::peak_spent` is what the parse has gone
+//! over at the last recovery call, each item as often as it was read: the count the guard is
 //! denominated in, deterministic and machine-independent, and the quantity that actually grows
 //! quadratically. Times are printed beside it for a human, and asserted on by nothing.
 //!
@@ -328,7 +328,7 @@ fn assert_linear(root_name: &str, root: fn(&str) -> (usize, usize), unit: &str) 
     ratio < 2.6,
     "{root_name}/{unit:?}: lexer items produced grew x{ratio:.2} for a doubled input \
      ({} -> {}). Recovery is scanning a tail more than a bounded number of times again — see \
-     `scan_allowance_exhausted` in smear-parser/src/lossless/recover.rs.",
+     `allowances` in smear-parser/src/lossless/recover.rs.",
     small.peak_spent,
     large.peak_spent
   );
@@ -357,11 +357,10 @@ fn every_graphql_census_shape_stays_linear() {
 
 /// GraphQL's executable root has no `resync_to_definition` call site, and must not gain one.
 ///
-/// It matches `depth::root_turn`'s verdict like the other five document roots, but returns `Err`
-/// on both non-`Parsed` arms instead of calling `resync_to_definition` on the third, so #168's
-/// resync-shaped witnesses — a definition head parked at
-/// depth 1 — never reach a scan here at all: the `Err` leaves the loop, `drain_unless_stopped`
-/// takes the tail in one pass, and the parse reports the two diagnostics it already had.
+/// The other five document roots go on behind a definition that fails; this one returns the failure. So
+/// #168's resync-shaped witnesses — a definition head parked at depth 1 — never reach a scan here at
+/// all: the `Err` leaves the loop, the door takes the tail in one pass, and the parse reports the two
+/// diagnostics it already had.
 ///
 /// That is why the same units put its GraphQLx twin at ×4.1 before the allowance landed and left
 /// this root at ×2.0. A change that "makes the two dialects symmetrical" adds a quadratic here;
@@ -1135,12 +1134,10 @@ fn the_with_limits_doors_reach_the_same_guard() {
 /// # Why the ceiling does not hold what it looks like it holds
 ///
 /// The tally it refuses past is a field of `LosslessLimits`, and `LosslessLimits` is
-/// `Lexer::State` — the cell `sync_balanced` clones into its `ThroughEntry` and **restores** when
-/// its scan finds no sync point. So a failed scan refunds every charge it made, the ceiling is
-/// reached only by lexemes that survived, and `with_max_tokens(n)` stops the lex one lexeme past
-/// its `n`th survivor while saying nothing about how many attempts produced them. The count a
-/// rollback cannot refund is the input layer's `TokenBudgetTally::spent`, which is what
-/// `scan_allowance::peak_spent` reads.
+/// `Lexer::State`, which a search that finds nothing **restores**. So a failed scan refunds every
+/// charge it made, the ceiling is reached only by lexemes that survived, and `with_max_tokens(n)`
+/// stops the lex one lexeme past its `n`th survivor while saying nothing about how many attempts
+/// produced them. The count that no search takes back is what `scan_allowance::peak_spent` reads.
 ///
 /// # What bounds the durable count instead
 ///
@@ -1152,25 +1149,13 @@ fn the_with_limits_doors_reach_the_same_guard() {
 /// guard alone bounds them at `FACTOR * max_tokens + floor`. The cells below set `max_tokens` to
 /// the document's **own**
 /// lexical size — the most generous ceiling that is still a ceiling, and the one under which the
-/// parse completes rather than truncating — and read 99 963 produce-events against a configured
-/// 12 000.
+/// parse completes rather than truncating — and read some 100 000 items against a configured 12 000.
 ///
-/// # This cell's subject did not move under smear issue #193, and that was the decision
-///
-/// #193 asked whether `max_tokens` should be re-pointed at tokora's durable input-layer
-/// `TokenBudget` or whether a second ceiling should appear beside it, and it named the hazard in
-/// the second: two knobs that both sound like ceilings. The answer is the second one anyway,
-/// because the two count different quantities — `max_tokens` counts lexemes a rewind kept,
-/// `max_produce_events` counts every item the lexer handed back including a re-lex — and on this
-/// very document they disagree by three orders of magnitude: 12 000 parses to the end under the
-/// first and is refused after **four** committed lexemes under the second, because the first
-/// recovery scan alone spends the budget.
-///
-/// So this pin stands unedited rather than being re-aimed or retired. What it measures —
-/// *`max_tokens` is not a work bound, and the scan allowance is what bounds one* — is still true,
-/// still the only bound an **unbudgeted** parse has, with the look-ahead meter beside it where a
-/// definition header makes look-aheads, and still the default every consumer gets.
-/// `smear/tests/durable_token_budget.rs` is the gate on the knob that *is* a work bound.
+/// `max_produce_events` is the knob that is a work bound, and `smear/tests/durable_token_budget.rs` its
+/// gate. It counts every item the lexer handed back where `max_tokens` counts the lexemes a rewind
+/// kept, and on this very document they decide opposite ways: 12 000 parses to the end under the first
+/// and is refused under the second, because the searches read past what the input remembers again and
+/// again.
 ///
 /// # The assertion is two-sided, and each half pins a different thing
 ///
@@ -1211,29 +1196,18 @@ fn the_with_limits_doors_reach_the_same_guard() {
 ///
 /// # The control, because one lexeme of headroom is the whole difference
 ///
-/// At `max_tokens = items - 2` the parse trips the ceiling, and the durable work stops with it:
-/// the tree comes back carrying `max_tokens + 1` tokens and nothing beyond them. That is what
-/// `control.items == items - 1` asserts, and it is the assertion that witnesses the cliff — a
-/// token cannot be in the tree without having been lexed. Measured on `[ type ] ` x2000: **11 999**
-/// tree tokens and 3 diagnostics under `max_tokens(11_998)`, against 12 000 tokens and 99 963
-/// produce-events one lexeme higher. About 12 000 durable lexemes against 99 963 is a factor of
-/// **8.3**, which is the allowance multiplier rather than anything about this shape.
+/// At `max_tokens = items - 2` the parse trips the ceiling, and the work stops with it: a search that a
+/// limit stops keeps what it has crossed, so the tree comes back carrying `max_tokens + 1` tokens and
+/// nothing beyond them. That is what `control.items == items - 1` asserts, and it is the assertion that
+/// witnesses the cliff — a token cannot be in the tree without having been lexed.
 ///
-/// **`control.spent` is not that number and must not be read as one**, which is the mistake an
-/// earlier revision of this paragraph made: it read the 5 below as the work and concluded that the
-/// control "refuses nothing and the recovery never runs". `peak_spent` samples `spent` at recovery
-/// *decision points* only. The control's first `resync_to` happens at `committed = 4` and records
-/// `spent = 5`; that scan is **permitted**, runs until the tally trips, and tokora's `skip_until`
-/// takes its `Scan::Tripped` exit — which commits the scanned prefix at the durable frontier. No
-/// later recovery call re-samples, so the reading stays at 5 while about 12 000 lexemes were
-/// durably produced. `control.spent != 0` is itself the contradiction: only `record()` inside
-/// `allowances` writes it. It is not shape-generic either — the `! ` cells read 1.
+/// **`control.spent` is not that number and must not be read as one.** `peak_spent` samples at recovery
+/// *decision points* only, and the control's first search is its last. It is printed beside
+/// `control.items` as an instrument reading, and asserted on by nothing.
 ///
-/// What survives from that paragraph is `control.refusals == 0`: a ceiling the parse trips bounds
-/// the work outright, where the cells above measure a parse whose ceiling never trips. Without
-/// that half the cell would read as "this shape is quadratic" rather than as "this ceiling is not
-/// a work bound". `control.spent` is printed beside `control.items` as an instrument reading, and
-/// asserted on by nothing.
+/// `control.refusals == 0` says that a ceiling the parse trips bounds the work outright, where the cells
+/// above measure a parse whose ceiling never trips. Without that half the cell would read as "this shape
+/// is quadratic" rather than as "this ceiling is not a work bound".
 #[test]
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
 #[allow(clippy::vec_init_then_push)]
@@ -1315,9 +1289,7 @@ fn max_tokens_does_not_bound_the_work_the_scan_allowance_does() {
         got.spent, unlimited.spent,
         "{dialect} {atom:?} x{reps}: configuring max_tokens changed the parse's durable work. \
          That knob is the rewindable one and it never bounded this number; the durable ceiling \
-         smear issue #193 added is `with_max_produce_events`, which is a second number rather \
-         than a re-pointing of this one — so this reading must not move. \
-         `smear/tests/durable_token_budget.rs` is the gate on the other knob"
+         is `with_max_produce_events`, and `smear/tests/durable_token_budget.rs` is its gate"
       );
       assert!(
         FACTOR * items < got.spent,
@@ -2031,8 +2003,7 @@ fn the_falsifier_is_a_known_difference() {
     (0..=400).contains(&delta),
     "the guard's divergence on this shape moved to {delta:+}, against the +123 recorded when the \
      event-denominated guard landed. Something made the allowance blow earlier or stay blown \
-     longer — check that `scan_allowance_exhausted` is still re-derived per call rather than \
-     latched. (An unqualified `>= unfused` used to stand here and was wrong in general: see the \
+     longer — check that `allowances` is still re-derived per call rather than latched. (An unqualified `>= unfused` used to stand here and was wrong in general: see the \
      two-sided test.)"
   );
 }

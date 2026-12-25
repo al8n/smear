@@ -182,18 +182,10 @@ fn the_ceiling_is_configurable_in_both_directions() {
 ///
 /// # What this pins that [`the_ceiling_is_configurable_in_both_directions`] does not
 ///
-/// That test asks only whether raising works at all, at `MAX_NESTING_DEPTH * 4`. It cannot see
-/// the wall, and until `parse_lossless_with_context` existed there was no wall of smear's to see:
-/// a lossless parse ran under tokora's own `PARSE_DEFAULT_DEPTH`, a number this workspace does not
-/// choose and upstream moved twice inside one unreleased window (64, then 16, then 32) with no
-/// compile error anywhere. The effective ceiling was `min(what you asked for, whatever tokora
-/// currently defaults to)`, so "how deep can a caller actually go" had no answer this file could
-/// assert.
-///
-/// It does now: the doors install `min(ceiling, wall)` as **the** recursion budget, so the two
-/// halves below are the whole contract. Above the wall the refusal's *position* is the evidence —
-/// `wall * 4` bytes in, not the requested ceiling's — because a count alone cannot tell a clamp
-/// from a coincidence.
+/// That test asks only whether raising works at all, at `MAX_NESTING_DEPTH * 4`, and cannot see the
+/// wall. The doors give the parse `min(ceiling, wall)` levels, so the two halves below are the whole
+/// contract. Above the wall the refusal's *position* is the evidence — `wall * 4` bytes in, not the
+/// requested ceiling's — because a count alone cannot tell a clamp from a coincidence.
 ///
 /// # Why the deep cells here are safe, and why that is not a judgement call
 ///
@@ -872,7 +864,7 @@ fn a_graphqlx_braceless_fragment_chain_returns_rather_than_aborting() {
 /// The lossless door refuses the same chain at the same token, and returns.
 ///
 /// This door does not recurse on the shape, and the cell repairs nothing in it. Its
-/// `selection_set` asks for the `{` before it takes a `depth::descend` frame, and `expect` hands
+/// `selection_set` asks for the `{` before it takes a level of the parse, and `expect` hands
 /// the refusal back rather than recording it and reading on, so the first fragment unwinds to the
 /// document root and recovery resumes at the document level. What the cell
 /// holds is that the two doors agree: the first diagnostic is an error on the second `...`, the
@@ -1478,7 +1470,7 @@ fn a_use_group_chain_under_a_recovering_emitter_nests_no_deeper_than_the_ceiling
 
 /// The lossless door holds the same chains, and its bound is the parse's own.
 ///
-/// A group opens through `depth::descend` before it reads its `{`, so the bypass — which the
+/// A group takes a level of the parse before it reads its `{`, so the bypass — which the
 /// lexer's tally cannot see — still spends a frame a level and is refused at the ceiling, where the
 /// syntactic door refuses it at its first `)`. Both doors return, and the tree keeps every byte.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
@@ -2064,7 +2056,7 @@ fn a_schema_missing_its_brace_in_a_module_chain_is_refused_in_the_first_module()
 
 /// The lossless door holds the same chains, and its bound is the parse's own.
 ///
-/// A body opens through `depth::descend` before it reads its `{`, so the bypass — which the lexer's
+/// A body takes a level of the parse before it reads its `{`, so the bypass — which the lexer's
 /// tally cannot see — still spends a frame a level and is refused at the ceiling, where the
 /// syntactic door refuses it at its first `)`. A module with no `{` is reported and closed without a
 /// body, so the braceless chain is a run of sibling modules rather than a nest. Every door returns,
@@ -3447,7 +3439,7 @@ fn a_typed_form_adds_the_green_levels_its_rows_record() {
 /// # Why the ceiling is raised rather than left at the default
 ///
 /// The refusal has to come from the **parse's** budget rather than the lexer's tally, because the
-/// lexer's trip latches tokora's poison boundary and ends the document on its own — which is
+/// lexer's trip ends the document on its own — which is
 /// exactly the accident that hid this. `parse_document_with_limits` at a ceiling above the door's
 /// own clamp puts the parse's ceiling strictly below the lexer's, so the tally cannot fire and the
 /// refusal is the parse's. The ceiling here is a multiple of `MAX_NESTING_DEPTH` rather than
@@ -3495,7 +3487,7 @@ fn a_typed_form_adds_the_green_levels_its_rows_record() {
 /// # What this still does not cover
 ///
 /// * **A malformed tail the *lexer's* tally trips on.** These cells raise the ceiling so the
-///   *parse* refuses; the lexer trip latches a poison boundary and is a different mechanism with
+///   *parse* refuses; the lexer's trip is a different mechanism with
 ///   its own posture, covered by `deep_input_returns_rather_than_aborting` and by
 ///   `lossless::runner::finish_root`'s note rather than here.
 /// * **Malformed bytes *before* the refusal.** The refusal's position is a function of the prefix,
@@ -3503,8 +3495,7 @@ fn a_typed_form_adds_the_green_levels_its_rows_record() {
 /// * **A refusal below a production that catches.** The six document roots catch, and so does a
 ///   GraphQLx module's body, which catches the ordinary failure of an item and returns a refusal
 ///   to its root: the `mod_body` cell below is that one, a refusal under 256 bodies and still one
-///   diagnostic. A production added later that catches would need its own cell —
-///   `depth::descend`'s note records that as the residual.
+///   diagnostic. A production added later that catches would need its own cell.
 /// * **Partial (`Sans-I/O`) input.** Both doors here are `Complete`.
 #[cfg(all(
   feature = "rowan_0_17",
@@ -3862,49 +3853,12 @@ fn a_refusal_ends_every_document_root() {
   assert_eq!(cells, roots.len() * 2, "the cell set collapsed");
 }
 
-/// tokora's **own** descent trip lands terminal in both dialects, and not on a string.
+/// A level that tokora refuses, made into an error of a dialect, is that dialect's own variant for it,
+/// and says that nothing behind it can be read.
 ///
-/// # What this pins, and why it is not covered by anything above
-///
-/// `lossless_error_impls!` generates two conversions onto a dialect's error container that both
-/// mean *the frame budget refused*, and only one of them was repaired by smear issue #169.
-/// `FromNestingLimit` — the one `depth::descend` calls for the **emitted** diagnostic — moved to
-/// `ErrorData::NestingLimitExceeded`, precisely because a `Cow` discriminator is one reword away
-/// from answering `false` forever. `From<RecursionLimitReached>` — the one
-/// [`InputRef::descend`](tokora::InputRef::descend) carries as a where-clause — was left on
-/// `Other("nesting limit exceeded")`, and `Other`'s
-/// [`MaybeTerminal`](tokora::error::MaybeTerminal) arm answers **`false`**. A trip arriving
-/// through it was therefore classified *recoverable*, and a root loop resynchronised past it: the
-/// pre-#169 amplification, on the one carrier #169's repair did not reach. It is on
-/// `NestingLimitExceeded` now, and these four cells are what says so.
-///
-/// # Why it is a value assertion rather than an end-to-end parse
-///
-/// **Not because nothing shipped reaches the conversion.** An earlier revision of this note said
-/// so, on the strength of a pre-check inside `depth::descend` that refused at
-/// `min(ceiling, inp.recursion().limitation())` before ever calling `inp.descend()`. That function
-/// does not work that way any more, and the guidance was obsolete in the direction that matters:
-/// it **probes** — `inp.descend().map(|_| ())` — and the `Err` the probe hands back **is** this
-/// impl's output, which `depth::descend` then returns unchanged after emitting the
-/// `FromNestingLimit` diagnostic beside it. Every lossless parser-frame refusal in either dialect
-/// is a value this impl built, and it is the value the six document roots stop on.
-///
-/// What a parse still cannot do is **redden** on the arm. `depth::root_turn` ends the document
-/// when the entry's error `is_terminal()` **or** when tokora's own resource-trip counter moved
-/// during that entry, and a refusal always moves the counter — so the roots stop on the trip term
-/// whatever arm the carrier answers. That second term is deliberate (smear PR #189), and it is
-/// exactly what makes an end-to-end parse the wrong instrument for this claim: the carrier is the
-/// subject, and the parse has a reason to stop that does not consult it.
-///
-/// So the assertion is on the value. A conversion no test can redden is a conversion that drifts,
-/// which is the argument the `MaybeTerminal` censuses in
-/// `smear-parser/src/*/error/tests/terminal.rs` already make about their own arms.
-///
-/// # The plant
-///
-/// Reverting the conversion body to `Other(Cow::Borrowed("nesting limit exceeded"))` reddens all
-/// four cells here: the two `is_terminal()` reads, because `Other`'s arm is `false`, and the two
-/// `is_nesting_limit_exceeded()` reads, because the value is on the wrong variant.
+/// `From<Halt>` is for whoever wants one type for both ways in which a production fails. A message in its
+/// place would say that the parse can go on, as every message does. No document shows that: a door tells
+/// the stop itself. So the cells read the value.
 #[cfg(all(
   feature = "rowan_0_17",
   feature = "std",
@@ -3915,55 +3869,39 @@ fn a_refusal_ends_every_document_root() {
 fn tokoras_own_descent_trip_lands_terminal_in_both_dialects() {
   use smear::parser::{
     graphql::lossless::GraphqlLosslessErrors, graphqlx::lossless::GraphqlxLosslessErrors,
+    lexer::tk::Halt,
   };
-  use tokora::{
-    error::{MaybeTerminal, RecursionLimitReached},
-    state::RecursionLimiter,
-  };
-
-  /// tokora's own payload, built the way tokora builds it: a limiter driven past its own
-  /// limitation, and the report `check()` hands back. Nothing here invents a value.
-  fn trip<Lang: ?Sized>() -> RecursionLimitReached<usize, Lang> {
-    let mut limiter = RecursionLimiter::with_limitation(0);
-    limiter.increase();
-    let exceeded = limiter
-      .check()
-      .expect_err("depth 1 exceeds a limitation of 0");
-    RecursionLimitReached::of(7usize, exceeded)
-  }
+  use tokora::error::MaybeTerminal;
 
   let mut cells = 0usize;
 
-  let graphql: GraphqlLosslessErrors<&str> = trip::<smear::parser::graphql::GraphQL>().into();
+  let graphql: GraphqlLosslessErrors<&str> = Halt::<usize>::depth(7, 0).into();
   assert!(
     graphql.is_terminal(),
-    "GraphQL: tokora's own descent trip must end the document — a frame budget is never cleared \
-     by more input, so the carrier it arrives on cannot decide the answer"
+    "GraphQL: a refused level must end the document — a frame budget is never cleared by more input"
   );
   cells += 1;
 
-  let graphqlx: GraphqlxLosslessErrors<&str> = trip::<smear::parser::graphqlx::GraphQLx>().into();
+  let graphqlx: GraphqlxLosslessErrors<&str> = Halt::<usize>::depth(7, 0).into();
   assert!(
     graphqlx.is_terminal(),
-    "GraphQLx: tokora's own descent trip must end the document — a frame budget is never cleared \
-     by more input, so the carrier it arrives on cannot decide the answer"
+    "GraphQLx: a refused level must end the document — a frame budget is never cleared by more input"
   );
   cells += 1;
 
-  // `is_terminal()` alone would also pass on a *different* terminal carrier, and the point of the
-  // repair is that both conversions name ONE variant. `IsVariant` is what makes that a
-  // compile-checked question rather than a string one — the failure mode the variant replaced.
+  // `is_terminal()` alone would also pass on a *different* terminal carrier. `IsVariant` makes it a
+  // question that the compiler checks rather than one about a string.
   assert!(
     graphql[0].data().is_nesting_limit_exceeded(),
-    "GraphQL: the backstop must land on the variant `FromNestingLimit` lands on, not on a \
-     second carrier that merely happens to answer the same way"
+    "GraphQL: it must be the variant that a door tells, not a second carrier that merely happens to \
+     answer the same way"
   );
   cells += 1;
 
   assert!(
     graphqlx[0].data().is_nesting_limit_exceeded(),
-    "GraphQLx: the backstop must land on the variant `FromNestingLimit` lands on, not on a \
-     second carrier that merely happens to answer the same way"
+    "GraphQLx: it must be the variant that a door tells, not a second carrier that merely happens to \
+     answer the same way"
   );
   cells += 1;
 
@@ -4371,30 +4309,3 @@ fn coercion_depth_keeps_its_stack_margin() {
     }
   }
 }
-
-// FOUR CELLS OF THIS SUITE LIVE IN `smear-parser/src/graphql/lossless/tests.rs` — smear PR #189,
-// round 5. They drove `root_turn`, `RootStop` and `drain_unless_stopped`, which that round
-// narrowed to `pub(crate)`: this file is an integration test, so it is a separate crate and sees
-// `pub` and nothing else. Moving them was the alternative to losing them.
-//
-// THE ADDRESS IS THE DIALECT'S AND NOT THE SUBSTRATE'S. `smear-parser/src/lossless/depth/tests.rs`
-// is where they landed first and gate 6 — `smear/tests/lossless_isolation.rs` — reddened on it:
-// every one of those cells pins GraphQL's lexer and its `Lang` marker, which under `lossless/`
-// puts a dialect inside the dialect-generic substrate. Recreating that file reddens gate 6 again.
-//
-// They are `a_refusal_is_the_error_returned_even_under_a_rejecting_emitter`,
-// `each_term_of_a_roots_stop_is_alone_on_a_population`,
-// `a_caught_trip_does_not_silence_a_later_failures_drain` and
-// `a_nested_drains_stop_is_not_reclassified_by_the_drain_above_it`. THE FIRST OF THEM DID NOT COME
-// THROUGH THE MOVE UNCHANGED, and an earlier version of this comment said all four did. Round 5
-// rewrote its entry cells to reach the drain through `drain_unless_stopped`, whose residual
-// reading of the trip witness answers before `drain_unless_terminal` is consulted — so that cell
-// measures the witness now and no longer the trait. The trait's own population is carried over
-// there by a fifth cell,
-// `a_terminal_failure_no_turn_classified_stops_the_drain_on_the_trait_alone`, which was written
-// for it in round 6 rather than moved.
-//
-// Every plant recorded in either file is stated over all nineteen cells, because splitting the
-// file did not split the population: `NestingLimitExceeded => false` in both dialects still leaves
-// 18 passing with `tokoras_own_descent_trip_lands_terminal_in_both_dialects` the one that reddens,
-// and that cell is here.

@@ -327,46 +327,30 @@ pub enum ErrorData<S, T, Char = char, Exp = Expectation, StateError = ()> {
   Unclosed(Unclosed),
   /// A token did not satisfy its typed expectation.
   UnexpectedToken(UnexpectedToken<T, Exp>),
-  /// An end of input that stands in for a **terminal scanner stop** — smear issue #177.
+  /// The parse was stopped: a limit that it ran under was met, or its caller ended it.
   ///
-  /// GraphQL's twin carries the reasoning and the shape: a resource-limit trip, or the poison
-  /// boundary it latches, surfaces at a committed leaf as the end-of-input error that leaf would
-  /// have raised anyway, and tokora's
-  /// [`is_terminal`](tokora::error::UnexpectedEnd::is_terminal) mark is the only thing separating
-  /// the two. The dialect difference is which spelling this sits beside: GraphQLx has no
-  /// `EndOfInput` variant, deliberately (see [`Error::unexpected_end_of_input`]), so a *genuine*
-  /// end of input arrives here as an [`UnexpectedToken`](Self::UnexpectedToken) with no found
-  /// token.
-  ///
-  /// **That deliberate absence is not an argument against this variant, and its own note says
-  /// why.** What it refuses is a second spelling of *one* event across two layers of one dialect —
-  /// a difference no consumer could act on and every consumer would have to handle. A scanner stop
-  /// is a different event: it answers the opposite question about whether the parse may continue,
-  /// both layers reach it through the same conversion, and its reader is the parser itself rather
-  /// than a consumer. One spelling per event is what that note asks for, and this is the second
-  /// event.
+  /// It stands where an end of input would, at the same offset, and answers the opposite question: no
+  /// more text can clear it. A *genuine* end of input is an [`UnexpectedToken`](Self::UnexpectedToken)
+  /// with no found token in this dialect, which has no `EndOfInput` variant, deliberately (see
+  /// [`Error::unexpected_end_of_input`]).
   #[from(skip)]
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
   TerminalEndOfInput,
   /// The parse tried to descend one level past the nesting budget.
   ///
-  /// A variant rather than an [`Other`](Self::Other) message for the reason GraphQL's twin
-  /// records: smear issue #169's repair makes the **parser itself** ask whether an error is this
-  /// one, at every document root that catches, and a string discriminator is one edit away from
-  /// answering `false` forever with nothing failing. This enum's [`MaybeTerminal`] arm is the
-  /// reader, and it answers off the variant — beside tokora's resource-trip counter, which the
-  /// substrate's crate-private `root_turn` reads and no error value can discard (smear issue
-  /// #178).
+  /// A variant of its own, so that whoever reads an error can tell a text that is nested too deeply
+  /// from one that is wrong. A lossless door makes it of the stop that a refused level is, once, and
+  /// goes no further; so does `From<Halt>` for a caller that wants one type for both.
   #[from(skip)]
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
   NestingLimitExceeded,
-  /// The input's durable token budget refused an item, so the parse stopped reading.
+  /// The parse has read as many items as it may, so it stopped reading.
   ///
-  /// GraphQL's twin carries the reasoning. In short: tokora refuses the item **silently** — the
-  /// refusal has no diagnostic channel at all — so without this variant a document that ran out
-  /// of `LosslessLimits::max_tokens` comes back indistinguishable from one that parsed.
+  /// [`NestingLimitExceeded`](Self::NestingLimitExceeded)'s twin at the other resource. It is the only
+  /// thing that says that the parse is cut: the text up to there may be right. So a lossless door tells
+  /// it whatever the ceiling on kept diagnostics is.
   #[from(skip)]
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
@@ -396,11 +380,10 @@ pub enum ErrorData<S, T, Char = char, Exp = Expectation, StateError = ()> {
 /// [`NestingLimitExceeded`](Self::NestingLimitExceeded),
 /// [`TokenBudgetExhausted`](Self::TokenBudgetExhausted) and
 /// [`TerminalEndOfInput`](Self::TerminalEndOfInput) are always terminal, and
-/// [`Lexer`](Self::Lexer) is terminal when it holds a `State` refusal — the arm tokora's rule warns
-/// catches people, and the one a scanner trip lands on unmarked when the emitter rejects its
-/// diagnostic. That arm answers only for the keying that can hold the batch; the syntactic
-/// container pins `StateError = ()`, so its `From<LexerErrors>` reads the same `State` variant and
-/// routes to [`TerminalEndOfInput`](Self::TerminalEndOfInput) instead.
+/// [`Lexer`](Self::Lexer) is terminal when it holds a `State` refusal. That arm answers only for the
+/// keying that can hold the batch; the syntactic container pins `StateError = ()`, so its
+/// `From<LexerErrors>` reads the same `State` variant and routes to
+/// [`TerminalEndOfInput`](Self::TerminalEndOfInput) instead.
 ///
 /// GraphQLx has **no `EndOfInput` variant**, deliberately (see
 /// [`Error::unexpected_end_of_input`]): a genuine end of input arrives as `UnexpectedToken` with
@@ -476,24 +459,16 @@ impl<S, T, Char, Exp, StateError> Error<S, T, Char, Exp, StateError> {
   /// Creates a parser-frame nesting refusal.
   ///
   /// `span` is empty and sits at the parse's committed end: a refused frame has consumed nothing
-  /// of its own, so there is no lexeme to point at. This is the producer
-  /// [`ErrorData::NestingLimitExceeded`] is reached through, generic over every parameter of this
-  /// family — unlike `lossless_error_impls!`'s
-  /// [`FromNestingLimit`](crate::lossless::depth::FromNestingLimit) impl, which is pinned to the
-  /// lossless keying.
+  /// of its own, so there is no lexeme to point at.
   #[inline]
   pub const fn nesting_limit_exceeded(span: Span) -> Self {
     Self::new(span, ErrorData::NestingLimitExceeded)
   }
 
-  /// Creates a durable token-budget refusal.
+  /// Creates the error of a parse that has read as many items as it may.
   ///
-  /// `span` is empty and sits at the parse's committed end: tokora drops the refused item where
-  /// it stands and publishes no span for it, so there is no lexeme to point at. This is the
-  /// producer [`ErrorData::TokenBudgetExhausted`] is reached through, generic over every
-  /// parameter of this family — unlike `lossless_error_impls!`'s
-  /// [`FromTokenBudget`](crate::lossless::depth::FromTokenBudget) impl, which is pinned to the
-  /// lossless keying.
+  /// `span` is empty and sits at the parse's committed end: the item that was refused was not read, so
+  /// it has no place.
   #[inline]
   pub const fn token_budget_exhausted(span: Span) -> Self {
     Self::new(span, ErrorData::TokenBudgetExhausted)

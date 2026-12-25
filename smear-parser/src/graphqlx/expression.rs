@@ -6,9 +6,8 @@
 //! operand, the ten of Rust's order. Every operator is taken, so the powers decide no parse: they are
 //! written for whoever evaluates the expression.
 //!
-//! Each token type has one mapping from its kind to an operator's kind, and the productions, the
-//! lossless layer's operator table and the projection read the kinds through it, so none of them and
-//! the AST can disagree.
+//! Each token type has one mapping from its kind to an operator's kind, and the productions of both
+//! layers and the projection read the kinds through it, so none of them and the AST can disagree.
 
 use smear_lexer::graphqlx::syntactic::SyntacticTokenKind;
 
@@ -45,30 +44,17 @@ pub(crate) const fn syntactic_prefix(kind: SyntacticTokenKind) -> Option<PrefixO
 }
 
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
-pub(crate) use lossless::{CONST_EXPR, ConstExpr, tree_binary, tree_prefix};
+pub(crate) use lossless::{lossless_binary, lossless_prefix, tree_binary, tree_prefix};
 
 /// The lossless layer's mappings, for its token and for the tree's token kinds.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 mod lossless {
-  use smear_lexer::graphqlx::lossless::{LosslessToken, LosslessTokenKind};
-  use tokora::{
-    Token,
-    pratt::{PrattInfix, PrattLHS, PrattRHS, PrattTable, Precedenced},
-    token::PrattToken,
-  };
+  use smear_lexer::graphqlx::lossless::LosslessTokenKind;
 
   use crate::graphqlx::{
     ast::{BinaryOperatorKind, PrefixOperatorKind},
     kinds::SyntaxKind,
   };
-
-  /// The marker that names the operator table of a `const { … }` block's expression.
-  pub(crate) struct ConstExpr;
-
-  /// The operator table that tokora's flat driver reads the expression by, at `u8` binding powers.
-  /// Every binary operator associates to the left. The driver runs in its bare mode, which takes every
-  /// operator the table names.
-  pub(crate) const CONST_EXPR: PrattTable<ConstExpr, u8> = PrattTable::new();
 
   /// The binary operator a lossless token of `kind` writes after an operand, and none for every
   /// other kind.
@@ -127,25 +113,6 @@ mod lossless {
       SyntaxKind::Minus => Some(PrefixOperatorKind::Neg),
       SyntaxKind::Bang => Some(PrefixOperatorKind::Not),
       _ => None,
-    }
-  }
-
-  /// A lossless token at a term's head is a prefix operator of the table, or no item of it: the
-  /// operand there is the operand parser's.
-  impl<'a, S> PrattToken<'a, ConstExpr, u8> for LosslessToken<S>
-  where
-    LosslessToken<S>: Token<'a>,
-  {
-    #[inline]
-    fn try_pratt_lhs(&self) -> Option<PrattLHS<(), (), u8>> {
-      lossless_prefix(LosslessTokenKind::from(self))
-        .map(|kind| PrattLHS::Prefix(Precedenced::new((), kind.binding_power())))
-    }
-
-    #[inline]
-    fn try_pratt_rhs(&self) -> Option<PrattRHS<(), (), (), (), u8>> {
-      lossless_binary(LosslessTokenKind::from(self))
-        .map(|kind| PrattRHS::Infix(Precedenced::new(PrattInfix::Left(()), kind.binding_power())))
     }
   }
 }

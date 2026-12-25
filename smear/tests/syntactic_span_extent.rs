@@ -105,13 +105,11 @@
 //! the same liveness floor over the `invalid_` half under it.
 //!
 //! [`a_recovered_group_ends_at_its_last_token_not_at_the_recovery_cursor`] is #75's own
-//! measurement. tokora's delimited shapes span a recovered construct with
-//! [`span_since`](tokora::InputRef::span_since) — cursor to cursor — so a group closed by
-//! recovery ends at the **live lookahead cursor**, which at a wrong closer is that token's start.
-//! `spanned_trimmed` overrides it with the token extent, and the two differ by exactly the trivia
-//! in between. The witness pins which of the two readings is right *in the lexer's terms*: the
-//! recovery cursor is an offset the lexer reports as a token **start** and not a token **end**, so
-//! the cursor reading is `end-not-token-end` — the #68 defect — and the checker is made to say so.
+//! measurement. A group that a recovery closes could end at the token that stands in its closer's
+//! place, or at the last token that the group has taken, and the two differ by exactly the trivia in
+//! between. The witness pins which of the two readings is right *in the lexer's terms*: the first is an
+//! offset the lexer reports as a token **start** and not a token **end**, so that reading is
+//! `end-not-token-end` — the #68 defect — and the checker is made to say so.
 
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -169,10 +167,6 @@ fn parse(src: &str) -> Result<Document<&str>, GraphqlErrors<&str>> {
 
 /// The recording emitter the invalid-corpus sweep runs under: the same one the lossless tower
 /// pins, over this dialect's syntactic error container.
-///
-/// `Verbose`'s third parameter is the grammar brand, and `Emitter<'inp, L, Lang>` is implemented
-/// only where it matches — a bare `Verbose::default()` leaves it at `()` and the context then
-/// fails to be a `ParseContext<…, GraphQL>`.
 type RecoveringEmitter<'inp> = Verbose<GraphqlErrors<&'inp str>, SimpleSpan>;
 
 /// The context [`parse_recovering`] drives: this dialect's syntactic productions with the
@@ -849,17 +843,15 @@ fn recovered_spans_are_token_extents_over_the_invalid_corpus() {
 /// adjudicated in the lexer's terms.
 ///
 /// Two shapes, both a bracket group closed by a `)` with a space in front of it — the value list
-/// inside an argument list, and the list *type* inside a variables definition. tokora reports the
-/// wrong token through the emitter and recovers with a `]` synthesized at the live cursor, spanning
-/// the group with [`span_since`](tokora::InputRef::span_since) — cursor to cursor — so its own
-/// answer ends at the `)`'s start. `spanned_trimmed` overrides that with the token extent, one
-/// token short.
+/// inside an argument list, and the list *type* inside a variables definition. The wrong token is told
+/// and the group closed without it, at the end of the last token it has taken, one short of the
+/// `)`'s start.
 ///
-/// #75 read the override as a shortening bug. It is the opposite, and the **lexer** settles it
-/// without anyone asking the parser: the recovery cursor is an offset the lexer reports as a token
+/// #75 read that as a shortening bug. It is the opposite, and the **lexer** settles it without anyone
+/// asking the parser: the place where the parse stands is an offset the lexer reports as a token
 /// *start* and never as a token *end*, so a node closing there closes in the ignorable byte before
 /// its neighbour — `end-not-token-end`, which is issue #68 exactly. Each case makes
-/// [`extent::check`] say so about the cursor reading, and say nothing about the extent reading.
+/// [`extent::check`] say so about that reading, and say nothing about the extent reading.
 ///
 /// Why these two and not an object or a selection set, which #75 also names: in this dialect they
 /// cannot be driven into a surviving wrong-closer recovery at all. `decide_object_field_head` and

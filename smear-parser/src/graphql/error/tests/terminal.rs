@@ -59,18 +59,8 @@ struct StateErr;
 ///
 /// # Why this is not an end-to-end cell
 ///
-/// Two of the three `true` arms cannot be reached through a shipped door. A `Lexer` error only
-/// becomes an `Err` on the parser's channel when the **emitter rejects** its diagnostic, and both
-/// lossless doors pin `Verbose`, which never rejects; with an accepting emitter a lexer state trip
-/// latches tokora's poison boundary instead, the root loop's peek answers `None`, and the loop
-/// exits `Ok` with no error to classify at all. So the arm is live only for a consumer with a
-/// fail-fast emitter over this dialect's own container — which is precisely the caller tokora's
-/// rule tells to write it, and precisely the caller no in-tree parse is.
-///
-/// That was measured rather than assumed: flipping the `Lexer` arm to `false` left every cell in
-/// `nesting_depth.rs` green, including the rejecting-emitter matrix, whose error type is its own
-/// rather than this container. A predicate no test can redden is a predicate that will drift, so
-/// the arm is pinned here, at the value.
+/// A production gives a stop apart from an error, so no parse asks one of its own errors this, and none
+/// would show an arm that answers wrongly. So each is pinned here, at the value.
 #[test]
 fn the_terminal_arms_answer_for_every_variant() {
   let span = Span::new(0, 1);
@@ -84,21 +74,20 @@ fn the_terminal_arms_answer_for_every_variant() {
     GraphqlError::<&str>::nesting_limit_exceeded(span)
       .into_data()
       .is_terminal(),
-    "the constructor `descend` reaches the variant through must agree with the arm"
+    "the constructor that a door reaches the variant through must agree with the arm"
   );
 
   assert!(
     Data::TokenBudgetExhausted.is_terminal(),
-    "a durable token budget that has refused is never cleared by more input: the tally is \
-     monotone, outside every rollback, and has no public mutator"
+    "a budget of items that is spent is never cleared by more input: going back gives nothing back"
   );
   assert!(
     GraphqlError::<&str>::token_budget_exhausted(span)
       .into_data()
       .is_terminal(),
-    "the constructor `drain_unless_stopped` reaches the variant through must agree with the arm — \
-     and this arm carries more weight than the descent one, because tokora refuses the item \
-     silently and this value is the only report a refused document has"
+    "the constructor that a door reaches the variant through must agree with the arm — and this arm \
+     carries more weight than the descent one, because this value is the only report a refused \
+     document has"
   );
 
   let tripped: LexerErrors<char, StateErr> = LexerErrors::bad_state(span, StateErr);

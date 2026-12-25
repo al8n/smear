@@ -21,12 +21,7 @@
 //! cargo run -p source-census -- --no-probe     # skip D2's `cargo check`; fails, loudly, on purpose
 //! ```
 //!
-//! The [`roots`] census is smear PR #189's, and it is here for the third time for the same three
-//! reasons: it needs the source parsed rather than grepped, a declared table whose every row is an
-//! argument, and a selftest that makes the verdict fire. Its subject is one sentence in
-//! `smear-parser/src/lossless/depth.rs` that three consecutive sweeps wrote wrong.
-//!
-//! Nine modules carry the design and each states its own reasoning:
+//! Eight modules carry the design and each states its own reasoning:
 //!
 //! * [`surface`] — which entries a consumer can reach, derived from the code rather than listed.
 //! * [`rule`] — what counts as a parameter carrying source text, which is the whole judgement.
@@ -34,7 +29,6 @@
 //! * [`diagnose`] — the diagnostic contract's four checks and what each of them derives.
 //! * [`diagnose::probe`] — why D2 hands the trait question to `rustc` instead of answering it.
 //! * [`diagnose::exempt`] — the types recorded as outside the contract, and their arguments.
-//! * [`roots`] — who calls the functions that judge, mint and spend a document root's verdict.
 //! * [`hold`] — the source rules that the soundness of `graphql-proto`'s owned holder rests on.
 //! * [`binding`] — who names what `graphql-http-proto`'s principal binding is made of.
 //!
@@ -49,17 +43,12 @@
 //!   tables go stale in the same instant and the run goes red, rather than reporting a clean crate.
 //! * A run that reads zero public entries, zero parameters, zero error types, zero accessor
 //!   matches or zero inventories fails outright, and so does a D2 probe with nothing in it.
-//! * [`roots`] fails on a source file it cannot parse, on a tree with fewer files than it was
-//!   written against, and on an occurrence of a watched name it cannot classify — a caller set is
-//!   a claim about absence, and absence is only evidence once the instrument has been shown to
-//!   find things.
 
 mod binding;
 mod census;
 mod diagnose;
 mod exempt;
 mod hold;
-mod roots;
 mod rule;
 mod selftest;
 mod surface;
@@ -231,16 +220,12 @@ fn main() -> ExitCode {
   diagnose::render(&contract, outcome.as_ref(), verbose);
   let contract_ok = diagnose::verdict(&contract, outcome.as_ref());
 
-  // Reads a directory rather than a mounted crate root, because its subject is `pub(crate)` and
-  // therefore invisible to `surface`. It is skipped when `--crate-root` points this tool at some
-  // other workspace, where `smear-parser/src` is not there to read.
-  let (roots_ok, hold_ok, binding_ok) = if defaulted {
-    match roots::repository_root() {
+  // These read directories rather than a mounted crate root, because their subjects are `pub(crate)`
+  // and therefore invisible to `surface`. They are skipped when `--crate-root` points this tool at
+  // some other workspace, where those directories are not there to read.
+  let (hold_ok, binding_ok) = if defaulted {
+    match repository_root() {
       Ok(repository) => {
-        let report = roots::detect(&repository);
-        roots::render(&report, verbose);
-        let r_ok = roots::verdict(&report);
-
         let hold_report = hold::detect(&repository);
         hold::render(&hold_report, verbose);
         let h_ok = hold::verdict(&hold_report);
@@ -251,27 +236,52 @@ fn main() -> ExitCode {
           binding::render(&binding_report);
           b_ok &= binding::verdict(&binding_report);
         }
-        (r_ok, h_ok, b_ok)
+        (h_ok, b_ok)
       }
       Err(message) => {
         error(&format!(
-          "the caller/hold/binding censuses could not be run at all: {message}"
+          "the hold and binding censuses could not be run at all: {message}"
         ));
-        (false, false, false)
+        (false, false)
       }
     }
   } else {
-    (true, true, true)
+    (true, true)
   };
 
-  if source_ok && contract_ok && probe_ok && roots_ok && hold_ok && binding_ok {
+  if source_ok && contract_ok && probe_ok && hold_ok && binding_ok {
     ExitCode::SUCCESS
   } else {
     ExitCode::FAILURE
   }
 }
 
-/// Both selftests, so `--selftest` means what it says rather than "the first one".
+/// Where the repository root is, from wherever this was run.
+///
+/// The same two candidates `main` tries for its own crate roots: the working directory first, so
+/// a run from the repository root works, then this crate's own location, which is fixed relative
+/// to the repository, so `cargo test -p source-census` works too.
+fn repository_root() -> Result<PathBuf, String> {
+  /// A directory that this repository has.
+  const TREE: &str = "graphql-proto/src";
+
+  let here = PathBuf::from(".");
+  if here.join(TREE).is_dir() {
+    return Ok(here);
+  }
+  let beside = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    .join("..")
+    .join("..");
+  if beside.join(TREE).is_dir() {
+    return Ok(beside);
+  }
+  Err(format!(
+    "no {TREE} in the working directory or beside {} — run this from the repository root",
+    env!("CARGO_MANIFEST_DIR")
+  ))
+}
+
+/// Every selftest, so `--selftest` means what it says rather than "the first one".
 fn selftests() -> ExitCode {
   let mut ok = true;
   match selftest::run() {
@@ -288,16 +298,6 @@ fn selftests() -> ExitCode {
     Ok(cases) => println!("diagnostic-census selftest OK: {cases} cases"),
     Err(problems) => {
       error("the diagnostic-contract selftest did not behave as `diagnose`'s header claims");
-      for problem in problems {
-        println!("  - {problem}");
-      }
-      ok = false;
-    }
-  }
-  match roots::selftest() {
-    Ok(cases) => println!("caller-census selftest OK: {cases} cases"),
-    Err(problems) => {
-      error("the caller census did not read the shapes `roots`'s header claims it reads");
       for problem in problems {
         println!("  - {problem}");
       }

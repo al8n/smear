@@ -29,28 +29,24 @@ use smear_lexer::graphqlx::{
   lossless::{LosslessLexer, LosslessToken, LosslessTokenKind},
 };
 use tokora::{
-  InputRef,
-  // Aliased because this module also declares a `Lexer` **type alias** — the name the shared
-  // macros in `crate::lossless` reach this dialect's lexer by — and a trait and a type alias share
-  // one namespace.
-  Lexer as TokoraLexer,
-  SimpleSpan,
-  Source,
+  SimpleSpan, Source,
   error::{
-    NonAssociativeChain, PrattStackFull, RecursionLimitReached, UnexpectedEoLhs, UnexpectedEoRhs,
+    NonAssociativeChain, PrattStackFull, UnclosedAngle, UnclosedBrace, UnclosedBracket,
+    UnclosedParen, UnexpectedEoLhs, UnexpectedEoRhs,
   },
-  input::Descent,
   state::LimitExceeded,
   utils::Expected,
 };
 
 use crate::{
-  combinator::old::ErrorOf,
   graphqlx::{
     GraphQLx,
     error::{Error as DialectError, ErrorData, Errors as DialectErrors, Expectation},
   },
-  lossless::depth::FromNestingLimit,
+  lossless::{
+    LosslessContext,
+    tk::{self, Context},
+  },
 };
 
 pub use crate::graphqlx::kinds::GraphQLxLang;
@@ -63,20 +59,14 @@ pub type SyntaxToken = rowan_0_17::SyntaxToken<GraphQLxLang>;
 pub type SyntaxElement = rowan_0_17::SyntaxElement<GraphQLxLang>;
 
 /// The source slice emitted by [`GraphqlxLosslessLexer`] for `Src`.
-///
-/// Declared before the lexer alias, not after it as in `syntactic/`, because the lexer alias is
-/// written in terms of this one.
 #[allow(type_alias_bounds)]
 pub type GraphqlxLosslessSlice<'inp, Src: Source<usize> + ?Sized> =
   <Src as Source<usize>>::Slice<'inp>;
 
 /// The concrete lexer used by GraphQLx lossless productions over `Src`.
 ///
-/// **Note the argument.** `LosslessLexer<'a, S = &'a str>` in
-/// `smear-lexer/src/graphqlx/lossless/mod.rs` is parameterised by the **slice** type, not by the
-/// source type — unlike `SyntacticLexer`, which takes the source. Writing
-/// `LosslessLexer<'inp, Src>` here compiles into a lexer over the wrong token and then fails far
-/// away, at the first `Lexer<'inp>` obligation.
+/// `LosslessLexer` has the **slice** as its parameter, and not the source as `SyntacticLexer` has.
+/// `LosslessLexer<'inp, Src>` is a type as well, and no lexer: the compiler says so far from here.
 #[allow(type_alias_bounds)]
 pub type GraphqlxLosslessLexer<'inp, Src: Source<usize> + ?Sized> =
   LosslessLexer<'inp, GraphqlxLosslessSlice<'inp, Src>>;
@@ -86,36 +76,54 @@ pub type GraphqlxLosslessLexer<'inp, Src: Source<usize> + ?Sized> =
 pub type GraphqlxLosslessToken<'inp, Src: Source<usize> + ?Sized> =
   LosslessToken<GraphqlxLosslessSlice<'inp, Src>>;
 
-/// The parser error emitted by a GraphQLx lossless production.
+/// The error that a GraphQLx lossless production in context `C` ends with.
 #[allow(type_alias_bounds)]
-pub type GraphqlxLosslessError<'inp, Src: Source<usize> + ?Sized, Ctx>
-where
-  GraphqlxLosslessLexer<'inp, Src>: TokoraLexer<'inp>,
-  Ctx: tokora::ParseContext<'inp, GraphqlxLosslessLexer<'inp, Src>, GraphQLx>,
-= ErrorOf<'inp, GraphqlxLosslessLexer<'inp, Src>, Ctx, GraphQLx>;
+pub type GraphqlxLosslessError<'inp, C: Context<'inp>> = C::Error;
 
-/// A mutable GraphQLx lossless parser input over `Src` and parser context `Ctx`.
+/// A GraphQLx lossless parser input in context `C`.
 #[allow(type_alias_bounds)]
-pub type GraphqlxLosslessInput<'inp, 'input, Src: Source<usize> + ?Sized, Ctx>
-where
-  GraphqlxLosslessLexer<'inp, Src>: TokoraLexer<'inp>,
-  Ctx: tokora::ParseContext<'inp, GraphqlxLosslessLexer<'inp, Src>, GraphQLx>,
-= InputRef<'inp, 'input, GraphqlxLosslessLexer<'inp, Src>, Ctx, GraphQLx>;
+pub type GraphqlxLosslessInput<'inp, C: Context<'inp>> = tk::Input<'inp, C>;
+
+/// What a GraphQLx lossless production asks of the context it runs in, and all of it.
+///
+/// The lexer gives this dialect's tokens of a text and counts its limits, and the error takes a pair that
+/// is not ended, `<>` among them, and a path that begins with a `::`. What every dialect's productions
+/// ask besides is [`LosslessContext`].
+///
+/// Every context that fits is one.
+pub trait GraphqlxLosslessContext<'inp>:
+  LosslessContext<'inp>
+  + Context<
+    'inp,
+    Lang = GraphQLx,
+    Lexer: tk::Lexer<'inp, Token = LosslessToken<&'inp str>, State = LexerState>,
+    Error: From<UnclosedBracket<SimpleSpan, GraphQLx>>
+             + From<UnclosedBrace<SimpleSpan, GraphQLx>>
+             + From<UnclosedParen<SimpleSpan, GraphQLx>>
+             + From<UnclosedAngle<SimpleSpan, GraphQLx>>
+             + From<LeadingSeparator>,
+  >
+{
+}
+
+impl<'inp, C> GraphqlxLosslessContext<'inp> for C where
+  C: LosslessContext<'inp>
+    + Context<
+      'inp,
+      Lang = GraphQLx,
+      Lexer: tk::Lexer<'inp, Token = LosslessToken<&'inp str>, State = LexerState>,
+      Error: From<UnclosedBracket<SimpleSpan, GraphQLx>>
+               + From<UnclosedBrace<SimpleSpan, GraphQLx>>
+               + From<UnclosedParen<SimpleSpan, GraphQLx>>
+               + From<UnclosedAngle<SimpleSpan, GraphQLx>>
+               + From<LeadingSeparator>,
+    >
+{
+}
 
 // ---------------------------------------------------------------------------------------------
-// The eight names the shared macros in `crate::lossless` reach this dialect by.
-//
-// Aliases, not renames, exactly as GraphQL's are: the `GraphqlxLossless*` spellings stay, because
-// they are what every signature in this suite reads. What these buy is that
-// `lossless_production!` and `lossless_drivers!` — written once, over `Input`, `Error`, `Token`,
-// `Lexer`, `LexerState`, `Brand`, `TokenKind` and `Keyword` — apply here with nothing but a
-// `dialect =` header.
-//
-// The macros take **two fixed idents** (`graphqlx::lossless`), not a `$dialect:path`. That is not
-// a style choice: a `:path` fragment is an opaque AST node, so `$dialect::Input<…>` parses as an
-// associated item, and a `$($d:ident)::+` run cannot nest inside the repetition that walks the
-// productions. The consequence is the one this module satisfies by existing: a dialect lives at
-// exactly `crate::<a>::<b>`.
+// The names by which the shared macros in `crate::lossless` reach this dialect: each dialect has the
+// same ones beside its own spellings.
 // ---------------------------------------------------------------------------------------------
 
 /// This dialect's tokora grammar brand.
@@ -135,13 +143,11 @@ pub type Keyword = smear_lexer::graphqlx::ContextualKeyword;
 #[allow(type_alias_bounds)]
 pub type Lexer<'inp, Src: Source<usize> + ?Sized> = GraphqlxLosslessLexer<'inp, Src>;
 
-/// The state this dialect's lossless lex runs under, which holds its resource budget — the Logos
-/// `Extras`, and the [`Lexer::State`](tokora::Lexer::State) the shared production bundle pins.
+/// The resource budget this dialect's lossless lex runs under, and whether it is in a `const { … }`
+/// block: the lexer's state.
 ///
-/// Pinned rather than left as a projection because a production has to *read* it: the nesting
-/// ceiling a parse was configured with lives here, and this module's `descend` hands it to the
-/// parser-frame budget. Over a generic `Src` the projection has nothing to normalize against
-/// without the equality, exactly as the token's `Kind` does not.
+/// A production reads it: how many braces are open tells which one a `}` ends. A block's production
+/// changes it, and no other does.
 pub type LexerState = smear_lexer::graphqlx::lossless::LosslessState;
 
 /// [`GraphqlxLosslessToken`], under the name the shared macros reach it by.
@@ -150,58 +156,11 @@ pub type Token<'inp, Src: Source<usize> + ?Sized> = GraphqlxLosslessToken<'inp, 
 
 /// [`GraphqlxLosslessInput`], under the name the shared macros reach it by.
 #[allow(type_alias_bounds)]
-pub type Input<'inp, 'input, Src: Source<usize> + ?Sized, Ctx> =
-  GraphqlxLosslessInput<'inp, 'input, Src, Ctx>;
+pub type Input<'inp, C: Context<'inp>> = GraphqlxLosslessInput<'inp, C>;
 
 /// [`GraphqlxLosslessError`], under the name the shared macros reach it by.
 #[allow(type_alias_bounds)]
-pub type Error<'inp, Src: Source<usize> + ?Sized, Ctx> = GraphqlxLosslessError<'inp, Src, Ctx>;
-
-/// Enters one level of parser recursion under the budget the door installed.
-///
-/// A pass-through to [`crate::lossless::depth::descend`], which is where the reasoning lives, and
-/// it is deliberately still a per-dialect function after losing its body. It used to read
-/// `inp.state().max_nesting_depth()` and hand the number down, because the substrate may not name
-/// `smear-lexer`; the ceiling now arrives as the parse's own
-/// [`RecursionLimiter`](tokora::state::RecursionLimiter), installed once at the
-/// door, so there is no number left to read on this side of the line. What the wrapper still buys
-/// is that every production writes one call against this dialect's concrete input, error and
-/// brand, so a bound that stops holding is reported here rather than at twenty-eight call sites.
-///
-/// **Bind the guard for the whole frame** — `let mut frame = descend(inp)?; let inp = &mut *frame;`
-/// — because dropping it early releases the level before the recursion it was taken for, which
-/// type-checks and silently reinstates the unbounded descent.
-///
-/// **Take the level once the opener is known to be there.** At the wall a frame taken for a
-/// bracket that is not there is refused as the nesting limit, which ends the document, where the
-/// syntactic layer reports the missing bracket as an unexpected token. A production whose caller
-/// has not peeked its opener asks for it first, as `selection_set` and `collection_body` do.
-#[inline]
-pub(crate) fn descend<'r, 'inp, 'input, Src, Ctx>(
-  inp: &'r mut GraphqlxLosslessInput<'inp, 'input, Src, Ctx>,
-) -> Result<
-  Descent<'r, 'inp, 'input, GraphqlxLosslessLexer<'inp, Src>, Ctx, GraphQLx>,
-  GraphqlxLosslessError<'inp, Src, Ctx>,
->
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxLosslessToken<'inp, Src>: tokora::Token<'inp, Kind = TokenKind>
-    + tokora::lexer::FromLogos<'inp>
-    + Clone
-    + tokora::utils::DowncastRef<Keyword>,
-  GraphqlxLosslessLexer<'inp, Src>: TokoraLexer<
-      'inp,
-      Token = GraphqlxLosslessToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = LexerState,
-    >,
-  Ctx: tokora::ParseContext<'inp, GraphqlxLosslessLexer<'inp, Src>, GraphQLx>,
-  GraphqlxLosslessError<'inp, Src, Ctx>:
-    From<RecursionLimitReached<usize, GraphQLx>> + FromNestingLimit,
-{
-  crate::lossless::depth::descend(inp)
-}
+pub type Error<'inp, C: Context<'inp>> = GraphqlxLosslessError<'inp, C>;
 
 /// One error value a GraphQLx lossless parse can record.
 ///
@@ -214,10 +173,8 @@ pub type GraphqlxLosslessErrorValue<S> =
 
 /// The error container the lossless driver pins for `Verbose`.
 ///
-/// Productions never name this: they name [`GraphqlxLosslessError`], which projects the error out
-/// of the parse context, and constrain it with `From<…>` bounds. Only
-/// [`runner::parse_document`] — the one place a concrete context is chosen — has to say which
-/// container that is.
+/// Productions never name this. Only [`runner::parse_document`] — the one place a concrete context is
+/// chosen — has to say which container that is.
 pub type GraphqlxLosslessErrors<S> =
   DialectErrors<S, LosslessTokenKind, char, Expectation, LimitExceeded>;
 
@@ -229,12 +186,7 @@ crate::lossless::lossless_error_impls! {
   lexer_errors = LexerErrors;
   error_data   = ErrorData;
   expectation  = expectation_of;
-  // **Four pairs, and the fourth is not decoration.** GraphQLx's lexer depth-counts `<` and `>`
-  // alongside the other three (`increase_recursion!`/`decrease_recursion!`,
-  // `smear-lexer/src/graphqlx/syntactic/mod.rs:807-814`), so `<…>` is a genuinely balanced pair
-  // and an unterminated one has a real report to make. `unclosed_angle` already existed on the
-  // dialect error (`graphqlx/error/mod.rs:473`), so the fourth pair costs nothing here and does
-  // not fall through to the catch-all's `ErrorData::Other("unclosed delimiter")`.
+  // GraphQLx's lexer counts `<` and `>` with the other three, so `<…>` is a pair like them.
   unclosed     = {
     "[]" => unclosed_list,
     "()" => unclosed_parentheses,
@@ -243,29 +195,20 @@ crate::lossless::lossless_error_impls! {
   };
 }
 
-/// A dialect error container that can name a path refused for the `::` it starts with: the
-/// syntactic layer's `leading-path-separator`, which tokora has no error type for.
-///
-/// A trait rather than a `From` bound, for [`FromNestingLimit`]'s reason, and so that the
-/// `lossless_production!` bundle carries it with no lifetime or source of its own beside the
-/// expression driver's refusals.
-pub(crate) trait FromLeadingSeparator {
-  /// The `::` at `span` starts a path, where a path's root is written in front of its first `::`.
-  fn leading_separator(span: SimpleSpan) -> Self;
-}
+/// A path that begins with a `::`, where a path's root is written in front of its first `::`: the
+/// syntactic layer's `leading-path-separator`, at the `::`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeadingSeparator(pub SimpleSpan);
 
-impl<S> FromLeadingSeparator for GraphqlxLosslessErrors<S> {
+impl<S> From<LeadingSeparator> for GraphqlxLosslessErrors<S> {
   #[inline]
-  fn leading_separator(span: SimpleSpan) -> Self {
+  fn from(LeadingSeparator(span): LeadingSeparator) -> Self {
     GraphqlxLosslessErrorValue::leading_path_separator(span).into()
   }
 }
 
-// THE FOUR REFUSALS OF TOKORA'S FLAT EXPRESSION DRIVER, written here rather than in
-// `lossless_error_impls!` because this dialect alone reads an expression, and GraphQL's container
-// converts none of them. As in the syntactic container, whose conversions carry why, no parse
-// raises one: a missing operand routes on its terminal mark as the end of input does, a repeated
-// non-associative operator is a token refusal, and a full stack is terminal.
+// What tokora's driver for expressions can refuse. No production here runs it: a block's expression is
+// read in a loop of its own. A grammar over this dialect's errors may.
 impl<S, Lang: ?Sized> From<UnexpectedEoLhs<usize, Lang>> for GraphqlxLosslessErrors<S> {
   #[inline]
   fn from(err: UnexpectedEoLhs<usize, Lang>) -> Self {

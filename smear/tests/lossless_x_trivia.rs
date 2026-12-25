@@ -812,8 +812,8 @@ fn the_injection_and_the_shape_projection_are_both_live() {
 /// A junction at which an atom's answer decides something, named by the pair that forms it.
 ///
 /// Four, and the first two are GraphQLx's own. The last two are the retro-wrap probes GraphQL also
-/// has — `try_eat` is reached from the alias probe after a field name and the non-null probe after a
-/// type, and its `skip_while` is the only thing that lets either see past trivia.
+/// has — the alias probe after a field name and the non-null probe after a type ask `eat_if`, and its
+/// skip is the only thing that lets either see past trivia.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Junction {
   /// `set` or `map`, trivia, then `!` — the value retro-wrap probe. Without the skip the keyword
@@ -856,7 +856,7 @@ const ALL_JUNCTIONS: &[Junction] = &[
 /// and the answer is not Phase A's.**
 ///
 /// Phase A found its GraphQL corpus padding *neither* of the two junctions it names, which is what
-/// let it say the injection sweep was the corpus's only witness for `try_eat`'s skip. GraphQLx pads
+/// let it say the injection sweep was the corpus's only witness for a probe's skip. GraphQLx pads
 /// one of four, and not as a side effect of how the form is written: `set!{ 1, 2 }` is written
 /// tight, and the corpus carries the padded spelling because trivia between `set`, `!` and `{` is a
 /// ruling of its own —

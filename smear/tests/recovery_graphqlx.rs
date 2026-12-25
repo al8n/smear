@@ -239,16 +239,16 @@ mod lossless {
   /// a refusal from one that catches it. Here the parse's own nesting ceiling refuses, under
   /// three bodies whose junk keeps the lexer's tally low.
   ///
-  /// The ceiling and the counts, from `depth::descend` and the limits:
+  /// The ceiling and the counts, from the levels of the parse and the limits:
   ///
   /// - `with_max_nesting_depth(3)` gives the parse `parse_ceiling()`, 3, which is below
-  ///   `HARD_MAX`, and every body takes one frame through `descend` before it reads its `{`.
+  ///   `HARD_MAX`, and every body takes one level through `descend` before it reads its `{`.
   ///   Nothing else in this text descends, so the bodies of `a`, `b` and `c` are the three
   ///   frames, and `d`'s, the fourth, is refused before its `{` is read.
   /// - The lexer's tally is blind to which closer answers which opener, and each `)` undoes the
   ///   `{` in front of it: the tally reads 1 after each body's `{` and 0 after each `)`, never
   ///   more than 1, so the lexer's own ceiling of 3 never trips.
-  /// - Each `)` is junk between two items, one report each, and `descend` reports the refusal:
+  /// - Each `)` is junk between two items, one report each, and the door reports the refusal:
   ///   four. The refusal ends the document, so no body on the way out reports anything, and
   ///   nothing after it is read: `D`, inside the refused body, and `C`, `B` and `Z` after it.
   ///
@@ -1293,14 +1293,11 @@ mod lossless {
     }
   }
 
-  /// The same at every produce-event budget up to four times the text's lexemes, room for what a
-  /// parse that takes a skip back lexes twice.
+  /// The same at every budget of items up to four times the text's lexemes.
   ///
-  /// This budget is the one no rollback refunds. A skip it stops after the `}` is taken back like
-  /// the others, and the second scan, which would have to lex again what the budget no longer pays
-  /// for, is refused before it takes anything, so the parse ends in front of the junk with every
-  /// module around it unclosed. In [`WITNESS`] nothing is lexed twice before the skip, so budgets
-  /// 17 to 26 stop it after the `}`, as they do with `max_tokens`.
+  /// No rollback gives any of it back. A skip it stops after the `}` is taken back like the others, and
+  /// what that skip has read is there for the second, which keeps its hole in front of the `}`. In
+  /// [`WITNESS`] budgets 17 to 26 stop the first after the `}`, as they do with `max_tokens`.
   #[test]
   fn the_braces_hold_under_every_produce_event_budget() {
     for text in UNDER_LIMITS {
@@ -1323,18 +1320,14 @@ mod lossless {
   /// are the witness's junk, and `m`'s `}` is the brace the skip did not open.
   const REPLAYED: &str = "mod m { scalar A @d((((}))scalar B }";
 
-  /// [`REPLAYED`] at every produce-event budget from none to one past the least at which it reads
-  /// `B`, held to the braces as written at both roots.
+  /// [`REPLAYED`] at every budget of items from none to well past its lexemes, held to the braces as
+  /// written at both roots.
   ///
-  /// Every space is a lexeme, and nothing is lexed twice before the skip. The list takes its own
-  /// `(` as lexeme 13 and peeks the junk `(` at 14. The skip from there lexes 15 to 19, `m`'s `}` at
-  /// 17, and stops at `scalar`, lexeme 20, so the parse has spent 20 events. The hole holds the
-  /// `}`, so the attempt is declined, and the second scan lexes 14 to 17 again as events 21 to 24.
-  /// Budgets 20 to 23 stop that second scan after a skip that found its restart point: it keeps
-  /// nothing, `(`, `((` or `(((`, and `m` is left open. Budgets 17 to 19 stop the skip itself after
-  /// the `}`, and the second scan is refused before it takes anything. From 24 on `m` closes on its
-  /// own `}`. The root then reads `)`, `)`, `scalar`, the space and `B` as events 25 to 29, so `B`
-  /// is read from 29 on, and the sweep runs to 30.
+  /// Every space is a lexeme. The list takes its own `(` as lexeme 13, and the junk `(` is 14. The skip
+  /// from there reads 15 to 19, `m`'s `}` at 17, and stops at `scalar`, lexeme 20. The hole holds the
+  /// `}`, so it is taken back, and the second keeps `(((` in front of the `}`, which is then `m`'s.
+  /// Budgets 17 to 19 stop the first skip after the `}`, and what it has read is there for the second,
+  /// which costs nothing.
   #[test]
   fn the_braces_hold_while_a_skip_is_scanned_again_under_every_produce_event_budget() {
     for max in 0..=30 {
@@ -2998,9 +2991,8 @@ mod lossless {
 
   /// A run takes each token once and gives none back. It asks about no name inside a brace, so a
   /// run whose operand nests braces sixteen deep reads to its end under a produce-event budget of
-  /// one event for each lexeme and one more, as `run_texts`'s two-deep text does. Where it asks
-  /// about the names behind a `(` left open, a name and what follows it are read once more, so
-  /// three such names read to the end under three events for each lexeme.
+  /// one event for each lexeme and one more, as `run_texts`'s two-deep text does. Three names behind a
+  /// `(` left open, which it asks about, read to the end under three events for each lexeme.
   #[test]
   fn a_run_reads_no_token_twice() {
     let mut nested = String::from("{ q: ~ }");
@@ -4279,14 +4271,10 @@ mod lossless {
       .unwrap_or_else(|| panic!("{text} reads under no budget"))
   }
 
-  /// The peek window lexes nothing twice where it meets no end of input across a run of lexer
-  /// errors: a header's argument named like a definition's keyword reads under the least
-  /// produce-event budget the same text reads under with a name that spells nothing, and so does a
-  /// described member of a directive definition, whose name is asked behind its description as an
-  /// undescribed member's is, the token behind it read through the window, which retains it with
-  /// the lexer errors in front of it. The last text's errors have a `:` behind them. Where a window
-  /// meets the end of input across such a run, the parse lexes the run a second time, a known
-  /// exception that al8n/tokora#380 tracks.
+  /// What stands behind a name costs nothing to look at: a header's argument named like a definition's
+  /// keyword reads under the least budget of items the same text reads under with a name that spells
+  /// nothing, and so does a described member of a directive definition, whose name is asked behind its
+  /// description as an undescribed member's is, with lexer errors behind it as well.
   #[test]
   fn the_window_lexes_nothing_twice() {
     let text = "scalar X @extern(lang: \"rust\", type: \"x\")";
@@ -7624,7 +7612,7 @@ mod lossless {
 
   /// A run of heads longer than the look-ahead's cap reads as written in both layers, at both
   /// roots: 260 values spelled `type`, four blanks apart, are one list with no error.
-  /// `the_probes_lex_each_token_at_most_twice` holds what the lossless layer lexes for it.
+  /// `what_a_look_has_read_is_not_lexed_again` holds what the lossless layer lexes for it.
   #[test]
   fn a_run_longer_than_the_cap_reads_as_written_in_both_layers() {
     let values: Vec<&str> = (0..260).map(|_| "type").collect();

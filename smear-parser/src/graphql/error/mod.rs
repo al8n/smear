@@ -672,96 +672,34 @@ pub enum ErrorData<S, T, Char = char, Exp = Expectation, StateError = ()> {
   /// A **genuine** end of input was found: the production asked for more and the document had
   /// ended.
   ///
-  /// The recoverable half of a pair — [`TerminalEndOfInput`](Self::TerminalEndOfInput) is the
-  /// other — and the split is smear issue #177. Only the offset separates the two in tokora's
-  /// value; only this enum can carry the separation into a [`MaybeTerminal`] arm.
+  /// [`TerminalEndOfInput`](Self::TerminalEndOfInput) is the other, where the parse was stopped.
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
   EndOfInput,
-  /// An end of input that stands in for a **terminal scanner stop** — smear issue #177.
+  /// The parse was stopped: a limit that it ran under was met, or its caller ended it.
   ///
-  /// A resource-limit trip, or the poison boundary it latches, surfaced at a committed leaf or a
-  /// delimited close as the end-of-input error that leaf would have raised anyway. tokora marks
-  /// it — [`UnexpectedEnd::is_terminal`](tokora::error::UnexpectedEnd::is_terminal) — and the mark
-  /// is the *only* thing that separates it from
-  /// [`EndOfInput`](Self::EndOfInput): same carrier, same offset, opposite verdict. No input
-  /// clears a tripped limit, so a root that resynchronises past this one re-reads a document the
-  /// scanner has already given up on.
-  ///
-  /// **A variant and not a `bool` field on [`EndOfInput`](Self::EndOfInput)**, and the two reasons
-  /// point in opposite directions.
-  ///
-  /// *A field is the source-breaking option.* `#[non_exhaustive]` protects this enum against
-  /// **additions**; it does nothing for a variant that changes shape. `EndOfInput(bool)` makes
-  /// every downstream pattern spelling `ErrorData::EndOfInput` an `E0532`, in every configuration.
-  /// This variant breaks nothing, for the reason
-  /// [`NestingLimitExceeded`](Self::NestingLimitExceeded) broke nothing: every out-of-crate
-  /// exhaustive match already carries the wildcard the attribute forces, and a unit variant binds
-  /// no payload.
-  ///
-  /// *And a field is the one the gates read least well.* Three things key on this enum, and a
-  /// payload flip is visible to exactly one of them. `error_data_variant_census`'s generated `tag`
-  /// matches `ErrorData::$variant { .. }`, which fits a tuple variant and cannot see inside it —
-  /// that census says as much about itself. This impl's arm would become `Self::EndOfInput(t) =>
-  /// *t`, which compiles once and then forces no decision ever again. Only
-  /// `smear-parser/tests/enum_attribute_parity.rs`'s payload axis would notice. A variant is
-  /// `E0004` in both wildcard-free matches **and** a named row in that table.
-  ///
-  /// Reached only through the two `From<UnexpectedEot>` conversions — the syntactic one in this
-  /// file and the one `lossless_error_impls!` generates — each of which routes on
-  /// `err.is_terminal()`. [`Error::terminal_end_of_input`] is the constructor they and the census
-  /// share.
+  /// It stands where an end of input would, at the same offset, and answers the opposite question: no
+  /// more text can clear it. `From<Halt>` makes it of each stop that has no variant of its own, and
+  /// `From<UnexpectedEot>` of a value that [says](tokora::error::UnexpectedEnd::is_terminal) that it is
+  /// one. [`Error::terminal_end_of_input`] is the constructor they share.
   #[from(skip)]
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
   TerminalEndOfInput,
   /// The parse tried to descend one level past the nesting budget.
   ///
-  /// **A variant rather than an [`Other`](Self::Other) message, and the reason is that something
-  /// reads it back.** The conversion this lands through
-  /// ([`FromNestingLimit`](crate::lossless::depth::FromNestingLimit)) built
-  /// `Other("nesting limit exceeded")`, argued for on the grounds that a depth trip reaches a
-  /// consumer through `Parse::diagnostics`, which keeps the span and the severity and drops the
-  /// typed payload — so no *consumer* could tell a variant from a message. That was true and was
-  /// never the whole question: smear issue #169's repair makes the **parser itself** ask whether
-  /// an error is this one, at every document root that catches, and a discriminator that is a
-  /// string is one edit away from answering `false` forever with nothing failing.
-  ///
-  /// The reader is this enum's [`MaybeTerminal`] arm, which answers `true` off the variant
-  /// itself — so the ask and the construction are one enum apart rather than one string
-  /// comparison apart.
-  ///
-  /// **It is no longer the only reader, and smear issue #178 is that change.** The substrate's
-  /// crate-private `root_turn` reads tokora's own resource-trip counter beside this arm, so a
-  /// refusal ends the document even where the arm answers `false`. That mattered most for the
-  /// generic layer the substrate used to publish, whose error type was a consumer's rather than
-  /// this one; smear PR #189's round 5 withdrew that layer, and the reading stays because it is
-  /// what makes the stop the *input's* fact rather than the error value's. The arm is still
-  /// asserted at the value in `error/tests/terminal.rs`, because it is what a **scanner** stop
-  /// rides and no published witness sees that.
+  /// A variant of its own, so that whoever reads an error can tell a text that is nested too deeply
+  /// from one that is wrong. A lossless door makes it of the stop that a refused level is, once, and
+  /// goes no further; so does `From<Halt>` for a caller that wants one type for both.
   #[from(skip)]
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
   NestingLimitExceeded,
-  /// The input's **durable** token budget refused an item, so the parse stopped reading — smear
-  /// issue #193.
+  /// The parse has read as many items as it may, so it stopped reading.
   ///
-  /// [`NestingLimitExceeded`](Self::NestingLimitExceeded)'s twin at the other resource, and a
-  /// variant for a stronger reason than that one's. There the argument was that the *parser*
-  /// reads the discriminator back; here nothing else exists at all. tokora refuses the item at
-  /// its lexing chokepoint and states plainly that the refusal *cannot report itself* — there is
-  /// no diagnostic channel for it, so the item is dropped silently, the poison boundary is
-  /// latched, and a root loop's next peek answers `None`. Measured with the report planted away,
-  /// on a document chosen so that nothing else can speak — 400 definitions of `type Tn { f: Int }` — a document every root here takes in silence — under a durable ceiling of 100 — the
-  /// parse came back with **0** diagnostics and a tree covering the whole source, which is
-  /// exactly what a document that parsed looks like. (The measurement needs that document:
-  /// `[ type ] ` x2000, which the rest of this repair is measured on, reports its own grammar
-  /// errors and would have hidden the silence behind them.)
-  ///
-  /// So this is the whole report, and its [`MaybeTerminal`] arm is what keeps the drain above the
-  /// root off the tail. `crate::lossless::depth::drain_unless_stopped` mints it, once per
-  /// refusal, off the input's own
-  /// [`refused_an_item`](tokora::input::TokenBudgetTally::refused_an_item) bit.
+  /// [`NestingLimitExceeded`](Self::NestingLimitExceeded)'s twin at the other resource. It is the only
+  /// thing that says that the parse is cut: the text up to there may be right. So a lossless door tells
+  /// it whatever the ceiling on kept diagnostics is.
   #[from(skip)]
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
@@ -772,37 +710,25 @@ pub enum ErrorData<S, T, Char = char, Exp = Expectation, StateError = ()> {
 
 /// Which of these errors **end the parse** rather than being something to recover from.
 ///
-/// tokora's [`MaybeTerminal`] is the notion, and this is the arm-per-source the trait asks for.
-/// The parse side reads it at every document root: a root loop that resynchronises past a
-/// terminal error re-reads a document the parse has already stopped on, which is smear issue
-/// #169 — and #169's first repair asked a *narrower* question (is this the nesting refusal?) that
-/// three other terminal sources walk straight past.
+/// tokora's [`MaybeTerminal`] is the notion, and this is the arm-per-source the trait asks for. A
+/// production gives a stop apart from an error, by its type, so no parse asks this of an error of its
+/// own. It is for whoever holds the error alone.
 ///
 /// # The arms, and the rule each one came from
 ///
 /// * **Delegated** — [`UnexpectedEndOfObjectFieldValue`](Self::UnexpectedEndOfObjectFieldValue),
 ///   the one [`UnexpectedEnd`] variant. `UnexpectedEnd` answers for itself: its flag is raised when
-///   a *scanner* stop built it and clear for a genuine end of a production, so the value decides
-///   rather than the variant. That is step 1 of the trait's rule.
+///   a stop built it and clear for a genuine end of a production, so the value decides rather than
+///   the variant.
 /// * **`true`, always** — [`NestingLimitExceeded`](Self::NestingLimitExceeded). A frame budget is
 ///   never cleared by more input.
-/// * **`true`, always** — [`TokenBudgetExhausted`](Self::TokenBudgetExhausted). Neither is a
-///   durable token budget, and for a reason one scale stronger: the tally lives outside every
-///   rollback, no public mutator lowers it, and `is_exhausted` is re-derived from it on every
-///   entry. A `false` here would not merely resynchronise past a refusal — it would run the drain
-///   over a tail the input has already refused to lex, on the one carrier that reports nothing
-///   else.
-/// * **`true`, always** — [`TerminalEndOfInput`](Self::TerminalEndOfInput). It exists to carry
-///   tokora's own mark, so answering anything else would discard the flag one layer later than the
-///   conversion used to.
-/// * **`true` when it holds a state refusal** — [`Lexer`](Self::Lexer). This is the arm the trait's
-///   rule warns catches people, and smear is exactly the shape it warns about: the lossless keying
-///   pins `StateError = LimitExceeded`, so `LexerErrorData::State` **is** a tripped
-///   `smear_lexer::limits` budget. It is also where a scanner trip lands when the emitter *rejects*
-///   its diagnostic — tokora constructs no `UnexpectedEnd` on that path, so nothing marks it and
-///   this arm is what answers. It answers only for the keying that can *hold* the batch, which is
-///   the lossless one; the syntactic container pins `StateError = ()` and cannot, so its
-///   `From<LexerErrors>` reads the same `State` variant and routes to
+/// * **`true`, always** — [`TokenBudgetExhausted`](Self::TokenBudgetExhausted). Neither is a budget
+///   of items: going back gives nothing back.
+/// * **`true`, always** — [`TerminalEndOfInput`](Self::TerminalEndOfInput). It exists to say so.
+/// * **`true` when it holds a state refusal** — [`Lexer`](Self::Lexer). The lossless keying pins
+///   `StateError = LimitExceeded`, so `LexerErrorData::State` **is** a tripped
+///   `smear_lexer::limits` budget. The syntactic container pins `StateError = ()` and cannot hold the
+///   batch, so its `From<LexerErrors>` reads the same `State` variant and routes to
 ///   [`TerminalEndOfInput`](Self::TerminalEndOfInput) instead — one refusal, two carriers, one
 ///   answer.
 /// * **`false`** — everything else, and each is affirmatively recoverable rather than merely
@@ -956,27 +882,15 @@ impl<S, T, Char, Exp, StateError> Error<S, T, Char, Exp, StateError> {
   ///
   /// `span` is empty and sits at the parse's committed end: a refused frame has consumed nothing
   /// of its own, so there is no lexeme to point at.
-  ///
-  /// The producer [`ErrorData::NestingLimitExceeded`] is reached through — by
-  /// `lossless_error_impls!`'s
-  /// [`FromNestingLimit`](crate::lossless::depth::FromNestingLimit) impl, and by the variant
-  /// census, which may not name a variant directly. It is generic over every parameter of this
-  /// family, unlike that impl, which is pinned to the *lossless* keying.
   #[inline]
   pub const fn nesting_limit_exceeded(span: Span) -> Self {
     Self::new(span, ErrorData::NestingLimitExceeded)
   }
 
-  /// Creates a durable token-budget refusal.
+  /// Creates the error of a parse that has read as many items as it may.
   ///
-  /// `span` is empty and sits at the parse's committed end: tokora drops the refused item where
-  /// it stands and publishes no span for it, so there is no lexeme to point at.
-  ///
-  /// The producer [`ErrorData::TokenBudgetExhausted`] is reached through — by
-  /// `lossless_error_impls!`'s
-  /// [`FromTokenBudget`](crate::lossless::depth::FromTokenBudget) impl, and by the variant
-  /// census, which may not name a variant directly. It is generic over every parameter of this
-  /// family, unlike that impl, which is pinned to the *lossless* keying.
+  /// `span` is empty and sits at the parse's committed end: the item that was refused was not read, so
+  /// it has no place.
   #[inline]
   pub const fn token_budget_exhausted(span: Span) -> Self {
     Self::new(span, ErrorData::TokenBudgetExhausted)

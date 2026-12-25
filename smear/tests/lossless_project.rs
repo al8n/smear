@@ -4313,38 +4313,31 @@ fn a_raw_kind_outside_the_space_refuses_rather_than_panicking() {
 fn foreign_root_parse<'a>(src: &'a str, root: u16) -> smear::parser::graphql::lossless::Parse {
   use smear::parser::{
     graphql::lossless::{Brand, GraphqlLosslessErrors, Lexer, LexerState},
+    lexer::tk::{
+      Input, Limits, Verbose,
+      cst::{CstProfile, KindValidator, LosslessContext, parse_lossless},
+    },
     lossless::runner::finish_root,
   };
-  use tokora::{
-    InputRef, SimpleSpan,
-    cache::DefaultCache,
-    cst::{CstProfile, KindValidator, Sink, parse_lossless},
-    emitter::Verbose,
-  };
 
-  type Lx<'a> = Lexer<'a, str>;
-  type Em<'a> = Verbose<GraphqlLosslessErrors<&'a str>, SimpleSpan, Brand>;
-  type Ctx<'a> = (Sink<'a, Lx<'a>, Em<'a>>, DefaultCache<'a, Lx<'a>>);
-
-  fn unmapped<T>(_: &T) -> u16 {
-    0
-  }
+  type Errs<'a> = GraphqlLosslessErrors<&'a str>;
+  type Cx<'a> = LosslessContext<'a, Lexer<'a, str>, Errs<'a>, Verbose<Errs<'a>>, Brand>;
 
   let profile = CstProfile::new(
-    unmapped as fn(&_) -> u16,
+    |_, _| 0,
     KindValidator::accept_all(),
     GraphQLLang::kind_to_raw(K::Error).0,
     GraphQLLang::kind_to_raw(K::Gap).0,
   );
-  let (cst, _) = parse_lossless::<Lx<'a>, Brand, Em<'a>, DefaultCache<'a, Lx<'a>>, (), _>(
+  let (cst, _) = parse_lossless::<Cx<'a>, _, _>(
     src,
     LexerState::default(),
-    Em::new(),
+    Verbose::new(),
     profile,
-    DefaultCache::<'a, Lx<'a>>::default(),
-    |_: &mut InputRef<'a, '_, Lx<'a>, Ctx<'a>, Brand>| Ok(()),
+    Limits::DEFAULT,
+    |_: &mut Input<'a, Cx<'a>>| Ok(()),
   );
-  finish_root::<GraphQLLang, Lx<'a>, Em<'a>>(cst, root, "a permissive profile")
+  finish_root::<GraphQLLang, _, _, _>(cst, root, "a permissive profile")
     .expect("the permissive profile admits the root")
 }
 
@@ -4494,13 +4487,15 @@ enum Replay {
 fn twin_container_parse(one: &str, kind: K) -> (String, smear::parser::graphql::lossless::Parse) {
   use smear::parser::{
     graphql::lossless::{Brand, GraphqlLosslessErrors, Lexer, LexerState, profile},
+    lexer::tk::{
+      Input, Limits, Verbose,
+      cst::{LosslessContext, parse_lossless},
+    },
     lossless::runner::finish_root,
   };
-  use tokora::{InputRef, SimpleSpan, cache::DefaultCache, cst::Sink, emitter::Verbose};
 
-  type Lx<'a> = Lexer<'a, str>;
-  type Em<'a> = Verbose<GraphqlLosslessErrors<&'a str>, SimpleSpan, Brand>;
-  type Ctx<'a> = (Sink<'a, Lx<'a>, Em<'a>>, DefaultCache<'a, Lx<'a>>);
+  type Errs<'a> = GraphqlLosslessErrors<&'a str>;
+  type Cx<'a> = LosslessContext<'a, Lexer<'a, str>, Errs<'a>, Verbose<Errs<'a>>, Brand>;
 
   let raw = |kind: K| GraphQLLang::kind_to_raw(kind).0;
   let single = match kind {
@@ -4537,31 +4532,30 @@ fn twin_container_parse(one: &str, kind: K) -> (String, smear::parser::graphql::
   return (src, parse);
 
   fn mint<'a>(src: &'a str, shape: &[Replay]) -> smear::parser::graphql::lossless::Parse {
-    let (cst, _) =
-      tokora::cst::parse_lossless::<Lx<'a>, Brand, Em<'a>, DefaultCache<'a, Lx<'a>>, (), _>(
-        src,
-        LexerState::default(),
-        Em::new(),
-        profile::<str>(),
-        DefaultCache::<'a, Lx<'a>>::default(),
-        |inp: &mut InputRef<'a, '_, Lx<'a>, Ctx<'a>, Brand>| {
-          for _ in 0..2 {
-            for step in shape {
-              match step {
-                Replay::Open(kind) => {
-                  let _ = inp.cst_start(*kind);
-                }
-                Replay::Token => {
-                  let _ = inp.next();
-                }
-                Replay::Close(kind) => inp.cst_finish(*kind),
+    let (cst, _) = parse_lossless::<Cx<'a>, _, _>(
+      src,
+      LexerState::default(),
+      Verbose::new(),
+      profile(),
+      Limits::DEFAULT,
+      |inp: &mut Input<'a, Cx<'a>>| {
+        for _ in 0..2 {
+          for step in shape {
+            match step {
+              Replay::Open(kind) => {
+                let _ = inp.cst_start(*kind);
               }
+              Replay::Token => {
+                let _ = inp.next();
+              }
+              Replay::Close(kind) => inp.cst_finish(*kind),
             }
           }
-          Ok(())
-        },
-      );
-    finish_root::<GraphQLLang, Lx<'a>, Em<'a>>(
+        }
+        Ok(())
+      },
+    );
+    finish_root::<GraphQLLang, _, _, _>(
       cst,
       GraphQLLang::kind_to_raw(K::Root).0,
       "the dialect's profile",

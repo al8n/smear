@@ -135,14 +135,9 @@ fn error_data_variant_census() {
     // to the lossless keying while this census is written over the syntactic one.
     TerminalEndOfInput => GraphqlError::<&str>::terminal_end_of_input(span).into_data(),
 
-    // The **generic** constructor, not `lossless::depth`'s `FromNestingLimit` impl: that impl is
-    // pinned to the lossless keying (`LosslessTokenKind`, `LimitExceeded`) and this census is
-    // written over the syntactic one, so the trait cannot reach the variant from here. Both doors
-    // bottom out in this constructor, which is what the sample rule is asking about.
+    // The two limits that a parse may meet. A lossless door and `From<Halt>` make them so.
     NestingLimitExceeded => GraphqlError::<&str>::nesting_limit_exceeded(span).into_data(),
 
-    // The durable token budget's refusal, through the same generic constructor and for the same
-    // reason: `lossless::depth`'s `FromTokenBudget` impl is pinned to the lossless keying.
     TokenBudgetExhausted => GraphqlError::<&str>::token_budget_exhausted(span).into_data(),
 
     // Not a constructor: the producer is the lexer-batch conversion, which keeps a non-empty

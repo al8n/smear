@@ -62,7 +62,7 @@ fn constructing_the_profile_does_not_panic() {
   // `CstProfile::new` asserts in EVERY build that its own validator admits `error_kind` and
   // `gap_kind` (`cst/profile.rs:140`) — a profile cannot describe a sink that would refuse its
   // own output. Calling it is therefore itself an assertion about K::Error and K::Gap.
-  let _ = smear::parser::graphql::lossless::profile::<str>();
+  let _ = smear::parser::graphql::lossless::profile();
 }
 
 #[test]
@@ -154,16 +154,12 @@ fn brace_offset(level: usize) -> usize {
 /// # Which of the two candidate defects it was
 ///
 /// Neither, as the issue framed them. The budget that trips *here* is the **lexer's** — every
-/// `{`, `[` and `(` steps the one carried in the Logos `Extras`, and it is what latches the
-/// boundary this test is about. When #57 was filed it was also the only budget: nothing descended
-/// through `InputRef::descend`. That is no longer true — the lossless productions now take a
-/// parser-frame level per delimiter (`smear-parser`'s `lossless::depth`, issue #61's second
-/// half) — but the lexer runs ahead of the parse, so on a document whose closers match, the tally
-/// still reaches the ceiling first and this test's shape is unchanged by it.
+/// `{`, `[` and `(` steps the one carried in the Logos `Extras`. The productions take a level of the
+/// parse for each delimiter besides, but the lexer runs ahead of them, so on a document whose closers
+/// match, the tally reaches the ceiling first.
 ///
-/// It does trip, and what follows the trip is what broke. A resource-limit trip **latches a
-/// poison boundary**: the scanner refuses to rebuild a lexer past that offset, so nothing — not
-/// the parse, not `document_entry`'s `skip_while` drain — can ever cover the remaining bytes.
+/// It does trip, and what follows the trip is what broke. The parse is stopped there, so nothing — not
+/// the parse, not the door that takes what a root has left — can ever cover the remaining bytes.
 /// `Cst::finish` refuses that stream (`FinishError::UncoveredGap`, naming the exact byte range)
 /// and `finish_root` turned the refusal into a panic on a public entry point. So: the budget
 /// trips, and the trip was mishandled — but one layer below `finish_root`, which was only the

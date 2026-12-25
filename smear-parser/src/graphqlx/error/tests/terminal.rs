@@ -97,13 +97,8 @@ type Errs = Errors<&'static str, SyntacticTokenKind, char, Expectation, StateErr
 ///
 /// # Why this is not an end-to-end cell
 ///
-/// Two of the `true` answers cannot be reached through a shipped door. A `Lexer` error only
-/// becomes an `Err` on the parser's channel when the **emitter rejects** its diagnostic, and both
-/// lossless doors pin `Verbose`, which never rejects; with an accepting emitter a lexer state trip
-/// latches tokora's poison boundary instead, the root loop's peek answers `None`, and the loop
-/// exits `Ok` with no error to classify at all. So the arm is live only for a consumer with a
-/// fail-fast emitter over this dialect's own container — precisely the caller tokora's rule tells
-/// to write it, and precisely the caller no in-tree parse is.
+/// A production gives a stop apart from an error, so no parse asks one of its own errors this, and none
+/// would show an arm that answers wrongly. So each is pinned here, at the value.
 #[test]
 fn the_terminal_arms_answer_for_every_variant() {
   macro_rules! census {
@@ -150,8 +145,7 @@ fn the_terminal_arms_answer_for_every_variant() {
       (ErrorData::Lexer(LexerErrors::default()), false),
     ],
 
-    // Always: a frame budget is never cleared by more input. Through the constructor
-    // `lossless::depth::descend` reaches the variant by, so the two cannot disagree.
+    // Always: a frame budget is never cleared by more input.
     NestingLimitExceeded => [(Err::nesting_limit_exceeded(span).into_data(), true)],
 
     // Always, and one scale more firmly than the frame budget above: the tally is outside every

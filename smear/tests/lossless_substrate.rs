@@ -144,28 +144,19 @@ fn token_any_answers_in_document_order_not_in_kinds_order() {
   assert_eq!(found.kind(), K::LParen);
 }
 
-/// The atoms are reachable through the substrate and nameable with four parameters.
+/// The atoms are reachable through the substrate, over any context that a lossless parse runs in.
 ///
-/// The dialect wrappers stay — a production writes `expect::<Src, Ctx>(inp, Kind::LBrace)`, not a
-/// four-parameter turbofish — so what this asserts is that the substrate exists and is nameable
-/// at all, which is the one claim that could not be made before the lift.
-/// `tests/lossless_trivia_atoms.rs` already drives the wrappers over real sources, and
-/// `tests/lossless_trivia.rs` drives the whole corpus through them.
+/// `tests/lossless_trivia_atoms.rs` drives them over real sources, and `tests/lossless_trivia.rs`
+/// drives the whole corpus through them.
 #[test]
 fn the_trivia_atoms_are_reachable_through_the_substrate() {
-  // A compile-time reachability check: the four generic parameters resolve and the function item
-  // has the shape every production depends on. Running it is the assertion.
-  fn _assert_signature<'inp, L, Ctx, Lang>()
-  where
-    Lang: ?Sized,
-    L: tokora::Lexer<'inp, Span = tokora::SimpleSpan, Offset = usize>,
-    L::Token: tokora::lexer::FromLogos<'inp>,
-    Ctx: tokora::ParseContext<'inp, L, Lang>,
-    tokora::ErrorOf<'inp, L, Ctx, Lang>: From<tokora::error::UnexpectedEot<usize, Lang>>,
-  {
-    let _ = smear::parser::lossless::trivia::peek_kind::<L, Ctx, Lang>;
-    let _ = smear::parser::lossless::trivia::eat_if::<L, Ctx, Lang>;
-    let _ = smear::parser::lossless::trivia::try_eat::<L, Ctx, Lang>;
+  // A compile-time reachability check: one bound is all that a production needs. Compiling it is the
+  // assertion.
+  fn _assert_signature<'inp, C: smear::parser::lossless::LosslessContext<'inp>>() {
+    let _ = smear::parser::lossless::trivia::skip_trivia::<C>;
+    let _ = smear::parser::lossless::trivia::peek_kind::<C>;
+    let _ = smear::parser::lossless::trivia::eat_if::<C>;
+    let _ = smear::parser::lossless::trivia::expect::<C>;
   }
 }
 
@@ -253,12 +244,11 @@ fn the_parse_surface_is_language_generic() {
 ///
 /// **This closes a hole the shipped counter test could not see.** `lossless_trivia.rs`'s
 /// `the_hit_counter_distinguishes_a_reached_production_from_an_unreached_one` drives
-/// `ObjectTypeDefinition` and `EnumTypeDefinition`, both opened with `node` — the `ParseInput`
-/// shape, whose success test is simply `Ok`. Nothing exercised the `TryParseInput` shape, so
-/// relaxing its `Ok(Accept)` test to a bare `is_ok()` left the whole suite green.
+/// `ObjectTypeDefinition` and `EnumTypeDefinition`, both opened with `node`, whose success test is
+/// simply `Ok`. Nothing exercised `node_at_if`, whose body says whether there is a node.
 ///
-/// The distinction is the counter's entire worth for the two retro-wrap probes: `node_at` over
-/// `try_eat` runs on **every** field and **every** type reference, so counting declines would
+/// The distinction is the counter's entire worth for the two retro-wrap probes: `node_at_if`
+/// runs on **every** field and **every** type reference, so counting declines would
 /// report thousands of `Alias` and `NonNullType` hits over a corpus containing neither, and the
 /// coverage gate would read as satisfied by productions the corpus never reached.
 #[cfg(feature = "lossless-coverage")]
@@ -286,12 +276,12 @@ fn a_declined_retro_wrap_is_not_counted() {
   assert_eq!(
     coverage::hits_of::<GK>(GK::Alias),
     0,
-    "a declined `node_at` over try_eat(Colon) was counted"
+    "a declined `node_at_if` over a `:` was counted"
   );
   assert_eq!(
     coverage::hits_of::<GK>(GK::NonNullType),
     0,
-    "a declined `node_at` over try_eat(Bang) was counted"
+    "a declined `node_at_if` over a `!` was counted"
   );
 
   // And an *accepted* one is counted, so the impl is not simply never firing.
@@ -336,29 +326,24 @@ fn a_malformed_stream_panics_naming_the_dialect() {
 /// and reaching it is what proves the arm produces an error instead of panicking.
 #[test]
 fn each_declared_delimiter_pair_reaches_its_own_report() {
-  use smear::parser::{
-    graphql::{
-      GraphQL,
-      error::{ErrorData, Unclosed as DialectUnclosed},
-      lossless::GraphqlLosslessErrors,
-    },
-    lexer::graphql::lossless::LosslessLexer,
+  use smear::parser::graphql::{
+    GraphQL,
+    error::{ErrorData, Unclosed as DialectUnclosed},
+    lossless::GraphqlLosslessErrors,
   };
   use tokora::{
     SimpleSpan,
-    emitter::FromUnclosed,
     error::{UnclosedAngle, UnclosedBrace, UnclosedBracket, UnclosedParen},
   };
 
   type Errs = GraphqlLosslessErrors<&'static str>;
-  type Lx<'a> = LosslessLexer<'a, &'a str>;
 
   let span = SimpleSpan::new(3, 4);
 
   /// The container holds exactly one error; hand back the discriminant its data carries.
   macro_rules! only_data {
     ($err:expr) => {{
-      let errs: Errs = <Errs as FromUnclosed<'_, Lx<'_>, GraphQL>>::from_unclosed($err);
+      let errs = Errs::from($err);
       let mut it = errs.into_iter();
       let first = it.next().expect("the conversion produced no error at all");
       assert!(it.next().is_none(), "the conversion produced more than one");

@@ -1,8 +1,7 @@
 //! Document-level productions: the eight type-system extensions, the two document roots, and
 //! the dispatchers that choose between everything this suite can parse.
 //!
-//! The conventions are `value.rs`'s and are not repeated here — the two kind spaces, the
-//! `::<Src, Ctx>` on every generic call, and the fully spelled `node(…)` closure parameter.
+//! The conventions are `value.rs`'s and are not repeated here.
 //!
 //! # An extension is a retro-wrap, for the same reason a described definition is
 //!
@@ -64,18 +63,14 @@
 //!   nesting-aware region and reports it once.
 
 use smear_lexer::graphql::{ContextualKeyword, lossless::LosslessTokenKind as Kind};
-use tokora::{ParseInput as _, cst::EventMark};
 
 use crate::graphql::kinds::SyntaxKind as K;
 
-// `node`/`node_at` come from `coverage`, not from `tokora::combinator`. Behind
-// `feature = "lossless-coverage"` they are those same combinators plus the per-node-kind hit
-// counter gate 2 measures its reach with, so a production cannot open a node without being
-// counted; without the feature they are tokora's own, re-exported unchanged.
+// `coverage` opens the nodes, and counts them for the gate that wants each kind reached.
 use super::coverage::{node, node_at};
 
 use super::{
-  GraphqlLosslessInput,
+  GraphqlLosslessContext, GraphqlLosslessInput,
   definition::{
     description, enum_values_definition, fields_definition, implements_interfaces,
     input_fields_definition, root_operation_type_definitions, starts_description,
@@ -90,418 +85,382 @@ use super::{
     OBJECT_EXTENSION_TAIL_HEADS, SCALAR_EXTENSION_TAIL_HEADS, SchemaItems, TYPE_EXTENSION_HEADS,
     TYPE_SYSTEM_DEFINITION_HEADS, UNION_EXTENSION_TAIL_HEADS, UnionHeader,
   },
-  trivia::{expect, peek_as, peek_kind},
+  trivia::{expect, peek_keyword, peek_kind},
   value::Constness,
 };
 
-use crate::lossless::depth::{self, RootTurn};
+use crate::lossless::tk::{Failure, PResult, cst::EventMark};
 
-use crate::lossless::lossless_production;
+/// `extend scalar Name Directives`
+///
+/// The one extension whose directives are **mandatory** — the grammar gives it no other
+/// tail — so an absent `@` is reported rather than skipped.
+///
+/// **Precondition: `mark` rides at the `extend`, which is already committed, and the head is
+/// an `Identifier` spelled `scalar`.** [`type_system_extension`] establishes both.
+pub(crate) fn scalar_type_extension<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  mark: EventMark,
+) -> PResult<'inp, (), C> {
+  node_at(inp, mark, K::ScalarTypeExtension, |inp| {
+    expect_two_names(inp)?;
+    if peek_kind(inp)? == Some(Kind::At) {
+      header_directives(inp, Constness::Const, BareHeader)
+    } else {
+      // Reported, and nothing is consumed: whatever is here starts the next definition.
+      recover::report_unexpected(inp, SCALAR_EXTENSION_TAIL_HEADS)
+    }
+  })
+}
 
-lossless_production! {
-  dialect = graphql::lossless;
+/// `extend type Name (ImplementsInterfaces? Directives? FieldsDefinition | … | ImplementsInterfaces)`
+///
+/// The three spec alternatives collapse to "each component is optional, but at least one must
+/// be present" — which is exactly what `syntactic/`'s `(None, None, None) => …` arm decides,
+/// and it is far easier to read that way than as three sequences sharing a prefix.
+pub(crate) fn object_type_extension<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  mark: EventMark,
+) -> PResult<'inp, (), C> {
+  node_at(inp, mark, K::ObjectTypeExtension, |inp| {
+    expect_two_names(inp)?;
+    object_extension_body(inp)
+  })
+}
 
-  /// `extend scalar Name Directives`
-  ///
-  /// The one extension whose directives are **mandatory** — the grammar gives it no other
-  /// tail — so an absent `@` is reported rather than skipped.
-  ///
-  /// **Precondition: `mark` rides at the `extend`, which is already committed, and the head is
-  /// an `Identifier` spelled `scalar`.** [`type_system_extension`] establishes both.
-  fn scalar_type_extension<'inp, Src, Ctx>(inp, mark: EventMark) {
-    node_at(
-      mark,
-      K::ScalarTypeExtension.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect_two_names::<Src, Ctx>(inp)?;
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          header_directives::<Src, Ctx>(inp, Constness::Const, BareHeader)
-        } else {
-          // Reported, and nothing is consumed: whatever is here starts the next definition.
-          recover::report_unexpected::<Src, Ctx>(inp, SCALAR_EXTENSION_TAIL_HEADS)
-        }
-      },
-    )
-    .parse_input(inp)
+/// `extend interface Name …` — [`object_type_extension`]'s shape, keyword for keyword.
+pub(crate) fn interface_type_extension<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  mark: EventMark,
+) -> PResult<'inp, (), C> {
+  node_at(inp, mark, K::InterfaceTypeExtension, |inp| {
+    expect_two_names(inp)?;
+    object_extension_body(inp)
+  })
+}
+
+/// `ImplementsInterfaces? Directives? FieldsDefinition?`, at least one present. Opens no node.
+pub(crate) fn object_extension_body<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  let mut present = false;
+  if peek_keyword(inp)? == Some(ContextualKeyword::Implements) {
+    implements_interfaces(inp)?;
+    present = true;
   }
-
-  /// `extend type Name (ImplementsInterfaces? Directives? FieldsDefinition | … | ImplementsInterfaces)`
-  ///
-  /// The three spec alternatives collapse to "each component is optional, but at least one must
-  /// be present" — which is exactly what `syntactic/`'s `(None, None, None) => …` arm decides,
-  /// and it is far easier to read that way than as three sequences sharing a prefix.
-  fn object_type_extension<'inp, Src, Ctx>(inp, mark: EventMark) {
-    node_at(
-      mark,
-      K::ObjectTypeExtension.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect_two_names::<Src, Ctx>(inp)?;
-        object_extension_body::<Src, Ctx>(inp)
-      },
-    )
-    .parse_input(inp)
+  if peek_kind(inp)? == Some(Kind::At) {
+    header_directives(inp, Constness::Const, BodyHeader)?;
+    present = true;
   }
-
-  /// `extend interface Name …` — [`object_type_extension`]'s shape, keyword for keyword.
-  fn interface_type_extension<'inp, Src, Ctx>(inp, mark: EventMark) {
-    node_at(
-      mark,
-      K::InterfaceTypeExtension.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect_two_names::<Src, Ctx>(inp)?;
-        object_extension_body::<Src, Ctx>(inp)
-      },
-    )
-    .parse_input(inp)
+  if peek_kind(inp)? == Some(Kind::LBrace) {
+    fields_definition(inp)?;
+    present = true;
   }
+  if !present {
+    // Reported, and nothing is consumed: whatever is here starts the next definition.
+    recover::report_unexpected(inp, OBJECT_EXTENSION_TAIL_HEADS)?;
+  }
+  Ok(())
+}
 
-  /// `ImplementsInterfaces? Directives? FieldsDefinition?`, at least one present. Opens no node.
-  fn object_extension_body<'inp, Src, Ctx>(inp) {
+/// `extend union Name (Directives? UnionMemberTypes | Directives)`
+pub(crate) fn union_type_extension<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  mark: EventMark,
+) -> PResult<'inp, (), C> {
+  node_at(inp, mark, K::UnionTypeExtension, |inp| {
+    expect_two_names(inp)?;
     let mut present = false;
-    if peek_as::<Src, Ctx, ContextualKeyword>(inp)? == Some(ContextualKeyword::Implements) {
-      implements_interfaces::<Src, Ctx>(inp)?;
+    if peek_kind(inp)? == Some(Kind::At) {
+      header_directives(inp, Constness::Const, UnionHeader)?;
       present = true;
     }
-    if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-      header_directives::<Src, Ctx>(inp, Constness::Const, BodyHeader)?;
-      present = true;
-    }
-    if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
-      fields_definition::<Src, Ctx>(inp)?;
+    if peek_kind(inp)? == Some(Kind::Equal) {
+      union_member_types(inp)?;
       present = true;
     }
     if !present {
-      // Reported, and nothing is consumed: whatever is here starts the next definition.
-      recover::report_unexpected::<Src, Ctx>(inp, OBJECT_EXTENSION_TAIL_HEADS)?;
+      recover::report_unexpected(inp, UNION_EXTENSION_TAIL_HEADS)?;
     }
     Ok(())
-  }
+  })
+}
 
-  /// `extend union Name (Directives? UnionMemberTypes | Directives)`
-  fn union_type_extension<'inp, Src, Ctx>(inp, mark: EventMark) {
-    node_at(
-      mark,
-      K::UnionTypeExtension.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect_two_names::<Src, Ctx>(inp)?;
-        let mut present = false;
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          header_directives::<Src, Ctx>(inp, Constness::Const, UnionHeader)?;
-          present = true;
-        }
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::Equal) {
-          union_member_types::<Src, Ctx>(inp)?;
-          present = true;
-        }
-        if !present {
-          recover::report_unexpected::<Src, Ctx>(inp, UNION_EXTENSION_TAIL_HEADS)?;
-        }
-        Ok(())
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `extend enum Name (Directives? EnumValuesDefinition | Directives)`
-  fn enum_type_extension<'inp, Src, Ctx>(inp, mark: EventMark) {
-    node_at(
-      mark,
-      K::EnumTypeExtension.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect_two_names::<Src, Ctx>(inp)?;
-        let mut present = false;
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          header_directives::<Src, Ctx>(inp, Constness::Const, BodyHeader)?;
-          present = true;
-        }
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
-          enum_values_definition::<Src, Ctx>(inp)?;
-          present = true;
-        }
-        if !present {
-          recover::report_unexpected::<Src, Ctx>(inp, BLOCK_EXTENSION_TAIL_HEADS)?;
-        }
-        Ok(())
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `extend input Name (Directives? InputFieldsDefinition | Directives)`
-  fn input_object_type_extension<'inp, Src, Ctx>(inp, mark: EventMark) {
-    node_at(
-      mark,
-      K::InputObjectTypeExtension.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect_two_names::<Src, Ctx>(inp)?;
-        let mut present = false;
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          header_directives::<Src, Ctx>(inp, Constness::Const, BodyHeader)?;
-          present = true;
-        }
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
-          input_fields_definition::<Src, Ctx>(inp)?;
-          present = true;
-        }
-        if !present {
-          recover::report_unexpected::<Src, Ctx>(inp, BLOCK_EXTENSION_TAIL_HEADS)?;
-        }
-        Ok(())
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `extend schema (Directives? RootOperationTypeDefinitions | Directives)`
-  ///
-  /// The only extension with no name of its own — a schema has nothing to be called.
-  fn schema_extension<'inp, Src, Ctx>(inp, mark: EventMark) {
-    node_at(
-      mark,
-      K::SchemaExtension.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        let mut present = false;
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          header_directives::<Src, Ctx>(inp, Constness::Const, BodyHeader)?;
-          present = true;
-        }
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
-          root_operation_type_definitions::<Src, Ctx>(inp)?;
-          present = true;
-        }
-        if !present {
-          recover::report_unexpected::<Src, Ctx>(inp, BLOCK_EXTENSION_TAIL_HEADS)?;
-        }
-        Ok(())
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `extend directive @ Name Directives`
-  ///
-  /// [`scalar_type_extension`]'s single shape, with the `@` the directive's name is written
-  /// after: its directives are **mandatory**, so an absent `@` after the name is reported rather
-  /// than skipped. The `@` before the name is required too, as in a directive definition.
-  ///
-  /// **Precondition: `mark` rides at the `extend`, which is already committed, and the head is
-  /// an `Identifier` spelled `directive`.** [`type_system_extension`] establishes both.
-  fn directive_extension<'inp, Src, Ctx>(inp, mark: EventMark) {
-    node_at(
-      mark,
-      K::DirectiveExtension.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        expect::<Src, Ctx>(inp, Kind::At)?;
-        expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          header_directives::<Src, Ctx>(inp, Constness::Const, BareHeader)
-        } else {
-          // Reported, and nothing is consumed: whatever is here starts the next definition.
-          recover::report_unexpected::<Src, Ctx>(inp, DIRECTIVE_EXTENSION_TAIL_HEADS)
-        }
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// The shape keyword and the extended type's name — the two `Identifier`s every extension but
-  /// [`schema_extension`] and [`directive_extension`] opens with, once the `extend` is behind it.
-  fn expect_two_names<'inp, Src, Ctx>(inp) {
-    expect::<Src, Ctx>(inp, Kind::Identifier)?;
-    expect::<Src, Ctx>(inp, Kind::Identifier)
-  }
-
-  /// `extend …` — consume the keyword, then dispatch on the shape keyword after it, spending
-  /// `mark` on the node chosen. Opens **no** node of its own.
-  ///
-  /// **Precondition: the head is an `Identifier` spelled `extend`,** and `mark` was minted at or
-  /// before it.
-  fn type_system_extension<'inp, Src, Ctx>(inp, mark: EventMark) {
-    expect::<Src, Ctx>(inp, Kind::Identifier)?;
-    match peek_as::<Src, Ctx, ContextualKeyword>(inp)? {
-      Some(ContextualKeyword::Scalar) => scalar_type_extension::<Src, Ctx>(inp, mark),
-      Some(ContextualKeyword::Type) => object_type_extension::<Src, Ctx>(inp, mark),
-      Some(ContextualKeyword::Interface) => interface_type_extension::<Src, Ctx>(inp, mark),
-      Some(ContextualKeyword::Union) => union_type_extension::<Src, Ctx>(inp, mark),
-      Some(ContextualKeyword::Enum) => enum_type_extension::<Src, Ctx>(inp, mark),
-      Some(ContextualKeyword::Input) => input_object_type_extension::<Src, Ctx>(inp, mark),
-      Some(ContextualKeyword::Schema) => schema_extension::<Src, Ctx>(inp, mark),
-      Some(ContextualKeyword::Directive) => directive_extension::<Src, Ctx>(inp, mark),
-      // Nothing this `extend` can extend. The mark is left unspent — an unspent mark
-      // materializes into nothing — so the `extend` stays a direct child of the document rather
-      // than being wrapped in an extension node that names a shape it does not have. Progress is
-      // already guaranteed by the keyword this production consumed.
-      _ => recover::report_unexpected::<Src, Ctx>(inp, TYPE_EXTENSION_HEADS),
+/// `extend enum Name (Directives? EnumValuesDefinition | Directives)`
+pub(crate) fn enum_type_extension<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  mark: EventMark,
+) -> PResult<'inp, (), C> {
+  node_at(inp, mark, K::EnumTypeExtension, |inp| {
+    expect_two_names(inp)?;
+    let mut present = false;
+    if peek_kind(inp)? == Some(Kind::At) {
+      header_directives(inp, Constness::Const, BodyHeader)?;
+      present = true;
     }
-  }
-
-  /// One definition of any kind — executable, type-system, or extension. Opens **no** node of
-  /// its own, and this is the one place a description is read for the mixed document.
-  fn definition<'inp, Src, Ctx>(inp) {
-    // The head peek first, so the leading trivia it crosses is committed BEFORE the mark and
-    // lands outside whatever node the mark anchors — Task 6's ruling for `NonNullType`.
-    //
-    // **Measured, not assumed: that ordering is currently redundant here.** Every caller is a
-    // document loop whose own `peek_kind` condition has already crossed the leading trivia, so
-    // swapping these two lines moves nothing and no assertion goes red (mutation, silent-pass
-    // mode 3). It is kept because the peek is load-bearing anyway — `starts_description` needs
-    // its answer — and because a production whose node placement depends on a caller's internals
-    // is one refactor away from being wrong.
-    let head = peek_kind::<Src, Ctx>(inp)?;
-    let mark = inp.cst_mark();
-    let described = starts_description(head);
-    if described {
-      description::<Src, Ctx>(inp)?;
+    if peek_kind(inp)? == Some(Kind::LBrace) {
+      enum_values_definition(inp)?;
+      present = true;
     }
-    match peek_kind::<Src, Ctx>(inp)? {
-      // The shorthand operation, which has no keyword at all — and which a description may not
-      // precede: `OperationDefinition : SelectionSet` is the one definition alternative with no
-      // `Description?` slot, so `syntactic/`'s described path rejects the combination and this
-      // one must. The operation is still parsed, for the reason the `extend` arm below records.
-      Some(Kind::LBrace) => {
+    if !present {
+      recover::report_unexpected(inp, BLOCK_EXTENSION_TAIL_HEADS)?;
+    }
+    Ok(())
+  })
+}
+
+/// `extend input Name (Directives? InputFieldsDefinition | Directives)`
+pub(crate) fn input_object_type_extension<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  mark: EventMark,
+) -> PResult<'inp, (), C> {
+  node_at(inp, mark, K::InputObjectTypeExtension, |inp| {
+    expect_two_names(inp)?;
+    let mut present = false;
+    if peek_kind(inp)? == Some(Kind::At) {
+      header_directives(inp, Constness::Const, BodyHeader)?;
+      present = true;
+    }
+    if peek_kind(inp)? == Some(Kind::LBrace) {
+      input_fields_definition(inp)?;
+      present = true;
+    }
+    if !present {
+      recover::report_unexpected(inp, BLOCK_EXTENSION_TAIL_HEADS)?;
+    }
+    Ok(())
+  })
+}
+
+/// `extend schema (Directives? RootOperationTypeDefinitions | Directives)`
+///
+/// The only extension with no name of its own — a schema has nothing to be called.
+pub(crate) fn schema_extension<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  mark: EventMark,
+) -> PResult<'inp, (), C> {
+  node_at(inp, mark, K::SchemaExtension, |inp| {
+    expect(inp, Kind::Identifier)?;
+    let mut present = false;
+    if peek_kind(inp)? == Some(Kind::At) {
+      header_directives(inp, Constness::Const, BodyHeader)?;
+      present = true;
+    }
+    if peek_kind(inp)? == Some(Kind::LBrace) {
+      root_operation_type_definitions(inp)?;
+      present = true;
+    }
+    if !present {
+      recover::report_unexpected(inp, BLOCK_EXTENSION_TAIL_HEADS)?;
+    }
+    Ok(())
+  })
+}
+
+/// `extend directive @ Name Directives`
+///
+/// [`scalar_type_extension`]'s single shape, with the `@` the directive's name is written
+/// after: its directives are **mandatory**, so an absent `@` after the name is reported rather
+/// than skipped. The `@` before the name is required too, as in a directive definition.
+///
+/// **Precondition: `mark` rides at the `extend`, which is already committed, and the head is
+/// an `Identifier` spelled `directive`.** [`type_system_extension`] establishes both.
+pub(crate) fn directive_extension<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  mark: EventMark,
+) -> PResult<'inp, (), C> {
+  node_at(inp, mark, K::DirectiveExtension, |inp| {
+    expect(inp, Kind::Identifier)?;
+    expect(inp, Kind::At)?;
+    expect(inp, Kind::Identifier)?;
+    if peek_kind(inp)? == Some(Kind::At) {
+      header_directives(inp, Constness::Const, BareHeader)
+    } else {
+      // Reported, and nothing is consumed: whatever is here starts the next definition.
+      recover::report_unexpected(inp, DIRECTIVE_EXTENSION_TAIL_HEADS)
+    }
+  })
+}
+
+/// The shape keyword and the extended type's name — the two `Identifier`s every extension but
+/// [`schema_extension`] and [`directive_extension`] opens with, once the `extend` is behind it.
+pub(crate) fn expect_two_names<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  expect(inp, Kind::Identifier)?;
+  expect(inp, Kind::Identifier)
+}
+
+/// `extend …` — consume the keyword, then dispatch on the shape keyword after it, spending
+/// `mark` on the node chosen. Opens **no** node of its own.
+///
+/// **Precondition: the head is an `Identifier` spelled `extend`,** and `mark` was minted at or
+/// before it.
+pub(crate) fn type_system_extension<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  mark: EventMark,
+) -> PResult<'inp, (), C> {
+  expect(inp, Kind::Identifier)?;
+  match peek_keyword(inp)? {
+    Some(ContextualKeyword::Scalar) => scalar_type_extension(inp, mark),
+    Some(ContextualKeyword::Type) => object_type_extension(inp, mark),
+    Some(ContextualKeyword::Interface) => interface_type_extension(inp, mark),
+    Some(ContextualKeyword::Union) => union_type_extension(inp, mark),
+    Some(ContextualKeyword::Enum) => enum_type_extension(inp, mark),
+    Some(ContextualKeyword::Input) => input_object_type_extension(inp, mark),
+    Some(ContextualKeyword::Schema) => schema_extension(inp, mark),
+    Some(ContextualKeyword::Directive) => directive_extension(inp, mark),
+    // Nothing this `extend` can extend. The mark is left unspent — an unspent mark
+    // materializes into nothing — so the `extend` stays a direct child of the document rather
+    // than being wrapped in an extension node that names a shape it does not have. Progress is
+    // already guaranteed by the keyword this production consumed.
+    _ => recover::report_unexpected(inp, TYPE_EXTENSION_HEADS),
+  }
+}
+
+/// One definition of any kind — executable, type-system, or extension. Opens **no** node of
+/// its own, and this is the one place a description is read for the mixed document.
+pub(crate) fn definition<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  // The head peek first, so the leading trivia it crosses is committed BEFORE the mark and
+  // lands outside whatever node the mark anchors — Task 6's ruling for `NonNullType`.
+  //
+  // **Measured, not assumed: that ordering is currently redundant here.** Every caller is a
+  // document loop whose own `peek_kind` condition has already crossed the leading trivia, so
+  // swapping these two lines moves nothing and no assertion goes red (mutation, silent-pass
+  // mode 3). It is kept because the peek is load-bearing anyway — `starts_description` needs
+  // its answer — and because a production whose node placement depends on a caller's internals
+  // is one refactor away from being wrong.
+  let head = peek_kind(inp)?;
+  let mark = inp.cst_mark();
+  let described = starts_description(head);
+  if described {
+    description(inp)?;
+  }
+  match peek_kind(inp)? {
+    // The shorthand operation, which has no keyword at all — and which a description may not
+    // precede: `OperationDefinition : SelectionSet` is the one definition alternative with no
+    // `Description?` slot, so `syntactic/`'s described path rejects the combination and this
+    // one must. The operation is still parsed, for the reason the `extend` arm below records.
+    Some(Kind::LBrace) => {
+      if described {
+        recover::report_unexpected(inp, DESCRIBED_DEFINITION_HEADS)?;
+      }
+      operation_definition(inp, mark)
+    }
+    Some(Kind::Identifier) => match peek_keyword(inp)? {
+      Some(
+        ContextualKeyword::Query | ContextualKeyword::Mutation | ContextualKeyword::Subscription,
+      ) => operation_definition(inp, mark),
+      Some(ContextualKeyword::Fragment) => fragment_definition(inp, mark),
+      Some(ContextualKeyword::Extend) => {
         if described {
-          recover::report_unexpected::<Src, Ctx>(inp, DESCRIBED_DEFINITION_HEADS)?;
+          // `syntactic/`'s described path commits to a *definition* and never reaches an
+          // extension, so the combination is rejected there and must be here. The extension
+          // is still parsed: a lossless consumer needs the nodes to point the diagnostic at.
+          recover::report_unexpected(inp, TYPE_SYSTEM_DEFINITION_HEADS)?;
         }
-        operation_definition::<Src, Ctx>(inp, mark)
+        type_system_extension(inp, mark)
       }
-      Some(Kind::Identifier) => match peek_as::<Src, Ctx, ContextualKeyword>(inp)? {
-        Some(
-          ContextualKeyword::Query | ContextualKeyword::Mutation | ContextualKeyword::Subscription,
-        ) => operation_definition::<Src, Ctx>(inp, mark),
-        Some(ContextualKeyword::Fragment) => fragment_definition::<Src, Ctx>(inp, mark),
-        Some(ContextualKeyword::Extend) => {
-          if described {
-            // `syntactic/`'s described path commits to a *definition* and never reaches an
-            // extension, so the combination is rejected there and must be here. The extension
-            // is still parsed: a lossless consumer needs the nodes to point the diagnostic at.
-            recover::report_unexpected::<Src, Ctx>(inp, TYPE_SYSTEM_DEFINITION_HEADS)?;
-          }
-          type_system_extension::<Src, Ctx>(inp, mark)
-        }
-        _ => type_system_definition::<Src, Ctx>(inp, mark, MixedItems),
-      },
-      _ => recover::unexpected::<Src, Ctx>(inp, DEFINITION_HEADS),
-    }
+      _ => type_system_definition(inp, mark, MixedItems),
+    },
+    _ => recover::unexpected(inp, DEFINITION_HEADS),
   }
+}
 
-  /// One type-system definition or extension. Opens no node of its own.
-  ///
-  /// [`definition`] without the three executable arms — which is the whole difference between a
-  /// `TypeSystemDocument` and a `Document`.
-  fn type_system_definition_or_extension<'inp, Src, Ctx>(inp) {
-    let head = peek_kind::<Src, Ctx>(inp)?;
-    let mark = inp.cst_mark();
-    let described = starts_description(head);
-    if described {
-      description::<Src, Ctx>(inp)?;
-    }
-    match peek_kind::<Src, Ctx>(inp)? {
-      Some(Kind::Identifier) => {
-        if peek_as::<Src, Ctx, ContextualKeyword>(inp)? == Some(ContextualKeyword::Extend) {
-          if described {
-            recover::report_unexpected::<Src, Ctx>(inp, TYPE_SYSTEM_DEFINITION_HEADS)?;
-          }
-          type_system_extension::<Src, Ctx>(inp, mark)
-        } else {
-          type_system_definition::<Src, Ctx>(inp, mark, SchemaItems)
+/// One type-system definition or extension. Opens no node of its own.
+///
+/// [`definition`] without the three executable arms — which is the whole difference between a
+/// `TypeSystemDocument` and a `Document`.
+pub(crate) fn type_system_definition_or_extension<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  let head = peek_kind(inp)?;
+  let mark = inp.cst_mark();
+  let described = starts_description(head);
+  if described {
+    description(inp)?;
+  }
+  match peek_kind(inp)? {
+    Some(Kind::Identifier) => {
+      if peek_keyword(inp)? == Some(ContextualKeyword::Extend) {
+        if described {
+          recover::report_unexpected(inp, TYPE_SYSTEM_DEFINITION_HEADS)?;
         }
+        type_system_extension(inp, mark)
+      } else {
+        type_system_definition(inp, mark, SchemaItems)
       }
-      _ => recover::unexpected::<Src, Ctx>(inp, TYPE_SYSTEM_DEFINITION_HEADS),
     }
+    _ => recover::unexpected(inp, TYPE_SYSTEM_DEFINITION_HEADS),
   }
+}
 
-  /// `Definition+` — the root of a mixed executable-plus-type-system document.
-  ///
-  /// The empty form is reported: `syntactic/`'s `document` is `.at_least(1)` ("nonempty"), and
-  /// gate 1 compares verdicts. The node is opened either way, so a caller always finds a
-  /// document to walk.
-  ///
-  /// # Termination
-  ///
-  /// Every turn consumes at least one token whenever input remains. [`definition`] either parses
-  /// one (each opening with a committed keyword, brace or string) or routes an unrecognised head
-  /// to [`recover::unexpected`], which guarantees progress; and the catch arm goes through
-  /// [`recover::resync_to_definition`], which guarantees it too. **Deleting either guarantee
-  /// hangs the suite rather than failing it.**
-  ///
-  /// # Why the caught `Err` is dropped rather than propagated — except for one of them
-  ///
-  /// It has already been reported — [`expect`] emits at the point of
-  /// failure — so the value carries nothing this loop can add, and propagating it would abandon
-  /// every definition after the first mistake. That is the whole difference between a lossless
-  /// parser and a recogniser.
-  ///
-  /// **A nesting refusal is the exception, and it is not a syntax error.** It says the parse ran
-  /// out of a *resource*, so resynchronising and carrying on re-reads the abandoned nest at the
-  /// document level and reports every closer of it — smear issue #169, 67 diagnostics for one
-  /// refusal, growing with the document. [`depth::descend`](crate::lossless::depth::descend)'s
-  /// `The refusal ends the document` note carries the reasoning and the measurements.
-  ///
-  /// The exception is not written out here, and that is smear issue #178: this loop calls
-  /// [`depth::root_turn`](crate::lossless::depth::root_turn) and matches its verdict, so what a
-  /// sixth root copies is a **call** rather than a predicate — and the baseline the verdict needs
-  /// is taken inside that call, where it cannot be hoisted, re-taken, or placed after the attempt
-  /// it judges.
-  ///
-  /// # `stop` is the same verdict, on its way to the drain — smear PR #189
-  ///
-  /// The door drains what this leaves uncommitted, and that drain must not run on a
-  /// refusal. It used to re-derive "did this root stop" from tokora's session counter, which
-  /// answers for the whole root and therefore mistakes a *caught* early trip for a live one. The
-  /// slot carries [`depth::root_turn`](crate::lossless::depth::root_turn)'s own per-entry verdict
-  /// across the [`node`](tokora::combinator::node) bracket instead; nothing here writes it.
-  fn document<'inp, Src, Ctx>(inp, stop: &mut depth::RootStop) {
-    node(
-      K::Document.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        if peek_kind::<Src, Ctx>(inp)?.is_none() {
-          return recover::report_unexpected::<Src, Ctx>(inp, DEFINITION_HEADS);
-        }
-        // This peek is also what crosses the trailing trivia — see the module docs.
-        while peek_kind::<Src, Ctx>(inp)?.is_some() {
-          match depth::root_turn(inp, stop, definition::<Src, Ctx>) {
-            RootTurn::Parsed(_) => {}
-            RootTurn::EndsTheDocument(error) => return Err(error),
-            RootTurn::Recoverable(_) => recover::resync_to_definition::<Src, Ctx>(inp)?,
-          }
-        }
-        Ok(())
-      },
-    )
-    .parse_input(inp)
-  }
+/// `Definition+` — the root of a mixed executable-plus-type-system document.
+///
+/// The empty form is reported: `syntactic/`'s `document` is `.at_least(1)` ("nonempty"), and
+/// gate 1 compares verdicts. The node is opened either way, so a caller always finds a
+/// document to walk.
+///
+/// # Termination
+///
+/// Every turn consumes at least one token whenever input remains. [`definition`] either parses
+/// one (each opening with a committed keyword, brace or string) or routes an unrecognised head
+/// to [`recover::unexpected`], which guarantees progress; and the catch arm goes through
+/// [`recover::resync_to_definition`], which guarantees it too. **Deleting either guarantee
+/// hangs the suite rather than failing it.**
+///
+/// # Why the caught error is dropped
+///
+/// It has already been reported — [`expect`] emits at the point of
+/// failure — so the value carries nothing this loop can add, and propagating it would abandon
+/// every definition after the first mistake. That is the whole difference between a lossless
+/// parser and a recogniser.
+///
+/// A stop is no error of the text and is given back. To go on behind it would read the abandoned nest
+/// once more at the level of the document, and report each closer of it.
+pub(crate) fn document<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  node(inp, K::Document, |inp| {
+    if peek_kind(inp)?.is_none() {
+      return recover::report_unexpected(inp, DEFINITION_HEADS);
+    }
+    // This peek is also what crosses the trailing trivia — see the module docs.
+    while peek_kind(inp)?.is_some() {
+      match definition(inp) {
+        Ok(()) => {}
+        Err(Failure::Error(_)) => recover::resync_to_definition(inp)?,
+        Err(stop) => return Err(stop),
+      }
+    }
+    Ok(())
+  })
+}
 
-  /// `TypeSystemDefinitionOrExtension+` — the SDL-only root.
-  ///
-  /// [`document`]'s loop over the SDL-only dispatcher, written out rather than shared: a
-  /// higher-ranked `fn` parameter would be the only way to abstract over the two dispatchers,
-  /// and it buys eight lines at the cost of a signature no reader can check at a glance.
-  ///
-  /// Not reachable from [`parse_document`](super::parse_document), which parses the mixed form.
-  /// [`parse_type_system_document`](super::parse_type_system_document) is its shipped entry
-  /// point — the one a schema-only consumer calls so that an executable definition is rejected
-  /// by the parser, at the parser's own position, rather than by hand afterwards.
-  fn type_system_document<'inp, Src, Ctx>(inp, stop: &mut depth::RootStop) {
-    node(
-      K::TypeSystemDocument.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        if peek_kind::<Src, Ctx>(inp)?.is_none() {
-          return recover::report_unexpected::<Src, Ctx>(inp, TYPE_SYSTEM_DEFINITION_HEADS);
-        }
-        while peek_kind::<Src, Ctx>(inp)?.is_some() {
-          // The refusal arm [`document`]'s note explains, through the same call — and the same
-          // slot, for the reason its `stop` note gives.
-          match depth::root_turn(inp, stop, type_system_definition_or_extension::<Src, Ctx>) {
-            RootTurn::Parsed(_) => {}
-            RootTurn::EndsTheDocument(error) => return Err(error),
-            RootTurn::Recoverable(_) => recover::resync_to_definition::<Src, Ctx>(inp)?,
-          }
-        }
-        Ok(())
-      },
-    )
-    .parse_input(inp)
-  }
+/// `TypeSystemDefinitionOrExtension+` — the SDL-only root.
+///
+/// [`document`]'s loop over the SDL-only dispatcher.
+///
+/// Not reachable from [`parse_document`](super::parse_document), which parses the mixed form.
+/// [`parse_type_system_document`](super::parse_type_system_document) is its shipped entry
+/// point — the one a schema-only consumer calls so that an executable definition is rejected
+/// by the parser, at the parser's own position, rather than by hand afterwards.
+pub(crate) fn type_system_document<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  node(inp, K::TypeSystemDocument, |inp| {
+    if peek_kind(inp)?.is_none() {
+      return recover::report_unexpected(inp, TYPE_SYSTEM_DEFINITION_HEADS);
+    }
+    while peek_kind(inp)?.is_some() {
+      match type_system_definition_or_extension(inp) {
+        Ok(()) => {}
+        Err(Failure::Error(_)) => recover::resync_to_definition(inp)?,
+        Err(stop) => return Err(stop),
+      }
+    }
+    Ok(())
+  })
 }

@@ -11,14 +11,12 @@
 //!
 //! Two atoms are covered here that GraphQL's twin leaves to its productions. `peek_as` is the
 //! door every contextual keyword arrives through — `use`, `mod`, `as`, `where`, `set`, `map` are
-//! ordinary identifier tokens to this lexer — and `try_eat` is the retro-wrap probe. GraphQLx
-//! has no productions yet, so an atom whose only witness is a production that does not exist has
-//! no witness at all.
+//! ordinary identifier tokens to this lexer — and `eat_if` over a `!` is the retro-wrap probe.
 #![cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
 
 use smear::parser::graphqlx::lossless::trivia::test_support::{
-  self as atoms, Driven, Keyword, Kind, eat_if_brace_of, expect_brace_of, peek_keyword_of,
-  peek_kind_of, peek_second_kind_of, try_eat_bang_of,
+  self as atoms, Driven, Keyword, Kind, eat_if_bang_of, eat_if_brace_of, expect_brace_of,
+  peek_keyword_of, peek_kind_of, peek_second_kind_of,
 };
 
 /// Every case pairs a compact input with a trivia-laden one that must behave identically.
@@ -222,39 +220,39 @@ fn peek_as_reads_the_keyword_spelling_behind_trivia() {
   assert_eq!(peek_keyword_of("{"), None);
 }
 
-/// `try_eat` accepts or declines, and a decline still commits the trivia it crossed.
+/// `eat_if` takes the token or leaves it, and commits the trivia it crossed either way.
 ///
-/// The retro-wrap probe: `node_at` spends the caller's mark only on `Accept`, so the accept/decline
-/// distinction is the whole mechanism. `!` is the token GraphQLx's type references will spend it
-/// on — this dialect folds the non-null marker into the type node it follows rather than wrapping
-/// it, so the `!` is a token child found *after* the node is already open.
+/// The retro-wrap probe: `node_at_if` spends the caller's mark only on `true`, so the answer is the
+/// whole mechanism. `!` is the token GraphQLx's type references spend it on — this dialect folds the
+/// non-null marker into the type node it follows rather than wrapping it, so the `!` is a token child
+/// found *after* the node is already open.
 ///
-/// The decline case is the one worth asserting: the trivia crossed before the mismatch reaches the
-/// tree once, attached to the enclosing node rather than to the node that was never opened.
+/// The case without the token is the one worth asserting: the trivia crossed before the mismatch
+/// reaches the tree once, attached to the enclosing node rather than to the node that was never opened.
 #[test]
-fn try_eat_accepts_or_declines_and_commits_the_trivia_either_way() {
+fn eat_if_takes_or_leaves_and_commits_the_trivia_either_way() {
   let Driven {
     result: accepted,
     committed: text,
-  } = try_eat_bang_of(" \t!");
-  assert!(accepted, "try_eat must accept the bang behind trivia");
+  } = eat_if_bang_of(" \t!");
+  assert!(accepted, "eat_if must take the bang behind trivia");
   assert_eq!(text, " \t!", "the trivia and the token are both committed");
 
   let Driven {
     result: accepted,
     committed: text,
-  } = try_eat_bang_of(" \ta");
-  assert!(!accepted, "try_eat must decline on a mismatch");
+  } = eat_if_bang_of(" \ta");
+  assert!(!accepted, "eat_if must leave a mismatch");
   assert_eq!(
     text, " \t",
-    "a declined try_eat still commits the trivia it crossed, exactly once"
+    "it still commits the trivia it crossed, exactly once"
   );
 
   let Driven {
     result: accepted,
     committed: text,
-  } = try_eat_bang_of("  ");
-  assert!(!accepted, "try_eat must decline at end of input");
+  } = eat_if_bang_of("  ");
+  assert!(!accepted, "eat_if must take nothing at end of input");
   assert_eq!(text, "  ", "and still commit the trivia it crossed");
 }
 
@@ -332,7 +330,7 @@ fn the_driver_module_exposes_all_six_atoms() {
     |s| atoms::peek_keyword_of(s).is_some(),
     |s| atoms::expect_brace_of(s).result,
     |s| atoms::eat_if_brace_of(s).result,
-    |s| atoms::try_eat_bang_of(s).result,
+    |s| atoms::eat_if_bang_of(s).result,
   ];
   // `{}` matches the two brace drivers and the second-kind one, and not the bang or keyword ones.
   let answers: Vec<bool> = six.iter().map(|driver| driver("{}")).collect();

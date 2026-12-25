@@ -10,16 +10,6 @@
 //! `K::String` but `Kind::InlineString`; and `=` is `K::Equal` and `Kind::Equal` — the one that
 //! agrees. `super::kind_map` is the only module that speaks both.
 //!
-//! # Every generic call in this file carries `::<Src, Ctx>`, and must
-//!
-//! `Src` is **not inferable** from an argument. A production's only parameter is a
-//! `GraphqlLosslessInput<'inp, '_, Src, Ctx>`, which expands through
-//! `GraphqlLosslessLexer<'inp, Src> = LosslessLexer<'inp, Src::Slice<'inp>>` — an associated-type
-//! projection, so knowing the input type does not recover `Src` (`str` and `&str` both project
-//! `&'inp str`, which is the concrete instance of the same ambiguity `runner::parse_document`
-//! documents). Every call to an atom, a sibling production or a recovery helper therefore names
-//! both parameters explicitly. Dropping one is an `E0283`, not a silent mis-instantiation.
-//!
 //! # Where a value's leading trivia lands
 //!
 //! Every atom commits leading trivia *before* it decides anything, and a committed token lands
@@ -79,29 +69,19 @@
 //! the productions that predate it.
 
 use smear_lexer::graphql::{ContextualKeyword, lossless::LosslessTokenKind as Kind};
-use tokora::{ParseInput as _, utils::DowncastRef as _};
-
-/// What `DowncastRef` answers for a peeked token: the outer `Option` is the peek (`None` at
-/// end of input), the inner one is the downcast (`None` for a name that is not a reserved
-/// spelling). Named so the `peek_head_map` call site can annotate the downcast's target type
-/// without spelling the trait path.
-type PeekedKeyword = Option<Option<ContextualKeyword>>;
 
 use crate::graphql::kinds::SyntaxKind as K;
 
-// `node`/`node_at` come from `coverage`, not from `tokora::combinator`. Behind
-// `feature = "lossless-coverage"` they are those same combinators plus the per-node-kind hit
-// counter gate 2 measures its reach with, so a production cannot open a node without being
-// counted; without the feature they are tokora's own, re-exported unchanged.
+// `coverage` opens the nodes, and counts them for the gate that wants each kind reached.
 use super::coverage::node;
 
 use super::{
-  GraphqlLosslessInput, recover,
+  GraphqlLosslessContext, GraphqlLosslessInput, recover,
   recover::{
     CONST_VALUE_HEADS, LIST_CLOSER_HEADS, OBJECT_FIELD_HEADS, VALUE_HEADS, closes_enclosing_block,
     is_closer, opener_span,
   },
-  trivia::{eat_if, expect, peek_kind},
+  trivia::{eat_if, expect, peek_keyword, peek_kind},
 };
 
 /// The spec's `[Const]` grammar parameter, as an argument.
@@ -151,264 +131,229 @@ impl Constness {
   }
 }
 
-use crate::lossless::{lossless_drivers, lossless_production};
+use crate::lossless::{lossless_drivers, tk::PResult};
 
-lossless_production! {
-  dialect = graphql::lossless;
+/// `$ Name`
+pub(crate) fn variable<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  node(inp, K::Variable, |inp| {
+    expect(inp, Kind::Dollar)?;
+    expect(inp, Kind::Identifier)
+  })
+}
 
-  /// `$ Name`
-  fn variable<'inp, Src, Ctx>(inp) {
-    node(
-      K::Variable.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::Dollar)?;
-        expect::<Src, Ctx>(inp, Kind::Identifier)
-      },
-    )
-    .parse_input(inp)
-  }
+/// `IntValue`
+pub(crate) fn int_value<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  node(inp, K::IntValue, |inp| expect(inp, Kind::Int))
+}
 
-  /// `IntValue`
-  fn int_value<'inp, Src, Ctx>(inp) {
-    node(
-      K::IntValue.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| expect::<Src, Ctx>(inp, Kind::Int),
-    )
-    .parse_input(inp)
-  }
+/// `FloatValue`
+pub(crate) fn float_value<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  node(inp, K::FloatValue, |inp| expect(inp, Kind::Float))
+}
 
-  /// `FloatValue`
-  fn float_value<'inp, Src, Ctx>(inp) {
-    node(
-      K::FloatValue.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| expect::<Src, Ctx>(inp, Kind::Float),
-    )
-    .parse_input(inp)
-  }
+/// `StringValue` — one node kind over two token kinds.
+///
+/// The block/inline distinction is the *token*'s, and it survives on the token in the tree;
+/// the node above it is `StringValue` either way, because every consumer that cares reads
+/// the token, and every consumer that does not would otherwise have to match two node kinds
+/// for one grammar production.
+pub(crate) fn string_value<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  node(inp, K::StringValue, |inp| {
+    if eat_if(inp, Kind::InlineString)? {
+      return Ok(());
+    }
+    expect(inp, Kind::BlockString)
+  })
+}
 
-  /// `StringValue` — one node kind over two token kinds.
-  ///
-  /// The block/inline distinction is the *token*'s, and it survives on the token in the tree;
-  /// the node above it is `StringValue` either way, because every consumer that cares reads
-  /// the token, and every consumer that does not would otherwise have to match two node kinds
-  /// for one grammar production.
-  fn string_value<'inp, Src, Ctx>(inp) {
-    node(
-      K::StringValue.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        if eat_if::<Src, Ctx>(inp, Kind::InlineString)? {
+/// `true` | `false`
+///
+/// **Precondition: the head is an `Identifier` spelled `true` or `false`.** The spelling is
+/// decided once, by `value`, and is not re-checked here — a second `downcast_ref` would read
+/// the same token again to reach the same answer. Callers other than `value` owe the same
+/// check.
+pub(crate) fn boolean_value<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  node(inp, K::BooleanValue, |inp| expect(inp, Kind::Identifier))
+}
+
+/// `null`
+///
+/// Precondition as for `boolean_value`: the head is an `Identifier` spelled `null`.
+pub(crate) fn null_value<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  node(inp, K::NullValue, |inp| expect(inp, Kind::Identifier))
+}
+
+/// `Name` *but not* `true`, `false` or `null`
+///
+/// Precondition as for `boolean_value`, negated: the head is an `Identifier` spelled as none
+/// of the three reserved values. `value` routes those away before reaching here, which is
+/// why this production carries no rejection of its own — the exclusion is the dispatch, not
+/// a check inside the arm dispatched to.
+pub(crate) fn enum_value<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  node(inp, K::EnumValue, |inp| expect(inp, Kind::Identifier))
+}
+
+/// `[ Value* ]` — `[ Value[Const]* ]` when `konst` says so, the parameter riding down to
+/// every element.
+///
+/// A `}` of a block around the list ends it unclosed, by [`closes_enclosing_block`]. The head
+/// is asked before `value` is, because `value` would take that `}` as junk.
+pub(crate) fn list_value<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  konst: Constness,
+) -> PResult<'inp, (), C> {
+  inp.descend(|inp| {
+    node(inp, K::ListValue, |inp| {
+      expect(inp, Kind::LBracket)?;
+      let open = opener_span(inp.span().end());
+      let open_at: usize = inp.state().brace_depth();
+      while !eat_if(inp, Kind::RBracket)? {
+        match peek_kind(inp)? {
+          // Unterminated at end of input: report and return `Ok`, so the enclosing `node`
+          // still closes and the rest of the file keeps its structure. There is nothing left
+          // to skip and nothing to wrap — see `recover::unclosed_list` for why this is a
+          // diagnostic and no more.
+          None => return recover::unclosed_list(inp, open),
+          Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
+            return recover::report_unexpected(inp, LIST_CLOSER_HEADS);
+          }
+          // `value` recovers on a head that starts no value, and that recovery is guaranteed
+          // to consume. The two arms above return, so every turn returns or consumes — which
+          // is this loop's only termination argument.
+          Some(_) => value(inp, konst)?,
+        }
+      }
+      Ok(())
+    })
+  })
+}
+
+/// `{ ObjectField* }` — const-parameterised exactly as [`list_value`] is.
+pub(crate) fn object_value<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  konst: Constness,
+) -> PResult<'inp, (), C> {
+  inp.descend(|inp| {
+    node(inp, K::ObjectValue, |inp| {
+      expect(inp, Kind::LBrace)?;
+      let open = opener_span(inp.span().end());
+      loop {
+        if eat_if(inp, Kind::RBrace)? {
           return Ok(());
         }
-        expect::<Src, Ctx>(inp, Kind::BlockString)
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `true` | `false`
-  ///
-  /// **Precondition: the head is an `Identifier` spelled `true` or `false`.** The spelling is
-  /// decided once, by `value`, and is not re-checked here — a second `downcast_ref` would read
-  /// the same token again to reach the same answer. Callers other than `value` owe the same
-  /// check.
-  fn boolean_value<'inp, Src, Ctx>(inp) {
-    node(
-      K::BooleanValue.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::Identifier)
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `null`
-  ///
-  /// Precondition as for `boolean_value`: the head is an `Identifier` spelled `null`.
-  fn null_value<'inp, Src, Ctx>(inp) {
-    node(
-      K::NullValue.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::Identifier)
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `Name` *but not* `true`, `false` or `null`
-  ///
-  /// Precondition as for `boolean_value`, negated: the head is an `Identifier` spelled as none
-  /// of the three reserved values. `value` routes those away before reaching here, which is
-  /// why this production carries no rejection of its own — the exclusion is the dispatch, not
-  /// a check inside the arm dispatched to.
-  fn enum_value<'inp, Src, Ctx>(inp) {
-    node(
-      K::EnumValue.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::Identifier)
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `[ Value* ]` — `[ Value[Const]* ]` when `konst` says so, the parameter riding down to
-  /// every element.
-  ///
-  /// A `}` of a block around the list ends it unclosed, by [`closes_enclosing_block`]. The head
-  /// is asked before `value` is, because `value` would take that `}` as junk.
-  fn list_value<'inp, Src, Ctx>(inp, konst: Constness) {
-    let mut frame = super::descend::<Src, Ctx>(inp)?;
-    let inp = &mut *frame;
-    node(
-      K::ListValue.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::LBracket)?;
-        let open = opener_span(inp.span().end());
-        let open_at: usize = inp.state().brace_depth();
-        while !eat_if::<Src, Ctx>(inp, Kind::RBracket)? {
-          match peek_kind::<Src, Ctx>(inp)? {
-            // Unterminated at end of input: report and return `Ok`, so the enclosing `node`
-            // still closes and the rest of the file keeps its structure. There is nothing left
-            // to skip and nothing to wrap — see `recover::unclosed_list` for why this is a
-            // diagnostic and no more.
-            None => return recover::unclosed_list::<Src, Ctx>(inp, open),
-            Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
-              return recover::report_unexpected::<Src, Ctx>(inp, LIST_CLOSER_HEADS);
-            }
-            // `value` recovers on a head that starts no value, and that recovery is guaranteed
-            // to consume. The two arms above return, so every turn returns or consumes — which
-            // is this loop's only termination argument.
-            Some(_) => value::<Src, Ctx>(inp, konst)?,
-          }
-        }
-        Ok(())
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `{ ObjectField* }` — const-parameterised exactly as [`list_value`] is.
-  fn object_value<'inp, Src, Ctx>(inp, konst: Constness) {
-    let mut frame = super::descend::<Src, Ctx>(inp)?;
-    let inp = &mut *frame;
-    node(
-      K::ObjectValue.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::LBrace)?;
-        let open = opener_span(inp.span().end());
-        loop {
-          if eat_if::<Src, Ctx>(inp, Kind::RBrace)? {
-            return Ok(());
-          }
-          match peek_kind::<Src, Ctx>(inp)? {
-            None => return recover::unclosed_object::<Src, Ctx>(inp, open),
-            Some(Kind::Identifier) => object_field::<Src, Ctx>(inp, konst)?,
-            // The head is checked here rather than left to `object_field`'s own `expect`,
-            // because that `expect` would return `Err` and abort the whole value — the list's
-            // recovery would then have no counterpart inside an object, and `{a: 1, !, b: 2}`
-            // would cost the rest of the parse instead of one token.
-            Some(_) => recover::unexpected::<Src, Ctx>(inp, OBJECT_FIELD_HEADS)?,
-          }
-        }
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `Name : Value`
-  fn object_field<'inp, Src, Ctx>(inp, konst: Constness) {
-    node(
-      K::ObjectField.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        expect::<Src, Ctx>(inp, Kind::Colon)?;
-        required_value::<Src, Ctx>(inp, konst)
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `= Value[Const]`
-  ///
-  /// **Takes no [`Constness`] argument, and must not.** `DefaultValue` is const in both
-  /// positions the grammar puts it in — an `InputValueDefinition`'s and a
-  /// `VariableDefinition`'s — so the flavour is a property of this production rather than of its
-  /// call site, and a parameter would be an invitation to pass the wrong one.
-  fn default_value<'inp, Src, Ctx>(inp) {
-    node(
-      K::DefaultValue.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::Equal)?;
-        required_value::<Src, Ctx>(inp, Constness::Const)
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// A value where the grammar requires exactly one: after the `:` of an argument or of an
-  /// object field, and after a default's `=`. Opens no node of its own.
-  ///
-  /// A closing delimiter at the head is the closer of the block this position stands in: it is
-  /// reported and left, and the block closes on it. Every other head is [`value`]'s.
-  ///
-  /// A list calls [`value`] itself and must: its loop ends only because that recovery consumes,
-  /// so an element position that left its head would never end.
-  fn required_value<'inp, Src, Ctx>(inp, konst: Constness) {
-    if peek_kind::<Src, Ctx>(inp)?.is_some_and(is_closer) {
-      return recover::report_unexpected::<Src, Ctx>(inp, konst.value_heads());
-    }
-    value::<Src, Ctx>(inp, konst)
-  }
-
-  /// Dispatch on the value head. Opens **no** node of its own; the chosen production opens its
-  /// own.
-  ///
-  /// The `Identifier` arm is the only one that cannot decide on the kind alone: `true`, `false`
-  /// and `null` are `Identifier` tokens like any other name, and the three reserved spellings
-  /// are what separate `BooleanValue`/`NullValue` from `EnumValue`. `DowncastRef` reads the
-  /// spelling off the peeked token without consuming it, exactly as `syntactic/value` does.
-  ///
-  /// # The one place `konst` is read
-  ///
-  /// A `$` in a const position is **reported and then parsed anyway**. The report consumes
-  /// nothing, so `variable` still opens its `K::Variable` node over the same two tokens and the
-  /// tree is byte-for-byte what a non-const position would have built — the verdict is the only
-  /// thing that changes. See the module docs for why that is the right shape for a lossless
-  /// suite, and `recover::report_unexpected` for why a report that consumes nothing is safe
-  /// here (the `variable` call after it makes the progress every enclosing loop needs).
-  fn value<'inp, Src, Ctx>(inp, konst: Constness) {
-    match peek_kind::<Src, Ctx>(inp)? {
-      Some(Kind::Dollar) => {
-        if konst.forbids_variable() {
-          recover::report_unexpected::<Src, Ctx>(inp, CONST_VALUE_HEADS)?;
-        }
-        variable::<Src, Ctx>(inp)
-      }
-      Some(Kind::Int) => int_value::<Src, Ctx>(inp),
-      Some(Kind::Float) => float_value::<Src, Ctx>(inp),
-      Some(Kind::InlineString | Kind::BlockString) => string_value::<Src, Ctx>(inp),
-      Some(Kind::LBracket) => list_value::<Src, Ctx>(inp, konst),
-      Some(Kind::LBrace) => object_value::<Src, Ctx>(inp, konst),
-      Some(Kind::Identifier) => {
-        // The downcast returns an owned, `Copy` keyword, so nothing borrowed escapes the
-        // closure — the `&&Token` receiver that costs `kind_of` its own helper is harmless
-        // here.
-        let keyword: PeekedKeyword = inp.peek_head_map(|t| t.data.downcast_ref())?;
-        match keyword {
-          Some(Some(ContextualKeyword::True | ContextualKeyword::False)) => {
-            boolean_value::<Src, Ctx>(inp)
-          }
-          Some(Some(ContextualKeyword::Null)) => null_value::<Src, Ctx>(inp),
-          // Every other spelling — including the SDL keywords and the directive-location
-          // spellings `ContextualKeyword` also carries — is a perfectly good enum value.
-          Some(_) => enum_value::<Src, Ctx>(inp),
-          // Unreachable: `peek_kind` just answered `Some`, so the head is there to be read.
-          // Reported rather than `unreachable!`d, because a panic in a parser is never the
-          // better failure.
-          None => recover::unexpected::<Src, Ctx>(inp, konst.value_heads()),
+        match peek_kind(inp)? {
+          None => return recover::unclosed_object(inp, open),
+          Some(Kind::Identifier) => object_field(inp, konst)?,
+          // The head is checked here rather than left to `object_field`'s own `expect`,
+          // because that `expect` would return `Err` and abort the whole value — the list's
+          // recovery would then have no counterpart inside an object, and `{a: 1, !, b: 2}`
+          // would cost the rest of the parse instead of one token.
+          Some(_) => recover::unexpected(inp, OBJECT_FIELD_HEADS)?,
         }
       }
-      _ => recover::unexpected::<Src, Ctx>(inp, konst.value_heads()),
+    })
+  })
+}
+
+/// `Name : Value`
+pub(crate) fn object_field<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  konst: Constness,
+) -> PResult<'inp, (), C> {
+  node(inp, K::ObjectField, |inp| {
+    expect(inp, Kind::Identifier)?;
+    expect(inp, Kind::Colon)?;
+    required_value(inp, konst)
+  })
+}
+
+/// `= Value[Const]`
+///
+/// **Takes no [`Constness`] argument, and must not.** `DefaultValue` is const in both
+/// positions the grammar puts it in — an `InputValueDefinition`'s and a
+/// `VariableDefinition`'s — so the flavour is a property of this production rather than of its
+/// call site, and a parameter would be an invitation to pass the wrong one.
+pub(crate) fn default_value<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  node(inp, K::DefaultValue, |inp| {
+    expect(inp, Kind::Equal)?;
+    required_value(inp, Constness::Const)
+  })
+}
+
+/// A value where the grammar requires exactly one: after the `:` of an argument or of an
+/// object field, and after a default's `=`. Opens no node of its own.
+///
+/// A closing delimiter at the head is the closer of the block this position stands in: it is
+/// reported and left, and the block closes on it. Every other head is [`value`]'s.
+///
+/// A list calls [`value`] itself and must: its loop ends only because that recovery consumes,
+/// so an element position that left its head would never end.
+pub(crate) fn required_value<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  konst: Constness,
+) -> PResult<'inp, (), C> {
+  if peek_kind(inp)?.is_some_and(is_closer) {
+    return recover::report_unexpected(inp, konst.value_heads());
+  }
+  value(inp, konst)
+}
+
+/// Dispatch on the value head. Opens **no** node of its own; the chosen production opens its
+/// own.
+///
+/// The `Identifier` arm is the only one that cannot decide on the kind alone: `true`, `false`
+/// and `null` are `Identifier` tokens like any other name, and the three reserved spellings
+/// are what separate `BooleanValue`/`NullValue` from `EnumValue`. [`peek_keyword`] reads the
+/// spelling and leaves the token, as `syntactic/value` does.
+///
+/// # The one place `konst` is read
+///
+/// A `$` in a const position is **reported and then parsed anyway**. The report consumes
+/// nothing, so `variable` still opens its `K::Variable` node over the same two tokens and the
+/// tree is byte-for-byte what a non-const position would have built — the verdict is the only
+/// thing that changes. See the module docs for why that is the right shape for a lossless
+/// suite, and `recover::report_unexpected` for why a report that consumes nothing is safe
+/// here (the `variable` call after it makes the progress every enclosing loop needs).
+pub(crate) fn value<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  konst: Constness,
+) -> PResult<'inp, (), C> {
+  match peek_kind(inp)? {
+    Some(Kind::Dollar) => {
+      if konst.forbids_variable() {
+        recover::report_unexpected(inp, CONST_VALUE_HEADS)?;
+      }
+      variable(inp)
     }
+    Some(Kind::Int) => int_value(inp),
+    Some(Kind::Float) => float_value(inp),
+    Some(Kind::InlineString | Kind::BlockString) => string_value(inp),
+    Some(Kind::LBracket) => list_value(inp, konst),
+    Some(Kind::LBrace) => object_value(inp, konst),
+    Some(Kind::Identifier) => match peek_keyword(inp)? {
+      Some(ContextualKeyword::True | ContextualKeyword::False) => boolean_value(inp),
+      Some(ContextualKeyword::Null) => null_value(inp),
+      // Every other spelling — including the SDL keywords and the directive-location
+      // spellings `ContextualKeyword` also carries — is a perfectly good enum value.
+      _ => enum_value(inp),
+    },
+    _ => recover::unexpected(inp, konst.value_heads()),
   }
 }
 
