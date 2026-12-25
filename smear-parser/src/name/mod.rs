@@ -42,8 +42,8 @@ pub struct Name<S: ?Sized, Span = SimpleSpan, Lang: ?Sized = ()>(Ident<S, Span, 
 /// `FragmentName` spelled `on` in safe code with the constructor still crate-private. Withholding
 /// [`FromComponents`] while that impl stood enforced nothing.
 ///
-/// So the surface is enumerated rather than argued: [`new`](Self::new) and
-/// [`from_name`](Self::from_name) are `pub(crate)`; there is no [`FromComponents`], no `From`, no
+/// So the surface is enumerated rather than argued: [`new`](Self::new) and `from_name`, which the
+/// projection of a lossless tree uses, are `pub(crate)`; there is no [`FromComponents`], no `From`, no
 /// [`ErrorNode`], no `Default`; the field is private and there is no public `_mut` accessor; and
 /// [`Deref`] is immutable with **no `DerefMut` beside it**. `AsRef<Name>` and `Deref` read the
 /// wrapped name, and [`IntoComponents`] takes the whole carrier apart — reading out is
@@ -84,6 +84,7 @@ impl<S, Span, Lang: ?Sized> FragmentName<S, Span, Lang> {
   /// Withholding the trait is one clause of that argument and not the whole of it — see the type's
   /// own documentation for the enumeration. A public `DerefMut` was a public `Name`-typed setter
   /// for this private field and made the rest of the clause vacuous; it is gone.
+  #[cfg(all(feature = "rowan_0_17", feature = "std"))]
   #[inline]
   pub(crate) const fn from_name(name: Name<S, Span, Lang>) -> Self {
     Self(name)
@@ -143,7 +144,7 @@ impl<S, Span, Lang: ?Sized> IntoComponents for FragmentName<S, Span, Lang> {
   /// [`Ident`](tokora::types::Ident)'s: span, spelling, and recovery status.
   ///
   /// Reading the status out is unconditional; putting one back is not — see
-  /// [`from_name`](Self::from_name) for why this type has no public inverse.
+  /// `from_name` for why this type has no public inverse.
   type Components = Components<Span, S>;
 
   #[inline]
