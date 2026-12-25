@@ -160,6 +160,18 @@ impl<A: App> Connection<A> {
     }
   }
 
+  /// Drops a `subscribe` to a socket that drains. Nothing of it is reserved or parsed, and a client
+  /// that reconnects sends it again.
+  fn subscribe_too_late(&mut self, id: &str) {
+    if self.ops.op_by_key(id.as_bytes()).is_some() {
+      self.close_duplicate(id);
+      return;
+    }
+    self.events.push_back(Event::OpDropped {
+      reason: DropReason::Draining,
+    });
+  }
+
   /// Ends the operation that the client calls `id`, if one does. It hears nothing more of it.
   ///
   /// | the operation | then |
@@ -279,6 +291,20 @@ impl<A: App> Connection<A> {
     let mut complete = completes.then(|| encode::complete(id));
     self.say(&mut text, complete.as_deref_mut());
     self.scratch.put_back(text);
+  }
+
+  /// What is said in the place of a result that is not whole, whose limit is reported here.
+  fn shortfall(&mut self, written: Written) -> Option<&'static str> {
+    match written {
+      Written::Whole => None,
+      Written::TooLarge => {
+        self.events.push_back(Event::LimitHit {
+          limit: LimitKind::ResponseBytes,
+        });
+        Some(RESPONSE_TOO_LARGE)
+      }
+      Written::Unwritable => Some(RESPONSE_UNWRITABLE),
+    }
   }
 
   /// Says one output of the operation `op`, whose message is in the scratch. One whose client has
