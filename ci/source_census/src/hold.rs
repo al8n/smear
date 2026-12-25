@@ -241,7 +241,7 @@ pub fn verdict(report: &Report) -> bool {
   ok
 }
 
-fn collect_rs_files(
+pub(crate) fn collect_rs_files(
   root: &Path,
   dir: &Path,
   out: &mut Vec<(String, PathBuf)>,
@@ -272,7 +272,7 @@ fn is_skipped_path(rel: &str) -> bool {
     || rel.starts_with("tests/")
 }
 
-fn is_cfg_test(attrs: &[Attribute]) -> bool {
+pub(crate) fn is_cfg_test(attrs: &[Attribute]) -> bool {
   for attr in attrs {
     if attr.path().is_ident("test") {
       return true;
@@ -502,7 +502,7 @@ fn check_items(ctx: &FileCtx<'_>, items: &[Item], report: &mut Report) {
   }
 }
 
-fn item_attrs(item: &Item) -> &[Attribute] {
+pub(crate) fn item_attrs(item: &Item) -> &[Attribute] {
   match item {
     Item::Const(i) => &i.attrs,
     Item::Enum(i) => &i.attrs,
@@ -523,7 +523,7 @@ fn item_attrs(item: &Item) -> &[Attribute] {
   }
 }
 
-fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
+pub(crate) fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
   match item {
     ImplItem::Const(i) => &i.attrs,
     ImplItem::Fn(i) => &i.attrs,
@@ -533,7 +533,7 @@ fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
   }
 }
 
-fn trait_item_attrs(item: &TraitItem) -> &[Attribute] {
+pub(crate) fn trait_item_attrs(item: &TraitItem) -> &[Attribute] {
   match item {
     TraitItem::Const(i) => &i.attrs,
     TraitItem::Fn(i) => &i.attrs,

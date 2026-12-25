@@ -270,6 +270,22 @@ where
     self.slots.release_key(op)
   }
 
+  /// Returns whether `op` is reserved and has not been opened.
+  ///
+  /// `false` for an open operation and for a stale id. [`open`](Self::open) asks this first, and
+  /// refuses with [`OpenRefusal::NotReserved`] on `false`, so a caller with work of its own to do
+  /// before an operation opens can ask before that work.
+  ///
+  /// # Panics
+  ///
+  /// When `op` was minted by another [`Session`].
+  pub fn is_reserved(&self, op: OpId) -> bool {
+    // `get` asserts the id's brand, and finds an open operation only.
+    let is_open = self.slots.get(op).is_some();
+    let entry = self.ops.get(op.index() as usize);
+    !is_open && matches!(entry, Some(SlotState::Reserved(id)) if *id == op)
+  }
+
   /// Pops the next queued [`SessionAction`], if any.
   ///
   /// Any [`SessionAction::SourceDemand`] whose operation has since been cancelled, ended, or

@@ -70,6 +70,60 @@ impl fmt::Debug for UploadTable {
   }
 }
 
+/// A request's `variables`: the JSON text they came in, and where they stand in it.
+///
+/// A `GET` sends them as a text of their own. A `POST`'s body and a WebSocket's message are one
+/// text for the whole request, and a [`Tape`] lends only its root, so the way from there is kept
+/// too.
+///
+/// It has no `Debug`, because a variable may carry a password or a token.
+pub(crate) struct VariablesAt {
+  tape: Option<Tape>,
+  path: &'static [&'static str],
+  /// Where uploads stand in them, if any does.
+  mapped: Option<Mapped>,
+}
+
+impl VariablesAt {
+  /// The variables of a request that came with no JSON at all.
+  pub(crate) const fn none() -> Self {
+    Self {
+      tape: None,
+      path: &[],
+      mapped: None,
+    }
+  }
+
+  /// The value that the member names of `path` lead to from `tape`'s root, or the root itself where
+  /// `path` is empty.
+  pub(crate) const fn new(tape: Tape, path: &'static [&'static str]) -> Self {
+    Self {
+      tape: Some(tape),
+      path,
+      mapped: None,
+    }
+  }
+
+  /// The variables where they stand. A member that is missing or `null`, on the way or at its end,
+  /// is a request without variables.
+  fn view(&self) -> Variables<'_> {
+    let mut found = self.tape.as_ref().map(Tape::root);
+    for name in self.path {
+      found = match found {
+        Some(Value::Object(mut members)) => members
+          .find(|(member, _)| member == name)
+          .map(|(_, value)| value),
+        _ => None,
+      };
+    }
+    match (found, &self.mapped) {
+      (None | Some(Value::Null), _) => Variables::Absent,
+      (Some(value), None) => Variables::Json(value),
+      (Some(value), Some(mapped)) => Variables::Mapped(mapped.view(value)),
+    }
+  }
+}
+
 /// A decoded GraphQL request ready to be parsed, validated, and opened under a bound principal.
 pub(crate) struct Decoded {
   pub(crate) query: Bytes,
