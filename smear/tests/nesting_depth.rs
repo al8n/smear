@@ -2482,8 +2482,7 @@ fn sums_in_a_block(depth: usize) -> String {
 ///
 /// Inside a block every member of a container is an expression, so each cycle passes through the
 /// block's expression at every level, whether or not its bracket has a production of its own. The
-/// last holds an operator pending at every level, which the expression's driver holds while the
-/// parenthesis after it is read.
+/// last has an operator pending at every level, while the parenthesis after it is read.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
 const BLOCK_CYCLES: [BlockCycle; 9] = [
   (
@@ -3565,9 +3564,9 @@ fn a_typed_form_adds_the_green_levels_its_rows_record() {
 /// cells, one for each production a chain there re-enters, `block_braces`, `paren_value`,
 /// `block_list_value`, `block_collection_body`, `block_map_entry`, `block_object_value`,
 /// `block_typed_object_body` and `block_typed_value_body`, and a parenthesis after an operator,
-/// `paren_expression`, whose operator the expression's driver holds while the parenthesis is read. Each descends GraphQLx's wall,
-/// `HARD_MAX_GRAPHQLX`, in a child process of its own, so an overflow fails this cell and names the
-/// cycle.
+/// `paren_expression`, whose operator is pending while the parenthesis is read. Each descends
+/// GraphQLx's wall, `HARD_MAX_GRAPHQLX`, in a child process of its own, so an overflow fails this
+/// cell and names the cycle.
 ///
 /// # The tail is an axis, because the first version of this test had only one value of it
 ///

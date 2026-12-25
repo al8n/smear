@@ -136,6 +136,11 @@ use tokora::state::{
 /// | GraphQLx syntactic, typed objects `P { k: P { k: … } }`, `str` | **48 or deeper** — a lower bound |
 /// | GraphQLx lossless, typed objects `P { k: P { k: … } }`, `str` | **96 or deeper** — a lower bound; see [`HARD_MAX_GRAPHQLX`] |
 ///
+/// **The table is from an earlier parser, whose frames were larger, and the ceiling was kept when
+/// they shrank.** `every_cycle_keeps_its_stack_margin` in `smear/tests/nesting_depth.rs` reads the
+/// cycles on each run. The syntactic one that reaches least, the fields of a typed object inside a
+/// `const { … }` block, returns at 133 open brackets on aarch64 Linux and at 143 on x86-64.
+///
 /// **The two `use`-group rows, the two module rows and the four typed-form rows are not
 /// bisections.** A `use` item's group, a module's body and a schema position's typed forms are
 /// recursive positions the dialect gained after the rest of the table was measured, and their rows
@@ -296,6 +301,10 @@ const _: () = assert!(
 /// | typed values `U(U( … ))` | — | see [`HARD_MAX_GRAPHQLX`] |
 /// | typed objects `P { k: P { k: … } }` | — | see [`HARD_MAX_GRAPHQLX`] |
 ///
+/// **The table is from an earlier parser, whose frames were larger.** The margin cell reads GraphQL's
+/// five cycles at this wall on each run: the least of them returns at 744 levels on aarch64 Linux
+/// and at 885 on x86-64.
+///
 /// **The `use`-group, module and typed-form rows were never bisected here.** They are cycles
 /// GraphQLx gained after this table was measured, and so are the cycles through a `const { … }`
 /// block. GraphQLx's doors clamp to [`HARD_MAX_GRAPHQLX`], not to this wall, and
@@ -442,42 +451,30 @@ const _: () = assert!(
 /// # The measurement this is derived from
 ///
 /// The binding cycle is the chain through a typed object's fields inside a block,
-/// `const { P { k: P { k: … } } }`, measured with the block's operators read and smear pinned to
-/// tokora#399's flat expression driver. In levels a 2 MiB debug thread holds on the lossless door,
-/// `str`, read by the margin cell, `every_cycle_keeps_its_stack_margin`, in CI's log at this tree:
+/// `const { P { k: P { k: … } } }`. In levels a 2 MiB debug thread holds on the lossless door, `str`,
+/// read by the margin cell, `every_cycle_keeps_its_stack_margin`, in CI's log at this tree:
 ///
 /// | leg | levels on 2 MiB | the largest wall at 1.9x | the margin at 96 |
 /// |---|---|---|---|
-/// | x86-64 Linux, CI, stable | 252 | 132 | 2.63x |
-/// | aarch64 Linux, CI, stable | 215 | 113 | 2.24x |
-/// | aarch64 macOS, nightly | not measured in CI; about 193, extrapolated | about 101 | about 2.01x |
+/// | x86-64 Linux, CI, stable | 327 | 172 | 3.41x |
+/// | aarch64 Linux, CI, stable | 276 | 145 | 2.88x |
 ///
-/// The two CI rows are the cell's readings at 96 brackets. The cell reads them again on every run,
-/// and fails with the figure to record where a leg reaches fewer levels than
-/// `WORST_GRAPHQLX_LOSSLESS_BOUNDARY` says.
+/// Both rows are the cell's readings at 96 brackets. The cell reads them again on every run, and
+/// fails with the figure to record where a leg reaches fewer levels than
+/// `WORST_GRAPHQLX_LOSSLESS_BOUNDARY` says. No leg of CI runs macOS.
 ///
-/// **The macOS row is an extrapolation and not a reading.** Its last reading, 223 levels, was taken
-/// before later fixes to the block's productions grew the cycle's frame by 13%. Applying 0.899, the
-/// ratio of that reading to aarch64 Linux's then, 223 to 248, to the 215 above gives the 193. No
-/// leg of CI runs macOS, so the row is read again by hand and not on every run.
-///
-/// On aarch64 Linux a level of this cycle is 1.17x its x86-64 size at this tree, 9.50 KiB against
-/// 8.12 KiB. The margin cell reads thirteen GraphQLx chains at this wall, on an x86-64 and an
-/// aarch64 Linux leg of CI: the nine through a block, and typed values, typed objects, `use` groups
-/// and modules outside one. It reads GraphQL's five at [`HARD_MAX`]. GraphQLx's older cycles, type
-/// arguments, `set!{ … }`, input objects, list types and list values, keep the rows of
-/// [`HARD_MAX`]'s table, and the cell does not read them at this wall.
+/// A level of this cycle takes 7.42 KiB on aarch64 Linux and 6.25 KiB on x86-64. The margin cell
+/// reads thirteen GraphQLx chains at this wall: the nine through a block, and typed values, typed
+/// objects, `use` groups and modules outside one. It reads GraphQL's five at [`HARD_MAX`].
+/// GraphQLx's older cycles, type arguments, `set!{ … }`, input objects, list types and list values,
+/// keep the rows of [`HARD_MAX`]'s table, and the cell does not read them at this wall.
 ///
 /// # Why 96
 ///
-/// It keeps the 1.9x margin on every leg CI measures, the least of them 2.24x, aarch64 Linux's, and
-/// on the extrapolated macOS leg, about 2.01x. It is also [`MAX_NESTING_DEPTH`] times four, the
-/// least the documented raise allows, asserted below. 112, the value before later fixes to the
-/// block's productions grew the binding cycle's frame, has 1.2% to spare on aarch64 Linux at this
-/// tree, 1064 KiB against a line of 1076.9 KiB, and about 1.72x on the extrapolated macOS leg.
-/// 128, the provisional value before any row was read, reads 1.68x on aarch64 Linux. A caller loses
-/// nothing practical: the default ceiling is [`MAX_NESTING_DEPTH`], and this wall caps only how far
-/// a caller may raise it.
+/// It is [`MAX_NESTING_DEPTH`] times four, the least the documented raise allows, asserted below,
+/// and it keeps the 1.9x margin on every leg CI measures, the least of them 2.88x, aarch64 Linux's. A
+/// caller loses nothing practical: the default ceiling is [`MAX_NESTING_DEPTH`], and this wall caps
+/// only how far a caller may raise it.
 pub const HARD_MAX_GRAPHQLX: usize = 96;
 
 /// The worst row of [`HARD_MAX_GRAPHQLX`]'s table that CI measures, in levels a 2 MiB debug thread
@@ -487,7 +484,7 @@ pub const HARD_MAX_GRAPHQLX: usize = 96;
 /// cell's reading at the wall of 96.** The cell's last line, `the least a GraphQLx lossless chain
 /// reaches on 2 MiB at its wall`, is the figure for this constant, and the cell fails with that
 /// figure on any leg that reads fewer levels than this records.
-const WORST_GRAPHQLX_LOSSLESS_BOUNDARY: usize = 215;
+const WORST_GRAPHQLX_LOSSLESS_BOUNDARY: usize = 276;
 
 // The same obligation `HARD_MAX` carries, over GraphQLx's own measurement.
 const _: () = assert!(
