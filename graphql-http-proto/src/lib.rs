@@ -21,9 +21,10 @@
   )
 )]
 
-// The alloc-as-std alias: heap code spells its types `std::boxed::Box` and so on, which is the
-// real `std` in a `std` build and `alloc` in a build with `alloc` alone. Nothing here names a heap
-// type through it yet, so the lint is allowed on the alias rather than on its users.
+// The alloc-as-std alias: heap code spells its types `std::boxed::Box`, `std::string::String`,
+// `std::vec::Vec`, and so on, which is the real `std` in a `std` build and `alloc` in a build with
+// `alloc` alone. On targets without pointer-width atomics no heap module compiles, so the lint is
+// allowed on the alias itself.
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 #[allow(unused_extern_crates)]
 extern crate alloc as std;
@@ -32,10 +33,14 @@ extern crate alloc as std;
 #[allow(unused_extern_crates)]
 extern crate std;
 
+mod connection;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod cors;
 mod fulmar;
 mod ids;
 mod time;
 
+pub use crate::connection::{Splice, Transmit, TransportState};
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[cfg_attr(
   docsrs,
