@@ -924,6 +924,18 @@ pub const EXEMPTIONS: &[Exemption] = &[
              deployment configuration, never a request document, and `CostPolicy` carries no \
              source type parameter.",
   },
+  // ── Session resolver errors: caller-authored error messages ──────────────────────────────────
+  Exemption {
+    module: "smear::proto::session::resolve",
+    entry: "FieldError::new",
+    param: "message",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: "Draft §7.1.6's error message composed by the driver's resolver or subscription \
+             source, never a GraphQL document. It mirrors `RequestError::new` and \
+             `coerce::Refusal::new`; test 3 does not acquit it because `FieldError<V>` is \
+             parameterised by the driver's value type and carries no source type parameter.",
+  },
 ];
 
 /// The writer's output-side `&str`s: not a caller's document in either direction.

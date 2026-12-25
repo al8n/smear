@@ -467,6 +467,43 @@ pub const EXEMPTIONS: &[Exemption] = &[
              point at; it never reaches a draft §7 response, and its `count()` / `max()` accessors \
              carry the machine-readable fields.",
   },
+  // ── Session op-id reservation and open door ──────────────────────────────────────────────────
+  Exemption {
+    path: "smear::proto::session::ReserveRefusal",
+    kind: Kind::Verdict,
+    element: None,
+    issue: None,
+    reason: "Why `Session::reserve` refused to take a slot before anything of the request was \
+             parsed: a live operation already holds the key (`Duplicate`), or the session is at \
+             `max_ops` or its slab ceiling (`Full`). Like `Full`, it is an outcome about a \
+             session limit as a property of the call, with no GraphQL document read yet and no \
+             source span to point at.",
+  },
+  Exemption {
+    path: "smear::proto::session::OpenRefusal",
+    kind: Kind::Verdict,
+    element: None,
+    issue: None,
+    reason: "The four stages at which `Session::open` can refuse an operation: `Request` \
+             (GetOperation or `Executor::start`), `Variables` (draft §6.1 coercion), `Cost` \
+             (`cost::measure`), and `KindNotAllowed` (transport operation-kind admission); and \
+             `NotReserved`, for a caller whose op id names no reservation. Like \
+             `validator::schema::IntrospectionError`, it is a door's return type rather than a \
+             diagnostic, and its error arms answer through their own `RequestErrorResult` \
+             payloads while `KindNotAllowed` names the disallowed `OperationKind` and \
+             `NotReserved` has no request to speak about.",
+  },
+  Exemption {
+    path: "smear::proto::session::FieldError",
+    kind: Kind::NotDiagnostic,
+    element: None,
+    issue: None,
+    reason: "The application's own resolver or source error message (plus optional per-error \
+             `extensions`) on its way into a `proto::Error` or `RequestErrorResult`, not a \
+             diagnostic this crate raised about a GraphQL document. Like `proto::RequestError`, \
+             it is a carrier for caller-authored wire text with no source span of its own, so \
+             answering `Diagnose` would invent a code and severity for application text.",
+  },
   // ── Draft §2 syntax errors: the containers ──────────────────────────────────────────────────
   //
   // Phase E of al8n/smear#126 closed with each dialect's `LexerError` and parser `Error` answering
