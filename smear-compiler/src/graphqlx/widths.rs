@@ -24,12 +24,7 @@
 //! Every walk here is written once, generic over a document's slice type, and nested types,
 //! values and `use` groups are walked with explicit stacks.
 //!
-//! The pass reads every item the walk keeps, whether or not lowering reaches it later, so it is
-//! also where a form with no meaning yet is found: a definition's or a field's default, a union
-//! member that is a list or written with `!`, and a typed form or a block among the values. The
-//! first of an item's, by where it starts, is what
-//! [`Widths::interim`] answers, so that the walk reports it where it is written whether or not the
-//! item's extension finds its target, or its schema definition gives the schema anything.
+//! The pass reads every item the walk keeps, whether or not lowering reaches it later.
 
 use std::{
   collections::{BTreeMap, btree_map::Entry},
@@ -182,7 +177,7 @@ impl<'p> Widths<'p> {
             }
           }
           if let Some(default) = union.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::Enum(enumeration) => {
@@ -426,10 +421,7 @@ impl<'p> Widths<'p> {
             match suffix {
               FloatSuffix::F32 => self.record(Primitive::F32, *value.as_span()),
               FloatSuffix::F64 => self.record(Primitive::F64, *value.as_span()),
-              _ => {
-                self.unknown = self.unknown.saturating_add(1);
-                self.form(*value.as_span());
-              }
+              _ => self.unknown = self.unknown.saturating_add(1),
             }
           }
         }
