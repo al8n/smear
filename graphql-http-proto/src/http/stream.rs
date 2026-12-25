@@ -194,6 +194,41 @@ impl<A: App> Connection<A> {
     self.follow(stays);
   }
 
+  /// Ends the operation in flight that nobody waits for, or gives it a time where its client may
+  /// be there.
+  ///
+  /// | the request in flight | the client's side has ended | a shutdown has begun |
+  /// |---|---|---|
+  /// | runs a mutation that has begun | it has `abandoned_timeout` | it goes on |
+  /// | streams | the stream ends | the stream ends |
+  /// | runs anything else | it has `abandoned_timeout` | it goes on |
+  /// | runs nothing: a question, a download | it goes on | it goes on |
+  ///
+  /// A request of which nothing more is read counts as one whose client's side has ended, though
+  /// the client may have been there a moment ago. The buffer fills then, and the driver stops
+  /// reading. So the end of the client's side is never reported, and nothing is written that a
+  /// client who left would answer with a reset.
+  ///
+  /// Asked in every settle, and not where those two are reported. An operation can open after
+  /// either, since the application had not said by then who sent the request.
+  pub(crate) fn end_unwanted(&mut self) {
+    let Some(exchange) = self.phase.exchange() else {
+      return;
+    };
+    let goes_on = !exchange.streams || exchange.mutation().is_some();
+    let runs = exchange.run().is_some();
+    let has_ended = self.eof || exchange.stopped;
+    if goes_on {
+      if has_ended && runs {
+        self.spare_exchange(EndReason::Cancelled);
+      }
+    } else if has_ended {
+      self.end_stream(EndReason::Cancelled);
+    } else if self.is_draining() {
+      self.end_stream(EndReason::Closed);
+    }
+  }
+
   /// Says something on a stream that has been quiet, so that nothing between the two ends takes the
   /// connection for a dead one.
   pub(crate) fn keep_stream_alive(&mut self) {

@@ -27,6 +27,11 @@ impl Harness {
     self.run();
   }
 
+  /// Whether a driver may drop the connection.
+  pub fn finished(&self) -> bool {
+    self.connection.is_finished()
+  }
+
   /// The ticket of the last question asked.
   pub fn last_ticket(&self) -> Ticket {
     *self.tickets().last().expect("a question was asked")

@@ -488,6 +488,20 @@ fn each_question_is_queued_under_a_ticket_of_its_own() {
   assert_eq!(asked, [first.ticket, second.ticket]);
 }
 
+/// Catches a question that answers to another ticket than its own.
+#[test]
+fn a_question_answers_to_its_own_ticket_alone() {
+  let mut fx = Fixture::new();
+  let mut other = Fixture::new();
+  let first = fx.ops.authenticate(asker(), &mut fx.actions);
+  let second = fx.ops.authenticate(asker(), &mut fx.actions);
+  let foreign = other.ops.authenticate(asker(), &mut other.actions);
+  assert_eq!(first.ticket.count, foreign.ticket.count);
+  assert!(first.asked_under(first.ticket));
+  assert!(!first.asked_under(second.ticket));
+  assert!(!first.asked_under(foreign.ticket));
+}
+
 /// Catches an `authenticated` that accepts any ticket.
 #[test]
 fn a_stale_ticket_mints_nothing() {

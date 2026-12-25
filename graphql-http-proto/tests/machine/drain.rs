@@ -367,6 +367,128 @@ fn an_expiry_during_a_shutdown() {
     assert_eq!(closed(&harness), [code]);
   }
 
+  // Its time runs from the expiry, which either clock can tell.
+  let mut by_deadline = shut_down(60_000);
+  by_deadline.advance(5_000);
+  let mut by_wall_clock = shut_down(60_000);
+  by_wall_clock.advance(1_000);
+  by_wall_clock.set_unix(1_700_000_005);
+  by_wall_clock.tick();
+  for mut harness in [by_deadline, by_wall_clock] {
+    harness.advance(29_999);
+    assert!(harness.ws_frames().is_empty());
+    assert!(harness.ended().is_empty());
+    harness.advance(1);
+    assert_eq!(harness.ws_frames(), [failed("m", CUT), closes(4_403)]);
+    assert_eq!(reasons(&harness), [EndReason::Expired]);
+  }
+
+  let mut harness = shut_down(10_000);
+  harness.advance(9_999);
+  assert_eq!(harness.transport(), TransportState::Draining);
+  harness.advance(1);
+  assert_eq!(harness.transport(), TransportState::Closed);
+  assert_eq!(reasons(&harness), [EndReason::Closed]);
+  assert!(harness.ws_frames().is_empty());
+}
+
+/// How a client leaves, what it is told and reported with, and the reason its end is said with
+/// when the drain it left has none.
+struct Leaving {
+  act: fn(&mut Harness),
+  told: Vec<Frame>,
+  code: u16,
+  left_as: EndReason,
+}
+
+/// A drain: how a connection gets into it, its own reason, and how long after the client left its
+/// end is said.
+struct Drain {
+  draining: fn() -> Harness,
+  reason: Option<EndReason>,
+  left: u64,
+}
+
+#[test]
+fn a_client_that_leaves_a_drain() {
+  let revoked = || {
+    let mut harness = mutating(quiet());
+    revoke(&mut harness);
+    harness
+  };
+  let expired = || {
+    let mut harness = mutating_until();
+    harness.advance(5_000);
+    harness
+  };
+  let shut_down = || {
+    let mut harness = mutating(quiet());
+    harness.shutdown(60_000);
+    harness
+  };
+  // A revocation and an expiry have a reason of their own and keep it. A shutdown has none while
+  // its grace runs, so its end is said as the client left. The grace gives no time of its own, so
+  // there the time runs from where the client left.
+  let drains = [
+    Drain {
+      draining: revoked,
+      reason: Some(EndReason::Revoked),
+      left: 20_000,
+    },
+    Drain {
+      draining: expired,
+      reason: Some(EndReason::Expired),
+      left: 20_000,
+    },
+    Drain {
+      draining: shut_down,
+      reason: None,
+      left: 30_000,
+    },
+  ];
+  for Drain {
+    draining,
+    reason,
+    left,
+  } in drains
+  {
+    for leaving in [
+      Leaving {
+        act: Harness::eof,
+        told: Vec::new(),
+        code: 1_006,
+        left_as: EndReason::Closed,
+      },
+      Leaving {
+        act: |harness| harness.feed(&ws_frame(true, 8, &1_000_u16.to_be_bytes())),
+        told: vec![Frame::Close(1_000, String::new())],
+        code: 1_000,
+        left_as: EndReason::Closed,
+      },
+      Leaving {
+        act: Harness::reset,
+        told: Vec::new(),
+        code: 1_006,
+        left_as: EndReason::Reset,
+      },
+    ] {
+      let reason = reason.unwrap_or(leaving.left_as);
+      let mut harness = draining();
+      harness.advance(10_000);
+      (leaving.act)(&mut harness);
+      assert_eq!(harness.ws_frames(), leaving.told);
+      assert_eq!(closed(&harness), [leaving.code]);
+      harness.advance(left - 1);
+      assert!(harness.ended().is_empty(), "{reason:?}");
+      assert!(!harness.finished());
+      harness.advance(1);
+      assert_eq!(reasons(&harness), [reason]);
+      assert!(harness.finished());
+      assert!(harness.ws_frames().is_empty());
+    }
+  }
+}
+
 #[test]
 fn the_ticket_still_names_it() {
   let mut harness = Harness::new(quiet());
