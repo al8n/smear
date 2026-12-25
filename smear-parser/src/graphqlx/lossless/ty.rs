@@ -7,7 +7,7 @@
 //!
 //! GraphQL's lossless CST has a `NonNullType` node that wraps the type it modifies. **GraphQLx's
 //! kind space has no such kind, and that is a derived fact rather than a preference.**
-//! `graphqlx/syntactic/ty.rs:215-229` builds `DefinitionTypePath` and `ListType` each carrying its
+//! `graphqlx/syntactic/ty.rs` builds `DefinitionTypePath` and `ListType` each carrying its
 //! own `required: bool`; nothing in the GraphQLx grammar or AST names a non-null node, so Task 8's
 //! census — which fails on a kind that names nothing in GraphQLx's own sources — could not have
 //! admitted one.
@@ -400,7 +400,7 @@ pub(crate) fn list_type_in<'inp, C: GraphqlxLosslessContext<'inp>>(
 
 /// `DefinitionTypePath | ListType`
 ///
-/// **Five heads, against GraphQL's two** (`graphqlx/syntactic/ty.rs:38-49`): a path's name, one of
+/// **Five heads, against GraphQL's two** (`graphqlx/syntactic/ty.rs`): a path's name, one of
 /// its three root sigils `~`, `..` and `^`, or a list's `[`. Opens no node of its own — the chosen
 /// production opens, and closes, its own, `!` included.
 ///

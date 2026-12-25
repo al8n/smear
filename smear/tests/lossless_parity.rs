@@ -124,10 +124,9 @@ fn lossless_has_errors(src: &str) -> bool {
 ///
 /// # This is a whole-input verdict, not a prefix one
 ///
-/// `tokora`'s `parse_document` does **not** check for end-of-input; it hands back whatever the
-/// production returned. `document` is nonetheless a whole-input production, because its
-/// `repeated_while` decider (`decide_definition_or_extension_head`) answers `Stop` only on
-/// `None` — so trailing junk re-enters `definition_or_extension` and fails there rather than
+/// `syntactic::parse` does **not** check for end-of-input; it hands back whatever the production
+/// returned. `document` is nonetheless a whole-input production, because it reads definitions until
+/// the source ends — so trailing junk re-enters `definition_or_extension` and fails there rather than
 /// being silently left behind. `syntactic/document/tests.rs`'s `reject_all!(document, "{ id } )")`
 /// is that behaviour pinned upstream. Without it this helper would need an explicit exhaustion
 /// check and `invalid_top_level_junk.graphql` would read as accepted.
@@ -137,16 +136,15 @@ fn syntactic_has_errors(src: &str) -> bool {
 
 /// The syntactic verdict for the **SDL-only** root.
 ///
-/// Whole-input for [`syntactic_has_errors`]'s reason: `type_system_document`'s
-/// `repeated_while` decider (`decide_type_system_definition_or_extension_head`) answers `Stop`
-/// only on `None`, so a trailing executable definition re-enters
+/// Whole-input for [`syntactic_has_errors`]'s reason: `type_system_document` reads until the source
+/// ends, so a trailing executable definition re-enters
 /// `type_system_definition_or_extension` and fails there rather than being left behind.
 fn syntactic_type_system_has_errors(src: &str) -> bool {
   syntactic::parse(type_system_document, src).is_err()
 }
 
 /// The syntactic verdict for the **executable-only** root, [`syntactic_type_system_has_errors`]'s
-/// mirror — `decide_executable_definition_head` stops only on `None` too.
+/// mirror: it reads until the source ends, too.
 fn syntactic_executable_has_errors(src: &str) -> bool {
   syntactic::parse(executable_document, src).is_err()
 }

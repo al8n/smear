@@ -54,10 +54,9 @@
 //! - **An extension with no body is reported.** apollo accepts `extend type T` (its optional
 //!   components are each independently optional); `syntactic/`'s `extension.rs` errors on every
 //!   bare form, and gate 1 compares the two suites' verdicts input by input.
-//! - **A description before an `extend` is reported.** `syntactic/`'s
-//!   `described_definition_after_string` matches only the eight definition keywords, so the
-//!   combination is rejected there. The extension is still parsed, so the tree keeps the nodes a
-//!   diagnostic points at.
+//! - **A description before an `extend` is reported.** `syntactic/`'s `described_definition` reads
+//!   a definition behind a description and no extension, so the combination is rejected there. The
+//!   extension is still parsed, so the tree keeps the nodes a diagnostic points at.
 //! - **A failed definition costs one `Error` node, not the rest of the file.** apollo's
 //!   `err_and_pop` drops one token per turn; the resync here skips the whole wreck as one
 //!   nesting-aware region and reports it once.

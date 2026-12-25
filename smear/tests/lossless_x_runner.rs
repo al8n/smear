@@ -35,13 +35,12 @@ fn token_kinds(node: &rowan::SyntaxNode<GraphQLxLang>) -> Vec<X> {
     .collect()
 }
 
-/// The GraphQLx sink builds, which is the whole of Task 1's payoff.
+/// The GraphQLx sink builds.
 ///
-/// **`cargo check` cannot show this and `cargo test` can.** tokora's `cst::Sink` gates on
-/// `L::SURFACES_TRIVIA` in an inline `const` block (`tokora/src/cst/sink.rs:573-582`), so a
-/// trivia-skipping lexer is a post-monomorphization `E0080` at build/test/doc time and a green
-/// `cargo check`. Task 1 added the declaration to both `token_impl!` arms; this is the first place
-/// a GraphQLx `Sink` is monomorphized, so the *existence* of this test's binary is the evidence.
+/// **`cargo check` cannot show this and `cargo test` can.** tokora's `cst::Sink` asks for
+/// `L::SURFACES_TRIVIA` in an inline `const` block, so a trivia-skipping lexer is a
+/// post-monomorphization `E0080` at build/test/doc time and a green `cargo check`. That this test's
+/// binary *exists* is the evidence.
 #[test]
 fn the_graphqlx_sink_builds_at_all() {
   let parse = parse_document("");
@@ -112,7 +111,7 @@ fn the_tree_carries_the_mappers_images_in_document_order() {
 
 /// The predicate the validator wraps rejects out-of-space raws.
 ///
-/// `KindValidator::admits` is `pub(crate)` in tokora (`cst/profile.rs:77`), so there is no public
+/// `KindValidator::admits` is `pub(crate)` in tokora (`cst/profile.rs`), so there is no public
 /// door to evaluate a profile's predicate from a test. `X::from_raw` *is* the predicate:
 /// `profile()` passes `KindValidator::new(|raw| X::from_raw(raw).is_some())`, and a fn pointer that
 /// is literally this expression cannot disagree with it.
@@ -135,7 +134,7 @@ fn the_kind_predicate_the_validator_wraps_rejects_out_of_space_raws() {
 /// Constructing the profile does not panic.
 ///
 /// `CstProfile::new` asserts in EVERY build that its own validator admits `error_kind` and
-/// `gap_kind` (`cst/profile.rs:140`) — a profile cannot describe a sink that would refuse its own
+/// `gap_kind` (`cst/profile.rs`) — a profile cannot describe a sink that would refuse its own
 /// output. Calling it is therefore itself an assertion about `X::Error` and `X::Gap`.
 #[test]
 fn constructing_the_profile_does_not_panic() {

@@ -270,7 +270,7 @@ fn missing_operand<S>(offset: usize, terminal: bool) -> GraphqlxLosslessErrors<S
 /// Two rows differ from the GraphQL twin in a way that looks like a bug and is not.
 /// [`Int`](LosslessTokenKind::Int) and [`Float`](LosslessTokenKind::Float) map to
 /// [`Expectation::InputValue`], not to `IntValue`/`FloatValue`, because that is what GraphQLx's
-/// own `expectation_from_token_kind` (`graphqlx/error/mod.rs:768-769`) does — and the two
+/// own `expectation_from_token_kind` (`graphqlx/error/mod.rs`) does — and the two
 /// GraphQLx layers agreeing matters more than the two dialects agreeing, since it is the
 /// *syntactic* suite this one is compared against. `IntValue` and `FloatValue` exist in the enum
 /// and are reached from productions that name a value shape directly.

@@ -5,7 +5,7 @@
 //! # The one divergence, and it is in every tree
 //!
 //! **A directive's name is a [`TypePath`](K::TypePath), not a `Name`** (divergence 10,
-//! `graphqlx/syntactic/directive/mod.rs:81-108`). `@ns::cache<Int>` parses, `@^::ns::d` parses, and
+//! `graphqlx/syntactic/directive/mod.rs`). `@ns::cache<Int>` parses, `@^::ns::d` parses, and
 //! even `@deprecated` nests `Directive > TypePath > Path`. A port of GraphQL's
 //! `expect(Identifier)` would build `Directive` with a bare `Name` token child — a tree that
 //! re-prints its source byte for byte and that no consumer can navigate, which is why
@@ -13,7 +13,7 @@
 //! only of the qualified one.
 //!
 //! What did **not** widen: an `Argument`'s key is still a plain `Name`
-//! (`graphqlx/syntactic/argument/mod.rs`'s `take_argument_name`), exactly as an `ObjectField`'s
+//! (`graphqlx/syntactic/argument/mod.rs`'s `argument`), exactly as an `ObjectField`'s
 //! is. Only the value side and the directive's own name moved.
 //!
 //! # An absent optional shape leaves no node behind
@@ -25,7 +25,7 @@
 //! real, written-down empty list and gets its node. Both rulings are GraphQL's twin's, and
 //! GraphQLx's `syntactic/` sibling agrees with each — its `arguments` has no `at_least(1)`
 //! (`argument/mod.rs`'s `arguments`) and its `directives` returns a zero-width empty collection
-//! without consuming (`directive/mod.rs:267-273`).
+//! without consuming (`directive/mod.rs`).
 //!
 //! # An undelimited repetition ends with its trailing trivia inside it
 //!

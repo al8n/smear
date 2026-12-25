@@ -341,7 +341,7 @@ const SOURCES_WITH_NO_KIND: &[(&str, &str)] = &[
   // ---- an alias of a node that already exists ----
   (
     "FragmentTypePath",
-    "`= TypePath` (graphqlx/ast/generic.rs:93): the same production and the same node",
+    "`= TypePath` (graphqlx/ast/generic.rs): the same production and the same node",
   ),
   (
     "ArgumentList",
@@ -974,7 +974,7 @@ fn lexed_samples() -> BTreeMap<LosslessTokenKind, LosslessToken<&'static str>> {
 /// The names GraphQLx's own grammar uses, extracted from `graphqlx/ast/**` and
 /// `graphqlx/syntactic/**`.
 ///
-/// # The four extraction rules, and why each one
+/// # The three extraction rules, and why each one
 ///
 /// 1. **`pub struct` / `pub enum` / `pub type` in `ast/**`** — what GraphQLx declares.
 /// 2. **`crate::<module>::Name` in `ast/**`, excluding `crate::graphqlx::…`** — the shared carriers
@@ -984,11 +984,9 @@ fn lexed_samples() -> BTreeMap<LosslessTokenKind, LosslessToken<&'static str>> {
 ///    re-references out.
 /// 3. **`pub fn` at column zero in `syntactic/**`** — a top-level public production. Column zero
 ///    rather than any indentation, because `pub fn graphqlx` inside a `macro_rules!` body is an
-///    entry point on an AST type, not a production of its own.
-/// 4. **A `*_parser!` invocation at column zero whose production is `pub`** — the macro-declared
-///    productions, which are most of them. `pub` rather than any visibility, because a
-///    `pub(crate)` or private production is a fused helper (`committed_selection_set`,
-///    `*_after_keyword`) that a public production wraps.
+///    entry point on an AST type, not a production of its own. `pub` rather than any visibility,
+///    because a `pub(crate)` or private production is a fused helper (`*_after_keyword`) that a public
+///    production wraps.
 ///
 /// # And three normalisations, each undoing a naming convention rather than a distinction
 ///
@@ -1027,13 +1025,9 @@ fn source_node_names() -> BTreeSet<String> {
 
   for path in &syntactic {
     let text = fs::read_to_string(path).expect("a graphqlx syntactic file");
-    let lines: Vec<&str> = text.lines().collect();
-    for (index, line) in lines.iter().enumerate() {
+    for line in text.lines() {
       if let Some(rest) = line.strip_prefix("pub fn ") {
         insert(&mut names, leading_ident(rest).map(|n| pascal(&n)));
-      }
-      if let Some(production) = parser_macro_production(&lines, index) {
-        insert(&mut names, Some(pascal(&production)));
       }
     }
   }
@@ -1096,48 +1090,6 @@ fn bound_carriers(line: &str) -> Vec<String> {
     }
   }
   out
-}
-
-/// The `pub` production a `*_parser!` invocation beginning at `index` declares, if any.
-///
-/// The name is on the invocation line for the one-line form and on the first line after the doc
-/// comment otherwise. Only column-zero invocations count: an indented one is inside a
-/// `macro_rules!` body.
-fn parser_macro_production(lines: &[&str], index: usize) -> Option<String> {
-  let line = lines[index];
-  if line.starts_with(char::is_whitespace) {
-    return None;
-  }
-  let open = line.find("_parser!(")?;
-  if !line[..open]
-    .chars()
-    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-  {
-    return None;
-  }
-
-  let rest = &line[open + "_parser!(".len()..];
-  let candidate = if rest.trim().is_empty() {
-    let mut found = None;
-    for following in &lines[index + 1..] {
-      let trimmed = following.trim();
-      if trimmed.is_empty() || trimmed.starts_with("//") {
-        continue;
-      }
-      found = Some(*following);
-      break;
-    }
-    found?
-  } else {
-    rest
-  };
-
-  let production = candidate.trim().strip_prefix("pub ")?;
-  let ident = leading_ident(production)?;
-  production[ident.len()..]
-    .trim_start()
-    .starts_with(',')
-    .then_some(ident)
 }
 
 /// The leading `[A-Za-z0-9_]` run of `s`, if it starts with one.

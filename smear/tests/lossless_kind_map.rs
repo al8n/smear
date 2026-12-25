@@ -124,7 +124,7 @@ fn the_case_list_covers_the_whole_lexer_vocabulary() {
 fn the_mapping_is_many_to_one_only_at_the_line_terminators() {
   // **The mapping is not a bijection, and must not be made one.** 27 lexer tokens enter a
   // space of 25 token images; the whole difference is that the lexer distinguishes `\r`, `\n`
-  // and `\r\n` while `SyntaxKind` carries a single `Newline` image (`kinds.rs:73`).
+  // and `\r\n` while `SyntaxKind` carries a single `Newline` image (`kinds.rs`).
   //
   // Losslessness is untouched — the tree keeps every token's text verbatim, so `tree.text()`
   // still reproduces the source byte for byte. What is lost is only the ability to tell the

@@ -8,7 +8,7 @@
 //!
 //! # The seven places GraphQLx's value grammar is not GraphQL's
 //!
-//! **1. An enum value is a whole path.** `graphqlx/syntactic/value.rs`'s `enum_after_first` builds
+//! **1. An enum value is a whole path.** `graphqlx/syntactic/value.rs` builds
 //! `EnumValue::new(span, path)`, so `^::ns::Colour` and `Colour` are both enum values and the node
 //! is [`EnumValue`](crate::graphqlx::kinds::SyntaxKind::EnumValue) wrapping a
 //! [`Path`](crate::graphqlx::kinds::SyntaxKind::Path). The nesting is not decoration: it is the

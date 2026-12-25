@@ -36,7 +36,7 @@ fn every_byte_reaches_the_tree_including_trivia() {
 #[test]
 fn the_kind_predicate_the_validator_wraps_rejects_out_of_space_raws() {
   // The validator is data on the profile because rowan's kind_from_raw cannot fail — but
-  // `KindValidator::admits` is `pub(crate)` in tokora (`cst/profile.rs:77`), so there is no
+  // `KindValidator::admits` is `pub(crate)` in tokora (`cst/profile.rs`), so there is no
   // public door to evaluate a profile's predicate from a test. `CstProfile::validator()` hands
   // back the `KindValidator` and nothing more can be done with it from outside tokora.
   //
@@ -60,7 +60,7 @@ fn the_kind_predicate_the_validator_wraps_rejects_out_of_space_raws() {
 #[test]
 fn constructing_the_profile_does_not_panic() {
   // `CstProfile::new` asserts in EVERY build that its own validator admits `error_kind` and
-  // `gap_kind` (`cst/profile.rs:140`) — a profile cannot describe a sink that would refuse its
+  // `gap_kind` (`cst/profile.rs`) — a profile cannot describe a sink that would refuse its
   // own output. Calling it is therefore itself an assertion about K::Error and K::Gap.
   let _ = smear::parser::graphql::lossless::profile();
 }
@@ -68,7 +68,7 @@ fn constructing_the_profile_does_not_panic() {
 #[test]
 fn the_profile_validator_refuses_an_out_of_space_kind_at_the_emit_door() {
   // The gap this closes, measured: `KindValidator::admits` is `pub(crate)`
-  // (`cst/profile.rs:77`), so nothing outside tokora can evaluate a profile's predicate
+  // (`cst/profile.rs`), so nothing outside tokora can evaluate a profile's predicate
   // directly. `the_kind_predicate_the_validator_wraps_rejects_out_of_space_raws`, above, is the
   // test that limitation produced — it checks `K::from_raw` on its own and never touches the
   // sink `profile()` actually arms. A prior measurement swapped `runner::profile`'s validator
@@ -84,7 +84,7 @@ fn the_profile_validator_refuses_an_out_of_space_kind_at_the_emit_door() {
   // `open_raw_kind` spends `CstEmitter::cst_start_at` — the exact retro-wrap door every
   // `node`/`node_at` production in this suite spends to open its own node — through the
   // crate's real, shipped `runner::profile()`. Under the real validator this panics before
-  // `Sink::finish` is ever reached (`tokora/src/cst/sink.rs:1209`); under a validator that
+  // `Sink::finish` is ever reached (`tokora/src/cst/sink.rs`); under a validator that
   // admits everything it instead materializes a tree containing the out-of-space kind. The
   // panic hook is silenced only for the duration of the call, so an unexpected panic elsewhere
   // still prints normally.

@@ -851,9 +851,9 @@ fn recovered_spans_are_token_extents_over_the_invalid_corpus() {
 /// [`extent::check`] say so about that reading, and say nothing about the extent reading.
 ///
 /// Why these two and not an object or a selection set, which #75 also names: in this dialect they
-/// cannot be driven into a surviving wrong-closer recovery at all. `decide_object_field_head` and
-/// the selection-head dispatcher raise their rejection as an `Err` rather than through the emitter,
-/// so the parse dies before tokora's close-miss law runs. Only a group whose wrong closer is the
+/// cannot be driven into a surviving wrong-closer recovery at all. Both raise the rejection of a
+/// member's head as an `Err` rather than through the emitter, so the parse dies before the wrong
+/// closer is told. Only a group whose wrong closer is the
 /// *enclosing* construct's real closer survives, which is what both cases below are.
 #[test]
 fn a_recovered_group_ends_at_its_last_token_not_at_the_recovery_cursor() {

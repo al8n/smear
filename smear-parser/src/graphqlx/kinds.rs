@@ -318,8 +318,8 @@ pub enum SyntaxKind {
   /// DefaultValue?)?`.
   ///
   /// The clause comes **after** the members and requires them —
-  /// `graphqlx/syntactic/definition/union.rs:87-95` parses `try_union_members` and then
-  /// `try_where_clause`, which is the reverse of every other `where` site.
+  /// `graphqlx/syntactic/definition/union.rs` reads them in that order, which is the reverse of every
+  /// other `where` site.
   UnionTypeDefinition,
   /// `enum DefinitionName ImplementInterfaces? Directives? EnumValuesDefinition? DefaultValue?`.
   EnumTypeDefinition,

@@ -1676,10 +1676,10 @@ impl Drop for RawValue {
 /// Interning replaced the copy with a [`Sym`] into [`SchemaBuilder`]'s literal arena, so the
 /// retained bytes became **one copy per distinct spelling** rather than one per occurrence. That
 /// bounds repetition and nothing else, and a parse is not injective into the bytes it reads:
-/// `IntValue::graphql` is a **public** associated parser — `graphql_slice_api!` generates one for
-/// each of the three arms — so a caller may run it over every suffix of one buffer and hold `B`
-/// leaves that borrow the same `B` bytes. Measured through `Schema::build`'s own door, as the
-/// literal arena after one assembled document whose single list holds those leaves:
+/// `IntValue::graphql` is a **public** associated parser, over every source, so a caller may run it
+/// over every suffix of one buffer and hold `B` leaves that borrow the same `B` bytes. Measured
+/// through `Schema::build`'s own door, as the literal arena after one assembled document whose
+/// single list holds those leaves:
 ///
 /// | `B` | 10 | 30 | 100 | 300 |
 /// |---|---|---|---|---|

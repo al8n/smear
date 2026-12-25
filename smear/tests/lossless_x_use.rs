@@ -401,7 +401,7 @@ fn an_extension_generic_list_is_its_own_kind_and_holds_bare_names() {
 /// An extension's target is a **`Path`**, where a definition's name is a bare `Name` token.
 ///
 /// `extension_name` calls `path` and `definition_name` calls `take_name`
-/// (`generic/mod.rs:363` against `:327`), so `extend type ns::T<Int>` names a qualified target and
+/// (`generic/mod.rs`), so `extend type ns::T<Int>` names a qualified target and
 /// `type ns::T` does not. Both spell one identifier for the simple case, which is why the
 /// one-segment spelling is asserted here and not only the qualified one.
 #[test]

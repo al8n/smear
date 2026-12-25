@@ -37,19 +37,15 @@
 //!
 //! | site | rule | expectation | anchor |
 //! |---|---|---|---|
-//! | object, interface, input object | a present `where` makes the **following** block mandatory | `LBrace` | `object.rs:33-34`, `interface.rs:33-34`, `input_object.rs:66-67` |
-//! | union | a present `where` requires the **preceding** `= members` | `Equal` | `union.rs:87-95` |
-//! | directive definition | a trailing `where` forces **nothing** | — | `definition/directive.rs:133-147` |
+//! | object, interface, input object | a present `where` makes the **following** block mandatory | `LBrace` | `object.rs`, `interface.rs`, `input_object.rs` |
+//! | union | a present `where` requires the **preceding** `= members` | `Equal` | `union.rs` |
+//! | directive definition | a trailing `where` forces **nothing** | — | `definition/directive.rs` |
 //! | scalar definition | a trailing `where` forces **nothing** | — | `definition/scalar.rs` |
 //!
-//! Two more of the first kind live on extensions and are Task 14's
-//! (`extension.rs:88`, `extension.rs:342`); the union rule has an extension twin there too
-//! (`extension.rs:215-217`).
+//! The extensions of an object, an interface and an input object are of the first kind too, and a
+//! union's has the union rule: `extension.rs`.
 //!
-//! **The union's order is the code's, not the kind space's prose.** `union_after_keyword` parses
-//! `try_union_members` and *then* `try_where_clause`; `kinds.rs`'s doc comment for
-//! [`UnionTypeDefinition`](K::UnionTypeDefinition) said the reverse and was corrected here rather
-//! than followed.
+//! **A union's members come first,** and *then* its `where` clause: `union.rs`.
 //!
 //! # Divergence 20 has no lossless expression, and that is not a gap
 //!
@@ -138,7 +134,7 @@ use crate::lossless::{
 /// The one member shape shared by an argument definition and an input object's field. The name
 /// is a plain `Name` and **not** a [`DefinitionName`](K::DefinitionName): a member declares no
 /// generics, and `input_value_definition` reaches `take_name` rather than `definition_name`
-/// (`definition/input_value.rs:20`).
+/// (`definition/input_value.rs`).
 ///
 /// `konst` is the grammar its default and its directives read, and its type is read where
 /// `konst` says: see [`type_system_definition_at`]. Only a schema position's default offers a
@@ -451,7 +447,7 @@ pub(crate) fn input_fields_definition<'inp, C: GraphqlxLosslessContext<'inp>>(
 /// the spelling.
 ///
 /// The members are [`TypePath`](K::TypePath)s, not bare names — `implements_after_keyword` calls
-/// `type_path` (`definition/implements.rs:21`) — so `implements ns::Node<Int>` is one interface.
+/// `type_path` (`definition/implements.rs`) — so `implements ns::Node<Int>` is one interface.
 ///
 /// An undelimited repetition, so the trailing-trivia law applies: the loop's terminating `&` peek
 /// crosses whatever follows while the node is still open.
@@ -583,7 +579,7 @@ pub(crate) fn directive_locations<'inp, C: GraphqlxLosslessContext<'inp>>(
 ///
 /// In a value position an enum value is a whole [`EnumValue`](K::EnumValue) over a
 /// [`Path`](K::Path); here it is one identifier and nothing more
-/// (`definition/enum_type.rs:5-28`'s `take_enum_value` returns a `Name`). GraphQL routes both
+/// (`definition/enum_type.rs`'s `enum_value_name` returns a `Name`). GraphQL routes both
 /// through one production and GraphQLx cannot — porting the shared route nests
 /// `EnumValueDefinition > EnumValue > Path`, which re-prints identically and tells the typed
 /// layer that an SDL enum value may be qualified, which it may not.
@@ -646,7 +642,7 @@ pub(crate) fn enum_values_definition<'inp, C: GraphqlxLosslessContext<'inp>>(
 /// that; the *spelling* is checked here, because a name that is not an operation type is far
 /// more likely to be a misspelling than junk.
 ///
-/// The target is a [`TypePath`](K::TypePath), not a bare name — `schema.rs:53` calls
+/// The target is a [`TypePath`](K::TypePath), not a bare name — `schema.rs` calls
 /// `type_path` — so `query: ns::Q` is one root operation type.
 pub(crate) fn root_operation_type_definition<'inp, C: GraphqlxLosslessContext<'inp>>(
   inp: &mut GraphqlxLosslessInput<'inp, C>,
@@ -1000,12 +996,9 @@ pub(crate) fn object_body<'inp, C: GraphqlxLosslessContext<'inp>>(
 ///
 /// # Divergence 17: the clause **follows** the members and requires them
 ///
-/// The mirror image of divergence 16 in both respects. `union_after_keyword` parses
-/// `try_union_members` and *then* `try_where_clause` (`definition/union.rs:87-95`), and a clause
-/// with no members ahead of it is `Expectation::Equal` rather than `LBrace` — the syntactic
-/// parser guards the impossible fourth combination with an
-/// `unreachable!("a where clause requires union members")`, which is the tell that the
-/// constraint is real and not a tidy-up.
+/// The mirror image of divergence 16 in both respects. The syntactic `constrained_members` reads
+/// the members and *then* the clause, and a clause with no members ahead of it is
+/// `Expectation::Equal` rather than `LBrace`.
 ///
 /// # A default after the members, and only there
 ///
@@ -1032,10 +1025,7 @@ pub(crate) fn union_type_definition<'inp, C: GraphqlxLosslessContext<'inp>>(
 /// divergence 17, at both the definition site and Task 14's extension twin.
 ///
 /// The mirror image of [`constrained_fields`] in both respects: the clause comes *after* what it
-/// constrains rather than before it, and the expectation is `Equal` rather than `LBrace`. The
-/// syntactic parser guards the impossible fourth combination with an
-/// `unreachable!("a where clause requires union members")` (`definition/union.rs:107`), which is
-/// the tell that the constraint is real and not a tidy-up.
+/// constrains rather than before it, and the expectation is `Equal` rather than `LBrace`.
 ///
 /// Written once and reached by both sites for the reason [`constrained_fields`] records.
 pub(crate) fn constrained_union_members<'inp, C: GraphqlxLosslessContext<'inp>>(
@@ -1059,7 +1049,7 @@ pub(crate) fn constrained_union_members<'inp, C: GraphqlxLosslessContext<'inp>>(
 /// DefaultValue?`
 ///
 /// The one type definition with **no** `where` clause at all — `enum_after_keyword` does not call
-/// `try_where_clause`. The default ends the definition, read at an item's end.
+/// `eat_where_clause`. The default ends the definition, read at an item's end.
 pub(crate) fn enum_type_definition<'inp, C: GraphqlxLosslessContext<'inp>>(
   inp: &mut GraphqlxLosslessInput<'inp, C>,
   mark: EventMark,

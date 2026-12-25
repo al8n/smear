@@ -23,7 +23,7 @@
 //!   mark-plus-`node_at` idiom serves, so the `...` lands inside its node rather than beside it.
 //!
 //! Divergence 11 gives that dispatch **four** arms against GraphQL's three
-//! (`graphqlx/syntactic/selection/mod.rs:424-472`): `on` ⇒ inline fragment, `Identifier` ⇒ spread,
+//! (`graphqlx/syntactic/selection/mod.rs`): `on` ⇒ inline fragment, `Identifier` ⇒ spread,
 //! **`Tilde | DotDot | Caret` ⇒ rooted spread**, `At | LBrace` ⇒ untyped inline fragment. And a
 //! spread's target is a `TypePath`, so `... ns::F<Int>` is one spread rather than a spread
 //! followed by junk.

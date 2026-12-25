@@ -15,7 +15,7 @@
 //! # Three shapes GraphQL's twin does not have
 //!
 //! - **A description on a variable definition and on an executable definition** (divergence 12,
-//!   `graphqlx/syntactic/executable/mod.rs:343-346, 710-713`). It reaches the tree as a **bare
+//!   `graphqlx/syntactic/executable/mod.rs`). It reaches the tree as a **bare
 //!   string token** inside the node it describes: the kind space has no `Description` kind, and
 //!   that is derived rather than chosen — `tests/lossless_x_kinds.rs`'s census rejects it under
 //!   *one token is not a region*, recording that a description is a token child of the
@@ -40,8 +40,8 @@
 //!
 //! # An operation's name is a `DefinitionName`, not a bare name
 //!
-//! `named_operation_after_head` calls `try_definition_name`
-//! (`graphqlx/syntactic/executable/mod.rs:469`), so `query Q<T = Int>` is grammatical and the
+//! `named_operation_after_keyword` calls `eat_definition_name`
+//! (`graphqlx/syntactic/executable/mod.rs`), so `query Q<T = Int>` is grammatical and the
 //! node under an operation is [`DefinitionName`](K::DefinitionName) — the same node an SDL
 //! definition will reach in Task 12, and a *different* kind from the
 //! [`ExecutableDefinitionName`](K::ExecutableDefinitionName) a fragment carries.
@@ -128,9 +128,8 @@ pub(crate) fn description<'inp, C: GraphqlxLosslessContext<'inp>>(
 /// definition's own first token.
 ///
 /// **The directives here are const**, and that is the one place in an executable document where
-/// they are: `graphqlx/syntactic/executable/mod.rs:316` calls `const_directives` where its
-/// operation and fragment definitions call plain `directives`. Reading the split as "SDL is
-/// const, executable is not" gets this production wrong.
+/// they are: `graphqlx/syntactic/executable/mod.rs` reads its operation's and its fragment's as plain
+/// ones. Reading the split as "SDL is const, executable is not" gets this production wrong.
 pub(crate) fn variable_definition<'inp, C: GraphqlxLosslessContext<'inp>>(
   inp: &mut GraphqlxLosslessInput<'inp, C>,
 ) -> PResult<'inp, (), C> {
@@ -165,7 +164,7 @@ pub(crate) fn variable_definition<'inp, C: GraphqlxLosslessContext<'inp>>(
 /// `( VariableDefinition+ )`
 ///
 /// `arguments`' loop with a different head set and a different emptiness ruling: `syntactic/`
-/// rejects the empty `()` here (`.at_least(1)`, `executable/mod.rs:408`) where it accepts it for
+/// rejects the empty `()` here (`executable/mod.rs`) where it accepts it for
 /// `Arguments`. Gate 1 compares the two suites' verdicts input by input, so the two rulings are
 /// followed one production at a time rather than unified into a house rule.
 ///
@@ -250,9 +249,8 @@ pub(crate) fn constrained_selection_set<'inp, C: GraphqlxLosslessContext<'inp>>(
 /// **Precondition: `mark` was minted before any description, which is already committed, and the
 /// head is `{` or an `Identifier` spelled `query`, `mutation` or `subscription`.**
 ///
-/// The shorthand takes no `where` clause: `syntactic/`'s `ExecutableDefinitionHead::Shorthand`
-/// arm is a bare `selection_set` (`executable/mod.rs:576`), and only the named form goes through
-/// `constrained_selection_set`.
+/// The shorthand takes no `where` clause: in `syntactic/` it is a bare `selection_set`, and only the
+/// named form goes through `constrained_selection_set`.
 pub(crate) fn operation_definition<'inp, C: GraphqlxLosslessContext<'inp>>(
   inp: &mut GraphqlxLosslessInput<'inp, C>,
   mark: EventMark,
@@ -285,8 +283,8 @@ pub(crate) fn operation_definition<'inp, C: GraphqlxLosslessContext<'inp>>(
 ///
 /// `fragment <T, U> F<A, B> on X { f }` declares **two** lists. The first is the definition's
 /// *implementation* generics, parsed before the name
-/// (`try_executable_definition_type_generics`, `executable/mod.rs:535`); the second is the
-/// name's own, parsed inside [`executable_definition_name`] (`generic/mod.rs:378`). They are the
+/// (`eat_executable_definition_type_generics`); the second is the
+/// name's own, parsed inside [`executable_definition_name`] (`generic/mod.rs`). They are the
 /// same node kind but not the same position: the first is a **sibling** of the name node and the
 /// second is a **child** of it.
 ///

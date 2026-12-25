@@ -366,10 +366,10 @@
 //!
 //! | position | the syntactic refusal | the projection |
 //! |---|---|---|
-//! | a fragment's name is not `on` | `generic/mod.rs:392` (`Expectation::FragmentName`) | `name_except` in `executable_definition_name` |
-//! | a fragment spread's target is not a relative `on…` | `selection/mod.rs:440` (the spread dispatch reads `on` as an inline fragment's head) and `:541-542` (`fragment_type_path`, `Expectation::Path`) | `path_except` through `type_path_except` in `fragment_spread` |
+//! | a fragment's name is not `on` | `generic/mod.rs` (`Expectation::FragmentName`) | `name_except` in `executable_definition_name` |
+//! | a fragment spread's target is not a relative `on…` | `selection/mod.rs`: the spread dispatch reads `on` as an inline fragment's head, and `fragment_spread` refuses it (`Expectation::Path`) | `path_except` through `type_path_except` in `fragment_spread` |
 //! | an enum value is not a relative `true…`, `false…` or `null…` | `value.rs`'s `enum_value` (the enum production, `Expectation::EnumValue`), and the value dispatch that reads those spellings as a boolean or a null in both grammars — the identifier arms of `value` and `const_value` | `path_except` in `enum_value`, shared by both value grammars |
-//! | an enum value definition is not named `true`, `false` or `null` | `definition/enum_type.rs:21-22` (`Expectation::EnumValue`) | `name_except` in `enum_value_definition` |
+//! | an enum value definition is not named `true`, `false` or `null` | `definition/enum_type.rs` (`Expectation::EnumValue`) | `name_except` in `enum_value_definition` |
 //!
 //! A fifth position has no refusal of its own and is the dispatch's alone: **a typed form's type
 //! is not a relative `true…`, `false…` or `null…`, nor a bare `const` before `{`**, since the value

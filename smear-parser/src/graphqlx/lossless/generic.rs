@@ -16,8 +16,8 @@
 //! The plan lists the whole generic family under Task 13, and Task 11's own production list
 //! depends on seven of them: divergence 13 needs both executable generic lists, divergence 19
 //! needs the `where` clause, and an operation's name is a
-//! [`DefinitionName`](K::DefinitionName) — `named_operation_after_head` calls
-//! `try_definition_name`, not the executable one (`graphqlx/syntactic/executable/mod.rs:469`), so
+//! [`DefinitionName`](K::DefinitionName) — `named_operation_after_keyword` calls
+//! `eat_definition_name`, not the executable one (`graphqlx/syntactic/executable/mod.rs`), so
 //! `query Q<T = Int>` is grammatical and the parameter-with-default shape is reachable from here.
 //! Writing them twice, or writing a narrower stand-in for Task 13 to replace, both cost more than
 //! writing them once in the file they belong to. Task 13 added the extension family below them.
@@ -192,8 +192,8 @@ pub(crate) fn definition_name<'inp, C: GraphqlxLosslessContext<'inp>>(
 
 /// `< Name+ >` under `kind` — the shape **two** of the three generic lists have.
 ///
-/// Their members are **bare `Name` tokens**, not nodes: `generic/mod.rs:279` and `:309` both
-/// repeat `take_name`, and the census gives one identifier token no kind of its own. A port of
+/// Their members are **bare `Name` tokens**, not nodes: the syntactic lists both repeat
+/// `take_name`, and the census gives one identifier token no kind of its own. A port of
 /// [`definition_type_generics`] that kept the member node here would nest a
 /// `DefinitionTypeParam` inside a list that declares no defaults, which re-prints identically.
 ///
@@ -246,7 +246,7 @@ pub(crate) fn executable_definition_type_generics<'inp, C: GraphqlxLosslessConte
 ///
 /// Divergence 14's third row: a definition *declares* parameters and may default them
 /// ([`definition_type_generics`]), an extension *applies* arguments and may not
-/// (`generic/mod.rs:284-300`). The two are the same bytes for `<T>`, so the node kind is the
+/// (`generic/mod.rs`). The two are the same bytes for `<T>`, so the node kind is the
 /// only thing that tells a consumer which side of that it is looking at.
 pub(crate) fn extension_type_generics<'inp, C: GraphqlxLosslessContext<'inp>>(
   inp: &mut GraphqlxLosslessInput<'inp, C>,
@@ -257,7 +257,7 @@ pub(crate) fn extension_type_generics<'inp, C: GraphqlxLosslessContext<'inp>>(
 /// `Path ExtensionTypeGenerics?` — a type-system extension's target.
 ///
 /// **A [`Path`](K::Path), where [`definition_name`] takes a bare `Name`** — `extension_name`
-/// calls `path` and `definition_name` calls `take_name` (`generic/mod.rs:363` against `:327`).
+/// calls `path` and `definition_name` calls `take_name` (`generic/mod.rs`).
 /// `extend type ns::T` names a qualified target and `type ns::T` does not, and the two spell one
 /// identifier for the simple case, so the nesting is the only witness.
 ///

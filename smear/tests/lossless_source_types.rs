@@ -602,7 +602,7 @@ macro_rules! dialect {
 /// other is length: `rowan` addresses text with `u32`, tokora's replay checks
 /// `u32::try_from(source.len())` right after the root kind and answers
 /// `FinishError::OffsetOverflow { index: 0 }` past it,
-/// and `finish_parsed_root_with` unwraps that into a panic. So a `Vec<u8>` or a `bytes::Bytes`
+/// and `finish_parsed_root` unwraps that into a panic. So a `Vec<u8>` or a `bytes::Bytes`
 /// longer than `u32::MAX` reached a `_from` door that advertises `Result<Parse, Refused>` and
 /// terminated the thread instead — or the process, under `panic=abort`.
 ///

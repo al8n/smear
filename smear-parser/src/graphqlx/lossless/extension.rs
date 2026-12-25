@@ -9,8 +9,8 @@
 //! Definitions retro-wrap for a description; these retro-wrap for a shape keyword, and the
 //! mechanism is the same three events either way.
 //!
-//! **An extension is never described.** Divergence 22: `entry_after_description` commits to a
-//! *definition* and never reaches an extension (`graphqlx/syntactic/document.rs:210-221`), so
+//! **An extension is never described.** Divergence 22: behind a description the syntactic
+//! `document_item` commits to a *definition* or a module and never reaches an extension, so
 //! `"doc" extend type T` is a grammar error rather than a described extension. The check is the
 //! document's and is written there, because that is the only place the two are adjacent.
 //!
@@ -25,10 +25,9 @@
 //!
 //! # Divergences 16 and 17 have their extension twins here
 //!
-//! `constrained_extension_fields` (`extension.rs:88`) and `constrained_extension_input_fields`
-//! (`extension.rs:342`) are the two sites the design omitted from divergence 16's list, and
-//! `extension.rs:215-217` is divergence 17's twin. All three are the same rules the definitions
-//! carry, reached through the same two helpers, so a rule fixed at one site is fixed at both.
+//! The extensions of an object, an interface and an input object follow divergence 16, and a union's
+//! follows divergence 17. They are the same rules the definitions carry, reached through the same two
+//! helpers, so a rule fixed at one site is fixed at both.
 
 use smear_lexer::graphqlx::lossless::LosslessTokenKind as Kind;
 

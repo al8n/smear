@@ -414,7 +414,7 @@ fn every_graphqlx_census_shape_stays_linear() {
     assert_linear("gqlx/document", gqlx_document, unit);
     assert_linear("gqlx/type-system", gqlx_type_system, unit);
   }
-  // GraphQLx's executable root *does* resynchronise — `executable.rs:361` — which is the
+  // GraphQLx's executable root *does* resynchronise, in `executable.rs`, which is the
   // divergence `the_graphql_executable_root_does_not_resynchronise` pins from the other side.
   for unit in ["! ", "@ ( ) ", "[ fragment ] ", "< query > "] {
     assert_linear("gqlx/executable", gqlx_executable, unit);

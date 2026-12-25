@@ -4,9 +4,10 @@
 //!
 //! # Divergence 22: a description may precede a **keyworded definition**, and nothing else
 //!
-//! `entry_after_description` commits to a *keyworded definition* — executable or type-system —
-//! and never reaches a `use` item, an extension, or the shorthand operation, so
-//! `"doc" use ~::x::*`, `"doc" extend type T @d` and `"doc" { f }` are all grammar errors.
+//! Behind one, the syntactic `document_item` commits to a *keyworded definition*, executable or
+//! type-system, or to a module, and never reaches a `use` item, an extension, or the shorthand
+//! operation, so `"doc" use ~::x::*`, `"doc" extend type T @d` and `"doc" { f }` are all grammar
+//! errors.
 //! The last of the three is the grammar's own: `OperationDefinition : Description? OperationType
 //! … | SelectionSet` gives the second alternative no `Description?` slot. All three re-print byte
 //! for byte and all three build every node they would have built undescribed, so **only the

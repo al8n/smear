@@ -25,7 +25,7 @@
 //! # The radix is not a kind distinction
 //!
 //! GraphQLx's numeric tokens carry payloads GraphQL's do not: `LitInt(LitInt<S>)` where `LitInt<S>
-//! = Decimal | Hex | Binary | Octal` (`smear-lexer/src/graphqlx/mod.rs:55`), and
+//! = Decimal | Hex | Binary | Octal` (`smear-lexer/src/graphqlx/mod.rs`), and
 //! `LitFloat(LitFloat<S>)` where `LitFloat<S> = Decimal | Hex` (`:134`). The kind space has a
 //! single [`Int`](crate::graphqlx::kinds::SyntaxKind::Int) image and a single
 //! [`Float`](crate::graphqlx::kinds::SyntaxKind::Float), so **all four radices map to one image

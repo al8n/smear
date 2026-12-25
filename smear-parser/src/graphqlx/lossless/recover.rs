@@ -95,7 +95,7 @@ pub(crate) const OBJECT_FIELD_HEADS: &[Kind] = &[Kind::Identifier];
 /// The token kinds a `Type` may begin with — **five**, against GraphQL's two.
 ///
 /// A path's name, one of its root sigils `~`, `..` and `^`, or a list type's `[`
-/// (`graphqlx/syntactic/ty.rs:38-49`). The `!` is not among them: it is a *suffix* folded into the
+/// (`graphqlx/syntactic/ty.rs`). The `!` is not among them: it is a *suffix* folded into the
 /// node it follows, so no type reference ever starts with one, and a `!` in head position is
 /// exactly the mistake this set names. Nor is `::`, which only joins two segments.
 pub(crate) const TYPE_HEADS: &[Kind] = &[
@@ -113,8 +113,8 @@ pub(crate) const PATH_HEADS: &[Kind] = &[Kind::Identifier, Kind::Tilde, Kind::Do
 /// The token kinds an `Argument` may begin with.
 ///
 /// An argument's key is a plain [`Name`](crate::graphqlx::kinds::SyntaxKind::Name), the same
-/// ruling [`OBJECT_FIELD_HEADS`] records: `graphqlx/syntactic/argument/mod.rs`'s `argument` is
-/// `take_argument_name then_ignore(colon) then(value)`, so only the value side widened.
+/// ruling [`OBJECT_FIELD_HEADS`] records: `graphqlx/syntactic/argument/mod.rs`'s `argument` is a
+/// name, a `:` and a value, so only the value side widened.
 pub(crate) const ARGUMENT_HEADS: &[Kind] = &[Kind::Identifier];
 
 /// The token kinds a `Selection` may begin with.
@@ -124,7 +124,7 @@ pub(crate) const SELECTION_HEADS: &[Kind] = &[Kind::Identifier, Kind::Spread];
 ///
 /// The three root sigils are the extra ones and they are a whole arm rather than a wider name: a
 /// `...` before `~`, `..` or `^` opens a rooted fragment spread
-/// (`graphqlx/syntactic/selection/mod.rs:459-462`).
+/// (`graphqlx/syntactic/selection/mod.rs`).
 pub(crate) const SPREAD_TAIL_HEADS: &[Kind] = &[
   Kind::Identifier,
   Kind::Tilde,
@@ -145,7 +145,7 @@ pub(crate) const TYPE_CONDITION_HEADS: &[Kind] =
 /// The token kinds a `VariableDefinition` may begin with.
 ///
 /// **Three, against GraphQL's one.** Divergence 12: a GraphQLx variable definition may carry a
-/// leading description (`graphqlx/syntactic/executable/mod.rs:343-346`), so the two string kinds
+/// leading description (`graphqlx/syntactic/executable/mod.rs`), so the two string kinds
 /// are heads here and the `$` is only the most common one.
 pub(crate) const VARIABLE_DEFINITION_HEADS: &[Kind] =
   &[Kind::InlineString, Kind::BlockString, Kind::Dollar];
@@ -1271,7 +1271,7 @@ impl Policy {
 
   /// Whether an executable definition may start behind the item this policy's loop reads: at a
   /// mixed root, outside a module's body and outside a definition's body. The syntactic layer's
-  /// `QUERIES` says the same of a type-system definition.
+  /// `Place` says the same of a type-system definition.
   #[inline]
   pub(crate) const fn executable_follows(self) -> bool {
     self.executable && self.items
