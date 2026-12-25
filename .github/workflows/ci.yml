@@ -1794,9 +1794,10 @@ jobs:
         # It is this leg the decision rests on, because this is the repository's ONLY nightly
         # `cargo test --doc`. A `compile_fail,EXXXX` fence has its ERROR CODE checked only by a
         # nightly rustdoc; on stable a snippet that fails with some other code satisfies the fence
-        # and the run is green. So every coded fence in the workspace — 56 today, across
-        # `smear-lexer` (18), `smear-parser` (30), `graphql-proto` (7) and `smear-compiler` (1) — is
-        # enforced here or nowhere, and this is the one leg that enforces all of them. There is no
+        # and the run is green. So every coded fence in the workspace — 75 today, across
+        # `smear-lexer` (18), `smear-parser` (30), `graphql-proto` (7), `smear-compiler` (1) and
+        # `smear-resolver` (19) — is enforced here or nowhere, and this is the one leg that
+        # enforces all of them. There is no
         # second nightly doctest step because none is needed: the audit of al8n/smear#173 found no
         # coded fence whose item needs a feature this feature set lacks, and none whose point is
         # that a feature is OFF. The gates, by what the fence's item needs; the heap is on through
@@ -1804,7 +1805,7 @@ jobs:
         #   - no capability: `graphql-proto` (2), and its five `hold` fences on `Hold` (three
         #     `E0061`, an `E0603` and an `E0616`), whose items also need pointer-width atomics, which
         #     this runner has; `smear-lexer`'s `keyword!` (1), the string carriers under
-        #     `string_lexer` (11)
+        #     `string_lexer` (11); `smear-resolver` (19), which declares no feature
         #   - `graphql`: `smear-lexer`'s `LosslessLexer` accessors (3); `smear-parser`'s
         #     `graphql::ast` hash-key fences (4: `OperationType` and the three `type_system`
         #     locations), `value::nesting`'s `Leaf` fences under a `cfg_attr(graphql, doc)` (5),
