@@ -1275,6 +1275,98 @@ fn an_object_is_read_off_one_type() {
   );
 }
 
+/// Two schema object types may share a Rust type behind an interface or a union, and not where a
+/// field's type is an object.
+#[test]
+fn two_objects_of_one_row_stand_behind_an_abstract_type() {
+  struct SharedRow {
+    id: Utf8Bytes,
+    label: Utf8Bytes,
+  }
+  fn shared_row(id: &'static str, label: &'static str) -> SharedRow {
+    SharedRow {
+      id: id.into(),
+      label: label.into(),
+    }
+  }
+  let objects = || {
+    [
+      object(
+        "Product",
+        [
+          ("id", read(|row: &SharedRow| row.id.clone())),
+          ("name", read(|row: &SharedRow| row.label.clone())),
+        ],
+      ),
+      object(
+        "Review",
+        [
+          ("id", read(|row: &SharedRow| row.id.clone())),
+          ("text", read(|row: &SharedRow| row.label.clone())),
+        ],
+      ),
+    ]
+  };
+  let item = root(|_: &Shop, _: &(), _| {
+    pin(async {
+      Ok::<_, Failure>(Object::<Shared>::named(
+        Held::new(shared_row("p1", "tea")),
+        "Product",
+      ))
+    })
+  });
+  let abstract_schema = served(
+    "root Query { item: Found! }
+     union Found = Product Review
+     type Product { id: ID!; name: String! }
+     type Review { id: ID!; text: String! }",
+  );
+  let ok = [object("Query", [("item", item)])]
+    .into_iter()
+    .chain(objects())
+    .collect::<Answers<Shop>>()
+    .check(&abstract_schema);
+  assert!(ok.is_ok());
+
+  let product_field = root(|_: &Shop, _: &(), _| {
+    pin(async {
+      Ok::<_, Failure>(Object::<Shared>::named(
+        Held::new(shared_row("p1", "tea")),
+        "Product",
+      ))
+    })
+  });
+  let review_field = root(|_: &Shop, _: &(), _| {
+    pin(async {
+      Ok::<_, Failure>(Object::<Shared>::named(
+        Held::new(shared_row("r1", "good")),
+        "Review",
+      ))
+    })
+  });
+  let concrete_schema = served(
+    "root Query { product: Product!; review: Review! }
+     type Product { id: ID!; name: String! }
+     type Review { id: ID!; text: String! }",
+  );
+  let wrong = [object(
+    "Query",
+    [("product", product_field), ("review", review_field)],
+  )]
+  .into_iter()
+  .chain(objects())
+  .collect::<Answers<Shop>>()
+  .check(&concrete_schema)
+  .unwrap_err();
+  assert_eq!(
+    wrong.iter().collect::<Vec<_>>(),
+    [
+      "`Query.product` is `Product!`, and its answer gives `<any object>!`",
+      "`Query.review` is `Review!`, and its answer gives `<any object>!`",
+    ]
+  );
+}
+
 /// Names that agree, of things that do not.
 #[test]
 fn what_is_read_is_of_the_kind_that_the_schema_has() {
