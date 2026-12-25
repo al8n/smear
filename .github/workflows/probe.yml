@@ -1,15 +1,15 @@
 name: probe
 
-# Two questions of the move to tokora's new input that the other lanes leave open. It is here for the
+# Questions of the move to tokora's new input that the other lanes leave open. It is here for the
 # time of that move alone, and goes with it.
 #
-# - `order`: some of the executor's rows take more time on the clock, and no more instructions. Is that
-#   where the linker puts the functions? Both sides are linked in the same shuffled order, with another
-#   seed in each job. If the sign of a row changes with the seed, it is; if a row is slower at each of
-#   them, it is not.
-# - `where`: what the parser of an executable document spends its instructions on, at this commit and in
-#   front of the trees over the caller's allocator. The raw counts are kept, by line and by
-#   instruction, with the binary that they are of.
+# - `stands`: does each step of the move compile? The errors of one crate hide those of the crates on
+#   top of it, so the steps are checked one by one.
+# - `since`: some of the executor's rows take more time on the clock and no more instructions, in any
+#   order of the functions. Which step of the move is it?
+# - `one unit`: and is it there when each crate is compiled as one unit?
+# - `code`: the two binaries that are timed, and what they execute, by instruction.
+# - `where`: what the parser of an executable document spends its instructions on.
 on:
   pull_request:
     paths:
@@ -31,59 +31,128 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  order:
-    name: order (${{ matrix.seed }})
+  stands:
+    name: stands (${{ matrix.step }})
     strategy:
       fail-fast: false
       matrix:
-        # 0 is the order that the compiler gives.
-        seed: [0, 1, 2, 3, 4]
+        include:
+        - step: lossless
+          at: be1c69d730ede5dc54ee695775a33d5f53139ac9
+        - step: lexers
+          at: 72ffb38fbb4f220fa048bf5ed6e69fd3eb696297
+        - step: head
+          at: ${{ github.event.pull_request.head.sha || github.sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     continue-on-error: true
     steps:
     - uses: actions/checkout@v7
       with:
+        ref: ${{ matrix.at }}
+    - name: Install Rust
+      run: rustup update stable --no-self-update && rustup default stable
+    - name: Check all of it
+      run: cargo check --workspace --all-features --all-targets --keep-going
+
+  since:
+    name: since (${{ matrix.step }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - step: the other dialect
+          at: 9f053c256d099601454c4a100fe11e583742469b
+          from: 32dbd2add2ec3aff32a6d72ec9c91d8ad94e4cf8
+        - step: the dependencies
+          at: 23d7af4500c3afc428f5be49461d5e54b4cdb791
+          from: 9f053c256d099601454c4a100fe11e583742469b
+        - step: the allocators
+          at: 9630557ff43f165c37fbcc4da957bdcde3d2fafb
+          from: 23d7af4500c3afc428f5be49461d5e54b4cdb791
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ matrix.at }}
         fetch-depth: 0
     - name: Install Rust
       run: rustup update stable --no-self-update && rustup default stable
     - name: Time both sides
       env:
-        SEED: ${{ matrix.seed }}
         PERF_ONLY: wall
         PERF_ROUNDS: 7
       run: |
         grep -m1 'model name' /proc/cpuinfo | tee -a "$GITHUB_STEP_SUMMARY"
-        if [ "$SEED" != 0 ]; then
-          export RUSTFLAGS="-C link-arg=-Wl,--shuffle-sections=.text*=$SEED"
-        fi
-        ci/perf/run.sh "origin/${{ github.base_ref || 'main' }}" || true
-    - name: What the processor says, if it is asked
-      if: matrix.seed == 0
-      run: |
-        sudo apt-get update > /dev/null
-        sudo apt-get install -y --no-install-recommends valgrind "linux-tools-$(uname -r)" > /dev/null || true
-        sudo sysctl kernel.perf_event_paranoid=-1 || true
-        work="$RUNNER_TEMP/smear-perf"
-        events=cycles,instructions,branches,branch-misses,L1-icache-load-misses,L1-dcache-load-misses
-        for row in execute_events_str execute_deep_str execute_leaves_str; do
-          for side in base head; do
-            binary="$(python3 ci/perf/exe_path.py "$work/$side.build.json" wall_clock)"
-            echo "== $row $side"
-            perf stat -e "$events" "$binary" --only "$row" --size hi --iterations 400 2>&1 || true
-            valgrind --tool=callgrind --branch-sim=yes --cache-sim=yes \
-              --callgrind-out-file="$RUNNER_TEMP/$row.$side.callgrind" \
-              "$binary" --only "$row" --size hi --iterations 20 2>&1 | grep -E 'refs|miss|Mispred|Branches' || true
-          done
-        done
+        ci/perf/run.sh --against ${{ matrix.from }} || true
     - name: Keep the readings
       if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: order-${{ matrix.seed }}
-        path: |
-          ${{ runner.temp }}/smear-perf/*.wall.*.json
-          ${{ runner.temp }}/*.callgrind
+        name: since ${{ matrix.step }}
+        path: ${{ runner.temp }}/smear-perf/*.wall.*.json
+        if-no-files-found: warn
+
+  code:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: code
+          units: 16
+          at: 65815260ca67956f97cfa368cfd9701699351d91
+        - name: one unit
+          units: 1
+          at: 65815260ca67956f97cfa368cfd9701699351d91
+        - name: code of the head
+          units: 16
+          at: ${{ github.event.pull_request.head.sha || github.sha }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ matrix.at }}
+        fetch-depth: 0
+    - name: Install Rust and valgrind
+      run: |
+        rustup update stable --no-self-update && rustup default stable
+        sudo apt-get update > /dev/null
+        sudo apt-get install -y --no-install-recommends valgrind > /dev/null
+    - name: Time both sides
+      env:
+        PERF_ONLY: wall
+        PERF_ROUNDS: 7
+      run: |
+        grep -m1 'model name' /proc/cpuinfo | tee -a "$GITHUB_STEP_SUMMARY"
+        sed -i 's/^codegen_units=16$/codegen_units=${{ matrix.units }}/' ci/perf/run.sh
+        ci/perf/run.sh "origin/${{ github.base_ref || 'main' }}" || true
+    - name: What they execute
+      run: |
+        work="$RUNNER_TEMP/smear-perf"
+        out="$RUNNER_TEMP/code"
+        mkdir -p "$out"
+        cp "$work"/*.wall.*.json "$out" || true
+        for side in base head; do
+          binary="$(python3 ci/perf/exe_path.py "$work/$side.build.json" wall_clock)"
+          gzip -c "$binary" > "$out/$side.binary.gz"
+          for row in execute_events_str execute_deep_str execute_leaves_str; do
+            valgrind --tool=callgrind --dump-instr=yes --compress-strings=no --compress-pos=no \
+              --callgrind-out-file="$out/$side.$row.callgrind" \
+              "$binary" --only "$row" --size hi --iterations 20 > /dev/null 2>&1
+            gzip "$out/$side.$row.callgrind"
+          done
+        done
+    - name: Keep them
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ matrix.name }}
+        path: ${{ runner.temp }}/code
         if-no-files-found: warn
 
   where:
@@ -93,8 +162,6 @@ jobs:
     continue-on-error: true
     steps:
     - uses: actions/checkout@v7
-      with:
-        fetch-depth: 0
     - name: Install Rust and valgrind
       run: |
         rustup update stable --no-self-update && rustup default stable
@@ -103,30 +170,22 @@ jobs:
     - name: Count
       env:
         CARGO_PROFILE_BENCH_DEBUG: line-tables-only
-        BEFORE: 23d7af4500c3afc428f5be49461d5e54b4cdb791
       run: |
         grep -m1 'model name' /proc/cpuinfo | tee -a "$GITHUB_STEP_SUMMARY"
         out="$RUNNER_TEMP/where"
         mkdir -p "$out"
-        git worktree add --detach "$RUNNER_TEMP/before" "$BEFORE"
-        for side in before after; do
-          tree="$PWD"
-          [ "$side" = after ] || tree="$RUNNER_TEMP/before"
-          (cd "$tree" && CARGO_TARGET_DIR="$RUNNER_TEMP/target-$side" cargo build -p smear \
-            --bench comparative_count --profile bench --message-format=json-render-diagnostics) \
-            > "$out/$side.build.json"
-          binary="$(python3 ci/perf/exe_path.py "$out/$side.build.json" comparative_count)"
-          gzip -c "$binary" > "$out/$side.binary.gz"
-          "$binary" --time --rounds 21 | grep -E '^(smear|bluejay)' | tee "$out/$side.time"
-          for row in $("$binary" --list | cut -d' ' -f1 \
-            | grep -E '^(smear-parser|smear-parser-in-arena|bluejay-parser)@bench_(03|04|07|09)'); do
-            valgrind --tool=callgrind --dump-instr=yes --compress-strings=no --compress-pos=no \
-              --callgrind-out-file="$out/$side.$row.callgrind" \
-              "$binary" --only "$row" --size lo --iterations 400 > /dev/null 2>&1
-            gzip "$out/$side.$row.callgrind"
-          done
+        cargo build -p smear --bench comparative_count --profile bench \
+          --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
+        binary="$(python3 ci/perf/exe_path.py "$RUNNER_TEMP/build.json" comparative_count)"
+        gzip -c "$binary" > "$out/binary.gz"
+        "$binary" --time --rounds 21 | grep -E '^(smear|bluejay)' | tee "$out/time"
+        for row in $("$binary" --list | cut -d' ' -f1 \
+          | grep -E '^(smear-parser|smear-parser-in-arena|bluejay-parser)@bench_(03|04|07|09)'); do
+          valgrind --tool=callgrind --dump-instr=yes --compress-strings=no --compress-pos=no \
+            --callgrind-out-file="$out/$row.callgrind" \
+            "$binary" --only "$row" --size lo --iterations 400 > /dev/null 2>&1
+          gzip "$out/$row.callgrind"
         done
-        rm -f "$out"/*.build.json
     - name: Keep them
       if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
