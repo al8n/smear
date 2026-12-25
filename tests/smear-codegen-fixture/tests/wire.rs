@@ -132,3 +132,8 @@ fn an_input_union_reads_back() {
   );
 }
 
+#[test]
+fn a_bounded_item_reads_back() {
+  round::<Slot<Option<Tag>>>(r#"{"value":{"key":"1"}}"#);
+  round::<Slot<Option<Tag>>>(r#"{"value":null}"#);
+}

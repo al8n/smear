@@ -196,7 +196,7 @@ pub(crate) fn skip() -> Attribute {
 /// The schema name of the object that `member` of a union holds, when a tag of `__typename` can
 /// name it: an object with no type parameter, held as its own struct.
 pub(crate) fn tagged_object<'a>(cx: &GenCx<'_, 'a>, member: TypeExpr<'a>) -> Option<&'a str> {
-  let TypeExprKind::Named(named) = member.kind() else {
+  let TyKind::Named(named) = cx.model().ty(member.ty()).kind() else {
     return None;
   };
   let id = named.def();

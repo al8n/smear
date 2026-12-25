@@ -656,6 +656,33 @@ fn generic_interfaces() {
   });
 }
 
+#[test]
+fn aliases() {
+  case("aliases", CodegenOptions::new(), |file| {
+    let aliases: Vec<String> = app_module(file)
+      .iter()
+      .filter_map(|item| match item {
+        syn::Item::Type(item) => Some(item.ident.to_string()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      aliases,
+      [
+        "Ids",
+        "Dict",
+        "Both",
+        "Same",
+        "Named",
+        "color_map",
+        "Users",
+        "Q"
+      ]
+    );
+  });
+}
+
+#[test]
 fn serde() {
   let options = CodegenOptions::new()
     .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])

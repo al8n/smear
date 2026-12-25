@@ -6,7 +6,7 @@ use std::{
   rc::Rc,
 };
 
-use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Model, TypeExprId, TypeExprKind};
+use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Model, TyKind, TypeExprId};
 use syn::{Ident, ext::IdentExt, parse_quote};
 use tokora::diagnostic::Location;
 use vitrina_codegen::{EnumModel, ItemModel, TryUnwrapSpec, UnwrapSpec, VariantModel, ViewImpl};
@@ -96,12 +96,13 @@ pub(crate) fn check_names(cx: &mut GenCx<'_, '_>, def: Def<'_>, items: &Items) -
     let at = |member: Option<TypeExprId>| -> Location {
       member.map_or_else(|| def.location(), |id| model.type_expr(id).location())
     };
-    let named = |member: Option<TypeExprId>| match model.type_expr(member?).kind() {
-      TypeExprKind::Named(named) => Some(named.def()),
+    let named = |member: Option<TypeExprId>| match model.ty(model.type_expr(member?).ty()).kind() {
+      TyKind::Named(named) => Some(named.def()),
       _ => None,
     };
     let help = if named(first).is_some() && named(first) == named(later) {
-      "rename one in the `union_member` hook"
+      "name one of them through an alias, `type Users = Page<User>`, or rename one in the \
+       `union_member` hook"
     } else {
       "rename one where it is imported, `use geo::User as GeoUser`, or give one definition a Rust \
        name with `@rust(name: \"…\")`, or rename one in the `union_member` hook"

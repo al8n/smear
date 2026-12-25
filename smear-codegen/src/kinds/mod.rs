@@ -14,6 +14,7 @@ use crate::{
   walk::{Disposition, LeftOut},
 };
 
+pub(crate) mod alias;
 pub(crate) mod constant;
 pub(crate) mod ctor;
 pub(crate) mod enumeration;
