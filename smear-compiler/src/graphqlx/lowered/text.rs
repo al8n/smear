@@ -1,0 +1,725 @@
+//! The lowered schema as the text of a GraphQL schema, in the form that `printSchema` of
+//! graphql-js gives one, and where in GraphQLx each word of it comes from.
+//!
+//! It asks what the walk and the naming found, and reads no type under arguments itself. Every
+//! piece is counted before it is added, so the text never passes its bound, and no more of the
+//! model is read for it than what it writes, but for members that are left out and the fields that
+//! a default does not write. The defaults are written in `values`, by the same writer.
+
+use std::{
+  collections::BTreeMap,
+  format,
+  string::{String, ToString},
+  vec::Vec,
+};
+
+use tokora::diagnostic::Location;
+
+use crate::{
+  graphqlx::{
+    diagnostic::Diagnostics,
+    id::{ApplicationId, DefId, IdRange, MemberId},
+    model::{
+      Application, ApplicationArgument, Collection, Def, DefKind, Description, IntPrimitive,
+      Member, Model, Primitive, Resolution, ValueKind,
+    },
+  },
+  kernel::escape::escape,
+};
+
+use super::{
+  Lowered, Side,
+  closed::{Arg, Head, RowId},
+  names::{Called, Of, Position},
+  reports::Reports,
+  values::Defaults,
+  walk::{FlatMember, Held, RootType},
+};
+
+/// The reason that GraphQL gives an element that is deprecated and says none.
+const NO_REASON: &str = "No longer supported";
+
+/// The longest description, in characters, that a block string holds on one line.
+const ONE_LINE: usize = 70;
+
+/// The bits of the widest unsigned integer whose every value a double holds exactly, which the
+/// wire then has as a number.
+const UNSIGNED_NUMBER: u32 = 53;
+
+/// The same of a signed one.
+const SIGNED_NUMBER: u32 = 54;
+
+/// The names that GraphQL gives the roots of an operation each when nothing says otherwise.
+const ROOTS: [(&str, &str); 3] = [
+  ("query", "Query"),
+  ("mutation", "Mutation"),
+  ("subscription", "Subscription"),
+];
+
+/// A place in the text, and where in GraphQLx what begins there comes from.
+#[derive(Clone, Copy)]
+pub(super) struct Mark {
+  /// The octet of the text.
+  pub(super) offset: usize,
+  /// The source.
+  pub(super) at: Location,
+}
+
+/// The text of a schema.
+pub(super) struct Text {
+  /// The text.
+  pub(super) sdl: String,
+  /// The places of its words, by their offsets.
+  pub(super) marks: Vec<Mark>,
+}
+
+/// The limit was passed: no more is written.
+pub(super) struct Full;
+
+/// Whether a piece was written.
+pub(super) type Written = Result<(), Full>;
+
+/// The text being written.
+pub(super) struct Writer<'l, 'a> {
+  /// The schema.
+  pub(super) lowered: &'l Lowered<'a>,
+  /// The text so far.
+  pub(super) text: String,
+  /// The places of its words.
+  pub(super) marks: Vec<Mark>,
+  /// Where the type being written comes from.
+  pub(super) at: Location,
+  /// The defaults met so far.
+  pub(super) defaults: Defaults<'a>,
+  /// What is refused.
+  pub(super) reports: Reports,
+  /// The most octets it has.
+  max: usize,
+  /// What `@deprecated` says of each member that was asked, read once however many types have it.
+  deprecations: BTreeMap<MemberId, Option<Option<&'a str>>>,
+}
+
+/// Writes `lowered`, in `max` octets at most, keeping `ceiling` reports; `Err` with them, when a
+/// default was refused or the limit was passed.
+pub(super) fn write(lowered: &Lowered<'_>, max: u32, ceiling: usize) -> Result<Text, Diagnostics> {
+  let mut writer = Writer {
+    lowered,
+    text: String::new(),
+    marks: Vec::new(),
+    at: lowered
+      .named
+      .roots
+      .iter()
+      .flatten()
+      .next()
+      .map_or_else(|| Location::entire(0), |root: &RootType| root.at),
+    defaults: Defaults::default(),
+    reports: Reports::new(ceiling),
+    max: max as usize,
+    deprecations: BTreeMap::new(),
+  };
+  if writer.schema().is_err() {
+    writer.reports.full(writer.at, max);
+  }
+  writer.reports.finish()?;
+  Ok(Text {
+    sdl: writer.text,
+    marks: writer.marks,
+  })
+}
+
+/// Whether `text` reads back as itself when it is written as a block string, which loses a common
+/// indentation and blank lines at its ends, and has no escape for a control character.
+fn is_block(text: &str) -> bool {
+  let holds = |line: &str| !line.chars().all(|ch: char| ch == ' ' || ch == '\t');
+  !text
+    .chars()
+    .any(|ch: char| ch.is_control() && ch != '\n' && ch != '\t')
+    && text.split('\n').next().is_some_and(holds)
+    && text.split('\n').next_back().is_some_and(holds)
+    && text
+      .split('\n')
+      .any(|line: &str| holds(line) && !line.starts_with([' ', '\t']))
+}
+
+/// The first application of `directive` among `applications`.
+fn application<'a>(
+  model: &'a Model,
+  applications: &[ApplicationId],
+  directive: DefId,
+) -> Option<Application<'a>> {
+  applications
+    .iter()
+    .map(|&id: &ApplicationId| model.application(id))
+    .find(|one: &Application<'a>| one.directive() == Resolution::Resolved(directive))
+}
+
+/// The value of the argument `argument` of the first application of `directive` among
+/// `applications`: `None` when the directive is not applied, and `Some(None)` when it gives the
+/// argument no string.
+fn applied<'a>(
+  model: &'a Model,
+  applications: &[ApplicationId],
+  directive: DefId,
+  argument: &str,
+) -> Option<Option<&'a str>> {
+  Some(
+    application(model, applications, directive)?
+      .arguments()
+      .iter()
+      .find(|given: &&ApplicationArgument| model.member(given.argument()).name() == argument)
+      .and_then(
+        |given: &ApplicationArgument| match model.value(given.value()).kind() {
+          ValueKind::String(text) => Some(text),
+          _ => None,
+        },
+      ),
+  )
+}
+
+/// Whether the wire has the integers of `int` as strings: those that a double does not hold are.
+pub(super) fn is_text_integer(int: IntPrimitive) -> bool {
+  let number = if int.is_signed() {
+    SIGNED_NUMBER
+  } else {
+    UNSIGNED_NUMBER
+  };
+  int.width() > number
+}
+
+/// What a scalar that GraphQL has none of says of itself, and of its form on the wire.
+fn scalar_description(model: &Model, def: DefId) -> String {
+  if let Some(Primitive::Int(int)) = model.def(def).intrinsic() {
+    let kind = if int.is_signed() {
+      "A signed"
+    } else {
+      "An unsigned"
+    };
+    let form = if is_text_integer(int) {
+      ", written as a string"
+    } else {
+      ""
+    };
+    return format!("{kind} integer of {} bits{form}.", int.width());
+  }
+  "A sequence of bytes, written in Base64 (RFC 4648).".to_string()
+}
+
+impl<'l, 'a> Writer<'l, 'a> {
+  /// Adds the whole schema.
+  fn schema(&mut self) -> Written {
+    let lowered = self.lowered;
+    self.schema_block()?;
+    for ty in &lowered.named.types {
+      self.at = ty.at;
+      self.definition(&ty.name, ty.at, ty.of)?;
+    }
+    Ok(())
+  }
+
+  /// Whether `len` more octets are within the bound.
+  pub(super) fn room(&self, len: usize) -> Written {
+    if len > self.max - self.text.len() {
+      Err(Full)
+    } else {
+      Ok(())
+    }
+  }
+
+  /// Adds `piece`.
+  pub(super) fn push(&mut self, piece: &str) -> Written {
+    self.room(piece.len())?;
+    self.text.push_str(piece);
+    Ok(())
+  }
+
+  /// Says that what is written next comes from `at`.
+  pub(super) fn mark(&mut self, at: Location) {
+    self.marks.push(Mark {
+      offset: self.text.len(),
+      at,
+    });
+  }
+
+  /// Adds `piece`, a word that comes from `at`.
+  fn word(&mut self, piece: &str, at: Location) -> Written {
+    self.mark(at);
+    self.push(piece)
+  }
+
+  /// Adds a description, on lines of its own at `indent`.
+  fn description(&mut self, text: &str, indent: &str) -> Written {
+    self.push(indent)?;
+    if !is_block(text) {
+      self.quoted(text)?;
+      return self.push("\n");
+    }
+    self.push("\"\"\"")?;
+    let one_line =
+      !text.contains('\n') && text.chars().count() <= ONE_LINE && !text.ends_with(['"', '\\']);
+    if one_line {
+      self.block_line(text)?;
+    } else {
+      self.push("\n")?;
+      for line in text.split('\n') {
+        if !line.is_empty() {
+          self.push(indent)?;
+          self.block_line(line)?;
+        }
+        self.push("\n")?;
+      }
+      self.push(indent)?;
+    }
+    self.push("\"\"\"\n")
+  }
+
+  /// Adds a line of a block string, in which `"""` alone is escaped.
+  fn block_line(&mut self, line: &str) -> Written {
+    for (at, piece) in line.split("\"\"\"").enumerate() {
+      if at != 0 {
+        self.push("\\\"\"\"")?;
+      }
+      self.push(piece)?;
+    }
+    Ok(())
+  }
+
+  /// Adds a string with quotes.
+  pub(super) fn quoted(&mut self, text: &str) -> Written {
+    self.push("\"")?;
+    escape(text, |piece: &str| self.push(piece))?;
+    self.push("\"")
+  }
+
+  /// Whether the `schema` block would say nothing: the schema has no description, each root has
+  /// the name that GraphQL presumes it by, and no other type has such a name, which GraphQL would
+  /// take for that root.
+  fn says_nothing(&self) -> bool {
+    let named = &self.lowered.named;
+    self.lowered.model.schema().description().is_none()
+      && ROOTS.iter().zip(&named.roots).all(
+        |(&(_, name), root): (&(&str, &str), &Option<RootType>)| match root {
+          Some(root) => self.called(root.ty, Side::Output) == name,
+          None => self.lowered.named(name).is_none(),
+        },
+      )
+  }
+
+  /// Adds the `schema` block, unless it would say nothing.
+  fn schema_block(&mut self) -> Written {
+    if self.says_nothing() {
+      return Ok(());
+    }
+    if let Some(description) = self.lowered.model.schema().description() {
+      self.description(description.text(), "")?;
+    }
+    self.push("schema {\n")?;
+    let roots = self.lowered.named.roots;
+    for ((keyword, _), root) in ROOTS.into_iter().zip(roots) {
+      if let Some(root) = root {
+        self.push("  ")?;
+        self.push(keyword)?;
+        self.push(": ")?;
+        let name = self.called(root.ty, Side::Output);
+        self.word(name, root.at)?;
+        self.push("\n")?;
+      }
+    }
+    self.push("}\n")
+  }
+
+  /// What the type `ty` is called on `side`.
+  fn called(&self, ty: RowId, side: Side) -> &'l str {
+    let named = &self.lowered.named;
+    match named.called.get(&Position { ty, side }) {
+      Some(&Called::Type(at)) => &named.types[at].name,
+      Some(&Called::Specified(name)) => name,
+      // A list and a set have no name, and are spelled by what they hold.
+      None => "",
+    }
+  }
+
+  /// `ty` as GraphQL writes it on `side`, with a `!` of its own when `non_null`.
+  fn spell(&self, mut ty: RowId, mut non_null: bool, side: Side) -> String {
+    let model = self.lowered.model;
+    let rows = &self.lowered.named.closed.rows;
+    let mut spelled = String::new();
+    // The `!` of each list that is open, the outermost first.
+    let mut lists: Vec<bool> = Vec::new();
+    loop {
+      // What the list around the next type holds, and its `!`.
+      let held = match rows.head(ty) {
+        Head::List => rows
+          .args(ty)
+          .first()
+          .map(|arg: &Arg| (arg.ty, arg.non_null)),
+        Head::Def(def) => {
+          if def == model.builtins().non_zero() {
+            match rows.args(ty).first() {
+              Some(arg) => {
+                ty = arg.ty;
+                continue;
+              }
+              None => None,
+            }
+          } else {
+            match model.def(def).collection() {
+              // A set's element is never null, whether or not its `!` tells two types apart.
+              Some(Collection::Set) => rows.args(ty).first().map(|arg: &Arg| (arg.ty, true)),
+              Some(Collection::Map) => {
+                spelled.push('[');
+                lists.push(non_null);
+                non_null = true;
+                None
+              }
+              None => None,
+            }
+          }
+        }
+      };
+      let Some((element, element_non_null)) = held else {
+        break;
+      };
+      spelled.push('[');
+      lists.push(non_null);
+      (ty, non_null) = (element, element_non_null);
+    }
+    spelled.push_str(self.called(ty, side));
+    if non_null {
+      spelled.push('!');
+    }
+    for non_null in lists.into_iter().rev() {
+      spelled.push(']');
+      if non_null {
+        spelled.push('!');
+      }
+    }
+    spelled
+  }
+
+  /// What the lowering says of a type that it made up, in one place.
+  fn made_description(&self, of: Of) -> Option<String> {
+    match of {
+      Of::Wrapper { union, value, .. } => {
+        let union = self.lowered.named.parts.get(union.index())?.as_deref()?;
+        let value = self.spell(value, false, Side::Output);
+        Some(format!("The member `{value}` of `{union}`."))
+      }
+      Of::Entry(_) => Some("An entry of a map.".to_string()),
+      Of::Scalar(def) => Some(scalar_description(self.lowered.model, def)),
+      Of::Type(_) | Of::Input(_) => None,
+    }
+  }
+
+  /// Begins a definition: an empty line after what is written, its description, and `keyword` with
+  /// the name.
+  fn begin(
+    &mut self,
+    description: Option<&str>,
+    keyword: &str,
+    name: &str,
+    at: Location,
+  ) -> Written {
+    if !self.text.is_empty() {
+      self.push("\n")?;
+    }
+    if let Some(description) = description {
+      self.description(description, "")?;
+    }
+    self.push(keyword)?;
+    self.push(" ")?;
+    self.word(name, at)
+  }
+
+  /// Adds the type `of`, which is called `name` and comes from `at`.
+  fn definition(&mut self, name: &str, at: Location, of: Of) -> Written {
+    let made = self.made_description(of);
+    let made = made.as_deref();
+    match of {
+      Of::Type(row) => self.declared(name, at, row),
+      Of::Input(row) => self.input_union(name, at, row),
+      Of::Wrapper { value, .. } => {
+        self.begin(made, "type", name, at)?;
+        self.push(" {\n  ")?;
+        self.word("value", at)?;
+        self.push(": ")?;
+        let value = self.spell(value, true, Side::Output);
+        self.word(&value, at)?;
+        self.push("\n}\n")
+      }
+      Of::Entry(entry) => {
+        let keyword = match entry.side {
+          Side::Output => "type",
+          Side::Input => "input",
+        };
+        self.begin(made, keyword, name, at)?;
+        self.push(" {\n  ")?;
+        self.word("key", at)?;
+        self.push(": ")?;
+        let key = self.spell(entry.key, true, entry.side);
+        self.word(&key, at)?;
+        self.push("\n  ")?;
+        self.word("value", at)?;
+        self.push(": ")?;
+        let value = self.spell(entry.value.ty, entry.value.non_null, entry.side);
+        self.word(&value, at)?;
+        self.push("\n}\n")
+      }
+      Of::Scalar(_) => {
+        self.begin(made, "scalar", name, at)?;
+        self.push("\n")
+      }
+    }
+  }
+
+  /// Adds the type of `row`, a definition with its arguments.
+  fn declared(&mut self, name: &str, at: Location, row: RowId) -> Written {
+    let model = self.lowered.model;
+    let Some(def) = self.lowered.named.closed.rows.def(row) else {
+      return Ok(());
+    };
+    let of: Def<'a> = model.def(def);
+    let description = of
+      .description()
+      .map(|described: Description<'a>| described.text());
+    match of.kind() {
+      DefKind::Object | DefKind::Interface => {
+        let keyword = if of.kind() == DefKind::Object {
+          "type"
+        } else {
+          "interface"
+        };
+        self.begin(description, keyword, name, at)?;
+        self.implements(row)?;
+        self.members(row, of.fields(), Some(Side::Output))
+      }
+      DefKind::InputObject => {
+        self.begin(description, "input", name, at)?;
+        // Without it GraphQL would take a value with two of the fields, or with none.
+        if application(model, of.applications(), model.builtins().one_of()).is_some() {
+          self.push(" @oneOf")?;
+        }
+        self.members(row, of.input_fields(), Some(Side::Input))
+      }
+      DefKind::Enum => {
+        self.begin(description, "enum", name, at)?;
+        self.members(row, of.enum_values(), None)
+      }
+      DefKind::Union if self.lowered.is_input_union(row) => self.input_union(name, at, row),
+      DefKind::Union => {
+        self.begin(description, "union", name, at)?;
+        self.union_members(row)
+      }
+      DefKind::Scalar => {
+        self.begin(description, "scalar", name, at)?;
+        let url = applied(
+          model,
+          of.applications(),
+          model.builtins().specified_by(),
+          "url",
+        );
+        if let Some(Some(url)) = url {
+          self.push(" @specifiedBy(url: ")?;
+          self.quoted(url)?;
+          self.push(")")?;
+        }
+        self.push("\n")
+      }
+      DefKind::Directive | DefKind::Constant | DefKind::Alias => Ok(()),
+    }
+  }
+
+  /// Adds what `implements` says of the type of `row`.
+  fn implements(&mut self, row: RowId) -> Written {
+    let model = self.lowered.model;
+    let Some(declared) = self.lowered.named.implements.get(&row) else {
+      return Ok(());
+    };
+    for (place, declared) in declared.iter().enumerate() {
+      self.push(if place == 0 { " implements " } else { " & " })?;
+      let name = self.called(declared.interface, Side::Output);
+      self.word(name, model.type_expr(declared.at).location())?;
+    }
+    Ok(())
+  }
+
+  /// Adds the members of the union `row`.
+  fn union_members(&mut self, row: RowId) -> Written {
+    let lowered = self.lowered;
+    let model = lowered.model;
+    let members: &[FlatMember] = lowered
+      .named
+      .members
+      .get(&row)
+      .map_or(&[], |members: &Vec<FlatMember>| members.as_slice());
+    let mut first = true;
+    for member in members {
+      let Some(place) = lowered.member_place(member) else {
+        continue;
+      };
+      self.push(if first { " = " } else { " | " })?;
+      first = false;
+      let at = model.type_expr(member.at).location();
+      self.word(&lowered.named.types[place].name, at)?;
+    }
+    self.push("\n")
+  }
+
+  /// Adds the input form of the union `row`, which is called `name` and comes from `at`: an input
+  /// object of one field for each member, of which a value has one.
+  fn input_union(&mut self, name: &str, at: Location, row: RowId) -> Written {
+    let lowered = self.lowered;
+    let model = lowered.model;
+    let description = lowered
+      .named
+      .closed
+      .rows
+      .def(row)
+      .and_then(|def: DefId| model.def(def).description())
+      .map(|described: Description<'a>| described.text());
+    self.begin(description, "input", name, at)?;
+    self.push(" @oneOf {\n")?;
+    let members: &[FlatMember] = lowered
+      .named
+      .members
+      .get(&row)
+      .map_or(&[], |members: &Vec<FlatMember>| members.as_slice());
+    for member in members {
+      let Some(key) = lowered.member_field(member) else {
+        continue;
+      };
+      let at = model.type_expr(member.at).location();
+      self.push("  ")?;
+      self.word(key, at)?;
+      self.push(": ")?;
+      let spelled = self.spell(member.ty, false, Side::Input);
+      self.word(&spelled, at)?;
+      self.push("\n")?;
+    }
+    self.push("}\n")
+  }
+
+  /// Adds the members of the type of `row` that are kept, between braces when there is one: each
+  /// with its type on `side`, or with none for an enum's values.
+  fn members(&mut self, row: RowId, members: IdRange<MemberId>, side: Option<Side>) -> Written {
+    let model = self.lowered.model;
+    let mut first = true;
+    for id in members {
+      if self.is_left_out(id) {
+        continue;
+      }
+      let member: Member<'a> = model.member(id);
+      if first {
+        self.push(" {\n")?;
+      }
+      if let Some(description) = member.description() {
+        if !first {
+          self.push("\n")?;
+        }
+        self.description(description.text(), "  ")?;
+      }
+      first = false;
+      self.push("  ")?;
+      self.word(member.name(), member.location())?;
+      if let Some(side) = side {
+        if side == Side::Output {
+          self.arguments(row, member)?;
+        }
+        self.typed(row, id, side)?;
+      }
+      self.deprecation(id)?;
+      self.push("\n")?;
+    }
+    if !first {
+      self.push("}")?;
+    }
+    self.push("\n")
+  }
+
+  /// Whether the field, argument or input field `member` was left out.
+  pub(super) fn is_left_out(&self, member: MemberId) -> bool {
+    self.lowered.named.left_out.get(&member) == Some(&true)
+  }
+
+  /// Adds the arguments of `field`, of the type of `row`: on one line, unless one of them is
+  /// described.
+  fn arguments(&mut self, row: RowId, field: Member<'a>) -> Written {
+    let model = self.lowered.model;
+    let arguments: Vec<MemberId> = field
+      .arguments()
+      .into_iter()
+      .filter(|&id: &MemberId| !self.is_left_out(id))
+      .collect();
+    if arguments.is_empty() {
+      return Ok(());
+    }
+    let spread = arguments
+      .iter()
+      .any(|&id: &MemberId| model.member(id).description().is_some());
+    self.push("(")?;
+    for (place, id) in arguments.into_iter().enumerate() {
+      let argument = model.member(id);
+      if spread {
+        self.push("\n")?;
+        if let Some(description) = argument.description() {
+          if place != 0 {
+            self.push("\n")?;
+          }
+          self.description(description.text(), "    ")?;
+        }
+        self.push("    ")?;
+      } else if place != 0 {
+        self.push(", ")?;
+      }
+      self.word(argument.name(), argument.location())?;
+      self.typed(row, id, Side::Input)?;
+      self.deprecation(id)?;
+    }
+    if spread {
+      self.push("\n  ")?;
+    }
+    self.push(")")
+  }
+
+  /// Adds `: ` and the type that `member` has in the type of `row`, and the default of an argument
+  /// or an input field. GraphQL has none of a result's field.
+  fn typed(&mut self, row: RowId, member: MemberId, side: Side) -> Written {
+    let model = self.lowered.model;
+    let used = self.lowered.named.uses.get(&Held { ty: row, member });
+    let (Some(&used), Some(written)) = (used, model.member(member).ty()) else {
+      return Ok(());
+    };
+    self.push(": ")?;
+    let spelled = self.spell(used.ty, used.non_null, side);
+    self.word(&spelled, model.type_expr(written).location())?;
+    match side {
+      Side::Input => self.default(member, row, used),
+      Side::Output => Ok(()),
+    }
+  }
+
+  /// Adds `@deprecated`, when `member` is.
+  fn deprecation(&mut self, member: MemberId) -> Written {
+    let model = self.lowered.model;
+    let deprecation = *self.deprecations.entry(member).or_insert_with(|| {
+      applied(
+        model,
+        model.member(member).applications(),
+        model.builtins().deprecated(),
+        "reason",
+      )
+    });
+    let Some(reason) = deprecation else {
+      return Ok(());
+    };
+    self.push(" @deprecated")?;
+    if let Some(reason) = reason
+      && reason != NO_REASON
+    {
+      self.push("(reason: ")?;
+      self.quoted(reason)?;
+      self.push(")")?;
+    }
+    Ok(())
+  }
+}

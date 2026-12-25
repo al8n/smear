@@ -507,9 +507,41 @@
 //!
 //! # Lowering to GraphQL
 //!
-//! This crate analyzes GraphQLx into a [`Model`], and emits no GraphQL. The table says what a
-//! lowerer that emits it makes of each thing the language adds to GraphQL, and what the model keeps
-//! for that:
+//! This crate analyzes GraphQLx into a [`Model`], and [`Lowering`] writes it as the schema that
+//! standard GraphQL has of it: the types that its roots reach, a type for each instantiation of a
+//! generic definition among them. [`Lowered::sdl`] is the text, in the form that `printSchema` of
+//! graphql-js gives one, [`Lowered::location`] where in GraphQLx each word of it comes from, and
+//! `Lowered::schema`, with the `graphql` feature, the [`Schema`](crate::schema::Schema) that
+//! GraphQL's own builder makes of it, what it refuses said at the GraphQLx source.
+//! [`Lowered::types`] answers the types in the order of the text, and [`LoweredType::stands_for`]
+//! what each is in GraphQLx.
+//!
+//! ```
+//! use smear_compiler::graphqlx::{
+//!   Layout, Limits, Lowering, Options, Package, SourceFile, Tier, analyze,
+//! };
+//!
+//! let text = "type Page<T> { items: [T!]! }
+//!             type Product { id: ID! price: u64 }
+//!             union Found = Product | i32
+//!             type Query { find: [Found!] page: Page<Product> }";
+//! let root = Package::new("app", Layout::Flat, Tier::Std)
+//!   .with_files([SourceFile::new("schema.graphqlx", text)]);
+//! let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
+//! let lowered = Lowering::new().lower(&analysis).expect("GraphQL can say all of it");
+//! let names: Vec<&str> = lowered.types().map(|ty| ty.name()).collect();
+//! assert_eq!(names, ["PageProduct", "Product", "Found", "FoundInt", "Query", "U64"]);
+//! assert!(lowered.sdl().contains("union Found = Product | FoundInt\n"));
+//!
+//! // Where the text comes from: `price` is written in `Product`.
+//! let price = lowered.sdl().find("price").expect("it is written");
+//! let at = lowered.location(price).and_then(|at| at.span()).expect("it has a place");
+//! assert_eq!(&text[at.start()..at.end()], "price");
+//! ```
+//!
+//! The table says what standard GraphQL has for each thing the language adds to it, and what the
+//! model keeps for that. A default of an argument or an input field, and an input union or map, are
+//! not lowered yet: [`Lowering::lower`] refuses them.
 //!
 //! | GraphQLx addition | In standard GraphQL | What [`Model`] keeps for it |
 //! |---|---|---|
@@ -523,9 +555,13 @@
 //! | An output field's default, or a definition's default | Nothing: standard GraphQL has neither | [`Member::default`], [`Def::default`] |
 //! | An input union | A `@oneOf` input object with one field for each flattened member; a value is `{ field: value }`, which is also the wire form | [`Def::union_members`], and each value's [`ValueKind::Variant`] |
 //! | An output union of object types | A GraphQL `union` | [`Def::union_members`] |
-//! | An output union with a scalar, enum, or list member | A wrapper object for each such member, e.g. `type UInt { value: Int! }` | [`Def::union_members`] |
-//! | An interface member of a union | The object types that implement it | [`Model::satisfies_ty`] |
-//! | A union standing on both input and output sides | Two types: the output type keeps the union's name, and the input type is the name followed by `Input` | The input and output positions the union stands in |
+//! | An output union with a scalar, enum, or list member | A wrapper object for each such member, e.g. `type UInt { value: Int! }` | [`Def::union_members`], and [`Stands::Wrapper`] |
+//! | An interface member of a union | The object types of the schema that implement it | [`LoweredType::union_members`] |
+//! | A union that an input holds | The input type is the union's name followed by `Input`, whether or not a result holds the union too; it is the name alone for a union that only an input can hold | [`Stands::Input`] |
+//! | An instantiation of a generic definition | A type of its own, `PageUser` for `Page<User>`; `Page<User>` and `Page<User!>` are one when the definition reads its parameter as `T!` alone | [`ClosedType`] |
+//! | A map | A list of its entries, an object or an input object: `StringIntEntry` | [`Stands::Entry`] |
+//! | A set, and `NonZero` | A list, and what it holds | [`Def::collection`] |
+//! | An integer wider than `i32` | A scalar of its name with a capital: `U64` | [`Stands::Scalar`] |
 //!
 //! ## Default lowered member names
 //!
@@ -537,10 +573,13 @@
 //! - A compound member is named from its parts: an instantiation by its definition's name followed
 //!   by its arguments' names (`pageUser`), a list by its element's name followed by `List`
 //!   (`pointList`), and a member written through a type alias by the alias's name.
-//! - Two lowered members sharing one name, or colliding with an existing definition name, is the
-//!   lowerer's error. Explicit member-naming syntax is left to the lowerer's own design.
-//! - Standard GraphQL has no built-in spelling for `bytes`, so `bytes` and `b"…"` follow whatever
-//!   representation the lowerer chooses for non-GraphQL scalar types.
+//! - A member that is a type parameter is named as its argument is: `Either<Page<User>, i32>` has
+//!   the members `pageUser` and `int`.
+//! - Two types of one name are [`Lowering`]'s error, GraphQL's own scalars counted, and so is a
+//!   name that it makes of more than 255 octets. Explicit member-naming syntax is left to a
+//!   lowerer's own design.
+//! - Standard GraphQL has no built-in spelling for `bytes`: its name is `Bytes`, and `b"…"` follows
+//!   whatever representation the lowerer chooses for it.
 //!
 //! # What is not here
 //!
@@ -611,7 +650,8 @@ pub use id::{
 };
 pub use limits::Limits;
 pub use lowered::{
-  NamePart, graphql_scalar, instance_name, list_name, union_member_key, written_scalar,
+  Choice, ClosedArg, ClosedType, Entry, Lowered, LoweredType, Lowering, NamePart, Side, Stands,
+  Wrapper, graphql_scalar, instance_name, list_name, union_member_key, written_scalar,
 };
 pub use model::{
   AliasTypeExpr, Application, ApplicationArgument, BinaryExpr, BinaryOp, Builtins, CanonicalName,
