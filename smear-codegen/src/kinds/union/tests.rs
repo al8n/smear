@@ -501,3 +501,29 @@ fn each_variant_stands_where_its_member_is_written() {
     assert_eq!(at, text.rfind(name), "{name}");
   }
 }
+
+#[test]
+fn a_union_has_its_schemas_default() {
+  let two = "type A { a: Int }\ntype B { x: Int! }\n";
+  for (union, expected) in [
+    (
+      "union U = A | B = A\n",
+      Some("super::app::U::A(<super::app::Aas::core::default::Default>::default())"),
+    ),
+    (
+      "union U = A | B = const { B { x: 1 } }\n",
+      Some("super::app::U::B(super::app::B::new(1i32))"),
+    ),
+    ("union U = A | B\n", None),
+    ("union U<A, B> = A | B = A\n", None),
+  ] {
+    let options = options().with_default_impls(true);
+    let output = generate(&one(&format!("{two}{union}")), &options);
+    let file = silent(&output);
+    let found = file.contains("impl::core::default::Defaultforsuper::app::U{");
+    assert_eq!(found, expected.is_some(), "{union}: {file}");
+    if let Some(expected) = expected {
+      assert!(file.contains(expected), "{union}: {file}");
+    }
+  }
+}

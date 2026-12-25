@@ -724,11 +724,20 @@ fn member_name(
   member: TypeExprId,
 ) -> Result<String, TypeExprId> {
   let mut name = String::new();
-  let mut stack = vec![member];
-  while let Some(id) = stack.pop() {
+  // `None` stands after a list's element.
+  let mut stack = vec![Some(member)];
+  while let Some(next) = stack.pop() {
     #[cfg(test)]
     crate::steps::tick();
+    let Some(id) = next else {
+      name.push_str("List");
+      continue;
+    };
     let part = model.type_expr(id);
+    if let TypeExprKind::List(element) = part.kind() {
+      stack.extend([None, Some(element)]);
+      continue;
+    }
     let last = part.path().and_then(|path| path.segments().last().copied());
     let written = model.name(last.ok_or(id)?);
     let own = match part.kind() {
@@ -741,7 +750,7 @@ fn member_name(
     let own = own.map(|own| own.ident().unraw().to_string());
     let part_name = camel(own.as_deref().unwrap_or(written)).ok_or(id)?;
     name.push_str(&part_name.ident().unraw().to_string());
-    stack.extend(part.written_args().iter().rev());
+    stack.extend(part.written_args().iter().rev().copied().map(Some));
   }
   Ok(name)
 }

@@ -14,8 +14,8 @@ use std::{
 use proc_macro2::Span;
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
-  Collection, DefId, Diagnostic, LiteralKind, MemberId, Model, ObjectEntry, TyId, TyKind, ValueId,
-  ValueKind,
+  Collection, Def, DefId, Diagnostic, LiteralKind, MemberId, Model, ObjectEntry, TyId, TyKind,
+  TypeExprId, ValueId, ValueKind,
 };
 use smear_lexer::decode_string_value_to_string;
 use syn::{
@@ -1119,7 +1119,7 @@ fn dispatch_set(
   Ok(())
 }
 
-/// Dispatches a value of a generated item: unit enum, `@oneOf` value enum, or input object struct.
+/// Dispatches a value of a generated item: a unit enum, a union, a `@oneOf` value enum, or a struct.
 fn dispatch_generated(
   cx: &GenCx<'_, '_>,
   value_id: ValueId,
@@ -1148,8 +1148,33 @@ fn dispatch_generated(
       results.push(ValueResult::new(expr, true, depth));
       Ok(())
     }
-    ValueKind::Object(_) if cx.place(def_id).is_elsewhere() => {
+    ValueKind::Object(_) | ValueKind::Variant(_) if cx.place(def_id).is_elsewhere() => {
       Err(value_elsewhere(cx, def_id, value.location()))
+    }
+    ValueKind::Variant(chosen) => {
+      let member = chosen
+        .index()
+        .and_then(|index| model.def(def_id).union_members().get(index as usize))
+        .copied()
+        .ok_or_else(|| unlowered_value(model, value_id))?;
+      let held = Held {
+        ty: chosen.member(),
+        value: chosen.value(),
+      };
+      dispatch_member(cx, value_id, def_id, args, member, held, work)
+    }
+    // A generic union's own default is kept as it is written: `= A`, whatever `A` is here.
+    ValueKind::Literal(literal)
+      if let Some(member) = type_default::named_member(model, model.def(def_id), literal) =>
+    {
+      if cx.place(def_id).is_elsewhere() {
+        return Err(value_elsewhere(cx, def_id, value.location()));
+      }
+      let held = Held {
+        ty: model.type_expr(member).ty(),
+        value: None,
+      };
+      dispatch_member(cx, value_id, def_id, args, member, held, work)
     }
     ValueKind::Object(entries) => {
       // The literal writes its type's arguments, which may be larger than any position's: each
@@ -1167,6 +1192,54 @@ fn dispatch_generated(
     }
     _ => Err(unlowered_value(model, value_id)),
   }
+}
+
+/// What a variant is written with.
+struct Held {
+  /// The type of the member or of the object.
+  ty: TyId,
+  /// What is written of it; `None` for a name alone, which stands for the type's own default.
+  value: Option<ValueId>,
+}
+
+/// Dispatches a value of the union `union` to the variant of `member`, with the union's arguments in
+/// place of its parameters.
+fn dispatch_member(
+  cx: &GenCx<'_, '_>,
+  value_id: ValueId,
+  union: DefId,
+  args: &[Rc<Lower>],
+  member: TypeExprId,
+  held: Held,
+  work: &mut Vec<Task>,
+) -> Result<(), Refused> {
+  let model = cx.model();
+  let value = model.value(value_id);
+  if !args.is_empty()
+    && let Some(excess) = size::excess(model, value.ty())
+  {
+    return Err(Refused::report(size::refusal(excess, value.location())));
+  }
+  let recorded = cx.union_type(member).ok_or(Refused::Missing)?;
+  let recipe = substitute_lower(recorded.lower(), union, args);
+  let render = cx.render();
+  work.push(Task::BuildOneOf {
+    enum_path: cx.path_to(union).ok_or(Refused::Missing)?,
+    rendered_args: args
+      .iter()
+      .map(|arg| render.ty(arg))
+      .collect::<Option<Vec<Type>>>()
+      .ok_or(Refused::Missing)?,
+    variant: cx.union_variant(member).cloned().ok_or(Refused::Missing)?,
+    deprecated: false,
+  });
+  work.push(match held.value {
+    Some(value_id) => Task::Lower { value_id, recipe },
+    None => type_default::named(held.ty, recipe, value.location()),
+  });
+  Ok(())
+}
+
 /// Dispatches a value of the instance `at` of `interface` to the variant of its value enum that holds the
 /// object the value is of: with what is written of it, or, for a name alone, at its own default.
 fn dispatch_implementor(
@@ -1353,6 +1426,19 @@ fn dispatch_input_object(
       });
     }
   }
+
+  // Each field that is set after `new`, with its value, and whether the literal writes it.
+  let mut set: Vec<(MemberId, ValueId, bool)> = entries
+    .iter()
+    .map(|entry| (entry.field(), entry.value(), entry.name().is_some()))
+    .collect();
+  let written: BTreeSet<MemberId> = entries.iter().map(|entry| entry.field()).collect();
+  // `new` starts such a field at Rust's default, and the literal's is the schema's.
+  let left = members.iter().copied().filter(|&field| {
+    !written.contains(&field) && cx.tables().ctors().start(field) == Some(Start::Rust)
+  });
+  set.extend(left.filter_map(|field| Some((field, own_default(field)?, false))));
+  set.sort_by_key(|&(field, ..)| field);
 
   let mut builder_ops: Vec<BuilderOp> = Vec::new();
   for (field_id, set_id, written) in set {

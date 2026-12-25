@@ -1689,4 +1689,1034 @@ pub mod app {
         type OptionViewerMut = ::vitrina::OptionRefMutViewer<Self> ;
         const OPTION_VIEWER_MUT: ::vitrina::OptionRefMutViewer<Self> = ::vitrina::OptionRefMutViewer::new();
     }
+    #[derive(Debug, Clone)]
+    pub struct ByName {
+        name: ::packvec::Utf8Bytes,
+    }
+    impl ByName {
+        /// Creates a new `ByName`.
+        ///
+        /// Parameters follow the field order of the schema; reordering fields of the same Rust type changes the argument order without a compile error.
+        pub const fn new(name: ::packvec::Utf8Bytes) -> Self {
+            Self { name, }
+        }
+        /// Returns the pinned view of `name`.
+        pub fn name(&self,) -> & ::core::primitive::str {
+            < ::packvec::Utf8Bytes> ::as_str(&self.name)
+        }
+        /// Returns a mutable reference to `name`.
+        pub const fn name_mut(&mut self,) -> &mut ::packvec::Utf8Bytes {
+            &mut self.name
+        }
+        /// Returns a reference to `name`.
+        pub const fn name_ref(&self,) -> & ::packvec::Utf8Bytes {
+            &self.name
+        }
+        /// Returns a mutable reference to `name`.
+        pub const fn name_ref_mut(&mut self,) -> &mut ::packvec::Utf8Bytes {
+            &mut self.name
+        }
+        /// Returns `name` by value, consuming `self`.
+        pub fn into_name(self,) -> ::packvec::Utf8Bytes {
+            self.name
+        }
+        /// Sets `name`.
+        pub fn set_name(&mut self, __vitrina_value: ::packvec::Utf8Bytes) -> &mut Self {
+            self.name = __vitrina_value;
+            self
+        }
+        /// Sets `name` and returns `self`.
+        #[must_use]
+        pub fn with_name(mut self, __vitrina_value: ::packvec::Utf8Bytes) -> Self {
+            self.name = __vitrina_value;
+            self
+        }
+        /// Clears `name`.
+        pub fn clear_name(&mut self,) -> &mut Self {
+            self.name = ::core::default::Default::default();
+            self
+        }
+        /// Updates `name` in place with `f`.
+        pub fn update_name(
+            &mut self,
+            __vitrina_f: impl ::core::ops::FnOnce(&mut ::packvec::Utf8Bytes)
+        ) -> &mut Self {
+            __vitrina_f(&mut self.name);
+            self
+        }
+        /// Clears `name` and returns `self`.
+        #[must_use]
+        pub fn without_name(mut self,) -> Self {
+            self.name = ::core::default::Default::default();
+            self
+        }
+        /// Takes `name` out, leaving its default value.
+        pub fn take_name(&mut self,) -> ::packvec::Utf8Bytes { ::core::mem::take(&mut self.name) }
+    }
+    impl ::vitrina::Viewable for ByName {
+        type View<'a> = &'a Self where Self: 'a;
+        type Ref<'a> = &'a Self where Self: 'a;
+        fn view(&self) -> <Self as ::vitrina::Viewable> ::View<'_> {
+            self
+        }
+        fn view_ref(&self) -> <Self as ::vitrina::Viewable> ::Ref<'_> {
+            self
+        }
+    }
+    impl ::vitrina::ViewableMut for ByName {
+        type ViewMut<'a> = &'a mut Self where Self: 'a;
+        type RefMut<'a> = &'a mut Self where Self: 'a;
+        fn view_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::ViewMut<'_> {
+            self
+        }
+        fn view_ref_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::RefMut<'_> {
+            self
+        }
+    }
+    impl ::vitrina::ConstViewable for ByName {
+        type Viewer = ::vitrina::RefViewer<Self> ;
+        const VIEWER: ::vitrina::RefViewer<Self> = ::vitrina::RefViewer::new();
+    }
+    impl ::vitrina::ConstViewableMut for ByName {
+        type ViewerMut = ::vitrina::RefMutViewer<Self> ;
+        const VIEWER_MUT: ::vitrina::RefMutViewer<Self> = ::vitrina::RefMutViewer::new();
+    }
+    impl ::vitrina::ConstOptionViewable for ByName {
+        type OptionViewer = ::vitrina::OptionRefViewer<Self> ;
+        const OPTION_VIEWER: ::vitrina::OptionRefViewer<Self> = ::vitrina::OptionRefViewer::new();
+    }
+    impl ::vitrina::ConstOptionViewableMut for ByName {
+        type OptionViewerMut = ::vitrina::OptionRefMutViewer<Self> ;
+        const OPTION_VIEWER_MUT: ::vitrina::OptionRefMutViewer<Self> = ::vitrina::OptionRefMutViewer::new();
+    }
+    #[derive(Debug, Clone)]
+    #[allow(clippy::large_enum_variant)]
+    pub enum Inner {
+        String(::packvec::Utf8Bytes),
+        ByName(super::app::ByName),
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl Inner {
+        /// Returns whether `self` is `String`.
+        pub const fn is_string(&self,) -> ::core::primitive::bool {
+            ::core::matches!(self, Self::String(..))
+        }
+        /// Returns the payload of `String`, panicking on any other variant.
+        pub fn unwrap_string(self,) -> ::packvec::Utf8Bytes {
+            match self {
+                Self::String(__vitrina_value) => __vitrina_value,
+                ref __vitrina_other => ::core::panic!(
+                    "{}",
+                    Self::__vitrina_variant_name(__vitrina_other)
+                ),
+            }
+        }
+        /// Returns a reference to the payload of `String`, panicking on any other variant.
+        pub const fn unwrap_string_ref(&self,) -> & ::packvec::Utf8Bytes {
+            match *self {
+                Self::String(ref __vitrina_value) => __vitrina_value,
+                _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
+            }
+        }
+        /// Returns a mutable reference to the payload of `String`, panicking on any other variant.
+        pub const fn unwrap_string_mut(&mut self,) -> &mut ::packvec::Utf8Bytes {
+            match *self {
+                Self::String(ref mut __vitrina_value) => __vitrina_value,
+                _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
+            }
+        }
+        /// Returns the payload of `String`, or `Err(self)` on any other variant.
+        pub fn try_unwrap_string(self,) -> ::core::result::Result< ::packvec::Utf8Bytes, Self> {
+            match self {
+                Self::String(__vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
+                __vitrina_other => ::core::result::Result::Err(__vitrina_other),
+            }
+        }
+        /// Returns a reference to the payload of `String`, or `Err(self)` on any other variant.
+        pub const fn try_unwrap_string_ref(
+            &self,
+        ) -> ::core::result::Result< & ::packvec::Utf8Bytes, &Self> {
+            match *self {
+                Self::String(ref __vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
+                _ => ::core::result::Result::Err(self),
+            }
+        }
+        /// Returns a mutable reference to the payload of `String`, or `Err(self)` on any other variant.
+        pub const fn try_unwrap_string_mut(
+            &mut self,
+        ) -> ::core::result::Result< &mut ::packvec::Utf8Bytes, &mut Self> {
+            match *self {
+                Self::String(
+                    ref mut __vitrina_value
+                ) => ::core::result::Result::Ok(__vitrina_value),
+                _ => ::core::result::Result::Err(self),
+            }
+        }
+        /// Returns whether `self` is `ByName`.
+        pub const fn is_by_name(&self,) -> ::core::primitive::bool {
+            ::core::matches!(self, Self::ByName(..))
+        }
+        /// Returns the payload of `ByName`, panicking on any other variant.
+        pub fn unwrap_by_name(self,) -> super::app::ByName {
+            match self {
+                Self::ByName(__vitrina_value) => __vitrina_value,
+                ref __vitrina_other => ::core::panic!(
+                    "{}",
+                    Self::__vitrina_variant_name(__vitrina_other)
+                ),
+            }
+        }
+        /// Returns a reference to the payload of `ByName`, panicking on any other variant.
+        pub const fn unwrap_by_name_ref(&self,) -> &super::app::ByName {
+            match *self {
+                Self::ByName(ref __vitrina_value) => __vitrina_value,
+                _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
+            }
+        }
+        /// Returns a mutable reference to the payload of `ByName`, panicking on any other variant.
+        pub const fn unwrap_by_name_mut(&mut self,) -> &mut super::app::ByName {
+            match *self {
+                Self::ByName(ref mut __vitrina_value) => __vitrina_value,
+                _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
+            }
+        }
+        /// Returns the payload of `ByName`, or `Err(self)` on any other variant.
+        pub fn try_unwrap_by_name(self,) -> ::core::result::Result<super::app::ByName, Self> {
+            match self {
+                Self::ByName(__vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
+                __vitrina_other => ::core::result::Result::Err(__vitrina_other),
+            }
+        }
+        /// Returns a reference to the payload of `ByName`, or `Err(self)` on any other variant.
+        pub const fn try_unwrap_by_name_ref(&self,) -> ::core::result::Result< &super::app::ByName, &Self> {
+            match *self {
+                Self::ByName(ref __vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
+                _ => ::core::result::Result::Err(self),
+            }
+        }
+        /// Returns a mutable reference to the payload of `ByName`, or `Err(self)` on any other variant.
+        pub const fn try_unwrap_by_name_mut(
+            &mut self,
+        ) -> ::core::result::Result< &mut super::app::ByName, &mut Self> {
+            match *self {
+                Self::ByName(
+                    ref mut __vitrina_value
+                ) => ::core::result::Result::Ok(__vitrina_value),
+                _ => ::core::result::Result::Err(self),
+            }
+        }
+        const fn __vitrina_variant_name(&self) -> &'static ::core::primitive::str {
+            match *self {
+                Self::String(..) => "unexpected variant `String`",
+                Self::ByName(..) => "unexpected variant `ByName`",
+            }
+        }
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl ::vitrina::Viewable for Inner {
+        type View<'a> = &'a Self where Self: 'a;
+        type Ref<'a> = &'a Self where Self: 'a;
+        fn view(&self) -> <Self as ::vitrina::Viewable> ::View<'_> {
+            self
+        }
+        fn view_ref(&self) -> <Self as ::vitrina::Viewable> ::Ref<'_> {
+            self
+        }
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl ::vitrina::ViewableMut for Inner {
+        type ViewMut<'a> = &'a mut Self where Self: 'a;
+        type RefMut<'a> = &'a mut Self where Self: 'a;
+        fn view_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::ViewMut<'_> {
+            self
+        }
+        fn view_ref_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::RefMut<'_> {
+            self
+        }
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl ::vitrina::ConstViewable for Inner {
+        type Viewer = ::vitrina::RefViewer<Self> ;
+        const VIEWER: ::vitrina::RefViewer<Self> = ::vitrina::RefViewer::new();
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl ::vitrina::ConstViewableMut for Inner {
+        type ViewerMut = ::vitrina::RefMutViewer<Self> ;
+        const VIEWER_MUT: ::vitrina::RefMutViewer<Self> = ::vitrina::RefMutViewer::new();
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl ::vitrina::ConstOptionViewable for Inner {
+        type OptionViewer = ::vitrina::OptionRefViewer<Self> ;
+        const OPTION_VIEWER: ::vitrina::OptionRefViewer<Self> = ::vitrina::OptionRefViewer::new();
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl ::vitrina::ConstOptionViewableMut for Inner {
+        type OptionViewerMut = ::vitrina::OptionRefMutViewer<Self> ;
+        const OPTION_VIEWER_MUT: ::vitrina::OptionRefMutViewer<Self> = ::vitrina::OptionRefMutViewer::new();
+    }
+    #[derive(Debug, Clone)]
+    #[allow(clippy::large_enum_variant)]
+    pub enum Filter {
+        Int(::core::primitive::i32),
+        ByName(super::app::ByName),
+        IntList(::std::vec::Vec< ::core::primitive::i32>),
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl Filter {
+        /// Returns whether `self` is `Int`.
+        pub const fn is_int(&self,) -> ::core::primitive::bool {
+            ::core::matches!(self, Self::Int(..))
+        }
+        /// Returns the payload of `Int`, panicking on any other variant.
+        pub fn unwrap_int(self,) -> ::core::primitive::i32 {
+            match self {
+                Self::Int(__vitrina_value) => __vitrina_value,
+                ref __vitrina_other => ::core::panic!(
+                    "{}",
+                    Self::__vitrina_variant_name(__vitrina_other)
+                ),
+            }
+        }
+        /// Returns a reference to the payload of `Int`, panicking on any other variant.
+        pub const fn unwrap_int_ref(&self,) -> & ::core::primitive::i32 {
+            match *self {
+                Self::Int(ref __vitrina_value) => __vitrina_value,
+                _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
+            }
+        }
+        /// Returns a mutable reference to the payload of `Int`, panicking on any other variant.
+        pub const fn unwrap_int_mut(&mut self,) -> &mut ::core::primitive::i32 {
+            match *self {
+                Self::Int(ref mut __vitrina_value) => __vitrina_value,
+                _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
+            }
+        }
+        /// Returns the payload of `Int`, or `Err(self)` on any other variant.
+        pub fn try_unwrap_int(self,) -> ::core::result::Result< ::core::primitive::i32, Self> {
+            match self {
+                Self::Int(__vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
+                __vitrina_other => ::core::result::Result::Err(__vitrina_other),
+            }
+        }
+        /// Returns a reference to the payload of `Int`, or `Err(self)` on any other variant.
+        pub const fn try_unwrap_int_ref(&self,) -> ::core::result::Result< & ::core::primitive::i32, &Self> {
+            match *self {
+                Self::Int(ref __vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
+                _ => ::core::result::Result::Err(self),
+            }
+        }
+        /// Returns a mutable reference to the payload of `Int`, or `Err(self)` on any other variant.
+        pub const fn try_unwrap_int_mut(
+            &mut self,
+        ) -> ::core::result::Result< &mut ::core::primitive::i32, &mut Self> {
+            match *self {
+                Self::Int(ref mut __vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
+                _ => ::core::result::Result::Err(self),
+            }
+        }
+        /// Returns whether `self` is `ByName`.
+        pub const fn is_by_name(&self,) -> ::core::primitive::bool {
+            ::core::matches!(self, Self::ByName(..))
+        }
+        /// Returns the payload of `ByName`, panicking on any other variant.
+        pub fn unwrap_by_name(self,) -> super::app::ByName {
+            match self {
+                Self::ByName(__vitrina_value) => __vitrina_value,
+                ref __vitrina_other => ::core::panic!(
+                    "{}",
+                    Self::__vitrina_variant_name(__vitrina_other)
+                ),
+            }
+        }
+        /// Returns a reference to the payload of `ByName`, panicking on any other variant.
+        pub const fn unwrap_by_name_ref(&self,) -> &super::app::ByName {
+            match *self {
+                Self::ByName(ref __vitrina_value) => __vitrina_value,
+                _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
+            }
+        }
+        /// Returns a mutable reference to the payload of `ByName`, panicking on any other variant.
+        pub const fn unwrap_by_name_mut(&mut self,) -> &mut super::app::ByName {
+            match *self {
+                Self::ByName(ref mut __vitrina_value) => __vitrina_value,
+                _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
+            }
+        }
+        /// Returns the payload of `ByName`, or `Err(self)` on any other variant.
+        pub fn try_unwrap_by_name(self,) -> ::core::result::Result<super::app::ByName, Self> {
+            match self {
+                Self::ByName(__vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
+                __vitrina_other => ::core::result::Result::Err(__vitrina_other),
+            }
+        }
+        /// Returns a reference to the payload of `ByName`, or `Err(self)` on any other variant.
+        pub const fn try_unwrap_by_name_ref(&self,) -> ::core::result::Result< &super::app::ByName, &Self> {
+            match *self {
+                Self::ByName(ref __vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
+                _ => ::core::result::Result::Err(self),
+            }
+        }
+        /// Returns a mutable reference to the payload of `ByName`, or `Err(self)` on any other variant.
+        pub const fn try_unwrap_by_name_mut(
+            &mut self,
+        ) -> ::core::result::Result< &mut super::app::ByName, &mut Self> {
+            match *self {
+                Self::ByName(
+                    ref mut __vitrina_value
+                ) => ::core::result::Result::Ok(__vitrina_value),
+                _ => ::core::result::Result::Err(self),
+            }
+        }
+        /// Returns whether `self` is `IntList`.
+        pub const fn is_int_list(&self,) -> ::core::primitive::bool {
+            ::core::matches!(self, Self::IntList(..))
+        }
+        /// Returns the payload of `IntList`, panicking on any other variant.
+        pub fn unwrap_int_list(self,) -> ::std::vec::Vec< ::core::primitive::i32> {
+            match self {
+                Self::IntList(__vitrina_value) => __vitrina_value,
+                ref __vitrina_other => ::core::panic!(
+                    "{}",
+                    Self::__vitrina_variant_name(__vitrina_other)
+                ),
+            }
+        }
+        /// Returns a reference to the payload of `IntList`, panicking on any other variant.
+        pub const fn unwrap_int_list_ref(&self,) -> & ::std::vec::Vec< ::core::primitive::i32> {
+            match *self {
+                Self::IntList(ref __vitrina_value) => __vitrina_value,
+                _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
+            }
+        }
+        /// Returns a mutable reference to the payload of `IntList`, panicking on any other variant.
+        pub const fn unwrap_int_list_mut(
+            &mut self,
+        ) -> &mut ::std::vec::Vec< ::core::primitive::i32> {
+            match *self {
+                Self::IntList(ref mut __vitrina_value) => __vitrina_value,
+                _ => ::core::panic!("{}", Self::__vitrina_variant_name(self)),
+            }
+        }
+        /// Returns the payload of `IntList`, or `Err(self)` on any other variant.
+        pub fn try_unwrap_int_list(
+            self,
+        ) -> ::core::result::Result< ::std::vec::Vec< ::core::primitive::i32> , Self> {
+            match self {
+                Self::IntList(__vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
+                __vitrina_other => ::core::result::Result::Err(__vitrina_other),
+            }
+        }
+        /// Returns a reference to the payload of `IntList`, or `Err(self)` on any other variant.
+        pub const fn try_unwrap_int_list_ref(
+            &self,
+        ) -> ::core::result::Result< & ::std::vec::Vec< ::core::primitive::i32> , &Self> {
+            match *self {
+                Self::IntList(ref __vitrina_value) => ::core::result::Result::Ok(__vitrina_value),
+                _ => ::core::result::Result::Err(self),
+            }
+        }
+        /// Returns a mutable reference to the payload of `IntList`, or `Err(self)` on any other variant.
+        pub const fn try_unwrap_int_list_mut(
+            &mut self,
+        ) -> ::core::result::Result< &mut ::std::vec::Vec< ::core::primitive::i32> , &mut Self> {
+            match *self {
+                Self::IntList(
+                    ref mut __vitrina_value
+                ) => ::core::result::Result::Ok(__vitrina_value),
+                _ => ::core::result::Result::Err(self),
+            }
+        }
+        const fn __vitrina_variant_name(&self) -> &'static ::core::primitive::str {
+            match *self {
+                Self::Int(..) => "unexpected variant `Int`",
+                Self::ByName(..) => "unexpected variant `ByName`",
+                Self::IntList(..) => "unexpected variant `IntList`",
+            }
+        }
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl ::vitrina::Viewable for Filter {
+        type View<'a> = &'a Self where Self: 'a;
+        type Ref<'a> = &'a Self where Self: 'a;
+        fn view(&self) -> <Self as ::vitrina::Viewable> ::View<'_> {
+            self
+        }
+        fn view_ref(&self) -> <Self as ::vitrina::Viewable> ::Ref<'_> {
+            self
+        }
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl ::vitrina::ViewableMut for Filter {
+        type ViewMut<'a> = &'a mut Self where Self: 'a;
+        type RefMut<'a> = &'a mut Self where Self: 'a;
+        fn view_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::ViewMut<'_> {
+            self
+        }
+        fn view_ref_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::RefMut<'_> {
+            self
+        }
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl ::vitrina::ConstViewable for Filter {
+        type Viewer = ::vitrina::RefViewer<Self> ;
+        const VIEWER: ::vitrina::RefViewer<Self> = ::vitrina::RefViewer::new();
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl ::vitrina::ConstViewableMut for Filter {
+        type ViewerMut = ::vitrina::RefMutViewer<Self> ;
+        const VIEWER_MUT: ::vitrina::RefMutViewer<Self> = ::vitrina::RefMutViewer::new();
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl ::vitrina::ConstOptionViewable for Filter {
+        type OptionViewer = ::vitrina::OptionRefViewer<Self> ;
+        const OPTION_VIEWER: ::vitrina::OptionRefViewer<Self> = ::vitrina::OptionRefViewer::new();
+    }
+    #[allow(clippy::large_enum_variant)]
+    impl ::vitrina::ConstOptionViewableMut for Filter {
+        type OptionViewerMut = ::vitrina::OptionRefMutViewer<Self> ;
+        const OPTION_VIEWER_MUT: ::vitrina::OptionRefMutViewer<Self> = ::vitrina::OptionRefMutViewer::new();
+    }
+    #[derive(Debug, Clone)]
+    pub struct Search {
+        filter: super::app::Filter,
+        limit: ::core::option::Option<super::app::Filter> ,
+        sizes: super::app::Filter,
+        inner: ::std::vec::Vec<super::app::Inner> ,
+    }
+    impl Search {
+        #[inline(always)]
+        #[allow(clippy::new_without_default)]
+        fn __vitrina_ctor_0_0() -> super::app::Filter {
+            super::app::Filter::ByName(
+                super::app::ByName::new(< ::packvec::Utf8Bytes> ::from_static("a"))
+            )
+        }
+        #[inline(always)]
+        #[allow(clippy::new_without_default)]
+        fn __vitrina_ctor_0_1() -> ::core::option::Option<super::app::Filter> {
+            ::core::option::Option::Some(super::app::Filter::Int(5i32))
+        }
+        #[inline(always)]
+        #[allow(clippy::new_without_default)]
+        fn __vitrina_ctor_0_2() -> super::app::Filter {
+            super::app::Filter::IntList(::std::vec![1i32, 2i32])
+        }
+        #[inline(always)]
+        #[allow(clippy::new_without_default)]
+        fn __vitrina_ctor_0_3() -> ::std::vec::Vec<super::app::Inner> {
+            ::std::vec![super::app::Inner::String(< ::packvec::Utf8Bytes> ::from_static("b"))]
+        }
+        /// Creates a new `Search`.
+        ///
+        /// Parameters follow the field order of the schema; reordering fields of the same Rust type changes the argument order without a compile error.
+        ///
+        /// Not `const`, because the default of `sizes` is not `const`.
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Self {
+            Self {
+                filter: Self::__vitrina_ctor_0_0(),
+                limit: Self::__vitrina_ctor_0_1(),
+                sizes: Self::__vitrina_ctor_0_2(),
+                inner: Self::__vitrina_ctor_0_3(),
+            }
+        }
+        /// Returns a reference to `filter`.
+        pub const fn filter(&self,) -> &super::app::Filter {
+            &self.filter
+        }
+        /// Returns a mutable reference to `filter`.
+        pub const fn filter_mut(&mut self,) -> &mut super::app::Filter {
+            &mut self.filter
+        }
+        /// Returns a reference to `filter`.
+        pub const fn filter_ref(&self,) -> &super::app::Filter {
+            &self.filter
+        }
+        /// Returns a mutable reference to `filter`.
+        pub const fn filter_ref_mut(&mut self,) -> &mut super::app::Filter {
+            &mut self.filter
+        }
+        /// Returns `filter` by value, consuming `self`.
+        pub fn into_filter(self,) -> super::app::Filter {
+            self.filter
+        }
+        /// Sets `filter`.
+        pub fn set_filter(&mut self, __vitrina_value: super::app::Filter) -> &mut Self {
+            self.filter = __vitrina_value;
+            self
+        }
+        /// Sets `filter` and returns `self`.
+        #[must_use]
+        pub fn with_filter(mut self, __vitrina_value: super::app::Filter) -> Self {
+            self.filter = __vitrina_value;
+            self
+        }
+        /// Updates `filter` in place with `f`.
+        pub fn update_filter(
+            &mut self,
+            __vitrina_f: impl ::core::ops::FnOnce(&mut super::app::Filter)
+        ) -> &mut Self {
+            __vitrina_f(&mut self.filter);
+            self
+        }
+        /// Returns `limit` as an `Option` of a reference.
+        pub const fn limit(&self,) -> ::core::option::Option< &super::app::Filter> {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Filter> >();
+            ::core::option::Option::as_ref(&self.limit)
+        }
+        /// Returns `limit` as an `Option` of a mutable reference.
+        pub const fn limit_mut(&mut self,) -> ::core::option::Option< &mut super::app::Filter> {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Filter> >();
+            ::core::option::Option::as_mut(&mut self.limit)
+        }
+        /// Returns `limit` as an `Option` of a reference.
+        pub const fn limit_ref(&self,) -> ::core::option::Option< &super::app::Filter> {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Filter> >();
+            ::core::option::Option::as_ref(&self.limit)
+        }
+        /// Returns `limit` as an `Option` of a mutable reference.
+        pub const fn limit_ref_mut(&mut self,) -> ::core::option::Option< &mut super::app::Filter> {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Filter> >();
+            ::core::option::Option::as_mut(&mut self.limit)
+        }
+        /// Returns `limit` by value, consuming `self`.
+        pub fn into_limit(self,) -> ::core::option::Option<super::app::Filter> {
+            self.limit
+        }
+        /// Sets `limit`.
+        pub fn set_limit(&mut self, __vitrina_value: super::app::Filter) -> &mut Self {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Filter> >();
+            self.limit = ::core::option::Option::Some(__vitrina_value);
+            self
+        }
+        /// Sets `limit` and returns `self`.
+        #[must_use]
+        pub fn with_limit(mut self, __vitrina_value: super::app::Filter) -> Self {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Filter> >();
+            self.limit = ::core::option::Option::Some(__vitrina_value);
+            self
+        }
+        /// Clears `limit`.
+        pub fn clear_limit(&mut self,) -> &mut Self {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Filter> >();
+            self.limit = ::core::option::Option::None;
+            self
+        }
+        /// Updates `limit` in place with `f`.
+        pub fn update_limit(
+            &mut self,
+            __vitrina_f: impl ::core::ops::FnOnce(&mut ::core::option::Option<super::app::Filter>)
+        ) -> &mut Self {
+            __vitrina_f(&mut self.limit);
+            self
+        }
+        /// Sets `limit` to `value` (or `None` to clear it).
+        pub fn maybe_set_limit(
+            &mut self,
+            __vitrina_value: ::core::option::Option<super::app::Filter>
+        ) -> &mut Self {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Filter> >();
+            self.limit = __vitrina_value;
+            self
+        }
+        /// Sets `limit` to `value` (or `None` to clear it) and returns `self`.
+        #[must_use]
+        pub fn maybe_with_limit(
+            mut self,
+            __vitrina_value: ::core::option::Option<super::app::Filter>
+        ) -> Self {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Filter> >();
+            self.limit = __vitrina_value;
+            self
+        }
+        /// Clears `limit` and returns `self`.
+        #[must_use]
+        pub fn without_limit(mut self,) -> Self {
+            ::vitrina::__private::__assert_optional:: < ::core::option::Option<super::app::Filter> >();
+            self.limit = ::core::option::Option::None;
+            self
+        }
+        /// Takes `limit` out, leaving its default value.
+        pub fn take_limit(&mut self,) -> ::core::option::Option<super::app::Filter> {
+            ::core::mem::take(&mut self.limit)
+        }
+        /// Returns a reference to `sizes`.
+        pub const fn sizes(&self,) -> &super::app::Filter {
+            &self.sizes
+        }
+        /// Returns a mutable reference to `sizes`.
+        pub const fn sizes_mut(&mut self,) -> &mut super::app::Filter {
+            &mut self.sizes
+        }
+        /// Returns a reference to `sizes`.
+        pub const fn sizes_ref(&self,) -> &super::app::Filter {
+            &self.sizes
+        }
+        /// Returns a mutable reference to `sizes`.
+        pub const fn sizes_ref_mut(&mut self,) -> &mut super::app::Filter {
+            &mut self.sizes
+        }
+        /// Returns `sizes` by value, consuming `self`.
+        pub fn into_sizes(self,) -> super::app::Filter {
+            self.sizes
+        }
+        /// Sets `sizes`.
+        pub fn set_sizes(&mut self, __vitrina_value: super::app::Filter) -> &mut Self {
+            self.sizes = __vitrina_value;
+            self
+        }
+        /// Sets `sizes` and returns `self`.
+        #[must_use]
+        pub fn with_sizes(mut self, __vitrina_value: super::app::Filter) -> Self {
+            self.sizes = __vitrina_value;
+            self
+        }
+        /// Updates `sizes` in place with `f`.
+        pub fn update_sizes(
+            &mut self,
+            __vitrina_f: impl ::core::ops::FnOnce(&mut super::app::Filter)
+        ) -> &mut Self {
+            __vitrina_f(&mut self.sizes);
+            self
+        }
+        /// Returns the pinned view of `inner`.
+        pub const fn inner(&self,) -> &[super::app::Inner] {
+            ::std::vec::Vec::as_slice(&self.inner)
+        }
+        /// Returns the pinned mutable view of `inner`.
+        pub const fn inner_mut(&mut self,) -> &mut [super::app::Inner] {
+            ::std::vec::Vec::as_mut_slice(&mut self.inner)
+        }
+        /// Returns a reference to `inner`.
+        pub const fn inner_ref(&self,) -> & ::std::vec::Vec<super::app::Inner> {
+            &self.inner
+        }
+        /// Returns a mutable reference to `inner`.
+        pub const fn inner_ref_mut(&mut self,) -> &mut ::std::vec::Vec<super::app::Inner> {
+            &mut self.inner
+        }
+        /// Returns `inner` by value, consuming `self`.
+        pub fn into_inner(self,) -> ::std::vec::Vec<super::app::Inner> {
+            self.inner
+        }
+        /// Sets `inner`.
+        pub fn set_inner(
+            &mut self,
+            __vitrina_value: ::std::vec::Vec<super::app::Inner>
+        ) -> &mut Self {
+            self.inner = __vitrina_value;
+            self
+        }
+        /// Sets `inner` and returns `self`.
+        #[must_use]
+        pub fn with_inner(mut self, __vitrina_value: ::std::vec::Vec<super::app::Inner>) -> Self {
+            self.inner = __vitrina_value;
+            self
+        }
+        /// Clears `inner`.
+        pub fn clear_inner(&mut self,) -> &mut Self {
+            < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::truncate(
+                &mut self.inner,
+                0
+            );
+            self
+        }
+        /// Updates `inner` in place with `f`.
+        pub fn update_inner(
+            &mut self,
+            __vitrina_f: impl ::core::ops::FnOnce(&mut ::std::vec::Vec<super::app::Inner>)
+        ) -> &mut Self {
+            __vitrina_f(&mut self.inner);
+            self
+        }
+        /// Clears `inner` and returns `self`.
+        #[must_use]
+        pub fn without_inner(mut self,) -> Self {
+            < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::truncate(
+                &mut self.inner,
+                0
+            );
+            self
+        }
+        /// Takes `inner` out, leaving its default value.
+        pub fn take_inner(&mut self,) -> ::std::vec::Vec<super::app::Inner> {
+            ::core::mem::take(&mut self.inner)
+        }
+        /// Returns the number of items in `inner`.
+        pub fn inner_len(&self,) -> ::core::primitive::usize {
+            <[
+                super::app::Inner
+            ]> ::len(
+                < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::as_slice(
+                    &self.inner
+                )
+            )
+        }
+        /// Returns whether `inner` is empty.
+        pub fn inner_is_empty(&self,) -> ::core::primitive::bool {
+            <[
+                super::app::Inner
+            ]> ::is_empty(
+                < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::as_slice(
+                    &self.inner
+                )
+            )
+        }
+        /// Returns the item of `inner` at `index`, if any.
+        pub fn inner_at(
+            &self,
+            __vitrina_index: ::core::primitive::usize
+        ) -> ::core::option::Option< &super::app::Inner> {
+            <[
+                super::app::Inner
+            ]> ::get(
+                < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::as_slice(
+                    &self.inner
+                ),
+                __vitrina_index
+            )
+        }
+        /// Returns the item of `inner` at `index`, mutably, if any.
+        pub fn inner_at_mut(
+            &mut self,
+            __vitrina_index: ::core::primitive::usize
+        ) -> ::core::option::Option< &mut super::app::Inner> {
+            <[
+                super::app::Inner
+            ]> ::get_mut(
+                < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::as_mut_slice(
+                    &mut self.inner
+                ),
+                __vitrina_index
+            )
+        }
+        /// Returns whether `inner` contains `value`.
+        pub fn inner_contains<__VitrinaI>(
+            &self,
+            __vitrina_value: &__VitrinaI
+        ) -> ::core::primitive::bool
+        where
+            ::std::vec::Vec<super::app::Inner> : ::vitrina::__private::SequenceContains<__VitrinaI> {
+            < ::std::vec::Vec<super::app::Inner> as ::vitrina::__private::SequenceContains<__VitrinaI>> ::contains(
+                &self.inner,
+                __vitrina_value,
+            )
+        }
+        /// Returns an iterator over the items of `inner`.
+        pub fn inner_iter(&self,) -> ::core::slice::Iter<'_, super::app::Inner> {
+            <[
+                super::app::Inner
+            ]> ::iter(
+                < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::as_slice(
+                    &self.inner
+                )
+            )
+        }
+        /// Returns a mutable iterator over the items of `inner`.
+        pub fn inner_iter_mut(&mut self,) -> ::core::slice::IterMut<'_, super::app::Inner> {
+            <[
+                super::app::Inner
+            ]> ::iter_mut(
+                < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::as_mut_slice(
+                    &mut self.inner
+                )
+            )
+        }
+        /// Appends `value` to `inner`.
+        pub fn inner_push(&mut self, __vitrina_value: super::app::Inner) -> &mut Self {
+            < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::push(
+                &mut self.inner,
+                __vitrina_value
+            );
+            self
+        }
+        /// Appends every item of `iter` to `inner`.
+        pub fn inner_extend(
+            &mut self,
+            __vitrina_iter: impl ::core::iter::IntoIterator<Item = super::app::Inner>
+        ) -> &mut Self {
+            < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::extend_from(
+                &mut self.inner,
+                __vitrina_iter
+            );
+            self
+        }
+        /// Inserts `value` into `inner` at `index`.
+        pub fn inner_insert(
+            &mut self,
+            __vitrina_index: ::core::primitive::usize,
+            __vitrina_value: super::app::Inner
+        ) -> &mut Self {
+            < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::insert(
+                &mut self.inner,
+                __vitrina_index,
+                __vitrina_value
+            );
+            self
+        }
+        /// Removes and returns the item of `inner` at `index`.
+        pub fn inner_remove(
+            &mut self,
+            __vitrina_index: ::core::primitive::usize
+        ) -> super::app::Inner {
+            < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::remove(
+                &mut self.inner,
+                __vitrina_index
+            )
+        }
+        /// Removes and returns the last item of `inner`, if any.
+        pub fn inner_pop(&mut self,) -> ::core::option::Option<super::app::Inner> {
+            < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::pop(&mut self.inner)
+        }
+        /// Keeps only the items of `inner` for which `f` returns `true`.
+        pub fn inner_retain(
+            &mut self,
+            __vitrina_f: impl ::core::ops::FnMut(&super::app::Inner) -> ::core::primitive::bool
+        ) -> &mut Self {
+            < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::retain(
+                &mut self.inner,
+                __vitrina_f
+            );
+            self
+        }
+        /// Shortens `inner` to at most `len` items.
+        pub fn inner_truncate(&mut self, __vitrina_len: ::core::primitive::usize) -> &mut Self {
+            < ::std::vec::Vec<super::app::Inner> as ::vitrina::Sequence> ::truncate(
+                &mut self.inner,
+                __vitrina_len
+            );
+            self
+        }
+    }
+    impl ::vitrina::Viewable for Search {
+        type View<'a> = &'a Self where Self: 'a;
+        type Ref<'a> = &'a Self where Self: 'a;
+        fn view(&self) -> <Self as ::vitrina::Viewable> ::View<'_> {
+            self
+        }
+        fn view_ref(&self) -> <Self as ::vitrina::Viewable> ::Ref<'_> {
+            self
+        }
+    }
+    impl ::vitrina::ViewableMut for Search {
+        type ViewMut<'a> = &'a mut Self where Self: 'a;
+        type RefMut<'a> = &'a mut Self where Self: 'a;
+        fn view_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::ViewMut<'_> {
+            self
+        }
+        fn view_ref_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::RefMut<'_> {
+            self
+        }
+    }
+    impl ::vitrina::ConstViewable for Search {
+        type Viewer = ::vitrina::RefViewer<Self> ;
+        const VIEWER: ::vitrina::RefViewer<Self> = ::vitrina::RefViewer::new();
+    }
+    impl ::vitrina::ConstViewableMut for Search {
+        type ViewerMut = ::vitrina::RefMutViewer<Self> ;
+        const VIEWER_MUT: ::vitrina::RefMutViewer<Self> = ::vitrina::RefMutViewer::new();
+    }
+    impl ::vitrina::ConstOptionViewable for Search {
+        type OptionViewer = ::vitrina::OptionRefViewer<Self> ;
+        const OPTION_VIEWER: ::vitrina::OptionRefViewer<Self> = ::vitrina::OptionRefViewer::new();
+    }
+    impl ::vitrina::ConstOptionViewableMut for Search {
+        type OptionViewerMut = ::vitrina::OptionRefMutViewer<Self> ;
+        const OPTION_VIEWER_MUT: ::vitrina::OptionRefMutViewer<Self> = ::vitrina::OptionRefMutViewer::new();
+    }
+    #[derive(Debug, Clone)]
+    pub struct Found {
+        hit: super::app::SearchResult,
+    }
+    impl Found {
+        #[inline(always)]
+        #[allow(clippy::new_without_default)]
+        const fn __vitrina_ctor_0_0() -> super::app::SearchResult {
+            super::app::SearchResult::User(
+                super::app::User::new(< ::packvec::Utf8Bytes> ::from_static("someone"))
+            )
+        }
+        /// Creates a new `Found`.
+        ///
+        /// Parameters follow the field order of the schema; reordering fields of the same Rust type changes the argument order without a compile error.
+        #[allow(clippy::new_without_default)]
+        pub const fn new() -> Self {
+            Self { hit: Self::__vitrina_ctor_0_0(), }
+        }
+        /// Returns a reference to `hit`.
+        pub const fn hit(&self,) -> &super::app::SearchResult {
+            &self.hit
+        }
+        /// Returns a mutable reference to `hit`.
+        pub const fn hit_mut(&mut self,) -> &mut super::app::SearchResult {
+            &mut self.hit
+        }
+        /// Returns a reference to `hit`.
+        pub const fn hit_ref(&self,) -> &super::app::SearchResult {
+            &self.hit
+        }
+        /// Returns a mutable reference to `hit`.
+        pub const fn hit_ref_mut(&mut self,) -> &mut super::app::SearchResult {
+            &mut self.hit
+        }
+        /// Returns `hit` by value, consuming `self`.
+        pub fn into_hit(self,) -> super::app::SearchResult {
+            self.hit
+        }
+        /// Sets `hit`.
+        pub fn set_hit(&mut self, __vitrina_value: super::app::SearchResult) -> &mut Self {
+            self.hit = __vitrina_value;
+            self
+        }
+        /// Sets `hit` and returns `self`.
+        #[must_use]
+        pub fn with_hit(mut self, __vitrina_value: super::app::SearchResult) -> Self {
+            self.hit = __vitrina_value;
+            self
+        }
+        /// Updates `hit` in place with `f`.
+        pub fn update_hit(
+            &mut self,
+            __vitrina_f: impl ::core::ops::FnOnce(&mut super::app::SearchResult)
+        ) -> &mut Self {
+            __vitrina_f(&mut self.hit);
+            self
+        }
+    }
+    impl ::vitrina::Viewable for Found {
+        type View<'a> = &'a Self where Self: 'a;
+        type Ref<'a> = &'a Self where Self: 'a;
+        fn view(&self) -> <Self as ::vitrina::Viewable> ::View<'_> {
+            self
+        }
+        fn view_ref(&self) -> <Self as ::vitrina::Viewable> ::Ref<'_> {
+            self
+        }
+    }
+    impl ::vitrina::ViewableMut for Found {
+        type ViewMut<'a> = &'a mut Self where Self: 'a;
+        type RefMut<'a> = &'a mut Self where Self: 'a;
+        fn view_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::ViewMut<'_> {
+            self
+        }
+        fn view_ref_mut(&mut self) -> <Self as ::vitrina::ViewableMut> ::RefMut<'_> {
+            self
+        }
+    }
+    impl ::vitrina::ConstViewable for Found {
+        type Viewer = ::vitrina::RefViewer<Self> ;
+        const VIEWER: ::vitrina::RefViewer<Self> = ::vitrina::RefViewer::new();
+    }
+    impl ::vitrina::ConstViewableMut for Found {
+        type ViewerMut = ::vitrina::RefMutViewer<Self> ;
+        const VIEWER_MUT: ::vitrina::RefMutViewer<Self> = ::vitrina::RefMutViewer::new();
+    }
+    impl ::vitrina::ConstOptionViewable for Found {
+        type OptionViewer = ::vitrina::OptionRefViewer<Self> ;
+        const OPTION_VIEWER: ::vitrina::OptionRefViewer<Self> = ::vitrina::OptionRefViewer::new();
+    }
+    impl ::vitrina::ConstOptionViewableMut for Found {
+        type OptionViewerMut = ::vitrina::OptionRefMutViewer<Self> ;
+        const OPTION_VIEWER_MUT: ::vitrina::OptionRefMutViewer<Self> = ::vitrina::OptionRefMutViewer::new();
+    }
 }
