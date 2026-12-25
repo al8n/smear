@@ -518,6 +518,12 @@ fn owners(model: &Model, count: u32) -> Vec<Location> {
   let mut owner: Vec<Option<Location>> = vec![None; count as usize];
   for def in model.defs() {
     let definition = model.def(def);
+    if let Some(constant) = definition.constant() {
+      own(model, &mut owner, constant.value(), definition.location());
+    }
+    if let Some(default) = definition.default() {
+      own(model, &mut owner, default, definition.location());
+    }
     for &application in definition.applications() {
       own_arguments(model, &mut owner, application);
     }

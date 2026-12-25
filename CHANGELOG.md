@@ -4,6 +4,14 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: GraphQLx constants and constant expressions analysis.
+  - **Constants:** `DefKind::Constant`, `Def::constant()` (`Constant`), `Site::ConstantType`,
+    `Site::ConstantValue`, `Expr::Constant(ConstantUse)`, and `Value::expr()`. Constants share the
+    type namespace (visible through `use`, aliases, globs, and cross-package paths), are refused in
+    type positions, match value positions by exact value (with `Options::rounded_float_constants`
+    opting into rounding float constants while keeping integers exact), copy structural aggregates
+    while sharing integer magnitude storage, and detect dependency cycles (including through omitted
+    input-object defaults) and names shared with an enum's value.
 - `smear-compiler`: GraphQLx type aliases analysis.
   - **Model and visitor:** `DefKind::Alias`, `Def::aliased()`, `TypeExprKind::Alias(AliasTypeExpr)`
     (`def()` and `args()`), and `Site::AliasedType`. `TypeExpr::ty()` holds the fully expanded

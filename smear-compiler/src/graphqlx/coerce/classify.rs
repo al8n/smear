@@ -62,6 +62,13 @@ pub(super) struct GivenField {
   pub(super) alone: bool,
 }
 
+impl GivenField {
+  /// Whether it may be refused a `null`: its value is asked whether it is one.
+  const fn asks(self) -> bool {
+    self.non_null || self.alone
+  }
+}
+
 /// What a node is made against a type, told by the node's syntactic kind and the type, and by the
 /// walk's definition for a type that names type parameters.
 #[derive(Clone, Copy)]
@@ -172,6 +179,42 @@ impl Coercion<'_, '_, '_> {
         .is_some_and(|constant: DefId| self.constant_is_null(constant)),
       _ => false,
     })
+  }
+
+  /// The constant whose value [`reads_as_null`](Self::reads_as_null) reads for the node of `at`:
+  /// the node is a path; its type is closed, or there is none; the name is found, and is not
+  /// ambiguous; and it does not collide with a value of the enum expected.
+  fn names_for_null(&mut self, at: At) -> Result<Option<DefId>, Stop> {
+    let RawKind::Path(row) = self.kind(at.node) else {
+      return Ok(None);
+    };
+    if at.ty.is_some_and(|ty: TyId| !self.builder.ty_closed(ty)) {
+      return Ok(None);
+    }
+    let Some(tree) = self.raw_tree(at.read) else {
+      return Ok(None);
+    };
+    let ConstantLookup::Found(constant) = self.lookup_constant(row, tree) else {
+      return Ok(None);
+    };
+    if let Some(ty) = at.ty
+      && self.collision(row, ty, constant)?.is_some()
+    {
+      return Ok(None);
+    }
+    Ok(Some(constant))
+  }
+
+  /// The constant [`classify`](Self::classify) asks whether it is `null` for the node of `at`: the
+  /// one [`reads_as_null`](Self::reads_as_null) reads, when the node stands for a field that is
+  /// non-null or alone, or under a type written with `!`, which is when
+  /// [`forbidden`](Self::forbidden) asks. Its value must be known first.
+  pub(super) fn asked_for_null(&mut self, at: At) -> Result<Option<DefId>, Stop> {
+    match at.forbid {
+      Forbid::Field(field) if field.asks() => self.names_for_null(at),
+      Forbid::NonNull => self.names_for_null(at),
+      Forbid::Field(_) | Forbid::Nothing => Ok(None),
+    }
   }
 
   /// What `kind`, of a tree that leans on types' defaults when `leans`, is made against `ty`, no
@@ -308,3 +351,5 @@ impl Coercion<'_, '_, '_> {
   }
 }
 
+#[cfg(test)]
+mod tests;
