@@ -4,6 +4,9 @@
 /// and its answer.
 const INVITATION: u64 = 17;
 
+/// The length of `0\r\n\r\n`, which ends a stream whatever the mark says.
+const LAST_CHUNK: u64 = 5;
+
 /// What the checks remember.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Records {

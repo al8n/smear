@@ -68,6 +68,11 @@ impl fmt::Write for Scratch {
   }
 }
 
+/// Said in the place of a result that is longer than a response may be.
+pub(crate) const RESPONSE_TOO_LARGE: &str = "response too large";
+/// Said in the place of a result that has no JSON form.
+pub(crate) const RESPONSE_UNWRITABLE: &str = "response could not be written";
+
 /// `{"errors":[{"message":…}]}`: what this server itself has to say about a request, in the shape
 /// of any other request error.
 pub(crate) fn message(text: &str) -> Vec<u8> {

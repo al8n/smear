@@ -38,6 +38,21 @@ struct Offered {
   has_errors: bool,
 }
 
+/// One output of an operation, whose result is in the scratch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Offer {
+  /// A result. More may follow.
+  Next(Written),
+  /// There are no more results. The operation has ended.
+  Complete,
+  /// The operation's source failed, with these errors. The operation has ended.
+  Failed {
+    written: Written,
+    /// Whether the source had opened before it failed.
+    opened: bool,
+  },
+}
+
   /// Makes the operation of `request` ready to open, or answers the request.
   ///
   /// The binding takes it as given that the operation, the principal, the request and the transport
@@ -236,6 +251,67 @@ struct Offered {
     }
   }
 
+  /// Takes one output from the session, if one is ready, and writes its result into the scratch.
+  fn next_output(&mut self) -> Option<Offered> {
+    let phase = &self.phase;
+    let outliving = self.outliving.as_ref();
+    let mut offered = None;
+    let scratch = &mut self.scratch;
+    self.ops.poll_output(
+      &mut |op, output: Output<'_, Bytes, A::Space, RequestContext<A>>| {
+        let opened = phase.opened(op);
+        let id = opened.and_then(|opened| opened.id);
+        let has_errors = match &output {
+          Output::Next(next) => next.response().errors().next().is_some(),
+          _ => false,
+        };
+        let output = match output {
+          // Nobody reads this one, so it is not written, and no limit is hit over it.
+          Output::Next(_) if outliving.is_some_and(|outliving| outliving.has(op)) => {
+            Offer::Next(Written::Whole)
+          }
+          Output::Next(next) => Offer::Next(scratch.fill_in(id.map(Message::Next), |out| {
+            write_response_with(out, next.response(), next.source(), |value, json| {
+              next.space().write_leaf(value, json)
+            })
+          })),
+          Output::Failed(failed) => {
+            // A source that had opened broke an operation. One that had not is a result like any
+            // other.
+            let told = |id| {
+              if failed.source_opened() {
+                Message::Error(id)
+              } else {
+                Message::Next(id)
+              }
+            };
+            Offer::Failed {
+              written: scratch.fill_in(id.map(told), |out| {
+                // It is the query of a request that was decoded from UTF-8.
+                let document = opened
+                  .and_then(|opened| core::str::from_utf8(&opened.run.source).ok())
+                  .unwrap_or_default();
+                write_request_error_result_with(out, failed.errors(), document, |value, json| {
+                  failed.space().write_leaf(value, json)
+                })
+              }),
+              opened: failed.source_opened(),
+            }
+          }
+          // The session has no output beside these three.
+          _ => Offer::Complete,
+        };
+        offered = Some(Offered {
+          op,
+          output,
+          has_errors,
+        });
+        Flow::Pause
+      },
+    );
+    offered
+  }
+
   /// Answers a refused request with the session's or the binding's errors, whose places point into
   /// `source`.
   fn refuse(&mut self, outcome: Outcome, errors: &RequestErrorResult<A::Value>, source: &Bytes) {
@@ -405,6 +481,24 @@ struct Offered {
       }
     }
     self.hand_on_demands();
+  }
+
+  /// Asks for the next event of each source that may give one: its operation still runs, and there
+  /// is room for the event's result. So a client that reads slowly holds back the source it reads.
+  fn hand_on_demands(&mut self) {
+    let phase = &self.phase;
+    self.demands.retain(|op| phase.opened(*op).is_some());
+    while self.tx.under_high_water()
+      && let Some(op) = self.demands.pop_front()
+    {
+      self.actions.push_back(Action::SourceDemand { op });
+    }
+  }
+
+  /// Forgets that the source of `op` was to be asked for an event: it has given one unasked, or it
+  /// has ended.
+  pub(crate) fn withdraw_demand(&mut self, op: OpId) {
+    self.demands.retain(|waiting| *waiting != op);
   }
 
   /// Raises an event for an answer to `op`, unless that operation runs.

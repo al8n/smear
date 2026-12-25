@@ -4,6 +4,13 @@ use std::sync::Arc;
 use ::fulmar::proto::h1::{Item, Version};
 
 use super::{BodySide, Content, Exchange};
+use crate::{
+  RequestHead, ResponseMedia,
+  app::tests::MockApp,
+  fulmar::respond::H1,
+  http::{decide::Asks, negotiate::Media, status::ReplyHead},
+};
+
 /// Reads the head of `request`, and what h1-proto says of its content right after: the octets it
 /// announces, and whether the request ends there.
 fn read(request: &str) -> (Content, Option<u64>, bool) {

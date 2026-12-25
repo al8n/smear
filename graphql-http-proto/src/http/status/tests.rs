@@ -1,4 +1,11 @@
 use super::{Outcome, Status, of_outcome};
+use crate::{ResponseMedia, http::negotiate::Media};
+
+const JSON: Media = Media::Json(ResponseMedia::Json);
+const GRAPHQL: Media = Media::Json(ResponseMedia::GraphqlResponseJson);
+const EXACT: Media = Media::EventStream { exact: true };
+const LOOSE: Media = Media::EventStream { exact: false };
+
 /// The code of each cell, and what its body is written as, under one media type.
 fn cells(media: Media) -> [(u16, Option<Media>); 8] {
   [

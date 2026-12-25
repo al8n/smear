@@ -18,4 +18,5 @@ mod refused;
 mod reply;
 mod rest;
 mod shutdown;
+mod stream;
 mod timers;
