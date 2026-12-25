@@ -53,3 +53,35 @@ fn an_object_of_two_instantiations_is_called_by_the_trait() {
   assert_eq!(lent.n(), Some(2));
 }
 
+#[test]
+fn each_instantiation_has_its_own_enum() {
+  let twice = || Twice::new().with_n(2);
+  let board = Board::new()
+    .with_one(CountIntValue::Twice(twice()))
+    .with_other(CountIntNonNullValue::Twice(twice()))
+    .with_both(BothIdValue::Label(Label::new().with_n(3)))
+    .with_edge(UserEdge::new(user("b")).into_value());
+  let one = board.one().expect("one");
+  assert_eq!(Count::<Option<i32>>::n(one), Some(2));
+  let other = board.other().expect("the other");
+  assert_eq!(Count::<i32>::n(other), Some(2));
+  let both = board.both().expect("both");
+  assert_eq!(Count::<Option<Utf8Bytes>>::n(both), Some(3));
+  let edge: &EdgeUserValue = board.edge().expect("an edge");
+  assert_eq!(node(edge).id(), "b");
+  assert_eq!(edge.clone().unwrap_user_edge().node().id(), "b");
+}
+
+#[test]
+fn an_object_holds_the_enum_that_it_is_a_variant_of() {
+  let link = |v, next: Option<Chain>| {
+    let next = next.map(|next| Box::new(LinkIntValue::Chain(next)));
+    Chain::new().with_v(v).maybe_with_next(next)
+  };
+  let chain = link(1, Some(link(2, Some(link(3, None)))));
+  let printed = format!("{chain:?}");
+  for v in ["Some(1)", "Some(2)", "Some(3)"] {
+    assert!(printed.contains(v), "{printed}");
+  }
+}
+

@@ -239,7 +239,7 @@ pub(crate) struct Claims {
   /// interface's are its value enum's.
   methods: BTreeMap<DefId, BTreeMap<String, Location>>,
   /// The variants of each interface's value enum, in the implementors' order.
-  values: BTreeMap<DefId, Vec<VariantPlan>>,
+  values: BTreeMap<(DefId, u32), Vec<VariantPlan>>,
   /// The variant of each member of a union, but for one whose name an earlier one has.
   unions: BTreeMap<TypeExprId, VariantPlan>,
 }
@@ -293,9 +293,11 @@ impl Claims {
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
           claims.claim_unit_enum(&mut gen_cx, def_id, members);
         }
-        Disposition::Emit(Kind::Interface) if tables.interfaces().has_value(def_id) => {
+        Disposition::Emit(Kind::Interface) => {
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
-          claims.claim_value(&mut gen_cx, def_id);
+          for (at, instance) in tables.interfaces().enums(def_id) {
+            claims.claim_value(&mut gen_cx, (def_id, at), &instance.implementors);
+          }
         }
         Disposition::Emit(Kind::Union) => {
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
@@ -324,9 +326,10 @@ impl Claims {
     self.methods.get(&def)?.get(name).copied()
   }
 
-  /// The variants of the interface `def`'s value enum, in the implementors' order.
-  pub(crate) fn value_variants(&self, def: DefId) -> &[VariantPlan] {
-    self.values.get(&def).map_or(&[], Vec::as_slice)
+  /// The variants of the value enum of the instance `at` of the interface `def`, in the implementors'
+  /// order.
+  pub(crate) fn value_variants(&self, def: DefId, at: u32) -> &[VariantPlan] {
+    self.values.get(&(def, at)).map_or(&[], Vec::as_slice)
   }
 
   /// The variant of `member`, a union's; `None` when its name is an earlier one's too, so that only a
@@ -510,19 +513,22 @@ impl Claims {
       variants.push((member_id, (member.location(), member.name(), ident)));
     }
     let (ids, variants): (Vec<MemberId>, Vec<_>) = variants.into_iter().unzip();
-    let plans = self.claim_variants(cx, def_id, &variants);
+    let plans = self.claim_variants(cx, (def_id, 0), &variants);
     self.variants.extend(ids.into_iter().zip(plans));
   }
 
-  /// Claims method names for the value enum of the interface `def_id`, whose variants stand at the
-  /// implementors' entries.
-  fn claim_value(&mut self, cx: &mut GenCx<'_, '_>, def_id: DefId) {
+  /// Claims method names for the value enum `of`, an interface's at one of its instances, whose variants
+  /// stand at the entries of `implementors`.
+  fn claim_value(
+    &mut self,
+    cx: &mut GenCx<'_, '_>,
+    of: (DefId, u32),
+    implementors: &[(DefId, TypeExprId)],
+  ) {
     let (model, tables) = (cx.model(), cx.tables());
-    let variants: Option<Vec<_>> = tables
-      .interfaces()
-      .implementors(def_id)
+    let variants: Option<Vec<_>> = implementors
       .iter()
-      .zip(tables.names().value_variants(def_id))
+      .zip(tables.names().value_variants(of.0, of.1))
       .map(|(&(object, entry), ident)| {
         let at = model.type_expr(entry).location();
         Some((at, model.def(object).name(), ident.clone()?))
@@ -530,8 +536,8 @@ impl Claims {
       .collect();
     // One with no name was reported.
     if let Some(variants) = variants {
-      let plans = self.claim_variants(cx, def_id, &variants);
-      self.values.insert(def_id, plans);
+      let plans = self.claim_variants(cx, of, &variants);
+      self.values.insert(of, plans);
     }
   }
 
@@ -556,7 +562,7 @@ impl Claims {
         (at, name.as_str(), ident.clone())
       })
       .collect();
-    let plans = self.claim_variants(cx, def.id(), &variants);
+    let plans = self.claim_variants(cx, (def.id(), 0), &variants);
     let members = named.iter().map(|&(member, ..)| member);
     self.unions.extend(members.zip(plans));
   }

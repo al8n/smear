@@ -67,3 +67,12 @@ type Page {
   named: Named
 }
 
+type Tally {
+  one: Count<Int>
+  other: Count<Int!>
+  edges: [Edge<User>!]!
+}
+
+"What a type is told apart by."
+interface Tag<X> @marker
+

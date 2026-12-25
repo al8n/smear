@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use smear_compiler::graphqlx::{Def, DefId, DefKind, MemberId, Model, TyKind, TypeExprId};
+use smear_compiler::graphqlx::{Def, DefId, DefKind, MemberId, Model, TyId, TyKind, TypeExprId};
+use tokora::diagnostic::Location;
 
 use crate::{
   WrittenDef,
@@ -23,6 +24,9 @@ pub(crate) struct Entry {
 /// Why an interface has no value enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NoValue {
+  /// The position names a type parameter of its own: each closed instantiation has an enum, and an open
+  /// one has none.
+  Parameters,
   /// `InterfaceOptions::with_value_enum(false)`.
   Off,
   /// This generic object implements it: the enum would need a variant for each instantiation.
@@ -40,12 +44,36 @@ pub(crate) enum NoValue {
 /// An interface with fields, as the tree writes it.
 struct Interface {
   implementors: Vec<(DefId, TypeExprId)>,
-  value: Result<(), NoValue>,
+  /// Why none of its instances has a value enum.
+  whole: Result<(), NoValue>,
+  instances: Vec<Instance>,
+  /// Whether each instance that an object of this run lists has a value enum.
+  ext: bool,
 }
 
-/// The interfaces and markers with no type parameter that the tree writes, and what lists them.
+/// An interface as one value enum holds it: at one list of arguments, when it has parameters.
+pub(crate) struct Instance {
+  /// The arguments of a type of the schema that is this instance, the first in the model's order; empty
+  /// for an interface with no parameter.
+  pub(crate) args: Vec<TyId>,
+  /// That type, as the schema writes it without its own `!`.
+  pub(crate) written: String,
+  /// Its name between the interface's and the suffix, and where a report of it stands.
+  pub(crate) shown: Shown,
+  pub(crate) at: Location,
+  /// Each object that lists it, with its first entry that does, in id order: one that this tree does not
+  /// write, too.
+  pub(crate) implementors: Vec<(DefId, TypeExprId)>,
+  /// Whether it has an enum, and why not.
+  pub(crate) value: Result<(), NoValue>,
+}
+
 pub(crate) struct Interfaces {
   interfaces: BTreeMap<DefId, Interface>,
+  /// Which instance each type is that names an interface with parameters.
+  by_type: BTreeMap<TyId, u32>,
+  /// The objects that cost what they list its value enum, and why.
+  speak: BTreeMap<DefId, NoValue>,
   /// What each object and interface that the tree writes lists.
   entries: BTreeMap<DefId, Vec<Entry>>,
   /// Each object and interface with each that it lists, where one tree writes both: there is an impl, or
@@ -88,18 +116,18 @@ impl Interfaces {
       .into_iter()
       .filter(|&id| written(id) && !model.def(id).is_marker())
       .map(|id| {
-        let value = if options.value_enum() {
+        let whole = if options.value_enum() {
           Ok(())
         } else {
           Err(NoValue::Off)
         };
-        (
-          id,
-          Interface {
-            implementors: Vec::new(),
-            value,
-          },
-        )
+        let interface = Interface {
+          implementors: Vec::new(),
+          whole,
+          instances: Vec::new(),
+          ext: false,
+        };
+        (id, interface)
       })
       .collect();
     let mut markers: BTreeMap<DefId, Vec<(DefId, TypeExprId)>> = model
@@ -140,6 +168,7 @@ impl Interfaces {
     let mut entries = BTreeMap::new();
     let mut pairs = BTreeSet::new();
     let mut storages = BTreeMap::new();
+    let mut speak = BTreeMap::new();
     for id in model.defs() {
       let object = match outline.in_program(id) {
         Disposition::Emit(Kind::Object) | Disposition::Extern(Kind::Object) => true,
@@ -153,21 +182,27 @@ impl Interfaces {
       let place = outline.place(id);
       let here = place == Place::Here;
       if object {
-        let none = if def.type_params().next().is_some() {
-          Err(NoValue::Generic(id))
+        let generic = def.type_params().next().is_some();
+        let none = if generic {
+          Some(NoValue::Generic(id))
         } else if routes.is_routed(id) {
-          Err(NoValue::Held(id))
-        } else if !here {
-          Err(NoValue::NotHere(id))
+          Some(NoValue::Held(id))
         } else {
-          Ok(())
+          (!here).then_some(NoValue::NotHere(id))
         };
+        if let Some(none) = none {
+          speak.insert(id, none);
+        }
         for entry in &listed {
           #[cfg(test)]
           crate::steps::tick();
           if let Some(interface) = interfaces.get_mut(&entry.interface) {
             interface.implementors.push((id, entry.at));
-            interface.value = interface.value.and(none);
+            // It holds any instance, for some arguments, so it speaks for each.
+            let of = model.def(entry.interface);
+            if generic && of.type_params().next().is_some() {
+              interface.whole = interface.whole.and(Err(NoValue::Generic(id)));
+            }
           }
         }
       }
@@ -197,6 +232,8 @@ impl Interfaces {
     }
     Self {
       interfaces,
+      by_type: BTreeMap::new(),
+      speak,
       entries,
       pairs,
       storages,
@@ -317,27 +354,112 @@ impl Interfaces {
       .map_or(&[], |interface| interface.implementors.as_slice())
   }
 
-  /// Where `object` stands among the [`implementors`](Self::implementors) of `interface`.
-  pub(crate) fn implementor(&self, interface: DefId, object: DefId) -> Option<usize> {
+  /// The instances of `interface`, one that the tree writes: one when it has no parameter, and otherwise
+  /// each closed one that this run names.
+  pub(crate) fn instances(&self, interface: DefId) -> &[Instance] {
+    self
+      .interfaces
+      .get(&interface)
+      .map_or(&[], |interface| interface.instances.as_slice())
+  }
+
+  /// The instances of `interface` that have a value enum here, by their places.
+  pub(crate) fn enums(&self, interface: DefId) -> impl Iterator<Item = (u32, &Instance)> {
+    let instances = (0..).zip(self.instances(interface));
+    instances.filter(|(_, instance)| instance.value.is_ok())
+  }
+
+  /// Which instance of its interface the type `ty` is, its own `!` aside: `None` when it names a
+  /// parameter.
+  pub(crate) fn instance_of(&self, model: &Model, ty: TyId) -> Option<u32> {
+    let TyKind::Named(named) = model.ty(ty).kind() else {
+      return None;
+    };
+    if named.args().is_empty() {
+      return Some(0);
+    }
+    self.by_type.get(&ty).copied()
+  }
+
+  /// Where `object` stands among those that list the instance `at` of `interface`.
+  pub(crate) fn implementor(&self, interface: DefId, at: u32, object: DefId) -> Option<usize> {
     #[cfg(test)]
     crate::steps::tick();
-    let implementors = self.implementors(interface);
+    let implementors = &self.instances(interface).get(at as usize)?.implementors;
     implementors
       .binary_search_by_key(&object, |&(id, _)| id)
       .ok()
   }
 
-  /// Whether `interface` has a value enum.
-  pub(crate) fn value_enum(&self, interface: DefId) -> Result<(), NoValue> {
-    self
-      .interfaces
-      .get(&interface)
-      .map_or(Err(NoValue::Off), |interface| interface.value)
+  /// Whether the instance `at` of `interface` has a value enum, here or in the tree it is found in.
+  pub(crate) fn value_enum(&self, interface: DefId, at: Option<u32>) -> Result<(), NoValue> {
+    if let Some(&found) = self.found.get(&interface) {
+      return found;
+    }
+    let Some(written) = self.interfaces.get(&interface) else {
+      return Err(NoValue::Off);
+    };
+    written.whole?;
+    let instance = at.and_then(|at| written.instances.get(at as usize));
+    instance.map_or(Err(NoValue::Parameters), |instance| instance.value)
   }
 
-  /// Whether the tree writes a value enum for `def`.
-  pub(crate) fn has_value(&self, def: DefId) -> bool {
-    self.value_enum(def).is_ok()
+  /// Whether the extension trait of `interface` answers a value enum: every implementor gives the
+  /// associated type, so each instance that an object of this run lists has one.
+  pub(crate) fn ext_has_value(&self, interface: DefId) -> bool {
+    let written = self.interfaces.get(&interface);
+    written.is_some_and(|written| written.ext)
+  }
+
+  /// Takes in the instances that `named` lists, in the model's order: every closed type that this run
+  /// maps and that names an interface with parameters. `generics` says the normal form of an entry.
+  pub(crate) fn instantiate(&mut self, model: &Model, generics: &Generics, named: Vec<Named>) {
+    let mut places: BTreeMap<Shown, (DefId, u32)> = BTreeMap::new();
+    let plain = self.interfaces.keys().map(|&id| model.def(id));
+    let plain = plain.filter(|def| def.type_params().next().is_none());
+    let plain: Vec<Named> = plain.map(Named::plain).collect();
+    for one in plain.into_iter().chain(named) {
+      #[cfg(test)]
+      crate::steps::tick();
+      let Some(interface) = self.interfaces.get_mut(&one.interface) else {
+        continue;
+      };
+      let instances = &mut interface.instances;
+      let &mut (_, place) = places.entry(one.shown.clone()).or_insert_with(|| {
+        instances.push(Instance {
+          args: one.args,
+          written: one.written,
+          shown: one.shown,
+          at: one.at,
+          implementors: Vec::new(),
+          value: Ok(()),
+        });
+        (one.interface, instances.len() as u32 - 1)
+      });
+      self.by_type.extend(one.ty.map(|ty| (ty, place)));
+    }
+    for interface in self.interfaces.values_mut() {
+      for &(object, entry) in &interface.implementors {
+        let shown = Shown::instance(model, generics, model.type_expr(entry).ty());
+        let place = shown.and_then(|shown| places.get(&shown));
+        let instance = place.and_then(|&(_, at)| interface.instances.get_mut(at as usize));
+        if let Some(instance) = instance
+          && instance.implementors.last().map(|&(id, _)| id) != Some(object)
+        {
+          instance.implementors.push((object, entry));
+        }
+      }
+      for instance in &mut interface.instances {
+        let mut objects = instance.implementors.iter();
+        let none = objects.find_map(|(object, _)| self.speak.get(object));
+        instance.value = interface.whole.and(none.map_or(Ok(()), |&none| Err(none)));
+      }
+      interface.ext = interface.whole.is_ok()
+        && interface.instances.iter().all(|instance| {
+          let mut objects = instance.implementors.iter();
+          instance.value.is_ok() || !objects.any(|(object, _)| self.entries.contains_key(object))
+        });
+    }
   }
 }
 
@@ -354,6 +476,7 @@ pub(crate) fn listed<'a>(model: &'a Model, def: Def<'a>) -> impl Iterator<Item =
 
 pub(crate) mod apart;
 pub(crate) mod getters;
+pub(crate) mod instances;
 pub(crate) mod meet;
 pub(crate) mod places;
 
