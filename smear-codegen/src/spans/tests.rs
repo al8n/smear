@@ -10,11 +10,11 @@ use tokora::diagnostic::{Diagnose, Location};
 
 use super::{Mark, Page, SpanKind, SpanPart, SpanPlace, SpanSource, SpanTable, fnv1a64};
 use crate::{
-  Base, CodegenOptions, DiagnosticKind, GenCx, Generator, Item, Items,
+  Base, CodegenOptions, DiagnosticKind, GenCx, Generator, Item, Items, Plan, Plugin, PluginCx,
   build::Schema,
   plugin::By,
   print::{self, Emitted, parts::parts},
-  test_support::{analyze, generate, generate_with},
+  test_support::{analyze, generate, generate_with, run_with},
 };
 
 /// The options that waive the query root a library has not.
@@ -297,6 +297,39 @@ fn an_item_of_program_stands_at_its_origin() {
   );
 }
 
+/// Adds a unit struct beside each object.
+struct Beside;
+
+impl Plugin for Beside {
+  fn name(&self) -> &str {
+    "beside"
+  }
+
+  fn items(&self, _cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+    let name = quote::format_ident!("{}Beside", def.name());
+    Items::new().with(Item::syn(def.location(), parse_quote!(pub struct #name;)))
+  }
+}
+
+#[test]
+fn an_item_says_who_added_it() {
+  let analysis = analyze(&[("schema.graphqlx", "type T { name: String }\n")]);
+  let base = Base::new(waive_query_root());
+  let output = run_with(&base, Plan::new(&analysis), &[&Beside], &analysis);
+  let table = output.spans().expect("a table");
+  // The struct, and each impl of it.
+  let mut own = table.entries().iter();
+  assert!(own.any(|entry| entry.kind == SpanKind::Item && entry.name == "T"));
+  let mut own = table
+    .entries()
+    .iter()
+    .filter(|entry| entry.name != "TBeside");
+  assert!(own.all(|entry| entry.by().is_none()));
+  assert_eq!(only(table, SpanKind::Item, "TBeside").by(), Some("beside"));
+  let json = table.to_json();
+  assert!(json.contains(",\"beside\"]") && json.contains(",null]"));
+}
+
 #[test]
 fn each_printer_keeps_the_marks() {
   // prettyplease's.
@@ -382,7 +415,7 @@ fn the_json_is_json() {
       end: 4,
       position,
     }),
-    by: None,
+    by: (kind == SpanKind::Method).then(|| String::from("columns")),
   };
   let table = SpanTable {
     bytes: 9,
@@ -405,12 +438,12 @@ fn the_json_is_json() {
       "\"file\":{\"bytes\":9,\"fnv1a64\":\"0123456789abcdef\"},\n",
       "\"sources\":[{\"package\":\"app\",\"path\":\"a\\\"b\\\\c\\u0007é.graphqlx\"}],\n",
       "\"columns\":[\"first\",\"last\",\"from\",\"to\",\"kind\",\"name\",\"source\",\"start\",",
-      "\"end\",\"line\",\"column\"],\n",
+      "\"end\",\"line\",\"column\",\"by\"],\n",
       "\"spans\":[\n",
-      "[1,2,0,8,\"item\",\"P\",0,3,4,1,4],\n",
-      "[1,2,0,8,\"field\",\"a\",0,3,4,null,null],\n",
-      "[1,2,0,8,\"variant\",\"V\",null,null,null,null,null],\n",
-      "[1,2,0,8,\"method\",\"m\",null,null,null,null,null]\n",
+      "[1,2,0,8,\"item\",\"P\",0,3,4,1,4,null],\n",
+      "[1,2,0,8,\"field\",\"a\",0,3,4,null,null,null],\n",
+      "[1,2,0,8,\"variant\",\"V\",null,null,null,null,null,null],\n",
+      "[1,2,0,8,\"method\",\"m\",null,null,null,null,null,\"columns\"]\n",
       "]}\n",
     )
   );

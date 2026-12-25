@@ -2,7 +2,7 @@
 //! members each item has. Every stage reads it, and none changes it.
 
 use std::{
-  collections::{BTreeMap, BTreeSet, btree_map::Entry},
+  collections::{BTreeMap, BTreeSet, btree_map},
   sync::Arc,
 };
 
@@ -17,6 +17,7 @@ use crate::{
   WrittenMember,
   agree::{self, Finder, refusal},
   held::Spelling,
+  interfaces::{Entry, listed},
   tree,
   types::compact,
   walk::{Disposition, Kind, LeftOut},
@@ -41,6 +42,9 @@ impl Place {
   /// Whether this run names an item that it does not write.
   pub(crate) const fn is_elsewhere(self) -> bool {
     matches!(self, Self::OtherCrate | Self::OtherTree)
+  }
+}
+
   }
 }
 
@@ -202,18 +206,71 @@ impl Outline {
         cx.report(no_module(def));
       }
     }
+    if let Some(plan) = plan {
+      outline.check_getters(cx, plan);
+    }
     if let Some(plan) = plan.filter(|_| !outline.found.is_empty()) {
       let finder = Finder {
         options,
         outline: &outline,
         plan,
         mapped: agree::mapped(model),
+        listers: agree::listers(model),
       };
       for (&def, record) in &outline.found {
         finder.check(cx, record, model.def(def));
       }
     }
     outline
+  }
+
+  /// Reports each field of an object that `plan` leaves out and that the trait of an interface which this
+  /// run writes reads, once, at the first of those the object lists.
+  fn check_getters(&self, cx: &mut Cx<'_>, plan: &Plan<'_>) {
+    let model = cx.model();
+    let mut lost: BTreeMap<DefId, BTreeMap<&str, MemberId>> = BTreeMap::new();
+    for &id in plan.left_out() {
+      let member = model.member(id);
+      if self.disposition(member.owner()) == Disposition::Emit(Kind::Object) {
+        let names = lost.entry(member.owner()).or_default();
+        names.insert(member.name(), id);
+      }
+    }
+    for (object, mut names) in lost {
+      let object = model.def(object);
+      for Entry { interface, .. } in listed(model, object) {
+        if self.place(interface) != Place::Here {
+          continue;
+        }
+        for &field in self.members(interface) {
+          #[cfg(test)]
+          crate::steps::tick();
+          let field = model.member(field);
+          let Some(member) = names.remove(field.name()) else {
+            continue;
+          };
+          let trait_ = model.def(interface).name();
+          let kind = DiagnosticKind::ModelError;
+          cx.report(
+            Diagnostic::builder(kind.code(), model.member(member).location())
+              .severity(kind.severity())
+              .message(format!(
+                "this run's plan leaves `{}.{field}` out, and the trait `{trait_}` reads it",
+                object.name(),
+                field = field.name()
+              ))
+              .label(field.location(), "what the trait reads")
+              .help(format!("leave `{trait_}.{}` out too", field.name()))
+              .build(),
+          );
+        }
+      }
+    }
+  }
+
+  /// The record of the run that wrote `def`'s item, when this run finds it there.
+  pub(crate) fn record_of(&self, def: DefId) -> Option<&Arc<Record>> {
+    self.found.get(&def)
   }
 
   /// What the run that wrote `def`'s item says of it, when this run finds it there.
@@ -251,13 +308,6 @@ impl Outline {
   pub(crate) fn carries(&self, package: PackageId, plugin: &str) -> bool {
     let plugins = self.stated_plugins(package);
     plugins.iter().any(|name| name == plugin)
-  }
-
-  /// Whether an item of `package` takes its argument's non-null type for a parameter it reads only as
-  /// `T!`: one that others name. A tree elsewhere cannot implement this tree's `Nullness` for a type
-  /// that is foreign to it, so such an item asks for none.
-  pub(crate) fn hands_non_null(&self, package: PackageId) -> bool {
-    self.named || self.stated.contains_key(&package)
   }
 
   /// Whether the items of `package` are elsewhere, so that this run writes none.
@@ -334,11 +384,14 @@ fn find<'w>(
       "analyze once, and give every run that analysis",
     );
   }
-  if kind == Some(Kind::Interface) {
+  if kind == Some(Kind::Interface) && !def.is_marker() && def.type_params().next().is_some() {
     return refused(
       at,
-      format!("`{name}` is an interface, and this release finds none in another run's tree"),
-      "let each run write its own, or hold it as another type",
+      format!(
+        "`{name}` is a generic interface, and none is found in another run's tree: a generic interface \
+         is written by each tree that needs it"
+      ),
+      "let this run write its own, or skip it",
     );
   }
   let item = written.def(def.id());
@@ -361,6 +414,8 @@ fn find<'w>(
       "find it in the run that wrote it, or let this run write it",
     ),
   }
+}
+
 }
 
 /// The package `def` is of.
@@ -412,10 +467,10 @@ fn read_statements(
     };
     let one = Statement::new(one);
     match stated.entry(package) {
-      Entry::Vacant(slot) => {
+      btree_map::Entry::Vacant(slot) => {
         slot.insert(one);
       }
-      Entry::Occupied(slot) if slot.get().path != one.path => refuse(
+      btree_map::Entry::Occupied(slot) if slot.get().path != one.path => refuse(
         package,
         format!(
           "the options say that the items of the package `{name}` are at `{}`, and at `{}`",
@@ -424,7 +479,7 @@ fn read_statements(
         ),
         "state each package once",
       ),
-      Entry::Occupied(mut slot) => slot.get_mut().plugins.extend(one.plugins),
+      btree_map::Entry::Occupied(mut slot) => slot.get_mut().plugins.extend(one.plugins),
     }
   }
 
@@ -439,11 +494,11 @@ fn read_statements(
       let name = one.package();
       let one = Statement::new(one);
       match stated.entry(package) {
-        Entry::Vacant(slot) => {
+        btree_map::Entry::Vacant(slot) => {
           slot.insert(one);
           said_by.insert(package, plugin.name());
         }
-        Entry::Occupied(mut slot) => {
+        btree_map::Entry::Occupied(mut slot) => {
           if let Some(first) = said_by.get(&package)
             && slot.get().path != one.path
           {

@@ -12,7 +12,7 @@ use smear_compiler::graphqlx::{
 use syn::{Ident, ext::IdentExt};
 
 use crate::{
-  CodegenOptions, DiagnosticKind, WrittenDef,
+  CodegenOptions, DiagnosticKind, VariantOf, WrittenDef,
   base::{Place, RustAttrs},
   interfaces::Interfaces,
   outline::Outline,
@@ -507,10 +507,11 @@ impl Names {
     self.values.get(&def)
   }
 
-  /// The variants of the interface `def`'s value enum, in the implementors' order, each `None` after
-  /// a report.
-  pub(crate) fn value_variants(&self, def: DefId) -> &[Option<Ident>] {
-    self.value_variants.get(&def).map_or(&[], Vec::as_slice)
+  /// Each value enum's name, with its interface and the instance.
+  pub(crate) fn values(&self) -> impl Iterator<Item = ((DefId, u32), &Ident)> {
+    self.values.iter().map(|(&of, name)| (of, name))
+  }
+
   }
 
   /// The Rust name of `def`'s item, or `None` when none was recorded or it was refused.
@@ -687,7 +688,20 @@ fn name_union_members(
   let model = cx.model();
   let mut out = BTreeMap::new();
   for id in model.defs() {
-    if outline.disposition(id) != Disposition::Emit(Kind::Union) {
+    let (Disposition::Emit(Kind::Union) | Disposition::Extern(Kind::Union)) =
+      outline.disposition(id)
+    else {
+      continue;
+    };
+    // One that another run wrote has the names that it gave them.
+    if outline.place(id) == crate::Place::OtherTree {
+      for variant in outline.found(id).map_or(&[][..], WrittenDef::variants) {
+        if let Some(VariantOf::Member(member)) = variant.of() {
+          let name = variant.name();
+          let written = name.unraw().to_string();
+          out.insert(member, SafeIdent::from_override(&written, name));
+        }
+      }
       continue;
     }
     for &member in model.def(id).union_members() {

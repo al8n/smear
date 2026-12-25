@@ -21,7 +21,7 @@ use crate::{
     deprecated_attr,
     families::FieldPlan,
     has_packvec_key,
-    interface::{Kept, implementations},
+    interface::{Kept, implementations, marks_elsewhere},
     interior_mutable_allow_attr, mutable_key_allow_attr, needs_snake_allow, presence_serde_attr,
     serde, snake_allow_attr,
   },

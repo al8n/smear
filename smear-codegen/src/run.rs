@@ -1,5 +1,7 @@
 //! What one run is made of.
 
+use std::sync::Arc;
+
 use smear_compiler::graphqlx::{Analysis, Bound};
 
 use crate::{CodegenOptions, Generator, Output, Plan, Plugin, Written, driver, written::Record};
@@ -10,6 +12,8 @@ pub struct Run<'r, 'a, G: ?Sized> {
   generator: &'r G,
   plan: Option<Plan<'a>>,
   plugins: Vec<&'r dyn Plugin>,
+  /// What the run before it in its build wrote.
+  earlier: Option<Arc<Record>>,
 }
 
 impl<'r, 'a, G: Generator + ?Sized> Run<'r, 'a, G> {
@@ -21,6 +25,7 @@ impl<'r, 'a, G: Generator + ?Sized> Run<'r, 'a, G> {
       generator,
       plan: None,
       plugins: Vec::new(),
+      earlier: None,
     }
   }
 
@@ -36,6 +41,13 @@ impl<'r, 'a, G: Generator + ?Sized> Run<'r, 'a, G> {
   #[must_use]
   pub fn with_plugins(mut self, plugins: &[&'r dyn Plugin]) -> Self {
     self.plugins = plugins.to_vec();
+    self
+  }
+
+  /// The same run, after the one that `earlier` is the record of in the same build: a marker's impl that
+  /// this one or one before it wrote for a type that no run writes is not written again.
+  pub(crate) fn after(mut self, earlier: Option<Arc<Record>>) -> Self {
+    self.earlier = earlier;
     self
   }
 
@@ -64,6 +76,7 @@ impl<'r, 'a, G: Generator + ?Sized> Run<'r, 'a, G> {
       analysis,
       texts,
       recorded,
+      self.earlier.as_deref(),
     )
   }
 }
@@ -100,6 +113,11 @@ impl<'a> Generated<'a> {
 ///
 /// A plan made from another analysis is `smear::codegen::model-error`, and nothing is written. What
 /// the run wrote, [`Generated::written`], is what the plan of a later run finds items in.
+///
+/// A caller who makes several runs of one crate by hand owns a marker's impls for the types that no run
+/// writes, a scalar's or the one that a plan holds a definition as: each run writes them for a marker of
+/// another crate, and two are E0119. [`build::write_runs`](crate::build::write_runs) has each run write
+/// what no earlier one did.
 pub fn generate_run<'a, G: Generator + ?Sized>(
   run: Run<'_, 'a, G>,
   analysis: &'a Analysis,
