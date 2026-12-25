@@ -12,14 +12,16 @@ use smear_lexer::{
 use tokora::{SimpleSpan, punct::Brace};
 
 use super::{
-  GraphqlContext, GraphqlInput, argument::committed_arguments, directive::eat_directives,
+  GraphqlContext, GraphqlInput,
+  argument::committed_arguments,
+  directive::{directives_after_at, eat_directives},
   fragment_name, graphql_api, refuse_empty, take, take_name, unexpected,
 };
 use crate::{
   combinator::{Enclosed, enclosed},
   graphql::{
     ast::{
-      Alias, Field, FragmentName, FragmentSpread, InlineFragment, Selection, SelectionSet,
+      Alias, Field, FragmentName, FragmentSpread, InlineFragment, Name, Selection, SelectionSet,
       TypeCondition,
     },
     error::Expectation,
@@ -89,11 +91,24 @@ pub fn try_type_condition<'inp, C: GraphqlContext<'inp>>(
 /// field node.
 ///
 /// See the [GraphQL Field specification](https://spec.graphql.org/draft/#Field).
-#[inline]
 pub fn field<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, Field<C::Slice>, C> {
   let first = take_name(inp)?;
+  field_after_name(inp, first, |field| field)
+}
+
+// A node of a selection set is large, some 230 bytes, and a set holds most of what a query is made
+// of. So these productions hand it to `put` where it is made: a `Result` of it, and a match whose arms
+// each give one, would copy it once more for each.
+
+/// Parses a field behind its first name, and hands it to `put`.
+#[inline(always)]
+fn field_after_name<'inp, C: GraphqlContext<'inp>, T>(
+  inp: &mut GraphqlInput<'inp, C>,
+  first: Name<C::Slice>,
+  put: impl FnOnce(Field<C::Slice>) -> T,
+) -> PResult<'inp, T, C> {
   let start = first.span().start();
   let (alias, name) = match inp.eat(Kind::Colon)? {
     Some(colon) => {
@@ -108,43 +123,50 @@ pub fn field<'inp, C: GraphqlContext<'inp>>(
   } else {
     None
   };
-  let directives = eat_directives(inp)?;
+  let directives = match inp.eat(Kind::At)? {
+    Some(at) => Some(directives_after_at(inp, at)?),
+    None => None,
+  };
   let selection_set = if inp.at(Kind::LBrace)? {
     Some(selection_set(inp)?)
   } else {
     None
   };
-  Ok(Field::new(
-    SimpleSpan::new(start, inp.offset()),
+  let span = SimpleSpan::new(start, inp.offset());
+  Ok(put(Field::new(
+    span,
     alias,
     name,
     arguments,
     directives,
     selection_set,
-  ))
+  )))
 }
 
-/// Parses what follows a `...`, whose span is `spread`: a fragment's name, or an inline fragment.
+/// Parses what follows a `...`, whose span is `spread`: a fragment's name, or an inline fragment. It
+/// hands the selection to `put`.
 #[inline(never)]
-fn selection_after_spread<'inp, C: GraphqlContext<'inp>>(
+fn selection_after_spread<'inp, C: GraphqlContext<'inp>, T>(
   inp: &mut GraphqlInput<'inp, C>,
   spread: SimpleSpan,
-) -> PResult<'inp, Selection<C::Slice>, C> {
-  match inp.peek()? {
-    Some(Kind::Identifier) => {}
-    Some(Kind::At | Kind::LBrace) => {
-      return inline_fragment_after(inp, spread, None).map(Selection::InlineFragment);
+  put: impl FnOnce(Selection<C::Slice>) -> T,
+) -> PResult<'inp, T, C> {
+  let condition = match inp.peek()? {
+    Some(Kind::Identifier) => {
+      let span = inp.take();
+      let text = inp.text(&span);
+      if text.as_ref() != b"on" {
+        let name = FragmentName::new(span, text);
+        let spread = fragment_spread_after_name(inp, spread, name)?;
+        return Ok(put(Selection::FragmentSpread(spread)));
+      }
+      Some(type_condition_after_on(inp, On::new(span))?)
     }
+    Some(Kind::At | Kind::LBrace) => None,
     _ => return Err(unexpected(inp, Expectation::FragmentName)),
-  }
-  let span = inp.take();
-  let text = inp.text(&span);
-  if text.as_ref() == b"on" {
-    let condition = type_condition_after_on(inp, On::new(span))?;
-    return inline_fragment_after(inp, spread, Some(condition)).map(Selection::InlineFragment);
-  }
-  let name = FragmentName::new(span, text);
-  fragment_spread_after_name(inp, spread, name).map(Selection::FragmentSpread)
+  };
+  let fragment = inline_fragment_after(inp, spread, condition)?;
+  Ok(put(Selection::InlineFragment(fragment)))
 }
 
 #[inline]
@@ -180,6 +202,27 @@ fn inline_fragment_after<'inp, C: GraphqlContext<'inp>>(
   Ok(InlineFragment::new(span, condition, directives, set))
 }
 
+/// Parses the selection that begins at the head, a token of `kind`, and hands it to `put`.
+#[inline(always)]
+fn selection_at<'inp, C: GraphqlContext<'inp>, T>(
+  inp: &mut GraphqlInput<'inp, C>,
+  kind: Kind,
+  put: impl FnOnce(Selection<C::Slice>) -> T,
+) -> PResult<'inp, T, C> {
+  match kind {
+    Kind::Identifier => {
+      let span = inp.take();
+      let name = Name::new(span, inp.text(&span));
+      field_after_name(inp, name, |field| put(Selection::Field(field)))
+    }
+    Kind::Spread => {
+      let spread = inp.take();
+      selection_after_spread(inp, spread, put)
+    }
+    _ => Err(unexpected(inp, Expectation::Selection)),
+  }
+}
+
 /// Parses a GraphQL selection — a field, fragment spread, or inline fragment.
 ///
 /// The first token says which of the three it is, and one that begins none is
@@ -191,12 +234,8 @@ pub fn selection<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, Selection<C::Slice>, C> {
   match inp.peek()? {
-    Some(Kind::Identifier) => field(inp).map(Selection::Field),
-    Some(Kind::Spread) => {
-      let spread = inp.take();
-      selection_after_spread(inp, spread)
-    }
-    _ => Err(unexpected(inp, Expectation::Selection)),
+    Some(kind) => selection_at(inp, kind, |selection| selection),
+    None => Err(unexpected(inp, Expectation::Selection)),
   }
 }
 
@@ -242,7 +281,10 @@ pub fn selection_set<'inp, C: GraphqlContext<'inp>>(
     span,
     elements,
     closer,
-  } = enclosed::<C, Brace, _>(inp, |_| true, selection)?;
+  } = enclosed::<C, Brace, _>(inp, |inp, kind, selections| {
+    selection_at(inp, kind, |selection| selections.push(selection))?;
+    Ok(true)
+  })?;
   if elements.is_empty() {
     refuse_empty::<C, Brace>(inp, closer, Expectation::Selection)?;
   }

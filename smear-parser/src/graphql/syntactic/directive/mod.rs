@@ -76,7 +76,7 @@ pub(super) fn eat_const_directives<'inp, C: GraphqlContext<'inp>>(
 
 /// Parses a run of directives after its first `@`, which `at` is.
 #[inline(never)]
-fn directives_after_at<'inp, C: GraphqlContext<'inp>>(
+pub(super) fn directives_after_at<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
   at: SimpleSpan,
 ) -> PResult<'inp, Directives<C::Slice>, C> {

@@ -238,52 +238,62 @@ fn try_variable_value<'inp, C: GraphqlContext<'inp>>(
 // leaf carries, how one is made, how that fails, and which of the value trees the productions build.
 // The slice parser and the materialised ones are then the same parser at every payload.
 
-/// The value at the head, or `None` where none begins there.
-///
-/// A caller says what it wanted there, which is not the same everywhere.
+/// Says what is wrong where a value is wanted and none begins: what is wanted there is not called the
+/// same everywhere.
+type Refusal<'inp, C> = fn(&mut GraphqlInput<'inp, C>) -> FailureOf<'inp, C>;
+
+/// Parses the value that begins at the head. Where none does, `refuse` says so.
 #[inline(never)]
-fn eat_value_with<'inp, C, N>(inp: &mut GraphqlInput<'inp, C>) -> PResult<'inp, Option<N::Value>, C>
+fn value_or<'inp, C, N>(
+  inp: &mut GraphqlInput<'inp, C>,
+  refuse: Refusal<'inp, C>,
+) -> PResult<'inp, N::Value, C>
 where
   C: GraphqlContext<'inp>,
   N: Numbers<C::Slice>,
 {
-  Ok(Some(match inp.peek()? {
+  Ok(match inp.peek()? {
     Some(Kind::Dollar) => {
       let dollar = inp.take();
       variable_after_dollar(inp, dollar)?.into()
     }
     Some(Kind::LBracket) => list_value_with::<C, N>(inp)?.into(),
     Some(Kind::LBrace) => object_value_with::<C, N>(inp)?.into(),
-    _ => return eat_scalar::<C, N, N::Value>(inp),
-  }))
+    kind => return scalar_or::<C, N, N::Value>(inp, kind, refuse),
+  })
 }
 
-/// As [`eat_value_with`], for a constant one.
+/// As [`value_or`], for a constant value.
 #[inline(never)]
-fn eat_const_value_with<'inp, C, N>(
+fn const_value_or<'inp, C, N>(
   inp: &mut GraphqlInput<'inp, C>,
-) -> PResult<'inp, Option<N::ConstValue>, C>
+  refuse: Refusal<'inp, C>,
+) -> PResult<'inp, N::ConstValue, C>
 where
   C: GraphqlContext<'inp>,
   N: Numbers<C::Slice>,
 {
-  Ok(Some(match inp.peek()? {
+  Ok(match inp.peek()? {
     Some(Kind::LBracket) => const_list_value_with::<C, N>(inp)?.into(),
     Some(Kind::LBrace) => const_object_value_with::<C, N>(inp)?.into(),
-    _ => return eat_scalar::<C, N, N::ConstValue>(inp),
-  }))
+    kind => return scalar_or::<C, N, N::ConstValue>(inp, kind, refuse),
+  })
 }
 
-/// The value of one token at the head, or `None` where none is: what the two kinds of values have in
-/// common.
+/// Parses the value of one token that the head is, a token of `kind`: what the two kinds of values
+/// have in common.
 #[inline(always)]
-fn eat_scalar<'inp, C, N, V>(inp: &mut GraphqlInput<'inp, C>) -> PResult<'inp, Option<V>, C>
+fn scalar_or<'inp, C, N, V>(
+  inp: &mut GraphqlInput<'inp, C>,
+  kind: Option<Kind>,
+  refuse: Refusal<'inp, C>,
+) -> PResult<'inp, V, C>
 where
   C: GraphqlContext<'inp>,
   N: Numbers<C::Slice>,
   V: numbers::Scalars<C::Slice, N::Int, N::Float>,
 {
-  Ok(Some(match inp.peek()? {
+  Ok(match kind {
     Some(Kind::Identifier) => {
       let span = inp.take();
       let text = inp.text(&span);
@@ -308,9 +318,12 @@ where
         Err(error) => return Err(Failure::new(N::report(error, span))),
       }
     }
-    Some(Kind::InlineString | Kind::BlockString) => return Ok(eat_string(inp)?.map(V::from)),
-    _ => return Ok(None),
-  }))
+    Some(Kind::InlineString | Kind::BlockString) => match eat_string(inp)? {
+      Some(literal) => literal.into(),
+      None => return Err(refuse(inp)),
+    },
+    _ => return Err(refuse(inp)),
+  })
 }
 
 fn value_with<'inp, C, N>(inp: &mut GraphqlInput<'inp, C>) -> PResult<'inp, N::Value, C>
@@ -318,10 +331,7 @@ where
   C: GraphqlContext<'inp>,
   N: Numbers<C::Slice>,
 {
-  match eat_value_with::<C, N>(inp)? {
-    Some(value) => Ok(value),
-    None => Err(unexpected_or_end(inp, Expectation::InputValue)),
-  }
+  value_or::<C, N>(inp, |inp| unexpected_or_end(inp, Expectation::InputValue))
 }
 
 fn const_value_with<'inp, C, N>(inp: &mut GraphqlInput<'inp, C>) -> PResult<'inp, N::ConstValue, C>
@@ -329,10 +339,9 @@ where
   C: GraphqlContext<'inp>,
   N: Numbers<C::Slice>,
 {
-  match eat_const_value_with::<C, N>(inp)? {
-    Some(value) => Ok(value),
-    None => Err(unexpected_or_end(inp, Expectation::ConstInputValue)),
-  }
+  const_value_or::<C, N>(inp, |inp| {
+    unexpected_or_end(inp, Expectation::ConstInputValue)
+  })
 }
 
 /// Does a value begin at a token of `kind`? A list of constants goes on at a `$` too, which its
@@ -359,8 +368,13 @@ where
   C: GraphqlContext<'inp>,
   N: Numbers<C::Slice>,
 {
-  let Enclosed { span, elements, .. } =
-    enclosed::<C, Bracket, _>(inp, begins_value, value_with::<C, N>)?;
+  let Enclosed { span, elements, .. } = enclosed::<C, Bracket, _>(inp, |inp, kind, values| {
+    if !begins_value(kind) {
+      return Ok(false);
+    }
+    values.push(value_with::<C, N>(inp)?);
+    Ok(true)
+  })?;
   Ok(ListNode::new(span, Nested::new(elements)))
 }
 
@@ -371,8 +385,13 @@ where
   C: GraphqlContext<'inp>,
   N: Numbers<C::Slice>,
 {
-  let Enclosed { span, elements, .. } =
-    enclosed::<C, Bracket, _>(inp, begins_value, const_value_with::<C, N>)?;
+  let Enclosed { span, elements, .. } = enclosed::<C, Bracket, _>(inp, |inp, kind, values| {
+    if !begins_value(kind) {
+      return Ok(false);
+    }
+    values.push(const_value_with::<C, N>(inp)?);
+    Ok(true)
+  })?;
   Ok(ListNode::new(span, Nested::new(elements)))
 }
 
@@ -426,13 +445,9 @@ where
   N: Numbers<C::Slice>,
 {
   let name = field_name(inp)?;
-  let Some(value) = eat_value_with::<C, N>(inp)? else {
-    return Err(unexpected_in_field(
-      inp,
-      Expectation::InputValue,
-      ObjectFieldValueHint::Value,
-    ));
-  };
+  let value = value_or::<C, N>(inp, |inp| {
+    unexpected_in_field(inp, Expectation::InputValue, ObjectFieldValueHint::Value)
+  })?;
   let span = SimpleSpan::new(name.span().start(), inp.offset());
   Ok(ObjectFieldNode::new(span, name, value))
 }
@@ -445,13 +460,13 @@ where
   N: Numbers<C::Slice>,
 {
   let name = field_name(inp)?;
-  let Some(value) = eat_const_value_with::<C, N>(inp)? else {
-    return Err(unexpected_in_field(
+  let value = const_value_or::<C, N>(inp, |inp| {
+    unexpected_in_field(
       inp,
       Expectation::ConstInputValue,
       ObjectFieldValueHint::Value,
-    ));
-  };
+    )
+  })?;
   let span = SimpleSpan::new(name.span().start(), inp.offset());
   Ok(ObjectFieldNode::new(span, name, value))
 }
@@ -463,8 +478,10 @@ where
   C: GraphqlContext<'inp>,
   N: Numbers<C::Slice>,
 {
-  let Enclosed { span, elements, .. } =
-    enclosed::<C, Brace, _>(inp, |_| true, object_field_with::<C, N>)?;
+  let Enclosed { span, elements, .. } = enclosed::<C, Brace, _>(inp, |inp, _, fields| {
+    fields.push(object_field_with::<C, N>(inp)?);
+    Ok(true)
+  })?;
   Ok(ObjectNode::new(span, Nested::new(elements)))
 }
 
@@ -475,8 +492,10 @@ where
   C: GraphqlContext<'inp>,
   N: Numbers<C::Slice>,
 {
-  let Enclosed { span, elements, .. } =
-    enclosed::<C, Brace, _>(inp, |_| true, const_object_field_with::<C, N>)?;
+  let Enclosed { span, elements, .. } = enclosed::<C, Brace, _>(inp, |inp, _, fields| {
+    fields.push(const_object_field_with::<C, N>(inp)?);
+    Ok(true)
+  })?;
   Ok(ObjectNode::new(span, Nested::new(elements)))
 }
 
@@ -491,9 +510,7 @@ where
   let Some(equal) = inp.eat(Kind::Equal)? else {
     return Ok(None);
   };
-  let Some(value) = eat_const_value_with::<C, N>(inp)? else {
-    return Err(unexpected(inp, Expectation::ConstInputValue));
-  };
+  let value = const_value_or::<C, N>(inp, |inp| unexpected(inp, Expectation::ConstInputValue))?;
   let span = SimpleSpan::new(equal.start(), inp.offset());
   Ok(Some(DefaultInputValueNode::new(span, value)))
 }
@@ -515,10 +532,7 @@ where
 pub(super) fn take_value<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, InputValue<C::Slice>, C> {
-  match eat_value_with::<C, SliceNumbers>(inp)? {
-    Some(value) => Ok(value),
-    None => Err(unexpected(inp, Expectation::InputValue)),
-  }
+  value_or::<C, SliceNumbers>(inp, |inp| unexpected(inp, Expectation::InputValue))
 }
 
 /// Parses any constant value where an argument wants one.
@@ -526,10 +540,7 @@ pub(super) fn take_value<'inp, C: GraphqlContext<'inp>>(
 pub(super) fn take_const_value<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, ConstInputValue<C::Slice>, C> {
-  match eat_const_value_with::<C, SliceNumbers>(inp)? {
-    Some(value) => Ok(value),
-    None => Err(unexpected(inp, Expectation::ConstInputValue)),
-  }
+  const_value_or::<C, SliceNumbers>(inp, |inp| unexpected(inp, Expectation::ConstInputValue))
 }
 
 macro_rules! over_slices {

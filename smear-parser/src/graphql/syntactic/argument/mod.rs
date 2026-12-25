@@ -56,10 +56,14 @@ pub fn const_argument<'inp, C: GraphqlContext<'inp>>(
 }
 
 /// The `(`-committed half of [`arguments`], for a caller that has seen the `(`.
+#[inline(always)]
 pub(super) fn committed_arguments<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, Arguments<C::Slice>, C> {
-  let Enclosed { span, elements, .. } = enclosed::<C, Paren, _>(inp, |_| true, argument)?;
+  let Enclosed { span, elements, .. } = enclosed::<C, Paren, _>(inp, |inp, _, arguments| {
+    arguments.push(argument(inp)?);
+    Ok(true)
+  })?;
   Ok(ArgumentList::new(span, elements))
 }
 
@@ -67,7 +71,10 @@ pub(super) fn committed_arguments<'inp, C: GraphqlContext<'inp>>(
 pub(super) fn committed_const_arguments<'inp, C: GraphqlContext<'inp>>(
   inp: &mut GraphqlInput<'inp, C>,
 ) -> PResult<'inp, ConstArguments<C::Slice>, C> {
-  let Enclosed { span, elements, .. } = enclosed::<C, Paren, _>(inp, |_| true, const_argument)?;
+  let Enclosed { span, elements, .. } = enclosed::<C, Paren, _>(inp, |inp, _, arguments| {
+    arguments.push(const_argument(inp)?);
+    Ok(true)
+  })?;
   Ok(ArgumentList::new(span, elements))
 }
 

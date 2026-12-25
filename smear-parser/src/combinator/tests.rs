@@ -149,8 +149,13 @@ mod enclosed {
     let mut next = 0;
     let (list, emitter) = parse_with::<Cx<'inp>, _>(
       |inp: &mut Input<'inp, Cx<'inp>>| {
-        let list =
-          enclosed::<_, Bracket, _>(inp, |kind| kind == Kind::Identifier, |inp| Ok(inp.take()))?;
+        let list = enclosed::<_, Bracket, _>(inp, |inp, kind, names| {
+          let begins = kind == Kind::Identifier;
+          if begins {
+            names.push(inp.take());
+          }
+          Ok(begins)
+        })?;
         next = inp.here()?;
         Ok(list)
       },

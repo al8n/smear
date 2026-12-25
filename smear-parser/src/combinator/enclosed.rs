@@ -29,8 +29,12 @@ pub(crate) struct Enclosed<T> {
 
 /// Elements between the marks of pair `D`, one behind the other.
 ///
-/// The closing mark is looked for first. At any other token `begins` says whether an element begins
-/// there, and one that does takes a token at least, so the list comes to its end.
+/// The closing mark is looked for first. At any other token `element` is told its kind and puts what
+/// begins there into the list, or takes nothing and answers `false`: no element begins there. One
+/// that does takes a token at least, so the list comes to its end.
+///
+/// An element puts itself into the list because a node is large: handed on, it would be copied once
+/// more.
 ///
 /// What is wrong with the marks is told through the emitter, and where that goes on, so does the
 /// list:
@@ -47,8 +51,7 @@ pub(crate) struct Enclosed<T> {
 #[inline(always)]
 pub(crate) fn enclosed<'inp, C, D, T>(
   inp: &mut Input<'inp, C>,
-  begins: impl Fn(Kind<'inp, C>) -> bool,
-  mut element: impl FnMut(&mut Input<'inp, C>) -> PResult<'inp, T, C>,
+  mut element: impl FnMut(&mut Input<'inp, C>, Kind<'inp, C>, &mut Vec<T>) -> PResult<'inp, bool, C>,
 ) -> PResult<'inp, Enclosed<T>, C>
 where
   C: Context<'inp, Lexer: Lexer<'inp, Offset = usize, Span = SimpleSpan>>,
@@ -73,10 +76,9 @@ where
         closer: (opener.end() > start).then_some(close),
       });
     }
-    if !begins(kind) {
+    if !element(inp, kind, &mut elements)? {
       break;
     }
-    elements.push(element(inp)?);
   }
   not_closed::<C, D>(inp, opener)?;
   Ok(Enclosed {

@@ -8,7 +8,7 @@ use super::*;
 pub(super) fn nonempty<'inp, C, D, T>(
   inp: &mut GraphqlInput<'inp, C>,
   expected: Expectation,
-  element: impl FnMut(&mut GraphqlInput<'inp, C>) -> PResult<'inp, T, C>,
+  mut element: impl FnMut(&mut GraphqlInput<'inp, C>) -> PResult<'inp, T, C>,
 ) -> PResult<'inp, (SimpleSpan, Vec<T>), C>
 where
   C: GraphqlContext<'inp>,
@@ -18,7 +18,10 @@ where
     span,
     elements,
     closer,
-  } = enclosed::<C, D, _>(inp, |_| true, element)?;
+  } = enclosed::<C, D, _>(inp, |inp, _, elements| {
+    elements.push(element(inp)?);
+    Ok(true)
+  })?;
   if elements.is_empty() {
     refuse_empty::<C, D>(inp, closer, expected)?;
   }
