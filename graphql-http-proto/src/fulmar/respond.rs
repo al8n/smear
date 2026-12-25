@@ -1,0 +1,178 @@
+//! Response-writing adapter over `h1-proto`.
+//!
+//! `Error::BufferTooSmall` never leaves this module: when the initial tail reservation is too
+//! small, the tail byte run grows to the exact `need` reported by `h1-proto` and the encode is
+//! retried once.
+
+use ::fulmar::proto::h1::{self, BodyPlan, NO_TRAILERS};
+
+use crate::connection::transmit::TxQueue;
+
+const INITIAL_INTERIM_CAP: usize = 64;
+/// Holds the CORS heads a browser is answered with. A head that does not fit is encoded again.
+const INITIAL_HEAD_CAP: usize = 1_024;
+const INITIAL_FRAMING_CAP: usize = 32;
+const INITIAL_FINISH_CAP: usize = 16;
+
+/// The server-side HTTP/1.1 connection type wrapped by this adapter.
+pub(crate) type H1 = h1::Connection<h1::Server, h1::General>;
+
+/// A response head's fields, in written order. Names are field-name tokens and values are checked
+/// field values.
+pub(crate) struct Fields<'a>(pub(crate) &'a [(&'a str, &'a [u8])]);
+
+/// Outbound response body framing plan.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Plan {
+  Empty,
+  Counted(u64),
+  Chunked,
+  CloseDelimited,
+}
+
+impl Plan {
+  const fn into_body_plan(self) -> BodyPlan {
+    match self {
+      Self::Empty => BodyPlan::None,
+      Self::Counted(n) => BodyPlan::ContentLength(n),
+      Self::Chunked => BodyPlan::Chunked,
+      Self::CloseDelimited => BodyPlan::CloseDelimited,
+    }
+  }
+}
+
+/// What [`framing`] leaves to write after the `n` spliced payload octets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Framing {
+  pub(crate) suffix: &'static [u8],
+}
+
+pub(crate) enum RespondError {
+  InvalidState(&'static str),
+  Refused,
+  Protocol,
+}
+
+fn map_error(error: h1::Error) -> RespondError {
+  match error {
+    h1::Error::InvalidState(reason) => RespondError::InvalidState(reason),
+    h1::Error::Refused(_) => RespondError::Refused,
+    h1::Error::Protocol(_) => RespondError::Protocol,
+    h1::Error::BufferTooSmall { .. } => {
+      RespondError::InvalidState("output buffer remained too small after growing")
+    }
+    _ => RespondError::InvalidState("unexpected h1-proto error"),
+  }
+}
+
+/// Encodes into `tx`'s tail byte run, growing to `need` and retrying once on `BufferTooSmall`.
+fn encode_into_tx<T>(
+  tx: &mut TxQueue,
+  initial_cap: usize,
+  mut encode: impl FnMut(&mut [u8]) -> Result<(usize, T), h1::Error>,
+) -> Result<T, RespondError> {
+  let mut run = tx
+    .reserve_run(initial_cap)
+    .ok_or(RespondError::InvalidState("transmit buffer size overflow"))?;
+  match encode(run.as_mut_slice()) {
+    Ok((written, value)) => {
+      run.commit(written);
+      Ok(value)
+    }
+    Err(h1::Error::BufferTooSmall { need, .. }) => {
+      drop(run);
+      let mut grown = tx
+        .reserve_run(need)
+        .ok_or(RespondError::InvalidState("transmit buffer size overflow"))?;
+      match encode(grown.as_mut_slice()) {
+        Ok((written, value)) => {
+          grown.commit(written);
+          Ok(value)
+        }
+        Err(error) => Err(map_error(error)),
+      }
+    }
+    Err(error) => Err(map_error(error)),
+  }
+}
+
+/// Queues a 1xx interim response via `send_interim` (empty reason: `HTTP/1.1 100 \r\n\r\n`).
+pub(crate) fn interim(
+  c: &mut H1,
+  code: u16,
+  f: &Fields<'_>,
+  tx: &mut TxQueue,
+) -> Result<(), RespondError> {
+  encode_into_tx(tx, INITIAL_INTERIM_CAP, |out| {
+    c.send_interim(code, f.0, out).map(|written| (written, ()))
+  })
+}
+
+/// Queues a final response head via `send_response`.
+pub(crate) fn head(
+  c: &mut H1,
+  code: u16,
+  reason: &'static [u8],
+  f: &Fields<'_>,
+  plan: Plan,
+  tx: &mut TxQueue,
+) -> Result<(), RespondError> {
+  let body_plan = plan.into_body_plan();
+  encode_into_tx(tx, INITIAL_HEAD_CAP, |out| {
+    c.send_response(code, reason, f.0, body_plan, out)
+      .map(|written| (written, ()))
+  })
+}
+
+/// Queues the single bodiless error head from a latched `Error::Protocol` via
+/// `send_error_response`; fulmar appends `Connection: close` after `f`, so `f` states no
+/// `Connection` and no `Content-Length` above 0.
+pub(crate) fn error_head(
+  c: &mut H1,
+  code: u16,
+  reason: &'static [u8],
+  f: &Fields<'_>,
+  tx: &mut TxQueue,
+) -> Result<(), RespondError> {
+  encode_into_tx(tx, INITIAL_HEAD_CAP, |out| {
+    c.send_error_response(code, reason, f.0, out)
+      .map(|written| (written, ()))
+  })
+}
+
+/// Queues the octets of `parts` as one piece of the body, framed as the response's plan requires.
+///
+/// The octets go out between the prefix and the suffix of [`framing`], which are the bytes
+/// `send_body` writes around them. So they are copied once, into space that was never zeroed.
+pub(crate) fn body(c: &mut H1, parts: &[&[u8]], tx: &mut TxQueue) -> Result<(), RespondError> {
+  let n = parts
+    .iter()
+    .try_fold(0_u64, |n, part| {
+      n.checked_add(u64::try_from(part.len()).ok()?)
+    })
+    .ok_or(RespondError::InvalidState("response body length overflow"))?;
+  let Framing { suffix } = framing(c, n, tx)?;
+  for part in parts {
+    tx.push_run_with_room(part, suffix.len());
+  }
+  tx.push_run(suffix);
+  Ok(())
+}
+
+/// Appends the framing prefix of `n` body octets as a byte run and returns its suffix.
+pub(crate) fn framing(c: &mut H1, n: u64, tx: &mut TxQueue) -> Result<Framing, RespondError> {
+  encode_into_tx(tx, INITIAL_FRAMING_CAP, |out| {
+    c.send_body_framing(n, out)
+      .map(|pf| (pf.prefix, Framing { suffix: pf.suffix }))
+  })
+}
+
+/// Ends the response body via `finish_body` with no trailers.
+pub(crate) fn finish(c: &mut H1, tx: &mut TxQueue) -> Result<(), RespondError> {
+  encode_into_tx(tx, INITIAL_FINISH_CAP, |out| {
+    c.finish_body(NO_TRAILERS, out).map(|written| (written, ()))
+  })
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests;

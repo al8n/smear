@@ -1,8 +1,6 @@
 [package]
 name = "graphql-http-proto"
-# Not published until the owner decides to publish the machine (Q3a, 2026-12-17). The facade task
-# that mounts it as `smear::http` lifts this together with the entry in `ci/downstream_pairs.py`'s
-# `UNMOUNTED`.
+# Not published yet. The facade does not mount it yet.
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -12,6 +10,8 @@ homepage.workspace = true
 license.workspace = true
 description = "The GraphQL server machine, Sans-I/O: one state machine per connection for GraphQL over HTTP, SSE, graphql-transport-ws, multipart uploads and downloads."
 readme = "README.md"
+keywords = ["graphql", "server", "sans-io", "http", "websocket"]
+categories = ["network-programming", "web-programming", "no-std"]
 
 [dependencies]
 # The members the machine uses, never the facade `smear`: the facade will mount the machine, and
@@ -23,8 +23,8 @@ smear-compiler = { workspace = true, features = ["graphql"] }
 
 # fulmar's umbrella from crates.io. Its defaults (`std`, `websocket`, `trace`, `tokio`) are off, and
 # `tokio` would turn on its reactor. Every 0.0.x release is semver-incompatible with the last, so
-# the pin is exact; a later fulmar is a change of its own. `formdata` joins the list with uploads.
-fulmar = { version = "=0.0.1", default-features = false, features = ["websocket"] }
+# the pin is exact; a later fulmar is a change of its own.
+fulmar = { version = "=0.0.1", default-features = false, features = ["websocket", "formdata"] }
 
 # The two tiers turn `bytes_1` on and nothing else does: heap code needs it, and it links `alloc`
 # whatever its features, so as a required dependency it would put `alloc` into the build with no
@@ -64,5 +64,16 @@ introspection = ["smear-compiler/introspection"]
 # refused and reported.
 assert-contracts = []
 
+# `std` alone, so that every build with a standard library runs the rows. `assert-contracts` adds the
+# connection's own checks after each call.
+[[test]]
+name = "machine"
+path = "tests/machine/main.rs"
+required-features = ["std"]
+
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
