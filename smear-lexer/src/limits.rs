@@ -45,9 +45,9 @@
 //! whole document while every level leaves two more parser frames live: measured at `6f39cb9`,
 //! 3.5 KB of that shape aborted a 2 MiB thread at 702 levels with the ceiling never firing.
 //!
-//! The bound that holds the native stack is therefore `smear-parser`'s `lossless::depth` — one
-//! RAII level per nesting delimiter the **parse** descends through, released by leaving the frame
-//! rather than by seeing a byte. That module carries the reasoning, and every number below is
+//! The bound that holds the native stack is therefore the parse's own: one level for each nesting
+//! delimiter that the **parse** descends through, which its input counts and gives back when the
+//! production returns, not when it sees a byte. A lossless door sets it, and every number below is
 //! still what sizes it: the ceiling it enforces is read from these types.
 //!
 //! What this counter keeps is a real job, and two of them:
@@ -63,14 +63,11 @@
 //!   *not* match, pair-blindness pins the tally below the parse's depth however the two numbers
 //!   compare. That is smear issue #169, and the parse side now ends the document itself rather
 //!   than relying on either qualifier.
-//! - **It is what latches tokora's poison boundary**, and that latch is what stops a
-//!   machine-generated file from being lexed to the end after it has already proved it goes too
-//!   deep — including stopping the *diagnostics* the rest of the file would otherwise produce,
-//!   since tokora reports every lexer error a scan crosses. See
-//!   `smear-parser/src/lossless/runner.rs` for why smear keeps the latch, and
-//!   `smear-parser/src/lossless/depth`'s `The refusal ends the document` for how the parse side
-//!   reaches the same end with no cell at all: the refusal rides out on the error value and the
-//!   document roots stop on it.
+//! - **It is what stops the lexer**, and with it a machine-generated file from being lexed to the end
+//!   after it has already proved it goes too deep — including the *diagnostics* the rest of the file
+//!   would otherwise produce, since each lexer error is told that the parse comes to. A level that
+//!   the parse refuses ends the document likewise: a stop is no error of the text, and no root goes on
+//!   behind it.
 
 use tokora::state::{
   LimitExceeded, Limiter, RecursionLimitExceeded, RecursionLimiter, State, TokenLimiter,
@@ -90,8 +87,8 @@ use tokora::state::{
 /// sides and only one of them equals what recurses:
 ///
 /// - the **lexer's** tally, in the types below, which is pair-blind and steps on bytes;
-/// - the **parse's** own frame budget, `smear-parser`'s `lossless::depth`, one RAII level per
-///   delimiter a lossless production descends through.
+/// - the **parse's** own budget of levels, one for each delimiter a lossless production descends
+///   through.
 ///
 /// The second is the one this number exists for. The first is a cheap pre-filter that fires
 /// earlier for well-formed input, and it was the *only* check for one release — which is the
@@ -213,16 +210,9 @@ use tokora::state::{
 /// this ceiling binds long before the validator's does.
 ///
 /// **At the lossless door, raising it past [`HARD_MAX`] does not reach the parse.** That is
-/// smear's own wall now, derived against the same 2 MiB stack this constant is, and the doors
-/// install `min(what the caller asked for, HARD_MAX)` as *the* recursion budget through
-/// `cst::parse_lossless_with_context`. A request above it is answered with a positioned
-/// diagnostic at [`HARD_MAX`] rather than with the depth that was asked for.
-///
-/// It used to be tokora's `PARSE_DEFAULT_DEPTH` that supplied that wall, by accident: the
-/// lossless drivers built their own context and there was no hook for a caller to raise it, so a
-/// lossless parse refused at `min(this number, whatever tokora defaulted to)`. That number is not
-/// smear's, and upstream moved it twice inside one unreleased window — 64, then 16, then 32
-/// — with nothing in this workspace failing to compile over any of it.
+/// smear's own wall, derived against the same 2 MiB stack this constant is, and the doors give the
+/// parse `min(what the caller asked for, HARD_MAX)` levels. A request above it is answered with a
+/// positioned diagnostic at [`HARD_MAX`] rather than with the depth that was asked for.
 ///
 /// The *syntactic* door has no such cap and needs none, because the state there is the consumer's:
 /// a caller who raises the ceiling in it has said something about their own stack by construction.
@@ -269,9 +259,9 @@ const _: () = assert!(
 /// The greatest nesting ceiling a **lossless** parse will run under, whatever a caller asks for.
 ///
 /// [`MAX_NESTING_DEPTH`] is the default; this is the wall. `LosslessLimits::parse_ceiling` clamps
-/// the caller's request to it, and that number is installed as *the* recursion budget of the parse
-/// through `cst::parse_lossless_with_context`, so a request above this one is answered with a
-/// positioned diagnostic at this depth rather than with the depth that was asked for. GraphQLx's
+/// the caller's request to it, and that is how many levels the parse is given, so a request above
+/// this one is answered with a positioned diagnostic at this depth rather than with the depth that was
+/// asked for. GraphQLx's
 /// doors clamp lower, to [`HARD_MAX_GRAPHQLX`], for the heavier frames of its typed forms and its
 /// `const { … }` blocks.
 ///
@@ -280,11 +270,8 @@ const _: () = assert!(
 /// The two doors do not have the same shape of escape hatch. The **syntactic** door's input and its
 /// state are the consumer's, so a caller who raises the ceiling there has, by construction, said
 /// something about the stack their own code runs on. The **lossless** doors are smear's own six
-/// functions: they build the context, so a `usize` handed to one of them is a request smear is
+/// functions: they build the input, so a `usize` handed to one of them is a request smear is
 /// obliged to either honour or refuse, and honouring an arbitrary one is honouring a `SIGABRT`.
-/// Before `parse_lossless_with_context` existed the accident of tokora's own parse-side default
-/// supplied the wall; it is a number smear does not choose and upstream moved it twice inside one
-/// unreleased window (64, then 16, then 32), so it was never a wall this workspace could point at.
 ///
 /// # The measurement this is derived from
 ///
@@ -700,11 +687,10 @@ impl State for SyntacticLimits {
 /// combined tracker, and it is settable so that a caller who wants the lex to stop early can say
 /// where.
 ///
-/// **Neither of those two is a total-work bound**, and an earlier revision of this paragraph said
-/// the token one was. The `Limiter` half of this type is the lexer's rewindable state, so a
-/// recovery scan that finds nothing restores it and refunds every charge it made; what survives is
-/// the count of lexemes that survived. [`max_tokens`](Self::max_tokens) states what that ceiling
-/// therefore bounds.
+/// **Neither of those two is a total-work bound.** The `Limiter` half of this type is the lexer's
+/// rewindable state, so a recovery scan that finds nothing restores it and refunds every charge it
+/// made; what survives is the count of lexemes that survived. [`max_tokens`](Self::max_tokens) states
+/// what that ceiling therefore bounds.
 ///
 /// # Two ceilings, and they count different things — smear issue #193
 ///
@@ -715,27 +701,26 @@ impl State for SyntacticLimits {
 /// | | counts | lives in | a rollback | what it is for |
 /// |---|---|---|---|---|
 /// | [`max_tokens`](Self::max_tokens) | lexemes the scanner attempted, that a rewind kept | this type, i.e. `Lexer::State` | **refunds it** | *how much document do I want looked at* |
-/// | [`max_produce_events`](Self::max_produce_events) | every item the lexer handed back, **a re-lex included** | tokora's `Input` | cannot reach it | *how much work may this document buy* |
+/// | [`max_produce_events`](Self::max_produce_events) | every item the lexer handed back | the parse's input | gives nothing back | *how much work may this document buy* |
 ///
-/// Measured, because the gap is the whole reason both exist: `[ type ] ` repeated 2 000 times is
-/// 12 000 lexical items, and it needs recovery at every one of them. Under
-/// `with_max_tokens(12_000)` it parses to the end, and the parse produces **99 963** items —
-/// 8.33× the ceiling, which is smear issue #168's scan allowance (`8n + 4096`) rather than
-/// anything the caller asked for. That document makes no look-ahead; one whose definition headers
-/// do can buy as much again under the look-ahead meter, `16n + 8192` in all, plus the calls in
-/// flight. Under `with_max_produce_events(12_000)` the same document is
-/// **refused**, with four lexemes committed: the first recovery scan alone spends the budget. Both
-/// answers are correct for the question their knob asks, and neither answers the other's.
+/// The gap is the whole reason both exist: `[ type ] ` repeated 2 000 times is 12 000 lexical items,
+/// and it needs recovery at every one of them. Under `with_max_tokens(12_000)` it parses to the end,
+/// and the parse goes over some 100 000 items, eight times the ceiling, which is the scan allowance
+/// (`8n + 4096`) rather than anything the caller asked for. That document makes no look-ahead; one
+/// whose definition headers do can buy as much again, `16n + 8192` in all, plus the calls in flight.
+/// Under `with_max_produce_events(12_000)` the same document is **refused**, a third into it: an input
+/// holds some four thousand items for whoever goes back over them, and what lies behind them is lexed
+/// anew by each search. Both answers are correct for the question their knob asks, and neither answers
+/// the other's.
 ///
 /// So a caller who wants a document ceiling sets the first, a caller defending against a hostile
-/// document sets the second, and a caller who wants both sets both. The durable one is checked in
-/// front of the lexer, so where both are configured it is the one that fires.
+/// document sets the second, and a caller who wants both sets both. The second is checked in front of
+/// the lexer, so where both would refuse the same item it is the one that does.
 ///
-/// The durable half reaches a parse only through a **lossless door**, which is the one place an
-/// `InputContext` is built. A bare lexer driven through
-/// [`Lexer::with_state`](tokora::Lexer::with_state) has no `Input` and therefore no durable tally
-/// at all, so the number is inert there; `max_tokens` is the ceiling that surface honours, and
-/// `smear/tests/lossless_ceiling_doors.rs` is the gate on it.
+/// It reaches a parse only through a **lossless door**, which hands it to the input. A bare lexer
+/// driven through [`Lexer::with_state`](tokora::Lexer::with_state) has no input, so the number is inert
+/// there; `max_tokens` is the ceiling that surface honours, and `smear/tests/lossless_ceiling_doors.rs`
+/// is the gate on it.
 ///
 /// ```
 /// use smear_lexer::limits::{LosslessLimits, MAX_NESTING_DEPTH};
@@ -789,9 +774,8 @@ pub struct LosslessLimits {
   braces: usize,
   /// The **durable** produce-event ceiling a lossless parse door installs on the input.
   ///
-  /// Configuration only: nothing here ever charges it. The cell it configures is tokora's
-  /// [`TokenBudgetTally`](tokora::input::TokenBudgetTally), which lives on the `Input` and which
-  /// this type cannot reach — see [`max_produce_events`](Self::max_produce_events).
+  /// Configuration only: nothing here ever charges it. It is the parse's input that counts — see
+  /// [`max_produce_events`](Self::max_produce_events).
   produce_events: usize,
   /// The most diagnostics a lossless door lets the parse keep.
   ///
@@ -901,56 +885,43 @@ impl LosslessLimits {
   /// `usize::MAX` by default, which is tokora's own sentinel for *no ceiling*, so a caller who
   /// never names this gets exactly the parse they got before it existed.
   ///
-  /// # Where it is enforced, and why that is the whole of it
+  /// # Where it is enforced
   ///
-  /// Each lossless door installs it as tokora's
-  /// [`TokenBudget`](tokora::input::TokenBudget), through `lossless_context`. That budget is
-  /// charged by tokora's driver at its single lexing chokepoint, **in front of the lexer**, into a
-  /// cell that is not a [`Checkpoint`](tokora::input::Checkpoint) field, that the state re-key
-  /// behind `set_state`/`state_mut` does not reach, and that has no public mutator. So no rollback
-  /// can hand a charge back, and no grammar code can lower the count.
+  /// Each lossless door hands it to the input as its budget of items, which the input checks in front
+  /// of the lexer. Going back gives nothing back, and no production can lower the count.
   ///
   /// [`max_tokens`](Self::max_tokens) cannot carry that guarantee and the reason is its
-  /// *location*, not the direction of its increment: its tally is a field of this type, this type
-  /// is [`Lexer::State`](tokora::Lexer::State), and lossless recovery's `sync_balanced` restores
-  /// the lexer state on its no-match exit. smear issue #183 moved the increment to the right place
-  /// inside the hook and could not move the hook.
+  /// *location*: its tally is a field of this type, this type is
+  /// [`Lexer::State`](tokora::Lexer::State), and a recovery that searches and finds nothing restores
+  /// the lexer's state.
   ///
   /// # What it counts, which is not the document
   ///
-  /// Every item the lexer hands back — tokens, trivia and lexer errors alike, **and a re-lex
-  /// again**. A region a rollback made the cache unable to keep is lexed twice and charged twice,
-  /// so this is a bound on **work** and not a token census. tokora states the same thing from its
-  /// side: *calibrate against produce-events, not against a token census.*
+  /// Every item the lexer hands back — tokens, trivia and lexer errors alike. What the parse goes back
+  /// over is there for it, some four thousand items, and is not charged for again; what lies behind
+  /// them is lexed anew, and charged for anew. So this is a bound on **work**, and no less than the
+  /// text's lexemes will do.
   ///
-  /// Measured, and the number is the reason the two knobs are two: `[ type ] ` repeated 2 000
-  /// times is 12 000 lexical items and needs recovery at each of them.
-  /// `with_max_produce_events(12_000)` **refuses** it after four committed lexemes, because the
-  /// first recovery scan alone spends the whole budget. The same document under
-  /// `with_max_tokens(12_000)` parses to the end and costs 99 963 produce-events. A caller sizing
-  /// this number against a document's lexeme count is sizing it against the wrong quantity; what
-  /// it is for is *how much scanning may an untrusted document buy*. #168's scan allowance,
-  /// `8 * committed + 4096`, bounds the recovery scans, and the look-ahead meter beside it bounds
-  /// the look-aheads a broken definition header makes by the same figure, so the multiplier to size
-  /// it with is `16 * committed + 8192`, plus the calls in flight, or `8 * committed + 4096` for a
-  /// document that makes no look-ahead. The calls in flight are bounded by the document rather
-  /// than by a constant; [`max_tokens`](Self::max_tokens) says why.
+  /// Calibrate it against the work, not against the text: `[ type ] ` repeated 2 000 times is 12 000
+  /// lexical items and needs recovery at each of them, and `with_max_produce_events(12_000)`
+  /// **refuses** it, where `with_max_tokens(12_000)` parses it to the end. The recovery scans go over
+  /// `8 * committed + 4096` items at most, and the look-aheads a broken definition header makes over as
+  /// many again, so `16 * committed + 8192` is never refused but for the calls in flight, and
+  /// `8 * committed + 4096` on a document that makes no look-ahead. The calls in flight are bounded by
+  /// the document rather than by a constant; [`max_tokens`](Self::max_tokens) says why.
   ///
   /// # A refusal is terminal and it is one diagnostic
   ///
-  /// tokora refuses the item **silently**: the refusal has no diagnostic channel, so the item is
-  /// dropped, the poison boundary is latched, and a root loop's next peek answers end of input.
-  /// smear mints the report — the dialect's `TokenBudgetExhausted`, at an empty span on the
-  /// parse's committed end — in `lossless::depth::drain_unless_stopped`, which is the one frame
-  /// every document root's entry production goes through. The tail is never read, so the refusal
-  /// costs one diagnostic rather than one per remaining lexeme, and the tree still covers every
-  /// byte with the unread tail tiled as a gap run.
+  /// The parse stops in front of the item, and the door tells it: the dialect's
+  /// `TokenBudgetExhausted`, at an empty span behind the last token the parse took. The tail is never
+  /// read, so the refusal costs one diagnostic rather than one per remaining lexeme, and the tree
+  /// still covers every byte with the unread tail tiled as a gap run.
   ///
   /// # It is inert on a bare lexer, deliberately
   ///
-  /// A durable tally is a property of an `Input`, and
-  /// [`Lexer::with_state`](tokora::Lexer::with_state) builds none. A caller driving the lexer
-  /// directly is bounded by [`max_tokens`](Self::max_tokens) and by nothing here.
+  /// It is the input that counts, and [`Lexer::with_state`](tokora::Lexer::with_state) builds none. A
+  /// caller driving the lexer directly is bounded by [`max_tokens`](Self::max_tokens) and by nothing
+  /// here.
   #[inline(always)]
   pub const fn max_produce_events(&self) -> usize {
     self.produce_events
@@ -1030,10 +1001,8 @@ impl LosslessLimits {
   /// through `open_brace` and `close_brace`, which count the brace and charge nothing of their
   /// own. Input **no** rule matches reaches the charge through `cst_default_error`, the logos
   /// `error(…)` callback, which is a charge route and not a rule. But the tally is a field of this
-  /// type, this type is
-  /// [`Lexer::State`](tokora::Lexer::State), and lossless recovery scans ahead through tokora's
-  /// `InputRef::sync_balanced`, whose no-match exit **restores the lexer state** along with the
-  /// position, the dedup watermark and the emissions. Every charge that scan made comes back with
+  /// type, this type is [`Lexer::State`](tokora::Lexer::State), and a recovery scan that finds nothing
+  /// **restores the lexer state** along with the position. Every charge that scan made comes back with
   /// it, so a lexeme crossed by eight failed scans is charged once.
   ///
   /// What this ceiling refuses past is therefore *surviving lexemes plus the attempt in flight*,
@@ -1044,62 +1013,31 @@ impl LosslessLimits {
   ///
   /// # The durable number, which is the one a defence is sized against
   ///
-  /// The count no rollback refunds is the input layer's — `TokenBudgetTally::spent`, every item
-  /// tokora's driver ever handed back, a re-lex included. What bounds *that* is smear issue #168's
-  /// scan allowance, read by `allowances` in `smear-parser/src/lossless/recover.rs`, which refuses
-  /// to start a recovery scan once
+  /// What a parse goes over is not bounded by this number but by the scan allowance, which
+  /// `allowances` in `smear-parser/src/lossless/recover.rs` reads: no recovery scan starts once
   ///
   /// ```text
-  /// spent - look_ahead_spent > SCAN_ALLOWANCE_FACTOR * committed + SCAN_ALLOWANCE_FLOOR
+  /// spent - looked > SCAN_ALLOWANCE_FACTOR * taken + SCAN_ALLOWANCE_FLOOR
   /// ```
   ///
-  /// and whose `committed` is this tally, so it is at most `max_tokens + 1`. `look_ahead_spent` is
-  /// what the look-aheads a broken definition header makes have lexed, and a meter of the same
-  /// figure bounds it apart. **A `with_max_tokens(n)` budget therefore permits on the order of
-  /// `16n + 8192` produce-events rather than `n`**, plus the recovery call and the look-ahead in
-  /// flight, and `8n + 4096` on a document that makes no look-ahead; that module's docs are where
-  /// the two constants and their derivation live. The work in flight is not in that figure and has
-  /// no constant bound: a look-ahead's 256-token cap counts the tokens the parser is handed, and a
-  /// run of lexer errors hands it none, so one admitted look-ahead can cross a run as long as the
-  /// input. A caller who wants that number bounded outright, rather than bounded by a multiple,
-  /// sets [`max_produce_events`](Self::max_produce_events) beside this one.
+  /// where `taken` is the items that the parse has kept, at most `max_tokens + 1`, `spent` counts those
+  /// it went back over as well, and `looked` is what the look-aheads that a broken definition header
+  /// makes went over, which a meter of the same figure bounds apart. **A `with_max_tokens(n)` budget
+  /// therefore permits a parse on the order of `16n + 8192` items rather than `n`**, plus the recovery
+  /// call and the look-ahead in flight, and `8n + 4096` on a document that makes no look-ahead; that
+  /// module's docs are where the two constants and their derivation live. The work in flight is not in
+  /// that figure and has no constant bound: a look-ahead's 256-token cap counts the tokens the parser is
+  /// handed, and a run of lexer errors hands it none, so one admitted look-ahead can cross a run as long
+  /// as the input. A caller who wants the work bounded outright, rather than by a multiple, sets
+  /// [`max_produce_events`](Self::max_produce_events) beside this one.
   ///
-  /// Measured, because the multiplier is the whole of the difference, on a document that makes no
-  /// look-ahead: `[ type ] ` repeated 2 000 times is 12 000 lexical items;
-  /// `with_max_tokens(12_000)` **completes** — the tally is refunded by every failed scan, so it
-  /// never gets past the 12 000 lexemes the document actually contains and nothing is ever refused
-  /// on its account — and the parse records **99 963** produce-events.
-  /// That ratio belongs to the two constants and not to that document: it is
+  /// `[ type ] ` repeated 2 000 times is 12 000 lexical items; `with_max_tokens(12_000)` **completes**,
+  /// since every failed scan refunds the tally, and the parse goes over some 100 000 items. That ratio
+  /// belongs to the two constants and not to that document: it is
   /// `SCAN_ALLOWANCE_FACTOR + SCAN_ALLOWANCE_FLOOR / n`.
   /// `max_tokens_does_not_bound_the_work_the_scan_allowance_does`, in
-  /// `smear/tests/resync_allowance.rs`, is the pin on both sides of that ceiling, and what it runs
-  /// is two shapes at two sizes in each dialect: **8.330 / 8.164** for `[ type ] ` at 12 000 and
-  /// 24 000 items, **8.337 / 8.169** for `! ` at the same two. Those four are the readings
-  /// something in this tree reproduces.
-  ///
-  /// Wider than that gate, and marked so because nothing reproduces it: 8.330 / 8.334 / 8.337 over
-  /// #168's four census shapes at 12 000 items in both dialects, and
-  /// 9.320 / 8.655 / 8.330 / 8.164 / 8.082 over `[ type ] ` at
-  /// 3 000 / 6 000 / 12 000 / 24 000 / 48 000 items as the floor amortises. That is a campaign
-  /// measurement, kept because re-deriving the bound wants it.
-  ///
-  /// **The durable cell is now reachable, and it is a knob of its own** — smear issue #193.
-  /// [`max_produce_events`](Self::max_produce_events) is tokora's `TokenBudget`, installed by
-  /// every lossless door through `lossless_context`, and it is the number to size a defence
-  /// against. It is not a re-pointing of *this* one, and that choice was made on a measurement:
-  /// the two count different quantities, and on the very document above they disagree by three
-  /// orders of magnitude. `with_max_tokens(12_000)` parses `[ type ] ` x2000 to the end;
-  /// `with_max_produce_events(12_000)` refuses it after **four** committed lexemes, because the
-  /// first recovery scan alone spends the budget.
-  ///
-  /// Re-pointing this name at that cell was the alternative and it is worse in two ways that are
-  /// not matters of taste. It would silently change the knob's **unit** from lexemes to
-  /// produce-events, so an existing caller who sized it against a document would start getting
-  /// truncated trees on exactly the malformed input a lossless parser exists for — and it would
-  /// make one public name mean two different things at the two surfaces that honour it, because a
-  /// bare [`Lexer::with_state`](tokora::Lexer::with_state) has no `Input` and therefore no durable
-  /// tally, which `smear/tests/lossless_ceiling_doors.rs` pins. Two names for two quantities is
-  /// the smaller hazard, and the type's own header carries the table that tells them apart.
+  /// `smear/tests/resync_allowance.rs`, is the pin on both sides of that ceiling, over two shapes at two
+  /// sizes in each dialect.
   ///
   /// # The unit changed, and the direction it changed in
   ///
@@ -1128,9 +1066,8 @@ impl LosslessLimits {
   /// The recursion budget a lossless **parse** actually runs under: [`max_nesting_depth`] clamped
   /// to [`HARD_MAX`].
   ///
-  /// This is the number each GraphQL lossless door installs through
-  /// `InputContext::with_recursion_limiter` and therefore the number `InputRef::descend` checks
-  /// against — one budget, not two. The clamp is here, on the type that owns both constants, rather
+  /// It is how many levels each GraphQL lossless door gives its input, and so what each production that
+  /// descends is checked against — one budget, not two. The clamp is here, on the type that owns both constants, rather
   /// than at the doors, because a door that applied it differently would be a door with a
   /// different ceiling and nothing would say so. GraphQLx's doors read their state's own
   /// `parse_ceiling` instead, which clamps to [`HARD_MAX_GRAPHQLX`].
