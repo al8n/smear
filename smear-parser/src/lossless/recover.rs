@@ -48,12 +48,7 @@
 
 use core::cell::Cell;
 
-use tokora::{
-  SimpleSpan, Token as _,
-  error::{TokenHint, Unclosed, UnexpectedEot},
-  input::Balance,
-  utils::DowncastRef,
-};
+use tokora::{SimpleSpan, Token as _, error::Unclosed, input::Balance, utils::DowncastRef};
 
 use super::{
   LosslessContext,
@@ -99,7 +94,7 @@ where
 
 /// Tells that the next token is none of `wanted`, or that the source ends there. **Nothing is taken.**
 ///
-/// The end is told behind the last token that was taken, and not behind the blank text that follows it.
+/// The end is told where the source ends, behind a text that the lexer has refused there.
 ///
 /// It is for a token that is worth more to the next production than it is in an `Error` node:
 ///
@@ -118,10 +113,8 @@ pub fn report_unexpected<'inp, C: LosslessContext<'inp>>(
   let (span, error): (SimpleSpan, C::Error) = match found {
     Some(found) => (found.span(), found.into()),
     None => {
-      let at = inp.offset();
-      let end: UnexpectedEndOf<'inp, C> =
-        UnexpectedEot::maybe_expected_of(at, None, TokenHint, Some(wanted.expected()));
-      (SimpleSpan::new(at, at), end.into())
+      let end: UnexpectedEndOf<'inp, C> = inp.unexpected_end(wanted);
+      (SimpleSpan::new(end.offset(), end.offset()), end.into())
     }
   };
   inp.emit(span, error)
