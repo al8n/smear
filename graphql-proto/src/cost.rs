@@ -1,16 +1,22 @@
 //! Draft-execution query cost and depth estimation ([`PreparedCost`] and [`measure`]).
 //!
-//! Schema- and policy-dependent facts (introspection counts, resolved slicing and sized field
-//! symbols, and per-field slicing summaries across concrete objects and interface implementors)
-//! are computed once into an immutable, `Send + Sync` [`PreparedCost`]. [`measure`] then runs
-//! after variable coercion, reading coerced integers from [`Coerced`] rather than raw request
-//! input so defaulted slicing variables and schema argument defaults are accounted for identically
-//! to draft §6.4.1 `CoerceArgumentValues`, with per-request work and memory bounded by the
-//! operation (and, when a spread is reached, a single pass over the document).
+//! Schema- and policy-dependent facts (introspection counts, the per-schema default introspection
+//! complexity ceiling, resolved slicing and sized field symbols, and per-field slicing summaries
+//! across concrete objects and interface implementors) are computed once into an immutable,
+//! `Send + Sync` [`PreparedCost`]. [`measure`] then runs after variable coercion, reading coerced
+//! integers from [`Coerced`] rather than raw request input so defaulted slicing variables and
+//! schema argument defaults are accounted for identically to draft §6.4.1 `CoerceArgumentValues`,
+//! with per-request work and memory bounded by the operation (and, when a spread is reached, a
+//! single pass over the document).
+//!
+//! Root-level introspection selections (`__schema` and `__type` at the operation root, including
+//! through root inline fragments and root fragment spreads) are checked against their own
+//! introspection complexity ceiling rather than [`CostPolicy::max_complexity`]. All other
+//! selections are checked against [`CostPolicy::max_complexity`].
 //!
 //! Each reachable fragment definition is evaluated once using an explicit stack and memoised as
-//! three terms `(a, b, c)` with `cost(F, k) = a + k * b + max(k, assumed_list_size) * c`,
-//! saturating at `u64::MAX`.
+//! three terms `(a, b, c)` with `cost(F, k) = a + k * b + max(k, assumed_list_size) * c` plus its
+//! direct introspection subtotal, saturating at `u64::MAX`. A saturated price is refused.
 
 #[cfg(all(test, feature = "std"))]
 mod tests;
@@ -76,12 +82,13 @@ impl core::error::Error for TooManySlicingArguments {}
 
 const DEFAULT_MAX_DEPTH: NonZeroU32 = NonZeroU32::new(32).expect("32 is non-zero");
 const DEFAULT_MAX_COMPLEXITY: NonZeroU64 = NonZeroU64::new(10_000).expect("10_000 is non-zero");
+const DEFAULT_INTROSPECTION_HEADROOM: u64 = 2;
 const DEFAULT_ASSUMED_LIST_SIZE: NonZeroU32 = NonZeroU32::new(10).expect("10 is non-zero");
 const DEFAULT_INTROSPECTION: bool = true;
 
-/// Policy governing [`measure`]: maximum depth, maximum estimated complexity, list multiplier
-/// defaults, slicing arguments (at most [`MAX_SLICING_ARGUMENTS`]), sized fields, and
-/// introspection admission.
+/// Policy governing [`measure`]: maximum depth, maximum estimated ordinary complexity, optional
+/// override for root-level introspection complexity, list multiplier defaults, slicing arguments
+/// (at most [`MAX_SLICING_ARGUMENTS`]), sized fields, and introspection admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
@@ -90,6 +97,8 @@ pub struct CostPolicy {
   max_depth: NonZeroU32,
   #[cfg_attr(feature = "serde", serde(default = "default_max_complexity"))]
   max_complexity: NonZeroU64,
+  #[cfg_attr(feature = "serde", serde(default))]
+  max_introspection_complexity: Option<NonZeroU64>,
   #[cfg_attr(feature = "serde", serde(default = "default_assumed_list_size"))]
   assumed_list_size: NonZeroU32,
   #[cfg_attr(
@@ -194,13 +203,16 @@ impl Default for CostPolicy {
 }
 
 impl CostPolicy {
-  /// Returns the default cost policy: depth 32, complexity 10 000, assumed list size 10, slicing
-  /// arguments `["first", "last", "limit"]`, sized fields `["edges", "nodes"]`, and introspection
-  /// enabled.
+  /// Returns the default cost policy: depth 32, ordinary complexity 10 000, per-schema
+  /// introspection ceiling (`None`, derived in [`PreparedCost::new`] as `2 *` the estimated
+  /// complexity of `graphql-js`'s `getIntrospectionQuery()` with all options enabled), assumed
+  /// list size 10, slicing arguments `["first", "last", "limit"]`, sized fields
+  /// `["edges", "nodes"]`, and introspection enabled.
   pub fn new() -> Self {
     Self {
       max_depth: default_max_depth(),
       max_complexity: default_max_complexity(),
+      max_introspection_complexity: None,
       assumed_list_size: default_assumed_list_size(),
       slicing_arguments: default_slicing_arguments(),
       sized_fields: default_sized_fields(),
@@ -216,11 +228,22 @@ impl CostPolicy {
     self
   }
 
-  /// Sets the maximum allowed estimated complexity.
+  /// Sets the maximum allowed estimated complexity for ordinary (non-root-introspection)
+  /// selections.
   #[inline]
   #[must_use]
   pub fn with_max_complexity(mut self, n: NonZeroU64) -> Self {
     self.max_complexity = n;
+    self
+  }
+
+  /// Sets an explicit complexity ceiling for root-level introspection (`__schema` and `__type`),
+  /// overriding the per-schema default (`2 *` the standard `graphql-js` `getIntrospectionQuery()`
+  /// complexity) derived in [`PreparedCost::new`].
+  #[inline]
+  #[must_use]
+  pub fn with_max_introspection_complexity(mut self, n: NonZeroU64) -> Self {
+    self.max_introspection_complexity = Some(n);
     self
   }
 
@@ -271,10 +294,19 @@ impl CostPolicy {
     self.max_depth
   }
 
-  /// Returns the maximum allowed estimated complexity.
+  /// Returns the maximum allowed estimated complexity for ordinary (non-root-introspection)
+  /// selections.
   #[inline]
   pub const fn max_complexity(&self) -> NonZeroU64 {
     self.max_complexity
+  }
+
+  /// Returns the explicit complexity ceiling for root-level introspection (`__schema` and
+  /// `__type`), or `None` when [`PreparedCost::new`] derives the default from the schema (`2 *`
+  /// the standard `graphql-js` `getIntrospectionQuery()` complexity).
+  #[inline]
+  pub const fn max_introspection_complexity(&self) -> Option<NonZeroU64> {
+    self.max_introspection_complexity
   }
 
   /// Returns the assumed element count for unsliced list fields.
@@ -469,11 +501,70 @@ impl IntrospectionSizes {
   }
 }
 
+/// Computes the exact estimated complexity of `graphql-js`'s standard `getIntrospectionQuery()`
+/// (with all seven boolean options enabled and `typeDepth: 9`) on a schema with `sizes`,
+/// saturating at `u64::MAX`.
+fn standard_introspection_complexity(sizes: &IntrospectionSizes) -> u64 {
+  // `TypeRef` selects `kind`, `name`, and 9 nested `ofType { name kind ... }` wrappers: 2 + 9*3.
+  const TYPE_REF: u64 = 29;
+  // `type { ...TypeRef }` / `interfaces { ...TypeRef }` / `possibleTypes { ...TypeRef }`.
+  const TYPE_REF_UNIT: u64 = 1 + TYPE_REF;
+  // `InputValue` selects 5 scalar fields plus `type { ...TypeRef }`: 5 + 30 = 35 (+1 wrapper = 36).
+  const INPUT_VALUE_UNIT: u64 = 1 + 5 + TYPE_REF_UNIT;
+
+  let types = sizes.types.max(1);
+  let directives = sizes.directives.max(1);
+  let locations = sizes.locations.max(1);
+  let fields = sizes.fields.max(1);
+  let args = sizes.args.max(1);
+  let input_fields = sizes.input_fields.max(1);
+  let enum_values = sizes.enum_values.max(1);
+  let interfaces = sizes.interfaces.max(1);
+  let possible_types = sizes.possible_types.max(1);
+
+  let args_cost = args.saturating_mul(INPUT_VALUE_UNIT);
+  // `__Type.fields`: 1 (field) + 4 scalars + `type { ...TypeRef }` (30) + `args { ...InputValue }`.
+  let full_type_fields = fields.saturating_mul(35u64.saturating_add(args_cost));
+  let full_type_input_fields = input_fields.saturating_mul(INPUT_VALUE_UNIT);
+  let full_type_interfaces = interfaces.saturating_mul(TYPE_REF_UNIT);
+  // `__Type.enumValues`: 1 (field) + 4 scalars (`name`, `description`, `isDeprecated`,
+  // `deprecationReason`).
+  let full_type_enum_values = enum_values.saturating_mul(5);
+  let full_type_possible_types = possible_types.saturating_mul(TYPE_REF_UNIT);
+
+  // `FullType`: 5 scalars (`kind`, `name`, `description`, `specifiedByURL`, `isOneOf`) + 5 lists.
+  let full_type = 5u64
+    .saturating_add(full_type_fields)
+    .saturating_add(full_type_input_fields)
+    .saturating_add(full_type_interfaces)
+    .saturating_add(full_type_enum_values)
+    .saturating_add(full_type_possible_types);
+
+  let types_cost = types.saturating_mul(1u64.saturating_add(full_type));
+  // `__Schema.directives`: 1 (field) + 5 scalars + `locations` + `args { ...InputValue }`.
+  let directive_entry = 6u64.saturating_add(locations).saturating_add(args_cost);
+  let directives_cost = directives.saturating_mul(directive_entry);
+
+  // `__schema` (1) + `description` (1) + 3 * (`query/mutation/subscriptionType { name kind }` = 3).
+  11u64
+    .saturating_add(types_cost)
+    .saturating_add(directives_cost)
+}
+
+/// Derives the default per-schema introspection complexity ceiling as
+/// `DEFAULT_INTROSPECTION_HEADROOM *` the standard introspection query complexity, saturating at
+/// `u64::MAX`.
+fn default_introspection_ceiling(sizes: &IntrospectionSizes) -> NonZeroU64 {
+  let raw = standard_introspection_complexity(sizes).saturating_mul(DEFAULT_INTROSPECTION_HEADROOM);
+  NonZeroU64::new(raw).expect("standard introspection complexity is at least 11")
+}
+
 /// Measured depth and estimated complexity of an accepted operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Shape {
   depth: u32,
   complexity: u64,
+  introspection_complexity: u64,
 }
 
 impl Shape {
@@ -483,10 +574,18 @@ impl Shape {
     self.depth
   }
 
-  /// Returns the estimated complexity of the operation.
+  /// Returns the total estimated complexity of the operation (ordinary selections plus root-level
+  /// introspection, saturating at `u64::MAX`).
   #[inline]
   pub const fn complexity(&self) -> u64 {
     self.complexity
+  }
+
+  /// Returns the estimated complexity of root-level introspection selections (`__schema` and
+  /// `__type`).
+  #[inline]
+  pub const fn introspection_complexity(&self) -> u64 {
+    self.introspection_complexity
   }
 }
 
@@ -494,12 +593,22 @@ impl Shape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IsVariant)]
 #[non_exhaustive]
 pub enum CostRefusal {
-  /// Estimated complexity exceeded [`CostPolicy::max_complexity`].
+  /// Estimated complexity of ordinary selections exceeded [`CostPolicy::max_complexity`] or
+  /// saturated at `u64::MAX`.
   #[non_exhaustive]
   Complexity {
-    /// The estimated complexity (saturated at `u64::MAX`).
+    /// The estimated ordinary complexity (saturated at `u64::MAX`).
     estimated: u64,
-    /// The policy's ceiling.
+    /// The policy's ordinary complexity ceiling.
+    max: u64,
+  },
+  /// Estimated complexity of root-level introspection selections (`__schema` and `__type`)
+  /// exceeded the introspection complexity ceiling or saturated at `u64::MAX`.
+  #[non_exhaustive]
+  IntrospectionComplexity {
+    /// The estimated introspection complexity (saturated at `u64::MAX`).
+    estimated: u64,
+    /// The effective introspection complexity ceiling for this schema and policy.
     max: u64,
   },
   /// Selection depth exceeded [`CostPolicy::max_depth`].
@@ -518,7 +627,27 @@ impl fmt::Display for CostRefusal {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match *self {
       Self::Complexity { estimated, max } => {
-        write!(f, "estimated complexity {estimated} exceeds {max}")
+        if estimated == u64::MAX && max == u64::MAX {
+          write!(
+            f,
+            "estimated complexity saturated at {estimated} (ceiling {max})"
+          )
+        } else {
+          write!(f, "estimated complexity {estimated} exceeds {max}")
+        }
+      }
+      Self::IntrospectionComplexity { estimated, max } => {
+        if estimated == u64::MAX && max == u64::MAX {
+          write!(
+            f,
+            "estimated introspection complexity saturated at {estimated} (ceiling {max})"
+          )
+        } else {
+          write!(
+            f,
+            "estimated introspection complexity {estimated} exceeds {max}"
+          )
+        }
       }
       Self::Depth { depth, max } => write!(f, "depth {depth} exceeds {max}"),
       Self::IntrospectionDisabled => f.write_str("introspection is disabled"),
@@ -767,10 +896,13 @@ impl PreparedIfaceField {
 /// Immutable, `Send + Sync` cost plan prepared once per `(Schema, CostPolicy)` pair and shared
 /// across requests in [`measure`].
 ///
-/// Folds in [`IntrospectionSizes`], resolves the policy's slicing-argument and sized-field names
-/// to schema symbols, and precomputes exact slicing summaries for concrete object fields and
-/// interface fields so every call to [`measure`] performs work and allocation bounded by the
-/// request's operation (and, when a spread is reached, a single pass over the request's document).
+/// Folds in [`IntrospectionSizes`], resolves the effective introspection complexity ceiling
+/// (either [`CostPolicy::max_introspection_complexity`] or `2 *` the standard `graphql-js`
+/// `getIntrospectionQuery()` complexity on `schema`), resolves the policy's slicing-argument and
+/// sized-field names to schema symbols, and precomputes exact slicing summaries for concrete
+/// object fields and interface fields so every call to [`measure`] performs work and allocation
+/// bounded by the request's operation (and, when a spread is reached, a single pass over the
+/// request's document).
 ///
 /// # Preconditions
 ///
@@ -781,6 +913,7 @@ impl PreparedIfaceField {
 pub struct PreparedCost {
   policy: CostPolicy,
   introspection_sizes: IntrospectionSizes,
+  max_introspection_complexity: NonZeroU64,
   introspection_lists: Box<[(FieldKey, u64)]>,
   /// `Sym`-indexed membership bitset for [`CostPolicy::sized_fields`] (`O(1)` lookup, linear
   /// build without comparison sorting).
@@ -808,14 +941,22 @@ const _: () = {
 };
 
 impl PreparedCost {
-  /// Prepares introspection counts, resolved policy symbols, and exact field slicing summaries for
-  /// `(schema, policy)`.
+  /// Prepares introspection counts, the effective introspection complexity ceiling, resolved
+  /// policy symbols, and exact field slicing summaries for `(schema, policy)`.
+  ///
+  /// When [`CostPolicy::max_introspection_complexity`] is `None`, the introspection ceiling is
+  /// computed once here as `2 *` the estimated complexity of `graphql-js`'s standard
+  /// `getIntrospectionQuery()` (with all seven boolean options enabled and `typeDepth: 9`) on
+  /// `schema`, saturating at `u64::MAX`.
   ///
   /// Because [`CostPolicy`] admits at most [`MAX_SLICING_ARGUMENTS`] (6) slicing-argument names,
   /// each prepared field summary holds at most six argument slots and is indexed directly by
   /// `(TypeId, field_ordinal)` for `O(1)` lookup in [`measure`].
   pub fn new(schema: &Schema, policy: CostPolicy) -> Self {
     let introspection_sizes = IntrospectionSizes::of(schema);
+    let max_introspection_complexity = policy
+      .max_introspection_complexity
+      .unwrap_or_else(|| default_introspection_ceiling(&introspection_sizes));
     let introspection_lists = prepare_introspection_lists(schema, &introspection_sizes);
     let assumed = u64::from(policy.assumed_list_size.get());
 
@@ -846,6 +987,7 @@ impl PreparedCost {
       return Self {
         policy,
         introspection_sizes,
+        max_introspection_complexity,
         introspection_lists,
         sized_bits,
         type_field_offsets: Box::new([]),
@@ -878,6 +1020,7 @@ impl PreparedCost {
     Self {
       policy,
       introspection_sizes,
+      max_introspection_complexity,
       introspection_lists,
       sized_bits,
       type_field_offsets: type_field_offsets.into_boxed_slice(),
@@ -897,6 +1040,17 @@ impl PreparedCost {
   #[inline]
   pub const fn introspection_sizes(&self) -> &IntrospectionSizes {
     &self.introspection_sizes
+  }
+
+  /// Returns the effective complexity ceiling for root-level introspection (`__schema` and
+  /// `__type`).
+  ///
+  /// Equals [`CostPolicy::max_introspection_complexity`] when set, or the per-schema default
+  /// (`2 *` the estimated complexity of `graphql-js`'s `getIntrospectionQuery()` with all options
+  /// enabled, saturating at `u64::MAX`) when `None`.
+  #[inline]
+  pub const fn max_introspection_complexity(&self) -> NonZeroU64 {
+    self.max_introspection_complexity
   }
 
   #[inline]
@@ -1530,8 +1684,13 @@ fn prepare_interface_fields(
 
 /// Measures `operation`'s selection depth and estimated complexity under `prepared`.
 ///
-/// Introspection admission is checked first, then depth, then complexity, so an operation crossing
-/// both depth and complexity ceilings reports [`CostRefusal::Depth`].
+/// Introspection admission is checked first, then depth, then ordinary complexity, then
+/// root-level introspection complexity, so an operation crossing both depth and complexity
+/// ceilings reports [`CostRefusal::Depth`]. Subtrees of `__schema` and `__type` at the operation
+/// root (including through root inline fragments and root fragment spreads) are checked against
+/// [`PreparedCost::max_introspection_complexity`]; all other selections are checked against
+/// [`CostPolicy::max_complexity`]. All arithmetic saturates at `u64::MAX`, and a saturated price
+/// is refused regardless of the ceiling.
 ///
 /// # Preconditions
 ///
@@ -1545,8 +1704,10 @@ fn prepare_interface_fields(
 /// - [`CostRefusal::IntrospectionDisabled`] when `!prepared.policy().introspection()` and a
 ///   reachable selection requests `__schema` or `__type`.
 /// - [`CostRefusal::Depth`] when the operation's depth exceeds `prepared.policy().max_depth()`.
-/// - [`CostRefusal::Complexity`] when the estimated complexity exceeds
-///   `prepared.policy().max_complexity()`.
+/// - [`CostRefusal::Complexity`] when the estimated ordinary complexity exceeds
+///   `prepared.policy().max_complexity()` or saturates at `u64::MAX`.
+/// - [`CostRefusal::IntrospectionComplexity`] when the estimated root-level introspection
+///   complexity exceeds `prepared.max_introspection_complexity()` or saturates at `u64::MAX`.
 pub fn measure<S, V>(
   schema: &Schema,
   prepared: &PreparedCost,
@@ -1589,15 +1750,16 @@ where
   let mut stack = FrameStack::new();
   stack.push(Frame::new(FrameKind::Root, root_type, root_selections));
 
-  let mut root_result = FieldResult::LEAF;
+  let mut root_result = RootResult::EMPTY;
 
   while let Some(top) = stack.last_mut() {
     if top.cursor >= top.selections.len() {
       let finished = stack.pop().expect("top frame exists");
       match finished.kind {
         FrameKind::Root => {
-          root_result = FieldResult {
-            cost: eval_terms(finished.a, finished.b, finished.c, assumed, assumed),
+          root_result = RootResult {
+            regular: eval_terms(finished.a, finished.b, finished.c, assumed, assumed),
+            introspection: finished.intro_cost,
             depth: finished.depth,
             has_introspection: finished.has_introspection,
           };
@@ -1608,6 +1770,7 @@ where
             a: finished.a,
             b: finished.b,
             c: finished.c,
+            intro_cost: finished.intro_cost,
             depth: finished.depth,
             has_introspection: finished.has_introspection,
           };
@@ -1621,6 +1784,7 @@ where
             parent.a = parent.a.saturating_add(finished.a);
             parent.b = parent.b.saturating_add(finished.b);
             parent.c = parent.c.saturating_add(finished.c);
+            parent.intro_cost = parent.intro_cost.saturating_add(finished.intro_cost);
             parent.depth = parent.depth.max(finished.depth);
             parent.has_introspection |= finished.has_introspection;
           }
@@ -1628,7 +1792,8 @@ where
         FrameKind::Field(info) => {
           if let Some(parent) = stack.last_mut() {
             let child = FieldResult {
-              cost: eval_terms(finished.a, finished.b, finished.c, info.child_k, assumed),
+              cost: eval_terms(finished.a, finished.b, finished.c, info.child_k, assumed)
+                .saturating_add(finished.intro_cost),
               depth: finished.depth,
               has_introspection: finished.has_introspection,
             };
@@ -1709,8 +1874,6 @@ where
     }
   }
 
-  let complexity = root_result.cost;
-
   if !policy.introspection && root_result.has_introspection {
     return Err(CostRefusal::IntrospectionDisabled);
   }
@@ -1720,20 +1883,50 @@ where
       max: policy.max_depth.get(),
     });
   }
-  if complexity > policy.max_complexity.get() {
+  let max_regular = policy.max_complexity.get();
+  if root_result.regular == u64::MAX || root_result.regular > max_regular {
     return Err(CostRefusal::Complexity {
-      estimated: complexity,
-      max: policy.max_complexity.get(),
+      estimated: root_result.regular,
+      max: max_regular,
+    });
+  }
+  let max_introspection = prepared.max_introspection_complexity.get();
+  if root_result.introspection == u64::MAX || root_result.introspection > max_introspection {
+    return Err(CostRefusal::IntrospectionComplexity {
+      estimated: root_result.introspection,
+      max: max_introspection,
     });
   }
 
   Ok(Shape {
     depth: root_result.depth,
-    complexity,
+    complexity: root_result
+      .regular
+      .saturating_add(root_result.introspection),
+    introspection_complexity: root_result.introspection,
   })
 }
 
-/// Completed cost summary for a `Root` or `Field` selection set.
+/// Completed cost summary for the root selection set, separating ordinary selections from
+/// root-level introspection (`__schema` and `__type`).
+#[derive(Clone, Copy)]
+struct RootResult {
+  regular: u64,
+  introspection: u64,
+  depth: u32,
+  has_introspection: bool,
+}
+
+impl RootResult {
+  const EMPTY: Self = Self {
+    regular: 0,
+    introspection: 0,
+    depth: 0,
+    has_introspection: false,
+  };
+}
+
+/// Completed cost summary for a `Field` selection set.
 #[derive(Clone, Copy)]
 struct FieldResult {
   cost: u64,
@@ -1750,12 +1943,14 @@ impl FieldResult {
 }
 
 /// Three-term summary of one fragment definition built in a single pass:
-/// `cost(F, k) = a + k * b + max(k, assumed_list_size) * c`.
+/// `cost(F, k) = a + k * b + max(k, assumed_list_size) * c` for ordinary selections, plus
+/// `intro_cost` for direct `__schema` / `__type` selections at the fragment's top level.
 #[derive(Clone, Copy)]
 struct Memo {
   a: u64,
   b: u64,
   c: u64,
+  intro_cost: u64,
   depth: u32,
   has_introspection: bool,
 }
@@ -1966,6 +2161,7 @@ struct Frame<'d, S> {
   a: u64,
   b: u64,
   c: u64,
+  intro_cost: u64,
   depth: u32,
   has_introspection: bool,
 }
@@ -1996,6 +2192,7 @@ impl<'d, S> Frame<'d, S> {
       a: 0,
       b: 0,
       c: 0,
+      intro_cost: 0,
       depth: 0,
       has_introspection: false,
     }
@@ -2061,6 +2258,7 @@ fn merge_memo<S>(parent: &mut Frame<'_, S>, res: Memo) {
   parent.a = parent.a.saturating_add(res.a);
   parent.b = parent.b.saturating_add(res.b);
   parent.c = parent.c.saturating_add(res.c);
+  parent.intro_cost = parent.intro_cost.saturating_add(res.intro_cost);
   parent.depth = parent.depth.max(res.depth);
   parent.has_introspection |= res.has_introspection;
 }
@@ -2068,19 +2266,25 @@ fn merge_memo<S>(parent: &mut Frame<'_, S>, res: Memo) {
 #[inline]
 fn merge_field<S>(parent: &mut Frame<'_, S>, info: FieldAccum, child: FieldResult) {
   let unit = 1u64.saturating_add(child.cost);
-  match info.mult {
-    FieldMult::Const(factor) => {
-      parent.a = parent.a.saturating_add(factor.saturating_mul(unit));
-    }
-    FieldMult::Inherited(extra) => {
-      parent.b = parent.b.saturating_add(extra.saturating_mul(unit));
-    }
-    FieldMult::MaxAssumedOrInherited { const_add, extra } => {
-      let w = extra.saturating_mul(unit);
-      if const_add > 0 {
-        parent.a = parent.a.saturating_add(const_add.saturating_mul(w));
+  if info.is_introspection {
+    // `__schema` and `__type` are non-list meta-fields (`FieldMult::Const(1)`).
+    debug_assert!(matches!(info.mult, FieldMult::Const(1)));
+    parent.intro_cost = parent.intro_cost.saturating_add(unit);
+  } else {
+    match info.mult {
+      FieldMult::Const(factor) => {
+        parent.a = parent.a.saturating_add(factor.saturating_mul(unit));
       }
-      parent.c = parent.c.saturating_add(w);
+      FieldMult::Inherited(extra) => {
+        parent.b = parent.b.saturating_add(extra.saturating_mul(unit));
+      }
+      FieldMult::MaxAssumedOrInherited { const_add, extra } => {
+        let w = extra.saturating_mul(unit);
+        if const_add > 0 {
+          parent.a = parent.a.saturating_add(const_add.saturating_mul(w));
+        }
+        parent.c = parent.c.saturating_add(w);
+      }
     }
   }
   parent.depth = parent.depth.max(1u32.saturating_add(child.depth));

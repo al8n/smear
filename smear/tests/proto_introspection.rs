@@ -1549,6 +1549,95 @@ fn the_full_introspection_query_fits_the_default_limits() {
   }
 }
 
+/// The committed standard introspection query passes under `CostPolicy::new()` on GitHub's and
+/// GitLab's schemas, matches the per-schema precomputed complexity exactly, and refuses 3x repeats
+/// via aliases under the introspection ceiling.
+#[test]
+fn the_standard_introspection_query_passes_the_default_cost_policy_on_large_schemas() {
+  use core::fmt::Write as _;
+
+  use smear::proto::{
+    coerce::Coerced,
+    cost::{CostPolicy, CostRefusal, PreparedCost, measure as measure_cost},
+    get_operation,
+  };
+
+  let (_, fragments) = INTROSPECTION_QUERY
+    .split_once("fragment FullType")
+    .expect("the committed introspection query defines FullType");
+  let mut triple_src = String::from("query TripleIntrospection {\n");
+  for i in 0..3usize {
+    let _ = writeln!(
+      triple_src,
+      "  s{i}: __schema {{\n\
+       \x20   description\n\
+       \x20   queryType {{ name kind }}\n\
+       \x20   mutationType {{ name kind }}\n\
+       \x20   subscriptionType {{ name kind }}\n\
+       \x20   types {{ ...FullType }}\n\
+       \x20   directives(includeDeprecated: true) {{\n\
+       \x20     name\n\
+       \x20     description\n\
+       \x20     isRepeatable\n\
+       \x20     isDeprecated\n\
+       \x20     deprecationReason\n\
+       \x20     locations\n\
+       \x20     args(includeDeprecated: true) {{ ...InputValue }}\n\
+       \x20   }}\n\
+       \x20 }}"
+    );
+  }
+  triple_src.push_str("}\nfragment FullType");
+  triple_src.push_str(fragments);
+
+  let triple_doc = Parser::with_parser::<
+    GraphqlLexer<'_, str>,
+    ExecutableDocument<&str>,
+    GraphqlErrors<&str>,
+    _,
+    GraphQL,
+  >(executable_document)
+  .parse_str(&triple_src)
+  .expect("triple introspection query parses");
+  let triple_op = get_operation(&triple_doc, None).expect("one operation");
+  let empty = Coerced::<()>::new();
+
+  for (name, sdl) in [
+    (
+      "github",
+      include_str!("fixtures/schemas/github_schema.graphql"),
+    ),
+    (
+      "gitlab",
+      include_str!("fixtures/schemas/gitlab_schema.graphql"),
+    ),
+  ] {
+    let (schema, document) = compile(sdl, INTROSPECTION_QUERY);
+    let op = get_operation(&document, None).expect("one operation");
+    let prepared = PreparedCost::new(&schema, CostPolicy::new());
+    let shape = measure_cost(&schema, &prepared, &document, op, &empty)
+      .unwrap_or_else(|e| panic!("{name}: default CostPolicy refused standard introspection: {e}"));
+    assert_eq!(
+      shape.complexity(),
+      shape.introspection_complexity(),
+      "{name}: standard introspection query has no ordinary selections"
+    );
+    assert_eq!(
+      shape.introspection_complexity() * 2,
+      prepared.max_introspection_complexity().get(),
+      "{name}: precomputed per-schema default must equal 2x the standard query complexity"
+    );
+    assert_eq!(
+      measure_cost(&schema, &prepared, &triple_doc, triple_op, &empty),
+      Err(CostRefusal::IntrospectionComplexity {
+        estimated: shape.introspection_complexity() * 3,
+        max: prepared.max_introspection_complexity().get(),
+      }),
+      "{name}: 3x aliased introspection query must be refused by the introspection ceiling"
+    );
+  }
+}
+
 /// The committed query is upstream's own: re-derived from graphql-js 17.1.0's
 /// `getIntrospectionQuery.ts` with seven flags on and `typeDepth` at 9, whenever
 /// `SMEAR_GRAPHQL_JS_17` points at a checkout — which the `proto-oracle` job's does.
