@@ -778,7 +778,7 @@ where
     // take: the receipt `charge` returns on acceptance is the only argument `fill` has, and it is
     // the selection, so there is no second walk for `fill` to make.
     let paid = self.table.charge(holder, visits, location)?;
-    self.table.fill(holder, paid);
+    self.table.fill(paid);
     visits.fragment_pass_charged();
     Ok(())
   }

@@ -7891,3 +7891,112 @@ fn a_missing_condition_variable_is_scanned_once() {
     "expected full variable name in message, got: {message}"
   );
 }
+
+/// Introspection's argument coercion error keeps the value span matched during coercion rather
+/// than scanning `field.arguments()` by name a second time.
+#[test]
+fn an_introspection_argument_error_uses_the_span_captured_at_coercion() {
+  struct NonStringVarSpace;
+
+  impl Values for NonStringVarSpace {
+    type Value = Value;
+
+    fn is_null(&self, _: &Value) -> bool {
+      false
+    }
+
+    fn as_bool(&self, _: &Value) -> Option<bool> {
+      None
+    }
+
+    fn as_str<'a>(&'a self, _: &'a Value) -> Option<&'a str> {
+      None
+    }
+
+    fn list_len(&self, _: &Value) -> Option<usize> {
+      None
+    }
+
+    fn list_item(&mut self, _: &Value, _: usize) -> Value {
+      unreachable!("no list in this fixture")
+    }
+
+    fn type_name<'a>(&'a self, _: &'a Value) -> Option<&'a str> {
+      None
+    }
+
+    fn coerce_leaf(&mut self, value: Value, _: Leaf<'_>) -> Option<Value> {
+      Some(value)
+    }
+
+    fn variable(&mut self, name: &str) -> Option<Value> {
+      (name == "bad").then_some(Value::Obj)
+    }
+  }
+
+  let (schema, _) = compile_against(ONE_FIELD, "{ a }");
+  let field_span = tokora::SimpleSpan::new(2, 30);
+  let value_span = tokora::SimpleSpan::new(15, 19);
+  let arg_name_reads = ReadCounter::new();
+
+  let arg_name = AlternatingSource::alternating(
+    std::vec::Vec::from(&b"name"[..]),
+    std::vec::Vec::from(&b"other"[..]),
+    arg_name_reads.clone(),
+  );
+  let arg_value = InputValue::Variable(VariableValue::new(
+    value_span,
+    Name::new(value_span, AlternatingSource::constant(b"bad")),
+  ));
+  let inner = SelectionSet::new(
+    assembled_span(),
+    std::vec![Selection::Field(Field::new(
+      assembled_span(),
+      None,
+      Name::new(assembled_span(), AlternatingSource::constant(b"name")),
+      None,
+      None,
+      None,
+    ))]
+    .into(),
+  );
+  let document = ExecutableDocument::new(
+    assembled_span(),
+    std::vec![Described::new(
+      assembled_span(),
+      None,
+      ExecutableDefinition::Operation(OperationDefinition::Shorthand(SelectionSet::new(
+        assembled_span(),
+        std::vec![Selection::Field(Field::new(
+          field_span,
+          None,
+          Name::new(field_span, AlternatingSource::constant(b"__type")),
+          Some(ArgumentList::new(
+            assembled_span(),
+            std::vec![Argument::new(
+              assembled_span(),
+              Name::new(assembled_span(), arg_name),
+              arg_value,
+            )],
+          )),
+          None,
+          Some(inner),
+        ))]
+        .into(),
+      ))),
+    )],
+  );
+
+  let mut space = NonStringVarSpace;
+  let mut executor = Executor::new(&schema, &document);
+  executor
+    .start(&mut space, None, Value::Obj)
+    .expect("the operation starts");
+  assert!(executor.poll_resolve(&mut space).is_none());
+  let response = executor.poll_response().expect("response ready");
+  let errors: std::vec::Vec<_> = response.errors().collect();
+  assert_eq!(errors.len(), 1);
+  assert_eq!(errors[0].kind(), Kind::ArgumentCoercion);
+  assert_eq!(errors[0].locations(), &[value_span]);
+  assert_eq!(arg_name_reads.get(), 1);
+}
