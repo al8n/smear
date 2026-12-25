@@ -4,6 +4,23 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: a GraphQLx union takes a value of one of its members, wherever its members may
+  stand: an argument, an input field, a directive's argument, a constant's type and an output
+  field's default.
+  - **The member** is the one the type written before the value says, `u8(1)`; else the one the value
+    fits exactly, a suffixed number's own type, a list element by element, a constant's declared
+    type; else the one it fits by coercion. Neither a number's range nor an object's fields choose
+    one, and no lone value stands for a list there. In an output field's default a member's name
+    stands for its own default.
+  - **In the model** it is a `ValueKind::Variant(VariantValue)`: the member, its place among
+    `Def::union_members()` (`VariantValue::index`), and the value of it. A union among a union's
+    members is a `Variant` in a `Variant`.
+  - **Constants.** A constant's value of another union is read as what it holds, and a constant named
+    under a value that a union takes is a need of it, whichever member the value is of. Two elements
+    of a set, or two keys of a map, are one when their members are one and what they hold is one.
+  - **Diagnostics:** `DiagnosticKind::AmbiguousUnionValue`
+    (`smear::graphqlx::ambiguous-union-value`), for a value of more than one member, with how to
+    write each. A value of none is refused with the site's code, the members in its help.
 - `smear-compiler`: GraphQLx typed values, a definition's own default and an interface's value.
   - **A type written before a value** (`Url("…")`, `Point { x: 1 }`) says what the value is, and
     converts nothing: it must be the type expected, an alias read as what it expands to.

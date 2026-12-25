@@ -296,6 +296,35 @@ pub(crate) struct Flat {
   open: bool,
 }
 
+/// Where a type stands in a flattened union.
+#[derive(Clone, Copy)]
+pub(crate) enum FlatPlace {
+  /// Among its members, at this place.
+  Member(u32),
+  /// Among the unions passed on the way to them, at this place.
+  Union(u32),
+}
+
+/// A type, and where it stands in a flattened union.
+#[derive(Clone, Copy)]
+struct Placed {
+  /// The type, without its `!`.
+  ty: TyId,
+  /// Where it stands.
+  place: FlatPlace,
+}
+
+/// An enum's value, by its name, among the members of a flattened union.
+#[derive(Clone, Copy)]
+struct Named {
+  /// The value's name.
+  name: Sym,
+  /// The enum.
+  of: DefId,
+  /// The value.
+  value: MemberId,
+}
+
 /// One of them, or a union passed on the way.
 #[derive(Clone, Copy)]
 pub(crate) struct FlatMember {
@@ -506,6 +535,93 @@ impl Types {
   /// of one later member together, in order.
   pub(crate) fn flat_repeats(&self, flat: Flat) -> &[Repeat] {
     pooled(&self.flats.repeats, flat.repeats)
+  }
+
+  /// Where `ty`, nullable, stands among the members of `flat` and the unions passed on the way.
+  pub(crate) fn flat_place(&self, flat: Flat, ty: TyId) -> Option<FlatPlace> {
+    let places = pooled(&self.flats.places, flat.places);
+    let at = places
+      .binary_search_by_key(&ty, |placed: &Placed| placed.ty)
+      .ok()?;
+    places.get(at).map(|placed: &Placed| placed.place)
+  }
+
+  /// The members of `flat` that are interfaces, in order.
+  pub(crate) fn flat_interfaces(&self, flat: Flat) -> &[FlatMember] {
+    pooled(&self.flats.interfaces, flat.interfaces)
+  }
+
+  /// Whether `flat` has a member, and none of them is a union: one stays among them only when it is
+  /// on a cycle, or empty.
+  pub(crate) const fn flat_whole(&self, flat: Flat) -> bool {
+    flat.whole
+  }
+
+  /// The first enum among the members of `flat` that has a value named `name`, and that value: the
+  /// values are entered the first time one is asked for, a step of `steps` for each, and kept. A
+  /// budget that could not pay for them keeps nothing.
+  pub(crate) fn flat_enum(
+    &mut self,
+    builder: &ModelBuilder,
+    steps: &mut Counter,
+    flat: Flat,
+    name: Sym,
+  ) -> Result<Option<(DefId, MemberId)>, Stop> {
+    // One with no member shares where its members start with the next made, and has no enum.
+    if flat.members.start == flat.members.end {
+      return Ok(None);
+    }
+    let run = match self.flats.named.get(&flat.members.start) {
+      Some(&run) => run,
+      None => {
+        let start = self.flats.values.len();
+        for member in pooled(&self.flats.members, flat.members) {
+          let Some(Shape::Named(of)) = builder.ty_shape(member.ty) else {
+            continue;
+          };
+          if builder.def_kind(of) != Some(DefKind::Enum) {
+            continue;
+          }
+          for value in builder.def_members(of) {
+            if !steps.charge(1) {
+              self.flats.values.truncate(start);
+              return Err(Stop::Steps);
+            }
+            if let Some(name) = builder.member_name(value) {
+              self.flats.values.push(Named { name, of, value });
+            }
+          }
+        }
+        let mut made = self.flats.values.split_off(start);
+        // A stable sort: the first enum that has a name stays before the others that do.
+        made.sort_by_key(|named: &Named| named.name);
+        made.dedup_by_key(|named: &mut Named| named.name);
+        self.flats.values.append(&mut made);
+        let run = PoolRange {
+          start: dense(start),
+          end: dense(self.flats.values.len()),
+        };
+        self.flats.named.insert(flat.members.start, run);
+        run
+      }
+    };
+    let values = pooled(&self.flats.values, run);
+    Ok(
+      values
+        .binary_search_by_key(&name, |named: &Named| named.name)
+        .ok()
+        .and_then(|at: usize| values.get(at))
+        .map(|named: &Named| (named.of, named.value)),
+    )
+  }
+
+  /// How many steps the way whose last is `way` has.
+  pub(crate) fn flat_steps(&self, way: u32) -> u32 {
+    self
+      .flats
+      .steps
+      .get(way as usize)
+      .map_or(0, |step: &FlatStep| step.number)
   }
 
   /// The steps to `way`, the outermost first.

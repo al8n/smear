@@ -112,6 +112,28 @@ struct Needed {
   link: Option<Link>,
 }
 
+/// Whether a need is met.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Told {
+  /// It is.
+  Met,
+  /// It is not.
+  Unmet,
+  /// Not known: it turns on the choices in `Choices::awaited`, which are to be made first.
+  Wait,
+}
+
+/// What a value leaves to types' defaults.
+#[derive(Clone, Copy)]
+pub(super) enum Leaves {
+  /// Nothing that has none.
+  Nothing,
+  /// This, which has none.
+  Missing(Missing),
+  /// Not known: it turns on the choices in `Choices::awaited`, which are to be made first.
+  Wait,
+}
+
 /// What reading the needs of one says at once.
 #[derive(Clone, Copy)]
 enum Known {
@@ -228,6 +250,17 @@ struct Against {
   headed: bool,
 }
 
+impl Against {
+  /// `node` against `ty`, its head to be read.
+  const fn of(node: u32, ty: Option<TyId>) -> Self {
+    Self {
+      node,
+      ty,
+      headed: false,
+    }
+  }
+}
+
 /// A need being answered.
 #[derive(Clone, Copy)]
 struct Answering {
@@ -320,6 +353,13 @@ pub(super) struct Defaults {
   missing: BTreeMap<Reading, CountedMissing>,
 }
 
+/// Marks the need on top of `answering` as one that waits for a choice.
+fn wait_on(answering: &mut [Answering]) {
+  if let Some(top) = answering.last_mut() {
+    top.waits = true;
+  }
+}
+
 impl Coercion<'_, '_, '_> {
   // ---- Which types have a default ---------------------------------------------------------------
 
@@ -354,6 +394,20 @@ impl Coercion<'_, '_, '_> {
     self.defaults.answering = answering;
     self.defaults.pending = pending;
     answered
+  }
+
+  /// Lets go of the needs that wait for a choice, when the question that met them ends: what they
+  /// need is known once the choice is made. The choices themselves are let go too, unless the
+  /// answer `waits` for them: one that was answered without them is not asked for.
+  fn settle_waits(&mut self, waits: bool) {
+    if !waits {
+      self.choices.awaited.clear();
+    }
+    for need in core::mem::take(&mut self.defaults.waiting) {
+      if self.defaults.answers.get(&need) == Some(&Answer::Waits) {
+        self.defaults.answers.remove(&need);
+      }
+    }
   }
 
   /// Answers `need` and each need it waits for, leaving in `answering` those still open when one is
@@ -930,6 +984,34 @@ impl Coercion<'_, '_, '_> {
     left
   }
 
+  /// What [`first_missing`](Self::first_missing) answers.
+  fn find_missing(&mut self, def: DefId, ty: TyId, fields: Fields) -> Result<Leaves, Stop> {
+    let mut left = Leaves::Nothing;
+    let mut omitted = self.omitted(def, fields);
+    while let Some(field) = self.next_omitted(&mut omitted)? {
+      let need = match self.field_need(def, Some(ty), field)? {
+        FieldNeed::Nothing => continue,
+        FieldNeed::Unmet(need) => need,
+        FieldNeed::Need(need) => match self.has_default(need)? {
+          Told::Met => continue,
+          Told::Wait => {
+            left = Leaves::Wait;
+            continue;
+          }
+          Told::Unmet => Some(need),
+        },
+      };
+      if let Leaves::Nothing = left {
+        return Ok(Leaves::Missing(Missing {
+          def,
+          field: Some(field),
+          need,
+        }));
+      }
+    }
+    Ok(left)
+  }
+
   /// What `member`, a non-null type that a bare path names for its own default, needs, when it has
   /// none.
   pub(super) fn missing_own(&mut self, member: TyId) -> Result<Leaves, Stop> {
@@ -1096,6 +1178,34 @@ impl Coercion<'_, '_, '_> {
       self.builder.set_ty_has_default(ty, has);
       index = index.saturating_add(1);
     }
+  }
+
+  /// Whether `need` is met, each choice of a union's member it turns on made as it is met. It ends:
+  /// a choice that is waited for is made and kept, one a limit stopped too, and is not waited for
+  /// again, and what a need reads holds so many nodes and no more.
+  fn answered(&mut self, need: Need) -> Result<bool, Stop> {
+    loop {
+      let told = self.has_default(need);
+      self.settle_waits(matches!(told, Ok(Told::Wait)));
+      match told? {
+        Told::Met => return Ok(true),
+        Told::Unmet => return Ok(false),
+        Told::Wait => self.make_awaited(),
+      }
+    }
+  }
+
+  /// Whether `node` stands in a definition's own default, which ends its item: a name followed by
+  /// `{` there would begin the next.
+  pub(super) fn ends_item(&self, node: u32) -> bool {
+    let after = self
+      .raw
+      .trees
+      .partition_point(|tree: &RawTree| tree.root <= node);
+    after
+      .checked_sub(1)
+      .and_then(|tree: usize| self.defaults.owners.get(&dense(tree)))
+      .is_some_and(|owner: &Link| matches!(owner, Link::Def(_)))
   }
 
   // ---- What is reported -------------------------------------------------------------------------

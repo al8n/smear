@@ -13,6 +13,25 @@
 //! `leaf` owns what a leaf takes of a literal, and the evaluator what an operator gives: both walks
 //! call each, and neither is asked what a node is.
 
+use crate::graphqlx::{
+  id::{DefId, MemberId, TyId},
+  model::{DefKind, Shape},
+  raw::{HeadName, RawHead, RawKind, RawPath, RawTree, RawTypedObject},
+  resolve::{AmbiguousConstant, ConstantLookup, Root},
+  types::{
+    Stop,
+    unions::{FlatMember, FlatPlace},
+  },
+};
+
+use super::{
+  Base, Coercion, Collision, MapTypes, RequiredField, Why,
+  choice::{Choice, ChoiceKey, Fitting, NameTie, Tie},
+  expr::ExprTarget,
+  forms::{NamedType, PathNames, Wanting},
+  reading::TreeRead,
+};
+
 /// A node and what it is read against: everything [`Coercion::classify`] decides from, but for the
 /// walk's definition and the constants' values.
 #[derive(Clone, Copy)]
@@ -182,6 +201,27 @@ pub(super) struct Variant {
   pub(super) under: Under,
 }
 
+/// The rows over a member: a union's steps down to it, and then an object type for an interface.
+#[derive(Clone, Copy)]
+pub(super) struct Way {
+  /// The last of the union's steps, of `Types::flat_way`; `None` where no union is expected.
+  pub(super) last: Option<u32>,
+  /// How many steps there are.
+  pub(super) steps: u32,
+  /// The object type, nullable, that stands for the interface at their end, or for the one
+  /// expected.
+  pub(super) implements: Option<TyId>,
+}
+
+impl Way {
+  /// How many rows it is.
+  const fn rows(self) -> u32 {
+    self
+      .steps
+      .saturating_add(if self.implements.is_some() { 1 } else { 0 })
+  }
+}
+
 /// What a value of a union or of an interface holds.
 #[derive(Clone, Copy)]
 pub(super) enum Under {
@@ -194,6 +234,26 @@ pub(super) enum Under {
   Fields(ObjectClass),
   /// The node itself, against the member's non-null type, its head read.
   Same,
+}
+
+/// Where a type that is written stands in a union.
+#[derive(Clone, Copy)]
+pub(super) enum Stand {
+  /// Nowhere.
+  Nowhere,
+  /// At the end of this way: it is the member there, or implements it.
+  At(StandAt),
+  /// More than one interface among the members takes it: the first, of `Choices::tied`.
+  Tie(u32),
+}
+
+/// Where a type stands in a union: [`Stand::At`]'s payload.
+#[derive(Clone, Copy)]
+pub(super) struct StandAt {
+  /// The way down to it.
+  way: Way,
+  /// The type, nullable.
+  member: TyId,
 }
 
 /// An object type that stands for an interface.
@@ -237,6 +297,98 @@ impl Coercion<'_, '_, '_> {
   /// value acts on this answer, and reads no raw kind of its own to decide it.
   pub(super) fn classify(&mut self, at: At) -> Class {
     self.classified(at).unwrap_or_else(Class::Stopped)
+  }
+
+  /// What [`classify`](Self::classify) answers, or what stopped the asking.
+  fn classified(&mut self, at: At) -> Result<Class, Stop> {
+    let At {
+      node,
+      read,
+      ty,
+      headed,
+      ..
+    } = at;
+    let Some(tree) = self.raw_tree(read) else {
+      return Ok(Class::Refused);
+    };
+    if let Some(why) = self.forbidden(at)? {
+      return Ok(Class::Unfit(why));
+    }
+    // A custom scalar keeps a literal as it is written, and a block is no literal.
+    if self.raw.is_block(node) && self.is_kept_scalar_ty(ty) {
+      return Ok(Class::Unfit(Why::BlockForKept));
+    }
+    let mut kind = self.kind(node);
+    let form = match kind {
+      RawKind::Typed(head) => Some(Form { head, fields: None }),
+      RawKind::TypedObject(row) => {
+        let typed = self.raw.typed_objects.get(row as usize).copied();
+        typed.map(|RawTypedObject { head, fields, .. }: RawTypedObject| Form {
+          head,
+          fields: Some(fields),
+        })
+      }
+      _ => None,
+    };
+    match form {
+      Some(Form {
+        fields: Some(first),
+        ..
+      }) if headed => kind = RawKind::Object(first),
+      Some(form) => {
+        debug_assert!(
+          !headed,
+          "a member is chosen for a typed object's literal, and for no other typed form"
+        );
+        return self.typed_form(at, tree, form);
+      }
+      None => {}
+    }
+    // Asked before the type is taken apart, so that a list constant is not read as a lone value.
+    if let RawKind::Path(row) = kind
+      && self.constants.is_some()
+      && let Some(ty) = ty
+      && self.takes_value(Some(ty), tree.leans)?
+    {
+      match self.lookup_constant(row, tree) {
+        ConstantLookup::Found(constant) => {
+          return Ok(match self.collision(row, ty, constant)? {
+            Some(collision) => Class::Unfit(Why::Collision(collision)),
+            None => Class::Constant(constant),
+          });
+        }
+        ConstantLookup::Ambiguous(constant) => {
+          return Ok(Class::Ambiguous(AmbiguousUse { row, constant }));
+        }
+        ConstantLookup::NotConstant => {}
+      }
+    }
+    if let Some(ty) = ty
+      && !matches!(kind, RawKind::Refused)
+    {
+      if tree.leans && self.is_interface(ty) {
+        return self.at_interface(at, kind, ty, tree);
+      }
+      if self.is_union(ty) {
+        return self.at_union(at, kind, ty, tree);
+      }
+    }
+    Ok(match self.class_of(kind, ty, tree.leans, at.opens)? {
+      // What is read in one go is read where each head in it is known: at each instantiation.
+      Class::Leaf(Base::Bytes) if self.is_left_open(node, read) => Class::NoValue,
+      Class::Leaf(base)
+        if ExprTarget::from_base(base).is_some()
+          && matches!(kind, RawKind::Unary(_) | RawKind::Binary(_))
+          && self.is_left_open(node, read) =>
+      {
+        Class::NoValue
+      }
+      Class::Leaf(base) if matches!(kind, RawKind::Unary(_) | RawKind::Binary(_)) => match base {
+        Base::Kept => Class::Unfit(Why::BlockForKept),
+        base => Class::Expr(base),
+      },
+      class => class,
+    })
   }
 
   /// What the typed form `form` of `tree` becomes against its type: a type written before a value
@@ -426,6 +578,212 @@ impl Coercion<'_, '_, '_> {
     }))
   }
 
+  /// What the node of `at`, of the kind `kind` in `tree`, that is no typed form and names no
+  /// constant, becomes against `ty`, a union: `null` by the type's `!`; a path that names a member,
+  /// where the tree leans on types' defaults, that member's own default; and any other node a value
+  /// of the member chosen for it.
+  fn at_union(&mut self, at: At, kind: RawKind, ty: TyId, tree: RawTree) -> Result<Class, Stop> {
+    if self.named_base(ty, tree.leans)?.is_none() {
+      return Ok(Class::NoValue);
+    }
+    match kind {
+      RawKind::Null if self.builder.ty_non_null(ty) => return Ok(Class::NotNull),
+      RawKind::Null => return Ok(Class::Null),
+      RawKind::Path(row) if tree.leans => {
+        if let Some(class) = self.member_named(at, row, ty, tree)? {
+          return Ok(class);
+        }
+      }
+      _ => {}
+    }
+    Ok(self.chosen(at.node, ty, at.read))
+  }
+
+  /// What the path at `row` of `tree`, which leans on types' defaults, becomes when it names a
+  /// member of the union `ty`, or an object type that stands for one: that type's own default.
+  /// `None` when it names none. It may be an enum's value instead, so it is asked in silence, and
+  /// read as a type aloud once it is known to be one, but in a `trial`, which says nothing. The
+  /// bare name of both a member and a value of a member enum is a tie.
+  ///
+  /// The bare name of a type parameter is the argument given for it, whose instantiation makes it.
+  fn member_named(
+    &mut self,
+    at: At,
+    row: u32,
+    ty: TyId,
+    tree: RawTree,
+  ) -> Result<Option<Class>, Stop> {
+    let argument = self.path_argument(at.node, at.read);
+    let named = match argument {
+      Some(argument) if !self.builder.ty_closed(argument) => return Ok(Some(Class::NoValue)),
+      Some(_) => None,
+      None => self.silent_type(row, tree)?,
+    };
+    let Some(written) = argument.or(named.map(|named: NamedType| named.ty)) else {
+      return Ok(None);
+    };
+    let StandAt { way, member } = match self.stands_in(written, ty)? {
+      Stand::Nowhere => return Ok(None),
+      Stand::Tie(first) => {
+        return Ok(Some(Class::Unfit(Why::Tie(Tie {
+          union: ty,
+          first,
+          exact: true,
+        }))));
+      }
+      Stand::At(stands) => stands,
+    };
+    let bare = self
+      .raw
+      .paths
+      .get(row as usize)
+      .copied()
+      .filter(|path: &RawPath| matches!(path.root, Root::Relative))
+      .and_then(|path: RawPath| match self.raw.path_segments(path) {
+        &[(name, _)] => Some(name),
+        _ => None,
+      });
+    if let Some(name) = bare
+      && let Some((of, _)) = self.enum_in(ty, name)?
+    {
+      return Ok(Some(Class::Unfit(Why::NameTie(NameTie {
+        union: ty,
+        member,
+        of,
+        name,
+      }))));
+    }
+    if let Some(named) = named
+      && !at.trial
+    {
+      match self.path_type(row, tree, Wanting::Member) {
+        PathNames::Refused => return Ok(Some(Class::Refused)),
+        PathNames::Stopped(stop) => return Err(stop),
+        PathNames::Type(_) | PathNames::Other => self.list_path(row, tree, named),
+      }
+    }
+    Ok(Some(Class::Variant(Variant {
+      way,
+      member,
+      under: Under::Own,
+    })))
+  }
+
+  /// What `node`, as `read` reads it, becomes against the union `ty` by the member chosen for it:
+  /// what it waits for, while none is.
+  fn chosen(&mut self, node: u32, ty: TyId, read: TreeRead) -> Class {
+    // A head under it, or a name, that is not known yet may say the member: it is chosen at each
+    // instantiation.
+    if self.is_left_unknown(node, read) {
+      return Class::NoValue;
+    }
+    let key = self.choice_key(node, ty, read);
+    let Some(choice) = self.kept_choice(key) else {
+      return Class::Waits(key);
+    };
+    match choice {
+      Choice::Member { at, .. } => match self.member_at(ty, at) {
+        Ok(Some(FlatMember { ty: member, way })) => Class::Variant(Variant {
+          way: self.way_to(way),
+          member,
+          under: Under::Same,
+        }),
+        Ok(None) => Class::Refused,
+        Err(stop) => Class::Stopped(stop),
+      },
+      Choice::Tie { first, exact } => Class::Unfit(Why::Tie(Tie {
+        union: ty,
+        first,
+        exact,
+      })),
+      Choice::No => Class::Unfit(Why::NoMember(ty)),
+      Choice::Disagree(disagree) => Class::Unfit(Why::Disagree(disagree)),
+      Choice::Collides(collides) => Class::Unfit(Why::Collides(collides)),
+      Choice::Silent => Class::Refused,
+      Choice::Stopped(stop) => Class::Stopped(stop),
+    }
+  }
+
+  /// The way whose last step is `last`.
+  fn way_to(&self, last: u32) -> Way {
+    Way {
+      last: Some(last),
+      steps: self.types.flat_steps(last),
+      implements: None,
+    }
+  }
+
+  /// Where the type `written` stands in the union `ty`: it is a member of it, or a union among
+  /// them; or it is an object type that declares an interface that is one, which is asked of each
+  /// such interface, a step each, the first time, and kept.
+  pub(super) fn stands_in(&mut self, written: TyId, ty: TyId) -> Result<Stand, Stop> {
+    let written = self.builder.intern_nullness(written, false);
+    let union = self.builder.intern_nullness(ty, false);
+    let flat = self.flat(union)?;
+    match self.types.flat_place(flat, written) {
+      Some(FlatPlace::Member(at)) => {
+        let member = self.types.flat_members(flat).get(at as usize).copied();
+        return Ok(member.map_or(Stand::Nowhere, |member: FlatMember| self.stands_as(member)));
+      }
+      Some(FlatPlace::Union(at)) => {
+        let member = self.types.flat_unions(flat).get(at as usize).copied();
+        return Ok(member.map_or(Stand::Nowhere, |member: FlatMember| self.stands_as(member)));
+      }
+      None => {}
+    }
+    let Some(Shape::Named(def)) = self.builder.ty_shape(written) else {
+      return Ok(Stand::Nowhere);
+    };
+    if self.builder.def_kind(def) != Some(DefKind::Object) {
+      return Ok(Stand::Nowhere);
+    }
+    if let Some(&kept) = self.choices.stands.get(&(union, written)) {
+      return Ok(kept);
+    }
+    let mut found = Fitting::None;
+    let mut at: usize = 0;
+    while let Some(&interface) = self.types.flat_interfaces(flat).get(at) {
+      at = at.saturating_add(1);
+      self.types.tick();
+      if !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      if self.stands_for(written, interface.ty)?.is_some()
+        && let Some(FlatPlace::Member(place)) = self.types.flat_place(flat, interface.ty)
+      {
+        found = self.choices.also(found, place);
+      }
+    }
+    let stand = match found {
+      Fitting::None => Stand::Nowhere,
+      Fitting::One(first) => match self.choices.tied_at(first) {
+        Some(place) => match self.types.flat_members(flat).get(place as usize) {
+          Some(&FlatMember { way, .. }) => Stand::At(StandAt {
+            way: Way {
+              implements: Some(written),
+              ..self.way_to(way)
+            },
+            member: written,
+          }),
+          None => Stand::Nowhere,
+        },
+        None => Stand::Nowhere,
+      },
+      Fitting::More { first, .. } => Stand::Tie(first),
+    };
+    self.choices.stands.insert((union, written), stand);
+    Ok(stand)
+  }
+
+  /// Where `member`, one of a union or a union among them, stands: at the end of its own way.
+  fn stands_as(&self, member: FlatMember) -> Stand {
+    let FlatMember { ty: member, way } = member;
+    Stand::At(StandAt {
+      way: self.way_to(way),
+      member,
+    })
+  }
+
   /// `written`, when it is an object type that implements the interface `ty`.
   fn stands_for(&mut self, written: TyId, ty: TyId) -> Result<Option<ObjectType>, Stop> {
     let (Some(Shape::Named(def)), Some(Shape::Named(interface))) =
@@ -451,6 +809,15 @@ impl Coercion<'_, '_, '_> {
       && matches!(
         self.builder.ty_shape(ty),
         Some(Shape::Named(def)) if self.builder.def_kind(def) == Some(DefKind::Interface)
+      )
+  }
+
+  /// Whether `ty` is a closed union type.
+  pub(super) fn is_union(&self, ty: TyId) -> bool {
+    self.builder.ty_closed(ty)
+      && matches!(
+        self.builder.ty_shape(ty),
+        Some(Shape::Named(def)) if self.builder.def_kind(def) == Some(DefKind::Union)
       )
   }
 
@@ -635,6 +1002,18 @@ impl Coercion<'_, '_, '_> {
     }
     let under = self.under_lists(ty);
     Ok(self.named_base(under, leans)?.is_some())
+  }
+
+  /// `ty`, its lists taken off.
+  pub(super) fn under_lists(&self, ty: TyId) -> TyId {
+    let mut ty = ty;
+    // An element is interned before its list, so the walk goes down and ends.
+    while let Some(Shape::List(element)) = self.builder.ty_shape(ty)
+      && element < ty
+    {
+      ty = element;
+    }
+    ty
   }
 
   /// The value of the enum `ty` expects, or of the first enum among the members of the union it
