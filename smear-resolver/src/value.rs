@@ -36,7 +36,9 @@ pub enum Value<K: Kind = Shared> {
 /// A value of an object type, of any Rust type.
 ///
 /// It is a part of what a resolver made, whose type is put away. Its name says which type of the
-/// schema it stands for: two types may share a Rust type.
+/// schema it stands for: two types of the schema may share a Rust type behind an interface or a
+/// union. Where a field's type is an object, each has a Rust type of its own, and a struct around
+/// the row is enough.
 pub struct Object<K: Kind = Shared> {
   value: Held<K::Any, K>,
   name: &'static str,

@@ -38,6 +38,16 @@ fn an_internal_error_is_hidden() {
 }
 
 #[test]
+fn an_internal_error_at_a_place_keeps_its_cause() {
+  let failure = Failure::internal(io::Error::other("10.0.0.7 refused the password")).at("after");
+  assert_eq!(failure.message(), "`after`: internal error");
+  assert_eq!(
+    failure.cause().map(ToString::to_string).as_deref(),
+    Some("10.0.0.7 refused the password")
+  );
+}
+
+#[test]
 fn what_is_printed_says_that_there_is_a_cause_and_not_which() {
   let hidden = Failure::internal(io::Error::other("10.0.0.7 refused the password"));
   assert_eq!(

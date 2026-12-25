@@ -143,7 +143,8 @@ fn foreign<P: 'static, K: Kind>(object: &Object<K>) -> Failure {
 pub fn read<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
   read: impl Fn(&P) -> T + Send + Sync + 'static,
 ) -> Answer<R, P, K> {
-  at_once::<R, P, T, K>(Vec::new(), move |_, object, _, _| {
+  at_once::<R, P, T, K>(Vec::new(), move |_, object, written, _| {
+    written.only(&[])?;
     Ok(read(parent(object)?).into_value())
   })
 }
@@ -152,7 +153,8 @@ pub fn read<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
 pub fn try_read<R: Resolver, P: 'static, T: Output<K>, E: Into<Failure>, K: Kind>(
   read: impl Fn(&P) -> Result<T, E> + Send + Sync + 'static,
 ) -> Answer<R, P, K> {
-  at_once::<R, P, T, K>(Vec::new(), move |_, object, _, _| {
+  at_once::<R, P, T, K>(Vec::new(), move |_, object, written, _| {
+    written.only(&[])?;
     read(parent(object)?).map(T::into_value).map_err(Into::into)
   })
 }
@@ -162,7 +164,8 @@ pub fn try_read<R: Resolver, P: 'static, T: Output<K>, E: Into<Failure>, K: Kind
 pub fn lend<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
   part: impl for<'x> Fn(&'x P) -> &'x T + Send + Sync + 'static,
 ) -> Answer<R, P, K> {
-  at_once::<R, P, T, K>(Vec::new(), move |_, object, _, _| {
+  at_once::<R, P, T, K>(Vec::new(), move |_, object, written, _| {
+    written.only(&[])?;
     let lent = object.lend().try_part(|any| {
       K::plain(any)
         .downcast_ref::<P>()
@@ -178,7 +181,8 @@ pub fn lend<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
 pub fn lend_option<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
   part: impl for<'x> Fn(&'x P) -> Option<&'x T> + Send + Sync + 'static,
 ) -> Answer<R, P, K> {
-  at_once::<R, P, Option<T>, K>(Vec::new(), move |_, object, _, _| {
+  at_once::<R, P, Option<T>, K>(Vec::new(), move |_, object, written, _| {
+    written.only(&[])?;
     let lent = object
       .lend()
       .try_part(|any| part(K::plain(any).downcast_ref().or_else(no_value)?));
@@ -193,7 +197,8 @@ pub fn lend_option<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
 pub fn try_lend<R: Resolver, P: 'static, T: Output<K>, E: Into<Failure>, K: Kind>(
   part: impl for<'x> Fn(&'x P) -> Result<&'x T, E> + Send + Sync + 'static,
 ) -> Answer<R, P, K> {
-  at_once::<R, P, T, K>(Vec::new(), move |_, object, _, _| {
+  at_once::<R, P, T, K>(Vec::new(), move |_, object, written, _| {
+    written.only(&[])?;
     let mut failure = None;
     let lent = object.lend().try_part(|any| {
       let part = part(K::plain(any).downcast_ref::<P>().or_else(no_value)?);
@@ -344,6 +349,8 @@ pub trait Runs<L, R: Resolver>: Kind {
 pub struct Call<R: Resolver, K: Kind> {
   pub(crate) resolver: Held<R, K>,
   pub(crate) context: Held<R::Context, K>,
+  /// The parents of the level. A call with no parents asks nobody, for a root field too: a root's
+  /// field is called with exactly one parent, which has no value.
   pub(crate) parents: Vec<Object<K>>,
   pub(crate) written: Fields<K>,
   pub(crate) want: Arc<dyn Wanted + Send + Sync>,
@@ -432,6 +439,9 @@ where
   W: Asks<R, P, A, T, E, K>,
   K: Holds<Each<T>>,
 {
+  if call.parents.is_empty() {
+    return Vec::new();
+  }
   let read = A::read(&call.written).and_then(|args| Ok((args, call.lent::<P>()?)));
   let answer = match read {
     Ok((args, parents)) => {
@@ -540,7 +550,8 @@ where
   later(Plain(answer, PhantomData), Way::Blocks)
 }
 
-/// Answers a root field, which has no parent, by a future.
+/// Answers a root field by a future. A root's field is called with exactly one parent, which has no
+/// value; a call with no parents asks nobody.
 pub fn root<R, A, T, E, K, F>(answer: F) -> Answer<R, Root, K>
 where
   R: Resolver,
@@ -570,7 +581,7 @@ pub(crate) struct Field<R: Resolver, K: Kind> {
 }
 
 /// The answers of the object type `name`, each by the name of its field.
-pub fn object<R: Resolver, P: 'static, K: Kind>(
+pub fn object<R: Resolver, P: 'static, K: Holds<P>>(
   name: &'static str,
   fields: impl IntoIterator<Item = (&'static str, Answer<R, P, K>)>,
 ) -> ObjectAnswers<R, K> {
