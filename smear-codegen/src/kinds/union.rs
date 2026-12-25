@@ -1,0 +1,74 @@
+//! Unions as value enums of newtype variants.
+
+use smear_compiler::graphqlx::{Def, TypeExpr};
+use vitrina_codegen::{ItemModel, VariantModel};
+
+use crate::{
+  GenCx, Generator, Item, Items,
+  kinds::{
+    check_implements, has_packvec_key, mutable_key_allow_attr, serde,
+    value_enum::{add_families, check_params, enum_model},
+  },
+  types::generics::check_bounds,
+};
+
+/// The base's `Generator::union`: an enum with a variant for each member the schema writes, in order.
+/// Each marker it lists writes its own impl, beside the marker.
+pub(crate) fn default_union<G: Generator + ?Sized>(
+  cx: &mut GenCx<'_, '_>,
+  g: &G,
+  def: Def<'_>,
+) -> Items {
+  check_implements(cx, def, false);
+  check_bounds(cx, def);
+  let Some(ident) = cx.rust_name(def.id()).cloned() else {
+    return Items::new();
+  };
+  if def.type_params().next().is_some() && !check_params(cx, def) {
+    return Items::new();
+  }
+
+  let mut model = enum_model(cx, def, ident);
+  let tagged = serde::switched(cx.options()).is_some();
+  if tagged {
+    serde::check_members(cx, def);
+    model.push_item_attr(serde::tag());
+  }
+  let mut packvec_key = false;
+  for &member in def.union_members() {
+    let written = cx.model().type_expr(member);
+    if let Some(mut variant) = g.union_member(cx, def, written) {
+      packvec_key |= cx.union_type(member).is_some_and(has_packvec_key);
+      if tagged
+        && let Some(object) = serde::tagged_object(cx, written)
+        && let Some(attr) = serde::rename(object, variant.ident())
+      {
+        variant.push_attr(attr);
+      }
+      model.push_variant(variant);
+    }
+  }
+  if packvec_key {
+    model.push_item_attr(mutable_key_allow_attr());
+  }
+  Items::new().with(Item::model(def.location(), ItemModel::Enum(model)))
+}
+
+/// The base's `Generator::union_member`. It has no docs: vitrina copies a variant's onto its methods,
+/// and what a member's definition says is said of the definition.
+pub(crate) fn default_union_member(
+  cx: &GenCx<'_, '_>,
+  member: TypeExpr<'_>,
+) -> Option<VariantModel> {
+  let ident = cx.union_variant(member.id()).cloned()?;
+  let ty = cx.union_type(member.id())?.ty().clone();
+  let mut variant = VariantModel::new(ident).with_payload(ty);
+  add_families(
+    &mut variant,
+    cx.tables().claims().union_variant(member.id()),
+  );
+  Some(variant)
+}
+
+#[cfg(test)]
+mod tests;
