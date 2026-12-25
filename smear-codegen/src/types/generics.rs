@@ -9,29 +9,36 @@
 //! 4. **asking for a null**: parameters a `Presence` field stands around, which need a nullable
 //!    argument.
 //!
-//! And before them, for the definitions whose items others name, how each reads its parameters: only
-//! as `T!`, or both ways.
+//! A bound and an `implements` entry read a parameter too: a bound's own is read as `T!`, and an
+//! argument of either as an argument of the trait.
+//!
+//! And before them, how each generic definition reads its parameters: only as `T!`, only as they
+//! stand, or both ways.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use proc_macro2::{Span, TokenStream, TokenTree};
-use quote::{ToTokens, quote};
-use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Model, TyId, TyKind, TypeExprId};
+use quote::ToTokens;
+use smear_compiler::graphqlx::{
+  Def, DefId, DefKind, Diagnostic, MemberId, Model, TyId, TyKind, TypeExprId,
+};
 use syn::{
-  Attribute, GenericParam, Generics as SynGenerics, Ident, Path, Type, TypeParam, TypeParamBound,
-  ext::IdentExt, parse_quote,
+  Attribute, GenericParam, Generics as SynGenerics, Ident, Path, Token, Type, TypeParam,
+  TypeParamBound, WherePredicate, ext::IdentExt, parse_quote, punctuated::Punctuated,
 };
 
 use crate::{
   DiagnosticKind, GenCx,
   base::RustAttrs,
+  driver::Tables,
   facts::Facts,
   fragment::LIMIT,
   kinds::camel_allow_attr,
   names::{Names, is_camel_case},
   outline::{Outline, package_of},
+  tree::scope_path,
   types::{Reader, Routes, Seen, position_repr, render::Render, size::Sizes},
-  walk::{Disposition, Kind},
+  walk::{Disposition, Kind, LeftOut},
 };
 
 /// Stage 6's four least fixed points over generic definitions.
@@ -91,6 +98,24 @@ impl Node<'_> {
       (None, model.type_expr(member).ty())
     });
     members.chain(union)
+  /// Each parameter that a bound of its item is of, which is of the parameter's non-null form.
+  fn bounded_params(&self, model: &Model, outline: &Outline) -> impl Iterator<Item = u32> {
+    let planned = self.planned;
+    traits_of_bounds(model, model.def(self.def))
+      .filter(move |&(_, _, of)| !(planned && is_planned_out(outline, of)))
+      .map(|(index, ..)| index)
+  }
+
+  /// The types that its bounds and its entries name: each is a trait, whose arguments are read as an
+  /// item's are.
+  fn trait_types(&self, model: &Model, outline: &Outline) -> impl Iterator<Item = TyId> {
+    let planned = self.planned;
+    let def = model.def(self.def);
+    let bounds = traits_of_bounds(model, def).map(|(_, at, of)| (at, of));
+    bounds
+      .chain(traits_of_entries(model, def))
+      .filter(move |&(_, of)| !(planned && is_planned_out(outline, of)))
+      .map(|(at, _)| model.type_expr(at).ty())
   }
 
   /// The type of each default its item emits, with its parameter's index. An emitted default is
@@ -103,6 +128,64 @@ impl Node<'_> {
       .filter(|&(_, &emitted)| emitted)
       .filter_map(move |(param, _)| Some((param.index(), model.type_expr(param.default()?).ty())))
   }
+}
+
+/// The interface that the occurrence `at` names, but for `core`'s `MapKey`, which is written nowhere: a
+/// Rust collection states its own bound.
+fn trait_at(model: &Model, at: TypeExprId) -> Option<DefId> {
+  let TyKind::Named(named) = model.ty(model.type_expr(at).ty()).kind() else {
+    return None;
+  };
+  let of = named.def();
+  (of != model.builtins().map_key() && model.def(of).kind() == DefKind::Interface).then_some(of)
+}
+
+/// The bounds of `def` that name an interface or a marker: the parameter's index, the occurrence and
+/// the interface.
+fn traits_of_bounds<'a>(
+  model: &'a Model,
+  def: Def<'a>,
+) -> impl Iterator<Item = (u32, TypeExprId, DefId)> + 'a {
+  // Rust enforces none on a type alias, so none is written there.
+  let bounds = if def.kind() == DefKind::Alias {
+    &[][..]
+  } else {
+    def.bounds()
+  };
+  bounds.iter().filter_map(move |bound| {
+    #[cfg(test)]
+    crate::steps::tick();
+    let at = bound.interface();
+    Some((bound.parameter(), at, trait_at(model, at)?))
+  })
+}
+
+/// The entries of `def` that name an interface or a marker, each with it.
+fn traits_of_entries<'a>(
+  model: &'a Model,
+  def: Def<'a>,
+) -> impl Iterator<Item = (TypeExprId, DefId)> + 'a {
+  def.implements().iter().filter_map(move |&at| {
+    #[cfg(test)]
+    crate::steps::tick();
+    Some((at, trait_at(model, at)?))
+  })
+}
+
+/// The occurrences of an interface with type parameters among the bounds and the entries of `def`.
+pub(crate) fn generic_traits<'a>(
+  model: &'a Model,
+  def: Def<'a>,
+) -> impl Iterator<Item = (TypeExprId, DefId)> + 'a {
+  traits_of_bounds(model, def)
+    .map(|(_, at, of)| (at, of))
+    .chain(traits_of_entries(model, def))
+    .filter(move |&(_, of)| model.def(of).type_params().next().is_some())
+}
+
+/// Whether the run's plan gives `def` no item.
+fn is_planned_out(outline: &Outline, def: DefId) -> bool {
+  outline.disposition(def) == Disposition::LeftOut(LeftOut::Planned)
 }
 
 /// Which of the definitions, by id, `nodes` are.
@@ -166,7 +249,7 @@ impl Generics {
     sizes: &Sizes,
     serde: bool,
   ) -> Self {
-    // Whether a generic struct or value enum is a value enum, by its disposition.
+    // Whether a generic item is a value enum, by its disposition.
     let value_enum = |disposition: Disposition| match disposition {
       Disposition::Emit(Kind::Object) | Disposition::Extern(Kind::Object) => Some(false),
       Disposition::Emit(Kind::InputObject { one_of })
@@ -205,7 +288,7 @@ impl Generics {
         routes: routes.seen_by(if elsewhere { Reader::Shipped } else { by }),
       })
     };
-    let named: Vec<Node<'_>> = emitted
+    let mut named: Vec<Node<'_>> = emitted
       .keys()
       .filter_map(|&def| node(def, Reader::Run))
       .collect();
@@ -232,10 +315,10 @@ impl Generics {
         node(def, by)
       })
       .collect();
-    let Forms { plain, both } = forms(model, rust_attrs, &shared, &recorded);
+    let Forms { plain, both } = forms(model, outline, rust_attrs, &read, &recorded);
 
     Self {
-      bounded: bounded(model, rust_attrs, &written, &plain),
+      bounded: bounded(model, outline, rust_attrs, &written, &plain),
       held_by_value: held_by_value(model, facts, &named, &recorded),
       btree_keyed: keyed(model, sizes, &program, |routes, def| routes.is_btree(def)),
       serde_hashed: if serde {
@@ -344,7 +427,13 @@ struct Forms {
 ///
 /// Two least fixed points, the second over the first: in one pass, two definitions that name each
 /// other would have two answers.
-fn forms(model: &Model, rust_attrs: &RustAttrs, nodes: &[Node<'_>], recorded: &Recorded) -> Forms {
+fn forms(
+  model: &Model,
+  outline: &Outline,
+  rust_attrs: &RustAttrs,
+  nodes: &[Node<'_>],
+  recorded: &Recorded,
+) -> Forms {
   let mut occurrences: Vec<Occurrence> = Vec::new();
   // In a member's own Rust strings `T` is the argument as it stands, and `T::NonNull` its
   // projection, which the parameter has only under its bound.
@@ -370,7 +459,17 @@ fn forms(model: &Model, rust_attrs: &RustAttrs, nodes: &[Node<'_>], recorded: &R
     let defaults = node
       .default_types(model)
       .map(|(index, ty)| (ty, Some((node.def, index)), false));
-    let mut stack: Vec<_> = members.chain(defaults).collect();
+    // A bound is of the non-null form of its parameter, and what it and an entry pass is an argument
+    // like another.
+    for index in node.bounded_params(model, outline) {
+      occurrences.push(Occurrence {
+        param: (node.def, index),
+        at: None,
+        non_null: true,
+      });
+    }
+    let traits = node.trait_types(model, outline).map(|ty| (ty, None, false));
+    let mut stack: Vec<_> = members.chain(defaults).chain(traits).collect();
     while let Some((ty, at, forced)) = stack.pop() {
       #[cfg(test)]
       crate::steps::tick();
@@ -454,6 +553,7 @@ fn named_params(def: Def<'_>, tokens: TokenStream) -> impl Iterator<Item = u32> 
 /// 1. The bounded parameters, in O(V + E) via a reverse-dependency worklist.
 fn bounded(
   model: &Model,
+  outline: &Outline,
   rust_attrs: &RustAttrs,
   written: &[Node<'_>],
   plain: &BTreeSet<(DefId, u32)>,
@@ -471,7 +571,17 @@ fn bounded(
     let defaults = node
       .default_types(model)
       .map(|(index, ty)| (ty, plain.contains(&(node.def, index))));
-    for (ty, forced) in members.chain(defaults) {
+    for index in node.bounded_params(model, outline) {
+      let fact = (node.def, index);
+      if !plain.contains(&fact) && facts.insert(fact) {
+        worklist.push(fact);
+      }
+    }
+    let traits = node.trait_types(model, outline).map(|ty| (ty, false, true));
+    let types = members
+      .chain(defaults)
+      .map(|(ty, forced)| (ty, forced, false));
+    for (ty, forced, is_trait) in types.chain(traits) {
       seed_bounded(
         model,
         node.routes,
@@ -480,6 +590,7 @@ fn bounded(
         node.def,
         ty,
         forced,
+        is_trait,
         &mut facts,
         &mut worklist,
         &mut rev,
@@ -710,7 +821,7 @@ fn propagate_param_facts(
 /// bounds to callers; their mapped type arguments are still traversed.
 ///
 /// A parameter in `plain` is the non-null type already, and is never bounded; an argument for one is
-/// read as `T!`.
+/// read as `T!`. `is_trait` says that the root names a trait, which no route replaces.
 #[allow(
   clippy::too_many_arguments,
   reason = "single-pass worklist seeder passes the read-only model/tables alongside three outputs"
@@ -723,6 +834,7 @@ fn seed_bounded(
   owner: DefId,
   root_ty: TyId,
   force_non_null: bool,
+  is_trait: bool,
   bounded: &mut BTreeSet<(DefId, u32)>,
   worklist: &mut Vec<(DefId, u32)>,
   rev: &mut BTreeMap<(DefId, u32), Vec<(DefId, u32)>>,
@@ -742,7 +854,7 @@ fn seed_bounded(
       TyKind::List(elem) => stack.push((elem, false)),
       TyKind::Named(named) => {
         let target = named.def();
-        if routes.is_routed(target) {
+        if routes.is_routed(target) && !(is_trait && ty_id == root_ty) {
           if routes.is_generic_routed(target) {
             for (idx, &arg_ty_id) in named.args().iter().enumerate() {
               stack.push((arg_ty_id, plain.contains(&(target, idx as u32))));
@@ -890,67 +1002,120 @@ fn mentions_param_from(model: &Model, owner: DefId, root_ty: TyId, min_index: u3
   false
 }
 
-/// Checks `def.bounds()` (`where T: …`): drops `core`'s `MapKey` silently and reports every other
-/// bound as `smear::codegen::unsupported` in this release.
+/// Reports each bound of `def` that no predicate is written for, but for `core`'s `MapKey` and one that
+/// the run's plan has no trait for.
 pub(crate) fn check_bounds(cx: &mut GenCx<'_, '_>, def: Def<'_>) {
   let model = cx.model();
   let map_key = model.builtins().map_key();
   for bound in def.bounds() {
     let expr = model.type_expr(bound.interface());
-    match model.ty(expr.ty()).kind() {
+    let of = match model.ty(expr.ty()).kind() {
       TyKind::Unresolved => {
         cx.report_unresolved(expr.location(), "this bound did not resolve");
+        continue;
       }
-      TyKind::Named(named) if named.def() == map_key => {
-        // `MapKey` is dropped: Rust collections carry their own key bounds where used.
-      }
-      _ => {
-        let kind = DiagnosticKind::Unsupported;
-        cx.report(
-          Diagnostic::builder(kind.code(), bound.location())
-            .severity(kind.severity())
-            .message("a type parameter bound is not generated by this release")
-            .build(),
-        );
-      }
+      TyKind::Named(named) => Some(named.def()),
+      _ => None,
+    };
+    let passes = |of: DefId| {
+      let tables = cx.tables();
+      of == map_key || tables.interfaces().is_named(of) || is_planned_out(tables.outline(), of)
+    };
+    if of.is_some_and(passes) {
+      continue;
     }
   }
 }
 
-/// The type parameters of a definition's item, as an impl for it writes them.
-pub(crate) struct ImplParams {
-  /// Each with its bound.
-  declared: Vec<TokenStream>,
-  names: Vec<Ident>,
-  camel_allow: bool,
+/// `#[allow(non_camel_case_types)]`, when a type parameter of `def` asks for it.
+pub(crate) fn camel_params(names: &Names, def: Def<'_>) -> Option<Attribute> {
+  def
+    .type_params()
+    .filter_map(|param| names.type_param(def.id(), param.index()))
+    .any(|name| !is_camel_case(&name.unraw().to_string()))
+    .then(camel_allow_attr)
 }
 
-/// `def`'s, where `nullness` is the trait that bounds one; `None` when one has no name, which was
-/// reported.
-pub(crate) fn impl_params(
-  names: &Names,
-  generics: &Generics,
+/// The generics that `def`'s item, or an impl of it, is written with in the module `render` writes for:
+/// each parameter with its `Nullness` bound when it has one, the `where` clause of the schema's bounds,
+/// and, on the item itself, the `defaults` Rust can write. `None` when a name or a type is missing,
+/// which was reported.
+///
+/// An impl is written with [`split_for_impl`](syn::Generics::split_for_impl), and with no default.
+pub(crate) fn declare(
+  tables: &Tables,
+  render: &Render<'_>,
   def: Def<'_>,
-  nullness: &Path,
-) -> Option<ImplParams> {
-  let mut params = ImplParams {
-    declared: Vec::new(),
-    names: Vec::new(),
-    camel_allow: false,
-  };
-  for param in def.type_params() {
-    let ident = names.type_param(def.id(), param.index())?.clone();
-    params.camel_allow |= !is_camel_case(&ident.unraw().to_string());
-    params
-      .declared
-      .push(if generics.is_bounded(def.id(), param.index()) {
-        quote!(#ident: #nullness)
-      } else {
-        quote!(#ident)
-      });
-    params.names.push(ident);
+  defaults: bool,
+) -> Option<SynGenerics> {
+  let (model, options) = (render.model, render.options);
+  let mut generics = SynGenerics::default();
+  if def.type_params().next().is_none() {
+    return Some(generics);
   }
-  Some(params)
+  let vitrina = options.vitrina();
+  let scope = scope_path(model, render.from, options.scope());
+  let nullness: Path = parse_quote!(#vitrina::Nullness<#scope>);
+  let emitted = if defaults {
+    emitted_default_flags(model, def, tables.sizes())
+  } else {
+    Vec::new()
+  };
+  let in_default = Render {
+    qualified: Some(&nullness),
+    ..*render
+  };
+  let bounded = |index: u32| tables.generics().is_bounded(def.id(), index);
+  for param in def.type_params() {
+    #[cfg(test)]
+    crate::steps::tick();
+    let index = param.index();
+    let ident = tables.names().type_param(def.id(), index)?;
+    let default = emitted
+      .get(index as usize)
+      .is_some_and(|&emitted| emitted)
+      .then(|| tables.param_default(def.id(), index))
+      .flatten()
+      .and_then(|ty| {
+        // A hook's own type stays as the hook wrote it.
+        if ty.is_opaque() {
+          Some(ty.ty().clone())
+        } else {
+          in_default.ty(ty.lower())
+        }
+      });
+    let bounds: Punctuated<TypeParamBound, Token![+]> = bounded(index)
+      .then(|| -> TypeParamBound { parse_quote!(#nullness) })
+      .into_iter()
+      .collect();
+    generics.params.push(GenericParam::Type(TypeParam {
+      attrs: Vec::new(),
+      ident: ident.clone(),
+      colon_token: (!bounds.is_empty()).then(Default::default),
+      bounds,
+      default: default.map(|ty| (Default::default(), ty)),
+    }));
+  }
+  generics.lt_token = Some(Default::default());
+  generics.gt_token = Some(Default::default());
+
+  let mut written = BTreeSet::new();
+  for (index, at, of) in traits_of_bounds(model, def) {
+    if !tables.interfaces().is_named(of) {
+      continue;
+    }
+    let ident = tables.names().type_param(def.id(), index)?;
+    let trait_ = tables.trait_at(render, of, at)?;
+    let predicate: WherePredicate = if bounded(index) {
+      parse_quote!(#ident::NonNull: #trait_)
+    } else {
+      parse_quote!(#ident: #trait_)
+    };
+    if written.insert(predicate.to_token_stream().to_string()) {
+      generics.make_where_clause().predicates.push(predicate);
+    }
+  }
+  Some(generics)
 }
 
 impl ImplParams {
@@ -976,70 +1141,10 @@ impl ImplParams {
   }
 }
 
-/// Builds the `syn::Generics` for a generic item `def`, with `vitrina::Nullness<Scope>` bounds on
-/// bounded parameters and trailing defaults.
+/// [`declare`] for the item of `def` in the module being emitted, with its defaults: none after a
+/// report.
 pub(crate) fn build_generics(cx: &GenCx<'_, '_>, def: Def<'_>) -> SynGenerics {
-  let params_list: Vec<_> = def.type_params().collect();
-  if params_list.is_empty() {
-    return SynGenerics::default();
-  }
-
-  let emit_flags = emitted_default_flags(cx.model(), def, cx.tables().sizes());
-  let scope_path = cx.scope_path();
-  let vitrina_path = cx.options().vitrina();
-  let nullness: Path = parse_quote!(#vitrina_path::Nullness<#scope_path>);
-  let render = Render {
-    qualified: Some(&nullness),
-    ..cx.render()
-  };
-
-  let mut generics = SynGenerics {
-    lt_token: Some(Default::default()),
-    params: Default::default(),
-    gt_token: Some(Default::default()),
-    where_clause: None,
-  };
-
-  for (param, &emit_default) in params_list.iter().zip(emit_flags.iter()) {
-    #[cfg(test)]
-    crate::steps::tick();
-    let Some(ident) = cx.tables().names().type_param(def.id(), param.index()) else {
-      continue;
-    };
-    let mut bounds: syn::punctuated::Punctuated<TypeParamBound, syn::Token![+]> =
-      Default::default();
-    if cx.tables().generics().is_bounded(def.id(), param.index()) {
-      bounds.push(parse_quote!(#nullness));
-    }
-    let default = if emit_default {
-      cx.tables()
-        .param_default(def.id(), param.index())
-        .and_then(|rt| {
-          // A hook's own type stays as the hook wrote it.
-          if rt.is_opaque() {
-            Some(rt.ty().clone())
-          } else {
-            render.ty(rt.lower())
-          }
-        })
-    } else {
-      None
-    };
-    let tp = TypeParam {
-      attrs: Vec::new(),
-      ident: ident.clone(),
-      colon_token: if bounds.is_empty() {
-        None
-      } else {
-        Some(Default::default())
-      },
-      bounds,
-      default: default.map(|ty| (Default::default(), ty)),
-    };
-    generics.params.push(GenericParam::Type(tp));
-  }
-
-  generics
+  declare(cx.tables(), &cx.render(), def, true).unwrap_or_default()
 }
 
 /// Builds the `__phantom` marker field for a generic struct:

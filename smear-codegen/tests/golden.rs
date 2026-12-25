@@ -627,6 +627,35 @@ fn type_defaults() {
   });
 }
 
+#[test]
+fn generic_interfaces() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("generic_interfaces", options, |file| {
+    let traits: Vec<(String, usize)> = app_module(file)
+      .iter()
+      .filter_map(|item| match item {
+        syn::Item::Trait(item) => Some((item.ident.to_string(), item.generics.params.len())),
+        _ => None,
+      })
+      .filter(|(name, _)| !name.ends_with("Ext"))
+      .collect();
+    let expected = [
+      ("Node", 0),
+      ("Edge", 1),
+      ("Holder", 1),
+      ("Shelf", 1),
+      ("Count", 1),
+      ("Named", 0),
+      ("Rack", 0),
+      ("Tag", 1),
+    ];
+    assert_eq!(
+      traits,
+      expected.map(|(name, params)| (String::from(name), params))
+    );
+  });
+}
+
 fn serde() {
   let options = CodegenOptions::new()
     .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])

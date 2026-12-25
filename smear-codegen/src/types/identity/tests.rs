@@ -605,3 +605,30 @@ fn long_chained_default_resolves_linearly_for_nullness() {
   let parsed = syn::parse_file(text).expect("valid Rust");
   assert_eq!(identity_self_types(&parsed), ["self::app::Color"]);
 }
+
+#[test]
+fn an_identity_impl_carries_the_clause() {
+  let text = generate_text(
+    "interface Node { id: ID! }\ntype User implements Node { id: ID! }\n\
+     type W<T> where T: Node { v: T }\ntype Page<T> { a: T!  b: T }\n\
+     type Q { p: Page<W<User>> }\n",
+    &waive_query_root(),
+  );
+  let expected = "impl<T:::vitrina::Nullness<self::Scope>>::vitrina::Nullness<self::Scope>for\
+                  self::app::W<T>whereT::NonNull:self::app::Node{";
+  assert!(compact(&text).contains(expected), "{text}");
+}
+
+#[test]
+fn what_a_bound_and_an_entry_pass_reaches_the_parameter() {
+  let both = "interface Both<T> { a: T!  b: T }\ntype User { id: ID }\n";
+  for more in [
+    "type W implements Both<User> { a: User!  b: User }\n",
+    "type W<X> where X: Both<User> { x: X! }\n",
+  ] {
+    let text = generate_text(&format!("{both}{more}"), &waive_query_root());
+    let parsed = syn::parse_file(&text).expect("valid Rust");
+    assert_eq!(identity_self_types(&parsed), ["self::app::User"], "{more}");
+  }
+}
+

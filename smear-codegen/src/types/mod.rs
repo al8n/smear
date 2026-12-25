@@ -495,8 +495,8 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
         return complete_rust_type(cx, lower);
       }
 
-      if of_interface && let Some(lent) = lent_interface(cx, ty_id) {
-        return Some(lent);
+      if of_interface && lends_trait_object(cx, ty_id) {
+        return lent_interface(cx, ty_id, expr_id);
       }
       let mut lower = map_ty(cx, ty_id, expr_id, force_non_null, heap)?;
       if presence {
@@ -552,20 +552,27 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
   }
 }
 
-/// The type of an interface's own field that is an interface, its `!` aside: what the getter lends, a
-/// trait object, which needs no value enum. `None` for any other type.
-fn lent_interface(cx: &GenCx<'_, '_>, ty_id: TyId) -> Option<RustType> {
+/// Whether the getter of an interface's own field of the type `ty_id` lends a trait object: the type is
+/// an interface that the tree writes or finds a trait for, its `!` aside.
+fn lends_trait_object(cx: &GenCx<'_, '_>, ty_id: TyId) -> bool {
+  let TyKind::Named(named) = cx.model().ty(ty_id).kind() else {
+    return false;
+  };
+  let def = named.def();
+  let tables = cx.tables();
+  tables.interfaces().is_lent(def) && !tables.routes().seen_by(Reader::Run).is_routed(def)
+}
+
+/// The type of such a field, written at `expr_id`: what the getter lends, which needs no value enum.
+/// `None` after a report.
+fn lent_interface(cx: &mut GenCx<'_, '_>, ty_id: TyId, expr_id: TypeExprId) -> Option<RustType> {
   let ty = cx.model().ty(ty_id);
   let TyKind::Named(named) = ty.kind() else {
     return None;
   };
   let def = named.def();
-  if !cx.tables().interfaces().has_trait(def)
-    || cx.tables().routes().seen_by(Reader::Run).is_routed(def)
-  {
-    return None;
-  }
-  let path = cx.path_to(def)?;
+  let args = trait_args(cx, expr_id)?;
+  let path = cx.render().trait_(def, &args)?;
   let lent: Type = parse_quote!(dyn #path);
   let leaf = Lower::Leaf(Leaf::Interface {
     def,
@@ -915,6 +922,17 @@ fn map_type_args(
     out.push(Rc::new(arg));
   }
   Some(out)
+/// What the occurrence of an interface written at `expr_id` passes for its type parameters: none for one
+/// with no parameter. `None` after a report.
+pub(crate) fn trait_args(cx: &mut GenCx<'_, '_>, expr_id: TypeExprId) -> Option<Vec<Rc<Lower>>> {
+  let model = cx.model();
+  let expr = model.type_expr(expr_id);
+  let TyKind::Named(named) = model.ty(expr.ty()).kind() else {
+    return None;
+  };
+  map_type_args(cx, named, expr.location(), Some(expr_id))
+}
+
 }
 
 /// Maps a `core` intrinsic [`Primitive`].
