@@ -182,7 +182,7 @@ DIALECTS = [Dialect("graphql", "Graphql"), Dialect("graphqlx", "Graphqlx")]
 DRIVER = re.compile(r"\b\w*Parser::with_parser\s*::\s*<")
 RUN = re.compile(r"\s*\.\s*(parse_str|parse_slice|parse_bytes|parse)(_with_state)?\s*\(")
 PLAIN = re.compile(r'\w+|"(?:[^"\\]|\\.)*"|r(#*)".*"\1', re.S)
-ROOT = r"\b((type_system_|executable_)?document|graphql)$"
+ROOT = r"\b((type_system_|executable_)?document|graphql|graphqlx(_schema)?)$"
 
 
 def drivers(s, needs):
@@ -393,6 +393,10 @@ CALLS = [
     (r"\*inp\.offset\(\)", "inp.offset()"),
     (r"\binp\.span\(\)\.end\(\)", "inp.offset()"),
     (r"\.spanned_trimmed\(\)", ".spanned()"),
+    # It is lent now, and was a value.
+    (r"(= |\()inp\.state\(\)(?=[;,)])", r"\1*inp.state()"),
+    (r"\binp\.emitter_ref\(\)", "inp.emitter()"),
+    (r"\binp\.token_budget\(\)\.spent\(\)", "inp.spent()"),
 ]
 # The functions of `value::materialized` have the number behind their context.
 NUMBER = (r"(\bvalue|_value|_field)::<_, _, (\$?\w+)>", r"\1::<_, \2>")
@@ -513,7 +517,8 @@ def bound_name(path):
 
 
 def words(code):
-    return set(re.findall(r"\b[A-Za-z_]\w*\b", code))
+    """The names that an import may give: neither the later parts of a path, nor a field or a method."""
+    return set(re.findall(r"(?<!::)(?<![^.]\.)\b[A-Za-z_]\w*\b", code))
 
 
 def without_uses(code):
@@ -588,16 +593,16 @@ def imports(old, new, needs, crate):
                     path = f"{layer(crate)}::{name}"
             now.kept.append(path)
 
-    text = without_uses(code)
+    text, before = without_uses(code), without_uses(blanked(old))
     for name, spelled in ADDED.items():
-        if not re.search(spelled, without_uses(blanked(old))):
+        if len(re.findall(spelled, text)) > len(re.findall(spelled, before)):
             for found in re.finditer(spelled, text):
                 bring(f"{layer(crate)}::{name}", found.start(), declared, needs, crate)
     for dialect in needs.dialects:
         module = f"{parser(crate)}::{dialect.module}::syntactic"
         lexer = f"{layer(crate).removesuffix('::tk')}::{dialect.module}::syntactic"
         for name, path in [(dialect.context, module), ("SyntacticToken", lexer)]:
-            if dialect.context in words(text) and name not in words(without_uses(blanked(old))):
+            if dialect.context in words(text) and name not in words(before):
                 for found in re.finditer(rf"\b{name}\b", text):
                     bring(f"{path}::{name}", found.start(), declared, needs, crate)
         name = needs.modules.get(dialect)
@@ -634,6 +639,9 @@ def bring(path, at, declared, needs, crate):
     """Has `path` imported where `at` stands."""
     holding = [now for now in declared if now.holds(at)]
     if any(p in now.kept for now in holding for p in spellings(path)):
+        return
+    # It may be there by another path, such as one that begins with `super`.
+    if any(bound_name(p) == bound_name(path) for now in holding for p in now.kept):
         return
     # The innermost declaration that names the nearest neighbours, or the outermost that names no
     # more than the crate.
