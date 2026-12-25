@@ -38,7 +38,7 @@ fn a_tree_names_the_items_of_another_crate() {
 #[test]
 fn a_parameter_passed_on_is_its_non_null_type() {
   let second = Duration::from_secs(1);
-  let wrap: Wrap<Option<Duration>> = Wrap::new(Equal::new(second));
+  let wrap: Wrap<Duration> = Wrap::new(Equal::new(second));
   let uses = Uses::new().with_w(wrap);
   assert_eq!(uses.w().map(|wrap| wrap.eq().eq()), Some(&second));
 }

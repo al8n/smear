@@ -273,9 +273,8 @@ pub(crate) fn check_params(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> bool {
             def.name()
           ))
           .help(
-            "say where the tree is, with `Plan::at` or `CodegenOptions::with_extern_packages`, so \
-             that the parameter is the non-null type itself; or hold the member through an object \
-             with no type parameter",
+            "hold the member through an object with no type parameter, or have the item it passes \
+             the parameter to read it one way",
           )
           .build(),
       );

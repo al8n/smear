@@ -219,18 +219,17 @@ impl Generics {
       .filter_map(|&def| node(def, Reader::Program))
       .collect();
     // What others read of a stated package's items, they read from its schema alone, so its own run
-    // reads the same. Any other item's table is read from what this run writes.
-    let shared: Vec<Node<'_>> = emitted
+    // reads the same. Any other item's form is read from what this run writes.
+    let read: Vec<Node<'_>> = emitted
       .keys()
       .filter_map(|&def| {
         let package = package_of(model, model.def(def));
-        if outline.stated(package).is_some() {
-          node(def, Reader::Shipped)
-        } else if outline.hands_non_null(package) {
-          node(def, Reader::Run)
+        let by = if outline.stated(package).is_some() {
+          Reader::Shipped
         } else {
-          None
-        }
+          Reader::Run
+        };
+        node(def, by)
       })
       .collect();
     let Forms { plain, both } = forms(model, rust_attrs, &shared, &recorded);
@@ -286,8 +285,7 @@ impl Generics {
     self.plain.contains(&(def, index))
   }
 
-  /// Whether `def`, whose item others name, reads its parameter `index` both as it stands and as
-  /// `T!`.
+  /// Whether `def` reads its parameter `index` both as it stands and as `T!`.
   #[inline]
   pub(crate) fn is_read_both_ways(&self, def: DefId, index: u32) -> bool {
     self.both.contains(&(def, index))

@@ -5,8 +5,8 @@ use smear_codegen_fixture::generic::{
   self,
   generic::{
     Choice, ChoiceInput, Color, Comparison, ConstSetHolder, CycleBrokenA, CycleBrokenB,
-    DefaultOnlyColor, Doc, DuoDefault, Filter, HeapHolder, Index, OrderHolder, Outer, Page,
-    ParamShadow, PickRouted, ProjectedDefault, Q, Query, Range, RankedDefault, RoutedKey,
+    DefaultOnlyColor, Doc, DuoBoth, DuoDefault, Filter, HeapHolder, Index, OrderHolder, Outer,
+    Page, ParamShadow, PickRouted, ProjectedDefault, Q, Query, Range, RankedDefault, RoutedKey,
     RoutedKeyHolder, ScopeWrap, Shelf, Tree, User, Wrap,
   },
 };
@@ -73,7 +73,7 @@ fn the_field_types_are_e16s() {
 
 #[test]
 fn the_rows_of_a_generic_index_answer() {
-  let mut idx: Index<Option<String>, Option<i32>> = Index::new(HashMap::new(), BTreeSet::new());
+  let mut idx: Index<String, Option<i32>> = Index::new(HashMap::new(), BTreeSet::new());
   assert_eq!(idx.m_insert(String::from("alice"), Some(42)), None);
   assert_eq!(idx.m_get("alice"), Some(&Some(42)));
   assert_eq!(idx.m_insert(String::from("alice"), None), Some(Some(42)));
@@ -97,20 +97,20 @@ fn every_item_is_debug_and_clone() {
   needs::<Color>();
   needs::<Page<Option<User>>>();
   needs::<Page<User>>();
-  needs::<Wrap<Option<User>>>();
+  needs::<Wrap<User>>();
   needs::<Outer<Option<User>>>();
   needs::<Shelf<Option<User>>>();
-  needs::<Tree<Option<String>>>();
-  needs::<Choice<Option<i32>>>();
+  needs::<Tree<String>>();
+  needs::<Choice<i32>>();
   needs::<ChoiceInput>();
-  needs::<Index<Option<String>, Option<i32>>>();
+  needs::<Index<String, Option<i32>>>();
   needs::<Range>();
   needs::<Q>();
   needs::<Doc>();
 
   assert_eq!(Color::Red.as_str(), "RED");
   assert_eq!(Color::Green.as_str(), "GREEN");
-  let choice: Choice<Option<i32>> = Choice::X(7);
+  let choice: Choice<i32> = Choice::X(7);
   assert!(choice.is_x());
   assert_eq!(choice.unwrap_x(), 7);
 }
@@ -187,9 +187,16 @@ fn omitted_heap_generic_routed_one_of_chained_defaults_const_btree_and_hoist_ord
   assert_eq!(outer.a().expect("OrderOuter::a").seq(), Some(3));
   assert_eq!(outer.b().expect("OrderOuter::b").seq(), Some(4));
 
+  // A parameter that is the non-null type itself takes a type with no impl of `Nullness`.
+  let tree: Tree<UnboundedType> = Tree::new(UnboundedType(1), vec![]);
+  assert_eq!(tree.v(), &UnboundedType(1));
+
   // Chained emitted defaults carry both `Nullness` and `Ord` for the defaulted enum.
   let duo: DuoDefault = DuoDefault::new(DefaultOnlyColor::Cyan);
   assert_eq!(duo.value(), &DefaultOnlyColor::Cyan);
+  let both: DuoBoth = DuoBoth::new(DefaultOnlyColor::Cyan, None);
+  assert_eq!(both.value(), &DefaultOnlyColor::Cyan);
+  assert!(both.maybe().is_none());
   let mut ranked: RankedDefault = RankedDefault::new(BTreeSet::new());
   assert!(ranked.keys_insert(DefaultOnlyColor::Cyan));
   assert!(DefaultOnlyColor::Cyan < DefaultOnlyColor::Magenta);
@@ -203,8 +210,8 @@ fn omitted_heap_generic_routed_one_of_chained_defaults_const_btree_and_hoist_ord
   assert!(keys.s().is_empty());
   assert!(keys.w().is_empty());
 
-  // Projected generic defaults qualify `Nullness` while keeping shorthand in fields.
-  let proj: ProjectedDefault<Option<i32>> = ProjectedDefault::new(7, 8, vec![9]);
+  // Defaults that name the non-null form of another parameter.
+  let proj: ProjectedDefault<i32> = ProjectedDefault::new(7, 8, vec![9]);
   assert_eq!(proj.a(), &7);
   assert_eq!(proj.b(), &8);
   assert_eq!(proj.c().as_slice(), &[9]);
@@ -223,7 +230,7 @@ fn omitted_heap_generic_routed_one_of_chained_defaults_const_btree_and_hoist_ord
 
 #[test]
 fn a_presence_of_a_parameter_holds_its_non_null_form() {
-  let count = Comparison::<Option<i32>>::new().with_eq(7);
+  let count = Comparison::<i32>::new().with_eq(7);
   assert_eq!(count.eq(), Presence::Value(&7));
   assert_eq!(count.any(), Presence::Absent);
   let count = count.with_any(vec![1, 2]).maybe_with_eq(Presence::Null);
