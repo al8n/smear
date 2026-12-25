@@ -2,15 +2,32 @@
 //!
 //! The aliases bind shared nodes to the [`GraphQLx`]
 //! marker while preserving the source slice type supplied by the concrete lexer.
+//!
+//! # Where a tree lies
+//!
+//! A node that holds a list, or a value behind a pointer, names the allocator `A` that they have their
+//! memory from: [`Global`], the heap of the program, where it is not said. `A`
+//! stands behind the source slice and the span, in front of the parameters whose defaults lie in it. So
+//! `Document<&str>` is what it always was, and `Document<&str, SimpleSpan, &Arena>` lies in an arena,
+//! with all that is in it: [`syntactic::parse_in`](crate::graphqlx::syntactic::parse_in) gives that
+//! one. An alias whose name ends in `Of` takes a container of any kind in the allocator's stead.
+//!
+//! What makes a node from its parts takes a list as it is, so a tree in an arena can be made by hand as
+//! well. What makes a pointer or a list itself, as `ConstBlock::new` does, is there for the heap of the
+//! program alone.
 
-use std::{boxed::Box, vec::Vec};
+use core::{alloc::Allocator, mem::needs_drop};
+use std::{alloc::Global, boxed::Box, vec::Vec};
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
   utils::IntoComponents,
 };
 
-use crate::{graphqlx::GraphQLx, value::Sealed};
+use crate::{
+  graphqlx::GraphQLx,
+  value::{Container, Sealed, node_traits},
+};
 
 /// GraphQLx argument AST aliases.
 pub mod argument;
@@ -42,7 +59,7 @@ pub use use_tree::*;
 pub use value::*;
 
 /// The default collection container used by GraphQLx AST collections.
-pub type DefaultVec<T> = Vec<T>;
+pub type DefaultVec<T, A = Global> = Vec<T, A>;
 
 // What `IntoComponents::into_components` returns for the nodes above: one struct per node, with
 // every field named and public, in the order the node writes them. A pattern needs no type
@@ -114,13 +131,11 @@ pub use crate::{
 /// one that leaves `Span` a parameter rather than pinning it to [`SimpleSpan`], so it is the only
 /// dialect in which a span can own a value tree.
 ///
-/// All nine are exported, and the list is not decorative: a consumer who builds this crate with
-/// `graphqlx` and without `graphql` has this module as their only door onto them. The last three
-/// are in [`Nestable`]'s own signature — it hands its children to a [`Worklist`], its `Node` is
-/// bounded by [`NestNode`], and a node whose grammar has no object or map carrier fills those two
-/// lanes with [`Absent`].
+/// All ten are exported, and the list is not decorative: a consumer who builds this crate with
+/// `graphqlx` and without `graphql` has this module as their only door onto them. [`Children`] is in
+/// [`Nestable`]'s own signature, and [`NestNode`] and [`Absent`] in that of a value's children.
 pub use crate::value::{
-  Absent, Leaf, Nest, NestNode, NestPtr, Nestable, Nested, SoleNestPtr, Worklist,
+  Absent, Children, Leaf, Nest, NestNode, NestPtr, Nestable, Nested, NewNestPtr, SoleNestPtr,
 };
 
 /// A GraphQLx name.
@@ -128,8 +143,10 @@ pub use crate::value::{
 pub type Name<S: ?Sized, Span = SimpleSpan> = crate::name::Name<S, Span, GraphQLx>;
 
 /// A GraphQLx path: an optional [`PathRoot`], then `::`-separated names.
-pub type Path<S, Span = SimpleSpan, Container = DefaultVec<Name<S, Span>>> =
-  crate::path::Path<Name<S, Span>, Span, Container>;
+pub type Path<S, Span = SimpleSpan, A = Global> = PathOf<S, Span, DefaultVec<Name<S, Span>, A>>;
+
+/// [`Path`] with its names in a container of any kind.
+pub type PathOf<S, Span, Container> = crate::path::Path<Name<S, Span>, Span, Container>;
 
 /// The root a GraphQLx [`Path`] starts at: none, `~::`, `^::`, or `..::` repeated.
 pub use crate::path::PathRoot;
@@ -164,62 +181,79 @@ pub type FloatValue<S, Span = SimpleSpan> =
 pub type NullValue<S, Span = SimpleSpan> = crate::value::NullValue<S, Span, GraphQLx>;
 
 /// A GraphQLx enum value represented by a complete path.
-pub type EnumValue<S, Span = SimpleSpan> = crate::value::EnumValue<Path<S, Span>, Span, GraphQLx>;
+pub type EnumValue<S, Span = SimpleSpan, A = Global> =
+  crate::value::EnumValue<Path<S, Span, A>, Span, GraphQLx>;
 
 /// A GraphQLx variable value.
 pub type VariableValue<S, Span = SimpleSpan> = crate::value::VariableValue<Name<S, Span>, Span>;
 
 /// A GraphQLx list value.
-pub type List<S, Span = SimpleSpan, Container = Nested<InputValue<S, Span>>> =
-  crate::value::List<InputValue<S, Span>, Span, Container>;
+pub type List<S, Span = SimpleSpan, A = Global, Container = Nested<InputValue<S, Span, A>, A>> =
+  crate::value::List<InputValue<S, Span, A>, Span, Container>;
 
 /// A GraphQLx set value.
-pub type Set<S, Span = SimpleSpan, Container = Nested<InputValue<S, Span>>> =
-  crate::value::Set<InputValue<S, Span>, Span, Container>;
+pub type Set<S, Span = SimpleSpan, A = Global, Container = Nested<InputValue<S, Span, A>, A>> =
+  crate::value::Set<InputValue<S, Span, A>, Span, Container>;
 
 /// A GraphQLx map entry.
-pub type MapEntry<S, Span = SimpleSpan> =
-  crate::value::MapEntry<InputValue<S, Span>, InputValue<S, Span>, Span>;
+pub type MapEntry<S, Span = SimpleSpan, A = Global> =
+  crate::value::MapEntry<InputValue<S, Span, A>, InputValue<S, Span, A>, Span>;
 
 /// A GraphQLx map value.
-pub type Map<S, Span = SimpleSpan, Container = Nested<MapEntry<S, Span>>> =
-  crate::value::Map<InputValue<S, Span>, InputValue<S, Span>, Span, Container>;
+pub type Map<S, Span = SimpleSpan, A = Global, Container = Nested<MapEntry<S, Span, A>, A>> =
+  crate::value::Map<InputValue<S, Span, A>, InputValue<S, Span, A>, Span, Container>;
 
 /// A GraphQLx object field.
-pub type ObjectField<S, Span = SimpleSpan> =
-  crate::value::ObjectField<Name<S, Span>, InputValue<S, Span>, Span>;
+pub type ObjectField<S, Span = SimpleSpan, A = Global> =
+  crate::value::ObjectField<Name<S, Span>, InputValue<S, Span, A>, Span>;
 
 /// A GraphQLx object value.
-pub type Object<S, Span = SimpleSpan, Container = Nested<ObjectField<S, Span>>> =
-  crate::value::Object<Name<S, Span>, InputValue<S, Span>, Span, Container>;
+pub type Object<S, Span = SimpleSpan, A = Global, Container = Nested<ObjectField<S, Span, A>, A>> =
+  crate::value::Object<Name<S, Span>, InputValue<S, Span, A>, Span, Container>;
 
 /// A constant GraphQLx list value.
-pub type ConstList<S, Span = SimpleSpan, Container = Nested<ConstInputValue<S, Span>>> =
-  crate::value::List<ConstInputValue<S, Span>, Span, Container>;
+pub type ConstList<
+  S,
+  Span = SimpleSpan,
+  A = Global,
+  Container = Nested<ConstInputValue<S, Span, A>, A>,
+> = crate::value::List<ConstInputValue<S, Span, A>, Span, Container>;
 
 /// A constant GraphQLx set value.
-pub type ConstSet<S, Span = SimpleSpan, Container = Nested<ConstInputValue<S, Span>>> =
-  crate::value::Set<ConstInputValue<S, Span>, Span, Container>;
+pub type ConstSet<
+  S,
+  Span = SimpleSpan,
+  A = Global,
+  Container = Nested<ConstInputValue<S, Span, A>, A>,
+> = crate::value::Set<ConstInputValue<S, Span, A>, Span, Container>;
 
 /// A constant GraphQLx map entry.
-pub type ConstMapEntry<S, Span = SimpleSpan> =
-  crate::value::MapEntry<ConstInputValue<S, Span>, ConstInputValue<S, Span>, Span>;
+pub type ConstMapEntry<S, Span = SimpleSpan, A = Global> =
+  crate::value::MapEntry<ConstInputValue<S, Span, A>, ConstInputValue<S, Span, A>, Span>;
 
 /// A constant GraphQLx map value.
-pub type ConstMap<S, Span = SimpleSpan, Container = Nested<ConstMapEntry<S, Span>>> =
-  crate::value::Map<ConstInputValue<S, Span>, ConstInputValue<S, Span>, Span, Container>;
+pub type ConstMap<
+  S,
+  Span = SimpleSpan,
+  A = Global,
+  Container = Nested<ConstMapEntry<S, Span, A>, A>,
+> = crate::value::Map<ConstInputValue<S, Span, A>, ConstInputValue<S, Span, A>, Span, Container>;
 
 /// A constant GraphQLx object field.
-pub type ConstObjectField<S, Span = SimpleSpan> =
-  crate::value::ObjectField<Name<S, Span>, ConstInputValue<S, Span>, Span>;
+pub type ConstObjectField<S, Span = SimpleSpan, A = Global> =
+  crate::value::ObjectField<Name<S, Span>, ConstInputValue<S, Span, A>, Span>;
 
 /// A constant GraphQLx object value.
-pub type ConstObject<S, Span = SimpleSpan, Container = Nested<ConstObjectField<S, Span>>> =
-  crate::value::Object<Name<S, Span>, ConstInputValue<S, Span>, Span, Container>;
+pub type ConstObject<
+  S,
+  Span = SimpleSpan,
+  A = Global,
+  Container = Nested<ConstObjectField<S, Span, A>, A>,
+> = crate::value::Object<Name<S, Span>, ConstInputValue<S, Span, A>, Span, Container>;
 
 /// A GraphQLx default input value assignment.
-pub type DefaultInputValue<S, Span = SimpleSpan> =
-  crate::value::DefaultInputValue<ConstInputValue<S, Span>, Span>;
+pub type DefaultInputValue<S, Span = SimpleSpan, A = Global> =
+  crate::value::DefaultInputValue<ConstInputValue<S, Span, A>, Span>;
 
 /// A GraphQLx input value, including variables and extended collections.
 ///
@@ -240,18 +274,11 @@ pub type DefaultInputValue<S, Span = SimpleSpan> =
 /// — so the bound sits on all eight of those constructors and on the four that seat a `Name`. See
 /// [`Nested`]'s own documentation.
 #[derive(
-  Debug,
-  Clone,
-  PartialEq,
-  Eq,
-  derive_more::From,
-  derive_more::IsVariant,
-  derive_more::TryUnwrap,
-  derive_more::Unwrap,
+  derive_more::From, derive_more::IsVariant, derive_more::TryUnwrap, derive_more::Unwrap,
 )]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
-pub enum InputValue<S, Span = SimpleSpan> {
+pub enum InputValue<S, Span = SimpleSpan, A: Allocator = Global> {
   /// A variable reference (`$name`).
   Variable(VariableValue<S, Span>),
   /// A boolean literal.
@@ -263,22 +290,29 @@ pub enum InputValue<S, Span = SimpleSpan> {
   /// An integer literal.
   Int(IntValue<S, Span>),
   /// An enum path.
-  Enum(EnumValue<S, Span>),
+  Enum(EnumValue<S, Span, A>),
   /// The `null` literal.
   Null(NullValue<S, Span>),
   /// A list literal.
-  List(List<S, Span>),
+  List(List<S, Span, A>),
   /// A `set!{ ... }` literal.
-  Set(Set<S, Span>),
+  Set(Set<S, Span, A>),
   /// A `map!{ key => value ... }` literal.
-  Map(Map<S, Span>),
+  Map(Map<S, Span, A>),
   /// An object literal.
-  Object(Object<S, Span>),
+  Object(Object<S, Span, A>),
   /// A `char` literal.
   Char(CharValue<S, Span>),
 }
 
-impl<S, Span> AsSpan<Span> for InputValue<S, Span> {
+node_traits!(
+  InputValue<S, Span, A>,
+  [S, Span] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { enum Variable, Boolean, String, Float, Int, Enum, Null, List, Set, Map, Object, Char }
+);
+
+impl<S, Span, A: Allocator> AsSpan<Span> for InputValue<S, Span, A> {
   #[inline]
   fn as_span(&self) -> &Span {
     match self {
@@ -298,7 +332,7 @@ impl<S, Span> AsSpan<Span> for InputValue<S, Span> {
   }
 }
 
-impl<S, Span> IntoSpan<Span> for InputValue<S, Span> {
+impl<S, Span, A: Allocator> IntoSpan<Span> for InputValue<S, Span, A> {
   #[inline]
   fn into_span(self) -> Span {
     match self {
@@ -318,23 +352,26 @@ impl<S, Span> IntoSpan<Span> for InputValue<S, Span> {
   }
 }
 
-impl<S, Span> Sealed for InputValue<S, Span> {}
+impl<S, Span, A: Allocator> Sealed for InputValue<S, Span, A> {}
 
-impl<S, Span> NestNode for InputValue<S, Span> {
-  type Field = ObjectField<S, Span>;
-  type Entry = MapEntry<S, Span>;
+impl<S, Span, A: Allocator> NestNode for InputValue<S, Span, A> {
+  type Field = ObjectField<S, Span, A>;
+  type Entry = MapEntry<S, Span, A>;
 }
 
-impl<S, Span> Nestable for InputValue<S, Span> {
+impl<S, Span, A: Allocator> Nestable for InputValue<S, Span, A> {
   /// The value tree: rank 1. It holds no type node and no selection.
   const RANK: u8 = 1;
 
-  type Node = Self;
+  const DROPS_PAYLOADS: bool = needs_drop::<(S, Span, A)>();
+
+  type Alloc = A;
+  type Children = Container<Self>;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self) -> Option<Container<Self>> {
     match self {
-      // These arms hold no value of this enum, so they are released here. They do hold `S` and
+      // These arms hold no value of this enum, so they have nothing to give. They do hold `S` and
       // `Span`, and both are `Leaf`: each has declared that its release reaches no node, which is
       // the property this arm needs of everything it drops (al8n/smear#176). `Span` matters here
       // and nowhere else — this is the only pair that leaves it a parameter.
@@ -345,15 +382,37 @@ impl<S, Span> Nestable for InputValue<S, Span> {
       | Self::Int(_)
       | Self::Enum(_)
       | Self::Null(_)
-      | Self::Char(_) => {}
-      Self::List(list) => worklist.adopt(list.into_values().into_vec()),
-      Self::Set(set) => worklist.adopt(set.into_values().into_vec()),
+      | Self::Char(_) => None,
+      Self::List(list) => list.values_mut().take_some().map(Container::Nodes),
+      Self::Set(set) => set.values_mut().take_some().map(Container::Nodes),
       // A map entry's KEY is an input value too, and it nests exactly as the value does — the one
       // place in either dialect where a single child slot yields two subtrees. The container of
-      // entries is handed over as it stands and each entry forwards its own two halves when the
-      // walk reaches it, in place of flattening all 2N of them into the worklist up front.
-      Self::Map(map) => worklist.adopt_entries(map.into_entries().into_vec()),
-      Self::Object(object) => worklist.adopt_fields(object.into_fields().into_vec()),
+      // entries is taken as it stands, and each entry gives the children of its two halves one after
+      // the other.
+      Self::Map(map) => map.entries_mut().take_some().map(Container::Entries),
+      Self::Object(object) => object.fields_mut().take_some().map(Container::Fields),
+    }
+  }
+
+  #[inline]
+  fn relink(&mut self, children: Container<Self>) -> Option<Container<Self>> {
+    match (self, children) {
+      (Self::List(list), Container::Nodes(nodes)) => list.values_mut().refill(nodes),
+      (Self::Set(set), Container::Nodes(nodes)) => set.values_mut().refill(nodes),
+      (Self::Map(map), Container::Entries(entries)) => map.entries_mut().refill(entries),
+      (Self::Object(object), Container::Fields(fields)) => object.fields_mut().refill(fields),
+      (_, children) => return Some(children),
+    }
+    None
+  }
+
+  #[inline]
+  fn remade(self, children: Container<Self>) -> Self {
+    let span = self.into_span();
+    match children {
+      Container::Nodes(nodes) => Self::List(List::from_parts(span, Nested::new(nodes))),
+      Container::Fields(fields) => Self::Object(Object::from_parts(span, Nested::new(fields))),
+      Container::Entries(entries) => Self::Map(Map::from_parts(span, Nested::new(entries))),
     }
   }
 }
@@ -380,12 +439,10 @@ impl<S, Span> Nestable for InputValue<S, Span> {
 /// variant is one word, and the enum keeps its size. A typed value's pointer is a [`Nest`], since
 /// the value it ascribes is held in place in its node and that pointer is what releases it in a
 /// loop. A typed object's fields are a [`Nested`] already, so its pointer is a plain `Box`.
-#[derive(
-  Debug, Clone, PartialEq, Eq, derive_more::IsVariant, derive_more::TryUnwrap, derive_more::Unwrap,
-)]
+#[derive(derive_more::IsVariant, derive_more::TryUnwrap, derive_more::Unwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
-pub enum ConstInputValue<S, Span = SimpleSpan> {
+pub enum ConstInputValue<S, Span = SimpleSpan, A: Allocator = Global> {
   /// A boolean literal.
   Boolean(BooleanValue<S, Span>),
   /// A string literal.
@@ -395,37 +452,44 @@ pub enum ConstInputValue<S, Span = SimpleSpan> {
   /// An integer literal.
   Int(IntValue<S, Span>),
   /// An enum path.
-  Enum(EnumValue<S, Span>),
+  Enum(EnumValue<S, Span, A>),
   /// The `null` literal.
   Null(NullValue<S, Span>),
   /// A constant list literal.
-  List(ConstList<S, Span>),
+  List(ConstList<S, Span, A>),
   /// A constant set literal.
-  Set(ConstSet<S, Span>),
+  Set(ConstSet<S, Span, A>),
   /// A constant map literal.
-  Map(ConstMap<S, Span>),
+  Map(ConstMap<S, Span, A>),
   /// A constant object literal.
-  Object(ConstObject<S, Span>),
+  Object(ConstObject<S, Span, A>),
   /// A `char` literal.
   Char(CharValue<S, Span>),
   /// A typed object, `Point { x: 1 }` — a schema position's form alone.
-  TypedObject(Box<TypedObjectValue<S, Span>>),
+  TypedObject(Box<TypedObjectValue<S, Span, A>, A>),
   /// A typed value, `Url("x")` — a schema position's form alone.
-  Typed(Nest<Box<TypedValue<S, Span>>>),
+  Typed(Nest<Box<TypedValue<S, Span, A>, A>>),
   /// A `const { … }` block — a schema position's form, and a block's.
-  Block(ConstBlock<S, Span>),
+  Block(ConstBlock<S, Span, A>),
   /// A parenthesis, `(1)` — under a block alone.
-  Paren(ParenValue<S, Span>),
+  Paren(ParenValue<S, Span, A>),
   /// A bytes value, `b"…"` — under a block alone.
   Bytes(BytesValue<S, Span>),
   /// An id value, `i"…"` — under a block alone.
   Id(IdValue<S, Span>),
   /// An expression with an operator, `1 + 2` or `-1` — under a block alone. An operand with no
   /// operator is the value itself.
-  Expression(Expression<S, Span>),
+  Expression(Expression<S, Span, A>),
 }
 
-impl<S, Span> AsSpan<Span> for ConstInputValue<S, Span> {
+node_traits!(
+  ConstInputValue<S, Span, A>,
+  [S, Span] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { enum Boolean, String, Float, Int, Enum, Null, List, Set, Map, Object, Char, TypedObject, Typed, Block, Paren, Bytes, Id, Expression }
+);
+
+impl<S, Span, A: Allocator> AsSpan<Span> for ConstInputValue<S, Span, A> {
   #[inline]
   fn as_span(&self) -> &Span {
     match self {
@@ -451,7 +515,7 @@ impl<S, Span> AsSpan<Span> for ConstInputValue<S, Span> {
   }
 }
 
-impl<S, Span> IntoSpan<Span> for ConstInputValue<S, Span> {
+impl<S, Span, A: Allocator> IntoSpan<Span> for ConstInputValue<S, Span, A> {
   #[inline]
   fn into_span(self) -> Span {
     match self {
@@ -479,11 +543,11 @@ impl<S, Span> IntoSpan<Span> for ConstInputValue<S, Span> {
   }
 }
 
-impl<S, Span> Sealed for ConstInputValue<S, Span> {}
+impl<S, Span, A: Allocator> Sealed for ConstInputValue<S, Span, A> {}
 
-impl<S, Span> NestNode for ConstInputValue<S, Span> {
-  type Field = ConstObjectField<S, Span>;
-  type Entry = ConstMapEntry<S, Span>;
+impl<S, Span, A: Allocator> NestNode for ConstInputValue<S, Span, A> {
+  type Field = ConstObjectField<S, Span, A>;
+  type Entry = ConstMapEntry<S, Span, A>;
 }
 
 // ── THE RANK EDGE, ASSERTED ─────────────────────────────────────────────────────────────────────
@@ -491,80 +555,114 @@ impl<S, Span> NestNode for ConstInputValue<S, Span> {
 // A typed form names its type, and a constant value drops that type **in place**: a `TypePath`
 // holds `Type` nodes, a node of a lower-ranked tree with an iterative release of its own, so
 // dropping one here costs this release O(1) native frames however deep it is — the invariant on
-// `Nestable::into_children`. One concrete instantiation is enough: `RANK` does not depend on the
+// `Nestable::unlink`. One concrete instantiation is enough: `RANK` does not depend on the
 // payload parameters.
 const _: () = assert!(
   <Type<&'static str> as Nestable>::RANK < <ConstInputValue<&'static str> as Nestable>::RANK,
   "a typed form drops its type in place, so the type tree must rank below the constant value tree",
 );
 
-impl<S, Span> Nestable for ConstInputValue<S, Span> {
+impl<S, Span, A: Allocator> Nestable for ConstInputValue<S, Span, A> {
   /// The constant value tree: rank 2. A typed form holds a type, which it drops in place — see the
   /// assertion above — and no value holds a selection.
   const RANK: u8 = 2;
 
-  type Node = Self;
+  const DROPS_PAYLOADS: bool = needs_drop::<(S, Span, A)>();
+
+  type Alloc = A;
+  type Children = Container<Self>;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
-    match self {
-      // These arms hold no value of this enum, so they are released here. They do hold `S` and
-      // `Span`, and both are `Leaf`: each has declared that its release reaches no node, which is
-      // the property this arm needs of everything it drops (al8n/smear#176). `Span` matters here,
-      // and in the expression's arm below, which drops its operators' spans in place: this is the
-      // only pair that leaves it a parameter.
-      Self::Boolean(_)
-      | Self::String(_)
-      | Self::Float(_)
-      | Self::Int(_)
-      | Self::Enum(_)
-      | Self::Null(_)
-      | Self::Char(_)
-      | Self::Bytes(_)
-      | Self::Id(_) => {}
-      Self::List(list) => worklist.adopt(list.into_values().into_vec()),
-      Self::Set(set) => worklist.adopt(set.into_values().into_vec()),
-      // A map entry's KEY is an input value too, and it nests exactly as the value does — the one
-      // place in either dialect where a single child slot yields two subtrees.
-      Self::Map(map) => worklist.adopt_entries(map.into_entries().into_vec()),
-      // The value comes out of its pointer and is handed over, so a chain of blocks or of
-      // parentheses runs through the worklist's register rather than through a release inside
-      // this one.
-      Self::Block(block) => worklist.push(block.into_value()),
-      Self::Paren(paren) => worklist.push(paren.into_value()),
-      // The operands are handed over as a list's elements are. The operators are leaves, each a
-      // span and a kind, and are dropped in place.
-      Self::Expression(expression) => worklist.adopt(expression.into_operands().into_vec()),
-      Self::Object(object) => worklist.adopt_fields(object.into_fields().into_vec()),
-      // The type path is dropped in place, by the rank edge asserted above; the fields are handed
-      // over as an object's are.
-      Self::TypedObject(object) => worklist.adopt_fields((*object).into_fields().into_vec()),
-      // Nothing is handed over only when the pointer is shared and another owner remains, which a
-      // `Box` never is. The pointee hands its value over itself, so a chain of typed values runs
-      // through the worklist's register and allocates nothing at any depth.
-      Self::Typed(nest) => {
-        if let Some(typed) = nest.into_inner() {
-          typed.into_children(worklist);
+  fn unlink(&mut self) -> Option<Container<Self>> {
+    loop {
+      let child = match self {
+        // These arms hold no value of this enum, so they have nothing to give. They do hold `S` and
+        // `Span`, and both are `Leaf`: each has declared that its release reaches no node, which is
+        // the property this arm needs of everything it drops (al8n/smear#176). `Span` matters here,
+        // and in the expression's arm below, which drops its operators' spans in place: this is the
+        // only pair that leaves it a parameter.
+        Self::Boolean(_)
+        | Self::String(_)
+        | Self::Float(_)
+        | Self::Int(_)
+        | Self::Enum(_)
+        | Self::Null(_)
+        | Self::Char(_)
+        | Self::Bytes(_)
+        | Self::Id(_) => return None,
+        Self::List(list) => return list.values_mut().take_some().map(Container::Nodes),
+        Self::Set(set) => return set.values_mut().take_some().map(Container::Nodes),
+        // A map entry's KEY is an input value too, and it nests exactly as the value does — the one
+        // place in either dialect where a single child slot yields two subtrees.
+        Self::Map(map) => return map.entries_mut().take_some().map(Container::Entries),
+        // The operands are given as a list's elements are. The operators are leaves, each a span and
+        // a kind, and are dropped in place.
+        Self::Expression(expression) => {
+          return expression.operands_mut().take_some().map(Container::Nodes);
         }
+        Self::Object(object) => return object.fields_mut().take_some().map(Container::Fields),
+        // The type path is dropped in place, by the rank edge asserted above; the fields are given as
+        // an object's are.
+        Self::TypedObject(object) => return object.fields_mut().take_some().map(Container::Fields),
+        Self::Block(block) => block.take_value(),
+        Self::Paren(paren) => paren.take_value(),
+        Self::Typed(nest) => nest.take().map(TypedValue::into_value),
+      };
+      // A chain of blocks, of parentheses and of typed values is followed in the place where it
+      // begins. A `Box` has no other owner, so there is a value behind each.
+      *self = child?;
+    }
+  }
+
+  #[inline]
+  fn relink(&mut self, children: Container<Self>) -> Option<Container<Self>> {
+    match (self, children) {
+      (Self::List(list), Container::Nodes(nodes)) => list.values_mut().refill(nodes),
+      (Self::Set(set), Container::Nodes(nodes)) => set.values_mut().refill(nodes),
+      (Self::Expression(expression), Container::Nodes(nodes)) => {
+        expression.operands_mut().refill(nodes);
       }
+      (Self::Map(map), Container::Entries(entries)) => map.entries_mut().refill(entries),
+      (Self::Object(object), Container::Fields(fields)) => object.fields_mut().refill(fields),
+      (Self::TypedObject(object), Container::Fields(fields)) => object.fields_mut().refill(fields),
+      (_, children) => return Some(children),
+    }
+    None
+  }
+
+  #[inline]
+  fn remade(self, children: Container<Self>) -> Self {
+    let span = self.into_span();
+    match children {
+      Container::Nodes(nodes) => Self::List(ConstList::from_parts(span, Nested::new(nodes))),
+      Container::Fields(fields) => Self::Object(ConstObject::from_parts(span, Nested::new(fields))),
+      Container::Entries(entries) => Self::Map(ConstMap::from_parts(span, Nested::new(entries))),
     }
   }
 }
 
-impl<S, Span> Sealed for TypedValue<S, Span> {}
+impl<S, Span, A: Allocator> Sealed for TypedValue<S, Span, A> {}
 
-/// The pointee side of the walk: a typed value is `(span, type, value)`, and the value is the one
-/// child it hands over. Its type path is dropped in place, by the rank edge asserted beside
-/// [`ConstInputValue`]'s own impl.
-impl<S, Span> Nestable for TypedValue<S, Span> {
+/// The pointee side of the walk: a typed value is `(span, type, value)`, and the value is its one
+/// child. Its type path is dropped in place, by the rank edge asserted beside [`ConstInputValue`]'s
+/// own impl.
+impl<S, Span, A: Allocator> Nestable for TypedValue<S, Span, A> {
   /// A carrier of the constant value tree: it takes the rank of the value it wraps.
-  const RANK: u8 = <ConstInputValue<S, Span> as Nestable>::RANK;
+  const RANK: u8 = <ConstInputValue<S, Span, A> as Nestable>::RANK;
 
-  type Node = ConstInputValue<S, Span>;
+  const DROPS_PAYLOADS: bool = <ConstInputValue<S, Span, A> as Nestable>::DROPS_PAYLOADS;
+
+  type Alloc = A;
+  type Children = Container<ConstInputValue<S, Span, A>>;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<ConstInputValue<S, Span>>) {
-    worklist.push(self.into_value());
+  fn unlink(&mut self) -> Option<Self::Children> {
+    self.value_mut().unlink()
+  }
+
+  #[inline]
+  fn relink(&mut self, children: Self::Children) -> Option<Self::Children> {
+    self.value_mut().relink(children)
   }
 }
 
@@ -572,8 +670,12 @@ impl<S, Span> Nestable for TypedValue<S, Span> {
 ///
 /// `Container` is a plain `Vec` here and [`Nested`] inside [`DefinitionTypePath`], which is the
 /// one of the two that closes a cycle — see that alias.
-pub type TypeGenerics<S, Span = SimpleSpan, Container = DefaultVec<Type<S, Span>>> =
-  crate::ty::TypeGenerics<Type<S, Span>, Span, Container>;
+pub type TypeGenerics<
+  S,
+  Span = SimpleSpan,
+  A = Global,
+  Container = DefaultVec<Type<S, Span, A>, A>,
+> = crate::ty::TypeGenerics<Type<S, Span, A>, Span, Container>;
 
 /// A path type, its optional generic type arguments, and a non-null modifier.
 ///
@@ -584,9 +686,16 @@ pub type TypeGenerics<S, Span = SimpleSpan, Container = DefaultVec<Type<S, Span>
 pub type DefinitionTypePath<
   S,
   Span = SimpleSpan,
-  PathContainer = DefaultVec<Name<S, Span>>,
-  TypeContainer = Nested<Type<S, Span>>,
-> = crate::ty::DefinitionTypePath<Name<S, Span>, Type<S, Span>, Span, PathContainer, TypeContainer>;
+  A = Global,
+  PathContainer = DefaultVec<Name<S, Span>, A>,
+  TypeContainer = Nested<Type<S, Span, A>, A>,
+> = crate::ty::DefinitionTypePath<
+  Name<S, Span>,
+  Type<S, Span, A>,
+  Span,
+  PathContainer,
+  TypeContainer,
+>;
 
 /// A recursive GraphQLx type reference.
 ///
@@ -617,79 +726,86 @@ pub type DefinitionTypePath<
 /// that gate's first half. A comparison is a call, so the arithmetic above is unchanged: what
 /// fires unbidden is still only the release, and that is still the one this enum does not declare.
 #[derive(
-  Debug,
-  Clone,
-  PartialEq,
-  Eq,
-  derive_more::From,
-  derive_more::IsVariant,
-  derive_more::TryUnwrap,
-  derive_more::Unwrap,
+  derive_more::From, derive_more::IsVariant, derive_more::TryUnwrap, derive_more::Unwrap,
 )]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
-pub enum Type<S, Span = SimpleSpan> {
+pub enum Type<S, Span = SimpleSpan, A: Allocator = Global> {
   /// A namespaced path with optional generic arguments.
-  Path(DefinitionTypePath<S, Span>),
+  Path(DefinitionTypePath<S, Span, A>),
   /// A list type (`[T]`).
-  List(Nest<Box<crate::ty::ListType<Self, Span>>>),
+  List(Nest<Box<crate::ty::ListType<Self, Span>, A>>),
 }
 
-impl<S, Span> Sealed for Type<S, Span> {}
+node_traits!(
+  Type<S, Span, A>,
+  [S, Span] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { enum Path, List }
+);
 
-/// A type's children are types, so neither carrier lane exists on this enum: an object field and
-/// a map entry are *value* carriers, and a list type's element is a type handed over through
-/// [`Worklist::push`].
-impl<S, Span> NestNode for Type<S, Span> {
-  type Field = Absent<Self>;
-  type Entry = Absent<Self>;
-}
+impl<S, Span, A: Allocator> Sealed for Type<S, Span, A> {}
 
-impl<S, Span> Nestable for Type<S, Span> {
+impl<S, Span, A: Allocator> Nestable for Type<S, Span, A> {
   /// The type tree: rank 1. It holds no value node and no selection.
   const RANK: u8 = 1;
 
-  type Node = Self;
+  const DROPS_PAYLOADS: bool = needs_drop::<(S, Span, A)>();
+
+  type Alloc = A;
+  type Children = Vec<Self, A>;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
-    match self {
-      // A path holds no type EXCEPT through its generic arguments, which is the arm a reading of
-      // the pointer variant alone would miss.
-      Self::Path(path) => {
-        let DefinitionTypePathComponents { generics, .. } = path.into_components();
-        if let Some(generics) = generics {
-          worklist.adopt(generics.into_params().into_vec());
-        }
-      }
-      // Nothing is handed over only when a pointer is shared and another owner remains, which is
-      // the one case with nothing below it to unlink yet. A chain of these arms runs through the
-      // worklist's register, so releasing one allocates nothing at any depth.
-      Self::List(nest) => {
-        if let Some(list) = nest.into_inner() {
-          worklist.push(list.into_components().ty);
-        }
-      }
+  fn unlink(&mut self) -> Option<Vec<Self, A>> {
+    loop {
+      let child = match self {
+        // A path holds no type EXCEPT through its generic arguments, which is the arm a reading of
+        // the pointer variant alone would miss.
+        Self::Path(path) => return path.type_generics_mut()?.params_mut().take_some(),
+        // A chain of these arms is followed in the place where it begins. There is nothing only when a
+        // pointer is shared and another owner remains, which a `Box` never is.
+        Self::List(nest) => nest.take()?.into_components().ty,
+      };
+      *self = child;
     }
   }
-}
-
-impl<S, Span> Sealed for crate::ty::ListType<Type<S, Span>, Span> {}
-
-/// The pointee side of the walk: a list carrier is `(span, element, required)`.
-impl<S, Span> Nestable for crate::ty::ListType<Type<S, Span>, Span> {
-  /// The type tree: rank 1. It holds no value node and no selection.
-  const RANK: u8 = 1;
-
-  type Node = Type<S, Span>;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Type<S, Span>>) {
-    worklist.push(self.into_components().ty);
+  fn relink(&mut self, children: Vec<Self, A>) -> Option<Vec<Self, A>> {
+    if let Self::Path(path) = self
+      && let Some(generics) = path.type_generics_mut()
+    {
+      generics.params_mut().refill(children);
+      return None;
+    }
+    Some(children)
   }
 }
 
-impl<S, Span> Type<S, Span> {
+impl<S, Span, A: Allocator> Sealed for crate::ty::ListType<Type<S, Span, A>, Span> {}
+
+/// The pointee side of the walk: a list carrier is `(span, element, required)`.
+impl<S, Span, A: Allocator> Nestable for crate::ty::ListType<Type<S, Span, A>, Span> {
+  /// The type tree: rank 1. It holds no value node and no selection.
+  const RANK: u8 = 1;
+
+  const DROPS_PAYLOADS: bool = <Type<S, Span, A> as Nestable>::DROPS_PAYLOADS;
+
+  type Alloc = A;
+  type Children = Vec<Type<S, Span, A>, A>;
+
+  #[inline]
+  fn unlink(&mut self) -> Option<Self::Children> {
+    self.ty_mut().unlink()
+  }
+
+  #[inline]
+  fn relink(&mut self, children: Self::Children) -> Option<Self::Children> {
+    self.ty_mut().relink(children)
+  }
+}
+
+impl<S, Span, A: Allocator> Type<S, Span, A> {
   /// Returns the span covering this complete type reference.
   #[inline]
   pub fn span(&self) -> &Span {
@@ -709,14 +825,14 @@ impl<S, Span> Type<S, Span> {
   }
 }
 
-impl<S, Span> AsSpan<Span> for Type<S, Span> {
+impl<S, Span, A: Allocator> AsSpan<Span> for Type<S, Span, A> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S, Span> IntoSpan<Span> for Type<S, Span> {
+impl<S, Span, A: Allocator> IntoSpan<Span> for Type<S, Span, A> {
   #[inline]
   fn into_span(self) -> Span {
     match self {

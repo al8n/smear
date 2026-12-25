@@ -63,8 +63,8 @@
 //!
 //! The practical consequence for anyone mutating this suite: **a mutation that only moves node
 //! kinds around will not red this gate**, and that is a property of the gate rather than a gap in
-//! these tests. Two were run to confirm it — pointing `named_type` at `K::ListType`, and deleting
-//! `try_eat`'s trivia skip so the *verdict* changes — and both leave all seven tests green. The
+//! these tests. Two show it — pointing `named_type` at `K::ListType`, and a retro-wrap probe that
+//! skips no trivia, so that the *verdict* changes — and both leave all seven tests green. The
 //! second is gate 2's own witness; the first is gate 5's.
 //!
 //! # The alphabet the corpus does not have

@@ -16,8 +16,9 @@
 //! every one, pays the eight bytes of an empty pointer and not the size of a value. A carrier with
 //! a default is not `Copy`, and neither are its components.
 
+use core::ops::Deref;
+
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
-use std::boxed::Box;
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
@@ -119,7 +120,7 @@ pub struct ScalarTypeDefinition<
   implements: Option<Implements>,
   directives: Option<Directives>,
   where_clause: Option<WhereClause>,
-  default_value: Option<Box<DefaultValue>>,
+  default_value: Option<DefaultValue>,
 }
 
 impl_node_traits!(
@@ -132,7 +133,7 @@ impl_node_traits!(
     Option<Implements>,
     Option<Directives>,
     Option<WhereClause>,
-    Option<Box<DefaultValue>>
+    Option<DefaultValue>
   ),
   (span, name, implements, directives, where_clause, default_value),
   [Name, Implements, Directives, WhereClause, DefaultValue, Span]
@@ -149,7 +150,7 @@ impl<Name, Implements, Directives, WhereClause, DefaultValue, Span>
     implements: Option<Implements>,
     directives: Option<Directives>,
     where_clause: Option<WhereClause>,
-    default_value: Option<Box<DefaultValue>>,
+    default_value: Option<DefaultValue>,
   ) -> Self {
     Self {
       span,
@@ -196,7 +197,10 @@ impl<Name, Implements, Directives, WhereClause, DefaultValue, Span>
   /// It is written at an item's end, so no typed object stands at its top: the value at its top is
   /// never a typed object, though one may stand inside a block or an aggregate it holds.
   #[inline]
-  pub fn default_value(&self) -> Option<&DefaultValue> {
+  pub fn default_value(&self) -> Option<&DefaultValue::Target>
+  where
+    DefaultValue: Deref,
+  {
     self.default_value.as_deref()
   }
 }
@@ -216,7 +220,7 @@ pub struct EnumTypeDefinition<
   implements: Option<Implements>,
   directives: Option<Directives>,
   enum_values_definition: Option<EnumValues>,
-  default_value: Option<Box<DefaultValue>>,
+  default_value: Option<DefaultValue>,
 }
 
 impl_node_traits!(
@@ -229,7 +233,7 @@ impl_node_traits!(
     Option<Implements>,
     Option<Directives>,
     Option<EnumValues>,
-    Option<Box<DefaultValue>>
+    Option<DefaultValue>
   ),
   (span, name, implements, directives, enum_values_definition, default_value),
   [Name, Implements, Directives, EnumValues, DefaultValue, Span]
@@ -246,7 +250,7 @@ impl<Name, Implements, Directives, EnumValues, DefaultValue, Span>
     implements: Option<Implements>,
     directives: Option<Directives>,
     enum_values_definition: Option<EnumValues>,
-    default_value: Option<Box<DefaultValue>>,
+    default_value: Option<DefaultValue>,
   ) -> Self {
     Self {
       span,
@@ -293,7 +297,10 @@ impl<Name, Implements, Directives, EnumValues, DefaultValue, Span>
   /// It is written at an item's end, so no typed object stands at its top: the value at its top is
   /// never a typed object, though one may stand inside a block or an aggregate it holds.
   #[inline]
-  pub fn default_value(&self) -> Option<&DefaultValue> {
+  pub fn default_value(&self) -> Option<&DefaultValue::Target>
+  where
+    DefaultValue: Deref,
+  {
     self.default_value.as_deref()
   }
 }
@@ -314,7 +321,7 @@ pub struct UnionTypeDefinition<
   implements: Option<Implements>,
   directives: Option<Directives>,
   member_types: Option<MemberTypes>,
-  default_value: Option<Box<DefaultValue>>,
+  default_value: Option<DefaultValue>,
 }
 
 impl_node_traits!(
@@ -327,7 +334,7 @@ impl_node_traits!(
     Option<Implements>,
     Option<Directives>,
     Option<MemberTypes>,
-    Option<Box<DefaultValue>>
+    Option<DefaultValue>
   ),
   (span, name, implements, directives, member_types, default_value),
   [Name, Implements, Directives, MemberTypes, DefaultValue, Span]
@@ -344,7 +351,7 @@ impl<Name, Implements, Directives, MemberTypes, DefaultValue, Span>
     implements: Option<Implements>,
     directives: Option<Directives>,
     member_types: Option<MemberTypes>,
-    default_value: Option<Box<DefaultValue>>,
+    default_value: Option<DefaultValue>,
   ) -> Self {
     Self {
       span,
@@ -391,7 +398,10 @@ impl<Name, Implements, Directives, MemberTypes, DefaultValue, Span>
   /// It is written at an item's end, so no typed object stands at its top: the value at its top is
   /// never a typed object, though one may stand inside a block or an aggregate it holds.
   #[inline]
-  pub fn default_value(&self) -> Option<&DefaultValue> {
+  pub fn default_value(&self) -> Option<&DefaultValue::Target>
+  where
+    DefaultValue: Deref,
+  {
     self.default_value.as_deref()
   }
 }
@@ -480,7 +490,7 @@ pub struct FieldDefinition<Name, Arguments, Type, DefaultValue, Directives, Span
   name: Name,
   arguments_definition: Option<Arguments>,
   ty: Type,
-  default_value: Option<Box<DefaultValue>>,
+  default_value: Option<DefaultValue>,
   directives: Option<Directives>,
 }
 
@@ -493,7 +503,7 @@ impl_node_traits!(
     Name,
     Option<Arguments>,
     Type,
-    Option<Box<DefaultValue>>,
+    Option<DefaultValue>,
     Option<Directives>
   ),
   (span, name, arguments_definition, ty, default_value, directives),
@@ -510,7 +520,7 @@ impl<Name, Arguments, Type, DefaultValue, Directives, Span>
     name: Name,
     arguments_definition: Option<Arguments>,
     ty: Type,
-    default_value: Option<Box<DefaultValue>>,
+    default_value: Option<DefaultValue>,
     directives: Option<Directives>,
   ) -> Self {
     Self {
@@ -549,7 +559,10 @@ impl<Name, Arguments, Type, DefaultValue, Directives, Span>
 
   /// Returns the field's default, if one is written.
   #[inline]
-  pub fn default_value(&self) -> Option<&DefaultValue> {
+  pub fn default_value(&self) -> Option<&DefaultValue::Target>
+  where
+    DefaultValue: Deref,
+  {
     self.default_value.as_deref()
   }
 
@@ -575,7 +588,7 @@ pub struct InterfaceTypeDefinition<
   implements: Option<Implements>,
   directives: Option<Directives>,
   fields_definition: Option<Fields>,
-  default_value: Option<Box<DefaultValue>>,
+  default_value: Option<DefaultValue>,
 }
 
 impl_node_traits!(
@@ -588,7 +601,7 @@ impl_node_traits!(
     Option<Implements>,
     Option<Directives>,
     Option<Fields>,
-    Option<Box<DefaultValue>>
+    Option<DefaultValue>
   ),
   (span, name, implements, directives, fields_definition, default_value),
   [Name, Implements, Directives, Fields, DefaultValue, Span]
@@ -605,7 +618,7 @@ impl<Name, Implements, Directives, Fields, DefaultValue, Span>
     implements: Option<Implements>,
     directives: Option<Directives>,
     fields_definition: Option<Fields>,
-    default_value: Option<Box<DefaultValue>>,
+    default_value: Option<DefaultValue>,
   ) -> Self {
     Self {
       span,
@@ -652,7 +665,10 @@ impl<Name, Implements, Directives, Fields, DefaultValue, Span>
   /// It is written at an item's end, so no typed object stands at its top: the value at its top is
   /// never a typed object, though one may stand inside a block or an aggregate it holds.
   #[inline]
-  pub fn default_value(&self) -> Option<&DefaultValue> {
+  pub fn default_value(&self) -> Option<&DefaultValue::Target>
+  where
+    DefaultValue: Deref,
+  {
     self.default_value.as_deref()
   }
 }

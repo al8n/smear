@@ -12,15 +12,7 @@ use std::{
 };
 
 use smear_compiler::schema::Schema;
-use smear_parser::{
-  graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
-  },
-  lexer::tokora::{Parse as _, Parser},
-};
+use smear_parser::graphql::syntactic::{self, executable_document, type_system_document};
 
 use super::{
   FieldCx, FieldError, Flow, OpId, OpRequest, OpSpace, OpenRefusal, OperationKind, OperationKinds,
@@ -154,28 +146,12 @@ impl Space for TestSpace {
 }
 
 fn build_schema(sdl: &str) -> Arc<Schema> {
-  let doc = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .expect("fixture SDL parses");
+  let doc = syntactic::parse(type_system_document, sdl).expect("fixture SDL parses");
   Arc::new(Schema::build(&doc).expect("fixture SDL builds"))
 }
 
 fn build_holder(schema: &Arc<Schema>, source: &'static str) -> Owned<&'static str> {
-  let doc = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&'static str>,
-    GraphqlErrors<&'static str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .expect("fixture document parses");
+  let doc = syntactic::parse(executable_document, source).expect("fixture document parses");
   Owned::new(Arc::clone(schema), Arc::new(doc), source).expect("UTF-8 source")
 }
 
@@ -507,14 +483,10 @@ fn a_refused_open_releases_its_reservation_and_its_key() {
 #[test]
 fn variables_reach_values_as_coerced() {
   let schema = build_schema("type Query { a(n: Int): String }");
-  let doc = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str("query ($n: Int = 7, $absent: Int, $explicitNull: Int) { a(n: $n) }")
+  let doc = syntactic::parse(
+    executable_document,
+    "query ($n: Int = 7, $absent: Int, $explicitNull: Int) { a(n: $n) }",
+  )
   .expect("document parses");
   let op = get_operation(&doc, None).expect("one operation");
   let tape = read_json(r#"{"explicitNull":null}"#, DEFAULT_MAX_DEPTH).expect("valid JSON");

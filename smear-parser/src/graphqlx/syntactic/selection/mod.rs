@@ -1,904 +1,347 @@
 //! GraphQLx selection productions.
 //!
-//! Selection dispatch consumes a field or spread head exactly once. A spread
-//! then classifies its second token into a named spread, typed inline fragment,
-//! or untyped inline fragment before entering the committed recursive tail. The
-//! field *tail* is fused the same way, on `field_after_name`'s
-//! one-classification-per-position rule.
+//! A selection's first token says whether it is a field or begins with a spread, and the token behind
+//! a spread whether that is a named spread, a typed inline fragment, or an untyped one. What may
+//! follow a field is told by the token that does.
 
-use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind};
-use tokora::{
-  Accumulator, Action, EmitterView, Lexer, ParseAttempt, ParseInput, ParseTokenChoice, SimpleSpan,
-  Slice, Source, Token, TryParseInput,
-  cache::Peeked,
-  span::Spanned,
-  utils::{DowncastRef, typenum::U1},
-};
+use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind};
+use tokora::{PResult, ParseAttempt, SimpleSpan, punct::Brace};
 
 use super::{
-  GraphqlxError, GraphqlxInput, GraphqlxLexer, GraphqlxSlice, GraphqlxToken,
+  GraphqlxContext, GraphqlxInput,
   argument::committed_arguments,
-  directive::{directives, directives_after_at},
-  keyword_of, leading_path_separator, path_after_first, refuse_empty_delimited,
-  ty::try_type_generics,
-  unexpected_here,
+  directive::{directives_after_at, eat_directives},
+  eat_keyword,
+  generic::{relative_type_path, type_path},
+  graphqlx_api, leading_path_separator, name_at_head, peek_keyword, refuse_empty, refuse_leaf,
+  take, take_keyword, take_name, unexpected,
 };
 use crate::{
-  combinator::{ParseCtx, at, try_colon, try_spread},
+  combinator::{Enclosed, enclosed},
   graphqlx::{
-    GraphQLx,
     ast::{
-      Alias, Directives, Field, FragmentSpread, InlineFragment, Name, Selection, SelectionSet,
-      TypeCondition, TypePath,
+      Alias, Field, FragmentSpread, InlineFragment, Name, Selection, SelectionSet, TypeCondition,
+      TypePath,
     },
-    error::{Expectation, GraphqlxError as DialectGraphqlxError},
+    error::Expectation,
   },
+  value::Nested,
 };
 
-macro_rules! selection_parser {
-  ($(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty, [$($bounds:tt)*], $body:block) => {
-    $(#[$meta])*
-    $visibility fn $name<'inp, Src, Ctx>(
-      $input: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-    ) -> Result<$output, GraphqlxError<'inp, Src, Ctx>>
-    where
-      Src: Source<usize> + ?Sized,
-      GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-      <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-      GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-      GraphqlxLexer<'inp, Src>: Lexer<
-        'inp,
-        Source = Src,
-        Token = GraphqlxToken<'inp, Src>,
-        Span = SimpleSpan,
-        Offset = usize,
-        State = smear_lexer::graphqlx::syntactic::SyntacticState,
-      >,
-      Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-      $($bounds)*
-      GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-    $body
-  };
-}
-
-fn take_name<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<Name<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  match super::try_name(inp)? {
-    ParseAttempt::Accept(name) => Ok(name),
-    ParseAttempt::Decline => unexpected_here(inp, Expectation::Name),
-  }
-}
-
-fn take_spread<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<SimpleSpan, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  match try_spread(inp)? {
-    ParseAttempt::Accept(spread) => Ok(*spread.span()),
-    ParseAttempt::Decline => unexpected_here(inp, Expectation::Spread),
-  }
-}
-
-fn try_on<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<ParseAttempt<SimpleSpan>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-{
-  Ok(
-    match inp.try_expect_map_or_stop(|token| {
-      (keyword_of(token.data()) == Some(ContextualKeyword::On)).then_some(())
-    })? {
-      Some((_, token)) => ParseAttempt::Accept(token.span()),
-      None => ParseAttempt::Decline,
-    },
-  )
-}
-
-fn take_on<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<SimpleSpan, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  match try_on(inp)? {
-    ParseAttempt::Accept(span) => Ok(span),
-    ParseAttempt::Decline => unexpected_here(inp, Expectation::Keyword("on")),
-  }
-}
-
-/// A type path whose first name is consumed: a relative path, the only kind a name can start.
-fn type_path_after_first<'inp, Src, Ctx>(
-  start: usize,
-  first: Name<GraphqlxSlice<'inp, Src>>,
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<TypePath<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let path = path_after_first(start, first, super::ast::PathRoot::Relative, inp)?;
-  let end = path.span().end();
-  let generics = try_type_generics(inp)?;
-  let end = generics
-    .as_ref()
-    .map_or(end, |generics| generics.span().end());
-  Ok(TypePath::new(SimpleSpan::new(start, end), path, generics))
-}
-
-fn type_condition_after_on<'inp, Src, Ctx>(
+/// Parses the type path of a type condition whose `on` is `on`.
+#[inline]
+fn type_condition_after_on<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
   on: SimpleSpan,
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<TypeCondition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let type_path = super::generic::type_path(inp)?;
-  Ok(TypeCondition::new(
-    SimpleSpan::new(on.start(), type_path.span().end()),
-    type_path,
-  ))
+) -> PResult<'inp, TypeCondition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let path = type_path(inp)?;
+  Ok(TypeCondition::new(inp.since(on.start()), path))
 }
 
-selection_parser!(
-  /// Parses a committed GraphQLx type condition (`on TypePath`).
-  ///
-  /// GraphQLx extends the standard named-type position with a qualified,
-  /// generic-capable [`TypePath`].
-  ///
-  /// See the [GraphQL Type Condition specification](https://spec.graphql.org/draft/#TypeCondition).
-  pub type_condition,
-  inp,
-  TypeCondition<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    take_on
-      .ignore_then(super::generic::type_path)
-      .spanned_trimmed()
-      .map(|Spanned { span, data }| TypeCondition::new(span, data))
-      .parse_input(inp)
-  }
-);
+/// Parses a committed GraphQLx type condition (`on TypePath`).
+///
+/// GraphQLx extends the standard named-type position with a qualified,
+/// generic-capable [`TypePath`].
+///
+/// See the [GraphQL Type Condition specification](https://spec.graphql.org/draft/#TypeCondition).
+pub fn type_condition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, TypeCondition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let on = take_keyword(inp, ContextualKeyword::On)?;
+  type_condition_after_on(inp, on)
+}
 
-selection_parser!(
-  /// Attempts a GraphQLx type condition without consuming a non-`on` head.
-  ///
-  /// Once `on` is consumed, parsing commits to the GraphQLx [`TypePath`]
-  /// extension of the standard type-condition grammar.
-  ///
-  /// See the [GraphQL Type Condition specification](https://spec.graphql.org/draft/#TypeCondition).
-  pub try_type_condition,
-  inp,
-  ParseAttempt<TypeCondition<GraphqlxSlice<'inp, Src>>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    match try_on(inp)? {
-      ParseAttempt::Accept(on) => type_condition_after_on(on, inp).map(ParseAttempt::Accept),
-      ParseAttempt::Decline => Ok(ParseAttempt::Decline),
+/// Attempts a GraphQLx type condition without consuming a non-`on` head.
+///
+/// Once `on` is consumed, parsing commits to the GraphQLx [`TypePath`]
+/// extension of the standard type-condition grammar.
+///
+/// See the [GraphQL Type Condition specification](https://spec.graphql.org/draft/#TypeCondition).
+pub fn try_type_condition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, ParseAttempt<TypeCondition<C::Slice, SimpleSpan, C::Alloc>>, C> {
+  match eat_keyword(inp, ContextualKeyword::On)? {
+    Some(on) => type_condition_after_on(inp, on).map(ParseAttempt::Accept),
+    None => Ok(ParseAttempt::Decline),
+  }
+}
+
+/// Parses a GraphQLx field (`Alias? Name Arguments? Directives? SelectionSet?`).
+///
+/// The field structure follows GraphQL; nested arguments, directives, and
+/// selection sets use their GraphQLx productions.
+///
+/// See the [GraphQL Field specification](https://spec.graphql.org/draft/#Field).
+pub fn field<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, Field<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let first = take_name(inp)?;
+  field_after_name(inp, first, |field| field)
+}
+
+// A node of a selection set is large, and a set holds most of what a query is made of. So these
+// productions hand it to `put` where it is made: a `Result` of it, and a match whose arms each give
+// one, would copy it once more for each.
+
+/// Parses a field behind its first name, and hands it to `put`.
+///
+/// Most fields are a name, with a selection set or without. For those the parts that are not there are
+/// constants where the node is made. As variables each would be moved there whole, the word that says
+/// so among others that were never written, and the processor waits for that word before it moves it.
+#[inline(always)]
+fn field_after_name<'inp, C: GraphqlxContext<'inp>, T>(
+  inp: &mut GraphqlxInput<'inp, C>,
+  first: Name<C::Slice>,
+  put: impl FnOnce(Field<C::Slice, SimpleSpan, C::Alloc>) -> T,
+) -> PResult<'inp, T, C> {
+  let start = first.span().start();
+  match inp.peek()? {
+    Some(Kind::Colon | Kind::LParen | Kind::At) => {}
+    Some(Kind::LBrace) => {
+      let set = selection_set(inp)?;
+      let span = SimpleSpan::new(start, inp.offset());
+      return Ok(put(Field::new(span, None, first, None, None, Some(set))));
+    }
+    _ => {
+      let span = first.span();
+      return Ok(put(Field::new(span, None, first, None, None, None)));
     }
   }
-);
-
-/// Parses a field tail after its first name is already consumed.
-///
-/// Every tail position is decided by **one** classification of **one** token, which then
-/// jumps straight into the committed production that classification selected: `(`
-/// arguments, `@` directives, `{` sub-selection, anything else closes the field. The four
-/// optional tails used to run as four independent probes asking that same lookahead token
-/// four different yes/no questions — one read of its kind answers all of them — and the
-/// two collection tails additionally built an empty carrier per absent tail only to
-/// span-test and `is_empty`-test it away. On a field-dense document no tail is ever taken,
-/// so that was the whole of the work.
-///
-/// [`try_colon`] keeps a probe of its own rather than joining the classification, because
-/// it is the consume-in-place form: an alias costs one lex with no cache round trip, and
-/// a field without one leaves the token at the cache front, where [`peek_kind`] then reads
-/// it in place. Folding it into the classification would trade the aliased field's saved
-/// round trip for nothing.
-///
-/// [`peek_kind`]: tokora::InputRef::peek_kind
-fn field_after_name<'inp, Src, Ctx>(
-  first_name: Name<GraphqlxSlice<'inp, Src>>,
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<Field<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let start = first_name.span().start();
-  let (alias, name) = match try_colon(inp)? {
-    ParseAttempt::Accept(colon) => {
-      let alias = Alias::new(SimpleSpan::new(start, colon.span().end()), first_name);
+  let (alias, name) = match inp.eat(Kind::Colon)? {
+    Some(colon) => {
+      let alias = Alias::new(SimpleSpan::new(start, colon.end()), first);
       (Some(alias), take_name(inp)?)
     }
-    ParseAttempt::Decline => (None, first_name),
+    None => (None, first),
   };
-
-  let mut end = name.span().end();
-  let mut head = inp.peek_kind()?;
-
-  let arguments = if head == Some(SyntacticTokenKind::LParen) {
-    let arguments = committed_arguments(inp)?;
-    end = arguments.span().end();
-    head = inp.peek_kind()?;
-    // The lenient `()` spelling keeps its real delimiter span in `end` and still stores
-    // `None`, exactly as the empty-carrier form did.
-    (!arguments.arguments().is_empty()).then_some(arguments)
+  let arguments = if inp.at(Kind::LParen)? {
+    // The lenient `()` belongs to the field's span and is stored as no arguments.
+    Some(committed_arguments(inp)?).filter(|all| !all.arguments().is_empty())
   } else {
     None
   };
-
-  let directives = if head == Some(SyntacticTokenKind::At) {
-    // A run entered on `@` always holds at least one directive, so the emptiness test the
-    // carrier form needed here cannot fire.
-    let at = at(inp)?;
-    let directives = directives_after_at(inp, at)?;
-    end = directives.span().end();
-    head = inp.peek_kind()?;
-    Some(directives)
+  let directives = match inp.eat(Kind::At)? {
+    Some(at) => Some(directives_after_at(inp, at)?),
+    None => None,
+  };
+  let selection_set = if inp.at(Kind::LBrace)? {
+    Some(selection_set(inp)?)
   } else {
     None
   };
-
-  let selection_set = if head == Some(SyntacticTokenKind::LBrace) {
-    let selection_set = committed_selection_set(inp)?;
-    end = selection_set.span().end();
-    Some(selection_set)
-  } else {
-    None
-  };
-
-  Ok(Field::new(
-    SimpleSpan::new(start, end),
+  let span = SimpleSpan::new(start, inp.offset());
+  Ok(put(Field::new(
+    span,
     alias,
     name,
     arguments,
     directives,
     selection_set,
-  ))
+  )))
 }
 
-selection_parser!(
-  /// Parses a GraphQLx field (`Alias? Name Arguments? Directives? SelectionSet?`).
-  ///
-  /// The field structure follows GraphQL; nested arguments, directives, and
-  /// selection sets use their GraphQLx productions.
-  ///
-  /// See the [GraphQL Field specification](https://spec.graphql.org/draft/#Field).
-  pub field,
-  inp,
-  Field<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    let name = take_name(inp)?;
-    field_after_name(name, inp)
-  }
-);
+/// Parses what follows a `...`, whose span is `spread`: a fragment's path, or an inline fragment. It
+/// hands the selection to `put`.
+#[inline(never)]
+fn selection_after_spread<'inp, C: GraphqlxContext<'inp>, T>(
+  inp: &mut GraphqlxInput<'inp, C>,
+  spread: SimpleSpan,
+  put: impl FnOnce(Selection<C::Slice, SimpleSpan, C::Alloc>) -> T,
+) -> PResult<'inp, T, C> {
+  let path = match inp.peek()? {
+    Some(Kind::Identifier) => {
+      let span = inp.take();
+      let text = inp.text(&span);
+      if text.as_ref() == b"on" {
+        let condition = type_condition_after_on(inp, span)?;
+        let fragment = inline_fragment_after(inp, spread, Some(condition))?;
+        return Ok(put(Selection::InlineFragment(fragment)));
+      }
+      relative_type_path(inp, Name::new(span, text))?
+    }
+    // A rooted spread target. Only a relative path's first segment can be the `on` that would
+    // open an inline fragment instead, so `...^::on` is a spread.
+    Some(Kind::Tilde | Kind::DotDot | Kind::Caret) => type_path(inp)?,
+    Some(Kind::PathSeparator) => return Err(leading_path_separator(inp)),
+    Some(Kind::At | Kind::LBrace) => {
+      let fragment = inline_fragment_after(inp, spread, None)?;
+      return Ok(put(Selection::InlineFragment(fragment)));
+    }
+    _ => return Err(unexpected(inp, Expectation::Path)),
+  };
+  let spread = fragment_spread_after_path(inp, spread, path)?;
+  Ok(put(Selection::FragmentSpread(spread)))
+}
 
-fn fragment_spread_after_path<'inp, Src, Ctx>(
-  start: usize,
-  path: TypePath<GraphqlxSlice<'inp, Src>>,
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<FragmentSpread<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let mut end = path.span().end();
-  let directives = directives(inp)?;
-  if directives.span().start() != directives.span().end() {
-    end = directives.span().end();
-  }
-  let directives = (!directives.directives().is_empty()).then_some(directives);
+#[inline]
+fn fragment_spread_after_path<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+  spread: SimpleSpan,
+  path: TypePath<C::Slice, SimpleSpan, C::Alloc>,
+) -> PResult<'inp, FragmentSpread<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let directives = eat_directives(inp)?;
   Ok(FragmentSpread::new(
-    SimpleSpan::new(start, end),
+    inp.since(spread.start()),
     path,
     directives,
   ))
 }
 
-/// Finishes an inline fragment once its type condition and directives are read.
+/// Finishes an inline fragment behind its type condition, if it has one.
 ///
 /// The `{` is confirmed before the selection set is entered, for the reason GraphQL's twin
-/// records: under a recovering emitter the brace delimiter reports a wrong opener and then reads
+/// records: under an emitter that goes on, a set tells of a wrong opener and then reads
 /// members anyway, so `{ ... on Q ... on Q …` would recurse once per fragment with no brace opened
-/// for the nesting limit to count. The refusal is the delimiter's own fail-fast one, and end of
-/// input is still left to the delimiter.
-fn inline_fragment_after_directives<'inp, Src, Ctx>(
-  start: usize,
-  type_condition: Option<TypeCondition<GraphqlxSlice<'inp, Src>>>,
-  directives: Directives<GraphqlxSlice<'inp, Src>>,
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<InlineFragment<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let directives = (!directives.directives().is_empty()).then_some(directives);
-  if inp
-    .peek_kind()?
-    .is_some_and(|kind| kind != SyntacticTokenKind::LBrace)
-  {
-    return unexpected_here(inp, Expectation::LBrace);
+/// for the nesting limit to count. The end of input is left to the set.
+#[inline]
+fn inline_fragment_after<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+  spread: SimpleSpan,
+  condition: Option<TypeCondition<C::Slice, SimpleSpan, C::Alloc>>,
+) -> PResult<'inp, InlineFragment<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let directives = eat_directives(inp)?;
+  if !matches!(inp.peek()?, Some(Kind::LBrace) | None) {
+    return Err(unexpected(inp, Expectation::LBrace));
   }
-  let selection_set = selection_set(inp)?;
-  Ok(InlineFragment::new(
-    SimpleSpan::new(start, selection_set.span().end()),
-    type_condition,
-    directives,
-    selection_set,
-  ))
+  let set = selection_set(inp)?;
+  let span = SimpleSpan::new(spread.start(), set.span().end());
+  Ok(InlineFragment::new(span, condition, directives, set))
 }
 
-fn inline_fragment_after_type_condition<'inp, Src, Ctx>(
-  start: usize,
-  type_condition: TypeCondition<GraphqlxSlice<'inp, Src>>,
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<InlineFragment<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let directives = directives(inp)?;
-  inline_fragment_after_directives(start, Some(type_condition), directives, inp)
-}
-
-fn untyped_inline_fragment_after_spread<'inp, Src, Ctx>(
-  start: usize,
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<InlineFragment<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let directives = directives(inp)?;
-  inline_fragment_after_directives(start, None, directives, inp)
-}
-
-fn selection_after_spread<'inp, Src, Ctx>(
-  start: usize,
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<Selection<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  match inp.try_expect_map_or_stop(|token| {
-    matches!(token.data(), GraphqlxToken::<'inp, Src>::Identifier(_))
-      .then(|| keyword_of(token.data()) == Some(ContextualKeyword::On))
-  })? {
-    Some((true, Spanned { span, .. })) => type_condition_after_on(span, inp)
-      .and_then(|condition| inline_fragment_after_type_condition(start, condition, inp))
-      .map(Selection::InlineFragment),
-    Some((
-      false,
-      Spanned {
-        span,
-        data: GraphqlxToken::<'inp, Src>::Identifier(source),
-      },
-    )) => {
-      let path = type_path_after_first(span.start(), Name::new(span, source), inp)?;
-      fragment_spread_after_path(start, path, inp).map(Selection::FragmentSpread)
+/// Parses the selection that begins at the head, a token of `kind`, and hands it to `put`.
+#[inline(always)]
+fn selection_at<'inp, C: GraphqlxContext<'inp>, T>(
+  inp: &mut GraphqlxInput<'inp, C>,
+  kind: Kind,
+  put: impl FnOnce(Selection<C::Slice, SimpleSpan, C::Alloc>) -> T,
+) -> PResult<'inp, T, C> {
+  match kind {
+    Kind::Identifier => {
+      let name = name_at_head(inp);
+      field_after_name(inp, name, |field| put(Selection::Field(field)))
     }
-    Some(_) => unreachable!("identifier selection consumed a non-identifier token"),
-    None => match super::peek_kind(inp)? {
-      // A rooted spread target. Only a relative path's first segment can be the `on` that would
-      // open an inline fragment instead, so `...^::on` is a spread.
-      Some(SyntacticTokenKind::Tilde | SyntacticTokenKind::DotDot | SyntacticTokenKind::Caret) => {
-        let path = super::generic::type_path(inp)?;
-        fragment_spread_after_path(start, path, inp).map(Selection::FragmentSpread)
-      }
-      Some(SyntacticTokenKind::PathSeparator) => leading_path_separator(inp),
-      Some(SyntacticTokenKind::At | SyntacticTokenKind::LBrace) => {
-        untyped_inline_fragment_after_spread(start, inp).map(Selection::InlineFragment)
-      }
-      _ => unexpected_here(inp, Expectation::Path),
-    },
+    Kind::Spread => {
+      let spread = inp.take();
+      selection_after_spread(inp, spread, put)
+    }
+    _ => Err(unexpected(inp, Expectation::Name)),
   }
 }
 
-fn try_selection<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<ParseAttempt<Selection<GraphqlxSlice<'inp, Src>>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let field_head =
-    |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
-     inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| match token {
-      GraphqlxToken::<'inp, Src>::Identifier(source) => {
-        field_after_name(Name::new(span, source), inp).map(Selection::Field)
-      }
-      _ => unreachable!("fused GraphQLx field arm received a non-identifier token"),
-    };
-  let spread_head =
-    |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
-     inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| match token {
-      GraphqlxToken::<'inp, Src>::Spread => selection_after_spread(span.start(), inp),
-      _ => unreachable!("fused GraphQLx spread arm received a non-spread token"),
-    };
-
-  (field_head, spread_head)
-    .fused_dispatch_on_kind(&[SyntacticTokenKind::Identifier, SyntacticTokenKind::Spread])
-    .try_parse_input(inp)
-}
-
-selection_parser!(
-  /// Parses a GraphQLx field, named fragment spread, or inline fragment.
-  ///
-  /// Deterministic dispatch consumes the field or spread head once. GraphQLx
-  /// fragment branches additionally support qualified and generic type paths.
-  ///
-  /// See the [GraphQL Selection specification](https://spec.graphql.org/draft/#Selection).
-  pub selection,
-  inp,
-  Selection<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    match try_selection(inp)? {
-      ParseAttempt::Accept(selection) => Ok(selection),
-      ParseAttempt::Decline => unexpected_here(inp, Expectation::Name),
-    }
-  }
-);
-
-fn fragment_type_path<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<TypePath<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  match inp.try_expect_map_or_stop(|token| {
-    matches!(token.data(), GraphqlxToken::<'inp, Src>::Identifier(_))
-      .then(|| keyword_of(token.data()) == Some(ContextualKeyword::On))
-  })? {
-    Some((true, Spanned { span, data: token })) => {
-      Err(DialectGraphqlxError::unexpected_token(token.kind(), Expectation::Path, span).into())
-    }
-    Some((
-      false,
-      Spanned {
-        span,
-        data: GraphqlxToken::<'inp, Src>::Identifier(source),
-      },
-    )) => type_path_after_first(span.start(), Name::new(span, source), inp),
-    Some(_) => unreachable!("fragment-path identifier probe consumed a non-identifier token"),
-    None => match super::peek_kind(inp)? {
-      Some(SyntacticTokenKind::Tilde | SyntacticTokenKind::DotDot | SyntacticTokenKind::Caret) => {
-        super::generic::type_path(inp)
-      }
-      Some(SyntacticTokenKind::PathSeparator) => leading_path_separator(inp),
-      _ => match inp.next_or_stop()? {
-        Some(Spanned { span, data: token }) => {
-          Err(DialectGraphqlxError::unexpected_token(token.kind(), Expectation::Path, span).into())
-        }
-        None => unexpected_here(inp, Expectation::Path),
-      },
-    },
+/// Parses a GraphQLx field, named fragment spread, or inline fragment.
+///
+/// The first token says which of the three it is. GraphQLx
+/// fragment branches additionally support qualified and generic type paths.
+///
+/// See the [GraphQL Selection specification](https://spec.graphql.org/draft/#Selection).
+#[inline]
+pub fn selection<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, Selection<C::Slice, SimpleSpan, C::Alloc>, C> {
+  match inp.peek()? {
+    Some(kind) => selection_at(inp, kind, |selection| selection),
+    None => Err(unexpected(inp, Expectation::Name)),
   }
 }
 
-selection_parser!(
-  /// Parses a committed GraphQLx named fragment spread.
-  ///
-  /// GraphQLx extends the fragment-name position to a qualified,
-  /// generic-capable [`TypePath`].
-  ///
-  /// See the [GraphQL Fragment Spread specification](https://spec.graphql.org/draft/#FragmentSpread).
-  pub fragment_spread,
-  inp,
-  FragmentSpread<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    let spread = take_spread(inp)?;
-    let path = fragment_type_path(inp)?;
-    fragment_spread_after_path(spread.start(), path, inp)
+/// Parses a committed GraphQLx named fragment spread.
+///
+/// GraphQLx extends the fragment-name position to a qualified,
+/// generic-capable [`TypePath`].
+///
+/// See the [GraphQL Fragment Spread specification](https://spec.graphql.org/draft/#FragmentSpread).
+pub fn fragment_spread<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, FragmentSpread<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let spread = take(inp, Kind::Spread, Expectation::Spread)?;
+  if peek_keyword(inp)? == Some(ContextualKeyword::On) {
+    return Err(refuse_leaf(inp, Expectation::Path));
   }
-);
-
-selection_parser!(
-  /// Parses a committed GraphQLx inline fragment.
-  ///
-  /// Its optional type condition uses GraphQLx [`TypePath`] syntax rather
-  /// than only the standard named type.
-  ///
-  /// See the [GraphQL Inline Fragment specification](https://spec.graphql.org/draft/#InlineFragment).
-  pub inline_fragment,
-  inp,
-  InlineFragment<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    let spread = take_spread(inp)?;
-    match try_on(inp)? {
-      ParseAttempt::Accept(on) => {
-        let condition = type_condition_after_on(on, inp)?;
-        inline_fragment_after_type_condition(spread.start(), condition, inp)
-      }
-      ParseAttempt::Decline => untyped_inline_fragment_after_spread(spread.start(), inp),
+  let path = match inp.peek()? {
+    Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::PathSeparator) => {
+      type_path(inp)?
     }
-  }
-);
-
-/// Continues through every token so the committed [`selection`] parser emits
-/// its local diagnostic for an invalid collection item. The delimited
-/// repetition probes `}` before consulting this decision.
-fn decide_selection_set_tail<'inp, Src, Ctx>(
-  mut peeked: Peeked<'_, 'inp, GraphqlxLexer<'inp, Src>, U1>,
-  _: EmitterView<'_, 'inp, GraphqlxLexer<'inp, Src>, Ctx::Emitter, GraphQLx>,
-) -> Result<Action, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-{
-  Ok(match peeked.pop_front() {
-    Some(_) => Action::Continue,
-    None => Action::Stop,
-  })
-}
-
-selection_parser!(
-  committed_selection_set,
-  inp,
-  SelectionSet<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  {
-    let Spanned { span, data } = selection
-      .repeated_while::<_, U1>(decide_selection_set_tail::<Src, Ctx>)
-      .delimited_by_braces()
-      // `Nested`, by way of `Default`, exactly as the value productions collect theirs: the
-      // container is where a selection set's release lives.
-      .collect_with(Default::default())
-      .spanned_trimmed()
-      .parse_input(inp)?;
-    let set = SelectionSet::new(span, data);
-    if set.selections().is_empty() {
-      refuse_empty_delimited(inp, span, SyntacticTokenKind::RBrace, Expectation::Name)?;
-    }
-    Ok(set)
-  }
-);
-
-selection_parser!(
-  /// Parses a nonempty GraphQLx selection set (`{ Selection+ }`).
-  ///
-  /// The collection is committed after `{`; it requires at least one
-  /// selection and preserves the delimiter's `Unclosed<Brace>` diagnostic.
-  ///
-  /// See the [GraphQL Selection Sets specification](https://spec.graphql.org/draft/#SelectionSet).
-  pub selection_set,
-  inp,
-  SelectionSet<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
-  { committed_selection_set(inp) }
-);
-
-macro_rules! impl_selection_api {
-  ($(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident, [$($bounds:tt)*]) => {
-    impl<$slice> $node {
-      $(#[$meta])*
-      /// The lexer source is inferred from `inp`.
-      pub fn graphqlx<'inp, Src, Ctx>(
-        inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-      ) -> Result<Self, GraphqlxError<'inp, Src, Ctx>>
-      where
-        Src: Source<usize, Slice<'inp> = $slice> + ?Sized,
-        $slice: Slice<'inp> + Clone + 'inp + $crate::value::Leaf,
-        <$slice as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-        GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-        GraphqlxLexer<'inp, Src>: Lexer<
-          'inp,
-          Source = Src,
-          Token = GraphqlxToken<'inp, Src>,
-          Span = SimpleSpan,
-          Offset = usize,
-          State = smear_lexer::graphqlx::syntactic::SyntacticState,
-        >,
-        Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-        $($bounds)*
-        GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<$slice>>,
-      {
-        $parser(inp)
-      }
-    }
+    _ => return Err(refuse_leaf(inp, Expectation::Path)),
   };
+  fragment_spread_after_path(inp, spread, path)
 }
 
-macro_rules! impl_selection_try_api {
-  ($(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident, [$($bounds:tt)*]) => {
-    impl<$slice> $node {
-      $(#[$meta])*
-      /// Attempts this GraphQLx production without consuming a head mismatch.
-      pub fn try_graphqlx<'inp, Src, Ctx>(
-        inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-      ) -> Result<ParseAttempt<Self>, GraphqlxError<'inp, Src, Ctx>>
-      where
-        Src: Source<usize, Slice<'inp> = $slice> + ?Sized,
-        $slice: Slice<'inp> + Clone + 'inp + $crate::value::Leaf,
-        <$slice as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-        GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-        GraphqlxLexer<'inp, Src>: Lexer<
-          'inp,
-          Source = Src,
-          Token = GraphqlxToken<'inp, Src>,
-          Span = SimpleSpan,
-          Offset = usize,
-          State = smear_lexer::graphqlx::syntactic::SyntacticState,
-        >,
-        Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-        $($bounds)*
-        GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<$slice>>,
-      {
-        $parser(inp)
-      }
-    }
+/// Parses a committed GraphQLx inline fragment.
+///
+/// Its optional type condition uses GraphQLx [`TypePath`] syntax rather
+/// than only the standard named type.
+///
+/// See the [GraphQL Inline Fragment specification](https://spec.graphql.org/draft/#InlineFragment).
+pub fn inline_fragment<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, InlineFragment<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let spread = take(inp, Kind::Spread, Expectation::Spread)?;
+  let condition = match eat_keyword(inp, ContextualKeyword::On)? {
+    Some(on) => Some(type_condition_after_on(inp, on)?),
+    None => None,
   };
+  inline_fragment_after(inp, spread, condition)
 }
 
-impl_selection_api!(
+/// Parses a nonempty GraphQLx selection set (`{ Selection+ }`).
+///
+/// An empty `{}` is refused at its `}` against a name, matching the lossless layer. A `{` that
+/// nothing closes is reported as `Unclosed`.
+///
+/// See the [GraphQL Selection Sets specification](https://spec.graphql.org/draft/#SelectionSet).
+#[inline(never)]
+pub fn selection_set<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, SelectionSet<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let Enclosed {
+    span,
+    elements,
+    closer,
+  } = enclosed::<C, Brace, _>(inp, |inp, kind, selections| {
+    selection_at(inp, kind, |selection| selections.push(selection))?;
+    Ok(true)
+  })?;
+  if elements.is_empty() {
+    refuse_empty::<C, Brace>(inp, closer, Expectation::Name)?;
+  }
+  Ok(SelectionSet::new(span, Nested::new(elements)))
+}
+
+graphqlx_api! {
   /// Parses a committed GraphQLx field.
   ///
   /// See the [GraphQL Field specification](https://spec.graphql.org/draft/#Field).
-  S,
-  Field<S>,
-  field,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
-impl_selection_api!(
+  S in A, Field<S, SimpleSpan, A>, field;
+
   /// Parses a committed GraphQLx type condition.
   ///
   /// GraphQLx accepts a qualified, generic-capable type path after `on`.
   ///
   /// See the [GraphQL Type Condition specification](https://spec.graphql.org/draft/#TypeCondition).
-  S,
-  TypeCondition<S>,
-  type_condition,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
-impl_selection_try_api!(
-  /// Attempts a GraphQLx type condition.
-  ///
-  /// Declines without consuming unless the head is `on`.
-  ///
-  /// See the [GraphQL Type Condition specification](https://spec.graphql.org/draft/#TypeCondition).
-  S,
-  TypeCondition<S>,
-  try_type_condition,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
-impl_selection_api!(
+  S in A, TypeCondition<S, SimpleSpan, A>, type_condition, try try_type_condition;
+
   /// Parses a committed GraphQLx fragment spread.
   ///
   /// GraphQLx permits a qualified, generic-capable fragment type path.
   ///
   /// See the [GraphQL Fragment Spread specification](https://spec.graphql.org/draft/#FragmentSpread).
-  S,
-  FragmentSpread<S>,
-  fragment_spread,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
-impl_selection_api!(
+  S in A, FragmentSpread<S, SimpleSpan, A>, fragment_spread;
+
   /// Parses a committed GraphQLx inline fragment.
   ///
   /// See the [GraphQL Inline Fragment specification](https://spec.graphql.org/draft/#InlineFragment).
-  S,
-  InlineFragment<S>,
-  inline_fragment,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
-impl_selection_api!(
+  S in A, InlineFragment<S, SimpleSpan, A>, inline_fragment;
+
   /// Parses a committed GraphQLx selection.
   ///
   /// See the [GraphQL Selection specification](https://spec.graphql.org/draft/#Selection).
-  S,
-  Selection<S>,
-  selection,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
-impl_selection_api!(
+  S in A, Selection<S, SimpleSpan, A>, selection;
+
   /// Parses a nonempty GraphQLx selection set.
   ///
   /// See the [GraphQL Selection Sets specification](https://spec.graphql.org/draft/#SelectionSet).
-  S,
-  SelectionSet<S>,
-  selection_set,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
-);
+  S in A, SelectionSet<S, SimpleSpan, A>, selection_set;
+}
 
 #[cfg(test)]
 mod tests;

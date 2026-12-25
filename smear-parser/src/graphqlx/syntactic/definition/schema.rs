@@ -2,190 +2,91 @@
 
 use super::*;
 
-fn operation_type<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<super::super::ast::OperationType, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  match inp.next_or_stop()? {
-    Some(Spanned { span, data: token }) => match keyword_of(&token) {
-      Some(ContextualKeyword::Query) => Ok(super::super::ast::OperationType::Query(span)),
-      Some(ContextualKeyword::Mutation) => Ok(super::super::ast::OperationType::Mutation(span)),
-      Some(ContextualKeyword::Subscription) => {
-        Ok(super::super::ast::OperationType::Subscription(span))
-      }
-      _ => Err(
-        DialectGraphqlxError::unexpected_token(
-          token.kind(),
-          Expectation::Production("`query`, `mutation` or `subscription`"),
-          span,
-        )
-        .into(),
-      ),
-    },
-    None => expected_definition_phase(
-      inp,
-      Expectation::Production("`query`, `mutation` or `subscription`"),
-    ),
+/// What an error calls a root operation's keyword.
+const OPERATION_TYPE: Expectation =
+  Expectation::Production("`query`, `mutation` or `subscription`");
+
+/// Parses the keyword of a root operation. It takes one token, whatever that is.
+fn root_operation_type<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, OperationType, C> {
+  match peek_keyword(inp)? {
+    Some(ContextualKeyword::Query) => Ok(OperationType::Query(inp.take())),
+    Some(ContextualKeyword::Mutation) => Ok(OperationType::Mutation(inp.take())),
+    Some(ContextualKeyword::Subscription) => Ok(OperationType::Subscription(inp.take())),
+    _ => Err(refuse_leaf(inp, OPERATION_TYPE)),
   }
 }
 
-definition_parser!(
-  /// Parses one GraphQLx root operation type definition.
-  ///
-  /// GraphQLx permits a qualified type path after the colon.
-  ///
-  /// See the [GraphQL Root Operation Type Definition specification](https://spec.graphql.org/draft/#RootOperationTypeDefinition).
-  pub root_operation_type_definition,
-  inp,
-  RootOperationTypeDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
-  {
-    let node_start = inp.cursor_trimmed()?;
-    let operation_type = operation_type(inp)?;
-    take_colon(inp)?;
-    let name = type_path(inp)?;
-    Ok(RootOperationTypeDefinition::new(
-      inp.span_since_trimmed(&node_start),
-      operation_type,
-      name,
-    ))
-  }
-);
+/// Parses one GraphQLx root operation type definition.
+///
+/// GraphQLx permits a qualified type path after the colon.
+///
+/// See the [GraphQL Root Operation Type Definition specification](https://spec.graphql.org/draft/#RootOperationTypeDefinition).
+pub fn root_operation_type_definition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, RootOperationTypeDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let operation_type = root_operation_type(inp)?;
+  take(inp, Kind::Colon, Expectation::Colon)?;
+  let name = type_path(inp)?;
+  let span = inp.since(operation_type.span().start());
+  Ok(RootOperationTypeDefinition::new(span, operation_type, name))
+}
 
-definition_parser!(
-  /// Parses a nonempty GraphQLx root-operation-types definition.
-  ///
-  /// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
-  pub root_operation_types_definition,
-  inp,
-  RootOperationTypesDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
-  {
-    let Spanned { span, data } = root_operation_type_definition
-      .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
-      .delimited_by_braces()
-      .collect_with(Vec::new())
-      .spanned_trimmed()
-      .parse_input(inp)?;
-    if data.is_empty() {
-      refuse_empty_delimited(
-        inp,
-        span,
-        SyntacticTokenKind::RBrace,
-        Expectation::Production("`query`, `mutation` or `subscription`"),
-      )?;
-    }
-    Ok(RootOperationTypesDefinition::new(span, data))
-  }
-);
+/// Parses a nonempty GraphQLx root-operation-types definition.
+///
+/// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
+pub fn root_operation_types_definition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, RootOperationTypesDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let (span, definitions) =
+    nonempty::<C, Brace, _>(inp, OPERATION_TYPE, root_operation_type_definition)?;
+  Ok(RootOperationTypesDefinition::new(span, definitions))
+}
 
-definition_parser!(
-  /// Attempts root operation type definitions without consuming when `{` is absent.
-  pub(super) try_root_operation_types_definition,
-  inp,
-  ParseAttempt<RootOperationTypesDefinition<GraphqlxSlice<'inp, Src>>>,
-  [contextual],
-  {
-    root_operation_types_definition
-      .peek_then_try::<_, U1>(decide_lbrace_opener::<Src, Ctx>)
-      .try_parse_input(inp)
-  }
-);
-
-pub(super) fn schema_after_keyword<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+/// A schema's tail behind its `schema`, which is at `start`.
+///
+/// The `{` is confirmed before the root operations are entered, and its absence is refused as an
+/// expected `{` where it belongs: a list entered without its opener can consume a closer that
+/// belongs to an enclosing production, such as the `}` of a module this definition sits in.
+pub(super) fn schema_after_keyword<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> Result<SchemaDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
-{
-  let directives = optional_const_directives(inp)?;
-  // The `{` is confirmed before the root operations are entered, and its absence is refused as an
-  // expected `{` where it belongs: a delimiter entered without its opener can consume a closer that
-  // belongs to an enclosing production, such as the `}` of a module this definition sits in.
-  if !matches!(
-    super::super::peek_kind(inp)?,
-    Some(SyntacticTokenKind::LBrace)
-  ) {
-    return expected_definition_phase(inp, Expectation::LBrace);
+) -> PResult<'inp, SchemaDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let directives = eat_schema_directives(inp)?;
+  if !inp.at(Kind::LBrace)? {
+    return Err(unexpected(inp, Expectation::LBrace));
   }
-  let root_operation_types_definition = root_operation_types_definition(inp)?;
-  Ok(SchemaDefinition::new(
-    SimpleSpan::new(start, root_operation_types_definition.span().end()),
-    directives,
-    root_operation_types_definition,
-  ))
+  let operations = root_operation_types_definition(inp)?;
+  let span = SimpleSpan::new(start, operations.span().end());
+  Ok(SchemaDefinition::new(span, directives, operations))
 }
 
-definition_parser!(
-  /// Parses a GraphQLx schema definition.
-  ///
-  /// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
-  pub schema_definition,
-  inp,
-  SchemaDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual, expressions],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Schema)?.start();
-    schema_after_keyword(inp, start)
-  }
-);
+/// Parses a GraphQLx schema definition.
+///
+/// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
+pub fn schema_definition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, SchemaDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let start = take_keyword(inp, ContextualKeyword::Schema)?.start();
+  schema_after_keyword(inp, start)
+}
 
-impl_definition_api!(
+graphqlx_api! {
   /// Parses one GraphQLx root operation type definition.
   ///
   /// GraphQLx permits a qualified type path after the colon.
   ///
   /// See the [GraphQL Root Operation Type Definition specification](https://spec.graphql.org/draft/#RootOperationTypeDefinition).
-  S,
-  RootOperationTypeDefinition<S>,
-  root_operation_type_definition,
-  [contextual]
-);
-impl_definition_api!(
+  S in A, RootOperationTypeDefinition<S, SimpleSpan, A>, root_operation_type_definition;
+
   /// Parses a nonempty GraphQLx root-operation-types definition.
   ///
   /// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
-  S,
-  RootOperationTypesDefinition<S>,
-  root_operation_types_definition,
-  [contextual]
-);
-impl_definition_api!(
+  S in A, RootOperationTypesDefinition<S, SimpleSpan, A>, root_operation_types_definition;
+
   /// Parses a GraphQLx schema definition.
   ///
   /// See the [GraphQL Schema Definition specification](https://spec.graphql.org/draft/#SchemaDefinition).
-  S,
-  SchemaDefinition<S>,
-  schema_definition,
-  [contextual, expressions]
-);
+  S in A, SchemaDefinition<S, SimpleSpan, A>, schema_definition;
+}

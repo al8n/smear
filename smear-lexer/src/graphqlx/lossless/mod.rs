@@ -18,13 +18,8 @@ mod str;
 
 /// The lexer type for lossless GraphQLx tokenization.
 ///
-/// [`crate::LosslessLexer`] at this dialect's vocabulary. It is a newtype over
-/// [`tokora::lexer::LogosLexer`] rather than the alias for it this used to be, because that
-/// alias also published `into_inner`, `inner` and `inner_mut` — and the raw `logos::Lexer`
-/// they hand back runs neither the post-scan check that enforces
-/// [`LosslessLimits::max_tokens`](crate::limits::LosslessLimits::max_tokens) nor the latch
-/// that stops the scan after it trips. See [`crate::LosslessLexer`] for the measurement and
-/// for why a latch inside the state cannot replace this.
+/// [`crate::LosslessLexer`] at this dialect's vocabulary. [`Tokens`](crate::Tokens) lexes a source
+/// with it.
 pub type LosslessLexer<'a, S = &'a str> = crate::LosslessLexer<'a, LosslessToken<S>>;
 
 /// The error data type for lexing based on lossless token with `char` source.
@@ -71,16 +66,20 @@ pub type LosslessLexerErrors = error::LexerErrors<char, LimitExceeded>;
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use smear::lexer::graphqlx::lossless::LosslessToken;
-/// use tokora::lexer::LogosLexer;
+/// ```
+/// use smear_lexer::{
+///   Tokens,
+///   graphqlx::lossless::{LosslessLexer, LosslessToken},
+/// };
 ///
-/// let source = "query { # comment\n  user { id }\n}";
-/// let tokens = TokenStream::<LosslessToken<&str>>::new(source);
-///
-/// // ALL tokens appear in the stream, including:
-/// // Identifier("query"), Space, LBrace, Space, Comment("# comment"),
-/// // Newline, Space, Space, Identifier("user"), Space, LBrace, ...
+/// // Every byte is part of a token.
+/// let tokens: Vec<_> = Tokens::<LosslessLexer>::new("id # the key")
+///   .map(|item| item.data.expect_token("the text is lexed"))
+///   .collect();
+/// assert_eq!(
+///   tokens,
+///   [LosslessToken::Identifier("id"), LosslessToken::Space, LosslessToken::Comment("# the key")],
+/// );
 /// ```
 ///
 /// # Generic Over Source Type
@@ -503,8 +502,8 @@ impl core::fmt::Display for LosslessTokenKind {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{LitPlainBlockStr, LitPlainInlineStr, limits::LosslessLimits};
-  use tokora::Lexer;
+  use crate::{LitPlainBlockStr, LitPlainInlineStr, limits::LosslessLimits, steps::Steps};
+  use tokora::SimpleSpan;
 
   /// Census: every declared [`LosslessTokenKind`] variant must be producible by some
   /// [`LosslessToken`], i.e. by some arm of [`LosslessToken::kind`].
@@ -595,9 +594,9 @@ mod tests {
   }
 
   /// Holds the brace count after each item `lexer` produces to `expected`, as it goes.
-  fn assert_brace_counts<'a, L>(mut lexer: L, expected: &[usize], what: &str)
+  fn assert_brace_counts<'a, L>(mut lexer: Steps<'a, L>, expected: &[usize], what: &str)
   where
-    L: Lexer<'a, State = LosslessState>,
+    L: tokora::Lexer<'a, Offset = usize, Span = SimpleSpan, State = LosslessState>,
   {
     let mut items = 0usize;
     while lexer.lex().is_some() {
@@ -616,24 +615,24 @@ mod tests {
   /// The token enum is written by two arms of one macro, one for borrowed slices and one for owned
   /// ones, and each arm spells the brace rules itself: a rule changed in one arm only fails here.
   fn assert_brace_counts_over_each_arm(text: &'static str, expected: &[usize]) {
-    assert_brace_counts(LosslessLexer::<&str>::new(text), expected, "&str");
+    assert_brace_counts(Steps::<LosslessLexer<'_>>::new(text), expected, "&str");
     assert_brace_counts(
-      LosslessLexer::<&[u8]>::new(text.as_bytes()),
+      Steps::<LosslessLexer<'_, &[u8]>>::new(text.as_bytes()),
       expected,
       "&[u8]",
     );
     #[cfg(feature = "bytes_1")]
     assert_brace_counts(
-      LosslessLexer::<bytes_1::Bytes>::new(text.as_bytes()),
+      Steps::<LosslessLexer<'_, bytes_1::Bytes>>::new(text.as_bytes()),
       expected,
       "bytes::Bytes",
     );
   }
 
   /// The state `lexer` is left in after its last item.
-  fn final_state<'a, L>(mut lexer: L) -> LosslessState
+  fn final_state<'a, L>(mut lexer: Steps<'a, L>) -> LosslessState
   where
-    L: Lexer<'a, State = LosslessState>,
+    L: tokora::Lexer<'a, Offset = usize, Span = SimpleSpan, State = LosslessState>,
   {
     while lexer.lex().is_some() {}
     *lexer.state()
@@ -641,10 +640,10 @@ mod tests {
 
   /// Each item `lexer` answers: its kind, or `None` for a refusal, and its span.
   fn kinds_and_spans<'a, L, S>(
-    mut lexer: L,
+    mut lexer: Steps<'a, L>,
   ) -> std::vec::Vec<(Option<LosslessTokenKind>, usize, usize)>
   where
-    L: Lexer<'a, Token = LosslessToken<S>, Span = tokora::SimpleSpan>,
+    L: tokora::Lexer<'a, Token = LosslessToken<S>, Offset = usize, Span = SimpleSpan>,
     LosslessToken<S>: tokora::Token<'a>,
   {
     let mut items: std::vec::Vec<(Option<LosslessTokenKind>, usize, usize)> = std::vec::Vec::new();
@@ -671,16 +670,18 @@ mod tests {
       "1 << 2 >> 3\nPage<Edge<User>>\nBox< <",
     ];
     for row in ROWS {
-      let text = kinds_and_spans(LosslessLexer::<&str>::new(row));
+      let text = kinds_and_spans(Steps::<LosslessLexer<'_>>::new(row));
       assert!(!text.is_empty(), "{row:?}: the `&str` stream is empty");
       assert_eq!(
-        kinds_and_spans(LosslessLexer::<&[u8]>::new(row.as_bytes())),
+        kinds_and_spans(Steps::<LosslessLexer<'_, &[u8]>>::new(row.as_bytes())),
         text,
         "{row:?}: &[u8]"
       );
       #[cfg(feature = "bytes_1")]
       assert_eq!(
-        kinds_and_spans(LosslessLexer::<bytes_1::Bytes>::new(row.as_bytes())),
+        kinds_and_spans(Steps::<LosslessLexer<'_, bytes_1::Bytes>>::new(
+          row.as_bytes()
+        )),
         text,
         "{row:?}: bytes::Bytes"
       );
@@ -703,16 +704,19 @@ mod tests {
     let mut entered = LosslessState::default();
     entered.enter_const_block();
     for row in ROWS {
-      let text = kinds_and_spans(LosslessLexer::<&str>::with_state(row, entered));
+      let text = kinds_and_spans(Steps::<LosslessLexer<'_>>::with_state(row, entered));
       assert!(!text.is_empty(), "{row:?}: the `&str` stream is empty");
       assert_eq!(
-        kinds_and_spans(LosslessLexer::<&[u8]>::with_state(row.as_bytes(), entered)),
+        kinds_and_spans(Steps::<LosslessLexer<'_, &[u8]>>::with_state(
+          row.as_bytes(),
+          entered
+        )),
         text,
         "{row:?}: &[u8]"
       );
       #[cfg(feature = "bytes_1")]
       assert_eq!(
-        kinds_and_spans(LosslessLexer::<bytes_1::Bytes>::with_state(
+        kinds_and_spans(Steps::<LosslessLexer<'_, bytes_1::Bytes>>::with_state(
           row.as_bytes(),
           entered
         )),
@@ -728,16 +732,18 @@ mod tests {
   #[test]
   fn each_arm_lexes_a_sign_alike() {
     const SIGNS: &str = "HOUR-1\nHOUR -1\n- 1\n1e-5\n-.5\n-0x\n-5\n-2.5\n-0xFF\n--5\n-x\n-";
-    let text = kinds_and_spans(LosslessLexer::<&str>::new(SIGNS));
+    let text = kinds_and_spans(Steps::<LosslessLexer<'_>>::new(SIGNS));
     assert_eq!(text.len(), 30, "the items of the `&str` stream");
     assert_eq!(
-      kinds_and_spans(LosslessLexer::<&[u8]>::new(SIGNS.as_bytes())),
+      kinds_and_spans(Steps::<LosslessLexer<'_, &[u8]>>::new(SIGNS.as_bytes())),
       text,
       "&[u8]"
     );
     #[cfg(feature = "bytes_1")]
     assert_eq!(
-      kinds_and_spans(LosslessLexer::<bytes_1::Bytes>::new(SIGNS.as_bytes())),
+      kinds_and_spans(Steps::<LosslessLexer<'_, bytes_1::Bytes>>::new(
+        SIGNS.as_bytes()
+      )),
       text,
       "bytes::Bytes"
     );
@@ -757,19 +763,22 @@ mod tests {
     // brace is open. The two `<` are apart, since `<<` is one token, and the space between them is
     // an item of its own.
     assert_brace_counts_over_each_arm("(([[< <", &[0; 7]);
-    let opened = final_state(LosslessLexer::<&str>::new("(([[< <"));
+    let opened = final_state(Steps::<LosslessLexer<'_>>::new("(([[< <"));
     assert_eq!((opened.brace_depth(), opened.depth()), (0, 6));
 
     // `<<` is one item, a shift, and opens nothing.
     assert_brace_counts_over_each_arm("<<", &[0]);
-    assert_eq!(final_state(LosslessLexer::<&str>::new("<<")).depth(), 0);
+    assert_eq!(
+      final_state(Steps::<LosslessLexer<'_>>::new("<<")).depth(),
+      0
+    );
 
     // Their closers with nothing open.
     assert_brace_counts_over_each_arm("))]]>>", &[0; 6]);
 
     // And a closer of another pair behind an open brace: the tally is pair-blind and comes back
     // to zero, while the brace is still open.
-    let crossed = final_state(LosslessLexer::<&str>::new("{)"));
+    let crossed = final_state(Steps::<LosslessLexer<'_>>::new("{)"));
     assert_eq!((crossed.brace_depth(), crossed.depth()), (1, 0));
   }
 
@@ -784,37 +793,38 @@ mod tests {
     // One real `{`, then a `}` in a string, a `{` in a block string and both in a comment: seven
     // items, and the count is the one real brace's after every one of them.
     assert_brace_counts(
-      LosslessLexer::<&str>::new("{ \"}\" \"\"\"{\"\"\" # } {"),
+      Steps::<LosslessLexer<'_>>::new("{ \"}\" \"\"\"{\"\"\" # } {"),
       &[1; 7],
       "&str",
     );
     assert_brace_counts(
-      LosslessLexer::<&[u8]>::new(b"{ \"}\" \"\"\"{\"\"\" # } {"),
+      Steps::<LosslessLexer<'_, &[u8]>>::new(b"{ \"}\" \"\"\"{\"\"\" # } {"),
       &[1; 7],
       "&[u8]",
     );
   }
 
+  /// The second brace is past the ceiling. The state stays the one in front of it, in both counts,
+  /// so the same place is refused again.
   #[test]
-  fn a_refused_opener_is_counted_as_the_tally_counts_it() {
-    let mut lexer = LosslessLexer::<&str>::with_state(
+  fn a_refused_opener_is_not_counted() {
+    let mut lexer = Steps::<LosslessLexer<'_>>::with_state(
       "{{",
       LosslessState::new(LosslessLimits::with_max_nesting_depth(1)),
     );
     assert!(matches!(lexer.lex(), Some(Ok(_))));
     assert_eq!((lexer.state().brace_depth(), lexer.state().depth()), (1, 1));
 
-    // The second brace is past the ceiling. Both counts step before the check that refuses it.
     assert!(matches!(lexer.lex(), Some(Err(_))));
-    assert_eq!((lexer.state().brace_depth(), lexer.state().depth()), (2, 2));
-    assert!(lexer.lex().is_none(), "a refusal latches the lexer");
+    assert_eq!((lexer.state().brace_depth(), lexer.state().depth()), (1, 1));
+    assert!(lexer.lex().is_none(), "nothing comes behind it");
   }
 
   #[test]
   fn restoring_a_saved_state_restores_the_brace_count() {
     const TEXT: &str = "{a{b}c{{d}";
 
-    let mut whole = LosslessLexer::<&str>::new(TEXT);
+    let mut whole = Steps::<LosslessLexer<'_>>::new(TEXT);
     for _ in 0..4 {
       assert!(matches!(whole.lex(), Some(Ok(_))));
     }
@@ -823,7 +833,7 @@ mod tests {
     let through = final_state(whole);
 
     // What a rewind does: a second lexer over the rest of the text, seeded with the saved state.
-    let resumed = final_state(LosslessLexer::<&str>::with_state(&TEXT[at..], saved));
+    let resumed = final_state(Steps::<LosslessLexer<'_>>::with_state(&TEXT[at..], saved));
     assert_eq!(resumed.brace_depth(), through.brace_depth());
     assert_eq!(through.brace_depth(), 2, "four openers and two closers");
   }

@@ -54,7 +54,7 @@
 //! force [`SliceNumbers`] — whose `Int` *is* `S` — to clone on every successful number in the
 //! document.
 
-use core::convert::Infallible;
+use core::{alloc::Allocator, convert::Infallible};
 
 use tokora::SimpleSpan;
 
@@ -63,12 +63,12 @@ use core::marker::PhantomData;
 
 #[cfg(feature = "materialized-numbers")]
 use smear_lexer::{
-  DecimalFloat, NORMALIZED_FLOAT_LEN,
+  DecimalFloat, NORMALIZED_FLOAT_LEN, Tokens,
   graphql::syntactic::{SyntacticLexer, SyntacticToken},
   normalize_decimal_float,
 };
 #[cfg(feature = "materialized-numbers")]
-use tokora::Lexer;
+use tokora::{lexer::Lexed, span::Spanned};
 
 #[cfg(feature = "materialized-numbers")]
 use crate::graphql::ast::materialized::{
@@ -78,11 +78,39 @@ use crate::graphql::ast::materialized::{
 use crate::graphql::error::{IntOverflow, IntWidth};
 use crate::{
   graphql::{
-    ast::{ConstInputValue, InputValue, Name},
+    ast::{
+      BooleanValue, ConstInputValue, EnumValue, FloatValue, InputValue, IntValue, Name, NullValue,
+      StringValue, VariableValue,
+    },
     error::GraphqlError as DialectGraphqlError,
   },
-  value::Nested,
+  value::{List, Nestable, Nested, Object, ObjectField},
 };
+
+/// A value tree that each value of one token goes into.
+///
+/// One conversion for each leaf that the shared productions read, which is how a body that serves
+/// several trees names none. `derive_more::From` on the trees is what satisfies these, so a variant
+/// renamed on one side and not the other stops compiling here.
+pub(crate) trait Scalars<S, Int, Float>:
+  From<BooleanValue<S>>
+  + From<StringValue<S>>
+  + From<FloatValue<Float>>
+  + From<IntValue<Int>>
+  + From<EnumValue<S>>
+  + From<NullValue<S>>
+{
+}
+
+impl<S, Int, Float, V> Scalars<S, Int, Float> for V where
+  V: From<BooleanValue<S>>
+    + From<StringValue<S>>
+    + From<FloatValue<Float>>
+    + From<IntValue<Int>>
+    + From<EnumValue<S>>
+    + From<NullValue<S>>
+{
+}
 
 /// What an `Int` and a `Float` leaf carry, how a literal's slice becomes one, and which value
 /// tree the composite productions assemble.
@@ -100,7 +128,7 @@ use crate::{
 /// "Which tree" is therefore a property of the marker, exactly as "which payload" already was, and
 /// belongs in the same place. The shared bodies name [`Numbers::Value`] and convert a leaf into it,
 /// so no tree is spelled in a body that serves several.
-pub(crate) trait Numbers<S> {
+pub(crate) trait Numbers<S, A: Allocator> {
   /// The payload of an `IntValue` node.
   ///
   /// `Leaf` for the same reason [`Value`](Self::Value) is `Nestable`, one position further in: a
@@ -121,9 +149,23 @@ pub(crate) trait Numbers<S> {
   /// `Nestable` because the tree's containers are [`Nested`], whose `Drop` is what keeps a value
   /// nested through the grammar's own carriers from aborting the process. The bound costs nothing
   /// outside this crate: `Numbers` is `pub(crate)` and its two implementors are here.
-  type Value: crate::value::Nestable<Node = Self::Value>;
+  type Value: Nestable<Alloc = A>
+    + Scalars<S, Self::Int, Self::Float>
+    + From<VariableValue<S>>
+    + From<List<Self::Value, SimpleSpan, Nested<Self::Value, A>>>
+    + From<Object<Name<S>, Self::Value, SimpleSpan, Nested<ObjectField<Name<S>, Self::Value>, A>>>;
   /// The constant input-value tree this marker assembles.
-  type ConstValue: crate::value::Nestable<Node = Self::ConstValue>;
+  type ConstValue: Nestable<Alloc = A>
+    + Scalars<S, Self::Int, Self::Float>
+    + From<List<Self::ConstValue, SimpleSpan, Nested<Self::ConstValue, A>>>
+    + From<
+      Object<
+        Name<S>,
+        Self::ConstValue,
+        SimpleSpan,
+        Nested<ObjectField<Name<S>, Self::ConstValue>, A>,
+      >,
+    >;
 
   /// Builds the `Int` payload.
   fn int(slice: S) -> Result<Self::Int, Self::Error>;
@@ -136,42 +178,46 @@ pub(crate) trait Numbers<S> {
 }
 
 /// The list node a marker's value tree holds.
-pub(crate) type ValueList<S, N> =
-  crate::value::List<<N as Numbers<S>>::Value, SimpleSpan, Nested<<N as Numbers<S>>::Value>>;
+pub(crate) type ValueList<S, A, N> = crate::value::List<
+  <N as Numbers<S, A>>::Value,
+  SimpleSpan,
+  Nested<<N as Numbers<S, A>>::Value, A>,
+>;
 
 /// One object field of a marker's value tree.
-pub(crate) type ValueObjectField<S, N> =
-  crate::value::ObjectField<Name<S>, <N as Numbers<S>>::Value>;
+pub(crate) type ValueObjectField<S, A, N> =
+  crate::value::ObjectField<Name<S>, <N as Numbers<S, A>>::Value>;
 
 /// The object node a marker's value tree holds.
-pub(crate) type ValueObject<S, N> = crate::value::Object<
+pub(crate) type ValueObject<S, A, N> = crate::value::Object<
   Name<S>,
-  <N as Numbers<S>>::Value,
+  <N as Numbers<S, A>>::Value,
   SimpleSpan,
-  Nested<ValueObjectField<S, N>>,
+  Nested<ValueObjectField<S, A, N>, A>,
 >;
 
 /// The list node a marker's constant value tree holds.
-pub(crate) type ConstValueList<S, N> = crate::value::List<
-  <N as Numbers<S>>::ConstValue,
+pub(crate) type ConstValueList<S, A, N> = crate::value::List<
+  <N as Numbers<S, A>>::ConstValue,
   SimpleSpan,
-  Nested<<N as Numbers<S>>::ConstValue>,
+  Nested<<N as Numbers<S, A>>::ConstValue, A>,
 >;
 
 /// One object field of a marker's constant value tree.
-pub(crate) type ConstValueObjectField<S, N> =
-  crate::value::ObjectField<Name<S>, <N as Numbers<S>>::ConstValue>;
+pub(crate) type ConstValueObjectField<S, A, N> =
+  crate::value::ObjectField<Name<S>, <N as Numbers<S, A>>::ConstValue>;
 
 /// The object node a marker's constant value tree holds.
-pub(crate) type ConstValueObject<S, N> = crate::value::Object<
+pub(crate) type ConstValueObject<S, A, N> = crate::value::Object<
   Name<S>,
-  <N as Numbers<S>>::ConstValue,
+  <N as Numbers<S, A>>::ConstValue,
   SimpleSpan,
-  Nested<ConstValueObjectField<S, N>>,
+  Nested<ConstValueObjectField<S, A, N>, A>,
 >;
 
 /// The default-value node a marker's constant value tree holds.
-pub(crate) type ValueDefault<S, N> = crate::value::DefaultInputValue<<N as Numbers<S>>::ConstValue>;
+pub(crate) type ValueDefault<S, A, N> =
+  crate::value::DefaultInputValue<<N as Numbers<S, A>>::ConstValue>;
 
 /// The payload the parser has always produced: the literal's source slice, unconverted.
 ///
@@ -179,12 +225,12 @@ pub(crate) type ValueDefault<S, N> = crate::value::DefaultInputValue<<N as Numbe
 /// this marker compiles to what it compiled to before the parameter existed.
 pub(crate) enum SliceNumbers {}
 
-impl<S: crate::value::Leaf> Numbers<S> for SliceNumbers {
+impl<S: crate::value::Leaf, A: Allocator> Numbers<S, A> for SliceNumbers {
   type Int = S;
   type Float = S;
   type Error = Infallible;
-  type Value = InputValue<S>;
-  type ConstValue = ConstInputValue<S>;
+  type Value = InputValue<S, A>;
+  type ConstValue = ConstInputValue<S, A>;
 
   #[inline(always)]
   fn int(slice: S) -> Result<S, Infallible> {
@@ -336,29 +382,20 @@ pub(crate) fn report_out_of_range<S>(
 ///
 /// ```
 /// use smear_parser::graphql::{
-///   GraphQL,
-///   ast::IntValue,
-///   error::{ErrorData, GraphqlErrors, IntWidth},
-///   syntactic::{GraphqlLexer, value::materialized},
+///   error::{ErrorData, IntWidth},
+///   syntactic::{self, value::materialized},
 /// };
-/// use tokora::{Parse as _, Parser};
 ///
 /// // `2147483648` is the literal the two readings disagree about. Nothing here names the bound.
-/// let at_i64 = Parser::with_parser::<
-///   GraphqlLexer<'_, str>, IntValue<i64>, GraphqlErrors<&str>, _, GraphQL,
-/// >(materialized::int_value::<_, _, i64>)
-/// .parse_str("2147483648");
+/// let at_i64 = syntactic::parse(materialized::int_value::<_, i64>, "2147483648");
 /// assert_eq!(at_i64.map(|node| *node.source()).ok(), Some(2_147_483_648_i64));
 ///
 /// // The refusal names the width the call asked for, which is the whole of what `WIDTH` was
 /// // public for — and it arrives on the error rather than out of the trait. Asked at BOTH
 /// // widths, on a literal each one refuses: an assertion at one width only goes on holding while
 /// // the other impl's constant names its neighbour.
-/// let at_i32 = Parser::with_parser::<
-///   GraphqlLexer<'_, str>, IntValue<i32>, GraphqlErrors<&str>, _, GraphQL,
-/// >(materialized::int_value::<_, _, i32>)
-/// .parse_str("2147483648")
-/// .expect_err("past `i32`");
+/// let at_i32 = syntactic::parse(materialized::int_value::<_, i32>, "2147483648")
+///   .expect_err("past `i32`");
 /// assert_eq!(
 ///   at_i32.into_iter().find_map(|error| match error.data() {
 ///     ErrorData::IntOverflow(overflow) => Some(overflow.width()),
@@ -367,11 +404,8 @@ pub(crate) fn report_out_of_range<S>(
 ///   Some(IntWidth::I32),
 /// );
 ///
-/// let at_i64 = Parser::with_parser::<
-///   GraphqlLexer<'_, str>, IntValue<i64>, GraphqlErrors<&str>, _, GraphQL,
-/// >(materialized::int_value::<_, _, i64>)
-/// .parse_str("9223372036854775808")
-/// .expect_err("past `i64`");
+/// let at_i64 = syntactic::parse(materialized::int_value::<_, i64>, "9223372036854775808")
+///   .expect_err("past `i64`");
 /// assert_eq!(
 ///   at_i64.into_iter().find_map(|error| match error.data() {
 ///     ErrorData::IntOverflow(overflow) => Some(overflow.width()),
@@ -454,16 +488,17 @@ pub(crate) struct Materialized<I> {
 }
 
 #[cfg(feature = "materialized-numbers")]
-impl<S, I> Numbers<S> for Materialized<I>
+impl<S, I, A> Numbers<S, A> for Materialized<I>
 where
   S: AsRef<[u8]>,
   I: MaterializedInt,
+  A: Allocator,
 {
   type Int = I;
   type Float = f64;
   type Error = OutOfRange<S>;
-  type Value = MaterializedInputValue<S, I>;
-  type ConstValue = MaterializedConstInputValue<S, I>;
+  type Value = MaterializedInputValue<S, I, A>;
+  type ConstValue = MaterializedConstInputValue<S, I, A>;
 
   #[inline]
   fn int(slice: S) -> Result<I, OutOfRange<S>> {
@@ -664,9 +699,11 @@ fn is_int_literal(bytes: &[u8]) -> bool {
     return false;
   }
 
-  let mut lexer = SyntacticLexer::<'_, [u8]>::new(bytes);
-  match lexer.lex() {
-    Some(Ok(SyntacticToken::LitInt(literal))) => literal.len() == bytes.len(),
+  match Tokens::<SyntacticLexer<'_, [u8]>>::new(bytes).next() {
+    Some(Spanned {
+      data: Lexed::Token(SyntacticToken::LitInt(literal)),
+      ..
+    }) => literal.len() == bytes.len(),
     _ => false,
   }
 }

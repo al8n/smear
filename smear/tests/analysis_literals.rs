@@ -1415,25 +1415,11 @@ fn graphql_scalar_char_warns_shadowed_primitive_s14() {
   #[cfg(all(feature = "std", feature = "validator"))]
   {
     use smear::{
-      lexer::tokora::{Parse as _, Parser},
-      parser::graphql::{
-        GraphQL,
-        ast::TypeSystemDocument,
-        error::GraphqlErrors,
-        syntactic::{GraphqlLexer, type_system_document},
-      },
+      parser::graphql::syntactic::{self, type_system_document},
       validator::Schema,
     };
 
-    let doc = Parser::with_parser::<
-      GraphqlLexer<'_, str>,
-      TypeSystemDocument<&str>,
-      GraphqlErrors<&str>,
-      _,
-      GraphQL,
-    >(type_system_document)
-    .parse_str(graphql)
-    .expect("valid GraphQL");
+    let doc = syntactic::parse(type_system_document, graphql).expect("valid GraphQL");
     assert!(Schema::build(&doc).is_ok());
   }
 }

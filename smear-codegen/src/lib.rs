@@ -20,11 +20,11 @@
 //!
 //! # The output
 //!
-//! The file needs Rust 1.95 and edition 2024: vitrina's floor is 1.87, and packvec 0.1, which the
-//! default type table names, needs 1.95. It needs the vitrina 0.1.1 and packvec 0.1 runtimes,
-//! which the including crate depends on; a tree that holds a `Presence` needs vitrina 0.1.3. In a no_std tree, depend on both with `default-features =
-//! false` and the `alloc` feature, and write `extern crate alloc;` in the including crate for a
-//! tree whose tier is `Alloc`.
+//! The file needs edition 2024, and Rust 1.100 with packvec 0.2, which the default type table names,
+//! or 1.95 with packvec 0.1; vitrina's floor is 1.87. It needs the vitrina 0.1.1 runtime and packvec's,
+//! which the including crate depends on; a tree that holds a `Presence` needs vitrina 0.1.3. In a
+//! no_std tree, depend on both with `default-features = false` and the `alloc` feature, and write
+//! `extern crate alloc;` in the including crate for a tree whose tier is `Alloc`.
 //!
 //! The [`build`] module is the `build.rs` helper: it reads a directory of schema files, adds the
 //! base's directives, runs smear's analyzer and this generator, and writes the Rust file — and

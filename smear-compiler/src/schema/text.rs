@@ -45,12 +45,12 @@ use core::{
 // the default budget holds 30 on a 64-bit target and would send every name and message between 31
 // and 62 bytes to the heap. The assertions below pin both halves of the claim.
 #[cfg(all(target_has_atomic = "ptr", not(smear_seam_fallback)))]
-type Frozen = packvec_0_1::Utf8BytesN<64>;
+type Frozen = packvec_0_2::Utf8BytesN<64>;
 #[cfg(any(not(target_has_atomic = "ptr"), smear_seam_fallback))]
 type Frozen = std::boxed::Box<str>;
 
 #[cfg(all(target_has_atomic = "ptr", not(smear_seam_fallback)))]
-type Buf = packvec_0_1::Utf8BytesMutN<64>;
+type Buf = packvec_0_2::Utf8BytesMutN<64>;
 #[cfg(any(not(target_has_atomic = "ptr"), smear_seam_fallback))]
 type Buf = std::string::String;
 

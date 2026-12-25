@@ -89,12 +89,9 @@ use smear::{
     test_support::{self, RULES},
   },
   diagnostic::{Code, Diagnose, Location, Severity},
-  lexer::tokora::{Parse as _, Parser},
   parser::graphql::{
-    GraphQL,
     ast::TypeSystemDocument,
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, type_system_document},
+    syntactic::{self, type_system_document},
   },
   validator::{
     Schema, SchemaError, SchemaErrorKind,
@@ -231,15 +228,7 @@ const ALLOWED: &[Allowed] = &[
 
 /// GraphQL's type-system document of `text`, or `None` when GraphQL's parser refuses it.
 fn parsed(text: &str) -> Option<TypeSystemDocument<&str>> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(text)
-  .ok()
+  syntactic::parse(type_system_document, text).ok()
 }
 
 /// An analysis of `text` as the one file `schema.graphqlx` of the `Flat` root package `app`, at

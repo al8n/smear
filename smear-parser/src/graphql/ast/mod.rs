@@ -5,8 +5,20 @@
 //! [`SimpleSpan`](tokora::SimpleSpan). Source-independent carriers are shared at
 //! crate level and specialized here for GraphQL. The productions are rebuilt on
 //! the atom layer, wave by wave.
+//!
+//! # Where a tree lies
+//!
+//! A node that holds a list, or a value behind a pointer, names the allocator `A` that they have their
+//! memory from: [`Global`], the heap of the program, where it is not said. `A` is
+//! the last parameter but for those whose defaults lie in it. So `Document<&str>` is what it always
+//! was, and `Document<&str, &Arena>` lies in an arena, with all that is in it:
+//! [`syntactic::parse_in`](crate::graphql::syntactic::parse_in) gives that one.
+//!
+//! What makes a node from its parts takes a list as it is, so a tree in an arena can be made by hand as
+//! well. What makes a pointer or a list itself, as `From<ListType<_>>` for a type does, is there for the
+//! heap of the program alone.
 
-use std::vec::Vec;
+use std::{alloc::Global, vec::Vec};
 
 pub use argument::*;
 pub use directive::*;
@@ -52,7 +64,7 @@ mod type_system;
 mod value;
 
 /// The default container type used for AST collections (lists, objects).
-pub type DefaultVec<T> = Vec<T>;
+pub type DefaultVec<T, A = Global> = Vec<T, A>;
 
 // What `IntoComponents::into_components` returns for the nodes above: one struct per node, with
 // every field named and public, in the order the node writes them. A pattern needs no type
@@ -113,8 +125,7 @@ pub use crate::{
 /// It is the default container of the selection aliases too, for the same reason and against the
 /// same defect: an inline fragment owns a nested selection set and a field owns an optional one.
 ///
-/// [`Worklist`], [`NestNode`] and [`Absent`] travel with them because they are in
-/// [`Nestable`]'s own signature: the trait hands its children to a [`Worklist`], and its `Node` is
-/// bounded by [`NestNode`], whose two carrier lanes a node without them fills with [`Absent`]. A
-/// trait nobody outside this crate can implement is still one a consumer reads.
-pub use crate::value::{Absent, Leaf, NestNode, Nestable, Nested, Worklist};
+/// [`Children`], [`NestNode`] and [`Absent`] travel with them: the first is in [`Nestable`]'s own
+/// signature, and the others are in that of a value's children. A trait nobody outside this crate can
+/// implement is still one a consumer reads.
+pub use crate::value::{Absent, Children, Leaf, NestNode, Nestable, Nested};

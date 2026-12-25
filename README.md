@@ -65,7 +65,7 @@ absent, it is absent — not partial.
 
 | Draft section | State |
 |---|---|
-| §2 Language | Parsed in full, by two token streams and into two tree shapes. A document that is not GraphQL is refused with a diagnostic, lexer and parser alike and in both dialects: 24 codes in one `smear::syntax` family — `smear::syntax::unterminated-string`, `smear::syntax::unexpected-token`, `smear::syntax::resource-limit` — whichever layer refused, because draft §2 makes both "the document is not GraphQL" and a client cannot act on the difference |
+| §2 Language | Parsed in full, by two token streams and into two tree shapes. A document that is not GraphQL is refused with a diagnostic, lexer and parser alike and in both dialects: 29 codes in one `smear::syntax` family — `smear::syntax::unterminated-string`, `smear::syntax::unexpected-token`, `smear::syntax::resource-limit` — whichever layer refused, because draft §2 makes both "the document is not GraphQL" and a client cannot act on the difference |
 | §3 Type System | Validated inside `Schema::build`: 77 distinct refusals, each with a schema in the test suite that makes it fire |
 | §4 Introspection | The `__`-prefixed meta-schema is injected into every schema, so an introspection *query* is validated like any other document, and a schema can also be *built* from a server's introspection response. Behind `proto` the executor also **answers** `__schema` and `__type`, from the schema itself and without a resolver — graphql-js's full `getIntrospectionQuery` included — and what it answers builds back, through `Schema::from_introspection`, into the schema it describes. The meta-schema is the draft's: `@deprecated` takes a `String!` reason and stands on directive definitions too, `__Directive` answers `isDeprecated` and `deprecationReason`, `__Schema.directives` takes `includeDeprecated`, and every `includeDeprecated` is `Boolean! = false`. The answer is differential-tested against graphql-js 17.1.0's own `introspectionFromSchema` for the same SDL, directive deprecation included — the agreement fixture, GitHub's and GitLab's schemas, and a fixture of defaults — and every difference has to be one of eight recorded ones: (1) the order of `__schema.types`; (2) the built-in scalars nothing references, which smear lists and graphql-js leaves out — a subset of `Int`, `Float` and `ID`; (3) `defaultValue`'s print form, where both print the literal written, smear as `{a: 1}` and graphql-js 17 as `{ a: 1 }` with a block string kept, so two texts that differ are compared as the constant values they spell, numbers and enum values by spelling; (4) a directive's `locations`, in bit order in smear and in declared order in graphql-js; (5) `__schema.directives`, where smear appends the specified ones as `skip`, `include`, … and graphql-js as `include`, `skip`, …; (6) an interface's `possibleTypes`, compared as a set although, for a schema built from SDL, both sides answer it in document order; (7) `__DirectiveLocation`'s `FRAGMENT_VARIABLE_DEFINITION`, which graphql-js 17 lists and the draft's twenty values do not hold; and (8) `VARIABLE_DEFINITION`'s description, which smear keeps as graphql-js 16 worded it. Introspection can also be refused, by §5's opt-in `Rule::NoSchemaIntrospection` |
 | §5 Validation | All 30 executable-document rules. Introspection can be switched off too, by an opt-in policy rule that is not a draft rule: `Rule::NoSchemaIntrospection`, which `RuleSet::ALL` leaves out |
@@ -136,7 +136,7 @@ than "nothing was looking".
 ### A source type you choose — on both halves of the parser
 
 The syntactic doors are generic over the source type: `&str`, `&[u8]`, `bytes::Bytes`,
-`bstr::BStr`, `hipstr::{HipStr, HipByt}`, packvec 0.1's `Vec<u8>` and `Utf8Vec` at any inline
+`bstr::BStr`, `hipstr::{HipStr, HipByt}`, packvec 0.2's `Vec<u8>` and `Utf8Vec` at any inline
 budget, or your own. Pick a `Send + Sync + 'static` one and the AST becomes
 `Send + Sync + 'static` with it, which is what makes parallel schema compilation and batched query
 processing straightforward.
@@ -220,24 +220,9 @@ smear = { version = "0.0.1", features = ["validator"] }
 
 ```rust
 # #[cfg(all(any(feature = "std", feature = "alloc"), feature = "parser", feature = "graphql"))] {
-use smear::{
-  lexer::tokora::{Parse as _, Parser},
-  parser::graphql::{
-    GraphQL,
-    ast::ExecutableDocument,
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document},
-  },
-};
+use smear::parser::graphql::syntactic::{self, executable_document};
 
-let document = Parser::with_parser::<
-  GraphqlLexer<'_, str>,
-  ExecutableDocument<&str>,
-  GraphqlErrors<&str>,
-  _,
-  GraphQL,
->(executable_document)
-.parse_str("query Hero { hero { name } }")
+let document = syntactic::parse(executable_document, "query Hero { hero { name } }")
 .expect("the query parses");
 
 assert_eq!(document.definitions().len(), 1);
@@ -252,25 +237,15 @@ to the caller and are reused across requests — that is what makes the steady s
 ```rust
 # #[cfg(all(any(feature = "std", feature = "alloc"), feature = "validator"))] {
 use smear::{
-  lexer::tokora::{Parse as _, Parser},
-  parser::graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
-  },
+  parser::graphql::syntactic::{self, executable_document, type_system_document},
   validator::{Budget, First, Rule, Schema, Scratch, validate_executable},
 };
 
 let schema = Schema::build(
-  &Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str("type Query { hero: Character } interface Character { name: String! }")
+  &syntactic::parse(
+    type_system_document,
+    "type Query { hero: Character } interface Character { name: String! }",
+  )
   .expect("the SDL parses"),
 )
 .expect("the SDL is a schema");
@@ -278,14 +253,7 @@ let schema = Schema::build(
 let mut scratch = Scratch::new();
 let budget = Budget::default();
 
-let request = Parser::with_parser::<
-  GraphqlLexer<'_, str>,
-  ExecutableDocument<&str>,
-  GraphqlErrors<&str>,
-  _,
-  GraphQL,
->(executable_document)
-.parse_str("{ hero { title } }")
+let request = syntactic::parse(executable_document, "{ hero { title } }")
 .expect("the query parses");
 
 let mut sink = First::new();
@@ -387,7 +355,7 @@ parser cannot exist without it, and a gate that can only ever be on is not a gat
 | `bytes_1` | Support the `bytes::Bytes` source type, from `bytes` 1. Implies no tier | |
 | `bstr_1` | Support the `bstr::BStr` source type, from `bstr` 1. Implies no tier | |
 | `hipstr_0_8` | Support the `hipstr::{HipStr, HipByt}` source types, from `hipstr` 0.8. Implies no tier | |
-| `packvec_0_1` | Support the packvec 0.1 `packvec::{Vec<u8, S>, Utf8Vec<S>}` source types, at any inline budget `S`. Implies no tier | |
+| `packvec_0_2` | Support the packvec 0.2 `packvec::{Vec<u8, S>, Utf8Vec<S>}` source types, at any inline budget `S`. Implies no tier | |
 | `lossless-coverage` | Per-node-kind hit counters for the lossless gates. Implies `rowan_0_17` | |
 | `test-support` | The lossless suites' `test_support` scaffolding, and with `analysis` the analyzer's `test_support`, a hidden door to its model builder, and to analyses of the models it builds, for `smear`'s own tests. Not API | |
 
@@ -399,7 +367,7 @@ No feature but `default` switches a tier on: not a capability (`graphql`, `graph
 
 A tier brings two crates of its own, and "adds no third-party dependency" above is measured against
 them: on a target with pointer-width atomics, `smear-compiler`'s schema layer holds the text it
-shares with `proto` in packvec 0.1, which brings `typenum` 1. With no tier, neither is compiled.
+shares with `proto` in packvec 0.2, which brings `typenum` 1. With no tier, neither is compiled.
 
 The five dependency features carry the major of the crate they enable, and the dependency is named
 the same way, so a second major of one of them can be added beside it. The unversioned names —

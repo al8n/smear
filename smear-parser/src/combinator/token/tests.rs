@@ -1,16 +1,16 @@
-// Punctuator atoms need `PunctuatorToken`, which among the dialect lexers only
-// GraphQL's `SyntacticToken` supplies today, so the punctuator tests drive
-// GraphQL alone. Identifier atoms need `IdentifierToken`, which both dialects
-// supply, so the identifier tests drive GraphQL and GraphQL-like alike. Every
-// atom runs over the full source matrix (`str`, `[u8]`, and `Bytes`).
+// Punctuator and keyword atoms need `PunctuatorToken` and `KeywordToken`, which among the dialect
+// lexers only GraphQL's `SyntacticToken` supplies today, so their tests drive GraphQL alone.
+// Identifier atoms need `IdentifierToken`, which both dialects supply, so the identifier tests
+// drive GraphQL and GraphQL-like alike. Every atom runs over the full source matrix (`str`,
+// `[u8]`, and `Bytes`).
 
 use smear_lexer::tokora::{
-  Emitter, InputRef, Lexer, Parse, Parser, ParserContext, SimpleSpan,
-  emitter::{Fatal, FromUnclosed, Verbose},
-  error::{
-    FullContainer, MissingSyntax, MissingToken, SeparatedError, TooFew, Unclosed, UnexpectedEot,
-    UnexpectedToken,
-  },
+  SimpleSpan,
+  error::{UnexpectedEot, UnexpectedToken},
+};
+use tokora::{
+  Emitter, Failure, Fatal, Halt, Input, Lexer, Limits, PResult, ParserContext, Verbose,
+  parse::parse_with,
 };
 
 use super::{enum_value, ident, try_enum_value, try_ident};
@@ -23,11 +23,8 @@ use smear_lexer::graphql::syntactic::{SyntacticLexer, SyntacticToken};
 #[cfg(feature = "graphqlx")]
 use smear_lexer::graphqlx::syntactic::SyntacticLexer as GxLexer;
 
-/// A test error sink that absorbs every tokora error family (and either dialect's
-/// lexer errors) into a unit. Implementing the full `From` set makes it a
-/// [`FromEmitterError`](smear_lexer::tokora::emitter::FromEmitterError), so both
-/// [`Fatal`] and [`Verbose`] instantiate as complete emitters over it, and the
-/// [`UnexpectedEot`] conversion satisfies the committed atoms' error bound.
+/// An error that keeps nothing: every problem that an atom can meet, a stop, and the lexer errors of
+/// either dialect are the same to it.
 #[derive(Debug)]
 struct TestError;
 
@@ -39,46 +36,14 @@ impl<'a, T, Kind: Clone, S, Lang: ?Sized> From<UnexpectedToken<'a, T, Kind, S, L
   }
 }
 
-impl<'a, T, Kind: Clone, S, Lang: ?Sized> From<SeparatedError<'a, T, Kind, S, Lang>> for TestError {
-  fn from(_: SeparatedError<'a, T, Kind, S, Lang>) -> Self {
-    Self
-  }
-}
-
-impl<'a, Kind: Clone, O, Lang: ?Sized> From<MissingToken<'a, Kind, O, Lang>> for TestError {
-  fn from(_: MissingToken<'a, Kind, O, Lang>) -> Self {
-    Self
-  }
-}
-
-// One `Set`-generic impl covers both end-of-input members of `FromTokenErrors`: the
-// default `&'static str` set and a dispatch driver's `&'static [Kind]` table.
 impl<O, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<O, Lang, Set>> for TestError {
   fn from(_: UnexpectedEot<O, Lang, Set>) -> Self {
     Self
   }
 }
 
-impl<'a, L: Lexer<'a>, Lang: ?Sized> FromUnclosed<'a, L, Lang> for TestError {
-  fn from_unclosed<D>(_: Unclosed<D, L::Span, Lang>) -> Self {
-    Self
-  }
-}
-
-impl<O, Lang: ?Sized> From<MissingSyntax<O, Lang>> for TestError {
-  fn from(_: MissingSyntax<O, Lang>) -> Self {
-    Self
-  }
-}
-
-impl<S, Lang: ?Sized> From<FullContainer<S, Lang>> for TestError {
-  fn from(_: FullContainer<S, Lang>) -> Self {
-    Self
-  }
-}
-
-impl<S, Lang: ?Sized> From<TooFew<S, Lang>> for TestError {
-  fn from(_: TooFew<S, Lang>) -> Self {
+impl<O> From<Halt<O>> for TestError {
+  fn from(_: Halt<O>) -> Self {
     Self
   }
 }
@@ -101,159 +66,76 @@ impl<Char, StateError> From<smear_lexer::graphqlx::error::LexerErrors<Char, Stat
   }
 }
 
-// The drive helpers pin one concrete lexer per source yet stay generic over the
-// emitter, so the same closure runs under a fail-fast [`Fatal`] and a collecting
-// [`Verbose`] context. The closure the callers pass is polymorphic in its
-// `InputRef`, so each helper monomorphises it for its own lexer.
+/// The context of a test: a lexer, an error and an emitter.
+type Cx<'inp, L, Em, E = TestError> = ParserContext<'inp, L, E, Em>;
 
-#[cfg(feature = "graphql")]
-fn drive_str<'inp, O, Em>(
+/// Runs `f` over `input` under `emitter`: a fail-fast [`Fatal`], or a collecting [`Verbose`].
+fn drive<'inp, L, Em, E, O>(
   emitter: Em,
-  f: impl for<'c> FnMut(
-    &mut InputRef<
-      'inp,
-      'c,
-      SyntacticLexer<'inp, str>,
-      ParserContext<'inp, SyntacticLexer<'inp, str>, Em>,
-    >,
-  ) -> Result<O, TestError>,
-  input: &'inp str,
-) -> Result<O, TestError>
+  f: impl FnMut(&mut Input<'inp, Cx<'inp, L, Em, E>>) -> PResult<'inp, O, Cx<'inp, L, Em, E>>,
+  input: &'inp L::Source,
+) -> Result<O, E>
 where
-  Em: Emitter<'inp, SyntacticLexer<'inp, str>, Error = TestError>,
+  L: Lexer<'inp, State: Default, Offset = usize>,
+  E: From<Halt> + 'inp,
+  Em: Emitter<'inp, L, E> + 'inp,
 {
-  let ctx: ParserContext<'inp, SyntacticLexer<'inp, str>, Em> = ParserContext::new(emitter);
-  Parser::with_parser_and_context(f, ctx).parse_str(input)
-}
-
-#[cfg(feature = "graphql")]
-fn drive_slice<'inp, O, Em>(
-  emitter: Em,
-  f: impl for<'c> FnMut(
-    &mut InputRef<
-      'inp,
-      'c,
-      SyntacticLexer<'inp, [u8]>,
-      ParserContext<'inp, SyntacticLexer<'inp, [u8]>, Em>,
-    >,
-  ) -> Result<O, TestError>,
-  input: &'inp [u8],
-) -> Result<O, TestError>
-where
-  Em: Emitter<'inp, SyntacticLexer<'inp, [u8]>, Error = TestError>,
-{
-  let ctx: ParserContext<'inp, SyntacticLexer<'inp, [u8]>, Em> = ParserContext::new(emitter);
-  Parser::with_parser_and_context(f, ctx).parse_slice(input)
-}
-
-#[cfg(all(feature = "graphql", feature = "bytes_1"))]
-fn drive_bytes<'inp, O, Em>(
-  emitter: Em,
-  f: impl for<'c> FnMut(
-    &mut InputRef<
-      'inp,
-      'c,
-      SyntacticLexer<'inp, [u8]>,
-      ParserContext<'inp, SyntacticLexer<'inp, [u8]>, Em>,
-    >,
-  ) -> Result<O, TestError>,
-  input: &'inp ::bytes_1::Bytes,
-) -> Result<O, TestError>
-where
-  Em: Emitter<'inp, SyntacticLexer<'inp, [u8]>, Error = TestError>,
-{
-  let ctx: ParserContext<'inp, SyntacticLexer<'inp, [u8]>, Em> = ParserContext::new(emitter);
-  Parser::with_parser_and_context(f, ctx).parse_bytes(input)
+  parse_with::<Cx<'inp, L, Em, E>, _>(f, input, L::State::default(), emitter, Limits::default())
+    .0
+    .map_err(Failure::into_error)
 }
 
 /// Runs `body` against `src` under `emitter` across every source representation
 /// (`str`, `[u8]`, and `Bytes`), applying `assert` to each `Result`.
-#[cfg(feature = "graphql")]
-macro_rules! drive_all {
-  ($emitter:expr, |$inp:ident| $body:expr, $src:expr, $assert:expr) => {{
-    $assert(drive_str($emitter, |$inp: &mut _| $body, $src));
-    $assert(drive_slice($emitter, |$inp: &mut _| $body, $src.as_bytes()));
-    #[cfg(feature = "bytes_1")]
-    {
-      let owned = ::bytes_1::Bytes::from_static($src.as_bytes());
-      $assert(drive_bytes($emitter, |$inp: &mut _| $body, &owned));
-    }
-  }};
-}
-
-#[cfg(feature = "graphqlx")]
-fn drive_str_gx<'inp, O, Em>(
-  emitter: Em,
-  f: impl for<'c> FnMut(
-    &mut InputRef<'inp, 'c, GxLexer<'inp, str>, ParserContext<'inp, GxLexer<'inp, str>, Em>>,
-  ) -> Result<O, TestError>,
-  input: &'inp str,
-) -> Result<O, TestError>
-where
-  Em: Emitter<'inp, GxLexer<'inp, str>, Error = TestError>,
-{
-  let ctx: ParserContext<'inp, GxLexer<'inp, str>, Em> = ParserContext::new(emitter);
-  Parser::with_parser_and_context(f, ctx).parse_str(input)
-}
-
-#[cfg(feature = "graphqlx")]
-fn drive_slice_gx<'inp, O, Em>(
-  emitter: Em,
-  f: impl for<'c> FnMut(
-    &mut InputRef<'inp, 'c, GxLexer<'inp, [u8]>, ParserContext<'inp, GxLexer<'inp, [u8]>, Em>>,
-  ) -> Result<O, TestError>,
-  input: &'inp [u8],
-) -> Result<O, TestError>
-where
-  Em: Emitter<'inp, GxLexer<'inp, [u8]>, Error = TestError>,
-{
-  let ctx: ParserContext<'inp, GxLexer<'inp, [u8]>, Em> = ParserContext::new(emitter);
-  Parser::with_parser_and_context(f, ctx).parse_slice(input)
-}
-
-#[cfg(all(feature = "graphqlx", feature = "bytes_1"))]
-fn drive_bytes_gx<'inp, O, Em>(
-  emitter: Em,
-  f: impl for<'c> FnMut(
-    &mut InputRef<'inp, 'c, GxLexer<'inp, [u8]>, ParserContext<'inp, GxLexer<'inp, [u8]>, Em>>,
-  ) -> Result<O, TestError>,
-  input: &'inp ::bytes_1::Bytes,
-) -> Result<O, TestError>
-where
-  Em: Emitter<'inp, GxLexer<'inp, [u8]>, Error = TestError>,
-{
-  let ctx: ParserContext<'inp, GxLexer<'inp, [u8]>, Em> = ParserContext::new(emitter);
-  Parser::with_parser_and_context(f, ctx).parse_bytes(input)
-}
-
-/// The GraphQL-like twin of [`drive_all`], routing each source through the
-/// GraphQL-like lexer.
-#[cfg(feature = "graphqlx")]
-macro_rules! drive_all_gx {
-  ($emitter:expr, |$inp:ident| $body:expr, $src:expr, $assert:expr) => {{
-    $assert(drive_str_gx($emitter, |$inp: &mut _| $body, $src));
-    $assert(drive_slice_gx(
+macro_rules! drive_all_of {
+  ($Lexer:ident, $emitter:expr, |$inp:ident| $body:expr, $src:expr, $assert:expr) => {{
+    $assert(drive::<$Lexer<'_, str>, _, _, _>(
       $emitter,
-      |$inp: &mut _| $body,
+      |$inp| $body,
+      $src,
+    ));
+    $assert(drive::<$Lexer<'_, [u8]>, _, _, _>(
+      $emitter,
+      |$inp| $body,
       $src.as_bytes(),
     ));
     #[cfg(feature = "bytes_1")]
     {
       let owned = ::bytes_1::Bytes::from_static($src.as_bytes());
-      $assert(drive_bytes_gx($emitter, |$inp: &mut _| $body, &owned));
+      $assert(drive::<$Lexer<'_, [u8]>, _, _, _>(
+        $emitter,
+        |$inp| $body,
+        &owned,
+      ));
     }
   }};
+}
+
+/// [`drive_all_of`] through the GraphQL lexer.
+#[cfg(feature = "graphql")]
+macro_rules! drive_all {
+  ($($arguments:tt)*) => {
+    drive_all_of!(SyntacticLexer, $($arguments)*)
+  };
+}
+
+/// [`drive_all_of`] through the GraphQL-like lexer.
+#[cfg(feature = "graphqlx")]
+macro_rules! drive_all_gx {
+  ($($arguments:tt)*) => {
+    drive_all_of!(GxLexer, $($arguments)*)
+  };
 }
 
 #[cfg(feature = "graphql")]
 #[test]
 fn at_commits_on_at() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let at = at(inp)?;
       assert_eq!(at.span(), &SimpleSpan::new(0, 1));
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "@",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -263,12 +145,12 @@ fn at_commits_on_at() {
 #[cfg(feature = "graphql")]
 #[test]
 fn at_errors_on_colon() {
-  drive_all!(
-    Fatal::<TestError>::new(),
-    |inp| at(inp).map(|_| ()),
-    ":",
-    |out: Result<(), TestError>| assert!(out.is_err())
-  );
+  drive_all!(Fatal, |inp| at(inp).map(|_| ()), ":", |out: Result<
+    (),
+    TestError,
+  >| assert!(
+    out.is_err()
+  ));
   drive_all!(
     Verbose::<TestError>::new(),
     |inp| at(inp).map(|_| ()),
@@ -281,7 +163,7 @@ fn at_errors_on_colon() {
 #[test]
 fn try_at_declines_on_colon_and_leaves_colon() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let declined = try_at(inp)?.is_decline();
       // The `:` is untouched, so the committed `colon` atom pulls it straight off;
@@ -289,7 +171,7 @@ fn try_at_declines_on_colon_and_leaves_colon() {
       // nothing.
       let col = colon(inp)?;
       assert_eq!(col.span(), &SimpleSpan::new(0, 1));
-      Ok::<_, TestError>(declined)
+      Ok(declined)
     },
     ":",
     |out: Result<bool, TestError>| assert!(matches!(out, Ok(true)))
@@ -300,11 +182,11 @@ fn try_at_declines_on_colon_and_leaves_colon() {
 #[test]
 fn spread_commits_on_spread() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let spread = spread(inp)?;
       assert_eq!(spread.span(), &SimpleSpan::new(0, 3));
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "...",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -314,12 +196,12 @@ fn spread_commits_on_spread() {
 #[cfg(feature = "graphql")]
 #[test]
 fn spread_errors_on_partial_spread() {
-  drive_all!(
-    Fatal::<TestError>::new(),
-    |inp| spread(inp).map(|_| ()),
-    "..",
-    |out: Result<(), TestError>| assert!(out.is_err())
-  );
+  drive_all!(Fatal, |inp| spread(inp).map(|_| ()), "..", |out: Result<
+    (),
+    TestError,
+  >| assert!(
+    out.is_err()
+  ));
   drive_all!(
     Verbose::<TestError>::new(),
     |inp| spread(inp).map(|_| ()),
@@ -342,12 +224,12 @@ fn as_bytes<S: AsRef<[u8]>>(slice: &S) -> &[u8] {
 #[test]
 fn ident_commits_on_hello() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let id = ident(inp)?;
       assert_eq!(as_bytes(id.source_ref()), b"hello");
       assert_eq!(id.span(), SimpleSpan::new(0, 5));
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "hello",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -358,14 +240,14 @@ fn ident_commits_on_hello() {
 #[test]
 fn try_ident_accepts_hello() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let attempt = try_ident(inp)?;
       assert!(attempt.is_accept());
       let id = attempt.unwrap_accept();
       assert_eq!(as_bytes(id.source_ref()), b"hello");
       assert_eq!(id.span(), SimpleSpan::new(0, 5));
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "hello",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -376,11 +258,11 @@ fn try_ident_accepts_hello() {
 #[test]
 fn try_ident_declines_on_lbrace_and_leaves_it() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let declined = try_ident(inp)?.is_decline();
       let lbrace_parsed = lbrace(inp).map(|_| ()).is_ok();
-      Ok::<_, TestError>((declined, lbrace_parsed))
+      Ok((declined, lbrace_parsed))
     },
     "{",
     |out: Result<(bool, bool), TestError>| assert!(matches!(out, Ok((true, true))))
@@ -390,12 +272,12 @@ fn try_ident_declines_on_lbrace_and_leaves_it() {
 #[cfg(feature = "graphql")]
 #[test]
 fn ident_errors_on_lbrace() {
-  drive_all!(
-    Fatal::<TestError>::new(),
-    |inp| ident(inp).map(|_| ()),
-    "{",
-    |out: Result<(), TestError>| assert!(out.is_err())
-  );
+  drive_all!(Fatal, |inp| ident(inp).map(|_| ()), "{", |out: Result<
+    (),
+    TestError,
+  >| assert!(
+    out.is_err()
+  ));
   drive_all!(
     Verbose::<TestError>::new(),
     |inp| ident(inp).map(|_| ()),
@@ -407,12 +289,12 @@ fn ident_errors_on_lbrace() {
 #[cfg(feature = "graphql")]
 #[test]
 fn ident_errors_on_empty_input() {
-  drive_all!(
-    Fatal::<TestError>::new(),
-    |inp| ident(inp).map(|_| ()),
-    "",
-    |out: Result<(), TestError>| assert!(out.is_err())
-  );
+  drive_all!(Fatal, |inp| ident(inp).map(|_| ()), "", |out: Result<
+    (),
+    TestError,
+  >| assert!(
+    out.is_err()
+  ));
   drive_all!(
     Verbose::<TestError>::new(),
     |inp| ident(inp).map(|_| ()),
@@ -425,8 +307,8 @@ fn ident_errors_on_empty_input() {
 #[test]
 fn try_ident_declines_on_empty_input() {
   drive_all!(
-    Fatal::<TestError>::new(),
-    |inp| Ok::<_, TestError>(try_ident(inp)?.is_decline()),
+    Fatal,
+    |inp| Ok(try_ident(inp)?.is_decline()),
     "",
     |out: Result<bool, TestError>| assert!(matches!(out, Ok(true)))
   );
@@ -436,12 +318,12 @@ fn try_ident_declines_on_empty_input() {
 #[test]
 fn ident_commits_on_hello_graphqlx() {
   drive_all_gx!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let id = ident(inp)?;
       assert_eq!(as_bytes(id.source_ref()), b"hello");
       assert_eq!(id.span(), SimpleSpan::new(0, 5));
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "hello",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -452,14 +334,14 @@ fn ident_commits_on_hello_graphqlx() {
 #[test]
 fn try_ident_accepts_hello_graphqlx() {
   drive_all_gx!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let attempt = try_ident(inp)?;
       assert!(attempt.is_accept());
       let id = attempt.unwrap_accept();
       assert_eq!(as_bytes(id.source_ref()), b"hello");
       assert_eq!(id.span(), SimpleSpan::new(0, 5));
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "hello",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -472,11 +354,11 @@ fn try_ident_declines_on_lbrace_and_leaves_it_graphqlx() {
   // GraphQL-like tokens do not carry `PunctuatorToken`, so the leftover check
   // pulls the untouched brace straight off the input instead of a punct atom.
   drive_all_gx!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let declined = try_ident(inp)?.is_decline();
       let brace_present = inp.next()?.is_some();
-      Ok::<_, TestError>((declined, brace_present))
+      Ok((declined, brace_present))
     },
     "{",
     |out: Result<(bool, bool), TestError>| assert!(matches!(out, Ok((true, true))))
@@ -486,12 +368,12 @@ fn try_ident_declines_on_lbrace_and_leaves_it_graphqlx() {
 #[cfg(feature = "graphqlx")]
 #[test]
 fn ident_errors_on_lbrace_graphqlx() {
-  drive_all_gx!(
-    Fatal::<TestError>::new(),
-    |inp| ident(inp).map(|_| ()),
-    "{",
-    |out: Result<(), TestError>| assert!(out.is_err())
-  );
+  drive_all_gx!(Fatal, |inp| ident(inp).map(|_| ()), "{", |out: Result<
+    (),
+    TestError,
+  >| assert!(
+    out.is_err()
+  ));
   drive_all_gx!(
     Verbose::<TestError>::new(),
     |inp| ident(inp).map(|_| ()),
@@ -503,12 +385,12 @@ fn ident_errors_on_lbrace_graphqlx() {
 #[cfg(feature = "graphqlx")]
 #[test]
 fn ident_errors_on_empty_input_graphqlx() {
-  drive_all_gx!(
-    Fatal::<TestError>::new(),
-    |inp| ident(inp).map(|_| ()),
-    "",
-    |out: Result<(), TestError>| assert!(out.is_err())
-  );
+  drive_all_gx!(Fatal, |inp| ident(inp).map(|_| ()), "", |out: Result<
+    (),
+    TestError,
+  >| assert!(
+    out.is_err()
+  ));
   drive_all_gx!(
     Verbose::<TestError>::new(),
     |inp| ident(inp).map(|_| ()),
@@ -521,8 +403,8 @@ fn ident_errors_on_empty_input_graphqlx() {
 #[test]
 fn try_ident_declines_on_empty_input_graphqlx() {
   drive_all_gx!(
-    Fatal::<TestError>::new(),
-    |inp| Ok::<_, TestError>(try_ident(inp)?.is_decline()),
+    Fatal,
+    |inp| Ok(try_ident(inp)?.is_decline()),
     "",
     |out: Result<bool, TestError>| assert!(matches!(out, Ok(true)))
   );
@@ -538,12 +420,12 @@ fn try_ident_declines_on_empty_input_graphqlx() {
 #[test]
 fn enum_value_commits_on_hello() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let id = enum_value(inp)?;
       assert_eq!(as_bytes(id.source_ref()), b"hello");
       assert_eq!(id.span(), SimpleSpan::new(0, 5));
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "hello",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -557,12 +439,12 @@ fn enum_value_commits_on_soft_keywords() {
   // `Name` besides the three `enum_value` excludes, so both parse here.
   for word in ["enum", "type"] {
     drive_all!(
-      Fatal::<TestError>::new(),
+      Fatal,
       |inp| {
         let id = enum_value(inp)?;
         assert_eq!(as_bytes(id.source_ref()), word.as_bytes());
         assert_eq!(id.span(), SimpleSpan::new(0, word.len()));
-        Ok::<_, TestError>(())
+        Ok(())
       },
       word,
       |out: Result<(), TestError>| assert!(out.is_ok(), "{word} should parse as a Name")
@@ -575,7 +457,7 @@ fn enum_value_commits_on_soft_keywords() {
 fn enum_value_errors_on_reserved_words() {
   for word in ["true", "false", "null"] {
     drive_all!(
-      Fatal::<TestError>::new(),
+      Fatal,
       |inp| enum_value(inp).map(|_| ()),
       word,
       |out: Result<(), TestError>| assert!(out.is_err(), "{word} should be rejected")
@@ -593,7 +475,7 @@ fn enum_value_errors_on_reserved_words() {
 #[test]
 fn enum_value_errors_on_lbrace() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| enum_value(inp).map(|_| ()),
     "{",
     |out: Result<(), TestError>| assert!(out.is_err())
@@ -610,7 +492,7 @@ fn enum_value_errors_on_lbrace() {
 #[test]
 fn enum_value_errors_on_empty_input() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| enum_value(inp).map(|_| ()),
     "",
     |out: Result<(), TestError>| assert!(out.is_err())
@@ -623,13 +505,9 @@ fn enum_value_errors_on_empty_input() {
   );
 }
 
-/// A test error that keeps an [`UnexpectedToken`]'s span, unlike [`TestError`]
-/// (which absorbs every error family into a unit, so it cannot answer
-/// "where"). Scoped to [`enum_value_errors_carry_the_reserved_words_span`],
-/// the one test that needs to inspect a rejected span directly; the other
-/// conversions this sink carries exist only to complete the emitter's `From`
-/// set (as [`TestError`]'s do) and are unreachable for the well-formed,
-/// single-token inputs that test drives.
+/// A test error that keeps an [`UnexpectedToken`]'s span, unlike [`TestError`], which cannot answer
+/// "where". The other conversions are there because an atom asks for them, and the single-token
+/// inputs of [`enum_value_errors_carry_the_reserved_words_span`] never reach them.
 #[cfg(feature = "graphql")]
 #[derive(Debug)]
 struct SpanOnly(SimpleSpan);
@@ -644,20 +522,6 @@ impl<'a, T, Kind: Clone, Lang: ?Sized> From<UnexpectedToken<'a, T, Kind, SimpleS
 }
 
 #[cfg(feature = "graphql")]
-impl<'a, T, Kind: Clone, S, Lang: ?Sized> From<SeparatedError<'a, T, Kind, S, Lang>> for SpanOnly {
-  fn from(_: SeparatedError<'a, T, Kind, S, Lang>) -> Self {
-    unreachable!("enum_value span tests never drive a separated combinator")
-  }
-}
-
-#[cfg(feature = "graphql")]
-impl<'a, Kind: Clone, O, Lang: ?Sized> From<MissingToken<'a, Kind, O, Lang>> for SpanOnly {
-  fn from(_: MissingToken<'a, Kind, O, Lang>) -> Self {
-    unreachable!("enum_value span tests never report a missing token")
-  }
-}
-
-#[cfg(feature = "graphql")]
 impl<O, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<O, Lang, Set>> for SpanOnly {
   fn from(_: UnexpectedEot<O, Lang, Set>) -> Self {
     unreachable!("enum_value span tests never run past end of input")
@@ -665,30 +529,9 @@ impl<O, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<O, Lang, Set>> fo
 }
 
 #[cfg(feature = "graphql")]
-impl<'a, L: Lexer<'a>, Lang: ?Sized> FromUnclosed<'a, L, Lang> for SpanOnly {
-  fn from_unclosed<D>(_: Unclosed<D, L::Span, Lang>) -> Self {
-    unreachable!("enum_value span tests never open a delimiter")
-  }
-}
-
-#[cfg(feature = "graphql")]
-impl<O, Lang: ?Sized> From<MissingSyntax<O, Lang>> for SpanOnly {
-  fn from(_: MissingSyntax<O, Lang>) -> Self {
-    unreachable!("enum_value span tests never report missing syntax")
-  }
-}
-
-#[cfg(feature = "graphql")]
-impl<S, Lang: ?Sized> From<FullContainer<S, Lang>> for SpanOnly {
-  fn from(_: FullContainer<S, Lang>) -> Self {
-    unreachable!("enum_value span tests never fill a container")
-  }
-}
-
-#[cfg(feature = "graphql")]
-impl<S, Lang: ?Sized> From<TooFew<S, Lang>> for SpanOnly {
-  fn from(_: TooFew<S, Lang>) -> Self {
-    unreachable!("enum_value span tests never underfill a repetition")
+impl<O> From<Halt<O>> for SpanOnly {
+  fn from(_: Halt<O>) -> Self {
+    unreachable!("enum_value span tests never stop a parse")
   }
 }
 
@@ -701,31 +544,12 @@ impl<Char, StateError> From<smear_lexer::graphql::error::LexerErrors<Char, State
   }
 }
 
-/// The [`drive_str`] twin over [`SpanOnly`], pinning the closure's `InputRef`
-/// shape so [`enum_value`] monomorphises against the span-keeping sink.
-#[cfg(feature = "graphql")]
-fn drive_str_span_only<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut InputRef<
-      'inp,
-      'c,
-      SyntacticLexer<'inp, str>,
-      ParserContext<'inp, SyntacticLexer<'inp, str>, Fatal<SpanOnly>>,
-    >,
-  ) -> Result<O, SpanOnly>,
-  input: &'inp str,
-) -> Result<O, SpanOnly> {
-  let ctx: ParserContext<'inp, SyntacticLexer<'inp, str>, Fatal<SpanOnly>> =
-    ParserContext::new(Fatal::new());
-  Parser::with_parser_and_context(f, ctx).parse_str(input)
-}
-
 /// Runs [`enum_value`] over `src` under the GraphQL lexer with [`SpanOnly`] as
 /// the error sink, returning the rejected span. Panics if `enum_value` accepts
 /// `src`; every caller passes one of the three excluded spellings.
 #[cfg(feature = "graphql")]
 fn enum_value_rejection_span(src: &str) -> SimpleSpan {
-  match drive_str_span_only(|inp: &mut _| enum_value(inp).map(|_| ()), src) {
+  match drive::<SyntacticLexer<'_, str>, _, _, _>(Fatal, |inp| enum_value(inp).map(|_| ()), src) {
     Err(SpanOnly(span)) => span,
     Ok(()) => panic!("enum_value accepted the reserved word `{src}`"),
   }
@@ -743,14 +567,14 @@ fn enum_value_errors_carry_the_reserved_words_span() {
 #[test]
 fn try_enum_value_accepts_hello() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let attempt = try_enum_value(inp)?;
       assert!(attempt.is_accept());
       let id = attempt.unwrap_accept();
       assert_eq!(as_bytes(id.source_ref()), b"hello");
       assert_eq!(id.span(), SimpleSpan::new(0, 5));
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "hello",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -762,13 +586,13 @@ fn try_enum_value_accepts_hello() {
 fn try_enum_value_accepts_soft_keywords() {
   for word in ["enum", "type"] {
     drive_all!(
-      Fatal::<TestError>::new(),
+      Fatal,
       |inp| {
         let attempt = try_enum_value(inp)?;
         assert!(attempt.is_accept());
         let id = attempt.unwrap_accept();
         assert_eq!(as_bytes(id.source_ref()), word.as_bytes());
-        Ok::<_, TestError>(())
+        Ok(())
       },
       word,
       |out: Result<(), TestError>| assert!(out.is_ok(), "{word} should parse as a Name")
@@ -781,14 +605,14 @@ fn try_enum_value_accepts_soft_keywords() {
 fn try_enum_value_declines_on_reserved_words_and_leaves_them() {
   for word in ["true", "false", "null"] {
     drive_all!(
-      Fatal::<TestError>::new(),
+      Fatal,
       |inp| {
         let declined = try_enum_value(inp)?.is_decline();
         // The reserved word is untouched, so a plain `ident` parse (which has
         // no exclusion of its own) picks it straight back up.
         let leftover = ident(inp)?;
         assert_eq!(as_bytes(leftover.source_ref()), word.as_bytes());
-        Ok::<_, TestError>(declined)
+        Ok(declined)
       },
       word,
       |out: Result<bool, TestError>| assert!(matches!(out, Ok(true)), "{word} should decline")
@@ -800,11 +624,11 @@ fn try_enum_value_declines_on_reserved_words_and_leaves_them() {
 #[test]
 fn try_enum_value_declines_on_lbrace_and_leaves_it() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let declined = try_enum_value(inp)?.is_decline();
       let brace_present = inp.next()?.is_some();
-      Ok::<_, TestError>((declined, brace_present))
+      Ok((declined, brace_present))
     },
     "{",
     |out: Result<(bool, bool), TestError>| assert!(matches!(out, Ok((true, true))))
@@ -815,8 +639,8 @@ fn try_enum_value_declines_on_lbrace_and_leaves_it() {
 #[test]
 fn try_enum_value_declines_on_empty_input() {
   drive_all!(
-    Fatal::<TestError>::new(),
-    |inp| Ok::<_, TestError>(try_enum_value(inp)?.is_decline()),
+    Fatal,
+    |inp| Ok(try_enum_value(inp)?.is_decline()),
     "",
     |out: Result<bool, TestError>| assert!(matches!(out, Ok(true)))
   );
@@ -830,12 +654,12 @@ fn try_enum_value_declines_on_empty_input() {
 #[test]
 fn enum_value_commits_on_hello_graphqlx() {
   drive_all_gx!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let id = enum_value(inp)?;
       assert_eq!(as_bytes(id.source_ref()), b"hello");
       assert_eq!(id.span(), SimpleSpan::new(0, 5));
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "hello",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -847,7 +671,7 @@ fn enum_value_commits_on_hello_graphqlx() {
 fn enum_value_errors_on_reserved_words_graphqlx() {
   for word in ["true", "false", "null"] {
     drive_all_gx!(
-      Fatal::<TestError>::new(),
+      Fatal,
       |inp| enum_value(inp).map(|_| ()),
       word,
       |out: Result<(), TestError>| assert!(out.is_err(), "{word} should be rejected")
@@ -865,7 +689,7 @@ fn enum_value_errors_on_reserved_words_graphqlx() {
 #[test]
 fn enum_value_errors_on_lbrace_graphqlx() {
   drive_all_gx!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| enum_value(inp).map(|_| ()),
     "{",
     |out: Result<(), TestError>| assert!(out.is_err())
@@ -882,7 +706,7 @@ fn enum_value_errors_on_lbrace_graphqlx() {
 #[test]
 fn enum_value_errors_on_empty_input_graphqlx() {
   drive_all_gx!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| enum_value(inp).map(|_| ()),
     "",
     |out: Result<(), TestError>| assert!(out.is_err())
@@ -899,14 +723,14 @@ fn enum_value_errors_on_empty_input_graphqlx() {
 #[test]
 fn try_enum_value_accepts_hello_graphqlx() {
   drive_all_gx!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let attempt = try_enum_value(inp)?;
       assert!(attempt.is_accept());
       let id = attempt.unwrap_accept();
       assert_eq!(as_bytes(id.source_ref()), b"hello");
       assert_eq!(id.span(), SimpleSpan::new(0, 5));
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "hello",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -918,12 +742,12 @@ fn try_enum_value_accepts_hello_graphqlx() {
 fn try_enum_value_declines_on_reserved_words_and_leaves_them_graphqlx() {
   for word in ["true", "false", "null"] {
     drive_all_gx!(
-      Fatal::<TestError>::new(),
+      Fatal,
       |inp| {
         let declined = try_enum_value(inp)?.is_decline();
         let leftover = ident(inp)?;
         assert_eq!(as_bytes(leftover.source_ref()), word.as_bytes());
-        Ok::<_, TestError>(declined)
+        Ok(declined)
       },
       word,
       |out: Result<bool, TestError>| assert!(matches!(out, Ok(true)), "{word} should decline")
@@ -935,11 +759,11 @@ fn try_enum_value_declines_on_reserved_words_and_leaves_them_graphqlx() {
 #[test]
 fn try_enum_value_declines_on_lbrace_and_leaves_it_graphqlx() {
   drive_all_gx!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let declined = try_enum_value(inp)?.is_decline();
       let brace_present = inp.next()?.is_some();
-      Ok::<_, TestError>((declined, brace_present))
+      Ok((declined, brace_present))
     },
     "{",
     |out: Result<(bool, bool), TestError>| assert!(matches!(out, Ok((true, true))))
@@ -950,20 +774,15 @@ fn try_enum_value_declines_on_lbrace_and_leaves_it_graphqlx() {
 #[test]
 fn try_enum_value_declines_on_empty_input_graphqlx() {
   drive_all_gx!(
-    Fatal::<TestError>::new(),
-    |inp| Ok::<_, TestError>(try_enum_value(inp)?.is_decline()),
+    Fatal,
+    |inp| Ok(try_enum_value(inp)?.is_decline()),
     "",
     |out: Result<bool, TestError>| assert!(matches!(out, Ok(true)))
   );
 }
 
-// Keyword atoms need `KeywordToken`, which among the dialect lexers only
-// GraphQL's `SyntacticToken` supplies today, so the keyword tests drive GraphQL
-// alone. Every test runs over the full source matrix (`str`, `[u8]`, and
-// `Bytes`) via `drive_all!`, which exercises keyword equivalence over byte
-// sources as well as `str`. Accept paths assert the matched keyword's span and,
-// for the untyped atoms, the identifier text carried by the token; error paths
-// run under both emitter modes.
+// Keyword atoms: accept paths assert the matched keyword's span and, for the untyped atoms, the
+// identifier text carried by the token; error paths run under both emitter modes.
 
 /// Reads the identifier text out of a keyword atom's token payload, so accept
 /// paths can assert the matched slice across every source representation.
@@ -979,12 +798,12 @@ fn keyword_text<S: AsRef<[u8]>>(kw: &SyntacticToken<S>) -> &[u8] {
 #[test]
 fn keyword_exact_commits_on_on() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let kw = keyword_exact(inp, "on")?;
       assert_eq!(kw.span(), SimpleSpan::new(0, 2));
       assert_eq!(keyword_text(kw.source_ref()), b"on");
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "on",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -995,7 +814,7 @@ fn keyword_exact_commits_on_on() {
 #[test]
 fn keyword_exact_errors_on_wrong_keyword() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| keyword_exact(inp, "on").map(|_| ()),
     "type",
     |out: Result<(), TestError>| assert!(out.is_err())
@@ -1014,7 +833,7 @@ fn keyword_exact_errors_on_non_keyword() {
   // A brace is not a keyword, so `keyword()` yields `None` and the committed
   // atom reports an unexpected token rather than a keyword mismatch.
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| keyword_exact(inp, "on").map(|_| ()),
     "{",
     |out: Result<(), TestError>| assert!(out.is_err())
@@ -1031,7 +850,7 @@ fn keyword_exact_errors_on_non_keyword() {
 #[test]
 fn keyword_exact_errors_on_empty_input() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| keyword_exact(inp, "on").map(|_| ()),
     "",
     |out: Result<(), TestError>| assert!(out.is_err())
@@ -1044,18 +863,61 @@ fn keyword_exact_errors_on_empty_input() {
   );
 }
 
+/// What an atom refuses stays where it stands, so whoever recovers finds it there: a mark, a reserved
+/// word, and another keyword.
+#[cfg(feature = "graphql")]
+#[test]
+fn a_committed_atom_leaves_the_token_that_it_refuses() {
+  drive_all!(
+    Fatal,
+    |inp| {
+      let refused = ident(inp).is_err();
+      Ok((refused, inp.next()?.map(|token| token.span)))
+    },
+    "{",
+    |out: Result<(bool, Option<SimpleSpan>), TestError>| assert!(matches!(
+      out,
+      Ok((true, Some(span))) if span == SimpleSpan::new(0, 1)
+    ))
+  );
+  drive_all!(
+    Fatal,
+    |inp| {
+      let refused = enum_value(inp).is_err();
+      Ok((refused, inp.next()?.map(|token| token.span)))
+    },
+    "true",
+    |out: Result<(bool, Option<SimpleSpan>), TestError>| assert!(matches!(
+      out,
+      Ok((true, Some(span))) if span == SimpleSpan::new(0, 4)
+    ))
+  );
+  drive_all!(
+    Fatal,
+    |inp| {
+      let refused = keyword_exact(inp, "on").is_err();
+      Ok((refused, inp.next()?.map(|token| token.span)))
+    },
+    "type",
+    |out: Result<(bool, Option<SimpleSpan>), TestError>| assert!(matches!(
+      out,
+      Ok((true, Some(span))) if span == SimpleSpan::new(0, 4)
+    ))
+  );
+}
+
 #[cfg(feature = "graphql")]
 #[test]
 fn try_keyword_exact_accepts_on() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let attempt = try_keyword_exact(inp, "on")?;
       assert!(attempt.is_accept());
       let kw = attempt.unwrap_accept();
       assert_eq!(kw.span(), SimpleSpan::new(0, 2));
       assert_eq!(keyword_text(kw.source_ref()), b"on");
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "on",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -1066,7 +928,7 @@ fn try_keyword_exact_accepts_on() {
 #[test]
 fn try_keyword_exact_declines_on_type_and_leaves_it() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let declined = try_keyword_exact(inp, "on")?.is_decline();
       // The declined `type` keyword is untouched, so the committed atom pulls it
@@ -1075,7 +937,7 @@ fn try_keyword_exact_declines_on_type_and_leaves_it() {
       let leftover = keyword_exact(inp, "type")?;
       assert_eq!(leftover.span(), SimpleSpan::new(0, 4));
       assert_eq!(keyword_text(leftover.source_ref()), b"type");
-      Ok::<_, TestError>(declined)
+      Ok(declined)
     },
     "type",
     |out: Result<bool, TestError>| assert!(matches!(out, Ok(true)))
@@ -1086,8 +948,8 @@ fn try_keyword_exact_declines_on_type_and_leaves_it() {
 #[test]
 fn try_keyword_exact_declines_on_empty_input() {
   drive_all!(
-    Fatal::<TestError>::new(),
-    |inp| Ok::<_, TestError>(try_keyword_exact(inp, "on")?.is_decline()),
+    Fatal,
+    |inp| Ok(try_keyword_exact(inp, "on")?.is_decline()),
     "",
     |out: Result<bool, TestError>| assert!(matches!(out, Ok(true)))
   );
@@ -1106,11 +968,11 @@ typed_keyword_atom!(
 #[test]
 fn kw_on_commits_on_on() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let on = kw_on(inp)?;
       assert_eq!(on.span(), &SimpleSpan::new(0, 2));
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "on",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -1121,7 +983,7 @@ fn kw_on_commits_on_on() {
 #[test]
 fn kw_on_errors_on_wrong_keyword() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| kw_on(inp).map(|_| ()),
     "type",
     |out: Result<(), TestError>| assert!(out.is_err())
@@ -1137,12 +999,12 @@ fn kw_on_errors_on_wrong_keyword() {
 #[cfg(feature = "graphql")]
 #[test]
 fn kw_on_errors_on_empty_input() {
-  drive_all!(
-    Fatal::<TestError>::new(),
-    |inp| kw_on(inp).map(|_| ()),
-    "",
-    |out: Result<(), TestError>| assert!(out.is_err())
-  );
+  drive_all!(Fatal, |inp| kw_on(inp).map(|_| ()), "", |out: Result<
+    (),
+    TestError,
+  >| assert!(
+    out.is_err()
+  ));
   drive_all!(
     Verbose::<TestError>::new(),
     |inp| kw_on(inp).map(|_| ()),
@@ -1155,12 +1017,12 @@ fn kw_on_errors_on_empty_input() {
 #[test]
 fn try_kw_on_accepts_on() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let attempt = try_kw_on(inp)?;
       assert!(attempt.is_accept());
       assert_eq!(attempt.unwrap_accept().span(), &SimpleSpan::new(0, 2));
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "on",
     |out: Result<(), TestError>| assert!(out.is_ok())
@@ -1171,14 +1033,14 @@ fn try_kw_on_accepts_on() {
 #[test]
 fn try_kw_on_declines_on_type_and_leaves_it() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let declined = try_kw_on(inp)?.is_decline();
       // The untouched `type` keyword is accepted by its own typed declining atom,
       // asserting the leftover's type rather than mere presence.
       let leftover = try_kw_type(inp)?;
       let accepted_type = leftover.is_accept();
-      Ok::<_, TestError>((declined, accepted_type))
+      Ok((declined, accepted_type))
     },
     "type",
     |out: Result<(bool, bool), TestError>| assert!(matches!(out, Ok((true, true))))
@@ -1189,11 +1051,11 @@ fn try_kw_on_declines_on_type_and_leaves_it() {
 #[test]
 fn kw_type_commits_on_type() {
   drive_all!(
-    Fatal::<TestError>::new(),
+    Fatal,
     |inp| {
       let ty = kw_type(inp)?;
       assert_eq!(ty.span(), &SimpleSpan::new(0, 4));
-      Ok::<_, TestError>(())
+      Ok(())
     },
     "type",
     |out: Result<(), TestError>| assert!(out.is_ok())

@@ -19,30 +19,78 @@
 
 use std::{fs, path::PathBuf};
 
-use tokora::lexer::Lexer as _;
+use smear::lexer::Tokens;
+use tokora::lexer::Lexed;
+
+/// A token of one of the four lexers over a text, as a golden file has it.
+trait Rendered: core::fmt::Debug {
+  /// The block string that the token is, if its value is not its text.
+  fn complex_block(&self) -> Option<&LitComplexBlockStr<&str>>;
+
+  /// Its `Debug`, and for such a block string also what the literal answers of its lines.
+  fn rendered(&self) -> String {
+    let mut out = format!("{self:?}");
+    if let Some(lit) = self.complex_block() {
+      let end = " }))";
+      assert!(out.ends_with(end), "{out}");
+      out.truncate(out.len() - end.len());
+      out.push_str(&format!(
+        ", num_escaped_triple_quotes: {}, has_cr_terminators: {}, leading_blank_lines: {}, \
+         trailing_blank_lines: {}, common_indent: {}, total_lines: {}, required_capacity: {}{end}",
+        lit.num_escaped_triple_quotes(),
+        lit.has_cr_terminators(),
+        lit.leading_blank_lines(),
+        lit.trailing_blank_lines(),
+        lit.common_indent(),
+        lit.total_lines(),
+        lit.required_capacity(),
+      ));
+    }
+    out
+  }
+}
+
+macro_rules! rendered {
+  ($($token:ty),* $(,)?) => {$(
+    impl Rendered for $token {
+      fn complex_block(&self) -> Option<&LitComplexBlockStr<&str>> {
+        match self {
+          Self::LitBlockStr(LitBlockStr::Complex(lit)) => Some(lit),
+          _ => None,
+        }
+      }
+    }
+  )*};
+}
+
+#[cfg(feature = "graphql")]
+rendered!(
+  smear::lexer::graphql::syntactic::SyntacticToken<&str>,
+  smear::lexer::graphql::lossless::LosslessToken<&str>,
+);
+
+#[cfg(feature = "graphqlx")]
+rendered!(
+  smear::lexer::graphqlx::syntactic::SyntacticToken<&str>,
+  smear::lexer::graphqlx::lossless::LosslessToken<&str>,
+);
 
 /// Render a lexer's full stream to a stable, diffable string.
 ///
-/// `Ok`  → `OK  <start>..<end>  <Debug of token>`
-/// `Err` → `ERR <Debug of errors>`  (the error value carries its own span)
+/// a token   → `OK  <start>..<end>  <the token, as `Rendered` has it>`
+/// a refusal → `ERR <Debug of errors>`  (the error value carries its own span)
 macro_rules! render_stream {
-  ($lexer:expr) => {{
-    let mut lex = $lexer;
+  ($tokens:expr) => {{
     let mut out = String::new();
-    while let Some(item) = lex.lex() {
-      match item {
-        Ok(tok) => {
-          let span = lex.span();
-          out.push_str(&format!(
-            "OK  {}..{}  {:?}\n",
-            span.start(),
-            span.end(),
-            tok
-          ));
-        }
-        Err(errs) => {
-          out.push_str(&format!("ERR {:?}\n", errs));
-        }
+    for item in $tokens {
+      match item.data {
+        Lexed::Token(tok) => out.push_str(&format!(
+          "OK  {}..{}  {}\n",
+          item.span.start(),
+          item.span.end(),
+          tok.rendered()
+        )),
+        Lexed::Error(errs) => out.push_str(&format!("ERR {:?}\n", errs)),
       }
     }
     out
@@ -241,140 +289,45 @@ fn graphql_syntactic_simd_oracle() {
   use smear::lexer::graphql::syntactic::SyntacticLexer;
   let mut mismatches = Vec::new();
   for (name, src) in CORPUS.iter().chain(MALFORMED).chain(EDGES) {
-    let rendered = render_stream!(SyntacticLexer::<str>::new(src));
+    let rendered = render_stream!(Tokens::<SyntacticLexer<'_>>::new(src));
     check("graphql-syntactic", name, &rendered, &mut mismatches);
   }
   assert_no_mismatches(&mismatches);
 }
 
-// ─── Low-recursion-limit SIMD parity ───────────────────────────────────────
+// ─── A nesting ceiling ─────────────────────────────────────────────────────
 //
 // The frozen oracle above runs at `smear_lexer::limits::MAX_NESTING_DEPTH`,
-// which no fixture approaches — the deepest reaches 11 — so it cannot catch a
-// fast-path arm that emits a token while the
-// depth is already over the limit. `LogosLexer::lex` re-checks the limiter
-// after every successful token and, while over the limit, returns the
-// recursion error in the token's place; every SIMD fast-path emission must do
-// the same. A limit of 0 puts every token after the first bracket over the
-// limit, and each input keeps lexing past that first error, so the SIMD
-// stream only matches the frozen expectation below if every arm re-checks.
-//
-// This used to compare the SIMD render directly against a live Logos-backed
-// lexer (both `Char = char`, so no golden file was needed). Task 4 of the
-// Logos-slimming plan severed that live comparator — the full `SyntacticToken`
-// grammar it depended on is deleted in Task 5 — so each expected render below
-// is frozen from that comparator's output, captured immediately before
-// deletion (see `docs/superpowers/plans/2026-07-06-logos-slimming-phase2.md`,
-// Task 4).
+// which no fixture approaches — the deepest reaches 11. Under a ceiling of 0
+// the first bracket is one too many: it is refused in its place, and it is the
+// last item.
 
 #[cfg(feature = "graphql")]
 #[test]
-fn graphql_syntactic_simd_low_recursion_parity() {
+fn a_graphql_bracket_past_the_ceiling_is_the_last_item() {
   use smear::lexer::limits::SyntacticLimits;
 
-  // Each input exercises a different set of gated arms past the first
-  // over-limit bracket: identifier + close-bracket, nested brackets, the
-  // colon/`LitInt`/`LitFloat` arms, both inline-string arms, and spread.
   const CASES: &[(&str, &str)] = &[
     (
-      "{a}",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  2..3  RBrace\n",
+      "a{b}",
+      "OK  0..1  Identifier(\"a\")\n\
+       ERR LexerErrors([LexerError { span: SimpleSpan { start: 1, end: 2 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n",
     ),
     (
-      "{{a}}",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 1, end: 2 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  4..5  RBrace\n",
+      "a(b)",
+      "OK  0..1  Identifier(\"a\")\n\
+       ERR LexerErrors([LexerError { span: SimpleSpan { start: 1, end: 2 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n",
     ),
     (
-      "((x))",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 1, end: 2 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  4..5  RParen\n",
-    ),
-    (
-      "[x]",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  2..3  RBracket\n",
-    ),
-    (
-      "{ a(b: 1, c: 1.5) }",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 3, end: 4 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  18..19  RBrace\n",
-    ),
-    (
-      r#"{ s: "x" }"#,
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  9..10  RBrace\n",
-    ),
-    (
-      r#"{ e: "" }"#,
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  8..9  RBrace\n",
-    ),
-    // block strings on the SIMD fast path must re-check the limiter through
-    // `finish!` too: plain, empty, and complex (common-indent) bodies.
-    (
-      r#"{ s: """x""" }"#,
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  13..14  RBrace\n",
-    ),
-    (
-      r#"{ e: """""" }"#,
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  12..13  RBrace\n",
-    ),
-    (
-      "{ s: \"\"\"foo\n  bar\"\"\" }",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  21..22  RBrace\n",
-    ),
-    (
-      "{ ...a }",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  7..8  RBrace\n",
+      "[b]",
+      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n",
     ),
   ];
 
   for (src, expected) in CASES {
-    let simd = render_stream!(SyntacticLexer::<str>::with_state(
-      src,
-      SyntacticLimits::with_max_nesting_depth(0),
-    ));
-    assert_eq!(&simd, expected, "low-limit stream mismatch for {src:?}");
+    let limits = SyntacticLimits::with_max_nesting_depth(0);
+    let rendered = render_stream!(Tokens::<SyntacticLexer<'_>>::resume(src, 0, limits));
+    assert_eq!(&rendered, expected, "{src:?}");
   }
 }
 
@@ -414,7 +367,7 @@ fn graphql_syntactic_simd_low_recursion_parity() {
 // ones further down, so this stays ungated (needed whenever either dialect
 // feature is on).
 use smear::lexer::{
-  LitBlockStr, LitInlineStr,
+  LitBlockStr, LitComplexBlockStr, LitInlineStr,
   error::{
     EscapedCharacter, FixedUnicodeEscapeError, InvalidUnicodeHexDigits, InvalidUnicodeSequence,
     StringError, StringErrors, UnicodeError,
@@ -664,13 +617,10 @@ fn same_inline_str<B: AsRef<[u8]>>(byte: &LitInlineStr<B>, str_: &LitInlineStr<&
 
 /// True if two block-string tokens describe the same lexical result: same
 /// raw source bytes, same `Plain`/`Complex` classification, and -- when
-/// `Complex` -- the same derived normalization metadata across every field
-/// (`required_capacity`, CR-terminator flag, leading/trailing blank-line
-/// counts, common indent, total line count, escaped-triple-quote count).
-/// Block strings are produced by two independently hand-written lexers
-/// (`string_lexer/block/str.rs` for `<str>`, `block/u8_slice.rs` for
-/// `<[u8]>` -- the latter has no unit tests of its own), so this is the one
-/// place that proves they agree on more than just the matched span text.
+/// `Complex` -- the same answers on its lines (`required_capacity`,
+/// CR-terminator flag, leading/trailing blank-line counts, common indent,
+/// total line count, escaped-triple-quote count), which each literal reads off
+/// its own source.
 fn same_block_str<B: AsRef<[u8]>>(byte: &LitBlockStr<B>, str_: &LitBlockStr<&str>) -> bool {
   if byte.source_ref().as_ref() != str_.source_ref().as_bytes() {
     return false;
@@ -729,20 +679,25 @@ fn same_token<B: AsRef<[u8]>>(byte: &SyntacticToken<B>, str_: &SyntacticToken<&s
 /// plain `==` for `HipStr` (`Char = char`, same error type as `<str>`).
 #[cfg(feature = "graphql")]
 macro_rules! assert_matches_str_stream {
-  ($label:expr, $fixture:expr, $byte_lexer:expr, $str_src:expr, $err_eq:expr) => {{
-    let mut byte_lex = $byte_lexer;
-    let mut str_lex = SyntacticLexer::<str>::new($str_src);
+  ($label:expr, $fixture:expr, $byte_tokens:expr, $str_src:expr, $err_eq:expr) => {{
+    let mut byte_tokens = $byte_tokens;
+    let mut str_tokens = Tokens::<SyntacticLexer<'_>>::new($str_src);
     let mut idx = 0usize;
     loop {
-      match (byte_lex.lex(), str_lex.lex()) {
+      let (byte, text) = match (byte_tokens.next(), str_tokens.next()) {
         (None, None) => break,
-        (Some(Ok(bt)), Some(Ok(st))) => {
+        (Some(byte), Some(text)) => (byte, text),
+        (b, s) => panic!(
+          "{}/{}#{idx}: one stream is longer: byte={b:?} str={s:?}",
+          $label, $fixture
+        ),
+      };
+      match (byte.data, text.data) {
+        (Lexed::Token(bt), Lexed::Token(st)) => {
           assert_eq!(
-            byte_lex.span(),
-            str_lex.span(),
+            byte.span, text.span,
             "{}/{}#{idx}: span mismatch (byte={bt:?} str={st:?})",
-            $label,
-            $fixture
+            $label, $fixture
           );
           assert!(
             same_token(&bt, &st),
@@ -751,7 +706,7 @@ macro_rules! assert_matches_str_stream {
             $fixture
           );
         }
-        (Some(Err(be)), Some(Err(se))) => {
+        (Lexed::Error(be), Lexed::Error(se)) => {
           assert!(
             $err_eq(&be, &se),
             "{}/{}#{idx}: error mismatch:\n  byte={be:?}\n  str={se:?}",
@@ -776,7 +731,7 @@ fn graphql_syntactic_simd_source_matrix_u8() {
     assert_matches_str_stream!(
       "[u8]",
       name,
-      SyntacticLexer::<[u8]>::new(src.as_bytes()),
+      Tokens::<SyntacticLexer<'_, [u8]>>::new(src.as_bytes()),
       src,
       same_lexer_errors
     );
@@ -791,7 +746,7 @@ fn graphql_syntactic_simd_source_matrix_bytes() {
     assert_matches_str_stream!(
       "Bytes",
       name,
-      SyntacticLexer::<bytes_1::Bytes>::new(&owned),
+      Tokens::<SyntacticLexer<'_, bytes_1::Bytes>>::new(&owned),
       src,
       same_lexer_errors
     );
@@ -805,7 +760,7 @@ fn graphql_syntactic_simd_source_matrix_bstr() {
     assert_matches_str_stream!(
       "BStr",
       name,
-      SyntacticLexer::<bstr_1::BStr>::new(bstr_1::BStr::new(src.as_bytes())),
+      Tokens::<SyntacticLexer<'_, bstr_1::BStr>>::new(bstr_1::BStr::new(src.as_bytes())),
       src,
       same_lexer_errors
     );
@@ -825,7 +780,7 @@ fn graphql_syntactic_simd_source_matrix_hipstr() {
     assert_matches_str_stream!(
       "HipStr",
       name,
-      SyntacticLexer::<hipstr_0_8::HipStr<'_>>::new(&owned),
+      Tokens::<SyntacticLexer<'_, hipstr_0_8::HipStr<'_>>>::new(&owned),
       src,
       eq_char
     );
@@ -840,14 +795,14 @@ fn graphql_syntactic_simd_source_matrix_hipbyt() {
     assert_matches_str_stream!(
       "HipByt",
       name,
-      SyntacticLexer::<hipstr_0_8::HipByt<'_>>::new(&owned),
+      Tokens::<SyntacticLexer<'_, hipstr_0_8::HipByt<'_>>>::new(&owned),
       src,
       same_lexer_errors
     );
   }
 }
 
-#[cfg(all(feature = "graphql", feature = "packvec_0_1"))]
+#[cfg(all(feature = "graphql", feature = "packvec_0_2"))]
 #[test]
 fn graphql_syntactic_simd_source_matrix_packvec_bytes() {
   for (name, src) in CORPUS.iter().chain(MALFORMED).chain(EDGES) {
@@ -855,7 +810,7 @@ fn graphql_syntactic_simd_source_matrix_packvec_bytes() {
     assert_matches_str_stream!(
       "default-budget Vec<u8>",
       name,
-      SyntacticLexer::<PackBytes>::new(&owned),
+      Tokens::<SyntacticLexer<'_, PackBytes>>::new(&owned),
       src,
       same_lexer_errors
     );
@@ -863,14 +818,14 @@ fn graphql_syntactic_simd_source_matrix_packvec_bytes() {
     assert_matches_str_stream!(
       "zero-budget Vec<u8>",
       name,
-      SyntacticLexer::<PackHeapBytes>::new(&owned),
+      Tokens::<SyntacticLexer<'_, PackHeapBytes>>::new(&owned),
       src,
       same_lexer_errors
     );
   }
 }
 
-#[cfg(all(feature = "graphql", feature = "packvec_0_1"))]
+#[cfg(all(feature = "graphql", feature = "packvec_0_2"))]
 #[test]
 fn graphql_syntactic_simd_source_matrix_packvec_utf8() {
   // Both `Utf8Bytes` forms scan `str`, so their errors are
@@ -884,7 +839,7 @@ fn graphql_syntactic_simd_source_matrix_packvec_utf8() {
     assert_matches_str_stream!(
       "default-budget Utf8Vec",
       name,
-      SyntacticLexer::<PackText>::new(&owned),
+      Tokens::<SyntacticLexer<'_, PackText>>::new(&owned),
       src,
       eq_char
     );
@@ -892,7 +847,7 @@ fn graphql_syntactic_simd_source_matrix_packvec_utf8() {
     assert_matches_str_stream!(
       "zero-budget Utf8Vec",
       name,
-      SyntacticLexer::<PackHeapText>::new(&owned),
+      Tokens::<SyntacticLexer<'_, PackHeapText>>::new(&owned),
       src,
       eq_char
     );
@@ -905,7 +860,7 @@ fn graphql_lossless_oracle() {
   use smear::lexer::graphql::lossless::LosslessLexer;
   let mut mismatches = Vec::new();
   for (name, src) in CORPUS.iter().chain(MALFORMED).chain(EDGES) {
-    let rendered = render_stream!(LosslessLexer::<&str>::new(src));
+    let rendered = render_stream!(Tokens::<LosslessLexer<'_>>::new(src));
     check("graphql-lossless", name, &rendered, &mut mismatches);
   }
   assert_no_mismatches(&mismatches);
@@ -1081,27 +1036,17 @@ fn graphqlx_syntactic_simd_oracle() {
     .chain(GRAPHQLX_KEPT)
     .chain(GRAPHQLX_TOKENS)
   {
-    let rendered = render_stream!(SyntacticLexer::<str>::new(src));
+    let rendered = render_stream!(Tokens::<SyntacticLexer<'_>>::new(src));
     check("graphqlx-syntactic", name, &rendered, &mut mismatches);
   }
   assert_no_mismatches(&mismatches);
 }
 
-// Low-recursion-limit SIMD parity for GraphQLx (see the GraphQL counterpart
-// above for the rationale). Angle brackets `<`/`>` count toward the
-// recursion budget here, so the inputs nest them; `::` and `=>` additionally
-// cover the two-byte-punct arm, which GraphQL has no analog for.
-//
-// This used to compare the SIMD render directly against a live Logos-backed
-// lexer (both `Char = char`, so no golden file was needed). Task 4 of the
-// Logos-slimming plan severed that live comparator — the full `SyntacticToken`
-// grammar it depended on is deleted in Task 5 — so each expected render below
-// is frozen from that comparator's output, captured immediately before
-// deletion (see `docs/superpowers/plans/2026-07-06-logos-slimming-phase2.md`,
-// Task 4).
+// A nesting ceiling of 0 for GraphQLx, as for GraphQL above. `<` and `>` count
+// toward the brackets that are open here.
 #[cfg(feature = "graphqlx")]
 #[test]
-fn graphqlx_syntactic_simd_low_recursion_parity() {
+fn a_graphqlx_bracket_past_the_ceiling_is_the_last_item() {
   use smear::lexer::{
     graphqlx::syntactic::{SyntacticLexer, SyntacticState},
     limits::SyntacticLimits,
@@ -1109,110 +1054,30 @@ fn graphqlx_syntactic_simd_low_recursion_parity() {
 
   const CASES: &[(&str, &str)] = &[
     (
-      "Box<Inner<T>>",
+      "Box<T>",
       "OK  0..3  Identifier(\"Box\")\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 3, end: 4 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 9, end: 10 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  12..13  RAngle\n",
+       ERR LexerErrors([LexerError { span: SimpleSpan { start: 3, end: 4 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n",
     ),
     (
-      "<a::b>",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  5..6  RAngle\n",
+      "a{b}",
+      "OK  0..1  Identifier(\"a\")\n\
+       ERR LexerErrors([LexerError { span: SimpleSpan { start: 1, end: 2 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n",
     ),
     (
-      "<x => y>",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  7..8  RAngle\n",
+      "a(b)",
+      "OK  0..1  Identifier(\"a\")\n\
+       ERR LexerErrors([LexerError { span: SimpleSpan { start: 1, end: 2 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n",
     ),
     (
-      "<a + b>",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  6..7  RAngle\n",
-    ),
-    (
-      "{a}",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  2..3  RBrace\n",
-    ),
-    (
-      "((x))",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 1, end: 2 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 2 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  4..5  RParen\n",
-    ),
-    (
-      r#"<v: "s">"#,
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  7..8  RAngle\n",
-    ),
-    (
-      r#"<e: "">"#,
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  6..7  RAngle\n",
-    ),
-    // block strings on the SIMD fast path must re-check the limiter through
-    // `finish!` too: plain, empty, and complex (common-indent) bodies.
-    (
-      r#"<v: """x""">"#,
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  11..12  RAngle\n",
-    ),
-    (
-      r#"<e: """""">"#,
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  10..11  RAngle\n",
-    ),
-    (
-      "<v: \"\"\"foo\n  bar\"\"\">",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  19..20  RAngle\n",
-    ),
-    (
-      "<...a>",
-      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 0 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n\
-       OK  5..6  RAngle\n",
+      "[b]",
+      "ERR LexerErrors([LexerError { span: SimpleSpan { start: 0, end: 1 }, data: State(RecursionLimitExceeded(RecursionLimiter { max: 0, current: 1 })) }])\n",
     ),
   ];
 
   for (src, expected) in CASES {
-    let simd = render_stream!(SyntacticLexer::<str>::with_state(
-      src,
-      SyntacticState::new(SyntacticLimits::with_max_nesting_depth(0)),
-    ));
-    assert_eq!(&simd, expected, "low-limit stream mismatch for {src:?}");
+    let state = SyntacticState::new(SyntacticLimits::with_max_nesting_depth(0));
+    let rendered = render_stream!(Tokens::<SyntacticLexer<'_>>::resume(src, 0, state));
+    assert_eq!(&rendered, expected, "{src:?}");
   }
 }
 
@@ -1417,38 +1282,43 @@ fn same_gx_token<B: Clone + AsRef<[u8]>>(byte: &GxToken<B>, str_: &GxToken<&str>
 /// every token/error pair is source-agnostically equivalent.
 #[cfg(feature = "graphqlx")]
 macro_rules! assert_gx_matches_str_stream {
-  ($label:expr, $fixture:expr, $byte_lexer:expr, $str_src:expr) => {
+  ($label:expr, $fixture:expr, $byte_tokens:expr, $str_src:expr) => {
     assert_gx_matches_str_stream!(
       $label,
       $fixture,
-      $byte_lexer,
+      $byte_tokens,
       $str_src,
       same_gx_lexer_errors
     )
   };
-  ($label:expr, $fixture:expr, $byte_lexer:expr, $str_src:expr, $err_eq:expr) => {
+  ($label:expr, $fixture:expr, $byte_tokens:expr, $str_src:expr, $err_eq:expr) => {
     assert_gx_matches_str_stream!(
       @lexers $label,
       $fixture,
-      $byte_lexer,
-      GxSimd::<str>::new($str_src),
+      $byte_tokens,
+      Tokens::<GxSimd<'_>>::new($str_src),
       $err_eq
     )
   };
-  (@lexers $label:expr, $fixture:expr, $byte_lexer:expr, $str_lexer:expr, $err_eq:expr) => {{
-    let mut byte_lex = $byte_lexer;
-    let mut str_lex = $str_lexer;
+  (@lexers $label:expr, $fixture:expr, $byte_tokens:expr, $str_tokens:expr, $err_eq:expr) => {{
+    let mut byte_tokens = $byte_tokens;
+    let mut str_tokens = $str_tokens;
     let mut idx = 0usize;
     loop {
-      match (byte_lex.lex(), str_lex.lex()) {
+      let (byte, text) = match (byte_tokens.next(), str_tokens.next()) {
         (None, None) => break,
-        (Some(Ok(bt)), Some(Ok(st))) => {
+        (Some(byte), Some(text)) => (byte, text),
+        (b, s) => panic!(
+          "{}/{}#{idx}: one stream is longer: byte={b:?} str={s:?}",
+          $label, $fixture
+        ),
+      };
+      match (byte.data, text.data) {
+        (Lexed::Token(bt), Lexed::Token(st)) => {
           assert_eq!(
-            byte_lex.span(),
-            str_lex.span(),
+            byte.span, text.span,
             "{}/{}#{idx}: span mismatch (byte={bt:?} str={st:?})",
-            $label,
-            $fixture
+            $label, $fixture
           );
           assert!(
             same_gx_token(&bt, &st),
@@ -1457,7 +1327,7 @@ macro_rules! assert_gx_matches_str_stream {
             $fixture
           );
         }
-        (Some(Err(be)), Some(Err(se))) => {
+        (Lexed::Error(be), Lexed::Error(se)) => {
           assert!(
             $err_eq(&be, &se),
             "{}/{}#{idx}: error mismatch:\n  byte={be:?}\n  str={se:?}",
@@ -1484,7 +1354,12 @@ fn graphqlx_syntactic_simd_source_matrix_u8() {
     .chain(GRAPHQLX_KEPT)
     .chain(GRAPHQLX_TOKENS)
   {
-    assert_gx_matches_str_stream!("[u8]", name, GxSimd::<[u8]>::new(src.as_bytes()), src);
+    assert_gx_matches_str_stream!(
+      "[u8]",
+      name,
+      Tokens::<GxSimd<'_, [u8]>>::new(src.as_bytes()),
+      src
+    );
   }
 }
 
@@ -1498,11 +1373,16 @@ fn graphqlx_syntactic_simd_source_matrix_bytes() {
     .chain(GRAPHQLX_TOKENS)
   {
     let owned = bytes_1::Bytes::copy_from_slice(src.as_bytes());
-    assert_gx_matches_str_stream!("Bytes", name, GxSimd::<bytes_1::Bytes>::new(&owned), src);
+    assert_gx_matches_str_stream!(
+      "Bytes",
+      name,
+      Tokens::<GxSimd<'_, bytes_1::Bytes>>::new(&owned),
+      src
+    );
   }
 }
 
-#[cfg(all(feature = "graphqlx", feature = "packvec_0_1"))]
+#[cfg(all(feature = "graphqlx", feature = "packvec_0_2"))]
 #[test]
 fn graphqlx_syntactic_simd_source_matrix_packvec_bytes() {
   for (name, src) in GRAPHQLX_EXTRA
@@ -1515,20 +1395,20 @@ fn graphqlx_syntactic_simd_source_matrix_packvec_bytes() {
     assert_gx_matches_str_stream!(
       "default-budget Vec<u8>",
       name,
-      GxSimd::<PackBytes>::new(&owned),
+      Tokens::<GxSimd<'_, PackBytes>>::new(&owned),
       src
     );
     let owned = PackHeapBytes::copy_from_slice(src.as_bytes());
     assert_gx_matches_str_stream!(
       "zero-budget Vec<u8>",
       name,
-      GxSimd::<PackHeapBytes>::new(&owned),
+      Tokens::<GxSimd<'_, PackHeapBytes>>::new(&owned),
       src
     );
   }
 }
 
-#[cfg(all(feature = "graphqlx", feature = "packvec_0_1"))]
+#[cfg(all(feature = "graphqlx", feature = "packvec_0_2"))]
 #[test]
 fn graphqlx_syntactic_simd_source_matrix_packvec_utf8() {
   // Both `Utf8Bytes` forms scan `str`, so their errors are the exact type the
@@ -1549,7 +1429,7 @@ fn graphqlx_syntactic_simd_source_matrix_packvec_utf8() {
     assert_gx_matches_str_stream!(
       "default-budget Utf8Vec",
       name,
-      GxSimd::<PackText>::new(&owned),
+      Tokens::<GxSimd<'_, PackText>>::new(&owned),
       src,
       eq_char
     );
@@ -1557,7 +1437,7 @@ fn graphqlx_syntactic_simd_source_matrix_packvec_utf8() {
     assert_gx_matches_str_stream!(
       "zero-budget Utf8Vec",
       name,
-      GxSimd::<PackHeapText>::new(&owned),
+      Tokens::<GxSimd<'_, PackHeapText>>::new(&owned),
       src,
       eq_char
     );
@@ -1578,7 +1458,7 @@ fn graphqlx_lossless_oracle() {
     .chain(GRAPHQLX_KEPT)
     .chain(GRAPHQLX_TOKENS)
   {
-    let rendered = render_stream!(LosslessLexer::<&str>::new(src));
+    let rendered = render_stream!(Tokens::<LosslessLexer<'_>>::new(src));
     check("graphqlx-lossless", name, &rendered, &mut mismatches);
   }
 
@@ -1589,8 +1469,9 @@ fn graphqlx_lossless_oracle() {
   let mut rendered = String::new();
   for max_tokens in 0..=10usize {
     rendered.push_str(&format!("max_tokens {max_tokens}\n"));
-    rendered.push_str(&render_stream!(LosslessLexer::<&str>::with_state(
+    rendered.push_str(&render_stream!(Tokens::<LosslessLexer<'_>>::resume(
       GX_SIGN_CEILINGS,
+      0,
       LosslessState::new(LosslessLimits::default().with_max_tokens(max_tokens)),
     )));
   }
@@ -1603,17 +1484,15 @@ fn graphqlx_lossless_oracle() {
   assert_no_mismatches(&mismatches);
 }
 
-/// Where the lossless lexer stands after a sign's lexeme is refused at the
-/// token ceiling: at the end of its rule's own match, the sign and the number
-/// it begins, and never past a letter a handler would bump over. A hook checks
-/// the ceiling before it charges and runs no handler when it refuses.
+/// How much of a sign's lexeme a refusal at the token ceiling covers: its rule's
+/// own match, the sign and the number it begins, and never a letter that a
+/// handler would bump over. A hook checks the ceiling before it charges and runs
+/// no handler when it refuses.
 ///
-/// Each lexer installs a state already one token past its ceiling via
-/// `state_mut` on an unlatched lexer, so the first item's own hook refuses it
-/// (constructing directly via `with_state` from a pre-tripped state latches
-/// before scanning, and from a fresh lexer the hook never refuses: the lexeme
-/// that passes the ceiling is charged, and the post-scan check refuses at
-/// `0..0`).
+/// Each lexer begins in a state that is one token past its ceiling already, so the
+/// first item's own hook refuses it. In a fresh state the hook never does: the
+/// lexeme that passes the ceiling is charged, and the check behind the scan
+/// refuses it.
 #[cfg(feature = "graphqlx")]
 #[test]
 fn gx_sign_extents() {
@@ -1627,17 +1506,14 @@ fn gx_sign_extents() {
   for &(source, end) in CASES {
     let mut limits = LosslessLimits::default().with_max_tokens(0);
     limits.increase_token();
-    let mut lexer = LosslessLexer::<&str>::new(source);
-    *lexer.state_mut() = LosslessState::new(limits);
+    let first = Tokens::<LosslessLexer<'_>>::resume(source, 0, LosslessState::new(limits))
+      .next()
+      .expect("a refusal is an item");
     assert!(
-      matches!(lexer.lex(), Some(Err(_))),
+      matches!(first.data, Lexed::Error(_)),
       "{source:?}: the first item is not refused"
     );
-    assert_eq!(
-      lexer.span(),
-      SimpleSpan::new(0, end),
-      "{source:?}: where the lexer stands after the refused item"
-    );
+    assert_eq!(first.span, SimpleSpan::new(0, end), "{source:?}");
   }
 }
 
@@ -1668,16 +1544,21 @@ fn the_two_graphqlx_lexers_agree_trivia_apart() {
   for ((name, src), block) in rows {
     let (syntactic, lossless) = if block {
       (
-        render_stream!(SyntacticLexer::<str>::with_state(src, gx_block_state())),
-        render_stream!(LosslessLexer::<&str>::with_state(
+        render_stream!(Tokens::<SyntacticLexer<'_>>::resume(
           src,
+          0,
+          gx_block_state()
+        )),
+        render_stream!(Tokens::<LosslessLexer<'_>>::resume(
+          src,
+          0,
           gx_block_lossless_state()
         )),
       )
     } else {
       (
-        render_stream!(SyntacticLexer::<str>::new(src)),
-        render_stream!(LosslessLexer::<&str>::new(src)),
+        render_stream!(Tokens::<SyntacticLexer<'_>>::new(src)),
+        render_stream!(Tokens::<LosslessLexer<'_>>::new(src)),
       )
     };
     let kept: Vec<&str> = lossless
@@ -1707,10 +1588,11 @@ fn graphqlx_block_oracle() {
 
   let mut mismatches = Vec::new();
   for (name, src) in GRAPHQLX_BLOCK {
-    let rendered = render_stream!(GxSimd::<str>::with_state(src, gx_block_state()));
+    let rendered = render_stream!(Tokens::<GxSimd<'_>>::resume(src, 0, gx_block_state()));
     check("graphqlx-syntactic", name, &rendered, &mut mismatches);
-    let rendered = render_stream!(LosslessLexer::<&str>::with_state(
+    let rendered = render_stream!(Tokens::<LosslessLexer<'_>>::resume(
       src,
+      0,
       gx_block_lossless_state()
     ));
     check("graphqlx-lossless", name, &rendered, &mut mismatches);
@@ -1721,30 +1603,30 @@ fn graphqlx_block_oracle() {
 // The four packvec sources every cell below takes: the byte vector and the UTF-8 handle, each at
 // the default budget, which keeps short texts inline, and at a zero budget, which keeps nothing
 // inline and so reads everything from shared storage.
-#[cfg(feature = "packvec_0_1")]
+#[cfg(feature = "packvec_0_2")]
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackBytes = packvec_0_1::Vec<u8>;
-#[cfg(feature = "packvec_0_1")]
+type PackBytes = packvec_0_2::Vec<u8>;
+#[cfg(feature = "packvec_0_2")]
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
-#[cfg(feature = "packvec_0_1")]
+type PackHeapBytes = packvec_0_2::Vec<u8, packvec_0_2::typenum::U0>;
+#[cfg(feature = "packvec_0_2")]
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackText = packvec_0_1::Utf8Bytes;
-#[cfg(feature = "packvec_0_1")]
+type PackText = packvec_0_2::Utf8Bytes;
+#[cfg(feature = "packvec_0_2")]
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;
+type PackHeapText = packvec_0_2::Utf8Vec<packvec_0_2::typenum::U0>;
 
 /// The block's rows through the byte matrix, each lexer made from a state that has entered a block:
 /// a byte source answers what a text source does, its prefixed strings' literals and its `char`
@@ -1756,8 +1638,8 @@ fn graphqlx_block_source_matrix() {
     assert_gx_matches_str_stream!(
       @lexers "[u8]",
       name,
-      GxSimd::<[u8]>::with_state(src.as_bytes(), gx_block_state()),
-      GxSimd::<str>::with_state(src, gx_block_state()),
+      Tokens::<GxSimd<'_, [u8]>>::resume(src.as_bytes(), 0, gx_block_state()),
+      Tokens::<GxSimd<'_>>::resume(src, 0, gx_block_state()),
       same_gx_lexer_errors
     );
     #[cfg(feature = "bytes_1")]
@@ -1766,8 +1648,8 @@ fn graphqlx_block_source_matrix() {
       assert_gx_matches_str_stream!(
         @lexers "Bytes",
         name,
-        GxSimd::<bytes_1::Bytes>::with_state(&owned, gx_block_state()),
-        GxSimd::<str>::with_state(src, gx_block_state()),
+        Tokens::<GxSimd<'_, bytes_1::Bytes>>::resume(&owned, 0, gx_block_state()),
+        Tokens::<GxSimd<'_>>::resume(src, 0, gx_block_state()),
         same_gx_lexer_errors
       );
     }

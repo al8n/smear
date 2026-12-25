@@ -94,7 +94,9 @@
 //! [`syntactic::materialized`](crate::graphql::syntactic::value::materialized) for the
 //! productions and the exact error.
 
+use core::{alloc::Allocator, mem::needs_drop};
 use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
+use std::alloc::Global;
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
@@ -104,7 +106,7 @@ use super::{
   BooleanValue as AstBooleanValue, EnumValue as AstEnumValue, Name, NullValue as AstNullValue,
   StringValue as AstStringValue, VariableValue as AstVariableValue,
 };
-use crate::value::{Absent, NestNode, Nestable, Nested, Sealed, Worklist};
+use crate::value::{Absent, Container, NestNode, Nestable, Nested, Sealed, node_traits};
 
 /// A GraphQL integer literal, materialised as `I`.
 pub type IntValue<I, Span = SimpleSpan> = super::IntValue<I, Span>;
@@ -135,10 +137,10 @@ pub type FloatValue<Span = SimpleSpan> = super::FloatValue<f64, Span>;
 /// `IntValue::new`, which is `pub(crate)` — so today it is visibility that holds that door shut
 /// and the bound is what makes publishing the constructor a change to one keyword rather than a
 /// re-run of this analysis. See [`Nested`]'s own documentation.
-#[derive(Debug, Clone, PartialEq, From, IsVariant, Unwrap, TryUnwrap)]
+#[derive(From, IsVariant, Unwrap, TryUnwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
-pub enum InputValue<S, I> {
+pub enum InputValue<S, I, A: Allocator = Global> {
   /// Variable reference (e.g., `$userId`).
   Variable(AstVariableValue<S>),
   /// Boolean value (`true` or `false`).
@@ -154,30 +156,40 @@ pub enum InputValue<S, I> {
   /// The `null` literal.
   Null(AstNullValue<S>),
   /// List of values.
-  List(List<S, I>),
+  List(List<S, I, A>),
   /// Object value with named fields.
-  Object(Object<S, I>),
+  Object(Object<S, I, A>),
 }
 
-impl<S, I> Sealed for InputValue<S, I> {}
+node_traits!(
+  InputValue<S, I, A>,
+  [S, I] in A,
+  [Debug, Clone, PartialEq],
+  { enum Variable, Boolean, String, Float, Int, Enum, Null, List, Object }
+);
 
-impl<S, I> NestNode for InputValue<S, I> {
-  type Field = ObjectField<S, I>;
+impl<S, I, A: Allocator> Sealed for InputValue<S, I, A> {}
+
+impl<S, I, A: Allocator> NestNode for InputValue<S, I, A> {
+  type Field = ObjectField<S, I, A>;
   /// GraphQL has no map literal; GraphQLx's [`InputValue`](crate::graphqlx::ast::InputValue) is
   /// the enum that fills this lane.
   type Entry = Absent<Self>;
 }
 
-impl<S, I> Nestable for InputValue<S, I> {
+impl<S, I, A: Allocator> Nestable for InputValue<S, I, A> {
   /// The value tree: rank 1. It holds no type node and no selection.
   const RANK: u8 = 1;
 
-  type Node = Self;
+  const DROPS_PAYLOADS: bool = needs_drop::<(S, I, A)>();
+
+  type Alloc = A;
+  type Children = Container<Self>;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self) -> Option<Container<Self>> {
     match self {
-      // These arms hold no `InputValue`, so they are released here rather than reaching the walk.
+      // These arms hold no `InputValue`, so they are released with what holds them.
       // What they do hold is `S` and `I`. `S` is a `Leaf` and has declared its release reaches no
       // node (al8n/smear#176); `I` carries it at `IntValue::new` too, though that constructor is
       // `pub(crate)`, so nothing public can reach the arm to test it yet.
@@ -187,17 +199,38 @@ impl<S, I> Nestable for InputValue<S, I> {
       | Self::Float(_)
       | Self::Int(_)
       | Self::Enum(_)
-      | Self::Null(_) => {}
-      Self::List(list) => worklist.adopt(list.into_values().into_vec()),
+      | Self::Null(_) => None,
+      Self::List(list) => list.values_mut().take_some().map(Container::Nodes),
       // A field is `(span, name, value)` and only the value holds an `InputValue`. The container
-      // is handed over as it stands rather than projected onto its values: projecting is a copy of
-      // every element, which is what adoption exists to remove.
-      Self::Object(object) => worklist.adopt_fields(object.into_fields().into_vec()),
+      // is taken as it stands: projecting it onto its values would copy every one.
+      Self::Object(object) => object.fields_mut().take_some().map(Container::Fields),
+    }
+  }
+
+  #[inline]
+  fn relink(&mut self, children: Container<Self>) -> Option<Container<Self>> {
+    match (self, children) {
+      (Self::List(list), Container::Nodes(nodes)) => list.values_mut().refill(nodes),
+      (Self::Object(object), Container::Fields(fields)) => object.fields_mut().refill(fields),
+      (_, children) => return Some(children),
+    }
+    None
+  }
+
+  #[inline]
+  fn remade(self, children: Container<Self>) -> Self {
+    match children {
+      Container::Nodes(nodes) => Self::List(List::from_parts(self.into_span(), Nested::new(nodes))),
+      Container::Fields(fields) => {
+        Self::Object(Object::from_parts(self.into_span(), Nested::new(fields)))
+      }
+      // This dialect has no map.
+      Container::Entries(_) => self,
     }
   }
 }
 
-impl<S, I> AsSpan<SimpleSpan> for InputValue<S, I> {
+impl<S, I, A: Allocator> AsSpan<SimpleSpan> for InputValue<S, I, A> {
   #[inline]
   fn as_span(&self) -> &SimpleSpan {
     match self {
@@ -214,7 +247,7 @@ impl<S, I> AsSpan<SimpleSpan> for InputValue<S, I> {
   }
 }
 
-impl<S, I> IntoSpan<SimpleSpan> for InputValue<S, I> {
+impl<S, I, A: Allocator> IntoSpan<SimpleSpan> for InputValue<S, I, A> {
   #[inline]
   fn into_span(self) -> SimpleSpan {
     match self {
@@ -236,10 +269,10 @@ impl<S, I> IntoSpan<SimpleSpan> for InputValue<S, I> {
 /// Variant for variant [`ast::ConstInputValue`](crate::graphql::ast::ConstInputValue).
 ///
 /// Like [`InputValue`], it declares no `Drop`; the release is [`Nested`]'s.
-#[derive(Debug, Clone, PartialEq, From, IsVariant, Unwrap, TryUnwrap)]
+#[derive(From, IsVariant, Unwrap, TryUnwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
-pub enum ConstInputValue<S, I> {
+pub enum ConstInputValue<S, I, A: Allocator = Global> {
   /// Boolean value (`true` or `false`).
   Boolean(AstBooleanValue<S>),
   /// String value (inline or block string).
@@ -253,40 +286,75 @@ pub enum ConstInputValue<S, I> {
   /// The `null` literal.
   Null(AstNullValue<S>),
   /// List of constant values.
-  List(ConstList<S, I>),
+  List(ConstList<S, I, A>),
   /// Object value with named fields (all values must be constant).
-  Object(ConstObject<S, I>),
+  Object(ConstObject<S, I, A>),
 }
 
-impl<S, I> Sealed for ConstInputValue<S, I> {}
+node_traits!(
+  ConstInputValue<S, I, A>,
+  [S, I] in A,
+  [Debug, Clone, PartialEq],
+  { enum Boolean, String, Float, Int, Enum, Null, List, Object }
+);
 
-impl<S, I> NestNode for ConstInputValue<S, I> {
-  type Field = ConstObjectField<S, I>;
+impl<S, I, A: Allocator> Sealed for ConstInputValue<S, I, A> {}
+
+impl<S, I, A: Allocator> NestNode for ConstInputValue<S, I, A> {
+  type Field = ConstObjectField<S, I, A>;
   type Entry = Absent<Self>;
 }
 
-impl<S, I> Nestable for ConstInputValue<S, I> {
+impl<S, I, A: Allocator> Nestable for ConstInputValue<S, I, A> {
   /// The value tree: rank 1. It holds no type node and no selection.
   const RANK: u8 = 1;
 
-  type Node = Self;
+  const DROPS_PAYLOADS: bool = needs_drop::<(S, I, A)>();
+
+  type Alloc = A;
+  type Children = Container<Self>;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self) -> Option<Container<Self>> {
     match self {
       Self::Boolean(_)
       | Self::String(_)
       | Self::Float(_)
       | Self::Int(_)
       | Self::Enum(_)
-      | Self::Null(_) => {}
-      Self::List(list) => worklist.adopt(list.into_values().into_vec()),
-      Self::Object(object) => worklist.adopt_fields(object.into_fields().into_vec()),
+      | Self::Null(_) => None,
+      Self::List(list) => list.values_mut().take_some().map(Container::Nodes),
+      Self::Object(object) => object.fields_mut().take_some().map(Container::Fields),
+    }
+  }
+
+  #[inline]
+  fn relink(&mut self, children: Container<Self>) -> Option<Container<Self>> {
+    match (self, children) {
+      (Self::List(list), Container::Nodes(nodes)) => list.values_mut().refill(nodes),
+      (Self::Object(object), Container::Fields(fields)) => object.fields_mut().refill(fields),
+      (_, children) => return Some(children),
+    }
+    None
+  }
+
+  #[inline]
+  fn remade(self, children: Container<Self>) -> Self {
+    match children {
+      Container::Nodes(nodes) => {
+        Self::List(ConstList::from_parts(self.into_span(), Nested::new(nodes)))
+      }
+      Container::Fields(fields) => Self::Object(ConstObject::from_parts(
+        self.into_span(),
+        Nested::new(fields),
+      )),
+      // This dialect has no map.
+      Container::Entries(_) => self,
     }
   }
 }
 
-impl<S, I> AsSpan<SimpleSpan> for ConstInputValue<S, I> {
+impl<S, I, A: Allocator> AsSpan<SimpleSpan> for ConstInputValue<S, I, A> {
   #[inline]
   fn as_span(&self) -> &SimpleSpan {
     match self {
@@ -302,7 +370,7 @@ impl<S, I> AsSpan<SimpleSpan> for ConstInputValue<S, I> {
   }
 }
 
-impl<S, I> IntoSpan<SimpleSpan> for ConstInputValue<S, I> {
+impl<S, I, A: Allocator> IntoSpan<SimpleSpan> for ConstInputValue<S, I, A> {
   #[inline]
   fn into_span(self) -> SimpleSpan {
     match self {
@@ -322,29 +390,31 @@ impl<S, I> IntoSpan<SimpleSpan> for ConstInputValue<S, I> {
 ///
 /// `Container` stays the **last** argument, as it is on the slice twin, so the two sets differ in
 /// one inserted parameter and not in what an existing argument means.
-pub type List<S, I, Container = Nested<InputValue<S, I>>> =
-  crate::value::List<InputValue<S, I>, SimpleSpan, Container>;
+pub type List<S, I, A = Global, Container = Nested<InputValue<S, I, A>, A>> =
+  crate::value::List<InputValue<S, I, A>, SimpleSpan, Container>;
 
 /// An object value whose numeric leaves are materialised.
-pub type Object<S, I, Container = Nested<ObjectField<S, I>>> =
-  crate::value::Object<Name<S>, InputValue<S, I>, SimpleSpan, Container>;
+pub type Object<S, I, A = Global, Container = Nested<ObjectField<S, I, A>, A>> =
+  crate::value::Object<Name<S>, InputValue<S, I, A>, SimpleSpan, Container>;
 
 /// An object field whose value's numeric leaves are materialised.
-pub type ObjectField<S, I> = crate::value::ObjectField<Name<S>, InputValue<S, I>>;
+pub type ObjectField<S, I, A = Global> = crate::value::ObjectField<Name<S>, InputValue<S, I, A>>;
 
 /// A constant list value whose numeric leaves are materialised.
-pub type ConstList<S, I, Container = Nested<ConstInputValue<S, I>>> =
-  crate::value::List<ConstInputValue<S, I>, SimpleSpan, Container>;
+pub type ConstList<S, I, A = Global, Container = Nested<ConstInputValue<S, I, A>, A>> =
+  crate::value::List<ConstInputValue<S, I, A>, SimpleSpan, Container>;
 
 /// A constant object value whose numeric leaves are materialised.
-pub type ConstObject<S, I, Container = Nested<ConstObjectField<S, I>>> =
-  crate::value::Object<Name<S>, ConstInputValue<S, I>, SimpleSpan, Container>;
+pub type ConstObject<S, I, A = Global, Container = Nested<ConstObjectField<S, I, A>, A>> =
+  crate::value::Object<Name<S>, ConstInputValue<S, I, A>, SimpleSpan, Container>;
 
 /// A constant object field whose value's numeric leaves are materialised.
-pub type ConstObjectField<S, I> = crate::value::ObjectField<Name<S>, ConstInputValue<S, I>>;
+pub type ConstObjectField<S, I, A = Global> =
+  crate::value::ObjectField<Name<S>, ConstInputValue<S, I, A>>;
 
 /// A default value whose numeric leaves are materialised.
-pub type DefaultInputValue<S, I> = crate::value::DefaultInputValue<ConstInputValue<S, I>>;
+pub type DefaultInputValue<S, I, A = Global> =
+  crate::value::DefaultInputValue<ConstInputValue<S, I, A>>;
 
 #[cfg(test)]
 mod tests;

@@ -579,15 +579,20 @@ materialise() {
 
   echo "perf: the base side is the merge-base's own tree, and laid over it from the head:"
   while IFS= read -r file; do
-    if [ ! -e "$PERF_WORK/base/$file" ]; then
-      note="added    "
-    elif cmp -s "$PERF_WORK/head/$file" "$PERF_WORK/base/$file"; then
-      note="identical"
-    else
+    from="$PERF_WORK/head/$file"
+    if [ -e "$PERF_WORK/base/$file" ]; then
       note="replaced "
+      if cmp -s "$from" "$PERF_WORK/base/$file"; then note="identical"; fi
+    elif [ -e "$PERF_WORK/head/ci/perf/base/$file" ]; then
+      # The merge-base is from before the interface that this file goes through, and gets one that
+      # asks it the same by the old one. It stands in `ci/perf/base/` as long as there are such bases.
+      from="$PERF_WORK/head/ci/perf/base/$file"
+      note="its own  "
+    else
+      note="added    "
     fi
     mkdir -p "$PERF_WORK/base/$(dirname "$file")"
-    cp "$PERF_WORK/head/$file" "$PERF_WORK/base/$file"
+    cp "$from" "$PERF_WORK/base/$file"
     echo "perf:   $note  $file"
   done < "$PERF_WORK/instrument.txt"
 
@@ -893,12 +898,19 @@ if [ "$want_wall" -eq 1 ]; then
   echo
   echo "perf: === wall clock ==="
 
+  # THE HEAP STAYS WITH THE PROCESS. glibc gives the free end of its heap back to the kernel after an
+  # iteration, on one side and not on the other, as small blocks happen to lie, and the next iteration
+  # faults the pages in again: 1,800 for a result of 12 MB, a quarter of its time. So both keep it.
+  keep_heap=(env MALLOC_TRIM_THRESHOLD_=4294967296 MALLOC_MMAP_THRESHOLD_=33554432)
+
   base_files=""
   head_files=""
   for round in $(seq 1 "$PERF_ROUNDS"); do
     # Interleaved, base then head, one round at a time. See the header.
-    "$wall_base" --rounds "$PERF_INNER_ROUNDS" --json "$PERF_WORK/base.wall.$round.json" > /dev/null
-    "$wall_head" --rounds "$PERF_INNER_ROUNDS" --json "$PERF_WORK/head.wall.$round.json" > /dev/null
+    "${keep_heap[@]}" "$wall_base" --rounds "$PERF_INNER_ROUNDS" \
+      --json "$PERF_WORK/base.wall.$round.json" > /dev/null
+    "${keep_heap[@]}" "$wall_head" --rounds "$PERF_INNER_ROUNDS" \
+      --json "$PERF_WORK/head.wall.$round.json" > /dev/null
     base_files="${base_files:+$base_files,}$PERF_WORK/base.wall.$round.json"
     head_files="${head_files:+$head_files,}$PERF_WORK/head.wall.$round.json"
   done
@@ -912,6 +924,26 @@ if [ "$want_wall" -eq 1 ]; then
     --accept-file "$PERF_WORK/accept.txt" \
     --summary "$PERF_WORK/summary.md" \
     --outcome "$PERF_WORK/wall.outcome" || status=1
+
+  # A user's program meets glibc's own rule, so the parse rows are read under it too, and shown.
+  "$wall_base" --rounds 2 --json "$PERF_WORK/base.own-heap.json" > /dev/null
+  "$wall_head" --rounds 2 --json "$PERF_WORK/head.own-heap.json" > /dev/null
+  python3 - "$PERF_WORK" "$base_files" "$head_files" <<'NOTE' | tee -a "$PERF_WORK/summary.md"
+import json, sys
+work, *kept = sys.argv[1:]
+read = lambda path: json.load(open(path))["workloads"]
+sides = [([read(p) for p in files.split(",")], read(f"{work}/{side}.own-heap.json"))
+         for side, files in zip(("base", "head"), kept)]
+print("\nThe parse rows at their larger size, ms an iteration. With the heap given back by the C")
+print("library's own rule a row may pay for its pages in every iteration; nothing is gated here.\n")
+print("| workload | base, heap kept | base, own rule | head, heap kept | head, own rule |")
+print("|---|--:|--:|--:|--:|")
+for name, row in sides[0][1].items():
+    if name.startswith("parse_"):
+        cells = [f"{ns / 1e6:.3f}" for rounds, own in sides
+                 for ns in (min(r[name]["hi"] for r in rounds), own[name]["hi"])]
+        print(f"| {name} | " + " | ".join(cells) + " |")
+NOTE
 fi
 
 if [ "$want_icount" -eq 1 ]; then

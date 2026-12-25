@@ -8,7 +8,7 @@
 use std::vec::Vec;
 
 use smear_lexer::graphql::syntactic::SyntacticTokenKind;
-use tokora::{FatalContext, Parse, ParseAttempt, Parser, SimpleSpan, utils::Equivalent};
+use tokora::{FatalContext, PResult, ParseAttempt, SimpleSpan, utils::Equivalent};
 
 use super::description;
 use crate::graphql::{
@@ -26,7 +26,7 @@ use crate::graphql::{
     UnionTypeExtension,
   },
   error::{ErrorData, Expectation, GraphqlErrors, Unclosed},
-  syntactic::{GraphqlInput, GraphqlLexer},
+  syntactic::{self, GraphqlInput, GraphqlLexer},
 };
 
 type StrCtx<'inp> = FatalContext<'inp, GraphqlLexer<'inp, str>, GraphqlErrors<&'inp str>, GraphQL>;
@@ -34,40 +34,25 @@ type SliceCtx<'inp> =
   FatalContext<'inp, GraphqlLexer<'inp, [u8]>, GraphqlErrors<&'inp [u8]>, GraphQL>;
 
 fn drive_str<'inp, O>(
-  parser: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, str, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp str>>,
+  parser: impl FnOnce(&mut GraphqlInput<'inp, StrCtx<'inp>>) -> PResult<'inp, O, StrCtx<'inp>>,
   source: &'inp str,
 ) -> Result<O, GraphqlErrors<&'inp str>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, str>, O, GraphqlErrors<&'inp str>, _, GraphQL>(
-    parser,
-  )
-  .parse_str(source)
+  syntactic::parse::<str, O>(parser, source)
 }
 
 fn drive_slice<'inp, O>(
-  parser: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  parser: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   source: &'inp [u8],
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(
-    parser,
-  )
-  .parse_slice(source)
+  syntactic::parse::<[u8], O>(parser, source)
 }
 
 #[cfg(feature = "bytes_1")]
 fn drive_bytes<'inp, O>(
-  parser: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  parser: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   source: &'inp ::bytes_1::Bytes,
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(
-    parser,
-  )
-  .parse_bytes(source)
+  syntactic::parse::<[u8], O>(parser, source)
 }
 
 macro_rules! accept_all {
@@ -210,7 +195,7 @@ fn input_value_and_field_definitions_use_committed_local_phases() {
       let error =
         InputValueDefinition::<_>::graphql(inp).expect_err("missing name should be rejected");
       let expected = matches!(
-        error.into_iter().next().expect("one error").into_data(),
+        error.into_error().into_iter().next().expect("one error").into_data(),
         ErrorData::UnexpectedToken(unexpected)
           if unexpected.expected() == &Expectation::Name
       );
@@ -219,7 +204,7 @@ fn input_value_and_field_definitions_use_committed_local_phases() {
         .expect("the rejected token remains available")
         .data()
         .kind();
-      Ok::<_, GraphqlErrors<&str>>((expected, next))
+      Ok((expected, next))
     },
     ": Int",
   )
@@ -569,7 +554,7 @@ fn directive_locations_are_exact_and_lossless_at_the_token_level() {
   let next = drive_str(
     |inp| {
       Location::graphql(inp).expect_err("unknown directive location is rejected");
-      Ok::<_, GraphqlErrors<&str>>(
+      Ok(
         inp
           .next()?
           .expect("unknown directive location is consumed")
@@ -1091,7 +1076,7 @@ fn described_type_definition_commits_after_a_description() {
       let error = Described::<TypeDefinition<_>, _>::graphql(inp)
         .expect_err("a described non-type head is committed");
       let reported_query = matches!(
-        error.into_iter().next().expect("one error").into_data(),
+        error.into_error().into_iter().next().expect("one error").into_data(),
         ErrorData::UnexpectedToken(unexpected)
           if unexpected.expected() == &Expectation::Production("a type definition")
             && unexpected.found() == Some(&SyntacticTokenKind::Identifier)
@@ -1101,7 +1086,7 @@ fn described_type_definition_commits_after_a_description() {
         .expect("the token after the consumed fused head remains available")
         .data()
         .kind();
-      Ok::<_, GraphqlErrors<&str>>((reported_query, next))
+      Ok((reported_query, next))
     },
     "\"doc\" query tail",
   )
@@ -1507,45 +1492,44 @@ fn a_rejected_definition_head_names_the_production_it_expected() {
 /// without fabricating a closer token.
 #[test]
 fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
-  use smear_lexer::SyntaxErrorKind;
-  use tokora::{
-    ParserContext,
-    cache::DefaultCache,
-    emitter::{DiagnosticKind, Verbose},
-  };
+  use smear_lexer::{SyntaxErrorKind, limits::SyntacticLimits};
+  use tokora::{Limits, ParserContext, Verbose, emitter::DiagnosticKind, parse::parse_with};
 
-  type Lx<'inp> = GraphqlLexer<'inp, str>;
   type Vx<'inp> = ParserContext<
     'inp,
-    Lx<'inp>,
-    Verbose<GraphqlErrors<&'inp str>, SimpleSpan, GraphQL>,
-    DefaultCache<'inp, Lx<'inp>>,
+    GraphqlLexer<'inp, str>,
+    GraphqlErrors<&'inp str>,
+    Verbose<GraphqlErrors<&'inp str>, SimpleSpan>,
     GraphQL,
   >;
 
+  /// What `f` gives over `src`, of which it may read `items` tokens and lexer errors together, and
+  /// what it told.
+  fn drive_within<'inp, O>(
+    f: impl FnMut(&mut GraphqlInput<'inp, Vx<'inp>>) -> PResult<'inp, O, Vx<'inp>>,
+    src: &'inp str,
+    items: usize,
+  ) -> (O, Vec<(SimpleSpan, SyntaxErrorKind)>) {
+    let limits = Limits::DEFAULT.with_items(items);
+    let state = SyntacticLimits::new();
+    let (out, emitter) = parse_with::<Vx<'inp>, _>(f, src, state, Verbose::default(), limits);
+    let mut recorded = Vec::new();
+    for diag in emitter.diagnostics() {
+      if let DiagnosticKind::Error(errs) = diag.kind() {
+        for err in errs.iter() {
+          recorded.push((err.span(), err.kind()));
+        }
+      }
+    }
+    let out = out.expect("Verbose emitter recovers without returning Err");
+    (out, recorded)
+  }
+
   fn drive_verbose<'inp, O>(
-    mut f: impl for<'c> FnMut(
-      &mut GraphqlInput<'inp, 'c, str, Vx<'inp>>,
-    ) -> Result<O, GraphqlErrors<&'inp str>>,
+    f: impl FnMut(&mut GraphqlInput<'inp, Vx<'inp>>) -> PResult<'inp, O, Vx<'inp>>,
     src: &'inp str,
   ) -> (O, Vec<(SimpleSpan, SyntaxErrorKind)>) {
-    Parser::with_parser_and_context::<'inp, Lx<'inp>, _, Vx<'inp>, _, GraphQL>(
-      |inp: &mut GraphqlInput<'inp, '_, str, Vx<'inp>>| {
-        let out = f(inp)?;
-        let mut recorded = Vec::new();
-        for diag in inp.emitter_ref().diagnostics() {
-          if let DiagnosticKind::Error(errs) = diag.kind() {
-            for err in errs.iter() {
-              recorded.push((err.span(), err.kind()));
-            }
-          }
-        }
-        Ok((out, recorded))
-      },
-      ParserContext::of(Verbose::default()),
-    )
-    .parse_str(src)
-    .expect("Verbose emitter recovers without returning Err")
+    drive_within(f, src, usize::MAX)
   }
 
   // Empty `{}` inside a multi-definition document records `UnexpectedToken` at `}` and continues
@@ -1721,32 +1705,15 @@ fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
     [(SimpleSpan::new(2, 3), SyntaxErrorKind::UnexpectedToken)]
   );
 
-  // Bounded Verbose recovery must not re-probe malformed EOF suffixes and trip a tight TokenBudget.
-  fn drive_bounded<'inp>(
-    src: &'inp str,
+  // Bounded Verbose recovery must not re-probe malformed EOF suffixes and trip a tight budget.
+  fn drive_bounded(
+    src: &str,
     budget: usize,
   ) -> (
     DirectiveLocations<Location>,
     Vec<(SimpleSpan, SyntaxErrorKind)>,
   ) {
-    Parser::with_parser_and_context::<'inp, Lx<'inp>, _, Vx<'inp>, _, GraphQL>(
-      |inp: &mut GraphqlInput<'inp, '_, str, Vx<'inp>>| {
-        let out = DirectiveLocations::<Location>::graphql(inp)?;
-        let mut recorded = Vec::new();
-        for diag in inp.emitter_ref().diagnostics() {
-          if let DiagnosticKind::Error(errs) = diag.kind() {
-            for err in errs.iter() {
-              recorded.push((err.span(), err.kind()));
-            }
-          }
-        }
-        Ok((out, recorded))
-      },
-      ParserContext::of(Verbose::default())
-        .with_token_budget(tokora::input::TokenBudget::with_limitation(budget)),
-    )
-    .parse_str(src)
-    .expect("tight TokenBudget recovers without re-probing EOF")
+    drive_within(DirectiveLocations::<Location>::graphql, src, budget)
   }
   let (locs, diags) = drive_bounded("|?", 3);
   assert!(locs.locations().is_empty());

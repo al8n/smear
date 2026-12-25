@@ -4,8 +4,8 @@
 //! it expects, and whether it ends the parse.
 
 use tokora::{
-  SimpleSpan as Span,
-  error::{MaybeTerminal, NonAssociativeChain, PrattStackFull, UnexpectedEoLhs, UnexpectedEoRhs},
+  Halt, SimpleSpan as Span,
+  error::{NonAssociativeChain, UnexpectedEoLhs, UnexpectedEoRhs},
 };
 
 use crate::graphqlx::{
@@ -26,22 +26,12 @@ fn expected<S, T, StateError>(
 }
 
 #[test]
-fn a_missing_operand_routes_on_its_terminal_mark() {
-  let cases: [(Errs, Errs); 2] = [
-    (
-      UnexpectedEoLhs::<usize, GraphQLx>::eolhs_of(7).into(),
-      UnexpectedEoLhs::<usize, GraphQLx>::eolhs_of(7)
-        .into_terminal()
-        .into(),
-    ),
-    (
-      UnexpectedEoRhs::<usize, GraphQLx>::eorhs_of(7).into(),
-      UnexpectedEoRhs::<usize, GraphQLx>::eorhs_of(7)
-        .into_terminal()
-        .into(),
-    ),
+fn a_missing_operand_is_refused_against_a_constant_value() {
+  let cases: [Errs; 2] = [
+    UnexpectedEoLhs::<usize, GraphQLx>::eolhs_of(7).into(),
+    UnexpectedEoRhs::<usize, GraphQLx>::eorhs_of(7).into(),
   ];
-  for (missing, stopped) in cases {
+  for missing in cases {
     assert_eq!(missing.len(), 1);
     assert_eq!(missing[0].span(), Span::new(7, 7));
     assert!(!missing.is_terminal());
@@ -49,9 +39,6 @@ fn a_missing_operand_routes_on_its_terminal_mark() {
       expected(missing[0].data()),
       Some(Expectation::ConstInputValue)
     );
-    assert_eq!(stopped.len(), 1);
-    assert_eq!(stopped[0].span(), Span::new(7, 7));
-    assert!(stopped.is_terminal());
   }
 }
 
@@ -66,7 +53,7 @@ fn a_repeated_non_associative_operator_is_a_token_refusal() {
 
 #[test]
 fn a_full_operator_stack_ends_the_parse() {
-  let errors: Errs = PrattStackFull::<usize, GraphQLx>::of(9, 32).into();
+  let errors: Errs = Halt::operators(9_usize, 32).into();
   assert_eq!(errors.len(), 1);
   assert_eq!(errors[0].span(), Span::new(9, 9));
   assert!(errors.is_terminal());
@@ -78,7 +65,7 @@ fn a_full_operator_stack_ends_the_parse() {
 fn the_lossless_container_holds_each_refusal_alike() {
   type Lossless = crate::graphqlx::lossless::GraphqlxLosslessErrors<&'static str>;
 
-  let cells: [(Lossless, usize, bool, Option<Expectation>); 5] = [
+  let cells: [(Lossless, usize, bool, Option<Expectation>); 4] = [
     (
       UnexpectedEoLhs::<usize, GraphQLx>::eolhs_of(7).into(),
       7,
@@ -92,25 +79,12 @@ fn the_lossless_container_holds_each_refusal_alike() {
       Some(Expectation::ConstInputValue),
     ),
     (
-      UnexpectedEoRhs::<usize, GraphQLx>::eorhs_of(7)
-        .into_terminal()
-        .into(),
-      7,
-      true,
-      None,
-    ),
-    (
       NonAssociativeChain::<usize, GraphQLx>::of(4).into(),
       4,
       false,
       Some(Expectation::Unspecified),
     ),
-    (
-      PrattStackFull::<usize, GraphQLx>::of(9, 32).into(),
-      9,
-      true,
-      None,
-    ),
+    (Halt::operators(9_usize, 32).into(), 9, true, None),
   ];
   for (errors, at, terminal, expectation) in cells {
     assert_eq!(errors.len(), 1);

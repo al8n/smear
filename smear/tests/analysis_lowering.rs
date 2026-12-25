@@ -1528,13 +1528,7 @@ fn a_word_of_the_text_leads_to_the_source() {
 #[cfg(feature = "validator")]
 mod schema {
   use smear::{
-    lexer::tokora::{Parse as _, Parser},
-    parser::graphql::{
-      GraphQL,
-      ast::ExecutableDocument,
-      error::GraphqlErrors,
-      syntactic::{GraphqlLexer, executable_document},
-    },
+    parser::graphql::syntactic::{self, executable_document},
     validator::{Budget, First, Rule, Scratch, validate_executable},
   };
 
@@ -1670,15 +1664,7 @@ mod schema {
       ("{ f(c: {a: 1}) }", true),
       ("{ f(c: {a: 1, b: 2}) }", false),
     ] {
-      let document = Parser::with_parser::<
-        GraphqlLexer<'_, str>,
-        ExecutableDocument<&str>,
-        GraphqlErrors<&str>,
-        _,
-        GraphQL,
-      >(executable_document)
-      .parse_str(request)
-      .expect("the request parses");
+      let document = syntactic::parse(executable_document, request).expect("the request parses");
       let mut sink = First::new();
       let answer = validate_executable(
         &schema,

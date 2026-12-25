@@ -17,8 +17,12 @@
 
 use smear::parser::graphqlx::{
   kinds::{GraphQLxLang, SyntaxKind as X},
-  lossless::{parse_document, runner::test_support::open_raw_kind},
+  lossless::{
+    parse_document,
+    runner::test_support::{nest, open_raw_kind},
+  },
 };
+use tokora::cst::MAX_TREE_DEPTH;
 
 /// The node-kind pre-order of a parse's *tokens*, in document order.
 fn token_kinds(node: &rowan::SyntaxNode<GraphQLxLang>) -> Vec<X> {
@@ -29,13 +33,12 @@ fn token_kinds(node: &rowan::SyntaxNode<GraphQLxLang>) -> Vec<X> {
     .collect()
 }
 
-/// The GraphQLx sink builds, which is the whole of Task 1's payoff.
+/// The GraphQLx sink builds.
 ///
-/// **`cargo check` cannot show this and `cargo test` can.** tokora's `cst::Sink` gates on
-/// `L::SURFACES_TRIVIA` in an inline `const` block (`tokora/src/cst/sink.rs:573-582`), so a
-/// trivia-skipping lexer is a post-monomorphization `E0080` at build/test/doc time and a green
-/// `cargo check`. Task 1 added the declaration to both `token_impl!` arms; this is the first place
-/// a GraphQLx `Sink` is monomorphized, so the *existence* of this test's binary is the evidence.
+/// **`cargo check` cannot show this and `cargo test` can.** tokora's `cst::Sink` asks for
+/// `L::SURFACES_TRIVIA` in an inline `const` block, so a trivia-skipping lexer is a
+/// post-monomorphization `E0080` at build/test/doc time and a green `cargo check`. That this test's
+/// binary *exists* is the evidence.
 #[test]
 fn the_graphqlx_sink_builds_at_all() {
   let parse = parse_document("");
@@ -106,7 +109,7 @@ fn the_tree_carries_the_mappers_images_in_document_order() {
 
 /// The predicate the validator wraps rejects out-of-space raws.
 ///
-/// `KindValidator::admits` is `pub(crate)` in tokora (`cst/profile.rs:77`), so there is no public
+/// `KindValidator::admits` is `pub(crate)` in tokora (`cst/profile.rs`), so there is no public
 /// door to evaluate a profile's predicate from a test. `X::from_raw` *is* the predicate:
 /// `profile()` passes `KindValidator::new(|raw| X::from_raw(raw).is_some())`, and a fn pointer that
 /// is literally this expression cannot disagree with it.
@@ -129,11 +132,11 @@ fn the_kind_predicate_the_validator_wraps_rejects_out_of_space_raws() {
 /// Constructing the profile does not panic.
 ///
 /// `CstProfile::new` asserts in EVERY build that its own validator admits `error_kind` and
-/// `gap_kind` (`cst/profile.rs:140`) — a profile cannot describe a sink that would refuse its own
+/// `gap_kind` (`cst/profile.rs`) — a profile cannot describe a sink that would refuse its own
 /// output. Calling it is therefore itself an assertion about `X::Error` and `X::Gap`.
 #[test]
 fn constructing_the_profile_does_not_panic() {
-  let _ = smear::parser::graphqlx::lossless::profile::<str>();
+  let _ = smear::parser::graphqlx::lossless::profile();
 }
 
 /// The profile's validator refuses an out-of-space kind at the emit door.
@@ -177,6 +180,29 @@ fn the_profile_validator_refuses_an_out_of_space_kind_at_the_emit_door() {
     message.contains("outside the dialect's own kind space"),
     "expected the sink's own kind-validator refusal message, got a different panic: {message:?}"
   );
+}
+
+/// A tree that is too deep to be released is not made, and that is no panic: the text stands whole
+/// under the root, and a diagnostic over all of it says that there is no more.
+///
+/// No text is known to come to that, since only a bracket makes levels of the tree and a door counts
+/// the brackets. So the nodes are opened by hand.
+#[test]
+fn a_tree_that_is_too_deep_is_an_answer_too() {
+  let src = "a b";
+
+  // The root is a level as well.
+  let deepest = nest(src, MAX_TREE_DEPTH - 1);
+  assert!(!deepest.has_errors());
+  assert_eq!(deepest.syntax().descendants().count(), MAX_TREE_DEPTH);
+
+  let deeper = nest(src, MAX_TREE_DEPTH);
+  assert_eq!(token_kinds(&deeper.syntax()), [X::Gap]);
+  assert_eq!(deeper.syntax().descendants().count(), 1);
+  assert_eq!(deeper.syntax().text().to_string(), src);
+  assert!(deeper.has_errors());
+  assert_eq!(deeper.diagnostics().len(), 1);
+  assert_eq!(deeper.diagnostics()[0].span(), 0..src.len());
 }
 
 /// A materialization failure names **this** dialect's sink.

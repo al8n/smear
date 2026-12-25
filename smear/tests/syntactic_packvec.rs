@@ -1,5 +1,5 @@
 #![cfg(all(
-  feature = "packvec_0_1",
+  feature = "packvec_0_2",
   any(feature = "std", feature = "alloc"),
   any(feature = "graphql", feature = "graphqlx")
 ))]
@@ -22,16 +22,14 @@
 /// The kind and the span of every item a syntactic lexer yields, `None` for an item that is an
 /// error.
 macro_rules! lex_all {
-  ($lexer:expr) => {{
-    let mut lexer = $lexer;
+  ($tokens:expr) => {{
     let mut items = Vec::new();
-    while let Some(item) = lexer.lex() {
-      let span = lexer.span();
-      items.push((
-        item.ok().map(|token| format!("{:?}", token.kind())),
-        span.start(),
-        span.end(),
-      ));
+    for item in $tokens {
+      let kind = match item.data {
+        Lexed::Token(token) => Some(format!("{:?}", token.kind())),
+        Lexed::Error(_) => None,
+      };
+      items.push((kind, item.span.start(), item.span.end()));
     }
     items
   }};
@@ -39,9 +37,9 @@ macro_rules! lex_all {
 
 /// The errors of the first item of a syntactic lexer, which must be a refusal.
 macro_rules! refusal {
-  ($lexer:expr) => {
-    match $lexer.lex() {
-      Some(Err(errors)) => errors,
+  ($tokens:expr) => {
+    match $tokens.next().map(|item| item.data) {
+      Some(Lexed::Error(errors)) => errors,
       other => panic!("expected a refusal, got {other:?}"),
     }
   };
@@ -49,7 +47,7 @@ macro_rules! refusal {
 
 #[cfg(feature = "graphql")]
 mod graphql {
-  use smear::lexer::{graphql::syntactic::SyntacticLexer, tokora::Lexer as _};
+  use smear::lexer::{Tokens, graphql::syntactic::SyntacticLexer, tokora::lexer::Lexed};
 
   /// A document with every entry kind, and non-ASCII where a source type's text rule matters: a
   /// comment, a block-string description and inline strings.
@@ -66,7 +64,7 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
 
   #[test]
   fn the_four_texts_lex_like_str() {
-    let want = lex_all!(SyntacticLexer::<str>::new(DOC));
+    let want = lex_all!(Tokens::<SyntacticLexer<'_>>::new(DOC));
     assert!(
       want.iter().all(|(kind, _, _)| kind.is_some()),
       "the document must lex without an error item: {want:?}"
@@ -77,7 +75,7 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
       ($source:ty, $label:literal) => {{
         let owned = <$source as crate::Make>::make(DOC);
         assert_eq!(
-          lex_all!(SyntacticLexer::<$source>::new(&owned)),
+          lex_all!(Tokens::<SyntacticLexer<'_, $source>>::new(&owned)),
           want,
           $label
         );
@@ -93,11 +91,11 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
   #[test]
   fn the_two_byte_texts_refuse_what_a_byte_slice_refuses() {
     for doc in ILL_FORMED {
-      let want = refusal!(SyntacticLexer::<[u8]>::new(doc));
+      let want = refusal!(Tokens::<SyntacticLexer<'_, [u8]>>::new(doc));
 
       let owned = crate::PackBytes::copy_from_slice(doc);
       assert_eq!(
-        refusal!(SyntacticLexer::<crate::PackBytes>::new(&owned)),
+        refusal!(Tokens::<SyntacticLexer<'_, crate::PackBytes>>::new(&owned)),
         want,
         "shared Bytes: {}",
         doc.escape_ascii()
@@ -105,7 +103,9 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
 
       let owned = crate::PackHeapBytes::copy_from_slice(doc);
       assert_eq!(
-        refusal!(SyntacticLexer::<crate::PackHeapBytes>::new(&owned)),
+        refusal!(Tokens::<SyntacticLexer<'_, crate::PackHeapBytes>>::new(
+          &owned
+        )),
         want,
         "compact Bytes: {}",
         doc.escape_ascii()
@@ -115,15 +115,7 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
 
   #[cfg(feature = "parser")]
   mod parse {
-    use smear::{
-      lexer::tokora::{Parse as _, Parser},
-      parser::graphql::{
-        GraphQL,
-        ast::Document,
-        error::GraphqlErrors,
-        syntactic::{GraphqlLexer, document},
-      },
-    };
+    use smear::parser::graphql::{syntactic as graphql_syntactic, syntactic::document};
 
     use super::DOC;
 
@@ -132,15 +124,8 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
     macro_rules! outline {
       ($source:ty) => {{
         let owned = <$source as crate::Make>::make(DOC);
-        let parsed = Parser::with_parser::<
-          GraphqlLexer<'_, $source>,
-          Document<$source>,
-          GraphqlErrors<$source>,
-          _,
-          GraphQL,
-        >(document)
-        .parse(&owned)
-        .expect("the document parses");
+        let parsed =
+          graphql_syntactic::parse::<$source, _>(document, &owned).expect("the document parses");
         (
           parsed.span().start(),
           parsed.span().end(),
@@ -151,15 +136,7 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
 
     #[test]
     fn the_four_texts_parse_like_str() {
-      let parsed = Parser::with_parser::<
-        GraphqlLexer<'_, str>,
-        Document<&str>,
-        GraphqlErrors<&str>,
-        _,
-        GraphQL,
-      >(document)
-      .parse_str(DOC)
-      .expect("the document parses");
+      let parsed = graphql_syntactic::parse(document, DOC).expect("the document parses");
       let want = (
         parsed.span().start(),
         parsed.span().end(),
@@ -177,7 +154,7 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
 
 #[cfg(feature = "graphqlx")]
 mod graphqlx {
-  use smear::lexer::{graphqlx::syntactic::SyntacticLexer, tokora::Lexer as _};
+  use smear::lexer::{Tokens, graphqlx::syntactic::SyntacticLexer, tokora::lexer::Lexed};
 
   /// A document with every entry kind, and non-ASCII where a source type's text rule matters: a
   /// comment and a block-string description.
@@ -193,7 +170,7 @@ extend type User<String> { displayName: String }
 
   #[test]
   fn the_four_texts_lex_like_str() {
-    let want = lex_all!(SyntacticLexer::<str>::new(DOC));
+    let want = lex_all!(Tokens::<SyntacticLexer<'_>>::new(DOC));
     assert!(
       want.iter().all(|(kind, _, _)| kind.is_some()),
       "the document must lex without an error item: {want:?}"
@@ -204,7 +181,7 @@ extend type User<String> { displayName: String }
       ($source:ty, $label:literal) => {{
         let owned = <$source as crate::Make>::make(DOC);
         assert_eq!(
-          lex_all!(SyntacticLexer::<$source>::new(&owned)),
+          lex_all!(Tokens::<SyntacticLexer<'_, $source>>::new(&owned)),
           want,
           $label
         );
@@ -220,11 +197,11 @@ extend type User<String> { displayName: String }
   #[test]
   fn the_two_byte_texts_refuse_what_a_byte_slice_refuses() {
     for doc in ILL_FORMED {
-      let want = refusal!(SyntacticLexer::<[u8]>::new(doc));
+      let want = refusal!(Tokens::<SyntacticLexer<'_, [u8]>>::new(doc));
 
       let owned = crate::PackBytes::copy_from_slice(doc);
       assert_eq!(
-        refusal!(SyntacticLexer::<crate::PackBytes>::new(&owned)),
+        refusal!(Tokens::<SyntacticLexer<'_, crate::PackBytes>>::new(&owned)),
         want,
         "shared Bytes: {}",
         doc.escape_ascii()
@@ -232,7 +209,9 @@ extend type User<String> { displayName: String }
 
       let owned = crate::PackHeapBytes::copy_from_slice(doc);
       assert_eq!(
-        refusal!(SyntacticLexer::<crate::PackHeapBytes>::new(&owned)),
+        refusal!(Tokens::<SyntacticLexer<'_, crate::PackHeapBytes>>::new(
+          &owned
+        )),
         want,
         "compact Bytes: {}",
         doc.escape_ascii()
@@ -242,15 +221,7 @@ extend type User<String> { displayName: String }
 
   #[cfg(feature = "parser")]
   mod parse {
-    use smear::{
-      lexer::tokora::{Parse as _, Parser},
-      parser::graphqlx::{
-        GraphQLx,
-        ast::Document,
-        error::GraphqlxErrors,
-        syntactic::{GraphqlxLexer, document},
-      },
-    };
+    use smear::parser::graphqlx::syntactic::{self, document};
 
     use super::DOC;
 
@@ -259,15 +230,7 @@ extend type User<String> { displayName: String }
     macro_rules! outline {
       ($source:ty) => {{
         let owned = <$source as crate::Make>::make(DOC);
-        let parsed = Parser::with_parser::<
-          GraphqlxLexer<'_, $source>,
-          Document<$source>,
-          GraphqlxErrors<$source>,
-          _,
-          GraphQLx,
-        >(document)
-        .parse(&owned)
-        .expect("the document parses");
+        let parsed = syntactic::parse::<$source, _>(document, &owned).expect("the document parses");
         (
           parsed.span().start(),
           parsed.span().end(),
@@ -278,15 +241,7 @@ extend type User<String> { displayName: String }
 
     #[test]
     fn the_four_texts_parse_like_str() {
-      let parsed = Parser::with_parser::<
-        GraphqlxLexer<'_, str>,
-        Document<&str>,
-        GraphqlxErrors<&str>,
-        _,
-        GraphQLx,
-      >(document)
-      .parse_str(DOC)
-      .expect("the document parses");
+      let parsed = syntactic::parse(document, DOC).expect("the document parses");
       let want = (
         parsed.span().start(),
         parsed.span().end(),
@@ -309,22 +264,22 @@ extend type User<String> { displayName: String }
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackBytes = packvec_0_1::Vec<u8>;
+type PackBytes = packvec_0_2::Vec<u8>;
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
+type PackHeapBytes = packvec_0_2::Vec<u8, packvec_0_2::typenum::U0>;
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackText = packvec_0_1::Utf8Bytes;
+type PackText = packvec_0_2::Utf8Bytes;
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;
+type PackHeapText = packvec_0_2::Utf8Vec<packvec_0_2::typenum::U0>;
 
 /// A source built from text, which the four of them take by a constructor of their own: the
 /// handle's budget decides which `From` impls it has.

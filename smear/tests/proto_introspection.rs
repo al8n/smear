@@ -31,12 +31,9 @@ use core::num::NonZeroU32;
 
 use smear::{
   json::write_response_with,
-  lexer::tokora::{Parse as _, Parser},
   parser::graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
+    ast::ExecutableDocument,
+    syntactic::{self, executable_document, type_system_document},
   },
   proto::{Children, Executor, Kind, Leaf, Limits, Node, Resource, Response, Values},
   validator::{Budget, First, Schema, Scratch, validate_executable},
@@ -112,25 +109,9 @@ impl Values for Space {
 
 /// Parses an SDL and a query into the two borrows an [`Executor`] is built from.
 fn compile<'q>(sdl: &str, query: &'q str) -> (Schema, ExecutableDocument<&'q str>) {
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, sdl).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(query)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, query).expect("the query parses");
   (schema, document)
 }
 

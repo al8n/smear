@@ -76,13 +76,9 @@
 use std::{collections::BTreeSet, path::PathBuf};
 
 use smear::parser::graphqlx::{
-  GraphQLx,
-  ast::{Document, ExecutableDocument, TypeSystemDocument},
-  error::GraphqlxErrors,
   lossless::{parse_document, parse_executable_document, parse_type_system_document},
-  syntactic::{GraphqlxLexer, document, executable_document, type_system_document},
+  syntactic::{self, document, executable_document, type_system_document},
 };
-use tokora::{Parse as _, Parser};
 
 #[path = "support/graphqlx_padding.rs"]
 mod padding;
@@ -105,17 +101,8 @@ fn lossless_has_errors(src: &str) -> bool {
 /// `parse_document` does not check for end-of-input, and `document` is nonetheless a whole-input
 /// production because its repetition re-enters the entry dispatcher on trailing junk and fails
 /// there rather than leaving it behind.
-fn syntactic_has_errors<'inp>(src: &'inp str) -> bool {
-  Parser::with_parser::<
-    'inp,
-    GraphqlxLexer<'inp, str>,
-    Document<&'inp str>,
-    GraphqlxErrors<&'inp str>,
-    _,
-    GraphQLx,
-  >(document)
-  .parse_str(src)
-  .is_err()
+fn syntactic_has_errors(src: &str) -> bool {
+  syntactic::parse(document, src).is_err()
 }
 
 /// The syntactic verdict for the **SDL-only** root — `use` items and type-system entries, no
@@ -124,32 +111,14 @@ fn syntactic_has_errors<'inp>(src: &'inp str) -> bool {
 /// Whole-input for [`syntactic_has_errors`]'s reason: the repetition re-enters the entry
 /// dispatcher on anything it cannot stop at, so a trailing executable definition fails there
 /// rather than being left behind.
-fn syntactic_type_system_has_errors<'inp>(src: &'inp str) -> bool {
-  Parser::with_parser::<
-    'inp,
-    GraphqlxLexer<'inp, str>,
-    TypeSystemDocument<&'inp str>,
-    GraphqlxErrors<&'inp str>,
-    _,
-    GraphQLx,
-  >(type_system_document)
-  .parse_str(src)
-  .is_err()
+fn syntactic_type_system_has_errors(src: &str) -> bool {
+  syntactic::parse(type_system_document, src).is_err()
 }
 
 /// The syntactic verdict for the **executable-only** root,
 /// [`syntactic_type_system_has_errors`]'s mirror.
-fn syntactic_executable_has_errors<'inp>(src: &'inp str) -> bool {
-  Parser::with_parser::<
-    'inp,
-    GraphqlxLexer<'inp, str>,
-    ExecutableDocument<&'inp str>,
-    GraphqlxErrors<&'inp str>,
-    _,
-    GraphQLx,
-  >(executable_document)
-  .parse_str(src)
-  .is_err()
+fn syntactic_executable_has_errors(src: &str) -> bool {
+  syntactic::parse(executable_document, src).is_err()
 }
 
 /// The cross-suite invariant: both suites must agree on *whether* the input is valid GraphQLx.

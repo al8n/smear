@@ -7,15 +7,10 @@ use std::{
 use smear_compiler::schema::Schema;
 use smear_parser::{
   graphql::{
-    GraphQL,
-    ast::{ExecutableDefinition, ExecutableDocument, Selection, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
+    ast::{ExecutableDefinition, ExecutableDocument, Selection},
+    syntactic::{self, executable_document, type_system_document},
   },
-  lexer::{
-    limits::SyntacticLimits,
-    tokora::{Parse as _, Parser},
-  },
+  lexer::limits::SyntacticLimits,
 };
 
 use super::{
@@ -67,39 +62,22 @@ const BASE_SDL: &str = r#"
 "#;
 
 fn build_schema(sdl: &str) -> Schema {
-  let doc = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}\n---\n{sdl}"));
+  let doc = syntactic::parse(type_system_document, sdl)
+    .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}\n---\n{sdl}"));
   Schema::build(&doc).unwrap_or_else(|errors| panic!("fixture SDL does not build: {errors:?}"))
 }
 
 fn parse_doc(source: &str) -> ExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .unwrap_or_else(|errors| panic!("fixture query does not parse: {errors:?}\n---\n{source}"))
+  syntactic::parse(executable_document, source)
+    .unwrap_or_else(|errors| panic!("fixture query does not parse: {errors:?}\n---\n{source}"))
 }
 
 fn parse_doc_with_depth(source: &str, max_depth: usize) -> ExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str_with_state(source, SyntacticLimits::with_max_nesting_depth(max_depth))
+  syntactic::parse_with(
+    executable_document,
+    source,
+    SyntacticLimits::with_max_nesting_depth(max_depth),
+  )
   .unwrap_or_else(|errors| panic!("fixture query does not parse: {errors:?}\n---\n{source}"))
 }
 

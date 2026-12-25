@@ -12,10 +12,7 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use smear::parser::graphqlx::{
-  GraphQLx, ast::Document, error::GraphqlxErrors, syntactic::GraphqlxLexer,
-};
-use tokora::{Parse, Parser};
+use smear::parser::graphqlx::{ast::Document, error::GraphqlxErrors, syntactic};
 
 struct Fixture {
   name: &'static str,
@@ -45,18 +42,8 @@ const FIXTURES: &[Fixture] = &[
   },
 ];
 
-fn parse_smear_parser<'inp>(
-  source: &'inp str,
-) -> Result<Document<&'inp str>, GraphqlxErrors<&'inp str>> {
-  Parser::with_parser::<
-    'inp,
-    GraphqlxLexer<'inp, str>,
-    Document<&'inp str>,
-    GraphqlxErrors<&'inp str>,
-    _,
-    GraphQLx,
-  >(Document::<&str>::graphqlx)
-  .parse_str(source)
+fn parse_smear_parser(source: &str) -> Result<Document<&str>, GraphqlxErrors<&str>> {
+  syntactic::parse(Document::<&str>::graphqlx, source)
 }
 
 /// One input type, named `Blocks{copy}`, whose fields default to blocks: every operator, a run of

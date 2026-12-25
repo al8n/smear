@@ -87,9 +87,9 @@
 //!
 //! **The exception lists are per axis and not per enum**, which is the one structural decision in
 //! here worth arguing. A single entry per enum would let a justification written for one contract
-//! change wave through the other: `ast/value.rs::ConstInputValue` has a recorded *attribute*
-//! difference and no recorded payload one, so a payload change to it still fails — under a shared
-//! entry it would not. An enum that is genuinely new needs a line in both.
+//! change wave through the other: `ast/value.rs::ConstInputValue` was recorded for its *attributes*
+//! long before a payload of it changed, and that change failed here until it had an entry of its
+//! own — under a shared entry it would not have. An enum that is genuinely new needs a line in both.
 //!
 //! A table entry matching nothing this scan still finds fails too, the same way
 //! `ci/source_census`'s own exemption table does: a stale entry hides the next real one exactly
@@ -592,34 +592,48 @@ const RECORDED_DIFFERENCES: &[Recorded] = &[
   },
   Recorded {
     file: "src/graphql/ast/value.rs",
+    name: "InputValue",
+    expected: &[
+      "#[derive(From, IsVariant, Unwrap, TryUnwrap)]",
+      "#[unwrap(ref, ref_mut)]",
+      "#[try_unwrap(ref, ref_mut)]",
+    ],
+    reason: "`Debug`, `Clone`, `PartialEq` and `Eq` left the derive list and are there all the same: \
+       the enum names the allocator of its containers, a derive would ask that for each of the four, \
+       and `node_traits!` below the enum asks it for `Clone` alone, and only to clone.",
+  },
+  Recorded {
+    file: "src/graphql/ast/value.rs",
     name: "ConstInputValue",
     expected: &[
-      "#[derive(Debug, Clone, PartialEq, Eq, From, IsVariant, Unwrap, TryUnwrap)]",
+      "#[derive(From, IsVariant, Unwrap, TryUnwrap)]",
       "#[unwrap(ref, ref_mut)]",
       "#[try_unwrap(ref, ref_mut)]",
     ],
     reason: "gained `From` in its derive list (merge base had none). Additive: `InputValue` beside it \
        has derived `From` since it was written, this is the one change the materialisation axis \
        makes to this file, and the doc comment directly above the derive says why — a shared \
-       value-tree production converts the leaf it just read, so one body builds both trees.",
+       value-tree production converts the leaf it just read, so one body builds both trees. The \
+       four traits of the standard library left it, as `InputValue`'s did.",
   },
   Recorded {
     file: "src/graphql/ast/materialized/mod.rs",
     name: "InputValue",
     expected: &[
-      "#[derive(Debug, Clone, PartialEq, From, IsVariant, Unwrap, TryUnwrap)]",
+      "#[derive(From, IsVariant, Unwrap, TryUnwrap)]",
       "#[unwrap(ref, ref_mut)]",
       "#[try_unwrap(ref, ref_mut)]",
     ],
     reason: "new enum: the materialised-number value tree's twin of `ast::InputValue`, gated behind \
-       `materialized-numbers`. No merge-base entry exists because the file did not. `Eq` is \
-       absent where the slice tree has it, because a materialised `Float` leaf is an `f64`.",
+       `materialized-numbers`. No merge-base entry exists because the file did not. \
+       `node_traits!` writes what the slice tree has but for `Eq`, because a materialised `Float` \
+       leaf is an `f64`.",
   },
   Recorded {
     file: "src/graphql/ast/materialized/mod.rs",
     name: "ConstInputValue",
     expected: &[
-      "#[derive(Debug, Clone, PartialEq, From, IsVariant, Unwrap, TryUnwrap)]",
+      "#[derive(From, IsVariant, Unwrap, TryUnwrap)]",
       "#[unwrap(ref, ref_mut)]",
       "#[try_unwrap(ref, ref_mut)]",
     ],
@@ -648,8 +662,7 @@ const RECORDED_DIFFERENCES: &[Recorded] = &[
 /// `ast/value.rs::ConstInputValue` is recorded above for gaining `From` in its derive list, and
 /// under a shared entry a payload change to any of its eight variants would ride in on that
 /// justification. An enum that is new needs a line in both tables; an enum whose attributes
-/// changed needs a line here only if its payloads changed too — which `ConstInputValue`'s
-/// absence from this table asserts.
+/// changed needs a line here only if its payloads changed too.
 const RECORDED_VARIANT_DIFFERENCES: &[Recorded] = &[
   Recorded {
     file: "src/graphql/error/mod.rs",
@@ -666,9 +679,10 @@ const RECORDED_VARIANT_DIFFERENCES: &[Recorded] = &[
       "TerminalEndOfInput",
       "NestingLimitExceeded",
       "TokenBudgetExhausted",
+      "OutOfMemory",
       "Other(std::borrow::Cow<'static, str>)",
     ],
-    reason: "SIX changes, and they were reviewed separately. (1) `IntOverflow(S)` became \
+    reason: "SEVEN changes, and they were reviewed separately. (1) `IntOverflow(S)` became \
        `IntOverflow(IntOverflow<S>)`. SOURCE-BREAKING, ACCEPTED AND DECLARED — see the section of \
        that name on `ErrorData` for what breaks, what it buys and why the alternatives are worse. \
        The variant predates the merge base, so this reshapes an old name rather than adding a new \
@@ -678,26 +692,26 @@ const RECORDED_VARIANT_DIFFERENCES: &[Recorded] = &[
        #169's repair. Not source-breaking — the enum is `#[non_exhaustive]`, so every downstream \
        exhaustive match already carries a wildcard — and it is a UNIT variant, so nothing binds. \
        It replaces `Other(\"nesting limit exceeded\")` because the PARSER now reads the \
-       discriminator back (the dialect's `MaybeTerminal` arm, read at five document-root catch \
+       discriminator back (the dialect's `is_terminal` arm, read at five document-root catch \
        sites), and a string comparison there is one rewording away from a permanent `false` with \
        nothing failing. (3) `TokenBudgetExhausted` is NEW, added by smear \
        issue #193. Not source-breaking either, and a unit variant for the same reason: it \
        carries no payload a match arm could bind. It exists because tokora refuses a durable \
        `TokenBudget` **silently** — the refusal has no diagnostic channel — so this variant is \
-       the whole of what a refused document reports, and its `MaybeTerminal` arm is what keeps \
+       the whole of what a refused document reports, and its `is_terminal` arm is what keeps \
        the drain above a root off a tail the input has already refused to lex. (4) \
        `TerminalEndOfInput` is NEW, added by smear issue #177. Not source-breaking either, and a \
        unit variant for the same reason. It exists because tokora marks the end-of-input error it \
        raises at a committed leaf when that end of input stands in for a terminal scanner stop \
        (`UnexpectedEnd::is_terminal`), and both `From<UnexpectedEot>` conversions used to read \
-       only the offset — landing a real stop on `EndOfInput`, whose `MaybeTerminal` arm answers \
+       only the offset — landing a real stop on `EndOfInput`, whose `is_terminal` arm answers \
        `false`, which is a document root resynchronising past a parse the scanner had already \
        given up on. A VARIANT AND NOT A `bool` FIELD ON `EndOfInput`, on two counts. A field is \
        the SOURCE-BREAKING option — `#[non_exhaustive]` covers additions, not a variant that \
        changes shape, so `EndOfInput(bool)` is an `E0532` at every downstream \
        `ErrorData::EndOfInput` pattern in every configuration. And a field is the one the gates \
        read least well: `error_data_variant_census`'s `tag` matches `$variant { .. }`, which fits \
-       a tuple variant and cannot see inside it, and the `MaybeTerminal` arm would become \
+       a tuple variant and cannot see inside it, and the `is_terminal` arm would become \
        `EndOfInput(t) => *t`, which compiles once and forces no decision again — THIS TABLE'S \
        payload axis would be the only reader that noticed. (5) FOURTEEN variants are REMOVED — \
        `InvalidEnumValue`, `InvalidBooleanValue`, `InvalidNullValue`, `InvalidFragmentName`, \
@@ -712,8 +726,10 @@ const RECORDED_VARIANT_DIFFERENCES: &[Recorded] = &[
        and its payload is a fieldless `Copy` kind: the syntactic `From<LexerErrors>` keeps a \
        non-empty batch's first span and first `SyntaxErrorKind` here instead of one shared \
        `Other(\"lexer error\")` note, so an unterminated string, a bad escape and a leading zero \
-       each reach a caller under their own `smear::syntax` code. The other seven lines above are \
-       the merge base's, unedited, and repeating them is the point — this entry approves six \
+       each reach a caller under their own `smear::syntax` code. (7) `OutOfMemory` is NEW, a unit \
+       variant and not source-breaking either: a parse takes its memory from the caller's \
+       allocator, and one that is refused memory says so. The other seven lines above are \
+       the merge base's, unedited, and repeating them is the point — this entry approves seven \
        named changes, not the enum.",
   },
   Recorded {
@@ -777,6 +793,39 @@ const RECORDED_VARIANT_DIFFERENCES: &[Recorded] = &[
        merge-base entry exists because the enum did not.",
   },
   Recorded {
+    file: "src/graphql/ast/value.rs",
+    name: "InputValue",
+    expected: &[
+      "Variable(VariableValue<S>)",
+      "Boolean(BooleanValue<S>)",
+      "String(StringValue<S>)",
+      "Float(FloatValue<S>)",
+      "Int(IntValue<S>)",
+      "Enum(EnumValue<S>)",
+      "Null(NullValue<S>)",
+      "List(List<S, A>)",
+      "Object(Object<S, A>)",
+    ],
+    reason: "the two containers name the allocator that they have their memory from. It is the heap of \
+       the program by default, so a type that is spelled `InputValue<S>` is the one it was.",
+  },
+  Recorded {
+    file: "src/graphql/ast/value.rs",
+    name: "ConstInputValue",
+    expected: &[
+      "Boolean(BooleanValue<S>)",
+      "String(StringValue<S>)",
+      "Float(FloatValue<S>)",
+      "Int(IntValue<S>)",
+      "Enum(EnumValue<S>)",
+      "Null(NullValue<S>)",
+      "List(ConstList<S, A>)",
+      "Object(ConstObject<S, A>)",
+    ],
+    reason: "the two containers name the allocator that they have their memory from, as `InputValue`'s \
+       above do.",
+  },
+  Recorded {
     file: "src/graphql/ast/materialized/mod.rs",
     name: "InputValue",
     expected: &[
@@ -787,15 +836,15 @@ const RECORDED_VARIANT_DIFFERENCES: &[Recorded] = &[
       "Int(IntValue<I>)",
       "Enum(AstEnumValue<S>)",
       "Null(AstNullValue<S>)",
-      "List(List<S, I>)",
-      "Object(Object<S, I>)",
+      "List(List<S, I, A>)",
+      "Object(Object<S, I, A>)",
     ],
     reason: "new enum: the materialised-number value tree's twin of `ast::InputValue`, variant for \
        variant with the slice tree and differing in the two numeric leaves. No merge-base entry \
        exists because the file did not. THE PAYLOAD PARAMETER IS PART OF THIS LIST: `Int`, `List` \
        and `Object` name `I`, and `Float` does not, which is the census reading off the \
        declaration that the width reaches the integer leaf and the containers over it and nothing \
-       else. Draft §3.5.2 makes `Float` IEEE 754 double precision at every reading of `Int`, so an \
+       else. `A` is where a container has its memory from, so the two containers alone name it. Draft §3.5.2 makes `Float` IEEE 754 double precision at every reading of `Int`, so an \
        `I` appearing on that line would be a defect this row fails on.",
   },
   Recorded {
@@ -808,8 +857,8 @@ const RECORDED_VARIANT_DIFFERENCES: &[Recorded] = &[
       "Int(IntValue<I>)",
       "Enum(AstEnumValue<S>)",
       "Null(AstNullValue<S>)",
-      "List(ConstList<S, I>)",
-      "Object(ConstObject<S, I>)",
+      "List(ConstList<S, I, A>)",
+      "Object(ConstObject<S, I, A>)",
     ],
     reason: "new enum, same reason as `materialized::InputValue` above, payload parameter included.",
   },
@@ -1038,8 +1087,8 @@ fn public_enum_attributes_and_payloads_match_the_merge_base_or_are_named() {
   // A scan that stops finding enums has nothing left to check; a scan that finds them and reads
   // no variants out of them is accounted for on the attribute axis and silent on the payload one.
   //
-  // 9 enums = 5 in error.rs + 2 in ast/value.rs + 2 in ast/materialized.rs. 92 variants =
-  // 58 + 17 + 17 across the same three files. Update either count only after checking why it
+  // 9 enums = 5 in error.rs + 2 in ast/value.rs + 2 in ast/materialized.rs. 93 variants =
+  // 59 + 17 + 17 across the same three files. Update either count only after checking why it
   // moved.
   //
   // It has moved twice, and these are the readings. `refactor/materialised-generic` deleted
@@ -1056,7 +1105,8 @@ fn public_enum_attributes_and_payloads_match_the_merge_base_or_are_named() {
   // and 14 `ErrorData` ones leaving. `RECORDED_REMOVALS` carries the seven. It then added
   // `ErrorData::Lexical`: 89 -> 90, and the recorded row carries it. And it added
   // `Expectation::Production` and `Expectation::Unspecified`: 90 -> 92, with a recorded row of
-  // their own.
+  // their own. `ErrorData::OutOfMemory` came with trees in the caller's allocator: 92 -> 93, one
+  // unit variant, and the recorded row carries it.
   assert_eq!(
     found.len(),
     9,
@@ -1067,8 +1117,8 @@ fn public_enum_attributes_and_payloads_match_the_merge_base_or_are_named() {
   );
   let variants_read: usize = found.iter().map(|enum_| enum_.variants.len()).sum();
   assert_eq!(
-    variants_read, 92,
-    "the scan read {variants_read} variant(s) out of 9 enums, expected 92 — an enum gained or \
+    variants_read, 93,
+    "the scan read {variants_read} variant(s) out of 9 enums, expected 93 — an enum gained or \
      lost one, or `read_variants` stopped seeing them",
   );
 

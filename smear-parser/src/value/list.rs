@@ -22,6 +22,12 @@ impl<Value, Span, Container> List<Value, Span, Container> {
   where
     Span: crate::value::Leaf,
   {
+    Self::from_parts(span, values)
+  }
+
+  /// The same with a span that comes out of another node, so that its obligation was taken there.
+  #[inline]
+  pub(crate) const fn from_parts(span: Span, values: Container) -> Self {
     Self {
       span,
       values,
@@ -48,6 +54,12 @@ impl<Value, Span, Container> List<Value, Span, Container> {
   #[inline]
   pub fn into_values(self) -> Container {
     self.values
+  }
+
+  /// The elements, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn values_mut(&mut self) -> &mut Container {
+    &mut self.values
   }
 }
 

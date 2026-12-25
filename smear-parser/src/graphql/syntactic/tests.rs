@@ -1,36 +1,25 @@
-use tokora::{FatalContext, Parse, ParseAttempt, Parser};
+use tokora::{FatalContext, PResult, ParseAttempt};
 
 use super::*;
-use crate::graphql::{GraphQL, ast, error::GraphqlErrors};
+use crate::graphql::{GraphQL, ast, error::GraphqlErrors, syntactic};
 
 type StrCtx<'inp> = FatalContext<'inp, GraphqlLexer<'inp, str>, GraphqlErrors<&'inp str>, GraphQL>;
 type SliceCtx<'inp> =
   FatalContext<'inp, GraphqlLexer<'inp, [u8]>, GraphqlErrors<&'inp [u8]>, GraphQL>;
 
 fn drive_str<'inp, O>(
-  parser: impl for<'input> FnMut(
-    &mut GraphqlInput<'inp, 'input, str, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp str>>,
+  parser: impl FnOnce(&mut GraphqlInput<'inp, StrCtx<'inp>>) -> PResult<'inp, O, StrCtx<'inp>>,
   source: &'inp str,
 ) -> O {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, str>, O, GraphqlErrors<&'inp str>, _, GraphQL>(
-    parser,
-  )
-  .parse_str(source)
-  .expect("the str parser should accept the fixture")
+  syntactic::parse::<str, O>(parser, source).expect("the str parser should accept the fixture")
 }
 
 fn drive_slice<'inp, O>(
-  parser: impl for<'input> FnMut(
-    &mut GraphqlInput<'inp, 'input, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  parser: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   source: &'inp [u8],
 ) -> O {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(
-    parser,
-  )
-  .parse_slice(source)
-  .expect("the byte-slice parser should accept the fixture")
+  syntactic::parse::<[u8], O>(parser, source)
+    .expect("the byte-slice parser should accept the fixture")
 }
 
 #[test]
@@ -74,4 +63,33 @@ fn direct_ast_parsers_infer_sources_and_return_source_slices() {
     drive_str(ast::DefaultInputValue::<&str>::try_graphql, "= 1");
   let _: ParseAttempt<ast::DefaultInputValue<&[u8]>> =
     drive_slice(ast::DefaultInputValue::<&[u8]>::try_graphql, b"= 1");
+}
+
+/// A bracket past the ceiling is told at the bracket itself, whatever the emitter does with it.
+#[test]
+fn an_emitter_is_told_the_bracket_that_the_lexer_stops_at() {
+  use tokora::{Limits, ParserContext, Verbose, emitter::DiagnosticKind, parse::parse_with};
+
+  type Collects<'inp> = ParserContext<
+    'inp,
+    GraphqlLexer<'inp, str>,
+    GraphqlErrors<&'inp str>,
+    Verbose<GraphqlErrors<&'inp str>, SimpleSpan>,
+    GraphQL,
+  >;
+
+  let (read, emitter) = parse_with::<Collects<'_>, _>(
+    ast::ExecutableDocument::graphql,
+    "query { a }",
+    SyntacticLimits::with_max_nesting_depth(0),
+    Verbose::default(),
+    Limits::DEFAULT,
+  );
+  assert!(read.is_err());
+  let told: std::vec::Vec<_> = emitter
+    .diagnostics()
+    .filter(|told| matches!(told.kind(), DiagnosticKind::Error(_)))
+    .map(|told| *told.span())
+    .collect();
+  assert_eq!(told, [SimpleSpan::new(6, 7)]);
 }

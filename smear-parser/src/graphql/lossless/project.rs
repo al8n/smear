@@ -253,10 +253,10 @@
 //!
 //! | position | the syntactic refusal | the projection |
 //! |---|---|---|
-//! | a fragment's name is not `on` | `mod.rs:132`, `fragment_name` (`Expectation::FragmentName`), reached from `executable/mod.rs:647` | `name_except` in `fragment_definition` |
-//! | a fragment spread's target is not `on` | `selection/mod.rs:338` (the spread dispatch reads `on` as an inline fragment's head) and `fragment_name` again at `selection/mod.rs:443` | `name_except` in `fragment_spread` |
-//! | an enum value is not `true`, `false` or `null` | `value/mod.rs:393` and `:537` (the enum productions), and the value dispatch that reads those spellings as a boolean or a null in both grammars — `value/mod.rs:969-975` non-const, `:1081-1087` const | `name_except` in `enum_value_name`, shared by both value grammars |
-//! | an enum value definition is not named `true`, `false` or `null` | `definition/enum_type.rs:20` (`Expectation::EnumValue`) | `name_except` in `enum_value_name` — the declaring name sits inside the same `EnumValue` node kind |
+//! | a fragment's name is not `on` | `fragment_name` (`Expectation::FragmentName`), reached from `fragment_definition` | `name_except` in `fragment_definition` |
+//! | a fragment spread's target is not `on` | `selection/mod.rs`: the spread dispatch reads `on` as an inline fragment's head, and `fragment_spread` asks `fragment_name` | `name_except` in `fragment_spread` |
+//! | an enum value is not `true`, `false` or `null` | `value/mod.rs`: the enum productions, and the value dispatch that reads those spellings as a boolean or a null in both grammars | `name_except` in `enum_value_name`, shared by both value grammars |
+//! | an enum value definition is not named `true`, `false` or `null` | `definition/enum_type.rs` (`Expectation::EnumValue`) | `name_except` in `enum_value_name` — the declaring name sits inside the same `EnumValue` node kind |
 //!
 //! Each answers [`SemanticRule`](ProjectErrorKind::SemanticRule) at the offending name. The spread
 //! and value-position rules are invisible to the mutation law — a tree the parser builds never

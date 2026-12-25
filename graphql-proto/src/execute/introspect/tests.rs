@@ -6,15 +6,7 @@
 //! tests installs, and the visit ledger's `spent`, which only a test build has.
 
 use smear_compiler::schema::Schema;
-use smear_parser::{
-  graphql::{
-    GraphQL,
-    ast::TypeSystemDocument,
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, type_system_document},
-  },
-  lexer::tokora::{Parse as _, Parser},
-};
+use smear_parser::graphql::syntactic::{self, type_system_document};
 
 use super::{Read, literal_type};
 use crate::{
@@ -31,15 +23,7 @@ const SDL: &str = "type Query { a: Int } type IntrospectionNameLongerThanThirtyT
 
 /// [`SDL`], built.
 fn schema() -> Schema {
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SDL)
-  .expect("the SDL parses");
+  let document = syntactic::parse(type_system_document, SDL).expect("the SDL parses");
   Schema::build(&document).expect("the SDL is a schema")
 }
 

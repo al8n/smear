@@ -4,6 +4,92 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-parser`!: the syntactic productions of both dialects stand on tokora's new input.
+  - **To run one,** `graphql::syntactic::parse(production, source)` takes a `str`, a `[u8]` or any
+    other source and gives what the production gives, or its first error as `GraphqlErrors`;
+    `parse_with(production, source, limits)` takes the ceiling on nested brackets too. They stand for
+    `Parser::with_parser::<GraphqlLexer<'_, str>, _, GraphqlErrors<&str>, _, GraphQL>(production)`
+    with its `parse_str`, `parse_slice`, `parse_bytes`, `parse` and the `_with_state` forms.
+    `graphqlx::syntactic` has the same two, and its `parse_with` takes the lexer's `SyntacticState` or
+    the `SyntacticLimits` that one is made of.
+  - **To write one,** a production is generic in the context alone, and `GraphqlContext` lists what
+    it asks of that: `fn f<'inp, C: GraphqlContext<'inp>>(inp: &mut GraphqlInput<'inp, C>) ->
+    PResult<'inp, Name<C::Slice>, C>`. `GraphqlInput`, `GraphqlError`, and the atoms' `IdentOf` and
+    `KeywordOf`, take the context where they took a source or a lexer beside it.
+    `combinator::{ParseCtx, ErrorOf, ComposableEmitter}` are gone with it. GraphQLx has
+    `GraphqlxContext`, `GraphqlxInput` and `GraphqlxError` likewise.
+  - **A committed atom leaves the token that it refuses:** `combinator::{ident, enum_value,
+    keyword_exact}` took it before.
+  - **A failure** of a production is the grammar's error or a stop of the input, apart by type:
+    `Failure::into_error` makes one of both. A budget of items and a budget of levels are
+    `Limits`, handed to the input.
+  - The functions of `value::materialized` have one type argument less: `value::<_, i64>`.
+  - `GraphqlErrors` and `GraphqlxErrors` convert from each problem that tokora's parsers find by a
+    `From` impl of its own, `Unclosed` and a stop, `Halt`, among them. `PrattStackFull` is one of
+    those stops now.
+  - **`is_terminal`** is a method of the errors themselves, of both dialects' `ErrorData`, `Error` and
+    `Errors`. tokora's trait `MaybeTerminal`, which had it, is gone.
+  - To parse GraphQLx takes less than half of the cycles that it took.
+- `smear-parser`!: the lossless layers of both dialects stand on tokora's new input as well.
+  - **What a text gives is as it was,** its tree, its diagnostics and their order. In GraphQL a list on
+    a definition's header that has lost its `)` is not ended by a keyword any more where a text that the
+    lexer refuses stands between that keyword and the token behind it, as in GraphQLx: that refusal is
+    told before what is wrong behind it. And where a limit ends the parse while it passes over a bracket
+    that has no place there, the bracket is in its `Error` node; it could stand bare under the root.
+  - **`max_produce_events`** charges for an item when the lexer reads it. What a recovery goes back
+    over is there for it, some four thousand items, and is not charged for again, so a budget reaches
+    further than it did.
+  - **The parts for a dialect of one's own,** under `lossless`, are generic in the context alone, and
+    `LosslessContext` says what they ask of it: `trivia`, `recover`, and `coverage::{node, node_at,
+    node_at_if}`, which open a node around a production. An emitter that a recovery is to run over
+    counts what it hears, and `meter::Metered` makes one of any.
+  - **A stop** is a failure of its own type, so `lossless::depth` with its `FromNestingLimit` and
+    `FromTokenBudget` is gone, `trivia::try_eat`, `coverage::Counted` and
+    `combinator::FromExpressionRefusals` with it: an error type converts from `Halt<usize>`.
+    `runner::DiagnosticSource` has neither a `Payload` nor `collect_diagnostics_retaining` any more.
+    `finish_root` has a type parameter for the allocator, and a dialect's `profile()` has none.
+  - **No door panics on a tree that would be too deep to be released.** No text is known to make one.
+    The answer would be the text without nodes, and an error over all of it.
+  - `graphqlx::lossless::LeadingSeparator` is what a path that begins with `::` is refused with.
+- `smear-lexer`!: the lexers of both dialects are functions of the source, a place in it and a state,
+  as tokora's new `Lexer` is, and no objects any more.
+  - **`Tokens`** is the iterator over what one of them gives: `Tokens::<SyntacticLexer>::new(source)`,
+    or `resume(source, at, state)` from another place or in another state. An item has its span, and is
+    a `Lexed::Token` or a `Lexed::Error`. That stands for `SyntacticLexer::new` and `with_state` with
+    `lex`, `span`, `slice`, `state`, `bump` and `error_span`, and for the lossless lexers' alike.
+  - **A limit ends the lexing.** The lexeme that goes past it is refused, `Tokens::halt` names its place,
+    and nothing comes behind it. The syntactic lexers went on: they refused each token until enough
+    brackets had closed, and gave tokens again then.
+- `smear-lexer`!: a token over a `&str` takes 32 bytes, from 72, and a string value in a tree 48, from
+  88, which its descriptions and default values are made of.
+  - **A block string is its text and nothing beside it.** `LitComplexBlockStr` reads what its lines are
+    when it is asked: `total_lines`, `common_indent`, `required_capacity` and the others need
+    `S: AsRef<[u8]>`, each walks the literal, and none is a `const fn` any more. Its `Debug` shows the
+    source alone.
+- Every crate!: the minimum Rust version is 1.100, where allocators are stable, and packvec is 0.2: the
+  features `packvec_0_2` and `packvec`.
+- `smear-parser`!: the trees of both dialects lie in the memory of an allocator that the caller names.
+  - **A node that holds a list,** or a value behind a pointer, has the allocator `A` as its last
+    parameter, `Global` where it is not said. `Document<&str>` is what it was, and
+    `Document<&str, &Arena>` lies in an arena, with all that is in it.
+  - **`syntactic::parse_in(production, source, limits, alloc)`** gives such a tree, in both dialects.
+    What the parse needs beside it comes from `alloc` too, and where that refuses, the parse stops with
+    `Halt::Memory`, apart from an error of the text by its type. `parse` and `parse_with` stay over
+    `Global`. As an error such a stop is `ErrorData::OutOfMemory`, `smear::syntax::out-of-memory`.
+  - **`A` stands in front of the parameters whose defaults lie in it:** a type of the caller's own is
+    the third argument of `graphql::ast::Document`, and the fourth of GraphQLx's. An own container is
+    `List<S, Global, Own>`. In GraphQLx the aliases of paths, generics, `where` clauses and
+    `implements` clauses take no container any more: `PathOf`, `TypePathOf`, `WhereClauseOf` and their
+    like do.
+  - A variant that is built where nothing says its type has to be given one,
+    `let value: InputValue<&str> = InputValue::String(..)`.
+  - A GraphQLx definition's boxed default is a parameter of the carrier as it is, box and all.
+    `default_value()` gives what is in it, as before.
+  - `GraphqlError` and `GraphqlxError` convert from all that their lists convert from.
+- `smear-parser`!: a tree is released where it lies, and asks for no memory for it. No node is moved out
+  of its container, so to parse a query and drop its tree costs about a fifth less. The stack that it
+  takes is constant, as before. `Nestable`, which no other crate implements, has `unlink` in place of
+  `into_children`, `Children` stands in the place of `Worklist`, and `NestPtr::nest` is `NewNestPtr`'s.
 - `smear-codegen`: a code generator (`publish = false`, compiled by `smear-codegen-fixture`):
   `Generator` trait and `Base` driver, `@rust`/`@default` base directives and `build.rs` helper,
   Rust identifier/collision and rustdoc sanitization rules, named/wrapper type mapping with
@@ -332,12 +418,10 @@ All notable changes to Smear are documented in this file.
   an error inside its arguments is reported where it stands. The syntactic layer reads the token
   behind a predicate alone, and the one behind that only where the first may begin another
   predicate, so a lexical error behind the clause's end is reported where the parse reads it.
-- `smear-parser`: the GraphQLx lossless layer's probes report nothing. A probe's peek into the
-  cache is kept only where it met no lexical error, and its look-ahead gives back what it lexed. A
-  lexical error a probe meets is reported where the parse reads it, in the order of the source,
-  and decides nothing, so a recovery that asks whether an item starts reads on to it rather than
-  ending in front of it on what stands behind it. The read of an item's head across a run of
-  heads is one read, however long the run, so no token of a valid list is lexed more than twice.
+- `smear-parser`: the GraphQLx lossless layer's probes report nothing. A lexical error a probe meets
+  is reported where the parse reads it, in the order of the source, and decides nothing, so a recovery
+  that asks whether an item starts reads on to it rather than ending in front of it on what stands
+  behind it. No token of a valid list is lexed twice.
 - `smear-parser`: the GraphQLx lossless layer refuses a `set!` or a `map!` with no `{` at the `{`
   it is missing, as the syntactic layer does, under any nesting ceiling: it takes the level a
   body costs only once the `{` is there, and no longer stops the document with
@@ -487,24 +571,6 @@ All notable changes to Smear are documented in this file.
     the lossless layer's `ListValue`, `SetValue` and `MapEntry` gain `expressions`, `ObjectField`
     and `TypedValue` gain `expression`, and `Expression` gains a getter for each of the six forms.
   - **The atoms.** `smear_parser::combinator` gains `comma` and `try_comma`.
-- `smear-parser`!: every GraphQLx syntactic production that can reach a `const { … }` block
-  bounds its error by the new `combinator::FromExpressionRefusals<GraphQLx>`: a conversion from
-  each of the four refusals tokora's flat expression driver names, an operand missing at a term or
-  after an infix operator, a repeated non-associative operator and a full operator stack. The
-  dialect's `GraphqlxErrors` and the lossless layer's `GraphqlxLosslessErrors` implement them; a
-  context whose error is a type of the caller's implements the four. No parse raises one.
-  - **Where the bound stands.** The block's productions and every production over a constant
-    value: `const_value`, `schema_value` and their lists, sets, maps, objects and defaults,
-    `const_argument(s)`, `schema_argument(s)`, `const_directive(s)`, `schema_directive(s)`, every
-    type-system definition and extension with the members, fields and arguments they hold,
-    `type_system_document` and `type_system_item`, `mod_definition`, and the methods named
-    `graphqlx`, `try_graphqlx`, `graphqlx_schema` and `try_graphqlx_schema` over them.
-  - **The executable productions that read a constant.** An executable document's constant
-    grammar and a schema position's are checked as one body, so `variable_definition`,
-    `variables_definition`, `operation_definition`, `executable_definition`,
-    `use_or_executable_definition`, `executable_document`, `document_item` and `document`, and
-    their methods, carry it too. Selection sets, fields, fragments, values with variables, types,
-    `use` trees and generics do not.
 - `smear-lexer`!: GraphQLx's lossless doors clamp a raised nesting ceiling to the new
   `limits::HARD_MAX_GRAPHQLX`, 96, below the `HARD_MAX` of 256 GraphQL's doors keep. GraphQLx's
   typed forms and its `const { … }` blocks cost a lossless parse heavier native frames a level:
@@ -646,8 +712,8 @@ All notable changes to Smear are documented in this file.
   `smol_bytes::shared::Bytes`, `smol_bytes::compact::Bytes`, `smol_bytes::Utf8Bytes` and
   `smol_bytes::compact::Utf8Bytes` go in every member, with the `SMOL_BYTES_0_2` witness of each
   `__features`. A source held in one of them moves to packvec; see the next entry.
-- `smear-lexer`, `smear-parser`, `smear-compiler` and `smear`: packvec 0.1 is a source, under the
-  features `packvec_0_1` and its alias `packvec`, which forward to `tokora/packvec_0_1` as the
+- `smear-lexer`, `smear-parser`, `smear-compiler` and `smear`: packvec 0.2 is a source, under the
+  features `packvec_0_2` and its alias `packvec`, which forward to `tokora/packvec_0_2` as the
   smol-bytes features did. Its byte vector `packvec::Vec<u8, S>` is a byte source and its UTF-8
   handle `packvec::Utf8Vec<S>` a text source, each at every inline budget `S`, so the default
   `packvec::Vec<u8>` and `packvec::Utf8Bytes` are two of the many sources it reads. The syntactic
@@ -661,7 +727,7 @@ All notable changes to Smear are documented in this file.
   compile-time assertion, and a clone past that still shares one buffer. The `Box<str>` arm for
   targets without the atomics is unchanged.
 - Until tokora 0.14 ships, the workspace depends on `tokora` by git, on its `main` branch, which
-  holds the `packvec_0_1` feature these features forward to.
+  holds the `packvec_0_2` feature these features forward to.
 - `graphql-proto` and `smear`: the draft §7.2.1 JSON writer moves from `smear` into
   `graphql-proto` as `graphql_proto::json`, and `smear::json` re-exports it whole, so every
   `smear::json` path is unchanged. `WriteJson`, `write_response` and `write_request_error_result`
@@ -742,7 +808,7 @@ All notable changes to Smear are documented in this file.
   refused, so a misspelt one cannot leave a default in place. `smear/serde` forwards it, and
   implies neither `proto` nor a tier.
 - `graphql-proto` and `smear-compiler`: a tier brings dependencies. `graphql-proto` depends on
-  `indexmap` with either tier and on foldhash with `alloc`, and `smear-compiler` on packvec 0.1
+  `indexmap` with either tier and on foldhash with `alloc`, and `smear-compiler` on packvec 0.2
   with either tier where the target has pointer-width atomics. A build with no tier compiles none
   of them.
 - `smear-lexer`!: `BracedUnicodeEscapeError::TooManyDigits` carries a `TooManyDigits`, exported with
@@ -865,11 +931,6 @@ All notable changes to Smear are documented in this file.
   and `1e999999`, 10^900000, which read as 1.0, is past every double, so `Schema::build` and
   `Rule::ValuesOfCorrectType` refuse it and the `materialized-numbers` conversion answers
   `OutOfRange::Float`; and `1`, 99 999 zeros and `e-999999`, which read as 1.0, converts to 0.0.
-- `smear-parser`!: `lossless::runner::DiagnosticSource::collect_diagnostics_retaining` takes a
-  second argument, `visit`, which is lent the span and the payload of each record the projection
-  keeps at error severity, in emission order. 0.0.1 released the method with `retains` alone, and
-  the trait is not sealed: an implementation outside the crate must take the argument, and a
-  caller that wants nothing lent passes `|_, _| {}`.
 - `smear-parser`: the parser layers, as values, behind one trait per dialect. `layer` holds what
   both dialects share: `Report`, the sink a layer lends each syntax error to, of which `()`,
   `Vec<E>` and `&mut K` are three and which `from_fn` makes of a closure; `Parsed`, a layer's
@@ -1039,32 +1100,23 @@ All notable changes to Smear are documented in this file.
   directive's. To read a header, its directives' arguments are crossed with an object value's `{`
   held open until its `}`, where #295's readers refuse a `{`; GraphQLx's `const {` is still refused.
   Each look-ahead takes at most 256 tokens, trivia among them, and finds no evidence where it would
-  take more, and it runs only at a head or a location just reported, once at each. It is made
-  through tokora's `InputRef::look_ahead`, so what it lexes is left out of the recovery scan
-  allowance and the tokens the cache held come back after it: a look-ahead that finds nothing
-  leaves the allowance where it found it, and the recovery behind it reads as main's. A look-ahead
-  meter bounds the look-aheads instead, the runs of lexer errors they cross included, which the cap
-  cannot count: a look-ahead is made only while what they have lexed is within the allowance's own
-  `8 * committed + 4096`, and where the meter is shut the list reads its head as main does. The
-  produce-event budget sees all of it. At the default limits a document of `n` lexical items can now
-  buy `16n + 8192` produce-events, plus the recovery call and the look-ahead in flight, where it
-  could buy `8n + 4096`; a document that makes no look-ahead still buys `8n + 4096` and the recovery
-  call in flight, and `LosslessLimits::max_tokens` and `max_produce_events` say so. The work in
+  take more, and it runs only at a head or a location just reported, once at each. What it goes over
+  is left out of the recovery scan allowance and is there for the parse behind it: a look-ahead that
+  finds nothing leaves the allowance where it found it, and the recovery behind it reads as main's. A
+  look-ahead meter bounds the look-aheads instead, the runs of lexer errors they cross included, which
+  the cap cannot count: a look-ahead is made only while what they have gone over is within the
+  allowance's own `8 * committed + 4096`, and where the meter is shut the list reads its head as main
+  does. A parse of `n` lexical items goes over `16n + 8192` at most, plus the recovery call and the
+  look-ahead in flight, and over `8n + 4096` and that call where it makes no look-ahead. The work in
   flight is not in those figures and has no constant bound: the 256-token cap counts the tokens the
-  parser is handed, so one look-ahead can cross a run of lexer errors as long as the input. Where
-  the produce-event count saturates, which only an unlimited budget on a 32-bit target reaches, no
-  recovery scan and no look-ahead is made from there on. A list inside a definition's braces reads
-  as it did, and so does every valid document, under a produce-event budget as well: what the list
-  reads ahead of a valid member stays within the lexer's cache, so no valid document costs an event
-  more than before. In a broken document, a window that meets the end of input across a run of lexer
-  errors has that run lexed a second time and charged twice, a ruled exception that al8n/tokora#380
-  tracks: the run is the document's tail and its first lexer error is the first error either way, so
-  no definition is lost, and only under a produce-event ceiling within the run's length can the
-  reports behind that error differ. The trees and the diagnostics of broken documents change
+  parser is handed, so one look-ahead can cross a run of lexer errors as long as the input. Where the
+  count saturates, which only a 32-bit target reaches, no recovery scan and no look-ahead is made from
+  there on. A list inside a definition's braces reads as it did, and so does every valid document,
+  under a produce-event budget as well. The trees and the diagnostics of broken documents change
   accordingly.
 - `smear-parser`: `lossless::recover::skip_unexpected`, `unexpected` behind its report, for a
   caller that reads ahead between the two, and `lossless::trivia::expected_at`, the failure
-  `expect` reports, built from a token a production has read through the peek window.
+  `expect` reports, built from a token a production has looked at.
   `unexpected` is the report and the skip, as it was.
 - `smear-lexer`: `LosslessLimits::brace_depth()` answers how many `{` are open at the state's
   position. Both dialects' lossless lexers keep the count, over every source. It is no budget and

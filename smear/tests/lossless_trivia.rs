@@ -23,21 +23,17 @@
 //! - **The tight junctions.** Real GraphQL never writes `$ x`, `@ d`, `... F`, `alias : f`,
 //!   `Int !`, `[ Int ]` or `f (a: 1)`, so the corpus carries no trivia at any of them — and those
 //!   are exactly the junctions where an atom's answer decides something: a contextual-keyword
-//!   downcast, a delimiter, or a **retro-wrap probe**. `try_eat` is reached only from the two
-//!   probes (`Alias` after a field name, `NonNullType` after a type), and
+//!   downcast, a delimiter, or a **retro-wrap probe**: `Alias` after a field name and `NonNullType`
+//!   after a type, whose node stands or falls with what `eat_if` answers.
 //!   [`the_compact_corpus_cannot_discriminate_the_retro_wrap_probes`] is the measurement that no
 //!   corpus entry pads either junction.
 //!
-//! **Measured, not assumed, and the first answer was wrong.** Deleting `try_eat`'s `skip_while`
-//! reds this gate (`valid_document_type_system.graphql` padded with a space, on the verdict) — and
-//! it also reds four hand-written fixtures elsewhere in the suite:
-//! `lossless_definition.rs::trivia_does_not_change_a_definition_shape`,
+//! This gate is not the sole witness for the skip in front of a probe. Four fixtures elsewhere in the
+//! suite pad one junction each: `lossless_definition.rs::trivia_does_not_change_a_definition_shape`,
 //! `lossless_selection.rs::trivia_between_a_name_and_its_colon_still_makes_an_alias` and
 //! `::trivia_does_not_change_a_selection_set_shape`, and
-//! `lossless_ty_directive.rs::trivia_does_not_change_a_type_reference_shape`. This gate is
-//! therefore not the sole witness for that skip; what it adds is *generality* — those four are
-//! single sources written to pad one junction each, and this is every entry in the corpus, at
-//! every boundary, in all eight forms.
+//! `lossless_ty_directive.rs::trivia_does_not_change_a_type_reference_shape`. What it adds is
+//! *generality*: this is every entry in the corpus, at every boundary, in all eight forms.
 //!
 //! # The alphabet
 //!
@@ -72,13 +68,13 @@
 use std::{collections::BTreeSet, path::PathBuf};
 
 use smear::{
-  lexer::graphql::lossless::LosslessLexer,
+  lexer::{Tokens, graphql::lossless::LosslessLexer},
   parser::graphql::{
     kinds::SyntaxKind as K,
     lossless::{Parse, parse_document, parse_executable_document, parse_type_system_document},
   },
 };
-use tokora::Lexer as _;
+use tokora::lexer::Lexed;
 
 /// The eight ignorable forms, one variant of each corpus entry per form.
 ///
@@ -189,11 +185,12 @@ fn valid_corpus() -> Vec<(String, String)> {
 /// boundaries off `parse_document`'s own tokens would make the padding a function of the artifact
 /// under test, so a parser that lost a token would quietly stop being padded there.
 fn token_boundaries(src: &str) -> Vec<usize> {
-  let mut lexer = LosslessLexer::<'_, &str>::new(src);
   let mut boundaries = vec![0usize];
-  while let Some(result) = lexer.lex() {
-    result.unwrap_or_else(|e| panic!("a valid corpus entry must lex: {e:?}"));
-    boundaries.push(lexer.span().end());
+  for item in Tokens::<LosslessLexer<'_>>::new(src) {
+    if let Lexed::Error(e) = item.data {
+      panic!("a valid corpus entry must lex: {e:?}");
+    }
+    boundaries.push(item.span.end());
   }
   boundaries.dedup();
   boundaries
@@ -410,12 +407,12 @@ fn every_alphabet_entry_is_trivia_at_every_position() {
   const PROBE: &str = "type T{a:[Int!]!@d(x:$v)}";
 
   fn significant(src: &str) -> Vec<LK> {
-    let mut lexer = LosslessLexer::<'_, &str>::new(src);
     let mut kinds = Vec::new();
-    while let Some(result) = lexer.lex() {
-      let token = result.unwrap_or_else(|e| panic!("{src:?} must lex: {e:?}"));
-      if !token.is_trivia() {
-        kinds.push(token.kind());
+    for item in Tokens::<LosslessLexer<'_>>::new(src) {
+      match item.data {
+        Lexed::Token(token) if token.is_trivia() => {}
+        Lexed::Token(token) => kinds.push(token.kind()),
+        Lexed::Error(e) => panic!("{src:?} must lex: {e:?}"),
       }
     }
     kinds
@@ -492,10 +489,9 @@ fn the_injection_and_the_shape_projection_are_both_live() {
 /// The measurement behind this gate's claim to discriminate: the compact corpus pads neither
 /// retro-wrap junction.
 ///
-/// `trivia.rs`'s `try_eat` is reached from exactly two places — the `Alias` probe after a field
-/// name and the `NonNullType` probe after a type — and its `skip_while` is the only thing that
-/// lets either see past trivia. No corpus entry writes `alias : f` or `Int !`, so **the corpus
-/// alone cannot tell that skip's presence from its absence**: the padding is what turns these
+/// The `Alias` probe after a field name and the `NonNullType` probe after a type ask `eat_if`, and its
+/// skip is the only thing that lets either see past trivia. No corpus entry writes `alias : f` or
+/// `Int !`, so **the corpus alone cannot tell whether a probe has it**: the padding is what turns these
 /// eighty-four files into a fixture for it. (Four hand-written fixtures elsewhere in the suite do
 /// cover the two probes — see this file's module docs — so the claim is about the corpus, not
 /// about the repository.)
@@ -509,10 +505,9 @@ fn the_compact_corpus_cannot_discriminate_the_retro_wrap_probes() {
 
   /// Does `src` ever put trivia immediately before a `:` or a `!`?
   fn pads_a_probe_junction(src: &str) -> bool {
-    let mut lexer = LosslessLexer::<'_, &str>::new(src);
     let mut previous_was_trivia = false;
-    while let Some(result) = lexer.lex() {
-      let token = result.expect("a corpus entry must lex");
+    for item in Tokens::<LosslessLexer<'_>>::new(src) {
+      let token = item.data.expect_token("a corpus entry must lex");
       let trivia = token.is_trivia();
       if previous_was_trivia && matches!(token.kind(), LK::Colon | LK::Bang) {
         return true;
@@ -525,7 +520,7 @@ fn the_compact_corpus_cannot_discriminate_the_retro_wrap_probes() {
   for (name, src) in valid_corpus() {
     assert!(
       !pads_a_probe_junction(&src),
-      "{name} now pads a `:` or `!` junction — the compact corpus can discriminate `try_eat`'s \
+      "{name} now pads a `:` or `!` junction — the compact corpus can discriminate a probe's \
        skip on its own, and this gate is no longer the only witness for it"
     );
   }

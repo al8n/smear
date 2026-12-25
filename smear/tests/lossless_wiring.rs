@@ -24,7 +24,7 @@ use trivia_probe::assert_trivia_survives_lexing;
 /// The wiring guard, stated where it is actually decided.
 ///
 /// tokora's `cst::Sink` is compile-time restricted to trivia-surfacing lexers. This declaration
-/// is what admits the lossless door; without it `cst::parse_lossless` will not compile.
+/// is what admits the lossless door; without it that will not compile.
 ///
 /// **Why a `const` item and not a runtime `assert!`.** `SURFACES_TRIVIA` is an associated
 /// *constant*, so a runtime assertion over it re-checks a question the compiler already settled
@@ -78,7 +78,7 @@ fn the_lossless_token_surfaces_trivia() {}
 ///
 /// - it sits **beside the constant it is about**, so a reader of the declaration meets the
 ///   measurement instead of the promise;
-/// - it reads the **lexer**, where the atom-level test drives a parser `InputRef` behind
+/// - it reads the **lexer**, where the atom-level test drives a parser's input behind
 ///   `feature = "test-support"` — this holds for a consumer who never builds a tree;
 /// - it asserts the tokens **tile the source**, which nothing else asserts at this level and which
 ///   is the only claim here that still answers for a form no list names.

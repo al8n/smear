@@ -13,15 +13,7 @@ use graphql_proto::{
   },
 };
 use smear_compiler::schema::Schema;
-use smear_parser::{
-  graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
-  },
-  lexer::tokora::{Parse as _, Parser},
-};
+use smear_parser::graphql::syntactic::{self, executable_document, type_system_document};
 
 use super::{
   Action, AuthInput, Body, DownloadError, DownloadMethod, EndReason, InitPayload, Representation,
@@ -149,26 +141,10 @@ impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for Capt
 }
 
 fn mint_op_and_token() -> (OpId, ResolveToken) {
-  let schema_doc = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str("type Query { hello: String }")
-  .unwrap();
+  let schema_doc = syntactic::parse(type_system_document, "type Query { hello: String }").unwrap();
   let schema = Arc::new(Schema::build(&schema_doc).unwrap());
   let source = "{ hello }";
-  let doc = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&'static str>,
-    GraphqlErrors<&'static str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .unwrap();
+  let doc = syntactic::parse(executable_document, source).unwrap();
   let holder = Owned::new(schema, Arc::new(doc), source).unwrap();
   let mut session = Session::<&'static str, TestSpace, ()>::new(SessionLimits::new(4));
   let op = session.reserve(None).unwrap();

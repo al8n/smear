@@ -1,73 +1,114 @@
-//! The per-production hit counter behind `feature = "lossless-coverage"`.
+//! Nodes of the tree, and which of them a suite of texts has reached.
 //!
-//! # What it is for
+//! A gate of each dialect injects trivia between all tokens of its corpus and wants the same nodes. It is
+//! as green over a corpus that reaches three productions as over one that reaches all, so the corpus has
+//! to show that it reaches them. With `feature = "lossless-coverage"` each node that a production opens is
+//! counted by its kind.
 //!
-//! Each dialect's trivia-injection gate injects trivia at every token boundary of every valid
-//! corpus entry and asserts the verdict and the node-kind pre-order are unchanged. That gate
-//! passes just as readily over a corpus that exercises three shapes many times as over one that
-//! reaches every production — **success and silence read identically**, which is the failure mode
-//! a coverage gate exists to close. This module is the measurement: every node bracket a lossless
-//! suite opens records its kind, and the gate asserts that every kind a production can open was
-//! recorded at least once.
+//! # A production cannot forget it
 //!
-//! # Why the instrumentation is a `node` shim rather than a call in each production
+//! It opens a node with [`node`] or [`node_at`], and those count. Without the feature nothing is counted,
+//! and nothing of it is compiled.
 //!
-//! The counter has to sit at the ~65 sites where a production opens a node, and a hand-placed
-//! `hit(K::X)` at each of them is exactly the kind of bookkeeping that a *new* production forgets
-//! — after which the gate reports full coverage of the kinds it knows about and stays silent
-//! about the one that was added. So this module's `node` and `node_at` — which exist only under
-//! the feature, hence no link — shadow [`tokora::combinator::node`] and
-//! [`tokora::combinator::node_at`], and the production modules import
-//! them through their dialect's binding. A production cannot open a node without being counted,
-//! because opening a node *is* calling one of these.
+//! # What is counted
 //!
-//! # What a hit means: the node was opened, not merely attempted
+//! A node, and not the try of one: a production that fails has none, and an alias or a `!` that is not
+//! there has none. A node in a branch that the parse goes back from is counted all the same. So a kind
+//! may be counted that is in no tree, and none is in a tree and not counted.
 //!
-//! The count is bumped on precisely the condition tokora's own wrap fires on — the inner parser
-//! returned `Ok` (or `Ok(Accept)` for the declining shape) — by wrapping the *inner* parser
-//! rather than the node combinator. Counting entries instead would make the two retro-wrap
-//! probes worthless: `node_at` over `try_eat` runs on **every** field and **every** type
-//! reference, so a field alias and a non-null marker would report thousands of hits over a corpus
-//! with neither. Counting the wrap makes every entry in the report a statement that the corpus
-//! produced that node.
+//! # One count for each kind space
 //!
-//! Two consequences, both deliberate:
-//!
-//! - a production that runs and then unwinds is **not** counted, which is right: its node never
-//!   existed;
-//! - a node opened inside a branch that is later rolled back **is** counted, because a
-//!   thread-local is not transactional. That over-counts reach and never under-counts it, so it
-//!   cannot turn an unreached production into a green.
-//!
-//! # One tally per kind space, not one tally
-//!
-//! Rust has no generic statics, so two dialects cannot each own "the" tally. The counter keys a
-//! thread-local map by [`KindSpace::NAME`](super::KindSpace::NAME) — which is precisely why
-//! `NAME` sits on the kind space rather than on a separate marker. A lane is created on first
-//! use, sized by that space's `ALL.len()`.
-//!
-//! # Off by default, and then not compiled at all
-//!
-//! Without the feature, a dialect's binding is a plain re-export of tokora's `node`/`node_at`, so
-//! the shipped build runs the code it always ran — no wrapper type, no branch, nothing to inline
-//! away. The cost is that the instrumented path is only linted and run in the two feature-enabled
-//! gate rows; the alternative — a wrapper compiled always and neutered by a `cfg` inside — puts a
-//! type the shipped parser does not need into the shipped parser's monomorphization for no gain.
+//! There are no generic statics, so the counts lie in one map by [`KindSpace::NAME`].
 
-// Badged for the same reason `lossless::test_support` is. This module is `pub mod`
-// unconditionally while every item in it is behind the feature, so on a docs.rs page built with
-// `all-features = true` these six read as ordinary public API. The badge is the only thing that
-// says otherwise — and it renders only under `--cfg docsrs`, which is what
-// `[package.metadata.docs.rs]` in this crate's manifest makes docs.rs pass.
+use super::KindSpace;
+use tokora::{Context, CstEmitter, Input, PResult, cst::EventMark};
+
+/// What `body` takes is a node of this kind. If it fails there is no node, and what it had taken lies in
+/// the one around it.
+#[inline]
+pub fn node<'inp, C, K, T>(
+  inp: &mut Input<'inp, C>,
+  kind: K,
+  body: impl FnOnce(&mut Input<'inp, C>) -> PResult<'inp, T, C>,
+) -> PResult<'inp, T, C>
+where
+  C: Context<'inp>,
+  C::Emitter: CstEmitter<'inp, C::Lexer, C::Error>,
+  K: KindSpace,
+{
+  let mark = inp.cst_start(kind.raw());
+  let out = body(inp);
+  if out.is_ok() {
+    inp.cst_finish(kind.raw());
+    count(kind);
+  } else {
+    inp.cst_demote(mark, kind.raw());
+  }
+  out
+}
+
+/// What was taken since `mark`, and what `body` takes, is a node of this kind. If it fails there is none.
+#[inline]
+pub fn node_at<'inp, C, K, T>(
+  inp: &mut Input<'inp, C>,
+  mark: EventMark,
+  kind: K,
+  body: impl FnOnce(&mut Input<'inp, C>) -> PResult<'inp, T, C>,
+) -> PResult<'inp, T, C>
+where
+  C: Context<'inp>,
+  C::Emitter: CstEmitter<'inp, C::Lexer, C::Error>,
+  K: KindSpace,
+{
+  let out = body(inp)?;
+  wrap(inp, mark, kind);
+  Ok(out)
+}
+
+/// As [`node_at`], where `body` says whether there is a node: a token behind something shows what that
+/// was. Is there?
+#[inline]
+pub fn node_at_if<'inp, C, K>(
+  inp: &mut Input<'inp, C>,
+  mark: EventMark,
+  kind: K,
+  body: impl FnOnce(&mut Input<'inp, C>) -> PResult<'inp, bool, C>,
+) -> PResult<'inp, bool, C>
+where
+  C: Context<'inp>,
+  C::Emitter: CstEmitter<'inp, C::Lexer, C::Error>,
+  K: KindSpace,
+{
+  let is_there = body(inp)?;
+  if is_there {
+    wrap(inp, mark, kind);
+  }
+  Ok(is_there)
+}
+
+#[inline]
+fn wrap<'inp, C, K>(inp: &mut Input<'inp, C>, mark: EventMark, kind: K)
+where
+  C: Context<'inp>,
+  C::Emitter: CstEmitter<'inp, C::Lexer, C::Error>,
+  K: KindSpace,
+{
+  inp.cst_start_at(mark, kind.raw());
+  inp.cst_finish(kind.raw());
+  count(kind);
+}
+
+#[cfg(not(feature = "lossless-coverage"))]
+#[inline(always)]
+fn count<K: KindSpace>(_: K) {}
+
+#[cfg(feature = "lossless-coverage")]
+use counter::count;
 #[cfg(feature = "lossless-coverage")]
 #[cfg_attr(docsrs, doc(cfg(feature = "lossless-coverage")))]
 pub use counter::{hits, hits_of, reset};
 
-#[cfg(feature = "lossless-coverage")]
-#[cfg_attr(docsrs, doc(cfg(feature = "lossless-coverage")))]
-pub use instrumented::{Counted, node, node_at};
-
-/// The thread-local tally, one lane per kind space.
+/// The counts of a thread, one row for each kind space.
 #[cfg(feature = "lossless-coverage")]
 mod counter {
   use std::{cell::RefCell, collections::BTreeMap, vec, vec::Vec};
@@ -75,47 +116,32 @@ mod counter {
   use crate::lossless::KindSpace;
 
   thread_local! {
-    /// One tally per kind space, keyed by [`KindSpace::NAME`].
-    ///
-    /// A map rather than a `Vec`, because Rust has no generic statics and two dialects therefore
-    /// cannot each own "the" tally. Thread-local rather than global because the harness runs each
-    /// `#[test]` on its own thread: a shared counter would make one gate's coverage depend on
-    /// whichever other tests happened to run first, which is the reverse of a measurement.
+    /// By [`KindSpace::NAME`]. Each test runs in a thread of its own, so what one has reached says
+    /// nothing about another.
     static HITS: RefCell<BTreeMap<&'static str, Vec<u32>>> = const { RefCell::new(BTreeMap::new()) };
   }
 
-  /// Records one opened node of `raw` in `K`'s lane.
-  ///
-  /// Out-of-space raw values are dropped rather than panicking: the sink's own kind validator
-  /// already refuses them at the emit door, and a counter is not the place to add a second,
-  /// weaker copy of that check.
   #[inline]
-  pub(super) fn hit<K: KindSpace>(raw: u16) {
+  pub(super) fn count<K: KindSpace>(kind: K) {
     HITS.with(|hits| {
       let mut hits = hits.borrow_mut();
-      let lane = hits.entry(K::NAME).or_insert_with(|| vec![0; K::ALL.len()]);
-      if let Some(slot) = lane.get_mut(raw as usize) {
+      let row = hits.entry(K::NAME).or_insert_with(|| vec![0; K::ALL.len()]);
+      if let Some(slot) = row.get_mut(kind.raw() as usize) {
         *slot += 1;
       }
     });
   }
 
-  /// Clears `K`'s lane on the calling thread. Call it at the start of a measurement.
-  ///
-  /// Leaves every other lane alone, which is the property that makes the tally per-dialect.
+  /// Sets the counts of `K` in this thread to zero, before something is measured.
   pub fn reset<K: KindSpace>() {
     HITS.with(|hits| {
-      if let Some(lane) = hits.borrow_mut().get_mut(K::NAME) {
-        lane.iter_mut().for_each(|slot| *slot = 0);
+      if let Some(row) = hits.borrow_mut().get_mut(K::NAME) {
+        row.fill(0);
       }
     });
   }
 
-  /// `K`'s lane on the calling thread, indexed by raw kind — `hits::<K>()[k.raw() as usize]` is
-  /// how often a node of kind `k` was opened since the last [`reset`].
-  ///
-  /// A lane that has never been touched reads as all-zero rather than empty, so a caller does
-  /// not have to tell "no hits" from "no lane".
+  /// The counts of `K` in this thread, by raw kind. Where nothing was counted they are zero.
   pub fn hits<K: KindSpace>() -> Vec<u32> {
     HITS.with(|hits| {
       hits
@@ -126,109 +152,15 @@ mod counter {
     })
   }
 
-  /// How often a node of `kind` was opened in `K`'s lane since the last [`reset`].
+  /// How many nodes of this kind were counted in this thread since the last [`reset`].
   pub fn hits_of<K: KindSpace>(kind: K) -> u32 {
     HITS.with(|hits| {
       hits
         .borrow()
         .get(K::NAME)
-        .and_then(|lane| lane.get(kind.raw() as usize))
+        .and_then(|row| row.get(kind.raw() as usize))
         .copied()
         .unwrap_or_default()
     })
-  }
-}
-
-/// The counting shims: [`tokora::combinator::node`] and [`tokora::combinator::node_at`] with the
-/// inner parser wrapped so a successful sub-parse — the exact condition tokora wraps on — is
-/// recorded.
-#[cfg(feature = "lossless-coverage")]
-mod instrumented {
-  use core::marker::PhantomData;
-
-  use tokora::{
-    Emitter, InputRef, Lexer, ParseAttempt, ParseContext, ParseInput, TryParseInput,
-    combinator::{Node, NodeAt},
-    cst::EventMark,
-  };
-
-  use crate::lossless::KindSpace;
-
-  /// [`tokora::combinator::node`], counting the wrap in `K`'s lane.
-  #[inline]
-  pub fn node<K: KindSpace, P>(kind: u16, parser: P) -> Node<Counted<K, P>> {
-    tokora::combinator::node(kind, Counted::new(kind, parser))
-  }
-
-  /// [`tokora::combinator::node_at`], counting the wrap in `K`'s lane.
-  #[inline]
-  pub fn node_at<K: KindSpace, P>(mark: EventMark, kind: u16, parser: P) -> NodeAt<Counted<K, P>> {
-    tokora::combinator::node_at(mark, kind, Counted::new(kind, parser))
-  }
-
-  /// A node's inner parser, plus the kind the wrap around it will carry and the lane it belongs
-  /// to.
-  ///
-  /// Wrapping *inside* the node combinator rather than around it is what keeps the count and the
-  /// wrap on one condition: tokora wraps iff the inner parser returned `Ok` / `Ok(Accept)`, and
-  /// that is this type's own success test, one frame lower. There is no second predicate to drift
-  /// out of step with the first.
-  pub struct Counted<K, P> {
-    kind: u16,
-    parser: P,
-    space: PhantomData<fn() -> K>,
-  }
-
-  impl<K, P> Counted<K, P> {
-    #[inline]
-    fn new(kind: u16, parser: P) -> Self {
-      Self {
-        kind,
-        parser,
-        space: PhantomData,
-      }
-    }
-  }
-
-  impl<'inp, L, O, Ctx, Lang, K, P> ParseInput<'inp, L, O, Ctx, Lang> for Counted<K, P>
-  where
-    Lang: ?Sized,
-    K: KindSpace,
-    P: ParseInput<'inp, L, O, Ctx, Lang>,
-    L: Lexer<'inp>,
-    Ctx: ParseContext<'inp, L, Lang>,
-  {
-    #[inline]
-    fn parse_input(
-      &mut self,
-      input: &mut InputRef<'inp, '_, L, Ctx, Lang>,
-    ) -> Result<O, <Ctx::Emitter as Emitter<'inp, L, Lang>>::Error> {
-      let res = self.parser.parse_input(input);
-      if res.is_ok() {
-        super::counter::hit::<K>(self.kind);
-      }
-      res
-    }
-  }
-
-  impl<'inp, L, O, Ctx, Lang, K, P> TryParseInput<'inp, L, O, Ctx, Lang> for Counted<K, P>
-  where
-    Lang: ?Sized,
-    K: KindSpace,
-    P: TryParseInput<'inp, L, O, Ctx, Lang>,
-    L: Lexer<'inp>,
-    Ctx: ParseContext<'inp, L, Lang>,
-  {
-    #[inline]
-    fn try_parse_input(
-      &mut self,
-      input: &mut InputRef<'inp, '_, L, Ctx, Lang>,
-    ) -> Result<ParseAttempt<O>, <Ctx::Emitter as Emitter<'inp, L, Lang>>::Error> {
-      let res = self.parser.try_parse_input(input);
-      if matches!(res, Ok(ParseAttempt::Accept(_))) {
-        super::counter::hit::<K>(self.kind);
-      }
-      res
-    }
   }
 }

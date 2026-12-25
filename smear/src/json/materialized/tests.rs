@@ -39,12 +39,10 @@
 
 use core::fmt;
 
-use smear_lexer::tokora::{Parse as _, Parser, span::AsSpan};
+use smear_lexer::tokora::span::AsSpan;
 use smear_parser::graphql::{
-  GraphQL,
   ast::materialized as tree,
-  error::GraphqlErrors,
-  syntactic::{GraphqlLexer, value::materialized::const_value},
+  syntactic::{self, value::materialized::const_value},
 };
 
 use crate::json::{Error, Json, WriteJson};
@@ -186,15 +184,8 @@ type ConstList<S> = tree::ConstList<S, i64>;
 
 /// One value, parsed from the GraphQL literal that spells it.
 fn leaf(literal: &'static str) -> ConstInputValue<&'static str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ConstInputValue<&'static str>,
-    GraphqlErrors<&'static str>,
-    _,
-    GraphQL,
-  >(const_value::<_, _, i64>)
-  .parse_str(literal)
-  .expect("the fixture is a constant GraphQL value")
+  syntactic::parse::<str, ConstInputValue<&'static str>>(const_value::<_, i64>, literal)
+    .expect("the fixture is a constant GraphQL value")
 }
 
 /// A value `depth` lists deep with a `null` at the bottom.

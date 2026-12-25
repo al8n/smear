@@ -7,14 +7,9 @@ use graphql_proto::{
   json::{DEFAULT_MAX_DEPTH, read},
 };
 use smear_compiler::schema::Schema;
-use smear_parser::{
-  graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, OperationDefinition, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
-  },
-  lexer::tokora::{Parse as _, Parser},
+use smear_parser::graphql::{
+  ast::{ExecutableDocument, OperationDefinition},
+  syntactic::{self, executable_document, type_system_document},
 };
 
 use super::{Decoded, UploadTable, Variables, VariablesAt};
@@ -69,28 +64,12 @@ impl Build for TestBuilder {
 }
 
 fn build_schema(sdl: &str) -> Schema {
-  let doc = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .unwrap();
+  let doc = syntactic::parse(type_system_document, sdl).unwrap();
   Schema::build(&doc).unwrap()
 }
 
 fn parse_operation(src: &str) -> ExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(src)
-  .unwrap()
+  syntactic::parse(executable_document, src).unwrap()
 }
 
 fn first_operation<'a>(doc: &'a ExecutableDocument<&'a str>) -> &'a OperationDefinition<&'a str> {

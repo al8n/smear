@@ -9,7 +9,7 @@
 //! rejects per the spec-cardinality rule (plan Amendment 2).
 
 use smear_lexer::graphql::syntactic::SyntacticTokenKind;
-use tokora::{FatalContext, Parse, ParseAttempt, Parser, SimpleSpan, utils::Equivalent};
+use tokora::{Failure, FatalContext, PResult, ParseAttempt, SimpleSpan, utils::Equivalent};
 
 use super::{
   field, fragment_spread, inline_fragment, selection, selection_set, try_type_condition,
@@ -19,7 +19,7 @@ use crate::graphql::{
   GraphQL,
   ast::{Field, FragmentSpread, InlineFragment, Selection, SelectionSet, TypeCondition},
   error::{ErrorData, Expectation, GraphqlErrors, Unclosed},
-  syntactic::{GraphqlInput, GraphqlLexer, GraphqlToken},
+  syntactic::{self, GraphqlInput, GraphqlLexer, GraphqlToken},
 };
 
 /// The fatal context a `str`-sourced parse runs under.
@@ -30,35 +30,26 @@ type SliceCtx<'inp> =
 
 /// Drives `f` over a `str` source under `Fatal<GraphqlErrors<&str>>`.
 fn drive_str<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, str, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp str>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, StrCtx<'inp>>) -> PResult<'inp, O, StrCtx<'inp>>,
   input: &'inp str,
 ) -> Result<O, GraphqlErrors<&'inp str>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, str>, O, GraphqlErrors<&'inp str>, _, GraphQL>(f)
-    .parse_str(input)
+  syntactic::parse::<str, O>(f, input)
 }
 
 /// Drives `f` over a `[u8]` source under `Fatal<GraphqlErrors<&[u8]>>`.
 fn drive_slice<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp [u8],
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(f)
-    .parse_slice(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 #[cfg(feature = "bytes_1")]
 fn drive_bytes<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp ::bytes_1::Bytes,
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(f)
-    .parse_bytes(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 /// Runs `parser` over `src` as `str`, `[u8]`, and (behind the feature) `Bytes`,
@@ -285,7 +276,7 @@ fn try_type_condition_declines_without_consuming_and_commits_on_keyword() {
     |inp| {
       let attempt = try_type_condition(inp)?;
       let recovered = field(inp)?;
-      Ok::<_, GraphqlErrors<&str>>((
+      Ok((
         attempt.is_decline(),
         "User".equivalent(recovered.name().source()),
       ))
@@ -303,7 +294,9 @@ fn try_type_condition_declines_without_consuming_and_commits_on_keyword() {
 
   let result = drive_str(
     |inp| {
-      let result = try_type_condition(inp).map(|_| ());
+      let result = try_type_condition(inp)
+        .map(|_| ())
+        .map_err(Failure::into_error);
       let tail = inp
         .next()?
         .expect("wrong type-name token remains available");
@@ -513,7 +506,7 @@ fn selection_reports_local_dispatch_and_native_inline_fragment_tail_errors() {
 fn selection_dispatch_does_not_consume_an_invalid_head() {
   let result = drive_str(
     |inp| {
-      let result = selection(inp).map(|_| ());
+      let result = selection(inp).map(|_| ()).map_err(Failure::into_error);
       let tail = inp
         .next()?
         .expect("invalid selection head remains available");
@@ -538,7 +531,7 @@ fn selection_dispatch_commits_a_spread_before_its_fragment_name_error() {
 
   let result = drive_str(
     |inp| {
-      let result = selection(inp).map(|_| ());
+      let result = selection(inp).map(|_| ()).map_err(Failure::into_error);
       let tail = inp.next()?.expect("fragment-name tail remains available");
       assert_eq!(tail.span, SimpleSpan::new(4, 7));
       assert!(matches!(tail.data, GraphqlToken::<'_, str>::LitInt(_)));

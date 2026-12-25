@@ -367,8 +367,8 @@ const _: () = {
     "`smear-lexer/hipstr_0_8` and `smear/hipstr_0_8` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/hipstr_0_8` too, or stop enabling\n     `smear-lexer/hipstr_0_8`."
   );
   assert!(
-    smear_lexer::__features::PACKVEC_0_1 == cfg!(feature = "packvec_0_1"),
-    "`smear-lexer/packvec_0_1` and `smear/packvec_0_1` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/packvec_0_1` too, or stop enabling\n     `smear-lexer/packvec_0_1`."
+    smear_lexer::__features::PACKVEC_0_2 == cfg!(feature = "packvec_0_2"),
+    "`smear-lexer/packvec_0_2` and `smear/packvec_0_2` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/packvec_0_2` too, or stop enabling\n     `smear-lexer/packvec_0_2`."
   );
   assert!(
     smear_lexer::__features::STD == cfg!(feature = "std"),
@@ -415,8 +415,8 @@ const _: () = {
     "`smear-parser/rowan_0_17` and `smear/rowan_0_17` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/rowan_0_17` too, or stop enabling\n     `smear-parser/rowan_0_17`."
   );
   assert!(
-    smear_parser::__features::PACKVEC_0_1 == cfg!(feature = "packvec_0_1"),
-    "`smear-parser/packvec_0_1` and `smear/packvec_0_1` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/packvec_0_1` too, or stop enabling\n     `smear-parser/packvec_0_1`."
+    smear_parser::__features::PACKVEC_0_2 == cfg!(feature = "packvec_0_2"),
+    "`smear-parser/packvec_0_2` and `smear/packvec_0_2` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/packvec_0_2` too, or stop enabling\n     `smear-parser/packvec_0_2`."
   );
   assert!(
     smear_parser::__features::STD == cfg!(feature = "std"),
@@ -473,8 +473,8 @@ const _: () = {
     "`smear-compiler/introspection` and `smear/introspection` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/introspection` too, or stop enabling\n     `smear-compiler/introspection`."
   );
   assert!(
-    smear_compiler::__features::PACKVEC_0_1 == cfg!(feature = "packvec_0_1"),
-    "`smear-compiler/packvec_0_1` and `smear/packvec_0_1` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/packvec_0_1` too, or stop enabling\n     `smear-compiler/packvec_0_1`."
+    smear_compiler::__features::PACKVEC_0_2 == cfg!(feature = "packvec_0_2"),
+    "`smear-compiler/packvec_0_2` and `smear/packvec_0_2` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/packvec_0_2` too, or stop enabling\n     `smear-compiler/packvec_0_2`."
   );
   assert!(
     smear_compiler::__features::STD == cfg!(feature = "std"),

@@ -1,17 +1,15 @@
 //! The token mapper: which [`SyntaxKind`](crate::graphql::kinds::SyntaxKind) each lexer token
 //! enters the tree as.
 //!
-//! [`CstProfile::new`](tokora::cst::CstProfile::new)'s first argument is `fn(&T) -> u16`, and
-//! the sink calls it for every *committed* token. It is the only place the lexer's vocabulary
+//! The tree asks it once for every token that was taken. It is the only place the lexer's vocabulary
 //! and the tree's kind space are put in correspondence, so a wrong arm here produces a tree
 //! that round-trips perfectly and is wrong about every node it feeds.
 //!
 //! # The mapping is many-to-one, deliberately
 //!
-//! 27 `LosslessToken` variants enter a space of 25 token images. Five differences are pure
-//! spelling — `Identifier`/`Name`, `LitInt`/`Int`, `LitFloat`/`Float`, `LitInlineStr`/`String`,
-//! `LitBlockStr`/`BlockString` — and the rest is one genuine fold: the lexer distinguishes
-//! `\r`, `\n` and `\r\n`, while the kind space carries a single `Newline` image.
+//! 27 kinds of the lexer enter a space of 25 token images. Two differences are pure
+//! spelling — `Identifier`/`Name` and `InlineString`/`String` — and the rest is one genuine fold: the
+//! lexer distinguishes `\r`, `\n` and `\r\n`, while the kind space carries a single `Newline` image.
 //!
 //! **That fold costs nothing a CST consumer can observe through kinds alone that it cannot
 //! recover from text.** The tree keeps each token's bytes verbatim, so `tree.text()` still
@@ -33,56 +31,56 @@
 //! # No wildcard arm
 //!
 //! The match is exhaustive with no `_` arm, so a new lexer token is a compile error here rather
-//! than a token silently classified as filler. The mapper has no fallible form — `fn(&T) -> u16`
-//! must answer for every token — so the compiler is the only place that check can live.
+//! than a token silently classified as filler. There is no way to refuse a token here, so the compiler
+//! is the only place that check can live.
 
-use smear_lexer::graphql::lossless::LosslessToken;
+use smear_lexer::graphql::lossless::{LosslessToken, LosslessTokenKind as Kind};
 
 use crate::graphql::kinds::SyntaxKind as K;
 
-/// The kind a committed lexer token enters the CST as.
-///
-/// A plain non-capturing `fn`, because it is handed to
-/// [`CstProfile::new`](tokora::cst::CstProfile::new) as a `fn` pointer.
-///
-/// Arms are in the kind space's declaration order, so reading this match top to bottom walks
-/// the kind space's token-image block — and the one place three arms share a right-hand side is
-/// the line-terminator fold this module's docs describe.
+/// The kind a token enters the tree as.
 #[inline]
 pub fn token_kind<S>(token: &LosslessToken<S>) -> u16 {
-  match token {
+  in_tree(token.kind()).raw()
+}
+
+/// [`token_kind`] as the tree's profile wants it. A token's text decides nothing in this dialect.
+pub(super) fn mapper(kind: Kind, _: &str) -> u16 {
+  in_tree(kind).raw()
+}
+
+/// The arms are in the order in which the kind space declares its token images.
+const fn in_tree(kind: Kind) -> K {
+  match kind {
     // ---- Token images ----
-    LosslessToken::Identifier(_) => K::Name,
-    LosslessToken::LitInt(_) => K::Int,
-    LosslessToken::LitFloat(_) => K::Float,
-    LosslessToken::LitInlineStr(_) => K::String,
-    LosslessToken::LitBlockStr(_) => K::BlockString,
-    LosslessToken::Dollar => K::Dollar,
-    LosslessToken::LParen => K::LParen,
-    LosslessToken::RParen => K::RParen,
-    LosslessToken::Spread => K::Spread,
-    LosslessToken::Colon => K::Colon,
-    LosslessToken::Equal => K::Equal,
-    LosslessToken::At => K::At,
-    LosslessToken::LBracket => K::LBracket,
-    LosslessToken::RBracket => K::RBracket,
-    LosslessToken::LBrace => K::LBrace,
-    LosslessToken::RBrace => K::RBrace,
-    LosslessToken::Pipe => K::Pipe,
-    LosslessToken::Bang => K::Bang,
-    LosslessToken::Ampersand => K::Ampersand,
+    Kind::Identifier => K::Name,
+    Kind::Int => K::Int,
+    Kind::Float => K::Float,
+    Kind::InlineString => K::String,
+    Kind::BlockString => K::BlockString,
+    Kind::Dollar => K::Dollar,
+    Kind::LParen => K::LParen,
+    Kind::RParen => K::RParen,
+    Kind::Spread => K::Spread,
+    Kind::Colon => K::Colon,
+    Kind::Equal => K::Equal,
+    Kind::At => K::At,
+    Kind::LBracket => K::LBracket,
+    Kind::RBracket => K::RBracket,
+    Kind::LBrace => K::LBrace,
+    Kind::RBrace => K::RBrace,
+    Kind::Pipe => K::Pipe,
+    Kind::Bang => K::Bang,
+    Kind::Ampersand => K::Ampersand,
 
     // ---- Trivia token images ----
-    LosslessToken::Space => K::Space,
-    LosslessToken::Tab => K::Tab,
+    Kind::Space => K::Space,
+    Kind::Tab => K::Tab,
     // The 3 -> 1 fold. `K::CarriageReturn` and `K::CarriageReturnAndNewline` do not exist and
     // must not be added; the three forms stay distinguishable through the token's text.
-    LosslessToken::Newline => K::Newline,
-    LosslessToken::CarriageReturn => K::Newline,
-    LosslessToken::CarriageReturnAndNewline => K::Newline,
-    LosslessToken::Comma => K::Comma,
-    LosslessToken::Comment(_) => K::Comment,
-    LosslessToken::Bom(_) => K::Bom,
+    Kind::Newline | Kind::CarriageReturn | Kind::CarriageReturnAndNewline => K::Newline,
+    Kind::Comma => K::Comma,
+    Kind::Comment => K::Comment,
+    Kind::Bom => K::Bom,
   }
-  .raw()
 }

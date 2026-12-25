@@ -28,7 +28,7 @@ ra-ap-rustc_lexer = "=0.174.0"
 rustc-literal-escaper = "=0.0.8"
 # `is_nfc`, the check of rustc 1.100.1's NFC normalization of identifiers. Its manifest declares
 # `rust-version = "1.36"`, and its one dependency, `tinyvec` 1, declares 1.47 in its README: both are
-# below the workspace's 1.95.
+# below the workspace's 1.100.
 unicode-normalization = "=0.1.26"
 
 [lints]

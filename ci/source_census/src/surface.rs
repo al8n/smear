@@ -97,7 +97,7 @@ pub struct Surface {
   /// The second is the census's blind spot, counted so that it is stated on every run rather than
   /// assumed away: `syn` sees a macro's tokens, not the items they expand to, so a public entry
   /// that exists only after expansion is not censused. Measured on this crate the expansions are
-  /// either `pub(crate)` (`lossless_production!`) or `#[cfg(feature = "test-support")]
+  /// either `pub(crate)` (`lossless_door!`) or `#[cfg(feature = "test-support")]
   /// #[doc(hidden)]` (`lossless_drivers!`), so nothing public hides there today — but "today" is
   /// exactly the kind of claim this tool exists to stop trusting, so the count is printed.
   pub files_read: usize,

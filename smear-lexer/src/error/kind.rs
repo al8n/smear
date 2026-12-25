@@ -119,6 +119,8 @@ pub enum SyntaxErrorKind {
   NestingLimit,
   /// The lossless parse's durable token budget refused an item.
   TokenBudget,
+  /// The allocator that the parse takes its memory from had none left.
+  OutOfMemory,
   /// A limit tripped and the scan stopped: the lexer's nesting or token ceiling, or the end of
   /// input that stands in for a terminal scanner stop.
   ///
@@ -163,6 +165,7 @@ impl SyntaxErrorKind {
     Self::FloatOverflow,
     Self::NestingLimit,
     Self::TokenBudget,
+    Self::OutOfMemory,
     Self::ResourceLimit,
     Self::InvalidSyntax,
   ];
@@ -200,6 +203,7 @@ impl SyntaxErrorKind {
       Self::FloatOverflow => Code::new("smear::syntax::float-overflow"),
       Self::NestingLimit => Code::new("smear::syntax::nesting-limit"),
       Self::TokenBudget => Code::new("smear::syntax::token-budget"),
+      Self::OutOfMemory => Code::new("smear::syntax::out-of-memory"),
       Self::ResourceLimit => Code::new("smear::syntax::resource-limit"),
       Self::InvalidSyntax => Code::new("smear::syntax::invalid-syntax"),
     }
@@ -238,6 +242,7 @@ impl SyntaxErrorKind {
       Self::FloatOverflow => "float out of range",
       Self::NestingLimit => "nesting limit exceeded",
       Self::TokenBudget => "token budget exhausted",
+      Self::OutOfMemory => "out of memory",
       Self::ResourceLimit => "a resource limit stopped the parse",
       Self::InvalidSyntax => "invalid syntax",
     }
@@ -289,6 +294,7 @@ impl SyntaxErrorKind {
       Self::FloatOverflow => Some("a `Float` is a finite IEEE 754 double"),
       Self::NestingLimit => Some("raise the nesting-depth ceiling, or flatten the document"),
       Self::TokenBudget => Some("raise the token ceiling, or shorten the document"),
+      Self::OutOfMemory => Some("give the parse more memory, or shorten the document"),
       Self::ResourceLimit => {
         Some("raise the nesting-depth or token ceiling, or shorten the document")
       }
@@ -335,6 +341,7 @@ impl SyntaxErrorKind {
       | Self::FloatOverflow
       | Self::NestingLimit
       | Self::TokenBudget
+      | Self::OutOfMemory
       | Self::ResourceLimit
       | Self::InvalidSyntax => Severity::Error,
     }

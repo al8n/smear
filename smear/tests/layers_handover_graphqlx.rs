@@ -852,13 +852,10 @@ mod lossless {
   #[test]
   fn truncated_executable_type_arguments_report_the_opener_first_in_both_layers() {
     use smear::parser::graphqlx::{
-      GraphQLx,
-      ast::ExecutableDocument,
       error::GraphqlxErrors,
       lossless::parse_executable_document,
-      syntactic::{GraphqlxLexer, executable_document},
+      syntactic::{self, executable_document},
     };
-    use tokora::{Parse as _, Parser};
 
     let text = "query Q($v: Box<";
     let opener = 15..16;
@@ -873,16 +870,8 @@ mod lossless {
       Some(&opener),
       "the lossless layer: {lossless:?}"
     );
-    let refused: GraphqlxErrors<&str> = Parser::with_parser::<
-      '_,
-      GraphqlxLexer<'_, str>,
-      ExecutableDocument<&str>,
-      GraphqlxErrors<&str>,
-      _,
-      GraphQLx,
-    >(executable_document)
-    .parse_str(text)
-    .expect_err("the opener is never closed");
+    let refused: GraphqlxErrors<&str> =
+      syntactic::parse(executable_document, text).expect_err("the opener is never closed");
     let first = refused.iter().next().expect("one error");
     let span = first.primary().span().expect("a span");
     assert_eq!(
@@ -1328,24 +1317,14 @@ mod lossless {
   /// code, and the syntactic document root, fail-fast as the layer's are.
   fn read_mixed(text: &str) -> Reading {
     use smear::parser::graphqlx::{
-      GraphQLx,
       ast::Document,
       error::GraphqlxErrors,
       lossless::{parse_document, project},
-      syntactic::{GraphqlxLexer, document},
+      syntactic::{self, document},
     };
-    use tokora::{Parse as _, Parser};
 
     let parse = parse_document(text);
-    let syntactic: Result<Document<&str>, GraphqlxErrors<&str>> = Parser::with_parser::<
-      '_,
-      GraphqlxLexer<'_, str>,
-      Document<&str>,
-      GraphqlxErrors<&str>,
-      _,
-      GraphQLx,
-    >(document)
-    .parse_str(text);
+    let syntactic: Result<Document<&str>, GraphqlxErrors<&str>> = syntactic::parse(document, text);
     let theirs = match &syntactic {
       Ok(_) => Vec::new(),
       Err(errors) => errors

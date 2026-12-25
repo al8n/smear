@@ -176,6 +176,12 @@ impl<Type, Span> ListType<Type, Span> {
     &self.ty
   }
 
+  /// The element type, for the release to visit where it lies.
+  #[inline]
+  pub(crate) const fn ty_mut(&mut self) -> &mut Type {
+    &mut self.ty
+  }
+
   /// Returns whether this type reference is non-null.
   #[inline]
   pub const fn required(&self) -> bool {
@@ -226,6 +232,12 @@ impl<Type, Span, Container> TypeGenerics<Type, Span, Container> {
   #[inline]
   pub fn into_params(self) -> Container {
     self.params
+  }
+
+  /// The type parameters, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn params_mut(&mut self) -> &mut Container {
+    &mut self.params
   }
 }
 
@@ -324,6 +336,14 @@ impl<Name, Type, Span, PathContainer, TypeContainer>
   #[inline]
   pub const fn type_generics(&self) -> Option<&TypeGenerics<Type, Span, TypeContainer>> {
     self.generics.as_ref()
+  }
+
+  /// The type arguments, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn type_generics_mut(
+    &mut self,
+  ) -> Option<&mut TypeGenerics<Type, Span, TypeContainer>> {
+    self.generics.as_mut()
   }
 
   /// Returns whether this type reference is non-null.

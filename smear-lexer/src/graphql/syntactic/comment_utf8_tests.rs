@@ -12,7 +12,7 @@ use core::ops::Range;
 
 use std::{vec, vec::Vec};
 
-use tokora::{Lexer as _, SimpleSpan, state::LimitExceeded, utils::Lexeme};
+use tokora::{SimpleSpan, state::LimitExceeded, utils::Lexeme};
 
 use crate::{
   graphql::{
@@ -21,6 +21,7 @@ use crate::{
     syntactic::{SyntacticLexer, SyntacticToken},
   },
   limits::LosslessLimits,
+  steps::Steps,
   string_lexer::utf8_cases::{self, Case, Unknown},
 };
 
@@ -69,12 +70,11 @@ fn unknowns<State: core::fmt::Debug>(errors: &LexerErrors<u8, State>) -> Vec<Unk
 /// it but trivia: the refusal and the span of its error token, or `None` when the comment was
 /// skipped.
 fn syntactic(doc: &[u8]) -> Option<(Vec<Unknown>, Range<usize>)> {
-  let mut lexer = SyntacticLexer::<[u8]>::new(doc);
+  let mut lexer = Steps::<SyntacticLexer<'_, [u8]>>::new(doc);
   let refused = match lexer.lex() {
     None => None,
     Some(Err(errors)) => {
       let span = lexer.span();
-      assert_eq!(lexer.error_span(), Some(span), "{}", doc.escape_ascii());
       Some((unknowns(&errors), span.start()..span.end()))
     }
     Some(Ok(token)) => panic!("{}: expected no token, got {token:?}", doc.escape_ascii()),
@@ -89,7 +89,7 @@ fn syntactic(doc: &[u8]) -> Option<(Vec<Unknown>, Range<usize>)> {
 
 /// Every item the lossless byte lexer yields for `doc`.
 fn lossless(doc: &[u8]) -> Vec<Item<'_>> {
-  let mut lexer = LosslessLexer::<&[u8]>::new(doc);
+  let mut lexer = Steps::<LosslessLexer<'_, &[u8]>>::new(doc);
   let mut items = Vec::new();
   while let Some(item) = lexer.lex() {
     let span = lexer.span();
@@ -103,7 +103,7 @@ fn lossless(doc: &[u8]) -> Vec<Item<'_>> {
 
 /// The first item the lossless byte lexer yields for `doc`, which opens with a comment.
 fn lossless_first(doc: &[u8]) -> Item<'_> {
-  let mut lexer = LosslessLexer::<&[u8]>::new(doc);
+  let mut lexer = Steps::<LosslessLexer<'_, &[u8]>>::new(doc);
   let item = lexer
     .lex()
     .expect("a document that opens with a comment has an item");
@@ -117,7 +117,7 @@ fn lossless_first(doc: &[u8]) -> Item<'_> {
 /// The slices of every item the lossless byte lexer yields for `doc`, error items' included,
 /// concatenated.
 fn lossless_text(doc: &[u8]) -> Vec<u8> {
-  let mut lexer = LosslessLexer::<&[u8]>::new(doc);
+  let mut lexer = Steps::<LosslessLexer<'_, &[u8]>>::new(doc);
   let mut text = Vec::new();
   while lexer.lex().is_some() {
     text.extend_from_slice(lexer.slice());
@@ -249,7 +249,7 @@ fn ascii_comments_end_at_the_line_feed_around_each_vector_width() {
         let end = 1 + body_len;
         let label = doc.escape_ascii();
 
-        let mut lexer = SyntacticLexer::<[u8]>::new(&doc);
+        let mut lexer = Steps::<SyntacticLexer<'_, [u8]>>::new(&doc);
         match (tail, lexer.lex()) {
           (false, None) => {}
           (true, Some(Ok(SyntacticToken::Identifier(name)))) => {
@@ -302,7 +302,7 @@ fn an_ill_formed_comment_is_refused_whole_and_the_next_line_lexes() {
     let next = 4 + terminator.len();
     let label = doc.escape_ascii();
 
-    let mut lexer = SyntacticLexer::<[u8]>::new(&doc);
+    let mut lexer = Steps::<SyntacticLexer<'_, [u8]>>::new(&doc);
     match lexer.lex() {
       Some(Err(errors)) => assert_eq!(unknowns(&errors), REFUSAL, "{label}"),
       other => panic!("{label}: expected a refusal, got {other:?}"),
@@ -335,7 +335,7 @@ fn an_ill_formed_comment_at_the_end_of_input_ends_the_stream() {
   for (doc, start) in docs {
     let label = doc.escape_ascii();
 
-    let mut lexer = SyntacticLexer::<[u8]>::new(doc);
+    let mut lexer = Steps::<SyntacticLexer<'_, [u8]>>::new(doc);
     if start > 0 {
       assert!(
         matches!(lexer.lex(), Some(Ok(SyntacticToken::Identifier(_)))),
@@ -347,7 +347,7 @@ fn an_ill_formed_comment_at_the_end_of_input_ends_the_stream() {
     assert!(lexer.lex().is_none(), "{label}");
     assert!(lexer.lex().is_none(), "{label}");
 
-    let mut lexer = LosslessLexer::<&[u8]>::new(doc);
+    let mut lexer = Steps::<LosslessLexer<'_, &[u8]>>::new(doc);
     if start > 0 {
       assert!(
         matches!(lexer.lex(), Some(Ok(LosslessToken::Identifier(_)))),
@@ -373,14 +373,14 @@ fn a_byte_source_keeps_well_formed_comments() {
     let label = doc.escape_debug();
     let bytes = doc.as_bytes();
 
-    let mut lexer = LosslessLexer::<&[u8]>::new(bytes);
+    let mut lexer = Steps::<LosslessLexer<'_, &[u8]>>::new(bytes);
     match lexer.lex() {
       Some(Ok(LosslessToken::Comment(text))) => assert_eq!(text, &bytes[..end], "{label}"),
       other => panic!("{label}: expected a comment, got {other:?}"),
     }
     assert_eq!(lexer.span(), SimpleSpan::new(0, end), "{label}");
 
-    let mut lexer = SyntacticLexer::<[u8]>::new(bytes);
+    let mut lexer = Steps::<SyntacticLexer<'_, [u8]>>::new(bytes);
     match (next, lexer.lex()) {
       (None, None) => {}
       (Some(start), Some(Ok(SyntacticToken::Identifier(_)))) => {
@@ -396,7 +396,7 @@ fn a_byte_source_keeps_well_formed_comments() {
 #[test]
 fn a_lossless_bytes_lexer_keeps_well_formed_comments() {
   for (doc, end, _) in VALID {
-    let mut lexer = LosslessLexer::<bytes_1::Bytes>::new(doc.as_bytes());
+    let mut lexer = Steps::<LosslessLexer<'_, bytes_1::Bytes>>::new(doc.as_bytes());
     match lexer.lex() {
       Some(Ok(LosslessToken::Comment(text))) => {
         assert_eq!(&text[..], &doc.as_bytes()[..end], "{}", doc.escape_debug());
@@ -417,7 +417,7 @@ fn a_lossless_bytes_lexer_keeps_well_formed_comments() {
 #[test]
 fn a_lossless_hipbyt_lexer_keeps_well_formed_comments() {
   for (doc, end, _) in VALID {
-    let mut lexer = LosslessLexer::<hipstr_0_8::HipByt<'_>>::new(doc.as_bytes());
+    let mut lexer = Steps::<LosslessLexer<'_, hipstr_0_8::HipByt<'_>>>::new(doc.as_bytes());
     match lexer.lex() {
       Some(Ok(LosslessToken::Comment(text))) => {
         assert_eq!(&text[..], &doc.as_bytes()[..end], "{}", doc.escape_debug());
@@ -433,24 +433,24 @@ fn a_lossless_hipbyt_lexer_keeps_well_formed_comments() {
   }
 }
 
-#[cfg(feature = "packvec_0_1")]
-type PackBytes = packvec_0_1::Vec<u8>;
-#[cfg(feature = "packvec_0_1")]
-type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
-#[cfg(feature = "packvec_0_1")]
-type PackText = packvec_0_1::Utf8Bytes;
-#[cfg(feature = "packvec_0_1")]
-type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;
+#[cfg(feature = "packvec_0_2")]
+type PackBytes = packvec_0_2::Vec<u8>;
+#[cfg(feature = "packvec_0_2")]
+type PackHeapBytes = packvec_0_2::Vec<u8, packvec_0_2::typenum::U0>;
+#[cfg(feature = "packvec_0_2")]
+type PackText = packvec_0_2::Utf8Bytes;
+#[cfg(feature = "packvec_0_2")]
+type PackHeapText = packvec_0_2::Utf8Vec<packvec_0_2::typenum::U0>;
 
 /// Both budgets of packvec's `Vec<u8>` in the lossless lexer keep every well-formed comment as
 /// before.
-#[cfg(feature = "packvec_0_1")]
+#[cfg(feature = "packvec_0_2")]
 #[test]
 fn a_lossless_packvec_bytes_lexer_keeps_well_formed_comments() {
   macro_rules! keeps_comments {
     ($source:ty) => {
       for (doc, end, _) in VALID {
-        let mut lexer = LosslessLexer::<$source>::new(doc.as_bytes());
+        let mut lexer = Steps::<LosslessLexer<'_, $source>>::new(doc.as_bytes());
         match lexer.lex() {
           Some(Ok(LosslessToken::Comment(text))) => {
             assert_eq!(&text[..], &doc.as_bytes()[..end], "{}", doc.escape_debug());
@@ -478,14 +478,14 @@ fn a_str_source_keeps_its_comments() {
   for (doc, end, next) in VALID {
     let label = doc.escape_debug();
 
-    let mut lexer = LosslessLexer::<&str>::new(doc);
+    let mut lexer = Steps::<LosslessLexer<'_>>::new(doc);
     match lexer.lex() {
       Some(Ok(LosslessToken::Comment(text))) => assert_eq!(text, &doc[..end], "{label}"),
       other => panic!("{label}: expected a comment, got {other:?}"),
     }
     assert_eq!(lexer.span(), SimpleSpan::new(0, end), "{label}");
 
-    let mut lexer = SyntacticLexer::<str>::new(doc);
+    let mut lexer = Steps::<SyntacticLexer<'_>>::new(doc);
     match (next, lexer.lex()) {
       (None, None) => {}
       (Some(start), Some(Ok(SyntacticToken::Identifier(_)))) => {
@@ -504,7 +504,7 @@ fn a_hipstr_source_keeps_its_comments() {
   for (doc, end, next) in VALID {
     let label = doc.escape_debug();
 
-    let mut lexer = LosslessLexer::<hipstr_0_8::HipStr<'_>>::new(doc);
+    let mut lexer = Steps::<LosslessLexer<'_, hipstr_0_8::HipStr<'_>>>::new(doc);
     match lexer.lex() {
       Some(Ok(LosslessToken::Comment(text))) => assert_eq!(&text[..], &doc[..end], "{label}"),
       other => panic!("{label}: expected a comment, got {other:?}"),
@@ -512,7 +512,7 @@ fn a_hipstr_source_keeps_its_comments() {
     assert_eq!(lexer.span(), SimpleSpan::new(0, end), "{label}");
 
     let owned = hipstr_0_8::HipStr::from(doc);
-    let mut lexer = SyntacticLexer::<hipstr_0_8::HipStr<'_>>::new(&owned);
+    let mut lexer = Steps::<SyntacticLexer<'_, hipstr_0_8::HipStr<'_>>>::new(&owned);
     match (next, lexer.lex()) {
       (None, None) => {}
       (Some(start), Some(Ok(SyntacticToken::Identifier(_)))) => {
@@ -525,7 +525,7 @@ fn a_hipstr_source_keeps_its_comments() {
 
 /// Both budgets of packvec's `Utf8Vec` keep their comments, through the lossless instantiation
 /// and the syntactic lexer.
-#[cfg(feature = "packvec_0_1")]
+#[cfg(feature = "packvec_0_2")]
 #[test]
 fn a_packvec_utf8_source_keeps_its_comments() {
   macro_rules! keeps_comments {
@@ -533,7 +533,7 @@ fn a_packvec_utf8_source_keeps_its_comments() {
       for (doc, end, next) in VALID {
         let label = doc.escape_debug();
 
-        let mut lexer = LosslessLexer::<$source>::new(doc);
+        let mut lexer = Steps::<LosslessLexer<'_, $source>>::new(doc);
         match lexer.lex() {
           Some(Ok(LosslessToken::Comment(text))) => assert_eq!(&text[..], &doc[..end], "{label}"),
           other => panic!("{label}: expected a comment, got {other:?}"),
@@ -541,7 +541,7 @@ fn a_packvec_utf8_source_keeps_its_comments() {
         assert_eq!(lexer.span(), SimpleSpan::new(0, end), "{label}");
 
         let owned = <$source>::copy_from_str(doc);
-        let mut lexer = SyntacticLexer::<$source>::new(&owned);
+        let mut lexer = Steps::<SyntacticLexer<'_, $source>>::new(&owned);
         match (next, lexer.lex()) {
           (None, None) => {}
           (Some(start), Some(Ok(SyntacticToken::Identifier(_)))) => {
@@ -572,9 +572,12 @@ fn assert_refused<T: core::fmt::Debug, State: core::fmt::Debug>(
 /// panic.
 #[test]
 fn a_byte_slice_source_refuses_an_ill_formed_comment() {
-  assert_refused(SyntacticLexer::<[u8]>::new(ILL_FORMED).lex(), "[u8]");
   assert_refused(
-    LosslessLexer::<&[u8]>::new(ILL_FORMED).lex(),
+    Steps::<SyntacticLexer<'_, [u8]>>::new(ILL_FORMED).lex(),
+    "[u8]",
+  );
+  assert_refused(
+    Steps::<LosslessLexer<'_, &[u8]>>::new(ILL_FORMED).lex(),
     "lossless &[u8]",
   );
 }
@@ -585,9 +588,12 @@ fn a_byte_slice_source_refuses_an_ill_formed_comment() {
 #[test]
 fn a_bytes_source_refuses_an_ill_formed_comment() {
   let owned = bytes_1::Bytes::from_static(ILL_FORMED);
-  assert_refused(SyntacticLexer::<bytes_1::Bytes>::new(&owned).lex(), "Bytes");
   assert_refused(
-    LosslessLexer::<bytes_1::Bytes>::new(ILL_FORMED).lex(),
+    Steps::<SyntacticLexer<'_, bytes_1::Bytes>>::new(&owned).lex(),
+    "Bytes",
+  );
+  assert_refused(
+    Steps::<LosslessLexer<'_, bytes_1::Bytes>>::new(ILL_FORMED).lex(),
     "lossless Bytes",
   );
 }
@@ -597,7 +603,7 @@ fn a_bytes_source_refuses_an_ill_formed_comment() {
 #[test]
 fn a_bstr_source_refuses_an_ill_formed_comment() {
   assert_refused(
-    SyntacticLexer::<bstr_1::BStr>::new(bstr_1::BStr::new(ILL_FORMED)).lex(),
+    Steps::<SyntacticLexer<'_, bstr_1::BStr>>::new(bstr_1::BStr::new(ILL_FORMED)).lex(),
     "BStr",
   );
 }
@@ -608,36 +614,36 @@ fn a_bstr_source_refuses_an_ill_formed_comment() {
 fn a_hipbyt_source_refuses_an_ill_formed_comment() {
   let owned = hipstr_0_8::HipByt::from(ILL_FORMED);
   assert_refused(
-    SyntacticLexer::<hipstr_0_8::HipByt<'_>>::new(&owned).lex(),
+    Steps::<SyntacticLexer<'_, hipstr_0_8::HipByt<'_>>>::new(&owned).lex(),
     "HipByt",
   );
   assert_refused(
-    LosslessLexer::<hipstr_0_8::HipByt<'_>>::new(ILL_FORMED).lex(),
+    Steps::<LosslessLexer<'_, hipstr_0_8::HipByt<'_>>>::new(ILL_FORMED).lex(),
     "lossless HipByt",
   );
 }
 
 /// Both budgets of packvec's `Vec<u8>` refuse through both lexers.
-#[cfg(feature = "packvec_0_1")]
+#[cfg(feature = "packvec_0_2")]
 #[test]
 fn a_packvec_bytes_source_refuses_an_ill_formed_comment() {
   let owned = PackBytes::copy_from_slice(ILL_FORMED);
   assert_refused(
-    SyntacticLexer::<PackBytes>::new(&owned).lex(),
+    Steps::<SyntacticLexer<'_, PackBytes>>::new(&owned).lex(),
     "default-budget Vec<u8>",
   );
   assert_refused(
-    LosslessLexer::<PackBytes>::new(ILL_FORMED).lex(),
+    Steps::<LosslessLexer<'_, PackBytes>>::new(ILL_FORMED).lex(),
     "lossless shared Bytes",
   );
 
   let owned = PackHeapBytes::copy_from_slice(ILL_FORMED);
   assert_refused(
-    SyntacticLexer::<PackHeapBytes>::new(&owned).lex(),
+    Steps::<SyntacticLexer<'_, PackHeapBytes>>::new(&owned).lex(),
     "zero-budget Vec<u8>",
   );
   assert_refused(
-    LosslessLexer::<PackHeapBytes>::new(ILL_FORMED).lex(),
+    Steps::<LosslessLexer<'_, PackHeapBytes>>::new(ILL_FORMED).lex(),
     "lossless compact Bytes",
   );
 }
@@ -671,12 +677,12 @@ fn is_token_refusal<Char>(errors: &LexerErrors<Char, LimitExceeded>) -> bool {
 ///
 /// The span is read from the lexer rather than from the error, whose own span is `0..0`.
 fn assert_ceiling_refusal<'a, L, T, Char>(
-  mut lexer: L,
+  mut lexer: Steps<'a, L>,
   before: usize,
   comment: Range<usize>,
   label: &str,
 ) where
-  L: tokora::Lexer<'a, Token = T, Span = SimpleSpan>,
+  L: tokora::Lexer<'a, Token = T, Offset = usize, Span = SimpleSpan>,
   T: tokora::Token<'a, Error = LexerErrors<Char, LimitExceeded>>,
   Char: core::fmt::Debug,
 {
@@ -695,26 +701,22 @@ fn assert_ceiling_refusal<'a, L, T, Char>(
     SimpleSpan::new(comment.start, comment.end),
     "{label}: the refusal is not the whole comment"
   );
-  assert!(lexer.lex().is_none(), "{label}: the lexer did not latch");
-  assert!(lexer.lex().is_none(), "{label}: the lexer did not latch");
+  assert!(
+    lexer.lex().is_none(),
+    "{label}: the ceiling did not stop it"
+  );
+  assert!(
+    lexer.lex().is_none(),
+    "{label}: the ceiling did not stop it"
+  );
 }
 
-/// Installs `state` via `state_mut` on an unlatched `lexer`, so the first item
-/// reaches its rule's pre-charge hook even when `state` is already past its ceiling.
-fn with_pre_spent<'a, L>(mut lexer: L, state: L::State) -> L
-where
-  L: tokora::Lexer<'a>,
-{
-  *lexer.state_mut() = state;
-  lexer
-}
-
-/// A spent token ceiling refuses a whole comment as one item, then latches, so nothing in the
+/// A spent token ceiling refuses a whole comment as one item and ends the lexing, so nothing in the
 /// comment's body is ever lexed as source.
 ///
 /// Spent by the third item, after two the ceiling allowed, the comment passes its rule's hook and
-/// the logos adapter's post-scan check refuses it. Spent before the first item (installed via
-/// `state_mut` on an unlatched lexer), the rule's own hook refuses it before the callback runs.
+/// the check behind the scan refuses it. Spent before the first item, by a state that is past its
+/// ceiling already, the rule's own hook refuses it before the callback runs.
 /// The token is the whole comment either way, because the rule's pattern matches it before the
 /// hook, and the refusal outranks an ill-formed body's UTF-8 errors.
 #[test]
@@ -729,13 +731,13 @@ fn a_spent_token_ceiling_refuses_a_whole_comment() {
   let prefixed = [&b"x "[..], LONG_COMMENT].concat();
   let prefixed_text = core::str::from_utf8(&prefixed).expect("ASCII");
   assert_ceiling_refusal(
-    LosslessLexer::<&str>::with_state(prefixed_text, after_two),
+    Steps::<LosslessLexer<'_>>::with_state(prefixed_text, after_two),
     2,
     2..2 + end,
     "&str after two items",
   );
   assert_ceiling_refusal(
-    with_pre_spent(LosslessLexer::<&str>::new(text), spent),
+    Steps::<LosslessLexer<'_>>::with_state(text, spent),
     0,
     0..end,
     "&str spent",
@@ -753,13 +755,13 @@ fn a_spent_token_ceiling_refuses_a_whole_comment() {
     let end = line_end(comment);
     let prefixed = [&b"x "[..], comment].concat();
     assert_ceiling_refusal(
-      LosslessLexer::<&[u8]>::with_state(prefixed.as_slice(), after_two),
+      Steps::<LosslessLexer<'_, &[u8]>>::with_state(prefixed.as_slice(), after_two),
       2,
       2..2 + end,
       after_label,
     );
     assert_ceiling_refusal(
-      with_pre_spent(LosslessLexer::<&[u8]>::new(comment), spent),
+      Steps::<LosslessLexer<'_, &[u8]>>::with_state(comment, spent),
       0,
       0..end,
       spent_label,
@@ -769,10 +771,7 @@ fn a_spent_token_ceiling_refuses_a_whole_comment() {
   #[cfg(feature = "bytes_1")]
   {
     assert_ceiling_refusal(
-      with_pre_spent(
-        LosslessLexer::<bytes_1::Bytes>::new(LONG_ILL_FORMED_COMMENT),
-        spent,
-      ),
+      Steps::<LosslessLexer<'_, bytes_1::Bytes>>::with_state(LONG_ILL_FORMED_COMMENT, spent),
       0,
       0..line_end(LONG_ILL_FORMED_COMMENT),
       "Bytes ill-formed spent",
@@ -782,8 +781,8 @@ fn a_spent_token_ceiling_refuses_a_whole_comment() {
   #[cfg(feature = "hipstr_0_8")]
   {
     assert_ceiling_refusal(
-      with_pre_spent(
-        LosslessLexer::<hipstr_0_8::HipByt<'_>>::new(LONG_ILL_FORMED_COMMENT),
+      Steps::<LosslessLexer<'_, hipstr_0_8::HipByt<'_>>>::with_state(
+        LONG_ILL_FORMED_COMMENT,
         spent,
       ),
       0,
@@ -791,42 +790,36 @@ fn a_spent_token_ceiling_refuses_a_whole_comment() {
       "HipByt ill-formed spent",
     );
     assert_ceiling_refusal(
-      with_pre_spent(LosslessLexer::<hipstr_0_8::HipStr<'_>>::new(text), spent),
+      Steps::<LosslessLexer<'_, hipstr_0_8::HipStr<'_>>>::with_state(text, spent),
       0,
       0..end,
       "HipStr spent",
     );
   }
 
-  #[cfg(feature = "packvec_0_1")]
+  #[cfg(feature = "packvec_0_2")]
   {
     let ill_formed_end = line_end(LONG_ILL_FORMED_COMMENT);
     assert_ceiling_refusal(
-      with_pre_spent(
-        LosslessLexer::<PackBytes>::new(LONG_ILL_FORMED_COMMENT),
-        spent,
-      ),
+      Steps::<LosslessLexer<'_, PackBytes>>::with_state(LONG_ILL_FORMED_COMMENT, spent),
       0,
       0..ill_formed_end,
       "shared Bytes ill-formed spent",
     );
     assert_ceiling_refusal(
-      with_pre_spent(
-        LosslessLexer::<PackHeapBytes>::new(LONG_ILL_FORMED_COMMENT),
-        spent,
-      ),
+      Steps::<LosslessLexer<'_, PackHeapBytes>>::with_state(LONG_ILL_FORMED_COMMENT, spent),
       0,
       0..ill_formed_end,
       "compact Bytes ill-formed spent",
     );
     assert_ceiling_refusal(
-      with_pre_spent(LosslessLexer::<PackText>::new(text), spent),
+      Steps::<LosslessLexer<'_, PackText>>::with_state(text, spent),
       0,
       0..end,
       "shared Utf8Bytes spent",
     );
     assert_ceiling_refusal(
-      with_pre_spent(LosslessLexer::<PackHeapText>::new(text), spent),
+      Steps::<LosslessLexer<'_, PackHeapText>>::with_state(text, spent),
       0,
       0..end,
       "compact Utf8Bytes spent",
@@ -865,7 +858,7 @@ fn a_comment_keeps_sixteen_errors_and_counts_the_rest() {
   let kept: Vec<Unknown> = (1..17).map(|at| (at..at + 1, 0xFF, at)).collect();
   let counted = vec![(17..1001, 984)];
 
-  let mut lexer = SyntacticLexer::<[u8]>::new(doc.as_slice());
+  let mut lexer = Steps::<SyntacticLexer<'_, [u8]>>::new(doc.as_slice());
   let Some(Err(errors)) = lexer.lex() else {
     panic!("the comment is refused");
   };
@@ -873,7 +866,7 @@ fn a_comment_keeps_sixteen_errors_and_counts_the_rest() {
   assert_eq!(capped(&errors), (kept.clone(), counted.clone()));
   assert!(matches!(lexer.lex(), Some(Ok(_))), "the next line lexes");
 
-  let mut lexer = LosslessLexer::<&[u8]>::new(doc.as_slice());
+  let mut lexer = Steps::<LosslessLexer<'_, &[u8]>>::new(doc.as_slice());
   let Some(Err(errors)) = lexer.lex() else {
     panic!("the comment is refused");
   };

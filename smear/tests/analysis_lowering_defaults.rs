@@ -17,16 +17,12 @@ use smear::{
     union_member_key,
   },
   diagnostic::{Diagnose, Label, Location},
-  lexer::{
-    limits::{MAX_NESTING_DEPTH, SyntacticLimits},
-    tokora::{Parse as _, Parser},
-  },
+  lexer::limits::{MAX_NESTING_DEPTH, SyntacticLimits},
   parser::{
     graphql::{
-      GraphQL,
       ast::TypeSystemDocument,
       error::GraphqlErrors,
-      syntactic::{GraphqlLexer, type_system_document},
+      syntactic::{self, type_system_document},
     },
     graphqlx::Syntactic,
   },
@@ -2849,14 +2845,7 @@ fn compare_schemas(label: &str, original: &Schema, lowered: &Schema, stats: &mut
 
 /// Parses `sdl` as a GraphQL type-system document.
 fn parse_graphql(sdl: &str) -> Result<TypeSystemDocument<&str>, GraphqlErrors<&str>> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
+  syntactic::parse(type_system_document, sdl)
 }
 
 /// Lowers `sdl` as GraphQLx once, verifies schema equivalence with GraphQL's own builder when

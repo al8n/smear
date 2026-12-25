@@ -25,12 +25,11 @@ use std::{
 
 use core::alloc::Layout;
 
-use tokora::{Parse as _, Parser, SimpleSpan, span::AsSpan};
+use tokora::{SimpleSpan, span::AsSpan};
 
 use crate::kernel::{self as semantics, duplicates::NARROW_LIST};
 use smear_parser::{
   graphql::{
-    GraphQL,
     ast::{
       ConstDirective, ConstDirectives, ConstInputValue, ConstObjectField, DirectiveDefinition,
       EnumTypeDefinition, EnumValuesDefinition, FieldsDefinition, ImplementInterfaces,
@@ -40,8 +39,7 @@ use smear_parser::{
       TypeSystemDefinition, TypeSystemDefinitionOrExtension, TypeSystemDocument,
       TypeSystemExtension, UnionMemberTypes, UnionTypeDefinition,
     },
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, type_system_document},
+    syntactic::{self, type_system_document},
   },
   lexer::{error::StringValueError, string_value_len, string_value_pieces},
 };
@@ -1668,7 +1666,7 @@ impl Drop for RawValue {
 /// The fit is exact and it has two terms: `∂/∂N` is `B + 48` and `∂/∂B` is `N`. The 48 is the
 /// [`RawValue`] the reduction is entitled to — one per `ConstInputValue`, which is what makes the
 /// rest of it injective — and the `N × B` beside it was that copy. The caller's own tree over the
-/// same grid is `88N` and does not move with `B` at all.
+/// same grid is one `ConstInputValue` an entry and does not move with `B` at all.
 ///
 /// **[`MAX_CONST_VALUE_DEPTH`] does not see it**: the shape above is one list one level deep, so
 /// the ceiling is read once with no frame open. A width ceiling would not have been the answer
@@ -1678,10 +1676,10 @@ impl Drop for RawValue {
 /// Interning replaced the copy with a [`Sym`] into [`SchemaBuilder`]'s literal arena, so the
 /// retained bytes became **one copy per distinct spelling** rather than one per occurrence. That
 /// bounds repetition and nothing else, and a parse is not injective into the bytes it reads:
-/// `IntValue::graphql` is a **public** associated parser — `graphql_slice_api!` generates one for
-/// each of the three arms — so a caller may run it over every suffix of one buffer and hold `B`
-/// leaves that borrow the same `B` bytes. Measured through `Schema::build`'s own door, as the
-/// literal arena after one assembled document whose single list holds those leaves:
+/// `IntValue::graphql` is a **public** associated parser, over every source, so a caller may run it
+/// over every suffix of one buffer and hold `B` leaves that borrow the same `B` bytes. Measured
+/// through `Schema::build`'s own door, as the literal arena after one assembled document whose
+/// single list holds those leaves:
 ///
 /// | `B` | 10 | 30 | 100 | 300 |
 /// |---|---|---|---|---|
@@ -3848,7 +3846,8 @@ impl SchemaBuilder {
   /// tree says nothing about fitting the tree *and* its reduction. What stands here instead is a
   /// measurement of the band those two footprints leave between them — the allocator limits that
   /// admit the caller's document and abort the build. Peak live bytes, `aarch64-apple-darwin`,
-  /// unoptimised, one process per row, N = 8 000:
+  /// unoptimised, one process per row, N = 8 000, from when a `ConstInputValue` took 88 bytes. It
+  /// takes 48 now, so a document peaks lower and a band, which is the build's, stays what it was:
   ///
   /// | document | building it peaks at | `Schema::build` peaks at | band |
   /// |---|---|---|---|
@@ -3878,8 +3877,8 @@ impl SchemaBuilder {
   ///
   /// What separates this from the depth term is not the size of the band but the shape of the
   /// growth. The reduction is injective into the tree it reads — one [`RawValue`] per
-  /// `ConstInputValue` (48 against 88 bytes) and one [`RawObjectField`] per `ConstObjectField` (72
-  /// against 144) — so widening the literal cannot make the output outgrow the input that named
+  /// `ConstInputValue` (48 bytes each) and one [`RawObjectField`] per `ConstObjectField` (72
+  /// against 104) — so widening the literal cannot make the output outgrow the input that named
   /// it. Past the ceiling above, the frames were two to four times the tree they produced and
   /// nothing in the input bounded how many of them there were.
   ///
@@ -4766,15 +4765,8 @@ impl SchemaBuilder {
   /// If a constant in [`builtin`] stops parsing, which is a defect in this crate rather than in
   /// any input. `builtin_sdl_parses` in the build test suite is the standing guard.
   fn parse_builtin(sdl: &'static str) -> TypeSystemDocument<&'static str> {
-    Parser::with_parser::<
-      GraphqlLexer<'static, str>,
-      TypeSystemDocument<&'static str>,
-      GraphqlErrors<&'static str>,
-      _,
-      GraphQL,
-    >(type_system_document)
-    .parse_str(sdl)
-    .expect("smear's own built-in SDL must parse; this is a defect in smear, not in the input")
+    syntactic::parse(type_system_document, sdl)
+      .expect("smear's own built-in SDL must parse; this is a defect in smear, not in the input")
   }
 
   /// Reads the three built-in documents, parsing them at most once per process.

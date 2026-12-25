@@ -1,44 +1,15 @@
-//! This dialect's binding of [`crate::lossless::coverage`].
-//!
-//! The seven production modules import `node` and `node_at` from here, so a production cannot
-//! open a node without being counted — a hand-placed `hit(K::X)` at ~65 sites is the bookkeeping
-//! a *new* production forgets, after which the gate reports full coverage of the kinds it knows
-//! about. Everything about *why* the counter has the shape it does is in the substrate's module
-//! docs; what is here is the choice of lane.
-//!
-//! The re-export path is unchanged from Phase A, deliberately: no production's `use` statement
-//! moved, so the whole of this lift is invisible to `value.rs` and its six siblings.
+//! The nodes that this dialect's productions open, and how often each was opened: see
+//! [`crate::lossless::coverage`].
 
-#[cfg(not(feature = "lossless-coverage"))]
-pub(crate) use tokora::combinator::{node, node_at};
+pub(crate) use crate::lossless::coverage::{node, node_at, node_at_if};
 
 #[cfg(feature = "lossless-coverage")]
 pub use bound::{hits, hits_of, reset};
 
-#[cfg(feature = "lossless-coverage")]
-pub(crate) use bound::{node, node_at};
-
+/// The counts of this dialect's kinds.
 #[cfg(feature = "lossless-coverage")]
 mod bound {
-  use tokora::cst::EventMark;
-
   use crate::{graphql::kinds::SyntaxKind as K, lossless::coverage};
-
-  /// [`tokora::combinator::node`], counting the wrap in this dialect's lane.
-  #[inline]
-  pub(crate) fn node<P>(kind: u16, parser: P) -> tokora::combinator::Node<coverage::Counted<K, P>> {
-    coverage::node::<K, P>(kind, parser)
-  }
-
-  /// [`tokora::combinator::node_at`], counting the wrap in this dialect's lane.
-  #[inline]
-  pub(crate) fn node_at<P>(
-    mark: EventMark,
-    kind: u16,
-    parser: P,
-  ) -> tokora::combinator::NodeAt<coverage::Counted<K, P>> {
-    coverage::node_at::<K, P>(mark, kind, parser)
-  }
 
   /// Clears this dialect's lane on the calling thread. Call it at the start of a measurement.
   pub fn reset() {

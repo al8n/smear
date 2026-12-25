@@ -38,16 +38,14 @@ use std::vec::Vec;
 
 use smear::{
   diagnostic::{Diagnose, Location},
-  lexer::tokora::{Parse as _, Parser, SimpleSpan},
+  lexer::tokora::SimpleSpan,
   parser::graphql::{
-    GraphQL,
     ast::{
       Argument, ArgumentList, Described, ExecutableDefinition, ExecutableDocument, Field,
       InputValue, Name, Object, ObjectField, OperationDefinition, Selection, SelectionSet,
       TypeSystemDocument,
     },
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
+    syntactic::{self, executable_document, type_system_document},
   },
   validator::{
     Budget, Collect, Context, Count, Diagnostic, First, Ignore, Rule, RuleSet, Schema, Scratch,
@@ -72,15 +70,8 @@ use corpus::{FIXTURES, SCHEMA};
 // ---------------------------------------------------------------------------------------------
 
 fn parse_type_system(sdl: &str) -> TypeSystemDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}\n---\n{sdl}"))
+  syntactic::parse(type_system_document, sdl)
+    .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}\n---\n{sdl}"))
 }
 
 fn build(sdl: &str) -> Schema {
@@ -90,15 +81,8 @@ fn build(sdl: &str) -> Schema {
 }
 
 fn parse(source: &str) -> ExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .unwrap_or_else(|errors| panic!("fixture query does not parse: {errors:?}\n---\n{source}"))
+  syntactic::parse(executable_document, source)
+    .unwrap_or_else(|errors| panic!("fixture query does not parse: {errors:?}\n---\n{source}"))
 }
 
 /// Validates `source` against `schema` under `RuleSet::ALL`, returning the diagnostics.

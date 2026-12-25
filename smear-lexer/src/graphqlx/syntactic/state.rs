@@ -9,7 +9,7 @@ use crate::limits::SyntacticLimits;
 /// It holds the lexer's nesting ceiling and the count of open brackets checked against it, which
 /// [`limits`](Self::limits) answers as a [`SyntacticLimits`], and whether the lexer is inside a
 /// `const { … }` block, with how many `<` are open there. [`Default`] holds the limits' default,
-/// outside a block, which is what `Parser::with_parser(…).parse_str(src)` seeds a parse with. A
+/// outside a block, which is what a parse that is handed no state begins in. A
 /// caller who wants other limits builds the state from them, with [`new`](Self::new) or [`From`].
 ///
 /// The ceiling is held in 32 bits, so a state refuses past 4,294,967,295 open brackets at the
@@ -181,12 +181,6 @@ impl SyntacticState {
   #[inline(always)]
   pub(crate) const fn decrease_depth(&mut self) {
     self.depth = self.depth.saturating_sub(1);
-  }
-
-  /// Sets the count of open brackets: a delegated number's lexer gives the depth back through it.
-  #[inline(always)]
-  pub(crate) const fn set_depth(&mut self, depth: usize) {
-    self.depth = depth;
   }
 
   /// tokora's own tracker at this state's ceiling and depth. Only a refusal and the limits handed

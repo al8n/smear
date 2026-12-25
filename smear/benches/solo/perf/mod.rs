@@ -78,33 +78,21 @@ use std::{fmt::Write as _, hint::black_box};
 
 use smear::{
   analysis::graphqlx::{Analysis, Layout, Limits, Options, Package, SourceFile, Tier, analyze},
-  lexer::{
-    graphql::syntactic as graphql_lexer,
-    graphqlx::syntactic as graphqlx_lexer,
-    tokora::{Parse as _, Parser, lexer::Lexer as _},
-  },
+  lexer::tokora::utils::IntoComponents as _,
   parser::{
     graphql::{
-      GraphQL,
+      self, Parsed, Rejected,
       ast::{ExecutableDocument, TypeSystemDocument},
-      error::GraphqlErrors,
-      syntactic::{GraphqlLexer, executable_document, type_system_document},
     },
-    graphqlx::{
-      GraphQLx,
-      ast::{
-        ExecutableDocument as GraphqlxExecutableDocument,
-        TypeSystemDocument as GraphqlxTypeSystemDocument,
-      },
-      error::GraphqlxErrors,
-      syntactic::{
-        GraphqlxLexer, executable_document as graphqlx_executable_document,
-        type_system_document as graphqlx_type_system_document,
-      },
-    },
+    graphqlx::{self, ast::TypeSystemDocument as GraphqlxTypeSystemDocument},
   },
   validator::{Budget, Collect, Diagnostic, Schema, Scratch, validate_executable},
 };
+
+mod side;
+
+pub use side::parse_graphqlx_executable_document;
+use side::{GraphqlItem, GraphqlxItem, graphql_items, graphqlx_items};
 
 /// A closure the instrument wraps: it is handed the subject and decides what to read around it.
 ///
@@ -401,54 +389,28 @@ const EXECUTABLE_UNIT: &str =
 // parsing, outside every measured region
 // ---------------------------------------------------------------------------------------------
 
+/// What a syntactic layer answers for a text that it takes: the corpus holds no other.
+///
+/// The lane lays this file over the merge base and builds it there too, so it reads a text by the
+/// layers' doors, which both sides have.
+fn document_of<D>(parsed: Result<Parsed<D, ()>, Rejected>) -> D {
+  parsed
+    .unwrap_or_else(|refused| panic!("a perf corpus text does not parse: {refused}"))
+    .into_components()
+    .document
+}
+
 pub fn parse_sdl(sdl: &str) -> TypeSystemDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .unwrap_or_else(|errors| panic!("a perf corpus SDL does not parse: {errors:?}"))
+  document_of(graphql::Syntactic::new().type_system_document(sdl, &mut ()))
 }
 
 pub fn parse_executable_document(source: &str) -> ExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .unwrap_or_else(|errors| panic!("a perf corpus document does not parse: {errors:?}"))
+  document_of(graphql::Syntactic::new().executable_document(source, &mut ()))
 }
 
 /// `sdl` through GraphQLx's syntactic parser, at the root the analyzer's syntactic layer reads.
 pub fn parse_graphqlx_sdl(sdl: &str) -> GraphqlxTypeSystemDocument<&str> {
-  Parser::with_parser::<
-    GraphqlxLexer<'_, str>,
-    GraphqlxTypeSystemDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(graphqlx_type_system_document)
-  .parse_str(sdl)
-  .unwrap_or_else(|errors| panic!("a perf corpus SDL does not parse as GraphQLx: {errors:?}"))
-}
-
-/// `source` through GraphQLx's syntactic parser, at its executable root.
-pub fn parse_graphqlx_executable_document(source: &str) -> GraphqlxExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlxLexer<'_, str>,
-    GraphqlxExecutableDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(graphqlx_executable_document)
-  .parse_str(source)
-  .unwrap_or_else(|errors| panic!("a perf corpus document does not parse as GraphQLx: {errors:?}"))
+  document_of(graphqlx::Syntactic::new().type_system_document(sdl, &mut ()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -687,14 +649,6 @@ fn strip_leading_operation(unit: &str) -> &str {
 // the lex family, and the GraphQLx parse
 // ---------------------------------------------------------------------------------------------
 
-/// One item GraphQL's syntactic lexer answers over `str`: a token, or the errors of one lexeme.
-type GraphqlItem<'a> =
-  Result<graphql_lexer::SyntacticToken<&'a str>, graphql_lexer::SyntacticLexerErrors>;
-
-/// One item GraphQLx's syntactic lexer answers over `str`: a token, or the errors of one lexeme.
-type GraphqlxItem<'a> =
-  Result<graphqlx_lexer::SyntacticToken<&'a str>, graphqlx_lexer::SyntacticLexerErrors>;
-
 /// GraphQL's syntactic lexer alone, over the first `n` of [`REAL_SCHEMAS`], every item it answers
 /// kept.
 ///
@@ -713,16 +667,12 @@ fn lex_graphql_syntactic(n: usize, region: &mut Region<'_>) {
     .collect();
   let mut count = 0usize;
   for &source in &sources {
-    let mut lexer = graphql_lexer::SyntacticLexer::<str>::new(source);
-    while lexer.lex().is_some() {
-      count += 1;
-    }
+    count += graphql_items(source).count();
   }
   region(&mut || {
     let mut items: Vec<std::mem::ManuallyDrop<GraphqlItem<'_>>> = Vec::with_capacity(count);
     for &source in &sources {
-      let mut lexer = graphql_lexer::SyntacticLexer::<str>::new(source);
-      while let Some(item) = lexer.lex() {
+      for item in graphql_items(source) {
         items.push(std::mem::ManuallyDrop::new(item));
       }
     }
@@ -740,16 +690,12 @@ fn lex_graphqlx_syntactic(n: usize, region: &mut Region<'_>) {
     .collect();
   let mut count = 0usize;
   for &source in &sources {
-    let mut lexer = graphqlx_lexer::SyntacticLexer::<str>::new(source);
-    while lexer.lex().is_some() {
-      count += 1;
-    }
+    count += graphqlx_items(source).count();
   }
   region(&mut || {
     let mut items: Vec<std::mem::ManuallyDrop<GraphqlxItem<'_>>> = Vec::with_capacity(count);
     for &source in &sources {
-      let mut lexer = graphqlx_lexer::SyntacticLexer::<str>::new(source);
-      while let Some(item) = lexer.lex() {
+      for item in graphqlx_items(source) {
         items.push(std::mem::ManuallyDrop::new(item));
       }
     }

@@ -4,15 +4,16 @@
 //! structures later. This module specializes them to GraphQL names, executable
 //! arguments, and executable directives.
 
+use core::{alloc::Allocator, mem::needs_drop};
 use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
+use std::{alloc::Global, vec::Vec};
 use tokora::{
   SimpleSpan as Span,
   span::{AsSpan, IntoSpan},
-  utils::IntoComponents,
 };
 
-use super::{Arguments, Directives, FieldComponents, FragmentName, InlineFragmentComponents, Name};
-use crate::value::{Absent, NestNode, Nestable, Nested, Sealed, Worklist};
+use super::{Arguments, Directives, FragmentName, Name};
+use crate::value::{Nestable, Nested, Sealed, node_traits};
 
 /// A field alias in a GraphQL selection (`Name :`).
 pub type Alias<S> = crate::selection::Alias<Name<S>>;
@@ -21,11 +22,12 @@ pub type Alias<S> = crate::selection::Alias<Name<S>>;
 pub type TypeCondition<S> = crate::selection::TypeCondition<Name<S>>;
 
 /// A named fragment spread (`... FragmentName Directives?`).
-pub type FragmentSpread<S> = crate::selection::FragmentSpread<FragmentName<S>, Directives<S>>;
+pub type FragmentSpread<S, A = Global> =
+  crate::selection::FragmentSpread<FragmentName<S>, Directives<S, A>>;
 
 /// An inline fragment (`... TypeCondition? Directives? SelectionSet`).
-pub type InlineFragment<S> =
-  crate::selection::InlineFragment<TypeCondition<S>, Directives<S>, SelectionSet<S>>;
+pub type InlineFragment<S, A = Global> =
+  crate::selection::InlineFragment<TypeCondition<S>, Directives<S, A>, SelectionSet<S, A>>;
 
 /// A selection set containing one or more selections.
 ///
@@ -35,7 +37,8 @@ pub type InlineFragment<S> =
 /// need is public — built something whose `Drop` glue descended one native frame per level and
 /// aborted the process on the way out. [`Nested`]'s own documentation states the mechanism and
 /// what it does and does not cover.
-pub type SelectionSet<S> = crate::selection::SelectionSet<Selection<S>, Span, Nested<Selection<S>>>;
+pub type SelectionSet<S, A = Global> =
+  crate::selection::SelectionSet<Selection<S, A>, Span, Nested<Selection<S, A>, A>>;
 
 /// A GraphQL selection.
 ///
@@ -47,41 +50,48 @@ pub type SelectionSet<S> = crate::selection::SelectionSet<Selection<S>, Span, Ne
 /// this type structurally does not have and charge for it where it costs most — the exhaustiveness
 /// the validator's draft §5 rules depend on. Smear's extension mechanism is a separate dialect:
 /// `graphqlx`'s own `Selection` keeps the attribute, correctly.
-#[derive(Debug, Clone, PartialEq, Eq, From, IsVariant, TryUnwrap, Unwrap)]
+#[derive(From, IsVariant, TryUnwrap, Unwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
-pub enum Selection<S> {
+pub enum Selection<S, A: Allocator = Global> {
   /// A field selection.
-  Field(Field<S>),
+  Field(Field<S, A>),
   /// A named fragment spread.
-  FragmentSpread(FragmentSpread<S>),
+  FragmentSpread(FragmentSpread<S, A>),
   /// An inline fragment.
-  InlineFragment(InlineFragment<S>),
+  InlineFragment(InlineFragment<S, A>),
 }
 
-impl<S> Sealed for Selection<S> {}
+node_traits!(
+  Selection<S, A>,
+  [S] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { enum Field, FragmentSpread, InlineFragment }
+);
+
+impl<S, A: Allocator> Sealed for Selection<S, A> {}
 
 /// How the release reaches a selection's children.
 ///
 /// The recursive positions are the two selection sets — a field's optional one and an inline
-/// fragment's required one — and they are the only children pushed. Everything else an arm owns is
-/// released here, which the loop's invariant requires to be a leaf: a name, a type condition, an
-/// argument list and a directive list hold *values* and never a selection, and a value's own
-/// release is already the iterative one [`Nested`] installs on the value carriers. What they can
-/// still own is a node a caller stored in `S`, which no implementation of this trait can push —
-/// see [`Nested`]'s documentation and `al8n/smear#176`.
+/// fragment's required one — and they are the only children handed over. Everything else an arm
+/// owns is released with the selection: a name, a type condition, an argument list and a directive
+/// list hold *values* and never a selection, and a value's own release is already the iterative one
+/// [`Nested`] installs on the value carriers. What they can still own is a node a caller stored in
+/// `S`, which no implementation of this trait can hand over — see [`Nested`]'s documentation and
+/// `al8n/smear#176`.
 // ── THE RANK EDGE, ASSERTED ─────────────────────────────────────────────────────────────────────
 //
-// A selection hands over only the nested selection sets. Everything else it destructures is
-// dropped **in place**: the alias and the name are leaves, and the arguments and directives are
-// not — they hold `InputValue` nodes.
+// A selection hands over only the nested selection sets. Everything else is dropped with it, **in
+// place**: the alias and the name are leaves, and the arguments and directives are not — they hold
+// `InputValue` nodes.
 //
-// That is allowed, and the invariant on `Nestable::into_children` says why: a node of a
+// That is allowed, and the invariant on `Nestable::unlink` says why: a node of a
 // *lower-ranked* tree may be dropped here because its own release is iterative. Releasing an
-// argument list runs `Nested`'s `Drop`, which walks the value tree on its own worklist, so it
+// argument list runs `Nested`'s `Drop`, which walks the value tree in a loop of its own, so it
 // costs *this* release O(1) native frames however deep the values are — not one frame per level.
 // (What a caller's own payload destructor costs is the payload's own shape; `Leaf` does not bound
-// it and neither does this. See `Nestable::into_children`.)
+// it and neither does this. See `Nestable::unlink`.)
 //
 // It is sound only while the edge points downwards, so the direction is checked rather than
 // trusted. One concrete instantiation is enough: `RANK` does not depend on the payload parameters.
@@ -90,44 +100,48 @@ const _: () = assert!(
   "a selection drops value nodes in place, so the value tree must rank below the selection tree",
 );
 
-impl<S> Nestable for Selection<S> {
+impl<S, A: Allocator> Nestable for Selection<S, A> {
   /// The selection tree: rank 2. It drops value nodes (arguments, directives) and, in
   /// GraphQLx, a type node (a type condition) in place — see the assertions above.
   const RANK: u8 = 2;
 
-  type Node = Self;
+  const DROPS_PAYLOADS: bool = needs_drop::<(S, A)>();
+
+  type Alloc = A;
+  type Children = Vec<Self, A>;
 
   #[inline]
-  fn into_children(self, worklist: &mut Worklist<Self>) {
+  fn unlink(&mut self) -> Option<Vec<Self, A>> {
+    self.children_mut()?.take_some()
+  }
+
+  #[inline]
+  fn relink(&mut self, children: Vec<Self, A>) -> Option<Vec<Self, A>> {
+    let Some(slot) = self.children_mut() else {
+      return Some(children);
+    };
+    slot.refill(children);
+    None
+  }
+}
+
+impl<S, A: Allocator> Selection<S, A> {
+  /// The slot of the selections below this one.
+  #[inline]
+  const fn children_mut(&mut self) -> Option<&mut Nested<Self, A>> {
     match self {
-      Self::Field(field) => {
-        // span, alias, name, arguments, directives — dropped in place. The first three are
-        // leaves; the last two are rank-1 value nodes that release themselves iteratively.
-        let FieldComponents { selection_set, .. } = field.into_components();
-        if let Some(selection_set) = selection_set {
-          worklist.adopt(selection_set.into_selections().into_vec());
-        }
-      }
+      Self::Field(field) => match field.selection_set_mut() {
+        Some(set) => Some(set.selections_mut()),
+        None => None,
+      },
       // A spread names a fragment; the selections it stands for are the fragment definition's.
-      Self::FragmentSpread(_) => {}
-      Self::InlineFragment(fragment) => {
-        // span, type_condition, directives — dropped in place. The directives are rank-1 value
-        // nodes; the type condition is a rank-1 type node in GraphQLx and a bare name in GraphQL.
-        let InlineFragmentComponents { selection_set, .. } = fragment.into_components();
-        worklist.adopt(selection_set.into_selections().into_vec());
-      }
+      Self::FragmentSpread(_) => None,
+      Self::InlineFragment(fragment) => Some(fragment.selection_set_mut().selections_mut()),
     }
   }
 }
 
-/// A selection's children are selections, and a selection set holds them directly. Neither carrier
-/// lane exists here: an object field and a map entry are *value* carriers.
-impl<S> NestNode for Selection<S> {
-  type Field = Absent<Self>;
-  type Entry = Absent<Self>;
-}
-
-impl<S> Selection<S> {
+impl<S, A: Allocator> Selection<S, A> {
   /// Returns the span covering the complete selection.
   #[inline]
   pub const fn span(&self) -> &Span {
@@ -139,14 +153,14 @@ impl<S> Selection<S> {
   }
 }
 
-impl<S> AsSpan<Span> for Selection<S> {
+impl<S, A: Allocator> AsSpan<Span> for Selection<S, A> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S> IntoSpan<Span> for Selection<S> {
+impl<S, A: Allocator> IntoSpan<Span> for Selection<S, A> {
   #[inline]
   fn into_span(self) -> Span {
     match self {
@@ -158,5 +172,5 @@ impl<S> IntoSpan<Span> for Selection<S> {
 }
 
 /// A GraphQL field (`Alias? Name Arguments? Directives? SelectionSet?`).
-pub type Field<S> =
-  crate::selection::Field<Alias<S>, Name<S>, Arguments<S>, Directives<S>, SelectionSet<S>>;
+pub type Field<S, A = Global> =
+  crate::selection::Field<Alias<S>, Name<S>, Arguments<S, A>, Directives<S, A>, SelectionSet<S, A>>;

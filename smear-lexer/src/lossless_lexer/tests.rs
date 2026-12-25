@@ -5,7 +5,7 @@
 //! longer one takes shared storage. A budget without the marker is refused at compile time, which
 //! the fences on [`LosslessLexer`](super::LosslessLexer) pin.
 
-use packvec_0_1::{
+use packvec_0_2::{
   Utf8Bytes, Utf8Vec, Vec as PackVec,
   typenum::{U0, U64},
 };
@@ -27,7 +27,7 @@ macro_rules! bytes_keep_any_length {
   ($lexer:ident, $token:ident, $source:ty) => {
     for len in lengths(<$source>::INLINE_CAPACITY) {
       let name = "a".repeat(len);
-      let mut lexer = $lexer::<$source>::new(name.as_bytes());
+      let mut lexer = Steps::<$lexer<'_, $source>>::new(name.as_bytes());
       match lexer.lex() {
         Some(Ok($token::Identifier(token))) => assert_eq!(&token[..], name.as_bytes(), "{len}"),
         other => panic!("{len}: expected an identifier, got {other:?}"),
@@ -35,7 +35,7 @@ macro_rules! bytes_keep_any_length {
       assert_eq!(lexer.span(), SimpleSpan::new(0, len), "{len}");
 
       let comment = "#".to_owned() + &name;
-      let mut lexer = $lexer::<$source>::new(comment.as_bytes());
+      let mut lexer = Steps::<$lexer<'_, $source>>::new(comment.as_bytes());
       match lexer.lex() {
         Some(Ok($token::Comment(token))) => assert_eq!(&token[..], comment.as_bytes(), "{len}"),
         other => panic!("{len}: expected a comment, got {other:?}"),
@@ -49,7 +49,7 @@ macro_rules! text_keeps_any_length {
   ($lexer:ident, $token:ident, $source:ty) => {
     for len in lengths(<$source>::INLINE_CAPACITY) {
       let name = "a".repeat(len);
-      let mut lexer = $lexer::<$source>::new(name.as_str());
+      let mut lexer = Steps::<$lexer<'_, $source>>::new(name.as_str());
       match lexer.lex() {
         Some(Ok($token::Identifier(token))) => assert_eq!(&token[..], name.as_str(), "{len}"),
         other => panic!("{len}: expected an identifier, got {other:?}"),
@@ -57,7 +57,7 @@ macro_rules! text_keeps_any_length {
       assert_eq!(lexer.span(), SimpleSpan::new(0, len), "{len}");
 
       let comment = "#".to_owned() + &name;
-      let mut lexer = $lexer::<$source>::new(comment.as_str());
+      let mut lexer = Steps::<$lexer<'_, $source>>::new(comment.as_str());
       match lexer.lex() {
         Some(Ok($token::Comment(token))) => assert_eq!(&token[..], comment.as_str(), "{len}"),
         other => panic!("{len}: expected a comment, got {other:?}"),
@@ -70,12 +70,15 @@ macro_rules! text_keeps_any_length {
 macro_rules! dialect {
   ($dialect:ident) => {
     mod $dialect {
-      use tokora::{Lexer as _, SimpleSpan};
+      use tokora::SimpleSpan;
 
       use super::{
         PackBytes, PackHeapBytes, PackHeapText, PackWideBytes, PackWideText, Utf8Bytes, lengths,
       };
-      use crate::$dialect::lossless::{LosslessLexer, LosslessToken};
+      use crate::{
+        steps::Steps,
+        $dialect::lossless::{LosslessLexer, LosslessToken},
+      };
 
       /// The default, the empty and a wide budget each lex a byte token of any length.
       #[test]

@@ -707,15 +707,7 @@ impl<V> fmt::Display for RequestErrorEntry<'_, V> {
 /// ```
 /// use graphql_proto::{Executor, Extensions, RequestErrorResult, StartError, Values};
 /// # use graphql_proto::Leaf;
-/// use smear_parser::{
-///   graphql::{
-///     GraphQL,
-///     ast::{ExecutableDocument, TypeSystemDocument},
-///     error::GraphqlErrors,
-///     syntactic::{GraphqlLexer, executable_document, type_system_document},
-///   },
-///   lexer::tokora::{Parse as _, Parser},
-/// };
+/// use smear_parser::graphql::syntactic::{self, executable_document, type_system_document};
 /// use smear_compiler::schema::Schema;
 ///
 /// # struct Space;
@@ -731,18 +723,15 @@ impl<V> fmt::Display for RequestErrorEntry<'_, V> {
 /// #   fn variable(&mut self, _: &str) -> Option<String> { None }
 /// # }
 /// let schema = Schema::build(
-///   &Parser::with_parser::<GraphqlLexer<'_, str>, TypeSystemDocument<&str>, GraphqlErrors<&str>, _, GraphQL>(
-///     type_system_document,
-///   )
-///   .parse_str("type Query { greeting: String }")
+///   &syntactic::parse(type_system_document, "type Query { greeting: String }")
 ///   .expect("the SDL parses"),
 /// )
 /// .expect("the SDL is a schema");
 ///
-/// let document = Parser::with_parser::<GraphqlLexer<'_, str>, ExecutableDocument<&str>, GraphqlErrors<&str>, _, GraphQL>(
+/// let document = syntactic::parse(
 ///   executable_document,
+///   "query A { greeting } query B { greeting }",
 /// )
-/// .parse_str("query A { greeting } query B { greeting }")
 /// .expect("the query parses");
 ///
 /// let mut space = Space;

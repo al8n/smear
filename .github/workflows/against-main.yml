@@ -1,0 +1,51 @@
+name: against-main
+
+# Whether the move to tokora's new input answers as `main` does: `ci/against_main/run.sh` says over
+# what. It is here for the time of that move alone, and goes with it.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/against-main.yml'
+      - 'ci/against_main/**'
+      - 'smear-lexer/**'
+      - 'smear-parser/**'
+      - 'Cargo.toml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUSTFLAGS: -C debuginfo=0
+
+jobs:
+  compare:
+    name: answers (${{ matrix.dialect }})
+    strategy:
+      fail-fast: false
+      matrix:
+        dialect:
+          - graphql
+          - graphqlx
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        # `main` has to be there, and not this branch's last commit alone.
+        fetch-depth: 0
+    - name: Install Rust
+      run: rustup update stable --no-self-update && rustup default stable
+    - name: ci/against_main/run.sh
+      env:
+        AGAINST_MAIN_WORK: ${{ runner.temp }}/against-main
+      run: |
+        set -o pipefail
+        ci/against_main/run.sh "${{ matrix.dialect }}" origin/main | tee -a "$GITHUB_STEP_SUMMARY"

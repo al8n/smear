@@ -106,15 +106,13 @@ use apollo_compiler::{
 };
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use smear::{
-  lexer::tokora::{Parse as _, Parser as SmearParser},
   parser::graphql::{
-    GraphQL, Lossless,
+    Lossless,
     ast::ExecutableDocument as SmearExecutable,
-    error::GraphqlErrors,
     lossless::{
       Parse as LosslessParse, parse_executable_document, project_executable_document_recovered,
     },
-    syntactic::{GraphqlLexer, executable_document},
+    syntactic::{self, executable_document},
   },
   validator::{Budget, First, Schema, Scratch, validate_executable},
 };
@@ -145,15 +143,7 @@ const WORKLOADS: &[Workload] = &[
 ];
 
 fn smear_parse(query: &str) -> SmearExecutable<&str> {
-  SmearParser::with_parser::<
-    GraphqlLexer<'_, str>,
-    SmearExecutable<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(query)
-  .expect("the benchmark query parses")
+  syntactic::parse(executable_document, query).expect("the benchmark query parses")
 }
 
 /// Why the lossless roads to a validated document do not describe this workload the way the

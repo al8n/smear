@@ -1,91 +1,61 @@
 //! SDL field-definition parsing.
 
-use super::*;
+use super::{arguments::eat_arguments_definition, *};
 
-definition_parser!(
+/// Parses an SDL field definition.
+///
+/// See the [GraphQL Field Definition specification](https://spec.graphql.org/draft/#FieldDefinition).
+pub fn field_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, FieldDefinition<C::Slice, C::Alloc>, C> {
+  let start = inp.here()?;
+  let description = description(inp)?;
+  let name = take_name(inp)?;
+  let arguments_definition = eat_arguments_definition(inp)?;
+  take(inp, Kind::Colon, Expectation::Colon)?;
+  let ty = ty(inp)?;
+  let directives = eat_const_directives(inp)?;
+  let span = inp.since(start);
+  Ok(Described::new(
+    span,
+    description,
+    FieldDefinitionCore::new(span, name, arguments_definition, ty, directives),
+  ))
+}
+
+/// Parses a nonempty SDL fields definition.
+///
+/// See the [GraphQL Fields Definition specification](https://spec.graphql.org/draft/#FieldsDefinition).
+pub fn fields_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, FieldsDefinition<C::Slice, C::Alloc>, C> {
+  let (span, definitions) = nonempty::<C, Brace, _>(inp, Expectation::Name, field_definition)?;
+  Ok(FieldsDefinition::new(span, definitions))
+}
+
+/// The fields definition at the head, or `None` where no `{` is.
+#[inline]
+pub(super) fn eat_fields_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, Option<FieldsDefinition<C::Slice, C::Alloc>>, C> {
+  optional(inp, Kind::LBrace, fields_definition)
+}
+
+/// Attempts an SDL fields definition, declining when `{` is absent.
+pub fn try_fields_definition<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ParseAttempt<FieldsDefinition<C::Slice, C::Alloc>>, C> {
+  eat_fields_definition(inp).map(ParseAttempt::from)
+}
+
+graphql_api! {
   /// Parses an SDL field definition.
   ///
   /// See the [GraphQL Field Definition specification](https://spec.graphql.org/draft/#FieldDefinition).
-  pub field_definition,
-  inp,
-  FieldDefinition<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let node_start = inp.cursor_trimmed()?;
-    let description = description(inp)?;
-    let name = take_name(inp)?;
-    let arguments_definition = try_arguments_definition(inp)?.into();
-    take_colon(inp)?;
-    let ty = take_type(inp)?;
-    let directives = optional_const_directives(inp)?;
-    let span = inp.span_since_trimmed(&node_start);
-    Ok(Described::new(
-      span,
-      description,
-      FieldDefinitionCore::new(span, name, arguments_definition, ty, directives),
-    ))
-  }
-);
+  S in A, FieldDefinition<S, A>, field_definition;
 
-definition_parser!(
   /// Parses a nonempty SDL fields definition.
   ///
   /// See the [GraphQL Fields Definition specification](https://spec.graphql.org/draft/#FieldsDefinition).
-  pub fields_definition,
-  inp,
-  FieldsDefinition<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let Spanned { span, data } = field_definition
-      .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
-      .delimited_by_braces()
-      .collect_with(Vec::new())
-      .spanned_trimmed()
-      .parse_input(inp)?;
-    if data.is_empty() {
-      refuse_empty_delimited(inp, span, SyntacticTokenKind::RBrace, Expectation::Name)?;
-    }
-    Ok(FieldsDefinition::new(span, data))
-  }
-);
-
-definition_parser!(
-  /// Attempts an SDL fields definition, declining when `{` is absent.
-  pub try_fields_definition,
-  inp,
-  ParseAttempt<FieldsDefinition<GraphqlSlice<'inp, Src>>>,
-  [contextual],
-  {
-    fields_definition
-      .peek_then_try::<_, U1>(decide_lbrace_opener::<Src, Ctx>)
-      .try_parse_input(inp)
-  }
-);
-
-impl_definition_api!(
-  /// Parses an SDL field definition.
-  ///
-  /// See the [GraphQL Field Definition specification](https://spec.graphql.org/draft/#FieldDefinition).
-  S,
-  FieldDefinition<S>,
-  field_definition,
-  [contextual]
-);
-impl_definition_api!(
-  /// Parses a nonempty SDL fields definition.
-  ///
-  /// See the [GraphQL Fields Definition specification](https://spec.graphql.org/draft/#FieldsDefinition).
-  S,
-  FieldsDefinition<S>,
-  fields_definition,
-  [contextual]
-);
-impl_definition_try_api!(
-  /// Attempts an SDL fields definition without consuming when `{` is absent.
-  ///
-  /// See the [GraphQL Fields Definition specification](https://spec.graphql.org/draft/#FieldsDefinition).
-  S,
-  FieldsDefinition<S>,
-  try_fields_definition,
-  [contextual]
-);
+  S in A, FieldsDefinition<S, A>, fields_definition, try try_fields_definition;
+}

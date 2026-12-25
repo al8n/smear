@@ -13,35 +13,27 @@
 
 use std::{env, fs, process::ExitCode};
 
-use smear::lexer::{graphql::lossless::LosslessLexer, tokora::lexer::Lexer as _};
+use smear::lexer::{Tokens, graphql::lossless::LosslessLexer, tokora::lexer::Lexed};
 
 fn collect_trivia_runs(input: &str) -> Vec<usize> {
   let mut runs: Vec<usize> = Vec::new();
   let mut current: Option<usize> = None;
 
-  let mut lexer = LosslessLexer::<&str>::new(input);
-  loop {
-    let result = lexer.lex();
-    let span = lexer.span();
-    let len = span.end().saturating_sub(span.start());
-    let is_trivia = match result {
-      Some(Ok(tok)) => tok.is_trivia(),
-      Some(Err(_)) => false,
-      None => {
-        // EOF — flush any in-progress run and stop.
-        if let Some(run) = current.take() {
-          runs.push(run);
-        }
-        return runs;
-      }
+  for item in Tokens::<LosslessLexer<'_>>::new(input) {
+    let is_trivia = match item.data {
+      Lexed::Token(tok) => tok.is_trivia(),
+      Lexed::Error(_) => false,
     };
 
     if is_trivia {
-      *current.get_or_insert(0) += len;
+      *current.get_or_insert(0) += item.span.len();
     } else if let Some(run) = current.take() {
       runs.push(run);
     }
   }
+  // The run that the input ends in.
+  runs.extend(current);
+  runs
 }
 
 /// Powers-of-two-ish histogram buckets, matching what we'd care about in a

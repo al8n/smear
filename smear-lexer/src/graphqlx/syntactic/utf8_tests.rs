@@ -9,7 +9,7 @@ use core::ops::Range;
 
 use std::vec::Vec;
 
-use tokora::{Lexer as _, SimpleSpan, state::RecursionLimitExceeded, utils::Lexeme};
+use tokora::{SimpleSpan, state::RecursionLimitExceeded, utils::Lexeme};
 
 use crate::{
   LitBlockStr, LitInlineStr, LitStr,
@@ -19,6 +19,7 @@ use crate::{
     lossless::LosslessLexer,
     syntactic::{SyntacticLexer, SyntacticToken},
   },
+  steps::Steps,
   string_lexer::utf8_cases,
 };
 
@@ -32,7 +33,7 @@ fn string_errors(errors: &LexerErrors<u8, RecursionLimitExceeded>) -> StringErro
 
 /// The fast path's answer for the inline literal `doc` opens with.
 fn syntactic_inline(doc: &[u8]) -> Result<LitInlineStr<&[u8]>, StringErrors<u8>> {
-  match SyntacticLexer::<[u8]>::new(doc).lex() {
+  match Steps::<SyntacticLexer<'_, [u8]>>::new(doc).lex() {
     Some(Ok(SyntacticToken::LitInlineStr(lit))) => Ok(lit),
     Some(Err(errors)) => Err(string_errors(&errors)),
     other => panic!("expected an inline literal or its errors, got {other:?}"),
@@ -41,7 +42,7 @@ fn syntactic_inline(doc: &[u8]) -> Result<LitInlineStr<&[u8]>, StringErrors<u8>>
 
 /// The fast path's answer for the block literal `doc` opens with.
 fn syntactic_block(doc: &[u8]) -> Result<LitBlockStr<&[u8]>, StringErrors<u8>> {
-  match SyntacticLexer::<[u8]>::new(doc).lex() {
+  match Steps::<SyntacticLexer<'_, [u8]>>::new(doc).lex() {
     Some(Ok(SyntacticToken::LitBlockStr(lit))) => Ok(lit),
     Some(Err(errors)) => Err(string_errors(&errors)),
     other => panic!("expected a block literal or its errors, got {other:?}"),
@@ -113,7 +114,7 @@ fn block_literals_are_refused_alike_on_both_paths() {
 fn the_lossless_byte_lexer_refuses_ill_formed_text() {
   let cases: [(&[u8], Range<usize>); 2] = [(b"\"a\xffb\"", 2..3), (b"\"\"\"a\xffb\"\"\"", 4..5)];
   for (doc, at) in cases {
-    match LosslessLexer::<&[u8]>::new(doc).lex() {
+    match Steps::<LosslessLexer<'_, &[u8]>>::new(doc).lex() {
       Some(Err(errors)) => match errors.first().map(|error| error.data()) {
         Some(LexerErrorData::String(errs)) => assert_eq!(
           errs.as_slice(),

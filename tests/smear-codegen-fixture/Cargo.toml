@@ -12,7 +12,7 @@ publish = false
 [dependencies]
 # `serde_1` came with vitrina 0.1.3, so no older one resolves.
 vitrina = { version = "0.1", default-features = false, features = ["std", "serde_1"] }
-packvec = { version = "0.1", features = ["serde"] }
+packvec = { version = "0.2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 # Holds the items of the package `ops`, which the `borrowed` tree names.
 smear-codegen-ops = { path = "../smear-codegen-ops" }

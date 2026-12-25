@@ -440,56 +440,51 @@ mod lossless {
       .collect()
   }
 
-  /// [`REPLAYED`] under the produce-event budget, the budget no rollback refunds.
+  /// [`REPLAYED`] under a budget of items, which going back gives nothing back of.
   ///
-  /// tokora charges one produce event for each item its one lexing site hands back, a token, a
-  /// space or a lexer error, whether the parse consumes it or only peeks it into the cache
-  /// (`InputRef::lex_within_boundary`, `spend()` after `lexer.lex()` hands an item back). Taking a
-  /// token out of the cache charges nothing, and neither does the end of the input: `lex()`
-  /// handing back nothing is charged nothing, and with the budget spent, `settle_met_ceiling`
-  /// answers a genuine end by position, before it lexes anything.
+  /// The text is nine lexemes. The skip from the first `(` reads seven of them, up to `scalar`, and
+  /// finds its restart point there. Its hole holds a `}` the skip did not open, so it goes back, and
+  /// the second keeps the hole `(((` in front of the `}`. What the first has read is there for the
+  /// second and for the root, and is not charged for again. So `B` is read from a budget of nine on.
   ///
-  /// The text is nine lexemes. The root peeks the first `(`, event 1, and the skip from it lexes
-  /// the next six, up to `scalar`, as events 2 to 7, and finds its restart point there. The skip as
-  /// it always ran kept that hole and read the space and `B` as events 8 and 9: nine events in all.
-  /// Here the hole holds a `}` the skip did not open, so the attempt is declined. The second scan
-  /// lexes the three `(` and the `}` again as events 8 to 11 and keeps the hole `(((` in front of
-  /// the `}`. The root takes the `}` from the cache, then reads `)`, `)`, `scalar`, the space and
-  /// `B` as events 12 to 16. So `B` is read from a budget of 16 on.
-  ///
-  /// Below 16 the budget runs out first and the parse ends where it does. At 9 and 10 it runs out
-  /// inside the second scan, which keeps `((` or `(((` with no hole. At 11 to 15 it runs out after
-  /// the second scan, before `B`. At 9 the tree holds `((` and the gap of what was never read,
-  /// nothing else, and the refusal is reported once, at the end of what the parse committed.
+  /// Below that the parse ends in front of the item that the budget refuses, and says so once, there.
+  /// What it never read stands behind the last token, in the node of that one.
   #[test]
   fn a_budget_that_runs_out_while_a_skip_is_scanned_again_ends_the_parse_there() {
-    for (root, parse) in replayed(9) {
-      let tree: SyntaxNode = parse.syntax();
-      assert_eq!(tree.text().to_string(), REPLAYED, "at the {root} root");
-      assert!(
-        written(&tree, K::ScalarTypeDefinition).is_empty(),
-        "at the {root} root: `B` is read"
-      );
-      assert!(
-        written(&tree, K::Error).is_empty(),
-        "at the {root} root: a hole is kept"
-      );
-      assert_eq!(
-        gaps(&tree),
-        [(String::from("(}))scalar B"), 2..REPLAYED.len())],
-        "at the {root} root: what the parse never read"
-      );
-      let refusals = parse
-        .diagnostics()
-        .iter()
-        .filter(|diagnostic| {
-          diagnostic.severity() == Severity::Error && diagnostic.span() == (2..2)
-        })
-        .count();
-      assert_eq!(refusals, 1, "at the {root} root: the budget's refusal");
+    for (max, junk) in [
+      // The first skip has met no `}`: what it has crossed stays, and is no hole.
+      (3, &[][..]),
+      // It has met it, and was taken back: the hole stands, and what was read behind it is junk of
+      // its own.
+      (4, &["(((", "}))scalar B"][..]),
+      (6, &["(((", "}", ")", ")scalar B"][..]),
+    ] {
+      for (root, parse) in replayed(max) {
+        let at = format!("at the {root} root under {max}");
+        let tree: SyntaxNode = parse.syntax();
+        assert_eq!(tree.text().to_string(), REPLAYED, "{at}");
+        assert!(
+          written(&tree, K::ScalarTypeDefinition).is_empty(),
+          "{at}: `B` is read"
+        );
+        assert_eq!(written(&tree, K::Error), junk, "{at}");
+        assert_eq!(
+          gaps(&tree),
+          [(String::from(&REPLAYED[max..]), max..REPLAYED.len())],
+          "{at}: what the parse never read"
+        );
+        let refusals = parse
+          .diagnostics()
+          .iter()
+          .filter(|diagnostic| {
+            diagnostic.severity() == Severity::Error && diagnostic.span() == (max..max)
+          })
+          .count();
+        assert_eq!(refusals, 1, "{at}: the budget's refusal");
+      }
     }
 
-    for (budget, parses) in [("16", replayed(16)), ("none", replayed(usize::MAX))] {
+    for (budget, parses) in [("9", replayed(9)), ("none", replayed(usize::MAX))] {
       for (root, parse) in parses {
         let tree: SyntaxNode = parse.syntax();
         assert_eq!(
@@ -512,12 +507,12 @@ mod lossless {
     }
   }
 
-  /// Every budget from none to one past 16, the least at which [`REPLAYED`] reads `B`: the tree
-  /// spells its text at each, and `B` is read at 16 and 17 and at none below. A change that makes
-  /// recovery here dearer or cheaper moves the threshold, and this names the budget it moved at.
+  /// Every budget from none to one past nine, the text's own lexemes: the tree spells its text at each,
+  /// and `B` is read at nine and ten and at none below. A change that makes recovery here dearer moves
+  /// the threshold, and this names the budget it moved at.
   #[test]
-  fn a_budget_that_runs_out_while_a_skip_is_scanned_again_reads_b_from_sixteen_on() {
-    for max in 0..=17 {
+  fn a_budget_that_runs_out_while_a_skip_is_scanned_again_reads_b_from_nine_on() {
+    for max in 0..=10 {
       for (root, parse) in replayed(max) {
         let tree: SyntaxNode = parse.syntax();
         assert_eq!(
@@ -527,7 +522,7 @@ mod lossless {
         );
         assert_eq!(
           written(&tree, K::ScalarTypeDefinition) == ["scalar B"],
-          max >= 16,
+          max >= 9,
           "at the {root} root under max_produce_events({max}): whether `B` is read"
         );
       }
@@ -1006,14 +1001,10 @@ mod lossless {
       .unwrap_or_else(|| panic!("{text} reads under no budget"))
   }
 
-  /// No valid document makes a stop, and in one the peek window lexes nothing twice: a header's
-  /// argument named like a definition's keyword reads under one produce-event for each lexeme and
-  /// one more, the least budget the same text reads under with a name that spells nothing, and so
-  /// does a described member of a directive definition, whose name's token behind stands past the
-  /// cache and is not read. With lexer errors in front of that token the window would have lexed
-  /// them all to fill its one slot, and each again where the member reads them. A window lexes
-  /// twice only a run of lexer errors it meets the end of input across, a known exception that
-  /// al8n/tokora#380 tracks, and a valid document holds no lexer error.
+  /// No valid document makes a stop, and what stands behind a name costs nothing to look at: a header's
+  /// argument named like a definition's keyword reads under one item for each lexeme and one more, the
+  /// least budget the same text reads under with a name that spells nothing, and so does a described
+  /// member of a directive definition, with lexer errors behind its name as well.
   #[test]
   fn a_valid_header_reads_as_before() {
     for text in [

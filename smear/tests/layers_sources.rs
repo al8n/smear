@@ -39,14 +39,14 @@ const SOURCES: &[Row] = &[
   ("HipByt<'_>", "hipstr_0_8::HipByt<'h>", Some("hipstr_0_8")),
   ("HipStr<'_>", "hipstr_0_8::HipStr<'h>", Some("hipstr_0_8")),
   (
-    "packvec_0_1::Vec<u8, S>",
-    "packvec_0_1::Vec<u8, S>",
-    Some("packvec_0_1"),
+    "packvec_0_2::Vec<u8, S>",
+    "packvec_0_2::Vec<u8, S>",
+    Some("packvec_0_2"),
   ),
   (
-    "packvec_0_1::Utf8Vec<S>",
-    "packvec_0_1::Utf8Vec<S>",
-    Some("packvec_0_1"),
+    "packvec_0_2::Utf8Vec<S>",
+    "packvec_0_2::Utf8Vec<S>",
+    Some("packvec_0_2"),
   ),
   ("BStr", "bstr_1::BStr", Some("bstr_1")),
 ];

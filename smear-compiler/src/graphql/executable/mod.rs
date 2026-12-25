@@ -620,30 +620,19 @@ impl core::error::Error for Invalid {}
 ///
 /// ```
 /// use smear_compiler::graphql::{Budget, First, Schema, Scratch, validate_executable};
-/// use smear_parser::{
-///   graphql::{
-///     GraphQL,
-///     ast::{ExecutableDocument, TypeSystemDocument},
-///     error::GraphqlErrors,
-///     syntactic::{GraphqlLexer, executable_document, type_system_document},
-///   },
-///   lexer::tokora::{Parse as _, Parser},
-/// };
+/// use smear_parser::graphql::syntactic::{self, executable_document, type_system_document};
 ///
 /// let schema = Schema::build(
-///   &Parser::with_parser::<GraphqlLexer<'_, str>, TypeSystemDocument<&str>, GraphqlErrors<&str>, _, GraphQL>(
+///   &syntactic::parse(
 ///     type_system_document,
+///     "type Query { hero: Character } interface Character { name: String! }",
 ///   )
-///   .parse_str("type Query { hero: Character } interface Character { name: String! }")
 ///   .expect("the SDL parses"),
 /// )
 /// .expect("the SDL is a schema");
 ///
 /// let parse = |src| {
-///   Parser::with_parser::<GraphqlLexer<'_, str>, ExecutableDocument<&str>, GraphqlErrors<&str>, _, GraphQL>(
-///     executable_document,
-///   )
-///   .parse_str(src)
+///   syntactic::parse::<str, _>(executable_document, src)
 ///   .expect("the query parses")
 /// };
 ///

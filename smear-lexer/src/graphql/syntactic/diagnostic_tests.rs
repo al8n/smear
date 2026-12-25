@@ -4,7 +4,7 @@
 use std::string::{String, ToString};
 
 use tokora::{
-  Lexer as _, SimpleSpan,
+  SimpleSpan,
   diagnostic::{Diagnose, Location},
   state::RecursionLimitExceeded,
 };
@@ -17,6 +17,7 @@ use crate::{
     syntactic::SyntacticLexer,
   },
   limits::SyntacticLimits,
+  steps::Steps,
 };
 
 /// Whether `text` names a source position: a `[0-9]+..[0-9]+` range, or a word one is spelled
@@ -221,7 +222,7 @@ fn every_lexical_refusal_renders_its_own_sentence_under_its_own_code() {
   ];
 
   for (src, kind, message) in CASES {
-    let error = first_error!(SyntacticLexer::<str>::new(src), src);
+    let error = first_error!(Steps::<SyntacticLexer<'_>>::new(src), src);
     assert_refusal!(error, src, *kind, *message);
   }
 }
@@ -302,7 +303,7 @@ fn the_count_of_what_a_comments_refusal_did_not_keep_renders_its_sentence_at_the
 #[test]
 fn a_byte_source_refuses_an_ill_formed_string_as_invalid_utf8() {
   let src: &[u8] = b"\"a\xffb\"";
-  let error = first_error!(SyntacticLexer::<[u8]>::new(src), src);
+  let error = first_error!(Steps::<SyntacticLexer<'_, [u8]>>::new(src), src);
   assert_refusal!(
     error,
     src,
@@ -319,7 +320,7 @@ fn a_byte_source_refuses_an_ill_formed_string_as_invalid_utf8() {
 #[test]
 fn a_byte_source_refuses_a_braced_escape_that_is_not_hex() {
   let src: &[u8] = b"\"\\u{\xff}\"";
-  let error = first_error!(SyntacticLexer::<[u8]>::new(src), src);
+  let error = first_error!(Steps::<SyntacticLexer<'_, [u8]>>::new(src), src);
   assert_refusal!(
     error,
     src,
@@ -334,7 +335,7 @@ fn a_byte_source_refuses_a_braced_escape_that_is_not_hex() {
 fn a_tripped_ceiling_reports_a_resource_limit() {
   let src = "(x)";
   let error = first_error!(
-    SyntacticLexer::<str>::with_state(src, SyntacticLimits::with_max_nesting_depth(0)),
+    Steps::<SyntacticLexer<'_>>::with_state(src, SyntacticLimits::with_max_nesting_depth(0)),
     src
   );
   assert_refusal!(

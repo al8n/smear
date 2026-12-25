@@ -90,12 +90,9 @@
 use std::collections::BTreeMap;
 
 use smear::{
-  lexer::tokora::{Parse as _, Parser},
   parser::graphql::{
-    GraphQL,
     ast::TypeSystemDocument,
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, type_system_document},
+    syntactic::{self, type_system_document},
   },
   validator::schema::{
     DefaultKind, Deprecation, DirectiveDef, DirectiveMeta, FieldDef, FieldMeta, InputValueDef,
@@ -110,15 +107,8 @@ use smear::{
 // ---------------------------------------------------------------------------------------------
 
 fn parse(sdl: &str) -> TypeSystemDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}\n---\n{sdl}"))
+  syntactic::parse(type_system_document, sdl)
+    .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}\n---\n{sdl}"))
 }
 
 fn built(sdl: &str) -> Schema {
@@ -1346,13 +1336,7 @@ mod executed {
   // second time, through the parent's own `as _` import.
   use smear::{
     json::write_response_with,
-    lexer::tokora::{Parse as _, Parser},
-    parser::graphql::{
-      GraphQL,
-      ast::ExecutableDocument,
-      error::GraphqlErrors,
-      syntactic::{GraphqlLexer, executable_document},
-    },
+    parser::graphql::syntactic::{self, executable_document},
     proto::{Executor, Leaf, Values},
     validator::schema::Schema,
   };
@@ -1403,15 +1387,8 @@ mod executed {
 
   /// Executes [`QUERY`] against `schema` and writes the response.
   pub(super) fn answer(schema: &Schema) -> String {
-    let document = Parser::with_parser::<
-      GraphqlLexer<'_, str>,
-      ExecutableDocument<&str>,
-      GraphqlErrors<&str>,
-      _,
-      GraphQL,
-    >(executable_document)
-    .parse_str(QUERY)
-    .expect("graphql-js's introspection query parses");
+    let document = syntactic::parse(executable_document, QUERY)
+      .expect("graphql-js's introspection query parses");
     let mut nothing = Nothing;
     let mut executor = Executor::new(schema, &document);
     executor

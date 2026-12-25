@@ -17,8 +17,8 @@ pub use value::{
   string_value_pieces_from_str,
 };
 
-/// Generates one literal carrier: a private `source`, the line facts the lexer measured on *that*
-/// source, a `pub(crate)` constructor, and read-only doors over the rest.
+/// Generates one literal carrier: a private `source`, what the lexer measured on *that* source and
+/// keeps beside it, a `pub(crate)` constructor, and read-only doors over the rest.
 ///
 /// # The optional `<Kind>` parameter, and why one of the three carriers has it
 ///
@@ -67,7 +67,7 @@ macro_rules! variant_type {
 
     impl<S $(, $kind)?> $name<Option<S> $(, $kind)?> {
       /// Moves the `Option` out of the source position, leaving every claim the carrier makes —
-      /// the lexer's variant, the line facts beside it, and the kind it was lexed under — attached
+      /// the lexer's variant, what it measured beside it, and the kind it was lexed under — attached
       /// to the same bytes it was attached to before.
       pub fn transpose(self) -> Option<$name<S $(, $kind)?>> {
         match self.source {
@@ -113,7 +113,7 @@ macro_rules! variant_type {
       /// The bound is what makes this the only representation change a literal has.
       /// [`ToEquivalent`](tokora::utils::ToEquivalent) is sealed, so `T` ranges over
       /// byte-equivalent spellings of the same source and over nothing else — and a literal's
-      /// carrier is not free-form data. The lexer's variant, the line facts beside it, the kind it
+      /// carrier is not free-form data. The lexer's variant, what it measured beside it, the kind it
       /// was lexed under and, for a plain one, the claim that its cooked value *is* its source are
       /// all statements about these exact bytes. A conversion that could hand the source to an
       /// arbitrary `FnOnce` would leave every one of them attached to a spelling that never
@@ -188,7 +188,7 @@ macro_rules! impl_common_traits {
     // that the borrowed value and the owned one are interchangeable as map keys, which requires
     // `Hash`, `Eq` and `Ord` to agree between them. Every carrier here derives all three over
     // more than the bytes `$fn` hands out — the enums mix in a discriminant, and the complex
-    // carriers mix in `required_capacity` — so `str`'s hash and this type's could not agree, and
+    // inline carrier mixes in `required_capacity` — so `str`'s hash and this type's could not agree, and
     // a `HashMap<LitInlineStr<&str>, V>` looked up through `&str` never hit. The impls were
     // there and the promise was false.
     //
@@ -235,9 +235,9 @@ macro_rules! impl_common_traits {
 /// something else — the two are then different relations, and no third value has to respect both.
 ///
 /// A **struct** carrier is safe: `variant_type!` declares `source` first, so derived `Ord`
-/// compares the source first and breaks ties on the line facts — and the line facts are computed
-/// from the source, so no two carriers the lexer mints can reach that tie-break with different
-/// answers. Source order and derived order are one relation.
+/// compares the source first and breaks ties on what stands beside it — and that is computed from
+/// the source, so no two carriers the lexer mints can reach that tie-break with different answers.
+/// Source order and derived order are one relation.
 ///
 /// The **enums** are not, and this is the same disagreement [`LitInlineStr`] and [`LitBlockStr`]
 /// refuse `Borrow` over, one trait along. Derived `Ord` on an enum ranks the discriminant ahead of
@@ -587,13 +587,10 @@ pub(crate) struct DelegatedRefusal<Char> {
 /// `#[token("\"\"\"")]` arms, but *without* paying to build the whole grammar.
 ///
 /// Implemented for the two Logos scan primitives (`str`, `[u8]`). Both dialects'
-/// SIMD lexers call this on the string-error arms of their dispatch loop; it is
-/// the string twin of `simd::delegate_to_logos`.
+/// syntactic lexers call it where their quick scan refuses a string literal.
 ///
-/// The seek combines the position-0 `TryFrom` idiom above (construct a carrier,
-/// `bump` past the opener) with `delegate_to_logos`'s mid-stream positioning
-/// (start from the whole source and advance to `token_start`): the carrier is
-/// built over the entire source, then bumped to `token_start + opener_len` so
+/// The carrier is built over the entire source, as the position-0 `TryFrom` idiom
+/// above builds it, and then bumped to `token_start + opener_len`, so
 /// the sub-lexer's base offset lands exactly where the full grammar's did. The
 /// returned end offset is `carrier.span().end` after lexing — equal to the end
 /// of the error-token span the full grammar reports — so the caller can build a
@@ -615,9 +612,9 @@ pub(crate) trait DelegateStringError {
   /// `true` for `str`, `HipStr` and packvec's `Utf8Vec`, whose types guarantee
   /// it. `false` for `[u8]`, `Bytes`, `BStr`, `HipByt` and packvec's `Vec<u8, _>`,
   /// whose string literals (smear#246) and comments (smear#251) the fast path
-  /// checks for UTF-8 on the way past. Both dialects'
-  /// SIMD lexers read it to pick `CHECK_UTF8` for `skip_inline_str_simd`,
-  /// `skip_block_str_from_bytes` and their own `skip_comment`, always as a
+  /// checks for UTF-8 on the way past. The syntactic lexers' readers of literals
+  /// and comments, in `text.rs`, read it to pick `CHECK_UTF8` for
+  /// `skip_inline_str_simd` and `skip_block_str_from_bytes`, always as a
   /// literal `true` or `false` in one of two `if` arms, so each monomorphization
   /// keeps one scanner and drops the other.
   /// (`skip_inline_str_simd::<{ !S::UTF8 }>` would need `generic_const_exprs`.)
@@ -744,11 +741,11 @@ const _: () = {
 };
 
 #[cfg(all(
-  feature = "packvec_0_1",
+  feature = "packvec_0_2",
   any(feature = "graphql", feature = "graphqlx")
 ))]
 const _: () = {
-  impl<S: packvec_0_1::InlineSize> DelegateStringError for packvec_0_1::Vec<u8, S> {
+  impl<S: packvec_0_2::InlineSize> DelegateStringError for packvec_0_2::Vec<u8, S> {
     const UTF8: bool = false;
 
     type Char = u8;
@@ -760,7 +757,7 @@ const _: () = {
     }
   }
 
-  impl<S: packvec_0_1::InlineSize> DelegateStringError for packvec_0_1::Utf8Vec<S> {
+  impl<S: packvec_0_2::InlineSize> DelegateStringError for packvec_0_2::Utf8Vec<S> {
     const UTF8: bool = true;
 
     type Char = char;

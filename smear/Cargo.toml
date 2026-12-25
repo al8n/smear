@@ -58,14 +58,14 @@ default = ["std", "graphql", "graphqlx", "parser"]
 # workspace no longer has: `std`, both dialects, and the parser, which a `smear` dependency
 # compiled unconditionally. A default build compiled the same code before and after the merge.
 
-alloc = ["smear-lexer/alloc", "smear-parser?/alloc", "smear-compiler/alloc", "graphql-proto?/alloc", "graphql-http-proto?/alloc", "tokora/alloc", "bstr_1?/alloc", "packvec_0_1?/alloc"]
+alloc = ["smear-lexer/alloc", "smear-parser?/alloc", "smear-compiler/alloc", "graphql-proto?/alloc", "graphql-http-proto?/alloc", "tokora/alloc", "bstr_1?/alloc", "packvec_0_2?/alloc"]
 
 # `thiserror/default` is gone from this list and is NOT a lost forward. The only
 # `#[derive(thiserror::Error)]` in the tree is `smear-lexer`'s `LengthError`, so the crate that
 # derives it is now the crate that owns the forward, and `smear-lexer/std` below is what turns it
 # on. `smear-smoke::std_tier` asserts that exact `impl std::error::Error` across a real dependency
 # edge, so a dropped forward is a compile error in a member rather than a silent tier change.
-std = ["smear-lexer/std", "smear-parser?/std", "smear-compiler/std", "graphql-proto?/std", "graphql-http-proto?/std", "tokora/std", "bytes_1?/std", "bstr_1?/std", "hipstr_0_8?/std", "packvec_0_1?/std"]
+std = ["smear-lexer/std", "smear-parser?/std", "smear-compiler/std", "graphql-proto?/std", "graphql-http-proto?/std", "tokora/std", "bytes_1?/std", "bstr_1?/std", "hipstr_0_8?/std", "packvec_0_2?/std"]
 
 graphql = ["smear-lexer/graphql", "smear-parser?/graphql"]
 # Tracks a moving dialect spec: the GraphQLx surface is semver-exempt until the dialect
@@ -186,8 +186,8 @@ bstr = ["bstr_1"]
 bstr_1 = ["dep:bstr_1", "smear-lexer/bstr_1", "smear-parser?/bstr_1", "smear-compiler/bstr_1", "tokora/bstr_1"]
 hipstr = ["hipstr_0_8"]
 hipstr_0_8 = ["dep:hipstr_0_8", "smear-lexer/hipstr_0_8", "smear-parser?/hipstr_0_8", "smear-compiler/hipstr_0_8", "tokora/hipstr_0_8"]
-packvec = ["packvec_0_1"]
-packvec_0_1 = ["dep:packvec_0_1", "smear-lexer/packvec_0_1", "smear-parser?/packvec_0_1", "smear-compiler/packvec_0_1", "tokora/packvec_0_1"]
+packvec = ["packvec_0_2"]
+packvec_0_2 = ["dep:packvec_0_2", "smear-lexer/packvec_0_2", "smear-parser?/packvec_0_2", "smear-compiler/packvec_0_2", "tokora/packvec_0_2"]
 
 # The umbrella twin of `smear-parser/materialized-numbers` — a second set of GraphQL value
 # productions carrying `i64` and `f64` where the slice parser carries a source slice.
@@ -294,13 +294,13 @@ graphql-proto = { workspace = true, optional = true }
 # The server's machine, behind `http`.
 graphql-http-proto = { workspace = true, optional = true }
 
-# `hipstr_0_8`, `bytes_1`, `bstr_1` and `packvec_0_1` stay optional dependencies HERE, not only
+# `hipstr_0_8`, `bytes_1`, `bstr_1` and `packvec_0_2` stay optional dependencies HERE, not only
 # forwards, because this package's own `tests/` name those types directly to build a source of each
 # backing. The key carries the major, so the tests spell the crate `bytes_1`.
 hipstr_0_8 = { package = "hipstr", version = "0.8", default-features = false, optional = true }
 bytes_1 = { workspace = true, optional = true }
 bstr_1 = { workspace = true, optional = true }
-packvec_0_1 = { workspace = true, optional = true }
+packvec_0_2 = { workspace = true, optional = true }
 
 # ── THE BENCHMARK HARNESS, AND WHAT IT COSTS THE INNER LOOP ─────────────────────────────────
 #

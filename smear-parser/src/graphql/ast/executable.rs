@@ -3,17 +3,20 @@
 //! Shared executable carriers live at crate level. This module binds them to
 //! GraphQL's names, values, directives, selections, and operation keywords.
 
+use core::alloc::Allocator;
 use derive_more::{Display, From, IsVariant, TryUnwrap, Unwrap};
 use smear_lexer::keywords::{Mutation, Query, Subscription};
+use std::alloc::Global;
 use tokora::{
   SimpleSpan as Span,
   span::{AsSpan, IntoSpan},
 };
 
 use super::{
-  ConstDirectives, DefaultInputValue, Directives, FragmentName, Name, SelectionSet, StringValue,
-  Type, TypeCondition, VariableValue,
+  ConstDirectives, DefaultInputValue, DefaultVec, Directives, FragmentName, Name, SelectionSet,
+  StringValue, Type, TypeCondition, VariableValue,
 };
+use crate::value::node_traits;
 
 /// A node with an optional leading GraphQL string description.
 pub type Described<T, S> = crate::executable::Described<T, StringValue<S>>;
@@ -21,30 +24,35 @@ pub type Described<T, S> = crate::executable::Described<T, StringValue<S>>;
 /// A variable definition in an executable operation.
 ///
 /// Directives in this grammar position use constant arguments.
-pub type VariableDefinition<S, Ty = Type<Name<S>>> = crate::executable::VariableDefinition<
-  VariableValue<S>,
-  Ty,
-  DefaultInputValue<S>,
-  ConstDirectives<S>,
->;
+pub type VariableDefinition<S, A = Global, Ty = Type<Name<S>, A>> =
+  crate::executable::VariableDefinition<
+    VariableValue<S>,
+    Ty,
+    DefaultInputValue<S, A>,
+    ConstDirectives<S, A>,
+  >;
 
 /// A variable definition with an optional leading description.
-pub type DescribedVariableDefinition<S, Ty = Type<Name<S>>> =
-  Described<VariableDefinition<S, Ty>, S>;
+pub type DescribedVariableDefinition<S, A = Global, Ty = Type<Name<S>, A>> =
+  Described<VariableDefinition<S, A, Ty>, S>;
 
 /// A variable-definition collection.
 ///
 /// An absent opening parenthesis yields an empty, zero-width collection; a
 /// present parenthesized collection contains one or more definitions.
-pub type VariablesDefinition<S, Ty = Type<Name<S>>> =
-  crate::executable::VariablesDefinition<DescribedVariableDefinition<S, Ty>>;
+pub type VariablesDefinition<S, A = Global, Ty = Type<Name<S>, A>> =
+  crate::executable::VariablesDefinition<
+    DescribedVariableDefinition<S, A, Ty>,
+    Span,
+    DefaultVec<DescribedVariableDefinition<S, A, Ty>, A>,
+  >;
 
 /// A named fragment definition.
-pub type FragmentDefinition<S> = crate::executable::FragmentDefinition<
+pub type FragmentDefinition<S, A = Global> = crate::executable::FragmentDefinition<
   FragmentName<S>,
   TypeCondition<S>,
-  Directives<S>,
-  SelectionSet<S>,
+  Directives<S, A>,
+  SelectionSet<S, A>,
 >;
 
 /// The GraphQL operation keyword (`query`, `mutation`, or `subscription`).
@@ -143,13 +151,13 @@ impl AsRef<str> for OperationType {
 }
 
 /// A named operation definition.
-pub type NamedOperationDefinition<S, Ty = Type<Name<S>>> =
+pub type NamedOperationDefinition<S, A = Global, Ty = Type<Name<S>, A>> =
   crate::executable::NamedOperationDefinition<
     Name<S>,
     OperationType,
-    VariablesDefinition<S, Ty>,
-    Directives<S>,
-    SelectionSet<S>,
+    VariablesDefinition<S, A, Ty>,
+    Directives<S, A>,
+    SelectionSet<S, A>,
   >;
 
 /// An operation definition, either named or query shorthand.
@@ -160,17 +168,24 @@ pub type NamedOperationDefinition<S, Ty = Type<Name<S>>> =
 /// this type structurally does not have and charge for it where it costs most — the exhaustiveness
 /// the validator's draft §5 rules depend on. Smear's extension mechanism is a separate dialect:
 /// `graphqlx`'s own `OperationDefinition` keeps the attribute, correctly.
-#[derive(Debug, Clone, PartialEq, Eq, From, IsVariant, TryUnwrap, Unwrap)]
+#[derive(From, IsVariant, TryUnwrap, Unwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
-pub enum OperationDefinition<S, Ty = Type<Name<S>>> {
+pub enum OperationDefinition<S, A: Allocator = Global, Ty = Type<Name<S>, A>> {
   /// A named `query`, `mutation`, or `subscription` operation.
-  Named(NamedOperationDefinition<S, Ty>),
+  Named(NamedOperationDefinition<S, A, Ty>),
   /// A query-shorthand selection set.
-  Shorthand(SelectionSet<S>),
+  Shorthand(SelectionSet<S, A>),
 }
 
-impl<S, Ty> OperationDefinition<S, Ty> {
+node_traits!(
+  OperationDefinition<S, A, Ty>,
+  [S, Ty] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { enum Named, Shorthand }
+);
+
+impl<S, A: Allocator, Ty> OperationDefinition<S, A, Ty> {
   /// Returns the span covering the operation definition.
   #[inline]
   pub const fn span(&self) -> &Span {
@@ -181,14 +196,14 @@ impl<S, Ty> OperationDefinition<S, Ty> {
   }
 }
 
-impl<S, Ty> AsSpan<Span> for OperationDefinition<S, Ty> {
+impl<S, A: Allocator, Ty> AsSpan<Span> for OperationDefinition<S, A, Ty> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S, Ty> IntoSpan<Span> for OperationDefinition<S, Ty> {
+impl<S, A: Allocator, Ty> IntoSpan<Span> for OperationDefinition<S, A, Ty> {
   #[inline]
   fn into_span(self) -> Span {
     match self {
@@ -206,17 +221,24 @@ impl<S, Ty> IntoSpan<Span> for OperationDefinition<S, Ty> {
 /// this type structurally does not have and charge for it where it costs most — the exhaustiveness
 /// the validator's draft §5 rules depend on. Smear's extension mechanism is a separate dialect:
 /// `graphqlx`'s own `UseOrExecutableDefinition` keeps the attribute, correctly.
-#[derive(Debug, Clone, PartialEq, Eq, From, IsVariant, TryUnwrap, Unwrap)]
+#[derive(From, IsVariant, TryUnwrap, Unwrap)]
 #[unwrap(ref, ref_mut)]
 #[try_unwrap(ref, ref_mut)]
-pub enum ExecutableDefinition<S, Ty = Type<Name<S>>> {
+pub enum ExecutableDefinition<S, A: Allocator = Global, Ty = Type<Name<S>, A>> {
   /// An operation definition.
-  Operation(OperationDefinition<S, Ty>),
+  Operation(OperationDefinition<S, A, Ty>),
   /// A fragment definition.
-  Fragment(FragmentDefinition<S>),
+  Fragment(FragmentDefinition<S, A>),
 }
 
-impl<S, Ty> ExecutableDefinition<S, Ty> {
+node_traits!(
+  ExecutableDefinition<S, A, Ty>,
+  [S, Ty] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { enum Operation, Fragment }
+);
+
+impl<S, A: Allocator, Ty> ExecutableDefinition<S, A, Ty> {
   /// Returns the span covering the executable definition.
   #[inline]
   pub const fn span(&self) -> &Span {
@@ -227,14 +249,14 @@ impl<S, Ty> ExecutableDefinition<S, Ty> {
   }
 }
 
-impl<S, Ty> AsSpan<Span> for ExecutableDefinition<S, Ty> {
+impl<S, A: Allocator, Ty> AsSpan<Span> for ExecutableDefinition<S, A, Ty> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S, Ty> IntoSpan<Span> for ExecutableDefinition<S, Ty> {
+impl<S, A: Allocator, Ty> IntoSpan<Span> for ExecutableDefinition<S, A, Ty> {
   #[inline]
   fn into_span(self) -> Span {
     match self {
@@ -250,11 +272,14 @@ impl<S, Ty> IntoSpan<Span> for ExecutableDefinition<S, Ty> {
 /// OperationType …` and `FragmentDefinition : Description? fragment …`. The
 /// shorthand `OperationDefinition : SelectionSet` does not, so a described
 /// wrapper around a shorthand operation is not a document this parser builds.
-pub type DescribedExecutableDefinition<S, Ty = Type<Name<S>>> =
-  Described<ExecutableDefinition<S, Ty>, S>;
+pub type DescribedExecutableDefinition<S, A = Global, Ty = Type<Name<S>, A>> =
+  Described<ExecutableDefinition<S, A, Ty>, S>;
 
 /// A nonempty GraphQL executable document.
 ///
 /// Each definition may carry its own leading description.
-pub type ExecutableDocument<S, Ty = Type<Name<S>>> =
-  crate::executable::Document<DescribedExecutableDefinition<S, Ty>>;
+pub type ExecutableDocument<S, A = Global, Ty = Type<Name<S>, A>> = crate::executable::Document<
+  DescribedExecutableDefinition<S, A, Ty>,
+  Span,
+  DefaultVec<DescribedExecutableDefinition<S, A, Ty>, A>,
+>;

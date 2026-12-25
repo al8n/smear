@@ -2,7 +2,8 @@
 //! lexer makes, or this dialect's type path, which the value carriers GraphQL shares cannot name,
 //! and the expression a `const { … }` block reads, with its operators.
 
-use std::boxed::Box;
+use core::alloc::Allocator;
+use std::{alloc::Global, boxed::Box};
 
 use smear_lexer::{
   LitStr,
@@ -15,6 +16,7 @@ use tokora::{
 };
 
 use super::{ConstInputValue, ConstObjectField, DefaultVec, Leaf, Nest, Nested, TypePath};
+use crate::value::node_traits;
 
 /// A `char` value: `'a'`, one character or one escape between single quotes.
 ///
@@ -89,19 +91,30 @@ impl<S, Span> IntoComponents for CharValue<S, Span> {
 /// `Box<i32> {}`. A schema position's form alone.
 ///
 /// The type ascribes the object, and converts nothing: what the fields mean is the type's.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypedObjectValue<S, Span = SimpleSpan, Container = Nested<ConstObjectField<S, Span>>> {
+pub struct TypedObjectValue<
+  S,
+  Span = SimpleSpan,
+  A: Allocator = Global,
+  Container = Nested<ConstObjectField<S, Span, A>, A>,
+> {
   span: Span,
-  ty: TypePath<S, Span>,
+  ty: TypePath<S, Span, A>,
   fields: Container,
 }
 
-impl<S, Span, Container> TypedObjectValue<S, Span, Container> {
+node_traits!(
+  TypedObjectValue<S, Span, A, Container>,
+  [S, Span, Container] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { struct TypedObjectValue: span, ty, fields }
+);
+
+impl<S, Span, A: Allocator, Container> TypedObjectValue<S, Span, A, Container> {
   /// Creates a typed object from its span, the type path it names and its fields.
   ///
   /// The type path holds spans of this `Span` too, so the bound covers them as well.
   #[inline]
-  pub const fn new(span: Span, ty: TypePath<S, Span>, fields: Container) -> Self
+  pub const fn new(span: Span, ty: TypePath<S, Span, A>, fields: Container) -> Self
   where
     Span: Leaf,
   {
@@ -116,15 +129,15 @@ impl<S, Span, Container> TypedObjectValue<S, Span, Container> {
 
   /// Returns the type path the object is of, with its type arguments.
   #[inline]
-  pub const fn ty(&self) -> &TypePath<S, Span> {
+  pub const fn ty(&self) -> &TypePath<S, Span, A> {
     &self.ty
   }
 
   /// Returns the object's fields.
   #[inline]
-  pub fn fields(&self) -> &[ConstObjectField<S, Span>]
+  pub fn fields(&self) -> &[ConstObjectField<S, Span, A>]
   where
-    Container: AsRef<[ConstObjectField<S, Span>]>,
+    Container: AsRef<[ConstObjectField<S, Span, A>]>,
   {
     self.fields.as_ref()
   }
@@ -134,16 +147,22 @@ impl<S, Span, Container> TypedObjectValue<S, Span, Container> {
   pub fn into_fields(self) -> Container {
     self.fields
   }
+
+  /// The fields, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn fields_mut(&mut self) -> &mut Container {
+    &mut self.fields
+  }
 }
 
-impl<S, Span, Container> AsSpan<Span> for TypedObjectValue<S, Span, Container> {
+impl<S, Span, A: Allocator, Container> AsSpan<Span> for TypedObjectValue<S, Span, A, Container> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S, Span, Container> IntoSpan<Span> for TypedObjectValue<S, Span, Container> {
+impl<S, Span, A: Allocator, Container> IntoSpan<Span> for TypedObjectValue<S, Span, A, Container> {
   #[inline]
   fn into_span(self) -> Span {
     self.span
@@ -151,18 +170,24 @@ impl<S, Span, Container> IntoSpan<Span> for TypedObjectValue<S, Span, Container>
 }
 
 /// `TypedObjectValue` taken apart: every field, in the order it is written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypedObjectValueComponents<S, Span, Container> {
+pub struct TypedObjectValueComponents<S, Span, A: Allocator, Container> {
   /// The span covering the complete typed object.
   pub span: Span,
   /// The type path the object is of.
-  pub ty: TypePath<S, Span>,
+  pub ty: TypePath<S, Span, A>,
   /// The object's fields.
   pub fields: Container,
 }
 
-impl<S, Span, Container> IntoComponents for TypedObjectValue<S, Span, Container> {
-  type Components = TypedObjectValueComponents<S, Span, Container>;
+node_traits!(
+  TypedObjectValueComponents<S, Span, A, Container>,
+  [S, Span, Container] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { struct TypedObjectValueComponents: span, ty, fields }
+);
+
+impl<S, Span, A: Allocator, Container> IntoComponents for TypedObjectValue<S, Span, A, Container> {
+  type Components = TypedObjectValueComponents<S, Span, A, Container>;
 
   #[inline]
   fn into_components(self) -> Self::Components {
@@ -180,19 +205,25 @@ impl<S, Span, Container> IntoComponents for TypedObjectValue<S, Span, Container>
 /// The value is held in place, with no pointer of its own: the variant that holds this node holds
 /// it behind one already, and that one pointer is what releases the value without a frame for each
 /// level. So `Url("x")` costs one allocation for its two nodes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypedValue<S, Span = SimpleSpan> {
+pub struct TypedValue<S, Span = SimpleSpan, A: Allocator = Global> {
   span: Span,
-  ty: TypePath<S, Span>,
-  value: ConstInputValue<S, Span>,
+  ty: TypePath<S, Span, A>,
+  value: ConstInputValue<S, Span, A>,
 }
 
-impl<S, Span> TypedValue<S, Span> {
+node_traits!(
+  TypedValue<S, Span, A>,
+  [S, Span] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { struct TypedValue: span, ty, value }
+);
+
+impl<S, Span, A: Allocator> TypedValue<S, Span, A> {
   /// Creates a typed value from its span, the type path it names and the value it ascribes.
   ///
   /// The type path holds spans of this `Span` too, so the bound covers them as well.
   #[inline]
-  pub const fn new(span: Span, ty: TypePath<S, Span>, value: ConstInputValue<S, Span>) -> Self
+  pub const fn new(span: Span, ty: TypePath<S, Span, A>, value: ConstInputValue<S, Span, A>) -> Self
   where
     Span: Leaf,
   {
@@ -207,31 +238,37 @@ impl<S, Span> TypedValue<S, Span> {
 
   /// Returns the type path the value is of, with its type arguments.
   #[inline]
-  pub const fn ty(&self) -> &TypePath<S, Span> {
+  pub const fn ty(&self) -> &TypePath<S, Span, A> {
     &self.ty
   }
 
   /// Returns the value the type ascribes.
   #[inline]
-  pub const fn value(&self) -> &ConstInputValue<S, Span> {
+  pub const fn value(&self) -> &ConstInputValue<S, Span, A> {
     &self.value
   }
 
   /// Consumes this typed value and returns the value the type ascribes.
   #[inline]
-  pub fn into_value(self) -> ConstInputValue<S, Span> {
+  pub fn into_value(self) -> ConstInputValue<S, Span, A> {
     self.value
+  }
+
+  /// The value, for the release to visit where it lies.
+  #[inline]
+  pub(crate) const fn value_mut(&mut self) -> &mut ConstInputValue<S, Span, A> {
+    &mut self.value
   }
 }
 
-impl<S, Span> AsSpan<Span> for TypedValue<S, Span> {
+impl<S, Span, A: Allocator> AsSpan<Span> for TypedValue<S, Span, A> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S, Span> IntoSpan<Span> for TypedValue<S, Span> {
+impl<S, Span, A: Allocator> IntoSpan<Span> for TypedValue<S, Span, A> {
   #[inline]
   fn into_span(self) -> Span {
     self.span
@@ -239,18 +276,24 @@ impl<S, Span> IntoSpan<Span> for TypedValue<S, Span> {
 }
 
 /// `TypedValue` taken apart: every field, in the order it is written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypedValueComponents<S, Span> {
+pub struct TypedValueComponents<S, Span, A: Allocator> {
   /// The span covering the complete typed value.
   pub span: Span,
   /// The type path the value is of.
-  pub ty: TypePath<S, Span>,
+  pub ty: TypePath<S, Span, A>,
   /// The value the type ascribes.
-  pub value: ConstInputValue<S, Span>,
+  pub value: ConstInputValue<S, Span, A>,
 }
 
-impl<S, Span> IntoComponents for TypedValue<S, Span> {
-  type Components = TypedValueComponents<S, Span>;
+node_traits!(
+  TypedValueComponents<S, Span, A>,
+  [S, Span] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { struct TypedValueComponents: span, ty, value }
+);
+
+impl<S, Span, A: Allocator> IntoComponents for TypedValue<S, Span, A> {
+  type Components = TypedValueComponents<S, Span, A>;
 
   #[inline]
   fn into_components(self) -> Self::Components {
@@ -268,11 +311,17 @@ impl<S, Span> IntoComponents for TypedValue<S, Span> {
 /// and an [`Expression`](ConstInputValue::Expression) where one is. The tree's `Expression` node
 /// around a lone operand has no image here. A block stands in a schema position, and inside another
 /// block, where it holds its value as a parenthesis would.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConstBlock<S, Span = SimpleSpan> {
+pub struct ConstBlock<S, Span = SimpleSpan, A: Allocator = Global> {
   span: Span,
-  value: Nest<Box<ConstInputValue<S, Span>>>,
+  value: Nest<Box<ConstInputValue<S, Span, A>, A>>,
 }
+
+node_traits!(
+  ConstBlock<S, Span, A>,
+  [S, Span] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { struct ConstBlock: span, value }
+);
 
 impl<S, Span> ConstBlock<S, Span> {
   /// Creates a block from its span and the value it holds.
@@ -281,10 +330,18 @@ impl<S, Span> ConstBlock<S, Span> {
   where
     Span: Leaf,
   {
-    Self {
-      span,
-      value: Nest::new(value),
-    }
+    Self::from_nest(span, Nest::new(value))
+  }
+}
+
+impl<S, Span, A: Allocator> ConstBlock<S, Span, A> {
+  /// A block from its span and the value it holds, behind its pointer already.
+  #[inline]
+  pub(crate) const fn from_nest(
+    span: Span,
+    value: Nest<Box<ConstInputValue<S, Span, A>, A>>,
+  ) -> Self {
+    Self { span, value }
   }
 
   /// Returns the span covering the complete block, from `const` to its `}`.
@@ -295,25 +352,31 @@ impl<S, Span> ConstBlock<S, Span> {
 
   /// Returns the value the block holds.
   #[inline]
-  pub fn value(&self) -> &ConstInputValue<S, Span> {
+  pub fn value(&self) -> &ConstInputValue<S, Span, A> {
     self.value.get()
   }
 
   /// Consumes this block and returns the value it holds.
   #[inline]
-  pub fn into_value(self) -> ConstInputValue<S, Span> {
+  pub fn into_value(self) -> ConstInputValue<S, Span, A> {
     self.value.into_sole()
+  }
+
+  /// Takes the value out and leaves the pointer empty, for a release.
+  #[inline]
+  pub(crate) fn take_value(&mut self) -> Option<ConstInputValue<S, Span, A>> {
+    self.value.take()
   }
 }
 
-impl<S, Span> AsSpan<Span> for ConstBlock<S, Span> {
+impl<S, Span, A: Allocator> AsSpan<Span> for ConstBlock<S, Span, A> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S, Span> IntoSpan<Span> for ConstBlock<S, Span> {
+impl<S, Span, A: Allocator> IntoSpan<Span> for ConstBlock<S, Span, A> {
   #[inline]
   fn into_span(self) -> Span {
     self.span
@@ -321,16 +384,22 @@ impl<S, Span> IntoSpan<Span> for ConstBlock<S, Span> {
 }
 
 /// `ConstBlock` taken apart: every field, in the order it is written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConstBlockComponents<S, Span> {
+pub struct ConstBlockComponents<S, Span, A: Allocator> {
   /// The span covering the complete block.
   pub span: Span,
   /// The value it holds.
-  pub value: ConstInputValue<S, Span>,
+  pub value: ConstInputValue<S, Span, A>,
 }
 
-impl<S, Span> IntoComponents for ConstBlock<S, Span> {
-  type Components = ConstBlockComponents<S, Span>;
+node_traits!(
+  ConstBlockComponents<S, Span, A>,
+  [S, Span] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { struct ConstBlockComponents: span, value }
+);
+
+impl<S, Span, A: Allocator> IntoComponents for ConstBlock<S, Span, A> {
+  type Components = ConstBlockComponents<S, Span, A>;
 
   #[inline]
   fn into_components(self) -> Self::Components {
@@ -344,11 +413,17 @@ impl<S, Span> IntoComponents for ConstBlock<S, Span> {
 /// A parenthesis inside a `const { … }` block: the one value it holds.
 ///
 /// It stands only under a block, where it groups an expression; outside one a `(` begins no value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParenValue<S, Span = SimpleSpan> {
+pub struct ParenValue<S, Span = SimpleSpan, A: Allocator = Global> {
   span: Span,
-  value: Nest<Box<ConstInputValue<S, Span>>>,
+  value: Nest<Box<ConstInputValue<S, Span, A>, A>>,
 }
+
+node_traits!(
+  ParenValue<S, Span, A>,
+  [S, Span] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { struct ParenValue: span, value }
+);
 
 impl<S, Span> ParenValue<S, Span> {
   /// Creates a parenthesis from its span and the value it holds.
@@ -357,10 +432,18 @@ impl<S, Span> ParenValue<S, Span> {
   where
     Span: Leaf,
   {
-    Self {
-      span,
-      value: Nest::new(value),
-    }
+    Self::from_nest(span, Nest::new(value))
+  }
+}
+
+impl<S, Span, A: Allocator> ParenValue<S, Span, A> {
+  /// A parenthesis from its span and the value it holds, behind its pointer already.
+  #[inline]
+  pub(crate) const fn from_nest(
+    span: Span,
+    value: Nest<Box<ConstInputValue<S, Span, A>, A>>,
+  ) -> Self {
+    Self { span, value }
   }
 
   /// Returns the span covering the complete parenthesis, both brackets included.
@@ -371,25 +454,31 @@ impl<S, Span> ParenValue<S, Span> {
 
   /// Returns the value the parenthesis holds.
   #[inline]
-  pub fn value(&self) -> &ConstInputValue<S, Span> {
+  pub fn value(&self) -> &ConstInputValue<S, Span, A> {
     self.value.get()
   }
 
   /// Consumes this parenthesis and returns the value it holds.
   #[inline]
-  pub fn into_value(self) -> ConstInputValue<S, Span> {
+  pub fn into_value(self) -> ConstInputValue<S, Span, A> {
     self.value.into_sole()
+  }
+
+  /// Takes the value out and leaves the pointer empty, for a release.
+  #[inline]
+  pub(crate) fn take_value(&mut self) -> Option<ConstInputValue<S, Span, A>> {
+    self.value.take()
   }
 }
 
-impl<S, Span> AsSpan<Span> for ParenValue<S, Span> {
+impl<S, Span, A: Allocator> AsSpan<Span> for ParenValue<S, Span, A> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S, Span> IntoSpan<Span> for ParenValue<S, Span> {
+impl<S, Span, A: Allocator> IntoSpan<Span> for ParenValue<S, Span, A> {
   #[inline]
   fn into_span(self) -> Span {
     self.span
@@ -397,16 +486,22 @@ impl<S, Span> IntoSpan<Span> for ParenValue<S, Span> {
 }
 
 /// `ParenValue` taken apart: every field, in the order it is written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParenValueComponents<S, Span> {
+pub struct ParenValueComponents<S, Span, A: Allocator> {
   /// The span covering the complete parenthesis.
   pub span: Span,
   /// The value it holds.
-  pub value: ConstInputValue<S, Span>,
+  pub value: ConstInputValue<S, Span, A>,
 }
 
-impl<S, Span> IntoComponents for ParenValue<S, Span> {
-  type Components = ParenValueComponents<S, Span>;
+node_traits!(
+  ParenValueComponents<S, Span, A>,
+  [S, Span] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { struct ParenValueComponents: span, value }
+);
+
+impl<S, Span, A: Allocator> IntoComponents for ParenValue<S, Span, A> {
+  type Components = ParenValueComponents<S, Span, A>;
 
   #[inline]
   fn into_components(self) -> Self::Components {
@@ -775,27 +870,21 @@ impl<Span> IntoComponents for PrefixOperator<Span> {
 /// The operators written before one operand of an [`Expression`]: the binary operator that joins it
 /// to the operand before it, which the first operand has none of, and its prefix operators, in
 /// written order.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TermOperators<Span = SimpleSpan> {
+pub struct TermOperators<Span = SimpleSpan, A: Allocator = Global> {
   binary: Option<BinaryOperator<Span>>,
-  prefixes: DefaultVec<PrefixOperator<Span>>,
+  prefixes: DefaultVec<PrefixOperator<Span>, A>,
 }
 
-impl<Span> TermOperators<Span> {
-  /// Creates the operators of one term from the binary operator before it, if any, and its prefix
-  /// operators in written order.
-  #[inline]
-  pub const fn new(
-    binary: Option<BinaryOperator<Span>>,
-    prefixes: DefaultVec<PrefixOperator<Span>>,
-  ) -> Self
-  where
-    Span: Leaf,
-  {
-    Self { binary, prefixes }
-  }
+node_traits!(
+  TermOperators<Span, A>,
+  [Span] in A,
+  [Debug, Clone, PartialEq, Eq, Hash],
+  { struct TermOperators: binary, prefixes }
+);
 
-  /// No operator: what a term gathers its operators into while they are read.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+impl<Span> TermOperators<Span> {
+  /// No operator: what the projection gathers a term's operators into while it reads them.
   #[inline]
   pub(crate) const fn none() -> Self {
     Self {
@@ -815,6 +904,21 @@ impl<Span> TermOperators<Span> {
   pub(crate) fn push_prefix(&mut self, prefix: PrefixOperator<Span>) {
     self.prefixes.push(prefix);
   }
+}
+
+impl<Span, A: Allocator> TermOperators<Span, A> {
+  /// Creates the operators of one term from the binary operator before it, if any, and its prefix
+  /// operators in written order.
+  #[inline]
+  pub const fn new(
+    binary: Option<BinaryOperator<Span>>,
+    prefixes: DefaultVec<PrefixOperator<Span>, A>,
+  ) -> Self
+  where
+    Span: Leaf,
+  {
+    Self { binary, prefixes }
+  }
 
   /// Returns the binary operator that joins the term to the one before it, which the first term has
   /// none of.
@@ -831,16 +935,22 @@ impl<Span> TermOperators<Span> {
 }
 
 /// `TermOperators` taken apart: every field, in the order it is written.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TermOperatorsComponents<Span> {
+pub struct TermOperatorsComponents<Span, A: Allocator> {
   /// The binary operator before the term, which the first term has none of.
   pub binary: Option<BinaryOperator<Span>>,
   /// The term's prefix operators, in written order.
-  pub prefixes: DefaultVec<PrefixOperator<Span>>,
+  pub prefixes: DefaultVec<PrefixOperator<Span>, A>,
 }
 
-impl<Span> IntoComponents for TermOperators<Span> {
-  type Components = TermOperatorsComponents<Span>;
+node_traits!(
+  TermOperatorsComponents<Span, A>,
+  [Span] in A,
+  [Debug, Clone, PartialEq, Eq, Hash],
+  { struct TermOperatorsComponents: binary, prefixes }
+);
+
+impl<Span, A: Allocator> IntoComponents for TermOperators<Span, A> {
+  type Components = TermOperatorsComponents<Span, A>;
 
   #[inline]
   fn into_components(self) -> Self::Components {
@@ -866,12 +976,18 @@ impl<Span> IntoComponents for TermOperators<Span> {
 /// term has one. The parsers and the projection build no other, and a value built otherwise
 /// through [`new`](Self::new) is a logic error: nothing in this crate panics on one, and what reads
 /// it answers unspecified results.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Expression<S, Span = SimpleSpan> {
+pub struct Expression<S, Span = SimpleSpan, A: Allocator = Global> {
   span: Span,
-  operands: Nested<ConstInputValue<S, Span>>,
-  operators: DefaultVec<TermOperators<Span>>,
+  operands: Nested<ConstInputValue<S, Span, A>, A>,
+  operators: DefaultVec<TermOperators<Span, A>, A>,
 }
+
+node_traits!(
+  Expression<S, Span, A>,
+  [S, Span] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { struct Expression: span, operands, operators }
+);
 
 impl<S, Span> Expression<S, Span> {
   /// Creates an expression from its span and its terms, each the operators written before an
@@ -893,14 +1009,16 @@ impl<S, Span> Expression<S, Span> {
       operators,
     }
   }
+}
 
+impl<S, Span, A: Allocator> Expression<S, Span, A> {
   /// An expression from its span and its terms already split in two, the operators of the term at
   /// each index beside the operand at the same index.
   #[inline]
   pub(crate) const fn from_parts(
     span: Span,
-    operands: Nested<ConstInputValue<S, Span>>,
-    operators: DefaultVec<TermOperators<Span>>,
+    operands: Nested<ConstInputValue<S, Span, A>, A>,
+    operators: DefaultVec<TermOperators<Span, A>, A>,
   ) -> Self {
     Self {
       span,
@@ -918,14 +1036,14 @@ impl<S, Span> Expression<S, Span> {
 
   /// Returns the operands, in written order.
   #[inline]
-  pub fn operands(&self) -> &[ConstInputValue<S, Span>] {
+  pub fn operands(&self) -> &[ConstInputValue<S, Span, A>] {
     self.operands.as_slice()
   }
 
   /// Returns the operators written before each operand, in written order: the entry at an index is
   /// the operand's at the same index.
   #[inline]
-  pub fn operators(&self) -> &[TermOperators<Span>] {
+  pub fn operators(&self) -> &[TermOperators<Span, A>] {
     &self.operators
   }
 
@@ -933,25 +1051,31 @@ impl<S, Span> Expression<S, Span> {
   #[inline]
   pub fn terms(
     &self,
-  ) -> impl ExactSizeIterator<Item = (&TermOperators<Span>, &ConstInputValue<S, Span>)> {
+  ) -> impl ExactSizeIterator<Item = (&TermOperators<Span, A>, &ConstInputValue<S, Span, A>)> {
     self.operators.iter().zip(self.operands.as_slice())
   }
 
   /// Consumes this expression and returns its operands.
   #[inline]
-  pub fn into_operands(self) -> Nested<ConstInputValue<S, Span>> {
+  pub fn into_operands(self) -> Nested<ConstInputValue<S, Span, A>, A> {
     self.operands
+  }
+
+  /// The operands, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn operands_mut(&mut self) -> &mut Nested<ConstInputValue<S, Span, A>, A> {
+    &mut self.operands
   }
 }
 
-impl<S, Span> AsSpan<Span> for Expression<S, Span> {
+impl<S, Span, A: Allocator> AsSpan<Span> for Expression<S, Span, A> {
   #[inline]
   fn as_span(&self) -> &Span {
     self.span()
   }
 }
 
-impl<S, Span> IntoSpan<Span> for Expression<S, Span> {
+impl<S, Span, A: Allocator> IntoSpan<Span> for Expression<S, Span, A> {
   #[inline]
   fn into_span(self) -> Span {
     self.span
@@ -959,18 +1083,24 @@ impl<S, Span> IntoSpan<Span> for Expression<S, Span> {
 }
 
 /// `Expression` taken apart: every field, in the order it is written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExpressionComponents<S, Span> {
+pub struct ExpressionComponents<S, Span, A: Allocator> {
   /// The span from the expression's first item to its last operand.
   pub span: Span,
   /// The operands, in written order.
-  pub operands: Nested<ConstInputValue<S, Span>>,
+  pub operands: Nested<ConstInputValue<S, Span, A>, A>,
   /// The operators written before each operand, in written order.
-  pub operators: DefaultVec<TermOperators<Span>>,
+  pub operators: DefaultVec<TermOperators<Span, A>, A>,
 }
 
-impl<S, Span> IntoComponents for Expression<S, Span> {
-  type Components = ExpressionComponents<S, Span>;
+node_traits!(
+  ExpressionComponents<S, Span, A>,
+  [S, Span] in A,
+  [Debug, Clone, PartialEq, Eq],
+  { struct ExpressionComponents: span, operands, operators }
+);
+
+impl<S, Span, A: Allocator> IntoComponents for Expression<S, Span, A> {
+  type Components = ExpressionComponents<S, Span, A>;
 
   #[inline]
   fn into_components(self) -> Self::Components {

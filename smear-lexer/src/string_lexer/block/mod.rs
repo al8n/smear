@@ -13,32 +13,91 @@ pub(crate) use self::{
 mod str;
 mod u8_slice;
 
-use super::{LitPlainBlockStr, value::block_value};
+use super::{
+  LitPlainBlockStr,
+  value::{BlockLines, is_block_value},
+};
 
 variant_type!(
   /// A block string representation in GraphQL containing one or more escaped triple quotes,
   /// carriage returns, leading/trailing blank lines, or common indentation.
+  ///
+  /// It is its source and nothing beside it, because a token and a tree are moved far more often
+  /// than a block string is turned into its value. So each count that it answers is read off the
+  /// source when it is asked for, in one walk over the literal.
   #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
-  pub struct LitComplexBlockStr {
-    /// The number of escaped triple quotes in the string.
-    num_escaped_triple_quotes: usize,
-    /// Whether there are any carriage return (`\r`) or carriage return + line feed (`\r\n`)
-    /// line terminators in the string.
-    has_cr_terminators: bool,
-    /// The number of leading blank lines (spaces/tabs only) to trim.
-    leading_blank_lines: usize,
-    /// The number of trailing blank lines (spaces/tabs only) to trim.
-    trailing_blank_lines: usize,
-    /// The common indentation (spaces/tabs) across all non-blank lines
-    /// *after the first* that should be stripped.
-    common_indent: usize,
-    /// The total number of lines in the block string (including blank lines).
-    total_lines: usize,
-
-    /// Required capacity to store the normalized string.
-    required_capacity: usize,
-  }
+  #[repr(transparent)]
+  pub struct LitComplexBlockStr {}
 );
+
+impl<S: AsRef<[u8]>> LitComplexBlockStr<S> {
+  /// The number of escaped triple quotes in the string.
+  #[inline]
+  pub fn num_escaped_triple_quotes(&self) -> usize {
+    find_block_close_simd(self.content()).escaped
+  }
+
+  /// Whether there are any carriage return (`\r`) or carriage return + line feed (`\r\n`)
+  /// line terminators in the string.
+  #[inline]
+  pub fn has_cr_terminators(&self) -> bool {
+    self.content().contains(&b'\r')
+  }
+
+  /// The number of leading blank lines (spaces/tabs only) to trim.
+  #[inline]
+  pub fn leading_blank_lines(&self) -> usize {
+    self.measure().leading()
+  }
+
+  /// The number of trailing blank lines (spaces/tabs only) to trim.
+  #[inline]
+  pub fn trailing_blank_lines(&self) -> usize {
+    self.measure().trailing()
+  }
+
+  /// The common indentation (spaces/tabs) across all non-blank lines
+  /// *after the first* that should be stripped.
+  #[inline]
+  pub fn common_indent(&self) -> usize {
+    self.measure().common()
+  }
+
+  /// The total number of lines in the block string (including blank lines).
+  #[inline]
+  pub fn total_lines(&self) -> usize {
+    self.measure().total()
+  }
+
+  /// Required capacity to store the normalized string.
+  ///
+  /// It is an upper bound, and exact but for a blank line that is kept and has more whitespace than
+  /// the common indentation: what such a line loses is not taken off here.
+  #[inline]
+  pub fn required_capacity(&self) -> usize {
+    // Each escaped `"""` loses its backslash.
+    self
+      .measure()
+      .capacity()
+      .saturating_sub(self.num_escaped_triple_quotes())
+  }
+
+  /// What stands between the delimiters. Total on a source without them, as [`block_body`] is.
+  #[inline]
+  fn content(&self) -> &[u8] {
+    let source = self.source_ref().as_ref();
+    source
+      .strip_prefix(b"\"\"\"")
+      .and_then(|rest| rest.strip_suffix(b"\"\"\""))
+      .unwrap_or(source)
+  }
+
+  /// Reads what its lines are.
+  #[inline]
+  fn measure(&self) -> BlockLines {
+    BlockLines::of(self.content())
+  }
+}
 
 /// A block string representation in GraphQL.
 ///
@@ -127,6 +186,17 @@ impl<S> LitBlockStr<Option<S>> {
 }
 
 impl<S> LitBlockStr<S> {
+  /// The literal of `source`, which has `content` between its delimiters, and there `escaped`
+  /// escaped triple quotes.
+  #[inline]
+  fn lexed(source: S, content: &[u8], escaped: usize) -> Self {
+    if escaped == 0 && is_block_value(content) {
+      Self::Plain(LitPlainBlockStr::new(source))
+    } else {
+      Self::Complex(LitComplexBlockStr::new(source))
+    }
+  }
+
   /// Returns the underlying source.
   #[inline(always)]
   pub const fn source(&self) -> S
@@ -184,17 +254,106 @@ impl_common_traits!(LitComplexBlockStr::<&'a [u8]>::as_bytes);
 impl_source_ordering!(LitComplexBlockStr::<&'a str>::as_str);
 impl_source_ordering!(LitComplexBlockStr::<&'a [u8]>::as_bytes);
 
-#[inline(always)]
-fn is_blank_line(s: &[u8]) -> bool {
-  s.iter().all(|&b| b == b' ' || b == b'\t')
+/// What [`find_block_close_simd`] found in a block-string body: how far it read, where the body
+/// closes and how many `\"""` escapes came before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlockScan {
+  /// How many bytes of the body the scan consumed. For a body with no close it is where the
+  /// unterminated literal ends; nothing reads it when the body closes.
+  read: usize,
+  /// The byte offset, within the body, of the start of the closing `"""`, or `None` if the body
+  /// has none.
+  close: Option<usize>,
+  /// How many `\"""` escape sequences the scan passed.
+  escaped: usize,
 }
 
-#[inline(always)]
-fn leading_ws_indent(bytes: &[u8]) -> usize {
-  bytes
-    .iter()
-    .take_while(|&&c| c == b' ' || c == b'\t')
-    .count()
+/// SIMD-accelerated scan over a block-string body to locate the closing
+/// `"""` and count any `\"""` escape sequences along the way.
+///
+/// This replaces the inner per-byte `BlockStringToken` Logos DFA with a
+/// memchr-style hop: we use `memspan::skip::skip_until` to jump straight
+/// to the next `"`, then verify the surrounding bytes scalar-side. Most
+/// real description blocks contain only a handful of `"` candidates
+/// (often zero before the closing triple), so this is essentially a
+/// single SIMD scan over the whole body.
+///
+/// The grammar is GraphQL §2.9.5: `\"""` is the only escape; a lone `\`
+/// is just content. A `"""` is the end iff the immediately preceding
+/// byte is *not* `\`.
+///
+/// It serves a text and its bytes alike: both `"` (0x22) and `\` (0x5C)
+/// are below 0x80 and so never stand inside a UTF-8 sequence. Whether the
+/// content it delimits is UTF-8 is a separate question, answered
+/// afterwards by [`IllFormedUtf8`](crate::utf8::IllFormedUtf8).
+///
+/// Returns a [`BlockScan`] whose `close` is the byte offset (within `body`)
+/// of the start of the closing `"""`, or `None` if `body` does not contain a
+/// closing triple-quote (caller will emit `StringError::unterminated_block_string`),
+/// and whose `escaped` is the count of `\"""` escapes passed.
+#[inline]
+fn find_block_close_simd(body: &[u8]) -> BlockScan {
+  let mut pos = 0usize;
+  let mut escaped = 0usize;
+
+  while pos < body.len() {
+    // Hop to the next `"` candidate. memchr inside lexsimd routes to
+    // the platform-optimal SIMD path; on aarch64 this is the NEON
+    // `vceqq + vorrq + shrn-extract` chain seen in `memspan::skip::*`.
+    let q_off = match memspan::skip::skip_until(&body[pos..], b'"') {
+      Some(n) => pos + n,
+      None => {
+        return BlockScan {
+          read: body.len(),
+          close: None,
+          escaped,
+        };
+      }
+    };
+
+    // Need three bytes to form `"""`. If we don't have them, the body
+    // ends inside an opening run of fewer than three quotes — that's
+    // unterminated.
+    if q_off + 3 > body.len() {
+      return BlockScan {
+        read: body.len(),
+        close: None,
+        escaped,
+      };
+    }
+
+    // Verify the next two bytes are also `"` (i.e. this `"` starts a
+    // triple). If not, this is a single `"` of content; resume past it.
+    if body[q_off + 1] != b'"' || body[q_off + 2] != b'"' {
+      pos = q_off + 1;
+      continue;
+    }
+
+    // We have `"""` at `q_off`. Is it `\"""` (escape)?
+    //
+    // GraphQL block-string escape rules: only `\"""` is recognized.
+    // A standalone `\` is just literal content. So we only need to
+    // look at the single byte immediately before — no need to count
+    // backslashes for "escape the escape" semantics. (`\\"""` is
+    // parsed as `\` + `\"""`.)
+    if q_off > 0 && body[q_off - 1] == b'\\' {
+      escaped += 1;
+      pos = q_off + 3;
+      continue;
+    }
+
+    return BlockScan {
+      read: pos,
+      close: Some(q_off),
+      escaped,
+    };
+  }
+
+  BlockScan {
+    read: pos,
+    close: None,
+    escaped,
+  }
 }
 
 /// Strips a block literal's `"""` delimiters.
@@ -224,21 +383,20 @@ fn block_body(raw: &str) -> &str {
 ///
 /// # The algorithm is §2.9.4's, step for step
 ///
-/// [`Plain`](LitBlockStr::Plain) is the case where the algorithm is the identity — the lexer's
-/// `is_clean` — so it is a reslice. [`Complex`](LitBlockStr::Complex) runs the steps through the
-/// block walk [`decode_string_value`](crate::decode_string_value) takes too: the common indent
+/// [`Plain`](LitBlockStr::Plain) is the case where the algorithm is the identity — the lexer asked
+/// `is_block_value` — so it is a reslice. [`Complex`](LitBlockStr::Complex) runs the steps through
+/// the block walk [`decode_string_value`](crate::decode_string_value) takes too: the common indent
 /// comes off every line **but the first of the raw split** (step 4, which exempts neither a blank
 /// line nor the line that happens to survive steps 5 and 6), leading and trailing blank lines go
 /// (steps 5 and 6), each surviving line is joined by a single line feed whatever terminator the
 /// source spelled (step 8), and `\"""` — §2.9.5's only escape — becomes `"""` on the way past. The
-/// walk measures the lines again. Of the line facts the lexer collected, the conversion reads the
-/// line counts, which answer a block of nothing but blank lines with the empty string before the
-/// walk reads a byte of it, and the capacity they add up to, which sizes the allocation.
+/// walk that measures the lines also bounds the value's length, which sizes the one allocation. A
+/// block of nothing but blank lines has no value to write and allocates nothing.
 ///
 /// # `Plain` means the lexer looked, and looked at *this* grammar
 ///
-/// The identity case is a claim about *these* bytes read under *this* algorithm — §2.9.4's, whose
-/// `is_clean` says it has nothing to do to them. Both halves have to be the lexer's.
+/// The identity case is a claim about *these* bytes read under *this* algorithm — §2.9.4's, which
+/// has nothing to do to them. Both halves have to be the lexer's.
 ///
 /// **The bytes.** A source-replacing conversion falsified that half, which is why this type has no
 /// `map` — a `Plain` `"""block"""` remapped to `"""a\n"""` stayed `Plain`, and this conversion
@@ -271,149 +429,16 @@ impl<'a> From<LitBlockStr<&'a str>> for Cow<'a, str> {
     match value {
       LitBlockStr::Plain(s) => Cow::Borrowed(block_body(s.as_str())),
       LitBlockStr::Complex(s) => {
-        // Steps 5 and 6 keep the lines between the leading and the trailing blank ones, and the
-        // lexer counted both runs. When they cover every line the value is empty, and the walk
-        // below would read the whole body only to find that out again.
-        if s.leading_blank_lines() >= s.total_lines().saturating_sub(s.trailing_blank_lines()) {
-          return Cow::Owned(String::new());
-        }
-        let mut cooked = String::with_capacity(s.required_capacity());
-        // The decoder's own block walk. A `String` takes every piece, so it answers `Ok` and there
-        // is no refusal to read.
-        let _ = block_value(
-          block_body(s.as_str()),
-          &mut |piece: &str| -> core::fmt::Result {
-            cooked.push_str(piece);
-            Ok(())
-          },
-        );
+        let content = block_body(s.as_str());
+        let lines = BlockLines::of(content.as_bytes());
+        let mut cooked = String::with_capacity(lines.capacity());
+        // A `String` takes every piece, so the walk answers `Ok` and there is no refusal to read.
+        let _ = lines.write(content, &mut |piece: &str| -> core::fmt::Result {
+          cooked.push_str(piece);
+          Ok(())
+        });
         Cow::Owned(cooked)
       }
     }
-  }
-}
-
-// extras that accumulate line-level facts during the sub-lex
-#[derive(Default, Debug, Clone, Copy)]
-struct BlockLineExtras {
-  has_cr_terminators: bool,
-  leading_blank_lines: usize,
-  trailing_blank_lines: usize,
-  common_indent: Option<usize>, // min indent across non-blank lines after the first
-  saw_nonblank_any: bool,
-  saw_body_this_line: bool, // whether we saw a LineBody since last Terminator
-  terminators: usize,       // count of seen line terminators
-
-  nonblank_after_first_count: usize, // lines with idx > 0 and non-blank
-  nonblank_body_bytes: usize,        // sum of body bytes of all non-blank lines
-  middle_blank_body_bytes: usize, // sum of body bytes of blank lines that are NOT leading/trailing
-  pending_blank_body_bytes: usize, // body bytes of the current blank run since last non-blank
-}
-
-/// Result of computing the normalization plan/capacity.
-#[derive(Debug, Clone, Copy)]
-struct BlockNormalizationPlan {
-  required_capacity: usize, // UTF-8 bytes after normalization; see the note below
-  is_clean: bool,           // normalization would be a no-op
-  total_lines: usize,       // extras.terminators + 1
-  leading_blank_lines: usize, // leading blanks actually trimmed
-  effective_trailing: usize, // trailing blanks actually trimmed
-  common_indent: usize,     // extras.common_indent.unwrap_or(0)
-}
-
-/// Compute the required capacity (and related flags) for a block string.
-///
-/// `content_nonempty`: true iff the inner slice between the delimiters is non-empty  
-/// `escaped_triple_count`: number of `\"\"\"` sequences seen by the outer lexer
-///
-/// # The line the sub-lexer cannot announce
-///
-/// `BlockLineTok` emits a `LineBody` for a line with content and a `Terminator` for each line
-/// terminator, so the **empty line a trailing terminator opens** is never announced: nothing
-/// follows it to close it. Draft §2.9.4 splits the raw value on terminators, so `"""\na\n"""`
-/// is three lines — ``, `a`, `` — and the third is a trailing blank step 6 removes. Counting it
-/// here is what makes `total_lines` (`terminators + 1`) and the blank-line counts describe the
-/// *same* split; without it `"""a\n"""` came back `is_clean` and cooked to `a\n`.
-///
-/// The one shape this deliberately leaves alone is empty content, where there is no terminator at
-/// all: `content_nonempty` already carries that case, and counting its single blank line would
-/// turn `""""""` from a borrow into an allocation of the empty string.
-///
-/// # `required_capacity` is an allocation hint, and an upper bound
-///
-/// It is exact except for a *kept blank* line that carries more whitespace than the common indent:
-/// the dedent takes that whitespace off and this arithmetic does not model it, because doing so
-/// needs each such line's length rather than their sum. Every other term is exact — and one of
-/// them only became exact here, since `indent_removed` has always charged for dedenting every
-/// non-blank line after the first of the raw split, which is what the writer now actually does.
-#[inline]
-fn compute_block_normalization_plan(
-  extras: &BlockLineExtras,
-  content_nonempty: bool,
-  escaped_triple_count: usize,
-) -> BlockNormalizationPlan {
-  let mut extras = *extras;
-  if !extras.saw_body_this_line && extras.terminators > 0 {
-    if extras.saw_nonblank_any {
-      extras.trailing_blank_lines += 1;
-    } else {
-      extras.leading_blank_lines += 1;
-    }
-  }
-  let extras = &extras;
-
-  let total_lines = extras.terminators + 1;
-
-  // Special case: all-blank block → treat trailing as leading to keep invariants stable.
-  let effective_trailing = if !extras.saw_nonblank_any && content_nonempty {
-    extras.leading_blank_lines
-  } else {
-    extras.trailing_blank_lines
-  };
-
-  // Lines kept after trimming leading/trailing blank lines.
-  let kept_lines = total_lines
-    .saturating_sub(extras.leading_blank_lines)
-    .saturating_sub(effective_trailing);
-
-  let common_indent = extras.common_indent.unwrap_or(0);
-
-  // Bytes of kept bodies:
-  //   = all nonblank bodies
-  //   + bodies of blank lines that are in the middle (not leading/trailing)
-  let kept_body_bytes = extras.nonblank_body_bytes + extras.middle_blank_body_bytes;
-
-  // Indentation removed from *non-first* nonblank lines.
-  let indent_removed = common_indent.saturating_mul(extras.nonblank_after_first_count);
-
-  // Each `\"\"\"` escape becomes `"""` → drop exactly 1 byte (the backslash).
-  let drops_from_escaped_triple = escaped_triple_count;
-
-  // Normalized newlines: exactly one '\n' between kept lines.
-  let newline_bytes = kept_lines.saturating_sub(1);
-
-  let required_capacity = if kept_lines == 0 {
-    0
-  } else {
-    kept_body_bytes
-      .saturating_sub(indent_removed)
-      .saturating_sub(drops_from_escaped_triple)
-      .saturating_add(newline_bytes)
-  };
-
-  // Clean fast-path: nothing would change on normalization.
-  let is_clean = escaped_triple_count == 0
-    && !extras.has_cr_terminators
-    && extras.leading_blank_lines == 0
-    && effective_trailing == 0
-    && common_indent == 0;
-
-  BlockNormalizationPlan {
-    required_capacity,
-    is_clean,
-    total_lines,
-    leading_blank_lines: extras.leading_blank_lines,
-    effective_trailing,
-    common_indent,
   }
 }

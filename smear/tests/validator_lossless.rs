@@ -86,14 +86,11 @@ use std::{collections::BTreeSet, string::String, vec::Vec};
 
 use smear::{
   diagnostic::Diagnose,
-  lexer::tokora::{Parse as _, Parser},
   parser::{
     graphql::{
-      GraphQL, Layer, Lossless, Recovery, Syntactic,
-      ast::TypeSystemDocument,
-      error::GraphqlErrors,
+      Layer, Lossless, Recovery, Syntactic,
       lossless::{GraphqlLosslessErrorValue, parse_executable_document},
-      syntactic::{GraphqlLexer, type_system_document},
+      syntactic::{self, type_system_document},
     },
     layer::from_fn,
   },
@@ -168,15 +165,8 @@ const WHOLE_TRUNCATIONS: usize = 40;
 // ---------------------------------------------------------------------------------------------
 
 fn build(sdl: &str) -> Schema {
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}\n---\n{sdl}"));
+  let document = syntactic::parse(type_system_document, sdl)
+    .unwrap_or_else(|errors| panic!("fixture SDL does not parse: {errors:?}\n---\n{sdl}"));
   Schema::build(&document)
     .unwrap_or_else(|errors| panic!("fixture SDL is not a schema:\n{errors}\n---\n{sdl}"))
 }

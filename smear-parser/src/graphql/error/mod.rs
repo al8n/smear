@@ -1,5 +1,5 @@
-//! The GraphQL dialect error and the `From` glue that makes it a
-//! [`ParseCtx`](crate::combinator::ParseCtx) error.
+//! The GraphQL dialect error and the `From` glue that makes it the error of a
+//! [`GraphqlContext`](crate::graphql::syntactic::GraphqlContext).
 //!
 //! The error family — [`Expectation`], [`Unclosed`], [`ErrorData`], [`Error`], and
 //! the [`Errors`] container — is copied from the frozen `smear-parser` crate
@@ -8,14 +8,10 @@
 //! syntactic token kind, the one dialect-specific instantiation the entry runners
 //! and tests name.
 //!
-//! The atoms speak tokora's generic error families ([`UnexpectedToken`],
-//! [`SeparatedError`], the container/`TooFew` families, [`UnexpectedEot`], and the
-//! lexer errors). tokora's `ComposableEmitter` bundle and `From*` blankets
-//! shrink the old twelve-impl set to the handful of `From` conversions the atoms'
-//! bounds actually demand; each lands here so [`Fatal`](tokora::emitter::Fatal)
-//! over [`GraphqlErrors`] is a complete [`ParseCtx`](crate::combinator::ParseCtx)
-//! over both `str` and `[u8]` syntactic lexers — proven by the module's compile
-//! test.
+//! tokora's parsers tell what they find wrong with a text as one type for each thing, such as
+//! [`UnexpectedToken`](tokora::error::UnexpectedToken), and the lexer as a batch of its own errors.
+//! Each lands here by a `From` impl, so [`GraphqlErrors`] is the error of a complete context over
+//! both `str` and `[u8]` syntactic lexers — proven by the module's compile test.
 
 use derive_more::{AsMut, AsRef, Deref, DerefMut, From, Into, IsVariant, TryUnwrap, Unwrap};
 use smear_lexer::{
@@ -27,13 +23,13 @@ use smear_lexer::{
   tokora::error::UnexpectedEnd,
 };
 use tokora::{
-  Lexer, SimpleSpan as Span,
+  Halt, SimpleSpan as Span,
   diagnostic::{Code, Diagnose, Label, Location, PathSegment, Severity},
-  emitter::FromUnclosed,
   error::{
-    FullContainer, MaybeTerminal, MissingSyntax, MissingToken, SeparatedError, TooFew,
+    FullContainer, MissingSyntax, MissingToken, SeparatedError, TooFew, TooMany,
     Unclosed as TokoraUnclosed, UnexpectedEot, UnexpectedToken as TokUnexpectedToken,
   },
+  problem::{Edge, MissingSeparator, Position, UnexpectedSeparator},
   utils::{CowStr, Expected},
 };
 
@@ -672,168 +668,82 @@ pub enum ErrorData<S, T, Char = char, Exp = Expectation, StateError = ()> {
   /// A **genuine** end of input was found: the production asked for more and the document had
   /// ended.
   ///
-  /// The recoverable half of a pair — [`TerminalEndOfInput`](Self::TerminalEndOfInput) is the
-  /// other — and the split is smear issue #177. Only the offset separates the two in tokora's
-  /// value; only this enum can carry the separation into a [`MaybeTerminal`] arm.
+  /// [`TerminalEndOfInput`](Self::TerminalEndOfInput) is the other, where the parse was stopped.
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
   EndOfInput,
-  /// An end of input that stands in for a **terminal scanner stop** — smear issue #177.
+  /// The parse was stopped: a limit that it ran under was met, or its caller ended it.
   ///
-  /// A resource-limit trip, or the poison boundary it latches, surfaced at a committed leaf or a
-  /// delimited close as the end-of-input error that leaf would have raised anyway. tokora marks
-  /// it — [`UnexpectedEnd::is_terminal`](tokora::error::UnexpectedEnd::is_terminal) — and the mark
-  /// is the *only* thing that separates it from
-  /// [`EndOfInput`](Self::EndOfInput): same carrier, same offset, opposite verdict. No input
-  /// clears a tripped limit, so a root that resynchronises past this one re-reads a document the
-  /// scanner has already given up on.
-  ///
-  /// **A variant and not a `bool` field on [`EndOfInput`](Self::EndOfInput)**, and the two reasons
-  /// point in opposite directions.
-  ///
-  /// *A field is the source-breaking option.* `#[non_exhaustive]` protects this enum against
-  /// **additions**; it does nothing for a variant that changes shape. `EndOfInput(bool)` makes
-  /// every downstream pattern spelling `ErrorData::EndOfInput` an `E0532`, in every configuration.
-  /// This variant breaks nothing, for the reason
-  /// [`NestingLimitExceeded`](Self::NestingLimitExceeded) broke nothing: every out-of-crate
-  /// exhaustive match already carries the wildcard the attribute forces, and a unit variant binds
-  /// no payload.
-  ///
-  /// *And a field is the one the gates read least well.* Three things key on this enum, and a
-  /// payload flip is visible to exactly one of them. `error_data_variant_census`'s generated `tag`
-  /// matches `ErrorData::$variant { .. }`, which fits a tuple variant and cannot see inside it —
-  /// that census says as much about itself. This impl's arm would become `Self::EndOfInput(t) =>
-  /// *t`, which compiles once and then forces no decision ever again. Only
-  /// `smear-parser/tests/enum_attribute_parity.rs`'s payload axis would notice. A variant is
-  /// `E0004` in both wildcard-free matches **and** a named row in that table.
-  ///
-  /// Reached only through the two `From<UnexpectedEot>` conversions — the syntactic one in this
-  /// file and the one `lossless_error_impls!` generates — each of which routes on
-  /// `err.is_terminal()`. [`Error::terminal_end_of_input`] is the constructor they and the census
-  /// share.
+  /// It stands where an end of input would, at the same offset, and answers the opposite question: no
+  /// more text can clear it. `From<Halt>` makes it of each stop that has no variant of its own, and
+  /// `From<UnexpectedEot>` of a value that [says](tokora::error::UnexpectedEnd::is_terminal) that it is
+  /// one. [`Error::terminal_end_of_input`] is the constructor they share.
   #[from(skip)]
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
   TerminalEndOfInput,
   /// The parse tried to descend one level past the nesting budget.
   ///
-  /// **A variant rather than an [`Other`](Self::Other) message, and the reason is that something
-  /// reads it back.** The conversion this lands through
-  /// ([`FromNestingLimit`](crate::lossless::depth::FromNestingLimit)) built
-  /// `Other("nesting limit exceeded")`, argued for on the grounds that a depth trip reaches a
-  /// consumer through `Parse::diagnostics`, which keeps the span and the severity and drops the
-  /// typed payload — so no *consumer* could tell a variant from a message. That was true and was
-  /// never the whole question: smear issue #169's repair makes the **parser itself** ask whether
-  /// an error is this one, at every document root that catches, and a discriminator that is a
-  /// string is one edit away from answering `false` forever with nothing failing.
-  ///
-  /// The reader is this enum's [`MaybeTerminal`] arm, which answers `true` off the variant
-  /// itself — so the ask and the construction are one enum apart rather than one string
-  /// comparison apart.
-  ///
-  /// **It is no longer the only reader, and smear issue #178 is that change.** The substrate's
-  /// crate-private `root_turn` reads tokora's own resource-trip counter beside this arm, so a
-  /// refusal ends the document even where the arm answers `false`. That mattered most for the
-  /// generic layer the substrate used to publish, whose error type was a consumer's rather than
-  /// this one; smear PR #189's round 5 withdrew that layer, and the reading stays because it is
-  /// what makes the stop the *input's* fact rather than the error value's. The arm is still
-  /// asserted at the value in `error/tests/terminal.rs`, because it is what a **scanner** stop
-  /// rides and no published witness sees that.
+  /// A variant of its own, so that whoever reads an error can tell a text that is nested too deeply
+  /// from one that is wrong. A lossless door makes it of the stop that a refused level is, once, and
+  /// goes no further; so does `From<Halt>` for a caller that wants one type for both.
   #[from(skip)]
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
   NestingLimitExceeded,
-  /// The input's **durable** token budget refused an item, so the parse stopped reading — smear
-  /// issue #193.
+  /// The parse has read as many items as it may, so it stopped reading.
   ///
-  /// [`NestingLimitExceeded`](Self::NestingLimitExceeded)'s twin at the other resource, and a
-  /// variant for a stronger reason than that one's. There the argument was that the *parser*
-  /// reads the discriminator back; here nothing else exists at all. tokora refuses the item at
-  /// its lexing chokepoint and states plainly that the refusal *cannot report itself* — there is
-  /// no diagnostic channel for it, so the item is dropped silently, the poison boundary is
-  /// latched, and a root loop's next peek answers `None`. Measured with the report planted away,
-  /// on a document chosen so that nothing else can speak — 400 definitions of `type Tn { f: Int }` — a document every root here takes in silence — under a durable ceiling of 100 — the
-  /// parse came back with **0** diagnostics and a tree covering the whole source, which is
-  /// exactly what a document that parsed looks like. (The measurement needs that document:
-  /// `[ type ] ` x2000, which the rest of this repair is measured on, reports its own grammar
-  /// errors and would have hidden the silence behind them.)
-  ///
-  /// So this is the whole report, and its [`MaybeTerminal`] arm is what keeps the drain above the
-  /// root off the tail. `crate::lossless::depth::drain_unless_stopped` mints it, once per
-  /// refusal, off the input's own
-  /// [`refused_an_item`](tokora::input::TokenBudgetTally::refused_an_item) bit.
+  /// [`NestingLimitExceeded`](Self::NestingLimitExceeded)'s twin at the other resource. It is the only
+  /// thing that says that the parse is cut: the text up to there may be right. So a lossless door tells
+  /// it whatever the ceiling on kept diagnostics is.
   #[from(skip)]
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
   TokenBudgetExhausted,
+  /// The allocator that the parse takes its memory from had none left, so it stopped reading.
+  ///
+  /// Nothing is wrong with the text up to there. Over the heap of the program this is rare: most
+  /// allocators end the program first.
+  #[from(skip)]
+  #[unwrap(ignore)]
+  #[try_unwrap(ignore)]
+  OutOfMemory,
   /// Some other error.
   Other(std::borrow::Cow<'static, str>),
 }
 
-/// Which of these errors **end the parse** rather than being something to recover from.
-///
-/// tokora's [`MaybeTerminal`] is the notion, and this is the arm-per-source the trait asks for.
-/// The parse side reads it at every document root: a root loop that resynchronises past a
-/// terminal error re-reads a document the parse has already stopped on, which is smear issue
-/// #169 — and #169's first repair asked a *narrower* question (is this the nesting refusal?) that
-/// three other terminal sources walk straight past.
-///
-/// # The arms, and the rule each one came from
-///
-/// * **Delegated** — [`UnexpectedEndOfObjectFieldValue`](Self::UnexpectedEndOfObjectFieldValue),
-///   the one [`UnexpectedEnd`] variant. `UnexpectedEnd` answers for itself: its flag is raised when
-///   a *scanner* stop built it and clear for a genuine end of a production, so the value decides
-///   rather than the variant. That is step 1 of the trait's rule.
-/// * **`true`, always** — [`NestingLimitExceeded`](Self::NestingLimitExceeded). A frame budget is
-///   never cleared by more input.
-/// * **`true`, always** — [`TokenBudgetExhausted`](Self::TokenBudgetExhausted). Neither is a
-///   durable token budget, and for a reason one scale stronger: the tally lives outside every
-///   rollback, no public mutator lowers it, and `is_exhausted` is re-derived from it on every
-///   entry. A `false` here would not merely resynchronise past a refusal — it would run the drain
-///   over a tail the input has already refused to lex, on the one carrier that reports nothing
-///   else.
-/// * **`true`, always** — [`TerminalEndOfInput`](Self::TerminalEndOfInput). It exists to carry
-///   tokora's own mark, so answering anything else would discard the flag one layer later than the
-///   conversion used to.
-/// * **`true` when it holds a state refusal** — [`Lexer`](Self::Lexer). This is the arm the trait's
-///   rule warns catches people, and smear is exactly the shape it warns about: the lossless keying
-///   pins `StateError = LimitExceeded`, so `LexerErrorData::State` **is** a tripped
-///   `smear_lexer::limits` budget. It is also where a scanner trip lands when the emitter *rejects*
-///   its diagnostic — tokora constructs no `UnexpectedEnd` on that path, so nothing marks it and
-///   this arm is what answers. It answers only for the keying that can *hold* the batch, which is
-///   the lossless one; the syntactic container pins `StateError = ()` and cannot, so its
-///   `From<LexerErrors>` reads the same `State` variant and routes to
-///   [`TerminalEndOfInput`](Self::TerminalEndOfInput) instead — one refusal, two carriers, one
-///   answer.
-/// * **`false`** — everything else, and each is affirmatively recoverable rather than merely
-///   unclassified: they are built from a construct the **grammar** rejected, not from a limit the
-///   **runtime** refused. [`EndOfInput`](Self::EndOfInput) is now one of them affirmatively: it is
-///   the end of input tokora did *not* mark.
-///
-/// # The arm that was knowingly wrong, and what closed it — smear issue #177
-///
-/// [`EndOfInput`](Self::EndOfInput) used to answer `false` while being able to hold a terminal
-/// stop. `From<UnexpectedEot>` landed *every* end of input on it — the genuine kind and the
-/// scanner-stop kind alike — discarding
-/// [`UnexpectedEnd::is_terminal`](tokora::error::UnexpectedEnd::is_terminal) before this trait
-/// could read it, so the variant could not tell them apart and neither could the arm. What was
-/// recorded here was that flipping the arm is the wrong repair — it would re-raise every ordinary
-/// end of input and take recovery with it — and that the right one is to stop discarding the flag.
-///
-/// That is [`TerminalEndOfInput`](Self::TerminalEndOfInput). Both conversions route on the flag,
-/// the two ends of input are two variants, and this impl reads the variant as it does everywhere
-/// else.
-///
-/// **Keeping a mark is not the same as making one, and Codex's round 1 on that branch found the
-/// two places smear owed the second.** A flag can only be kept where tokora set it, and tokora
-/// sets it at the leaves it owns. Where *smear* decides — the `From<LexerErrors>` conversion a
-/// rejecting emitter reaches, and every committed read written as `next()` or a raw `peek`, whose
-/// tokora contract folds a trip into `None` — the mark had to be made rather than kept. Both are
-/// repaired: the conversion inspects `LexerErrorData::State` and routes here, and the committed
-/// reads are `next_or_stop` and `peek_head_map`, which raise the marked value the routing above
-/// then keeps. No residual is recorded against this impl now.
-impl<S, T, Char, Exp, StateError> MaybeTerminal for ErrorData<S, T, Char, Exp, StateError> {
-  fn is_terminal(&self) -> bool {
+impl<S, T, Char, Exp, StateError> ErrorData<S, T, Char, Exp, StateError> {
+  /// Which of these errors **end the parse** rather than being something to recover from.
+  ///
+  /// A production gives a stop apart from an error, by its type, so no parse asks this of an error of its
+  /// own. It is for whoever holds the error alone.
+  ///
+  /// # The arms, and the rule each one came from
+  ///
+  /// * **`true`, always** — [`NestingLimitExceeded`](Self::NestingLimitExceeded). A frame budget is
+  ///   never cleared by more input.
+  /// * **`true`, always** — [`TokenBudgetExhausted`](Self::TokenBudgetExhausted). Neither is a budget
+  ///   of items: going back gives nothing back.
+  /// * **`true`, always** — [`OutOfMemory`](Self::OutOfMemory). More text needs no less of it.
+  /// * **`true`, always** — [`TerminalEndOfInput`](Self::TerminalEndOfInput). It exists to say so.
+  /// * **`true` when it holds a state refusal** — [`Lexer`](Self::Lexer). The lossless keying pins
+  ///   `StateError = LimitExceeded`, so `LexerErrorData::State` **is** a tripped
+  ///   `smear_lexer::limits` budget. The syntactic container pins `StateError = ()` and cannot hold the
+  ///   batch, so its `From<LexerErrors>` reads the same `State` variant and routes to
+  ///   [`TerminalEndOfInput`](Self::TerminalEndOfInput) instead — one refusal, two carriers, one
+  ///   answer.
+  /// * **`false`** — everything else, and each is affirmatively recoverable rather than merely
+  ///   unclassified: they are built from a construct the **grammar** rejected, not from a limit the
+  ///   **runtime** refused. [`EndOfInput`](Self::EndOfInput) is one of them.
+  ///
+  /// # The two ends of input
+  ///
+  /// An end of input and a stop of the scanner may stand at one offset, and tokora tells them apart by
+  /// their types: a stop is a `Halt`. That converts to [`TerminalEndOfInput`](Self::TerminalEndOfInput),
+  /// and a genuine end to [`EndOfInput`](Self::EndOfInput).
+  /// `From<LexerErrors>` does the same with what a rejecting emitter hands back: a `State` refusal in
+  /// that batch is a stop.
+  pub fn is_terminal(&self) -> bool {
     // Wildcard-free ON PURPOSE. A variant added without an arm is an `E0004` here, which is the
     // only thing that makes "every terminal source has an arm" a fact rather than a claim — and
     // the `false` arms are written out for the same reason the `true` ones are.
@@ -843,9 +753,10 @@ impl<S, T, Char, Exp, StateError> MaybeTerminal for ErrorData<S, T, Char, Exp, S
         .any(|e| matches!(e.data(), LexerErrorData::State(_))),
       Self::NestingLimitExceeded => true,
       Self::TokenBudgetExhausted => true,
+      Self::OutOfMemory => true,
       Self::TerminalEndOfInput => true,
-      Self::UnexpectedEndOfObjectFieldValue(e) => e.is_terminal(),
-      Self::IntOverflow(_)
+      Self::UnexpectedEndOfObjectFieldValue(_)
+      | Self::IntOverflow(_)
       | Self::FloatOverflow(_)
       | Self::Unclosed(_)
       | Self::UnexpectedToken(_)
@@ -856,21 +767,21 @@ impl<S, T, Char, Exp, StateError> MaybeTerminal for ErrorData<S, T, Char, Exp, S
   }
 }
 
-/// Delegated to the payload: the span says where, not whether.
-impl<S, T, Char, Exp, StateError> MaybeTerminal for Error<S, T, Char, Exp, StateError> {
-  fn is_terminal(&self) -> bool {
+impl<S, T, Char, Exp, StateError> Error<S, T, Char, Exp, StateError> {
+  /// Whether the parse ended with this error, as [`ErrorData::is_terminal`] says.
+  #[inline]
+  pub fn is_terminal(&self) -> bool {
     self.data.is_terminal()
   }
 }
 
-/// `any`, because a container ends the parse if anything in it does.
-///
-/// A terminal stop among recoverable failures is still a stop, and the asymmetry the trait's own
-/// rule records applies to the fold as much as to an arm: reading it as `all` would spend a real
-/// stop the moment one ordinary diagnostic was recorded beside it.
-impl<S, T, Char, Exp, StateError> MaybeTerminal for Errors<S, T, Char, Exp, StateError> {
-  fn is_terminal(&self) -> bool {
-    self.0.iter().any(MaybeTerminal::is_terminal)
+impl<S, T, Char, Exp, StateError> Errors<S, T, Char, Exp, StateError> {
+  /// Whether the parse ended with one of these errors.
+  ///
+  /// A terminal stop among recoverable failures is still a stop: reading it as `all` would spend a real
+  /// stop the moment one ordinary diagnostic was recorded beside it.
+  pub fn is_terminal(&self) -> bool {
+    self.0.iter().any(Error::is_terminal)
   }
 }
 
@@ -953,13 +864,11 @@ impl<S, T, Char, Exp, StateError> Error<S, T, Char, Exp, StateError> {
   /// #177.
   ///
   /// [`unexpected_end_of_input`](Self::unexpected_end_of_input)'s twin at the same position and
-  /// with the opposite [`MaybeTerminal`] answer. The producer
-  /// [`ErrorData::TerminalEndOfInput`] is reached through, for the two `From<UnexpectedEot>`
-  /// conversions and for the variant census, which may not name a variant directly.
+  /// with the opposite [`is_terminal`](ErrorData::is_terminal) answer. It is what a stop, a `Halt`,
+  /// converts to where it has no variant of its own.
   ///
-  /// `span` is the one the ordinary end of input would have carried: tokora builds the marked
-  /// value at the same offset as the plain one, because the stop *is* the leaf's end of input as
-  /// far as position goes — what differs is whether more input could ever change the answer.
+  /// `span` is empty and sits where the parse stopped: what tells it from an end of input is whether
+  /// more input could ever change the answer.
   #[inline]
   pub const fn terminal_end_of_input(span: Span) -> Self {
     Self::new(span, ErrorData::TerminalEndOfInput)
@@ -969,30 +878,26 @@ impl<S, T, Char, Exp, StateError> Error<S, T, Char, Exp, StateError> {
   ///
   /// `span` is empty and sits at the parse's committed end: a refused frame has consumed nothing
   /// of its own, so there is no lexeme to point at.
-  ///
-  /// The producer [`ErrorData::NestingLimitExceeded`] is reached through — by
-  /// `lossless_error_impls!`'s
-  /// [`FromNestingLimit`](crate::lossless::depth::FromNestingLimit) impl, and by the variant
-  /// census, which may not name a variant directly. It is generic over every parameter of this
-  /// family, unlike that impl, which is pinned to the *lossless* keying.
   #[inline]
   pub const fn nesting_limit_exceeded(span: Span) -> Self {
     Self::new(span, ErrorData::NestingLimitExceeded)
   }
 
-  /// Creates a durable token-budget refusal.
+  /// Creates the error of a parse that has read as many items as it may.
   ///
-  /// `span` is empty and sits at the parse's committed end: tokora drops the refused item where
-  /// it stands and publishes no span for it, so there is no lexeme to point at.
-  ///
-  /// The producer [`ErrorData::TokenBudgetExhausted`] is reached through — by
-  /// `lossless_error_impls!`'s
-  /// [`FromTokenBudget`](crate::lossless::depth::FromTokenBudget) impl, and by the variant
-  /// census, which may not name a variant directly. It is generic over every parameter of this
-  /// family, unlike that impl, which is pinned to the *lossless* keying.
+  /// `span` is empty and sits at the parse's committed end: the item that was refused was not read, so
+  /// it has no place.
   #[inline]
   pub const fn token_budget_exhausted(span: Span) -> Self {
     Self::new(span, ErrorData::TokenBudgetExhausted)
+  }
+
+  /// Creates the error of a parse whose allocator had no memory left.
+  ///
+  /// `span` is empty and sits where the parse stopped.
+  #[inline]
+  pub const fn out_of_memory(span: Span) -> Self {
+    Self::new(span, ErrorData::OutOfMemory)
   }
 
   /// Creates an integer-out-of-range error from a payload that has already justified its width.
@@ -1081,17 +986,13 @@ impl<S, T, Char, Exp, StateError> ErrorData<S, T, Char, Exp, StateError> {
           SyntaxErrorKind::UnexpectedEndOfInput
         }
       }
-      Self::UnexpectedEndOfObjectFieldValue(end) => {
-        if end.is_terminal() {
-          SyntaxErrorKind::ResourceLimit
-        } else {
-          SyntaxErrorKind::UnexpectedEndOfInput
-        }
+      Self::UnexpectedEndOfObjectFieldValue(_) | Self::EndOfInput => {
+        SyntaxErrorKind::UnexpectedEndOfInput
       }
-      Self::EndOfInput => SyntaxErrorKind::UnexpectedEndOfInput,
       Self::TerminalEndOfInput => SyntaxErrorKind::ResourceLimit,
       Self::NestingLimitExceeded => SyntaxErrorKind::NestingLimit,
       Self::TokenBudgetExhausted => SyntaxErrorKind::TokenBudget,
+      Self::OutOfMemory => SyntaxErrorKind::OutOfMemory,
       Self::Other(_) => SyntaxErrorKind::InvalidSyntax,
     }
   }
@@ -1165,16 +1066,13 @@ where
         expected_clause(f, token.expected())
       }
       ErrorData::UnexpectedEndOfObjectFieldValue(end) => {
-        if end.is_terminal() {
-          f.write_str(SyntaxErrorKind::ResourceLimit.message())
-        } else {
-          write!(f, "unexpected end of input, expected a {}", end.hint())
-        }
+        write!(f, "unexpected end of input, expected a {}", end.hint())
       }
       ErrorData::EndOfInput => f.write_str(SyntaxErrorKind::UnexpectedEndOfInput.message()),
       ErrorData::TerminalEndOfInput => f.write_str(SyntaxErrorKind::ResourceLimit.message()),
       ErrorData::NestingLimitExceeded => f.write_str(SyntaxErrorKind::NestingLimit.message()),
       ErrorData::TokenBudgetExhausted => f.write_str(SyntaxErrorKind::TokenBudget.message()),
+      ErrorData::OutOfMemory => f.write_str(SyntaxErrorKind::OutOfMemory.message()),
       ErrorData::Other(text) => f.write_str(text),
     }
   }
@@ -1318,13 +1216,13 @@ impl<S, T, Char, Exp, StateError> Extend<Error<S, T, Char, Exp, StateError>>
 /// GraphQL syntactic token kind.
 pub type GraphqlError<S> = Error<S, SyntacticTokenKind, char, Expectation>;
 
-/// The GraphQL dialect error container — the error type a
-/// [`ParseCtx`](crate::combinator::ParseCtx) over a GraphQL lexer emits.
+/// The GraphQL dialect error container — the error type that a context of this crate's own gives a
+/// [`GraphqlContext`](crate::graphql::syntactic::GraphqlContext).
 pub type GraphqlErrors<S> = Errors<S, SyntacticTokenKind, char, Expectation>;
 
 // ---- `From` glue -----------------------------------------------------------
 //
-// The atoms bound `ErrorOf: From<…>` over tokora's generic error families; each
+// The atoms ask a context's error for `From` each of tokora's generic error families; each
 // conversion below lands the dialect side. The `Lang` marker stays generic so the
 // bound is satisfied for `Lang = GraphQL` (and any other marker a production
 // pins); Tokora token errors use the concrete `SyntacticTokenKind`, and found
@@ -1381,22 +1279,22 @@ fn expectation_from_tokora(expected: Option<Expected<'_, SyntacticTokenKind>>) -
 
 impl<'a, S, Lang: ?Sized>
   From<TokUnexpectedToken<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>>
-  for GraphqlErrors<S>
+  for GraphqlError<S>
 {
   #[inline]
   fn from(err: TokUnexpectedToken<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>) -> Self {
     let (span, found, expected) = err.into_components();
     match found {
       Some(token) => {
-        GraphqlError::unexpected_token(token.kind(), expectation_from_tokora(expected), span).into()
+        GraphqlError::unexpected_token(token.kind(), expectation_from_tokora(expected), span)
       }
-      None => GraphqlError::unexpected_end_of_input(span).into(),
+      None => GraphqlError::unexpected_end_of_input(span),
     }
   }
 }
 
 impl<'a, S, Lang: ?Sized>
-  From<SeparatedError<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>> for GraphqlErrors<S>
+  From<SeparatedError<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>> for GraphqlError<S>
 {
   #[inline]
   fn from(err: SeparatedError<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>) -> Self {
@@ -1404,7 +1302,30 @@ impl<'a, S, Lang: ?Sized>
   }
 }
 
-impl<S, Kind: Clone, Lang: ?Sized> From<MissingToken<'_, Kind, usize, Lang>> for GraphqlErrors<S> {
+impl<'a, S, At: Edge, Lang: ?Sized>
+  From<UnexpectedSeparator<'a, SyntacticToken<S>, SyntacticTokenKind, Span, At, Lang>>
+  for GraphqlError<S>
+{
+  #[inline]
+  fn from(
+    err: UnexpectedSeparator<'a, SyntacticToken<S>, SyntacticTokenKind, Span, At, Lang>,
+  ) -> Self {
+    let (_, token) = err.into_components();
+    token.into()
+  }
+}
+
+impl<S, Kind: Clone, At: Position, Lang: ?Sized> From<MissingSeparator<'_, Kind, usize, At, Lang>>
+  for GraphqlError<S>
+{
+  #[inline]
+  fn from(err: MissingSeparator<'_, Kind, usize, At, Lang>) -> Self {
+    let (_, token) = err.into_components();
+    token.into()
+  }
+}
+
+impl<S, Kind: Clone, Lang: ?Sized> From<MissingToken<'_, Kind, usize, Lang>> for GraphqlError<S> {
   #[inline]
   fn from(err: MissingToken<'_, Kind, usize, Lang>) -> Self {
     let off = err.offset();
@@ -1412,11 +1333,10 @@ impl<S, Kind: Clone, Lang: ?Sized> From<MissingToken<'_, Kind, usize, Lang>> for
       Span::new(off, off),
       ErrorData::Other(std::borrow::Cow::Borrowed("missing token")),
     )
-    .into()
   }
 }
 
-impl<S, Lang: ?Sized> From<MissingSyntax<usize, Lang>> for GraphqlErrors<S> {
+impl<S, Lang: ?Sized> From<MissingSyntax<usize, Lang>> for GraphqlError<S> {
   #[inline]
   fn from(err: MissingSyntax<usize, Lang>) -> Self {
     let off = err.offset();
@@ -1424,54 +1344,48 @@ impl<S, Lang: ?Sized> From<MissingSyntax<usize, Lang>> for GraphqlErrors<S> {
       Span::new(off, off),
       ErrorData::Other(std::borrow::Cow::Borrowed("missing element")),
     )
-    .into()
   }
 }
 
-impl<S, Lang: ?Sized> From<FullContainer<Span, Lang>> for GraphqlErrors<S> {
+impl<S, Lang: ?Sized> From<FullContainer<Span, Lang>> for GraphqlError<S> {
   #[inline]
   fn from(err: FullContainer<Span, Lang>) -> Self {
     GraphqlError::new(
       *err.span(),
       ErrorData::Other(std::borrow::Cow::Borrowed("container full")),
     )
-    .into()
   }
 }
 
-impl<S, Lang: ?Sized> From<TooFew<Span, Lang>> for GraphqlErrors<S> {
+impl<S, Lang: ?Sized> From<TooFew<Span, Lang>> for GraphqlError<S> {
   #[inline]
   fn from(err: TooFew<Span, Lang>) -> Self {
     GraphqlError::new(
       err.span(),
       ErrorData::Other(std::borrow::Cow::Borrowed("too few elements")),
     )
-    .into()
   }
 }
 
-// The end-of-input conversion is written `Set`-generic so the one impl covers both
-// members tokora's `FromTokenErrors` bundle names: the default `&'static str` set the
-// `_or_stop` family raises, and the `&'static [Kind]` classification table a committed
-// dispatch driver feeds straight into the diagnostic.
-//
-// IT ROUTES ON THE FLAG — smear issue #177. `is_terminal()` is the one bit tokora attaches at the
-// attempt/decline leaves and the delimited close, and the offset is identical either way, so this
-// `if` is the whole of what keeps a scanner stop distinguishable from an end of input. Reading
-// only `offset()` here is what made `MaybeTerminal`'s `EndOfInput` arm a `false` on a stop that
-// can be real; the arm is now a decision about which variant this line chose.
+impl<S, Lang: ?Sized> From<TooMany<Span, Lang>> for GraphqlError<S> {
+  #[inline]
+  fn from(err: TooMany<Span, Lang>) -> Self {
+    GraphqlError::new(
+      err.span(),
+      ErrorData::Other(std::borrow::Cow::Borrowed("too many elements")),
+    )
+  }
+}
+
+// The end-of-input conversion is written `Set`-generic, so that one impl covers whatever a parser
+// says that it expected: a name, a kind, or a table of kinds.
 impl<S, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<usize, Lang, Set>>
-  for GraphqlErrors<S>
+  for GraphqlError<S>
 {
   #[inline]
   fn from(err: UnexpectedEot<usize, Lang, Set>) -> Self {
     let off = err.offset();
-    let span = Span::new(off, off);
-    if err.is_terminal() {
-      GraphqlError::terminal_end_of_input(span).into()
-    } else {
-      GraphqlError::unexpected_end_of_input(span).into()
-    }
+    GraphqlError::unexpected_end_of_input(Span::new(off, off))
   }
 }
 
@@ -1480,22 +1394,40 @@ impl<S, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<usize, Lang, Set>
 // pair; `Delimiter` is generic, so the catch-all arm is mandatory. GraphQL's grammar only
 // ever opens `()`, `[]` and `{}`, so the catch-all is unreachable in practice — it still
 // has to produce an error rather than panic.
-impl<'inp, S, L, Lang: ?Sized> FromUnclosed<'inp, L, Lang> for GraphqlErrors<S>
-where
-  L: Lexer<'inp, Span = Span>,
-{
+impl<S, Delimiter, Lang: ?Sized> From<TokoraUnclosed<Delimiter, Span, Lang>> for GraphqlError<S> {
   #[inline]
-  fn from_unclosed<Delimiter>(err: TokoraUnclosed<Delimiter, Span, Lang>) -> Self {
+  fn from(err: TokoraUnclosed<Delimiter, Span, Lang>) -> Self {
     let span = err.span();
     match err.name_ref() {
-      "[]" => GraphqlError::unclosed_list(span).into(),
-      "()" => GraphqlError::unclosed_parentheses(span).into(),
-      "{}" => GraphqlError::unclosed_object(span).into(),
+      "[]" => GraphqlError::unclosed_list(span),
+      "()" => GraphqlError::unclosed_parentheses(span),
+      "{}" => GraphqlError::unclosed_object(span),
       _ => GraphqlError::new(
         span,
         ErrorData::Other(std::borrow::Cow::Borrowed("unclosed delimiter")),
-      )
-      .into(),
+      ),
+    }
+  }
+}
+
+// A stop of the input as an error, for a caller that wants one type for both: what a parser failed
+// with is a `Failure`, which keeps a stop apart from an error of the text.
+//
+// `TerminalEndOfInput` is the word for whatever ended the reading and no further text clears: a
+// limit of the lexer's, whose own error went to the emitter, a budget of items, a parse that does not
+// advance or that the caller stopped. A budget of levels and memory that was refused have a variant of
+// their own. Only a source that is not whole goes on with more text, so it ends here as any short
+// document does.
+impl<S> From<Halt<usize>> for GraphqlError<S> {
+  #[inline]
+  fn from(halt: Halt<usize>) -> Self {
+    let at = *halt.at();
+    let span = Span::new(at, at);
+    match halt {
+      Halt::Incomplete { .. } => GraphqlError::unexpected_end_of_input(span),
+      Halt::Depth { .. } => GraphqlError::nesting_limit_exceeded(span),
+      Halt::Memory { .. } => GraphqlError::out_of_memory(span),
+      _ => GraphqlError::terminal_end_of_input(span),
     }
   }
 }
@@ -1505,7 +1437,7 @@ where
 // This is the conversion tokora reaches when an emitter **rejects** a lexer diagnostic: the scan
 // propagates the emitter's own error, built from the lexer error, and no `UnexpectedEnd` is
 // constructed anywhere on that path — so nothing is marked and there is nothing for the
-// end-of-input routing above to keep. Landing the whole batch on `Other`, whose `MaybeTerminal`
+// end-of-input routing above to keep. Landing the whole batch on `Other`, whose `is_terminal`
 // arm is unconditionally `false`, therefore made a rejecting host's `Errors::is_terminal()` answer
 // `false` on a tripped `smear_lexer::limits` budget.
 //
@@ -1542,25 +1474,52 @@ where
 // byte zero, which is a position the error is not at; a `State` error minted through
 // `From<StateError> for LexerErrors` genuinely carries `0..0`, and that is the value's own
 // statement rather than this conversion's.
-impl<S, Char, StateError> From<LexerErrors<Char, StateError>> for GraphqlErrors<S> {
+impl<S, Char, StateError> From<LexerErrors<Char, StateError>> for GraphqlError<S> {
   #[inline]
   fn from(err: LexerErrors<Char, StateError>) -> Self {
     let Some(first) = err.iter().next() else {
       return GraphqlError::new(
         Span::new(0, 0),
         ErrorData::Other(std::borrow::Cow::Borrowed("lexer error")),
-      )
-      .into();
+      );
     };
     let span = first.span();
     if err
       .iter()
       .any(|e| matches!(e.data(), LexerErrorData::State(_)))
     {
-      return GraphqlError::terminal_end_of_input(span).into();
+      return GraphqlError::terminal_end_of_input(span);
     }
-    GraphqlError::new(span, ErrorData::Lexical(first.kind())).into()
+    GraphqlError::new(span, ErrorData::Lexical(first.kind()))
   }
+}
+
+/// Makes a list of one error from each problem that makes an error.
+macro_rules! list_from {
+  ($([$($generic:tt)*] $problem:ty;)+) => {$(
+    impl<$($generic)* S> From<$problem> for GraphqlErrors<S> {
+      #[inline]
+      fn from(problem: $problem) -> Self {
+        Self::from(GraphqlError::from(problem))
+      }
+    }
+  )+};
+}
+
+list_from! {
+  ['a, Lang: ?Sized,] TokUnexpectedToken<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>;
+  ['a, Lang: ?Sized,] SeparatedError<'a, SyntacticToken<S>, SyntacticTokenKind, Span, Lang>;
+  ['a, At: Edge, Lang: ?Sized,] UnexpectedSeparator<'a, SyntacticToken<S>, SyntacticTokenKind, Span, At, Lang>;
+  [Kind: Clone, At: Position, Lang: ?Sized,] MissingSeparator<'_, Kind, usize, At, Lang>;
+  [Kind: Clone, Lang: ?Sized,] MissingToken<'_, Kind, usize, Lang>;
+  [Lang: ?Sized,] MissingSyntax<usize, Lang>;
+  [Lang: ?Sized,] FullContainer<Span, Lang>;
+  [Lang: ?Sized,] TooFew<Span, Lang>;
+  [Lang: ?Sized,] TooMany<Span, Lang>;
+  [Lang: ?Sized, Set: Clone + 'static,] UnexpectedEot<usize, Lang, Set>;
+  [Delimiter, Lang: ?Sized,] TokoraUnclosed<Delimiter, Span, Lang>;
+  [] Halt<usize>;
+  [Char, StateError,] LexerErrors<Char, StateError>;
 }
 
 #[cfg(test)]

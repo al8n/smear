@@ -13,571 +13,195 @@
 //!
 //! # What bounds the recursion, and what bounds the loops
 //!
-//! A group is the one recursive position, and it is entered only once its `{` has been peeked, so
-//! every nested group consumes a `{` before its members are read: under a recording emitter the
-//! brace delimiter would report a missing opener and read members anyway. The lexer counts every
+//! A group is the one recursive position, and it is entered only once its `{` has been seen, so
+//! every nested group consumes a `{` before its members are read: under an emitter that goes on, a
+//! list would tell of a missing opener and read members anyway. The lexer counts every
 //! such `{` against the nesting ceiling. A path's `::` continuation and a source's names are read
 //! in a loop, each turn consuming a `::` and then a name, a `*` or a `{`, so their length is
 //! bounded by the input and costs no stack.
 
 use std::vec::Vec;
-use tokora::{
-  Accumulator, Action, EmitterView, Lexer, ParseAttempt, ParseInput, SimpleSpan, Slice, Source,
-  Token,
-  cache::{Peeked, PeekedTokenExt},
-  span::Spanned,
-  utils::{DowncastRef, typenum::U1},
-};
 
-use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind};
+use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind as Kind};
+use tokora::{PResult, SimpleSpan, punct::Brace};
 
 use super::{
-  GraphqlxError, GraphqlxInput, GraphqlxLexer, GraphqlxSlice, GraphqlxToken, keyword_of,
-  leading_path_separator, name, path_root, peek_kind, refuse_empty_delimited, try_name,
-  unexpected_here,
+  GraphqlxContext, GraphqlxInput, commit_keyword, eat_keyword, graphqlx_api,
+  leading_path_separator, name_at_head, path_root, refuse_empty, take_name, unexpected,
+  value::inline_string_value,
 };
 use crate::{
-  combinator::{ParseCtx, asterisk, try_double_colon},
+  combinator::{Enclosed, enclosed, list, list_of},
   graphqlx::{
-    GraphQLx,
-    ast::{
-      InlineStringValue, Name, Nested, Path, PathRoot, SourcePrefix, UseDefinition, UsePrefix,
-      UseTree, UseTreeKind,
-    },
-    error::{Expectation, GraphqlxError as DialectGraphqlxError},
+    ast::{Name, Path, PathRoot, SourcePrefix, UseDefinition, UsePrefix, UseTree, UseTreeKind},
+    error::Expectation,
   },
+  value::Nested,
 };
 
-macro_rules! use_parser {
-  ($(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty, $body:block) => {
-    $(#[$meta])*
-    #[doc = "Parses this committed GraphQLx `use` production."]
-    $visibility fn $name<'inp, Src, Ctx>(
-      $input: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-    ) -> Result<$output, GraphqlxError<'inp, Src, Ctx>>
-    where
-      Src: Source<usize> + ?Sized,
-      GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-      GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>
-        + DowncastRef<ContextualKeyword>,
-      GraphqlxLexer<'inp, Src>: Lexer<
-        'inp,
-        Source = Src,
-        Token = GraphqlxToken<'inp, Src>,
-        Span = SimpleSpan,
-        Offset = usize,
-        State = smear_lexer::graphqlx::syntactic::SyntacticState,
-      >,
-      Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-      GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-    $body
-  };
-}
-
-/// The trees a group holds, and the span of its braces.
-#[allow(type_alias_bounds)]
-type Group<'inp, Src: Source<usize> + ?Sized + 'inp> =
-  (SimpleSpan, Nested<UseTree<GraphqlxSlice<'inp, Src>>>);
-
-/// The glob or the group a `::` led to, and where it ends.
-struct Scope<'inp, Src: Source<usize> + ?Sized + 'inp> {
-  /// Where the glob or the group ends.
-  end: usize,
-  /// The glob or the group.
-  kind: UseTreeKind<GraphqlxSlice<'inp, Src>>,
-}
-
-fn contextual_keyword<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-  keyword: ContextualKeyword,
-  expected: Expectation,
-) -> Result<SimpleSpan, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  match inp.next_or_stop()? {
-    Some(Spanned { span, data: token }) if keyword_of(&token) == Some(keyword) => Ok(span),
-    Some(Spanned { span, data: token }) => {
-      Err(DialectGraphqlxError::unexpected_token(token.kind(), expected, span).into())
+/// Parses the `*` or the group at the head, which a tree ends with behind a root or a `::`. Anything
+/// else is refused against what may stand there.
+fn glob_or_group<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, UseTreeKind<C::Slice, SimpleSpan, C::Alloc>, C> {
+  match inp.peek()? {
+    Some(Kind::Asterisk) => {
+      inp.take();
+      Ok(UseTreeKind::Glob)
     }
-    None => unexpected_here(inp, expected),
+    Some(Kind::LBrace) => group(inp).map(UseTreeKind::Group),
+    _ => Err(unexpected(inp, Expectation::NameGlobOrGroup)),
   }
+}
+
+/// Reads `:: Name` pairs onto `segments` for as long as each `::` is followed by a name, and
+/// answers the glob or the group the first other `::` leads to — `None` when no `::` follows.
+fn segments_then_scope<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+  segments: &mut Vec<Name<C::Slice>, C::Alloc>,
+) -> PResult<'inp, Option<UseTreeKind<C::Slice, SimpleSpan, C::Alloc>>, C> {
+  while inp.eat(Kind::PathSeparator)?.is_some() {
+    if inp.at(Kind::Identifier)? {
+      let name = name_at_head(inp);
+      inp.push_into(segments, name)?;
+    } else {
+      return glob_or_group(inp).map(Some);
+    }
+  }
+  Ok(None)
 }
 
 /// `(as Name)?` after a complete path, or after a source and its names.
 ///
 /// After a complete path `as` is always the keyword, so an item named `as` is written first in its
 /// group or straight after a `::`, where a name is what the grammar reads.
-fn optional_alias<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<Option<Name<GraphqlxSlice<'inp, Src>>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  // `peek_head_map`, not a raw `peek`: a scanner stop must not read as "no `as` here" and hand
-  // back a tree with its alias cut off — smear issue #177.
-  let spelled_as =
-    inp.peek_head_map(|token| keyword_of(token.data) == Some(ContextualKeyword::As))?;
-  if spelled_as != Some(true) {
-    return Ok(None);
-  }
-  contextual_keyword(inp, ContextualKeyword::As, Expectation::As)?;
-  // `try_name`, not `name`: the committed atom refuses with no expectation, and this refusal names
-  // the name that `as` takes.
-  match try_name(inp)? {
-    ParseAttempt::Accept(alias) => Ok(Some(alias)),
-    ParseAttempt::Decline => unexpected_here(inp, Expectation::Name),
-  }
-}
-
-/// Reads `:: Name` pairs onto `segments` for as long as each `::` is followed by a name, and
-/// answers the glob or the group the first other `::` leads to — `None` when no `::` follows.
-///
-/// A loop, so a path or a source's names cost no stack however long. Each turn consumes a `::` and
-/// then a name, a `*` or a whole group, or refuses.
-fn segments_then_scope<'inp, Src, Ctx>(
-  segments: &mut Vec<Name<GraphqlxSlice<'inp, Src>>>,
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<Option<Scope<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  while matches!(try_double_colon(inp)?, ParseAttempt::Accept(_)) {
-    match peek_kind(inp)? {
-      Some(SyntacticTokenKind::Identifier) => segments.push(name(inp)?),
-      Some(SyntacticTokenKind::Asterisk) => {
-        let glob = asterisk(inp)?;
-        return Ok(Some(Scope {
-          end: glob.span().end(),
-          kind: UseTreeKind::Glob,
-        }));
-      }
-      // The `{` is confirmed here, before the group is entered.
-      Some(SyntacticTokenKind::LBrace) => {
-        let (span, trees) = group(inp)?;
-        return Ok(Some(Scope {
-          end: span.end(),
-          kind: UseTreeKind::Group(trees),
-        }));
-      }
-      _ => return unexpected_here(inp, Expectation::NameGlobOrGroup),
-    }
-  }
-  Ok(None)
-}
-
-/// Finishes a tree once its prefix is read: the glob or the group a `::` reached, or else a
-/// binding, with its alias if one is written.
-fn finish_tree<'inp, Src, Ctx>(
-  start: usize,
-  prefix: UsePrefix<GraphqlxSlice<'inp, Src>>,
-  prefix_end: usize,
-  scope: Option<Scope<'inp, Src>>,
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<UseTree<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  match scope {
-    Some(Scope { end, kind }) => Ok(UseTree::new(SimpleSpan::new(start, end), prefix, kind)),
-    None => {
-      let alias = optional_alias(inp)?;
-      let end = alias
-        .as_ref()
-        .map_or(prefix_end, |alias| alias.span().end());
-      Ok(UseTree::new(
-        SimpleSpan::new(start, end),
-        prefix,
-        UseTreeKind::Simple(alias),
-      ))
-    }
-  }
-}
-
-/// A tree whose prefix is a path, once the path's root and its first name are consumed.
-fn tree_after_first_name<'inp, Src, Ctx>(
-  start: usize,
-  root: PathRoot,
-  first: Name<GraphqlxSlice<'inp, Src>>,
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<UseTree<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let mut segments = Vec::from([first]);
-  let scope = segments_then_scope(&mut segments, inp)?;
-  let path_end = segments
-    .last()
-    .expect("a use tree's path always holds its first name")
-    .span()
-    .end();
-  let path = Path::new(SimpleSpan::new(start, path_end), root, segments);
-  finish_tree(start, UsePrefix::Path(path), path_end, scope, inp)
-}
-
-/// A tree after its root: `*`, a group, or the first name of the path the root roots.
-fn tree_after_root<'inp, Src, Ctx>(
-  start: usize,
-  root: PathRoot,
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<UseTree<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  match peek_kind(inp)? {
-    Some(SyntacticTokenKind::Identifier) => {
-      let first = name(inp)?;
-      tree_after_first_name(start, root, first, inp)
-    }
-    Some(SyntacticTokenKind::Asterisk) => {
-      let glob = asterisk(inp)?;
-      Ok(UseTree::new(
-        SimpleSpan::new(start, glob.span().end()),
-        UsePrefix::Root(root),
-        UseTreeKind::Glob,
-      ))
-    }
-    // The `{` is confirmed here, before the group is entered.
-    Some(SyntacticTokenKind::LBrace) => {
-      let (span, trees) = group(inp)?;
-      Ok(UseTree::new(
-        SimpleSpan::new(start, span.end()),
-        UsePrefix::Root(root),
-        UseTreeKind::Group(trees),
-      ))
-    }
-    _ => unexpected_here(inp, Expectation::NameGlobOrGroup),
-  }
-}
-
-/// A tree whose prefix is a string source: the names after it, then what it binds.
-fn tree_after_source<'inp, Src, Ctx>(
-  source: InlineStringValue<GraphqlxSlice<'inp, Src>>,
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<UseTree<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let start = source.span().start();
-  let mut segments = Vec::new();
-  let scope = segments_then_scope(&mut segments, inp)?;
-  let prefix_end = segments
-    .last()
-    .map_or_else(|| source.span().end(), |segment| segment.span().end());
-  finish_tree(
-    start,
-    UsePrefix::Source(SourcePrefix::new(source, segments)),
-    prefix_end,
-    scope,
-    inp,
-  )
-}
-
-/// One tree inside a group: it starts with a name and is relative to the group's prefix, so a root
-/// and a string source are refused here.
-fn group_member<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<UseTree<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  match peek_kind(inp)? {
-    Some(SyntacticTokenKind::Identifier) => {
-      let first = name(inp)?;
-      let start = first.span().start();
-      tree_after_first_name(start, PathRoot::Relative, first, inp)
-    }
-    _ => unexpected_here(inp, Expectation::Name),
-  }
-}
-
-fn decide_group_member<'inp, Src, Ctx>(
-  mut peeked: Peeked<'_, 'inp, GraphqlxLexer<'inp, Src>, U1>,
-  _: EmitterView<'_, 'inp, GraphqlxLexer<'inp, Src>, Ctx::Emitter, GraphQLx>,
-) -> Result<Action, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-{
-  Ok(match peeked.pop_front() {
-    Some(token) if matches!(token.token(), GraphqlxToken::<'inp, Src>::RBrace) => Action::Stop,
-    Some(_) => Action::Continue,
-    None => Action::Stop,
-  })
-}
-
-/// `{ UseTree+ }`. **Precondition: the head is a `{` its caller has peeked** — see the module docs
-/// for why the group may not be entered on anything else.
-fn group<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<Group<'inp, Src>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let Spanned { span, data } = (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| group_member(inp))
-    .repeated_while::<_, U1>(decide_group_member::<_, Ctx>)
-    .delimited_by_braces()
-    // `Nested`, as a selection set collects into: the container is where a deep tree's release
-    // lives.
-    .collect_with(Nested::empty())
-    .spanned_trimmed()
-    .parse_input(inp)?;
-  if data.is_empty() {
-    refuse_empty_delimited(inp, span, SyntacticTokenKind::RBrace, Expectation::Name)?;
-  }
-  Ok((span, data))
-}
-
-use_parser!(
-  /// Parses one committed GraphQLx use tree, the part of a `use` item after its keyword: a root,
-  /// a path or a string source, then what it binds — one item, a glob, or a group of trees.
-  ///
-  /// This is a GraphQLx dialect production with no corresponding GraphQL draft
-  /// production.
-  pub use_tree,
-  inp,
-  UseTree<GraphqlxSlice<'inp, Src>>,
-  {
-    match peek_kind(inp)? {
-      Some(
-        SyntacticTokenKind::Tilde | SyntacticTokenKind::DotDot | SyntacticTokenKind::Caret,
-      ) => {
-        let root = path_root(inp)?;
-        let start = root
-          .span()
-          .expect("a root read from its sigil has a span")
-          .start();
-        tree_after_root(start, root, inp)
-      }
-      Some(SyntacticTokenKind::Identifier) => {
-        let first = name(inp)?;
-        let start = first.span().start();
-        tree_after_first_name(start, PathRoot::Relative, first, inp)
-      }
-      Some(SyntacticTokenKind::InlineString) => {
-        let source = super::value::inline_string_value(inp)?;
-        tree_after_source(source, inp)
-      }
-      // A path never starts with `::`, so this one roots nothing; the refusal's help names `^::`.
-      Some(SyntacticTokenKind::PathSeparator) => leading_path_separator(inp),
-      _ => unexpected_here(inp, Expectation::UseTree),
-    }
-  }
-);
-
-/// Parses `use UseTree` after its keyword was consumed by a fused dispatcher.
-pub(crate) fn use_definition_after_keyword<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-  start: usize,
-) -> Result<UseDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let tree = use_tree(inp)?;
-  Ok(UseDefinition::new(
-    SimpleSpan::new(start, tree.span().end()),
-    tree,
+fn binding<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, UseTreeKind<C::Slice, SimpleSpan, C::Alloc>, C> {
+  Ok(UseTreeKind::Simple(
+    match eat_keyword(inp, ContextualKeyword::As)? {
+      Some(_) => Some(take_name(inp)?),
+      None => None,
+    },
   ))
+}
+
+/// A tree whose prefix is a path, from where it starts and behind the path's root and its first name.
+fn tree_after_first_name<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+  start: usize,
+  root: PathRoot,
+  first: Name<C::Slice>,
+) -> PResult<'inp, UseTree<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let mut segments = list_of(inp, first)?;
+  let scope = segments_then_scope(inp, &mut segments)?;
+  let end = segments
+    .last()
+    .map_or(start, |segment| segment.span().end());
+  let path = Path::new(SimpleSpan::new(start, end), root, segments);
+  let kind = match scope {
+    Some(scope) => scope,
+    None => binding(inp)?,
+  };
+  Ok(UseTree::new(inp.since(start), UsePrefix::Path(path), kind))
+}
+
+/// `{ UseTree+ }`, whose `{` is the head: see the module docs for why the group may not be entered on
+/// anything else. Each tree starts with a name and is relative to the group's prefix, so a root and a
+/// string source are refused in it.
+fn group<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, Nested<UseTree<C::Slice, SimpleSpan, C::Alloc>, C::Alloc>, C> {
+  let Enclosed {
+    elements, closer, ..
+  } = enclosed::<C, Brace, _>(inp, |inp, _, trees| {
+    let first = take_name(inp)?;
+    let start = first.span().start();
+    trees.push(tree_after_first_name(
+      inp,
+      start,
+      PathRoot::Relative,
+      first,
+    )?);
+    Ok(true)
+  })?;
+  if elements.is_empty() {
+    refuse_empty::<C, Brace>(inp, closer, Expectation::Name)?;
+  }
+  Ok(Nested::new(elements))
+}
+
+/// Parses one committed GraphQLx use tree, the part of a `use` item after its keyword: a root,
+/// a path or a string source, then what it binds — one item, a glob, or a group of trees.
+///
+/// This is a GraphQLx dialect production with no corresponding GraphQL draft
+/// production.
+pub fn use_tree<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, UseTree<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let start = inp.here()?;
+  match inp.peek()? {
+    Some(Kind::Identifier) => {
+      let first = name_at_head(inp);
+      tree_after_first_name(inp, start, PathRoot::Relative, first)
+    }
+    Some(Kind::Tilde | Kind::DotDot | Kind::Caret) => {
+      let root = path_root(inp)?;
+      if inp.at(Kind::Identifier)? {
+        let first = name_at_head(inp);
+        return tree_after_first_name(inp, start, root, first);
+      }
+      let kind = glob_or_group(inp)?;
+      Ok(UseTree::new(inp.since(start), UsePrefix::Root(root), kind))
+    }
+    Some(Kind::InlineString) => {
+      let source = inline_string_value(inp)?;
+      let mut segments = list(inp);
+      let kind = match segments_then_scope(inp, &mut segments)? {
+        Some(scope) => scope,
+        None => binding(inp)?,
+      };
+      let prefix = UsePrefix::Source(SourcePrefix::new(source, segments));
+      Ok(UseTree::new(inp.since(start), prefix, kind))
+    }
+    // A path never starts with `::`, so this one roots nothing; the refusal's help names `^::`.
+    Some(Kind::PathSeparator) => Err(leading_path_separator(inp)),
+    _ => Err(unexpected(inp, Expectation::UseTree)),
+  }
+}
+
+/// Parses the tree of a `use` item behind its keyword, which is at `start`.
+#[inline]
+pub(super) fn use_definition_after_keyword<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+  start: usize,
+) -> PResult<'inp, UseDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let tree = use_tree(inp)?;
+  let span = SimpleSpan::new(start, tree.span().end());
+  Ok(UseDefinition::new(span, tree))
 }
 
 /// Parses `use UseTree`.
 ///
 /// This is a GraphQLx dialect production with no corresponding GraphQL draft
 /// production.
-pub fn use_definition<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<UseDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  let start = contextual_keyword(inp, ContextualKeyword::Use, Expectation::Use)?.start();
+pub fn use_definition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, UseDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let start = commit_keyword(inp, ContextualKeyword::Use, Expectation::Use)?.start();
   use_definition_after_keyword(inp, start)
 }
 
-macro_rules! graphqlx_use_api {
-  ($(#[$meta:meta])* $node:ty, $parse:ident) => {
-    impl<S> $node {
-      $(#[$meta])*
-      /// Parses this committed GraphQLx `use` production.
-      pub fn graphqlx<'inp, Src, Ctx>(
-        inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-      ) -> Result<Self, GraphqlxError<'inp, Src, Ctx>>
-      where
-        Src: Source<usize, Slice<'inp> = S> + ?Sized,
-        S: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-        GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>
-          + DowncastRef<ContextualKeyword>,
-        GraphqlxLexer<'inp, Src>: Lexer<
-            'inp,
-            Source = Src,
-            Token = GraphqlxToken<'inp, Src>,
-            Span = SimpleSpan,
-            Offset = usize,
-            State = smear_lexer::graphqlx::syntactic::SyntacticState,
-          >,
-        Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-        GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<S>>,
-      {
-        $parse(inp)
-      }
-    }
-  };
-}
-
-graphqlx_use_api!(
+graphqlx_api! {
   /// Parses a committed GraphQLx use tree, the part of a `use` item after its keyword.
   ///
   /// See [`use_tree`]. This is a GraphQLx dialect production with no
   /// corresponding GraphQL draft production.
-  UseTree<S>,
-  use_tree
-);
-graphqlx_use_api!(
+  S in A, UseTree<S, SimpleSpan, A>, use_tree;
+
   /// Parses a committed GraphQLx `use` item.
   ///
   /// See [`use_definition`]. This is a GraphQLx dialect production with no
   /// corresponding GraphQL draft production.
-  UseDefinition<S>,
-  use_definition
-);
+  S in A, UseDefinition<S, SimpleSpan, A>, use_definition;
+}

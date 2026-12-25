@@ -5,14 +5,9 @@ use std::{
 };
 
 use smear_compiler::schema::Schema;
-use smear_parser::{
-  graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
-  },
-  lexer::tokora::{Parse as _, Parser},
+use smear_parser::graphql::{
+  ast::ExecutableDocument,
+  syntactic::{self, executable_document, type_system_document},
 };
 
 use super::{
@@ -51,28 +46,13 @@ const COST_SDL: &str = r#"
 "#;
 
 fn schema() -> Schema {
-  let doc = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(COST_SDL)
-  .expect("fixture SDL parses");
+  let doc = syntactic::parse(type_system_document, COST_SDL).expect("fixture SDL parses");
   Schema::build(&doc).expect("fixture SDL builds")
 }
 
 fn parse_doc(source: &str) -> ExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .unwrap_or_else(|errors| panic!("fixture query does not parse: {errors:?}\n---\n{source}"))
+  syntactic::parse(executable_document, source)
+    .unwrap_or_else(|errors| panic!("fixture query does not parse: {errors:?}\n---\n{source}"))
 }
 
 struct DummyBuild;
@@ -438,15 +418,7 @@ fn cost_policy_serde_defaults_and_denies_unknown_fields() {
 }
 
 fn schema_from(sdl: &str) -> Schema {
-  let doc = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .expect("fixture SDL parses");
+  let doc = syntactic::parse(type_system_document, sdl).expect("fixture SDL parses");
   Schema::build(&doc).expect("fixture SDL builds")
 }
 

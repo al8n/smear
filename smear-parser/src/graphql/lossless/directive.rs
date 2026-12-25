@@ -1,7 +1,6 @@
 //! Argument and directive productions: `Argument`, `Arguments`, `Directive`, `Directives`.
 //!
-//! The conventions are `value.rs`'s and are not repeated here — the two kind spaces, the
-//! `::<Src, Ctx>` on every generic call, and the fully spelled `node(…)` closure parameter.
+//! The conventions are `value.rs`'s and are not repeated here.
 //!
 //! # An absent optional shape leaves no node behind
 //!
@@ -52,243 +51,222 @@
 //!   list value, for the same reasons.
 
 use smear_lexer::graphql::lossless::LosslessTokenKind as Kind;
-use tokora::ParseInput as _;
 
 use crate::graphql::kinds::SyntaxKind as K;
 
-// `node`/`node_at` come from `coverage`, not from `tokora::combinator`. Behind
-// `feature = "lossless-coverage"` they are those same combinators plus the per-node-kind hit
-// counter gate 2 measures its reach with, so a production cannot open a node without being
-// counted; without the feature they are tokora's own, re-exported unchanged.
+// `coverage` opens the nodes, and counts them for the gate that wants each kind reached.
 use super::coverage::node;
 
 use super::{
-  GraphqlLosslessInput, recover,
+  GraphqlLosslessContext, GraphqlLosslessInput, recover,
   recover::{ARGUMENT_HEADS, Header, PARENS_CLOSER_HEADS, closes_enclosing_block, opener_span},
   trivia::{eat_if, expect, peek_kind},
   value::{Constness, required_value},
 };
 
-use crate::lossless::{lossless_drivers, lossless_production};
+use crate::lossless::lossless_drivers;
+use tokora::PResult;
 
-lossless_production! {
-  dialect = graphql::lossless;
+/// `Name : Value` — `Name : Value[Const]` when `konst` says so.
+///
+/// One production for both the executable and the constant spelling, the flavour riding in as
+/// an argument rather than forking the body; `value.rs`'s module docs give the reasoning, and
+/// note there that `syntactic/` forks (`argument` vs `const_argument`) because its two
+/// productions return different *types*, which is not a difference this suite has.
+pub(crate) fn argument<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  konst: Constness,
+) -> PResult<'inp, (), C> {
+  node(inp, K::Argument, |inp| {
+    expect(inp, Kind::Identifier)?;
+    expect(inp, Kind::Colon)?;
+    required_value(inp, konst)
+  })
+}
 
-  /// `Name : Value` — `Name : Value[Const]` when `konst` says so.
-  ///
-  /// One production for both the executable and the constant spelling, the flavour riding in as
-  /// an argument rather than forking the body; `value.rs`'s module docs give the reasoning, and
-  /// note there that `syntactic/` forks (`argument` vs `const_argument`) because its two
-  /// productions return different *types*, which is not a difference this suite has.
-  fn argument<'inp, Src, Ctx>(inp, konst: Constness) {
-    node(
-      K::Argument.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        expect::<Src, Ctx>(inp, Kind::Colon)?;
-        required_value::<Src, Ctx>(inp, konst)
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `( Argument* )`
-  ///
-  /// `object_value`'s loop with parentheses for braces, and the head check is load-bearing for
-  /// the same reason: routing a non-`Identifier` head into `argument`'s own `expect` would
-  /// return `Err` and abort the whole list, so `(a: 1, !, b: 2)` would cost the rest of the
-  /// parse instead of one token.
-  ///
-  /// A `}` of a block around the list ends it unclosed: `{ f(a: 1 }` keeps the selection set's
-  /// brace for the selection set. [`closes_enclosing_block`] is the rule.
-  fn arguments<'inp, Src, Ctx>(inp, konst: Constness) {
-    let mut frame = super::descend::<Src, Ctx>(inp)?;
-    let inp = &mut *frame;
-    node(
-      K::Arguments.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::LParen)?;
-        let open = opener_span(inp.span().end());
-        let open_at: usize = inp.state().brace_depth();
-        loop {
-          if eat_if::<Src, Ctx>(inp, Kind::RParen)? {
-            return Ok(());
-          }
-          match peek_kind::<Src, Ctx>(inp)? {
-            None => return recover::unclosed_parens::<Src, Ctx>(inp, open),
-            Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
-              return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
-            }
-            Some(Kind::Identifier) => argument::<Src, Ctx>(inp, konst)?,
-            Some(_) => recover::unexpected::<Src, Ctx>(inp, ARGUMENT_HEADS)?,
-          }
+/// `( Argument* )`
+///
+/// `object_value`'s loop with parentheses for braces, and the head check is load-bearing for
+/// the same reason: routing a non-`Identifier` head into `argument`'s own `expect` would
+/// return `Err` and abort the whole list, so `(a: 1, !, b: 2)` would cost the rest of the
+/// parse instead of one token.
+///
+/// A `}` of a block around the list ends it unclosed: `{ f(a: 1 }` keeps the selection set's
+/// brace for the selection set. [`closes_enclosing_block`] is the rule.
+pub(crate) fn arguments<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  konst: Constness,
+) -> PResult<'inp, (), C> {
+  inp.descend(|inp| {
+    node(inp, K::Arguments, |inp| {
+      expect(inp, Kind::LParen)?;
+      let open = opener_span(inp.span().end());
+      let open_at: usize = inp.state().brace_depth();
+      loop {
+        if eat_if(inp, Kind::RParen)? {
+          return Ok(());
         }
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `@ Name Arguments?`
-  ///
-  /// The argument list is dispatched on a peek rather than attempted, so its `(` is consumed
-  /// *inside* the `Arguments` node and an absent list opens nothing.
-  fn directive<'inp, Src, Ctx>(inp, konst: Constness) {
-    node(
-      K::Directive.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::At)?;
-        expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LParen) {
-          arguments::<Src, Ctx>(inp, konst)?;
+        match peek_kind(inp)? {
+          None => return recover::unclosed_parens(inp, open),
+          Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
+            return recover::report_unexpected(inp, PARENS_CLOSER_HEADS);
+          }
+          Some(Kind::Identifier) => argument(inp, konst)?,
+          Some(_) => recover::unexpected(inp, ARGUMENT_HEADS)?,
         }
-        Ok(())
-      },
-    )
-    .parse_input(inp)
-  }
+      }
+    })
+  })
+}
 
-  /// `Directive*` — one node over the whole run, and **no node at all** when the run is empty.
-  ///
-  /// The loop terminates because every iteration begins with a peek for `@` and `directive`
-  /// consumes that `@` before it can fail; a `directive` that cannot complete returns `Err`
-  /// rather than looping, since a malformed directive is not something to resynchronise past
-  /// here — the caller decides that.
-  ///
-  /// # `konst` is the caller's, and the two flavours are not interchangeable
-  ///
-  /// The spec parameterises `Directives[Const]`, and the split is **not** "SDL versus
-  /// executable": a `VariableDefinition`'s directives are const too, in the middle of an
-  /// executable document. Each call site names its own flavour and `syntactic/` is the
-  /// reference for every one of them (`optional_const_directives` throughout `definition/`
-  /// and `extension.rs`, `const_directives` in `variable_definition`, plain `directives` in
-  /// `operation_definition`, `fragment_definition` and all four selection positions).
-  fn directives<'inp, Src, Ctx>(inp, konst: Constness) {
-    // The head peek happens OUTSIDE the node, so the trivia it crosses lands in the enclosing
-    // node and a source with no directive at all opens nothing.
-    if peek_kind::<Src, Ctx>(inp)? != Some(Kind::At) {
-      return Ok(());
+/// `@ Name Arguments?`
+///
+/// The argument list is dispatched on a peek rather than attempted, so its `(` is consumed
+/// *inside* the `Arguments` node and an absent list opens nothing.
+pub(crate) fn directive<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  konst: Constness,
+) -> PResult<'inp, (), C> {
+  node(inp, K::Directive, |inp| {
+    expect(inp, Kind::At)?;
+    expect(inp, Kind::Identifier)?;
+    if peek_kind(inp)? == Some(Kind::LParen) {
+      arguments(inp, konst)?;
     }
-    node(
-      K::Directives.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        while peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          directive::<Src, Ctx>(inp, konst)?;
-        }
-        Ok(())
-      },
-    )
-    .parse_input(inp)
-  }
+    Ok(())
+  })
+}
 
-  /// [`directives`] on a definition's header, `owner`'s: the same run, each directive read by
-  /// [`header_directive`].
-  ///
-  /// A member's directives are [`directives`], which is not touched. `owner` is a marker with no
-  /// size, so this passes nothing [`directives`] does not.
-  fn header_directives<'inp, Src, Ctx>(inp, konst: Constness, owner: impl Header) {
-    if peek_kind::<Src, Ctx>(inp)? != Some(Kind::At) {
-      return Ok(());
+/// `Directive*` — one node over the whole run, and **no node at all** when the run is empty.
+///
+/// The loop terminates because every iteration begins with a peek for `@` and `directive`
+/// consumes that `@` before it can fail; a `directive` that cannot complete returns `Err`
+/// rather than looping, since a malformed directive is not something to resynchronise past
+/// here — the caller decides that.
+///
+/// # `konst` is the caller's, and the two flavours are not interchangeable
+///
+/// The spec parameterises `Directives[Const]`, and the split is **not** "SDL versus
+/// executable": a `VariableDefinition`'s directives are const too, in the middle of an
+/// executable document. Each call site names its own flavour and `syntactic/` is the
+/// reference for every one of them (`optional_const_directives` throughout `definition/`
+/// and `extension.rs`, `const_directives` in `variable_definition`, plain `directives` in
+/// `operation_definition`, `fragment_definition` and all four selection positions).
+pub(crate) fn directives<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  konst: Constness,
+) -> PResult<'inp, (), C> {
+  // The head peek happens OUTSIDE the node, so the trivia it crosses lands in the enclosing
+  // node and a source with no directive at all opens nothing.
+  if peek_kind(inp)? != Some(Kind::At) {
+    return Ok(());
+  }
+  node(inp, K::Directives, |inp| {
+    while peek_kind(inp)? == Some(Kind::At) {
+      directive(inp, konst)?;
     }
-    node(
-      K::Directives.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        while peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          header_directive::<Src, Ctx>(inp, konst, owner)?;
-        }
-        Ok(())
-      },
-    )
-    .parse_input(inp)
-  }
+    Ok(())
+  })
+}
 
-  /// [`directive`] on `owner`'s header: the same directive, its arguments read by
-  /// [`header_arguments`].
-  fn header_directive<'inp, Src, Ctx>(inp, konst: Constness, owner: impl Header) {
-    node(
-      K::Directive.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::At)?;
-        expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LParen) {
-          header_arguments::<Src, Ctx>(inp, konst, owner)?;
-        }
-        Ok(())
-      },
-    )
-    .parse_input(inp)
+/// [`directives`] on a definition's header, `owner`'s: the same run, each directive read by
+/// [`header_directive`].
+///
+/// A member's directives are [`directives`], which is not touched. `owner` is a marker with no
+/// size, so this passes nothing [`directives`] does not.
+pub(crate) fn header_directives<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  konst: Constness,
+  owner: impl Header,
+) -> PResult<'inp, (), C> {
+  if peek_kind(inp)? != Some(Kind::At) {
+    return Ok(());
   }
+  node(inp, K::Directives, |inp| {
+    while peek_kind(inp)? == Some(Kind::At) {
+      header_directive(inp, konst, owner)?;
+    }
+    Ok(())
+  })
+}
 
-  /// [`arguments`] on `owner`'s header, which ends unclosed in front of what `owner` reads next and
-  /// in front of the start of a definition, where one stands at a member position and nothing the
-  /// list has read leaves a brace open: smear issue #295, as GraphQLx's twin reads it.
-  ///
-  /// No brace of a header's definition is open, so a `}` of a block around the list cannot bound
-  /// it as it bounds a member's, and a list that has lost its `)` would read on through the body
-  /// and the next definition. Each new arm is keyed by its head, and every other arm is
-  /// [`arguments`]' own, in its order:
-  ///
-  /// - **A name** is the member's head, so a valid list reaches it: its spelling is asked first,
-  ///   and only a name spelled like a definition's keyword or a word the owner reads is decided
-  ///   through the peek window, by [`recover::name_ends_header`].
-  /// - **A `{`, an `@`, an `=` or a string** stands at no member position of a valid list, and
-  ///   [`arguments`] sends each to `unexpected`. Here each is reported first, as `unexpected`
-  ///   reports it, and the list ends where a look-ahead behind that report finds what the owner
-  ///   reads next: [`recover::unexpected_or_ends`]. A `{` is asked only where the owner reads a
-  ///   body and an `=` only where it reads a union's members.
-  ///
-  /// Where a test says nothing the list reads its head as [`arguments`] does.
-  fn header_arguments<'inp, Src, Ctx>(inp, konst: Constness, owner: impl Header) {
-    let mut frame = super::descend::<Src, Ctx>(inp)?;
-    let inp = &mut *frame;
-    node(
-      K::Arguments.raw(),
-      |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::LParen)?;
-        let open = opener_span(inp.span().end());
-        let open_at: usize = inp.state().brace_depth();
-        loop {
-          if eat_if::<Src, Ctx>(inp, Kind::RParen)? {
-            return Ok(());
-          }
-          match peek_kind::<Src, Ctx>(inp)? {
-            None => return recover::unclosed_parens::<Src, Ctx>(inp, open),
-            Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
-              return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
-            }
-            Some(Kind::Identifier) => {
-              let mut ends = false;
-              recover::name_ends_header::<Src, Ctx>(inp, open_at, owner, &mut ends)?;
-              if ends {
-                return Ok(());
-              }
-              argument::<Src, Ctx>(inp, konst)?
-            }
-            Some(
-              head @ (Kind::LBrace
-              | Kind::At
-              | Kind::Equal
-              | Kind::InlineString
-              | Kind::BlockString),
-            ) if recover::asks(owner, head) && inp.state().brace_depth() == open_at => {
-              let mut ends = false;
-              recover::unexpected_or_ends::<Src, Ctx>(
-                inp,
-                ARGUMENT_HEADS,
-                open_at,
-                owner,
-                &mut ends,
-              )?;
-              if ends {
-                return Ok(());
-              }
-            }
-            Some(_) => recover::unexpected::<Src, Ctx>(inp, ARGUMENT_HEADS)?,
-          }
+/// [`directive`] on `owner`'s header: the same directive, its arguments read by
+/// [`header_arguments`].
+pub(crate) fn header_directive<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  konst: Constness,
+  owner: impl Header,
+) -> PResult<'inp, (), C> {
+  node(inp, K::Directive, |inp| {
+    expect(inp, Kind::At)?;
+    expect(inp, Kind::Identifier)?;
+    if peek_kind(inp)? == Some(Kind::LParen) {
+      header_arguments(inp, konst, owner)?;
+    }
+    Ok(())
+  })
+}
+
+/// [`arguments`] on `owner`'s header, which ends unclosed in front of what `owner` reads next and
+/// in front of the start of a definition, where one stands at a member position and nothing the
+/// list has read leaves a brace open: smear issue #295, as GraphQLx's twin reads it.
+///
+/// No brace of a header's definition is open, so a `}` of a block around the list cannot bound
+/// it as it bounds a member's, and a list that has lost its `)` would read on through the body
+/// and the next definition. Each new arm is keyed by its head, and every other arm is
+/// [`arguments`]' own, in its order:
+///
+/// - **A name** is the member's head, so a valid list reaches it: its spelling is asked first,
+///   and only a name spelled like a definition's keyword or a word the owner reads is decided
+///   through the peek window, by [`recover::name_ends_header`].
+/// - **A `{`, an `@`, an `=` or a string** stands at no member position of a valid list, and
+///   [`arguments`] sends each to `unexpected`. Here each is reported first, as `unexpected`
+///   reports it, and the list ends where a look-ahead behind that report finds what the owner
+///   reads next: [`recover::unexpected_or_ends`]. A `{` is asked only where the owner reads a
+///   body and an `=` only where it reads a union's members.
+///
+/// Where a test says nothing the list reads its head as [`arguments`] does.
+pub(crate) fn header_arguments<'inp, C: GraphqlLosslessContext<'inp>>(
+  inp: &mut GraphqlLosslessInput<'inp, C>,
+  konst: Constness,
+  owner: impl Header,
+) -> PResult<'inp, (), C> {
+  inp.descend(|inp| {
+    node(inp, K::Arguments, |inp| {
+      expect(inp, Kind::LParen)?;
+      let open = opener_span(inp.span().end());
+      let open_at: usize = inp.state().brace_depth();
+      loop {
+        if eat_if(inp, Kind::RParen)? {
+          return Ok(());
         }
-      },
-    )
-    .parse_input(inp)
-  }
+        match peek_kind(inp)? {
+          None => return recover::unclosed_parens(inp, open),
+          Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
+            return recover::report_unexpected(inp, PARENS_CLOSER_HEADS);
+          }
+          Some(Kind::Identifier) => {
+            let mut ends = false;
+            recover::name_ends_header(inp, open_at, owner, &mut ends)?;
+            if ends {
+              return Ok(());
+            }
+            argument(inp, konst)?
+          }
+          Some(
+            head @ (Kind::LBrace | Kind::At | Kind::Equal | Kind::InlineString | Kind::BlockString),
+          ) if recover::asks(owner, head) && inp.state().brace_depth() == open_at => {
+            let mut ends = false;
+            recover::unexpected_or_ends(inp, ARGUMENT_HEADS, open_at, owner, &mut ends)?;
+            if ends {
+              return Ok(());
+            }
+          }
+          Some(_) => recover::unexpected(inp, ARGUMENT_HEADS)?,
+        }
+      }
+    })
+  })
 }
 
 lossless_drivers! {

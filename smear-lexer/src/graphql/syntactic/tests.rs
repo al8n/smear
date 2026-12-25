@@ -1,5 +1,3 @@
-use tokora::Lexer;
-
 use crate::limits::SyntacticLimits;
 
 use super::*;
@@ -10,6 +8,7 @@ use crate::{
     syntactic::SyntacticLexer,
     tests::{self, TestToken},
   },
+  steps::Steps,
 };
 
 use std::string::ToString;
@@ -169,7 +168,7 @@ fn test_bom_lexing() {
   let input = "\u{feff}";
 
   // The SIMD lexer skips the BOM as trivia and reaches EOF immediately.
-  let mut lexer = SyntacticLexer::<str>::new(input);
+  let mut lexer = Steps::<SyntacticLexer<'_>>::new(input);
 
   assert!(lexer.lex().is_none());
 }
@@ -180,7 +179,7 @@ fn test_recursion_limit() {
   let field = "a {".repeat(depth) + &"}".repeat(depth);
   let query = field.replace("{}", "{b}").to_string();
 
-  let mut lexer = SyntacticLexer::<str>::with_state(
+  let mut lexer = Steps::<SyntacticLexer<'_>>::with_state(
     query.as_str(),
     SyntacticLimits::with_max_nesting_depth(depth - 1),
   );

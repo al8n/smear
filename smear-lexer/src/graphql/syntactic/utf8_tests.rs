@@ -10,7 +10,7 @@ use core::ops::Range;
 
 use std::{string::String, vec, vec::Vec};
 
-use tokora::{Lexer as _, SimpleSpan, utils::Lexeme};
+use tokora::{SimpleSpan, utils::Lexeme};
 
 use crate::{
   LitBlockStr, LitInlineStr, LitStr,
@@ -21,6 +21,7 @@ use crate::{
     syntactic::{SyntacticLexer, SyntacticLexerErrors, SyntacticToken},
   },
   skip_block_str_from_bytes,
+  steps::Steps,
   string_lexer::utf8_cases::{self, Case},
 };
 
@@ -39,7 +40,7 @@ fn string_errors(errors: &SyntacticLexerErrors<u8>) -> StringErrors<u8> {
 /// The fast path's answer for the inline literal `doc` opens with: the literal it emitted, or the
 /// errors of the delegation that followed its refusal.
 fn syntactic_inline(doc: &[u8]) -> Result<LitInlineStr<&[u8]>, StringErrors<u8>> {
-  match SyntacticLexer::<[u8]>::new(doc).lex() {
+  match Steps::<SyntacticLexer<'_, [u8]>>::new(doc).lex() {
     Some(Ok(SyntacticToken::LitInlineStr(lit))) => Ok(lit),
     Some(Err(errors)) => Err(string_errors(&errors)),
     other => panic!("expected an inline literal or its errors, got {other:?}"),
@@ -48,7 +49,7 @@ fn syntactic_inline(doc: &[u8]) -> Result<LitInlineStr<&[u8]>, StringErrors<u8>>
 
 /// [`syntactic_inline`] for a block literal.
 fn syntactic_block(doc: &[u8]) -> Result<LitBlockStr<&[u8]>, StringErrors<u8>> {
-  match SyntacticLexer::<[u8]>::new(doc).lex() {
+  match Steps::<SyntacticLexer<'_, [u8]>>::new(doc).lex() {
     Some(Ok(SyntacticToken::LitBlockStr(lit))) => Ok(lit),
     Some(Err(errors)) => Err(string_errors(&errors)),
     other => panic!("expected a block literal or its errors, got {other:?}"),
@@ -212,7 +213,7 @@ fn a_truncated_sequence_before_an_escape_is_one_error() {
 /// any sequence is an error of its own, and a truncated prefix is swallowed into the backslash's.
 #[test]
 fn a_dangling_backslash_reads_alike_through_delegation() {
-  let text = match SyntacticLexer::<str>::new("\"abc\\").lex() {
+  let text = match Steps::<SyntacticLexer<'_>>::new("\"abc\\").lex() {
     Some(Err(errors)) => match errors.first().map(|error| error.data()) {
       Some(LexerErrorData::String(errs)) => errs.clone(),
       other => panic!("expected a string error, got {other:?}"),
@@ -322,7 +323,11 @@ fn assert_refused<T: core::fmt::Debug>(
 #[test]
 fn a_byte_slice_source_refuses_ill_formed_text() {
   for (doc, at) in ILL_FORMED {
-    assert_refused(SyntacticLexer::<[u8]>::new(doc).lex(), &at, "[u8]");
+    assert_refused(
+      Steps::<SyntacticLexer<'_, [u8]>>::new(doc).lex(),
+      &at,
+      "[u8]",
+    );
   }
 }
 
@@ -332,7 +337,7 @@ fn a_bytes_source_refuses_ill_formed_text() {
   for (doc, at) in ILL_FORMED {
     let owned = bytes_1::Bytes::copy_from_slice(doc);
     assert_refused(
-      SyntacticLexer::<bytes_1::Bytes>::new(&owned).lex(),
+      Steps::<SyntacticLexer<'_, bytes_1::Bytes>>::new(&owned).lex(),
       &at,
       "Bytes",
     );
@@ -344,7 +349,7 @@ fn a_bytes_source_refuses_ill_formed_text() {
 fn a_bstr_source_refuses_ill_formed_text() {
   for (doc, at) in ILL_FORMED {
     assert_refused(
-      SyntacticLexer::<bstr_1::BStr>::new(bstr_1::BStr::new(doc)).lex(),
+      Steps::<SyntacticLexer<'_, bstr_1::BStr>>::new(bstr_1::BStr::new(doc)).lex(),
       &at,
       "BStr",
     );
@@ -357,35 +362,35 @@ fn a_hipbyt_source_refuses_ill_formed_text() {
   for (doc, at) in ILL_FORMED {
     let owned = hipstr_0_8::HipByt::from(doc);
     assert_refused(
-      SyntacticLexer::<hipstr_0_8::HipByt<'_>>::new(&owned).lex(),
+      Steps::<SyntacticLexer<'_, hipstr_0_8::HipByt<'_>>>::new(&owned).lex(),
       &at,
       "HipByt",
     );
   }
 }
 
-#[cfg(feature = "packvec_0_1")]
-type PackBytes = packvec_0_1::Vec<u8>;
-#[cfg(feature = "packvec_0_1")]
-type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
-#[cfg(feature = "packvec_0_1")]
-type PackText = packvec_0_1::Utf8Bytes;
-#[cfg(feature = "packvec_0_1")]
-type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;
+#[cfg(feature = "packvec_0_2")]
+type PackBytes = packvec_0_2::Vec<u8>;
+#[cfg(feature = "packvec_0_2")]
+type PackHeapBytes = packvec_0_2::Vec<u8, packvec_0_2::typenum::U0>;
+#[cfg(feature = "packvec_0_2")]
+type PackText = packvec_0_2::Utf8Bytes;
+#[cfg(feature = "packvec_0_2")]
+type PackHeapText = packvec_0_2::Utf8Vec<packvec_0_2::typenum::U0>;
 
-#[cfg(feature = "packvec_0_1")]
+#[cfg(feature = "packvec_0_2")]
 #[test]
 fn a_packvec_bytes_source_refuses_ill_formed_text() {
   for (doc, at) in ILL_FORMED {
     let owned = PackBytes::copy_from_slice(doc);
     assert_refused(
-      SyntacticLexer::<PackBytes>::new(&owned).lex(),
+      Steps::<SyntacticLexer<'_, PackBytes>>::new(&owned).lex(),
       &at,
       "default-budget Vec<u8>",
     );
     let owned = PackHeapBytes::copy_from_slice(doc);
     assert_refused(
-      SyntacticLexer::<PackHeapBytes>::new(&owned).lex(),
+      Steps::<SyntacticLexer<'_, PackHeapBytes>>::new(&owned).lex(),
       &at,
       "zero-budget Vec<u8>",
     );
@@ -409,7 +414,7 @@ fn valid_text() -> Vec<String> {
 #[test]
 fn a_str_source_accepts_valid_text() {
   for doc in valid_text() {
-    let mut lexer = SyntacticLexer::<str>::new(&doc);
+    let mut lexer = Steps::<SyntacticLexer<'_>>::new(&doc);
     match lexer.lex() {
       Some(Ok(SyntacticToken::LitInlineStr(_) | SyntacticToken::LitBlockStr(_))) => {}
       other => panic!("{}: expected a literal, got {other:?}", doc.escape_debug()),
@@ -428,7 +433,7 @@ fn a_str_source_accepts_valid_text() {
 fn a_hipstr_source_accepts_valid_text() {
   for doc in valid_text() {
     let owned = hipstr_0_8::HipStr::from(doc.as_str());
-    let mut lexer = SyntacticLexer::<hipstr_0_8::HipStr<'_>>::new(&owned);
+    let mut lexer = Steps::<SyntacticLexer<'_, hipstr_0_8::HipStr<'_>>>::new(&owned);
     match lexer.lex() {
       Some(Ok(SyntacticToken::LitInlineStr(_) | SyntacticToken::LitBlockStr(_))) => {}
       other => panic!("{}: expected a literal, got {other:?}", doc.escape_debug()),
@@ -442,14 +447,14 @@ fn a_hipstr_source_accepts_valid_text() {
   }
 }
 
-#[cfg(feature = "packvec_0_1")]
+#[cfg(feature = "packvec_0_2")]
 #[test]
 fn a_packvec_utf8_source_accepts_valid_text() {
   macro_rules! accepts_valid_text {
     ($source:ty, $label:literal) => {
       for doc in valid_text() {
         let owned = <$source>::copy_from_str(doc.as_str());
-        let mut lexer = SyntacticLexer::<$source>::new(&owned);
+        let mut lexer = Steps::<SyntacticLexer<'_, $source>>::new(&owned);
         match lexer.lex() {
           Some(Ok(SyntacticToken::LitInlineStr(_) | SyntacticToken::LitBlockStr(_))) => {}
           other => panic!(
@@ -477,7 +482,7 @@ fn a_packvec_utf8_source_accepts_valid_text() {
 #[test]
 fn the_lossless_byte_lexer_refuses_ill_formed_text() {
   for (doc, at) in ILL_FORMED {
-    match LosslessLexer::<&[u8]>::new(doc).lex() {
+    match Steps::<LosslessLexer<'_, &[u8]>>::new(doc).lex() {
       Some(Err(errors)) => match errors.first().map(|error| error.data()) {
         Some(LexerErrorData::String(errs)) => assert_eq!(
           errs.as_slice(),

@@ -3,659 +3,271 @@
 //! # What bounds a module's nesting, and what bounds its body
 //!
 //! A module's body is the one recursive position here: it holds [`type_system_item`]s, and a
-//! module is one. The body is entered only once its `{` has been peeked, so every nested module
-//! consumes a `{` before its items are read — under a recording emitter the brace delimiter would
-//! report a missing opener and read items anyway, with nothing counting the level. The lexer counts
-//! every such `{` against the nesting ceiling. Each turn of the body's repetition runs one item,
+//! module is one. The body is entered only once its `{` has been seen, so every nested module
+//! consumes a `{` before its items are read — under an emitter that goes on, a list would
+//! tell of a missing opener and read items anyway, with nothing counting the level. The lexer counts
+//! every such `{` against the nesting ceiling. Each turn of the body's loop runs one item,
 //! whose head the item's own dispatch consumes, or refuses with an `Err`, so the body makes
 //! progress on every turn it takes.
 
-use super::*;
-use crate::graphqlx::ast::{ModDefinition, Nested, TypeSystemItem};
+use super::{
+  directive::directive_after_keyword, schema::schema_after_keyword,
+  type_definition::eat_type_definition, *,
+};
+use crate::{
+  graphqlx::{
+    ast::{ModDefinition, TypeSystemItem},
+    syntactic::use_tree::use_definition_after_keyword,
+  },
+  value::Nested,
+};
 
-/// Enters a type-system-definition tail after its leading keyword was consumed
-/// and classified by fused dispatch. `QUERIES` says whether a query may begin after the definition,
-/// which a default at its end reads: at a mixed document's root, and for a definition parsed on its
-/// own.
-pub(crate) fn type_system_definition_after_keyword<'inp, Src, Ctx, const QUERIES: bool>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+/// What an error calls an item of a type-system document.
+const ITEM: Expectation =
+  Expectation::Production("a use item, a module, a type-system definition or an extension");
+
+/// Parses the type-system definition that `keyword`, the head, begins at `place`. `None` says that it
+/// begins none, and then nothing was taken.
+#[inline]
+pub(in crate::graphqlx::syntactic) fn eat_type_system_definition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
   keyword: ContextualKeyword,
-  start: usize,
-) -> Result<TypeSystemDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
-{
-  match keyword {
+  place: Place,
+) -> PResult<'inp, Option<TypeSystemDefinition<C::Slice, SimpleSpan, C::Alloc>>, C> {
+  Ok(Some(match keyword {
     ContextualKeyword::Schema => {
-      super::schema::schema_after_keyword(inp, start).map(TypeSystemDefinition::Schema)
+      let start = inp.take().start();
+      TypeSystemDefinition::Schema(schema_after_keyword(inp, start)?)
     }
     ContextualKeyword::Directive => {
-      super::directive::directive_after_keyword::<Src, Ctx, QUERIES>(inp, start)
-        .map(TypeSystemDefinition::Directive)
+      let start = inp.take().start();
+      TypeSystemDefinition::Directive(directive_after_keyword(inp, start, place)?)
     }
-    keyword @ (ContextualKeyword::Scalar
-    | ContextualKeyword::Type
-    | ContextualKeyword::Interface
-    | ContextualKeyword::Union
-    | ContextualKeyword::Enum
-    | ContextualKeyword::Input) => {
-      super::type_definition::type_definition_after_keyword::<Src, Ctx, QUERIES>(
-        inp, keyword, start,
-      )
-      .map(TypeSystemDefinition::Type)
-    }
-    _ => expected_definition_phase(inp, Expectation::Production("a type-system definition")),
-  }
+    keyword => match eat_type_definition(inp, keyword, place)? {
+      Some(definition) => TypeSystemDefinition::Type(definition),
+      None => return Ok(None),
+    },
+  }))
 }
 
-/// A type-system definition after its leading description, `QUERIES` saying whether a query may
-/// begin after it.
-fn described_after_string<'inp, Src, Ctx, const QUERIES: bool>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-  description: StringValue<GraphqlxSlice<'inp, Src>>,
-) -> Result<DescribedTypeSystemDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
-{
-  let start = description.span().start();
-  type_system_definition_body::<Src, Ctx, QUERIES>(inp).map(|definition| {
-    let end = definition.span().end();
-    Described::new(SimpleSpan::new(start, end), Some(description), definition)
-  })
-}
-
-/// A type-system item after its leading description: a module, whose description is its own, or a
-/// type-system definition, which the description decorates. `QUERIES` says whether a query may
-/// begin after the item.
-fn described_item_after_string<'inp, Src, Ctx, const QUERIES: bool>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-  description: StringValue<GraphqlxSlice<'inp, Src>>,
-) -> Result<TypeSystemItem<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
-{
-  // `peek_head_map`, not a raw `peek`: a scanner stop must not read as "no `mod` here" and send a
-  // module down the definition path — smear issue #177.
-  let keyword = inp.peek_head_map(|token| keyword_of(token.data))?.flatten();
-  match keyword {
-    Some(ContextualKeyword::Mod) => {
-      take_contextual_keyword(inp, ContextualKeyword::Mod)?;
-      let start = description.span().start();
-      return mod_definition_after_keyword(inp, start, Some(description)).map(TypeSystemItem::Mod);
-    }
-    Some(ContextualKeyword::Const) => {
-      take_contextual_keyword(inp, ContextualKeyword::Const)?;
-      let start = description.span().start();
-      return super::constant::const_item_after_keyword::<
-        Src,
-        Ctx,
-        TypeSystemItem<GraphqlxSlice<'inp, Src>>,
-        QUERIES,
-      >(inp, start, Some(description));
-    }
-    _ => {}
-  }
-  described_after_string::<Src, Ctx, QUERIES>(inp, description).map(TypeSystemItem::Definition)
-}
-
-/// A module's body, `{ ModItem* }`, and the span of its braces.
-///
-/// **Precondition: the head is a `{` its caller has peeked** — see the module docs for why the body
-/// may not be entered on anything else. An empty body is legal: a module with nothing in it is a
-/// namespace.
-fn mod_body<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<
-  (SimpleSpan, Nested<TypeSystemItem<GraphqlxSlice<'inp, Src>>>),
-  GraphqlxError<'inp, Src, Ctx>,
->
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
-{
-  (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| type_system_item(inp))
-    .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
-    .delimited_by_braces()
-    // `Nested`, as a use group collects into: the container is where a deep module's release
-    // lives.
-    .collect_with(Nested::empty())
-    .spanned_trimmed()
-    .parse_input(inp)
-    .map(|Spanned { span, data }| (span, data))
-}
-
-/// Parses `Name { ModItem* }` after a module's `mod` was consumed by a fused dispatcher.
+/// Parses a module's tail behind its `mod`, `Name { ModItem* }`.
 ///
 /// `start` is where the module begins — its description's start when it has one — and the
-/// description is the module's own.
-pub(crate) fn mod_definition_after_keyword<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+/// description is the module's own. An empty body is legal: a module with nothing in it is a
+/// namespace.
+pub(in crate::graphqlx::syntactic) fn mod_definition_after_keyword<
+  'inp,
+  C: GraphqlxContext<'inp>,
+>(
+  inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-  description: Option<StringValue<GraphqlxSlice<'inp, Src>>>,
-) -> Result<ModDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
-{
+  description: Option<StringValue<C::Slice>>,
+) -> PResult<'inp, ModDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
   let name = take_name(inp)?;
-  // The `{` is confirmed here, before the body is entered, and refused with the report the brace
-  // delimiter would give: expected `{`, at the token found in its place.
-  if !matches!(
-    super::super::peek_kind(inp)?,
-    Some(SyntacticTokenKind::LBrace)
-  ) {
-    return expected_definition_phase(inp, Expectation::LBrace);
+  // The `{` is confirmed here, before the body is entered: see the module docs.
+  if !inp.at(Kind::LBrace)? {
+    return Err(unexpected(inp, Expectation::LBrace));
   }
-  let (body, items) = mod_body(inp)?;
+  let Enclosed { span, elements, .. } = enclosed::<C, Brace, _>(inp, |inp, _, items| {
+    items.push(type_system_item(inp)?);
+    Ok(true)
+  })?;
   Ok(ModDefinition::new(
-    SimpleSpan::new(start, body.end()),
+    SimpleSpan::new(start, span.end()),
     description,
     name,
-    items,
+    Nested::new(elements),
   ))
 }
 
-definition_parser!(
-  /// Parses a GraphQLx inline module, `Description? mod Name { ModItem* }`.
-  ///
-  /// A module's items are a type-system document's: `use` items, modules, definitions and
-  /// extensions. This is a GraphQLx dialect production with no corresponding GraphQL draft
-  /// production.
-  pub mod_definition,
-  inp,
-  ModDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual, expressions],
-  {
-    let description = description(inp)?;
-    let keyword = take_contextual_keyword(inp, ContextualKeyword::Mod)?;
-    let start = description
-      .as_ref()
-      .map_or_else(|| keyword.start(), |description| description.span().start());
-    mod_definition_after_keyword(inp, start, description)
-  }
-);
-
-definition_parser!(
-  /// Parses one GraphQLx type-system definition with fused head dispatch.
-  ///
-  /// GraphQLx extends named definition positions with generic headers,
-  /// qualified paths, and `where` clauses.
-  ///
-  /// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition).
-  pub type_system_definition,
-  inp,
-  TypeSystemDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual, expressions],
-  { type_system_definition_body::<Src, Ctx, true>(inp) }
-);
-
-/// [`type_system_definition`]'s dispatch, `QUERIES` saying whether a query may begin after the
-/// definition: a definition parsed on its own reads as at a mixed document's root, and a described
-/// one at a type-system document's root or in a module's body reads as there.
-fn type_system_definition_body<'inp, Src, Ctx, const QUERIES: bool>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<TypeSystemDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
-{
-  let identifier_head = |Spanned { span, data: token }: Spanned<
-    GraphqlxToken<'inp, Src>,
-    SimpleSpan,
-  >,
-                         inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
-    let kind = token.kind();
-    let keyword = keyword_of(&token);
-    match token {
-      GraphqlxToken::<'inp, Src>::Identifier(_) => match keyword {
-        Some(
-          keyword @ (ContextualKeyword::Schema
-          | ContextualKeyword::Directive
-          | ContextualKeyword::Scalar
-          | ContextualKeyword::Type
-          | ContextualKeyword::Interface
-          | ContextualKeyword::Union
-          | ContextualKeyword::Enum
-          | ContextualKeyword::Input),
-        ) => type_system_definition_after_keyword::<Src, Ctx, QUERIES>(inp, keyword, span.start()),
-        _ => Err(
-          DialectGraphqlxError::unexpected_token(
-            kind,
-            Expectation::Production("a type-system definition"),
-            span,
-          )
-          .into(),
-        ),
-      },
-      _ => {
-        unreachable!("fused GraphQLx type-system-definition arm received a non-identifier token")
-      }
-    }
-  };
-  match (identifier_head,)
-    .fused_dispatch_on_kind(&[SyntacticTokenKind::Identifier])
-    .try_parse_input(inp)?
-  {
-    ParseAttempt::Accept(definition) => Ok(definition),
-    ParseAttempt::Decline => {
-      expected_definition_phase(inp, Expectation::Production("a type-system definition"))
-    }
-  }
+/// Parses a GraphQLx inline module, `Description? mod Name { ModItem* }`.
+///
+/// A module's items are a type-system document's: `use` items, modules, definitions and
+/// extensions. This is a GraphQLx dialect production with no corresponding GraphQL draft
+/// production.
+pub fn mod_definition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, ModDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let start = inp.here()?;
+  let description = description(inp)?;
+  take_keyword(inp, ContextualKeyword::Mod)?;
+  mod_definition_after_keyword(inp, start, description)
 }
 
-definition_parser!(
-  /// Parses a GraphQLx type-system definition with one optional description.
-  ///
-  /// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition).
-  pub described_type_system_definition,
-  inp,
-  DescribedTypeSystemDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual, expressions],
+/// Parses one GraphQLx type-system definition, told by its first token.
+///
+/// GraphQLx extends named definition positions with generic headers,
+/// qualified paths, and `where` clauses.
+///
+/// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition).
+pub fn type_system_definition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, TypeSystemDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  if let Some(keyword) = peek_keyword(inp)?
+    && let Some(definition) = eat_type_system_definition(inp, keyword, Place::Mixed)?
   {
-    description
-      .then(type_system_definition)
-      .spanned_trimmed()
-      .parse_input(inp)
-      .map(|Spanned {
-        span,
-        data: (description, definition),
-      }| Described::new(span, description, definition))
+    return Ok(definition);
   }
-);
+  Err(unexpected(
+    inp,
+    Expectation::Production("a type-system definition"),
+  ))
+}
 
-definition_parser!(
-  /// Parses a GraphQLx type-system definition or extension with deterministic
-  /// one-token head dispatch.
-  ///
-  /// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition)
-  /// and [Type System Extension specification](https://spec.graphql.org/draft/#TypeSystemExtension).
-  pub type_system_definition_or_extension,
-  inp,
-  TypeSystemDefinitionOrExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual, expressions],
-  {
-    let inline_string_head =
-      |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
-       inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| match token {
-        GraphqlxToken::<'inp, Src>::LitInlineStr(value) => {
-          described_after_string::<Src, Ctx, true>(inp, StringValue::new(span, value.into()))
-            .map(TypeSystemDefinitionOrExtension::Definition)
-        }
-        _ => unreachable!("fused GraphQLx type-system-entry arm received a non-inline string"),
-      };
-    let block_string_head =
-      |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
-       inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| match token {
-        GraphqlxToken::<'inp, Src>::LitBlockStr(value) => {
-          described_after_string::<Src, Ctx, true>(inp, StringValue::new(span, value.into()))
-            .map(TypeSystemDefinitionOrExtension::Definition)
-        }
-        _ => unreachable!("fused GraphQLx type-system-entry arm received a non-block string"),
-      };
-    let identifier_head =
-      |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
-       inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
-        let kind = token.kind();
-        let keyword = keyword_of(&token);
-        match token {
-          GraphqlxToken::<'inp, Src>::Identifier(_) => match keyword {
-            Some(ContextualKeyword::Extend) => {
-              super::extension::type_system_extension_after_extend::<Src, Ctx, true>(
-                inp,
-                span.start(),
-              )
-              .map(TypeSystemDefinitionOrExtension::Extension)
-            }
-            Some(
-              keyword @ (ContextualKeyword::Schema
-              | ContextualKeyword::Directive
-              | ContextualKeyword::Scalar
-              | ContextualKeyword::Type
-              | ContextualKeyword::Interface
-              | ContextualKeyword::Union
-              | ContextualKeyword::Enum
-              | ContextualKeyword::Input),
-            ) => type_system_definition_after_keyword::<Src, Ctx, true>(inp, keyword, span.start())
-              .map(|definition| {
-                let span = *definition.span();
-                TypeSystemDefinitionOrExtension::Definition(Described::new(span, None, definition))
-              }),
-            _ => Err(
-              DialectGraphqlxError::unexpected_token(
-                kind,
-                Expectation::Production("a type-system definition or an extension"),
-                span,
-              )
-              .into(),
-            ),
-          },
-          _ => unreachable!("fused GraphQLx type-system entry arm received a non-identifier token"),
-        }
-      };
-    match (inline_string_head, block_string_head, identifier_head)
-      .fused_dispatch_on_kind(&[
-        SyntacticTokenKind::InlineString,
-        SyntacticTokenKind::BlockString,
-        SyntacticTokenKind::Identifier,
-      ])
-      .try_parse_input(inp)?
-    {
-      ParseAttempt::Accept(entry) => Ok(entry),
-      ParseAttempt::Decline => {
-        expected_definition_phase(inp, Expectation::Production("a type-system definition or an extension"))
+/// Parses a GraphQLx type-system definition with one optional description.
+///
+/// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition).
+pub fn described_type_system_definition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, DescribedTypeSystemDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let start = inp.here()?;
+  let description = description(inp)?;
+  let definition = type_system_definition(inp)?;
+  Ok(Described::new(inp.since(start), description, definition))
+}
+
+/// Parses a GraphQLx type-system definition or extension, told by its first token.
+///
+/// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition)
+/// and [Type System Extension specification](https://spec.graphql.org/draft/#TypeSystemExtension).
+pub fn type_system_definition_or_extension<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, TypeSystemDefinitionOrExtension<C::Slice, SimpleSpan, C::Alloc>, C> {
+  if let Some(Kind::InlineString | Kind::BlockString) = inp.peek()? {
+    return described_type_system_definition(inp).map(TypeSystemDefinitionOrExtension::Definition);
+  }
+  let start = inp.here()?;
+  match peek_keyword(inp)? {
+    Some(ContextualKeyword::Extend) => {
+      inp.take();
+      return type_system_extension_after_extend(inp, start, Place::Mixed)
+        .map(TypeSystemDefinitionOrExtension::Extension);
+    }
+    Some(keyword) => {
+      if let Some(definition) = eat_type_system_definition(inp, keyword, Place::Mixed)? {
+        let definition = Described::new(inp.since(start), None, definition);
+        return Ok(TypeSystemDefinitionOrExtension::Definition(definition));
       }
     }
+    None => {}
   }
-);
+  Err(unexpected(
+    inp,
+    Expectation::Production("a type-system definition or an extension"),
+  ))
+}
 
 /// Parses one GraphQLx type-system document entry — a `use` item, an inline module, a type-system
-/// definition or an extension — by fused head dispatch. Descriptions can only precede modules and
+/// definition or an extension — told by its first token. Descriptions can only precede modules and
 /// definitions, never `use` items or extensions.
 ///
 /// The same entry is a module's item, so a module's body is a run of these. `use` items and
 /// modules are GraphQLx extensions. See the
 /// [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition)
 /// and [Type System Extension specification](https://spec.graphql.org/draft/#TypeSystemExtension).
-pub fn type_system_item<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<TypeSystemItem<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
-{
-  let inline_string_head =
-    |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
-     inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| match token {
-      GraphqlxToken::<'inp, Src>::LitInlineStr(value) => {
-        described_item_after_string::<Src, Ctx, false>(inp, StringValue::new(span, value.into()))
-      }
-      _ => unreachable!("fused GraphQLx type-system-document arm received a non-inline string"),
-    };
-  let block_string_head =
-    |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
-     inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| match token {
-      GraphqlxToken::<'inp, Src>::LitBlockStr(value) => {
-        described_item_after_string::<Src, Ctx, false>(inp, StringValue::new(span, value.into()))
-      }
-      _ => unreachable!("fused GraphQLx type-system-document arm received a non-block string"),
-    };
-  let identifier_head = |Spanned { span, data: token }: Spanned<
-    GraphqlxToken<'inp, Src>,
-    SimpleSpan,
-  >,
-                         inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
-    let kind = token.kind();
-    let keyword = keyword_of(&token);
-    match token {
-      GraphqlxToken::<'inp, Src>::Identifier(_) => match keyword {
-        Some(ContextualKeyword::Use) => {
-          super::super::use_tree::use_definition_after_keyword(inp, span.start())
-            .map(TypeSystemItem::Use)
-        }
-        Some(ContextualKeyword::Mod) => {
-          mod_definition_after_keyword(inp, span.start(), None).map(TypeSystemItem::Mod)
-        }
-        Some(ContextualKeyword::Const) => super::constant::const_item_after_keyword::<
-          Src,
-          Ctx,
-          TypeSystemItem<GraphqlxSlice<'inp, Src>>,
-          false,
-        >(inp, span.start(), None),
-        Some(ContextualKeyword::Extend) => {
-          super::extension::type_system_extension_after_extend::<Src, Ctx, false>(inp, span.start())
-            .map(TypeSystemItem::Extension)
-        }
-        Some(
-          keyword @ (ContextualKeyword::Schema
-          | ContextualKeyword::Directive
-          | ContextualKeyword::Scalar
-          | ContextualKeyword::Type
-          | ContextualKeyword::Interface
-          | ContextualKeyword::Union
-          | ContextualKeyword::Enum
-          | ContextualKeyword::Input),
-        ) => type_system_definition_after_keyword::<Src, Ctx, false>(inp, keyword, span.start())
-          .map(|definition| {
-            let span = *definition.span();
-            TypeSystemItem::Definition(Described::new(span, None, definition))
-          }),
-        _ => Err(
-          DialectGraphqlxError::unexpected_token(
-            kind,
-            Expectation::Production(
-              "a use item, a module, a type-system definition or an extension",
-            ),
-            span,
-          )
-          .into(),
-        ),
-      },
-      _ => unreachable!("fused GraphQLx type-system-document arm received a non-identifier token"),
+#[inline(never)]
+pub fn type_system_item<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, TypeSystemItem<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let start = inp.here()?;
+  let description = description(inp)?;
+  let is_described = description.is_some();
+  match peek_keyword(inp)? {
+    Some(ContextualKeyword::Mod) => {
+      inp.take();
+      return mod_definition_after_keyword(inp, start, description).map(TypeSystemItem::Mod);
     }
-  };
-  match (inline_string_head, block_string_head, identifier_head)
-    .fused_dispatch_on_kind(&[
-      SyntacticTokenKind::InlineString,
-      SyntacticTokenKind::BlockString,
-      SyntacticTokenKind::Identifier,
-    ])
-    .try_parse_input(inp)?
-  {
-    ParseAttempt::Accept(entry) => Ok(entry),
-    ParseAttempt::Decline => expected_definition_phase(
-      inp,
-      Expectation::Production("a use item, a module, a type-system definition or an extension"),
-    ),
+    Some(ContextualKeyword::Const) => {
+      inp.take();
+      return const_after_keyword(inp, start, description, Place::TypeSystem)
+        .map(TypeSystemItem::Const);
+    }
+    Some(ContextualKeyword::Use) if !is_described => {
+      inp.take();
+      return use_definition_after_keyword(inp, start).map(TypeSystemItem::Use);
+    }
+    Some(ContextualKeyword::Extend) if !is_described => {
+      inp.take();
+      return type_system_extension_after_extend(inp, start, Place::TypeSystem)
+        .map(TypeSystemItem::Extension);
+    }
+    Some(keyword) => {
+      if let Some(definition) = eat_type_system_definition(inp, keyword, Place::TypeSystem)? {
+        let definition = Described::new(inp.since(start), description, definition);
+        return Ok(TypeSystemItem::Definition(definition));
+      }
+    }
+    None => {}
   }
+  Err(unexpected(
+    inp,
+    if is_described {
+      Expectation::Production("a type-system definition")
+    } else {
+      ITEM
+    },
+  ))
 }
 
-fn decide_document_head<'inp, Src, Ctx>(
-  mut peeked: Peeked<'_, 'inp, GraphqlxLexer<'inp, Src>, U1>,
-  _: EmitterView<'_, 'inp, GraphqlxLexer<'inp, Src>, Ctx::Emitter, GraphQLx>,
-) -> Result<Action, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-{
-  Ok(match peeked.pop_front() {
-    Some(_) => Action::Continue,
-    None => Action::Stop,
-  })
+/// Parses a nonempty GraphQLx type-system document.
+///
+/// `use` items, inline modules, generic headers, rooted paths, and `where`
+/// clauses are GraphQLx extensions.
+///
+/// See the [GraphQL Document specification](https://spec.graphql.org/draft/#Document).
+pub fn type_system_document<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, TypeSystemDocument<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let start = inp.here()?;
+  let mut items = list(inp);
+  while !inp.is_end()? {
+    make_room(inp, &mut items)?;
+    items.push(type_system_item(inp)?);
+  }
+  if items.is_empty() {
+    refuse_empty_document(inp, ITEM)?;
+  }
+  Ok(TypeSystemDocument::new(inp.since(start), items))
 }
 
-definition_parser!(
-  /// Parses a nonempty GraphQLx type-system document.
-  ///
-  /// `use` items, inline modules, generic headers, rooted paths, and `where`
-  /// clauses are GraphQLx extensions.
-  ///
-  /// See the [GraphQL Document specification](https://spec.graphql.org/draft/#Document).
-  pub type_system_document,
-  inp,
-  TypeSystemDocument<GraphqlxSlice<'inp, Src>>,
-  [contextual, expressions],
-  {
-    let Spanned { span, data: entries } = type_system_item
-      .repeated_while::<_, U1>(decide_document_head::<Src, Ctx>)
-      .collect_with(Vec::new())
-      .map(|entries: Vec<TypeSystemItem<GraphqlxSlice<'inp, Src>>>| entries)
-      .spanned_trimmed()
-      .parse_input(inp)?;
-    if entries.is_empty() {
-      refuse_empty_document(
-        inp,
-        Expectation::Production("a use item, a module, a type-system definition or an extension"),
-      )?;
-    }
-    Ok(TypeSystemDocument::new(span, entries))
-  }
-);
-
-impl_definition_api!(
+graphqlx_api! {
   /// Parses one GraphQLx type-system definition.
   ///
   /// GraphQLx extends named definition positions with generic headers,
   /// qualified paths, and `where` clauses.
   ///
   /// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition).
-  S,
-  TypeSystemDefinition<S>,
-  type_system_definition,
-  [contextual, expressions]
-);
-impl_definition_api!(
+  S in A, TypeSystemDefinition<S, SimpleSpan, A>, type_system_definition;
+
   /// Parses a GraphQLx type-system definition with an optional description.
   ///
   /// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition).
-  S,
-  DescribedTypeSystemDefinition<S>,
-  described_type_system_definition,
-  [contextual, expressions]
-);
-impl_definition_api!(
+  S in A, DescribedTypeSystemDefinition<S, SimpleSpan, A>, described_type_system_definition;
+
   /// Parses a GraphQLx type-system definition or extension.
   ///
   /// See the [GraphQL Type System Definition specification](https://spec.graphql.org/draft/#TypeSystemDefinition)
   /// and [Type System Extension specification](https://spec.graphql.org/draft/#TypeSystemExtension).
-  S,
-  TypeSystemDefinitionOrExtension<S>,
-  type_system_definition_or_extension,
-  [contextual, expressions]
-);
-impl_definition_api!(
+  S in A, TypeSystemDefinitionOrExtension<S, SimpleSpan, A>, type_system_definition_or_extension;
+
   /// Parses a nonempty GraphQLx type-system document.
   ///
   /// `use` items, inline modules, generic headers, rooted paths, and `where`
   /// clauses are GraphQLx extensions.
   ///
   /// See the [GraphQL Document specification](https://spec.graphql.org/draft/#Document).
-  S,
-  TypeSystemDocument<S>,
-  type_system_document,
-  [contextual, expressions]
-);
-impl_definition_api!(
+  S in A, TypeSystemDocument<S, SimpleSpan, A>, type_system_document;
+
   /// Parses one GraphQLx type-system document entry: a `use` item, an inline module, a type-system
   /// definition or an extension.
   ///
   /// `use` items and inline modules are GraphQLx extensions.
   ///
   /// See the [GraphQL Document specification](https://spec.graphql.org/draft/#Document).
-  S,
-  TypeSystemItem<S>,
-  type_system_item,
-  [contextual, expressions]
-);
-impl_definition_api!(
+  S in A, TypeSystemItem<S, SimpleSpan, A>, type_system_item;
+
   /// Parses a GraphQLx inline module, `Description? mod Name { ModItem* }`.
   ///
   /// Inline modules are a GraphQLx extension with no GraphQL counterpart.
-  S,
-  ModDefinition<S>,
-  mod_definition,
-  [contextual, expressions]
-);
+  S in A, ModDefinition<S, SimpleSpan, A>, mod_definition;
+}

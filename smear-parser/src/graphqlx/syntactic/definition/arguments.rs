@@ -2,98 +2,37 @@
 
 use super::*;
 
-fn decide_paren_tail<'inp, Src, Ctx>(
-  mut peeked: Peeked<'_, 'inp, GraphqlxLexer<'inp, Src>, U1>,
-  _: EmitterView<'_, 'inp, GraphqlxLexer<'inp, Src>, Ctx::Emitter, GraphQLx>,
-) -> Result<Action, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-{
-  Ok(match peeked.pop_front() {
-    Some(token) if token.token().is_r_paren() => Action::Stop,
-    Some(_) => Action::Continue,
-    None => Action::Stop,
-  })
+/// Parses a nonempty GraphQLx SDL arguments definition.
+///
+/// See the [GraphQL Arguments Definition specification](https://spec.graphql.org/draft/#ArgumentsDefinition).
+pub fn arguments_definition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, ArgumentsDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let (span, definitions) =
+    nonempty::<C, Paren, _>(inp, Expectation::Name, input_value_definition)?;
+  Ok(ArgumentsDefinition::new(span, definitions))
 }
 
-fn decide_lparen_opener<'inp, Src, Ctx>(
-  mut peeked: Peeked<'_, 'inp, GraphqlxLexer<'inp, Src>, U1>,
-  _: EmitterView<'_, 'inp, GraphqlxLexer<'inp, Src>, Ctx::Emitter, GraphQLx>,
-) -> Result<Action, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-{
-  Ok(match peeked.pop_front() {
-    Some(token) if token.token().is_l_paren() => Action::Continue,
-    _ => Action::Stop,
-  })
+/// The arguments definition at the head, or `None` where no `(` is.
+#[inline]
+pub(super) fn eat_arguments_definition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, Option<ArgumentsDefinition<C::Slice, SimpleSpan, C::Alloc>>, C> {
+  optional(inp, Kind::LParen, arguments_definition)
 }
 
-definition_parser!(
+/// Attempts an SDL arguments definition without consuming when `(` is absent.
+///
+/// See the [GraphQL Arguments Definition specification](https://spec.graphql.org/draft/#ArgumentsDefinition).
+pub fn try_arguments_definition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, ParseAttempt<ArgumentsDefinition<C::Slice, SimpleSpan, C::Alloc>>, C> {
+  eat_arguments_definition(inp).map(ParseAttempt::from)
+}
+
+graphqlx_api! {
   /// Parses a nonempty GraphQLx SDL arguments definition.
   ///
   /// See the [GraphQL Arguments Definition specification](https://spec.graphql.org/draft/#ArgumentsDefinition).
-  pub arguments_definition,
-  inp,
-  ArgumentsDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual, expressions],
-  {
-    let Spanned { span, data } = input_value_definition
-      .repeated_while::<_, U1>(decide_paren_tail::<Src, Ctx>)
-      .delimited_by_parens()
-      .collect_with(Vec::new())
-      .spanned_trimmed()
-      .parse_input(inp)?;
-    if data.is_empty() {
-      refuse_empty_delimited(inp, span, SyntacticTokenKind::RParen, Expectation::Name)?;
-    }
-    Ok(ArgumentsDefinition::new(span, data))
-  }
-);
-
-definition_parser!(
-  /// Attempts an SDL arguments definition without consuming when `(` is absent.
-  ///
-  /// See the [GraphQL Arguments Definition specification](https://spec.graphql.org/draft/#ArgumentsDefinition).
-  pub try_arguments_definition,
-  inp,
-  ParseAttempt<ArgumentsDefinition<GraphqlxSlice<'inp, Src>>>,
-  [contextual, expressions],
-  {
-    arguments_definition
-      .peek_then_try::<_, U1>(decide_lparen_opener::<Src, Ctx>)
-      .try_parse_input(inp)
-  }
-);
-
-impl_definition_api!(
-  /// Parses a nonempty GraphQLx SDL arguments definition.
-  ///
-  /// See the [GraphQL Arguments Definition specification](https://spec.graphql.org/draft/#ArgumentsDefinition).
-  S,
-  ArgumentsDefinition<S>,
-  arguments_definition,
-  [contextual, expressions]
-);
+  S in A, ArgumentsDefinition<S, SimpleSpan, A>, arguments_definition;
+}

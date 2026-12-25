@@ -7,7 +7,7 @@
 //! `parse_directive`/`parse_directives` verdicts for the same inputs.
 
 use smear_lexer::graphql::syntactic::SyntacticTokenKind;
-use tokora::{FatalContext, Parse, Parser, SimpleSpan, utils::Equivalent};
+use tokora::{FatalContext, PResult, SimpleSpan, utils::Equivalent};
 
 use crate::graphql::{
   GraphQL,
@@ -17,7 +17,7 @@ use crate::graphql::{
     Directives as AstDirectives,
   },
   error::{ErrorData, Expectation, GraphqlErrors},
-  syntactic::{GraphqlInput, GraphqlLexer},
+  syntactic::{self, GraphqlInput, GraphqlLexer},
 };
 
 /// The fatal context a `str`-sourced parse runs under.
@@ -28,35 +28,26 @@ type SliceCtx<'inp> =
 
 /// Drives `f` over a `str` source under `Fatal<GraphqlErrors<&str>>`.
 fn drive_str<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, str, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp str>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, StrCtx<'inp>>) -> PResult<'inp, O, StrCtx<'inp>>,
   input: &'inp str,
 ) -> Result<O, GraphqlErrors<&'inp str>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, str>, O, GraphqlErrors<&'inp str>, _, GraphQL>(f)
-    .parse_str(input)
+  syntactic::parse::<str, O>(f, input)
 }
 
 /// Drives `f` over a `[u8]` source under `Fatal<GraphqlErrors<&[u8]>>`.
 fn drive_slice<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp [u8],
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(f)
-    .parse_slice(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 #[cfg(feature = "bytes_1")]
 fn drive_bytes<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut GraphqlInput<'inp, 'c, [u8], SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  f: impl FnOnce(&mut GraphqlInput<'inp, SliceCtx<'inp>>) -> PResult<'inp, O, SliceCtx<'inp>>,
   input: &'inp ::bytes_1::Bytes,
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser::<'inp, GraphqlLexer<'inp, [u8]>, O, GraphqlErrors<&'inp [u8]>, _, GraphQL>(f)
-    .parse_bytes(input)
+  syntactic::parse::<[u8], O>(f, input)
 }
 
 /// Runs `parser` over `src` as `str`, `[u8]`, and (behind the feature) `Bytes`,
@@ -145,6 +136,7 @@ fn directive_phase_diagnostics_are_typed_and_leave_wrong_tokens() {
       |inp| {
         let error = Directive::<_>::graphql(inp)
           .expect_err("malformed directive should fail")
+          .into_error()
           .into_iter()
           .next()
           .expect("malformed directive should emit an error");
@@ -154,7 +146,7 @@ fn directive_phase_diagnostics_are_typed_and_leave_wrong_tokens() {
             if unexpected.expected() == &expected && unexpected.found() == Some(&found)
         );
         let leftover_kind = inp.next()?.map(|token| token.data().kind());
-        Ok::<_, GraphqlErrors<&str>>((diagnostic_matches, leftover_kind))
+        Ok((diagnostic_matches, leftover_kind))
       },
       src,
     )
@@ -220,7 +212,7 @@ fn directives_absent_is_empty_zero_width_and_non_consuming() {
     |inp| {
       let ds = Directives::<_>::graphql(inp)?;
       let leftover = crate::combinator::ident(inp)?;
-      Ok::<_, GraphqlErrors<&str>>(
+      Ok(
         ds.directives().is_empty()
           && *ds.span() == SimpleSpan::new(0, 0)
           && *leftover.source_ref() == "x",

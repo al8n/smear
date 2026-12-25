@@ -113,7 +113,7 @@ smear-parser = { workspace = true, features = ["graphql", "bytes_1"] }
 # the tier that gives `packvec` its heap storage.
 bytes_1 = { workspace = true }
 hipstr_0_8 = { package = "hipstr", version = "0.8", default-features = false }
-packvec_0_1 = { workspace = true, features = ["alloc"] }
+packvec_0_2 = { workspace = true, features = ["alloc"] }
 
 [lints]
 workspace = true

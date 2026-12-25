@@ -1,8 +1,13 @@
-use smear_lexer::graphql::{
-  error::{DecimalError, LexerErrorData},
-  syntactic::{SyntacticLexer, SyntacticToken},
+use std::alloc::Global;
+
+use smear_lexer::{
+  Tokens,
+  graphql::{
+    error::{DecimalError, LexerErrorData},
+    syntactic::{SyntacticLexer, SyntacticToken},
+  },
 };
-use tokora::Lexer;
+use tokora::lexer::Lexed;
 
 use super::{
   Materialized, MaterializedInt, Numbers, OutOfRange, OutOfRangeInt, is_int_literal, overflows,
@@ -140,8 +145,8 @@ const TABLE: &[Row] = &[
 /// The shape conjunct answers only yes-or-no, so this is how a test says which grammar rule did
 /// the refusing — the difference between "the lexer said no" and "the lexer said `LeadingZeros`".
 fn lexer_refuses_for_leading_zeros(literal: &str) -> bool {
-  let mut lexer = SyntacticLexer::<'_, [u8]>::new(literal.as_bytes());
-  let Some(Err(errors)) = lexer.lex() else {
+  let mut tokens = Tokens::<SyntacticLexer<'_, [u8]>>::new(literal.as_bytes());
+  let Some(Lexed::Error(errors)) = tokens.next().map(|item| item.data) else {
     return false;
   };
   matches!(
@@ -283,7 +288,7 @@ fn f64_reads_an_exponent_past_what_core_reads() {
 /// leaf failed, because the two report as different variants.
 #[test]
 fn failure_returns_the_slice_and_which_leaf_it_came_from() {
-  let int = <Materialized<i64> as Numbers<&str>>::int("99999999999999999999999999");
+  let int = <Materialized<i64> as Numbers<&str, Global>>::int("99999999999999999999999999");
   assert!(matches!(
     int,
     Err(OutOfRange::Int(OutOfRangeInt {
@@ -292,12 +297,15 @@ fn failure_returns_the_slice_and_which_leaf_it_came_from() {
     }))
   ));
 
-  let float = <Materialized<i64> as Numbers<&str>>::float("1e400");
+  let float = <Materialized<i64> as Numbers<&str, Global>>::float("1e400");
   assert!(matches!(float, Err(OutOfRange::Float("1e400"))));
 
-  assert_eq!(<Materialized<i64> as Numbers<&str>>::int("7").ok(), Some(7));
   assert_eq!(
-    <Materialized<i64> as Numbers<&str>>::float("7.5").ok(),
+    <Materialized<i64> as Numbers<&str, Global>>::int("7").ok(),
+    Some(7)
+  );
+  assert_eq!(
+    <Materialized<i64> as Numbers<&str, Global>>::float("7.5").ok(),
     Some(7.5)
   );
 }
@@ -378,7 +386,7 @@ fn i32_is_i64_narrowed_on_every_boundary() {
 /// moves every row here for that width and leaves the other width's alone.
 #[test]
 fn each_instantiation_names_its_own_width() {
-  let past_i32 = <Materialized<i32> as Numbers<&str>>::int("2147483648");
+  let past_i32 = <Materialized<i32> as Numbers<&str, Global>>::int("2147483648");
   assert!(matches!(
     past_i32,
     Err(OutOfRange::Int(OutOfRangeInt {
@@ -387,13 +395,13 @@ fn each_instantiation_names_its_own_width() {
     }))
   ));
   assert_eq!(
-    <Materialized<i64> as Numbers<&str>>::int("2147483648").ok(),
+    <Materialized<i64> as Numbers<&str, Global>>::int("2147483648").ok(),
     Some(2_147_483_648_i64),
     "the permissive width must accept the literal the specified one refuses",
   );
 
-  let past_i64_at_32 = <Materialized<i32> as Numbers<&str>>::int("9223372036854775808");
-  let past_i64_at_64 = <Materialized<i64> as Numbers<&str>>::int("9223372036854775808");
+  let past_i64_at_32 = <Materialized<i32> as Numbers<&str, Global>>::int("9223372036854775808");
+  let past_i64_at_64 = <Materialized<i64> as Numbers<&str, Global>>::int("9223372036854775808");
   assert!(matches!(
     past_i64_at_32,
     Err(OutOfRange::Int(OutOfRangeInt {
@@ -538,9 +546,9 @@ fn an_in_range_leading_zeroed_literal_is_refused_for_shape_and_not_for_range() {
 /// **equal**, which is what a necessary condition promises — it refuses early only what the
 /// lexer refuses anyway.
 fn lexer_alone_calls_it_an_int_literal(bytes: &[u8]) -> bool {
-  let mut lexer = SyntacticLexer::<'_, [u8]>::new(bytes);
-  match lexer.lex() {
-    Some(Ok(SyntacticToken::LitInt(literal))) => literal.len() == bytes.len(),
+  let mut tokens = Tokens::<SyntacticLexer<'_, [u8]>>::new(bytes);
+  match tokens.next().map(|item| item.data) {
+    Some(Lexed::Token(SyntacticToken::LitInt(literal))) => literal.len() == bytes.len(),
     _ => false,
   }
 }
@@ -775,8 +783,10 @@ fn the_float_leaf_takes_no_width() {
   ));
 
   // The markers reach that one function, which is the half a caller sees.
-  let at_i32: Result<f64, OutOfRange<&str>> = <Materialized<i32> as Numbers<&str>>::float("7.5");
-  let at_i64: Result<f64, OutOfRange<&str>> = <Materialized<i64> as Numbers<&str>>::float("7.5");
+  let at_i32: Result<f64, OutOfRange<&str>> =
+    <Materialized<i32> as Numbers<&str, Global>>::float("7.5");
+  let at_i64: Result<f64, OutOfRange<&str>> =
+    <Materialized<i64> as Numbers<&str, Global>>::float("7.5");
   assert_eq!(at_i32.ok(), Some(7.5));
   assert_eq!(at_i64.ok(), Some(7.5));
 }

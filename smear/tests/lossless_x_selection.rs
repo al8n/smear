@@ -578,7 +578,7 @@ fn an_empty_variables_definition_reports() {
 /// `fragment <T> F<U> on X { f }` has **two** generic lists and they are two node kinds.
 ///
 /// The implementation generics are parsed *before* the name
-/// (`graphqlx/syntactic/executable/mod.rs:535-536`); the name's own generics are parsed inside
+/// (`graphqlx/syntactic/executable/mod.rs`); the name's own generics are parsed inside
 /// [`ExecutableDefinitionName`]. Parsing them in the other order still consumes the same tokens
 /// and still re-prints the same text — the pre-order is the only thing that sees the swap.
 #[test]

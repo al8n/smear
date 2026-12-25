@@ -32,18 +32,18 @@
 //!   not have that feature*.
 //!
 //! One caveat on the second direction, found while proving it. Four of the seventeen features —
-//! `bytes_1`, `bstr_1`, `hipstr_0_8` and `packvec_0_1` — share a name with an OPTIONAL
+//! `bytes_1`, `bstr_1`, `hipstr_0_8` and `packvec_0_2` — share a name with an OPTIONAL
 //! DEPENDENCY, so deleting the explicit `[features]` line does not remove the
 //! name: cargo falls back to the implicit feature an optional dependency creates, resolution
 //! succeeds, and only the `tokora/<backing>` half is silently lost. Those four still red here — the
-//! probe below needs the surface that half enables, so deleting `packvec_0_1 = [...]` broke
+//! probe below needs the surface that half enables, so deleting `packvec_0_2 = [...]` broke
 //! compilation of [`packvec_source`] — but they red as a compile error rather than as a
 //! resolution error, and they red BECAUSE a probe names the surface. That is the case for writing
 //! probes rather than trusting the dependency edge alone.
 //!
 //! [#81]: https://github.com/al8n/smear/issues/81
 
-use smear::lexer::tokora::{Lexer as _, Parse as _, Parser};
+use smear::{lexer::Tokens, parser::graphql::syntactic as graphql_syntactic};
 
 /// `std` — the OS tier. Off, the crate is `no_std` and `thiserror` builds without its `std`
 /// feature, so the crate's `#[derive(thiserror::Error)]` types lose their
@@ -59,22 +59,12 @@ pub fn std_tier() -> &'static str {
 
 /// `graphql` — the GraphQL dialect in the lexer: a syntactic lex driven to exhaustion.
 pub fn graphql_lexer(src: &str) -> usize {
-  let mut lexer = smear::lexer::graphql::syntactic::SyntacticLexer::<str>::new(src);
-  let mut tokens = 0usize;
-  while lexer.lex().is_some() {
-    tokens += 1;
-  }
-  tokens
+  Tokens::<smear::lexer::graphql::syntactic::SyntacticLexer<'_>>::new(src).count()
 }
 
 /// `graphqlx` — the GraphQLx dialect in the lexer: the extended token set, over the same driver.
 pub fn graphqlx_lexer(src: &str) -> usize {
-  let mut lexer = smear::lexer::graphqlx::syntactic::SyntacticLexer::<str>::new(src);
-  let mut tokens = 0usize;
-  while lexer.lex().is_some() {
-    tokens += 1;
-  }
-  tokens
+  Tokens::<smear::lexer::graphqlx::syntactic::SyntacticLexer<'_>>::new(src).count()
 }
 
 /// `parser` — the parser tower: a GraphQL executable document, parsed to an AST.
@@ -88,18 +78,9 @@ pub fn graphql_parser(
   smear::parser::graphql::ast::ExecutableDocument<&str>,
   smear::parser::graphql::error::GraphqlErrors<&str>,
 > {
-  use smear::parser::graphql::{
-    GraphQL, ast::ExecutableDocument, error::GraphqlErrors, syntactic::GraphqlLexer,
-  };
+  use smear::parser::graphql::{ast::ExecutableDocument, syntactic as graphql_syntactic};
 
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(ExecutableDocument::<&str>::graphql)
-  .parse_str(src)
+  graphql_syntactic::parse(ExecutableDocument::<&str>::graphql, src)
 }
 
 /// `ErrorData`'s 12 variants, named from outside the crate, plus the wildcard arm
@@ -122,7 +103,7 @@ pub fn graphql_parser(
 ///
 /// # What is left, and the two halves it is in
 ///
-/// - **Complete.** All 12 of the enum's variants are named below, so a dependent can reach each
+/// - **Complete.** All 13 of the enum's variants are named below, so a dependent can reach each
 ///   of them by name and a path that stops resolving still fails here. The arm the attribute
 ///   forces returns `None` instead of a tag, so a variant nobody listed is a *reported* failure
 ///   rather than a quiet fall-through into some neighbour's answer. `NestingLimitExceeded` and
@@ -170,6 +151,7 @@ pub fn error_data_variant_tag(
     ErrorData::TerminalEndOfInput => "TerminalEndOfInput",
     ErrorData::NestingLimitExceeded => "NestingLimitExceeded",
     ErrorData::TokenBudgetExhausted => "TokenBudgetExhausted",
+    ErrorData::OutOfMemory => "OutOfMemory",
     ErrorData::Other(_) => "Other",
     // The arm `#[non_exhaustive]` requires, and it must stay a `return None`. A tag here would
     // answer for a variant nobody read, on this arm's authority, and leave the run green while
@@ -195,7 +177,7 @@ pub fn error_data_variant_tag(
 pub fn error_data_variant_samples() -> [(
   &'static str,
   smear::parser::graphql::error::GraphqlError<&'static str>,
-); 12] {
+); 13] {
   use smear::{
     lexer::{
       graphql::{
@@ -252,6 +234,7 @@ pub fn error_data_variant_samples() -> [(
       "TokenBudgetExhausted",
       GraphqlError::token_budget_exhausted(span),
     ),
+    ("OutOfMemory", GraphqlError::out_of_memory(span)),
     // Not a constructor: the lexer-batch conversion is `Lexical`'s one producer, and it keeps a
     // non-empty batch's first kind.
     (
@@ -285,14 +268,9 @@ pub fn graphqlx_parser(
   smear::parser::graphqlx::ast::Document<&str>,
   smear::parser::graphqlx::error::GraphqlxErrors<&str>,
 > {
-  use smear::parser::graphqlx::{
-    GraphQLx, ast::Document, error::GraphqlxErrors, syntactic::GraphqlxLexer,
-  };
+  use smear::parser::graphqlx::{ast::Document, syntactic};
 
-  Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
-    Document::<&str>::graphqlx,
-  )
-  .parse_str(src)
+  syntactic::parse(Document::<&str>::graphqlx, src)
 }
 
 /// `analysis` — the GraphQLx analyzer: a one-file package analyzed, and its file's text read back
@@ -326,19 +304,9 @@ pub fn graphqlx_analysis(src: &str) -> (bool, usize, Option<String>) {
 pub fn graphql_schema(
   sdl: &str,
 ) -> Result<smear::validator::Schema, smear::validator::SchemaErrors> {
-  use smear::parser::graphql::{
-    GraphQL, ast::TypeSystemDocument, error::GraphqlErrors, syntactic::GraphqlLexer,
-  };
-
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(smear::parser::graphql::syntactic::type_system_document)
-  .parse_str(sdl)
-  .expect("the probe's SDL parses");
+  let document =
+    graphql_syntactic::parse(smear::parser::graphql::syntactic::type_system_document, sdl)
+      .expect("the probe's SDL parses");
 
   smear::validator::Schema::build(&document)
 }
@@ -387,10 +355,10 @@ pub fn validator_source_lattice() {
 
   // Refcounted tier: slices own, so a diagnostic may escape the call that produced it.
   assert_lattice_member::<bytes_1::Bytes>();
-  assert_lattice_member::<packvec_0_1::Vec<u8>>();
-  assert_lattice_member::<packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>>();
-  assert_lattice_member::<packvec_0_1::Utf8Bytes>();
-  assert_lattice_member::<packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>>();
+  assert_lattice_member::<packvec_0_2::Vec<u8>>();
+  assert_lattice_member::<packvec_0_2::Vec<u8, packvec_0_2::typenum::U0>>();
+  assert_lattice_member::<packvec_0_2::Utf8Bytes>();
+  assert_lattice_member::<packvec_0_2::Utf8Vec<packvec_0_2::typenum::U0>>();
 
   // Three-way tier: inline, borrowed, or shared, decided at runtime but pinned by `'h`.
   assert_lattice_member::<hipstr_0_8::HipStr<'static>>();
@@ -421,25 +389,13 @@ pub fn graphql_introspection(
 /// this function owns no diagnostic storage and neither does `smear`.
 pub fn graphql_validate(sdl: &str, query: &str) -> u32 {
   use smear::{
-    parser::graphql::{
-      GraphQL,
-      ast::ExecutableDocument,
-      error::GraphqlErrors,
-      syntactic::{GraphqlLexer, executable_document},
-    },
+    parser::graphql::syntactic::executable_document,
     validator::{Budget, Count, Scratch, validate_executable},
   };
 
   let schema = graphql_schema(sdl).expect("the probe's SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(query)
-  .expect("the probe's query parses");
+  let document =
+    graphql_syntactic::parse(executable_document, query).expect("the probe's query parses");
 
   let mut scratch = Scratch::new();
   let mut sink = Count::new();
@@ -498,10 +454,10 @@ pub fn validator_executable_source_lattice() {
 
   // Refcounted tier: a diagnostic may escape, and cloning its subject is a refcount bump.
   assert_lattice_member::<bytes_1::Bytes>();
-  assert_lattice_member::<packvec_0_1::Vec<u8>>();
-  assert_lattice_member::<packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>>();
-  assert_lattice_member::<packvec_0_1::Utf8Bytes>();
-  assert_lattice_member::<packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>>();
+  assert_lattice_member::<packvec_0_2::Vec<u8>>();
+  assert_lattice_member::<packvec_0_2::Vec<u8, packvec_0_2::typenum::U0>>();
+  assert_lattice_member::<packvec_0_2::Utf8Bytes>();
+  assert_lattice_member::<packvec_0_2::Utf8Vec<packvec_0_2::typenum::U0>>();
 
   // Three-way tier: inline, borrowed, or shared, decided at runtime but pinned by `'h`.
   assert_lattice_member::<hipstr_0_8::HipStr<'static>>();
@@ -519,12 +475,7 @@ pub fn validator_executable_source_lattice() {
 /// Returns the resolved leaf and how many field errors the response carried.
 pub fn graphql_execute(sdl: &str, query: &str, value: Option<&str>) -> (Option<String>, usize) {
   use smear::{
-    parser::graphql::{
-      GraphQL,
-      ast::ExecutableDocument,
-      error::GraphqlErrors,
-      syntactic::{GraphqlLexer, executable_document},
-    },
+    parser::graphql::syntactic::executable_document,
     proto::{Executor, Leaf, Node, Values},
   };
 
@@ -564,15 +515,8 @@ pub fn graphql_execute(sdl: &str, query: &str, value: Option<&str>) -> (Option<S
   }
 
   let schema = graphql_schema(sdl).expect("the probe's SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(query)
-  .expect("the probe's query parses");
+  let document =
+    graphql_syntactic::parse(executable_document, query).expect("the probe's query parses");
 
   let mut driver = Driver;
   let mut executor = Executor::new(&schema, &document);
@@ -738,20 +682,13 @@ macro_rules! smoke_int {
 
       fn materialized_numbers(src: &str) -> Option<($payload, f64)> {
         use smear::parser::graphql::{
-          GraphQL,
-          ast::materialized::InputValue,
-          error::GraphqlErrors,
-          syntactic::{GraphqlLexer, value::materialized},
+          ast::materialized::InputValue, syntactic::value::materialized,
         };
 
-        let parsed: InputValue<&str, $payload> = Parser::with_parser::<
-          GraphqlLexer<'_, str>,
+        let parsed: InputValue<&str, $payload> = graphql_syntactic::parse::<
+          str,
           InputValue<&str, $payload>,
-          GraphqlErrors<&str>,
-          _,
-          GraphQL,
-        >(materialized::value::<_, _, $payload>)
-        .parse_str(src)
+        >(materialized::value::<_, $payload>, src)
         .ok()?;
 
         match parsed {
@@ -769,21 +706,14 @@ macro_rules! smoke_int {
         literal: &str,
       ) -> Result<bool, Option<smear::parser::graphql::error::IntWidth>> {
         use smear::parser::graphql::{
-          GraphQL,
-          ast::IntValue,
-          error::GraphqlErrors,
-          syntactic::{GraphqlLexer, value::materialized},
+          ast::IntValue, error::GraphqlErrors, syntactic::value::materialized,
         };
 
         let parsed: Result<IntValue<$payload>, GraphqlErrors<&str>> =
-          Parser::with_parser::<
-            GraphqlLexer<'_, str>,
-            IntValue<$payload>,
-            GraphqlErrors<&str>,
-            _,
-            GraphQL,
-          >(materialized::int_value::<_, _, $payload>)
-          .parse_str(literal);
+          graphql_syntactic::parse::<str, IntValue<$payload>>(
+            materialized::int_value::<_, $payload>,
+            literal,
+          );
 
         match parsed {
           Ok(_) => Ok(true),
@@ -796,23 +726,14 @@ macro_rules! smoke_int {
       ) -> Result<bool, Option<smear::parser::graphql::error::IntWidth>> {
         use smear::{
           lexer::tokora::ParseAttempt,
-          parser::graphql::{
-            GraphQL,
-            ast::IntValue,
-            error::GraphqlErrors,
-            syntactic::{GraphqlLexer, value::materialized},
-          },
+          parser::graphql::{ast::IntValue, error::GraphqlErrors, syntactic::value::materialized},
         };
 
         let parsed: Result<ParseAttempt<IntValue<$payload>>, GraphqlErrors<&str>> =
-          Parser::with_parser::<
-            GraphqlLexer<'_, str>,
-            ParseAttempt<IntValue<$payload>>,
-            GraphqlErrors<&str>,
-            _,
-            GraphQL,
-          >(materialized::try_int_value::<_, _, $payload>)
-          .parse_str(literal);
+          graphql_syntactic::parse::<str, ParseAttempt<IntValue<$payload>>>(
+            materialized::try_int_value::<_, $payload>,
+            literal,
+          );
 
         match parsed {
           Ok(ParseAttempt::Accept(_)) => Ok(true),
@@ -825,21 +746,14 @@ macro_rules! smoke_int {
         literal: &str,
       ) -> Result<bool, Option<smear::parser::graphql::error::IntWidth>> {
         use smear::parser::graphql::{
-          GraphQL,
-          ast::materialized::InputValue,
-          error::GraphqlErrors,
-          syntactic::{GraphqlLexer, value::materialized},
+          ast::materialized::InputValue, error::GraphqlErrors, syntactic::value::materialized,
         };
 
         let parsed: Result<InputValue<&str, $payload>, GraphqlErrors<&str>> =
-          Parser::with_parser::<
-            GraphqlLexer<'_, str>,
-            InputValue<&str, $payload>,
-            GraphqlErrors<&str>,
-            _,
-            GraphQL,
-          >(materialized::value::<_, _, $payload>)
-          .parse_str(literal);
+          graphql_syntactic::parse::<str, InputValue<&str, $payload>>(
+            materialized::value::<_, $payload>,
+            literal,
+          );
 
         match parsed {
           Ok(InputValue::Int(_)) => Ok(true),
@@ -1023,21 +937,13 @@ where
   I: SmokeInt,
 {
   use smear::parser::graphql::{
-    GraphQL,
     ast::IntValue,
     error::{GraphqlErrors, IntOverflow},
-    syntactic::GraphqlLexer,
   };
 
   let slice = {
-    let parsed: Result<IntValue<&str>, GraphqlErrors<&str>> = Parser::with_parser::<
-      GraphqlLexer<'_, str>,
-      IntValue<&str>,
-      GraphqlErrors<&str>,
-      _,
-      GraphQL,
-    >(IntValue::<&str>::graphql)
-    .parse_str(literal);
+    let parsed: Result<IntValue<&str>, GraphqlErrors<&str>> =
+      graphql_syntactic::parse(IntValue::<&str>::graphql, literal);
 
     match parsed {
       // It converted nothing, so all it has said is that these bytes are an `IntValue` — which
@@ -1133,7 +1039,7 @@ pub mod value_variant_namespace {
 /// | 2 | variant namespace — `use Enum::{V}` and `use Enum::*` | [`value_variant_namespace`] |
 /// | 3 | arity | `arities` |
 /// | 4 | parameter positions | the twelve element-type pins |
-/// | 5 | inference at variant construction | the six `let`s, unannotated where a variant names the parameter |
+/// | 5 | inference at variant construction | the six `let`s, each with the type that names its parameters |
 /// | 6 | qualified patterns, exhaustive with no wildcard | `exhaustive` |
 /// | 7 | not `#[non_exhaustive]` — an out-of-crate exhaustive match compiles | `exhaustive` |
 /// | 8 | derive output — `Debug`, `Clone`, `PartialEq`, `IsVariant`, `Unwrap`, `TryUnwrap` | `derives` |
@@ -1161,22 +1067,24 @@ pub mod value_variant_namespace {
 /// row 3 is about arity, which changed; row 4 is about *positions*, and inserting `I` ahead of
 /// `Container` is precisely the reinterpretation an earlier draft of this axis committed on
 /// `ast::InputValue` and this probe caught. So the eight container pins below are written at both
-/// widths, and each names `Container` in the argument slot it has always been in — if `I` were
-/// ever given a default, `List<S, Own<…>>` would bind `Own<…>` to the payload and these lines
-/// would stop compiling, which is the check standing in for a defaulted parameter's silence.
+/// widths, and each names `Container` behind the allocator — if `I` were ever given a default,
+/// `List<S, Global, Own<…>>` would bind `Global` to the payload and these lines would stop
+/// compiling, which is the check standing in for a defaulted parameter's silence.
+///
+/// **The trees took the allocator of their containers after that,** in front of `Container`, whose
+/// default lies in it. It has a default itself, so a type that names neither is the one it was. Two
+/// things are not: `List<S, Own<…>>` is refused, because `Own<…>` is no allocator, and a variant that
+/// is built where nothing says its type has to be given one.
 /// Rows 1, 2 and 6–12 do not depend on `I` beyond needing it named, and are crossed with it where
 /// that is free.
 pub fn value_parameters_are_source_compatible(src: &str) -> (usize, usize) {
+  use std::alloc::Global;
+
   use smear::{
     lexer::tokora::SimpleSpan,
-    parser::graphql::{
-      GraphQL,
-      ast::{
-        ConstInputValue, ConstList, ConstObject, ConstObjectField, DefaultInputValue, InputValue,
-        List, Object, ObjectField, StringValue, materialized,
-      },
-      error::GraphqlErrors,
-      syntactic::GraphqlLexer,
+    parser::graphql::ast::{
+      ConstInputValue, ConstList, ConstObject, ConstObjectField, DefaultInputValue, InputValue,
+      List, Object, ObjectField, StringValue, materialized,
     },
   };
 
@@ -1226,27 +1134,22 @@ pub fn value_parameters_are_source_compatible(src: &str) -> (usize, usize) {
   arities::<&str, i32>(None, None);
   arities::<&str, i64>(None, None);
 
-  // ── Inference: a variant built with no annotation, once per enum per alias set ────────────
-  let parsed_string = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    StringValue<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(StringValue::<&str>::graphql)
-  .parse_str(src)
-  .expect("the probe's source is a string literal");
+  // ── Inference: a variant built where nothing but the annotation names the allocator ───────
+  let parsed_string = graphql_syntactic::parse(StringValue::<&str>::graphql, src)
+    .expect("the probe's source is a string literal");
 
   let mut constructions = 0usize;
 
-  let value = InputValue::String(parsed_string.clone());
+  // `String` mentions no allocator, and a default is no answer to inference: so the type says it, in
+  // the word that it always took.
+  let value: InputValue<&str> = InputValue::String(parsed_string.clone());
   constructions += usize::from(value.is_string());
 
-  let const_value = ConstInputValue::String(parsed_string.clone());
+  let const_value: ConstInputValue<&str> = ConstInputValue::String(parsed_string.clone());
   constructions += usize::from(const_value.is_string());
 
-  // At the materialised tree, `String` mentions neither parameter, so both come from inference:
-  // `S` from the argument and `I` from the annotation these two carry. That is the honest shape —
+  // At the materialised tree, `String` mentions no width either: `S` comes from the argument, and
+  // `I` from the annotation these carry. That is the honest shape —
   // a variant that names no payload cannot infer a payload — and it is what a defaulted `I` would
   // have hidden.
   let materialized_value: materialized::InputValue<&str, i64> =
@@ -1265,45 +1168,48 @@ pub fn value_parameters_are_source_compatible(src: &str) -> (usize, usize) {
     materialized::ConstInputValue::String(parsed_string);
   constructions += usize::from(materialized_const_value_32.is_string());
 
-  // ── Position: `Container` is the second argument, on both sides ───────────────────────────
+  // ── Position: `Container` stands behind the allocator, on both sides ──────────────────────
   let span = SimpleSpan::new(0, 0);
   let mut positions = 0usize;
 
-  let list = List::<&str, Own<InputValue<&str>>>::new(span, Own(Vec::new()));
+  let list = List::<&str, Global, Own<InputValue<&str>>>::new(span, Own(Vec::new()));
   let _: &[InputValue<&str>] = list.values();
   positions += 1;
 
-  let object = Object::<&str, Own<ObjectField<&str>>>::new(span, Own(Vec::new()));
+  let object = Object::<&str, Global, Own<ObjectField<&str>>>::new(span, Own(Vec::new()));
   let _: &[ObjectField<&str>] = object.fields();
   positions += 1;
 
-  let const_list = ConstList::<&str, Own<ConstInputValue<&str>>>::new(span, Own(Vec::new()));
+  let const_list =
+    ConstList::<&str, Global, Own<ConstInputValue<&str>>>::new(span, Own(Vec::new()));
   let _: &[ConstInputValue<&str>] = const_list.values();
   positions += 1;
 
-  let const_object = ConstObject::<&str, Own<ConstObjectField<&str>>>::new(span, Own(Vec::new()));
+  let const_object =
+    ConstObject::<&str, Global, Own<ConstObjectField<&str>>>::new(span, Own(Vec::new()));
   let _: &[ConstObjectField<&str>] = const_object.fields();
   positions += 1;
 
-  // `Container` is the argument AFTER the width on the materialised aliases, and these four are
-  // written at both widths because that is where a positional mistake shows. `Own<…>` in the
-  // third slot is only `Own<…>` while `I` is named in the second; a defaulted `I` would bind it
-  // to the payload instead, which is the silent reinterpretation this probe exists to refuse.
+  // The width stands before both on the materialised aliases, and these four are written at both
+  // widths because that is where a positional mistake shows. `Global` in the third slot is only the
+  // allocator while `I` is named in the second; a defaulted `I` would bind it to the payload instead,
+  // which is the silent reinterpretation this probe exists to refuse.
   fn materialized_positions<I>(span: SimpleSpan) -> usize {
-    let list = materialized::List::<&str, I, Own<materialized::InputValue<&str, I>>>::new(
+    let list = materialized::List::<&str, I, Global, Own<materialized::InputValue<&str, I>>>::new(
       span,
       Own(Vec::new()),
     );
     let _: &[materialized::InputValue<&str, I>] = list.values();
 
-    let object = materialized::Object::<&str, I, Own<materialized::ObjectField<&str, I>>>::new(
-      span,
-      Own(Vec::new()),
-    );
+    let object =
+      materialized::Object::<&str, I, Global, Own<materialized::ObjectField<&str, I>>>::new(
+        span,
+        Own(Vec::new()),
+      );
     let _: &[materialized::ObjectField<&str, I>] = object.fields();
 
     let const_list =
-      materialized::ConstList::<&str, I, Own<materialized::ConstInputValue<&str, I>>>::new(
+      materialized::ConstList::<&str, I, Global, Own<materialized::ConstInputValue<&str, I>>>::new(
         span,
         Own(Vec::new()),
       );
@@ -1312,6 +1218,7 @@ pub fn value_parameters_are_source_compatible(src: &str) -> (usize, usize) {
     let const_object = materialized::ConstObject::<
       &str,
       I,
+      Global,
       Own<materialized::ConstObjectField<&str, I>>,
     >::new(span, Own(Vec::new()));
     let _: &[materialized::ConstObjectField<&str, I>] = const_object.fields();
@@ -1444,9 +1351,9 @@ pub fn hipstr_source() -> Option<smear::lexer::graphql::ContextualKeyword> {
   keyword_of(hipstr_0_8::HipStr::from("subscription"))
 }
 
-/// `packvec_0_1` — a `packvec::Vec<u8>`-backed source.
+/// `packvec_0_2` — a `packvec::Vec<u8>`-backed source.
 pub fn packvec_source() -> Option<smear::lexer::graphql::ContextualKeyword> {
-  keyword_of(packvec_0_1::Vec::<u8, packvec_0_1::DefaultSize>::copy_from_slice(b"fragment"))
+  keyword_of(packvec_0_2::Vec::<u8, packvec_0_2::DefaultSize>::copy_from_slice(b"fragment"))
 }
 
 /// Classify an identifier held in whatever source type `S` is.
@@ -1474,9 +1381,9 @@ where
 /// The `same_type` binding is the assertion: it only compiles if the alias resolves to the very
 /// type `smear::lexer` names, rather than to some parallel re-export.
 pub fn nested_lexer_alias(src: &str) -> usize {
-  let via_alias = smear::parser::lexer::graphql::syntactic::SyntacticLexer::<str>::new(src);
-  let same_type: smear::lexer::graphql::syntactic::SyntacticLexer<'_, str> = via_alias;
-  same_type.span().len()
+  let via_alias = Tokens::<smear::parser::lexer::graphql::syntactic::SyntacticLexer<'_>>::new(src);
+  let same_type: Tokens<'_, smear::lexer::graphql::syntactic::SyntacticLexer<'_>> = via_alias;
+  same_type.count()
 }
 
 /// `smear::lexer::tokora` — the nested `tokora` re-export, an existing public path.

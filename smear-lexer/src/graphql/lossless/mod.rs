@@ -14,13 +14,8 @@ mod token;
 
 /// The lexer type for lossless GraphQL tokenization.
 ///
-/// [`crate::LosslessLexer`] at this dialect's vocabulary. It is a newtype over
-/// [`tokora::lexer::LogosLexer`] rather than the alias for it this used to be, because that
-/// alias also published `into_inner`, `inner` and `inner_mut` — and the raw `logos::Lexer`
-/// they hand back runs neither the post-scan check that enforces
-/// [`LosslessLimits::max_tokens`](crate::limits::LosslessLimits::max_tokens) nor the latch
-/// that stops the scan after it trips. See [`crate::LosslessLexer`] for the measurement and
-/// for why a latch inside the state cannot replace this.
+/// [`crate::LosslessLexer`] at this dialect's vocabulary. [`Tokens`](crate::Tokens) lexes a source
+/// with it.
 pub type LosslessLexer<'a, S = &'a str> = crate::LosslessLexer<'a, LosslessToken<S>>;
 
 /// The error data type for lexing based on lossless token with `char` source.
@@ -65,16 +60,20 @@ pub type LosslessLexerErrors = error::LexerErrors<char, LimitExceeded>;
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use smear::lexer::graphql::lossless::LosslessToken;
-/// use tokora::lexer::LogosLexer;
+/// ```
+/// use smear_lexer::{
+///   Tokens,
+///   graphql::lossless::{LosslessLexer, LosslessToken},
+/// };
 ///
-/// let source = "query { # comment\n  user { id }\n}";
-/// let tokens = TokenStream::<LosslessToken<&str>>::new(source);
-///
-/// // ALL tokens appear in the stream, including:
-/// // Identifier("query"), Space, LBrace, Space, Comment("# comment"),
-/// // Newline, Space, Space, Identifier("user"), Space, LBrace, ...
+/// // Every byte is part of a token.
+/// let tokens: Vec<_> = Tokens::<LosslessLexer>::new("id # the key")
+///   .map(|item| item.data.expect_token("the text is lexed"))
+///   .collect();
+/// assert_eq!(
+///   tokens,
+///   [LosslessToken::Identifier("id"), LosslessToken::Space, LosslessToken::Comment("# the key")],
+/// );
 /// ```
 ///
 /// # Generic Over Source Type
@@ -361,8 +360,8 @@ impl core::fmt::Display for LosslessTokenKind {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{LitPlainBlockStr, LitPlainInlineStr, limits::LosslessLimits};
-  use tokora::{Lexer, token::IdentifierToken};
+  use crate::{LitPlainBlockStr, LitPlainInlineStr, limits::LosslessLimits, steps::Steps};
+  use tokora::{SimpleSpan, token::IdentifierToken};
 
   #[test]
   fn identifier_capability_classifies_tokens() {
@@ -443,9 +442,9 @@ mod tests {
   }
 
   /// Holds the brace count after each item `lexer` produces to `expected`, as it goes.
-  fn assert_brace_counts<'a, L>(mut lexer: L, expected: &[usize], what: &str)
+  fn assert_brace_counts<'a, L>(mut lexer: Steps<'a, L>, expected: &[usize], what: &str)
   where
-    L: Lexer<'a, State = LosslessLimits>,
+    L: tokora::Lexer<'a, Offset = usize, Span = SimpleSpan, State = LosslessLimits>,
   {
     let mut items = 0usize;
     while lexer.lex().is_some() {
@@ -464,24 +463,24 @@ mod tests {
   /// The token enum is written by two arms of one macro, one for borrowed slices and one for owned
   /// ones, and each arm spells the brace rules itself: a rule changed in one arm only fails here.
   fn assert_brace_counts_over_each_arm(text: &'static str, expected: &[usize]) {
-    assert_brace_counts(LosslessLexer::<&str>::new(text), expected, "&str");
+    assert_brace_counts(Steps::<LosslessLexer<'_>>::new(text), expected, "&str");
     assert_brace_counts(
-      LosslessLexer::<&[u8]>::new(text.as_bytes()),
+      Steps::<LosslessLexer<'_, &[u8]>>::new(text.as_bytes()),
       expected,
       "&[u8]",
     );
     #[cfg(feature = "bytes_1")]
     assert_brace_counts(
-      LosslessLexer::<bytes_1::Bytes>::new(text.as_bytes()),
+      Steps::<LosslessLexer<'_, bytes_1::Bytes>>::new(text.as_bytes()),
       expected,
       "bytes::Bytes",
     );
   }
 
   /// The state `lexer` is left in after its last item.
-  fn final_state<'a, L>(mut lexer: L) -> LosslessLimits
+  fn final_state<'a, L>(mut lexer: Steps<'a, L>) -> LosslessLimits
   where
-    L: Lexer<'a, State = LosslessLimits>,
+    L: tokora::Lexer<'a, Offset = usize, Span = SimpleSpan, State = LosslessLimits>,
   {
     while lexer.lex().is_some() {}
     *lexer.state()
@@ -497,7 +496,7 @@ mod tests {
     // Openers of the other two pairs, never closed: the bracket tally counts all four and no
     // brace is open.
     assert_brace_counts_over_each_arm("(([[", &[0; 4]);
-    let opened = final_state(LosslessLexer::<&str>::new("(([["));
+    let opened = final_state(Steps::<LosslessLexer<'_>>::new("(([["));
     assert_eq!((opened.brace_depth(), opened.depth()), (0, 4));
 
     // Their closers with nothing open.
@@ -505,7 +504,7 @@ mod tests {
 
     // And a closer of another pair behind an open brace: the tally is pair-blind and comes back
     // to zero, while the brace is still open.
-    let crossed = final_state(LosslessLexer::<&str>::new("{)"));
+    let crossed = final_state(Steps::<LosslessLexer<'_>>::new("{)"));
     assert_eq!((crossed.brace_depth(), crossed.depth()), (1, 0));
   }
 
@@ -520,35 +519,36 @@ mod tests {
     // One real `{`, then a `}` in a string, a `{` in a block string and both in a comment: seven
     // items, and the count is the one real brace's after every one of them.
     assert_brace_counts(
-      LosslessLexer::<&str>::new("{ \"}\" \"\"\"{\"\"\" # } {"),
+      Steps::<LosslessLexer<'_>>::new("{ \"}\" \"\"\"{\"\"\" # } {"),
       &[1; 7],
       "&str",
     );
     assert_brace_counts(
-      LosslessLexer::<&[u8]>::new(b"{ \"}\" \"\"\"{\"\"\" # } {"),
+      Steps::<LosslessLexer<'_, &[u8]>>::new(b"{ \"}\" \"\"\"{\"\"\" # } {"),
       &[1; 7],
       "&[u8]",
     );
   }
 
+  /// The second brace is past the ceiling. The state stays the one in front of it, in both counts,
+  /// so the same place is refused again.
   #[test]
-  fn a_refused_opener_is_counted_as_the_tally_counts_it() {
+  fn a_refused_opener_is_not_counted() {
     let mut lexer =
-      LosslessLexer::<&str>::with_state("{{", LosslessLimits::with_max_nesting_depth(1));
+      Steps::<LosslessLexer<'_>>::with_state("{{", LosslessLimits::with_max_nesting_depth(1));
     assert!(matches!(lexer.lex(), Some(Ok(_))));
     assert_eq!((lexer.state().brace_depth(), lexer.state().depth()), (1, 1));
 
-    // The second brace is past the ceiling. Both counts step before the check that refuses it.
     assert!(matches!(lexer.lex(), Some(Err(_))));
-    assert_eq!((lexer.state().brace_depth(), lexer.state().depth()), (2, 2));
-    assert!(lexer.lex().is_none(), "a refusal latches the lexer");
+    assert_eq!((lexer.state().brace_depth(), lexer.state().depth()), (1, 1));
+    assert!(lexer.lex().is_none(), "nothing comes behind it");
   }
 
   #[test]
   fn restoring_a_saved_state_restores_the_brace_count() {
     const TEXT: &str = "{a{b}c{{d}";
 
-    let mut whole = LosslessLexer::<&str>::new(TEXT);
+    let mut whole = Steps::<LosslessLexer<'_>>::new(TEXT);
     for _ in 0..4 {
       assert!(matches!(whole.lex(), Some(Ok(_))));
     }
@@ -557,7 +557,7 @@ mod tests {
     let through = final_state(whole);
 
     // What a rewind does: a second lexer over the rest of the text, seeded with the saved state.
-    let resumed = final_state(LosslessLexer::<&str>::with_state(&TEXT[at..], saved));
+    let resumed = final_state(Steps::<LosslessLexer<'_>>::with_state(&TEXT[at..], saved));
     assert_eq!(resumed.brace_depth(), through.brace_depth());
     assert_eq!(through.brace_depth(), 2, "four openers and two closers");
   }

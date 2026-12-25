@@ -50,16 +50,19 @@
 use std::{collections::BTreeSet, path::PathBuf};
 
 use smear::{
-  lexer::graphqlx::syntactic::{SyntacticLexer, SyntacticToken},
+  lexer::{
+    Tokens,
+    graphqlx::syntactic::{SyntacticLexer, SyntacticToken},
+  },
   parser::graphqlx::{
     GraphQLx,
     ast::Document,
     error::GraphqlxErrors,
-    syntactic::{GraphqlxLexer, document},
+    syntactic::{self, GraphqlxLexer, document},
   },
 };
 use tokora::{
-  Lexer as _, Parse as _, Parser, ParserContext, SimpleSpan, cache::DefaultCache, emitter::Verbose,
+  Failure, Limits, ParserContext, SimpleSpan, Verbose, lexer::Lexed, parse::parse_with,
 };
 
 #[path = "support/span_extent.rs"]
@@ -92,20 +95,12 @@ const RECOVERED_OWNER_FLOOR: usize = 12;
 
 /// Parses one source through the syntactic GraphQLx document root, fail-fast — the shipped wiring.
 fn parse(src: &str) -> Result<Document<&str>, GraphqlxErrors<&str>> {
-  Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    Document<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(document)
-  .parse_str(src)
+  syntactic::parse(document, src)
 }
 
 /// The recording emitter the invalid-corpus sweep runs under — the GraphQL twin explains the three
 /// type parameters and why the grammar brand has to be spelled.
-type RecoveringEmitter<'inp> = Verbose<GraphqlxErrors<&'inp str>, SimpleSpan, GraphQLx>;
+type RecoveringEmitter<'inp> = Verbose<GraphqlxErrors<&'inp str>, SimpleSpan>;
 
 /// The context [`parse_recovering`] drives: this dialect's syntactic productions with the
 /// close-miss diagnostics *recorded* rather than raised.
@@ -115,8 +110,8 @@ type RecoveringEmitter<'inp> = Verbose<GraphqlxErrors<&'inp str>, SimpleSpan, Gr
 type RecoveringCtx<'inp> = ParserContext<
   'inp,
   GraphqlxLexer<'inp, str>,
+  GraphqlxErrors<&'inp str>,
   RecoveringEmitter<'inp>,
-  DefaultCache<'inp, GraphqlxLexer<'inp, str>>,
   GraphQLx,
 >;
 
@@ -125,15 +120,15 @@ type RecoveringCtx<'inp> = ParserContext<
 /// An `Ok` here over a source [`parse`] rejects is the definition of a recovered parse: the two
 /// wirings differ in nothing but whether an emitted diagnostic becomes an `Err`.
 fn parse_recovering(src: &str) -> Result<Document<&str>, GraphqlxErrors<&str>> {
-  Parser::with_parser_and_context::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    Document<&str>,
-    RecoveringCtx<'_>,
-    _,
-    GraphQLx,
-  >(document, ParserContext::of(RecoveringEmitter::default()))
-  .parse_str(src)
+  parse_with::<RecoveringCtx<'_>, _>(
+    document,
+    src,
+    Default::default(),
+    RecoveringEmitter::default(),
+    Limits::DEFAULT,
+  )
+  .0
+  .map_err(Failure::into_error)
 }
 
 /// The outermost `const { … }` blocks of `src`, each its start and its end, read off the AST's
@@ -168,13 +163,17 @@ fn block_extents(src: &str) -> Vec<(usize, usize)> {
 /// everything else from the default state. The first lexer error is the answer.
 fn lexed(src: &str) -> Result<Vec<SimpleSpan>, String> {
   let blocks = block_extents(src);
-  let mut lexer = SyntacticLexer::<str>::new(src);
+  let mut tokens = Tokens::<SyntacticLexer<'_>>::new(src);
   let mut out = Vec::new();
   // The end of the block whose mode the lexer is in.
   let mut inside: Option<usize> = None;
-  while let Some(result) = lexer.lex() {
-    let token = result.map_err(|e| format!("{e:?}"))?;
-    let span = lexer.span();
+  while let Some(item) = tokens.next() {
+    let span = item.span;
+    let token = match item.data {
+      Lexed::Token(token) => token,
+      Lexed::Error(e) => return Err(format!("{e:?}")),
+    };
+    let mut state = *tokens.state();
     match inside {
       None => {
         if matches!(token, SyntacticToken::LBrace)
@@ -182,13 +181,15 @@ fn lexed(src: &str) -> Result<Vec<SimpleSpan>, String> {
             .iter()
             .find(|(start, end)| *start <= span.start() && span.end() < *end)
         {
-          lexer.state_mut().enter_const_block();
+          state.enter_const_block();
+          tokens = Tokens::resume(src, span.end(), state);
           inside = Some(end);
         }
       }
       Some(end) => {
         if span.end() == end {
-          lexer.state_mut().leave_const_block();
+          state.leave_const_block();
+          tokens = Tokens::resume(src, span.end(), state);
           inside = None;
         }
       }

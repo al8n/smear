@@ -97,20 +97,21 @@
 use std::path::PathBuf;
 
 use smear::{
-  lexer::graphql::{
-    error::{LexerError, LexerErrors},
-    lossless::LosslessLexer,
+  lexer::{
+    Tokens,
+    graphql::{
+      error::{LexerError, LexerErrors},
+      lossless::LosslessLexer,
+    },
   },
   parser::graphql::{
-    GraphQL,
-    ast::{Document, ExecutableDocument, TypeSystemDocument},
     error::{ErrorData, GraphqlErrors},
     kinds::SyntaxKind as K,
     lossless::{parse_document, parse_executable_document, parse_type_system_document},
-    syntactic::{GraphqlLexer, document, executable_document, type_system_document},
+    syntactic::{self, document, executable_document, type_system_document},
   },
 };
-use tokora::{Lexer as _, Parse as _, Parser, SimpleSpan};
+use tokora::{SimpleSpan, lexer::Lexed};
 
 /// The lossless verdict: did the parse report a grammar **error**?
 ///
@@ -123,58 +124,29 @@ fn lossless_has_errors(src: &str) -> bool {
 ///
 /// # This is a whole-input verdict, not a prefix one
 ///
-/// `tokora`'s `parse_document` does **not** check for end-of-input; it hands back whatever the
-/// production returned. `document` is nonetheless a whole-input production, because its
-/// `repeated_while` decider (`decide_definition_or_extension_head`) answers `Stop` only on
-/// `None` — so trailing junk re-enters `definition_or_extension` and fails there rather than
+/// `syntactic::parse` does **not** check for end-of-input; it hands back whatever the production
+/// returned. `document` is nonetheless a whole-input production, because it reads definitions until
+/// the source ends — so trailing junk re-enters `definition_or_extension` and fails there rather than
 /// being silently left behind. `syntactic/document/tests.rs`'s `reject_all!(document, "{ id } )")`
 /// is that behaviour pinned upstream. Without it this helper would need an explicit exhaustion
 /// check and `invalid_top_level_junk.graphql` would read as accepted.
-fn syntactic_has_errors<'inp>(src: &'inp str) -> bool {
-  Parser::with_parser::<
-    'inp,
-    GraphqlLexer<'inp, str>,
-    Document<&'inp str>,
-    GraphqlErrors<&'inp str>,
-    _,
-    GraphQL,
-  >(document)
-  .parse_str(src)
-  .is_err()
+fn syntactic_has_errors(src: &str) -> bool {
+  syntactic::parse(document, src).is_err()
 }
 
 /// The syntactic verdict for the **SDL-only** root.
 ///
-/// Whole-input for [`syntactic_has_errors`]'s reason: `type_system_document`'s
-/// `repeated_while` decider (`decide_type_system_definition_or_extension_head`) answers `Stop`
-/// only on `None`, so a trailing executable definition re-enters
+/// Whole-input for [`syntactic_has_errors`]'s reason: `type_system_document` reads until the source
+/// ends, so a trailing executable definition re-enters
 /// `type_system_definition_or_extension` and fails there rather than being left behind.
-fn syntactic_type_system_has_errors<'inp>(src: &'inp str) -> bool {
-  Parser::with_parser::<
-    'inp,
-    GraphqlLexer<'inp, str>,
-    TypeSystemDocument<&'inp str>,
-    GraphqlErrors<&'inp str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(src)
-  .is_err()
+fn syntactic_type_system_has_errors(src: &str) -> bool {
+  syntactic::parse(type_system_document, src).is_err()
 }
 
 /// The syntactic verdict for the **executable-only** root, [`syntactic_type_system_has_errors`]'s
-/// mirror — `decide_executable_definition_head` stops only on `None` too.
-fn syntactic_executable_has_errors<'inp>(src: &'inp str) -> bool {
-  Parser::with_parser::<
-    'inp,
-    GraphqlLexer<'inp, str>,
-    ExecutableDocument<&'inp str>,
-    GraphqlErrors<&'inp str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(src)
-  .is_err()
+/// mirror: it reads until the source ends, too.
+fn syntactic_executable_has_errors(src: &str) -> bool {
+  syntactic::parse(executable_document, src).is_err()
 }
 
 /// Which of the two machineries produced the syntactic suite's rejection.
@@ -212,16 +184,7 @@ fn lexer_error_marker() -> GraphqlErrors<&'static str> {
 
 /// Which channel the syntactic suite rejected `src` through; `None` when it accepted.
 fn syntactic_channel(src: &str) -> Option<Channel> {
-  let errors = Parser::with_parser::<
-    '_,
-    GraphqlLexer<'_, str>,
-    Document<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(document)
-  .parse_str(src)
-  .err()?;
+  let errors = syntactic::parse(document, src).err()?;
 
   let marker = lexer_error_marker();
   assert!(
@@ -420,11 +383,12 @@ const LEXES_THEN_FAILS: &str = "invalid_unterminated_string.graphql";
 /// the artifact being asserted about, so a parser that lost a token would quietly stop being
 /// padded there.
 fn token_boundaries(src: &str) -> Option<Vec<usize>> {
-  let mut lexer = LosslessLexer::<'_, &str>::new(src);
   let mut boundaries = vec![0usize];
-  while let Some(result) = lexer.lex() {
-    result.ok()?;
-    boundaries.push(lexer.span().end());
+  for item in Tokens::<LosslessLexer<'_>>::new(src) {
+    if let Lexed::Error(_) = item.data {
+      return None;
+    }
+    boundaries.push(item.span.end());
   }
   boundaries.dedup();
   Some(boundaries)
@@ -888,16 +852,8 @@ fn the_corpus_can_tell_the_two_suites_apart() {
 
   // Half two. Not `is_err()`: the value on the `Ok` side is what a lossless parse cannot forge.
   const TWO_DEFINITIONS: &str = "query Q { f } fragment F on T { g }";
-  let parsed = Parser::with_parser::<
-    '_,
-    GraphqlLexer<'_, str>,
-    Document<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(document)
-  .parse_str(TWO_DEFINITIONS)
-  .expect("the syntactic suite must accept two ordinary executable definitions");
+  let parsed = syntactic::parse(document, TWO_DEFINITIONS)
+    .expect("the syntactic suite must accept two ordinary executable definitions");
 
   // The count is checked against the **lossless** tree's own, not against a literal. Both sides
   // are then live values drawn from different suites, so the assertion cannot be neutered into

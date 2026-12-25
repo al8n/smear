@@ -66,7 +66,6 @@ use std::{
 use rowan::{GreenNodeBuilder, Language};
 use smear::parser::{
   graphqlx::{
-    GraphQLx,
     ast::{Document, ExecutableDocument, TypeSystemDocument, TypeSystemItem},
     error::GraphqlxErrors,
     kinds::{GraphQLxLang, SyntaxKind as K},
@@ -80,14 +79,13 @@ use smear::parser::{
       project_executable_document, project_executable_document_recovered,
       project_type_system_document, project_type_system_document_recovered, verify_parse,
     },
-    syntactic::{GraphqlxLexer, document, executable_document, type_system_document},
+    syntactic::{self, document, executable_document, type_system_document},
   },
   lossless::{
     ast::CastNode,
     project::{MissingChild, UnexpectedChild},
   },
 };
-use tokora::{Parse as _, Parser};
 
 // The span-extent support module, shared with `syntactic_x_span_extent.rs`. This gate reads only
 // its alphabet, its injector and its `Debug` walk — the four-part checker and the discriminating
@@ -152,41 +150,17 @@ const OWNER_FLOOR: usize = 91;
 /// The syntactic oracle: the shipped, fail-fast document root, exactly as `lossless_x_parity.rs`
 /// and `syntactic_x_span_extent.rs` drive it.
 fn oracle(src: &str) -> Result<Document<&str>, GraphqlxErrors<&str>> {
-  Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    Document<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(document)
-  .parse_str(src)
+  syntactic::parse(document, src)
 }
 
 /// The syntactic oracle for the executable-only root.
 fn executable_oracle(src: &str) -> Result<ExecutableDocument<&str>, GraphqlxErrors<&str>> {
-  Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(executable_document)
-  .parse_str(src)
+  syntactic::parse(executable_document, src)
 }
 
 /// The syntactic oracle for the SDL-only root.
 fn type_system_oracle(src: &str) -> Result<TypeSystemDocument<&str>, GraphqlxErrors<&str>> {
-  Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(type_system_document)
-  .parse_str(src)
+  syntactic::parse(type_system_document, src)
 }
 
 fn corpus(prefix: &str) -> Vec<(String, String)> {
@@ -4996,25 +4970,25 @@ fn site_answer(text: &str, root: Root) -> (bool, String) {
   )
 }
 
-/// The two call families [`SITES`] maps, as the census reads them out of the source: the text a
-/// `grep -c` for each would count.
+/// The two call families [`SITES`] maps, as the census reads them out of the source: the dialect's own,
+/// behind a space. The shared ones stand behind a path, `crate::lossless::recover::`.
 const FAMILIES: [(&str, &[&str]); 2] = [
-  ("report", &["recover::report_unexpected::<"]),
+  ("report", &[" recover::report_unexpected("]),
   (
     "unclosed",
     &[
-      "recover::unclosed_list::<",
-      "recover::unclosed_object::<",
-      "recover::unclosed_parens::<",
-      "recover::unclosed_angle::<",
+      " recover::unclosed_list(",
+      " recover::unclosed_object(",
+      " recover::unclosed_parens(",
+      " recover::unclosed_angle(",
     ],
   ),
 ];
 
 #[test]
 fn every_report_and_build_site_has_a_measured_answer() {
-  // The census, per file and family: `grep -c 'recover::report_unexpected::<'` and the four
-  // `recover::unclosed_*::<` spellings over the code lines of `graphqlx/lossless/*.rs`.
+  // The census, per file and family: `grep -c ' recover::report_unexpected('` and the four
+  // ` recover::unclosed_*(` spellings over the code lines of `graphqlx/lossless/*.rs`.
   let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../smear-parser/src/graphqlx/lossless");
   let mut in_source: std::collections::BTreeMap<(String, &str), usize> = Default::default();
   for entry in std::fs::read_dir(&dir).expect("the lossless sources are readable") {
@@ -5970,35 +5944,28 @@ fn foreign_root_parse<'a>(src: &'a str, root: u16) -> smear::parser::graphqlx::l
     lossless::runner::finish_root,
   };
   use tokora::{
-    InputRef, SimpleSpan,
-    cache::DefaultCache,
-    cst::{CstProfile, KindValidator, Sink, parse_lossless},
-    emitter::Verbose,
+    Input, Limits, Verbose,
+    cst::{CstProfile, KindValidator, LosslessContext, parse_lossless},
   };
 
-  type Lx<'a> = Lexer<'a, str>;
-  type Em<'a> = Verbose<GraphqlxLosslessErrors<&'a str>, SimpleSpan, Brand>;
-  type Ctx<'a> = (Sink<'a, Lx<'a>, Em<'a>>, DefaultCache<'a, Lx<'a>>);
-
-  fn unmapped<T>(_: &T) -> u16 {
-    0
-  }
+  type Errs<'a> = GraphqlxLosslessErrors<&'a str>;
+  type Cx<'a> = LosslessContext<'a, Lexer<'a, str>, Errs<'a>, Verbose<Errs<'a>>, Brand>;
 
   let profile = CstProfile::new(
-    unmapped as fn(&_) -> u16,
+    |_, _| 0,
     KindValidator::accept_all(),
     GraphQLxLang::kind_to_raw(K::Error).0,
     GraphQLxLang::kind_to_raw(K::Gap).0,
   );
-  let (cst, _) = parse_lossless::<Lx<'a>, Brand, Em<'a>, DefaultCache<'a, Lx<'a>>, (), _>(
+  let (cst, _) = parse_lossless::<Cx<'a>, _, _>(
     src,
     LexerState::default(),
-    Em::new(),
+    Verbose::new(),
     profile,
-    DefaultCache::<'a, Lx<'a>>::default(),
-    |_: &mut InputRef<'a, '_, Lx<'a>, Ctx<'a>, Brand>| Ok(()),
+    Limits::DEFAULT,
+    |_: &mut Input<'a, Cx<'a>>| Ok(()),
   );
-  finish_root::<GraphQLxLang, Lx<'a>, Em<'a>>(cst, root, "a permissive profile")
+  finish_root::<GraphQLxLang, _, _, _>(cst, root, "a permissive profile")
     .expect("the permissive profile admits the root")
 }
 
@@ -6013,45 +5980,37 @@ fn finish_root_carries_the_errors_its_emitter_refused() {
     lossless::runner::finish_root,
   };
   use tokora::{
-    InputRef, SimpleSpan,
-    cache::DefaultCache,
-    cst::{CstProfile, KindValidator, Sink, parse_lossless},
-    emitter::Verbose,
-    span::Spanned,
+    Input, Limits, Verbose,
+    cst::{CstProfile, KindValidator, LosslessContext, parse_lossless},
   };
 
-  type Lx<'a> = Lexer<'a, str>;
-  type Em<'a> = Verbose<GraphqlxLosslessErrors<&'a str>, SimpleSpan, Brand>;
-  type Ctx<'a> = (Sink<'a, Lx<'a>, Em<'a>>, DefaultCache<'a, Lx<'a>>);
-
-  fn unmapped<T>(_: &T) -> u16 {
-    0
-  }
+  type Errs<'a> = GraphqlxLosslessErrors<&'a str>;
+  type Cx<'a> = LosslessContext<'a, Lexer<'a, str>, Errs<'a>, Verbose<Errs<'a>>, Brand>;
 
   /// `src` under a root that emits one error and consumes nothing, recorded by `emitter`, and
   /// minted through `finish_root`.
-  fn minted<'a>(src: &'a str, emitter: Em<'a>) -> smear::parser::graphqlx::lossless::Parse {
+  fn minted<'a>(
+    src: &'a str,
+    emitter: Verbose<Errs<'a>>,
+  ) -> smear::parser::graphqlx::lossless::Parse {
     let profile = CstProfile::new(
-      unmapped as fn(&_) -> u16,
+      |_, _| 0,
       KindValidator::accept_all(),
       GraphQLxLang::kind_to_raw(K::Error).0,
       GraphQLxLang::kind_to_raw(K::Gap).0,
     );
-    let (cst, _) = parse_lossless::<Lx<'a>, Brand, Em<'a>, DefaultCache<'a, Lx<'a>>, (), _>(
+    let (cst, _) = parse_lossless::<Cx<'a>, _, _>(
       src,
       LexerState::default(),
       emitter,
       profile,
-      DefaultCache::<'a, Lx<'a>>::default(),
-      |inp: &mut InputRef<'a, '_, Lx<'a>, Ctx<'a>, Brand>| {
-        let _ = inp.emit_error(Spanned::new(
-          SimpleSpan::new(0, 0),
-          GraphqlxLosslessErrors::<&'a str>::default(),
-        ));
+      Limits::DEFAULT,
+      |inp: &mut Input<'a, Cx<'a>>| {
+        let _ = inp.emit(tokora::SimpleSpan::new(0, 0), Errs::default());
         Ok(())
       },
     );
-    finish_root::<GraphQLxLang, Lx<'a>, Em<'a>>(
+    finish_root::<GraphQLxLang, _, _, _>(
       cst,
       GraphQLxLang::kind_to_raw(K::TypeSystemDocument).0,
       "a permissive profile",
@@ -6059,7 +6018,7 @@ fn finish_root_carries_the_errors_its_emitter_refused() {
     .expect("the permissive profile admits the root")
   }
 
-  let refused = minted("x", Em::with_max_diagnostics(0));
+  let refused = minted("x", Verbose::with_max_diagnostics(0));
   assert!(
     refused.diagnostics().is_empty(),
     "a ceiling of 0 kept a diagnostic: {:?}",
@@ -6075,7 +6034,7 @@ fn finish_root_carries_the_errors_its_emitter_refused() {
     "a parse whose one error was refused reads as clean"
   );
 
-  let kept = minted("x", Em::new());
+  let kept = minted("x", Verbose::new());
   assert_eq!(
     kept.diagnostics().len(),
     1,
@@ -6233,11 +6192,13 @@ fn twin_container_parse(one: &str, kind: K) -> (String, smear::parser::graphqlx:
     graphqlx::lossless::{Brand, GraphqlxLosslessErrors, Lexer, LexerState, profile},
     lossless::runner::finish_root,
   };
-  use tokora::{InputRef, SimpleSpan, cache::DefaultCache, cst::Sink, emitter::Verbose};
+  use tokora::{
+    Input, Limits, Verbose,
+    cst::{LosslessContext, parse_lossless},
+  };
 
-  type Lx<'a> = Lexer<'a, str>;
-  type Em<'a> = Verbose<GraphqlxLosslessErrors<&'a str>, SimpleSpan, Brand>;
-  type Ctx<'a> = (Sink<'a, Lx<'a>, Em<'a>>, DefaultCache<'a, Lx<'a>>);
+  type Errs<'a> = GraphqlxLosslessErrors<&'a str>;
+  type Cx<'a> = LosslessContext<'a, Lexer<'a, str>, Errs<'a>, Verbose<Errs<'a>>, Brand>;
 
   let raw = |kind: K| GraphQLxLang::kind_to_raw(kind).0;
   let single = match kind {
@@ -6274,31 +6235,30 @@ fn twin_container_parse(one: &str, kind: K) -> (String, smear::parser::graphqlx:
   return (src, parse);
 
   fn mint<'a>(src: &'a str, shape: &[Replay]) -> smear::parser::graphqlx::lossless::Parse {
-    let (cst, _) =
-      tokora::cst::parse_lossless::<Lx<'a>, Brand, Em<'a>, DefaultCache<'a, Lx<'a>>, (), _>(
-        src,
-        LexerState::default(),
-        Em::new(),
-        profile::<str>(),
-        DefaultCache::<'a, Lx<'a>>::default(),
-        |inp: &mut InputRef<'a, '_, Lx<'a>, Ctx<'a>, Brand>| {
-          for _ in 0..2 {
-            for step in shape {
-              match step {
-                Replay::Open(kind) => {
-                  let _ = inp.cst_start(*kind);
-                }
-                Replay::Token => {
-                  let _ = inp.next();
-                }
-                Replay::Close(kind) => inp.cst_finish(*kind),
+    let (cst, _) = parse_lossless::<Cx<'a>, _, _>(
+      src,
+      LexerState::default(),
+      Verbose::new(),
+      profile(),
+      Limits::DEFAULT,
+      |inp: &mut Input<'a, Cx<'a>>| {
+        for _ in 0..2 {
+          for step in shape {
+            match step {
+              Replay::Open(kind) => {
+                let _ = inp.cst_start(*kind);
               }
+              Replay::Token => {
+                let _ = inp.next();
+              }
+              Replay::Close(kind) => inp.cst_finish(*kind),
             }
           }
-          Ok(())
-        },
-      );
-    finish_root::<GraphQLxLang, Lx<'a>, Em<'a>>(
+        }
+        Ok(())
+      },
+    );
+    finish_root::<GraphQLxLang, _, _, _>(
       cst,
       GraphQLxLang::kind_to_raw(K::Root).0,
       "the dialect's profile",
@@ -6388,21 +6348,16 @@ fn a_root_with_two_containers_is_recovered_whole_and_refused_fail_fast() {
 /// kind, as [`foreign_root_parse`]'s does. So the tree differs from the door's in one kind alone.
 fn rekinded_parse(src: &str, rekind: K, raw: u16) -> smear::parser::graphqlx::lossless::Parse {
   use smear::parser::{
-    graphqlx::lossless::{
-      Brand, GraphqlxLosslessErrors, GraphqlxLosslessSlice, Lexer, LexerState, kind_map::token_kind,
-    },
+    graphqlx::lossless::{Brand, GraphqlxLosslessErrors, Lexer, LexerState, profile},
     lossless::runner::finish_root,
   };
   use tokora::{
-    InputRef, SimpleSpan,
-    cache::DefaultCache,
-    cst::{CstProfile, KindValidator, Sink},
-    emitter::Verbose,
+    Input, Limits, Verbose,
+    cst::{CstProfile, KindValidator, LosslessContext, parse_lossless},
   };
 
-  type Lx<'a> = Lexer<'a, str>;
-  type Em<'a> = Verbose<GraphqlxLosslessErrors<&'a str>, SimpleSpan, Brand>;
-  type Ctx<'a> = (Sink<'a, Lx<'a>, Em<'a>>, DefaultCache<'a, Lx<'a>>);
+  type Errs<'a> = GraphqlxLosslessErrors<&'a str>;
+  type Cx<'a> = LosslessContext<'a, Lexer<'a, str>, Errs<'a>, Verbose<Errs<'a>>, Brand>;
 
   let own = parse_type_system_document(src);
   assert!(!own.has_errors(), "{src:?} parses clean");
@@ -6440,34 +6395,33 @@ fn rekinded_parse(src: &str, rekind: K, raw: u16) -> smear::parser::graphqlx::lo
 
   fn mint<'a>(src: &'a str, shape: &[Replay]) -> smear::parser::graphqlx::lossless::Parse {
     let profile = CstProfile::new(
-      token_kind::<GraphqlxLosslessSlice<'a, str>> as fn(&_) -> u16,
+      profile().mapper(),
       KindValidator::accept_all(),
       GraphQLxLang::kind_to_raw(K::Error).0,
       GraphQLxLang::kind_to_raw(K::Gap).0,
     );
-    let (cst, _) =
-      tokora::cst::parse_lossless::<Lx<'a>, Brand, Em<'a>, DefaultCache<'a, Lx<'a>>, (), _>(
-        src,
-        LexerState::default(),
-        Em::new(),
-        profile,
-        DefaultCache::<'a, Lx<'a>>::default(),
-        |inp: &mut InputRef<'a, '_, Lx<'a>, Ctx<'a>, Brand>| {
-          for step in shape {
-            match step {
-              Replay::Open(kind) => {
-                let _ = inp.cst_start(*kind);
-              }
-              Replay::Token => {
-                let _ = inp.next();
-              }
-              Replay::Close(kind) => inp.cst_finish(*kind),
+    let (cst, _) = parse_lossless::<Cx<'a>, _, _>(
+      src,
+      LexerState::default(),
+      Verbose::new(),
+      profile,
+      Limits::DEFAULT,
+      |inp: &mut Input<'a, Cx<'a>>| {
+        for step in shape {
+          match step {
+            Replay::Open(kind) => {
+              let _ = inp.cst_start(*kind);
             }
+            Replay::Token => {
+              let _ = inp.next();
+            }
+            Replay::Close(kind) => inp.cst_finish(*kind),
           }
-          Ok(())
-        },
-      );
-    finish_root::<GraphQLxLang, Lx<'a>, Em<'a>>(
+        }
+        Ok(())
+      },
+    );
+    finish_root::<GraphQLxLang, _, _, _>(
       cst,
       GraphQLxLang::kind_to_raw(K::Root).0,
       "a permissive profile",

@@ -118,23 +118,23 @@ fn executable_selection_and_use_nodes_keep_their_span_type() {
   assert_eq!(operation.into_span(), CustomSpan(7));
 }
 
-/// Each GraphQLx value enum is 96 bytes: its two largest payloads, a string literal and an enum
-/// value's path, are 88 bytes each, and a tag stands beside them. A payload that outgrew them would
-/// make every value larger, in a document that never writes one, and an executable document holds a
-/// constant value too, in a variable's default.
+/// Each GraphQLx value enum is 88 bytes: its largest payload's, an enum value's path, in whose niche
+/// the tag of the others stands. A payload that outgrew it would make every value larger, in a
+/// document that never writes one, and an executable document holds a constant value too, in a
+/// variable's default.
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn each_value_enum_is_the_size_of_its_largest_payload_and_a_tag() {
+fn each_value_enum_is_the_size_of_its_largest_payload() {
   use super::ConstInputValue;
 
   assert_eq!(
     core::mem::size_of::<InputValue<&str>>(),
-    96,
+    88,
     "the input value"
   );
   assert_eq!(
     core::mem::size_of::<ConstInputValue<&str>>(),
-    96,
+    88,
     "the constant input value"
   );
 }
@@ -143,7 +143,7 @@ fn each_value_enum_is_the_size_of_its_largest_payload_and_a_tag() {
 /// as the eight bytes of its `Option<Box<…>>` and nothing more.
 ///
 /// The fields, at `&str` on a 64-bit target: a span is 16 bytes; a `Name` 40 (its status, span and
-/// slice); a string literal 88, and its `Option` the same through the literal's niche; a
+/// slice); a string literal 48, and its `Option` the same through the literal's niche; a
 /// `DefinitionName` 96 (a span, a name and an optional parameter list); a `Type` 136, its path's;
 /// and every clause that is a span and a list, an `implements` clause, a directive list, an
 /// argument list, a `where` clause, an enum's values, 40, and its `Option` the same. A constrained
@@ -179,8 +179,8 @@ fn each_item_carrier_is_the_size_its_fields_make() {
     [
       // A span and an optional description around a span, a name, an optional argument list, a
       // type, an optional boxed default and an optional directive list:
-      // 16 + 88 + 16 + 40 + 40 + 136 + 8 + 40.
-      ("field", 384),
+      // 16 + 48 + 16 + 40 + 40 + 136 + 8 + 40.
+      ("field", 344),
       // A span, a definition name, an optional `implements` clause, directive list and `where`
       // clause, and an optional boxed default: 16 + 96 + 3 × 40 + 8.
       ("scalar", 240),
@@ -198,10 +198,10 @@ fn each_item_carrier_is_the_size_its_fields_make() {
       // a type-system definition of 304, its type definition's, whose tag is the niche a 296-byte
       // directive definition fits behind. A niche of the described definition is one the other
       // three payloads fit beside.
-      ("type-system item", 408),
+      ("type-system item", 368),
       // A described definition again, whose definition may now be executable: a fragment's 448
       // bytes are the largest payload, and its niche is the one the others fit behind.
-      ("document item", 552),
+      ("document item", 512),
     ],
   );
 }

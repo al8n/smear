@@ -22,12 +22,10 @@ use std::rc::Rc;
 
 use smear::{
   diagnostic::{Code, Diagnose, Label, Location, PathSegment, Severity},
-  lexer::tokora::{Parse as _, Parser, SimpleSpan},
+  lexer::tokora::SimpleSpan,
   parser::graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
+    ast::ExecutableDocument,
+    syntactic::{self, executable_document, type_system_document},
   },
   proto::{
     ArgumentSource, Ceiling, Executor, Extensions, Kind, Leaf, Limits, Node, ReqId, RequestError,
@@ -231,25 +229,9 @@ fn execute_bounded<T>(
   limits: Limits,
   take: impl FnOnce(&Response<'_, J>) -> T,
 ) -> T {
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, sdl).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(query)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, query).expect("the query parses");
 
   let mut space = Space {
     variables,
@@ -329,25 +311,9 @@ fn run_locations(sdl: &str, query: &str, root: J) -> Vec<Located> {
 /// Every test that drives the poll surface by hand rather than through [`execute`] needs both, and
 /// the parse is eleven lines of turbofish that says nothing about the case it opens.
 fn compile<'q>(sdl: &str, query: &'q str) -> (Schema, ExecutableDocument<&'q str>) {
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, sdl).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(query)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, query).expect("the query parses");
   (schema, document)
 }
 
@@ -2593,25 +2559,9 @@ fn a_discard_releases_a_completed_subtree_and_the_request_racing_it() {
 // ------------------------------------------------------------------------------------------
 
 fn start_error(sdl: &str, query: &str, operation: Option<&str>) -> StartError {
-  let schema_document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .expect("the SDL parses");
+  let schema_document = syntactic::parse(type_system_document, sdl).expect("the SDL parses");
   let schema = Schema::build(&schema_document).expect("the SDL is a schema");
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(query)
-  .expect("the query parses");
+  let document = syntactic::parse(executable_document, query).expect("the query parses");
   let mut space = Space::default();
   let mut executor = Executor::new(&schema, &document);
   executor

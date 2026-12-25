@@ -4,7 +4,7 @@
 //!
 //! GraphQL's mapper is a **wildcard-free** match, so the compiler is its own completeness check:
 //! delete an arm and `smear-parser` stops building. GraphQLx's cannot be. Its
-//! `LosslessToken` is `#[non_exhaustive]` (`smear-lexer/src/graphqlx/lossless/mod.rs:90`) where
+//! `LosslessToken` is `#[non_exhaustive]` (`smear-lexer/src/graphqlx/lossless/mod.rs`) where
 //! GraphQL's is not, and `#[non_exhaustive]` binds across the **crate** boundary — `smear-parser`
 //! is a different crate from `smear-lexer` — so rustc *requires* a wildcard arm here no matter
 //! what the mapper's author wants. The plan asked for a wildcard-free match and for "delete an
@@ -33,11 +33,12 @@ use std::{collections::BTreeSet, fs, path::PathBuf};
 
 use smear::parser::{
   graphqlx::{kinds::SyntaxKind as X, lossless::kind_map::token_kind},
-  lexer::graphqlx::lossless::{
-    LosslessLexer, LosslessState, LosslessToken, LosslessTokenKind as LK,
+  lexer::{
+    Tokens,
+    graphqlx::lossless::{LosslessLexer, LosslessState, LosslessToken, LosslessTokenKind as LK},
   },
 };
-use tokora::Lexer as _;
+use tokora::lexer::Lexed;
 
 /// One snippet, the lexer kind it must produce, and the tree image it must map to.
 ///
@@ -127,12 +128,12 @@ fn lex_one(src: &str) -> LosslessToken<&str> {
 
 /// [`lex_one`] from `state`.
 fn lex_one_from(src: &str, state: LosslessState) -> LosslessToken<&str> {
-  let mut lexer = LosslessLexer::<&str>::with_state(src, state);
-  let Some(Ok(token)) = lexer.lex() else {
+  let mut tokens = Tokens::<LosslessLexer<'_>>::resume(src, 0, state);
+  let Some(Lexed::Token(token)) = tokens.next().map(|item| item.data) else {
     panic!("`{src}` must lex as a token");
   };
   assert!(
-    lexer.lex().is_none(),
+    tokens.next().is_none(),
     "`{src}` must lex as exactly ONE token, or the case says nothing about the one it names"
   );
   token
@@ -248,7 +249,7 @@ fn the_only_fold_is_the_line_terminator() {
 
 /// The mapper's forced wildcard arm panics; it does not classify.
 ///
-/// A property of the source, so a source scan — there is no value of type `LosslessToken` that
+/// A property of the source, so a source scan — there is no value of type `LosslessTokenKind` that
 /// reaches the arm, which is the whole reason the arm is dangerous. The danger is not that the
 /// wildcard exists (rustc requires it) but that it could quietly answer: `_ => K::Error` or
 /// `_ => K::Name` would give an unmapped token a real, valid image, and nothing downstream could
@@ -269,7 +270,7 @@ fn the_mapper_wildcard_arm_panics_rather_than_classifying() {
   let mut wildcards: Vec<usize> = Vec::new();
   for (index, line) in lines.iter().enumerate() {
     let trimmed = line.trim_start();
-    if trimmed.starts_with("LosslessToken::") && trimmed.contains("=>") {
+    if trimmed.starts_with("Kind::") && trimmed.contains("=>") {
       named += 1;
     }
     // The two spellings rustc accepts for a catch-all: a binding or a hole.
@@ -280,7 +281,7 @@ fn the_mapper_wildcard_arm_panics_rather_than_classifying() {
 
   assert_eq!(
     named, 44,
-    "the mapper names {named} `LosslessToken::` arms; it must name all 44, or its wildcard is \
+    "the mapper names {named} `Kind::` arms; it must name all 44, or its wildcard is \
      carrying variants the compiler cannot tell it about"
   );
   assert_eq!(

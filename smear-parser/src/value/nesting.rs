@@ -43,33 +43,21 @@
 //! owned `unwrap_list(self)`, their `IntoSpan` bodies and their destructuring are exactly what they
 //! were.
 //!
-//! The relocation is also what makes the loop *simpler* rather than harder: because the enums have
-//! no `Drop`, [`Nestable::into_children`] takes one **by value** and matches it apart, instead of
-//! reaching through `&mut` and draining containers in place.
-//!
-//! The relocation is not slower, either. Measured on `aarch64-apple-darwin`, release, against the
-//! enum-side `Drop` this module replaced, and before the `#[inline]` mitigation reached either of
-//! them: a leaf-only container costs the same both ways, and a container whose elements themselves
-//! nest is *cheaper* here, 2.25x–2.61x the derived glue's per-element cost against the enum-side
-//! design's 2.71x–2.96x — an ordering `#[inline]` does not disturb, since it takes this side to
-//! 2.20x–2.58x. Both shapes pay for not recursing; only this one also comes out ahead once the
-//! tree actually nests.
-//!
-//! **One instrument stands behind that comparison**, unlike the band further down: the enum-side
-//! design exists only as a superseded commit on the branch that wrote this module, and the second
-//! harness measured this container against a plain `Vec`, never against that.
+//! It also leaves the walk nothing to put together again. The containers of children are taken out of
+//! a node where it lies, by [`Nestable::unlink`], and what is left of the node is shallow: the glue
+//! that its derive wrote releases it.
 //!
 //! # What makes it expressible at all
 //!
 //! **Every recursive position the value grammar forms sits behind a container** — a list's
 //! elements, a set's members, an object's fields, a map's entries. That is what gives the release a
-//! type to hang a `Drop` on, and a `Vec` it can take by [`core::mem::take`] with nothing to put
-//! back. That sentence has to name the grammar, and the next section is why.
+//! type to hang a `Drop` on, and a slot that it can empty with nothing to put back. That sentence
+//! has to name the grammar, and the next section is why.
 //!
 //! The *type* grammar does not have that property, which is why this module exports two shapes
 //! rather than one. `graphql::ast::Type` nests through a single owned `Box`, and `graphqlx`'s
 //! nests through one as well plus a generic-argument container; [`Nest`] covers the owned-pointer
-//! positions and [`Nested`] covers the container ones, over one worklist and one [`Nestable`].
+//! positions and [`Nested`] covers the container ones, over one walk and one [`Nestable`].
 //!
 //! A recursion through a *single* owned value has no such door, and [`Nest`] is the answer to it:
 //! `ty::Type`'s `List(Box<ListType<Self>>)` is the shape, there is no container in that cycle, and
@@ -78,8 +66,8 @@
 //! same fact from the other side. `Drop::drop` is handed `&mut self`, and unlinking that chain
 //! means taking the `Box` out of the `List` arm; taking anything out of a `&mut` place requires a
 //! value to leave behind, and every `Type<Name>` needs either a `Name` or another `Type` to build.
-//! There is nothing to put back. A `Vec` has `core::mem::take`; a `Box` has no equivalent, which is
-//! what the sentence above means by *door*.
+//! There is nothing to put back. An empty `Vec` is a value to leave behind; a `Box` has no
+//! equivalent, which is what the sentence above means by *door*.
 //!
 //! So the single-child cycle gets a container-shaped thing of its own. [`Nest`] holds
 //! `Option<P>`, which is a slot [`Option::take`] empties for free, and it carries the same
@@ -175,7 +163,7 @@
 //!   parameter, so the whole axis was carried by one impl and raised no new where-clause.
 //! * `Name` and `Span` on `ObjectField`, and `Span` on `MapEntry`: the same parameters seen from
 //!   the carrier instead of from the enum. `ObjectField`'s `Name` is exactly the slot its own
-//!   [`Nestable::into_children`] releases as a leaf.
+//!   [`Nestable::unlink`] releases as a leaf.
 //!
 //! **Nameable, bounded, and not reachable today anyway:**
 //!
@@ -235,7 +223,7 @@
 //! payload, so it seats nothing a bounded constructor did not.
 //!
 //! **The rule, and the argument it replaced.** *Every generic parameter that a [`Nestable`] type
-//! owns and drops in place — rather than hands to the worklist — takes the bound at every public
+//! owns and drops in place — rather than gives to the walk — takes the bound at every public
 //! door, with no exemption from a type alias.*
 //!
 //! The earlier version of this paragraph excused `Directives`, `Arguments`, `Alias`,
@@ -250,9 +238,9 @@
 //! [`Nestable`] is sealed, so the set of things this crate's release can be handed is exactly the
 //! sealed impl list. For each of those, a parameter it owns and drops in place is reachable:
 //!
-//! * `ObjectField<Name, Value, Span>` — `Value` is handed to the worklist; **`Name` and `Span` are
+//! * `ObjectField<Name, Value, Span>` — `Value` is what the walk goes on with; **`Name` and `Span` are
 //!   dropped in place and both take the bound**.
-//! * `MapEntry<Key, Value, Span>` — `Key` and `Value` are both [`Nestable`] and both handed over,
+//! * `MapEntry<Key, Value, Span>` — `Key` and `Value` are both [`Nestable`] and both gone into,
 //!   so neither is a payload; `Span` is dropped in place and takes the bound.
 //! * the six value enums, both `Type` families, both `Selection`s and `UseTree` — their
 //!   parameters are `S`, `Span` and `I`, bounded at the doors that seat them.
@@ -363,104 +351,47 @@
 //! result above, from the other direction: what costs on this stack is the size of the frame that
 //! recurses, not the number of calls made and returned from before it does.
 //!
-//! # What the worklist costs
+//! # What the walk costs
 //!
-//! The worklist allocates nothing for a leaf: a leaf is released the moment it is reached rather
-//! than handed over, so a list of a million scalars never grows it past its initial `Vec::new`,
-//! which does not allocate. **What it costs is a call, not an allocation** — every element pays
-//! one call into [`Nestable::into_children`] to find out that it is a leaf.
+//! **It asks for no memory**, whatever the shape of the tree. So a tree in a caller's arena is
+//! released without a word to the heap, and a release cannot fail for lack of memory.
 //!
-//! A tree of *n* container nodes pays that same call plus a worklist holding **one entry per
-//! ancestor of the node in hand that still has an unvisited child**. A container ancestor
-//! contributes exactly one entry however wide it is, because it is handed over whole and drained
-//! where the tree allocated it; a chain of single children contributes none at all, because the
-//! first child of a node goes into a register rather than onto the stack. So the peak follows the
-//! tree's **branching nesting**, and neither its width nor its depth.
+//! **No node moves**, but for one behind a pointer. An element is visited where the tree allocated
+//! it, and what is taken out of it is its container of children: the words of a `Vec`, whatever that
+//! holds. A container of leaves costs one look at each element beside the derived glue.
 //!
-//! ## What it cost while it was a `Vec` a container arm poured into
+//! What the walk has to come back to, a container that has an unvisited element left, it leaves **in
+//! the tree itself**: the node whose children it goes on with has an empty slot now, and that keeps
+//! it. The walk holds two containers, the one in hand and the one above it, and each of those above
+//! lies in a slot of the one below it. So the tree is a tree at each step, and where the destructor of
+//! a payload panics, what is left of it is released as every tree is.
 //!
-//! The trait pushed into a `&mut Vec<Node>` until #199's second round, and a container arm reached
-//! that worklist through `Vec::extend` — **which copies every element out of the child's own
-//! buffer into the worklist's while both are live**, and whose reserve can reallocate the worklist
-//! on top of that. The peak was then one depth-first *frontier*, so for a container of N children
-//! it was N. **This was not all #199's to begin with**: sixteen of the twenty-one `extend` sites
-//! were the six value enums' list, set, object and map arms, which have been that way since the
-//! value tree got this container in #175 — a literal `[1, 2, … N]` among them — and five were the
-//! two selection arms and the generic-argument arm #199 itself added. The repair below is one
-//! mechanism over both.
+//! In a tree of values a slot may be of another kind than what it is to keep: a list's is one for
+//! nodes, and an object's one for fields. Then the node is made anew, with the slot that it takes: see
+//! [`Nestable::remade`].
 //!
-//! Measured on `aarch64-apple-darwin`, release, one process per row, as the peak bytes held above
-//! what the tree already owned and the worklist's peak entry count:
-//!
-//! | shape | `241e589` | here |
-//! |---|---|---|
-//! | `{ f { a1 … aN } }`, N = 100 000 | 23 200 000 B / 100 000 | 928 B / 1 |
-//! | `{ f1 { x } … fN { x } }`, N = 100 000 | 928 B / 1 | 928 B / 1 |
-//! | `[[v1 … vN]]`, N = 100 000 | 8 800 000 B / 100 000 | 352 B / 1 |
-//! | an object of 100 000 fields, inside a list | 8 800 000 B / 100 000 | 352 B / 1 |
-//! | a GraphQLx map of 100 000 entries, inside a list | 17 600 000 B / 200 000 | 352 B / 1 |
-//! | lists 1 000 wide nested 100 deep, deepest child last | 5 643 264 B / 99 901 | 352 B / 1 |
-//! | lists 1 000 wide nested 100 deep, deepest child first | 88 000 B / 1 000 | 16 896 B / 100 |
-//! | `[[[[…]]]]`, 1 000 000 deep | 352 B / 1 | 352 B / 1 |
-//! | a `Type` chain 20 000 000 deep | 168 B / 1 | **0 B / 0** |
-//!
-//! **The two deep-and-wide rows are one shape in two orderings, and they are in the table because
-//! they are adversarial to opposite implementations rather than ordered.** A `Vec` worklist pops
-//! from the back, so it is the *deepest child last* ordering that leaves every level's remaining
-//! width behind it; an adopted iterator yields from the front and is dropped when spent, so it is
-//! *deepest child first* that keeps one source alive per level. Even on the ordering that suits it
-//! least this shape holds 100 entries against 1 000, because 100 is the nesting and 1 000 is the
-//! width.
-//!
-//! What is not repaired is the failure mode underneath: `Vec::push` still aborts the process when
-//! the allocator refuses and a `Drop` still cannot refuse back. What changed is the size of the
-//! request that would have to be refused.
-//!
-//! Two independent harnesses priced that call on `aarch64-apple-darwin`, release, with `#[inline]`
-//! on all six impls. **They disagree, and the band they span is the claim** — neither end of it is:
-//!
-//! * a leaf-only container, **+1.4 to +2.0 ns per element, 2.4x–3.6x** the derived glue;
-//! * a container whose elements themselves nest, **+9 to +20 ns per element**.
-//!
-//! Where the disagreement comes from, as far as it can be attributed. One harness compares two
-//! separately compiled binaries — the container as a `Vec` before this branch against [`Nested`]
-//! after — and times the release of a whole parsed document, 1 000 to 200 000 elements. The other
-//! names both containers inside one build and times the container alone, at 1 000 000. At a
-//! million elements of a fat enum the *baseline* is bandwidth-bound: it reads 1.01 ns per element
-//! against the smaller runs' 0.62–0.83, while both instruments put this container itself inside
-//! 2.2–2.8. So most of the spread is in the denominator rather than in the subject, and
-//! the additive figure is the steadier of the two readings. Neither harness is committed, so
-//! neither number is a regression target; the band is.
-//!
-//! **The adoption does not move that leaf-only end**, and it was checked rather than assumed. A
-//! third instrument of the second one's kind — both containers named in one build, 1 000 000
-//! elements, best of seven, and the base and this branch run alternately in one session — reads
-//! **3.24–3.25 ns** per element at `241e589` against **3.28–3.29** here, over a `Vec` baseline of
-//! 1.47–1.51 that both sides share: +1.75 against +1.80 additive, which is the two builds reading
-//! as one number and inside the band on both sides. Its *ratio* is 2.2x, below the band's 2.4x,
-//! and that is the denominator again — its leaf is a `Variable`, the one leaf a caller outside
-//! this crate can construct, and its baseline reads 1.47–1.51 where the committed harnesses read
-//! 0.62–1.01. The additive figure is the one the paragraph above already called the steadier.
-//!
-//! **The shape of [`Nestable::into_children`] was decided on that measurement.** It was written to
-//! *return* an answer first — `-> Children<Self::Node>`, an enum whose arms were the leaf, one
-//! child, two children and the three containers — which is the same adoption in a form that makes
-//! an implementation's contract visible in its type. Two children have to be carried in the answer,
-//! so `Children<InputValue>` is two `InputValue`s wide, and **every leaf pays to build and match a
-//! value that size to say it has nothing**: the same instrument read **4.03 ns** per element that
-//! way against 3.28 as a sink, and boxing the two-child arm — the same code with only the answer
-//! shrunk — put it back at 3.37. A leaf is the per-element path of the whole design, so it decided
-//! it. [`Worklist`]'s own header records what else the sink buys.
-//!
-//! It grows through `Vec`'s infallible `push`, deliberately and unlike `smear::json`'s value walk,
-//! which grows through `try_reserve` and reports `Error::Allocation`. A writer can refuse; a `Drop`
-//! has no return value and no caller to tell. What is bought is a failure that needs the allocator
-//! exhausted by a request proportional to the branching nesting of a tree already in memory, in
-//! place of one that arrives at a fixed depth on every machine.
+//! A chain of single children, through pointers or through containers of one element, keeps nothing
+//! anywhere: a container is given back as soon as the last of its elements was visited.
 
-use core::{convert::Infallible, fmt, marker::PhantomData, ops::Deref, slice};
+use core::{
+  alloc::Allocator,
+  convert::Infallible,
+  fmt,
+  marker::PhantomData,
+  mem::ManuallyDrop,
+  ops::{Deref, DerefMut},
+  slice,
+};
 
-use std::{boxed::Box, rc::Rc, sync::Arc, vec, vec::Vec};
+use std::{alloc::Global, boxed::Box, rc::Rc, sync::Arc, vec::Vec};
+
+use tokora::{
+  Context,
+  alloc::NewIn,
+  input::{Sp, Tok},
+  repetition::{Allocated, Capacity, DelimiterHandler, SeparatorHandler},
+  span::Spanned,
+};
 
 mod sealed {
   /// Closes [`Nestable`](super::Nestable) to this crate.
@@ -468,7 +399,7 @@ mod sealed {
   /// The trait is `pub` because it is a bound on [`Nested`](super::Nested)'s *definition* and so
   /// reaches the public signature of every value carrier. It is sealed because an outside
   /// implementation would be handed the release's invariant to keep — see
-  /// [`Nestable::into_children`](super::Nestable::into_children) — and an `into_children` that
+  /// [`Nestable::unlink`](super::Nestable::unlink) — and an `unlink` that
   /// handed nothing over for a container is the defect back again with a longer path to it.
   ///
   /// **What sealing buys is that one thing.** It fixes the set of elements a
@@ -511,7 +442,7 @@ pub(crate) use sealed::Sealed;
 /// **A node of a lower-ranked tree is not a leaf, and does not need to be.** An `InputValue` in a
 /// selection's argument list is not a `Leaf` and never will be; it is dropped where it is found
 /// because its own release is iterative, which is a different permission with a different proof —
-/// [`Nestable::into_children`] states it and [`Nestable::RANK`] makes it checkable. This trait's
+/// [`Nestable::unlink`] states it and [`Nestable::RANK`] makes it checkable. This trait's
 /// sentence stays exact because it is about payloads a caller supplies, not about the crate's own
 /// nodes.
 ///
@@ -524,7 +455,7 @@ pub(crate) use sealed::Sealed;
 /// completes [`Nested`]'s guarantee. That guarantee used to range over *the recursive positions
 /// the grammar forms*, and stopped there: `S` carried no bound at all, so a caller could
 /// instantiate it with a type owning an `InputValue` and build
-/// a cycle that runs through an arm [`Nestable::into_children`] correctly releases as a leaf.
+/// a cycle that runs through an arm [`Nestable::unlink`] correctly releases as a leaf.
 /// [`Nested`] is not on that cycle and cannot see it, so releasing one descended the caller's own
 /// derived glue at one native frame per level and aborted the process. Measured unoptimised on
 /// `aarch64-apple-darwin`, on a chain threaded through the `Variable` arm: 20 000 released,
@@ -549,7 +480,7 @@ pub(crate) use sealed::Sealed;
 ///
 /// This is the opposite choice from [`Nestable`], deliberately. That trait is sealed because an
 /// outside implementation would be handed *this crate's* loop invariant to keep, and an
-/// `into_children` that handed nothing over for a container is the defect back with a longer path
+/// `unlink` that handed nothing over for a container is the defect back with a longer path
 /// to it. Sealing reaches the implementors of `Nestable`; it never reached their payload
 /// parameters, which is the gap this trait closes and the module header derives.
 ///
@@ -1053,9 +984,12 @@ impl Leaf for std::string::String {}
 // This is also why none of them lets the defect back in: `Box<InputValue<S>>` is not a `Leaf`,
 // because `InputValue` is not, so the issue's `Option<Box<InputValue<Source>>>` gains nothing from
 // the two impls below.
-impl<T: Leaf> Leaf for Vec<T> {}
+//
+// An allocator is taken to be a leaf as well, and nothing asks it to say so: one that keeps a node of
+// these trees is a recursion of its holder's, on the terms of an owner-erasing constructor.
+impl<T: Leaf, A: Allocator> Leaf for Vec<T, A> {}
 impl<T: Leaf> Leaf for Option<T> {}
-impl<T: ?Sized + Leaf> Leaf for Box<T> {}
+impl<T: ?Sized + Leaf, A: Allocator> Leaf for Box<T, A> {}
 impl<T: ?Sized + Leaf> Leaf for Rc<T> {}
 impl<T: ?Sized + Leaf> Leaf for Arc<T> {}
 
@@ -1064,7 +998,7 @@ impl Leaf for std::borrow::Cow<'_, str> {}
 impl Leaf for std::borrow::Cow<'_, [u8]> {}
 
 // THE CRATE'S OWN CARRIERS THAT SIT IN A LEAF POSITION. A name and a path are not value nodes —
-// `Nestable::into_children` releases both where it finds them — so they have to answer the same
+// `Nestable::unlink` releases both where it finds them — so they have to answer the same
 // question their payloads do, and they answer it compositionally: each is a leaf exactly when
 // everything it owns is.
 
@@ -1179,13 +1113,13 @@ impl Leaf for hipstr_0_8::HipByt<'_> {}
 /// Both can adopt a caller's owner through `from_owner` and `try_from_owner`, and move it into
 /// shared storage that drops it through its own glue; that door is the holder's, as it is for
 /// `bytes` itself.
-#[cfg(feature = "packvec_0_1")]
-#[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_1")))]
-impl<S: packvec_0_1::InlineSize> Leaf for packvec_0_1::Vec<u8, S> {}
+#[cfg(feature = "packvec_0_2")]
+#[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_2")))]
+impl<S: packvec_0_2::InlineSize> Leaf for packvec_0_2::Vec<u8, S> {}
 
-#[cfg(feature = "packvec_0_1")]
-#[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_1")))]
-impl<S: packvec_0_1::InlineSize> Leaf for packvec_0_1::Utf8Vec<S> {}
+#[cfg(feature = "packvec_0_2")]
+#[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_2")))]
+impl<S: packvec_0_2::InlineSize> Leaf for packvec_0_2::Utf8Vec<S> {}
 
 // The scalars, which are the part of a `Copy` blanket that collides with nothing. A source
 // representation is often an interned handle rather than text, and a handle is an integer; these
@@ -1236,8 +1170,8 @@ pub trait Nestable: Sized + Sealed {
   ///
   /// # What it is for
   ///
-  /// [`into_children`](Self::into_children)'s invariant lets an implementation drop a
-  /// *lower-ranked* node in place instead of handing it over. That is only sound while the
+  /// [`unlink`](Self::unlink)'s invariant lets an implementation leave a
+  /// *lower-ranked* node in place instead of giving it away. That is only sound while the
   /// ranking is acyclic, and the acyclicity is a fact about the payload bounds rather than about
   /// this constant: a value or type payload is a [`Leaf`], and a `Leaf` holds no node of any
   /// tree, so the reverse edge — a value or a type owning a selection — cannot be written.
@@ -1251,29 +1185,45 @@ pub trait Nestable: Sized + Sealed {
   /// obligation any downstream can see or has to meet.
   const RANK: u8;
 
-  /// What the worklist walks.
+  /// Has a payload of this tree a destructor, or the allocator that the tree lies in?
   ///
-  /// For a value enum this is the enum itself. For a carrier that merely *wraps* a value — an
-  /// object's field, a map's entry — it is the value, because that is what can nest and what the
-  /// loop must be able to come back to.
-  type Node: NestNode;
+  /// A release may run a caller's code then, and that may panic. The walk holds its containers so that
+  /// they are released all the same, and has to keep them in memory for it. Where there is no such
+  /// destructor nothing can panic, and it holds them bare.
+  const DROPS_PAYLOADS: bool;
 
-  /// Consumes this element and hands every child that can itself nest to `worklist`.
+  /// Where the containers of the tree have their memory from.
+  type Alloc: Allocator;
+
+  /// The children of one node, out of the slot where they were.
+  ///
+  /// Where all slots of a tree hold its nodes themselves this is a `Vec` of them. A value may have
+  /// fields or entries in a slot instead: see [`NestNode`].
+  type Children: Children;
+
+  /// Takes the children of this element out of it, if it has any, and gives them.
+  ///
+  /// A node of any of these trees holds its children in **one** container, or it holds one child
+  /// behind a pointer: then it becomes that child, and gives what that one holds. A map entry has two
+  /// nodes: it gives what the value has, and what the key has when it is asked again.
+  ///
+  /// The element stays where it is, and whoever holds it releases it afterwards. A container of
+  /// children is taken by the words that it is, so no node in it moves.
   ///
   /// # The invariant the bound rests on
   ///
-  /// **Anything not handed over is released here, so anything not handed over must cost this
-  /// crate's release O(1) native frames.** Two kinds of thing do:
+  /// **What is left in the element is released with it, so all of that must cost this crate's
+  /// release O(1) native frames.** Two kinds of thing do:
   ///
-  /// * a **leaf** — it has no [`Nestable`] impl, so its `into_children` does not exist, it hands
-  ///   nothing over and it releases nothing further *of this crate's*;
+  /// * a **leaf** — it has no [`Nestable`] impl, so it has no children to give and it releases nothing
+  ///   further *of this crate's*;
   /// * a node of a **lower-ranked tree** — it has an iterative release *of its own*. Dropping one
-  ///   here runs its container's [`Drop`], which spins up that tree's own worklist and drains it
-  ///   on the heap. Its recursive positions sit behind its own containers, not behind this call,
-  ///   so its depth costs this stack nothing.
+  ///   here runs its container's [`Drop`], which walks that tree in a loop of its own. Its recursive
+  ///   positions sit behind its own containers, not behind this call, so its depth costs this stack
+  ///   nothing.
   ///
-  /// What is *not* allowed is dropping a container of **this** tree in place instead of handing it
-  /// over: that would add a frame per level, which is the recursion back again wearing a worklist.
+  /// What is *not* allowed is leaving a container of **this** tree in place instead of giving it:
+  /// that would add a frame per level, which is the recursion back again wearing a loop.
   ///
   /// ## What "O(1) frames" is a statement about, and what it is not
   ///
@@ -1289,9 +1239,8 @@ pub trait Nestable: Sized + Sealed {
   ///
   /// **What matters is that the two do not compound.** A `Deep` of length *k* seated at every
   /// `Name` in a tree of depth *d* costs O(*k*) frames once per node, released and returned from
-  /// before the next node is reached — never O(*d* × *k*). The tree's depth is paid on the heap by
-  /// [`Worklist`]; only the payload's own depth is ever on the stack, and only one payload's worth
-  /// at a time.
+  /// before the next node is reached — never O(*d* × *k*). The tree's depth is written down in the
+  /// tree; only the payload's own depth is ever on the stack, and only one payload's worth at a time.
   ///
   /// A caller who wants that *k* bounded bounds it in their own type. It is the same line the
   /// crate draws for an owner-erasing constructor: a holder's own drop glue is the holder's.
@@ -1328,67 +1277,119 @@ pub trait Nestable: Sized + Sealed {
   /// lower-ranked tree is not a leaf and does not have to be; it is admitted by the second bullet
   /// above, on the strength of its own iterative release. An arm an implementation treats as a leaf
   /// still releases whatever its payload parameters were instantiated with, and a caller who put a
-  /// value tree in one of those has a recursion here that no implementation can hand over. For the
+  /// value tree in one of those has a recursion here that no implementation can give away. For the
   /// value tree's payload parameters that is now a type error rather than an abort: [`Leaf`] is
   /// the bound `S`, `Span` and `I` carry at the constructors that seat them, and it says exactly
   /// what this paragraph needs — dropping the payload reaches no node. The *type* carriers'
   /// own `Span` takes it at their four constructors for the same reason; see [`Nested`] for the
   /// scope that follows and [`Nest`] for that tree's half of it.
   ///
-  /// # A container is handed over, never poured
-  ///
-  /// The worklist took a `&mut Vec<Self::Node>` until #199's second round, and a container arm
-  /// reached it through [`Vec::extend`] — which **copies every element out of the child's own
-  /// buffer into the worklist's while both are live**, and whose reserve can reallocate the
-  /// worklist on top of that. Releasing `{ f { a1 … aN } }` therefore held the selection set twice
-  /// over. Measured on `aarch64-apple-darwin`, release, at N = 100 000: **23 200 000 bytes** of
-  /// storage above what the tree already owned, which is 100 000 × `size_of::<Selection>`. The
-  /// `Vec` that stood in that position before this container did released its elements in place
-  /// and allocated *nothing*, so for the two selection arms the worklist was a regression and not
-  /// only an incomplete repair.
-  ///
-  /// [`Worklist::adopt`] and its two carrier siblings are what remove it: a container arm hands
-  /// its `Vec` over and the walk drains it where the tree allocated it, so no element is ever
-  /// copied from one buffer to another. The same shape at the same N now peaks at **928 bytes**,
-  /// which is the worklist's own first allocation and nothing else.
-  ///
   /// The implementations match exhaustively and without a wildcard arm, so a variant added to one
   /// of these enums is a compile error here rather than a silent return to recursing.
-  fn into_children(self, worklist: &mut Worklist<Self::Node>);
+  fn unlink(&mut self) -> Option<Self::Children>;
+
+  /// Puts `children` into the slot that [`unlink`](Self::unlink) has emptied. They come back if this
+  /// element has no slot for children of their kind.
+  #[must_use]
+  fn relink(&mut self, children: Self::Children) -> Option<Self::Children>;
+
+  /// Takes out again what [`relink`](Self::relink) has put into this element, if it was given
+  /// anything.
+  #[inline]
+  fn relinked(&mut self) -> Option<Self::Children> {
+    self.unlink()
+  }
+
+  /// The element with a slot for children of this kind, and with `children` in it.
+  ///
+  /// It is asked where `relink` gave them back, and that is in a tree of values alone: every other
+  /// tree has slots of one kind.
+  #[inline]
+  #[must_use]
+  fn remade(self, _children: Self::Children) -> Self {
+    self
+  }
 }
 
-/// A node the release walks, and the two carriers a container of its children may hold instead of
-/// nodes.
+/// A container of the children of one node, as the walk has it in hand.
 ///
-/// A list's, a set's and a selection set's container holds the node itself, so [`Worklist::adopt`]
-/// takes one as it stands. An **object**'s container holds fields and a **map**'s holds entries,
-/// and those are the only two positions in either dialect where the children of one node are
-/// stored as something other than nodes. Naming both here is what lets
-/// [`adopt_fields`](Worklist::adopt_fields) and [`adopt_entries`](Worklist::adopt_entries) take
-/// those containers over whole as well.
+/// It is released from the last element on, so its length says how far that has come.
+pub trait Children: Sized + Sealed {
+  /// Releases elements from the last one on, up to one that has children, and gives those. That one
+  /// stays, as the last.
+  fn below(&mut self) -> Option<Self>;
+
+  /// Is the last element all that is left, and has it given all that it had?
+  fn is_spent(&self) -> bool;
+
+  /// Has the last element keep `above` in the slot where its children were.
+  fn keep(&mut self, above: Self);
+
+  /// Takes what the last element keeps.
+  fn kept(&mut self) -> Option<Self>;
+
+  /// Releases the last element, if it has given all that it had.
+  fn pass(&mut self);
+}
+
+impl<T, A: Allocator> Sealed for Vec<T, A> {}
+
+/// The children of a node whose tree has slots of one kind.
+impl<N, A> Children for Vec<N, A>
+where
+  N: Nestable<Children = Vec<N, A>, Alloc = A>,
+  A: Allocator,
+{
+  #[inline]
+  fn below(&mut self) -> Option<Self> {
+    below(self)
+  }
+
+  #[inline]
+  fn is_spent(&self) -> bool {
+    self.len() == 1
+  }
+
+  #[inline]
+  fn keep(&mut self, above: Self) {
+    if let Some(last) = self.last_mut() {
+      // Its children came out of a slot of this kind, so nothing comes back.
+      drop(last.relink(above));
+    }
+  }
+
+  #[inline]
+  fn kept(&mut self) -> Option<Self> {
+    kept(self)
+  }
+
+  #[inline]
+  fn pass(&mut self) {
+    pass(self);
+  }
+}
+
+/// A value whose children may stand in a carrier each, and the two carriers there are.
 ///
-/// Without them an object arm would have to project its container into a `Vec<Self>`, which is
-/// exactly the copy the worklist exists to remove: measured on `aarch64-apple-darwin`, release, an
-/// object of 100 000 fields cost **8 800 000 bytes** of worklist that way, and a GraphQLx map of
-/// 100 000 entries **17 600 000**. Both are 352 bytes now, and that is one allocation.
+/// A list's and a set's container holds values themselves. An **object**'s holds fields and a
+/// **map**'s holds entries, and those are the only two positions in either dialect where the children
+/// of one node are stored as something other than nodes. Naming both here is what lets the release
+/// take each of these containers as it stands. Else an object would have to project its fields into a
+/// `Vec` of values: a copy of every one.
 ///
-/// A node with neither names [`Absent`], which is uninhabited: the lane is then not merely unused
-/// but unreachable, and a reader does not have to check.
-pub trait NestNode: Nestable<Node = Self> {
+/// A dialect without one of them names [`Absent`] for it.
+pub trait NestNode: Nestable {
   /// The carrier an object's container holds: a span, a name, and one node.
-  type Field: Nestable<Node = Self>;
+  type Field: Nestable<Children = Self::Children, Alloc = Self::Alloc>;
 
   /// The carrier a map's container holds: a span and two nodes.
-  type Entry: Nestable<Node = Self>;
+  type Entry: Nestable<Children = Self::Children, Alloc = Self::Alloc>;
 }
 
 /// A carrier a node does not have.
 ///
-/// Uninhabited, so `Vec<Absent<N>>` can only ever be empty and
-/// [`Worklist::adopt_fields`] or [`adopt_entries`](Worklist::adopt_entries) over it can hand
-/// nothing over. GraphQL has no map literal, and neither dialect's *type* grammar or selection
-/// grammar has either carrier; each of those names this for the lanes it does not use, and the
-/// walk's arms for them are dead by construction rather than by inspection.
+/// Uninhabited, so a container of these is an empty one. GraphQL has no map literal, and its values
+/// name this for the entries of one.
 pub struct Absent<N> {
   never: Infallible,
   node: PhantomData<N>,
@@ -1397,236 +1398,247 @@ pub struct Absent<N> {
 impl<N> Sealed for Absent<N> {}
 
 impl<N: NestNode> Nestable for Absent<N> {
-  /// The placeholder stands in a lane of `N`'s own tree, so it carries `N`'s rank. It is
+  /// The placeholder stands where a carrier of `N`'s own tree would, so it carries `N`'s rank. It is
   /// uninhabited, so nothing ever reads it.
   const RANK: u8 = N::RANK;
 
-  type Node = N;
+  const DROPS_PAYLOADS: bool = N::DROPS_PAYLOADS;
+
+  type Alloc = N::Alloc;
+  type Children = N::Children;
 
   #[inline]
-  fn into_children(self, _worklist: &mut Worklist<N>) {
+  fn unlink(&mut self) -> Option<N::Children> {
+    match self.never {}
+  }
+
+  #[inline]
+  fn relink(&mut self, _: N::Children) -> Option<N::Children> {
     match self.never {}
   }
 }
 
-/// Where an element hands its children, and the walk's own storage.
-///
-/// # What is on it, and what is deliberately not
-///
-/// A source is either **a container the tree already owned** — adopted, never copied — or **one**
-/// node held by value, which is a *second* handover waiting for the first one's subtree to finish:
-/// a map entry's second half. A chain of single children is on neither: [`push`](Self::push) puts
-/// the first child in a register instead, so a `Nest` chain of any depth leaves the stack empty
-/// and allocates nothing. Measured on `aarch64-apple-darwin`, release: `graphql::ast::Type` nested
-/// **20 000 000** deep releases in **0 bytes** and 0 entries.
-///
-/// # Why this is not the design the first round rejected
-///
-/// That round refused *a stack of owned iterators, one per level*, because a chain 20 000 000
-/// levels deep would put 20 000 000 entries on it — trading a width worst case for a depth one.
-/// Two things make this different, and both are load-bearing:
-///
-/// * **A single child never reaches the stack.** [`push`](Self::push) fills the register, and the
-///   register is what a chain runs through. A chain has no entries here at all.
-/// * **A source is dropped the moment its last child is taken**, not when it is next reached. So a
-///   chain of *one-element containers* — `[[[[…]]]]`, which a caller can nest without limit —
-///   pushes and pops one entry per level and peaks at one, rather than leaving a spent iterator
-///   behind per level. Measured at 1 000 000 levels: **one** entry, 352 bytes.
-///
-/// What is left is one entry per ancestor of the node in hand that still has an unvisited child,
-/// and **a container ancestor contributes one entry however wide it is**. That is a bound on the
-/// tree's *branching* nesting, and it is what [`Nested::drop`]'s own documentation measures.
-///
-/// # Why it is a sink and not a returned answer
-///
-/// It was written the other way first — `fn into_children(self) -> Children<Self::Node>`, an enum
-/// whose arms were the leaf, one child, two children and the three containers — and that shape is
-/// **measurably worse on the one path that runs per element**. Two children have to be carried in
-/// the answer, so `Children<InputValue>` is two `InputValue`s wide, and *every leaf* pays to build
-/// and match a value that size to say it has no children at all. Measured on
-/// `aarch64-apple-darwin`, release, 1 000 000 leaves in one container, all three shapes read by
-/// one instrument in one session: **3.28 ns** per element as a sink, **4.03** as a returned enum,
-/// and **3.37** with the two-child arm boxed — the same code with only the answer shrunk, so the
-/// difference is the size and nothing else. `241e589` reads 3.24–3.25 on that instrument, which is
-/// the sink and not the enum.
-///
-/// The sink costs nothing because a leaf's `into_children` is an empty body: there is no answer to
-/// build. It also lets a **map entry hand both halves over by forwarding to each**, which the
-/// returned form could not do without either an allocation or merging two answers — and merging
-/// two container answers is the copy this whole change removes.
-pub struct Worklist<N: NestNode> {
-  /// The one child a chain hands over, kept out of the stack so a chain never allocates.
-  ///
-  /// `None` whenever **the walk** calls [`Nestable::into_children`], because the walk empties it
-  /// before calling and nothing else fills it. So the first child a node hands over lands here and
-  /// is taken next, which is the whole of why a chain has no stack entries.
-  ///
-  /// It is *not* `None` at every call: an implementation may forward to a second
-  /// `into_children` — a map entry does, once per half — and that second handover finds this
-  /// occupied and takes a stack entry. That is the case [`push`](Self::push) exists to be total
-  /// over.
-  next: Option<N>,
-  /// The sources of children the walk has reached but not drained, innermost last.
-  sources: Vec<Source<N>>,
+/// The children of a value, by what the container of them holds.
+pub enum Container<N: NestNode> {
+  /// The elements of a list, a set or an expression.
+  Nodes(Vec<N, N::Alloc>),
+  /// The fields of an object.
+  Fields(Vec<N::Field, N::Alloc>),
+  /// The entries of a map.
+  Entries(Vec<N::Entry, N::Alloc>),
 }
 
-/// One source of children the walk has not reached yet.
-enum Source<N: NestNode> {
-  /// A child the walk must come back to, held by value because there is no container in that
-  /// position to adopt: the second of the two a map **type** hands over, or the child of the
-  /// second half a map entry forwards to. It is the only entry that holds a node rather than a
-  /// container.
-  Second(Option<N>),
-  /// A container of nodes, drained where the tree allocated it.
-  Nodes(vec::IntoIter<N>),
-  /// A container of object fields, drained where the tree allocated it.
-  Fields(vec::IntoIter<N::Field>),
-  /// A container of map entries, drained where the tree allocated it.
-  Entries(vec::IntoIter<N::Entry>),
+impl<N: NestNode> Sealed for Container<N> {}
+
+impl<N> Children for Container<N>
+where
+  N: NestNode<Children = Container<N>>,
+{
+  #[inline]
+  fn below(&mut self) -> Option<Self> {
+    match self {
+      Self::Nodes(nodes) => below(nodes),
+      Self::Fields(fields) => below(fields),
+      Self::Entries(entries) => below(entries),
+    }
+  }
+
+  #[inline]
+  fn is_spent(&self) -> bool {
+    match self {
+      Self::Nodes(nodes) => nodes.len() == 1,
+      Self::Fields(fields) => fields.len() == 1,
+      // An entry has two halves, and the other one may have children too.
+      Self::Entries(_) => false,
+    }
+  }
+
+  #[inline]
+  fn keep(&mut self, above: Self) {
+    match self {
+      Self::Nodes(nodes) => keep(nodes, above),
+      Self::Fields(fields) => keep(fields, above),
+      Self::Entries(entries) => keep(entries, above),
+    }
+  }
+
+  #[inline]
+  fn kept(&mut self) -> Option<Self> {
+    match self {
+      Self::Nodes(nodes) => kept(nodes),
+      Self::Fields(fields) => kept(fields),
+      Self::Entries(entries) => kept(entries),
+    }
+  }
+
+  #[inline]
+  fn pass(&mut self) {
+    match self {
+      Self::Nodes(nodes) => pass(nodes),
+      Self::Fields(fields) => pass(fields),
+      Self::Entries(_) => {}
+    }
+  }
 }
 
-impl<N: NestNode> Worklist<N> {
-  /// An empty worklist, allocating nothing.
-  #[inline]
-  pub(crate) const fn new() -> Self {
-    Self {
-      next: None,
-      sources: Vec::new(),
+/// See [`Children::below`].
+#[inline]
+fn below<T: Nestable>(elements: &mut Vec<T, T::Alloc>) -> Option<T::Children> {
+  while let Some(last) = elements.last_mut() {
+    if let Some(children) = last.unlink() {
+      return Some(children);
+    }
+    pass(elements);
+  }
+  None
+}
+
+/// See [`Children::keep`].
+#[inline]
+fn keep<T: Nestable>(elements: &mut Vec<T, T::Alloc>, above: T::Children) {
+  let Some(above) = elements.last_mut().and_then(|last| last.relink(above)) else {
+    return;
+  };
+  // The element is made anew, with a slot that takes them, and goes back to where it was. That asks
+  // for no memory, and the comparison lets the compiler see it.
+  if let Some(last) = elements.pop() {
+    let last = last.remade(above);
+    if elements.len() < elements.capacity() {
+      elements.push(last);
     }
   }
+}
 
-  /// Hands one child over.
-  ///
-  /// The first child a node hands over goes into a register and the walk takes it next, so a chain
-  /// of single children never touches the stack and never allocates. A *second* handover — a map
-  /// type's value after its key, or a map entry's second half — finds the register occupied and is
-  /// the only thing that ever puts a node on the stack.
-  #[inline]
-  pub fn push(&mut self, child: N) {
-    match self.next {
-      None => self.next = Some(child),
-      Some(_) => self.sources.push(Source::Second(Some(child))),
+/// See [`Children::kept`].
+#[inline]
+fn kept<T: Nestable>(elements: &mut [T]) -> Option<T::Children> {
+  elements.last_mut().and_then(T::relinked)
+}
+
+/// Releases the last element.
+#[inline]
+fn pass<T, A: Allocator>(elements: &mut Vec<T, A>) {
+  elements.truncate(elements.len().saturating_sub(1));
+}
+
+/// Releases all that nests in the elements of a container, and the elements. The children of one
+/// element are released before the next one is looked at.
+#[inline(never)]
+fn release<T: Nestable>(elements: &mut Vec<T, T::Alloc>) {
+  while let Some(last) = elements.last_mut() {
+    release_below(last);
+    pass(elements);
+  }
+}
+
+/// Releases all that nests below an element, which is shallow then.
+#[inline]
+fn release_below<T: Nestable>(element: &mut T) {
+  while let Some(children) = element.unlink() {
+    if T::DROPS_PAYLOADS {
+      walk::<T::Children, Owned<T::Children>>(children);
+    } else {
+      walk::<T::Children, ManuallyDrop<T::Children>>(children);
     }
   }
+}
 
-  /// Hands a container of nodes over whole.
-  ///
-  /// The `Vec` is **taken**, not read: the walk drains it where the tree allocated it, so no
-  /// element is copied and the worklist grows by one entry however wide the container is.
-  #[inline]
-  pub fn adopt(&mut self, nodes: Vec<N>) {
-    if !nodes.is_empty() {
-      self.sources.push(Source::Nodes(nodes.into_iter()));
-    }
-  }
-
-  /// Hands a container of object fields over whole, on the same terms as [`adopt`](Self::adopt).
-  #[inline]
-  pub fn adopt_fields(&mut self, fields: Vec<N::Field>) {
-    if !fields.is_empty() {
-      self.sources.push(Source::Fields(fields.into_iter()));
-    }
-  }
-
-  /// Hands a container of map entries over whole, on the same terms as [`adopt`](Self::adopt).
-  #[inline]
-  pub fn adopt_entries(&mut self, entries: Vec<N::Entry>) {
-    if !entries.is_empty() {
-      self.sources.push(Source::Entries(entries.into_iter()));
-    }
-  }
-
-  /// Releases everything handed over since the last time this returned.
-  ///
-  /// `#[inline]`, and **the leaf is what pays for it**: a container of a million scalars calls
-  /// this a million times and every one of those calls has nothing to do, so what it must not have
-  /// to do is enter the walk to find that out.
-  #[inline]
-  fn drain(&mut self) {
-    if self.next.is_some() || !self.sources.is_empty() {
-      self.walk();
-    }
-  }
-
-  /// The walk itself, entered only when something was handed over.
-  ///
-  /// Depth-first, and exactly so: the children of the node in hand are always taken before
-  /// anything reached earlier, because the register is served first and a source is pushed on top
-  /// of the sources already there and drained to nothing before any of them is touched again.
-  fn walk(&mut self) {
-    loop {
-      match self.next.take() {
-        Some(node) => node.into_children(self),
-        None => {
-          if !self.step() {
-            return;
-          }
+/// Releases a container and all below it.
+///
+/// It goes down into the children of a node at once, and comes back to the container of that node for
+/// what is left in it. `above` is the one that it comes back to, and that one's last element, the node
+/// it went down through, keeps the one above in turn: in the slot where its children were. So the way
+/// back lies in the tree, which is a tree at each step, upside down as far as the walk has come.
+///
+/// Each container is wrapped as soon as it is there, and before anything else is released: see
+/// [`Held`].
+#[inline(never)]
+fn walk<C: Children, H: Held<C>>(children: C) {
+  let (mut at, mut above) = (H::hold(children), None::<H>);
+  loop {
+    (at, above) = if let Some(below) = at.below() {
+      let below = H::hold(below);
+      if at.is_spent() {
+        // There is nothing in it to come back for.
+        drop(at.give());
+        (below, above)
+      } else {
+        if let Some(above) = above {
+          at.keep(above.give());
         }
+        (below, Some(at))
       }
-    }
+    } else {
+      drop(at.give());
+      let Some(mut back) = above else { return };
+      let above = back.kept().map(H::hold);
+      back.pass();
+      (back, above)
+    };
+  }
+}
+
+/// How the walk holds a container that it has in hand.
+///
+/// The words of a container are moved at each step. Where the destructor of a payload may panic they
+/// have to stand in memory, for the release that follows then, and a word that was just written there
+/// is slow to move with its neighbours. That is [`Owned`]. Where no payload has a destructor nothing
+/// panics, and [`ManuallyDrop`] leaves the words in registers. The walk gives back every container that
+/// it holds, by [`give`](Self::give).
+trait Held<C>: DerefMut<Target = C> + Sized {
+  fn hold(container: C) -> Self;
+  fn give(self) -> C;
+}
+
+impl<C> Held<C> for ManuallyDrop<C> {
+  #[inline]
+  fn hold(container: C) -> Self {
+    Self::new(container)
   }
 
-  /// Takes one child from the innermost source that still has one, and takes it apart.
-  ///
-  /// A source is dropped the moment its last child is taken rather than when it is next reached,
-  /// and that is not tidiness: without it a chain of one-element containers leaves one spent
-  /// iterator on the stack per level, and the walk's storage would follow the depth after all.
-  fn step(&mut self) -> bool {
-    loop {
-      let Some(source) = self.sources.last_mut() else {
-        return false;
-      };
-      match source {
-        Source::Second(slot) => {
-          if let Some(node) = slot.take() {
-            self.sources.pop();
-            node.into_children(self);
-            return true;
-          }
-        }
-        Source::Nodes(nodes) => {
-          if let Some(node) = nodes.next() {
-            let spent = nodes.as_slice().is_empty();
-            if spent {
-              self.sources.pop();
-            }
-            node.into_children(self);
-            return true;
-          }
-        }
-        Source::Fields(fields) => {
-          if let Some(field) = fields.next() {
-            let spent = fields.as_slice().is_empty();
-            if spent {
-              self.sources.pop();
-            }
-            field.into_children(self);
-            return true;
-          }
-        }
-        Source::Entries(entries) => {
-          if let Some(entry) = entries.next() {
-            let spent = entries.as_slice().is_empty();
-            if spent {
-              self.sources.pop();
-            }
-            entry.into_children(self);
-            return true;
-          }
-        }
-      }
-      self.sources.pop();
-    }
+  #[inline]
+  fn give(self) -> C {
+    Self::into_inner(self)
+  }
+}
+
+/// A container that is released with what holds it.
+struct Owned<C>(C);
+
+impl<C> Deref for Owned<C> {
+  type Target = C;
+
+  #[inline]
+  fn deref(&self) -> &C {
+    &self.0
+  }
+}
+
+impl<C> DerefMut for Owned<C> {
+  #[inline]
+  fn deref_mut(&mut self) -> &mut C {
+    &mut self.0
+  }
+}
+
+impl<C> Held<C> for Owned<C> {
+  #[inline]
+  fn hold(container: C) -> Self {
+    Self(container)
+  }
+
+  #[inline]
+  fn give(self) -> C {
+    self.0
   }
 }
 
 /// A container whose release is a loop rather than a descent.
 ///
 /// **Every trait it implements answers as `Vec`'s does.** It derefs to a slice, collects from an
-/// iterator, compares, hashes, clones and prints the same, and tokora's `Container` and
-/// `DelimiterHandler` get the same answers `Vec` gives them, `max_capacity` included. The one
-/// thing it adds is the [`Drop`] that keeps a value nested through this crate's own carriers from
-/// taking the process with it, however deep it is.
+/// iterator, compares, hashes, clones and prints the same, and tokora's repetitions fill it as they
+/// fill a `Vec`. The one thing it adds is the [`Drop`] that keeps a value nested through this crate's
+/// own carriers from taking the process with it, however deep it is.
 ///
 /// It is not `Vec`'s whole *surface*, and that is the weaker claim to make. There is no
 /// `DerefMut`, no `AsMut`, no `Extend`, no `PartialOrd`, no cross-type `PartialEq`, and no
@@ -1663,7 +1675,7 @@ impl<N: NestNode> Worklist<N> {
 /// **It covers every leaf too, and that half is newer than the rest of this paragraph.** A leaf is
 /// a position holding no node of this crate's own — a name's spelling, a scalar's text — and what
 /// sits there is the caller's `S`. `S` used to carry no bound, so instantiating it with a type
-/// that owns a value built a cycle running through an arm [`Nestable::into_children`] correctly
+/// that owns a value built a cycle running through an arm [`Nestable::unlink`] correctly
 /// releases as a leaf: this container is not on that cycle and cannot see it, so releasing one
 /// descended the caller's own derived glue at one native frame per level. Measured unoptimised on
 /// `aarch64-apple-darwin`, on a chain threaded through an object field's name: 1 000 released,
@@ -1675,7 +1687,7 @@ impl<N: NestNode> Worklist<N> {
 /// honest `Leaf` may be a deep linked list of the caller's own, and dropping one costs what its
 /// holder shaped it to cost. This container's guarantee is about **its** stack use: O(1) native
 /// frames per node, so a payload of depth *k* is paid once per node and never multiplied by the
-/// tree's depth. See [`Leaf`] and [`Nestable::into_children`].
+/// tree's depth. See [`Leaf`] and [`Nestable::unlink`].
 ///
 /// It covers a node reached through GraphQLx's **`Span`** as well, and that axis was the wider of
 /// the two: that pair is the only one leaving `Span` a parameter, every carrier in the dialect
@@ -1691,129 +1703,105 @@ impl<N: NestNode> Worklist<N> {
 /// derives the rest: which parameters are a way in and where each takes its bound, which is
 /// bounded but has no public constructor to reach it through anyway, and which cannot hold a node
 /// at all.
-pub struct Nested<T: Nestable> {
-  values: Vec<T>,
+pub struct Nested<T: Nestable<Alloc = A>, A: Allocator = Global> {
+  /// `Some` for the whole observable life of the value: what empties it is [`into_vec`](Self::into_vec)
+  /// and the release, and neither lets anybody look at it afterwards.
+  ///
+  /// It costs nothing: a `Vec` has a niche.
+  elements: Option<Vec<T, A>>,
 }
 
-impl<T: Nestable> Nested<T> {
-  /// Wraps a `Vec` of elements.
-  #[inline]
-  pub const fn new(values: Vec<T>) -> Self {
-    Self { values }
-  }
-
+impl<T: Nestable<Alloc = Global>> Nested<T> {
   /// An empty container, allocating nothing.
   #[inline]
   #[must_use]
   pub const fn empty() -> Self {
     Self::new(Vec::new())
   }
+}
+
+impl<T: Nestable<Alloc = A>, A: Allocator> Nested<T, A> {
+  /// Wraps a `Vec` of elements.
+  #[inline]
+  pub const fn new(elements: Vec<T, A>) -> Self {
+    Self {
+      elements: Some(elements),
+    }
+  }
+
+  /// An empty container that takes its memory from `alloc` when it is given elements.
+  #[inline]
+  #[must_use]
+  pub fn empty_in(alloc: A) -> Self {
+    Self::new(Vec::new_in(alloc))
+  }
 
   /// The elements as a slice.
   #[inline]
   pub fn as_slice(&self) -> &[T] {
-    &self.values
+    self.elements.as_deref().unwrap_or_default()
   }
 
   /// Adds one element to the end.
   #[inline]
   pub fn push(&mut self, value: T) {
-    self.values.push(value);
+    match &mut self.elements {
+      Some(elements) => elements.push(value),
+      None => unreachable!("a live `Nested` always holds its elements"),
+    }
   }
 
   /// Consumes this container and returns the elements.
   ///
   /// Takes rather than moves the field out: this type implements [`Drop`], which is `E0509`'s
-  /// trigger, and taking is what a `Vec` supports for free.
+  /// trigger, and taking is what an `Option` supports for free.
   #[inline]
   #[must_use]
-  pub fn into_vec(mut self) -> Vec<T> {
-    core::mem::take(&mut self.values)
+  pub fn into_vec(mut self) -> Vec<T, A> {
+    match self.elements.take() {
+      Some(elements) => elements,
+      None => unreachable!("a live `Nested` always holds its elements"),
+    }
+  }
+
+  /// Takes the elements out for a release, if there are any: nobody looks at this container again but
+  /// the release.
+  #[inline]
+  pub(crate) fn take_some(&mut self) -> Option<Vec<T, A>> {
+    if self.as_slice().is_empty() {
+      return None;
+    }
+    self.elements.take()
+  }
+
+  /// Puts elements into a slot that has none, for a release.
+  #[inline]
+  pub(crate) fn refill(&mut self, elements: Vec<T, A>) {
+    // It may still hold a container, which has no element and can have a block all the same.
+    drop(self.elements.replace(elements));
   }
 }
 
-impl<T: Nestable> Drop for Nested<T> {
-  /// A depth-first walk: one element is taken apart and its subtree drained to nothing before the
-  /// next element is touched at all.
-  ///
-  /// # Why the two loops are nested rather than sequential
-  ///
-  /// Taking every element apart first and draining afterwards releases the same tree — and puts
-  /// one entry on the worklist per *top-level element* before a single one comes off. **Width is
-  /// not what the parser's nesting ceiling bounds.** `{ f1 { x } … fN { x } }` nests two levels and
-  /// is N wide, and N is the caller's: a document that ceiling admits carries any number of
-  /// siblings. Measured on `aarch64-apple-darwin`, release, on a selection set of exactly that
-  /// shape at N = 100 000, the worklist peaked at **100 000** entries sequential and **1**
-  /// interleaved. The interleaved half was re-read at `241e589` and again here, and both read
-  /// **one** entry and **928 bytes** above the tree — the worklist's own first allocation, and
-  /// nothing else. This change does not touch that property; the sequential figure is round one's
-  /// and stands on the shape it measured, which no longer exists in this file.
-  ///
-  /// # What the peak follows, which is neither the width nor the depth
-  ///
-  /// It is one entry per **ancestor of the node in hand that still has an unvisited child**, and a
-  /// container ancestor contributes exactly one entry however wide it is. A container is handed
-  /// over whole and drained where the tree allocated it, so `{ f { a1 … aN } }` peaks at **one**
-  /// entry and **928 bytes** at N = 100 000 — against 100 000 entries and 23 200 000 bytes when
-  /// the worklist was a `Vec` a container arm `extend`ed into. A single child does not reach the
-  /// worklist at all, and a source is dropped the moment its last child is taken, so neither a
-  /// pointer chain nor a chain of one-element containers grows it: measured at 20 000 000 levels
-  /// of `Type` for the first (**0 entries, 0 bytes**) and 1 000 000 levels of `[[[[…]]]]` for the
-  /// second (**one** entry, 352 bytes).
-  ///
-  /// What is left is the tree's *branching* nesting. Lists a thousand wide nested a hundred deep
-  /// peak at **100** entries and 16 896 bytes on the ordering that suits this walk least, against
-  /// 1 000 entries and 88 000 bytes before — one per level, which is the walk's own path and
-  /// nothing about the width. The module header has both orderings and why they differ.
-  ///
-  /// **`Vec::push` aborts the process when the allocator refuses, and a `Drop` cannot refuse
-  /// back** — it has no return value and no caller to tell it to. That surface is still here; what
-  /// it now takes to reach it is a request proportional to the branching nesting of a tree already
-  /// in memory, rather than to a frontier of it.
-  ///
-  /// # What the interleave costs
-  ///
-  /// Nothing measurable on a leaf-only container, and it is *cheaper* once the elements nest. A
-  /// leaf-only container hands nothing over, so the outer loop is one call into `into_children`
-  /// and the two checks that find nothing came back. Measured against the sequential shape in the same build on
-  /// `aarch64-apple-darwin`, release, 1 000 000 `Null` leaves, best of eleven releases and five
-  /// interleaved runs a side: **3.218–3.226 ns** per element sequential against
-  /// **3.219–3.224 ns** interleaved, which is the two shapes reading as one number. On 1 000 000
-  /// elements that each nest one level the same instrument read **30.6–30.8 ns** sequential
-  /// against **22.8–23.0 ns** interleaved, about **26% cheaper**, because the worklist that had
-  /// grown to a million entries never left its first allocation.
-  ///
-  /// That instrument compares the two loop shapes and nothing else, and it was read on the
-  /// `extend`-based worklist this one replaced — it says which loop the module header's band was
-  /// measured on, not what the band is. The leaf-only end is unmoved by either change, and the
-  /// module header has the interleaved base-against-branch reading that establishes it; the
-  /// nesting end was read sequentially and both the interleave and the adoption only lower it.
+impl<T: Nestable<Alloc = A>, A: Allocator> Drop for Nested<T, A> {
+  #[inline]
   fn drop(&mut self) {
-    // `Vec::new` does not allocate, and a container of leaves never gives it a reason to: a leaf
-    // hands nothing over and is released where it is reached. It is not released for free,
-    // though — every element still pays a call into `into_children` to find out it is a leaf, and
-    // that call is the whole of the cost. Two harnesses priced it on `aarch64-apple-darwin`,
-    // release, and they bracket it rather than agree: +1.4 to +2.0 ns per element on a leaf-only
-    // container, 2.4x to 3.6x the derived glue. The module header says which instrument read
-    // which end, and why.
-    let mut worklist = Worklist::new();
-    for element in core::mem::take(&mut self.values) {
-      element.into_children(&mut worklist);
-      // Drained to nothing before the next element is touched, which is what keeps the peak at
-      // one path instead of the sum over the whole container.
-      worklist.drain();
+    // The slot in every node that the walk releases is empty, and comes here with the node's glue.
+    if let Some(elements) = &mut self.elements
+      && !elements.is_empty()
+    {
+      release(elements);
     }
   }
 }
 
-impl<T: Nestable> Default for Nested<T> {
+impl<T: Nestable<Alloc = Global>> Default for Nested<T> {
   #[inline]
   fn default() -> Self {
     Self::empty()
   }
 }
 
-impl<T: Nestable> Deref for Nested<T> {
+impl<T: Nestable<Alloc = A>, A: Allocator> Deref for Nested<T, A> {
   type Target = [T];
 
   #[inline]
@@ -1822,37 +1810,38 @@ impl<T: Nestable> Deref for Nested<T> {
   }
 }
 
-impl<T: Nestable> AsRef<[T]> for Nested<T> {
+impl<T: Nestable<Alloc = A>, A: Allocator> AsRef<[T]> for Nested<T, A> {
   #[inline]
   fn as_ref(&self) -> &[T] {
     self.as_slice()
   }
 }
 
-impl<T: Nestable> From<Vec<T>> for Nested<T> {
+impl<T: Nestable<Alloc = A>, A: Allocator> From<Vec<T, A>> for Nested<T, A> {
   #[inline]
-  fn from(values: Vec<T>) -> Self {
+  fn from(values: Vec<T, A>) -> Self {
     Self::new(values)
   }
 }
 
-impl<T: Nestable> From<Nested<T>> for Vec<T> {
+impl<T: Nestable<Alloc = A>, A: Allocator> From<Nested<T, A>> for Vec<T, A> {
   #[inline]
-  fn from(nested: Nested<T>) -> Self {
+  fn from(nested: Nested<T, A>) -> Self {
     nested.into_vec()
   }
 }
 
-impl<T: Nestable> FromIterator<T> for Nested<T> {
+impl<T: Nestable<Alloc = Global>> FromIterator<T> for Nested<T> {
   #[inline]
   fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
     Self::new(iter.into_iter().collect())
   }
 }
 
-impl<T: Nestable> IntoIterator for Nested<T> {
+impl<T: Nestable<Alloc = A>, A: Allocator> IntoIterator for Nested<T, A> {
   type Item = T;
-  type IntoIter = std::vec::IntoIter<T>;
+  // By its trait: with an allocator, `vec::IntoIter` has no stable name in Rust 1.100.
+  type IntoIter = <Vec<T, A> as IntoIterator>::IntoIter;
 
   #[inline]
   fn into_iter(self) -> Self::IntoIter {
@@ -1860,7 +1849,7 @@ impl<T: Nestable> IntoIterator for Nested<T> {
   }
 }
 
-impl<'a, T: Nestable> IntoIterator for &'a Nested<T> {
+impl<'a, T: Nestable<Alloc = A>, A: Allocator> IntoIterator for &'a Nested<T, A> {
   type Item = &'a T;
   type IntoIter = slice::Iter<'a, T>;
 
@@ -1870,7 +1859,7 @@ impl<'a, T: Nestable> IntoIterator for &'a Nested<T> {
   }
 }
 
-impl<T: Nestable + fmt::Debug> fmt::Debug for Nested<T> {
+impl<T: Nestable<Alloc = A> + fmt::Debug, A: Allocator> fmt::Debug for Nested<T, A> {
   /// The elements, as a `Vec` prints them — this wrapper is not part of what a value *is*.
   #[inline]
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1878,67 +1867,57 @@ impl<T: Nestable + fmt::Debug> fmt::Debug for Nested<T> {
   }
 }
 
-impl<T: Nestable + Clone> Clone for Nested<T> {
+impl<T: Nestable<Alloc = A> + Clone, A: Allocator + Clone> Clone for Nested<T, A> {
   #[inline]
   fn clone(&self) -> Self {
-    Self::new(self.values.clone())
+    match &self.elements {
+      Some(elements) => Self::new(elements.clone()),
+      None => Self { elements: None },
+    }
   }
 }
 
-impl<T: Nestable + PartialEq> PartialEq for Nested<T> {
+impl<T: Nestable<Alloc = A> + PartialEq, A: Allocator> PartialEq for Nested<T, A> {
   #[inline]
   fn eq(&self, other: &Self) -> bool {
-    self.values == other.values
+    self.as_slice() == other.as_slice()
   }
 }
 
-impl<T: Nestable + Eq> Eq for Nested<T> {}
+impl<T: Nestable<Alloc = A> + Eq, A: Allocator> Eq for Nested<T, A> {}
 
-impl<T: Nestable + core::hash::Hash> core::hash::Hash for Nested<T> {
+impl<T: Nestable<Alloc = A> + core::hash::Hash, A: Allocator> core::hash::Hash for Nested<T, A> {
   #[inline]
   fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-    self.values.hash(state);
+    self.as_slice().hash(state);
   }
 }
 
-/// A `Vec`'s own behaviour: a delimiter is the *combinator's* business, not the container's.
-impl<'inp, L, T: Nestable> tokora::parse::DelimiterHandler<'inp, L> for Nested<T> {
-  #[inline(always)]
-  fn on_open_delimiter(&mut self, _open: tokora::span::Spanned<L::Token, L::Span>)
-  where
-    L: tokora::Lexer<'inp>,
-  {
-  }
-
-  #[inline(always)]
-  fn on_close_delimiter(&mut self, _close: tokora::span::Spanned<L::Token, L::Span>)
-  where
-    L: tokora::Lexer<'inp>,
-  {
-  }
-}
-
-/// So the parser's `collect_with` can accumulate straight into this container.
-impl<T: Nestable> tokora::container::Container<T> for Nested<T> {
+/// So that a repetition of tokora's collects straight into this container, with the memory that the
+/// parse's context names.
+impl<T: Nestable<Alloc = A>, A: Allocator> tokora::container::Container<T> for Nested<T, A> {
+  /// Hands `item` back when its allocator has no memory for it.
   #[inline]
   fn push(&mut self, item: T) -> Result<(), T> {
-    self.values.push(item);
-    Ok(())
+    match &mut self.elements {
+      Some(elements) => tokora::container::Container::push(elements, item),
+      None => unreachable!("a live `Nested` always holds its elements"),
+    }
   }
 
   #[inline]
   fn first(&self) -> Option<&T> {
-    self.values.first()
+    self.as_slice().first()
   }
 
   #[inline]
   fn last(&self) -> Option<&T> {
-    self.values.last()
+    self.as_slice().last()
   }
 
   #[inline]
   fn len(&self) -> usize {
-    self.values.len()
+    self.as_slice().len()
   }
 
   /// `usize::MAX`, which is what the trait asks of a container with no fixed maximum and what
@@ -1946,21 +1925,53 @@ impl<T: Nestable> tokora::container::Container<T> for Nested<T> {
   ///
   /// Not `Vec::capacity`. That is what is currently *allocated*, and this container grows past it
   /// on the next push — so reporting it as a maximum says a fresh [`Nested::empty`] is full, and
-  /// says something different again after every reallocation. tokora reads this in exactly one
-  /// place, to name the bound in a `FullContainer` diagnostic **after** a push was refused, and a
-  /// push here is never refused; but the method is public on a public type, and a wrong answer
-  /// that no caller happens to read is still a wrong answer.
+  /// says something different again after every reallocation.
   #[inline]
   fn max_capacity(&self) -> usize {
     usize::MAX
   }
 }
 
+/// A push that is refused is the end of the memory, and stops the parse.
+impl<T: Nestable<Alloc = A>, A: Allocator> Capacity for Nested<T, A> {
+  type Room = Allocated;
+}
+
+impl<T: Nestable<Alloc = A>, A: Allocator> NewIn<A> for Nested<T, A> {
+  #[inline]
+  fn new_in(alloc: A) -> Self {
+    Self::empty_in(alloc)
+  }
+}
+
+/// As a `Vec`, it does not look at the separators between its elements.
+impl<'inp, C: Context<'inp>, T: Nestable<Alloc = A>, A: Allocator> SeparatorHandler<'inp, C>
+  for Nested<T, A>
+{
+  const OBSERVES_SEPARATORS: bool = false;
+
+  #[inline(always)]
+  fn on_separator(&mut self, _: Spanned<Tok<'inp, C>, Sp<'inp, C>>) {}
+}
+
+/// Nor at the marks around them.
+impl<'inp, C: Context<'inp>, T: Nestable<Alloc = A>, A: Allocator> DelimiterHandler<'inp, C>
+  for Nested<T, A>
+{
+  const OBSERVES_DELIMITERS: bool = false;
+
+  #[inline(always)]
+  fn on_open_delimiter(&mut self, _: Spanned<Tok<'inp, C>, Sp<'inp, C>>) {}
+
+  #[inline(always)]
+  fn on_close_delimiter(&mut self, _: Spanned<Tok<'inp, C>, Sp<'inp, C>>) {}
+}
+
 /// The owned pointer a [`Nest`] holds, and the two operations the release needs from it.
 ///
 /// Sealed through the same private trait this module seals [`Nestable`] with. Implemented for
-/// [`Box`], [`Rc`] and [`Arc`], which are the three the `ty!` macro in `graphql::ast::ty`
-/// instantiates its enums over; `graphqlx`'s type enum uses the [`Box`] impl for its pointer arm.
+/// [`Box`], in the memory of any allocator, and for [`Rc`] and [`Arc`]: these are the three the
+/// types of `graphql::ast::ty` hold; `graphqlx`'s type enum uses the [`Box`] impl for its pointer arm.
 ///
 /// [`into_pointee`](Self::into_pointee) is `Option` rather than `T` because two of the three are
 /// *shared*: an [`Rc`] or [`Arc`] with another owner left has nothing to unlink, and answering
@@ -1971,9 +1982,6 @@ pub trait NestPtr: Sized + Sealed {
   /// What the pointer owns.
   type Pointee: Nestable;
 
-  /// Puts a value behind the pointer.
-  fn nest(value: Self::Pointee) -> Self;
-
   /// The pointee, borrowed.
   fn pointee(&self) -> &Self::Pointee;
 
@@ -1981,15 +1989,26 @@ pub trait NestPtr: Sized + Sealed {
   fn into_pointee(self) -> Option<Self::Pointee>;
 }
 
-impl<T: Nestable> Sealed for Box<T> {}
+/// A pointer that is made from its pointee alone: its memory comes from the heap of the program.
+///
+/// A [`Box`] in another allocator's memory is made where that is at hand, and stands in a [`Nest`] by
+/// [`Nest::from_pointer`].
+pub trait NewNestPtr: NestPtr {
+  /// Puts a value behind the pointer.
+  fn nest(value: Self::Pointee) -> Self;
+}
 
-impl<T: Nestable> NestPtr for Box<T> {
-  type Pointee = T;
+impl<T: Nestable, A: Allocator> Sealed for Box<T, A> {}
 
+impl<T: Nestable> NewNestPtr for Box<T> {
   #[inline]
   fn nest(value: T) -> Self {
     Self::new(value)
   }
+}
+
+impl<T: Nestable, A: Allocator> NestPtr for Box<T, A> {
+  type Pointee = T;
 
   #[inline]
   fn pointee(&self) -> &T {
@@ -2015,7 +2034,7 @@ pub trait SoleNestPtr: NestPtr {
   fn into_sole_pointee(self) -> Self::Pointee;
 }
 
-impl<T: Nestable> SoleNestPtr for Box<T> {
+impl<T: Nestable, A: Allocator> SoleNestPtr for Box<T, A> {
   #[inline]
   fn into_sole_pointee(self) -> T {
     *self
@@ -2024,13 +2043,15 @@ impl<T: Nestable> SoleNestPtr for Box<T> {
 
 impl<T: Nestable> Sealed for Rc<T> {}
 
-impl<T: Nestable> NestPtr for Rc<T> {
-  type Pointee = T;
-
+impl<T: Nestable> NewNestPtr for Rc<T> {
   #[inline]
   fn nest(value: T) -> Self {
     Self::new(value)
   }
+}
+
+impl<T: Nestable> NestPtr for Rc<T> {
+  type Pointee = T;
 
   #[inline]
   fn pointee(&self) -> &T {
@@ -2045,13 +2066,15 @@ impl<T: Nestable> NestPtr for Rc<T> {
 
 impl<T: Nestable> Sealed for Arc<T> {}
 
-impl<T: Nestable> NestPtr for Arc<T> {
-  type Pointee = T;
-
+impl<T: Nestable> NewNestPtr for Arc<T> {
   #[inline]
   fn nest(value: T) -> Self {
     Self::new(value)
   }
+}
+
+impl<T: Nestable> NestPtr for Arc<T> {
+  type Pointee = T;
 
   #[inline]
   fn pointee(&self) -> &T {
@@ -2080,7 +2103,8 @@ impl<T: Nestable> NestPtr for Arc<T> {
 /// There is deliberately no `From<P::Pointee>` either, and that one is the language's rather than a
 /// choice: `P::Pointee` is an associated type a caller could resolve to `Nest<P>` itself, so the
 /// impl overlaps `core`'s reflexive `From<T> for T` and `E0119` refuses it. [`new`](Self::new) is
-/// the constructor, and each enum's own `From<ListType<Self>>` is the one a consumer reaches for.
+/// the constructor, [`from_pointer`](Self::from_pointer) the one for a pointer that is there already,
+/// and each enum's own `From<ListType<Self>>` is the one a consumer reaches for.
 ///
 /// # Why the enum's arm holds this instead of the pointer
 ///
@@ -2095,29 +2119,11 @@ impl<T: Nestable> NestPtr for Arc<T> {
 /// `Option<Box<T>>`, `Option<Rc<T>>` and `Option<Arc<T>>` are all niche-optimised to the pointer's
 /// own size.
 ///
-/// # What the worklist costs
+/// # What the release costs
 ///
-/// **Nothing, at any depth**, and that is the difference between this shape and [`Nested`]'s. A
-/// `Nest` owns exactly one pointee, so what it hands the worklist is one child, and one child goes
-/// into a register rather than onto the stack — a chain runs through that register and never
-/// allocates. Measured on `aarch64-apple-darwin`, release: `graphql::ast::Type` nested
-/// **20 000 000** deep released in **0 bytes** above the tree and 0 worklist entries. It used to
-/// pay one allocation, a `Vec` that never grew past its first, and it now pays none.
-///
-/// A pointee that *branches* does reach the stack, and the one branching pointee in this workspace
-/// is GraphQLx's: a path's generic arguments are a container. That pays what [`Nested`]'s header
-/// prices — one entry per branching ancestor — and nothing more.
-///
-/// **There is no sequential drain here to interleave away**, which is why this release hands over
-/// once and drains once, and [`Nested`]'s does it per element. A `Nest` owns exactly one pointee.
-/// [`Nested`] owns a container, and taking every element of it apart before draining any is what
-/// would make the peak the sum over the container rather than one path; that container is the only
-/// place the distinction exists.
-///
-/// It grows through `Vec`'s infallible `push`, and the same sentence in [`Nested`]'s header applies
-/// unchanged: a `Drop` has no return value and no caller to tell, so a refusal is not available to
-/// it. What is bought is a failure that needs the allocator exhausted by a request proportional to
-/// a tree already in memory, in place of one that arrives at a fixed depth on every machine.
+/// No memory, at any depth and in any shape. A `Nest` owns one pointee, so a chain runs through a
+/// register; a pointee that branches, as a GraphQLx path does through its generic arguments, goes on
+/// as [`Nested`]'s release does.
 ///
 /// # What the release covers, and what it does not
 ///
@@ -2146,12 +2152,20 @@ pub struct Nest<P: NestPtr> {
   inner: Option<P>,
 }
 
-impl<P: NestPtr> Nest<P> {
+impl<P: NewNestPtr> Nest<P> {
   /// Puts a value behind a fresh pointer.
   #[inline]
   pub fn new(value: P::Pointee) -> Self {
+    Self::from_pointer(P::nest(value))
+  }
+}
+
+impl<P: NestPtr> Nest<P> {
+  /// Holds a value that is behind its pointer already.
+  #[inline]
+  pub const fn from_pointer(pointer: P) -> Self {
     Self {
-      inner: Some(P::nest(value)),
+      inner: Some(pointer),
     }
   }
 
@@ -2179,6 +2193,13 @@ impl<P: NestPtr> Nest<P> {
   #[inline]
   #[must_use]
   pub fn into_inner(mut self) -> Option<P::Pointee> {
+    self.take()
+  }
+
+  /// Takes the pointee out and leaves the slot empty, for a release: nobody may look at this pointer
+  /// again. `None` when another owner remains.
+  #[inline]
+  pub(crate) fn take(&mut self) -> Option<P::Pointee> {
     self.inner.take().and_then(NestPtr::into_pointee)
   }
 }
@@ -2204,20 +2225,13 @@ impl<P: NestPtr> Drop for Nest<P> {
   fn drop(&mut self) {
     // Nothing to unlink when the slot was already taken by `into_inner`, and nothing when the
     // pointer is shared and another owner remains.
-    let Some(ptr) = self.inner.take() else {
+    let Some(mut pointee) = self.take() else {
       return;
     };
-    let Some(pointee) = ptr.into_pointee() else {
-      return;
-    };
-    // A chain of single children is followed in a register, so this allocates nothing at any
-    // depth: measured at 20 000 000 levels of `graphql::ast::Type` on `aarch64-apple-darwin`,
-    // release, **0 bytes** above the tree. Every `Nest` the walk releases instead of naming is one
-    // whose own slot the call had already emptied, so the re-entry into this `drop` finds `None`
-    // and returns. That is the one frame this walk ever spends on the tree these types form.
-    let mut worklist = Worklist::new();
-    pointee.into_children(&mut worklist);
-    worklist.drain();
+    // Every `Nest` that the walk releases is one whose slot it has emptied, so the re-entry into this
+    // `drop` finds `None` and returns. That is the one frame this walk ever spends on the tree these
+    // types form.
+    release_below(&mut pointee);
   }
 }
 

@@ -4,13 +4,11 @@
 use std::{collections::BTreeSet, format};
 
 use smear_parser::graphql::{
-  GraphQL,
-  ast::TypeSystemDocument,
   error::{GraphqlError, GraphqlErrors},
-  syntactic::{GraphqlLexer, type_system_document},
+  syntactic::{self, type_system_document},
 };
 use tokora::{
-  Parse as _, Parser, SimpleSpan,
+  SimpleSpan,
   diagnostic::{Diagnose, Location},
 };
 
@@ -44,21 +42,15 @@ impl Lowered<'_> {
   /// [`UnsupportedInGraphql`](crate::graphqlx::DiagnosticKind::UnsupportedInGraphql).
   #[cfg_attr(docsrs, doc(cfg(feature = "graphql")))]
   pub fn schema(&self) -> Result<Schema, Diagnostics> {
-    let document = Parser::with_parser::<
-      GraphqlLexer<'_, str>,
-      TypeSystemDocument<&str>,
-      GraphqlErrors<&str>,
-      _,
-      GraphQL,
-    >(type_system_document)
-    .parse_str(self.sdl())
-    .map_err(|errors: GraphqlErrors<&str>| {
-      self.unreadable(
-        errors
-          .first()
-          .map_or(0, |error: &GraphqlError<&str>| error.span().start()),
-      )
-    })?;
+    let document = syntactic::parse::<str, _>(type_system_document, self.sdl()).map_err(
+      |errors: GraphqlErrors<&str>| {
+        self.unreadable(
+          errors
+            .first()
+            .map_or(0, |error: &GraphqlError<&str>| error.span().start()),
+        )
+      },
+    )?;
     Schema::build(&document).map_err(|errors: SchemaErrors| self.refused(&errors))
   }
 

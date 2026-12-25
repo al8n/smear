@@ -7,7 +7,7 @@
 //!
 //! GraphQL's lossless CST has a `NonNullType` node that wraps the type it modifies. **GraphQLx's
 //! kind space has no such kind, and that is a derived fact rather than a preference.**
-//! `graphqlx/syntactic/ty.rs:215-229` builds `DefinitionTypePath` and `ListType` each carrying its
+//! `graphqlx/syntactic/ty.rs` builds `DefinitionTypePath` and `ListType` each carrying its
 //! own `required: bool`; nothing in the GraphQLx grammar or AST names a non-null node, so Task 8's
 //! census — which fails on a kind that names nothing in GraphQLx's own sources — could not have
 //! admitted one.
@@ -23,19 +23,17 @@
 //! run inside a node that is already open and the leading trivia would land in the node's range — a
 //! `Path` spanning `" Q"` rather than `"Q"`. Phase A shipped exactly that bug for `NamedType` and
 //! had to re-bless six goldens to fix it. Every production here that can be reached without a
-//! dispatch peek in front of it opens with `peek_kind`, which is the atom set's only door to the
-//! skip; where the caller has already peeked, the skip finds nothing and the peek is served out of
-//! the cache.
+//! dispatch peek in front of it opens with `peek_kind`; where the caller has already peeked, the skip
+//! finds nothing.
 
 use smear_lexer::graphqlx::lossless::LosslessTokenKind as Kind;
-use tokora::ParseInput as _;
 
 use crate::graphqlx::kinds::SyntaxKind as K;
 
 use super::coverage::node;
 
 use super::{
-  GraphqlxLosslessInput, recover,
+  GraphqlxLosslessContext, GraphqlxLosslessInput, recover,
   recover::{
     ANGLE_CLOSER_HEADS, Goes, LIST_CLOSER_HEADS, Of, Owners, PATH_HEADS, Policy, TYPE_HEADS,
     closes_enclosing_block, is_closer, opener_span, starts_type,
@@ -44,7 +42,8 @@ use super::{
   value::block_junk,
 };
 
-use crate::lossless::{lossless_drivers, lossless_production};
+use crate::lossless::lossless_drivers;
+use tokora::PResult;
 
 /// Where a type is read. The three readings part in one place only: inside a block, where what the
 /// productions around a typed form read next is left to them.
@@ -111,413 +110,382 @@ impl TypeAt {
   }
 }
 
-lossless_production! {
-  dialect = graphqlx::lossless;
-  expressions;
-
-  /// The `:: Name` suffixes of a path, with the first name already consumed.
-  ///
-  /// Opens no node: it is the tail of whichever node its caller opened. Two callers — [`path`] and
-  /// `value.rs`'s `collection_or_enum`, which has to consume a `set`/`map` keyword before it can
-  /// know whether a path is being built at all.
-  fn path_tail<'inp, Src, Ctx>(inp) {
-    while eat_if::<Src, Ctx>(inp, Kind::PathSeparator)? {
-      expect::<Src, Ctx>(inp, Kind::Identifier)?;
-    }
-    Ok(())
+/// The `:: Name` suffixes of a path, with the first name already consumed.
+///
+/// Opens no node: it is the tail of whichever node its caller opened. Two callers — [`path`] and
+/// `value.rs`'s `collection_or_enum`, which has to consume a `set`/`map` keyword before it can
+/// know whether a path is being built at all.
+pub(crate) fn path_tail<'inp, C: GraphqlxLosslessContext<'inp>>(
+  inp: &mut GraphqlxLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  while eat_if(inp, Kind::PathSeparator)? {
+    expect(inp, Kind::Identifier)?;
   }
+  Ok(())
+}
 
-  /// A path's root — `~ ::`, `^ ::`, or `.. ::` once per level — or nothing. Opens no node: the
-  /// root's tokens are leading token children of the [`path`] that roots them.
-  ///
-  /// A fixed pair of tokens per sigil, the `.. ::` pairs read in a loop rather than by recursion, so
-  /// a long chain costs no stack; their count is bounded by the input, as the `:: Name` suffixes
-  /// after them are. A sigil without its `::` is the `expect`'s to refuse.
-  fn path_root<'inp, Src, Ctx>(inp) {
-    if eat_if::<Src, Ctx>(inp, Kind::Tilde)? || eat_if::<Src, Ctx>(inp, Kind::Caret)? {
-      return expect::<Src, Ctx>(inp, Kind::PathSeparator);
-    }
-    while eat_if::<Src, Ctx>(inp, Kind::DotDot)? {
-      expect::<Src, Ctx>(inp, Kind::PathSeparator)?;
-    }
-    Ok(())
+/// A path's root — `~ ::`, `^ ::`, or `.. ::` once per level — or nothing. Opens no node: the
+/// root's tokens are leading token children of the [`path`] that roots them.
+///
+/// A fixed pair of tokens per sigil, the `.. ::` pairs read in a loop rather than by recursion, so
+/// a long chain costs no stack; their count is bounded by the input, as the `:: Name` suffixes
+/// after them are. A sigil without its `::` is the `expect`'s to refuse.
+pub(crate) fn path_root<'inp, C: GraphqlxLosslessContext<'inp>>(
+  inp: &mut GraphqlxLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  if eat_if(inp, Kind::Tilde)? || eat_if(inp, Kind::Caret)? {
+    return expect(inp, Kind::PathSeparator);
   }
+  while eat_if(inp, Kind::DotDot)? {
+    expect(inp, Kind::PathSeparator)?;
+  }
+  Ok(())
+}
 
-  /// `PathRoot? Name (:: Name)*`
-  ///
-  /// **The root is part of the path, not a prefix operator on it.** `graphqlx::ast::Path` carries a
-  /// `PathRoot`, and the tree records the same fact by keeping the root's tokens as the path's
-  /// leading children: a consumer reads which root the path has off whether its first token is a
-  /// `Tilde`, a `Caret` or a `DotDot`. That is why there is no separate node for the root — a node
-  /// whose entire content is the root's two tokens says nothing the tokens do not.
-  ///
-  /// **A `::` is not a head.** It only joins two segments, so a path never starts with one. A
-  /// caller that dispatches here on a `::` gets it refused as the syntactic layer's `path_root`
-  /// refuses it, `leading-path-separator` at the `::`, which is taken alone into an `Error` node in
-  /// front of the path, and the path behind it read; with no name or root behind it the path is not
-  /// read at all. So every path position, a bound, an interface, a directive's name, a type
-  /// condition and an extension's target among them, has one code at a leading `::`.
-  fn path<'inp, Src, Ctx>(inp) {
-    if peek_kind::<Src, Ctx>(inp)? == Some(Kind::PathSeparator) {
-      recover::report_leading_separator::<Src, Ctx>(inp)?;
-      recover::skip_one::<Src, Ctx>(inp)?;
-      if !matches!(
-        peek_kind::<Src, Ctx>(inp)?,
-        Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret)
-      ) {
-        return Ok(());
+/// `PathRoot? Name (:: Name)*`
+///
+/// **The root is part of the path, not a prefix operator on it.** `graphqlx::ast::Path` carries a
+/// `PathRoot`, and the tree records the same fact by keeping the root's tokens as the path's
+/// leading children: a consumer reads which root the path has off whether its first token is a
+/// `Tilde`, a `Caret` or a `DotDot`. That is why there is no separate node for the root — a node
+/// whose entire content is the root's two tokens says nothing the tokens do not.
+///
+/// **A `::` is not a head.** It only joins two segments, so a path never starts with one. A
+/// caller that dispatches here on a `::` gets it refused as the syntactic layer's `path_root`
+/// refuses it, `leading-path-separator` at the `::`, which is taken alone into an `Error` node in
+/// front of the path, and the path behind it read; with no name or root behind it the path is not
+/// read at all. So every path position, a bound, an interface, a directive's name, a type
+/// condition and an extension's target among them, has one code at a leading `::`.
+pub(crate) fn path<'inp, C: GraphqlxLosslessContext<'inp>>(
+  inp: &mut GraphqlxLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  if peek_kind(inp)? == Some(Kind::PathSeparator) {
+    recover::report_leading_separator(inp)?;
+    recover::skip_one(inp)?;
+    if !matches!(
+      peek_kind(inp)?,
+      Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret)
+    ) {
+      return Ok(());
+    }
+  }
+  peek_kind(inp)?;
+  node(inp, K::Path, |inp| {
+    // Optional, and its absence is not an error: `Colour` and `^::geo::Colour` are both paths.
+    path_root(inp)?;
+    expect(inp, Kind::Identifier)?;
+    path_tail(inp)
+  })
+}
+
+/// `< Type (Type)* >` — the arguments applied to a path.
+///
+/// Nonempty: the syntactic layer's `refuse_empty_angles` refuses `Foo<>` at its `>`, an unexpected
+/// token against a type, at every depth and in every position a type argument list stands, so
+/// `Foo<>` is an error rather than a path with no arguments. The first element is parsed first
+/// and the loop handles the rest, which is what makes the emptiness a diagnostic instead of a
+/// silently accepted shape, reported at the same `>`.
+///
+/// The first element is asked for only where a token stands, at every `at`. At the end of input
+/// the loop then meets the end and reports the `<` unclosed, which is what the syntactic driver
+/// reports there, at every depth: a type asked for at the end of input would report the end
+/// first, and the two layers' first errors would part.
+///
+/// A `}` of a block around the list ends it unclosed, by [`closes_enclosing_block`]:
+/// `type T { f: Box<Int }` keeps the fields' brace for the fields, and the definitions after
+/// `T` with it.
+///
+/// Inside a `const { … }` block, where `at` is [`TypeAt::Block`], the list is a typed form's, and
+/// `at` names what the productions around the form read next. The list is not delimited by
+/// braces, so it leaves those as it leaves a `}`, with its `>` reported missing, and its junk is
+/// the block's, read by `value.rs`'s `block_junk` with the `>` beside them. Outside a block it is
+/// main's.
+pub(crate) fn type_generics_in<'inp, C: GraphqlxLosslessContext<'inp>>(
+  inp: &mut GraphqlxLosslessInput<'inp, C>,
+  at: TypeAt,
+  decided: &mut recover::Decided<'inp, C>,
+) -> PResult<'inp, (), C> {
+  inp.descend(|inp| {
+    node(inp, K::TypeGenerics, |inp| {
+      expect(inp, Kind::LAngle)?;
+      let open = opener_span(inp.span().end());
+      let open_at: usize = inp.state().brace_depth();
+      let opened: usize = inp.state().depth();
+      let block = at.owners();
+      let inside = at.with(Kind::RAngle);
+      // In a schema position the list ends in front of an item's head before its first type as
+      // behind any other, where its types cannot go on: `Box<type B = T` keeps the alias `B`.
+      if let Some(policy) = at.policy()
+        && matches!(
+          peek_kind(inp)?,
+          Some(Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace)
+        )
+      {
+        let goes = Goes::Run(Of::Types);
+        if recover::ends_at_item(inp, policy, goes, Kind::RAngle, ANGLE_CLOSER_HEADS, opened)? {
+          return Ok(());
+        }
       }
-    }
-    peek_kind::<Src, Ctx>(inp)?;
-    node(
-      K::Path.raw(),
-      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
-        // Optional, and its absence is not an error: `Colour` and `^::geo::Colour` are both paths.
-        path_root::<Src, Ctx>(inp)?;
-        expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        path_tail::<Src, Ctx>(inp)
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `< Type (Type)* >` — the arguments applied to a path.
-  ///
-  /// Nonempty: the syntactic layer's `refuse_empty_angles` refuses `Foo<>` at its `>`, an unexpected
-  /// token against a type, at every depth and in every position a type argument list stands, so
-  /// `Foo<>` is an error rather than a path with no arguments. The first element is parsed first
-  /// and the loop handles the rest, which is what makes the emptiness a diagnostic instead of a
-  /// silently accepted shape, reported at the same `>`.
-  ///
-  /// The first element is asked for only where a token stands, at every `at`. At the end of input
-  /// the loop then meets the end and reports the `<` unclosed, which is what the syntactic driver
-  /// reports there, at every depth: a type asked for at the end of input would report the end
-  /// first, and the two layers' first errors would part.
-  ///
-  /// A `}` of a block around the list ends it unclosed, by [`closes_enclosing_block`]:
-  /// `type T { f: Box<Int }` keeps the fields' brace for the fields, and the definitions after
-  /// `T` with it.
-  ///
-  /// Inside a `const { … }` block, where `at` is [`TypeAt::Block`], the list is a typed form's, and
-  /// `at` names what the productions around the form read next. The list is not delimited by
-  /// braces, so it leaves those as it leaves a `}`, with its `>` reported missing, and its junk is
-  /// the block's, read by `value.rs`'s `block_junk` with the `>` beside them. Outside a block it is
-  /// main's.
-  fn type_generics_in<'inp, Src, Ctx>(
-    inp,
-    at: TypeAt,
-    decided: &mut recover::Decided<'inp, Src>,
-  ) {
-    let mut frame = super::descend::<Src, Ctx>(inp)?;
-    let inp = &mut *frame;
-    node(
-      K::TypeGenerics.raw(),
-      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::LAngle)?;
-        let open = opener_span(inp.span().end());
-        let open_at: usize = inp.state().brace_depth();
-        let opened: usize = inp.state().depth();
-        let block = at.owners();
-        let inside = at.with(Kind::RAngle);
-        let mut frontier = recover::Frontier::default();
-        // In a schema position the list ends in front of an item's head before its first type as
-        // behind any other, where its types cannot go on: `Box<type B = T` keeps the alias `B`.
-        if let Some(policy) = at.policy()
-          && matches!(
-            peek_kind::<Src, Ctx>(inp)?,
-            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace)
-          )
-        {
-          let mut ends = false;
-          recover::ends_at_item::<Src, Ctx>(
-            inp,
-            policy,
-            Goes::Run(Of::Types),
-            Kind::RAngle,
-            ANGLE_CLOSER_HEADS,
-            opened,
-            &mut frontier,
-            &mut ends,
-          )?;
-          if ends {
-            return Ok(());
-          }
+      // The mandatory first argument. `type_ref` reports a closer that stands where a type
+      // should and leaves it, so an empty `<>` reports here and the list closes on its own `>`.
+      // A `::` is no argument's head: the syntactic layer's repetition finds no type there and
+      // refuses the token, so it is junk here, as every head no type starts with is.
+      match peek_kind(inp)? {
+        Some(Kind::PathSeparator) => match inside.owners() {
+          None => recover::unexpected(inp, TYPE_HEADS)?,
+          Some(owners) => block_junk(inp, TYPE_HEADS, owners)?,
+        },
+        Some(_) => {
+          type_ref_in(inp, inside, decided)?;
         }
-        // The mandatory first argument. `type_ref` reports a closer that stands where a type
-        // should and leaves it, so an empty `<>` reports here and the list closes on its own `>`.
-        // A `::` is no argument's head: the syntactic layer's repetition finds no type there and
-        // refuses the token, so it is junk here, as every head no type starts with is.
-        match peek_kind::<Src, Ctx>(inp)? {
-          Some(Kind::PathSeparator) => match inside.owners() {
-            None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?,
-            Some(owners) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, owners)?,
-          },
-          Some(_) => {
-            type_ref_in::<Src, Ctx>(inp, inside, decided)?;
-          }
-          None => {}
+        None => {}
+      }
+      loop {
+        if eat_if(inp, Kind::RAngle)? {
+          return Ok(());
         }
-        loop {
-          if eat_if::<Src, Ctx>(inp, Kind::RAngle)? {
-            return Ok(());
+        match peek_kind(inp)? {
+          None => return recover::unclosed_angle(inp, open),
+          Some(head)
+            if (head == Kind::RBrace
+              && closes_enclosing_block(open_at, inp.state().brace_depth()))
+              || block.is_some_and(|owners| owners.owns(head)) =>
+          {
+            return recover::report_unexpected(inp, ANGLE_CLOSER_HEADS);
           }
-          match peek_kind::<Src, Ctx>(inp)? {
-            None => return recover::unclosed_angle::<Src, Ctx>(inp, open),
-            Some(head)
-              if (head == Kind::RBrace
-                && closes_enclosing_block(open_at, inp.state().brace_depth()))
-                || block.is_some_and(|owners| owners.owns(head)) =>
+          Some(head) => {
+            // In a schema position the list ends in front of an item's head where its types
+            // cannot go on: a description, or a keyword whose head holds what no type does.
+            if let Some(policy) = at.policy()
+              && matches!(
+                head,
+                Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace
+              )
             {
-              return recover::report_unexpected::<Src, Ctx>(inp, ANGLE_CLOSER_HEADS);
-            }
-            Some(head) => {
-              // In a schema position the list ends in front of an item's head where its types
-              // cannot go on: a description, or a keyword whose head holds what no type does.
-              if let Some(policy) = at.policy()
-                && matches!(
-                  head,
-                  Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace
-                )
+              let goes = Goes::Run(Of::Types);
+              if recover::ends_at_item(inp, policy, goes, Kind::RAngle, ANGLE_CLOSER_HEADS, opened)?
               {
-                let mut ends = false;
-                recover::ends_at_item::<Src, Ctx>(
-                  inp,
-                  policy,
-                  Goes::Run(Of::Types),
-                  Kind::RAngle,
-                  ANGLE_CLOSER_HEADS,
-                  opened,
-                  &mut frontier,
-                  &mut ends,
-                )?;
-                if ends {
-                  return Ok(());
-                }
-              }
-              // A type argument behind the first is asked by the syntactic layer's repetition,
-              // which reads no `::`: there the token is the list's junk.
-              if starts_type(head) && head != Kind::PathSeparator {
-                type_ref_in::<Src, Ctx>(inp, inside, decided)?;
-              } else {
-                match inside.owners() {
-                  None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?,
-                  Some(inside) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, inside)?,
-                }
-              }
-            }
-          }
-        }
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `Path TypeGenerics?` in a **non-type** position.
-  ///
-  /// A directive's name, an interface, a union member, a type condition, a fragment spread's
-  /// target, a `where` bound — every place GraphQL would write a `NamedType`. It carries no `!`,
-  /// which is the whole difference from [`definition_type_path`]: none of those positions admits
-  /// one, so a `!` after a `TypePath` is left for the caller to recover. `at` is
-  /// [`type_generics`]'s, an executable document's or a schema's: no block reads one.
-  fn type_path<'inp, Src, Ctx>(inp, at: TypeAt) {
-    peek_kind::<Src, Ctx>(inp)?;
-    node(
-      K::TypePath.raw(),
-      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
-        path::<Src, Ctx>(inp)?;
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LAngle) {
-          type_generics::<Src, Ctx>(inp, at)?;
-        }
-        Ok(())
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `Path TypeGenerics? '!'?` — a type reference's path head.
-  ///
-  /// The `!` is consumed **inside** the node, so it is a child of the type it modifies. See the
-  /// module docs for why there is no wrapper node to put it under instead. `at` is
-  /// [`type_generics`]'s.
-  fn definition_type_path_in<'inp, Src, Ctx>(
-    inp,
-    at: TypeAt,
-    decided: &mut recover::Decided<'inp, Src>,
-  ) {
-    peek_kind::<Src, Ctx>(inp)?;
-    node(
-      K::DefinitionTypePath.raw(),
-      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
-        path::<Src, Ctx>(inp)?;
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LAngle) {
-          type_generics_in::<Src, Ctx>(inp, at, decided)?;
-        }
-        eat_if::<Src, Ctx>(inp, Kind::Bang)?;
-        Ok(())
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `[ Type ] '!'?`
-  ///
-  /// Exactly one inner type, then the closer, then the optional `!`. The loop exists only for what
-  /// may sit *between* the element and the closer: it consumes nothing on the well-formed path, and
-  /// on the malformed one it attributes each junk region to an `Error` node until the `]`, a `}`
-  /// of a block around the list ([`closes_enclosing_block`]) or end of input arrives. Every turn
-  /// returns or reaches a skip that consumes at least one token whenever input remains: that is
-  /// this loop's whole termination argument.
-  ///
-  /// Inside a block, where `at` is [`TypeAt::Block`], it leaves what the productions `at` names
-  /// read next, as [`type_generics`] does, with its `]` reported missing, and its junk is the
-  /// block's, with the `]` beside them.
-  fn list_type_in<'inp, Src, Ctx>(
-    inp,
-    at: TypeAt,
-    decided: &mut recover::Decided<'inp, Src>,
-  ) {
-    let mut frame = super::descend::<Src, Ctx>(inp)?;
-    let inp = &mut *frame;
-    node(
-      K::ListType.raw(),
-      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::LBracket)?;
-        let open = opener_span(inp.span().end());
-        let open_at: usize = inp.state().brace_depth();
-        let opened: usize = inp.state().depth();
-        let block = at.owners();
-        let inside = at.with(Kind::RBracket);
-        type_ref_in::<Src, Ctx>(inp, inside, decided)?;
-        loop {
-          if eat_if::<Src, Ctx>(inp, Kind::RBracket)? {
-            eat_if::<Src, Ctx>(inp, Kind::Bang)?;
-            return Ok(());
-          }
-          match peek_kind::<Src, Ctx>(inp)? {
-            None => return recover::unclosed_list::<Src, Ctx>(inp, open),
-            Some(head)
-              if (head == Kind::RBrace
-                && closes_enclosing_block(open_at, inp.state().brace_depth()))
-                || block.is_some_and(|owners| owners.owns(head)) =>
-            {
-              return recover::report_unexpected::<Src, Ctx>(inp, LIST_CLOSER_HEADS);
-            }
-            // Behind its one type, a schema position's list ends in front of an item's head, its
-            // `]` reported missing there, and the root reads the item: no list that closes holds a
-            // second type.
-            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace)
-              if at.policy().is_some() =>
-            {
-              let mut ends = false;
-              if let Some(policy) = at.policy() {
-                // One decision, asked of the head again by each enclosing list as the lists unwind
-                // at it: answered once.
-                recover::list_ends_at_item::<Src, Ctx>(
-                  inp,
-                  policy,
-                  Kind::RBracket,
-                  LIST_CLOSER_HEADS,
-                  opened,
-                  decided,
-                  &mut ends,
-                )?;
-              }
-              if ends {
                 return Ok(());
               }
-              recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?;
             }
-            Some(_) => match inside.owners() {
-              None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?,
-              Some(inside) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, inside)?,
-            },
+            // A type argument behind the first is asked by the syntactic layer's repetition,
+            // which reads no `::`: there the token is the list's junk.
+            if starts_type(head) && head != Kind::PathSeparator {
+              type_ref_in(inp, inside, decided)?;
+            } else {
+              match inside.owners() {
+                None => recover::unexpected(inp, TYPE_HEADS)?,
+                Some(inside) => block_junk(inp, TYPE_HEADS, inside)?,
+              }
+            }
           }
         }
-      },
-    )
-    .parse_input(inp)
-  }
-
-  /// `DefinitionTypePath | ListType`
-  ///
-  /// **Five heads, against GraphQL's two** (`graphqlx/syntactic/ty.rs:38-49`): a path's name, one of
-  /// its three root sigils `~`, `..` and `^`, or a list's `[`. Opens no node of its own — the chosen
-  /// production opens, and closes, its own, `!` included.
-  ///
-  /// `at` says where the type is read: an executable document's, a schema's, or, as
-  /// [`TypeAt::Block`], a typed form's arguments inside a `const { … }` block, where what `at`
-  /// names is left as a closer is, and junk is the block's.
-  fn type_ref_in<'inp, Src, Ctx>(
-    inp,
-    at: TypeAt,
-    decided: &mut recover::Decided<'inp, Src>,
-  ) {
-    let block = at.owners();
-    // The head peek first, so the leading trivia it crosses is committed BEFORE any node opens and
-    // therefore lands outside it.
-    match peek_kind::<Src, Ctx>(inp)? {
-      Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret) => {
-        definition_type_path_in::<Src, Ctx>(inp, at, decided)
       }
-      Some(Kind::LBracket) => list_type_in::<Src, Ctx>(inp, at, decided),
-      // A `::` roots nothing: the syntactic layer's `ty` refuses it as `leading-path-separator`,
-      // and so does this. The `::` is taken into an `Error` node behind its report, and the path
-      // behind it is read as the type, so the place keeps the type the text writes there.
-      Some(Kind::PathSeparator) => {
-        recover::report_leading_separator::<Src, Ctx>(inp)?;
-        recover::skip_one::<Src, Ctx>(inp)?;
-        match peek_kind::<Src, Ctx>(inp)? {
-          Some(Kind::Identifier) => definition_type_path_in::<Src, Ctx>(inp, at, decided),
-          _ => Ok(()),
+    })
+  })
+}
+
+/// `Path TypeGenerics?` in a **non-type** position.
+///
+/// A directive's name, an interface, a union member, a type condition, a fragment spread's
+/// target, a `where` bound — every place GraphQL would write a `NamedType`. It carries no `!`,
+/// which is the whole difference from [`definition_type_path`]: none of those positions admits
+/// one, so a `!` after a `TypePath` is left for the caller to recover. `at` is
+/// [`type_generics`]'s, an executable document's or a schema's: no block reads one.
+pub(crate) fn type_path<'inp, C: GraphqlxLosslessContext<'inp>>(
+  inp: &mut GraphqlxLosslessInput<'inp, C>,
+  at: TypeAt,
+) -> PResult<'inp, (), C> {
+  peek_kind(inp)?;
+  node(inp, K::TypePath, |inp| {
+    path(inp)?;
+    if peek_kind(inp)? == Some(Kind::LAngle) {
+      type_generics(inp, at)?;
+    }
+    Ok(())
+  })
+}
+
+/// `Path TypeGenerics? '!'?` — a type reference's path head.
+///
+/// The `!` is consumed **inside** the node, so it is a child of the type it modifies. See the
+/// module docs for why there is no wrapper node to put it under instead. `at` is
+/// [`type_generics`]'s.
+pub(crate) fn definition_type_path_in<'inp, C: GraphqlxLosslessContext<'inp>>(
+  inp: &mut GraphqlxLosslessInput<'inp, C>,
+  at: TypeAt,
+  decided: &mut recover::Decided<'inp, C>,
+) -> PResult<'inp, (), C> {
+  peek_kind(inp)?;
+  node(inp, K::DefinitionTypePath, |inp| {
+    path(inp)?;
+    if peek_kind(inp)? == Some(Kind::LAngle) {
+      type_generics_in(inp, at, decided)?;
+    }
+    eat_if(inp, Kind::Bang)?;
+    Ok(())
+  })
+}
+
+/// `[ Type ] '!'?`
+///
+/// Exactly one inner type, then the closer, then the optional `!`. The loop exists only for what
+/// may sit *between* the element and the closer: it consumes nothing on the well-formed path, and
+/// on the malformed one it attributes each junk region to an `Error` node until the `]`, a `}`
+/// of a block around the list ([`closes_enclosing_block`]) or end of input arrives. Every turn
+/// returns or reaches a skip that consumes at least one token whenever input remains: that is
+/// this loop's whole termination argument.
+///
+/// Inside a block, where `at` is [`TypeAt::Block`], it leaves what the productions `at` names
+/// read next, as [`type_generics`] does, with its `]` reported missing, and its junk is the
+/// block's, with the `]` beside them.
+pub(crate) fn list_type_in<'inp, C: GraphqlxLosslessContext<'inp>>(
+  inp: &mut GraphqlxLosslessInput<'inp, C>,
+  at: TypeAt,
+  decided: &mut recover::Decided<'inp, C>,
+) -> PResult<'inp, (), C> {
+  inp.descend(|inp| {
+    node(inp, K::ListType, |inp| {
+      expect(inp, Kind::LBracket)?;
+      let open = opener_span(inp.span().end());
+      let open_at: usize = inp.state().brace_depth();
+      let opened: usize = inp.state().depth();
+      let block = at.owners();
+      let inside = at.with(Kind::RBracket);
+      type_ref_in(inp, inside, decided)?;
+      loop {
+        if eat_if(inp, Kind::RBracket)? {
+          eat_if(inp, Kind::Bang)?;
+          return Ok(());
+        }
+        match peek_kind(inp)? {
+          None => return recover::unclosed_list(inp, open),
+          Some(head)
+            if (head == Kind::RBrace
+              && closes_enclosing_block(open_at, inp.state().brace_depth()))
+              || block.is_some_and(|owners| owners.owns(head)) =>
+          {
+            return recover::report_unexpected(inp, LIST_CLOSER_HEADS);
+          }
+          // Behind its one type, a schema position's list ends in front of an item's head, its
+          // `]` reported missing there, and the root reads the item: no list that closes holds a
+          // second type.
+          Some(Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace)
+            if at.policy().is_some() =>
+          {
+            // One decision, asked of the head again by each enclosing list as the lists unwind at
+            // it: answered once.
+            if let Some(policy) = at.policy()
+              && recover::list_ends_at_item(
+                inp,
+                policy,
+                Kind::RBracket,
+                LIST_CLOSER_HEADS,
+                opened,
+                decided,
+              )?
+            {
+              return Ok(());
+            }
+            recover::unexpected(inp, TYPE_HEADS)?;
+          }
+          Some(_) => match inside.owners() {
+            None => recover::unexpected(inp, TYPE_HEADS)?,
+            Some(inside) => block_junk(inp, TYPE_HEADS, inside)?,
+          },
         }
       }
-      // No type starts here, and the head closes a block: the block this position stands in.
-      // Reported and left, so that block closes on it and what follows the block is still parsed.
-      // Every caller has consumed a token of its own before it asks for a type, and goes on to a
-      // loop that tests its closer first, so leaving the head costs no progress. Inside a block,
-      // a `}` and what the productions around the form read next are left the same way, and any
-      // other closer closes nothing, so it is the block's junk below.
-      Some(head)
-        if match block {
-          None => is_closer(head),
-          Some(owners) => head == Kind::RBrace || owners.owns(head),
-        } =>
-      {
-        recover::report_unexpected::<Src, Ctx>(inp, TYPE_HEADS)
+    })
+  })
+}
+
+/// `DefinitionTypePath | ListType`
+///
+/// **Five heads, against GraphQL's two** (`graphqlx/syntactic/ty.rs`): a path's name, one of
+/// its three root sigils `~`, `..` and `^`, or a list's `[`. Opens no node of its own — the chosen
+/// production opens, and closes, its own, `!` included.
+///
+/// `at` says where the type is read: an executable document's, a schema's, or, as
+/// [`TypeAt::Block`], a typed form's arguments inside a `const { … }` block, where what `at`
+/// names is left as a closer is, and junk is the block's.
+pub(crate) fn type_ref_in<'inp, C: GraphqlxLosslessContext<'inp>>(
+  inp: &mut GraphqlxLosslessInput<'inp, C>,
+  at: TypeAt,
+  decided: &mut recover::Decided<'inp, C>,
+) -> PResult<'inp, (), C> {
+  let block = at.owners();
+  // The head peek first, so the leading trivia it crosses is committed BEFORE any node opens and
+  // therefore lands outside it.
+  match peek_kind(inp)? {
+    Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret) => {
+      definition_type_path_in(inp, at, decided)
+    }
+    Some(Kind::LBracket) => list_type_in(inp, at, decided),
+    // A `::` roots nothing: the syntactic layer's `ty` refuses it as `leading-path-separator`,
+    // and so does this. The `::` is taken into an `Error` node behind its report, and the path
+    // behind it is read as the type, so the place keeps the type the text writes there.
+    Some(Kind::PathSeparator) => {
+      recover::report_leading_separator(inp)?;
+      recover::skip_one(inp)?;
+      match peek_kind(inp)? {
+        Some(Kind::Identifier) => definition_type_path_in(inp, at, decided),
+        _ => Ok(()),
       }
-      // No type starts here. Report and consume, exactly as `value`'s dispatcher does: an `Err`
-      // would abort every enclosing production.
-      _ => match block {
-        None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS),
-        Some(owners) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, owners),
-      },
     }
-  }
-
-  /// A type, as [`type_ref_in`] reads one, with no answer kept from a list type read before it.
-  fn type_ref<'inp, Src, Ctx>(inp, at: TypeAt) {
-    type_ref_in::<Src, Ctx>(inp, at, &mut None)
-  }
-
-  /// A type's arguments, as [`type_generics_in`] reads them, with no answer kept from a list type
-  /// read before them.
-  fn type_generics<'inp, Src, Ctx>(inp, at: TypeAt) {
-    type_generics_in::<Src, Ctx>(inp, at, &mut None)
-  }
-
-  /// A path where a path — and not a type — is what the grammar wants, with recovery.
-  ///
-  /// [`path`]'s `expect` returns `Err` on a head that is neither a name nor a root's sigil, which
-  /// aborts every enclosing production. This is the door a *list* of paths uses, where one bad member
-  /// must cost one `Error` node and not the list.
-  // No list production names it yet, so its driver is its only caller and the gate takes it —
-  // see `lossless_drivers!` on why the allow is narrowed to the gate rather than written bare.
-  #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
-  fn path_or_recover<'inp, Src, Ctx>(inp) {
-    match peek_kind::<Src, Ctx>(inp)? {
-      Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret) => path::<Src, Ctx>(inp),
-      _ => recover::unexpected::<Src, Ctx>(inp, PATH_HEADS),
+    // No type starts here, and the head closes a block: the block this position stands in.
+    // Reported and left, so that block closes on it and what follows the block is still parsed.
+    // Every caller has consumed a token of its own before it asks for a type, and goes on to a
+    // loop that tests its closer first, so leaving the head costs no progress. Inside a block,
+    // a `}` and what the productions around the form read next are left the same way, and any
+    // other closer closes nothing, so it is the block's junk below.
+    Some(head)
+      if match block {
+        None => is_closer(head),
+        Some(owners) => head == Kind::RBrace || owners.owns(head),
+      } =>
+    {
+      recover::report_unexpected(inp, TYPE_HEADS)
     }
+    // No type starts here. Report and consume, exactly as `value`'s dispatcher does: an `Err`
+    // would abort every enclosing production.
+    _ => match block {
+      None => recover::unexpected(inp, TYPE_HEADS),
+      Some(owners) => block_junk(inp, TYPE_HEADS, owners),
+    },
+  }
+}
+
+/// A type, as [`type_ref_in`] reads one, with no answer kept from a list type read before it.
+pub(crate) fn type_ref<'inp, C: GraphqlxLosslessContext<'inp>>(
+  inp: &mut GraphqlxLosslessInput<'inp, C>,
+  at: TypeAt,
+) -> PResult<'inp, (), C> {
+  type_ref_in(inp, at, &mut None)
+}
+
+/// A type's arguments, as [`type_generics_in`] reads them, with no answer kept from a list type
+/// read before them.
+pub(crate) fn type_generics<'inp, C: GraphqlxLosslessContext<'inp>>(
+  inp: &mut GraphqlxLosslessInput<'inp, C>,
+  at: TypeAt,
+) -> PResult<'inp, (), C> {
+  type_generics_in(inp, at, &mut None)
+}
+
+/// A path where a path — and not a type — is what the grammar wants, with recovery.
+///
+/// [`path`]'s `expect` returns `Err` on a head that is neither a name nor a root's sigil, which
+/// aborts every enclosing production. This is the door a *list* of paths uses, where one bad member
+/// must cost one `Error` node and not the list.
+// No list production names it yet, so its driver is its only caller and the gate takes it —
+// see `lossless_drivers!` on why the allow is narrowed to the gate rather than written bare.
+#[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+pub(crate) fn path_or_recover<'inp, C: GraphqlxLosslessContext<'inp>>(
+  inp: &mut GraphqlxLosslessInput<'inp, C>,
+) -> PResult<'inp, (), C> {
+  match peek_kind(inp)? {
+    Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret) => path(inp),
+    _ => recover::unexpected(inp, PATH_HEADS),
   }
 }
 

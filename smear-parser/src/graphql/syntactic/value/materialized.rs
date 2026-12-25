@@ -91,10 +91,9 @@
 //!
 //! # The bound set
 //!
-//! Every entry here requires `GraphqlSlice<'inp, Src>: AsRef<[u8]>` — this crate's established
-//! spelling for "a slice whose text can be read", satisfied by every source backing it ships. It
-//! is one bound set for the whole module rather than the narrowest per production, so the
-//! module's contract is one sentence; the slice parser is unchanged and unbounded by it.
+//! Every entry here asks for the dialect's [`GraphqlContext`] and nothing else, as the slice parser's
+//! do: a context's slice is one whose text can be read, which every source backing this crate ships
+//! gives.
 
 // The header's four function links give their full path and end in `()` on purpose. This
 // module's declaration in `value` carries outer docs, so rustdoc 1.99 resolves the merged docs
@@ -103,26 +102,16 @@
 // function under `redundant_explicit_links`. The `()` spelling passes on both. Once stable
 // resolves them from here too, the bare labels are enough and the paths can go.
 
-use tokora::{
-  Lexer, ParseAttempt, SimpleSpan, Slice, Source,
-  utils::{DowncastRef, IntoComponents},
-};
+use tokora::{Failure, PResult, ParseAttempt, utils::IntoComponents};
 
-use smear_lexer::graphql::ContextualKeyword;
-
-use super::{
-  GraphQL, GraphqlError, GraphqlInput, GraphqlLexer, GraphqlSlice, GraphqlToken, ParseCtx, numbers,
-};
-use crate::graphql::{
-  ast::{
-    BooleanValue, EnumValue, FloatValue, FloatValueComponents, IntValue, IntValueComponents,
-    NullValue, StringValue, VariableValue,
-    materialized::{
-      ConstInputValue, ConstList, ConstObject, ConstObjectField, DefaultInputValue, InputValue,
-      List, Object, ObjectField,
-    },
+use super::{GraphqlContext, GraphqlInput, numbers};
+use crate::graphql::ast::{
+  BooleanValue, EnumValue, FloatValue, FloatValueComponents, IntValue, IntValueComponents,
+  NullValue, StringValue, VariableValue,
+  materialized::{
+    ConstInputValue, ConstList, ConstObject, ConstObjectField, DefaultInputValue, InputValue, List,
+    Object, ObjectField,
   },
-  error::GraphqlError as DialectGraphqlError,
 };
 
 use numbers::{Materialized, Numbers};
@@ -143,16 +132,12 @@ use numbers::{Materialized, Numbers};
 // two types. Re-publishing is additive if one ever asks.
 use super::numbers::MaterializedInt;
 
-/// One bound set for every entry in this module, and one doc line per entry.
-///
-/// Wider than each production strictly needs — `string_value` reads no bytes and `variable_value`
-/// downcasts no keyword — deliberately: a module whose contract is "available wherever the source
-/// text can be read" is one sentence, and every backing this crate ships satisfies it.
+/// One bound for every entry in this module, and one doc line per entry.
 ///
 /// This arm is for the twelve productions whose output carries the width;
-/// [`width_free_parser`] is the other twelve. The bound sets differ in `I: MaterializedInt` and
-/// in nothing else, which is what makes the split a statement about where the payload reaches
-/// rather than a second contract.
+/// [`width_free_parser`] is the other twelve. They differ in `I: MaterializedInt` and in nothing
+/// else, which is what makes the split a statement about where the payload reaches rather than a
+/// second contract.
 macro_rules! materialized_parser {
   (
     $name:ident,
@@ -165,22 +150,9 @@ macro_rules! materialized_parser {
     ///
     /// The materialised-number instantiation at `I`; see the module header for what that
     /// converts and which width to reach for.
-    pub fn $name<'inp, Src, Ctx, I>(
-      $input: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-    ) -> Result<$output, GraphqlError<'inp, Src, Ctx>>
+    pub fn $name<'inp, C, I>($input: &mut GraphqlInput<'inp, C>) -> PResult<'inp, $output, C>
     where
-      Src: Source<usize> + ?Sized,
-      GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + AsRef<[u8]> + 'inp + crate::value::Leaf,
-      GraphqlLexer<'inp, Src>: Lexer<
-        'inp,
-        Source = Src,
-        Token = GraphqlToken<'inp, Src>,
-        Span = SimpleSpan,
-        Offset = usize,
-      >,
-      GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-      GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-      Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
+      C: GraphqlContext<'inp>,
       I: MaterializedInt,
     $body
   };
@@ -206,22 +178,9 @@ macro_rules! width_free_parser {
     #[doc = $doc]
     ///
     /// Width-free: what it returns is the same type at every `I`, so it takes none.
-    pub fn $name<'inp, Src, Ctx>(
-      $input: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-    ) -> Result<$output, GraphqlError<'inp, Src, Ctx>>
-    where
-      Src: Source<usize> + ?Sized,
-      GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + AsRef<[u8]> + 'inp + crate::value::Leaf,
-      GraphqlLexer<'inp, Src>: Lexer<
-        'inp,
-        Source = Src,
-        Token = GraphqlToken<'inp, Src>,
-        Span = SimpleSpan,
-        Offset = usize,
-      >,
-      GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-      GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-      Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
+    pub fn $name<'inp, C: GraphqlContext<'inp>>(
+      $input: &mut GraphqlInput<'inp, C>,
+    ) -> PResult<'inp, $output, C>
     $body
   };
 }
@@ -233,22 +192,17 @@ macro_rules! width_free_parser {
 /// names is `I`'s own — `Materialized<I>` reads it off [`MaterializedInt::WIDTH`] — so there is no
 /// argument here for a caller or a future edit to get wrong.
 #[inline]
-fn materialize_int<'inp, Src, Ctx, I>(
-  node: IntValue<GraphqlSlice<'inp, Src>>,
-) -> Result<IntValue<I>, GraphqlError<'inp, Src, Ctx>>
+fn materialize_int<'inp, C, I>(node: IntValue<C::Slice>) -> PResult<'inp, IntValue<I>, C>
 where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + AsRef<[u8]> + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>: Lexer<'inp>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
+  C: GraphqlContext<'inp>,
   I: MaterializedInt,
 {
   let IntValueComponents { span, value: slice } = node.into_components();
-  match <Materialized<I> as Numbers<GraphqlSlice<'inp, Src>>>::int(slice) {
+  match <Materialized<I> as Numbers<C::Slice, C::Alloc>>::int(slice) {
     Ok(payload) => Ok(IntValue::new(span, payload)),
-    Err(err) => {
-      Err(<Materialized<I> as Numbers<GraphqlSlice<'inp, Src>>>::report(err, span).into())
+    Err(error) => {
+      let error = <Materialized<I> as Numbers<C::Slice, C::Alloc>>::report(error, span);
+      Err(Failure::new(error))
     }
   }
 }
@@ -260,20 +214,13 @@ where
 /// double precision (draft §3.5.2) at every reading of `Int`. That is why there is nothing here
 /// for a per-width test to compare.
 #[inline]
-fn materialize_float<'inp, Src, Ctx>(
-  node: FloatValue<GraphqlSlice<'inp, Src>>,
-) -> Result<FloatValue<f64>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + AsRef<[u8]> + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>: Lexer<'inp>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-{
+fn materialize_float<'inp, C: GraphqlContext<'inp>>(
+  node: FloatValue<C::Slice>,
+) -> PResult<'inp, FloatValue<f64>, C> {
   let FloatValueComponents { span, value: slice } = node.into_components();
   match numbers::float(slice) {
     Ok(payload) => Ok(FloatValue::new(span, payload)),
-    Err(err) => Err(numbers::report_out_of_range(err, span).into()),
+    Err(error) => Err(Failure::new(numbers::report_out_of_range(error, span))),
   }
 }
 
@@ -284,7 +231,7 @@ materialized_parser!(
   inp,
   IntValue<I>,
   "Parses an integer literal and converts it to `I`.\n\nSee the [GraphQL Int Value specification](https://spec.graphql.org/draft/#sec-Int-Value).",
-  { super::int_value(inp).and_then(materialize_int::<Src, Ctx, I>) }
+  { super::int_value(inp).and_then(materialize_int::<C, I>) }
 );
 
 materialized_parser!(
@@ -292,7 +239,7 @@ materialized_parser!(
   inp,
   ParseAttempt<IntValue<I>>,
   "Attempts an integer literal, converting it to `I`, without consuming on a head mismatch.",
-  { super::try_int_value(inp)?.and_then(materialize_int::<Src, Ctx, I>) }
+  { super::try_int_value(inp)?.and_then(materialize_int::<C, I>) }
 );
 
 // ── The float leaf, converted and width-free ─────────────────────────────────────────────────
@@ -302,7 +249,7 @@ width_free_parser!(
   inp,
   FloatValue<f64>,
   "Parses a float literal and converts it to [`f64`].\n\nSee the [GraphQL Float Value specification](https://spec.graphql.org/draft/#sec-Float-Value).",
-  { super::float_value(inp).and_then(materialize_float::<Src, Ctx>) }
+  { super::float_value(inp).and_then(materialize_float::<C>) }
 );
 
 width_free_parser!(
@@ -310,7 +257,7 @@ width_free_parser!(
   inp,
   ParseAttempt<FloatValue<f64>>,
   "Attempts a float literal, converting it to [`f64`], without consuming on a head mismatch.",
-  { super::try_float_value(inp)?.and_then(materialize_float::<Src, Ctx>) }
+  { super::try_float_value(inp)?.and_then(materialize_float::<C>) }
 );
 
 // ── The five leaves it does not touch, delegating rather than repeating ──────────────────────
@@ -318,7 +265,7 @@ width_free_parser!(
 width_free_parser!(
   string_value,
   inp,
-  StringValue<GraphqlSlice<'inp, Src>>,
+  StringValue<C::Slice>,
   "Parses a string literal, which **keeps its source slice** — see the module header.\n\nSee the [GraphQL String Value specification](https://spec.graphql.org/draft/#sec-String-Value).",
   { super::string_value(inp) }
 );
@@ -326,7 +273,7 @@ width_free_parser!(
 width_free_parser!(
   boolean_value,
   inp,
-  BooleanValue<GraphqlSlice<'inp, Src>>,
+  BooleanValue<C::Slice>,
   "Parses a boolean literal.\n\nSee the [GraphQL Boolean Value specification](https://spec.graphql.org/draft/#sec-Boolean-Value).",
   { super::boolean_value(inp) }
 );
@@ -334,7 +281,7 @@ width_free_parser!(
 width_free_parser!(
   null_value,
   inp,
-  NullValue<GraphqlSlice<'inp, Src>>,
+  NullValue<C::Slice>,
   "Parses the `null` literal.\n\nSee the [GraphQL Null Value specification](https://spec.graphql.org/draft/#sec-Null-Value).",
   { super::null_value(inp) }
 );
@@ -342,7 +289,7 @@ width_free_parser!(
 width_free_parser!(
   enum_value,
   inp,
-  EnumValue<GraphqlSlice<'inp, Src>>,
+  EnumValue<C::Slice>,
   "Parses an enum literal.\n\nSee the [GraphQL Enum Value specification](https://spec.graphql.org/draft/#sec-Enum-Value).",
   { super::enum_value(inp) }
 );
@@ -350,7 +297,7 @@ width_free_parser!(
 width_free_parser!(
   variable_value,
   inp,
-  VariableValue<GraphqlSlice<'inp, Src>>,
+  VariableValue<C::Slice>,
   "Parses a variable reference.\n\nSee the [GraphQL Variables specification](https://spec.graphql.org/draft/#sec-Language.Variables).",
   { super::variable_value(inp) }
 );
@@ -358,7 +305,7 @@ width_free_parser!(
 width_free_parser!(
   try_string_value,
   inp,
-  ParseAttempt<StringValue<GraphqlSlice<'inp, Src>>>,
+  ParseAttempt<StringValue<C::Slice>>,
   "Attempts a string literal without consuming on a head mismatch.",
   { super::try_string_value(inp) }
 );
@@ -366,7 +313,7 @@ width_free_parser!(
 width_free_parser!(
   try_boolean_value,
   inp,
-  ParseAttempt<BooleanValue<GraphqlSlice<'inp, Src>>>,
+  ParseAttempt<BooleanValue<C::Slice>>,
   "Attempts a boolean literal without consuming on a head mismatch.",
   { super::try_boolean_value(inp) }
 );
@@ -374,7 +321,7 @@ width_free_parser!(
 width_free_parser!(
   try_null_value,
   inp,
-  ParseAttempt<NullValue<GraphqlSlice<'inp, Src>>>,
+  ParseAttempt<NullValue<C::Slice>>,
   "Attempts the `null` literal without consuming on a head mismatch.",
   { super::try_null_value(inp) }
 );
@@ -382,7 +329,7 @@ width_free_parser!(
 width_free_parser!(
   try_enum_value,
   inp,
-  ParseAttempt<EnumValue<GraphqlSlice<'inp, Src>>>,
+  ParseAttempt<EnumValue<C::Slice>>,
   "Attempts an enum literal without consuming on a head mismatch.",
   { super::try_enum_value(inp) }
 );
@@ -390,7 +337,7 @@ width_free_parser!(
 width_free_parser!(
   try_variable_value,
   inp,
-  ParseAttempt<VariableValue<GraphqlSlice<'inp, Src>>>,
+  ParseAttempt<VariableValue<C::Slice>>,
   "Attempts a variable reference without consuming on a head mismatch.",
   { super::try_variable_value(inp) }
 );
@@ -400,81 +347,81 @@ width_free_parser!(
 materialized_parser!(
   value,
   inp,
-  InputValue<GraphqlSlice<'inp, Src>, I>,
+  InputValue<C::Slice, I, C::Alloc>,
   "Parses any GraphQL input value.\n\nSee the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).",
-  { super::value_with::<Src, Ctx, Materialized<I>>(inp) }
+  { super::value_with::<C, Materialized<I>>(inp) }
 );
 
 materialized_parser!(
   const_value,
   inp,
-  ConstInputValue<GraphqlSlice<'inp, Src>, I>,
+  ConstInputValue<C::Slice, I, C::Alloc>,
   "Parses a GraphQL constant input value.\n\nSee the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).",
-  { super::const_value_with::<Src, Ctx, Materialized<I>>(inp) }
+  { super::const_value_with::<C, Materialized<I>>(inp) }
 );
 
 materialized_parser!(
   list_value,
   inp,
-  List<GraphqlSlice<'inp, Src>, I>,
+  List<C::Slice, I, C::Alloc>,
   "Parses a list value.\n\nSee the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value).",
-  { super::list_value_with::<Src, Ctx, Materialized<I>>(inp) }
+  { super::list_value_with::<C, Materialized<I>>(inp) }
 );
 
 materialized_parser!(
   const_list_value,
   inp,
-  ConstList<GraphqlSlice<'inp, Src>, I>,
+  ConstList<C::Slice, I, C::Alloc>,
   "Parses a constant list value.\n\nSee the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value).",
-  { super::const_list_value_with::<Src, Ctx, Materialized<I>>(inp) }
+  { super::const_list_value_with::<C, Materialized<I>>(inp) }
 );
 
 materialized_parser!(
   object_value,
   inp,
-  Object<GraphqlSlice<'inp, Src>, I>,
+  Object<C::Slice, I, C::Alloc>,
   "Parses an object value.\n\nSee the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).",
-  { super::object_value_with::<Src, Ctx, Materialized<I>>(inp) }
+  { super::object_value_with::<C, Materialized<I>>(inp) }
 );
 
 materialized_parser!(
   const_object_value,
   inp,
-  ConstObject<GraphqlSlice<'inp, Src>, I>,
+  ConstObject<C::Slice, I, C::Alloc>,
   "Parses a constant object value.\n\nSee the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).",
-  { super::const_object_value_with::<Src, Ctx, Materialized<I>>(inp) }
+  { super::const_object_value_with::<C, Materialized<I>>(inp) }
 );
 
 materialized_parser!(
   object_field,
   inp,
-  ObjectField<GraphqlSlice<'inp, Src>, I>,
+  ObjectField<C::Slice, I, C::Alloc>,
   "Parses one object field.\n\nSee the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).",
-  { super::object_field_with::<Src, Ctx, Materialized<I>>(inp) }
+  { super::object_field_with::<C, Materialized<I>>(inp) }
 );
 
 materialized_parser!(
   const_object_field,
   inp,
-  ConstObjectField<GraphqlSlice<'inp, Src>, I>,
+  ConstObjectField<C::Slice, I, C::Alloc>,
   "Parses one constant object field.\n\nSee the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).",
-  { super::const_object_field_with::<Src, Ctx, Materialized<I>>(inp) }
+  { super::const_object_field_with::<C, Materialized<I>>(inp) }
 );
 
 materialized_parser!(
   try_default_value,
   inp,
-  ParseAttempt<DefaultInputValue<GraphqlSlice<'inp, Src>, I>>,
+  ParseAttempt<DefaultInputValue<C::Slice, I, C::Alloc>>,
   "Attempts a default value, declining without consuming when `=` is absent.\n\nSee the [GraphQL Input Value Definitions specification](https://spec.graphql.org/draft/#sec-Input-Value-Definitions).",
-  { super::try_default_value_with::<Src, Ctx, Materialized<I>>(inp) }
+  { super::try_default_value_with::<C, Materialized<I>>(inp) }
 );
 
 materialized_parser!(
   default_value,
   inp,
-  Option<DefaultInputValue<GraphqlSlice<'inp, Src>, I>>,
+  Option<DefaultInputValue<C::Slice, I, C::Alloc>>,
   "Parses an optional default value.\n\nSee the [GraphQL Input Value Definitions specification](https://spec.graphql.org/draft/#sec-Input-Value-Definitions).",
-  { super::default_value_with::<Src, Ctx, Materialized<I>>(inp) }
+  { super::default_value_with::<C, Materialized<I>>(inp) }
 );
 
 #[cfg(test)]

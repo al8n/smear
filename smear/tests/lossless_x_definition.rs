@@ -469,7 +469,7 @@ fn every_plus_block_reports_its_empty_form_without_eating_its_closer() {
 /// whole `EnumValue > Path`.
 ///
 /// **GraphQL routes both through one production and GraphQLx cannot** (`value.rs`'s `enum_value`
-/// against `definition/enum_type.rs:5-28`). Porting the shared route gives `EnumValueDefinition >
+/// against `definition/enum_type.rs`). Porting the shared route gives `EnumValueDefinition >
 /// EnumValue > Path` here, which re-prints identically and tells the typed layer that an SDL enum
 /// value may be qualified — which it may not.
 #[test]
@@ -1000,7 +1000,7 @@ fn a_where_clause_makes_the_following_block_mandatory_at_all_three_sites() {
 ///
 /// The expectation is `Equal`, not `LBrace`. And the order is the code's, not the kind space's
 /// prose: `union_after_keyword` parses `try_union_members` and *then* `try_where_clause`
-/// (`definition/union.rs:87-95`).
+/// (`definition/union.rs`).
 #[test]
 fn a_union_where_clause_requires_its_members_and_follows_them() {
   assert!(

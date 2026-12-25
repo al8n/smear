@@ -128,26 +128,22 @@ mod graphql {
         syntactic::{SyntacticToken, SyntacticTokenKind},
       },
       limits::SyntacticLimits,
-      tokora::{Parse as _, Parser, SimpleSpan},
+      tokora::SimpleSpan,
     },
     parser::graphql::{
       GraphQL,
-      ast::Document,
       error::{ErrorData, Expectation, GraphqlError, GraphqlErrors},
-      syntactic::{GraphqlLexer, document},
+      syntactic as graphql_syntactic,
+      syntactic::document,
     },
   };
-  use tokora::error::{MaybeTerminal, UnexpectedToken as TokUnexpectedToken};
+  use tokora::{Halt, error::UnexpectedToken as TokUnexpectedToken};
 
   use super::{Message, check, names_a_position};
 
   /// Every refusal the syntactic document door reports for `src`.
   fn refusals(src: &str, limits: SyntacticLimits) -> GraphqlErrors<&str> {
-    Parser::with_parser::<GraphqlLexer<'_, str>, Document<&str>, GraphqlErrors<&str>, _, GraphQL>(
-      document,
-    )
-    .parse_str_with_state(src, limits)
-    .expect_err("the fixture does not parse")
+    graphql_syntactic::parse_with(document, src, limits).expect_err("the fixture does not parse")
   }
 
   /// The first refusal, at the default ceilings.
@@ -160,18 +156,11 @@ mod graphql {
 
   /// The first refusal over a byte source.
   fn refuse_bytes(src: &[u8]) -> GraphqlError<&[u8]> {
-    Parser::with_parser::<
-      GraphqlLexer<'_, [u8]>,
-      Document<&[u8]>,
-      GraphqlErrors<&[u8]>,
-      _,
-      GraphQL,
-    >(document)
-    .parse(src)
-    .expect_err("the fixture does not parse")
-    .into_iter()
-    .next()
-    .expect("a refused parse reports an error")
+    graphql_syntactic::parse::<[u8], _>(document, src)
+      .expect_err("the fixture does not parse")
+      .into_iter()
+      .next()
+      .expect("a refused parse reports an error")
   }
 
   /// Every kind a GraphQL document can be refused with, from a real input through the syntactic
@@ -413,6 +402,12 @@ mod graphql {
       SyntaxErrorKind::TokenBudget,
       Message::Exact("token budget exhausted"),
     );
+    check(
+      &GraphqlError::<&str>::from(Halt::memory(span.start())),
+      "memory that is refused",
+      SyntaxErrorKind::OutOfMemory,
+      Message::Exact("out of memory"),
+    );
 
     let empty = GraphqlErrors::<&str>::from(LexerErrors::<char, ()>::default());
     check(
@@ -431,7 +426,7 @@ mod graphql {
   #[test]
   fn the_remaining_variants_render_their_sentences() {
     use smear::{diagnostic::Location, parser::graphql::error::ObjectFieldValueHint};
-    use tokora::error::{UnexpectedEnd, UnexpectedEot};
+    use tokora::error::UnexpectedEot;
 
     let span = SimpleSpan::new(3, 4);
     check(
@@ -456,16 +451,10 @@ mod graphql {
       Message::Exact("unexpected end of input, expected a colon"),
     );
 
-    // The same carrier marked as a scanner stop: the document did not end, a limit did.
-    let stopped = GraphqlError::<&str>::new(
-      span,
-      ErrorData::UnexpectedEndOfObjectFieldValue(
-        UnexpectedEnd::new(0, ObjectFieldValueHint::Value).into_terminal(),
-      ),
-    );
+    // A scanner's stop at the same place: the document did not end, a limit did.
     check(
-      &stopped,
-      "an object field a scanner stop ends",
+      &GraphqlError::<&str>::from(Halt::lexer(span.start())),
+      "a stop of the scanner",
       SyntaxErrorKind::ResourceLimit,
       Message::Exact("a resource limit stopped the parse"),
     );
@@ -500,20 +489,19 @@ mod graphql {
   #[test]
   fn a_kept_lexer_batch_answers_through_its_first_error() {
     use smear::{
-      diagnostic::Location, lexer::graphql::lossless::LosslessLexer,
+      diagnostic::Location,
+      lexer::{Tokens, graphql::lossless::LosslessLexer},
       parser::graphql::lossless::GraphqlLosslessErrors,
     };
-    use tokora::Lexer as _;
+    use tokora::lexer::Lexed;
 
     let src = "{ a ? b }";
-    let mut lexer = LosslessLexer::<&str>::new(src);
-    let batch = loop {
-      match lexer.lex() {
-        Some(Err(errors)) => break errors,
-        Some(Ok(_)) => {}
-        None => panic!("{src:?} lexed without an error"),
-      }
-    };
+    let batch = Tokens::<LosslessLexer<'_>>::new(src)
+      .find_map(|item| match item.data {
+        Lexed::Error(errors) => Some(errors),
+        Lexed::Token(_) => None,
+      })
+      .expect("the text holds an error");
 
     let kept: GraphqlLosslessErrors<&str> = batch.into();
     assert!(
@@ -576,14 +564,10 @@ mod graphql {
     };
 
     let refuse_value = |src: &'static str| {
-      Parser::with_parser::<
-        GraphqlLexer<'_, str>,
-        ConstInputValue<&'static str, i32>,
-        GraphqlErrors<&'static str>,
-        _,
-        GraphQL,
-      >(const_value::<_, _, i32>)
-      .parse_str(src)
+      graphql_syntactic::parse::<str, ConstInputValue<&'static str, i32>>(
+        const_value::<_, i32>,
+        src,
+      )
       .expect_err("the literal does not convert")
       .into_iter()
       .next()
@@ -608,34 +592,21 @@ mod graphql {
 #[cfg(feature = "graphqlx")]
 mod graphqlx {
   use smear::{
-    lexer::{
-      SyntaxErrorKind,
-      graphqlx::syntactic::SyntacticState,
-      limits::SyntacticLimits,
-      tokora::{Parse as _, Parser},
-    },
+    lexer::{SyntaxErrorKind, graphqlx::syntactic::SyntacticState, limits::SyntacticLimits},
     parser::graphqlx::{
-      GraphQLx,
-      ast::Document,
       error::{ErrorData, GraphqlxError, GraphqlxErrors},
-      syntactic::{GraphqlxLexer, document},
+      syntactic::{self, document},
     },
   };
-  use tokora::error::MaybeTerminal;
+
+  use tokora::Halt;
 
   use super::{Message, check};
 
   /// Every refusal the syntactic document door reports for `src`.
   fn refusals(src: &str, limits: SyntacticLimits) -> GraphqlxErrors<&str> {
-    Parser::with_parser::<
-      GraphqlxLexer<'_, str>,
-      Document<&str>,
-      GraphqlxErrors<&str>,
-      _,
-      GraphQLx,
-    >(document)
-    .parse_str_with_state(src, SyntacticState::new(limits))
-    .expect_err("the fixture does not parse")
+    syntactic::parse_with(document, src, SyntacticState::new(limits))
+      .expect_err("the fixture does not parse")
   }
 
   /// The first refusal, at the default ceilings.
@@ -648,18 +619,11 @@ mod graphqlx {
 
   /// The first refusal over a byte source.
   fn refuse_bytes(src: &[u8]) -> GraphqlxError<&[u8]> {
-    Parser::with_parser::<
-      GraphqlxLexer<'_, [u8]>,
-      Document<&[u8]>,
-      GraphqlxErrors<&[u8]>,
-      _,
-      GraphQLx,
-    >(document)
-    .parse(src)
-    .expect_err("the fixture does not parse")
-    .into_iter()
-    .next()
-    .expect("a refused parse reports an error")
+    syntactic::parse::<[u8], _>(document, src)
+      .expect_err("the fixture does not parse")
+      .into_iter()
+      .next()
+      .expect("a refused parse reports an error")
   }
 
   /// Every kind a GraphQLx document can be refused with, from a real input through the syntactic
@@ -835,6 +799,12 @@ mod graphqlx {
       SyntaxErrorKind::TokenBudget,
       Message::Exact("token budget exhausted"),
     );
+    check(
+      &GraphqlxError::<&str>::from(Halt::memory(span.start())),
+      "memory that is refused",
+      SyntaxErrorKind::OutOfMemory,
+      Message::Exact("out of memory"),
+    );
 
     let empty = GraphqlxErrors::<&str>::from(LexerErrors::<char, ()>::default());
     assert!(
@@ -919,20 +889,18 @@ mod graphqlx {
   fn a_kept_lexer_batch_answers_through_its_first_error() {
     use smear::{
       diagnostic::{Diagnose, Location},
-      lexer::{graphqlx::lossless::LosslessLexer, tokora::SimpleSpan},
+      lexer::{Tokens, graphqlx::lossless::LosslessLexer, tokora::SimpleSpan},
       parser::graphqlx::lossless::GraphqlxLosslessErrors,
     };
-    use tokora::Lexer as _;
+    use tokora::lexer::Lexed;
 
     let src = "type T { f(x: Int = 0xZZ): Int }";
-    let mut lexer = LosslessLexer::<&str>::new(src);
-    let batch = loop {
-      match lexer.lex() {
-        Some(Err(errors)) => break errors,
-        Some(Ok(_)) => {}
-        None => panic!("{src:?} lexed without an error"),
-      }
-    };
+    let batch = Tokens::<LosslessLexer<'_>>::new(src)
+      .find_map(|item| match item.data {
+        Lexed::Error(errors) => Some(errors),
+        Lexed::Token(_) => None,
+      })
+      .expect("the text holds an error");
 
     let kept: GraphqlxLosslessErrors<&str> = batch.into();
     assert!(

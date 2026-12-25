@@ -19,24 +19,19 @@ use crate::{
   kernel::interner::MAX_ARENA_SYMBOLS,
   schema::{DefaultValue, FieldRow},
 };
-use smear_parser::graphql::ast::{
-  ConstArgument, ConstArguments, ConstDirective, ConstDirectives, ConstList, Described, EnumValue,
-  FloatValue, IntValue, Nested,
+use smear_parser::graphql::{
+  ast::{
+    ConstArgument, ConstArguments, ConstDirective, ConstDirectives, ConstList, Described,
+    EnumValue, FloatValue, IntValue, Nested,
+  },
+  syntactic,
 };
 
 use super::*;
 
 /// `type Query { ok: Int }` and friends, through the same door `Schema::build` uses.
-fn parse<'a>(sdl: &'a str) -> TypeSystemDocument<&'a str> {
-  Parser::with_parser::<
-    GraphqlLexer<'a, str>,
-    TypeSystemDocument<&'a str>,
-    GraphqlErrors<&'a str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .expect("the fixture SDL parses")
+fn parse(sdl: &str) -> TypeSystemDocument<&str> {
+  syntactic::parse(type_system_document, sdl).expect("the fixture SDL parses")
 }
 
 /// A build whose arena refused answers a typed refusal, not a wrong name and not a panic.
@@ -225,11 +220,8 @@ fn a_numeric_literal_retains_nothing_and_an_enum_member_retains_its_spelling() {
     let digits: String = "123456789".chars().cycle().take(width).collect();
     let (ints, int_bytes) = arena(&document(&digits, width, |spelling| {
       ConstInputValue::Int(
-        Parser::with_parser::<GraphqlLexer<'_, str>, IntValue<&str>, GraphqlErrors<&str>, _, GraphQL>(
-          IntValue::graphql,
-        )
-        .parse_str(spelling)
-        .expect("a run of nonzero digits is an IntValue"),
+        syntactic::parse::<str, _>(IntValue::graphql, spelling)
+          .expect("a run of nonzero digits is an IntValue"),
       )
     }));
     assert_eq!(
@@ -244,15 +236,8 @@ fn a_numeric_literal_retains_nothing_and_an_enum_member_retains_its_spelling() {
     floats.push_str(".5");
     let (seen, float_bytes) = arena(&document(&floats, width - 2, |spelling| {
       ConstInputValue::Float(
-        Parser::with_parser::<
-          GraphqlLexer<'_, str>,
-          FloatValue<&str>,
-          GraphqlErrors<&str>,
-          _,
-          GraphQL,
-        >(FloatValue::graphql)
-        .parse_str(spelling)
-        .expect("every other suffix of `9…9.5` is a FloatValue"),
+        syntactic::parse::<str, _>(FloatValue::graphql, spelling)
+          .expect("every other suffix of `9…9.5` is a FloatValue"),
       )
     }));
     assert_eq!(
@@ -265,15 +250,8 @@ fn a_numeric_literal_retains_nothing_and_an_enum_member_retains_its_spelling() {
     let members: String = "abcdefghij".chars().cycle().take(width).collect();
     let (enums, enum_bytes) = arena(&document(&members, width, |spelling| {
       ConstInputValue::Enum(
-        Parser::with_parser::<
-          GraphqlLexer<'_, str>,
-          EnumValue<&str>,
-          GraphqlErrors<&str>,
-          _,
-          GraphQL,
-        >(EnumValue::graphql)
-        .parse_str(spelling)
-        .expect("every suffix of a run of letters is an EnumValue"),
+        syntactic::parse::<str, _>(EnumValue::graphql, spelling)
+          .expect("every suffix of a run of letters is an EnumValue"),
       )
     }));
     assert_eq!(

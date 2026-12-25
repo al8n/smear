@@ -1,4 +1,4 @@
-use core::marker::PhantomData;
+use core::{marker::PhantomData, mem::needs_drop};
 use std::vec::Vec;
 use tokora::{
   SimpleSpan,
@@ -61,30 +61,51 @@ impl<Key, Value, Span> IntoSpan<Span> for MapEntry<Key, Value, Span> {
 impl<Key, Value, Span> crate::value::Sealed for MapEntry<Key, Value, Span>
 where
   Key: crate::value::Nestable,
-  Value: crate::value::Nestable<Node = Key::Node>,
+  Value: crate::value::Nestable<Children = Key::Children, Alloc = Key::Alloc>,
 {
 }
 
 impl<Key, Value, Span> crate::value::Nestable for MapEntry<Key, Value, Span>
 where
   Key: crate::value::Nestable,
-  Value: crate::value::Nestable<Node = Key::Node>,
+  Value: crate::value::Nestable<Children = Key::Children, Alloc = Key::Alloc>,
 {
   /// An entry is a carrier, not a node: it takes the rank of the halves it wraps, which share one.
   const RANK: u8 = Key::RANK;
 
-  type Node = Key::Node;
+  const DROPS_PAYLOADS: bool = Key::DROPS_PAYLOADS || Value::DROPS_PAYLOADS || needs_drop::<Span>();
+
+  type Alloc = Key::Alloc;
+  type Children = Key::Children;
 
   #[inline]
-  fn into_children(self, worklist: &mut crate::value::Worklist<Self::Node>) {
-    // Both halves are `Nestable`, so both forward to the same worklist. That an entry can forward
-    // *twice* is one of the two things a sink buys over a returned answer — two halves that each
-    // hand over a container have no single answer that does not pour one into the other — and
-    // `value/nesting.rs`'s header measures the other. `Span` is released here rather than handed
-    // over, which is why `MapEntry::new` makes it a `Leaf` — on the same terms as `ObjectField`'s
-    // name and span slots (al8n/smear#176).
-    self.key.into_children(worklist);
-    self.value.into_children(worklist);
+  fn unlink(&mut self) -> Option<Key::Children> {
+    // Both halves are `Nestable`, and one gives its children at a time: when the entry is asked again,
+    // the value has nothing left. `Span` is released with the entry, which is why `MapEntry::new` makes
+    // it a `Leaf` — on the same terms as `ObjectField`'s name and span slots (al8n/smear#176).
+    self.value.unlink().or_else(|| self.key.unlink())
+  }
+
+  // The value has nothing left to give when the entry is to keep something, and the key may: so it is
+  // the value that keeps it.
+
+  #[inline]
+  fn relink(&mut self, children: Key::Children) -> Option<Key::Children> {
+    self.value.relink(children)
+  }
+
+  #[inline]
+  fn relinked(&mut self) -> Option<Key::Children> {
+    self.value.relinked()
+  }
+
+  #[inline]
+  fn remade(self, children: Key::Children) -> Self {
+    Self {
+      span: self.span,
+      key: self.key,
+      value: self.value.remade(children),
+    }
   }
 }
 
@@ -127,6 +148,12 @@ impl<Key, Value, Span, Container> Map<Key, Value, Span, Container> {
   where
     Span: crate::value::Leaf,
   {
+    Self::from_parts(span, entries)
+  }
+
+  /// The same with a span that comes out of another node, so that its obligation was taken there.
+  #[inline]
+  pub(crate) const fn from_parts(span: Span, entries: Container) -> Self {
     Self {
       span,
       entries,
@@ -153,6 +180,12 @@ impl<Key, Value, Span, Container> Map<Key, Value, Span, Container> {
   #[inline]
   pub fn into_entries(self) -> Container {
     self.entries
+  }
+
+  /// The entries, for the release to take out where this node lies.
+  #[inline]
+  pub(crate) const fn entries_mut(&mut self) -> &mut Container {
+    &mut self.entries
   }
 }
 

@@ -36,15 +36,10 @@
 use std::{string::String, thread, vec::Vec};
 
 use smear::{
-  lexer::{
-    limits::SyntacticLimits,
-    tokora::{Parse as _, Parser},
-  },
+  lexer::limits::SyntacticLimits,
   parser::graphql::{
-    GraphQL,
-    ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
+    ast::ExecutableDocument,
+    syntactic::{self, executable_document, type_system_document},
   },
   validator::{
     Budget, Collect, Context, Count, Diagnostic, First, Ignore, MergeConflict, Rule, RuleSet,
@@ -111,15 +106,7 @@ scalar Json
 "#;
 
 fn build() -> Schema {
-  let document = Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(SCHEMA)
-  .expect("the SDL parses");
+  let document = syntactic::parse(type_system_document, SCHEMA).expect("the SDL parses");
   Schema::build(&document).expect("the SDL is a schema")
 }
 
@@ -140,14 +127,8 @@ fn build() -> Schema {
 const FIXTURE_NESTING_CEILING: usize = 512;
 
 fn parse(source: &str) -> ExecutableDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str_with_state(
+  syntactic::parse_with(
+    executable_document,
     source,
     SyntacticLimits::with_max_nesting_depth(FIXTURE_NESTING_CEILING),
   )

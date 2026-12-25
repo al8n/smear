@@ -41,12 +41,9 @@ use counting::peak_bytes;
 
 use smear::{
   diagnostic::{Diagnose, DiagnoseExt},
-  lexer::tokora::{Parse as _, Parser},
   parser::graphql::{
-    GraphQL,
     ast::{ExecutableDocument, TypeSystemDocument},
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, executable_document, type_system_document},
+    syntactic::{self, executable_document, type_system_document},
   },
   validator::{
     Budget, Collect, Count, Diagnostic, First, Ignore, Schema, Scratch, validate_executable,
@@ -166,15 +163,7 @@ const CORPUS: &[&str] = &[
 ];
 
 fn parse_sdl(sdl: &str) -> TypeSystemDocument<&str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(type_system_document)
-  .parse_str(sdl)
-  .expect("the corpus SDL parses")
+  syntactic::parse(type_system_document, sdl).expect("the corpus SDL parses")
 }
 
 fn build() -> Schema {
@@ -183,15 +172,8 @@ fn build() -> Schema {
 }
 
 fn parse(source: &'static str) -> ExecutableDocument<&'static str> {
-  Parser::with_parser::<
-    GraphqlLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlErrors<&str>,
-    _,
-    GraphQL,
-  >(executable_document)
-  .parse_str(source)
-  .unwrap_or_else(|errors| panic!("corpus query does not parse: {errors:?}\n---\n{source}"))
+  syntactic::parse::<str, _>(executable_document, source)
+    .unwrap_or_else(|errors| panic!("corpus query does not parse: {errors:?}\n---\n{source}"))
 }
 
 // ---------------------------------------------------------------------------------------------

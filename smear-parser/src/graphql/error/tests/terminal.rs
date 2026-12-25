@@ -1,15 +1,44 @@
-//! The `MaybeTerminal` arm census: which errors end the parse.
+//! The `is_terminal` arm census: which errors end the parse.
 
 use smear_lexer::{
   SyntaxErrorKind,
   error::BadStateError,
-  graphql::{error::LexerErrors, syntactic::SyntacticTokenKind},
+  graphql::{
+    error::LexerErrors,
+    syntactic::{SyntacticLimits, SyntacticTokenKind},
+  },
 };
-use tokora::{SimpleSpan as Span, error::MaybeTerminal};
+use tokora::{Failure, Limits, PResult, ParserContext, SimpleSpan as Span, Verbose, parse};
 
-use crate::graphql::error::{
-  Error, ErrorData, Errors, Expectation, GraphqlError, ObjectFieldValueHint, UnexpectedEnd,
+use crate::graphql::{
+  GraphQL,
+  error::{
+    Error, ErrorData, Errors, Expectation, GraphqlError, GraphqlErrors, ObjectFieldValueHint,
+    UnexpectedEnd,
+  },
+  syntactic::{self, GraphqlInput, GraphqlLexer},
 };
+
+/// An accepting context, so that a budget's test is about the read rather than about the emitter.
+type Vx<'inp> = ParserContext<
+  'inp,
+  GraphqlLexer<'inp, str>,
+  GraphqlErrors<&'inp str>,
+  Verbose<GraphqlErrors<&'inp str>, Span>,
+  GraphQL,
+>;
+
+/// Runs `f` over `src`, which may read `budget` tokens and lexer errors together.
+fn budgeted<'inp, O>(
+  f: impl FnMut(&mut GraphqlInput<'inp, Vx<'inp>>) -> PResult<'inp, O, Vx<'inp>>,
+  src: &'inp str,
+  budget: usize,
+) -> Result<O, GraphqlErrors<&'inp str>> {
+  let limits = Limits::DEFAULT.with_items(budget);
+  parse::parse_with::<Vx<'inp>, _>(f, src, SyntacticLimits::new(), Verbose::default(), limits)
+    .0
+    .map_err(Failure::into_error)
+}
 
 /// The error this census is written over, keyed the way the **lossless** door keys it: the state
 /// error is a real budget rather than `()`, because that is what makes the `Lexer` arm's question
@@ -24,23 +53,13 @@ type Errs = Errors<&'static str, SyntacticTokenKind, char, Expectation, StateErr
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StateErr;
 
-/// Every arm of [`ErrorData`]'s [`MaybeTerminal`] impl, asserted at the value rather than through
+/// Every arm of [`ErrorData::is_terminal`], asserted at the value rather than through
 /// a parse.
 ///
 /// # Why this is not an end-to-end cell
 ///
-/// Two of the three `true` arms cannot be reached through a shipped door. A `Lexer` error only
-/// becomes an `Err` on the parser's channel when the **emitter rejects** its diagnostic, and both
-/// lossless doors pin `Verbose`, which never rejects; with an accepting emitter a lexer state trip
-/// latches tokora's poison boundary instead, the root loop's peek answers `None`, and the loop
-/// exits `Ok` with no error to classify at all. So the arm is live only for a consumer with a
-/// fail-fast emitter over this dialect's own container — which is precisely the caller tokora's
-/// rule tells to write it, and precisely the caller no in-tree parse is.
-///
-/// That was measured rather than assumed: flipping the `Lexer` arm to `false` left every cell in
-/// `nesting_depth.rs` green, including the rejecting-emitter matrix, whose error type is its own
-/// rather than this container. A predicate no test can redden is a predicate that will drift, so
-/// the arm is pinned here, at the value.
+/// A production gives a stop apart from an error, so no parse asks one of its own errors this, and none
+/// would show an arm that answers wrongly. So each is pinned here, at the value.
 #[test]
 fn the_terminal_arms_answer_for_every_variant() {
   let span = Span::new(0, 1);
@@ -54,21 +73,24 @@ fn the_terminal_arms_answer_for_every_variant() {
     GraphqlError::<&str>::nesting_limit_exceeded(span)
       .into_data()
       .is_terminal(),
-    "the constructor `descend` reaches the variant through must agree with the arm"
+    "the constructor that a door reaches the variant through must agree with the arm"
   );
 
   assert!(
+    Data::OutOfMemory.is_terminal(),
+    "memory that is refused is not given for more input"
+  );
+  assert!(
     Data::TokenBudgetExhausted.is_terminal(),
-    "a durable token budget that has refused is never cleared by more input: the tally is \
-     monotone, outside every rollback, and has no public mutator"
+    "a budget of items that is spent is never cleared by more input: going back gives nothing back"
   );
   assert!(
     GraphqlError::<&str>::token_budget_exhausted(span)
       .into_data()
       .is_terminal(),
-    "the constructor `drain_unless_stopped` reaches the variant through must agree with the arm — \
-     and this arm carries more weight than the descent one, because tokora refuses the item \
-     silently and this value is the only report a refused document has"
+    "the constructor that a door reaches the variant through must agree with the arm — and this arm \
+     carries more weight than the descent one, because this value is the only report a refused \
+     document has"
   );
 
   let tripped: LexerErrors<char, StateErr> = LexerErrors::bad_state(span, StateErr);
@@ -86,19 +108,15 @@ fn the_terminal_arms_answer_for_every_variant() {
      alone"
   );
 
-  // ── delegated: the value decides, not the variant ──
+  // ── `false`: an end inside a production ──
   let hint = UnexpectedEnd::with_name(
     0usize,
     tokora::utils::CowStr::from_static("object field value"),
     ObjectFieldValueHint::Value,
   );
   assert!(
-    !Data::UnexpectedEndOfObjectFieldValue(hint.clone()).is_terminal(),
+    !Data::UnexpectedEndOfObjectFieldValue(hint).is_terminal(),
     "a production that ran out of input is a grammar rejection"
-  );
-  assert!(
-    Data::UnexpectedEndOfObjectFieldValue(hint.into_terminal()).is_terminal(),
-    "the same variant is terminal when the scanner raised the flag on it"
   );
 
   // ── the two ends of input, and the pair is the whole of smear issue #177 ──
@@ -115,8 +133,7 @@ fn the_terminal_arms_answer_for_every_variant() {
     GraphqlError::<&str>::terminal_end_of_input(span)
       .into_data()
       .is_terminal(),
-    "the constructor both `From<UnexpectedEot>` impls route to on a marked value must agree with \
-     the arm"
+    "the constructor that `From<Halt>` routes a stop to must agree with the arm"
   );
   assert!(
     !Data::EndOfInput.is_terminal(),
@@ -141,7 +158,7 @@ fn the_terminal_arms_answer_for_every_variant() {
 ///
 /// # Why the census above cannot ask this, and why nothing that parses can either
 ///
-/// [`ErrorData`]'s arms are what the census covers. Two more [`MaybeTerminal`] impls sit above
+/// [`ErrorData`]'s arms are what the census covers. Two more `is_terminal`s sit above
 /// them — [`Error`]'s delegation and [`Errors`]'s fold — and each is hand-written per dialect,
 /// with its own way of being wrong. The fold's is `all` where it says `any`, and **no end-to-end
 /// cell can see that one.** Every conversion `lossless_error_impls!` generates ends in
@@ -166,7 +183,7 @@ fn the_terminal_arms_answer_for_every_variant() {
 /// # The multi-element container is reachable, so the fold is a contract and not dead code
 ///
 /// [`Errors`] is public, with [`Extend`], `DerefMut<Target = Vec<_>>` and `From<Vec<_>>`, and
-/// tokora's `ParseContext` is caller-implemented. An accumulating context is exactly the consumer
+/// a context's emitter is the caller's. An accumulating context is exactly the consumer
 /// the fold's own note describes: the one whose real stop `all` would spend the moment one
 /// ordinary diagnostic was recorded beside it.
 ///
@@ -228,64 +245,31 @@ fn the_container_fold_keeps_a_stop_that_is_not_alone() {
   );
 }
 
-/// A **real parse** reaches the marked end of input, and the split is what keeps the mark.
+/// A **real parse** that the scanner stops ends in the marked variant.
 ///
 /// # Why the census above is not this claim
 ///
-/// It asks what an arm answers for a value. This asks whether the value exists: `is_terminal()` is
-/// tokora's flag, raised inside tokora, on a value tokora builds — so a conversion that reads only
-/// `offset()` produces an enum that is *internally* consistent, passes every arm census, and is
-/// wrong about every document. Nothing at the value level can tell.
+/// It asks what an arm answers for a value. This asks whether the value exists: an input tells a
+/// stop of its own as a `Halt`, apart from every error of the grammar, and a conversion that made
+/// the plain end of input of it would pass every arm census and be wrong about every document.
 ///
-/// So this drives a parse. A [`TokenBudget`](tokora::input::TokenBudget) refusal latches tokora's
-/// poison boundary, the next `peek_kind` meets it, and the end-of-input error it raises is the
-/// marked one — the [`into_terminal`](tokora::error::UnexpectedEnd::into_terminal) path tokora's
-/// own docs place at "the attempt/decline leaves and the delimited close". `peek_kind` is not an
-/// exotic entry point: it is what every one of this dialect's trivia atoms is built on, and its
-/// `Error: From<UnexpectedEot<L::Offset, Lang>>` bound is the reason the conversion under test
-/// exists at all.
-///
-/// # The emitter has to accept, and that is the whole reachability condition
-///
-/// [`Verbose`](tokora::emitter::Verbose) — what both lossless doors pin. tokora reaches
-/// `into_terminal` only once the trip's own diagnostic has been **accepted**; a rejecting emitter
-/// propagates its own value from the scan instead and builds no `UnexpectedEnd` for the mark to
-/// ride on. That case is unrouteable by construction and is the residual the [`MaybeTerminal`]
-/// impl's closing note now records against the [`Lexer`](ErrorData::Lexer) arm.
-///
-/// # Measured before it was pinned — smear issue #177
-///
-/// At the base commit every budget below produced [`ErrorData::EndOfInput`] with
-/// `is_terminal()` answering `false`, on a value tokora had marked `true`. The same sweep run
-/// against the lossless door — `parse_document_with_limits` under
-/// `LosslessLimits::with_max_tokens(n)`, `n` in `1..40`, over eight documents — reached the
-/// conversion with the mark set at **every** ceiling, twice per parse: once from the failing
-/// entry and once from the resynchronisation the root then attempted.
+/// So this drives a parse whose budget of items runs out, over an accepting emitter, and reads what
+/// the stop became. The lossless door converts the same way.
 #[test]
 fn a_scanner_stop_reaches_this_dialect_marked_and_the_split_keeps_the_mark() {
-  use tokora::{
-    InputRef, ParserContext, cache::DefaultCache, emitter::Verbose, error::UnexpectedEot,
-    input::TokenBudget,
-  };
+  use tokora::error::UnexpectedEot;
 
-  use crate::graphql::{GraphQL, error::GraphqlErrors, syntactic::GraphqlLexer};
-
-  type Lx<'inp> = GraphqlLexer<'inp, str>;
-  type Em<'inp> = Verbose<GraphqlErrors<&'inp str>, Span, GraphQL>;
-  type Cx<'inp> = ParserContext<'inp, Lx<'inp>, Em<'inp>, DefaultCache<'inp, Lx<'inp>>, GraphQL>;
-
-  /// Walks the document a token at a time, peeking before each one — the shape every trivia atom
-  /// in this dialect has, reduced to the two calls that matter.
-  fn walk<'inp>(src: &'inp str, budget: usize) -> Result<(), GraphqlErrors<&'inp str>> {
-    tokora::parse_with::<Lx<'inp>, str, _, (), Cx<'inp>, GraphQL>(
-      |inp: &mut InputRef<'inp, '_, Lx<'inp>, Cx<'inp>, GraphQL>| {
-        while inp.peek_kind()?.is_some() {
+  /// Walks the document a token at a time, looking before each one.
+  fn walk(src: &str, budget: usize) -> Result<(), GraphqlErrors<&str>> {
+    budgeted(
+      |inp| {
+        while inp.peek()?.is_some() {
           inp.next()?;
         }
         Ok(())
       },
       src,
-      ParserContext::of(Verbose::default()).with_token_budget(TokenBudget::with_limitation(budget)),
+      budget,
     )
   }
 
@@ -303,7 +287,7 @@ fn a_scanner_stop_reaches_this_dialect_marked_and_the_split_keeps_the_mark() {
     assert!(
       matches!(error.data(), ErrorData::TerminalEndOfInput),
       "budget={budget}: a scanner stop reached the conversion and came back as {:?} — the mark was \
-       discarded, which is the whole of smear issue #177",
+       discarded",
       error.data(),
     );
     assert!(
@@ -321,8 +305,7 @@ fn a_scanner_stop_reaches_this_dialect_marked_and_the_split_keeps_the_mark() {
     "a budget no parse reaches must not end anything"
   );
 
-  // AND THE UNMARKED VALUE THROUGH THE SAME CONVERSION. tokora hands the two ends of input to one
-  // `From` impl at one offset; this is the arm the marked cells above must not have swallowed.
+  // AND THE PLAIN END OF INPUT, which the marked cells above must not have swallowed.
   let ordinary: GraphqlErrors<&str> = UnexpectedEot::<usize, GraphQL>::eot_of(11).into();
   let ordinary = ordinary
     .iter()
@@ -339,91 +322,19 @@ fn a_scanner_stop_reaches_this_dialect_marked_and_the_split_keeps_the_mark() {
   );
 }
 
-/// The two places **smear** has to make the mark, rather than keep one tokora made — smear issue
-/// #177, Codex round 1.
+/// Every committed read, and the lexer error that a rejecting emitter hands back, keep a stop what it
+/// is.
 ///
-/// # Keeping a flag only works where a flag was set
-///
-/// [`a_scanner_stop_reaches_this_dialect_marked_and_the_split_keeps_the_mark`] pins the routing:
-/// given a marked `UnexpectedEot`, the conversion keeps the mark. That says nothing about the
-/// paths where **no** marked value is ever built, and there were two.
-///
-/// * **A committed read written as `next()` or a raw `peek`.** tokora's contract folds a resource
-///   trip and a genuine end of input into one `Ok(None)`; a leaf that turns `None` into an
-///   end-of-input error therefore synthesises the *plain* one and the routing above has nothing to
-///   keep. `next_or_stop` and `peek_head_map` are the terminal-aware primitives that split the
-///   fold, and `next_or_stop`'s own doc calls this "the false negative it exists for". The
-///   syntactic trees now use them at every committed read: 33 `next` sites and 20 raw head peeks.
-/// * **A lexer error a rejecting emitter hands back.** On that path tokora builds no
-///   `UnexpectedEnd` at all — it converts the lexer batch through `From<LexerErrors>` — and that
-///   conversion erased the batch to `Other`, which is unconditionally recoverable.
-///
-/// # Both are on shipped doors, which is why the cells go through them
-///
-/// The budget half runs `IntValue::graphql` and `Name::graphql`, the two public productions Codex
-/// named, under a [`TokenBudget`](tokora::input::TokenBudget) ceiling. The lexer half runs under
-/// `Fatal` — the context every syntactic production in this crate is tested and shipped under, and
-/// a **rejecting** emitter by construction — with the lexer's own nesting ceiling at zero, so the
-/// first bracket is a real `smear_lexer::limits` refusal rather than a manufactured one.
-///
-/// Measured before the repair, at `e5eb462`: every terminal assertion below answered `false`, the
-/// budget cells returning `EndOfInput` and the lexer cells `Other("lexer error")` at span `0..0`.
+/// The budget half runs `IntValue::graphql`, `Name::graphql` and `InputValueDefinition::graphql`
+/// under a budget of nothing. The lexer half runs under a **rejecting** emitter, which every
+/// syntactic production of this crate ships under, with the lexer's own nesting ceiling at zero: the
+/// first bracket is a real refusal of the lexer, which reaches the caller as the batch that
+/// `From<LexerErrors>` converts, and not as a `Halt`.
 #[test]
 fn the_marks_smear_has_to_make_itself_reach_the_caller() {
-  use smear_lexer::limits::SyntacticLimits;
-  use tokora::{
-    FatalContext, Parse as _, Parser, ParserContext, cache::DefaultCache, emitter::Verbose,
-    input::TokenBudget,
-  };
+  use crate::graphql::ast::{InputValue, InputValueDefinition, IntValue, Name as AstName};
 
-  use crate::graphql::{
-    GraphQL,
-    ast::{InputValue, InputValueDefinition, IntValue, Name as AstName},
-    error::GraphqlErrors,
-    syntactic::{GraphqlInput, GraphqlLexer},
-  };
-
-  type Lx<'inp> = GraphqlLexer<'inp, str>;
-  /// The shipped syntactic context: `Fatal`, which rejects every emission.
-  type Fx<'inp> = FatalContext<'inp, Lx<'inp>, GraphqlErrors<&'inp str>, GraphQL>;
-  /// An accepting context, so the budget half is about the read rather than about the emitter.
-  type Vx<'inp> = ParserContext<
-    'inp,
-    Lx<'inp>,
-    Verbose<GraphqlErrors<&'inp str>, Span, GraphQL>,
-    DefaultCache<'inp, Lx<'inp>>,
-    GraphQL,
-  >;
-
-  fn fatal<'inp, O>(
-    f: impl for<'c> FnMut(
-      &mut GraphqlInput<'inp, 'c, str, Fx<'inp>>,
-    ) -> Result<O, GraphqlErrors<&'inp str>>,
-    src: &'inp str,
-    state: SyntacticLimits,
-  ) -> Result<O, GraphqlErrors<&'inp str>> {
-    Parser::with_parser::<'inp, Lx<'inp>, O, GraphqlErrors<&'inp str>, _, GraphQL>(f)
-      .parse_str_with_state(src, state)
-  }
-
-  fn budgeted<'inp, O>(
-    f: impl for<'c> FnMut(
-      &mut GraphqlInput<'inp, 'c, str, Vx<'inp>>,
-    ) -> Result<O, GraphqlErrors<&'inp str>>,
-    src: &'inp str,
-    budget: usize,
-  ) -> Result<O, GraphqlErrors<&'inp str>> {
-    Parser::with_parser_and_context::<'inp, Lx<'inp>, O, Vx<'inp>, _, GraphQL>(
-      f,
-      ParserContext::of(Verbose::default()).with_token_budget(TokenBudget::with_limitation(budget)),
-    )
-    .parse_str(src)
-  }
-
-  // ── the committed read: `next_or_stop` at a value leaf, `peek_head_map` at a phase guard ──
-  //
-  // `IntValue` reaches the budget through `next()`'s replacement and `Name` through the definition
-  // phase guard's, so one cell covers both classes the census splits.
+  // ── the committed read: at a value leaf, at a name, and at a definition's phase guard ──
   let mut cells = 0usize;
   for (what, errors) in [
     (
@@ -436,10 +347,6 @@ fn the_marks_smear_has_to_make_itself_reach_the_caller() {
       budgeted(|inp| AstName::<_>::graphql(inp).map(|_| ()), "Foo", 0)
         .expect_err("a budget of zero refuses the first item"),
     ),
-    // THE `(b)` CLASS ON ITS OWN, and it needs its own door. `Name` and `IntValue` both reach the
-    // budget through a `next`, so reverting one raw peek left them green — measured, which is how
-    // this row exists. `InputValueDefinition` opens on `guard_definition_phase`, whose head read is
-    // the peek, and it is the shallowest public production that does.
     (
       "InputValueDefinition::graphql",
       budgeted(
@@ -464,8 +371,7 @@ fn the_marks_smear_has_to_make_itself_reach_the_caller() {
     cells += 1;
   }
 
-  // THE CONTROL. A budget the document does not reach must leave the production alone; a blanket
-  // `Err` from the new primitives would pass every assertion above and fail here.
+  // THE CONTROL. A budget the document does not reach must leave the production alone.
   assert!(
     budgeted(|inp| IntValue::<_>::graphql(inp).map(|_| ()), "123", 8).is_ok(),
     "a budget no parse reaches must not refuse anything"
@@ -476,7 +382,7 @@ fn the_marks_smear_has_to_make_itself_reach_the_caller() {
   // A nesting ceiling of zero, so the opening bracket is the lexer's own `State` refusal. Three
   // sources because the refusal is raised by the depth counter rather than by any one pair.
   for src in ["{ a: 1 }", "[1]", "(1)"] {
-    let errors = fatal(
+    let errors = syntactic::parse_with::<str, _>(
       |inp| InputValue::<_>::graphql(inp).map(|_| ()),
       src,
       SyntacticLimits::with_max_nesting_depth(0),
@@ -508,7 +414,7 @@ fn the_marks_smear_has_to_make_itself_reach_the_caller() {
     ("\u{1}", 1usize, SyntaxErrorKind::UnknownCharacter),
     ("\"unterminated", 13, SyntaxErrorKind::UnterminatedString),
   ] {
-    let errors = fatal(
+    let errors = syntactic::parse_with::<str, _>(
       |inp| InputValue::<_>::graphql(inp).map(|_| ()),
       src,
       SyntacticLimits::default(),
@@ -539,74 +445,28 @@ fn the_marks_smear_has_to_make_itself_reach_the_caller() {
   assert_eq!(cells, 8, "the cell set collapsed");
 }
 
-/// Every attempt and optional probe in this dialect raises the stop instead of declining — smear
-/// issue #177, Codex round 2.
+/// Every attempt and optional probe in this dialect raises the stop instead of declining.
 ///
-/// # What round 2 missed
-///
-/// Its census was derived over the two primitive **names** round 1 had mentioned, `next` and a raw
-/// `peek`. `try_expect` and `try_expect_map` fold a stop into the same `Ok(None)` those do, and
-/// tokora says so in the primitives' own docs: *"`Ok(None)` also covers a terminal stop (limit trip
-/// / latched poison boundary); when a decline commits the caller to a different parse, use
-/// `try_expect_or_stop`"* (`tokora-0.10.0/src/input/input_ref/try_expect.rs:262`). Two consequences
-/// reached public doors:
-///
-/// * the six `try_graphql` scalar attempts returned `Ok(Decline)` on a refusal, so a caller could
-///   select a different alternative — or recover — after the scanner had stopped;
-/// * `peeks_where`, whose body was an always-declining `try_expect`, answered `false`, and
-///   `variables_definition` reads that as "no `(`" and returns a successful **empty**
-///   `VariablesDefinition`. tokora's `head_satisfies` names that hack in its own doc and replaces
-///   it.
+/// A decline commits the caller to a different parse, and an optional production that is absent is a
+/// success: neither may stand for a scanner that has stopped.
 ///
 /// # The controls are what make this a split rather than a blanket `Err`
 ///
 /// A decline on an ordinary mismatch must still be a decline, and must still **consume nothing** —
-/// the committed end is asserted, not the lexer's scan frontier, because a declining `try_expect`
-/// leaves the token at the cache front with the scanner already past it.
+/// the committed end is asserted.
 #[test]
 fn every_attempt_and_optional_read_raises_the_stop_instead_of_declining() {
-  use tokora::{
-    Parse as _, ParseAttempt, Parser, ParserContext, cache::DefaultCache, emitter::Verbose,
-    input::TokenBudget,
+  use tokora::ParseAttempt;
+
+  use crate::graphql::ast::{
+    BooleanValue, EnumValue, FloatValue, IntValue, NullValue, StringValue, VariablesDefinition,
   };
-
-  use crate::graphql::{
-    GraphQL,
-    ast::{
-      BooleanValue, EnumValue, FloatValue, IntValue, NullValue, StringValue, VariablesDefinition,
-    },
-    error::GraphqlErrors,
-    syntactic::{GraphqlInput, GraphqlLexer},
-  };
-
-  type Lx<'inp> = GraphqlLexer<'inp, str>;
-  type Vx<'inp> = ParserContext<
-    'inp,
-    Lx<'inp>,
-    Verbose<GraphqlErrors<&'inp str>, Span, GraphQL>,
-    DefaultCache<'inp, Lx<'inp>>,
-    GraphQL,
-  >;
-
-  fn budgeted<'inp, O>(
-    f: impl for<'c> FnMut(
-      &mut GraphqlInput<'inp, 'c, str, Vx<'inp>>,
-    ) -> Result<O, GraphqlErrors<&'inp str>>,
-    src: &'inp str,
-    budget: usize,
-  ) -> Result<O, GraphqlErrors<&'inp str>> {
-    Parser::with_parser_and_context::<'inp, Lx<'inp>, O, Vx<'inp>, _, GraphQL>(
-      f,
-      ParserContext::of(Verbose::default()).with_token_budget(TokenBudget::with_limitation(budget)),
-    )
-    .parse_str(src)
-  }
 
   /// Asserts one door is terminal at every ceiling below the first that lets it through, and
   /// returns that ceiling. The source is chosen so the production consumes all of it, so every
   /// ceiling below is a real refusal inside the parse.
   macro_rules! sweep {
-    ($label:literal, $src:literal, $probe:literal, $call:expr) => {{
+    ($label:literal, $src:literal, $call:expr) => {{
       let mut first_ok = None;
       for budget in 0..48usize {
         match budgeted($call, $src, budget) {
@@ -622,10 +482,8 @@ fn every_attempt_and_optional_read_raises_the_stop_instead_of_declining() {
               .data();
             assert!(
               matches!(data, ErrorData::TerminalEndOfInput),
-              "{} at ceiling {budget}: the refusal reached the caller as {data:?}. The probe this \
-               row is about is `{}`, whose blind form folds the stop into `Ok(None)`",
+              "{} at ceiling {budget}: the refusal reached the caller as {data:?}",
               $label,
-              $probe,
             );
             assert!(errors.is_terminal(), "{} at ceiling {budget}", $label);
           }
@@ -635,16 +493,10 @@ fn every_attempt_and_optional_read_raises_the_stop_instead_of_declining() {
     }};
   }
 
-  // ── `peeks_where`, through the production Codex named ──
-  //
-  // The one row where the defect was a SUCCESS rather than a wrong error: before the repair this
-  // came back `Ok` with an empty `VariablesDefinition` at every ceiling below four.
-  let first_ok = sweep!(
-    "VariablesDefinition::graphql",
-    "($x: Int)",
-    "peeks_where / always-declining try_expect",
-    |inp| VariablesDefinition::<_>::graphql(inp).map(|_| ())
-  );
+  // ── the optional production, whose absence is a success ──
+  let first_ok = sweep!("VariablesDefinition::graphql", "($x: Int)", |inp| {
+    VariablesDefinition::<_>::graphql(inp).map(|_| ())
+  });
   assert!(
     first_ok >= 2,
     "the variables-definition sweep covered only {first_ok} ceiling(s)"
@@ -652,7 +504,7 @@ fn every_attempt_and_optional_read_raises_the_stop_instead_of_declining() {
 
   // ── the six public `try_graphql` scalars ──
   //
-  // Each on input it matches, so a `Decline` can only mean the read folded the stop. Ceiling zero
+  // Each on input it matches, so a `Decline` can only stand for the stop. Ceiling zero
   // is the whole sweep here: one token is all any of them reads.
   let mut scalars = 0usize;
   macro_rules! scalar {
@@ -700,13 +552,11 @@ fn every_attempt_and_optional_read_raises_the_stop_instead_of_declining() {
 
   // ── THE CONTROLS ──
   //
-  // An ordinary mismatch still declines, and still commits nothing. `span().end()` and not
-  // `offset()`: the scanner is past the token either way — measured at 4 on this input — and what
-  // "did not consume" means is that nothing was committed.
+  // An ordinary mismatch still declines, and still commits nothing.
   let (declined, committed) = budgeted(
     |inp| {
       let attempt = IntValue::<_>::try_graphql(inp)?;
-      Ok((matches!(attempt, ParseAttempt::Decline), inp.span().end()))
+      Ok((matches!(attempt, ParseAttempt::Decline), inp.offset()))
     },
     "true",
     64,

@@ -1,11 +1,12 @@
 //! GraphQLx SDL directive definitions and directive locations.
 
-use super::*;
-use crate::combinator::{pipe, try_pipe};
+use smear_lexer::graphqlx::keyword::contextual_keyword;
+
+use super::{arguments::eat_arguments_definition, *};
 
 /// The location table, shared with the CST → AST projection.
 ///
-/// `pub(crate)` since #58, exactly as the vanilla dialect's twin is and for its reason: the
+/// `pub(crate)`, as the vanilla dialect's twin is and for its reason: the
 /// projection reads a directive location off a tree token's text and must classify it the way this
 /// production does, and a second copy of the table would be a spelling the two could disagree
 /// about.
@@ -56,116 +57,64 @@ pub(crate) fn classify_location(keyword: ContextualKeyword, span: SimpleSpan) ->
   })
 }
 
-definition_parser!(
-  /// Parses one GraphQLx directive location.
-  ///
-  /// See the [GraphQL Directive Locations specification](https://spec.graphql.org/draft/#DirectiveLocations).
-  pub location,
-  inp,
-  Location,
-  [contextual],
-  {
-    match inp.next_or_stop()? {
-      Some(Spanned { span, data: token }) => match keyword_of(&token)
-        .and_then(|keyword| classify_location(keyword, span))
-      {
-        Some(location) => Ok(location),
-        None => Err(
-          DialectGraphqlxError::unexpected_token(
-            token.kind(),
-            Expectation::Production("a directive location"),
-            span,
-          )
-          .into(),
-        ),
-      },
-      None => expected_definition_phase(inp, Expectation::Production("a directive location")),
+/// Parses one GraphQLx directive location.
+///
+/// See the [GraphQL Directive Locations specification](https://spec.graphql.org/draft/#DirectiveLocations).
+pub fn location<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, Location, C> {
+  let location = match inp.head()? {
+    Some(head) if head.kind() == Kind::Identifier => contextual_keyword(head.text().as_ref())
+      .and_then(|keyword| classify_location(keyword, head.span())),
+    _ => None,
+  };
+  match location {
+    Some(location) => {
+      inp.take();
+      Ok(location)
     }
+    None => Err(refuse_leaf(
+      inp,
+      Expectation::Production("a directive location"),
+    )),
   }
-);
+}
 
-definition_parser!(
-  /// Parses a nonempty GraphQLx directive-locations list.
-  ///
-  /// See the [GraphQL Directive Locations specification](https://spec.graphql.org/draft/#DirectiveLocations).
-  pub directive_locations,
-  inp,
-  DirectiveLocations,
-  [contextual],
-  {
-    let leading = try_pipe(inp)?;
-    let first = location(inp)?;
-    let start = match leading {
-      ParseAttempt::Accept(pipe) => pipe.span().start(),
-      ParseAttempt::Decline => first.span().start(),
-    };
-    let locations: Vec<Location> = pipe
-      .ignore_then(location)
-      .repeated_while::<_, U1>(decide_pipe_tail::<Src, Ctx>)
-      .collect_with(Vec::from([first]))
-      .parse_input(inp)?;
-    let end = locations
-      .last()
-      .expect("directive location lists contain their first location")
-      .span()
-      .end();
-    Ok(DirectiveLocations::new(SimpleSpan::new(start, end), locations))
+/// Parses a nonempty GraphQLx directive-locations list.
+///
+/// See the [GraphQL Directive Locations specification](https://spec.graphql.org/draft/#DirectiveLocations).
+pub fn directive_locations<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, DirectiveLocations<SimpleSpan, Vec<Location, C::Alloc>>, C> {
+  let start = inp.here()?;
+  inp.eat(Kind::Pipe)?;
+  let first = location(inp)?;
+  let mut locations = list_of(inp, first)?;
+  while inp.eat(Kind::Pipe)?.is_some() {
+    make_room(inp, &mut locations)?;
+    locations.push(location(inp)?);
   }
-);
+  Ok(DirectiveLocations::new(inp.since(start), locations))
+}
 
-pub(super) fn directive_after_keyword<'inp, Src, Ctx, const QUERIES: bool>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+/// A directive definition's tail behind its `directive`, which is at `start`. It stands at `place`.
+pub(super) fn directive_after_keyword<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
   start: usize,
-) -> Result<DirectiveDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
-{
-  match try_at(inp)? {
-    ParseAttempt::Accept(_) => {}
-    ParseAttempt::Decline => return expected_definition_phase(inp, Expectation::At),
-  }
+  place: Place,
+) -> PResult<'inp, DirectiveDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  take(inp, Kind::At, Expectation::At)?;
   let name = definition_name(inp)?;
-  let arguments_definition: Option<ArgumentsDefinition<GraphqlxSlice<'inp, Src>>> =
-    try_arguments_definition(inp)?.into();
-  let directives = optional_const_directives(inp)?;
-  let repeatable = matches!(
-    try_contextual_keyword(inp, ContextualKeyword::Repeatable)?,
-    ParseAttempt::Accept(_)
-  );
-  take_contextual_keyword(inp, ContextualKeyword::On)?;
+  let arguments_definition = eat_arguments_definition(inp)?;
+  let directives = eat_schema_directives(inp)?;
+  let repeatable = eat_keyword(inp, ContextualKeyword::Repeatable)?.is_some();
+  take_keyword(inp, ContextualKeyword::On)?;
   let locations = directive_locations(inp)?;
-  let where_clause = match try_where_clause_before::<Src, Ctx, QUERIES>(inp)? {
-    ParseAttempt::Accept(where_clause) => Some(where_clause),
-    ParseAttempt::Decline => None,
-  };
-  let locations = match where_clause {
-    Some(where_clause) => Constrained::new(
-      SimpleSpan::new(locations.span().start(), where_clause.span().end()),
-      Some(where_clause),
-      locations,
-    ),
-    None => {
-      let span = *locations.span();
-      Constrained::new(span, None, locations)
-    }
-  };
-  let end = locations.span().end();
+  let where_clause = eat_where_clause(inp, place)?;
+  let span = inp.since(locations.span().start());
+  let locations = Constrained::new(span, where_clause, locations);
   Ok(DirectiveDefinition::new(
-    SimpleSpan::new(start, end),
+    inp.since(start),
     name,
     arguments_definition,
     directives,
@@ -174,60 +123,37 @@ where
   ))
 }
 
-definition_parser!(
+/// Parses a GraphQLx directive definition.
+///
+/// GraphQLx accepts its extended type and constant-value forms in directive
+/// arguments.
+///
+/// See the [GraphQL Directive Definition specification](https://spec.graphql.org/draft/#DirectiveDefinition).
+pub fn directive_definition<'inp, C: GraphqlxContext<'inp>>(
+  inp: &mut GraphqlxInput<'inp, C>,
+) -> PResult<'inp, DirectiveDefinition<C::Slice, SimpleSpan, C::Alloc>, C> {
+  let start = take_keyword(inp, ContextualKeyword::Directive)?.start();
+  directive_after_keyword(inp, start, Place::Mixed)
+}
+
+graphqlx_api! {
   /// Parses a GraphQLx directive definition.
   ///
   /// GraphQLx accepts its extended type and constant-value forms in directive
   /// arguments.
   ///
   /// See the [GraphQL Directive Definition specification](https://spec.graphql.org/draft/#DirectiveDefinition).
-  pub directive_definition,
-  inp,
-  DirectiveDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual, expressions],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Directive)?.start();
-    directive_after_keyword::<Src, Ctx, true>(inp, start)
-  }
-);
+  S in A, DirectiveDefinition<S, SimpleSpan, A>, directive_definition;
+}
 
-impl_definition_api!(
-  /// Parses a GraphQLx directive definition.
-  ///
-  /// GraphQLx accepts its extended type and constant-value forms in directive
-  /// arguments.
-  ///
-  /// See the [GraphQL Directive Definition specification](https://spec.graphql.org/draft/#DirectiveDefinition).
-  S,
-  DirectiveDefinition<S>,
-  directive_definition,
-  [contextual, expressions]
-);
-
-impl DirectiveLocations {
+impl<A: Allocator + Clone> DirectiveLocations<SimpleSpan, Vec<Location, A>> {
   /// Parses a nonempty GraphQLx directive-locations list.
   ///
   /// See the [GraphQL Directive Locations specification](https://spec.graphql.org/draft/#DirectiveLocations).
-  pub fn graphqlx<'inp, Src, Ctx>(
-    inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-  ) -> Result<Self, GraphqlxError<'inp, Src, Ctx>>
-  where
-    Src: Source<usize> + ?Sized,
-    GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-    <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-    GraphqlxToken<'inp, Src>:
-      Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-    GraphqlxLexer<'inp, Src>: Lexer<
-        'inp,
-        Source = Src,
-        Token = GraphqlxToken<'inp, Src>,
-        Span = SimpleSpan,
-        Offset = usize,
-        State = smear_lexer::graphqlx::syntactic::SyntacticState,
-      >,
-    Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-    GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-  {
+  #[inline]
+  pub fn graphqlx<'inp, C: GraphqlxContext<'inp, Alloc = A>>(
+    inp: &mut GraphqlxInput<'inp, C>,
+  ) -> PResult<'inp, Self, C> {
     directive_locations(inp)
   }
 }
@@ -236,26 +162,10 @@ impl Location {
   /// Parses one GraphQLx directive location.
   ///
   /// See the [GraphQL Directive Locations specification](https://spec.graphql.org/draft/#DirectiveLocations).
-  pub fn graphqlx<'inp, Src, Ctx>(
-    inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-  ) -> Result<Self, GraphqlxError<'inp, Src, Ctx>>
-  where
-    Src: Source<usize> + ?Sized,
-    GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-    <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
-    GraphqlxToken<'inp, Src>:
-      Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-    GraphqlxLexer<'inp, Src>: Lexer<
-        'inp,
-        Source = Src,
-        Token = GraphqlxToken<'inp, Src>,
-        Span = SimpleSpan,
-        Offset = usize,
-        State = smear_lexer::graphqlx::syntactic::SyntacticState,
-      >,
-    Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-    GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-  {
+  #[inline]
+  pub fn graphqlx<'inp, C: GraphqlxContext<'inp>>(
+    inp: &mut GraphqlxInput<'inp, C>,
+  ) -> PResult<'inp, Self, C> {
     location(inp)
   }
 }

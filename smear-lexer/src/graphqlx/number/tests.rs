@@ -1,4 +1,7 @@
+use tokora::SimpleSpan;
+
 use super::{LitFloat, LitInt};
+use crate::steps::Steps;
 
 /// Every form the number grammar accepts round-trips through the door, and its own text comes back.
 ///
@@ -254,9 +257,9 @@ fn the_char_door_reads_one_whole_literal() {
 }
 
 /// The refusal that `lexer`'s first item is, or `None` when that item is a token or there is none.
-fn first_refusal<'a, L>(mut lexer: L) -> Option<<L::Token as tokora::Token<'a>>::Error>
+fn first_refusal<'a, L>(mut lexer: Steps<'a, L>) -> Option<tokora::LexErrorOf<'a, L>>
 where
-  L: tokora::Lexer<'a>,
+  L: tokora::Lexer<'a, Offset = usize, Span = SimpleSpan>,
 {
   lexer.lex()?.err()
 }
@@ -267,10 +270,8 @@ where
 /// Both lexers, over text and over bytes.
 #[test]
 fn a_char_body_is_refused_as_a_string_body_is() {
-  use std::format;
-  use tokora::Lexer as _;
-
   use super::{lossless::LosslessLexer, syntactic::SyntacticLexer};
+  use std::format;
 
   for body in [
     r"\u",
@@ -287,26 +288,26 @@ fn a_char_body_is_refused_as_a_string_body_is() {
     r"\q",
   ] {
     let (string, character) = (format!("\"{body}\""), format!("'{body}'"));
-    let refused = first_refusal(SyntacticLexer::<str>::new(&string));
+    let refused = first_refusal(Steps::<SyntacticLexer<'_>>::new(&string));
     assert!(refused.is_some(), "{string:?} is refused");
     assert_eq!(
-      first_refusal(SyntacticLexer::<str>::new(&character)),
+      first_refusal(Steps::<SyntacticLexer<'_>>::new(&character)),
       refused,
       "{character:?}"
     );
     assert_eq!(
-      first_refusal(SyntacticLexer::<[u8]>::new(character.as_bytes())),
-      first_refusal(SyntacticLexer::<[u8]>::new(string.as_bytes())),
+      first_refusal(Steps::<SyntacticLexer<'_, [u8]>>::new(character.as_bytes())),
+      first_refusal(Steps::<SyntacticLexer<'_, [u8]>>::new(string.as_bytes())),
       "{character:?} as bytes"
     );
     assert_eq!(
-      first_refusal(LosslessLexer::<&str>::new(&character)),
-      first_refusal(LosslessLexer::<&str>::new(&string)),
+      first_refusal(Steps::<LosslessLexer<'_>>::new(&character)),
+      first_refusal(Steps::<LosslessLexer<'_>>::new(&string)),
       "{character:?}, lossless"
     );
     assert_eq!(
-      first_refusal(LosslessLexer::<&[u8]>::new(character.as_bytes())),
-      first_refusal(LosslessLexer::<&[u8]>::new(string.as_bytes())),
+      first_refusal(Steps::<LosslessLexer<'_, &[u8]>>::new(character.as_bytes())),
+      first_refusal(Steps::<LosslessLexer<'_, &[u8]>>::new(string.as_bytes())),
       "{character:?} as bytes, lossless"
     );
   }
@@ -317,21 +318,19 @@ fn a_char_body_is_refused_as_a_string_body_is() {
 /// and exactly the same ones stand in a `char` literal as its character, over text and over bytes.
 #[test]
 fn a_raw_control_character_gets_a_strings_verdict() {
-  use std::format;
-  use tokora::Lexer as _;
-
   use super::syntactic::{SyntacticLexer, SyntacticToken};
+  use std::format;
 
   for ch in ('\0'..='\u{1f}').chain('\u{7f}'..='\u{9f}') {
     let string = format!("\"{ch}\"");
-    let accepted = SyntacticLexer::<str>::new(&string)
+    let accepted = Steps::<SyntacticLexer<'_>>::new(&string)
       .lex()
       .is_some_and(|item| item.is_ok());
     assert_eq!(accepted, !matches!(ch, '\n' | '\r'), "{ch:?} in a string");
 
     let character = format!("'{ch}'");
-    let text = SyntacticLexer::<str>::new(&character).lex();
-    let bytes = SyntacticLexer::<[u8]>::new(character.as_bytes()).lex();
+    let text = Steps::<SyntacticLexer<'_>>::new(&character).lex();
+    let bytes = Steps::<SyntacticLexer<'_, [u8]>>::new(character.as_bytes()).lex();
     match (text, bytes) {
       (Some(Ok(SyntacticToken::LitChar(text))), Some(Ok(SyntacticToken::LitChar(bytes)))) => {
         assert!(accepted, "{ch:?} stands in a `char` literal alone");
@@ -348,15 +347,13 @@ fn a_raw_control_character_gets_a_strings_verdict() {
 /// reports last that its line ended it.
 #[test]
 fn a_char_refused_for_its_body_and_itself_reports_both() {
-  use tokora::Lexer as _;
-
   use super::{error::LexerErrorData, syntactic::SyntacticLexer};
 
   for (text, faults, fault) in [
     ("'\\q", 1, LexerErrorData::UnterminatedChar),
     ("'\\q\\z'", 2, LexerErrorData::LongChar),
   ] {
-    let errors = first_refusal(SyntacticLexer::<str>::new(text))
+    let errors = first_refusal(Steps::<SyntacticLexer<'_>>::new(text))
       .unwrap_or_else(|| panic!("{text:?} is refused"));
     let [body, own] = errors.as_slice() else {
       panic!("{text:?}: {errors:?}");
@@ -367,7 +364,7 @@ fn a_char_refused_for_its_body_and_itself_reports_both() {
       "{text:?}: {body:?}"
     );
     assert_eq!(own.data(), &fault, "{text:?}");
-    let whole = tokora::SimpleSpan::new(0, text.len());
+    let whole = SimpleSpan::new(0, text.len());
     assert_eq!((body.span(), own.span()), (whole, whole), "{text:?}");
   }
 }

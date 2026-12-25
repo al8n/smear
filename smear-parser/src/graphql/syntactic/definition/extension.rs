@@ -1,6 +1,9 @@
 //! GraphQL SDL type-system extension productions.
 
-use super::*;
+use super::{
+  enum_type::eat_enum_values_definition, field::eat_fields_definition, implements::eat_implements,
+  input_object::eat_input_fields_definition, union::eat_union_members, *,
+};
 
 use crate::type_system::{
   EnumTypeExtensionData, ExtensionDirectives, ExtensionFields, ExtensionInputFields,
@@ -8,753 +11,399 @@ use crate::type_system::{
   InterfaceTypeExtensionData, ObjectTypeExtensionData, SchemaExtensionData, UnionTypeExtensionData,
 };
 
-macro_rules! extension_tail {
-  ($name:ident, $inp:ident, $start:ident, $output:ty, $body:block) => {
-    fn $name<'inp, Src, Ctx>(
-      $inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-      $start: usize,
-    ) -> Result<$output, GraphqlError<'inp, Src, Ctx>>
-    where
-      Src: Source<usize> + ?Sized,
-      GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-      GraphqlLexer<'inp, Src>: Lexer<
-        'inp,
-        Source = Src,
-        Token = GraphqlToken<'inp, Src>,
-        Span = SimpleSpan,
-        Offset = usize,
-      >,
-      GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-      Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-      GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-    $body
-  };
+// Each of these parses the committed tail of an extension behind both of its keywords; `start` is
+// where `extend` begins. One that extends nothing is refused at what stands in the extension's
+// place.
+
+fn scalar_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  start: usize,
+) -> PResult<'inp, ScalarTypeExtension<C::Slice, C::Alloc>, C> {
+  let name = take_name(inp)?;
+  match eat_const_directives(inp)? {
+    Some(directives) => Ok(ScalarTypeExtension::new(inp.since(start), name, directives)),
+    None => Err(unexpected(inp, Expectation::At)),
+  }
 }
 
-extension_tail!(
-  scalar_extension_after_keyword,
-  inp,
-  start,
-  ScalarTypeExtension<GraphqlSlice<'inp, Src>>,
-  {
-    let name = take_name(inp)?;
-    let directives = match optional_const_directives(inp)? {
-      Some(directives) => directives,
-      None => return expected_definition_phase(inp, Expectation::At),
-    };
-    Ok(ScalarTypeExtension::new(
-      SimpleSpan::new(start, directives.span().end()),
-      name,
-      directives,
-    ))
+fn directive_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  start: usize,
+) -> PResult<'inp, DirectiveExtension<C::Slice, C::Alloc>, C> {
+  take(inp, Kind::At, Expectation::At)?;
+  let name = take_name(inp)?;
+  match eat_const_directives(inp)? {
+    Some(directives) => Ok(DirectiveExtension::new(inp.since(start), name, directives)),
+    None => Err(unexpected(inp, Expectation::At)),
   }
-);
+}
 
-extension_tail!(
-  directive_extension_after_keyword,
-  inp,
-  start,
-  DirectiveExtension<GraphqlSlice<'inp, Src>>,
-  {
-    guard_definition_phase(inp, Expectation::At, |token| token.is_at())?;
-    at(inp)?;
-    let name = take_name(inp)?;
-    let directives = match optional_const_directives(inp)? {
-      Some(directives) => directives,
-      None => return expected_definition_phase(inp, Expectation::At),
-    };
-    Ok(DirectiveExtension::new(
-      SimpleSpan::new(start, directives.span().end()),
-      name,
-      directives,
-    ))
-  }
-);
+fn object_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  start: usize,
+) -> PResult<'inp, ObjectTypeExtension<C::Slice, C::Alloc>, C> {
+  let name = take_name(inp)?;
+  let implements = eat_implements(inp)?;
+  let directives = eat_const_directives(inp)?;
+  let fields = eat_fields_definition(inp)?;
+  let data = match (implements, directives, fields) {
+    (implements, directives, Some(fields)) => {
+      ObjectTypeExtensionData::Fields(ExtensionFields::new(implements, directives, fields))
+    }
+    (implements, Some(directives), None) => {
+      ObjectTypeExtensionData::Directives(ExtensionDirectives::new(implements, directives))
+    }
+    (Some(implements), None, None) => ObjectTypeExtensionData::Implements(implements),
+    (None, None, None) => {
+      return Err(unexpected(
+        inp,
+        Expectation::Production("`implements`, directives or a fields definition"),
+      ));
+    }
+  };
+  Ok(ObjectTypeExtension::new(inp.since(start), name, data))
+}
 
-extension_tail!(
-  object_extension_after_keyword,
-  inp,
-  start,
-  ObjectTypeExtension<GraphqlSlice<'inp, Src>>,
-  {
-    let name = take_name(inp)?;
-    let implements = match try_implements(inp)? {
-      ParseAttempt::Accept(implements) => Some(implements),
-      ParseAttempt::Decline => None,
-    };
-    let directives = optional_const_directives(inp)?;
-    let fields_definition = match try_fields_definition(inp)? {
-      ParseAttempt::Accept(fields) => Some(fields),
-      ParseAttempt::Decline => None,
-    };
-    let end = fields_definition.as_ref().map_or_else(
-      || {
-        directives.as_ref().map_or_else(
-          || {
-            implements
-              .as_ref()
-              .map_or(start, |value| value.span().end())
-          },
-          |value| value.span().end(),
-        )
-      },
-      |value| value.span().end(),
-    );
-    let data = match (implements, directives, fields_definition) {
-      (implements, directives, Some(fields_definition)) => ObjectTypeExtensionData::Fields(
-        ExtensionFields::new(implements, directives, fields_definition),
-      ),
-      (implements, Some(directives), None) => {
-        ObjectTypeExtensionData::Directives(ExtensionDirectives::new(implements, directives))
-      }
-      (Some(implements), None, None) => ObjectTypeExtensionData::Implements(implements),
-      (None, None, None) => {
-        return expected_definition_phase(
-          inp,
-          Expectation::Production("`implements`, directives or a fields definition"),
-        );
-      }
-    };
-    Ok(ObjectTypeExtension::new(
-      SimpleSpan::new(start, end),
-      name,
-      data,
-    ))
-  }
-);
+fn interface_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  start: usize,
+) -> PResult<'inp, InterfaceTypeExtension<C::Slice, C::Alloc>, C> {
+  let name = take_name(inp)?;
+  let implements = eat_implements(inp)?;
+  let directives = eat_const_directives(inp)?;
+  let fields = eat_fields_definition(inp)?;
+  let data = match (implements, directives, fields) {
+    (implements, directives, Some(fields)) => {
+      InterfaceTypeExtensionData::Fields(ExtensionFields::new(implements, directives, fields))
+    }
+    (implements, Some(directives), None) => {
+      InterfaceTypeExtensionData::Directives(ExtensionDirectives::new(implements, directives))
+    }
+    (Some(implements), None, None) => InterfaceTypeExtensionData::Implements(implements),
+    (None, None, None) => {
+      return Err(unexpected(
+        inp,
+        Expectation::Production("`implements`, directives or a fields definition"),
+      ));
+    }
+  };
+  Ok(InterfaceTypeExtension::new(inp.since(start), name, data))
+}
 
-extension_tail!(
-  interface_extension_after_keyword,
-  inp,
-  start,
-  InterfaceTypeExtension<GraphqlSlice<'inp, Src>>,
-  {
-    let name = take_name(inp)?;
-    let implements = match try_implements(inp)? {
-      ParseAttempt::Accept(implements) => Some(implements),
-      ParseAttempt::Decline => None,
-    };
-    let directives = optional_const_directives(inp)?;
-    let fields_definition = match try_fields_definition(inp)? {
-      ParseAttempt::Accept(fields) => Some(fields),
-      ParseAttempt::Decline => None,
-    };
-    let end = fields_definition.as_ref().map_or_else(
-      || {
-        directives.as_ref().map_or_else(
-          || {
-            implements
-              .as_ref()
-              .map_or(start, |value| value.span().end())
-          },
-          |value| value.span().end(),
-        )
-      },
-      |value| value.span().end(),
-    );
-    let data = match (implements, directives, fields_definition) {
-      (implements, directives, Some(fields_definition)) => InterfaceTypeExtensionData::Fields(
-        ExtensionFields::new(implements, directives, fields_definition),
-      ),
-      (implements, Some(directives), None) => {
-        InterfaceTypeExtensionData::Directives(ExtensionDirectives::new(implements, directives))
-      }
-      (Some(implements), None, None) => InterfaceTypeExtensionData::Implements(implements),
-      (None, None, None) => {
-        return expected_definition_phase(
-          inp,
-          Expectation::Production("`implements`, directives or a fields definition"),
-        );
-      }
-    };
-    Ok(InterfaceTypeExtension::new(
-      SimpleSpan::new(start, end),
-      name,
-      data,
-    ))
-  }
-);
+fn union_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  start: usize,
+) -> PResult<'inp, UnionTypeExtension<C::Slice, C::Alloc>, C> {
+  let name = take_name(inp)?;
+  let directives = eat_const_directives(inp)?;
+  let members = eat_union_members(inp)?;
+  let data = match (directives, members) {
+    (directives, Some(members)) => {
+      UnionTypeExtensionData::Members(ExtensionMembers::new(directives, members))
+    }
+    (Some(directives), None) => UnionTypeExtensionData::Directives(directives),
+    (None, None) => {
+      return Err(unexpected(
+        inp,
+        Expectation::Production("directives or union member types"),
+      ));
+    }
+  };
+  Ok(UnionTypeExtension::new(inp.since(start), name, data))
+}
 
-extension_tail!(
-  union_extension_after_keyword,
-  inp,
-  start,
-  UnionTypeExtension<GraphqlSlice<'inp, Src>>,
-  {
-    let name = take_name(inp)?;
-    let directives = optional_const_directives(inp)?;
-    let member_types = match try_union_members(inp)? {
-      ParseAttempt::Accept(member_types) => Some(member_types),
-      ParseAttempt::Decline => None,
-    };
-    let end = member_types.as_ref().map_or_else(
-      || {
-        directives
-          .as_ref()
-          .map_or(start, |value| value.span().end())
-      },
-      |value| value.span().end(),
-    );
-    let data = match (directives, member_types) {
-      (directives, Some(member_types)) => {
-        UnionTypeExtensionData::Members(ExtensionMembers::new(directives, member_types))
-      }
-      (Some(directives), None) => UnionTypeExtensionData::Directives(directives),
-      (None, None) => {
-        return expected_definition_phase(
-          inp,
-          Expectation::Production("directives or union member types"),
-        );
-      }
-    };
-    Ok(UnionTypeExtension::new(
-      SimpleSpan::new(start, end),
-      name,
-      data,
-    ))
-  }
-);
+fn enum_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  start: usize,
+) -> PResult<'inp, EnumTypeExtension<C::Slice, C::Alloc>, C> {
+  let name = take_name(inp)?;
+  let directives = eat_const_directives(inp)?;
+  let values = eat_enum_values_definition(inp)?;
+  let data = match (directives, values) {
+    (directives, Some(values)) => {
+      EnumTypeExtensionData::Values(ExtensionValues::new(directives, values))
+    }
+    (Some(directives), None) => EnumTypeExtensionData::Directives(directives),
+    (None, None) => {
+      return Err(unexpected(
+        inp,
+        Expectation::Production("directives or an enum values definition"),
+      ));
+    }
+  };
+  Ok(EnumTypeExtension::new(inp.since(start), name, data))
+}
 
-extension_tail!(
-  enum_extension_after_keyword,
-  inp,
-  start,
-  EnumTypeExtension<GraphqlSlice<'inp, Src>>,
-  {
-    let name = take_name(inp)?;
-    let directives = optional_const_directives(inp)?;
-    let enum_values_definition = match try_enum_values_definition(inp)? {
-      ParseAttempt::Accept(values) => Some(values),
-      ParseAttempt::Decline => None,
-    };
-    let end = enum_values_definition.as_ref().map_or_else(
-      || {
-        directives
-          .as_ref()
-          .map_or(start, |value| value.span().end())
-      },
-      |value| value.span().end(),
-    );
-    let data = match (directives, enum_values_definition) {
-      (directives, Some(enum_values_definition)) => {
-        EnumTypeExtensionData::Values(ExtensionValues::new(directives, enum_values_definition))
-      }
-      (Some(directives), None) => EnumTypeExtensionData::Directives(directives),
-      (None, None) => {
-        return expected_definition_phase(
-          inp,
-          Expectation::Production("directives or an enum values definition"),
-        );
-      }
-    };
-    Ok(EnumTypeExtension::new(
-      SimpleSpan::new(start, end),
-      name,
-      data,
-    ))
-  }
-);
+fn input_object_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  start: usize,
+) -> PResult<'inp, InputObjectTypeExtension<C::Slice, C::Alloc>, C> {
+  let name = take_name(inp)?;
+  let directives = eat_const_directives(inp)?;
+  let fields = eat_input_fields_definition(inp)?;
+  let data = match (directives, fields) {
+    (directives, Some(fields)) => {
+      InputObjectTypeExtensionData::Fields(ExtensionInputFields::new(directives, fields))
+    }
+    (Some(directives), None) => InputObjectTypeExtensionData::Directives(directives),
+    (None, None) => {
+      return Err(unexpected(
+        inp,
+        Expectation::Production("directives or an input fields definition"),
+      ));
+    }
+  };
+  Ok(InputObjectTypeExtension::new(inp.since(start), name, data))
+}
 
-extension_tail!(
-  input_object_extension_after_keyword,
-  inp,
-  start,
-  InputObjectTypeExtension<GraphqlSlice<'inp, Src>>,
-  {
-    let name = take_name(inp)?;
-    let directives = optional_const_directives(inp)?;
-    let fields_definition = match try_input_fields_definition(inp)? {
-      ParseAttempt::Accept(fields) => Some(fields),
-      ParseAttempt::Decline => None,
-    };
-    let end = fields_definition.as_ref().map_or_else(
-      || {
-        directives
-          .as_ref()
-          .map_or(start, |value| value.span().end())
-      },
-      |value| value.span().end(),
-    );
-    let data = match (directives, fields_definition) {
-      (directives, Some(fields_definition)) => InputObjectTypeExtensionData::Fields(
-        ExtensionInputFields::new(directives, fields_definition),
-      ),
-      (Some(directives), None) => InputObjectTypeExtensionData::Directives(directives),
-      (None, None) => {
-        return expected_definition_phase(
-          inp,
-          Expectation::Production("directives or an input fields definition"),
-        );
-      }
-    };
-    Ok(InputObjectTypeExtension::new(
-      SimpleSpan::new(start, end),
-      name,
-      data,
-    ))
-  }
-);
+fn schema_extension_after_keyword<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  start: usize,
+) -> PResult<'inp, SchemaExtension<C::Slice, C::Alloc>, C> {
+  let directives = eat_const_directives(inp)?;
+  let operations = optional(inp, Kind::LBrace, root_operation_types_definition)?;
+  let data = match (directives, operations) {
+    (directives, Some(operations)) => {
+      SchemaExtensionData::Operations(ExtensionOperations::new(directives, operations))
+    }
+    (Some(directives), None) => SchemaExtensionData::Directives(directives),
+    (None, None) => {
+      return Err(unexpected(
+        inp,
+        Expectation::Production("directives or a root operation types definition"),
+      ));
+    }
+  };
+  Ok(SchemaExtension::new(inp.since(start), data))
+}
 
-extension_tail!(
-  schema_extension_after_keyword,
-  inp,
-  start,
-  SchemaExtension<GraphqlSlice<'inp, Src>>,
-  {
-    let directives = optional_const_directives(inp)?;
-    let root_operation_types_definition = match root_operation_types_definition
-      .peek_then_try::<_, U1>(decide_lbrace_opener::<Src, Ctx>)
-      .try_parse_input(inp)?
-    {
-      ParseAttempt::Accept(definition) => Some(definition),
-      ParseAttempt::Decline => None,
-    };
-    let end = root_operation_types_definition.as_ref().map_or_else(
-      || {
-        directives
-          .as_ref()
-          .map_or(start, |value| value.span().end())
-      },
-      |value| value.span().end(),
-    );
-    let data = match (directives, root_operation_types_definition) {
-      (directives, Some(root_operation_types_definition)) => SchemaExtensionData::Operations(
-        ExtensionOperations::new(directives, root_operation_types_definition),
-      ),
-      (Some(directives), None) => SchemaExtensionData::Directives(directives),
-      (None, None) => {
-        return expected_definition_phase(
-          inp,
-          Expectation::Production("directives or a root operation types definition"),
-        );
-      }
-    };
-    Ok(SchemaExtension::new(SimpleSpan::new(start, end), data))
-  }
-);
-
-/// Enters a type-extension tail after both `extend` and its shape keyword were
-/// consumed by a fused dispatcher.
-pub(super) fn type_extension_after_keyword<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
+/// Parses the committed tail of a type extension if `keyword`, which the caller has seen at the
+/// head, begins one. `start` is where `extend` begins.
+fn eat_type_extension<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
   keyword: ContextualKeyword,
   start: usize,
-) -> Result<TypeExtension<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  match keyword {
+) -> PResult<'inp, Option<TypeExtension<C::Slice, C::Alloc>>, C> {
+  Ok(Some(match keyword {
     ContextualKeyword::Scalar => {
-      scalar_extension_after_keyword(inp, start).map(TypeExtension::Scalar)
+      inp.take();
+      TypeExtension::Scalar(scalar_extension_after_keyword(inp, start)?)
     }
     ContextualKeyword::Type => {
-      object_extension_after_keyword(inp, start).map(TypeExtension::Object)
+      inp.take();
+      TypeExtension::Object(object_extension_after_keyword(inp, start)?)
     }
     ContextualKeyword::Interface => {
-      interface_extension_after_keyword(inp, start).map(TypeExtension::Interface)
+      inp.take();
+      TypeExtension::Interface(interface_extension_after_keyword(inp, start)?)
     }
-    ContextualKeyword::Union => union_extension_after_keyword(inp, start).map(TypeExtension::Union),
-    ContextualKeyword::Enum => enum_extension_after_keyword(inp, start).map(TypeExtension::Enum),
+    ContextualKeyword::Union => {
+      inp.take();
+      TypeExtension::Union(union_extension_after_keyword(inp, start)?)
+    }
+    ContextualKeyword::Enum => {
+      inp.take();
+      TypeExtension::Enum(enum_extension_after_keyword(inp, start)?)
+    }
     ContextualKeyword::Input => {
-      input_object_extension_after_keyword(inp, start).map(TypeExtension::InputObject)
+      inp.take();
+      TypeExtension::InputObject(input_object_extension_after_keyword(inp, start)?)
     }
-    _ => expected_definition_phase(inp, Expectation::Production("a type extension")),
-  }
+    _ => return Ok(None),
+  }))
 }
 
-/// Consumes and classifies the type-extension shape following a consumed `extend`.
-pub(super) fn type_extension_after_extend<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
+/// Parses a type-system extension behind its `extend`, which begins at `start`.
+pub(crate) fn type_system_extension_after_extend<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
   start: usize,
-) -> Result<TypeExtension<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  let identifier_head_arm =
-    |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-     inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-      let kind = token.kind();
-      let keyword = token.downcast_ref();
-      match token {
-        GraphqlToken::<'inp, Src>::Identifier(_) => match keyword {
-          Some(
-            keyword @ (ContextualKeyword::Scalar
-            | ContextualKeyword::Type
-            | ContextualKeyword::Interface
-            | ContextualKeyword::Union
-            | ContextualKeyword::Enum
-            | ContextualKeyword::Input),
-          ) => type_extension_after_keyword(inp, keyword, start),
-          _ => Err(
-            DialectGraphqlError::unexpected_token(
-              kind,
-              Expectation::Production("a type extension"),
-              span,
-            )
-            .into(),
-          ),
-        },
-        _ => unreachable!("fused type-extension arm received a non-identifier token"),
-      }
-    };
-  match (identifier_head_arm,)
-    .fused_dispatch_on_kind(&[SyntacticTokenKind::Identifier])
-    .try_parse_input(inp)?
-  {
-    ParseAttempt::Accept(extension) => Ok(extension),
-    ParseAttempt::Decline => {
-      expected_definition_phase(inp, Expectation::Production("a type extension"))
+) -> PResult<'inp, TypeSystemExtension<C::Slice, C::Alloc>, C> {
+  match peek_keyword(inp)? {
+    Some(ContextualKeyword::Schema) => {
+      inp.take();
+      return schema_extension_after_keyword(inp, start).map(TypeSystemExtension::Schema);
     }
+    Some(ContextualKeyword::Directive) => {
+      inp.take();
+      return directive_extension_after_keyword(inp, start).map(TypeSystemExtension::Directive);
+    }
+    Some(keyword) => {
+      if let Some(extension) = eat_type_extension(inp, keyword, start)? {
+        return Ok(TypeSystemExtension::Type(extension));
+      }
+    }
+    None => {}
   }
+  Err(unexpected(
+    inp,
+    Expectation::Production("a type-system extension"),
+  ))
 }
 
-/// Enters a type-system-extension tail after `extend` was consumed by fused
-/// dispatch, consuming and classifying its next identifier exactly once.
-pub(crate) fn type_system_extension_after_extend<'inp, Src, Ctx>(
-  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-  start: usize,
-) -> Result<TypeSystemExtension<GraphqlSlice<'inp, Src>>, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
-{
-  let identifier_head_arm =
-    |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-     inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-      let kind = token.kind();
-      let keyword = token.downcast_ref();
-      match token {
-        GraphqlToken::<'inp, Src>::Identifier(_) => match keyword {
-          Some(ContextualKeyword::Schema) => {
-            schema_extension_after_keyword(inp, start).map(TypeSystemExtension::Schema)
-          }
-          Some(ContextualKeyword::Directive) => {
-            directive_extension_after_keyword(inp, start).map(TypeSystemExtension::Directive)
-          }
-          Some(
-            keyword @ (ContextualKeyword::Scalar
-            | ContextualKeyword::Type
-            | ContextualKeyword::Interface
-            | ContextualKeyword::Union
-            | ContextualKeyword::Enum
-            | ContextualKeyword::Input),
-          ) => type_extension_after_keyword(inp, keyword, start).map(TypeSystemExtension::Type),
-          _ => Err(
-            DialectGraphqlError::unexpected_token(
-              kind,
-              Expectation::Production("a type-system extension"),
-              span,
-            )
-            .into(),
-          ),
-        },
-        _ => unreachable!("fused type-system-extension arm received a non-identifier token"),
-      }
-    };
-  match (identifier_head_arm,)
-    .fused_dispatch_on_kind(&[SyntacticTokenKind::Identifier])
-    .try_parse_input(inp)?
-  {
-    ParseAttempt::Accept(extension) => Ok(extension),
-    ParseAttempt::Decline => {
-      expected_definition_phase(inp, Expectation::Production("a type-system extension"))
-    }
-  }
+/// Parses `extend` and `keyword`, and gives where the first begins.
+fn take_extend<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+  keyword: ContextualKeyword,
+) -> PResult<'inp, usize, C> {
+  let start = take_keyword(inp, ContextualKeyword::Extend)?.start();
+  take_keyword(inp, keyword)?;
+  Ok(start)
 }
 
-definition_parser!(
+/// Parses a scalar type extension.
+///
+/// See the [GraphQL Scalar Type Extension specification](https://spec.graphql.org/draft/#ScalarTypeExtension).
+pub fn scalar_type_extension<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ScalarTypeExtension<C::Slice, C::Alloc>, C> {
+  let start = take_extend(inp, ContextualKeyword::Scalar)?;
+  scalar_extension_after_keyword(inp, start)
+}
+
+/// Parses an object type extension.
+///
+/// See the [GraphQL Object Type Extension specification](https://spec.graphql.org/draft/#ObjectTypeExtension).
+pub fn object_type_extension<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, ObjectTypeExtension<C::Slice, C::Alloc>, C> {
+  let start = take_extend(inp, ContextualKeyword::Type)?;
+  object_extension_after_keyword(inp, start)
+}
+
+/// Parses an interface type extension.
+///
+/// See the [GraphQL Interface Type Extension specification](https://spec.graphql.org/draft/#InterfaceTypeExtension).
+pub fn interface_type_extension<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, InterfaceTypeExtension<C::Slice, C::Alloc>, C> {
+  let start = take_extend(inp, ContextualKeyword::Interface)?;
+  interface_extension_after_keyword(inp, start)
+}
+
+/// Parses a union type extension.
+///
+/// See the [GraphQL Union Type Extension specification](https://spec.graphql.org/draft/#UnionTypeExtension).
+pub fn union_type_extension<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, UnionTypeExtension<C::Slice, C::Alloc>, C> {
+  let start = take_extend(inp, ContextualKeyword::Union)?;
+  union_extension_after_keyword(inp, start)
+}
+
+/// Parses an enum type extension.
+///
+/// See the [GraphQL Enum Type Extension specification](https://spec.graphql.org/draft/#EnumTypeExtension).
+pub fn enum_type_extension<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, EnumTypeExtension<C::Slice, C::Alloc>, C> {
+  let start = take_extend(inp, ContextualKeyword::Enum)?;
+  enum_extension_after_keyword(inp, start)
+}
+
+/// Parses an input object type extension.
+///
+/// See the [GraphQL Input Object Type Extension specification](https://spec.graphql.org/draft/#InputObjectTypeExtension).
+pub fn input_object_type_extension<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, InputObjectTypeExtension<C::Slice, C::Alloc>, C> {
+  let start = take_extend(inp, ContextualKeyword::Input)?;
+  input_object_extension_after_keyword(inp, start)
+}
+
+/// Parses a schema extension.
+///
+/// See the [GraphQL Schema Extension specification](https://spec.graphql.org/draft/#SchemaExtension).
+pub fn schema_extension<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, SchemaExtension<C::Slice, C::Alloc>, C> {
+  let start = take_extend(inp, ContextualKeyword::Schema)?;
+  schema_extension_after_keyword(inp, start)
+}
+
+/// Parses a directive extension.
+///
+/// Its directives are mandatory: the grammar gives it no other tail.
+/// See the [GraphQL Directive Extension specification](https://spec.graphql.org/draft/#DirectiveExtension).
+pub fn directive_extension<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, DirectiveExtension<C::Slice, C::Alloc>, C> {
+  let start = take_extend(inp, ContextualKeyword::Directive)?;
+  directive_extension_after_keyword(inp, start)
+}
+
+/// Parses a named type extension, which the keyword behind `extend` tells.
+///
+/// See the [GraphQL Type Extension specification](https://spec.graphql.org/draft/#TypeExtension).
+pub fn type_extension<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, TypeExtension<C::Slice, C::Alloc>, C> {
+  let start = take_keyword(inp, ContextualKeyword::Extend)?.start();
+  if let Some(keyword) = peek_keyword(inp)?
+    && let Some(extension) = eat_type_extension(inp, keyword, start)?
+  {
+    return Ok(extension);
+  }
+  Err(unexpected(inp, Expectation::Production("a type extension")))
+}
+
+/// Parses a schema, directive or named type extension, which the keyword behind `extend` tells.
+///
+/// See the [GraphQL Type System Extension specification](https://spec.graphql.org/draft/#TypeSystemExtension).
+pub fn type_system_extension<'inp, C: GraphqlContext<'inp>>(
+  inp: &mut GraphqlInput<'inp, C>,
+) -> PResult<'inp, TypeSystemExtension<C::Slice, C::Alloc>, C> {
+  let start = take_keyword(inp, ContextualKeyword::Extend)?.start();
+  type_system_extension_after_extend(inp, start)
+}
+
+graphql_api! {
   /// Parses a scalar type extension.
   ///
   /// See the [GraphQL Scalar Type Extension specification](https://spec.graphql.org/draft/#ScalarTypeExtension).
-  pub scalar_type_extension,
-  inp,
-  ScalarTypeExtension<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
-    take_contextual_keyword(inp, ContextualKeyword::Scalar)?;
-    scalar_extension_after_keyword(inp, start)
-  }
-);
+  S in A, ScalarTypeExtension<S, A>, scalar_type_extension;
 
-definition_parser!(
   /// Parses an object type extension.
   ///
   /// See the [GraphQL Object Type Extension specification](https://spec.graphql.org/draft/#ObjectTypeExtension).
-  pub object_type_extension,
-  inp,
-  ObjectTypeExtension<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
-    take_contextual_keyword(inp, ContextualKeyword::Type)?;
-    object_extension_after_keyword(inp, start)
-  }
-);
+  S in A, ObjectTypeExtension<S, A>, object_type_extension;
 
-definition_parser!(
   /// Parses an interface type extension.
   ///
   /// See the [GraphQL Interface Type Extension specification](https://spec.graphql.org/draft/#InterfaceTypeExtension).
-  pub interface_type_extension,
-  inp,
-  InterfaceTypeExtension<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
-    take_contextual_keyword(inp, ContextualKeyword::Interface)?;
-    interface_extension_after_keyword(inp, start)
-  }
-);
+  S in A, InterfaceTypeExtension<S, A>, interface_type_extension;
 
-definition_parser!(
   /// Parses a union type extension.
   ///
   /// See the [GraphQL Union Type Extension specification](https://spec.graphql.org/draft/#UnionTypeExtension).
-  pub union_type_extension,
-  inp,
-  UnionTypeExtension<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
-    take_contextual_keyword(inp, ContextualKeyword::Union)?;
-    union_extension_after_keyword(inp, start)
-  }
-);
+  S in A, UnionTypeExtension<S, A>, union_type_extension;
 
-definition_parser!(
   /// Parses an enum type extension.
   ///
   /// See the [GraphQL Enum Type Extension specification](https://spec.graphql.org/draft/#EnumTypeExtension).
-  pub enum_type_extension,
-  inp,
-  EnumTypeExtension<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
-    take_contextual_keyword(inp, ContextualKeyword::Enum)?;
-    enum_extension_after_keyword(inp, start)
-  }
-);
+  S in A, EnumTypeExtension<S, A>, enum_type_extension;
 
-definition_parser!(
   /// Parses an input object type extension.
   ///
   /// See the [GraphQL Input Object Type Extension specification](https://spec.graphql.org/draft/#InputObjectTypeExtension).
-  pub input_object_type_extension,
-  inp,
-  InputObjectTypeExtension<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
-    take_contextual_keyword(inp, ContextualKeyword::Input)?;
-    input_object_extension_after_keyword(inp, start)
-  }
-);
+  S in A, InputObjectTypeExtension<S, A>, input_object_type_extension;
 
-definition_parser!(
   /// Parses a schema extension.
   ///
   /// See the [GraphQL Schema Extension specification](https://spec.graphql.org/draft/#SchemaExtension).
-  pub schema_extension,
-  inp,
-  SchemaExtension<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
-    take_contextual_keyword(inp, ContextualKeyword::Schema)?;
-    schema_extension_after_keyword(inp, start)
-  }
-);
+  S in A, SchemaExtension<S, A>, schema_extension;
 
-definition_parser!(
-  /// Parses a directive extension.
-  ///
-  /// Its directives are mandatory: the grammar gives it no other tail.
-  /// See the [GraphQL Directive Extension specification](https://spec.graphql.org/draft/#DirectiveExtension).
-  pub directive_extension,
-  inp,
-  DirectiveExtension<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
-    take_contextual_keyword(inp, ContextualKeyword::Directive)?;
-    directive_extension_after_keyword(inp, start)
-  }
-);
-
-definition_parser!(
-  /// Parses a named type extension with fused single-consumption dispatch.
-  ///
-  /// See the [GraphQL Type Extension specification](https://spec.graphql.org/draft/#TypeExtension).
-  pub type_extension,
-  inp,
-  TypeExtension<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let identifier_head_arm =
-      |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-       inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-        let kind = token.kind();
-        let keyword = token.downcast_ref();
-        match token {
-          GraphqlToken::<'inp, Src>::Identifier(_) if keyword == Some(ContextualKeyword::Extend) => {
-            type_extension_after_extend(inp, span.start())
-          }
-          GraphqlToken::<'inp, Src>::Identifier(_) => Err(
-            DialectGraphqlError::unexpected_token(kind, Expectation::Keyword("extend"), span).into(),
-          ),
-          _ => unreachable!("fused type-extension opener received a non-identifier token"),
-        }
-      };
-    match (identifier_head_arm,)
-      .fused_dispatch_on_kind(&[SyntacticTokenKind::Identifier])
-      .try_parse_input(inp)?
-    {
-      ParseAttempt::Accept(extension) => Ok(extension),
-      ParseAttempt::Decline => expected_definition_phase(inp, Expectation::Keyword("extend")),
-    }
-  }
-);
-
-definition_parser!(
-  /// Parses a schema, directive or named type extension with fused single-consumption dispatch.
-  ///
-  /// See the [GraphQL Type System Extension specification](https://spec.graphql.org/draft/#TypeSystemExtension).
-  pub type_system_extension,
-  inp,
-  TypeSystemExtension<GraphqlSlice<'inp, Src>>,
-  [contextual],
-  {
-    let identifier_head_arm =
-      |Spanned { span, data: token }: Spanned<GraphqlToken<'inp, Src>, SimpleSpan>,
-       inp: &mut GraphqlInput<'inp, '_, Src, Ctx>| {
-        let kind = token.kind();
-        let keyword = token.downcast_ref();
-        match token {
-          GraphqlToken::<'inp, Src>::Identifier(_) if keyword == Some(ContextualKeyword::Extend) => {
-            type_system_extension_after_extend(inp, span.start())
-          }
-          GraphqlToken::<'inp, Src>::Identifier(_) => Err(
-            DialectGraphqlError::unexpected_token(kind, Expectation::Keyword("extend"), span).into(),
-          ),
-          _ => unreachable!("fused type-system-extension opener received a non-identifier token"),
-        }
-      };
-    match (identifier_head_arm,)
-      .fused_dispatch_on_kind(&[SyntacticTokenKind::Identifier])
-      .try_parse_input(inp)?
-    {
-      ParseAttempt::Accept(extension) => Ok(extension),
-      ParseAttempt::Decline => expected_definition_phase(inp, Expectation::Keyword("extend")),
-    }
-  }
-);
-
-impl_definition_api!(
-  /// Parses a scalar type extension.
-  ///
-  /// See the [GraphQL Scalar Type Extension specification](https://spec.graphql.org/draft/#ScalarTypeExtension).
-  S,
-  ScalarTypeExtension<S>,
-  scalar_type_extension,
-  [contextual]
-);
-impl_definition_api!(
-  /// Parses an object type extension.
-  ///
-  /// See the [GraphQL Object Type Extension specification](https://spec.graphql.org/draft/#ObjectTypeExtension).
-  S,
-  ObjectTypeExtension<S>,
-  object_type_extension,
-  [contextual]
-);
-impl_definition_api!(
-  /// Parses an interface type extension.
-  ///
-  /// See the [GraphQL Interface Type Extension specification](https://spec.graphql.org/draft/#InterfaceTypeExtension).
-  S,
-  InterfaceTypeExtension<S>,
-  interface_type_extension,
-  [contextual]
-);
-impl_definition_api!(
-  /// Parses a union type extension.
-  ///
-  /// See the [GraphQL Union Type Extension specification](https://spec.graphql.org/draft/#UnionTypeExtension).
-  S,
-  UnionTypeExtension<S>,
-  union_type_extension,
-  [contextual]
-);
-impl_definition_api!(
-  /// Parses an enum type extension.
-  ///
-  /// See the [GraphQL Enum Type Extension specification](https://spec.graphql.org/draft/#EnumTypeExtension).
-  S,
-  EnumTypeExtension<S>,
-  enum_type_extension,
-  [contextual]
-);
-impl_definition_api!(
-  /// Parses an input object type extension.
-  ///
-  /// See the [GraphQL Input Object Type Extension specification](https://spec.graphql.org/draft/#InputObjectTypeExtension).
-  S,
-  InputObjectTypeExtension<S>,
-  input_object_type_extension,
-  [contextual]
-);
-impl_definition_api!(
-  /// Parses a schema extension.
-  ///
-  /// See the [GraphQL Schema Extension specification](https://spec.graphql.org/draft/#SchemaExtension).
-  S,
-  SchemaExtension<S>,
-  schema_extension,
-  [contextual]
-);
-impl_definition_api!(
   /// Parses a directive extension.
   ///
   /// See the [GraphQL Directive Extension specification](https://spec.graphql.org/draft/#DirectiveExtension).
-  S,
-  DirectiveExtension<S>,
-  directive_extension,
-  [contextual]
-);
-impl_definition_api!(
+  S in A, DirectiveExtension<S, A>, directive_extension;
+
   /// Parses a named type extension.
   ///
   /// See the [GraphQL Type Extension specification](https://spec.graphql.org/draft/#TypeExtension).
-  S,
-  TypeExtension<S>,
-  type_extension,
-  [contextual]
-);
-impl_definition_api!(
+  S in A, TypeExtension<S, A>, type_extension;
+
   /// Parses a schema, directive or named type extension.
   ///
   /// See the [GraphQL Type System Extension specification](https://spec.graphql.org/draft/#TypeSystemExtension).
-  S,
-  TypeSystemExtension<S>,
-  type_system_extension,
-  [contextual]
-);
+  S in A, TypeSystemExtension<S, A>, type_system_extension;
+}

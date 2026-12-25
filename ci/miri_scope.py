@@ -219,7 +219,7 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "miri.yml"
 #                                            call, so there is nothing to reuse. The attribute's
 #                                            own `ignore = "..."` reason carries the argument.
 #
-# THE REST ARE SKIPPED FOR THEIR KIND, and a measurement only found them: 29 of the 30, the other —
+# THE REST ARE SKIPPED FOR THEIR KIND, and a measurement only found them: 27 of the 28, the other —
 # 0.2 s — skipped with the rest of its module's gate so the hash's gate is skipped whole. A test
 # whose assertion is a cost or a statistical property — units, steps, slots, allocations, a hash's
 # spread, a price at a ceiling — or whose fixture enumerates thousands of candidates (a
@@ -233,8 +233,6 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "miri.yml"
 #   graphql-proto/src/execute/tests.rs       20 more: cost and allocation gates, one source census
 #   graphql-proto/src/request/error/tests.rs an allocation gate, the executor-side one's twin
 #   graphql-proto/tests/response_order.rs    the two 226 800-order sweeps; the named cases run
-#   smear-parser/tests/syntactic_terminal_reads.rs
-#                                            two source censuses; the positive control runs
 #   smear-compiler/src/schema/builder/tests.rs
 #                                            a price at a ceiling
 #   smear-compiler/src/schema/repr/name/tests.rs
@@ -247,7 +245,6 @@ MIRI_DECLARED_IGNORES = {
     "graphql-proto/src/request/error/tests.rs": 1,
     "graphql-proto/src/json/tests.rs": 6,
     "graphql-proto/tests/response_order.rs": 2,
-    "smear-parser/tests/syntactic_terminal_reads.rs": 2,
     "smear-compiler/src/schema/builder/tests.rs": 1,
     "smear-compiler/src/schema/repr/name/tests.rs": 4,
 }

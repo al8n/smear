@@ -4,7 +4,7 @@
 
 use std::{borrow::Cow, string::String, vec::Vec};
 
-use tokora::{Lexer as _, SimpleSpan};
+use tokora::SimpleSpan;
 
 use super::{
   LitPrefixedStr, StrPrefix,
@@ -12,9 +12,10 @@ use super::{
   syntactic::{SyntacticLexer, SyntacticState, SyntacticToken},
 };
 use crate::{
-  LitInlineStr, LitStr, decode_string_value,
+  LitInlineStr, LitStr, Tokens, decode_string_value,
   error::StringValueError,
   limits::{LosslessLimits, SyntacticLimits},
+  steps::Steps,
 };
 
 /// A syntactic state inside a block, with no `<` open.
@@ -75,7 +76,7 @@ fn the_states_enter_and_leave_a_block() {
 #[test]
 fn a_brace_clears_the_count_and_enters_nothing() {
   for src in ["< {", "< }"] {
-    let mut lexer = SyntacticLexer::<str>::with_state(src, entered());
+    let mut lexer = Steps::<SyntacticLexer<'_>>::with_state(src, entered());
     assert!(lexer.lex().is_some_and(|item| item.is_ok()), "{src:?}");
     assert_eq!(lexer.state().open_angles(), 1, "{src:?}: `<` is open");
     assert!(lexer.lex().is_some_and(|item| item.is_ok()), "{src:?}");
@@ -89,7 +90,7 @@ fn a_brace_clears_the_count_and_enters_nothing() {
       "{src:?}: the brace cleared the count"
     );
 
-    let mut lexer = LosslessLexer::<&str>::with_state(src, lossless_entered());
+    let mut lexer = Steps::<LosslessLexer<'_>>::with_state(src, lossless_entered());
     let mut counts = Vec::new();
     while lexer.lex().is_some() {
       counts.push((lexer.state().in_const_block(), lexer.state().open_angles()));
@@ -101,11 +102,11 @@ fn a_brace_clears_the_count_and_enters_nothing() {
     );
   }
   for src in ["{", "}", "< {"] {
-    let mut lexer = SyntacticLexer::<str>::new(src);
+    let mut lexer = Steps::<SyntacticLexer<'_>>::new(src);
     while lexer.lex().is_some() {
       assert!(!lexer.state().in_const_block(), "{src:?}");
     }
-    let mut lexer = LosslessLexer::<&str>::new(src);
+    let mut lexer = Steps::<LosslessLexer<'_>>::new(src);
     while lexer.lex().is_some() {
       assert!(!lexer.state().in_const_block(), "{src:?}, lossless");
     }
@@ -168,7 +169,7 @@ fn the_word_step_by_step() {
     ),
   ];
   for (src, expected) in cases {
-    let mut lexer = SyntacticLexer::<str>::with_state(src, entered());
+    let mut lexer = Steps::<SyntacticLexer<'_>>::with_state(src, entered());
     let mut steps: Vec<(usize, usize)> = Vec::new();
     while let Some(item) = lexer.lex() {
       assert!(item.is_ok(), "{src:?}: {item:?}");
@@ -176,7 +177,7 @@ fn the_word_step_by_step() {
     }
     assert_eq!(steps, expected, "{src:?}");
 
-    let mut lexer = LosslessLexer::<&str>::with_state(src, lossless_entered());
+    let mut lexer = Steps::<LosslessLexer<'_>>::with_state(src, lossless_entered());
     let mut steps: Vec<(usize, usize)> = Vec::new();
     while let Some(item) = lexer.lex() {
       let token = item.unwrap_or_else(|e| panic!("{src:?}: {e:?}"));
@@ -195,7 +196,7 @@ fn a_shift_lowers_no_tally_and_the_ceiling_holds() {
   let ceiling = SyntacticLimits::default().max_nesting_depth();
   let src = "(1 >> ".repeat(ceiling + 1);
 
-  let mut lexer = SyntacticLexer::<str>::with_state(src.as_str(), entered());
+  let mut lexer = Steps::<SyntacticLexer<'_>>::with_state(src.as_str(), entered());
   let mut accepted = 0usize;
   while let Some(Ok(_)) = lexer.lex() {
     accepted += 1;
@@ -203,7 +204,7 @@ fn a_shift_lowers_no_tally_and_the_ceiling_holds() {
   assert_eq!(accepted, 3 * ceiling, "the `(` past the ceiling is refused");
 
   let ceiling = LosslessState::default().max_nesting_depth();
-  let mut lexer = LosslessLexer::<&str>::with_state(src.as_str(), lossless_entered());
+  let mut lexer = Steps::<LosslessLexer<'_>>::with_state(src.as_str(), lossless_entered());
   let mut accepted = 0usize;
   while let Some(Ok(token)) = lexer.lex() {
     if !token.is_trivia() {
@@ -218,16 +219,16 @@ fn a_shift_lowers_no_tally_and_the_ceiling_holds() {
 }
 
 /// Runs `$lexer` over `$src` from `$state`, keeping the state and the offset after each item, and
-/// then resumes a lexer from each: the rest of the stream, with its states, is the first run's.
+/// then resumes it from each: the rest of the items, with their states, is the first run's.
 macro_rules! assert_resumes_alike {
   ($lexer:ty, $src:expr, $state:expr, $what:expr) => {{
     let src = $src;
-    let mut lexer = <$lexer>::with_state(src, $state);
+    let mut tokens = Tokens::<$lexer>::resume(src, 0, $state);
     let mut run = Vec::new();
-    let mut stops = std::vec![(0usize, *lexer.state())];
-    while let Some(item) = lexer.lex() {
-      run.push((item, lexer.span(), *lexer.state()));
-      stops.push((lexer.span().end(), *lexer.state()));
+    let mut stops = std::vec![(*tokens.offset(), *tokens.state())];
+    while let Some(item) = tokens.next() {
+      run.push((item, *tokens.state()));
+      stops.push((*tokens.offset(), *tokens.state()));
     }
     assert!(
       run.len() > 10,
@@ -235,11 +236,10 @@ macro_rules! assert_resumes_alike {
       $what
     );
     for (k, (offset, state)) in stops.into_iter().enumerate() {
-      let mut resumed = <$lexer>::with_state(src, state);
-      resumed.bump(&offset);
+      let mut resumed = Tokens::<$lexer>::resume(src, offset, state);
       let mut rest = Vec::new();
-      while let Some(item) = resumed.lex() {
-        rest.push((item, resumed.span(), *resumed.state()));
+      while let Some(item) = resumed.next() {
+        rest.push((item, *resumed.state()));
       }
       assert_eq!(
         rest.as_slice(),
@@ -262,7 +262,7 @@ fn a_lexer_resumed_inside_a_block_answers_as_the_one_that_ran_through() {
 
 /// The literal a prefixed string read with each lexer's own reader, the first time and again.
 fn syntactic_literal(src: &str) -> LitStr<&str> {
-  match SyntacticLexer::<str>::with_state(src, entered()).lex() {
+  match Steps::<SyntacticLexer<'_>>::with_state(src, entered()).lex() {
     Some(Ok(SyntacticToken::LitPrefixedStr(lit))) => lit.literal(),
     other => panic!("{src:?} is no prefixed string: {other:?}"),
   }
@@ -280,26 +280,27 @@ fn a_prefixed_strings_literal_is_the_string_its_letter_touches() {
     ("i\"\"\"x\"\"\"", "\"\"\"x\"\"\""),
     ("b\"é\"", "\"é\""),
   ] {
-    let expected: LitStr<&str> = match SyntacticLexer::<str>::new(plain).lex() {
+    let expected: LitStr<&str> = match Steps::<SyntacticLexer<'_>>::new(plain).lex() {
       Some(Ok(SyntacticToken::LitInlineStr(lit))) => LitStr::Inline(lit),
       Some(Ok(SyntacticToken::LitBlockStr(lit))) => LitStr::Block(lit),
       other => panic!("{plain:?}: {other:?}"),
     };
     assert_eq!(syntactic_literal(prefixed), expected, "{prefixed:?}");
 
-    let expected_bytes: LitStr<&[u8]> = match SyntacticLexer::<[u8]>::new(plain.as_bytes()).lex() {
-      Some(Ok(SyntacticToken::LitInlineStr(lit))) => LitStr::Inline(lit),
-      Some(Ok(SyntacticToken::LitBlockStr(lit))) => LitStr::Block(lit),
-      other => panic!("{plain:?}: {other:?}"),
-    };
-    match SyntacticLexer::<[u8]>::with_state(prefixed.as_bytes(), entered()).lex() {
+    let expected_bytes: LitStr<&[u8]> =
+      match Steps::<SyntacticLexer<'_, [u8]>>::new(plain.as_bytes()).lex() {
+        Some(Ok(SyntacticToken::LitInlineStr(lit))) => LitStr::Inline(lit),
+        Some(Ok(SyntacticToken::LitBlockStr(lit))) => LitStr::Block(lit),
+        other => panic!("{plain:?}: {other:?}"),
+      };
+    match Steps::<SyntacticLexer<'_, [u8]>>::with_state(prefixed.as_bytes(), entered()).lex() {
       Some(Ok(SyntacticToken::LitPrefixedStr(lit))) => {
         assert_eq!(lit.literal(), expected_bytes, "{prefixed:?} as bytes");
       }
       other => panic!("{prefixed:?} as bytes: {other:?}"),
     }
 
-    match LosslessLexer::<&str>::with_state(prefixed, lossless_entered()).lex() {
+    match Steps::<LosslessLexer<'_>>::with_state(prefixed, lossless_entered()).lex() {
       Some(Ok(LosslessToken::LitPrefixedStr(lit))) => {
         assert_eq!(lit.literal(), expected, "{prefixed:?}, lossless");
       }
@@ -353,7 +354,7 @@ fn the_prefixed_string_door_reads_one_whole_literal() {
   assert_eq!(
     SimpleSpan::new(0, 5),
     {
-      let mut lexer = SyntacticLexer::<str>::with_state("b\"ab\"", entered());
+      let mut lexer = Steps::<SyntacticLexer<'_>>::with_state("b\"ab\"", entered());
       let _ = lexer.lex();
       lexer.span()
     },
@@ -374,7 +375,7 @@ fn a_refused_number_leaves_the_word_as_it_was() {
     (true, true, 1),
   ];
 
-  let mut lexer = SyntacticLexer::<str>::with_state(SRC, entered());
+  let mut lexer = Steps::<SyntacticLexer<'_>>::with_state(SRC, entered());
   let mut seen: Vec<(bool, bool, usize)> = Vec::new();
   while let Some(item) = lexer.lex() {
     seen.push((
@@ -385,7 +386,7 @@ fn a_refused_number_leaves_the_word_as_it_was() {
   }
   assert_eq!(seen, expected);
 
-  let mut lexer = LosslessLexer::<&str>::with_state(SRC, lossless_entered());
+  let mut lexer = Steps::<LosslessLexer<'_>>::with_state(SRC, lossless_entered());
   let mut seen: Vec<(bool, bool, usize)> = Vec::new();
   while let Some(item) = lexer.lex() {
     if item
@@ -442,15 +443,18 @@ fn a_fraction_after_a_blocks_minus_is_one_number_in_both_lexers() {
     "-...,",
   ] {
     // No source here holds trivia, so the two streams compare item for item.
-    let syntactic = items!(SyntacticLexer::<str>::with_state(src, entered()));
-    let lossless = items!(LosslessLexer::<&str>::with_state(src, lossless_entered()));
+    let syntactic = items!(Steps::<SyntacticLexer<'_>>::with_state(src, entered()));
+    let lossless = items!(Steps::<LosslessLexer<'_>>::with_state(
+      src,
+      lossless_entered()
+    ));
     assert_eq!(syntactic, lossless, "{src:?}");
   }
 
   let missing = "LexerErrors([LexerError { span: SimpleSpan { start: 1, end: 4 }, data: \
                  Float(MissingIntegerPart(SimpleSpan { start: 1, end: 4 })) }])";
   assert_eq!(
-    items!(SyntacticLexer::<str>::with_state("-._5,", entered())),
+    items!(Steps::<SyntacticLexer<'_>>::with_state("-._5,", entered())),
     [
       (String::from("Minus"), SimpleSpan::new(0, 1)),
       (String::from(missing), SimpleSpan::new(1, 4)),
@@ -493,8 +497,11 @@ fn a_refused_number_ends_before_a_blocks_brace() {
     "{<1.>>",
     "{<1.{}>>",
   ] {
-    let syntactic = steps!(SyntacticLexer::<str>::with_state(src, entered()));
-    let lossless = steps!(LosslessLexer::<&str>::with_state(src, lossless_entered()));
+    let syntactic = steps!(Steps::<SyntacticLexer<'_>>::with_state(src, entered()));
+    let lossless = steps!(Steps::<LosslessLexer<'_>>::with_state(
+      src,
+      lossless_entered()
+    ));
     assert_eq!(syntactic, lossless, "{src:?}");
   }
 
@@ -502,11 +509,14 @@ fn a_refused_number_ends_before_a_blocks_brace() {
     for (lexer, steps) in [
       (
         "syntactic",
-        steps!(SyntacticLexer::<str>::with_state(src, entered())),
+        steps!(Steps::<SyntacticLexer<'_>>::with_state(src, entered())),
       ),
       (
         "lossless",
-        steps!(LosslessLexer::<&str>::with_state(src, lossless_entered())),
+        steps!(Steps::<LosslessLexer<'_>>::with_state(
+          src,
+          lossless_entered()
+        )),
       ),
     ] {
       let shape: Vec<(&str, SimpleSpan, usize)> = steps
@@ -534,7 +544,7 @@ fn a_refused_number_ends_before_a_blocks_brace() {
     }
   }
 
-  let outside = steps!(SyntacticLexer::<str>::new("{<1.}>>"));
+  let outside = steps!(Steps::<SyntacticLexer<'_>>::new("{<1.}>>"));
   assert_eq!(
     outside
       .get(2)
@@ -554,15 +564,18 @@ fn a_refused_unit_is_the_one_its_refusal_takes() {
                  HexFloat(UnexpectedLexeme(UnexpectedLexeme { lexeme: Char(PositionedChar { \
                  char: 'a', position: 4 }), hint: Exponent(SignOrDigit) })) }])";
   for (lexer, items) in [
-    ("syntactic", items!(SyntacticLexer::<str>::new(SRC))),
+    ("syntactic", items!(Steps::<SyntacticLexer<'_>>::new(SRC))),
     (
       "syntactic, in a block",
-      items!(SyntacticLexer::<str>::with_state(SRC, entered())),
+      items!(Steps::<SyntacticLexer<'_>>::with_state(SRC, entered())),
     ),
-    ("lossless", items!(LosslessLexer::<&str>::new(SRC))),
+    ("lossless", items!(Steps::<LosslessLexer<'_>>::new(SRC))),
     (
       "lossless, in a block",
-      items!(LosslessLexer::<&str>::with_state(SRC, lossless_entered())),
+      items!(Steps::<LosslessLexer<'_>>::with_state(
+        SRC,
+        lossless_entered()
+      )),
     ),
   ] {
     assert_eq!(

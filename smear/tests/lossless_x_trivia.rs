@@ -90,28 +90,26 @@
 use std::collections::BTreeSet;
 
 use smear::{
-  lexer::graphqlx::{
-    lossless::{LosslessLexer, LosslessTokenKind as LK},
-    syntactic::{SyntacticLexer, SyntacticTokenKind as SK},
+  lexer::{
+    Tokens,
+    graphqlx::{
+      lossless::{LosslessLexer, LosslessTokenKind as LK},
+      syntactic::{SyntacticLexer, SyntacticTokenKind as SK},
+    },
   },
   parser::{
     graphqlx::{
-      GraphQLx,
-      ast::{ExecutableDocument, TypeSystemDocument},
-      error::GraphqlxErrors,
       kinds::SyntaxKind as K,
       lossless::{
         Parse, kind_map::token_kind, parse_document, parse_executable_document,
         parse_type_system_document,
       },
-      syntactic::{
-        GraphqlxLexer, definition::type_system_document, executable::executable_document,
-      },
+      syntactic::{self, definition::type_system_document, executable::executable_document},
     },
     lossless::KindSpace,
   },
 };
-use tokora::{Lexer as _, Parse as _, Parser};
+use tokora::lexer::Lexed;
 
 #[path = "support/graphqlx_padding.rs"]
 mod padding;
@@ -189,31 +187,13 @@ fn valid_corpus() -> Vec<(String, String)> {
 /// for end-of-input, and these are nonetheless whole-input productions because their repetition
 /// re-enters the entry dispatcher on trailing junk and fails there.
 fn syntactic_type_system_has_errors(src: &str) -> bool {
-  Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(type_system_document)
-  .parse_str(src)
-  .is_err()
+  syntactic::parse(type_system_document, src).is_err()
 }
 
 /// Does the **syntactic** executable-only root reject `src`? The twin of
 /// [`syntactic_type_system_has_errors`].
 fn syntactic_executable_has_errors(src: &str) -> bool {
-  Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    ExecutableDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(executable_document)
-  .parse_str(src)
-  .is_err()
+  syntactic::parse(executable_document, src).is_err()
 }
 
 /// The node pre-order of a parse as `(depth, kind)` — the tree's *shape*, with its bytes projected
@@ -514,12 +494,12 @@ fn the_hit_counter_distinguishes_a_reached_production_from_an_unreached_one() {
 #[test]
 fn every_alphabet_entry_is_trivia_at_every_position() {
   fn significant(src: &str) -> Vec<LK> {
-    let mut lexer = LosslessLexer::<'_, &str>::new(src);
     let mut kinds = Vec::new();
-    while let Some(result) = lexer.lex() {
-      let token = result.unwrap_or_else(|e| panic!("{src:?} must lex: {e:?}"));
-      if !token.is_trivia() {
-        kinds.push(token.kind());
+    for item in Tokens::<LosslessLexer<'_>>::new(src) {
+      match item.data {
+        Lexed::Token(token) if token.is_trivia() => {}
+        Lexed::Token(token) => kinds.push(token.kind()),
+        Lexed::Error(e) => panic!("{src:?} must lex: {e:?}"),
       }
     }
     kinds
@@ -581,11 +561,12 @@ const PROBE_SIGNIFICANT_TOKENS: usize = 26;
 #[test]
 fn every_alphabet_entry_is_invisible_to_the_syntactic_lexer_too() {
   fn syntactic_kinds(src: &str) -> Vec<SK> {
-    let mut lexer = SyntacticLexer::<str>::new(src);
     let mut kinds = Vec::new();
-    while let Some(result) = lexer.lex() {
-      let token = result.unwrap_or_else(|e| panic!("{src:?} must lex syntactically: {e:?}"));
-      kinds.push(token.kind());
+    for item in Tokens::<SyntacticLexer<'_>>::new(src) {
+      match item.data {
+        Lexed::Token(token) => kinds.push(token.kind()),
+        Lexed::Error(e) => panic!("{src:?} must lex syntactically: {e:?}"),
+      }
     }
     kinds
   }
@@ -625,14 +606,12 @@ fn every_alphabet_entry_is_invisible_to_the_syntactic_lexer_too() {
 #[test]
 fn the_graphqlx_syntactic_lexer_skips_a_bom_at_any_offset() {
   fn syntactic_kinds(src: &str) -> Vec<SK> {
-    let mut lexer = SyntacticLexer::<str>::new(src);
     let mut kinds = Vec::new();
-    while let Some(result) = lexer.lex() {
-      kinds.push(
-        result
-          .unwrap_or_else(|e| panic!("{src:?} must lex: {e:?}"))
-          .kind(),
-      );
+    for item in Tokens::<SyntacticLexer<'_>>::new(src) {
+      match item.data {
+        Lexed::Token(token) => kinds.push(token.kind()),
+        Lexed::Error(e) => panic!("{src:?} must lex: {e:?}"),
+      }
     }
     kinds
   }
@@ -679,10 +658,12 @@ fn the_alphabet_reaches_every_trivia_image_in_the_kind_space() {
   let mut reached_lexer_kinds: BTreeSet<LK> = BTreeSet::new();
   let mut reached_images: BTreeSet<u16> = BTreeSet::new();
   for (form, pad) in ALPHABET {
-    let mut lexer = LosslessLexer::<'_, &str>::new(pad);
     let mut tokens = 0usize;
-    while let Some(result) = lexer.lex() {
-      let token = result.unwrap_or_else(|e| panic!("{form}: {pad:?} must lex: {e:?}"));
+    for item in Tokens::<LosslessLexer<'_>>::new(pad) {
+      let token = match item.data {
+        Lexed::Token(token) => token,
+        Lexed::Error(e) => panic!("{form}: {pad:?} must lex: {e:?}"),
+      };
       assert!(
         token.is_trivia(),
         "{form}: {pad:?} lexes {:?}, which `is_trivia` does not admit",
@@ -835,8 +816,8 @@ fn the_injection_and_the_shape_projection_are_both_live() {
 /// A junction at which an atom's answer decides something, named by the pair that forms it.
 ///
 /// Four, and the first two are GraphQLx's own. The last two are the retro-wrap probes GraphQL also
-/// has — `try_eat` is reached from the alias probe after a field name and the non-null probe after a
-/// type, and its `skip_while` is the only thing that lets either see past trivia.
+/// has — the alias probe after a field name and the non-null probe after a type ask `eat_if`, and its
+/// skip is the only thing that lets either see past trivia.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Junction {
   /// `set` or `map`, trivia, then `!` — the value retro-wrap probe. Without the skip the keyword
@@ -879,7 +860,7 @@ const ALL_JUNCTIONS: &[Junction] = &[
 /// and the answer is not Phase A's.**
 ///
 /// Phase A found its GraphQL corpus padding *neither* of the two junctions it names, which is what
-/// let it say the injection sweep was the corpus's only witness for `try_eat`'s skip. GraphQLx pads
+/// let it say the injection sweep was the corpus's only witness for a probe's skip. GraphQLx pads
 /// one of four, and not as a side effect of how the form is written: `set!{ 1, 2 }` is written
 /// tight, and the corpus carries the padded spelling because trivia between `set`, `!` and `{` is a
 /// ruling of its own —

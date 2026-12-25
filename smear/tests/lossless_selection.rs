@@ -81,7 +81,7 @@ fn no_colon_means_no_alias_node() {
 #[test]
 fn trivia_between_a_name_and_its_colon_still_makes_an_alias() {
   // The probe's own skip, asserted where it is load-bearing: the `:` is decided after the name
-  // is already committed, so `try_eat` is the only atom that can cross what sits between them.
+  // is already committed, so only the probe itself can cross what sits between them.
   // Driven through `selection_set` so the field's leading trivia is crossed by the loop's
   // dispatch peek, exactly as it is in a real document.
   let want = vec![K::Root, K::SelectionSet, K::Field, K::Alias];

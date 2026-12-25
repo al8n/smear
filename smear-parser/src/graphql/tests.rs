@@ -8,42 +8,33 @@
 //! [`keyword_exact`](crate::combinator::keyword_exact)) end to end through a
 //! `Fatal<GraphqlErrors>` context over both `str` and `[u8]`, proving the
 //! substrate — atoms, the dialect error, and its `From` glue — hangs together.
-//!
-//! The `Lang` marker is `GraphQL` at the type level ([`error`](super::error)'s
-//! `ParseCtx` compile test pins that); the runners here take the default marker
-//! because tokora's `Parser::with_parser*` constructors bind the driving closure's
-//! `ParseInput` at `Lang = ()`. The marker is inert at runtime, so the atoms behave
-//! identically — the entry runner (a later wave) owns marker-pinned driving.
 
-use smear_lexer::graphql::syntactic::SyntacticLexer;
-use tokora::{FatalContext, InputRef, Parse, Parser};
+use tokora::PResult;
 
-use super::error::GraphqlErrors;
+use super::{
+  error::GraphqlErrors,
+  syntactic::{self, GraphqlFatalContext, GraphqlInput},
+};
 use crate::combinator::{ident, keyword_exact};
-
-/// The fatal context a `str`-sourced GraphQL parse runs under.
-type StrCtx<'inp> = FatalContext<'inp, SyntacticLexer<'inp, str>, GraphqlErrors<&'inp str>>;
-/// The fatal context a `[u8]`-sourced GraphQL parse runs under.
-type SliceCtx<'inp> = FatalContext<'inp, SyntacticLexer<'inp, [u8]>, GraphqlErrors<&'inp [u8]>>;
 
 /// Drives `f` over a `str` source under `Fatal<GraphqlErrors<&str>>`.
 fn drive_str<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut InputRef<'inp, 'c, SyntacticLexer<'inp, str>, StrCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp str>>,
+  f: impl FnOnce(
+    &mut GraphqlInput<'inp, GraphqlFatalContext<'inp, str>>,
+  ) -> PResult<'inp, O, GraphqlFatalContext<'inp, str>>,
   input: &'inp str,
 ) -> Result<O, GraphqlErrors<&'inp str>> {
-  Parser::with_parser(f).parse_str(input)
+  syntactic::parse(f, input)
 }
 
 /// Drives `f` over a `[u8]` source under `Fatal<GraphqlErrors<&[u8]>>`.
 fn drive_slice<'inp, O>(
-  f: impl for<'c> FnMut(
-    &mut InputRef<'inp, 'c, SyntacticLexer<'inp, [u8]>, SliceCtx<'inp>>,
-  ) -> Result<O, GraphqlErrors<&'inp [u8]>>,
+  f: impl FnOnce(
+    &mut GraphqlInput<'inp, GraphqlFatalContext<'inp, [u8]>>,
+  ) -> PResult<'inp, O, GraphqlFatalContext<'inp, [u8]>>,
   input: &'inp [u8],
 ) -> Result<O, GraphqlErrors<&'inp [u8]>> {
-  Parser::with_parser(f).parse_slice(input)
+  syntactic::parse(f, input)
 }
 
 #[test]

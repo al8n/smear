@@ -339,29 +339,11 @@ const SUBSTRATE_FORBIDDEN: &[(&str, &str)] = &[
 /// written anywhere in the crate. That is the whole hazard.
 const CRATE_SRC: &str = "../smear-parser/src";
 
-/// **One lossless door per dialect, and the count is the claim** — smear issue #193, round 7.
+/// **One lossless door per dialect.**
 ///
-/// # What a second invocation would be
-///
-/// `lossless_door!` expands a dialect's whole parse door: the context, the driver call, the drain,
-/// and a **private `report_token_budget`** over that dialect's concrete `InputRef` type. Generated
-/// into the module that invokes it, that report is unreachable from anywhere else — which is the
-/// property four rounds of this issue were spent buying. It is also the property a second
-/// invocation would hand away: any in-crate module could invoke the macro naming the real dialect,
-/// get its own private report function over the real types, and call it from a composed root
-/// inside the real parse. That is Codex round 4's forgery with a macro in place of a token.
-///
-/// # Two instruments, failing differently on purpose
-///
-/// The compile-time half is coherence: the expansion carries
-/// `impl crate::lossless::depth::DoorOwner for <that dialect's brand>`, so a second invocation for
-/// the same dialect is **E0119** before any test runs. Measured by planting one and reading the
-/// error — the commit body records it.
-///
-/// This is the standing half, and it catches what coherence cannot: an invocation naming a dialect
-/// that does not exist yet, a third dialect arriving with two doors, or the marker impl being
-/// quietly dropped from the expansion. It counts, and the count is pinned rather than merely
-/// asserted non-zero — a gate that only said "at least one" would pass the very thing it is for.
+/// `lossless_door!` expands a dialect's whole parse door over that dialect's own types: what a parse
+/// runs in, how it ends, and what is told of a stop. That is said in one place, and a second door of a
+/// dialect would be a second answer to it.
 ///
 /// # Its own discrimination
 ///
@@ -377,10 +359,7 @@ fn there_is_exactly_one_lossless_door_invocation_per_dialect() {
   assert_eq!(
     invocations.len(),
     2,
-    "the crate holds {} `lossless_door!` invocations rather than one per dialect. Each one mints a \
-     private budget-report function over a dialect's real types in the module that writes it, so \
-     the number of invocations IS the number of places that can report — smear issue #193, round \
-     7:{}",
+    "the crate holds {} `lossless_door!` invocations rather than one per dialect:{}",
     invocations.len(),
     listed(invocations.iter().map(|(p, n, _)| format!("{p}:{n}")))
   );
@@ -390,8 +369,7 @@ fn there_is_exactly_one_lossless_door_invocation_per_dialect() {
       path.ends_with("lossless/runner.rs")
         && (path.contains("/graphql/") || path.contains("/graphqlx/")),
       "a `lossless_door!` invocation at {path}:{n} is not in a dialect's `lossless/runner.rs`. \
-       Two invocations in the wrong two files is not the claim: the door has to land in the module \
-       whose types it fixes, because that is what keeps its report private to it"
+       Two invocations in the wrong two files is not the claim"
     );
   }
 
@@ -441,144 +419,19 @@ fn the_substrate_names_no_dialect() {
 /// is exactly how a generic layer starts having a favourite. The count is pinned so that adding one
 /// is a decision rather than a drift.
 ///
-/// Eighteen, in four families, and the last two are why this number moved:
+/// What is not `pub` and has no caller but a dialect is dead code without one, which CI refuses. There
+/// are four such places:
 ///
-/// - **two in `lossless/mod.rs`** — `mod macros` and its `pub(crate) use`. The substrate's macros
-///   have no invoker without a dialect assembly, and three uninvoked macros are three
-///   `unused_macros` denials.
-/// - **five in `lossless/recover.rs`**, all added for smear#168's scan allowance and all the same
-///   shape: `SCAN_ALLOWANCE_FACTOR`, `SCAN_ALLOWANCE_FLOOR`, `scan_allowance_exhausted`, and the
-///   two `pub(super)` recorders in its test-support telemetry. Their only callers are the
-///   dialects' own, the wrappers in each dialect's `recover.rs`, so with no dialect in the crate
-///   they are dead and `-Dwarnings` makes `dead_code` an error. `pub` used to hide that — rustc
-///   counts a reachable `pub` item as used — and narrowing them to `pub(crate)` is what armed it.
-/// - **ten in `lossless/depth.rs`**, nine from smear PR #189's round 5 and one from smear issue
-///   #193, and every one of them is the
-///   `recover.rs` shape rather than a new one. Seven are the retracted cluster —
-///   `drain_unless_terminal`, `RootTurn`, `RootStop`, its `impl`, `root_turn`,
-///   `drain_unless_stopped` and `descend` — which went `pub(crate)` when the public generic
-///   root-composition capability was withdrawn, and whose only callers are the two dialect
-///   assemblies and the driver macro. The remaining two are the `use` blocks those items need:
-///   **`unused_imports` fires before `dead_code` does**, so narrowing the items without gating
-///   `tokora::{InputRef, Lexer, ParseContext, error::…, input::Descent, span::Spanned}` and
-///   `crate::combinator::ErrorOf` alongside them reddens the dialect-less cell on the imports
-///   first and never reaches the lint this family is about. The tenth is #193's
-///   `report_token_budget`, a **private** helper whose one caller is `drain_unless_stopped` above
-///   it — so with no dialect in the crate the caller is gated away and the helper is dead. Same
-///   shape, one item along; `FromTokenBudget` beside it is `pub` and takes no gate, exactly as
-///   `FromNestingLimit` does not.
+/// - **two in `lossless/mod.rs`** — `mod macros` and its `pub(crate) use`. The macros have no invoker
+///   without a dialect assembly.
+/// - **one in `lossless/project.rs`** — the module `walk`, the cursor of the two dialect projections.
+/// - **one in `lossless/runner.rs`** — `finish_parsed_root`, the two doors' last step.
 ///
-/// - **two more in `lossless/depth.rs`**, and the pair is what is LEFT of smear issue #193's four
-///   rounds rather than what they added. Round 3 split `report_token_budget` in two — the emission,
-///   and `token_budget_stop` for the value a frame hands up. Rounds 4 to 6 then moved the emission
-///   three times looking for a place a caller could not reach, and round 7 moved it out of this
-///   directory altogether: each dialect's door is generated into its own `runner.rs` by
-///   `lossless_door!`, and the substrate now has **no** way to emit a budget refusal. What remains
-///   gated here is `token_budget_stop`, private with `drain_unless_stopped` as its only caller, and
-///   the `DoorOwner` marker the door's coherence pin is an impl of. Both are the `recover.rs` shape
-///   above: with no dialect in the crate each is dead and `-D warnings` fails the leg that builds
-///   the substrate alone.
-///
-///   `lossless_context`, `parse_lossless_document`, `report_token_budget` and round 4's
-///   `DocumentRoot` were all entries here and are all gone. The count going DOWN is the thing to
-///   read: this constant has only ever moved up before.
-///
-/// - **one in `lossless/runner.rs`**, from al8n/smear#198: `finish_parsed_root`, the panicking
-///   companion the fallible `finish_root` gained when a safe public door stopped reporting a
-///   refusal it cannot prevent by panicking on it. It is the `recover.rs` shape a fourth time and
-///   not a new one — a `pub(crate)` item whose only callers are the two dialect runners, so the
-///   `rowan`-alone cell reports `dead_code` and `-D warnings` fails the one leg that builds the
-///   substrate without a dialect.
-///
-/// **Raising this number is the decision, not the bookkeeping.** Nine at once is a large move and
-/// it is one narrowing, not nine: the count went from 7 to 16 in a single PR because a whole
-/// cluster left the public API together. A future increment of one or two, unaccompanied by a
-/// family added above, is the drift this constant exists to catch — which is exactly what the
-/// seventeenth was when it arrived, and the eighteenth after it: each reddened this test rather
-/// than passing, the increment was
-/// read against the classification before the pin moved, and the family above is what records that
-/// the added gate is the sanctioned `any(…)` form in a known shape rather than a new fork. The
-/// nineteenth and twentieth arrived together and are one item split in two; this test reddened at
-/// `left: 20, right: 18` before the pin moved, which is the instrument working. The twenty-first
-/// was `lossless_context` going private one round later — a **narrowing** rather than a new item,
-/// which is the direction this constant exists to make visible, since a narrowing is exactly what
-/// arms `dead_code` on the dialect-less cell.
-///
-/// And then it went DOWN, from 21 to 19, which had not happened before: round 7 moved the door and
-/// its emission out of the substrate entirely and deleted the mint. A drop is as much a decision as
-/// a rise — it says an item left this directory, and the family entry above is where a reader
-/// finds out whether it went somewhere with a smaller reach or simply stopped being gated.
-///
-/// Back to 20 in round 8, and the one it gained is worth reading rather than counting:
-/// `lossless/runner.rs`'s `finish_parsed_root_with`, the normalising finish. It is gated for the
-/// `recover.rs` reason — `pub(crate)` with the two dialect doors as its only callers, so a
-/// dialect-less build has it dead — and it is the LAST piece of this issue to arrive in the
-/// substrate. It can be here, unlike the door, because it names no dialect: the variant to drop
-/// arrives as a predicate and the report to append arrives as a value.
-///
-/// And **21** when the trunk went red on the merge of #213 — one more, not two, and the arithmetic
-/// is the entry. Four CI jobs failed `-Dwarnings` on `dead_code` in cells with a dialect off, over
-/// two items this directory had left ungated: `Diagnostic::error_at`, whose one caller is
-/// `finish_parsed_root_with`, and `finish_parsed_root`, whose only callers are the two dialects'
-/// `finish_root` wrappers. Only the first ADDS an occurrence of the string below.
-/// `finish_parsed_root` already carried the sanctioned gate and was counted in the 20; what it
-/// gained is a **second, stacked** `#[cfg(feature = "test-support")]`, which this constant does not
-/// count and should not — its live set is `test-support AND a dialect`, and an `all(…)` spelling
-/// containing `graphql` would be an offender for the cell above, so the conjunction is written as
-/// two attributes with each line legal on its own. Exactly one of each: rustc conjoins a repeated
-/// attribute silently, and clippy's `duplicated_attributes` does not.
-///
-/// **And back to 21 after al8n/smear#121, which is the interesting entry in this list.** That
-/// issue added two — `refused_non_utf8_source`, a `Parse` a door answered when the source was
-/// bytes `rowan` cannot store, and `Parse::from_refusal`, the private constructor it went through
-/// — and then deleted both. An external review found that the value they built was
-/// **success-shaped**: `syntax()` and `green()` are unconditional, so a formatter reprinting an
-/// errorful tree wrote an empty file, and the tree-only verification helpers certified it against
-/// `""`. The repair made the refusal unrepresentable — the fallible doors answer
-/// `Result<Parse, Refused>` — so the two items have no reason to exist and the count returns to
-/// where it was. A number that goes up and comes back down is worth a line, because the next
-/// reader would otherwise look for the two gates it names.
-///
-/// **22 with al8n/smear#217 and #218**: one gate, over a whole module. `lossless/project.rs`'s
-/// `walk` is the transcription machinery the GraphQLx projection wrote for al8n/smear#58 — the
-/// cursor, its kind-parameterised atoms, the extent fold and the three refusal constructors —
-/// hoisted so the GraphQL projection could take the same form rather than a second copy of it. It
-/// names no dialect (a dialect's trivia arrives through its `Trivia` impl), everything in it is
-/// `pub(crate)`, and its only callers are the two dialect projections: the `recover.rs` shape a
-/// fifth time. One gate on the module rather than one per item, which is why a hoist of some
-/// thirty items moves this count by one.
-///
-/// **23 with the module body's recovery**: `lossless/depth.rs`'s `judge_turn`, the verdict
-/// `root_turn` records, split out of it so that a block which recovers its own items can ask for
-/// the verdict without a root's slot. It is the retracted cluster's shape and belongs to that
-/// family: `pub(crate)`, with `root_turn` and two of one dialect's productions, a module's body
-/// and a block's expression, as its only callers, so with no dialect in the crate `root_turn` is
-/// gated away and it is dead. It names no dialect — the productions that call it are the
-/// dialect's — which is why it can be here at all.
-///
-/// **24 with `JudgedTurn`**: the struct `judge_turn` answers instead of a `(RootTurn, bool)`. It is
-/// the same cluster as `judge_turn` and carries the same gate, for the same reason — with no
-/// dialect in the crate `root_turn` is gated away, `judge_turn` is gated away with it, and a
-/// struct nothing builds would be dead. It names no dialect. It is a struct and not a tuple
-/// because a tuple's `RootTurn` element carried `#[must_use]` and a struct does not inherit the
-/// attribute from a field, so the struct carries it itself.
-///
-/// **25 with the look-ahead meter**: `lossless/recover.rs`'s `allowances`, which reads the scan
-/// allowance and the look-ahead meter together and is what every allowance read site in both
-/// dialects calls, so that no site subtracts readings taken at different moments. It is the
-/// `recover.rs` shape a sixth time: `pub(crate)`, with the two dialects' `recover.rs` as its only
-/// callers, so with no dialect in the crate it is dead. It names no dialect: the tally it reads is
-/// tokora's, and the lexer's tally arrives as a number. `scan_allowance_exhausted` went private
-/// behind it and keeps the gate it had, so the count moves by one.
-///
-/// **26 with `allowances_from`**, `allowances` over its three readings rather than over the tally,
-/// so that a test can hand it a `spent` at its sentinel, which no parse reaches and no tally a test
-/// can build holds. It is the same family as `allowances`: `pub(crate)`, called by `allowances`
-/// and by the GraphQL assembly's own tests, so with no dialect in the crate it is dead. It names no
-/// dialect.
+/// All else in the substrate is `pub`. To raise this number is a decision: narrowing an item is what
+/// brings a gate with it.
 const SUBSTRATE_FEATURE_GATE: &str = r#"#[cfg(any(feature = "graphql", feature = "graphqlx"))]"#;
 /// How many times [`SUBSTRATE_FEATURE_GATE`] occurs.
-const SUBSTRATE_FEATURE_GATES: usize = 26;
+const SUBSTRATE_FEATURE_GATES: usize = 4;
 
 #[test]
 fn every_dialect_word_in_the_substrate_is_prose_or_the_one_feature_gate() {

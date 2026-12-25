@@ -9,13 +9,8 @@ use smear::{
     SourceId, SourceText, Tier, analyze,
   },
   diagnostic::{Code, Diagnose, Location},
-  lexer::tokora::{Parse as _, Parser, SimpleSpan},
-  parser::graphqlx::{
-    GraphQLx,
-    ast::TypeSystemDocument,
-    error::GraphqlxErrors,
-    syntactic::{GraphqlxLexer, type_system_document},
-  },
+  lexer::tokora::SimpleSpan,
+  parser::graphqlx::syntactic::{self, type_system_document},
 };
 
 /// A file that parses.
@@ -333,16 +328,8 @@ fn reported(diagnostic: &dyn Diagnose) -> Reported {
 
 /// Every syntax error the GraphQLx parser itself reports for `text`, sorted.
 fn parser_errors(text: &str) -> Vec<Reported> {
-  let errors = Parser::with_parser::<
-    '_,
-    GraphqlxLexer<'_, str>,
-    TypeSystemDocument<&str>,
-    GraphqlxErrors<&str>,
-    _,
-    GraphQLx,
-  >(type_system_document)
-  .parse_str(text)
-  .expect_err("the fixture does not parse");
+  let errors =
+    syntactic::parse(type_system_document, text).expect_err("the fixture does not parse");
   let mut errors: Vec<Reported> = errors
     .iter()
     .map(|error| reported(error))
@@ -494,7 +481,7 @@ fn every_text_type_gives_the_same_ids_diagnostics_and_texts() {
     );
   }
 
-  #[cfg(feature = "packvec_0_1")]
+  #[cfg(feature = "packvec_0_2")]
   {
     assert_eq!(
       summary(&files(|text: &'static str| {
@@ -678,27 +665,27 @@ fn a_consumer_reports_at_its_own_sources_past_the_analysis() {
 // The four packvec sources every cell below takes: the byte vector and the UTF-8 handle, each at
 // the default budget, which keeps short texts inline, and at a zero budget, which keeps nothing
 // inline and so reads everything from shared storage.
-#[cfg(feature = "packvec_0_1")]
+#[cfg(feature = "packvec_0_2")]
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackBytes = packvec_0_1::Vec<u8>;
-#[cfg(feature = "packvec_0_1")]
+type PackBytes = packvec_0_2::Vec<u8>;
+#[cfg(feature = "packvec_0_2")]
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
-#[cfg(feature = "packvec_0_1")]
+type PackHeapBytes = packvec_0_2::Vec<u8, packvec_0_2::typenum::U0>;
+#[cfg(feature = "packvec_0_2")]
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackText = packvec_0_1::Utf8Bytes;
-#[cfg(feature = "packvec_0_1")]
+type PackText = packvec_0_2::Utf8Bytes;
+#[cfg(feature = "packvec_0_2")]
 #[allow(
   dead_code,
   reason = "each test target names the aliases its own cells use"
 )]
-type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;
+type PackHeapText = packvec_0_2::Utf8Vec<packvec_0_2::typenum::U0>;

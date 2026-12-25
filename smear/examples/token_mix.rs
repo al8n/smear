@@ -13,8 +13,9 @@
 use std::{env, fs, process::ExitCode};
 
 use smear::lexer::{
+  Tokens,
   graphql::lossless::{LosslessLexer, LosslessTokenKind},
-  tokora::lexer::Lexer as _,
+  tokora::lexer::Lexed,
 };
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -76,13 +77,10 @@ fn analyze(input: &str) -> ByteCounts {
     ..Default::default()
   };
 
-  let mut lexer = LosslessLexer::<&str>::new(input);
-  loop {
-    let result = lexer.lex();
-    let span = lexer.span();
-    let len = span.end().saturating_sub(span.start());
-    match result {
-      Some(Ok(tok)) => match classify(tok.kind()) {
+  for item in Tokens::<LosslessLexer<'_>>::new(input) {
+    let len = item.span.len();
+    match item.data {
+      Lexed::Token(tok) => match classify(tok.kind()) {
         Bucket::Trivia => c.trivia += len,
         Bucket::Identifier => c.identifier += len,
         Bucket::Punct => c.punct += len,
@@ -91,8 +89,7 @@ fn analyze(input: &str) -> ByteCounts {
         Bucket::InlineString => c.inline_string += len,
         Bucket::BlockString => c.block_string += len,
       },
-      Some(Err(_)) => c.errored += len,
-      None => break,
+      Lexed::Error(_) => c.errored += len,
     }
   }
   c

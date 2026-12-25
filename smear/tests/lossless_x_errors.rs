@@ -12,7 +12,7 @@
 //!
 //! The `unclosed` list is a **macro argument**, so each dialect states its own pairs. GraphQLx
 //! states a fourth — `<>` — because its lexer depth-counts `<` and `>` alongside the other three
-//! (`smear-lexer/src/graphqlx/syntactic/mod.rs:807-814`). That fourth entry is the single line in
+//! (`smear-lexer/src/graphqlx/syntactic/scan.rs`). That fourth entry is the single line in
 //! this task that a reviewer cannot check by symmetry with GraphQL, and it is the line that
 //! decides whether an unterminated generic list reports `Unclosed::Angle` or the catch-all's
 //! `Other("unclosed delimiter")`.
@@ -27,20 +27,16 @@ use smear::parser::{
   lexer::graphqlx::lossless::LosslessLexer,
 };
 use tokora::{
-  SimpleSpan,
-  emitter::FromUnclosed,
-  error::{
-    MaybeTerminal, UnclosedAngle, UnclosedBrace, UnclosedBracket, UnclosedParen, UnexpectedEot,
-  },
+  Halt, SimpleSpan,
+  error::{UnclosedAngle, UnclosedBrace, UnclosedBracket, UnclosedParen, UnexpectedEot},
 };
 
 type Errs = GraphqlxLosslessErrors<&'static str>;
-type Lx<'a> = LosslessLexer<'a, &'a str>;
 
 /// The container holds exactly one error; hand it back.
 macro_rules! only_error {
   ($err:expr) => {{
-    let errs: Errs = <Errs as FromUnclosed<'_, Lx<'_>, GraphQLx>>::from_unclosed($err);
+    let errs = Errs::from($err);
     let mut it = errs.into_iter();
     let first = it.next().expect("the conversion produced no error at all");
     assert!(it.next().is_none(), "the conversion produced more than one");
@@ -143,15 +139,14 @@ fn an_undeclared_pair_reaches_the_catch_all_and_still_produces_an_error() {
 ///
 /// # Both events, since smear issue #177
 ///
-/// `UnexpectedEot` carries two: a genuine end of input, and one standing in for a **terminal
-/// scanner stop**, told apart by [`UnexpectedEnd::is_terminal`](tokora::error::UnexpectedEnd) and
-/// by nothing else — the offset is the same on both. Each layer routes on the flag in its own
-/// hand-written impl, so "the two layers agree" is now two claims and the second one is the one a
-/// dialect can lose silently: a `MaybeTerminal` answer that differs between layers is a document
+/// A genuine end of input is an `UnexpectedEot`, and a **terminal scanner stop** a `Halt`: the offset
+/// may be the same. Each layer converts both in its own
+/// hand-written impl, so "the two layers agree" is two claims and the second one is the one a
+/// dialect can lose silently: an `is_terminal` answer that differs between layers is a document
 /// root that resynchronises in one of them and stops in the other, on the same input.
 #[test]
 fn the_two_layers_agree_on_what_end_of_input_reports() {
-  // ── the marked event, first, because it is the one the flag decides ──
+  // ── the stop first ──
   //
   // A macro rather than a loop: the two layers are two *keyings* of one error family — different
   // token kind, different `StateError` — so no array can hold both.
@@ -163,12 +158,12 @@ fn the_two_layers_agree_on_what_end_of_input_reports() {
         .unwrap_or_else(|| panic!("the {} conversion produced no error", $layer));
       assert!(
         matches!(error.data(), ErrorData::TerminalEndOfInput),
-        "the {} layer discarded the terminal mark: {:?}",
+        "the {} layer lost the stop: {:?}",
         $layer,
         error.data()
       );
       assert!(
-        MaybeTerminal::is_terminal(error),
+        error.is_terminal(),
         "the {} layer built the variant and then answered `false` for it",
         $layer
       );
@@ -177,7 +172,7 @@ fn the_two_layers_agree_on_what_end_of_input_reports() {
     }};
   }
 
-  let stop = UnexpectedEot::<usize, GraphQLx>::eot_of(11).into_terminal();
+  let stop = Halt::lexer(11_usize);
   let lossless_stop: GraphqlxLosslessErrors<&str> = stop.clone().into();
   let syntactic_stop: GraphqlxErrors<&str> = stop.into();
   is_the_stop!("lossless", lossless_stop);
@@ -228,10 +223,9 @@ fn the_two_layers_agree_on_what_end_of_input_reports() {
   assert_eq!(lossless.span().end(), 11);
   assert_eq!(syntactic.span().start(), 11);
 
-  // The control the marked half needs: an unmarked value must stay recoverable in BOTH layers, or
-  // the routing above was a blanket rewrite rather than a split.
-  assert!(!MaybeTerminal::is_terminal(&lossless));
-  assert!(!MaybeTerminal::is_terminal(&syntactic));
+  // The other half's control: an end of input stays recoverable in BOTH layers.
+  assert!(!lossless.is_terminal());
+  assert!(!syntactic.is_terminal());
 }
 
 /// A declined `expect` reports the kind it found and the expectation the dialect spells for it.
@@ -314,12 +308,12 @@ fn a_lexer_error_lands_as_error_data_lexer_not_as_a_note() {
 /// holds one error at the prefix's span, the incomplete number the prefix is at the end of input.
 #[test]
 fn a_bare_radix_prefix_reaches_the_lossless_layer_as_an_incomplete_number() {
-  use smear::lexer::SyntaxErrorKind;
-  use tokora::Lexer as _;
+  use smear::lexer::{SyntaxErrorKind, Tokens};
+  use tokora::lexer::Lexed;
 
-  let mut lexer = Lx::new("0x)");
-  let errors = match lexer.lex() {
-    Some(Err(errors)) => errors,
+  let first = Tokens::<LosslessLexer<'_>>::new("0x)").next();
+  let errors = match first.map(|item| item.into_data()) {
+    Some(Lexed::Error(errors)) => errors,
     other => panic!("a radix prefix with no digit lexed as {other:?}"),
   };
   assert_eq!(errors.len(), 1, "{errors:?}");
