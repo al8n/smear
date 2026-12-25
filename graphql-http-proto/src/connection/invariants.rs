@@ -1,0 +1,153 @@
+//! What must be true of a connection after every call, checked under `assert-contracts`.
+
+/// What the checks remember.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Records {
+  /// The rank of the furthest level reached.
+  furthest: u8,
+  /// How many octets were buffered when the pump stopped for want of more. `None` when it stopped
+  /// for another reason.
+  seen: Option<usize>,
+  /// The size of the largest item ever queued.
+  largest: u64,
+}
+
+impl Records {
+  /// The connection reached `level`.
+  pub(super) fn reached(&mut self, level: TransportState) {
+    self.furthest = self.furthest.max(level.rank());
+  }
+
+  /// The pump stopped, starved over `seen` octets or for another reason.
+  pub(crate) const fn stopped(&mut self, seen: Option<usize>) {
+    self.seen = seen;
+  }
+
+  /// An item of `size` octets was queued.
+  pub(super) fn item(&mut self, size: u64) {
+    self.largest = self.largest.max(size);
+  }
+}
+
+impl<A: App> Connection<A> {
+  /// Checks what must be true of the connection after every call.
+  ///
+  /// The driver's tests call this after each call and before the next, which could settle what the
+  /// last one forgot.
+  ///
+  /// # Panics
+  ///
+  /// When one of the rules is broken, which is a defect of this crate.
+  #[cfg_attr(docsrs, doc(cfg(feature = "assert-contracts")))]
+  pub fn assert_invariants(&self) {
+    assert!(
+      self.level.rank() >= self.records.furthest,
+      "the close level went back to {:?}",
+      self.level
+    );
+    let due = self.timers.assert_no_due(self.clock.mono());
+    assert!(
+      due.is_ok(),
+      "a deadline that has passed is still armed: {due:?}"
+    );
+    match self.phase.http().map(Http::rest) {
+      Some(Rest::Starved) => {
+        assert!(
+          self.records.seen == Some(self.input.len()),
+          "it waits for octets and has not looked at all it holds: saw {:?} of {}",
+          self.records.seen,
+          self.input.len()
+        );
+        assert!(
+          self
+            .phase
+            .exchange()
+            .is_none_or(|exchange| exchange.tail() == 0),
+          "it waits for octets, and its form has some that it did not read"
+        );
+      }
+      Some(Rest::Held(hold)) => self.assert_held(hold),
+      Some(Rest::Over) | None => {}
+    }
+    if let Some(socket) = self.phase.socket() {
+      self.assert_socket(socket);
+    }
+    self.assert_operations();
+    let most = u64::from(self.options.transmit_high_water().get())
+      .saturating_add(INVITATION)
+      .saturating_add(LAST_CHUNK)
+      .saturating_add(if self.phase.socket().is_some() {
+        FRAMES
+      } else {
+        0
+      })
+      .saturating_add(self.records.largest);
+    let queued = u64::try_from(self.tx.bytes()).unwrap_or(u64::MAX);
+    assert!(
+      queued <= most,
+      "{queued} octets are queued, more than the high-water mark and one item"
+    );
+    assert!(
+      !(self.eof && self.offers()),
+      "a buffer would be offered after the end of input"
+    );
+    let kept = self
+      .phase
+      .exchange()
+      .is_some_and(|exchange| exchange.is_through() && exchange.bound().is_some());
+    assert!(
+      !kept,
+      "an exchange that was answered still holds its principal"
+    );
+    let form = self
+      .phase
+      .exchange()
+      .is_some_and(|exchange| exchange.is_through() && exchange.form().is_some());
+    assert!(!form, "an exchange that was answered still reads its form");
+    assert!(
+      self.notes.is_empty(),
+      "the end of an operation was noted and never came"
+    );
+    assert!(
+      !self.leaves_octets(),
+      "octets of a download could be asked for, and are not"
+    );
+    assert!(
+      self.demands.is_empty() || !self.tx.under_high_water(),
+      "a source waits to be asked for an event, and there is room for it"
+    );
+  }
+
+  /// Checks that what holds the inbound side is still there, and that a call is still to come.
+  fn assert_held(&self, hold: Hold) {
+    let exchange = self.phase.exchange();
+    match hold {
+      Hold::Mark => assert!(
+        !self.tx.under_high_water(),
+        "it is held by the high-water mark, and transmit is under it"
+      ),
+      Hold::Body => assert!(
+        exchange.is_some_and(|exchange| !exchange.pulls()),
+        "it is held by its exchange's body side, which would take more"
+      ),
+      Hold::Answer => assert!(
+        exchange.is_some_and(|exchange| !exchange.is_through()),
+        "it is held for an answer that was given"
+      ),
+    }
+    // What can still come is a report of what is written, a step of the application's, or a poll.
+    if let Some(form) = exchange.and_then(Exchange::form) {
+      assert!(
+        form.is_owed(),
+        "a form waits, and neither a time nor a report will end that"
+      );
+    }
+    let owed = !self.tx.is_empty()
+      || self.wants_poll()
+      || exchange.is_some_and(|exchange| exchange.waits_for_the_application());
+    assert!(
+      owed,
+      "it is held with nothing queued, and nobody owes it a call"
+    );
+  }
+}

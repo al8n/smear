@@ -172,6 +172,29 @@ impl Timers {
     };
   }
 
+  /// Brings `timer` in line with what is wanted of it: starts it when it is wanted and does not
+  /// run, starts it again when its mark says so, and stops it when it is not wanted.
+  pub(crate) fn keep(&mut self, timer: Timer, now: Instant, wanted: Option<Wait>) {
+    let runs = self.deadline(timer).is_some();
+    let (length, mark) = match wanted {
+      None => {
+        self.disarm(timer);
+        return;
+      }
+      Some(Wait::Until(at)) => {
+        self.arm(timer, at);
+        return;
+      }
+      Some(Wait::Window { .. }) if runs => return,
+      Some(Wait::Since { mark, .. }) if runs && mark == self.mark(timer) => return,
+      Some(Wait::Window { length, mark } | Wait::Since { length, mark }) => (length, mark),
+    };
+    self.arm_after(timer, now, length);
+    if let Some(kept) = self.marks.get_mut(timer as usize) {
+      *kept = mark;
+    }
+  }
+
   /// Disarms `timer`.
   pub(crate) fn disarm(&mut self, timer: Timer) {
     *self.slot_mut(timer) = None;
@@ -217,6 +240,11 @@ impl Timers {
     fired
   }
 
+  /// Verifies that no timer whose deadline is at or before `now` remains armed.
+  #[cfg_attr(
+    not(feature = "assert-contracts"),
+    allow(dead_code, reason = "read by the connection's invariants")
+  )]
   pub(crate) fn assert_no_due(&self, now: Instant) -> Result<(), Timer> {
     for timer in Timer::ALL {
       if let Some(at) = *self.slot(timer)

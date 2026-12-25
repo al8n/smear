@@ -1,0 +1,128 @@
+//! One request and its answer.
+
+use core::num::NonZeroU64;
+use ::fulmar::proto::{
+  h1::{Version, validate::parse_content_length},
+  http_semantics::grammar::{Expectations, list_elements},
+};
+
+/// How a request frames its content.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Content {
+  /// It has none.
+  None,
+  /// It declares this many octets.
+  Counted(NonZeroU64),
+  /// It is chunked, and declares no length.
+  Chunked,
+}
+
+impl Content {
+  /// Reads the framing from a head that h1-proto took, so both fields are valid: the only coding is
+  /// `chunked`, and every member of `Content-Length` is the same number.
+  pub(crate) fn of(head: &RequestHead) -> Self {
+    if head.header("Transfer-Encoding").is_some() {
+      return Self::Chunked;
+    }
+    head
+      .header("Content-Length")
+      .and_then(|value| list_elements(value).next())
+      .and_then(|member| parse_content_length(member).ok())
+      .and_then(NonZeroU64::new)
+      .map_or(Self::None, Self::Counted)
+  }
+}
+
+/// What the request expects of the server.
+pub(crate) fn expectations(head: &RequestHead) -> Expectations {
+  let mut expectations = Expectations::new();
+  for value in head.headers("Expect") {
+    expectations.push(value);
+  }
+  expectations
+}
+
+/// One request and its answer, from the head until both are through.
+pub(crate) struct Exchange<A: App> {
+  pub(crate) id: ExchangeId,
+  pub(crate) head: Arc<RequestHead>,
+  pub(crate) version: Version,
+  pub(crate) content: Content,
+  /// The request was read to its end.
+  pub(crate) received: bool,
+  /// The request asks for a 100 (Continue) before its content, and was not sent one.
+  pub(crate) awaits_continue: bool,
+  /// How many octets the connection had queued once this exchange's 100 (Continue) was among them.
+  /// The client may wait for it, so the time for its content starts when these are written.
+  pub(crate) invited_at: u64,
+  pub(crate) body: BodySide,
+  pub(crate) stage: Stage<A>,
+  /// Nobody asks any more whether the principal's credential has expired: it has, and its mutation
+  /// runs on, or it is for a download, which an expiry does not end.
+  pub(crate) outlives_expiry: bool,
+  /// The time its operation still has, once it was given one. It says nothing any more once that
+  /// operation has ended.
+  pub(crate) spared: Option<Spared>,
+  /// Nothing more of the request is read, although its operation runs on: it passed a limit, or its
+  /// time.
+  pub(crate) stopped: bool,
+  /// The final response was queued, or at least its head.
+  pub(crate) answered: bool,
+  /// The final response is an event stream, and has not ended.
+  pub(crate) streams: bool,
+  /// What each answer to it states.
+  pub(crate) reply: ReplyHead,
+  /// What it asks for.
+  pub(crate) asks: Asks,
+}
+
+  pub(crate) fn new(
+    id: ExchangeId,
+    head: Arc<RequestHead>,
+    version: Version,
+    reply: ReplyHead,
+    asks: Asks,
+  ) -> Self {
+    let content = Content::of(&head);
+    // An HTTP/1.0 client knows no interim response, and content that does not come needs none
+    // (RFC 9110 §10.1.1).
+    let awaits_continue = matches!(version, Version::Http11)
+      && !matches!(content, Content::None)
+      && expectations(&head).expects_continue();
+    Self {
+      id,
+      head,
+      version,
+      content,
+      received: false,
+      awaits_continue,
+      invited_at: 0,
+      body: BodySide::Held,
+      stage: Stage::Answered,
+      outlives_expiry: false,
+      spared: None,
+      stopped: false,
+      answered: false,
+      streams: false,
+      reply,
+      asks,
+    }
+  }
+
+  /// Whether some of the content has not been read.
+  pub(crate) const fn has_more_to_come(&self) -> bool {
+    !self.received && !matches!(self.content, Content::None)
+  }
+
+  /// Whether the body side takes the next item.
+  pub(crate) fn pulls(&self) -> bool {
+    match &self.body {
+      _ if self.stopped => false,
+      BodySide::Held => false,
+      BodySide::Json(_) | BodySide::Dropped => true,
+      BodySide::Form(form) => !form.waits(),
+    }
+  }
+
+#[cfg(all(test, feature = "std"))]
+mod tests;

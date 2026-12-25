@@ -47,6 +47,12 @@ pub(crate) struct Framing {
   pub(crate) suffix: &'static [u8],
 }
 
+/// Errors surfaced by the response adapter (`BufferTooSmall` is handled internally).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(
+  dead_code,
+  reason = "each is a defect of this crate, and its text is for `Debug`"
+)]
 pub(crate) enum RespondError {
   InvalidState(&'static str),
   Refused,

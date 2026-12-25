@@ -1,0 +1,460 @@
+//! One connection of the server, and what it owns: its buffers, its timers and clock, and how far
+//! its transport has closed.
+//!
+//! [`turn`] is the one way a public call moves a connection, and [`waits`] the one table of its
+//! timers. What the connection reads and answers is [`crate::http`]'s.
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+use std::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+use graphql_proto::session::{FieldError, OpId, ResolveToken, SessionLimits, SourceEnd};
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+use crate::{
+  Action, App, Authorized, Denial, DownloadError, EndReason, Event, ExchangeId, Handler, Instant,
+  Now, Options, PartId, Representation, SchemaSet, SpoolError, StaleKind, Ticket, UploadId,
+  binding::{AuthRefused, Ops, authenticated},
+  connection::{
+    input::InputBuffer,
+    outlive::Outliving,
+    phase::Phase,
+    timers::{Clock, Timers},
+    transmit::{Advance, TxQueue},
+    turn::Faults,
+    waits::Bound,
+  },
+  fulmar::{build::Protos, respond::RespondError},
+  http::{Http, Rest, encode::Scratch, op::Note},
+  ws::close::Code,
+};
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+pub(crate) mod input;
+#[cfg(all(
+  feature = "assert-contracts",
+  any(feature = "std", feature = "alloc"),
+  target_has_atomic = "ptr"
+))]
+mod invariants;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+pub(crate) mod outlive;
+pub(crate) mod transmit;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod turn;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+pub(crate) mod waits;
+
+pub use transmit::{Splice, Transmit};
+
+/// The transport's close level, polled by the driver after every call.
+///
+/// It speaks of the transport alone. A mutation can still run when that is over: the connection's
+/// `is_finished` says when nothing does.
+///
+/// It only moves forward, in the order the variants stand in. [`Closed`](Self::Closed) and
+/// [`Abort`](Self::Abort) are two ends of one rank.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TransportState {
+  /// The transport is open for reading and writing.
+  Open,
+  /// A graceful shutdown or revocation drain is underway.
+  Draining,
+  /// Write out the transmit queue, half-close the write side, keep reading and discarding
+  /// until peer EOF or `linger_timeout` turns the transport [`Closed`](Self::Closed).
+  Lingering,
+  /// Write out the transmit queue, then close the transport cleanly.
+  CloseAfterFlush,
+  /// The transport is over. Close it without writing further octets.
+  Closed,
+  /// A close-delimited body ended mid-stream; drop the transport abortively (TCP reset, and under
+  /// TLS without `close_notify`) so the client does not read a truncated body as complete.
+  Abort,
+}
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+impl TransportState {
+  /// How far closed this level is.
+  const fn rank(self) -> u8 {
+    match self {
+      Self::Open => 0,
+      Self::Draining => 1,
+      Self::Lingering => 2,
+      Self::CloseAfterFlush => 3,
+      Self::Closed | Self::Abort => 4,
+    }
+  }
+}
+
+/// The server's side of one connection, as a state machine without I/O.
+///
+/// The driver owns the socket and the clock. It reports what happened through the `handle_*`
+/// calls, and after each of them it does what the connection then asks for:
+///
+/// 1. call [`poll_resolve`](Self::poll_resolve) while [`wants_poll`](Self::wants_poll) says so, and
+///    take every [`poll_action`](Self::poll_action) and [`poll_event`](Self::poll_event);
+/// 2. write what [`transmit`](Self::transmit) lends, and report it with
+///    [`handle_transmitted`](Self::handle_transmitted) or [`handle_spliced`](Self::handle_spliced);
+/// 3. follow [`transport`](Self::transport);
+/// 4. read into [`read_buffer`](Self::read_buffer) when it lends one, and report it with
+///    [`handle_read`](Self::handle_read), or with [`handle_eof`](Self::handle_eof) at the end;
+/// 5. call [`handle_timeout`](Self::handle_timeout) when [`poll_timeout`](Self::poll_timeout) says;
+/// 6. drop the connection once [`is_finished`](Self::is_finished) says so.
+///
+/// A driver that was late reports what the socket has before any other call: each call judges the
+/// deadlines by its own time, and the connection cannot know what waits to be read.
+///
+/// A report that cannot be true, such as more octets than were lent, is a defect of the driver. It
+/// is refused, and raises [`Event::Stale`] with [`StaleKind::Contract`]. With the `assert-contracts`
+/// feature it panics instead. One about an answer or a file changes nothing. One about the
+/// transport's octets, which is [`handle_read`](Self::handle_read),
+/// [`handle_transmitted`](Self::handle_transmitted) or [`handle_spliced`](Self::handle_spliced),
+/// cuts the connection: octets are missing from a stream then, or stand in it twice, and one
+/// request could be read out of another.
+///
+/// Another call can cut the connection while the driver writes. At [`TransportState::Closed`] and
+/// [`TransportState::Abort`] a report of octets is dropped, and raises nothing.
+///
+/// # What it asks of the application
+///
+/// Each request is a question first: [`Action::Authenticate`] asks who sent it, and none of its
+/// content is read before [`handle_authenticated`](Self::handle_authenticated) answers. Its
+/// operation then runs under that principal, through the [`Handler`] that `poll_resolve` is given,
+/// and [`Action::OpEnded`] says when and why it ended. What it adds to the headers of its response
+/// it adds through its context, and the driver has no part in that.
+///
+/// A request can turn the connection into a WebSocket that speaks graphql-transport-ws. It is asked
+/// about once, when the client's `connection_init` arrives, and all its operations run under that
+/// one principal.
+///
+/// A request can come as a multipart form with files. Its operation starts before they have come,
+/// and each `null` that the form maps is an [`UploadId`]. [`Action::UploadStart`],
+/// [`Action::UploadData`] and [`Action::UploadEnd`] say what comes of one, as far as its reader
+/// asks with [`handle_upload_demand`](Self::handle_upload_demand).
+///
+/// The files come one behind the other, and resolvers can read them in any order. So a file that
+/// nobody asks for within `upload_wait_spool`, or that several readers have, goes to a spool of the
+/// driver's ([`Action::SpoolOpen`]), and [`Action::UploadReplay`] serves it from there. A body that
+/// goes wrong once its operation runs fails the files that had not come whole, and no other.
+///
+/// A status says why an exchange ended, and never how far a mutation got. Only a result says that
+/// it was applied. A 400, a 403 or a 500 can each follow one that ran, in part or whole, and
+/// [`Action::OpEnded`] says how that ended.
+///
+/// Under the [`Options`]' download prefix it serves files: [`Action::OpenDownload`] asks for one
+/// once its request is authenticated, and [`Action::ReadDownload`] for its octets.
+///
+/// An answer that comes too late is ignored, and raises [`Event::Stale`]. A [`ResolveToken`] or an
+/// [`OpId`] of another connection panics, in every build.
+///
+/// # When the transport is over first
+///
+/// At [`TransportState::Closed`] and [`TransportState::Abort`], and once everything is written at
+/// [`TransportState::CloseAfterFlush`], the driver closes its socket at once. A mutation that has
+/// begun can still run then, and [`is_finished`](Self::is_finished) is false for as long. Until it
+/// is true the driver goes on with everything but the transport: steps 1 and 5, the application's
+/// answers, [`handle_revoke`](Self::handle_revoke) and [`shutdown`](Self::shutdown).
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+pub struct Connection<A: App> {
+  pub(crate) options: Arc<Options>,
+  /// `None` is a connection over the server's limit, which refuses every request.
+  pub(crate) schemas: Option<Arc<SchemaSet>>,
+  pub(crate) protos: Protos,
+  pub(crate) clock: Clock,
+  /// The faults the clock showed at the last call.
+  faults: Faults,
+  pub(crate) input: InputBuffer,
+  /// Octets ever reported read.
+  read: u64,
+  /// The client's side has ended.
+  pub(crate) eof: bool,
+  pub(crate) tx: TxQueue,
+  timers: Timers,
+  level: TransportState,
+  /// When a shutdown ends whatever still runs.
+  closes_at: Option<Instant>,
+  pub(crate) phase: Phase<A>,
+  /// The mutations whose client is gone. What they were part of has ended.
+  pub(crate) outliving: Option<Outliving>,
+  pub(crate) ops: Ops<A>,
+  /// Why each operation ended whose end the session has not said yet. Empty between two calls.
+  pub(crate) notes: Vec<Note>,
+  /// The operations whose source is to be asked for an event, once there is room for its result.
+  pub(crate) demands: VecDeque<OpId>,
+  /// Where a result is written before any of it is queued.
+  pub(crate) scratch: Scratch,
+  /// What the parser of the last form worked in, for the next one.
+  pub(crate) form_scratch: Option<Box<[u8]>>,
+  pub(crate) actions: VecDeque<Action<A>>,
+  pub(crate) events: VecDeque<Event>,
+  #[cfg(feature = "assert-contracts")]
+  pub(crate) records: invariants::Records,
+}
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+impl<A: App> Connection<A> {
+  /// A new connection, which serves the classes of `schemas` under `options`.
+  pub fn new(options: Arc<Options>, schemas: Arc<SchemaSet>, now: Now) -> Self {
+    Self::build(options, Some(schemas), Ops::new(ONE_OPERATION), now)
+  }
+
+  /// A connection over the server's limit: every request is answered 503 and the connection closes.
+  ///
+  /// It keeps every timer of [`Options`], so a driver that wants to be rid of it sooner gives it
+  /// shorter ones.
+  pub fn refusing(options: Arc<Options>, now: Now) -> Self {
+    Self::build(options, None, Ops::new(ONE_OPERATION), now)
+  }
+
+  fn build(options: Arc<Options>, schemas: Option<Arc<SchemaSet>>, ops: Ops<A>, now: Now) -> Self {
+    let protos = Protos::new(&options);
+    let mut connection = Self {
+      schemas,
+      clock: Clock::new(now),
+      faults: Faults::default(),
+      input: InputBuffer::new(options.input_buffer_max()),
+      read: 0,
+      eof: false,
+      tx: TxQueue::new(options.transmit_high_water()),
+      timers: Timers::new(),
+      level: TransportState::Open,
+      closes_at: None,
+      phase: Phase::Http(Http::new(protos.h1())),
+      outliving: None,
+      protos,
+      ops,
+      notes: Vec::new(),
+      demands: VecDeque::new(),
+      scratch: Scratch::new(options.response_bytes_max()),
+      form_scratch: None,
+      actions: VecDeque::new(),
+      events: VecDeque::new(),
+      #[cfg(feature = "assert-contracts")]
+      records: invariants::Records::default(),
+      options,
+    };
+    // The client's time to send its first request runs from here.
+    connection.turn(now, |_| {});
+    connection
+  }
+
+  /// Where to read the client's next octets into, or `None` while none are wanted.
+  ///
+  /// It is `None` for good after [`handle_eof`](Self::handle_eof), and once the connection will
+  /// read no more. Otherwise a call that reports progress can open it again.
+  pub fn read_buffer(&mut self) -> Option<&mut [u8]> {
+    if !self.offers() {
+      return None;
+    }
+    let starved = self.is_starved();
+    self.input.read_buffer(starved)
+  }
+
+  /// Whether [`read_buffer`](Self::read_buffer) lends a slice now. A driver asks it after its other
+  /// calls, any of which can make room, before it waits for its socket.
+  #[must_use]
+  pub fn wants_read(&self) -> bool {
+    self.offers() && self.input.has_room(self.is_starved())
+  }
+
+  /// Whether nothing comes of what is buffered until more arrives.
+  fn is_starved(&self) -> bool {
+    matches!(self.phase.http().map(Http::rest), Some(Rest::Starved))
+  }
+
+  /// Whether more of the client's octets are wanted, if there is room for them.
+  fn offers(&self) -> bool {
+    let reads = matches!(self.level, TransportState::Lingering)
+      || match &self.phase {
+        Phase::Http(http) => !matches!(http.rest(), Rest::Over),
+        Phase::WebSocket(_) | Phase::Switching => self.is_reading(),
+      };
+    reads && !self.eof
+  }
+
+  /// Reports that `n` octets were read into the front of what [`read_buffer`](Self::read_buffer)
+  /// lent, with no other call into the connection between the two. A call between them takes the
+  /// buffer back, and the octets in it are lost.
+  pub fn handle_read(&mut self, now: Now, n: usize) {
+    self.turn(now, |connection| {
+      connection.take_octets(|connection| {
+        let possible = n == 0 || !connection.eof;
+        if !possible || connection.input.commit_read(n).is_err() {
+          return false;
+        }
+        let octets = u64::try_from(n).unwrap_or(u64::MAX);
+        connection.read = connection.read.saturating_add(octets);
+        if matches!(connection.level, TransportState::Lingering) {
+          connection.input.clear();
+        }
+        true
+      });
+    });
+  }
+
+  /// Reports that the client's side has ended: it will send nothing more. It may still read, so
+  /// what is owed is still written.
+  ///
+  /// Nobody can tell it from a client that has gone, though. So an operation that runs has
+  /// `abandoned_timeout` from here on. An event stream ends at once, unless it is a mutation's that
+  /// has begun.
+  pub fn handle_eof(&mut self, now: Now) {
+    self.turn(now, |connection| {
+      connection.eof = true;
+      // The answer may still be queued, so this is not the end of the connection yet.
+      if matches!(connection.level, TransportState::Lingering) {
+        connection.raise(TransportState::CloseAfterFlush);
+      }
+    });
+  }
+
+  /// Reports that the first `n` octets of the [`Transmit::Bytes`] that [`transmit`](Self::transmit)
+  /// lent were written.
+  pub fn handle_transmitted(&mut self, now: Now, n: usize) {
+    self.turn(now, |connection| {
+      connection
+        .take_octets(|connection| n == 0 || connection.tx.advance(Advance::Bytes(n)).is_ok());
+    });
+  }
+
+  /// Reports that the first `n` octets of the [`Transmit::Splice`] that
+  /// [`transmit`](Self::transmit) named were written.
+  ///
+  /// The file stays open until the report that its last octet was. A driver that finds it shorter
+  /// than it was said to be calls [`handle_download_ended`](Self::handle_download_ended) with an
+  /// error.
+  pub fn handle_spliced(&mut self, now: Now, n: u64) {
+    self.turn(now, |connection| {
+      connection.take_octets(|connection| {
+        if n == 0 {
+          return true;
+        }
+        let advanced = connection.tx.advance(Advance::Splice(n));
+        if advanced == Ok(true) {
+          connection.piece_written();
+        }
+        advanced.is_ok()
+      });
+    });
+  }
+
+  /// Reports the time alone. Due at every instant that [`poll_timeout`](Self::poll_timeout) names.
+  pub fn handle_timeout(&mut self, now: Now) {
+    self.turn(now, |_| {});
+  }
+
+  /// What to write next.
+  pub fn transmit(&self) -> Transmit<'_> {
+    self.tx.head()
+  }
+
+  /// When to call [`handle_timeout`](Self::handle_timeout), unless another call comes first.
+  ///
+  /// On a WebSocket the instant may have passed already. One
+  /// [`handle_timeout`](Self::handle_timeout) at the clock's own time moves it on.
+  pub fn poll_timeout(&self) -> Option<Instant> {
+    match (self.timers.next(), self.socket_timeout()) {
+      (Some(own), Some(socket)) => Some(own.min(socket)),
+      (own, socket) => own.or(socket),
+    }
+  }
+
+  /// The next thing the driver has to do for the connection.
+  pub fn poll_action(&mut self) -> Option<Action<A>> {
+    self.actions.pop_front()
+  }
+
+  /// The next notice, for logs and metrics.
+  pub fn poll_event(&mut self) -> Option<Event> {
+    self.events.pop_front()
+  }
+
+  /// What to do with the transport.
+  ///
+  /// The transport is over at [`Closed`](TransportState::Closed) and
+  /// [`Abort`](TransportState::Abort), and at
+  /// [`CloseAfterFlush`](TransportState::CloseAfterFlush) once [`transmit`](Self::transmit) is
+  /// empty. The connection can still have something to do then: see
+  /// [`is_finished`](Self::is_finished).
+  pub fn transport(&self) -> TransportState {
+    self.level
+  }
+
+  /// Moves the level forward to `level`. One that is not further leaves it where it is.
+  pub(crate) fn raise(&mut self, level: TransportState) {
+    if level.rank() > self.level.rank() {
+      self.level = level;
+      #[cfg(feature = "assert-contracts")]
+      self.records.reached(level);
+    }
+  }
+
+  /// Ends the transport and writes nothing more. An operation that runs ends with it, but for a
+  /// mutation that has begun.
+  pub(crate) fn cut(&mut self) {
+    self.cut_as(EndReason::Closed);
+  }
+
+  /// Takes a report of octets that crossed the transport. `report` applies it, and answers whether
+  /// it can be true.
+  ///
+  /// One that cannot be cuts the connection: from there on nobody knows what stands in the stream.
+  /// One that comes behind a cut is no mistake. The driver was writing when another call cut the
+  /// connection, and what it wrote is not queued any more.
+  fn take_octets(&mut self, report: impl FnOnce(&mut Self) -> bool) {
+    if matches!(self.level, TransportState::Closed | TransportState::Abort) {
+      return;
+    }
+    let holds = report(self);
+    if !self.taken(holds) {
+      self.cut();
+    }
+  }
+
+  /// Takes what a driver reported, or refuses it when it cannot be true.
+  pub(crate) fn taken(&mut self, holds: bool) -> bool {
+    #[cfg(feature = "assert-contracts")]
+    assert!(
+      holds,
+      "the driver reported what the connection never offered"
+    );
+    if !holds {
+      self.events.push_back(Event::Stale {
+        what: StaleKind::Contract,
+      });
+    }
+    holds
+  }
+
+  /// Passes on whether `holds`, which only a defect of this crate makes false. The connection is
+  /// then cut, since nobody can say what the client would read.
+  pub(crate) fn sound(&mut self, holds: bool) -> bool {
+    #[cfg(feature = "assert-contracts")]
+    assert!(holds, "the connection broke a rule of its own");
+    if !holds {
+      self.cut();
+    }
+    holds
+  }
+
+  /// Queues what `write` writes as one item, and answers whether it did.
+  pub(crate) fn queue(
+    &mut self,
+    write: impl FnOnce(&mut Self) -> Result<(), RespondError>,
+  ) -> bool {
+    #[cfg(feature = "assert-contracts")]
+    let before = self.tx.queued();
+    let written = write(self).is_ok();
+    #[cfg(feature = "assert-contracts")]
+    self.records.item(self.tx.queued().saturating_sub(before));
+    self.sound(written)
+  }
+}
+
+/// An HTTP exchange runs one operation at a time. A WebSocket admits what its principal's class
+/// allows once the principal is known.
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+const ONE_OPERATION: SessionLimits = SessionLimits::new(1);
+
+#[cfg(all(test, feature = "std"))]
+mod tests;
