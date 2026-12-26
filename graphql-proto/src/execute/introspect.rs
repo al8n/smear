@@ -600,6 +600,9 @@ where
     let Some(item) = self.slots[slot as usize].ty.nullable().list_item() else {
       return self.settle(slot, Answer::Null, pending);
     };
+    if self.refuse_if_rollback_exhausted(slot) {
+      return;
+    }
     self.slots[slot as usize].state = State::List;
     let mark = self.mark(slot);
     let queued = *pending;
@@ -664,6 +667,9 @@ where
     let Some(words) = schema.possible_objects(id) else {
       return self.settle(slot, Answer::Null, pending);
     };
+    if self.refuse_if_rollback_exhausted(slot) {
+      return;
+    }
     let objects = schema.object_types();
     self.slots[slot as usize].state = State::List;
     let mark = self.mark(slot);
