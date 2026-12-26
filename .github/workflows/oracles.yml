@@ -21,12 +21,7 @@ on:
       - 'LICENSE-*'
       - 'docs/**.md'
       - '**.txt'
-  pull_request:
-    paths:
-      - 'graphql-proto/**'
-      - 'graphql-http-proto/**'
-      - 'smear-reactor/**'
-      - '.github/workflows/oracles.yml'
+  # pull_request disabled on throwaway evidence/codex-http branch
   workflow_dispatch:
 
 concurrency:

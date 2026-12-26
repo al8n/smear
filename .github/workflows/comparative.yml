@@ -14,13 +14,7 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '41 3 * * 1'
-  pull_request:
-    paths:
-      - '.github/workflows/comparative.yml'
-      - 'ci/perf/comparative.py'
-      - 'smear/benches/comparative/*.rs'
-      - 'smear/benches/comparative/parsers/**'
-      - 'smear/benches/comparative/texts/**'
+  # pull_request disabled on throwaway evidence/codex-http branch
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

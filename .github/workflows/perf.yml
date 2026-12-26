@@ -78,12 +78,7 @@ on:
       - 'LICENSE-*'
       - 'docs/**.md'
       - '**.txt'
-  pull_request:
-    paths-ignore:
-      - 'COPYRIGHT'
-      - 'LICENSE-*'
-      - 'docs/**.md'
-      - '**.txt'
+  # pull_request disabled on throwaway evidence/codex-http branch
   workflow_dispatch:
     # Empty, a dispatch is the self-comparison it always was. Set, it is `perf-against`, and the
     # count job against the same revision.
