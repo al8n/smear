@@ -22,15 +22,16 @@ use super::reactor::Uploads;
 const SDL: &str = "scalar Upload \
                    type Query { hello: String slow: String users(n: Int!): [User] whoami: String \
                      pair: Pair panics: String explodes: String drop_panics: String \
-                     poll_and_drop_panics: String \
+                     poll_and_drop_panics: String pending_drop_panics: String \
                      take(file: Upload!): String \
                      upload(file: Upload!): String all(files: [Upload!]!): String } \
-                   type Pair { slow: String must: String! } \
+                   type Pair { slow: String must: String! pending_drop_panics: String } \
                    type Mutation { write(v: Int): Int upload(file: Upload!): String \
                      explodes: String login: String } \
                    type Subscription { ticks: Int shut: Int late: Int breaks: Int pends: Int \
                      bursts: Int drop_panics: Int poll_and_drop_panics: Int \
-                     output_and_drop_panics: Int } \
+                     output_and_drop_panics: Int stream_drop_panics: Int \
+                     pending_drop_panics: Int } \
                    type User { id: Int }";
 
 /// Enough for a hundred thousand users.
