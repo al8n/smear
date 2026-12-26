@@ -172,6 +172,13 @@ where
   /// turn by [`Limits::max_response_slots`] like the slab it is a fact about. `Response::depth`
   /// says the same thing to a caller.
   pub(super) max_depth: u32,
+  /// Positions this operation has truncated away through [`restore`](Self::restore).
+  ///
+  /// Never lowered while an operation runs and cleared by [`reset`](Self::reset). Once this passes
+  /// [`Limits::max_response_slots`], further list completions and object expansions are refused on
+  /// entry with `ResponseSlots`, keeping total positions built within about three times the
+  /// ceiling.
+  pub(super) given_back: u64,
   pub(super) meta: Vec<Meta<'h, S, H::Store>>,
   pub(super) merged: Vec<<H::Store as Store<'h>>::Stored<Field<S>>>,
   pub(super) locations: Vec<SimpleSpan>,
@@ -380,6 +387,7 @@ where
         query_root,
         slots: Vec::new(),
         max_depth: 0,
+        given_back: 0,
         meta: Vec::new(),
         merged: Vec::new(),
         locations: Vec::new(),

@@ -839,6 +839,12 @@ impl Limits {
   /// response large*: the position that happens to cross the line is blamed, and a driver reading
   /// the path should treat it as the point of exhaustion rather than the cause.
   ///
+  /// Positions truncated by an earlier rollback still count against the operation's rollback
+  /// allowance: once an operation has given back more than `max_response_slots` positions, further
+  /// lists and object expansions are refused on entry with the same `ResponseSlots` budget error,
+  /// so no more than about three times this many positions are built. Once more than a whole
+  /// ceiling has been given back, a later sibling may be refused even though it would fit.
+  ///
   /// It also makes the two *position* narrowings exact: a slot index and a list index are both
   /// `u32`, and `u32::MAX` is the tree's "no such slot" sentinel, so because a position is only
   /// created while the count is strictly below this ceiling, the largest index reachable is
@@ -3696,6 +3702,15 @@ where
         self.fail(slot, Raw::NotAList(FieldCoordinate { parent, field }));
         return;
       };
+      if self.refuse_if_rollback_exhausted(slot) {
+        return;
+      }
+      // Only lists whose elements can themselves enter a list or expand an object can trigger
+      // `restore` inside the loop below. Computing this once outside the loop keeps scalar lists
+      // free of any per-element rollback check.
+      let schema = H::get(holder.schema(TOKEN), TOKEN);
+      let can_rollback =
+        item.nullable().list_item().is_some() || !schema.type_def(item.base_id()).kind().is_leaf();
       self.slots[slot as usize].state = State::List;
       // Elements are appended one at a time and a later one can be refused, so the arm is a branch
       // that fails after allocating. Without the rollback an over-budget list nulls itself and goes
@@ -3717,16 +3732,7 @@ where
           // about to be nulled with the list, so `data` is unchanged; what changes is that their
           // positions stop being charged against whatever the driver resolves next.
           self.restore(slot, mark);
-          let (parent, field) = self.owner(slot);
-          let limit = self.limits.max_response_slots.get();
-          self.fail(
-            slot,
-            Raw::ResponseBudget(FieldBudget {
-              parent,
-              field,
-              limit,
-            }),
-          );
+          self.fail_response_budget(slot);
           return;
         };
         let element = ctx.list_item(&value, index);
@@ -3735,6 +3741,11 @@ where
         // point completing the rest of it.
         if self.slots[slot as usize].discarded {
           break;
+        }
+        if can_rollback && self.rollback_exhausted() {
+          self.restore(slot, mark);
+          self.fail_response_budget(slot);
+          return;
         }
       }
       return;
@@ -3930,6 +3941,15 @@ where
     )
   }
 
+  #[inline]
+  fn begin_expand(&mut self, slot: u32) -> Option<(TypeId, Option<Entity>)> {
+    let target = self.expand_target(slot)?;
+    if self.refuse_if_rollback_exhausted(slot) {
+      return None;
+    }
+    Some(target)
+  }
+
   /// Draft §6.3 over one already-loaded selection set, without staging through `scratch_sets`.
   fn expand_set<'r>(
     &mut self,
@@ -3942,7 +3962,7 @@ where
   where
     'h: 'r,
   {
-    let Some((object_type, meta_object)) = self.expand_target(slot) else {
+    let Some((object_type, meta_object)) = self.begin_expand(slot) else {
       return 0;
     };
     let mark = self.mark(slot);
@@ -3985,7 +4005,7 @@ where
   where
     'h: 'r,
   {
-    let Some((object_type, meta_object)) = self.expand_target(slot) else {
+    let Some((object_type, meta_object)) = self.begin_expand(slot) else {
       return 0;
     };
     if run.len == 0 {
@@ -4048,7 +4068,8 @@ where
   where
     'h: 'r,
   {
-    let Some((object_type, meta_object)) = self.expand_target(slot) else {
+    let Some((object_type, meta_object)) = self.begin_expand(slot) else {
+      self.scratch_sets.clear();
       return 0;
     };
     if self.scratch_sets.is_empty() {
@@ -5124,6 +5145,7 @@ where
     // is no longer in the tree, which is this rule's own "nothing kept may make a second operation
     // cheaper than the first" read in the direction where the cost is memory rather than admission.
     self.max_depth = 0;
+    self.given_back = 0;
     self.meta.clear();
     self.merged.clear();
     self.locations.clear();
@@ -5310,6 +5332,39 @@ where
     self.push_child_with_meta(parent, key, ty, state, inherited)
   }
 
+  /// Returns whether positions truncated by [`restore`](Self::restore) have exceeded
+  /// [`Limits::max_response_slots`].
+  #[inline]
+  fn rollback_exhausted(&self) -> bool {
+    self.given_back > u64::from(self.limits.max_response_slots.get())
+  }
+
+  /// Fails `slot` with `ResponseSlots` when cumulative rollbacks have exceeded
+  /// [`Limits::max_response_slots`], returning `true` when refused.
+  #[inline]
+  fn refuse_if_rollback_exhausted(&mut self, slot: u32) -> bool {
+    if !self.rollback_exhausted() {
+      return false;
+    }
+    self.fail_response_budget(slot);
+    true
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn fail_response_budget(&mut self, slot: u32) {
+    let (parent, field) = self.owner(slot);
+    let limit = self.limits.max_response_slots.get();
+    self.fail(
+      slot,
+      Raw::ResponseBudget(FieldBudget {
+        parent,
+        field,
+        limit,
+      }),
+    );
+  }
+
   #[inline]
   fn push_child_with_meta(
     &mut self,
@@ -5389,6 +5444,10 @@ where
     );
     self.errors.truncate(mark.errors);
     self.error_extensions.truncate(mark.error_extensions);
+    let truncated = self.slots.len().saturating_sub(mark.slots);
+    self.given_back = self
+      .given_back
+      .saturating_add(u64::try_from(truncated).unwrap_or(u64::MAX));
     self.slots.truncate(mark.slots);
     self.meta.truncate(mark.meta);
     self.merged.truncate(mark.merged);

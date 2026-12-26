@@ -598,6 +598,9 @@ where
   /// Synchronous [`Resolution::Value`] and [`Resolution::Error`] outcomes are applied immediately,
   /// and any discarded sibling requests are drained into [`SessionAction::Abandon`]. Returns the
   /// total number of resolver calls (`field` plus `source`) made in this turn.
+  ///
+  /// When a panic comes out of `poll_resolve` and the caller catches it, [`cancel`](Self::cancel)
+  /// the operation; nothing else is promised.
   pub fn poll_resolve(
     &mut self,
     resolver: &mut impl Resolve<'static, S, Sp, C, Owned<S>>,
@@ -989,6 +992,11 @@ where
             }
             None => None,
           };
+          if let Some((_, Resolution::Pending)) = &outcome {
+            // Record the pending round obligation before `drain_abandoned` settles any parked
+            // parent value whose destructor may unwind.
+            active.owes_round = true;
+          }
           self.drain_abandoned(op);
           let Some((req_id, res)) = outcome else {
             break;
@@ -1009,11 +1017,7 @@ where
               }
               self.drain_abandoned(op);
             }
-            Resolution::Pending => {
-              if let SlotState::Open(active) = &mut self.ops[idx] {
-                active.owes_round = true;
-              }
-            }
+            Resolution::Pending => {}
           }
         }
         OpState::AwaitingSourceOpen | OpState::Completing | OpState::PendingFailed { .. } => break,

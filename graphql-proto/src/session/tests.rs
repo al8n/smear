@@ -4935,3 +4935,171 @@ fn every_round_is_whole_and_ends() {
     assert!(rounds > 0 && abandoned > 0, "the walk met too little");
   }
 }
+
+/// After catching a panic out of `poll_resolve`, cancelling the operation emits `Ended` and frees
+/// both its slot and its key for reuse.
+#[test]
+fn cancel_after_poll_resolve_unwind_emits_ended_and_frees_slot_and_key() {
+  use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+  };
+
+  #[derive(Clone, Debug)]
+  enum DropVal {
+    Root { _guard: Arc<PanicOnceOnDrop> },
+    Null,
+  }
+
+  #[derive(Debug)]
+  struct PanicOnceOnDrop {
+    armed: AtomicBool,
+    dropped: AtomicUsize,
+  }
+
+  impl Drop for PanicOnceOnDrop {
+    fn drop(&mut self) {
+      self.dropped.fetch_add(1, Ordering::SeqCst);
+      if self.armed.swap(false, Ordering::SeqCst) {
+        panic!("root value destructor panicked once");
+      }
+    }
+  }
+
+  #[derive(Default)]
+  struct DropSpace;
+
+  impl Build for DropSpace {
+    type Value = DropVal;
+
+    fn null(&mut self) -> DropVal {
+      DropVal::Null
+    }
+    fn int(&mut self, _: i32) -> DropVal {
+      DropVal::Null
+    }
+    fn float(&mut self, _: f64) -> DropVal {
+      DropVal::Null
+    }
+    fn string(&mut self, _: &str) -> DropVal {
+      DropVal::Null
+    }
+    fn boolean(&mut self, _: bool) -> DropVal {
+      DropVal::Null
+    }
+    fn enum_value(&mut self, _: &str) -> DropVal {
+      DropVal::Null
+    }
+    fn list(&mut self, _: Vec<DropVal>) -> DropVal {
+      DropVal::Null
+    }
+    fn object(&mut self, _: Vec<(&str, DropVal)>) -> DropVal {
+      DropVal::Null
+    }
+    fn custom_scalar(&mut self, _: &str, _: &impl Input) -> Result<DropVal, Refusal> {
+      Ok(DropVal::Null)
+    }
+    fn custom_scalar_literal(&mut self, _: &str, _: &impl Literal) -> Result<DropVal, Refusal> {
+      Ok(DropVal::Null)
+    }
+  }
+
+  impl Space for DropSpace {
+    fn is_null(&self, value: &DropVal) -> bool {
+      matches!(value, DropVal::Null)
+    }
+    fn as_bool(&self, _: &DropVal) -> Option<bool> {
+      None
+    }
+    fn as_str<'a>(&'a self, _: &'a DropVal) -> Option<&'a str> {
+      None
+    }
+    fn list_len(&self, _: &DropVal) -> Option<usize> {
+      None
+    }
+    fn list_item(&mut self, _: &DropVal, _: usize) -> DropVal {
+      DropVal::Null
+    }
+    fn type_name<'a>(&'a self, _: &'a DropVal) -> Option<&'a str> {
+      None
+    }
+    fn coerce_leaf(&mut self, value: DropVal, _: Leaf<'_>) -> Option<DropVal> {
+      Some(value)
+    }
+  }
+
+  struct DeferResolver {
+    saved: Vec<ResolveToken>,
+  }
+
+  impl Resolve<'static, &'static str, DropSpace, (), Owned<&'static str>> for DeferResolver {
+    fn field(
+      &mut self,
+      cx: &mut FieldCx<'_, &'static str, DropSpace, ()>,
+      _: &FieldRequest<'_, 'static, &'static str, DropVal, Owned<&'static str>>,
+    ) -> Resolution<DropVal> {
+      self.saved.push(cx.token());
+      Resolution::Pending
+    }
+
+    fn source(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, DropSpace, ()>,
+      _: &SourceField<'_, 'static, &'static str, DropVal, Owned<&'static str>>,
+    ) -> Resolution<()> {
+      unreachable!("query operation has no subscription source")
+    }
+  }
+
+  let schema = build_schema("type Query { a: String }");
+  let holder = build_holder(&schema, "{ a }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
+
+  let mut session: Session<&'static str, DropSpace, ()> = Session::new(SessionLimits::new(1));
+  let op = session.reserve(Some(b"op-1")).expect("reserve op");
+
+  let root = DropVal::Root {
+    _guard: Arc::new(PanicOnceOnDrop {
+      armed: AtomicBool::new(true),
+      dropped: AtomicUsize::new(0),
+    }),
+  };
+
+  let req = OpRequest::new(
+    holder,
+    None,
+    &vars_root,
+    DropSpace,
+    root,
+    (),
+    OperationKinds::QUERY,
+    None,
+    Limits::default(),
+  );
+  session.open(op, req).expect("open op");
+
+  let mut resolver = DeferResolver { saved: Vec::new() };
+  let first_poll = catch_unwind(AssertUnwindSafe(|| session.poll_resolve(&mut resolver, 4)));
+  assert!(
+    first_poll.is_err(),
+    "root destructor should panic once during poll_resolve"
+  );
+  assert_eq!(resolver.saved.len(), 1, "field `a` was deferred");
+
+  session.cancel(op);
+  let mut actions = Vec::new();
+  while let Some(action) = session.poll_action() {
+    actions.push(action);
+  }
+  assert_eq!(actions, vec![SessionAction::Ended(op)]);
+  assert_eq!(session.live(), 0);
+  assert!(!session.has_ready_work());
+  assert!(!session.has_ready_output());
+
+  let reused = session
+    .reserve(Some(b"op-1"))
+    .expect("slot and key must both be free after cancel");
+  assert_eq!(reused.index(), op.index());
+  assert_ne!(reused, op);
+}

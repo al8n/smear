@@ -488,14 +488,7 @@ where
         );
       }
       (b"possibleTypes", TypeKind::Interface) => {
-        // The bitset is scanned word by word whatever it holds, so its width is paid before the
-        // scan; each object it yields is then paid as a member like any other list's.
-        if !self.visits.take(schema.possible_words()) {
-          return self.refuse_read(slot);
-        }
-        return self.list(slot, pending, schema.possible_object_ids(id), |object| {
-          Some(Element::Object(Entity::Type(TypeRef::named(object))))
-        });
+        return self.possible_types_list(slot, pending, schema, id);
       }
       (b"enumValues", TypeKind::Enum) => {
         let meta = schema.enum_value_meta_of(id);
@@ -607,6 +600,9 @@ where
     let Some(item) = self.slots[slot as usize].ty.nullable().list_item() else {
       return self.settle(slot, Answer::Null, pending);
     };
+    if self.refuse_if_rollback_exhausted(slot) {
+      return;
+    }
     self.slots[slot as usize].state = State::List;
     let mark = self.mark(slot);
     let queued = *pending;
@@ -655,6 +651,86 @@ where
         self.defer(pending, child);
       }
       index += 1;
+    }
+  }
+
+  /// Answers an interface's `__Type.possibleTypes` from its possible-object bitset.
+  ///
+  /// Each bitset word is charged one visit when entered, before reading its bits, and each set bit
+  /// is charged one visit as a list member. Charging per word rather than upfront ensures an early
+  /// refusal (such as `max_response_slots` on a member in an early word) does not spend visits on
+  /// trailing words that are never read.
+  fn possible_types_list(&mut self, slot: u32, pending: &mut Pending, schema: &Schema, id: TypeId) {
+    let Some(item) = self.slots[slot as usize].ty.nullable().list_item() else {
+      return self.settle(slot, Answer::Null, pending);
+    };
+    let Some(words) = schema.possible_objects(id) else {
+      return self.settle(slot, Answer::Null, pending);
+    };
+    if self.refuse_if_rollback_exhausted(slot) {
+      return;
+    }
+    let objects = schema.object_types();
+    self.slots[slot as usize].state = State::List;
+    let mark = self.mark(slot);
+    let queued = *pending;
+    let mut index = 0u32;
+    for (word_idx, &word_bits) in words.iter().enumerate() {
+      if !self.visits.take(1) {
+        let (parent, field) = self.owner(slot);
+        let limit = self.visits.limit();
+        return self.unwind(
+          slot,
+          mark,
+          pending,
+          queued,
+          Raw::IntrospectionBudget(FieldBudget {
+            parent,
+            field,
+            limit,
+          }),
+        );
+      }
+      let base = word_idx * 64;
+      let mut bits = word_bits;
+      while bits != 0 {
+        let bit = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        if !self.visits.take(1) {
+          let (parent, field) = self.owner(slot);
+          let limit = self.visits.limit();
+          return self.unwind(
+            slot,
+            mark,
+            pending,
+            queued,
+            Raw::IntrospectionBudget(FieldBudget {
+              parent,
+              field,
+              limit,
+            }),
+          );
+        }
+        let object = objects[base + bit];
+        let state = State::MetaObject(Entity::Type(TypeRef::named(object)));
+        let Some(child) = self.push_child(slot, Key::Index(index), item, state) else {
+          let (parent, field) = self.owner(slot);
+          let limit = self.limits.max_response_slots.get();
+          return self.unwind(
+            slot,
+            mark,
+            pending,
+            queued,
+            Raw::ResponseBudget(FieldBudget {
+              parent,
+              field,
+              limit,
+            }),
+          );
+        };
+        self.defer(pending, child);
+        index += 1;
+      }
     }
   }
 

@@ -36,6 +36,9 @@ pub(crate) enum Auth {
   /// When the row says so, by the credential.
   Held,
   Panics,
+  DropPanics,
+  PollAndDropPanics,
+  PayloadPanics,
   /// After its own ticket was revoked.
   Revokes(Revoker),
 }
@@ -326,6 +329,126 @@ async fn panics<T>(text: &'static str) -> T {
   panic!("{text}")
 }
 
+/// A future that resolves to `value` on its first poll and panics when dropped afterward.
+struct DropPanics<T> {
+  value: Option<T>,
+  poll_text: Option<&'static str>,
+  drop_text: &'static str,
+}
+
+impl<T: Unpin> Future for DropPanics<T> {
+  type Output = T;
+
+  fn poll(
+    mut self: core::pin::Pin<&mut Self>,
+    _cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<Self::Output> {
+    if let Some(text) = self.poll_text {
+      panic!("{text}");
+    }
+    core::task::Poll::Ready(self.value.take().expect("polled once"))
+  }
+}
+
+impl<T> Drop for DropPanics<T> {
+  fn drop(&mut self) {
+    panic!("{}", self.drop_text);
+  }
+}
+
+/// A future that waits forever once polled and panics when dropped, recording the drop first.
+struct PendingDropPanics<T> {
+  office: Office,
+  key: String,
+  sender: Option<oneshot::Sender<TestValue>>,
+  _receiver: oneshot::Receiver<TestValue>,
+  drop_text: &'static str,
+  _output: core::marker::PhantomData<fn() -> T>,
+}
+
+impl<T> Future for PendingDropPanics<T> {
+  type Output = T;
+
+  fn poll(
+    self: core::pin::Pin<&mut Self>,
+    _cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<Self::Output> {
+    let this = self.get_mut();
+    if let Some(sender) = this.sender.take() {
+      this.office.book().waiting.insert(this.key.clone(), sender);
+    }
+    core::task::Poll::Pending
+  }
+}
+
+impl<T> Drop for PendingDropPanics<T> {
+  fn drop(&mut self) {
+    self.office.book().dropped.push(self.key.clone());
+    panic!("{}", self.drop_text);
+  }
+}
+
+/// A subscription stream that waits forever once polled and panics when dropped, recording the
+/// drop first.
+struct PendingPanickingStream {
+  office: Office,
+  key: String,
+  sender: Option<oneshot::Sender<TestValue>>,
+  _receiver: oneshot::Receiver<TestValue>,
+  drop_text: &'static str,
+}
+
+impl futures_util::Stream for PendingPanickingStream {
+  type Item = Result<TestValue, FieldError<TestValue>>;
+
+  fn poll_next(
+    self: core::pin::Pin<&mut Self>,
+    _cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<Option<Self::Item>> {
+    let this = self.get_mut();
+    if let Some(sender) = this.sender.take() {
+      this.office.book().waiting.insert(this.key.clone(), sender);
+    }
+    core::task::Poll::Pending
+  }
+}
+
+impl Drop for PendingPanickingStream {
+  fn drop(&mut self) {
+    self.office.book().dropped.push(self.key.clone());
+    panic!("{}", self.drop_text);
+  }
+}
+
+/// A subscription stream whose destructor panics when discarded.
+struct PanickingStream;
+
+impl futures_util::Stream for PanickingStream {
+  type Item = Result<TestValue, FieldError<TestValue>>;
+
+  fn poll_next(
+    self: core::pin::Pin<&mut Self>,
+    _cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<Option<Self::Item>> {
+    core::task::Poll::Ready(None)
+  }
+}
+
+impl Drop for PanickingStream {
+  fn drop(&mut self) {
+    panic!("a secret in stream drop");
+  }
+}
+
+/// A panic payload whose destructor also panics when dropped.
+struct PanickingPayload;
+
+impl Drop for PanickingPayload {
+  fn drop(&mut self) {
+    panic!("a secret in panic payload drop");
+  }
+}
+
 /// An error whose extensions say its number.
 fn error(message: &str) -> FieldError<TestValue> {
   let mut extensions = Extensions::new(&Limits::new());
@@ -369,6 +492,31 @@ impl AsyncHandler<TestApp> for Office {
       "must" => return Answer::Now(Err(FieldError::new("must"))),
       "panics" => return Answer::Later(Box::pin(panics("a secret"))),
       "explodes" => panic!("a field that panics in the call"),
+      "drop_panics" => {
+        return Answer::Later(Box::pin(DropPanics {
+          value: Some(Ok(TestValue::Text("ok".to_owned()))),
+          poll_text: None,
+          drop_text: "a secret in field drop",
+        }));
+      }
+      "poll_and_drop_panics" => {
+        return Answer::Later(Box::pin(DropPanics {
+          value: Some(Ok(TestValue::Text("ok".to_owned()))),
+          poll_text: Some("a secret in field poll"),
+          drop_text: "a secret in field drop",
+        }));
+      }
+      "pending_drop_panics" => {
+        let (sender, receiver) = oneshot::channel();
+        return Answer::Later(Box::pin(PendingDropPanics {
+          office: self.clone(),
+          key: field.path().to_string(),
+          sender: Some(sender),
+          _receiver: receiver,
+          drop_text: "a secret in cancelled field drop",
+          _output: core::marker::PhantomData,
+        }));
+      }
       _ => {
         let held = self.held(field.path().to_string());
         return Answer::Later(Box::pin(async { Ok(held.await) }));
@@ -386,6 +534,43 @@ impl AsyncHandler<TestApp> for Office {
       "shut" => SourceAnswer::Now(Err(error("shut"))),
       "late" => SourceAnswer::Later(Box::pin(async { Err(error("late")) })),
       "bursts" => panic!("a source that panics in the call"),
+      "drop_panics" => {
+        let stream: super::reactor::SourceStream<TestValue> =
+          Box::pin(iter([Ok(TestValue::Int(1))]));
+        SourceAnswer::Later(Box::pin(DropPanics {
+          value: Some(Ok(stream)),
+          poll_text: None,
+          drop_text: "a secret in source drop",
+        }))
+      }
+      "poll_and_drop_panics" => {
+        let stream: super::reactor::SourceStream<TestValue> =
+          Box::pin(iter([Ok(TestValue::Int(1))]));
+        SourceAnswer::Later(Box::pin(DropPanics {
+          value: Some(Ok(stream)),
+          poll_text: Some("a secret in source poll"),
+          drop_text: "a secret in source drop",
+        }))
+      }
+      "output_and_drop_panics" => {
+        let stream: super::reactor::SourceStream<TestValue> = Box::pin(PanickingStream);
+        SourceAnswer::Later(Box::pin(DropPanics {
+          value: Some(Ok(stream)),
+          poll_text: None,
+          drop_text: "a secret in source drop",
+        }))
+      }
+      "stream_drop_panics" => SourceAnswer::Now(Ok(Box::pin(PanickingStream))),
+      "pending_drop_panics" => {
+        let (sender, receiver) = oneshot::channel();
+        SourceAnswer::Now(Ok(Box::pin(PendingPanickingStream {
+          office: self.clone(),
+          key: "pending_drop_panics".to_owned(),
+          sender: Some(sender),
+          _receiver: receiver,
+          drop_text: "a secret in cancelled stream drop",
+        })))
+      }
       // One event, when the row says so.
       "pends" => {
         let held = self.held("pends".to_owned());
@@ -443,6 +628,19 @@ impl AsyncHandler<TestApp> for Office {
         })
       }
       Auth::Panics => Box::pin(panics("a question that panics")),
+      Auth::DropPanics => Box::pin(DropPanics {
+        value: Some(authorized),
+        poll_text: None,
+        drop_text: "a secret in auth drop",
+      }),
+      Auth::PollAndDropPanics => Box::pin(DropPanics {
+        value: Some(authorized),
+        poll_text: Some("a secret in auth poll"),
+        drop_text: "a secret in auth drop",
+      }),
+      Auth::PayloadPanics => Box::pin(core::future::poll_fn(|_| {
+        std::panic::panic_any(PanickingPayload)
+      })),
       Auth::Revokes(revoker) => Box::pin(async move {
         revoker.revoke(connection, ticket, "withdrawn");
         authorized
