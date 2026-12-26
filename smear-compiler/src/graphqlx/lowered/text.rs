@@ -90,6 +90,8 @@ pub(super) struct Work {
   pub(super) applications: u64,
   /// Name comparisons made while indexing and searching input object fields and enum values.
   pub(super) member_comparisons: u64,
+  /// Custom-scalar literals parsed while lowering defaults.
+  pub(super) literal_parses: u64,
 }
 
 /// What the first application of a directive says for one string argument.
@@ -133,7 +135,7 @@ pub(super) struct Writer<'l, 'a> {
   /// What is refused.
   pub(super) reports: Reports,
   /// The most octets it has.
-  max: usize,
+  pub(super) max: usize,
   /// The most simultaneously open brackets admitted when re-parsing a default literal.
   pub(super) max_nesting_depth: usize,
   /// What `@deprecated` says of each member that was asked, read once however many types have it.
@@ -183,6 +185,7 @@ pub(super) fn write_counted(
   let work = Work {
     applications: writer.work.applications,
     member_comparisons: writer.defaults.comparisons,
+    literal_parses: writer.defaults.literal_parses,
   };
   writer.reports.finish()?;
   Ok((

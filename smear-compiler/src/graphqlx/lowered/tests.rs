@@ -377,3 +377,63 @@ fn literal_default_honors_max_nesting_depth() {
     .expect("nesting ceiling of 3 admits `[[1]]`");
   assert!(lowered.sdl().contains("v: [[Int]] = [[1]]"));
 }
+
+/// Repeated converted objects referencing a shared custom-scalar literal parse that literal once
+/// per shared literal table row rather than once per emitted copy.
+#[test]
+fn converted_object_caches_shared_custom_scalar_literals() {
+  let pad = " ".repeat(16 * 1024);
+  let copies: Vec<&str> = core::iter::repeat_n("SEED", 64).collect();
+  let source = format!(
+    "scalar Json\n\
+     input Cell<T = f32> {{\n\
+       x: T = 16777217.0\n\
+       raw: Json = [{pad}1{pad}]\n\
+       tag: Int\n\
+     }}\n\
+     const SEED: Cell<f32> = {{ tag: 1 }}\n\
+     type Query {{\n\
+       many(items: [Cell<f64>!] = [{}]): Int\n\
+     }}\n",
+    copies.join(", ")
+  );
+  let (sdl, work) = lowered_work(&source);
+  assert_eq!(work.literal_parses, 1, "{work:?}");
+  let expected_entry = "{x: 16777216.0, raw: [1], tag: 1}";
+  assert_eq!(sdl.matches(expected_entry).count(), 64, "{sdl}");
+
+  // A shared unspellable custom-scalar literal is also refused cleanly across converted uses.
+  let bad = "\
+scalar Json
+input Cell<T = f32> {
+  x: T = 16777217.0
+  raw: Json = 1_000
+  tag: Int
+}
+const SEED: Cell<f32> = { tag: 1 }
+type Query {
+  first(a: Cell<f64> = SEED): Int
+  second(b: Cell<f64> = SEED): Int
+}
+";
+  let bad_analysis = analyzed(bad);
+  let reports = Lowering::new()
+    .lower(&bad_analysis)
+    .expect_err("GraphQLx underscore integer literal is refused for custom scalar");
+  assert!(reports.has_errors());
+  assert_eq!(
+    reports.iter().next().expect("one report").code(),
+    DiagnosticKind::UnsupportedInGraphql.code()
+  );
+
+  // Tight `max_text_bytes` rejects a literal whose rendered form cannot fit in the output budget.
+  let tight_analysis = analyzed(&source);
+  let tight_reports = Lowering::new()
+    .with_max_text_bytes(64)
+    .lower(&tight_analysis)
+    .expect_err("tight max_text_bytes refuses full schema");
+  assert_eq!(
+    tight_reports.iter().next().expect("one report").code(),
+    DiagnosticKind::ResourceLimit.code()
+  );
+}
