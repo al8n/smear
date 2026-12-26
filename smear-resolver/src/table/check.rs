@@ -289,6 +289,22 @@ struct Walk<'w, K: Kind> {
 
 impl<K: Kind> Walk<'_, K> {
   fn members(&mut self, at: &str, what: &str, ours: &[Member<K>], served: &[ServedInput]) {
+    let mut seen = BTreeSet::new();
+    let mut doubled = BTreeSet::new();
+    let mut unknown = Vec::new();
+    for member in ours {
+      if !seen.insert(member.name) {
+        if doubled.insert(member.name) {
+          self
+            .wrong
+            .push(format!("`{at}` reads the {what} `{}` twice", member.name));
+        }
+        continue;
+      }
+      if !served.iter().any(|one| *one.name == *member.name) {
+        unknown.push(member.name);
+      }
+    }
     for one in served {
       let Some(ours) = ours.iter().find(|ours| *ours.name == *one.name) else {
         self
@@ -306,12 +322,11 @@ impl<K: Kind> Walk<'_, K> {
       }
       self.shape(&one.ty, (ours.shape)());
     }
-    let unknown = ours
-      .iter()
-      .filter(|ours| !served.iter().any(|one| *one.name == *ours.name));
-    self
-      .wrong
-      .extend(unknown.map(|ours| format!("`{at}` has no {what} `{}`", ours.name)));
+    self.wrong.extend(
+      unknown
+        .into_iter()
+        .map(|name| format!("`{at}` has no {what} `{name}`")),
+    );
   }
 
   fn shape(&mut self, ty: &ServedType, ours: crate::Shape<K>) {

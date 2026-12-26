@@ -1683,6 +1683,116 @@ fn two_types_of_one_name_are_two() {
   );
 }
 
+#[test]
+fn a_name_read_twice_is_refused_for_arguments_and_input_fields() {
+  // Via `arguments!` with two incompatible types on the same name.
+  struct DoubledArgs {
+    n: i32,
+    flag: bool,
+  }
+  arguments!(DoubledArgs { n: "n", flag: "n" });
+  let via_args = now(|_: &Shop, _: &Root, args: &DoubledArgs, _| {
+    Ok::<_, Failure>(if args.flag { args.n } else { 0 })
+  });
+  let wrong = [object("Query", [("count", via_args)])]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&served("root Query { count(n: Int!): Int! }"))
+    .unwrap_err();
+  assert_eq!(
+    wrong.to_string(),
+    "`Query.count` reads the argument `n` twice"
+  );
+
+  // Via `input!` with two fields on the same input-object name.
+  struct DoubledInput {
+    a: i32,
+    b: bool,
+  }
+  input!(DoubledInput = "Filter" { a: "n", b: "n" });
+  struct WithFilter {
+    filter: DoubledInput,
+  }
+  arguments!(WithFilter { filter: "filter" });
+  let via_input = now(|_: &Shop, _: &Root, args: &WithFilter, _| {
+    Ok::<_, Failure>(if args.filter.b { args.filter.a } else { 0 })
+  });
+  let wrong = [object("Query", [("count", via_input)])]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&served(
+      "root Query { count(filter: Filter!): Int! }
+       input Filter { n: Int! }",
+    ))
+    .unwrap_err();
+  assert_eq!(wrong.to_string(), "`Filter` reads the field `n` twice");
+
+  // Via hand-written `Arguments::describe` (same type repeated, plus repeated unknown name).
+  struct HandArgs;
+  impl<K: Kind> crate::Arguments<K> for HandArgs {
+    fn describe() -> Vec<crate::Member<K>> {
+      vec![
+        crate::Member::of::<i32>("n"),
+        crate::Member::of::<i32>("n"),
+        crate::Member::of::<i32>("ghost"),
+        crate::Member::of::<i32>("ghost"),
+        crate::Member::of::<i32>("ghost"),
+      ]
+    }
+
+    fn read(_: &Fields<K>) -> Result<Self, Failure> {
+      Ok(Self)
+    }
+  }
+  let via_hand_args = now(|_: &Shop, _: &Root, _: &HandArgs, _| Ok::<_, Failure>(1_i32));
+  let wrong = [object("Query", [("count", via_hand_args)])]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&served("root Query { count(n: Int!): Int! }"))
+    .unwrap_err();
+  assert_eq!(
+    wrong.iter().collect::<Vec<_>>(),
+    [
+      "`Query.count` reads the argument `n` twice",
+      "`Query.count` reads the argument `ghost` twice",
+      "`Query.count` has no argument `ghost`",
+    ]
+  );
+
+  // Via hand-written `Shape::object`.
+  struct HandInput;
+  impl<K: Kind> Input<K> for HandInput {
+    fn describe() -> Type {
+      Type::Named("Filter")
+    }
+
+    fn read(_: &Written<K>) -> Result<Self, Failure> {
+      Ok(Self)
+    }
+
+    fn shape() -> crate::Shape<K> {
+      crate::Shape::object::<Self>([crate::Member::of::<i32>("n"), crate::Member::of::<i32>("n")])
+    }
+  }
+  struct WithHandInput {
+    filter: HandInput,
+  }
+  arguments!(WithHandInput { filter: "filter" });
+  let via_hand_input = now(|_: &Shop, _: &Root, args: &WithHandInput, _| {
+    let HandInput = args.filter;
+    Ok::<_, Failure>(1_i32)
+  });
+  let wrong = [object("Query", [("count", via_hand_input)])]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&served(
+      "root Query { count(filter: Filter!): Int! }
+       input Filter { n: Int! }",
+    ))
+    .unwrap_err();
+  assert_eq!(wrong.to_string(), "`Filter` reads the field `n` twice");
+}
+
 /// Which Rust types may answer, and may read, a type of the schema.
 #[test]
 fn what_fits_what() {
