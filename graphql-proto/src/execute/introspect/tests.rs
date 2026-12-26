@@ -110,3 +110,131 @@ fn a_name_is_charged_a_pass_per_walk() {
     );
   }
 }
+
+/// An interface's `possibleTypes` charges each bitset word when entered rather than upfront, so a
+/// slot refusal on an early implementor does not spend visits on unread trailing words and starve a
+/// sibling field.
+#[test]
+fn possible_types_refusal_does_not_spend_visits_on_unread_words() {
+  use core::{fmt::Write as _, num::NonZeroU32};
+
+  use smear_parser::graphql::{ast::ExecutableDocument, syntactic::executable_document};
+
+  use crate::{
+    Executor, Kind, Leaf, Limits, Node, Resource, Segment, Values,
+    json::{Json, write_response_with},
+  };
+
+  struct EmptySpace;
+
+  impl Values for EmptySpace {
+    type Value = ();
+
+    fn is_null(&self, _: &()) -> bool {
+      false
+    }
+
+    fn as_bool(&self, _: &()) -> Option<bool> {
+      None
+    }
+
+    fn as_str<'a>(&'a self, _: &'a ()) -> Option<&'a str> {
+      None
+    }
+
+    fn list_len(&self, _: &()) -> Option<usize> {
+      None
+    }
+
+    fn list_item(&mut self, _: &(), _: usize) {}
+
+    fn type_name<'a>(&'a self, _: &'a ()) -> Option<&'a str> {
+      None
+    }
+
+    fn coerce_leaf(&mut self, (): (), _: Leaf<'_>) -> Option<()> {
+      Some(())
+    }
+
+    fn variable(&mut self, _: &str) -> Option<()> {
+      None
+    }
+  }
+
+  let mut sdl = String::from(
+    "interface I { x: Int @deprecated }\n\
+     type A implements I { x: Int @deprecated }\n\
+     type Query { i: I }\n",
+  );
+  for i in 0..260 {
+    let _ = writeln!(sdl, "type F{i} {{ x: Int }}");
+  }
+  let schema_doc = Parser::with_parser::<
+    GraphqlLexer<'_, str>,
+    TypeSystemDocument<&str>,
+    GraphqlErrors<&str>,
+    _,
+    GraphQL,
+  >(type_system_document)
+  .parse_str(&sdl)
+  .expect("fixture SDL parses");
+  let schema = Schema::build(&schema_doc).expect("fixture SDL builds");
+
+  let query = r#"{ t: __type(name: "I") { t: possibleTypes { name } fields { name } } }"#;
+  let document = Parser::with_parser::<
+    GraphqlLexer<'_, str>,
+    ExecutableDocument<&str>,
+    GraphqlErrors<&str>,
+    _,
+    GraphQL,
+  >(executable_document)
+  .parse_str(query)
+  .expect("fixture query parses");
+
+  let limits = Limits::new()
+    .with_max_response_slots(NonZeroU32::new(4).unwrap())
+    .with_max_selection_visits(NonZeroU32::new(24).unwrap());
+
+  let mut space = EmptySpace;
+  let mut executor = Executor::with_limits(&schema, &document, limits);
+  executor
+    .start(&mut space, None, ())
+    .expect("introspection query starts");
+  assert!(executor.poll_resolve(&mut space).is_none());
+
+  let response = executor.poll_response().expect("response is ready");
+  let errors: Vec<_> = response.errors().collect();
+  assert_eq!(errors.len(), 1, "expected only the ResponseSlots error");
+  assert_eq!(errors[0].kind(), Kind::ExecutorBudget);
+  assert_eq!(errors[0].resource(), Some(Resource::ResponseSlots));
+
+  let fields_is_empty_list = match response.data() {
+    Node::Object(mut root) => match root.next() {
+      Some((_, Node::Object(mut ty))) => ty.any(|(k, v)| {
+        if k != Segment::Field("fields") {
+          return false;
+        }
+        match v {
+          Node::List(mut items) => items.next().is_none(),
+          _ => false,
+        }
+      }),
+      _ => false,
+    },
+    _ => false,
+  };
+  assert!(
+    fields_is_empty_list,
+    "sibling `fields` should resolve to []"
+  );
+
+  let mut rendered = String::new();
+  write_response_with(&mut rendered, &response, query, |(), json: &mut Json<_>| {
+    json.null()
+  })
+  .expect("response renders to JSON");
+  assert!(
+    rendered.ends_with(r#","data":{"t":{"t":null,"fields":[]}}}"#),
+    "unexpected rendered JSON: {rendered}"
+  );
+}
