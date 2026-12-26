@@ -11,8 +11,8 @@ use smear_compiler::graphqlx::{Limits, Lowering, Member, Options};
 use tokora::diagnostic::{Diagnose, Severity};
 
 use super::{
-  Failed, Schema, counted, on_stack, out_dir_for, print_lines, render, store, warning_blocks,
-  warning_lines,
+  Failed, Schema, cargo_warnings, counted, on_stack, out_dir_for, print_lines, render, store,
+  warning_blocks, warning_lines,
 };
 use crate::Generator;
 
@@ -200,14 +200,27 @@ where
   };
 
   let mut blocks = render::blocks(&diagnostics, &texts, model);
-  let lines = warning_lines(&diagnostics, &blocks);
-  let warnings = warning_blocks(&diagnostics, &blocks);
+  let mut lines = warning_lines(&diagnostics, &blocks);
+  let mut warnings = warning_blocks(&diagnostics, &blocks);
   match sdl {
-    Some(sdl) => BuiltGraphql {
-      lines,
-      warnings,
-      sdl: Ok(sdl),
-    },
+    Some(sdl) => {
+      if diagnostics.truncated() {
+        let package = model.package(model.root_package()).name();
+        let notice = format!(
+          "warning: some diagnostics of lowering the package `{package}` to GraphQL are not \
+           shown: the diagnostic ceiling, `Limits::max_diagnostics`, is {}\n  = help: raise \
+           `Limits::max_diagnostics` and build again to see every diagnostic\n",
+          limits.max_diagnostics(),
+        );
+        lines.extend(cargo_warnings(&notice));
+        warnings.push(notice);
+      }
+      BuiltGraphql {
+        lines,
+        warnings,
+        sdl: Ok(sdl),
+      }
+    }
     None => {
       if diagnostics.truncated() {
         let kept = diagnostics
