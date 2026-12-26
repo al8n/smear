@@ -1696,3 +1696,23 @@ fn gitlabs_schema_makes_the_values_the_doc_says() {
   assert_eq!(count, 1547);
   assert!(count < Limits::new().max_values(), "{count}");
 }
+
+/// A decimal integer whose quadratic conversion cost exceeds `u32::MAX` must still stop with
+/// `resource-limit` even when `Limits::max_value_steps` is set to `u32::MAX`.
+#[test]
+fn decimal_conversion_cost_past_u32_max_stops_with_resource_limit() {
+  // Smallest digit count whose cost `ceil(d / 9) * (d * 3322 / 32000 + 2)` passes `u32::MAX`:
+  // `67_801 * 63_349 = 4_295_125_549 > 4_294_967_295`.
+  const DIGITS: usize = 610_207;
+  let literal = "9".repeat(DIGITS);
+  let text = format!("type Query {{ f(x: Int = const {{ {literal} * 0 }}): Int }}\n");
+  let analysis = analyze_text(
+    &text,
+    &Limits::new().with_max_value_steps(u32::MAX),
+    &Options::new(),
+  );
+  assert!(!analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let message = only(messages(&analysis, LIMIT));
+  assert!(message.contains("4295125549"), "{message}");
+  assert!(message.contains("`Limits::max_value_steps`"), "{message}");
+}

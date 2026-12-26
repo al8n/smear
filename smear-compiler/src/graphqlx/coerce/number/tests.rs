@@ -146,13 +146,14 @@ fn a_decimal_integer_carries_into_a_new_limb() {
 #[test]
 fn a_decimal_integer_longer_than_u128_holds_costs_its_limb_updates() {
   // `ceil(d / 9) × (d × 3322 / 32000 + 2)` past 38 digits, and nothing up to them.
-  let costs: [(u64, u32); 6] = [
+  let costs: [(u64, u64); 7] = [
     (0, 0),
     (38, 0),
     (39, 30),
     (78, 90),
     (19_730, 4_495_650),
-    (u64::MAX, u32::MAX),
+    (610_207, 4_295_125_549),
+    (u64::MAX, u64::MAX),
   ];
   for (digits, cost) in costs {
     assert_eq!(decimal_cost(digits), cost, "{digits} digits");

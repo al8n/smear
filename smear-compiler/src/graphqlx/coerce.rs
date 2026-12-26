@@ -8494,7 +8494,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       Radix::Decimal => number::decimal_cost(scanned.significant),
       Radix::Hex | Radix::Octal | Radix::Binary => 0,
     };
-    if cost > 0 && !self.charge(cost) {
+    if cost > 0 && !self.charge_u64(cost) {
       self.update(slot, |kept: &mut Kept| kept.converted = Some(None));
       return None;
     }
@@ -8626,6 +8626,13 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// cannot pay them. What the meter leaves unpaid for spends none, and is always made.
   fn charge(&mut self, steps: u32) -> bool {
     !self.metered || self.values.charge(steps)
+  }
+
+  /// Spends `steps` of `Limits::max_value_steps`, or spends none and answers that the budget
+  /// cannot pay them, including when `steps` does not fit in `u32`. What the meter leaves unpaid
+  /// for spends none, and is always made.
+  fn charge_u64(&mut self, steps: u64) -> bool {
+    !self.metered || u32::try_from(steps).is_ok_and(|steps: u32| self.values.charge(steps))
   }
 
   /// Spends `rows` steps of `Limits::max_value_steps` and `rows` values of `Limits::max_values`,
