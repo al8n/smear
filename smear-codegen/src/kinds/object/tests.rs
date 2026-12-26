@@ -7,7 +7,7 @@ use tokora::diagnostic::Diagnose;
 use vitrina_codegen::{FieldIdent, FieldModel, ItemModel};
 
 use crate::{
-  CodegenOptions, Derives, DiagnosticKind, GenCx, Generator, ItemBody, Items,
+  CodegenOptions, Derives, DiagnosticKind, GenCx, Generator, ItemBody, Items, SerdeOptions,
   test_support::{analyze, analyze_with_base, generate, generate_with},
 };
 
@@ -388,6 +388,46 @@ fn the_serde_attribute_stands_on_presence_fields_alone() {
       r#"I.b #[serde(default,skip_serializing_if="crate::rt::vitrina::Presence::is_absent")]"#,
     ]
   );
+}
+
+#[test]
+fn renamed_serde_path_preserves_presence_attributes() {
+  let schema = "use ^::codegen::rust\n\
+     input Patch { value: Int @rust(presence: true) }\n";
+  let run = |serde: SerdeOptions| -> String {
+    let options = waive_query_root().with_serde(Some(serde));
+    generate_parsed(schema, &options)
+      .to_token_stream()
+      .to_string()
+      .replace(' ', "")
+  };
+
+  let renamed = run(SerdeOptions::new().with_path(parse_quote!(::wire)));
+  assert!(renamed.contains("::wire::Serialize"), "{renamed}");
+  assert!(renamed.contains("::wire::Deserialize"), "{renamed}");
+  assert!(
+    renamed.contains(r#"#[serde(default,skip_serializing_if="::vitrina::Presence::is_absent")]"#),
+    "{renamed}"
+  );
+
+  let serialize_only = run(
+    SerdeOptions::new()
+      .with_path(parse_quote!(::wire))
+      .with_deserialize(false),
+  );
+  assert!(
+    serialize_only
+      .contains(r#"#[serde(default,skip_serializing_if="::vitrina::Presence::is_absent")]"#),
+    "{serialize_only}"
+  );
+
+  let disabled = run(
+    SerdeOptions::new()
+      .with_path(parse_quote!(::wire))
+      .with_serialize(false)
+      .with_deserialize(false),
+  );
+  assert!(!disabled.contains("Presence::is_absent"), "{disabled}");
 }
 
 /// Each `default_*` function of `name`, and whether it is `const`, and each associated constant.
