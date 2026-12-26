@@ -4936,10 +4936,10 @@ fn every_round_is_whole_and_ends() {
   }
 }
 
-/// Unwinding in a parked parent value's destructor during `drain_abandoned` does not lose the
-/// pending `RoundOver` obligation for a field that already returned `Resolution::Pending`.
+/// After catching a panic out of `poll_resolve`, cancelling the operation emits `Ended` and frees
+/// both its slot and its key for reuse.
 #[test]
-fn unwind_during_parked_root_drop_preserves_round_over() {
+fn cancel_after_poll_resolve_unwind_emits_ended_and_frees_slot_and_key() {
   use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -5056,8 +5056,8 @@ fn unwind_during_parked_root_drop_preserves_round_over() {
   let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
   let vars_root = vars.root();
 
-  let mut session: Session<&'static str, DropSpace, ()> = Session::new(SessionLimits::new(4));
-  let op = session.reserve(None).expect("reserve op");
+  let mut session: Session<&'static str, DropSpace, ()> = Session::new(SessionLimits::new(1));
+  let op = session.reserve(Some(b"op-1")).expect("reserve op");
 
   let root = DropVal::Root {
     _guard: Arc::new(PanicOnceOnDrop {
@@ -5087,18 +5087,19 @@ fn unwind_during_parked_root_drop_preserves_round_over() {
   );
   assert_eq!(resolver.saved.len(), 1, "field `a` was deferred");
 
+  session.cancel(op);
   let mut actions = Vec::new();
   while let Some(action) = session.poll_action() {
     actions.push(action);
   }
-  // A subsequent `poll_resolve` settles the operation and emits the preserved `RoundOver`.
-  let second_lent = session.poll_resolve(&mut resolver, 4);
-  assert_eq!(second_lent, 0);
-  while let Some(action) = session.poll_action() {
-    actions.push(action);
-  }
-  assert_eq!(actions, vec![SessionAction::RoundOver(op)]);
-  assert_eq!(session.live(), 1);
+  assert_eq!(actions, vec![SessionAction::Ended(op)]);
+  assert_eq!(session.live(), 0);
   assert!(!session.has_ready_work());
   assert!(!session.has_ready_output());
+
+  let reused = session
+    .reserve(Some(b"op-1"))
+    .expect("slot and key must both be free after cancel");
+  assert_eq!(reused.index(), op.index());
+  assert_ne!(reused, op);
 }

@@ -599,10 +599,8 @@ where
   /// and any discarded sibling requests are drained into [`SessionAction::Abandon`]. Returns the
   /// total number of resolver calls (`field` plus `source`) made in this turn.
   ///
-  /// If a resolver or value destructor panics and the caller catches the unwind out of
-  /// `poll_resolve`, the caller must call `poll_resolve` once more (so interrupted settlement
-  /// drains pending abandonments and emits [`SessionAction::RoundOver`]), or
-  /// [`cancel`](Self::cancel) the operation, before asking anything else of the session.
+  /// When a panic comes out of `poll_resolve` and the caller catches it, [`cancel`](Self::cancel)
+  /// the operation; nothing else is promised.
   pub fn poll_resolve(
     &mut self,
     resolver: &mut impl Resolve<'static, S, Sp, C, Owned<S>>,
