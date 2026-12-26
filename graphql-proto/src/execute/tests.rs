@@ -8103,12 +8103,12 @@ fn list_rollback_stops_repeated_collections_once_given_back_exceeds_slot_ceiling
   }
 
   assert_eq!(resolved_fields, 1);
-  // Before rollback exhaustion, outer index 0 builds 30 inner slots (given_back = 30 <= 33) and
-  // outer index 1 builds 29 inner slots (given_back = 59 > 33). From outer index 2 onward, every
-  // inner list is refused on entry before its first element is fetched.
-  assert_eq!(space.outer_items_fetched, OUTER_LEN);
+  // Outer index 0 rolls back 30 inner slots (`given_back = 30 <= 33`); outer index 1 rolls back
+  // 29 inner slots (`given_back = 59 > 33`). Behind outer index 1, the enclosing list observes
+  // `rollback_exhausted()`, restores its two outer slots (`given_back = 61`), and fails `xs`.
+  assert_eq!(space.outer_items_fetched, 2);
   assert_eq!(space.inner_items_fetched, 59);
-  assert_eq!(executor.split_ref().1.given_back, 59);
+  assert_eq!(executor.split_ref().1.given_back, 61);
 
   let response = executor.poll_response().expect("response is ready");
   let slot_budget_errors = response
@@ -8117,16 +8117,13 @@ fn list_rollback_stops_repeated_collections_once_given_back_exceeds_slot_ceiling
       err.kind() == Kind::ExecutorBudget && err.resource() == Some(crate::Resource::ResponseSlots)
     })
     .count();
-  assert_eq!(response.error_count(), OUTER_LEN);
-  assert_eq!(slot_budget_errors, OUTER_LEN);
-  let outer_null_count = match response.data() {
-    Node::Object(mut fields) => match fields.next() {
-      Some((_, Node::List(items))) => items.filter(|(_, n)| matches!(n, Node::Null)).count(),
-      _ => 0,
-    },
-    _ => 0,
+  assert_eq!(response.error_count(), 1);
+  assert_eq!(slot_budget_errors, 1);
+  let xs_is_null = match response.data() {
+    Node::Object(mut fields) => matches!(fields.next(), Some((_, Node::Null))),
+    _ => false,
   };
-  assert_eq!(outer_null_count, OUTER_LEN);
+  assert!(xs_is_null, "outer list `xs` should be nulled on rollback");
 
   // `reset` clears `given_back`, so reusing the executor for a second operation reproduces the
   // exact same attempt count rather than carrying the prior operation's rollback total.
@@ -8141,7 +8138,7 @@ fn list_rollback_stops_repeated_collections_once_given_back_exceeds_slot_ceiling
     let id = req.id();
     executor.handle_resolved(&mut second_space, id, NestedVal::OuterList);
   }
-  assert_eq!(second_space.outer_items_fetched, OUTER_LEN);
+  assert_eq!(second_space.outer_items_fetched, 2);
   assert_eq!(second_space.inner_items_fetched, 59);
 }
 
@@ -8221,10 +8218,11 @@ fn object_list_rollbacks_are_bounded_by_max_response_slots() {
   let (schema, document) = compile_against(&sdl, &query);
   let limits = Limits::new().with_max_response_slots(NonZeroU32::new(MAX_SLOTS).unwrap());
 
-  // Case 1: 98 nullable objects fit in the outer list (2 + 98 = 100 live slots).
+  // Case 1: 98 nullable objects in one outer list.
   // Element 0 expands 97 children and restores them (`given_back = 97 <= 100`).
   // Element 1 expands 96 children and restores them (`given_back = 193 > 100`).
-  // Elements 2..97 are refused on entry to `expand_set` with zero child allocations or rollbacks.
+  // Behind element 1, the enclosing list observes `rollback_exhausted()`, restores elements 0 and
+  // 1 (`given_back = 195`), and fails `xs` with one error without fetching elements 2..97.
   let mut space = ObjListSpace { items_fetched: 0 };
   let mut executor = Executor::with_limits(&schema, &document, limits);
   executor
@@ -8236,27 +8234,20 @@ fn object_list_rollbacks_are_bounded_by_max_response_slots() {
     executor.handle_resolved(&mut space, id, ObjListVal::List(98));
   }
 
-  assert_eq!(space.items_fetched, 98);
-  assert_eq!(executor.split_ref().1.given_back, 193);
-  assert_eq!(executor.split_ref().1.slots.len(), MAX_SLOTS as usize);
+  assert_eq!(space.items_fetched, 2);
+  assert_eq!(executor.split_ref().1.given_back, 195);
+  assert_eq!(executor.split_ref().1.slots.len(), 2);
   let total_built = executor.split_ref().1.slots.len() as u64 + executor.split_ref().1.given_back;
-  assert_eq!(total_built, 293);
+  assert_eq!(total_built, 197);
   assert!(total_built < u64::from(MAX_SLOTS) * 3);
 
   let response = executor.poll_response().expect("response is ready");
-  assert_eq!(response.error_count(), 98);
-  assert_eq!(
-    response
-      .errors()
-      .filter(|err| {
-        err.kind() == Kind::ExecutorBudget && err.resource() == Some(crate::Resource::ResponseSlots)
-      })
-      .count(),
-    98
-  );
+  assert_eq!(response.error_count(), 1);
+  let err = response.errors().next().expect("budget error");
+  assert_eq!(err.kind(), Kind::ExecutorBudget);
+  assert_eq!(err.resource(), Some(crate::Resource::ResponseSlots));
 
-  // Case 2: a 1,000-element outer list hits the live slot ceiling at element 98, restoring the
-  // outer list once (`given_back = 193 + 98 = 291 < 300`) and failing `xs` with one error.
+  // Case 2: a 1,000-element outer list stops at element 1 in the exact same way.
   let mut long_space = ObjListSpace { items_fetched: 0 };
   executor
     .start(&mut long_space, None, ObjListVal::Root)
@@ -8265,8 +8256,8 @@ fn object_list_rollbacks_are_bounded_by_max_response_slots() {
     let id = req.id();
     executor.handle_resolved(&mut long_space, id, ObjListVal::List(1_000));
   }
-  assert_eq!(long_space.items_fetched, 98);
-  assert_eq!(executor.split_ref().1.given_back, 291);
+  assert_eq!(long_space.items_fetched, 2);
+  assert_eq!(executor.split_ref().1.given_back, 195);
   assert_eq!(executor.split_ref().1.slots.len(), 2);
   let long_response = executor.poll_response().expect("response is ready");
   assert_eq!(long_response.error_count(), 1);
@@ -8283,4 +8274,101 @@ fn object_list_rollbacks_are_bounded_by_max_response_slots() {
   assert!(!state.rollback_exhausted());
   state.given_back = u64::from(u32::MAX) + 1;
   assert!(state.rollback_exhausted());
+}
+
+/// Five nested nullable lists cannot accumulate one full rollback per level; total positions
+/// built stay strictly under three times `max_response_slots`.
+#[test]
+fn nested_lists_rollbacks_stay_under_three_times_slot_ceiling() {
+  const MAX_SLOTS: u32 = 100;
+  const LIST_LEN: usize = 100;
+
+  #[derive(Clone, Copy, Debug)]
+  enum DeepVal {
+    Root,
+    List(u8),
+    Null,
+  }
+
+  struct DeepSpace {
+    items_fetched: usize,
+  }
+
+  impl Values for DeepSpace {
+    type Value = DeepVal;
+
+    fn is_null(&self, value: &DeepVal) -> bool {
+      matches!(value, DeepVal::Null)
+    }
+
+    fn as_bool(&self, _: &DeepVal) -> Option<bool> {
+      None
+    }
+
+    fn as_str<'a>(&'a self, _: &'a DeepVal) -> Option<&'a str> {
+      None
+    }
+
+    fn list_len(&self, value: &DeepVal) -> Option<usize> {
+      match value {
+        DeepVal::List(_) => Some(LIST_LEN),
+        DeepVal::Root | DeepVal::Null => None,
+      }
+    }
+
+    fn list_item(&mut self, value: &DeepVal, index: usize) -> DeepVal {
+      self.items_fetched += 1;
+      match value {
+        DeepVal::List(depth) if *depth > 1 && index == 0 => DeepVal::List(*depth - 1),
+        DeepVal::List(_) => DeepVal::Null,
+        DeepVal::Root | DeepVal::Null => unreachable!("only lists have elements"),
+      }
+    }
+
+    fn type_name<'a>(&'a self, _: &'a DeepVal) -> Option<&'a str> {
+      None
+    }
+
+    fn coerce_leaf(&mut self, value: DeepVal, _: Leaf<'_>) -> Option<DeepVal> {
+      Some(value)
+    }
+
+    fn variable(&mut self, _: &str) -> Option<DeepVal> {
+      None
+    }
+  }
+
+  let (schema, document) = compile_against("type Query { xs: [[[[[String]]]]] }", "{ xs }");
+  let limits = Limits::new().with_max_response_slots(NonZeroU32::new(MAX_SLOTS).unwrap());
+  let mut space = DeepSpace { items_fetched: 0 };
+  let mut executor = Executor::with_limits(&schema, &document, limits);
+  executor
+    .start(&mut space, None, DeepVal::Root)
+    .expect("operation starts cleanly");
+  while let Some(req) = executor.poll_resolve(&mut space) {
+    let id = req.id();
+    assert_eq!(req.name(), "xs");
+    executor.handle_resolved(&mut space, id, DeepVal::List(5));
+  }
+
+  // Depth 1 rolls back 94 (`given_back = 94 <= 100`); depth 2 rolls back 95 (`given_back = 189
+  // > 100`); depths 3, 4, and 5 each observe `rollback_exhausted()` immediately behind element 0
+  // and roll back 1 slot apiece (`given_back = 192`, live slots = 2, total built = 194 < 300).
+  assert_eq!(space.items_fetched, 192);
+  assert_eq!(executor.split_ref().1.given_back, 192);
+  assert_eq!(executor.split_ref().1.slots.len(), 2);
+  let total_built = executor.split_ref().1.slots.len() as u64 + executor.split_ref().1.given_back;
+  assert_eq!(total_built, 194);
+  assert!(total_built < u64::from(MAX_SLOTS) * 3);
+
+  let response = executor.poll_response().expect("response is ready");
+  assert_eq!(response.error_count(), 1);
+  let err = response.errors().next().expect("budget error");
+  assert_eq!(err.kind(), Kind::ExecutorBudget);
+  assert_eq!(err.resource(), Some(crate::Resource::ResponseSlots));
+  let xs_is_null = match response.data() {
+    Node::Object(mut fields) => matches!(fields.next(), Some((_, Node::Null))),
+    _ => false,
+  };
+  assert!(xs_is_null, "outer list `xs` should be nulled");
 }

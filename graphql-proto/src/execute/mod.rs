@@ -3705,6 +3705,12 @@ where
       if self.refuse_if_rollback_exhausted(slot) {
         return;
       }
+      // Only lists whose elements can themselves enter a list or expand an object can trigger
+      // `restore` inside the loop below. Computing this once outside the loop keeps scalar lists
+      // free of any per-element rollback check.
+      let schema = H::get(holder.schema(TOKEN), TOKEN);
+      let can_rollback =
+        item.nullable().list_item().is_some() || !schema.type_def(item.base_id()).kind().is_leaf();
       self.slots[slot as usize].state = State::List;
       // Elements are appended one at a time and a later one can be refused, so the arm is a branch
       // that fails after allocating. Without the rollback an over-budget list nulls itself and goes
@@ -3726,16 +3732,7 @@ where
           // about to be nulled with the list, so `data` is unchanged; what changes is that their
           // positions stop being charged against whatever the driver resolves next.
           self.restore(slot, mark);
-          let (parent, field) = self.owner(slot);
-          let limit = self.limits.max_response_slots.get();
-          self.fail(
-            slot,
-            Raw::ResponseBudget(FieldBudget {
-              parent,
-              field,
-              limit,
-            }),
-          );
+          self.fail_response_budget(slot);
           return;
         };
         let element = ctx.list_item(&value, index);
@@ -3744,6 +3741,11 @@ where
         // point completing the rest of it.
         if self.slots[slot as usize].discarded {
           break;
+        }
+        if can_rollback && self.rollback_exhausted() {
+          self.restore(slot, mark);
+          self.fail_response_budget(slot);
+          return;
         }
       }
       return;
@@ -5344,13 +5346,13 @@ where
     if !self.rollback_exhausted() {
       return false;
     }
-    self.fail_rollback_exhausted(slot);
+    self.fail_response_budget(slot);
     true
   }
 
   #[cold]
   #[inline(never)]
-  fn fail_rollback_exhausted(&mut self, slot: u32) {
+  fn fail_response_budget(&mut self, slot: u32) {
     let (parent, field) = self.owner(slot);
     let limit = self.limits.max_response_slots.get();
     self.fail(
