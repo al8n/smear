@@ -1,7 +1,11 @@
 //! The server on real sockets, over smol.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+  net::SocketAddr,
+  time::{Duration, Instant},
+};
 
+use agnostic_net::TcpStream as _;
 use smear_reactor::{Options, ResponseHeaderError, Server, shutdown};
 use smol::{
   Timer,
@@ -50,6 +54,32 @@ async fn ask(client: &mut TcpStream, query: &str) {
   client.write_all(request.as_bytes()).await.unwrap();
 }
 
+/// Sends a keep-alive GraphQL POST with extra header lines (each ending in `\r\n`).
+async fn post_with(client: &mut TcpStream, query: &str, extra_headers: &str) {
+  let body = format!(r#"{{"query":"{query}"}}"#);
+  let request = format!(
+    "POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{extra_headers}\
+     Content-Length: {}\r\n\r\n{body}",
+    body.len()
+  );
+  client.write_all(request.as_bytes()).await.unwrap();
+}
+
+/// Ends the socket with a reset so the server drops its in-flight operations at once.
+fn reset(client: TcpStream) {
+  let socket = agnostic_net::smol::TcpStream::from(client);
+  socket.set_linger(Some(Duration::ZERO)).unwrap();
+}
+
+/// Waits until `holds`, and fails with `what` if that takes too long.
+async fn until(what: &str, holds: impl Fn() -> bool) {
+  let deadline = Instant::now() + Duration::from_secs(20);
+  while !holds() {
+    assert!(Instant::now() < deadline, "it takes too long: {what}");
+    Timer::after(Duration::from_millis(2)).await;
+  }
+}
+
 /// Reads the answer, which is a result.
 async fn answer(client: &mut TcpStream) -> String {
   let mut text = String::new();
@@ -91,5 +121,60 @@ fn a_login_sets_its_cookie() {
     // The application still has the handle.
     let late = office.book().headers[0].append("X-Late", "1");
     assert_eq!(late, Err(ResponseHeaderError::TooLate));
+  });
+}
+
+#[test]
+fn a_cancelled_pending_field_drop_panic_does_not_end_the_server() {
+  serves(async |address, office| {
+    let mut client = TcpStream::connect(address).await.unwrap();
+    post_with(&mut client, "{ pending_drop_panics }", "").await;
+    until("field is pending", || {
+      office.is_waiting("pending_drop_panics")
+    })
+    .await;
+    reset(client);
+    until("field was dropped", || {
+      office
+        .book()
+        .dropped
+        .iter()
+        .any(|key| key == "pending_drop_panics")
+    })
+    .await;
+    let mut second = TcpStream::connect(address).await.unwrap();
+    ask(&mut second, "{ hello }").await;
+    let text = answer(&mut second).await;
+    assert!(text.ends_with(r#"{"data":{"hello":"world"}}"#), "{text}");
+  });
+}
+
+#[test]
+fn a_cancelled_pending_subscription_drop_panic_does_not_end_the_server() {
+  serves(async |address, office| {
+    let mut client = TcpStream::connect(address).await.unwrap();
+    post_with(
+      &mut client,
+      "subscription { pending_drop_panics }",
+      "Accept: text/event-stream\r\n",
+    )
+    .await;
+    until("stream is pending", || {
+      office.is_waiting("pending_drop_panics")
+    })
+    .await;
+    reset(client);
+    until("stream was dropped", || {
+      office
+        .book()
+        .dropped
+        .iter()
+        .any(|key| key == "pending_drop_panics")
+    })
+    .await;
+    let mut second = TcpStream::connect(address).await.unwrap();
+    ask(&mut second, "{ hello }").await;
+    let text = answer(&mut second).await;
+    assert!(text.ends_with(r#"{"data":{"hello":"world"}}"#), "{text}");
   });
 }

@@ -28,7 +28,7 @@ use crate::{
   download::{DownloadRequest, Downloads, Told},
   revoke::Revocation,
   spool::{self, Spool, Spools},
-  task::{Task, blocking},
+  task::{Guarded, Task, blocking, quiet_drop},
   uploads::{Head, Live, Report},
 };
 
@@ -98,6 +98,15 @@ impl<R: RuntimeLite> Default for Tasks<R> {
     Self {
       fields: HashMap::new(),
       source: None,
+    }
+  }
+}
+
+impl<A: App, H, R: RuntimeLite> Drop for Adapter<A, H, R> {
+  fn drop(&mut self) {
+    self.answers.close();
+    while let Ok(done) = self.answers.try_recv() {
+      quiet_drop(done);
     }
   }
 }
@@ -175,7 +184,7 @@ where
     };
     let task = Task::spawn(async move {
       let done = match catch_unwind(AssertUnwindSafe(|| handler.authenticate(request))) {
-        Ok(future) => match caught(future).await {
+        Ok(future) => match caught(Guarded::new(future)).await {
           Some(answer) => Done::Authenticated { ticket, answer },
           // Nobody has said that this client may not be here, so it is not told so.
           None => Done::Broken,
@@ -236,7 +245,9 @@ where
 
 /// Nobody hears it once the connection is gone, and then nobody waits for it.
 fn send<A: App>(answering: &mpsc::UnboundedSender<Done<A>>, done: Done<A>) {
-  let _ = answering.unbounded_send(done);
+  if let Err(error) = answering.unbounded_send(done) {
+    quiet_drop(error.into_inner());
+  }
 }
 
 /// What a panic of a resolver or of a source is to the client. Its text is for the process's own
@@ -245,23 +256,18 @@ fn internal<V>() -> FieldError<V> {
   FieldError::new("internal error")
 }
 
-/// Drops `value` inside an unwind boundary so a panicking destructor cannot unwind past a cleanup
-/// path. If dropping the caught panic payload itself panics, the nested payload is forgotten rather
-/// than unwinding again.
-fn quiet_drop<T>(value: T) {
-  if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value)))
-    && let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload)))
-  {
-    core::mem::forget(nested);
-  }
-}
-
 /// Awaits a boxed application future and drops it inside a separate unwind boundary so a panic in
 /// poll, in drop, or in both returns `None` instead of unwinding out of the task or aborting
 /// during cleanup.
-async fn caught<T>(mut future: BoxFuture<'static, T>) -> Option<T> {
-  let answer = AssertUnwindSafe(future.as_mut()).catch_unwind().await;
-  let dropped = catch_unwind(AssertUnwindSafe(move || drop(future)));
+async fn caught<T>(mut future: Guarded<BoxFuture<'static, T>>) -> Option<T> {
+  let answer = {
+    let inner = future.as_mut()?;
+    AssertUnwindSafe(inner.as_mut()).catch_unwind().await
+  };
+  let dropped = match future.take() {
+    Some(future) => catch_unwind(AssertUnwindSafe(move || drop(future))),
+    None => Ok(()),
+  };
   match (answer, dropped) {
     (Ok(value), Ok(())) => Some(value),
     (Ok(value), Err(payload)) => {
@@ -284,19 +290,40 @@ async fn caught<T>(mut future: BoxFuture<'static, T>) -> Option<T> {
 /// Pulls one item of `events` for each demand, until they end.
 async fn pull<A: App>(
   op: OpId,
-  mut events: SourceStream<A::Value>,
+  mut events: Guarded<SourceStream<A::Value>>,
   mut demands: mpsc::Receiver<()>,
   answering: mpsc::UnboundedSender<Done<A>>,
 ) {
   while demands.next().await.is_some() {
-    let item = AssertUnwindSafe(events.next()).catch_unwind().await;
-    let end = match item.unwrap_or_else(|_| Some(Err(internal()))) {
-      Some(Ok(value)) => {
+    let item = {
+      let Some(stream) = events.as_mut() else {
+        return;
+      };
+      AssertUnwindSafe(stream.next()).catch_unwind().await
+    };
+    let end = match item {
+      Ok(Some(Ok(value))) => {
         send(&answering, Done::SourceEvent { op, value });
         continue;
       }
-      Some(Err(error)) => SourceEnd::Error(error),
-      None => SourceEnd::Complete,
+      Ok(Some(Err(error))) => SourceEnd::Error(error),
+      Ok(None) => SourceEnd::Complete,
+      Err(payload) => {
+        quiet_drop(payload);
+        SourceEnd::Error(internal())
+      }
+    };
+    let dropped = match events.take() {
+      Some(events) => catch_unwind(AssertUnwindSafe(move || drop(events))),
+      None => Ok(()),
+    };
+    let end = match dropped {
+      Ok(()) => end,
+      Err(payload) => {
+        quiet_drop(end);
+        quiet_drop(payload);
+        SourceEnd::Error(internal())
+      }
     };
     send(&answering, Done::SourceEnded { op, end });
     return;
@@ -320,11 +347,17 @@ where
     // Caught here and not further out, so that this unwinding does not cross the machine: the other
     // operations of the connection, a mutation that has begun among them, go on.
     let handler = &self.handler;
-    let answer = catch_unwind(AssertUnwindSafe(|| handler.field(cx, field)));
-    let answer = match answer.unwrap_or_else(|_| Answer::Now(Err(internal()))) {
+    let answer = match catch_unwind(AssertUnwindSafe(|| handler.field(cx, field))) {
+      Ok(answer) => answer,
+      Err(payload) => {
+        quiet_drop(payload);
+        Answer::Now(Err(internal()))
+      }
+    };
+    let answer = match answer {
       Answer::Now(Ok(value)) => return Resolution::Value(value),
       Answer::Now(Err(error)) => return Resolution::Error(error),
-      Answer::Later(answer) => answer,
+      Answer::Later(answer) => Guarded::new(answer),
     };
     let token = cx.token();
     let answering = self.answering.clone();
@@ -348,10 +381,16 @@ where
     let (demand, demands) = mpsc::channel(0);
     // As in `field`.
     let handler = &self.handler;
-    let answer = catch_unwind(AssertUnwindSafe(|| handler.source(cx, field)));
-    let answer = answer.unwrap_or_else(|_| SourceAnswer::Now(Err(internal())));
+    let answer = match catch_unwind(AssertUnwindSafe(|| handler.source(cx, field))) {
+      Ok(answer) => answer,
+      Err(payload) => {
+        quiet_drop(payload);
+        SourceAnswer::Now(Err(internal()))
+      }
+    };
     let (task, resolution) = match answer {
       SourceAnswer::Now(Ok(events)) => {
+        let events = Guarded::new(events);
         let task = Task::spawn(pull(op, events, demands, answering));
         (task, Resolution::Value(()))
       }
@@ -363,9 +402,11 @@ where
         return Resolution::Pending;
       }
       SourceAnswer::Later(opening) => {
+        let opening = Guarded::new(opening);
         let task = Task::spawn(async move {
           match caught(opening).await.unwrap_or_else(|| Err(internal())) {
             Ok(events) => {
+              let events = Guarded::new(events);
               send::<A>(&answering, Done::SourceOpened { op, answer: Ok(()) });
               pull(op, events, demands, answering).await;
             }
@@ -507,6 +548,7 @@ where
       if self.is_wanted(&done) {
         return Poll::Ready(done);
       }
+      quiet_drop(done);
     }
     if let Poll::Ready(report) = self.uploads.poll_report(cx) {
       return Poll::Ready(match report {

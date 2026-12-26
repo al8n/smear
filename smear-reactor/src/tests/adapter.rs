@@ -373,6 +373,44 @@ async fn a_panic_in_a_deferred_source_drop_ends_the_subscription() {
   }
 }
 
+/// An abandoned field future whose destructor panics does not disturb the rest of the query.
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_field_drop_panic_does_not_cost_the_query() {
+  let site = Site::with(Options::new());
+  let client = site.enter();
+  client.send(&post("{ pair { pending_drop_panics must } slow }"));
+  pass(5).await;
+  let dropped = site.office.book().dropped.clone();
+  assert_eq!(dropped.len(), 1);
+  assert_ne!(dropped[0], "slow");
+  site.office.answer("slow", done());
+  pass(5).await;
+  let text = client.text();
+  assert!(
+    text.contains(r#""data":{"pair":null,"slow":"done"}"#),
+    "{text}"
+  );
+  assert!(!text.contains("secret"), "{text}");
+}
+
+/// A subscription stream whose destructor panics when it finishes reports an internal error and
+/// keeps the connection alive.
+#[tokio::test(start_paused = true)]
+async fn a_stream_drop_panic_on_end_reports_an_internal_error() {
+  let site = Site::with(Options::new());
+  let client = socket(&site).await;
+  client
+    .pipe()
+    .send_octets(&subscribe("1", "subscription { stream_drop_panics }"));
+  pass(5).await;
+  let text = client.text();
+  assert!(text.contains(r#""id":"1","type":"error""#), "{text}");
+  assert!(text.contains("internal error"), "{text}");
+  assert!(!text.contains("secret"), "{text}");
+  assert!(!text.contains(r#""type":"complete""#), "{text}");
+  assert_eq!(site.closed(), 0);
+}
+
 /// What else runs on a socket goes on when a resolver panics before it returns.
 #[tokio::test(start_paused = true)]
 async fn a_panic_in_the_call_costs_no_other_operation() {
