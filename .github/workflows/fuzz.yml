@@ -33,12 +33,6 @@ on:
       - 'LICENSE-*'
       - 'docs/**.md'
       - '**.txt'
-  pull_request:
-    paths:
-      - 'graphql-proto/**'
-      - 'graphql-http-proto/**'
-      - 'smear-reactor/**'
-      - '.github/workflows/fuzz.yml'
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:

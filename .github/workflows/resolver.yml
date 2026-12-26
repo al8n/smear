@@ -22,11 +22,6 @@ on:
       - 'LICENSE-*'
       - 'docs/**.md'
       - '**.txt'
-  pull_request:
-    paths:
-      - 'smear-resolver/**'
-      - 'Cargo.toml'
-      - '.github/workflows/resolver.yml'
   workflow_dispatch:
 
 concurrency:
