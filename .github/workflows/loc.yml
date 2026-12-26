@@ -25,14 +25,6 @@ on:
       - '**.md'
       - '**.txt'
       - 'art'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'COPYRIGHT'
-      - 'LICENSE*'
-      - '**.md'
-      - '**.txt'
-      - 'art'
   workflow_dispatch:
 
 # Every `run:` here is bash — the same block every other workflow here carries, and `ci.yml`'s

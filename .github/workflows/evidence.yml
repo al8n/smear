@@ -1,0 +1,129 @@
+name: Evidence (codex-lowering)
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+
+jobs:
+  evidence-codex-lowering:
+    name: Evidence tests for codex-lowering (10 findings)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-evidence-lowering-registry-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-evidence-lowering-registry-
+      - name: Run all 10 codex-lowering evidence tests and summarize
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          commands = [
+              (
+                  "smear",
+                  [
+                      "cargo", "test", "--color", "never", "--no-fail-fast",
+                      "-p", "smear",
+                      "--no-default-features", "--features", "std,analysis,proto",
+                      "--test", "codex_evidence_lowering",
+                      "--", "--nocapture", "--test-threads=1",
+                  ],
+              ),
+              (
+                  "smear-codegen",
+                  [
+                      "cargo", "test", "--color", "never", "--no-fail-fast",
+                      "-p", "smear-codegen",
+                      "--test", "codex_evidence_lowering",
+                      "--", "--nocapture", "--test-threads=1",
+                  ],
+              ),
+              (
+                  "smear-codegen-cli",
+                  [
+                      "cargo", "test", "--color", "never", "--no-fail-fast",
+                      "-p", "smear-codegen-cli",
+                      "--test", "codex_evidence_lowering",
+                      "--", "--nocapture", "--test-threads=1",
+                  ],
+              ),
+          ]
+
+          env = os.environ.copy()
+          env["RUSTFLAGS"] = "-C debuginfo=0 -C codegen-units=16"
+          env["CARGO_TERM_COLOR"] = "never"
+          env["RUST_BACKTRACE"] = "0"
+
+          test_re = re.compile(r"^test (lowering_(\d+)_\S+) \.\.\. (ok|FAILED)$", re.MULTILINE)
+          ev_re = re.compile(r"^EVIDENCE lowering#(\d+): (.*)$", re.MULTILINE)
+
+          results = {}
+          evidence = {}
+          compile_failed = False
+
+          for label, cmd in commands:
+              print(f"\n=== Running {label}: {' '.join(cmd)} ===", flush=True)
+              proc = subprocess.run(
+                  cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+              )
+              print(proc.stdout, flush=True)
+              found_any = False
+              for m in test_re.finditer(proc.stdout):
+                  found_any = True
+                  name, num, status = m.group(1), int(m.group(2)), m.group(3)
+                  results[num] = (name, status)
+              for m in ev_re.finditer(proc.stdout):
+                  evidence[int(m.group(1))] = m.group(2).strip()
+              if not found_any:
+                  print(f"ERROR: {label} ran 0 tests (exit={proc.returncode})", file=sys.stderr)
+                  compile_failed = True
+
+          lines = [
+              "## Evidence Summary: codex-lowering (10 findings)",
+              "",
+              "| Finding | Test | Verdict | Printed Line |",
+              "|---:|---|---|---|",
+          ]
+          for num in range(1, 11):
+              name, status = results.get(num, ("<missing>", "MISSING"))
+              line = evidence.get(num, "<no evidence line>")
+              if status == "FAILED":
+                  verdict = "shown"
+              elif status == "ok":
+                  verdict = "cannot be tested" if line.startswith("cannot be tested") else "not shown"
+              else:
+                  verdict = status
+              safe_line = line.replace("|", "\\|")
+              lines.append(f"| #{num} | `{name}` | **{verdict}** | `{safe_line}` |")
+          lines.append("")
+          summary = "\n".join(lines)
+          print("\n" + summary, flush=True)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(summary)
+
+          if compile_failed or len(results) != 10:
+              sys.exit(1)
+          PY
