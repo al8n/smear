@@ -174,10 +174,12 @@ where
       input,
     };
     let task = Task::spawn(async move {
-      let asked = async move { handler.authenticate(request).await };
-      let done = match AssertUnwindSafe(asked).catch_unwind().await {
-        Ok(answer) => Done::Authenticated { ticket, answer },
-        // Nobody has said that this client may not be here, so it is not told so.
+      let done = match catch_unwind(AssertUnwindSafe(|| handler.authenticate(request))) {
+        Ok(future) => match caught(future).await {
+          Some(answer) => Done::Authenticated { ticket, answer },
+          // Nobody has said that this client may not be here, so it is not told so.
+          None => Done::Broken,
+        },
         Err(_) => Done::Broken,
       };
       send(&answering, done);
@@ -240,15 +242,16 @@ fn internal<V>() -> FieldError<V> {
   FieldError::new("internal error")
 }
 
-/// Awaits what a resolver or a source answers later, and drops the future inside the unwind
-/// boundary too so a panic in its destructor becomes an internal field error instead of stranding
-/// the operation.
-async fn caught<T, V>(
-  future: BoxFuture<'static, Result<T, FieldError<V>>>,
-) -> Result<T, FieldError<V>> {
-  let awaited = async move { future.await };
-  let answer = AssertUnwindSafe(awaited).catch_unwind().await;
-  answer.unwrap_or_else(|_| Err(internal()))
+/// Awaits a boxed application future and drops it inside a separate unwind boundary so a panic in
+/// poll, in drop, or in both returns `None` instead of unwinding out of the task or aborting
+/// during cleanup.
+async fn caught<T>(mut future: BoxFuture<'static, T>) -> Option<T> {
+  let answer = AssertUnwindSafe(future.as_mut()).catch_unwind().await;
+  let dropped = catch_unwind(AssertUnwindSafe(move || drop(future)));
+  match (answer, dropped) {
+    (Ok(value), Ok(())) => Some(value),
+    _ => None,
+  }
 }
 
 /// Pulls one item of `events` for each demand, until they end.
@@ -299,7 +302,7 @@ where
     let token = cx.token();
     let answering = self.answering.clone();
     let task = Task::spawn(async move {
-      let answer = caught(answer).await;
+      let answer = caught(answer).await.unwrap_or_else(|| Err(internal()));
       send::<A>(&answering, Done::Resolved { token, answer });
     });
     let tasks = self.ops.entry(cx.op()).or_default();
@@ -334,7 +337,7 @@ where
       }
       SourceAnswer::Later(opening) => {
         let task = Task::spawn(async move {
-          match caught(opening).await {
+          match caught(opening).await.unwrap_or_else(|| Err(internal())) {
             Ok(events) => {
               send::<A>(&answering, Done::SourceOpened { op, answer: Ok(()) });
               pull(op, events, demands, answering).await;

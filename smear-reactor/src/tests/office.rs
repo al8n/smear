@@ -36,6 +36,8 @@ pub(crate) enum Auth {
   /// When the row says so, by the credential.
   Held,
   Panics,
+  DropPanics,
+  PollAndDropPanics,
   /// After its own ticket was revoked.
   Revokes(Revoker),
 }
@@ -329,7 +331,8 @@ async fn panics<T>(text: &'static str) -> T {
 /// A future that resolves to `value` on its first poll and panics when dropped afterward.
 struct DropPanics<T> {
   value: Option<T>,
-  text: &'static str,
+  poll_text: Option<&'static str>,
+  drop_text: &'static str,
 }
 
 impl<T: Unpin> Future for DropPanics<T> {
@@ -339,13 +342,16 @@ impl<T: Unpin> Future for DropPanics<T> {
     mut self: core::pin::Pin<&mut Self>,
     _cx: &mut core::task::Context<'_>,
   ) -> core::task::Poll<Self::Output> {
+    if let Some(text) = self.poll_text {
+      panic!("{text}");
+    }
     core::task::Poll::Ready(self.value.take().expect("polled once"))
   }
 }
 
 impl<T> Drop for DropPanics<T> {
   fn drop(&mut self) {
-    panic!("{}", self.text);
+    panic!("{}", self.drop_text);
   }
 }
 
@@ -395,7 +401,15 @@ impl AsyncHandler<TestApp> for Office {
       "drop_panics" => {
         return Answer::Later(Box::pin(DropPanics {
           value: Some(Ok(TestValue::Text("ok".to_owned()))),
-          text: "a secret in field drop",
+          poll_text: None,
+          drop_text: "a secret in field drop",
+        }));
+      }
+      "poll_and_drop_panics" => {
+        return Answer::Later(Box::pin(DropPanics {
+          value: Some(Ok(TestValue::Text("ok".to_owned()))),
+          poll_text: Some("a secret in field poll"),
+          drop_text: "a secret in field drop",
         }));
       }
       _ => {
@@ -420,7 +434,17 @@ impl AsyncHandler<TestApp> for Office {
           Box::pin(iter([Ok(TestValue::Int(1))]));
         SourceAnswer::Later(Box::pin(DropPanics {
           value: Some(Ok(stream)),
-          text: "a secret in source drop",
+          poll_text: None,
+          drop_text: "a secret in source drop",
+        }))
+      }
+      "poll_and_drop_panics" => {
+        let stream: super::reactor::SourceStream<TestValue> =
+          Box::pin(iter([Ok(TestValue::Int(1))]));
+        SourceAnswer::Later(Box::pin(DropPanics {
+          value: Some(Ok(stream)),
+          poll_text: Some("a secret in source poll"),
+          drop_text: "a secret in source drop",
         }))
       }
       // One event, when the row says so.
@@ -480,6 +504,16 @@ impl AsyncHandler<TestApp> for Office {
         })
       }
       Auth::Panics => Box::pin(panics("a question that panics")),
+      Auth::DropPanics => Box::pin(DropPanics {
+        value: Some(authorized),
+        poll_text: None,
+        drop_text: "a secret in auth drop",
+      }),
+      Auth::PollAndDropPanics => Box::pin(DropPanics {
+        value: Some(authorized),
+        poll_text: Some("a secret in auth poll"),
+        drop_text: "a secret in auth drop",
+      }),
       Auth::Revokes(revoker) => Box::pin(async move {
         revoker.revoke(connection, ticket, "withdrawn");
         authorized

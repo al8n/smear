@@ -339,8 +339,8 @@ fn message(text: &str) -> Vec<u8> {
 
 #[tokio::test(start_paused = true)]
 async fn a_panic_costs_a_field() {
-  // In what it answers, in the call, and when dropping the completed future.
-  for name in ["panics", "explodes", "drop_panics"] {
+  // In what it answers, in the call, in drop, and in both poll and drop.
+  for name in ["panics", "explodes", "drop_panics", "poll_and_drop_panics"] {
     let site = Site::with(Options::new());
     let client = site.enter();
     client.send(&post(&format!("{{ {name} hello }}")));
@@ -353,17 +353,19 @@ async fn a_panic_costs_a_field() {
   }
 }
 
-/// A deferred source-opening future whose destructor panics after resolving becomes an internal
-/// error rather than stranding the subscription.
+/// A deferred source-opening future whose destructor panics (after resolving or after polling
+/// panics) becomes an internal error rather than stranding the subscription or aborting.
 #[tokio::test(start_paused = true)]
 async fn a_panic_in_a_deferred_source_drop_ends_the_subscription() {
-  let site = Site::with(Options::new());
-  let client = site.enter();
-  client.send(&streams("subscription { drop_panics }"));
-  pass(5_000).await;
-  let text = client.text();
-  assert!(text.contains("internal error"), "{text}");
-  assert!(!text.contains("secret"), "{text}");
+  for name in ["drop_panics", "poll_and_drop_panics"] {
+    let site = Site::with(Options::new());
+    let client = site.enter();
+    client.send(&streams(&format!("subscription {{ {name} }}")));
+    pass(5_000).await;
+    let text = client.text();
+    assert!(text.contains("internal error"), "{text}");
+    assert!(!text.contains("secret"), "{text}");
+  }
 }
 
 /// What else runs on a socket goes on when a resolver panics before it returns.
@@ -406,16 +408,18 @@ async fn assert_serves(site: &Site) {
 
 #[tokio::test(start_paused = true)]
 async fn a_panic_in_authentication_resets() {
-  let site = Site::with(Options::new());
-  site.office.book().auth = Auth::Panics;
-  let client = site.enter();
-  client.send(&post("{ hello }"));
-  pass(5).await;
-  assert!(client.is_dropped());
-  assert_eq!(client.text(), "");
-  assert_closed(&site);
-  site.office.book().auth = Auth::AtOnce;
-  assert_serves(&site).await;
+  for auth in [Auth::Panics, Auth::DropPanics, Auth::PollAndDropPanics] {
+    let site = Site::with(Options::new());
+    site.office.book().auth = auth;
+    let client = site.enter();
+    client.send(&post("{ hello }"));
+    pass(5).await;
+    assert!(client.is_dropped());
+    assert_eq!(client.text(), "");
+    assert_closed(&site);
+    site.office.book().auth = Auth::AtOnce;
+    assert_serves(&site).await;
+  }
 }
 
 #[tokio::test(start_paused = true)]
