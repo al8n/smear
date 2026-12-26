@@ -98,7 +98,8 @@ impl<P: fmt::Debug> fmt::Debug for Level<'_, P> {
 ///
 /// Only a level makes one, so that no parent is left out, and none gets the answer of another. A
 /// resolver must answer the level it was given ([`Level::of`] is for tests); returning an `Each`
-/// made from another level is refused by the table as an internal error.
+/// made from another level is refused by the table as an internal error. An `Each` kept from an
+/// earlier call and answered later is never promised to be noticed.
 #[derive(Clone)]
 pub struct Each<T> {
   answers: Vec<Result<T, Failure>>,
