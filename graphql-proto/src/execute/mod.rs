@@ -5335,14 +5335,14 @@ where
   /// Returns whether positions truncated by [`restore`](Self::restore) have exceeded
   /// [`Limits::max_response_slots`].
   #[inline]
-  pub(super) fn rollback_exhausted(&self) -> bool {
+  fn rollback_exhausted(&self) -> bool {
     self.given_back > u64::from(self.limits.max_response_slots.get())
   }
 
   /// Fails `slot` with `ResponseSlots` when cumulative rollbacks have exceeded
   /// [`Limits::max_response_slots`], returning `true` when refused.
   #[inline]
-  pub(super) fn refuse_if_rollback_exhausted(&mut self, slot: u32) -> bool {
+  fn refuse_if_rollback_exhausted(&mut self, slot: u32) -> bool {
     if !self.rollback_exhausted() {
       return false;
     }
