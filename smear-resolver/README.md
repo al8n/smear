@@ -70,7 +70,9 @@ impl Shop {
 | `Local` | stay on one, as in a server with a program on each core | an `Rc`, a `RefCell` |
 
 A program that blocks has no futures, and is a `Local` one. What a resolver is given is the same
-type in each: `Level`, `Each`, `Cx` and `Failure` know no kind.
+type in each: `Level`, `Each`, `Cx` and `Failure` know no kind. The table is shared by all threads
+in either kind, so an answer's closure is `Send + Sync`, and what stays on one thread lives in the
+resolver.
 
 ## A table by hand
 

@@ -70,7 +70,10 @@ impl fmt::Display for ServedType {
   }
 }
 
-/// Everything in which a table does not agree with a schema, a line for each.
+/// The disagreements found while comparing a table with a schema, a line for each.
+///
+/// What lies below a disagreeing argument reader is compared once the reader fits, and for a field
+/// answered twice only the later answer's type and arguments are compared.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mismatches(Vec<String>);
 
@@ -284,7 +287,7 @@ impl Schema<'_> {
 type Fields<R, K> = BTreeMap<&'static str, (Field<R, K>, Parent)>;
 
 impl<R: Resolver, K: Kind> Answers<R, K> {
-  /// The table that these are for `served`, or everything in which the two do not agree.
+  /// The table that these are for `served`, or the disagreements found while comparing them.
   pub(crate) fn check(self, served: &Served) -> Result<Table<R, K>, Mismatches> {
     let schema = Schema::of(served);
     let mut wrong = Vec::new();

@@ -418,7 +418,7 @@ impl<T: Input<K>, K: Kind> Input<K> for Box<T> {
 /// Says which argument each field of a struct holds.
 ///
 /// It states no default. One that the schema has is there when this reads. What nobody wrote is
-/// `null` to it: `None`, or an error where the field is no `Option`.
+/// `null` to it: `None`, or an error where the field's type reads no `null`.
 #[macro_export]
 macro_rules! arguments {
   ($type:ty { $($field:ident: $name:literal),+ $(,)? }) => {
