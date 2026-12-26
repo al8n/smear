@@ -3799,3 +3799,116 @@ fn saturated_prices_are_refused_under_both_ceilings() {
     NonZeroU64::new(464).unwrap()
   );
 }
+
+/// Cost classification reads each field's spelling once and uses that single spelling for both
+/// introspection classification and schema lookup, even with a custom `AsRef<[u8]>` source that
+/// shifts across reads.
+#[test]
+fn cost_reads_field_spelling_once_for_introspection_and_lookup() {
+  use core::{cell::Cell, num::NonZeroU64};
+
+  use smear_parser::graphql::ast::{
+    Described, ExecutableDefinition, Field, Leaf as AstLeaf, Name, OperationDefinition, Selection,
+    SelectionSet,
+  };
+  use tokora::SimpleSpan;
+
+  use crate::coerce::Coerced;
+
+  struct ShiftingRootName {
+    reads: Cell<usize>,
+  }
+
+  impl ShiftingRootName {
+    const fn new() -> Self {
+      Self {
+        reads: Cell::new(0),
+      }
+    }
+  }
+
+  impl AsRef<[u8]> for ShiftingRootName {
+    fn as_ref(&self) -> &[u8] {
+      let n = self.reads.get();
+      self.reads.set(n + 1);
+      if n == 1 { b"mySchema" } else { b"__schema" }
+    }
+  }
+
+  enum Source {
+    Static(&'static [u8]),
+    Shifting(ShiftingRootName),
+  }
+
+  impl AsRef<[u8]> for Source {
+    fn as_ref(&self) -> &[u8] {
+      match self {
+        Self::Static(bytes) => bytes,
+        Self::Shifting(shifting) => shifting.as_ref(),
+      }
+    }
+  }
+
+  impl AstLeaf for Source {}
+
+  let span = SimpleSpan::new(0, 0);
+  let static_name = |bytes: &'static [u8]| Name::new(span, Source::Static(bytes));
+
+  let name_field = Field::new(span, None, static_name(b"name"), None, None, None);
+  let types_field = Field::new(
+    span,
+    None,
+    static_name(b"types"),
+    None,
+    None,
+    Some(SelectionSet::new(
+      span,
+      std::vec![Selection::Field(name_field)].into(),
+    )),
+  );
+  let root_field = Field::new(
+    span,
+    None,
+    Name::new(span, Source::Shifting(ShiftingRootName::new())),
+    None,
+    None,
+    Some(SelectionSet::new(
+      span,
+      std::vec![Selection::Field(types_field)].into(),
+    )),
+  );
+  let document = ExecutableDocument::new(
+    span,
+    std::vec![Described::new(
+      span,
+      None,
+      ExecutableDefinition::Operation(OperationDefinition::Shorthand(SelectionSet::new(
+        span,
+        std::vec![Selection::Field(root_field)].into(),
+      ))),
+    )],
+  );
+
+  let s = schema_from(
+    "type Query { mySchema: [Info] }\n\
+     type Info { types: Item }\n\
+     type Item { name: String }\n",
+  );
+  let policy = CostPolicy::new()
+    .with_max_complexity(NonZeroU64::new(3).unwrap())
+    .with_max_introspection_complexity(NonZeroU64::new(3).unwrap());
+  let prepared = PreparedCost::new(&s, policy);
+  let op = get_operation(&document, None).expect("document has one operation");
+  let vars: Coerced<()> = Coerced::new();
+
+  let expected_intro_cost = 1u64 + 2u64 * (s.types().len() as u64);
+  let refusal = measure(&s, &prepared, &document, op, &vars)
+    .expect_err("root `__schema` read once exceeds introspection ceiling 3");
+  assert_eq!(
+    refusal,
+    CostRefusal::IntrospectionComplexity {
+      estimated: expected_intro_cost,
+      max: 3,
+    }
+  );
+}

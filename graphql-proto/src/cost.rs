@@ -1815,7 +1815,7 @@ where
         let is_introspection = field_bytes == builtin::SCHEMA_FIELD.as_bytes()
           || field_bytes == builtin::TYPE_FIELD.as_bytes();
         let (accum, child_parent_type) =
-          classify_field(&env, current_parent, field, is_introspection);
+          classify_field(&env, current_parent, field, field_bytes, is_introspection);
 
         if let Some(child_ss) = field.selection_set() {
           stack.push(Frame::new(
@@ -2308,13 +2308,13 @@ fn classify_field<S, V>(
   env: &MeasureEnv<'_, V>,
   parent_type: Option<TypeId>,
   field: &Field<S>,
+  field_bytes: &[u8],
   is_introspection: bool,
 ) -> (FieldAccum, Option<TypeId>)
 where
   S: AsRef<[u8]>,
 {
   let assumed = u64::from(env.prepared.policy.assumed_list_size.get());
-  let field_bytes = field.name().source().as_ref();
 
   let Some((parent_id, field_ord, field_sym, field_def)) = parent_type.and_then(|ty_id| {
     let sym = env.schema.sym(field_bytes)?;
