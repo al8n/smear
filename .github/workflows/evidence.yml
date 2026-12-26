@@ -1,0 +1,51 @@
+name: Evidence (codex-http)
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+  RUST_BACKTRACE: 1
+
+jobs:
+  evidence:
+    name: Evidence (codex-http)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo registry and build
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-evidence-codex-http-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-evidence-codex-http-
+      - name: Run codex-http evidence tests (all 14 findings)
+        run: |
+          set +e
+          status=0
+          echo "=== graphql-proto (#7, #11, #12) ==="
+          cargo test -p graphql-proto --test codex_evidence_http --all-features --no-fail-fast -- --nocapture --test-threads=1 || status=1
+          echo "=== graphql-http-proto (#1, #3, #8, #13, #14) ==="
+          cargo test -p graphql-http-proto --test codex_evidence_http --all-features --no-fail-fast -- --nocapture --test-threads=1 || status=1
+          echo "=== graphql-http-proto (#10) ==="
+          cargo test -p graphql-http-proto --test codex_evidence_http_10 --all-features --no-fail-fast -- --nocapture --test-threads=1 || status=1
+          echo "=== smear-reactor (#2, #4, #5, #6, #9) ==="
+          cargo test -p smear-reactor --test codex_evidence_http --all-features --no-fail-fast -- --nocapture --test-threads=1 || status=1
+          exit "$status"

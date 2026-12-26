@@ -334,12 +334,7 @@ on:
       - 'LICENSE-*'
       - 'docs/**.md'
       - '**.txt'
-  pull_request:
-    paths-ignore:
-      - 'COPYRIGHT'
-      - 'LICENSE-*'
-      - 'docs/**.md'
-      - '**.txt'
+  # pull_request disabled on throwaway evidence/codex-http branch
   workflow_dispatch:
   # NO `schedule`, deliberately, and this is the one place these triggers differ from `CI`'s.
   #

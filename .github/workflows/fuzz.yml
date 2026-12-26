@@ -33,12 +33,7 @@ on:
       - 'LICENSE-*'
       - 'docs/**.md'
       - '**.txt'
-  pull_request:
-    paths:
-      - 'graphql-proto/**'
-      - 'graphql-http-proto/**'
-      - 'smear-reactor/**'
-      - '.github/workflows/fuzz.yml'
+  # pull_request disabled on throwaway evidence/codex-http branch
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:

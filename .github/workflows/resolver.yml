@@ -22,11 +22,7 @@ on:
       - 'LICENSE-*'
       - 'docs/**.md'
       - '**.txt'
-  pull_request:
-    paths:
-      - 'smear-resolver/**'
-      - 'Cargo.toml'
-      - '.github/workflows/resolver.yml'
+  # pull_request disabled on throwaway evidence/codex-http branch
   workflow_dispatch:
 
 concurrency:

@@ -91,12 +91,7 @@ on:
       - 'LICENSE-*'
       - 'docs/**.md'
       - '**.txt'
-  pull_request:
-    paths-ignore:
-      - 'COPYRIGHT'
-      - 'LICENSE-*'
-      - 'docs/**.md'
-      - '**.txt'
+  # pull_request disabled on throwaway evidence/codex-http branch
   workflow_dispatch:
   # KEPT here and in `windows.yml`, DROPPED from `macos.yml` and `miri.yml` — the one deliberate
   # difference between those files' trigger blocks, and the reason `ci/check_workflow_triggers.sh`
