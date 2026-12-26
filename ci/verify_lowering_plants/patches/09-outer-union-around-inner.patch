@@ -1,0 +1,18 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -775,7 +775,13 @@
+       self.push(key)?;
+       self.push(": ")?;
+       steps.push(Step::Text("}"));
+-    } else if !matches!(model.value(value).kind(), ValueKind::Variant(_)) {
++    } else if matches!(model.value(value).kind(), ValueKind::Variant(_)) {
++      let outer = super::union_member_key(model, member).unwrap_or_default();
++      self.push("{")?;
++      self.push(&outer)?;
++      self.push(": ")?;
++      steps.push(Step::Text("}"));
++    } else {
+       return Err(untold);
+     }
+     steps.push(Step::Value(value));

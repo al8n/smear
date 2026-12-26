@@ -1,0 +1,12 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -76,7 +76,7 @@
+ const FORM: &str = "leave the member out of the schema, or give it no default";
+ 
+ /// The alphabet of Base64: RFC 4648, section 4.
+-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+ 
+ /// What precedes a literal's text in the document that it is read in.
+ const BEFORE: &str = "input P { v: P = ";

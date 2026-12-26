@@ -1,0 +1,13 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -659,6 +659,9 @@
+         Step::Fields(mut rest) => {
+           // An entry with no name is a default that GraphQL fills itself.
+           let next = rest.left.find_map(|entry: &ObjectEntry| {
++            if matches!(model.value(entry.value()).kind(), ValueKind::Null) {
++              return None;
++            }
+             entry
+               .name()
+               .map(|at: Location| (entry.field(), at, entry.value()))

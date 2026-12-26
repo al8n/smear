@@ -1,0 +1,12 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/text.rs b/smear-compiler/src/graphqlx/lowered/text.rs
+--- a/smear-compiler/src/graphqlx/lowered/text.rs
++++ b/smear-compiler/src/graphqlx/lowered/text.rs
+@@ -48,7 +48,7 @@
+ const UNSIGNED_NUMBER: u32 = 53;
+ 
+ /// The same of a signed one.
+-const SIGNED_NUMBER: u32 = 54;
++const SIGNED_NUMBER: u32 = 53;
+ 
+ /// The names that GraphQL gives the roots of an operation each when nothing says otherwise.
+ const ROOTS: [(&str, &str); 3] = [

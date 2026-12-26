@@ -1,0 +1,11 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -881,6 +881,7 @@
+       let holds = match (kind, expected) {
+         (NodeKind::List(_), _) if element.is_some() => element.map(Holds::Elements),
+         (NodeKind::List(_) | NodeKind::Object(_), Takes::Literal) => Some(Holds::Kept),
++        (NodeKind::List(_), Takes::Bytes) => Some(Holds::Kept),
+         (NodeKind::Object(_), Takes::Object) => ty.map(Holds::Fields),
+         (NodeKind::List(_) | NodeKind::Object(_), _) => return Err(Stop::Untold(Why::Form)),
+         _ => None,

@@ -1,0 +1,16 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -934,11 +934,7 @@
+         let Some(read) = number::decimal_float(text.as_bytes()) else {
+           return spelling;
+         };
+-        let value = if single {
+-          read.single.map(f64::from)
+-        } else {
+-          read.value
+-        };
++        let value = read.value;
+         let Some(value) = value else {
+           return spelling;
+         };

@@ -1,0 +1,28 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -540,7 +540,23 @@
+   pub(super) fn default(&mut self, id: MemberId, within: RowId, used: Use) -> Written {
+     let model = self.lowered.model;
+     let member = model.member(id);
+-    let (Some(value), Some(written)) = (member.default(), member.ty()) else {
++    let Some(written) = member.ty() else {
++      return Ok(());
++    };
++    let adjacent = id
++      .get()
++      .checked_sub(1)
++      .map(MemberId::new)
++      .map(|prev: MemberId| model.member(prev))
++      .filter(|prev: &Member<'_>| {
++        prev.owner() == member.owner()
++          && prev.parent() == member.parent()
++          && prev.ty().is_some_and(|ty: crate::graphqlx::id::TypeExprId| {
++            model.type_expr(ty).ty() == model.type_expr(written).ty()
++          })
++      })
++      .and_then(|prev: Member<'_>| prev.default());
++    let Some(value) = member.default().or(adjacent) else {
+       return Ok(());
+     };
+     if let Some(None) = self.defaults.written.get(&value) {

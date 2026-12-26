@@ -1,0 +1,12 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -960,7 +960,7 @@
+         }
+         self.push(last)?;
+       }
+-      (NodeKind::Path { last, bare: true }, Takes::Literal) if names => self.push(last)?,
++      (NodeKind::Path { last, bare: true }, Takes::Literal) => self.push(last)?,
+       (NodeKind::Path { .. }, Takes::Literal) if names => return spelling,
+       (NodeKind::Path { .. }, _) => return Err(Stop::Untold(Why::Name)),
+       _ => return spelling,

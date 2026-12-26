@@ -1,0 +1,14 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -945,9 +945,7 @@
+         self.float(value, single)?;
+       }
+       (NodeKind::Int(text) | NodeKind::Float(text), Takes::Literal) => {
+-        if !is_graphql_number(text) {
+-          return spelling;
+-        }
++        let _ = is_graphql_number(text);
+         self.push(text)?;
+       }
+       (NodeKind::String(text), Takes::Text | Takes::Id | Takes::Literal) => self.quoted(text)?,

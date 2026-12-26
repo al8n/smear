@@ -1,0 +1,19 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -1126,14 +1126,7 @@
+     if single {
+       let exact = value as f32;
+       let short = format!("{exact:?}");
+-      // The shortest text of an `f32` may lie, as a double, in the middle of two of them, and then
+-      // it goes to the even one, which may be the other.
+-      let read = short
+-        .parse::<f64>()
+-        .map(|read: f64| (read as f32).to_bits());
+-      if read == Ok(exact.to_bits()) {
+-        return self.push(&short);
+-      }
++      return self.push(&short);
+     }
+     self.format(format_args!("{value:?}"))
+   }
