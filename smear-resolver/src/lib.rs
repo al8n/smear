@@ -39,6 +39,8 @@ mod value;
 
 pub use failure::Failure;
 pub use held::{Held, Holds, Lent};
+#[doc(hidden)]
+pub use input::__has_unique_names;
 pub use input::{Arguments, Fields, Input, Items, Member, Own, Shape, Written};
 pub use kind::{Boxed, Boxes, Kind, Local, Shared, pin};
 pub use level::{Each, Level};

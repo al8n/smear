@@ -72,8 +72,9 @@ impl fmt::Display for ServedType {
 
 /// The disagreements found while comparing a table with a schema, a line for each.
 ///
-/// What lies below a disagreeing argument reader is compared once the reader fits, and for a field
-/// answered twice only the later answer's type and arguments are compared.
+/// What lies below a disagreeing argument reader is compared once the reader fits, a hand-written
+/// object reader over a scalar of the schema's own is not checked for duplicate field names, and
+/// for a field answered twice only the later answer's type and arguments are compared.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mismatches(Vec<String>);
 

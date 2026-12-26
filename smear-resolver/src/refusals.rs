@@ -510,6 +510,56 @@ mod an_argument_that_nothing_reads {}
 /// ```
 mod arguments_that_say_nothing {}
 
+/// Two fields of `arguments!` do not read one name.
+///
+/// ```compile_fail,E0080
+/// use smear_resolver::arguments;
+///
+/// struct Pair {
+///   first: i32,
+///   second: i32,
+/// }
+///
+/// arguments!(Pair { first: "first", second: "first" });
+/// ```
+///
+/// ```
+/// use smear_resolver::arguments;
+///
+/// struct Pair {
+///   first: i32,
+///   second: i32,
+/// }
+///
+/// arguments!(Pair { first: "first", second: "second" });
+/// ```
+mod an_argument_read_twice {}
+
+/// Nor do two fields of `input!`.
+///
+/// ```compile_fail,E0080
+/// use smear_resolver::input;
+///
+/// struct Filter {
+///   min: i32,
+///   max: i32,
+/// }
+///
+/// input!(Filter = "Filter" { min: "min", max: "min" });
+/// ```
+///
+/// ```
+/// use smear_resolver::input;
+///
+/// struct Filter {
+///   min: i32,
+///   max: i32,
+/// }
+///
+/// input!(Filter = "Filter" { min: "min", max: "max" });
+/// ```
+mod an_input_field_read_twice {}
+
 /// A shared table has no shop that stays on its thread, whether its answers wait or block.
 ///
 /// ```compile_fail,E0277

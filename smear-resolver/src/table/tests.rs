@@ -1685,15 +1685,21 @@ fn two_types_of_one_name_are_two() {
 
 #[test]
 fn a_name_read_twice_is_refused_for_arguments_and_input_fields() {
-  // Via `arguments!` with two incompatible types on the same name.
-  struct DoubledArgs {
-    n: i32,
-    flag: bool,
+  // Via hand-written `Arguments::describe` with two incompatible types on the same name.
+  struct DoubledArgs;
+  impl<K: Kind> crate::Arguments<K> for DoubledArgs {
+    fn describe() -> Vec<crate::Member<K>> {
+      vec![
+        crate::Member::of::<i32>("n"),
+        crate::Member::of::<bool>("n"),
+      ]
+    }
+
+    fn read(_: &Fields<K>) -> Result<Self, Failure> {
+      Ok(Self)
+    }
   }
-  arguments!(DoubledArgs { n: "n", flag: "n" });
-  let via_args = now(|_: &Shop, _: &Root, args: &DoubledArgs, _| {
-    Ok::<_, Failure>(if args.flag { args.n } else { 0 })
-  });
+  let via_args = now(|_: &Shop, _: &Root, _: &DoubledArgs, _| Ok::<_, Failure>(0_i32));
   let wrong = [object("Query", [("count", via_args)])]
     .into_iter()
     .collect::<Answers<_>>()
@@ -1704,18 +1710,31 @@ fn a_name_read_twice_is_refused_for_arguments_and_input_fields() {
     "`Query.count` reads the argument `n` twice"
   );
 
-  // Via `input!` with two fields on the same input-object name.
-  struct DoubledInput {
-    a: i32,
-    b: bool,
+  // Via hand-written `Shape::object` with two incompatible field types on the same name.
+  struct DoubledInput;
+  impl<K: Kind> Input<K> for DoubledInput {
+    fn describe() -> Type {
+      Type::Named("Filter")
+    }
+
+    fn read(_: &Written<K>) -> Result<Self, Failure> {
+      Ok(Self)
+    }
+
+    fn shape() -> crate::Shape<K> {
+      crate::Shape::object::<Self>([
+        crate::Member::of::<i32>("n"),
+        crate::Member::of::<bool>("n"),
+      ])
+    }
   }
-  input!(DoubledInput = "Filter" { a: "n", b: "n" });
   struct WithFilter {
     filter: DoubledInput,
   }
   arguments!(WithFilter { filter: "filter" });
   let via_input = now(|_: &Shop, _: &Root, args: &WithFilter, _| {
-    Ok::<_, Failure>(if args.filter.b { args.filter.a } else { 0 })
+    let DoubledInput = args.filter;
+    Ok::<_, Failure>(0_i32)
   });
   let wrong = [object("Query", [("count", via_input)])]
     .into_iter()
