@@ -6,7 +6,9 @@ use core::{
   future::{Ready, ready},
   iter,
   marker::PhantomData,
+  num::NonZeroUsize,
   pin::Pin,
+  ptr::NonNull,
   task::{Context, Poll},
 };
 use std::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
@@ -380,15 +382,22 @@ impl<R: Resolver, K: Kind> Call<R, K> {
   }
 
   /// One answer for each parent, and a report of what went wrong inside.
-  fn done<P: 'static, T: Output<K>>(self, field: Name, answer: Result<Each<T>, Failure>) -> Done<K>
+  fn done<P: 'static, T: Output<K>>(
+    self,
+    field: Name,
+    of: Option<NonZeroUsize>,
+    answer: Result<Each<T>, Failure>,
+  ) -> Done<K>
   where
     K: Holds<Each<T>>,
   {
     let parents = self.parents.len();
     let done: Done<K> = match answer {
-      Ok(each) if each.len() == parents => each.into_values().collect(),
+      Ok(each) if of.is_some_and(|of| each.is_from(of)) && each.len() == parents => {
+        each.into_values().collect()
+      }
       // A root field has one answer, whoever asks for it.
-      Ok(each) if Parent::of::<P>().is_root() && each.len() == 1 => {
+      Ok(each) if each.is_one() && Parent::of::<P>().is_root() && each.len() == 1 => {
         let answers = each.into_values();
         answers
           .flat_map(|answer| iter::repeat_n(answer, parents))
@@ -443,8 +452,11 @@ where
     return Vec::new();
   }
   let read = A::read(&call.written).and_then(|args| Ok((args, call.lent::<P>()?)));
-  let answer = match read {
+  let (of, answer) = match read {
     Ok((args, parents)) => {
+      // `parents` is non-empty (`call.parents.is_empty()` returned above) and holds non-zero-sized
+      // `&P` references, so its base address stays unique while `answer` is polled.
+      let of = NonNull::from(parents.as_slice()).addr();
       let answer = level.asks.ask(
         call.resolver.get(),
         Level::of(&parents),
@@ -452,11 +464,11 @@ where
         call.cx(),
         TOKEN,
       );
-      answer.await.map_err(Into::into)
+      (Some(of), answer.await.map_err(Into::into))
     }
-    Err(failure) => Err(failure),
+    Err(failure) => (None, Err(failure)),
   };
-  call.done::<P, T>(field, answer)
+  call.done::<P, T>(field, of, answer)
 }
 
 impl<R, P, A, T, E, W> Runs<LevelOf<P, A, T, E, W>, R> for Shared

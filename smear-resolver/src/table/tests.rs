@@ -933,9 +933,220 @@ fn the_answers_of_another_level_are_refused() {
     vec!["internal error None".to_owned(); 2],
     vec!["Product.stock: an `Each` of another level was answered".to_owned()],
   );
-  // One of one is no answer for two, since only a root has one for all.
-  assert_eq!((other(1), other(3)), (refused.clone(), refused));
-  assert_eq!(other(2).0, ["Int(1)", "Int(2)"]);
+  // One of one is no answer for two, since only a root has one for all, and another level of the
+  // same length is refused as well.
+  assert_eq!(
+    (other(1), other(2), other(3)),
+    (refused.clone(), refused.clone(), refused)
+  );
+}
+
+#[test]
+fn a_sorted_copy_of_the_level_is_refused() {
+  let answers = object(
+    "Product",
+    [
+      (
+        "sorted",
+        blocking(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+          let mut sorted: Vec<&Product> = products.iter().collect();
+          sorted.sort_by(|a, b| a.id.cmp(&b.id));
+          Ok::<_, Failure>(Level::of(&sorted).map(|product| product.id.clone()))
+        }),
+      ),
+      (
+        "sortedJoined",
+        level(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+          pin(async move {
+            let mut sorted: Vec<&Product> = products.iter().collect();
+            sorted.sort_by(|a, b| a.id.cmp(&b.id));
+            Ok::<_, Failure>(
+              Level::of(&sorted)
+                .map(|product| {
+                  let id = product.id.clone();
+                  async move {
+                    step_back(1).await;
+                    Ok::<_, Failure>(id)
+                  }
+                })
+                .join()
+                .await,
+            )
+          })
+        }),
+      ),
+      (
+        "joined",
+        level(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+          pin(async move {
+            Ok::<_, Failure>(
+              products
+                .map(|product| {
+                  let id = product.id.clone();
+                  async move {
+                    step_back(1).await;
+                    Ok::<_, Failure>(id)
+                  }
+                })
+                .join()
+                .await,
+            )
+          })
+        }),
+      ),
+    ],
+  );
+  let schema = served("type Product { sorted: String!; sortedJoined: String!; joined: String! }");
+  let table = [answers]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&schema)
+    .unwrap();
+  let parents = || vec![of_product("tea"), of_product("cup"), of_product("mug")];
+  for field in ["sorted", "sortedJoined"] {
+    let shop = Held::<_, Shared>::new(Shop::default());
+    let at = number(&schema, "Product", field);
+    let done = told(block_on(
+      table
+        .call(at, call(&shop, 5, parents(), wrote([])))
+        .unwrap(),
+    ));
+    assert_eq!(done, ["internal error None"; 3]);
+    assert_eq!(
+      *shop.get().reported.lock().unwrap(),
+      [format!(
+        "Product.{field}: an `Each` of another level was answered"
+      )]
+    );
+  }
+  let shop = Held::<_, Shared>::new(Shop::default());
+  let at = number(&schema, "Product", "joined");
+  let done = told(block_on(
+    table
+      .call(at, call(&shop, 5, parents(), wrote([])))
+      .unwrap(),
+  ));
+  assert_eq!(done, ["Text(\"tea\")", "Text(\"cup\")", "Text(\"mug\")"]);
+  assert!(shop.get().reported.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_foreign_level_of_zero_sized_parents_is_refused() {
+  struct Tag;
+  object!(Tag = "Tag");
+  assert_eq!(core::mem::size_of::<Tag>(), 0);
+  let answers = object(
+    "Tag",
+    [
+      (
+        "foreign",
+        blocking(|_: &Shop, _: Level<'_, Tag>, _: &(), _| {
+          let other = [&Tag, &Tag];
+          Ok::<_, Failure>(Level::of(&other).map(|_| 1_i32))
+        }),
+      ),
+      (
+        "own",
+        blocking(|_: &Shop, tags: Level<'_, Tag>, _: &(), _| Ok::<_, Failure>(tags.map(|_| 1_i32))),
+      ),
+    ],
+  );
+  let schema = served("type Tag { foreign: Int!; own: Int! }");
+  let table = [answers]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&schema)
+    .unwrap();
+  let shop = Held::<_, Shared>::new(Shop::default());
+  let parents = || vec![of(Tag), of(Tag)];
+  let foreign = told(block_on(
+    table
+      .call(
+        number(&schema, "Tag", "foreign"),
+        call(&shop, 5, parents(), wrote([])),
+      )
+      .unwrap(),
+  ));
+  assert_eq!(foreign, ["internal error None"; 2]);
+  assert_eq!(
+    *shop.get().reported.lock().unwrap(),
+    ["Tag.foreign: an `Each` of another level was answered"]
+  );
+  let own = told(block_on(
+    table
+      .call(
+        number(&schema, "Tag", "own"),
+        call(&shop, 5, parents(), wrote([])),
+      )
+      .unwrap(),
+  ));
+  assert_eq!(own, ["Int(1)", "Int(1)"]);
+}
+
+#[test]
+fn a_foreign_level_on_a_root_field_is_refused() {
+  let answers = object(
+    "Query",
+    [
+      (
+        "foreignOne",
+        blocking(|_: &Shop, _: Level<'_, Root>, _: &(), _| {
+          Ok::<_, Failure>(Level::of(&[&Root]).map(|_| 1_i32))
+        }),
+      ),
+      (
+        "own",
+        blocking(|_: &Shop, roots: Level<'_, Root>, _: &(), _| {
+          Ok::<_, Failure>(roots.map(|_| 2_i32))
+        }),
+      ),
+      (
+        "single",
+        root(|_: &Shop, _: &(), _| pin(async { Ok::<_, Failure>(3_i32) })),
+      ),
+    ],
+  );
+  let schema = served("root Query { foreignOne: Int!; own: Int!; single: Int! }");
+  let table = [answers]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&schema)
+    .unwrap();
+  for count in [1, 2] {
+    let shop = Held::<_, Shared>::new(Shop::default());
+    let parents = || vec![of_root(); count];
+    let refused = told(block_on(
+      table
+        .call(
+          number(&schema, "Query", "foreignOne"),
+          call(&shop, 5, parents(), wrote([])),
+        )
+        .unwrap(),
+    ));
+    assert_eq!(refused, vec!["internal error None".to_owned(); count]);
+    assert_eq!(
+      *shop.get().reported.lock().unwrap(),
+      ["Query.foreignOne: an `Each` of another level was answered"]
+    );
+    let own = told(block_on(
+      table
+        .call(
+          number(&schema, "Query", "own"),
+          call(&shop, 5, parents(), wrote([])),
+        )
+        .unwrap(),
+    ));
+    assert_eq!(own, vec!["Int(2)".to_owned(); count]);
+    let single = told(block_on(
+      table
+        .call(
+          number(&schema, "Query", "single"),
+          call(&shop, 5, parents(), wrote([])),
+        )
+        .unwrap(),
+    ));
+    assert_eq!(single, vec!["Int(3)".to_owned(); count]);
+  }
 }
 
 fn of_product(id: &'static str) -> Object {

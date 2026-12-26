@@ -51,8 +51,9 @@ impl Shop {
 }
 ```
 
-- **An `Each` has one answer for each parent,** and only a `Level` makes one. One parent can fail
-  alone. An `Err` of the whole call is the error of each.
+- **An `Each` has one answer for each parent,** and only a `Level` makes one. A resolver must
+  answer the level it was given (`Level::of` is for tests); an `Each` from another level is refused
+  as an internal error. One parent can fail alone. An `Err` of the whole call is the error of each.
 - **For a service that knows one key at a time,** `products.map(|product|
   self.stock(product)).join()` awaits the calls side by side.
 - **A client reads of an error what a `Failure` states,** and an application states it. The text of
