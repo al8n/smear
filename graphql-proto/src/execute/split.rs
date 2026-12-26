@@ -172,6 +172,12 @@ where
   /// turn by [`Limits::max_response_slots`] like the slab it is a fact about. `Response::depth`
   /// says the same thing to a caller.
   pub(super) max_depth: u32,
+  /// Positions this operation has truncated away through [`restore`](Self::restore).
+  ///
+  /// Never lowered while an operation runs and cleared by [`reset`](Self::reset). Once this passes
+  /// [`Limits::max_response_slots`], list completion refuses a list on entry before fetching its
+  /// first element so rollback cannot repeat work across outer list elements.
+  pub(super) given_back: u32,
   pub(super) meta: Vec<Meta<'h, S, H::Store>>,
   pub(super) merged: Vec<<H::Store as Store<'h>>::Stored<Field<S>>>,
   pub(super) locations: Vec<SimpleSpan>,
@@ -380,6 +386,7 @@ where
         query_root,
         slots: Vec::new(),
         max_depth: 0,
+        given_back: 0,
         meta: Vec::new(),
         merged: Vec::new(),
         locations: Vec::new(),

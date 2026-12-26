@@ -8000,3 +8000,147 @@ fn an_introspection_argument_error_uses_the_span_captured_at_coercion() {
   assert_eq!(errors[0].locations(), &[value_span]);
   assert_eq!(arg_name_reads.get(), 1);
 }
+
+/// Repeated list rollbacks cannot exceed roughly twice `max_response_slots` in attempted
+/// inner-list elements, even when `max_selection_visits` is already exhausted.
+#[test]
+fn list_rollback_stops_repeated_collections_once_given_back_exceeds_slot_ceiling() {
+  const OUTER_LEN: usize = 16;
+  const INNER_LEN: usize = 32;
+  const MAX_VISITS: u32 = 6;
+  // Root (1) + `xs` (1) + outer index 0 (1) + 30 inner elements = 33 slots; element 30 of inner
+  // list 0 triggers rollback (`given_back = 30 <= 33`). Outer index 1 pushes slot 3 + 29 inner
+  // elements = 33 slots; element 29 triggers rollback (`given_back = 59 > 33`). From outer index 2
+  // onward, `given_back > MAX_SLOTS` refuses each inner list on entry before fetching element 0.
+  const MAX_SLOTS: u32 = 33;
+
+  #[derive(Clone, Copy, Debug)]
+  enum NestedVal {
+    Root,
+    OuterList,
+    InnerList,
+    Row,
+  }
+
+  struct CountingSpace {
+    outer_items_fetched: usize,
+    inner_items_fetched: usize,
+  }
+
+  impl Values for CountingSpace {
+    type Value = NestedVal;
+
+    fn is_null(&self, _: &NestedVal) -> bool {
+      false
+    }
+
+    fn as_bool(&self, _: &NestedVal) -> Option<bool> {
+      None
+    }
+
+    fn as_str<'a>(&'a self, _: &'a NestedVal) -> Option<&'a str> {
+      None
+    }
+
+    fn list_len(&self, value: &NestedVal) -> Option<usize> {
+      match value {
+        NestedVal::OuterList => Some(OUTER_LEN),
+        NestedVal::InnerList => Some(INNER_LEN),
+        NestedVal::Root | NestedVal::Row => None,
+      }
+    }
+
+    fn list_item(&mut self, value: &NestedVal, _: usize) -> NestedVal {
+      match value {
+        NestedVal::OuterList => {
+          self.outer_items_fetched += 1;
+          NestedVal::InnerList
+        }
+        NestedVal::InnerList => {
+          self.inner_items_fetched += 1;
+          NestedVal::Row
+        }
+        NestedVal::Root | NestedVal::Row => unreachable!("only lists have elements"),
+      }
+    }
+
+    fn type_name<'a>(&'a self, _: &'a NestedVal) -> Option<&'a str> {
+      None
+    }
+
+    fn coerce_leaf(&mut self, value: NestedVal, _: Leaf<'_>) -> Option<NestedVal> {
+      Some(value)
+    }
+
+    fn variable(&mut self, _: &str) -> Option<NestedVal> {
+      None
+    }
+  }
+
+  let (schema, document) = compile_against(
+    "type Query { xs: [[Row]] } type Row { k: Int }",
+    "{ xs { k } }",
+  );
+  let limits = Limits::new()
+    .with_max_response_slots(NonZeroU32::new(MAX_SLOTS).unwrap())
+    .with_max_selection_visits(NonZeroU32::new(MAX_VISITS).unwrap());
+
+  let mut space = CountingSpace {
+    outer_items_fetched: 0,
+    inner_items_fetched: 0,
+  };
+  let mut executor = Executor::with_limits(&schema, &document, limits);
+  executor
+    .start(&mut space, None, NestedVal::Root)
+    .expect("operation starts under six-visit budget");
+
+  let mut resolved_fields = 0usize;
+  while let Some(req) = executor.poll_resolve(&mut space) {
+    resolved_fields += 1;
+    let id = req.id();
+    assert_eq!(req.name(), "xs");
+    executor.handle_resolved(&mut space, id, NestedVal::OuterList);
+  }
+
+  assert_eq!(resolved_fields, 1);
+  // Before rollback exhaustion, outer index 0 builds 30 inner slots (given_back = 30 <= 33) and
+  // outer index 1 builds 29 inner slots (given_back = 59 > 33). From outer index 2 onward, every
+  // inner list is refused on entry before its first element is fetched.
+  assert_eq!(space.outer_items_fetched, OUTER_LEN);
+  assert_eq!(space.inner_items_fetched, 59);
+  assert_eq!(executor.split_ref().1.given_back, 59);
+
+  let response = executor.poll_response().expect("response is ready");
+  let slot_budget_errors = response
+    .errors()
+    .filter(|err| {
+      err.kind() == Kind::ExecutorBudget && err.resource() == Some(crate::Resource::ResponseSlots)
+    })
+    .count();
+  assert_eq!(response.error_count(), OUTER_LEN);
+  assert_eq!(slot_budget_errors, OUTER_LEN);
+  let outer_null_count = match response.data() {
+    Node::Object(mut fields) => match fields.next() {
+      Some((_, Node::List(items))) => items.filter(|(_, n)| matches!(n, Node::Null)).count(),
+      _ => 0,
+    },
+    _ => 0,
+  };
+  assert_eq!(outer_null_count, OUTER_LEN);
+
+  // `reset` clears `given_back`, so reusing the executor for a second operation reproduces the
+  // exact same attempt count rather than carrying the prior operation's rollback total.
+  let mut second_space = CountingSpace {
+    outer_items_fetched: 0,
+    inner_items_fetched: 0,
+  };
+  executor
+    .start(&mut second_space, None, NestedVal::Root)
+    .expect("second operation starts cleanly");
+  while let Some(req) = executor.poll_resolve(&mut second_space) {
+    let id = req.id();
+    executor.handle_resolved(&mut second_space, id, NestedVal::OuterList);
+  }
+  assert_eq!(second_space.outer_items_fetched, OUTER_LEN);
+  assert_eq!(second_space.inner_items_fetched, 59);
+}

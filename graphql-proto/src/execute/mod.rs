@@ -839,6 +839,11 @@ impl Limits {
   /// response large*: the position that happens to cross the line is blamed, and a driver reading
   /// the path should treat it as the point of exhaustion rather than the cause.
   ///
+  /// Positions truncated by an earlier rollback still count against the operation's rollback
+  /// allowance: once an operation has given back more than `max_response_slots` positions, further
+  /// lists are refused on entry with the same `ResponseSlots` budget error before their first
+  /// element is fetched, so repeated rollbacks cannot build more than about twice this ceiling.
+  ///
   /// It also makes the two *position* narrowings exact: a slot index and a list index are both
   /// `u32`, and `u32::MAX` is the tree's "no such slot" sentinel, so because a position is only
   /// created while the count is strictly below this ceiling, the largest index reachable is
@@ -3696,6 +3701,19 @@ where
         self.fail(slot, Raw::NotAList(FieldCoordinate { parent, field }));
         return;
       };
+      if self.given_back > self.limits.max_response_slots.get() {
+        let (parent, field) = self.owner(slot);
+        let limit = self.limits.max_response_slots.get();
+        self.fail(
+          slot,
+          Raw::ResponseBudget(FieldBudget {
+            parent,
+            field,
+            limit,
+          }),
+        );
+        return;
+      }
       self.slots[slot as usize].state = State::List;
       // Elements are appended one at a time and a later one can be refused, so the arm is a branch
       // that fails after allocating. Without the rollback an over-budget list nulls itself and goes
@@ -5124,6 +5142,7 @@ where
     // is no longer in the tree, which is this rule's own "nothing kept may make a second operation
     // cheaper than the first" read in the direction where the cost is memory rather than admission.
     self.max_depth = 0;
+    self.given_back = 0;
     self.meta.clear();
     self.merged.clear();
     self.locations.clear();
@@ -5389,6 +5408,10 @@ where
     );
     self.errors.truncate(mark.errors);
     self.error_extensions.truncate(mark.error_extensions);
+    let truncated = self.slots.len().saturating_sub(mark.slots);
+    self.given_back = self
+      .given_back
+      .saturating_add(u32::try_from(truncated).unwrap_or(u32::MAX));
     self.slots.truncate(mark.slots);
     self.meta.truncate(mark.meta);
     self.merged.truncate(mark.merged);
