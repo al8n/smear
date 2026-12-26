@@ -7,6 +7,7 @@
 //! [`Refused`], and the hook that asks for the default reports it.
 
 use std::{
+  borrow::Cow,
   collections::{BTreeMap, BTreeSet},
   rc::Rc,
 };
@@ -104,6 +105,15 @@ pub(crate) struct Call {
 pub(crate) enum Refused {
   /// `smear::codegen::unresolved`, at this value.
   Unresolved(Location),
+  /// `smear::codegen::unlowered-value` at `second`, with a label on `first`, when an object
+  /// literal of `def` sets `field` more than once. Kept without formatted text so shared constant
+  /// references deduplicate before any diagnostic string is allocated.
+  DuplicateField {
+    def: DefId,
+    field: MemberId,
+    first: Location,
+    second: Location,
+  },
   /// This report.
   Report(Box<Diagnostic>),
   /// A name, a type or a method plan the expression needs is missing, which an earlier stage
@@ -1192,7 +1202,7 @@ fn dispatch_generated(
       {
         return Err(Refused::report(size::refusal(excess, value.location())));
       }
-      reject_duplicate_fields(model, def_id, entries)?;
+      reject_duplicate_fields(def_id, entries)?;
       if cx.tables().is_one_of(def_id) {
         dispatch_one_of(cx, def_id, args, entries, value_id, work)
       } else {
@@ -1570,38 +1580,65 @@ fn too_many_left(at: Location) -> Refused {
 
 /// Refuses an object literal that writes the same field more than once, at the second name with a
 /// label on the first.
-fn reject_duplicate_fields(
-  model: &Model,
-  def_id: DefId,
-  entries: &[ObjectEntry],
-) -> Result<(), Refused> {
+fn reject_duplicate_fields(def: DefId, entries: &[ObjectEntry]) -> Result<(), Refused> {
   let mut seen: BTreeMap<MemberId, Location> = BTreeMap::new();
   for entry in entries {
-    if let Some(at) = entry.name() {
+    if let Some(second) = entry.name() {
       if let Some(&first) = seen.get(&entry.field()) {
-        let field = model.member(entry.field()).name();
-        return Err(duplicate_field(model.def(def_id), field, first, at));
+        return Err(Refused::DuplicateField {
+          def,
+          field: entry.field(),
+          first,
+          second,
+        });
       }
-      seen.insert(entry.field(), at);
+      seen.insert(entry.field(), second);
     }
   }
   Ok(())
 }
 
-/// `smear::codegen::unlowered-value` at `second`, with a label on `first`, when an object literal
-/// of `def` sets `field` more than once.
-fn duplicate_field(def: Def<'_>, field: &str, first: Location, second: Location) -> Refused {
-  let (kind, name) = (DiagnosticKind::UnloweredValue, def.name());
-  Refused::report(
-    Diagnostic::builder(kind.code(), second)
-      .severity(kind.severity())
-      .message(format!(
-        "`{name}.{field}` is given more than once in this literal"
-      ))
-      .label(first, "first given here")
-      .help("keep only one entry for the field")
-      .build(),
-  )
+/// Renders `text` verbatim up to `2 * EXCERPT_END` bytes, or elides the middle with `…` on UTF-8
+/// boundaries so diagnostic messages never multiply unbounded identifier lengths.
+fn excerpt(text: &str) -> Cow<'_, str> {
+  const EXCERPT_END: usize = 64;
+  if text.len() <= 2 * EXCERPT_END {
+    return Cow::Borrowed(text);
+  }
+  let mut head = EXCERPT_END;
+  while head > 0 && !text.is_char_boundary(head) {
+    head -= 1;
+  }
+  let mut tail = text.len() - EXCERPT_END;
+  while tail < text.len() && !text.is_char_boundary(tail) {
+    tail += 1;
+  }
+  if head >= tail {
+    return Cow::Borrowed(text);
+  }
+  Cow::Owned(format!("{}…{}", &text[..head], &text[tail..]))
+}
+
+/// Builds `smear::codegen::unlowered-value` at `second`, with a label on `first`, when an object
+/// literal of `def` sets `field` more than once.
+pub(crate) fn duplicate_field_diagnostic(
+  model: &Model,
+  def: DefId,
+  field: MemberId,
+  first: Location,
+  second: Location,
+) -> Diagnostic {
+  let kind = DiagnosticKind::UnloweredValue;
+  let def_name = excerpt(model.def(def).name());
+  let field_name = excerpt(model.member(field).name());
+  Diagnostic::builder(kind.code(), second)
+    .severity(kind.severity())
+    .message(format!(
+      "`{def_name}.{field_name}` is given more than once in this literal"
+    ))
+    .label(first, "first given here")
+    .help("keep only one entry for the field")
+    .build()
 }
 
 /// `smear::codegen::unlowered-value` at `at`, an entry of a literal of `def` for `field`, which the

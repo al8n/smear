@@ -1678,3 +1678,48 @@ fn repeated_written_input_fields_are_refused_with_label_on_first() {
     );
   }
 }
+
+#[test]
+fn shared_constant_with_long_duplicate_field_deduplicates_and_bounds_message() {
+  let field = format!("f_{}", "x".repeat(4096));
+  let mut text = format!(
+    "input Wide {{ {field}: Int! }}\n\
+     const BAD: Wide = {{ {field}: 1, {field}: 2 }}\n\
+     input Holder {{\n"
+  );
+  for index in 0..64 {
+    text.push_str(&format!("  r{index}: Wide! = BAD\n"));
+  }
+  text.push_str("}\ntype Query { f(holder: Holder): Int }\n");
+
+  let analysis = analyze_with_base(&[("schema.graphqlx", &text)], &CodegenOptions::new());
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let output = generate(&analysis, &CodegenOptions::new());
+  assert!(output.file().is_none());
+  let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+    panic!(
+      "expected one deduplicated report, got {}",
+      output.diagnostics().len()
+    );
+  };
+  assert_eq!(report.code(), DiagnosticKind::UnloweredValue.code());
+  assert_eq!(
+    report.primary().span().map(|span| span.start()),
+    text.find(&format!("{field}: 2")),
+    "{report:#?}"
+  );
+  assert_eq!(report.labels(), 1);
+  assert_eq!(
+    report
+      .label(0)
+      .expect("label on first field")
+      .location()
+      .span()
+      .map(|span| span.start()),
+    text.find(&format!("{field}: 1")),
+    "{report:#?}"
+  );
+  let rendered = report.to_string();
+  assert!(rendered.contains('…'), "{rendered}");
+  assert!(rendered.len() < 512, "len={}: {rendered}", rendered.len());
+}
