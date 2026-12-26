@@ -231,6 +231,8 @@ pub(super) enum ConstValKind {
   Object {
     def: DefId,
     fields: PoolRange,
+    /// Whether this object was coerced for another instantiation and converted to its read type.
+    converted: bool,
   },
   /// A union's: the member it is of, and the value under it.
   Variant {
@@ -1891,7 +1893,7 @@ impl Coercion<'_, '_, '_> {
           (Base::Map(types), ConstValKind::Map(items)) => {
             self.count_parts(part, items, types.key, types.value, Held::Map)
           }
-          (Base::Object(expected), ConstValKind::Object { def, fields }) if def == expected => {
+          (Base::Object(expected), ConstValKind::Object { def, fields, .. }) if def == expected => {
             self.count_fields(part, def, fields)
           }
           (_, ConstValKind::Scalar(scalar)) => {
@@ -2294,7 +2296,14 @@ impl Coercion<'_, '_, '_> {
       start,
       end: self.field_count(),
     };
-    self.give_children(close, ConstValKind::Object { def, fields });
+    self.give_children(
+      close,
+      ConstValKind::Object {
+        def,
+        fields,
+        converted: true,
+      },
+    );
     Ok(())
   }
 
@@ -2725,7 +2734,9 @@ impl Coercion<'_, '_, '_> {
       }
       ConstValKind::Set(items) => self.write_items(id, node, items, Held::Set, None, None),
       ConstValKind::Map(items) => self.write_items(id, node, items, Held::Map, None, None),
-      ConstValKind::Object { fields, .. } => self.write_fields(id, node, fields),
+      ConstValKind::Object {
+        fields, converted, ..
+      } => self.write_fields(id, node, fields, converted),
       ConstValKind::Variant { member, index, val } => {
         // As under a level of list, the next, or the root, is at the use still.
         let at_use = at_use
@@ -2783,11 +2794,12 @@ impl Coercion<'_, '_, '_> {
 
   /// Schedules the closing of `id`, an input object, and over it the writing of the fields `fields`
   /// it holds, the first first, each with its entry opened; one that is absent has none.
-  fn write_fields(&mut self, id: ValueId, node: u32, fields: PoolRange) {
+  fn write_fields(&mut self, id: ValueId, node: u32, fields: PoolRange, converted: bool) {
     self.stack.push(Task::CloseObject(CloseObjectTask {
       object: id,
       from: self.items.len(),
       entries: self.entries.len(),
+      converted,
     }));
     let tasks = self.stack.len();
     for place in fields.start..fields.end {

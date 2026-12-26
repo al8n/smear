@@ -472,7 +472,13 @@ enum Step<'a> {
   /// The rest of a map.
   Entries(Rest<slice::Iter<'a, (ValueId, ValueId)>>),
   /// The rest of an object.
-  Fields(Rest<slice::Iter<'a, ObjectEntry>>),
+  Fields {
+    /// The remaining entries.
+    rest: Rest<slice::Iter<'a, ObjectEntry>>,
+    /// Whether this object was coerced for another instantiation and must write out entries filled
+    /// by field defaults too.
+    write_filled: bool,
+  },
 }
 
 /// What is left of a value that holds others.
@@ -656,24 +662,34 @@ impl<'a> Writer<'_, 'a> {
           }
           None => self.push("]")?,
         },
-        Step::Fields(mut rest) => {
-          // An entry with no name is a default that GraphQL fills itself.
-          let next = rest.left.find_map(|entry: &ObjectEntry| {
-            entry
-              .name()
-              .map(|at: Location| (entry.field(), at, entry.value()))
-          });
+        Step::Fields {
+          mut rest,
+          write_filled,
+        } => {
+          // An entry with no name is a default that GraphQL fills itself, unless the object was
+          // coerced for another instantiation whose field defaults may differ from this one's.
+          let next = rest
+            .left
+            .find_map(|entry: &ObjectEntry| match entry.name() {
+              Some(at) => Some((entry.field(), Some(at), entry.value())),
+              None if write_filled && !self.is_left_out(entry.field()) => {
+                Some((entry.field(), None, entry.value()))
+              }
+              None => None,
+            });
           let Some((field, at, value)) = next else {
             self.push("}")?;
             continue;
           };
-          if self.is_left_out(field) {
+          if let Some(at) = at
+            && self.is_left_out(field)
+          {
             return Err(self.sets_left_out(default, field, at));
           }
           self.push(rest.comma())?;
           self.push(model.member(field).name())?;
           self.push(": ")?;
-          steps.extend([Step::Fields(rest), Step::Value(value)]);
+          steps.extend([Step::Fields { rest, write_filled }, Step::Value(value)]);
         }
         Step::Value(id) => {
           match self.one(id, &mut steps) {
@@ -732,7 +748,10 @@ impl<'a> Writer<'_, 'a> {
           }
         }
         self.push("{")?;
-        steps.push(Step::Fields(Rest::new(entries.iter())));
+        steps.push(Step::Fields {
+          rest: Rest::new(entries.iter()),
+          write_filled: value.is_converted_object(),
+        });
       }
       ValueKind::Variant(variant) => self.variant(value.ty(), variant, steps)?,
       ValueKind::Literal(literal) => {

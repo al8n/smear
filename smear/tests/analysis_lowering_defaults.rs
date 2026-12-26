@@ -3383,3 +3383,98 @@ mod corpora {
     assert!(stats.defaults_compared >= 500, "{stats:?}");
   }
 }
+
+/// An input-object constant coerced for one generic instantiation and read at another writes out
+/// every filled entry so GraphQL does not substitute the destination instantiation's own field
+/// defaults, while the same constant read at its coerced instantiation stays compact.
+#[test]
+fn converted_input_object_constant_writes_filled_entries() {
+  let source = "\
+input Cell<T = f32> {
+  x: T = 16777217.0
+  tag: Int
+}
+input Outer<T = f32> {
+  inner: Cell<T> = { tag: 1 }
+}
+const SEED: Cell<f32> = { tag: 1 }
+const WIDENED: Cell<f64> = SEED
+const OUT: Outer<f32> = {}
+type Query {
+  converted(p: Cell<f64> = SEED): Int
+  same(p: Cell<f32> = SEED): Int
+  transitive(p: Cell<f64> = WIDENED): Int
+  nested(o: Outer<f64> = OUT): Int
+}
+";
+  let analysis = analyzed(source);
+  let lowered = Lowering::new().lower(&analysis).expect("lowering succeeds");
+  let sdl = lowered.sdl();
+  let field_line = |prefix: &str| -> &str {
+    sdl
+      .lines()
+      .map(str::trim)
+      .find(|line: &&str| line.starts_with(prefix))
+      .unwrap_or_else(|| panic!("missing `{prefix}` in:\n{sdl}"))
+  };
+
+  // Converted uses write out the filled `x` rounded at `f32` (`16777216.0`), while the
+  // same-instantiation use omits `x` so GraphQL fills the `f32` instantiation's `x`.
+  assert!(
+    field_line("converted(p:").ends_with("= {x: 16777216.0, tag: 1}): Int"),
+    "{sdl}"
+  );
+  assert!(field_line("same(p:").ends_with("= {tag: 1}): Int"), "{sdl}");
+  assert!(
+    field_line("transitive(p:").ends_with("= {x: 16777216.0, tag: 1}): Int"),
+    "{sdl}"
+  );
+  assert!(
+    field_line("nested(o:").ends_with("= {inner: {x: 16777216.0, tag: 1}}): Int"),
+    "{sdl}"
+  );
+
+  // Executor defaults match the model across every closed argument default.
+  let schema = built(&lowered);
+  let mut met = Met::default();
+  hold_defaults(&analysis, &lowered, &schema, &|_: MemberId| false, &mut met);
+  assert_eq!(met.compared, 4, "{met:?}");
+  assert!(met.skipped_open >= 2, "{met:?}");
+
+  // A filled field left out by `Lowering::without` is skipped on a converted object rather than
+  // emitting a reference to a removed field.
+  let left_out_source = "\
+input Cell<T = f32> {
+  x: T = 16777217.0
+  hidden: Int = 9
+  tag: Int
+}
+const SEED: Cell<f32> = { tag: 1 }
+type Query {
+  converted(p: Cell<f64> = SEED): Int
+}
+";
+  let left_out_analysis = analyzed(left_out_source);
+  let left_out_lowered =
+    lower(&left_out_analysis, &["Cell.hidden"]).expect("omitted filled field lowers cleanly");
+  let left_out_sdl = left_out_lowered.sdl();
+  let left_out_line = left_out_sdl
+    .lines()
+    .map(str::trim)
+    .find(|line: &&str| line.starts_with("converted(p:"))
+    .unwrap_or_else(|| panic!("missing `converted(p:` in:\n{left_out_sdl}"));
+  assert!(
+    left_out_line.ends_with("= {x: 16777216.0, tag: 1}): Int"),
+    "{left_out_sdl}"
+  );
+  let left_out_model = left_out_analysis.model();
+  let mut left_out_met = Met::default();
+  hold_defaults(
+    &left_out_analysis,
+    &left_out_lowered,
+    &built(&left_out_lowered),
+    &|id: MemberId| left_out_model.member(id).name() == "hidden",
+    &mut left_out_met,
+  );
+  assert_eq!(left_out_met.compared, 1, "{left_out_met:?}");
+}

@@ -2204,6 +2204,8 @@ struct CloseObjectTask {
   from: usize,
   /// The first of the open entries it takes.
   entries: usize,
+  /// Whether this object was coerced for another instantiation and converted to its read type.
+  converted: bool,
 }
 
 /// A required field of an input object: [`Coercion::required`]'s row.
@@ -4726,7 +4728,14 @@ impl<'p> Coercion<'_, 'p, '_> {
       start: row,
       end: self.field_count(),
     };
-    self.give_children(close, ConstValKind::Object { def, fields });
+    self.give_children(
+      close,
+      ConstValKind::Object {
+        def,
+        fields,
+        converted: false,
+      },
+    );
     Ok(())
   }
 
@@ -5937,7 +5946,8 @@ impl<'p> Coercion<'_, 'p, '_> {
           object,
           from,
           entries,
-        }) => self.close_object(object, from, entries),
+          converted,
+        }) => self.close_object(object, from, entries, converted),
         Task::CloseVariant(close) => self.close_variant(close),
         Task::Value(write) => self.write_value(write),
       }
@@ -6762,6 +6772,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       object: id,
       from,
       entries,
+      converted: false,
     }));
     // The entries' tasks are pushed in order, then reversed, so that the first is made first.
     let tasks = self.stack.len();
@@ -7202,7 +7213,7 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// Gives the input object `object` its entries: the open entries from `entries` on, each with
   /// its value, the rows made since `from` among the open values' rows.
-  fn close_object(&mut self, object: ValueId, from: usize, entries: usize) {
+  fn close_object(&mut self, object: ValueId, from: usize, entries: usize, converted: bool) {
     let made = self.items.get(from..).unwrap_or_default();
     let open = self.entries.get_mut(entries..).unwrap_or_default();
     let filled = open.len().min(made.len());
@@ -7216,6 +7227,9 @@ impl<'p> Coercion<'_, 'p, '_> {
         .get(entries..entries.saturating_add(filled))
         .unwrap_or_default(),
     );
+    if converted {
+      self.builder.set_object_converted(object);
+    }
     self.items.truncate(from);
     self.idents.truncate(from);
     self.entries.truncate(entries);
