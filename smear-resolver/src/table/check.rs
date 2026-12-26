@@ -213,21 +213,27 @@ impl Schema<'_> {
 
   /// Whether `ours` stands for `served`, which has another name.
   fn stands_for(&self, ours: &str, served: &str, way: Way) -> bool {
-    match (served, way) {
-      ("Float", _) => ours == "Int" && way == Way::Out,
-      ("ID", Way::Out) => matches!(ours, "String" | "Int"),
-      ("ID", Way::In) => ours == "String",
-      ("Int", Way::In) => ours == "Float",
-      _ => match self.0.get(served) {
-        // A scalar of the schema's own may be held as any that a program has already.
-        Some(Of::Scalar) => !is_built_in(served) && is_built_in(ours),
-        Some(Of::Abstract(objects)) => match self.0.get(ours) {
-          // Whatever it is, the field can be that.
-          Some(Of::Abstract(ours)) => ours.iter().all(|object| objects.contains(object)),
-          _ => objects.iter().any(|object| object == ours),
-        },
+    match self.0.get(served) {
+      Some(Of::Scalar) => match (served, way) {
+        ("Float", Way::Out) => ours == "Int",
+        ("ID", Way::Out) => matches!(ours, "String" | "Int"),
+        ("ID", Way::In) => ours == "String",
+        ("Int", Way::In) => ours == "Float",
+        _ => !is_built_in(served) && is_built_in(ours),
+      },
+      None => match (served, way) {
+        ("Float", Way::Out) => ours == "Int",
+        ("ID", Way::Out) => matches!(ours, "String" | "Int"),
+        ("ID", Way::In) => ours == "String",
+        ("Int", Way::In) => ours == "Float",
         _ => false,
       },
+      Some(Of::Abstract(objects)) => match self.0.get(ours) {
+        // Whatever it is, the field can be that.
+        Some(Of::Abstract(ours)) => ours.iter().all(|object| objects.contains(object)),
+        _ => objects.iter().any(|object| object == ours),
+      },
+      _ => false,
     }
   }
 
@@ -251,16 +257,14 @@ impl Schema<'_> {
         None => None,
       }
     } else {
-      match served_name {
-        "Float" | "ID" => Some(ExpectedKind::Scalar),
-        _ => match self.0.get(served_name) {
-          Some(Of::Scalar) => Some(ExpectedKind::Scalar),
-          Some(Of::Abstract(_)) => match self.0.get(ours_name) {
-            Some(Of::Abstract(_)) => Some(ExpectedKind::Abstract),
-            _ => Some(ExpectedKind::Object),
-          },
-          _ => None,
+      match self.0.get(served_name) {
+        Some(Of::Scalar) => Some(ExpectedKind::Scalar),
+        Some(Of::Abstract(_)) => match self.0.get(ours_name) {
+          Some(Of::Abstract(_)) => Some(ExpectedKind::Abstract),
+          _ => Some(ExpectedKind::Object),
         },
+        None if matches!(served_name, "Float" | "ID") => Some(ExpectedKind::Scalar),
+        _ => None,
       }
     }?;
     if expected.matches(actual) {

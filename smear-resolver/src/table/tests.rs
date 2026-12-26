@@ -1945,6 +1945,241 @@ fn what_is_answered_is_of_the_kind_that_the_schema_has() {
   );
 }
 
+#[test]
+fn explicit_declarations_for_built_in_names_override_scalar_widening() {
+  struct IntRow {
+    value: Utf8Bytes,
+  }
+  object!(IntRow = "Int");
+
+  // Explicit `union ID = Int` + `type Int { value: String! }` without scalar `ID` or `Int`.
+  let union_id_schema = Served {
+    types: vec![
+      (
+        "Query".to_owned(),
+        Of::Object {
+          is_root: true,
+          fields: vec![ServedField {
+            number: 0,
+            name: "item".to_owned(),
+            ty: ty_of("ID!"),
+            takes: Vec::new(),
+          }],
+        },
+      ),
+      ("ID".to_owned(), Of::Abstract(vec!["Int".to_owned()])),
+      (
+        "Int".to_owned(),
+        Of::Object {
+          is_root: false,
+          fields: vec![ServedField {
+            number: 1,
+            name: "value".to_owned(),
+            ty: ty_of("String!"),
+            takes: Vec::new(),
+          }],
+        },
+      ),
+      ("String".to_owned(), Of::Scalar),
+    ],
+  };
+  let int_row_object = || object("Int", [("value", read(|row: &IntRow| row.value.clone()))]);
+  // Member object `object!(IntRow = "Int")` is accepted for `union ID = Int`.
+  assert!(
+    [
+      object(
+        "Query",
+        [("item", read(|_: &Root| IntRow { value: "x".into() }))],
+      ),
+      int_row_object(),
+    ]
+    .into_iter()
+    .collect::<Answers<Shop>>()
+    .check(&union_id_schema)
+    .is_ok()
+  );
+  // Scalar `i32` (`Int` scalar) is rejected for `union ID = Int`.
+  let wrong_scalar = [
+    object("Query", [("item", read(|_: &Root| 1_i32))]),
+    int_row_object(),
+  ]
+  .into_iter()
+  .collect::<Answers<Shop>>()
+  .check(&union_id_schema)
+  .unwrap_err();
+  assert_eq!(
+    wrong_scalar.to_string(),
+    "`Query.item` answers `Int` for `ID`, which expects an object, and its answer gives a scalar"
+  );
+  // Scalar `Utf8Bytes` (`String`) is not a member of `union ID = Int`.
+  let wrong_string = [
+    object("Query", [("item", read(|_: &Root| Utf8Bytes::from("id")))]),
+    int_row_object(),
+  ]
+  .into_iter()
+  .collect::<Answers<Shop>>()
+  .check(&union_id_schema)
+  .unwrap_err();
+  assert_eq!(
+    wrong_string.to_string(),
+    "`Query.item` is `ID!`, and its answer gives `String!`"
+  );
+
+  // Explicit `enum ID { A }` rejects `i32`/`String` answers and `String` argument readers, while
+  // accepting `enumeration!(IdEnum = "ID" { A = "A" })`.
+  #[derive(Clone, Copy)]
+  enum IdEnum {
+    A,
+  }
+  enumeration!(IdEnum = "ID" { A = "A" });
+  struct StringArg {
+    id: Utf8Bytes,
+  }
+  arguments!(StringArg { id: "id" });
+  let enum_id_schema = Served {
+    types: vec![
+      (
+        "Query".to_owned(),
+        Of::Object {
+          is_root: true,
+          fields: vec![
+            ServedField {
+              number: 0,
+              name: "item".to_owned(),
+              ty: ty_of("ID!"),
+              takes: Vec::new(),
+            },
+            ServedField {
+              number: 1,
+              name: "byId".to_owned(),
+              ty: ty_of("ID!"),
+              takes: vec![ServedInput {
+                name: "id".to_owned(),
+                ty: ty_of("ID!"),
+              }],
+            },
+          ],
+        },
+      ),
+      ("ID".to_owned(), Of::Enum(vec!["A".to_owned()])),
+    ],
+  };
+  let wrong_enum = [object(
+    "Query",
+    [
+      ("item", read(|_: &Root| 1_i32)),
+      (
+        "byId",
+        now(|_: &Shop, _: &Root, args: &StringArg, _| Ok::<_, Failure>(args.id.clone())),
+      ),
+    ],
+  )]
+  .into_iter()
+  .collect::<Answers<Shop>>()
+  .check(&enum_id_schema)
+  .unwrap_err();
+  assert_eq!(
+    wrong_enum.iter().collect::<Vec<_>>(),
+    [
+      "`Query.item` is `ID!`, and its answer gives `Int!`",
+      "`Query.byId` is `ID!`, and its answer gives `String!`",
+      "the argument `id` of `Query.byId` is `ID!`, and it is read as `String!`",
+    ]
+  );
+  struct EnumArg {
+    id: IdEnum,
+  }
+  arguments!(EnumArg { id: "id" });
+  assert!(
+    [object(
+      "Query",
+      [
+        ("item", read(|_: &Root| IdEnum::A)),
+        (
+          "byId",
+          now(|_: &Shop, _: &Root, args: &EnumArg, _| Ok::<_, Failure>(args.id)),
+        ),
+      ],
+    )]
+    .into_iter()
+    .collect::<Answers<Shop>>()
+    .check(&enum_id_schema)
+    .is_ok()
+  );
+
+  // Explicit `enum Int { A }` rejects `i32` on the same-name branch too.
+  let enum_int_schema = Served {
+    types: vec![
+      (
+        "Query".to_owned(),
+        Of::Object {
+          is_root: true,
+          fields: vec![ServedField {
+            number: 0,
+            name: "num".to_owned(),
+            ty: ty_of("Int!"),
+            takes: Vec::new(),
+          }],
+        },
+      ),
+      ("Int".to_owned(), Of::Enum(vec!["A".to_owned()])),
+    ],
+  };
+  let wrong_same_name = [object("Query", [("num", read(|_: &Root| 1_i32))])]
+    .into_iter()
+    .collect::<Answers<Shop>>()
+    .check(&enum_int_schema)
+    .unwrap_err();
+  assert_eq!(
+    wrong_same_name.to_string(),
+    "`Query.num` answers `Int`, which is an enum, and its answer gives a scalar"
+  );
+
+  // Ordinary implicit and explicit scalar `ID!` and `Float!` widenings remain intact.
+  let implicit_scalars = Served {
+    types: vec![(
+      "Query".to_owned(),
+      Of::Object {
+        is_root: true,
+        fields: vec![
+          ServedField {
+            number: 0,
+            name: "idStr".to_owned(),
+            ty: ty_of("ID!"),
+            takes: Vec::new(),
+          },
+          ServedField {
+            number: 1,
+            name: "idInt".to_owned(),
+            ty: ty_of("ID!"),
+            takes: Vec::new(),
+          },
+          ServedField {
+            number: 2,
+            name: "floatInt".to_owned(),
+            ty: ty_of("Float!"),
+            takes: Vec::new(),
+          },
+        ],
+      },
+    )],
+  };
+  assert!(
+    [object(
+      "Query",
+      [
+        ("idStr", read(|_: &Root| Utf8Bytes::from("id"))),
+        ("idInt", read(|_: &Root| 7_i32)),
+        ("floatInt", read(|_: &Root| 7_i32)),
+      ],
+    )]
+    .into_iter()
+    .collect::<Answers<Shop>>()
+    .check(&implicit_scalars)
+    .is_ok()
+  );
+}
+
 /// Which Rust types may answer, and may read, a type of the schema.
 #[test]
 fn what_fits_what() {
