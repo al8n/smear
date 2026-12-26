@@ -1,0 +1,13 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -543,6 +543,9 @@
+     let (Some(value), Some(written)) = (member.default(), member.ty()) else {
+       return Ok(());
+     };
++    if matches!(model.value(value).kind(), ValueKind::Null) {
++      return Ok(());
++    }
+     if let Some(None) = self.defaults.written.get(&value) {
+       return Ok(());
+     }

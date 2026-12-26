@@ -1,0 +1,26 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -785,6 +785,13 @@
+   /// Adds `default`, the value `id`, whose type names a type parameter, as it is for the type
+   /// `used` in the type of the row `within`.
+   fn open_default(&mut self, default: Stated<'a>, id: ValueId, within: RowId, used: Use) -> Told {
++    if let Some(Some(range)) = self.defaults.written.get(&id) {
++      let range = range.clone();
++      self.room(range.len())?;
++      self.text.extend_from_within(range);
++      return Ok(());
++    }
++    let start = self.text.len();
+     let literal: Literal<'a> = match self.lowered.model.value(id).kind() {
+       ValueKind::Literal(literal) => literal,
+       // `null`, and lists, sets and maps that are empty: the same for each instantiation.
+@@ -813,6 +820,8 @@
+     };
+     match self.literal(&nodes, Some(place)) {
+       Ok(()) => {
++        let range = start..self.text.len();
++        self.defaults.written.insert(id, Some(range));
+         self.defaults.read.insert(id, nodes);
+         Ok(())
+       }

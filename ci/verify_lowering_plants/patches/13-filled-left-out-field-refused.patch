@@ -1,0 +1,37 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -657,19 +657,23 @@
+           None => self.push("]")?,
+         },
+         Step::Fields(mut rest) => {
+-          // An entry with no name is a default that GraphQL fills itself.
+-          let next = rest.left.find_map(|entry: &ObjectEntry| {
+-            entry
+-              .name()
+-              .map(|at: Location| (entry.field(), at, entry.value()))
+-          });
+-          let Some((field, at, value)) = next else {
++          let mut found = None;
++          for entry in rest.left.by_ref() {
++            if self.is_left_out(entry.field()) {
++              let at = entry
++                .name()
++                .unwrap_or_else(|| model.value(entry.value()).location());
++              return Err(self.sets_left_out(default, entry.field(), at));
++            }
++            if entry.name().is_some() {
++              found = Some((entry.field(), entry.value()));
++              break;
++            }
++          }
++          let Some((field, value)) = found else {
+             self.push("}")?;
+             continue;
+           };
+-          if self.is_left_out(field) {
+-            return Err(self.sets_left_out(default, field, at));
+-          }
+           self.push(rest.comma())?;
+           self.push(model.member(field).name())?;
+           self.push(": ")?;

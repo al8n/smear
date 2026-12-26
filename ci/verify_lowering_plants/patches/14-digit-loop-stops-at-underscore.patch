@@ -1,0 +1,25 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -1094,7 +1094,7 @@
+     if scanned.negative {
+       self.push("-")?;
+     }
+-    for digits in text.trim_start_matches(['-', '_', '0']).split('_') {
++    if let Some(digits) = text.trim_start_matches(['-', '0']).split('_').next() {
+       self.push(digits)?;
+     }
+     Ok(())
+diff --git a/smear-compiler/src/graphqlx/coerce/number.rs b/smear-compiler/src/graphqlx/coerce/number.rs
+--- a/smear-compiler/src/graphqlx/coerce/number.rs
++++ b/smear-compiler/src/graphqlx/coerce/number.rs
+@@ -214,6 +214,9 @@
+     None if significant <= U128_DIGITS => {
+       let mut value: u128 = 0;
+       for &byte in digits {
++        if byte == b'_' {
++          break;
++        }
+         if let Some(next) = digit(byte, Radix::Decimal) {
+           value = value * 10 + u128::from(next);
+         }

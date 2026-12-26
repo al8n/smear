@@ -1,0 +1,23 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -540,7 +540,18 @@
+   pub(super) fn default(&mut self, id: MemberId, within: RowId, used: Use) -> Written {
+     let model = self.lowered.model;
+     let member = model.member(id);
+-    let (Some(value), Some(written)) = (member.default(), member.ty()) else {
++    let Some(written) = member.ty() else {
++      return Ok(());
++    };
++    let Some(value) = member.default().or_else(|| {
++      self
++        .lowered
++        .named
++        .closed
++        .rows
++        .def(used.ty)
++        .and_then(|def: DefId| model.def(def).default())
++    }) else {
+       return Ok(());
+     };
+     if let Some(None) = self.defaults.written.get(&value) {

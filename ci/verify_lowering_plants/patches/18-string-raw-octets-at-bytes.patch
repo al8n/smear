@@ -1,0 +1,12 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -951,7 +951,7 @@
+         self.push(text)?;
+       }
+       (NodeKind::String(text), Takes::Text | Takes::Id | Takes::Literal) => self.quoted(text)?,
+-      (NodeKind::String(text), Takes::Bytes) => self.base64(text.as_bytes())?,
++      (NodeKind::String(text), Takes::Bytes) => self.quoted(text)?,
+       (NodeKind::Path { last, .. }, Takes::Enum(def)) => {
+         // A constant that shares its name with a value of the enum is refused by the analysis, so
+         // a name that is a value's is that value.

@@ -1,0 +1,12 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -700,7 +700,7 @@
+       ValueKind::Int(int) => {
+         let as_text = match self.taken_by(value.ty()) {
+           Takes::Int(int) => is_text_integer(int),
+-          Takes::Id => false,
++          Takes::Id => true,
+           _ => return Err(Stop::Untold(Why::Form)),
+         };
+         let quote = if as_text { "\"" } else { "" };

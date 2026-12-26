@@ -1,0 +1,16 @@
+diff --git a/smear-compiler/src/graphqlx/coerce/number.rs b/smear-compiler/src/graphqlx/coerce/number.rs
+--- a/smear-compiler/src/graphqlx/coerce/number.rs
++++ b/smear-compiler/src/graphqlx/coerce/number.rs
+@@ -410,7 +410,11 @@
+     _ => return None,
+   };
+   let wide = spelled.parse::<f64>().ok()?;
+-  let single = spelled.parse::<f32>().ok()?;
++  let single = if !text.contains(&b'.') && !text.contains(&b'e') && !text.contains(&b'E') {
++    wide as f32
++  } else {
++    spelled.parse::<f32>().ok()?
++  };
+   Some(Float {
+     value: wide.is_finite().then_some(wide),
+     single: single.is_finite().then_some(single),

@@ -1,0 +1,18 @@
+diff --git a/smear-compiler/src/graphqlx/lowered/values.rs b/smear-compiler/src/graphqlx/lowered/values.rs
+--- a/smear-compiler/src/graphqlx/lowered/values.rs
++++ b/smear-compiler/src/graphqlx/lowered/values.rs
+@@ -658,10 +658,11 @@
+         },
+         Step::Fields(mut rest) => {
+           // An entry with no name is a default that GraphQL fills itself.
+-          let next = rest.left.find_map(|entry: &ObjectEntry| {
+-            entry
++          let next = rest.left.next().map(|entry: &ObjectEntry| {
++            let at = entry
+               .name()
+-              .map(|at: Location| (entry.field(), at, entry.value()))
++              .unwrap_or_else(|| model.value(entry.value()).location());
++            (entry.field(), at, entry.value())
+           });
+           let Some((field, at, value)) = next else {
+             self.push("}")?;
