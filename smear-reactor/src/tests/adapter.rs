@@ -339,8 +339,8 @@ fn message(text: &str) -> Vec<u8> {
 
 #[tokio::test(start_paused = true)]
 async fn a_panic_costs_a_field() {
-  // In what it answers, and in the call.
-  for name in ["panics", "explodes"] {
+  // In what it answers, in the call, and when dropping the completed future.
+  for name in ["panics", "explodes", "drop_panics"] {
     let site = Site::with(Options::new());
     let client = site.enter();
     client.send(&post(&format!("{{ {name} hello }}")));
@@ -351,6 +351,19 @@ async fn a_panic_costs_a_field() {
     assert!(text.contains(&data), "{text}");
     assert!(!text.contains("secret"), "{text}");
   }
+}
+
+/// A deferred source-opening future whose destructor panics after resolving becomes an internal
+/// error rather than stranding the subscription.
+#[tokio::test(start_paused = true)]
+async fn a_panic_in_a_deferred_source_drop_ends_the_subscription() {
+  let site = Site::with(Options::new());
+  let client = site.enter();
+  client.send(&streams("subscription { drop_panics }"));
+  pass(5_000).await;
+  let text = client.text();
+  assert!(text.contains("internal error"), "{text}");
+  assert!(!text.contains("secret"), "{text}");
 }
 
 /// What else runs on a socket goes on when a resolver panics before it returns.

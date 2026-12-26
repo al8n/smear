@@ -240,11 +240,14 @@ fn internal<V>() -> FieldError<V> {
   FieldError::new("internal error")
 }
 
-/// Awaits what a resolver or a source answers later. A panic is an error.
+/// Awaits what a resolver or a source answers later, and drops the future inside the unwind
+/// boundary too so a panic in its destructor becomes an internal field error instead of stranding
+/// the operation.
 async fn caught<T, V>(
   future: BoxFuture<'static, Result<T, FieldError<V>>>,
 ) -> Result<T, FieldError<V>> {
-  let answer = AssertUnwindSafe(future).catch_unwind().await;
+  let awaited = async move { future.await };
+  let answer = AssertUnwindSafe(awaited).catch_unwind().await;
   answer.unwrap_or_else(|_| Err(internal()))
 }
 

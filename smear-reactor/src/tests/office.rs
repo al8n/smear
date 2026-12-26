@@ -326,6 +326,29 @@ async fn panics<T>(text: &'static str) -> T {
   panic!("{text}")
 }
 
+/// A future that resolves to `value` on its first poll and panics when dropped afterward.
+struct DropPanics<T> {
+  value: Option<T>,
+  text: &'static str,
+}
+
+impl<T: Unpin> Future for DropPanics<T> {
+  type Output = T;
+
+  fn poll(
+    mut self: core::pin::Pin<&mut Self>,
+    _cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<Self::Output> {
+    core::task::Poll::Ready(self.value.take().expect("polled once"))
+  }
+}
+
+impl<T> Drop for DropPanics<T> {
+  fn drop(&mut self) {
+    panic!("{}", self.text);
+  }
+}
+
 /// An error whose extensions say its number.
 fn error(message: &str) -> FieldError<TestValue> {
   let mut extensions = Extensions::new(&Limits::new());
@@ -369,6 +392,12 @@ impl AsyncHandler<TestApp> for Office {
       "must" => return Answer::Now(Err(FieldError::new("must"))),
       "panics" => return Answer::Later(Box::pin(panics("a secret"))),
       "explodes" => panic!("a field that panics in the call"),
+      "drop_panics" => {
+        return Answer::Later(Box::pin(DropPanics {
+          value: Some(Ok(TestValue::Text("ok".to_owned()))),
+          text: "a secret in field drop",
+        }));
+      }
       _ => {
         let held = self.held(field.path().to_string());
         return Answer::Later(Box::pin(async { Ok(held.await) }));
@@ -386,6 +415,14 @@ impl AsyncHandler<TestApp> for Office {
       "shut" => SourceAnswer::Now(Err(error("shut"))),
       "late" => SourceAnswer::Later(Box::pin(async { Err(error("late")) })),
       "bursts" => panic!("a source that panics in the call"),
+      "drop_panics" => {
+        let stream: super::reactor::SourceStream<TestValue> =
+          Box::pin(iter([Ok(TestValue::Int(1))]));
+        SourceAnswer::Later(Box::pin(DropPanics {
+          value: Some(Ok(stream)),
+          text: "a secret in source drop",
+        }))
+      }
       // One event, when the row says so.
       "pends" => {
         let held = self.held("pends".to_owned());
