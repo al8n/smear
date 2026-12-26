@@ -92,6 +92,32 @@ pub(super) struct Work {
   pub(super) member_comparisons: u64,
 }
 
+/// What the first application of a directive says for one string argument.
+#[derive(Clone, Copy)]
+enum Applied<'a> {
+  /// The directive is not applied.
+  NotApplied,
+  /// The directive is applied without the argument.
+  Omitted,
+  /// The argument's value is a string.
+  String(&'a str),
+  /// The argument's value is not a string (for example, `null`), at the application's location.
+  Other(Location),
+}
+
+/// What `@deprecated` says of a member.
+#[derive(Clone, Copy)]
+enum Deprecation<'a> {
+  /// Not deprecated.
+  None,
+  /// Deprecated without a `reason` argument.
+  Default,
+  /// Deprecated with a string `reason`.
+  Reason(&'a str),
+  /// Deprecated with a non-string `reason`, already reported.
+  Refused,
+}
+
 /// The text being written.
 pub(super) struct Writer<'l, 'a> {
   /// The schema.
@@ -111,7 +137,7 @@ pub(super) struct Writer<'l, 'a> {
   /// The most simultaneously open brackets admitted when re-parsing a default literal.
   pub(super) max_nesting_depth: usize,
   /// What `@deprecated` says of each member that was asked, read once however many types have it.
-  deprecations: BTreeMap<MemberId, Option<Option<&'a str>>>,
+  deprecations: BTreeMap<MemberId, Deprecation<'a>>,
   /// Whether each input object definition that was asked applies `@oneOf`, read once however many
   /// instantiations it has.
   one_of: BTreeMap<DefId, bool>,
@@ -262,29 +288,28 @@ impl<'l, 'a> Writer<'l, 'a> {
     None
   }
 
-  /// The value of the argument `argument` of the first application of `directive` among
-  /// `applications`: `None` when the directive is not applied, and `Some(None)` when it gives the
-  /// argument no string.
+  /// What the first application of `directive` among `applications` says for `argument`.
   fn applied(
     &mut self,
     applications: &[ApplicationId],
     directive: DefId,
     argument: &str,
-  ) -> Option<Option<&'a str>> {
+  ) -> Applied<'a> {
     let model = self.lowered.model;
-    let one = self.application(applications, directive)?;
-    Some(
-      one
-        .arguments()
-        .iter()
-        .find(|given: &&ApplicationArgument| model.member(given.argument()).name() == argument)
-        .and_then(
-          |given: &ApplicationArgument| match model.value(given.value()).kind() {
-            ValueKind::String(text) => Some(text),
-            _ => None,
-          },
-        ),
-    )
+    let Some(one) = self.application(applications, directive) else {
+      return Applied::NotApplied;
+    };
+    let Some(given) = one
+      .arguments()
+      .iter()
+      .find(|given: &&ApplicationArgument| model.member(given.argument()).name() == argument)
+    else {
+      return Applied::Omitted;
+    };
+    match model.value(given.value()).kind() {
+      ValueKind::String(text) => Applied::String(text),
+      _ => Applied::Other(one.location()),
+    }
   }
 
   /// Whether `of`, the input object `def`, applies `@oneOf`, remembered for all its
@@ -308,9 +333,10 @@ impl<'l, 'a> Writer<'l, 'a> {
       return url;
     }
     let model = self.lowered.model;
-    let url = self
-      .applied(of.applications(), model.builtins().specified_by(), "url")
-      .flatten();
+    let url = match self.applied(of.applications(), model.builtins().specified_by(), "url") {
+      Applied::String(url) => Some(url),
+      Applied::NotApplied | Applied::Omitted | Applied::Other(_) => None,
+    };
     self.specified_by.insert(def, url);
     url
   }
@@ -872,25 +898,40 @@ impl<'l, 'a> Writer<'l, 'a> {
     let deprecation = if let Some(&found) = self.deprecations.get(&member) {
       found
     } else {
-      let found = self.applied(
+      let found = match self.applied(
         model.member(member).applications(),
         model.builtins().deprecated(),
         "reason",
-      );
+      ) {
+        Applied::NotApplied => Deprecation::None,
+        Applied::Omitted => Deprecation::Default,
+        Applied::String(reason) => Deprecation::Reason(reason),
+        Applied::Other(at) => {
+          if let Some(report) = self.reports.start(DiagnosticKind::UnsupportedInGraphql, at) {
+            self.reports.keep(
+              report
+                .message("`@deprecated` gives a non-string `reason`, which GraphQL cannot express")
+                .help("omit `reason` to use GraphQL's default, or give a string"),
+            );
+          }
+          Deprecation::Refused
+        }
+      };
       self.deprecations.insert(member, found);
       found
     };
-    let Some(reason) = deprecation else {
-      return Ok(());
-    };
-    self.push(" @deprecated")?;
-    if let Some(reason) = reason
-      && reason != NO_REASON
-    {
-      self.push("(reason: ")?;
-      self.quoted(reason)?;
-      self.push(")")?;
+    match deprecation {
+      Deprecation::None | Deprecation::Refused => Ok(()),
+      Deprecation::Default => self.push(" @deprecated"),
+      Deprecation::Reason(reason) => {
+        self.push(" @deprecated")?;
+        if reason != NO_REASON {
+          self.push("(reason: ")?;
+          self.quoted(reason)?;
+          self.push(")")?;
+        }
+        Ok(())
+      }
     }
-    Ok(())
   }
 }

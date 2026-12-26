@@ -1813,3 +1813,62 @@ type Query {
     );
   }
 }
+
+/// `@deprecated` with a `null` reason (when the root redeclares `@deprecated` with a nullable
+/// `reason`) is refused at the application with `UnsupportedInGraphql` instead of silently
+/// emitting `@deprecated` with GraphQL's default `"No longer supported"` reason.
+#[test]
+fn null_deprecation_reason_is_refused_at_application() {
+  let explicit_null = "\
+directive @deprecated(reason: String) on FIELD_DEFINITION
+type Query { old: Int @deprecated(reason: null) }
+";
+  let analysis = analyzed(explicit_null);
+  let reports = Lowering::new()
+    .lower(&analysis)
+    .expect_err("null deprecation reason must be refused");
+  assert_eq!(
+    said(explicit_null, &reports),
+    one(UNSUPPORTED, "@deprecated(reason: null)")
+  );
+
+  // Default-filled `null` reason is refused once across multiple generic instantiations.
+  let default_null = "\
+directive @deprecated(reason: String = null) on FIELD_DEFINITION
+type Box<T> { old: T @deprecated }
+type Query { a: Box<Int> b: Box<String> }
+";
+  let analysis = analyzed(default_null);
+  let reports = Lowering::new()
+    .lower(&analysis)
+    .expect_err("default null deprecation reason must be refused");
+  assert_eq!(
+    said(default_null, &reports),
+    one(UNSUPPORTED, "@deprecated")
+  );
+
+  // Omitted `reason` (with no default) and string `reason` still lower normally.
+  let valid = "\
+directive @deprecated(reason: String) on FIELD_DEFINITION
+type Query {
+  bare: Int @deprecated
+  custom: Int @deprecated(reason: \"use newer\")
+}
+";
+  let analysis = analyzed(valid);
+  let lowered = Lowering::new()
+    .lower(&analysis)
+    .expect("omitted and string reasons lower cleanly");
+  assert!(
+    lowered.sdl().contains("bare: Int @deprecated\n"),
+    "{}",
+    lowered.sdl()
+  );
+  assert!(
+    lowered
+      .sdl()
+      .contains("custom: Int @deprecated(reason: \"use newer\")\n"),
+    "{}",
+    lowered.sdl()
+  );
+}
