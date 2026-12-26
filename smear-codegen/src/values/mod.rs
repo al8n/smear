@@ -1877,25 +1877,11 @@ pub(crate) fn holds_literal_at_param(model: &Model, value: ValueId) -> bool {
     crate::steps::tick();
     let value = model.value(id);
     match value.kind() {
-      ValueKind::Literal(_) if ty_mentions_param(model, value.ty()) => return true,
+      ValueKind::Literal(_) if !model.ty(value.ty()).is_closed() => return true,
       ValueKind::List(held) | ValueKind::Set(held) => stack.extend(held.iter().copied()),
       ValueKind::Map(held) => stack.extend(held.iter().flat_map(|&(key, held)| [key, held])),
       ValueKind::Object(held) => stack.extend(held.iter().map(|entry| entry.value())),
       ValueKind::Variant(held) => stack.extend(held.value()),
-      _ => {}
-    }
-  }
-  false
-}
-
-/// Whether `root_ty` names any type parameter anywhere inside it.
-fn ty_mentions_param(model: &Model, root_ty: TyId) -> bool {
-  let mut stack = vec![root_ty];
-  while let Some(ty_id) = stack.pop() {
-    match model.ty(ty_id).kind() {
-      TyKind::Param(_) => return true,
-      TyKind::List(elem) => stack.push(elem),
-      TyKind::Named(named) => stack.extend(named.args().iter().copied()),
       _ => {}
     }
   }
@@ -1927,7 +1913,7 @@ fn unlowered_value(model: &Model, value_id: ValueId) -> Refused {
   let value = model.value(value_id);
   let kind = DiagnosticKind::UnloweredValue;
   let (message, help) = match value.kind() {
-    ValueKind::Literal(_) if ty_mentions_param(model, value.ty()) => (
+    ValueKind::Literal(_) if !model.ty(value.ty()).is_closed() => (
       "this default inside a generic definition has no single Rust expression for every type \
        argument",
       "supply the field's default with `@rust(default: \"…\")` using an expression valid for \

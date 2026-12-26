@@ -1578,3 +1578,62 @@ fn a_generic_unions_own_default() {
     &["::A(0i32)", "Default for T"],
   );
 }
+
+#[test]
+fn closed_and_open_nested_generic_types_check_closure_in_constant_time() {
+  let nested = |leaf: &str, depth: usize| -> String {
+    let mut ty = String::from(leaf);
+    for _ in 0..depth {
+      ty = format!("Fan<{ty}>");
+    }
+    ty
+  };
+
+  // Twelve nested 8-way default-argument layers expand to 8^12 paths if walked as a tree,
+  // whereas checking `Ty::is_closed()` finishes in O(1).
+  let closed_ty = nested("Int", 12);
+  let closed = format!(
+    "scalar Fan<T, A = T, B = T, C = T, D = T, E = T, F = T, G = T>\n\
+     type Query {{\n\
+       probe: {closed_ty} = 0 @repr(lang: \"rust\", type: \"i32\")\n\
+     }}\n"
+  );
+  let reports = refused(&closed, &CodegenOptions::new());
+  let [(_, help)] = reports.as_slice() else {
+    panic!("expected one unlowered-value report, got {reports:#?}");
+  };
+  assert!(help.contains("@rust(literal:"), "{help}");
+
+  let open_ty = nested("U", 12);
+  let open = format!(
+    "scalar Fan<T, A = T, B = T, C = T, D = T, E = T, F = T, G = T>\n\
+     type Holder<U> {{\n\
+       keep: U\n\
+       probe: {open_ty} = 0 @repr(lang: \"rust\", type: \"i32\")\n\
+     }}\n\
+     type Query {{ h: Holder<Int> }}\n"
+  );
+  let reports = refused(&open, &CodegenOptions::new());
+  let [(_, help)] = reports.as_slice() else {
+    panic!("expected one unlowered-value report, got {reports:#?}");
+  };
+  assert!(help.contains("every type argument"), "{help}");
+
+  // Verify `holds_literal_at_param` agrees directly on both closed and open deep types.
+  for (source, owner, expected) in [
+    (&closed, "^::app::Query", false),
+    (&open, "^::app::Holder", true),
+  ] {
+    let analysis = analyze_with_base(&[("schema.graphqlx", source)], &CodegenOptions::new());
+    let model = analysis.model();
+    let def = model.lookup(Namespace::Type, owner).expect("owner def");
+    let probe = model
+      .def(def)
+      .fields()
+      .into_iter()
+      .find(|&id| model.member(id).name() == "probe")
+      .expect("probe field");
+    let default = model.member(probe).default().expect("probe default");
+    assert_eq!(super::holds_literal_at_param(model, default), expected);
+  }
+}
