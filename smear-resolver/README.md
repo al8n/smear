@@ -51,8 +51,9 @@ impl Shop {
 }
 ```
 
-- **An `Each` has one answer for each parent,** and only a `Level` makes one. One parent can fail
-  alone. An `Err` of the whole call is the error of each.
+- **An `Each` has one answer for each parent,** and only a `Level` makes one. A resolver must
+  answer the level it was given (`Level::of` is for tests); an `Each` from another level is refused
+  as an internal error. One parent can fail alone. An `Err` of the whole call is the error of each.
 - **For a service that knows one key at a time,** `products.map(|product|
   self.stock(product)).join()` awaits the calls side by side.
 - **A client reads of an error what a `Failure` states,** and an application states it. The text of
@@ -69,7 +70,9 @@ impl Shop {
 | `Local` | stay on one, as in a server with a program on each core | an `Rc`, a `RefCell` |
 
 A program that blocks has no futures, and is a `Local` one. What a resolver is given is the same
-type in each: `Level`, `Each`, `Cx` and `Failure` know no kind.
+type in each: `Level`, `Each`, `Cx` and `Failure` know no kind. The table is shared by all threads
+in either kind, so an answer's closure is `Send + Sync`, and what stays on one thread lives in the
+resolver.
 
 ## A table by hand
 
@@ -172,7 +175,9 @@ let shop: Answers<Shop> = [
   String ``. A name that a reader does not know is refused, and never read as left out.
 - **Whoever serves a schema compares the table with it** before anything runs, and says at once
   each field that nothing answers, each that the schema does not have, and each whose types do not
-  agree. All answers of one object type read one Rust type.
+  agree. For an answer, the check compares its type and kind (object, scalar, enum, list, or
+  abstract) where both sides say it; enum values and union members of an answer are not compared.
+  All answers of one object type read one Rust type.
 
 ## What a resolver made
 

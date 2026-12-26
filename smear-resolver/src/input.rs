@@ -293,6 +293,9 @@ impl<K: Kind> Shape<K> {
   }
 
   /// An input object of these fields.
+  ///
+  /// A hand-written object reader over a scalar of the schema's own is not checked for duplicate
+  /// field names at start-up.
   pub fn object<T: Input<K>>(fields: impl IntoIterator<Item = Member<K>>) -> Self {
     Self::new::<T>(Made::Object(fields.into_iter().collect()))
   }
@@ -415,13 +418,44 @@ impl<T: Input<K>, K: Kind> Input<K> for Box<T> {
   }
 }
 
-/// Says which argument each field of a struct holds.
+/// Whether every name in `names` is distinct.
+#[doc(hidden)]
+pub const fn __has_unique_names(mut names: &[&str]) -> bool {
+  while let [first, rest @ ..] = names {
+    let mut others = rest;
+    while let [other, tail @ ..] = others {
+      let (mut left, mut right) = (first.as_bytes(), other.as_bytes());
+      if left.len() == right.len() {
+        while let ([a, a_rest @ ..], [b, b_rest @ ..]) = (left, right) {
+          if *a != *b {
+            break;
+          }
+          left = a_rest;
+          right = b_rest;
+        }
+        if left.is_empty() {
+          return false;
+        }
+      }
+      others = tail;
+    }
+    names = rest;
+  }
+  true
+}
+
+/// Says which argument each field of a struct holds. Two fields may not read the same name.
 ///
 /// It states no default. One that the schema has is there when this reads. What nobody wrote is
-/// `null` to it: `None`, or an error where the field is no `Option`.
+/// `null` to it: `None`, or an error where the field's type reads no `null`.
 #[macro_export]
 macro_rules! arguments {
   ($type:ty { $($field:ident: $name:literal),+ $(,)? }) => {
+    const _: () = ::core::assert!(
+      $crate::__has_unique_names(&[$($name),+]),
+      "`arguments!` reads a name twice",
+    );
+
     impl<K: $crate::Kind> $crate::Arguments<K> for $type {
       fn describe() -> ::std::vec::Vec<$crate::Member<K>> {
         ::std::vec![$($crate::Member::like($name, |args: &Self| &args.$field)),+]
@@ -436,11 +470,17 @@ macro_rules! arguments {
 }
 
 /// Says which input object of the schema a struct stands for, and which field each of its own is.
+/// Two fields may not read the same name.
 ///
 /// It states no default, as [`arguments!`](crate::arguments) does not.
 #[macro_export]
 macro_rules! input {
   ($type:ty = $of:literal { $($field:ident: $name:literal),+ $(,)? }) => {
+    const _: () = ::core::assert!(
+      $crate::__has_unique_names(&[$($name),+]),
+      "`input!` reads a name twice",
+    );
+
     impl<K: $crate::Kind> $crate::Input<K> for $type {
       fn describe() -> $crate::Type {
         $crate::Type::Named($of)
@@ -494,6 +534,10 @@ macro_rules! enumeration {
     impl<K: $crate::Kind> $crate::Output<K> for $type {
       fn describe() -> $crate::Type {
         $crate::Type::Named($of)
+      }
+
+      fn __kind() -> ::core::option::Option<$crate::OutputKind> {
+        ::core::option::Option::Some($crate::OutputKind::Enum)
       }
 
       fn view(value: $crate::Lent<'_, Self, K>) -> $crate::Value<K> {

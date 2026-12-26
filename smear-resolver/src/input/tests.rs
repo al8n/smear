@@ -274,6 +274,27 @@ fn a_field_without_arguments_has_none<K: Kind>() {
   assert_eq!(<() as Arguments<K>>::read(&wrote([])).unwrap(), ());
 }
 
+const _: () = {
+  assert!(super::__has_unique_names(&[]));
+  assert!(super::__has_unique_names(&["a"]));
+  assert!(super::__has_unique_names(&["a", "b", "ab", "ba", ""]));
+  assert!(!super::__has_unique_names(&["a", "a"]));
+  assert!(!super::__has_unique_names(&["a", "b", "a"]));
+  assert!(!super::__has_unique_names(&["a", "b", "c", "b"]));
+  assert!(!super::__has_unique_names(&["", ""]));
+};
+
+#[test]
+fn unique_name_check_matches_exact_text() {
+  assert!(super::__has_unique_names(&[]));
+  assert!(super::__has_unique_names(&["a"]));
+  assert!(super::__has_unique_names(&["a", "b", "ab", "ba", ""]));
+  assert!(!super::__has_unique_names(&["a", "a"]));
+  assert!(!super::__has_unique_names(&["a", "b", "a"]));
+  assert!(!super::__has_unique_names(&["a", "b", "c", "b"]));
+  assert!(!super::__has_unique_names(&["", ""]));
+}
+
 in_both_kinds! {
   a_leaf_is_read_by_what_was_written,
   a_null_is_read_where_it_may_stand,

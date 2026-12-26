@@ -933,9 +933,220 @@ fn the_answers_of_another_level_are_refused() {
     vec!["internal error None".to_owned(); 2],
     vec!["Product.stock: an `Each` of another level was answered".to_owned()],
   );
-  // One of one is no answer for two, since only a root has one for all.
-  assert_eq!((other(1), other(3)), (refused.clone(), refused));
-  assert_eq!(other(2).0, ["Int(1)", "Int(2)"]);
+  // One of one is no answer for two, since only a root has one for all, and another level of the
+  // same length is refused as well.
+  assert_eq!(
+    (other(1), other(2), other(3)),
+    (refused.clone(), refused.clone(), refused)
+  );
+}
+
+#[test]
+fn a_sorted_copy_of_the_level_is_refused() {
+  let answers = object(
+    "Product",
+    [
+      (
+        "sorted",
+        blocking(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+          let mut sorted: Vec<&Product> = products.iter().collect();
+          sorted.sort_by(|a, b| a.id.cmp(&b.id));
+          Ok::<_, Failure>(Level::of(&sorted).map(|product| product.id.clone()))
+        }),
+      ),
+      (
+        "sortedJoined",
+        level(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+          pin(async move {
+            let mut sorted: Vec<&Product> = products.iter().collect();
+            sorted.sort_by(|a, b| a.id.cmp(&b.id));
+            Ok::<_, Failure>(
+              Level::of(&sorted)
+                .map(|product| {
+                  let id = product.id.clone();
+                  async move {
+                    step_back(1).await;
+                    Ok::<_, Failure>(id)
+                  }
+                })
+                .join()
+                .await,
+            )
+          })
+        }),
+      ),
+      (
+        "joined",
+        level(|_: &Shop, products: Level<'_, Product>, _: &(), _| {
+          pin(async move {
+            Ok::<_, Failure>(
+              products
+                .map(|product| {
+                  let id = product.id.clone();
+                  async move {
+                    step_back(1).await;
+                    Ok::<_, Failure>(id)
+                  }
+                })
+                .join()
+                .await,
+            )
+          })
+        }),
+      ),
+    ],
+  );
+  let schema = served("type Product { sorted: String!; sortedJoined: String!; joined: String! }");
+  let table = [answers]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&schema)
+    .unwrap();
+  let parents = || vec![of_product("tea"), of_product("cup"), of_product("mug")];
+  for field in ["sorted", "sortedJoined"] {
+    let shop = Held::<_, Shared>::new(Shop::default());
+    let at = number(&schema, "Product", field);
+    let done = told(block_on(
+      table
+        .call(at, call(&shop, 5, parents(), wrote([])))
+        .unwrap(),
+    ));
+    assert_eq!(done, ["internal error None"; 3]);
+    assert_eq!(
+      *shop.get().reported.lock().unwrap(),
+      [format!(
+        "Product.{field}: an `Each` of another level was answered"
+      )]
+    );
+  }
+  let shop = Held::<_, Shared>::new(Shop::default());
+  let at = number(&schema, "Product", "joined");
+  let done = told(block_on(
+    table
+      .call(at, call(&shop, 5, parents(), wrote([])))
+      .unwrap(),
+  ));
+  assert_eq!(done, ["Text(\"tea\")", "Text(\"cup\")", "Text(\"mug\")"]);
+  assert!(shop.get().reported.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_foreign_level_of_zero_sized_parents_is_refused() {
+  struct Tag;
+  object!(Tag = "Tag");
+  assert_eq!(core::mem::size_of::<Tag>(), 0);
+  let answers = object(
+    "Tag",
+    [
+      (
+        "foreign",
+        blocking(|_: &Shop, _: Level<'_, Tag>, _: &(), _| {
+          let other = [&Tag, &Tag];
+          Ok::<_, Failure>(Level::of(&other).map(|_| 1_i32))
+        }),
+      ),
+      (
+        "own",
+        blocking(|_: &Shop, tags: Level<'_, Tag>, _: &(), _| Ok::<_, Failure>(tags.map(|_| 1_i32))),
+      ),
+    ],
+  );
+  let schema = served("type Tag { foreign: Int!; own: Int! }");
+  let table = [answers]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&schema)
+    .unwrap();
+  let shop = Held::<_, Shared>::new(Shop::default());
+  let parents = || vec![of(Tag), of(Tag)];
+  let foreign = told(block_on(
+    table
+      .call(
+        number(&schema, "Tag", "foreign"),
+        call(&shop, 5, parents(), wrote([])),
+      )
+      .unwrap(),
+  ));
+  assert_eq!(foreign, ["internal error None"; 2]);
+  assert_eq!(
+    *shop.get().reported.lock().unwrap(),
+    ["Tag.foreign: an `Each` of another level was answered"]
+  );
+  let own = told(block_on(
+    table
+      .call(
+        number(&schema, "Tag", "own"),
+        call(&shop, 5, parents(), wrote([])),
+      )
+      .unwrap(),
+  ));
+  assert_eq!(own, ["Int(1)", "Int(1)"]);
+}
+
+#[test]
+fn a_foreign_level_on_a_root_field_is_refused() {
+  let answers = object(
+    "Query",
+    [
+      (
+        "foreignOne",
+        blocking(|_: &Shop, _: Level<'_, Root>, _: &(), _| {
+          Ok::<_, Failure>(Level::of(&[&Root]).map(|_| 1_i32))
+        }),
+      ),
+      (
+        "own",
+        blocking(|_: &Shop, roots: Level<'_, Root>, _: &(), _| {
+          Ok::<_, Failure>(roots.map(|_| 2_i32))
+        }),
+      ),
+      (
+        "single",
+        root(|_: &Shop, _: &(), _| pin(async { Ok::<_, Failure>(3_i32) })),
+      ),
+    ],
+  );
+  let schema = served("root Query { foreignOne: Int!; own: Int!; single: Int! }");
+  let table = [answers]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&schema)
+    .unwrap();
+  for count in [1, 2] {
+    let shop = Held::<_, Shared>::new(Shop::default());
+    let parents = || vec![of_root(); count];
+    let refused = told(block_on(
+      table
+        .call(
+          number(&schema, "Query", "foreignOne"),
+          call(&shop, 5, parents(), wrote([])),
+        )
+        .unwrap(),
+    ));
+    assert_eq!(refused, vec!["internal error None".to_owned(); count]);
+    assert_eq!(
+      *shop.get().reported.lock().unwrap(),
+      ["Query.foreignOne: an `Each` of another level was answered"]
+    );
+    let own = told(block_on(
+      table
+        .call(
+          number(&schema, "Query", "own"),
+          call(&shop, 5, parents(), wrote([])),
+        )
+        .unwrap(),
+    ));
+    assert_eq!(own, vec!["Int(2)".to_owned(); count]);
+    let single = told(block_on(
+      table
+        .call(
+          number(&schema, "Query", "single"),
+          call(&shop, 5, parents(), wrote([])),
+        )
+        .unwrap(),
+    ));
+    assert_eq!(single, vec!["Int(3)".to_owned(); count]);
+  }
 }
 
 fn of_product(id: &'static str) -> Object {
@@ -1469,6 +1680,522 @@ fn two_types_of_one_name_are_two() {
   assert_eq!(
     wrong.unwrap_err().to_string(),
     "`Range` takes `from`, which nothing reads"
+  );
+}
+
+#[test]
+fn a_name_read_twice_is_refused_for_arguments_and_input_fields() {
+  // Via hand-written `Arguments::describe` with two incompatible types on the same name.
+  struct DoubledArgs;
+  impl<K: Kind> crate::Arguments<K> for DoubledArgs {
+    fn describe() -> Vec<crate::Member<K>> {
+      vec![
+        crate::Member::of::<i32>("n"),
+        crate::Member::of::<bool>("n"),
+      ]
+    }
+
+    fn read(_: &Fields<K>) -> Result<Self, Failure> {
+      Ok(Self)
+    }
+  }
+  let via_args = now(|_: &Shop, _: &Root, _: &DoubledArgs, _| Ok::<_, Failure>(0_i32));
+  let wrong = [object("Query", [("count", via_args)])]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&served("root Query { count(n: Int!): Int! }"))
+    .unwrap_err();
+  assert_eq!(
+    wrong.to_string(),
+    "`Query.count` reads the argument `n` twice"
+  );
+
+  // Via hand-written `Shape::object` with two incompatible field types on the same name.
+  struct DoubledInput;
+  impl<K: Kind> Input<K> for DoubledInput {
+    fn describe() -> Type {
+      Type::Named("Filter")
+    }
+
+    fn read(_: &Written<K>) -> Result<Self, Failure> {
+      Ok(Self)
+    }
+
+    fn shape() -> crate::Shape<K> {
+      crate::Shape::object::<Self>([
+        crate::Member::of::<i32>("n"),
+        crate::Member::of::<bool>("n"),
+      ])
+    }
+  }
+  struct WithFilter {
+    filter: DoubledInput,
+  }
+  arguments!(WithFilter { filter: "filter" });
+  let via_input = now(|_: &Shop, _: &Root, args: &WithFilter, _| {
+    let DoubledInput = args.filter;
+    Ok::<_, Failure>(0_i32)
+  });
+  let wrong = [object("Query", [("count", via_input)])]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&served(
+      "root Query { count(filter: Filter!): Int! }
+       input Filter { n: Int! }",
+    ))
+    .unwrap_err();
+  assert_eq!(wrong.to_string(), "`Filter` reads the field `n` twice");
+
+  // Via hand-written `Arguments::describe` (same type repeated, plus repeated unknown name).
+  struct HandArgs;
+  impl<K: Kind> crate::Arguments<K> for HandArgs {
+    fn describe() -> Vec<crate::Member<K>> {
+      vec![
+        crate::Member::of::<i32>("n"),
+        crate::Member::of::<i32>("n"),
+        crate::Member::of::<i32>("ghost"),
+        crate::Member::of::<i32>("ghost"),
+        crate::Member::of::<i32>("ghost"),
+      ]
+    }
+
+    fn read(_: &Fields<K>) -> Result<Self, Failure> {
+      Ok(Self)
+    }
+  }
+  let via_hand_args = now(|_: &Shop, _: &Root, _: &HandArgs, _| Ok::<_, Failure>(1_i32));
+  let wrong = [object("Query", [("count", via_hand_args)])]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&served("root Query { count(n: Int!): Int! }"))
+    .unwrap_err();
+  assert_eq!(
+    wrong.iter().collect::<Vec<_>>(),
+    [
+      "`Query.count` reads the argument `n` twice",
+      "`Query.count` reads the argument `ghost` twice",
+      "`Query.count` has no argument `ghost`",
+    ]
+  );
+
+  // Via hand-written `Shape::object`.
+  struct HandInput;
+  impl<K: Kind> Input<K> for HandInput {
+    fn describe() -> Type {
+      Type::Named("Filter")
+    }
+
+    fn read(_: &Written<K>) -> Result<Self, Failure> {
+      Ok(Self)
+    }
+
+    fn shape() -> crate::Shape<K> {
+      crate::Shape::object::<Self>([crate::Member::of::<i32>("n"), crate::Member::of::<i32>("n")])
+    }
+  }
+  struct WithHandInput {
+    filter: HandInput,
+  }
+  arguments!(WithHandInput { filter: "filter" });
+  let via_hand_input = now(|_: &Shop, _: &Root, args: &WithHandInput, _| {
+    let HandInput = args.filter;
+    Ok::<_, Failure>(1_i32)
+  });
+  let wrong = [object("Query", [("count", via_hand_input)])]
+    .into_iter()
+    .collect::<Answers<_>>()
+    .check(&served(
+      "root Query { count(filter: Filter!): Int! }
+       input Filter { n: Int! }",
+    ))
+    .unwrap_err();
+  assert_eq!(wrong.to_string(), "`Filter` reads the field `n` twice");
+}
+
+#[test]
+fn what_is_answered_is_of_the_kind_that_the_schema_has() {
+  struct FakeOrder;
+  object!(FakeOrder = "Order");
+  struct FakeCursor;
+  object!(FakeCursor = "Cursor");
+  struct FakeFound;
+  object!(FakeFound = "Found");
+  #[derive(Clone, Copy)]
+  enum FakeProduct {
+    A,
+  }
+  enumeration!(FakeProduct = "Product" { A = "A" });
+  enum FakeUnion {
+    Item(Product),
+  }
+  crate::union!(FakeUnion = "Product" { Item(Product) = "Product" });
+  struct FakeString;
+  object!(FakeString = "String");
+  struct FakeInt;
+  object!(FakeInt = "Int");
+  struct FakeSub;
+  object!(FakeSub = "Sub");
+
+  let schema = served(
+    "root Query { order: Order!; orders: [Order!]!; cursor: Cursor!; wideCursor: Cursor!; \
+       wideFloat: Float!; product: Product!; unionForObject: Product!; foundObj: Found!; \
+       foundEnum: Found!; subUnion: Node! }
+     enum Order { NEWEST OLDEST }
+     scalar Cursor
+     type Product { id: ID! }
+     type Review { stars: Int! }
+     union Sub = Product
+     union Found = Product
+     union Node = Product Review",
+  );
+  let answers = [
+    object(
+      "Query",
+      [
+        ("order", read(|_: &Root| FakeOrder)),
+        ("orders", read(|_: &Root| vec![FakeOrder])),
+        ("cursor", read(|_: &Root| FakeCursor)),
+        ("wideCursor", read(|_: &Root| FakeString)),
+        ("wideFloat", read(|_: &Root| FakeInt)),
+        ("product", read(|_: &Root| FakeProduct::A)),
+        (
+          "unionForObject",
+          read(|_: &Root| FakeUnion::Item(product("tea"))),
+        ),
+        ("foundObj", read(|_: &Root| FakeFound)),
+        ("foundEnum", read(|_: &Root| FakeProduct::A)),
+        ("subUnion", read(|_: &Root| FakeSub)),
+      ],
+    ),
+    object(
+      "Product",
+      [("id", read(|product: &Product| product.id.clone()))],
+    ),
+    object("Review", [("stars", read(|review: &Review| review.stars))]),
+  ];
+  let wrong = answers
+    .into_iter()
+    .collect::<Answers<Shop>>()
+    .check(&schema)
+    .unwrap_err();
+  assert_eq!(
+    wrong.iter().collect::<Vec<_>>(),
+    [
+      "`Query.order` answers `Order`, which is an enum, and its answer gives an object",
+      "`Query.orders` answers `Order`, which is an enum, and its answer gives an object",
+      "`Query.cursor` answers `Cursor`, which is a scalar, and its answer gives an object",
+      "`Query.wideCursor` answers `String` for `Cursor`, which expects a scalar, and its answer \
+        gives an object",
+      "`Query.wideFloat` answers `Int` for `Float`, which expects a scalar, and its answer gives \
+        an object",
+      "`Query.product` answers `Product`, which is an object, and its answer gives an enum",
+      "`Query.unionForObject` answers `Product`, which is an object, and its answer gives a union \
+        or interface",
+      "`Query.foundObj` answers `Found`, which is a union or interface, and its answer gives an \
+        object",
+      "`Query.foundEnum` answers `Product` for `Found`, which expects an object, and its answer \
+        gives an enum",
+      "`Query.subUnion` answers `Sub` for `Node`, which expects a union or interface, and its \
+        answer gives an object",
+    ]
+  );
+
+  // Valid kinds (including `union!` for union, `object!` member for union, `Object` for union,
+  // `enumeration!` for enum, and hand-written `Output` without a declared kind) stay accepted.
+  // Enum values and union members of an answer are not compared.
+  #[derive(Clone, Copy)]
+  enum WideOrder {
+    Random,
+  }
+  enumeration!(WideOrder = "Order" { Random = "RANDOM" });
+  struct HandScalar;
+  impl<K: Kind> Output<K> for HandScalar {
+    fn describe() -> Type {
+      Type::Named("Cursor")
+    }
+
+    fn view(_: crate::Lent<'_, Self, K>) -> Value<K> {
+      Value::Text("c1".into())
+    }
+
+    fn into_value(self) -> Value<K> {
+      Value::Text("c1".into())
+    }
+  }
+  enum GoodFound {
+    Product(Product),
+    Extra(Money),
+  }
+  crate::union!(GoodFound = "Found" { Product(Product) = "Product", Extra(Money) = "Money" });
+  let _ = GoodFound::Extra(Money { cents: 0 });
+  let ok_schema = served(
+    "root Query { order: Order!; cursor: Cursor!; foundUnion: Found!; foundMember: Found!; \
+       foundAny: Found! }
+     enum Order { NEWEST OLDEST }
+     scalar Cursor
+     type Product { id: ID! }
+     union Found = Product",
+  );
+  let ok_answers = [
+    object(
+      "Query",
+      [
+        ("order", read(|_: &Root| WideOrder::Random)),
+        ("cursor", read(|_: &Root| HandScalar)),
+        (
+          "foundUnion",
+          read(|_: &Root| GoodFound::Product(product("tea"))),
+        ),
+        ("foundMember", read(|_: &Root| product("tea"))),
+        ("foundAny", read(|_: &Root| Object::new(product("tea")))),
+      ],
+    ),
+    object(
+      "Product",
+      [("id", read(|product: &Product| product.id.clone()))],
+    ),
+  ];
+  assert!(
+    ok_answers
+      .into_iter()
+      .collect::<Answers<Shop>>()
+      .check(&ok_schema)
+      .is_ok()
+  );
+}
+
+#[test]
+fn explicit_declarations_for_built_in_names_override_scalar_widening() {
+  struct IntRow {
+    value: Utf8Bytes,
+  }
+  object!(IntRow = "Int");
+
+  // Explicit `union ID = Int` + `type Int { value: String! }` without scalar `ID` or `Int`.
+  let union_id_schema = Served {
+    types: vec![
+      (
+        "Query".to_owned(),
+        Of::Object {
+          is_root: true,
+          fields: vec![ServedField {
+            number: 0,
+            name: "item".to_owned(),
+            ty: ty_of("ID!"),
+            takes: Vec::new(),
+          }],
+        },
+      ),
+      ("ID".to_owned(), Of::Abstract(vec!["Int".to_owned()])),
+      (
+        "Int".to_owned(),
+        Of::Object {
+          is_root: false,
+          fields: vec![ServedField {
+            number: 1,
+            name: "value".to_owned(),
+            ty: ty_of("String!"),
+            takes: Vec::new(),
+          }],
+        },
+      ),
+      ("String".to_owned(), Of::Scalar),
+    ],
+  };
+  let int_row_object = || object("Int", [("value", read(|row: &IntRow| row.value.clone()))]);
+  // Member object `object!(IntRow = "Int")` is accepted for `union ID = Int`.
+  assert!(
+    [
+      object(
+        "Query",
+        [("item", read(|_: &Root| IntRow { value: "x".into() }))],
+      ),
+      int_row_object(),
+    ]
+    .into_iter()
+    .collect::<Answers<Shop>>()
+    .check(&union_id_schema)
+    .is_ok()
+  );
+  // Scalar `i32` (`Int` scalar) is rejected for `union ID = Int`.
+  let wrong_scalar = [
+    object("Query", [("item", read(|_: &Root| 1_i32))]),
+    int_row_object(),
+  ]
+  .into_iter()
+  .collect::<Answers<Shop>>()
+  .check(&union_id_schema)
+  .unwrap_err();
+  assert_eq!(
+    wrong_scalar.to_string(),
+    "`Query.item` answers `Int` for `ID`, which expects an object, and its answer gives a scalar"
+  );
+  // Scalar `Utf8Bytes` (`String`) is not a member of `union ID = Int`.
+  let wrong_string = [
+    object("Query", [("item", read(|_: &Root| Utf8Bytes::from("id")))]),
+    int_row_object(),
+  ]
+  .into_iter()
+  .collect::<Answers<Shop>>()
+  .check(&union_id_schema)
+  .unwrap_err();
+  assert_eq!(
+    wrong_string.to_string(),
+    "`Query.item` is `ID!`, and its answer gives `String!`"
+  );
+
+  // Explicit `enum ID { A }` rejects `i32`/`String` answers and `String` argument readers, while
+  // accepting `enumeration!(IdEnum = "ID" { A = "A" })`.
+  #[derive(Clone, Copy)]
+  enum IdEnum {
+    A,
+  }
+  enumeration!(IdEnum = "ID" { A = "A" });
+  struct StringArg {
+    id: Utf8Bytes,
+  }
+  arguments!(StringArg { id: "id" });
+  let enum_id_schema = Served {
+    types: vec![
+      (
+        "Query".to_owned(),
+        Of::Object {
+          is_root: true,
+          fields: vec![
+            ServedField {
+              number: 0,
+              name: "item".to_owned(),
+              ty: ty_of("ID!"),
+              takes: Vec::new(),
+            },
+            ServedField {
+              number: 1,
+              name: "byId".to_owned(),
+              ty: ty_of("ID!"),
+              takes: vec![ServedInput {
+                name: "id".to_owned(),
+                ty: ty_of("ID!"),
+              }],
+            },
+          ],
+        },
+      ),
+      ("ID".to_owned(), Of::Enum(vec!["A".to_owned()])),
+    ],
+  };
+  let wrong_enum = [object(
+    "Query",
+    [
+      ("item", read(|_: &Root| 1_i32)),
+      (
+        "byId",
+        now(|_: &Shop, _: &Root, args: &StringArg, _| Ok::<_, Failure>(args.id.clone())),
+      ),
+    ],
+  )]
+  .into_iter()
+  .collect::<Answers<Shop>>()
+  .check(&enum_id_schema)
+  .unwrap_err();
+  assert_eq!(
+    wrong_enum.iter().collect::<Vec<_>>(),
+    [
+      "`Query.item` is `ID!`, and its answer gives `Int!`",
+      "`Query.byId` is `ID!`, and its answer gives `String!`",
+      "the argument `id` of `Query.byId` is `ID!`, and it is read as `String!`",
+    ]
+  );
+  struct EnumArg {
+    id: IdEnum,
+  }
+  arguments!(EnumArg { id: "id" });
+  assert!(
+    [object(
+      "Query",
+      [
+        ("item", read(|_: &Root| IdEnum::A)),
+        (
+          "byId",
+          now(|_: &Shop, _: &Root, args: &EnumArg, _| Ok::<_, Failure>(args.id)),
+        ),
+      ],
+    )]
+    .into_iter()
+    .collect::<Answers<Shop>>()
+    .check(&enum_id_schema)
+    .is_ok()
+  );
+
+  // Explicit `enum Int { A }` rejects `i32` on the same-name branch too.
+  let enum_int_schema = Served {
+    types: vec![
+      (
+        "Query".to_owned(),
+        Of::Object {
+          is_root: true,
+          fields: vec![ServedField {
+            number: 0,
+            name: "num".to_owned(),
+            ty: ty_of("Int!"),
+            takes: Vec::new(),
+          }],
+        },
+      ),
+      ("Int".to_owned(), Of::Enum(vec!["A".to_owned()])),
+    ],
+  };
+  let wrong_same_name = [object("Query", [("num", read(|_: &Root| 1_i32))])]
+    .into_iter()
+    .collect::<Answers<Shop>>()
+    .check(&enum_int_schema)
+    .unwrap_err();
+  assert_eq!(
+    wrong_same_name.to_string(),
+    "`Query.num` answers `Int`, which is an enum, and its answer gives a scalar"
+  );
+
+  // Ordinary implicit and explicit scalar `ID!` and `Float!` widenings remain intact.
+  let implicit_scalars = Served {
+    types: vec![(
+      "Query".to_owned(),
+      Of::Object {
+        is_root: true,
+        fields: vec![
+          ServedField {
+            number: 0,
+            name: "idStr".to_owned(),
+            ty: ty_of("ID!"),
+            takes: Vec::new(),
+          },
+          ServedField {
+            number: 1,
+            name: "idInt".to_owned(),
+            ty: ty_of("ID!"),
+            takes: Vec::new(),
+          },
+          ServedField {
+            number: 2,
+            name: "floatInt".to_owned(),
+            ty: ty_of("Float!"),
+            takes: Vec::new(),
+          },
+        ],
+      },
+    )],
+  };
+  assert!(
+    [object(
+      "Query",
+      [
+        ("idStr", read(|_: &Root| Utf8Bytes::from("id"))),
+        ("idInt", read(|_: &Root| 7_i32)),
+        ("floatInt", read(|_: &Root| 7_i32)),
+      ],
+    )]
+    .into_iter()
+    .collect::<Answers<Shop>>()
+    .check(&implicit_scalars)
+    .is_ok()
   );
 }
 

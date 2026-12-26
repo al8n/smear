@@ -6,14 +6,16 @@ use core::{
   future::{Ready, ready},
   iter,
   marker::PhantomData,
+  num::NonZeroUsize,
   pin::Pin,
+  ptr::NonNull,
   task::{Context, Poll},
 };
 use std::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
 
 use crate::{
   Arguments, Boxed, Boxes, Cx, Each, Failure, Fields, Held, Holds, Kind, Level, Local, Member,
-  Object, Output, Resolver, Shared, Type, Value, Written,
+  Object, Output, OutputKind, Resolver, Shared, Type, Value, Written,
   input::Reads,
   kind::sealed::{TOKEN, Token},
   pin,
@@ -84,6 +86,7 @@ fn no_value<'r, P: 'static>() -> Option<&'r P> {
 pub struct Answer<R: Resolver, P, K: Kind = Shared> {
   way: Way<R, K>,
   gives: Type,
+  gives_kind: Option<OutputKind>,
   takes: Vec<Member<K>>,
   parent: PhantomData<fn(P)>,
 }
@@ -116,6 +119,7 @@ fn at_once<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
   Answer {
     way: Way::AtOnce(Arc::new(answer)),
     gives: T::describe(),
+    gives_kind: T::__kind(),
     takes,
     parent: PhantomData,
   }
@@ -380,15 +384,22 @@ impl<R: Resolver, K: Kind> Call<R, K> {
   }
 
   /// One answer for each parent, and a report of what went wrong inside.
-  fn done<P: 'static, T: Output<K>>(self, field: Name, answer: Result<Each<T>, Failure>) -> Done<K>
+  fn done<P: 'static, T: Output<K>>(
+    self,
+    field: Name,
+    of: Option<NonZeroUsize>,
+    answer: Result<Each<T>, Failure>,
+  ) -> Done<K>
   where
     K: Holds<Each<T>>,
   {
     let parents = self.parents.len();
     let done: Done<K> = match answer {
-      Ok(each) if each.len() == parents => each.into_values().collect(),
+      Ok(each) if of.is_some_and(|of| each.is_from(of)) && each.len() == parents => {
+        each.into_values().collect()
+      }
       // A root field has one answer, whoever asks for it.
-      Ok(each) if Parent::of::<P>().is_root() && each.len() == 1 => {
+      Ok(each) if each.is_one() && Parent::of::<P>().is_root() && each.len() == 1 => {
         let answers = each.into_values();
         answers
           .flat_map(|answer| iter::repeat_n(answer, parents))
@@ -443,8 +454,11 @@ where
     return Vec::new();
   }
   let read = A::read(&call.written).and_then(|args| Ok((args, call.lent::<P>()?)));
-  let answer = match read {
+  let (of, answer) = match read {
     Ok((args, parents)) => {
+      // `parents` is non-empty (`call.parents.is_empty()` returned above) and holds non-zero-sized
+      // `&P` references, so its base address stays unique while `answer` is polled.
+      let of = NonNull::from(parents.as_slice()).addr();
       let answer = level.asks.ask(
         call.resolver.get(),
         Level::of(&parents),
@@ -452,11 +466,11 @@ where
         call.cx(),
         TOKEN,
       );
-      answer.await.map_err(Into::into)
+      (Some(of), answer.await.map_err(Into::into))
     }
-    Err(failure) => Err(failure),
+    Err(failure) => (None, Err(failure)),
   };
-  call.done::<P, T>(field, answer)
+  call.done::<P, T>(field, of, answer)
 }
 
 impl<R, P, A, T, E, W> Runs<LevelOf<P, A, T, E, W>, R> for Shared
@@ -515,6 +529,7 @@ where
   Answer {
     way: way(Arc::new(level)),
     gives: T::describe(),
+    gives_kind: T::__kind(),
     takes: A::describe(),
     parent: PhantomData,
   }
@@ -577,6 +592,7 @@ pub struct ObjectAnswers<R: Resolver, K: Kind = Shared> {
 pub(crate) struct Field<R: Resolver, K: Kind> {
   way: Way<R, K>,
   pub(crate) gives: Type,
+  pub(crate) gives_kind: Option<OutputKind>,
   pub(crate) takes: Vec<Member<K>>,
 }
 
@@ -587,9 +603,21 @@ pub fn object<R: Resolver, P: 'static, K: Holds<P>>(
 ) -> ObjectAnswers<R, K> {
   let fields = fields.into_iter().map(|(name, answer)| {
     let Answer {
-      way, gives, takes, ..
+      way,
+      gives,
+      gives_kind,
+      takes,
+      ..
     } = answer;
-    (name, Field { way, gives, takes })
+    (
+      name,
+      Field {
+        way,
+        gives,
+        gives_kind,
+        takes,
+      },
+    )
   });
   ObjectAnswers {
     name,

@@ -1,6 +1,6 @@
 //! The parents of a call, and one answer for each.
 
-use core::fmt;
+use core::{fmt, num::NonZeroUsize, ptr::NonNull};
 use std::vec::Vec;
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
@@ -52,9 +52,19 @@ impl<'l, P> Level<'l, P> {
     self.0.iter().copied()
   }
 
+  fn from_addr(self) -> NonZeroUsize {
+    // Every `Level<'l, P>` borrows `&'l [&'l P]`, whose elements are non-zero-sized references
+    // `&'l P` even when `P` is a zero-sized type. While a call keeps its non-empty `parents`
+    // buffer alive, no other live slice can share this base address.
+    NonNull::from(self.0).addr()
+  }
+
   /// Answers each parent with what `answer` makes of it.
   pub fn map<T>(self, mut answer: impl FnMut(&'l P) -> T) -> Each<T> {
-    Each(self.iter().map(|parent| Ok(answer(parent))).collect())
+    Each {
+      answers: self.iter().map(|parent| Ok(answer(parent))).collect(),
+      from: Some(self.from_addr()),
+    }
   }
 
   /// Answers each parent with what `answer` makes of it. One that fails, fails alone.
@@ -63,7 +73,10 @@ impl<'l, P> Level<'l, P> {
     mut answer: impl FnMut(&'l P) -> Result<T, E>,
   ) -> Each<T> {
     let answer = |parent| answer(parent).map_err(Into::into);
-    Each(self.iter().map(answer).collect())
+    Each {
+      answers: self.iter().map(answer).collect(),
+      from: Some(self.from_addr()),
+    }
   }
 }
 
@@ -83,29 +96,54 @@ impl<P: fmt::Debug> fmt::Debug for Level<'_, P> {
 
 /// One answer for each parent of a [`Level`], in its order: a value, or why there is none.
 ///
-/// Only a level makes one, so that no parent is left out, and none gets the answer of another.
-#[derive(Clone, Debug)]
-pub struct Each<T>(Vec<Result<T, Failure>>);
+/// Only a level makes one, so that no parent is left out, and none gets the answer of another. A
+/// resolver must answer the level it was given ([`Level::of`] is for tests); returning an `Each`
+/// made from another level is refused by the table as an internal error. An `Each` kept from an
+/// earlier call and answered later is never promised to be noticed.
+#[derive(Clone)]
+pub struct Each<T> {
+  answers: Vec<Result<T, Failure>>,
+  from: Option<NonZeroUsize>,
+}
+
+impl<T: fmt::Debug> fmt::Debug for Each<T> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("Each").field(&self.answers).finish()
+  }
+}
 
 impl<T> Each<T> {
   /// The answer of a level of one.
   pub(crate) fn one(value: T) -> Self {
-    Self(std::vec![Ok(value)])
+    Self {
+      answers: std::vec![Ok(value)],
+      from: None,
+    }
+  }
+
+  /// Whether this `Each` was made from the live parent slice at `of`.
+  pub(crate) const fn is_from(&self, of: NonZeroUsize) -> bool {
+    matches!(self.from, Some(from) if from.get() == of.get())
+  }
+
+  /// Whether this `Each` came from [`Self::one`] rather than a [`Level`].
+  pub(crate) const fn is_one(&self) -> bool {
+    self.from.is_none()
   }
 
   /// How many answers it has.
   pub const fn len(&self) -> usize {
-    self.0.len()
+    self.answers.len()
   }
 
   /// Whether it has none, as the level that it answers.
   pub const fn is_empty(&self) -> bool {
-    self.0.is_empty()
+    self.answers.is_empty()
   }
 
   /// The answers.
   pub fn iter(&self) -> impl ExactSizeIterator<Item = Result<&T, &Failure>> {
-    self.0.iter().map(Result::as_ref)
+    self.answers.iter().map(Result::as_ref)
   }
 
   /// The value of each answer. They stay in the one list that the resolver made, which has one
@@ -118,9 +156,11 @@ impl<T> Each<T> {
   {
     let each = Held::<_, K>::new(self);
     (0..each.get().len()).map(move |at| {
-      let answer = each.lend().try_part(|each| each.0.get(at)?.as_ref().ok());
+      let answer = each
+        .lend()
+        .try_part(|each| each.answers.get(at)?.as_ref().ok());
       answer.map(T::view).ok_or_else(|| {
-        let answer = each.get().0.get(at);
+        let answer = each.get().answers.get(at);
         let failure = answer.and_then(|answer| answer.as_ref().err());
         failure.cloned().unwrap_or_else(Failure::unknown)
       })
@@ -152,6 +192,7 @@ impl<T, E: Into<Failure>, F: Future<Output = Result<T, E>>> Each<F> {
     // In a `FuturesUnordered` each future has an allocation of its own, and is polled when it was
     // woken itself. `join_all` and `FuturesOrdered` make a shared reference to a future at each
     // poll, and that ends a mutable one which the future holds into itself.
+    let from = self.from;
     let mut waiting = FuturesUnordered::new();
     let start = |(at, future): (usize, Result<F, Failure>)| match future {
       Ok(future) => {
@@ -160,7 +201,7 @@ impl<T, E: Into<Failure>, F: Future<Output = Result<T, E>>> Each<F> {
       }
       Err(failure) => Some(Err(failure)),
     };
-    let futures = self.0.into_iter().enumerate();
+    let futures = self.answers.into_iter().enumerate();
     let mut answers: Vec<Option<Result<T, Failure>>> = futures.map(start).collect();
     while let Some((at, answer)) = waiting.next().await {
       if let Some(place) = answers.get_mut(at) {
@@ -168,6 +209,9 @@ impl<T, E: Into<Failure>, F: Future<Output = Result<T, E>>> Each<F> {
       }
     }
     let told = |answer: Option<_>| answer.unwrap_or_else(|| Err(Failure::unknown()));
-    Each(answers.into_iter().map(told).collect())
+    Each {
+      answers: answers.into_iter().map(told).collect(),
+      from,
+    }
   }
 }
