@@ -48,4 +48,6 @@ pub use table::{
   Answer, Answers, ObjectAnswers, Root, blocking, lend, lend_option, level, now, object, read,
   root, try_lend, try_read,
 };
+#[doc(hidden)]
+pub use value::OutputKind;
 pub use value::{List, Object, ObjectType, Output, Type, Value};

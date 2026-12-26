@@ -12,7 +12,7 @@ use std::{
 
 use super::{Answers, Field, Name, Parent, Table};
 use crate::{
-  Kind, Resolver, Type,
+  Kind, OutputKind, Resolver, Type,
   input::{Made, Member, Reads},
 };
 
@@ -124,6 +124,56 @@ impl<'s> Schema<'s> {
   }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpectedKind {
+  Scalar,
+  Object,
+  Enum,
+  Abstract,
+  Input,
+}
+
+impl ExpectedKind {
+  const fn matches(self, actual: OutputKind) -> bool {
+    matches!(
+      (self, actual),
+      (Self::Scalar, OutputKind::Scalar)
+        | (Self::Object, OutputKind::Object)
+        | (Self::Enum, OutputKind::Enum)
+        | (Self::Abstract, OutputKind::Abstract)
+    )
+  }
+
+  const fn label(self) -> &'static str {
+    match self {
+      Self::Scalar => "a scalar",
+      Self::Object => "an object",
+      Self::Enum => "an enum",
+      Self::Abstract => "a union or interface",
+      Self::Input => "an input object",
+    }
+  }
+}
+
+const fn output_kind_label(kind: OutputKind) -> &'static str {
+  match kind {
+    OutputKind::Scalar => "a scalar",
+    OutputKind::Object => "an object",
+    OutputKind::Enum => "an enum",
+    OutputKind::Abstract => "a union or interface",
+  }
+}
+
+fn inner_named<'a>(ours: &'a Type, served: &'a ServedType) -> Option<(&'a str, &'a str)> {
+  match (ours, served) {
+    (Type::Nullable(ours), served) => inner_named(ours, served),
+    (ours, ServedType::NonNull(served)) => inner_named(ours, served),
+    (Type::List(ours), ServedType::List(served)) => inner_named(ours, served),
+    (Type::Named(ours), ServedType::Named(served)) => Some((ours, served)),
+    _ => None,
+  }
+}
+
 impl Schema<'_> {
   /// Whether a value of the Rust type that says `ours` may stand where the schema says `served`: an
   /// answer may promise more than the schema does, and a reader may take more.
@@ -176,6 +226,57 @@ impl Schema<'_> {
         _ => false,
       },
     }
+  }
+
+  fn output_kind_mismatch(
+    &self,
+    at: &str,
+    ours: &Type,
+    ours_kind: Option<OutputKind>,
+    served: &ServedType,
+  ) -> Option<String> {
+    let actual = ours_kind?;
+    let (ours_name, served_name) = inner_named(ours, served)?;
+    let expected = if ours_name == served_name {
+      match self.0.get(served_name) {
+        Some(Of::Scalar) => Some(ExpectedKind::Scalar),
+        Some(Of::Object { .. }) => Some(ExpectedKind::Object),
+        Some(Of::Enum(_)) => Some(ExpectedKind::Enum),
+        Some(Of::Abstract(_)) => Some(ExpectedKind::Abstract),
+        Some(Of::Input(_)) => Some(ExpectedKind::Input),
+        None if is_built_in(served_name) => Some(ExpectedKind::Scalar),
+        None => None,
+      }
+    } else {
+      match served_name {
+        "Float" | "ID" => Some(ExpectedKind::Scalar),
+        _ => match self.0.get(served_name) {
+          Some(Of::Scalar) => Some(ExpectedKind::Scalar),
+          Some(Of::Abstract(_)) => match self.0.get(ours_name) {
+            Some(Of::Abstract(_)) => Some(ExpectedKind::Abstract),
+            _ => Some(ExpectedKind::Object),
+          },
+          _ => None,
+        },
+      }
+    }?;
+    if expected.matches(actual) {
+      return None;
+    }
+    let line = if ours_name == served_name {
+      format!(
+        "`{at}` answers `{served_name}`, which is {}, and its answer gives {}",
+        expected.label(),
+        output_kind_label(actual)
+      )
+    } else {
+      format!(
+        "`{at}` answers `{ours_name}` for `{served_name}`, which expects {}, and its answer gives {}",
+        expected.label(),
+        output_kind_label(actual)
+      )
+    };
+    Some(line)
   }
 }
 
@@ -239,6 +340,10 @@ impl<R: Resolver, K: Kind> Answers<R, K> {
             "`{at}` is `{}`, and its answer gives `{}`",
             field.ty, answer.gives
           ));
+        } else if let Some(mismatch) =
+          schema.output_kind_mismatch(&at, &answer.gives, answer.gives_kind, &field.ty)
+        {
+          wrong.push(mismatch);
         }
         let mut walk = Walk {
           schema: &schema,

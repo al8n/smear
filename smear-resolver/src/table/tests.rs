@@ -1793,6 +1793,158 @@ fn a_name_read_twice_is_refused_for_arguments_and_input_fields() {
   assert_eq!(wrong.to_string(), "`Filter` reads the field `n` twice");
 }
 
+#[test]
+fn what_is_answered_is_of_the_kind_that_the_schema_has() {
+  struct FakeOrder;
+  object!(FakeOrder = "Order");
+  struct FakeCursor;
+  object!(FakeCursor = "Cursor");
+  struct FakeFound;
+  object!(FakeFound = "Found");
+  #[derive(Clone, Copy)]
+  enum FakeProduct {
+    A,
+  }
+  enumeration!(FakeProduct = "Product" { A = "A" });
+  enum FakeUnion {
+    Item(Product),
+  }
+  crate::union!(FakeUnion = "Product" { Item(Product) = "Product" });
+  struct FakeString;
+  object!(FakeString = "String");
+  struct FakeInt;
+  object!(FakeInt = "Int");
+  struct FakeSub;
+  object!(FakeSub = "Sub");
+
+  let schema = served(
+    "root Query { order: Order!; orders: [Order!]!; cursor: Cursor!; wideCursor: Cursor!; \
+       wideFloat: Float!; product: Product!; unionForObject: Product!; foundObj: Found!; \
+       foundEnum: Found!; subUnion: Node! }
+     enum Order { NEWEST OLDEST }
+     scalar Cursor
+     type Product { id: ID! }
+     type Review { stars: Int! }
+     union Sub = Product
+     union Found = Product
+     union Node = Product Review",
+  );
+  let answers = [
+    object(
+      "Query",
+      [
+        ("order", read(|_: &Root| FakeOrder)),
+        ("orders", read(|_: &Root| vec![FakeOrder])),
+        ("cursor", read(|_: &Root| FakeCursor)),
+        ("wideCursor", read(|_: &Root| FakeString)),
+        ("wideFloat", read(|_: &Root| FakeInt)),
+        ("product", read(|_: &Root| FakeProduct::A)),
+        (
+          "unionForObject",
+          read(|_: &Root| FakeUnion::Item(product("tea"))),
+        ),
+        ("foundObj", read(|_: &Root| FakeFound)),
+        ("foundEnum", read(|_: &Root| FakeProduct::A)),
+        ("subUnion", read(|_: &Root| FakeSub)),
+      ],
+    ),
+    object(
+      "Product",
+      [("id", read(|product: &Product| product.id.clone()))],
+    ),
+    object("Review", [("stars", read(|review: &Review| review.stars))]),
+  ];
+  let wrong = answers
+    .into_iter()
+    .collect::<Answers<Shop>>()
+    .check(&schema)
+    .unwrap_err();
+  assert_eq!(
+    wrong.iter().collect::<Vec<_>>(),
+    [
+      "`Query.order` answers `Order`, which is an enum, and its answer gives an object",
+      "`Query.orders` answers `Order`, which is an enum, and its answer gives an object",
+      "`Query.cursor` answers `Cursor`, which is a scalar, and its answer gives an object",
+      "`Query.wideCursor` answers `String` for `Cursor`, which expects a scalar, and its answer \
+        gives an object",
+      "`Query.wideFloat` answers `Int` for `Float`, which expects a scalar, and its answer gives \
+        an object",
+      "`Query.product` answers `Product`, which is an object, and its answer gives an enum",
+      "`Query.unionForObject` answers `Product`, which is an object, and its answer gives a union \
+        or interface",
+      "`Query.foundObj` answers `Found`, which is a union or interface, and its answer gives an \
+        object",
+      "`Query.foundEnum` answers `Product` for `Found`, which expects an object, and its answer \
+        gives an enum",
+      "`Query.subUnion` answers `Sub` for `Node`, which expects a union or interface, and its \
+        answer gives an object",
+    ]
+  );
+
+  // Valid kinds (including `union!` for union, `object!` member for union, `Object` for union,
+  // `enumeration!` for enum, and hand-written `Output` without a declared kind) stay accepted.
+  // Enum values and union members of an answer are not compared.
+  #[derive(Clone, Copy)]
+  enum WideOrder {
+    Random,
+  }
+  enumeration!(WideOrder = "Order" { Random = "RANDOM" });
+  struct HandScalar;
+  impl<K: Kind> Output<K> for HandScalar {
+    fn describe() -> Type {
+      Type::Named("Cursor")
+    }
+
+    fn view(_: crate::Lent<'_, Self, K>) -> Value<K> {
+      Value::Text("c1".into())
+    }
+
+    fn into_value(self) -> Value<K> {
+      Value::Text("c1".into())
+    }
+  }
+  enum GoodFound {
+    Product(Product),
+    Extra(Money),
+  }
+  crate::union!(GoodFound = "Found" { Product(Product) = "Product", Extra(Money) = "Money" });
+  let _ = GoodFound::Extra(Money { cents: 0 });
+  let ok_schema = served(
+    "root Query { order: Order!; cursor: Cursor!; foundUnion: Found!; foundMember: Found!; \
+       foundAny: Found! }
+     enum Order { NEWEST OLDEST }
+     scalar Cursor
+     type Product { id: ID! }
+     union Found = Product",
+  );
+  let ok_answers = [
+    object(
+      "Query",
+      [
+        ("order", read(|_: &Root| WideOrder::Random)),
+        ("cursor", read(|_: &Root| HandScalar)),
+        (
+          "foundUnion",
+          read(|_: &Root| GoodFound::Product(product("tea"))),
+        ),
+        ("foundMember", read(|_: &Root| product("tea"))),
+        ("foundAny", read(|_: &Root| Object::new(product("tea")))),
+      ],
+    ),
+    object(
+      "Product",
+      [("id", read(|product: &Product| product.id.clone()))],
+    ),
+  ];
+  assert!(
+    ok_answers
+      .into_iter()
+      .collect::<Answers<Shop>>()
+      .check(&ok_schema)
+      .is_ok()
+  );
+}
+
 /// Which Rust types may answer, and may read, a type of the schema.
 #[test]
 fn what_fits_what() {

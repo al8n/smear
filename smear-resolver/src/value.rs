@@ -188,6 +188,20 @@ impl fmt::Display for Type {
   }
 }
 
+/// The schema kind of an [`Output`] type, when declared by the Rust type.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OutputKind {
+  /// A GraphQL scalar.
+  Scalar,
+  /// A GraphQL object type.
+  Object,
+  /// A GraphQL enum.
+  Enum,
+  /// A GraphQL union or interface.
+  Abstract,
+}
+
 /// A Rust type that stands for one object type. [`object!`](crate::object!) implements it.
 pub trait ObjectType {
   /// The name of that type in the schema.
@@ -237,8 +251,16 @@ pub trait ObjectType {
   note = "`object!` and `union!` say what a type of your own stands for"
 )]
 pub trait Output<K: Kind = Shared>: Sized + 'static {
-  /// Its type in the schema, which the start of a program compares with the field's own.
+  /// Its type in the schema, which the start of a program compares with the field's own (and its
+  /// kind where both sides say it; enum values and union members of an answer are not compared).
   fn describe() -> Type;
+
+  /// Its kind in the schema, when declared by the type or its macro. Hand-written implementations
+  /// leave this unspecified and are compared by name alone.
+  #[doc(hidden)]
+  fn __kind() -> Option<OutputKind> {
+    None
+  }
 
   /// The value of one that somebody else owns. A leaf reads it, and what is no leaf keeps a part.
   fn view(part: Lent<'_, Self, K>) -> Value<K>;
@@ -255,6 +277,10 @@ macro_rules! scalars {
     impl<K: Kind> Output<K> for $type {
       fn describe() -> Type {
         Type::Named($name)
+      }
+
+      fn __kind() -> Option<OutputKind> {
+        Some(OutputKind::Scalar)
       }
 
       fn view($part: Lent<'_, Self, K>) -> Value<K> {
@@ -297,6 +323,10 @@ impl<T: Output<K>, K: Kind> Output<K> for Option<T> {
     Type::Nullable(Box::new(T::describe()))
   }
 
+  fn __kind() -> Option<OutputKind> {
+    T::__kind()
+  }
+
   fn view(option: Lent<'_, Self, K>) -> Value<K> {
     option.try_part(Option::as_ref).map_or(Value::Null, T::view)
   }
@@ -311,6 +341,10 @@ impl<T: Output<K>, K: Kind> Output<K> for Box<T> {
     T::describe()
   }
 
+  fn __kind() -> Option<OutputKind> {
+    T::__kind()
+  }
+
   fn view(boxed: Lent<'_, Self, K>) -> Value<K> {
     T::view(boxed.part(|boxed| &**boxed))
   }
@@ -323,6 +357,10 @@ impl<T: Output<K>, K: Kind> Output<K> for Box<T> {
 impl<T: Output<K>, K: Holds<Vec<T>>> Output<K> for Vec<T> {
   fn describe() -> Type {
     Type::List(Box::new(T::describe()))
+  }
+
+  fn __kind() -> Option<OutputKind> {
+    T::__kind()
   }
 
   fn view(items: Lent<'_, Self, K>) -> Value<K> {
@@ -348,6 +386,10 @@ macro_rules! object {
     impl<K: $crate::Holds<$type>> $crate::Output<K> for $type {
       fn describe() -> $crate::Type {
         $crate::Type::Named($name)
+      }
+
+      fn __kind() -> ::core::option::Option<$crate::OutputKind> {
+        ::core::option::Option::Some($crate::OutputKind::Object)
       }
 
       fn view(row: $crate::Lent<'_, Self, K>) -> $crate::Value<K> {
@@ -389,6 +431,10 @@ macro_rules! union {
     {
       fn describe() -> $crate::Type {
         $crate::Type::Named($name)
+      }
+
+      fn __kind() -> ::core::option::Option<$crate::OutputKind> {
+        ::core::option::Option::Some($crate::OutputKind::Abstract)
       }
 
       fn view(one: $crate::Lent<'_, Self, K>) -> $crate::Value<K> {

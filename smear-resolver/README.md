@@ -173,7 +173,9 @@ let shop: Answers<Shop> = [
   String ``. A name that a reader does not know is refused, and never read as left out.
 - **Whoever serves a schema compares the table with it** before anything runs, and says at once
   each field that nothing answers, each that the schema does not have, and each whose types do not
-  agree. All answers of one object type read one Rust type.
+  agree. For an answer, the check compares its type and kind (object, scalar, enum, list, or
+  abstract) where both sides say it; enum values and union members of an answer are not compared.
+  All answers of one object type read one Rust type.
 
 ## What a resolver made
 

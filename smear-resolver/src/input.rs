@@ -496,6 +496,10 @@ macro_rules! enumeration {
         $crate::Type::Named($of)
       }
 
+      fn __kind() -> ::core::option::Option<$crate::OutputKind> {
+        ::core::option::Option::Some($crate::OutputKind::Enum)
+      }
+
       fn view(value: $crate::Lent<'_, Self, K>) -> $crate::Value<K> {
         match value.get() {
           $(Self::$variant => $crate::Value::Enum($name)),+

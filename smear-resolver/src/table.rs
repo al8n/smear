@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Ve
 
 use crate::{
   Arguments, Boxed, Boxes, Cx, Each, Failure, Fields, Held, Holds, Kind, Level, Local, Member,
-  Object, Output, Resolver, Shared, Type, Value, Written,
+  Object, Output, OutputKind, Resolver, Shared, Type, Value, Written,
   input::Reads,
   kind::sealed::{TOKEN, Token},
   pin,
@@ -86,6 +86,7 @@ fn no_value<'r, P: 'static>() -> Option<&'r P> {
 pub struct Answer<R: Resolver, P, K: Kind = Shared> {
   way: Way<R, K>,
   gives: Type,
+  gives_kind: Option<OutputKind>,
   takes: Vec<Member<K>>,
   parent: PhantomData<fn(P)>,
 }
@@ -118,6 +119,7 @@ fn at_once<R: Resolver, P: 'static, T: Output<K>, K: Kind>(
   Answer {
     way: Way::AtOnce(Arc::new(answer)),
     gives: T::describe(),
+    gives_kind: T::__kind(),
     takes,
     parent: PhantomData,
   }
@@ -527,6 +529,7 @@ where
   Answer {
     way: way(Arc::new(level)),
     gives: T::describe(),
+    gives_kind: T::__kind(),
     takes: A::describe(),
     parent: PhantomData,
   }
@@ -589,6 +592,7 @@ pub struct ObjectAnswers<R: Resolver, K: Kind = Shared> {
 pub(crate) struct Field<R: Resolver, K: Kind> {
   way: Way<R, K>,
   pub(crate) gives: Type,
+  pub(crate) gives_kind: Option<OutputKind>,
   pub(crate) takes: Vec<Member<K>>,
 }
 
@@ -599,9 +603,21 @@ pub fn object<R: Resolver, P: 'static, K: Holds<P>>(
 ) -> ObjectAnswers<R, K> {
   let fields = fields.into_iter().map(|(name, answer)| {
     let Answer {
-      way, gives, takes, ..
+      way,
+      gives,
+      gives_kind,
+      takes,
+      ..
     } = answer;
-    (name, Field { way, gives, takes })
+    (
+      name,
+      Field {
+        way,
+        gives,
+        gives_kind,
+        takes,
+      },
+    )
   });
   ObjectAnswers {
     name,
