@@ -841,8 +841,9 @@ impl Limits {
   ///
   /// Positions truncated by an earlier rollback still count against the operation's rollback
   /// allowance: once an operation has given back more than `max_response_slots` positions, further
-  /// lists are refused on entry with the same `ResponseSlots` budget error before their first
-  /// element is fetched, so repeated rollbacks cannot build more than about twice this ceiling.
+  /// lists and object expansions are refused on entry with the same `ResponseSlots` budget error,
+  /// so no more than about three times this many positions are built. Once more than a whole
+  /// ceiling has been given back, a later sibling may be refused even though it would fit.
   ///
   /// It also makes the two *position* narrowings exact: a slot index and a list index are both
   /// `u32`, and `u32::MAX` is the tree's "no such slot" sentinel, so because a position is only
@@ -3701,17 +3702,7 @@ where
         self.fail(slot, Raw::NotAList(FieldCoordinate { parent, field }));
         return;
       };
-      if self.given_back > self.limits.max_response_slots.get() {
-        let (parent, field) = self.owner(slot);
-        let limit = self.limits.max_response_slots.get();
-        self.fail(
-          slot,
-          Raw::ResponseBudget(FieldBudget {
-            parent,
-            field,
-            limit,
-          }),
-        );
+      if self.refuse_if_rollback_exhausted(slot) {
         return;
       }
       self.slots[slot as usize].state = State::List;
@@ -3948,6 +3939,15 @@ where
     )
   }
 
+  #[inline]
+  fn begin_expand(&mut self, slot: u32) -> Option<(TypeId, Option<Entity>)> {
+    let target = self.expand_target(slot)?;
+    if self.refuse_if_rollback_exhausted(slot) {
+      return None;
+    }
+    Some(target)
+  }
+
   /// Draft §6.3 over one already-loaded selection set, without staging through `scratch_sets`.
   fn expand_set<'r>(
     &mut self,
@@ -3960,7 +3960,7 @@ where
   where
     'h: 'r,
   {
-    let Some((object_type, meta_object)) = self.expand_target(slot) else {
+    let Some((object_type, meta_object)) = self.begin_expand(slot) else {
       return 0;
     };
     let mark = self.mark(slot);
@@ -4003,7 +4003,7 @@ where
   where
     'h: 'r,
   {
-    let Some((object_type, meta_object)) = self.expand_target(slot) else {
+    let Some((object_type, meta_object)) = self.begin_expand(slot) else {
       return 0;
     };
     if run.len == 0 {
@@ -4066,7 +4066,8 @@ where
   where
     'h: 'r,
   {
-    let Some((object_type, meta_object)) = self.expand_target(slot) else {
+    let Some((object_type, meta_object)) = self.begin_expand(slot) else {
+      self.scratch_sets.clear();
       return 0;
     };
     if self.scratch_sets.is_empty() {
@@ -5329,6 +5330,39 @@ where
     self.push_child_with_meta(parent, key, ty, state, inherited)
   }
 
+  /// Returns whether positions truncated by [`restore`](Self::restore) have exceeded
+  /// [`Limits::max_response_slots`].
+  #[inline]
+  pub(super) fn rollback_exhausted(&self) -> bool {
+    self.given_back > u64::from(self.limits.max_response_slots.get())
+  }
+
+  /// Fails `slot` with `ResponseSlots` when cumulative rollbacks have exceeded
+  /// [`Limits::max_response_slots`], returning `true` when refused.
+  #[inline]
+  pub(super) fn refuse_if_rollback_exhausted(&mut self, slot: u32) -> bool {
+    if !self.rollback_exhausted() {
+      return false;
+    }
+    self.fail_rollback_exhausted(slot);
+    true
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn fail_rollback_exhausted(&mut self, slot: u32) {
+    let (parent, field) = self.owner(slot);
+    let limit = self.limits.max_response_slots.get();
+    self.fail(
+      slot,
+      Raw::ResponseBudget(FieldBudget {
+        parent,
+        field,
+        limit,
+      }),
+    );
+  }
+
   #[inline]
   fn push_child_with_meta(
     &mut self,
@@ -5411,7 +5445,7 @@ where
     let truncated = self.slots.len().saturating_sub(mark.slots);
     self.given_back = self
       .given_back
-      .saturating_add(u32::try_from(truncated).unwrap_or(u32::MAX));
+      .saturating_add(u64::try_from(truncated).unwrap_or(u64::MAX));
     self.slots.truncate(mark.slots);
     self.meta.truncate(mark.meta);
     self.merged.truncate(mark.merged);

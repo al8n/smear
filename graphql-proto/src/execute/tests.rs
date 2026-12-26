@@ -8144,3 +8144,143 @@ fn list_rollback_stops_repeated_collections_once_given_back_exceeds_slot_ceiling
   assert_eq!(second_space.outer_items_fetched, OUTER_LEN);
   assert_eq!(second_space.inner_items_fetched, 59);
 }
+
+/// Repeated object-expansion rollbacks inside a single outer list stop expanding once `given_back`
+/// crosses `max_response_slots`, keeping total positions built within about three times the
+/// ceiling, and the widened counter remains effective at `u32::MAX`.
+#[test]
+fn object_list_rollbacks_are_bounded_by_max_response_slots() {
+  const MAX_SLOTS: u32 = 100;
+  const FIELDS: usize = 98;
+
+  #[derive(Clone, Copy, Debug)]
+  enum ObjListVal {
+    Root,
+    List(usize),
+    Thing,
+  }
+
+  struct ObjListSpace {
+    items_fetched: usize,
+  }
+
+  impl Values for ObjListSpace {
+    type Value = ObjListVal;
+
+    fn is_null(&self, _: &ObjListVal) -> bool {
+      false
+    }
+
+    fn as_bool(&self, _: &ObjListVal) -> Option<bool> {
+      None
+    }
+
+    fn as_str<'a>(&'a self, _: &'a ObjListVal) -> Option<&'a str> {
+      None
+    }
+
+    fn list_len(&self, value: &ObjListVal) -> Option<usize> {
+      match value {
+        ObjListVal::List(len) => Some(*len),
+        ObjListVal::Root | ObjListVal::Thing => None,
+      }
+    }
+
+    fn list_item(&mut self, value: &ObjListVal, _: usize) -> ObjListVal {
+      match value {
+        ObjListVal::List(_) => {
+          self.items_fetched += 1;
+          ObjListVal::Thing
+        }
+        ObjListVal::Root | ObjListVal::Thing => unreachable!("only lists have elements"),
+      }
+    }
+
+    fn type_name<'a>(&'a self, _: &'a ObjListVal) -> Option<&'a str> {
+      None
+    }
+
+    fn coerce_leaf(&mut self, value: ObjListVal, _: Leaf<'_>) -> Option<ObjListVal> {
+      Some(value)
+    }
+
+    fn variable(&mut self, _: &str) -> Option<ObjListVal> {
+      None
+    }
+  }
+
+  let mut sdl = std::string::String::from("type Query { xs: [Thing] } type Thing {");
+  let mut query = std::string::String::from("{ xs {");
+  for i in 0..FIELDS {
+    sdl.push_str(&std::format!(" f{i}: Int"));
+    query.push_str(&std::format!(" f{i}"));
+  }
+  sdl.push_str(" }");
+  query.push_str(" } }");
+
+  let (schema, document) = compile_against(&sdl, &query);
+  let limits = Limits::new().with_max_response_slots(NonZeroU32::new(MAX_SLOTS).unwrap());
+
+  // Case 1: 98 nullable objects fit in the outer list (2 + 98 = 100 live slots).
+  // Element 0 expands 97 children and restores them (`given_back = 97 <= 100`).
+  // Element 1 expands 96 children and restores them (`given_back = 193 > 100`).
+  // Elements 2..97 are refused on entry to `expand_set` with zero child allocations or rollbacks.
+  let mut space = ObjListSpace { items_fetched: 0 };
+  let mut executor = Executor::with_limits(&schema, &document, limits);
+  executor
+    .start(&mut space, None, ObjListVal::Root)
+    .expect("operation starts cleanly");
+  while let Some(req) = executor.poll_resolve(&mut space) {
+    let id = req.id();
+    assert_eq!(req.name(), "xs");
+    executor.handle_resolved(&mut space, id, ObjListVal::List(98));
+  }
+
+  assert_eq!(space.items_fetched, 98);
+  assert_eq!(executor.split_ref().1.given_back, 193);
+  assert_eq!(executor.split_ref().1.slots.len(), MAX_SLOTS as usize);
+  let total_built = executor.split_ref().1.slots.len() as u64 + executor.split_ref().1.given_back;
+  assert_eq!(total_built, 293);
+  assert!(total_built < u64::from(MAX_SLOTS) * 3);
+
+  let response = executor.poll_response().expect("response is ready");
+  assert_eq!(response.error_count(), 98);
+  assert_eq!(
+    response
+      .errors()
+      .filter(|err| {
+        err.kind() == Kind::ExecutorBudget && err.resource() == Some(crate::Resource::ResponseSlots)
+      })
+      .count(),
+    98
+  );
+
+  // Case 2: a 1,000-element outer list hits the live slot ceiling at element 98, restoring the
+  // outer list once (`given_back = 193 + 98 = 291 < 300`) and failing `xs` with one error.
+  let mut long_space = ObjListSpace { items_fetched: 0 };
+  executor
+    .start(&mut long_space, None, ObjListVal::Root)
+    .expect("second operation starts cleanly");
+  while let Some(req) = executor.poll_resolve(&mut long_space) {
+    let id = req.id();
+    executor.handle_resolved(&mut long_space, id, ObjListVal::List(1_000));
+  }
+  assert_eq!(long_space.items_fetched, 98);
+  assert_eq!(executor.split_ref().1.given_back, 291);
+  assert_eq!(executor.split_ref().1.slots.len(), 2);
+  let long_response = executor.poll_response().expect("response is ready");
+  assert_eq!(long_response.error_count(), 1);
+  let err = long_response.errors().next().expect("budget error");
+  assert_eq!(err.kind(), Kind::ExecutorBudget);
+  assert_eq!(err.resource(), Some(crate::Resource::ResponseSlots));
+
+  // Widened `u64` accounting stays effective even at `max_response_slots == u32::MAX`.
+  let max_limits = Limits::new().with_max_response_slots(NonZeroU32::MAX);
+  let mut max_executor: Executor<'_, &str, ObjListSpace> =
+    Executor::with_limits(&schema, &document, max_limits);
+  let (_, state) = max_executor.split();
+  state.given_back = u64::from(u32::MAX);
+  assert!(!state.rollback_exhausted());
+  state.given_back = u64::from(u32::MAX) + 1;
+  assert!(state.rollback_exhausted());
+}
