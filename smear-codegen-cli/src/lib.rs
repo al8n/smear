@@ -111,6 +111,11 @@ pub fn run(command: Command, manifest: &Path, out: &mut dyn Write, err: &mut dyn
     }
     return UNUSABLE;
   }
+  // A reached directory that could not be read leaves its files unknown to the clash check, so
+  // publish nothing.
+  if status == UNUSABLE {
+    return UNUSABLE;
+  }
 
   for output in &read.outputs {
     let reached = read.reached(output.root);
