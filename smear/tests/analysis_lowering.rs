@@ -1780,3 +1780,36 @@ mod schema {
     );
   }
 }
+
+/// Map keys are checked against GraphQL's wrapper depth ceiling alongside map values.
+#[test]
+fn map_key_depth_is_checked_during_lowering() {
+  // 7 list layers + 7 inner `!` + outer `!` on `key` = 15 wrappers (at ceiling).
+  let at_ceiling = "\
+scalar Index<K, V> @map
+type Query {
+  out: Index<[[[[[[[Int!]!]!]!]!]!]!], Int>
+  read(arg: Index<[[[[[[[Int!]!]!]!]!]!]!], Int>): Int
+}
+";
+  let ok_analysis = analyzed(at_ceiling);
+  let lowered = Lowering::new()
+    .lower(&ok_analysis)
+    .expect("15-wrapper map key is admitted");
+  assert!(lowered.sdl().contains("key: [[[[[[[Int!]!]!]!]!]!]!]!"));
+
+  // 8 list layers + 8 inner `!` + outer `!` on `key` = 17 wrappers (past ceiling).
+  for text in [
+    "scalar Index<K, V> @map\ntype Query { entries: Index<[[[[[[[[Int!]!]!]!]!]!]!]!], Int> }\n",
+    "scalar Index<K, V> @map\ntype Query { f(entries: Index<[[[[[[[[Int!]!]!]!]!]!]!]!], Int>): Int }\n",
+  ] {
+    let analysis = analyzed(text);
+    let reports = Lowering::new()
+      .lower(&analysis)
+      .expect_err("17-wrapper map key must be refused by lowering");
+    assert_eq!(
+      said(text, &reports),
+      one(UNSUPPORTED, "Index<[[[[[[[[Int!]!]!]!]!]!]!]!], Int>")
+    );
+  }
+}

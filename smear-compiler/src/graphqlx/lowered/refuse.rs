@@ -117,7 +117,7 @@ impl Checks<'_> {
   }
 
   /// Every type that is written: of the members, of a union's wrappers and of its fields in an
-  /// input, and of a map's values.
+  /// input, and of a map's keys and values.
   fn depths(&self, reached: &Reached<'_>, reports: &mut Reports) {
     for (held, used) in &reached.uses {
       if let Some(written) = self.model.member(held.member).ty() {
@@ -141,6 +141,7 @@ impl Checks<'_> {
       }
     }
     for (entry, &at) in &reached.entries {
+      self.depth(entry.key, true, at, reports);
       self.depth(entry.value.ty, entry.value.non_null, at, reports);
     }
   }
