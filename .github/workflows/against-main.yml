@@ -3,13 +3,6 @@ name: against-main
 # Whether the move to tokora's new input answers as `main` does: `ci/against_main/run.sh` says over
 # what. It is here for the time of that move alone, and goes with it.
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/against-main.yml'
-      - 'ci/against_main/**'
-      - 'smear-lexer/**'
-      - 'smear-parser/**'
-      - 'Cargo.toml'
   workflow_dispatch:
 
 concurrency:

@@ -1,0 +1,98 @@
+name: Evidence (codex-switch)
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUSTFLAGS: -C debuginfo=0
+
+jobs:
+  evidence:
+    name: evidence (switch #1-#8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Run smear-lexer evidence tests (#3, #7)
+        id: lexer
+        continue-on-error: true
+        run: |
+          cargo test -p smear-lexer --test evidence_codex_switch --all-features --no-fail-fast -- --nocapture --test-threads=1
+
+      - name: Run smear-parser evidence tests (#1, #2, #4, #5)
+        id: parser
+        continue-on-error: true
+        run: |
+          cargo test -p smear-parser --test evidence_codex_switch --all-features --no-fail-fast -- --nocapture --test-threads=1
+
+      - name: Run smear-parser global-allocator evidence test (#6)
+        id: parser_alloc
+        continue-on-error: true
+        run: |
+          cargo test -p smear-parser --test evidence_codex_switch_alloc --all-features --no-fail-fast -- --nocapture --test-threads=1
+
+      - name: Run transitive-dep macro check (#8)
+        id: macro_dep
+        continue-on-error: true
+        run: |
+          set +e
+          TMP_CRATE="$(mktemp -d)"
+          cat > "$TMP_CRATE/Cargo.toml" <<EOF
+          [workspace]
+
+          [package]
+          name = "evidence-switch-8"
+          version = "0.0.1"
+          edition = "2024"
+
+          [dependencies]
+          smear-parser = { path = "$GITHUB_WORKSPACE/smear-parser", default-features = false, features = ["std", "graphql"] }
+          EOF
+          mkdir -p "$TMP_CRATE/src"
+          cat > "$TMP_CRATE/src/lib.rs" <<'EOF'
+          smear_parser::typed_keyword_atom!(
+            query / try_query => "query" => smear_parser::lexer::keywords::Query,
+          );
+          EOF
+          if [ -f "$GITHUB_WORKSPACE/Cargo.lock" ]; then
+            cp "$GITHUB_WORKSPACE/Cargo.lock" "$TMP_CRATE/Cargo.lock"
+          fi
+          OUT="$(CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo check --manifest-path "$TMP_CRATE/Cargo.toml" 2>&1)"
+          RC=$?
+          echo "$OUT"
+          if [ "$RC" -eq 0 ]; then
+            echo "EVIDENCE switch#8: cargo check succeeded without direct tokora dep (rc=0)"
+          else
+            FIRST_ERR="$(printf '%s\n' "$OUT" | grep -m1 'error\[E' || printf '%s\n' "$OUT" | grep -m1 '^error' || echo 'compile error')"
+            echo "EVIDENCE switch#8: cargo check failed without direct tokora dep (rc=$RC): $FIRST_ERR"
+          fi
+          rm -rf "$TMP_CRATE"
+          exit "$RC"
+
+      - name: Summarize outcomes
+        run: |
+          echo "lexer (#3, #7): ${{ steps.lexer.outcome }}"
+          echo "parser (#1, #2, #4, #5): ${{ steps.parser.outcome }}"
+          echo "parser_alloc (#6): ${{ steps.parser_alloc.outcome }}"
+          echo "macro_dep (#8): ${{ steps.macro_dep.outcome }}"
+          if [ "${{ steps.lexer.outcome }}" != "success" ] || \
+             [ "${{ steps.parser.outcome }}" != "success" ] || \
+             [ "${{ steps.parser_alloc.outcome }}" != "success" ] || \
+             [ "${{ steps.macro_dep.outcome }}" != "success" ]; then
+            exit 1
+          fi
