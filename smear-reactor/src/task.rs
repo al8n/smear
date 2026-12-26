@@ -48,6 +48,11 @@ impl<T> Guarded<T> {
   }
 
   /// Borrows the inner value while it is still present.
+  pub(crate) fn as_ref(&self) -> Option<&T> {
+    self.0.as_ref()
+  }
+
+  /// Borrows the inner value mutably while it is still present.
   pub(crate) fn as_mut(&mut self) -> Option<&mut T> {
     self.0.as_mut()
   }
@@ -72,4 +77,45 @@ pub(crate) type Blocking = fn(Box<dyn FnOnce() + Send + 'static>);
 /// The [`Blocking`] of `R`.
 pub(crate) fn blocking<R: RuntimeLite>(work: Box<dyn FnOnce() + Send + 'static>) {
   R::spawn_blocking_detach(work);
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+  };
+
+  use futures_channel::mpsc;
+
+  use super::Guarded;
+
+  struct PanicOnDrop(Arc<AtomicBool>);
+
+  impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+      self.0.store(true, Ordering::SeqCst);
+      panic!("a secret in guarded drop");
+    }
+  }
+
+  #[test]
+  fn dropping_unbounded_receiver_guards_queued_items() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = mpsc::unbounded();
+    sender
+      .unbounded_send(Guarded::new(PanicOnDrop(Arc::clone(&dropped))))
+      .unwrap();
+    drop(receiver);
+    assert!(dropped.load(Ordering::SeqCst));
+  }
+
+  #[test]
+  fn guarded_arc_drops_last_reference_without_unwinding() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let held = Guarded::new(Arc::new(PanicOnDrop(Arc::clone(&dropped))));
+    assert!(held.as_ref().is_some());
+    drop(held);
+    assert!(dropped.load(Ordering::SeqCst));
+  }
 }
