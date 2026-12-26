@@ -1637,3 +1637,44 @@ fn closed_and_open_nested_generic_types_check_closure_in_constant_time() {
     assert_eq!(super::holds_literal_at_param(model, default), expected);
   }
 }
+
+#[test]
+fn repeated_written_input_fields_are_refused_with_label_on_first() {
+  for (text, first_needle, second_needle) in [
+    (
+      "input Point { x: Int! }\n\
+       input Request { point: Point! = { x: 1, x: 2 } }\n\
+       type Query { f(request: Request): Int }\n",
+      "x: 1",
+      "x: 2",
+    ),
+    (
+      "input Opts { a: Int = 1 }\n\
+       input Holder { opts: Opts! = { a: 2, a: 3 } }\n\
+       type Query { f(holder: Holder): Int }\n",
+      "a: 2",
+      "a: 3",
+    ),
+  ] {
+    let analysis = analyze_with_base(&[("schema.graphqlx", text)], &CodegenOptions::new());
+    assert!(analysis.is_ok(), "{text}: {:?}", analysis.diagnostics());
+    let output = generate(&analysis, &CodegenOptions::new());
+    assert!(output.file().is_none(), "{text}");
+    let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+      panic!("expected one report, got {:#?}", output.diagnostics());
+    };
+    assert_eq!(report.code(), DiagnosticKind::UnloweredValue.code());
+    assert_eq!(
+      report.primary().span().map(|span| span.start()),
+      text.find(second_needle),
+      "{report:#?}"
+    );
+    assert_eq!(report.labels(), 1, "{report:#?}");
+    let label = report.label(0).expect("label on first field");
+    assert_eq!(
+      label.location().span().map(|span| span.start()),
+      text.find(first_needle),
+      "{report:#?}"
+    );
+  }
+}

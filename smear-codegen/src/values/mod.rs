@@ -1192,6 +1192,7 @@ fn dispatch_generated(
       {
         return Err(Refused::report(size::refusal(excess, value.location())));
       }
+      reject_duplicate_fields(model, def_id, entries)?;
       if cx.tables().is_one_of(def_id) {
         dispatch_one_of(cx, def_id, args, entries, value_id, work)
       } else {
@@ -1563,6 +1564,42 @@ fn too_many_left(at: Location) -> Refused {
         "a value that leaves fields out would write more than {MAX_LEFT} defaults in their place"
       ))
       .help("write more of the fields out where the value is, or give fewer types such a default")
+      .build(),
+  )
+}
+
+/// Refuses an object literal that writes the same field more than once, at the second name with a
+/// label on the first.
+fn reject_duplicate_fields(
+  model: &Model,
+  def_id: DefId,
+  entries: &[ObjectEntry],
+) -> Result<(), Refused> {
+  let mut seen: BTreeMap<MemberId, Location> = BTreeMap::new();
+  for entry in entries {
+    if let Some(at) = entry.name() {
+      if let Some(&first) = seen.get(&entry.field()) {
+        let field = model.member(entry.field()).name();
+        return Err(duplicate_field(model.def(def_id), field, first, at));
+      }
+      seen.insert(entry.field(), at);
+    }
+  }
+  Ok(())
+}
+
+/// `smear::codegen::unlowered-value` at `second`, with a label on `first`, when an object literal
+/// of `def` sets `field` more than once.
+fn duplicate_field(def: Def<'_>, field: &str, first: Location, second: Location) -> Refused {
+  let (kind, name) = (DiagnosticKind::UnloweredValue, def.name());
+  Refused::report(
+    Diagnostic::builder(kind.code(), second)
+      .severity(kind.severity())
+      .message(format!(
+        "`{name}.{field}` is given more than once in this literal"
+      ))
+      .label(first, "first given here")
+      .help("keep only one entry for the field")
       .build(),
   )
 }
