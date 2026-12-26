@@ -1,0 +1,52 @@
+name: Evidence (codex-server)
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  evidence:
+    name: evidence (codex-server)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-evidence-server-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-evidence-server-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Evidence graphql-proto (debug, findings #1, #2, #3, #5)
+        if: success() || failure()
+        run: >-
+          cargo test -p graphql-proto --test codex_evidence_server --all-features
+          --no-fail-fast -- --nocapture --test-threads=1
+      - name: Evidence graphql-proto (release, finding #5)
+        if: success() || failure()
+        run: >-
+          cargo test --release -p graphql-proto --test codex_evidence_server
+          --all-features -- server_5 --nocapture --test-threads=1
+      - name: Evidence smear-reactor (debug, finding #4)
+        if: success() || failure()
+        run: >-
+          cargo test -p smear-reactor --test codex_evidence_server --all-features
+          --no-fail-fast -- --nocapture --test-threads=1

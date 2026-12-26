@@ -60,12 +60,6 @@ on:
       - 'LICENSE-*'
       - 'docs/**.md'
       - '**.txt'
-  pull_request:
-    paths-ignore:
-      - 'COPYRIGHT'
-      - 'LICENSE-*'
-      - 'docs/**.md'
-      - '**.txt'
   workflow_dispatch:
 
 concurrency:
