@@ -42,6 +42,10 @@ pub(crate) struct Reports {
   pub(crate) unresolved: RefCell<UnresolvedSet>,
   /// What was refused already, by its place and its text: one value may be asked for more than once.
   refused: RefCell<BTreeSet<Told>>,
+  /// Duplicate-field refusals already reported, keyed without formatted text by
+  /// `(second source, second span, field)` so shared constant references deduplicate before any
+  /// diagnostic string is allocated.
+  duplicate_fields: RefCell<BTreeSet<(u32, Option<(usize, usize)>, MemberId)>>,
   /// The first thing an emitted definition needs that is missing: where, and what.
   lost: Cell<Option<(Location, &'static str)>>,
   /// Whether a hook of the layout owner is running.
@@ -185,6 +189,28 @@ impl<'w, 'a> GenCx<'w, 'a> {
   pub(crate) fn refuse(&mut self, refused: &Refused, at: Location) {
     match refused {
       Refused::Unresolved(value) => self.report_unresolved(*value, "this value did not resolve"),
+      Refused::DuplicateField {
+        def,
+        field,
+        first,
+        second,
+      } => {
+        let key = (
+          second.source(),
+          second.span().map(|span| (span.start(), span.end())),
+          *field,
+        );
+        if self.reports.duplicate_fields.borrow_mut().insert(key) {
+          let diagnostic = crate::values::duplicate_field_diagnostic(
+            self.cx.model(),
+            *def,
+            *field,
+            *first,
+            *second,
+          );
+          self.report(diagnostic);
+        }
+      }
       Refused::Report(diagnostic) => {
         let at = diagnostic.primary();
         let span = at.span().map(|span| (span.start(), span.end()));

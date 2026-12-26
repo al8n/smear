@@ -667,6 +667,20 @@ impl<'a> Value<'a> {
     !self.row().out_of_range
   }
 
+  /// Whether this input object value was coerced for one instantiation and converted when read at
+  /// another.
+  #[inline]
+  pub(crate) fn is_converted_object(&self) -> bool {
+    self.row().converted_object
+  }
+
+  /// The shared literal table row index when this value is a literal kept as written.
+  #[inline]
+  pub(crate) fn literal_row(&self) -> Option<u32> {
+    let row = self.row();
+    (row.shape == VALUE_LITERAL).then_some(row.payload)
+  }
+
   /// The model's record of this value.
   fn row(&self) -> &'a ValueRow {
     let model: &'a Model = self.model;

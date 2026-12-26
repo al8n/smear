@@ -484,3 +484,54 @@ fn lowering_budgets_and_warnings_and_stdout_errors_are_honored() {
   );
   assert!(!scratch.path("warned.graphql").exists());
 }
+
+#[test]
+fn successful_graphql_lowering_reports_truncated_warnings() {
+  let scratch = Scratch::new("truncated-warnings");
+  let generator = Base::new(CodegenOptions::new());
+  let warned_root = package(
+    "app",
+    &[(
+      "schema.graphqlx",
+      "scalar string\n\
+       type Query { ok: Int }\n",
+    )],
+    &[],
+  );
+  let warned_schema = Schema::new(&generator, &warned_root, &[]);
+  let zero = Limits::new().with_max_diagnostics(0);
+
+  let prepared = prepare_graphql(&warned_schema, &zero, &Options::new(), &Lowering::new())
+    .expect("warning-only schema succeeds under max_diagnostics(0)");
+  assert!(
+    prepared.warnings().contains("warning:"),
+    "{}",
+    prepared.warnings()
+  );
+  assert!(
+    prepared.warnings().contains("Limits::max_diagnostics"),
+    "{}",
+    prepared.warnings()
+  );
+
+  // `publish_graphql` surfaces the same truncation notice as `cargo:warning=` lines.
+  let built = build_graphql(&warned_schema, &zero, &Options::new(), &Lowering::new());
+  let mut out = Vec::new();
+  publish_graphql(built, &scratch.path("schema.graphql"), &mut out).expect("publishing succeeds");
+  let printed = String::from_utf8(out).expect("UTF-8 stdout");
+  assert!(
+    printed.contains("cargo:warning=warning:") && printed.contains("Limits::max_diagnostics"),
+    "{printed}"
+  );
+
+  // A clean schema with no warnings produces no truncation note even under ceiling 0.
+  let clean_root = package(
+    "app",
+    &[("schema.graphqlx", "type Query { ok: Int }\n")],
+    &[],
+  );
+  let clean_schema = Schema::new(&generator, &clean_root, &[]);
+  let clean = prepare_graphql(&clean_schema, &zero, &Options::new(), &Lowering::new())
+    .expect("clean schema succeeds");
+  assert!(clean.warnings().is_empty(), "{}", clean.warnings());
+}

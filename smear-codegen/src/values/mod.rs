@@ -7,6 +7,7 @@
 //! [`Refused`], and the hook that asks for the default reports it.
 
 use std::{
+  borrow::Cow,
   collections::{BTreeMap, BTreeSet},
   rc::Rc,
 };
@@ -104,6 +105,15 @@ pub(crate) struct Call {
 pub(crate) enum Refused {
   /// `smear::codegen::unresolved`, at this value.
   Unresolved(Location),
+  /// `smear::codegen::unlowered-value` at `second`, with a label on `first`, when an object
+  /// literal of `def` sets `field` more than once. Kept without formatted text so shared constant
+  /// references deduplicate before any diagnostic string is allocated.
+  DuplicateField {
+    def: DefId,
+    field: MemberId,
+    first: Location,
+    second: Location,
+  },
   /// This report.
   Report(Box<Diagnostic>),
   /// A name, a type or a method plan the expression needs is missing, which an earlier stage
@@ -1192,6 +1202,7 @@ fn dispatch_generated(
       {
         return Err(Refused::report(size::refusal(excess, value.location())));
       }
+      reject_duplicate_fields(def_id, entries)?;
       if cx.tables().is_one_of(def_id) {
         dispatch_one_of(cx, def_id, args, entries, value_id, work)
       } else {
@@ -1567,6 +1578,69 @@ fn too_many_left(at: Location) -> Refused {
   )
 }
 
+/// Refuses an object literal that writes the same field more than once, at the second name with a
+/// label on the first.
+fn reject_duplicate_fields(def: DefId, entries: &[ObjectEntry]) -> Result<(), Refused> {
+  let mut seen: BTreeMap<MemberId, Location> = BTreeMap::new();
+  for entry in entries {
+    if let Some(second) = entry.name() {
+      if let Some(&first) = seen.get(&entry.field()) {
+        return Err(Refused::DuplicateField {
+          def,
+          field: entry.field(),
+          first,
+          second,
+        });
+      }
+      seen.insert(entry.field(), second);
+    }
+  }
+  Ok(())
+}
+
+/// Renders `text` verbatim up to `2 * EXCERPT_END` bytes, or elides the middle with `…` on UTF-8
+/// boundaries so diagnostic messages never multiply unbounded identifier lengths.
+fn excerpt(text: &str) -> Cow<'_, str> {
+  const EXCERPT_END: usize = 64;
+  if text.len() <= 2 * EXCERPT_END {
+    return Cow::Borrowed(text);
+  }
+  let mut head = EXCERPT_END;
+  while head > 0 && !text.is_char_boundary(head) {
+    head -= 1;
+  }
+  let mut tail = text.len() - EXCERPT_END;
+  while tail < text.len() && !text.is_char_boundary(tail) {
+    tail += 1;
+  }
+  if head >= tail {
+    return Cow::Borrowed(text);
+  }
+  Cow::Owned(format!("{}…{}", &text[..head], &text[tail..]))
+}
+
+/// Builds `smear::codegen::unlowered-value` at `second`, with a label on `first`, when an object
+/// literal of `def` sets `field` more than once.
+pub(crate) fn duplicate_field_diagnostic(
+  model: &Model,
+  def: DefId,
+  field: MemberId,
+  first: Location,
+  second: Location,
+) -> Diagnostic {
+  let kind = DiagnosticKind::UnloweredValue;
+  let def_name = excerpt(model.def(def).name());
+  let field_name = excerpt(model.member(field).name());
+  Diagnostic::builder(kind.code(), second)
+    .severity(kind.severity())
+    .message(format!(
+      "`{def_name}.{field_name}` is given more than once in this literal"
+    ))
+    .label(first, "first given here")
+    .help("keep only one entry for the field")
+    .build()
+}
+
 /// `smear::codegen::unlowered-value` at `at`, an entry of a literal of `def` for `field`, which the
 /// run's plan leaves out of its item.
 fn left_out(def: Def<'_>, field: &str, at: Location) -> Refused {
@@ -1877,25 +1951,11 @@ pub(crate) fn holds_literal_at_param(model: &Model, value: ValueId) -> bool {
     crate::steps::tick();
     let value = model.value(id);
     match value.kind() {
-      ValueKind::Literal(_) if ty_mentions_param(model, value.ty()) => return true,
+      ValueKind::Literal(_) if !model.ty(value.ty()).is_closed() => return true,
       ValueKind::List(held) | ValueKind::Set(held) => stack.extend(held.iter().copied()),
       ValueKind::Map(held) => stack.extend(held.iter().flat_map(|&(key, held)| [key, held])),
       ValueKind::Object(held) => stack.extend(held.iter().map(|entry| entry.value())),
       ValueKind::Variant(held) => stack.extend(held.value()),
-      _ => {}
-    }
-  }
-  false
-}
-
-/// Whether `root_ty` names any type parameter anywhere inside it.
-fn ty_mentions_param(model: &Model, root_ty: TyId) -> bool {
-  let mut stack = vec![root_ty];
-  while let Some(ty_id) = stack.pop() {
-    match model.ty(ty_id).kind() {
-      TyKind::Param(_) => return true,
-      TyKind::List(elem) => stack.push(elem),
-      TyKind::Named(named) => stack.extend(named.args().iter().copied()),
       _ => {}
     }
   }
@@ -1927,7 +1987,7 @@ fn unlowered_value(model: &Model, value_id: ValueId) -> Refused {
   let value = model.value(value_id);
   let kind = DiagnosticKind::UnloweredValue;
   let (message, help) = match value.kind() {
-    ValueKind::Literal(_) if ty_mentions_param(model, value.ty()) => (
+    ValueKind::Literal(_) if !model.ty(value.ty()).is_closed() => (
       "this default inside a generic definition has no single Rust expression for every type \
        argument",
       "supply the field's default with `@rust(default: \"…\")` using an expression valid for \

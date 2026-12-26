@@ -47,16 +47,19 @@ use smear_parser::graphqlx::{
 };
 use tokora::{SimpleSpan, diagnostic::Location, span::AsSpan as _, utils::IntoComponents as _};
 
-use crate::graphqlx::{
-  code::DiagnosticKind,
-  coerce::number,
-  diagnostic::Excerpt,
-  id::{DefId, MemberId, TyId, ValueId},
-  model::{
-    DefKind, IntPrimitive, Literal, Member, Model, NamedTy, ObjectEntry, Primitive, TyKind,
-    ValueKind, VariantValue,
+use crate::{
+  graphqlx::{
+    code::DiagnosticKind,
+    coerce::number,
+    diagnostic::Excerpt,
+    id::{DefId, MemberId, TyId, ValueId},
+    model::{
+      DefKind, IntPrimitive, Literal, Member, Model, NamedTy, ObjectEntry, Primitive, TyKind,
+      ValueKind, VariantValue,
+    },
+    raw::Radix,
   },
-  raw::Radix,
+  kernel::escape::escape,
 };
 
 use super::{
@@ -109,6 +112,19 @@ struct NamedMember<'a> {
   id: MemberId,
 }
 
+/// What a custom-scalar literal kept as written renders to, cached once per shared literal table
+/// row so copies across converted objects or repeated constants never re-parse the source text.
+enum CachedLiteral {
+  /// The rendered GraphQL literal text, bounded by the writer's `max_text_bytes`.
+  Text(String),
+  /// The literal's own rendered text exceeds the writer's `max_text_bytes`.
+  Full,
+  /// The literal nests deeper than `max_nesting_depth` admits.
+  TooDeep,
+  /// GraphQL cannot spell the literal as written.
+  Spelling,
+}
+
 /// What a writer remembers of the defaults it met.
 #[derive(Default)]
 pub(super) struct Defaults<'a> {
@@ -119,12 +135,17 @@ pub(super) struct Defaults<'a> {
   /// What each other default was read as. Its text is each instantiation's own, and is not
   /// remembered.
   read: BTreeMap<ValueId, Vec<Node<'a>>>,
+  /// Rendered custom-scalar literals, keyed by their shared literal table row index.
+  literals: BTreeMap<u32, CachedLiteral>,
   /// The input fields of each input object, and the values of each enum, sorted by name the first
   /// time a literal asks of that definition.
   members: BTreeMap<DefId, Vec<NamedMember<'a>>>,
   /// Name comparisons made while indexing and searching `members`.
   #[cfg(test)]
   pub(super) comparisons: u64,
+  /// Custom-scalar literals parsed by `render_kept_literal`.
+  #[cfg(test)]
+  pub(super) literal_parses: u64,
 }
 
 /// Why a default was not written.
@@ -441,6 +462,108 @@ fn is_graphql_number(text: &str) -> bool {
   !digits.contains(&b'_') && !matches!(digits, [b'0', b'0'..=b'9', ..])
 }
 
+/// An open list or object while rendering a standalone custom-scalar literal.
+struct KeptOpen {
+  /// How many entries remain before closing.
+  left: usize,
+  /// Whether nothing has been written inside this container yet.
+  first: bool,
+  /// Closing delimiter (`"]"` or `"}"`).
+  end: &'static str,
+}
+
+/// Parses and renders `text`, a custom-scalar literal kept as written, independently of any
+/// surrounding default text, bounded by `max_nesting_depth` and `max_bytes`.
+fn render_kept_literal(text: &str, max_nesting_depth: usize, max_bytes: usize) -> CachedLiteral {
+  let nodes = match read(text, max_nesting_depth) {
+    Ok(nodes) => nodes,
+    Err(UnreadLiteral::TooDeep) => return CachedLiteral::TooDeep,
+    Err(UnreadLiteral::Spelling) => return CachedLiteral::Spelling,
+  };
+  let mut out = String::new();
+  let push = |out: &mut String, piece: &str| -> Written {
+    if piece.len() > max_bytes - out.len() {
+      return Err(Full);
+    }
+    out.push_str(piece);
+    Ok(())
+  };
+  let mut open: Vec<KeptOpen> = Vec::new();
+  for Node { field, kind } in &nodes {
+    if let Some(holder) = open.last_mut() {
+      holder.left = holder.left.saturating_sub(1);
+      if !core::mem::replace(&mut holder.first, false) && push(&mut out, ", ").is_err() {
+        return CachedLiteral::Full;
+      }
+    }
+    if let Some(field) = field
+      && (push(&mut out, field.name).is_err() || push(&mut out, ": ").is_err())
+    {
+      return CachedLiteral::Full;
+    }
+    match kind {
+      &NodeKind::List(left) => {
+        if push(&mut out, "[").is_err() {
+          return CachedLiteral::Full;
+        }
+        open.push(KeptOpen {
+          left,
+          first: true,
+          end: "]",
+        });
+      }
+      &NodeKind::Object(left) => {
+        if push(&mut out, "{").is_err() {
+          return CachedLiteral::Full;
+        }
+        open.push(KeptOpen {
+          left,
+          first: true,
+          end: "}",
+        });
+      }
+      NodeKind::Null => {
+        if push(&mut out, "null").is_err() {
+          return CachedLiteral::Full;
+        }
+      }
+      NodeKind::Bool(is) => {
+        if push(&mut out, if *is { "true" } else { "false" }).is_err() {
+          return CachedLiteral::Full;
+        }
+      }
+      NodeKind::Int(text) | NodeKind::Float(text) => {
+        if !is_graphql_number(text) {
+          return CachedLiteral::Spelling;
+        }
+        if push(&mut out, text).is_err() {
+          return CachedLiteral::Full;
+        }
+      }
+      NodeKind::String(text) => {
+        if push(&mut out, "\"").is_err()
+          || escape(text, |piece: &str| push(&mut out, piece)).is_err()
+          || push(&mut out, "\"").is_err()
+        {
+          return CachedLiteral::Full;
+        }
+      }
+      NodeKind::Path { last, bare: true } => {
+        if push(&mut out, last).is_err() {
+          return CachedLiteral::Full;
+        }
+      }
+      NodeKind::Path { bare: false, .. } => return CachedLiteral::Spelling,
+    }
+    while let Some(done) = open.pop_if(|holder: &mut KeptOpen| holder.left == 0) {
+      if push(&mut out, done.end).is_err() {
+        return CachedLiteral::Full;
+      }
+    }
+  }
+  CachedLiteral::Text(out)
+}
+
 // ---- Writing ------------------------------------------------------------------------------------
 
 /// The text as something that is formatted into, piece by piece and within its bound.
@@ -472,7 +595,13 @@ enum Step<'a> {
   /// The rest of a map.
   Entries(Rest<slice::Iter<'a, (ValueId, ValueId)>>),
   /// The rest of an object.
-  Fields(Rest<slice::Iter<'a, ObjectEntry>>),
+  Fields {
+    /// The remaining entries.
+    rest: Rest<slice::Iter<'a, ObjectEntry>>,
+    /// Whether this object was coerced for another instantiation and must write out entries filled
+    /// by field defaults too.
+    write_filled: bool,
+  },
 }
 
 /// What is left of a value that holds others.
@@ -656,24 +785,34 @@ impl<'a> Writer<'_, 'a> {
           }
           None => self.push("]")?,
         },
-        Step::Fields(mut rest) => {
-          // An entry with no name is a default that GraphQL fills itself.
-          let next = rest.left.find_map(|entry: &ObjectEntry| {
-            entry
-              .name()
-              .map(|at: Location| (entry.field(), at, entry.value()))
-          });
+        Step::Fields {
+          mut rest,
+          write_filled,
+        } => {
+          // An entry with no name is a default that GraphQL fills itself, unless the object was
+          // coerced for another instantiation whose field defaults may differ from this one's.
+          let next = rest
+            .left
+            .find_map(|entry: &ObjectEntry| match entry.name() {
+              Some(at) => Some((entry.field(), Some(at), entry.value())),
+              None if write_filled && !self.is_left_out(entry.field()) => {
+                Some((entry.field(), None, entry.value()))
+              }
+              None => None,
+            });
           let Some((field, at, value)) = next else {
             self.push("}")?;
             continue;
           };
-          if self.is_left_out(field) {
+          if let Some(at) = at
+            && self.is_left_out(field)
+          {
             return Err(self.sets_left_out(default, field, at));
           }
           self.push(rest.comma())?;
           self.push(model.member(field).name())?;
           self.push(": ")?;
-          steps.extend([Step::Fields(rest), Step::Value(value)]);
+          steps.extend([Step::Fields { rest, write_filled }, Step::Value(value)]);
         }
         Step::Value(id) => {
           match self.one(id, &mut steps) {
@@ -732,24 +871,57 @@ impl<'a> Writer<'_, 'a> {
           }
         }
         self.push("{")?;
-        steps.push(Step::Fields(Rest::new(entries.iter())));
+        steps.push(Step::Fields {
+          rest: Rest::new(entries.iter()),
+          write_filled: value.is_converted_object(),
+        });
       }
       ValueKind::Variant(variant) => self.variant(value.ty(), variant, steps)?,
       ValueKind::Literal(literal) => {
         if !matches!(self.taken_by(value.ty()), Takes::Literal) {
           return Err(Stop::Untold(Why::Form));
         }
-        let nodes = match read(literal.text(), self.max_nesting_depth) {
-          Ok(nodes) => nodes,
-          Err(UnreadLiteral::TooDeep) => return Err(Stop::TooDeep),
-          Err(UnreadLiteral::Spelling) => return Err(Stop::Untold(Why::Spelling)),
-        };
-        self.literal(&nodes, None)?;
+        self.kept_literal(value.literal_row(), literal.text())?;
       }
       // No input of an analysis that is ok holds either.
       ValueKind::Type(_) | ValueKind::Unresolved => return Err(Stop::Untold(Why::Form)),
     }
     Ok(())
+  }
+
+  /// Writes a custom-scalar literal kept as written, caching the rendered output per shared
+  /// literal table row so copies never re-parse the source text.
+  fn kept_literal(&mut self, row: Option<u32>, text: &str) -> Told {
+    let emit = |out: &mut String, max: usize, entry: &CachedLiteral| -> Told {
+      match entry {
+        CachedLiteral::Text(rendered) => {
+          if rendered.len() > max - out.len() {
+            return Err(Stop::Full);
+          }
+          out.push_str(rendered);
+          Ok(())
+        }
+        CachedLiteral::Full => Err(Stop::Full),
+        CachedLiteral::TooDeep => Err(Stop::TooDeep),
+        CachedLiteral::Spelling => Err(Stop::Untold(Why::Spelling)),
+      }
+    };
+    if let Some(row) = row {
+      let entry = self.defaults.literals.entry(row).or_insert_with(|| {
+        #[cfg(test)]
+        {
+          self.defaults.literal_parses = self.defaults.literal_parses.saturating_add(1);
+        }
+        render_kept_literal(text, self.max_nesting_depth, self.max)
+      });
+      return emit(&mut self.text, self.max, entry);
+    }
+    #[cfg(test)]
+    {
+      self.defaults.literal_parses = self.defaults.literal_parses.saturating_add(1);
+    }
+    let rendered = render_kept_literal(text, self.max_nesting_depth, self.max);
+    emit(&mut self.text, self.max, &rendered)
   }
 
   /// Adds the beginning of `variant`, a value of the union `ty`: the field of its member. A member

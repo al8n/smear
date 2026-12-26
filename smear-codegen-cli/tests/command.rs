@@ -824,3 +824,49 @@ fn graphql_warnings_never_say_cargo() {
     assert!(!line.starts_with("cargo:"), "{line}");
   }
 }
+
+#[test]
+fn an_unreadable_reached_package_stops_all_publication() {
+  let scratch = Scratch::new("unreadable-package");
+  let manifest = "\
+[[package]]
+name = \"a\"
+dir = \"a\"
+layout = \"flat\"
+tier = \"std\"
+
+[[package]]
+name = \"b\"
+dir = \"b\"
+layout = \"flat\"
+tier = \"std\"
+
+[[output]]
+root = \"a\"
+file = \"out/a.rs\"
+
+[[graphql]]
+root = \"a\"
+file = \"b/source.graphql\"
+
+[[graphql]]
+root = \"b\"
+file = \"out/b.graphql\"
+";
+  let original_b_source = "type Original { keep: Int }\n";
+  scratch.write(MANIFEST, manifest);
+  scratch.write("a/schema.graphqlx", "type Query { ok: Int }\n");
+  scratch.write("b/source.graphql", original_b_source);
+  scratch.write("out/.keep", "");
+  fs::write(scratch.path("b/bad.graphqlx"), [0xff, 0xfe, 0xfd]).expect("write invalid UTF-8");
+
+  for command in [Command::Generate, Command::Check] {
+    let (code, out, err) = scratch.run(command);
+    assert_eq!(code, 2, "{command:?}: {err}");
+    assert_eq!(out, "", "{command:?}");
+    assert!(err.contains("error: the package `b`"), "{command:?}: {err}");
+    assert_eq!(scratch.read("b/source.graphql"), original_b_source);
+    assert!(!scratch.path("out/a.rs").exists());
+    assert!(!scratch.path("out/b.graphql").exists());
+  }
+}

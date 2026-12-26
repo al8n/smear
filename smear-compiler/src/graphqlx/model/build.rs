@@ -1155,6 +1155,7 @@ impl ModelBuilder {
       ty: UNSET_TY,
       written,
       out_of_range: false,
+      converted_object: false,
       path: None,
       expr: NO_EXPR,
       typed: None,
@@ -1349,6 +1350,12 @@ impl ModelBuilder {
       start,
       len: dense(entries.len()),
     };
+  }
+
+  /// Marks `value`, an input object value, as having been coerced for another instantiation and
+  /// converted when read at its destination instantiation.
+  pub(crate) fn set_object_converted(&mut self, value: ValueId) {
+    self.value_row(value).converted_object = true;
   }
 
   /// Makes `value` one of an interface or of a union: of the type `member`, at `index` among a

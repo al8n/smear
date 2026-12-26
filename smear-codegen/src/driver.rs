@@ -42,7 +42,7 @@ use crate::{
     families::Claims,
     interface::typename_trait,
     members::Members,
-    value_enum,
+    serde, value_enum,
   },
   names::{Names, defined},
   options::DeriveKind,
@@ -1174,7 +1174,8 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       claims: Claims::empty(),
       ctors: Ctors::empty(),
       defaultable: Defaultable::empty(),
-      derives_serde: derives_serde(&self.options.derives_of(DeriveKind::Struct)),
+      derives_serde: serde::switched(self.options).is_some()
+        || derives_serde(&self.options.derives_of(DeriveKind::Struct)),
     });
     // 7. Each type parameter default and field's `RustType`, through `Generator::rust_type`.
     let mut param_defaults = BTreeMap::new();

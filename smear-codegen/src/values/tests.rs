@@ -1578,3 +1578,148 @@ fn a_generic_unions_own_default() {
     &["::A(0i32)", "Default for T"],
   );
 }
+
+#[test]
+fn closed_and_open_nested_generic_types_check_closure_in_constant_time() {
+  let nested = |leaf: &str, depth: usize| -> String {
+    let mut ty = String::from(leaf);
+    for _ in 0..depth {
+      ty = format!("Fan<{ty}>");
+    }
+    ty
+  };
+
+  // Twelve nested 8-way default-argument layers expand to 8^12 paths if walked as a tree,
+  // whereas checking `Ty::is_closed()` finishes in O(1).
+  let closed_ty = nested("Int", 12);
+  let closed = format!(
+    "scalar Fan<T, A = T, B = T, C = T, D = T, E = T, F = T, G = T>\n\
+     type Query {{\n\
+       probe: {closed_ty} = 0 @repr(lang: \"rust\", type: \"i32\")\n\
+     }}\n"
+  );
+  let reports = refused(&closed, &CodegenOptions::new());
+  let [(_, help)] = reports.as_slice() else {
+    panic!("expected one unlowered-value report, got {reports:#?}");
+  };
+  assert!(help.contains("@rust(literal:"), "{help}");
+
+  let open_ty = nested("U", 12);
+  let open = format!(
+    "scalar Fan<T, A = T, B = T, C = T, D = T, E = T, F = T, G = T>\n\
+     type Holder<U> {{\n\
+       keep: U\n\
+       probe: {open_ty} = 0 @repr(lang: \"rust\", type: \"i32\")\n\
+     }}\n\
+     type Query {{ h: Holder<Int> }}\n"
+  );
+  let reports = refused(&open, &CodegenOptions::new());
+  let [(_, help)] = reports.as_slice() else {
+    panic!("expected one unlowered-value report, got {reports:#?}");
+  };
+  assert!(help.contains("every type argument"), "{help}");
+
+  // Verify `holds_literal_at_param` agrees directly on both closed and open deep types.
+  for (source, owner, expected) in [
+    (&closed, "^::app::Query", false),
+    (&open, "^::app::Holder", true),
+  ] {
+    let analysis = analyze_with_base(&[("schema.graphqlx", source)], &CodegenOptions::new());
+    let model = analysis.model();
+    let def = model.lookup(Namespace::Type, owner).expect("owner def");
+    let probe = model
+      .def(def)
+      .fields()
+      .into_iter()
+      .find(|&id| model.member(id).name() == "probe")
+      .expect("probe field");
+    let default = model.member(probe).default().expect("probe default");
+    assert_eq!(super::holds_literal_at_param(model, default), expected);
+  }
+}
+
+#[test]
+fn repeated_written_input_fields_are_refused_with_label_on_first() {
+  for (text, first_needle, second_needle) in [
+    (
+      "input Point { x: Int! }\n\
+       input Request { point: Point! = { x: 1, x: 2 } }\n\
+       type Query { f(request: Request): Int }\n",
+      "x: 1",
+      "x: 2",
+    ),
+    (
+      "input Opts { a: Int = 1 }\n\
+       input Holder { opts: Opts! = { a: 2, a: 3 } }\n\
+       type Query { f(holder: Holder): Int }\n",
+      "a: 2",
+      "a: 3",
+    ),
+  ] {
+    let analysis = analyze_with_base(&[("schema.graphqlx", text)], &CodegenOptions::new());
+    assert!(analysis.is_ok(), "{text}: {:?}", analysis.diagnostics());
+    let output = generate(&analysis, &CodegenOptions::new());
+    assert!(output.file().is_none(), "{text}");
+    let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+      panic!("expected one report, got {:#?}", output.diagnostics());
+    };
+    assert_eq!(report.code(), DiagnosticKind::UnloweredValue.code());
+    assert_eq!(
+      report.primary().span().map(|span| span.start()),
+      text.find(second_needle),
+      "{report:#?}"
+    );
+    assert_eq!(report.labels(), 1, "{report:#?}");
+    let label = report.label(0).expect("label on first field");
+    assert_eq!(
+      label.location().span().map(|span| span.start()),
+      text.find(first_needle),
+      "{report:#?}"
+    );
+  }
+}
+
+#[test]
+fn shared_constant_with_long_duplicate_field_deduplicates_and_bounds_message() {
+  let field = format!("f_{}", "x".repeat(4096));
+  let mut text = format!(
+    "input Wide {{ {field}: Int! }}\n\
+     const BAD: Wide = {{ {field}: 1, {field}: 2 }}\n\
+     input Holder {{\n"
+  );
+  for index in 0..64 {
+    text.push_str(&format!("  r{index}: Wide! = BAD\n"));
+  }
+  text.push_str("}\ntype Query { f(holder: Holder): Int }\n");
+
+  let analysis = analyze_with_base(&[("schema.graphqlx", &text)], &CodegenOptions::new());
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let output = generate(&analysis, &CodegenOptions::new());
+  assert!(output.file().is_none());
+  let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+    panic!(
+      "expected one deduplicated report, got {}",
+      output.diagnostics().len()
+    );
+  };
+  assert_eq!(report.code(), DiagnosticKind::UnloweredValue.code());
+  assert_eq!(
+    report.primary().span().map(|span| span.start()),
+    text.find(&format!("{field}: 2")),
+    "{report:#?}"
+  );
+  assert_eq!(report.labels(), 1);
+  assert_eq!(
+    report
+      .label(0)
+      .expect("label on first field")
+      .location()
+      .span()
+      .map(|span| span.start()),
+    text.find(&format!("{field}: 1")),
+    "{report:#?}"
+  );
+  let rendered = report.to_string();
+  assert!(rendered.contains('…'), "{rendered}");
+  assert!(rendered.len() < 512, "len={}: {rendered}", rendered.len());
+}

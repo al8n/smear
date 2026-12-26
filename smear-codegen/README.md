@@ -162,6 +162,8 @@ for a `Presence` field.
 What it does not do:
 
 - `bytes` is written as packvec writes it, an array of numbers in JSON;
+- an integer of 64 bits or more is a number, and a map is an object, where the lowered schema has a
+  string and a list of entries;
 - a 128-bit integer inside a union or an interface does not read back;
 - a map keyed by an integer or a `bool`, inside a union or an interface, does not read back from
   JSON;

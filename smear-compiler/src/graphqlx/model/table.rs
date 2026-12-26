@@ -372,6 +372,8 @@ pub(super) struct ValueRow {
   pub(super) written: bool,
   /// Whether this operand's exact value lies outside its type under `IntegerArithmetic::FinalValue`.
   pub(super) out_of_range: bool,
+  /// Whether this input object value was coerced for another instantiation and converted when read.
+  pub(super) converted_object: bool,
   /// The path it is written as, for a value written as a path.
   pub(super) path: Option<PathRow>,
   /// Its expression in the model's expression table, or [`NO_EXPR`] for a literal.

@@ -156,13 +156,13 @@ pub(super) const U128_DIGITS: u64 = 38;
 /// `ceil(d / 9) × (d × 3322 / 32000 + 2)` for `d` significant digits, `3322 / 1000` being just
 /// above `log2(10)` and a limb 32 bits. A radix that is a power of two converts in one pass and
 /// costs nothing.
-pub(super) fn decimal_cost(significant: u64) -> u32 {
+pub(super) fn decimal_cost(significant: u64) -> u64 {
   if significant <= U128_DIGITS {
     return 0;
   }
   let chunks = significant.div_ceil(9);
   let limbs = significant.saturating_mul(3322) / 32_000 + 2;
-  u32::try_from(chunks.saturating_mul(limbs)).unwrap_or(u32::MAX)
+  chunks.saturating_mul(limbs)
 }
 
 /// Appends to `out` the magnitude of `text`, an integer literal of `radix` that [`scan`] read with
