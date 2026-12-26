@@ -989,6 +989,11 @@ where
             }
             None => None,
           };
+          if let Some((_, Resolution::Pending)) = &outcome {
+            // Record the pending round obligation before `drain_abandoned` settles any parked
+            // parent value whose destructor may unwind.
+            active.owes_round = true;
+          }
           self.drain_abandoned(op);
           let Some((req_id, res)) = outcome else {
             break;
@@ -1009,11 +1014,7 @@ where
               }
               self.drain_abandoned(op);
             }
-            Resolution::Pending => {
-              if let SlotState::Open(active) = &mut self.ops[idx] {
-                active.owes_round = true;
-              }
-            }
+            Resolution::Pending => {}
           }
         }
         OpState::AwaitingSourceOpen | OpState::Completing | OpState::PendingFailed { .. } => break,
