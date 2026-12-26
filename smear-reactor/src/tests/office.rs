@@ -38,6 +38,7 @@ pub(crate) enum Auth {
   Panics,
   DropPanics,
   PollAndDropPanics,
+  PayloadPanics,
   /// After its own ticket was revoked.
   Revokes(Revoker),
 }
@@ -355,6 +356,35 @@ impl<T> Drop for DropPanics<T> {
   }
 }
 
+/// A subscription stream whose destructor panics when discarded.
+struct PanickingStream;
+
+impl futures_util::Stream for PanickingStream {
+  type Item = Result<TestValue, FieldError<TestValue>>;
+
+  fn poll_next(
+    self: core::pin::Pin<&mut Self>,
+    _cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<Option<Self::Item>> {
+    core::task::Poll::Ready(None)
+  }
+}
+
+impl Drop for PanickingStream {
+  fn drop(&mut self) {
+    panic!("a secret in stream drop");
+  }
+}
+
+/// A panic payload whose destructor also panics when dropped.
+struct PanickingPayload;
+
+impl Drop for PanickingPayload {
+  fn drop(&mut self) {
+    panic!("a secret in panic payload drop");
+  }
+}
+
 /// An error whose extensions say its number.
 fn error(message: &str) -> FieldError<TestValue> {
   let mut extensions = Extensions::new(&Limits::new());
@@ -447,6 +477,14 @@ impl AsyncHandler<TestApp> for Office {
           drop_text: "a secret in source drop",
         }))
       }
+      "output_and_drop_panics" => {
+        let stream: super::reactor::SourceStream<TestValue> = Box::pin(PanickingStream);
+        SourceAnswer::Later(Box::pin(DropPanics {
+          value: Some(Ok(stream)),
+          poll_text: None,
+          drop_text: "a secret in source drop",
+        }))
+      }
       // One event, when the row says so.
       "pends" => {
         let held = self.held("pends".to_owned());
@@ -514,6 +552,9 @@ impl AsyncHandler<TestApp> for Office {
         poll_text: Some("a secret in auth poll"),
         drop_text: "a secret in auth drop",
       }),
+      Auth::PayloadPanics => Box::pin(core::future::poll_fn(|_| {
+        std::panic::panic_any(PanickingPayload)
+      })),
       Auth::Revokes(revoker) => Box::pin(async move {
         revoker.revoke(connection, ticket, "withdrawn");
         authorized

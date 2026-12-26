@@ -353,11 +353,16 @@ async fn a_panic_costs_a_field() {
   }
 }
 
-/// A deferred source-opening future whose destructor panics (after resolving or after polling
-/// panics) becomes an internal error rather than stranding the subscription or aborting.
+/// A deferred source-opening future whose destructor panics (after resolving — even when
+/// dropping the rejected stream also panics — or after polling panics) becomes an internal error
+/// rather than stranding the subscription or aborting.
 #[tokio::test(start_paused = true)]
 async fn a_panic_in_a_deferred_source_drop_ends_the_subscription() {
-  for name in ["drop_panics", "poll_and_drop_panics"] {
+  for name in [
+    "drop_panics",
+    "poll_and_drop_panics",
+    "output_and_drop_panics",
+  ] {
     let site = Site::with(Options::new());
     let client = site.enter();
     client.send(&streams(&format!("subscription {{ {name} }}")));
@@ -408,7 +413,12 @@ async fn assert_serves(site: &Site) {
 
 #[tokio::test(start_paused = true)]
 async fn a_panic_in_authentication_resets() {
-  for auth in [Auth::Panics, Auth::DropPanics, Auth::PollAndDropPanics] {
+  for auth in [
+    Auth::Panics,
+    Auth::DropPanics,
+    Auth::PollAndDropPanics,
+    Auth::PayloadPanics,
+  ] {
     let site = Site::with(Options::new());
     site.office.book().auth = auth;
     let client = site.enter();

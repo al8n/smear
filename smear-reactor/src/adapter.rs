@@ -180,7 +180,10 @@ where
           // Nobody has said that this client may not be here, so it is not told so.
           None => Done::Broken,
         },
-        Err(_) => Done::Broken,
+        Err(payload) => {
+          quiet_drop(payload);
+          Done::Broken
+        }
       };
       send(&answering, done);
     });
@@ -242,6 +245,17 @@ fn internal<V>() -> FieldError<V> {
   FieldError::new("internal error")
 }
 
+/// Drops `value` inside an unwind boundary so a panicking destructor cannot unwind past a cleanup
+/// path. If dropping the caught panic payload itself panics, the nested payload is forgotten rather
+/// than unwinding again.
+fn quiet_drop<T>(value: T) {
+  if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value)))
+    && let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload)))
+  {
+    core::mem::forget(nested);
+  }
+}
+
 /// Awaits a boxed application future and drops it inside a separate unwind boundary so a panic in
 /// poll, in drop, or in both returns `None` instead of unwinding out of the task or aborting
 /// during cleanup.
@@ -250,7 +264,20 @@ async fn caught<T>(mut future: BoxFuture<'static, T>) -> Option<T> {
   let dropped = catch_unwind(AssertUnwindSafe(move || drop(future)));
   match (answer, dropped) {
     (Ok(value), Ok(())) => Some(value),
-    _ => None,
+    (Ok(value), Err(payload)) => {
+      quiet_drop(value);
+      quiet_drop(payload);
+      None
+    }
+    (Err(payload), Ok(())) => {
+      quiet_drop(payload);
+      None
+    }
+    (Err(poll_payload), Err(drop_payload)) => {
+      quiet_drop(poll_payload);
+      quiet_drop(drop_payload);
+      None
+    }
   }
 }
 

@@ -29,7 +29,8 @@ const SDL: &str = "scalar Upload \
                    type Mutation { write(v: Int): Int upload(file: Upload!): String \
                      explodes: String login: String } \
                    type Subscription { ticks: Int shut: Int late: Int breaks: Int pends: Int \
-                     bursts: Int drop_panics: Int poll_and_drop_panics: Int } \
+                     bursts: Int drop_panics: Int poll_and_drop_panics: Int \
+                     output_and_drop_panics: Int } \
                    type User { id: Int }";
 
 /// Enough for a hundred thousand users.
